@@ -72,26 +72,9 @@ async fn a_top_level_invoke_of_an_exec_leaf_is_not_found_today() -> Result<()> {
 	let project = scratch.project().to_path_buf();
 	let root: PathBuf = operator.extension_root().join(EXTENSION_ID);
 	copy_tree(Path::new(EXTENSION_SRC), &root)?;
-	// The shipped manifest declares `[requires] python = ">=3.14"`, a table, where
-	// the native manifest parser takes `requires = [..]`, a list, so production
-	// admission rejects it ("invalid type: map, expected a sequence"). Drop that
-	// table here so the route question can be asked at all.
-	let manifest = root.join("omp.toml");
-	let text = fs::read_to_string(&manifest).context("reading the shipped manifest")?;
-	// Drop only that table: skip from its header to the next table header.
-	let mut in_requires = false;
-	let adjusted = text
-		.lines()
-		.filter(|line| {
-			if line.trim_start().starts_with('[') {
-				in_requires = line.trim() == "[requires]";
-			}
-			!in_requires
-		})
-		.collect::<Vec<_>>()
-		.join("\n");
-	assert!(!adjusted.contains("[requires]"), "the requires table was removed");
-	fs::write(&manifest, format!("{adjusted}\n")).context("writing the adjusted manifest")?;
+	// The shipped manifest is admitted as it is: `operator.admit` fails if native
+	// admission rejects it, which is how this test would notice the `[requires]`
+	// table (removed by `a9578811a7`) coming back.
 
 	let admission = operator.admit(&project, EXTENSION_ID)?;
 	let harness =
