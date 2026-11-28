@@ -86,7 +86,20 @@ The `[requires] python = ">=3.14"` table that native admission rejected (`invali
 - Until S2 lands, `p9_delegated_route` keeps pinning `NotFound`, and a live BuildBuddy run stays impossible. This is stated in `STATUS.md` and does not change.
 - Whichever option is chosen, the exec leaves still need DATA effects declared to pass the gate. That is the subject of ADR 0076 and is not decided here.
 
-## Owner questions
+## Provisional answers (agent, under delegated autonomy; the owner may overturn)
+
+The owner asked for the open questions to be answered by a structured review instead of being asked again. This is the Six Thinking Hats pass, kept short. It is a recommendation made so work can start; it is not an owner decision, and S1 is built so it stays useful if the answer changes.
+
+- **White (facts).** No client frame invokes a leaf. `InvocationGrant` (`crates/env/src/client.rs:351`) holds one flag, `pty_denied`, and its documentation says restrictions only narrow authority, so no client capability grant exists to hand out. The host-issued bridge has no admission step; the `dyn` path has judgment and admission. Adding a proto field is additive.
+- **Red (feel).** A leaks: every `InvokeTool` caller would reach every leaf. C is brittle for a polled, paid operation that can run for 30 minutes.
+- **Black (risks).** B grows the protocol and can drift from the `dyn` path; the shared dispatch function in S1 is the mitigation. B is useless if no client route can activate a lazy extension, which is unproven. C surfaces approval prompts in an unattended run and keeps the fixed five-minute `dyn` deadline.
+- **Yellow (benefits).** B puts one admission point on the wire, serves any delegated backend and a remote envd, and is what the review asked for. C ships fastest with no protocol change.
+- **Green (options).** Do not invent a new grant kind. Follow the existing pattern: add a narrowing flag, and add a server-side fail-closed list of client-invocable device roots that starts as `exec` only and grows by amending this ADR.
+- **Blue (process).** Cut so each slice is provable and reversible. S1 is the red test, the shared dispatch function and the answer to the activation question; if activation turns out to be unreachable, stop and report before S2.
+
+Answers: (1) **B**. (2) No new grant kind. A narrowing `InvocationGrant::deny_devices()` for restricted sessions, plus the server-side root list (`exec` only), fail-closed. (3) The frame is wire-level, so a remote envd is not ruled out; S2 proves the embedded Environment only, as the profile is today. (4) Yes, a separate card.
+
+## Owner questions (confirm or overturn the provisional answers above)
 
 1. Which option: B (recommended), C, or A?
 2. If B: which grant allows `InvokeDevice`, and should it be limited to named paths such as `exec/*`?
