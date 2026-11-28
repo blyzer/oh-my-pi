@@ -6,7 +6,7 @@ Area: extensions, env protocol, remote execution
 
 Read against `omp2` at `31cc30fa9f`. Number 0081 is the next free number on that commit and may be renumbered.
 
-**Review status.** Draft. One agent read the code paths named below and wrote this. Nothing here was run except what `crates/e2e/tests/p9_delegated_route.rs` already pins. No machine review, no owner review. It changes no existing ADR. Statements marked *read* come from reading the code, not from running it.
+**Review status.** Draft. One agent read the code paths named below and wrote this. What was run is `crates/e2e/tests/p9_delegated_route.rs` on macOS, including the activation test added with S1; everything else is read. No machine review, no owner review. It changes no existing ADR. Statements marked *read* come from reading the code, not from running it.
 
 ## Context
 
@@ -22,7 +22,7 @@ Three server-side paths already dispatch a mounted leaf (*read*):
 
 `exec/start` starts remote execution that the operator pays for with a key the host places at egress (ADR 0075). Reaching it is an authorization point, not a lookup. The profile is embedded Environment only today.
 
-**Not traced.** `exec@buildbuddy.1` is `trigger = "lazy"` and `mount_exec_leaves` is a hook on `extension_activate`. The e2e test asserts `exec` is not mounted before something activates the extension. I did not trace what activates the extension when a client asks for a leaf. That decides whether any route can find a leaf at all, so the first slice below answers it by test before anything else is built.
+**Activation.** `exec@buildbuddy.1` is `trigger = "lazy"` and `mount_exec_leaves` is a hook on `extension_activate`. The first slice answered, by test, what activates the extension when a client asks for a leaf: nothing does (see "What S1 found"). That is a requirement (R7) and a slice of its own (S1b), not a detail.
 
 ## Requirements any option must meet
 
@@ -32,6 +32,7 @@ Three server-side paths already dispatch a mounted leaf (*read*):
 - **R4.** It does not widen what every `InvokeTool` caller can reach, and it does not put leaves in the model's tool roster.
 - **R5.** No secret travels in the arguments. ADR 0075 S4 already meets this.
 - **R6.** It works for the embedded Environment now and does not rule out a remote envd.
+- **R7.** A call to a leaf whose extension is not yet running first-reaches that extension, by a path the client does not control (S1 found that nothing does today).
 
 ## Options
 
@@ -61,16 +62,37 @@ The driver opens a session and runs `dyn exec/start '<json>'` with `ExecRequest`
 
 An envd-resident tool for exec that calls `call_mounted` would be a live identity, so `InvokeTool` would find it with no protocol change. It reuses path 2, so R3 would have to be rebuilt inside the tool, and it sits in the roster machinery unless hidden. It is B's cost without B's clarity.
 
+## What S1 found
+
+`crates/e2e/tests/p9_delegated_route.rs` gains `no_client_route_activates_the_lazy_exec_surface_today`, run on macOS against the real `extensions/buildbuddy` package admitted through the production driver. It passes, which pins these facts (they were observed, not read):
+
+- `InvokeTool { name: "exec" }` is `NotFound ... not registered` under the revisions `buildbuddy.1` and `omp.buildbuddy.1`, so the declared parent is not a tool identity a client can reach. An earlier probe also tried `1` and an empty revision, with the same result.
+- Over 20 seconds after the Environment started, `registry.devices()` stayed at 17 devices and never held an `exec` device, so this is not a timing race.
+- `dyn exec/describe` answers `dyn: unknown MCP device ...`, and the bare `dyn` listing shows no `exec`.
+
+So the leaves are never mounted: nothing fires `extension_activate` for this extension. `trigger = "lazy"` parses to `FirstReach` ("start the child when the declared surface is first used", `crates/envd/src/exthost/lifecycle.rs`), and the declared surface is the parent `exec`, which no client can reach. `activate_control_hosts` runs at session setup (`crates/envd/src/server/session.rs:427`, `:779`, `:1064`); the S1 run shows the leaves are not mounted after it. I did not trace whether the host starts and the mount hook does not fire, or the host never starts. The other trigger spellings, `before_first_prompt` and `before_ui_input`, wait for a model prompt or a UI, which a headless delegated run does not have.
+
+This is the black hat of the provisional answers coming true: a route that dispatches to a leaf is useless while no leaf is mounted. All three options (A, B and C) need an activation step. A shell cannot find the leaf either, so C does not avoid it.
+
+## Activation: candidates for S1b
+
+- **Resolve the root from the declarations.** The route resolves the path's root (`exec`) to the admitted extension that declares it, from the manifest rows (static data, no Python), and first-reaches that extension before the catalog lookup. R2 still holds because the mapping comes from admission, not from the client. This is the natural fit for B. Open: where that mapping lives today. I did not find a table keyed by device root.
+- **An explicit activation call.** A client frame or CONTROL operation that first-reaches a named admitted extension. Smaller, but it adds a second client-visible operation next to the route.
+- **A different trigger for the mount hook.** Not recommended: the delegated backend has no prompt and no UI, so `before_first_prompt` and `before_ui_input` would not fire for it, and starting a Python host on every session just to mount leaves most sessions never call would be a cost on all of them.
+
+S1b chooses between the first two with a red test and the reading above. It does not need the owner unless it changes the manifest format.
+
 ## Decision (recommendation, not decided)
 
-Recommend **B**, cut so each step is provable:
+Recommend **B for the route, after an activation step exists**. Every option shares the activation gap found in S1, so it comes first. Cut so each step is provable:
 
-- **S0, hygiene, independent of the choice.** Delete the manifest-stripping code and its stale comment in `p9_delegated_route.rs`, and correct the two documents that still name `[requires]` as a blocker (see "The `[requires]` table" below).
-- **S1, a red test first.** An e2e test that calls the leaf through the new route and fails because the route does not exist, plus a refactor that moves the dispatch in `devices_host.rs:480-560` into one function that `dyn` and the new handler share, with no behaviour change. S1 also answers the lazy activation question.
-- **S2, the route.** The frame, the handler with `DynamicAdmission`, `EnvClient::invoke_device`, and the driver switch. The e2e test turns around: the call is accepted and reaches the leaf.
+- **S0, hygiene, independent of the choice** (PR #770). Delete the manifest-stripping code and its stale comment in `p9_delegated_route.rs`, and correct the two documents that still name `[requires]` as a blocker (see "The `[requires]` table" below).
+- **S1, the activation question, answered** (done; see "What S1 found"). A second test in `p9_delegated_route.rs` pins that no client route activates the lazy `exec` surface today, and that the shell finds no `exec` device either.
+- **S1b, an activation step.** Decide and build how a client-initiated call first-reaches an extension whose surface is declared but not yet live. The candidates are in "Activation" below. A red test first: it calls `dyn exec/describe` and expects the real handler's answer.
+- **S2, the route.** The shared dispatch function extracted from `devices_host.rs:480-560`, the frame, the handler with `DynamicAdmission`, `EnvClient::invoke_device`, and the driver switch. The S1 pin turns around.
 - **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money).
 
-If the owner declines protocol growth, **C** needs no protocol change and can ship sooner, at the cost above. **A** is not recommended: it spends R4 to save a proto field.
+If the owner declines protocol growth, **C** needs no protocol change and can ship sooner, at the cost above, but it needs S1b too. **A** is not recommended: it spends R4 to save a proto field.
 
 ## The `[requires]` table
 
