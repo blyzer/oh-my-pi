@@ -176,3 +176,141 @@ fn missing_files_stay_missing_under_a_policy() {
 	assert!(capture.err().contains("No such file or directory"), "{}", capture.err());
 	assert!(!capture.err().contains("sandbox denied"), "{}", capture.err());
 }
+
+/// Write-everything, read-nothing-beneath-one-root policy: the read refusal is
+/// the only thing between a builtin and the hidden file, so a builtin that
+/// reads around the policy is seen (the whole-root [`HiddenRoot`] would also
+/// refuse the write that follows).
+#[cfg(unix)]
+mod read_only_denial {
+	use std::{
+		fs::{self, File},
+		os::unix::fs::{OpenOptionsExt, PermissionsExt},
+		path::{Path, PathBuf},
+		sync::Arc,
+	};
+
+	use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
+
+	use super::{Fixture, SECRET};
+	use crate::{chmod::Chmod, host::run_util_with_policy, sd::Sd};
+
+	struct ReadDeny(PathBuf);
+
+	impl PathPolicy for ReadDeny {
+		fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+			if path.starts_with(&self.0) {
+				Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Read })
+			} else {
+				Ok(())
+			}
+		}
+
+		fn check_write(&self, _path: &Path) -> Result<(), PathDenied> {
+			Ok(())
+		}
+
+		fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+			if request.access == PathAccess::Read {
+				self.check_read(path)?;
+			}
+			let mut options = File::options();
+			match request.access {
+				PathAccess::Read => options.read(true),
+				PathAccess::CreateNew => options.write(true).create_new(true),
+				PathAccess::Truncate => options.write(true).create(true).truncate(true),
+				PathAccess::Append => options.append(true).create(true),
+				PathAccess::ReadWrite => options.read(true).write(true).create(true),
+				PathAccess::Write => options.write(true).create(true),
+			};
+			options
+				.custom_flags(libc::O_NOFOLLOW)
+				.mode(request.create_mode);
+			options.open(path).map_err(OpenError::from)
+		}
+	}
+
+	fn mode_of(path: &Path) -> u32 {
+		fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
+	}
+
+	/// The fixture with its hidden file at a mode no other file has.
+	fn fixture() -> Fixture {
+		let fixture = Fixture::new();
+		fs::set_permissions(fixture.root.join("hidden/secret"), fs::Permissions::from_mode(0o640))
+			.expect("secret mode");
+		fs::set_permissions(fixture.root.join("open"), fs::Permissions::from_mode(0o644))
+			.expect("open mode");
+		fixture
+	}
+
+	fn policy(fixture: &Fixture) -> Arc<ReadDeny> {
+		Arc::new(ReadDeny(fixture.root.join("hidden")))
+	}
+
+	/// Asserts a refusal that read nothing, printed nothing and changed nothing.
+	fn assert_refused_untouched(fixture: &Fixture, code: i32, out: &str, err: &str) {
+		assert_eq!(code, 1, "{err}");
+		assert_eq!(out, "", "nothing may be printed");
+		assert!(err.contains("sandbox denied read"), "{err}");
+		assert!(!out.contains(SECRET) && !err.contains(SECRET));
+		assert_eq!(
+			fs::read_to_string(fixture.root.join("hidden/secret")).expect("secret"),
+			format!("{SECRET}\n"),
+			"the hidden file's bytes are unchanged"
+		);
+		assert_eq!(mode_of(&fixture.root.join("hidden/secret")), 0o640);
+	}
+
+	#[test]
+	fn sd_preview_honours_the_read_policy() {
+		let fixture = fixture();
+		let (code, capture) = run_util_with_policy::<Sd>(
+			&["-p", "omp", "zzz", "hidden/secret"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+	}
+
+	#[test]
+	fn sd_in_place_honours_the_read_policy() {
+		let fixture = fixture();
+		let (code, capture) = run_util_with_policy::<Sd>(
+			&["omp", "zzz", "hidden/secret"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		let leftovers = fs::read_dir(fixture.root.join("hidden"))
+			.expect("hidden dir")
+			.filter_map(Result::ok)
+			.filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+			.count();
+		assert_eq!(leftovers, 0, "no temporary file is left");
+	}
+
+	#[test]
+	fn chmod_reference_honours_the_read_policy() {
+		let fixture = fixture();
+		let (code, capture) = run_util_with_policy::<Chmod>(
+			&["--reference=hidden/secret", "open"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		assert_eq!(mode_of(&fixture.root.join("open")), 0o644, "the target keeps its mode");
+
+		// The same command reads the reference once it is admitted.
+		let (code, capture) = run_util_with_policy::<Chmod>(
+			&["--reference=mirror/secret", "open"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_eq!((code, capture.err()), (0, String::new()));
+	}
+}
