@@ -184,6 +184,31 @@ fn chmod_recursive_stays_inside_the_root_through_a_swapped_link() {
 }
 
 #[test]
+fn chmod_recursive_admits_every_descendant() {
+	let tree = Tree::new();
+	let top = tree.root.join("tree");
+	fs::create_dir_all(top.join("secret")).expect("tree");
+	fs::write(top.join("open"), b"x").expect("open");
+	fs::write(top.join("secret/f"), b"x").expect("secret file");
+	set_mode(&top, 0o755);
+	set_mode(&top.join("open"), 0o644);
+	set_mode(&top.join("secret/f"), 0o644);
+	set_mode(&top.join("secret"), 0o755);
+
+	// `g+w`, not `600`: a mode that removed the search bit from `tree` would
+	// make every child fail with EACCES whatever the policy said.
+	let policy = Arc::new(WriteDeny(top.join("secret")));
+	let (code, capture) =
+		run_util_with_policy::<Chmod>(&["-R", "g+w", "tree"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied write"), "{}", capture.err());
+	assert_eq!(mode_of(&top.join("secret")), 0o755, "the denied directory is unchanged");
+	assert_eq!(mode_of(&top.join("secret/f")), 0o644, "the entry beneath it is unchanged");
+	assert_eq!(mode_of(&top.join("open")), 0o664, "the admitted sibling is changed");
+	assert_eq!(mode_of(&top), 0o775, "the admitted operand is changed");
+}
+
+#[test]
 fn rmdir_parents_stays_inside_the_root_through_a_swapped_link() {
 	let tree = Tree::new();
 	let outside_dir = tempfile::tempdir().expect("outside");
@@ -320,6 +345,30 @@ fn atomic_replace_renames_inside_the_directory_it_opened() {
 	assert!(result.is_ok(), "{result:?}");
 	assert_eq!(fs::read(tree.root.join("d.moved/f")).expect("moved"), b"new");
 	assert_eq!(fs::read(outside.join("f")).expect("outside"), b"untouched");
+}
+
+/// A policy that reads and writes anywhere except beneath one path.
+struct WriteDeny(PathBuf);
+
+impl PathPolicy for WriteDeny {
+	fn check_read(&self, _path: &Path) -> Result<(), PathDenied> {
+		Ok(())
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		if path.starts_with(&self.0) {
+			Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write })
+		} else {
+			Ok(())
+		}
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		File::open(path).map_err(OpenError::from)
+	}
 }
 
 /// A policy that reads anywhere and writes only beneath one root.
