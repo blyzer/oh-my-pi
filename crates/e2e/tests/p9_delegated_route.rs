@@ -379,10 +379,10 @@ async fn invoke_device_when_mounted(
 	for attempt in 0..40 {
 		let request = InvokeDevice {
 			invocation_id: format!("p9-device-{}-{attempt}", path.replace('/', "-")),
-			path:          path.to_owned(),
-			rev:           "buildbuddy.1".to_owned(),
-			deadline_ms:   0,
-			args:          bytes::Bytes::from(args.to_owned()),
+			path: path.to_owned(),
+			rev: "buildbuddy.1".to_owned(),
+			deadline_ms: 0,
+			args: bytes::Bytes::from(args.to_owned()),
 			..InvokeDevice::default()
 		};
 		let outcome =
@@ -433,10 +433,10 @@ async fn an_invoke_device_frame_refuses_a_root_that_is_not_listed() -> Result<()
 	for path in ["eval/anything", "ci_host/status", "nothing/at_all"] {
 		let request = InvokeDevice {
 			invocation_id: format!("p9-device-refused-{}", path.replace('/', "-")),
-			path:          path.to_owned(),
-			rev:           "buildbuddy.1".to_owned(),
-			deadline_ms:   0,
-			args:          bytes::Bytes::from_static(b"{}"),
+			path: path.to_owned(),
+			rev: "buildbuddy.1".to_owned(),
+			deadline_ms: 0,
+			args: bytes::Bytes::from_static(b"{}"),
 			..InvokeDevice::default()
 		};
 		let outcome =
@@ -447,5 +447,62 @@ async fn an_invoke_device_frame_refuses_a_root_that_is_not_listed() -> Result<()
 			"`InvokeDevice {{ path: {path:?} }}` was expected to be PermissionDenied, got {text}"
 		);
 	}
+	Ok(())
+}
+
+/// A grant narrowed with `deny_devices` cannot invoke a device, even one the
+/// server lists and that is mounted. The flag only narrows authority, as
+/// `deny_pty` does.
+#[tokio::test]
+async fn a_client_with_a_devices_denied_grant_cannot_invoke_a_device() -> Result<()> {
+	let Some((_operator, harness)) = admitted_harness().await? else {
+		return Ok(());
+	};
+	// Wait until the leaf is mounted, so the refusal below cannot be a miss.
+	invoke_device_when_mounted(&harness, "exec/describe", "{}")
+		.await?
+		.context("InvokeDevice exec/describe before the grant is narrowed")?;
+	let denied = harness
+		.client()
+		.with_invocation_grant(omp_env::InvocationGrant::unrestricted().deny_devices());
+	let request = InvokeDevice {
+		invocation_id: "p9-device-denied".to_owned(),
+		path: "exec/describe".to_owned(),
+		rev: "buildbuddy.1".to_owned(),
+		args: bytes::Bytes::from_static(b"{}"),
+		..InvokeDevice::default()
+	};
+	let outcome = within("invoke device", STEP_LIMIT, denied.invoke_device(request)).await?;
+	let text = format!("{outcome:?}");
+	assert!(
+		text.contains("PermissionDenied") && text.contains("denied by the authenticated"),
+		"a devices-denied grant was expected to be PermissionDenied, got {text}"
+	);
+	Ok(())
+}
+
+/// Arguments that are not JSON are refused before the leaf is touched.
+#[tokio::test]
+async fn an_invoke_device_frame_refuses_arguments_that_are_not_json() -> Result<()> {
+	let Some((_operator, harness)) = admitted_harness().await? else {
+		return Ok(());
+	};
+	invoke_device_when_mounted(&harness, "exec/describe", "{}")
+		.await?
+		.context("InvokeDevice exec/describe before the bad call")?;
+	let request = InvokeDevice {
+		invocation_id: "p9-device-bad-args".to_owned(),
+		path: "exec/describe".to_owned(),
+		rev: "buildbuddy.1".to_owned(),
+		args: bytes::Bytes::from_static(b"{not json"),
+		..InvokeDevice::default()
+	};
+	let outcome =
+		within("invoke device", STEP_LIMIT, harness.client().invoke_device(request)).await?;
+	let text = format!("{outcome:?}");
+	assert!(
+		text.contains("InvalidArgument"),
+		"arguments that are not JSON were expected to be InvalidArgument, got {text}"
+	);
 	Ok(())
 }
