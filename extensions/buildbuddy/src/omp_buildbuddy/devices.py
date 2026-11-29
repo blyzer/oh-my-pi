@@ -167,6 +167,6 @@ _LEAVES: tuple[MountSpec, ...] = (
 
 
 @omp.hook("extension_activate")
-async def mount_exec_leaves(_event: object) -> None:
+async def mount_exec_leaves(_event: omp.ExtensionActivateEvent, _ctx: omp.Context) -> None:
     """Mount the five delegate operations into the host dynamic device catalog."""
     await EXEC_PARENT.mount_many(*_LEAVES)

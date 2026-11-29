@@ -1157,6 +1157,16 @@ fn seal_services(
 		.collect()
 }
 
+/// The uniform-manifest static key of a frozen hook: `event/phase`, the phase
+/// lower-case. The Python registry spells it this way
+/// (`_manifest_hook_static_key`), `validate_declaration_keys` compares the
+/// manifest row against it as written, and the first-party manifests write
+/// `extension_activate/observe`. Looking the row up upper-cased made the two
+/// checks contradict each other, so no manifest with a hook row could pass.
+fn hook_static_key(hook: &FrozenHook) -> String {
+	format!("{}/{}", hook.event, hook.phase.to_ascii_lowercase())
+}
+
 fn seal_hooks(
 	manifest: &ExtensionManifest,
 	mut rows: Vec<FrozenHook>,
@@ -1180,7 +1190,7 @@ fn seal_hooks(
 	for hook in &rows {
 		let module = manifest_module_for_callback(manifest, &hook.callback.callable)?;
 		if manifest.has_uniform_declarations() && !manifest.runtime_declarations_trusted() {
-			let key = format!("{}/{}", hook.event, hook.phase.to_ascii_uppercase());
+			let key = hook_static_key(hook);
 			let declaration = manifest
 				.static_declarations()
 				.hooks
@@ -1195,9 +1205,7 @@ fn seal_hooks(
 			.static_declarations()
 			.hooks
 			.iter()
-			.find(|row| {
-				row.key.as_str() == format!("{}/{}", hook.event, hook.phase.to_ascii_uppercase())
-			})
+			.find(|row| row.key.as_str() == hook_static_key(hook))
 			.and_then(|row| row.filter.as_ref())
 		{
 			let Some(when) = hook.when.as_ref() else {

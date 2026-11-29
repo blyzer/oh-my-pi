@@ -760,6 +760,13 @@ class DeclarationRegistry:
                 (definition.precedence, definition.replaces, key)
             )
             self._device_states[key] = (True, None)
+        elif _is_dynamic_parent(declaration):
+            # A dynamic parent is projected to a soft tool, and FREEZE publishes
+            # one availability row per soft or hard tool, so it needs a state
+            # like a legacy row has (see `register_legacy_worker_tool`). Without
+            # it the sealed registry drifts from the manifest and the host is
+            # contained before any extension_activate hook can mount a leaf.
+            self._device_states[key] = (True, None)
         return declaration
 
     def register_legacy_worker_tool(
@@ -3102,6 +3109,12 @@ def _annotation_metadata(annotation: object) -> Iterable[object]:
         return
     for argument in arguments:
         yield from _annotation_metadata(argument)
+
+
+def _is_dynamic_parent(declaration: object) -> bool:
+    from .devices import DynamicDeviceParent
+
+    return isinstance(declaration, DynamicDeviceParent)
 
 
 def _tool_key(name: str, family: str, rev: int) -> _ToolKey:
