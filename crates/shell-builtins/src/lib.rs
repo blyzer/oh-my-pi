@@ -33,7 +33,7 @@ mod diff;
 mod dirname;
 #[cfg(unix)]
 mod errno;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod extra_builtin_tests;
 mod fd;
 mod find;
@@ -61,7 +61,9 @@ mod readlink;
 mod realpath;
 mod rg;
 mod rm;
+#[cfg(unix)]
 mod rmdir;
+#[cfg(unix)]
 mod sd;
 mod sed;
 mod seq;

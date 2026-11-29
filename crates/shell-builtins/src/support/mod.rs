@@ -3,6 +3,7 @@
 //!
 //! Behavior parity is defended by colocated tests.
 
+#[cfg(unix)]
 pub(crate) mod atomic_write;
 pub(crate) mod backup;
 pub(crate) mod basenc;

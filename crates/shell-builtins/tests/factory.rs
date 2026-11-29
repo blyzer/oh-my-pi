@@ -131,7 +131,7 @@ fn slice_three_offers_rmdir_chmod_and_sd() {
 	let expected: &[&str] = if cfg!(unix) {
 		&["chmod", "rmdir", "sd"]
 	} else {
-		&["rmdir", "sd"]
+		&[]
 	};
 	assert_eq!(OFFERED_EXTRAS, expected);
 	for name in expected {

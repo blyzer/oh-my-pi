@@ -152,7 +152,6 @@ fn verbose(host: &mut Host, dir: &OsStr) {
 /// a directory swapped for a link after the admission cannot redirect it. The
 /// entry's own link is not followed either: `rmdir link` fails with
 /// `ENOTDIR`, as in POSIX.
-#[cfg(unix)]
 fn rmdir(host: &Host, dir: &OsStr) -> io::Result<()> {
 	reject_dot_component(host, dir)?;
 	// Linux refuses `rmdir("link/")` with `ENOTDIR`; elsewhere the trailing
@@ -168,17 +167,10 @@ fn rmdir(host: &Host, dir: &OsStr) -> io::Result<()> {
 	site.dir.unlink_at(&site.name, true)
 }
 
-/// Removes the empty directory `dir` once the host's policy admits it.
-#[cfg(not(unix))]
-fn rmdir(host: &Host, dir: &OsStr) -> io::Result<()> {
-	fs::remove_dir(host.ensure_writable(dir)?)
-}
-
 /// POSIX `rmdir(2)` refuses a final `.` (`EINVAL`) or `..` (`ENOTEMPTY`) once
 /// the directory holding it resolves. Resolving them to the directory they
 /// stand for, as [`Host::open_write_site`] does for other mutations, would
 /// make `rmdir e/.` remove `e` and `rmdir x/..` the working directory.
-#[cfg(unix)]
 fn reject_dot_component(host: &Host, dir: &OsStr) -> io::Result<()> {
 	use std::os::unix::ffi::OsStrExt;
 
@@ -397,7 +389,6 @@ mod tests {
 		assert!(!root.join("e").exists());
 	}
 
-	#[cfg(unix)]
 	#[test]
 	fn symlink_without_slash_is_not_a_directory() {
 		let (_d, root) = tempdir();
@@ -411,7 +402,6 @@ mod tests {
 
 	/// Linux refuses `rmdir("l/")` with ENOTDIR and GNU explains why; macOS
 	/// removes the target directory.
-	#[cfg(unix)]
 	#[test]
 	fn symlink_with_trailing_slash_follows_platform() {
 		let (_d, root) = tempdir();
@@ -460,49 +450,5 @@ mod tests {
 			(0, String::new(), String::new())
 		);
 		assert!(root.join("e").exists());
-	}
-
-	#[cfg(windows)]
-	#[test]
-	fn normalized_operands_do_not_remove_another_directory() {
-		for operand in ["e.", "e ", "e./child"] {
-			let (dir, root) = tempdir();
-			fs::create_dir(root.join("e")).unwrap();
-			if operand == "e./child" {
-				fs::create_dir(root.join("e/child")).unwrap();
-			}
-			fs::create_dir(root.join("victim")).unwrap();
-			for cwd in [root.as_path(), dir.path()] {
-				assert_eq!(run(cwd, &[operand]).0, 1, "{operand}");
-				assert!(root.join("e").is_dir(), "{operand}");
-				if operand == "e./child" {
-					assert!(root.join("e/child").is_dir(), "{operand}");
-				}
-				assert!(root.join("victim").is_dir(), "{operand}");
-			}
-		}
-	}
-
-	/// A verbatim cwd is accessed literally, so its trailing-dot components
-	/// must not make every relative operand unremovable.
-	#[cfg(windows)]
-	#[test]
-	fn verbatim_cwd_components_are_not_scanned() {
-		let (_dir, root) = tempdir();
-		let literal = root.join("literal.");
-		fs::create_dir(&literal).unwrap();
-		fs::create_dir(literal.join("child")).unwrap();
-		assert_eq!(run(&literal, &["child"]), (0, String::new(), String::new()));
-		assert!(!literal.join("child").exists());
-	}
-
-	#[cfg(windows)]
-	#[test]
-	fn explicit_verbatim_operands_keep_literal_trailing_dots() {
-		let (_dir, root) = tempdir();
-		let literal = root.join("literal.");
-		fs::create_dir(&literal).unwrap();
-		assert_eq!(run(&root, &[literal.to_str().unwrap()]).0, 0);
-		assert!(!literal.exists());
 	}
 }

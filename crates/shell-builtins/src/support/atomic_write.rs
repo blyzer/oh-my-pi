@@ -47,7 +47,6 @@ pub(crate) fn replace(host: &Host, target: &Path, contents: &[u8], tag: &str) ->
 
 /// [`replace`], running `between` after the temporary file is complete and
 /// before the rename, which is where a race would strike.
-#[cfg(unix)]
 pub(crate) fn replace_inner(
 	host: &Host,
 	target: &Path,
@@ -61,7 +60,6 @@ pub(crate) fn replace_inner(
 /// [`replace_inner`], also running `before_write` with the temporary file just
 /// before the contents are written to it, which is the moment its mode decides
 /// who can read them.
-#[cfg(unix)]
 pub(crate) fn replace_observed(
 	host: &Host,
 	target: &Path,
@@ -114,37 +112,6 @@ pub(crate) fn replace_observed(
 	let result = write_and_swap(&site, &temp_name, temp, contents, before_write, between);
 	if result.is_err() {
 		let _ = site.dir.unlink_at(&temp_name, false);
-	}
-	result
-}
-
-/// [`replace`], running `between` after the temporary file is complete and
-/// before the rename. Where there is no descriptor-relative directory walk the
-/// admitted path is used as it is.
-#[cfg(not(unix))]
-pub(crate) fn replace_inner(
-	host: &Host,
-	target: &Path,
-	contents: &[u8],
-	tag: &str,
-	between: impl FnOnce(),
-) -> io::Result<()> {
-	let target = host.ensure_writable(target)?;
-	let dir = target.parent().unwrap_or(Path::new("."));
-	let base = target.file_name().unwrap_or(OsStr::new(tag));
-	let (temp_name, mut temp) = create_sibling_temp(host, dir, base, tag)?;
-	let temp_path = dir.join(&temp_name);
-	let result = (|| {
-		temp.write_all(contents)?;
-		if let Ok(metadata) = std::fs::metadata(&target) {
-			temp.set_permissions(metadata.permissions())?;
-		}
-		drop(temp);
-		between();
-		std::fs::rename(&temp_path, &target)
-	})();
-	if result.is_err() {
-		let _ = std::fs::remove_file(&temp_path);
 	}
 	result
 }
