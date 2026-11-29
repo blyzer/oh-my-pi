@@ -216,19 +216,16 @@ async fn the_shipped_extension_mounts_its_exec_leaves() -> Result<()> {
 	Ok(())
 }
 
-/// The next gap, pinned: the shell finds the mounted leaf, but cannot run it.
-/// `DeviceInvokeRequest` carries the leaf's `path`, and `WorkerDeviceInvoker`
-/// opens the worker call by the parent's name and revision alone
-/// (`ExtHostToolCall` has no path field), so the call reaches the parent's tool
-/// handler, which refuses ("is a dynamic device parent"). The only dispatch
-/// that carries a leaf path to the extension is `omp.devices.call` over CONTROL
-/// (`DeviceControlFactory::call_mounted`).
+/// A shell `dyn` call runs a mounted worker leaf in the extension, not the
+/// parent's refusing handler. `exec/describe` answers from static data and
+/// sends nothing over the network.
 ///
-/// This pins today's behaviour. When a route that dispatches a mounted worker
-/// leaf exists, turn this around so `dyn exec/describe` answers from the real
-/// handler (`"backend": "buildbuddy"`, static data, no network).
+/// This was red because `WorkerDeviceInvoker` opened the worker call by the
+/// parent's name and revision alone: `ExtHostToolCall` had no leaf path, so
+/// the call reached the parent's tool handler, which refuses ("is a dynamic
+/// device parent").
 #[tokio::test]
-async fn a_shell_dyn_call_finds_the_exec_leaf_but_cannot_run_it_today() -> Result<()> {
+async fn a_shell_dyn_call_runs_the_mounted_exec_leaf() -> Result<()> {
 	let Some((_operator, harness)) = admitted_harness().await? else {
 		return Ok(());
 	};
@@ -254,14 +251,9 @@ async fn a_shell_dyn_call_finds_the_exec_leaf_but_cannot_run_it_today() -> Resul
 		tokio::time::sleep(Duration::from_millis(250)).await;
 	}
 	assert!(
-		output.contains("is a dynamic device parent"),
-		"`dyn exec/describe` was expected to find the leaf and be refused by the parent's handler, \
-		 got: {output}"
-	);
-	assert!(
-		!output.contains("\"backend\""),
-		"the real handler answered, so the gap is closed and this test must be turned around: \
-		 {output}"
+		output.contains("\"backend\"") && output.contains("buildbuddy"),
+		"`dyn exec/describe` did not reach the extension's leaf handler (it answers with \
+		 `\"backend\": \"buildbuddy\"`); got: {output}"
 	);
 	Ok(())
 }
