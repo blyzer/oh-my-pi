@@ -821,16 +821,21 @@ waits, todos); nothing in this repository depends on a particular plugin.
   what one check would tell.
 - Bound every spawn: a fixed number of agents and a token budget. Report what
   was spent.
-- Stop and ask the user at: an ADR "Owner questions" item; a wire, protocol
-  or schema change; credentials, keys or money (a live BuildBuddy run); a
-  push to a protected branch, a merge, or a deletion not authorized; and any
-  work outside the requested slice.
-- A choice the agent makes for the owner is provisional. Record it in the ADR
-  under "Provisional answers" with who decided and why, keep its `STATUS.md`
-  row at "not owner-reviewed", and leave the owner free to overturn it.
-- Weigh open design choices from several viewpoints (for example the
-  `six-thinking-hats` skill, when installed) and write the verdict down;
-  never decide them silently.
+- The owner delegates the ADR's "Owner questions", and design choices such as
+  a wire, protocol or schema change, to a structured review. Run two passes
+  and write both down: one weighing the choice from several viewpoints (for
+  example the `six-thinking-hats` skill, when installed), and one by
+  fresh-context reviewers that read the draft and the source without this
+  conversation (for example the Elephant-Goldfish Model, when installed). Then
+  proceed on the verdict.
+- That verdict is provisional. Record it in the ADR under "Provisional
+  answers" with who decided and why, keep its `STATUS.md` row at "not
+  owner-reviewed", build so the work survives a different answer, and leave
+  the owner free to overturn it.
+- Stop and ask the user at: credentials, keys or money (a live BuildBuddy
+  run); a push to a protected branch, a merge, or a deletion not authorized;
+  work outside the requested slice; and a choice the reviewers split on or
+  that a later commit cannot undo.
 
 
 ### Verification policy
