@@ -1,6 +1,6 @@
-# ci — dyn `ci/*` catalog owner (ADR 0049)
+# ci — dyn `ci_host/*` catalog owner (ADR 0049)
 
-Thin Python extension that **owns** the `ci/<op>` device mounts and dispatches
+Thin Python extension that **owns** the `ci_host/<op>` device mounts and dispatches
 each call by provider host (`run.provider.id`) to:
 
 | Backend package | Hosts |
@@ -10,15 +10,15 @@ each call by provider host (`run.provider.id`) to:
 
 Adapter env `GITHUB_HOST` / `GITLAB_HOST` join the Dyn CI arm automatically
 via the same envd `ForgeDynHosts` claim set as forge. `DynCiAdapter` calls
-fixed paths (`ci/status`, `ci/log_stream`, `ci/capabilities`, …). A second
+fixed paths (`ci_host/status`, `ci_host/log_stream`, `ci_host/capabilities`, …). A second
 extension must **not** also mount those leaves — that is why mounts live
 here, not under `omp.github` / `omp.gitlab`.
 
 ## Mounted leaves
 
-- `ci/capabilities` — production ceiling (`log_stream` only; status always allowed)
-- `ci/status` — Actions / GitLab pipeline → `Pipeline`
-- `ci/log_stream` — job log (or concatenated failed-job logs) → `LogPage`
+- `ci_host/capabilities` — production ceiling (`log_stream` only; status always allowed)
+- `ci_host/status` — Actions / GitLab pipeline → `Pipeline`
+- `ci_host/log_stream` — job log (or concatenated failed-job logs) → `LogPage`
 
 Unmounted: `artifacts`, `cancel`, `rerun_failed`, `rerun_job`, `trigger`,
 `play_manual` → `CiError::Unavailable` via the live client.

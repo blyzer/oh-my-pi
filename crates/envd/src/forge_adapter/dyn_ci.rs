@@ -1,8 +1,8 @@
 //! Dyn `ci/*` device bridge (ADR 0049 follow-up to D2.3).
 //!
 //! T2 extensions implement [`omp_ci::CiHost`] by mounting dyn devices at
-//! `ci/<op>` (snake_case [`omp_ci::CiOp`], plus `ci/capabilities`) and
-//! answering `omp.devices.call`. This module is the in-core half: a
+//! `ci_host/<op>` (snake_case [`omp_ci::CiOp`], plus `ci_host/capabilities`)
+//! and answering `omp.devices.call`. This module is the in-core half: a
 //! [`DynCiAdapter`] that dispatches each [`CiHost`] method to those paths.
 //! [`CiBackend`] is a Dyn-only type alias so the production
 //! [`super::ci_router`] stays unboxed over [`CiHost`] futures.
@@ -34,39 +34,44 @@ pub const CI_DYN_HOST: &str = "gitlab.com";
 /// [`LiveCiDeviceClient`] as [`CI_DYN_HOST`].
 pub const CI_GITHUB_HOST: &str = "github.com";
 
-/// Device paths under `ci/*`.
+/// Root of the mounted CI devices. It is not `ci`: that is the native tool, and
+/// production registry assembly rejects a second tool of the same name, so the
+/// extension's dynamic parent is `ci_host` (the `CiHost` it implements).
+pub const CI_DEVICE_ROOT: &str = "ci_host";
+
+/// Device paths under `ci_host/*`.
 ///
 /// Primary paths match [`CiOp`] snake_case. [`CiHost::capabilities`] is not a
 /// [`CiOp`] and uses [`paths::CAPABILITIES`].
 pub mod paths {
 	/// Not a [`CiOp`] → [`CiHost::capabilities`].
-	pub const CAPABILITIES: &str = "ci/capabilities";
+	pub const CAPABILITIES: &str = "ci_host/capabilities";
 	/// [`CiOp::Status`] → [`CiHost::status`].
-	pub const STATUS: &str = "ci/status";
+	pub const STATUS: &str = "ci_host/status";
 	/// [`CiOp::Artifacts`] → [`CiHost::artifacts`].
-	pub const ARTIFACTS: &str = "ci/artifacts";
+	pub const ARTIFACTS: &str = "ci_host/artifacts";
 	/// [`CiOp::LogStream`] → [`CiHost::log_stream`].
-	pub const LOG_STREAM: &str = "ci/log_stream";
+	pub const LOG_STREAM: &str = "ci_host/log_stream";
 	/// [`CiOp::Cancel`] → [`CiHost::cancel`].
-	pub const CANCEL: &str = "ci/cancel";
+	pub const CANCEL: &str = "ci_host/cancel";
 	/// [`CiOp::RerunFailed`] → [`CiHost::rerun_failed`].
-	pub const RERUN_FAILED: &str = "ci/rerun_failed";
+	pub const RERUN_FAILED: &str = "ci_host/rerun_failed";
 	/// [`CiOp::RerunJob`] → [`CiHost::rerun_job`].
-	pub const RERUN_JOB: &str = "ci/rerun_job";
+	pub const RERUN_JOB: &str = "ci_host/rerun_job";
 	/// [`CiOp::Trigger`] → [`CiHost::trigger`].
-	pub const TRIGGER: &str = "ci/trigger";
+	pub const TRIGGER: &str = "ci_host/trigger";
 	/// [`CiOp::PlayManual`] → [`CiHost::play_manual`].
-	pub const PLAY_MANUAL: &str = "ci/play_manual";
+	pub const PLAY_MANUAL: &str = "ci_host/play_manual";
 }
 
-/// `ci/<CiOp snake_case>` for one operation.
+/// `ci_host/<CiOp snake_case>` for one operation.
 #[inline]
 #[must_use]
 pub fn ci_device_path(op: CiOp) -> Str {
-	omp_core::sf!("ci/{}", op.into_str())
+	omp_core::sf!("{CI_DEVICE_ROOT}/{}", op.into_str())
 }
 
-/// Invokes one mounted `ci/<op>` dyn device.
+/// Invokes one mounted `ci_host/<op>` dyn device.
 ///
 /// Production uses [`LiveCiDeviceClient`] (catalog / `omp.devices.call`).
 /// Tests may inject a fake. The trait returns an unboxed future;
@@ -95,19 +100,19 @@ pub trait CiDeviceInvoker: Send + Sync + 'static {
 	) -> Pin<Box<dyn Future<Output = Result<Value, CiError>> + Send + '_>>;
 }
 
-/// Maps a `ci/<op>` path to a [`CiOp`] for error reporting.
+/// Maps a `ci_host/<op>` path to a [`CiOp`] for error reporting.
 ///
 /// Unknown paths (including [`paths::CAPABILITIES`]) fall back to
 /// [`CiOp::Status`].
 #[must_use]
 pub fn ci_op_for_path(path: &str) -> CiOp {
 	path
-		.strip_prefix("ci/")
+		.strip_prefix("ci_host/")
 		.and_then(|name| name.parse().ok())
 		.unwrap_or(CiOp::Status)
 }
 
-/// Live production [`CiDeviceClient`]: dispatches mounted `ci/*` devices.
+/// Live production [`CiDeviceClient`]: dispatches mounted `ci_host/*` devices.
 ///
 /// Holds a late-bound [`CiDeviceInvoker`]. Until [`Self::bind`] installs one
 /// (or after [`Self::unbind`]), every call returns
@@ -169,7 +174,7 @@ impl CiDeviceClient for UnavailableCiClient {
 	}
 }
 
-/// [`CiHost`] that dispatches each method to a `ci/<op>` dyn device.
+/// [`CiHost`] that dispatches each method to a `ci_host/<op>` dyn device.
 #[derive(Clone)]
 pub struct DynCiAdapter<C> {
 	client: C,
@@ -364,7 +369,7 @@ mod tests {
 				paths::CAPABILITIES => Ok(serde_json::to_value(dyn_caps()).expect("caps")),
 				other => {
 					let op = other
-						.strip_prefix("ci/")
+						.strip_prefix("ci_host/")
 						.and_then(|name| name.parse().ok())
 						.unwrap_or(CiOp::Status);
 					Err(CiError::Unsupported { op })

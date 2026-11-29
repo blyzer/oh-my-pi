@@ -908,7 +908,7 @@ mod tests {
 		> {
 			use omp_ci::Capabilities;
 			let result = match path {
-				"ci/capabilities" => {
+				"ci_host/capabilities" => {
 					Ok(serde_json::to_value(Capabilities { log_stream: true, ..Capabilities::none() })
 						.expect("caps"))
 				},
@@ -995,7 +995,7 @@ mod tests {
 				self.calls.lock().push(path.to_owned());
 				let host = CI_GITHUB_HOST;
 				let result = match path {
-					"ci/status" => {
+					"ci_host/status" => {
 						let pipeline = Pipeline::new(
 							CiProvider::try_new(host).unwrap(),
 							"42",
@@ -1005,7 +1005,7 @@ mod tests {
 						);
 						Ok(serde_json::to_value(pipeline).expect("pipeline"))
 					},
-					"ci/log_stream" => {
+					"ci_host/log_stream" => {
 						let page = LogPage::new(
 							RunRef::try_new(CiProvider::try_new(host).unwrap(), "42", Some(Str::new("7")))
 								.unwrap(),
@@ -1035,7 +1035,7 @@ mod tests {
 		let page = router.log_stream(&scoped).await.expect("log via dyn");
 		assert_eq!(page.text.as_str(), "boom\n");
 		assert_eq!(hits.load(Ordering::SeqCst), 2);
-		assert_eq!(calls.lock().as_slice(), ["ci/status", "ci/log_stream"]);
+		assert_eq!(calls.lock().as_slice(), ["ci_host/status", "ci_host/log_stream"]);
 	}
 
 	#[cfg(feature = "cap-forge")]

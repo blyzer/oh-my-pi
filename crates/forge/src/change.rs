@@ -212,7 +212,7 @@ impl CheckoutRequest {
 
 /// Vendor data a forge adapter returns before core runs the checkout.
 ///
-/// Dyn `forge/change_request_checkout` devices serialize this shape. Core
+/// Dyn `forge_host/change_request_checkout` devices serialize this shape. Core
 /// fills [`CheckoutReceipt::worktree`] after fetch + worktree creation under
 /// the repository mutation lock (ADR 0049 D2.4). This plan never carries a
 /// worktree path.
@@ -270,9 +270,10 @@ pub struct PushRequest {
 
 /// Vendor data a forge adapter returns before core pushes.
 ///
-/// Dyn `forge/change_request_push` devices serialize this shape. Core still
-/// owns the worktree, mutation lock, and `omp-vcs` push. Lease expected-head
-/// comes from core's checkout metadata when `force_with_lease` is set.
+/// Dyn `forge_host/change_request_push` devices serialize this shape. Core
+/// still owns the worktree, mutation lock, and `omp-vcs` push. Lease
+/// expected-head comes from core's checkout metadata when `force_with_lease` is
+/// set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PushPrep {
 	/// Repository that owns the change request.

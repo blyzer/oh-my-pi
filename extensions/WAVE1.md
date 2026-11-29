@@ -7,24 +7,24 @@ maintainers / this tree.
 
 | Extension | Role | ADR |
 |---|---|---|
-| **forge** | Sole `forge/*` catalog owner; host-dispatches to GitHub / GitLab backends | [0049](../docs/adr/0049-tiered-integration-architecture.md), [schema](../docs/adr/0049-forge-dyn-device-schema.md) |
-| **ci** | Sole `ci/*` catalog owner; host-dispatches to GitHub Actions / GitLab CI | [schema](../docs/adr/0049-ci-dyn-device-schema.md) |
-| **github** | GitHub T2 forge + Actions backend (`omp_github`) via dyn `forge/*` / `ci/*` | same |
-| **gitlab** | GitLab T2 forge + CI backend (`omp_gitlab`) via dyn `forge/*` / `ci/*` | same |
+| **forge** | Sole `forge_host/*` catalog owner; host-dispatches to GitHub / GitLab backends | [0049](../docs/adr/0049-tiered-integration-architecture.md), [schema](../docs/adr/0049-forge-dyn-device-schema.md) |
+| **ci** | Sole `ci_host/*` catalog owner; host-dispatches to GitHub Actions / GitLab CI | [schema](../docs/adr/0049-ci-dyn-device-schema.md) |
+| **github** | GitHub T2 forge + Actions backend (`omp_github`) via dyn `forge_host/*` / `ci_host/*` | same |
+| **gitlab** | GitLab T2 forge + CI backend (`omp_gitlab`) via dyn `forge_host/*` / `ci_host/*` | same |
 
-**Mount collision (forge):** `DynForgeAdapter` calls fixed paths `forge/<op>`.
+**Mount collision (forge):** `DynForgeAdapter` calls fixed paths `forge_host/<op>`.
 Only [`forge/`](forge/) (`omp.forge`) declares the `forge` parent and mounts
 leaves. [`github/`](github/) and [`gitlab/`](gitlab/) are backends — no
 competing `forge` parent.
 
-**Mount collision (ci):** `DynCiAdapter` calls fixed paths `ci/<op>`. Only
+**Mount collision (ci):** `DynCiAdapter` calls fixed paths `ci_host/<op>`. Only
 [`ci/`](ci/) (`omp.ci`) declares the `ci` parent and mounts leaves. Backends
 live under `omp_github.ci` / `omp_gitlab.ci` — no competing `ci` parent.
 
 **D2.8 progress:** read-path + write-create adapter bodies for **both** GitLab
 and GitHub, plus live `ForgeDeviceClient` wiring. Mapping unit tests cover
 fixture → `ChangeRequest`/`Issue` shapes and draft → create bodies. Mounted
-creates: `forge/change_request_create`, `forge/issue_create`. **`gitlab.com`
+creates: `forge_host/change_request_create`, `forge_host/issue_create`. **`gitlab.com`
 and `github.com` are registered on the dyn forge arm** (same bound client).
 **DONE:** self-hosted host registration + adapter host-claim discovery via
 `sv_forge_dyn_hosts` + adapter env `GITLAB_HOST` / `GITHUB_HOST`
@@ -32,11 +32,11 @@ and `github.com` are registered on the dyn forge arm** (same bound client).
 `GITHUB_HOST` joins Dyn automatically). SessionHost bound-client threading for
 `forge@1` / numbered `pr://` is DONE. **DONE:** Dyn checkout/push (D2.4) —
 plan / push-prep from adapters, core `forge_worktree`. **DONE:** GitHub T2
-read+create via dyn. **DONE:** `ci/*` dyn bridge + T2 CI extension body
+read+create via dyn. **DONE:** `ci_host/*` dyn bridge + T2 CI extension body
 (`extensions/ci/` mounts `status` / `log_stream` / `capabilities`; Actions +
 GitLab CI backends). **`github.com` and `gitlab.com` CI are on the Dyn arm**
 (same bound `LiveCiDeviceClient`; caps `log_stream` only). **DONE:** search
-leaves (`forge/search_change_requests`, `forge/search_issues`) + list-URL /
+leaves (`forge_host/search_change_requests`, `forge_host/search_issues`) + list-URL /
 `ForgeResolver` parity via `ForgeHost::search` (cached without etag).
 **DONE:** in-core `github.rs` / `GithubService` / Github forge+CI adapters
 deleted; forge/CI routers are Dyn-only. **DONE:** `github_url.rs`

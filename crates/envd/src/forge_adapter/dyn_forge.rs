@@ -38,57 +38,63 @@ pub const GITLAB_HOST: &str = "gitlab.com";
 /// Same bound [`LiveForgeDeviceClient`] as [`GITLAB_HOST`].
 pub const GITHUB_DYN_HOST: &str = "github.com";
 
-/// Device paths under `forge/*`.
+/// Root of the mounted forge devices. It is not `forge`: that is the native
+/// tool, and production registry assembly rejects a second tool of the same
+/// name, so the extension's dynamic parent is `forge_host` (the `ForgeHost` it
+/// implements).
+pub const FORGE_DEVICE_ROOT: &str = "forge_host";
+
+/// Device paths under `forge_host/*`.
 ///
 /// Primary paths match [`ForgeOp`] snake_case. Two [`ForgeHost`] methods share
 /// an op for approval but have distinct device paths so an extension can
 /// implement them separately.
 pub mod paths {
 	/// [`ForgeOp::RepoView`] → [`ForgeHost::view_repo`].
-	pub const REPO_VIEW: &str = "forge/repo_view";
+	pub const REPO_VIEW: &str = "forge_host/repo_view";
 	/// [`ForgeOp::FileRead`] → [`ForgeHost::read_file`].
-	pub const FILE_READ: &str = "forge/file_read";
+	pub const FILE_READ: &str = "forge_host/file_read";
 	/// [`ForgeOp::ChangeRequestView`] → [`ForgeHost::view_change_request`].
-	pub const CHANGE_REQUEST_VIEW: &str = "forge/change_request_view";
+	pub const CHANGE_REQUEST_VIEW: &str = "forge_host/change_request_view";
 	/// Same mutation class as [`ForgeOp::ChangeRequestView`] →
 	/// [`ForgeHost::change_request_diff`].
-	pub const CHANGE_REQUEST_DIFF: &str = "forge/change_request_diff";
+	pub const CHANGE_REQUEST_DIFF: &str = "forge_host/change_request_diff";
 	/// [`ForgeOp::IssueView`] → [`ForgeHost::view_issue`].
-	pub const ISSUE_VIEW: &str = "forge/issue_view";
+	pub const ISSUE_VIEW: &str = "forge_host/issue_view";
 	/// Shares [`ForgeOp::ChangeRequestView`] or [`ForgeOp::IssueView`] with
 	/// `kind` in the args → [`ForgeHost::list_comments`].
-	pub const LIST_COMMENTS: &str = "forge/list_comments";
+	pub const LIST_COMMENTS: &str = "forge_host/list_comments";
 	/// [`ForgeOp::ListChecks`] → [`ForgeHost::list_checks`].
-	pub const LIST_CHECKS: &str = "forge/list_checks";
+	pub const LIST_CHECKS: &str = "forge_host/list_checks";
 	/// [`ForgeOp::SearchChangeRequests`] (sibling search ops use
 	/// [`super::forge_device_path`]).
-	pub const SEARCH_CHANGE_REQUESTS: &str = "forge/search_change_requests";
+	pub const SEARCH_CHANGE_REQUESTS: &str = "forge_host/search_change_requests";
 	/// [`ForgeOp::SearchIssues`].
-	pub const SEARCH_ISSUES: &str = "forge/search_issues";
+	pub const SEARCH_ISSUES: &str = "forge_host/search_issues";
 	/// [`ForgeOp::SearchCode`].
-	pub const SEARCH_CODE: &str = "forge/search_code";
+	pub const SEARCH_CODE: &str = "forge_host/search_code";
 	/// [`ForgeOp::SearchCommits`].
-	pub const SEARCH_COMMITS: &str = "forge/search_commits";
+	pub const SEARCH_COMMITS: &str = "forge_host/search_commits";
 	/// [`ForgeOp::SearchRepos`].
-	pub const SEARCH_REPOS: &str = "forge/search_repos";
+	pub const SEARCH_REPOS: &str = "forge_host/search_repos";
 	/// [`ForgeOp::ChangeRequestCreate`].
-	pub const CHANGE_REQUEST_CREATE: &str = "forge/change_request_create";
+	pub const CHANGE_REQUEST_CREATE: &str = "forge_host/change_request_create";
 	/// [`ForgeOp::ChangeRequestCheckout`].
-	pub const CHANGE_REQUEST_CHECKOUT: &str = "forge/change_request_checkout";
+	pub const CHANGE_REQUEST_CHECKOUT: &str = "forge_host/change_request_checkout";
 	/// [`ForgeOp::ChangeRequestPush`].
-	pub const CHANGE_REQUEST_PUSH: &str = "forge/change_request_push";
+	pub const CHANGE_REQUEST_PUSH: &str = "forge_host/change_request_push";
 	/// [`ForgeOp::IssueCreate`].
-	pub const ISSUE_CREATE: &str = "forge/issue_create";
+	pub const ISSUE_CREATE: &str = "forge_host/issue_create";
 }
 
-/// `forge/<ForgeOp snake_case>` for one operation.
+/// `forge_host/<ForgeOp snake_case>` for one operation.
 #[inline]
 #[must_use]
 pub fn forge_device_path(op: ForgeOp) -> Str {
-	omp_core::sf!("forge/{}", op.into_str())
+	omp_core::sf!("{FORGE_DEVICE_ROOT}/{}", op.into_str())
 }
 
-/// Invokes one mounted `forge/<op>` dyn device.
+/// Invokes one mounted `forge_host/<op>` dyn device.
 ///
 /// Production uses [`LiveForgeDeviceClient`] (catalog / `omp.devices.call`).
 /// Tests may inject a fake. The trait returns an unboxed future;
@@ -121,16 +127,17 @@ pub trait ForgeDeviceInvoker: Send + Sync + 'static {
 	) -> Pin<Box<dyn Future<Output = Result<Value, ForgeError>> + Send + '_>>;
 }
 
-/// Maps a `forge/<op>` path to a [`ForgeOp`] for error reporting.
+/// Maps a `forge_host/<op>` path to a [`ForgeOp`] for error reporting.
 #[must_use]
 pub fn forge_op_for_path(path: &str) -> ForgeOp {
 	path
-		.strip_prefix("forge/")
+		.strip_prefix("forge_host/")
 		.and_then(|name| name.parse().ok())
 		.unwrap_or(ForgeOp::RepoView)
 }
 
-/// Live production [`ForgeDeviceClient`]: dispatches mounted `forge/*` devices.
+/// Live production [`ForgeDeviceClient`]: dispatches mounted `forge_host/*`
+/// devices.
 ///
 /// Holds a late-bound [`ForgeDeviceInvoker`]. Until [`Self::bind`] installs one
 /// (or after [`Self::unbind`]), every call returns
@@ -555,7 +562,7 @@ mod tests {
 				},
 				other => {
 					let op = other
-						.strip_prefix("forge/")
+						.strip_prefix("forge_host/")
 						.and_then(|name| name.parse().ok())
 						.unwrap_or(ForgeOp::RepoView);
 					Err(ForgeError::Unsupported { op })
