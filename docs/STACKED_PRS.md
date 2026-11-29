@@ -38,12 +38,48 @@ Anything not yet seen to work here is marked **unverified**.
 - **Never close and reopen a pull request in a stack** to refresh it. A reopened pull request revokes the
   admission of the CI run in flight and its macOS jobs fail with `parent admission revoked`. Push, or run
   `gh stack sync`, instead.
-- **Merge from the bottom.** After a layer merges, run `gh stack sync` so the next layer is rebased and
-  retargeted to `omp2`. Do not merge a layer while the one below it is open.
+- **Land from the bottom.** After a layer lands, run `gh stack sync` so the next layer is retargeted to
+  `omp2`. Its commits are the ones already on `omp2`, so the rebase has nothing to change. Do not land a
+  layer while the one below it is open.
 - **Start from a clean tree and commit before `sync` or `rebase`.** Both rewrite branches.
-- **Merge with a squash**, as the repository does everywhere. Compare the merged commit before deleting a branch.
-- `omp2` takes no direct commits or pushes (see `docs/BRANCH_PROTECTION.md`). `sync` only fast-forwards the local trunk.
+- **Land by fast-forward, never by squash or rebase.** Both make a commit CI never ran and rewrite the
+  layers above, which then need a rebase and a second CI run. See the next section.
+- A fast-forward is a direct push to `omp2`. Only the Admin bypass in the ruleset allows it
+  (`docs/BRANCH_PROTECTION.md`). `sync` only fast-forwards the local trunk.
 - The `commit-msg` hook still applies to every layer: subject at most 72 characters.
+
+## Landing by fast-forward
+
+Land a layer by pushing its head commit to `omp2` as it is. The SHA and the tree stay the ones CI ran, so
+the layer above needs no rebase and no new run, and `Pushed tree already verified` finds a green run for the
+pushed tree and skips the macOS jobs. GitHub has no fast-forward button: a merge commit, a squash and a
+rebase each make a new commit.
+
+```
+scripts/ff_merge.py <pr>          # dry run: what blocks, what it noted
+scripts/ff_merge.py <pr> --yes    # pushes the head to omp2 when nothing blocks
+```
+
+The push skips the required checks, because the ruleset's bypass skips them. The script puts them back. It
+refuses unless:
+
+- the pull request is open, not a draft, and based on `omp2`;
+- every check the ruleset requires has passed, or been skipped, on that exact commit;
+- `omp2` is an ancestor of the head. If another pull request landed first, a fast-forward is impossible:
+  rebase, let CI run again, and try again. Land one layer at a time, in order.
+
+It notes and does not block on a commit that is not signed, and on a tree CI did not record as proved. A
+fast-forward keeps each commit as written, so a signed commit lands signed and an unsigned one lands unsigned.
+To sign with an SSH key, once per clone:
+
+```
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/id_ed25519.pub
+git config commit.gpgsign true
+```
+
+and add the same public key to GitHub as a signing key. Signing shows who made a commit. It does not show
+that the tests passed on Linux; only a CI run does.
 
 ## CI on upper layers
 
@@ -57,7 +93,7 @@ when they were stacked by hand. Expect the full run on a layer after it is retar
 These come from the tool's help text and have not been seen on this repository yet:
 
 - That GitHub's stacked pull requests are enabled for `blyzer/oh-my-pi`. `gh stack submit` fails with a clear error if they are not.
-- That `gh stack sync` rebases the next layer correctly after the layer below is squash-merged.
+- That `gh stack sync` leaves the next layer's commits unchanged after the layer below lands by fast-forward.
 - That changing a base branch through `submit` leaves the CI admission of the open runs intact.
 - Behaviour with required checks and the `omp2` ruleset on an upper layer.
 
