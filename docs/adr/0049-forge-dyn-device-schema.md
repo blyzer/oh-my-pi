@@ -1,18 +1,20 @@
-# Dyn `forge/*` device schema (ADR 0049 D2.3)
+# Dyn `forge_host/*` device schema (ADR 0049 D2.3)
+
+> **Root renamed.** The mounted devices were first specified under `forge/*`. They live under `forge_host/*`: the extension's dynamic parent is a worker tool, production registry assembly rejects a worker tool named like the native `forge` tool (`duplicate production tool name`), and that failed the whole Environment's open. Only the root changed; the operations and schemas below are as specified. The extension's parent family is `forge`, because the host rejects a mount under an empty family.
 
 Source of truth for the T2 forge device bridge. Rustdoc on
 `omp_envd::forge_adapter` (`dyn_forge`) and `omp-forge` point here.
 
 T2 forge backends (`extensions/github/`, `extensions/gitlab/`) implement the
 `ForgeHost` leaf set. **One** extension — `extensions/forge/` (`omp.forge`) —
-mounts dyn devices under `forge/<op>` and host-dispatches by `repo.host` to
+mounts dyn devices under `forge_host/<op>` and host-dispatches by `repo.host` to
 `omp_github` vs `omp_gitlab`. A second mount owner would collide:
 `DynForgeAdapter` calls fixed paths. Core holds a `DynForgeAdapter` that
 dispatches each `ForgeHost` method to those paths. The production router keeps
 an enum `ForgeBackend { Github(...), Dyn(...) }` so heterogeneous hosts stay
 unboxed (AGENTS: enums before `dyn`).
 
-The parallel `ci/*` dyn bridge is documented in
+The parallel `ci_host/*` dyn bridge is documented in
 [`0049-ci-dyn-device-schema.md`](0049-ci-dyn-device-schema.md) (DONE).
 
 ## Device paths
@@ -23,22 +25,22 @@ distinct paths so an extension can implement them separately.
 
 | Device path | `ForgeOp` (approval) | `ForgeHost` method | Args (JSON) | Result (JSON) |
 |---|---|---|---|---|
-| `forge/repo_view` | `repo_view` | `view_repo` | `{ "repo": RepoRef }` | `Repository` |
-| `forge/file_read` | `file_read` | `read_file` | `{ "query": FileQuery }` | `FileBody` (`content` as serde bytes) |
-| `forge/change_request_view` | `change_request_view` | `view_change_request` | `{ "repo": RepoRef, "number": u64 }` | `ChangeRequest` |
-| `forge/change_request_diff` | `change_request_view` | `change_request_diff` | `{ "repo": RepoRef, "number": u64 }` | string (`Str`) |
-| `forge/issue_view` | `issue_view` | `view_issue` | `{ "repo": RepoRef, "number": u64 }` | `Issue` |
-| `forge/list_comments` | `change_request_view` or `issue_view` from `kind` | `list_comments` | `{ "repo": RepoRef, "number": u64, "kind": ResourceKind }` | `Comment[]` |
-| `forge/list_checks` | `list_checks` | `list_checks` | `{ "repo": RepoRef, "target": CheckTarget }` | `ForgeChecks` |
-| `forge/search_change_requests` | `search_change_requests` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
-| `forge/search_issues` | `search_issues` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
-| `forge/search_code` | `search_code` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
-| `forge/search_commits` | `search_commits` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
-| `forge/search_repos` | `search_repos` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
-| `forge/change_request_create` | `change_request_create` | `create_change_request` | `{ "draft": ChangeRequestDraft }` | `ChangeRequest` |
-| `forge/change_request_checkout` | `change_request_checkout` | `checkout_change_request` | `{ "request": CheckoutRequest }` | `CheckoutPlan` (vendor data only: `repo`, `number`, `clone_url`, `base_ref`, `head_ref`, `head_sha` — **no** `worktree`) |
-| `forge/change_request_push` | `change_request_push` | `push_change_request` | `{ "request": PushRequest }` | `PushPrep` (vendor data only: `repo`, `number`, `clone_url`, `head_ref` — **no** worktree) |
-| `forge/issue_create` | `issue_create` | `create_issue` | `{ "draft": IssueDraft }` | `Issue` |
+| `forge_host/repo_view` | `repo_view` | `view_repo` | `{ "repo": RepoRef }` | `Repository` |
+| `forge_host/file_read` | `file_read` | `read_file` | `{ "query": FileQuery }` | `FileBody` (`content` as serde bytes) |
+| `forge_host/change_request_view` | `change_request_view` | `view_change_request` | `{ "repo": RepoRef, "number": u64 }` | `ChangeRequest` |
+| `forge_host/change_request_diff` | `change_request_view` | `change_request_diff` | `{ "repo": RepoRef, "number": u64 }` | string (`Str`) |
+| `forge_host/issue_view` | `issue_view` | `view_issue` | `{ "repo": RepoRef, "number": u64 }` | `Issue` |
+| `forge_host/list_comments` | `change_request_view` or `issue_view` from `kind` | `list_comments` | `{ "repo": RepoRef, "number": u64, "kind": ResourceKind }` | `Comment[]` |
+| `forge_host/list_checks` | `list_checks` | `list_checks` | `{ "repo": RepoRef, "target": CheckTarget }` | `ForgeChecks` |
+| `forge_host/search_change_requests` | `search_change_requests` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
+| `forge_host/search_issues` | `search_issues` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
+| `forge_host/search_code` | `search_code` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
+| `forge_host/search_commits` | `search_commits` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
+| `forge_host/search_repos` | `search_repos` | `search` | `{ "query": SearchQuery }` | `SearchPage` |
+| `forge_host/change_request_create` | `change_request_create` | `create_change_request` | `{ "draft": ChangeRequestDraft }` | `ChangeRequest` |
+| `forge_host/change_request_checkout` | `change_request_checkout` | `checkout_change_request` | `{ "request": CheckoutRequest }` | `CheckoutPlan` (vendor data only: `repo`, `number`, `clone_url`, `base_ref`, `head_ref`, `head_sha` — **no** `worktree`) |
+| `forge_host/change_request_push` | `change_request_push` | `push_change_request` | `{ "request": PushRequest }` | `PushPrep` (vendor data only: `repo`, `number`, `clone_url`, `head_ref` — **no** worktree) |
+| `forge_host/issue_create` | `issue_create` | `create_issue` | `{ "draft": IssueDraft }` | `Issue` |
 
 Types are the serde shapes of `omp_forge`. Prefer those structs; do not invent
 a parallel DTO vocabulary unless a field cannot serialize (none today except
@@ -87,7 +89,7 @@ on Dyn (honest Unavailable without mounts).
 
 ## GitLab + GitHub T2 (D2.8) status
 
-- **Done (catalog mounts):** `extensions/forge/` owns `forge/*` leaves and
+- **Done (catalog mounts):** `extensions/forge/` owns `forge_host/*` leaves and
   host-dispatches to `omp_github` / `omp_gitlab`. Backends do not declare a
   competing `forge` parent.
 - **Done (GitLab read + create):** `extensions/gitlab/` maps GitLab REST onto
@@ -102,7 +104,7 @@ on Dyn (honest Unavailable without mounts).
   (plus optional `with_catalog_claims`). Checkout / inferred hosts in that
   set route to Dyn; forge and CI routers share the same claim set.
 - **DONE (search leaves + list-URL parity):** `extensions/forge/` mounts
-  `forge/search_change_requests` and `forge/search_issues` (host-dispatch to
+  `forge_host/search_change_requests` and `forge_host/search_issues` (host-dispatch to
   `omp_github` / `omp_gitlab`). `search_code` / commits / repos stay
   unmounted → Unavailable. List URLs (`issue://owner/repo?state=open`,
   `pr://…`) resolve through `ForgeHost::search` (neutral `state:` /

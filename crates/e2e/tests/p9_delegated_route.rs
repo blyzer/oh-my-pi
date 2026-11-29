@@ -38,7 +38,7 @@ use omp_env::ExecEvent;
 use omp_proto::env::v1::{ExecRequest, InvokeTool, OpenSessionRequest, Script};
 use url::Url;
 
-const EXTENSION_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions/buildbuddy");
+const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const EXTENSION_ID: &str = "omp.buildbuddy";
 const STEP_LIMIT: Duration = Duration::from_secs(60);
 
@@ -79,18 +79,26 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// extension is linked from there, and removing the directory makes the host's
 /// link watcher try a hot reload that fails and takes the extension down.
 async fn admitted_harness() -> Result<Option<(OperatorHome, InProcessEnvHarness)>> {
+	admit_package("buildbuddy", EXTENSION_ID).await
+}
+
+/// [`admitted_harness`] for any first-party package under `extensions/`.
+async fn admit_package(
+	package: &str,
+	id: &str,
+) -> Result<Option<(OperatorHome, InProcessEnvHarness)>> {
 	if !runs_user_extension_hosts()? {
 		return Ok(None);
 	}
 	let operator = OperatorHome::new()?;
 	let scratch = Scratch::new()?;
 	let project = scratch.project().to_path_buf();
-	let root: PathBuf = operator.extension_root().join(EXTENSION_ID);
-	copy_tree(Path::new(EXTENSION_SRC), &root)?;
+	let root: PathBuf = operator.extension_root().join(id);
+	copy_tree(&Path::new(EXTENSIONS).join(package), &root)?;
 	// The shipped manifest is admitted as it is: `operator.admit` fails if native
 	// admission rejects it, which is how this test would notice the `[requires]`
 	// table (removed by `a9578811a7`) coming back.
-	let admission = operator.admit(&project, EXTENSION_ID)?;
+	let admission = operator.admit(&project, id)?;
 	let harness =
 		InProcessEnvHarness::spawn_with_admitted_extension(scratch, &admission.extension).await?;
 	Ok(Some((operator, harness)))
@@ -255,5 +263,106 @@ async fn a_shell_dyn_call_runs_the_mounted_exec_leaf() -> Result<()> {
 		"`dyn exec/describe` did not reach the extension's leaf handler (it answers with \
 		 `\"backend\": \"buildbuddy\"`); got: {output}"
 	);
+	Ok(())
+}
+
+/// Opens a session on `harness` and runs `command` in it, retrying while the
+/// leaf it names is not mounted yet (the hook mounts leaves while the
+/// Environment opens, so a short window is allowed). Returns the last output.
+async fn dyn_when_mounted(harness: &InProcessEnvHarness, command: &str) -> Result<String> {
+	let uri = Url::from_directory_path(harness.project())
+		.map(String::from)
+		.map_err(|()| error("the project path is not an absolute directory"))?;
+	let cwd = EnvPath::new(Str::from(uri)).context("typed project cwd")?;
+	let session = within(
+		"session open",
+		STEP_LIMIT,
+		harness
+			.client()
+			.open_session(&cwd, OpenSessionRequest::default()),
+	)
+	.await??
+	.session;
+	let mut output = String::new();
+	for _ in 0..40 {
+		output = shell(harness, &session, command).await?;
+		if !output.contains("unknown MCP device") {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(250)).await;
+	}
+	Ok(output)
+}
+
+/// The `ci` and `forge` first-party extensions load beside the native `ci` and
+/// `forge` tools, mount every leaf they declare under their own root
+/// (`ci_host`, `forge_host`), and a leaf called with no arguments reaches the
+/// real handler, which refuses the missing argument by name. That needs no
+/// network and no provider.
+///
+/// They used to declare their parent as `ci` and `forge`, the names of the
+/// native tools, and production registry assembly rejects a second tool of the
+/// same name, which stopped the whole Environment from opening
+/// (`duplicate production tool name`).
+#[tokio::test]
+async fn the_ci_and_forge_extensions_mount_and_run_their_leaves() -> Result<()> {
+	let cases: [(&str, &str, &str, &[&str], &str, &str); 2] = [
+		(
+			"ci",
+			"omp.ci",
+			"ci_host",
+			&["capabilities", "status", "log_stream"],
+			"dyn ci_host/status",
+			"args.run must be an object",
+		),
+		(
+			"forge",
+			"omp.forge",
+			"forge_host",
+			&[
+				"repo_view",
+				"change_request_view",
+				"issue_view",
+				"change_request_diff",
+				"list_comments",
+				"change_request_create",
+				"issue_create",
+				"search_change_requests",
+				"search_issues",
+				"change_request_checkout",
+				"change_request_push",
+			],
+			"dyn forge_host/repo_view",
+			"args.repo must be an object",
+		),
+	];
+	for (package, id, root, leaves, probe, refusal) in cases {
+		let Some((_operator, harness)) = admit_package(package, id).await? else {
+			return Ok(());
+		};
+		// No arguments: every one of these handlers validates its arguments before
+		// it does anything else, so the call refuses by name and sends nothing. The
+		// parent root is itself a device, so `--help` would not tell a mounted leaf
+		// from a missing one.
+		for leaf in leaves {
+			let command = format!("dyn {root}/{leaf}");
+			let output = dyn_when_mounted(&harness, &command).await?;
+			if output.contains("unknown MCP device")
+				|| output.contains("ambiguous host device")
+				|| !output.contains("Python callback failed")
+			{
+				return Err(error(format!(
+					"`{command}` did not reach the extension's handler; got: {output}"
+				)));
+			}
+		}
+		let output = dyn_when_mounted(&harness, probe).await?;
+		if !output.contains(refusal) {
+			return Err(error(format!(
+				"`{probe}` did not reach the extension's handler (expected it to refuse with \
+				 `{refusal}`); got: {output}"
+			)));
+		}
+	}
 	Ok(())
 }

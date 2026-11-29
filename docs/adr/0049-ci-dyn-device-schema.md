@@ -1,10 +1,12 @@
-# Dyn `ci/*` device schema (ADR 0049 follow-up to D2.3)
+# Dyn `ci_host/*` device schema (ADR 0049 follow-up to D2.3)
+
+> **Root renamed.** The mounted devices were first specified under `ci/*`. They live under `ci_host/*`: the extension's dynamic parent is a worker tool, production registry assembly rejects a worker tool named like the native `ci` tool (`duplicate production tool name`), and that failed the whole Environment's open. Only the root changed; the operations and schemas below are as specified. The extension's parent family is `ci`, because the host rejects a mount under an empty family.
 
 Source of truth for the T2 CI device bridge. Rustdoc on
 `omp_envd::forge_adapter` (`dyn_ci`) and `omp-ci` point here.
 
 T2 CI backends implement the [`CiHost`](../../crates/ci/src/host.rs) leaf
-set by answering `omp.devices.call` on `ci/<op>` paths. Core holds a
+set by answering `omp.devices.call` on `ci_host/<op>` paths. Core holds a
 [`DynCiAdapter`](../../crates/envd/src/forge_adapter/dyn_ci.rs) that
 dispatches each `CiHost` method to those paths. The production router holds
 an enum `CiBackend { Github(...), Dyn(...) }` so heterogeneous hosts stay
@@ -12,7 +14,7 @@ unboxed (AGENTS: enums before `dyn`).
 
 This is the CI counterpart of [`0049-forge-dyn-device-schema.md`](0049-forge-dyn-device-schema.md).
 
-**Mount collision:** `DynCiAdapter` calls fixed paths `ci/<op>`. Only
+**Mount collision:** `DynCiAdapter` calls fixed paths `ci_host/<op>`. Only
 [`extensions/ci/`](../../extensions/ci/) (`omp.ci`) declares the `ci` parent
 and mounts leaves. [`extensions/github/`](../../extensions/github/) and
 [`extensions/gitlab/`](../../extensions/gitlab/) are backends under
@@ -27,21 +29,21 @@ extension can report flags without inventing a fake op.
 
 | Device path | `CiOp` (approval / caps) | `CiHost` method | Args (JSON) | Result (JSON) |
 |---|---|---|---|---|
-| `ci/capabilities` | *(not a `CiOp`)* | `capabilities` | `{ "provider": CiProvider }` | `Capabilities` |
-| `ci/status` | `status` | `status` | `{ "run": RunRef }` | `Pipeline` |
-| `ci/artifacts` | `artifacts` | `artifacts` | `{ "run": RunRef }` | `ArtifactPage` |
-| `ci/log_stream` | `log_stream` | `log_stream` | `{ "run": RunRef }` | `LogPage` |
-| `ci/cancel` | `cancel` | `cancel` | `{ "run": RunRef }` | `Pipeline` |
-| `ci/rerun_failed` | `rerun_failed` | `rerun_failed` | `{ "run": RunRef }` | `Pipeline` |
-| `ci/rerun_job` | `rerun_job` | `rerun_job` | `{ "run": RunRef }` | `Job` |
-| `ci/trigger` | `trigger` | `trigger` | `{ "request": Trigger }` | `Pipeline` |
-| `ci/play_manual` | `play_manual` | `play_manual` | `{ "run": RunRef }` | `Job` |
+| `ci_host/capabilities` | *(not a `CiOp`)* | `capabilities` | `{ "provider": CiProvider }` | `Capabilities` |
+| `ci_host/status` | `status` | `status` | `{ "run": RunRef }` | `Pipeline` |
+| `ci_host/artifacts` | `artifacts` | `artifacts` | `{ "run": RunRef }` | `ArtifactPage` |
+| `ci_host/log_stream` | `log_stream` | `log_stream` | `{ "run": RunRef }` | `LogPage` |
+| `ci_host/cancel` | `cancel` | `cancel` | `{ "run": RunRef }` | `Pipeline` |
+| `ci_host/rerun_failed` | `rerun_failed` | `rerun_failed` | `{ "run": RunRef }` | `Pipeline` |
+| `ci_host/rerun_job` | `rerun_job` | `rerun_job` | `{ "run": RunRef }` | `Job` |
+| `ci_host/trigger` | `trigger` | `trigger` | `{ "request": Trigger }` | `Pipeline` |
+| `ci_host/play_manual` | `play_manual` | `play_manual` | `{ "run": RunRef }` | `Job` |
 
 Types are the serde shapes of `omp_ci`. Prefer those structs; do not invent a
 parallel DTO vocabulary.
 
-**Mounted by `omp.ci` today:** `ci/capabilities`, `ci/status`,
-`ci/log_stream`. Other paths stay unmounted →
+**Mounted by `omp.ci` today:** `ci_host/capabilities`, `ci_host/status`,
+`ci_host/log_stream`. Other paths stay unmounted →
 `CiError::Unavailable` via the live client.
 
 ## Capabilities stay in core Delegated
@@ -95,7 +97,7 @@ GitLab fixtures → `Pipeline` / `LogPage`. `ci_router` still advertises
 
 ## Status vs deleting `github.rs`
 
-- **DONE:** `ci/*` dyn bridge (`DynCiAdapter`, `CiBackend`, live client,
+- **DONE:** `ci_host/*` dyn bridge (`DynCiAdapter`, `CiBackend`, live client,
   `register_dyn_ci_host`, production invoker under `cap-ci`).
 - **DONE:** T2 CI extension body (`extensions/ci/` + GitHub Actions /
   GitLab CI backends) and flipping `github.com` CI to Dyn.

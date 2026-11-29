@@ -27,7 +27,9 @@ _ARGS_SCHEMA: dict[str, Any] = {
 }
 
 # Manifest-backed dynamic parent (sealed soft tool). Leaves attach post-FREEZE.
-CI_PARENT = omp.devices.parent("ci", family="", rev=1, place="host")
+# The family is not empty: the host rejects a mount under a parent whose family
+# is empty ("family must be a non-empty string").
+CI_PARENT = omp.devices.parent("ci_host", family="ci", rev=1, place="host")
 
 
 def _run(args: dict[str, Any], *, op: str) -> dict[str, Any]:
@@ -67,22 +69,39 @@ async def log_stream(args: dict[str, Any]) -> dict[str, Any]:
     return _client(args, op="log_stream").log_stream(run, repo=_repo(args))
 
 
+def _as_keywords(operation):
+    """Adapt an ``operation(args)`` function to the host's calling convention.
+
+    A mounted leaf's body is called with the call's arguments as keywords,
+    like any other device body (``omp.devices._dispatch_device``). These
+    operations, and their unit tests, take one ``args`` mapping, so this wraps
+    them instead of rewriting each signature.
+    """
+
+    async def body(**args: Any) -> Any:
+        return await operation(args)
+
+    body.__name__ = getattr(operation, "__name__", "body")
+    body.__doc__ = operation.__doc__
+    return body
+
+
 _LEAVES: tuple[MountSpec, ...] = (
     MountSpec(
         subpath="capabilities",
-        body=capabilities,
+        body=_as_keywords(capabilities),
         schema=_ARGS_SCHEMA,
         summary="CI capability flags for one provider (log_stream ceiling)",
     ),
     MountSpec(
         subpath="status",
-        body=status,
+        body=_as_keywords(status),
         schema=_ARGS_SCHEMA,
         summary="Pipeline status snapshot (GitHub Actions or GitLab CI by host)",
     ),
     MountSpec(
         subpath="log_stream",
-        body=log_stream,
+        body=_as_keywords(log_stream),
         schema=_ARGS_SCHEMA,
         summary="Job or failed-jobs log page",
     ),
@@ -90,7 +109,7 @@ _LEAVES: tuple[MountSpec, ...] = (
 
 
 @omp.hook("extension_activate")
-async def mount_ci_leaves(_event: object) -> None:
+async def mount_ci_leaves(_event: omp.ExtensionActivateEvent, _ctx: omp.Context) -> None:
     """Mount the status + log_stream surface into the host dynamic device catalog."""
     await CI_PARENT.mount_many(*_LEAVES)
 

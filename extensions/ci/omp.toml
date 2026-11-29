@@ -6,14 +6,14 @@ description = "Host-dispatching dyn ci/* mounts (GitHub Actions + GitLab CI, ADR
 entry = "omp_ci_ext"
 capabilities = ["env.net.fetch"]
 
-# Sole ci/* catalog owner. Backends omp.github / omp.gitlab must not declare
-# a competing ci parent (DynCiAdapter fixed-path collision).
+# Sole ci_host/* catalog owner. Backends omp.github / omp.gitlab must not declare
+# a competing ci_host parent (DynCiAdapter fixed-path collision).
 
 [[declarations]]
-id = "ci"
+id = "ci_host"
 kind = "soft"
 module = "omp_ci_ext"
-key = "ci@.1"
+key = "ci_host@ci.1"
 trigger = "lazy"
 api = 1
 failure = "fail-closed"

@@ -6,14 +6,14 @@ description = "Host-dispatching dyn forge/* mounts (GitHub + GitLab T2, ADR 0049
 entry = "omp_forge_ext"
 capabilities = ["env.net.fetch"]
 
-# Sole forge/* catalog owner. Backends omp.github / omp.gitlab must not declare
-# a competing forge parent (DynForgeAdapter fixed-path collision).
+# Sole forge_host/* catalog owner. Backends omp.github / omp.gitlab must not declare
+# a competing forge_host parent (DynForgeAdapter fixed-path collision).
 
 [[declarations]]
-id = "forge"
+id = "forge_host"
 kind = "soft"
 module = "omp_forge_ext"
-key = "forge@.1"
+key = "forge_host@forge.1"
 trigger = "lazy"
 api = 1
 failure = "fail-closed"

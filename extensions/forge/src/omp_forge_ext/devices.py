@@ -22,7 +22,9 @@ _ARGS_SCHEMA: dict[str, Any] = {
 }
 
 # Manifest-backed dynamic parent (sealed soft tool). Leaves attach post-FREEZE.
-FORGE_PARENT = omp.devices.parent("forge", family="", rev=1, place="host")
+# The family is not empty: the host rejects a mount under a parent whose family
+# is empty ("family must be a non-empty string").
+FORGE_PARENT = omp.devices.parent("forge_host", family="forge", rev=1, place="host")
 
 
 def _repo(args: dict[str, Any]) -> dict[str, Any]:
@@ -144,70 +146,87 @@ async def change_request_push(args: dict[str, Any]) -> dict[str, Any]:
     return _client(args, op="change_request_push").push_change_request_prep(repo, number)
 
 
+def _as_keywords(operation):
+    """Adapt an ``operation(args)`` function to the host's calling convention.
+
+    A mounted leaf's body is called with the call's arguments as keywords,
+    like any other device body (``omp.devices._dispatch_device``). These
+    operations, and their unit tests, take one ``args`` mapping, so this wraps
+    them instead of rewriting each signature.
+    """
+
+    async def body(**args: Any) -> Any:
+        return await operation(args)
+
+    body.__name__ = getattr(operation, "__name__", "body")
+    body.__doc__ = operation.__doc__
+    return body
+
+
 _LEAVES: tuple[MountSpec, ...] = (
     MountSpec(
         subpath="repo_view",
-        body=repo_view,
+        body=_as_keywords(repo_view),
         schema=_ARGS_SCHEMA,
         summary="View a forge repository (GitHub or GitLab by host)",
     ),
     MountSpec(
         subpath="change_request_view",
-        body=change_request_view,
+        body=_as_keywords(change_request_view),
         schema=_ARGS_SCHEMA,
         summary="View a change request / merge request / pull request",
     ),
     MountSpec(
         subpath="issue_view",
-        body=issue_view,
+        body=_as_keywords(issue_view),
         schema=_ARGS_SCHEMA,
         summary="View a forge issue",
     ),
     MountSpec(
         subpath="change_request_diff",
-        body=change_request_diff,
+        body=_as_keywords(change_request_diff),
         schema=_ARGS_SCHEMA,
         summary="Unified diff for a change request",
     ),
     MountSpec(
         subpath="list_comments",
-        body=list_comments,
+        body=_as_keywords(list_comments),
         schema=_ARGS_SCHEMA,
         summary="List comments on a change request or issue",
     ),
     MountSpec(
         subpath="change_request_create",
-        body=change_request_create,
+        body=_as_keywords(change_request_create),
         schema=_ARGS_SCHEMA,
         summary="Create a change request from ChangeRequestDraft",
     ),
     MountSpec(
         subpath="issue_create",
-        body=issue_create,
+        body=_as_keywords(issue_create),
         schema=_ARGS_SCHEMA,
         summary="Create an issue from IssueDraft",
     ),
     MountSpec(
         subpath="search_change_requests",
-        body=search_change_requests,
+        body=_as_keywords(search_change_requests),
         schema=_ARGS_SCHEMA,
         summary="Search or list change requests (SearchQuery → SearchPage)",
     ),
     MountSpec(
         subpath="search_issues",
-        body=search_issues,
+        body=_as_keywords(search_issues),
         schema=_ARGS_SCHEMA,
         summary="Search or list issues (SearchQuery → SearchPage)",
     ),
     MountSpec(
         subpath="change_request_checkout",
-        body=change_request_checkout,
+        body=_as_keywords(change_request_checkout),
         schema=_ARGS_SCHEMA,
         summary="Vendor CheckoutPlan for a change request (core creates the worktree)",
     ),
     MountSpec(
         subpath="change_request_push",
-        body=change_request_push,
+        body=_as_keywords(change_request_push),
         schema=_ARGS_SCHEMA,
         summary="Vendor PushPrep for a change request (core performs the push)",
     ),
@@ -215,7 +234,7 @@ _LEAVES: tuple[MountSpec, ...] = (
 
 
 @omp.hook("extension_activate")
-async def mount_forge_leaves(_event: object) -> None:
+async def mount_forge_leaves(_event: omp.ExtensionActivateEvent, _ctx: omp.Context) -> None:
     """Mount the read + create + search + plan surface into the host catalog."""
     await FORGE_PARENT.mount_many(*_LEAVES)
 

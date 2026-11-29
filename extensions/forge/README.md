@@ -1,6 +1,6 @@
-# forge — dyn `forge/*` catalog owner (ADR 0049)
+# forge — dyn `forge_host/*` catalog owner (ADR 0049)
 
-Thin Python extension that **owns** the `forge/<op>` device mounts and
+Thin Python extension that **owns** the `forge_host/<op>` device mounts and
 dispatches each call by `repo.host` (and known dyn hosts) to:
 
 | Backend package | Hosts |
@@ -10,7 +10,7 @@ dispatches each call by `repo.host` (and known dyn hosts) to:
 
 Adapter env `GITHUB_HOST` / `GITLAB_HOST` join the Dyn arm automatically via
 envd `ForgeDynHosts` (shared with CI). `DynForgeAdapter` calls fixed paths
-(`forge/change_request_view`, …). A second extension must **not** also mount
+(`forge_host/change_request_view`, …). A second extension must **not** also mount
 those leaves — that is why mounts moved here out of `omp.gitlab`, and
 `omp.github` never declares a `forge` parent.
 
