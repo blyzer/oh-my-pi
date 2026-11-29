@@ -30,8 +30,9 @@ pub fn analyze(program: &ast::Program, cwd: &str, root: &str) -> ScriptIr {
 ///
 /// An enabled builtin shadows the system command of the same name, so its
 /// option set and write facts may differ from the external program's; a command
-/// name's arm applies only when that name is listed (ADR 0054 D6). No name has
-/// an arm yet, so the result equals [`analyze`] for every `enabled`.
+/// name's arm applies only when that name, or `all`, is listed (ADR 0054 D6).
+/// `chmod` and `sd` have such arms: without them they are unclassified
+/// commands, as for [`analyze`], and no other name has one yet.
 pub fn analyze_with(program: &ast::Program, cwd: &str, root: &str, enabled: &[Str]) -> ScriptIr {
 	let mut analyzer = Analyzer::new(cwd, root, enabled);
 	for list in &program.complete_commands {
@@ -239,9 +240,7 @@ const CREATE: u32 = 64;
 struct Analyzer<'a> {
 	cwd:     EffectiveCwd,
 	root:    &'a str,
-	/// Opt-in builtin names whose arms apply; consulted by the first arm that
-	/// needs it.
-	#[expect(dead_code, reason = "ADR 0054 slice 1 adds no arm; the chmod/sd/tar arms read it")]
+	/// Opt-in builtin names whose arms apply; see [`Analyzer::enabled_name`].
 	enabled: &'a [Str],
 	ir:      ScriptIr,
 	depth:   u32,
@@ -604,6 +603,8 @@ impl<'a> Analyzer<'a> {
 					));
 				}
 			},
+			"chmod" if self.enabled_name(name) => self.chmod_operands(command),
+			"sd" if self.enabled_name(name) => self.sd_operands(command),
 			"dd" => {
 				for arg in args.iter().skip(1) {
 					if let Some(value) = arg.text.strip_prefix("of=") {
@@ -638,6 +639,126 @@ impl<'a> Analyzer<'a> {
 			"cd" | "echo" | "printf" | "true" | "false" | "test" | "[" | "]" => {},
 			// Commands outside the colocated coreutils table can have arbitrary effects.
 			_ => self.opaque("unclassified_command"),
+		}
+	}
+
+	/// Whether the session enabled the opt-in builtin `name`, by name or by the
+	/// `all` keyword.
+	fn enabled_name(&self, name: &str) -> bool {
+		self
+			.enabled
+			.iter()
+			.any(|enabled| enabled.as_str() == "all" || enabled.as_str() == name)
+	}
+
+	/// The enabled `chmod` builtin: `chmod [OPTION]... MODE FILE...`. A MODE
+	/// spelled as an option (`-w`, `-rx`) is no path, and neither is the operand
+	/// before the FILEs; with `--reference` every operand is a FILE and the
+	/// reference is read.
+	fn chmod_operands(&mut self, command: &CommandIr) {
+		let mut positional: SmallVec<&ArgIr, 8> = SmallVec::new();
+		let mut mode_option = false;
+		let mut reference = false;
+		let mut options_done = false;
+		let mut args = command.argv.iter().skip(1);
+		while let Some(arg) = args.next() {
+			let text = arg.text.as_str();
+			if options_done || !text.starts_with('-') || text == "-" {
+				positional.push(arg);
+			} else if text == "--" {
+				options_done = true;
+			} else if let Some(long) = text.strip_prefix("--") {
+				let (name, inline) = match long.split_once('=') {
+					Some((name, value)) => (name, Some(value)),
+					None => (long, None),
+				};
+				if name.len() >= 3 && "reference".starts_with(name) {
+					reference = true;
+					let value = match inline {
+						Some(value) => Some((value.into(), arg)),
+						None => args.next().map(|next| (next.text.clone(), next)),
+					};
+					if let Some((value, source)) = value {
+						self.record_path(self.path(
+							value,
+							source.dynamism,
+							READ,
+							"chmod:reference",
+							command.index,
+							source.span,
+						));
+					}
+				}
+			} else if matches!(
+				text.as_bytes()[1],
+				b'r' | b'w' | b'x' | b'X' | b's' | b't' | b'u' | b'g' | b'o' | b'0'..=b'7'
+			) {
+				mode_option = true;
+			}
+		}
+		let skip = usize::from(!reference && !mode_option);
+		for file in positional.iter().skip(skip) {
+			self.record_path(self.path(
+				file.text.clone(),
+				file.dynamism,
+				WRITE,
+				"chmod",
+				command.index,
+				file.span,
+			));
+		}
+	}
+
+	/// The enabled `sd` builtin: `sd [OPTION]... FIND REPLACE_WITH [FILE]...`.
+	/// The FILEs are rewritten in place, or only read with `--preview`; with
+	/// none, stdin is filtered.
+	fn sd_operands(&mut self, command: &CommandIr) {
+		let mut positional: SmallVec<&ArgIr, 8> = SmallVec::new();
+		let mut preview = false;
+		let mut options_done = false;
+		let mut args = command.argv.iter().skip(1);
+		while let Some(arg) = args.next() {
+			let text = arg.text.as_str();
+			if options_done || !text.starts_with('-') || text == "-" {
+				positional.push(arg);
+			} else if text == "--" {
+				options_done = true;
+			} else if let Some(long) = text.strip_prefix("--") {
+				match long.split_once('=') {
+					None if long == "preview" => preview = true,
+					// These take a value in the next word unless it is attached.
+					None if matches!(long, "max-replacements" | "flags") => {
+						args.next();
+					},
+					_ => {},
+				}
+			} else {
+				// A cluster of short options; `-n` and `-f` end it by taking a value,
+				// attached or in the next word.
+				for (at, short) in text.char_indices().skip(1) {
+					match short {
+						'p' => preview = true,
+						'n' | 'f' => {
+							if at + 1 == text.len() {
+								args.next();
+							}
+							break;
+						},
+						_ => {},
+					}
+				}
+			}
+		}
+		let access = if preview { READ } else { WRITE };
+		for file in positional.iter().skip(2) {
+			self.record_path(self.path(
+				file.text.clone(),
+				file.dynamism,
+				access,
+				"sd",
+				command.index,
+				file.span,
+			));
 		}
 	}
 
@@ -1188,11 +1309,11 @@ mod tests {
 		assert!(!dynamic.is_read_only());
 	}
 
-	/// ADR 0054 D6: `analyze` is `analyze_with` and an empty enabled set; with
-	/// no arm keyed by an opt-in name, any enabled set yields the same facts,
-	/// including for the names the later slices will give arms.
+	/// ADR 0054 D6: `analyze` is `analyze_with` and an empty enabled set. A name
+	/// without an arm for it changes nothing, and neither does an arm's name on
+	/// an input that does not run that command.
 	#[test]
-	fn enabled_builtin_names_do_not_change_analysis_yet() {
+	fn enabled_builtin_names_change_analysis_only_for_their_own_commands() {
 		let corpus = [
 			"echo literal \"$HOME\" $(hostname)",
 			"cd src && cat a; (cd tmp; cat b); cd pipe | cat c; cat d",
@@ -1206,18 +1327,130 @@ mod tests {
 			"tar -xf a.tar -C out; sd old new file; sd -i old new file; dd if=a of=b",
 			"cd /etc && chmod 600 passwd; sd x y z > out",
 		];
-		let all = ["all", "cp", "chmod", "tar", "sd", "rmdir", "dd"].map(Str::new_static);
+		let neutral = ["cp", "tar", "rmdir", "dd"].map(Str::new_static);
+		let armed = [["all"].as_slice(), &["chmod"], &["sd"], &["chmod", "sd"]].map(|names| {
+			names
+				.iter()
+				.copied()
+				.map(Str::new_static)
+				.collect::<Vec<_>>()
+		});
 		for source in corpus {
 			let program = parsed(source);
 			let baseline = format!("{:?}", analyze(&program, "/work", "/work"));
-			for enabled in [&all[..], &all[..1], &all[1..2], &all[2..4], &[]] {
+			for enabled in [&neutral[..], &neutral[..1], &[]] {
 				assert_eq!(
 					baseline,
 					format!("{:?}", analyze_with(&program, "/work", "/work", enabled)),
 					"{source:?} under {enabled:?}"
 				);
 			}
+			let runs_an_arm = source
+				.split(|c: char| !c.is_alphanumeric())
+				.any(|word| word == "chmod" || word == "sd");
+			if !runs_an_arm {
+				for enabled in &armed {
+					assert_eq!(
+						baseline,
+						format!("{:?}", analyze_with(&program, "/work", "/work", enabled)),
+						"{source:?} under {enabled:?}"
+					);
+				}
+			}
 		}
+	}
+
+	fn names_of(paths: &[PathRefIr]) -> Vec<&str> {
+		paths.iter().map(|path| path.lexical.as_str()).collect()
+	}
+
+	/// ADR 0054 slice 3: `chmod` records its FILE operands as writes (and a
+	/// `--reference` file as a read) only when the session enabled it; the MODE
+	/// operand, including a `-w`-style one, is no path.
+	#[test]
+	fn chmod_arm_records_writes_only_when_enabled() {
+		let program = parsed(
+			"chmod -R 755 out; chmod -w a b; chmod u+x,g-w -- c; chmod --reference=ref d e; chmod \
+			 --reference ref2 f; chmod -fv 600 g",
+		);
+		let off = analyze(&program, "/work", "/work");
+		assert!(off.writes.is_empty(), "{:?}", names_of(&off.writes));
+		assert!(
+			off.opaque
+				.iter()
+				.any(|reason| reason == "unclassified_command")
+		);
+		for enabled in [["chmod"].as_slice(), &["all"], &["tar", "chmod"]] {
+			let enabled = enabled
+				.iter()
+				.copied()
+				.map(Str::new_static)
+				.collect::<Vec<_>>();
+			let on = analyze_with(&program, "/work", "/work", &enabled);
+			assert_eq!(
+				names_of(&on.writes),
+				["out", "a", "b", "c", "d", "e", "f", "g"],
+				"{enabled:?}"
+			);
+			assert_eq!(names_of(&on.reads), ["ref", "ref2"], "{enabled:?}");
+			assert!(on.opaque.is_empty(), "{:?}", on.opaque);
+			assert!(on.writes.iter().all(|path| path.access & WRITE != 0));
+		}
+		let other = ["sd", "tar"].map(Str::new_static);
+		assert!(
+			analyze_with(&program, "/work", "/work", &other)
+				.writes
+				.is_empty()
+		);
+	}
+
+	/// ADR 0054 slice 3: `sd` edits its FILE operands in place, so they are
+	/// writes; with `--preview` they are reads; with none it filters stdin.
+	#[test]
+	fn sd_arm_records_writes_only_when_enabled() {
+		let program = parsed(
+			"sd -F old new f1 f2; sd -n 2 -f i old new g; sd -n2 old new h; sd -pF old new p; sd \
+			 --preview old new q; sd old new; sd -- -x y z; sd --max-replacements 3 --flags=i old \
+			 new w",
+		);
+		let off = analyze(&program, "/work", "/work");
+		assert!(off.writes.is_empty(), "{:?}", names_of(&off.writes));
+		assert!(
+			off.opaque
+				.iter()
+				.any(|reason| reason == "unclassified_command")
+		);
+		for enabled in [["sd"].as_slice(), &["all"]] {
+			let enabled = enabled
+				.iter()
+				.copied()
+				.map(Str::new_static)
+				.collect::<Vec<_>>();
+			let on = analyze_with(&program, "/work", "/work", &enabled);
+			assert_eq!(names_of(&on.writes), ["f1", "f2", "g", "h", "z", "w"], "{enabled:?}");
+			assert_eq!(names_of(&on.reads), ["p", "q"], "{enabled:?}");
+			assert!(on.opaque.is_empty(), "{:?}", on.opaque);
+		}
+		let other = ["chmod", "tar"].map(Str::new_static);
+		assert!(
+			analyze_with(&program, "/work", "/work", &other)
+				.writes
+				.is_empty()
+		);
+	}
+
+	/// An enabled `chmod` or `sd` whose target leaves the root is a write that
+	/// escapes it, like any other recorded write.
+	#[test]
+	fn enabled_chmod_and_sd_writes_can_escape_the_root() {
+		let enabled = ["chmod", "sd"].map(Str::new_static);
+		for source in ["chmod 600 ../outside", "sd a b /etc/hosts"] {
+			let ir = analyze_with(&parsed(source), "/work", "/work", &enabled);
+			assert!(ir.writes_outside("/work"), "{source}");
+		}
+		let inside =
+			analyze_with(&parsed("chmod 600 in/side; sd a b in/side"), "/work", "/work", &enabled);
+		assert!(!inside.writes_outside("/work"));
 	}
 
 	#[test]
