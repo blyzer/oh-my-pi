@@ -114,6 +114,26 @@ impl ApprovalAuthoritySlot {
 	}
 }
 
+/// Device roots a client may reach through `InvokeDevice`. A root off this list
+/// is refused before its path is looked up. It grows only by amending ADR 0081.
+const CLIENT_DEVICE_ROOTS: &[&str] = &["exec"];
+/// Renders a leaf's output as the JSON `DeviceResult` carries. Media and mixed
+/// outputs have no JSON form here, so they are refused rather than guessed.
+fn device_result_json(output: omp_shell_builtins::DynOutput) -> Result<Bytes, &'static str> {
+	use omp_shell_builtins::DynOutput;
+	let value = match output {
+		DynOutput::Json(value) => value,
+		DynOutput::Text(text) | DynOutput::Markdown(text) => {
+			serde_json::Value::String(text.to_string())
+		},
+		DynOutput::Blob { .. } | DynOutput::Parts(_) => {
+			return Err("the device returned an output InvokeDevice does not carry");
+		},
+	};
+	serde_json::to_vec(&value)
+		.map(Bytes::from)
+		.map_err(|_| "the device result could not be encoded as JSON")
+}
 pub(in crate::server) fn requires_environment_host(body: &client_frame::Body) -> bool {
 	matches!(
 		body,
@@ -296,7 +316,7 @@ impl EnvServer {
 					.is_worker_invocation(host, &scope.invocation_id)
 			})
 		});
-		if matches!(&body, client_frame::Body::InvokeTool(_))
+		if matches!(&body, client_frame::Body::InvokeTool(_) | client_frame::Body::InvokeDevice(_))
 			&& (!connection.grants.contains("invocation") || worker_scope)
 		{
 			send_error(
@@ -1070,6 +1090,11 @@ impl EnvServer {
 					},
 					Err(error) => send_http_error(responses, frame.request_id, &error).await,
 				}
+			},
+			client_frame::Body::InvokeDevice(request) => {
+				self
+					.invoke_device(frame.request_id, request, scope.as_ref(), connection, responses)
+					.await;
 			},
 			client_frame::Body::ListProcesses(_) => {
 				send_body(
@@ -3326,6 +3351,147 @@ impl EnvServer {
 				}
 			},
 			Err(error) => send_document_error(responses, request_id, &error).await,
+		}
+	}
+
+	/// Answers one `InvokeDevice` frame (ADR 0081, option B).
+	///
+	/// The device root is checked first and against a fixed list, so a root off
+	/// it is refused whether or not the leaf exists. The call then takes the
+	/// shell `dyn` path, with its effects judgment and approval, as a
+	/// `DynamicInvocationSource::ClientDevice` issued by this connection.
+	pub(in crate::server) async fn invoke_device(
+		&self,
+		request_id: u64,
+		request: pb::InvokeDevice,
+		scope: Option<&pb::InvocationScope>,
+		connection: &ConnectionState,
+		responses: &flume::Sender<pb::ServerFrame>,
+	) {
+		if request.invocation_id.is_empty() {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::InvalidArgument,
+				"invocation_id must not be empty",
+			)
+			.await;
+			return;
+		}
+		if scope.is_some_and(|scope| scope.invocation_id != request.invocation_id) {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::InvalidArgument,
+				"invocation scope does not match InvokeDevice.invocation_id",
+			)
+			.await;
+			return;
+		}
+		if scope.is_some_and(|scope| scope.devices_denied) {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::PermissionDenied,
+				"device invocation is denied by the authenticated invocation scope",
+			)
+			.await;
+			return;
+		}
+		let root = request.path.split('/').next().unwrap_or_default();
+		if !CLIENT_DEVICE_ROOTS.contains(&root) {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::PermissionDenied,
+				"the device root is not invocable by a client",
+			)
+			.await;
+			return;
+		}
+		let Some(devices) = self.exec.devices() else {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::NotFound,
+				"no device catalog is installed in this environment",
+			)
+			.await;
+			return;
+		};
+		if !devices.resolves_device(&request.path) {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::NotFound,
+				format!("device leaf `{}` is not mounted", request.path),
+			)
+			.await;
+			return;
+		}
+		let args = if request.args.is_empty() {
+			serde_json::Value::Object(serde_json::Map::new())
+		} else {
+			match serde_json::from_slice(&request.args) {
+				Ok(args) => args,
+				Err(_) => {
+					send_error(
+						responses,
+						request_id,
+						pb::ProtocolErrorCode::InvalidArgument,
+						"InvokeDevice.args must be JSON",
+					)
+					.await;
+					return;
+				},
+			}
+		};
+		let principal =
+			scope.filter(|scope| !scope.session_id.is_empty() && !scope.agent_id.is_empty());
+		let issuer = crate::devices_host::CommandIssuer {
+			owner:      Some(connection.invocation_owner(principal)),
+			approvals:  connection.owned_approvals(request_id),
+			reflection: connection.owned_reflection(request_id),
+		};
+		let deadline = if request.deadline_ms == 0 {
+			DEFAULT_TOOL_DEADLINE
+		} else {
+			Duration::from_millis(request.deadline_ms)
+		};
+		let cancellation = CancellationToken::new();
+		let call = devices.call_client_device(&request.path, args, cancellation.clone(), issuer);
+		let outcome = match tokio::time::timeout(deadline, call).await {
+			Ok(outcome) => outcome,
+			Err(_) => {
+				cancellation.cancel();
+				send_error(
+					responses,
+					request_id,
+					pb::ProtocolErrorCode::DeadlineExceeded,
+					"the device call passed its deadline",
+				)
+				.await;
+				return;
+			},
+		};
+		match outcome.map(|call| device_result_json(call.output)) {
+			Ok(Ok(result_json)) => {
+				send_body(
+					responses,
+					request_id,
+					server_frame::Body::DeviceResult(pb::DeviceResult {
+						result_json,
+						props: Default::default(),
+					}),
+				)
+				.await;
+			},
+			Ok(Err(message)) => {
+				send_error(responses, request_id, pb::ProtocolErrorCode::Unsupported, message).await;
+			},
+			Err(fault) => {
+				send_error(responses, request_id, pb::ProtocolErrorCode::Internal, fault.message).await;
+			},
 		}
 	}
 

@@ -36,18 +36,18 @@ use omp_proto::{
 			AttachOutput, BlobGetComplete, CancelRequest, ClientFrame, ClientHello,
 			CloseSessionRequest, CloseSessionResponse, CommitBlobPut, CreateWorktree, CurrentWorktree,
 			CurrentWorktreeResult, DataEvent, DataRequest, DataResponse, DestroyWorktree, DetachExec,
-			EditRepairAnswer, EditRepairQuery, EvalResetRequest, EventStreamError, EventStreamKind,
-			ExecRequest, ExecStarted, ExitEvent, GetProcess, HttpRequest, HttpResponse, Interrupt,
-			InvocationScope, InvokeAccepted, InvokeTool, ListProcesses, MaterializeSite,
-			MergeWorktree, OpenSessionRequest, OpenSessionResponse, OutputAttached, OutputFrame,
-			PresenceRegistered, PresenceReleased, ProcessCommandAccepted, ProcessInfo, ProcessList,
-			ProcessOutput, ProcessStarted, ProcessStateEvent, ProtocolError, ProtocolErrorCode,
-			ReflectionAnswer, ReflectionQuery, RegisterPresence, ReleasePresence, ResourceCompletion,
-			RestartProcess, Retire, RevokeApprovalGrants, SearchComplete, SearchMatchMsg,
-			SearchRequest, SendInput, ServerFrame, ServerHello, SignalProcess, SignalRequest,
-			SiteMaterialized, StartProcess, StdinFrame, StopProcess, Update, Verdict, WalkComplete,
-			WalkEntry, WalkRequest, WorktreeResult, cancel_request, client_frame, data_event,
-			data_request, data_response, document_op, document_result, exec_session_op,
+			DeviceResult, EditRepairAnswer, EditRepairQuery, EvalResetRequest, EventStreamError,
+			EventStreamKind, ExecRequest, ExecStarted, ExitEvent, GetProcess, HttpRequest,
+			HttpResponse, Interrupt, InvocationScope, InvokeAccepted, InvokeDevice, InvokeTool,
+			ListProcesses, MaterializeSite, MergeWorktree, OpenSessionRequest, OpenSessionResponse,
+			OutputAttached, OutputFrame, PresenceRegistered, PresenceReleased, ProcessCommandAccepted,
+			ProcessInfo, ProcessList, ProcessOutput, ProcessStarted, ProcessStateEvent, ProtocolError,
+			ProtocolErrorCode, ReflectionAnswer, ReflectionQuery, RegisterPresence, ReleasePresence,
+			ResourceCompletion, RestartProcess, Retire, RevokeApprovalGrants, SearchComplete,
+			SearchMatchMsg, SearchRequest, SendInput, ServerFrame, ServerHello, SignalProcess,
+			SignalRequest, SiteMaterialized, StartProcess, StdinFrame, StopProcess, Update, Verdict,
+			WalkComplete, WalkEntry, WalkRequest, WorktreeResult, cancel_request, client_frame,
+			data_event, data_request, data_response, document_op, document_result, exec_session_op,
 			exec_session_result, mcp_op, mcp_result, resource_op, server_frame, stdin_frame,
 			workspace_op, workspace_result, worktree_op,
 		},
@@ -349,13 +349,26 @@ impl InvocationPrincipal {
 /// different grant does not mutate the shared transport or another session.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InvocationGrant {
-	pty_denied: bool,
+	pty_denied:     bool,
+	devices_denied: bool,
 }
 
 impl InvocationGrant {
 	/// Creates an unrestricted invocation grant.
 	pub const fn unrestricted() -> Self {
-		Self { pty_denied: false }
+		Self { pty_denied: false, devices_denied: false }
+	}
+
+	/// Denies [`EnvClient::invoke_device`] for invocations carrying this grant.
+	#[must_use]
+	pub const fn deny_devices(mut self) -> Self {
+		self.devices_denied = true;
+		self
+	}
+
+	/// Returns whether device invocation is denied.
+	pub const fn devices_denied(self) -> bool {
+		self.devices_denied
 	}
 
 	/// Denies pseudo-terminal allocation for invocations carrying this grant.
@@ -374,6 +387,7 @@ impl InvocationGrant {
 		InvocationScope {
 			invocation_id: invocation_id.to_owned(),
 			pty_denied: self.pty_denied,
+			devices_denied: self.devices_denied,
 			session_id: principal.map_or_else(String::new, |owner| owner.session_id.to_string()),
 			agent_id: principal.map_or_else(String::new, |owner| owner.agent_id.to_string()),
 			..InvocationScope::default()
@@ -2215,6 +2229,29 @@ impl EnvClient {
 			stream,
 			guard: Some(guard),
 		})
+	}
+
+	/// Calls one mounted device leaf in a single request (ADR 0081).
+	///
+	/// The server resolves `request.path` to one leaf of an extension the
+	/// operator admitted, judges and admits it as it does a shell `dyn` call,
+	/// and answers with the leaf's JSON result or a protocol error. It refuses a
+	/// device root it does not list, and a grant narrowed with
+	/// [`InvocationGrant::deny_devices`].
+	pub async fn invoke_device(&self, request: InvokeDevice) -> Result<DeviceResult, ClientError> {
+		let scope = self
+			.grant
+			.wire(request.invocation_id.as_str(), self.principal.as_ref());
+		let (mut stream, guard) = self
+			.open_guarded_wire(client_frame::Body::InvokeDevice(request), Some(scope))
+			.await?;
+		let reply = stream.next().await;
+		stream.finish();
+		guard.relinquish();
+		match response_body(reply?.ok_or(ClientError::TransportClosed)?)? {
+			server_frame::Body::DeviceResult(result) => Ok(result),
+			_ => Err(ClientError::UnexpectedResponse { expected: "DeviceResult" }),
+		}
 	}
 
 	/// Opens a persistent, server-owned exec session rooted at `cwd`.

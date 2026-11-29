@@ -19,7 +19,7 @@ use std::{
 };
 
 use omp_core::{CowBytes, Str};
-use omp_env::{ClientError, EnvClient, InvocationEvent};
+use omp_env::{ClientError, EnvClient};
 use omp_exec::{
 	BackendCapabilities, BackendId, CacheSupport, CancelOutcome, CancelSupport, ExecutionBackend,
 	ExecutionError, ExecutionEvent, ExecutionRequest, ExecutionResult, ExecutionRun, Outcome,
@@ -113,6 +113,11 @@ impl DelegatedBackend {
 	}
 
 	/// Calls one device operation and returns its JSON result.
+	///
+	/// The operation is a device path (`exec/start`), so the call goes through
+	/// the `InvokeDevice` frame and not `InvokeTool`, which only names tools
+	/// (ADR 0081). The arguments travel in the frame and no secret is among them
+	/// (ADR 0075).
 	async fn call_device(
 		&self,
 		operation: &'static str,
@@ -120,106 +125,29 @@ impl DelegatedBackend {
 	) -> Result<Value, DelegatedError> {
 		let seq = INVOCATION_COUNTER.fetch_add(1, Ordering::Relaxed);
 		let invocation_id = format!("delegated-{}-{}", operation, seq);
-
 		tracing::debug!(operation, invocation_id, "delegated backend invoking device");
-
-		let invoke = omp_env::frame::InvokeTool {
+		let request = omp_env::frame::InvokeDevice {
 			invocation_id,
-			name: operation.to_string(),
+			path: operation.to_string(),
 			rev: device::REVISION.to_owned(),
 			deadline_ms: u64::try_from(Duration::from_secs(30).as_millis()).unwrap_or(u64::MAX),
-			output_request: omp_env::frame::OutputRequest::Complete as i32,
-			restrictions: None,
+			args: bytes::Bytes::from(serde_json::to_vec(&args).unwrap_or_else(|_| b"{}".to_vec())),
 			..Default::default()
 		};
-
-		let mut invocation = self.inner.client.invoke(invoke).await.map_err(|e| {
-			tracing::error!(operation, error = %e, "delegated backend invoke failed");
-			DelegatedError::Transport(e)
-		})?;
-
-		// Wait for acceptance
-		match invocation.next_event().await.map_err(|e| {
-			tracing::error!(operation, error = %e, "delegated backend next_event failed");
-			DelegatedError::Transport(e)
-		})? {
-			Some(InvocationEvent::Accepted(_)) => {
-				tracing::debug!(operation, "delegated backend device accepted");
-			},
-			Some(InvocationEvent::Verdict(v)) => {
-				// Some devices may return immediately with verdict
-				return Self::extract_result(v, operation);
-			},
-			_ => {
-				tracing::error!(operation, "delegated backend device did not accept");
-				return Err(DelegatedError::Device {
-					operation,
-					detail: Str::new_static("device did not accept"),
-				});
-			},
-		}
-
-		// Commit empty args with the device-specific arguments
-		let args_bytes =
-			bytes::Bytes::from(serde_json::to_vec(&args).unwrap_or_else(|_| b"{}".to_vec()));
-		invocation
-			.commit_args(args_bytes, Default::default(), 0, None)
+		let result = self
+			.inner
+			.client
+			.invoke_device(request)
 			.await
 			.map_err(|e| {
-				tracing::error!(operation, error = %e, "delegated backend commit_args failed");
+				tracing::error!(operation, error = %e, "delegated backend invoke_device failed");
 				DelegatedError::Transport(e)
 			})?;
-
-		tracing::debug!(operation, "delegated backend args committed, waiting for verdict");
-
-		// Stream events until verdict
-		loop {
-			match invocation.next_event().await.map_err(|e| {
-				tracing::error!(operation, error = %e, "delegated backend verdict stream failed");
-				DelegatedError::Transport(e)
-			})? {
-				Some(InvocationEvent::Verdict(v)) => {
-					tracing::debug!(operation, "delegated backend received verdict");
-					return Self::extract_result(v, operation);
-				},
-				Some(InvocationEvent::Accepted(_)) | Some(InvocationEvent::Update(_)) => {
-					// Continue streaming
-				},
-				Some(InvocationEvent::Admission(_)) => {
-					tracing::error!(operation, "delegated backend unexpected admission query");
-					// Should not happen for backend operations
-					return Err(DelegatedError::Device {
-						operation,
-						detail: Str::new_static("unexpected admission query"),
-					});
-				},
-				None => {
-					tracing::error!(operation, "delegated backend stream closed without verdict");
-					return Err(DelegatedError::Device {
-						operation,
-						detail: Str::new_static("device stream closed without verdict"),
-					});
-				},
-			}
-		}
-	}
-
-	fn extract_result(
-		v: omp_env::frame::Verdict,
-		operation: &'static str,
-	) -> Result<Value, DelegatedError> {
-		// Check for error outcome
-		if v.is_error {
-			return Err(DelegatedError::Device {
-				operation,
-				detail: Str::new_static("device returned error"),
-			});
-		}
-		// Parse the json bytes field as a JSON Value
-		if v.json.is_empty() {
+		if result.result_json.is_empty() {
 			return Err(DelegatedError::Malformed { operation });
 		}
-		serde_json::from_slice(&v.json).map_err(|_| DelegatedError::Malformed { operation })
+		serde_json::from_slice(&result.result_json)
+			.map_err(|_| DelegatedError::Malformed { operation })
 	}
 }
 

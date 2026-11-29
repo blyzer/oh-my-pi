@@ -432,6 +432,7 @@ fn route_client_frame(
 			| client_frame::Body::BlobDelete(_)
 			| client_frame::Body::Retire(_)
 			| client_frame::Body::HttpRequest(_)
+			| client_frame::Body::InvokeDevice(_)
 			| client_frame::Body::Shutdown(_)
 			| client_frame::Body::RegisterPresence(_)
 			| client_frame::Body::ReleasePresence(_)

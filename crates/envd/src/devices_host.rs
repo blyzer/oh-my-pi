@@ -438,6 +438,45 @@ impl DynHost {
 		cancellation: CancellationToken,
 		issuer: CommandIssuer,
 	) -> DynFuture<'_, DynCallOutput> {
+		self.call_from(DynamicInvocationSource::ShellDyn, name, args, cancellation, issuer)
+	}
+
+	/// Reports whether `path` names one mounted device leaf, so a caller can
+	/// tell an unknown leaf from a refusal before it calls.
+	pub(crate) fn resolves_device(&self, path: &str) -> bool {
+		let Ok(path) = DevicePath::parse(path) else {
+			return false;
+		};
+		self
+			.catalog
+			.registry()
+			.is_some_and(|registry| registry.resolve_device(&path).is_ok())
+	}
+
+	/// Invokes one device leaf for a client's `InvokeDevice` frame.
+	///
+	/// This is the shell `dyn` path with its judgment and admission, recorded as
+	/// `DynamicInvocationSource::ClientDevice`, for the connection that issued
+	/// the frame. The caller has already limited the root to the ones a client
+	/// may reach.
+	pub(crate) fn call_client_device(
+		&self,
+		path: &str,
+		args: Value,
+		cancellation: CancellationToken,
+		issuer: CommandIssuer,
+	) -> DynFuture<'_, DynCallOutput> {
+		self.call_from(DynamicInvocationSource::ClientDevice, path, args, cancellation, issuer)
+	}
+
+	fn call_from(
+		&self,
+		source: DynamicInvocationSource,
+		name: &str,
+		args: Value,
+		cancellation: CancellationToken,
+		issuer: CommandIssuer,
+	) -> DynFuture<'_, DynCallOutput> {
 		let name = Str::new(name);
 		Box::pin(async move {
 			let CommandIssuer { owner, approvals, reflection } = issuer;
@@ -509,7 +548,7 @@ impl DynHost {
 							&effects,
 							target.confinement,
 							&fetches,
-							DynamicInvocationSource::ShellDyn,
+							source,
 							approvals.as_ref(),
 							cancellation.clone(),
 						)

@@ -35,7 +35,7 @@ use omp_e2e::{
 	support::{InProcessEnvHarness, OperatorHome, Scratch, within},
 };
 use omp_env::ExecEvent;
-use omp_proto::env::v1::{ExecRequest, InvokeTool, OpenSessionRequest, Script};
+use omp_proto::env::v1::{ExecRequest, InvokeDevice, InvokeTool, OpenSessionRequest, Script};
 use url::Url;
 
 const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
@@ -363,6 +363,89 @@ async fn the_ci_and_forge_extensions_mount_and_run_their_leaves() -> Result<()> 
 				 `{refusal}`); got: {output}"
 			)));
 		}
+	}
+	Ok(())
+}
+
+/// Calls `path` through the `InvokeDevice` frame, retrying while the leaf is
+/// not mounted yet (the hook mounts leaves while the Environment opens).
+/// Returns the last answer.
+async fn invoke_device_when_mounted(
+	harness: &InProcessEnvHarness,
+	path: &str,
+	args: &str,
+) -> Result<Result<omp_proto::env::v1::DeviceResult, omp_env::ClientError>> {
+	let mut answer = None;
+	for attempt in 0..40 {
+		let request = InvokeDevice {
+			invocation_id: format!("p9-device-{}-{attempt}", path.replace('/', "-")),
+			path:          path.to_owned(),
+			rev:           "buildbuddy.1".to_owned(),
+			deadline_ms:   0,
+			args:          bytes::Bytes::from(args.to_owned()),
+			..InvokeDevice::default()
+		};
+		let outcome =
+			within("invoke device", STEP_LIMIT, harness.client().invoke_device(request)).await?;
+		let mounted = !matches!(&outcome, Err(error) if format!("{error:?}").contains("NotFound"));
+		answer = Some(outcome);
+		if mounted {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(250)).await;
+	}
+	answer.ok_or_else(|| error("the device was never called"))
+}
+
+/// A client reaches a mounted exec leaf through the `InvokeDevice` frame. The
+/// call is accepted and reaches the extension's handler: `exec/describe`
+/// answers from static data with `"backend": "buildbuddy"` and sends nothing
+/// over the network.
+///
+/// Until this frame existed, `InvokeTool { name: "exec/describe" }` was
+/// `NotFound`, because leaves are device leaves and not tool identities (ADR
+/// 0081, option B).
+#[tokio::test]
+async fn an_invoke_device_frame_runs_the_exec_leaf() -> Result<()> {
+	let Some((_operator, harness)) = admitted_harness().await? else {
+		return Ok(());
+	};
+	let result = invoke_device_when_mounted(&harness, "exec/describe", "{}")
+		.await?
+		.context("InvokeDevice exec/describe")?;
+	let text = String::from_utf8_lossy(&result.result_json).into_owned();
+	assert!(
+		text.contains("\"backend\"") && text.contains("buildbuddy"),
+		"`InvokeDevice exec/describe` did not reach the extension's leaf handler (it answers with \
+		 `\"backend\": \"buildbuddy\"`); got: {text}"
+	);
+	Ok(())
+}
+
+/// The frame is fail closed: a client may invoke only the device roots the
+/// server lists (`exec`), and a root off the list is refused before the path is
+/// looked up, so a refusal does not say whether the leaf exists.
+#[tokio::test]
+async fn an_invoke_device_frame_refuses_a_root_that_is_not_listed() -> Result<()> {
+	let Some((_operator, harness)) = admitted_harness().await? else {
+		return Ok(());
+	};
+	for path in ["eval/anything", "ci_host/status", "nothing/at_all"] {
+		let request = InvokeDevice {
+			invocation_id: format!("p9-device-refused-{}", path.replace('/', "-")),
+			path:          path.to_owned(),
+			rev:           "buildbuddy.1".to_owned(),
+			deadline_ms:   0,
+			args:          bytes::Bytes::from_static(b"{}"),
+			..InvokeDevice::default()
+		};
+		let outcome =
+			within("invoke device", STEP_LIMIT, harness.client().invoke_device(request)).await?;
+		let text = format!("{outcome:?}");
+		assert!(
+			text.contains("PermissionDenied"),
+			"`InvokeDevice {{ path: {path:?} }}` was expected to be PermissionDenied, got {text}"
+		);
 	}
 	Ok(())
 }

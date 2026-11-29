@@ -798,6 +798,11 @@ impl ExecHost {
 		self
 	}
 
+	/// The live dynamic-device bridge, when one is installed.
+	pub(crate) fn devices(&self) -> Option<Arc<crate::devices_host::DynHost>> {
+		self.inner.devices.lock().clone()
+	}
+
 	/// Installs the live dynamic-device bridge used by subsequently opened
 	/// sessions.
 	pub fn install_devices(&self, host: Arc<crate::devices_host::DynHost>) {

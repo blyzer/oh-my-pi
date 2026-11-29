@@ -52,6 +52,8 @@ const SHELL_TOOL: &str = "bash";
 pub(crate) enum DynamicInvocationSource {
 	/// A target selected by the in-process shell's `dyn` builtin.
 	ShellDyn,
+	/// A device leaf a client called through the `InvokeDevice` frame.
+	ClientDevice,
 }
 
 /// Typed refusal from nested dynamic-target admission.
