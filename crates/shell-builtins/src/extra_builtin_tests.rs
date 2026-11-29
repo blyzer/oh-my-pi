@@ -256,7 +256,32 @@ fn sd_in_place_replaces_the_file_atomically() {
 }
 
 #[test]
-fn atomic_replace_cleans_up_when_the_directory_refuses_the_temporary_file() {
+fn atomic_replace_removes_its_temporary_file_when_the_rename_fails() {
+	let tree = Tree::new();
+	let (mut host, _) = Host::for_test("sd", Vec::<u8>::new(), &tree.root);
+	host.set_test_path_policy(Arc::new(ScopedPathPolicy::new(&tree.root)));
+	let target = tree.root.join("f");
+	fs::write(&target, b"old").expect("file");
+
+	// The temporary file is complete when `between` runs; turning the target
+	// name into a non-empty directory then makes `renameat` fail.
+	let result = atomic_write::replace_inner(&host, &target, b"new", "sd", || {
+		assert!(!temp_names(&tree.root).is_empty(), "the temporary file exists before the rename");
+		fs::remove_file(&target).expect("remove target");
+		fs::create_dir(&target).expect("directory in its place");
+		fs::write(target.join("child"), b"kept").expect("child");
+	});
+	assert!(result.is_err(), "a rename over a non-empty directory must fail");
+	assert_eq!(fs::read(target.join("child")).expect("child"), b"kept");
+	assert!(
+		temp_names(&tree.root).is_empty(),
+		"the temporary file is removed: {:?}",
+		temp_names(&tree.root)
+	);
+}
+
+#[test]
+fn atomic_replace_refuses_a_target_the_policy_does_not_admit() {
 	let tree = Tree::new();
 	let (mut host, _) = Host::for_test("sd", Vec::<u8>::new(), &tree.root);
 	host.set_test_path_policy(Arc::new(ScopedPathPolicy::new(tree.root.join("allowed"))));
