@@ -87,6 +87,9 @@ all recipes.
   `scripts/delete-merged-branch.sh [--dry-run] <branch>...`: it deletes a branch only when its pull request is
   merged with the very commit the branch points at, that commit is on `origin/<base>`, and the branch is not
   protected or checked out. Anything it refuses (an unmerged or moved branch) is left for the user to decide.
+- Dependent changes: when change B needs an open change A, open them as a stack with `gh stack`, never as
+  branches rebased by hand (`docs/STACKED_PRS.md`: commands, the rules that follow from the hooks, and what is
+  still unverified).
 - Iterate targeted (`just check-pkg <pkg>`, `just test-pkg <pkg>`); broaden
   (`check`, `test`, `lint`) after the changed contract passes.
 - ADR 0049 profiles: `just check-minimal-caps` typechecks default `omp-app` and
