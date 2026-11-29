@@ -564,6 +564,11 @@ pub struct ExtHostToolCall {
 	pub name:          Str,
 	/// Registered tool revision.
 	pub rev:           Str,
+	/// Mounted leaf path (`exec/describe`) when the call targets a dynamic
+	/// device leaf. The route is still found by `name` and `rev`, the parent's,
+	/// and the extension receives this path so it can select the leaf's body.
+	/// `None` for every other call, which addresses its tool by name.
+	pub path:          Option<Str>,
 	/// Maximum execution duration after the worker receives the call.
 	pub deadline:      Duration,
 }
@@ -3949,7 +3954,14 @@ async fn run_control_supervisor(
 				let mut arguments = serde_json::Map::new();
 				arguments.insert(
 					String::from("path"),
-					serde_json::Value::String(invocation.call.name.to_string()),
+					serde_json::Value::String(
+						invocation
+							.call
+							.path
+							.as_ref()
+							.unwrap_or(&invocation.call.name)
+							.to_string(),
+					),
 				);
 				arguments.insert(
 					String::from("family"),
@@ -4527,6 +4539,7 @@ mod tests {
 					invocation_id: sf!("queued"),
 					name:          sf!("tool"),
 					rev:           sf!("1"),
+					path:          None,
 					deadline:      Duration::from_secs(1),
 				},
 				events,

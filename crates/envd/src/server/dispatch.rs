@@ -3608,6 +3608,7 @@ impl EnvServer {
 				invocation_id: invocation_id.clone(),
 				name: name.clone(),
 				rev: Str::from(request.rev),
+				path: None,
 				deadline,
 			}) {
 				Ok(invocation) => invocation,

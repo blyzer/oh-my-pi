@@ -132,34 +132,51 @@ async def cancel(args: dict[str, Any]) -> dict[str, Any]:
         raise errors.BuildBuddyUnavailable("cancel", str(exc)) from exc
 
 
+def _as_keywords(operation):
+    """Adapt an ``operation(args)`` function to the host's calling convention.
+
+    A mounted leaf's body is called with the call's arguments as keywords,
+    like any other device body (``omp.devices._dispatch_device``). These
+    operations, and their unit tests, take one ``args`` mapping, so this wraps
+    them instead of rewriting each signature.
+    """
+
+    async def body(**args: Any) -> dict[str, Any]:
+        return await operation(args)
+
+    body.__name__ = getattr(operation, "__name__", "body")
+    body.__doc__ = operation.__doc__
+    return body
+
+
 _LEAVES: tuple[MountSpec, ...] = (
     MountSpec(
         subpath="describe",
-        body=describe,
+        body=_as_keywords(describe),
         schema=_ARGS_SCHEMA,
         summary="BuildBuddy backend capabilities (REAPI + Run API)",
     ),
     MountSpec(
         subpath="start",
-        body=start,
+        body=_as_keywords(start),
         schema=_ARGS_SCHEMA,
         summary="Start a remote execution run on BuildBuddy",
     ),
     MountSpec(
         subpath="poll",
-        body=poll,
+        body=_as_keywords(poll),
         schema=_ARGS_SCHEMA,
         summary="Poll a BuildBuddy execution's status",
     ),
     MountSpec(
         subpath="get_log",
-        body=get_log,
+        body=_as_keywords(get_log),
         schema=_ARGS_SCHEMA,
         summary="Fetch logs for a BuildBuddy execution",
     ),
     MountSpec(
         subpath="cancel",
-        body=cancel,
+        body=_as_keywords(cancel),
         schema=_ARGS_SCHEMA,
         summary="Cancel a BuildBuddy execution (REST returns Unsupported)",
     ),
