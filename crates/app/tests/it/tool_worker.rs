@@ -548,6 +548,7 @@ fn open_committed(
 		invocation_id: sf!(invocation_id),
 		name: sf!(name),
 		rev: sf!("1"),
+		path: None,
 		deadline,
 	})?;
 	invocation.args_committed(ArgsCommitted {

@@ -47,6 +47,9 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 				invocation_id: request.invocation_id.clone(),
 				name: request.name.clone(),
 				rev: request.rev.clone(),
+				// A dynamic leaf is found by its parent's name and revision, and
+				// the extension selects the leaf's body by this path.
+				path: request.path.sub.as_ref().map(|sub| sf!("{}/{}", request.path.name, sub)),
 				deadline,
 			}) {
 				Ok(invocation) => invocation,
@@ -127,6 +130,7 @@ impl PreludeInvoker for PreludeBridgeInvoker {
 				invocation_id: invocation_id.clone(),
 				name:          Str::new(name),
 				rev:           Str::new(rev),
+				path:          None,
 				deadline:      PRELUDE_CALL_DEADLINE,
 			})
 			.map_err(|error| {
