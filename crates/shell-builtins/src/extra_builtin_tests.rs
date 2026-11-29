@@ -244,6 +244,31 @@ fn atomic_replace_cleans_up_when_the_directory_refuses_the_temporary_file() {
 }
 
 #[test]
+fn atomic_replace_never_exposes_contents_beyond_the_targets_mode() {
+	let tree = Tree::new();
+	let file = tree.root.join("f");
+	fs::write(&file, b"old").expect("file");
+	set_mode(&file, 0o640);
+	let (mut host, _) = Host::for_test("sd", Vec::<u8>::new(), &tree.root);
+	host.set_test_path_policy(Arc::new(ScopedPathPolicy::new(&tree.root)));
+
+	let mut seen = None;
+	let result = atomic_write::replace_observed(
+		&host,
+		&file,
+		b"secret",
+		"sd",
+		|temp| seen = Some(temp.metadata().expect("temp metadata").permissions().mode() & 0o7777),
+		|| {},
+	);
+	assert!(result.is_ok(), "{result:?}");
+	let seen = seen.expect("the temporary file existed before its contents were written");
+	assert_eq!(seen & !0o640, 0, "{seen:04o} is wider than the target's 0640 before the write");
+	assert_eq!(mode_of(&file), 0o640, "the final mode is the target's");
+	assert_eq!(fs::read(&file).expect("replaced"), b"secret");
+}
+
+#[test]
 fn sd_in_place_stays_inside_the_root_when_its_directory_is_swapped_for_a_link() {
 	let tree = Tree::new();
 	let outside_dir = tempfile::tempdir().expect("outside");

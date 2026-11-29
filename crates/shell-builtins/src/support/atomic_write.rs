@@ -55,6 +55,21 @@ pub(crate) fn replace_inner(
 	tag: &str,
 	between: impl FnOnce(),
 ) -> io::Result<()> {
+	replace_observed(host, target, contents, tag, |_| {}, between)
+}
+
+/// [`replace_inner`], also running `before_write` with the temporary file just
+/// before the contents are written to it, which is the moment its mode decides
+/// who can read them.
+#[cfg(unix)]
+pub(crate) fn replace_observed(
+	host: &Host,
+	target: &Path,
+	contents: &[u8],
+	tag: &str,
+	before_write: impl FnOnce(&File),
+	between: impl FnOnce(),
+) -> io::Result<()> {
 	use crate::{host::WriteSite, support::safe_traversal::SymlinkBehavior};
 
 	fn write_and_swap(
@@ -62,15 +77,28 @@ pub(crate) fn replace_inner(
 		temp_name: &OsStr,
 		mut temp: File,
 		contents: &[u8],
+		before_write: impl FnOnce(&File),
 		between: impl FnOnce(),
 	) -> io::Result<()> {
 		use std::os::unix::fs::PermissionsExt;
 
+		let target_mode = site
+			.dir
+			.stat_at(&site.name, SymlinkBehavior::NoFollow)
+			.ok()
+			.filter(|stat| {
+				u32::from(stat.st_mode) & u32::from(libc::S_IFMT) != u32::from(libc::S_IFLNK)
+			})
+			.map(|stat| u32::from(stat.st_mode) & 0o7777);
+		// The temporary file is created at the default mode (readable by others
+		// under the usual umask). Narrow it to the owner, and to the target's own
+		// narrower mode, before any content is written, so the new contents are
+		// never readable beyond what the target allows.
+		let narrow = target_mode.map_or(0o600, |mode| mode & 0o600);
+		temp.set_permissions(std::fs::Permissions::from_mode(narrow))?;
+		before_write(&temp);
 		temp.write_all(contents)?;
-		if let Ok(stat) = site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow)
-			&& u32::from(stat.st_mode) & u32::from(libc::S_IFMT) != u32::from(libc::S_IFLNK)
-		{
-			let mode = u32::from(stat.st_mode) & 0o7777;
+		if let Some(mode) = target_mode {
 			temp.set_permissions(std::fs::Permissions::from_mode(mode))?;
 		}
 		// Close before the rename so the complete contents are published under
@@ -83,7 +111,7 @@ pub(crate) fn replace_inner(
 	let site = host.open_write_site(target)?;
 	let dir = site.path.parent().unwrap_or(Path::new("/"));
 	let (temp_name, temp) = create_sibling_temp(host, dir, &site.name, tag)?;
-	let result = write_and_swap(&site, &temp_name, temp, contents, between);
+	let result = write_and_swap(&site, &temp_name, temp, contents, before_write, between);
 	if result.is_err() {
 		let _ = site.dir.unlink_at(&temp_name, false);
 	}
