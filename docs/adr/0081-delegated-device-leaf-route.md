@@ -91,7 +91,7 @@ Recommend **B for the route**. The faults every option shared (the extension not
 - **S0, hygiene, independent of the choice** (PR #770). Delete the manifest-stripping code and its stale comment in `p9_delegated_route.rs`, and correct the two documents that still name `[requires]` as a blocker (see "The `[requires]` table" below).
 - **S1, the extension loads and mounts its leaves** (PR #772, done). Four faults fixed, with a test that resolves all five leaves and a test that pins the dispatch gap.
 - **S1b, dispatch carries the leaf path** (PR #773, done). The S1 pin is turned around: `dyn exec/describe` answers from the real handler. No wire change was needed.
-- **S2, the route.** The frame, the handler with `DynamicAdmission`, `EnvClient::invoke_device`, and the driver switch. The `InvokeTool` NotFound test turns around: the call is accepted and reaches the leaf.
+- **S2, the route** (done). The frame, the handler, `EnvClient::invoke_device`, and the driver switch. The handler shares one dispatch function with `dyn` (`DynHost::call_from`), so judgment and admission are the same code, recorded as `DynamicInvocationSource::ClientDevice`. The server checks, in order: a non-empty `invocation_id`, the scope's `devices_denied`, the root against the fixed list (`exec` only), a mounted leaf, JSON arguments. A root off the list is refused whether or not the leaf exists. A leaf that returns media or several parts is refused with `Unsupported`, because `DeviceResult` carries one JSON value. `partition.rs` routes the frame to the environment, as `Exec`. `SCHEMA_REV` is 31. The `InvokeTool` NotFound test stays, as it should: a top-level tool call of a leaf is still not found.
 - **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money).
 
 If the owner declines protocol growth, **C** needs no wire change and can ship sooner, at the cost above, and is now unblocked. **A** is not recommended: it spends R4 to save a proto field.
@@ -107,7 +107,7 @@ The `[requires] python = ">=3.14"` table that native admission rejected (`invali
 ## Consequences
 
 - If B is accepted, the env protocol gains one additive frame and a handler that must be kept in step with the `dyn` path. Sharing the dispatch function in S1 is what keeps them in step.
-- Until S2 lands, `p9_delegated_route` keeps pinning `NotFound`, and a live BuildBuddy run stays impossible. This is stated in `STATUS.md` and does not change.
+- With S2 the delegated backend calls the leaf through `InvokeDevice`. A live BuildBuddy run is still not done: it needs a stored `buildbuddy` account, which is S3. S2 proves the embedded Environment only; the frame is wire-level, but no test runs it against a remote envd.
 - Whichever option is chosen, the exec leaves still need DATA effects declared to pass the gate. That is the subject of ADR 0076 and is not decided here.
 
 ## Provisional answers (agent, under delegated autonomy; the owner may overturn)
