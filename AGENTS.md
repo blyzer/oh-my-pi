@@ -805,26 +805,22 @@ Follow these stages:
 
 ### Autonomous runs
 
-Applies to any run the user has delegated end to end. Every rule holds with
-the native primitives (`task`, workpools, waits, todos). When `fabric_exec`
-is available it is a second way to apply them, never a requirement: nothing
-in this repository may depend on a plugin.
+Applies to any run the user has delegated end to end, whatever tool the
+agent runs in. The rules use only the native primitives (`task`, workpools,
+waits, todos); nothing in this repository depends on a particular plugin.
 
 - The spec is the ADR: `docs/adr/`, its `STATUS.md` row, and its "Owner
   questions". Skills in `.claude/skills/`: `omp-adr` (write or amend),
   `omp-gap-research` and `omp-source-audit` (research), `omp-adr-plan` and
   `omp-slice-plan` (one-PR slices), `omp-implement-slice` (build one slice),
   `omp-pre-pr` and `omp-evidence-review` (review against evidence).
-- With Fabric: `fabric-spec` audits the work against the ADR,
-  `fabric-supervisor` keeps one long task on its goal, `fabric-workflow` runs
-  phased fan-out (audits, migrations), and `fabric-swarm` serves only
-  long-lived delegated work with durable tasks. Chain them in that order when
-  each needs the previous one; load the others by their description.
+- Audit the work against the ADR before calling a slice done, and keep one
+  long task tied to its goal instead of drifting to adjacent work.
 - Check directly first: one read, grep or short run answers most questions.
   Fan out only for independent slices (see Execution policy), never to learn
   what one check would tell.
-- Bound every spawn: a fixed number of agents and a token budget
-  (`agentBudget` and `tokenBudget` in `fabric_exec`). Report what was spent.
+- Bound every spawn: a fixed number of agents and a token budget. Report what
+  was spent.
 - Stop and ask the user at: an ADR "Owner questions" item; a wire, protocol
   or schema change; credentials, keys or money (a live BuildBuddy run); a
   push to a protected branch, a merge, or a deletion not authorized; and any
@@ -832,8 +828,10 @@ in this repository may depend on a plugin.
 - A choice the agent makes for the owner is provisional. Record it in the ADR
   under "Provisional answers" with who decided and why, keep its `STATUS.md`
   row at "not owner-reviewed", and leave the owner free to overturn it.
-- Weigh open design choices with the `six-thinking-hats` skill when it is
-  installed, and write the verdict down; never decide them silently.
+- Weigh open design choices from several viewpoints (for example the
+  `six-thinking-hats` skill, when installed) and write the verdict down;
+  never decide them silently.
+
 
 ### Verification policy
 
