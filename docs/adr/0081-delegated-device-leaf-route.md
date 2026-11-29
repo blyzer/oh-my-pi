@@ -6,7 +6,7 @@ Area: extensions, env protocol, remote execution
 
 Read against `omp2` at `31cc30fa9f`. Number 0081 is the next free number on that commit and may be renumbered.
 
-**Review status.** Draft. One agent read the code paths named below and wrote this. What was run is `crates/e2e/tests/p9_delegated_route.rs` on macOS (PR #772), including the findings under "What S1 found"; everything else is read. No machine review, no owner review. It changes no existing ADR. Statements marked *read* come from reading the code, not from running it.
+**Review status.** Draft. One agent read the code paths named below and wrote this. What was run is `crates/e2e/tests/p9_delegated_route.rs` on macOS (PRs #772 and #773), including the findings under "What S1 found"; everything else is read. No machine review, no owner review. It changes no existing ADR. Statements marked *read* come from reading the code, not from running it.
 
 ## Context
 
@@ -18,7 +18,7 @@ Three server-side paths already dispatch a mounted leaf (*read*):
 
 1. **CONTROL, from an extension.** `DeviceControlFactory::invoke` (`crates/envd/src/tools/registry.rs:603`) needs an active invocation, finds the one mounted leaf by path, runs `admission.admit(context, entry, args)` (`:631`) and dispatches the `omp.devices.call` callback to the owning extension.
 2. **Host-issued, from inside envd.** `call_mounted` (`:661`) and `call_mounted_ci` (`:719`) find the leaf the same way and dispatch the same callback with `dispatch_host`. They have **no admission step** and no nested CONTROL parent. Composition binds the CI one at `crates/envd/src/server/control_factories.rs:941-942` (`client.bind(device_factory.ci_invoker())`). Their callers are envd-resident `forge` and `ci` roster tools, not a client.
-3. **The shell `dyn` builtin.** `crates/envd/src/devices_host.rs:480-560` judges the leaf's effects, calls `DynamicAdmission::admit(.., DynamicInvocationSource::ShellDyn, approvals, ..)`, then runs a native leaf with `registry.invoke_device` or a worker leaf with `invoker.invoke(DeviceInvokeRequest { path, name, rev, owner: claimant, site, worker, .. })` (`:545-560`, five-minute deadline). **Run, not read: this does not reach a dynamic worker leaf today.** `WorkerDeviceInvoker` opens the worker call by the parent's name and revision and drops the `path` (see "What S1 found").
+3. **The shell `dyn` builtin.** `crates/envd/src/devices_host.rs:480-560` judges the leaf's effects, calls `DynamicAdmission::admit(.., DynamicInvocationSource::ShellDyn, approvals, ..)`, then runs a native leaf with `registry.invoke_device` or a worker leaf with `invoker.invoke(DeviceInvokeRequest { path, name, rev, owner: claimant, site, worker, .. })` (`:545-560`, five-minute deadline). **It did not reach a dynamic worker leaf until PR #773**: `WorkerDeviceInvoker` opened the worker call by the parent's name and revision and dropped the `path` (see "What S1 found"). After #773 `dyn exec/describe` runs the real handler (run, not read).
 
 `exec/start` starts remote execution that the operator pays for with a key the host places at egress (ADR 0075). Reaching it is an authorization point, not a lookup. The profile is embedded Environment only today.
 
@@ -32,7 +32,7 @@ Three server-side paths already dispatch a mounted leaf (*read*):
 - **R4.** It does not widen what every `InvokeTool` caller can reach, and it does not put leaves in the model's tool roster.
 - **R5.** No secret travels in the arguments. ADR 0075 S4 already meets this.
 - **R6.** It works for the embedded Environment now and does not rule out a remote envd.
-- **R7.** A call to a mounted worker leaf reaches that leaf's handler, which needs the leaf's `path` to arrive at the extension. Today it does not (S1 ran it).
+- **R7.** A call to a mounted worker leaf reaches that leaf's handler, which needs the leaf's `path` to arrive at the extension. The shell path did not deliver it; #773 does.
 
 ## Options
 
@@ -75,26 +75,26 @@ S1 set out to answer an activation question and found it was the wrong question.
 
 After the fixes the five leaves mount when the Environment opens, with no client action, and `dyn exec/<leaf> --help` resolves each one. `ci` and `forge` have the same one-parameter handler and are not covered (see #772).
 
-**The gap that remains is dispatch.** `dyn exec/describe` resolves the leaf and is then refused: `'exec' is a dynamic device parent; call one of its mounted leaves`. This is run. The cause is *read*, and fits that message: `DevicesHost` builds a `DeviceInvokeRequest` that carries the leaf `path`, but `WorkerDeviceInvoker::invoke` opens the call with `ExtHostToolCall { invocation_id, name, rev, deadline }`, which has no path, so the call lands on the parent's tool handler. The one dispatch that sends a leaf path to the extension is `omp.devices.call` over CONTROL, used by `DeviceControlFactory::invoke` and `call_mounted` (*read*, not run).
+**The next gap was dispatch, and #773 closes it.** `dyn exec/describe` resolved the leaf and was then refused: `'exec' is a dynamic device parent; call one of its mounted leaves` (run). `DevicesHost` builds a `DeviceInvokeRequest` that carries the leaf `path`, but `WorkerDeviceInvoker::invoke` opened the call with `ExtHostToolCall { invocation_id, name, rev, deadline }`, which had no path, so the call landed on the parent's tool handler. #773 adds an optional `path` to `ExtHostToolCall`, set for dynamic leaves and sent as the `omp.devices.call` `path`. It needed no proto or wire change, so whether the extension-host protocol is versioned did not matter. A second fault sat behind it: the extension's five leaf bodies took one `args` mapping where the host calls a device body with keywords, which raised a `TypeError` on the first real call. After both fixes `dyn exec/describe` answers `"backend": "buildbuddy"` from the real handler (run, macOS).
 
 What that changes:
 
-- The three server paths in "Context" are not proven to dispatch a dynamic worker leaf. Path 3 is shown not to.
-- **B** cannot "share the `dyn` dispatch" as drafted. The route needs a dispatch that carries the path, by one of two means: add the path to `ExtHostToolCall` and the worker protocol, or have `WorkerDeviceInvoker` send `omp.devices.call` as `call_mounted` does. The second path has no admission step, so the route would add `DynamicAdmission` before it (R3).
-- **C** is blocked by the same gap, and fixing it also repairs `dyn` for every dynamic worker extension.
+- Path 3 in "Context", the shell `dyn` builtin, now dispatches a dynamic worker leaf. B can share that dispatch. C is unblocked: a session shell can reach `exec/*` with no protocol change, at the costs listed under C.
+- Only `describe` was run: it answers from static data. `start`, `poll`, `get_log` and `cancel` call BuildBuddy over the network and were not run.
+- `ci` and `forge` declare parents with the same one-parameter handler and `args`-mapping bodies, and were not run.
 - The activation requirement drafted earlier is dropped.
 
 ## Decision (recommendation, not decided)
 
-Recommend **B for the route, after the dispatch gap is fixed**. Every option shares that gap, so it comes first. Cut so each step is provable:
+Recommend **B for the route**. The faults every option shared (the extension not loading, then leaf dispatch) are fixed in #772 and #773, which stack on #770. Cut so each step is provable:
 
 - **S0, hygiene, independent of the choice** (PR #770). Delete the manifest-stripping code and its stale comment in `p9_delegated_route.rs`, and correct the two documents that still name `[requires]` as a blocker (see "The `[requires]` table" below).
 - **S1, the extension loads and mounts its leaves** (PR #772, done). Four faults fixed, with a test that resolves all five leaves and a test that pins the dispatch gap.
-- **S1b, dispatch carries the leaf path.** A red test first: the S1 pin turned around, so `dyn exec/describe` answers `"backend": "buildbuddy"` (static data, no network). Then choose between the two means in "What S1 found". It touches the extension-host worker protocol. Whether that protocol is versioned is not known; check before changing it.
+- **S1b, dispatch carries the leaf path** (PR #773, done). The S1 pin is turned around: `dyn exec/describe` answers from the real handler. No wire change was needed.
 - **S2, the route.** The frame, the handler with `DynamicAdmission`, `EnvClient::invoke_device`, and the driver switch. The `InvokeTool` NotFound test turns around: the call is accepted and reaches the leaf.
 - **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money).
 
-If the owner declines protocol growth, **C** needs no wire change and can ship sooner, at the cost above, but it needs S1b too. **A** is not recommended: it spends R4 to save a proto field.
+If the owner declines protocol growth, **C** needs no wire change and can ship sooner, at the cost above, and is now unblocked. **A** is not recommended: it spends R4 to save a proto field.
 
 ## The `[requires]` table
 
@@ -116,10 +116,10 @@ The owner asked for the open questions to be answered by a structured review ins
 
 - **White (facts).** No client frame invokes a leaf. `InvocationGrant` (`crates/env/src/client.rs:351`) holds one flag, `pty_denied`, and its documentation says restrictions only narrow authority, so no client capability grant exists to hand out. The host-issued bridge has no admission step; the `dyn` path has judgment and admission. Adding a proto field is additive.
 - **Red (feel).** A leaks: every `InvokeTool` caller would reach every leaf. C is brittle for a polled, paid operation that can run for 30 minutes.
-- **Black (risks).** B grows the protocol and can drift from the `dyn` path; the shared dispatch function in S1 is the mitigation. B is useless if a mounted worker leaf cannot be dispatched with its path; S1 showed that is the case today (activation turned out to be fine). C surfaces approval prompts in an unattended run and keeps the fixed five-minute `dyn` deadline.
+- **Black (risks).** B grows the protocol and can drift from the `dyn` path; the shared dispatch function in S1 is the mitigation. B was useless while a mounted worker leaf could not be dispatched with its path; S1 showed that was the case, and #773 fixes it (activation turned out to be fine). C surfaces approval prompts in an unattended run and keeps the fixed five-minute `dyn` deadline.
 - **Yellow (benefits).** B puts one admission point on the wire, serves any delegated backend and a remote envd, and is what the review asked for. C ships fastest with no protocol change.
 - **Green (options).** Do not invent a new grant kind. Follow the existing pattern: add a narrowing flag, and add a server-side fail-closed list of client-invocable device roots that starts as `exec` only and grows by amending this ADR.
-- **Blue (process).** Cut so each slice is provable and reversible. S1 loads the extension and pins the gap; S1b fixes dispatch before any route is built.
+- **Blue (process).** Cut so each slice is provable and reversible. S1 loads the extension and S1b fixes dispatch before any route is built.
 
 Answers: (1) **B**. (2) No new grant kind. A narrowing `InvocationGrant::deny_devices()` for restricted sessions, plus the server-side root list (`exec` only), fail-closed. (3) The frame is wire-level, so a remote envd is not ruled out; S2 proves the embedded Environment only, as the profile is today. (4) Yes, a separate card.
 
