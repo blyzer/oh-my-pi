@@ -820,7 +820,12 @@ fn device_catalog_json(entry: &DynamicDeviceCatalogEntry) -> JsonValue {
 		"summary": entry.summary.as_str(),
 		"place": entry.place.as_str(),
 		"precedence": 0,
-		"tier": entry.provenance.tier(),
+		// The device approval tier, which `omp.devices` parses as `Tier`. The row
+		// used to carry the extension's trust tier here, which is not one of
+		// those, so every mount response failed to parse. A dynamic leaf is
+		// judged by its effects, not by this value, so it takes the SDK's own
+		// default (`Tier.WRITE`).
+		"tier": "write",
 		"effects": null,
 		"mounted": entry.mounted,
 		"enabled": true,
@@ -836,6 +841,7 @@ fn device_catalog_json(entry: &DynamicDeviceCatalogEntry) -> JsonValue {
 			"layer": entry.provenance.layer(),
 			"tier": entry.provenance.tier(),
 			"trust": entry.provenance.tier(),
+			"generation": entry.provenance.generation(),
 		},
 		"slotted": false,
 		"schema_bytes": serde_json::to_vec(&entry.schema).map_or(0, |bytes| bytes.len()),
@@ -2886,6 +2892,50 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// `omp.devices` parses every catalog row the host returns
+	/// (`_catalog_row_from_wire` in `crates/py/python/omp/devices.py`) and
+	/// raises `DeviceError("... invalid catalog row")` if one is off, which
+	/// fails the extension's `extension_activate` hook and quarantines its host.
+	/// This pins the two fields the host used to get wrong: the top-level `tier`
+	/// is a device approval tier, not the extension's trust tier, and the
+	/// provenance carries its integer `generation`.
+	#[test]
+	fn catalog_row_satisfies_the_python_device_parser() {
+		let entry = DynamicDeviceCatalogEntry {
+			path:       Str::from("exec/describe"),
+			family:     Str::from("buildbuddy"),
+			rev:        1,
+			claimant:   Str::from("omp.buildbuddy"),
+			place:      Str::from("host"),
+			summary:    Str::from("Describe the backend"),
+			schema:     serde_json::json!({"type": "object"}),
+			docs:       None,
+			mounted:    true,
+			reason:     None,
+			provenance: omp_core::Provenance::new(
+				Str::from("publisher"),
+				Str::from("omp.buildbuddy"),
+				Str::from("0.1.0"),
+				omp_core::ArtifactDigest::new([7; 32]),
+				Str::from("user"),
+				Str::from("sandboxed"),
+				3,
+			),
+		};
+		let row = device_catalog_json(&entry);
+		let tier = row["tier"].as_str().expect("tier is a string");
+		assert!(
+			["read", "fetch", "write", "exec", "privileged"].contains(&tier),
+			"`tier` must be a device approval tier, got {tier:?} (the extension's trust tier is a \
+			 different thing)"
+		);
+		assert_eq!(
+			row["provenance"]["generation"].as_u64(),
+			Some(3),
+			"provenance must carry the host generation as an integer"
+		);
 	}
 
 	#[test]
