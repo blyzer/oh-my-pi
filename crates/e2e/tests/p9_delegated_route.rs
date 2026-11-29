@@ -38,7 +38,7 @@ use omp_env::ExecEvent;
 use omp_proto::env::v1::{ExecRequest, InvokeTool, OpenSessionRequest, Script};
 use url::Url;
 
-const EXTENSION_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions/buildbuddy");
+const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const EXTENSION_ID: &str = "omp.buildbuddy";
 const STEP_LIMIT: Duration = Duration::from_secs(60);
 
@@ -79,18 +79,26 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// extension is linked from there, and removing the directory makes the host's
 /// link watcher try a hot reload that fails and takes the extension down.
 async fn admitted_harness() -> Result<Option<(OperatorHome, InProcessEnvHarness)>> {
+	admit_package("buildbuddy", EXTENSION_ID).await
+}
+
+/// [`admitted_harness`] for any first-party package under `extensions/`.
+async fn admit_package(
+	package: &str,
+	id: &str,
+) -> Result<Option<(OperatorHome, InProcessEnvHarness)>> {
 	if !runs_user_extension_hosts()? {
 		return Ok(None);
 	}
 	let operator = OperatorHome::new()?;
 	let scratch = Scratch::new()?;
 	let project = scratch.project().to_path_buf();
-	let root: PathBuf = operator.extension_root().join(EXTENSION_ID);
-	copy_tree(Path::new(EXTENSION_SRC), &root)?;
+	let root: PathBuf = operator.extension_root().join(id);
+	copy_tree(&Path::new(EXTENSIONS).join(package), &root)?;
 	// The shipped manifest is admitted as it is: `operator.admit` fails if native
 	// admission rejects it, which is how this test would notice the `[requires]`
 	// table (removed by `a9578811a7`) coming back.
-	let admission = operator.admit(&project, EXTENSION_ID)?;
+	let admission = operator.admit(&project, id)?;
 	let harness =
 		InProcessEnvHarness::spawn_with_admitted_extension(scratch, &admission.extension).await?;
 	Ok(Some((operator, harness)))
@@ -255,5 +263,41 @@ async fn a_shell_dyn_call_runs_the_mounted_exec_leaf() -> Result<()> {
 		"`dyn exec/describe` did not reach the extension's leaf handler (it answers with \
 		 `\"backend\": \"buildbuddy\"`); got: {output}"
 	);
+	Ok(())
+}
+
+/// The `ci` and `forge` first-party extensions cannot be loaded next to the
+/// native tools of the same name. Each declares a dynamic parent named after
+/// its root (`ci`, `forge`), a worker tool, and production registry assembly
+/// rejects a worker tool whose name is already a live identity: the native
+/// `ci` and `forge` roster tools are registered in every build with `cap-ci`
+/// and `cap-forge`. Admitting either extension makes the whole Environment
+/// refuse to open, not just that extension.
+///
+/// This pins today's behaviour, found while checking whether these two
+/// extensions had BuildBuddy's faults (they probably do, but cannot be reached
+/// to find out). Turn it around when the naming question has an answer: how an
+/// extension's mounted `ci/*` and `forge/*` leaves coexist with the native tool
+/// that dispatches to them (`DynCiAdapter`, `DynForgeAdapter`).
+#[tokio::test]
+async fn the_ci_and_forge_extensions_cannot_load_beside_the_native_tools_today() -> Result<()> {
+	for (package, id, name) in [("ci", "omp.ci", "ci"), ("forge", "omp.forge", "forge")] {
+		match admit_package(package, id).await {
+			Ok(None) => return Ok(()),
+			Ok(Some(_)) => {
+				return Err(error(format!(
+					"`{id}` loaded, so the name collision is gone and this test must be turned around"
+				)));
+			},
+			Err(refusal) => {
+				let expected = format!("duplicate production tool name: {name}");
+				if !refusal.to_string().contains(&expected) {
+					return Err(error(format!(
+						"`{id}` was expected to be refused with `{expected}`, got: {refusal}"
+					)));
+				}
+			},
+		}
+	}
 	Ok(())
 }
