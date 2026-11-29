@@ -123,6 +123,25 @@ The owner asked for the open questions to be answered by a structured review ins
 
 Answers: (1) **B**. (2) No new grant kind. A narrowing `InvocationGrant::deny_devices()` for restricted sessions, plus the server-side root list (`exec` only), fail-closed. (3) The frame is wire-level, so a remote envd is not ruled out; S2 proves the embedded Environment only, as the profile is today. (4) Yes, a separate card.
 
+## Second review: fresh-context reviewers (Elephant-Goldfish Model)
+
+The pass above was one viewpoint set, run by the same agent that drafted the ADR. Three reviewers with no conversation then read this ADR with the section above removed, against the source at `dfd2b0fda0`: a design critic, a zoom-out reviewer and an implementation-readiness reviewer (personas and standards from `google/elephant-goldfish-model`, Apache-2.0). Reports are not kept in the repository; the claims below were each checked against the source before they were written here.
+
+**Same conclusion.** Option B. The first slice covers the embedded Environment only. The `ci` and `forge` loading fix needs no card: it is #775.
+
+**Different from the first pass, settled by reading the source.**
+- **Authority.** The first pass answered "a narrowing `InvocationGrant::deny_devices()` plus a fixed root list". All three reviewers say the flag is not authority: the client mints its grant and it only narrows (`crates/env/src/client.rs:345-353`), so an absent grant is unrestricted, and owner and in-process connections already hold `Grants::all()` (`crates/envd/src/server/identity.rs:44,54`). The gate that decides is server-side: the root list and `DynamicAdmission`. The flag stays as a way to restrict a session, and S2 keeps it, but it is not what makes the frame safe.
+- **The ci/forge card.** The first pass answered "yes, a separate card" to a question that #775 had already settled. The card that is still worth opening is different: `call_mounted` and `call_mounted_ci` (`registry.rs:661,719`) reach leaves with no admission.
+
+**Found by the second pass only.**
+- **A paid call is allowed by default.** The `exec` parent declares one effect for every leaf, a fetch with credentials (`extensions/buildbuddy/src/omp_buildbuddy/devices.py:51`). That is the `Fetch` tier, and `ApprovalMode::Write` allows every tier up to `Write` (`crates/contract/src/posture.rs:479`), so the tier check alone lets `exec/start` through in that mode. Whether the named-host check still asks is not verified. Requirement R3 ("an authorization point") does not hold for `start` until a per-target override sets it to prompt, or the leaf declares more. S3 must settle this before a live run.
+- **The frame's `rev` is ignored.** The dyn path takes the revision from the resolved target (`devices_host.rs:551`). The client's field changes nothing.
+- **Order of refusals.** A leaf routed to the remote environment is refused after admission has already run (`devices_host.rs`, the `ToolRoute::Remote` arm), so the prompt comes first and the refusal second.
+- **The proof covers `describe` only.** The driver calls `start`, `poll`, `get_log` and `cancel`; none of them is run through the frame by a test.
+- **Stale text** in this ADR: that `ci` and `forge` are "not covered", that the dispatch fix is still to come, and that the exec leaves "still need DATA effects declared" (they declare a fetch).
+
+None of this overturns B. It changes what S2 may claim and what S3 must do first. The Owner questions below still stand.
+
 ## Owner questions (confirm or overturn the provisional answers above)
 
 1. Which option: B (recommended), C, or A?

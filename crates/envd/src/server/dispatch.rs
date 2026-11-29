@@ -4152,3 +4152,49 @@ impl EnvServer {
 		}
 	}
 }
+
+#[cfg(test)]
+mod device_result_tests {
+	use omp_core::Str;
+	use omp_shell_builtins::DynOutput;
+	use serde_json::json;
+
+	use super::device_result_json;
+
+	#[test]
+	fn a_json_output_is_carried_as_that_json() {
+		let out = device_result_json(DynOutput::Json(json!({"backend": "buildbuddy"})));
+		assert_eq!(out.expect("json is carried").as_ref(), br#"{"backend":"buildbuddy"}"#);
+	}
+
+	#[test]
+	fn a_text_or_markdown_output_is_carried_as_a_json_string() {
+		for output in [DynOutput::Text(Str::new("done")), DynOutput::Markdown(Str::new("done"))] {
+			assert_eq!(
+				device_result_json(output)
+					.expect("text is carried")
+					.as_ref(),
+				b"\"done\""
+			);
+		}
+	}
+
+	#[test]
+	fn a_blob_output_is_refused_and_not_guessed_at() {
+		let blob = DynOutput::Blob {
+			mime:  Str::new("image/png"),
+			bytes: bytes::Bytes::from_static(b"\x89PNG"),
+		};
+		assert_eq!(
+			device_result_json(blob).expect_err("a blob has no JSON form"),
+			"the device returned an output InvokeDevice does not carry"
+		);
+	}
+
+	#[test]
+	fn a_multi_part_output_is_refused_even_when_every_part_is_text() {
+		let parts =
+			DynOutput::Parts(vec![DynOutput::Text(Str::new("a")), DynOutput::Text(Str::new("b"))]);
+		assert!(device_result_json(parts).is_err(), "several parts are not one JSON value");
+	}
+}
