@@ -103,9 +103,13 @@ pub const ALL_EXTRAS: &str = "all";
 /// Every name here is opt-in: it shadows a system command, so it is registered
 /// only when the embedding shell lists it (ADR 0054 D2). No name may collide
 /// with [`utility_builtins`], [`process_builtins`], or the shell's own
-/// builtins; the factory tests enforce that. The set is empty until a port
-/// lands, and a build that lacks a port's cargo feature leaves its name out.
-pub const OFFERED_EXTRAS: &[&str] = &[];
+/// builtins; the factory tests enforce that. A build that lacks a port's cargo
+/// feature or platform leaves its name out (`chmod` is unix-only).
+#[cfg(unix)]
+pub const OFFERED_EXTRAS: &[&str] = &["chmod", "rmdir", "sd"];
+/// Names [`extra_builtins`] can register in this build; see the unix constant.
+#[cfg(not(unix))]
+pub const OFFERED_EXTRAS: &[&str] = &["rmdir", "sd"];
 
 /// Why a requested extra builtin name is rejected.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -160,9 +164,15 @@ pub fn extra_builtins<SE: omp_shell::ShellExtensions>(
 ///
 /// Each port adds its arm and its [`OFFERED_EXTRAS`] entry together.
 fn extra_registration<SE: omp_shell::ShellExtensions>(
-	_name: &str,
+	name: &str,
 ) -> Option<builtins::Registration<SE>> {
-	None
+	match name {
+		#[cfg(unix)]
+		"chmod" => Some(chmod::chmod_builtin::<SE>()),
+		"rmdir" => Some(rmdir::rmdir_builtin::<SE>()),
+		"sd" => Some(sd::sd_builtin::<SE>()),
+		_ => None,
+	}
 }
 
 /// Returns the process-inspection and process-control builtins:

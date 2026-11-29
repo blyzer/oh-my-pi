@@ -10,6 +10,8 @@ including:
   (2017), Tavian Barnes (2017 and 2022), and Collabora, Ltd. (2021 and 2022);
 * `sed`, ported from uutils sed 0.1.1, with retained
   Copyright (c) 2025 Diomidis Spinellis notices;
+* `sd`, ported from sd 1.0.0 (https://github.com/chmln/sd, MIT), with its
+  retained Copyright (c) 2018 Gregory notice;
 * the UTF-8 decoder in `wc`, with its retained
   Copyright (c) Simon Sapin and many others notice; and
 * utilities ported from earlier `pi-shell` in-process implementations.

@@ -226,6 +226,41 @@ impl DirFd {
 		};
 		rustix::fs::unlinkat(&self.fd, name, flags).map_err(io::Error::from)
 	}
+
+	/// Changes the permission bits of a child relative to this descriptor, never
+	/// following a final symbolic link: a link swapped in for the child is
+	/// refused (`EOPNOTSUPP`) or changed itself, never its target.
+	///
+	/// This is `fchmodat(2)` with `AT_SYMLINK_NOFOLLOW` through libc, which
+	/// emulates the flag where the kernel lacks it; `rustix` returns
+	/// `EOPNOTSUPP` for the flag on Linux for every file.
+	pub(crate) fn chmod_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		validate_name(name)?;
+		let name = os_str_to_cstring(name)?;
+		// SAFETY: the descriptor is valid and `name` is a NUL-terminated string
+		// that outlives the call.
+		let result = unsafe {
+			libc::fchmodat(
+				self.fd.as_raw_fd(),
+				name.as_ptr(),
+				(mode & 0o7777) as libc::mode_t,
+				libc::AT_SYMLINK_NOFOLLOW,
+			)
+		};
+		if result == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// Renames a child of this directory to another name in it, replacing any
+	/// existing file there.
+	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+		validate_name(from)?;
+		validate_name(to)?;
+		rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(io::Error::from)
+	}
 }
 
 fn dir_flags(symlink_behavior: SymlinkBehavior) -> OFlags {

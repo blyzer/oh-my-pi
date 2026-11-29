@@ -22,6 +22,8 @@ mod base32;
 mod base64;
 mod basename;
 mod cat;
+#[cfg(unix)]
+mod chmod;
 mod cmp;
 mod combine;
 mod comm;
@@ -31,6 +33,8 @@ mod diff;
 mod dirname;
 #[cfg(unix)]
 mod errno;
+#[cfg(test)]
+mod extra_builtin_tests;
 mod fd;
 mod find;
 mod grep;
@@ -57,6 +61,8 @@ mod readlink;
 mod realpath;
 mod rg;
 mod rm;
+mod rmdir;
+mod sd;
 mod sed;
 mod seq;
 mod sha1sum;

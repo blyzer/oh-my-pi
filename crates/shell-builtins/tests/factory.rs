@@ -123,3 +123,22 @@ fn validation_rejects_the_first_unknown_name() {
 		Err(ExtraBuiltinError::Unknown { name: Str::from("ALL") })
 	);
 }
+
+/// ADR 0054 slice 3: `rmdir`, `chmod` (unix) and `sd` are the offered names,
+/// and each registers alone when it is the only name enabled.
+#[test]
+fn slice_three_offers_rmdir_chmod_and_sd() {
+	let expected: &[&str] = if cfg!(unix) {
+		&["chmod", "rmdir", "sd"]
+	} else {
+		&["rmdir", "sd"]
+	};
+	assert_eq!(OFFERED_EXTRAS, expected);
+	for name in expected {
+		let registrations = extra_builtins::<DefaultShellExtensions>(&names(&[name]));
+		assert_eq!(registered(&registrations), [*name]);
+	}
+	let all = extra_builtins::<DefaultShellExtensions>(&names(&[ALL_EXTRAS]));
+	assert_eq!(registered(&all), expected);
+	assert_eq!(validate_extra_names(&names(expected)), Ok(()));
+}

@@ -59,6 +59,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::fault::fault;
+#[cfg(unix)]
+use crate::support::safe_traversal::DirFd;
 
 /// A boxed dynamic-device host operation.
 ///
@@ -232,6 +234,20 @@ pub(crate) struct Host {
 	merged_out:            Option<Arc<Mutex<StreamWriter>>>,
 }
 
+/// Where a non-open mutation lands: the no-follow descriptor of the parent
+/// directory, the entry's name in it, and the entry's admitted physical path.
+/// See [`Host::open_write_site`].
+#[cfg(unix)]
+pub(crate) struct WriteSite {
+	/// The parent directory, reached with no-follow on every component.
+	pub dir:  DirFd,
+	/// The entry's name in `dir`; `.` for the root.
+	pub name: OsString,
+	/// The physical path that was admitted: the resolved parent joined with
+	/// `name`.
+	pub path: PathBuf,
+}
+
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -315,6 +331,74 @@ impl Host {
 			policy.check_write(&path).map_err(io::Error::other)?;
 		}
 		Ok(path)
+	}
+
+	/// Admits `path`, an absolute physical path, for mutation through the
+	/// installed policy; a refusal is an [`io::ErrorKind::PermissionDenied`]
+	/// error carrying the typed [`omp_shell::PathDenied`], as in
+	/// [`Host::open_write`].
+	pub fn admit_write(&self, path: &Path) -> io::Result<()> {
+		match &self.path_policy {
+			Some(policy) => policy
+				.check_write(path)
+				.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
+			None => Ok(()),
+		}
+	}
+
+	/// Reaches `path` for a mutation that is not a file open (`rmdir`, a mode
+	/// change, a rename): the no-follow descriptor of its parent directory and
+	/// the entry's name.
+	///
+	/// `path` resolves against [`Host::cwd`]. Links in the parent are resolved
+	/// once, here; the resulting physical path is admitted through the installed
+	/// policy ([`Host::admit_write`]) and then walked from `/` with no-follow on
+	/// every component ([`DirFd::open_walk`]). A directory swapped for a link
+	/// between the admission and the walk makes the walk fail, and a caller
+	/// that acts through the returned descriptor and `name` cannot be steered
+	/// out of the admitted directory. The entry's own link is never followed:
+	/// act on it with the `*_at` calls, which operate on the name itself. A
+	/// final `.` or `..` is resolved with the parent, so it names the directory
+	/// it stands for.
+	#[cfg(unix)]
+	pub fn open_write_site(&self, path: impl AsRef<Path>) -> io::Result<WriteSite> {
+		use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+		use crate::support::safe_traversal::SymlinkBehavior;
+
+		let mut path = self.resolve(path);
+		loop {
+			let bytes = path.as_os_str().as_bytes();
+			let end = bytes
+				.iter()
+				.rposition(|byte| *byte != b'/')
+				.map_or(0, |at| at + 1);
+			if end == 0 {
+				// The root has no parent: it is its own `.`.
+				let root = Path::new("/");
+				self.admit_write(root)?;
+				let dir = DirFd::open_walk(root, SymlinkBehavior::NoFollow)?;
+				return Ok(WriteSite { dir, name: OsString::from("."), path: root.to_path_buf() });
+			}
+			let trimmed = &bytes[..end];
+			let split = trimmed.iter().rposition(|byte| *byte == b'/');
+			let name = &trimmed[split.map_or(0, |at| at + 1)..];
+			if name == b"." || name == b".." {
+				path = std::fs::canonicalize(&path)?;
+				continue;
+			}
+			let parent = match split {
+				Some(0) => PathBuf::from("/"),
+				Some(at) => PathBuf::from(OsString::from_vec(trimmed[..at].to_vec())),
+				None => PathBuf::from("."),
+			};
+			let name = OsString::from_vec(name.to_vec());
+			let parent = std::fs::canonicalize(parent)?;
+			let physical = parent.join(&name);
+			self.admit_write(&physical)?;
+			let dir = DirFd::open_walk(&parent, SymlinkBehavior::NoFollow)?;
+			return Ok(WriteSite { dir, name, path: physical });
+		}
 	}
 
 	/// Returns the installed write-path policy.
