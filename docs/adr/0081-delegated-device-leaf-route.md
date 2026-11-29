@@ -81,7 +81,7 @@ What that changes:
 
 - Path 3 in "Context", the shell `dyn` builtin, now dispatches a dynamic worker leaf. B can share that dispatch. C is unblocked: a session shell can reach `exec/*` with no protocol change, at the costs listed under C.
 - Only `describe` was run: it answers from static data. `start`, `poll`, `get_log` and `cancel` call BuildBuddy over the network and were not run.
-- `ci` and `forge` declare parents with the same one-parameter handler and `args`-mapping bodies, and were not run.
+- `ci` and `forge` cannot be loaded at all (PR #774, run): each declares a dynamic parent named after its root, a worker tool, and production registry assembly rejects it because the native `ci` and `forge` roster tools already hold the name. The whole Environment refuses to open with `duplicate production tool name`. Whether they also have BuildBuddy's other faults is unknown. How their mounted leaves coexist with the native tool that dispatches to them is a separate decision under ADR 0049, not this one.
 - The activation requirement drafted earlier is dropped.
 
 ## Decision (recommendation, not decided)
