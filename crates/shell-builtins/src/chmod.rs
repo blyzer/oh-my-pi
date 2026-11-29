@@ -371,15 +371,8 @@ fn run(matches: &ArgMatches, host: &mut Host) -> i32 {
 	let spec = if let Some(reference) = reference {
 		match reference_mode(host, reference) {
 			Ok(bits) => ModeSpec::Reference(bits),
-			Err(error) => {
-				host.error(
-					format!(
-						"failed to get attributes of {}: {}",
-						reference.quote(),
-						strip_errno(&error)
-					),
-					1,
-				);
+			Err(source) => {
+				host.error(ChmodFault::Attributes { quoted: reference.quote().to_string(), source }, 1);
 				return 1;
 			},
 		}
@@ -397,8 +390,8 @@ fn run(matches: &ArgMatches, host: &mut Host) -> i32 {
 	let root = if recurse && matches.get_flag(options::PRESERVE_ROOT) {
 		match fs::metadata(host.resolve("/")) {
 			Ok(meta) => Some((meta.dev(), meta.ino())),
-			Err(error) => {
-				host.error(format!("failed to get attributes of '/': {}", strip_errno(&error)), 1);
+			Err(source) => {
+				host.error(ChmodFault::Attributes { quoted: "'/'".to_owned(), source }, 1);
 				return 1;
 			},
 		}
@@ -601,12 +594,9 @@ fn visit(
 		.and_then(|dir| dir.read_dir().map(|names| (dir, names)));
 	let (dir, names) = match opened {
 		Ok(opened) => opened,
-		Err(error) => {
+		Err(source) => {
 			if !config.force_silent {
-				host.error(
-					format!("cannot read directory {}: {}", display.quote(), strip_errno(&error)),
-					1,
-				);
+				host.error(ChmodFault::ReadDir { quoted: display.quote().to_string(), source }, 1);
 			}
 			describe_no_stat(host, config, display);
 			return false;
@@ -679,9 +669,9 @@ fn process(
 						stats = Some(target_meta);
 						referent = Some(target);
 					},
-					Err(error) => {
+					Err(source) => {
 						if !config.force_silent {
-							host.error(format!("cannot dereference {quoted}: {}", strip_errno(&error)), 1);
+							host.error(ChmodFault::Dereference { quoted: quoted.clone(), source }, 1);
 						}
 					},
 				}
@@ -748,12 +738,9 @@ fn process(
 				.and_then(|()| target.dir().chmod_at(&target.name, new_mode));
 			match changed {
 				Ok(()) => status = Status::Succeeded,
-				Err(error) => {
+				Err(source) => {
 					if !config.force_silent {
-						host.error(
-							format!("changing permissions of {quoted}: {}", strip_errno(&error)),
-							1,
-						);
+						host.error(ChmodFault::Change { quoted: quoted.clone(), source }, 1);
 					}
 					status = Status::Failed;
 				},
@@ -826,10 +813,9 @@ fn mode_changed(
 	if new_mode & 0o7000 != 0 {
 		match loc.lstat() {
 			Ok(meta) => new_mode = meta.mode,
-			Err(error) => {
+			Err(source) => {
 				if !config.force_silent {
-					host
-						.error(format!("getting new attributes of {quoted}: {}", strip_errno(&error)), 1);
+					host.error(ChmodFault::NewAttributes { quoted: quoted.to_owned(), source }, 1);
 				}
 				return false;
 			},
@@ -859,6 +845,25 @@ fn usage_error(host: &mut Host, message: impl Display, code: i32) -> i32 {
 	code
 }
 
+/// A `chmod` diagnostic. It stays typed until [`Host::error`] renders it once.
+#[derive(Debug, thiserror::Error)]
+enum ChmodFault {
+	/// The attributes of a file could not be read.
+	#[error("failed to get attributes of {quoted}: {}", strip_errno(.source))]
+	Attributes { quoted: String, source: io::Error },
+	/// A directory could not be opened or listed.
+	#[error("cannot read directory {quoted}: {}", strip_errno(.source))]
+	ReadDir { quoted: String, source: io::Error },
+	/// A symbolic link could not be resolved.
+	#[error("cannot dereference {quoted}: {}", strip_errno(.source))]
+	Dereference { quoted: String, source: io::Error },
+	/// The mode change itself failed.
+	#[error("changing permissions of {quoted}: {}", strip_errno(.source))]
+	Change { quoted: String, source: io::Error },
+	/// The mode could not be read back after the change.
+	#[error("getting new attributes of {quoted}: {}", strip_errno(.source))]
+	NewAttributes { quoted: String, source: io::Error },
+}
 /// Formats an I/O error without its platform-specific numeric errno suffix.
 fn strip_errno(error: &io::Error) -> String {
 	let mut message = error.to_string();

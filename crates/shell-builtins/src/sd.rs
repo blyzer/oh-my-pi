@@ -141,15 +141,15 @@ impl Replacer {
 	///
 	/// The diagnostic for an ambiguous capture reference in REPLACE_WITH (see
 	/// [`check_captures`]) or a FIND that does not compile.
-	fn new(cli: &Sd) -> Result<Self, String> {
+	fn new(cli: &Sd) -> Result<Self, ReplacerError> {
 		let (pattern, replacement) = if cli.literal {
 			(Cow::Owned(regex::escape(&cli.find)), cli.replace_with.as_bytes().to_vec())
 		} else {
-			check_captures(&cli.replace_with)?;
+			check_captures(&cli.replace_with).map_err(ReplacerError::Ambiguous)?;
 			(Cow::Borrowed(cli.find.as_str()), unescape(&cli.replace_with).into_bytes())
 		};
 		let regex = build_regex(&pattern, cli.flags.as_deref().unwrap_or_default())
-			.map_err(|err| err.to_string())?;
+			.map_err(ReplacerError::Pattern)?;
 		Ok(Self { regex, replacement, literal: cli.literal, limit: cli.max_replacements })
 	}
 
@@ -206,6 +206,18 @@ fn build_regex(pattern: &str, flags: &str) -> Result<Regex, regex::Error> {
 	builder.build()
 }
 
+/// Why a FIND or REPLACE_WITH was rejected before any input was read.
+#[derive(Debug, thiserror::Error)]
+enum ReplacerError {
+	/// An ambiguous capture reference; the text is the final upstream
+	/// diagnostic.
+	// lintx-allow: error-str-payload carries final upstream-pinned stderr text
+	#[error("{0}")]
+	Ambiguous(String),
+	/// The FIND pattern did not compile.
+	#[error("{0}")]
+	Pattern(#[source] regex::Error),
+}
 /// Rejects a numbered capture reference followed by name characters
 /// (`$1bad`): the regex crate reads it as the named group `1bad`, which never
 /// exists, so it would silently expand to nothing. `$$` and braced references
