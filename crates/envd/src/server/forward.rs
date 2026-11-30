@@ -2539,9 +2539,9 @@ pub(in crate::server) async fn send_exec_error(
 		| ExecError::FinalCwdNotFound
 		| ExecError::ProcessNotFound { name: _ } => pb::ProtocolErrorCode::NotFound,
 		ExecError::ProcessExists { name: _ } => pb::ProtocolErrorCode::AlreadyExists,
-		ExecError::StaleProcessGeneration { .. } | ExecError::StaleFinalCwdRevision => {
-			pb::ProtocolErrorCode::PreconditionFailed
-		},
+		ExecError::StaleProcessGeneration { .. }
+		| ExecError::StaleFinalCwdRevision
+		| ExecError::StaleSessionBuiltins => pb::ProtocolErrorCode::PreconditionFailed,
 		ExecError::UnsupportedSignal { signal: _ } | ExecError::UnsupportedShellProfile { .. } => {
 			pb::ProtocolErrorCode::Unsupported
 		},

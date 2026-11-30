@@ -100,6 +100,10 @@ pub enum ExecError {
 	/// Final working-directory metadata did not match the caller's fence.
 	#[error("execution final working-directory revision is stale")]
 	StaleFinalCwdRevision,
+	/// The session shell was built under a different opt-in builtin set than
+	/// the host's current one, which admission analysed the call under.
+	#[error("exec session builtin set differs from the host's current set")]
+	StaleSessionBuiltins,
 	/// An exec-session request used an incompatible schema revision.
 	#[error("exec-session wire revision does not match the Environment schema")]
 	WireRevision,

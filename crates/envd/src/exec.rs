@@ -263,6 +263,8 @@ struct SessionHandle {
 	command_prefix:    Str,
 	sandbox:           Option<Arc<ExecSandbox>>,
 	process_scope:     Arc<SpawnBook>,
+	/// The opt-in builtin set this session's shell was built with.
+	extra_builtins:    Arc<[Str]>,
 	sandbox_announced: Arc<AtomicBool>,
 	/// The network diags already shown in this session.
 	network_announced: Arc<NetworkAnnouncements>,
@@ -832,6 +834,8 @@ impl ExecHost {
 		}
 		let cwd = cwd_from_uri(&request.cwd_uri)?.map_or_else(env::current_dir, Ok)?;
 		let sandbox = self.active_sandbox()?;
+		// One snapshot builds the shell and is recorded for the session.
+		let extra_builtins = self.extra_builtins();
 		let variables = Arc::clone(&self.inner.environment.lock().variables);
 		let variables = sandbox.as_ref().map_or_else(
 			|| {
@@ -858,7 +862,7 @@ impl ExecHost {
 					.map(|(name, registration)| (name.to_owned(), registration)),
 			)
 			.builtins(
-				omp_shell_builtins::extra_builtins(&self.extra_builtins())
+				omp_shell_builtins::extra_builtins(&extra_builtins)
 					.into_iter()
 					.map(|(name, registration)| (name.to_owned(), registration)),
 			)
@@ -932,6 +936,7 @@ impl ExecHost {
 				command_prefix,
 				sandbox,
 				process_scope,
+				extra_builtins,
 				sandbox_announced: Arc::new(AtomicBool::new(false)),
 				network_announced: Arc::new(NetworkAnnouncements::default()),
 			});
@@ -1091,6 +1096,11 @@ impl ExecHost {
 			.get(&request.session)
 			.cloned()
 			.ok_or(ExecError::SessionNotFound)?;
+		// Admission analysed this call under the host's current builtin set; a
+		// shell built under another set would run it differently.
+		if *session.extra_builtins != *self.extra_builtins() {
+			return Err(ExecError::StaleSessionBuiltins);
+		}
 		let source = request
 			.source
 			.take()
@@ -5904,6 +5914,45 @@ mod tests {
 		assert_eq!(&*host.extra_builtins(), [Str::from("all")]);
 		host.configure_shell(&ShellSettings { embedded_builtins: false, ..requested });
 		assert!(host.extra_builtins().is_empty());
+	}
+
+	/// ADR 0054: admission analyses a call under the host's current builtin
+	/// set, so a session shell built under a different set must not run it.
+	async fn session_exec_after_reconfigure(open_with: &[&str], then: &[&str]) -> ExecError {
+		let root = tempfile::tempdir().expect("workspace creates");
+		let host = ExecHost::default();
+		let settings = |names: &[&str]| ShellSettings {
+			builtins_extra: names.iter().copied().map(Str::from).collect(),
+			..Default::default()
+		};
+		host.configure_shell(&settings(open_with));
+		let session = host
+			.open_session(OpenSessionRequest {
+				cwd_uri: Url::from_directory_path(root.path())
+					.expect("root URI")
+					.to_string(),
+				..OpenSessionRequest::default()
+			})
+			.await
+			.expect("session opens")
+			.session;
+		host.configure_shell(&settings(then));
+		match host.exec(script_request(&session, "true"), None).await {
+			Err(error) => error,
+			Ok(_) => panic!("a session built under another builtin set ran the call"),
+		}
+	}
+
+	#[tokio::test]
+	async fn session_opened_with_chmod_refuses_after_the_host_drops_it() {
+		let error = session_exec_after_reconfigure(&["chmod"], &[]).await;
+		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn session_opened_without_chmod_refuses_after_the_host_enables_it() {
+		let error = session_exec_after_reconfigure(&[], &["chmod"]).await;
+		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
 	}
 
 	/// ADR 0028: configured host shell executables and `-c` arguments are not
