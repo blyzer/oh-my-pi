@@ -175,8 +175,8 @@ mod prelude {
 			InvocationAcpBackends, InvocationEditRepairContext, RegistryControlFactory,
 			SessionRegistryBridges, build_environment_declaration_inputs, production_registry,
 			session_registry, with_acp_scope, with_edit_repair_scope, with_invocation_approvals,
-			with_invocation_reflection, with_invocation_scope, with_invocation_session_scope,
-			with_output_request_scope,
+			with_invocation_builtins, with_invocation_reflection, with_invocation_scope,
+			with_invocation_session_scope, with_output_request_scope,
 		},
 		vcs::{self, RepositoryAvailability},
 		worker::{

@@ -487,24 +487,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
 						return Err(ArchiveError::NotFound { path: target.to_owned() });
 					},
 					ParsedSelector::Image => {
-						return Err(
-							SelectorError::from_message(
-								"The ':img' selector only supports local .svg and .svgz files.",
-							)
-							.into(),
-						);
+						return Err(SelectorError::ImageUnsupported.into());
 					},
 					ParsedSelector::Symbol { .. } => return Err(symbol_selector_error().into()),
 				}
 			}
 		};
 		if matches!(selector, ParsedSelector::Image) {
-			return Err(
-				SelectorError::from_message(
-					"The ':img' selector only supports local .svg and .svgz files.",
-				)
-				.into(),
-			);
+			return Err(SelectorError::ImageUnsupported.into());
 		}
 		if matches!(selector, ParsedSelector::Symbol { .. }) {
 			return Err(symbol_selector_error().into());
@@ -685,7 +675,7 @@ const fn is_windows_drive(component: &str) -> bool {
 }
 
 fn symbol_selector_error() -> SelectorError {
-	SelectorError::from_message("The ':@symbol' selector only supports local source files.")
+	SelectorError::SymbolUnsupported
 }
 
 const fn root_node() -> ArchiveNode {

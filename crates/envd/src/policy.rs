@@ -1324,7 +1324,7 @@ fn literal_argument_text(text: &str) -> &str {
 /// Parses one direct user shell submission into the canonical BashIR JSON
 /// consumed by policy and hook admission.
 pub fn user_bash_ir(script: &str, cwd: &Path, root: &Path) -> Value {
-	let ir = admission::bash_ir("bash", &json!({"command": script}), cwd, root)
+	let ir = admission::bash_ir("bash", &json!({"command": script}), cwd, root, &[])
 		.expect("shell analysis always returns BashIr");
 	bash_ir_json(&ir, script)
 }

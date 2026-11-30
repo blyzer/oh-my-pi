@@ -967,7 +967,7 @@ impl EnvServer {
 				let reflection = connection.owned_reflection(frame.request_id);
 				match self
 					.exec
-					.exec_relayed(request, None, owner, approvals, reflection)
+					.exec_relayed(request, None, owner, approvals, reflection, None)
 					.await
 				{
 					Ok((started, run)) => {
@@ -3647,8 +3647,10 @@ impl EnvServer {
 		// A tool that scopes its effects to each call is judged on the
 		// committed arguments: its gate waits for them.
 		let argument_scoped = registry.scopes_invocation_effects(&request.name);
+		// One snapshot of the opt-in builtins for every gate of this call.
+		let enabled_builtins = connection.exec_host.extra_builtins();
 		let gate = |name: Str| {
-			if execution.core_admission {
+			let gate = if execution.core_admission {
 				AdmissionGate::with_deferred_policy(
 					invocation_id.clone(),
 					name,
@@ -3659,7 +3661,8 @@ impl EnvServer {
 				AdmissionGate::argument_scoped(invocation_id.clone(), name, deadline, approval_policy)
 			} else {
 				AdmissionGate::with_policy(invocation_id.clone(), name, deadline, approval_policy)
-			}
+			};
+			gate.with_enabled_builtins(Arc::clone(&enabled_builtins))
 		};
 		let cancel = CancellationToken::new();
 		let delivery = VerdictDelivery {
@@ -3747,6 +3750,7 @@ impl EnvServer {
 				acp_context,
 				approvals,
 				reflection,
+				Arc::clone(&enabled_builtins),
 				feed,
 				deadline,
 				params,
