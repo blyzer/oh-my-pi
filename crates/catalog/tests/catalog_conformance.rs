@@ -727,6 +727,50 @@ fn advertised_oauth<'a>(compiled: &'a CompiledCatalog, provider_id: &str) -> &'a
 		.expect("OAuth spec")
 }
 
+/// ADR 0059 S3: the Mistral Vibe browser sign-in is offered by the login
+/// command through the `mistral` provider's OAuth link, and no other provider
+/// reaches that exchange or has its own login flow changed.
+#[test]
+fn adr_0059_mistral_vibe_sign_in_is_offered_only_to_mistral_through_login() {
+	let compiled = compile_frozen_oracle();
+	let mistral = advertised_oauth(&compiled, "mistral");
+	let OAuthFlowSpec::Custom { authorize_url, exchange, parameters, polling } = &mistral.flow
+	else {
+		panic!("Mistral login must use the Vibe browser sign-in flow");
+	};
+	assert_eq!(authorize_url, "https://console.mistral.ai/codestral/cli/authenticate");
+	assert_eq!(mistral.token_url, "https://console.mistral.ai/api/vibe/sign-in");
+	assert_eq!(*exchange, OAuthExchangeKind::MistralVibeApiKey);
+	assert!(parameters.is_empty());
+	assert!(polling.is_none());
+
+	let users: Vec<&str> = compiled
+		.oauth_specs
+		.iter()
+		.filter(|spec| {
+			matches!(
+				&spec.flow,
+				OAuthFlowSpec::Custom { exchange, .. } if *exchange == OAuthExchangeKind::MistralVibeApiKey
+			)
+		})
+		.map(|spec| spec.id.as_str())
+		.collect();
+	assert_eq!(users, [mistral.id.as_str()]);
+
+	// Other providers keep their existing login flows.
+	for (provider, expected) in [
+		("openrouter", OAuthExchangeKind::OpenRouterApiKey),
+		("cursor", OAuthExchangeKind::CursorPoll),
+		("zai", OAuthExchangeKind::ZaiApiKey),
+	] {
+		let OAuthFlowSpec::Custom { exchange, .. } = &advertised_oauth(&compiled, provider).flow
+		else {
+			panic!("{provider} login must stay a custom exchange");
+		};
+		assert_eq!(*exchange, expected, "{provider} login exchange");
+	}
+}
+
 #[test]
 fn interactive_oauth_contracts_preserve_provider_parameters_and_identity() {
 	let compiled = compile_frozen_oracle();

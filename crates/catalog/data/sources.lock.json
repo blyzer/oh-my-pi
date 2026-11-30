@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "source_digest": "0a706a97250ee677c4a91825baa6fe28138d516156828f822c8225a47c3b5823",
+  "source_digest": "6d7476d0c61b2fabe1f7557c0ac8f2153973e5977604ff816a983075a1f02b19",
   "inputs": [
     {
       "id": "catalog.models.compressed.v1",
@@ -11,7 +11,7 @@
     {
       "id": "catalog.oauth.source.v1",
       "path": "fixtures/llm-oracle/catalog/oauth.toml",
-      "sha256": "3608e8a48097cfd54dfd3203938691fe12705dee8aff0d0604359ff7c2aea56f",
+      "sha256": "2efaa1805fbeb27dc673adcc6095c30fc5933af76c9b8376b7d10bba90918a4d",
       "source": "oracle:catalog.oauth.source.v1"
     },
     {
@@ -71,7 +71,7 @@
     {
       "id": "catalog.providers.source.v1",
       "path": "fixtures/llm-oracle/catalog/providers.toml",
-      "sha256": "aa2584b4bede55f78671ddc0fdf2491dacb005a83a049e6163765305f5e77ded",
+      "sha256": "d524ec081ea39b2cdd48e4e3096b1fe84fe9de2606253cabe56a28cfb006135d",
       "source": "oracle:catalog.providers.source.v1"
     },
     {

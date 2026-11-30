@@ -997,6 +997,7 @@ facets = ["chat", "audio_transcription"]
 transport = "open-ai-chat"
 base_url = "https://api.mistral.ai/v1"
 auth = { type = "bearer", env = ["OMP_MISTRAL_API_KEY", "MISTRAL_API_KEY"] }
+oauth_flow = "mistral"
 discovery = { kind = "open-ai-models", label = "Mistral", authoritative = false }
 facets = ["chat", "embeddings"]
 compat = { "max_tokens_field" = "max_tokens", "tool_strict_mode" = "none", "tool_call_id_profile" = "mistral9_alnum" }
