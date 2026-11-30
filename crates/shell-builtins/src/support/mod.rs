@@ -11,6 +11,8 @@ pub(crate) mod checksum;
 pub(crate) mod clap_ext;
 pub(crate) mod entries;
 pub(crate) mod fault;
+#[cfg(unix)]
+pub(crate) mod file_backup;
 pub(crate) mod fsutil;
 pub(crate) mod human;
 pub(crate) mod line_ending;

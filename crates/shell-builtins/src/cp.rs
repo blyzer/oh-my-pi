@@ -37,6 +37,8 @@ use crate::{
 	host::{Host, Utility, WriteSite, format_usage, matches_parser, util},
 	support::{
 		atomic_write,
+		backup::{self as backup_control, BackupMode},
+		file_backup,
 		quote::Quotable,
 		safe_traversal::{DirFd, SymlinkBehavior},
 	},
@@ -72,11 +74,13 @@ matches_parser!(Cp, app);
 
 /// The options that shape one copy.
 struct Opts {
+	backup:     BackupMode,
 	deref:      Deref,
 	force:      bool,
 	make:       Make,
 	no_clobber: bool,
 	recursive:  bool,
+	suffix:     String,
 	verbose:    bool,
 }
 
@@ -124,12 +128,21 @@ impl Utility for Cp {
 		} else {
 			Make::Copy
 		};
+		let backup = match file_backup::determine_backup_mode(&self.matches, host) {
+			Ok(backup) => backup,
+			Err(fault) => {
+				host.error(fault, 1);
+				return host.exit_code();
+			},
+		};
 		let opts = Opts {
+			backup,
 			deref,
 			force: self.matches.get_flag(options::FORCE),
 			make,
 			no_clobber: self.matches.get_flag(options::NO_CLOBBER),
 			recursive,
+			suffix: file_backup::determine_backup_suffix(&self.matches, host),
 			verbose: self.matches.get_flag(options::VERBOSE),
 		};
 		let paths: Vec<OsString> = self
@@ -238,6 +251,9 @@ fn app() -> Command {
 				.action(ArgAction::SetTrue)
 				.help("make symbolic links instead of copying"),
 		)
+		.arg(backup_control::arguments::backup())
+		.arg(backup_control::arguments::backup_no_args())
+		.arg(backup_control::arguments::suffix())
 		.arg(
 			Arg::new(options::RECURSIVE)
 				.short('r')
@@ -749,6 +765,13 @@ fn copy_file(
 			_ => return Err(CpFault::Device { quoted: quoted(&site.path) }),
 		}
 	}
+	if existing.is_some()
+		&& let Some(backup) =
+			file_backup::backup_name(&site.dir, &site.name, opts.backup, &opts.suffix)
+	{
+		file_backup::make_backup(host, site, &backup)
+			.map_err(|error| CpFault::Backup { quoted: quoted(entry.dest), source: error })?;
+	}
 	replace(host, site, reader, create_mode, final_mode)
 		.map_err(|error| CpFault::Write { quoted: quoted(entry.dest), source: error })?;
 	Ok(true)
@@ -858,6 +881,9 @@ enum CpFault {
 	/// The contents could not be written or put in place.
 	#[error("error writing {quoted}: {}", strip_errno(.source))]
 	Write { quoted: String, source: io::Error },
+	/// The replaced destination could not be backed up (`-b`).
+	#[error("cannot back up {quoted}: {}", strip_errno(.source))]
+	Backup { quoted: String, source: io::Error },
 }
 
 /// Formats an I/O error without its platform-specific numeric errno suffix.

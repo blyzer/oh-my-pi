@@ -1000,3 +1000,66 @@ fn cp_recursive_does_not_follow_a_destination_link() {
 	assert_eq!(code, 1, "{}", capture.err());
 	assert_eq!(fs::read_dir(&outside).expect("outside").count(), 0, "nothing is written beneath it");
 }
+
+/// ADR 0054 slice 4 acceptance: `-b`, `--backup=CONTROL` and `-S` keep the
+/// replaced destination as a backup; a bad CONTROL is a usage error.
+#[test]
+fn cp_backup_keeps_the_replaced_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let run = |argv: &[&str], dest: &str, old: &[u8]| {
+		fs::write(allowed.join(dest), old).expect("old destination");
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+		assert_eq!(fs::read(allowed.join(dest)).expect("replaced"), b"new", "{argv:?}");
+	};
+	run(&["-b", "allowed/src", "allowed/dst"], "dst", b"v1");
+	assert_eq!(fs::read(allowed.join("dst~")).expect("simple backup"), b"v1");
+	run(&["--backup=numbered", "allowed/src", "allowed/dst"], "dst", b"v2");
+	run(&["--backup=t", "allowed/src", "allowed/dst"], "dst", b"v3");
+	assert_eq!(fs::read(allowed.join("dst.~1~")).expect("numbered"), b"v2");
+	assert_eq!(fs::read(allowed.join("dst.~2~")).expect("numbered"), b"v3");
+	run(&["-b", "allowed/src", "allowed/dst"], "dst", b"v4");
+	assert_eq!(
+		fs::read(allowed.join("dst.~3~")).expect("existing"),
+		b"v4",
+		"existing follows numbered"
+	);
+	run(&["-S", ".old", "allowed/src", "allowed/other"], "other", b"o1");
+	assert_eq!(fs::read(allowed.join("other.old")).expect("suffix backup"), b"o1");
+	assert_eq!(temp_names(&allowed), Vec::<String>::new());
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["--backup=bogus", "allowed/src", "allowed/dst"],
+		"",
+		&tree.root,
+		policy,
+	);
+	assert_eq!(code, 1);
+	assert!(
+		capture
+			.err()
+			.contains("invalid argument 'bogus' for 'backup type'"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// A backup is a write like the destination: a policy that denies the
+/// backup's name refuses the copy and leaves the destination as it was.
+#[test]
+fn cp_backup_is_admitted_like_the_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	fs::write(allowed.join("dst"), b"old").expect("dst");
+	let policy = Arc::new(DenyBeneath::new(&allowed, allowed.join("dst~")));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-b", "allowed/src", "allowed/dst"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied write"), "{}", capture.err());
+	assert!(!allowed.join("dst~").exists(), "no backup is made");
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"old", "the destination is unchanged");
+	assert_eq!(temp_names(&allowed), Vec::<String>::new());
+}

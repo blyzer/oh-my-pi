@@ -153,7 +153,8 @@ pub(crate) fn determine_backup_mode(matches: &ArgMatches) -> Result<BackupMode, 
 	}
 }
 
-fn match_method(method: &str, origin: &'static str) -> Result<BackupMode, BackupError> {
+/// The strategy `method` names, accepting any unambiguous abbreviation.
+pub(crate) fn match_method(method: &str, origin: &'static str) -> Result<BackupMode, BackupError> {
 	let mut matches = BACKUP_CONTROL_VALUES
 		.iter()
 		.copied()
