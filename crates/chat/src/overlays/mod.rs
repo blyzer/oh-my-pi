@@ -585,6 +585,28 @@ impl ApprovalOverlay {
 			audited: false,
 		})
 	}
+
+	/// Builds the decision a TSP approval form action names: `approve`
+	/// answers like `y` (the prompt's own scope, never session-wide),
+	/// `deny` like `n`, and a single-character action like that hotkey.
+	#[must_use]
+	pub fn action_decision(&self, act: &str) -> Option<ApprovalDecision> {
+		self.decision(Self::action_key(act)?)
+	}
+
+	/// Maps a TSP approval form action to its hotkey; any other
+	/// multi-character action maps to none, never to its first letter.
+	fn action_key(act: &str) -> Option<char> {
+		let mut chars = act.chars();
+		match (chars.next(), chars.next()) {
+			(Some(key), None) => Some(key.to_ascii_lowercase()),
+			_ => match act {
+				"approve" => Some('y'),
+				"deny" => Some('n'),
+				_ => None,
+			},
+		}
+	}
 }
 
 /// One model shown by the picker, built by the application from the catalog.
@@ -1334,6 +1356,70 @@ mod tests {
 			Size::new(100, 40),
 			&UiContext::default(),
 		)
+	}
+
+	fn approval(session: bool) -> ApprovalOverlay {
+		ApprovalOverlay {
+			id: Str::new_static("prompt-1"),
+			title: Str::new_static("Run command"),
+			reason: Str::new_static("host policy"),
+			scope: ApprovalScope::Turn,
+			session,
+			timeout: None,
+		}
+	}
+
+	fn verdict(overlay: &ApprovalOverlay, act: &str) -> Option<(bool, ApprovalScope)> {
+		overlay
+			.action_decision(act)
+			.map(|decision| (decision.approved, decision.scope))
+	}
+
+	/// The form's Deny button sends `deny`, which denies once like `n`,
+	/// whether or not the prompt offers a session grant.
+	#[test]
+	fn tsp_deny_action_denies_once() {
+		let got = [false, true].map(|session| verdict(&approval(session), "deny"));
+		let denied = Some((false, ApprovalScope::Once));
+		assert_eq!(got, [denied.clone(), denied], "[no session grant, session grant]");
+	}
+
+	/// The form's Approve button sends `approve`, which grants the prompt's
+	/// own scope like `y` and never the session-wide grant `a` names.
+	#[test]
+	fn tsp_approve_action_grants_prompt_scope_never_session() {
+		let got = [false, true].map(|session| verdict(&approval(session), "approve"));
+		let granted = Some((true, ApprovalScope::Turn));
+		assert_eq!(got, [granted.clone(), granted], "[no session grant, session grant]");
+	}
+
+	/// Single-character actions keep answering exactly as the hotkeys do.
+	#[test]
+	fn tsp_single_character_actions_match_hotkeys() {
+		for session in [false, true] {
+			let overlay = approval(session);
+			for act in ["y", "a", "n", "Y", "A", "N", "x"] {
+				let key = act.chars().next().map(|key| key.to_ascii_lowercase());
+				let expected = key
+					.and_then(|key| overlay.decision(key))
+					.map(|decision| (decision.approved, decision.scope));
+				assert_eq!(verdict(&overlay, act), expected, "act={act} session={session}");
+			}
+		}
+		assert_eq!(verdict(&approval(true), "a"), Some((true, ApprovalScope::Session)));
+		assert_eq!(verdict(&approval(false), "a"), None);
+	}
+
+	/// An action the form does not define answers nothing, never a guess from
+	/// its first letter.
+	#[test]
+	fn tsp_unknown_actions_produce_no_decision() {
+		for session in [false, true] {
+			let overlay = approval(session);
+			for act in ["ignore", "deny-all", "approved", "always", "yes", "nope", "Approve", ""] {
+				assert_eq!(verdict(&overlay, act), None, "act={act} session={session}");
+			}
+		}
 	}
 
 	/// The native history picker names prompts by their history row id and
