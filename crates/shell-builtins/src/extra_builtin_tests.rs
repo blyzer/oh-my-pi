@@ -1476,3 +1476,29 @@ fn cp_dereferences_two_links_to_one_directory() {
 		assert_eq!(fs::read(allowed.join("out").join(dir).join("f")).expect(dir), b"f", "{dir}");
 	}
 }
+
+/// Review M11c of PR #783: `-n` with `-s` or `-l` leaves an existing
+/// destination alone and exits 0, as GNU does, instead of failing with
+/// "File exists".
+#[test]
+fn cp_no_clobber_holds_for_made_links() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	fs::write(allowed.join("existing"), b"old").expect("existing");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let source = fs::metadata(allowed.join("src")).expect("src").ino();
+	for flags in ["-ns", "-nl"] {
+		let (code, capture) = run_util_with_policy::<Cp>(
+			&[flags, "allowed/src", "allowed/existing"],
+			"",
+			&tree.root,
+			policy.clone(),
+		);
+		assert_eq!((code, capture.err()), (0, String::new()), "{flags}");
+		let existing = fs::symlink_metadata(allowed.join("existing")).expect("existing");
+		assert!(existing.file_type().is_file(), "{flags}: not replaced by a link");
+		assert_ne!(existing.ino(), source, "{flags}: not hard-linked to the source");
+		assert_eq!(fs::read(allowed.join("existing")).expect("existing"), b"old", "{flags}");
+	}
+}
