@@ -626,6 +626,7 @@ pub enum Fault {
 		message:   Str,
 	},
 	/// A worker ended without a terminal cell event.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("eval session was lost: {message}")]
 	SessionLost {
 		/// Resource-owned diagnostic.

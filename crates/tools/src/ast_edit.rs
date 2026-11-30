@@ -137,6 +137,7 @@ struct PayloadV1 {
 pub enum Update {}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 #[error("{message}")]
 /// Terminal validation, target-discovery, staging, or rewrite failure.
 pub struct Fault {

@@ -31,6 +31,7 @@ pub enum Update {}
 
 /// A rejected scratch note.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 #[error("{message}")]
 pub struct Fault {
 	message: Str,
