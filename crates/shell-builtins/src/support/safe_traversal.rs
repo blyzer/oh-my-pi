@@ -254,6 +254,42 @@ impl DirFd {
 		}
 	}
 
+	/// Creates the child directory `name` with `mode` (before the umask). An
+	/// existing entry of that name, a link included, fails with `EEXIST` and
+	/// is never followed.
+	pub(crate) fn mkdir_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		validate_name(name)?;
+		rustix::fs::mkdirat(&self.fd, name, Mode::from_bits_truncate(mode as _))
+			.map_err(io::Error::from)
+	}
+
+	/// Creates the symbolic link `name` holding `target`. An existing entry of
+	/// that name fails with `EEXIST` and is never followed.
+	pub(crate) fn symlink_at(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+		validate_name(name)?;
+		rustix::fs::symlinkat(target, &self.fd, name).map_err(io::Error::from)
+	}
+
+	/// Hard-links the child `name` as `to_name` in `to_dir`. A final link of
+	/// `name` is linked itself, never followed; an existing `to_name` fails
+	/// with `EEXIST`.
+	pub(crate) fn link_at(&self, name: &OsStr, to_dir: &Self, to_name: &OsStr) -> io::Result<()> {
+		validate_name(name)?;
+		validate_name(to_name)?;
+		rustix::fs::linkat(&self.fd, name, &to_dir.fd, to_name, AtFlags::empty())
+			.map_err(io::Error::from)
+	}
+
+	/// Opens the child `name` for reading with `O_NONBLOCK`, never following a
+	/// final link: a FIFO opens at once instead of waiting for a writer. The
+	/// returned descriptor keeps the flag.
+	pub(crate) fn open_read_nonblocking_at(&self, name: &OsStr) -> io::Result<std::fs::File> {
+		validate_name(name)?;
+		let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+		let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io::Error::from)?;
+		Ok(std::fs::File::from(fd))
+	}
+
 	/// Renames a child of this directory to another name in it, replacing any
 	/// existing file there.
 	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {

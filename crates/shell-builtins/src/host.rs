@@ -290,6 +290,60 @@ impl Host {
 		open_read_in(&self.cwd, self.path_policy.as_deref(), &self.substituted, path.as_ref())
 	}
 
+	/// [`Host::open_read`] that does not wait on what it opens: the file is
+	/// opened with `O_NONBLOCK`, which the returned descriptor keeps, so a FIFO
+	/// without a writer opens at once and the caller can refuse it by the
+	/// descriptor's own type before reading.
+	///
+	/// [`OpenRequest`] cannot carry the flag, so with a policy installed the
+	/// path is admitted with [`PathPolicy::check_read`] as spelled and again at
+	/// its physical location (the links of its directory resolved once), and
+	/// the physical path is opened from a no-follow walk of its parent, as
+	/// [`Host::open_write_site`] does for writes: a directory swapped for a
+	/// link after the admission fails the walk, and a final link fails the
+	/// open. Only the directory is resolved, so a file renamed over the name
+	/// meanwhile is opened as whatever the name holds then; a trailing `/` or
+	/// a final `..` names a directory and is resolved whole.
+	#[cfg(unix)]
+	pub fn open_read_nonblocking(&self, path: impl AsRef<Path>) -> io::Result<File> {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		use crate::support::safe_traversal::SymlinkBehavior;
+
+		let path = self.resolve(path);
+		let plain = |path: &Path| {
+			File::options()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(path)
+		};
+		let Some(policy) = self.path_policy.as_deref() else {
+			return plain(&path);
+		};
+		let admit = |path: &Path| {
+			policy
+				.check_read(path)
+				.map_err(|denied| io::Error::from(omp_shell::OpenError::Denied(denied)))
+		};
+		admit(&path)?;
+		let physical = match (path.parent(), path.file_name()) {
+			(Some(parent), Some(name)) if !path.as_os_str().as_encoded_bytes().ends_with(b"/") => {
+				std::fs::canonicalize(parent)?.join(name)
+			},
+			_ => std::fs::canonicalize(&path)?,
+		};
+		if physical != path {
+			admit(&physical)?;
+		}
+		match (physical.parent(), physical.file_name()) {
+			(Some(parent), Some(name)) => {
+				DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?.open_read_nonblocking_at(name)
+			},
+			// The root has no parent and is no link.
+			_ => plain(&physical),
+		}
+	}
+
 	/// Opens a file for writing through the installed path policy.
 	///
 	/// `path` resolves against [`Host::cwd`]. With a policy installed the open
@@ -300,6 +354,34 @@ impl Host {
 	pub fn open_write(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
 		let path = resolve_against(&self.cwd, path.as_ref());
 		open_resolved_write(self.path_policy.as_deref(), &path, access)
+	}
+
+	/// [`Host::open_write`] creating a new file with `create_mode` (before
+	/// the umask) instead of `0o666`.
+	///
+	/// A writer that must never expose its contents beyond a final mode passes
+	/// a mode no wider than that one, so the file is narrow from the moment it
+	/// exists rather than narrowed after the fact.
+	#[cfg(unix)]
+	pub fn open_write_with_mode(
+		&self,
+		path: impl AsRef<Path>,
+		access: PathAccess,
+		create_mode: u32,
+	) -> io::Result<File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		let path = resolve_against(&self.cwd, path.as_ref());
+		match self.path_policy.as_deref() {
+			Some(policy) => policy
+				.open(&path, OpenRequest { access, create_mode })
+				.map_err(io::Error::from),
+			None => {
+				let mut options = File::options();
+				access_options(&mut options, access);
+				options.mode(create_mode).open(&path)
+			},
+		}
 	}
 
 	/// Reads a whole file through [`Host::open_read`].
@@ -809,6 +891,12 @@ pub(crate) fn open_resolved_write(
 
 fn open_access(path: &Path, access: PathAccess) -> io::Result<File> {
 	let mut options = File::options();
+	access_options(&mut options, access);
+	options.open(path)
+}
+
+/// The open flags `access` stands for.
+fn access_options(options: &mut std::fs::OpenOptions, access: PathAccess) {
 	match access {
 		PathAccess::Read => options.read(true),
 		PathAccess::CreateNew => options.write(true).create_new(true),
@@ -817,7 +905,6 @@ fn open_access(path: &Path, access: PathAccess) -> io::Result<File> {
 		PathAccess::ReadWrite => options.read(true).write(true).create(true),
 		PathAccess::Write => options.write(true).create(true),
 	};
-	options.open(path)
 }
 
 /// A destination-aware buffered writer for utility output.

@@ -27,6 +27,8 @@ mod chmod;
 mod cmp;
 mod combine;
 mod comm;
+#[cfg(unix)]
+mod cp;
 mod cut;
 mod date;
 mod diff;

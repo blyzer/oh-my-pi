@@ -533,6 +533,7 @@ impl<'a> Analyzer<'a> {
 		let args = &command.argv;
 		let operands = args.iter().skip(1).filter(|arg| !arg.text.starts_with("-"));
 		match name {
+			"cp" if self.enabled_name(name) => self.cp_operands(command),
 			"cp" | "install" => {
 				let values: SmallVec<&ArgIr, 8> = operands.collect();
 				if let Some((destination, sources)) = values.split_last() {
@@ -705,6 +706,85 @@ impl<'a> Analyzer<'a> {
 				"chmod",
 				command.index,
 				file.span,
+			));
+		}
+	}
+
+	/// The enabled `cp` builtin: `cp [OPTION]... SOURCE... DEST` or
+	/// `cp [OPTION]... -t DIRECTORY SOURCE...`. The SOURCEs are read and DEST
+	/// (or DIRECTORY) is written; the values of `-t` and `-S` are taken in the
+	/// same or the next word, and `--` ends the options.
+	fn cp_operands(&mut self, command: &CommandIr) {
+		let mut positional: SmallVec<(Str, &ArgIr), 8> = SmallVec::new();
+		let mut target: Option<(Str, &ArgIr)> = None;
+		let mut options_done = false;
+		let mut args = command.argv.iter().skip(1);
+		while let Some(arg) = args.next() {
+			let text = arg.text.as_str();
+			if options_done || !text.starts_with('-') || text == "-" {
+				positional.push((arg.text.clone(), arg));
+			} else if text == "--" {
+				options_done = true;
+			} else if let Some(long) = text.strip_prefix("--") {
+				let (name, inline) = match long.split_once('=') {
+					Some((name, value)) => (name, Some(value)),
+					None => (long, None),
+				};
+				let is_target = name.len() >= 2 && "target-directory".starts_with(name);
+				let is_suffix = name.len() >= 2 && "suffix".starts_with(name);
+				if is_target || is_suffix {
+					let value = match inline {
+						Some(value) => Some((value.into(), arg)),
+						None => args.next().map(|next| (next.text.clone(), next)),
+					};
+					if is_target {
+						target = value;
+					}
+				}
+			} else {
+				// A cluster of short options; `-t` and `-S` end it by taking a value,
+				// attached or in the next word.
+				for (at, short) in text.char_indices().skip(1) {
+					if short == 't' || short == 'S' {
+						let rest = &text[at + 1..];
+						let value = if rest.is_empty() {
+							args.next().map(|next| (next.text.clone(), next))
+						} else {
+							Some((rest.into(), arg))
+						};
+						if short == 't' {
+							target = value;
+						}
+						break;
+					}
+				}
+			}
+		}
+		let (destination, sources) = match target {
+			Some(target) => (Some(target), &positional[..]),
+			None => match positional.split_last() {
+				Some((last, rest)) => (Some(last.clone()), rest),
+				None => (None, &positional[..]),
+			},
+		};
+		for (text, source) in sources {
+			self.record_path(self.path(
+				text.clone(),
+				source.dynamism,
+				READ,
+				"cp",
+				command.index,
+				source.span,
+			));
+		}
+		if let Some((text, arg)) = destination {
+			self.record_path(self.path(
+				text,
+				arg.dynamism,
+				WRITE | CREATE,
+				"cp",
+				command.index,
+				arg.span,
 			));
 		}
 	}
@@ -1327,14 +1407,15 @@ mod tests {
 			"tar -xf a.tar -C out; sd old new file; sd -i old new file; dd if=a of=b",
 			"cd /etc && chmod 600 passwd; sd x y z > out",
 		];
-		let neutral = ["cp", "tar", "rmdir", "dd"].map(Str::new_static);
-		let armed = [["all"].as_slice(), &["chmod"], &["sd"], &["chmod", "sd"]].map(|names| {
-			names
-				.iter()
-				.copied()
-				.map(Str::new_static)
-				.collect::<Vec<_>>()
-		});
+		let neutral = ["tar", "rmdir", "dd"].map(Str::new_static);
+		let armed =
+			[["all"].as_slice(), &["chmod"], &["sd"], &["chmod", "sd"], &["cp"]].map(|names| {
+				names
+					.iter()
+					.copied()
+					.map(Str::new_static)
+					.collect::<Vec<_>>()
+			});
 		for source in corpus {
 			let program = parsed(source);
 			let baseline = format!("{:?}", analyze(&program, "/work", "/work"));
@@ -1347,7 +1428,7 @@ mod tests {
 			}
 			let runs_an_arm = source
 				.split(|c: char| !c.is_alphanumeric())
-				.any(|word| word == "chmod" || word == "sd");
+				.any(|word| word == "chmod" || word == "sd" || word == "cp");
 			if !runs_an_arm {
 				for enabled in &armed {
 					assert_eq!(
@@ -1401,6 +1482,36 @@ mod tests {
 			analyze_with(&program, "/work", "/work", &other)
 				.writes
 				.is_empty()
+		);
+	}
+
+	/// ADR 0054 slice 4 and defect (f) of slice 3: the enabled `cp` reads its
+	/// SOURCEs and writes its DEST or `-t` DIRECTORY, with `-S` values and `--`
+	/// understood; without `cp` enabled the generic arm's analysis is unchanged.
+	#[test]
+	fn cp_arm_records_writes_only_when_enabled() {
+		let program = parsed(
+			"cp -t /etc src; cp -S .bak -b a b; cp -r -- -x dir; cp a b c out; cp \
+			 --target-directory=tdir f; cp -vt t2 g",
+		);
+		let off = analyze(&program, "/work", "/work");
+		assert_eq!(names_of(&off.writes), ["src", "b", "dir", "out", "f", "g"]);
+		assert_eq!(names_of(&off.reads), ["/etc", ".bak", "a", "a", "b", "c", "t2"]);
+		for enabled in [["cp"].as_slice(), &["all"], &["tar", "cp"]] {
+			let enabled = enabled
+				.iter()
+				.copied()
+				.map(Str::new_static)
+				.collect::<Vec<_>>();
+			let on = analyze_with(&program, "/work", "/work", &enabled);
+			assert_eq!(names_of(&on.writes), ["/etc", "b", "dir", "out", "tdir", "t2"], "{enabled:?}");
+			assert_eq!(names_of(&on.reads), ["src", "a", "-x", "a", "b", "c", "f", "g"]);
+			assert!(on.writes.iter().all(|path| path.access & WRITE != 0));
+		}
+		let other = ["chmod", "sd", "tar"].map(Str::new_static);
+		assert_eq!(
+			format!("{off:?}"),
+			format!("{:?}", analyze_with(&program, "/work", "/work", &other))
 		);
 	}
 

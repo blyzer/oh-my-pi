@@ -221,3 +221,133 @@ fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
 	}
 	Ok(())
 }
+
+/// Copies every extended attribute of the open file `from` onto the open file
+/// `to` (`cp --preserve=xattr`). Both ends are descriptors, so neither can be
+/// redirected by a link swapped in after it was opened.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn copy_xattrs_fd(from: &std::fs::File, to: &std::fs::File) -> std::io::Result<()> {
+	let names = fd::list(from)?;
+	for name in names
+		.split(|byte| *byte == 0)
+		.filter(|name| !name.is_empty())
+	{
+		let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
+		let value = fd::get(from, &name)?;
+		fd::set(to, &name, &value)?;
+	}
+	Ok(())
+}
+
+/// Extended attributes are copied only on Linux and macOS.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn copy_xattrs_fd(_from: &std::fs::File, _to: &std::fs::File) -> std::io::Result<()> {
+	Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Reads the extended attribute `name` of an open file.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn get_xattr_fd(
+	file: &std::fs::File,
+	name: &std::ffi::CStr,
+) -> std::io::Result<Vec<u8>> {
+	fd::get(file, name)
+}
+
+/// Sets the extended attribute `name` of an open file.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn set_xattr_fd(
+	file: &std::fs::File,
+	name: &std::ffi::CStr,
+	value: &[u8],
+) -> std::io::Result<()> {
+	fd::set(file, name, value)
+}
+
+/// Descriptor-based `flistxattr`, `fgetxattr` and `fsetxattr`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fd {
+	use std::{
+		ffi::CStr,
+		fs::File,
+		io,
+		os::fd::{AsRawFd, RawFd},
+	};
+
+	/// Fills a buffer through `fill`, which returns the bytes written (or the
+	/// size needed for an empty buffer), growing it when it raced a change.
+	fn sized(mut fill: impl FnMut(&mut [u8]) -> libc::ssize_t) -> io::Result<Vec<u8>> {
+		loop {
+			let Ok(len) = usize::try_from(fill(&mut [])) else {
+				return Err(io::Error::last_os_error());
+			};
+			let mut buf = vec![0_u8; len];
+			if let Ok(got) = usize::try_from(fill(&mut buf)) {
+				buf.truncate(got);
+				return Ok(buf);
+			}
+			let error = io::Error::last_os_error();
+			if error.raw_os_error() != Some(libc::ERANGE) {
+				return Err(error);
+			}
+		}
+	}
+
+	pub(super) fn list(file: &File) -> io::Result<Vec<u8>> {
+		let fd = file.as_raw_fd();
+		sized(|buf| list_raw(fd, buf))
+	}
+
+	pub(super) fn get(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
+		let fd = file.as_raw_fd();
+		sized(|buf| get_raw(fd, name, buf))
+	}
+
+	pub(super) fn set(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
+		if set_raw(file.as_raw_fd(), name, value) == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	fn list_raw(fd: RawFd, buf: &mut [u8]) -> libc::ssize_t {
+		// SAFETY: `fd` is open for the call and `buf` is writable for its length.
+		unsafe { libc::flistxattr(fd, buf.as_mut_ptr().cast(), buf.len()) }
+	}
+
+	#[cfg(target_os = "macos")]
+	fn list_raw(fd: RawFd, buf: &mut [u8]) -> libc::ssize_t {
+		// SAFETY: `fd` is open for the call and `buf` is writable for its length.
+		unsafe { libc::flistxattr(fd, buf.as_mut_ptr().cast(), buf.len(), 0) }
+	}
+
+	#[cfg(target_os = "linux")]
+	fn get_raw(fd: RawFd, name: &CStr, buf: &mut [u8]) -> libc::ssize_t {
+		// SAFETY: `fd` is open, `name` is NUL-terminated and `buf` is writable for
+		// its length.
+		unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+	}
+
+	#[cfg(target_os = "macos")]
+	fn get_raw(fd: RawFd, name: &CStr, buf: &mut [u8]) -> libc::ssize_t {
+		// SAFETY: `fd` is open, `name` is NUL-terminated and `buf` is writable for
+		// its length.
+		unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) }
+	}
+
+	#[cfg(target_os = "linux")]
+	fn set_raw(fd: RawFd, name: &CStr, value: &[u8]) -> libc::c_int {
+		// SAFETY: `fd` is open, `name` is NUL-terminated and `value` is readable
+		// for its length.
+		unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }
+	}
+
+	#[cfg(target_os = "macos")]
+	fn set_raw(fd: RawFd, name: &CStr, value: &[u8]) -> libc::c_int {
+		// SAFETY: `fd` is open, `name` is NUL-terminated and `value` is readable
+		// for its length.
+		unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) }
+	}
+}

@@ -20,7 +20,8 @@ use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 
 use crate::{
 	chmod::Chmod,
-	host::{Host, ScopedPathPolicy, run_util_with_policy},
+	cp::Cp,
+	host::{Host, ScopedPathPolicy, run_util, run_util_with_policy},
 	rmdir::Rmdir,
 	sd::Sd,
 	support::atomic_write,
@@ -521,4 +522,1059 @@ impl PathPolicy for SwapPolicy {
 			.mode(request.create_mode);
 		options.open(path).map_err(OpenError::from)
 	}
+}
+
+/// ADR 0054 slice 4: `cp` onto a write-denied destination fails and changes
+/// nothing, whether the destination is new, existing, or named through its
+/// directory.
+#[test]
+fn cp_refuses_a_write_denied_destination() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("allowed/src"), b"new").expect("src");
+	fs::write(tree.root.join("denied/old"), b"old").expect("old");
+	let policy = Arc::new(WriteScope(tree.root.join("allowed")));
+	for argv in
+		[["allowed/src", "denied/new"], ["allowed/src", "denied/old"], ["allowed/src", "denied"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}: {}", capture.err());
+		assert!(capture.err().contains("sandbox denied write"), "{argv:?}: {}", capture.err());
+	}
+	assert!(!tree.root.join("denied/new").exists(), "a new destination is not created");
+	assert!(!tree.root.join("denied/src").exists(), "nor one named through its directory");
+	assert_eq!(fs::read(tree.root.join("denied/old")).expect("old"), b"old");
+	assert_eq!(temp_names(&tree.root.join("denied")), Vec::<String>::new());
+}
+
+/// Defect (a) of slice 3: the file `cp` creates is never wider than the
+/// destination's final mode, not even before its contents are written. The
+/// policy reads the mode from the new descriptor the moment it exists.
+#[test]
+fn cp_creates_its_destination_no_wider_than_its_final_mode() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"secret").expect("src");
+	set_mode(&allowed.join("src"), 0o600);
+	let policy = Arc::new(CreationModes::new(&allowed));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/dst"], "", &tree.root, policy.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"secret");
+	assert_eq!(mode_of(&allowed.join("dst")), 0o600);
+	let seen = policy.seen.lock().expect("seen");
+	assert!(!seen.is_empty(), "the destination is created through the policy");
+	for (path, mode) in seen.iter() {
+		assert_eq!(mode & !0o600, 0, "{} was created {mode:o}, wider than 600", path.display());
+	}
+}
+
+/// Defect (c) of slice 3: when the copy fails after its temporary file exists
+/// (here the rename meets a directory put in the destination's place), no
+/// temporary or partial file remains.
+#[test]
+fn cp_removes_its_temporary_file_when_the_copy_fails() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"contents").expect("src");
+	let policy = Arc::new(BlockAfterTemp::new(&allowed, allowed.join("dst")));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/dst"], "", &tree.root, policy.clone());
+	assert!(policy.fired.load(Ordering::SeqCst), "the temporary file was created");
+	assert_eq!(code, 1, "{}", capture.err());
+	assert_eq!(temp_names(&allowed), Vec::<String>::new(), "no temporary file remains");
+	assert_eq!(fs::read(allowed.join("dst/keep")).expect("keep"), b"keep");
+}
+
+/// Defect (g) of slice 3: `cp` onto the same file, by name, through a hard
+/// link or through its directory, is refused and changes nothing.
+#[test]
+fn cp_onto_the_same_file_is_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("f"), b"keep").expect("f");
+	fs::hard_link(allowed.join("f"), allowed.join("g")).expect("hard link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [["allowed/f", "allowed/f"], ["allowed/f", "allowed/g"], ["allowed/f", "allowed"]] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}");
+		assert!(capture.err().contains("are the same file"), "{argv:?}: {}", capture.err());
+	}
+	assert_eq!(fs::read(allowed.join("f")).expect("f"), b"keep");
+	let inode = |name: &str| fs::metadata(allowed.join(name)).expect("metadata").ino();
+	assert_eq!(inode("f"), inode("g"), "the hard link is intact");
+	assert_eq!(temp_names(&allowed), Vec::<String>::new());
+}
+
+/// Defect (g) of slice 3: a destination that is a symbolic link is replaced,
+/// never written through, so its target outside the root is unchanged.
+#[test]
+fn cp_does_not_follow_a_destination_link() {
+	let tree = Tree::new();
+	let outside_dir = tempfile::tempdir().expect("outside");
+	let outside = outside_dir
+		.path()
+		.canonicalize()
+		.expect("canonical outside");
+	fs::write(outside.join("target"), b"outside").expect("target");
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	std::os::unix::fs::symlink(outside.join("target"), allowed.join("link")).expect("link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/link"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(outside.join("target")).expect("target"), b"outside");
+	let link = fs::symlink_metadata(allowed.join("link")).expect("replaced");
+	assert!(link.file_type().is_file(), "the link itself is replaced");
+	assert_eq!(fs::read(allowed.join("link")).expect("copy"), b"new");
+}
+
+/// Defect (g) of slice 3 and ADR 0054 D5: `cp` writes to no device but
+/// `/dev/null`.
+#[test]
+fn cp_refuses_every_device_but_dev_null() {
+	let dir = tempfile::tempdir().expect("workspace");
+	let root = dir.path().canonicalize().expect("canonical workspace");
+	fs::write(root.join("src"), b"x").expect("src");
+	let (code, capture) = run_util::<Cp>(&["src", "/dev/zero"], "", root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("refusing to write to device '/dev/zero'"),
+		"{}",
+		capture.err()
+	);
+	let (code, capture) = run_util::<Cp>(&["src", "/dev/null"], "", root);
+	assert_eq!((code, capture.err()), (0, String::new()));
+}
+
+/// A [`WriteScope`] that records the permission bits of every file its `open`
+/// creates, read from the new descriptor before anything is written to it.
+struct CreationModes {
+	scope: WriteScope,
+	seen:  std::sync::Mutex<Vec<(PathBuf, u32)>>,
+}
+
+impl CreationModes {
+	fn new(root: &Path) -> Self {
+		Self { scope: WriteScope(root.to_path_buf()), seen: std::sync::Mutex::default() }
+	}
+}
+
+impl PathPolicy for CreationModes {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		let existed = path.symlink_metadata().is_ok();
+		let file = self.scope.open(path, request)?;
+		if !existed {
+			let mode = file
+				.metadata()
+				.map_err(OpenError::from)?
+				.permissions()
+				.mode() & 0o7777;
+			self
+				.seen
+				.lock()
+				.expect("seen")
+				.push((path.to_path_buf(), mode));
+		}
+		Ok(file)
+	}
+}
+
+/// A [`WriteScope`] that puts a non-empty directory at `blocker` once a
+/// hidden (temporary) file is created beside it, so the rename that would
+/// finish a copy to `blocker` fails after its temporary file exists.
+struct BlockAfterTemp {
+	scope:   WriteScope,
+	blocker: PathBuf,
+	fired:   AtomicBool,
+}
+
+impl BlockAfterTemp {
+	fn new(root: &Path, blocker: PathBuf) -> Self {
+		Self { scope: WriteScope(root.to_path_buf()), blocker, fired: AtomicBool::new(false) }
+	}
+}
+
+impl PathPolicy for BlockAfterTemp {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		let file = self.scope.open(path, request)?;
+		let hidden = path
+			.file_name()
+			.is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+		if request.access == PathAccess::CreateNew
+			&& hidden
+			&& path.parent() == self.blocker.parent()
+			&& !self.fired.swap(true, Ordering::SeqCst)
+		{
+			fs::create_dir(&self.blocker).expect("blocker");
+			fs::write(self.blocker.join("keep"), b"keep").expect("keep");
+		}
+		Ok(file)
+	}
+}
+
+/// ADR 0054 slice 4: `cp -r` copies a tree, creating DEST or copying into an
+/// existing directory, and copies its links as links; without `-r` a
+/// directory is refused.
+#[test]
+fn cp_recursive_copies_a_tree() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("src/sub/deeper")).expect("tree");
+	fs::write(allowed.join("src/a"), b"a").expect("a");
+	fs::write(allowed.join("src/sub/deeper/b"), b"b").expect("b");
+	std::os::unix::fs::symlink("a", allowed.join("src/link")).expect("link");
+	set_mode(&allowed.join("src/sub"), 0o750);
+	fs::create_dir(allowed.join("into")).expect("into");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/plain"], "", &tree.root, policy.clone());
+	assert_eq!(code, 1);
+	assert!(
+		capture
+			.err()
+			.contains("-r not specified; omitting directory"),
+		"{}",
+		capture.err()
+	);
+	assert!(!allowed.join("plain").exists());
+	for argv in [["-r", "allowed/src", "allowed/copy"], ["-R", "allowed/src", "allowed/into"]] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	for copy in [allowed.join("copy"), allowed.join("into/src")] {
+		assert_eq!(fs::read(copy.join("a")).expect("a"), b"a");
+		assert_eq!(fs::read(copy.join("sub/deeper/b")).expect("b"), b"b");
+		assert_eq!(fs::read_link(copy.join("link")).expect("link"), Path::new("a"));
+		assert_eq!(mode_of(&copy.join("sub")) & !0o750, 0, "no wider than its source");
+	}
+}
+
+/// Defect (b) of slice 3: `cp -r` admits every entry it writes, not only its
+/// operand. Under a policy that admits `tree` but denies `tree/secret`, the
+/// copy into `tree` refuses `secret`, leaves it untouched, and still copies
+/// the admitted sibling.
+#[test]
+fn cp_recursive_admits_every_descendant() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let (src, top) = (allowed.join("src"), allowed.join("tree"));
+	fs::create_dir_all(src.join("secret/newdir")).expect("src");
+	fs::write(src.join("open"), b"new").expect("open");
+	fs::write(src.join("secret/f"), b"new").expect("secret f");
+	fs::write(src.join("secret/g"), b"new").expect("secret g");
+	fs::create_dir_all(top.join("secret")).expect("dest");
+	fs::write(top.join("open"), b"old").expect("old open");
+	fs::write(top.join("secret/f"), b"old").expect("old secret");
+	let policy = Arc::new(DenyBeneath::new(&allowed, top.join("secret")));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-rT", "allowed/src", "allowed/tree"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied write"), "{}", capture.err());
+	assert_eq!(fs::read(top.join("open")).expect("open"), b"new", "the admitted sibling is copied");
+	assert_eq!(fs::read(top.join("secret/f")).expect("f"), b"old", "the denied file is unchanged");
+	assert!(!top.join("secret/g").exists(), "no file is created in the denied directory");
+	assert!(!top.join("secret/newdir").exists(), "nor a directory");
+	assert_eq!(temp_names(&top.join("secret")), Vec::<String>::new());
+}
+
+/// ADR 0054 slice 4 acceptance: a destination directory swapped for a link
+/// while `cp -r` runs does not redirect the copy out of the root; the entries
+/// below it fail instead.
+#[test]
+fn cp_recursive_stays_inside_the_root_through_a_swapped_link() {
+	let tree = Tree::new();
+	let outside_dir = tempfile::tempdir().expect("outside");
+	let outside = outside_dir
+		.path()
+		.canonicalize()
+		.expect("canonical outside");
+	fs::create_dir_all(outside.join("real")).expect("outside dir");
+	fs::write(outside.join("real/inner"), b"inner").expect("outside file");
+	fs::create_dir_all(tree.root.join("tree/sub/deeper")).expect("tree");
+	fs::write(tree.root.join("tree/sub/file"), b"x").expect("file");
+	fs::write(tree.root.join("tree/sub/deeper/leaf"), b"y").expect("leaf");
+
+	let policy = SwapPolicy::new(
+		&tree.root,
+		Trigger::Check(tree.root.join("copy/sub/deeper")),
+		tree.root.join("copy/sub"),
+		outside.join("real"),
+	);
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-r", "tree", "copy"], "", &tree.root, Arc::new(policy));
+	assert_eq!(code, 1, "descending into the swapped link must fail: {}", capture.err());
+	assert!(capture.err().contains("copy/sub/deeper"), "{}", capture.err());
+	assert!(tree.root.join("copy/sub.moved").is_dir(), "the copy did its work before the swap");
+	let outside_names: Vec<String> = fs::read_dir(outside.join("real"))
+		.expect("outside")
+		.map(|entry| {
+			entry
+				.expect("entry")
+				.file_name()
+				.to_string_lossy()
+				.into_owned()
+		})
+		.collect();
+	assert_eq!(outside_names, ["inner"], "nothing is written beneath the link target");
+	assert_eq!(fs::read(outside.join("real/inner")).expect("inner"), b"inner");
+}
+
+/// Defect (g) of slice 3: `cp -r` of a directory into its own subtree, or onto
+/// itself, is refused before anything is written.
+#[test]
+fn cp_recursive_into_its_own_subtree_is_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("tree/sub")).expect("tree");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [["-r", "allowed/tree", "allowed/tree/sub"], ["-r", "allowed/tree", "allowed/tree"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}");
+		assert!(capture.err().contains("into itself"), "{argv:?}: {}", capture.err());
+	}
+	assert!(!allowed.join("tree/sub/tree").exists());
+	assert!(!allowed.join("tree/tree").exists());
+}
+
+/// A [`WriteScope`] that also denies writes beneath one directory inside it.
+struct DenyBeneath {
+	scope: WriteScope,
+	deny:  PathBuf,
+}
+
+impl DenyBeneath {
+	fn new(root: &Path, deny: PathBuf) -> Self {
+		Self { scope: WriteScope(root.to_path_buf()), deny }
+	}
+}
+
+impl PathPolicy for DenyBeneath {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		if path.starts_with(&self.deny) {
+			return Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write });
+		}
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		self.scope.open(path, request)
+	}
+}
+
+/// ADR 0054 slice 4, links: without `-r` a source link is followed; `-P`, and
+/// `-r` by default, copy the link itself; `-H` follows only the operands and
+/// `-L` every link in the tree.
+#[test]
+fn cp_dereferences_source_links_as_gnu_does() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("f"), b"f").expect("f");
+	fs::create_dir(allowed.join("dir")).expect("dir");
+	fs::write(allowed.join("dir/inner"), b"i").expect("inner");
+	std::os::unix::fs::symlink("inner", allowed.join("dir/link")).expect("tree link");
+	std::os::unix::fs::symlink("f", allowed.join("flink")).expect("file link");
+	std::os::unix::fs::symlink("dir", allowed.join("dlink")).expect("dir link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [
+		&["allowed/flink", "allowed/followed"][..],
+		&["-P", "allowed/flink", "allowed/kept"],
+		&["-r", "allowed/dlink", "allowed/rkept"],
+		&["-rH", "allowed/dlink", "allowed/hcopy"],
+		&["-rL", "allowed/dir", "allowed/lcopy"],
+	] {
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	let is_link = |name: &str| {
+		fs::symlink_metadata(allowed.join(name))
+			.expect(name)
+			.file_type()
+			.is_symlink()
+	};
+	assert!(!is_link("followed"), "a plain cp follows the operand");
+	assert_eq!(fs::read(allowed.join("followed")).expect("followed"), b"f");
+	assert!(is_link("kept"), "-P copies the link");
+	assert!(is_link("rkept"), "-r copies a link operand as a link");
+	assert!(!is_link("hcopy") && is_link("hcopy/link"), "-H follows the operand only");
+	assert!(!is_link("lcopy/link"), "-L follows links in the tree");
+	assert_eq!(fs::read(allowed.join("lcopy/link")).expect("lcopy link"), b"i");
+}
+
+/// `cp -s` makes a symbolic link to the source instead of copying it and
+/// replaces an existing destination only with `-f`.
+#[test]
+fn cp_symbolic_link_makes_a_link() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("f"), b"f").expect("f");
+	fs::write(allowed.join("taken"), b"t").expect("taken");
+	let source = allowed.join("f");
+	let source = source.to_str().expect("utf-8 temp path");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-s", source, "allowed/s"], "", &tree.root, policy.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read_link(allowed.join("s")).expect("s"), allowed.join("f"));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-s", source, "allowed/taken"], "", &tree.root, policy.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("File exists"), "{}", capture.err());
+	assert_eq!(fs::read(allowed.join("taken")).expect("taken"), b"t");
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-sf", source, "allowed/taken"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read_link(allowed.join("taken")).expect("taken"), allowed.join("f"));
+}
+
+/// `cp -l` hard-links the source, which can then be written through the
+/// destination's name, so the source must be admitted for writing as well: a
+/// link to a file outside the write root is refused.
+#[test]
+fn cp_hard_link_requires_the_source_to_be_writable() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(tree.root.join("denied/f"), b"outside").expect("denied f");
+	fs::write(allowed.join("f"), b"inside").expect("allowed f");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["-l", "denied/f", "allowed/stolen"],
+		"",
+		&tree.root,
+		policy.clone(),
+	);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied write"), "{}", capture.err());
+	assert!(!allowed.join("stolen").exists(), "no link to the outside file is made");
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-l", "allowed/f", "allowed/g"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let inode = |name: &str| fs::metadata(allowed.join(name)).expect("metadata").ino();
+	assert_eq!(inode("f"), inode("g"));
+}
+
+/// Defect (g) of slice 3 under `-r`: a destination entry that is a link to a
+/// directory outside the root is not followed; the copy beneath it fails.
+#[test]
+fn cp_recursive_does_not_follow_a_destination_link() {
+	let tree = Tree::new();
+	let outside_dir = tempfile::tempdir().expect("outside");
+	let outside = outside_dir
+		.path()
+		.canonicalize()
+		.expect("canonical outside");
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("src/sub")).expect("src");
+	fs::write(allowed.join("src/sub/f"), b"x").expect("f");
+	fs::create_dir(allowed.join("copy")).expect("copy");
+	std::os::unix::fs::symlink(&outside, allowed.join("copy/sub")).expect("link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-rT", "allowed/src", "allowed/copy"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert_eq!(fs::read_dir(&outside).expect("outside").count(), 0, "nothing is written beneath it");
+}
+
+/// ADR 0054 slice 4 acceptance: `-b`, `--backup=CONTROL` and `-S` keep the
+/// replaced destination as a backup; a bad CONTROL is a usage error.
+#[test]
+fn cp_backup_keeps_the_replaced_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let run = |argv: &[&str], dest: &str, old: &[u8]| {
+		fs::write(allowed.join(dest), old).expect("old destination");
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+		assert_eq!(fs::read(allowed.join(dest)).expect("replaced"), b"new", "{argv:?}");
+	};
+	run(&["-b", "allowed/src", "allowed/dst"], "dst", b"v1");
+	assert_eq!(fs::read(allowed.join("dst~")).expect("simple backup"), b"v1");
+	run(&["--backup=numbered", "allowed/src", "allowed/dst"], "dst", b"v2");
+	run(&["--backup=t", "allowed/src", "allowed/dst"], "dst", b"v3");
+	assert_eq!(fs::read(allowed.join("dst.~1~")).expect("numbered"), b"v2");
+	assert_eq!(fs::read(allowed.join("dst.~2~")).expect("numbered"), b"v3");
+	run(&["-b", "allowed/src", "allowed/dst"], "dst", b"v4");
+	assert_eq!(
+		fs::read(allowed.join("dst.~3~")).expect("existing"),
+		b"v4",
+		"existing follows numbered"
+	);
+	run(&["-S", ".old", "allowed/src", "allowed/other"], "other", b"o1");
+	assert_eq!(fs::read(allowed.join("other.old")).expect("suffix backup"), b"o1");
+	assert_eq!(temp_names(&allowed), Vec::<String>::new());
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["--backup=bogus", "allowed/src", "allowed/dst"],
+		"",
+		&tree.root,
+		policy,
+	);
+	assert_eq!(code, 1);
+	assert!(
+		capture
+			.err()
+			.contains("invalid argument 'bogus' for 'backup type'"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// A backup is a write like the destination: a policy that denies the
+/// backup's name refuses the copy and leaves the destination as it was.
+#[test]
+fn cp_backup_is_admitted_like_the_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	fs::write(allowed.join("dst"), b"old").expect("dst");
+	let policy = Arc::new(DenyBeneath::new(&allowed, allowed.join("dst~")));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-b", "allowed/src", "allowed/dst"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied write"), "{}", capture.err());
+	assert!(!allowed.join("dst~").exists(), "no backup is made");
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"old", "the destination is unchanged");
+	assert_eq!(temp_names(&allowed), Vec::<String>::new());
+}
+
+/// ADR 0054 slice 4 acceptance: `--preserve=xattr` copies the source's
+/// extended attributes onto the copy; a plain copy does not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn cp_preserve_xattr_copies_extended_attributes() {
+	use crate::support::xattr::{get_xattr_fd, set_xattr_fd};
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"x").expect("src");
+	let name = c"user.omp.test";
+	let src = File::options()
+		.write(true)
+		.open(allowed.join("src"))
+		.expect("open src");
+	if let Err(error) = set_xattr_fd(&src, name, b"value") {
+		// A filesystem without user attributes (tmpfs before Linux 6.6) has
+		// nothing to copy.
+		assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+		return;
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in
+		[&["--preserve=xattr", "allowed/src", "allowed/kept"][..], &["allowed/src", "allowed/plain"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	let read = |file: &str| get_xattr_fd(&File::open(allowed.join(file)).expect("copy"), name);
+	assert_eq!(read("kept").expect("the attribute is copied"), b"value");
+	assert!(read("plain").is_err(), "a plain copy does not copy it");
+}
+
+/// `-p` keeps the source's mode and modification time; `--preserve=links` is
+/// refused rather than silently ignored.
+#[test]
+fn cp_preserve_keeps_mode_and_timestamps() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"x").expect("src");
+	set_mode(&allowed.join("src"), 0o640);
+	let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+	File::options()
+		.write(true)
+		.open(allowed.join("src"))
+		.expect("open src")
+		.set_times(fs::FileTimes::new().set_modified(then))
+		.expect("set times");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["-p", "allowed/src", "allowed/dst"],
+		"",
+		&tree.root,
+		policy.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(mode_of(&allowed.join("dst")), 0o640);
+	let modified = fs::metadata(allowed.join("dst"))
+		.expect("dst")
+		.modified()
+		.expect("mtime");
+	assert_eq!(modified, then);
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["--preserve=links", "allowed/src", "allowed/other"],
+		"",
+		&tree.root,
+		policy,
+	);
+	assert_eq!(code, 1);
+	assert!(capture.err().contains("cannot preserve links"), "{}", capture.err());
+	assert!(!allowed.join("other").exists());
+}
+
+/// `cp -g` copies as usual; its stderr not being a terminal, it draws no bar.
+#[test]
+fn cp_progress_draws_nothing_off_a_terminal() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"x").expect("src");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-g", "allowed/src", "allowed/dst"], "", &tree.root, policy);
+	assert_eq!((code, capture.out(), capture.err()), (0, String::new(), String::new()));
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"x");
+}
+
+/// Review B1 of PR #783: `-n` and `-b` hold when a link is copied as a link
+/// (`-P`, and every link in a tree under `-r`): `-n` leaves an existing
+/// destination alone and `-b` backs it up before it is replaced.
+#[test]
+fn cp_no_clobber_and_backup_hold_for_copied_links() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("real"), b"real").expect("real");
+	std::os::unix::fs::symlink("real", allowed.join("lnk")).expect("link operand");
+	fs::create_dir(allowed.join("src")).expect("src");
+	std::os::unix::fs::symlink("../real", allowed.join("src/l")).expect("tree link");
+	for dir in ["ntree", "btree"] {
+		fs::create_dir(allowed.join(dir)).expect("existing tree");
+	}
+	for (name, contents) in [("kept", "P1"), ("backed", "P2"), ("ntree/l", "P3"), ("btree/l", "P4")]
+	{
+		fs::write(allowed.join(name), contents).expect("precious");
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [
+		["-n", "-P", "allowed/lnk", "allowed/kept"],
+		["-b", "-P", "allowed/lnk", "allowed/backed"],
+		["-rn", "-T", "allowed/src", "allowed/ntree"],
+		["-rb", "-T", "allowed/src", "allowed/btree"],
+	] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	let is_link = |name: &str| {
+		fs::symlink_metadata(allowed.join(name))
+			.expect(name)
+			.file_type()
+			.is_symlink()
+	};
+	let read = |name: &str| fs::read_to_string(allowed.join(name)).expect(name);
+	assert!(!is_link("kept") && read("kept") == "P1", "-n leaves the destination alone");
+	assert!(!is_link("ntree/l") && read("ntree/l") == "P3", "-rn leaves the tree entry alone");
+	assert!(is_link("backed") && read("backed~") == "P2", "-b backs up the replaced file");
+	assert!(is_link("btree/l") && read("btree/l~") == "P4", "-rb backs up the tree entry");
+}
+
+/// Runs `cp` with `argv` under `policy` on a thread with a 2 MiB stack, as a
+/// test thread has, and fails if it does not finish within 60 s: a stack
+/// overflow aborts the process and a hang times out, so neither passes.
+fn run_bounded(root: &Path, policy: WriteScope, argv: &[&str]) -> (i32, String) {
+	let root = root.to_path_buf();
+	let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::Builder::new()
+		.stack_size(2 << 20)
+		.spawn(move || {
+			let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+			let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &root, Arc::new(policy));
+			let _ = sender.send((code, capture.err()));
+		})
+		.expect("spawn");
+	receiver
+		.recv_timeout(std::time::Duration::from_secs(60))
+		.expect("cp finished within 60 s")
+}
+
+/// Review B2 of PR #783: `cp -rL` through a link cycle (`loop -> .`) is
+/// refused with a typed error instead of recursing until the stack overflows,
+/// and nothing is created for the cycle.
+#[test]
+fn cp_dereferencing_a_link_cycle_is_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir(allowed.join("d")).expect("d");
+	fs::write(allowed.join("d/f"), b"f").expect("f");
+	std::os::unix::fs::symlink(".", allowed.join("d/loop")).expect("loop");
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["-rL", "allowed/d", "allowed/out"]);
+	assert_eq!(code, 1, "{err}");
+	assert!(err.contains("cannot copy cyclic symbolic link 'allowed/d/loop'"), "{err}");
+	assert_eq!(fs::read(allowed.join("out/f")).expect("f"), b"f");
+	assert!(!allowed.join("out/loop").exists(), "nothing is made for the cycle");
+}
+
+/// Review B2 of PR #783: a tree nested deeper than `MAX_DEPTH` directories
+/// stops there with a typed error; the levels above the bound are copied, on
+/// a 2 MiB stack.
+#[test]
+fn cp_recursive_stops_at_its_depth_bound() {
+	const DEPTH: usize = crate::cp::MAX_DEPTH;
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let mut deepest = allowed.join("src");
+	for _ in 0..DEPTH {
+		deepest.push("a");
+	}
+	fs::create_dir_all(&deepest).expect("deep tree");
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["-r", "allowed/src", "allowed/out"]);
+	assert_eq!(code, 1, "{err}");
+	assert!(err.contains("directories nested more than"), "{err}");
+	let mut copied = allowed.join("out");
+	for _ in 1..DEPTH {
+		copied.push("a");
+	}
+	assert!(copied.is_dir(), "every level within the bound is copied");
+	assert!(!copied.join("a").exists(), "the level past the bound is not");
+}
+
+/// Review N1 of PR #783: a FIFO (or socket or device) operand is refused with
+/// the typed special-file error before it is opened, so `cp` never blocks on
+/// a FIFO without a writer; `/dev/null` still copies as an empty file.
+#[test]
+fn cp_refuses_a_special_source_without_blocking() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let fifo = std::ffi::CString::new(allowed.join("fifo").as_os_str().as_bytes()).expect("path");
+	// SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	for argv in [&["allowed/fifo", "allowed/a"][..], &["-r", "allowed/fifo", "allowed/b"]] {
+		let (code, err) = run_bounded(&tree.root, WriteScope(allowed.clone()), argv);
+		assert_eq!(code, 1, "{argv:?}: {err}");
+		assert!(err.contains("cannot copy special file 'allowed/fifo'"), "{argv:?}: {err}");
+	}
+	assert!(!allowed.join("a").exists() && !allowed.join("b").exists());
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["/dev/null", "allowed/empty"]);
+	assert_eq!((code, err), (0, String::new()));
+	assert_eq!(fs::read(allowed.join("empty")).expect("empty"), b"");
+}
+
+/// Review N2 of PR #783: `cp file newdir/` with `newdir` absent fails with
+/// "Not a directory", as GNU does, instead of creating a file `newdir`.
+#[test]
+fn cp_refuses_a_trailing_slash_on_a_missing_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("f"), b"f").expect("f");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/f", "allowed/newdir/"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("Not a directory"), "{}", capture.err());
+	assert!(!allowed.join("newdir").exists(), "no file named newdir is made");
+}
+
+/// Review N3 of PR #783: new contents written over an existing set-user-ID or
+/// set-group-ID file do not keep those bits, as GNU's in-place write does not.
+#[test]
+fn cp_clears_setuid_and_setgid_on_a_replaced_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	fs::write(allowed.join("dst"), b"old").expect("dst");
+	set_mode(&allowed.join("dst"), 0o6755);
+	let before = mode_of(&allowed.join("dst"));
+	assert_ne!(before & 0o4000, 0, "the fixture is set-user-ID");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/dst"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"new");
+	assert_eq!(mode_of(&allowed.join("dst")), before & 0o1777);
+}
+
+/// Review gap M11 of PR #783: `-n` leaves an existing destination file alone
+/// and exits 0, for an operand and inside a tree.
+#[test]
+fn cp_no_clobber_leaves_existing_files_alone() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	for dir in ["t", "u"] {
+		fs::create_dir(allowed.join(dir)).expect("dir");
+	}
+	for (name, contents) in [("src", "new"), ("dst", "old"), ("t/f", "new"), ("u/f", "old")] {
+		fs::write(allowed.join(name), contents).expect("file");
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [&["-n", "allowed/src", "allowed/dst"][..], &["-rn", "-T", "allowed/t", "allowed/u"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"old");
+	assert_eq!(fs::read(allowed.join("u/f")).expect("u/f"), b"old");
+}
+
+/// Review gap M7b of PR #783: `-s` and `-l` onto the same file, by name or
+/// through a hard link, are refused as the same file and leave it intact.
+#[test]
+fn cp_links_onto_the_same_file_are_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("a"), b"keep").expect("a");
+	fs::hard_link(allowed.join("a"), allowed.join("b")).expect("hard link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [["-s", "allowed/a", "allowed/a"], ["-l", "allowed/a", "allowed/a"], [
+		"-l",
+		"allowed/a",
+		"allowed/b",
+	]] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}");
+		assert!(capture.err().contains("are the same file"), "{argv:?}: {}", capture.err());
+	}
+	assert!(
+		fs::symlink_metadata(allowed.join("a"))
+			.expect("a")
+			.file_type()
+			.is_file()
+	);
+	assert_eq!(fs::read(allowed.join("a")).expect("a"), b"keep");
+	let inode = |name: &str| fs::metadata(allowed.join(name)).expect("metadata").ino();
+	assert_eq!(inode("a"), inode("b"));
+}
+
+/// Review gaps M4b and M17 of PR #783: the temporary names of a backup (`-b`)
+/// and of a link (`-s`, `-P`) are admitted like the destination, so a policy
+/// that denies only those names refuses the copy and leaves the original.
+#[test]
+fn cp_temporary_names_are_admitted() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	std::os::unix::fs::symlink("src", allowed.join("lnk")).expect("lnk");
+	for (part, argv) in [
+		(".bak.", &["-b", "allowed/src", "allowed/dst"][..]),
+		(".cp.", &["-sf", "allowed/src", "allowed/dst"]),
+		(".cp.", &["-P", "allowed/lnk", "allowed/dst"]),
+	] {
+		fs::write(allowed.join("dst"), b"old").expect("dst");
+		let policy = Arc::new(DenyNamed { scope: WriteScope(allowed.clone()), part });
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy);
+		assert_eq!(code, 1, "{argv:?}: {}", capture.err());
+		assert!(capture.err().contains("sandbox denied write"), "{argv:?}: {}", capture.err());
+		assert!(
+			fs::symlink_metadata(allowed.join("dst"))
+				.expect("dst")
+				.file_type()
+				.is_file()
+		);
+		assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"old", "{argv:?}");
+		assert!(!allowed.join("dst~").exists(), "{argv:?}");
+		assert_eq!(temp_names(&allowed), Vec::<String>::new(), "{argv:?}");
+	}
+}
+
+/// Review gaps M15 and M16 of PR #783: a copied directory ends with its
+/// source's mode less the umask whatever its owner bits: one without owner
+/// write or search (0555, 0500) is narrowed back once its children are in,
+/// and one with them (0700, 0750) is created no wider.
+#[test]
+fn cp_recursive_gives_directories_their_source_mode() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir(allowed.join("probe")).expect("probe");
+	let umask = !mode_of(&allowed.join("probe")) & 0o777;
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let modes = [0o555, 0o500, 0o700, 0o750];
+	for mode in modes {
+		let src = allowed.join(format!("src{mode:o}"));
+		fs::create_dir(&src).expect("src");
+		fs::write(src.join("f"), b"f").expect("f");
+		set_mode(&src, mode);
+		let (src_arg, dst_arg) = (format!("allowed/src{mode:o}"), format!("allowed/dst{mode:o}"));
+		let (code, capture) =
+			run_util_with_policy::<Cp>(&["-r", &src_arg, &dst_arg], "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{mode:o}");
+		let dst = allowed.join(format!("dst{mode:o}"));
+		assert_eq!(fs::read(dst.join("f")).expect("copied file"), b"f", "{mode:o}");
+		assert_eq!(mode_of(&dst), mode & !umask, "{mode:o} under umask {umask:o}");
+	}
+	for mode in modes {
+		for prefix in ["src", "dst"] {
+			set_mode(&allowed.join(format!("{prefix}{mode:o}")), 0o755);
+		}
+	}
+}
+
+/// A [`WriteScope`] that also denies writing any path whose file name contains
+/// `part`.
+struct DenyNamed {
+	scope: WriteScope,
+	part:  &'static str,
+}
+
+impl PathPolicy for DenyNamed {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		if path
+			.file_name()
+			.is_some_and(|name| name.to_string_lossy().contains(self.part))
+		{
+			return Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write });
+		}
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		self.scope.open(path, request)
+	}
+}
+
+/// Review M26 of PR #783: the chain of source directories being copied is
+/// popped as each one is finished, so two `-L` links to one directory are
+/// both copied and neither is taken for a cycle.
+#[test]
+fn cp_dereferences_two_links_to_one_directory() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("src/shared")).expect("shared");
+	fs::write(allowed.join("src/shared/f"), b"f").expect("f");
+	for link in ["l1", "l2"] {
+		std::os::unix::fs::symlink("shared", allowed.join("src").join(link)).expect("link");
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-rL", "allowed/src", "allowed/out"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	for dir in ["shared", "l1", "l2"] {
+		assert_eq!(fs::read(allowed.join("out").join(dir).join("f")).expect(dir), b"f", "{dir}");
+	}
+}
+
+/// Review M11c of PR #783: `-n` with `-s` or `-l` leaves an existing
+/// destination alone and exits 0, as GNU does, instead of failing with
+/// "File exists".
+#[test]
+fn cp_no_clobber_holds_for_made_links() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	fs::write(allowed.join("existing"), b"old").expect("existing");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let source = fs::metadata(allowed.join("src")).expect("src").ino();
+	for flags in ["-ns", "-nl"] {
+		let (code, capture) = run_util_with_policy::<Cp>(
+			&[flags, "allowed/src", "allowed/existing"],
+			"",
+			&tree.root,
+			policy.clone(),
+		);
+		assert_eq!((code, capture.err()), (0, String::new()), "{flags}");
+		let existing = fs::symlink_metadata(allowed.join("existing")).expect("existing");
+		assert!(existing.file_type().is_file(), "{flags}: not replaced by a link");
+		assert_ne!(existing.ino(), source, "{flags}: not hard-linked to the source");
+		assert_eq!(fs::read(allowed.join("existing")).expect("existing"), b"old", "{flags}");
+	}
+}
+
+/// Review N1 (race) of PR #783: a source swapped for a FIFO after `cp` looked
+/// at it but before it opened it is refused, not waited on, as an operand and
+/// inside a tree. A thread keeps renaming a hard link to a FIFO or to a
+/// regular file over `d/victim`, so the name always exists. Every run must
+/// finish within 5 s; the runs stop at the first that does not, or after 2000.
+#[test]
+fn cp_does_not_block_on_a_source_swapped_for_a_fifo() {
+	use std::{os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir(allowed.join("d")).expect("d");
+	fs::write(allowed.join("regular"), b"r").expect("regular");
+	let fifo = std::ffi::CString::new(allowed.join("fifo").as_os_str().as_bytes()).expect("path");
+	// SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	fs::hard_link(allowed.join("regular"), allowed.join("d/victim")).expect("victim");
+	let stop = Arc::new(AtomicBool::new(false));
+	let swapper = {
+		let (allowed, stop) = (allowed.clone(), Arc::clone(&stop));
+		std::thread::spawn(move || {
+			for source in ["fifo", "regular"].iter().cycle() {
+				if stop.load(Ordering::Relaxed) {
+					break;
+				}
+				fs::hard_link(allowed.join(source), allowed.join("staged")).expect("stage");
+				fs::rename(allowed.join("staged"), allowed.join("d/victim")).expect("swap");
+			}
+		})
+	};
+	let mut blocked = None;
+	for run in 0..2000 {
+		let argv: &[&str] = if run % 2 == 0 {
+			&["allowed/d/victim", "allowed/out"]
+		} else {
+			&["-rT", "allowed/d", "allowed/tree"]
+		};
+		let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+		let (root, policy) = (tree.root.clone(), WriteScope(allowed.clone()));
+		let (sender, receiver) = mpsc::channel();
+		std::thread::spawn(move || {
+			let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+			let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &root, Arc::new(policy));
+			let _ = sender.send((code, capture.err()));
+		});
+		match receiver.recv_timeout(Duration::from_secs(5)) {
+			Ok((code, err)) => assert!(
+				(code, err.as_str()) == (0, "")
+					|| (code == 1 && err.contains("cannot copy special file")),
+				"run {run}: {code} {err}"
+			),
+			Err(_) => {
+				blocked = Some(run);
+				break;
+			},
+		}
+	}
+	stop.store(true, Ordering::Relaxed);
+	swapper.join().expect("swapper");
+	assert_eq!(blocked, None, "cp blocked on a FIFO swapped in for its source");
+}
+
+/// Review N1 of PR #783: a socket cannot be opened, so it is refused by its
+/// own type with the special-file error, as a FIFO is.
+#[test]
+fn cp_refuses_a_socket_source() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let _socket = std::os::unix::net::UnixListener::bind(allowed.join("sock")).expect("socket");
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["allowed/sock", "allowed/copy"]);
+	assert_eq!(code, 1, "{err}");
+	assert!(err.contains("cannot copy special file 'allowed/sock'"), "{err}");
+	assert!(!allowed.join("copy").exists());
 }

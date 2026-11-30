@@ -108,7 +108,7 @@ pub(crate) fn replace_observed(
 
 	let site = host.open_write_site(target)?;
 	let dir = site.path.parent().unwrap_or(Path::new("/"));
-	let (temp_name, temp) = create_sibling_temp(host, dir, &site.name, tag)?;
+	let (temp_name, temp) = create_sibling_temp(host, dir, &site.name, tag, 0o600)?;
 	let result = write_and_swap(&site, &temp_name, temp, contents, before_write, between);
 	if result.is_err() {
 		let _ = site.dir.unlink_at(&temp_name, false);
@@ -117,22 +117,19 @@ pub(crate) fn replace_observed(
 }
 
 /// Creates a uniquely named `.<base>.<tag>.<unique>` file in `dir` with
-/// create-new, retrying on collision. The temporary file gets the default
-/// creation mode so a new target ends up with ordinary permissions.
-fn create_sibling_temp(
+/// create-new, retrying on collision. The file is created with `create_mode`
+/// (before the umask), so a caller passing a mode no wider than its target's
+/// never has a moment when the temporary file is wider.
+pub(crate) fn create_sibling_temp(
 	host: &Host,
 	dir: &Path,
 	base: &OsStr,
 	tag: &str,
+	create_mode: u32,
 ) -> io::Result<(OsString, File)> {
-	let base = base
-		.to_string_lossy()
-		.chars()
-		.take(BASE_CHARS)
-		.collect::<String>();
 	for _ in 0..TEMP_ATTEMPTS {
-		let name = OsString::from(format!(".{base}.{tag}.{}", unique_suffix()));
-		match host.open_write(dir.join(&name), PathAccess::CreateNew) {
+		let name = temp_name(base, tag);
+		match host.open_write_with_mode(dir.join(&name), PathAccess::CreateNew, create_mode) {
 			Ok(file) => return Ok((name, file)),
 			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
 			Err(error) => return Err(error),
@@ -142,6 +139,16 @@ fn create_sibling_temp(
 }
 
 /// A suffix distinct per process, instant, and call.
+/// A fresh `.<base>.<tag>.<unique>` name for a temporary sibling of `base`.
+pub(crate) fn temp_name(base: &OsStr, tag: &str) -> OsString {
+	let base = base
+		.to_string_lossy()
+		.chars()
+		.take(BASE_CHARS)
+		.collect::<String>();
+	OsString::from(format!(".{base}.{tag}.{}", unique_suffix()))
+}
+
 fn unique_suffix() -> String {
 	static COUNTER: AtomicU64 = AtomicU64::new(0);
 	let nanos = SystemTime::now()

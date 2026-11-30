@@ -11,6 +11,8 @@ pub(crate) mod checksum;
 pub(crate) mod clap_ext;
 pub(crate) mod entries;
 pub(crate) mod fault;
+#[cfg(unix)]
+pub(crate) mod file_backup;
 pub(crate) mod fsutil;
 pub(crate) mod human;
 pub(crate) mod line_ending;
@@ -19,6 +21,8 @@ pub(crate) mod mounts;
 pub(crate) mod num;
 pub(crate) mod parse;
 pub(crate) mod posix;
+#[cfg(unix)]
+pub(crate) mod progress;
 pub(crate) mod quote;
 pub(crate) mod ranges;
 pub(crate) mod safe_traversal;

@@ -193,7 +193,7 @@ mod read_only_denial {
 	use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 
 	use super::{Fixture, SECRET};
-	use crate::{chmod::Chmod, host::run_util_with_policy, sd::Sd};
+	use crate::{chmod::Chmod, cp::Cp, host::run_util_with_policy, sd::Sd};
 
 	struct ReadDeny(PathBuf);
 
@@ -290,6 +290,94 @@ mod read_only_denial {
 			.filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
 			.count();
 		assert_eq!(leftovers, 0, "no temporary file is left");
+	}
+
+	/// Defect (d) of slice 3: `cp` reads its source through the read policy;
+	/// a refused source prints nothing and creates no destination.
+	#[test]
+	fn cp_honours_the_read_policy() {
+		let fixture = fixture();
+		for argv in
+			[&["hidden/secret", "copy"][..], &["hidden/secret", "mirror"], &["-r", "hidden", "copy"]]
+		{
+			let (code, capture) =
+				run_util_with_policy::<Cp>(&argv, "", &fixture.root, policy(&fixture));
+			assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		}
+		assert!(!fixture.root.join("copy").exists(), "no destination is created");
+		assert_eq!(
+			fs::read_to_string(fixture.root.join("mirror/secret")).expect("mirror"),
+			format!("{SECRET}\n"),
+			"an existing destination is unchanged"
+		);
+	}
+
+	/// Defect (d) of slice 3: `cp -r` reads every file of a tree through the
+	/// read policy: a refused file is reported and not copied.
+	#[test]
+	fn cp_recursive_honours_the_read_policy_per_file() {
+		let fixture = fixture();
+		let dest_dir = tempfile::tempdir().expect("dest");
+		let dest = dest_dir.path().join("copy");
+		let dest_arg = dest.to_str().expect("utf-8 temp path");
+		let policy = Arc::new(ReadDeny(fixture.root.join("mirror/secret")));
+		let (code, capture) =
+			run_util_with_policy::<Cp>(&["-r", "mirror", dest_arg], "", &fixture.root, policy);
+		assert_eq!(code, 1, "{}", capture.err());
+		assert_eq!(capture.out(), "");
+		assert!(capture.err().contains("sandbox denied read"), "{}", capture.err());
+		assert!(!capture.err().contains(SECRET));
+		assert!(dest.is_dir(), "the admitted directory is copied");
+		assert!(!dest.join("secret").exists(), "the refused file is not");
+	}
+
+	/// Review gap M3b of PR #783: `cp -l` admits its source for reading as
+	/// well; a hard link to a read-denied file is refused and nothing is made.
+	#[test]
+	fn cp_hard_link_honours_the_read_policy() {
+		let fixture = fixture();
+		let (code, capture) = run_util_with_policy::<Cp>(
+			&["-l", "hidden/secret", "copy"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		assert!(fs::symlink_metadata(fixture.root.join("copy")).is_err(), "no link is made");
+	}
+
+	/// Review gap M10 of PR #783: copying a link as a link (`-P`) reads it
+	/// through the read policy; a link under a read-denied root is refused.
+	#[test]
+	fn cp_copying_a_link_honours_the_read_policy() {
+		let fixture = fixture();
+		std::os::unix::fs::symlink("secret", fixture.root.join("hidden/link")).expect("link");
+		let (code, capture) = run_util_with_policy::<Cp>(
+			&["-P", "hidden/link", "copy"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		assert!(fs::symlink_metadata(fixture.root.join("copy")).is_err(), "no link is made");
+	}
+
+	/// Review gap M13 of PR #783: `cp -r` opens every subdirectory through the
+	/// read policy before it makes or lists it; a read-denied one is refused,
+	/// not created and not listed, and its siblings are copied.
+	#[test]
+	fn cp_recursive_refuses_a_read_denied_subdirectory() {
+		let fixture = fixture();
+		let dest_dir = tempfile::tempdir().expect("dest");
+		let dest = dest_dir.path().join("copy");
+		let dest_arg = dest.to_str().expect("utf-8 temp path");
+		let (code, capture) =
+			run_util_with_policy::<Cp>(&["-r", ".", dest_arg], "", &fixture.root, policy(&fixture));
+		assert_eq!(code, 1, "{}", capture.err());
+		assert!(capture.err().contains("sandbox denied read"), "{}", capture.err());
+		assert!(!capture.out().contains(SECRET) && !capture.err().contains(SECRET));
+		assert!(dest.join("open").is_file(), "an admitted sibling is copied");
+		assert!(!dest.join("hidden").exists(), "the refused directory is not made");
 	}
 
 	#[test]
