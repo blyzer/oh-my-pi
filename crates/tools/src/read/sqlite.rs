@@ -1250,6 +1250,35 @@ pub fn read(path: &Path, authored_target: &str) -> Result<Rendered, Error> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn sqlite_error_display_text_is_pinned() {
+		assert_eq!(
+			super::parse_limit(Some("x"), 1).unwrap_err().to_string(),
+			"SQLite limit must be a positive integer; got 'x'"
+		);
+		assert_eq!(
+			super::coerce_integer("x", "Row key")
+				.unwrap_err()
+				.to_string(),
+			"Row key must be an integer; got 'x'"
+		);
+		let sel = |p: &str, q: &str| super::parse_selector(p, q).err().map(|e| e.to_string());
+		assert_eq!(sel("", "q="), Some("SQLite query parameter 'q' cannot be empty".to_owned()));
+		assert_eq!(
+			sel("t", "q=SELECT 1"),
+			Some(
+				"SQLite raw queries cannot be combined with table selectors or pagination".to_owned()
+			)
+		);
+		assert_eq!(
+			sel("", "limit=5"),
+			Some("SQLite query parameters require a table selector or q=SELECT...".to_owned())
+		);
+		assert_eq!(
+			sel("t", "bogus=1"),
+			Some("Unsupported SQLite query parameter 'bogus'".to_owned())
+		);
+	}
 	use std::fs;
 
 	use super::*;
