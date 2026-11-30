@@ -22,7 +22,8 @@ pub(super) use bridges::{
 	with_invocation_scope, with_invocation_session_scope, with_output_request_scope,
 };
 pub(crate) use bridges::{
-	invocation_builtins, invocation_reflection, with_invocation_builtins, with_invocation_reflection,
+	invocation_builtins, invocation_builtins_missing, invocation_reflection,
+	with_invocation_builtins, with_invocation_reflection,
 };
 pub use continuation::{
 	ContinuationAwareAgentsFactory, ContinuationBook, ContinuationLedger, ContinuationPolicy,

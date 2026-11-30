@@ -1089,6 +1089,23 @@ impl ExecHost {
 			.await
 	}
 
+	/// The builtin set a call runs under: the one its admission analysed, or
+	/// the host's current set for a raw client frame no admission analysed.
+	/// Inside a native invocation scope that lost its set the call fails
+	/// closed instead of falling back to the host's set.
+	fn admitted_or_host_builtins(
+		&self,
+		admitted_builtins: Option<Arc<[Str]>>,
+	) -> Result<Arc<[Str]>, ExecError> {
+		match admitted_builtins {
+			Some(admitted) => Ok(admitted),
+			None if crate::tools::invocation_builtins_missing() => {
+				Err(ExecError::InvocationBuiltinsMissing)
+			},
+			None => Ok(self.extra_builtins()),
+		}
+	}
+
 	async fn exec_controlled(
 		&self,
 		mut request: ExecRequest,
@@ -1106,7 +1123,7 @@ impl ExecHost {
 		// Admission analysed this call under `admitted_builtins` (a call no
 		// admission analysed: the host's current set); a shell built under
 		// another set would run it differently.
-		let admitted = admitted_builtins.unwrap_or_else(|| self.extra_builtins());
+		let admitted = self.admitted_or_host_builtins(admitted_builtins)?;
 		if !same_builtin_set(&session.extra_builtins, &admitted) {
 			return Err(ExecError::StaleSessionBuiltins);
 		}
@@ -1489,7 +1506,7 @@ impl ExecHost {
 		let sandbox = self.detached_sandbox()?;
 		// The script runs under the set its admission analysed (no admission:
 		// the host's set at spawn).
-		let builtins = admitted_builtins.unwrap_or_else(|| self.extra_builtins());
+		let builtins = self.admitted_or_host_builtins(admitted_builtins)?;
 		let mut command = detached_command(&source, &builtins, sandbox.as_deref())?;
 		#[cfg(test)]
 		tests::DETACHED_BUILTINS
@@ -6099,6 +6116,43 @@ mod tests {
 			.await
 			.expect_err("an attached process admitted without chmod ran in a chmod shell");
 		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
+	}
+
+	/// ADR 0054 3a: a native invocation carries the builtin set its admission
+	/// analysed. Inside an invocation scope whose set is missing (a task
+	/// spawned without it), a shell call, a detached and an attached process
+	/// fail closed instead of running under the host's set.
+	#[tokio::test]
+	async fn invocation_without_its_builtin_set_fails_closed() {
+		let root = tempfile::tempdir().expect("workspace creates");
+		let host = ExecHost::default();
+		let session = host
+			.open_session(OpenSessionRequest {
+				cwd_uri: Url::from_directory_path(root.path())
+					.expect("root URI")
+					.to_string(),
+				..OpenSessionRequest::default()
+			})
+			.await
+			.expect("session opens")
+			.session;
+		let mut detached = process_request("unscoped-detached", root.path(), "true");
+		if let Some(spec) = detached.spec.as_mut() {
+			spec.detached = true;
+		}
+		let attached = process_request("unscoped-attached", root.path(), "true");
+		crate::tools::with_invocation_scope(false, async {
+			let error = host
+				.exec(script_request(&session, "true"), None)
+				.await
+				.err();
+			assert!(error.is_some(), "a shell call ran under the host's set");
+			let error = host.start_admitted_process(detached, None).await.err();
+			assert!(error.is_some(), "a detached process ran under the host's set");
+			let error = host.start_admitted_process(attached, None).await.err();
+			assert!(error.is_some(), "an attached process ran under the host's set");
+		})
+		.await;
 	}
 
 	#[tokio::test]

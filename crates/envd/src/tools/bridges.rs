@@ -543,6 +543,12 @@ pub(crate) fn invocation_builtins() -> Option<Arc<[Str]>> {
 	INVOCATION_BUILTINS.try_with(Clone::clone).ok().flatten()
 }
 
+/// Returns whether the current task runs inside a native invocation scope
+/// that carries no admitted builtin set (a task spawned without it).
+pub(crate) fn invocation_builtins_missing() -> bool {
+	PTY_DENIED.try_with(|_| ()).is_ok() && invocation_builtins().is_none()
+}
+
 /// Which editor binding governs the current call.
 pub enum InvocationEditor {
 	/// An invocation over an environment connection: only that connection's

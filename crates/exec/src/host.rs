@@ -105,6 +105,11 @@ pub enum ExecError {
 	/// a call no admission analysed); the session must be reopened.
 	#[error("exec session builtin set differs from the admitted set; reopen the session")]
 	StaleSessionBuiltins,
+	/// A native invocation reached the shell without the opt-in builtin set
+	/// its admission analysed; it fails closed rather than run under the
+	/// host's set.
+	#[error("invocation reached the shell without its admitted builtin set")]
+	InvocationBuiltinsMissing,
 	/// An exec-session request used an incompatible schema revision.
 	#[error("exec-session wire revision does not match the Environment schema")]
 	WireRevision,
