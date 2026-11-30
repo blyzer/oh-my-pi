@@ -771,6 +771,54 @@ fn adr_0059_mistral_vibe_sign_in_is_offered_only_to_mistral_through_login() {
 	}
 }
 
+/// ADR 0059 S4: the Kilo and Muse Code device sign-ins are offered by the
+/// login command through each provider's OAuth link, and only those providers
+/// reach the two new exchanges.
+#[test]
+fn adr_0059_kilo_and_muse_code_sign_ins_are_offered_through_login() {
+	let compiled = compile_frozen_oracle();
+	let kilo = advertised_oauth(&compiled, "kilo");
+	let OAuthFlowSpec::Custom { exchange, parameters, polling, .. } = &kilo.flow else {
+		panic!("Kilo login must use the Kilo device sign-in");
+	};
+	assert_eq!(kilo.token_url, "https://api.kilo.ai/api/device-auth/codes");
+	assert_eq!(*exchange, OAuthExchangeKind::KiloDeviceToken);
+	assert!(parameters.is_empty());
+	assert!(polling.is_none());
+
+	let muse = advertised_oauth(&compiled, "muse-code");
+	let OAuthFlowSpec::Custom { authorize_url, exchange, parameters, .. } = &muse.flow else {
+		panic!("Muse Code login must use the Meta device sign-in");
+	};
+	assert_eq!(authorize_url, "https://auth.meta.com/oidc/device/authorization/");
+	assert_eq!(muse.token_url, "https://auth.meta.com/oidc/device/token/");
+	assert_eq!(muse.client_id, "1031625952748946");
+	assert_eq!(*exchange, OAuthExchangeKind::MuseCodeApiKey);
+	let parameter = |name: &str| {
+		parameters
+			.iter()
+			.find(|parameter| parameter.name == name)
+			.map(|parameter| parameter.value.as_str())
+	};
+	assert_eq!(parameter("key_url"), Some("https://api.meta.ai/muse-code/key"));
+	assert_eq!(parameter("api_version"), Some("1.0.0"));
+
+	for (provider, kind) in [
+		("kilo", OAuthExchangeKind::KiloDeviceToken),
+		("muse-code", OAuthExchangeKind::MuseCodeApiKey),
+	] {
+		let users: Vec<&str> = compiled
+			.oauth_specs
+			.iter()
+			.filter(
+				|spec| matches!(&spec.flow, OAuthFlowSpec::Custom { exchange, .. } if *exchange == kind),
+			)
+			.map(|spec| spec.id.as_str())
+			.collect();
+		assert_eq!(users, [advertised_oauth(&compiled, provider).id.as_str()], "{provider}");
+	}
+}
+
 #[test]
 fn interactive_oauth_contracts_preserve_provider_parameters_and_identity() {
 	let compiled = compile_frozen_oracle();

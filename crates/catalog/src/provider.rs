@@ -345,6 +345,10 @@ pub enum OAuthExchangeKind {
 	PerplexityEmailOtp,
 	/// Collects an API key through an interactive paste flow.
 	ApiKeyPaste,
+	/// Polls Kilo's device authorisation until it yields a gateway token.
+	KiloDeviceToken,
+	/// Completes Meta's device login and mints a Muse Code API key.
+	MuseCodeApiKey,
 }
 
 /// OAuth device polling bounds.

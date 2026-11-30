@@ -367,6 +367,7 @@ default_model = "muse-spark-1.3"
 transport = "open-ai-responses"
 base_url = "https://api.meta.ai/v1"
 auth = { type = "bearer", env = ["OMP_MUSE_CODE_API_KEY"] }
+oauth_flow = "muse-code"
 discovery = { kind = "open-ai-models", label = "Muse Code", authoritative = true }
 facets = ["chat"]
 headers = { "x-api-version" = "1.0.0" }
@@ -835,6 +836,7 @@ compat = { "leaked_thinking_healer" = "thinking" }
 transport = "open-ai-chat"
 base_url = "https://api.kilo.ai/api/gateway"
 auth = { type = "bearer", env = ["OMP_KILO_API_KEY", "KILO_API_KEY"] }
+oauth_flow = "kilo"
 discovery = { kind = "open-ai-models", label = "Kilo Gateway", authoritative = false }
 facets = ["chat"]
 
