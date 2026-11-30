@@ -210,5 +210,31 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(call.call_count, 1)
 
 
+    def test_parent_liveness_refusal_names_what_github_reported(self):
+        req = request()
+        for run_status, conclusion in (("queued", None), ("completed", "cancelled")):
+            data = observations(req)
+            data["repos/blyzer/oh-my-pi/actions/runs/20"].update(status=run_status, conclusion=conclusion)
+            with self.assertRaisesRegex(common.VerificationError,
+                                        rf"parent admission revoked \(run {run_status}/{conclusion}, job in_progress/None\)"):
+                common.verify_parent_liveness(FakeAPI(data), req)
+    def test_safe_reads_ride_out_a_short_server_error(self):
+        api = common.GitHub("fixture")
+        with patch.object(api, "_request", side_effect=[common.APIError(503)] * 5 + [{"ok": True}]) as call, patch.object(common.time, "sleep") as sleep:
+            self.assertEqual(api.get("repos/owner/repo"), {"ok": True})
+            self.assertEqual(call.call_count, 6)
+            self.assertEqual([item.args[0] for item in sleep.call_args_list], [1, 2, 4, 8, 16])
+    def test_safe_reads_stop_at_the_retry_budget_and_never_retry_client_errors(self):
+        api = common.GitHub("fixture")
+        with patch.object(api, "_request", side_effect=common.APIError(503)) as call, patch.object(common.time, "sleep") as sleep:
+            with self.assertRaises(common.APIError):
+                api.get("repos/owner/repo")
+            self.assertEqual(call.call_count, common.GET_ATTEMPTS)
+            self.assertEqual(sum(item.args[0] for item in sleep.call_args_list), 31)
+        with patch.object(api, "_request", side_effect=common.APIError(404)) as call, patch.object(common.time, "sleep") as sleep:
+            with self.assertRaises(common.APIError):
+                api.get("repos/owner/repo")
+            self.assertEqual(call.call_count, 1)
+            sleep.assert_not_called()
 if __name__ == "__main__":
     unittest.main()

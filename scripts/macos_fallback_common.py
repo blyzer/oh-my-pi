@@ -15,6 +15,7 @@ class VerificationError(Exception):
     """A request or observation cannot establish the verification contract."""
 
 
+GET_ATTEMPTS = 6
 class APIError(VerificationError):
     """An API request failed without exposing credentials or response bodies."""
 
@@ -211,12 +212,15 @@ class GitHub:
             raise VerificationError("malformed GitHub API response") from error
 
     def get(self, path):
-        for attempt in range(3):
+        # Six reads, waiting 1, 2, 4, 8 and 16 s: a transient 5xx of about half a minute
+        # no longer refuses a run whose native work may be minutes in. Only a positive
+        # read grants admission, so waiting longer widens nothing.
+        for attempt in range(GET_ATTEMPTS):
             try:
                 return self._request(path)
             except APIError as error:
                 delay = error.retry_after if error.retry_after is not None else 2**attempt
-                if not error.transient or attempt == 2 or delay > 60:
+                if not error.transient or attempt == GET_ATTEMPTS - 1 or delay > 60:
                     raise
                 time.sleep(delay)
 
@@ -264,7 +268,9 @@ def verify_parent_liveness(api, request, require_running=True):
             or job.get("name") != GATES[request["objective"]]):
         raise VerificationError("parent generation/job changed")
     if require_running and (run.get("status") != "in_progress" or job.get("status") != "in_progress"):
-        raise VerificationError("parent admission revoked")
+        raise VerificationError(
+            f"parent admission revoked (run {run.get('status')}/{run.get('conclusion')}, "
+            f"job {job.get('status')}/{job.get('conclusion')})")
     return run
 
 
