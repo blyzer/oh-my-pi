@@ -81,6 +81,35 @@ git config commit.gpgsign true
 and add the same public key to GitHub as a signing key. Signing shows who made a commit. It does not show
 that the tests passed on Linux; only a CI run does.
 
+## What invalidates a macOS run
+The two macOS jobs (`Lint workspace (macOS)`, `Rust workspace and acceptance proofs`) are admitted against the
+pull request as it was when the run started: its head, its base and its merge commit
+(`scripts/macos_fallback_common.py`, `verify_parent` and `verify_source_current`). Anything that changes one of
+them ends the run, and the job fails with a generic message (`macOS controller refused: parent admission
+revoked`, `pull request source is stale or mismatched`, `parent checkout is not the current PR merge` or
+`native objective did not succeed`).
+- **A push to `omp2` revokes the run in flight of every other pull request.** Seen on #779 when #780 landed and on
+  #783 when #777 landed: the worker stopped within two minutes and the jobs failed. Land one pull request at a
+  time, and do not land anything while another pull request's macOS jobs are running.
+- **A merge commit is not a fast-forward either.** The merge button makes a commit CI never ran, like a squash or a
+  rebase. Use `scripts/ff_merge.py`.
+- **Rerunning the failed jobs does not recover such a run.** A rerun reuses the merge commit of the original event.
+  Once `omp2` has moved, GitHub has a new one, and the rerun is refused. The pull request also keeps its old
+  `base.sha` until GitHub refreshes it.
+- **Close and reopen does not recover it either.** Every reopen makes a new merge commit, and the run that starts
+  at the same moment can carry the previous one, so it is refused as stale. This is a second failure mode of the
+  rule above, not the same one.
+- **Recover with a push that changes the head.** Rebase on the new `omp2`; if the branch already contains it, use
+  `git rebase --force-rebase origin/omp2`, which keeps the tree and gives new commit ids. Push with
+  `--force-with-lease`. A no-op base edit (`gh api -X PATCH repos/<repo>/pulls/<n> -f base=omp2`) refreshes
+  `base.sha` but does not give a rerun a current merge commit, so it is not enough on its own.
+- **The hosted worker also fails at start by itself, with no cause visible.** On #781, #779, #780 and #783 a macOS
+  job died within a minute without any output while the other macOS job of the same head went on. Rerunning only
+  the failed jobs passed each time. The cause is not established here. A rerun is possible only when the whole
+  run has completed.
+- **Reading the logs.** `gh run view --log-failed` returned nothing here. After the run completes,
+  `gh api repos/<repo>/actions/jobs/<job-id>/logs --allow-escape-sequences` returns the log. The worker guard prints
+  one generic line and no stage, so a refusal does not say which comparison failed.
 ## CI on upper layers
 
 The full `CI` run, including the two macOS jobs, runs for pull requests that target `omp2`. A layer
