@@ -42,6 +42,9 @@ const API_VERSION: &str = "api_version";
 const API_VERSION_HEADER: HeaderName = HeaderName::from_static("x-api-version");
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_POLLS: u16 = 200;
+/// Longest device-code lifetime honoured, whatever `expires_in` Meta returns.
+const MAX_DEVICE_LIFETIME: Duration = Duration::from_mins(15);
 
 impl OAuthCustomHandler for MuseCodeHandler {
 	fn exchange_kind(&self) -> OAuthExchangeKind {
@@ -58,11 +61,16 @@ impl OAuthCustomHandler for MuseCodeHandler {
 			let version = HeaderValue::from_str(parameter(spec, API_VERSION)?)
 				.map_err(|_| OAuthError::MalformedResponse)?;
 			let http = VersionedHttp { inner: self.http.clone(), version };
-			let (default_interval, max_interval) = spec
-				.polling
-				.map_or((DEFAULT_INTERVAL, DEFAULT_MAX_INTERVAL), |polling| {
-					(polling.default_interval, polling.max_interval)
-				});
+			let (max_polls, default_interval, max_interval) = spec.polling.map_or(
+				(DEFAULT_MAX_POLLS, DEFAULT_INTERVAL, DEFAULT_MAX_INTERVAL),
+				|polling| {
+					(
+						polling.max_polls.unwrap_or(DEFAULT_MAX_POLLS),
+						polling.default_interval,
+						polling.max_interval,
+					)
+				},
+			);
 			let device = OAuthDeviceSpec {
 				client: spec.client.clone(),
 				device_authorization_url: spec.authorize_url.clone(),
@@ -70,7 +78,15 @@ impl OAuthCustomHandler for MuseCodeHandler {
 				max_interval,
 			};
 			let engine = OAuthEngine::new(&http, &*self.clock);
-			let pending = engine.begin_device(&device, driver).await?;
+			let latest = self
+				.clock
+				.now()
+				.checked_add(MAX_DEVICE_LIFETIME)
+				.ok_or(OAuthError::InvalidExpiry)?;
+			let pending = engine
+				.begin_device(&device, driver)
+				.await?
+				.bounded(max_polls, latest);
 			let account = engine.poll_device(&device, pending, driver).await?;
 			driver.check_cancelled()?;
 			let key = mint(&http, key_url, &account.access_token).await?;
@@ -193,7 +209,7 @@ mod tests {
 	};
 	use crate::{
 		auth::{
-			CredentialSourceSpec, OAuthClientSpec, OAuthParameter, OAuthRefreshSpec,
+			CredentialSourceSpec, OAuthClientSpec, OAuthParameter, OAuthPollingSpec, OAuthRefreshSpec,
 			login::default_login_channels, spec::HeaderPlacement,
 		},
 		id::LoginSessionId,
@@ -299,14 +315,26 @@ mod tests {
 	async fn run(
 		steps: Vec<(u16, String)>,
 	) -> (Result<OAuthTokenSet, OAuthError>, Vec<Recorded>, Vec<Duration>) {
+		run_with(None, steps).await
+	}
+
+	/// Runs the sign-in with `polling` as the catalog bounds. The login events
+	/// are drained so a long poll never blocks on the bounded event channel.
+	async fn run_with(
+		polling: Option<OAuthPollingSpec>,
+		steps: Vec<(u16, String)>,
+	) -> (Result<OAuthTokenSet, OAuthError>, Vec<Recorded>, Vec<Duration>) {
 		let http = Arc::new(ScriptedHttp {
 			steps:    Mutex::new(steps.into()),
 			requests: Mutex::new(Vec::new()),
 		});
 		let clock = Arc::new(TestClock { sleeps: Mutex::new(Vec::new()) });
 		let handler = MuseCodeHandler { http: http.clone(), clock: clock.clone() };
-		let (_session, driver, _events) = default_login_channels(LoginSessionId::from("muse"));
-		let result = handler.exchange(&spec(), &driver).await;
+		let (session, driver, _cancellation) = default_login_channels(LoginSessionId::from("muse"));
+		let drain = tokio::spawn(async move { while session.events.recv_async().await.is_ok() {} });
+		let spec = OAuthCustomSpec { polling, ..spec() };
+		let result = handler.exchange(&spec, &driver).await;
+		drain.abort();
 		let requests = std::mem::take(&mut *http.requests.lock());
 		let sleeps = clock.sleeps.lock().clone();
 		(result, requests, sleeps)
@@ -513,5 +541,49 @@ mod tests {
 			.expect("join");
 		assert_eq!(result.expect_err("cancelled"), OAuthError::Cancelled);
 		assert_eq!(urls(&http.requests.lock()), vec![DEVICE]);
+	}
+
+	fn pending_polls(count: usize) -> impl Iterator<Item = (u16, String)> {
+		std::iter::repeat_with(|| token_error("authorization_pending")).take(count)
+	}
+
+	#[tokio::test]
+	async fn polling_stops_with_a_typed_error_after_two_hundred_polls() {
+		let fast = OAuthPollingSpec {
+			max_polls:        None,
+			default_interval: Duration::from_secs(1),
+			max_interval:     Duration::from_secs(60),
+		};
+		let mut steps = vec![authorised_with(1, 600)];
+		steps.extend(pending_polls(200));
+		let (result, requests, _) = run_with(Some(fast), steps).await;
+		assert_eq!(result.expect_err("capped"), OAuthError::PollingExhausted { polls: 200 });
+		assert_eq!(requests.len(), 201);
+		assert!(!urls(&requests).contains(&KEY));
+	}
+
+	#[tokio::test]
+	async fn the_catalog_poll_cap_replaces_the_default() {
+		let capped = OAuthPollingSpec {
+			max_polls:        Some(3),
+			default_interval: Duration::from_secs(5),
+			max_interval:     Duration::from_secs(60),
+		};
+		let mut steps = vec![authorised()];
+		steps.extend(pending_polls(3));
+		let (result, requests, sleeps) = run_with(Some(capped), steps).await;
+		assert_eq!(result.expect_err("capped"), OAuthError::PollingExhausted { polls: 3 });
+		assert_eq!(urls(&requests), vec![DEVICE, TOKEN, TOKEN, TOKEN]);
+		assert_eq!(sleeps.len(), 3);
+	}
+
+	#[tokio::test]
+	async fn a_long_device_code_lifetime_is_clamped_to_fifteen_minutes() {
+		let mut steps = vec![authorised_with(60, 86_400)];
+		steps.extend(pending_polls(14));
+		let (result, requests, sleeps) = run(steps).await;
+		assert_eq!(result.expect_err("clamped"), OAuthError::PollingExhausted { polls: 14 });
+		assert_eq!(requests.len(), 15);
+		assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_mins(15));
 	}
 }

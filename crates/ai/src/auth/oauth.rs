@@ -444,6 +444,7 @@ where
 			interval,
 			expires_at,
 			polls: 0,
+			max_polls: None,
 		})
 	}
 
@@ -463,6 +464,12 @@ where
 			}
 			let now = self.clock.now();
 			if now >= pending.expires_at {
+				return Err(OAuthError::PollingExhausted { polls: pending.polls });
+			}
+			if pending
+				.max_polls
+				.is_some_and(|max_polls| pending.polls >= max_polls)
+			{
 				return Err(OAuthError::PollingExhausted { polls: pending.polls });
 			}
 			driver.emit(AuthEvent::Waiting).await?;
@@ -909,6 +916,18 @@ pub struct DevicePending {
 	interval:    Duration,
 	expires_at:  SystemTime,
 	polls:       u16,
+	/// Token-poll cap set by a custom flow; `None` leaves only the expiry.
+	max_polls:   Option<u16>,
+}
+
+impl DevicePending {
+	/// Stops polling after `max_polls` token polls, and at `latest` when that
+	/// comes before the provider-issued expiry.
+	pub(crate) fn bounded(mut self, max_polls: u16, latest: SystemTime) -> Self {
+		self.max_polls = Some(max_polls);
+		self.expires_at = self.expires_at.min(latest);
+		self
+	}
 }
 
 impl fmt::Debug for DevicePending {
@@ -919,6 +938,7 @@ impl fmt::Debug for DevicePending {
 			.field("interval", &self.interval)
 			.field("expires_at", &self.expires_at)
 			.field("polls", &self.polls)
+			.field("max_polls", &self.max_polls)
 			.finish()
 	}
 }
@@ -1287,7 +1307,7 @@ pub enum OAuthError {
 	/// Login was cancelled.
 	#[error("OAuth login was cancelled")]
 	Cancelled,
-	/// Device polling reached the provider-issued expiry bound.
+	/// Device polling reached its expiry or poll-count bound.
 	#[error("OAuth device code expired")]
 	PollingExhausted {
 		/// Number of token endpoint polls performed.
@@ -2544,6 +2564,7 @@ mod tests {
 			interval:    Duration::from_secs(5),
 			expires_at:  SystemTime::UNIX_EPOCH + Duration::from_secs(3),
 			polls:       0,
+			max_polls:   None,
 		};
 		assert!(matches!(
 			engine.poll_device(&spec, pending, &driver).await,
@@ -2570,6 +2591,7 @@ mod tests {
 			interval:    Duration::from_secs(1),
 			expires_at:  SystemTime::UNIX_EPOCH + Duration::from_secs(30),
 			polls:       0,
+			max_polls:   None,
 		};
 		assert!(matches!(
 			engine.poll_device(&spec, pending, &driver).await,
