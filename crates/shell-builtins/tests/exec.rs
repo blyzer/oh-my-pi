@@ -367,13 +367,16 @@ fn disown_modes_allow_external_process_to_outlive_shell() {
 		// 1.7 s after that on a loaded machine, so a 400 ms budget failed
 		// whenever the box was busy.
 		let deadline = Instant::now() + Duration::from_secs(20);
+		// `printf done > marker` creates and truncates the file before it writes, so
+		// the file can exist and be empty; wait for the full content, not for the file.
 		let written = loop {
-			match fs::read_to_string(&marker) {
-				Ok(text) => break text,
-				Err(error) if Instant::now() >= deadline => {
-					panic!("disowned process never wrote {}: {error}", marker.display())
+			let seen = fs::read_to_string(&marker);
+			match &seen {
+				Ok(text) if text == "done" => break text.clone(),
+				_ if Instant::now() >= deadline => {
+					panic!("disowned process never wrote {} in full: {seen:?}", marker.display())
 				},
-				Err(_) => thread::sleep(Duration::from_millis(10)),
+				_ => thread::sleep(Duration::from_millis(10)),
 			}
 		};
 		assert_eq!(written, "done", "the disowned process wrote its marker in full");
