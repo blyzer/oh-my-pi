@@ -280,6 +280,16 @@ impl DirFd {
 			.map_err(io::Error::from)
 	}
 
+	/// Opens the child `name` for reading with `O_NONBLOCK`, never following a
+	/// final link: a FIFO opens at once instead of waiting for a writer. The
+	/// returned descriptor keeps the flag.
+	pub(crate) fn open_read_nonblocking_at(&self, name: &OsStr) -> io::Result<std::fs::File> {
+		validate_name(name)?;
+		let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+		let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io::Error::from)?;
+		Ok(std::fs::File::from(fd))
+	}
+
 	/// Renames a child of this directory to another name in it, replacing any
 	/// existing file there.
 	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {

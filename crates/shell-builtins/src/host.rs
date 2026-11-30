@@ -290,6 +290,60 @@ impl Host {
 		open_read_in(&self.cwd, self.path_policy.as_deref(), &self.substituted, path.as_ref())
 	}
 
+	/// [`Host::open_read`] that does not wait on what it opens: the file is
+	/// opened with `O_NONBLOCK`, which the returned descriptor keeps, so a FIFO
+	/// without a writer opens at once and the caller can refuse it by the
+	/// descriptor's own type before reading.
+	///
+	/// [`OpenRequest`] cannot carry the flag, so with a policy installed the
+	/// path is admitted with [`PathPolicy::check_read`] as spelled and again at
+	/// its physical location (the links of its directory resolved once), and
+	/// the physical path is opened from a no-follow walk of its parent, as
+	/// [`Host::open_write_site`] does for writes: a directory swapped for a
+	/// link after the admission fails the walk, and a final link fails the
+	/// open. Only the directory is resolved, so a file renamed over the name
+	/// meanwhile is opened as whatever the name holds then; a trailing `/` or
+	/// a final `..` names a directory and is resolved whole.
+	#[cfg(unix)]
+	pub fn open_read_nonblocking(&self, path: impl AsRef<Path>) -> io::Result<File> {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		use crate::support::safe_traversal::SymlinkBehavior;
+
+		let path = self.resolve(path);
+		let plain = |path: &Path| {
+			File::options()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(path)
+		};
+		let Some(policy) = self.path_policy.as_deref() else {
+			return plain(&path);
+		};
+		let admit = |path: &Path| {
+			policy
+				.check_read(path)
+				.map_err(|denied| io::Error::from(omp_shell::OpenError::Denied(denied)))
+		};
+		admit(&path)?;
+		let physical = match (path.parent(), path.file_name()) {
+			(Some(parent), Some(name)) if !path.as_os_str().as_encoded_bytes().ends_with(b"/") => {
+				std::fs::canonicalize(parent)?.join(name)
+			},
+			_ => std::fs::canonicalize(&path)?,
+		};
+		if physical != path {
+			admit(&physical)?;
+		}
+		match (physical.parent(), physical.file_name()) {
+			(Some(parent), Some(name)) => {
+				DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?.open_read_nonblocking_at(name)
+			},
+			// The root has no parent and is no link.
+			_ => plain(&physical),
+		}
+	}
+
 	/// Opens a file for writing through the installed path policy.
 	///
 	/// `path` resolves against [`Host::cwd`]. With a policy installed the open

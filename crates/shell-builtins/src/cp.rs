@@ -470,22 +470,7 @@ fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Re
 		}
 		return Ok(());
 	}
-	// A FIFO without a writer would block the open, and a device would be
-	// read without end: only regular files are copied (and `/dev/null`, the
-	// empty file).
-	if let Ok(meta) = fs::metadata(&path)
-		&& !meta.is_file()
-		&& !meta.is_dir()
-		&& path != Path::new(DEV_NULL)
-	{
-		return Err(CpFault::Special { quoted: quoted(shown) });
-	}
-	let mut reader = host
-		.open_read(&path)
-		.map_err(|error| open_fault(shown, error))?;
-	let meta = reader
-		.metadata()
-		.map_err(|error| CpFault::Stat { quoted: quoted(shown), source: error })?;
+	let (mut reader, meta) = open_source(host, &path, shown)?;
 	if meta.is_dir() {
 		if !opts.recursive {
 			return Err(CpFault::OmitDirectory { quoted: quoted(shown) });
@@ -506,6 +491,49 @@ fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Re
 fn ends_in_slash(path: &Path) -> bool {
 	use std::os::unix::ffi::OsStrExt;
 	path.as_os_str().as_bytes().ends_with(b"/")
+}
+
+/// Opens the source `path` (shown as `shown`) for reading and returns it with
+/// the metadata of the opened descriptor. Only a regular file, a directory
+/// and `/dev/null` (read as empty) are taken: a FIFO without a writer would
+/// block the copy and a device would be read without end. The open does not
+/// wait ([`Host::open_read_nonblocking`]) and the type comes from the
+/// descriptor, not from an earlier look at the path, so a FIFO swapped in
+/// after that look is refused all the same. A socket cannot be opened at all
+/// and is refused by its own type.
+fn open_source(host: &Host, path: &Path, shown: &Path) -> Result<(File, Metadata), CpFault> {
+	use std::os::unix::fs::FileTypeExt as _;
+
+	let special = || CpFault::Special { quoted: quoted(shown) };
+	let file = match host.open_read_nonblocking(path) {
+		Ok(file) => file,
+		Err(error)
+			if error.kind() != io::ErrorKind::PermissionDenied
+				&& fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) =>
+		{
+			return Err(special());
+		},
+		Err(error) => return Err(open_fault(shown, error)),
+	};
+	let meta = file
+		.metadata()
+		.map_err(|error| CpFault::Stat { quoted: quoted(shown), source: error })?;
+	if !meta.is_file() && !meta.is_dir() && path != Path::new(DEV_NULL) {
+		return Err(special());
+	}
+	set_blocking(&file).map_err(|error| CpFault::Open { quoted: quoted(shown), source: error })?;
+	Ok((file, meta))
+}
+
+/// Clears the `O_NONBLOCK` that [`Host::open_read_nonblocking`] leaves set.
+fn set_blocking(file: &File) -> io::Result<()> {
+	use std::os::fd::AsFd as _;
+
+	use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+	let flags = fcntl_getfl(file.as_fd())?;
+	fcntl_setfl(file.as_fd(), flags & !OFlags::NONBLOCK)?;
+	Ok(())
 }
 
 /// The fault for a source the read policy or the filesystem would not open.
@@ -667,9 +695,7 @@ fn copy_child(
 	}
 	let file_type = meta.file_type();
 	if file_type.is_dir() {
-		host
-			.open_read(entry.path)
-			.map_err(|error| open_fault(entry.source, error))?;
+		open_source(host, entry.path, entry.source)?;
 		let site = entry_site(host, parent, name)
 			.map_err(|error| CpFault::CreateDir { quoted: quoted(entry.dest), source: error })?;
 		return copy_dir(host, opts, entry, &meta, &site, chain);
@@ -694,12 +720,7 @@ fn copy_child(
 		}
 		return Ok(());
 	}
-	let mut reader = host
-		.open_read(entry.path)
-		.map_err(|error| open_fault(entry.source, error))?;
-	let meta = reader
-		.metadata()
-		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
+	let (mut reader, meta) = open_source(host, entry.path, entry.source)?;
 	let site = entry_site(host, parent, name)
 		.map_err(|error| CpFault::Create { quoted: quoted(entry.dest), source: error })?;
 	if copy_file(host, opts, &mut reader, &meta, entry, &site)? && opts.verbose {

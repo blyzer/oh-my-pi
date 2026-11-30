@@ -1502,3 +1502,79 @@ fn cp_no_clobber_holds_for_made_links() {
 		assert_eq!(fs::read(allowed.join("existing")).expect("existing"), b"old", "{flags}");
 	}
 }
+
+/// Review N1 (race) of PR #783: a source swapped for a FIFO after `cp` looked
+/// at it but before it opened it is refused, not waited on, as an operand and
+/// inside a tree. A thread keeps renaming a hard link to a FIFO or to a
+/// regular file over `d/victim`, so the name always exists. Every run must
+/// finish within 5 s; the runs stop at the first that does not, or after 2000.
+#[test]
+fn cp_does_not_block_on_a_source_swapped_for_a_fifo() {
+	use std::{os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir(allowed.join("d")).expect("d");
+	fs::write(allowed.join("regular"), b"r").expect("regular");
+	let fifo = std::ffi::CString::new(allowed.join("fifo").as_os_str().as_bytes()).expect("path");
+	// SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	fs::hard_link(allowed.join("regular"), allowed.join("d/victim")).expect("victim");
+	let stop = Arc::new(AtomicBool::new(false));
+	let swapper = {
+		let (allowed, stop) = (allowed.clone(), Arc::clone(&stop));
+		std::thread::spawn(move || {
+			for source in ["fifo", "regular"].iter().cycle() {
+				if stop.load(Ordering::Relaxed) {
+					break;
+				}
+				fs::hard_link(allowed.join(source), allowed.join("staged")).expect("stage");
+				fs::rename(allowed.join("staged"), allowed.join("d/victim")).expect("swap");
+			}
+		})
+	};
+	let mut blocked = None;
+	for run in 0..2000 {
+		let argv: &[&str] = if run % 2 == 0 {
+			&["allowed/d/victim", "allowed/out"]
+		} else {
+			&["-rT", "allowed/d", "allowed/tree"]
+		};
+		let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+		let (root, policy) = (tree.root.clone(), WriteScope(allowed.clone()));
+		let (sender, receiver) = mpsc::channel();
+		std::thread::spawn(move || {
+			let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+			let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &root, Arc::new(policy));
+			let _ = sender.send((code, capture.err()));
+		});
+		match receiver.recv_timeout(Duration::from_secs(5)) {
+			Ok((code, err)) => assert!(
+				(code, err.as_str()) == (0, "")
+					|| (code == 1 && err.contains("cannot copy special file")),
+				"run {run}: {code} {err}"
+			),
+			Err(_) => {
+				blocked = Some(run);
+				break;
+			},
+		}
+	}
+	stop.store(true, Ordering::Relaxed);
+	swapper.join().expect("swapper");
+	assert_eq!(blocked, None, "cp blocked on a FIFO swapped in for its source");
+}
+
+/// Review N1 of PR #783: a socket cannot be opened, so it is refused by its
+/// own type with the special-file error, as a FIFO is.
+#[test]
+fn cp_refuses_a_socket_source() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let _socket = std::os::unix::net::UnixListener::bind(allowed.join("sock")).expect("socket");
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["allowed/sock", "allowed/copy"]);
+	assert_eq!(code, 1, "{err}");
+	assert!(err.contains("cannot copy special file 'allowed/sock'"), "{err}");
+	assert!(!allowed.join("copy").exists());
+}
