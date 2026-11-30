@@ -25,8 +25,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   # Pin admission/transport separately from the exact candidate's native commands.
-  CI_MACOS_WORKER_REF: ci-macos-worker-source-bound-v5
-  CI_MACOS_WORKER_SHA: cf119b109093592bcb785cc436776d831ad726cb
+  CI_MACOS_WORKER_REF: ci-macos-worker-source-bound-v6
+  CI_MACOS_WORKER_SHA: 002ca2462bfa2b6dfec6e68725bb6197032b0d13
   CI_MACOS_CONTROL_POLICY: source-bound
 
 jobs:
