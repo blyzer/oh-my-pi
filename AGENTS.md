@@ -803,6 +803,41 @@ Follow these stages:
 - Preserve user edits and in-flight renames. Never revert or use destructive
   checkout operations against them.
 
+### Autonomous runs
+
+Applies to any run the user has delegated end to end, whatever tool the
+agent runs in. The rules use only the native primitives (`task`, workpools,
+waits, todos); nothing in this repository depends on a particular plugin.
+
+- The spec is the ADR: `docs/adr/`, its `STATUS.md` row, and its "Owner
+  questions". Skills in `.claude/skills/`: `omp-adr` (write or amend),
+  `omp-gap-research` and `omp-source-audit` (research), `omp-adr-plan` and
+  `omp-slice-plan` (one-PR slices), `omp-implement-slice` (build one slice),
+  `omp-pre-pr` and `omp-evidence-review` (review against evidence).
+- Audit the work against the ADR before calling a slice done, and keep one
+  long task tied to its goal instead of drifting to adjacent work.
+- Check directly first: one read, grep or short run answers most questions.
+  Fan out only for independent slices (see Execution policy), never to learn
+  what one check would tell.
+- Bound every spawn: a fixed number of agents and a token budget. Report what
+  was spent.
+- The owner delegates the ADR's "Owner questions", and design choices such as
+  a wire, protocol or schema change, to a structured review. Run two passes
+  and write both down: one weighing the choice from several viewpoints (for
+  example the `six-thinking-hats` skill, when installed), and one by
+  fresh-context reviewers that read the draft and the source without this
+  conversation (for example the Elephant-Goldfish Model, when installed). Then
+  proceed on the verdict.
+- That verdict is provisional. Record it in the ADR under "Provisional
+  answers" with who decided and why, keep its `STATUS.md` row at "not
+  owner-reviewed", build so the work survives a different answer, and leave
+  the owner free to overturn it.
+- Stop and ask the user at: credentials, keys or money (a live BuildBuddy
+  run); a push to a protected branch, a merge, or a deletion not authorized;
+  work outside the requested slice; and a choice the reviewers split on or
+  that a later commit cannot undo.
+
+
 ### Verification policy
 
 - A change is complete only when it compiles, is wired, and is exercised.
