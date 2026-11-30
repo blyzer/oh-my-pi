@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
-use omp_core::{IntoStr, Str, sf};
+use omp_core::Str;
 use serde_json::Value;
 
 /// A supported Jupyter notebook cell kind.
@@ -57,25 +57,53 @@ pub struct RenderedNotebook {
 	pub cells: Vec<NotebookCellMapping>,
 }
 
-/// A malformed notebook error with model-facing text.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("{0}")]
-pub struct NotebookError(Str);
+/// A malformed notebook error; its Display text is model-facing.
+#[derive(Debug, thiserror::Error)]
+pub enum NotebookError {
+	/// The rendered notebook bytes are not JSON.
+	#[error("Invalid JSON in notebook: {path}")]
+	InvalidJson {
+		/// Display path of the notebook.
+		path: Str,
+	},
+	/// The rendered notebook JSON is not an object.
+	#[error("Invalid notebook structure (expected object): {path}")]
+	NotAnObject {
+		/// Display path of the notebook.
+		path: Str,
+	},
+	/// The rendered notebook has no `cells` array.
+	#[error("Invalid notebook structure (missing cells array): {path}")]
+	MissingCells {
+		/// Display path of the notebook.
+		path: Str,
+	},
+	/// One rendered cell is not a well-formed notebook cell.
+	#[error("Invalid notebook cell {index} in {path}")]
+	InvalidCell {
+		/// Zero-based cell index.
+		index: usize,
+		/// Display path of the notebook.
+		path:  Str,
+	},
+	/// The original notebook bytes of a round trip are not JSON.
+	#[error("Invalid JSON in original notebook")]
+	OriginalInvalidJson,
+	/// The original notebook of a round trip has no `cells` array.
+	#[error("Invalid notebook structure (missing cells array)")]
+	OriginalMissingCells,
+	/// The edited virtual text does not start with a cell marker.
+	#[error("Notebook virtual text must begin with a '# %% [type]' marker")]
+	MissingCellMarker,
+	/// The round-tripped notebook could not be serialized.
+	#[error("Could not encode notebook: {0}")]
+	Encode(#[source] serde_json::Error),
+}
 
 impl NotebookError {
-	fn new(message: impl IntoStr) -> Self {
-		Self(message.into_str())
-	}
-
-	/// Constructs a notebook encode failure, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn encode(cause: impl std::fmt::Display) -> Self {
-		Self(sf!("Could not encode notebook: {cause}"))
-	}
-
 	/// Model-facing error text.
-	pub fn message(&self) -> &str {
-		self.0.as_ref()
+	pub fn message(&self) -> Str {
+		self.to_string().into()
 	}
 }
 
@@ -91,18 +119,14 @@ struct PreparedCell<'a> {
 /// so notebook-aware edits can preserve those fields when writing JSON back.
 pub fn render(bytes: &[u8], display_path: &str) -> Result<RenderedNotebook, NotebookError> {
 	let notebook: Value = serde_json::from_slice(bytes)
-		.map_err(|_| NotebookError::new(format!("Invalid JSON in notebook: {display_path}")))?;
-	let object = notebook.as_object().ok_or_else(|| {
-		NotebookError::new(format!("Invalid notebook structure (expected object): {display_path}"))
-	})?;
+		.map_err(|_| NotebookError::InvalidJson { path: display_path.into() })?;
+	let object = notebook
+		.as_object()
+		.ok_or_else(|| NotebookError::NotAnObject { path: display_path.into() })?;
 	let cells = object
 		.get("cells")
 		.and_then(Value::as_array)
-		.ok_or_else(|| {
-			NotebookError::new(format!(
-				"Invalid notebook structure (missing cells array): {display_path}"
-			))
-		})?;
+		.ok_or_else(|| NotebookError::MissingCells { path: display_path.into() })?;
 
 	let mut prepared = Vec::with_capacity(cells.len());
 	let mut text_capacity = 0usize;
@@ -175,7 +199,7 @@ pub fn render(bytes: &[u8], display_path: &str) -> Result<RenderedNotebook, Note
 }
 
 fn invalid_cell(index: usize, display_path: &str) -> NotebookError {
-	NotebookError::new(format!("Invalid notebook cell {index} in {display_path}"))
+	NotebookError::InvalidCell { index, path: display_path.into() }
 }
 
 const fn decimal_digits(mut value: usize) -> usize {
@@ -244,13 +268,13 @@ fn is_marker_like_source_line(line: &str) -> bool {
 /// unindexed `# %% [type]` marker; only the first use of an original index
 /// inherits its metadata.
 pub fn round_trip(original: &[u8], virtual_text: &str) -> Result<Vec<u8>, NotebookError> {
-	let mut notebook: Value = serde_json::from_slice(original)
-		.map_err(|_| NotebookError::new("Invalid JSON in original notebook"))?;
+	let mut notebook: Value =
+		serde_json::from_slice(original).map_err(|_| NotebookError::OriginalInvalidJson)?;
 	let original_cells = notebook
 		.as_object()
 		.and_then(|object| object.get("cells"))
 		.and_then(Value::as_array)
-		.ok_or_else(|| NotebookError::new("Invalid notebook structure (missing cells array)"))?
+		.ok_or(NotebookError::OriginalMissingCells)?
 		.clone();
 	let projected = parse_virtual_cells(virtual_text)?;
 	let mut used = HashSet::new();
@@ -297,7 +321,7 @@ pub fn round_trip(original: &[u8], virtual_text: &str) -> Result<Vec<u8>, Notebo
 		.as_object_mut()
 		.expect("notebook object was validated")
 		.insert("cells".to_owned(), Value::Array(cells));
-	let mut encoded = serde_json::to_vec_pretty(&notebook).map_err(NotebookError::encode)?;
+	let mut encoded = serde_json::to_vec_pretty(&notebook).map_err(NotebookError::Encode)?;
 	encoded.push(b'\n');
 	Ok(encoded)
 }
@@ -317,9 +341,7 @@ fn parse_virtual_cells(
 			continue;
 		}
 		let Some((_, _, source)) = current.as_mut() else {
-			return Err(NotebookError::new(
-				"Notebook virtual text must begin with a '# %% [type]' marker",
-			));
+			return Err(NotebookError::MissingCellMarker);
 		};
 		push_unescaped_source(source, segment);
 	}
@@ -386,6 +408,35 @@ mod tests {
 	use serde_json::{Value, json};
 
 	use super::{render, round_trip};
+
+	#[test]
+	fn error_display_text_is_pinned() {
+		let render_error = |bytes: &[u8]| {
+			render(bytes, "a.ipynb")
+				.err()
+				.expect("render fails")
+				.to_string()
+		};
+		assert_eq!(render_error(b"not json"), "Invalid JSON in notebook: a.ipynb");
+		assert_eq!(render_error(b"[]"), "Invalid notebook structure (expected object): a.ipynb");
+		assert_eq!(render_error(b"{}"), "Invalid notebook structure (missing cells array): a.ipynb");
+		assert_eq!(render_error(br#"{"cells":[{},1]}"#), "Invalid notebook cell 0 in a.ipynb");
+		assert_eq!(
+			render_error(br#"{"cells":[{"cell_type":"code","source":5}]}"#),
+			"Invalid notebook cell 0 in a.ipynb"
+		);
+		let round_trip_error = |bytes: &[u8], text: &str| {
+			round_trip(bytes, text)
+				.expect_err("round trip fails")
+				.to_string()
+		};
+		assert_eq!(round_trip_error(b"not json", ""), "Invalid JSON in original notebook");
+		assert_eq!(round_trip_error(b"{}", ""), "Invalid notebook structure (missing cells array)");
+		assert_eq!(
+			round_trip_error(br#"{"cells":[]}"#, "text"),
+			"Notebook virtual text must begin with a '# %% [type]' marker"
+		);
+	}
 
 	#[test]
 	fn round_trip_preserves_metadata_outputs_and_source_shape() {

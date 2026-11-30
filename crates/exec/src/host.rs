@@ -100,6 +100,16 @@ pub enum ExecError {
 	/// Final working-directory metadata did not match the caller's fence.
 	#[error("execution final working-directory revision is stale")]
 	StaleFinalCwdRevision,
+	/// The session shell was built under a different opt-in builtin set than
+	/// the one admission analysed the call under (the host's current set for
+	/// a call no admission analysed); the session must be reopened.
+	#[error("exec session builtin set differs from the admitted set; reopen the session")]
+	StaleSessionBuiltins,
+	/// A native invocation reached the shell without the opt-in builtin set
+	/// its admission analysed; it fails closed rather than run under the
+	/// host's set.
+	#[error("invocation reached the shell without its admitted builtin set")]
+	InvocationBuiltinsMissing,
 	/// An exec-session request used an incompatible schema revision.
 	#[error("exec-session wire revision does not match the Environment schema")]
 	WireRevision,

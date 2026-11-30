@@ -1077,10 +1077,7 @@ impl LineOffsets {
 		let total_lines = self.line_count(raw);
 		let start_line = usize::try_from(range.start_line).unwrap_or(usize::MAX);
 		if start_line == 0 || start_line > total_lines {
-			return Err(SelectorError::from_message(format!(
-				"Line {} is out of bounds; resource has {total_lines} lines.",
-				range.start_line
-			)));
+			return Err(SelectorError::LineOutOfBounds { line: range.start_line, total_lines });
 		}
 		let end_line = range
 			.end_line
@@ -1094,11 +1091,10 @@ impl LineOffsets {
 	fn byte_range(&self, range: LineRange) -> Result<Range<usize>, SelectorError> {
 		let start_line = usize::try_from(range.start_line).unwrap_or(usize::MAX);
 		if start_line == 0 || start_line > self.starts.len() {
-			return Err(SelectorError::from_message(format!(
-				"Line {} is out of bounds; resource has {} lines.",
-				range.start_line,
-				self.starts.len()
-			)));
+			return Err(SelectorError::LineOutOfBounds {
+				line:        range.start_line,
+				total_lines: self.starts.len(),
+			});
 		}
 		let end_line = range
 			.end_line

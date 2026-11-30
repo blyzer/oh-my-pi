@@ -43,13 +43,82 @@ const FORBIDDEN_KEYWORD_ERROR: &str = "SQLite 'where' clause must not contain \
 
 /// A deterministic SQLite read or selector error.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct Error(String);
-
-impl From<rusqlite::Error> for Error {
-	fn from(value: rusqlite::Error) -> Self {
-		Self(value.to_string())
-	}
+pub enum Error {
+	/// SQLite rejected or failed the operation.
+	#[error(transparent)]
+	Sqlite(#[from] rusqlite::Error),
+	/// `limit` was not a positive integer.
+	#[error("SQLite limit must be a positive integer; got '{value}'")]
+	InvalidLimit { value: String },
+	/// `offset` was not a non-negative integer.
+	#[error("SQLite offset must be a non-negative integer; got '{value}'")]
+	InvalidOffset { value: String },
+	/// A `where` clause contained comments or statement terminators.
+	#[error("{}", COMMENT_OR_TERMINATOR_ERROR)]
+	WhereCommentOrTerminator,
+	/// A `where` clause contained a forbidden keyword.
+	#[error("{}", FORBIDDEN_KEYWORD_ERROR)]
+	WhereForbiddenKeyword,
+	/// A raw query was mixed with table selectors or pagination.
+	#[error("SQLite raw queries cannot be combined with table selectors or pagination")]
+	RawQueryWithSelector,
+	/// `q` was empty.
+	#[error("SQLite query parameter 'q' cannot be empty")]
+	EmptyRawQuery,
+	/// Query parameters were given without a table selector.
+	#[error("SQLite query parameters require a table selector or q=SELECT...")]
+	ParametersWithoutTable,
+	/// The selector named no table.
+	#[error("SQLite selectors must include a table name")]
+	MissingTable,
+	/// A row lookup was combined with query parameters.
+	#[error("SQLite row lookups cannot be combined with query parameters")]
+	RowLookupWithParameters,
+	/// An unknown query parameter was supplied.
+	#[error("Unsupported SQLite query parameter '{name}'")]
+	UnsupportedParameter { name: String },
+	/// The named table does not exist.
+	#[error("SQLite table '{table}' not found")]
+	TableNotFound { table: String },
+	/// The table schema could not be read.
+	#[error("SQLite schema for table '{table}' is unavailable")]
+	SchemaUnavailable { table: String },
+	/// The table has a composite primary key.
+	#[error("SQLite table '{table}' has a composite primary key; use '?where=' instead")]
+	CompositePrimaryKey { table: String },
+	/// The table is WITHOUT ROWID.
+	#[error("SQLite table '{table}' does not expose ROWID; use '?where=' instead")]
+	WithoutRowId { table: String },
+	/// The table has no such column.
+	#[error("SQLite table '{table}' has no column named '{column}'")]
+	UnknownColumn { table: String, column: String },
+	/// A key was not an integer.
+	#[error("{label} must be an integer; got '{key}'")]
+	NotAnInteger { label: String, key: String },
+	/// The order column is missing from the schema.
+	#[error("SQLite order column '{column}' not found in table schema")]
+	UnknownOrderColumn { column: String },
+	/// The order direction was neither asc nor desc.
+	#[error("SQLite order direction must be 'asc' or 'desc'; got '{direction}'")]
+	InvalidOrderDirection { direction: String },
+	/// A where clause changed the pagination parameter count.
+	#[error(
+		"SQLite where clause changed the expected pagination parameters; use q=SELECT ... for raw \
+		 SQL"
+	)]
+	PaginationParametersChanged,
+	/// A raw query declared bound parameters.
+	#[error("SQLite raw queries do not support bound parameters")]
+	RawQueryParameters,
+	/// A raw query would write.
+	#[error("attempt to write a readonly database")]
+	ReadonlyViolation,
+	/// The authored path target could not be parsed.
+	#[error("SQLite path target '{target}' is invalid")]
+	InvalidTarget { target: String },
+	/// The inspection was cancelled.
+	#[error("interrupted")]
+	Interrupted,
 }
 
 /// Cross-thread cancellation for one SQLite inspection.
@@ -391,10 +460,10 @@ fn parse_limit(value: Option<&str>, fallback: usize) -> Result<usize, Error> {
 	let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
 		return Ok(fallback);
 	};
-	let parsed = parse_int_prefix(value)
-		.ok_or_else(|| Error(format!("SQLite limit must be a positive integer; got '{value}'")))?;
+	let parsed =
+		parse_int_prefix(value).ok_or_else(|| Error::InvalidLimit { value: value.to_owned() })?;
 	if parsed < 1 {
-		return Err(Error(format!("SQLite limit must be a positive integer; got '{value}'")));
+		return Err(Error::InvalidLimit { value: value.to_owned() });
 	}
 	Ok(usize::try_from(parsed)
 		.unwrap_or(usize::MAX)
@@ -405,11 +474,10 @@ fn parse_offset(value: Option<&str>) -> Result<usize, Error> {
 	let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
 		return Ok(0);
 	};
-	let parsed = parse_int_prefix(value).ok_or_else(|| {
-		Error(format!("SQLite offset must be a non-negative integer; got '{value}'"))
-	})?;
+	let parsed =
+		parse_int_prefix(value).ok_or_else(|| Error::InvalidOffset { value: value.to_owned() })?;
 	if parsed < 0 {
-		return Err(Error(format!("SQLite offset must be a non-negative integer; got '{value}'")));
+		return Err(Error::InvalidOffset { value: value.to_owned() });
 	}
 	Ok(usize::try_from(parsed).unwrap_or(usize::MAX))
 }
@@ -468,22 +536,22 @@ pub fn validate_where_clause(value: Option<&str>) -> Result<Option<String>, Erro
 			None => break,
 			Some(b'\'') => single = true,
 			Some(b'"') => double = true,
-			Some(b';') => return Err(Error(COMMENT_OR_TERMINATOR_ERROR.to_owned())),
+			Some(b';') => return Err(Error::WhereCommentOrTerminator),
 			Some(b'-') if next == Some(b'-') => {
-				return Err(Error(COMMENT_OR_TERMINATOR_ERROR.to_owned()));
+				return Err(Error::WhereCommentOrTerminator);
 			},
 			Some(b'/') if next == Some(b'*') => {
-				return Err(Error(COMMENT_OR_TERMINATOR_ERROR.to_owned()));
+				return Err(Error::WhereCommentOrTerminator);
 			},
 			Some(b'*') if next == Some(b'/') => {
-				return Err(Error(COMMENT_OR_TERMINATOR_ERROR.to_owned()));
+				return Err(Error::WhereCommentOrTerminator);
 			},
 			_ => {},
 		}
 		index += 1;
 	}
 	if keyword_violation {
-		return Err(Error(FORBIDDEN_KEYWORD_ERROR.to_owned()));
+		return Err(Error::WhereForbiddenKeyword);
 	}
 	Ok(Some(value.to_owned()))
 }
@@ -494,20 +562,16 @@ pub fn parse_selector(sub_path: &str, query_string: &str) -> Result<Selector, Er
 	let query = query_params(query_string);
 	if let Some(raw) = first_param(&query, "q") {
 		if !normalized.is_empty() || query.iter().any(|(key, _)| key != "q") {
-			return Err(Error(
-				"SQLite raw queries cannot be combined with table selectors or pagination".into(),
-			));
+			return Err(Error::RawQueryWithSelector);
 		}
 		if raw.trim().is_empty() {
-			return Err(Error("SQLite query parameter 'q' cannot be empty".into()));
+			return Err(Error::EmptyRawQuery);
 		}
 		return Ok(Selector::Raw { sql: raw.to_owned() });
 	}
 	if normalized.is_empty() {
 		if !query.is_empty() {
-			return Err(Error(
-				"SQLite query parameters require a table selector or q=SELECT...".into(),
-			));
+			return Err(Error::ParametersWithoutTable);
 		}
 		return Ok(Selector::List);
 	}
@@ -515,11 +579,11 @@ pub fn parse_selector(sub_path: &str, query_string: &str) -> Result<Selector, Er
 		.split_once(':')
 		.map_or((normalized, None), |(table, key)| (table, Some(key)));
 	if table.is_empty() {
-		return Err(Error("SQLite selectors must include a table name".into()));
+		return Err(Error::MissingTable);
 	}
 	if let Some(key) = key.filter(|key| !key.is_empty()) {
 		if !query.is_empty() {
-			return Err(Error("SQLite row lookups cannot be combined with query parameters".into()));
+			return Err(Error::RowLookupWithParameters);
 		}
 		return Ok(Selector::Row { table: table.to_owned(), key: key.to_owned() });
 	}
@@ -535,7 +599,7 @@ pub fn parse_selector(sub_path: &str, query_string: &str) -> Result<Selector, Er
 		|| where_clause.is_some();
 	let known = ["limit", "offset", "order", "where"];
 	if let Some((unknown, _)) = query.iter().find(|(key, _)| !known.contains(&key.as_str())) {
-		return Err(Error(format!("Unsupported SQLite query parameter '{unknown}'")));
+		return Err(Error::UnsupportedParameter { name: unknown.clone() });
 	}
 	if has_query {
 		return Ok(Selector::Query {
@@ -565,7 +629,7 @@ fn master_row(connection: &Connection, table: &str) -> Result<(String, Option<St
 			|row| Ok((row.get(0)?, row.get(1)?)),
 		)
 		.optional()?
-		.ok_or_else(|| Error(format!("SQLite table '{table}' not found")))
+		.ok_or_else(|| Error::TableNotFound { table: table.to_owned() })
 }
 
 /// Returns the validated column names for an existing user table.
@@ -624,7 +688,7 @@ pub fn table_primary_key(
 /// Returns the CREATE TABLE statement for an existing user table.
 pub fn table_schema(connection: &Connection, table: &str) -> Result<String, Error> {
 	let (_, sql) = master_row(connection, table)?;
-	sql.ok_or_else(|| Error(format!("SQLite schema for table '{table}' is unavailable")))
+	sql.ok_or_else(|| Error::SchemaUnavailable { table: table.to_owned() })
 }
 
 /// Resolves single-PK and implicit-rowid tables while rejecting ambiguous keys.
@@ -642,9 +706,7 @@ pub fn resolve_row_lookup(connection: &Connection, table: &str) -> Result<RowLoo
 		});
 	}
 	if primary.len() > 1 {
-		return Err(Error(format!(
-			"SQLite table '{table}' has a composite primary key; use '?where=' instead"
-		)));
+		return Err(Error::CompositePrimaryKey { table: table.to_owned() });
 	}
 	if table_schema(connection, table)?
 		.to_ascii_uppercase()
@@ -653,9 +715,7 @@ pub fn resolve_row_lookup(connection: &Connection, table: &str) -> Result<RowLoo
 		.windows(2)
 		.any(|pair| pair == ["WITHOUT", "ROWID"])
 	{
-		return Err(Error(format!(
-			"SQLite table '{table}' does not expose ROWID; use '?where=' instead"
-		)));
+		return Err(Error::WithoutRowId { table: table.to_owned() });
 	}
 	Ok(RowLookup::RowId)
 }
@@ -689,7 +749,7 @@ pub fn validate_columns<'a>(
 			if table.columns.iter().any(|known| known == column) {
 				Ok(column.to_owned())
 			} else {
-				Err(Error(format!("SQLite table '{}' has no column named '{column}'", table.name)))
+				Err(Error::UnknownColumn { table: table.name.clone(), column: column.to_owned() })
 			}
 		})
 		.collect()
@@ -722,11 +782,11 @@ fn coerce_integer(key: &str, label: &str) -> Result<i64, Error> {
 			.enumerate()
 			.all(|(index, byte)| byte.is_ascii_digit() || index == 0 && byte == b'-')
 	{
-		return Err(Error(format!("{label} must be an integer; got '{key}'")));
+		return Err(Error::NotAnInteger { label: label.to_owned(), key: key.to_owned() });
 	}
 	trimmed
 		.parse()
-		.map_err(|_| Error(format!("{label} must be an integer; got '{key}'")))
+		.map_err(|_| Error::NotAnInteger { label: label.to_owned(), key: key.to_owned() })
 }
 
 fn lookup_value(key: &str, declared_type: &str) -> Result<types::Value, Error> {
@@ -772,13 +832,11 @@ fn resolved_order(order: Option<&str>, columns: &[String]) -> Result<String, Err
 		.rsplit_once(':')
 		.map_or((order, "asc"), |(column, direction)| (column, direction.trim()));
 	if !columns.iter().any(|candidate| candidate == column) {
-		return Err(Error(format!("SQLite order column '{column}' not found in table schema")));
+		return Err(Error::UnknownOrderColumn { column: column.to_owned() });
 	}
 	let direction = direction.to_ascii_lowercase();
 	if direction != "asc" && direction != "desc" {
-		return Err(Error(format!(
-			"SQLite order direction must be 'asc' or 'desc'; got '{direction}'"
-		)));
+		return Err(Error::InvalidOrderDirection { direction });
 	}
 	Ok(format!(" ORDER BY {} {}", quote_identifier(column), direction.to_ascii_uppercase()))
 }
@@ -804,11 +862,7 @@ pub fn query_rows(
 	);
 	let mut statement = connection.prepare(&sql)?;
 	if statement.parameter_count() != 2 {
-		return Err(Error(
-			"SQLite where clause changed the expected pagination parameters; use q=SELECT ... for \
-			 raw SQL"
-				.into(),
-		));
+		return Err(Error::PaginationParametersChanged);
 	}
 	let rows = statement
 		.query_map(params![limit as i64, offset as i64], |row| row_from_sql(row, &columns))?
@@ -820,10 +874,10 @@ pub fn query_rows(
 pub fn execute_read_query(connection: &Connection, sql: &str) -> Result<RawQueryResult, Error> {
 	let mut statement = connection.prepare(sql)?;
 	if statement.parameter_count() > 0 {
-		return Err(Error("SQLite raw queries do not support bound parameters".into()));
+		return Err(Error::RawQueryParameters);
 	}
 	if !statement.readonly() {
-		return Err(Error("attempt to write a readonly database".into()));
+		return Err(Error::ReadonlyViolation);
 	}
 	let columns = statement
 		.column_names()
@@ -1226,12 +1280,12 @@ pub fn read_interruptible(
 	let candidate = parse_path_candidates(authored_target)
 		.into_iter()
 		.next()
-		.ok_or_else(|| Error(format!("SQLite path target '{authored_target}' is invalid")))?;
+		.ok_or_else(|| Error::InvalidTarget { target: authored_target.to_owned() })?;
 	let selector = parse_selector(&candidate.sub_path, &candidate.query_string)?;
 	let connection = open_read_only(path)?;
 	interrupt.install(&connection)?;
 	if interrupt.is_interrupted() {
-		return Err(Error("interrupted".into()));
+		return Err(Error::Interrupted);
 	}
 	render_selector(&connection, &selector)
 }
@@ -1244,12 +1298,41 @@ pub fn read(path: &Path, authored_target: &str) -> Result<Rendered, Error> {
 	let candidate = parse_path_candidates(authored_target)
 		.into_iter()
 		.next()
-		.ok_or_else(|| Error(format!("SQLite path target '{authored_target}' is invalid")))?;
+		.ok_or_else(|| Error::InvalidTarget { target: authored_target.to_owned() })?;
 	read_path(path, &candidate.sub_path, &candidate.query_string)
 }
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn sqlite_error_display_text_is_pinned() {
+		assert_eq!(
+			super::parse_limit(Some("x"), 1).unwrap_err().to_string(),
+			"SQLite limit must be a positive integer; got 'x'"
+		);
+		assert_eq!(
+			super::coerce_integer("x", "Row key")
+				.unwrap_err()
+				.to_string(),
+			"Row key must be an integer; got 'x'"
+		);
+		let sel = |p: &str, q: &str| super::parse_selector(p, q).err().map(|e| e.to_string());
+		assert_eq!(sel("", "q="), Some("SQLite query parameter 'q' cannot be empty".to_owned()));
+		assert_eq!(
+			sel("t", "q=SELECT 1"),
+			Some(
+				"SQLite raw queries cannot be combined with table selectors or pagination".to_owned()
+			)
+		);
+		assert_eq!(
+			sel("", "limit=5"),
+			Some("SQLite query parameters require a table selector or q=SELECT...".to_owned())
+		);
+		assert_eq!(
+			sel("t", "bogus=1"),
+			Some("Unsupported SQLite query parameter 'bogus'".to_owned())
+		);
+	}
 	use std::fs;
 
 	use super::*;
