@@ -738,7 +738,9 @@ impl OAuthCustomSpec {
 				validate_sources(&self.client.sources)?;
 				self.client.placement.validate()?;
 			},
-			OAuthExchangeKind::OpenRouterApiKey | OAuthExchangeKind::MistralVibeApiKey => {
+			OAuthExchangeKind::OpenRouterApiKey
+			| OAuthExchangeKind::MistralVibeApiKey
+			| OAuthExchangeKind::KiloDeviceToken => {
 				validate_sources(&self.client.sources)?;
 				valid_url(&self.client.token_url, "OAuth token URL")?;
 				self.client.placement.validate()?;
