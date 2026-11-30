@@ -31,6 +31,7 @@ use std::{
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
+use indicatif::ProgressBar;
 use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 
 use crate::{
@@ -38,9 +39,10 @@ use crate::{
 	support::{
 		atomic_write,
 		backup::{self as backup_control, BackupMode},
-		file_backup,
+		file_backup, progress,
 		quote::Quotable,
 		safe_traversal::{DirFd, SymlinkBehavior},
+		xattr,
 	},
 };
 
@@ -54,6 +56,9 @@ mod options {
 	pub const NO_CLOBBER: &str = "no-clobber";
 	pub const NO_TARGET_DIRECTORY: &str = "no-target-directory";
 	pub const PATHS: &str = "paths";
+	pub const PRESERVE: &str = "preserve";
+	pub const PRESERVE_DEFAULT: &str = "preserve-default";
+	pub const PROGRESS: &str = "progress";
 	pub const RECURSIVE: &str = "recursive";
 	pub const TARGET_DIRECTORY: &str = "target-directory";
 	pub const VERBOSE: &str = "verbose";
@@ -79,6 +84,7 @@ struct Opts {
 	force:      bool,
 	make:       Make,
 	no_clobber: bool,
+	preserve:   Preserve,
 	recursive:  bool,
 	suffix:     String,
 	verbose:    bool,
@@ -94,6 +100,45 @@ enum Deref {
 	Operands,
 	/// None: links are copied as links (`-P`; the default with `-r`).
 	Never,
+}
+
+/// The attributes `--preserve` and `-p` keep.
+#[derive(Clone, Copy, Debug, Default)]
+struct Preserve {
+	mode:       bool,
+	ownership:  bool,
+	timestamps: bool,
+	xattr:      bool,
+}
+
+/// The attributes named by `-p` and every `--preserve` list. `links` and
+/// `context` are refused rather than silently dropped; `all` is every one
+/// this `cp` keeps.
+fn preserve(matches: &ArgMatches) -> Result<Preserve, CpFault> {
+	let mut names: Vec<&str> = Vec::new();
+	if matches.get_flag(options::PRESERVE_DEFAULT) {
+		names.extend(["mode", "ownership", "timestamps"]);
+	}
+	if let Some(values) = matches.get_many::<String>(options::PRESERVE) {
+		names.extend(values.map(String::as_str));
+	}
+	let mut preserve = Preserve::default();
+	for name in names {
+		match name {
+			"mode" => preserve.mode = true,
+			"ownership" => preserve.ownership = true,
+			"timestamps" => preserve.timestamps = true,
+			"xattr" => preserve.xattr = true,
+			"all" => {
+				preserve =
+					Preserve { mode: true, ownership: true, timestamps: true, xattr: true };
+			},
+			"links" => return Err(CpFault::PreserveLinks),
+			"context" => return Err(CpFault::PreserveContext),
+			_ => {},
+		}
+	}
+	Ok(preserve)
 }
 
 /// What a non-directory source becomes at its destination.
@@ -135,12 +180,20 @@ impl Utility for Cp {
 				return host.exit_code();
 			},
 		};
+		let preserve = match preserve(&self.matches) {
+			Ok(preserve) => preserve,
+			Err(fault) => {
+				host.error(fault, 1);
+				return host.exit_code();
+			},
+		};
 		let opts = Opts {
 			backup,
 			deref,
 			force: self.matches.get_flag(options::FORCE),
 			make,
 			no_clobber: self.matches.get_flag(options::NO_CLOBBER),
+			preserve,
 			recursive,
 			suffix: file_backup::determine_backup_suffix(&self.matches, host),
 			verbose: self.matches.get_flag(options::VERBOSE),
@@ -160,6 +213,12 @@ impl Utility for Cp {
 				return host.exit_code();
 			},
 		};
+		let bar = self
+			.matches
+			.get_flag(options::PROGRESS)
+			.then(|| progress::stderr_draw_target(host))
+			.flatten()
+			.map(|target| ProgressBar::with_draw_target(u64::try_from(jobs.len()).ok(), target));
 		for (source, dest) in jobs {
 			if host.is_cancelled() {
 				break;
@@ -167,6 +226,12 @@ impl Utility for Cp {
 			if let Err(fault) = copy_operand(host, &opts, &source, &dest) {
 				host.error(fault, 1);
 			}
+			if let Some(bar) = &bar {
+				bar.inc(1);
+			}
+		}
+		if let Some(bar) = bar {
+			bar.finish_and_clear();
 		}
 		host.exit_code()
 	}
@@ -250,6 +315,31 @@ fn app() -> Command {
 				.long(options::SYMBOLIC_LINK)
 				.action(ArgAction::SetTrue)
 				.help("make symbolic links instead of copying"),
+		)
+		.arg(
+			Arg::new(options::PRESERVE)
+				.long(options::PRESERVE)
+				.value_name("ATTR_LIST")
+				.num_args(0..=1)
+				.require_equals(true)
+				.value_delimiter(',')
+				.default_missing_values(["mode", "ownership", "timestamps"])
+				.action(ArgAction::Append)
+				.value_parser(["mode", "ownership", "timestamps", "links", "context", "xattr", "all"])
+				.help("preserve the specified attributes"),
+		)
+		.arg(
+			Arg::new(options::PRESERVE_DEFAULT)
+				.short('p')
+				.action(ArgAction::SetTrue)
+				.help("same as --preserve=mode,ownership,timestamps"),
+		)
+		.arg(
+			Arg::new(options::PROGRESS)
+				.short('g')
+				.long(options::PROGRESS)
+				.action(ArgAction::SetTrue)
+				.help("show a progress bar on a terminal"),
 		)
 		.arg(backup_control::arguments::backup())
 		.arg(backup_control::arguments::backup_no_args())
@@ -772,29 +862,65 @@ fn copy_file(
 		file_backup::make_backup(host, site, &backup)
 			.map_err(|error| CpFault::Backup { quoted: quoted(entry.dest), source: error })?;
 	}
-	replace(host, site, reader, create_mode, final_mode)
+	if opts.preserve.mode {
+		create_mode &= meta.mode() & 0o777;
+		final_mode = Some(meta.mode() & 0o7777);
+	}
+	let preserve = opts.preserve;
+	let finish = |source: &File, temp: &File| finish_copy(source, temp, meta, preserve, final_mode);
+	replace(host, site, reader, create_mode, finish)
 		.map_err(|error| CpFault::Write { quoted: quoted(entry.dest), source: error })?;
 	Ok(true)
 }
 
+/// Applies what `--preserve` keeps to the written temporary file before it is
+/// renamed into place: the owner (best effort, as GNU does for a user who may
+/// not give files away), extended attributes, the final mode, then the
+/// timestamps.
+fn finish_copy(
+	source: &File,
+	temp: &File,
+	meta: &Metadata,
+	preserve: Preserve,
+	final_mode: Option<u32>,
+) -> io::Result<()> {
+	if preserve.ownership {
+		match std::os::unix::fs::fchown(temp, Some(meta.uid()), Some(meta.gid())) {
+			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {},
+			result => result?,
+		}
+	}
+	if preserve.xattr {
+		xattr::copy_xattrs_fd(source, temp)?;
+	}
+	if let Some(mode) = final_mode {
+		temp.set_permissions(std::fs::Permissions::from_mode(mode))?;
+	}
+	if preserve.timestamps {
+		temp.set_times(
+			fs::FileTimes::new()
+				.set_accessed(meta.accessed()?)
+				.set_modified(meta.modified()?),
+		)?;
+	}
+	Ok(())
+}
+
 /// Writes `reader` into a sibling temporary file created with `create_mode`,
-/// sets `final_mode` once the contents are in, and renames it over the
+/// runs `finish` on the source and the written file, and renames it over the
 /// site's name. Any failure after the temporary file exists removes it.
 fn replace(
 	host: &Host,
 	site: &WriteSite,
 	reader: &mut File,
 	create_mode: u32,
-	final_mode: Option<u32>,
+	finish: impl FnOnce(&File, &File) -> io::Result<()>,
 ) -> io::Result<()> {
 	let dir = site.path.parent().unwrap_or(Path::new("/"));
 	let (temp_name, mut temp) =
 		atomic_write::create_sibling_temp(host, dir, &site.name, "cp", create_mode)?;
 	let result = io::copy(reader, &mut temp)
-		.and_then(|_| match final_mode {
-			Some(mode) => temp.set_permissions(std::fs::Permissions::from_mode(mode)),
-			None => Ok(()),
-		})
+		.and_then(|_| finish(reader, &temp))
 		.and_then(|()| {
 			drop(temp);
 			site.dir.rename_at(&temp_name, &site.name)
@@ -881,6 +1007,12 @@ enum CpFault {
 	/// The contents could not be written or put in place.
 	#[error("error writing {quoted}: {}", strip_errno(.source))]
 	Write { quoted: String, source: io::Error },
+	/// `--preserve=links`, which this `cp` does not keep.
+	#[error("cannot preserve links: not supported by this cp")]
+	PreserveLinks,
+	/// `--preserve=context`, which this `cp` does not keep.
+	#[error("cannot preserve context: not supported by this cp")]
+	PreserveContext,
 	/// The replaced destination could not be backed up (`-b`).
 	#[error("cannot back up {quoted}: {}", strip_errno(.source))]
 	Backup { quoted: String, source: io::Error },

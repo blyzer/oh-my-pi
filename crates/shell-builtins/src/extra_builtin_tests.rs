@@ -1063,3 +1063,89 @@ fn cp_backup_is_admitted_like_the_destination() {
 	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"old", "the destination is unchanged");
 	assert_eq!(temp_names(&allowed), Vec::<String>::new());
 }
+
+/// ADR 0054 slice 4 acceptance: `--preserve=xattr` copies the source's
+/// extended attributes onto the copy; a plain copy does not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn cp_preserve_xattr_copies_extended_attributes() {
+	use crate::support::xattr::{get_xattr_fd, set_xattr_fd};
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"x").expect("src");
+	let name = c"user.omp.test";
+	let src = File::options()
+		.write(true)
+		.open(allowed.join("src"))
+		.expect("open src");
+	if let Err(error) = set_xattr_fd(&src, name, b"value") {
+		// A filesystem without user attributes (tmpfs before Linux 6.6) has
+		// nothing to copy.
+		assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+		return;
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in
+		[&["--preserve=xattr", "allowed/src", "allowed/kept"][..], &["allowed/src", "allowed/plain"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	let read = |file: &str| get_xattr_fd(&File::open(allowed.join(file)).expect("copy"), name);
+	assert_eq!(read("kept").expect("the attribute is copied"), b"value");
+	assert!(read("plain").is_err(), "a plain copy does not copy it");
+}
+
+/// `-p` keeps the source's mode and modification time; `--preserve=links` is
+/// refused rather than silently ignored.
+#[test]
+fn cp_preserve_keeps_mode_and_timestamps() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"x").expect("src");
+	set_mode(&allowed.join("src"), 0o640);
+	let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+	File::options()
+		.write(true)
+		.open(allowed.join("src"))
+		.expect("open src")
+		.set_times(fs::FileTimes::new().set_modified(then))
+		.expect("set times");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["-p", "allowed/src", "allowed/dst"],
+		"",
+		&tree.root,
+		policy.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(mode_of(&allowed.join("dst")), 0o640);
+	let modified = fs::metadata(allowed.join("dst"))
+		.expect("dst")
+		.modified()
+		.expect("mtime");
+	assert_eq!(modified, then);
+	let (code, capture) = run_util_with_policy::<Cp>(
+		&["--preserve=links", "allowed/src", "allowed/other"],
+		"",
+		&tree.root,
+		policy,
+	);
+	assert_eq!(code, 1);
+	assert!(capture.err().contains("cannot preserve links"), "{}", capture.err());
+	assert!(!allowed.join("other").exists());
+}
+
+/// `cp -g` copies as usual; its stderr not being a terminal, it draws no bar.
+#[test]
+fn cp_progress_draws_nothing_off_a_terminal() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"x").expect("src");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-g", "allowed/src", "allowed/dst"], "", &tree.root, policy);
+	assert_eq!((code, capture.out(), capture.err()), (0, String::new(), String::new()));
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"x");
+}
