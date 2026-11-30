@@ -1234,8 +1234,7 @@ fn cp_dereferencing_a_link_cycle_is_refused() {
 /// a 2 MiB stack.
 #[test]
 fn cp_recursive_stops_at_its_depth_bound() {
-	/// `cp::MAX_DEPTH`.
-	const DEPTH: usize = 128;
+	const DEPTH: usize = crate::cp::MAX_DEPTH;
 	let tree = Tree::new();
 	let allowed = tree.root.join("allowed");
 	let mut deepest = allowed.join("src");
@@ -1253,4 +1252,62 @@ fn cp_recursive_stops_at_its_depth_bound() {
 	}
 	assert!(copied.is_dir(), "every level within the bound is copied");
 	assert!(!copied.join("a").exists(), "the level past the bound is not");
+}
+
+/// Review N1 of PR #783: a FIFO (or socket or device) operand is refused with
+/// the typed special-file error before it is opened, so `cp` never blocks on
+/// a FIFO without a writer; `/dev/null` still copies as an empty file.
+#[test]
+fn cp_refuses_a_special_source_without_blocking() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let fifo = std::ffi::CString::new(allowed.join("fifo").as_os_str().as_bytes()).expect("path");
+	// SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	for argv in [&["allowed/fifo", "allowed/a"][..], &["-r", "allowed/fifo", "allowed/b"]] {
+		let (code, err) = run_bounded(&tree.root, WriteScope(allowed.clone()), argv);
+		assert_eq!(code, 1, "{argv:?}: {err}");
+		assert!(err.contains("cannot copy special file 'allowed/fifo'"), "{argv:?}: {err}");
+	}
+	assert!(!allowed.join("a").exists() && !allowed.join("b").exists());
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["/dev/null", "allowed/empty"]);
+	assert_eq!((code, err), (0, String::new()));
+	assert_eq!(fs::read(allowed.join("empty")).expect("empty"), b"");
+}
+
+/// Review N2 of PR #783: `cp file newdir/` with `newdir` absent fails with
+/// "Not a directory", as GNU does, instead of creating a file `newdir`.
+#[test]
+fn cp_refuses_a_trailing_slash_on_a_missing_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("f"), b"f").expect("f");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/f", "allowed/newdir/"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("Not a directory"), "{}", capture.err());
+	assert!(!allowed.join("newdir").exists(), "no file named newdir is made");
+}
+
+/// Review N3 of PR #783: new contents written over an existing set-user-ID or
+/// set-group-ID file do not keep those bits, as GNU's in-place write does not.
+#[test]
+fn cp_clears_setuid_and_setgid_on_a_replaced_destination() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	fs::write(allowed.join("dst"), b"old").expect("dst");
+	set_mode(&allowed.join("dst"), 0o6755);
+	let before = mode_of(&allowed.join("dst"));
+	assert_ne!(before & 0o4000, 0, "the fixture is set-user-ID");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/dst"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"new");
+	assert_eq!(mode_of(&allowed.join("dst")), before & 0o1777);
 }

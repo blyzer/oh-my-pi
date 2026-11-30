@@ -445,6 +445,12 @@ fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Re
 	}
 	let entry = Entry { path: &path, source: shown, dest };
 	let is_dir = fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
+	if !is_dir && ends_in_slash(dest) && !host.resolve(dest).is_dir() {
+		return Err(CpFault::Create {
+			quoted: quoted(dest),
+			source: io::Error::from_raw_os_error(libc::ENOTDIR),
+		});
+	}
 	if opts.make != Make::Copy && !is_dir {
 		let site = host
 			.open_write_site(dest)
@@ -463,6 +469,16 @@ fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Re
 			announce(host, &entry);
 		}
 		return Ok(());
+	}
+	// A FIFO without a writer would block the open, and a device would be
+	// read without end: only regular files are copied (and `/dev/null`, the
+	// empty file).
+	if let Ok(meta) = fs::metadata(&path)
+		&& !meta.is_file()
+		&& !meta.is_dir()
+		&& path != Path::new(DEV_NULL)
+	{
+		return Err(CpFault::Special { quoted: quoted(shown) });
 	}
 	let mut reader = host
 		.open_read(&path)
@@ -484,6 +500,12 @@ fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Re
 		announce(host, &entry);
 	}
 	Ok(())
+}
+
+/// Whether `path` is spelled with a trailing `/`, which names a directory.
+fn ends_in_slash(path: &Path) -> bool {
+	use std::os::unix::ffi::OsStrExt;
+	path.as_os_str().as_bytes().ends_with(b"/")
 }
 
 /// The fault for a source the read policy or the filesystem would not open.
@@ -907,7 +929,8 @@ fn copy_file(
 		match mode & u32::from(libc::S_IFMT) {
 			kind if kind == u32::from(libc::S_IFREG) => {
 				create_mode = mode & 0o777;
-				final_mode = Some(mode & 0o7777);
+				// New contents do not inherit set-user-ID or set-group-ID.
+				final_mode = Some(mode & 0o1777);
 			},
 			kind if kind == u32::from(libc::S_IFLNK) => {},
 			kind if kind == u32::from(libc::S_IFDIR) => {
