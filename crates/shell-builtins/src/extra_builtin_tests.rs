@@ -1455,3 +1455,24 @@ impl PathPolicy for DenyNamed {
 		self.scope.open(path, request)
 	}
 }
+
+/// Review M26 of PR #783: the chain of source directories being copied is
+/// popped as each one is finished, so two `-L` links to one directory are
+/// both copied and neither is taken for a cycle.
+#[test]
+fn cp_dereferences_two_links_to_one_directory() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("src/shared")).expect("shared");
+	fs::write(allowed.join("src/shared/f"), b"f").expect("f");
+	for link in ["l1", "l2"] {
+		std::os::unix::fs::symlink("shared", allowed.join("src").join(link)).expect("link");
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-rL", "allowed/src", "allowed/out"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	for dir in ["shared", "l1", "l2"] {
+		assert_eq!(fs::read(allowed.join("out").join(dir).join("f")).expect(dir), b"f", "{dir}");
+	}
+}
