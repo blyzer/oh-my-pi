@@ -543,8 +543,11 @@ pub(crate) fn invocation_builtins() -> Option<Arc<[Str]>> {
 	INVOCATION_BUILTINS.try_with(Clone::clone).ok().flatten()
 }
 
-/// Returns whether the current task runs inside a native invocation scope
-/// that carries no admitted builtin set (a task spawned without it).
+/// Returns whether the current task has `PTY_DENIED` scoped but no admitted
+/// builtin set. Production scopes both in one task (`server/forward.rs`),
+/// so this only catches a mis-wired or future scope. A task spawned inside a
+/// tool (`tokio::spawn`, `spawn_blocking`) loses both task-locals, so this is
+/// false there and the host's set applies: a known limit (ADR 0054).
 pub(crate) fn invocation_builtins_missing() -> bool {
 	PTY_DENIED.try_with(|_| ()).is_ok() && invocation_builtins().is_none()
 }
