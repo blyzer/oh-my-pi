@@ -114,6 +114,12 @@ lintx-ratchet:
 lintx-ratchet-update:
     cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet-update tools/lintx/baselines/error-formatting.toml crates
 
+# Run on a quiet machine before opening a pull request; a red that passes when rerun alone is load, not a defect.
+# Local replica of the macOS CI gates in this checkout (scripts/local-ci.sh): `cheap`, `objectives`, `tail` or `all`.
+[group('build & check')]
+local-ci mode='all':
+    bash scripts/local-ci.sh {{ mode }}
+
 # lintx's own unit tests (a separate Cargo workspace, so `just test` does not run them).
 [group('test')]
 lintx-test:
