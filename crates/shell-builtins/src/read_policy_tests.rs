@@ -331,6 +331,55 @@ mod read_only_denial {
 		assert!(!dest.join("secret").exists(), "the refused file is not");
 	}
 
+	/// Review gap M3b of PR #783: `cp -l` admits its source for reading as
+	/// well; a hard link to a read-denied file is refused and nothing is made.
+	#[test]
+	fn cp_hard_link_honours_the_read_policy() {
+		let fixture = fixture();
+		let (code, capture) = run_util_with_policy::<Cp>(
+			&["-l", "hidden/secret", "copy"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		assert!(fs::symlink_metadata(fixture.root.join("copy")).is_err(), "no link is made");
+	}
+
+	/// Review gap M10 of PR #783: copying a link as a link (`-P`) reads it
+	/// through the read policy; a link under a read-denied root is refused.
+	#[test]
+	fn cp_copying_a_link_honours_the_read_policy() {
+		let fixture = fixture();
+		std::os::unix::fs::symlink("secret", fixture.root.join("hidden/link")).expect("link");
+		let (code, capture) = run_util_with_policy::<Cp>(
+			&["-P", "hidden/link", "copy"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		assert!(fs::symlink_metadata(fixture.root.join("copy")).is_err(), "no link is made");
+	}
+
+	/// Review gap M13 of PR #783: `cp -r` opens every subdirectory through the
+	/// read policy before it makes or lists it; a read-denied one is refused,
+	/// not created and not listed, and its siblings are copied.
+	#[test]
+	fn cp_recursive_refuses_a_read_denied_subdirectory() {
+		let fixture = fixture();
+		let dest_dir = tempfile::tempdir().expect("dest");
+		let dest = dest_dir.path().join("copy");
+		let dest_arg = dest.to_str().expect("utf-8 temp path");
+		let (code, capture) =
+			run_util_with_policy::<Cp>(&["-r", ".", dest_arg], "", &fixture.root, policy(&fixture));
+		assert_eq!(code, 1, "{}", capture.err());
+		assert!(capture.err().contains("sandbox denied read"), "{}", capture.err());
+		assert!(!capture.out().contains(SECRET) && !capture.err().contains(SECRET));
+		assert!(dest.join("open").is_file(), "an admitted sibling is copied");
+		assert!(!dest.join("hidden").exists(), "the refused directory is not made");
+	}
+
 	#[test]
 	fn chmod_reference_honours_the_read_policy() {
 		let fixture = fixture();
