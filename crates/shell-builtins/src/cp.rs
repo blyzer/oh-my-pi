@@ -453,8 +453,7 @@ fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Re
 		let site = host
 			.open_write_site(dest)
 			.map_err(|error| CpFault::Link { quoted: quoted(dest), source: error })?;
-		copy_link(host, &entry, &site)?;
-		if opts.verbose {
+		if copy_link(host, opts, &entry, &site)? && opts.verbose {
 			announce(host, &entry);
 		}
 		return Ok(());
@@ -624,8 +623,7 @@ fn copy_child(
 	if file_type.is_symlink() {
 		let site = entry_site(host, parent, name)
 			.map_err(|error| CpFault::Link { quoted: quoted(entry.dest), source: error })?;
-		copy_link(host, entry, &site)?;
-		if opts.verbose {
+		if copy_link(host, opts, entry, &site)? && opts.verbose {
 			announce(host, entry);
 		}
 		return Ok(());
@@ -681,22 +679,57 @@ fn admit_read(host: &Host, path: &Path) -> io::Result<()> {
 
 /// Recreates the symbolic link `entry` (GNU `-P`) at `site`: a link with the
 /// same target is made under a temporary name and renamed over the
-/// destination's name in the walked directory.
-fn copy_link(host: &Host, entry: &Entry<'_>, site: &WriteSite) -> Result<(), CpFault> {
+/// destination's name in the walked directory. An existing destination is
+/// left alone under `-n` and backed up under `-b`, as for a file; `false`
+/// when `-n` left it.
+fn copy_link(
+	host: &Host,
+	opts: &Opts,
+	entry: &Entry<'_>,
+	site: &WriteSite,
+) -> Result<bool, CpFault> {
 	admit_read(host, entry.path).map_err(|error| open_fault(entry.source, error))?;
+	let link = fs::symlink_metadata(entry.path)
+		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
 	let target = fs::read_link(entry.path)
 		.map_err(|error| CpFault::ReadLink { quoted: quoted(entry.source), source: error })?;
-	if let Ok(stat) = site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow)
-		&& is_kind(&stat, libc::S_IFDIR)
-	{
-		return Err(CpFault::OverwriteDirectory { quoted: quoted(entry.dest) });
+	let existing = match site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow) {
+		Ok(stat) => Some(stat),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+		Err(error) => return Err(CpFault::Stat { quoted: quoted(entry.dest), source: error }),
+	};
+	if let Some(stat) = existing {
+		if is_kind(&stat, libc::S_IFDIR) {
+			return Err(CpFault::OverwriteDirectory { quoted: quoted(entry.dest) });
+		}
+		if stat.st_dev as u64 == link.dev() && stat.st_ino as u64 == link.ino() {
+			return Err(CpFault::SameFile {
+				source_quoted: quoted(entry.source),
+				dest_quoted:   quoted(entry.dest),
+			});
+		}
+		if opts.no_clobber {
+			return Ok(false);
+		}
+		back_up(host, opts, entry, site)?;
 	}
 	let fault = |error: io::Error| CpFault::Link { quoted: quoted(entry.dest), source: error };
 	let temp = link_at_temp(host, site, &target).map_err(fault)?;
 	site.dir.rename_at(&temp, &site.name).map_err(|error| {
 		let _ = site.dir.unlink_at(&temp, false);
 		fault(error)
-	})
+	})?;
+	Ok(true)
+}
+
+/// `-b`: keeps the existing destination at its backup name before it is
+/// replaced; nothing without `-b`.
+fn back_up(host: &Host, opts: &Opts, entry: &Entry<'_>, site: &WriteSite) -> Result<(), CpFault> {
+	match file_backup::backup_name(&site.dir, &site.name, opts.backup, &opts.suffix) {
+		Some(backup) => file_backup::make_backup(host, site, &backup)
+			.map_err(|error| CpFault::Backup { quoted: quoted(entry.dest), source: error }),
+		None => Ok(()),
+	}
 }
 
 /// Makes a link to `target` under a fresh temporary name beside the site's
@@ -855,12 +888,8 @@ fn copy_file(
 			_ => return Err(CpFault::Device { quoted: quoted(&site.path) }),
 		}
 	}
-	if existing.is_some()
-		&& let Some(backup) =
-			file_backup::backup_name(&site.dir, &site.name, opts.backup, &opts.suffix)
-	{
-		file_backup::make_backup(host, site, &backup)
-			.map_err(|error| CpFault::Backup { quoted: quoted(entry.dest), source: error })?;
+	if existing.is_some() {
+		back_up(host, opts, entry, site)?;
 	}
 	if opts.preserve.mode {
 		create_mode &= meta.mode() & 0o777;

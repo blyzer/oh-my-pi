@@ -1149,3 +1149,44 @@ fn cp_progress_draws_nothing_off_a_terminal() {
 	assert_eq!((code, capture.out(), capture.err()), (0, String::new(), String::new()));
 	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"x");
 }
+
+/// Review B1 of PR #783: `-n` and `-b` hold when a link is copied as a link
+/// (`-P`, and every link in a tree under `-r`): `-n` leaves an existing
+/// destination alone and `-b` backs it up before it is replaced.
+#[test]
+fn cp_no_clobber_and_backup_hold_for_copied_links() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("real"), b"real").expect("real");
+	std::os::unix::fs::symlink("real", allowed.join("lnk")).expect("link operand");
+	fs::create_dir(allowed.join("src")).expect("src");
+	std::os::unix::fs::symlink("../real", allowed.join("src/l")).expect("tree link");
+	for dir in ["ntree", "btree"] {
+		fs::create_dir(allowed.join(dir)).expect("existing tree");
+	}
+	for (name, contents) in [("kept", "P1"), ("backed", "P2"), ("ntree/l", "P3"), ("btree/l", "P4")]
+	{
+		fs::write(allowed.join(name), contents).expect("precious");
+	}
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [
+		["-n", "-P", "allowed/lnk", "allowed/kept"],
+		["-b", "-P", "allowed/lnk", "allowed/backed"],
+		["-rn", "-T", "allowed/src", "allowed/ntree"],
+		["-rb", "-T", "allowed/src", "allowed/btree"],
+	] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	let is_link = |name: &str| {
+		fs::symlink_metadata(allowed.join(name))
+			.expect(name)
+			.file_type()
+			.is_symlink()
+	};
+	let read = |name: &str| fs::read_to_string(allowed.join(name)).expect(name);
+	assert!(!is_link("kept") && read("kept") == "P1", "-n leaves the destination alone");
+	assert!(!is_link("ntree/l") && read("ntree/l") == "P3", "-rn leaves the tree entry alone");
+	assert!(is_link("backed") && read("backed~") == "P2", "-b backs up the replaced file");
+	assert!(is_link("btree/l") && read("btree/l~") == "P4", "-rb backs up the tree entry");
+}
