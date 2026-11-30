@@ -254,6 +254,22 @@ impl DirFd {
 		}
 	}
 
+	/// Creates the child directory `name` with `mode` (before the umask). An
+	/// existing entry of that name, a link included, fails with `EEXIST` and
+	/// is never followed.
+	pub(crate) fn mkdir_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		validate_name(name)?;
+		rustix::fs::mkdirat(&self.fd, name, Mode::from_bits_truncate(mode as _))
+			.map_err(io::Error::from)
+	}
+
+	/// Creates the symbolic link `name` holding `target`. An existing entry of
+	/// that name fails with `EEXIST` and is never followed.
+	pub(crate) fn symlink_at(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+		validate_name(name)?;
+		rustix::fs::symlinkat(target, &self.fd, name).map_err(io::Error::from)
+	}
+
 	/// Renames a child of this directory to another name in it, replacing any
 	/// existing file there.
 	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {

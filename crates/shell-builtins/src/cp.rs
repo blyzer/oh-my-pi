@@ -10,10 +10,17 @@
 //! destination's name inside that directory descriptor; a failed copy removes
 //! it. A destination that is a symbolic link is replaced, never written
 //! through, and no device other than `/dev/null` is written (ADR 0054 D5).
+//!
+//! With `-r` every entry of the tree is admitted on its own and its parent is
+//! walked again from `/` without following links, so a policy that denies
+//! part of the destination tree is honoured and a directory swapped for a
+//! link during the copy fails the walk instead of redirecting it. Symbolic
+//! links in the tree are copied as links (GNU `-P`); other special files are
+//! refused.
 
 use std::{
 	ffi::{OsStr, OsString},
-	fs::{File, Metadata},
+	fs::{self, File, Metadata},
 	io::{self, Write},
 	os::unix::fs::{MetadataExt, PermissionsExt},
 	path::{Path, PathBuf},
@@ -24,7 +31,11 @@ use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 
 use crate::{
 	host::{Host, Utility, WriteSite, format_usage, matches_parser, util},
-	support::{atomic_write, quote::Quotable, safe_traversal::SymlinkBehavior},
+	support::{
+		atomic_write,
+		quote::Quotable,
+		safe_traversal::{DirFd, SymlinkBehavior},
+	},
 };
 
 mod options {
@@ -32,12 +43,16 @@ mod options {
 	pub const NO_CLOBBER: &str = "no-clobber";
 	pub const NO_TARGET_DIRECTORY: &str = "no-target-directory";
 	pub const PATHS: &str = "paths";
+	pub const RECURSIVE: &str = "recursive";
 	pub const TARGET_DIRECTORY: &str = "target-directory";
 	pub const VERBOSE: &str = "verbose";
 }
 
 /// The only device `cp` writes to (ADR 0054 D5).
 const DEV_NULL: &str = "/dev/null";
+
+/// How many temporary names a link copy tries before giving up.
+const TEMP_ATTEMPTS: usize = 16;
 
 /// Parsed `cp` invocation.
 pub(crate) struct Cp {
@@ -49,6 +64,7 @@ matches_parser!(Cp, app);
 /// The options that shape one copy.
 struct Opts {
 	no_clobber: bool,
+	recursive:  bool,
 	verbose:    bool,
 }
 
@@ -58,6 +74,7 @@ impl Utility for Cp {
 	fn run(self, host: &mut Host) -> i32 {
 		let opts = Opts {
 			no_clobber: self.matches.get_flag(options::NO_CLOBBER),
+			recursive:  self.matches.get_flag(options::RECURSIVE),
 			verbose:    self.matches.get_flag(options::VERBOSE),
 		};
 		let paths: Vec<OsString> = self
@@ -129,6 +146,14 @@ fn app() -> Command {
 				.help("do not overwrite an existing file"),
 		)
 		.arg(
+			Arg::new(options::RECURSIVE)
+				.short('r')
+				.short_alias('R')
+				.long(options::RECURSIVE)
+				.action(ArgAction::SetTrue)
+				.help("copy directories recursively"),
+		)
+		.arg(
 			Arg::new(options::VERBOSE)
 				.short('v')
 				.long(options::VERBOSE)
@@ -192,44 +217,279 @@ fn quoted(path: impl AsRef<Path>) -> String {
 	path.as_ref().quote().to_string()
 }
 
+/// One entry of a copy: where it is read from and how both ends are spelled
+/// in messages.
+struct Entry<'a> {
+	/// The source, resolved against the working directory.
+	path:   &'a Path,
+	/// The source as the user spelled it, extended by the entry's relative path.
+	source: &'a Path,
+	/// The destination, spelled likewise.
+	dest:   &'a Path,
+}
+
 /// Copies one source operand to `dest`.
 fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Result<(), CpFault> {
-	let mut reader = host.open_read(source).map_err(|error| {
-		if error.kind() == io::ErrorKind::NotFound {
-			CpFault::Stat { quoted: quoted(source), source: error }
-		} else {
-			CpFault::Open { quoted: quoted(source), source: error }
-		}
-	})?;
+	let shown = Path::new(source);
+	let mut reader = host
+		.open_read(source)
+		.map_err(|error| open_fault(shown, error))?;
 	let meta = reader
 		.metadata()
-		.map_err(|error| CpFault::Stat { quoted: quoted(source), source: error })?;
+		.map_err(|error| CpFault::Stat { quoted: quoted(shown), source: error })?;
+	let path = host.resolve(source);
+	let entry = Entry { path: &path, source: shown, dest };
 	if meta.is_dir() {
-		return Err(CpFault::OmitDirectory { quoted: quoted(source) });
+		if !opts.recursive {
+			return Err(CpFault::OmitDirectory { quoted: quoted(shown) });
+		}
+		drop(reader);
+		return copy_directory_operand(host, opts, &entry, &meta);
 	}
-	if copy_file(host, opts, &mut reader, &meta, source, dest)? && opts.verbose {
-		let _ = writeln!(host.stdout, "{} -> {}", Path::new(source).quote(), dest.quote());
+	let site = host
+		.open_write_site(dest)
+		.map_err(|error| CpFault::Create { quoted: quoted(dest), source: error })?;
+	if copy_file(host, opts, &mut reader, &meta, &entry, &site)? && opts.verbose {
+		announce(host, &entry);
 	}
 	Ok(())
 }
 
-/// Copies the open regular file `reader` (with metadata `meta`) to `dest`;
+/// The fault for a source the read policy or the filesystem would not open.
+fn open_fault(source: &Path, error: io::Error) -> CpFault {
+	if error.kind() == io::ErrorKind::NotFound {
+		CpFault::Stat { quoted: quoted(source), source: error }
+	} else {
+		CpFault::Open { quoted: quoted(source), source: error }
+	}
+}
+
+fn announce(host: &mut Host, entry: &Entry<'_>) {
+	let _ = writeln!(host.stdout, "{} -> {}", entry.source.quote(), entry.dest.quote());
+}
+
+/// `cp -r` of the directory operand `entry`. A destination inside the source
+/// would copy the copy without end, so it is refused before anything is
+/// written, as GNU does.
+fn copy_directory_operand(
+	host: &mut Host,
+	opts: &Opts,
+	entry: &Entry<'_>,
+	meta: &Metadata,
+) -> Result<(), CpFault> {
+	let physical = fs::canonicalize(entry.path)
+		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
+	let site = host
+		.open_write_site(entry.dest)
+		.map_err(|error| CpFault::CreateDir { quoted: quoted(entry.dest), source: error })?;
+	if site.path.starts_with(&physical) {
+		return Err(CpFault::IntoItself {
+			source_quoted: quoted(entry.source),
+			dest_quoted:   quoted(entry.dest),
+		});
+	}
+	copy_dir(host, opts, entry, meta, &site)
+}
+
+/// Copies the directory `entry` to `site`: creates it unless a directory is
+/// already there, then copies each child, reporting a failed child and going
+/// on to the next, as GNU does.
+fn copy_dir(
+	host: &mut Host,
+	opts: &Opts,
+	entry: &Entry<'_>,
+	meta: &Metadata,
+	site: &WriteSite,
+) -> Result<(), CpFault> {
+	let created = match site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow) {
+		Ok(stat) if is_kind(&stat, libc::S_IFDIR) => false,
+		Ok(_) => {
+			return Err(CpFault::OverwriteNonDirectory {
+				dest_quoted:   quoted(entry.dest),
+				source_quoted: quoted(entry.source),
+			});
+		},
+		Err(error) if error.kind() == io::ErrorKind::NotFound => {
+			// No wider than the source's mode for anyone but the owner, who needs to
+			// search and write it until its children are in; see `narrow_owner_bits`.
+			site
+				.dir
+				.mkdir_at(&site.name, (meta.mode() & 0o777) | 0o700)
+				.map_err(|error| CpFault::CreateDir { quoted: quoted(entry.dest), source: error })?;
+			true
+		},
+		Err(error) => return Err(CpFault::Stat { quoted: quoted(entry.dest), source: error }),
+	};
+	if opts.verbose {
+		announce(host, entry);
+	}
+	let names = list_dir(entry.path)
+		.map_err(|error| CpFault::ReadDir { quoted: quoted(entry.source), source: error })?;
+	for name in names {
+		if host.is_cancelled() {
+			break;
+		}
+		let (path, source, dest) =
+			(entry.path.join(&name), entry.source.join(&name), entry.dest.join(&name));
+		let child = Entry { path: &path, source: &source, dest: &dest };
+		if let Err(fault) = copy_child(host, opts, &child, &site.path, &name) {
+			host.error(fault, 1);
+		}
+	}
+	if created {
+		narrow_owner_bits(site, meta.mode())
+			.map_err(|error| CpFault::Attributes { quoted: quoted(entry.dest), source: error })?;
+	}
+	Ok(())
+}
+
+/// The names in the source directory `path`, sorted so the copy and its
+/// messages come in a stable order.
+fn list_dir(path: &Path) -> io::Result<Vec<OsString>> {
+	let mut names = fs::read_dir(path)?
+		.map(|entry| entry.map(|entry| entry.file_name()))
+		.collect::<io::Result<Vec<_>>>()?;
+	names.sort();
+	Ok(names)
+}
+
+/// Gives a directory this copy created the umask-reduced mode of its source:
+/// it had owner bits the source lacks only so its children could be written.
+fn narrow_owner_bits(site: &WriteSite, source_mode: u32) -> io::Result<()> {
+	if source_mode & 0o700 == 0o700 {
+		return Ok(());
+	}
+	let stat = site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow)?;
+	if !is_kind(&stat, libc::S_IFDIR) {
+		return Ok(());
+	}
+	site
+		.dir
+		.chmod_at(&site.name, u32::from(stat.st_mode) & source_mode & 0o777)
+}
+
+/// Copies the child `entry` of a directory being copied to `name` in
+/// `parent`, the physical path of the destination directory.
+fn copy_child(
+	host: &mut Host,
+	opts: &Opts,
+	entry: &Entry<'_>,
+	parent: &Path,
+	name: &OsStr,
+) -> Result<(), CpFault> {
+	let meta = fs::symlink_metadata(entry.path)
+		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
+	let file_type = meta.file_type();
+	if file_type.is_dir() {
+		host
+			.open_read(entry.path)
+			.map_err(|error| open_fault(entry.source, error))?;
+		let site = entry_site(host, parent, name)
+			.map_err(|error| CpFault::CreateDir { quoted: quoted(entry.dest), source: error })?;
+		return copy_dir(host, opts, entry, &meta, &site);
+	}
+	if file_type.is_symlink() {
+		let site = entry_site(host, parent, name)
+			.map_err(|error| CpFault::Link { quoted: quoted(entry.dest), source: error })?;
+		copy_link(host, entry, &site)?;
+		if opts.verbose {
+			announce(host, entry);
+		}
+		return Ok(());
+	}
+	if !file_type.is_file() {
+		return Err(CpFault::Special { quoted: quoted(entry.source) });
+	}
+	let mut reader = host
+		.open_read(entry.path)
+		.map_err(|error| open_fault(entry.source, error))?;
+	let meta = reader
+		.metadata()
+		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
+	let site = entry_site(host, parent, name)
+		.map_err(|error| CpFault::Create { quoted: quoted(entry.dest), source: error })?;
+	if copy_file(host, opts, &mut reader, &meta, entry, &site)? && opts.verbose {
+		announce(host, entry);
+	}
+	Ok(())
+}
+
+/// The write site of `name` in `parent`, the physical path of a destination
+/// directory this copy reached. Every entry is admitted on its own, as a
+/// policy may deny part of a tree, and `parent` is walked again from `/`
+/// without following any link, so a directory swapped for a link during the
+/// copy fails the walk instead of redirecting it.
+fn entry_site(host: &Host, parent: &Path, name: &OsStr) -> io::Result<WriteSite> {
+	let path = parent.join(name);
+	host.admit_write(&path)?;
+	let dir = DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?;
+	Ok(WriteSite { dir, name: name.to_os_string(), path })
+}
+
+/// Admits reading `path`, a source that is not opened (a symbolic link whose
+/// target is read), through the installed policy.
+fn admit_read(host: &Host, path: &Path) -> io::Result<()> {
+	match host.path_policy() {
+		Some(policy) => policy
+			.check_read(path)
+			.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
+		None => Ok(()),
+	}
+}
+
+/// Recreates the symbolic link `entry` (GNU `-P`) at `site`: a link with the
+/// same target is made under a temporary name and renamed over the
+/// destination's name in the walked directory.
+fn copy_link(host: &Host, entry: &Entry<'_>, site: &WriteSite) -> Result<(), CpFault> {
+	admit_read(host, entry.path).map_err(|error| open_fault(entry.source, error))?;
+	let target = fs::read_link(entry.path)
+		.map_err(|error| CpFault::ReadLink { quoted: quoted(entry.source), source: error })?;
+	if let Ok(stat) = site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow)
+		&& is_kind(&stat, libc::S_IFDIR)
+	{
+		return Err(CpFault::OverwriteDirectory { quoted: quoted(entry.dest) });
+	}
+	let fault = |error: io::Error| CpFault::Link { quoted: quoted(entry.dest), source: error };
+	let temp = link_at_temp(host, site, &target).map_err(fault)?;
+	site.dir.rename_at(&temp, &site.name).map_err(|error| {
+		let _ = site.dir.unlink_at(&temp, false);
+		fault(error)
+	})
+}
+
+/// Makes a link to `target` under a fresh temporary name beside the site's
+/// entry, admitted like the entry itself.
+fn link_at_temp(host: &Host, site: &WriteSite, target: &Path) -> io::Result<OsString> {
+	for _ in 0..TEMP_ATTEMPTS {
+		let temp = atomic_write::temp_name(&site.name, "cp");
+		host.admit_write(&site.path.with_file_name(&temp))?;
+		match site.dir.symlink_at(target, &temp) {
+			Ok(()) => return Ok(temp),
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+			Err(error) => return Err(error),
+		}
+	}
+	Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+fn is_kind(stat: &libc::stat, kind: libc::mode_t) -> bool {
+	u32::from(stat.st_mode) & u32::from(libc::S_IFMT) == u32::from(kind)
+}
+
+/// Copies the open regular file `reader` (with metadata `meta`) to `site`;
 /// `false` when `-n` left an existing destination alone.
 fn copy_file(
 	host: &Host,
 	opts: &Opts,
 	reader: &mut File,
 	meta: &Metadata,
-	source: &OsStr,
-	dest: &Path,
+	entry: &Entry<'_>,
+	site: &WriteSite,
 ) -> Result<bool, CpFault> {
-	let site = host
-		.open_write_site(dest)
-		.map_err(|error| CpFault::Create { quoted: quoted(dest), source: error })?;
 	let existing = match site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow) {
 		Ok(stat) => Some(stat),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-		Err(error) => return Err(CpFault::Stat { quoted: quoted(dest), source: error }),
+		Err(error) => return Err(CpFault::Stat { quoted: quoted(entry.dest), source: error }),
 	};
 	// A new file gets the source's permission bits less the umask, the mode it
 	// is created with. An existing regular file keeps its own mode: the
@@ -239,8 +499,8 @@ fn copy_file(
 	if let Some(stat) = existing {
 		if stat.st_dev as u64 == meta.dev() && stat.st_ino as u64 == meta.ino() {
 			return Err(CpFault::SameFile {
-				source_quoted: quoted(source),
-				dest_quoted:   quoted(dest),
+				source_quoted: quoted(entry.source),
+				dest_quoted:   quoted(entry.dest),
 			});
 		}
 		if opts.no_clobber {
@@ -254,17 +514,17 @@ fn copy_file(
 			},
 			kind if kind == u32::from(libc::S_IFLNK) => {},
 			kind if kind == u32::from(libc::S_IFDIR) => {
-				return Err(CpFault::OverwriteDirectory { quoted: quoted(dest) });
+				return Err(CpFault::OverwriteDirectory { quoted: quoted(entry.dest) });
 			},
 			_ if site.path == Path::new(DEV_NULL) => {
-				write_dev_null(host, reader, dest)?;
+				write_dev_null(host, reader, entry.dest)?;
 				return Ok(true);
 			},
 			_ => return Err(CpFault::Device { quoted: quoted(&site.path) }),
 		}
 	}
-	replace(host, &site, reader, create_mode, final_mode)
-		.map_err(|error| CpFault::Write { quoted: quoted(dest), source: error })?;
+	replace(host, site, reader, create_mode, final_mode)
+		.map_err(|error| CpFault::Write { quoted: quoted(entry.dest), source: error })?;
 	Ok(true)
 }
 
@@ -327,21 +587,45 @@ enum CpFault {
 	/// A source could not be opened for reading.
 	#[error("cannot open {quoted} for reading: {}", strip_errno(.source))]
 	Open { quoted: String, source: io::Error },
+	/// A source directory could not be listed.
+	#[error("cannot access {quoted}: {}", strip_errno(.source))]
+	ReadDir { quoted: String, source: io::Error },
+	/// A source link could not be read.
+	#[error("cannot read symbolic link {quoted}: {}", strip_errno(.source))]
+	ReadLink { quoted: String, source: io::Error },
 	/// A directory source without `-r`.
 	#[error("-r not specified; omitting directory {quoted}")]
 	OmitDirectory { quoted: String },
+	/// A directory copied into itself or its own subtree.
+	#[error("cannot copy a directory, {source_quoted}, into itself, {dest_quoted}")]
+	IntoItself { source_quoted: String, dest_quoted: String },
 	/// The source and destination are one file.
 	#[error("{source_quoted} and {dest_quoted} are the same file")]
 	SameFile { source_quoted: String, dest_quoted: String },
 	/// A file source onto an existing directory.
 	#[error("cannot overwrite directory {quoted} with non-directory")]
 	OverwriteDirectory { quoted: String },
+	/// A directory source onto an existing non-directory.
+	#[error("cannot overwrite non-directory {dest_quoted} with directory {source_quoted}")]
+	OverwriteNonDirectory { dest_quoted: String, source_quoted: String },
+	/// A FIFO, socket or device in a copied tree; `cp` copies none.
+	#[error("cannot copy special file {quoted}")]
+	Special { quoted: String },
 	/// A destination that is a device other than `/dev/null` (ADR 0054 D5).
 	#[error("refusing to write to device {quoted}")]
 	Device { quoted: String },
 	/// The destination could not be reached or created.
 	#[error("cannot create regular file {quoted}: {}", strip_errno(.source))]
 	Create { quoted: String, source: io::Error },
+	/// A destination directory could not be reached or created.
+	#[error("cannot create directory {quoted}: {}", strip_errno(.source))]
+	CreateDir { quoted: String, source: io::Error },
+	/// A destination link could not be reached or created.
+	#[error("cannot create symbolic link {quoted}: {}", strip_errno(.source))]
+	Link { quoted: String, source: io::Error },
+	/// A created directory's mode could not be set.
+	#[error("preserving permissions for {quoted}: {}", strip_errno(.source))]
+	Attributes { quoted: String, source: io::Error },
 	/// The contents could not be written or put in place.
 	#[error("error writing {quoted}: {}", strip_errno(.source))]
 	Write { quoted: String, source: io::Error },

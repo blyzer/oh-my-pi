@@ -127,13 +127,8 @@ pub(crate) fn create_sibling_temp(
 	tag: &str,
 	create_mode: u32,
 ) -> io::Result<(OsString, File)> {
-	let base = base
-		.to_string_lossy()
-		.chars()
-		.take(BASE_CHARS)
-		.collect::<String>();
 	for _ in 0..TEMP_ATTEMPTS {
-		let name = OsString::from(format!(".{base}.{tag}.{}", unique_suffix()));
+		let name = temp_name(base, tag);
 		match host.open_write_with_mode(dir.join(&name), PathAccess::CreateNew, create_mode) {
 			Ok(file) => return Ok((name, file)),
 			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
@@ -144,6 +139,16 @@ pub(crate) fn create_sibling_temp(
 }
 
 /// A suffix distinct per process, instant, and call.
+/// A fresh `.<base>.<tag>.<unique>` name for a temporary sibling of `base`.
+pub(crate) fn temp_name(base: &OsStr, tag: &str) -> OsString {
+	let base = base
+		.to_string_lossy()
+		.chars()
+		.take(BASE_CHARS)
+		.collect::<String>();
+	OsString::from(format!(".{base}.{tag}.{}", unique_suffix()))
+}
+
 fn unique_suffix() -> String {
 	static COUNTER: AtomicU64 = AtomicU64::new(0);
 	let nanos = SystemTime::now()

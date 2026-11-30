@@ -297,7 +297,9 @@ mod read_only_denial {
 	#[test]
 	fn cp_honours_the_read_policy() {
 		let fixture = fixture();
-		for argv in [["hidden/secret", "copy"], ["hidden/secret", "mirror"]] {
+		for argv in
+			[&["hidden/secret", "copy"][..], &["hidden/secret", "mirror"], &["-r", "hidden", "copy"]]
+		{
 			let (code, capture) =
 				run_util_with_policy::<Cp>(&argv, "", &fixture.root, policy(&fixture));
 			assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
@@ -308,6 +310,25 @@ mod read_only_denial {
 			format!("{SECRET}\n"),
 			"an existing destination is unchanged"
 		);
+	}
+
+	/// Defect (d) of slice 3: `cp -r` reads every file of a tree through the
+	/// read policy: a refused file is reported and not copied.
+	#[test]
+	fn cp_recursive_honours_the_read_policy_per_file() {
+		let fixture = fixture();
+		let dest_dir = tempfile::tempdir().expect("dest");
+		let dest = dest_dir.path().join("copy");
+		let dest_arg = dest.to_str().expect("utf-8 temp path");
+		let policy = Arc::new(ReadDeny(fixture.root.join("mirror/secret")));
+		let (code, capture) =
+			run_util_with_policy::<Cp>(&["-r", "mirror", dest_arg], "", &fixture.root, policy);
+		assert_eq!(code, 1, "{}", capture.err());
+		assert_eq!(capture.out(), "");
+		assert!(capture.err().contains("sandbox denied read"), "{}", capture.err());
+		assert!(!capture.err().contains(SECRET));
+		assert!(dest.is_dir(), "the admitted directory is copied");
+		assert!(!dest.join("secret").exists(), "the refused file is not");
 	}
 
 	#[test]

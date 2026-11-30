@@ -730,3 +730,160 @@ impl PathPolicy for BlockAfterTemp {
 		Ok(file)
 	}
 }
+
+/// ADR 0054 slice 4: `cp -r` copies a tree, creating DEST or copying into an
+/// existing directory, and copies its links as links; without `-r` a
+/// directory is refused.
+#[test]
+fn cp_recursive_copies_a_tree() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("src/sub/deeper")).expect("tree");
+	fs::write(allowed.join("src/a"), b"a").expect("a");
+	fs::write(allowed.join("src/sub/deeper/b"), b"b").expect("b");
+	std::os::unix::fs::symlink("a", allowed.join("src/link")).expect("link");
+	set_mode(&allowed.join("src/sub"), 0o750);
+	fs::create_dir(allowed.join("into")).expect("into");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/plain"], "", &tree.root, policy.clone());
+	assert_eq!(code, 1);
+	assert!(
+		capture
+			.err()
+			.contains("-r not specified; omitting directory"),
+		"{}",
+		capture.err()
+	);
+	assert!(!allowed.join("plain").exists());
+	for argv in [["-r", "allowed/src", "allowed/copy"], ["-R", "allowed/src", "allowed/into"]] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!((code, capture.err()), (0, String::new()), "{argv:?}");
+	}
+	for copy in [allowed.join("copy"), allowed.join("into/src")] {
+		assert_eq!(fs::read(copy.join("a")).expect("a"), b"a");
+		assert_eq!(fs::read(copy.join("sub/deeper/b")).expect("b"), b"b");
+		assert_eq!(fs::read_link(copy.join("link")).expect("link"), Path::new("a"));
+		assert_eq!(mode_of(&copy.join("sub")) & !0o750, 0, "no wider than its source");
+	}
+}
+
+/// Defect (b) of slice 3: `cp -r` admits every entry it writes, not only its
+/// operand. Under a policy that admits `tree` but denies `tree/secret`, the
+/// copy into `tree` refuses `secret`, leaves it untouched, and still copies
+/// the admitted sibling.
+#[test]
+fn cp_recursive_admits_every_descendant() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let (src, top) = (allowed.join("src"), allowed.join("tree"));
+	fs::create_dir_all(src.join("secret/newdir")).expect("src");
+	fs::write(src.join("open"), b"new").expect("open");
+	fs::write(src.join("secret/f"), b"new").expect("secret f");
+	fs::write(src.join("secret/g"), b"new").expect("secret g");
+	fs::create_dir_all(top.join("secret")).expect("dest");
+	fs::write(top.join("open"), b"old").expect("old open");
+	fs::write(top.join("secret/f"), b"old").expect("old secret");
+	let policy = Arc::new(DenyBeneath::new(&allowed, top.join("secret")));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-rT", "allowed/src", "allowed/tree"], "", &tree.root, policy);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied write"), "{}", capture.err());
+	assert_eq!(fs::read(top.join("open")).expect("open"), b"new", "the admitted sibling is copied");
+	assert_eq!(fs::read(top.join("secret/f")).expect("f"), b"old", "the denied file is unchanged");
+	assert!(!top.join("secret/g").exists(), "no file is created in the denied directory");
+	assert!(!top.join("secret/newdir").exists(), "nor a directory");
+	assert_eq!(temp_names(&top.join("secret")), Vec::<String>::new());
+}
+
+/// ADR 0054 slice 4 acceptance: a destination directory swapped for a link
+/// while `cp -r` runs does not redirect the copy out of the root; the entries
+/// below it fail instead.
+#[test]
+fn cp_recursive_stays_inside_the_root_through_a_swapped_link() {
+	let tree = Tree::new();
+	let outside_dir = tempfile::tempdir().expect("outside");
+	let outside = outside_dir
+		.path()
+		.canonicalize()
+		.expect("canonical outside");
+	fs::create_dir_all(outside.join("real")).expect("outside dir");
+	fs::write(outside.join("real/inner"), b"inner").expect("outside file");
+	fs::create_dir_all(tree.root.join("tree/sub/deeper")).expect("tree");
+	fs::write(tree.root.join("tree/sub/file"), b"x").expect("file");
+	fs::write(tree.root.join("tree/sub/deeper/leaf"), b"y").expect("leaf");
+
+	let policy = SwapPolicy::new(
+		&tree.root,
+		Trigger::Check(tree.root.join("copy/sub/deeper")),
+		tree.root.join("copy/sub"),
+		outside.join("real"),
+	);
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["-r", "tree", "copy"], "", &tree.root, Arc::new(policy));
+	assert_eq!(code, 1, "descending into the swapped link must fail: {}", capture.err());
+	assert!(capture.err().contains("copy/sub/deeper"), "{}", capture.err());
+	assert!(tree.root.join("copy/sub.moved").is_dir(), "the copy did its work before the swap");
+	let outside_names: Vec<String> = fs::read_dir(outside.join("real"))
+		.expect("outside")
+		.map(|entry| {
+			entry
+				.expect("entry")
+				.file_name()
+				.to_string_lossy()
+				.into_owned()
+		})
+		.collect();
+	assert_eq!(outside_names, ["inner"], "nothing is written beneath the link target");
+	assert_eq!(fs::read(outside.join("real/inner")).expect("inner"), b"inner");
+}
+
+/// Defect (g) of slice 3: `cp -r` of a directory into its own subtree, or onto
+/// itself, is refused before anything is written.
+#[test]
+fn cp_recursive_into_its_own_subtree_is_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir_all(allowed.join("tree/sub")).expect("tree");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [["-r", "allowed/tree", "allowed/tree/sub"], ["-r", "allowed/tree", "allowed/tree"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}");
+		assert!(capture.err().contains("into itself"), "{argv:?}: {}", capture.err());
+	}
+	assert!(!allowed.join("tree/sub/tree").exists());
+	assert!(!allowed.join("tree/tree").exists());
+}
+
+/// A [`WriteScope`] that also denies writes beneath one directory inside it.
+struct DenyBeneath {
+	scope: WriteScope,
+	deny:  PathBuf,
+}
+
+impl DenyBeneath {
+	fn new(root: &Path, deny: PathBuf) -> Self {
+		Self { scope: WriteScope(root.to_path_buf()), deny }
+	}
+}
+
+impl PathPolicy for DenyBeneath {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		if path.starts_with(&self.deny) {
+			return Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write });
+		}
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		self.scope.open(path, request)
+	}
+}
