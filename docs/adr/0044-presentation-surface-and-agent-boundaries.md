@@ -15,7 +15,7 @@ OMP² already has a journal-first session model, typed DOM and cards, a retained
 3. Preserve `omp-tui` as the terminal owner and final ANSI materializer. TSP remains a presentation adapter with cell fallback, not a journal, tool-authority, or inter-agent transport.
 4. Treat `IrcTraffic` as an internal typed message/event envelope. Do not claim RFC IRC compatibility or redesign its transport without a concrete process/machine boundary.
 5. If a future boundary requires IPC or remote delivery, define one versioned semantic message contract and add narrow transport adapters. Preserve authentication, journal-before-ack, ordering, cancellation, backpressure, replay, and worker-result provenance.
-6. Defer a new Surface IR, WebGPU backend, adaptive transport router, generic card schema, and ABI redesign until reproducible measurements or a concrete deployment requirement justify them.
+6. Defer a new Surface IR, WebGPU backend, adaptive transport router, generic card schema, and a native-extension ABI redesign (no stable ABI is exported from Rust today) until reproducible measurements or a concrete deployment requirement justify them.
 
 ## Alternatives considered
 
