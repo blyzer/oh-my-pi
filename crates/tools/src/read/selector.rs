@@ -80,26 +80,57 @@ impl ParsedSelector {
 }
 
 /// A selector syntax or bounds error suitable for a model-facing tool fault.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("{0}")]
-pub struct SelectorError(Str);
-
-impl SelectorError {
-	/// Constructs a selector error with model-facing text.
-	pub fn from_message(message: impl IntoStr) -> Self {
-		Self(message.into_str())
-	}
-
-	/// Constructs a JSON path array error, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn json_path_array(cause: impl std::fmt::Display) -> Self {
-		Self(sf!("Invalid JSON path array: {cause}"))
-	}
-
-	/// Model-facing error text.
-	pub fn message(&self) -> &str {
-		self.0.as_ref()
-	}
+#[derive(Debug, thiserror::Error)]
+pub enum SelectorError {
+	/// A line selector of zero.
+	#[error("Line selector 0 is invalid; lines are 1-indexed. Use :1.")]
+	ZeroLine,
+	/// A ':N+0' range.
+	#[error("Invalid range {start}+0: count must be >= 1.")]
+	ZeroCount { start: u64 },
+	/// A ':N+K' range whose end overflows.
+	#[error("Invalid range {start}+{count}: count is too large.")]
+	CountTooLarge { start: u64, count: u64 },
+	/// A ':N-M' range with M < N.
+	#[error("Invalid range {start}-{end}: end must be >= start.")]
+	EndBeforeStart { start: u64, end: u64 },
+	/// A line number that does not fit in u64.
+	#[error("Line selector '{input}' is too large.")]
+	LineTooLarge { input: Str },
+	/// An unrecognised selector.
+	#[error(
+		"Invalid selector ':{input}'. Use :N, :N-M, :N+K, :N- (open-ended), a comma-separated list \
+		 of ranges, :@Type.method (one declaration), :raw, :img for SVG rendering, or a range or \
+		 :@symbol combined with raw (e.g. :raw:50-100)."
+	)]
+	InvalidSelector { input: Str },
+	/// A JSON path array that does not parse.
+	#[error("Invalid JSON path array: {source}")]
+	JsonPathArray {
+		#[source]
+		source: serde_json::Error,
+	},
+	/// An empty JSON path array.
+	#[error("JSON path array must not be empty.")]
+	EmptyJsonPathArray,
+	/// A JSON path array containing an empty path.
+	#[error("JSON path arrays must not contain empty paths.")]
+	EmptyJsonPath,
+	/// A malformed URL.
+	#[error(
+		"Invalid URL '{input}': path and query must contain no whitespace or fragment; an empty \
+		 resource is allowed only for a built-in internal scheme root."
+	)]
+	InvalidUrl { input: Str },
+	/// ':img' on a non-SVG source.
+	#[error("The ':img' selector only supports local .svg and .svgz files.")]
+	ImageUnsupported,
+	/// ':@symbol' on a non-local source.
+	#[error("The ':@symbol' selector only supports local source files.")]
+	SymbolUnsupported,
+	/// A line beyond the end of the resource.
+	#[error("Line {line} is out of bounds; resource has {total_lines} lines.")]
+	LineOutOfBounds { line: u64, total_lines: usize },
 }
 
 /// Parse one `N`, `N-M`, `N-`, `N+K`, `N..M`, or `N..` range chunk.
@@ -114,9 +145,7 @@ pub fn parse_line_range_chunk(input: &str) -> Result<Option<LineRange>, Selector
 	}
 	let start = parse_u64(&input[..digit_end])?;
 	if start == 0 {
-		return Err(SelectorError::from_message(
-			"Line selector 0 is invalid; lines are 1-indexed. Use :1.",
-		));
+		return Err(SelectorError::ZeroLine);
 	}
 	let rest = &input[digit_end..];
 	if rest.is_empty() {
@@ -147,19 +176,15 @@ pub fn parse_line_range_chunk(input: &str) -> Result<Option<LineRange>, Selector
 	let value = parse_u64(rhs)?;
 	if separator == '+' {
 		if value == 0 {
-			return Err(SelectorError::from_message(format!(
-				"Invalid range {start}+0: count must be >= 1."
-			)));
+			return Err(SelectorError::ZeroCount { start });
 		}
-		let end = start.checked_add(value - 1).ok_or_else(|| {
-			SelectorError::from_message(format!("Invalid range {start}+{value}: count is too large."))
-		})?;
+		let end = start
+			.checked_add(value - 1)
+			.ok_or_else(|| SelectorError::CountTooLarge { start, count: value })?;
 		return Ok(Some(LineRange { start_line: start, end_line: Some(end) }));
 	}
 	if value < start {
-		return Err(SelectorError::from_message(format!(
-			"Invalid range {start}-{value}: end must be >= start."
-		)));
+		return Err(SelectorError::EndBeforeStart { start, end: value });
 	}
 	Ok(Some(LineRange { start_line: start, end_line: Some(value) }))
 }
@@ -167,7 +192,7 @@ pub fn parse_line_range_chunk(input: &str) -> Result<Option<LineRange>, Selector
 fn parse_u64(input: &str) -> Result<u64, SelectorError> {
 	input
 		.parse()
-		.map_err(|_| SelectorError::from_message(format!("Line selector '{input}' is too large.")))
+		.map_err(|_| SelectorError::LineTooLarge { input: input.into_str() })
 }
 
 /// Parse, sort, and merge a comma-separated list of line ranges.
@@ -321,11 +346,7 @@ fn selector_chunk_looks_read_like(input: &str) -> Result<bool, SelectorError> {
 }
 
 fn invalid_selector(input: &str) -> SelectorError {
-	SelectorError::from_message(format!(
-		"Invalid selector ':{input}'. Use :N, :N-M, :N+K, :N- (open-ended), a comma-separated list \
-		 of ranges, :@Type.method (one declaration), :raw, :img for SVG rendering, or a range or \
-		 :@symbol combined with raw (e.g. :raw:50-100)."
-	))
+	SelectorError::InvalidSelector { input: input.into_str() }
 }
 
 /// Borrowed result of separating a path from a recognized trailing selector.
@@ -524,16 +545,17 @@ pub fn parse_json_path_array(input: &str) -> Result<Option<Vec<Str>>, SelectorEr
 	if !input.starts_with('[') {
 		return Ok(None);
 	}
-	let paths: Vec<String> = serde_json::from_str(input).map_err(SelectorError::json_path_array)?;
+	let paths: Vec<String> =
+		serde_json::from_str(input).map_err(|source| SelectorError::JsonPathArray { source })?;
 	if paths.is_empty() {
-		return Err(SelectorError::from_message("JSON path array must not be empty."));
+		return Err(SelectorError::EmptyJsonPathArray);
 	}
 	let paths = paths
 		.into_iter()
 		.map(|path| Str::new(normalize_path_input(&path)))
 		.collect::<Vec<_>>();
 	if paths.iter().any(|path| path.is_empty()) {
-		return Err(SelectorError::from_message("JSON path arrays must not contain empty paths."));
+		return Err(SelectorError::EmptyJsonPath);
 	}
 	Ok(Some(paths))
 }
@@ -636,10 +658,7 @@ pub fn parse_uri(input: &str) -> Result<Option<ParsedUri<'_>>, SelectorError> {
 				.bytes()
 				.any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control() || byte == b'#')
 		}) {
-		return Err(SelectorError::from_message(format!(
-			"Invalid URL '{input}': path and query must contain no whitespace or fragment; an empty \
-			 resource is allowed only for a built-in internal scheme root."
-		)));
+		return Err(SelectorError::InvalidUrl { input: input.into_str() });
 	}
 	let (authority, path) = resource
 		.split_once('/')
@@ -791,6 +810,45 @@ impl SuffixMatchCache {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn selector_error_display_text_is_pinned() {
+		let text =
+			|r: Result<Option<super::LineRange>, super::SelectorError>| r.unwrap_err().to_string();
+		assert_eq!(
+			text(super::parse_line_range_chunk("0")),
+			"Line selector 0 is invalid; lines are 1-indexed. Use :1."
+		);
+		assert_eq!(
+			text(super::parse_line_range_chunk("5+0")),
+			"Invalid range 5+0: count must be >= 1."
+		);
+		assert_eq!(
+			text(super::parse_line_range_chunk("18446744073709551615+2")),
+			"Invalid range 18446744073709551615+2: count is too large."
+		);
+		assert_eq!(
+			text(super::parse_line_range_chunk("5-3")),
+			"Invalid range 5-3: end must be >= start."
+		);
+		assert_eq!(
+			text(super::parse_line_range_chunk("99999999999999999999")),
+			"Line selector '99999999999999999999' is too large."
+		);
+		assert!(
+			super::invalid_selector("zz")
+				.to_string()
+				.starts_with("Invalid selector ':zz'. Use :N, :N-M,")
+		);
+		let json = |s: &str| super::parse_json_path_array(s).unwrap_err().to_string();
+		assert_eq!(json("[]"), "JSON path array must not be empty.");
+		assert_eq!(json("[\"\"]"), "JSON path arrays must not contain empty paths.");
+		assert_eq!(json("[x"), "Invalid JSON path array: expected value at line 1 column 2");
+		assert_eq!(
+			super::parse_uri("https://a/b c").unwrap_err().to_string(),
+			"Invalid URL 'https://a/b c': path and query must contain no whitespace or fragment; an \
+			 empty resource is allowed only for a built-in internal scheme root."
+		);
+	}
 	use omp_core::sf;
 
 	use super::*;
