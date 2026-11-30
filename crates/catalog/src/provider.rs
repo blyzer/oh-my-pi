@@ -339,6 +339,8 @@ pub enum OAuthExchangeKind {
 	OpenRouterApiKey,
 	/// Exchanges a Devin CLI authorization result for a token.
 	DevinCliToken,
+	/// Completes Mistral Vibe's browser sign-in poll and mints a plain API key.
+	MistralVibeApiKey,
 	/// Completes Perplexity's email one-time-password flow.
 	PerplexityEmailOtp,
 	/// Collects an API key through an interactive paste flow.

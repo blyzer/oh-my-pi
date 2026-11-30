@@ -168,7 +168,7 @@ fn authorization_url(
 	Ok(url)
 }
 
-fn generate_pkce(entropy: &dyn OAuthEntropy) -> Result<(SecretString, Str), OAuthError> {
+pub(super) fn generate_pkce(entropy: &dyn OAuthEntropy) -> Result<(SecretString, Str), OAuthError> {
 	let mut bytes = Zeroizing::new([0_u8; PKCE_VERIFIER_BYTES]);
 	entropy.fill(&mut bytes[..])?;
 	let verifier = SecretString::from(base64_url::encode_raw(&bytes[..]).into_string());
@@ -211,13 +211,13 @@ fn required_parameter<'a>(spec: &'a OAuthCustomSpec, name: &str) -> Result<&'a s
 		.ok_or(OAuthError::MalformedResponse)
 }
 
-fn secret_json(value: &impl Serialize) -> Result<SecretString, OAuthError> {
+pub(super) fn secret_json(value: &impl Serialize) -> Result<SecretString, OAuthError> {
 	let encoded = serde_json::to_string(value).map_err(|_| OAuthError::MalformedResponse)?;
 	let mut encoded = Zeroizing::new(encoded);
 	Ok(SecretString::from(mem::take(&mut *encoded)))
 }
 
-fn token_set(access_token: SecretString) -> OAuthTokenSet {
+pub(super) fn token_set(access_token: SecretString) -> OAuthTokenSet {
 	OAuthTokenSet {
 		access_token,
 		refresh_token: None,

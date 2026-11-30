@@ -154,6 +154,17 @@ exchange = "open-router-api-key"
 principal_resolution = { kind = "static-label", label = "openrouter" }
 
 [[provider]]
+provider = "mistral"
+credential_provider = "mistral"
+kind = "custom-exchange"
+client_id = ""
+authorize_url = "https://console.mistral.ai/codestral/cli/authenticate"
+token_url = "https://console.mistral.ai/api/vibe/sign-in"
+scopes = []
+exchange = "mistral-vibe-api-key"
+principal_resolution = { kind = "static-label", label = "mistral" }
+
+[[provider]]
 provider = "zai"
 credential_provider = "zai"
 kind = "custom-exchange"
