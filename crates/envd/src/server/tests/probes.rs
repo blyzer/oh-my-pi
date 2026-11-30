@@ -285,6 +285,20 @@ async fn invoke_to_verdict(
 	name: &str,
 	args: serde_json::Value,
 ) -> pb::Verdict {
+	invoke_to_verdict_after(client, server, invocation_id, name, args, || {}).await
+}
+
+/// Invokes `name`, runs `accepted` once dispatch has accepted the call
+/// (and built its gates), then commits `args` and returns the terminal
+/// verdict.
+async fn invoke_to_verdict_after(
+	client: &EnvClient,
+	server: &EnvServer,
+	invocation_id: &str,
+	name: &str,
+	args: serde_json::Value,
+	accepted: impl FnOnce(),
+) -> pb::Verdict {
 	let rev = server
 		.registry()
 		.live_identity(name)
@@ -303,6 +317,7 @@ async fn invoke_to_verdict(
 		invocation.next_event().await.expect("accepted"),
 		Some(omp_env::InvocationEvent::Accepted(_))
 	));
+	accepted();
 	invocation
 		.commit_args(
 			Bytes::from(serde_json::to_vec(&args).expect("arguments")),
@@ -380,6 +395,35 @@ async fn unconfined_tools() -> (EnvClient, Arc<EnvServer>, tempfile::TempDir, te
 		.await
 		.expect("hello");
 	(client, server, root, state)
+}
+
+/// ADR 0054 3a: a bash call runs under the builtin set dispatch snapshotted
+/// for it. The host's set changes to `{chmod}` after dispatch accepted the
+/// call under `{}` and before its arguments commit, so the bash session
+/// opens under `{chmod}`; the call is refused instead of running a command
+/// admission analysed under `{}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bash_runs_under_the_builtin_set_dispatch_snapshotted() {
+	let (client, server, _root, _state) = unconfined_tools().await;
+	assert!(server.exec.extra_builtins().is_empty());
+	let verdict = invoke_to_verdict_after(
+		&client,
+		&server,
+		"bash-admitted-builtins",
+		"bash",
+		serde_json::json!({"command": "printf admitted-builtins-ran"}),
+		|| {
+			server.exec.configure_shell(&ShellSettings {
+				builtins_extra: vec![sf!("chmod")],
+				..ShellSettings::default()
+			});
+		},
+	)
+	.await;
+	let text = verdict_text(&verdict);
+	assert!(verdict.is_error, "a call admitted under {{}} ran in a {{chmod}} shell: {text:?}");
+	assert!(!text.contains("admitted-builtins-ran"), "the command ran: {text:?}");
+	assert!(text.contains("reopen the session"), "not the stale-set refusal: {text:?}");
 }
 
 /// A native tool's verdict carries the model-facing parts its own
