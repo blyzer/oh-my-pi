@@ -1190,3 +1190,67 @@ fn cp_no_clobber_and_backup_hold_for_copied_links() {
 	assert!(is_link("backed") && read("backed~") == "P2", "-b backs up the replaced file");
 	assert!(is_link("btree/l") && read("btree/l~") == "P4", "-rb backs up the tree entry");
 }
+
+/// Runs `cp` with `argv` under `policy` on a thread with a 2 MiB stack, as a
+/// test thread has, and fails if it does not finish within 60 s: a stack
+/// overflow aborts the process and a hang times out, so neither passes.
+fn run_bounded(root: &Path, policy: WriteScope, argv: &[&str]) -> (i32, String) {
+	let root = root.to_path_buf();
+	let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::Builder::new()
+		.stack_size(2 << 20)
+		.spawn(move || {
+			let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+			let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &root, Arc::new(policy));
+			let _ = sender.send((code, capture.err()));
+		})
+		.expect("spawn");
+	receiver
+		.recv_timeout(std::time::Duration::from_secs(60))
+		.expect("cp finished within 60 s")
+}
+
+/// Review B2 of PR #783: `cp -rL` through a link cycle (`loop -> .`) is
+/// refused with a typed error instead of recursing until the stack overflows,
+/// and nothing is created for the cycle.
+#[test]
+fn cp_dereferencing_a_link_cycle_is_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::create_dir(allowed.join("d")).expect("d");
+	fs::write(allowed.join("d/f"), b"f").expect("f");
+	std::os::unix::fs::symlink(".", allowed.join("d/loop")).expect("loop");
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["-rL", "allowed/d", "allowed/out"]);
+	assert_eq!(code, 1, "{err}");
+	assert!(err.contains("cannot copy cyclic symbolic link 'allowed/d/loop'"), "{err}");
+	assert_eq!(fs::read(allowed.join("out/f")).expect("f"), b"f");
+	assert!(!allowed.join("out/loop").exists(), "nothing is made for the cycle");
+}
+
+/// Review B2 of PR #783: a tree nested deeper than `MAX_DEPTH` directories
+/// stops there with a typed error; the levels above the bound are copied, on
+/// a 2 MiB stack.
+#[test]
+fn cp_recursive_stops_at_its_depth_bound() {
+	/// `cp::MAX_DEPTH`.
+	const DEPTH: usize = 128;
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let mut deepest = allowed.join("src");
+	for _ in 0..DEPTH {
+		deepest.push("a");
+	}
+	fs::create_dir_all(&deepest).expect("deep tree");
+	let (code, err) =
+		run_bounded(&tree.root, WriteScope(allowed.clone()), &["-r", "allowed/src", "allowed/out"]);
+	assert_eq!(code, 1, "{err}");
+	assert!(err.contains("directories nested more than"), "{err}");
+	let mut copied = allowed.join("out");
+	for _ in 1..DEPTH {
+		copied.push("a");
+	}
+	assert!(copied.is_dir(), "every level within the bound is copied");
+	assert!(!copied.join("a").exists(), "the level past the bound is not");
+}

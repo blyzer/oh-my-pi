@@ -67,6 +67,12 @@ mod options {
 /// The only device `cp` writes to (ADR 0054 D5).
 const DEV_NULL: &str = "/dev/null";
 
+/// How deep `-r` descends below its operand. Each level holds a directory
+/// descriptor and a few stack frames, so a deeper tree (or an `-L` loop the
+/// cycle check cannot see) ends with a typed error instead of exhausting
+/// either.
+pub(crate) const MAX_DEPTH: usize = 128;
+
 /// How many temporary names a link copy tries before giving up.
 const TEMP_ATTEMPTS: usize = 16;
 
@@ -513,7 +519,7 @@ fn copy_directory_operand(
 			dest_quoted:   quoted(entry.dest),
 		});
 	}
-	copy_dir(host, opts, entry, meta, &site)
+	copy_dir(host, opts, entry, meta, &site, &mut Vec::new())
 }
 
 /// Copies the directory `entry` to `site`: creates it unless a directory is
@@ -525,6 +531,31 @@ fn copy_dir(
 	entry: &Entry<'_>,
 	meta: &Metadata,
 	site: &WriteSite,
+	chain: &mut Vec<(u64, u64)>,
+) -> Result<(), CpFault> {
+	// `chain` holds the source directories being copied, outermost first:
+	// under `-L` a link back to one of them is a cycle.
+	let key = (meta.dev(), meta.ino());
+	if chain.contains(&key) {
+		return Err(CpFault::Cycle { quoted: quoted(entry.source) });
+	}
+	if chain.len() >= MAX_DEPTH {
+		return Err(CpFault::TooDeep { quoted: quoted(entry.source) });
+	}
+	chain.push(key);
+	let result = fill_dir(host, opts, entry, meta, site, chain);
+	chain.pop();
+	result
+}
+
+/// The body of [`copy_dir`]: makes the directory and copies its children.
+fn fill_dir(
+	host: &mut Host,
+	opts: &Opts,
+	entry: &Entry<'_>,
+	meta: &Metadata,
+	site: &WriteSite,
+	chain: &mut Vec<(u64, u64)>,
 ) -> Result<(), CpFault> {
 	let created = match site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow) {
 		Ok(stat) if is_kind(&stat, libc::S_IFDIR) => false,
@@ -557,7 +588,7 @@ fn copy_dir(
 		let (path, source, dest) =
 			(entry.path.join(&name), entry.source.join(&name), entry.dest.join(&name));
 		let child = Entry { path: &path, source: &source, dest: &dest };
-		if let Err(fault) = copy_child(host, opts, &child, &site.path, &name) {
+		if let Err(fault) = copy_child(host, opts, &child, &site.path, &name, chain) {
 			host.error(fault, 1);
 		}
 	}
@@ -601,6 +632,7 @@ fn copy_child(
 	entry: &Entry<'_>,
 	parent: &Path,
 	name: &OsStr,
+	chain: &mut Vec<(u64, u64)>,
 ) -> Result<(), CpFault> {
 	let meta = fs::symlink_metadata(entry.path)
 		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
@@ -609,7 +641,7 @@ fn copy_child(
 		let target = fs::canonicalize(entry.path)
 			.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
 		let followed = Entry { path: &target, source: entry.source, dest: entry.dest };
-		return copy_child(host, opts, &followed, parent, name);
+		return copy_child(host, opts, &followed, parent, name, chain);
 	}
 	let file_type = meta.file_type();
 	if file_type.is_dir() {
@@ -618,7 +650,7 @@ fn copy_child(
 			.map_err(|error| open_fault(entry.source, error))?;
 		let site = entry_site(host, parent, name)
 			.map_err(|error| CpFault::CreateDir { quoted: quoted(entry.dest), source: error })?;
-		return copy_dir(host, opts, entry, &meta, &site);
+		return copy_dir(host, opts, entry, &meta, &site, chain);
 	}
 	if file_type.is_symlink() {
 		let site = entry_site(host, parent, name)
@@ -994,6 +1026,12 @@ enum CpFault {
 	/// A source directory could not be listed.
 	#[error("cannot access {quoted}: {}", strip_errno(.source))]
 	ReadDir { quoted: String, source: io::Error },
+	/// Under `-L`, a link to a directory that is already being copied.
+	#[error("cannot copy cyclic symbolic link {quoted}")]
+	Cycle { quoted: String },
+	/// A directory nested more than [`MAX_DEPTH`] levels below the operand.
+	#[error("cannot copy {quoted}: directories nested more than {} deep", MAX_DEPTH)]
+	TooDeep { quoted: String },
 	/// A source link could not be read.
 	#[error("cannot read symbolic link {quoted}: {}", strip_errno(.source))]
 	ReadLink { quoted: String, source: io::Error },
