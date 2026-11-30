@@ -270,6 +270,16 @@ impl DirFd {
 		rustix::fs::symlinkat(target, &self.fd, name).map_err(io::Error::from)
 	}
 
+	/// Hard-links the child `name` as `to_name` in `to_dir`. A final link of
+	/// `name` is linked itself, never followed; an existing `to_name` fails
+	/// with `EEXIST`.
+	pub(crate) fn link_at(&self, name: &OsStr, to_dir: &Self, to_name: &OsStr) -> io::Result<()> {
+		validate_name(name)?;
+		validate_name(to_name)?;
+		rustix::fs::linkat(&self.fd, name, &to_dir.fd, to_name, AtFlags::empty())
+			.map_err(io::Error::from)
+	}
+
 	/// Renames a child of this directory to another name in it, replacing any
 	/// existing file there.
 	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {

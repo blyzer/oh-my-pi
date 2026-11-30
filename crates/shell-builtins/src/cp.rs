@@ -15,8 +15,12 @@
 //! walked again from `/` without following links, so a policy that denies
 //! part of the destination tree is honoured and a directory swapped for a
 //! link during the copy fails the walk instead of redirecting it. Symbolic
-//! links in the tree are copied as links (GNU `-P`); other special files are
-//! refused.
+//! links in the tree are copied as links (GNU `-P`) unless `-L` follows
+//! them; other special files are refused.
+//!
+//! `-s` makes symbolic links and `-l` hard links instead of copies. A hard
+//! link lets the source be written through the destination's name, so `-l`
+//! also admits the source for writing.
 
 use std::{
 	ffi::{OsStr, OsString},
@@ -39,7 +43,12 @@ use crate::{
 };
 
 mod options {
+	pub const CLI_DEREFERENCE: &str = "cli-dereference";
+	pub const DEREFERENCE: &str = "dereference";
 	pub const FORCE: &str = "force";
+	pub const LINK: &str = "link";
+	pub const NO_DEREFERENCE: &str = "no-dereference";
+	pub const SYMBOLIC_LINK: &str = "symbolic-link";
 	pub const NO_CLOBBER: &str = "no-clobber";
 	pub const NO_TARGET_DIRECTORY: &str = "no-target-directory";
 	pub const PATHS: &str = "paths";
@@ -63,19 +72,65 @@ matches_parser!(Cp, app);
 
 /// The options that shape one copy.
 struct Opts {
+	deref:      Deref,
+	force:      bool,
+	make:       Make,
 	no_clobber: bool,
 	recursive:  bool,
 	verbose:    bool,
+}
+
+/// Which source links are followed (`-L`, `-H`, `-P`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Deref {
+	/// Every link, in the operands and in a copied tree (`-L`; the default
+	/// without `-r`).
+	Always,
+	/// The operands only (`-H`).
+	Operands,
+	/// None: links are copied as links (`-P`; the default with `-r`).
+	Never,
+}
+
+/// What a non-directory source becomes at its destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Make {
+	/// A copy of its contents.
+	Copy,
+	/// A symbolic link to it (`-s`).
+	Symbolic,
+	/// A hard link to it (`-l`).
+	Hard,
 }
 
 impl Utility for Cp {
 	const NAME: &'static str = "cp";
 
 	fn run(self, host: &mut Host) -> i32 {
+		let recursive = self.matches.get_flag(options::RECURSIVE);
+		let deref = if self.matches.get_flag(options::DEREFERENCE) {
+			Deref::Always
+		} else if self.matches.get_flag(options::CLI_DEREFERENCE) {
+			Deref::Operands
+		} else if self.matches.get_flag(options::NO_DEREFERENCE) || recursive {
+			Deref::Never
+		} else {
+			Deref::Always
+		};
+		let make = if self.matches.get_flag(options::SYMBOLIC_LINK) {
+			Make::Symbolic
+		} else if self.matches.get_flag(options::LINK) {
+			Make::Hard
+		} else {
+			Make::Copy
+		};
 		let opts = Opts {
+			deref,
+			force: self.matches.get_flag(options::FORCE),
+			make,
 			no_clobber: self.matches.get_flag(options::NO_CLOBBER),
-			recursive:  self.matches.get_flag(options::RECURSIVE),
-			verbose:    self.matches.get_flag(options::VERBOSE),
+			recursive,
+			verbose: self.matches.get_flag(options::VERBOSE),
 		};
 		let paths: Vec<OsString> = self
 			.matches
@@ -144,6 +199,44 @@ fn app() -> Command {
 				.action(ArgAction::SetTrue)
 				.overrides_with(options::FORCE)
 				.help("do not overwrite an existing file"),
+		)
+		.arg(
+			Arg::new(options::DEREFERENCE)
+				.short('L')
+				.long(options::DEREFERENCE)
+				.action(ArgAction::SetTrue)
+				.overrides_with_all([options::CLI_DEREFERENCE, options::NO_DEREFERENCE])
+				.help("always follow symbolic links in SOURCE"),
+		)
+		.arg(
+			Arg::new(options::CLI_DEREFERENCE)
+				.short('H')
+				.action(ArgAction::SetTrue)
+				.overrides_with_all([options::DEREFERENCE, options::NO_DEREFERENCE])
+				.help("follow command-line symbolic links in SOURCE"),
+		)
+		.arg(
+			Arg::new(options::NO_DEREFERENCE)
+				.short('P')
+				.long(options::NO_DEREFERENCE)
+				.action(ArgAction::SetTrue)
+				.overrides_with_all([options::DEREFERENCE, options::CLI_DEREFERENCE])
+				.help("never follow symbolic links in SOURCE"),
+		)
+		.arg(
+			Arg::new(options::LINK)
+				.short('l')
+				.long(options::LINK)
+				.action(ArgAction::SetTrue)
+				.conflicts_with(options::SYMBOLIC_LINK)
+				.help("hard link files instead of copying"),
+		)
+		.arg(
+			Arg::new(options::SYMBOLIC_LINK)
+				.short('s')
+				.long(options::SYMBOLIC_LINK)
+				.action(ArgAction::SetTrue)
+				.help("make symbolic links instead of copying"),
 		)
 		.arg(
 			Arg::new(options::RECURSIVE)
@@ -231,14 +324,41 @@ struct Entry<'a> {
 /// Copies one source operand to `dest`.
 fn copy_operand(host: &mut Host, opts: &Opts, source: &OsStr, dest: &Path) -> Result<(), CpFault> {
 	let shown = Path::new(source);
+	let mut path = host.resolve(source);
+	let is_link = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+	if is_link && opts.deref != Deref::Never && opts.make != Make::Symbolic {
+		// Followed: the read policy judges, and the copy opens, the link's
+		// physical target.
+		path = fs::canonicalize(&path).map_err(|error| open_fault(shown, error))?;
+	}
+	let entry = Entry { path: &path, source: shown, dest };
+	let is_dir = fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
+	if opts.make != Make::Copy && !is_dir {
+		let site = host
+			.open_write_site(dest)
+			.map_err(|error| CpFault::Link { quoted: quoted(dest), source: error })?;
+		make_link(host, opts, &entry, shown, &site)?;
+		if opts.verbose {
+			announce(host, &entry);
+		}
+		return Ok(());
+	}
+	if is_link && opts.deref == Deref::Never {
+		let site = host
+			.open_write_site(dest)
+			.map_err(|error| CpFault::Link { quoted: quoted(dest), source: error })?;
+		copy_link(host, &entry, &site)?;
+		if opts.verbose {
+			announce(host, &entry);
+		}
+		return Ok(());
+	}
 	let mut reader = host
-		.open_read(source)
+		.open_read(&path)
 		.map_err(|error| open_fault(shown, error))?;
 	let meta = reader
 		.metadata()
 		.map_err(|error| CpFault::Stat { quoted: quoted(shown), source: error })?;
-	let path = host.resolve(source);
-	let entry = Entry { path: &path, source: shown, dest };
 	if meta.is_dir() {
 		if !opts.recursive {
 			return Err(CpFault::OmitDirectory { quoted: quoted(shown) });
@@ -379,6 +499,13 @@ fn copy_child(
 ) -> Result<(), CpFault> {
 	let meta = fs::symlink_metadata(entry.path)
 		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
+	if meta.file_type().is_symlink() && opts.deref == Deref::Always {
+		// `-L`: the link's physical target is read and copied in its place.
+		let target = fs::canonicalize(entry.path)
+			.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
+		let followed = Entry { path: &target, source: entry.source, dest: entry.dest };
+		return copy_child(host, opts, &followed, parent, name);
+	}
 	let file_type = meta.file_type();
 	if file_type.is_dir() {
 		host
@@ -399,6 +526,15 @@ fn copy_child(
 	}
 	if !file_type.is_file() {
 		return Err(CpFault::Special { quoted: quoted(entry.source) });
+	}
+	if opts.make != Make::Copy {
+		let site = entry_site(host, parent, name)
+			.map_err(|error| CpFault::Link { quoted: quoted(entry.dest), source: error })?;
+		make_link(host, opts, entry, entry.path, &site)?;
+		if opts.verbose {
+			announce(host, entry);
+		}
+		return Ok(());
 	}
 	let mut reader = host
 		.open_read(entry.path)
@@ -470,6 +606,96 @@ fn link_at_temp(host: &Host, site: &WriteSite, target: &Path) -> io::Result<OsSt
 		}
 	}
 	Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// `-s` or `-l`: makes `site` a symbolic link holding `target`, or a hard
+/// link to the source, instead of a copy. An existing destination is
+/// replaced only with `-f`, by renaming the new link over it.
+fn make_link(
+	host: &Host,
+	opts: &Opts,
+	entry: &Entry<'_>,
+	target: &Path,
+	site: &WriteSite,
+) -> Result<(), CpFault> {
+	let existing = match site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow) {
+		Ok(stat) => Some(stat),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+		Err(error) => return Err(CpFault::Stat { quoted: quoted(entry.dest), source: error }),
+	};
+	if let Some(stat) = existing {
+		if is_kind(&stat, libc::S_IFDIR) {
+			return Err(CpFault::OverwriteDirectory { quoted: quoted(entry.dest) });
+		}
+		if let Ok(meta) = fs::metadata(entry.path)
+			&& stat.st_dev as u64 == meta.dev()
+			&& stat.st_ino as u64 == meta.ino()
+		{
+			return Err(CpFault::SameFile {
+				source_quoted: quoted(entry.source),
+				dest_quoted:   quoted(entry.dest),
+			});
+		}
+		if opts.no_clobber {
+			return Ok(());
+		}
+		if !opts.force {
+			let exists = io::Error::from_raw_os_error(libc::EEXIST);
+			return Err(match opts.make {
+				Make::Hard => CpFault::HardLink {
+					dest_quoted:   quoted(entry.dest),
+					source_quoted: quoted(entry.source),
+					source:        exists,
+				},
+				_ => CpFault::Link { quoted: quoted(entry.dest), source: exists },
+			});
+		}
+	}
+	if opts.make == Make::Hard {
+		return hard_link(host, entry, site);
+	}
+	let fault = |error: io::Error| CpFault::Link { quoted: quoted(entry.dest), source: error };
+	let temp = link_at_temp(host, site, target).map_err(fault)?;
+	site.dir.rename_at(&temp, &site.name).map_err(|error| {
+		let _ = site.dir.unlink_at(&temp, false);
+		fault(error)
+	})
+}
+
+/// `-l`: hard-links the source at `site`. The link makes the source writable
+/// through the destination's name, so its physical path is admitted for
+/// writing (and reading) first; the link is made from the source's walked
+/// directory without following a final link.
+fn hard_link(host: &Host, entry: &Entry<'_>, site: &WriteSite) -> Result<(), CpFault> {
+	let fault = |error: io::Error| CpFault::HardLink {
+		dest_quoted:   quoted(entry.dest),
+		source_quoted: quoted(entry.source),
+		source:        error,
+	};
+	let physical = fs::canonicalize(entry.path).map_err(fault)?;
+	admit_read(host, &physical).map_err(fault)?;
+	host.admit_write(&physical).map_err(fault)?;
+	let (Some(parent), Some(name)) = (physical.parent(), physical.file_name()) else {
+		return Err(fault(io::Error::from_raw_os_error(libc::EISDIR)));
+	};
+	let from = DirFd::open_walk(parent, SymlinkBehavior::NoFollow).map_err(fault)?;
+	for _ in 0..TEMP_ATTEMPTS {
+		let temp = atomic_write::temp_name(&site.name, "cp");
+		host
+			.admit_write(&site.path.with_file_name(&temp))
+			.map_err(fault)?;
+		match from.link_at(name, &site.dir, &temp) {
+			Ok(()) => {
+				return site.dir.rename_at(&temp, &site.name).map_err(|error| {
+					let _ = site.dir.unlink_at(&temp, false);
+					fault(error)
+				});
+			},
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+			Err(error) => return Err(fault(error)),
+		}
+	}
+	Err(fault(io::Error::from_raw_os_error(libc::EEXIST)))
 }
 
 fn is_kind(stat: &libc::stat, kind: libc::mode_t) -> bool {
@@ -620,6 +846,9 @@ enum CpFault {
 	/// A destination directory could not be reached or created.
 	#[error("cannot create directory {quoted}: {}", strip_errno(.source))]
 	CreateDir { quoted: String, source: io::Error },
+	/// A hard link could not be admitted or made (`-l`).
+	#[error("cannot create hard link {dest_quoted} to {source_quoted}: {}", strip_errno(.source))]
+	HardLink { dest_quoted: String, source_quoted: String, source: io::Error },
 	/// A destination link could not be reached or created.
 	#[error("cannot create symbolic link {quoted}: {}", strip_errno(.source))]
 	Link { quoted: String, source: io::Error },
