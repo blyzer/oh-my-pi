@@ -43,6 +43,7 @@ pub(in crate::server) async fn spawn_native_invocation(
 	acp: InvocationAcpBackends,
 	approvals: Option<OwnedApprovals>,
 	reflection: Option<OwnedReflection>,
+	admitted_builtins: Arc<[Str]>,
 	feed: omp_tool::InvocationFeed,
 	deadline: Duration,
 	params: IncomingParams<'static>,
@@ -247,7 +248,12 @@ pub(in crate::server) async fn spawn_native_invocation(
 			),
 		),
 	);
-	tokio::spawn(InvocationPins::scope(pins, invocation));
+	// The shell calls the tool issues run under the builtin set its admission
+	// analysed (ADR 0054), not the host's set when they reach the shell.
+	tokio::spawn(InvocationPins::scope(
+		pins,
+		with_invocation_builtins(admitted_builtins, invocation),
+	));
 	let _ = start.recv_async().await;
 }
 
@@ -2539,9 +2545,9 @@ pub(in crate::server) async fn send_exec_error(
 		| ExecError::FinalCwdNotFound
 		| ExecError::ProcessNotFound { name: _ } => pb::ProtocolErrorCode::NotFound,
 		ExecError::ProcessExists { name: _ } => pb::ProtocolErrorCode::AlreadyExists,
-		ExecError::StaleProcessGeneration { .. } | ExecError::StaleFinalCwdRevision => {
-			pb::ProtocolErrorCode::PreconditionFailed
-		},
+		ExecError::StaleProcessGeneration { .. }
+		| ExecError::StaleFinalCwdRevision
+		| ExecError::StaleSessionBuiltins => pb::ProtocolErrorCode::PreconditionFailed,
 		ExecError::UnsupportedSignal { signal: _ } | ExecError::UnsupportedShellProfile { .. } => {
 			pb::ProtocolErrorCode::Unsupported
 		},

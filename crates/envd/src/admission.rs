@@ -391,6 +391,9 @@ pub struct AdmissionGate {
 	fetches:            NamedFetches,
 	answer_tx:          Option<flume::Sender<Admission>>,
 	answer_rx:          Receiver<Admission>,
+	/// The opt-in builtins (ADR 0054 D6) the call's shell registers, snapshot
+	/// when the gate opens; its shell commands are analysed under them.
+	enabled_builtins:   Arc<[Str]>,
 }
 
 impl AdmissionGate {
@@ -459,7 +462,16 @@ impl AdmissionGate {
 			fetches: NamedFetches::default(),
 			answer_tx: Some(answer_tx),
 			answer_rx,
+			enabled_builtins: Arc::from([]),
 		}
+	}
+
+	/// Analyses the call's shell command under `enabled`, the opt-in builtins
+	/// (ADR 0054 D6) its shell registers, instead of none.
+	#[must_use]
+	pub(crate) fn with_enabled_builtins(mut self, enabled: Arc<[Str]>) -> Self {
+		self.enabled_builtins = enabled;
+		self
 	}
 
 	/// Appends one raw argument fragment and emits a query once it is one JSON
@@ -562,7 +574,7 @@ impl AdmissionGate {
 		root: &Path,
 		effects: &Effects,
 	) -> Option<AdmitInvocation> {
-		let bash = bash_ir(&self.tool_name, &value, cwd, root);
+		let bash = bash_ir(&self.tool_name, &value, cwd, root, &self.enabled_builtins);
 		self.requested = Some(value);
 		self.query_emitted = true;
 		match self.policy {
@@ -694,9 +706,14 @@ impl AdmissionGate {
 		let Some(requested) = self.requested.as_ref() else {
 			return AdmissionDecision::Denied(timeout_denial(&self.invocation_id));
 		};
-		let Ok((raw, bash)) =
-			apply_admission_patch(requested, &admission.args_patch, &self.tool_name, cwd, root)
-		else {
+		let Ok((raw, bash)) = apply_admission_patch(
+			requested,
+			&admission.args_patch,
+			&self.tool_name,
+			cwd,
+			root,
+			&self.enabled_builtins,
+		) else {
 			return AdmissionDecision::Denied(invalid_patch_denial(&self.invocation_id));
 		};
 		AdmissionDecision::Allowed { raw, bash, rewritten: !admission.args_patch.is_empty() }
@@ -721,6 +738,7 @@ fn apply_admission_patch(
 	tool_name: &str,
 	cwd: &Path,
 	root: &Path,
+	enabled: &[Str],
 ) -> Result<(Bytes, Option<BashIr>), AdmissionError> {
 	let mut effective = requested.clone();
 	if !patch.is_empty() {
@@ -731,7 +749,7 @@ fn apply_admission_patch(
 		return Err(AdmissionError::ArgumentsNotObject);
 	}
 	let raw = serde_json::to_vec(&effective).map_err(|_| AdmissionError::InvalidPatch)?;
-	let bash = bash_ir(tool_name, &effective, cwd, root);
+	let bash = bash_ir(tool_name, &effective, cwd, root, enabled);
 	Ok((Bytes::from(raw), bash))
 }
 
@@ -760,17 +778,26 @@ fn parse_fault(cause: impl std::fmt::Display) -> String {
 	cause.to_string()
 }
 
-pub(crate) fn bash_ir(tool_name: &str, args: &Value, cwd: &Path, root: &Path) -> Option<BashIr> {
+/// Parses a shell call's command into [`BashIr`], analysed with the opt-in
+/// builtins `enabled` registered (ADR 0054 D6).
+pub(crate) fn bash_ir(
+	tool_name: &str,
+	args: &Value,
+	cwd: &Path,
+	root: &Path,
+	enabled: &[Str],
+) -> Option<BashIr> {
 	if tool_name != SHELL_TOOL {
 		return None;
 	}
 	let command = args.get("command")?.as_str()?;
 	let mut parser = Parser::new(Cursor::new(command), &ParserOptions::default());
 	Some(match parser.parse_program() {
-		Ok(program) => BashIr::from(&analysis::analyze(
+		Ok(program) => BashIr::from(&analysis::analyze_with(
 			&program,
 			cwd.to_string_lossy().as_ref(),
 			root.to_string_lossy().as_ref(),
+			enabled,
 		)),
 		Err(error) => BashIr {
 			source: command.to_owned(),
@@ -832,7 +859,7 @@ mod tests {
 		ApprovalBook, ApprovalDecision, ApprovalRoute, ApprovalScope,
 		ApprovalSource as DecisionSource,
 	};
-	use omp_core::sf;
+	use omp_core::{Str, sf};
 	use omp_proto::{
 		env::v1::{Admission, SandboxState as WireSandboxState},
 		policy::v1::{EffectEnvelope, ExecEffects},
@@ -1793,6 +1820,7 @@ mod tests {
 			"bash",
 			Path::new("/work"),
 			Path::new("/work"),
+			&[],
 		)
 		.expect("valid merge patch");
 		assert_eq!(raw, Bytes::from_static(br#"{"command":"echo effective"}"#));
@@ -2230,6 +2258,77 @@ mod tests {
 		}
 	}
 
+	/// ADR 0054 slice 3a: with no opt-in builtin enabled, `chmod` and `sd`
+	/// stay unclassified commands whose writes admission cannot see.
+	#[test]
+	fn admission_leaves_disabled_builtins_unclassified() {
+		for command in ["chmod -R a+w ../x", "sd a b ../x"] {
+			let args = serde_json::json!({ "command": command });
+			let bash = bash_ir("bash", &args, Path::new("/work"), Path::new("/work"), &[]).unwrap();
+			assert!(bash.writes.is_empty(), "{command}: {:?}", bash.writes);
+			assert!(
+				bash
+					.opaque
+					.iter()
+					.any(|reason| reason == "unclassified_command"),
+				"{command}: {:?}",
+				bash.opaque
+			);
+		}
+	}
+
+	/// ADR 0054 slice 3a: a gate opened with `chmod` and `sd` enabled records
+	/// their write outside the workspace, both in the query and in the
+	/// decided call, like any other outside write.
+	#[tokio::test]
+	async fn admission_records_enabled_builtin_outside_writes() {
+		for enabled in [["chmod", "sd"].as_slice(), &["all"]] {
+			let enabled: Arc<[Str]> = enabled.iter().copied().map(Str::new_static).collect();
+			for command in ["chmod -R a+w ../x", "sd a b ../x"] {
+				let args = serde_json::json!({ "command": command });
+				let bash =
+					bash_ir("bash", &args, Path::new("/work"), Path::new("/work"), &enabled).unwrap();
+				assert!(
+					bash.writes.iter().any(|write| write.outside_workspace),
+					"{command} {enabled:?}: {:?}",
+					bash.writes
+				);
+				assert!(bash.opaque.is_empty(), "{command} {enabled:?}: {:?}", bash.opaque);
+
+				let raw = serde_json::to_vec(&args).unwrap();
+				let mut prompting = AdmissionGate::with_policy(
+					sf!("call"),
+					sf!("bash"),
+					Duration::from_secs(1),
+					ApprovalPolicy::Prompt,
+				)
+				.with_enabled_builtins(Arc::clone(&enabled));
+				let query = prompting
+					.finalize(&raw, Path::new("/work"), Path::new("/work"))
+					.expect("valid arguments")
+					.expect("a prompting gate asks the policy");
+				assert_eq!(query.bash.as_ref(), Some(&bash), "{command} {enabled:?}");
+
+				let mut gate = AdmissionGate::with_policy(
+					sf!("call"),
+					sf!("bash"),
+					Duration::from_secs(1),
+					ApprovalPolicy::Allow,
+				)
+				.with_enabled_builtins(Arc::clone(&enabled));
+				gate
+					.finalize(&raw, Path::new("/work"), Path::new("/work"))
+					.expect("valid arguments");
+				let AdmissionDecision::Allowed { bash: Some(decided), .. } =
+					gate.decide(Path::new("/work"), Path::new("/work")).await
+				else {
+					panic!("{command}: an allowed shell call carries its BashIr");
+				};
+				assert_eq!(decided.writes, bash.writes, "{command} {enabled:?}");
+			}
+		}
+	}
+
 	#[test]
 	fn derives_only_static_mutating_github_targets() {
 		let bash = bash_ir(
@@ -2239,6 +2338,7 @@ mod tests {
 			}),
 			Path::new("/work"),
 			Path::new("/work"),
+			&[],
 		)
 		.unwrap();
 		let targets = github_mutation_targets(&bash);
