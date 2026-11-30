@@ -431,4 +431,87 @@ mod tests {
 			..
 		}));
 	}
+
+	fn authorised_with(interval: u64, expires_in: u64) -> (u16, String) {
+		(
+			200,
+			format!(
+				r#"{{"device_code":"dev-1","user_code":"WXYZ-1234","verification_uri":"https://meta.example/device","interval":{interval},"expires_in":{expires_in}}}"#
+			),
+		)
+	}
+
+	#[tokio::test]
+	async fn slow_down_never_pushes_the_wait_above_sixty_seconds() {
+		let (result, _, sleeps) = run(vec![
+			authorised_with(55, 600),
+			token_error("slow_down"),
+			token_error("slow_down"),
+			granted(),
+			minted(),
+		])
+		.await;
+		result.expect("sign-in completes");
+		assert_eq!(sleeps, [55, 60, 60].map(Duration::from_secs));
+
+		let (result, _, sleeps) = run(vec![authorised_with(90, 600), granted(), minted()]).await;
+		result.expect("sign-in completes");
+		assert_eq!(sleeps, vec![Duration::from_secs(60)]);
+	}
+
+	#[tokio::test]
+	async fn payment_or_access_refused_by_http_status_at_the_mint_is_a_typed_provider_error() {
+		for status in [402, 403] {
+			let refused = (status, r#"{"action_url":"https://meta.example/subscribe"}"#.to_owned());
+			let (result, requests, _) = run(vec![authorised(), granted(), refused]).await;
+			assert_eq!(result.expect_err("refused"), OAuthError::Provider {
+				status,
+				code: OAuthProviderCode::Unknown,
+				retryable: false,
+			});
+			assert_eq!(urls(&requests), vec![DEVICE, TOKEN, KEY]);
+		}
+	}
+
+	#[tokio::test]
+	async fn cancellation_interrupts_the_wait_before_a_token_poll() {
+		struct BlockingClock;
+		impl OAuthClock for BlockingClock {
+			fn now(&self) -> SystemTime {
+				SystemTime::UNIX_EPOCH
+			}
+
+			fn sleep(&self, _: Duration) -> BoxFuture<'_, ()> {
+				futures::future::pending().boxed()
+			}
+		}
+
+		let http = Arc::new(ScriptedHttp {
+			steps:    Mutex::new(vec![authorised()].into()),
+			requests: Mutex::new(Vec::new()),
+		});
+		let handler = MuseCodeHandler { http: http.clone(), clock: Arc::new(BlockingClock) };
+		let (session, driver, cancellation) =
+			default_login_channels(LoginSessionId::from("muse-cancel"));
+		let task_spec = spec();
+		let task = tokio::spawn(async move { handler.exchange(&task_spec, &driver).await });
+		loop {
+			let event = session
+				.events
+				.recv_async()
+				.await
+				.expect("event")
+				.expect("auth event");
+			if matches!(event, crate::answer::AuthEvent::Waiting) {
+				break;
+			}
+		}
+		cancellation.cancel();
+		let result = tokio::time::timeout(Duration::from_secs(5), task)
+			.await
+			.expect("cancellation must end the blocked wait")
+			.expect("join");
+		assert_eq!(result.expect_err("cancelled"), OAuthError::Cancelled);
+		assert_eq!(urls(&http.requests.lock()), vec![DEVICE]);
+	}
 }

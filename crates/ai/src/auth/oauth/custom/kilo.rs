@@ -485,4 +485,59 @@ mod tests {
 			"https://kilo.example/api/device-auth/codes/AB%20CD%2F1"
 		]);
 	}
+
+	#[tokio::test]
+	async fn polling_stops_with_a_typed_error_after_two_hundred_polls() {
+		let mut steps = vec![started(3_600)];
+		steps.extend(std::iter::repeat_with(pending).take(200));
+		let (result, requests, sleeps) = run(None, steps).await;
+		assert_eq!(result.expect_err("capped"), OAuthError::PollingExhausted { polls: 200 });
+		assert_eq!(requests.len(), 201);
+		assert_eq!(sleeps.len(), 199);
+	}
+
+	#[tokio::test]
+	async fn repeated_throttling_never_waits_longer_than_thirty_seconds() {
+		let throttled = || (429, "{}".to_owned());
+		let mut steps = vec![started(600)];
+		steps.extend(std::iter::repeat_with(throttled).take(6));
+		steps.push(approved());
+		let (result, _, sleeps) = run(None, steps).await;
+		result.expect("sign-in completes");
+		assert_eq!(sleeps, [10, 15, 20, 25, 30, 30].map(Duration::from_secs));
+	}
+
+	#[tokio::test]
+	async fn cancellation_interrupts_the_wait_between_polls() {
+		struct BlockingClock;
+		impl OAuthClock for BlockingClock {
+			fn now(&self) -> SystemTime {
+				SystemTime::UNIX_EPOCH
+			}
+
+			fn sleep(&self, _: Duration) -> BoxFuture<'_, ()> {
+				futures::future::pending().boxed()
+			}
+		}
+
+		let http = Arc::new(ScriptedHttp {
+			steps:    Mutex::new(vec![started(600), pending()].into()),
+			requests: Mutex::new(Vec::new()),
+		});
+		let handler = KiloHandler { http: http.clone(), clock: Arc::new(BlockingClock) };
+		let (_session, driver, cancellation) =
+			default_login_channels(LoginSessionId::from("kilo-cancel"));
+		let task_spec = spec(None);
+		let task = tokio::spawn(async move { handler.exchange(&task_spec, &driver).await });
+		while http.requests.lock().len() < 2 {
+			tokio::task::yield_now().await;
+		}
+		cancellation.cancel();
+		let result = tokio::time::timeout(Duration::from_secs(5), task)
+			.await
+			.expect("cancellation must end the blocked wait")
+			.expect("join");
+		assert_eq!(result.expect_err("cancelled"), OAuthError::Cancelled);
+		assert_eq!(urls(&http.requests.lock()), vec![CODES, POLL]);
+	}
 }
