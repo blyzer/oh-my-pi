@@ -506,7 +506,7 @@ impl ShellExec for ShellExecHost {
 		};
 		let started = self
 			.host
-			.start_process(start)
+			.start_admitted_process(start, tools::invocation_builtins())
 			.await
 			.map_err(|error| resource_fault("detach", error))?;
 		Ok(named_process(started))

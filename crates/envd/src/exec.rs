@@ -1239,19 +1239,32 @@ impl ExecHost {
 
 	/// Starts a persistent named process and waits for every readiness probe.
 	pub async fn start_process(&self, request: StartProcess) -> Result<ProcessStarted, ExecError> {
+		self.start_admitted_process(request, None).await
+	}
+
+	/// Starts a named process whose script admission analysed under
+	/// `admitted_builtins` (`None`: no admission did, so the host's set).
+	pub(crate) async fn start_admitted_process(
+		&self,
+		request: StartProcess,
+		admitted_builtins: Option<Arc<[Str]>>,
+	) -> Result<ProcessStarted, ExecError> {
 		let timeout = request
 			.spec
 			.as_ref()
 			.and_then(|spec| spec.timeout_ms)
 			.filter(|timeout| *timeout != 0)
 			.map(Duration::from_millis);
-		self.start_process_with_timeout(request, timeout).await
+		self
+			.start_process_with_timeout(request, timeout, admitted_builtins)
+			.await
 	}
 
 	async fn start_process_with_timeout(
 		&self,
 		request: StartProcess,
 		timeout: Option<Duration>,
+		admitted_builtins: Option<Arc<[Str]>>,
 	) -> Result<ProcessStarted, ExecError> {
 		let name = Str::from(request.name);
 		let (_reservation, generation) = self.reserve_process(name.clone())?;
@@ -1270,11 +1283,11 @@ impl ExecHost {
 		}
 		if spec.detached {
 			self
-				.launch_detached(name, spec, ready, generation, None, timeout)
+				.launch_detached(name, spec, ready, generation, None, timeout, admitted_builtins)
 				.await
 		} else {
 			self
-				.launch_attached(name, spec, ready, generation, None, timeout)
+				.launch_attached(name, spec, ready, generation, None, timeout, admitted_builtins)
 				.await
 		}
 	}
@@ -1287,6 +1300,7 @@ impl ExecHost {
 		generation: u64,
 		recovered: Option<&ProcessRecord>,
 		timeout: Option<Duration>,
+		admitted_builtins: Option<Arc<[Str]>>,
 	) -> Result<ProcessStarted, ExecError> {
 		let (prior_end, prior_rotations) = recovered.map_or_else(
 			|| {
@@ -1329,7 +1343,7 @@ impl ExecHost {
 				},
 				timeout,
 				CommandIssuer::default(),
-				None,
+				admitted_builtins,
 			)
 			.await;
 		let (started, run) = match executed {
@@ -1445,6 +1459,7 @@ impl ExecHost {
 		generation: u64,
 		recovered: Option<&ProcessRecord>,
 		timeout: Option<Duration>,
+		admitted_builtins: Option<Arc<[Str]>>,
 	) -> Result<ProcessStarted, ExecError> {
 		spec.persist = true;
 		let (prior_end, prior_rotations) = recovered.map_or_else(
@@ -1472,7 +1487,14 @@ impl ExecHost {
 			.clone();
 		let cwd = cwd_from_uri(&spec.cwd_uri)?.map_or_else(env::current_dir, Ok)?;
 		let sandbox = self.detached_sandbox()?;
-		let mut command = detached_command(&source, &self.extra_builtins(), sandbox.as_deref())?;
+		// The script runs under the set its admission analysed (no admission:
+		// the host's set at spawn).
+		let builtins = admitted_builtins.unwrap_or_else(|| self.extra_builtins());
+		let mut command = detached_command(&source, &builtins, sandbox.as_deref())?;
+		#[cfg(test)]
+		tests::DETACHED_BUILTINS
+			.lock()
+			.push((name.clone(), builtins.clone()));
 		command
 			.current_dir(cwd)
 			.stdin(Stdio::null())
@@ -1878,11 +1900,11 @@ impl ExecHost {
 			let generation = record.generation.saturating_add(1);
 			let launched = if record.detached {
 				host
-					.launch_detached(name, spec, ready, generation, Some(&record), timeout)
+					.launch_detached(name, spec, ready, generation, Some(&record), timeout, None)
 					.await
 			} else {
 				host
-					.launch_attached(name, spec, ready, generation, Some(&record), timeout)
+					.launch_attached(name, spec, ready, generation, Some(&record), timeout, None)
 					.await
 			};
 			if launched.is_err() {
@@ -2052,6 +2074,7 @@ impl ExecHost {
 					generation,
 					record.as_ref(),
 					timeout,
+					None,
 				)
 				.await
 		} else {
@@ -2063,6 +2086,7 @@ impl ExecHost {
 					generation,
 					record.as_ref(),
 					timeout,
+					None,
 				)
 				.await
 		}
@@ -3680,11 +3704,11 @@ fn settle_named_process(
 		}
 		let launched = if detached {
 			host
-				.launch_detached(name, spec, ready, generation, record.as_ref(), timeout)
+				.launch_detached(name, spec, ready, generation, record.as_ref(), timeout, None)
 				.await
 		} else {
 			host
-				.launch_attached(name, spec, ready, generation, record.as_ref(), timeout)
+				.launch_attached(name, spec, ready, generation, record.as_ref(), timeout, None)
 				.await
 		};
 		if launched.is_err() {
@@ -6026,6 +6050,57 @@ mod tests {
 		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
 	}
 
+	/// Test seam: the builtin set each detached command was built with, by
+	/// process name, recorded before the spawn.
+	pub(super) static DETACHED_BUILTINS: Mutex<Vec<(Str, Arc<[Str]>)>> = Mutex::new(Vec::new());
+
+	/// A host whose set is `{chmod}` and a process admitted under `{}`.
+	fn host_with_chmod() -> ExecHost {
+		let host = ExecHost::new();
+		host.configure_shell(&ShellSettings {
+			builtins_extra: vec![Str::from("chmod")],
+			..Default::default()
+		});
+		host
+	}
+
+	/// ADR 0054 3a: a detached script admission analysed under `{}` is built
+	/// with `{}` although the host's set is `{chmod}` at spawn. The cwd does
+	/// not exist, so the command is built and recorded but never runs.
+	#[tokio::test]
+	async fn detached_process_is_built_with_the_admitted_builtin_set() {
+		let root = tempfile::tempdir().expect("workspace creates");
+		let mut request = process_request("admitted-detached", &root.path().join("missing"), "true");
+		if let Some(spec) = request.spec.as_mut() {
+			spec.detached = true;
+		}
+		let host = host_with_chmod();
+		let _ = host
+			.start_admitted_process(request, Some(Arc::from([])))
+			.await;
+		let built = DETACHED_BUILTINS
+			.lock()
+			.iter()
+			.find(|(name, _)| name.as_str() == "admitted-detached")
+			.map(|(_, builtins)| builtins.clone())
+			.expect("the detached command was built");
+		assert!(built.is_empty(), "built with the host set {built:?}");
+	}
+
+	/// ADR 0054 3a: an attached process admission analysed under `{}` must
+	/// not run in a private session the host built with `{chmod}`.
+	#[tokio::test]
+	async fn attached_process_refuses_a_set_other_than_the_admitted_one() {
+		let root = tempfile::tempdir().expect("workspace creates");
+		let request = process_request("admitted-attached", root.path(), "true");
+		let host = host_with_chmod();
+		let error = host
+			.start_admitted_process(request, Some(Arc::from([])))
+			.await
+			.expect_err("an attached process admitted without chmod ran in a chmod shell");
+		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
+	}
+
 	#[tokio::test]
 	async fn builtin_sets_compare_without_order_or_duplicates() {
 		session_exec_under(&["chmod", "sd"], &["chmod", "sd"], Some(&["sd", "chmod", "chmod"]))
@@ -6790,6 +6865,7 @@ mod tests {
 			.start_process_with_timeout(
 				process_request("deadline-lifecycle", root.path(), "sleep 30"),
 				Some(Duration::from_millis(25)),
+				None,
 			)
 			.await
 			.unwrap();
