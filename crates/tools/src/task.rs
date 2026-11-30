@@ -306,6 +306,7 @@ pub enum Payload {
 
 /// Stable task-spawn failure.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 #[error("{message}")]
 pub struct Fault {
 	/// Model-facing explanation.

@@ -117,18 +117,21 @@ pub enum Update {}
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Fault {
 	/// Arguments violate the picker contract.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Invalid {
 		/// Stable validation explanation.
 		message: Str,
 	},
 	/// The environment presentation bridge failed.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Presenter {
 		/// Stable bridge failure explanation.
 		message: Str,
 	},
 	/// The user dismissed the dialog without answering.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Cancelled {
 		/// Stable cancellation explanation.

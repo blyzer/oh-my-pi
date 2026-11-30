@@ -173,12 +173,14 @@ pub enum Fault {
 		message: Str,
 	},
 	/// The workspace owner rejected or failed the request.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Workspace {
 		/// Stable resource-owned explanation.
 		message: Str,
 	},
 	/// The resource observed cancellation without an invocation interrupt.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{reason}")]
 	Cancelled {
 		/// Stable resource-owned cancellation reason.

@@ -213,6 +213,7 @@ pub struct Response {
 
 /// Stable failure returned by the composed hub backend.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 #[error("{message}")]
 pub struct Fault {
 	/// Stable model-facing explanation.

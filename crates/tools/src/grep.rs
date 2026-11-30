@@ -345,18 +345,21 @@ pub enum Fault {
 	#[error("Skip must be a non-negative number")]
 	InvalidSkip,
 	/// A path selector was invalid for grep.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	InvalidSelector {
 		/// Exact model-facing diagnostic.
 		message: Str,
 	},
 	/// A URI target uses a backend that has not landed yet.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	UnsupportedTarget {
 		/// Exact model-facing diagnostic.
 		message: Str,
 	},
 	/// Neither the Rust regex engine nor PCRE2 accepted the expression.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("Invalid regex: {message}")]
 	InvalidRegex {
 		/// Parser detail without the `Invalid regex:` prefix.
@@ -382,6 +385,7 @@ pub enum Fault {
 		paths: Vec<Str>,
 	},
 	/// The workspace owner rejected or failed the request.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Workspace {
 		/// Stable resource-owned explanation.
@@ -389,6 +393,7 @@ pub enum Fault {
 	},
 	/// The resource itself observed cancellation without an invocation
 	/// interrupt.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("workspace search was cancelled: {reason}")]
 	Cancelled {
 		/// Stable resource-owned cancellation reason.

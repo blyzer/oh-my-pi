@@ -271,6 +271,7 @@ pub enum Fault {
 		scheme: Str,
 	},
 	/// A malformed URI-like path was refused instead of becoming a local file.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	UriLikeTarget {
 		/// Exact model-facing diagnostic.
@@ -302,6 +303,7 @@ pub enum Fault {
 		count:  usize,
 	},
 	/// The document resource rejected the request without changing the target.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Document {
 		/// Exact resource-owned explanation.

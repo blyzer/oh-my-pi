@@ -227,6 +227,7 @@ pub enum Fault {
 		root: Str,
 	},
 	/// Terminal argument, target-discovery, or search failure.
+	// lintx-allow: error-str-payload serialized fault message (ADR 0035)
 	#[error("{message}")]
 	Diagnostic {
 		/// Exact model-facing diagnostic.
