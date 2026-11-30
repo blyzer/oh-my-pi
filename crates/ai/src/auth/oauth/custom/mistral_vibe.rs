@@ -2,7 +2,7 @@
 //! approves in the browser, polled until it yields an exchange token that is
 //! traded for a plain Mistral API key.
 
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use futures::{
 	FutureExt as _,
@@ -109,8 +109,8 @@ impl MistralVibeHandler {
 		}
 		Ok(SignIn {
 			process_id:  process_id.to_owned(),
-			sign_in_url: console_url(started.sign_in_url, &origin, "")?,
-			poll_url:    console_url(started.poll_url, &origin, API_PATH)?,
+			sign_in_url: console_url(&started.sign_in_url, &origin, "")?,
+			poll_url:    console_url(&started.poll_url, &origin, API_PATH)?,
 		})
 	}
 
@@ -206,6 +206,7 @@ impl MistralVibeHandler {
 			.map_err(|_| OAuthError::MalformedResponse)?;
 		let key = minted
 			.api_key
+			.as_deref()
 			.map(str::trim)
 			.filter(|key| !key.is_empty())
 			.ok_or(OAuthError::MalformedResponse)?;
@@ -239,10 +240,11 @@ fn classify(response: &OAuthHttpResponse, interval: Duration, max_retry_after: D
 	let Ok(answer) = serde_json::from_str::<PollResponse<'_>>(response.body.expose_secret()) else {
 		return Poll::Failed(OAuthError::MalformedResponse);
 	};
-	match answer.status {
+	match answer.status.as_ref() {
 		"pending" => Poll::Pending,
 		"completed" => answer
 			.exchange_token
+			.as_deref()
 			.map(str::trim)
 			.filter(|token| !token.is_empty())
 			.map_or(Poll::Terminal(OAuthError::MalformedResponse), |token| {
@@ -250,6 +252,12 @@ fn classify(response: &OAuthHttpResponse, interval: Duration, max_retry_after: D
 			}),
 		"expired" => Poll::Terminal(expired()),
 		"denied" => Poll::Terminal(OAuthError::AuthorizationDenied),
+		// The console's own failure report; its free-text `message` is deliberately not carried.
+		"error" => Poll::Terminal(OAuthError::Provider {
+			status:    response.status,
+			code:      OAuthProviderCode::ServerError,
+			retryable: false,
+		}),
 		_ => Poll::Terminal(OAuthError::MalformedResponse),
 	}
 }
@@ -306,19 +314,19 @@ struct StartRequest<'a> {
 #[derive(Deserialize)]
 struct StartResponse<'a> {
 	#[serde(borrow)]
-	process_id:  &'a str,
+	process_id:  Cow<'a, str>,
 	#[serde(borrow)]
-	sign_in_url: &'a str,
+	sign_in_url: Cow<'a, str>,
 	#[serde(borrow)]
-	poll_url:    &'a str,
+	poll_url:    Cow<'a, str>,
 }
 
 #[derive(Deserialize)]
 struct PollResponse<'a> {
 	#[serde(borrow)]
-	status:         &'a str,
+	status:         Cow<'a, str>,
 	#[serde(borrow)]
-	exchange_token: Option<&'a str>,
+	exchange_token: Option<Cow<'a, str>>,
 }
 
 #[derive(Serialize)]
@@ -330,7 +338,7 @@ struct ExchangeRequest<'a> {
 #[derive(Deserialize)]
 struct ExchangeResponse<'a> {
 	#[serde(borrow)]
-	api_key: Option<&'a str>,
+	api_key: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -504,6 +512,13 @@ mod tests {
 	async fn run(
 		steps: Vec<Step>,
 	) -> (Result<OAuthTokenSet, OAuthError>, Arc<ScriptedHttp>, Arc<TestClock>) {
+		run_with(spec(), steps).await
+	}
+
+	async fn run_with(
+		spec: OAuthCustomSpec,
+		steps: Vec<Step>,
+	) -> (Result<OAuthTokenSet, OAuthError>, Arc<ScriptedHttp>, Arc<TestClock>) {
 		let http = ScriptedHttp::new(steps);
 		let clock = Arc::new(TestClock { sleeps: Mutex::new(Vec::new()) });
 		let handler = MistralVibeHandler {
@@ -512,7 +527,7 @@ mod tests {
 			entropy: Arc::new(FixedEntropy),
 		};
 		let (_session, driver, _events) = default_login_channels(LoginSessionId::from("vibe"));
-		let result = handler.exchange(&spec(), &driver).await;
+		let result = handler.exchange(&spec, &driver).await;
 		(result, http, clock)
 	}
 
@@ -636,6 +651,126 @@ mod tests {
 		let (result, http, _) = run(vec![foreign]).await;
 		assert_eq!(result.expect_err("foreign poll URL"), OAuthError::InvalidUrl);
 		assert_eq!(http.urls(), vec![SIGN_IN]);
+	}
+
+	#[tokio::test]
+	async fn escaped_json_strings_in_the_start_response_are_accepted() {
+		let escaped = Step::Json(
+			200,
+			r#"{"process_id":"proc-1","sign_in_url":"https:\/\/console.example\/codestral\/cli\/authenticate?process_id=proc-1","poll_url":"https:\/\/console.example\/api\/vibe\/sign-in\/proc-1"}"#
+				.into(),
+		);
+		let (result, http, _) = run(vec![escaped, completed(), minted()]).await;
+		assert_eq!(
+			result
+				.expect("escaped sign-in")
+				.access_token
+				.expose_secret(),
+			"vibe-key"
+		);
+		assert_eq!(http.urls(), vec![SIGN_IN, POLL, EXCHANGE]);
+	}
+
+	#[tokio::test]
+	async fn console_reported_error_is_a_typed_failure_not_a_malformed_response() {
+		let (result, http, _) = run(vec![
+			started(),
+			Step::Json(200, r#"{"status":"error","message":"sign-in failed"}"#.into()),
+		])
+		.await;
+		assert_eq!(result.expect_err("console error"), OAuthError::Provider {
+			status:    200,
+			code:      OAuthProviderCode::ServerError,
+			retryable: false,
+		});
+		assert!(!http.urls().iter().any(|url| url == EXCHANGE));
+	}
+
+	#[tokio::test]
+	async fn expired_status_in_the_body_fails_like_an_http_410() {
+		let (result, http, _) =
+			run(vec![started(), Step::Json(200, r#"{"status":"expired"}"#.into())]).await;
+		assert_eq!(result.expect_err("expired"), OAuthError::Provider {
+			status:    410,
+			code:      OAuthProviderCode::ExpiredToken,
+			retryable: false,
+		});
+		assert!(!http.urls().iter().any(|url| url == EXCHANGE));
+	}
+
+	#[tokio::test]
+	async fn unknown_status_and_completion_without_a_token_are_malformed() {
+		let (unknown, ..) =
+			run(vec![started(), Step::Json(200, r#"{"status":"teleported"}"#.into())]).await;
+		assert_eq!(unknown.expect_err("unknown status"), OAuthError::MalformedResponse);
+
+		let (tokenless, http, _) =
+			run(vec![started(), Step::Json(200, r#"{"status":"completed"}"#.into())]).await;
+		assert_eq!(tokenless.expect_err("no exchange token"), OAuthError::MalformedResponse);
+		assert!(!http.urls().iter().any(|url| url == EXCHANGE));
+	}
+
+	#[tokio::test]
+	async fn polling_stops_at_the_catalog_bound_with_a_typed_error() {
+		let mut bounded = spec();
+		bounded.polling = Some(crate::auth::OAuthPollingSpec {
+			max_polls:        Some(2),
+			default_interval: Duration::from_secs(2),
+			max_interval:     Duration::from_secs(9),
+		});
+		let (result, http, clock) = run_with(bounded, vec![started(), pending(), pending()]).await;
+		assert_eq!(result.expect_err("bound"), OAuthError::PollingExhausted { polls: 2 });
+		assert_eq!(http.urls(), vec![SIGN_IN, POLL, POLL]);
+		assert_eq!(*clock.sleeps.lock(), vec![Duration::from_secs(2)]);
+	}
+
+	#[tokio::test]
+	async fn negative_or_non_numeric_retry_after_falls_back_to_the_normal_cadence() {
+		let (result, _, clock) = run(vec![
+			started(),
+			Step::Throttled(429, "retry-after", "-5"),
+			Step::Throttled(429, "retry-after", "soon"),
+			completed(),
+			minted(),
+		])
+		.await;
+		result.expect("sign-in survives odd Retry-After");
+		assert_eq!(*clock.sleeps.lock(), vec![Duration::from_secs(3), Duration::from_secs(3)]);
+	}
+
+	#[tokio::test]
+	async fn cancellation_interrupts_the_poll_sleep() {
+		struct BlockingClock;
+		impl OAuthClock for BlockingClock {
+			fn now(&self) -> SystemTime {
+				SystemTime::UNIX_EPOCH
+			}
+
+			fn sleep(&self, _: Duration) -> BoxFuture<'_, ()> {
+				futures::future::pending().boxed()
+			}
+		}
+
+		let http = ScriptedHttp::new(vec![started(), pending()]);
+		let handler = MistralVibeHandler {
+			http:    http.clone(),
+			clock:   Arc::new(BlockingClock),
+			entropy: Arc::new(FixedEntropy),
+		};
+		let (_session, driver, cancellation) =
+			default_login_channels(LoginSessionId::from("vibe-cancel"));
+		let task_spec = spec();
+		let task = tokio::spawn(async move { handler.exchange(&task_spec, &driver).await });
+		while http.urls().len() < 2 {
+			tokio::task::yield_now().await;
+		}
+		cancellation.cancel();
+		let result = tokio::time::timeout(Duration::from_secs(5), task)
+			.await
+			.expect("cancellation must end the blocked sleep")
+			.expect("join");
+		assert_eq!(result.expect_err("cancelled"), OAuthError::Cancelled);
+		assert_eq!(http.urls(), vec![SIGN_IN, POLL]);
 	}
 
 	#[tokio::test]
