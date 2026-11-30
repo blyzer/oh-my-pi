@@ -512,7 +512,7 @@ impl ExecHost {
 	}
 
 	/// The opt-in utility builtin names a shell built now registers.
-	fn extra_builtins(&self) -> Arc<[Str]> {
+	pub(crate) fn extra_builtins(&self) -> Arc<[Str]> {
 		Arc::clone(&self.inner.extra_builtins.lock())
 	}
 
@@ -1101,6 +1101,7 @@ impl ExecHost {
 			&serde_json::json!({ "command": source.text.as_str() }),
 			Path::new("/"),
 			Path::new("/"),
+			&[],
 		)
 		.map_or_else(Vec::new, |bash| admission::github_mutation_targets(&bash));
 		let source = if session.command_prefix.is_empty() {
