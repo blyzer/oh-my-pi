@@ -4743,10 +4743,7 @@ impl Host {
 				let Some(approval) = self.presenter.overlays.approval().cloned() else {
 					return;
 				};
-				let Some(choice) = act.chars().next().map(|value| value.to_ascii_lowercase()) else {
-					return;
-				};
-				if let Some(decision) = approval.decision(choice) {
+				if let Some(decision) = approval.action_decision(act.as_str()) {
 					let _ = self
 						.presenter
 						.commands
