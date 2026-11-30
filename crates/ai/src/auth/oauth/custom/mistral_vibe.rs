@@ -616,6 +616,29 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn failed_exchange_stores_no_key_even_when_the_body_carries_one() {
+		let (result, ..) =
+			run(vec![started(), completed(), Step::Json(500, r#"{"api_key":"leak"}"#.into())]).await;
+		assert!(matches!(result.expect_err("failed exchange"), OAuthError::Provider {
+			status: 500,
+			..
+		}));
+	}
+
+	#[tokio::test]
+	async fn poll_url_on_a_foreign_origin_is_refused_even_under_the_api_path() {
+		let foreign = Step::Json(
+			200,
+			format!(
+				r#"{{"process_id":"proc-1","sign_in_url":"{BROWSER}","poll_url":"https://evil.example/api/vibe/sign-in/proc-1"}}"#
+			),
+		);
+		let (result, http, _) = run(vec![foreign]).await;
+		assert_eq!(result.expect_err("foreign poll URL"), OAuthError::InvalidUrl);
+		assert_eq!(http.urls(), vec![SIGN_IN]);
+	}
+
+	#[tokio::test]
 	async fn urls_off_the_console_origin_are_refused_before_polling() {
 		let foreign = Step::Json(
 			200,
