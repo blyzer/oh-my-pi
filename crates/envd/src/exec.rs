@@ -6142,15 +6142,18 @@ mod tests {
 		}
 		let attached = process_request("unscoped-attached", root.path(), "true");
 		crate::tools::with_invocation_scope(false, async {
-			let error = host
-				.exec(script_request(&session, "true"), None)
-				.await
-				.err();
-			assert!(error.is_some(), "a shell call ran under the host's set");
-			let error = host.start_admitted_process(detached, None).await.err();
-			assert!(error.is_some(), "a detached process ran under the host's set");
-			let error = host.start_admitted_process(attached, None).await.err();
-			assert!(error.is_some(), "an attached process ran under the host's set");
+			let Err(error) = host.exec(script_request(&session, "true"), None).await else {
+				panic!("a shell call ran under the host's set");
+			};
+			assert!(matches!(error, ExecError::InvocationBuiltinsMissing), "{error:?}");
+			let Err(error) = host.start_admitted_process(detached, None).await else {
+				panic!("a detached process ran under the host's set");
+			};
+			assert!(matches!(error, ExecError::InvocationBuiltinsMissing), "{error:?}");
+			let Err(error) = host.start_admitted_process(attached, None).await else {
+				panic!("an attached process ran under the host's set");
+			};
+			assert!(matches!(error, ExecError::InvocationBuiltinsMissing), "{error:?}");
 		})
 		.await;
 	}
