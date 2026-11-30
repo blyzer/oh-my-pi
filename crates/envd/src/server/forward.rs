@@ -43,6 +43,7 @@ pub(in crate::server) async fn spawn_native_invocation(
 	acp: InvocationAcpBackends,
 	approvals: Option<OwnedApprovals>,
 	reflection: Option<OwnedReflection>,
+	admitted_builtins: Arc<[Str]>,
 	feed: omp_tool::InvocationFeed,
 	deadline: Duration,
 	params: IncomingParams<'static>,
@@ -247,7 +248,12 @@ pub(in crate::server) async fn spawn_native_invocation(
 			),
 		),
 	);
-	tokio::spawn(InvocationPins::scope(pins, invocation));
+	// The shell calls the tool issues run under the builtin set its admission
+	// analysed (ADR 0054), not the host's set when they reach the shell.
+	tokio::spawn(InvocationPins::scope(
+		pins,
+		with_invocation_builtins(admitted_builtins, invocation),
+	));
 	let _ = start.recv_async().await;
 }
 

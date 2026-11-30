@@ -41,6 +41,7 @@ tokio::task_local! {
 	static ACP_BACKENDS: InvocationAcpBackends;
 	static INVOCATION_APPROVALS: Option<OwnedApprovals>;
 	static INVOCATION_REFLECTION: Option<OwnedReflection>;
+	static INVOCATION_BUILTINS: Option<Arc<[Str]>>;
 }
 /// Session-owned edit repair capability scoped to one native invocation.
 #[derive(Clone, Default)]
@@ -524,6 +525,22 @@ pub(crate) async fn with_invocation_reflection<T>(
 	future: impl Future<Output = T>,
 ) -> T {
 	INVOCATION_REFLECTION.scope(reflection, future).await
+}
+
+/// Runs one native tool stream with the opt-in builtin set its admission
+/// analysed (ADR 0054), so the shell calls it issues run under that set.
+pub(crate) async fn with_invocation_builtins<T>(
+	builtins: Arc<[Str]>,
+	future: impl Future<Output = T>,
+) -> T {
+	INVOCATION_BUILTINS.scope(Some(builtins), future).await
+}
+
+/// Returns the opt-in builtin set admission analysed the current native
+/// invocation under; `None` outside one, where a shell call is checked
+/// against the host's current set.
+pub(crate) fn invocation_builtins() -> Option<Arc<[Str]>> {
+	INVOCATION_BUILTINS.try_with(Clone::clone).ok().flatten()
 }
 
 /// Which editor binding governs the current call.

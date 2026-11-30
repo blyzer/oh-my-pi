@@ -1135,7 +1135,7 @@ mod tests {
 				.await
 				.expect("session opens");
 			let (_, run) = exec
-				.exec_relayed(script(&opened.session), None, Some(owner), None, None)
+				.exec_relayed(script(&opened.session), None, Some(owner), None, None, None)
 				.await
 				.expect("owned script starts");
 			let (outcome, exit_code, output) = settle(run).await;

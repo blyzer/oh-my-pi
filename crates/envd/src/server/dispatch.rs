@@ -967,7 +967,7 @@ impl EnvServer {
 				let reflection = connection.owned_reflection(frame.request_id);
 				match self
 					.exec
-					.exec_relayed(request, None, owner, approvals, reflection)
+					.exec_relayed(request, None, owner, approvals, reflection, None)
 					.await
 				{
 					Ok((started, run)) => {
@@ -3750,6 +3750,7 @@ impl EnvServer {
 				acp_context,
 				approvals,
 				reflection,
+				Arc::clone(&enabled_builtins),
 				feed,
 				deadline,
 				params,

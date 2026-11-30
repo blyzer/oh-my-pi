@@ -455,6 +455,7 @@ impl ShellExec for ShellExecHost {
 				request.owner,
 				tools::invocation_approvals(),
 				tools::invocation_reflection(),
+				tools::invocation_builtins(),
 			)
 			.await
 			.map_err(|error| resource_fault("run", error))?;

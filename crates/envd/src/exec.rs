@@ -1062,7 +1062,7 @@ impl ExecHost {
 		timeout: Option<Duration>,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		self
-			.exec_controlled(request, timeout, CommandIssuer::default())
+			.exec_controlled(request, timeout, CommandIssuer::default(), None)
 			.await
 	}
 
@@ -1077,9 +1077,15 @@ impl ExecHost {
 		owner: Option<Str>,
 		approvals: Option<OwnedApprovals>,
 		reflection: Option<OwnedReflection>,
+		admitted_builtins: Option<Arc<[Str]>>,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		self
-			.exec_controlled(request, timeout, CommandIssuer { owner, approvals, reflection })
+			.exec_controlled(
+				request,
+				timeout,
+				CommandIssuer { owner, approvals, reflection },
+				admitted_builtins,
+			)
 			.await
 	}
 
@@ -1088,6 +1094,7 @@ impl ExecHost {
 		mut request: ExecRequest,
 		timeout: Option<Duration>,
 		issuer: CommandIssuer,
+		admitted_builtins: Option<Arc<[Str]>>,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		let session = self
 			.inner
@@ -1096,9 +1103,11 @@ impl ExecHost {
 			.get(&request.session)
 			.cloned()
 			.ok_or(ExecError::SessionNotFound)?;
-		// Admission analysed this call under the host's current builtin set; a
-		// shell built under another set would run it differently.
-		if *session.extra_builtins != *self.extra_builtins() {
+		// Admission analysed this call under `admitted_builtins` (a call no
+		// admission analysed: the host's current set); a shell built under
+		// another set would run it differently.
+		let admitted = admitted_builtins.unwrap_or_else(|| self.extra_builtins());
+		if !same_builtin_set(&session.extra_builtins, &admitted) {
 			return Err(ExecError::StaleSessionBuiltins);
 		}
 		let source = request
@@ -1320,6 +1329,7 @@ impl ExecHost {
 				},
 				timeout,
 				CommandIssuer::default(),
+				None,
 			)
 			.await;
 		let (started, run) = match executed {
@@ -3794,6 +3804,12 @@ fn phase_for_state(state: i32) -> ProcessPhase {
 	}
 }
 
+/// Compares two opt-in builtin sets as sets: order and duplicates do not
+/// matter.
+fn same_builtin_set(left: &[Str], right: &[Str]) -> bool {
+	left.iter().all(|name| right.contains(name)) && right.iter().all(|name| left.contains(name))
+}
+
 /// Detached scripts re-enter this executable as a hidden in-process shell
 /// child (ADR 0028): never `/bin/sh`, never `cmd.exe`.
 ///
@@ -5953,6 +5969,71 @@ mod tests {
 	async fn session_opened_without_chmod_refuses_after_the_host_enables_it() {
 		let error = session_exec_after_reconfigure(&[], &["chmod"]).await;
 		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
+	}
+
+	/// ADR 0054: the guard compares the session's set with the set admission
+	/// analysed (`admitted`), or with the host's current set for a call no
+	/// admission analysed, whatever the host's set was when the session opened.
+	async fn session_exec_under(
+		open_with: &[&str],
+		then: &[&str],
+		admitted: Option<&[&str]>,
+	) -> Result<(), ExecError> {
+		let root = tempfile::tempdir().expect("workspace creates");
+		let host = ExecHost::default();
+		let settings = |names: &[&str]| ShellSettings {
+			builtins_extra: names.iter().copied().map(Str::from).collect(),
+			..Default::default()
+		};
+		host.configure_shell(&settings(open_with));
+		let session = host
+			.open_session(OpenSessionRequest {
+				cwd_uri: Url::from_directory_path(root.path())
+					.expect("root URI")
+					.to_string(),
+				..OpenSessionRequest::default()
+			})
+			.await
+			.expect("session opens")
+			.session;
+		host.configure_shell(&settings(then));
+		let request = script_request(&session, "true");
+		let executed = match admitted {
+			Some(admitted) => {
+				let admitted: Arc<[Str]> = admitted.iter().copied().map(Str::from).collect();
+				host
+					.exec_relayed(request, None, None, None, None, Some(admitted))
+					.await
+			},
+			None => host.exec(request, None).await,
+		};
+		executed.map(drop)
+	}
+
+	#[tokio::test]
+	async fn session_opened_with_chmod_refuses_a_call_admitted_without_it() {
+		let error = session_exec_under(&["chmod"], &["chmod"], Some(&[]))
+			.await
+			.expect_err("a call admitted without chmod ran in a chmod shell");
+		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn session_opened_without_chmod_refuses_a_call_admitted_with_it() {
+		let error = session_exec_under(&[], &[], Some(&["chmod"]))
+			.await
+			.expect_err("a call admitted with chmod ran in a shell without it");
+		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn builtin_sets_compare_without_order_or_duplicates() {
+		session_exec_under(&["chmod", "sd"], &["chmod", "sd"], Some(&["sd", "chmod", "chmod"]))
+			.await
+			.expect("the admitted set equals the session set");
+		session_exec_under(&["chmod", "sd"], &["sd", "chmod", "chmod"], None)
+			.await
+			.expect("the host set equals the session set");
 	}
 
 	/// ADR 0028: configured host shell executables and `-c` arguments are not
