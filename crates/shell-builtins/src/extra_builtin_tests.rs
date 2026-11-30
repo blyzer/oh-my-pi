@@ -20,7 +20,8 @@ use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 
 use crate::{
 	chmod::Chmod,
-	host::{Host, ScopedPathPolicy, run_util_with_policy},
+	cp::Cp,
+	host::{Host, ScopedPathPolicy, run_util, run_util_with_policy},
 	rmdir::Rmdir,
 	sd::Sd,
 	support::atomic_write,
@@ -520,5 +521,212 @@ impl PathPolicy for SwapPolicy {
 			.custom_flags(libc::O_NOFOLLOW)
 			.mode(request.create_mode);
 		options.open(path).map_err(OpenError::from)
+	}
+}
+
+/// ADR 0054 slice 4: `cp` onto a write-denied destination fails and changes
+/// nothing, whether the destination is new, existing, or named through its
+/// directory.
+#[test]
+fn cp_refuses_a_write_denied_destination() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("allowed/src"), b"new").expect("src");
+	fs::write(tree.root.join("denied/old"), b"old").expect("old");
+	let policy = Arc::new(WriteScope(tree.root.join("allowed")));
+	for argv in
+		[["allowed/src", "denied/new"], ["allowed/src", "denied/old"], ["allowed/src", "denied"]]
+	{
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}: {}", capture.err());
+		assert!(capture.err().contains("sandbox denied write"), "{argv:?}: {}", capture.err());
+	}
+	assert!(!tree.root.join("denied/new").exists(), "a new destination is not created");
+	assert!(!tree.root.join("denied/src").exists(), "nor one named through its directory");
+	assert_eq!(fs::read(tree.root.join("denied/old")).expect("old"), b"old");
+	assert_eq!(temp_names(&tree.root.join("denied")), Vec::<String>::new());
+}
+
+/// Defect (a) of slice 3: the file `cp` creates is never wider than the
+/// destination's final mode, not even before its contents are written. The
+/// policy reads the mode from the new descriptor the moment it exists.
+#[test]
+fn cp_creates_its_destination_no_wider_than_its_final_mode() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"secret").expect("src");
+	set_mode(&allowed.join("src"), 0o600);
+	let policy = Arc::new(CreationModes::new(&allowed));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/dst"], "", &tree.root, policy.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(allowed.join("dst")).expect("dst"), b"secret");
+	assert_eq!(mode_of(&allowed.join("dst")), 0o600);
+	let seen = policy.seen.lock().expect("seen");
+	assert!(!seen.is_empty(), "the destination is created through the policy");
+	for (path, mode) in seen.iter() {
+		assert_eq!(mode & !0o600, 0, "{} was created {mode:o}, wider than 600", path.display());
+	}
+}
+
+/// Defect (c) of slice 3: when the copy fails after its temporary file exists
+/// (here the rename meets a directory put in the destination's place), no
+/// temporary or partial file remains.
+#[test]
+fn cp_removes_its_temporary_file_when_the_copy_fails() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"contents").expect("src");
+	let policy = Arc::new(BlockAfterTemp::new(&allowed, allowed.join("dst")));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/dst"], "", &tree.root, policy.clone());
+	assert!(policy.fired.load(Ordering::SeqCst), "the temporary file was created");
+	assert_eq!(code, 1, "{}", capture.err());
+	assert_eq!(temp_names(&allowed), Vec::<String>::new(), "no temporary file remains");
+	assert_eq!(fs::read(allowed.join("dst/keep")).expect("keep"), b"keep");
+}
+
+/// Defect (g) of slice 3: `cp` onto the same file, by name, through a hard
+/// link or through its directory, is refused and changes nothing.
+#[test]
+fn cp_onto_the_same_file_is_refused() {
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("f"), b"keep").expect("f");
+	fs::hard_link(allowed.join("f"), allowed.join("g")).expect("hard link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	for argv in [["allowed/f", "allowed/f"], ["allowed/f", "allowed/g"], ["allowed/f", "allowed"]] {
+		let (code, capture) = run_util_with_policy::<Cp>(&argv, "", &tree.root, policy.clone());
+		assert_eq!(code, 1, "{argv:?}");
+		assert!(capture.err().contains("are the same file"), "{argv:?}: {}", capture.err());
+	}
+	assert_eq!(fs::read(allowed.join("f")).expect("f"), b"keep");
+	let inode = |name: &str| fs::metadata(allowed.join(name)).expect("metadata").ino();
+	assert_eq!(inode("f"), inode("g"), "the hard link is intact");
+	assert_eq!(temp_names(&allowed), Vec::<String>::new());
+}
+
+/// Defect (g) of slice 3: a destination that is a symbolic link is replaced,
+/// never written through, so its target outside the root is unchanged.
+#[test]
+fn cp_does_not_follow_a_destination_link() {
+	let tree = Tree::new();
+	let outside_dir = tempfile::tempdir().expect("outside");
+	let outside = outside_dir
+		.path()
+		.canonicalize()
+		.expect("canonical outside");
+	fs::write(outside.join("target"), b"outside").expect("target");
+	let allowed = tree.root.join("allowed");
+	fs::write(allowed.join("src"), b"new").expect("src");
+	std::os::unix::fs::symlink(outside.join("target"), allowed.join("link")).expect("link");
+	let policy = Arc::new(WriteScope(allowed.clone()));
+	let (code, capture) =
+		run_util_with_policy::<Cp>(&["allowed/src", "allowed/link"], "", &tree.root, policy);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(outside.join("target")).expect("target"), b"outside");
+	let link = fs::symlink_metadata(allowed.join("link")).expect("replaced");
+	assert!(link.file_type().is_file(), "the link itself is replaced");
+	assert_eq!(fs::read(allowed.join("link")).expect("copy"), b"new");
+}
+
+/// Defect (g) of slice 3 and ADR 0054 D5: `cp` writes to no device but
+/// `/dev/null`.
+#[test]
+fn cp_refuses_every_device_but_dev_null() {
+	let dir = tempfile::tempdir().expect("workspace");
+	let root = dir.path().canonicalize().expect("canonical workspace");
+	fs::write(root.join("src"), b"x").expect("src");
+	let (code, capture) = run_util::<Cp>(&["src", "/dev/zero"], "", root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("refusing to write to device '/dev/zero'"),
+		"{}",
+		capture.err()
+	);
+	let (code, capture) = run_util::<Cp>(&["src", "/dev/null"], "", root);
+	assert_eq!((code, capture.err()), (0, String::new()));
+}
+
+/// A [`WriteScope`] that records the permission bits of every file its `open`
+/// creates, read from the new descriptor before anything is written to it.
+struct CreationModes {
+	scope: WriteScope,
+	seen:  std::sync::Mutex<Vec<(PathBuf, u32)>>,
+}
+
+impl CreationModes {
+	fn new(root: &Path) -> Self {
+		Self { scope: WriteScope(root.to_path_buf()), seen: std::sync::Mutex::default() }
+	}
+}
+
+impl PathPolicy for CreationModes {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		let existed = path.symlink_metadata().is_ok();
+		let file = self.scope.open(path, request)?;
+		if !existed {
+			let mode = file
+				.metadata()
+				.map_err(OpenError::from)?
+				.permissions()
+				.mode() & 0o7777;
+			self
+				.seen
+				.lock()
+				.expect("seen")
+				.push((path.to_path_buf(), mode));
+		}
+		Ok(file)
+	}
+}
+
+/// A [`WriteScope`] that puts a non-empty directory at `blocker` once a
+/// hidden (temporary) file is created beside it, so the rename that would
+/// finish a copy to `blocker` fails after its temporary file exists.
+struct BlockAfterTemp {
+	scope:   WriteScope,
+	blocker: PathBuf,
+	fired:   AtomicBool,
+}
+
+impl BlockAfterTemp {
+	fn new(root: &Path, blocker: PathBuf) -> Self {
+		Self { scope: WriteScope(root.to_path_buf()), blocker, fired: AtomicBool::new(false) }
+	}
+}
+
+impl PathPolicy for BlockAfterTemp {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		self.scope.check_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		let file = self.scope.open(path, request)?;
+		let hidden = path
+			.file_name()
+			.is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+		if request.access == PathAccess::CreateNew
+			&& hidden
+			&& path.parent() == self.blocker.parent()
+			&& !self.fired.swap(true, Ordering::SeqCst)
+		{
+			fs::create_dir(&self.blocker).expect("blocker");
+			fs::write(self.blocker.join("keep"), b"keep").expect("keep");
+		}
+		Ok(file)
 	}
 }

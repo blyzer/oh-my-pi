@@ -14,6 +14,9 @@ including:
   retained Copyright (c) 2018 Gregory notice;
 * the UTF-8 decoder in `wc`, with its retained
   Copyright (c) Simon Sapin and many others notice; and
+* `cp` (ADR 0054 slice 4), an independent port of the upstream `pi-builtins`
+  `cp`, which derives from uutils coreutils (MIT,
+  Copyright (c) uutils developers); and
 * utilities ported from earlier `pi-shell` in-process implementations.
 
 The identified upstream code is distributed under the MIT License. The

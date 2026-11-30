@@ -193,7 +193,7 @@ mod read_only_denial {
 	use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 
 	use super::{Fixture, SECRET};
-	use crate::{chmod::Chmod, host::run_util_with_policy, sd::Sd};
+	use crate::{chmod::Chmod, cp::Cp, host::run_util_with_policy, sd::Sd};
 
 	struct ReadDeny(PathBuf);
 
@@ -290,6 +290,24 @@ mod read_only_denial {
 			.filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
 			.count();
 		assert_eq!(leftovers, 0, "no temporary file is left");
+	}
+
+	/// Defect (d) of slice 3: `cp` reads its source through the read policy;
+	/// a refused source prints nothing and creates no destination.
+	#[test]
+	fn cp_honours_the_read_policy() {
+		let fixture = fixture();
+		for argv in [["hidden/secret", "copy"], ["hidden/secret", "mirror"]] {
+			let (code, capture) =
+				run_util_with_policy::<Cp>(&argv, "", &fixture.root, policy(&fixture));
+			assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		}
+		assert!(!fixture.root.join("copy").exists(), "no destination is created");
+		assert_eq!(
+			fs::read_to_string(fixture.root.join("mirror/secret")).expect("mirror"),
+			format!("{SECRET}\n"),
+			"an existing destination is unchanged"
+		);
 	}
 
 	#[test]

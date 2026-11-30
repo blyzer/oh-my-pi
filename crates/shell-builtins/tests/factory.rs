@@ -124,12 +124,13 @@ fn validation_rejects_the_first_unknown_name() {
 	);
 }
 
-/// ADR 0054 slice 3: `rmdir`, `chmod` (unix) and `sd` are the offered names,
-/// and each registers alone when it is the only name enabled.
+/// ADR 0054 slices 3 and 4: `chmod`, `cp`, `rmdir` and `sd` are the offered
+/// names on unix and none is offered elsewhere (D4, O2); each registers alone
+/// when it is the only name enabled.
 #[test]
-fn slice_three_offers_rmdir_chmod_and_sd() {
+fn slices_three_and_four_offer_chmod_cp_rmdir_and_sd_on_unix_only() {
 	let expected: &[&str] = if cfg!(unix) {
-		&["chmod", "rmdir", "sd"]
+		&["chmod", "cp", "rmdir", "sd"]
 	} else {
 		&[]
 	};

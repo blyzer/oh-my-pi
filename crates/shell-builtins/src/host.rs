@@ -302,6 +302,34 @@ impl Host {
 		open_resolved_write(self.path_policy.as_deref(), &path, access)
 	}
 
+	/// [`Host::open_write`] creating a new file with `create_mode` (before
+	/// the umask) instead of `0o666`.
+	///
+	/// A writer that must never expose its contents beyond a final mode passes
+	/// a mode no wider than that one, so the file is narrow from the moment it
+	/// exists rather than narrowed after the fact.
+	#[cfg(unix)]
+	pub fn open_write_with_mode(
+		&self,
+		path: impl AsRef<Path>,
+		access: PathAccess,
+		create_mode: u32,
+	) -> io::Result<File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		let path = resolve_against(&self.cwd, path.as_ref());
+		match self.path_policy.as_deref() {
+			Some(policy) => policy
+				.open(&path, OpenRequest { access, create_mode })
+				.map_err(io::Error::from),
+			None => {
+				let mut options = File::options();
+				access_options(&mut options, access);
+				options.mode(create_mode).open(&path)
+			},
+		}
+	}
+
 	/// Reads a whole file through [`Host::open_read`].
 	pub fn read_file(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		read_all(self.open_read(path)?)
@@ -809,6 +837,12 @@ pub(crate) fn open_resolved_write(
 
 fn open_access(path: &Path, access: PathAccess) -> io::Result<File> {
 	let mut options = File::options();
+	access_options(&mut options, access);
+	options.open(path)
+}
+
+/// The open flags `access` stands for.
+fn access_options(options: &mut std::fs::OpenOptions, access: PathAccess) {
 	match access {
 		PathAccess::Read => options.read(true),
 		PathAccess::CreateNew => options.write(true).create_new(true),
@@ -817,7 +851,6 @@ fn open_access(path: &Path, access: PathAccess) -> io::Result<File> {
 		PathAccess::ReadWrite => options.read(true).write(true).create(true),
 		PathAccess::Write => options.write(true).create(true),
 	};
-	options.open(path)
 }
 
 /// A destination-aware buffered writer for utility output.
