@@ -355,6 +355,25 @@ fn verdict_text(verdict: &pb::Verdict) -> String {
 /// The production tools on an unsandboxed host, served to one application
 /// connection whose explicit `yolo` admits every call.
 async fn unconfined_tools() -> (EnvClient, Arc<EnvServer>, tempfile::TempDir, tempfile::TempDir) {
+	let (server, root, state) = unconfined_server().await;
+	let (client, transport) = EnvClient::in_process(64);
+	client.set_admitter(AllowAdmission);
+	let host = Arc::clone(&server);
+	tokio::spawn(async move { host.serve_in_process(transport).await });
+	client
+		.hello(pb::ClientHello {
+			client: "native-parts".to_owned(),
+			schema_rev: omp_proto::SCHEMA_REV,
+			approval_mode: pb::ApprovalMode::Yolo as i32,
+			..pb::ClientHello::default()
+		})
+		.await
+		.expect("hello");
+	(client, server, root, state)
+}
+
+/// The production tools on an unsandboxed host, before any connection.
+async fn unconfined_server() -> (Arc<EnvServer>, tempfile::TempDir, tempfile::TempDir) {
 	let root = tempfile::tempdir().expect("workspace");
 	let state = tempfile::tempdir().expect("state");
 	let con = Arc::new(Ctx::new());
@@ -381,20 +400,7 @@ async fn unconfined_tools() -> (EnvClient, Arc<EnvServer>, tempfile::TempDir, te
 		&SandboxSettings { mode: ExecSandboxMode::Off, ..SandboxSettings::default() },
 		root.path(),
 	);
-	let (client, transport) = EnvClient::in_process(64);
-	client.set_admitter(AllowAdmission);
-	let host = Arc::clone(&server);
-	tokio::spawn(async move { host.serve_in_process(transport).await });
-	client
-		.hello(pb::ClientHello {
-			client: "native-parts".to_owned(),
-			schema_rev: omp_proto::SCHEMA_REV,
-			approval_mode: pb::ApprovalMode::Yolo as i32,
-			..pb::ClientHello::default()
-		})
-		.await
-		.expect("hello");
-	(client, server, root, state)
+	(server, root, state)
 }
 
 /// ADR 0054 3a: a bash call runs under the builtin set dispatch snapshotted
@@ -424,6 +430,82 @@ async fn bash_runs_under_the_builtin_set_dispatch_snapshotted() {
 	assert!(verdict.is_error, "a call admitted under {{}} ran in a {{chmod}} shell: {text:?}");
 	assert!(!text.contains("admitted-builtins-ran"), "the command ran: {text:?}");
 	assert!(text.contains("reopen the session"), "not the stale-set refusal: {text:?}");
+}
+
+/// ADR 0054 3a: a background bash job (`async`) starts under the builtin
+/// set dispatch snapshotted. The host's set changes to `{chmod}` after the
+/// call is accepted, so the job's private session opens under `{chmod}`
+/// and the job is refused instead of running under a set admission did not
+/// analyse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_bash_starts_under_the_builtin_set_dispatch_snapshotted() {
+	let (client, server, _root, _state) = unconfined_tools().await;
+	assert!(server.exec.extra_builtins().is_empty());
+	let verdict = invoke_to_verdict_after(
+		&client,
+		&server,
+		"bash-background-builtins",
+		"bash",
+		serde_json::json!({"command": "printf background-builtins-ran", "async": true}),
+		|| {
+			server.exec.configure_shell(&ShellSettings {
+				builtins_extra: vec![sf!("chmod")],
+				..ShellSettings::default()
+			});
+		},
+	)
+	.await;
+	let text = verdict_text(&verdict);
+	assert!(verdict.is_error, "a job admitted under {{}} started in a {{chmod}} shell: {text:?}");
+	assert!(text.contains("reopen the session"), "not the stale-set refusal: {text:?}");
+}
+
+/// A policy refusing any bash call whose analysed writes leave the
+/// workspace; records, per query, whether they did.
+#[derive(Clone, Default)]
+struct OutsideWriteRefusal(Arc<Mutex<Vec<bool>>>);
+
+impl omp_env::Admitter for OutsideWriteRefusal {
+	type Future<'client> = std::future::Ready<pb::Admission>;
+
+	fn admit(&self, query: pb::AdmitInvocation) -> Self::Future<'_> {
+		let outside = query
+			.bash
+			.as_ref()
+			.is_some_and(|bash| bash.writes.iter().any(|write| write.outside_workspace));
+		self.0.lock().push(outside);
+		std::future::ready(pb::Admission {
+			invocation_id: query.invocation_id,
+			allow: !outside,
+			..pb::Admission::default()
+		})
+	}
+}
+
+/// ADR 0054 3a: dispatch's gate analyses a bash call under the builtin set
+/// it snapshotted. With `chmod` enabled, `chmod -R a+w ../x` writes outside
+/// the workspace and the policy denies it, although the host's set goes
+/// back to `{}` after the call is accepted and before its arguments commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_gate_analyses_bash_under_the_builtin_snapshot() {
+	let (server, _root, _state) = unconfined_server().await;
+	let extra = |names: Vec<Str>| ShellSettings { builtins_extra: names, ..ShellSettings::default() };
+	server.exec.configure_shell(&extra(vec![sf!("chmod")]));
+	let admissions = OutsideWriteRefusal::default();
+	let (client, serving) =
+		scoped_probe_client(&server, pb::ApprovalMode::AlwaysAsk, admissions.clone()).await;
+	let verdict = invoke_to_verdict_after(
+		&client,
+		&server,
+		"bash-outside-chmod",
+		"bash",
+		serde_json::json!({"command": "chmod -R a+w ../x"}),
+		|| server.exec.configure_shell(&extra(Vec::new())),
+	)
+	.await;
+	assert_eq!(*admissions.0.lock(), [true], "the gate missed chmod's outside write");
+	assert!(verdict.is_error, "the outside write ran: {}", String::from_utf8_lossy(&verdict.json));
+	serving.abort();
 }
 
 /// A native tool's verdict carries the model-facing parts its own
