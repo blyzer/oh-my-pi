@@ -37,6 +37,7 @@ bytecount = { version = "0.6", features = ["runtime-dispatch-simd"] }
 bytes = { version = "1.12.1", features = ["serde"] }
 bytes-utils = { version = "0.1.4", features = ["serde"] }
 bytemuck = { version = "1.25", features = ["derive"] }
+bzip2 = "0.6"
 cap-std = "4"
 cfb = "0.14"
 candle-core = { version = "0.11", features = ["metal"] }
@@ -101,6 +102,7 @@ landlock = "0.4.7"
 libc = "0.2"
 linkme = "0.3"
 lscolors = { version = "0.21", default-features = false, features = ["gnu_legacy"] }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder", "xz"] }
 memchr = "2"
 md-5 = "0.10"
 miette = { version = "7.6.0", features = ["fancy"] }
@@ -241,6 +243,7 @@ strum = { version = "0.28", features = ["derive"] }
 syn = { version = "2", features = ["full"] }
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy", "yaml-load"] }
 swash = "0.2"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 thiserror = "2.0.20"
 # Not used directly: pins tinyvec to 1.12.0 because 1.13.0 was published broken

@@ -81,6 +81,8 @@ mod sponge;
 mod stat;
 mod tac;
 mod tail;
+#[cfg(all(unix, feature = "cap-shell-archive"))]
+mod tar;
 mod tee;
 mod touch;
 mod tr;

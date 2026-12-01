@@ -41,6 +41,8 @@ cap-browser = ["omp-envd/cap-browser", "omp-driver/cap-browser"]
 cap-media = ["omp-envd/cap-media"]
 cap-forge = ["omp-envd/cap-forge", "omp-chat/cap-forge", "omp-tools/cap-forge"]
 cap-ci = ["omp-envd/cap-ci", "omp-chat/cap-ci", "omp-tools/cap-ci"]
+# ADR 0054 slice 6: forwards the `tar` builtin and its codecs to the environment host.
+cap-shell-archive = ["omp-envd/cap-shell-archive"]
 gui = ["dep:omp-gui"]
 local-all = [
 	"local-applefm",

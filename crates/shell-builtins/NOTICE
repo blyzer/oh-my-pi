@@ -19,7 +19,10 @@ including:
   Copyright (c) uutils developers);
 * `dd` (ADR 0054 slice 5), an independent port of the upstream `pi-builtins`
   `dd`, which derives from uutils coreutils (MIT,
-  Copyright (c) uutils developers); and
+  Copyright (c) uutils developers);
+* `tar` (ADR 0054 slice 6), an independent port of the upstream `pi-builtins`
+  `tar`; original work under the workspace MIT license, with the `tar`,
+  `bzip2` and `lzma-rust2` crates behind `cap-shell-archive`; and
 * utilities ported from earlier `pi-shell` in-process implementations.
 
 The identified upstream code is distributed under the MIT License. The

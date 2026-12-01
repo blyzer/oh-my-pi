@@ -11,6 +11,10 @@ description = "In-process builtins and the standalone omp-sh shell"
 [lints]
 workspace = true
 
+[features]
+# ADR 0054 slice 6: the `tar` builtin and its compression codecs (gzip, bzip2, xz, zstd).
+cap-shell-archive = ["dep:bzip2", "dep:flate2", "dep:lzma-rust2", "dep:tar", "dep:zstd"]
+
 [dependencies]
 bytes.workspace = true
 argmax.workspace = true
@@ -84,6 +88,11 @@ sha3.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 nix.workspace = true
+bzip2 = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+lzma-rust2 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

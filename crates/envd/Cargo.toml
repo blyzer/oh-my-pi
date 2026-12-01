@@ -20,6 +20,8 @@ cap-browser = ["dep:omp-webview", "dep:tokio-tungstenite", "omp-tools/cap-browse
 cap-media = ["dep:omp-audio", "omp-tools/cap-media"]
 cap-forge = ["dep:omp-forge", "dep:omp-forge-delegated", "omp-tools/cap-forge"]
 cap-ci = ["dep:omp-ci", "dep:omp-ci-delegated", "omp-tools/cap-ci"]
+# ADR 0054 slice 6: the opt-in `tar` builtin and its codecs (forwarded to omp-shell-builtins).
+cap-shell-archive = ["omp-shell-builtins/cap-shell-archive"]
 
 [dependencies]
 async-stream.workspace = true

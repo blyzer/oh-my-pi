@@ -106,8 +106,10 @@ pub const ALL_EXTRAS: &str = "all";
 /// builtins; the factory tests enforce that. A build that lacks a port's cargo
 /// feature or platform leaves its name out: `chmod`, `cp`, `dd`, `rmdir` and
 /// `sd` are unix-only until a Windows owner exists (ADR 0054 D4, O2).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "cap-shell-archive")))]
 pub const OFFERED_EXTRAS: &[&str] = &["chmod", "cp", "dd", "rmdir", "sd"];
+#[cfg(all(unix, feature = "cap-shell-archive"))]
+pub const OFFERED_EXTRAS: &[&str] = &["chmod", "cp", "dd", "rmdir", "sd", "tar"];
 /// Names [`extra_builtins`] can register in this build; none off unix.
 #[cfg(not(unix))]
 pub const OFFERED_EXTRAS: &[&str] = &[];
@@ -177,6 +179,8 @@ fn extra_registration<SE: omp_shell::ShellExtensions>(
 		"dd" => Some(dd::dd_builtin::<SE>()),
 		#[cfg(unix)]
 		"rmdir" => Some(rmdir::rmdir_builtin::<SE>()),
+		#[cfg(all(unix, feature = "cap-shell-archive"))]
+		"tar" => Some(tar::tar_builtin::<SE>()),
 		#[cfg(unix)]
 		"sd" => Some(sd::sd_builtin::<SE>()),
 		_ => None,
