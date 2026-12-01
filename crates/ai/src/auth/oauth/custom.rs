@@ -15,6 +15,7 @@ mod mistral_vibe;
 mod muse_code;
 mod openrouter;
 mod perplexity;
+mod snowflake;
 mod zai;
 
 pub(super) fn register_all(
@@ -33,5 +34,6 @@ pub(super) fn register_all(
 	muse_code::register(dispatcher, http.clone(), clock.clone())?;
 	openrouter::register(dispatcher, http.clone(), clock.clone())?;
 	perplexity::register(dispatcher, http.clone(), clock.clone())?;
+	snowflake::register(dispatcher, http.clone(), clock.clone())?;
 	zai::register(dispatcher, http, clock)
 }

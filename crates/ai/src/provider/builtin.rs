@@ -390,6 +390,7 @@ pub struct ProductionDependencies {
 	credential_shapers:   Arc<CredentialShaperRegistry>,
 	azure_endpoint:       Option<AzureEndpointConfig>,
 	cloudflare_gateway:   Option<CloudflareGatewayConfig>,
+	snowflake_account:    Option<crate::provider::snowflake::SnowflakeAccountConfig>,
 	usage_manager:        Option<ConsoleUsageManager>,
 	settings:             InferenceSettings,
 	provider_admission:   Arc<BTreeMap<ProviderId, AdmissionController>>,
@@ -409,6 +410,15 @@ impl ProductionDependencies {
 	/// Installs validated Cloudflare AI Gateway coordinates.
 	pub fn with_cloudflare_gateway(mut self, gateway: Option<CloudflareGatewayConfig>) -> Self {
 		self.cloudflare_gateway = gateway;
+		self
+	}
+
+	/// Installs validated Snowflake account coordinates (ADR 0059 D2).
+	pub fn with_snowflake_account(
+		mut self,
+		account: Option<crate::provider::snowflake::SnowflakeAccountConfig>,
+	) -> Self {
+		self.snowflake_account = account;
 		self
 	}
 
@@ -447,6 +457,7 @@ impl ProductionDependencies {
 			credential_shapers,
 			azure_endpoint: None,
 			cloudflare_gateway: None,
+			snowflake_account: None,
 			usage_manager: None,
 			settings: InferenceSettings::default(),
 			provider_admission: Arc::new(BTreeMap::new()),
@@ -805,6 +816,7 @@ impl RouteComposer for ProductionRouteComposer {
 			codec,
 			azure_endpoint: self.dependencies.azure_endpoint.clone(),
 			cloudflare_gateway: self.dependencies.cloudflare_gateway.clone(),
+			snowflake_account: self.dependencies.snowflake_account.clone(),
 			regional_route,
 			// `ai_provider_timeout_seconds` is the operator's ceiling and wins
 			// outright. The ambient dependency default only applies when no
@@ -1379,6 +1391,7 @@ struct RouteEncoder {
 	codec:              Arc<dyn Codec>,
 	azure_endpoint:     Option<AzureEndpointConfig>,
 	cloudflare_gateway: Option<CloudflareGatewayConfig>,
+	snowflake_account:  Option<crate::provider::snowflake::SnowflakeAccountConfig>,
 	regional_route:     Option<RouteDef>,
 	transport_timeout:  Duration,
 }
@@ -1625,6 +1638,44 @@ fn cloudflare_effective_route(
 	Ok(Some((effective_route, effective_target)))
 }
 
+/// Provider id of Snowflake Cortex, whose account host is filled per request.
+const SNOWFLAKE_PROVIDER: &str = "snowflake";
+/// Origin the catalog carries until the account host replaces it (ADR 0059 D2).
+const SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER: &str = "https://snowflake-account.invalid";
+
+/// Fills the Snowflake route's account origin from validated config. Without
+/// config the call fails before any request, so the placeholder never reaches
+/// the wire.
+fn snowflake_effective_route(
+	route: &RouteDef,
+	target: Option<&omp_catalog::WireTarget>,
+	account: Option<&crate::provider::snowflake::SnowflakeAccountConfig>,
+	context: &ExecutionContext,
+) -> Result<Option<(RouteDef, Option<omp_catalog::WireTarget>)>, Error> {
+	if route.provider.as_str() != SNOWFLAKE_PROVIDER {
+		return Ok(None);
+	}
+	let account = account
+		.ok_or_else(|| azure_configuration_error(context, "snowflake-account-not-configured"))?;
+	let path = route
+		.endpoint
+		.base_url
+		.as_str()
+		.strip_prefix(SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER)
+		.ok_or_else(|| azure_configuration_error(context, "snowflake-endpoint-invalid"))?;
+	let base_url = format!("{}{path}", account.account_url());
+	let parsed = Url::parse(&base_url)
+		.map_err(|_| azure_configuration_error(context, "snowflake-endpoint-invalid"))?;
+	let mut effective_route = route.clone();
+	effective_route.endpoint.base_url = Str::new(base_url);
+	effective_route.trust_domain.origin = Str::new(parsed.origin().ascii_serialization());
+	let effective_target = target.cloned().map(|mut target| {
+		target.endpoint = effective_route.endpoint.clone();
+		target
+	});
+	Ok(Some((effective_route, effective_target)))
+}
+
 impl AttemptEncoder<Call, Option<CredentialLease>> for RouteEncoder {
 	fn before_request(
 		&self,
@@ -1680,6 +1731,12 @@ impl AttemptEncoder<Call, Option<CredentialLease>> for RouteEncoder {
 			self.azure_endpoint.as_ref(),
 			execution,
 		)?;
+		let snowflake = snowflake_effective_route(
+			&self.route,
+			plan.wire_target(),
+			self.snowflake_account.as_ref(),
+			execution,
+		)?;
 		let cloudflare = cloudflare_effective_route(
 			&self.route,
 			plan.wire_target(),
@@ -1700,6 +1757,8 @@ impl AttemptEncoder<Call, Option<CredentialLease>> for RouteEncoder {
 			(Some(route), target)
 		} else if let Some((route, target)) = azure {
 			(Some(route), Some(target))
+		} else if let Some((route, target)) = snowflake {
+			(Some(route), target)
 		} else if let Some((route, target)) = cloudflare {
 			(Some(route), target)
 		} else if let Some(route) = &self.regional_route {
@@ -3183,6 +3242,49 @@ mod tests {
 	}
 
 	#[test]
+	fn snowflake_routes_fill_the_account_host_for_each_per_model_api() {
+		let catalog = Catalog::embedded();
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		let config = crate::provider::snowflake::SnowflakeAccountConfig::new("myorg-myaccount")
+			.expect("valid account");
+		let routes: Vec<&RouteDef> = catalog
+			.routes()
+			.iter()
+			.filter(|route| route.provider.as_str() == SNOWFLAKE_PROVIDER)
+			.collect();
+		assert!(!routes.is_empty(), "no Snowflake route in the catalog");
+		let (mut anthropic, mut openai) = (false, false);
+		for route in routes {
+			let (effective, _) = snowflake_effective_route(route, None, Some(&config), &context)
+				.expect("resolves")
+				.expect("Snowflake route");
+			let base = effective.endpoint.base_url.as_str();
+			assert!(!base.contains("invalid"), "{base}");
+			match route.codec.as_str() {
+				"anthropic" => {
+					assert_eq!(base, "https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex");
+					anthropic = true;
+				},
+				"openai-chat" => {
+					assert_eq!(base, "https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1");
+					openai = true;
+				},
+				other => panic!("unexpected Snowflake codec {other}"),
+			}
+		}
+		assert!(anthropic && openai, "both per-model api wires must route");
+		for route in catalog
+			.routes()
+			.iter()
+			.filter(|route| route.provider.as_str() == SNOWFLAKE_PROVIDER)
+		{
+			let error = snowflake_effective_route(route, None, None, &context)
+				.expect_err("unconfigured account must refuse the call");
+			assert_eq!(error.kind, ErrorKind::InvalidRequest);
+		}
+	}
+
+	#[test]
 	fn azure_routes_shape_chat_deployments_and_resource_scoped_responses() {
 		let catalog = Catalog::embedded();
 		let chat = catalog
@@ -3944,6 +4046,7 @@ mod tests {
 				codec,
 				azure_endpoint: None,
 				cloudflare_gateway: None,
+				snowflake_account: None,
 				regional_route: None,
 				transport_timeout: Duration::from_secs(30),
 			},

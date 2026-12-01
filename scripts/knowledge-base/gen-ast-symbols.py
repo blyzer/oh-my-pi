@@ -30,6 +30,8 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from provenance import provenance
+
 ROOT = Path(__file__).resolve().parents[2]
 CRATES = ROOT / "crates"
 OUT = ROOT / "docs" / "knowledge-base"
@@ -241,6 +243,7 @@ def main() -> int:
 
 	summary = {
 		"format": "omp-knowledge-base-ast/v1",
+		"provenance": provenance(ROOT),
 		"method": "rust-analyzer symbols (per-file structure outline)",
 		"full": os.environ.get("OMP_KB_AST_FULL") == "1",
 		"kept_kinds": sorted(keep_kinds),

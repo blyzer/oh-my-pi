@@ -1,8 +1,7 @@
 # Semantic domain → symbol map
 
 Maps **meaning** (what the system is doing) to **owning crates and anchor symbols**.
-Use [`ast-lookup.json.gz`](ast-lookup.json.gz) for exact `name` / `Type::method` → path:line
-(AST outline). This file is the human/agent orientation layer.
+Use `omp kb query <symbol>` (see the [README](README.md#query-the-code-index)), or the locally generated Tier 1 index (`ast-lookup.json.gz`), for exact `name` / `Type::method` → path:line. This file is the human/agent orientation layer.
 
 Regenerate:
 

@@ -77,6 +77,7 @@ SPECIALIST_KINDS = {
 # Row-level keys pi added that omp's schema does not model. Dropped, not
 # aliased: each either contradicts a locked omp decision or has no consumer.
 DROPPED_MODEL_KEYS = {
+    "webSearchModel": "web-search hint; omp has no per-model web-search field (ADR 0055)",
 	"webSearch": "vendor server-side tools are a locked non-goal",
 	"promptCache": "no omp consumer; cache policy rides compat axes",
 	"cursorMaxModeRoutes": "cursor route table has no omp consumer",
@@ -89,6 +90,14 @@ DROPPED_MODEL_KEYS = {
 
 # Compat keys pi derives from the host or added for TypeScript-only behavior.
 DROPPED_COMPAT_KEYS = {
+    "supports_message_threads": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "supportsMessageThreads": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "supports_between_tools_thinking": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "supportsBetweenToolsThinking": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "requires_thinking_presence": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "requiresThinkingPresence": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "honors_claude_code_beta_kill_switch": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
+    "honorsClaudeCodeBetaKillSwitch": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
 	"isOpenRouterHost": "derived from the endpoint host",
 	"isVercelGatewayHost": "derived from the endpoint host",
 	"disableReasoningWithTools": "no omp consumer",

@@ -133,6 +133,12 @@ jobs:
         run: python3 scripts/test_ff_merge.py
       - name: Test the ADR bookkeeping check
         run: python3 scripts/test_check_adr_bookkeeping.py
+      - name: Test the ADR seal check
+        run: python3 scripts/test_check_adr_seals.py
+      # Every `Verified:` seal in docs/adr/STATUS.md must follow the grammar. A STALE or UNKNOWN seal only
+      # reports: CI fetches a shallow history, so most sealed commits are UNKNOWN here.
+      - name: Check every STATUS seal follows the grammar
+        run: python3 scripts/check-adr-seals.py
       # An ADR edit must carry its docs/adr/STATUS.md row (AGENTS.md "Docs Ledgers"). The head
       # is the merge commit, so a two-dot diff from the base is exactly the pull request.
       - name: Check an ADR change carries its STATUS row

@@ -812,6 +812,17 @@ auth = { type = "optional-bearer", env = ["OMP_CLINE_API_KEY", "CLINE_API_KEY"] 
 discovery = { kind = "open-ai-models", label = "ClinePass", authoritative = true }
 facets = ["chat"]
 
+[providers."snowflake"]
+name = "Snowflake Cortex"
+default_model = "claude-opus-5-5"
+transport = "anthropic-messages"
+base_url = "https://snowflake-account.invalid/api/v2/cortex"
+auth = { type = "bearer", env = ["OMP_SNOWFLAKE_PAT", "SNOWFLAKE_PAT"] }
+oauth_flow = "snowflake"
+facets = ["chat"]
+# Credential-scoped roster (ADR 0059 S5): models come from the bundled roster, never a live fetch.
+# The `.invalid` origin is a placeholder that OMP_SNOWFLAKE_ACCOUNT replaces at request time (ADR 0059 D2).
+
 [providers."cloudflare-ai-gateway"]
 transport = "anthropic-messages"
 base_url = "https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/anthropic"
