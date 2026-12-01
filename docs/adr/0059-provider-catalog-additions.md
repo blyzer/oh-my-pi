@@ -138,7 +138,7 @@ Licences. The root `LICENSE` is MIT, "Copyright (c) 2025 Mario Zechner" and "Cop
 
 ## Status in omp
 
-**Status: In progress. S1 to S4 landed; S5 to S7 are not started.** The `oauth.toml` kinds, the custom OAuth modules and the Azure env-var pattern exist in part.
+**Status: In progress. S1 to S4 landed; S5 implemented on `feat/adr0059-s5-snowflake` (PR pending merge); S6 and S7 are not started.** The `oauth.toml` kinds, the custom OAuth modules and the Azure env-var pattern exist in part.
 
 **S4 (Kilo and Muse Code sign-ins, `device-code`, `login` command only).**
 - Kilo: `crates/ai/src/auth/oauth/custom/kilo.rs`, selected by `OAuthExchangeKind::KiloDeviceToken`. It `POST`s to the `oauth.toml` `token_url` (`/api/device-auth/codes`), shows the returned `code`, opens `verificationUrl`, and polls `GET <token_url>/<code>` (the code is escaped as one path segment). `202` or a pending body keeps polling at 5 s; `429` adds 5 s to the interval, capped at 30 s; `403` or `denied` fails with `AuthorizationDenied`; `410` or `expired` fails with `Provider { status: 410, code: ExpiredToken }`; `approved` with a token stores it as a plain credential. Polling stops at `expiresIn` or after 200 polls with `PollingExhausted`, and is cancellable.
