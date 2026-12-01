@@ -704,9 +704,10 @@ impl<'h> Copier<'h> {
 			return Err(self.fail(DdFault::Open { quoted: shown, source }));
 		}
 		let seek_total = bytes_of(self.s.seek, self.s.obs);
-		// seek= and notrunc keep the output bytes before the seek position: a
-		// write-only open that never truncates. The copy never reads the output, so
-		// it asks for no read access.
+		// seek= and notrunc keep the output bytes before the seek position, so they
+		// open write-only and never truncate. oflag=append keeps the old bytes on its
+		// own, so it is cut below unless notrunc is given, as GNU dd 9.12 does. The
+		// copy never reads the output, so it asks for no read access.
 		let access = if self.s.conv & C_EXCL != 0 {
 			PathAccess::CreateNew
 		} else if self.s.oflags & F_APPEND != 0 {
@@ -723,7 +724,7 @@ impl<'h> Copier<'h> {
 				return Err(self.fail(DdFault::Open { quoted: shown, source }));
 			},
 		};
-		if seek_total > 0 && self.s.conv & C_NOTRUNC == 0 {
+		if self.s.conv & C_NOTRUNC == 0 && (seek_total > 0 || self.s.oflags & F_APPEND != 0) {
 			// Only a file has a length to set; a device fails here silently.
 			if let Err(source) = file.set_len(seek_total) {
 				let is_file = file
@@ -1029,6 +1030,11 @@ impl<'h> Copier<'h> {
 			let mut consumed = 0;
 			let mut result = Ok(());
 			for block in buffer.chunks_exact(obs) {
+				// A cancelled copy stops before the next block is written.
+				if self.host.is_cancelled() {
+					result = Err(CANCELLED);
+					break;
+				}
 				consumed += obs;
 				if let Err(code) = self.write_block(block) {
 					result = Err(code);
