@@ -19,10 +19,10 @@ def row(seal, adr="0035"):
     return f"| [{adr}]({adr}-x.md) | Title | Partially implemented | Gap text. {seal} | Owner |\n"
 
 
-def good(paths="crates/envd/**, tools/lintx/baselines/*.toml", commit=COMMIT):
+def good(paths="crates/envd/**, tools/lintx/baselines/*.toml", commit=COMMIT, tests=""):
     return (
         f"Verified: a ratchet run, open, `{commit}`, 2026-11-30; paths: {paths}; "
-        "re-check: `gh run view <id> --log`."
+        f"{'tests: ' + tests + '; ' if tests else ''}re-check: `gh run view <id> --log`."
     )
 
 
@@ -86,6 +86,38 @@ class ParseTests(unittest.TestCase):
         text = (ROOT / seals.STATUS).read_text(encoding="utf-8")
         for adr, seal, error in seals.parse(text):
             self.assertIsNone(error, f"ADR {adr}: {error}")
+
+
+class TestsFieldParseTests(unittest.TestCase):
+    def one(self, tests):
+        found = seals.parse(row(good("ci:Job", tests=tests)))
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_seal_without_tests_has_none(self):
+        _, seal, error = self.one("")
+        self.assertIsNone(error)
+        self.assertEqual(seal.tests, ())
+
+    def test_named_tests_parse_in_order_and_ignore_backticks(self):
+        _, seal, error = self.one("`crates/a/tests/t.rs::proves_it`, scripts/test_x.py::test_y")
+        self.assertIsNone(error)
+        self.assertEqual(seal.tests, (("crates/a/tests/t.rs", "proves_it"), ("scripts/test_x.py", "test_y")))
+
+    def test_a_bad_entry_is_malformed(self):
+        bad = {
+            "no function": "crates/a/t.rs",
+            "empty function": "crates/a/t.rs::",
+            "function not an identifier": "crates/a/t.rs::a-b",
+            "empty entry": "crates/a/t.rs::x, ",
+            "absolute path": "/etc/t.rs::x",
+            "parent path": "crates/../t.rs::x",
+            "unsupported file": "crates/a/t.toml::x",
+        }
+        for name, tests in bad.items():
+            _, seal, error = self.one(tests)
+            self.assertIsNone(seal, name)
+            self.assertIn("tests:", error, name)
 
 
 class GitTests(unittest.TestCase):
@@ -171,6 +203,179 @@ class GitTests(unittest.TestCase):
         line, malformed = self.report()
         self.assertIn("MALFORMED", line)
         self.assertEqual(malformed, 1)
+
+    def sealed_tests(self, tests, files):
+        first = self.commit({"docs/adr/STATUS.md": "", **files})
+        self.commit({"docs/adr/STATUS.md": row(good("ci:Some job", commit=first, tests=tests))}, "seal")
+
+    def test_a_named_rust_test_that_exists_is_found(self):
+        self.sealed_tests("crates/x/tests/t.rs::proves_it", {"crates/x/tests/t.rs": "#[test]\nfn proves_it() {}\n"})
+        line, failing = self.report()
+        self.assertIn("LIVE", line)
+        self.assertIn("tests: 1/1 found", line)
+        self.assertEqual(failing, 0)
+
+    def test_a_missing_function_or_file_breaks_the_seal_and_fails(self):
+        for tests, files in (
+            ("crates/x/t.rs::gone", {"crates/x/t.rs": "#[test]\nfn other() {}\n"}),
+            ("crates/x/missing.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it() {}\n"}),
+        ):
+            with self.subTest(tests=tests):
+                self.setUp()
+                self.sealed_tests(tests, files)
+                line, failing = self.report()
+                self.assertIn("BROKEN", line)
+                self.assertEqual(failing, 1)
+
+    def test_a_function_without_a_test_attribute_is_not_a_test(self):
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "fn proves_it() {}\n"})
+        line, failing = self.report()
+        self.assertIn("BROKEN", line)
+        self.assertIn("not a test", line)
+        self.assertEqual(failing, 1)
+
+    def test_the_attribute_of_the_previous_item_does_not_leak_to_the_next_function(self):
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn other() {}\nfn proves_it() {}\n"})
+        line, failing = self.report()
+        self.assertIn("BROKEN", line)
+        self.assertEqual(failing, 1)
+
+    def test_comments_are_never_read_as_attributes(self):
+        cases = {
+            "commented-out attribute": ("// #[test]\nfn proves_it() {}\n", "BROKEN"),
+            "doc comment that mentions one": ("/// run with #[test] later\nfn proves_it() {}\n", "BROKEN"),
+            "block comment": ("/* #[test] */\nfn proves_it() {}\n", "BROKEN"),
+            "multi-line block comment": ("/*\n * #[test]\n */\nfn proves_it() {}\n", "BROKEN"),
+            "a live test with a commented-out ignore": ("#[test]\n// #[ignore]\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a live test with an ignore in a doc comment": ("#[test]\n/// #[ignore] would skip it\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a comment ending in a semicolon between attribute and fn": ("#[test]\n// note;\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a trailing comment on the attribute line": ("#[test] // #[ignore]\nfn proves_it() {}\n", "tests: 1/1 found"),
+        }
+        for name, (source, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+                self.assertIn(expected, self.report()[0])
+
+    def test_a_url_in_an_attribute_is_not_cut_as_a_trailing_comment(self):
+        # Cutting at the first `//` would drop the `#[test]` that follows the URL on this line.
+        source = '#[doc = "https://example.test/x"] #[test]\nfn proves_it() {}\n'
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+        self.assertIn("tests: 1/1 found", self.report()[0])
+
+    def test_a_commented_decorator_does_not_skip_a_python_test(self):
+        source = "import unittest\n\n\nclass T(unittest.TestCase):\n    # @unittest.skip('later')\n    def test_it(self):\n        pass\n"
+        self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+        line = self.report()[0]
+        self.assertIn("tests: 1/1 found", line)
+        self.assertNotIn("ignored or skipped", line)
+
+    def test_a_conditional_or_custom_skip_mark_does_not_hide_a_running_python_test(self):
+        for decorator in ("@unittest.skipIf(False, 'x')", "@unittest.skipUnless(True, 'x')",
+                          "@pytest.mark.skipif(False, reason='x')", "@pytest.mark.skipper"):
+            with self.subTest(decorator=decorator):
+                self.setUp()
+                source = f"import unittest\n\n\nclass T(unittest.TestCase):\n    {decorator}\n    def test_it(self):\n        pass\n"
+                self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+                line = self.report()[0]
+                self.assertIn("tests: 1/1 found", line)
+                self.assertNotIn("ignored or skipped", line)
+    def test_a_skip_on_the_previous_python_function_does_not_leak_into_the_next(self):
+        source = ("import unittest\n\n\nclass T(unittest.TestCase):\n    @unittest.skip('later')\n"
+                  "    def test_a(self):\n        pass\n    def test_b(self):\n        pass\n")
+        self.sealed_tests("scripts/test_x.py::test_b", {"scripts/test_x.py": source})
+        line = self.report()[0]
+        self.assertIn("tests: 1/1 found", line)
+        self.assertNotIn("ignored or skipped", line)
+        self.setUp()
+        self.sealed_tests("scripts/test_x.py::test_a", {"scripts/test_x.py": source})
+        self.assertIn("ignored or skipped", self.report()[0])
+    def test_a_skip_on_the_enclosing_python_class_skips_its_methods(self):
+        cases = {
+            "an unconditional class skip, method right below": (
+                "import unittest\n\n\n@unittest.skip('later')\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n", True),
+            "an unconditional class skip, method after another method": (
+                "import unittest\n\n\n@unittest.skip('later')\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n    def test_it(self):\n        pass\n", True),
+            "a pytest class mark": (
+                "import pytest\n\n\n@pytest.mark.skip(reason='later')\nclass TestT:\n    def test_it(self):\n        pass\n", True),
+            "a conditional class skip": (
+                "import unittest\n\n\n@unittest.skipIf(False, 'x')\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n", False),
+            "a skipped class that ended before a module-level test": (
+                "import unittest\n\n\n@unittest.skip('later')\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n\ndef test_it():\n    pass\n", False),
+        }
+        for label, (source, skipped) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+                line = self.report()[0]
+                if skipped:
+                    self.assertIn("ignored or skipped", line)
+                else:
+                    self.assertIn("tests: 1/1 found", line)
+                    self.assertNotIn("ignored or skipped", line)
+    def test_a_skip_on_a_class_with_a_wrapped_header_skips_its_methods(self):
+        source = ("import unittest\n\n\n@unittest.skip('later')\nclass T(\n    unittest.TestCase,\n):\n"
+                  "    def test_it(self):\n        pass\n")
+        self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+        self.assertIn("ignored or skipped", self.report()[0])
+    def test_rust_block_comments_hide_nothing_and_reveal_nothing(self):
+        cases = {
+            "a test commented out in a block comment": ("/*\n#[test]\nfn proves_it() {}\n*/\n", "BROKEN"),
+            "an ignore commented out in a block comment": ("#[test]\n/*\n#[ignore]\n*/\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a block comment before the fn on its line": ("#[test]\n/* note */ fn proves_it() {}\n", "tests: 1/1 found"),
+            "a comment marker inside an attribute string": ('#[doc = "/* not a comment"]\n#[test]\nfn proves_it() {}\n', "tests: 1/1 found"),
+            "a nested block comment": ("#[test]\n/* a /* b */ #[ignore] */\nfn proves_it() {}\n", "tests: 1/1 found"),
+        }
+        for label, (source, expected) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+                line = self.report()[0]
+                self.assertIn(expected, line)
+                if expected != "BROKEN":
+                    self.assertNotIn("ignored or skipped", line)
+    def test_a_longer_name_does_not_satisfy_a_shorter_one(self):
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it_more() {}\n"})
+        self.assertIn("BROKEN", self.report()[0])
+
+    def test_attribute_forms_a_real_test_can_have(self):
+        sources = {
+            "tokio": '#[tokio::test(\n    flavor = "multi_thread"\n)]\nasync fn proves_it() {}\n',
+            "doc comment between": "#[test]\n/// what it proves\nfn proves_it() {}\n",
+            "inside a module, after a helper of the same name": "fn proves_it() {}\n\n#[cfg(test)]\nmod t {\n    #[test]\n    fn proves_it() {}\n}\n",
+            "pub fn": "#[test]\npub fn proves_it() {}\n",
+        }
+        for name, source in sources.items():
+            with self.subTest(name):
+                self.setUp()
+                self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+                self.assertIn("tests: 1/1 found", self.report()[0])
+
+    def test_an_ignored_test_is_noted_and_does_not_fail(self):
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\n#[ignore = \"slow\"]\nfn proves_it() {}\n"})
+        line, failing = self.report()
+        self.assertIn("ignored or skipped", line)
+        self.assertIn("tests: 0/1 found", line)
+        self.assertEqual(failing, 0)
+
+    def test_python_tests_need_a_test_prefix_and_may_be_skipped(self):
+        ok = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n"
+        self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": ok})
+        self.assertIn("tests: 1/1 found", self.report()[0])
+        self.setUp()
+        self.sealed_tests("scripts/test_x.py::helper", {"scripts/test_x.py": "def helper():\n    pass\n"})
+        self.assertIn("BROKEN", self.report()[0])
+        self.setUp()
+        skipped = "import unittest\n\n\nclass T(unittest.TestCase):\n    @unittest.skip('later')\n    def test_it(self):\n        pass\n"
+        self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": skipped})
+        line, failing = self.report()
+        self.assertIn("ignored or skipped", line)
+        self.assertEqual(failing, 0)
+
+    def test_the_test_is_read_from_the_committed_tree_not_the_working_copy(self):
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it() {}\n"})
+        (self.root / "crates/x/t.rs").write_text("fn renamed() {}\n", encoding="utf-8")
+        self.assertIn("tests: 1/1 found", self.report()[0])
 
     def test_no_sealed_rows_is_not_a_failure(self):
         self.commit({"docs/adr/STATUS.md": "| [0001](a.md) | T | S | g | o |\n"})
