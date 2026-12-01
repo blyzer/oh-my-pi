@@ -1636,7 +1636,13 @@ fn dd_refuses_every_device_but_dev_null() {
 	let (code, capture) =
 		run_util::<Dd>(&["if=src", "of=/dev/zero", "status=none"], "", root.clone());
 	assert_eq!(code, 1, "{}", capture.err());
-	assert!(capture.err().contains("refusing to write to device '/dev/zero'"), "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("refusing to write to device '/dev/zero'"),
+		"{}",
+		capture.err()
+	);
 	let (code, capture) = run_util::<Dd>(&["if=src", "of=/dev/null", "status=none"], "", root);
 	assert_eq!((code, capture.err()), (0, String::new()));
 }
@@ -1658,7 +1664,13 @@ fn dd_refuses_a_fifo_input_without_blocking() {
 		std::time::Duration::from_millis(300),
 	);
 	assert_eq!(code, 1, "{}", capture.err());
-	assert!(capture.err().contains("cannot read special file 'allowed/fifo'"), "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("cannot read special file 'allowed/fifo'"),
+		"{}",
+		capture.err()
+	);
 }
 
 /// ADR 0054 slice 5 acceptance: cancellation stops an endless copy and the
@@ -1681,7 +1693,13 @@ fn dd_copies_with_block_accounting() {
 	let (code, capture) = run_util::<Dd>(&["bs=4"], "abcdef", tree.root.clone());
 	assert_eq!(code, 0, "{}", capture.err());
 	assert_eq!(capture.stdout(), b"abcdef".to_vec());
-	assert!(capture.err().starts_with("1+1 records in\n1+1 records out\n"), "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.starts_with("1+1 records in\n1+1 records out\n"),
+		"{}",
+		capture.err()
+	);
 	assert!(capture.err().contains("6 bytes copied, "), "{}", capture.err());
 }
 
@@ -1714,7 +1732,13 @@ fn dd_excl_and_nocreat_guard_the_output() {
 	let (code, capture) =
 		run_util::<Dd>(&["of=exists", "conv=excl", "status=none"], "new", tree.root.clone());
 	assert_eq!(code, 1, "{}", capture.err());
-	assert!(capture.err().contains("failed to open 'exists': File exists"), "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("failed to open 'exists': File exists"),
+		"{}",
+		capture.err()
+	);
 	let (code, capture) =
 		run_util::<Dd>(&["of=missing", "conv=nocreat", "status=none"], "new", tree.root.clone());
 	assert_eq!(code, 1, "{}", capture.err());
