@@ -166,8 +166,11 @@ enum DdFault {
 	#[error("invalid status level {quoted}")]
 	Status { quoted: String },
 	/// Two conversions that cannot be combined.
-	#[error("cannot combine {text}")]
-	Combine { text: &'static str },
+	#[error("cannot combine {first} and {second}")]
+	Combine { first: &'static str, second: &'static str },
+	/// Three conversions of which two may not be combined.
+	#[error("cannot combine any two of {{ascii,ebcdic,ibm}}")]
+	CombineAny,
 	/// A file could not be opened.
 	#[error("failed to open {quoted}: {}", strip_errno(.source))]
 	Open { quoted: String, source: io::Error },
@@ -290,16 +293,16 @@ impl Settings {
 			}
 		}
 		if (conv & (C_ASCII | C_EBCDIC | C_IBM)).count_ones() > 1 {
-			return fail(host, DdFault::Combine { text: "any two of {ascii,ebcdic,ibm}" });
+			return fail(host, DdFault::CombineAny);
 		}
 		if conv & C_BLOCK != 0 && conv & C_UNBLOCK != 0 {
-			return fail(host, DdFault::Combine { text: "block and unblock" });
+			return fail(host, DdFault::Combine { first: "block", second: "unblock" });
 		}
 		if conv & C_LCASE != 0 && conv & C_UCASE != 0 {
-			return fail(host, DdFault::Combine { text: "lcase and ucase" });
+			return fail(host, DdFault::Combine { first: "lcase", second: "ucase" });
 		}
 		if conv & C_EXCL != 0 && conv & C_NOCREAT != 0 {
-			return fail(host, DdFault::Combine { text: "excl and nocreat" });
+			return fail(host, DdFault::Combine { first: "excl", second: "nocreat" });
 		}
 		// `conv=block` and `unblock` need a record size.
 		let cbs = cbs.unwrap_or(0);
