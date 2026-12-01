@@ -131,6 +131,19 @@ jobs:
         run: python3 scripts/test_check_e2e_wiring.py
       - name: Test the fast-forward guard
         run: python3 scripts/test_ff_merge.py
+      - name: Test the ADR bookkeeping check
+        run: python3 scripts/test_check_adr_bookkeeping.py
+      # An ADR edit must carry its docs/adr/STATUS.md row (AGENTS.md "Docs Ledgers"). The head
+      # is the merge commit, so a two-dot diff from the base is exactly the pull request.
+      - name: Check an ADR change carries its STATUS row
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git fetch --no-tags --depth=100 origin "$BASE" "$HEAD_SHA"
+          python3 scripts/check-adr-bookkeeping.py --base "$BASE" --messages-head "$HEAD_SHA"
 
   # crates/proto/proto holds the wire contracts other processes speak. `just lint`
   # and `just fmt-check` already run buf locally; this is the CI half. The binary is

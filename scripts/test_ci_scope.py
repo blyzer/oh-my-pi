@@ -35,6 +35,12 @@ class SelectionTests(unittest.TestCase):
             self.assertFalse(selected["rust"])
             self.assertFalse(selected["lintx_ratchet"])
 
+    def test_an_adr_change_runs_only_the_format_job_that_checks_its_ledger(self):
+        selected = self.ci("docs/adr/0035-rust-for-the-engine.md")
+        self.assertTrue(selected["format"])
+        self.assertFalse(selected["format_rust"])
+        for name in scope.CI_JOBS - {"format"}:
+            self.assertFalse(selected[name], name)
     def test_rust_sources_under_docs_do_not_trigger_ci(self):
         # Research notes ship standalone probes such as docs/research/x/experiments/probe.rs.
         # They are not part of the Cargo workspace, so they must not start any job.

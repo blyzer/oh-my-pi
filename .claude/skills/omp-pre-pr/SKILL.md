@@ -29,8 +29,11 @@ Confirm the diff is confined to the slice:
    (`Hash32` / `FastHash*`), no new hasher crates.
 6. **Deps** — workspace `[workspace.dependencies]` only; no lockfile churn
    unrelated to the slice.
-7. **Docs ledgers** — if Status moved, `STATUS.md` / `TASKS.md` / ADR
-   `Status in omp` updated in the same change.
+7. **Docs ledgers** — AGENTS.md "Docs Ledgers": if an ADR or the code behind
+   it moved, its `STATUS.md` row / `TASKS.md` line / `Status in omp` are updated
+   in the same change (`just check-adr-bookkeeping` enforces the ADR → `STATUS.md`
+   part); no count copied into prose that a file already tracks; the crate
+   `README.md` follows a structure or contract change.
 8. **Editing discipline** — no `sed`/`perl`/`python` rewrites of tracked
    sources; edits via the editing tools (AGENTS.md).
 
@@ -43,8 +46,9 @@ just check-pkg <touched-crates…>
 just test-pkg <touched-crates…>
 just lintx-ratchet          # must not raise error-formatting baselines
 just lint-editing-discipline
+just check-adr-bookkeeping   # an ADR change carries its STATUS.md row
 # when the slice touches workspace-wide surfaces:
-just lint                   # fmt-check clippy proto-lint locked-maps lintx-ratchet editing-discipline
+just lint                   # fmt-check clippy proto-lint locked-maps lintx-ratchet editing-discipline e2e-wiring adr-bookkeeping
 just check-minimal-caps     # if cap-* / omp-app features changed
 just check-extensions       # if extension manifests / frozen API changed
 ```
