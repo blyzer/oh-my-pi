@@ -14,12 +14,12 @@ For “where is this type?” and domain ownership, use the machine index under
 | File | Use |
 | --- | --- |
 | [`knowledge-base/semantics.md`](knowledge-base/semantics.md) | Domain → crate → anchor symbols |
-| [`knowledge-base/ast-lookup.json.gz`](knowledge-base/ast-lookup.json.gz) | **AST memory**: name / `Type::method` → path:line (impls, private, nested) |
-| [`knowledge-base/ast-summary.json`](knowledge-base/ast-summary.json) | AST index stats |
-| [`knowledge-base/lookup.json`](knowledge-base/lookup.json) | Tier-0 pub text scan (lighter, incomplete) |
+| `knowledge-base/ast-lookup.json.gz` | **AST memory** (generated locally, not checked in): name / `Type::method` → path:line (impls, private, nested) |
+| `knowledge-base/ast-summary.json` | AST index stats and `provenance` (generated locally, not checked in) |
+| `knowledge-base/lookup.json` | Tier-0 pub text scan (lighter, incomplete; generated locally, not checked in) |
 | [`knowledge-base/README.md`](knowledge-base/README.md) | Tier 0/1/2/3 model (text → AST → SCIP → LSP) |
 
-Regenerate AST: `python3 scripts/knowledge-base/gen-ast-symbols.py`
+Ask the index first: `omp kb query <symbol>` answers with `stale`, `revision` and `fingerprint` ([how](knowledge-base/README.md#query-the-code-index)). Regenerate the local AST map: `python3 scripts/knowledge-base/gen-ast-symbols.py`
 
 | Index | Jump |
 | --- | --- |

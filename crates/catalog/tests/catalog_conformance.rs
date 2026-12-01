@@ -806,6 +806,7 @@ fn adr_0059_kilo_and_muse_code_sign_ins_are_offered_through_login() {
 	for (provider, kind) in [
 		("kilo", OAuthExchangeKind::KiloDeviceToken),
 		("muse-code", OAuthExchangeKind::MuseCodeApiKey),
+		("snowflake", OAuthExchangeKind::SnowflakeOauth),
 	] {
 		let users: Vec<&str> = compiled
 			.oauth_specs
@@ -817,6 +818,24 @@ fn adr_0059_kilo_and_muse_code_sign_ins_are_offered_through_login() {
 			.collect();
 		assert_eq!(users, [advertised_oauth(&compiled, provider).id.as_str()], "{provider}");
 	}
+}
+
+#[test]
+fn snowflake_oauth_row_pins_the_loopback_redirect_and_account_placeholder() {
+	let compiled = compile_frozen_oracle();
+	let snowflake = advertised_oauth(&compiled, "snowflake");
+	let OAuthFlowSpec::Custom { authorize_url, exchange, parameters, .. } = &snowflake.flow else {
+		panic!("Snowflake sign-in must use the custom exchange");
+	};
+	assert_eq!(*exchange, OAuthExchangeKind::SnowflakeOauth);
+	assert_eq!(snowflake.client_id, "LOCAL_APPLICATION");
+	assert_eq!(authorize_url, "https://snowflake-account.invalid/oauth/authorize");
+	assert_eq!(snowflake.token_url, "https://snowflake-account.invalid/oauth/token-request");
+	let redirect = parameters
+		.iter()
+		.find(|parameter| parameter.name == "redirect_uri")
+		.map(|parameter| parameter.value.as_str());
+	assert_eq!(redirect, Some("http://127.0.0.1:54551/"));
 }
 
 #[test]
