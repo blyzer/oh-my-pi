@@ -77,7 +77,6 @@ SPECIALIST_KINDS = {
 # Row-level keys pi added that omp's schema does not model. Dropped, not
 # aliased: each either contradicts a locked omp decision or has no consumer.
 DROPPED_MODEL_KEYS = {
-    "webSearchModel": "web-search hint; omp has no per-model web-search field (ADR 0055)",
 	"webSearch": "vendor server-side tools are a locked non-goal",
 	"promptCache": "no omp consumer; cache policy rides compat axes",
 	"cursorMaxModeRoutes": "cursor route table has no omp consumer",
@@ -88,16 +87,28 @@ DROPPED_MODEL_KEYS = {
 	"maxContextWindow": "codex extended-context tiers have no omp consumer",
 }
 
+# Model-row keys that only the Snowflake import may drop. Another provider that
+# carries one is refused, because the drop would hide that row's routing hint.
+SNOWFLAKE_ONLY_MODEL_KEYS = {
+    "webSearchModel": "Snowflake Claude rows name a web-search model id; omp2 has no per-model web-search field",
+}
+
+# Compat keys whose upstream value changes runtime behavior. Dropped only while
+# false or absent: a true value would lose a behavior omp2 does not implement,
+# so the import aborts instead of guessing.
+DROPPED_COMPAT_WHEN_FALSE = {
+    "supports_message_threads": "upstream Anthropic message threads; omp2 sends no message-thread wire",
+    "supportsMessageThreads": "upstream Anthropic message threads; omp2 sends no message-thread wire",
+    "supports_between_tools_thinking": "interleaved thinking between tool calls; omp2 maps reasoning.interleaved_thinking, not this flag",
+    "supportsBetweenToolsThinking": "interleaved thinking between tool calls; omp2 maps reasoning.interleaved_thinking, not this flag",
+    "requires_thinking_presence": "upstream requires a thinking block to be present; omp2 does not model the requirement",
+    "requiresThinkingPresence": "upstream requires a thinking block to be present; omp2 does not model the requirement",
+    "honors_claude_code_beta_kill_switch": "upstream honours the Claude Code beta kill switch; omp2 has no such switch",
+    "honorsClaudeCodeBetaKillSwitch": "upstream honours the Claude Code beta kill switch; omp2 has no such switch",
+}
+
 # Compat keys pi derives from the host or added for TypeScript-only behavior.
 DROPPED_COMPAT_KEYS = {
-    "supports_message_threads": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "supportsMessageThreads": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "supports_between_tools_thinking": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "supportsBetweenToolsThinking": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "requires_thinking_presence": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "requiresThinkingPresence": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "honors_claude_code_beta_kill_switch": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
-    "honorsClaudeCodeBetaKillSwitch": "upstream field omp2 does not model; no consumer (ADR 0059 S5)",
 	"isOpenRouterHost": "derived from the endpoint host",
 	"isVercelGatewayHost": "derived from the endpoint host",
 	"disableReasoningWithTools": "no omp consumer",
@@ -232,6 +243,9 @@ def snake(key: str) -> str:
 def when_thinking(value: dict) -> dict:
 	"""pi bakes the whole resolved compat object into `whenThinking`; only the
 	five keys `WhenThinkingPolicy` models are real overrides."""
+	for key, item in value.items():
+		if key in DROPPED_COMPAT_WHEN_FALSE:
+			_require_false_or_absent(f"whenThinking.{key}", key, item)
 	out = {key: item for key, item in value.items() if key in WHEN_THINKING_KEYS}
 	body = out.get("extraBody")
 	if isinstance(body, dict):
@@ -243,15 +257,33 @@ def when_thinking(value: dict) -> dict:
 	return out
 
 
+def _is_false_or_absent(value) -> bool:
+	"""True only for an absent value or the boolean False: 0 and "" are not false."""
+	return value is None or (isinstance(value, bool) and value is False)
+
+
+def _require_false_or_absent(label: str, base: str, value) -> None:
+	if value is True:
+		raise ImportError_(f"{label} is true: {DROPPED_COMPAT_WHEN_FALSE[base]}; refusing to drop it")
+	if not _is_false_or_absent(value):
+		raise ImportError_(f"{label} is {value!r}, not a boolean")
+
+
 def convert_compat(compat: dict) -> dict:
 	out = {}
 	for key, value in compat.items():
 		if key in DROPPED_COMPAT_KEYS:
 			continue
+		if key in DROPPED_COMPAT_WHEN_FALSE:
+			if value is True:
+				raise ImportError_(f"{key} is true: {DROPPED_COMPAT_WHEN_FALSE[key]}; refusing to drop it")
+			if not _is_false_or_absent(value):
+				raise ImportError_(f"{key} is {value!r}, not a boolean")
+			continue
 		if key == "whenThinking":
 			value = when_thinking(value)
 		elif key == "thinkingKeep":
-			if value not in (True, False, "all"):
+			if not (value == "all" or isinstance(value, bool)):
 				raise ImportError_(f"unmodelled thinkingKeep {value!r}")
 			value = value is not False
 		out[snake(key)] = value
@@ -275,9 +307,13 @@ def convert_identity(identity: dict) -> dict:
 	return out
 
 
-def convert_row(row: dict, codec_provider: bool) -> dict:
+def convert_row(row: dict, codec_provider: bool, provider: str) -> dict:
 	out = {}
 	for key, value in row.items():
+		if key in SNOWFLAKE_ONLY_MODEL_KEYS:
+			if provider != "snowflake":
+				raise ImportError_(f"{key} on provider {provider!r}: {SNOWFLAKE_ONLY_MODEL_KEYS[key]}; refusing to drop it")
+			continue
 		if key in DROPPED_MODEL_KEYS:
 			continue
 		if key == "api" and codec_provider:
@@ -313,7 +349,7 @@ def convert(v1: dict, codec_providers: set[str], known_providers: set[str]) -> t
 			api = row.get("api")
 			if api not in CHAT_APIS:
 				raise ImportError_(f"{provider}/{model_id}: unmodelled api {api!r}")
-			rows[model_id] = convert_row(row, provider in codec_providers)
+			rows[model_id] = convert_row(row, provider in codec_providers, provider)
 		if rows and provider not in known_providers:
 			report["unknown_provider"].append(provider)
 			continue

@@ -20,6 +20,7 @@ mod zai;
 
 pub(super) fn register_all(
 	dispatcher: &mut OAuthCustomDispatcher,
+	snowflake_account: Option<crate::provider::snowflake::SnowflakeAccountConfig>,
 	http: Arc<dyn OAuthHttpClient>,
 	clock: Arc<dyn OAuthClock>,
 ) -> Result<(), OAuthCustomDispatchError> {
@@ -34,6 +35,6 @@ pub(super) fn register_all(
 	muse_code::register(dispatcher, http.clone(), clock.clone())?;
 	openrouter::register(dispatcher, http.clone(), clock.clone())?;
 	perplexity::register(dispatcher, http.clone(), clock.clone())?;
-	snowflake::register(dispatcher, http.clone(), clock.clone())?;
+	snowflake::register(dispatcher, http.clone(), clock.clone(), snowflake_account)?;
 	zai::register(dispatcher, http, clock)
 }

@@ -1270,6 +1270,11 @@ where
 								},
 							})
 							.map_err(|_| auth_store_failure())?;
+						if provider_id.as_str() == SNOWFLAKE_PROVIDER_ID
+							&& !retire_pre_binding_snowflake_accounts(&accounts, &store, &account)
+						{
+							return Err(auth_store_failure());
+						}
 						let summary = AccountSummary {
 							account,
 							provider: provider_id,
@@ -3811,5 +3816,102 @@ mod tests {
 		assert!(reopened.metadata(&removed.account_id).unwrap().is_none());
 		assert!(reloaded.account(&removed.account_id).is_none());
 		assert!(reloaded.account(&kept.account_id).is_some());
+	}
+}
+
+/// Name of the Snowflake provider, whose grants are bound to one account.
+const SNOWFLAKE_PROVIDER_ID: &str = "snowflake";
+
+/// Disables every other Snowflake account whose stored grant predates account
+/// binding (ADR 0059 S5). Such a grant is refused on every use, so leaving it
+/// selectable only sends requests into that refusal. The record and its history
+/// are kept; selection skips it. Other providers and bound accounts are
+/// untouched.
+fn retire_pre_binding_snowflake_accounts(
+	accounts: &AccountPool,
+	store: &CredentialStore,
+	keep: &AccountId<str>,
+) -> bool {
+	accounts
+		.accounts()
+		.into_iter()
+		.filter(|record| {
+			record.provider.as_str() == SNOWFLAKE_PROVIDER_ID
+				&& record.account.as_str() != keep.as_str()
+				&& super::oauth::stored_grant_is_unbound(store, &record.account)
+		})
+		.all(|record| accounts.set_enabled(&record.account, false).is_ok())
+}
+
+#[cfg(test)]
+mod snowflake_sign_in_tests {
+	use super::*;
+
+	#[test]
+	fn snowflake_sign_in_retires_only_pre_binding_snowflake_accounts() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let keys = std::sync::Arc::new(crate::auth::HeadlessKeySource::new(
+			crate::auth::KeyId::new("retire-test-key"),
+			[0x2d; 32],
+		));
+		let store = CredentialStore::open(directory.path().join("credentials.sqlite"), keys)
+			.expect("credential store");
+		let accounts = AccountPool::new();
+		let origin =
+			|host: &str| crate::auth::AccountBinding::Origin(format!("https://{host}").into());
+		let rows = [
+			("snowflake:snowflake", "snowflake", crate::auth::AccountBinding::Unbound),
+			(
+				"snowflake:myorg-myaccount",
+				"snowflake",
+				origin("myorg-myaccount.snowflakecomputing.com"),
+			),
+			("snowflake:otherorg", "snowflake", origin("otherorg.snowflakecomputing.com")),
+			("kimi-code:kept", "kimi-code", crate::auth::AccountBinding::Unbound),
+		];
+		for (account, provider, binding) in rows.iter().cloned() {
+			crate::auth::oauth::persist_test_grant(
+				&store,
+				&AccountId::from(account),
+				&PrincipalId::from(account),
+				"marker",
+				binding,
+			);
+			accounts
+				.upsert(AccountRecord {
+					account:               AccountId::from(account),
+					principal:             PrincipalId::from(account),
+					provider:              ProviderId::from(provider),
+					routes:                std::collections::BTreeSet::new(),
+					enabled:               true,
+					credential_generation: 1,
+					routing:               AccountRoutingContext::default(),
+				})
+				.expect("register account");
+		}
+		assert!(retire_pre_binding_snowflake_accounts(
+			&accounts,
+			&store,
+			&AccountId::from("snowflake:myorg-myaccount"),
+		));
+		let enabled = |account: &str| {
+			accounts
+				.account(&AccountId::from(account))
+				.map(|r| r.enabled)
+		};
+		assert_eq!(enabled("snowflake:snowflake"), Some(false), "the pre-binding grant is retired");
+		assert!(
+			accounts
+				.account(&AccountId::from("snowflake:snowflake"))
+				.is_some(),
+			"history is kept"
+		);
+		assert_eq!(
+			enabled("snowflake:myorg-myaccount"),
+			Some(true),
+			"the account signed in again stays"
+		);
+		assert_eq!(enabled("snowflake:otherorg"), Some(true), "another bound tenant stays usable");
+		assert_eq!(enabled("kimi-code:kept"), Some(true), "other providers are untouched");
 	}
 }
