@@ -157,7 +157,19 @@ pub struct CredentialLease {
 	source_tag:        Option<Str>,
 	endpoint_override: Option<Str>,
 	origin:            LeaseOrigin,
-	account_binding:   Option<super::oauth::AccountBinding>,
+	grant:             LeaseGrant,
+}
+
+/// What kind of grant a lease carries. A route that binds credentials to one
+/// account must tell an OAuth grant, issued for one account, from static
+/// secret material, which records no account (ADR 0059 S5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LeaseGrant {
+	/// Static secret material: an API key, a PAT, environment or invocation
+	/// material, or application-default credentials. It records no account.
+	Static,
+	/// An OAuth grant and the account it was issued for.
+	OAuth(super::oauth::AccountBinding),
 }
 
 /// Where a lease's material comes from, as far as the launch-time stored-kind
@@ -184,7 +196,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
-			account_binding:   None,
+			grant:             LeaseGrant::Static,
 		}
 	}
 
@@ -198,7 +210,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
-			account_binding:   None,
+			grant:             LeaseGrant::Static,
 		}
 	}
 
@@ -209,7 +221,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
-			account_binding:   None,
+			grant:             LeaseGrant::Static,
 		}
 	}
 
@@ -223,7 +235,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
-			account_binding:   None,
+			grant:             LeaseGrant::Static,
 		}
 	}
 
@@ -246,7 +258,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
-			account_binding:   None,
+			grant:             LeaseGrant::Static,
 		}
 	}
 
@@ -296,60 +308,43 @@ impl CredentialLease {
 
 	pub(crate) fn with_shape(self, shaped: ShapedCredential) -> Self {
 		let kind = self.kind();
-		let Self { inner, source_tag, origin, account_binding, .. } = self;
+		let Self { inner, source_tag, origin, grant, .. } = self;
 		let inner = match shaped.secret {
 			None => inner,
 			Some(secret) => {
 				let material = match kind {
 					CredentialKind::ApiKey => LeaseMaterial::ApiKey(secret),
 					CredentialKind::Basic => {
-						return Self {
-							inner,
-							source_tag,
-							endpoint_override: None,
-							origin,
-							account_binding,
-						};
+						return Self { inner, source_tag, endpoint_override: None, origin, grant };
 					},
 					CredentialKind::Bearer => LeaseMaterial::Bearer(secret),
 					CredentialKind::SessionToken => LeaseMaterial::SessionToken(secret),
 					CredentialKind::AwsSigV4 => {
-						return Self {
-							inner,
-							source_tag,
-							endpoint_override: None,
-							origin,
-							account_binding,
-						};
+						return Self { inner, source_tag, endpoint_override: None, origin, grant };
 					},
 				};
 				Arc::new(LeaseInner { meta: inner.meta.clone(), material })
 			},
 		};
-		Self {
-			inner,
-			source_tag,
-			endpoint_override: shaped.endpoint_override,
-			origin,
-			account_binding,
-		}
+		Self { inner, source_tag, endpoint_override: shaped.endpoint_override, origin, grant }
 	}
 
 	pub(crate) const fn endpoint_override(&self) -> Option<&Str> {
 		self.endpoint_override.as_ref()
 	}
 
-	/// Binds the lease to the account its OAuth grant was issued for (ADR 0059
-	/// S5).
-	pub(crate) fn with_account_binding(mut self, binding: super::oauth::AccountBinding) -> Self {
-		self.account_binding = Some(binding);
+	/// Records that the lease is an OAuth grant and the account it was issued
+	/// for (ADR 0059 S5). Every lease read from a stored OAuth bundle or a
+	/// persisted grant carries this; static secrets keep [LeaseGrant::Static].
+	pub(crate) fn with_oauth_grant(mut self, binding: super::oauth::AccountBinding) -> Self {
+		self.grant = LeaseGrant::OAuth(binding);
 		self
 	}
 
-	/// Where the lease's OAuth grant was issued; `None` for lease kinds that
-	/// carry no grant.
-	pub(crate) fn account_binding(&self) -> Option<&super::oauth::AccountBinding> {
-		self.account_binding.as_ref()
+	/// What kind of grant the lease carries, which decides whether a route must
+	/// check the account the credential was issued for.
+	pub(crate) fn grant(&self) -> &LeaseGrant {
+		&self.grant
 	}
 
 	/// Prepares an opaque credential application for the innermost transport.

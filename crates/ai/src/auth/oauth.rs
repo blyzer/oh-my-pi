@@ -704,7 +704,7 @@ where
 			expires_at,
 		};
 		let account_binding = bundle.account_binding().clone();
-		Ok(CredentialLease::bearer(meta, bundle.access_token).with_account_binding(account_binding))
+		Ok(CredentialLease::bearer(meta, bundle.access_token).with_oauth_grant(account_binding))
 	}
 
 	/// Refreshes and fenced-persists one rejected standard OAuth generation
@@ -1109,7 +1109,8 @@ impl OAuthTokenSet {
 				.expires_in
 				.and_then(|duration| issued_at.checked_add(duration));
 		}
-		Ok(CredentialLease::bearer(meta, self.access_token))
+		let grant = self.account_binding.clone();
+		Ok(CredentialLease::bearer(meta, self.access_token).with_oauth_grant(grant))
 	}
 
 	/// Moves an OAuth result into the opaque persistence bundle.
@@ -1127,12 +1128,23 @@ impl OAuthTokenSet {
 /// Where a stored OAuth grant was issued (ADR 0059 S5). `Unbound` is every
 /// bundle written before account binding, including every non-Snowflake
 /// provider; `Origin` names the Snowflake account origin the grant belongs to.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) enum AccountBinding {
 	/// No recorded account.
 	Unbound,
 	/// The validated `https://<account>.snowflakecomputing.com` origin.
 	Origin(Str),
+}
+
+/// The origin is an account host, not a credential, but it is never printed:
+/// a log line should say that a grant is bound, not to which tenant.
+impl std::fmt::Debug for AccountBinding {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Unbound => formatter.write_str("AccountBinding::Unbound"),
+			Self::Origin(_) => formatter.write_str("AccountBinding::Origin([ACCOUNT])"),
+		}
+	}
 }
 
 /// Move-only OAuth material owned inside the auth boundary.
@@ -1482,7 +1494,8 @@ pub(crate) fn lease_stored_bundle(
 		generation: stored.metadata.generation,
 		expires_at,
 	};
-	Ok(CredentialLease::bearer(meta, bundle.access_token))
+	let grant = bundle.account_binding().clone();
+	Ok(CredentialLease::bearer(meta, bundle.access_token).with_oauth_grant(grant))
 }
 
 /// Writes one renewable test grant straight into the store, so route tests can
@@ -1515,6 +1528,16 @@ pub(crate) fn persist_test_grant(
 			expected_generation: None,
 		})
 		.expect("store test grant");
+}
+
+/// Whether a stored OAuth grant predates account binding (ADR 0059 S5). Such a
+/// grant is refused on every use, so sign-in retires the account holding it.
+pub(crate) fn stored_grant_is_unbound(store: &CredentialStore, account: &AccountId<str>) -> bool {
+	store
+		.load_oauth_bundle(account)
+		.ok()
+		.and_then(|stored| StoredOAuthBundle::decode(&stored.bundle).ok())
+		.is_some_and(|bundle| bundle.account_binding() == &AccountBinding::Unbound)
 }
 
 /// OAuth persistence/refresh failure with secret-free evidence.

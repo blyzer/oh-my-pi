@@ -1650,7 +1650,7 @@ fn snowflake_effective_route(
 	route: &RouteDef,
 	target: Option<&omp_catalog::WireTarget>,
 	account: Option<&crate::provider::snowflake::SnowflakeAccountConfig>,
-	binding: Option<&crate::auth::AccountBinding>,
+	grant: Option<&crate::auth::LeaseGrant>,
 	context: &ExecutionContext,
 ) -> Result<Option<(RouteDef, Option<omp_catalog::WireTarget>)>, Error> {
 	if route.provider.as_str() != SNOWFLAKE_PROVIDER {
@@ -1658,14 +1658,19 @@ fn snowflake_effective_route(
 	}
 	let account = account
 		.ok_or_else(|| azure_configuration_error(context, "snowflake-account-not-configured"))?;
-	// An OAuth grant is used only for the account it was issued for; an API key
-	// carries no binding (ADR 0059 S5).
-	match binding {
-		None => {},
-		Some(crate::auth::AccountBinding::Unbound) => {
+	// ADR 0059 S5: which credential may reach which account. A request needs a
+	// credential. An OAuth grant reaches only the account it was issued for, and a
+	// grant with no recorded account (written before binding) is refused. A static
+	// secret (API key, PAT, environment or invocation material) records no account,
+	// so it follows OMP_SNOWFLAKE_ACCOUNT: the accepted residual in the ADR S5
+	// block.
+	match grant {
+		None => return Err(azure_configuration_error(context, "snowflake-credential-missing")),
+		Some(crate::auth::LeaseGrant::Static) => {},
+		Some(crate::auth::LeaseGrant::OAuth(crate::auth::AccountBinding::Unbound)) => {
 			return Err(azure_configuration_error(context, "snowflake-account-binding-missing"));
 		},
-		Some(crate::auth::AccountBinding::Origin(origin)) => {
+		Some(crate::auth::LeaseGrant::OAuth(crate::auth::AccountBinding::Origin(origin))) => {
 			if origin.as_str() != account.account_url() {
 				return Err(azure_configuration_error(context, "snowflake-account-binding-mismatch"));
 			}
@@ -1760,7 +1765,7 @@ impl AttemptEncoder<Call, Option<CredentialLease>> for RouteEncoder {
 			&self.route,
 			plan.wire_target(),
 			self.snowflake_account.as_ref(),
-			lease.as_ref().and_then(CredentialLease::account_binding),
+			lease.as_ref().map(CredentialLease::grant),
 			execution,
 		)?;
 		let cloudflare = cloudflare_effective_route(
@@ -3212,10 +3217,15 @@ mod tests {
 					.starts_with(SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER)
 			);
 			let target = snowflake_bound_target(route);
-			let (effective, effective_target) =
-				snowflake_effective_route(route, Some(&target), Some(&account), Some(&bound), &context)
-					.expect("bound route resolves")
-					.expect("Snowflake route");
+			let (effective, effective_target) = snowflake_effective_route(
+				route,
+				Some(&target),
+				Some(&account),
+				Some(&crate::auth::LeaseGrant::OAuth(bound.clone())),
+				&context,
+			)
+			.expect("bound route resolves")
+			.expect("Snowflake route");
 			let path = &route.endpoint.base_url.as_str()[SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER.len()..];
 			assert_eq!(
 				effective.endpoint.base_url.as_str(),
@@ -3226,24 +3236,35 @@ mod tests {
 				"https://myorg-myaccount.snowflakecomputing.com"
 			);
 			assert_eq!(effective_target.expect("target").endpoint, effective.endpoint);
-			let refused =
-				snowflake_effective_route(route, Some(&target), Some(&other), Some(&bound), &context)
-					.expect_err("another account refuses");
+			let refused = snowflake_effective_route(
+				route,
+				Some(&target),
+				Some(&other),
+				Some(&crate::auth::LeaseGrant::OAuth(bound.clone())),
+				&context,
+			)
+			.expect_err("another account refuses");
 			assert_eq!(refused.kind, ErrorKind::InvalidRequest);
 			let unbound = snowflake_effective_route(
 				route,
 				Some(&target),
 				Some(&account),
-				Some(&crate::auth::AccountBinding::Unbound),
+				Some(&crate::auth::LeaseGrant::OAuth(crate::auth::AccountBinding::Unbound)),
 				&context,
 			)
 			.expect_err("an unbound credential refuses");
 			assert_eq!(unbound.kind, ErrorKind::InvalidRequest);
 			// An API key carries no account binding, so only the configured account
 			// applies.
-			let key = snowflake_effective_route(route, Some(&target), Some(&account), None, &context)
-				.expect("API key resolves")
-				.expect("Snowflake route");
+			let key = snowflake_effective_route(
+				route,
+				Some(&target),
+				Some(&account),
+				Some(&crate::auth::LeaseGrant::Static),
+				&context,
+			)
+			.expect("API key resolves")
+			.expect("Snowflake route");
 			assert_eq!(key.0.endpoint.base_url.as_str(), effective.endpoint.base_url.as_str());
 		}
 		assert!(checked > 0, "no Snowflake route in the catalog");
@@ -3278,7 +3299,7 @@ mod tests {
 				&hostile,
 				Some(&target),
 				Some(&account),
-				Some(&bound),
+				Some(&crate::auth::LeaseGrant::OAuth(bound.clone())),
 				&context,
 			)
 			.expect_err(remainder);
@@ -3293,7 +3314,7 @@ mod tests {
 				&accepted,
 				Some(&target),
 				Some(&account),
-				Some(&bound),
+				Some(&crate::auth::LeaseGrant::OAuth(bound.clone())),
 				&context,
 			)
 			.expect("resolves")
@@ -3317,13 +3338,78 @@ mod tests {
 			.filter(|route| route.provider.as_str() != SNOWFLAKE_PROVIDER)
 		{
 			assert!(
-				snowflake_effective_route(route, None, Some(&account), Some(&unbound), &context)
-					.expect("never errors for other providers")
-					.is_none(),
+				snowflake_effective_route(
+					route,
+					None,
+					Some(&account),
+					Some(&crate::auth::LeaseGrant::OAuth(unbound.clone())),
+					&context
+				)
+				.expect("never errors for other providers")
+				.is_none(),
 				"{}",
 				route.id
 			);
 		}
+	}
+
+	#[test]
+	fn snowflake_route_checks_each_kind_of_grant() {
+		let catalog = Catalog::embedded();
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		let account = SnowflakeAccountConfig::new("myorg-myaccount").expect("valid account");
+		let other = SnowflakeAccountConfig::new("otherorg-otheraccount").expect("valid account");
+		let route = catalog
+			.routes()
+			.iter()
+			.find(|route| route.provider.as_str() == SNOWFLAKE_PROVIDER)
+			.expect("Snowflake route");
+		let reason = |error: &Error| format!("{:?}", error.detail_ref());
+		let none = snowflake_effective_route(route, None, Some(&account), None, &context)
+			.expect_err("no credential is refused before any request");
+		assert!(reason(&none).contains("snowflake-credential-missing"));
+		let issued = crate::auth::LeaseGrant::OAuth(crate::auth::AccountBinding::Origin(
+			"https://myorg-myaccount.snowflakecomputing.com"
+				.to_owned()
+				.into(),
+		));
+		let (effective, _) =
+			snowflake_effective_route(route, None, Some(&account), Some(&issued), &context)
+				.expect("the issuing account resolves")
+				.expect("Snowflake route");
+		assert!(
+			effective
+				.endpoint
+				.base_url
+				.as_str()
+				.starts_with("https://myorg-myaccount.snowflakecomputing.com")
+		);
+		let mismatch = snowflake_effective_route(route, None, Some(&other), Some(&issued), &context)
+			.expect_err("a grant issued for another account is refused");
+		assert!(reason(&mismatch).contains("snowflake-account-binding-mismatch"));
+		let unbound = crate::auth::LeaseGrant::OAuth(crate::auth::AccountBinding::Unbound);
+		let missing =
+			snowflake_effective_route(route, None, Some(&account), Some(&unbound), &context)
+				.expect_err("an OAuth grant with no recorded account is refused");
+		assert!(reason(&missing).contains("snowflake-account-binding-missing"));
+		// Documented residual (ADR 0059 S5): a static secret records no account, so
+		// it follows OMP_SNOWFLAKE_ACCOUNT, whichever account that names.
+		let (static_effective, _) = snowflake_effective_route(
+			route,
+			None,
+			Some(&other),
+			Some(&crate::auth::LeaseGrant::Static),
+			&context,
+		)
+		.expect("a static secret resolves")
+		.expect("Snowflake route");
+		assert!(
+			static_effective
+				.endpoint
+				.base_url
+				.as_str()
+				.starts_with("https://otherorg-otheraccount.snowflakecomputing.com")
+		);
 	}
 
 	#[test]
@@ -3433,7 +3519,9 @@ mod tests {
 				route,
 				None,
 				Some(&config),
-				Some(&crate::auth::AccountBinding::Origin(Str::from(config.account_url().to_owned()))),
+				Some(&crate::auth::LeaseGrant::OAuth(crate::auth::AccountBinding::Origin(Str::from(
+					config.account_url().to_owned(),
+				)))),
 				&context,
 			)
 			.expect("resolves")
@@ -3577,7 +3665,10 @@ mod tests {
 		let Err(error) = encode_snowflake(&encoder, &call, lease) else {
 			panic!("a grant issued for account A must not be encoded for account B");
 		};
-		assert!(format!("{error:?}").contains("snowflake-account-binding-mismatch"), "{error:?}");
+		assert!(
+			format!("{:?}", error.detail_ref()).contains("snowflake-account-binding-mismatch"),
+			"{error:?}"
+		);
 	}
 
 	#[tokio::test]
@@ -3587,7 +3678,10 @@ mod tests {
 		let Err(error) = encode_snowflake(&encoder, &call, lease) else {
 			panic!("a grant with no recorded account must not be encoded");
 		};
-		assert!(format!("{error:?}").contains("snowflake-account-binding-missing"), "{error:?}");
+		assert!(
+			format!("{:?}", error.detail_ref()).contains("snowflake-account-binding-missing"),
+			"{error:?}"
+		);
 	}
 
 	#[tokio::test]

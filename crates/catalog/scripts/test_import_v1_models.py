@@ -47,3 +47,30 @@ class WebSearchModelScope(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class StrictFlagPolicy(unittest.TestCase):
+	def test_zero_and_empty_string_are_not_false(self):
+		for value in (0, ""):
+			with self.subTest(value=value), self.assertRaises(importer.ImportError_):
+				importer.convert_compat({"supportsMessageThreads": value})
+
+	def test_nested_when_thinking_true_aborts(self):
+		with self.assertRaises(importer.ImportError_):
+			importer.convert_compat({"whenThinking": {"supportsMessageThreads": True}})
+
+	def test_nested_when_thinking_false_is_dropped(self):
+		out = importer.convert_compat({"whenThinking": {"supportsMessageThreads": False}})
+		self.assertNotIn("supports_message_threads", out.get("when_thinking", {}))
+		self.assertNotIn("supportsMessageThreads", out.get("when_thinking", {}))
+
+	def test_nested_non_boolean_aborts(self):
+		with self.assertRaises(importer.ImportError_):
+			importer.convert_compat({"whenThinking": {"supportsMessageThreads": 0}})
+
+	def test_thinking_keep_accepts_only_booleans_and_all(self):
+		for value in (0, 1, "keep"):
+			with self.subTest(value=value), self.assertRaises(importer.ImportError_):
+				importer.convert_compat({"thinkingKeep": value})
+		self.assertIs(importer.convert_compat({"thinkingKeep": "all"})["thinking_keep"], True)
+

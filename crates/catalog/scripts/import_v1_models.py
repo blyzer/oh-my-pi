@@ -243,6 +243,9 @@ def snake(key: str) -> str:
 def when_thinking(value: dict) -> dict:
 	"""pi bakes the whole resolved compat object into `whenThinking`; only the
 	five keys `WhenThinkingPolicy` models are real overrides."""
+	for key, item in value.items():
+		if key in DROPPED_COMPAT_WHEN_FALSE:
+			_require_false_or_absent(f"whenThinking.{key}", key, item)
 	out = {key: item for key, item in value.items() if key in WHEN_THINKING_KEYS}
 	body = out.get("extraBody")
 	if isinstance(body, dict):
@@ -254,6 +257,18 @@ def when_thinking(value: dict) -> dict:
 	return out
 
 
+def _is_false_or_absent(value) -> bool:
+	"""True only for an absent value or the boolean False: 0 and "" are not false."""
+	return value is None or (isinstance(value, bool) and value is False)
+
+
+def _require_false_or_absent(label: str, base: str, value) -> None:
+	if value is True:
+		raise ImportError_(f"{label} is true: {DROPPED_COMPAT_WHEN_FALSE[base]}; refusing to drop it")
+	if not _is_false_or_absent(value):
+		raise ImportError_(f"{label} is {value!r}, not a boolean")
+
+
 def convert_compat(compat: dict) -> dict:
 	out = {}
 	for key, value in compat.items():
@@ -262,13 +277,13 @@ def convert_compat(compat: dict) -> dict:
 		if key in DROPPED_COMPAT_WHEN_FALSE:
 			if value is True:
 				raise ImportError_(f"{key} is true: {DROPPED_COMPAT_WHEN_FALSE[key]}; refusing to drop it")
-			if value not in (False, None):
+			if not _is_false_or_absent(value):
 				raise ImportError_(f"{key} is {value!r}, not a boolean")
 			continue
 		if key == "whenThinking":
 			value = when_thinking(value)
 		elif key == "thinkingKeep":
-			if value not in (True, False, "all"):
+			if not (value == "all" or isinstance(value, bool)):
 				raise ImportError_(f"unmodelled thinkingKeep {value!r}")
 			value = value is not False
 		out[snake(key)] = value
