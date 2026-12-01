@@ -244,6 +244,7 @@ fn token_response(
 		expires_in: Some(Duration::from_secs(expires_in.saturating_sub(5 * 60))),
 		identity_response: response.body,
 		project: None,
+		account_binding: crate::auth::AccountBinding::Unbound,
 	})
 }
 

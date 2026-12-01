@@ -123,6 +123,17 @@ pub trait OAuthCustomHandler: Send + Sync {
 	) -> OAuthRefreshFuture<'a> {
 		Either::Left(ready(Err(OAuthError::RefreshUnsupported)))
 	}
+
+	/// Refreshes a grant with its recorded account binding (ADR 0059 S5). The
+	/// default ignores the binding, so only account-bound protocols see it.
+	fn refresh_bound<'a>(
+		&'a self,
+		spec: &'a OAuthCustomSpec,
+		refresh_token: SecretString,
+		_binding: AccountBinding,
+	) -> OAuthRefreshFuture<'a> {
+		self.refresh(spec, refresh_token)
+	}
 }
 
 /// Future returned by [`OAuthCustomHandler::refresh`].
@@ -148,8 +159,18 @@ impl OAuthCustomDispatcher {
 		http: Arc<dyn OAuthHttpClient>,
 		clock: Arc<dyn OAuthClock>,
 	) -> Result<Self, OAuthCustomDispatchError> {
+		Self::builtin_with_snowflake(http, clock, None)
+	}
+
+	/// Constructs the built-in registry with the Snowflake account the driver
+	/// validated once from `OMP_SNOWFLAKE_ACCOUNT` (ADR 0059 S5).
+	pub fn builtin_with_snowflake(
+		http: Arc<dyn OAuthHttpClient>,
+		clock: Arc<dyn OAuthClock>,
+		snowflake_account: Option<crate::provider::snowflake::SnowflakeAccountConfig>,
+	) -> Result<Self, OAuthCustomDispatchError> {
 		let mut dispatcher = Self::new();
-		custom::register_all(&mut dispatcher, http, clock)?;
+		custom::register_all(&mut dispatcher, snowflake_account, http, clock)?;
 		Ok(dispatcher)
 	}
 
@@ -199,6 +220,20 @@ impl OAuthCustomDispatcher {
 			.find(|handler| handler.exchange_kind() == spec.exchange)
 			.ok_or(OAuthError::RefreshUnsupported)?;
 		handler.refresh(spec, refresh_token).await
+	}
+
+	pub(crate) async fn refresh_bound(
+		&self,
+		spec: &OAuthCustomSpec,
+		refresh_token: SecretString,
+		binding: AccountBinding,
+	) -> Result<OAuthTokenSet, OAuthError> {
+		let handler = self
+			.handlers
+			.iter()
+			.find(|handler| handler.exchange_kind() == spec.exchange)
+			.ok_or(OAuthError::RefreshUnsupported)?;
+		handler.refresh_bound(spec, refresh_token, binding).await
 	}
 }
 
@@ -668,7 +703,8 @@ where
 			generation: stored.metadata.generation,
 			expires_at,
 		};
-		Ok(CredentialLease::bearer(meta, bundle.access_token))
+		let account_binding = bundle.account_binding().clone();
+		Ok(CredentialLease::bearer(meta, bundle.access_token).with_oauth_grant(account_binding))
 	}
 
 	/// Refreshes and fenced-persists one rejected standard OAuth generation
@@ -688,7 +724,7 @@ where
 				store,
 				request,
 				origin,
-				move |refresh_token| async move { engine.refresh(&client, refresh_token).await },
+				move |refresh_token, _binding| async move { engine.refresh(&client, refresh_token).await },
 			)
 			.await
 	}
@@ -709,7 +745,9 @@ where
 				store,
 				request,
 				origin,
-				move |refresh_token| async move { custom.refresh(&spec, refresh_token).await },
+				move |refresh_token, binding| async move {
+					custom.refresh_bound(&spec, refresh_token, binding).await
+				},
 			)
 			.await
 	}
@@ -787,6 +825,7 @@ where
 						refresh_token: Some(refresh_token),
 						token_type: sf!("Bearer"),
 						expires_in,
+						account_binding: AccountBinding::Unbound,
 					}
 					.encode()
 					.map_err(refresh_oauth_operation)?;
@@ -827,7 +866,7 @@ where
 		refresh: F,
 	) -> Result<RefreshOutcome, OAuthCredentialManagerError>
 	where
-		F: FnOnce(SecretString) -> Fut + Send,
+		F: FnOnce(SecretString, AccountBinding) -> Fut + Send,
 		Fut: Future<Output = Result<OAuthTokenSet, OAuthError>> + Send,
 	{
 		let account = request.account.clone();
@@ -855,8 +894,9 @@ where
 					}
 					let bundle =
 						StoredOAuthBundle::decode(&stored.bundle).map_err(refresh_oauth_operation)?;
+					let account_binding = bundle.account_binding().clone();
 					let refresh_token = bundle.into_refresh().map_err(refresh_oauth_operation)?;
-					let tokens = refresh(refresh_token)
+					let tokens = refresh(refresh_token, account_binding)
 						.await
 						.map_err(refresh_oauth_operation)?;
 					let expires_at = tokens
@@ -951,6 +991,7 @@ pub struct OAuthTokenSet {
 	expires_in:        Option<Duration>,
 	identity_response: SecretString,
 	project:           Option<ProjectId>,
+	account_binding:   AccountBinding,
 }
 
 impl OAuthTokenSet {
@@ -979,6 +1020,16 @@ impl OAuthTokenSet {
 		self.project = Some(project);
 	}
 
+	/// Returns where this grant was issued.
+	pub(crate) fn account_binding(&self) -> &AccountBinding {
+		&self.account_binding
+	}
+
+	/// Binds this grant to the validated Snowflake account origin (ADR 0059 S5).
+	pub(crate) fn set_account_binding(&mut self, origin: Str) {
+		self.account_binding = AccountBinding::Origin(origin);
+	}
+
 	/// Returns the normalized workspace residency carried by a Codex access
 	/// token.
 	///
@@ -997,6 +1048,13 @@ impl OAuthTokenSet {
 	) -> Result<PrincipalId, OAuthError> {
 		let value = match resolution {
 			PrincipalResolution::StaticLabel { label } => label.clone(),
+			PrincipalResolution::BoundAccount => match &self.account_binding {
+				AccountBinding::Origin(origin) => url::Url::parse(origin.as_str())
+					.ok()
+					.and_then(|url| url.host_str().map(|host| Str::from(host.to_owned())))
+					.ok_or(OAuthError::PrincipalUnresolved)?,
+				AccountBinding::Unbound => return Err(OAuthError::AccountBindingMissing),
+			},
 			PrincipalResolution::TokenResponseField { pointer } => {
 				json_string_at(self.identity_response.expose_secret(), pointer)?
 			},
@@ -1051,26 +1109,51 @@ impl OAuthTokenSet {
 				.expires_in
 				.and_then(|duration| issued_at.checked_add(duration));
 		}
-		Ok(CredentialLease::bearer(meta, self.access_token))
+		let grant = self.account_binding.clone();
+		Ok(CredentialLease::bearer(meta, self.access_token).with_oauth_grant(grant))
 	}
 
 	/// Moves an OAuth result into the opaque persistence bundle.
 	pub(crate) fn into_stored_bundle(self) -> StoredOAuthBundle {
 		StoredOAuthBundle {
-			access_token:  self.access_token,
-			refresh_token: self.refresh_token,
-			token_type:    self.token_type,
-			expires_in:    self.expires_in,
+			access_token:    self.access_token,
+			refresh_token:   self.refresh_token,
+			token_type:      self.token_type,
+			expires_in:      self.expires_in,
+			account_binding: self.account_binding,
+		}
+	}
+}
+
+/// Where a stored OAuth grant was issued (ADR 0059 S5). `Unbound` is every
+/// bundle written before account binding, including every non-Snowflake
+/// provider; `Origin` names the Snowflake account origin the grant belongs to.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum AccountBinding {
+	/// No recorded account.
+	Unbound,
+	/// The validated `https://<account>.snowflakecomputing.com` origin.
+	Origin(Str),
+}
+
+/// The origin is an account host, not a credential, but it is never printed:
+/// a log line should say that a grant is bound, not to which tenant.
+impl std::fmt::Debug for AccountBinding {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Unbound => formatter.write_str("AccountBinding::Unbound"),
+			Self::Origin(_) => formatter.write_str("AccountBinding::Origin([ACCOUNT])"),
 		}
 	}
 }
 
 /// Move-only OAuth material owned inside the auth boundary.
 pub(crate) struct StoredOAuthBundle {
-	access_token:  SecretString,
-	refresh_token: Option<SecretString>,
-	token_type:    Str,
-	expires_in:    Option<Duration>,
+	access_token:    SecretString,
+	refresh_token:   Option<SecretString>,
+	token_type:      Str,
+	expires_in:      Option<Duration>,
+	account_binding: AccountBinding,
 }
 
 impl StoredOAuthBundle {
@@ -1084,7 +1167,11 @@ impl StoredOAuthBundle {
 		let token_type = self.token_type.as_bytes();
 		let mut encoded =
 			Zeroizing::new(Vec::with_capacity(24 + access.len() + refresh.len() + token_type.len()));
-		encoded.extend_from_slice(b"ORCB1");
+		encoded.extend_from_slice(if matches!(self.account_binding, AccountBinding::Origin(_)) {
+			b"ORCB2"
+		} else {
+			b"ORCB1"
+		});
 		encode_field(&mut encoded, access)?;
 		encode_field(&mut encoded, refresh)?;
 		encode_field(&mut encoded, token_type)?;
@@ -1094,27 +1181,44 @@ impl StoredOAuthBundle {
 				.map_or(u64::MAX, |value| value.as_secs())
 				.to_be_bytes(),
 		);
+		if let AccountBinding::Origin(origin) = &self.account_binding {
+			encode_field(&mut encoded, origin.as_bytes())?;
+		}
 		Ok(SecretBox::new(Box::new(mem::take(&mut *encoded))))
 	}
 
 	/// Decodes an authenticated store payload without exposing token text.
 	pub(crate) fn decode(encoded: &SecretBox<Vec<u8>>) -> Result<Self, OAuthError> {
 		let mut input = encoded.expose_secret().as_slice();
-		if !input.starts_with(b"ORCB1") {
+		let bound = input.starts_with(b"ORCB2");
+		if !bound && !input.starts_with(b"ORCB1") {
 			return Err(OAuthError::MalformedRenewableCredential);
 		}
 		input = &input[5..];
 		let access = Zeroizing::new(decode_field(&mut input)?);
 		let refresh = Zeroizing::new(decode_field(&mut input)?);
 		let token_type = Zeroizing::new(decode_field(&mut input)?);
-		if input.len() != 8 {
+		if input.len() < 8 || (!bound && input.len() != 8) {
 			return Err(OAuthError::MalformedRenewableCredential);
 		}
+		let (expiry, rest) = input.split_at(8);
 		let expires = u64::from_be_bytes(
-			input
+			expiry
 				.try_into()
 				.map_err(|_| OAuthError::MalformedRenewableCredential)?,
 		);
+		let account_binding = if bound {
+			let mut rest = rest;
+			let origin = decode_field(&mut rest)?;
+			if !rest.is_empty() {
+				return Err(OAuthError::MalformedRenewableCredential);
+			}
+			let origin =
+				String::from_utf8(origin).map_err(|_| OAuthError::MalformedRenewableCredential)?;
+			AccountBinding::Origin(Str::from(origin))
+		} else {
+			AccountBinding::Unbound
+		};
 		let access = String::from_utf8(access.to_vec())
 			.map_err(|_| OAuthError::MalformedRenewableCredential)?;
 		let refresh = String::from_utf8(refresh.to_vec())
@@ -1125,11 +1229,16 @@ impl StoredOAuthBundle {
 			return Err(OAuthError::MalformedRenewableCredential);
 		}
 		Ok(Self {
-			access_token:  SecretString::from(access),
+			access_token: SecretString::from(access),
 			refresh_token: (!refresh.is_empty()).then(|| SecretString::from(refresh)),
-			token_type:    token_type.into(),
-			expires_in:    (expires != u64::MAX).then(|| Duration::from_secs(expires)),
+			token_type: token_type.into(),
+			expires_in: (expires != u64::MAX).then(|| Duration::from_secs(expires)),
+			account_binding,
 		})
+	}
+
+	pub(crate) fn account_binding(&self) -> &AccountBinding {
+		&self.account_binding
 	}
 
 	pub(crate) fn into_refresh(self) -> Result<SecretString, OAuthError> {
@@ -1149,6 +1258,7 @@ pub(crate) fn encode_imported_bundle(
 		refresh_token: Some(refresh_token),
 		token_type: sf!("Bearer"),
 		expires_in: Some(expires_in),
+		account_binding: AccountBinding::Unbound,
 	}
 	.encode()
 }
@@ -1311,6 +1421,16 @@ pub enum OAuthError {
 	/// 0059 D2).
 	#[error("OAuth provider account is not configured")]
 	AccountNotConfigured,
+	/// The stored Snowflake credential records no account; nothing was sent.
+	/// Sign in again (ADR 0059 S5).
+	#[error("OAuth credential is not bound to an account; sign in again")]
+	AccountBindingMissing,
+	/// The credential was issued for another account than OMP_SNOWFLAKE_ACCOUNT
+	/// names; nothing was sent.
+	#[error(
+		"OAuth credential belongs to a different account than OMP_SNOWFLAKE_ACCOUNT; sign in again"
+	)]
+	AccountBindingMismatch,
 	/// Device polling reached its expiry or poll-count bound.
 	#[error("OAuth device code expired")]
 	PollingExhausted {
@@ -1374,7 +1494,50 @@ pub(crate) fn lease_stored_bundle(
 		generation: stored.metadata.generation,
 		expires_at,
 	};
-	Ok(CredentialLease::bearer(meta, bundle.access_token))
+	let grant = bundle.account_binding().clone();
+	Ok(CredentialLease::bearer(meta, bundle.access_token).with_oauth_grant(grant))
+}
+
+/// Writes one renewable test grant straight into the store, so route tests can
+/// lease it through the production source.
+#[cfg(test)]
+pub(crate) fn persist_test_grant(
+	store: &CredentialStore,
+	account: &AccountId<str>,
+	principal: &PrincipalId<str>,
+	access_token: &str,
+	binding: AccountBinding,
+) {
+	let bundle = StoredOAuthBundle {
+		access_token:    SecretString::from(access_token.to_owned()),
+		refresh_token:   Some(SecretString::from("refresh-marker".to_owned())),
+		token_type:      "Bearer".into(),
+		expires_in:      None,
+		account_binding: binding,
+	}
+	.encode()
+	.expect("encode test bundle");
+	store
+		.put_oauth_bundle(OAuthCredentialWrite {
+			account_id:          account,
+			principal_id:        principal,
+			bundle:              &bundle,
+			expires_at_ms:       None,
+			origin:              CredentialOrigin::Persistent,
+			now_ms:              1,
+			expected_generation: None,
+		})
+		.expect("store test grant");
+}
+
+/// Whether a stored OAuth grant predates account binding (ADR 0059 S5). Such a
+/// grant is refused on every use, so sign-in retires the account holding it.
+pub(crate) fn stored_grant_is_unbound(store: &CredentialStore, account: &AccountId<str>) -> bool {
+	store
+		.load_oauth_bundle(account)
+		.ok()
+		.and_then(|stored| StoredOAuthBundle::decode(&stored.bundle).ok())
+		.is_some_and(|bundle| bundle.account_binding() == &AccountBinding::Unbound)
 }
 
 /// OAuth persistence/refresh failure with secret-free evidence.
@@ -1495,6 +1658,7 @@ fn token_response(
 		expires_in:        parsed.expires_in.map(Duration::from_secs),
 		identity_response: response.body,
 		project:           None,
+		account_binding:   crate::auth::AccountBinding::Unbound,
 	})
 }
 
@@ -2298,6 +2462,7 @@ mod tests {
 			expires_in:        Some(Duration::from_secs(3600)),
 			identity_response: SecretString::from("{}".to_owned()),
 			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
 		};
 		let bundle = tokens.into_stored_bundle();
 		let encoded = bundle.encode().expect("encode");
@@ -2317,6 +2482,7 @@ mod tests {
 			expires_in:        None,
 			identity_response: SecretString::from("{}".to_owned()),
 			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
 		};
 		let encoded = tokens.into_stored_bundle().encode().expect("encode");
 		let decoded = StoredOAuthBundle::decode(&encoded).expect("decode");
@@ -2332,6 +2498,7 @@ mod tests {
 			expires_in:        None,
 			identity_response: SecretString::from("{}".to_owned()),
 			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
 		};
 		let meta = LeaseMeta {
 			account:    AccountId::from("account"),
@@ -2365,6 +2532,7 @@ mod tests {
 			expires_in:        None,
 			identity_response: SecretString::from("{}".to_owned()),
 			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
 		};
 		let http = TestHttp(Mutex::new(VecDeque::new()));
 		let clock = TestClock(issued_at);
@@ -2401,6 +2569,7 @@ mod tests {
 			expires_in:        Some(Duration::from_secs(1)),
 			identity_response: SecretString::from("{}".to_owned()),
 			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
 		};
 		let http = TestHttp(Mutex::new(VecDeque::from([OAuthHttpResponse {
 			status: 200,
@@ -2471,6 +2640,7 @@ mod tests {
 			expires_in:        Some(Duration::from_secs(3600)),
 			identity_response: SecretString::from(identity),
 			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
 		};
 		let http = TestHttp(Mutex::new(VecDeque::from([OAuthHttpResponse {
 			status:  200,
@@ -2601,5 +2771,49 @@ mod tests {
 			engine.poll_device(&spec, pending, &driver).await,
 			Err(OAuthError::Cancelled)
 		));
+	}
+}
+
+#[cfg(test)]
+mod account_binding_tests {
+	use omp_core::ExposeSecret as _;
+
+	use super::*;
+
+	fn push_field(output: &mut Vec<u8>, value: &[u8]) {
+		output.extend_from_slice(&(value.len() as u32).to_be_bytes());
+		output.extend_from_slice(value);
+	}
+
+	#[test]
+	fn bundle_written_before_account_binding_decodes_unbound_and_reencodes_byte_for_byte() {
+		// An ORCB1 bundle as every provider wrote it before S5. Non-Snowflake bundles
+		// keep this format.
+		let mut bytes = b"ORCB1".to_vec();
+		push_field(&mut bytes, b"access-1");
+		push_field(&mut bytes, b"refresh-1");
+		push_field(&mut bytes, b"Bearer");
+		bytes.extend_from_slice(&3600u64.to_be_bytes());
+		let stored = SecretBox::new(Box::new(bytes.clone()));
+		let bundle = StoredOAuthBundle::decode(&stored).expect("ORCB1 decodes");
+		assert_eq!(bundle.account_binding(), &AccountBinding::Unbound);
+		let reencoded = bundle.encode().expect("encodes");
+		assert_eq!(reencoded.expose_secret(), &bytes);
+	}
+
+	#[test]
+	fn account_bound_bundle_round_trips_its_origin_as_orcb2() {
+		let origin = sf!("https://myorg-myaccount.snowflakecomputing.com");
+		let bundle = StoredOAuthBundle {
+			access_token:    SecretString::from("access-2".to_owned()),
+			refresh_token:   Some(SecretString::from("refresh-2".to_owned())),
+			token_type:      sf!("Bearer"),
+			expires_in:      None,
+			account_binding: AccountBinding::Origin(origin.clone()),
+		};
+		let encoded = bundle.encode().expect("encodes");
+		assert!(encoded.expose_secret().starts_with(b"ORCB2"));
+		let decoded = StoredOAuthBundle::decode(&encoded).expect("decodes");
+		assert_eq!(decoded.account_binding(), &AccountBinding::Origin(origin));
 	}
 }

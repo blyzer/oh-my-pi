@@ -16,6 +16,9 @@ including:
   Copyright (c) Simon Sapin and many others notice; and
 * `cp` (ADR 0054 slice 4), an independent port of the upstream `pi-builtins`
   `cp`, which derives from uutils coreutils (MIT,
+  Copyright (c) uutils developers);
+* `dd` (ADR 0054 slice 5), an independent port of the upstream `pi-builtins`
+  `dd`, which derives from uutils coreutils (MIT,
   Copyright (c) uutils developers); and
 * utilities ported from earlier `pi-shell` in-process implementations.
 

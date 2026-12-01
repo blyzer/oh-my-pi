@@ -1023,6 +1023,7 @@ enum SourcePrincipalResolution {
 	TokenResponseField { pointer: Str },
 	UserinfoEndpoint { url: Str, field: Str },
 	StaticLabel { label: Str },
+	BoundAccount,
 }
 
 impl From<SourcePrincipalResolution> for PrincipalResolution {
@@ -1039,6 +1040,7 @@ impl From<SourcePrincipalResolution> for PrincipalResolution {
 				Self::UserinfoEndpoint { url, field }
 			},
 			SourcePrincipalResolution::StaticLabel { label } => Self::StaticLabel { label },
+			SourcePrincipalResolution::BoundAccount => Self::BoundAccount,
 		}
 	}
 }

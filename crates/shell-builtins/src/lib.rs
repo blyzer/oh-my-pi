@@ -31,6 +31,8 @@ mod comm;
 mod cp;
 mod cut;
 mod date;
+#[cfg(unix)]
+mod dd;
 mod diff;
 mod dirname;
 #[cfg(unix)]

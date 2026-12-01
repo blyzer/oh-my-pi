@@ -477,6 +477,10 @@ catalog-test:
 catalog-snapshot:
     OMP_LLM_CATALOG_REGEN=1 cargo run -p omp-catalog --example generate_snapshot --locked -- --relock
 
+# Policy tests for the v1 roster importer (plain Python; no cargo).
+catalog-import-tests:
+    python3 -m unittest crates/catalog/scripts/test_import_v1_models.py
+
 # Refresh the model roster fixture from pi's generated models.json (e.g. `git show origin/main:packages/catalog/src/models.json > /tmp/models.json`), then rebuild the snapshot. A second argument (`sambanova,helmcode`) limits the import to those providers and keeps the rest of the roster.
 [group('catalog')]
 catalog-import-v1 models_json only='':

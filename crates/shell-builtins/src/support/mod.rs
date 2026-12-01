@@ -19,6 +19,8 @@ pub(crate) mod line_ending;
 pub(crate) mod mode;
 pub(crate) mod mounts;
 pub(crate) mod num;
+#[cfg(unix)]
+pub(crate) mod openfile;
 pub(crate) mod parse;
 pub(crate) mod posix;
 #[cfg(unix)]

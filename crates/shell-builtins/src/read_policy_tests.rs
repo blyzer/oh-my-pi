@@ -193,7 +193,7 @@ mod read_only_denial {
 	use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 
 	use super::{Fixture, SECRET};
-	use crate::{chmod::Chmod, cp::Cp, host::run_util_with_policy, sd::Sd};
+	use crate::{chmod::Chmod, cp::Cp, dd::Dd, host::run_util_with_policy, sd::Sd};
 
 	struct ReadDeny(PathBuf);
 
@@ -378,6 +378,34 @@ mod read_only_denial {
 		assert!(!capture.out().contains(SECRET) && !capture.err().contains(SECRET));
 		assert!(dest.join("open").is_file(), "an admitted sibling is copied");
 		assert!(!dest.join("hidden").exists(), "the refused directory is not made");
+	}
+
+	/// ADR 0054 slice 5: `dd` reads its input through the read policy, so a
+	/// denied input is refused before the output is opened and prints nothing.
+	#[test]
+	fn dd_honours_the_read_policy() {
+		let fixture = fixture();
+		let (code, capture) = run_util_with_policy::<Dd>(
+			&["if=hidden/secret", "of=dd-out", "status=none"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_refused_untouched(&fixture, code, &capture.out(), &capture.err());
+		assert!(!fixture.root.join("dd-out").exists(), "the output is not created");
+
+		// The same command copies the admitted input.
+		let (code, capture) = run_util_with_policy::<Dd>(
+			&["if=mirror/secret", "of=dd-copy", "status=none"],
+			"",
+			&fixture.root,
+			policy(&fixture),
+		);
+		assert_eq!((code, capture.err()), (0, String::new()));
+		assert_eq!(
+			fs::read(fixture.root.join("dd-copy")).expect("copy"),
+			format!("{SECRET}\n").as_bytes()
+		);
 	}
 
 	#[test]
