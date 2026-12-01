@@ -247,9 +247,13 @@ check-e2e-wiring:
 [group('format & lint')]
 check-adr-bookkeeping:
     python3 scripts/check-adr-bookkeeping.py --base origin/omp2 --merge-base
+# Report whether each `Verified:` seal in docs/adr/STATUS.md is CURRENT, STALE, LIVE or UNKNOWN. Fails only on a malformed seal. Committed state only. CI: the `Rust format` job.
+[group('format & lint')]
+adr-seals:
+    python3 scripts/check-adr-seals.py
 # Run every formatter-check and linter this repo defines.
 [group('format & lint')]
-lint: fmt-check clippy proto-lint lint-locked-maps lintx-ratchet lint-editing-discipline check-e2e-wiring check-adr-bookkeeping
+lint: fmt-check clippy proto-lint lint-locked-maps lintx-ratchet lint-editing-discipline check-e2e-wiring check-adr-bookkeeping adr-seals
 
 # ---------------------------------------------------------------------------
 # Build & check

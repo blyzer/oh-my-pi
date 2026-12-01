@@ -7,7 +7,7 @@ This file is the active work queue for ADR follow-ups. It is distinct from
 
 Use these sources in order:
 
-1. The ADR's `STATUS.md` row, when it ends in a `Verified:` seal (defined in the `STATUS.md` preamble). To know whether something is built, read the row and run its re-check; do not open code.
+1. The ADR's `STATUS.md` row, when it ends in a `Verified:` seal (defined in the `STATUS.md` preamble). To know whether something is built, read the row and run `just adr-seals`: CURRENT or LIVE means trust the row (run its re-check if you need it current); do not open code.
 2. Current code and tests: when the row has no seal, when its re-check disagrees, or when the question is about behavior the row does not cover.
 3. Merged PR state on `omp2`.
 4. The affected ADR's `Status in omp` and implementation gate.
