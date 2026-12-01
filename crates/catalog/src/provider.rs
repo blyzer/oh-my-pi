@@ -349,6 +349,9 @@ pub enum OAuthExchangeKind {
 	KiloDeviceToken,
 	/// Completes Meta's device login and mints a Muse Code API key.
 	MuseCodeApiKey,
+	/// Completes Snowflake OAuth for local applications over PKCE and refreshes
+	/// through the account's token endpoint.
+	SnowflakeOauth,
 }
 
 /// OAuth device polling bounds.

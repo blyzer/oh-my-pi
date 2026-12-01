@@ -1307,6 +1307,10 @@ pub enum OAuthError {
 	/// Login was cancelled.
 	#[error("OAuth login was cancelled")]
 	Cancelled,
+	/// The OAuth provider account is not configured; no request is sent (ADR
+	/// 0059 D2).
+	#[error("OAuth provider account is not configured")]
+	AccountNotConfigured,
 	/// Device polling reached its expiry or poll-count bound.
 	#[error("OAuth device code expired")]
 	PollingExhausted {

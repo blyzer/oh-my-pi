@@ -137,6 +137,7 @@ const AZURE_DEPLOYMENT_ENV: &str = "OMP_AZURE_OPENAI_DEPLOYMENT";
 const AZURE_API_VERSION_ENV: &str = "OMP_AZURE_OPENAI_API_VERSION";
 const CLOUDFLARE_ACCOUNT_ID_ENV: &str = "OMP_CLOUDFLARE_ACCOUNT_ID";
 const CLOUDFLARE_GATEWAY_NAME_ENV: &str = "OMP_CLOUDFLARE_AI_GATEWAY_NAME";
+const SNOWFLAKE_ACCOUNT_ENV: &str = "OMP_SNOWFLAKE_ACCOUNT";
 
 /// Production inference-registry or credential-state construction failure.
 #[derive(Debug, thiserror::Error)]
@@ -1587,7 +1588,8 @@ async fn production_assembly_with_catalog(
 	.with_settings(inference_settings)
 	.with_aws_registry_availability(aws_availability)
 	.with_azure_endpoint(production_azure_endpoint()?)
-	.with_cloudflare_gateway(production_cloudflare_gateway()?);
+	.with_cloudflare_gateway(production_cloudflare_gateway()?)
+	.with_snowflake_account(production_snowflake_account()?);
 	let dependencies = dependencies.with_usage_manager(usage_manager);
 	#[cfg(feature = "local-applefm")]
 	let dependencies = {
@@ -1786,6 +1788,25 @@ fn env_override(name: &str) -> Option<Str> {
 		(!value.is_empty()).then(|| Str::from(value))
 	})
 }
+/// Reads the Snowflake account from the environment (ADR 0059 D2).
+fn production_snowflake_account()
+-> Result<Option<omp_ai::provider::snowflake::SnowflakeAccountConfig>, RegistryError> {
+	snowflake_account_from(env_override(SNOWFLAKE_ACCOUNT_ENV))
+}
+
+/// An absent value leaves the Snowflake route dormant; an invalid one is
+/// refused at startup.
+fn snowflake_account_from(
+	account: Option<Str>,
+) -> Result<Option<omp_ai::provider::snowflake::SnowflakeAccountConfig>, RegistryError> {
+	account
+		.map(|account| {
+			omp_ai::provider::snowflake::SnowflakeAccountConfig::new(account.as_str())
+				.map_err(|error| RegistryError::CatalogComposition(Box::new(error)))
+		})
+		.transpose()
+}
+
 /// Reads the Cloudflare AI Gateway coordinates from the environment.
 fn production_cloudflare_gateway() -> Result<Option<CloudflareGatewayConfig>, RegistryError> {
 	cloudflare_gateway_from(
@@ -1882,6 +1903,20 @@ mod tests {
 			assert!(cloudflare_gateway_from(some(bad), some("gw")).is_err(), "account {bad}");
 			assert!(cloudflare_gateway_from(some("acct"), some(bad)).is_err(), "gateway {bad}");
 			assert!(cloudflare_gateway_from(some(bad), None).is_err(), "lone account {bad}");
+		}
+	}
+
+	#[test]
+	fn snowflake_account_is_optional_and_validated_at_startup() {
+		let some = |value: &str| Some(Str::from(value));
+		assert!(snowflake_account_from(None).expect("unset").is_none());
+		assert!(
+			snowflake_account_from(some("myorg-myaccount"))
+				.expect("identifier")
+				.is_some()
+		);
+		for bad in ["https://evil.example", "http://myorg-myaccount.snowflakecomputing.com", "a/b"] {
+			assert!(snowflake_account_from(some(bad)).is_err(), "{bad}");
 		}
 	}
 
