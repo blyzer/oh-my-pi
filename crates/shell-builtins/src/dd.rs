@@ -171,6 +171,15 @@ enum DdFault {
 	/// Three conversions of which two may not be combined.
 	#[error("cannot combine any two of {{ascii,ebcdic,ibm}}")]
 	CombineAny,
+	/// A block size above MAX_BLOCK_BYTES, refused before any buffer exists.
+	#[error("{operand}={value} exceeds the {max}-byte block limit")]
+	BlockTooLarge { operand: &'static str, value: u64, max: u64 },
+	/// A buffer the copy needs could not be allocated.
+	#[error("cannot allocate a {bytes}-byte buffer")]
+	Alloc { bytes: u64 },
+	/// A FIFO or socket was named as output; dd refuses to block opening one.
+	#[error("refusing to write to special file {quoted}")]
+	SpecialOutput { quoted: String },
 	/// A file could not be opened.
 	#[error("failed to open {quoted}: {}", strip_errno(.source))]
 	Open { quoted: String, source: io::Error },
@@ -278,10 +287,10 @@ impl Settings {
 			match &bytes[..eq] {
 				b"if" => input = Some(value.to_os_string()),
 				b"of" => output = Some(value.to_os_string()),
-				b"bs" => block = Some(block_size(host, text)?),
-				b"ibs" => ibs = Some(block_size(host, text)?),
-				b"obs" => obs = Some(block_size(host, text)?),
-				b"cbs" => cbs = Some(block_size(host, text)?),
+				b"bs" => block = Some(block_size(host, "bs", text)?),
+				b"ibs" => ibs = Some(block_size(host, "ibs", text)?),
+				b"obs" => obs = Some(block_size(host, "obs", text)?),
+				b"cbs" => cbs = Some(block_size(host, "cbs", text)?),
 				b"count" => count = Some(amount(host, text)?),
 				b"skip" | b"iseek" => skip = amount(host, text)?,
 				b"seek" | b"oseek" => seek = amount(host, text)?,
@@ -337,6 +346,17 @@ fn fail<T>(host: &mut Host, fault: DdFault) -> Result<T, i32> {
 	Err(1)
 }
 
+/// A zeroed buffer of len bytes, or the fault when the allocator refuses. The
+/// reserve is fallible, so a host short of memory reports a fault instead of
+/// aborting the shell.
+fn zeroed(len: usize) -> Result<Vec<u8>, DdFault> {
+	let mut buf = Vec::new();
+	buf.try_reserve_exact(len)
+		.map_err(|_| DdFault::Alloc { bytes: len as u64 })?;
+	buf.resize(len, 0);
+	Ok(buf)
+}
+
 /// The bytes a `skip=`, `seek=` or `count=`-style amount stands for.
 fn bytes_of(amount: Amount, block: usize) -> u64 {
 	if amount.bytes {
@@ -346,13 +366,25 @@ fn bytes_of(amount: Amount, block: usize) -> u64 {
 	}
 }
 
-/// A block size: a positive number of bytes.
-fn block_size(host: &mut Host, text: &str) -> Result<usize, i32> {
+/// Largest block an operand may name: ibs, obs, bs and cbs. A block is one
+/// buffer the shell process holds, so one operand may not ask for more memory
+/// than a copy can use. The value is a chosen bound, not a measured one.
+const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A block size: a positive number of bytes, at most MAX_BLOCK_BYTES.
+fn block_size(host: &mut Host, operand: &'static str, text: &str) -> Result<usize, i32> {
 	let parsed = amount(host, text)?;
-	match usize::try_from(parsed.value) {
-		Ok(size) if size > 0 && !parsed.bytes => Ok(size),
-		_ => fail(host, DdFault::InvalidNumber { quoted: quoted(text), reason: "" }),
+	if parsed.bytes || parsed.value == 0 {
+		return fail(host, DdFault::InvalidNumber { quoted: quoted(text), reason: "" });
 	}
+	if parsed.value > MAX_BLOCK_BYTES {
+		return fail(host, DdFault::BlockTooLarge {
+			operand,
+			value: parsed.value,
+			max: MAX_BLOCK_BYTES,
+		});
+	}
+	Ok(parsed.value as usize)
 }
 
 fn amount(host: &mut Host, text: &str) -> Result<Amount, i32> {
@@ -652,25 +684,33 @@ impl<'h> Copier<'h> {
 			return Ok(());
 		};
 		let resolved = self.host.resolve(&name);
-		let is_device = std::fs::metadata(&resolved)
-			.is_ok_and(|meta| meta.file_type().is_char_device() || meta.file_type().is_block_device());
-		if is_device && resolved.as_path() != Path::new(DEV_NULL) {
+		let kind = std::fs::metadata(&resolved)
+			.ok()
+			.map(|meta| meta.file_type());
+		if kind.is_some_and(|kind| kind.is_char_device() || kind.is_block_device())
+			&& resolved.as_path() != Path::new(DEV_NULL)
+		{
 			return Err(self.fail(DdFault::Device { quoted: quoted(&name) }));
 		}
-		let existing = std::fs::metadata(&resolved).is_ok();
-		if self.s.conv & C_NOCREAT != 0 && !existing {
+		if kind.is_some_and(|kind| kind.is_fifo() || kind.is_socket()) {
+			// A write-open of a FIFO with no reader blocks in open(2), where
+			// cancellation cannot reach it, so the name is refused first.
+			return Err(self.fail(DdFault::SpecialOutput { quoted: quoted(&name) }));
+		}
+		if self.s.conv & C_NOCREAT != 0 && kind.is_none() {
 			let shown = quoted(&name);
 			let source = io::Error::from_raw_os_error(libc::ENOENT);
 			return Err(self.fail(DdFault::Open { quoted: shown, source }));
 		}
 		let seek_total = bytes_of(self.s.seek, self.s.obs);
+		// seek= and notrunc keep the output bytes before the seek position: a
+		// write-only open that never truncates. The copy never reads the output, so
+		// it asks for no read access.
 		let access = if self.s.conv & C_EXCL != 0 {
 			PathAccess::CreateNew
 		} else if self.s.oflags & F_APPEND != 0 {
 			PathAccess::Append
-		} else if seek_total > 0 {
-			PathAccess::ReadWrite
-		} else if self.s.conv & C_NOTRUNC != 0 {
+		} else if seek_total > 0 || self.s.conv & C_NOTRUNC != 0 {
 			PathAccess::Write
 		} else {
 			PathAccess::Truncate
@@ -766,7 +806,10 @@ impl<'h> Copier<'h> {
 	/// error was reported under `conv=noerror` and its block was skipped.
 	fn read_block(&mut self, want: usize) -> Result<Option<Vec<u8>>, i32> {
 		let fullblock = self.s.iflags & F_FULLBLOCK != 0;
-		let mut buf = vec![0u8; want];
+		let mut buf = match zeroed(want) {
+			Ok(buf) => buf,
+			Err(fault) => return Err(self.fail(fault)),
+		};
 		let mut total = 0;
 		while total < want {
 			match self.read_once(&mut buf[total..]) {
@@ -828,11 +871,17 @@ impl<'h> Copier<'h> {
 		if self.seek_input(SeekFrom::Current(to_i64(total))).is_ok() {
 			return Ok(());
 		}
+		let mut buf = match zeroed(self.s.ibs) {
+			Ok(buf) => buf,
+			Err(fault) => return Err(self.fail(fault)),
+		};
 		let mut left = total;
 		while left > 0 {
+			if self.host.is_cancelled() {
+				return Err(CANCELLED);
+			}
 			let want = usize::try_from(left.min(self.s.ibs as u64)).unwrap_or(usize::MAX);
-			let mut buf = vec![0u8; want];
-			match self.read_once(&mut buf) {
+			match self.read_once(&mut buf[..want]) {
 				Ok(0) => break,
 				Ok(n) => left -= n as u64,
 				Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -857,6 +906,9 @@ impl<'h> Copier<'h> {
 			} else {
 				0
 			};
+			if data.try_reserve_exact(self.s.ibs - data.len()).is_err() {
+				return Err(self.fail(DdFault::Alloc { bytes: self.s.ibs as u64 }));
+			}
 			data.resize(self.s.ibs, pad);
 		}
 		if self.s.conv & C_SWAB != 0 {
@@ -882,7 +934,7 @@ impl<'h> Copier<'h> {
 		if self.s.conv & (C_BLOCK | C_UNBLOCK) != 0 {
 			let mut out = Vec::with_capacity(data.len());
 			if self.s.conv & C_BLOCK != 0 {
-				self.block(data, &mut out);
+				self.block(data, &mut out)?;
 			} else {
 				self.unblock(data, &mut out);
 			}
@@ -892,18 +944,23 @@ impl<'h> Copier<'h> {
 		}
 	}
 
-	/// `conv=block`: each newline pads its record to `cbs` with spaces, and a
-	/// record longer than `cbs` is cut, counting each cut once.
-	fn block(&mut self, data: &[u8], out: &mut Vec<u8>) {
+	/// conv=block: each newline pads its record to cbs with spaces, and a record
+	/// longer than cbs is cut, counting each cut once. Whole obs pieces are
+	/// written as the padded output grows, so the buffer holds at most one block
+	/// and one record, and each newline observes cancellation.
+	fn block(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), i32> {
 		let cbs = self.s.cbs;
+		let obs = self.s.obs;
 		for &byte in data {
 			if byte == self.newline {
-				while self.col < cbs {
-					out.push(self.space);
-					self.col += 1;
+				if self.host.is_cancelled() {
+					return Err(CANCELLED);
 				}
+				let pad = cbs.saturating_sub(self.col);
+				out.resize(out.len() + pad, self.space);
 				self.col = 0;
 				self.truncating = false;
+				self.flush_pieces(out, obs)?;
 			} else if self.col < cbs {
 				out.push(byte);
 				self.col += 1;
@@ -912,6 +969,17 @@ impl<'h> Copier<'h> {
 				self.r_truncate += 1;
 			}
 		}
+		Ok(())
+	}
+
+	/// Writes each whole size-byte piece of out and keeps the remainder.
+	fn flush_pieces(&mut self, out: &mut Vec<u8>, size: usize) -> Result<(), i32> {
+		let whole = out.len() / size * size;
+		for piece in out[..whole].chunks(size) {
+			self.emit(piece)?;
+		}
+		out.drain(..whole);
+		Ok(())
 	}
 
 	/// `conv=unblock`: each `cbs` record loses its trailing spaces and gains a
@@ -945,18 +1013,6 @@ impl<'h> Copier<'h> {
 		if data.is_empty() {
 			return Ok(());
 		}
-		if self.s.conv & C_SPARSE != 0 && data.iter().all(|&byte| byte == 0) {
-			self.flush_gathered()?;
-			if self
-				.seek_output(SeekFrom::Current(to_i64(data.len() as u64)))
-				.is_ok()
-			{
-				self.final_seek = true;
-				self.count_write(data.len());
-				return Ok(());
-			}
-		}
-		self.final_seek = false;
 		if self.s.gather {
 			self.gathered.extend_from_slice(data);
 			let obs = self.s.obs;
@@ -979,7 +1035,21 @@ impl<'h> Copier<'h> {
 		self.write_block(&block)
 	}
 
+	/// Writes one output block. Under conv=sparse an all-zero block is seeked
+	/// over: holes are decided per output block, not per input
+	/// fragment.
 	fn write_block(&mut self, data: &[u8]) -> Result<(), i32> {
+		if self.s.conv & C_SPARSE != 0
+			&& data.iter().all(|&byte| byte == 0)
+			&& self
+				.seek_output(SeekFrom::Current(to_i64(data.len() as u64)))
+				.is_ok()
+		{
+			self.final_seek = true;
+			self.count_write(data.len());
+			return Ok(());
+		}
+		self.final_seek = false;
 		self.write_out(data)?;
 		self.count_write(data.len());
 		Ok(())
