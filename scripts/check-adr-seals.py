@@ -63,7 +63,9 @@ class Seal:
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 RUST_TEST = re.compile(r"#\[\s*(?:[A-Za-z_]\w*::)*test\b")
 RUST_IGNORE = re.compile(r"#\[\s*ignore\b")
-PYTHON_SKIP = re.compile(r"@(?:unittest\.)?skip|@pytest\.mark\.skip")
+# `skip` as a whole word: `skipIf`, `skipUnless`, `skipif` and a mark such as `skipper` may not skip.
+PYTHON_SKIP = re.compile(r"@(?:unittest\.)?skip\b|@pytest\.mark\.skip\b")
+PYTHON_DEF = re.compile(r"\s*(?:async\s+)?(?:def|class)\s")
 
 
 def parse_tests(spec):
@@ -101,7 +103,9 @@ def definitions(text, path, name):
                 cursor -= 1
                 continue
             stripped = re.sub(r"\s+//.*$", "", stripped)
-            ends_item = stripped.endswith(("}", ";", "{")) and not stripped.startswith(("#", "@"))
+            # Rust items end in `}`, `;` or `{`; a Python definition above is the previous item.
+            ends_item = (PYTHON_DEF.match(stripped) if path.endswith(".py")
+                         else stripped.endswith(("}", ";", "{")) and not stripped.startswith(("#", "@")))
             if not stripped or ends_item:
                 break
             above.append(stripped)

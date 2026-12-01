@@ -270,6 +270,26 @@ class GitTests(unittest.TestCase):
         self.assertIn("tests: 1/1 found", line)
         self.assertNotIn("ignored or skipped", line)
 
+    def test_a_conditional_or_custom_skip_mark_does_not_hide_a_running_python_test(self):
+        for decorator in ("@unittest.skipIf(False, 'x')", "@unittest.skipUnless(True, 'x')",
+                          "@pytest.mark.skipif(False, reason='x')", "@pytest.mark.skipper"):
+            with self.subTest(decorator=decorator):
+                self.setUp()
+                source = f"import unittest\n\n\nclass T(unittest.TestCase):\n    {decorator}\n    def test_it(self):\n        pass\n"
+                self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+                line = self.report()[0]
+                self.assertIn("tests: 1/1 found", line)
+                self.assertNotIn("ignored or skipped", line)
+    def test_a_skip_on_the_previous_python_function_does_not_leak_into_the_next(self):
+        source = ("import unittest\n\n\nclass T(unittest.TestCase):\n    @unittest.skip('later')\n"
+                  "    def test_a(self):\n        pass\n    def test_b(self):\n        pass\n")
+        self.sealed_tests("scripts/test_x.py::test_b", {"scripts/test_x.py": source})
+        line = self.report()[0]
+        self.assertIn("tests: 1/1 found", line)
+        self.assertNotIn("ignored or skipped", line)
+        self.setUp()
+        self.sealed_tests("scripts/test_x.py::test_a", {"scripts/test_x.py": source})
+        self.assertIn("ignored or skipped", self.report()[0])
     def test_a_longer_name_does_not_satisfy_a_shorter_one(self):
         self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it_more() {}\n"})
         self.assertIn("BROKEN", self.report()[0])
