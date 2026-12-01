@@ -138,7 +138,7 @@ Licences. The root `LICENSE` is MIT, "Copyright (c) 2025 Mario Zechner" and "Cop
 
 ## Status in omp
 
-**Status: In progress. S1 to S5 landed (S5 as #797); the S5 account-binding follow-up is in review; S6 and S7 are not started.**
+**Status: In progress. S1 to S5 landed (S5 as #797); the S5 account-binding follow-up landed as #804; S6 and S7 are not started.**
 
 **S5 (Snowflake sign-in and provider data, `login` command and account route; landed as #797, account-binding follow-up in #804).**
 - Files: `crates/ai/src/auth/oauth/custom/snowflake.rs` (PKCE handler: loopback on `127.0.0.1:54551`, paste fallback, refresh to the account token endpoint); `crates/ai/src/provider/snowflake.rs` (account validation, `from_env_value`, `ACCOUNT_ENV`, `SnowflakeAccountEnvError`); `crates/ai/src/provider/builtin.rs` (`snowflake_effective_route`); `crates/ai/src/auth/oauth.rs` (`AccountBinding`, bundle format `ORCB2`, `stored_grant_is_unbound`); `crates/ai/src/auth/lease.rs` (`LeaseGrant`); `crates/ai/src/auth/manager.rs` (`retire_pre_binding_snowflake_accounts`); `crates/driver/src/registry.rs`; `crates/catalog/scripts/import_v1_models.py`; `fixtures/llm-oracle/catalog/providers.toml` and `oauth.toml`; regenerated `crates/catalog/data/catalog.postcard` and `sources.lock.json`.
