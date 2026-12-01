@@ -1754,6 +1754,27 @@ fn dd_noerror_sync_pads_a_failed_block_with_nuls() {
 	assert_eq!(code, 0, "{}", capture.err());
 	assert_eq!(fs::read(tree.root.join("out")).expect("out"), vec![0u8; 3 * 512]);
 }
+/// A byte `count=` spends the bytes a padded failed block stepped over, as
+/// GNU does by counting that block as a record (PR #798 review).
+#[cfg(target_os = "linux")]
+#[test]
+fn dd_noerror_sync_spends_a_byte_count_on_failed_blocks() {
+	let tree = Tree::new();
+	let (code, capture) = dd_cancelled_after(
+		&[
+			"if=/proc/self/mem",
+			"of=out",
+			"ibs=512",
+			"conv=noerror,sync",
+			"count=1024B",
+			"status=none",
+		],
+		tree.root.clone(),
+		std::time::Duration::from_secs(2),
+	);
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), vec![0u8; 1024]);
+}
 #[test]
 fn dd_notrunc_keeps_the_tail_of_an_existing_output() {
 	let tree = Tree::new();
