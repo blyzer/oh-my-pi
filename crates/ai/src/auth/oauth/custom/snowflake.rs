@@ -158,6 +158,8 @@ mod tests {
 		io::{AsyncReadExt as _, AsyncWriteExt as _},
 		net::TcpStream,
 	};
+	use omp_catalog::provider::PrincipalResolution;
+	use sha2::{Digest as _, Sha256};
 	use url::Url;
 
 	use super::*;
@@ -333,9 +335,14 @@ mod tests {
 		let interaction = async {
 			let url = authorization_url(&session).await;
 			let state = state_of(&url);
-			let response =
-				raw_callback(CALLBACK_PORT, &format!("/?code=browser-code&state={state}")).await;
-			assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+			if port_is_free(CALLBACK_PORT) {
+				let response =
+					raw_callback(CALLBACK_PORT, &format!("/?code=browser-code&state={state}")).await;
+				assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+			} else {
+				// Another process holds 54551: the flow degrades to the pasted callback.
+				paste_callback(&session, CALLBACK_PORT, &state, "browser-code").await;
+			}
 			url
 		};
 		let (tokens, url) = tokio::join!(exchange, interaction);
@@ -369,9 +376,10 @@ mod tests {
 		let http = Arc::new(ScriptedHttp::new(vec![token_response("access-2", Some("refresh-2"))]));
 		let dispatcher = dispatcher(http.clone(), Some(account()));
 		let refreshed = dispatcher
-			.refresh(
+			.refresh_bound(
 				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
 				SecretString::from("refresh-1".to_owned()),
+				crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)),
 			)
 			.await
 			.expect("refresh");
@@ -443,6 +451,181 @@ mod tests {
 		assert!(matches!(result, Err(OAuthCustomDispatchError::Protocol(OAuthError::StateMismatch))));
 		assert!(http.requests.lock().is_empty());
 		drop(holder);
+	}
+
+	/// Reports whether the loopback port can be bound right now.
+	fn port_is_free(port: u16) -> bool {
+		StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+	}
+
+	/// Answers the authorization prompt by pasting the callback URL.
+	async fn paste_callback(session: &AuthSession, port: u16, state: &str, code: &str) {
+		session
+			.responses
+			.send_async(AuthResponse {
+				session: session.id.clone(),
+				input:   AuthInput::CallbackUrl(SecretString::from(format!(
+					"http://127.0.0.1:{port}/?code={code}&state={state}"
+				))),
+			})
+			.await
+			.expect("paste response");
+	}
+
+	/// One complete sign-in through the paste fallback, with the port held so the loopback cannot bind.
+	async fn paste_sign_in(
+		http: Arc<ScriptedHttp>,
+		account: Option<SnowflakeAccountConfig>,
+		session_id: &'static str,
+	) -> Result<OAuthTokenSet, OAuthCustomDispatchError> {
+		let holder = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve port");
+		let port = holder.local_addr().expect("local address").port();
+		let dispatcher = dispatcher(http, account);
+		let spec = spec(&format!("http://127.0.0.1:{port}/"));
+		let (session, driver, _) = default_login_channels(LoginSessionId::from(session_id));
+		let exchange = dispatcher.exchange(&spec, &driver);
+		let interaction = async {
+			let state = state_of(&authorization_url(&session).await);
+			paste_callback(&session, port, &state, "pasted-code").await;
+		};
+		let (tokens, ()) = tokio::join!(exchange, interaction);
+		drop(holder);
+		tokens
+	}
+
+	/// RFC 4648 base64url without padding, written out so the test does not reuse the code under test.
+	fn base64_url_no_pad(bytes: &[u8]) -> String {
+		const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+		let mut out = String::new();
+		for chunk in bytes.chunks(3) {
+			let word = (u32::from(chunk[0]) << 16)
+				| (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+				| u32::from(*chunk.get(2).unwrap_or(&0));
+			for index in 0..=chunk.len() {
+				out.push(char::from(ALPHABET[((word >> (18 - 6 * index)) & 63) as usize]));
+			}
+		}
+		out
+	}
+
+	#[tokio::test]
+	async fn authorization_request_carries_pkce_s256_scope_and_client_id() {
+		let http = Arc::new(ScriptedHttp::new(vec![token_response("access-k", Some("refresh-k"))]));
+		let holder = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve port");
+		let port = holder.local_addr().expect("local address").port();
+		let dispatcher = dispatcher(http.clone(), Some(account()));
+		let spec = spec(&format!("http://127.0.0.1:{port}/"));
+		let (session, driver, _) = default_login_channels(LoginSessionId::from("snowflake-pkce"));
+		let exchange = dispatcher.exchange(&spec, &driver);
+		let interaction = async {
+			let url = authorization_url(&session).await;
+			paste_callback(&session, port, &state_of(&url), "pkce-code").await;
+			url
+		};
+		let (tokens, url) = tokio::join!(exchange, interaction);
+		tokens.expect("exchange");
+		drop(holder);
+		let query: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+		assert_eq!(query.get("client_id").map(String::as_str), Some("LOCAL_APPLICATION"));
+		assert_eq!(query.get("scope").map(String::as_str), Some("refresh_token"));
+		assert_eq!(query.get("code_challenge_method").map(String::as_str), Some("S256"));
+		let requests = http.requests.lock();
+		let form = form(requests[0].body.as_ref());
+		let verifier = form
+			.iter()
+			.find(|(name, _)| name == "code_verifier")
+			.map(|(_, value)| value.as_str())
+			.expect("code_verifier in the token request");
+		let challenge = base64_url_no_pad(&Sha256::digest(verifier.as_bytes()));
+		assert_eq!(query.get("code_challenge").map(String::as_str), Some(challenge.as_str()));
+	}
+
+	#[tokio::test]
+	async fn sign_in_binds_the_token_set_to_the_validated_account() {
+		let http = Arc::new(ScriptedHttp::new(vec![token_response("access-b", Some("refresh-b"))]));
+		let tokens = paste_sign_in(http.clone(), Some(account()), "snowflake-bind")
+			.await
+			.expect("sign-in");
+		assert_eq!(tokens.account_binding(), &crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)));
+		let principal = tokens
+			.resolve_principal(&PrincipalResolution::BoundAccount, http.as_ref())
+			.await
+			.expect("principal");
+		assert_eq!(principal.as_str(), "myorg-myaccount.snowflakecomputing.com");
+	}
+
+	#[tokio::test]
+	async fn two_snowflake_accounts_resolve_to_distinct_principals() {
+		let http = Arc::new(ScriptedHttp::new(vec![
+			token_response("access-1", Some("refresh-1")),
+			token_response("access-2", Some("refresh-2")),
+		]));
+		let first = paste_sign_in(http.clone(), Some(account()), "snowflake-one")
+			.await
+			.expect("first sign-in");
+		let other = SnowflakeAccountConfig::new("otherorg-otheraccount").expect("valid account");
+		let second = paste_sign_in(http.clone(), Some(other), "snowflake-two")
+			.await
+			.expect("second sign-in");
+		let first = first
+			.resolve_principal(&PrincipalResolution::BoundAccount, http.as_ref())
+			.await
+			.expect("first principal");
+		let second = second
+			.resolve_principal(&PrincipalResolution::BoundAccount, http.as_ref())
+			.await
+			.expect("second principal");
+		assert_ne!(first.as_str(), second.as_str());
+	}
+
+	#[tokio::test]
+	async fn refresh_with_a_different_env_account_sends_no_request() {
+		let http = Arc::new(ScriptedHttp::new(Vec::new()));
+		let other = SnowflakeAccountConfig::new("otherorg-otheraccount").expect("valid account");
+		let dispatcher = dispatcher(http.clone(), Some(other));
+		let refused = dispatcher
+			.refresh_bound(
+				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
+				SecretString::from("refresh-old".to_owned()),
+				crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)),
+			)
+			.await;
+		assert!(matches!(refused, Err(OAuthError::AccountBindingMismatch)), "{refused:?}");
+		assert!(http.requests.lock().is_empty(), "a refresh token must not leave for another account");
+	}
+
+	#[tokio::test]
+	async fn refresh_of_a_credential_without_an_account_binding_sends_no_request() {
+		let http = Arc::new(ScriptedHttp::new(Vec::new()));
+		let dispatcher = dispatcher(http.clone(), Some(account()));
+		let refused = dispatcher
+			.refresh_bound(
+				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
+				SecretString::from("refresh-legacy".to_owned()),
+				crate::auth::AccountBinding::Unbound,
+			)
+			.await;
+		assert!(matches!(refused, Err(OAuthError::AccountBindingMissing)), "{refused:?}");
+		assert!(http.requests.lock().is_empty());
+	}
+
+	#[tokio::test]
+	async fn refresh_rejected_when_snowflake_revokes_the_grant_is_terminal() {
+		let http = Arc::new(ScriptedHttp::new(vec![OAuthHttpResponse {
+			status:  400,
+			headers: HeaderMap::new(),
+			body:    SecretString::from("{\"error\":\"invalid_grant\"}".to_owned()),
+		}]));
+		let dispatcher = dispatcher(http.clone(), Some(account()));
+		let refused = dispatcher
+			.refresh_bound(
+				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
+				SecretString::from("refresh-revoked".to_owned()),
+				crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)),
+			)
+			.await;
+		assert!(matches!(refused, Err(OAuthError::RefreshRejected { .. })), "{refused:?}");
+		assert_eq!(http.requests.lock().len(), 1);
 	}
 
 	#[tokio::test]
