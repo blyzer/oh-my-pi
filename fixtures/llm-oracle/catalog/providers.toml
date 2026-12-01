@@ -817,7 +817,7 @@ name = "Snowflake Cortex"
 default_model = "claude-opus-5-5"
 transport = "anthropic-messages"
 base_url = "https://snowflake-account.invalid/api/v2/cortex"
-auth = { type = "bearer", env = ["SNOWFLAKE_PAT"] }
+auth = { type = "bearer", env = ["OMP_SNOWFLAKE_PAT", "SNOWFLAKE_PAT"] }
 oauth_flow = "snowflake"
 facets = ["chat"]
 # Credential-scoped roster (ADR 0059 S5): models come from the bundled roster, never a live fetch.
