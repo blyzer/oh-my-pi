@@ -8,6 +8,7 @@ use crate::{answer::Answer, call::Call, error::Error};
 pub mod builtin;
 pub mod copilot;
 pub(crate) mod http;
+pub mod snowflake;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

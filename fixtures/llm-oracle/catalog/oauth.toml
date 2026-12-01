@@ -165,6 +165,19 @@ exchange = "mistral-vibe-api-key"
 principal_resolution = { kind = "static-label", label = "mistral" }
 
 [[provider]]
+provider = "snowflake"
+credential_provider = "snowflake"
+kind = "custom-exchange"
+client_id = "LOCAL_APPLICATION"
+# Placeholder endpoints: the account host replaces the origin at sign-in and refresh (ADR 0059 D2).
+authorize_url = "https://snowflake-account.invalid/oauth/authorize"
+token_url = "https://snowflake-account.invalid/oauth/token-request"
+scopes = ["refresh_token"]
+exchange = "snowflake-oauth"
+custom_params = { redirect_uri = "http://127.0.0.1:54551/" }
+principal_resolution = { kind = "static-label", label = "snowflake" }
+
+[[provider]]
 provider = "kilo"
 credential_provider = "kilo"
 kind = "custom-exchange"
