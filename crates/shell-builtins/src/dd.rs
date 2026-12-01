@@ -807,6 +807,9 @@ impl<'h> Copier<'h> {
 	/// error was reported under `conv=noerror` and its block was skipped.
 	/// As in GNU `dd.c`, a skipped block alone leaves the exit status at 0;
 	/// the copy fails only when the input cannot be advanced past it.
+	/// `Host::error` also records status 1 on the host, and `Copier::main`
+	/// does not read it back (`cat` and `rm` do), so that is what keeps the
+	/// exit at 0 here.
 	fn read_block(&mut self, want: usize) -> Result<Option<Vec<u8>>, i32> {
 		let fullblock = self.s.iflags & F_FULLBLOCK != 0;
 		let mut buf = match zeroed(want) {
