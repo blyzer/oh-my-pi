@@ -313,6 +313,27 @@ class GitTests(unittest.TestCase):
                 else:
                     self.assertIn("tests: 1/1 found", line)
                     self.assertNotIn("ignored or skipped", line)
+    def test_a_skip_on_a_class_with_a_wrapped_header_skips_its_methods(self):
+        source = ("import unittest\n\n\n@unittest.skip('later')\nclass T(\n    unittest.TestCase,\n):\n"
+                  "    def test_it(self):\n        pass\n")
+        self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+        self.assertIn("ignored or skipped", self.report()[0])
+    def test_rust_block_comments_hide_nothing_and_reveal_nothing(self):
+        cases = {
+            "a test commented out in a block comment": ("/*\n#[test]\nfn proves_it() {}\n*/\n", "BROKEN"),
+            "an ignore commented out in a block comment": ("#[test]\n/*\n#[ignore]\n*/\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a block comment before the fn on its line": ("#[test]\n/* note */ fn proves_it() {}\n", "tests: 1/1 found"),
+            "a comment marker inside an attribute string": ('#[doc = "/* not a comment"]\n#[test]\nfn proves_it() {}\n', "tests: 1/1 found"),
+            "a nested block comment": ("#[test]\n/* a /* b */ #[ignore] */\nfn proves_it() {}\n", "tests: 1/1 found"),
+        }
+        for label, (source, expected) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+                line = self.report()[0]
+                self.assertIn(expected, line)
+                if expected != "BROKEN":
+                    self.assertNotIn("ignored or skipped", line)
     def test_a_longer_name_does_not_satisfy_a_shorter_one(self):
         self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it_more() {}\n"})
         self.assertIn("BROKEN", self.report()[0])

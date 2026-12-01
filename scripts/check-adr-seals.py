@@ -84,6 +84,69 @@ def parse_tests(spec):
     return tuple(entries), None
 
 
+RUST_RAW_STRING = re.compile(r'r(#*)"')
+RUST_CHAR = re.compile(r"'(?:\\.[^']*|[^\\'])'")
+def strip_rust_comments(text):
+    """Drop `//` and nested `/* */` comments outside string and char literals.
+
+    A line left empty by a comment is removed, so it neither ends an attribute
+    run nor counts as code; a line that was blank stays blank.
+    """
+    out, line, state, i = [], [], {"commented": False}, 0
+    def end_line():
+        code = "".join(line)
+        if code.strip() or not state["commented"]:
+            out.append(code)
+        line.clear()
+        state["commented"] = False
+    def emit(segment):
+        for number, part in enumerate(segment.split("\n")):
+            if number:
+                end_line()
+            line.append(part)
+    depth = 0
+    while i < len(text):
+        if depth:
+            state["commented"] = True
+            if text.startswith("/*", i):
+                depth, i = depth + 1, i + 2
+            elif text.startswith("*/", i):
+                depth, i = depth - 1, i + 2
+            else:
+                if text[i] == "\n":
+                    end_line()
+                i += 1
+        elif text.startswith("/*", i):
+            depth, i, state["commented"] = 1, i + 2, True
+        elif text.startswith("//", i):
+            state["commented"] = True
+            while i < len(text) and text[i] != "\n":
+                i += 1
+        elif text[i] == '"' or RUST_RAW_STRING.match(text, i):
+            raw = RUST_RAW_STRING.match(text, i)
+            if raw:
+                closing = '"' + raw.group(1)
+                end = text.find(closing, raw.end())
+                end = len(text) if end < 0 else end + len(closing)
+            else:
+                end = i + 1
+                while end < len(text) and text[end] != '"':
+                    end += 2 if text[end] == "\\" else 1
+                end = min(end + 1, len(text))
+            emit(text[i:end])
+            i = end
+        elif RUST_CHAR.match(text, i):
+            end = RUST_CHAR.match(text, i).end()
+            emit(text[i:end])
+            i = end
+        elif text[i] == "\n":
+            end_line()
+            i += 1
+        else:
+            line.append(text[i])
+            i += 1
+    end_line()
+    return "\n".join(out)
 def attrs_above(lines, index, path, comment):
     """Return the attribute or decorator text directly above the definition on line `index`."""
     above, cursor = [], index - 1
@@ -104,18 +167,31 @@ def attrs_above(lines, index, path, comment):
 def enclosing_class_attrs(lines, index, comment):
     """Return the decorator text of every class that encloses the definition on line `index`."""
     indent = len(lines[index]) - len(lines[index].lstrip())
-    found = []
-    for cursor in range(index - 1, -1, -1):
+    found, cursor = [], index - 1
+    while cursor >= 0 and indent:
         stripped = lines[cursor].strip()
-        if indent == 0:
-            break
         if not stripped or stripped.startswith(comment):
+            cursor -= 1
             continue
         here = len(lines[cursor]) - len(lines[cursor].lstrip())
         if here < indent:
+            if stripped[0] in ")]}":
+                # A wrapped header closes here: move to the line that opens it.
+                depth = 0
+                while cursor >= 0:
+                    text = lines[cursor]
+                    depth += sum(text.count(c) for c in ")]}") - sum(text.count(c) for c in "([{")
+                    if depth <= 0:
+                        break
+                    cursor -= 1
+                if cursor < 0:
+                    break
+                stripped = lines[cursor].strip()
+                here = len(lines[cursor]) - len(lines[cursor].lstrip())
             if re.match(r"class\s", stripped):
                 found.append(attrs_above(lines, cursor, ".py", comment))
             indent = here
+        cursor -= 1
     return found
 def definitions(text, path, name):
     """Return the attribute or decorator text above each definition of `name` in `text`."""
@@ -123,6 +199,8 @@ def definitions(text, path, name):
         pattern = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+{name}\b")
     else:
         pattern = re.compile(rf"^\s*(?:async\s+)?def\s+{name}\b")
+    if path.endswith(".rs"):
+        text = strip_rust_comments(text)
     lines = text.splitlines()
     comment = ("//", "/*", "*") if path.endswith(".rs") else ("#",)
     found = []
