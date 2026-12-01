@@ -21,7 +21,8 @@ use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 use crate::{
 	chmod::Chmod,
 	cp::Cp,
-	host::{Host, ScopedPathPolicy, run_util, run_util_with_policy},
+	dd::Dd,
+	host::{Capture, Host, ScopedPathPolicy, run_caught, run_util, run_util_with_policy},
 	rmdir::Rmdir,
 	sd::Sd,
 	support::atomic_write,
@@ -1577,4 +1578,706 @@ fn cp_refuses_a_socket_source() {
 	assert_eq!(code, 1, "{err}");
 	assert!(err.contains("cannot copy special file 'allowed/sock'"), "{err}");
 	assert!(!allowed.join("copy").exists());
+}
+
+// ADR 0054 slice 5: `dd`.
+
+/// Runs `dd` on its own thread and cancels it after `after`. A copy that
+/// ignores cancellation fails here instead of hanging the test run.
+fn dd_cancelled_after(argv: &[&str], cwd: PathBuf, after: std::time::Duration) -> (i32, Capture) {
+	let (mut host, capture) = Host::for_test("dd", Vec::<u8>::new(), cwd);
+	let cancel = host.cancel_flag();
+	let argv: Vec<String> = std::iter::once("dd")
+		.chain(argv.iter().copied())
+		.map(str::to_owned)
+		.collect();
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let parsed = <Dd as clap::Parser>::try_parse_from(argv).expect("dd parses its operands");
+		let _ = sender.send(run_caught(parsed, &mut host));
+	});
+	std::thread::sleep(after);
+	cancel.store(true, Ordering::Relaxed);
+	let code = receiver
+		.recv_timeout(std::time::Duration::from_secs(60))
+		.expect("dd stopped within 60 s of cancellation");
+	(code, capture)
+}
+
+/// ADR 0054 acceptance (slice 5): `of=` under a write-denied root fails,
+/// creates nothing and changes nothing.
+#[test]
+fn dd_refuses_a_write_denied_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("allowed/src"), b"new").expect("src");
+	fs::write(tree.root.join("denied/old"), b"old").expect("old");
+	let policy = Arc::new(WriteScope(tree.root.join("allowed")));
+	for of in ["of=denied/new", "of=denied/old"] {
+		let (code, capture) = run_util_with_policy::<Dd>(
+			&["if=allowed/src", of, "status=none"],
+			"",
+			&tree.root,
+			policy.clone(),
+		);
+		assert_eq!(code, 1, "{of}: {}", capture.err());
+		assert!(capture.err().contains("sandbox denied write"), "{of}: {}", capture.err());
+	}
+	assert!(!tree.root.join("denied/new").exists(), "a new output is not created");
+	assert_eq!(fs::read(tree.root.join("denied/old")).expect("old"), b"old");
+}
+
+/// ADR 0054 D5 and slice 5: `dd` writes to no device but `/dev/null`, and
+/// refuses one before it opens it.
+#[test]
+fn dd_refuses_every_device_but_dev_null() {
+	let dir = tempfile::tempdir().expect("workspace");
+	let root = dir.path().canonicalize().expect("canonical workspace");
+	fs::write(root.join("src"), b"x").expect("src");
+	let (code, capture) =
+		run_util::<Dd>(&["if=src", "of=/dev/zero", "status=none"], "", root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("refusing to write to device '/dev/zero'"),
+		"{}",
+		capture.err()
+	);
+	let (code, capture) = run_util::<Dd>(&["if=src", "of=/dev/null", "status=none"], "", root);
+	assert_eq!((code, capture.err()), (0, String::new()));
+}
+
+/// ADR 0054 slice 5 and review N1 of PR #783: a FIFO input is refused by its
+/// own type after a non-blocking open, so `dd` never waits for a writer.
+#[test]
+fn dd_refuses_a_fifo_input_without_blocking() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let fifo = std::ffi::CString::new(allowed.join("fifo").as_os_str().as_bytes()).expect("path");
+	// SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	let (code, capture) = dd_cancelled_after(
+		&["if=allowed/fifo", "status=none"],
+		tree.root.clone(),
+		std::time::Duration::from_millis(300),
+	);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("cannot read special file 'allowed/fifo'"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// ADR 0054 slice 5 acceptance: cancellation stops an endless copy and the
+/// statistics are still printed.
+#[test]
+fn dd_cancellation_stops_an_endless_copy() {
+	let tree = Tree::new();
+	let (code, capture) = dd_cancelled_after(
+		&["if=/dev/zero", "bs=4096"],
+		tree.root.clone(),
+		std::time::Duration::from_millis(20),
+	);
+	assert_eq!(code, 130, "{}", capture.err());
+	assert!(capture.err().contains("records in"), "{}", capture.err());
+}
+
+#[test]
+fn dd_copies_with_block_accounting() {
+	let tree = Tree::new();
+	let (code, capture) = run_util::<Dd>(&["bs=4"], "abcdef", tree.root.clone());
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(capture.stdout(), b"abcdef".to_vec());
+	assert!(
+		capture
+			.err()
+			.starts_with("1+1 records in\n1+1 records out\n"),
+		"{}",
+		capture.err()
+	);
+	assert!(capture.err().contains("6 bytes copied, "), "{}", capture.err());
+}
+
+#[test]
+fn dd_skip_and_count_select_blocks_of_the_input() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("f"), b"0123456789abcdefghijklmnopqrstuvwxyz").expect("f");
+	let (code, capture) = run_util::<Dd>(
+		&["if=f", "bs=1", "skip=10", "count=20", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.stdout()), (0, b"abcdefghijklmnopqrst".to_vec()));
+}
+
+/// Reblocking a large input block into small output blocks must stay linear:
+/// each output block is cut from the gathered bytes once, not by copying the
+/// whole remainder per block (PR #798 review).
+#[test]
+fn dd_reblocks_a_large_input_block_in_linear_time() {
+	const INPUT: usize = 16 * 1024 * 1024;
+	let tree = Tree::new();
+	let data: Vec<u8> = (0..INPUT).map(|index| (index % 251) as u8).collect();
+	fs::write(tree.root.join("f"), &data).expect("f");
+	let started = std::time::Instant::now();
+	let (code, capture) = run_util::<Dd>(
+		&["if=f", "of=out", "ibs=16777216", "obs=512", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	let elapsed = started.elapsed();
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert!(fs::read(tree.root.join("out")).expect("out") == data, "output differs");
+	assert!(
+		elapsed < std::time::Duration::from_secs(5),
+		"reblocking 16 MiB into 512-byte blocks took {elapsed:?}"
+	);
+}
+/// GNU `dd.c`: a read error under `conv=noerror` with `conv=sync` replaces the
+/// missing input with a full block of NULs and goes on, so later blocks keep
+/// their offsets and the block counts toward `count=` (PR #798 review).
+/// `/proc/self/mem` fails with EIO at every unmapped offset.
+#[cfg(target_os = "linux")]
+#[test]
+fn dd_noerror_sync_pads_a_failed_block_with_nuls() {
+	let tree = Tree::new();
+	let (code, capture) = dd_cancelled_after(
+		&["if=/proc/self/mem", "of=out", "ibs=512", "conv=noerror,sync", "count=3", "status=none"],
+		tree.root.clone(),
+		std::time::Duration::from_secs(2),
+	);
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), vec![0u8; 3 * 512]);
+}
+/// A byte `count=` spends the bytes a padded failed block stepped over, as
+/// GNU does by counting that block as a record (PR #798 review).
+#[cfg(target_os = "linux")]
+#[test]
+fn dd_noerror_sync_spends_a_byte_count_on_failed_blocks() {
+	let tree = Tree::new();
+	let (code, capture) = dd_cancelled_after(
+		&[
+			"if=/proc/self/mem",
+			"of=out",
+			"ibs=512",
+			"conv=noerror,sync",
+			"count=1024B",
+			"status=none",
+		],
+		tree.root.clone(),
+		std::time::Duration::from_secs(2),
+	);
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), vec![0u8; 1024]);
+}
+#[test]
+fn dd_notrunc_keeps_the_tail_of_an_existing_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"XXXXXXXX").expect("out");
+	let (code, capture) =
+		run_util::<Dd>(&["of=out", "conv=notrunc", "status=none"], "ab", tree.root.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"abXXXXXX");
+}
+
+#[test]
+fn dd_excl_and_nocreat_guard_the_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("exists"), b"keep").expect("exists");
+	let (code, capture) =
+		run_util::<Dd>(&["of=exists", "conv=excl", "status=none"], "new", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("failed to open 'exists': File exists"),
+		"{}",
+		capture.err()
+	);
+	let (code, capture) =
+		run_util::<Dd>(&["of=missing", "conv=nocreat", "status=none"], "new", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("failed to open 'missing'"), "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("exists")).expect("exists"), b"keep");
+	assert!(!tree.root.join("missing").exists());
+}
+
+#[test]
+fn dd_converts_case_and_swaps_byte_pairs() {
+	let tree = Tree::new();
+	let (code, capture) = run_util::<Dd>(&["conv=ucase", "status=none"], "abc", tree.root.clone());
+	assert_eq!((code, capture.stdout()), (0, b"ABC".to_vec()));
+	let (code, capture) = run_util::<Dd>(&["conv=swab", "status=none"], "abcde", tree.root.clone());
+	assert_eq!((code, capture.stdout()), (0, b"badce".to_vec()));
+	let (code, capture) =
+		run_util::<Dd>(&["conv=lcase,ucase", "status=none"], "abc", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("cannot combine lcase and ucase"), "{}", capture.err());
+}
+
+#[test]
+fn dd_rejects_unknown_operands_and_bad_numbers() {
+	let tree = Tree::new();
+	let (code, capture) = run_util::<Dd>(&["foo=1"], "", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("unrecognized operand 'foo=1'"), "{}", capture.err());
+	let (code, capture) = run_util::<Dd>(&["bs=ab"], "", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("invalid number: 'ab'"), "{}", capture.err());
+}
+
+/// A policy that writes anywhere and reads nothing beneath one root.
+struct ReadDenyBeneath(PathBuf);
+
+impl PathPolicy for ReadDenyBeneath {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		if path.starts_with(&self.0) {
+			Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Read })
+		} else {
+			Ok(())
+		}
+	}
+
+	fn check_write(&self, _path: &Path) -> Result<(), PathDenied> {
+		Ok(())
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if matches!(request.access, PathAccess::Read | PathAccess::ReadWrite) {
+			self.check_read(path)?;
+		}
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		let mut options = File::options();
+		match request.access {
+			PathAccess::Read => options.read(true),
+			PathAccess::CreateNew => options.write(true).create_new(true),
+			PathAccess::Truncate => options.write(true).create(true).truncate(true),
+			PathAccess::Append => options.append(true).create(true),
+			PathAccess::ReadWrite => options.read(true).write(true).create(true),
+			PathAccess::Write => options.write(true).create(true),
+		};
+		options
+			.custom_flags(libc::O_NOFOLLOW)
+			.mode(request.create_mode);
+		options.open(path).map_err(OpenError::from)
+	}
+}
+
+/// The largest block size 'dd' accepts (64 MiB). Mirrors MAX_BLOCK_BYTES.
+const DD_BLOCK_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Review fix: a block operand above the limit is refused at parse time, so
+/// no buffer of that size is ever allocated. Red before the cap existed.
+fn assert_block_limit_refused(operand: &str) {
+	let tree = Tree::new();
+	let text = format!("{operand}={}", DD_BLOCK_LIMIT + 1);
+	let (code, capture) =
+		run_util::<Dd>(&[text.as_str(), "count=0", "status=none"], "", tree.root.clone());
+	assert_eq!(code, 1, "{text}: {}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("exceeds the 67108864-byte block limit"),
+		"{text}: {}",
+		capture.err()
+	);
+}
+
+#[test]
+fn dd_refuses_a_bs_above_the_block_limit() {
+	assert_block_limit_refused("bs");
+}
+
+#[test]
+fn dd_refuses_an_ibs_above_the_block_limit() {
+	assert_block_limit_refused("ibs");
+}
+
+#[test]
+fn dd_refuses_an_obs_above_the_block_limit() {
+	assert_block_limit_refused("obs");
+}
+
+#[test]
+fn dd_refuses_a_cbs_above_the_block_limit() {
+	assert_block_limit_refused("cbs");
+}
+
+/// Review fix: a terabyte block is refused before 'dd' allocates it. The
+/// unguarded build aborted inside the allocator on this operand.
+#[test]
+fn dd_refuses_a_terabyte_block_before_allocating() {
+	let tree = Tree::new();
+	let (code, capture) =
+		run_util::<Dd>(&["bs=1T", "count=1", "status=none"], "x", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("exceeds the 67108864-byte block limit"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// The limit itself is accepted, so the cap is exactly 64 MiB.
+#[test]
+fn dd_accepts_a_block_at_the_limit() {
+	let tree = Tree::new();
+	let text = format!("bs={DD_BLOCK_LIMIT}");
+	let (code, capture) =
+		run_util::<Dd>(&[text.as_str(), "count=0", "status=none"], "", tree.root.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+}
+
+/// Review fix (P2): a FIFO named as output is refused before it is opened. A
+/// write-open of a FIFO with no reader blocks in open(2), and cancellation
+/// cannot stop it. Red: the copy blocks, so the receive times out.
+#[test]
+fn dd_refuses_a_fifo_output_without_blocking() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tree = Tree::new();
+	let fifo_path = tree.root.join("allowed").join("out-fifo");
+	let fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).expect("path");
+	// SAFETY: the fifo path is NUL-terminated and outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	let (mut host, capture) = Host::for_test("dd", Vec::<u8>::new(), tree.root.clone());
+	let parsed = <Dd as clap::Parser>::try_parse_from(["dd", "of=allowed/out-fifo", "status=none"])
+		.expect("dd parses its operands");
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = sender.send(run_caught(parsed, &mut host));
+	});
+	let code = receiver
+		.recv_timeout(std::time::Duration::from_secs(5))
+		.expect("dd returned without blocking on the FIFO");
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("refusing to write to special file 'allowed/out-fifo'"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// Review fix (P2, Bugbot): seek= needs write access to the output only.
+/// The copy never reads of=, so a write-allowed, read-denied path must work.
+/// The output keeps its first two bytes and gets the new block after them.
+#[test]
+fn dd_seek_needs_only_write_access_to_the_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("allowed/src"), b"zz").expect("src");
+	fs::write(tree.root.join("denied/old"), b"ABCDEFGH").expect("old");
+	let policy = Arc::new(ReadDenyBeneath(tree.root.join("denied")));
+	let (code, capture) = run_util_with_policy::<Dd>(
+		&["if=allowed/src", "of=denied/old", "bs=2", "seek=1", "status=none"],
+		"",
+		&tree.root,
+		policy,
+	);
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("denied/old")).expect("old"), b"ABzz");
+}
+
+/// Review fix (P2, Bugbot): GNU decides conv=sparse holes per assembled output
+/// block. Here the zero input fragment sits inside a block that also holds
+/// data, so that block must be written, not seeked over. Red: the fragment was
+/// seeked over and the old bytes survived.
+#[test]
+fn dd_conv_sparse_decides_holes_per_output_block() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"XXXXXX").expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["ibs=2", "obs=4", "conv=sparse", "conv=notrunc", "of=out", "status=none"],
+		"\x01\x01\x00\x00\x02\x02",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"\x01\x01\x00\x00\x02\x02");
+}
+
+/// Review fix: conv=block writes its padded output in block-sized pieces. 512
+/// newlines at cbs=8192 are 4 MiB, which is 8192 full 512-byte records out, not
+/// one unbounded write. Red: the old code wrote one 4 MiB block.
+#[test]
+fn dd_conv_block_writes_output_in_block_sized_pieces() {
+	let tree = Tree::new();
+	let (code, capture) =
+		run_util::<Dd>(&["bs=512", "cbs=8192", "conv=block"], &"\n".repeat(512), tree.root.clone());
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(capture.stdout().len(), 512 * 8192);
+	assert!(
+		capture
+			.err()
+			.starts_with("1+0 records in\n8192+0 records out\n"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// One bs= block of the sparse tests.
+const SPARSE_BLOCK: usize = 64 * 1024;
+/// The byte that marks output the copy must leave alone.
+const OLD_BYTE: u8 = b'X';
+
+fn dd_block(byte: u8) -> Vec<u8> {
+	vec![byte; SPARSE_BLOCK]
+}
+
+/// Checks that the zero run conv=sparse seeked over is a hole, so the file
+/// allocates less than its length. Linux only: on this Mac st_blocks counts the
+/// full length even for GNU dd's own output, so there is nothing to compare.
+fn assert_has_hole(path: &Path, len: usize) {
+	#[cfg(target_os = "linux")]
+	{
+		let allocated = fs::metadata(path).expect("stat").blocks() * 512;
+		assert!(allocated < len as u64, "{allocated} bytes allocated of {len}: no hole");
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = (path, len);
+}
+
+/// Review round 3 (PR #798): the gather loop observes cancellation. With obs=1
+/// a 64 MiB block is 64 Mi one-byte writes, so cancelling after 50 ms must stop
+/// it inside the loop. Red before the fix: the loop never checks.
+#[test]
+fn dd_cancellation_stops_the_gather_loop() {
+	let tree = Tree::new();
+	let (code, capture) = dd_cancelled_after(
+		&["if=/dev/zero", "ibs=64M", "count=1", "obs=1", "of=/dev/null"],
+		tree.root.clone(),
+		std::time::Duration::from_millis(50),
+	);
+	assert_eq!(code, 130, "{}", capture.err());
+	assert!(capture.err().contains("records in"), "{}", capture.err());
+}
+
+/// Review round 3 (PR #798), GNU dd 9.12: oflag=append without conv=notrunc
+/// cuts the output first, so "ab" replaces XXXXXXXX. Red before the fix: the
+/// old open kept the old bytes and appended.
+#[test]
+fn dd_append_truncates_the_output_without_notrunc() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"XXXXXXXX").expect("out");
+	let (code, capture) =
+		run_util::<Dd>(&["of=out", "oflag=append", "status=none"], "ab", tree.root.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"ab");
+}
+
+/// GNU dd 9.12: with conv=notrunc an append copy keeps the old bytes.
+#[test]
+fn dd_append_keeps_the_old_bytes_with_notrunc() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"XXXXXXXX").expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["of=out", "oflag=append", "conv=notrunc", "status=none"],
+		"ab",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"XXXXXXXXab");
+}
+
+/// GNU dd 9.12: with seek= an append copy is cut at the seek position, so
+/// AAAAAAAAAA with seek=1 and "BB" becomes ABB.
+#[test]
+fn dd_append_with_seek_is_cut_at_the_seek_position() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"AAAAAAAAAA").expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["of=out", "oflag=append", "seek=1", "bs=1", "status=none"],
+		"BB",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"ABB");
+}
+
+/// conv=sparse seeks over an all-zero output block, which leaves a hole in the
+/// middle of the file. Bytes match GNU dd 9.12 (bs=65536 conv=sparse, file
+/// input).
+#[test]
+fn dd_sparse_makes_a_zero_block_in_the_middle_a_hole() {
+	let tree = Tree::new();
+	let data = [dd_block(1), dd_block(0), dd_block(2)].concat();
+	fs::write(tree.root.join("in"), &data).expect("in");
+	let (code, capture) = run_util::<Dd>(
+		&["if=in", "of=out", "bs=65536", "conv=sparse", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), data);
+	assert_has_hole(&tree.root.join("out"), data.len());
+}
+
+/// A zero block at the end is seeked over too, and the file still ends where
+/// the copy did: GNU dd 9.12 gives two blocks.
+#[test]
+fn dd_sparse_keeps_the_length_of_a_zero_tail() {
+	let tree = Tree::new();
+	let data = [dd_block(1), dd_block(0)].concat();
+	fs::write(tree.root.join("in"), &data).expect("in");
+	let (code, capture) = run_util::<Dd>(
+		&["if=in", "of=out", "bs=65536", "conv=sparse", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), data);
+	assert_has_hole(&tree.root.join("out"), data.len());
+}
+
+/// A final partial zero block keeps the length too: GNU dd 9.12 gives 1.5
+/// blocks.
+#[test]
+fn dd_sparse_keeps_the_length_of_a_partial_zero_tail() {
+	let tree = Tree::new();
+	let mut data = dd_block(1);
+	data.resize(data.len() + SPARSE_BLOCK / 2, 0);
+	fs::write(tree.root.join("in"), &data).expect("in");
+	let (code, capture) = run_util::<Dd>(
+		&["if=in", "of=out", "bs=65536", "conv=sparse", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), data);
+	assert_has_hole(&tree.root.join("out"), data.len());
+}
+
+/// Under notrunc a zero block is still seeked over, so the old bytes stay where
+/// it lies. GNU dd 9.12 gives one block, an X block, then two.
+#[test]
+fn dd_sparse_keeps_old_bytes_under_a_zero_block() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 3 * SPARSE_BLOCK]).expect("out");
+	let input = [dd_block(1), dd_block(0), dd_block(2)].concat();
+	fs::write(tree.root.join("in"), &input).expect("in");
+	let (code, capture) = run_util::<Dd>(
+		&["if=in", "of=out", "bs=65536", "conv=sparse,notrunc", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let expected = [dd_block(1), vec![OLD_BYTE; SPARSE_BLOCK], dd_block(2)].concat();
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), expected);
+}
+
+/// The sparse decision is per output block, not per input read (GNU dd 9.12,
+/// ibs=2 obs=4). The block 1 1 0 0 is not all zero, so it is written with its
+/// zeros. A decision per read would seek over the 0 0 pair and keep the X.
+#[test]
+fn dd_sparse_writes_an_output_block_that_mixes_zeros() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 8]).expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["ibs=2", "obs=4", "conv=sparse,notrunc", "of=out", "status=none"],
+		"\x01\x01\x00\x00\x02\x02\x02\x02",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(
+		fs::read(tree.root.join("out")).expect("out"),
+		b"\x01\x01\x00\x00\x02\x02\x02\x02".to_vec()
+	);
+}
+
+/// ibs above obs (GNU dd 9.12, ibs=8 obs=4): each 4-byte output block is
+/// decided alone. The input 0000 1111 then 8 zeros gives X X X X, 1 1 1 1, then
+/// 8 X.
+#[test]
+fn dd_sparse_decides_each_output_block_when_ibs_exceeds_obs() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 16]).expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["ibs=8", "obs=4", "conv=sparse,notrunc", "of=out", "status=none"],
+		"\x00\x00\x00\x00\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let expected = [vec![OLD_BYTE; 4], vec![1; 4], vec![OLD_BYTE; 8]].concat();
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), expected);
+}
+
+/// ibs below obs (GNU dd 9.12, ibs=2 obs=8): a non-zero output block is written
+/// whole, its leading zero pair included.
+#[test]
+fn dd_sparse_writes_a_block_whose_leading_pair_is_zero() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 8]).expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["ibs=2", "obs=8", "conv=sparse,notrunc", "of=out", "status=none"],
+		"\x00\x00\x01\x01\x00\x00\x00\x00",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(
+		fs::read(tree.root.join("out")).expect("out"),
+		b"\x00\x00\x01\x01\x00\x00\x00\x00".to_vec()
+	);
+}
+
+/// ibs below obs (GNU dd 9.12, ibs=2 obs=8): four zero pairs make one all-zero
+/// output block, which is seeked over, so the X bytes stay. Then 8 ones.
+#[test]
+fn dd_sparse_seeks_over_a_zero_block_built_from_small_reads() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 16]).expect("out");
+	let input = format!("{}{}", "\x00".repeat(8), "\x01".repeat(8));
+	let (code, capture) = run_util::<Dd>(
+		&["ibs=2", "obs=8", "conv=sparse,notrunc", "of=out", "status=none"],
+		&input,
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let expected = [vec![OLD_BYTE; 8], vec![1; 8]].concat();
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), expected);
+}
+
+/// seek= with sparse and no notrunc (GNU dd 9.12): the output is cut at the
+/// seek position, the zero block becomes a hole, and the ones land after it.
+#[test]
+fn dd_sparse_with_seek_cuts_then_leaves_a_hole() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 3 * SPARSE_BLOCK]).expect("out");
+	let input = [dd_block(0), dd_block(1)].concat();
+	fs::write(tree.root.join("in"), &input).expect("in");
+	let (code, capture) = run_util::<Dd>(
+		&["if=in", "of=out", "bs=65536", "seek=1", "conv=sparse", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let expected = [vec![OLD_BYTE; SPARSE_BLOCK], dd_block(0), dd_block(1)].concat();
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), expected);
+	assert_has_hole(&tree.root.join("out"), expected.len());
+}
+
+/// seek= with sparse and notrunc (GNU dd 9.12): the bytes before the seek point
+/// stay, and the zero block keeps the old bytes under it.
+#[test]
+fn dd_sparse_with_seek_and_notrunc_keeps_the_old_bytes() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), vec![OLD_BYTE; 3 * SPARSE_BLOCK]).expect("out");
+	let input = [dd_block(0), dd_block(1)].concat();
+	fs::write(tree.root.join("in"), &input).expect("in");
+	let (code, capture) = run_util::<Dd>(
+		&["if=in", "of=out", "bs=65536", "seek=1", "conv=sparse,notrunc", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let expected = [vec![OLD_BYTE; 2 * SPARSE_BLOCK], dd_block(1)].concat();
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), expected);
 }

@@ -425,6 +425,8 @@ Found while building units 2 and 4, and not part of R1:
 - **DONE** S2 write seam: `Host::open_write` over `PathPolicy::open`; a new `DirFd::open_walk` walks each component with no-follow (only the final component follows `symlink_behavior`); `DirFd::open` and `open_subdir` are unchanged because `rm` uses them. No builtin registered. Device writes other than `/dev/null` stay denied by the default workspace policy. O3 (migrate existing writers) remains open.
 
 
+- **DONE** ADR 0054 slice 5: `dd` (opt-in, unix only), `support/openfile.rs`. FIFO and socket input and output are refused; output devices other than `/dev/null` are refused before the open; block operands are capped at 64 MiB; `seek=` and `notrunc` open write-only; `conv=sparse` decides holes per output block; cancellation is observed on endless copies. Tests: `dd_*` in `extra_builtin_tests.rs`, `dd_honours_the_read_policy`. Linux: `remote-test-pkg omp-shell-builtins` on BuildBuddy (PR #798).
+
 ## ADR 0075 — extension credential host placement (accepted 2026-11-25, with conditions)
 
 Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). Partially implemented: S-amend, S0, S1 and S3 landed in PR #734; S2, S4 and S5 are not started. The owner chose option A: the host places the credential header and the key never reaches the extension. Slices are one PR each, in this order.
