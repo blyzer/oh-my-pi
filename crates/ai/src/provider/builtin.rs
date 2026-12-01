@@ -3178,6 +3178,8 @@ mod tests {
 			SecretString::from(secret.to_owned()),
 		)
 	}
+	use crate::provider::snowflake::SnowflakeAccountConfig;
+
 	fn snowflake_bound_target(route: &RouteDef) -> WireTarget {
 		WireTarget {
 			route:      route.id.clone(),
@@ -3266,7 +3268,7 @@ mod tests {
 			"evil.example/api",
 			"#fragment",
 			"?query=1",
-			String::from(r"\\evil.example/api"),
+			"\\evil.example/api",
 		] {
 			let mut hostile = base.clone();
 			hostile.endpoint.base_url =
@@ -3279,7 +3281,7 @@ mod tests {
 				Some(&bound),
 				&context,
 			)
-			.expect_err(&remainder);
+			.expect_err(remainder);
 			assert_eq!(refused.kind, ErrorKind::InvalidRequest, "{remainder}");
 		}
 		for remainder in ["", "/api/v2/cortex"] {
@@ -3427,9 +3429,15 @@ mod tests {
 		assert!(!routes.is_empty(), "no Snowflake route in the catalog");
 		let (mut anthropic, mut openai) = (false, false);
 		for route in routes {
-			let (effective, _) = snowflake_effective_route(route, None, Some(&config), &context)
-				.expect("resolves")
-				.expect("Snowflake route");
+			let (effective, _) = snowflake_effective_route(
+				route,
+				None,
+				Some(&config),
+				Some(&crate::auth::AccountBinding::Origin(Str::from(config.account_url().to_owned()))),
+				&context,
+			)
+			.expect("resolves")
+			.expect("Snowflake route");
 			let base = effective.endpoint.base_url.as_str();
 			assert!(!base.contains("invalid"), "{base}");
 			match route.codec.as_str() {
@@ -3450,7 +3458,7 @@ mod tests {
 			.iter()
 			.filter(|route| route.provider.as_str() == SNOWFLAKE_PROVIDER)
 		{
-			let error = snowflake_effective_route(route, None, None, &context)
+			let error = snowflake_effective_route(route, None, None, None, &context)
 				.expect_err("unconfigured account must refuse the call");
 			assert_eq!(error.kind, ErrorKind::InvalidRequest);
 		}

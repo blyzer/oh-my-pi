@@ -825,6 +825,7 @@ where
 						refresh_token: Some(refresh_token),
 						token_type: sf!("Bearer"),
 						expires_in,
+						account_binding: AccountBinding::Unbound,
 					}
 					.encode()
 					.map_err(refresh_oauth_operation)?;
