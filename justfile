@@ -156,6 +156,11 @@ remote-live-reapi:
 remote-plain-test pkg:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
+# Same as remote-plain-test with a feature set, for opt-in capabilities such as cap-shell-archive.
+[group('remote')]
+remote-plain-test-features pkg features:
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --features {{ features }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
 # Run the live REAPI gRPC tests (#[ignore]d) with --include-ignored.
 # This recipe is called only by `remote-live-reapi`, which sets LIVE_REAPI_TESTS=1
 # so the runner preserves BUILDBUDDY_API_KEY for authentication.
