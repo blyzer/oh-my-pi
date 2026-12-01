@@ -1,4 +1,8 @@
 //! POSIX `dd` character-set tables: each maps a byte to its translation.
+//!
+//! Upstream table data from the pi-builtins dd module, which derives from
+//! uutils coreutils (MIT, Copyright (c) uutils developers); see
+//! crates/shell-builtins/NOTICE.
 
 pub(super) const ASCII_TO_EBCDIC: [u8; 256] = [
 	0x00, 0x01, 0x02, 0x03, 0x37, 0x2d, 0x2e, 0x2f, 0x16, 0x05, 0x25, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,

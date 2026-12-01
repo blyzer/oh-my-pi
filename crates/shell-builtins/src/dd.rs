@@ -8,7 +8,8 @@
 //! a character or block device is read, and a read that would block polls, so
 //! cancellation is observed. The output is opened with [`Host::open_write`],
 //! so the write policy judges the one open; no device but `/dev/null` is
-//! written (ADR 0054 D5), and the device check runs before the open. Without
+//! written (ADR 0054 D5), and the device and FIFO or socket checks run before
+//! the open. Block operands are capped at 64 MiB (MAX_BLOCK_BYTES). Without
 //! `if=` or `of=` the command's own standard streams are used, and seeks on
 //! them go through their descriptors when they have one.
 //!
