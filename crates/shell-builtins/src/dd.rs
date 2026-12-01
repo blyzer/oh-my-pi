@@ -805,6 +805,8 @@ impl<'h> Copier<'h> {
 
 	/// Reads one input block of up to `want` bytes. `Ok(None)` means a read
 	/// error was reported under `conv=noerror` and its block was skipped.
+	/// As in GNU `dd.c`, a skipped block alone leaves the exit status at 0;
+	/// the copy fails only when the input cannot be advanced past it.
 	fn read_block(&mut self, want: usize) -> Result<Option<Vec<u8>>, i32> {
 		let fullblock = self.s.iflags & F_FULLBLOCK != 0;
 		let mut buf = match zeroed(want) {
@@ -1017,12 +1019,22 @@ impl<'h> Copier<'h> {
 		if self.s.gather {
 			self.gathered.extend_from_slice(data);
 			let obs = self.s.obs;
-			while self.gathered.len() >= obs {
-				let rest = self.gathered.split_off(obs);
-				let block = std::mem::replace(&mut self.gathered, rest);
-				self.write_block(&block)?;
+			// Cut the output blocks from one buffer and drop the written
+			// prefix once: splitting the remainder off per block copies it
+			// every time, which is quadratic when `ibs` is far above `obs`.
+			let mut buffer = std::mem::take(&mut self.gathered);
+			let mut consumed = 0;
+			let mut result = Ok(());
+			for block in buffer.chunks_exact(obs) {
+				consumed += obs;
+				if let Err(code) = self.write_block(block) {
+					result = Err(code);
+					break;
+				}
 			}
-			Ok(())
+			buffer.drain(..consumed);
+			self.gathered = buffer;
+			result
 		} else {
 			self.write_block(data)
 		}
