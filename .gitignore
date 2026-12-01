@@ -27,7 +27,12 @@ __pycache__/
 .idea/
 .vscode/
 *.swp
-# Knowledge-base local rebuild products (regenerate via scripts/knowledge-base/)
+# Knowledge-base generated artifacts and local rebuild products (regenerate via scripts/knowledge-base/)
+/docs/knowledge-base/lookup.json
+/docs/knowledge-base/summary.json
+/docs/knowledge-base/by-crate/
+/docs/knowledge-base/ast-lookup.json.gz
+/docs/knowledge-base/ast-summary.json
 /docs/knowledge-base/index.scip
 /docs/knowledge-base/ast-lookup.json
 /docs/knowledge-base/ast-lookup.min.json

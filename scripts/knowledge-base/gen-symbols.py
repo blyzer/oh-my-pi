@@ -19,6 +19,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from provenance import provenance
+
 ROOT = Path(__file__).resolve().parents[2]
 CRATES = ROOT / "crates"
 OUT = ROOT / "docs" / "knowledge-base"
@@ -149,6 +151,7 @@ def main() -> int:
 
 	summary = {
 		"format": "omp-knowledge-base-symbols/v1",
+		"provenance": provenance(ROOT),
 		"method": (
 			"column-0 pub struct|enum|trait|type|fn|const|static "
 			"(module-level API surface), not full rustc AST"
