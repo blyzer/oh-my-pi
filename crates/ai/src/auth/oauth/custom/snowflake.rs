@@ -18,16 +18,14 @@ use omp_core::{SecretString, Str};
 
 use crate::{
 	auth::{
-		LoginDriver, OAuthClientSpec, OAuthClock, OAuthCustomDispatchError, OAuthCustomDispatcher,
-		OAuthCustomHandler, OAuthCustomSpec, OAuthEngine, OAuthError, OAuthHttpClient, OAuthPkceSpec,
-		OAuthRefreshFuture, OAuthTokenSet, PkceCompletion,
+		AccountBinding, LoginDriver, OAuthClientSpec, OAuthClock, OAuthCustomDispatchError,
+		OAuthCustomDispatcher, OAuthCustomHandler, OAuthCustomSpec, OAuthEngine, OAuthError,
+		OAuthHttpClient, OAuthPkceSpec, OAuthRefreshFuture, OAuthTokenSet, PkceCompletion,
 	},
 	provider::snowflake::SnowflakeAccountConfig,
 };
 
 const REDIRECT_PARAMETER: &str = "redirect_uri";
-const ACCOUNT_ENV: &str = "OMP_SNOWFLAKE_ACCOUNT";
-
 struct SnowflakeHandler {
 	http:    Arc<dyn OAuthHttpClient>,
 	clock:   Arc<dyn OAuthClock>,
@@ -48,7 +46,10 @@ impl SnowflakeHandler {
 		let engine = OAuthEngine::new(self.http.as_ref(), self.clock.as_ref());
 		let mut pending = engine.begin_pkce(&pkce, driver).await?;
 		let input = engine.receive_pkce_input(&mut pending, driver).await?;
-		engine.complete_pkce(&pkce, pending, input).await
+		let mut tokens = engine.complete_pkce(&pkce, pending, input).await?;
+		// The grant belongs to the account it was exchanged against (ADR 0059 S5).
+		tokens.set_account_binding(Str::from(account.account_url().to_owned()));
+		Ok(tokens)
 	}
 }
 
@@ -99,10 +100,21 @@ impl OAuthCustomHandler for SnowflakeHandler {
 		async move { self.run(spec, driver).await }.boxed()
 	}
 
+	/// A refresh with no recorded account is refused: nothing is sent (ADR 0059
+	/// S5).
 	fn refresh<'a>(
 		&'a self,
 		spec: &'a OAuthCustomSpec,
 		refresh_token: SecretString,
+	) -> OAuthRefreshFuture<'a> {
+		self.refresh_bound(spec, refresh_token, AccountBinding::Unbound)
+	}
+
+	fn refresh_bound<'a>(
+		&'a self,
+		spec: &'a OAuthCustomSpec,
+		refresh_token: SecretString,
+		binding: AccountBinding,
 	) -> OAuthRefreshFuture<'a> {
 		Either::Right(
 			async move {
@@ -110,9 +122,20 @@ impl OAuthCustomHandler for SnowflakeHandler {
 					.account
 					.as_ref()
 					.ok_or(OAuthError::AccountNotConfigured)?;
-				OAuthEngine::new(self.http.as_ref(), self.clock.as_ref())
+				// The refresh token leaves only for the account it was issued for (ADR 0059
+				// S5).
+				match &binding {
+					AccountBinding::Unbound => return Err(OAuthError::AccountBindingMissing),
+					AccountBinding::Origin(origin) if origin.as_str() != account.account_url() => {
+						return Err(OAuthError::AccountBindingMismatch);
+					},
+					AccountBinding::Origin(_) => {},
+				}
+				let mut tokens = OAuthEngine::new(self.http.as_ref(), self.clock.as_ref())
 					.refresh(&account_client(spec, account), refresh_token)
-					.await
+					.await?;
+				tokens.set_account_binding(Str::from(account.account_url().to_owned()));
+				Ok(tokens)
 			}
 			.boxed(),
 		)
@@ -123,18 +146,10 @@ pub(super) fn register(
 	dispatcher: &mut OAuthCustomDispatcher,
 	http: Arc<dyn OAuthHttpClient>,
 	clock: Arc<dyn OAuthClock>,
+	account: Option<SnowflakeAccountConfig>,
 ) -> Result<(), OAuthCustomDispatchError> {
-	register_with_account(dispatcher, http, clock, account_from_env())
+	register_with_account(dispatcher, http, clock, account)
 }
-
-/// An invalid value is refused at startup by the driver; here it leaves the
-/// sign-in dormant.
-fn account_from_env() -> Option<SnowflakeAccountConfig> {
-	std::env::var(ACCOUNT_ENV)
-		.ok()
-		.and_then(|value| SnowflakeAccountConfig::new(&value).ok())
-}
-
 fn register_with_account(
 	dispatcher: &mut OAuthCustomDispatcher,
 	http: Arc<dyn OAuthHttpClient>,
@@ -152,14 +167,14 @@ mod tests {
 	};
 
 	use http::{HeaderMap, Method, header::CONTENT_TYPE};
+	use omp_catalog::provider::PrincipalResolution;
 	use omp_core::ExposeSecret;
 	use parking_lot::Mutex;
+	use sha2::{Digest as _, Sha256};
 	use tokio::{
 		io::{AsyncReadExt as _, AsyncWriteExt as _},
 		net::TcpStream,
 	};
-	use omp_catalog::provider::PrincipalResolution;
-	use sha2::{Digest as _, Sha256};
 	use url::Url;
 
 	use super::*;
@@ -379,7 +394,7 @@ mod tests {
 			.refresh_bound(
 				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
 				SecretString::from("refresh-1".to_owned()),
-				crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)),
+				crate::auth::AccountBinding::Origin(Str::from(ACCOUNT_ORIGIN.to_owned())),
 			)
 			.await
 			.expect("refresh");
@@ -472,7 +487,8 @@ mod tests {
 			.expect("paste response");
 	}
 
-	/// One complete sign-in through the paste fallback, with the port held so the loopback cannot bind.
+	/// One complete sign-in through the paste fallback, with the port held so
+	/// the loopback cannot bind.
 	async fn paste_sign_in(
 		http: Arc<ScriptedHttp>,
 		account: Option<SnowflakeAccountConfig>,
@@ -493,9 +509,11 @@ mod tests {
 		tokens
 	}
 
-	/// RFC 4648 base64url without padding, written out so the test does not reuse the code under test.
+	/// RFC 4648 base64url without padding, written out so the test does not
+	/// reuse the code under test.
 	fn base64_url_no_pad(bytes: &[u8]) -> String {
-		const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+		const ALPHABET: &[u8; 64] =
+			b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 		let mut out = String::new();
 		for chunk in bytes.chunks(3) {
 			let word = (u32::from(chunk[0]) << 16)
@@ -525,7 +543,8 @@ mod tests {
 		let (tokens, url) = tokio::join!(exchange, interaction);
 		tokens.expect("exchange");
 		drop(holder);
-		let query: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+		let query: std::collections::HashMap<String, String> =
+			url.query_pairs().into_owned().collect();
 		assert_eq!(query.get("client_id").map(String::as_str), Some("LOCAL_APPLICATION"));
 		assert_eq!(query.get("scope").map(String::as_str), Some("refresh_token"));
 		assert_eq!(query.get("code_challenge_method").map(String::as_str), Some("S256"));
@@ -546,7 +565,10 @@ mod tests {
 		let tokens = paste_sign_in(http.clone(), Some(account()), "snowflake-bind")
 			.await
 			.expect("sign-in");
-		assert_eq!(tokens.account_binding(), &crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)));
+		assert_eq!(
+			tokens.account_binding(),
+			&crate::auth::AccountBinding::Origin(Str::from(ACCOUNT_ORIGIN.to_owned()))
+		);
 		let principal = tokens
 			.resolve_principal(&PrincipalResolution::BoundAccount, http.as_ref())
 			.await
@@ -587,11 +609,14 @@ mod tests {
 			.refresh_bound(
 				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
 				SecretString::from("refresh-old".to_owned()),
-				crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)),
+				crate::auth::AccountBinding::Origin(Str::from(ACCOUNT_ORIGIN.to_owned())),
 			)
 			.await;
 		assert!(matches!(refused, Err(OAuthError::AccountBindingMismatch)), "{refused:?}");
-		assert!(http.requests.lock().is_empty(), "a refresh token must not leave for another account");
+		assert!(
+			http.requests.lock().is_empty(),
+			"a refresh token must not leave for another account"
+		);
 	}
 
 	#[tokio::test]
@@ -621,7 +646,7 @@ mod tests {
 			.refresh_bound(
 				&spec(&format!("http://127.0.0.1:{CALLBACK_PORT}/")),
 				SecretString::from("refresh-revoked".to_owned()),
-				crate::auth::AccountBinding::Origin(Str::new(ACCOUNT_ORIGIN)),
+				crate::auth::AccountBinding::Origin(Str::from(ACCOUNT_ORIGIN.to_owned())),
 			)
 			.await;
 		assert!(matches!(refused, Err(OAuthError::RefreshRejected { .. })), "{refused:?}");

@@ -378,6 +378,7 @@ fn token_set(
 		expires_in: Some(expires_in),
 		identity_response,
 		project: None,
+		account_binding: crate::auth::AccountBinding::Unbound,
 	})
 }
 

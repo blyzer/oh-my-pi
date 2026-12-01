@@ -75,6 +75,7 @@ impl OAuthCustomHandler for ApiKeyPasteHandler {
 				expires_in: None,
 				identity_response: SecretString::from("{}".to_owned()),
 				project: None,
+				account_binding: crate::auth::AccountBinding::Unbound,
 			})
 		}
 		.boxed()

@@ -15,6 +15,7 @@ pub mod lease;
 pub mod login;
 pub mod manager;
 pub mod oauth;
+pub(crate) use oauth::AccountBinding;
 pub mod scope;
 pub mod search;
 pub mod shape;

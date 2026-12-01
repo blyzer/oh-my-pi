@@ -302,6 +302,7 @@ fn cursor_token_response(
 		expires_in,
 		identity_response: response.body,
 		project: None,
+		account_binding: crate::auth::AccountBinding::Unbound,
 	})
 }
 

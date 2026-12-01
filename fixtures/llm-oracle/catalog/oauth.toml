@@ -175,7 +175,7 @@ token_url = "https://snowflake-account.invalid/oauth/token-request"
 scopes = ["refresh_token"]
 exchange = "snowflake-oauth"
 custom_params = { redirect_uri = "http://127.0.0.1:54551/" }
-principal_resolution = { kind = "static-label", label = "snowflake" }
+principal_resolution = { kind = "bound-account" }
 
 [[provider]]
 provider = "kilo"

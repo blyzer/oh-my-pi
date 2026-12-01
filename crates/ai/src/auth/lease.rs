@@ -157,6 +157,7 @@ pub struct CredentialLease {
 	source_tag:        Option<Str>,
 	endpoint_override: Option<Str>,
 	origin:            LeaseOrigin,
+	account_binding:   Option<super::oauth::AccountBinding>,
 }
 
 /// Where a lease's material comes from, as far as the launch-time stored-kind
@@ -183,6 +184,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
+			account_binding:   None,
 		}
 	}
 
@@ -196,6 +198,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
+			account_binding:   None,
 		}
 	}
 
@@ -206,6 +209,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
+			account_binding:   None,
 		}
 	}
 
@@ -219,6 +223,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
+			account_binding:   None,
 		}
 	}
 
@@ -241,6 +246,7 @@ impl CredentialLease {
 			source_tag:        None,
 			endpoint_override: None,
 			origin:            LeaseOrigin::Other,
+			account_binding:   None,
 		}
 	}
 
@@ -290,29 +296,60 @@ impl CredentialLease {
 
 	pub(crate) fn with_shape(self, shaped: ShapedCredential) -> Self {
 		let kind = self.kind();
-		let Self { inner, source_tag, origin, .. } = self;
+		let Self { inner, source_tag, origin, account_binding, .. } = self;
 		let inner = match shaped.secret {
 			None => inner,
 			Some(secret) => {
 				let material = match kind {
 					CredentialKind::ApiKey => LeaseMaterial::ApiKey(secret),
 					CredentialKind::Basic => {
-						return Self { inner, source_tag, endpoint_override: None, origin };
+						return Self {
+							inner,
+							source_tag,
+							endpoint_override: None,
+							origin,
+							account_binding,
+						};
 					},
 					CredentialKind::Bearer => LeaseMaterial::Bearer(secret),
 					CredentialKind::SessionToken => LeaseMaterial::SessionToken(secret),
 					CredentialKind::AwsSigV4 => {
-						return Self { inner, source_tag, endpoint_override: None, origin };
+						return Self {
+							inner,
+							source_tag,
+							endpoint_override: None,
+							origin,
+							account_binding,
+						};
 					},
 				};
 				Arc::new(LeaseInner { meta: inner.meta.clone(), material })
 			},
 		};
-		Self { inner, source_tag, endpoint_override: shaped.endpoint_override, origin }
+		Self {
+			inner,
+			source_tag,
+			endpoint_override: shaped.endpoint_override,
+			origin,
+			account_binding,
+		}
 	}
 
 	pub(crate) const fn endpoint_override(&self) -> Option<&Str> {
 		self.endpoint_override.as_ref()
+	}
+
+	/// Binds the lease to the account its OAuth grant was issued for (ADR 0059
+	/// S5).
+	pub(crate) fn with_account_binding(mut self, binding: super::oauth::AccountBinding) -> Self {
+		self.account_binding = Some(binding);
+		self
+	}
+
+	/// Where the lease's OAuth grant was issued; `None` for lease kinds that
+	/// carry no grant.
+	pub(crate) fn account_binding(&self) -> Option<&super::oauth::AccountBinding> {
+		self.account_binding.as_ref()
 	}
 
 	/// Prepares an opaque credential application for the innermost transport.
