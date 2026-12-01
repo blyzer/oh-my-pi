@@ -600,6 +600,9 @@ struct Copier<'h> {
 	unblock:    Vec<u8>,
 	/// Output gathered into `obs` blocks when `bs=` is absent.
 	gathered:   Vec<u8>,
+	/// A read error was skipped under `conv=sync`: the empty block that
+	/// `read_block` returned is a block to pad, not the end of the input.
+	sync_skip:  bool,
 	r_full:     u64,
 	r_partial:  u64,
 	w_full:     u64,
@@ -628,6 +631,7 @@ impl<'h> Copier<'h> {
 			truncating: false,
 			unblock: Vec::new(),
 			gathered: Vec::new(),
+			sync_skip: false,
 			r_full: 0,
 			r_partial: 0,
 			w_full: 0,
@@ -778,7 +782,7 @@ impl<'h> Copier<'h> {
 			let Some(mut data) = self.read_block(want)? else {
 				continue;
 			};
-			if data.is_empty() {
+			if data.is_empty() && !std::mem::take(&mut self.sync_skip) {
 				if self.host.is_cancelled() {
 					return Err(CANCELLED);
 				}
@@ -805,7 +809,9 @@ impl<'h> Copier<'h> {
 	}
 
 	/// Reads one input block of up to `want` bytes. `Ok(None)` means a read
-	/// error was reported under `conv=noerror` and its block was skipped.
+	/// error was reported under `conv=noerror` and its block was skipped; under
+	/// `conv=sync` an empty block comes back with `sync_skip` set, for `process`
+	/// to pad.
 	/// As in GNU `dd.c`, a skipped block alone leaves the exit status at 0;
 	/// the copy fails only when the input cannot be advanced past it.
 	/// `Host::error` also records status 1 on the host, and `Copier::main`
@@ -843,6 +849,13 @@ impl<'h> Copier<'h> {
 						break;
 					}
 					return match self.seek_input(SeekFrom::Current(to_i64(want as u64))) {
+						// GNU dd.c: with conv=sync the missing input becomes a block
+						// of padding and the copy goes on; without it the block is
+						// skipped.
+						Ok(_) if self.s.conv & C_SYNC != 0 => {
+							self.sync_skip = true;
+							Ok(Some(Vec::new()))
+						},
 						Ok(_) => Ok(None),
 						Err(_) => Err(1),
 					};
