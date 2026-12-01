@@ -21,7 +21,8 @@ use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 use crate::{
 	chmod::Chmod,
 	cp::Cp,
-	host::{Host, ScopedPathPolicy, run_util, run_util_with_policy},
+	dd::Dd,
+	host::{Capture, Host, ScopedPathPolicy, run_caught, run_util, run_util_with_policy},
 	rmdir::Rmdir,
 	sd::Sd,
 	support::atomic_write,
@@ -1577,4 +1578,171 @@ fn cp_refuses_a_socket_source() {
 	assert_eq!(code, 1, "{err}");
 	assert!(err.contains("cannot copy special file 'allowed/sock'"), "{err}");
 	assert!(!allowed.join("copy").exists());
+}
+
+// ADR 0054 slice 5: `dd`.
+
+/// Runs `dd` on its own thread and cancels it after `after`. A copy that
+/// ignores cancellation fails here instead of hanging the test run.
+fn dd_cancelled_after(argv: &[&str], cwd: PathBuf, after: std::time::Duration) -> (i32, Capture) {
+	let (mut host, capture) = Host::for_test("dd", Vec::<u8>::new(), cwd);
+	let cancel = host.cancel_flag();
+	let argv: Vec<String> = std::iter::once("dd")
+		.chain(argv.iter().copied())
+		.map(str::to_owned)
+		.collect();
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let parsed = <Dd as clap::Parser>::try_parse_from(argv).expect("dd parses its operands");
+		let _ = sender.send(run_caught(parsed, &mut host));
+	});
+	std::thread::sleep(after);
+	cancel.store(true, Ordering::Relaxed);
+	let code = receiver
+		.recv_timeout(std::time::Duration::from_secs(60))
+		.expect("dd stopped within 60 s of cancellation");
+	(code, capture)
+}
+
+/// ADR 0054 acceptance (slice 5): `of=` under a write-denied root fails,
+/// creates nothing and changes nothing.
+#[test]
+fn dd_refuses_a_write_denied_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("allowed/src"), b"new").expect("src");
+	fs::write(tree.root.join("denied/old"), b"old").expect("old");
+	let policy = Arc::new(WriteScope(tree.root.join("allowed")));
+	for of in ["of=denied/new", "of=denied/old"] {
+		let (code, capture) = run_util_with_policy::<Dd>(
+			&["if=allowed/src", of, "status=none"],
+			"",
+			&tree.root,
+			policy.clone(),
+		);
+		assert_eq!(code, 1, "{of}: {}", capture.err());
+		assert!(capture.err().contains("sandbox denied write"), "{of}: {}", capture.err());
+	}
+	assert!(!tree.root.join("denied/new").exists(), "a new output is not created");
+	assert_eq!(fs::read(tree.root.join("denied/old")).expect("old"), b"old");
+}
+
+/// ADR 0054 D5 and slice 5: `dd` writes to no device but `/dev/null`, and
+/// refuses one before it opens it.
+#[test]
+fn dd_refuses_every_device_but_dev_null() {
+	let dir = tempfile::tempdir().expect("workspace");
+	let root = dir.path().canonicalize().expect("canonical workspace");
+	fs::write(root.join("src"), b"x").expect("src");
+	let (code, capture) =
+		run_util::<Dd>(&["if=src", "of=/dev/zero", "status=none"], "", root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("refusing to write to device '/dev/zero'"), "{}", capture.err());
+	let (code, capture) = run_util::<Dd>(&["if=src", "of=/dev/null", "status=none"], "", root);
+	assert_eq!((code, capture.err()), (0, String::new()));
+}
+
+/// ADR 0054 slice 5 and review N1 of PR #783: a FIFO input is refused by its
+/// own type after a non-blocking open, so `dd` never waits for a writer.
+#[test]
+fn dd_refuses_a_fifo_input_without_blocking() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tree = Tree::new();
+	let allowed = tree.root.join("allowed");
+	let fifo = std::ffi::CString::new(allowed.join("fifo").as_os_str().as_bytes()).expect("path");
+	// SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	let (code, capture) = dd_cancelled_after(
+		&["if=allowed/fifo", "status=none"],
+		tree.root.clone(),
+		std::time::Duration::from_millis(300),
+	);
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("cannot read special file 'allowed/fifo'"), "{}", capture.err());
+}
+
+/// ADR 0054 slice 5 acceptance: cancellation stops an endless copy and the
+/// statistics are still printed.
+#[test]
+fn dd_cancellation_stops_an_endless_copy() {
+	let tree = Tree::new();
+	let (code, capture) = dd_cancelled_after(
+		&["if=/dev/zero", "bs=4096"],
+		tree.root.clone(),
+		std::time::Duration::from_millis(20),
+	);
+	assert_eq!(code, 130, "{}", capture.err());
+	assert!(capture.err().contains("records in"), "{}", capture.err());
+}
+
+#[test]
+fn dd_copies_with_block_accounting() {
+	let tree = Tree::new();
+	let (code, capture) = run_util::<Dd>(&["bs=4"], "abcdef", tree.root.clone());
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(capture.stdout(), b"abcdef".to_vec());
+	assert!(capture.err().starts_with("1+1 records in\n1+1 records out\n"), "{}", capture.err());
+	assert!(capture.err().contains("6 bytes copied, "), "{}", capture.err());
+}
+
+#[test]
+fn dd_skip_and_count_select_blocks_of_the_input() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("f"), b"0123456789abcdefghijklmnopqrstuvwxyz").expect("f");
+	let (code, capture) = run_util::<Dd>(
+		&["if=f", "bs=1", "skip=10", "count=20", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.stdout()), (0, b"abcdefghijklmnopqrst".to_vec()));
+}
+
+#[test]
+fn dd_notrunc_keeps_the_tail_of_an_existing_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"XXXXXXXX").expect("out");
+	let (code, capture) =
+		run_util::<Dd>(&["of=out", "conv=notrunc", "status=none"], "ab", tree.root.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"abXXXXXX");
+}
+
+#[test]
+fn dd_excl_and_nocreat_guard_the_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("exists"), b"keep").expect("exists");
+	let (code, capture) =
+		run_util::<Dd>(&["of=exists", "conv=excl", "status=none"], "new", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("failed to open 'exists': File exists"), "{}", capture.err());
+	let (code, capture) =
+		run_util::<Dd>(&["of=missing", "conv=nocreat", "status=none"], "new", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("failed to open 'missing'"), "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("exists")).expect("exists"), b"keep");
+	assert!(!tree.root.join("missing").exists());
+}
+
+#[test]
+fn dd_converts_case_and_swaps_byte_pairs() {
+	let tree = Tree::new();
+	let (code, capture) = run_util::<Dd>(&["conv=ucase", "status=none"], "abc", tree.root.clone());
+	assert_eq!((code, capture.stdout()), (0, b"ABC".to_vec()));
+	let (code, capture) = run_util::<Dd>(&["conv=swab", "status=none"], "abcde", tree.root.clone());
+	assert_eq!((code, capture.stdout()), (0, b"badce".to_vec()));
+	let (code, capture) =
+		run_util::<Dd>(&["conv=lcase,ucase", "status=none"], "abc", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("cannot combine lcase and ucase"), "{}", capture.err());
+}
+
+#[test]
+fn dd_rejects_unknown_operands_and_bad_numbers() {
+	let tree = Tree::new();
+	let (code, capture) = run_util::<Dd>(&["foo=1"], "", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("unrecognized operand 'foo=1'"), "{}", capture.err());
+	let (code, capture) = run_util::<Dd>(&["bs=ab"], "", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(capture.err().contains("invalid number: 'ab'"), "{}", capture.err());
 }
