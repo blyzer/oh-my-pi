@@ -3464,6 +3464,145 @@ mod tests {
 		}
 	}
 
+	/// The real Snowflake chat encoder and call for one model, with the given
+	/// validated OMP_SNOWFLAKE_ACCOUNT.
+	fn snowflake_encoder_and_call(env_account: &str) -> (RouteEncoder, Call) {
+		let catalog = Catalog::embedded();
+		let model = catalog
+			.models()
+			.iter()
+			.find(|model| model.key.as_str() == "snowflake/claude-opus-5-5")
+			.expect("Snowflake Claude model");
+		let (route, wire_model) = model
+			.routes
+			.iter()
+			.find_map(|route_id| {
+				let route = catalog.route(route_id)?;
+				(route.provider.as_str() == SNOWFLAKE_PROVIDER).then(|| {
+					let wire_model = model
+						.wire_ids
+						.iter()
+						.find(|(candidate, _)| candidate == route_id)
+						.map(|(_, wire_model)| wire_model.clone())
+						.expect("Snowflake wire model");
+					(route.clone(), wire_model)
+				})
+			})
+			.expect("Snowflake route");
+		let wire_policy = catalog
+			.wire_policy(&model.wire_policy)
+			.expect("Snowflake wire policy");
+		let (mut encoder, mut call, ..) = discovery_fixture();
+		let binding = codec_binding(&route, &test_cca(), false, false, None, None, None)
+			.expect("Snowflake codec binding");
+		encoder.route = route.clone();
+		encoder.codec = binding.primary;
+		encoder.snowflake_account =
+			Some(SnowflakeAccountConfig::new(env_account).expect("valid account"));
+		let plan = Arc::make_mut(call.execution.as_mut().expect("execution plan"));
+		plan.operation = OperationKind::Chat;
+		plan.model = Some(model.key.clone());
+		plan.provider = route.provider.clone();
+		plan.route = route.id.clone();
+		plan.codec = route.codec.clone();
+		plan.policy_model = Some(Arc::new(PolicyModel::from(model)));
+		plan.wire_policy = Arc::new(wire_policy.clone());
+		plan.wire_target = Some(WireTarget {
+			route: route.id.clone(),
+			codec: route.codec.clone(),
+			endpoint: route.endpoint.clone(),
+			wire_model,
+		});
+		call.operation = OperationCall::Chat(Arc::new(request_hook_chat()));
+		(encoder, call)
+	}
+
+	/// Persists one stored OAuth grant and leases it through the production
+	/// source, the way every real request obtains its credential.
+	async fn stored_snowflake_lease(binding: crate::auth::AccountBinding) -> CredentialLease {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let keys = Arc::new(crate::auth::HeadlessKeySource::new(
+			crate::auth::KeyId::new("snowflake-e2e-key"),
+			[0x3c; 32],
+		));
+		let store = Arc::new(
+			crate::auth::CredentialStore::open(directory.path().join("credentials.sqlite"), keys)
+				.expect("credential store"),
+		);
+		let account = AccountId::new("snowflake:grant");
+		let principal = PrincipalId::new("snowflake:grant");
+		crate::auth::oauth::persist_test_grant(
+			&store,
+			&account,
+			&principal,
+			"access-marker",
+			binding,
+		);
+		crate::auth::StoredCredentialSource::new(store)
+			.lease(crate::auth::CredentialNeed {
+				spec:        omp_catalog::AuthSpecId::new("snowflake-bearer"),
+				account:     Some(account),
+				principal:   Some(principal),
+				valid_after: SystemTime::UNIX_EPOCH,
+			})
+			.await
+			.expect("stored OAuth grant leases")
+	}
+
+	fn encode_snowflake(
+		encoder: &RouteEncoder,
+		call: &Call,
+		lease: CredentialLease,
+	) -> Result<crate::codec::TransportRequest, Error> {
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		encoder.encode(
+			call,
+			&Some(lease),
+			&BeforeRequestMutation::default(),
+			&context,
+			0,
+			false,
+			Cancellation::default(),
+		)
+	}
+
+	#[tokio::test]
+	async fn stored_grant_for_one_account_is_never_encoded_for_another() {
+		let issued_for = SnowflakeAccountConfig::new("acct-a").expect("valid account");
+		let lease = stored_snowflake_lease(crate::auth::AccountBinding::Origin(Str::from(
+			issued_for.account_url().to_owned(),
+		)))
+		.await;
+		let (encoder, call) = snowflake_encoder_and_call("acct-b");
+		let Err(error) = encode_snowflake(&encoder, &call, lease) else {
+			panic!("a grant issued for account A must not be encoded for account B");
+		};
+		assert!(format!("{error:?}").contains("snowflake-account-binding-mismatch"), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn stored_pre_binding_grant_is_never_encoded() {
+		let lease = stored_snowflake_lease(crate::auth::AccountBinding::Unbound).await;
+		let (encoder, call) = snowflake_encoder_and_call("acct-a");
+		let Err(error) = encode_snowflake(&encoder, &call, lease) else {
+			panic!("a grant with no recorded account must not be encoded");
+		};
+		assert!(format!("{error:?}").contains("snowflake-account-binding-missing"), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn stored_grant_for_the_configured_account_still_encodes() {
+		let account = SnowflakeAccountConfig::new("acct-a").expect("valid account");
+		let lease = stored_snowflake_lease(crate::auth::AccountBinding::Origin(Str::from(
+			account.account_url().to_owned(),
+		)))
+		.await;
+		let (encoder, call) = snowflake_encoder_and_call("acct-a");
+		let request = encode_snowflake(&encoder, &call, lease).expect("same account encodes");
+		let expected = format!("{}/api/v2/cortex", account.account_url());
+		assert!(request.encoded.uri.as_str().starts_with(&expected), "{}", request.encoded.uri);
+	}
+
 	#[test]
 	fn azure_routes_shape_chat_deployments_and_resource_scoped_responses() {
 		let catalog = Catalog::embedded();

@@ -1485,6 +1485,38 @@ pub(crate) fn lease_stored_bundle(
 	Ok(CredentialLease::bearer(meta, bundle.access_token))
 }
 
+/// Writes one renewable test grant straight into the store, so route tests can
+/// lease it through the production source.
+#[cfg(test)]
+pub(crate) fn persist_test_grant(
+	store: &CredentialStore,
+	account: &AccountId<str>,
+	principal: &PrincipalId<str>,
+	access_token: &str,
+	binding: AccountBinding,
+) {
+	let bundle = StoredOAuthBundle {
+		access_token:    SecretString::from(access_token.to_owned()),
+		refresh_token:   Some(SecretString::from("refresh-marker".to_owned())),
+		token_type:      "Bearer".into(),
+		expires_in:      None,
+		account_binding: binding,
+	}
+	.encode()
+	.expect("encode test bundle");
+	store
+		.put_oauth_bundle(OAuthCredentialWrite {
+			account_id:          account,
+			principal_id:        principal,
+			bundle:              &bundle,
+			expires_at_ms:       None,
+			origin:              CredentialOrigin::Persistent,
+			now_ms:              1,
+			expected_generation: None,
+		})
+		.expect("store test grant");
+}
+
 /// OAuth persistence/refresh failure with secret-free evidence.
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthCredentialManagerError {
