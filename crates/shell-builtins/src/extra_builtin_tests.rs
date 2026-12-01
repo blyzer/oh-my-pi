@@ -1770,3 +1770,196 @@ fn dd_rejects_unknown_operands_and_bad_numbers() {
 	assert_eq!(code, 1, "{}", capture.err());
 	assert!(capture.err().contains("invalid number: 'ab'"), "{}", capture.err());
 }
+
+/// A policy that writes anywhere and reads nothing beneath one root.
+struct ReadDenyBeneath(PathBuf);
+
+impl PathPolicy for ReadDenyBeneath {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		if path.starts_with(&self.0) {
+			Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Read })
+		} else {
+			Ok(())
+		}
+	}
+
+	fn check_write(&self, _path: &Path) -> Result<(), PathDenied> {
+		Ok(())
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if matches!(request.access, PathAccess::Read | PathAccess::ReadWrite) {
+			self.check_read(path)?;
+		}
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		let mut options = File::options();
+		match request.access {
+			PathAccess::Read => options.read(true),
+			PathAccess::CreateNew => options.write(true).create_new(true),
+			PathAccess::Truncate => options.write(true).create(true).truncate(true),
+			PathAccess::Append => options.append(true).create(true),
+			PathAccess::ReadWrite => options.read(true).write(true).create(true),
+			PathAccess::Write => options.write(true).create(true),
+		};
+		options
+			.custom_flags(libc::O_NOFOLLOW)
+			.mode(request.create_mode);
+		options.open(path).map_err(OpenError::from)
+	}
+}
+
+/// The largest block size 'dd' accepts (64 MiB). Mirrors MAX_BLOCK_BYTES.
+const DD_BLOCK_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Review fix: a block operand above the limit is refused at parse time, so
+/// no buffer of that size is ever allocated. Red before the cap existed.
+fn assert_block_limit_refused(operand: &str) {
+	let tree = Tree::new();
+	let text = format!("{operand}={}", DD_BLOCK_LIMIT + 1);
+	let (code, capture) =
+		run_util::<Dd>(&[text.as_str(), "count=0", "status=none"], "", tree.root.clone());
+	assert_eq!(code, 1, "{text}: {}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("exceeds the 67108864-byte block limit"),
+		"{text}: {}",
+		capture.err()
+	);
+}
+
+#[test]
+fn dd_refuses_a_bs_above_the_block_limit() {
+	assert_block_limit_refused("bs");
+}
+
+#[test]
+fn dd_refuses_an_ibs_above_the_block_limit() {
+	assert_block_limit_refused("ibs");
+}
+
+#[test]
+fn dd_refuses_an_obs_above_the_block_limit() {
+	assert_block_limit_refused("obs");
+}
+
+#[test]
+fn dd_refuses_a_cbs_above_the_block_limit() {
+	assert_block_limit_refused("cbs");
+}
+
+/// Review fix: a terabyte block is refused before 'dd' allocates it. The
+/// unguarded build aborted inside the allocator on this operand.
+#[test]
+fn dd_refuses_a_terabyte_block_before_allocating() {
+	let tree = Tree::new();
+	let (code, capture) =
+		run_util::<Dd>(&["bs=1T", "count=1", "status=none"], "x", tree.root.clone());
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("exceeds the 67108864-byte block limit"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// The limit itself is accepted, so the cap is exactly 64 MiB.
+#[test]
+fn dd_accepts_a_block_at_the_limit() {
+	let tree = Tree::new();
+	let text = format!("bs={DD_BLOCK_LIMIT}");
+	let (code, capture) =
+		run_util::<Dd>(&[text.as_str(), "count=0", "status=none"], "", tree.root.clone());
+	assert_eq!((code, capture.err()), (0, String::new()));
+}
+
+/// Review fix (P2): a FIFO named as output is refused before it is opened. A
+/// write-open of a FIFO with no reader blocks in open(2), and cancellation
+/// cannot stop it. Red: the copy blocks, so the receive times out.
+#[test]
+fn dd_refuses_a_fifo_output_without_blocking() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tree = Tree::new();
+	let fifo_path = tree.root.join("allowed").join("out-fifo");
+	let fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).expect("path");
+	// SAFETY: the fifo path is NUL-terminated and outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	let (mut host, capture) = Host::for_test("dd", Vec::<u8>::new(), tree.root.clone());
+	let parsed = <Dd as clap::Parser>::try_parse_from(["dd", "of=allowed/out-fifo", "status=none"])
+		.expect("dd parses its operands");
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = sender.send(run_caught(parsed, &mut host));
+	});
+	let code = receiver
+		.recv_timeout(std::time::Duration::from_secs(5))
+		.expect("dd returned without blocking on the FIFO");
+	assert_eq!(code, 1, "{}", capture.err());
+	assert!(
+		capture
+			.err()
+			.contains("refusing to write to special file 'allowed/out-fifo'"),
+		"{}",
+		capture.err()
+	);
+}
+
+/// Review fix (P2, Bugbot): seek= needs write access to the output only.
+/// The copy never reads of=, so a write-allowed, read-denied path must work.
+/// The output keeps its first two bytes and gets the new block after them.
+#[test]
+fn dd_seek_needs_only_write_access_to_the_output() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("allowed/src"), b"zz").expect("src");
+	fs::write(tree.root.join("denied/old"), b"ABCDEFGH").expect("old");
+	let policy = Arc::new(ReadDenyBeneath(tree.root.join("denied")));
+	let (code, capture) = run_util_with_policy::<Dd>(
+		&["if=allowed/src", "of=denied/old", "bs=2", "seek=1", "status=none"],
+		"",
+		&tree.root,
+		policy,
+	);
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(fs::read(tree.root.join("denied/old")).expect("old"), b"ABzz");
+}
+
+/// Review fix (P2, Bugbot): GNU decides conv=sparse holes per assembled output
+/// block. Here the zero input fragment sits inside a block that also holds
+/// data, so that block must be written, not seeked over. Red: the fragment was
+/// seeked over and the old bytes survived.
+#[test]
+fn dd_conv_sparse_decides_holes_per_output_block() {
+	let tree = Tree::new();
+	fs::write(tree.root.join("out"), b"XXXXXX").expect("out");
+	let (code, capture) = run_util::<Dd>(
+		&["ibs=2", "obs=4", "conv=sparse", "conv=notrunc", "of=out", "status=none"],
+		"\x01\x01\x00\x00\x02\x02",
+		tree.root.clone(),
+	);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read(tree.root.join("out")).expect("out"), b"\x01\x01\x00\x00\x02\x02");
+}
+
+/// Review fix: conv=block writes its padded output in block-sized pieces. 512
+/// newlines at cbs=8192 are 4 MiB, which is 8192 full 512-byte records out, not
+/// one unbounded write. Red: the old code wrote one 4 MiB block.
+#[test]
+fn dd_conv_block_writes_output_in_block_sized_pieces() {
+	let tree = Tree::new();
+	let (code, capture) =
+		run_util::<Dd>(&["bs=512", "cbs=8192", "conv=block"], &"\n".repeat(512), tree.root.clone());
+	assert_eq!(code, 0, "{}", capture.err());
+	assert_eq!(capture.stdout().len(), 512 * 8192);
+	assert!(
+		capture
+			.err()
+			.starts_with("1+0 records in\n8192+0 records out\n"),
+		"{}",
+		capture.err()
+	);
+}
