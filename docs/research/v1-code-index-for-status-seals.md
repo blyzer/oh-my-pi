@@ -15,6 +15,8 @@ Path bases. Paths in section 2.1 are v1 paths: relative to `packages/coding-agen
 - The smallest thing that re-checks a seal without an agent reading code: add `paths:` to the seal and a stdlib-Python staleness check beside `scripts/check-adr-bookkeeping.py`. It runs `git diff --name-only <sha>..HEAD -- <paths>` (0.09 to 0.17 s per query [measured]). No crate, no cargo, cannot touch the compile.
 - `omp kb` (exists, no new crate) is not a good seal re-check: any new commit flips its `stale` flag [read from source], a missing producer silently downgrades to a weaker index [read from source], and its SCIP path runs cargo metadata and build scripts [read from source]. The checked-in AST index is already 11.5% drifted [measured].
 
+- **Is there a v1 equivalent of a knowledge base with SCIP? No, neither in v1 core nor in the v1 extensions installed on this machine.** v1 answers live and on demand (`lsp` through a per-project daemon that keeps servers warm, `ast_grep`). The closest installed thing is pi-lens's lexical word index, which is not a symbol or reference graph [measured; section 2.5].
+
 ## 1. Study
 
 STATUS.md has one row per ADR (81 rows, ADRs 0001 to 0081) saying how far it is built. A new seal ends a Gap cell with `Verified: <check>, <verdict>, <commit>, <date>; re-check: <commands>` [read from source: `docs/adr/STATUS.md:15`]. Only the ADR 0035 row is sealed [measured: `grep 'Verified:'` over the table finds 0035 only; row at `STATUS.md:56`]. Its re-check is a CI job log lookup. The ledger rule is `AGENTS.md:623-638` ("Docs Ledgers"). The table header is itself stale: it was verified 2026-10-04 at `083b38fe7d`, and 2,120 commits and 1,408 files changed under `crates/` have changed since [measured: `git rev-list --count 083b38fe7d..HEAD`, `git diff --name-only 083b38fe7d..HEAD -- crates`]. The owner wants to know whether a code index can supply the seal's re-check automatically.
@@ -159,6 +161,15 @@ A row marked ! is borderline (a defensible reader would pick the adjacent class)
 | 0079 | d | cross-ADR amendment list |
 | 0080 | d | cross-ADR amendment list |
 | 0081 | c | named pin `p9_delegated_route` |
+
+### 2.5 What the installed v1 setup adds (this machine, 2026-12-01)
+Checked because the question is about v1 as installed, not only the `can1357/oh-my-pi` source.
+- **v1 core.** A broad grep of v19.2.1 (`.ts .rs .md .json .toml`; no `node_modules`, `target`, lockfiles or changelogs) for `scip`, `lsif`, `ctags`, `repo map`, `symbol index/graph/table`, `code index/graph/map` and `knowledge base` hits only unrelated files: shell-completion tags, the `sed` and `perl` builtins, tokenizer data, and the security scan's `knowledge_base_paths`, which are review documents and not a code index [measured]. Three `packages/coding-agent/src` modules that sound relevant are not: `auto-graph` draws charts from tables, `sharpshooter` is a memory backend, `workspace-tree.ts` renders the directory tree in the system prompt [read from source: the first lines of each].
+- **Fabric `codemap`.** A global in `fabric_exec` with no keys; `tools.describe` answers `Unknown Fabric action: codemap` [measured]. There is nothing to call.
+- **`sift-light` 1.1.2-2.** Modes by language: outline, structure, roles, imports and tests for JavaScript and TypeScript; structure and roles for Go; outline and roles for Python; `concept` and `hybrid` search with a local vector model. The inventory for this repository lists no Rust provider [measured: `mode=capabilities`]. Its README describes a cached local model, not a persisted symbol index [read from source: README lines 31 to 37].
+- **pi-lens.** Bundles `hadolint marksman opengrep rust-analyzer shfmt swiftlint taplo typos-lsp zizmor` and logs the subsystems `tool-cwd`, `dispatch`, `lsp`, `project-trust`, `tools` and `safe-spawn` [measured: `~/.pi-lens/bin`, `extension.log`]. It also keeps a lexical `word-index` (log phases `full_rebuild` and incremental, with `indexedFileCount` and `tokens`) and runs tree-sitter diagnostic queries for Rust [measured: `word-index.log`, `tree-sitter.log`]. Neither is a symbol or reference graph. Its source was not found on this machine, so what the word index can answer, and whether it is exposed as a tool, is [not verified].
+- **context-mode (`ctx_index`).** A full-text index of documents and tool output, not of code symbols [not verified beyond its tool descriptions].
+- **Consequence.** The v1 counterpart of omp2's `omp kb` is Tier 3 only: a warm language server (`lsp.shared`, the per-project daemon) answers definition, references and implementation on demand, and nothing is persisted, so nothing can go stale. A persisted SCIP index in v1 would have to come from running `rust-analyzer scip` outside v1 (pi-lens ships a `rust-analyzer` binary), not from a v1 feature.
 
 ## 3. Class
 
