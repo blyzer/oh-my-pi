@@ -107,7 +107,7 @@ pub const ALL_EXTRAS: &str = "all";
 /// feature or platform leaves its name out: `chmod`, `cp`, `rmdir` and `sd`
 /// are unix-only until a Windows owner exists (ADR 0054 D4, O2).
 #[cfg(unix)]
-pub const OFFERED_EXTRAS: &[&str] = &["chmod", "cp", "rmdir", "sd"];
+pub const OFFERED_EXTRAS: &[&str] = &["chmod", "cp", "dd", "rmdir", "sd"];
 /// Names [`extra_builtins`] can register in this build; none off unix.
 #[cfg(not(unix))]
 pub const OFFERED_EXTRAS: &[&str] = &[];
@@ -173,6 +173,8 @@ fn extra_registration<SE: omp_shell::ShellExtensions>(
 		"chmod" => Some(chmod::chmod_builtin::<SE>()),
 		#[cfg(unix)]
 		"cp" => Some(cp::cp_builtin::<SE>()),
+		#[cfg(unix)]
+		"dd" => Some(dd::dd_builtin::<SE>()),
 		#[cfg(unix)]
 		"rmdir" => Some(rmdir::rmdir_builtin::<SE>()),
 		#[cfg(unix)]
