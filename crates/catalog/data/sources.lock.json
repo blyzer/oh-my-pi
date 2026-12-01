@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "source_digest": "9e1233669d1358e08042c151429b29e7ad0d5a0ffbed7d4c8abad9eb514f71bc",
+  "source_digest": "90f043e98fb82386141746e7f17b0e6681b72e70a9ba7ceff61827f88c02c4e7",
   "inputs": [
     {
       "id": "catalog.models.compressed.v1",
@@ -11,7 +11,7 @@
     {
       "id": "catalog.oauth.source.v1",
       "path": "fixtures/llm-oracle/catalog/oauth.toml",
-      "sha256": "61c3eeee4c5d569adddf0f87cf173aa429cebe6e3e229f3af8852aa008a79dbd",
+      "sha256": "e807d8f5b7a8c7890284208946453313dec6657814edfb99f1cb7a3e29a57b9e",
       "source": "oracle:catalog.oauth.source.v1"
     },
     {

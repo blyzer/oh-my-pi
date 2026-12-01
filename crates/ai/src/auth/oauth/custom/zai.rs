@@ -130,6 +130,7 @@ impl ZaiApiKeyHandler {
 			expires_in: None,
 			identity_response,
 			project: None,
+			account_binding: crate::auth::AccountBinding::Unbound,
 		})
 	}
 

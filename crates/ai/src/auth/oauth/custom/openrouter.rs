@@ -225,6 +225,7 @@ pub(super) fn token_set(access_token: SecretString) -> OAuthTokenSet {
 		expires_in: None,
 		identity_response: SecretString::from("{}".to_owned()),
 		project: None,
+		account_binding: crate::auth::AccountBinding::Unbound,
 	}
 }
 
