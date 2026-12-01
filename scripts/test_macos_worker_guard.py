@@ -1,5 +1,7 @@
 """Admission state and owned-process cleanup tests; Linux is not Mac proof."""
 
+import contextlib
+import io
 import os
 from pathlib import Path
 import signal
@@ -123,6 +125,34 @@ class GuardTests(unittest.TestCase):
         self.assertIn("error type: FileNotFoundError", done.stderr)
         self.assertNotIn(secret, done.stderr + done.stdout)
 
+    def test_refusal_names_the_http_status_of_a_refused_api_read_and_nothing_else(self):
+        # Three shapes: a 4xx raised as is, a 5xx wrapped by the lease as a generic
+        # refusal, and a network error. Each reports its status class. None may echo
+        # the API error's own text or anything it was built from.
+        secret = "SECRET-TOKEN-4242"
+        wrapped = guard.VerificationError("initial admission unavailable")
+        wrapped.__cause__ = guard.APIError(503)
+        cases = (
+            (guard.APIError(403), "http status: 403"),
+            (wrapped, "http status: 503"),
+            (guard.APIError(), "http status: network"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                stderr = io.StringIO()
+                with patch.object(guard, "main", side_effect=error), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(guard.cli([]), 1)
+                self.assertIn("macOS worker admission or objective failed", stderr.getvalue())
+                self.assertIn(expected, stderr.getvalue())
+                self.assertNotIn("GitHub API unavailable", stderr.getvalue())
+                self.assertNotIn(secret, stderr.getvalue())
+    def test_refusal_without_an_api_error_prints_no_http_status(self):
+        stderr = io.StringIO()
+        with patch.object(guard, "main", side_effect=guard.VerificationError("parent admission revoked")), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(guard.cli([]), 1)
+        self.assertNotIn("http status", stderr.getvalue())
+        self.assertNotIn("parent admission revoked", stderr.getvalue())
     def test_transient_failure_expires_exactly_at_lease_deadline(self):
         clock = Clock()
         errors = []

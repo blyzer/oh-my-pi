@@ -20,7 +20,7 @@ import threading
 import time
 
 from macos_fallback_common import (
-    GitHub, VerificationError, parse_json, request_digest, validate_request,
+    APIError, GitHub, VerificationError, parse_json, request_digest, validate_request,
     verify_parent, verify_parent_liveness, verify_source_current,
 )
 
@@ -393,6 +393,14 @@ def cli(argv=None):
         print("macOS worker admission or objective failed", file=sys.stderr)
         print(f"  stage: {_stage}", file=sys.stderr)
         print(f"  error type: {type(error).__name__}", file=sys.stderr)
+        # A refused API read is either raised as is (a 4xx) or wrapped by the admission
+        # lease as a generic refusal (a 5xx or a network error). Its status is an
+        # integer or the word "network", so it names the failing class of request
+        # without echoing a header, a body or a URL.
+        api = error if isinstance(error, APIError) else getattr(error, "__cause__", None)
+        if isinstance(api, APIError):
+            status = api.status if isinstance(api.status, int) else "network"
+            print(f"  http status: {status}", file=sys.stderr)
         return 1
 
 
