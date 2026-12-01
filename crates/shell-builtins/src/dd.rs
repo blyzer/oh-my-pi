@@ -782,7 +782,8 @@ impl<'h> Copier<'h> {
 			let Some(mut data) = self.read_block(want)? else {
 				continue;
 			};
-			if data.is_empty() && !std::mem::take(&mut self.sync_skip) {
+			let padded = std::mem::take(&mut self.sync_skip);
+			if data.is_empty() && !padded {
 				if self.host.is_cancelled() {
 					return Err(CANCELLED);
 				}
@@ -797,7 +798,10 @@ impl<'h> Copier<'h> {
 				*left -= 1;
 			}
 			if let Some(left) = bytes_left.as_mut() {
-				*left = left.saturating_sub(data.len() as u64);
+				// A padded failed block holds no bytes, but the input stepped over
+				// `want` of them, and GNU counts it as a record.
+				let spent = if padded { want } else { data.len() };
+				*left = left.saturating_sub(spent as u64);
 			}
 			self.process(&mut data)?;
 		}
