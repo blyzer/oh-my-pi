@@ -89,6 +89,7 @@ def definitions(text, path, name):
     else:
         pattern = re.compile(rf"^\s*(?:async\s+)?def\s+{name}\b")
     lines = text.splitlines()
+    comment = ("//", "/*", "*") if path.endswith(".rs") else ("#",)
     found = []
     for index, line in enumerate(lines):
         if not pattern.match(line):
@@ -96,6 +97,10 @@ def definitions(text, path, name):
         above, cursor = [], index - 1
         while cursor >= 0:
             stripped = lines[cursor].strip()
+            if stripped.startswith(comment):
+                cursor -= 1
+                continue
+            stripped = re.sub(r"\s+//.*$", "", stripped)
             ends_item = stripped.endswith(("}", ";", "{")) and not stripped.startswith(("#", "@"))
             if not stripped or ends_item:
                 break

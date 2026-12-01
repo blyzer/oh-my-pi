@@ -240,6 +240,36 @@ class GitTests(unittest.TestCase):
         self.assertIn("BROKEN", line)
         self.assertEqual(failing, 1)
 
+    def test_comments_are_never_read_as_attributes(self):
+        cases = {
+            "commented-out attribute": ("// #[test]\nfn proves_it() {}\n", "BROKEN"),
+            "doc comment that mentions one": ("/// run with #[test] later\nfn proves_it() {}\n", "BROKEN"),
+            "block comment": ("/* #[test] */\nfn proves_it() {}\n", "BROKEN"),
+            "multi-line block comment": ("/*\n * #[test]\n */\nfn proves_it() {}\n", "BROKEN"),
+            "a live test with a commented-out ignore": ("#[test]\n// #[ignore]\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a live test with an ignore in a doc comment": ("#[test]\n/// #[ignore] would skip it\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a comment ending in a semicolon between attribute and fn": ("#[test]\n// note;\nfn proves_it() {}\n", "tests: 1/1 found"),
+            "a trailing comment on the attribute line": ("#[test] // #[ignore]\nfn proves_it() {}\n", "tests: 1/1 found"),
+        }
+        for name, (source, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+                self.assertIn(expected, self.report()[0])
+
+    def test_a_url_in_an_attribute_is_not_cut_as_a_trailing_comment(self):
+        # Cutting at the first `//` would drop the `#[test]` that follows the URL on this line.
+        source = '#[doc = "https://example.test/x"] #[test]\nfn proves_it() {}\n'
+        self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": source})
+        self.assertIn("tests: 1/1 found", self.report()[0])
+
+    def test_a_commented_decorator_does_not_skip_a_python_test(self):
+        source = "import unittest\n\n\nclass T(unittest.TestCase):\n    # @unittest.skip('later')\n    def test_it(self):\n        pass\n"
+        self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+        line = self.report()[0]
+        self.assertIn("tests: 1/1 found", line)
+        self.assertNotIn("ignored or skipped", line)
+
     def test_a_longer_name_does_not_satisfy_a_shorter_one(self):
         self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it_more() {}\n"})
         self.assertIn("BROKEN", self.report()[0])
