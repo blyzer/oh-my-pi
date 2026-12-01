@@ -457,6 +457,9 @@ pub enum PrincipalResolution {
 		/// Stable non-secret label.
 		label: Str,
 	},
+	/// Uses the account origin a grant was issued for, so each Snowflake account
+	/// is its own principal (ADR 0059 S5).
+	BoundAccount,
 }
 
 /// Interned public OAuth flow data with no credential secrets.

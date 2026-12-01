@@ -1376,8 +1376,12 @@ async fn production_assembly_with_catalog(
 	// bounded manifest probe must settle before `GoogleCcaConfig` is built.
 	let antigravity_version = antigravity_version_task(data_dir, oauth_http.clone());
 	let oauth_clock = Arc::new(SystemOAuthClock);
-	let oauth_custom =
-		Arc::new(OAuthCustomDispatcher::builtin(oauth_http.clone(), oauth_clock.clone())?);
+	let snowflake_account = production_snowflake_account()?;
+	let oauth_custom = Arc::new(OAuthCustomDispatcher::builtin_with_snowflake(
+		oauth_http.clone(),
+		oauth_clock.clone(),
+		snowflake_account.clone(),
+	)?);
 	let refresh_coordinator =
 		Arc::new(RefreshCoordinator::new("omp-auth-refresh", RefreshPolicy::default())?);
 	let acquisition_credentials = CredentialBroker::system(&catalog, CredentialBrokerEngines {
@@ -1589,7 +1593,7 @@ async fn production_assembly_with_catalog(
 	.with_aws_registry_availability(aws_availability)
 	.with_azure_endpoint(production_azure_endpoint()?)
 	.with_cloudflare_gateway(production_cloudflare_gateway()?)
-	.with_snowflake_account(production_snowflake_account()?);
+	.with_snowflake_account(snowflake_account);
 	let dependencies = dependencies.with_usage_manager(usage_manager);
 	#[cfg(feature = "local-applefm")]
 	let dependencies = {
@@ -1799,12 +1803,10 @@ fn production_snowflake_account()
 fn snowflake_account_from(
 	account: Option<Str>,
 ) -> Result<Option<omp_ai::provider::snowflake::SnowflakeAccountConfig>, RegistryError> {
-	account
-		.map(|account| {
-			omp_ai::provider::snowflake::SnowflakeAccountConfig::new(account.as_str())
-				.map_err(|error| RegistryError::CatalogComposition(Box::new(error)))
-		})
-		.transpose()
+	omp_ai::provider::snowflake::SnowflakeAccountConfig::from_env_value(
+		account.as_ref().map(|value| value.as_str()),
+	)
+	.map_err(|error| RegistryError::CatalogComposition(Box::new(error)))
 }
 
 /// Reads the Cloudflare AI Gateway coordinates from the environment.
