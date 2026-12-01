@@ -84,6 +84,39 @@ def parse_tests(spec):
     return tuple(entries), None
 
 
+def attrs_above(lines, index, path, comment):
+    """Return the attribute or decorator text directly above the definition on line `index`."""
+    above, cursor = [], index - 1
+    while cursor >= 0:
+        stripped = lines[cursor].strip()
+        if stripped.startswith(comment):
+            cursor -= 1
+            continue
+        stripped = re.sub(r"\s+//.*$", "", stripped)
+        # Rust items end in `}`, `;` or `{`; a Python definition above is the previous item.
+        ends_item = (PYTHON_DEF.match(stripped) if path.endswith(".py")
+                     else stripped.endswith(("}", ";", "{")) and not stripped.startswith(("#", "@")))
+        if not stripped or ends_item:
+            break
+        above.append(stripped)
+        cursor -= 1
+    return "\n".join(reversed(above))
+def enclosing_class_attrs(lines, index, comment):
+    """Return the decorator text of every class that encloses the definition on line `index`."""
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    found = []
+    for cursor in range(index - 1, -1, -1):
+        stripped = lines[cursor].strip()
+        if indent == 0:
+            break
+        if not stripped or stripped.startswith(comment):
+            continue
+        here = len(lines[cursor]) - len(lines[cursor].lstrip())
+        if here < indent:
+            if re.match(r"class\s", stripped):
+                found.append(attrs_above(lines, cursor, ".py", comment))
+            indent = here
+    return found
 def definitions(text, path, name):
     """Return the attribute or decorator text above each definition of `name` in `text`."""
     if path.endswith(".rs"):
@@ -96,24 +129,11 @@ def definitions(text, path, name):
     for index, line in enumerate(lines):
         if not pattern.match(line):
             continue
-        above, cursor = [], index - 1
-        while cursor >= 0:
-            stripped = lines[cursor].strip()
-            if stripped.startswith(comment):
-                cursor -= 1
-                continue
-            stripped = re.sub(r"\s+//.*$", "", stripped)
-            # Rust items end in `}`, `;` or `{`; a Python definition above is the previous item.
-            ends_item = (PYTHON_DEF.match(stripped) if path.endswith(".py")
-                         else stripped.endswith(("}", ";", "{")) and not stripped.startswith(("#", "@")))
-            if not stripped or ends_item:
-                break
-            above.append(stripped)
-            cursor -= 1
-        found.append("\n".join(reversed(above)))
+        attrs = [attrs_above(lines, index, path, comment)]
+        if path.endswith(".py"):
+            attrs += enclosing_class_attrs(lines, index, comment)
+        found.append("\n".join(attrs))
     return found
-
-
 def check_test(root, head, path, name):
     """Return (state, detail): FOUND, IGNORED, MISSING or NOT_A_TEST."""
     shown = git(root, "show", f"{head}:{path}")

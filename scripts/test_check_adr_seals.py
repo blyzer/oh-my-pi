@@ -290,6 +290,29 @@ class GitTests(unittest.TestCase):
         self.setUp()
         self.sealed_tests("scripts/test_x.py::test_a", {"scripts/test_x.py": source})
         self.assertIn("ignored or skipped", self.report()[0])
+    def test_a_skip_on_the_enclosing_python_class_skips_its_methods(self):
+        cases = {
+            "an unconditional class skip, method right below": (
+                "import unittest\n\n\n@unittest.skip('later')\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n", True),
+            "an unconditional class skip, method after another method": (
+                "import unittest\n\n\n@unittest.skip('later')\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n    def test_it(self):\n        pass\n", True),
+            "a pytest class mark": (
+                "import pytest\n\n\n@pytest.mark.skip(reason='later')\nclass TestT:\n    def test_it(self):\n        pass\n", True),
+            "a conditional class skip": (
+                "import unittest\n\n\n@unittest.skipIf(False, 'x')\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n", False),
+            "a skipped class that ended before a module-level test": (
+                "import unittest\n\n\n@unittest.skip('later')\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n\ndef test_it():\n    pass\n", False),
+        }
+        for label, (source, skipped) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                self.sealed_tests("scripts/test_x.py::test_it", {"scripts/test_x.py": source})
+                line = self.report()[0]
+                if skipped:
+                    self.assertIn("ignored or skipped", line)
+                else:
+                    self.assertIn("tests: 1/1 found", line)
+                    self.assertNotIn("ignored or skipped", line)
     def test_a_longer_name_does_not_satisfy_a_shorter_one(self):
         self.sealed_tests("crates/x/t.rs::proves_it", {"crates/x/t.rs": "#[test]\nfn proves_it_more() {}\n"})
         self.assertIn("BROKEN", self.report()[0])
