@@ -620,6 +620,23 @@ a script that rewrites them.
   or skill body authored here: none of them may demonstrate or imply a
   script-patch recipe.
 
+### Docs Ledgers (CRITICAL)
+A change that moves how far something is built moves the ledgers that say so,
+in the same pull request. The first row is enforced by `just check-adr-bookkeeping`
+(part of `just lint`, and the `Rust format` CI job on every pull request); the rest
+are checked in review and by `omp-pre-pr`.
+| You change | You also update | Held by |
+|---|---|---|
+| a `docs/adr/NNNN-*.md` | its row in `docs/adr/STATUS.md`, and the ADR's `## Status in omp` | CI: fails without the row |
+| code that builds, finishes or abandons a slice of an ADR | that ADR's `## Status in omp`, its `STATUS.md` row and its `TASKS.md` line | review |
+| a number a file already tracks (a lintx baseline, a `STATUS.md` total) | nothing: cite the file and the date and commit it was read at, never copy the count into prose | review |
+| a crate's structure or public contract | that crate's `README.md` (what it is, its structural philosophy) | review |
+| `justfile`, `ci.yml` or a command listed here | the others, and the crate READMEs that name it | review |
+A typo-level ADR edit opts out with a line `ADR-status: unchanged <reason>` in a
+commit message or the pull request body; the reason is required. The check only
+refuses a stale ledger; whether a row is *right* is judged by reading the code
+(`omp-adr`), never by the check.
+
 ### Code Navigation
 Pick the cheapest evidence before reading source.
 - Text (exact strings, literals, config keys, errors, comments, regex, or a

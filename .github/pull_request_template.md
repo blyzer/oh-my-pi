@@ -16,6 +16,8 @@ Paste the commands you ran and their pass or fail results. "Tests pass" is not a
 
 A change is complete when it compiles, is wired and is exercised. A compile alone is not completion. If a proof only runs on macOS, say which CI job ran it and that it ran, not skipped.
 
+## Docs ledgers
+For each ADR this touches: the `docs/adr/STATUS.md` row and `## Status in omp` updated, or a line `ADR-status: unchanged <reason>`. The `TASKS.md` line moved, or "none". See AGENTS.md "Docs Ledgers".
 ## Remaining blockers
 
 The exact missing prerequisite for each, or "none".

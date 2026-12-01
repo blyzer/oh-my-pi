@@ -242,9 +242,14 @@ lint-editing-discipline:
 check-e2e-wiring:
     python3 scripts/check-e2e-wiring.py
 
+# Fail when a changed ADR does not carry its docs/adr/STATUS.md row (AGENTS.md "Docs Ledgers"). Opt out
+# with an `ADR-status: unchanged <reason>` line in a commit message. Committed state only. CI: the `Rust format` job.
+[group('format & lint')]
+check-adr-bookkeeping:
+    python3 scripts/check-adr-bookkeeping.py --base origin/omp2 --merge-base
 # Run every formatter-check and linter this repo defines.
 [group('format & lint')]
-lint: fmt-check clippy proto-lint lint-locked-maps lintx-ratchet lint-editing-discipline check-e2e-wiring
+lint: fmt-check clippy proto-lint lint-locked-maps lintx-ratchet lint-editing-discipline check-e2e-wiring check-adr-bookkeeping
 
 # ---------------------------------------------------------------------------
 # Build & check
