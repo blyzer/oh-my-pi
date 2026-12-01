@@ -7,10 +7,11 @@ This file is the active work queue for ADR follow-ups. It is distinct from
 
 Use these sources in order:
 
-1. Current code and tests.
-2. Merged PR state on `omp2`.
-3. The affected ADR's `Status in omp` and implementation gate.
-4. This ledger for sequencing and owner decisions.
+1. The ADR's `STATUS.md` row, when it ends in a `Verified:` seal (defined in the `STATUS.md` preamble). To know whether something is built, read the row and run its re-check; do not open code.
+2. Current code and tests: when the row has no seal, when its re-check disagrees, or when the question is about behavior the row does not cover.
+3. Merged PR state on `omp2`.
+4. The affected ADR's `Status in omp` and implementation gate.
+5. This ledger for sequencing and owner decisions.
 
 A historical audit is evidence. It is not an active task state unless this
 ledger promotes the item after revalidation.
@@ -118,6 +119,12 @@ Work is ordered below. **PENDING** means work remains, including work in flight.
   macOS, Linux, acceptance proofs, and format checks. The PR merged at 2026-10-28T09:30:13Z.
 - The configured reviewer dispatch failed before producing a verdict. The session-model fallback
   reviewed the correction and returned READY after the scalar-compatibility issue was fixed.
+
+## ADR 0035 — error discipline (OPEN)
+- **OPEN** Migrate the remaining `error-str-payload` sites to typed `#[source]` errors, crate by crate, and lower `tools/lintx/baselines/error-formatting.toml` with `just lintx-ratchet-update` in the same pull request. Verified open on 2026-11-30 by CI run 46553084652 (`Error-formatting ratchet (lintx)`, `omp2` at `7667c71f95`); the count is in that log and in the baseline file, not copied here.
+- **OPEN** The `tools` sites that `envd` constructs or matches (`WebError`, `EditRepairError::Completion`, `write::backends::Fault`) change together with `envd` in one pull request.
+- **DONE** `error-format`: no section in the baseline, so a ceiling of zero, and the job passes. The `FOLLOW-0035 … 1042 → 639` line under "Deferred PR audit" is superseded by this entry.
+- Not audited: Strum-derived enum/string tables and allocation replacements (named in the ADR's `Status in omp`).
 
 ## ADR 0045 — envd responsibility boundaries
 
@@ -287,8 +294,8 @@ Deltas verified 2026-10-25 against `omp2` after PR #419:
   asserts the `account-pin` notice frame.
 - **RESOLVED** ADR 0038 open decisions (FOLLOW-0038, FOLLOW-0038B): PR #413.
 - **RESOLVED** ADR 0045 W8 evidence (0045-CONTAIN test deliverable): PR #419.
-- **Progressed** FOLLOW-0035 error-format migration: ratchet 1042 → 639
-  formatted sites after PRs #414–#417.
+- **HISTORICAL** FOLLOW-0035 error-format migration: ratchet 1042 → 639
+  formatted sites after PRs #414–#417. Superseded by the ADR 0035 section above.
 - **BUILT, UNACCEPTED** `reattach_execution` backend call
   (formerly a TODO at `crates/agent/src/jobs.rs:1246-1257`, no longer present). The pieces it waited on exist: the
   versioned `ReattachHandle` (`crates/exec/src/handle.rs`, `01f8151003`) and the
