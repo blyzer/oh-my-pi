@@ -629,7 +629,7 @@ are checked in review and by `omp-pre-pr`.
 |---|---|---|
 | a `docs/adr/NNNN-*.md` | its row in `docs/adr/STATUS.md`, and the ADR's `## Status in omp` | CI: fails without the row |
 | code that builds, finishes or abandons a slice of an ADR | that ADR's `## Status in omp`, its `STATUS.md` row and its `TASKS.md` line | review |
-| a `STATUS.md` row you have just verified | a `Verified:` seal at the end of that row: the check that was run, its verdict, the commit, the date, the `paths:` the verdict depends on (or `ci:<job>`) and the re-check commands | CI: fails on a malformed seal; review for whether it is true |
+| a `STATUS.md` row you have just verified | a `Verified:` seal at the end of that row: the check that was run, its verdict, the commit, the date, the `paths:` the verdict depends on (or `ci:<job>`), the tests that prove it as `tests: <path>::<function>` when the row claims behavior, and the re-check commands | CI: fails on a malformed seal or a named test that is missing or not a test; review for whether it is true |
 | a number a file already tracks (a lintx baseline, a `STATUS.md` total) | nothing: cite the file and the date and commit it was read at, never copy the count into prose | review |
 | a crate's structure or public contract | that crate's `README.md` (what it is, its structural philosophy) | review |
 | `justfile`, `ci.yml` or a command listed here | the others, and the crate READMEs that name it | review |

@@ -47,7 +47,7 @@ just test-pkg <touched-crates…>
 just lintx-ratchet          # must not raise error-formatting baselines
 just lint-editing-discipline
 just check-adr-bookkeeping   # an ADR change carries its STATUS.md row
-just adr-seals              # STATUS.md seals: CURRENT / STALE / LIVE; fails only on a malformed one
+just adr-seals              # STATUS.md seals: CURRENT / STALE / LIVE; fails only on a malformed seal or a missing named test
 # when the slice touches workspace-wide surfaces:
 just lint                   # fmt-check clippy proto-lint locked-maps lintx-ratchet editing-discipline e2e-wiring adr-bookkeeping adr-seals
 just check-minimal-caps     # if cap-* / omp-app features changed
