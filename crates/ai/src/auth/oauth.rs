@@ -2603,3 +2603,46 @@ mod tests {
 		));
 	}
 }
+
+#[cfg(test)]
+mod account_binding_tests {
+    use omp_core::ExposeSecret as _;
+
+    use super::*;
+
+    fn push_field(output: &mut Vec<u8>, value: &[u8]) {
+        output.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        output.extend_from_slice(value);
+    }
+
+    #[test]
+    fn bundle_written_before_account_binding_decodes_unbound_and_reencodes_byte_for_byte() {
+        // An ORCB1 bundle as every provider wrote it before S5. Non-Snowflake bundles keep this format.
+        let mut bytes = b"ORCB1".to_vec();
+        push_field(&mut bytes, b"access-1");
+        push_field(&mut bytes, b"refresh-1");
+        push_field(&mut bytes, b"Bearer");
+        bytes.extend_from_slice(&3600u64.to_be_bytes());
+        let stored = SecretBox::new(Box::new(bytes.clone()));
+        let bundle = StoredOAuthBundle::decode(&stored).expect("ORCB1 decodes");
+        assert_eq!(bundle.account_binding(), &AccountBinding::Unbound);
+        let reencoded = bundle.encode().expect("encodes");
+        assert_eq!(reencoded.expose_secret(), &bytes);
+    }
+
+    #[test]
+    fn account_bound_bundle_round_trips_its_origin_as_orcb2() {
+        let origin = sf!("https://myorg-myaccount.snowflakecomputing.com");
+        let bundle = StoredOAuthBundle {
+            access_token:    SecretString::from("access-2".to_owned()),
+            refresh_token:   Some(SecretString::from("refresh-2".to_owned())),
+            token_type:      sf!("Bearer"),
+            expires_in:      None,
+            account_binding: AccountBinding::Origin(origin.clone()),
+        };
+        let encoded = bundle.encode().expect("encodes");
+        assert!(encoded.expose_secret().starts_with(b"ORCB2"));
+        let decoded = StoredOAuthBundle::decode(&encoded).expect("decodes");
+        assert_eq!(decoded.account_binding(), &AccountBinding::Origin(origin));
+    }
+}

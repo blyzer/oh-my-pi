@@ -144,4 +144,34 @@ mod tests {
 			assert_eq!(SnowflakeAccountConfig::new(bad), Err(expected), "{bad:?}");
 		}
 	}
+
+	#[test]
+	fn account_refuses_userinfo_foreign_ports_trailing_dots_smuggling_and_snowsight() {
+		for bad in [
+			"https://a@myorg-myaccount.snowflakecomputing.com",
+			"https://myorg-myaccount@evil.example",
+			"https://myorg-myaccount.snowflakecomputing.com:8443",
+			"https://myorg-myaccount.snowflakecomputing.com.evil.example",
+			"myorg-myaccount.",
+			"https://evil.example#.snowflakecomputing.com",
+			"https://evil.example?.snowflakecomputing.com",
+			"https://app.snowflake.com",
+		] {
+			assert_eq!(SnowflakeAccountConfig::new(bad), Err(SnowflakeAccountError::Invalid), "{bad:?}");
+		}
+	}
+
+	#[test]
+	fn the_environment_value_is_read_in_one_place_and_its_error_names_the_variable() {
+		assert_eq!(ACCOUNT_ENV, "OMP_SNOWFLAKE_ACCOUNT");
+		assert!(SnowflakeAccountConfig::from_env_value(None).expect("unset is dormant").is_none());
+		let configured = SnowflakeAccountConfig::from_env_value(Some("myorg-myaccount"))
+			.expect("valid")
+			.expect("configured");
+		assert_eq!(configured.account_url(), "https://myorg-myaccount.snowflakecomputing.com");
+		let error = SnowflakeAccountConfig::from_env_value(Some("https://evil.example")).expect_err("refused");
+		let message = error.to_string();
+		assert!(message.contains("OMP_SNOWFLAKE_ACCOUNT"), "{message}");
+		assert!(!message.contains("evil.example"), "the message must not echo the value: {message}");
+	}
 }

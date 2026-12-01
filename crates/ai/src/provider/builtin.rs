@@ -3152,6 +3152,112 @@ mod tests {
 			SecretString::from(secret.to_owned()),
 		)
 	}
+	fn snowflake_bound_target(route: &RouteDef) -> WireTarget {
+		WireTarget {
+			route:      route.id.clone(),
+			codec:      route.codec.clone(),
+			endpoint:   route.endpoint.clone(),
+			wire_model: sf!("claude-opus-5-5").into(),
+		}
+	}
+
+	#[test]
+	fn snowflake_route_is_bound_to_the_account_its_credential_was_issued_for() {
+		let catalog = Catalog::embedded();
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		let account = SnowflakeAccountConfig::new("myorg-myaccount").expect("valid account");
+		let other = SnowflakeAccountConfig::new("otherorg-otheraccount").expect("valid account");
+		let bound = crate::auth::AccountBinding::Origin(sf!("https://myorg-myaccount.snowflakecomputing.com"));
+		let mut checked = 0;
+		for route in catalog.routes().iter().filter(|route| route.provider.as_str() == SNOWFLAKE_PROVIDER) {
+			checked += 1;
+			assert!(route.endpoint.base_url.as_str().starts_with(SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER));
+			let target = snowflake_bound_target(route);
+			let (effective, effective_target) =
+				snowflake_effective_route(route, Some(&target), Some(&account), Some(&bound), &context)
+					.expect("bound route resolves")
+					.expect("Snowflake route");
+			let path = &route.endpoint.base_url.as_str()[SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER.len()..];
+			assert_eq!(effective.endpoint.base_url.as_str(), format!("{}{path}", account.account_url()));
+			assert_eq!(effective.trust_domain.origin.as_str(), "https://myorg-myaccount.snowflakecomputing.com");
+			assert_eq!(effective_target.expect("target").endpoint, effective.endpoint);
+			let refused = snowflake_effective_route(route, Some(&target), Some(&other), Some(&bound), &context)
+				.expect_err("another account refuses");
+			assert_eq!(refused.kind, ErrorKind::InvalidRequest);
+			let unbound = snowflake_effective_route(
+				route,
+				Some(&target),
+				Some(&account),
+				Some(&crate::auth::AccountBinding::Unbound),
+				&context,
+			)
+			.expect_err("an unbound credential refuses");
+			assert_eq!(unbound.kind, ErrorKind::InvalidRequest);
+			// An API key carries no account binding, so only the configured account applies.
+			let key = snowflake_effective_route(route, Some(&target), Some(&account), None, &context)
+				.expect("API key resolves")
+				.expect("Snowflake route");
+			assert_eq!(key.0.endpoint.base_url.as_str(), effective.endpoint.base_url.as_str());
+		}
+		assert!(checked > 0, "no Snowflake route in the catalog");
+	}
+
+	#[test]
+	fn snowflake_route_refuses_a_remainder_that_could_change_the_host() {
+		let catalog = Catalog::embedded();
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		let account = SnowflakeAccountConfig::new("myorg-myaccount").expect("valid account");
+		let bound = crate::auth::AccountBinding::Origin(sf!("https://myorg-myaccount.snowflakecomputing.com"));
+		let base = catalog
+			.routes()
+			.iter()
+			.find(|route| route.provider.as_str() == SNOWFLAKE_PROVIDER)
+			.expect("Snowflake route")
+			.clone();
+		for remainder in [
+			"@evil.example/api/v2/cortex",
+			".evil.example/api/v2/cortex",
+			"evil.example/api",
+			"#fragment",
+			"?query=1",
+			String::from(r"\\evil.example/api"),
+		] {
+			let mut hostile = base.clone();
+			hostile.endpoint.base_url = Str::new(format!("{SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER}{remainder}"));
+			let target = snowflake_bound_target(&hostile);
+			let refused = snowflake_effective_route(&hostile, Some(&target), Some(&account), Some(&bound), &context)
+				.expect_err(&remainder);
+			assert_eq!(refused.kind, ErrorKind::InvalidRequest, "{remainder}");
+		}
+		for remainder in ["", "/api/v2/cortex"] {
+			let mut accepted = base.clone();
+			accepted.endpoint.base_url = Str::new(format!("{SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER}{remainder}"));
+			let target = snowflake_bound_target(&accepted);
+			let (effective, _) =
+				snowflake_effective_route(&accepted, Some(&target), Some(&account), Some(&bound), &context)
+					.expect("resolves")
+					.expect("Snowflake route");
+			assert_eq!(effective.trust_domain.origin.as_str(), "https://myorg-myaccount.snowflakecomputing.com");
+		}
+	}
+
+	#[test]
+	fn other_providers_are_untouched_by_the_snowflake_resolver() {
+		let catalog = Catalog::embedded();
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		let account = SnowflakeAccountConfig::new("myorg-myaccount").expect("valid account");
+		let unbound = crate::auth::AccountBinding::Unbound;
+		for route in catalog.routes().iter().filter(|route| route.provider.as_str() != SNOWFLAKE_PROVIDER) {
+			assert!(
+				snowflake_effective_route(route, None, Some(&account), Some(&unbound), &context)
+					.expect("never errors for other providers")
+					.is_none(),
+				"{}",
+				route.id
+			);
+		}
+	}
+
 	#[test]
 	fn cloudflare_gateway_route_fills_account_and_gateway_from_validated_config() {
 		let catalog = Catalog::embedded();
