@@ -1715,6 +1715,29 @@ fn dd_skip_and_count_select_blocks_of_the_input() {
 	assert_eq!((code, capture.stdout()), (0, b"abcdefghijklmnopqrst".to_vec()));
 }
 
+/// Reblocking a large input block into small output blocks must stay linear:
+/// each output block is cut from the gathered bytes once, not by copying the
+/// whole remainder per block (PR #798 review).
+#[test]
+fn dd_reblocks_a_large_input_block_in_linear_time() {
+	const INPUT: usize = 16 * 1024 * 1024;
+	let tree = Tree::new();
+	let data: Vec<u8> = (0..INPUT).map(|index| (index % 251) as u8).collect();
+	fs::write(tree.root.join("f"), &data).expect("f");
+	let started = std::time::Instant::now();
+	let (code, capture) = run_util::<Dd>(
+		&["if=f", "of=out", "ibs=16777216", "obs=512", "status=none"],
+		"",
+		tree.root.clone(),
+	);
+	let elapsed = started.elapsed();
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert!(fs::read(tree.root.join("out")).expect("out") == data, "output differs");
+	assert!(
+		elapsed < std::time::Duration::from_secs(5),
+		"reblocking 16 MiB into 512-byte blocks took {elapsed:?}"
+	);
+}
 #[test]
 fn dd_notrunc_keeps_the_tail_of_an_existing_output() {
 	let tree = Tree::new();
