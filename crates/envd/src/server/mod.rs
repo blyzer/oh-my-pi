@@ -391,6 +391,7 @@ impl InvocationExecutionPolicy {
 				})
 				.map(Arc::new),
 			core_admission,
+			caller: crate::CallerDepth::Unannounced,
 		}
 	}
 
