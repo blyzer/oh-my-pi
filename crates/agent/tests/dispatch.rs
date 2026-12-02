@@ -1009,7 +1009,7 @@ async fn done_projected_rejects_a_verdict_incompatible_with_its_authority() {
 	.await;
 	assert!(matches!(
 		result,
-		Err(omp_agent::DispatchError::Registry(omp_tool::RegistryError::VerdictShape(_)))
+		Err(omp_agent::DispatchError::Registry(omp_tool::RegistryError::VerdictShape { .. }))
 	));
 	assert!(receipts.is_empty());
 }

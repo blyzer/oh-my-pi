@@ -1,7 +1,7 @@
 //! Worker-device and prelude bridges into the extension host.
 
 use super::{
-	PRELUDE_CALL_DEADLINE,
+	ExtHostError, PRELUDE_CALL_DEADLINE,
 	forward::{materialize_worker_completion, materialize_worker_details},
 	prelude::*,
 };
@@ -39,7 +39,10 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 			let deadline = match request.deadline.to_std() {
 				Ok(deadline) => deadline,
 				Err(error) => {
-					yield Err(RegistryError::VerdictShape(Str::from(error.to_string())));
+					yield Err(RegistryError::VerdictShape {
+						name:   request.name.clone(),
+						source: Box::new(error),
+					});
 					return;
 				},
 			};
@@ -54,7 +57,10 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 			}) {
 				Ok(invocation) => invocation,
 				Err(error) => {
-					yield Err(RegistryError::VerdictShape(Str::from(error.to_string())));
+					yield Err(RegistryError::VerdictShape {
+						name:   request.name.clone(),
+						source: Box::new(error),
+					});
 					return;
 				},
 			};
@@ -68,7 +74,10 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 				..omp_proto::env::v1::ArgsCommitted::default()
 			};
 			if let Err(error) = invocation.args_committed(committed) {
-				yield Err(RegistryError::VerdictShape(Str::from(error.to_string())));
+				yield Err(RegistryError::VerdictShape {
+					name:   request.name.clone(),
+					source: Box::new(error),
+				});
 				return;
 			}
 			while let Ok(event) = invocation.next().await {
@@ -83,18 +92,27 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 							return;
 						},
 						Err(error) => {
-							yield Err(RegistryError::VerdictShape(error));
+							yield Err(RegistryError::VerdictShape {
+								name:   request.name.clone(),
+								source: Box::new(ExtHostError::Protocol(error)),
+							});
 							return;
 						},
 					},
 					ExtHostEvent::Aborted(abort) => {
-						yield Err(RegistryError::VerdictShape(abort.reason));
+						yield Err(RegistryError::VerdictShape {
+							name:   request.name.clone(),
+							source: Box::new(ExtHostError::Protocol(abort.reason)),
+						});
 						return;
 					},
 					ExtHostEvent::ProtocolError(_) => {
-						yield Err(RegistryError::VerdictShape(sf!(
-							"extension-host device protocol rejected final invocation"
-						)));
+						yield Err(RegistryError::VerdictShape {
+							name:   request.name.clone(),
+							source: Box::new(ExtHostError::Protocol(sf!(
+								"extension-host device protocol rejected final invocation"
+							))),
+						});
 						return;
 					},
 				}
