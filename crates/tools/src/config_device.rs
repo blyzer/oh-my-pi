@@ -1,19 +1,20 @@
 //! Read-only `config` device over the settings registry (ADR 0058 C1).
 //!
-//! `get` with no argument lists the namespaces. Settings are grouped by the
-//! name prefix before the first underscore (`sv_`, `cl_`, `ai_`, ...); a
-//! namespace name lists its settings; a setting name returns its value, type,
-//! default, source and description. A name containing `credential`,
-//! `secret`, `token`, `key`, `password` or `header` reads as `<redacted>`,
-//! and every other rendered text also passes the caller's redactor. Any name
-//! that is neither a setting nor a namespace fails with [`Fault::Unknown`].
-//! The device writes nothing.
+//! Reads go through a default-deny allowlist, [`ALLOWED`], kept in this file.
+//! `get` with no argument lists the namespaces of allowlisted settings; a
+//! namespace lists its allowlisted settings; an allowlisted setting name
+//! returns its value, type, default, source and description. A name that is
+//! not on the allowlist fails with [`Fault::Unknown`], the same fault a name
+//! that is not a setting gets, so a reply never shows whether a name exists.
+//! Names containing `credential`, `secret`, `token`, `key`, `password` or
+//! `header` still read as `<redacted>`, and every rendered text passes the
+//! caller's redactor. The device writes nothing.
 
 use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use async_stream::stream;
 use futures::Stream;
-use omp_con::{Ctx, Origin, Value, VarView};
+use omp_con::{Ctx, Origin, Value, ValueKind, VarView};
 use omp_core::{Str, sf};
 use omp_tool::{
 	Abort, ArgIssue, ArgIssueKind, CommitError, Constraint, Effects, Ev, IncomingParams, ParamError,
@@ -21,6 +22,18 @@ use omp_tool::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// The default-deny allowlist of settings the device reads. Growth is by
+/// reviewed PR, one name at a time; each member is justified in ADR 0058 D2.
+/// Every member is a plain enum, bool or short preset string, and none names
+/// an endpoint, URL, environment entry, header, credential, command prefix or
+/// extension-declared variable.
+pub const ALLOWED: &[&str] = &[
+	"ai_default_thinking",
+	"cl_display_show_token_usage",
+	"cl_display_show_turn_time",
+	"cl_status_line_preset",
+];
 
 /// Arguments accepted by `config@1`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -45,10 +58,18 @@ pub enum Update {}
 /// A typed read failure.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 pub enum Fault {
-	/// The name is neither a setting nor a namespace.
+	/// The name is not an allowlisted setting or namespace. Also returned for a
+	/// setting that exists but is not allowlisted, so the reply does not reveal
+	/// whether the name exists.
 	#[error("unknown console name `{name}`")]
 	Unknown {
 		/// The name as written.
+		name: Str,
+	},
+	/// An allowlisted setting whose value or origin could not be read.
+	#[error("setting `{name}` could not be read")]
+	Unreadable {
+		/// The setting name.
 		name: Str,
 	},
 }
@@ -69,7 +90,7 @@ pub fn tool(ctx: Arc<Ctx>, redact: fn(&str) -> String) -> ConfigDevice {
 			description:     sf!(
 				"Read-only view of the settings. Lists namespaces (name prefix before the first \
 				 underscore), a namespace's settings, or one setting's value, type, default, source \
-				 and description. Credential-like values are redacted; unknown names fail."
+				 and description. Only allowlisted settings read; any other name fails as unknown."
 			),
 			schema:          omp_tool::schema::<Params>(),
 			constraint:      Constraint::Schema {
@@ -126,13 +147,25 @@ impl Tool for ConfigDevice {
 	}
 }
 
-/// Renders the listing for `name`, or the namespaces when it is `None`.
-pub(crate) fn render(
+/// Renders the listing for `name`, or the namespaces when it is `None`, over
+/// the [`ALLOWED`] allowlist.
+pub fn render(ctx: &Ctx, name: Option<&str>, redact: fn(&str) -> String) -> Result<String, Fault> {
+	render_with(ctx, ALLOWED, name, redact)
+}
+
+/// [`render`] over an explicit allowlist. Production reads use [`render`]; the
+/// allowlist argument lets a test put a seeded value behind a name the
+/// production allowlist does not contain.
+pub fn render_with(
 	ctx: &Ctx,
+	allowed: &[&str],
 	name: Option<&str>,
 	redact: fn(&str) -> String,
 ) -> Result<String, Fault> {
-	let vars: Vec<VarView<'_>> = ctx.vars().collect();
+	let vars: Vec<VarView<'_>> = ctx
+		.vars()
+		.filter(|var| allowed.contains(&var.name))
+		.collect();
 	let Some(name) = name else {
 		let mut namespaces: BTreeMap<&str, usize> = BTreeMap::new();
 		for var in &vars {
@@ -145,7 +178,7 @@ pub(crate) fn render(
 		return Ok(out);
 	};
 	if let Some(var) = vars.iter().find(|var| var.name == name) {
-		return Ok(setting_report(ctx, var, redact));
+		return setting_report(ctx, var, redact);
 	}
 	let members: Vec<&VarView<'_>> = vars
 		.iter()
@@ -161,22 +194,29 @@ pub(crate) fn render(
 	Ok(out)
 }
 
-fn setting_report(ctx: &Ctx, var: &VarView<'_>, redact: fn(&str) -> String) -> String {
-	let value = ctx
-		.value(var.name)
-		.map_or_else(|_| "unavailable".to_owned(), |value| shown(var.name, &value, redact));
-	let default = shown(var.name, &var.default(), redact);
-	let source = ctx.value_origin(var.name).map_or("unknown", origin_label);
-	let description = redact(var.desc);
-	format!(
+fn setting_report(
+	ctx: &Ctx,
+	var: &VarView<'_>,
+	redact: fn(&str) -> String,
+) -> Result<String, Fault> {
+	let unreadable = || Fault::Unreadable { name: Str::new(var.name) };
+	let value = ctx.value(var.name).map_err(|_| unreadable())?;
+	let origin = ctx.value_origin(var.name).map_err(|_| unreadable())?;
+	let kind: &'static str = var.ty.kind.into();
+	let description = if is_sensitive(var.name) {
+		REDACTED.to_owned()
+	} else {
+		redact(var.desc)
+	};
+	Ok(format!(
 		"name: {}\ntype: {}\nvalue: {}\ndefault: {}\nsource: {}\ndescription: {}\n",
 		var.name,
-		format!("{:?}", var.ty.kind).to_lowercase(),
-		value,
-		default,
-		source,
+		kind,
+		shown(var.name, &value, redact),
+		shown(var.name, &var.default(), redact),
+		origin_label(origin),
 		description,
-	)
+	))
 }
 
 /// The namespace of a setting: the name prefix before the first underscore.
@@ -184,16 +224,44 @@ fn namespace(name: &str) -> &str {
 	name.split_once('_').map_or(name, |(prefix, _)| prefix)
 }
 
-/// Credential-like names; their values never leave the device.
+/// The text a value is replaced with when it may not leave the device.
+const REDACTED: &str = "<redacted>";
+
+/// Credential-like names; their values and descriptions never leave the device.
+/// This is the second barrier behind the allowlist: an allowlisted name still
+/// reads redacted when it carries one of these words.
 fn is_sensitive(name: &str) -> bool {
 	const MARKERS: [&str; 6] = ["credential", "secret", "token", "key", "password", "header"];
-	let lower = name.to_ascii_lowercase();
-	MARKERS.iter().any(|marker| lower.contains(marker))
+	MARKERS
+		.iter()
+		.any(|marker| contains_ignore_ascii_case(name, marker))
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+	haystack
+		.as_bytes()
+		.windows(needle.len())
+		.any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Whether a value of this kind may be shown at all. Exhaustive on purpose: a
+/// new kind does not compile until it is classified, so it cannot reach a
+/// reply unreviewed.
+const fn kind_shown(kind: ValueKind) -> bool {
+	match kind {
+		ValueKind::Bool
+		| ValueKind::Int
+		| ValueKind::Float
+		| ValueKind::Str
+		| ValueKind::Duration
+		| ValueKind::Enum => true,
+		ValueKind::List | ValueKind::Kv => false,
+	}
 }
 
 fn shown(name: &str, value: &Value, redact: fn(&str) -> String) -> String {
-	if is_sensitive(name) {
-		return "<redacted>".to_owned();
+	if is_sensitive(name) || !kind_shown(value.kind()) {
+		return REDACTED.to_owned();
 	}
 	redact(&value.to_string())
 }
@@ -246,85 +314,163 @@ fn protocol_issue(message: Str) -> ArgIssue {
 mod tests {
 	use std::sync::Arc;
 
-	use omp_con::{Ctx, DynamicVarSpec, Value, VarFlags};
+	use omp_con::{Ctx, DynamicVarSpec, Kv, Value, VarFlags};
 	use omp_core::{Str, sf};
 
-	use super::{Fault, render};
+	use super::{Fault, render, render_with};
 
 	const SECRET: &str = "hunter2-do-not-print";
+	/// Token-shaped: a GitHub personal access token prefix and 36 characters.
+	const TOKEN: &str = concat!("gh", "p_", "abcdefghijklmnopqrstuvwxyz", "0123456789");
 
 	fn no_redact(text: &str) -> String {
 		text.to_owned()
 	}
 
-	fn ctx_with_credentials() -> Arc<Ctx> {
-		let ctx = Arc::new(Ctx::new());
-		for name in
-			["sv_exec_remote_credential", "sv_exec_remote_credential_header", "sv_test_api_token"]
-		{
-			ctx.register_dynamic_var(DynamicVarSpec {
-				name:    Str::new(name),
-				desc:    sf!("test credential"),
-				ty:      <Str as omp_con::ConType>::SPEC,
-				flags:   VarFlags::NONE,
-				default: Value::Str(Str::new(SECRET)),
-				meta:    Arc::from([]),
-			})
-			.expect("register credential test variable");
-		}
-		ctx
+	/// Stands in for the production redactor: masks the seeded token only.
+	fn mask(text: &str) -> String {
+		text.replace(TOKEN, "<masked>")
+	}
+
+	fn str_var(ctx: &Ctx, name: &str, default: &str) {
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new(name),
+			desc:    sf!("test variable"),
+			ty:      <Str as omp_con::ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::Str(Str::new(default)),
+			meta:    Arc::from([]),
+		})
+		.expect("register string test variable");
 	}
 
 	#[test]
-	fn lists_namespaces_and_a_namespaces_settings() {
+	fn unlisted_names_are_refused_like_missing_ones() {
+		let ctx = Ctx::new();
+		for name in ["sv_exec_remote_endpoint", "sv_config_device_enabled", "no_such_setting"] {
+			assert_eq!(
+				render(&ctx, Some(name), no_redact),
+				Err(Fault::Unknown { name: Str::new(name) }),
+				"{name}"
+			);
+		}
+	}
+
+	#[test]
+	fn namespaces_list_only_allowlisted_settings() {
 		let ctx = Ctx::new();
 		let namespaces = render(&ctx, None, no_redact).expect("list namespaces");
-		assert!(namespaces.contains("  sv ("), "namespaces: {namespaces}");
-		let settings = render(&ctx, Some("sv"), no_redact).expect("list sv settings");
-		assert!(settings.contains("sv_config_device_enabled"), "settings: {settings}");
+		assert!(!namespaces.contains("  sv ("), "namespaces: {namespaces}");
+		assert_eq!(render(&ctx, Some("sv"), no_redact), Err(Fault::Unknown { name: Str::new("sv") }));
 	}
 
 	#[test]
-	fn reads_one_setting_with_its_default_source_and_description() {
+	fn an_allowlisted_setting_reads_type_default_source_and_description() {
 		let ctx = Ctx::new();
-		let report = render(&ctx, Some("sv_config_device_enabled"), no_redact).expect("read setting");
-		assert!(report.contains("value: false"), "report: {report}");
-		assert!(report.contains("default: false"), "report: {report}");
+		str_var(&ctx, "sv_test_preset", "default");
+		let report = render_with(&ctx, &["sv_test_preset"], Some("sv_test_preset"), no_redact)
+			.expect("read allowlisted setting");
+		assert!(report.contains("type: str"), "report: {report}");
 		assert!(report.contains("source: default"), "report: {report}");
+		assert!(report.contains("description: test variable"), "report: {report}");
 	}
 
 	#[test]
-	fn unknown_name_fails_with_the_typed_fault() {
+	fn a_name_outside_the_allowlist_is_refused_even_when_registered() {
 		let ctx = Ctx::new();
+		str_var(&ctx, "sv_test_preset", "default");
 		assert_eq!(
-			render(&ctx, Some("no_such_setting"), no_redact),
-			Err(Fault::Unknown { name: Str::new("no_such_setting") })
+			render_with(&ctx, &["sv_other"], Some("sv_test_preset"), no_redact),
+			Err(Fault::Unknown { name: Str::new("sv_test_preset") })
 		);
 	}
 
 	#[test]
-	fn seeded_credential_never_appears_in_any_read() {
-		let ctx = ctx_with_credentials();
-		let listing = render(&ctx, None, no_redact).expect("list namespaces");
-		assert!(!listing.contains(SECRET));
-		for name in
-			["sv_exec_remote_credential", "sv_exec_remote_credential_header", "sv_test_api_token"]
-		{
-			let report = render(&ctx, Some(name), no_redact).expect("read credential");
-			assert!(!report.contains(SECRET), "leaked through {name}: {report}");
-			assert!(report.contains("<redacted>"), "not redacted: {report}");
-		}
-		let sv = render(&ctx, Some("sv"), no_redact).expect("list sv");
-		assert!(!sv.contains(SECRET));
+	fn name_match_is_exact_and_case_sensitive() {
+		let ctx = Ctx::new();
+		str_var(&ctx, "sv_test_preset", "default");
+		assert_eq!(
+			render_with(&ctx, &["sv_test_preset"], Some("SV_TEST_PRESET"), no_redact),
+			Err(Fault::Unknown { name: Str::new("SV_TEST_PRESET") })
+		);
 	}
 
 	#[test]
-	fn remote_credential_and_header_read_as_redacted() {
-		let ctx = ctx_with_credentials();
-		for name in ["sv_exec_remote_credential", "sv_exec_remote_credential_header"] {
-			let report = render(&ctx, Some(name), no_redact).expect("read");
+	fn every_sensitive_marker_reads_redacted_even_when_allowlisted() {
+		let names = [
+			"sv_api_credential",
+			"sv_api_secret",
+			"sv_api_token",
+			"sv_api_key",
+			"sv_api_password",
+			"sv_api_header",
+			"sv_Mixed_TOKEN",
+		];
+		let ctx = Ctx::new();
+		for name in names {
+			str_var(&ctx, name, SECRET);
+		}
+		for name in names {
+			let report = render_with(&ctx, &names, Some(name), mask).expect("read");
+			assert!(!report.contains(SECRET), "leaked through {name}: {report}");
 			assert!(report.contains("value: <redacted>"), "{name}: {report}");
 			assert!(report.contains("default: <redacted>"), "{name}: {report}");
 		}
+	}
+
+	#[test]
+	fn list_and_kv_values_read_redacted() {
+		let ctx = Ctx::new();
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new("sv_test_list"),
+			desc:    sf!("test list"),
+			ty:      <Vec<Str> as omp_con::ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::List(vec![Value::Str(Str::new(SECRET))]),
+			meta:    Arc::from([]),
+		})
+		.expect("register list test variable");
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new("sv_test_kv"),
+			desc:    sf!("test kv"),
+			ty:      <Kv as omp_con::ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::Kv(Kv(vec![(Str::new("k"), Value::Str(Str::new(SECRET)))])),
+			meta:    Arc::from([]),
+		})
+		.expect("register kv test variable");
+		let allowed = ["sv_test_list", "sv_test_kv"];
+		for name in allowed {
+			let report = render_with(&ctx, &allowed, Some(name), no_redact).expect("read");
+			assert!(!report.contains(SECRET), "leaked through {name}: {report}");
+			assert!(report.contains("value: <redacted>"), "{name}: {report}");
+		}
+	}
+
+	#[test]
+	fn the_redactor_is_applied_to_an_allowlisted_value() {
+		let ctx = Ctx::new();
+		str_var(&ctx, "sv_test_preset", TOKEN);
+		let report =
+			render_with(&ctx, &["sv_test_preset"], Some("sv_test_preset"), mask).expect("read");
+		assert!(!report.contains(TOKEN), "report: {report}");
+		assert!(report.contains("<masked>"), "report: {report}");
+	}
+
+	#[test]
+	fn a_sensitive_name_does_not_leak_through_its_description() {
+		let ctx = Ctx::new();
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new("sv_test_token"),
+			desc:    Str::new(SECRET),
+			ty:      <Str as omp_con::ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::Str(Str::new(SECRET)),
+			meta:    Arc::from([]),
+		})
+		.expect("register token test variable");
+		let report =
+			render_with(&ctx, &["sv_test_token"], Some("sv_test_token"), no_redact).expect("read");
+		assert!(!report.contains(SECRET), "report: {report}");
 	}
 }

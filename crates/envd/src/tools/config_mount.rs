@@ -114,4 +114,72 @@ mod tests {
 		mount_config_device(&mut registry, None, true, &ctx).expect("mount");
 		assert!(!mounted(&registry));
 	}
+
+	#[test]
+	fn an_unreadable_depth_mounts_nothing() {
+		let ctx = Arc::new(Ctx::new());
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new("sv_task_recursion_depth"),
+			desc:    sf!("test depth"),
+			ty:      <Str as ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::Str(Str::new("0")),
+			meta:    Arc::from([]),
+		})
+		.expect("register depth test variable");
+		omp_tools::settings::SV_CONFIG_DEVICE_ENABLED
+			.set(&ctx, true)
+			.expect("set convar");
+		let mut registry = Registry::new();
+		let context = Arc::clone(&ctx);
+		mount_config_device(&mut registry, Some(&context), true, &ctx).expect("mount");
+		assert!(!mounted(&registry));
+	}
+
+	#[test]
+	fn a_script_cannot_enable_the_convar() {
+		let ctx = context(false, 0);
+		let refused =
+			ctx.set_value("sv_config_device_enabled", Value::Bool(true), omp_con::SetSource::Script);
+		assert!(refused.is_err(), "a script write was accepted");
+		assert!(!omp_tools::settings::SV_CONFIG_DEVICE_ENABLED.get(&ctx));
+	}
+
+	#[test]
+	fn the_production_redactor_masks_a_token_behind_an_allowed_name() {
+		let token = concat!("gh", "p_", "abcdefghijklmnopqrstuvwxyz", "0123456789");
+		let ctx = context(true, 0);
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new("sv_test_preset"),
+			desc:    sf!("test preset"),
+			ty:      <Str as ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::Str(Str::new(token)),
+			meta:    Arc::from([]),
+		})
+		.expect("register preset test variable");
+		let report = omp_tools::config_device::render_with(
+			&ctx,
+			&["sv_test_preset"],
+			Some("sv_test_preset"),
+			super::redact_for_device,
+		)
+		.expect("read allowed name");
+		assert!(!report.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "report: {report}");
+	}
+
+	#[test]
+	fn the_production_allowlist_refuses_a_real_setting() {
+		let ctx = context(true, 0);
+		assert_eq!(
+			omp_tools::config_device::render(
+				&ctx,
+				Some("sv_config_device_enabled"),
+				super::redact_for_device,
+			),
+			Err(omp_tools::config_device::Fault::Unknown {
+				name: Str::new("sv_config_device_enabled"),
+			})
+		);
+	}
 }

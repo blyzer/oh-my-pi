@@ -2,6 +2,7 @@
 //! `CPython` image once instead of once per test file.
 
 #[cfg(unix)]
+mod config_device_allowlist;
 mod envd_contract;
 #[cfg(unix)]
 mod envd_documents;

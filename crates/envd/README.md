@@ -307,7 +307,7 @@ its last client disconnects.
 The crate is deliberately below the headless driver and application layers.
 Capabilities that require Director/goal state, inference composition,
 application-authored content, host RPC resources, or telemetry delivery enter
-through `RegistryBridges`. `omp-driver` constructs those bridges and the
+through `RegistryBridges`. `omp-driver` and `omp-app` (the `omp envd` daemon) construct those bridges and the
 session composition; `omp-envd` does not import app presentation policy.
 
 ## Development
