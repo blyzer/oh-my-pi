@@ -137,7 +137,9 @@ License: MIT (`upstream:LICENSE`), "Copyright (c) 2025 Mario Zechner" and "Copyr
 
 ## Status in omp
 
-**Status: Not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist. None of S1 to S7 is implemented.
+**Status: S1 done; S2 to S7 not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist.
+
+S1 landed as tests only, in commit `10a2e9fdd0`: a `#[cfg(test)] mod tests` in `crates/tools/src/read/web/scrapers/catalog.rs` with 13 test functions that pin the 59 rows' matches, near misses, API URLs and declines as they behave today. No production code changed. The BuildBuddy run `just remote remote-plain-test omp-tools` (invocation `d83bef7a-0fce-4270-a6ea-1bcba991526e`, commit `10a2e9fdd0`) ends `Summary 832 tests run: 832 passed, 0 skipped`. `cargo clippy -p omp-tools --all-targets --locked`, run on the remote runner (invocation `0e233683-0ae2-4997-a621-330babd721dd`), exits 0 and reports no warning from `catalog.rs`; the crate still has warnings in other files that predate this slice. S2 to S7 are not started.
 
 ## References
 

@@ -442,7 +442,7 @@ Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). 
 
 ## ADR 0055 — web search backends and reader fidelity (accepted 2026-12-02)
 Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O4 (see `STATUS.md`). Slices are one PR each, in the ADR's order.
-- **OPEN** S1 characterisation tests for the 59 `catalog.rs` rows; S2 POST seam (`HttpMethod`, `HttpPostRequest`, single-shot POST, no cache); S3 extractors for CISA KEV, pub.dev, Firefox add-ons and JetBrains, behind `sv_read_site_extractors` (default off); S4 SEC EDGAR and Semantic Scholar extractors; S5 VS Code Marketplace reader on the POST path; S6 Hacker News search codec; S7 Keenable codec.
+- **DONE** S1 characterisation tests for the 59 `catalog.rs` rows (`crates/tools/src/read/web/scrapers/catalog.rs`, `mod tests`; commit `10a2e9fdd0`; BuildBuddy run `d83bef7a-0fce-4270-a6ea-1bcba991526e`, 832 tests run, 832 passed, 0 skipped). **OPEN** S2 POST seam (`HttpMethod`, `HttpPostRequest`, single-shot POST, no cache); S3 extractors for CISA KEV, pub.dev, Firefox add-ons and JetBrains, behind `sv_read_site_extractors` (default off); S4 SEC EDGAR and Semantic Scholar extractors; S5 VS Code Marketplace reader on the POST path; S6 Hacker News search codec; S7 Keenable codec.
 - **OPEN** (O1) turn `sv_read_site_extractors` on by default after S3 to S5 land and one release has shipped with it off.
 - **OPEN** (O2) a separate ADR to audit the other catalog rows for the same flattening defect, sampling five rows first.
 - **DECIDED** (O3, O4) leave the SEC `User-Agent` unchanged unless SEC refuses; keep the two new backends settings-only unless S6 finds that settings `order` rejects unlisted ids.
