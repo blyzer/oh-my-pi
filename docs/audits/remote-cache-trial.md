@@ -11,7 +11,7 @@ which measured a local sccache disk cache on the self-hosted macOS runner.
 | **Questions** | 1. Can BuildBuddy's cache serve Cargo? 2. What does Bazel with BuildBuddy's remote cache give? 3. What does BuildBuddy remote execution add? 4. What does the remote cache that `ci.yml` already configures (sccache on the GitHub Actions backend) give? |
 | **Tooling** | Bazel 9.2.0 (bazelisk 1.26.0), `rules_rust` with `crate_universe`, pinned nightly `2026-08-08`; sccache 0.20.1 through `mozilla-actions/sccache-action@fc920bf0`; Cargo as the repository builds today |
 | **Hosts** | BuildBuddy Linux x86_64 runners for Bazel and Cargo (the seeded snapshot); GitHub-hosted `ubuntu-24.04` (4 vCPU, 15 GB) for sccache |
-| **Experiment branches** | `exp/bazel-spike` @ `0f61c3f25d`, `exp/sccache-gha-trial` @ `0e149120de`. Neither is for merge. |
+| **Experiment commits** | `0f61c3f25d` (Bazel: remote cache and remote execution), `0e149120de` (sccache on GitHub Actions), `b2831bdf1b` (local-disk sccache trial). Their branches `exp/bazel-spike`, `exp/sccache-gha-trial` and `exp/cache-trial` were deleted after this measurement. |
 | **Repetitions** | One per stage. Differences of a few seconds are not conclusions. |
 
 ## Method
@@ -39,6 +39,17 @@ two one-line edits to `crates/shell/src/lib.rs`. `omp-envd` was attempted last.
   then `cargo clean` and sccache again on the same runner.
 - Phase two (run 46811946915): a fresh runner, then a one-line edit in `omp-shell`, then the same kind of
   edit without a wrapper.
+
+**What each arm used besides its remote cache.**
+- Bazel arms (1 and 2): BuildBuddy's remote cache (action cache and CAS over gRPC) and, in arm 2, its
+  workers. No sccache, no `--disk_cache`, no rustc incremental compilation. Bazel's own incrementality is
+  per action: an edit re-runs the changed crate and its dependents (one compile action for `omp-shell`,
+  three sandboxed actions for `omp-envd`).
+- Cargo, the comparison in arm 1: the repository's defaults, `profile.dev` `incremental = false`, no
+  sccache. The script did not set `CARGO_INCREMENTAL`; the runner's environment was not checked for it.
+  Cargo also rebuilds per crate, so both sides recompile a whole crate after an edit.
+- sccache arm (3): `CARGO_INCREMENTAL=0` set explicitly.
+- **Cargo with `CARGO_INCREMENTAL=1` was not measured in this document.**
 
 ## Results
 
@@ -101,9 +112,10 @@ only this one printed statistics.
 2. **With Bazel, a build is recovered from BuildBuddy's cache in 4 to 16 s** (`omp-shell` 4 s,
    `omp-envd` tests 16 s), after `bazel clean`. The cache was filled by the cold build just before
    (`omp-shell`) or by earlier runs of the same target (`omp-envd`).
-3. **The edit loop is no faster than Cargo.** `omp-shell`: 8 to 11 s on both. `omp-envd`: 156 to 170 s
-   against 152 to 176 s. The comparison favors Cargo: its workspace crates use Cranelift and Bazel's
-   toolchain did not.
+3. **The edit loop is no faster than non-incremental Cargo.** `omp-shell`: 8 to 11 s on both. `omp-envd`:
+   156 to 170 s against 152 to 176 s. The comparison favors Cargo: its workspace crates use Cranelift and
+   Bazel's toolchain did not. Neither side used rustc incremental compilation, so this says nothing about
+   Cargo with `CARGO_INCREMENTAL=1`.
 4. **Remote execution did not shorten a cold `omp-shell` build:** 158 s against 167 s locally, within
    what one repetition can show. Its critical path was longer (155 s against 130 s). [I] Per-action
    latency (uploading inputs, queueing on a worker) lengthens a long dependency chain; not measured.
@@ -126,8 +138,9 @@ only this one printed statistics.
 13. **The cold time of `omp-envd` under Bazel.** The measured runs reused a cache filled earlier.
 14. **The two failing `omp-envd` tests under Bazel.** Both read packaged documentation
     (`tool_search`, `tool_url::docs`); a missing data dependency is likely and was not checked.
-15. **The local-disk sccache trial** on `exp/cache-trial` (edit cost with and without incremental): its
-    numbers were not retained and are not cited here.
+15. **Cargo with incremental compilation.** The local-disk sccache trial (`b2831bdf1b`) also ran Cargo with
+    `CARGO_INCREMENTAL=1`. Its numbers were not retained and are not cited here, so this lever is not
+    compared against Bazel or sccache.
 
 ## Corrections made while measuring
 
@@ -150,9 +163,10 @@ only this one printed statistics.
 
 ## Reproduction
 
-- `exp/bazel-spike`: `just remote trial-bazel` (`omp-shell`), `trial-bazel2 lib|test|all` (`omp-envd`),
-  `trial-bazel-rbe` (remote execution). They need a BuildBuddy key in the Keychain service named by
-  `OMP_REMOTE_KEYCHAIN_SERVICE`. The BuildBuddy invocation IDs were not captured.
-- `exp/sccache-gha-trial`: a push to that branch runs phase one; a commit message containing `phase2`
-  selects phase two.
-- Logs of the three GitHub Actions runs are in the Actions tab: 46808882735, 46810408374, 46811946915.
+- The scripts (`scripts/gen-bazel.py`, `trial-bazel.sh`, `trial-bazel2.sh`, `trial-bazel-rbe.sh`,
+  `trial-sccache-gha.sh`) and the generated `BUILD.bazel` files existed only on the deleted branches and
+  are not in `omp2`. The commits named above may stay fetchable by SHA for a while; do not rely on it.
+- The Bazel runs needed a BuildBuddy key in the Keychain service named by `OMP_REMOTE_KEYCHAIN_SERVICE`.
+  The BuildBuddy invocation IDs were not captured.
+- The sccache runs were triggered by pushes to the experiment branch; a commit message containing `phase2`
+  selected phase two. Their logs are in the Actions tab: 46808882735, 46810408374, 46811946915.
