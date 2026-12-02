@@ -5882,4 +5882,17 @@ mod tests {
 			.expect_err("an unknown selector is refused");
 		assert_eq!(unknown.kind, omp_ai::ErrorKind::TargetNotFound);
 	}
+
+	#[test]
+	fn resumable_blob_errors_are_only_a_lost_or_unknown_transport() {
+		assert!(super::resumable_blob_error(&omp_env::ClientError::TransportClosed));
+		assert!(super::resumable_blob_error(&omp_env::ClientError::OutcomeUnknown { request_id: 7 }));
+		assert!(super::resumable_blob_error(&omp_env::ClientError::IncompleteBlob));
+		// Terminal failures are never resumed: a protocol refusal or an exhausted
+		// reconnect.
+		assert!(!super::resumable_blob_error(&omp_env::ClientError::Protocol(Default::default())));
+		assert!(!super::resumable_blob_error(&omp_env::ClientError::ReconnectFailed(Arc::new(
+			omp_env::ReconnectFailure::Fault(std::io::Error::other("fault")),
+		))));
+	}
 }
