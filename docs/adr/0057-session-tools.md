@@ -1,6 +1,6 @@
 # 0057. Session tools: local files in the editor, model presets, anonymized export, screen recording
 
-Status: proposed
+Status: accepted by the owner on 2026-12-02, with the ADR's recommended answers O1 to O4 below; O5 is settled by slice P3 (reviewed by EGM 2026-11-13)
 Date: 2026-11-13
 Area: tools
 
@@ -105,11 +105,11 @@ One PR each, in this order: L, P, A, R. Convars: `cl_local_command_enabled`, `cl
 
 ## Open questions
 
-- **O1.** Does the owner want screen recording at all? Recommendation: defer R1-R3 and document an external recorder.
-- **O2.** Subagent journals in the export: how does the exporter find them? A source session records `<subagent>` nodes with `session_path` (`ChildResult.session_path`), but the lookup from an entry to a child journal was not traced. Recommendation: A1-A3 export the main journal only; a later slice adds subagents under the same token table.
-- **O3.** If `ai_model_role_storage` ever gets a consumer, should apply follow it? Recommendation: yes, in the same PR that adds the consumer.
-- **O4.** Allow project-defined presets as upstream does? Recommendation: no (see Options rejected).
-- **O5.** Does the v1 importer warn today when `modelPresets` is present? Not found by grep of `crates/driver/src/v1_import`; P3 settles it.
+- **O1. Answered 2026-12-02: the recommendation is accepted.** Does the owner want screen recording at all? Recommendation: defer R1-R3 and document an external recorder.
+- **O2. Answered 2026-12-02: the recommendation is accepted.** Subagent journals in the export: how does the exporter find them? A source session records `<subagent>` nodes with `session_path` (`ChildResult.session_path`), but the lookup from an entry to a child journal was not traced. Recommendation: A1-A3 export the main journal only; a later slice adds subagents under the same token table.
+- **O3. Answered 2026-12-02: the recommendation is accepted.** If `ai_model_role_storage` ever gets a consumer, should apply follow it? Recommendation: yes, in the same PR that adds the consumer.
+- **O4. Answered 2026-12-02: the recommendation is accepted.** Allow project-defined presets as upstream does? Recommendation: no (see Options rejected).
+- **O5. Not an owner decision: slice P3 settles it.** Does the v1 importer warn today when `modelPresets` is present? Not found by grep of `crates/driver/src/v1_import`; P3 settles it.
 
 Settled by the code, not open: `auto` thinking survives presets through role selectors (D2); `omp local` does not collide with `/local`; what a journal holds and where free text lives (D3).
 
@@ -123,7 +123,7 @@ Settled by the code, not open: `auto` thinking survives presets through role sel
 
 ## Status in omp
 
-**Not started.** Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).
+**Not started.** The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O4: recording (R1 to R3) is deferred and an external recorder is documented, the export covers the main journal only, apply follows `ai_model_role_storage` in the PR that adds a consumer, and there are no project presets. Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).
 
 ## Review (EGM, 2026-11-13)
 
