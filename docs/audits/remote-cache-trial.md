@@ -49,7 +49,7 @@ two one-line edits to `crates/shell/src/lib.rs`. `omp-envd` was attempted last.
   sccache. The script did not set `CARGO_INCREMENTAL`; the runner's environment was not checked for it.
   Cargo also rebuilds per crate, so both sides recompile a whole crate after an edit.
 - sccache arm (3): `CARGO_INCREMENTAL=0` set explicitly.
-- **Cargo with `CARGO_INCREMENTAL=1` was not measured in this document.**
+- Cargo with `CARGO_INCREMENTAL=1` was not measured in the first round; the second round (arm 4) does.
 
 ## Results
 
@@ -114,8 +114,8 @@ only this one printed statistics.
    (`omp-shell`) or by earlier runs of the same target (`omp-envd`).
 3. **The edit loop is no faster than non-incremental Cargo.** `omp-shell`: 8 to 11 s on both. `omp-envd`:
    156 to 170 s against 152 to 176 s. The comparison favors Cargo: its workspace crates use Cranelift and
-   Bazel's toolchain did not. Neither side used rustc incremental compilation, so this says nothing about
-   Cargo with `CARGO_INCREMENTAL=1`.
+   Bazel's toolchain did not. Neither side used rustc incremental compilation here. Cargo with it is
+   faster than both: see the second round, arm 4.
 4. **Remote execution did not shorten a cold `omp-shell` build:** 158 s against 167 s locally, within
    what one repetition can show. Its critical path was longer (155 s against 130 s). [I] Per-action
    latency (uploading inputs, queueing on a worker) lengthens a long dependency chain; not measured.
@@ -134,13 +134,13 @@ only this one printed statistics.
 
 **Not concluded.**
 11. **Whether PR runs read what `omp2` pushes wrote.** GitHub scopes its caches by ref; this was not tested.
+    The second round found that `omp2` pushes write no sccache entries at all (arm 5).
 12. **Why 32 compilations missed in the second fresh-runner run,** or why 11 writes failed in the first.
 13. **The cold time of `omp-envd` under Bazel.** The measured runs reused a cache filled earlier.
 14. **The two failing `omp-envd` tests under Bazel.** Both read packaged documentation
     (`tool_search`, `tool_url::docs`); a missing data dependency is likely and was not checked.
-15. **Cargo with incremental compilation.** The local-disk sccache trial (`b2831bdf1b`) also ran Cargo with
-    `CARGO_INCREMENTAL=1`. Its numbers were not retained and are not cited here, so this lever is not
-    compared against Bazel or sccache.
+15. **Cargo with incremental compilation** was not measured in the first round. The second round measured
+    it (arm 4); the earlier local-disk trial's numbers (`b2831bdf1b`) were not retained and are not cited.
 
 ## Corrections made while measuring
 
@@ -182,15 +182,102 @@ stage; each earlier run failed on one of the items above.
 **Not attempted:** macOS targets, the `omp` binary and `omp-app`, the e2e crates, any test other than
 `omp-envd`'s unit tests, and the packaged-documentation data the two failing tests appear to need.
 
+## Second round (2026-12-02): incremental compilation and the CI cache
+
+The first round could not say what Cargo with incremental compilation does, and left the configured CI cache
+undiagnosed. Two more arms.
+
+**Arm 4, Cargo regimes on one runner.** `cargo test -p omp-envd --no-run --locked` on a BuildBuddy Linux
+runner, one target dir (27 GB at the start), with a one-line edit to `crates/shell-builtins/src/lib.rs`
+before each timed edit stage.
+- A: `CARGO_INCREMENTAL=0`, as the repository builds today (`profile.dev` has `incremental = false`).
+- B: `CARGO_INCREMENTAL=1`. Its first stage pays for switching regime.
+- C: `RUSTC_WRAPPER=sccache` 0.10.0 with a local disk cache, the most a warm sccache can give without a
+  remote backend.
+
+| Stage | Seconds | Crates compiled |
+|---|---|---|
+| settle (brings the target dir to this checkout; not compared) | 191 | 5 |
+| A1 edit, no incremental | 167 | 3 |
+| A2 edit, no incremental | 178 | 3 |
+| B0 enter incremental (workspace crates rebuilt once) | 379 | 46 |
+| B1 edit, incremental | 72 | 3 |
+| B2 edit, incremental | 70 | 3 |
+| C0 sccache, cold cache | 170 | 3 |
+| C1 sccache, same sources after cleaning the workspace crates | 128 | 5 |
+| C2 sccache, new edit | 164 | 3 |
+
+The target dir grew from 27 GB to 39 GB under incremental. sccache's own counters: C0 executed 3
+compilations, 0 hits. C1 executed 8, 3 hits (37.5%), and 58 of 68 requests were not cacheable (52 by crate
+type, 4 for a missing input, 2 other).
+
+**Arm 5, why the configured CI cache showed no hits.** Read-only checks against `blyzer/oh-my-pi`:
+- The five most recent `ci.yml` runs on `omp2` (runs 46827768580, 46807860780, 46789170100, 46749290357 and
+  46700031025, all `push`) skipped `Rust workspace and acceptance proofs` and `Lint workspace (macOS)`, the
+  two jobs that set `SCCACHE_GHA_ENABLED` and `RUSTC_WRAPPER`. In three of them the push changed only
+  documentation, so `push_verified` was itself skipped. In the other two (46807860780 and 46700031025)
+  `push_verified` ran and logged that the pushed tree had already passed `Rust workspace and acceptance
+  proofs` on a pull request.
+- The repository's Actions cache held 8 entries on `refs/heads/omp2` (8060 MB), none of them sccache. Its
+  356 sccache entries (146 MB) all came from this experiment's own branch; they were deleted afterwards.
+
+**[M] Measured here.**
+1. **Incremental compilation more than halves the edit loop on `omp-envd`:** 70 to 72 s against 167 to
+   178 s without it, and against 156 to 170 s for Bazel (arm 1). It costs 379 s once, to switch regime, and
+   12 GB of target dir.
+2. **A local sccache does little for that loop:** 164 s for a new edit against 167 to 178 s without it, and
+   128 s when the same sources are built again. Most calls are not cacheable.
+3. **The CI's sccache has nothing to read in a pull request:** `omp2` holds no sccache entries, and the
+   jobs that use it were skipped in each of its five most recent pushes.
+
+**[I] Inference.** A change merged through a pull request has already passed there, so `push_verified` skips
+the sccache jobs on the push and `omp2` is rarely populated. GitHub limits what a pull-request run can read to
+its own ref and the default branch. Together these would explain the 0 hits in 1314 of the first round. The scoping rule is documented but was not
+tested here. `Cargo.toml` states that `incremental = false` is also what makes workspace crates cacheable by
+sccache, so enabling incremental trades that away; point 2 suggests the trade costs little.
+
+**Not concluded.**
+4. **macOS.** Arm 4 ran on a Linux runner only, with one repetition per stage.
+5. **Cold builds.** Incremental was not measured for a cold target dir, which is the case the repository's
+   `Cargo.toml` comment gives for turning it off.
+6. **Disk.** 12 GB of extra target dir may matter on a 16 GB laptop; it was not checked there.
+
 ## What this does and does not settle
 
 - **Start-up on a clean machine:** Bazel and sccache-on-GitHub both recover a build from a remote cache
   in seconds to tens of seconds. sccache needs no change of build tool.
-- **Daily edit loop:** none of the arms beat Cargo's.
+- **Daily edit loop:** neither Bazel nor sccache beat Cargo with incremental compilation: 70 to 72 s against
+  156 to 178 s (second round).
 - **Remote execution:** no gain on the one target that could run; the embedded CPython blocks the
   workspace's largest targets.
-- **Not settled:** how much of this appears in CI, since the configured cache showed no hits in the only
-  sample; and the cold cost of the `omp-envd` closure under Bazel.
+- **Not settled:** whether fixing the configured CI cache pays on macOS, where the CI mostly runs; the effect
+  of incremental compilation on macOS and on cold builds; and the cold cost of the `omp-envd` closure under
+  Bazel.
+
+## Decision
+
+A recommendation to the owner, not an ADR. It rests on the measurements above: one repetition per stage, and
+Linux only except where stated.
+
+1. **Do not adopt Bazel with BuildBuddy for this workspace now.** Its edit loop on `omp-envd` (156 to 170 s)
+   is no better than Cargo without incremental compilation (152 to 178 s) and slower than Cargo with it
+   (70 to 72 s). Remote execution gave no gain on `omp-shell`, and `omp-envd` cannot run remotely without the
+   CPython tree as action inputs. Making it build took five repository-specific fixes. macOS, the `omp` binary
+   and the e2e crates were not tried.
+2. **Try incremental compilation for the developer edit loop.** It is the largest measured gain and needs no
+   new tool. The repository turns it off in `profile.dev` on purpose, for cold builds. Enabling it per
+   developer (`CARGO_INCREMENTAL=1`) and leaving CI as it is keeps that choice. Measure it on macOS first.
+3. **Fix or remove the configured CI sccache.** As it stands, a push to `omp2` skips the jobs that use it
+   when its tree already passed in a pull request, so `omp2` holds no sccache entries for pull requests to read.
+   Populating it would require running those jobs on pushes; the alternative is to drop `SCCACHE_GHA_ENABLED`
+   and `RUSTC_WRAPPER` from them. A fresh runner built `omp-shell`
+   in 25 to 44 s against 108 s with a populated cache, but a local sccache did little for the edit loop, so
+   the benefit is for cold builds of third-party crates.
+4. **Reopen the Bazel question only if** cold CI builds become the dominant cost, the CPython tree can be
+   declared as action inputs, and the macOS targets are covered. None of the three was measured.
+
+**For the owner to decide:** whether to enable incremental compilation in the developer loop, and whether the
+CI sccache is fixed or removed.
 
 ## Reproduction
 
@@ -198,6 +285,8 @@ stage; each earlier run failed on one of the items above.
   `trial-sccache-gha.sh`, `trial-cache.sh`) and the generated `BUILD.bazel` files existed only on the
   deleted branches and are not in `omp2`. The commits named above may stay fetchable by SHA for a while;
   do not rely on it. The author kept a copy of the scripts outside the repository.
+- Arm 4 ran `scripts/trial-cache.sh` through `just remote`. Arm 5 is `gh` reads of the Actions cache and of the
+  `ci.yml` run jobs, with the run IDs above.
 - The Bazel runs needed a BuildBuddy key in the Keychain service named by `OMP_REMOTE_KEYCHAIN_SERVICE`.
   The BuildBuddy invocation IDs were not captured.
 - The sccache runs were triggered by pushes to the experiment branch; a commit message containing `phase2`
