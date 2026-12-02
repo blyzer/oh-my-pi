@@ -24,7 +24,7 @@ The research audit is `docs/research/envd-responsibility-audit.md`. It finds:
 - **Most cross-crate co-change is the designed cost of the typed boundary.** Features cross `tool → proto → env → envd → driver → app`. envd causes two coupling sources itself:
   - the periphery;
   - a vocabulary inversion: envd depends on `omp-agent` approval and hook types, while driver imports envd-internal posture and eval-bridge types.
-- **Client-side failure containment is weak.** The partition router leaves pending remote streams without an error when the daemon closes. A later remote-bound send ends the whole router, including the Local backend. `EnvClient` does not reconnect.
+- **Client-side failure containment is weak.** The partition router leaves pending remote streams without an error when the daemon closes. A later remote-bound send ends the whole router, including the Local backend. `EnvClient` did not reconnect at the 2026-10-28 audit; reconnect is decided and implemented (2026-12-02 amendment).
 - **Hot-path costs are identified from code but not measured.** Each remote environment call costs 2 awaited round trips, a per-frame flush and a dual CAS write; a single-file edit costs about 5 docserver round trips.
 
 ## Decision (proposed)
@@ -134,6 +134,16 @@ unchanged.
   before the slice lands.
 - **Not authorized by this amendment:** implementation. The slice needs its own plan and acceptance
   criterion under the sequencing and evidence gates above.
+
+### Implementation rules (2026-12-02; for owner ratification)
+
+These are the rules the implementation applies. The owner's five decisions are unchanged.
+
+- **Attempt budget (decision 1).** The five attempts are shared across the reattaches of one episode. A reattached transport that stays up for `max_delay` (5 s) ends the episode, and the next loss starts a fresh budget. A transport lost again sooner continues the count, so a flapping daemon exhausts five attempts in total. Tests: `a_flapping_daemon_exhausts_one_attempt_budget_across_its_reattaches`, `a_transport_that_stays_up_for_max_delay_resets_the_attempt_budget`.
+- Reconnect (2026-12-02 amendment): implemented on `feat/adr0045-envclient-reconnect`. `EnvClient::connect` and `PartitionedEnvTransport::spawn_reconnecting` redial after a lost transport with `ReconnectPolicy::DEFAULT` (5 attempts, 250 ms base, 5 s cap, no jitter, and a 5 s per-attempt bound). The repeated `ClientHello` must return the same `ServerHello`; a changed identity or schema revision is terminal. In-flight calls fail with `ClientError::OutcomeUnknown` and are never replayed; after exhaustion a call fails with `ClientError::ReconnectFailed` (attempts and last cause). Rules that need owner ratification are listed above under Implementation rules. Verified at `8f5fe4361e`: `just remote remote-plain-test omp-env`, `Summary 80 tests run: 80 passed`; `omp-envd` and `omp-driver` `remote-plain-test` pass at `186b534fdc` (the source they compile is identical at `8f5fe4361e`). Not verified by any test: the `connect_peer` wiring through a real daemon (the W8 proof is macOS-only and is not rerun for this head), Windows `cfg` branches, the Python exception classes (compiled, not run). Open, see TASKS: the partitioned client's `link_status` never reports `Reconnecting`; one error path still returns `TransportClosed`; responses buffered before a loss are dropped.
+- **Fail-fast while redialing (decisions 3 and 5, ratification pending).** A NEW request made while the remote route redials fails at once with `ProtocolError` `Internal`. It is not queued for the new daemon. Frames of a request already in flight are dropped, and its loss marker ends it as `OutcomeUnknown`.
+- **Saturation (decision 5, ratification pending).** The remote route's queue is bounded (64 frames) and the router never waits on it. A NEW request that finds it full fails with `ProtocolError` `ResourceExhausted` (`remote environment backend is saturated`), which is typed and distinct from `OutcomeUnknown`. A follow-up frame that finds it full ends its in-flight request as `OutcomeUnknown`. Tests: `a_stalled_remote_route_saturates_with_a_typed_error_and_never_blocks_local`, `dropping_the_client_while_the_remote_route_is_stalled_ends_the_router`.
+- **Exhaustion on the production route (decision 4).** After reconnecting stops, a remote call fails with `ReconnectFailed` carrying the attempt count and the last cause. Test: `exhaustion_on_the_partitioned_route_fails_remote_calls_with_the_typed_error`.
 
 ## Status in omp
 
