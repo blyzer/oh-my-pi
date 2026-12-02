@@ -4448,6 +4448,49 @@ async fn dispatch_control_service(
 mod tests {
 	use omp_core::Hash32;
 
+	/// ADR 0050, second amendment: FREEZE folds `subagent_writable` from the
+	/// authenticated manifest. The FREEZE payload claims the opposite for both
+	/// schemes and is ignored, so runtime registration cannot open a scheme.
+	#[test]
+	fn fold_copies_subagent_writable_from_the_manifest() {
+		use omp_ext::scheme::{SchemeDeclaration, SchemeDeclarations, SchemeName};
+
+		use crate::tool_url::scheme_generation::SchemeGeneration;
+		let declaration = |name: &str, subagent_writable: bool| SchemeDeclaration {
+			name: SchemeName::parse(name).expect("scheme name"),
+			description: None,
+			immutable: false,
+			writable: true,
+			subagent_writable,
+		};
+		let declarations =
+			SchemeDeclarations::new(vec![declaration("widget", true), declaration("gadget", false)])
+				.expect("declarations");
+		let identity = Arc::new(ControlConnectionIdentity {
+			extension:          Str::new("acme.widgets"),
+			principal:          omp_core::Principal::new(
+				omp_core::Str::new("tester"),
+				omp_core::Str::new("Tester"),
+			),
+			artifact_digest:    omp_core::Str::new("digest"),
+			layer:              omp_core::Str::new("project"),
+			tier:               omp_core::Str::new("trusted"),
+			trust:              omp_core::Str::new("trusted"),
+			host_generation:    1,
+			session_generation: 1,
+			capabilities:       Arc::new(BTreeSet::new()),
+		});
+		let payload = serde_json::json!({"schemes": [
+			{"name": "widget", "writable": true, "subagent_writable": false},
+			{"name": "gadget", "writable": true, "subagent_writable": true},
+		]});
+		let generation = SchemeGeneration::new();
+		fold_declared_schemes(&declarations, &generation, &identity, &payload, false, false)
+			.expect("fold");
+		assert!(generation.subagent_writable("widget://item"));
+		assert!(!generation.subagent_writable("gadget://item"));
+	}
+
 	use super::*;
 	use crate::blobs::BlobId;
 

@@ -489,7 +489,8 @@ impl omp_env::Admitter for OutsideWriteRefusal {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_gate_analyses_bash_under_the_builtin_snapshot() {
 	let (server, _root, _state) = unconfined_server().await;
-	let extra = |names: Vec<Str>| ShellSettings { builtins_extra: names, ..ShellSettings::default() };
+	let extra =
+		|names: Vec<Str>| ShellSettings { builtins_extra: names, ..ShellSettings::default() };
 	server.exec.configure_shell(&extra(vec![sf!("chmod")]));
 	let admissions = OutsideWriteRefusal::default();
 	let (client, serving) =
@@ -1165,6 +1166,116 @@ async fn scoped_probe_client(
 		.await
 		.expect("hello");
 	(client, serving)
+}
+
+/// ADR 0050, second amendment, over the wire: a `write` to a declared
+/// scheme meets the caller gate with the depth the connection reports in
+/// `ToolRestrictions.recursion_depth`. A connection that announced
+/// `recursion-depth` and sends no field is depth 0. One that did not
+/// announce it is depth-unknown and refused unless the scheme declares
+/// `subagent_writable`. A refused write never reaches the broker's write,
+/// whose only answer is still the not-enabled text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
+	use crate::tool_url::scheme_generation::{SchemeClaim, SchemeGeneration, WRITE_NOT_ENABLED};
+	let claim = |name: &str, subagent_writable: bool| SchemeClaim {
+		scheme: omp_core::Str::new(name),
+		description: None,
+		writable: true,
+		subagent_writable,
+		immutable: false,
+		fetch: false,
+		credentials: false,
+	};
+	let generation = SchemeGeneration::new();
+	generation
+		.replace_owner("acme.widgets", None, vec![claim("widget", true), claim("gadget", false)])
+		.expect("fold widget and gadget");
+	let broker: Arc<dyn crate::HostResources> = Arc::new(generation);
+	crate::tool_url::host::bind(&broker).expect("no other broker is bound");
+	let (server, _root, _state) = unconfined_server().await;
+	let connect = |announce: bool| {
+		let server = Arc::clone(&server);
+		async move {
+			let (client, transport) = EnvClient::in_process(64);
+			client.set_admitter(AllowAdmission);
+			let host = Arc::clone(&server);
+			let serving = tokio::spawn(async move { host.serve_in_process(transport).await });
+			client
+				.hello(pb::ClientHello {
+					client: "depth-gate".to_owned(),
+					schema_rev: omp_proto::SCHEMA_REV,
+					approval_mode: pb::ApprovalMode::Yolo as i32,
+					capabilities: if announce {
+						vec![omp_env::RECURSION_DEPTH_CAPABILITY.to_owned()]
+					} else {
+						Vec::new()
+					},
+					..pb::ClientHello::default()
+				})
+				.await
+				.expect("hello");
+			(client, serving)
+		}
+	};
+	let depth = |depth: u32| {
+		Some(pb::ToolRestrictions { recursion_depth: Some(depth), ..pb::ToolRestrictions::default() })
+	};
+	let (announced, announced_serving) = connect(true).await;
+	let (unannounced, unannounced_serving) = connect(false).await;
+	let cases = [
+		// The depth 0 cases: the gate has no effect whatever the scheme declares.
+		("announced-top-gadget", &announced, "gadget", None, WRITE_NOT_ENABLED),
+		("announced-zero-gadget", &announced, "gadget", depth(0), WRITE_NOT_ENABLED),
+		("announced-top-widget", &announced, "widget", None, WRITE_NOT_ENABLED),
+		// A subagent passes only a scheme that declares subagent_writable.
+		(
+			"subagent-gadget",
+			&announced,
+			"gadget",
+			depth(1),
+			"at recursion depth 1 may not write here",
+		),
+		("subagent-widget", &announced, "widget", depth(1), WRITE_NOT_ENABLED),
+		// A subagent of a subagent carries its own depth.
+		("nested-gadget", &announced, "gadget", depth(2), "at recursion depth 2 may not write here"),
+		// Option (a): without the announcement the caller is depth-unknown, at depth 0 too.
+		("unannounced-gadget", &unannounced, "gadget", None, "did not announce its recursion depth"),
+		(
+			"unannounced-zero-gadget",
+			&unannounced,
+			"gadget",
+			depth(0),
+			"did not announce its recursion depth",
+		),
+		("unannounced-widget", &unannounced, "widget", None, WRITE_NOT_ENABLED),
+	];
+	for (id, client, scheme, restrictions, expected) in cases {
+		let outcome = invoke_probe(
+			client,
+			&server,
+			"write",
+			id,
+			serde_json::json!({"path": format!("{scheme}://item"), "content": "x"}),
+			restrictions,
+		)
+		.await;
+		let text = match outcome {
+			Ok(verdict) => {
+				assert!(verdict.is_error, "{id}: a declared write never succeeds yet");
+				String::from_utf8_lossy(&verdict.json).into_owned()
+			},
+			Err(error) => format!("{error:?}"),
+		};
+		assert!(text.contains(expected), "{id}: expected {expected:?} in {text}");
+		if expected != WRITE_NOT_ENABLED {
+			assert!(!text.contains(WRITE_NOT_ENABLED), "{id}: refused before dispatch, got {text}");
+		}
+	}
+	drop((announced, unannounced));
+	announced_serving.abort();
+	unannounced_serving.abort();
+	crate::tool_url::host::unbind(&broker);
 }
 
 /// Invokes the probe tool `name` with `args` under `restrictions` and

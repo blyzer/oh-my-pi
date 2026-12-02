@@ -53,6 +53,7 @@ pub struct TestTool {
 	started:    Option<Arc<AtomicUsize>>,
 	opened:     Option<Arc<AtomicUsize>>,
 	visibility: Option<Arc<Mutex<Vec<VisibleSourceLine>>>>,
+	depths:     Option<Arc<Mutex<Vec<u32>>>>,
 	fault:      bool,
 }
 
@@ -85,6 +86,7 @@ pub fn spec_family(name: &str, family: &str, revision: u16, output: &str) -> Tes
 		started:    None,
 		opened:     None,
 		visibility: None,
+		depths:     None,
 		fault:      false,
 	}
 }
@@ -118,6 +120,13 @@ impl TestTool {
 		self
 	}
 
+	/// Records, per call, the recursion depth the invocation's restrictions
+	/// carry (0 when the call is unrestricted).
+	pub fn depth_probe(mut self, depths: Arc<Mutex<Vec<u32>>>) -> Self {
+		self.depths = Some(depths);
+		self
+	}
+
 	pub fn visibility_probe(mut self, receipts: Arc<Mutex<Vec<VisibleSourceLine>>>) -> Self {
 		self.visibility = Some(receipts);
 		self
@@ -143,6 +152,11 @@ impl Tool for TestTool {
 				opened.fetch_add(1, Ordering::SeqCst);
 			}
 			let _ = params.committed().await;
+			if let Some(depths) = &self.depths {
+				depths
+					.lock()
+					.push(params.restrictions().map_or(0, |restrictions| restrictions.recursion_depth()));
+			}
 			if let Some(update) = self.update.clone() {
 				yield Ev::Update(update);
 			}
