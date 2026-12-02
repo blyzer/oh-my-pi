@@ -195,7 +195,7 @@ fn shown(name: &str, value: &Value, redact: fn(&str) -> String) -> String {
 	if is_sensitive(name) {
 		return "<redacted>".to_owned();
 	}
-	redact(&value.to_str())
+	redact(&value.to_string())
 }
 
 fn origin_label(origin: Origin) -> &'static str {
@@ -237,7 +237,7 @@ fn protocol_issue(message: Str) -> ArgIssue {
 		path:     Vec::new(),
 		expected: sf!("one committed JSON argument object"),
 		kind:     ArgIssueKind::Protocol,
-		example:  Some(sf!(r#"{"name":"sv_config_device_enabled"}"#)),
+		example:  Some(sf!(r#"{{"name":"sv_config_device_enabled"}}"#)),
 		found:    Some(message),
 	}
 }
