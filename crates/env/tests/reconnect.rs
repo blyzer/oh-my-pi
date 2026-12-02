@@ -285,9 +285,10 @@ async fn a_remote_call_during_reconnect_fails_fast_and_is_not_replayed() {
 fn the_default_policy_is_five_attempts_from_250_ms_capped_at_5_s() {
 	let policy = ReconnectPolicy::DEFAULT;
 	assert_eq!(policy, ReconnectPolicy {
-		attempts:   5,
-		base_delay: Duration::from_millis(250),
-		max_delay:  Duration::from_secs(5),
+		attempts:        5,
+		base_delay:      Duration::from_millis(250),
+		max_delay:       Duration::from_secs(5),
+		attempt_timeout: Duration::from_secs(5),
 	});
 	let delays = (1..=6)
 		.map(|attempt| policy.delay(attempt))

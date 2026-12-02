@@ -17,7 +17,18 @@
 //! `ClientError::OutcomeUnknown` and is never replayed. Once reconnecting
 //! stops, every call fails with `ClientError::ReconnectFailed`.
 
-use std::{fmt, future::Future, io, pin::Pin, sync::Arc, time::Duration};
+use std::{
+	collections::VecDeque,
+	fmt,
+	future::Future,
+	io,
+	pin::Pin,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
+};
 
 use flume::{Receiver, Sender};
 use omp_core::FastHashSet;
@@ -47,19 +58,23 @@ pub(crate) const LOSS_MARKER: u64 = u64::MAX;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReconnectPolicy {
 	/// Dials made after one transport loss before the client gives up.
-	pub attempts:   u32,
+	pub attempts:        u32,
 	/// Wait before the first attempt; each later attempt doubles it.
-	pub base_delay: Duration,
+	pub base_delay:      Duration,
 	/// Upper bound on the wait before any attempt.
-	pub max_delay:  Duration,
+	pub max_delay:       Duration,
+	/// Upper bound on one attempt: its dial plus the repeated handshake. An
+	/// attempt that exceeds it is a lost attempt and the next one follows.
+	pub attempt_timeout: Duration,
 }
 
 impl ReconnectPolicy {
 	/// Five attempts from a 250 ms base delay, capped at 5 s.
 	pub const DEFAULT: Self = Self {
-		attempts:   5,
-		base_delay: Duration::from_millis(250),
-		max_delay:  Duration::from_secs(5),
+		attempts:        5,
+		base_delay:      Duration::from_millis(250),
+		max_delay:       Duration::from_secs(5),
+		attempt_timeout: Duration::from_secs(5),
 	};
 
 	/// Returns the wait before attempt `attempt`, counted from 1.
@@ -188,6 +203,12 @@ pub enum LinkLoss {
 	/// marks a lost or unreachable transport.
 	#[error("environment transport lost")]
 	Io(#[source] io::Error),
+	/// The attempt did not reach a repeated handshake within its time bound.
+	#[error("environment reattach attempt timed out after {after:?}")]
+	TimedOut {
+		/// The bound the attempt exceeded.
+		after: Duration,
+	},
 }
 
 /// Why a reconnecting client stopped reconnecting.
@@ -281,8 +302,11 @@ pub(crate) struct Link {
 	retired: Mutex<FastHashSet<u64>>,
 	/// Retired requests whose callers have not yet observed `OutcomeUnknown`.
 	unknown: Mutex<FastHashSet<u64>>,
-	/// The loss the consumer must apply when the marker reaches it.
-	loss:    Mutex<Option<Loss>>,
+	/// The losses the consumer applies at successive markers, oldest first.
+	losses:  Mutex<VecDeque<Loss>>,
+	/// Whether reconnecting stopped. Set before the status reports `Failed`, so
+	/// a call is refused without waiting on the status lock.
+	failed:  AtomicBool,
 	/// Loss markers the consumer has applied; the link waits here for its own.
 	applied: watch::Sender<u64>,
 	/// Why reconnecting stopped, once it has.
@@ -296,7 +320,8 @@ impl Link {
 			status,
 			retired: Mutex::new(FastHashSet::default()),
 			unknown: Mutex::new(FastHashSet::default()),
-			loss: Mutex::new(None),
+			losses: Mutex::new(VecDeque::new()),
+			failed: AtomicBool::new(false),
 			applied: watch::channel(0).0,
 			failure: Mutex::new(None),
 		})
@@ -331,14 +356,15 @@ impl Link {
 		self.status.send_replace(status);
 	}
 
-	/// Records the loss the consumer applies at the next marker.
-	pub(crate) fn set_loss(&self, loss: Loss) {
-		*self.loss.lock() = Some(loss);
+	/// Queues the loss the consumer applies at the next marker. Each marker
+	/// takes the oldest queued loss, so a marker and its loss pair up in order.
+	pub(crate) fn push_loss(&self, loss: Loss) {
+		self.losses.lock().push_back(loss);
 	}
 
-	/// Takes the loss recorded for the marker being applied.
+	/// Takes the loss queued for the marker being applied.
 	pub(crate) fn take_loss(&self) -> Option<Loss> {
-		self.loss.lock().take()
+		self.losses.lock().pop_front()
 	}
 
 	/// Marks requests failed by a loss: their callers see `OutcomeUnknown` and
@@ -382,7 +408,13 @@ impl Link {
 	/// Records a shared reason reconnecting stopped, such as another link's.
 	pub(crate) fn fail_shared(&self, failure: Arc<ReconnectFailure>) {
 		*self.failure.lock() = Some(failure);
+		self.failed.store(true, Ordering::Release);
 		self.status.send_replace(LinkStatus::Failed);
+	}
+
+	/// Whether reconnecting has stopped; a call made now fails with its cause.
+	pub(crate) fn is_failed(&self) -> bool {
+		self.failed.load(Ordering::Acquire)
 	}
 
 	pub(crate) fn failure(&self) -> Option<Arc<ReconnectFailure>> {
@@ -441,6 +473,10 @@ impl LinkTask {
 		let mut current = first;
 		let mut epoch = 0_u32;
 		let mut markers = 0_u64;
+		// Attempts spent in the current episode. A reattached transport that stays up
+		// for max_delay starts a new episode; a loss sooner continues this one.
+		let mut used = 0_u32;
+		let mut attached_at = tokio::time::Instant::now();
 		loop {
 			let (pipe, end) = current.into_parts();
 			let (outgoing, incoming) = pipe.into_parts();
@@ -458,7 +494,7 @@ impl LinkTask {
 			// marker follows them and the consumer retires in arrival order.
 			epoch += 1;
 			link.set_status(LinkStatus::Reconnecting { epoch, attempt: 0 });
-			link.set_loss(Loss::All);
+			link.push_loss(Loss::All);
 			if responses.send_async(loss_marker()).await.is_err() {
 				return;
 			}
@@ -486,14 +522,19 @@ impl LinkTask {
 				return;
 			};
 			tracing::warn!(epoch, "environment transport lost; reconnecting");
+			if attached_at.elapsed() >= policy.max_delay {
+				used = 0;
+			}
 			let restored = tokio::select! {
 				 _ = closed.changed() => return,
-				 restored = reestablish(connector.as_ref(), policy, hello_frame, expected, cause, &link, epoch) => restored,
+				 restored = reestablish(connector.as_ref(), policy, hello_frame, expected, cause, &link, epoch, used) => restored,
 			};
 			match restored {
-				Ok(next) => {
+				Ok((next, attempt)) => {
 					tracing::info!(epoch, "environment transport restored");
 					link.set_status(LinkStatus::Connected { epoch });
+					used = attempt;
+					attached_at = tokio::time::Instant::now();
 					current = next;
 				},
 				Err(failure) => {
@@ -538,6 +579,10 @@ async fn forward_responses(
 	server_hello: &mut Option<ServerHello>,
 ) -> Flow {
 	while let Ok(frame) = incoming.recv_async().await {
+		// The marker id belongs to this link: a daemon frame cannot mark a loss.
+		if frame.request_id == LOSS_MARKER {
+			continue;
+		}
 		if server_hello.is_none()
 			&& frame.request_id == 0
 			&& let Some(server_frame::Body::Hello(hello)) = frame.body.as_ref()
@@ -577,23 +622,22 @@ pub(crate) async fn reestablish(
 	lost: LinkLoss,
 	link: &Link,
 	epoch: u32,
-) -> Result<DialedPipe, ReconnectFailure> {
+	used: u32,
+) -> Result<(DialedPipe, u32), ReconnectFailure> {
 	let mut last = lost;
-	for attempt in 1..=policy.attempts {
+	for attempt in used.saturating_add(1)..=policy.attempts {
 		link.set_status(LinkStatus::Reconnecting { epoch, attempt });
 		tokio::time::sleep(policy.delay(attempt)).await;
-		let dialed = match connector.connect().await {
-			Ok(dialed) => dialed,
-			Err(error) if is_transport_loss(error.kind()) => {
-				last = LinkLoss::Io(error);
-				continue;
-			},
-			Err(source) => return Err(ReconnectFailure::Refused { attempt, source }),
-		};
-		match handshake(dialed, hello, expected, attempt).await {
-			Ok(dialed) => return Ok(dialed),
-			Err(Rehello::Lost(loss)) => last = loss,
-			Err(Rehello::Terminal(failure)) => return Err(failure),
+		let attempted = tokio::time::timeout(
+			policy.attempt_timeout,
+			dial_and_handshake(connector, hello, expected, attempt),
+		)
+		.await;
+		match attempted {
+			Ok(Ok(dialed)) => return Ok((dialed, attempt)),
+			Ok(Err(Rehello::Lost(loss))) => last = loss,
+			Ok(Err(Rehello::Terminal(failure))) => return Err(failure),
+			Err(_elapsed) => last = LinkLoss::TimedOut { after: policy.attempt_timeout },
 		}
 	}
 	Err(ReconnectFailure::Exhausted { attempts: policy.attempts, last })
@@ -605,6 +649,23 @@ enum Rehello {
 	Lost(LinkLoss),
 	/// Reconnecting must stop.
 	Terminal(ReconnectFailure),
+}
+
+/// One reattach attempt: dials, then repeats `hello` on the new transport.
+async fn dial_and_handshake(
+	connector: &dyn EnvConnector,
+	hello: &ClientFrame,
+	expected: &ServerHello,
+	attempt: u32,
+) -> Result<DialedPipe, Rehello> {
+	let dialed = match connector.connect().await {
+		Ok(dialed) => dialed,
+		Err(error) if is_transport_loss(error.kind()) => {
+			return Err(Rehello::Lost(LinkLoss::Io(error)));
+		},
+		Err(source) => return Err(Rehello::Terminal(ReconnectFailure::Refused { attempt, source })),
+	};
+	handshake(dialed, hello, expected, attempt).await
 }
 
 /// Repeats `hello` on a fresh transport and requires `expected` back.

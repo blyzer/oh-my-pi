@@ -220,6 +220,18 @@ async fn route_reconnecting(
 			frame = client_rx.recv_async() => {
 				let frame = frame.map_err(|_| PartitionError::ClientClosed)?;
 				let (backend, invocation) = route_client_frame(&frame, &remote_tools, &routes);
+				// A request is new when no route for its id exists yet.
+				let fresh_request = frame.request_id != 0
+					&& opens_response_route(&frame)
+					&& !routes.requests.contains_key(&frame.request_id);
+				if backend == Backend::Remote
+					&& reconnect
+						.as_ref()
+						.is_some_and(|reconnect| reconnect.remote.is_retired(&frame))
+				{
+					// The loss retired this request, so its frames never reach a new transport.
+					continue;
+				}
 				if let Some(client_frame::Body::InvokeTool(invoke)) = frame.body.as_ref() {
 					routes.invocations.insert(Str::from(invoke.invocation_id.clone()), backend);
 				}
@@ -260,26 +272,19 @@ async fn route_reconnecting(
 						.as_ref()
 						.is_some_and(|reconnect| !reconnect.remote.is_connected())
 				{
-					// The remote link is redialing. Answer now rather than queue the request
-					// behind the outage: a queued request would reach the new daemon long after
-					// its caller moved on, and a full queue would stall the Local route.
-					if frame.request_id != 0 && opens_response_route(&frame) {
-						routes.requests.remove(&frame.request_id);
-						if let Some(invocation) = routes.request_invocations.remove(&frame.request_id) {
-							routes.invocations.remove(&invocation);
-						}
-						client_tx
-							.send_async(ServerFrame {
-								request_id: frame.request_id,
-								body: Some(server_frame::Body::Error(omp_proto::env::v1::ProtocolError {
-									code: omp_proto::env::v1::ProtocolErrorCode::Internal as i32,
-									message: "remote environment backend is reconnecting".to_owned(),
-									..Default::default()
-								})),
-								..ServerFrame::default()
-							})
-							.await
-							.map_err(|_| PartitionError::ClientClosed)?;
+					// Owner decision for ratification: a NEW request made while the remote route
+					// redials fails at once, so it cannot stall Local or reach the new daemon late.
+					// Frames of a request already in flight are dropped; its loss marker ends it as
+					// OutcomeUnknown.
+					if fresh_request {
+						end_fresh_request(&mut routes, frame.request_id);
+						send_error(
+							&client_tx,
+							frame.request_id,
+							omp_proto::env::v1::ProtocolErrorCode::Internal,
+							"remote environment backend is reconnecting",
+						)
+						.await?;
 					}
 					continue;
 				}
@@ -300,10 +305,27 @@ async fn route_reconnecting(
 					}
 					continue;
 				}
-				if backend == Backend::Remote && reconnect.is_some() {
-					// The link was connected when this frame was queued. If it ends before
-					// taking the frame, the closed branch of the remote receiver answers the request.
-					let _ = remote_tx.send_async(frame).await;
+				if backend == Backend::Remote && let Some(reconnect) = reconnect.as_ref() {
+					// Never await here: a stalled remote route must not stop the Local route or
+					// the client drop. A full queue is answered, not waited for.
+					match remote_tx.try_send(frame) {
+						Ok(()) => {},
+						Err(flume::TrySendError::Full(frame)) if fresh_request => {
+							end_fresh_request(&mut routes, frame.request_id);
+							send_error(
+								&client_tx,
+								frame.request_id,
+								omp_proto::env::v1::ProtocolErrorCode::ResourceExhausted,
+								"remote environment backend is saturated",
+							)
+							.await?;
+						},
+						Err(flume::TrySendError::Full(frame)) => {
+							end_in_flight_as_unknown(reconnect, &client_tx, &mut routes, &frame).await?;
+						},
+						// The link ended; its closed branch fails the remote route.
+						Err(flume::TrySendError::Disconnected(_)) => {},
+					}
 				} else {
 					let target = match backend { Backend::Local => &local_tx, Backend::Remote => &remote_tx };
 					target.send_async(frame).await.map_err(|_| PartitionError::BackendClosed { backend: backend.name() })?;
@@ -311,7 +333,10 @@ async fn route_reconnecting(
 			}
 			frame = local_rx.recv_async(), if local_open => {
 				if let Ok(frame) = frame {
-					forward_server_frame(frame, Backend::Local, &client_tx, &mut routes).await?;
+					// The loss marker is the router's own frame, never a backend's.
+					if frame.request_id != LOSS_MARKER {
+						forward_server_frame(frame, Backend::Local, &client_tx, &mut routes).await?;
+					}
 				} else {
 					local_open = false;
 					withdraw_relayed(Backend::Local, &client_tx, &mut routes).await?;
@@ -419,8 +444,81 @@ async fn lose_remote(
 		.invocations
 		.retain(|_, backend| *backend != Backend::Remote);
 	reconnect.remote.discard(lost.iter().copied());
-	reconnect.client.set_loss(Loss::Requests(lost));
+	reconnect.client.push_loss(Loss::Requests(lost));
 	reconnect.remote.acknowledge_loss();
+	client
+		.send_async(ServerFrame { request_id: LOSS_MARKER, ..ServerFrame::default() })
+		.await
+		.map_err(|_| PartitionError::ClientClosed)
+}
+
+/// Forgets the route of a request the router refused before sending it.
+fn end_fresh_request(routes: &mut Routes, request_id: u64) {
+	routes.requests.remove(&request_id);
+	if let Some(invocation) = routes.request_invocations.remove(&request_id) {
+		routes.invocations.remove(&invocation);
+	}
+}
+
+/// Answers request `request_id` with a typed protocol error.
+async fn send_error(
+	client: &Sender<ServerFrame>,
+	request_id: u64,
+	code: omp_proto::env::v1::ProtocolErrorCode,
+	message: &str,
+) -> Result<(), PartitionError> {
+	client
+		.send_async(ServerFrame {
+			request_id,
+			body: Some(server_frame::Body::Error(omp_proto::env::v1::ProtocolError {
+				code: code as i32,
+				message: message.to_owned(),
+				..Default::default()
+			})),
+			..ServerFrame::default()
+		})
+		.await
+		.map_err(|_| PartitionError::ClientClosed)
+}
+
+/// The invocation a follow-up frame belongs to, when its body names one.
+fn frame_invocation(frame: &ClientFrame) -> Option<&str> {
+	match frame.body.as_ref()? {
+		client_frame::Body::ArgText(value) => Some(value.invocation_id.as_str()),
+		client_frame::Body::ArgsCommitted(value) => Some(value.invocation_id.as_str()),
+		client_frame::Body::Interrupt(value) => Some(value.invocation_id.as_str()),
+		client_frame::Body::Admission(value) => Some(value.invocation_id.as_str()),
+		_ => None,
+	}
+}
+
+/// Ends the in-flight remote request a follow-up frame belongs to, because the
+/// bounded remote queue is full and the frame cannot be sent. The caller sees
+/// `OutcomeUnknown`, and no frame of that request reaches a later transport.
+async fn end_in_flight_as_unknown(
+	reconnect: &Reconnect,
+	client: &Sender<ServerFrame>,
+	routes: &mut Routes,
+	frame: &ClientFrame,
+) -> Result<(), PartitionError> {
+	let owner = if frame.request_id != 0 && routes.requests.contains_key(&frame.request_id) {
+		Some(frame.request_id)
+	} else {
+		frame_invocation(frame).and_then(|id| {
+			routes
+				.request_invocations
+				.iter()
+				.find(|(_, invocation)| invocation.as_str() == id)
+				.map(|(request_id, _)| *request_id)
+		})
+	};
+	let Some(request_id) = owner else {
+		// No live request owns the frame: it belongs to a request already ended.
+		return Ok(());
+	};
+	end_fresh_request(routes, request_id);
+	reconnect.remote.discard(std::iter::once(request_id));
+	reconnect.client.push_loss(Loss::Requests(vec![request_id]));
 	client
 		.send_async(ServerFrame { request_id: LOSS_MARKER, ..ServerFrame::default() })
 		.await

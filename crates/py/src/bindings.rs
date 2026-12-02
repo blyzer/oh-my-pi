@@ -1225,6 +1225,20 @@ fn edit_rejection_exception(py: Python<'_>, rejected: &document_pb::TransactionR
 	result.unwrap_or_else(|error| error)
 }
 
+/// Renders an error and its source chain once, at the Python boundary: the
+/// attempt count and the last cause of a stopped reconnect must reach the
+/// caller.
+fn rendered_chain(error: &(dyn std::error::Error + 'static)) -> String {
+	let mut message = error.to_string();
+	let mut source = error.source();
+	while let Some(cause) = source {
+		message.push_str(": ");
+		message.push_str(&cause.to_string());
+		source = cause.source();
+	}
+	message
+}
+
 fn client_error(py: Python<'_>, error: ClientError) -> PyErr {
 	match error {
 		ClientError::EffectsNotAuthorized(protocol) => {
@@ -1246,11 +1260,15 @@ fn client_error(py: Python<'_>, error: ClientError) -> PyErr {
 			};
 			environment_exception(py, kind, &protocol.message)
 		},
+		// A request in flight when its transport dropped: the daemon may or may not have
+		// applied it, and it is never replayed. Distinct from a closed transport.
+		ClientError::OutcomeUnknown { .. } => {
+			environment_exception(py, "OutcomeUnknown", &error.to_string())
+		},
 		ClientError::TransportClosed
 		| ClientError::Transport(_)
-		| ClientError::OutcomeUnknown { .. }
 		| ClientError::ReconnectFailed(_) => {
-			environment_exception(py, "Disconnected", &error.to_string())
+			environment_exception(py, "Disconnected", &rendered_chain(&error))
 		},
 		ClientError::InvalidEnvPath { .. }
 		| ClientError::EnvPathRule { .. }

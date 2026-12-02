@@ -601,13 +601,16 @@ impl ClientInner {
 		let Some(link) = self.link.as_ref() else {
 			return;
 		};
+		// Retire every id before any sender drops: a waiter woken by a dropped sender
+		// must already see its request as unknown, or it reports a closed transport
+		// instead.
 		let lost = self
 			.pending
 			.lock()
 			.extract_if(|request_id, _| retire(*request_id))
-			.map(|(request_id, _)| request_id)
-			.collect::<Vec<u64>>();
-		link.retire(lost.into_iter());
+			.collect::<Vec<(u64, Sender<ServerFrame>)>>();
+		link.retire(lost.iter().map(|(request_id, _)| *request_id));
+		drop(lost);
 		self
 			.edit_repair_scopes
 			.lock()
@@ -2721,6 +2724,15 @@ impl EnvClient {
 		body: client_frame::Body,
 		scope: Option<InvocationScope>,
 	) -> Result<(), ClientError> {
+		if self
+			.inner
+			.link
+			.as_ref()
+			.is_some_and(|link| link.is_failed())
+		{
+			// Reconnecting stopped: the call fails with its typed cause, not a route error.
+			return Err(self.inner.closed_error());
+		}
 		if let Some(scope) = scope.as_ref() {
 			self
 				.inner
