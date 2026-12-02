@@ -31,8 +31,10 @@ pub fn analyze(program: &ast::Program, cwd: &str, root: &str) -> ScriptIr {
 /// An enabled builtin shadows the system command of the same name, so its
 /// option set and write facts may differ from the external program's; a command
 /// name's arm applies only when that name, or `all`, is listed (ADR 0054 D6).
-/// `chmod` and `sd` have such arms: without them they are unclassified
-/// commands, as for [`analyze`], and no other name has one yet.
+/// `all` here selects every arm; the envd admission path expands it first to
+/// the names its build registers (`registered_builtin_names`).
+/// `chmod`, `cp`, `sd` and `tar` have such arms: without them they are
+/// unclassified commands, as for [`analyze`].
 pub fn analyze_with(program: &ast::Program, cwd: &str, root: &str, enabled: &[Str]) -> ScriptIr {
 	let mut analyzer = Analyzer::new(cwd, root, enabled);
 	for list in &program.complete_commands {
@@ -790,17 +792,50 @@ impl<'a> Analyzer<'a> {
 		}
 	}
 
-	/// ADR 0054 slice 6: the enabled `tar` writes its `-c` archive and the `-x`
-	/// directory (the working directory without `-C`), reads its `-t` and `-x`
-	/// archive and the FILE operands of `-c`. Member names given to `-t`/`-x`
-	/// and `-` for stdio are no paths.
+	/// ADR 0054 slice 6: the enabled `tar` is `tar -c|-x|-t [-f ARCHIVE] [-C
+	/// DIRECTORY] [FILE]...`, or an old-style bundle `tar cf ARCHIVE FILE...`
+	/// whose `f` and `C` take the following words in letter order. `-c` writes
+	/// its archive and reads its FILEs; `-t` reads its archive; `-x` reads its
+	/// archive and writes the directory, the working directory without `-C`.
+	/// `-C` is ignored by `-c` and `-t`, as the builtin ignores it. `-` as the
+	/// archive is stdio, and member names given to `-t` or `-x` are no paths.
+	/// The builtin's parser rejects a bundle, so the bundle reading is a
+	/// conservative over-approximation. A missing or conflicting mode is
+	/// unclassified, since the builtin would refuse it.
 	fn tar_operands(&mut self, command: &CommandIr) {
-		let mut mode: Option<char> = None;
+		let mut modes: SmallVec<char, 2> = SmallVec::new();
 		let mut archive: Option<ArgIr> = None;
 		let mut directory: Option<ArgIr> = None;
 		let mut operands: SmallVec<ArgIr, 8> = SmallVec::new();
 		let mut options_done = false;
-		let mut args = command.argv.iter().skip(1);
+		let mut args = command.argv.iter().skip(1).peekable();
+		let bundle = args.next_if(|first| {
+			first.dynamism == 0
+				&& !first.text.as_str().is_empty()
+				&& first
+					.text
+					.as_str()
+					.bytes()
+					.all(|letter| letter.is_ascii_alphabetic())
+		});
+		if let Some(bundle) = bundle {
+			for letter in bundle.text.as_str().chars() {
+				match letter {
+					'c' | 'x' | 't' => modes.push(letter),
+					'f' | 'C' => {
+						let Some(next) = args.next() else {
+							continue;
+						};
+						if letter == 'f' {
+							archive = Some(next.clone());
+						} else {
+							directory = Some(next.clone());
+						}
+					},
+					_ => {},
+				}
+			}
+		}
 		while let Some(arg) = args.next() {
 			let text = arg.text.as_str();
 			if options_done || !text.starts_with('-') || text == "-" {
@@ -813,9 +848,9 @@ impl<'a> Analyzer<'a> {
 					None => (long, None),
 				};
 				match key {
-					"create" => mode = Some('c'),
-					"extract" => mode = Some('x'),
-					"list" => mode = Some('t'),
+					"create" => modes.push('c'),
+					"extract" => modes.push('x'),
+					"list" => modes.push('t'),
 					"file" | "directory" => {
 						let value = match attached {
 							Some(value) => ArgIr { text: Str::from(value), ..arg.clone() },
@@ -835,16 +870,20 @@ impl<'a> Analyzer<'a> {
 			} else {
 				for (at, short) in text.char_indices().skip(1) {
 					match short {
-						'c' => mode = Some('c'),
-						'x' => mode = Some('x'),
-						't' => mode = Some('t'),
+						'c' | 'x' | 't' => modes.push(short),
 						'f' | 'C' => {
-							let value = if at + 1 < text.len() {
-								ArgIr { text: Str::from(&text[at + 1..]), ..arg.clone() }
-							} else {
+							// clap takes the value attached after the letter, past one
+							// leading `=`, or else the next word.
+							let rest = &text[at + 1..];
+							let value = if rest.is_empty() {
 								match args.next() {
 									Some(next) => next.clone(),
 									None => break,
+								}
+							} else {
+								ArgIr {
+									text: Str::from(rest.strip_prefix('=').unwrap_or(rest)),
+									..arg.clone()
 								}
 							};
 							if short == 'f' {
@@ -859,11 +898,15 @@ impl<'a> Analyzer<'a> {
 				}
 			}
 		}
-		let Some(mode) = mode else {
-			return;
+		let mode = match &modes[..] {
+			[mode, rest @ ..] if rest.iter().all(|other| other == mode) => *mode,
+			_ => {
+				self.opaque("unclassified_command");
+				return;
+			},
 		};
 		if let Some(value) = archive.filter(|value| value.text.as_str() != "-") {
-			let access = if mode == 'c' { WRITE } else { READ };
+			let access = if mode == 'c' { WRITE | CREATE } else { READ };
 			self.record_path(self.path(
 				value.text,
 				value.dynamism,
@@ -882,7 +925,7 @@ impl<'a> Analyzer<'a> {
 			self.record_path(self.path(
 				value.text,
 				value.dynamism,
-				WRITE,
+				WRITE | CREATE,
 				"tar",
 				command.index,
 				value.span,
@@ -1579,6 +1622,100 @@ mod tests {
 				.writes
 				.is_empty()
 		);
+	}
+
+	/// ADR 0054 slice 6: `tar -c` writes its archive and reads its operands
+	/// only when enabled; `-` as the archive, a pipe into stdio, and the
+	/// `--create` spelling are covered.
+	#[test]
+	fn tar_arm_create_writes_archive_and_reads_members() {
+		let program = parsed(
+			"tar -cf out.tar src docs; tar -cf - dir; tar --create --file=z.tgz --gzip a b; tar -cf \
+			 - src | tar -xf - -C out",
+		);
+		let off = analyze(&program, "/work", "/work");
+		assert!(off.writes.is_empty(), "{:?}", names_of(&off.writes));
+		assert!(
+			off.opaque
+				.iter()
+				.any(|reason| reason == "unclassified_command")
+		);
+		let enabled = [Str::new_static("tar")];
+		let on = analyze_with(&program, "/work", "/work", &enabled);
+		assert_eq!(names_of(&on.writes), ["out.tar", "z.tgz", "out"]);
+		assert_eq!(names_of(&on.reads), ["src", "docs", "dir", "a", "b", "src"]);
+		assert!(on.opaque.is_empty(), "{:?}", on.opaque);
+	}
+
+	/// ADR 0054 slice 6: `tar -t` reads its archive and writes nothing; member
+	/// names and a stdin archive are no paths.
+	#[test]
+	fn tar_arm_list_reads_archive_only() {
+		let program = parsed("tar -tf b.tar name; tar --list --file=c.tar; tar -tzf -");
+		let enabled = [Str::new_static("tar")];
+		let on = analyze_with(&program, "/work", "/work", &enabled);
+		assert!(on.writes.is_empty(), "{:?}", names_of(&on.writes));
+		assert_eq!(names_of(&on.reads), ["b.tar", "c.tar"]);
+		assert!(on.opaque.is_empty(), "{:?}", on.opaque);
+	}
+
+	/// ADR 0054 slice 6: `tar -x` reads its archive and writes the `-C`
+	/// directory, or the working directory when `-C` is absent; member names
+	/// given to it are no paths.
+	#[test]
+	fn tar_arm_extract_writes_directory_and_reads_archive() {
+		let program = parsed("tar -xf a.tar -C out member; tar -xf a.tar; tar -x -C /etc -f a.tar");
+		let enabled = [Str::new_static("tar")];
+		let on = analyze_with(&program, "/work", "/work", &enabled);
+		assert_eq!(names_of(&on.writes), ["out", ".", "/etc"]);
+		assert_eq!(names_of(&on.reads), ["a.tar", "a.tar", "a.tar"]);
+		assert!(on.writes_outside("/work"));
+		let inside = analyze_with(&parsed("tar -xf a.tar -C out"), "/work", "/work", &enabled);
+		assert!(!inside.writes_outside("/work"));
+	}
+
+	/// ADR 0054 slice 6: an old-style bundle, `tar cf ARCHIVE FILE...`, takes
+	/// the values of its `f` and `C` letters in letter order; `tar xfC` reads
+	/// the archive and writes the directory. Unenabled, it is unclassified.
+	#[test]
+	fn tar_arm_old_style_bundle_takes_values_in_letter_order() {
+		let program = parsed("tar cf out.tar dir; tar xfC a.tar out member; tar tf b.tar");
+		let off = analyze(&program, "/work", "/work");
+		assert!(off.writes.is_empty() && off.reads.is_empty(), "{:?}", off.reads);
+		let enabled = [Str::new_static("tar")];
+		let on = analyze_with(&program, "/work", "/work", &enabled);
+		assert_eq!(names_of(&on.writes), ["out.tar", "out"]);
+		assert_eq!(names_of(&on.reads), ["dir", "a.tar", "b.tar"]);
+		assert!(on.opaque.is_empty(), "{:?}", on.opaque);
+	}
+
+	/// ADR 0054 slice 6: `-f=FILE` and `-cf=/etc/x` take the value after one
+	/// leading `=`, as clap does, so an outside archive stays visible; a
+	/// dynamic archive escapes the root; a missing or conflicting mode is
+	/// unclassified.
+	#[test]
+	fn tar_arm_attached_values_dynamic_archives_and_bad_modes() {
+		let enabled = [Str::new_static("tar")];
+		let inside = analyze_with(&parsed("tar -c -f=out.tar src"), "/work", "/work", &enabled);
+		assert_eq!(names_of(&inside.writes), ["out.tar"]);
+		assert!(!inside.writes_outside("/work"));
+		let escape = analyze_with(&parsed("tar -cf=/etc/x src"), "/work", "/work", &enabled);
+		assert_eq!(names_of(&escape.writes), ["/etc/x"]);
+		assert!(escape.writes_outside("/work"));
+		let dynamic = analyze_with(&parsed("tar -c -f \"$OUT\" src"), "/work", "/work", &enabled);
+		assert_eq!(dynamic.writes.len(), 1, "{:?}", names_of(&dynamic.writes));
+		assert!(dynamic.writes_outside("/work"));
+		for source in ["tar -cx f", "tar -f a.tar"] {
+			let ir = analyze_with(&parsed(source), "/work", "/work", &enabled);
+			assert!(ir.writes.is_empty(), "{source}: {:?}", names_of(&ir.writes));
+			assert!(ir.reads.is_empty(), "{source}: {:?}", names_of(&ir.reads));
+			assert!(
+				ir.opaque
+					.iter()
+					.any(|reason| reason == "unclassified_command"),
+				"{source}"
+			);
+		}
 	}
 
 	fn names_of(paths: &[PathRefIr]) -> Vec<&str> {

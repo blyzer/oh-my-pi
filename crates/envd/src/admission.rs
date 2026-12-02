@@ -778,6 +778,20 @@ fn parse_fault(cause: impl std::fmt::Display) -> String {
 	cause.to_string()
 }
 
+/// The opt-in names this build registers for `enabled` (ADR 0054 D6). `all`
+/// expands to every name offered here, so `tar` is in it only with
+/// `cap-shell-archive` on unix; an explicit name this build does not offer is
+/// dropped. The analyzer's arms follow exactly what the shell registers.
+pub(crate) fn registered_builtin_names(enabled: &[Str]) -> Vec<Str> {
+	if enabled.is_empty() {
+		return Vec::new();
+	}
+	omp_shell_builtins::extra_builtins::<omp_shell::extensions::DefaultShellExtensions>(enabled)
+		.into_iter()
+		.map(|(name, _)| Str::new_static(name))
+		.collect()
+}
+
 /// Parses a shell call's command into [`BashIr`], analysed with the opt-in
 /// builtins `enabled` registered (ADR 0054 D6).
 pub(crate) fn bash_ir(
@@ -797,7 +811,7 @@ pub(crate) fn bash_ir(
 			&program,
 			cwd.to_string_lossy().as_ref(),
 			root.to_string_lossy().as_ref(),
-			enabled,
+			&registered_builtin_names(enabled),
 		)),
 		Err(error) => BashIr {
 			source: command.to_owned(),
@@ -877,7 +891,8 @@ mod tests {
 		ApprovalPosture, ApprovalSource, ApprovalTier, ConfiguredApproval, DynamicAdmission,
 		DynamicAdmissionError, DynamicInvocationSource, Provenance, SandboxState, SandboxUnavailable,
 		apply_admission_patch, bash_ir, call_approval_mode, effective_approval_mode,
-		effects_narrow_or_refuse, github_mutation_targets, resolve_approval,
+		effects_narrow_or_refuse, github_mutation_targets, registered_builtin_names,
+		resolve_approval,
 	};
 	use crate::fetch_host::{FetchHost, NamedFetches};
 
@@ -2262,7 +2277,7 @@ mod tests {
 	/// stay unclassified commands whose writes admission cannot see.
 	#[test]
 	fn admission_leaves_disabled_builtins_unclassified() {
-		for command in ["chmod -R a+w ../x", "sd a b ../x"] {
+		for command in ["chmod -R a+w ../x", "sd a b ../x", "tar -cf ../x.tar src"] {
 			let args = serde_json::json!({ "command": command });
 			let bash = bash_ir("bash", &args, Path::new("/work"), Path::new("/work"), &[]).unwrap();
 			assert!(bash.writes.is_empty(), "{command}: {:?}", bash.writes);
@@ -2327,6 +2342,116 @@ mod tests {
 				assert_eq!(decided.writes, bash.writes, "{command} {enabled:?}");
 			}
 		}
+	}
+
+	/// ADR 0054 slice 6: a gate with `tar` enabled records the `-c` archive or
+	/// the `-x` directory outside the workspace, in the query and the decided
+	/// call, like the other enabled builtins. Where the shell does not register
+	/// `tar` (no `cap-shell-archive`, or off unix) it stays unclassified under
+	/// both `tar` and `all`; enabling other names leaves it alone.
+	#[tokio::test]
+	async fn admission_records_enabled_tar_outside_writes() {
+		let offered = cfg!(all(unix, feature = "cap-shell-archive"));
+		for enabled in [["tar"].as_slice(), &["all"]] {
+			let enabled: Arc<[Str]> = enabled.iter().copied().map(Str::new_static).collect();
+			for command in ["tar -cf ../x.tar src", "tar -xf a.tar -C ../x"] {
+				let args = serde_json::json!({ "command": command });
+				let bash =
+					bash_ir("bash", &args, Path::new("/work"), Path::new("/work"), &enabled).unwrap();
+				if !offered {
+					assert!(bash.writes.is_empty(), "{command} {enabled:?}: {:?}", bash.writes);
+					assert!(
+						bash
+							.opaque
+							.iter()
+							.any(|reason| reason == "unclassified_command"),
+						"{command} {enabled:?}: {:?}",
+						bash.opaque
+					);
+					continue;
+				}
+				assert!(
+					bash.writes.iter().any(|write| write.outside_workspace),
+					"{command} {enabled:?}: {:?}",
+					bash.writes
+				);
+				assert!(bash.opaque.is_empty(), "{command} {enabled:?}: {:?}", bash.opaque);
+
+				let raw = serde_json::to_vec(&args).unwrap();
+				let mut prompting = AdmissionGate::with_policy(
+					sf!("call"),
+					sf!("bash"),
+					Duration::from_secs(1),
+					ApprovalPolicy::Prompt,
+				)
+				.with_enabled_builtins(Arc::clone(&enabled));
+				let query = prompting
+					.finalize(&raw, Path::new("/work"), Path::new("/work"))
+					.expect("valid arguments")
+					.expect("a prompting gate asks the policy");
+				assert_eq!(query.bash.as_ref(), Some(&bash), "{command} {enabled:?}");
+
+				let mut gate = AdmissionGate::with_policy(
+					sf!("call"),
+					sf!("bash"),
+					Duration::from_secs(1),
+					ApprovalPolicy::Allow,
+				)
+				.with_enabled_builtins(Arc::clone(&enabled));
+				gate
+					.finalize(&raw, Path::new("/work"), Path::new("/work"))
+					.expect("valid arguments");
+				let AdmissionDecision::Allowed { bash: Some(decided), .. } =
+					gate.decide(Path::new("/work"), Path::new("/work")).await
+				else {
+					panic!("{command}: an allowed shell call carries its BashIr");
+				};
+				assert_eq!(decided.writes, bash.writes, "{command} {enabled:?}");
+			}
+		}
+		let others: Arc<[Str]> = ["chmod", "sd", "cp"]
+			.iter()
+			.copied()
+			.map(Str::new_static)
+			.collect();
+		let args = serde_json::json!({ "command": "tar -cf ../x.tar src" });
+		let bash = bash_ir("bash", &args, Path::new("/work"), Path::new("/work"), &others).unwrap();
+		assert!(bash.writes.is_empty(), "{:?}", bash.writes);
+		assert!(
+			bash
+				.opaque
+				.iter()
+				.any(|reason| reason == "unclassified_command"),
+			"{:?}",
+			bash.opaque
+		);
+	}
+
+	/// ADR 0054 D6: the enabled names are what this build registers. `all`
+	/// expands to every offered name (so `tar` only with the feature on unix),
+	/// and an explicit `tar` is dropped in a build that does not offer it.
+	#[test]
+	fn registered_builtin_names_follow_this_build() {
+		let tar = cfg!(all(unix, feature = "cap-shell-archive"));
+		let expand = |enabled: &[&str]| -> Vec<String> {
+			let enabled: Vec<Str> = enabled.iter().map(|name| Str::from(*name)).collect();
+			registered_builtin_names(&enabled)
+				.iter()
+				.map(|name| name.as_str().to_owned())
+				.collect()
+		};
+		let all = expand(&["all"]);
+		assert_eq!(all.iter().any(|name| name.as_str() == "tar"), tar, "{all:?}");
+		assert_eq!(all.iter().any(|name| name.as_str() == "chmod"), cfg!(unix), "{all:?}");
+		assert_eq!(
+			expand(&["tar"]),
+			if tar {
+				vec!["tar".to_owned()]
+			} else {
+				Vec::new()
+			}
+		);
+		assert!(expand(&[]).is_empty());
 	}
 
 	#[test]
