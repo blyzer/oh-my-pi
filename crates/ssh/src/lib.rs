@@ -54,6 +54,9 @@ const INTERACTIVE_CHANNEL_CAPACITY: usize = 16;
 const FORWARD_ERROR_CAPACITY: usize = 8;
 const MAX_FORWARD_CONNECTIONS: usize = 16;
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod test_support;
+
 /// A configured native SSH host.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1697,6 +1700,47 @@ mod tests {
 			.upsert(&paths.user, sf!("build"), host)
 			.expect("a user file is written through its owner's link");
 		assert!(outside.join("hosts.toml").is_file());
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn streamlocal_forward_round_trips_through_the_ssh_host() {
+		use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+		let scratch = tempfile::tempdir().expect("scratch directory");
+		let remote = scratch.path().join("remote.sock");
+		let upstream = tokio::net::UnixListener::bind(&remote).expect("remote socket");
+		let echo = tokio::spawn(async move {
+			let (peer, _) = upstream.accept().await.expect("accept");
+			let (mut reader, mut writer) = tokio::io::split(peer);
+			let _ = tokio::io::copy(&mut reader, &mut writer).await;
+		});
+		let host = crate::test_support::spawn()
+			.await
+			.expect("in-process ssh host");
+		let service =
+			crate::test_support::fixture_service(host.addr, scratch.path()).expect("fixture service");
+		let local = scratch.path().join("local.sock");
+		let forward = service
+			.local_streamlocal_forward(
+				crate::test_support::FIXTURE_ALIAS,
+				&local,
+				remote.to_str().expect("utf-8 path"),
+			)
+			.await
+			.expect("streamlocal forward");
+		let mut stream = tokio::net::UnixStream::connect(forward.path())
+			.await
+			.expect("local socket");
+		stream
+			.write_all(b"ping")
+			.await
+			.expect("write through the forward");
+		let mut echoed = [0_u8; 4];
+		stream.read_exact(&mut echoed).await.expect("read the echo");
+		assert_eq!(&echoed, b"ping");
+		drop(stream);
+		forward.close().await.expect("forward closes");
+		echo.abort();
 	}
 
 	#[cfg(unix)]

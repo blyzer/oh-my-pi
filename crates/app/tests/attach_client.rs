@@ -39,12 +39,14 @@ fn registered(sessions: &SessionRegistry, id: &'static str, root: &Path) {
 
 fn args(session: Option<&str>) -> AttachArgs {
 	AttachArgs {
-		session: session.map(Str::new),
-		observe: true,
-		socket:  None,
-		resume:  None,
-		json:    false,
-		project: None,
+		session:       session.map(Str::new),
+		observe:       true,
+		socket:        None,
+		resume:        None,
+		json:          false,
+		project:       None,
+		via:           None,
+		remote_socket: None,
 	}
 }
 

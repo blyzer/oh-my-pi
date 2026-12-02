@@ -9,6 +9,12 @@ repository.workspace = true
 description = "Native SSH and SFTP sessions and the configured-host authority"
 readme = "README.md"
 
+# Exposes `omp_ssh::test_support`: an in-process SSH host that forwards
+# `direct-streamlocal@openssh.com` channels to local Unix sockets. Adds no
+# dependencies; it exists so other crates' tests can dial the forwarder.
+[features]
+test-support = []
+
 [dependencies]
 flume.workspace = true
 omp-core.workspace = true
