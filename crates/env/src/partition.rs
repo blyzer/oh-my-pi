@@ -311,7 +311,8 @@ async fn route_reconnecting(
 				if backend == Backend::Remote && let Some(reconnect) = reconnect.as_ref() {
 					// Never await here: a stalled remote route must not stop the Local route or
 					// the client drop. A full queue is answered, not waited for.
-					let control = is_control_frame(&frame);
+					// A NEW request is never control: it must not take the reserved slots.
+					let control = !fresh_request && is_control_frame(&frame);
 					let limit = if control { LINK_CAPACITY } else { LINK_CAPACITY - CONTROL_RESERVE };
 					let queued = if remote_tx.len() < limit {
 						remote_tx.try_send(frame)
@@ -347,7 +348,18 @@ async fn route_reconnecting(
 							.await?;
 						},
 						Err(flume::TrySendError::Full(frame)) => {
-							end_in_flight_as_unknown(reconnect, &client_tx, &mut routes, &frame).await?;
+							if !end_in_flight_as_unknown(reconnect, &client_tx, &remote_tx, &mut routes, &frame).await? {
+								// The Cancel of the ended request cannot be queued: the remote route fails with
+								// the typed control error, as for any control frame.
+								reconnect.remote.fail(ReconnectFailure::ControlQueueFull);
+								remote_tx = dead_sender();
+								if let Some(failure) = reconnect.remote.failure() {
+									reconnect.client.fail_shared(failure);
+								}
+								lose_remote(reconnect, &client_tx, &mut routes).await?;
+								remote_open = false;
+								withdraw_relayed(Backend::Remote, &client_tx, &mut routes).await?;
+							}
 						},
 						// The link ended; its closed branch fails the remote route.
 						Err(flume::TrySendError::Disconnected(_)) => {},
@@ -478,12 +490,20 @@ async fn lose_remote(
 		.map_err(|_| PartitionError::ClientClosed)
 }
 
-/// Owner-less frames: a cancel, a revoke, an interrupt, or an answer to a
-/// query. They carry no response route, so losing one loses an effect no caller
-/// sees.
+/// Control frames take the reserved queue slots, and a control frame that
+/// cannot be queued fails the remote route. Every frame kind is control by
+/// default, so a new kind is never silently droppable. The only data frames are
+/// the stream chunks whose loss ends their request as OutcomeUnknown with a
+/// Cancel on the live daemon (see `end_in_flight_as_unknown`).
 fn is_control_frame(frame: &ClientFrame) -> bool {
-	matches!(frame.body, Some(client_frame::Body::Cancel(_) | client_frame::Body::Interrupt(_)))
-		|| !opens_response_route(frame)
+	!matches!(
+		frame.body,
+		Some(
+			client_frame::Body::ArgText(_)
+				| client_frame::Body::ArgsCommitted(_)
+				| client_frame::Body::BlobPutChunk(_)
+		)
+	)
 }
 
 /// A sender whose receiver is already gone. Replacing the router's sender with
@@ -563,9 +583,10 @@ fn frame_invocation(frame: &ClientFrame) -> Option<&str> {
 async fn end_in_flight_as_unknown(
 	reconnect: &Reconnect,
 	client: &Sender<ServerFrame>,
+	remote_tx: &Sender<ClientFrame>,
 	routes: &mut Routes,
 	frame: &ClientFrame,
-) -> Result<(), PartitionError> {
+) -> Result<bool, PartitionError> {
 	let owner = if frame.request_id != 0 && routes.requests.contains_key(&frame.request_id) {
 		Some(frame.request_id)
 	} else {
@@ -579,15 +600,33 @@ async fn end_in_flight_as_unknown(
 	};
 	let Some(request_id) = owner else {
 		// No live request owns the frame: it belongs to a request already ended.
-		return Ok(());
+		return Ok(true);
 	};
+	// The daemon never saw this frame and keeps running the request on this live
+	// connection, so the request is cancelled there. The Cancel is granted past
+	// retirement; a loss clears the grant, so it never reaches a new connection.
+	// If it cannot be queued, the caller fails the route.
+	reconnect.remote.grant_cancel(request_id);
+	let cancel = ClientFrame {
+		request_id: 0,
+		body: Some(client_frame::Body::Cancel(omp_proto::env::v1::CancelRequest {
+			target: Some(omp_proto::env::v1::cancel_request::Target::TargetRequestId(request_id)),
+			..Default::default()
+		})),
+		scope: frame.scope.clone(),
+		..ClientFrame::default()
+	};
+	if remote_tx.try_send(cancel).is_err() {
+		return Ok(false);
+	}
 	end_fresh_request(routes, request_id);
 	reconnect.remote.discard(std::iter::once(request_id));
 	reconnect.client.push_loss(Loss::Requests(vec![request_id]));
 	client
 		.send_async(ServerFrame { request_id: LOSS_MARKER, ..ServerFrame::default() })
 		.await
-		.map_err(|_| PartitionError::ClientClosed)
+		.map_err(|_| PartitionError::ClientClosed)?;
+	Ok(true)
 }
 
 /// Withdraws every open approval and reflection query that `backend` raised.
