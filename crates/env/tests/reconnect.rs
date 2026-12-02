@@ -887,7 +887,18 @@ async fn a_request_ended_by_saturation_is_cancelled_on_the_live_daemon() {
 
 	let mut owner_id = None;
 	let mut cancelled = false;
+	let mut seen = Vec::new();
 	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(50), remote.recv()).await {
+		seen.push(format!(
+			"{}:{}",
+			frame.request_id,
+			frame.body.as_ref().map_or("none", |body| match body {
+				client_frame::Body::InvokeTool(_) => "invoke",
+				client_frame::Body::ArgsCommitted(_) => "args",
+				client_frame::Body::Cancel(_) => "cancel",
+				_ => "other",
+			})
+		));
 		match frame.body {
 			Some(client_frame::Body::InvokeTool(request))
 				if request.invocation_id == "saturated-owner" =>
@@ -908,7 +919,10 @@ async fn a_request_ended_by_saturation_is_cancelled_on_the_live_daemon() {
 	}
 	assert!(
 		owner_id.is_some() && cancelled,
-		"the daemon kept running the saturated request: no Cancel reached the live connection"
+		"the daemon kept running the saturated request: no Cancel reached the live connection \
+		 (owner {owner_id:?}; {} frames: {:?})",
+		seen.len(),
+		seen.iter().rev().take(6).collect::<Vec<_>>()
 	);
 }
 
