@@ -15,7 +15,7 @@ CONFIG = ROOT / ".github/ci-job-paths.json"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CI_JOBS = {"format", "format_rust", "protobuf", "lintx_ratchet", "runtime_spec",
            "extensions_conformance", "licenses", "rust", "lint_macos", "lint_linux",
-           "p9_p10_linux", "p7_linux", "remote_linux", "affected"}
+           "p9_p10_linux", "p7_linux", "remote_linux", "affected", "tla_model"}
 JOB_KEYS = {"ci": CI_JOBS, "codeql": {"codeql_actions", "codeql_python", "codeql_javascript", "codeql_rust"},
             "p8": {"p8_macos", "p8_linux"}}
 

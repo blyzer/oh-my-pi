@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CI = ROOT / ".github/workflows/ci.yml"
 SCOPED_JOBS = {
-    "format", "protobuf", "lintx_ratchet", "runtime_spec", "extensions_conformance",
+    "format", "protobuf", "lintx_ratchet", "runtime_spec", "extensions_conformance", "tla_model",
     "licenses", "rust", "lint_macos", "lint_linux", "p9_p10_linux", "p7_linux",
     "remote_linux", "affected",
 }
