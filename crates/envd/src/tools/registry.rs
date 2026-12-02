@@ -1685,6 +1685,7 @@ pub(crate) fn production_registry<
 		ask_presenter,
 		content,
 		selected_roster,
+		config_context,
 	} = bridges;
 	let roster = resolve_roster(selected_roster);
 	exec.configure_sandbox(sandbox_settings, workspace.root());
@@ -1802,6 +1803,12 @@ pub(crate) fn production_registry<
 		resolvers,
 		prelude,
 	} = environment.finish();
+	super::config_mount::mount_config_device(
+		&mut registry,
+		config_context.as_ref(),
+		dyn_installed,
+		con,
+	)?;
 	register_session_workers(&mut registry, workers, policy)?;
 	let registry = Arc::new(registry);
 	catalog

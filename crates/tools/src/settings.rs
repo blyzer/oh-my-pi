@@ -368,6 +368,11 @@ omp_con::var! {
 			"legacy.path": "fetch.enabled",
 		},
 	};
+	/// Mount the read-only `config` device behind `dyn` for the top-level session (ADR 0058 C1).
+	pub static SV_CONFIG_DEVICE_ENABLED = sv_config_device_enabled: bool {
+		default: false,
+		flags: archive | readonly,
+	};
 	/// Resize large images to 2000x2000 max for better model compatibility.
 	pub static SV_IMAGES_AUTO_RESIZE = sv_images_auto_resize: bool {
 		default: true,

@@ -175,6 +175,32 @@ impl Layers {
 			.or_else(|| self.archive.get(name))
 	}
 
+	/// The layer [`Self::effective`] reads `name` from; `None` means the
+	/// registration default applies.
+	pub(crate) fn effective_origin(&self, name: &str) -> Option<Origin> {
+		if let Some(layer) = self
+			.engagements
+			.iter()
+			.rev()
+			.find(|layer| layer.values.contains_key(name))
+		{
+			return Some(Origin::Engagement(layer.id));
+		}
+		if self.session.contains_key(name) {
+			return Some(Origin::Session);
+		}
+		if self.class.contains_key(name) {
+			return Some(Origin::Class);
+		}
+		if self.inherited.contains_key(name) {
+			return Some(Origin::Inherited);
+		}
+		if self.project.contains_key(name) {
+			return Some(Origin::Project);
+		}
+		self.archive.contains_key(name).then_some(Origin::Archive)
+	}
+
 	/// [`Self::effective`] with every engagement layer popped: what the user,
 	/// class, inherited, project, and archive layers say.
 	pub(crate) fn below_engagements(&self, name: &str) -> Option<&Value> {

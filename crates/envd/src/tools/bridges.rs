@@ -113,6 +113,11 @@ pub struct RegistryBridges {
 	/// production roster explicitly. A test crate adds a
 	/// [`omp_tools::roster::RosterExtension`].
 	pub selected_roster:        Option<omp_tools::roster::SelectedRoster>,
+	/// Settings context the read-only `config` device reads (ADR 0058 C1).
+	///
+	/// `None` leaves the device unmounted whatever `sv_config_device_enabled`
+	/// says.
+	pub config_context:         Option<Arc<omp_con::Ctx>>,
 }
 
 /// Builds the command credential executor from the live Environment client.
