@@ -41,6 +41,17 @@ REAPI client handles the gRPC communication.
 | `sv_exec_remote_fixed_properties` | `workload-isolation-type=oci` | Platform property |
 | `sv_exec_remote_profile` | `operator` | Profile name |
 
+## Delegate Declaration
+
+The manifest declares the delegate as the tool key `exec@buildbuddy.1` (`omp.toml`,
+`[[declarations]]` with `id = "exec"`). Core reads the family `buildbuddy` and the
+revision `1` from that key (`DelegateParent`, `crates/driver/src/delegated_backend.rs`).
+The profile table above names `operator` (REAPI path). Set `sv_exec_remote_profile`
+to `buildbuddy` to select this delegate: a profile selects the admitted parent whose
+family equals its name. Core names no vendor, so another extension declares its own
+`exec@<family>.<rev>` key and is selected the same way. If two admitted extensions
+declare the same family, the first one wins; core does not refuse the duplicate yet.
+
 ## Delegate Operations
 
 | Operation | Returns | Safe to repeat |

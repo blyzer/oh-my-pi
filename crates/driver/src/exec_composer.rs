@@ -37,7 +37,7 @@ use tracing::Instrument as _;
 use crate::{
 	bridges::CommandCredentials,
 	cfg::CfgFiles,
-	delegated_backend::{DelegatedBackend, DelegatedRun},
+	delegated_backend::{DelegateParent, DelegatedBackend, DelegatedRun},
 	workspace_trust::evaluate_workspace,
 };
 
@@ -400,15 +400,13 @@ pub struct PreparedExecution {
 
 const BACKEND_NAME: &str = "remote";
 const INSTANCE: &str = "";
-/// Profile name that selects the delegated (extension-based) backend.
-const DELEGATED_PROFILE: &str = "buildbuddy";
 
 /// A backend connected to either REAPI or a delegated extension.
 ///
 /// The profile name from [`SV_EXEC_REMOTE_PROFILE`] determines which variant
-/// is created. When the profile is `"buildbuddy"`, the delegated backend
-/// using extension device operations is used. Otherwise the REAPI backend
-/// is used.
+/// is created. When it is the family of an admitted extension's `exec` parent
+/// ([`DelegateParent`]), the delegated backend using that extension's device
+/// operations is used. Otherwise the REAPI backend is used.
 pub enum ComposedBackend {
 	/// Standard REAPI gRPC backend.
 	Reapi(ReapiBackend<EnvironmentInputs>),
@@ -651,8 +649,18 @@ impl ExecutionSettings {
 	/// so resolving `sv_exec_remote_credential` for it would read a secret only
 	/// to drop it.
 	#[must_use]
-	pub fn needs_operator_credential(&self) -> bool {
-		self.profile_name() != DELEGATED_PROFILE
+	pub fn needs_operator_credential(&self, parents: &[DelegateParent]) -> bool {
+		self.delegate(parents).is_none()
+	}
+
+	/// The admitted delegate this destination's profile selects: the `exec`
+	/// parent in `parents` whose family is the profile name. `None` selects
+	/// REAPI.
+	#[must_use]
+	pub fn delegate<'a>(&self, parents: &'a [DelegateParent]) -> Option<&'a DelegateParent> {
+		parents
+			.iter()
+			.find(|parent| parent.family() == self.profile_name())
 	}
 
 	#[allow(dead_code)]
@@ -808,6 +816,9 @@ impl ExecutionSettings {
 
 	/// Connects the generic backend after the caller authorizes the destination.
 	///
+	/// `parents` are the admitted extensions' `exec` parents. The one whose
+	/// family is the profile name serves the run through its device operations.
+	///
 	/// # Errors
 	///
 	/// Returns a typed profile, transport, authentication, or capability error.
@@ -816,13 +827,14 @@ impl ExecutionSettings {
 		environment: EnvClient,
 		pins: &RepoPins,
 		credential: Option<Credential>,
+		parents: &[DelegateParent],
 	) -> Result<ComposedBackend, RemoteError> {
 		self.require_accepted()?;
-		// Check if the profile indicates a delegated backend
-		if self.profile_name() == DELEGATED_PROFILE {
+		if let Some(parent) = self.delegate(parents) {
 			// The credential is not handed on: the extension's HTTP requests name
 			// the provider and the host places the header at egress (ADR 0075 S4).
-			let backend = DelegatedBackend::new(environment, BackendId::new_static(BACKEND_NAME));
+			let backend =
+				DelegatedBackend::new(environment, BackendId::new_static(BACKEND_NAME), parent);
 			return Ok(ComposedBackend::Delegated(backend));
 		}
 		let credential = credential.ok_or(RemoteError::MissingCredential)?;
@@ -1214,17 +1226,60 @@ mod tests {
 	}
 
 	#[test]
-	fn only_a_delegated_profile_skips_the_operator_credential() {
+	fn only_a_profile_an_admitted_parent_names_skips_the_operator_credential() {
 		let ctx = context("grpcs://example.com");
-		for (profile, needed) in [("reapi", true), ("operator", true), ("buildbuddy", false)] {
+		let admitted = [DelegateParent::new("acme", 1)];
+		for (profile, parents, needed) in [
+			("reapi", &admitted[..], true),
+			("operator", &admitted[..], true),
+			("acme", &admitted[..], false),
+			("acme", &[][..], true),
+		] {
 			SV_EXEC_REMOTE_PROFILE.set(&ctx, Str::new(profile)).unwrap();
 			let settings = ExecutionSettings::generic(&ctx).unwrap();
 			assert_eq!(
-				settings.needs_operator_credential(),
+				settings.needs_operator_credential(parents),
 				needed,
 				"profile {profile}: the host resolves sv_exec_remote_credential only when it sends it"
 			);
 		}
+	}
+
+	/// The shipped `buildbuddy` extension is still selected by the profile name
+	/// operators set, and its device calls carry the revision core used to
+	/// spell. Both now come from its manifest key, not from core.
+	#[test]
+	fn the_shipped_delegate_extension_keeps_its_profile_and_revision() {
+		use crate::discovery::native::{
+			NativeAdmissionOptions, NativeLoadMode, admit_native_extensions,
+		};
+
+		let root =
+			std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/buildbuddy");
+		let tree = tempfile::tempdir().expect("tree");
+		let admitted = admit_native_extensions(tree.path(), tree.path(), NativeAdmissionOptions {
+			explicit_roots:    std::slice::from_ref(&root),
+			mode:              NativeLoadMode::ExplicitOnly,
+			include_workspace: false,
+			setting_overrides: &[],
+			disabled:          &[],
+		})
+		.expect("the shipped extension is admitted");
+		let specs = admitted
+			.into_iter()
+			.map(|extension| extension.spec)
+			.collect::<Vec<_>>();
+		let parents = DelegateParent::declared_by(&specs);
+		let ctx = context("grpcs://example.com");
+		SV_EXEC_REMOTE_PROFILE
+			.set(&ctx, Str::new_static("buildbuddy"))
+			.unwrap();
+		let settings = ExecutionSettings::generic(&ctx).unwrap();
+		let parent = settings
+			.delegate(&parents)
+			.expect("the operator's profile selects the shipped delegate");
+		assert_eq!(parent.revision().as_str(), "buildbuddy.1");
+		assert!(!settings.needs_operator_credential(&parents));
 	}
 
 	#[test]
