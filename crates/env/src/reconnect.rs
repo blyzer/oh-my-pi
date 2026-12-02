@@ -332,10 +332,6 @@ pub(crate) struct Link {
 	failed:   AtomicBool,
 	/// Refusals the router recorded for new requests, taken by each caller.
 	refusals: Mutex<FastHashMap<u64, Refusal>>,
-	/// Cancels the router queued for requests it ended on the live connection. A
-	/// retired request's Cancel passes the link filter only when granted; a loss
-	/// clears every grant, so no grant reaches a new connection.
-	granted:  Mutex<FastHashSet<u64>>,
 	/// Loss markers the consumer has applied; the link waits here for its own.
 	applied:  watch::Sender<u64>,
 	/// Why reconnecting stopped, once it has.
@@ -352,7 +348,6 @@ impl Link {
 			losses: Mutex::new(VecDeque::new()),
 			failed: AtomicBool::new(false),
 			refusals: Mutex::new(FastHashMap::default()),
-			granted: Mutex::new(FastHashSet::default()),
 			applied: watch::channel(0).0,
 			failure: Mutex::new(None),
 		})
@@ -370,25 +365,6 @@ impl Link {
 
 	pub(crate) fn is_connected(&self) -> bool {
 		matches!(*self.status.borrow(), LinkStatus::Connected { .. })
-	}
-
-	/// Grants the Cancel the router queues for request `request_id` on the live
-	/// connection, past its retirement.
-	pub(crate) fn grant_cancel(&self, request_id: u64) {
-		self.granted.lock().insert(request_id);
-	}
-
-	/// Takes the grant of a Cancel frame, if one was made for its target.
-	pub(crate) fn take_granted_cancel(&self, frame: &ClientFrame) -> bool {
-		let Some(client_frame::Body::Cancel(cancel)) = frame.body.as_ref() else {
-			return false;
-		};
-		let Some(omp_proto::env::v1::cancel_request::Target::TargetRequestId(request_id)) =
-			cancel.target.as_ref()
-		else {
-			return false;
-		};
-		self.granted.lock().remove(request_id)
 	}
 
 	/// Drops later frames of requests a lost transport took with it, without an
@@ -554,9 +530,6 @@ impl LinkTask {
 			// marker follows them and the consumer retires in arrival order.
 			epoch += 1;
 			link.set_status(LinkStatus::Reconnecting { epoch, attempt: 0 });
-			// A grant is for the connection it was made on: a lost connection takes its
-			// grants with it, so no queued Cancel reaches the next one.
-			link.granted.lock().clear();
 			link.push_loss(Loss::All);
 			if responses.send_async(loss_marker()).await.is_err() {
 				return;
@@ -619,7 +592,7 @@ async fn forward_requests(
 	hello: &mut Option<ClientFrame>,
 ) -> Flow {
 	while let Ok(frame) = requests.recv_async().await {
-		if link.is_retired(&frame) && !link.take_granted_cancel(&frame) {
+		if link.is_retired(&frame) {
 			continue;
 		}
 		if hello.is_none()
