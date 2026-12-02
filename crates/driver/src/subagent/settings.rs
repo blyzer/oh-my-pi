@@ -100,7 +100,7 @@ omp_con::var! {
 	/// Current child depth, seeded into descendants and advanced by the spawner.
 	pub static SV_TASK_RECURSION_DEPTH = sv_task_recursion_depth: u32 {
 		default: 0,
-		flags: session,
+		flags: readonly,
 	};
 	/// How many levels deep subagents can spawn their own subagents.
 	pub static SV_TASK_MAX_RECURSION_DEPTH = sv_task_max_recursion_depth: i32 {

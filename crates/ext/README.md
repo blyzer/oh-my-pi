@@ -20,7 +20,8 @@ sits below both and can be reasoned about as data in, data out.
   `^[a-z][a-z0-9+.-]*$`, at most 64 bytes), unique after lowercasing, at most
   32 per manifest; `SchemeDeclarations::claim` refuses an unclaimed name.
   Built-in wire names are refused in `omp-py`, which packs the URL vocabulary.
-  Claims bind at FREEZE (S2). subagent_writable is read from the authenticated manifest at fold (ADR 0050, second amendment).
+  Claims bind at FREEZE (S2). subagent_writable is read from the authenticated
+  manifest at fold (ADR 0050, second amendment).
 - `trust`: signature verification, trust tiers, and the local grant file
   (`<data>/ext/grants.toml`), including operator approvals of plugin-launched
   commands and workspace trust rows. Every write is a locked read-modify-write

@@ -4489,6 +4489,9 @@ mod tests {
 			.expect("fold");
 		assert!(generation.subagent_writable("widget://item"));
 		assert!(!generation.subagent_writable("gadget://item"));
+		// Fail closed: declared names are lowercase, so an uppercase spelling is
+		// refused.
+		assert!(!generation.subagent_writable("WIDGET://item"));
 	}
 
 	use super::*;

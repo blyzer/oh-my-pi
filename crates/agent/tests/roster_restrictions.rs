@@ -258,9 +258,6 @@ async fn vibe_bind_and_user_allowlist_refuse_with_their_own_reason() {
 	assert!(journal.contains("\"rules\":[\"sv_tools\"]"), "{journal}");
 }
 
-/// A subagent spawned under plan mode carries the read-only ceiling: it never
-/// sees or runs a mutating tool, even when its own allowlist names one, and
-/// its `hub` stays off processes. The plan file belongs to the parent alone.
 /// ADR 0050, second amendment: the composition's recursion depth reaches the
 /// restrictions every tool call carries, so the environment can gate it. A
 /// kernel without the depth hands depth 0. Mutation check: dropping the
@@ -286,6 +283,9 @@ async fn the_kernels_recursion_depth_reaches_every_invocation() {
 	}
 }
 
+/// A subagent spawned under plan mode carries the read-only ceiling: it never
+/// sees or runs a mutating tool, even when its own allowlist names one, and
+/// its `hub` stays off processes. The plan file belongs to the parent alone.
 #[tokio::test]
 async fn a_read_only_subagent_cannot_write_whatever_its_allowlist_says() {
 	let temp = tempfile::tempdir().expect("tempdir");

@@ -11,9 +11,7 @@ use omp_tools::read::{
 };
 use parking_lot::RwLock;
 
-use crate::{
-	CallerDepth, HostResources, HostUriJudgment, SubagentWriteRefused, admit_write_caller,
-};
+use crate::{CallerDepth, HostResources, HostUriJudgment, admit_write_caller};
 
 static BROKER: RwLock<Option<Weak<dyn HostResources>>> = RwLock::new(None);
 
@@ -152,21 +150,18 @@ fn live_read_target(
 	Ok((url, effective))
 }
 
-/// Applies the subagent caller gate to a write of uri, before it is dispatched
-/// (ADR 0050, second amendment).
-pub(crate) fn admit_caller(uri: &str, caller: CallerDepth) -> Result<(), SubagentWriteRefused> {
-	let broker = BROKER.read().as_ref().and_then(Weak::upgrade);
-	admit_write_caller(broker.as_deref(), uri, caller)
-}
-
 /// Routes one whole-resource write through the same declared generation.
-pub(crate) async fn write(uri: &str, content: String) -> Result<u64, Str> {
+pub(crate) async fn write(uri: &str, content: String, caller: CallerDepth) -> Result<u64, Str> {
 	let byte_len = content.len() as u64;
 	let broker = BROKER
 		.read()
 		.as_ref()
 		.and_then(Weak::upgrade)
 		.ok_or_else(|| Str::new_static("RPC host resource authority is unavailable."))?;
+	// The gate and the write share this one snapshot, so no caller can admit
+	// against one authority and write to another (ADR 0050, second amendment).
+	admit_write_caller(Some(broker.as_ref()), uri, caller)
+		.map_err(|refused| Str::from(refused.to_string()))?;
 	broker.resolve_write(uri, content).await?;
 	Ok(byte_len)
 }

@@ -118,7 +118,13 @@ client and framing boundary; it does not contain an alternate host.
   `body=$(curl -s URL); echo "$body"`), a scheme-less host argument
   (`curl -s example.com`), nor a quiet client that bypasses the proxy under
   `scoped`.
-- Declared-scheme caller gate (ADR 0050, second amendment): tool_url::scheme_generation::admit_write_caller runs in DocumentHost::write_resource before host::write. The caller depth is the connection's announced recursion_depth (ToolRestrictions field 8): a connection without the recursion-depth capability, and every extension connection, is depth-unknown; an absent field on an announcing connection is 0. A refused write is SubagentWriteRefused, a write fault.
+- Declared-scheme caller gate (ADR 0050, second amendment): tool_url::host::write runs
+  admit_write_caller on the same broker snapshot it writes to, before resolve_write.
+  DocumentHost::write_resource calls it with the invocation's caller depth. The depth
+  is the connection's announced recursion_depth (ToolRestrictions field 8): a
+  connection without the recursion-depth capability, and every extension connection,
+  is depth-unknown; an absent field on an announcing connection is 0. A refused write
+  is SubagentWriteRefused, a write fault.
 - `approval_relay` carries a daemon command's sandbox amendment prompt to the
   session that issued the command, and answers it there. The
   daemon's host binds no approval route; an attached session advertises

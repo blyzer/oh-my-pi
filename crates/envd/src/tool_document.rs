@@ -1691,7 +1691,7 @@ impl WriteDocuments for DocumentHost {
 	) -> Result<Option<ResourceMutationReceipt>, WriteCommitError> {
 		use super::{
 			tool_url::{
-				host::{admit_caller, write},
+				host::write,
 				vault::{parse_resource, vault_fault, vault_url_fault},
 			},
 			vault::ObsidianOperation,
@@ -1814,8 +1814,7 @@ impl WriteDocuments for DocumentHost {
 			},
 			MutationCapability::Attachment => return Ok(None),
 			MutationCapability::Host => {
-				admit_caller(&request.uri, write_scope::caller()).map_err(write_rejected)?;
-				write(&request.uri, request.content.to_string())
+				write(&request.uri, request.content.to_string(), write_scope::caller())
 					.await
 					.map_err(write_rejected)?;
 				NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed)
