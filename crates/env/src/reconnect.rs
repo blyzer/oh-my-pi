@@ -1,0 +1,648 @@
+//! Bounded automatic reconnect for environment frame transports.
+//!
+//! ADR 0045's 2026-12-02 amendment makes the envd client reconnect on its own,
+//! with bounded retries. A reconnecting client dials through an
+//! [`EnvConnector`]. After its transport is lost it waits
+//! [`ReconnectPolicy::delay`], dials again, repeats its first `ClientHello`,
+//! and reattaches only when the daemon answers with the same `ServerHello`. A
+//! daemon with a different identity or schema revision is a terminal error,
+//! never a silent reattach. Only a lost or unreachable transport is retried;
+//! protocol, authorization, schema and version failures are terminal.
+//!
+//! Requests in flight when the transport drops fail with
+//! `ClientError::OutcomeUnknown` and are never replayed: frames such a request
+//! sends later are dropped instead of reaching the new transport. Once a loss
+//! cannot be repaired, every call fails with `ClientError::ReconnectFailed`.
+//! Connection-scoped registrations (presence leases, ACP bindings, document
+//! leases, relayed queries) belong to the lost connection and are not
+//! re-established; [`LinkStatus`] tells their owners when to redo them.
+
+use std::{
+	fmt,
+	future::Future,
+	io,
+	pin::Pin,
+	sync::{Arc, Weak},
+	time::Duration,
+};
+
+use flume::{Receiver, Sender};
+use omp_core::FastHashSet;
+use omp_proto::env::v1::{
+	ClientFrame, ProtocolError, ServerFrame, ServerHello, cancel_request, client_frame, server_frame,
+};
+use parking_lot::Mutex;
+use thiserror::Error;
+use tokio::sync::watch;
+
+use crate::{FramePipe, client::ClientInner};
+
+/// Frames buffered in each direction of a reconnecting client's stable
+/// channels.
+pub(crate) const LINK_CAPACITY: usize = 64;
+
+/// Bounded exponential backoff for reconnecting an environment transport.
+///
+/// The defaults are the owner's 2026-12-02 decision, the numbers the realtime
+/// voice reconnect in `omp-app` already uses: five attempts, a 250 ms base
+/// delay and a 5 s maximum delay. Attempt `n` waits `base_delay * 2^(n - 1)`,
+/// capped at `max_delay`, before it dials. The waits carry no jitter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReconnectPolicy {
+	/// Dials made after one transport loss before the client gives up.
+	pub attempts:   u32,
+	/// Wait before the first attempt; each later attempt doubles it.
+	pub base_delay: Duration,
+	/// Upper bound on the wait before any attempt.
+	pub max_delay:  Duration,
+}
+
+impl ReconnectPolicy {
+	/// Five attempts from a 250 ms base delay, capped at 5 s.
+	pub const DEFAULT: Self = Self {
+		attempts:   5,
+		base_delay: Duration::from_millis(250),
+		max_delay:  Duration::from_secs(5),
+	};
+
+	/// Returns the wait before attempt `attempt`, counted from 1.
+	#[must_use]
+	pub const fn delay(self, attempt: u32) -> Duration {
+		let shift = attempt.saturating_sub(1);
+		let factor = if shift >= u32::BITS {
+			u32::MAX
+		} else {
+			1_u32 << shift
+		};
+		let nominal = self.base_delay.saturating_mul(factor);
+		if nominal.as_nanos() > self.max_delay.as_nanos() {
+			self.max_delay
+		} else {
+			nominal
+		}
+	}
+}
+
+impl Default for ReconnectPolicy {
+	fn default() -> Self {
+		Self::DEFAULT
+	}
+}
+
+/// Completion of a dialed transport's frame pump.
+///
+/// It resolves `Ok` when the peer closed the transport and `Err` with the fault
+/// that stopped the pump otherwise.
+pub type TransportEnd = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// The future of one dial.
+///
+/// It is boxed once per connection establishment, a cold `dyn` boundary
+/// dominated by real I/O.
+pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = io::Result<DialedPipe>> + Send + 'a>>;
+
+/// One freshly dialed environment transport.
+pub struct DialedPipe {
+	pipe: FramePipe,
+	end:  Option<TransportEnd>,
+}
+
+impl DialedPipe {
+	/// Wraps a transport whose pump reports no cause.
+	///
+	/// Losing such a transport counts as a clean close by the peer.
+	#[must_use]
+	pub const fn new(pipe: FramePipe) -> Self {
+		Self { pipe, end: None }
+	}
+
+	/// Wraps a transport with the future that completes when its pump stops.
+	///
+	/// A pump that stops with an I/O error marking a lost or unreachable
+	/// transport is reconnected. Any other error, such as a framing or decode
+	/// fault, is a protocol failure: the link ends without a reconnect.
+	#[must_use]
+	pub fn with_end(
+		pipe: FramePipe,
+		end: impl Future<Output = io::Result<()>> + Send + 'static,
+	) -> Self {
+		Self { pipe, end: Some(Box::pin(end)) }
+	}
+
+	/// Splits the transport from its pump completion.
+	pub(crate) fn into_parts(self) -> (FramePipe, Option<TransportEnd>) {
+		(self.pipe, self.end)
+	}
+}
+
+impl fmt::Debug for DialedPipe {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("DialedPipe")
+			.field("pipe", &self.pipe)
+			.field("reports_end", &self.end.is_some())
+			.finish()
+	}
+}
+
+/// Dials a fresh environment transport for a reconnecting client.
+///
+/// A dial error whose kind marks a lost or unreachable transport (refused,
+/// reset, missing socket, timeout) is retried. Any other error, for example
+/// `PermissionDenied` from an owner check, is terminal.
+pub trait EnvConnector: Send + Sync + 'static {
+	/// Dials one new transport.
+	fn connect(&self) -> ConnectFuture<'_>;
+}
+
+impl<F, Fut> EnvConnector for F
+where
+	F: Fn() -> Fut + Send + Sync + 'static,
+	Fut: Future<Output = io::Result<DialedPipe>> + Send + 'static,
+{
+	fn connect(&self) -> ConnectFuture<'_> {
+		Box::pin(self())
+	}
+}
+
+/// Observable state of a reconnecting transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkStatus {
+	/// The transport is up.
+	Connected {
+		/// Transport losses recovered so far.
+		epoch: u32,
+	},
+	/// The transport was lost and the client is reconnecting.
+	Reconnecting {
+		/// The loss being repaired, counted from 1.
+		epoch:   u32,
+		/// The attempt being waited for or made, counted from 1.
+		attempt: u32,
+	},
+	/// Reconnecting stopped; every call fails with
+	/// `ClientError::ReconnectFailed`.
+	Failed,
+}
+
+/// How a transport was lost, or why one attempt could not reach the daemon.
+#[derive(Debug, Error)]
+pub enum LinkLoss {
+	/// The peer closed the transport.
+	#[error("environment transport closed by its peer")]
+	Closed,
+	/// The transport failed, or could not be dialed, with an I/O error that
+	/// marks a lost or unreachable transport.
+	#[error("environment transport lost")]
+	Io(#[source] io::Error),
+}
+
+/// Why a reconnecting client stopped reconnecting.
+#[derive(Debug, Error)]
+pub enum ReconnectFailure {
+	/// Every attempt failed with a lost or unreachable transport.
+	#[error("environment reconnect gave up after {attempts} attempts")]
+	Exhausted {
+		/// Attempts made.
+		attempts: u32,
+		/// Cause of the last failed attempt, or the loss itself when the
+		/// policy allowed no attempt.
+		#[source]
+		last:     LinkLoss,
+	},
+	/// The transport stopped with a fault that is not a lost transport, such
+	/// as a framing or decode error; no reconnect was attempted.
+	#[error("environment transport failed with a protocol fault")]
+	Fault(#[source] io::Error),
+	/// A dial failed with an error that is not a lost transport, such as an
+	/// authorization or ownership refusal.
+	#[error("environment reconnect attempt {attempt} was refused")]
+	Refused {
+		/// Attempt that was refused.
+		attempt: u32,
+		/// The dial error.
+		#[source]
+		source:  io::Error,
+	},
+	/// The daemon answered the repeated hello with a protocol error.
+	#[error("environment daemon rejected the repeated handshake on reconnect attempt {attempt}")]
+	Handshake {
+		/// Attempt whose handshake was rejected.
+		attempt: u32,
+		/// The daemon's protocol error.
+		error:   ProtocolError,
+	},
+	/// The daemon answered the repeated hello with something other than a
+	/// `ServerHello`.
+	#[error("environment daemon sent an invalid handshake on reconnect attempt {attempt}")]
+	InvalidHandshake {
+		/// Attempt whose handshake was invalid.
+		attempt: u32,
+	},
+	/// The daemon came back with a different schema revision.
+	#[error("environment daemon changed {field} from {expected} to {actual} across a reconnect")]
+	SchemaChanged {
+		/// The `ServerHello` field that changed.
+		field:    &'static str,
+		/// Revision from the first handshake.
+		expected: u32,
+		/// Revision the daemon reported on reconnect.
+		actual:   u32,
+	},
+	/// The daemon came back with a different identity.
+	#[error("environment daemon identity changed across a reconnect: {field} differs")]
+	IdentityChanged {
+		/// The first `ServerHello` field that differs.
+		field: &'static str,
+	},
+}
+
+/// State one reconnecting transport shares with the client it serves.
+pub(crate) struct Link {
+	status:  watch::Sender<LinkStatus>,
+	/// Requests a loss failed; frames they send later never reach a new
+	/// transport.
+	retired: Mutex<FastHashSet<u64>>,
+	/// Retired requests whose callers have not yet observed `OutcomeUnknown`.
+	unknown: Mutex<FastHashSet<u64>>,
+	/// Why reconnecting stopped, once it has.
+	failure: Mutex<Option<Arc<ReconnectFailure>>>,
+}
+
+impl Link {
+	pub(crate) fn new() -> Arc<Self> {
+		let (status, _) = watch::channel(LinkStatus::Connected { epoch: 0 });
+		Arc::new(Self {
+			status,
+			retired: Mutex::new(FastHashSet::default()),
+			unknown: Mutex::new(FastHashSet::default()),
+			failure: Mutex::new(None),
+		})
+	}
+
+	pub(crate) fn subscribe(&self) -> watch::Receiver<LinkStatus> {
+		self.status.subscribe()
+	}
+
+	pub(crate) fn set_status(&self, status: LinkStatus) {
+		self.status.send_replace(status);
+	}
+
+	/// Marks requests failed by a loss: their callers see `OutcomeUnknown` and
+	/// their later frames are dropped.
+	pub(crate) fn retire(&self, request_ids: impl Iterator<Item = u64>) {
+		let mut retired = self.retired.lock();
+		let mut unknown = self.unknown.lock();
+		for request_id in request_ids {
+			retired.insert(request_id);
+			unknown.insert(request_id);
+		}
+	}
+
+	/// Consumes the unknown-outcome mark of one retired request.
+	pub(crate) fn take_unknown(&self, request_id: u64) -> bool {
+		self.unknown.lock().remove(&request_id)
+	}
+
+	/// Forgets the unknown-outcome mark of a request whose caller went away.
+	pub(crate) fn forget(&self, request_id: u64) {
+		self.unknown.lock().remove(&request_id);
+	}
+
+	/// Whether `frame` belongs to, or cancels, a request a loss retired.
+	pub(crate) fn is_retired(&self, frame: &ClientFrame) -> bool {
+		let request_id = match frame.body.as_ref() {
+			Some(client_frame::Body::Cancel(cancel)) => match cancel.target {
+				Some(cancel_request::Target::TargetRequestId(request_id)) => request_id,
+				_ => return false,
+			},
+			_ => frame.request_id,
+		};
+		request_id != 0 && self.retired.lock().contains(&request_id)
+	}
+
+	/// Records why reconnecting stopped.
+	pub(crate) fn fail(&self, failure: ReconnectFailure) {
+		*self.failure.lock() = Some(Arc::new(failure));
+		self.status.send_replace(LinkStatus::Failed);
+	}
+
+	pub(crate) fn failure(&self) -> Option<Arc<ReconnectFailure>> {
+		self.failure.lock().clone()
+	}
+}
+
+/// Bridges a reconnecting client's stable channels onto its current transport.
+pub(crate) struct LinkTask {
+	/// The client whose in-flight requests a loss fails.
+	pub(crate) client:    Weak<ClientInner>,
+	/// Client frames from the client's stable outgoing channel.
+	pub(crate) requests:  Receiver<ClientFrame>,
+	/// Server frames into the client's stable incoming channel.
+	pub(crate) responses: Sender<ServerFrame>,
+	/// Closes when the last clone of the client drops.
+	pub(crate) closed:    watch::Receiver<()>,
+	pub(crate) connector: Arc<dyn EnvConnector>,
+	pub(crate) policy:    ReconnectPolicy,
+	pub(crate) link:      Arc<Link>,
+}
+
+/// How forwarding over one transport ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Flow {
+	/// The transport was lost.
+	Lost,
+	/// The client is gone.
+	ClientGone,
+}
+
+impl LinkTask {
+	/// Forwards frames until the client is gone or reconnecting stops.
+	pub(crate) async fn run(self, first: DialedPipe) {
+		let Self { client, requests, responses, mut closed, connector, policy, link } = self;
+		let mut hello: Option<ClientFrame> = None;
+		let mut server_hello: Option<ServerHello> = None;
+		let mut current = first;
+		let mut epoch = 0_u32;
+		loop {
+			let (pipe, end) = current.into_parts();
+			let (outgoing, incoming) = pipe.into_parts();
+			let flow = tokio::select! {
+				 _ = closed.changed() => return,
+				 flow = forward_requests(&requests, &outgoing, &link, &mut hello) => flow,
+				 flow = forward_responses(&incoming, &responses, &mut server_hello) => flow,
+			};
+			drop(outgoing);
+			drop(incoming);
+			if flow == Flow::ClientGone {
+				return;
+			}
+			let cause = tokio::select! {
+				 _ = closed.changed() => return,
+				 cause = settle(end) => cause,
+			};
+			let cause = match cause {
+				Ok(cause) => cause,
+				Err(fault) => {
+					tracing::warn!(error = %fault, "environment transport failed; not reconnecting");
+					link.fail(ReconnectFailure::Fault(fault));
+					return;
+				},
+			};
+			// A handshake that never completed has nothing to repeat: the
+			// client sees an ordinary closed transport.
+			let (Some(hello_frame), Some(expected)) = (hello.as_ref(), server_hello.as_ref()) else {
+				return;
+			};
+			let Some(owner) = client.upgrade() else {
+				return;
+			};
+			epoch += 1;
+			owner.retire_in_flight(|_| true);
+			let withdrawals = owner.open_relay_withdrawals();
+			drop(owner);
+			for withdrawal in withdrawals {
+				if responses.send_async(withdrawal).await.is_err() {
+					return;
+				}
+			}
+			tracing::warn!(epoch, "environment transport lost; reconnecting");
+			let restored = tokio::select! {
+				 _ = closed.changed() => return,
+				 restored = reestablish(connector.as_ref(), policy, hello_frame, expected, cause, &link, epoch) => restored,
+			};
+			match restored {
+				Ok(next) => {
+					tracing::info!(epoch, "environment transport restored");
+					link.set_status(LinkStatus::Connected { epoch });
+					current = next;
+				},
+				Err(failure) => {
+					tracing::warn!(error = %failure, "environment reconnect stopped");
+					link.fail(failure);
+					return;
+				},
+			}
+		}
+	}
+}
+
+/// Forwards client frames to the transport, dropping frames of retired
+/// requests and recording the first hello.
+async fn forward_requests(
+	requests: &Receiver<ClientFrame>,
+	outgoing: &Sender<ClientFrame>,
+	link: &Link,
+	hello: &mut Option<ClientFrame>,
+) -> Flow {
+	while let Ok(frame) = requests.recv_async().await {
+		if link.is_retired(&frame) {
+			continue;
+		}
+		if hello.is_none()
+			&& frame.request_id == 0
+			&& matches!(frame.body, Some(client_frame::Body::Hello(_)))
+		{
+			*hello = Some(frame.clone());
+		}
+		if outgoing.send_async(frame).await.is_err() {
+			return Flow::Lost;
+		}
+	}
+	Flow::ClientGone
+}
+
+/// Forwards server frames to the client, recording the first `ServerHello`.
+async fn forward_responses(
+	incoming: &Receiver<ServerFrame>,
+	responses: &Sender<ServerFrame>,
+	server_hello: &mut Option<ServerHello>,
+) -> Flow {
+	while let Ok(frame) = incoming.recv_async().await {
+		if server_hello.is_none()
+			&& frame.request_id == 0
+			&& let Some(server_frame::Body::Hello(hello)) = frame.body.as_ref()
+		{
+			*server_hello = Some(hello.clone());
+		}
+		if responses.send_async(frame).await.is_err() {
+			return Flow::ClientGone;
+		}
+	}
+	Flow::Lost
+}
+
+/// Classifies how a lost transport's pump stopped.
+///
+/// Returns the loss when it was a lost transport and the fault otherwise.
+pub(crate) async fn settle(end: Option<TransportEnd>) -> Result<LinkLoss, io::Error> {
+	let Some(end) = end else {
+		return Ok(LinkLoss::Closed);
+	};
+	match end.await {
+		Ok(()) => Ok(LinkLoss::Closed),
+		Err(error) if is_transport_loss(error.kind()) => Ok(LinkLoss::Io(error)),
+		Err(fault) => Err(fault),
+	}
+}
+
+/// Redials until a transport is reattached or reconnecting must stop.
+///
+/// Before attempt `n` it waits `policy.delay(n)`. Each attempt dials, repeats
+/// `hello` and requires `expected` back. A lost or unreachable transport moves
+/// on to the next attempt; any other failure ends the loop at once.
+pub(crate) async fn reestablish(
+	connector: &dyn EnvConnector,
+	policy: ReconnectPolicy,
+	hello: &ClientFrame,
+	expected: &ServerHello,
+	lost: LinkLoss,
+	link: &Link,
+	epoch: u32,
+) -> Result<DialedPipe, ReconnectFailure> {
+	let mut last = lost;
+	for attempt in 1..=policy.attempts {
+		link.set_status(LinkStatus::Reconnecting { epoch, attempt });
+		tokio::time::sleep(policy.delay(attempt)).await;
+		let dialed = match connector.connect().await {
+			Ok(dialed) => dialed,
+			Err(error) if is_transport_loss(error.kind()) => {
+				last = LinkLoss::Io(error);
+				continue;
+			},
+			Err(source) => return Err(ReconnectFailure::Refused { attempt, source }),
+		};
+		match handshake(dialed, hello, expected, attempt).await {
+			Ok(dialed) => return Ok(dialed),
+			Err(Rehello::Lost(loss)) => last = loss,
+			Err(Rehello::Terminal(failure)) => return Err(failure),
+		}
+	}
+	Err(ReconnectFailure::Exhausted { attempts: policy.attempts, last })
+}
+
+/// A failed repeated handshake.
+enum Rehello {
+	/// The new transport was lost too; the next attempt may succeed.
+	Lost(LinkLoss),
+	/// Reconnecting must stop.
+	Terminal(ReconnectFailure),
+}
+
+/// Repeats `hello` on a fresh transport and requires `expected` back.
+async fn handshake(
+	dialed: DialedPipe,
+	hello: &ClientFrame,
+	expected: &ServerHello,
+	attempt: u32,
+) -> Result<DialedPipe, Rehello> {
+	let (pipe, end) = dialed.into_parts();
+	let reply = if pipe.outgoing().send_async(hello.clone()).await.is_ok() {
+		hello_reply(pipe.incoming()).await
+	} else {
+		None
+	};
+	let Some(reply) = reply else {
+		drop(pipe);
+		return Err(match settle(end).await {
+			Ok(loss) => Rehello::Lost(loss),
+			Err(fault) => Rehello::Terminal(ReconnectFailure::Fault(fault)),
+		});
+	};
+	if reply.request_id != 0 {
+		return Err(Rehello::Terminal(ReconnectFailure::InvalidHandshake { attempt }));
+	}
+	match reply.body {
+		Some(server_frame::Body::Hello(actual)) => match hello_mismatch(expected, &actual) {
+			Some(failure) => Err(Rehello::Terminal(failure)),
+			None => Ok(DialedPipe { pipe, end }),
+		},
+		Some(server_frame::Body::Error(error)) => {
+			Err(Rehello::Terminal(ReconnectFailure::Handshake { attempt, error }))
+		},
+		_ => Err(Rehello::Terminal(ReconnectFailure::InvalidHandshake { attempt })),
+	}
+}
+
+/// Waits for the reply to a repeated hello, skipping unsolicited
+/// request-zero events.
+async fn hello_reply(incoming: &Receiver<ServerFrame>) -> Option<ServerFrame> {
+	loop {
+		let frame = incoming.recv_async().await.ok()?;
+		let event = frame.request_id == 0
+			&& !matches!(
+				frame.body,
+				Some(server_frame::Body::Hello(_) | server_frame::Body::Error(_))
+			);
+		if !event {
+			return Some(frame);
+		}
+	}
+}
+
+/// Returns why `actual` is not the daemon that first answered `expected`.
+///
+/// Every `ServerHello` field counts: the schema revisions, the workspace,
+/// root, document epoch, version, build, policy digest, workspace trust,
+/// sandbox state and granted capabilities.
+fn hello_mismatch(expected: &ServerHello, actual: &ServerHello) -> Option<ReconnectFailure> {
+	if expected.schema_rev != actual.schema_rev {
+		return Some(ReconnectFailure::SchemaChanged {
+			field:    "schema_rev",
+			expected: expected.schema_rev,
+			actual:   actual.schema_rev,
+		});
+	}
+	if expected.min_schema_rev != actual.min_schema_rev {
+		return Some(ReconnectFailure::SchemaChanged {
+			field:    "min_schema_rev",
+			expected: expected.min_schema_rev,
+			actual:   actual.min_schema_rev,
+		});
+	}
+	let field = if expected.workspace_id != actual.workspace_id {
+		"workspace_id"
+	} else if expected.root_uri != actual.root_uri {
+		"root_uri"
+	} else if expected.server_epoch != actual.server_epoch {
+		"server_epoch"
+	} else if expected.server_version != actual.server_version {
+		"server_version"
+	} else if expected.server_build != actual.server_build {
+		"server_build"
+	} else if expected.policy_digest != actual.policy_digest {
+		"policy_digest"
+	} else if expected.workspace_trust != actual.workspace_trust {
+		"workspace_trust"
+	} else if expected.sandbox_state != actual.sandbox_state {
+		"sandbox_state"
+	} else if expected.capabilities != actual.capabilities {
+		"capabilities"
+	} else if expected != actual {
+		"server_hello"
+	} else {
+		return None;
+	};
+	Some(ReconnectFailure::IdentityChanged { field })
+}
+
+/// Whether an I/O error marks a lost or unreachable transport, the only
+/// failure a reconnect retries.
+const fn is_transport_loss(kind: io::ErrorKind) -> bool {
+	matches!(
+		kind,
+		io::ErrorKind::NotFound
+			| io::ErrorKind::ConnectionRefused
+			| io::ErrorKind::ConnectionReset
+			| io::ErrorKind::ConnectionAborted
+			| io::ErrorKind::NotConnected
+			| io::ErrorKind::BrokenPipe
+			| io::ErrorKind::TimedOut
+			| io::ErrorKind::UnexpectedEof
+			| io::ErrorKind::Interrupted
+			| io::ErrorKind::AddrNotAvailable
+			| io::ErrorKind::HostUnreachable
+			| io::ErrorKind::NetworkUnreachable
+			| io::ErrorKind::NetworkDown
+	)
+}

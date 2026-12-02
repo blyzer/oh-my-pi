@@ -1246,7 +1246,10 @@ fn client_error(py: Python<'_>, error: ClientError) -> PyErr {
 			};
 			environment_exception(py, kind, &protocol.message)
 		},
-		ClientError::TransportClosed | ClientError::Transport(_) => {
+		ClientError::TransportClosed
+		| ClientError::Transport(_)
+		| ClientError::OutcomeUnknown { .. }
+		| ClientError::ReconnectFailed(_) => {
 			environment_exception(py, "Disconnected", &error.to_string())
 		},
 		ClientError::InvalidEnvPath { .. }

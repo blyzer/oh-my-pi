@@ -12,6 +12,7 @@ mod client;
 mod guard;
 pub mod partition;
 pub mod project_state;
+mod reconnect;
 #[cfg(windows)]
 pub mod windows;
 
@@ -42,5 +43,9 @@ pub use omp_proto::env::v1 as frame;
 /// Protobuf codec trait used by UDS framing consumers.
 pub use omp_proto::prost;
 pub use partition::{FramePipe, PartitionError, PartitionedEnvTransport, in_process_frames};
+pub use reconnect::{
+	ConnectFuture, DialedPipe, EnvConnector, LinkLoss, LinkStatus, ReconnectFailure,
+	ReconnectPolicy, TransportEnd,
+};
 /// Wire schema revision required by extension-host requests.
 pub const SCHEMA_REV: u32 = omp_proto::SCHEMA_REV;

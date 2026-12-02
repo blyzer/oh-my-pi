@@ -1,0 +1,433 @@
+//! ADR 0045 (2026-12-02 amendment): bounded automatic reconnect of the
+//! environment client. A scripted connector stands in for the daemon socket;
+//! Tokio time is paused, so the backoff never sleeps for real.
+
+use std::{
+	collections::VecDeque,
+	io,
+	sync::{
+		Arc,
+		atomic::{AtomicU32, Ordering},
+	},
+	time::Duration,
+};
+
+use omp_env::{
+	ClientError, DialedPipe, EnvClient, EnvConnector, InProcessEnvTransport, LinkLoss, LinkStatus,
+	ReconnectFailure, ReconnectPolicy, frame,
+	frame::{client_frame, server_frame},
+	in_process_frames,
+};
+use parking_lot::Mutex;
+use tokio::{task::JoinHandle, time::Instant};
+
+/// What one dial does.
+#[derive(Clone, Copy, Debug)]
+enum Dial {
+	/// Accept, handing a fresh server transport to the test.
+	Accept,
+	/// Fail with an I/O error of this kind.
+	Fail(io::ErrorKind),
+}
+
+/// The fake daemon behind a scripted connector.
+struct Daemon {
+	dials:   Arc<AtomicU32>,
+	servers: flume::Receiver<InProcessEnvTransport>,
+}
+
+impl Daemon {
+	/// Dials made so far, the first connection included.
+	fn dials(&self) -> u32 {
+		self.dials.load(Ordering::SeqCst)
+	}
+
+	/// The server half of the next accepted dial.
+	async fn next_server(&self) -> InProcessEnvTransport {
+		self
+			.servers
+			.recv_async()
+			.await
+			.expect("the connector is alive")
+	}
+}
+
+/// A connector whose dials follow `script`, accepting once it runs out.
+fn scripted(script: impl IntoIterator<Item = Dial>) -> (Daemon, impl EnvConnector) {
+	let dials = Arc::new(AtomicU32::new(0));
+	let script = Arc::new(Mutex::new(script.into_iter().collect::<VecDeque<_>>()));
+	let (accepted, servers) = flume::unbounded();
+	let counter = Arc::clone(&dials);
+	let connector = move || {
+		counter.fetch_add(1, Ordering::SeqCst);
+		let dial = script.lock().pop_front().unwrap_or(Dial::Accept);
+		let accepted = accepted.clone();
+		async move {
+			match dial {
+				Dial::Fail(kind) => Err(io::Error::from(kind)),
+				Dial::Accept => {
+					let (pipe, server) = in_process_frames(0);
+					let _ = accepted.send(server);
+					Ok(DialedPipe::new(pipe))
+				},
+			}
+		}
+	};
+	(Daemon { dials, servers }, connector)
+}
+
+fn client_hello() -> frame::ClientHello {
+	frame::ClientHello {
+		client: "reconnect-test".into(),
+		schema_rev: omp_env::SCHEMA_REV,
+		..frame::ClientHello::default()
+	}
+}
+
+fn daemon_hello() -> frame::ServerHello {
+	frame::ServerHello {
+		schema_rev: 7,
+		min_schema_rev: 7,
+		server_version: "fake-daemon".into(),
+		server_epoch: b"epoch-one".to_vec().into(),
+		..frame::ServerHello::default()
+	}
+}
+
+fn hello_frame(reply: frame::ServerHello) -> frame::ServerFrame {
+	frame::ServerFrame {
+		body: Some(server_frame::Body::Hello(reply)),
+		..frame::ServerFrame::default()
+	}
+}
+
+/// Answers the hello a transport receives with `reply`.
+async fn accept(server: &InProcessEnvTransport, reply: frame::ServerHello) {
+	let hello = server.recv().await.expect("the client hello");
+	assert_eq!(hello.request_id, 0);
+	assert!(matches!(hello.body, Some(client_frame::Body::Hello(_))), "{hello:?}");
+	server
+		.send(hello_frame(reply))
+		.await
+		.expect("send the daemon hello");
+}
+
+/// Connects (the first dial accepts) and then follows `script` on reconnect.
+async fn connected(
+	script: impl IntoIterator<Item = Dial>,
+) -> (EnvClient, JoinHandle<()>, Daemon, InProcessEnvTransport) {
+	let (daemon, connector) = scripted(std::iter::once(Dial::Accept).chain(script));
+	let (client, link) = EnvClient::connect(connector, ReconnectPolicy::DEFAULT)
+		.await
+		.expect("first dial");
+	let server = daemon.next_server().await;
+	let (served, ()) = tokio::join!(client.hello(client_hello()), accept(&server, daemon_hello()));
+	served.expect("handshake");
+	(client, link, daemon, server)
+}
+
+/// Waits until the client's link reports `status`.
+async fn link_reaches(client: &EnvClient, status: LinkStatus) {
+	let mut link = client.link_status().expect("a reconnecting client");
+	link
+		.wait_for(|current| *current == status)
+		.await
+		.expect("the link state outlives the client");
+}
+
+fn current_status(client: &EnvClient) -> LinkStatus {
+	let status = *client
+		.link_status()
+		.expect("a reconnecting client")
+		.borrow();
+	status
+}
+
+async fn list(client: &EnvClient) -> Result<frame::ProcessList, ClientError> {
+	client.list_processes(frame::ListProcesses::default()).await
+}
+
+/// Answers the next frame, which must be a `ListProcesses` call, and returns
+/// its request id.
+async fn serve_list(server: &InProcessEnvTransport) -> u64 {
+	let call = server.recv().await.expect("the call frame");
+	assert!(matches!(call.body, Some(client_frame::Body::ListProcesses(_))), "{call:?}");
+	server
+		.send(frame::ServerFrame {
+			request_id: call.request_id,
+			body: Some(server_frame::Body::ProcessList(frame::ProcessList::default())),
+			..frame::ServerFrame::default()
+		})
+		.await
+		.expect("reply");
+	call.request_id
+}
+
+/// The total backoff before attempts 1 through `attempts`.
+fn backoff(attempts: u32) -> Duration {
+	let policy = ReconnectPolicy::DEFAULT;
+	(1..=attempts).map(|attempt| policy.delay(attempt)).sum()
+}
+
+/// The terminal failure a call reports once reconnecting has stopped.
+async fn failure_after_stop(client: &EnvClient) -> Arc<ReconnectFailure> {
+	match list(client).await {
+		Err(ClientError::ReconnectFailed(failure)) => failure,
+		other => panic!("expected ReconnectFailed, got {other:?}"),
+	}
+}
+
+#[test]
+fn the_default_policy_is_five_attempts_from_250_ms_capped_at_5_s() {
+	let policy = ReconnectPolicy::DEFAULT;
+	assert_eq!(policy, ReconnectPolicy {
+		attempts:   5,
+		base_delay: Duration::from_millis(250),
+		max_delay:  Duration::from_secs(5),
+	});
+	let delays = (1..=6)
+		.map(|attempt| policy.delay(attempt))
+		.collect::<Vec<_>>();
+	assert_eq!(delays, [250, 500, 1_000, 2_000, 4_000, 5_000].map(Duration::from_millis));
+	assert_eq!(policy.delay(u32::MAX), Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_succeeds_on_the_third_attempt() {
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let missing = Dial::Fail(io::ErrorKind::NotFound);
+	let (client, _link, daemon, server) = connected([refused, missing]).await;
+	let lost_at = Instant::now();
+	drop(server);
+
+	let replacement = daemon.next_server().await;
+	accept(&replacement, daemon_hello()).await;
+	link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
+	assert_eq!(daemon.dials(), 1 + 3, "the first dial and three reconnect attempts");
+	assert!(lost_at.elapsed() >= backoff(3), "reconnected after {:?}", lost_at.elapsed());
+
+	let (listed, _) = tokio::join!(list(&client), serve_list(&replacement));
+	listed.expect("a new call works after the reconnect");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_gives_up_after_five_attempts_with_a_typed_error() {
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (client, link, daemon, server) = connected([refused; 5]).await;
+	let lost_at = Instant::now();
+	drop(server);
+
+	link
+		.await
+		.expect("the link task ends after its last attempt");
+	assert_eq!(daemon.dials(), 1 + 5, "the first dial and exactly five reconnect attempts");
+	assert!(lost_at.elapsed() >= backoff(5), "gave up after {:?}", lost_at.elapsed());
+	assert_eq!(current_status(&client), LinkStatus::Failed);
+	let failure = failure_after_stop(&client).await;
+	let ReconnectFailure::Exhausted { attempts, last } = failure.as_ref() else {
+		panic!("expected Exhausted, got {failure:?}");
+	};
+	assert_eq!(*attempts, 5);
+	assert!(
+		matches!(last, LinkLoss::Io(cause) if cause.kind() == io::ErrorKind::ConnectionRefused),
+		"{last:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_in_flight_call_fails_with_outcome_unknown_and_is_never_replayed() {
+	let (client, _link, daemon, server) = connected([]).await;
+	let caller = client.clone();
+	let call = tokio::spawn(async move { list(&caller).await });
+	let sent = server
+		.recv()
+		.await
+		.expect("the call reaches the first daemon");
+	assert!(matches!(sent.body, Some(client_frame::Body::ListProcesses(_))), "{sent:?}");
+	drop(server);
+
+	let error = call
+		.await
+		.expect("call task")
+		.expect_err("an in-flight call must not succeed");
+	assert!(
+		matches!(error, ClientError::OutcomeUnknown { request_id } if request_id == sent.request_id),
+		"{error:?}"
+	);
+
+	let replacement = daemon.next_server().await;
+	accept(&replacement, daemon_hello()).await;
+	link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
+	let (listed, fresh) = tokio::join!(list(&client), serve_list(&replacement));
+	listed.expect("a new call works after the reconnect");
+	assert_ne!(fresh, sent.request_id, "the lost call was replayed");
+	let extra = tokio::time::timeout(Duration::from_secs(1), replacement.recv()).await;
+	assert!(extra.is_err(), "the replacement received an extra frame: {extra:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_reconnect_is_terminal_and_never_retried() {
+	let (client, link, daemon, server) =
+		connected([Dial::Fail(io::ErrorKind::PermissionDenied)]).await;
+	drop(server);
+
+	link.await.expect("the link task ends at the refusal");
+	assert_eq!(daemon.dials(), 1 + 1, "a refused dial is never retried");
+	let failure = failure_after_stop(&client).await;
+	assert!(
+		matches!(
+			 failure.as_ref(),
+			 ReconnectFailure::Refused { attempt: 1, source }
+				  if source.kind() == io::ErrorKind::PermissionDenied
+		),
+		"{failure:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_reconnect_handshake_is_terminal_and_never_retried() {
+	let (client, link, daemon, server) = connected([]).await;
+	drop(server);
+
+	let replacement = daemon.next_server().await;
+	let repeated = replacement.recv().await.expect("the repeated hello");
+	assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+	replacement
+		.send(frame::ServerFrame {
+			body: Some(server_frame::Body::Error(frame::ProtocolError {
+				code: frame::ProtocolErrorCode::PermissionDenied as i32,
+				message: "client is not authorized".into(),
+				..frame::ProtocolError::default()
+			})),
+			..frame::ServerFrame::default()
+		})
+		.await
+		.expect("send the rejection");
+
+	link.await.expect("the link task ends at the rejection");
+	assert_eq!(daemon.dials(), 1 + 1, "a rejected handshake is never retried");
+	let failure = failure_after_stop(&client).await;
+	assert!(
+		matches!(failure.as_ref(), ReconnectFailure::Handshake { attempt: 1, .. }),
+		"{failure:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_framing_fault_is_terminal_and_never_redialed() {
+	let dials = Arc::new(AtomicU32::new(0));
+	let (fault, faults) = flume::bounded::<io::ErrorKind>(1);
+	let (accepted, servers) = flume::unbounded::<InProcessEnvTransport>();
+	let counter = Arc::clone(&dials);
+	let connector = move || {
+		counter.fetch_add(1, Ordering::SeqCst);
+		let (pipe, server) = in_process_frames(0);
+		let _ = accepted.send(server);
+		let faults = faults.clone();
+		async move {
+			let end = async move {
+				match faults.recv_async().await {
+					Ok(kind) => Err(io::Error::from(kind)),
+					Err(_) => Ok(()),
+				}
+			};
+			Ok::<_, io::Error>(DialedPipe::with_end(pipe, end))
+		}
+	};
+	let (client, link) = EnvClient::connect(connector, ReconnectPolicy::DEFAULT)
+		.await
+		.expect("first dial");
+	let server = servers.recv_async().await.expect("first server");
+	let (served, ()) = tokio::join!(client.hello(client_hello()), accept(&server, daemon_hello()));
+	served.expect("handshake");
+
+	fault
+		.send(io::ErrorKind::InvalidData)
+		.expect("the pump end is listening");
+	drop(server);
+
+	link.await.expect("the link task ends at the fault");
+	assert_eq!(dials.load(Ordering::SeqCst), 1, "a framing fault is never redialed");
+	let failure = failure_after_stop(&client).await;
+	assert!(
+		matches!(
+			 failure.as_ref(),
+			 ReconnectFailure::Fault(source) if source.kind() == io::ErrorKind::InvalidData
+		),
+		"{failure:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_client_during_backoff_stops_the_retry_loop_at_once() {
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (client, link, daemon, server) = connected([refused; 5]).await;
+	drop(server);
+	link_reaches(&client, LinkStatus::Reconnecting { epoch: 1, attempt: 1 }).await;
+
+	let dropped_at = Instant::now();
+	drop(client);
+	link
+		.await
+		.expect("the link task returns instead of retrying");
+	assert!(dropped_at.elapsed() < backoff(1), "the retry loop kept sleeping after the drop");
+	assert_eq!(daemon.dials(), 1, "no reconnect dial after the client dropped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_link_task_during_backoff_stops_the_retry_loop() {
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (client, link, daemon, server) = connected([refused; 5]).await;
+	drop(server);
+	link_reaches(&client, LinkStatus::Reconnecting { epoch: 1, attempt: 1 }).await;
+
+	link.abort();
+	let cancelled = link.await.expect_err("the link task was cancelled");
+	assert!(cancelled.is_cancelled());
+	tokio::time::advance(backoff(5)).await;
+	assert_eq!(daemon.dials(), 1, "no reconnect dial after the link task was cancelled");
+	assert!(matches!(list(&client).await, Err(ClientError::TransportClosed)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_with_a_new_identity_is_never_reattached() {
+	let (client, link, daemon, server) = connected([]).await;
+	drop(server);
+
+	let replacement = daemon.next_server().await;
+	let restarted =
+		frame::ServerHello { server_epoch: b"epoch-two".to_vec().into(), ..daemon_hello() };
+	accept(&replacement, restarted).await;
+
+	link
+		.await
+		.expect("the link task ends at the identity check");
+	assert_eq!(daemon.dials(), 1 + 1, "an identity change is never retried");
+	assert_eq!(current_status(&client), LinkStatus::Failed);
+	let failure = failure_after_stop(&client).await;
+	assert!(
+		matches!(failure.as_ref(), ReconnectFailure::IdentityChanged { field: "server_epoch" }),
+		"{failure:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_with_a_new_schema_revision_is_never_reattached() {
+	let (client, link, daemon, server) = connected([]).await;
+	drop(server);
+
+	let replacement = daemon.next_server().await;
+	accept(&replacement, frame::ServerHello { schema_rev: 8, ..daemon_hello() }).await;
+
+	link.await.expect("the link task ends at the schema check");
+	assert_eq!(daemon.dials(), 1 + 1, "a schema change is never retried");
+	let failure = failure_after_stop(&client).await;
+	assert!(
+		matches!(failure.as_ref(), ReconnectFailure::SchemaChanged {
+			field:    "schema_rev",
+			expected: 7,
+			actual:   8,
+		}),
+		"{failure:?}"
+	);
+}

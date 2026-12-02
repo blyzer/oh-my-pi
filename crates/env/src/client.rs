@@ -55,16 +55,22 @@ use omp_proto::{
 };
 use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::runtime;
 #[cfg(unix)]
 use tokio::{
 	io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
 	net::UnixStream,
 	task::AbortHandle,
 };
+use tokio::{runtime, sync::watch, task::JoinHandle};
 use url::Url;
 
-use crate::{admit::Admitter, guard::RunGuard};
+use crate::{
+	admit::Admitter,
+	guard::RunGuard,
+	reconnect::{
+		EnvConnector, LINK_CAPACITY, Link, LinkStatus, LinkTask, ReconnectFailure, ReconnectPolicy,
+	},
+};
 
 /// A client-side environment protocol failure.
 #[derive(Debug, Error)]
@@ -168,6 +174,21 @@ pub enum ClientError {
 		#[source]
 		source: io::Error,
 	},
+	/// The transport dropped while this request was in flight. A reconnecting
+	/// client never replays it, so the daemon may or may not have applied it;
+	/// the caller decides whether to retry.
+	#[error(
+		"environment transport dropped while request {request_id} was in flight; its outcome is \
+		 unknown"
+	)]
+	OutcomeUnknown {
+		/// Request that was in flight when the transport dropped.
+		request_id: u64,
+	},
+	/// A reconnecting client stopped reconnecting; the client stays
+	/// disconnected.
+	#[error("environment transport lost and reconnect stopped")]
+	ReconnectFailed(#[source] Arc<ReconnectFailure>),
 	/// An approval answer named a query this client no longer holds open: it
 	/// was already answered, the daemon withdrew it, or the transport closed.
 	#[error("approval query {query_id} on request {request_id} is no longer open")]
@@ -491,7 +512,7 @@ impl ActiveExecControl {
 			.accepted)
 	}
 }
-struct ClientInner {
+pub(crate) struct ClientInner {
 	outgoing:               Sender<ClientFrame>,
 	pending:                Mutex<HashMap<u64, Sender<ServerFrame>>>,
 	request_scopes:         Mutex<HashMap<u64, InvocationScope>>,
@@ -516,6 +537,10 @@ struct ClientInner {
 	cancel:                 Sender<u64>,
 	lease_close:            Sender<LeaseClose>,
 	admitter:               Mutex<Option<Arc<dyn AdmissionDispatcher>>>,
+	/// Reconnect state shared with the link task; `None` for plain channels.
+	link:                   Option<Arc<Link>>,
+	/// Dropped with the last clone of the client, which stops the link task.
+	_alive:                 Option<watch::Sender<()>>,
 }
 
 trait AdmissionDispatcher: Send + Sync {
@@ -543,6 +568,86 @@ impl<A: Admitter> AdmissionDispatcher for AdmitterDispatcher<A> {
 				})
 				.await;
 		}));
+	}
+}
+
+impl ClientInner {
+	/// Error for a frame that could not be sent: the recorded reconnect
+	/// failure once reconnecting stopped, and a closed transport otherwise.
+	pub(crate) fn closed_error(&self) -> ClientError {
+		self
+			.link
+			.as_ref()
+			.and_then(|link| link.failure())
+			.map_or(ClientError::TransportClosed, ClientError::ReconnectFailed)
+	}
+
+	/// Error for request `request_id` whose response route was cut.
+	pub(crate) fn lost_error(&self, request_id: u64) -> ClientError {
+		if self
+			.link
+			.as_ref()
+			.is_some_and(|link| link.take_unknown(request_id))
+		{
+			return ClientError::OutcomeUnknown { request_id };
+		}
+		self.closed_error()
+	}
+
+	/// Fails every pending request `retire` selects with `OutcomeUnknown` and
+	/// retires it, so frames it sends later never reach a new transport.
+	pub(crate) fn retire_in_flight(&self, retire: impl Fn(u64) -> bool) {
+		let Some(link) = self.link.as_ref() else {
+			return;
+		};
+		let lost = self
+			.pending
+			.lock()
+			.extract_if(|request_id, _| retire(*request_id))
+			.map(|(request_id, _)| request_id)
+			.collect::<Vec<u64>>();
+		link.retire(lost.into_iter());
+		self
+			.edit_repair_scopes
+			.lock()
+			.retain(|request_id, _| !retire(*request_id));
+		self
+			.acp_request_scopes
+			.lock()
+			.retain(|request_id, _| !retire(*request_id));
+	}
+
+	/// Withdrawal frames for every relayed query still open, so the prompts of
+	/// a lost connection close instead of waiting for answers nobody can take.
+	pub(crate) fn open_relay_withdrawals(&self) -> Vec<ServerFrame> {
+		let mut withdrawals = Vec::new();
+		withdrawals.extend(
+			self
+				.open_approvals
+				.lock()
+				.iter()
+				.map(|&(request_id, query_id)| ServerFrame {
+					request_id,
+					body: Some(server_frame::Body::ApprovalWithdrawn(env_wire::ApprovalWithdrawn {
+						query_id,
+					})),
+					..ServerFrame::default()
+				}),
+		);
+		withdrawals.extend(
+			self
+				.open_reflections
+				.lock()
+				.iter()
+				.map(|&(request_id, query_id)| ServerFrame {
+					request_id,
+					body: Some(server_frame::Body::ReflectionWithdrawn(env_wire::ReflectionWithdrawn {
+						query_id,
+					})),
+					..ServerFrame::default()
+				}),
+		);
+		withdrawals
 	}
 }
 
@@ -1006,6 +1111,16 @@ impl EnvClient {
 	/// decoded server frames back. A dispatcher thread performs correlation;
 	/// this client owns no async runtime or world resource.
 	pub fn from_channels(outgoing: Sender<ClientFrame>, incoming: Receiver<ServerFrame>) -> Self {
+		Self::from_link_channels(outgoing, incoming, None, None)
+	}
+
+	/// Builds a client whose lost requests are classified through `link`.
+	pub(crate) fn from_link_channels(
+		outgoing: Sender<ClientFrame>,
+		incoming: Receiver<ServerFrame>,
+		link: Option<Arc<Link>>,
+		alive: Option<watch::Sender<()>>,
+	) -> Self {
 		let (events_tx, events) = flume::unbounded();
 		let (edit_repair_tx, edit_repair_requests) = flume::unbounded();
 		let (acp_tx, acp_requests) = flume::unbounded();
@@ -1033,6 +1148,8 @@ impl EnvClient {
 			cancel,
 			lease_close,
 			admitter: Mutex::new(None),
+			link,
+			_alive: alive,
 		});
 		let router = Arc::downgrade(&inner);
 		let _ = thread::spawn(move || {
@@ -1082,6 +1199,46 @@ impl EnvClient {
 		let (frames, transport) = crate::partition::in_process_frames(capacity);
 		let (outgoing, incoming) = frames.into_parts();
 		(Self::from_channels(outgoing, incoming), transport)
+	}
+
+	/// Dials `connector` and returns a client that reconnects after a lost
+	/// transport (ADR 0045, 2026-12-02 amendment). After a loss the link task
+	/// waits `policy.delay(n)`, dials again, repeats the first `ClientHello`,
+	/// and reattaches only if the daemon answers with the same `ServerHello`.
+	/// Requests in flight at the loss fail with `OutcomeUnknown` and are never
+	/// replayed. Dropping the last clone stops the retry loop at once.
+	///
+	/// # Errors
+	/// Returns `ClientError::Transport` when the first dial fails; it is not
+	/// retried.
+	pub async fn connect(
+		connector: impl EnvConnector,
+		policy: ReconnectPolicy,
+	) -> Result<(Self, JoinHandle<()>), ClientError> {
+		let connector: Arc<dyn EnvConnector> = Arc::new(connector);
+		let first = connector.connect().await?;
+		let link = Link::new();
+		let (outgoing, requests) = flume::bounded(LINK_CAPACITY);
+		let (responses, incoming) = flume::bounded(LINK_CAPACITY);
+		let (alive, closed) = watch::channel(());
+		let client =
+			Self::from_link_channels(outgoing, incoming, Some(Arc::clone(&link)), Some(alive));
+		let task = LinkTask {
+			client: Arc::downgrade(&client.inner),
+			requests,
+			responses,
+			closed,
+			connector,
+			policy,
+			link,
+		};
+		Ok((client, tokio::spawn(task.run(first))))
+	}
+
+	/// Watches the transport of a reconnecting client; `None` for plain
+	/// channels.
+	pub fn link_status(&self) -> Option<watch::Receiver<LinkStatus>> {
+		self.inner.link.as_ref().map(|link| link.subscribe())
 	}
 
 	/// Performs the request-id-zero protocol handshake.
@@ -2556,7 +2713,7 @@ impl EnvClient {
 			.outgoing
 			.send_async(ClientFrame { request_id, body: Some(body), scope, ..ClientFrame::default() })
 			.await
-			.map_err(|_| ClientError::TransportClosed);
+			.map_err(|_| self.inner.closed_error());
 		if result.is_err() {
 			self.inner.request_scopes.lock().remove(&request_id);
 		}
@@ -2668,12 +2825,16 @@ impl ExtensionEnvClient {
 		hello: &ClientHello,
 		scope: DataScope,
 	) -> Result<Self, ClientError> {
-		let stream = UnixStream::connect(path).await?;
-		let (outgoing, requests) = flume::bounded(64);
-		let (responses, incoming) = flume::bounded(64);
-		let client = EnvClient::from_channels(outgoing, incoming);
-		let bridge = tokio::spawn(bridge_extension_frames(stream, requests, responses));
-		let transport = Arc::new(ExtensionTransport { bridge: bridge.abort_handle() });
+		let path = path.as_ref().to_path_buf();
+		let (client, link) = EnvClient::connect(
+			move || {
+				let path = path.clone();
+				async move { dial_extension_uds(&path).await }
+			},
+			ReconnectPolicy::DEFAULT,
+		)
+		.await?;
+		let transport = Arc::new(ExtensionTransport { bridge: link.abort_handle() });
 		client.hello(hello.clone()).await?;
 		Ok(Self { worker: client.worker_scope(scope), _transport: transport })
 	}
@@ -3625,8 +3786,12 @@ impl RequestStream {
 		if let Ok(frame) = self.receiver.recv_async().await {
 			Ok(Some(frame))
 		} else {
+			let error = self
+				.client
+				.upgrade()
+				.map_or(ClientError::TransportClosed, |client| client.lost_error(self.request_id));
 			self.finish();
-			Err(ClientError::TransportClosed)
+			Err(error)
 		}
 	}
 
@@ -3667,6 +3832,9 @@ impl RequestStream {
 		if let Some(client) = self.client.upgrade() {
 			client.pending.lock().remove(&self.request_id);
 			client.request_scopes.lock().remove(&self.request_id);
+			if let Some(link) = client.link.as_ref() {
+				link.forget(self.request_id);
+			}
 		}
 	}
 }
@@ -4865,6 +5033,25 @@ fn route_lease_closes(client: Weak<ClientInner>, closes: Receiver<LeaseClose>) {
 }
 #[cfg(unix)]
 const EXTENSION_FRAME_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Dials one extension-host UDS transport and starts its framing task. A lost
+/// transport is redialed by the client; the first dial is not retried.
+#[cfg(unix)]
+async fn dial_extension_uds(path: &Path) -> io::Result<crate::reconnect::DialedPipe> {
+	let stream = UnixStream::connect(path).await?;
+	let (outgoing, requests) = flume::bounded(LINK_CAPACITY);
+	let (responses, incoming) = flume::bounded(LINK_CAPACITY);
+	let bridge = tokio::spawn(bridge_extension_frames(stream, requests, responses));
+	Ok(crate::reconnect::DialedPipe::with_end(
+		crate::FramePipe::new(outgoing, incoming),
+		async move {
+			match bridge.await {
+				Ok(result) => result,
+				Err(error) => Err(io::Error::other(error)),
+			}
+		},
+	))
+}
 
 #[cfg(unix)]
 async fn bridge_extension_frames<S>(
