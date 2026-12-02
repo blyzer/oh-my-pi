@@ -1,6 +1,6 @@
 # 0051. ADW runs are durable, resumable and extensible over omp-journal
 
-Status: proposed
+Status: accepted by the owner on 2026-12-02, with the ADR's recommended answers O1 to O3 below (the specification decisions of 2026-11-12 stand)
 Date: 2026-11-12
 Area: state
 
@@ -54,9 +54,9 @@ Area: state
 
 ## Open questions for the owner
 
-- **O1.** Extend `omp-journal`'s kind set with `adw.*` kinds (journal revision), or define a run journal as a separate file type that reuses `Journal`? Both options change `omp-journal`: the kind set is closed and enforced when entries are encoded and decoded (`SseError::UnknownKind`, `crates/journal/src/sse.rs:137` and `:368`, checked by the author). Recommendation: a journal constructor that accepts a registered kind vocabulary (the run journal registers `adw.*`), so session journals keep their closed set. This needs the journal owner.
-- **O2.** Default store: journal file (recommended) or Mnemopi?
-- **O3.** Does `NeedsHuman` block only the phase or the whole run? Recommendation: only the dependent subgraph; independent phases continue once the driver is concurrent (roadmap P3).
+- **O1. Answered 2026-12-02: the recommendation is accepted.** Extend `omp-journal`'s kind set with `adw.*` kinds (journal revision), or define a run journal as a separate file type that reuses `Journal`? Both options change `omp-journal`: the kind set is closed and enforced when entries are encoded and decoded (`SseError::UnknownKind`, `crates/journal/src/sse.rs:137` and `:368`, checked by the author). Recommendation: a journal constructor that accepts a registered kind vocabulary (the run journal registers `adw.*`), so session journals keep their closed set. This needs the journal owner.
+- **O2. Answered 2026-12-02: the recommendation is accepted.** Default store: journal file (recommended) or Mnemopi?
+- **O3. Answered 2026-12-02: the recommendation is accepted.** Does `NeedsHuman` block only the phase or the whole run? Recommendation: only the dependent subgraph; independent phases continue once the driver is concurrent (roadmap P3).
 
 ## Specification decisions (2026-11-12, author, under the owner's delegation; reversible by the owner)
 
@@ -128,7 +128,7 @@ A second workflow engine; distributed scheduling (ADR 0039 Part B owns it); exac
 
 ## Status in omp
 
-**Status: Implementing.** `omp_adw::replay` and `Run::snapshot` (`crates/adw/src/replay.rs, run.rs`) rebuild a `Run` from recorded dispatch and settle events and stop at the first event that diverges from what the engine would do; `Run::interrupt` allows recovery to return an in-flight attempt to pending without spending attempts. `omp-journal` defines the typed `RunRecord` kinds and `RunLog` reader/writer. `omp_driver::adw::run_with_log` logs `Dispatch`, `Settle`, `Halt`, and `Done` events, and `omp_driver::adw::resume_from_log` re-plays recorded events to continue workflow execution (`omp adw resume`).
+**Status: Implementing.** `omp_adw::replay` and `Run::snapshot` (`crates/adw/src/replay.rs, run.rs`) rebuild a `Run` from recorded dispatch and settle events and stop at the first event that diverges from what the engine would do; `Run::interrupt` allows recovery to return an in-flight attempt to pending without spending attempts. `omp-journal` defines the typed `RunRecord` kinds and `RunLog` reader/writer. `omp_driver::adw::run_with_log` logs `Dispatch`, `Settle`, `Halt`, and `Done` events, and `omp_driver::adw::resume_from_log` re-plays recorded events to continue workflow execution (`omp adw resume`). The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O3: the run journal registers an `adw.*` kind vocabulary (built in Slice 1), the default store is the journal file, and `NeedsHuman` blocks only the dependent subgraph. Still not built (re-read 2026-12-02 at `omp2` `31ceada225`): D7 (`RunStore`), declared effects with idempotency keys and a reconciler (D5), lease generations (D6), the executor capability digest (D8) and recorded independence in settle (D9).
 
 ## References
 
