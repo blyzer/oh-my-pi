@@ -12,6 +12,7 @@ use std::{
 	time::Duration,
 };
 
+use bytes::Bytes;
 use omp_core::{FastHashSet, Str};
 use omp_env::{
 	ClientError, DialedPipe, EnvClient, EnvConnector, FramePipe, InProcessEnvTransport, LinkLoss,
@@ -849,6 +850,65 @@ async fn a_cancel_for_a_request_of_the_lost_connection_never_reaches_the_new_one
 	assert!(
 		is_fresh_cancel,
 		"a frame of a request that never reached the new connection was sent on it: {next:?}"
+	);
+}
+
+/// Review 822c P1-1: a remote request whose follow-up frame finds the bounded
+/// queue full is ended as OutcomeUnknown while its daemon keeps running it on
+/// the live connection. The router must therefore cancel the request on that
+/// connection, through the control slots, before it retires the request. The
+/// daemon never reads, so the queue fills to its data limit; the follow-up then
+/// saturates. Paused time: the only timer is the drain's, and it fires once the
+/// daemon has no more frames. Mutation caught: ending the request without
+/// queuing its Cancel (the reviewed `end_in_flight_as_unknown`).
+#[tokio::test(start_paused = true)]
+async fn a_request_ended_by_saturation_is_cancelled_on_the_live_daemon() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+
+	let mut owner = client
+		.invoke(invoke("saturated-owner", "bash"))
+		.await
+		.expect("open the owner");
+	// Kept alive, so no drop queues a Cancel of its own.
+	let _stalled = stall_remote(&client, 120).await;
+	owner
+		.commit_args(Bytes::new(), Bytes::new(), 0, None)
+		.await
+		.expect("the follow-up is accepted into the caller's stream");
+	let error = owner
+		.next_event()
+		.await
+		.expect_err("the saturated request ends as outcome unknown");
+	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
+
+	let mut owner_id = None;
+	let mut cancelled = false;
+	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(50), remote.recv()).await {
+		match frame.body {
+			Some(client_frame::Body::InvokeTool(request))
+				if request.invocation_id == "saturated-owner" =>
+			{
+				owner_id = Some(frame.request_id);
+			},
+			Some(client_frame::Body::Cancel(cancel))
+				if matches!(
+					cancel.target,
+					Some(frame::cancel_request::Target::TargetRequestId(id)) if Some(id) == owner_id
+				) =>
+			{
+				cancelled = true;
+				break;
+			},
+			_ => {},
+		}
+	}
+	assert!(
+		owner_id.is_some() && cancelled,
+		"the daemon kept running the saturated request: no Cancel reached the live connection"
 	);
 }
 

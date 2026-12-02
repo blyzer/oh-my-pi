@@ -861,6 +861,38 @@ mod tests {
 	use super::*;
 	use crate::{ApprovalQueryEvent, ReflectionQueryEvent};
 
+	fn frame_of(body: client_frame::Body) -> ClientFrame {
+		ClientFrame { request_id: 7, body: Some(body), ..ClientFrame::default() }
+	}
+
+	/// Review 822c P1-2: frames the daemon awaits are control; only the stream
+	/// chunks that a lost frame can end without the daemon hanging are data.
+	/// Mutation caught: the reviewed data default, which classed Signal, Stdin,
+	/// Resize, answers and Admission as data (silently droppable).
+	#[test]
+	fn frames_the_daemon_awaits_are_control_and_only_stream_chunks_are_data() {
+		for body in [
+			client_frame::Body::Signal(Default::default()),
+			client_frame::Body::Stdin(Default::default()),
+			client_frame::Body::Resize(Default::default()),
+			client_frame::Body::EditRepairAnswer(Default::default()),
+			client_frame::Body::Admission(Default::default()),
+			client_frame::Body::Cancel(Default::default()),
+			client_frame::Body::Interrupt(Default::default()),
+		] {
+			let frame = frame_of(body);
+			assert!(is_control_frame(&frame), "not control: {frame:?}");
+		}
+		for body in [
+			client_frame::Body::ArgText(Default::default()),
+			client_frame::Body::ArgsCommitted(Default::default()),
+			client_frame::Body::BlobPutChunk(Default::default()),
+		] {
+			let frame = frame_of(body);
+			assert!(!is_control_frame(&frame), "not data: {frame:?}");
+		}
+	}
+
 	#[test]
 	fn visibility_receipts_route_to_environment_authority() {
 		let body = data_request::Body::Visibility(omp_proto::env::v1::VisibilityAuthorization {
