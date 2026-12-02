@@ -9,7 +9,7 @@
 //! that is neither a setting nor a namespace fails with [`Fault::Unknown`].
 //! The device writes nothing.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use async_stream::stream;
 use futures::Stream;
@@ -140,7 +140,7 @@ pub(crate) fn render(
 		}
 		let mut out = String::from("namespaces (name prefix before the first underscore):\n");
 		for (namespace, count) in namespaces {
-			out.push_str(&format!("  {namespace} ({count})\n"));
+			let _ = writeln!(out, "  {namespace} ({count})");
 		}
 		return Ok(out);
 	};
@@ -156,7 +156,7 @@ pub(crate) fn render(
 	}
 	let mut out = format!("settings in {name}:\n");
 	for var in members {
-		out.push_str(&format!("  {}\n", var.name));
+		let _ = writeln!(out, "  {}", var.name);
 	}
 	Ok(out)
 }

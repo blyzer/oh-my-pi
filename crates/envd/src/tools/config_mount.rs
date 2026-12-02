@@ -10,16 +10,14 @@ use std::sync::Arc;
 
 use omp_con::Ctx;
 use omp_core::sf;
-use omp_tool::{Claims, Precedence, Presentation, Registry};
-
-use crate::server::EnvdError;
+use omp_tool::{Claims, Precedence, Presentation, Registry, RegistryError};
 
 pub(super) fn mount_config_device(
 	registry: &mut Registry,
 	context: Option<&Arc<Ctx>>,
 	dyn_installed: bool,
 	con: &Ctx,
-) -> Result<(), EnvdError> {
+) -> Result<(), RegistryError> {
 	let Some(context) = context else {
 		return Ok(());
 	};
@@ -29,7 +27,7 @@ pub(super) fn mount_config_device(
 	registry.register(
 		omp_tools::config_device::tool(Arc::clone(context), redact_for_device),
 		Presentation::Device,
-		Claims { precedence: Precedence::CORE, claimant: sf!("omp/core"), replaces: None },
+		Claims { precedence: Precedence::ENHANCEMENT, claimant: sf!("omp/core"), replaces: None },
 	)?;
 	Ok(())
 }
