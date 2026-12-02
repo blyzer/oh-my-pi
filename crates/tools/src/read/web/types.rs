@@ -1,6 +1,9 @@
 //! Shared request, response, and rendered-content contracts for web reads.
 
-use std::future::{Future, ready};
+use std::{
+	fmt,
+	future::{Future, ready},
+};
 
 use bytes::Bytes;
 use omp_core::{Hash32, IntoStr, Str, sf};
@@ -41,6 +44,74 @@ impl HttpRequest {
 	/// Adds a request header.
 	pub fn with_header(mut self, name: impl IntoStr, value: impl IntoStr) -> Self {
 		self.headers.push((name.into_str(), value.into_str()));
+		self
+	}
+
+	/// Overrides the maximum response-body size.
+	pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+		self.max_bytes = max_bytes;
+		self
+	}
+}
+
+/// HTTP method named by a typed web error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpMethod {
+	/// `GET`, served by [`HttpClient::get`].
+	Get,
+	/// `POST`, served by [`HttpClient::post`].
+	Post,
+}
+
+impl fmt::Display for HttpMethod {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(match self {
+			Self::Get => "GET",
+			Self::Post => "POST",
+		})
+	}
+}
+
+/// A bounded HTTP POST request (ADR 0055 D2).
+///
+/// A separate type from [`HttpRequest`] so the GET request keeps its fields.
+/// Transports send it once: no retry, no redirect, no user-agent rotation, and
+/// the response is never cached by URL.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HttpPostRequest {
+	/// Absolute request URL.
+	pub url:          Str,
+	/// Additional request headers.
+	pub headers:      SmallVec<(Str, Str), 4>,
+	/// Request body, sent unchanged.
+	pub body:         Bytes,
+	/// `Content-Type` of the body, when the caller names one.
+	pub content_type: Option<Str>,
+	/// Maximum response-body size accepted by the caller.
+	pub max_bytes:    usize,
+}
+
+impl HttpPostRequest {
+	/// Creates a POST request with the web reader's default size limit.
+	pub fn new(url: impl IntoStr, body: impl Into<Bytes>) -> Self {
+		Self {
+			url:          url.into_str(),
+			headers:      SmallVec::new(),
+			body:         body.into(),
+			content_type: None,
+			max_bytes:    MAX_BYTES,
+		}
+	}
+
+	/// Adds a request header.
+	pub fn with_header(mut self, name: impl IntoStr, value: impl IntoStr) -> Self {
+		self.headers.push((name.into_str(), value.into_str()));
+		self
+	}
+
+	/// Sets the body's `Content-Type`.
+	pub fn with_content_type(mut self, content_type: impl IntoStr) -> Self {
+		self.content_type = Some(content_type.into_str());
 		self
 	}
 
@@ -144,6 +215,12 @@ pub enum WebError {
 	/// Site-specific extraction failed.
 	#[error("failed to render web content: {0}")]
 	Render(Str),
+	/// The transport does not implement this HTTP method.
+	#[error("HTTP {method} is not supported by this transport")]
+	Unsupported {
+		/// Method the caller asked for.
+		method: HttpMethod,
+	},
 }
 
 impl WebError {
@@ -217,6 +294,16 @@ pub trait HttpClient {
 		&self,
 		request: HttpRequest,
 	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_;
+
+	/// Performs one bounded POST request (ADR 0055 D2). Transports that do not
+	/// override it refuse with [`WebError::Unsupported`] and send nothing.
+	fn post(
+		&self,
+		request: HttpPostRequest,
+	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
+		drop(request);
+		ready(Err(WebError::Unsupported { method: HttpMethod::Post }))
+	}
 
 	/// Looks up a converted document. Stateless transports may decline caching;
 	/// the production environment overrides this with the user-wide store.
