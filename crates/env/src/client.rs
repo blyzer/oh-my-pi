@@ -69,7 +69,7 @@ use crate::{
 	guard::RunGuard,
 	reconnect::{
 		EnvConnector, LOSS_MARKER, Link, LinkStatus, Loss, ReconnectFailure, ReconnectPolicy,
-		link_channels,
+		Refusal, link_channels,
 	},
 };
 
@@ -190,6 +190,10 @@ pub enum ClientError {
 	/// disconnected.
 	#[error("environment transport lost and reconnect stopped")]
 	ReconnectFailed(#[source] Arc<ReconnectFailure>),
+	/// A new call was refused because the remote route is redialing. The call
+	/// was never sent, so no outcome is claimed and a later call may succeed.
+	#[error("environment remote route is redialing; the request was not sent")]
+	RemoteRedialing,
 	/// An approval answer named a query this client no longer holds open: it
 	/// was already answered, the daemon withdrew it, or the transport closed.
 	#[error("approval query {query_id} on request {request_id} is no longer open")]
@@ -585,12 +589,16 @@ impl ClientInner {
 
 	/// Error for request `request_id` whose response route was cut.
 	pub(crate) fn lost_error(&self, request_id: u64) -> ClientError {
-		if self
-			.link
-			.as_ref()
-			.is_some_and(|link| link.take_unknown(request_id))
-		{
-			return ClientError::OutcomeUnknown { request_id };
+		if let Some(link) = self.link.as_ref() {
+			if let Some(refusal) = link.take_refusal(request_id) {
+				return match refusal {
+					Refusal::Redialing => ClientError::RemoteRedialing,
+					Refusal::Terminal => self.closed_error(),
+				};
+			}
+			if link.take_unknown(request_id) {
+				return ClientError::OutcomeUnknown { request_id };
+			}
 		}
 		self.closed_error()
 	}
@@ -631,6 +639,14 @@ impl ClientInner {
 			link.acknowledge_loss();
 			return;
 		};
+		if let Loss::Refused { request_id, refusal } = loss {
+			// Record the refusal before the sender drops, so the woken caller reads it.
+			link.refuse(request_id, refusal);
+			let refused = self.pending.lock().remove(&request_id);
+			drop(refused);
+			link.acknowledge_loss();
+			return;
+		}
 		self.retire_in_flight(|request_id| loss.covers(request_id));
 		link.acknowledge_loss();
 		if matches!(loss, Loss::All) {
@@ -2724,15 +2740,6 @@ impl EnvClient {
 		body: client_frame::Body,
 		scope: Option<InvocationScope>,
 	) -> Result<(), ClientError> {
-		if self
-			.inner
-			.link
-			.as_ref()
-			.is_some_and(|link| link.is_failed())
-		{
-			// Reconnecting stopped: the call fails with its typed cause, not a route error.
-			return Err(self.inner.closed_error());
-		}
 		if let Some(scope) = scope.as_ref() {
 			self
 				.inner

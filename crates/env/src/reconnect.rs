@@ -31,7 +31,7 @@ use std::{
 };
 
 use flume::{Receiver, Sender};
-use omp_core::FastHashSet;
+use omp_core::{FastHashMap, FastHashSet};
 use omp_proto::env::v1::{
 	ClientFrame, ProtocolError, ServerFrame, ServerHello, cancel_request, client_frame, server_frame,
 };
@@ -43,6 +43,11 @@ use crate::FramePipe;
 
 /// Frames buffered in each direction of a reconnecting link.
 pub(crate) const LINK_CAPACITY: usize = 64;
+
+/// Slots of the remote queue reserved for control frames: cancels, revokes and
+/// answers, which have no response route of their own. Data frames stop short
+/// of them, so a control frame is not lost behind a full data queue.
+pub(crate) const CONTROL_RESERVE: usize = 8;
 
 /// Request id of the frame that marks a lost transport in a stable response
 /// stream. Every frame before it belongs to the lost transport. The client
@@ -269,6 +274,20 @@ pub enum ReconnectFailure {
 		/// The first `ServerHello` field that differs.
 		field: &'static str,
 	},
+	/// A control frame (a cancel, a revoke or an answer) could not be queued
+	/// behind a full remote queue. Such a frame is never dropped silently: the
+	/// remote route ends with this cause.
+	#[error("environment control frame could not be queued behind a full remote queue")]
+	ControlQueueFull,
+}
+
+/// Why the router refused a new remote request before it was sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refusal {
+	/// The remote route is redialing: the call was not sent and may be retried.
+	Redialing,
+	/// Reconnecting stopped: the call fails with the recorded cause.
+	Terminal,
 }
 
 /// Which in-flight requests a transport loss fails.
@@ -278,6 +297,9 @@ pub(crate) enum Loss {
 	All,
 	/// Only these request ids.
 	Requests(Vec<u64>),
+	/// One new request the router refused before sending it. Its caller gets the
+	/// refusal, and no outcome is claimed.
+	Refused { request_id: u64, refusal: Refusal },
 }
 
 impl Loss {
@@ -286,6 +308,7 @@ impl Loss {
 		match self {
 			Self::All => true,
 			Self::Requests(ids) => ids.contains(&request_id),
+			Self::Refused { .. } => false,
 		}
 	}
 }
@@ -297,20 +320,22 @@ pub(crate) fn loss_marker() -> ServerFrame {
 
 /// State one reconnecting link shares with the consumer of its frames.
 pub(crate) struct Link {
-	status:  watch::Sender<LinkStatus>,
+	status:   watch::Sender<LinkStatus>,
 	/// Requests a loss failed; their later frames are dropped, never replayed.
-	retired: Mutex<FastHashSet<u64>>,
+	retired:  Mutex<FastHashSet<u64>>,
 	/// Retired requests whose callers have not yet observed `OutcomeUnknown`.
-	unknown: Mutex<FastHashSet<u64>>,
+	unknown:  Mutex<FastHashSet<u64>>,
 	/// The losses the consumer applies at successive markers, oldest first.
-	losses:  Mutex<VecDeque<Loss>>,
+	losses:   Mutex<VecDeque<Loss>>,
 	/// Whether reconnecting stopped. Set before the status reports `Failed`, so
 	/// a call is refused without waiting on the status lock.
-	failed:  AtomicBool,
+	failed:   AtomicBool,
+	/// Refusals the router recorded for new requests, taken by each caller.
+	refusals: Mutex<FastHashMap<u64, Refusal>>,
 	/// Loss markers the consumer has applied; the link waits here for its own.
-	applied: watch::Sender<u64>,
+	applied:  watch::Sender<u64>,
 	/// Why reconnecting stopped, once it has.
-	failure: Mutex<Option<Arc<ReconnectFailure>>>,
+	failure:  Mutex<Option<Arc<ReconnectFailure>>>,
 }
 
 impl Link {
@@ -322,6 +347,7 @@ impl Link {
 			unknown: Mutex::new(FastHashSet::default()),
 			losses: Mutex::new(VecDeque::new()),
 			failed: AtomicBool::new(false),
+			refusals: Mutex::new(FastHashMap::default()),
 			applied: watch::channel(0).0,
 			failure: Mutex::new(None),
 		})
@@ -410,6 +436,16 @@ impl Link {
 		*self.failure.lock() = Some(failure);
 		self.failed.store(true, Ordering::Release);
 		self.status.send_replace(LinkStatus::Failed);
+	}
+
+	/// Records why the router refused request `request_id` before it was sent.
+	pub(crate) fn refuse(&self, request_id: u64, refusal: Refusal) {
+		self.refusals.lock().insert(request_id, refusal);
+	}
+
+	/// Takes the refusal the router recorded for request `request_id`, if any.
+	pub(crate) fn take_refusal(&self, request_id: u64) -> Option<Refusal> {
+		self.refusals.lock().remove(&request_id)
 	}
 
 	/// Whether reconnecting has stopped; a call made now fails with its cause.

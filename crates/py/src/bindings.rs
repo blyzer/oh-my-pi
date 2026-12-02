@@ -1267,6 +1267,7 @@ fn client_error(py: Python<'_>, error: ClientError) -> PyErr {
 		},
 		ClientError::TransportClosed
 		| ClientError::Transport(_)
+		| ClientError::RemoteRedialing
 		| ClientError::ReconnectFailed(_) => {
 			environment_exception(py, "Disconnected", &rendered_chain(&error))
 		},

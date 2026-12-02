@@ -239,7 +239,7 @@ async fn a_remote_call_during_reconnect_fails_fast_and_is_not_replayed() {
 			.expect("open a remote call");
 		let outcome = call.next_event().await;
 		let error = outcome.expect_err("a remote call made while redialing must fail");
-		assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+		assert!(matches!(error, ClientError::RemoteRedialing), "{error:?}");
 	}
 
 	// The Local route keeps serving while the remote route redials.
@@ -681,8 +681,7 @@ async fn a_cancel_that_cannot_be_queued_fails_the_remote_route_with_a_typed_caus
 		.await
 		.expect("a Cancel that cannot be queued must fail the remote route, not vanish");
 	let failure = failure_after_stop(&client).await;
-	// Checked by variant name so the file compiles against the reviewed API.
-	assert!(format!("{failure:?}").starts_with("ControlQueueFull"), "{failure:?}");
+	assert!(matches!(failure.as_ref(), ReconnectFailure::ControlQueueFull), "{failure:?}");
 }
 
 /// Review 822b P1-2: a NEW remote call made while the remote route redials is
@@ -711,7 +710,7 @@ async fn a_new_remote_call_while_redialing_is_refused_with_the_typed_error() {
 		.await
 		.expect("a refused call is answered at once")
 		.expect_err("a new remote call while redialing must be refused");
-	assert!(format!("{error:?}").starts_with("RemoteRedialing"), "{error:?}");
+	assert!(matches!(error, ClientError::RemoteRedialing), "{error:?}");
 }
 
 /// Owner decision 5: a reconnecting or exhausted remote route must not take
