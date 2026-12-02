@@ -137,7 +137,9 @@ License: MIT (`upstream:LICENSE`), "Copyright (c) 2025 Mario Zechner" and "Copyr
 
 ## Status in omp
 
-**Status: S1 done; S2 to S7 not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist.
+**Status: S1 and S2 done; S3 to S7 not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist.
+
+S2 landed dormant: `HttpMethod`, `HttpPostRequest`, `WebError::Unsupported`, a defaulted `HttpClient::post`, `SystemHttpClient`'s single-shot POST path (no retry, fixed `USER_AGENT`, no redirect so a 3xx is `HttpStatus`, no URL cache) and the explicit `ReadSourceAdapter::post` forward. No reader calls `post`; that forward is the only non-test call. Two details D2 does not state: a caller-set `User-Agent` is refused, and a request body over 64 KiB is refused before connecting (a judgement sized for the S5 query body, not a figure from this ADR). Remote evidence for `916050b8fd` is in the `STATUS.md` row.
 
 S1 landed as tests only: a `#[cfg(test)] mod tests` in `crates/tools/src/read/web/scrapers/catalog.rs` with 14 test functions that pin the 59 rows' matches, near misses, API URLs and declines as they behave today. No production code changed. Commits: `10a2e9fdd0` (13 tests), `747e80d65b` (the 14th test, `path_rules_claim_other_hosts_today`) and `8c2b1d7c78` (correction of that test's YouTube endpoint expectation). The 14th test pins a known over-match without fixing it: the catalog's path-only Mastodon rule claims `youtube.com/@…`, `stackoverflow.com/users/…` and `medium.com/@…` ahead of the dedicated scrapers, and dispatch falls through on `None`, so the cost is one wasted request. A fix is outside S1.
 
