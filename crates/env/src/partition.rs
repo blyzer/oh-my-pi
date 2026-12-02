@@ -255,6 +255,34 @@ async fn route_reconnecting(
 						continue;
 					}
 				}
+				if backend == Backend::Remote
+					&& reconnect
+						.as_ref()
+						.is_some_and(|reconnect| !reconnect.remote.is_connected())
+				{
+					// The remote link is redialing. Answer now rather than queue the request
+					// behind the outage: a queued request would reach the new daemon long after
+					// its caller moved on, and a full queue would stall the Local route.
+					if frame.request_id != 0 && opens_response_route(&frame) {
+						routes.requests.remove(&frame.request_id);
+						if let Some(invocation) = routes.request_invocations.remove(&frame.request_id) {
+							routes.invocations.remove(&invocation);
+						}
+						client_tx
+							.send_async(ServerFrame {
+								request_id: frame.request_id,
+								body: Some(server_frame::Body::Error(omp_proto::env::v1::ProtocolError {
+									code: omp_proto::env::v1::ProtocolErrorCode::Internal as i32,
+									message: "remote environment backend is reconnecting".to_owned(),
+									..Default::default()
+								})),
+								..ServerFrame::default()
+							})
+							.await
+							.map_err(|_| PartitionError::ClientClosed)?;
+					}
+					continue;
+				}
 				if backend == Backend::Remote && !remote_open {
 					if frame.request_id != 0 {
 						client_tx
@@ -273,8 +301,8 @@ async fn route_reconnecting(
 					continue;
 				}
 				if backend == Backend::Remote && reconnect.is_some() {
-					// A reconnecting route whose link has ended fails this request through
-					// the closed branch of the remote receiver, so the frame is dropped here.
+					// The link was connected when this frame was queued. If it ends before
+					// taking the frame, the closed branch of the remote receiver answers the request.
 					let _ = remote_tx.send_async(frame).await;
 				} else {
 					let target = match backend { Backend::Local => &local_tx, Backend::Remote => &remote_tx };
@@ -390,6 +418,7 @@ async fn lose_remote(
 	routes
 		.invocations
 		.retain(|_, backend| *backend != Backend::Remote);
+	reconnect.remote.discard(lost.iter().copied());
 	reconnect.client.set_loss(Loss::Requests(lost));
 	client
 		.send_async(ServerFrame { request_id: LOSS_MARKER, ..ServerFrame::default() })

@@ -169,7 +169,8 @@ pub enum LinkStatus {
 	Reconnecting {
 		/// The loss being repaired, counted from 1.
 		epoch:   u32,
-		/// The attempt being waited for or made, counted from 1.
+		/// The attempt being waited for or made, counted from 1. Attempt 0 means
+		/// the loss was seen and the first dial has not started yet.
 		attempt: u32,
 	},
 	/// Reconnecting stopped; every call fails with
@@ -296,6 +297,17 @@ impl Link {
 			loss: Mutex::new(None),
 			failure: Mutex::new(None),
 		})
+	}
+
+	pub(crate) fn is_connected(&self) -> bool {
+		matches!(*self.status.borrow(), LinkStatus::Connected { .. })
+	}
+
+	/// Drops later frames of requests a lost transport took with it, without an
+	/// unknown-outcome mark: frames still queued for that transport must not
+	/// reach a new one.
+	pub(crate) fn discard(&self, request_ids: impl Iterator<Item = u64>) {
+		self.retired.lock().extend(request_ids);
 	}
 
 	pub(crate) fn subscribe(&self) -> watch::Receiver<LinkStatus> {
@@ -431,6 +443,7 @@ impl LinkTask {
 			// Every frame of the lost transport is already on `responses`, so the
 			// marker follows them and the consumer retires in arrival order.
 			epoch += 1;
+			link.set_status(LinkStatus::Reconnecting { epoch, attempt: 0 });
 			link.set_loss(Loss::All);
 			if responses.send_async(loss_marker()).await.is_err() {
 				return;
@@ -450,6 +463,7 @@ impl LinkTask {
 			// A handshake that never completed has nothing to repeat: the
 			// consumer sees an ordinary closed transport.
 			let (Some(hello_frame), Some(expected)) = (hello.as_ref(), server_hello.as_ref()) else {
+				link.set_status(LinkStatus::Failed);
 				return;
 			};
 			tracing::warn!(epoch, "environment transport lost; reconnecting");

@@ -699,10 +699,13 @@ enum OutcomeReplicationError {
 	},
 }
 
+/// Blob downloads are ranged reads that verify their hash, so resuming from the
+/// verified offset is safe after a lost transport or an unknown outcome.
 const fn resumable_blob_error(error: &omp_env::ClientError) -> bool {
 	matches!(
 		error,
 		omp_env::ClientError::TransportClosed
+			| omp_env::ClientError::OutcomeUnknown { .. }
 			| omp_env::ClientError::StreamLost(_)
 			| omp_env::ClientError::IncompleteBlob
 	)

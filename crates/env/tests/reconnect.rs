@@ -197,6 +197,89 @@ fn update(request_id: u64, invocation_id: &str) -> frame::ServerFrame {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_remote_call_during_reconnect_fails_fast_and_is_not_replayed() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (daemon, connector) = scripted([]);
+	let mut remote_tools = FastHashSet::default();
+	remote_tools.insert(Str::from("bash"));
+	let (client, _router) = PartitionedEnvTransport::spawn_reconnecting(
+		local_pipe,
+		DialedPipe::new(remote_pipe),
+		Arc::new(remote_tools),
+		connector,
+		ReconnectPolicy::DEFAULT,
+	);
+	let (served, (), ()) = tokio::join!(
+		client.hello(client_hello()),
+		accept(&local, daemon_hello()),
+		accept(&remote, daemon_hello()),
+	);
+	served.expect("partitioned hello");
+	drop(remote);
+
+	// The repeated hello stays unanswered, so the remote route is still redialing.
+	let replacement = daemon.next_server().await;
+	let repeated = replacement.recv().await.expect("the repeated hello");
+	assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+
+	// Remote calls made while redialing fail at once and none is queued for the
+	// daemon.
+	for index in 0..70 {
+		let mut call = client
+			.invoke(invoke(&format!("redialing-{index}"), "bash"))
+			.await
+			.expect("open a remote call");
+		let outcome = tokio::time::timeout(Duration::from_secs(1), call.next_event())
+			.await
+			.expect("a remote call made while redialing must not hang");
+		let error = outcome.expect_err("a remote call made while redialing must fail");
+		assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+	}
+
+	// The Local route keeps serving while the remote route redials.
+	let mut local_call = client
+		.invoke(invoke("local-call", "ask"))
+		.await
+		.expect("open the local call");
+	let local_frame = local
+		.recv()
+		.await
+		.expect("the local call reaches the session host");
+	local
+		.send(update(local_frame.request_id, "local-call"))
+		.await
+		.expect("local update");
+	let event = local_call
+		.next_event()
+		.await
+		.expect("the Local route serves during the remote redial");
+	assert!(matches!(event, Some(omp_env::InvocationEvent::Update(_))), "{event:?}");
+
+	// Once the daemon answers the repeated hello, the first call it receives is the
+	// new one.
+	replacement
+		.send(hello_frame(daemon_hello()))
+		.await
+		.expect("answer the repeated hello");
+	tokio::time::sleep(Duration::from_millis(1)).await;
+	let _after = client
+		.invoke(invoke("after-reconnect", "bash"))
+		.await
+		.expect("open a remote call after the reconnect");
+	let sent = replacement
+		.recv()
+		.await
+		.expect("the new call reaches the reconnected daemon");
+	match sent.body {
+		Some(client_frame::Body::InvokeTool(request)) => {
+			assert_eq!(request.invocation_id, "after-reconnect");
+		},
+		other => panic!("a call made while redialing was replayed: {other:?}"),
+	}
+}
+
 #[test]
 fn the_default_policy_is_five_attempts_from_250_ms_capped_at_5_s() {
 	let policy = ReconnectPolicy::DEFAULT;
@@ -564,6 +647,8 @@ async fn a_reconnecting_remote_route_does_not_block_the_local_route() {
 		.send(hello_frame(daemon_hello()))
 		.await
 		.expect("replacement hello");
+	// The link takes the answer and reattaches before the next request is routed.
+	tokio::time::sleep(Duration::from_millis(1)).await;
 	let (listed, _) = tokio::join!(list(&client), serve_list(&replacement));
 	listed.expect("a remote call succeeds after the remote route reconnects");
 }
