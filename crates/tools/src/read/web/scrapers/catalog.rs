@@ -748,4 +748,25 @@ mod tests {
 			assert_eq!(api_url(site, &parsed).as_deref(), Some(expected), "{url}");
 		}
 	}
+
+	// Known over-matches, pinned as they are today. `site_matches` reads only the
+	// path for the Mastodon row, so it claims any host with that shape. `render`
+	// asks the catalog first, so its GET goes out even when no dedicated scraper
+	// owns the page (YouTube handles videos only). A fix changes these assertions
+	// in the same commit.
+	#[test]
+	fn path_rules_claim_other_hosts_today() {
+		for (url, endpoint) in [
+			(
+				"https://www.youtube.com/@ExampleChannel",
+				"https://youtube.com/api/v1/statuses/ExampleChannel",
+			),
+			("https://stackoverflow.com/users/1/ada", "https://stackoverflow.com/api/v1/statuses/ada"),
+			("https://medium.com/@ada/post-title", "https://medium.com/api/v1/statuses/post-title"),
+		] {
+			let parsed = parse(url);
+			assert_eq!(find(&parsed), Some(Site::Mastodon), "{url}");
+			assert_eq!(api_url(Site::Mastodon, &parsed).as_deref(), Some(endpoint), "{url}");
+		}
+	}
 }
