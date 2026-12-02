@@ -124,6 +124,9 @@ row says otherwise.
 | First test build after a dev build | 238.2 s. Test builds recompile the members (51 units against 17). | same file, `:50`, `:70` |
 | Warm sccache with a fresh target dir | 131-143 s against 261-577 s cold | `docs/audits/sccache-mac-measurement.md:60-90` |
 | Second worktree with a shared sccache | Only 70% hits, likely because `CARGO_MANIFEST_DIR`/`OUT_DIR` absolute paths enter the key [I]; new content is about 35% slower | same file, `:90-95` |
+| Edit loop on the `omp-envd` tests, Linux runner, repository default (no incremental) | 167 s and 178 s per one-line edit | `docs/audits/remote-cache-trial.md`, second round, arm 4 |
+| The same with `CARGO_INCREMENTAL=1` | 72 s and 70 s; 379 s once to enter the regime; target dir 27 GB to 39 GB | same |
+| Remote caches and remote execution | Bazel with BuildBuddy's cache recovers a build in 4 to 16 s. BuildBuddy remote execution gave no gain on `omp-shell` (158 s against 167 s locally), and `omp-envd` cannot run remotely without the CPython tree as action inputs. sccache on the GitHub Actions backend: 25 to 44 s on a fresh runner against 108 s uncached | same, arms 1 to 3 |
 | Linux reference host (4 vCPU, 15 GiB) | Cold `omp` 405.8 s (target dir 5.1 GB on disk). Cold e2e test build 427.6 s (target dir 7.3 GB). Cold workspace test build 656 s (target dir 18 GB). The GB figures are disk, not RAM. | `docs/audits/cranelift-panic-cleanup.md:8`, `:486-508` |
 
 **Observed on the owner's machine (2026-10-08).** This is not repository evidence.
