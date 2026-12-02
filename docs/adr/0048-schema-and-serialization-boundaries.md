@@ -221,8 +221,6 @@ Benchmarks in the research document stay plans (UNVERIFIED) and do not gate CI.
 
 - **Done:** Buf breaking configuration and CI, B1, B2, B3, B4, B5, B6, B7, and B8.
 - **Done:** B5 replay checks that the discovered fixture names equal the registered `corpus()` names, then folds each journal and compares it with its recorded snapshot (`crates/session/tests/golden_journals.rs:golden_journals_open_and_fold_to_their_recorded_snapshots`).
-- **Open:** B9 fixes the Python schema revision drift, but
-  `docs/architecture/processes.md` still contains the stale
-  `WorkerProcess::spawn` description and issue filing for WorkerHello and
-  gateway Hello is not established.
-- **Open verification:** B9 daemon-context authority verification.
+- **Done (B9, re-read 2026-12-02 at `omp2` `31ceada225`):** `limits.py` `SCHEMA_REV` equals `omp_proto::SCHEMA_REV` (31); the host refuses a worker whose `WorkerHello` has another schema revision, API level or worker id (`crates/envd/src/worker_process.rs`); the `docs/architecture/processes.md` worker row now describes `PythonWorkerProcesses::spawn`. The comment at `crates/proto/build.rs:38-40` matches the loop that follows it.
+- **Open (B9):** no Hello handling was found for `chat --gateway`. GitHub issues are disabled in this repository, so the item stays in `TASKS.md`.
+- **Open verification:** B9 daemon-context authority verification has no written specification.

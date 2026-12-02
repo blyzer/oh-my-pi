@@ -57,9 +57,7 @@ error. No council verdict is recorded.
   ADR 0048 section).
 - **RESOLVED** **ADR 0048 B5:** the owner chose one fixture per durable behavior family with no
   redundant field permutations. Implemented and verified; see the ADR 0048 section below.
-- **OPEN** **ADR 0048 B9:** Variant 1 is selected. Open: the stale `WorkerProcess::spawn` text in
-  `docs/architecture/processes.md`, issues for WorkerHello and gateway Hello validation, and daemon-context
-  authority verification (ADR 0048 Status in omp). It does not wait on the owner.
+- **OPEN** **ADR 0048 B9:** Variant 1 is selected. Done (re-read 2026-12-02 at `omp2` `31ceada225`): the `limits.py` `SCHEMA_REV` drift, the `WorkerHello` identity check on the host (`crates/envd/src/worker_process.rs`) and the stale `docs/architecture/processes.md` worker row. Open: gateway Hello validation (no Hello handling was found for `chat --gateway`; GitHub issues are disabled in this repository, so the item is tracked here and not filed) and daemon-context authority verification, which has no written specification (ADR 0048 Status in omp). It does not wait on the owner.
 - **RESOLVED** **ADR 0048 acceptance:** the owner confirmed the Buf ignore list with `toolhost`
   retained, and chose the lenient B1 decode variant (TASKS line 37, ADR "Required evidence").
   The code records the same choice: `journal/src/data.rs:574-579` is a hand-written lenient
@@ -432,7 +430,7 @@ Found while building units 2 and 4, and not part of R1:
 
 ## ADR 0075 — extension credential host placement (accepted 2026-11-25, with conditions)
 
-Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). Partially implemented: S-amend, S0, S1 and S3 landed in PR #734; S2, S4 and S5 are not started. The owner chose option A: the host places the credential header and the key never reaches the extension. Slices are one PR each, in this order.
+Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). All slices are present in code: S-amend, S0, S1 and S3 landed in PR #734, S2 in PR #738, S4 in PR #741, and S5 after it (re-read 2026-12-02 at `omp2` `31ceada225`). The credentials CONTROL domain is not bound in production; S4 placement uses its own `PlacementAuthority`, bound in the headless kernel. The owner chose option A: the host places the credential header and the key never reaches the extension. Slices are one PR each, in this order.
 
 - **DONE** Owner questions O1 to O5 answered: same file as `omp ext grant`; project-scoped extensions never hold credentials (D13); ADR 0040 is amended first; no migration period; option A only, `reveal` on a concrete need.
 - **DONE** S-amend ADR 0040 amendment (`## Amendment (2026-11-25)` replacing the first credential rule) and a pointer from ADR 0049 rule 7. Landed first (O3). The `docs/py/11-env.md` `credential` keyword is documented with S3, when the keyword exists.
@@ -452,7 +450,7 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 ## ADR 0058 — context tools: `out://` and `cfg://` (accepted 2026-12-02, with conditions)
 Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O7 (see `STATUS.md`).
 - **OPEN** C1 the `config` device, read only, behind `sv_config_device_enabled` (default off).
-- **OPEN** X0 the ADR 0050 amendment that adds the write contract (the text is in ADR 0058 D1a; the owner accepted it under O1). X1, the `out` extension, follows X0.
+- **OPEN** X0 the ADR 0050 amendment that adds the write contract (ADR 0050 S1 to S5 already exist in code) (the text is in ADR 0058 D1a; the owner accepted it under O1). X1, the `out` extension, follows X0.
 - **DEFERRED** X2 the shell-redirect and eval transports (O3).
 - **BLOCKED** C2 session writes through the allowlist, until O7 is answered: whether a persisted `omp config set` takes effect in the running session, and whether the config directory is inside the default sandbox's writable roots.
 - **OPEN** a separate record on real gates for `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` (O6); it changes existing behaviour and is not part of C1 or C2.

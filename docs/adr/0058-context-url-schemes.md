@@ -79,7 +79,7 @@ Research: [context-tools](../research/context-tools.md). Ledger gap 11. The clas
 ## Consequences
 
 - An agent can read its settings, and change a few harmless ones for the session, without a shell call. No existing flag, tool, schema, command or scheme changes.
-- `out://` waits on ADR 0050 S1-S4 and its write-contract amendment. Until then nothing changes.
+- `out://` waits on the ADR 0050 write-contract amendment (X0). ADR 0050 S1 to S5 already exist. Until X0 lands nothing changes.
 - The finding that `sv_cheats` is Script-writable and no production variable is `UNSAFE` is independent of this record and needs an owner decision (O6).
 
 ## Slices
@@ -91,7 +91,7 @@ One PR each. `sv_config_device_enabled` (bool, default false) gates C1-C2. `out:
 | C1 | `config` device, read only (`omp-tools`), mounted at depth 0 | List, namespace and one-setting reads; credential-like values redacted | A seeded credential never appears; each of `sv_exec_remote_credential`, `sv_exec_remote_credential_header` reads `<redacted>`; unknown name fails; device absent when the convar is off and at depth 1; roster identical before and after |
 | C2 | Session write through the allowlist | Only allowlisted names; `SetSource::Script`; session layer only; exec-tier approval; scoped reset | `sv_cheats`, `sv_sandbox_allow_domains`, `sv_approval_mode`, `sv_exec_remote_endpoint`, `sv_browser_cdp_url` each refused; allowlisted write lands in the session layer and a `reset` restores the prior archive value; `reset` of a name the device did not write is refused; a user-set archive value is untouched |
 | X0 | ADR 0050 amendment: write contract (owner) | Dispatch, `max_write_bytes`, caller gate, approval, lifecycle written down | Docs review; no code |
-| X1 | `out` extension (after 0050 S1-S4 and X0) | Manifest declares `out` writable, effect-free, 64 KiB; a write shows the body as a reply | Write shows one reply; body over bound refused before dispatch; write from depth 1 refused by core; disabled by default; before S2 the write fails closed |
+| X1 | `out` extension (after X0; ADR 0050 S1-S5 exist) | Manifest declares `out` writable, effect-free, 64 KiB; a write shows the body as a reply | Write shows one reply; body over bound refused before dispatch; write from depth 1 refused by core; disabled by default; before S2 the write fails closed |
 | X2 | Shell redirect and eval transports | `cmd > out://` and an eval `tool.write` deliver the same reply | Redirect test through `crates/tools/src/shell_uri.rs`; eval bridge test |
 
 ## Open questions
@@ -118,7 +118,7 @@ Settled by the code, not open: the `hub jobs` output cap (64 KiB); `xd://` is co
 
 ## Status in omp
 
-**Not started.** The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O7. Per those answers, C1 and X0 may start; X1 follows X0; X2 is deferred (O3); C2 waits for the answer to O7. Reusable: convar flags and `SetSource`, `dyn` and device mounting, `hub`. Blocked: X1-X2 on ADR 0050 S1-S4 and X0. Not existing: a device mount site depending on session depth (C1 adds it). Unverified: the exact failure text of a write to an undeclared scheme; the persisted-config questions in O7.
+**Not started.** The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O7. Per those answers, C1 and X0 may start; X1 follows X0; X2 is deferred (O3); C2 waits for the answer to O7. Reusable: convar flags and `SetSource`, `dyn` and device mounting, `hub`. Blocked: X1-X2 on X0 only: ADR 0050 S1 to S5 exist in code with tests (re-read 2026-12-02 at `omp2` `31ceada225`), but a write contract does not. Not existing: a device mount site depending on session depth (C1 adds it). Unverified: the exact failure text of a write to an undeclared scheme; the persisted-config questions in O7.
 
 ## Review (EGM, 2026-11-13)
 

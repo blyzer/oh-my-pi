@@ -1128,6 +1128,18 @@ measurement was repeated for this re-verification. The record stays `proposed`. 
 gate of the 2026-10-31 amendment is unmet. Memory relief lacks a threshold and role-inclusive
 measurements. Warm wall time is unjudgeable for the product until a warm-state backend exists.
 
+Re-read 2026-12-02 against `omp2` at `31ceada225` (read-only audit; no build, test, remote run or
+measurement). The producer is implemented and off by default (`sv_exec_agent_runs`). Real reattach
+and `EffectsUnknown` on restart are implemented; the live reattach test is `#[ignore]` and was not
+run. The owner-acceptance gate is merged: the marker is `sv_exec_accepted`, default false
+(commit `636e78312c`). The per-recipe memory-relief threshold does not exist in `scripts/` or
+`crates/`. The 2026-11-05 ruling holds in code except for two leftovers in core, both generic code
+that still carries a vendor name: `crates/driver/src/exec_composer.rs` (`DELEGATED_PROFILE =
+"buildbuddy"`) and `crates/driver/src/delegated_backend.rs` (`REVISION = "buildbuddy.1"`). The
+client-CPU verdict, a warm-state backend, the relief threshold, owner acceptance (D1) and a live
+check are still open. The record stays `proposed`. The 2026-11-04 section below is superseded by the
+2026-11-11 amendment.
+
 Composed into a product path (Part L Slice 1 and the Slice 2 local path):
 
 - The ADW remote code phase. `crates/driver/src/adw/remote.rs:ProductionAdwHost::run_remote`
