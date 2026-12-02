@@ -241,7 +241,8 @@ Owner prompt 2026-11-12, roadmap P0 to P5. New records: [0051](0051-durable-resu
 
   - **Owner decision status (2026-11-16):** Q10/Q15 resolve the bare program once at approval, then hash and re-hash it; Q14 places the kind in host vocabulary (`crates/ext`) with vendor rows in T2 and an `omp_api` bump; Q17 re-applies skipped settings only when the approval digest matches; Q2, Q5, Q11, Q12 and Q16 use the corrected recommendations recorded in the ACP design doc. AS is REV=2 with an end-to-end Python `Continue` test and denied-decision log; XS is method-first as above. RO1 (ADR 0052 router), accepted as corrected: required policy is a hard filter by exact match, and required features by containment (an extra feature is not a miss); cost and availability only order the executors that pass and never drop one; a confinement-bearing capability counts only when verified, not when advertised; when only unavailable executors pass the filters, the router refuses. The 11 unanimous items remain recommendations only. These are decisions and follow-up scope, not completed implementation.
   - ADR 0040 Gaps 1, 3, 4: do not accept yet. The two Step 2 tests ADR 0040 D1 requires do not exist (`execution_no_node_no_start_on_restart`, `execution_t13_crash_between_acceptance...`). Defer the Gap 2 live check with a hard trigger: before stage-2 work, before enabling `sv_exec_agent_runs` on any other machine, or before any non-test recipe. Keep the default off.
-- **OPEN** ADRs 0051 to 0053 are proposals, not implementation-ready: an EGM implementation-readiness review (2026-11-12) found factual errors, now corrected, and decisions left open, now listed in each record's "Not yet specified" section. Settle those lists before code.
+- **DECIDED 2026-12-02** ADR 0051 is accepted with the ADR's recommended answers to O1 to O3 (STATUS.md). ADRs 0052 and 0053 stay proposals.
+- **OPEN** ADRs 0052 and 0053 are proposals, not implementation-ready (ADR 0051 was accepted 2026-12-02): an EGM implementation-readiness review (2026-11-12) found factual errors, now corrected, and decisions left open, now listed in each record's "Not yet specified" section. Settle those lists before code.
 - **OPEN** the question text for the four decisions above was judged not decidable from its own text for three of them (reviewer finding); rewrite with definitions before asking the owner again.
 
 ## ADR 0056 — consult a saved session
@@ -465,6 +466,11 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - `adr0048-slice-c` is retained as evidence but is superseded for status by
   this file.
 - `pr-deferred-audit` is retained as a dated audit, not an active queue.
+
+## ADR 0057 — session tools (accepted 2026-12-02)
+Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O4 (see `STATUS.md`); O5 is settled by P3. Slices are one PR each, in the ADR's order L, P, A. Convars are default off.
+- **OPEN** L1 `/local` over the `local.rs` containment (`cl_local_command_enabled`); P1 `ai_model_presets` store, validator and pure save/apply; P2 `/modelpreset` verbs and picker rows (`cl_modelpreset_enabled`); P3 the v1 importer maps `modelPresets`; A1 the pure anonymizer in `omp-session`; A2 `omp anonymize`; A3 `/dump anon` (`cl_anonymize_enabled`).
+- **DECIDED** (O1) recording R1 to R3 is deferred and an external recorder is documented; (O2) the export covers the main journal only, a later slice adds subagents under the same token table; (O3) `/modelpreset` apply follows `ai_model_role_storage` in the PR that adds a consumer; (O4) no project-defined presets.
 
 ## Validation rule for future sessions
 
