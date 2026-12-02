@@ -857,10 +857,11 @@ async fn a_cancel_for_a_request_of_the_lost_connection_never_reaches_the_new_one
 /// queue full is ended as OutcomeUnknown while its daemon keeps running it on
 /// the live connection. The router must therefore cancel the request on that
 /// connection, through the control slots, before it retires the request. The
-/// daemon never reads, so the queue fills to its data limit; the follow-up then
-/// saturates. Paused time: the only timer is the drain's, and it fires once the
-/// daemon has no more frames. Mutation caught: ending the request without
-/// queuing its Cancel (the reviewed `end_in_flight_as_unknown`).
+/// daemon reads the owner's invoke first, so the request is running there, and
+/// then stops reading, so the queue fills to its data limit and the follow-up
+/// saturates. Paused time: the drain's timeout fires once the daemon has no
+/// more frames. Mutation caught: ending the request without queuing its Cancel
+/// (the reviewed `end_in_flight_as_unknown`).
 #[tokio::test(start_paused = true)]
 async fn a_request_ended_by_saturation_is_cancelled_on_the_live_daemon() {
 	let (local_pipe, local) = in_process_frames(8);
@@ -873,7 +874,19 @@ async fn a_request_ended_by_saturation_is_cancelled_on_the_live_daemon() {
 		.invoke(invoke("saturated-owner", "bash"))
 		.await
 		.expect("open the owner");
-	// Kept alive, so no drop queues a Cancel of its own.
+	let delivered = remote
+		.recv()
+		.await
+		.expect("the owner's invoke reaches the daemon");
+	let owner_id = delivered.request_id;
+	match &delivered.body {
+		Some(client_frame::Body::InvokeTool(request))
+			if request.invocation_id == "saturated-owner" => {},
+		other => panic!("the first frame is not the owner's invoke: {other:?}"),
+	}
+
+	// The daemon never reads again. Kept alive, so no drop queues a Cancel of its
+	// own.
 	let _stalled = stall_remote(&client, 120).await;
 	owner
 		.commit_args(Bytes::new(), Bytes::new(), 0, None)
@@ -885,54 +898,25 @@ async fn a_request_ended_by_saturation_is_cancelled_on_the_live_daemon() {
 		.expect_err("the saturated request ends as outcome unknown");
 	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
 
-	let mut owner_delivered = false;
+	let mut seen = 0_usize;
 	let mut cancelled = false;
-	let mut seen = Vec::new();
 	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(50), remote.recv()).await {
-		seen.push(format!(
-			"{}:{}",
-			frame.request_id,
-			frame.body.as_ref().map_or("none", |body| match body {
-				client_frame::Body::InvokeTool(_) => "invoke",
-				client_frame::Body::ArgsCommitted(_) => "args",
-				client_frame::Body::Cancel(_) => "cancel",
-				_ => "other",
-			})
-		));
-		let for_owner = frame
-			.scope
-			.as_ref()
-			.is_some_and(|scope| scope.invocation_id == "saturated-owner");
-		match frame.body {
-			Some(client_frame::Body::InvokeTool(request))
-				if request.invocation_id == "saturated-owner" =>
-			{
-				owner_delivered = true;
-			},
-			Some(client_frame::Body::Cancel(cancel))
-				if for_owner
-					&& matches!(
-						cancel.target,
-						Some(frame::cancel_request::Target::TargetRequestId(_))
-					) =>
-			{
+		seen += 1;
+		if let Some(client_frame::Body::Cancel(cancel)) = frame.body.as_ref() {
+			let targets_owner = matches!(
+				cancel.target,
+				Some(frame::cancel_request::Target::TargetRequestId(id)) if id == owner_id
+			);
+			if targets_owner {
 				cancelled = true;
 				break;
-			},
-			_ => {},
+			}
 		}
 	}
 	assert!(
-		owner_delivered,
-		"the owner's invoke did not reach the daemon (frames: {:?})",
-		seen.iter().take(4).collect::<Vec<_>>()
-	);
-	assert!(
 		cancelled,
-		"the daemon kept running the saturated request: no Cancel reached the live connection ({} \
-		 frames: {:?})",
-		seen.len(),
-		seen.iter().rev().take(4).collect::<Vec<_>>()
+		"the daemon kept running the saturated request: no Cancel of request {owner_id} reached the \
+		 live connection ({seen} frames after the owner's invoke)"
 	);
 }
 
