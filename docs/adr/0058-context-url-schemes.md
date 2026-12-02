@@ -118,7 +118,7 @@ Settled by the code, not open: the `hub jobs` output cap (64 KiB); `xd://` is co
 
 ## Status in omp
 
-**Not started.** The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O7. Per those answers, C1 and X0 may start; X1 follows X0; X2 is deferred (O3); C2 waits for the answer to O7. Reusable: convar flags and `SetSource`, `dyn` and device mounting, `hub`. Blocked: X1-X2 on X0 only: ADR 0050 S1 to S5 exist in code with tests (re-read 2026-12-02 at `omp2` `31ceada225`), but a write contract does not. Not existing: a device mount site depending on session depth (C1 adds it). Unverified: the exact failure text of a write to an undeclared scheme; the persisted-config questions in O7. Second amendment of ADR 0050 (2026-12-02) in code: the per-declaration subagent gate (caller depth from the connection; SCHEMA_REV 32).
+**Not started.** The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O7. Per those answers, C1 and X0 may start; X1 follows X0; X2 is deferred (O3); C2 waits for the answer to O7. Reusable: convar flags and `SetSource`, `dyn` and device mounting, `hub`. Blocked: X1-X2 on X0 only: ADR 0050 S1 to S5 exist in code with tests (re-read 2026-12-02 at `omp2` `31ceada225`), but a write contract does not. Not existing: a device mount site depending on session depth (C1 adds it). Unverified: the exact failure text of a write to an undeclared scheme; the persisted-config questions in O7. Second amendment of ADR 0050 (2026-12-02) in code: the per-declaration subagent gate (caller depth from the connection).
 
 ## Review (EGM, 2026-11-13)
 
