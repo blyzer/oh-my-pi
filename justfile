@@ -552,6 +552,12 @@ check-ci-paths:
 license-check:
     cargo deny --locked check licenses sources
 
+# `just license-check` on a BuildBuddy runner. The remote image does not ship cargo-deny, so install the version CI pins (0.20.2) first, then run the same gate unchanged.
+[group('remote')]
+remote-license-check:
+    command -v cargo-deny >/dev/null 2>&1 || cargo install --locked --version 0.20.2 cargo-deny
+    cargo deny --locked check licenses sources
+
 # Build the release binary and package it as dist/omp-<sha>-aarch64-apple-darwin.{tar.gz,pkg,sha256} (macOS arm64).
 [group('release')]
 package-macos: build-release
