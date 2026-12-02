@@ -37,7 +37,7 @@ use omp_agent::delegated::ExecutorId;
 use omp_con::Ctx;
 use omp_core::Str;
 use omp_envd::{
-	acp_client::{AcpExecutor, AcpProfile, LoginNotice},
+	acp_client::{AcpExecutor, AcpProfile, ApprovedProgram, LoginNotice},
 	child_env::ChildEnv,
 };
 
@@ -105,16 +105,18 @@ pub fn enabled_executors(ctx: &Ctx) -> Vec<AcpExecutor> {
 		let route = SV_DELEGATED_DSH_ROUTE.get(ctx);
 		let model = SV_DELEGATED_DSH_MODEL.get(ctx);
 		out.push(
-			AcpExecutor::new(program, ["--profile", "acp"])
+			AcpExecutor::new(program.clone(), ["--profile", "acp"])
 				.with_id(DSH_ID)
+				.with_launch(ApprovedProgram::approve(&program))
 				.with_profile(dsh_profile(&route, &model))
 				.with_env(dsh_env(&std::env::vars_os().collect::<Vec<_>>())),
 		);
 	}
 	if let Some(program) = enabled(&SV_DELEGATED_DEVIN_PROGRAM.get(ctx)) {
 		out.push(
-			AcpExecutor::new(program, ["acp"])
+			AcpExecutor::new(program.clone(), ["acp"])
 				.with_id(DEVIN_ID)
+				.with_launch(ApprovedProgram::approve(&program))
 				.with_profile(devin_profile()),
 		);
 	}
@@ -123,7 +125,7 @@ pub fn enabled_executors(ctx: &Ctx) -> Vec<AcpExecutor> {
 		// on launch otherwise. `--permission-mode default` overrides an operator
 		// `always-approve` in `~/.grok/config.toml`, so tool use asks over ACP.
 		out.push(
-			AcpExecutor::new(program, [
+			AcpExecutor::new(program.clone(), [
 				"--no-auto-update",
 				"--sandbox",
 				"read-only",
@@ -133,7 +135,8 @@ pub fn enabled_executors(ctx: &Ctx) -> Vec<AcpExecutor> {
 				"--no-leader",
 				"stdio",
 			])
-			.with_id(GROK_ID),
+			.with_id(GROK_ID)
+			.with_launch(ApprovedProgram::approve(&program)),
 		);
 	}
 	out
@@ -275,6 +278,26 @@ mod tests {
 		assert_eq!(get("DSH_HOME"), Some(OsString::from("/home/u/.dsh")));
 		assert_eq!(get("PATH"), Some(OsString::from("/usr/bin")));
 		assert_eq!(get("DEEPSEEK_API_KEY"), None);
+	}
+
+	#[tokio::test]
+	async fn an_interpreter_named_as_an_agent_is_refused_at_probe() {
+		let ctx = Ctx::new();
+		ctx.exec("sv_delegated_devin_program /bin/sh", Source::Console)
+			.unwrap();
+		let executors = enabled_executors(&ctx);
+		assert_eq!(executors.len(), 1, "the refused CLI stays registered, so its refusal is visible");
+		let error = omp_agent::delegated::DelegatedExecutor::probe(&executors[0])
+			.await
+			.err()
+			.expect("refused");
+		assert!(
+			matches!(error, omp_agent::delegated::ExecutorError::LaunchRefused {
+				reason: omp_agent::delegated::LaunchRefusal::Interpreter,
+				..
+			}),
+			"{error:?}"
+		);
 	}
 
 	#[test]
