@@ -37,8 +37,8 @@ pub enum AuthGatewayError {
 	NonLoopbackBind(SocketAddr),
 }
 
-/// Accepts only loopback bind addresses (127.0.0.0/8 and ::1) for `serve`.
-fn ensure_loopback_bind(bind: SocketAddr) -> Result<(), AuthGatewayError> {
+/// Accepts only loopback bind addresses (127.0.0.0/8 and `::1`) for `serve`.
+const fn ensure_loopback_bind(bind: SocketAddr) -> Result<(), AuthGatewayError> {
 	if bind.ip().is_loopback() {
 		Ok(())
 	} else {
