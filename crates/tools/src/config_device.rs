@@ -266,7 +266,7 @@ mod tests {
 				name:    Str::new(name),
 				desc:    sf!("test credential"),
 				ty:      <Str as omp_con::ConType>::SPEC,
-				flags:   VarFlags::empty(),
+				flags:   VarFlags::NONE,
 				default: Value::Str(Str::new(SECRET)),
 				meta:    Arc::from([]),
 			})

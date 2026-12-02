@@ -69,7 +69,7 @@ mod tests {
 			name:    Str::new("sv_task_recursion_depth"),
 			desc:    sf!("test depth"),
 			ty:      <u32 as ConType>::SPEC,
-			flags:   VarFlags::empty(),
+			flags:   VarFlags::NONE,
 			default: Value::Int(depth),
 			meta:    Arc::from([]),
 		})
