@@ -68,8 +68,8 @@ use crate::{
 	admit::Admitter,
 	guard::RunGuard,
 	reconnect::{
-		EnvConnector, LINK_CAPACITY, LOSS_MARKER, Link, LinkStatus, Loss, ReconnectFailure,
-		ReconnectPolicy, link_channels,
+		EnvConnector, LOSS_MARKER, Link, LinkStatus, Loss, ReconnectFailure, ReconnectPolicy,
+		link_channels,
 	},
 };
 
@@ -5063,8 +5063,8 @@ const EXTENSION_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 #[cfg(unix)]
 async fn dial_extension_uds(path: &Path) -> io::Result<crate::reconnect::DialedPipe> {
 	let stream = UnixStream::connect(path).await?;
-	let (outgoing, requests) = flume::bounded(LINK_CAPACITY);
-	let (responses, incoming) = flume::bounded(LINK_CAPACITY);
+	let (outgoing, requests) = flume::bounded(crate::reconnect::LINK_CAPACITY);
+	let (responses, incoming) = flume::bounded(crate::reconnect::LINK_CAPACITY);
 	let bridge = tokio::spawn(bridge_extension_frames(stream, requests, responses));
 	Ok(crate::reconnect::DialedPipe::with_end(
 		crate::FramePipe::new(outgoing, incoming),
