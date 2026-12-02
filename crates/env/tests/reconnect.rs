@@ -267,15 +267,7 @@ async fn a_remote_call_during_reconnect_fails_fast_and_is_not_replayed() {
 		.send(hello_frame(daemon_hello()))
 		.await
 		.expect("answer the repeated hello");
-	tokio::time::sleep(Duration::from_millis(1)).await;
-	let _after = client
-		.invoke(invoke("after-reconnect", "bash"))
-		.await
-		.expect("open a remote call after the reconnect");
-	let sent = replacement
-		.recv()
-		.await
-		.expect("the new call reaches the reconnected daemon");
+	let (_after, sent) = first_sent_call(&client, &replacement, "after-reconnect").await;
 	match sent.body {
 		Some(client_frame::Body::InvokeTool(request)) => {
 			assert_eq!(request.invocation_id, "after-reconnect");
@@ -750,6 +742,116 @@ async fn the_local_route_keeps_serving_after_the_remote_route_is_exhausted() {
 }
 
 /// The remote tool names that route to the remote route.
+/// Opens remote calls until one is sent to `server`, and returns that call with
+/// the first frame the server received. A call refused while the remote route
+/// still redials was never sent, so opening another is allowed: this waits for
+/// the reconnect by its effect, not by a timer.
+async fn first_sent_call(
+	client: &EnvClient,
+	server: &InProcessEnvTransport,
+	invocation_id: &str,
+) -> (omp_env::Invocation, frame::ClientFrame) {
+	for _ in 0..1_000 {
+		let mut call = client
+			.invoke(invoke(invocation_id, "bash"))
+			.await
+			.expect("open a remote call");
+		tokio::select! {
+			sent = server.recv() => {
+				return (call, sent.expect("a frame reaches the reconnected daemon"));
+			},
+			outcome = call.next_event() => {
+				let error = outcome.expect_err("a call that was not sent fails");
+				assert!(matches!(error, ClientError::RemoteRedialing), "{error:?}");
+			},
+		}
+		tokio::time::sleep(Duration::from_millis(2)).await;
+	}
+	panic!("the remote route never reconnected");
+}
+
+/// Owner decision 3 (no replay across connections): nothing of a request that
+/// never reached the new connection is sent on it, including its Cancel.
+/// Dropping an invocation that ended with an error does not relinquish its
+/// guard, so the drop queues `Cancel(TargetRequestId(id))` on a client thread.
+/// A request refused while redialing was never sent, so its Cancel must be
+/// dropped too, whenever it is routed. Here the refused handle is dropped after
+/// the reconnect, which is the ordering where the router forwards the Cancel
+/// unless the refused id is retired. The lost request's Cancel is covered by
+/// the same rule. The fresh request's Cancel must be the first frame the new
+/// daemon receives. Mutation caught: `refuse_request` (and the saturation
+/// refusal) not retiring the refused id, so its Cancel is forwarded. A 100 ms
+/// real-time window lets the client thread queue the dropped Cancels; the fixed
+/// code never sends them, so it does not depend on that window.
+#[tokio::test]
+async fn a_cancel_for_a_request_of_the_lost_connection_never_reaches_the_new_one() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+
+	// In flight on the first connection when it is lost.
+	let mut lost = client
+		.invoke(invoke("lost-in-flight", "bash"))
+		.await
+		.expect("open a remote call");
+	let first = remote
+		.recv()
+		.await
+		.expect("the call reaches the first daemon");
+	assert!(matches!(first.body, Some(client_frame::Body::InvokeTool(_))), "{first:?}");
+	drop(remote);
+	let error = lost.next_event().await.expect_err("the lost call fails");
+	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
+
+	// Refused while the remote route redials, so never sent.
+	let replacement = daemon.next_server().await;
+	let repeated = replacement.recv().await.expect("the repeated hello");
+	assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+	let mut refused = client
+		.invoke(invoke("refused-while-redialing", "bash"))
+		.await
+		.expect("open a remote call");
+	let error = refused.next_event().await.expect_err("the call is refused");
+	assert!(matches!(error, ClientError::RemoteRedialing), "{error:?}");
+
+	// Reconnect, and send one request on the new connection.
+	replacement
+		.send(hello_frame(daemon_hello()))
+		.await
+		.expect("answer the repeated hello");
+	let (fresh, sent) = first_sent_call(&client, &replacement, "after-reconnect").await;
+	let Some(client_frame::Body::InvokeTool(request)) = sent.body.as_ref() else {
+		panic!("a frame of an old request reached the new connection: {sent:?}");
+	};
+	assert_eq!(request.invocation_id, "after-reconnect");
+	let fresh_id = sent.request_id;
+
+	drop(lost);
+	drop(refused);
+	// The client queues each Cancel on its own thread: let those threads run before
+	// the fresh request's Cancel is queued.
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	drop(fresh);
+	let next = tokio::time::timeout(Duration::from_secs(5), replacement.recv())
+		.await
+		.expect("the Cancel of the new request arrives")
+		.expect("a frame");
+	let is_fresh_cancel = matches!(
+		&next.body,
+		Some(client_frame::Body::Cancel(cancel))
+			if matches!(
+				cancel.target,
+				Some(frame::cancel_request::Target::TargetRequestId(id)) if id == fresh_id
+			)
+	);
+	assert!(
+		is_fresh_cancel,
+		"a frame of a request that never reached the new connection was sent on it: {next:?}"
+	);
+}
+
 fn remote_tools() -> Arc<FastHashSet<Str>> {
 	let mut tools = FastHashSet::default();
 	tools.insert(Str::from("bash"));
