@@ -387,7 +387,7 @@ mod tests {
 	#[test]
 	fn an_unknown_extra_builtin_name_fails_validation() {
 		let ctx = Ctx::new();
-		for rejected in ["rsync", "tar", "cat", "no-such-tool"] {
+		for rejected in ["rsync", "awk", "cat", "no-such-tool"] {
 			SV_SHELL_BUILTINS_EXTRA
 				.set(&ctx, vec![Str::from("all"), Str::from(rejected)])
 				.expect_err(rejected);
