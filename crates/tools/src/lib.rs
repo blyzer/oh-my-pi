@@ -44,6 +44,8 @@ pub use render::{BuiltinRendererIdentities, live_renderers, register_builtin_ren
 /// CI pipeline tool. Compiled with `cap-ci`.
 #[cfg(feature = "cap-ci")]
 pub mod ci;
+/// Read-only `config` device over the convar registry (ADR 0058 C1).
+pub mod config_device;
 /// Revisioned project debugger tool.
 pub mod debug;
 /// Bounded debugger snapshot renderers.
