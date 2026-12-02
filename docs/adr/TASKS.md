@@ -135,7 +135,7 @@ ADR status: **accepted 2026-10-28**. Alternative F selected.
 - **DONE** P8 W1-W9 baseline evidence: PR #450 merged the recorder and envd descriptor fix; BuildBuddy Linux and native macOS workflow run 41070076113 completed 30-repetition attached/embedded coverage with zero failures and no EMFILE, and the local single-process W7/W9 proof also passed under the 16384 descriptor ceiling.
 - **DONE** containment fixes in `crates/env/src/partition.rs`: remote pending routes receive typed terminal errors, the Local backend survives Remote closure, and the focused partition suite passes 16/16. The production daemon W8 SIGKILL proof also passes.
 - **DECIDED 2026-12-02** reconnect policy: automatic, with bounded retries (owner; see the ADR 0045
-  amendment). **DONE** the slice at `64dcabb432`: 5 attempts, 250 ms base, 5 s cap, no jitter; only a lost transport is retried; in-flight calls fail `OutcomeUnknown`; identity and schema are checked on reattach. Tests: `crates/env/tests/reconnect.rs`. Owner to ratify the four consequences listed under ADR 0045 Status in omp.
+  amendment). **DONE** the slice at `808eaeab62`: 5 attempts, 250 ms base, 5 s cap, no jitter; only a lost transport is retried; in-flight calls fail `OutcomeUnknown`; identity and schema are checked on reattach. Tests: `crates/env/tests/reconnect.rs`. Owner to ratify the four consequences listed under ADR 0045 Status in omp.
 
 `adr0045-slice-b` remains a valid investigation report. It confirms the
 containment defect and identifies the smallest fix, but it does not authorize
