@@ -31,6 +31,7 @@ provides the one client that routes between them.
   another session. `CLIENT_FEATURES` lists the `ClientHello`
   capabilities that name such client features; hosts never read them as DATA
   grant requests.
+- `EnvClient::connect` dials through an `EnvConnector` and reconnects after a lost transport with a `ReconnectPolicy` (default: 5 attempts, 250 ms base, 5 s cap, no jitter). The repeated `ClientHello` must return the same `ServerHello`; a changed identity or schema revision is terminal. A request in flight at a loss fails with `ClientError::OutcomeUnknown` and is never replayed; a stopped reconnect fails calls with `ClientError::ReconnectFailed`. `PartitionedEnvTransport::spawn_reconnecting` applies the policy to the remote route and leaves the Local route serving. `EnvClient::link_status` reports `Connected`, `Reconnecting` or `Failed`.
 - `ExtensionEnvClient` and `WorkerEnvClient` are capability-reduced DATA
   clients for host-managed children; they are not host implementations.
 - `project_state` derives project-keyed state and transport paths shared by
