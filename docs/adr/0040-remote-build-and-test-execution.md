@@ -1136,7 +1136,9 @@ measurement). The producer is implemented and off by default (`sv_exec_agent_run
 and `EffectsUnknown` on restart are implemented; the live reattach test is `#[ignore]` and was not
 run. The owner-acceptance gate is merged: the marker is `sv_exec_accepted`, default false
 (commit `636e78312c`). The per-recipe memory-relief threshold does not exist in `scripts/` or
-`crates/`. The 2026-11-05 ruling holds in code except for two leftovers in core, both generic code
+`crates/`. A proposal for owner review, with no numbers because no existing measurement is
+usable, is in the Measurement plan under "Proposed relief threshold (2026-12-02, for owner
+review)". The 2026-11-05 ruling holds in code except for two leftovers in core, both generic code
 that still carries a vendor name: `crates/driver/src/exec_composer.rs` (`DELEGATED_PROFILE =
 "buildbuddy"`) and `crates/driver/src/delegated_backend.rs` (`REVISION = "buildbuddy.1"`). The
 client-CPU verdict, a warm-state backend, the relief threshold, owner acceptance (D1) and a live
@@ -1603,12 +1605,152 @@ What is measured:
     pass/fail memory criterion. The current `measure-recipe.py` reports
     tree RSS only and cannot calculate the role-inclusive bound; the harness must capture it
     before this measure is computable. Prior §G1 client figures may omit envd.
+
   - Warm remote wall time remains within 1.5× warm local wall time. It is unjudgeable for the
     omp product path until a warm-state backend exists. This work is coupled to question 8: the
     required producer and reattach must be built before acceptance, not replaced by an ADW-only gate.
   - Cumulative cache transfer stays inside the Slice 0 stop condition.
   Local wall time alone is not a criterion, because the client waits for the remote run.
 - **Result record:** `docs/audits/remote-verification-trial.md`.
+
+#### Proposed relief threshold (2026-12-02, for owner review)
+
+This is a proposal, not a decision. The record stays `proposed`, owner acceptance remains D1, and
+no threshold exists until the owner accepts one. It was written on 2026-12-02 from records already
+in the tree at `omp2` `42f5ea9bc4`. No build, test, remote run or measurement was made for it.
+
+**What the rule requires, as read here.**
+
+- Quantity: for each recipe and each repetition, relief in MiB is the warm local baseline peak minus
+  the client peak. Each peak is the maximum over 1 Hz samples of simultaneous summed RSS. The client
+  side is the command tree plus its serving envd by role, each process counted once.
+- Interval: the client bounds give relief from (local peak − upper client bound) to (local peak −
+  lower client bound). The first end is the lower relief bound.
+- Comparison: the lower relief bound must meet an absolute threshold in MiB, set per recipe, on
+  every repetition.
+- Recipes: `omp-envd`, `omp-core` and `clippy`.
+- Timing: the owner sets each number after the first valid quiet-host run.
+
+Four points are ambiguous. Each quote is followed by the reading this proposal uses.
+
+1. The local baseline names four recipes ("`just test-pkg omp-core`, `just test-pkg omp-envd`,
+   `just clippy`, `just e2e-build`"), the rule three ("a separate threshold for each recipe:
+   `omp-envd`, `omp-core`, and `clippy`"). `RECIPES` in `scripts/measure-adr0040.py` (lines 22-34)
+   holds the same three. Reading: three thresholds. `just e2e-build` has no threshold and no harness
+   entry.
+2. "subtract the client peak from the warm local baseline peak" names one local peak, but the plan
+   takes at least 3 local repetitions, and `summary` (`scripts/measure-adr0040.py:341`) prints their
+   mean (line 403). Reading: the smallest warm local peak of the session. It is the end least
+   favourable to passing, the same principle the rule applies to the client. The alternative is to
+   pair each remote repetition with the local repetition interleaved with it.
+3. "every repetition must meet the threshold". Reading: lower relief bound ≥ threshold.
+4. "After the first valid quiet-host run, the owner must set the numeric threshold for each recipe"
+   does not say how the number follows from that run, or whether that run is judged by it. A
+   threshold read off a run always passes that run. Reading: that run calibrates, and a later run
+   gives the verdict (P2 below).
+
+**Existing measurements.** Line numbers are at `42f5ea9bc4`. "Trial" is
+`docs/audits/remote-verification-trial.md`. No record names the measured commit unless stated. The
+§G1 table in Status in omp repeats M1, M2 and M5.
+
+| # | Source | Date, record commit | Recipe and arm | Host | Runs | Quantity, unit | Usable for a threshold? |
+|---|---|---|---|---|---|---|---|
+| M1 | Trial `:131-142` | 2026-10-20, `e9c09dcdbd` | `just test-pkg omp-envd`, local warm | Not recorded; no guard existed (Trial `:355-356`) | Reps 2-3 of 3 (rep 1 cold, excluded); one value, statistic not stated | Summed process-tree RSS peak, 1 Hz (`scripts/measure-recipe.py`): 2616.6 MiB | No. Host not recorded; no per-repetition values; not interleaved with a remote arm. |
+| M2 | Trial `:131-142` | 2026-10-20, `e9c09dcdbd` | `just remote-test-pkg omp-envd`, `bb remote` client | Not recorded | 3; one value | Process-tree RSS peak: 201.9 MiB | No. `bb remote` is an operator tool, not the omp client this criterion judges (Gap to acceptance, above). No per-repetition values; host not recorded. The envd caveat does not apply: Trial `:128` limits it to the omp REAPI runs. |
+| M3 | Trial `:157-168` | 2026-10-20, `c6abf1f46c` | `just test-pkg omp-core`, local warm, interleaved with M4 | Not recorded | Reps 2-3 of 3; one value | Process-tree RSS peak: 438 MiB | No. Host not recorded; one aggregate value. |
+| M4 | Trial `:157-168` | 2026-10-20, `c6abf1f46c` | omp REAPI client over `just test-pkg omp-core` | Not recorded | 3; one value | Process-tree RSS peak: 227 MiB | No. Tree only; envd attachment not recorded (Trial `:120-128`), so the upper client bound is unknown. Host not recorded. |
+| M5 | Trial `:182-212` | 2026-10-24, `7b27860d73` | omp REAPI client over `just test-pkg omp-envd` | Not recorded | 2 | Process-tree RSS peak: 290.0 MiB, 215.4 MiB | No. Tree only, as M4. Two runs, fewer than 3. Both failed three tests (Trial `:193-198`); the harness excludes failed runs (`scripts/measure-adr0040.py:267`). Its local comparison is M1, from another day. |
+| M6 | Trial `:403-412` | 2026-11-05, `77ce1e7e11`; driver at `10cd9845e4` | omp REAPI client over `just test-pkg omp-core`, pre-flight | Loaded: load 112.8, 3.5 million swapouts, local warm-up compiling at the same time | 1 | Role-inclusive: "envd held 131.3 MiB of 240.6 MiB" at the sample with the highest tree RSS | No. Loaded host; one run; no local arm. The record says these numbers "support no relief or CPU figure" (Trial `:405-406`). |
+| M7 | Trial `:350-356`, `:434-442` | 2026-11-05, `77ce1e7e11` | All three recipes, quiet-host session | 43 of 43 guards refused; 16.5-22.8 GiB swap in use | 0 | None | No data. |
+| M8 | Trial at `f84ee9ea9c`, `:50-53`, `:60-64`. Removed from the file by `9961d38d9e`; still quoted in `docs/research/provider-neutral-build-execution.md:115`, `:364`, `:385` and `docs/research/omp2-build-acceleration.md:304` | 2026-10-09; measured `omp2` `6dab718d43` | `just test-pkg omp-envd`, local warm (no change; one-line change), and `bb remote` client (seed, branch 1, branch 2) | Local held the cargo lock; memory pressure not recorded | 1 per case | `/usr/bin/time -l` maximum RSS of the largest single process: local 0.8 GB and 3.6 GB; client about 100 MB, about 97 MB, 95 MB | No. Wrong quantity: one process, not the summed tree, which this plan says "does not measure RAM relief on its own". GB and MB, not MiB. One run. |
+| M9 | Trial `:73-95`, `:224-251` | 2026-10-18, 2026-10-19 | `omp-exec-reapi` remote runs | Not recorded | 1 each | Wall time only | No memory quantity. |
+| M10 | `docs/audits/remote-cache-trial.md:9-15` | 2026-12-02 | Bazel, Cargo and sccache arms | Linux runners only | 1 per stage | Wall time only | No memory quantity; no Mac local arm. |
+| M11 | `docs/audits/sccache-mac-measurement.md`; `docs/audits/ci-acceleration-phase-1-2-acceptance.md:1-14` | Last changed 2026-09-24 (`d744164fa8`); 2026-10-13 | Local sccache on the self-hosted Mac runner; CI runs | Not applicable | Not applicable | Wall time only | No remote client; no memory quantity. |
+
+`docs/audits/ci-acceleration-phase-4-measurement.md` was named as evidence for this proposal. It
+does not exist: not on `omp2`, not in the history of any local ref, and no `origin` branch carries
+it. Phase 4 of `docs/research/ci-test-acceleration.md` (lines 156 and 830) is a `--timings` split
+of build time, not a memory measurement.
+
+**Usable numbers: none.** No recipe has a number that meets the rule, for two reasons that apply to
+all of them:
+
+1. No valid quiet-host repetition exists (M7), and the rule sets thresholds only after one.
+2. No omp client figure is role-inclusive and taken on a quiet host. M6 shows the size of what is
+   missing: on a loaded host, envd alone held 131.3 MiB at one sample, so the tree-only figures in M1 to M5 cannot
+   stand in for a lower relief bound.
+
+The data cannot support:
+
+- a threshold for any recipe, or one shared number for all three;
+- a margin. The only repeat-to-repeat spread recorded is M5, 290.0 − 215.4 = 74.6 MiB: tree only,
+  on an unrecorded host, from two failed runs;
+- the assumption that summed RSS on this host shows the full peak. M6 and M7 ran with 16.5-22.8 GiB
+  of swap in use (Trial `:442`). [INFERENCE] RSS leaves out swapped and compressed pages, so a
+  paging host understates both peaks.
+
+**Proposed rule, without numbers.** One rule, applied to each recipe separately.
+
+- **P1, statistic.** Take one valid quiet-host session of `scripts/measure-adr0040.py`, run as in
+  Trial `:288-349` under the preconditions at Trial `:451-463`. For each recipe it needs at least
+  3 passed remote repetitions with a resolved upper bound (`rss_bounds.status` is
+  `sampled_conditional`).
+  - `L` = the smallest `tree_peak_rss_mib` over the passed warm local repetitions.
+  - `R_i` = `L` − `upper_mib` of passed remote repetition `i`: its lower relief bound.
+  - Margin `m` = largest `R_i` − smallest `R_i`, the spread within the session.
+  - Threshold = (smallest `R_i` − `m`), rounded down to a multiple of 10 MiB.
+
+  If smallest `R_i` − `m` is 0 or less, propose no threshold for that recipe and record that the
+  session showed no reliable relief. Write the arithmetic, with every `R_i`, in the result record.
+  The minimum is used because every repetition must pass. The spread is subtracted so that ordinary
+  variation in the next session does not fail an unchanged client. Rounding down never raises the
+  bar. The 10 MiB step is a convention; samples have 0.1 MiB resolution
+  (`scripts/quiet-host.py:669-674`). The data can show what relief is reliably achieved. It cannot
+  show what relief is worth having; the owner may set a higher number for that reason.
+- **P2, calibration.** The session that sets a threshold is not judged against it. The verdict
+  comes from the next valid quiet-host session, in which every repetition's lower relief bound must
+  meet the threshold. Alternative for the owner: judge the first session by a lower relief bound
+  above 0 on every repetition, and apply P1 from the second session on.
+
+| Recipe | Usable data | Proposed number | Measurement needed |
+|---|---|---|---|
+| `just test-pkg omp-envd` | None (M1, M2, M5 and M8 are unusable) | None | One valid quiet-host session as in P1: 3 warm local and 3 remote repetitions, interleaved, every guard passed; then a second session for P2. On 2026-10-24 both remote runs failed three process-lifecycle tests (Trial `:193-198`), and the harness excludes failed runs (`scripts/measure-adr0040.py:267`). Either those tests pass remotely first, or the owner rules that a failed run's memory samples count. |
+| `just test-pkg omp-core` | None (M3, M4 and M6 are unusable) | None | The same two sessions. |
+| `just clippy` | None; never measured on either arm | None | The same two sessions (workflow `g1-clippy`). |
+| `just e2e-build` | None | None; the rule names no threshold for it | The owner decides whether it needs one. If so: a `RECIPES` entry and a G1 workflow (`.omp/workflows/` holds only `g1`, `g1-core` and `g1-clippy` for G1), then the same two sessions. |
+
+The trial estimates one session of 18 repetitions at about 2-3 hours, as an inference (Trial
+`:464-466`).
+
+**What the scripts already compute.**
+
+- Local warm peak per repetition: `run_recipe` in `scripts/quiet-host.py` writes `tree_peak_rss_mib`
+  (line 669), the maximum of the 1 Hz samples taken by `sample_loop` (line 492; peak at line 566).
+  The local arm gets no envd attribution, because `run_one` passes `project_root` only for remote
+  runs (`scripts/measure-adr0040.py:260`).
+- Client bounds per repetition: `run_recipe` (lines 658-674) sets `tree_plus_envd_peak_rss_mib`,
+  never below the tree peak, and `tree_without_envd_peak_rss_mib`, using `serving_envd` (line 163)
+  and `attribute_processes` (line 241). `run_one` stores them as `content.rss_bounds`
+  (`scripts/measure-adr0040.py:322-324`), next to the sharing state.
+- Host guard: `guard` (`scripts/quiet-host.py:404`) and `refusals` (line 376).
+- `tree_rss_kib` in `scripts/measure-recipe.py` (line 20) sums the command tree only and cannot give
+  the bounds. M1, M2 and M5 name it (`e9c09dcdbd`; Trial `:190`); M3 and M4 do not say which script ran.
+
+No script computes relief, `L`, the spread or a threshold check. `summary`
+(`scripts/measure-adr0040.py:341`) prints the local arm as a mean (line 403), each remote value per
+repetition, and the ratio as "withheld". P1 can be computed by hand from the JSONL fields above, so
+reproducing it needs no script change. A later change, not made here, could: print each local
+repetition and `L` instead of the mean; add, per remote repetition, the interval from `L` −
+`upper_mib` to `L` − `lower_mib`, marked `unresolved` when a bound is missing; print the smallest
+`R_i`, `m` and the P1 value per recipe; and, once the owner sets numbers, take a threshold per
+recipe and mark each repetition pass or fail on its lower bound. A `just e2e-build` threshold also
+needs the `RECIPES` entry and workflow named above.
+
+Two sentences in this record predate the harness. The rule above says the harness "must capture"
+the role-inclusive bound "before this measure is computable", and open question 7 says that
+accounting "is also missing from the harness". `scripts/measure-adr0040.py` with
+`scripts/quiet-host.py` captures both bounds (Trial `:358-387`); only `scripts/measure-recipe.py` is
+tree-only. This proposal leaves both sentences for the owner.
 
 ### Relationship to P14, P15, P16 and other ADRs
 

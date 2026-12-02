@@ -87,6 +87,7 @@ error. No council verdict is recorded.
   ADR 0040 "Gap to acceptance" describes the work.
 - **ADR 0047 follow-up: enforce the gates in code (IMPLEMENTED on branch `feat/0047-refuse-remote-without-c1`; owner authorized it, it is not an owner condition; 2026-11-26).** Every remote composition now refuses unless the operator's acceptance marker `sv_exec_accepted` (default false, user scope: `crates/driver/src/exec_composer.rs:99`) records C1. The check is `ExecutionSettings::require_accepted` (`exec_composer.rs:620`), called by `credential` (`:685`), `connect` (`:807`, covers the delegated profile), `connect_config` (`:828`) and `ResumeConnection::open` (`:915`, `omp jobs attach`), and early by the ADW `run_remote` (`crates/driver/src/adw/remote.rs:131`) and the `remote_build` agent tool (`crates/driver/src/remote_build.rs:200`, fault `not_accepted`, before capture and the approval prompt). It fails closed whatever `SV_EXEC_POLICY`, `omp adw run --exec-policy` or `sv_exec_agent_runs` select. The cleanse path maps the policy but composes only a local backend. Correction to the earlier text: an ADW-only check of this marker already existed (`1d13504b56`); this change moves it to the composition point and adds the tool and reattach entries. Code can check only the marker: A0 (granted) and G8 (unmeasured; C3 says it gates a remote default, not opt-in) are documentation rules, and nothing verifies that a C1 record exists. What counts as "accepted" is an owner decision (see the PR's owner questions). Tests: `crates/driver/tests/remote_build.rs:660` and `exec_composer.rs` tests `c1_defaults_to_unaccepted_and_the_snapshot_fixes_the_answer`, `resume_refuses_every_handle_until_c1_is_accepted`.
 - **DONE** ADR 0040 quiet-host measurement harness (PR #490). The interleaved harness records host-pressure guards and accounts for the serving envd by role, including bounds for shared envd. Its dry run was synthetic; no real recipe measurement or relief verdict was produced. PR #494 fixed the profile/cache race, and PR #495 fixed runner cache eviction. A valid quiet-host run and the owner-set thresholds remain open.
+- **OPEN** ADR 0040: owner review of the proposed relief threshold ([proposal](0040-remote-build-and-test-execution.md#proposed-relief-threshold-2026-12-02-for-owner-review)). The ADR stays `proposed`; owner acceptance is D1.
 
 ## Output pipeline: normalizer and minimizer
 
@@ -219,6 +220,8 @@ ADR status: **accepted by the owner 2026-11-11 with conditions**. Placement is A
 - **DONE** S3: core line-selector peel for live declared schemes only; `HostUriJudgment` + `HostResources::judge` + `SchemeGeneration::is_live`; fold copies `fetch`/`credentials` from FREEZE-visible capabilities (`env.net.fetch`/`env.net`) and non-empty `credentials.allow`; `UrlResolver::Host` delegates `read_fetch` (no blanket anonymous Fetch); undeclared + `mcp://` stay selector-opaque; `read@3` Foreign path stays subset-safe (`None` for Unknown/Undeclared). Exit tests in `crates/envd/tests/declared_scheme_s3.rs`; S2 suite stays green.
 - **DONE** S4: same envd-owned `SchemeGeneration`; `PendingControlActivation` carries `scheme_generation` so `refresh_control_generation` FREEZE re-folds on hot-reload / crash; `clear_owner` from `publish_host_down` and `quarantine` before Shutdown (D6); `omp.schemes.*` allowlisted on `dispatch_extension_callback`; refused co-claimant does not auto-inherit. Exit tests in `crates/envd/tests/declared_scheme_s4.rs`; S2/S3 suites stay green.
 - **DONE** S5: model-facing listing via CONTROL `omp.schemes.live` / `SchemeGeneration::listing_payload` and additive Python `omp.schemes.live()` (`LiveDeclaration`), separate from process-local `declared()`; `omp.urls.schemes` unchanged; no roster/schema/`Scheme` growth. Joined conformance in `crates/envd/tests/declared_scheme_s5.rs` covers install, read, selector, reload, quarantine, builtin `pr://`, and listing; S2–S4 suites stay green.
+- **DONE** owner decision (2026-12-02): accept the write-contract amendment (ADR 0058 O1; text in ADR 0058 D1a). The amendment is in ADR 0050 ("Amendment (2026-12-02)").
+- **OPEN** WC1: the write contract in code (`max_write_bytes` through the fold, core bound, caller gate on `SV_TASK_RECURSION_DEPTH`, declaration-based write approval, dispatch to the owning handler). Not started; depends on S2 to S4, which are done. Outside Phase 2S.
 
 ## ADRs 0051 to 0053 and the factory and harness plan (2026-11-12)
 
@@ -241,7 +244,8 @@ Owner prompt 2026-11-12, roadmap P0 to P5. New records: [0051](0051-durable-resu
 
   - **Owner decision status (2026-11-16):** Q10/Q15 resolve the bare program once at approval, then hash and re-hash it; Q14 places the kind in host vocabulary (`crates/ext`) with vendor rows in T2 and an `omp_api` bump; Q17 re-applies skipped settings only when the approval digest matches; Q2, Q5, Q11, Q12 and Q16 use the corrected recommendations recorded in the ACP design doc. AS is REV=2 with an end-to-end Python `Continue` test and denied-decision log; XS is method-first as above. RO1 (ADR 0052 router), accepted as corrected: required policy is a hard filter by exact match, and required features by containment (an extra feature is not a miss); cost and availability only order the executors that pass and never drop one; a confinement-bearing capability counts only when verified, not when advertised; when only unavailable executors pass the filters, the router refuses. The 11 unanimous items remain recommendations only. These are decisions and follow-up scope, not completed implementation.
   - ADR 0040 Gaps 1, 3, 4: do not accept yet. The two Step 2 tests ADR 0040 D1 requires do not exist (`execution_no_node_no_start_on_restart`, `execution_t13_crash_between_acceptance...`). Defer the Gap 2 live check with a hard trigger: before stage-2 work, before enabling `sv_exec_agent_runs` on any other machine, or before any non-test recipe. Keep the default off.
-- **OPEN** ADRs 0051 to 0053 are proposals, not implementation-ready: an EGM implementation-readiness review (2026-11-12) found factual errors, now corrected, and decisions left open, now listed in each record's "Not yet specified" section. Settle those lists before code.
+- **DECIDED 2026-12-02** ADR 0051 is accepted with the ADR's recommended answers to O1 to O3 (STATUS.md). ADRs 0052 and 0053 stay proposals.
+- **OPEN** ADRs 0052 and 0053 are proposals, not implementation-ready (ADR 0051 was accepted 2026-12-02): an EGM implementation-readiness review (2026-11-12) found factual errors, now corrected, and decisions left open, now listed in each record's "Not yet specified" section. Settle those lists before code.
 - **OPEN** the question text for the four decisions above was judged not decidable from its own text for three of them (reviewer finding); rewrite with definitions before asking the owner again.
 
 ## ADR 0056 — consult a saved session
@@ -450,7 +454,7 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 ## ADR 0058 — context tools: `out://` and `cfg://` (accepted 2026-12-02, with conditions)
 Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O7 (see `STATUS.md`).
 - **OPEN** C1 the `config` device, read only, behind `sv_config_device_enabled` (default off).
-- **OPEN** X0 the ADR 0050 amendment that adds the write contract (ADR 0050 S1 to S5 already exist in code) (the text is in ADR 0058 D1a; the owner accepted it under O1). X1, the `out` extension, follows X0.
+- **DONE** X0 the ADR 0050 amendment that adds the write contract (ADR 0050 S1 to S5 already exist in code) (the text is in ADR 0058 D1a; the owner accepted it under O1). It is in ADR 0050 as the amendment of 2026-12-02, which adds slice WC1 (not started). X1, the `out` extension, follows X0.
 - **DEFERRED** X2 the shell-redirect and eval transports (O3).
 - **BLOCKED** C2 session writes through the allowlist, until O7 is answered: whether a persisted `omp config set` takes effect in the running session, and whether the config directory is inside the default sandbox's writable roots.
 - **OPEN** a separate record on real gates for `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` (O6); it changes existing behaviour and is not part of C1 or C2.
@@ -465,6 +469,11 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - `adr0048-slice-c` is retained as evidence but is superseded for status by
   this file.
 - `pr-deferred-audit` is retained as a dated audit, not an active queue.
+
+## ADR 0057 — session tools (accepted 2026-12-02)
+Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O4 (see `STATUS.md`); O5 is settled by P3. Slices are one PR each, in the ADR's order L, P, A. Convars are default off.
+- **OPEN** L1 `/local` over the `local.rs` containment (`cl_local_command_enabled`); P1 `ai_model_presets` store, validator and pure save/apply; P2 `/modelpreset` verbs and picker rows (`cl_modelpreset_enabled`); P3 the v1 importer maps `modelPresets`; A1 the pure anonymizer in `omp-session`; A2 `omp anonymize`; A3 `/dump anon` (`cl_anonymize_enabled`).
+- **DECIDED** (O1) recording R1 to R3 is deferred and an external recorder is documented; (O2) the export covers the main journal only, a later slice adds subagents under the same token table; (O3) `/modelpreset` apply follows `ai_model_role_storage` in the PR that adds a consumer; (O4) no project-defined presets.
 
 ## Validation rule for future sessions
 
