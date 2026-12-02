@@ -183,6 +183,46 @@ Deferred:
 - workspace-record fsync;
 - the `transcript_v4_json` rename.
 
+### 8. B9 daemon-context authority verification spec
+
+B9 Variant 1 is selected. Its remaining open part is verifying the authority a daemon holds for its project. This section is that specification. It is a specification only: it changes no code, no wire format and no test, and it does not wait on the owner (`TASKS.md`).
+
+**Term.** The repository does not define "daemon-context authority" outside this ADR's Status line. This section reads it as the project document authority that one envd daemon serves for one canonical project root (the docserver socket), and that every session of that project either owns or joins. Server-side gateway Hello validation is a different surface and is out of scope here (see "Out of scope").
+
+**What a session must verify before it uses a document authority.** Each check has a name, the refusal it must produce, the code that implements it, and the test that pins it. Line numbers are `omp2` `698f2bb784`.
+
+| Check | Rule | Required refusal | Implementation | Pinned by |
+|---|---|---|---|---|
+| DA1 sole owner at standalone start | A standalone daemon starts only if nothing answers on the document socket. It never joins a foreign authority, because joining chains daemon lifetimes across builds. | `DocumentAuthorityHeldBy` | `ensure_document_socket_free` (`envd/src/server/runtime.rs:571`) | `standalone_daemon_refuses_a_served_document_socket` (`envd/src/server/tests/protocol.rs:2014`) |
+| DA2 root identity | The authority's `root_uri` must parse as a `file:` URI whose canonical path equals the canonical environment root. | `EnvdError::Document` | `validate_document_authority` (`runtime.rs:537`) | `document_authority_must_match_the_canonical_environment_root` (`protocol.rs:2066`) |
+| DA3 workspace-trust agreement | The authority's served `workspace_trust` must equal the session's decided trust. A running authority admits one trust at a time. | `DocumentAuthorityTrustMismatch` | `validate_document_authority` (`runtime.rs:537`) | `document_authority_must_report_the_sessions_own_workspace_trust` (`protocol.rs:2089`); `a_running_document_authority_admits_only_sessions_of_its_own_trust` (`protocol.rs:2120`); `each_workspace_trust_joins_its_own_daemon_of_one_project` (`driver/tests/approval_authority.rs:2259`) |
+| DA4 hello identity present | A connected authority's hello carries a non-empty `workspace_id` and `server_epoch` and the negotiated protocol revision. | none in code today; the spec requires refusing an empty hello (T7) | `DocumentHello` (`envd/src/docs.rs:262`) | `crates/app/tests/it/envd_documents.rs:94-95` |
+| DA5 protocol compatibility | The client refuses an authority whose `protocol_major` differs or whose `protocol_minor` is above the client's; the server refuses a client of another major and negotiates the minor down. | document protocol error | `envd/src/docs.rs:1865`; `envd/src/docserver/connection.rs:481-499` | not found: no test of either refusal was found |
+| DA6 validate before stale decision | A joined authority is validated (DA2, DA3) before its build is compared. A foreign-root or foreign-trust owner is refused at once and is never waited on as "stale". | DA2 or DA3 refusal, not a handoff wait | `runtime.rs:351` then `352`; `runtime.rs:423` then `424`; `runtime.rs:481` then `482` | not found |
+| DA7 stale-owner handoff is bounded | A stale-build owner is waited on for at most `HANDOFF_TIMEOUT` (5 s), then the session fails closed instead of starting a second authority or running on the stale one. | `DocumentAuthorityHeldBy` | `runtime.rs:339-370`, `411-431` | `is_stale` unit cases only (`env/src/build_id.rs:199-203`); the wait and the timeout are not pinned |
+| DA8 ownership demand | When the caller requires ownership and an authority already answers, the call refuses rather than joining. | `DocumentAuthorityHeldBy` | `require_ownership` (`runtime.rs:346`, `477`) | not found: no test references `require_ownership` |
+
+DA1–DA3 are pinned by the tests named above. DA4 is asserted only on the success path (`envd_documents.rs:94-95`), so its refusal is not pinned. The follow-up tests below close the DA4 refusal and DA5–DA8.
+
+**Follow-up test list.** Each is a separate change with its own test, per the implementation gate. None is written by this section.
+
+1. **T1, DA5.** A fake document authority whose hello reports another `protocol_major` is refused by the client; one reporting a higher `protocol_minor` is refused; one reporting an equal or lower minor negotiates down. Place beside the other authority tests in `envd/src/server/tests/protocol.rs`.
+2. **T2, DA5.** The docserver refuses a client hello of another major and answers a lower minor with that minor (`docserver/connection.rs:481-499`).
+3. **T3, DA6.** A stale-build authority serving the wrong root, and one serving the wrong trust, each return the DA2 or DA3 error immediately and never enter the drain wait.
+4. **T4, DA7.** A stale-build authority that never drains makes the session fail with `DocumentAuthorityHeldBy` at `HANDOFF_TIMEOUT`, with a test clock or a shortened timeout so the test does not take 5 s; a stale authority that drains inside the window hands off.
+5. **T5, DA8.** A caller with `require_ownership = true` against a live authority returns `DocumentAuthorityHeldBy` and leaves that authority untouched.
+6. **T6, DA2.** A project root reached through a symlink resolves to the same canonical path as its target and is accepted; a different canonical path is refused. The existing test asserts only a matching root, a mismatched root and `memory://foreign`.
+7. **T7, DA4.** A hello with an empty `workspace_id` or `server_epoch` is refused. The existing assertions check that the real authority's fields are non-empty, not that an empty hello is refused. Whether the client refuses an empty hello today is not verified; T7 first establishes that, and records a code gap if it does not.
+8. **T8, Windows parity.** The `cfg(windows)` pipe path repeats DA2, DA3, DA6 and DA7 (the `cfg(windows)` `connect_or_start_docserver` at `runtime.rs:466`; its validate and stale checks are at `runtime.rs:481-482`). Run it on the Windows remote runner only; it cannot be verified on the macOS host.
+
+**Closing rule.** The "Open verification" item closes when T1–T7 pass on the remote runner and T8 is either passing or recorded as unrunnable with its reason. Until then ADR 0048 stays "Partially implemented".
+
+**Out of scope.**
+
+- Gateway Hello validation. `HelloService::hello` ignores its request (`rpc/src/hello.rs:38`) and `chat --gateway` connects without calling a Hello (`app/src/chat_cmd.rs:587-589`). Validating the request server-side changes wire behaviour and needs a client-compatibility decision first; it is a later slice.
+- `WorkerHello` validation, which is done (`envd/src/worker_process.rs`).
+- Any change to the docserver protocol revision.
+
 ## Alternatives considered
 
 - **Migrate the journal to Protobuf, Avro or postcard:** rejected. There is no measured problem, prost drops unknown fields, Avro needs a second schema authority, and torn-tail recovery would need a new proof.
@@ -223,4 +263,4 @@ Benchmarks in the research document stay plans (UNVERIFIED) and do not gate CI.
 - **Done:** B5 replay checks that the discovered fixture names equal the registered `corpus()` names, then folds each journal and compares it with its recorded snapshot (`crates/session/tests/golden_journals.rs:golden_journals_open_and_fold_to_their_recorded_snapshots`).
 - **Done (B9, re-read 2026-12-02 at `omp2` `31ceada225`):** `limits.py` `SCHEMA_REV` equals `omp_proto::SCHEMA_REV` (31); the host refuses a worker whose `WorkerHello` has another schema revision, API level or worker id (`crates/envd/src/worker_process.rs`); the `docs/architecture/processes.md` worker row now describes `PythonWorkerProcesses::spawn`. The comment at `crates/proto/build.rs:38-40` matches the loop that follows it.
 - **Open (B9):** no Hello handling was found for `chat --gateway`. GitHub issues are disabled in this repository, so the item stays in `TASKS.md`.
-- **Open verification:** B9 daemon-context authority verification has no written specification.
+- **Open verification:** B9 daemon-context authority verification has a written specification (§8, checks DA1–DA8 and follow-up tests T1–T8). The verification itself is not run, so B9 stays open.

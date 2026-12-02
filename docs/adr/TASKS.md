@@ -57,7 +57,7 @@ error. No council verdict is recorded.
   ADR 0048 section).
 - **RESOLVED** **ADR 0048 B5:** the owner chose one fixture per durable behavior family with no
   redundant field permutations. Implemented and verified; see the ADR 0048 section below.
-- **OPEN** **ADR 0048 B9:** Variant 1 is selected. Done (re-read 2026-12-02 at `omp2` `31ceada225`): the `limits.py` `SCHEMA_REV` drift, the `WorkerHello` identity check on the host (`crates/envd/src/worker_process.rs`) and the stale `docs/architecture/processes.md` worker row. Open: gateway Hello validation (no Hello handling was found for `chat --gateway`; GitHub issues are disabled in this repository, so the item is tracked here and not filed) and daemon-context authority verification, which has no written specification (ADR 0048 Status in omp). It does not wait on the owner.
+- **OPEN** **ADR 0048 B9:** Variant 1 is selected. Done (re-read 2026-12-02 at `omp2` `31ceada225`): the `limits.py` `SCHEMA_REV` drift, the `WorkerHello` identity check on the host (`crates/envd/src/worker_process.rs`) and the stale `docs/architecture/processes.md` worker row. Open: gateway Hello validation (no Hello handling was found for `chat --gateway`; GitHub issues are disabled in this repository, so the item is tracked here and not filed) and daemon-context authority verification, whose specification is now ADR 0048 §8 (checks DA1–DA8, follow-up tests T1–T8). The verification itself is not run. It does not wait on the owner.
 - **RESOLVED** **ADR 0048 acceptance:** the owner confirmed the Buf ignore list with `toolhost`
   retained, and chose the lenient B1 decode variant (TASKS line 37, ADR "Required evidence").
   The code records the same choice: `journal/src/data.rs:574-579` is a hand-written lenient
