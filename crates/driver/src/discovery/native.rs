@@ -371,7 +371,7 @@ struct LoadedManifest {
 /// Test-only compatibility admission helper; production uses host-verified
 /// control grants.
 #[cfg(test)]
-fn admit_native_extensions(
+pub(crate) fn admit_native_extensions(
 	project_root: &Path,
 	home: &Path,
 	options: NativeAdmissionOptions<'_>,
