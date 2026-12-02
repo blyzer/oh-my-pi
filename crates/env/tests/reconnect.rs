@@ -660,6 +660,96 @@ async fn a_reconnecting_remote_route_does_not_block_the_local_route() {
 	listed.expect("a remote call succeeds after the remote route reconnects");
 }
 
+/// Review 822b P1-1: a Cancel that cannot be queued behind a full remote queue
+/// is never dropped silently. The remote route must fail with a typed cause
+/// that every later remote call reports. Mutation caught: the reviewed `Ok(())`
+/// for an owner-less frame that finds the queue full.
+#[tokio::test]
+async fn a_cancel_that_cannot_be_queued_fails_the_remote_route_with_a_typed_cause() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	let mut calls = stall_remote(&client, 256).await;
+
+	// Dropping an invocation cancels its request: each drop sends one Cancel frame.
+	for call in calls.drain(..16) {
+		drop(call);
+	}
+	tokio::time::timeout(Duration::from_secs(5), link_reaches(&client, LinkStatus::Failed))
+		.await
+		.expect("a Cancel that cannot be queued must fail the remote route, not vanish");
+	let failure = failure_after_stop(&client).await;
+	// Checked by variant name so the file compiles against the reviewed API.
+	assert!(format!("{failure:?}").starts_with("ControlQueueFull"), "{failure:?}");
+}
+
+/// Review 822b P1-2: a NEW remote call made while the remote route redials is
+/// refused with the typed `RemoteRedialing` error, because it was never sent.
+/// Mutation caught: the reviewed fail-fast answer, a `Protocol(Internal)` text.
+/// The assertion checks the variant name so this file compiles against the
+/// reviewed API.
+#[tokio::test]
+async fn a_new_remote_call_while_redialing_is_refused_with_the_typed_error() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	drop(remote);
+	// The repeated hello stays unanswered, so the remote route is still redialing.
+	let replacement = daemon.next_server().await;
+	let repeated = replacement.recv().await.expect("the repeated hello");
+	assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+
+	let mut call = client
+		.invoke(invoke("redialing-new", "bash"))
+		.await
+		.expect("open a remote call");
+	let error = tokio::time::timeout(Duration::from_secs(5), call.next_event())
+		.await
+		.expect("a refused call is answered at once")
+		.expect_err("a new remote call while redialing must be refused");
+	assert!(format!("{error:?}").starts_with("RemoteRedialing"), "{error:?}");
+}
+
+/// Owner decision 5: a reconnecting or exhausted remote route must not take
+/// down the Local route. Mutation caught: refusing every call on the client
+/// after exhaustion (the reviewed `send_wire` check, which refuses Local calls
+/// too).
+#[tokio::test(start_paused = true)]
+async fn the_local_route_keeps_serving_after_the_remote_route_is_exhausted() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (_daemon, connector) = scripted([refused; 5]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	drop(remote);
+	bounded(link_reaches(&client, LinkStatus::Failed))
+		.await
+		.expect("reconnecting must stop after five refused attempts");
+
+	let mut local_call = client
+		.invoke(invoke("local-after-exhaustion", "ask"))
+		.await
+		.expect("the Local route accepts a call after the remote route is exhausted");
+	let local_frame = local
+		.recv()
+		.await
+		.expect("the local call reaches the session host");
+	local
+		.send(update(local_frame.request_id, "local-after-exhaustion"))
+		.await
+		.expect("local update");
+	let event = local_call
+		.next_event()
+		.await
+		.expect("the Local route serves after the remote route is exhausted");
+	assert!(matches!(event, Some(omp_env::InvocationEvent::Update(_))), "{event:?}");
+}
+
 /// The remote tool names that route to the remote route.
 fn remote_tools() -> Arc<FastHashSet<Str>> {
 	let mut tools = FastHashSet::default();
