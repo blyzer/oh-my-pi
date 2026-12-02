@@ -23,11 +23,12 @@ use omp_tool::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// The default-deny allowlist of settings the device reads. Growth is by
-/// reviewed PR, one name at a time; each member is justified in ADR 0058 D2.
-/// Every member is a plain enum, bool or short preset string, and none names
-/// an endpoint, URL, environment entry, header, credential, command prefix or
-/// extension-declared variable.
+/// The default-deny allowlist of settings the device reads.
+///
+/// Growth is by reviewed PR, one name at a time; each member is justified in
+/// ADR 0058 D2. Every member is a plain enum, bool or short preset string, and
+/// none names an endpoint, URL, environment entry, header, credential, command
+/// prefix or extension-declared variable.
 pub const ALLOWED: &[&str] = &[
 	"ai_default_thinking",
 	"cl_display_show_token_usage",
