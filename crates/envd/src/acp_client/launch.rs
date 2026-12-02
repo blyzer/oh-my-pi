@@ -100,7 +100,7 @@ impl ApprovedProgram {
 	pub async fn verify(&self) -> Result<(), LaunchFault> {
 		let path = self.path.clone();
 		let expected = *self.digest.as_bytes();
-		let joined = tokio::task::spawn_blocking(move || {
+		let joined = tokio::task::spawn_blocking(move || -> Result<(), LaunchFault> {
 			let actual = digest_of(&path)?;
 			if *actual.as_bytes() == expected {
 				Ok(())
