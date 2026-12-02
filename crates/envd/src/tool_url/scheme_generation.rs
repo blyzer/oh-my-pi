@@ -672,7 +672,7 @@ mod tests {
 		assert_eq!(generation.snapshot().len(), 1);
 	}
 
-	/// Hot-reload re-folds the owner's claims through replace_owner. The flag
+	/// Hot-reload re-folds the owner's claims through `replace_owner`. The flag
 	/// comes from the new claim each time: a reload that drops it refuses a
 	/// subagent write again, and one that restores it admits (ADR 0050, second
 	/// amendment).
