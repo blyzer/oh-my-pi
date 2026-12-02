@@ -363,7 +363,7 @@ fn configured_socks_proxy() -> Option<ProxyVariable> {
 
 /// Removes every header whose name looks like a credential, using the same
 /// predicate as MCP redirects ([`is_credential_header`]). A custom header such
-/// as `x-buildbuddy-api-key` or `x-apikey` is then never replayed to another
+/// as `x-vendor-api-key` or `x-apikey` is then never replayed to another
 /// origin after a redirect.
 fn strip_credential_headers(headers: &mut HeaderMap) {
 	let credential_names = headers

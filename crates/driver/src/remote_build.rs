@@ -31,9 +31,12 @@ use omp_tools::remote_build::{Fault, NAME, Params, Payload};
 use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 
-use crate::exec_composer::{
-	ComposedBackend, DestinationIdentity, EnvironmentInputs, ExecutionSettings, PreparedExecution,
-	RemoteError,
+use crate::{
+	delegated_backend::DelegateParent,
+	exec_composer::{
+		ComposedBackend, DestinationIdentity, EnvironmentInputs, ExecutionSettings,
+		PreparedExecution, RemoteError,
+	},
 };
 
 omp_con::var! {
@@ -108,17 +111,19 @@ pub trait RemoteBuildHost: Send + Sync + 'static {
 }
 
 /// The production host: capture through the project environment, then the
-/// REAPI connection.
+/// REAPI connection or the admitted delegate the profile names.
 pub struct EnvironmentHost {
 	environment: EnvClient,
 	root:        PathBuf,
+	parents:     Arc<[DelegateParent]>,
 }
 
 impl EnvironmentHost {
-	/// Captures through `environment`, whose workspace is `root`.
+	/// Captures through `environment`, whose workspace is `root`. `parents` are
+	/// the admitted extensions' `exec` parents a profile may select.
 	#[must_use]
-	pub const fn new(environment: EnvClient, root: PathBuf) -> Self {
-		Self { environment, root }
+	pub const fn new(environment: EnvClient, root: PathBuf, parents: Arc<[DelegateParent]>) -> Self {
+		Self { environment, root, parents }
 	}
 }
 
@@ -142,7 +147,7 @@ impl RemoteBuildHost for EnvironmentHost {
 		async move {
 			// A delegated profile places the key at egress under a grant (ADR 0075), so the
 			// operator credential is not read for it.
-			let credential = if settings.needs_operator_credential() {
+			let credential = if settings.needs_operator_credential(&self.parents) {
 				Some(
 					settings
 						.credential(&self.environment, &self.root, cancel)
@@ -152,7 +157,7 @@ impl RemoteBuildHost for EnvironmentHost {
 				None
 			};
 			settings
-				.connect(self.environment.clone(), pins, credential)
+				.connect(self.environment.clone(), pins, credential, &self.parents)
 				.await
 		}
 	}
