@@ -137,7 +137,13 @@ License: MIT (`upstream:LICENSE`), "Copyright (c) 2025 Mario Zechner" and "Copyr
 
 ## Status in omp
 
-**Status: Not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist. None of S1 to S7 is implemented.
+**Status: S1 done; S2 to S7 not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist.
+
+S1 landed as tests only: a `#[cfg(test)] mod tests` in `crates/tools/src/read/web/scrapers/catalog.rs` with 14 test functions that pin the 59 rows' matches, near misses, API URLs and declines as they behave today. No production code changed. Commits: `10a2e9fdd0` (13 tests), `747e80d65b` (the 14th test, `path_rules_claim_other_hosts_today`) and `8c2b1d7c78` (correction of that test's YouTube endpoint expectation). The 14th test pins a known over-match without fixing it: the catalog's path-only Mastodon rule claims `youtube.com/@…`, `stackoverflow.com/users/…` and `medium.com/@…` ahead of the dedicated scrapers, and dispatch falls through on `None`, so the cost is one wasted request. A fix is outside S1.
+
+The BuildBuddy run `just remote remote-plain-test omp-tools` on `8c2b1d7c78` (invocation `a2f26538-a5aa-422d-857b-05b3cb36855e`) ends `Summary 833 tests run: 833 passed, 0 skipped`, and all 14 catalog tests pass. `cargo clippy -p omp-tools --all-targets --locked` was run on the remote runner only at `10a2e9fdd0` (invocation `0e233683-0ae2-4997-a621-330babd721dd`): it exits 0 and reports no warning from `catalog.rs`, and the crate still has warnings in other files that predate this slice. It was not re-run on the two later commits, which only add and correct one test.
+
+Mutation checks: each test group has one named mutation, and only one was executed. M01 (the registry lists Vimeo twice) ran on the remote runner (invocation `f94816cb-8f6c-460e-a299-f60e43cba1d0`): `registry_rows_are_unique` and `each_positive_url_resolves_to_its_own_row` fail, so M01 is caught, and the mutation was reverted. The other 13 named mutations (M02 to M14, one per remaining test) were named, not run, so those 13 tests are unverified as detectors of the mutation named for them. S2 to S7 are not started.
 
 ## References
 
