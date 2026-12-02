@@ -1,30 +1,23 @@
 //! Bounded automatic reconnect for environment frame transports.
 //!
 //! ADR 0045's 2026-12-02 amendment makes the envd client reconnect on its own,
-//! with bounded retries. A reconnecting client dials through an
-//! [`EnvConnector`]. After its transport is lost it waits
-//! [`ReconnectPolicy::delay`], dials again, repeats its first `ClientHello`,
-//! and reattaches only when the daemon answers with the same `ServerHello`. A
-//! daemon with a different identity or schema revision is a terminal error,
-//! never a silent reattach. Only a lost or unreachable transport is retried;
-//! protocol, authorization, schema and version failures are terminal.
+//! with bounded retries. A reconnecting link dials through an [`EnvConnector`].
+//! After its transport is lost it waits [`ReconnectPolicy::delay`], dials
+//! again, repeats its first `ClientHello`, and reattaches only when the daemon
+//! answers with the same `ServerHello`. A daemon with a different identity or
+//! schema revision is terminal, never a silent reattach. Only a lost or
+//! unreachable transport is retried; protocol, authorization, schema and
+//! version failures are terminal.
 //!
-//! Requests in flight when the transport drops fail with
-//! `ClientError::OutcomeUnknown` and are never replayed: frames such a request
-//! sends later are dropped instead of reaching the new transport. Once a loss
-//! cannot be repaired, every call fails with `ClientError::ReconnectFailed`.
-//! Connection-scoped registrations (presence leases, ACP bindings, document
-//! leases, relayed queries) belong to the lost connection and are not
-//! re-established; [`LinkStatus`] tells their owners when to redo them.
+//! The link keeps the client's channels stable across reconnects. When a
+//! transport is lost, the link first sends a loss marker (request id
+//! `LOSS_MARKER`) after every frame of that transport, so the consumer retires
+//! in-flight requests in arrival order: a response received before the loss is
+//! delivered, and a request still in flight fails with
+//! `ClientError::OutcomeUnknown` and is never replayed. Once reconnecting
+//! stops, every call fails with `ClientError::ReconnectFailed`.
 
-use std::{
-	fmt,
-	future::Future,
-	io,
-	pin::Pin,
-	sync::{Arc, Weak},
-	time::Duration,
-};
+use std::{fmt, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use flume::{Receiver, Sender};
 use omp_core::FastHashSet;
@@ -33,13 +26,17 @@ use omp_proto::env::v1::{
 };
 use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
-use crate::{FramePipe, client::ClientInner};
+use crate::FramePipe;
 
-/// Frames buffered in each direction of a reconnecting client's stable
-/// channels.
+/// Frames buffered in each direction of a reconnecting link.
 pub(crate) const LINK_CAPACITY: usize = 64;
+
+/// Request id of the frame that marks a lost transport in a stable response
+/// stream. Every frame before it belongs to the lost transport. The client
+/// never allocates this id: its counter stops one short of it.
+pub(crate) const LOSS_MARKER: u64 = u64::MAX;
 
 /// Bounded exponential backoff for reconnecting an environment transport.
 ///
@@ -89,16 +86,12 @@ impl Default for ReconnectPolicy {
 	}
 }
 
-/// Completion of a dialed transport's frame pump.
-///
-/// It resolves `Ok` when the peer closed the transport and `Err` with the fault
-/// that stopped the pump otherwise.
+/// Completion of a dialed transport's frame pump: `Ok` when the peer closed it,
+/// `Err` with the fault that stopped the pump otherwise.
 pub type TransportEnd = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
-/// The future of one dial.
-///
-/// It is boxed once per connection establishment, a cold `dyn` boundary
-/// dominated by real I/O.
+/// The future of one dial, boxed once per connection establishment: a cold
+/// `dyn` boundary dominated by real I/O.
 pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = io::Result<DialedPipe>> + Send + 'a>>;
 
 /// One freshly dialed environment transport.
@@ -108,9 +101,8 @@ pub struct DialedPipe {
 }
 
 impl DialedPipe {
-	/// Wraps a transport whose pump reports no cause.
-	///
-	/// Losing such a transport counts as a clean close by the peer.
+	/// Wraps a transport whose pump reports no cause. Losing it counts as a
+	/// clean close by the peer.
 	#[must_use]
 	pub const fn new(pipe: FramePipe) -> Self {
 		Self { pipe, end: None }
@@ -120,7 +112,7 @@ impl DialedPipe {
 	///
 	/// A pump that stops with an I/O error marking a lost or unreachable
 	/// transport is reconnected. Any other error, such as a framing or decode
-	/// fault, is a protocol failure: the link ends without a reconnect.
+	/// fault, is terminal: the link ends without a reconnect.
 	#[must_use]
 	pub fn with_end(
 		pipe: FramePipe,
@@ -257,14 +249,39 @@ pub enum ReconnectFailure {
 	},
 }
 
-/// State one reconnecting transport shares with the client it serves.
+/// Which in-flight requests a transport loss fails.
+#[derive(Debug)]
+pub(crate) enum Loss {
+	/// Every pending request of the link's client.
+	All,
+	/// Only these request ids.
+	Requests(Vec<u64>),
+}
+
+impl Loss {
+	/// Whether this loss fails request `request_id`.
+	pub(crate) fn covers(&self, request_id: u64) -> bool {
+		match self {
+			Self::All => true,
+			Self::Requests(ids) => ids.contains(&request_id),
+		}
+	}
+}
+
+/// The loss marker frame that follows every frame of a lost transport.
+pub(crate) fn loss_marker() -> ServerFrame {
+	ServerFrame { request_id: LOSS_MARKER, body: None, ..ServerFrame::default() }
+}
+
+/// State one reconnecting link shares with the consumer of its frames.
 pub(crate) struct Link {
 	status:  watch::Sender<LinkStatus>,
-	/// Requests a loss failed; frames they send later never reach a new
-	/// transport.
+	/// Requests a loss failed; their later frames are dropped, never replayed.
 	retired: Mutex<FastHashSet<u64>>,
 	/// Retired requests whose callers have not yet observed `OutcomeUnknown`.
 	unknown: Mutex<FastHashSet<u64>>,
+	/// The loss the consumer must apply when the marker reaches it.
+	loss:    Mutex<Option<Loss>>,
 	/// Why reconnecting stopped, once it has.
 	failure: Mutex<Option<Arc<ReconnectFailure>>>,
 }
@@ -276,6 +293,7 @@ impl Link {
 			status,
 			retired: Mutex::new(FastHashSet::default()),
 			unknown: Mutex::new(FastHashSet::default()),
+			loss: Mutex::new(None),
 			failure: Mutex::new(None),
 		})
 	}
@@ -286,6 +304,16 @@ impl Link {
 
 	pub(crate) fn set_status(&self, status: LinkStatus) {
 		self.status.send_replace(status);
+	}
+
+	/// Records the loss the consumer applies at the next marker.
+	pub(crate) fn set_loss(&self, loss: Loss) {
+		*self.loss.lock() = Some(loss);
+	}
+
+	/// Takes the loss recorded for the marker being applied.
+	pub(crate) fn take_loss(&self) -> Option<Loss> {
+		self.loss.lock().take()
 	}
 
 	/// Marks requests failed by a loss: their callers see `OutcomeUnknown` and
@@ -323,7 +351,12 @@ impl Link {
 
 	/// Records why reconnecting stopped.
 	pub(crate) fn fail(&self, failure: ReconnectFailure) {
-		*self.failure.lock() = Some(Arc::new(failure));
+		self.fail_shared(Arc::new(failure));
+	}
+
+	/// Records a shared reason reconnecting stopped, such as another link's.
+	pub(crate) fn fail_shared(&self, failure: Arc<ReconnectFailure>) {
+		*self.failure.lock() = Some(failure);
 		self.status.send_replace(LinkStatus::Failed);
 	}
 
@@ -332,19 +365,37 @@ impl Link {
 	}
 }
 
-/// Bridges a reconnecting client's stable channels onto its current transport.
+/// Creates the stable channels of one reconnecting link and starts its task.
+///
+/// The returned sender feeds client frames, the receiver yields server frames
+/// (including loss markers), and the task owns the dialed transport. The task
+/// stops when its frame senders are dropped, when `closed` fires, or when
+/// reconnecting ends.
+pub(crate) fn link_channels(
+	first: DialedPipe,
+	connector: impl EnvConnector,
+	policy: ReconnectPolicy,
+	link: Arc<Link>,
+	closed: watch::Receiver<()>,
+) -> (Sender<ClientFrame>, Receiver<ServerFrame>, JoinHandle<()>) {
+	let (outgoing, requests) = flume::bounded(LINK_CAPACITY);
+	let (responses, incoming) = flume::bounded(LINK_CAPACITY);
+	let task =
+		LinkTask { requests, responses, closed, connector: Arc::new(connector), policy, link };
+	(outgoing, incoming, tokio::spawn(task.run(first)))
+}
+
+/// Bridges a reconnecting link's stable channels onto its current transport.
 pub(crate) struct LinkTask {
-	/// The client whose in-flight requests a loss fails.
-	pub(crate) client:    Weak<ClientInner>,
-	/// Client frames from the client's stable outgoing channel.
-	pub(crate) requests:  Receiver<ClientFrame>,
-	/// Server frames into the client's stable incoming channel.
-	pub(crate) responses: Sender<ServerFrame>,
-	/// Closes when the last clone of the client drops.
-	pub(crate) closed:    watch::Receiver<()>,
-	pub(crate) connector: Arc<dyn EnvConnector>,
-	pub(crate) policy:    ReconnectPolicy,
-	pub(crate) link:      Arc<Link>,
+	/// Client frames from the stable outgoing channel.
+	requests:  Receiver<ClientFrame>,
+	/// Server frames into the stable incoming channel.
+	responses: Sender<ServerFrame>,
+	/// Closes when the owner of the link is gone.
+	closed:    watch::Receiver<()>,
+	connector: Arc<dyn EnvConnector>,
+	policy:    ReconnectPolicy,
+	link:      Arc<Link>,
 }
 
 /// How forwarding over one transport ended.
@@ -352,14 +403,14 @@ pub(crate) struct LinkTask {
 enum Flow {
 	/// The transport was lost.
 	Lost,
-	/// The client is gone.
-	ClientGone,
+	/// The owner is gone.
+	OwnerGone,
 }
 
 impl LinkTask {
-	/// Forwards frames until the client is gone or reconnecting stops.
+	/// Forwards frames until the owner is gone or reconnecting stops.
 	pub(crate) async fn run(self, first: DialedPipe) {
-		let Self { client, requests, responses, mut closed, connector, policy, link } = self;
+		let Self { requests, responses, mut closed, connector, policy, link } = self;
 		let mut hello: Option<ClientFrame> = None;
 		let mut server_hello: Option<ServerHello> = None;
 		let mut current = first;
@@ -374,7 +425,14 @@ impl LinkTask {
 			};
 			drop(outgoing);
 			drop(incoming);
-			if flow == Flow::ClientGone {
+			if flow == Flow::OwnerGone {
+				return;
+			}
+			// Every frame of the lost transport is already on `responses`, so the
+			// marker follows them and the consumer retires in arrival order.
+			epoch += 1;
+			link.set_loss(Loss::All);
+			if responses.send_async(loss_marker()).await.is_err() {
 				return;
 			}
 			let cause = tokio::select! {
@@ -390,22 +448,10 @@ impl LinkTask {
 				},
 			};
 			// A handshake that never completed has nothing to repeat: the
-			// client sees an ordinary closed transport.
+			// consumer sees an ordinary closed transport.
 			let (Some(hello_frame), Some(expected)) = (hello.as_ref(), server_hello.as_ref()) else {
 				return;
 			};
-			let Some(owner) = client.upgrade() else {
-				return;
-			};
-			epoch += 1;
-			owner.retire_in_flight(|_| true);
-			let withdrawals = owner.open_relay_withdrawals();
-			drop(owner);
-			for withdrawal in withdrawals {
-				if responses.send_async(withdrawal).await.is_err() {
-					return;
-				}
-			}
 			tracing::warn!(epoch, "environment transport lost; reconnecting");
 			let restored = tokio::select! {
 				 _ = closed.changed() => return,
@@ -449,10 +495,10 @@ async fn forward_requests(
 			return Flow::Lost;
 		}
 	}
-	Flow::ClientGone
+	Flow::OwnerGone
 }
 
-/// Forwards server frames to the client, recording the first `ServerHello`.
+/// Forwards server frames to the consumer, recording the first `ServerHello`.
 async fn forward_responses(
 	incoming: &Receiver<ServerFrame>,
 	responses: &Sender<ServerFrame>,
@@ -466,15 +512,14 @@ async fn forward_responses(
 			*server_hello = Some(hello.clone());
 		}
 		if responses.send_async(frame).await.is_err() {
-			return Flow::ClientGone;
+			return Flow::OwnerGone;
 		}
 	}
 	Flow::Lost
 }
 
-/// Classifies how a lost transport's pump stopped.
-///
-/// Returns the loss when it was a lost transport and the fault otherwise.
+/// Classifies how a lost transport's pump stopped: the loss when it was a lost
+/// transport, the fault otherwise.
 pub(crate) async fn settle(end: Option<TransportEnd>) -> Result<LinkLoss, io::Error> {
 	let Some(end) = end else {
 		return Ok(LinkLoss::Closed);
@@ -564,8 +609,8 @@ async fn handshake(
 	}
 }
 
-/// Waits for the reply to a repeated hello, skipping unsolicited
-/// request-zero events.
+/// Waits for the reply to a repeated hello, skipping unsolicited request-zero
+/// events.
 async fn hello_reply(incoming: &Receiver<ServerFrame>) -> Option<ServerFrame> {
 	loop {
 		let frame = incoming.recv_async().await.ok()?;
@@ -582,9 +627,9 @@ async fn hello_reply(incoming: &Receiver<ServerFrame>) -> Option<ServerFrame> {
 
 /// Returns why `actual` is not the daemon that first answered `expected`.
 ///
-/// Every `ServerHello` field counts: the schema revisions, the workspace,
-/// root, document epoch, version, build, policy digest, workspace trust,
-/// sandbox state and granted capabilities.
+/// Every `ServerHello` field counts: the schema revisions, the workspace, root,
+/// document epoch, version, build, policy digest, workspace trust, sandbox
+/// state and granted capabilities.
 fn hello_mismatch(expected: &ServerHello, actual: &ServerHello) -> Option<ReconnectFailure> {
 	if expected.schema_rev != actual.schema_rev {
 		return Some(ReconnectFailure::SchemaChanged {
@@ -626,8 +671,8 @@ fn hello_mismatch(expected: &ServerHello, actual: &ServerHello) -> Option<Reconn
 	Some(ReconnectFailure::IdentityChanged { field })
 }
 
-/// Whether an I/O error marks a lost or unreachable transport, the only
-/// failure a reconnect retries.
+/// Whether an I/O error marks a lost or unreachable transport, the only failure
+/// a reconnect retries.
 const fn is_transport_loss(kind: io::ErrorKind) -> bool {
 	matches!(
 		kind,

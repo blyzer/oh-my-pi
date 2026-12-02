@@ -68,7 +68,8 @@ use crate::{
 	admit::Admitter,
 	guard::RunGuard,
 	reconnect::{
-		EnvConnector, LINK_CAPACITY, Link, LinkStatus, LinkTask, ReconnectFailure, ReconnectPolicy,
+		EnvConnector, LINK_CAPACITY, LOSS_MARKER, Link, LinkStatus, Loss, ReconnectFailure,
+		ReconnectPolicy, link_channels,
 	},
 };
 
@@ -615,6 +616,23 @@ impl ClientInner {
 			.acp_request_scopes
 			.lock()
 			.retain(|request_id, _| !retire(*request_id));
+	}
+
+	/// Applies the loss marker of a lost transport: retires the requests the
+	/// loss covers, and withdraws the relayed prompts of a lost connection.
+	pub(crate) fn apply_loss(&self, relays: &RelayQueues) {
+		let Some(link) = self.link.as_ref() else {
+			return;
+		};
+		let Some(loss) = link.take_loss() else {
+			return;
+		};
+		self.retire_in_flight(|request_id| loss.covers(request_id));
+		if matches!(loss, Loss::All) {
+			for withdrawal in self.open_relay_withdrawals() {
+				let _ = divert_relay_frame(self, withdrawal, relays);
+			}
+		}
 	}
 
 	/// Withdrawal frames for every relayed query still open, so the prompts of
@@ -1215,30 +1233,30 @@ impl EnvClient {
 		connector: impl EnvConnector,
 		policy: ReconnectPolicy,
 	) -> Result<(Self, JoinHandle<()>), ClientError> {
-		let connector: Arc<dyn EnvConnector> = Arc::new(connector);
 		let first = connector.connect().await?;
 		let link = Link::new();
-		let (outgoing, requests) = flume::bounded(LINK_CAPACITY);
-		let (responses, incoming) = flume::bounded(LINK_CAPACITY);
 		let (alive, closed) = watch::channel(());
-		let client =
-			Self::from_link_channels(outgoing, incoming, Some(Arc::clone(&link)), Some(alive));
-		let task = LinkTask {
-			client: Arc::downgrade(&client.inner),
-			requests,
-			responses,
-			closed,
-			connector,
-			policy,
-			link,
-		};
-		Ok((client, tokio::spawn(task.run(first))))
+		let (outgoing, incoming, task) =
+			link_channels(first, connector, policy, Arc::clone(&link), closed);
+		let client = Self::from_link_channels(outgoing, incoming, Some(link), Some(alive));
+		Ok((client, task))
 	}
 
 	/// Watches the transport of a reconnecting client; `None` for plain
 	/// channels.
 	pub fn link_status(&self) -> Option<watch::Receiver<LinkStatus>> {
 		self.inner.link.as_ref().map(|link| link.subscribe())
+	}
+
+	/// Creates an in-process frame channel whose client classifies lost requests
+	/// through `link`: the consumer side of a reconnecting partition.
+	pub(crate) fn in_process_linked(
+		capacity: usize,
+		link: Arc<Link>,
+	) -> (Self, InProcessEnvTransport) {
+		let (frames, transport) = crate::partition::in_process_frames(capacity);
+		let (outgoing, incoming) = frames.into_parts();
+		(Self::from_link_channels(outgoing, incoming, Some(link), None), transport)
 	}
 
 	/// Performs the request-id-zero protocol handshake.
@@ -4809,6 +4827,10 @@ fn route_responses(
 		let Some(client) = client.upgrade() else {
 			break;
 		};
+		if frame.request_id == LOSS_MARKER {
+			client.apply_loss(&relays);
+			continue;
+		}
 		if frame.request_id == 0 {
 			let is_hello_response = matches!(
 				frame.body.as_ref(),

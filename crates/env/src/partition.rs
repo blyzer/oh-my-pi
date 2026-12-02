@@ -1,6 +1,6 @@
 //! Raw frame transports and deterministic client-side environment partitioning.
 
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use flume::{Receiver, Sender};
 use omp_core::{FastHashMap, FastHashSet, Str};
@@ -9,9 +9,12 @@ use omp_proto::env::v1::{
 	server_frame,
 };
 use thiserror::Error;
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
-use crate::{ClientError, EnvClient, InProcessEnvTransport};
+use crate::{
+	ClientError, DialedPipe, EnvClient, EnvConnector, InProcessEnvTransport, ReconnectPolicy,
+	reconnect::{LOSS_MARKER, Link, Loss, ReconnectFailure, link_channels},
+};
 
 /// Client-side endpoints of a raw environment frame transport.
 #[derive(Debug)]
@@ -103,7 +106,40 @@ impl PartitionedEnvTransport {
 		remote_tools: Arc<FastHashSet<Str>>,
 	) -> (EnvClient, JoinHandle<Result<(), PartitionError>>) {
 		let (client, final_transport) = EnvClient::in_process(0);
-		let task = tokio::spawn(route(final_transport, local, remote, remote_tools));
+		let task = tokio::spawn(route(final_transport, local, remote, remote_tools, None));
+		(client, task)
+	}
+
+	/// Starts the router with a remote route that reconnects after a lost
+	/// transport (ADR 0045, 2026-12-02 amendment).
+	///
+	/// `remote` is the first dialed daemon transport. After it is lost the link
+	/// redials through `connector` per `policy`, repeats the client's hello, and
+	/// reattaches only to a daemon whose `ServerHello` is unchanged. Remote
+	/// requests in flight at the loss fail with `ClientError::OutcomeUnknown`
+	/// and are never replayed. When reconnecting stops, the remote route closes
+	/// with `ClientError::ReconnectFailed`-class outcomes and the Local backend
+	/// keeps serving.
+	#[must_use]
+	pub fn spawn_reconnecting(
+		local: FramePipe,
+		remote: DialedPipe,
+		remote_tools: Arc<FastHashSet<Str>>,
+		connector: impl EnvConnector,
+		policy: ReconnectPolicy,
+	) -> (EnvClient, JoinHandle<Result<(), PartitionError>>) {
+		let remote_link = Link::new();
+		let client_link = Link::new();
+		let (alive, closed) = watch::channel(());
+		let (outgoing, incoming, _link_task) =
+			link_channels(remote, connector, policy, Arc::clone(&remote_link), closed);
+		let remote_pipe = FramePipe::new(outgoing, incoming);
+		let (client, final_transport) = EnvClient::in_process_linked(0, Arc::clone(&client_link));
+		let reconnect = Reconnect { remote: remote_link, client: client_link };
+		let task = tokio::spawn(async move {
+			let _alive = alive;
+			route(final_transport, local, remote_pipe, remote_tools, Some(reconnect)).await
+		});
 		(client, task)
 	}
 }
@@ -128,6 +164,7 @@ async fn route(
 	local: FramePipe,
 	remote: FramePipe,
 	remote_tools: Arc<FastHashSet<Str>>,
+	reconnect: Option<Reconnect>,
 ) -> Result<(), PartitionError> {
 	let (client_rx, client_tx) = final_transport.into_parts();
 	let (local_tx, local_rx) = local.into_parts();
@@ -223,8 +260,14 @@ async fn route(
 					}
 					continue;
 				}
-				let target = match backend { Backend::Local => &local_tx, Backend::Remote => &remote_tx };
-				target.send_async(frame).await.map_err(|_| PartitionError::BackendClosed { backend: backend.name() })?;
+				if backend == Backend::Remote && reconnect.is_some() {
+					// A reconnecting route whose link has ended fails this request through
+					// the closed branch of the remote receiver, so the frame is dropped here.
+					let _ = remote_tx.send_async(frame).await;
+				} else {
+					let target = match backend { Backend::Local => &local_tx, Backend::Remote => &remote_tx };
+					target.send_async(frame).await.map_err(|_| PartitionError::BackendClosed { backend: backend.name() })?;
+				}
 			}
 			frame = local_rx.recv_async(), if local_open => {
 				if let Ok(frame) = frame {
@@ -236,8 +279,23 @@ async fn route(
 			},
 			frame = remote_rx.recv_async(), if remote_open => {
 				if let Ok(frame) = frame {
-					forward_server_frame(frame, Backend::Remote, &client_tx, &mut routes).await?;
+					if frame.request_id == LOSS_MARKER && let Some(reconnect) = reconnect.as_ref() {
+						lose_remote(reconnect, &client_tx, &mut routes).await?;
+						withdraw_relayed(Backend::Remote, &client_tx, &mut routes).await?;
+					} else {
+						forward_server_frame(frame, Backend::Remote, &client_tx, &mut routes).await?;
+					}
 				} else {
+					if let Some(reconnect) = reconnect.as_ref() {
+						let failure = reconnect.remote.failure().unwrap_or_else(|| {
+							Arc::new(ReconnectFailure::Fault(io::Error::new(
+								io::ErrorKind::BrokenPipe,
+								"remote environment link ended",
+							)))
+						});
+						reconnect.client.fail_shared(failure);
+						lose_remote(reconnect, &client_tx, &mut routes).await?;
+					}
 					let closed_requests = routes
 						.requests
 						.iter()
@@ -289,6 +347,42 @@ struct Routes {
 	/// Relayed reflection queries forwarded to the client and not yet
 	/// answered or withdrawn, keyed and owned like `approvals`.
 	reflections:         FastHashMap<(u64, u64), Backend>,
+}
+
+/// The reconnecting remote route's shared state: its link and the client's.
+pub(crate) struct Reconnect {
+	/// The remote link, which reports why reconnecting stopped.
+	pub(crate) remote: Arc<Link>,
+	/// The client's link, whose pending requests a remote loss retires.
+	pub(crate) client: Arc<Link>,
+}
+
+/// Fails every remote request the router routed, then marks the loss on the
+/// client's link. The marker follows the frames already forwarded, so responses
+/// received before the loss are delivered first.
+async fn lose_remote(
+	reconnect: &Reconnect,
+	client: &Sender<ServerFrame>,
+	routes: &mut Routes,
+) -> Result<(), PartitionError> {
+	let lost = routes
+		.requests
+		.extract_if(|_, backend| *backend == Backend::Remote)
+		.map(|(request_id, _)| request_id)
+		.collect::<Vec<u64>>();
+	for request_id in &lost {
+		if let Some(invocation) = routes.request_invocations.remove(request_id) {
+			routes.invocations.remove(&invocation);
+		}
+	}
+	routes
+		.invocations
+		.retain(|_, backend| *backend != Backend::Remote);
+	reconnect.client.set_loss(Loss::Requests(lost));
+	client
+		.send_async(ServerFrame { request_id: LOSS_MARKER, ..ServerFrame::default() })
+		.await
+		.map_err(|_| PartitionError::ClientClosed)
 }
 
 /// Withdraws every open approval and reflection query that `backend` raised.

@@ -12,9 +12,10 @@ use std::{
 	time::Duration,
 };
 
+use omp_core::{FastHashSet, Str};
 use omp_env::{
 	ClientError, DialedPipe, EnvClient, EnvConnector, InProcessEnvTransport, LinkLoss, LinkStatus,
-	ReconnectFailure, ReconnectPolicy, frame,
+	PartitionedEnvTransport, ReconnectFailure, ReconnectPolicy, frame,
 	frame::{client_frame, server_frame},
 	in_process_frames,
 };
@@ -177,6 +178,25 @@ async fn failure_after_stop(client: &EnvClient) -> Arc<ReconnectFailure> {
 	}
 }
 
+fn invoke(invocation_id: &str, name: &str) -> frame::InvokeTool {
+	frame::InvokeTool {
+		invocation_id: invocation_id.into(),
+		name: name.into(),
+		..frame::InvokeTool::default()
+	}
+}
+
+fn update(request_id: u64, invocation_id: &str) -> frame::ServerFrame {
+	frame::ServerFrame {
+		request_id,
+		body: Some(server_frame::Body::Update(frame::Update {
+			invocation_id: invocation_id.into(),
+			..frame::Update::default()
+		})),
+		..frame::ServerFrame::default()
+	}
+}
+
 #[test]
 fn the_default_policy_is_five_attempts_from_250_ms_capped_at_5_s() {
 	let policy = ReconnectPolicy::DEFAULT;
@@ -263,6 +283,28 @@ async fn an_in_flight_call_fails_with_outcome_unknown_and_is_never_replayed() {
 	assert_ne!(fresh, sent.request_id, "the lost call was replayed");
 	let extra = tokio::time::timeout(Duration::from_secs(1), replacement.recv()).await;
 	assert!(extra.is_err(), "the replacement received an extra frame: {extra:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_response_received_before_the_loss_is_delivered_not_marked_unknown() {
+	let (client, _link, _daemon, server) = connected([]).await;
+	let caller = client.clone();
+	let call = tokio::spawn(async move { list(&caller).await });
+	let sent = server.recv().await.expect("the call reaches the daemon");
+	server
+		.send(frame::ServerFrame {
+			request_id: sent.request_id,
+			body: Some(server_frame::Body::ProcessList(frame::ProcessList::default())),
+			..frame::ServerFrame::default()
+		})
+		.await
+		.expect("the response is sent before the transport drops");
+	drop(server);
+
+	call
+		.await
+		.expect("call task")
+		.expect("a response received before the loss is delivered");
 }
 
 #[tokio::test(start_paused = true)]
@@ -430,4 +472,98 @@ async fn a_daemon_with_a_new_schema_revision_is_never_reattached() {
 		}),
 		"{failure:?}"
 	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnecting_remote_route_does_not_block_the_local_route() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (daemon, connector) = scripted([]);
+	let mut remote_tools = FastHashSet::default();
+	remote_tools.insert(Str::from("bash"));
+	let (client, _router) = PartitionedEnvTransport::spawn_reconnecting(
+		local_pipe,
+		DialedPipe::new(remote_pipe),
+		Arc::new(remote_tools),
+		connector,
+		ReconnectPolicy::DEFAULT,
+	);
+	let (served, (), ()) = tokio::join!(
+		client.hello(client_hello()),
+		accept(&local, daemon_hello()),
+		accept(&remote, daemon_hello()),
+	);
+	served.expect("partitioned hello");
+
+	let mut remote_call = client
+		.invoke(invoke("remote-call", "bash"))
+		.await
+		.expect("open the remote call");
+	let remote_frame = remote
+		.recv()
+		.await
+		.expect("the remote call reaches the daemon");
+	assert!(
+		matches!(remote_frame.body, Some(client_frame::Body::InvokeTool(_))),
+		"{remote_frame:?}"
+	);
+	let mut local_call = client
+		.invoke(invoke("local-call", "ask"))
+		.await
+		.expect("open the local call");
+	let local_frame = local
+		.recv()
+		.await
+		.expect("the local call reaches the session host");
+
+	drop(remote);
+	let error = remote_call
+		.next_event()
+		.await
+		.expect_err("the remote call was in flight");
+	assert!(
+		matches!(error, ClientError::OutcomeUnknown { request_id } if request_id == remote_frame.request_id),
+		"{error:?}"
+	);
+
+	// The remote route redials and holds its repeated hello unanswered.
+	let replacement = daemon.next_server().await;
+	let repeated = replacement.recv().await.expect("the repeated hello");
+	assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+
+	// While the remote route reconnects, the Local backend keeps serving.
+	local
+		.send(update(local_frame.request_id, "local-call"))
+		.await
+		.expect("local update");
+	let event = local_call
+		.next_event()
+		.await
+		.expect("a local event while the remote reconnects");
+	assert!(matches!(event, Some(omp_env::InvocationEvent::Update(_))), "{event:?}");
+	let mut second = client
+		.invoke(invoke("local-second", "ask"))
+		.await
+		.expect("a new local call");
+	let second_frame = local
+		.recv()
+		.await
+		.expect("the new local call reaches the session host");
+	local
+		.send(update(second_frame.request_id, "local-second"))
+		.await
+		.expect("second local update");
+	let event = second
+		.next_event()
+		.await
+		.expect("the new local call is served");
+	assert!(matches!(event, Some(omp_env::InvocationEvent::Update(_))), "{event:?}");
+
+	// Answering the repeated hello restores the remote route.
+	replacement
+		.send(hello_frame(daemon_hello()))
+		.await
+		.expect("replacement hello");
+	let (listed, _) = tokio::join!(list(&client), serve_list(&replacement));
+	listed.expect("a remote call succeeds after the remote route reconnects");
 }

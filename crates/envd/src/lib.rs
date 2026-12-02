@@ -172,7 +172,8 @@ use omp_con::Ctx;
 use omp_contract::KernelSender;
 use omp_core::{Str, Ulid, sf};
 use omp_env::{
-	AcpRequest, EnvClient, PartitionedEnvTransport, in_process_frames, project_state::DaemonPolicy,
+	AcpRequest, DialedPipe, EnvClient, EnvConnector, FramePipe, PartitionedEnvTransport,
+	ReconnectPolicy, in_process_frames, project_state::DaemonPolicy,
 };
 use omp_ext::{config::ContributedCliValue, workspace_trust::WorkspaceTrust};
 use omp_proto::{
@@ -611,6 +612,84 @@ async fn connect_presence_owner(socket: &Path) -> Result<(EnvClient, AbortHandle
 	let abort = bridge.abort_handle();
 	drop(bridge);
 	Ok((client, abort))
+}
+
+/// Aborts an owner-daemon frame pump when its dial ends, so a connection the
+/// reconnecting route discarded never outlives it.
+struct PumpGuard<T>(JoinHandle<T>);
+
+impl<T> Drop for PumpGuard<T> {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+/// Wraps one owner-daemon transport for the reconnecting environment route. A
+/// lost transport is redialed; a framing fault is terminal.
+#[cfg(unix)]
+fn owner_transport(pipe: FramePipe, pump: JoinHandle<Result<(), EnvdError>>) -> DialedPipe {
+	DialedPipe::with_end(pipe, async move {
+		let mut guard = PumpGuard(pump);
+		match (&mut guard.0).await {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(EnvdError::Io(error))) => {
+				tracing::warn!(%error, "remote environment frame pump stopped");
+				Err(error)
+			},
+			Ok(Err(error)) => {
+				tracing::warn!(%error, "remote environment frame pump stopped");
+				Err(io::Error::other(error))
+			},
+			Err(error) => {
+				if !error.is_cancelled() {
+					tracing::warn!(%error, "remote environment frame pump task failed");
+				}
+				Err(io::Error::other(error))
+			},
+		}
+	})
+}
+
+/// Wraps one owner-daemon transport for the reconnecting environment route.
+#[cfg(windows)]
+fn owner_transport(pipe: FramePipe, pump: JoinHandle<io::Result<()>>) -> DialedPipe {
+	DialedPipe::with_end(pipe, async move {
+		let mut guard = PumpGuard(pump);
+		match (&mut guard.0).await {
+			Ok(result) => result,
+			Err(error) => Err(io::Error::other(error)),
+		}
+	})
+}
+
+/// Redials the owner daemon for the reconnecting environment route.
+#[cfg(unix)]
+fn owner_connector(socket: PathBuf) -> impl EnvConnector {
+	move || {
+		let socket = socket.clone();
+		async move {
+			let (pipe, pump) =
+				EnvServer::connect_owner_uds_frames(&socket)
+					.await
+					.map_err(|error| match error {
+						EnvdError::Io(error) => error,
+						other => io::Error::other(other),
+					})?;
+			Ok::<DialedPipe, io::Error>(owner_transport(pipe, pump))
+		}
+	}
+}
+
+/// Redials the owner daemon for the reconnecting environment route.
+#[cfg(windows)]
+fn owner_connector(socket: PathBuf) -> impl EnvConnector {
+	move || {
+		let socket = socket.clone();
+		async move {
+			let (pipe, pump) = omp_env::windows::connect_owner_pipe_frames(&socket)?;
+			Ok::<DialedPipe, io::Error>(owner_transport(pipe, pump))
+		}
+	}
 }
 
 /// Copies session-local artifacts into the replacement session root.
@@ -1168,12 +1247,23 @@ impl ProjectEnvironment {
 		let local_task =
 			tokio::spawn(async move { local_server.serve_in_process(local_transport).await });
 		#[cfg(unix)]
-		let (remote_pipe, remote_pump) = EnvServer::connect_owner_uds_frames(socket).await?;
+		let remote_first = {
+			let (remote_pipe, remote_pump) = EnvServer::connect_owner_uds_frames(socket).await?;
+			owner_transport(remote_pipe, remote_pump)
+		};
 		#[cfg(windows)]
-		let (remote_pipe, remote_pump) = omp_env::windows::connect_owner_pipe_frames(socket)?;
+		let remote_first = {
+			let (remote_pipe, remote_pump) = omp_env::windows::connect_owner_pipe_frames(socket)?;
+			owner_transport(remote_pipe, remote_pump)
+		};
 		let remote_tools = Arc::new(tools::environment_tool_names(registry.as_ref()));
-		let (client, partition) =
-			PartitionedEnvTransport::spawn(local_pipe, remote_pipe, remote_tools);
+		let (client, partition) = PartitionedEnvTransport::spawn_reconnecting(
+			local_pipe,
+			remote_first,
+			remote_tools,
+			owner_connector(socket.to_path_buf()),
+			ReconnectPolicy::DEFAULT,
+		);
 		let eval_control = EvalSessionControl::from_client(client.clone());
 		bind_command_credentials(
 			&server,
@@ -1184,7 +1274,7 @@ impl ProjectEnvironment {
 			root,
 		);
 
-		let abort_tasks = vec![partition.abort_handle(), remote_pump.abort_handle()];
+		let abort_tasks = vec![partition.abort_handle()];
 		let partition_task = tokio::spawn(async move {
 			match partition.await {
 				Ok(Ok(())) => {},
@@ -1193,16 +1283,9 @@ impl ProjectEnvironment {
 				Err(error) => tracing::warn!(%error, "partitioned environment router task failed"),
 			}
 		});
-		let remote_task = tokio::spawn(async move {
-			match remote_pump.await {
-				Ok(Ok(())) => {},
-				Ok(Err(error)) => tracing::warn!(%error, "remote environment frame pump stopped"),
-				Err(error) if error.is_cancelled() => {},
-				Err(error) => tracing::warn!(%error, "remote environment frame pump task failed"),
-			}
-		});
+
 		let shutdown = CancellationToken::new();
-		let mut tasks = vec![local_task, partition_task, remote_task, owner_bridge];
+		let mut tasks = vec![local_task, partition_task, owner_bridge];
 		let acp_documents = spawn_acp_pump(&client, &shutdown, &mut tasks);
 		if let Some(edit_repair) = edit_repair {
 			let repair_client = client.clone();
