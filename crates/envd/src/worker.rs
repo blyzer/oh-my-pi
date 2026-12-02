@@ -1514,7 +1514,14 @@ async fn freeze_control_registry(
 				.capability_grants
 				.get("credentials.allow"),
 		);
-		fold_declared_schemes(generation, &identity, &payload, fetch, credentials)?;
+		fold_declared_schemes(
+			&manifest.schemes,
+			generation,
+			&identity,
+			&payload,
+			fetch,
+			credentials,
+		)?;
 	}
 	let evidence = seal_registry_evidence(identity, session, manifest, payload)
 		.map_err(ExtHostError::protocol)?;
@@ -1543,6 +1550,7 @@ fn scheme_credentials_capability(allow: Option<&serde_json::Value>) -> bool {
 }
 
 fn fold_declared_schemes(
+	declarations: &omp_ext::scheme::SchemeDeclarations,
 	generation: &crate::tool_url::scheme_generation::SchemeGeneration,
 	identity: &Arc<ControlConnectionIdentity>,
 	payload: &serde_json::Value,
@@ -1566,6 +1574,9 @@ fn fold_declared_schemes(
 			})?;
 		claims.push(SchemeClaim {
 			scheme: Str::new(name),
+			subagent_writable: declarations
+				.claim(name)
+				.is_ok_and(|claim| claim.subagent_writable),
 			description: row
 				.get("description")
 				.and_then(serde_json::Value::as_str)

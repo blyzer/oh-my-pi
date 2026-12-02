@@ -175,16 +175,21 @@ fn grammar_matches(spelling: &[u8]) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct SchemeDeclaration {
 	/// Canonical scheme spelling.
-	pub name:        SchemeName,
+	pub name:              SchemeName,
 	/// Short model-facing description.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub description: Option<Str>,
+	pub description:       Option<Str>,
 	/// Whether a resource under this scheme never changes once read.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub immutable:   bool,
+	pub immutable:         bool,
 	/// Whether the extension accepts writes under this scheme.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub writable:    bool,
+	pub writable:          bool,
+	/// Whether a subagent may write under this scheme (ADR 0050, second
+	/// amendment). Read from the authenticated manifest at fold, never from
+	/// runtime registration.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub subagent_writable: bool,
 }
 
 /// The URL schemes one manifest claims, in manifest order.
@@ -294,6 +299,7 @@ immutable = true
 [[schemes]]
 name = "widget-draft"
 writable = true
+subagent_writable = true
 "#;
 
 	fn name(spelling: &str) -> SchemeName {
@@ -302,10 +308,11 @@ writable = true
 
 	fn declaration(spelling: &str) -> SchemeDeclaration {
 		SchemeDeclaration {
-			name:        name(spelling),
-			description: None,
-			immutable:   false,
-			writable:    false,
+			subagent_writable: false,
+			name:              name(spelling),
+			description:       None,
+			immutable:         false,
+			writable:          false,
 		}
 	}
 
@@ -329,12 +336,17 @@ writable = true
 		manifest.validate().expect("fixture validates");
 		assert_eq!(manifest.schemes.iter().collect::<Vec<_>>(), [
 			&SchemeDeclaration {
-				name:        name("widget"),
-				description: Some(Str::new_static("Widget records by id")),
-				immutable:   true,
-				writable:    false,
+				subagent_writable: false,
+				name:              name("widget"),
+				description:       Some(Str::new_static("Widget records by id")),
+				immutable:         true,
+				writable:          false,
 			},
-			&SchemeDeclaration { writable: true, ..declaration("widget-draft") },
+			&SchemeDeclaration {
+				writable: true,
+				subagent_writable: true,
+				..declaration("widget-draft")
+			},
 		]);
 		let toml_text = toml::to_string(&manifest).expect("manifest serializes to TOML");
 		assert_eq!(DeploymentManifest::parse(&toml_text).expect("TOML round trip parses"), manifest);
@@ -538,6 +550,23 @@ writable = true
 			let error = manifest_with(schemes).expect_err(schemes);
 			assert_eq!(error.code, ExtensionCode::EManifestParse, "{schemes}");
 		}
+	}
+
+	#[test]
+	fn subagent_writable_defaults_to_false_and_refuses_non_booleans() {
+		let manifest = DeploymentManifest::parse(FIXTURE).expect("fixture parses");
+		let folded = |spelling: &str| {
+			manifest
+				.schemes
+				.claim(spelling)
+				.expect("claimed")
+				.subagent_writable
+		};
+		assert!(!folded("widget"));
+		assert!(folded("widget-draft"));
+		let error = manifest_with("[[schemes]]\nname = \"widget\"\nsubagent_writable = \"yes\"\n")
+			.expect_err("a non-boolean subagent_writable is refused");
+		assert_eq!(error.code, ExtensionCode::EManifestParse);
 	}
 
 	#[test]

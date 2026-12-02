@@ -738,7 +738,7 @@ impl EvalChild {
 		// run in that invocation's write scope, which their bridge tasks would
 		// otherwise not inherit.
 		let restrictions = request.runtime.restrictions.clone();
-		let write_scope = crate::write_scope::current();
+		let write_scope = crate::write_scope::current_invocation();
 		if let Err(error) = write_frame(&mut self.stdin, &ParentFrame::Run {
 			run_id,
 			cell_id: cell_id.clone(),
@@ -2709,7 +2709,7 @@ mod tests {
 			plan.display(),
 		);
 		let disposition = crate::write_scope::scoped(
-			Some(scope),
+			crate::write_scope::InvocationWrites { scope: Some(scope), ..Default::default() },
 			child.run_cell(
 				Bytes::from_static(b"external-runner-write-scope:cell-1"),
 				RunRequest {

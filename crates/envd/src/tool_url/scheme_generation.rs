@@ -32,42 +32,109 @@ use crate::{
 /// Fixed refusal for declared-scheme writes in S2.
 pub const WRITE_NOT_ENABLED: &str = "declared scheme writes are not enabled";
 
+/// The subagent recursion depth a write's connection reported (ADR 0050, second
+/// amendment).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CallerDepth {
+	/// The connection did not announce the recursion-depth capability, or the
+	/// write runs outside any invocation. Extension connections never announce
+	/// it.
+	#[default]
+	Unannounced,
+	/// The reported depth. An announcing connection that sent no field reports
+	/// 0.
+	Known(u32),
+}
+
+/// A write the caller gate refused before dispatch (ADR 0050, second
+/// amendment).
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SubagentWriteRefused {
+	/// A subagent wrote to a scheme that does not declare subagent_writable.
+	#[error(
+		"{uri}: a subagent at recursion depth {depth} may not write here; the scheme does not \
+		 declare subagent_writable"
+	)]
+	Subagent {
+		/// The refused URI.
+		uri:   Str,
+		/// The caller's recursion depth.
+		depth: u32,
+	},
+	/// The client did not announce its recursion depth, and the scheme does not
+	/// declare subagent_writable.
+	#[error(
+		"{uri}: the client did not announce its recursion depth, and the scheme does not declare \
+		 subagent_writable"
+	)]
+	DepthUnannounced {
+		/// The refused URI.
+		uri: Str,
+	},
+}
+
+/// The caller gate (ADR 0050, second amendment). Depth zero passes. Any other
+/// caller passes only where the live declaration of the URL's scheme sets
+/// subagent_writable; without a broker nothing is declared.
+pub fn admit_write_caller(
+	resources: Option<&dyn HostResources>,
+	url: &str,
+	caller: CallerDepth,
+) -> Result<(), SubagentWriteRefused> {
+	if caller == CallerDepth::Known(0)
+		|| resources.is_some_and(|resources| resources.subagent_writable(url))
+	{
+		return Ok(());
+	}
+	let uri = Str::new(url);
+	Err(match caller {
+		CallerDepth::Known(depth) => SubagentWriteRefused::Subagent { uri, depth },
+		CallerDepth::Unannounced => SubagentWriteRefused::DepthUnannounced { uri },
+	})
+}
+
 /// One live scheme in the envd-owned generation.
 #[derive(Clone, Debug)]
 pub struct LiveScheme {
 	/// Canonical spelling without `://`.
-	pub scheme:      Str,
+	pub scheme:            Str,
 	/// Optional model-facing description.
-	pub description: Option<Str>,
+	pub description:       Option<Str>,
 	/// Whether the extension accepts writes (S2 still refuses writes).
-	pub writable:    bool,
+	pub writable:          bool,
+	/// Manifest subagent_writable: a subagent may write this scheme (ADR 0050,
+	/// second amendment).
+	pub subagent_writable: bool,
 	/// Whether reads are immutable.
-	pub immutable:   bool,
+	pub immutable:         bool,
 	/// Extension has `env.net.fetch` / `env.net` at fold (ADR 0050 D4).
-	pub fetch:       bool,
+	pub fetch:             bool,
 	/// Extension has a non-empty `credentials.allow` provider list at fold.
-	pub credentials: bool,
+	pub credentials:       bool,
 	/// Extension id or `"rpc-host"`.
-	pub owner:       Str,
+	pub owner:             Str,
 	/// Live CONTROL identity used to invoke `omp.schemes.read`, when known.
-	pub identity:    Option<Arc<ControlConnectionIdentity>>,
+	pub identity:          Option<Arc<ControlConnectionIdentity>>,
 }
 
 /// Claim metadata published into the generation (without a live identity).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemeClaim {
 	/// Canonical spelling.
-	pub scheme:      Str,
+	pub scheme:            Str,
 	/// Optional description.
-	pub description: Option<Str>,
+	pub description:       Option<Str>,
 	/// Writable flag from the declaration.
-	pub writable:    bool,
+	pub writable:          bool,
+	/// Manifest subagent_writable, copied from the authenticated manifest at
+	/// fold.
+	pub subagent_writable: bool,
 	/// Immutable flag from the declaration.
-	pub immutable:   bool,
+	pub immutable:         bool,
 	/// Per-extension fetch capability copied onto every claim at fold.
-	pub fetch:       bool,
+	pub fetch:             bool,
 	/// Per-extension credentials.allow non-empty flag copied at fold.
-	pub credentials: bool,
+	pub credentials:       bool,
 }
 
 impl LiveScheme {
@@ -209,6 +276,19 @@ impl SchemeGeneration {
 		self.schemes.read().contains_key(canonical.as_str())
 	}
 
+	/// Whether the live declaration of the URL's scheme sets subagent_writable
+	/// (ADR 0050, second amendment).
+	#[must_use]
+	pub fn subagent_writable(&self, url: &str) -> bool {
+		scheme_of(url).is_some_and(|scheme| {
+			self
+				.schemes
+				.read()
+				.get(scheme.as_str())
+				.is_some_and(|live| live.subagent_writable)
+		})
+	}
+
 	/// Declaration-based judgment for `url` (ADR 0050 D5).
 	#[must_use]
 	pub fn judge(&self, url: &str) -> HostUriJudgment {
@@ -253,6 +333,7 @@ impl SchemeGeneration {
 				scheme,
 				description: claim.description,
 				writable: claim.writable,
+				subagent_writable: claim.subagent_writable,
 				immutable: claim.immutable,
 				fetch: claim.fetch,
 				credentials: claim.credentials,
@@ -364,6 +445,10 @@ impl HostResources for SchemeGeneration {
 	fn judge(&self, url: &str) -> HostUriJudgment {
 		SchemeGeneration::judge(self, url)
 	}
+
+	fn subagent_writable(&self, url: &str) -> bool {
+		SchemeGeneration::subagent_writable(self, url)
+	}
 }
 
 fn normalize_scheme(spelling: &str) -> Result<Str, SchemeFoldError> {
@@ -449,12 +534,13 @@ mod tests {
 
 	fn claim(name: &str) -> SchemeClaim {
 		SchemeClaim {
-			scheme:      Str::new(name),
-			description: None,
-			writable:    false,
-			immutable:   false,
-			fetch:       false,
-			credentials: false,
+			subagent_writable: false,
+			scheme:            Str::new(name),
+			description:       None,
+			writable:          false,
+			immutable:         false,
+			fetch:             false,
+			credentials:       false,
 		}
 	}
 
@@ -598,12 +684,13 @@ mod tests {
 		);
 		generation
 			.replace_owner("acme.widgets", None, vec![SchemeClaim {
-				scheme:      Str::new_static("widget"),
-				description: Some(Str::new_static("desc")),
-				writable:    false,
-				immutable:   true,
-				fetch:       false,
-				credentials: false,
+				subagent_writable: false,
+				scheme:            Str::new_static("widget"),
+				description:       Some(Str::new_static("desc")),
+				writable:          false,
+				immutable:         true,
+				fetch:             false,
+				credentials:       false,
 			}])
 			.expect("fold");
 		let row = &generation.listing_payload()["schemes"][0];

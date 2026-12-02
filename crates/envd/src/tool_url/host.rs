@@ -11,7 +11,9 @@ use omp_tools::read::{
 };
 use parking_lot::RwLock;
 
-use crate::{HostResources, HostUriJudgment};
+use crate::{
+	CallerDepth, HostResources, HostUriJudgment, SubagentWriteRefused, admit_write_caller,
+};
 
 static BROKER: RwLock<Option<Weak<dyn HostResources>>> = RwLock::new(None);
 
@@ -148,6 +150,13 @@ fn live_read_target(
 		caller_selector.clone()
 	};
 	Ok((url, effective))
+}
+
+/// Applies the subagent caller gate to a write of uri, before it is dispatched
+/// (ADR 0050, second amendment).
+pub(crate) fn admit_caller(uri: &str, caller: CallerDepth) -> Result<(), SubagentWriteRefused> {
+	let broker = BROKER.read().as_ref().and_then(Weak::upgrade);
+	admit_write_caller(broker.as_deref(), uri, caller)
 }
 
 /// Routes one whole-resource write through the same declared generation.

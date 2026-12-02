@@ -478,6 +478,9 @@ pub struct Kernel<C> {
 	prompt:                Arc<dyn PromptSource>,
 	route:                 RouteFacts,
 	con:                   Option<Arc<omp_con::Ctx>>,
+	/// Subagent recursion depth this session runs at (ADR 0050, second
+	/// amendment).
+	recursion_depth:       u32,
 	runtime_flags:         RuntimeFlags,
 	/// The session's latched wire roster (ADR 0024).
 	wire:                  crate::roster::WireRoster,
@@ -527,6 +530,7 @@ impl<C> Kernel<C> {
 			prompt: Arc::new(prompt),
 			route: RouteFacts::default(),
 			con: None,
+			recursion_depth: 0,
 			runtime_flags: RuntimeFlags::default(),
 			wire: crate::roster::WireRoster::default(),
 			mailbox_tx,
@@ -660,6 +664,15 @@ impl<C> Kernel<C> {
 	#[must_use]
 	pub fn with_session_tool(mut self, tool: Arc<dyn SessionTool>) -> Self {
 		self.dispatcher = self.dispatcher.with_session_tool(tool);
+		self
+	}
+
+	/// Sets the subagent recursion depth this session runs at, as the
+	/// composition owner read it (ADR 0050, second amendment). Every request's
+	/// roster restrictions carry it to the environment when it is above zero.
+	#[must_use]
+	pub const fn with_recursion_depth(mut self, depth: u32) -> Self {
+		self.recursion_depth = depth;
 		self
 	}
 
@@ -2467,6 +2480,9 @@ impl<C: Inference> Kernel<C> {
 						.map(|(director, _)| Str::new(director))
 				});
 			roster = roster.with_allowlist(names, director);
+		}
+		if self.recursion_depth > 0 {
+			roster = roster.with_recursion_depth(self.recursion_depth);
 		}
 		if let Some(plan_file) = crate::directors::plan::active_plan_file(dom) {
 			roster = roster.with_plan_file(plan_file);

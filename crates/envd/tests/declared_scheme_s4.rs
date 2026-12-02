@@ -12,12 +12,13 @@ use omp_envd::{
 
 fn claim(name: &str) -> SchemeClaim {
 	SchemeClaim {
-		scheme:      Str::new(name),
-		description: None,
-		writable:    false,
-		immutable:   false,
-		fetch:       false,
-		credentials: false,
+		subagent_writable: false,
+		scheme:            Str::new(name),
+		description:       None,
+		writable:          false,
+		immutable:         false,
+		fetch:             false,
+		credentials:       false,
 	}
 }
 

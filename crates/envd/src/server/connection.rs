@@ -385,6 +385,13 @@ impl ConnectionState {
 		self.grants.contains(capability)
 	}
 
+	pub(in crate::server) fn reports_recursion_depth(&self) -> bool {
+		self.host.is_none()
+			&& self
+				.capabilities
+				.contains(omp_env::RECURSION_DEPTH_CAPABILITY)
+	}
+
 	pub(in crate::server) fn supports_edit_repair(&self) -> bool {
 		self.capabilities.contains(omp_env::EDIT_REPAIR_CAPABILITY)
 	}
