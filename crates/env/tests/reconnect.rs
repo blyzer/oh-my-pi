@@ -200,7 +200,10 @@ fn update(request_id: u64, invocation_id: &str) -> frame::ServerFrame {
 	}
 }
 
-#[tokio::test(start_paused = true)]
+// Real time: the held hello must outlast only milliseconds, far inside the 5 s
+// attempt bound, which paused time would expire while the test waits on the
+// reader thread.
+#[tokio::test]
 async fn a_remote_call_during_reconnect_fails_fast_and_is_not_replayed() {
 	let (local_pipe, local) = in_process_frames(8);
 	let (remote_pipe, remote) = in_process_frames(8);
@@ -559,7 +562,9 @@ async fn a_daemon_with_a_new_schema_revision_is_never_reattached() {
 	);
 }
 
-#[tokio::test(start_paused = true)]
+// Real time, for the same reason as the fail-fast test: the held hello is
+// answered well inside the attempt bound.
+#[tokio::test]
 async fn a_reconnecting_remote_route_does_not_block_the_local_route() {
 	let (local_pipe, local) = in_process_frames(8);
 	let (remote_pipe, remote) = in_process_frames(8);
@@ -662,6 +667,22 @@ fn remote_tools() -> Arc<FastHashSet<Str>> {
 	Arc::new(tools)
 }
 
+/// Waits for `work` with a 30 s bound in REAL time. Paused time cannot bound
+/// these waits: a link also waits on the client's reader thread, and when the
+/// runtime is idle paused time jumps straight to the next timer, which would
+/// expire early.
+async fn bounded<T>(work: impl std::future::Future<Output = T>) -> Result<T, &'static str> {
+	let (expired_tx, expired) = tokio::sync::oneshot::channel::<()>();
+	std::thread::spawn(move || {
+		std::thread::sleep(Duration::from_secs(30));
+		let _ = expired_tx.send(());
+	});
+	tokio::select! {
+		value = work => Ok(value),
+		_ = expired => Err("did not finish within 30 s of real time"),
+	}
+}
+
 /// Starts a partitioned client whose remote route dials through `connector`
 /// and completes the hello on both routes.
 async fn partitioned(
@@ -757,13 +778,14 @@ async fn dropping_the_client_while_the_remote_route_is_stalled_ends_the_router()
 		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
 	let calls = stall_remote(&client, 256).await;
 
+	// Each invocation holds a client clone, so the invocations end with the client.
+	drop(calls);
 	drop(client);
 	let ended = tokio::time::timeout(Duration::from_secs(5), router)
 		.await
 		.expect("a stalled router must still end once its client is gone")
 		.expect("the router task");
 	assert!(matches!(ended, Err(PartitionError::ClientClosed)), "{ended:?}");
-	drop(calls);
 }
 
 /// Owner decision 4: once reconnecting stops on the production (partitioned)
@@ -779,7 +801,7 @@ async fn exhaustion_on_the_partitioned_route_fails_remote_calls_with_the_typed_e
 	let (client, _router) =
 		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
 
-	let failure = tokio::time::timeout(Duration::from_secs(60), async {
+	let failure = bounded(async {
 		link_reaches(&client, LinkStatus::Failed).await;
 		failure_after_stop(&client).await
 	})
@@ -803,7 +825,7 @@ async fn a_dial_that_never_completes_times_out_and_the_next_attempt_succeeds() {
 	let (client, _link, daemon, server) = connected([Dial::Hang]).await;
 	drop(server);
 
-	tokio::time::timeout(Duration::from_secs(60), async {
+	bounded(async {
 		let replacement = daemon.next_server().await;
 		accept(&replacement, daemon_hello()).await;
 		link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
@@ -820,7 +842,7 @@ async fn a_handshake_that_never_answers_times_out_and_the_next_attempt_succeeds(
 	let (client, _link, daemon, server) = connected([]).await;
 	drop(server);
 
-	tokio::time::timeout(Duration::from_secs(60), async {
+	bounded(async {
 		let silent = daemon.next_server().await;
 		let repeated = silent.recv().await.expect("the repeated hello");
 		assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
@@ -849,7 +871,7 @@ async fn a_flapping_daemon_exhausts_one_attempt_budget_across_its_reattaches() {
 	link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
 	drop(flapping);
 
-	let failure = tokio::time::timeout(Duration::from_secs(60), async {
+	let failure = bounded(async {
 		link
 			.await
 			.expect("the link task ends after the budget is spent");
@@ -884,7 +906,7 @@ async fn a_transport_that_stays_up_for_max_delay_resets_the_attempt_budget() {
 	tokio::time::sleep(ReconnectPolicy::DEFAULT.max_delay).await;
 	drop(stable);
 
-	let failure = tokio::time::timeout(Duration::from_secs(60), async {
+	let failure = bounded(async {
 		link
 			.await
 			.expect("the link task ends after the fresh budget is spent");
