@@ -583,6 +583,47 @@ impl Drop for LocalForward {
 	}
 }
 
+/// Active owner-only Unix socket forwarding accepted connections to a remote
+/// stream-local socket over `direct-streamlocal@openssh.com`.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct LocalStreamForward {
+	path:     PathBuf,
+	errors:   Receiver<SshError>,
+	shutdown: CancellationToken,
+	task:     Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl LocalStreamForward {
+	/// Returns the local socket path this listener owns.
+	pub fn path(&self) -> &Path {
+		&self.path
+	}
+
+	/// Receives the next forwarding failure, if the listener is still active.
+	pub async fn next_error(&self) -> Option<SshError> {
+		self.errors.recv_async().await.ok()
+	}
+
+	/// Stops the listener and every active forwarded connection; the local
+	/// socket file is removed by the listener task.
+	pub async fn close(mut self) -> Result<(), SshError> {
+		self.shutdown.cancel();
+		if let Some(task) = self.task.take() {
+			task.await?;
+		}
+		Ok(())
+	}
+}
+
+#[cfg(unix)]
+impl Drop for LocalStreamForward {
+	fn drop(&mut self) {
+		self.shutdown.cancel();
+	}
+}
+
 #[derive(Clone, Debug)]
 struct ClientHandler {
 	expected: Str,
@@ -893,6 +934,52 @@ impl SshService {
 			.await
 	}
 
+	/// Binds an owner-only local Unix socket and forwards each accepted
+	/// connection to `remote_socket` on the configured SSH host.
+	///
+	/// The local path must not exist and is never replaced. The server must
+	/// permit stream-local forwarding; a refusal surfaces as an SSH error on the
+	/// affected connection.
+	#[cfg(unix)]
+	#[tracing::instrument(
+		name = "ssh_streamlocal_forward",
+		level = "debug",
+		skip_all,
+		fields(alias = %alias, local_socket = %local_socket.display(), remote_socket = %remote_socket),
+	)]
+	pub async fn local_streamlocal_forward(
+		&self,
+		alias: &str,
+		local_socket: &Path,
+		remote_socket: &str,
+	) -> Result<LocalStreamForward, SshError> {
+		if remote_socket.is_empty() {
+			return Err(SshError::InvalidForwardTarget);
+		}
+		self
+			.with_deadline(alias, async {
+				let session = Arc::new(self.connect(alias).await?);
+				let listener = bind_owner_socket(local_socket)?;
+				let shutdown = CancellationToken::new();
+				let (error_tx, errors) = flume::bounded(FORWARD_ERROR_CAPACITY);
+				let task = tokio::spawn(run_streamlocal_forward(
+					listener,
+					session,
+					Str::new(remote_socket),
+					local_socket.to_owned(),
+					shutdown.clone(),
+					error_tx,
+				));
+				Ok(LocalStreamForward {
+					path: local_socket.to_owned(),
+					errors,
+					shutdown,
+					task: Some(task),
+				})
+			})
+			.await
+	}
+
 	/// Executes a non-interactive remote command and collects its raw channel
 	/// output.
 	///
@@ -1056,6 +1143,78 @@ async fn run_local_forward(
 	}
 	connections.abort_all();
 	while connections.join_next().await.is_some() {}
+}
+
+#[cfg(unix)]
+fn bind_owner_socket(path: &Path) -> Result<tokio::net::UnixListener, SshError> {
+	use std::os::unix::fs::PermissionsExt as _;
+	if fs::symlink_metadata(path).is_ok() {
+		return Err(SshError::Io(io::Error::new(
+			io::ErrorKind::AlreadyExists,
+			"local socket path is occupied",
+		)));
+	}
+	let listener = tokio::net::UnixListener::bind(path)?;
+	fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+	Ok(listener)
+}
+
+#[cfg(unix)]
+async fn run_streamlocal_forward(
+	listener: tokio::net::UnixListener,
+	session: Arc<client::Handle<ClientHandler>>,
+	remote_socket: Str,
+	path: PathBuf,
+	shutdown: CancellationToken,
+	errors: flume::Sender<SshError>,
+) {
+	let mut connections = JoinSet::new();
+	loop {
+		tokio::select! {
+			() = shutdown.cancelled() => break,
+			completed = connections.join_next(), if !connections.is_empty() => {
+				match completed {
+					Some(Ok(Err(error))) => report_forward_error(&errors, error),
+					Some(Err(error)) => report_forward_error(&errors, SshError::Join(error)),
+					Some(Ok(Ok(()))) | None => {},
+				}
+			},
+			accepted = listener.accept() => {
+				let (mut socket, _) = match accepted {
+					Ok(accepted) => accepted,
+					Err(error) => {
+						report_forward_error(&errors, SshError::Io(error));
+						break;
+					},
+				};
+				if connections.len() >= MAX_FORWARD_CONNECTIONS {
+					report_forward_error(
+						&errors,
+						SshError::ForwardCapacity { limit: MAX_FORWARD_CONNECTIONS },
+					);
+					continue;
+				}
+				let channel = match session
+					.channel_open_direct_streamlocal(remote_socket.as_str())
+					.await
+				{
+					Ok(channel) => channel,
+					Err(error) => {
+						report_forward_error(&errors, SshError::Ssh(error));
+						continue;
+					},
+				};
+				connections.spawn(async move {
+					let mut stream = channel.into_stream();
+					copy_bidirectional(&mut socket, &mut stream).await?;
+					Ok::<_, SshError>(())
+				});
+			},
+		}
+	}
+	connections.abort_all();
+	while connections.join_next().await.is_some() {}
+	let _ = tokio::fs::remove_file(&path).await;
 }
 
 fn report_forward_error(errors: &flume::Sender<SshError>, error: SshError) {
@@ -1538,6 +1697,21 @@ mod tests {
 			.upsert(&paths.user, sf!("build"), host)
 			.expect("a user file is written through its owner's link");
 		assert!(outside.join("hosts.toml").is_file());
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn local_streamlocal_forward_rejects_invalid_target_without_binding() {
+		let scratch = tempfile::tempdir().expect("scratch directory");
+		let socket = scratch.path().join("forward.sock");
+		let service = SshService::new(HostStore::default());
+		assert!(matches!(
+			service
+				.local_streamlocal_forward("missing", &socket, "")
+				.await,
+			Err(SshError::InvalidForwardTarget)
+		));
+		assert!(!socket.exists(), "an invalid target binds no local socket");
 	}
 
 	#[tokio::test]
