@@ -425,7 +425,14 @@ fn add_operands(
 				continue;
 			}
 		}
-		let path = host.resolve(operand);
+		let mut path = host.resolve(operand);
+		if name == Path::new(".") {
+			// `.` is the directory itself, not a link to it: the shell's logical
+			// cwd may be a symlink, and an `lstat` of that would archive one link.
+			if let Ok(physical) = fs::canonicalize(&path) {
+				path = physical;
+			}
+		}
 		add(host, builder, &path, &name)?;
 	}
 	Ok(())

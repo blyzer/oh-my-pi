@@ -409,3 +409,19 @@ fn non_utf8_member_names_extract_under_their_own_bytes() {
 	let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
 	assert!(tree.path().join("out").join(name).is_file());
 }
+
+/// A shell whose cwd is a symlink still archives the directory it names.
+#[test]
+fn creating_from_dot_walks_a_cwd_that_is_a_symlink() {
+	let tree = tree();
+	let link = tree.path().join("cwd-link");
+	symlink(tree.path().join("src"), &link).expect("cwd link");
+	let archive = tree.path().join("out.tar");
+	let archive = archive.to_str().expect("utf-8 path");
+	let (code, capture) = run(&["-c", "-f", archive, "."], &link);
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let (code, capture) = run(&["-t", "-f", "out.tar"], tree.path());
+	assert_eq!(code, 0, "{}", capture.err());
+	assert!(capture.out().contains("sub/b.txt"), "{}", capture.out());
+	assert!(capture.out().contains("a.txt"), "{}", capture.out());
+}
