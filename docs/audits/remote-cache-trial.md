@@ -151,6 +151,37 @@ only this one printed statistics.
   nothing. The numbers above come from the rerun, which expunges the output base before each arm.
 - The first sccache phase two had the same wrong edit target (0 crates compiled). It was rerun.
 
+## What it took to build this workspace with Bazel
+
+A generator wrote one `BUILD.bazel` per first-party crate from `cargo metadata`. Third-party crates came
+from `crate_universe` (`all_crate_deps()` and `aliases()`). The workspace was pinned to `rules_rust` 0.71.3,
+the nightly `2026-08-08` that `rust-toolchain.toml` pins, and `x86_64-unknown-linux-gnu` only. The
+`.bazelrc` held four settings: `--incompatible_strict_action_env`, `CARGO_BAZEL_ISOLATED=0` with a long
+fetch timeout, the nightly channel, and human-readable errors.
+
+Five repository-specific fixes were needed before `omp-envd` built and its tests linked:
+
+1. **Renamed dependencies.** `omp-ast` renames six `tree-sitter-*` crates. Hand-written labels failed;
+   `all_crate_deps()` with `aliases()` resolves them.
+2. **`protox` in `omp-ai`.** It is a dev-dependency and a build-dependency at once, and `crate_universe`
+   leaves it out of the build-script dependencies. It was added by hand.
+3. **`omp-py-link` finds `crates/py` by walking up from the consumer.** In the sandbox that tree was
+   absent. `omp-tools`, `omp-app` and `omp-e2e` needed `Cargo.toml`, `link/**` and `scripts/**` of
+   `crates/py` as data.
+4. **Files read from outside the crate.** `fixtures/` and `docs/` for five crates (`omp-ai`,
+   `omp-catalog`, `omp-tools`, `omp-envd`, `omp-py`), and `crates/tools/url-vocab.json`, which `omp-py`
+   reads and a `glob` cannot reach across a package boundary.
+5. **Linking the unit-test binary.** The crate features had to be passed to the `rust_test`, and the
+   native libraries that `PYTHON.json` lists (bz2, ffi, ncurses, X11, openssl and others) had to go in one
+   linker group after libpython. Without the group, each run removed one family of undefined symbols and
+   exposed the next.
+
+**[M]** The library built on the fifth remote run and the test binary linked on the sixth run of the test
+stage; each earlier run failed on one of the items above.
+
+**Not attempted:** macOS targets, the `omp` binary and `omp-app`, the e2e crates, any test other than
+`omp-envd`'s unit tests, and the packaged-documentation data the two failing tests appear to need.
+
 ## What this does and does not settle
 
 - **Start-up on a clean machine:** Bazel and sccache-on-GitHub both recover a build from a remote cache
@@ -164,8 +195,9 @@ only this one printed statistics.
 ## Reproduction
 
 - The scripts (`scripts/gen-bazel.py`, `trial-bazel.sh`, `trial-bazel2.sh`, `trial-bazel-rbe.sh`,
-  `trial-sccache-gha.sh`) and the generated `BUILD.bazel` files existed only on the deleted branches and
-  are not in `omp2`. The commits named above may stay fetchable by SHA for a while; do not rely on it.
+  `trial-sccache-gha.sh`, `trial-cache.sh`) and the generated `BUILD.bazel` files existed only on the
+  deleted branches and are not in `omp2`. The commits named above may stay fetchable by SHA for a while;
+  do not rely on it. The author kept a copy of the scripts outside the repository.
 - The Bazel runs needed a BuildBuddy key in the Keychain service named by `OMP_REMOTE_KEYCHAIN_SERVICE`.
   The BuildBuddy invocation IDs were not captured.
 - The sccache runs were triggered by pushes to the experiment branch; a commit message containing `phase2`
