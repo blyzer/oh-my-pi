@@ -680,11 +680,18 @@ mod tests {
 	fn a_reload_refolds_the_subagent_flag_from_the_new_claim() {
 		let generation = SchemeGeneration::new();
 		let gate = |generation: &SchemeGeneration| {
-			admit_write_caller(Some(generation as &dyn HostResources), "widget://item", CallerDepth::Known(1))
-				.is_ok()
+			admit_write_caller(
+				Some(generation as &dyn HostResources),
+				"widget://item",
+				CallerDepth::Known(1),
+			)
+			.is_ok()
 		};
 		generation
-			.replace_owner("acme.widgets", None, vec![SchemeClaim { subagent_writable: true, ..claim("widget") }])
+			.replace_owner("acme.widgets", None, vec![SchemeClaim {
+				subagent_writable: true,
+				..claim("widget")
+			}])
 			.expect("first fold");
 		assert!(gate(&generation), "the declared flag admits a subagent write");
 		generation
@@ -692,7 +699,10 @@ mod tests {
 			.expect("reload without the flag");
 		assert!(!gate(&generation), "a reload that drops the flag refuses again");
 		generation
-			.replace_owner("acme.widgets", None, vec![SchemeClaim { subagent_writable: true, ..claim("widget") }])
+			.replace_owner("acme.widgets", None, vec![SchemeClaim {
+				subagent_writable: true,
+				..claim("widget")
+			}])
 			.expect("reload with the flag");
 		assert!(gate(&generation), "a reload that restores the flag admits again");
 	}
