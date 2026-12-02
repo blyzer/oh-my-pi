@@ -4489,9 +4489,10 @@ mod tests {
 			.expect("fold");
 		assert!(generation.subagent_writable("widget://item"));
 		assert!(!generation.subagent_writable("gadget://item"));
-		// Fail closed: declared names are lowercase, so an uppercase spelling is
-		// refused.
-		assert!(!generation.subagent_writable("WIDGET://item"));
+		// normalize_scheme folds case, as judge does: the gate and the resolver agree
+		// on which declaration an uppercase spelling names.
+		assert!(generation.subagent_writable("WIDGET://item"));
+		assert!(!generation.subagent_writable("GADGET://item"));
 	}
 
 	use super::*;
