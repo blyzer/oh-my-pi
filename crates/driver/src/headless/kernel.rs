@@ -3071,6 +3071,7 @@ pub async fn compose_kernel(
 		))
 		.with_route_facts(route_facts)
 		.with_runtime_flags(runtime_flags)
+		.with_recursion_depth(crate::subagent::settings::SV_TASK_RECURSION_DEPTH.get(&ctx))
 		.with_con_context(Arc::clone(&ctx))
 		.with_hook_gate(Arc::clone(&admission_gate))
 		.with_session_state_bridge(con_journal.clone())

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use omp_core::Str;
 use omp_envd::{
-	HostResourceResult, HostResources, SchemeClaim, SchemeFoldError, SchemeGeneration,
-	WRITE_NOT_ENABLED, tool_url::scheme_generation::SchemeTestReader,
+	CallerDepth, HostResourceResult, HostResources, SchemeClaim, SchemeFoldError, SchemeGeneration,
+	SubagentWriteRefused, WRITE_NOT_ENABLED, admit_write_caller,
+	tool_url::scheme_generation::SchemeTestReader,
 };
 use omp_py::{
 	Engine,
@@ -18,12 +19,13 @@ use omp_tools::read::resolver::Scheme;
 
 fn claim(name: &str) -> SchemeClaim {
 	SchemeClaim {
-		scheme:      Str::new(name),
-		description: None,
-		writable:    false,
-		immutable:   false,
-		fetch:       false,
-		credentials: false,
+		subagent_writable: false,
+		scheme:            Str::new(name),
+		description:       None,
+		writable:          false,
+		immutable:         false,
+		fetch:             false,
+		credentials:       false,
 	}
 }
 
@@ -114,6 +116,55 @@ fn second_extension_claim_collision_names_both_owners() {
 	let message = error.to_string();
 	assert!(message.contains("acme.widgets"), "{message}");
 	assert!(message.contains("other.ext"), "{message}");
+}
+
+#[test]
+fn subagent_gate_follows_the_manifest_declaration() {
+	let generation = SchemeGeneration::new();
+	let mut open = claim("widget");
+	open.subagent_writable = true;
+	generation
+		.replace_owner("acme.widgets", None, vec![open, claim("gadget")])
+		.expect("fold widget and gadget");
+	assert!(generation.subagent_writable("widget://id"));
+	assert!(!generation.subagent_writable("gadget://id"));
+	let broker: &dyn HostResources = &generation;
+	let gate = |url: &str, caller: CallerDepth| admit_write_caller(Some(broker), url, caller);
+	// Depth zero passes for both schemes.
+	assert!(gate("widget://id", CallerDepth::Known(0)).is_ok());
+	assert!(gate("gadget://id", CallerDepth::Known(0)).is_ok());
+	// A subagent passes only a scheme that declares subagent_writable.
+	assert!(gate("widget://id", CallerDepth::Known(1)).is_ok());
+	assert_eq!(
+		gate("gadget://id", CallerDepth::Known(1)),
+		Err(SubagentWriteRefused::Subagent { uri: Str::new("gadget://id"), depth: 1 })
+	);
+	// A nested subagent (depth 2) is refused the same way.
+	assert_eq!(
+		gate("gadget://id", CallerDepth::Known(2)),
+		Err(SubagentWriteRefused::Subagent { uri: Str::new("gadget://id"), depth: 2 })
+	);
+	// A depth-unknown caller is refused for an undeclared scheme, at any depth
+	// position.
+	assert_eq!(
+		gate("gadget://id", CallerDepth::Unannounced),
+		Err(SubagentWriteRefused::DepthUnannounced { uri: Str::new("gadget://id") })
+	);
+	assert!(gate("widget://id", CallerDepth::Unannounced).is_ok());
+	// With no broker nothing is declared: depth zero passes, a subagent is refused.
+	assert!(admit_write_caller(None, "gadget://id", CallerDepth::Known(0)).is_ok());
+	assert!(admit_write_caller(None, "gadget://id", CallerDepth::Known(1)).is_err());
+	// The gate lets a subagent through to the declared write, which still ends at
+	// the not-enabled text.
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.build()
+		.expect("runtime");
+	runtime.block_on(async {
+		let write = HostResources::resolve_write(&generation, "widget://id", String::from("x"))
+			.await
+			.expect_err("writes are not enabled yet");
+		assert_eq!(write.as_str(), WRITE_NOT_ENABLED);
+	});
 }
 
 #[test]

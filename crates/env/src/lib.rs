@@ -28,10 +28,10 @@ pub use client::{
 	DocumentRead, EDIT_REPAIR_CAPABILITY, EnvClient, ExecEvent, ExecRun, ExtensionEnvClient,
 	InProcessEnvTransport, Invocation, InvocationEvent, InvocationGrant, InvocationPrincipal,
 	LspEvents, LspStreamEvent, McpSubscription, McpSubscriptionEvent, ProcessAttachment,
-	ProcessAttachmentEvent, REFLECTION_RELAY_CAPABILITY, ReflectionQueryEvent, RequestStream,
-	ResourceCompletionEvent, ResourceCompletionStream, ResumableBlobTransfer, SERVER_FEATURES,
-	SearchEvent, SearchStream, StreamLost, TransactionId, TransactionOutcome, VerifiedBlobTransfer,
-	WalkEvent, WalkStream, WorkerEnvClient,
+	ProcessAttachmentEvent, RECURSION_DEPTH_CAPABILITY, REFLECTION_RELAY_CAPABILITY,
+	ReflectionQueryEvent, RequestStream, ResourceCompletionEvent, ResourceCompletionStream,
+	ResumableBlobTransfer, SERVER_FEATURES, SearchEvent, SearchStream, StreamLost, TransactionId,
+	TransactionOutcome, VerifiedBlobTransfer, WalkEvent, WalkStream, WorkerEnvClient,
 };
 pub use guard::{RunGuard, WorkerLease};
 /// Generated blob protocol messages accepted by scoped blob operations.

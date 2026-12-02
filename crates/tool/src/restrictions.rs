@@ -249,14 +249,17 @@ struct Allowlist {
 /// One request's roster restrictions. The default value restricts nothing.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ToolRestrictions {
-	allowlist: Option<Allowlist>,
-	hook:      Option<Arc<[Str]>>,
-	ceiling:   Option<Arc<[Str]>>,
+	allowlist:       Option<Allowlist>,
+	hook:            Option<Arc<[Str]>>,
+	ceiling:         Option<Arc<[Str]>>,
 	/// The wire roster the model was shown; refusals quote what remains
 	/// callable of it.
-	available: ToolNameList,
-	unmounted: Arc<[Str]>,
-	plan_file: Option<Str>,
+	available:       ToolNameList,
+	unmounted:       Arc<[Str]>,
+	plan_file:       Option<Str>,
+	/// The calling session's subagent recursion depth; zero at the top level
+	/// (ADR 0050, second amendment).
+	recursion_depth: u32,
 }
 
 /// Why a name alone is refused, before any refusal text is built.
@@ -302,6 +305,22 @@ impl ToolRestrictions {
 		self
 	}
 
+	/// Records the calling session's subagent recursion depth. Zero is the top
+	/// level. The environment refuses a subagent's write to an
+	/// extension-declared URL scheme that does not declare subagent_writable
+	/// (ADR 0050, second amendment).
+	#[must_use]
+	pub const fn with_recursion_depth(mut self, depth: u32) -> Self {
+		self.recursion_depth = depth;
+		self
+	}
+
+	/// The calling session's subagent recursion depth; zero at the top level.
+	#[must_use]
+	pub const fn recursion_depth(&self) -> u32 {
+		self.recursion_depth
+	}
+
 	/// Intersects calls with the names a `turn_start` hook left enabled.
 	pub fn set_hook(&mut self, names: impl Into<Arc<[Str]>>) {
 		self.hook = Some(names.into());
@@ -321,6 +340,7 @@ impl ToolRestrictions {
 			&& self.ceiling.is_none()
 			&& self.plan_file.is_none()
 			&& self.unmounted.is_empty()
+			&& self.recursion_depth == 0
 	}
 
 	/// The hidden mount tools this session never mounted.
@@ -630,6 +650,8 @@ impl From<&ToolRestrictions> for wire::ToolRestrictions {
 			available:          names(restrictions.available.names()),
 			plan_file:          restrictions.plan_file.as_ref().map(ToString::to_string),
 			unmounted:          names(&restrictions.unmounted),
+			recursion_depth:    (restrictions.recursion_depth > 0)
+				.then_some(restrictions.recursion_depth),
 		}
 	}
 }
@@ -638,16 +660,17 @@ impl From<wire::ToolRestrictions> for ToolRestrictions {
 	fn from(wire: wire::ToolRestrictions) -> Self {
 		let names = |names: Vec<String>| names.into_iter().map(Str::from).collect::<Arc<[Str]>>();
 		Self {
-			allowlist: wire.allowlist.map(|allowlist| Allowlist {
+			allowlist:       wire.allowlist.map(|allowlist| Allowlist {
 				names:    names(allowlist.names),
 				director: (!wire.allowlist_director.is_empty())
 					.then(|| Str::from(wire.allowlist_director)),
 			}),
-			hook:      wire.hook.map(|hook| names(hook.names)),
-			ceiling:   wire.read_only_ceiling.map(|ceiling| names(ceiling.names)),
-			available: ToolNameList(names(wire.available)),
-			unmounted: names(wire.unmounted),
-			plan_file: wire.plan_file.map(Str::from),
+			hook:            wire.hook.map(|hook| names(hook.names)),
+			ceiling:         wire.read_only_ceiling.map(|ceiling| names(ceiling.names)),
+			available:       ToolNameList(names(wire.available)),
+			unmounted:       names(wire.unmounted),
+			plan_file:       wire.plan_file.map(Str::from),
+			recursion_depth: wire.recursion_depth.unwrap_or(0),
 		}
 	}
 }
@@ -686,6 +709,17 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
+
+	#[test]
+	fn recursion_depth_is_carried_and_counts_as_a_restriction() {
+		let restrictions = ToolRestrictions::default().with_recursion_depth(2);
+		assert!(!restrictions.is_unrestricted());
+		let carried = wire::ToolRestrictions::from(&restrictions);
+		assert_eq!(carried.recursion_depth, Some(2));
+		assert_eq!(ToolRestrictions::from(carried).recursion_depth(), 2);
+		assert_eq!(wire::ToolRestrictions::from(&ToolRestrictions::default()).recursion_depth, None);
+		assert_eq!(ToolRestrictions::from(wire::ToolRestrictions::default()).recursion_depth(), 0);
+	}
 
 	fn names(names: &[&'static str]) -> Arc<[Str]> {
 		names.iter().copied().map(Str::new_static).collect()

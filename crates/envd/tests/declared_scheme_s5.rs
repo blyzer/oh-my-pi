@@ -27,12 +27,13 @@ use parking_lot::Mutex;
 
 fn claim(name: &str) -> SchemeClaim {
 	SchemeClaim {
-		scheme:      Str::new(name),
-		description: Some(Str::new_static("Widget records by id")),
-		writable:    false,
-		immutable:   true,
-		fetch:       false,
-		credentials: false,
+		subagent_writable: false,
+		scheme:            Str::new(name),
+		description:       Some(Str::new_static("Widget records by id")),
+		writable:          false,
+		immutable:         true,
+		fetch:             false,
+		credentials:       false,
 	}
 }
 
@@ -274,12 +275,13 @@ fn listing_payload_excludes_builtins_and_orders_by_scheme() {
 	let generation = SchemeGeneration::new();
 	generation
 		.replace_owner("acme.gadgets", None, vec![SchemeClaim {
-			scheme:      Str::new_static("gadget"),
-			description: None,
-			writable:    false,
-			immutable:   false,
-			fetch:       true,
-			credentials: false,
+			subagent_writable: false,
+			scheme:            Str::new_static("gadget"),
+			description:       None,
+			writable:          false,
+			immutable:         false,
+			fetch:             true,
+			credentials:       false,
 		}])
 		.expect("gadget");
 	generation

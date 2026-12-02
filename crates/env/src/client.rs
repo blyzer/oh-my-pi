@@ -235,13 +235,27 @@ pub const APPROVAL_RELAY_CAPABILITY: &str = "approval-relay";
 /// not a DATA grant.
 pub const REFLECTION_RELAY_CAPABILITY: &str = "reflection-relay";
 
+/// `ClientHello` capability that says the client reports each call's subagent
+/// recursion depth in ToolRestrictions.recursion_depth (ADR 0050, second
+/// amendment).
+///
+/// On such a connection an absent field is depth 0. A connection that does not
+/// advertise it is depth-unknown: its writes to extension-declared URL schemes
+/// are refused unless the scheme declares subagent_writable. It is one of the
+/// [`CLIENT_FEATURES`], not a DATA grant.
+pub const RECURSION_DEPTH_CAPABILITY: &str = "recursion-depth";
+
 /// `ClientHello` capabilities that name client features rather than DATA
 /// grants.
 ///
 /// A host strips them before it resolves the grants a hello requests, so a
 /// connection that advertises only client features keeps its default grants.
-pub const CLIENT_FEATURES: &[&str] =
-	&[EDIT_REPAIR_CAPABILITY, APPROVAL_RELAY_CAPABILITY, REFLECTION_RELAY_CAPABILITY];
+pub const CLIENT_FEATURES: &[&str] = &[
+	EDIT_REPAIR_CAPABILITY,
+	APPROVAL_RELAY_CAPABILITY,
+	REFLECTION_RELAY_CAPABILITY,
+	RECURSION_DEPTH_CAPABILITY,
+];
 
 /// `ServerHello` capability that says the host understands
 /// `HttpRequest.credential` (ADR 0075 D11).
