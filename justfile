@@ -156,6 +156,11 @@ remote-live-reapi:
 remote-plain-test pkg:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
+# Same as remote-plain-test with a feature set, for opt-in capabilities such as cap-shell-archive.
+[group('remote')]
+remote-plain-test-features pkg features:
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --features {{ features }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
 # Run the live REAPI gRPC tests (#[ignore]d) with --include-ignored.
 # This recipe is called only by `remote-live-reapi`, which sets LIVE_REAPI_TESTS=1
 # so the runner preserves BUILDBUDDY_API_KEY for authentication.
@@ -268,6 +273,11 @@ check:
 [group('build & check')]
 check-pkg pkg:
     cargo check -p {{ pkg }} --locked
+
+# Typecheck a single crate with a feature set, e.g. `just check-pkg-features omp-envd cap-shell-archive`.
+[group('build & check')]
+check-pkg-features pkg features:
+    cargo check -p {{ pkg }} --features {{ features }} --locked
 
 # ADR 0049 Phase 3: default `omp` (`omp-app`, every `cap-*` on) and the
 # minimal profile (`local` only). Selected unification is required so the
@@ -540,6 +550,12 @@ check-ci-paths:
 # Verify locked Rust dependency licenses and sources with standard cargo-deny tooling.
 [group('release')]
 license-check:
+    cargo deny --locked check licenses sources
+
+# `just license-check` on a BuildBuddy runner. The remote image does not ship cargo-deny, so install the version CI pins (0.20.2) first, then run the same gate unchanged.
+[group('remote')]
+remote-license-check:
+    command -v cargo-deny >/dev/null 2>&1 || cargo install --locked --version 0.20.2 cargo-deny
     cargo deny --locked check licenses sources
 
 # Build the release binary and package it as dist/omp-<sha>-aarch64-apple-darwin.{tar.gz,pkg,sha256} (macOS arm64).

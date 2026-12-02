@@ -33,6 +33,10 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext@0.2.0" },
     { allow = ["MPL-2.0"], crate = "sized-chunks@0.6.5" },
     { allow = ["MPL-2.0"], crate = "uluru@3.1.0" },
+    # The opt-in cap-shell-archive feature (ADR 0054 slice 6) compresses tar with bzip2;
+    # libbz2-rs-sys 0.2.6 is its only crate under the bzip2-1.0.6 license, a permissive
+    # BSD-style license. Package-scoped so any other use stays visible in review.
+    { allow = ["bzip2-1.0.6"], crate = "libbz2-rs-sys@0.2.6" },
 ]
 
 # tree-sitter-graphql 0.1.0 omits a manifest expression; cargo-deny identifies
