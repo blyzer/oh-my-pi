@@ -2690,6 +2690,9 @@ pub async fn compose_kernel(
 		native_specs,
 		sandbox_matches,
 	);
+	// The `exec` parents these extensions declare are the delegated profiles
+	// `remote_build` may select; core names none of them (ADR 0040).
+	let exec_parents = crate::delegated_backend::DelegateParent::declared_by(&trusted_extensions);
 	let environment_policy = omp_envd::daemon_policy::from_con_with_protected_write_paths(
 		&ctx,
 		workspace_trust.trust(),
@@ -3229,6 +3232,7 @@ pub async fn compose_kernel(
 				crate::remote_build::EnvironmentHost::new(
 					hub_environment.clone(),
 					project_root.clone(),
+					exec_parents,
 				),
 				name.clone(),
 			)));

@@ -18,8 +18,9 @@ use std::{
 	time::Duration,
 };
 
-use omp_core::{CowBytes, Str};
+use omp_core::{CowBytes, Str, sf};
 use omp_env::{ClientError, EnvClient};
+use omp_envd::worker::ExtHostSpec;
 use omp_exec::{
 	BackendCapabilities, BackendId, CacheSupport, CancelOutcome, CancelSupport, ExecutionBackend,
 	ExecutionError, ExecutionEvent, ExecutionRequest, ExecutionResult, ExecutionRun, Outcome,
@@ -35,12 +36,60 @@ static INVOCATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Device operation names for the delegate contract.
 mod device {
+	/// The device root every delegate leaf lives under. An extension declares
+	/// its parent as the tool `exec@<family>.<rev>`, and `exec` is that name.
+	pub const ROOT: &str = "exec";
 	pub const DESCRIBE: &str = "exec/describe";
 	pub const START: &str = "exec/start";
 	pub const POLL: &str = "exec/poll";
 	pub const GET_LOG: &str = "exec/get_log";
 	pub const CANCEL: &str = "exec/cancel";
-	pub const REVISION: &str = "buildbuddy.1";
+}
+
+/// The `exec` device parent one admitted extension declares, read from its
+/// manifest key `exec@<family>.<rev>`.
+///
+/// The family is the profile name that selects this delegate through
+/// `sv_exec_remote_profile`, and `<family>.<rev>` is the parent revision every
+/// device call carries. Both are the extension's data, so core names no vendor
+/// and another vendor's extension needs no core change (ADR 0040, amendment of
+/// 2026-11-05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateParent {
+	family: Str,
+	rev:    u16,
+}
+
+impl DelegateParent {
+	/// A parent of `family` at revision `rev`.
+	#[must_use]
+	pub fn new(family: impl Into<Str>, rev: u16) -> Self {
+		Self { family: family.into(), rev }
+	}
+
+	/// The `exec` parents `extensions` declare, in their order. A parent with
+	/// an empty family names no profile and is left out.
+	#[must_use]
+	pub fn declared_by(extensions: &[ExtHostSpec]) -> Arc<[Self]> {
+		extensions
+			.iter()
+			.flat_map(|extension| extension.manifest.declarations.tools())
+			.filter(|key| key.name.as_str() == device::ROOT && !key.family.is_empty())
+			.map(|key| Self::new(key.family.clone(), key.rev))
+			.collect()
+	}
+
+	/// The family, which is the profile name that selects this delegate.
+	#[must_use]
+	pub fn family(&self) -> &str {
+		self.family.as_str()
+	}
+
+	/// The parent revision as a device call spells it: `<family>.<rev>`.
+	#[must_use]
+	pub fn revision(&self) -> Str {
+		sf!("{}.{}", self.family, self.rev)
+	}
 }
 
 fn shell_quote(value: &str) -> String {
@@ -83,20 +132,23 @@ struct BackendInner {
 	client:       EnvClient,
 	/// Operator-given backend identity.
 	id:           BackendId,
+	/// The admitted parent's revision, which every device call carries.
+	revision:     Str,
 	/// Capabilities for this backend.
 	capabilities: Arc<BackendCapabilities>,
 }
 
 impl DelegatedBackend {
-	/// Creates a new delegated backend.
+	/// Creates a new delegated backend served by `parent`.
 	///
-	/// The `client` must have the extension loaded and admitted. The `id` is
-	/// the operator-given name used in execution handles.
-	pub fn new(client: EnvClient, id: BackendId) -> Self {
+	/// The `client` must have the extension that declares `parent` loaded and
+	/// admitted. The `id` is the operator-given name used in execution handles.
+	pub fn new(client: EnvClient, id: BackendId, parent: &DelegateParent) -> Self {
 		Self {
 			inner: Arc::new(BackendInner {
 				client,
 				id,
+				revision: parent.revision(),
 				capabilities: Arc::new(BackendCapabilities {
 					platforms:      Arc::new([Platform::LINUX_X86_64]),
 					needs:          Default::default(),
@@ -129,7 +181,7 @@ impl DelegatedBackend {
 		let request = omp_env::frame::InvokeDevice {
 			invocation_id,
 			path: operation.to_string(),
-			rev: device::REVISION.to_owned(),
+			rev: self.inner.revision.to_string(),
 			deadline_ms: u64::try_from(Duration::from_secs(30).as_millis()).unwrap_or(u64::MAX),
 			args: bytes::Bytes::from(serde_json::to_vec(&args).unwrap_or_else(|_| b"{}".to_vec())),
 			..Default::default()
@@ -200,8 +252,8 @@ impl DelegatedBackend {
 			.map(|e| (e.name.to_string(), serde_json::json!(e.value.as_str())))
 			.collect();
 
-		// The extension never receives the API key: its HTTP requests name the
-		// `buildbuddy` provider and the host places the header at egress (ADR 0075).
+		// The extension never receives the API key: its HTTP requests name its
+		// credential provider and the host places the header at egress (ADR 0075).
 		let args = serde_json::json!({
 			"steps": steps,
 			"env": env_map,
@@ -446,6 +498,12 @@ fn next_cursor(result: &Value) -> Option<Str> {
 
 #[cfg(test)]
 mod tests {
+	use omp_core::{ArtifactDigest, Hash32, Provenance};
+	use omp_envd::{
+		exthost::{DeclarationSet, ExtensionManifest, ServiceManifest, ToolDeclarationKey},
+		worker::HostKey,
+	};
+
 	use super::*;
 
 	#[test]
@@ -463,7 +521,42 @@ mod tests {
 		assert_eq!(device::POLL, "exec/poll");
 		assert_eq!(device::GET_LOG, "exec/get_log");
 		assert_eq!(device::CANCEL, "exec/cancel");
-		assert_eq!(device::REVISION, "buildbuddy.1");
+		assert_eq!(device::ROOT, "exec");
+	}
+
+	#[test]
+	fn a_parent_revision_is_its_family_and_rev() {
+		assert_eq!(DelegateParent::new("acme", 3).revision().as_str(), "acme.3");
+	}
+
+	#[test]
+	fn only_exec_parents_with_a_family_are_declared() {
+		let tools = [
+			ToolDeclarationKey::new("exec", "acme", 2),
+			ToolDeclarationKey::new("exec", "", 1),
+			ToolDeclarationKey::new("other", "zeta", 1),
+		];
+		let provenance = Provenance::new(
+			sf!("path:/ext/acme"),
+			sf!("test.acme"),
+			sf!("local"),
+			ArtifactDigest::new(Hash32::sum(b"manifest").into_bytes()),
+			sf!("client"),
+			sf!("sandboxed"),
+			1,
+		);
+		let manifest = ExtensionManifest::new(
+			provenance,
+			sf!("acme"),
+			[],
+			DeclarationSet::new(tools, []),
+			ServiceManifest::default(),
+			[],
+			[],
+		);
+		let spec = ExtHostSpec::new(HostKey::new("client", "sandboxed", "test.acme"), manifest);
+		let declared = DelegateParent::declared_by(&[spec]);
+		assert_eq!(&declared[..], &[DelegateParent::new("acme", 2)]);
 	}
 
 	#[test]
