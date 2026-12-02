@@ -278,6 +278,40 @@ fn unknown_tool_message(name: &str) -> &'static str {
 	}
 }
 
+/// The caller depth the declared-scheme caller gate sees for an invocation (ADR
+/// 0050, second amendment). Only a connection that announced recursion-depth
+/// reports one; an absent field is depth 0 there. Any other connection is
+/// depth-unknown.
+fn caller_depth(
+	reports: bool,
+	restrictions: Option<&omp_tool::ToolRestrictions>,
+) -> crate::CallerDepth {
+	if reports {
+		crate::CallerDepth::Known(restrictions.map_or(0, omp_tool::ToolRestrictions::recursion_depth))
+	} else {
+		crate::CallerDepth::Unannounced
+	}
+}
+
+#[cfg(test)]
+mod caller_depth_tests {
+	use super::caller_depth;
+	use crate::CallerDepth;
+
+	#[test]
+	fn an_announced_connection_without_the_field_is_depth_zero() {
+		let depth_two = omp_tool::ToolRestrictions::default().with_recursion_depth(2);
+		assert_eq!(caller_depth(true, None), CallerDepth::Known(0));
+		assert_eq!(
+			caller_depth(true, Some(&omp_tool::ToolRestrictions::default())),
+			CallerDepth::Known(0)
+		);
+		assert_eq!(caller_depth(true, Some(&depth_two)), CallerDepth::Known(2));
+		assert_eq!(caller_depth(false, Some(&depth_two)), CallerDepth::Unannounced);
+		assert_eq!(caller_depth(false, None), CallerDepth::Unannounced);
+	}
+}
+
 /// Execution facts of one invocation that the environment enforces itself.
 #[derive(Clone, Debug, Default)]
 struct InvocationExecutionPolicy {
@@ -288,6 +322,9 @@ struct InvocationExecutionPolicy {
 	/// refuse every change it does not admit.
 	write_scope:    Option<Arc<WriteScope>>,
 	core_admission: bool,
+	/// The caller's recursion depth for the declared-scheme caller gate (ADR
+	/// 0050, second amendment).
+	caller:         crate::CallerDepth,
 }
 
 /// An invocation refused at the environment boundary because its tool could
@@ -354,6 +391,7 @@ impl InvocationExecutionPolicy {
 				})
 				.map(Arc::new),
 			core_admission,
+			caller: crate::CallerDepth::Unannounced,
 		}
 	}
 

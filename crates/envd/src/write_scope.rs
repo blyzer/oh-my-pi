@@ -36,7 +36,17 @@ use url::Url;
 use crate::tool_url::local::{canonicalize_allowing_missing, local_path, principal_local_root};
 
 tokio::task_local! {
-	static WRITE_SCOPE: Option<Arc<WriteScope>>;
+	static WRITE_SCOPE: InvocationWrites;
+}
+
+/// What one invocation may change, and who asked (ADR 0050, second amendment).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InvocationWrites {
+	/// Plan-mode confinement, if any.
+	pub(crate) scope:  Option<Arc<WriteScope>>,
+	/// The calling session's recursion depth, for the declared-scheme caller
+	/// gate.
+	pub(crate) caller: crate::CallerDepth,
 }
 
 /// The changes one invocation may make.
@@ -120,17 +130,33 @@ impl WriteScope {
 
 /// The scope of the invocation the current task runs, if any.
 pub(crate) fn current() -> Option<Arc<WriteScope>> {
-	WRITE_SCOPE.try_with(Clone::clone).ok().flatten()
+	WRITE_SCOPE
+		.try_with(|writes| writes.scope.clone())
+		.ok()
+		.flatten()
 }
 
 /// Runs `future` inside `scope`; `None` runs it unscoped. One wrapper either
 /// way: the invocation futures it wraps are large, and a second state
 /// machine around them overflows a worker stack in debug builds.
 pub(crate) fn scoped<F: Future>(
-	scope: Option<Arc<WriteScope>>,
+	writes: InvocationWrites,
 	future: F,
-) -> tokio::task::futures::TaskLocalFuture<Option<Arc<WriteScope>>, F> {
-	WRITE_SCOPE.scope(scope, future)
+) -> tokio::task::futures::TaskLocalFuture<InvocationWrites, F> {
+	WRITE_SCOPE.scope(writes, future)
+}
+
+/// The writes of the invocation the current task runs, if any.
+pub(crate) fn current_invocation() -> InvocationWrites {
+	WRITE_SCOPE.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// The caller's recursion depth for the current task; unannounced outside an
+/// invocation.
+pub(crate) fn caller() -> crate::CallerDepth {
+	WRITE_SCOPE
+		.try_with(|writes| writes.caller)
+		.unwrap_or_default()
 }
 
 /// Admits a change to the absolute `path` under the current task's scope.
@@ -193,6 +219,20 @@ mod tests {
 	use omp_core::sf;
 
 	use super::*;
+
+	#[tokio::test]
+	async fn caller_depth_survives_a_nested_task_scope() {
+		let writes = InvocationWrites { scope: None, caller: crate::CallerDepth::Known(2) };
+		let nested = scoped(writes, async {
+			let captured = current_invocation();
+			tokio::spawn(scoped(captured, async { caller() }))
+				.await
+				.expect("the nested task joins")
+		})
+		.await;
+		assert_eq!(nested, crate::CallerDepth::Known(2));
+		assert_eq!(caller(), crate::CallerDepth::Unannounced);
+	}
 
 	fn plan(plan_file: &'static str) -> ToolRestrictions {
 		ToolRestrictions::default().with_plan_file(Str::new_static(plan_file))
@@ -284,7 +324,7 @@ mod tests {
 	async fn the_scope_is_task_local_and_ends_with_the_invocation() {
 		let scope = Arc::new(WriteScope::ReadOnly);
 		assert!(admit_path(Path::new("/w/a")).is_ok(), "no scope outside an invocation");
-		scoped(Some(Arc::clone(&scope)), async {
+		scoped(InvocationWrites { scope: Some(Arc::clone(&scope)), ..Default::default() }, async {
 			assert!(admit_path(Path::new("/w/a")).is_err());
 			assert!(admit_unresolved("lease").is_err());
 			assert!(
@@ -297,6 +337,7 @@ mod tests {
 		})
 		.await;
 		assert!(admit_path(Path::new("/w/a")).is_ok(), "the scope ends with the invocation");
-		scoped(None, async { assert!(admit_unresolved("lease").is_ok()) }).await;
+		scoped(InvocationWrites::default(), async { assert!(admit_unresolved("lease").is_ok()) })
+			.await;
 	}
 }

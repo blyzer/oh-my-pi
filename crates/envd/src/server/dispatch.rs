@@ -3623,13 +3623,15 @@ impl EnvServer {
 			.restrictions
 			.take()
 			.map(|restrictions| Arc::new(omp_tool::ToolRestrictions::from(restrictions)));
-		let execution = InvocationExecutionPolicy::from_request(
+		let mut execution = InvocationExecutionPolicy::from_request(
 			&request,
 			restrictions.as_deref(),
 			self.workspace.root(),
 			&self.state_dir.join("sessions"),
 			principal.map(|principal| principal.session_id.as_str()),
 		);
+		execution.caller =
+			super::caller_depth(connection.reports_recursion_depth(), restrictions.as_deref());
 		let approval_policy = if execution.core_admission {
 			ApprovalPolicy::Prompt
 		} else {
@@ -3744,7 +3746,10 @@ impl EnvServer {
 				identity,
 				scope.is_some_and(|scope| scope.pty_denied),
 				principal.map(|principal| Str::from(principal.session_id.as_str())),
-				execution.write_scope.clone(),
+				crate::write_scope::InvocationWrites {
+					scope:  execution.write_scope.clone(),
+					caller: execution.caller,
+				},
 				pins,
 				edit_repair_context,
 				acp_context,

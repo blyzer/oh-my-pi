@@ -37,7 +37,7 @@ pub(in crate::server) async fn spawn_native_invocation(
 	identity: ToolIdentity,
 	pty_denied: bool,
 	session_id: Option<Str>,
-	write_scope: Option<Arc<WriteScope>>,
+	write_scope: crate::write_scope::InvocationWrites,
 	pins: Option<Arc<InvocationPins>>,
 	edit_repair: InvocationEditRepairContext,
 	acp: InvocationAcpBackends,
