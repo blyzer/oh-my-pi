@@ -1245,7 +1245,7 @@ mod tests {
 		}
 	}
 
-	/// The shipped BuildBuddy extension is still selected by the profile name
+	/// The shipped `buildbuddy` extension is still selected by the profile name
 	/// operators set, and its device calls carry the revision core used to
 	/// spell. Both now come from its manifest key, not from core.
 	#[test]
