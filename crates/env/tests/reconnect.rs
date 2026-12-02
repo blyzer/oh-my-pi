@@ -800,6 +800,9 @@ async fn exhaustion_on_the_partitioned_route_fails_remote_calls_with_the_typed_e
 	let (_daemon, connector) = scripted([refused; 5]);
 	let (client, _router) =
 		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	// The daemon dies: the remote route loses its transport and redials, and every
+	// dial is refused.
+	drop(remote);
 
 	let failure = bounded(async {
 		link_reaches(&client, LinkStatus::Failed).await;
