@@ -146,3 +146,23 @@ fn slices_three_to_six_offer_their_names_on_unix_only() {
 	assert_eq!(registered(&all), expected);
 	assert_eq!(validate_extra_names(&names(expected)), Ok(()));
 }
+
+/// tar is offered only with cap-shell-archive (ADR 0054 slice 6). Off, the
+/// name is an unknown extra: validation rejects it and no builtin registers.
+/// On, it registers alone and validates.
+#[test]
+fn tar_is_offered_only_with_the_cap_shell_archive_feature() {
+	let registrations = extra_builtins::<DefaultShellExtensions>(&names(&["tar"]));
+	if cfg!(all(unix, feature = "cap-shell-archive")) {
+		assert!(OFFERED_EXTRAS.contains(&"tar"));
+		assert_eq!(registered(&registrations), ["tar"]);
+		assert_eq!(validate_extra_names(&names(&["tar"])), Ok(()));
+	} else {
+		assert!(!OFFERED_EXTRAS.contains(&"tar"));
+		assert!(registrations.is_empty());
+		assert_eq!(
+			validate_extra_names(&names(&["tar"])),
+			Err(ExtraBuiltinError::Unknown { name: Str::from("tar") })
+		);
+	}
+}

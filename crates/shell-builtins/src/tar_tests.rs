@@ -1,7 +1,14 @@
-use std::{fs, os::unix::fs::symlink};
+use std::{
+	fs::{self, File},
+	os::unix::fs::{OpenOptionsExt, symlink},
+	path::{Path, PathBuf},
+	sync::Arc,
+};
+
+use omp_shell::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy};
 
 use super::*;
-use crate::host::{Capture, run_util};
+use crate::host::{Capture, run_util, run_util_with_policy};
 
 fn run(argv: &[&str], cwd: &Path) -> (i32, Capture) {
 	run_util::<Tar>(argv, "", cwd)
@@ -16,7 +23,8 @@ fn tree() -> tempfile::TempDir {
 }
 
 /// Writes an archive whose member names are raw bytes, so refused names such as
-/// `../x` can be stored. Each member is `(name, kind, mode, data, link)`.
+/// the parent-directory form can be stored. Each member is (name, kind, mode,
+/// data, link).
 fn raw_archive(path: &Path, members: &[(&[u8], ::tar::EntryType, u32, &[u8], &[u8])]) {
 	let mut builder = ::tar::Builder::new(Vec::new());
 	for (name, kind, mode, data, link) in members {
@@ -32,32 +40,83 @@ fn raw_archive(path: &Path, members: &[(&[u8], ::tar::EntryType, u32, &[u8], &[u
 	fs::write(path, builder.into_inner().expect("archive")).expect("write archive");
 }
 
-#[test]
-fn every_codec_round_trips_create_list_and_extract() {
-	for (flag, archive) in
-		[("", "a.tar"), ("-z", "a.tgz"), ("-j", "a.tbz"), ("-J", "a.txz"), ("--zstd", "a.tzst")]
-	{
-		let tree = tree();
-		let mut create = vec!["-c"];
-		if !flag.is_empty() {
-			create.push(flag);
-		}
-		create.extend(["-f", archive, "src"]);
-		let (code, capture) = run(&create, tree.path());
-		assert_eq!((code, capture.err()), (0, String::new()), "{flag}");
-		let (code, capture) = run(&["-t", "-f", archive], tree.path());
-		assert_eq!(code, 0, "{flag}: {}", capture.err());
-		assert!(capture.out().contains("src/sub/b.txt"), "{flag}: {}", capture.out());
-		fs::create_dir(tree.path().join("out")).expect("out");
-		let mut extract = vec!["-x"];
-		if !flag.is_empty() {
-			extract.push(flag);
-		}
-		extract.extend(["-f", archive, "-C", "out"]);
-		let (code, capture) = run(&extract, tree.path());
-		assert_eq!((code, capture.err()), (0, String::new()), "{flag}");
-		assert_eq!(fs::read_to_string(tree.path().join("out/src/sub/b.txt")).expect("b"), "bee\n");
+/// Denies every write beneath one directory; reads are admitted.
+struct WriteDeny(PathBuf);
+
+impl PathPolicy for WriteDeny {
+	fn check_read(&self, _path: &Path) -> Result<(), PathDenied> {
+		Ok(())
 	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		if path.starts_with(&self.0) {
+			Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write })
+		} else {
+			Ok(())
+		}
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		if request.access != PathAccess::Read {
+			self.check_write(path)?;
+		}
+		let mut options = File::options();
+		match request.access {
+			PathAccess::Read => options.read(true),
+			PathAccess::CreateNew => options.write(true).create_new(true),
+			PathAccess::Truncate => options.write(true).create(true).truncate(true),
+			PathAccess::Append => options.append(true).create(true),
+			PathAccess::ReadWrite => options.read(true).write(true).create(true),
+			PathAccess::Write => options.write(true).create(true),
+		};
+		options
+			.custom_flags(libc::O_NOFOLLOW)
+			.mode(request.create_mode);
+		options.open(path).map_err(OpenError::from)
+	}
+}
+
+/// Creates src with the compression flag (if any), then lists and extracts it
+/// with no flag, so the codec is found from the stream's magic bytes.
+fn round_trip(flag: Option<&str>, archive: &str) {
+	let tree = tree();
+	let mut create = vec!["-c"];
+	create.extend(flag);
+	create.extend(["-f", archive, "src"]);
+	let (code, capture) = run(&create, tree.path());
+	assert_eq!((code, capture.err()), (0, String::new()), "{archive}");
+	let (code, capture) = run(&["-t", "-f", archive], tree.path());
+	assert_eq!(code, 0, "{archive}: {}", capture.err());
+	assert!(capture.out().contains("src/sub/b.txt"), "{archive}: {}", capture.out());
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, capture) = run(&["-x", "-f", archive, "-C", "out"], tree.path());
+	assert_eq!((code, capture.err()), (0, String::new()), "{archive}");
+	assert_eq!(fs::read_to_string(tree.path().join("out/src/sub/b.txt")).expect("b"), "bee\n");
+}
+
+#[test]
+fn plain_tar_round_trips() {
+	round_trip(None, "a.tar");
+}
+
+#[test]
+fn gzip_round_trips() {
+	round_trip(Some("-z"), "a.tgz");
+}
+
+#[test]
+fn bzip2_round_trips() {
+	round_trip(Some("-j"), "a.tbz");
+}
+
+#[test]
+fn xz_round_trips() {
+	round_trip(Some("-J"), "a.txz");
+}
+
+#[test]
+fn zstd_round_trips() {
+	round_trip(Some("--zstd"), "a.tzst");
 }
 
 #[test]
@@ -110,6 +169,26 @@ fn a_file_through_a_symlink_the_archive_made_is_refused() {
 	assert!(!outside.path().join("victim").exists(), "nothing is written beyond the link");
 }
 
+/// A link swapped in over a directory mid-extract is refused; the later member
+/// lands inside the root, never through the link.
+#[test]
+fn a_link_swapped_in_mid_extract_leaves_writes_inside_the_root() {
+	let tree = tree();
+	let outside = tempfile::tempdir().expect("outside");
+	let target = outside.path().as_os_str().as_encoded_bytes().to_vec();
+	raw_archive(&tree.path().join("a.tar"), &[
+		(b"src", ::tar::EntryType::Directory, 0o755, b"", b""),
+		(b"src/a.txt", ::tar::EntryType::Regular, 0o644, b"one", b""),
+		(b"src", ::tar::EntryType::Symlink, 0o777, b"", &target),
+		(b"src/victim", ::tar::EntryType::Regular, 0o644, b"two", b""),
+	]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, capture) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 2, "{}", capture.err());
+	assert!(!outside.path().join("victim").exists(), "nothing is written through the swapped link");
+	assert_eq!(fs::read_to_string(tree.path().join("out/src/victim")).expect("victim"), "two");
+}
+
 #[test]
 fn hard_links_that_escape_the_root_are_refused() {
 	let tree = tree();
@@ -127,6 +206,35 @@ fn hard_links_that_escape_the_root_are_refused() {
 }
 
 #[test]
+fn a_hard_link_to_an_absolute_target_is_refused() {
+	let tree = tree();
+	raw_archive(&tree.path().join("a.tar"), &[(
+		b"h",
+		::tar::EntryType::Link,
+		0o644,
+		b"",
+		b"/etc/hosts",
+	)]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, _) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 2);
+	assert!(!tree.path().join("out/h").exists());
+}
+
+#[test]
+fn a_hard_link_inside_the_root_is_created() {
+	let tree = tree();
+	raw_archive(&tree.path().join("a.tar"), &[
+		(b"src/a.txt", ::tar::EntryType::Regular, 0o644, b"hello\n", b""),
+		(b"h", ::tar::EntryType::Link, 0o644, b"", b"src/a.txt"),
+	]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, capture) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!((code, capture.err()), (0, String::new()));
+	assert_eq!(fs::read_to_string(tree.path().join("out/h")).expect("h"), "hello\n");
+}
+
+#[test]
 fn setuid_members_are_refused() {
 	let tree = tree();
 	raw_archive(&tree.path().join("a.tar"), &[(
@@ -140,6 +248,71 @@ fn setuid_members_are_refused() {
 	let (code, _) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
 	assert_eq!(code, 2);
 	assert!(!tree.path().join("out/suid").exists());
+}
+
+#[test]
+fn setgid_members_are_refused() {
+	let tree = tree();
+	raw_archive(&tree.path().join("a.tar"), &[(
+		b"sgid",
+		::tar::EntryType::Regular,
+		0o2755,
+		b"no",
+		b"",
+	)]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, _) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 2);
+	assert!(!tree.path().join("out/sgid").exists());
+}
+
+#[test]
+fn device_and_fifo_members_are_refused_and_not_created() {
+	let tree = tree();
+	raw_archive(&tree.path().join("a.tar"), &[
+		(b"chr", ::tar::EntryType::Char, 0o666, b"", b""),
+		(b"blk", ::tar::EntryType::Block, 0o666, b"", b""),
+		(b"fifo", ::tar::EntryType::Fifo, 0o666, b"", b""),
+	]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, capture) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 2, "{}", capture.err());
+	for name in ["chr", "blk", "fifo"] {
+		assert!(
+			fs::symlink_metadata(tree.path().join("out").join(name)).is_err(),
+			"{name} is not created"
+		);
+	}
+}
+
+/// Write-deny counterpart of sed_r_files_honour_the_read_policy: extraction
+/// into a directory the policy denies is refused, creates nothing and leaves
+/// no temporary file. The root is canonical so the policy sees the same path.
+#[test]
+fn tar_extraction_honours_the_write_policy() {
+	let tree = tree();
+	let root = fs::canonicalize(tree.path()).expect("root");
+	raw_archive(&root.join("a.tar"), &[(
+		b"hidden/new",
+		::tar::EntryType::Regular,
+		0o644,
+		b"new",
+		b"",
+	)]);
+	fs::create_dir_all(root.join("out/hidden")).expect("hidden");
+	let policy = Arc::new(WriteDeny(root.join("out/hidden")));
+	let (code, capture) =
+		run_util_with_policy::<Tar>(&["-x", "-f", "a.tar", "-C", "out"], "", &root, policy);
+	assert_eq!(code, 2, "{}", capture.err());
+	assert!(capture.err().contains("sandbox denied"), "{}", capture.err());
+	assert!(!root.join("out/hidden/new").exists());
+	assert_eq!(
+		fs::read_dir(root.join("out/hidden"))
+			.expect("hidden")
+			.count(),
+		0,
+		"no temporary file is left"
+	);
 }
 
 #[test]
