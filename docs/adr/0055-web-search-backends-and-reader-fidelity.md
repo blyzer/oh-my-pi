@@ -1,6 +1,6 @@
 # 0055. Web search backends and reader fidelity
 
-Status: Proposed 2026-11-13
+Status: accepted by the owner on 2026-12-02, with the owner's answers O1 to O4 below (reviewed by EGM 2026-11-13)
 Date: 2026-11-13
 Area: tools
 
@@ -121,10 +121,10 @@ License: MIT (`upstream:LICENSE`), "Copyright (c) 2025 Mario Zechner" and "Copyr
 
 ## Open questions for the owner
 
-- **O1.** Turn `sv_read_site_extractors` on by default once S3 to S5 land? Recommendation: yes, after one release with it off. Today's output for CISA, EDGAR and VS Code is wrong, so little existing behaviour is worth protecting. Code and ADRs cannot settle this, because the change alters outputs.
-- **O2.** Audit the other ~50 catalog rows for the same flattening defect? Recommendation: a separate follow-up ADR. Sample five rows first.
-- **O3.** SEC asks for a contact address in the `User-Agent` (`upstream:…/sec-edgar.ts:176`). omp2 sends `omp/<version>` (`crates/core/src/lib.rs:14`), and upstream sends the same (`packages/utils/src/dirs.ts:38`). Recommendation: do not change it now, and act only if SEC answers with a refusal. SEC's policy is outside this repository, so no code or ADR settles it.
-- **O4.** Only if S6 finds that settings `order` rejects unlisted ids (D6): add `hackernews` and `keenable` to the `Provider` enum under a `web_search@3` cutover, with the ADR 0026 lift, or leave them settings-only. Recommendation: settings-only, so no cutover is needed.
+- **O1. Answered 2026-12-02: the recommendation is accepted.** Turn `sv_read_site_extractors` on by default once S3 to S5 land? Recommendation: yes, after one release with it off. Today's output for CISA, EDGAR and VS Code is wrong, so little existing behaviour is worth protecting. Code and ADRs cannot settle this, because the change alters outputs.
+- **O2. Answered 2026-12-02: the recommendation is accepted.** Audit the other ~50 catalog rows for the same flattening defect? Recommendation: a separate follow-up ADR. Sample five rows first.
+- **O3. Answered 2026-12-02: the recommendation is accepted.** SEC asks for a contact address in the `User-Agent` (`upstream:…/sec-edgar.ts:176`). omp2 sends `omp/<version>` (`crates/core/src/lib.rs:14`), and upstream sends the same (`packages/utils/src/dirs.ts:38`). Recommendation: do not change it now, and act only if SEC answers with a refusal. SEC's policy is outside this repository, so no code or ADR settles it.
+- **O4. Answered 2026-12-02: the recommendation is accepted.** Only if S6 finds that settings `order` rejects unlisted ids (D6): add `hackernews` and `keenable` to the `Provider` enum under a `web_search@3` cutover, with the ADR 0026 lift, or leave them settings-only. Recommendation: settings-only, so no cutover is needed.
 
 ## Acceptance tests
 
@@ -137,7 +137,7 @@ License: MIT (`upstream:LICENSE`), "Copyright (c) 2025 Mario Zechner" and "Copyr
 
 ## Status in omp
 
-**Status: Not started.** The reader table, the dedicated scrapers and the search codec machinery exist. None of S1 to S7 is implemented.
+**Status: Not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist. None of S1 to S7 is implemented.
 
 ## References
 

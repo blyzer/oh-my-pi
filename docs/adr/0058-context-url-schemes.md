@@ -1,6 +1,6 @@
 # 0058. Context tools: agent replies and settings without growing the URL vocabulary
 
-Status: proposed
+Status: accepted by the owner on 2026-12-02, with conditions (the recommended answers to O1 to O7 below; C2 waits for the answer to O7; the gates of O6 are a separate record)
 Date: 2026-11-13
 Area: tools
 
@@ -96,13 +96,13 @@ One PR each. `sv_config_device_enabled` (bool, default false) gates C1-C2. `out:
 
 ## Open questions
 
-- **O1.** Does the owner accept the write-contract amendment to ADR 0050 (X0)? Recommendation: yes; without it `out://` cannot ship.
-- **O2.** Approval tier of a write to an effect-free declared scheme. Recommendation: read tier, from the declaration (D1a).
-- **O3.** Is X2 (shell redirect) acceptable? It needs a registration seam in `shell_uri.rs` for a declared scheme. Recommendation: defer; ship `write out://` only.
-- **O4.** Should the persisted `cfg://.../save` ever ship? Recommendation: no.
-- **O5.** Add upstream's per-pipeline-stage stream view to `hub`? Recommendation: no.
-- **O6.** Should `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` get real gates (`READONLY` or `UNSAFE` plus a gated `sv_cheats`)? The shell route (`omp config set`) can already persist them. Recommendation: yes, in a separate record, because it changes existing behaviour.
-- **O7.** Does a persisted `omp config set` take effect in the running session, and is the config directory inside the default sandbox's writable roots? Not verified. Recommendation: answer before C2, because it decides how much new live effect the device adds.
+- **O1. Answered 2026-12-02: the recommendation is accepted.** Does the owner accept the write-contract amendment to ADR 0050 (X0)? Recommendation: yes; without it `out://` cannot ship.
+- **O2. Answered 2026-12-02: the recommendation is accepted.** Approval tier of a write to an effect-free declared scheme. Recommendation: read tier, from the declaration (D1a).
+- **O3. Answered 2026-12-02: the recommendation is accepted.** Is X2 (shell redirect) acceptable? It needs a registration seam in `shell_uri.rs` for a declared scheme. Recommendation: defer; ship `write out://` only.
+- **O4. Answered 2026-12-02: the recommendation is accepted.** Should the persisted `cfg://.../save` ever ship? Recommendation: no.
+- **O5. Answered 2026-12-02: the recommendation is accepted.** Add upstream's per-pipeline-stage stream view to `hub`? Recommendation: no.
+- **O6. Answered 2026-12-02: the recommendation is accepted.** Should `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` get real gates (`READONLY` or `UNSAFE` plus a gated `sv_cheats`)? The shell route (`omp config set`) can already persist them. Recommendation: yes, in a separate record, because it changes existing behaviour.
+- **O7. Accepted 2026-12-02: to be answered before C2.** Does a persisted `omp config set` take effect in the running session, and is the config directory inside the default sandbox's writable roots? Not verified. Recommendation: answer before C2, because it decides how much new live effect the device adds.
 
 Settled by the code, not open: the `hub jobs` output cap (64 KiB); `xd://` is covered by `dyn`.
 
@@ -118,7 +118,7 @@ Settled by the code, not open: the `hub jobs` output cap (64 KiB); `xd://` is co
 
 ## Status in omp
 
-**Not started.** Reusable: convar flags and `SetSource`, `dyn` and device mounting, `hub`. Blocked: X1-X2 on ADR 0050 S1-S4 and X0. Not existing: a device mount site depending on session depth (C1 adds it). Unverified: the exact failure text of a write to an undeclared scheme; the persisted-config questions in O7.
+**Not started.** The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O7. Per those answers, C1 and X0 may start; X1 follows X0; X2 is deferred (O3); C2 waits for the answer to O7. Reusable: convar flags and `SetSource`, `dyn` and device mounting, `hub`. Blocked: X1-X2 on ADR 0050 S1-S4 and X0. Not existing: a device mount site depending on session depth (C1 adds it). Unverified: the exact failure text of a write to an undeclared scheme; the persisted-config questions in O7.
 
 ## Review (EGM, 2026-11-13)
 
