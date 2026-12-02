@@ -45,20 +45,21 @@ override an ADR's explicit owner-acceptance gate. The council dispatch on 2026-1
 producing a verdict because child startup rejected the requested tool set and hit an extension-load
 error. No council verdict is recorded.
 
-- **ADR 0045 owner gate:** accept or reject Alternative F before production implementation.
-- **ADR 0045 decision item 7:** decide reconnect policy; admission placement on untrusted workers;
-  whether approval and reflection relays may violate ADR 0006's duplex prohibition; MCP process
-  locus; per-subagent daemon sharing; and the future of schedules.
-- **ADR 0045 containment:** after acceptance, authorize typed remote-route termination and local
-  backend survival. Reconnect remains a separate policy decision.
-- **ADR 0045 P8 evidence:** define or confirm W1-W9 workloads, attached versus embedded modes,
-  macOS/Linux execution, metrics, artifact format, and comparison thresholds.
-- **ADR 0048 B4:** choose validation of every HostFrame and WorkerFrame before prost decode, or
-  deletion of the unused validators; identify the owning decode paths.
+- **RESOLVED** **ADR 0045 owner gate:** the owner accepted Alternative F on 2026-10-28.
+- **RESOLVED** **ADR 0045 decision item 7:** answered 2026-10-28 (host-side admission, issuing-connection-only
+  approval relay, bounded reflection relay, envd-owned MCP, digest-matched daemon sharing, deferred
+  schedules). Reconnect was decided on 2026-12-02: automatic, with bounded retries; the retry parameters and
+  the slice are open (see the ADR 0045 amendment).
+- **RESOLVED** **ADR 0045 containment:** landed: typed terminal errors on pending remote routes and
+  Local backend survival (see the ADR 0045 section). Reconnect is decided separately, above.
+- **RESOLVED** **ADR 0045 P8 evidence:** W1-W9 baselines are complete (PR #450, workflow run 41070076113).
+- **RESOLVED** **ADR 0048 B4:** `validate_worker_frame` and `validate_host_frame` guard the decode paths (see the
+  ADR 0048 section).
 - **RESOLVED** **ADR 0048 B5:** the owner chose one fixture per durable behavior family with no
   redundant field permutations. Implemented and verified; see the ADR 0048 section below.
-- **ADR 0048 B9:** prove the real worker launcher and WorkerHello path plus gateway Hello behavior,
-  or authorize correcting stale documentation and missing production wiring.
+- **OPEN** **ADR 0048 B9:** Variant 1 is selected. Open: the stale `WorkerProcess::spawn` text in
+  `docs/architecture/processes.md`, issues for WorkerHello and gateway Hello validation, and daemon-context
+  authority verification (ADR 0048 Status in omp). It does not wait on the owner.
 - **RESOLVED** **ADR 0048 acceptance:** the owner confirmed the Buf ignore list with `toolhost`
   retained, and chose the lenient B1 decode variant (TASKS line 37, ADR "Required evidence").
   The code records the same choice: `journal/src/data.rs:574-579` is a hand-written lenient
@@ -75,8 +76,8 @@ error. No council verdict is recorded.
   recipe could make the same unchanged client pass a fractional threshold. Set a separate minimum
   for each recipe because `omp-envd`, `omp-core`, and `clippy` have substantially different local
   peaks. When envd is shared, apply the criterion to the lower relief bound, least favourable to
-  passing. After the first valid quiet-host run, the owner must set the numeric threshold per recipe
-  and the repetition rule (all repetitions, median, or worst case). The §G1 data cannot establish a
+  passing. After the first valid quiet-host run, the owner must set the numeric threshold per recipe.
+  The repetition rule is DECIDED 2026-12-02: every repetition must meet the threshold. The §G1 data cannot establish a
   relief verdict. The harness must account for the serving envd by role, with bounds when shared.
   Warm wall time remains unjudgeable until a warm-state product backend exists, coupled to the
   producer and reattach acceptance gate.
@@ -134,8 +135,8 @@ ADR status: **accepted 2026-10-28**. Alternative F selected.
 - **DONE** W8 daemon-kill containment evidence and implementation. The partition proof and real-daemon macOS proof pass with typed remote terminal errors and local-backend survival.
 - **DONE** P8 W1-W9 baseline evidence: PR #450 merged the recorder and envd descriptor fix; BuildBuddy Linux and native macOS workflow run 41070076113 completed 30-repetition attached/embedded coverage with zero failures and no EMFILE, and the local single-process W7/W9 proof also passed under the 16384 descriptor ceiling.
 - **DONE** containment fixes in `crates/env/src/partition.rs`: remote pending routes receive typed terminal errors, the Local backend survives Remote closure, and the focused partition suite passes 16/16. The production daemon W8 SIGKILL proof also passes.
-- **DEFERRED** reconnect implementation. It is a policy decision, not a safe
-  implementation detail.
+- **DECIDED 2026-12-02** reconnect policy: automatic, with bounded retries (owner; see the ADR 0045
+  amendment). **OPEN** the retry cap, backoff, retried failures and in-flight handling, and the slice.
 
 `adr0045-slice-b` remains a valid investigation report. It confirms the
 containment defect and identifies the smallest fix, but it does not authorize
@@ -438,7 +439,7 @@ Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). 
 - **DONE** Prerequisite, not a slice: PR #723, cross-origin redirect hardening (merged 2026-11-25). PR #720 merged on 2026-11-25 (`ba30175b84`) with the key in its arguments, although its description said "draft, do not merge" and the proposal here was not to merge it that way. `crates/driver/src/delegated_backend.rs` passed `api_key` to the extension in `start`, `poll` and `get_log` until S5 removed it. On 2026-11-26 the extension client was hardened: `extensions/buildbuddy/src/omp_buildbuddy/client.py` passes `redirects=0`, refuses a 3xx response and refuses an endpoint that is not https (`SV_EXEC_REMOTE_ENDPOINT` could select a plain `grpc://` or `http://` URL that the key was sent to), with behavioural tests in `extensions/buildbuddy/tests/test_devices.py` that fail on the previous client.
 - **DONE** S0 remote Environment transport note (`docs/research/adr-0075-s0-remote-env-placement-transports.md`), S1 catalog auth spec and stored credential (`crates/catalog/tests/catalog_conformance.rs:2214`), S3 additive wire shape with host refusal and a handshake capability gate, inert (`crates/proto/proto/omp/env/v1/env.proto:1268`, `crates/env/src/client.rs:229,2993`). All three landed in PR #734 (2026-11-25).
 - **DONE** S2 grant record and enforcement (PR #738; unblocked by O1 and O2). Landed in that slice: a `[[credential_grant]]` table in `<data>/ext/grants.toml` (`crates/ext/src/credential_grant.rs:223`, `crates/ext/src/trust.rs:182`) binding extension identity, manifest digest, one exact provider, canonical https origins and operations; native admission fills `ExtHostSpec.credential_grants` for user-layer extensions only (`crates/driver/src/discovery/native.rs:909`, D13); `credential_control_grants` no longer reads the manifest (`crates/driver/src/secrets/mod.rs:32`); the grants reach the extension's DATA connection and `placement_refusal` refuses with a typed class before any connection (`crates/envd/src/server/forward.rs:2676`). S2 itself places no credential; S4 does. Done afterwards: the D12 negative test (`crates/e2e/tests/p9_extension_isolation.rs`, macOS Seatbelt only; see ADR 0075 Status for its limits) and the `omp ext grant --credential` writer (`crates/app/src/ext_cli/credential.rs`). Not part of S2's acceptance and still open for the owner: whether a manifest request grammar is defined now or later (ADR 0075 Status).
-- **DONE** S4 host placement in `HttpEgressHost` (D7 and D10 adopted provisionally, one enabled stored account per provider, `rcgen` and `tokio-rustls` as dev-dependencies and `PlacementBinding.client` as a composition hook, all awaiting owner ratification). `crates/envd/src/placement.rs` (`PlacementAuthority`, unbound by default) and `crates/envd/src/http_egress.rs` (`begin_placement`, per-hop `Placed::place`, `echoes_placed_value`) place the catalog's header on a granted `(https, host, port)` and operation, refuse every other hop before a connection is opened, and write an audit row before each send; `crates/driver/src/placement_credentials.rs` leases the stored key and `kernel.rs` binds it. The ADR's named tests are in `crates/envd/src/placement_tests.rs`; the end-to-end proof is `crates/e2e/tests/p9_credential_placement.rs`. The context claim that production binds `ForgeCredentialBridge` is corrected in the ADR. Also fixed: `crates/py/src/env_backend.rs` sent an operation name the dispatcher did not handle, so `http_get`/`http_post`/`http_put` failed from any extension. Still open when this slice landed: S5, D12 and the plain `api_key` argument of `delegated_backend.rs`. S5 and the argument are done below; D12 is verified on macOS Seatbelt only.
+- **DONE** S4 host placement in `HttpEgressHost` (D7, D10 and one enabled stored account per provider ratified by the owner on 2026-12-02; `rcgen` and `tokio-rustls` as dev-dependencies and `PlacementBinding.client` as a composition hook still await ratification). `crates/envd/src/placement.rs` (`PlacementAuthority`, unbound by default) and `crates/envd/src/http_egress.rs` (`begin_placement`, per-hop `Placed::place`, `echoes_placed_value`) place the catalog's header on a granted `(https, host, port)` and operation, refuse every other hop before a connection is opened, and write an audit row before each send; `crates/driver/src/placement_credentials.rs` leases the stored key and `kernel.rs` binds it. The ADR's named tests are in `crates/envd/src/placement_tests.rs`; the end-to-end proof is `crates/e2e/tests/p9_credential_placement.rs`. The context claim that production binds `ForgeCredentialBridge` is corrected in the ADR. Also fixed: `crates/py/src/env_backend.rs` sent an operation name the dispatcher did not handle, so `http_get`/`http_post`/`http_put` failed from any extension. Still open when this slice landed: S5, D12 and the plain `api_key` argument of `delegated_backend.rs`. S5 and the argument are done below; D12 is verified on macOS Seatbelt only.
 - **DONE** S5 BuildBuddy extension migration (2026-11-26). `extensions/buildbuddy/src/omp_buildbuddy/client.py` calls `omp.env.http_post(..., credential="buildbuddy")` and neither reads nor sets the key: `_api_key`, the `api_key` arguments and the `BUILDBUDDY_API_KEY` fallback are removed (no warning period, O4), `devices.py` no longer reads `api_key` from its arguments, and a host that does not place the credential raises the typed `BuildBuddyNotGranted`, which carries no key text. `crates/driver/src/delegated_backend.rs` sends no `api_key` in `start`, `poll` or `get_log`, and `DelegatedBackend::new` no longer takes a credential. Tests: six new ones in `extensions/buildbuddy/tests/test_devices.py` fail on the previous extension, including one with `BUILDBUDDY_API_KEY` set and a host that places nothing (zero requests sent). They fake the whole `omp.env` module so they run on any `python3`. `crates/py/tests/buildbuddy_credential_contract.rs` meets the ADR's request for the real `omp.env.HttpResponse`: it runs the real extension against the real `omp.env` in embedded CPython and replaces only the DATA backend through `_install_backend`; removing `credential=` from `client.py` makes it fail. Done afterwards: for the delegated profile `EnvironmentHost::connect` no longer resolves `sv_exec_remote_credential` (`ExecutionSettings::needs_operator_credential`, unit-tested; the call site is not). Not done: a live BuildBuddy run is blocked by `InvokeTool exec/*` being `NotFound` (first P1 of the PR #720 review; `crates/e2e/tests/p9_delegated_route.rs`; options in draft ADR 0081); it also needs a stored `buildbuddy` account. The `[requires]` table that native admission rejected was removed from all 17 first-party manifests by `a9578811a7`, so it no longer blocks it.
 
 ## Superseded task snapshots

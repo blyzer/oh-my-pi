@@ -122,6 +122,19 @@ The owner accepted Alternative F on 2026-10-28. Implementation is authorized und
 - **ENVD-09 media/TTS half (Phase 3 PR3).** `omp-audio` is optional on `omp-envd` behind `cap-media` (default-on in `omp-app`, off in envd's default features). The ImageGen and Tts construction-table rows, `image_tool`, `speech_tool`, `ask_vocalizer`, and `media_devices` / `media_tts` compile only with that feature. Ask still registers without playback. `Family::ImageGen` and `Family::Tts` stay for chat cards. `omp-ai` links `omp-audio` only through `speech` (included by `realtime`); envd enables neither, so a selected envd build has no `omp-audio` edge. `local-tts` does not compile the envd device by itself.
 - Alternative F, the item-7 rulings and the evidence gates are unchanged.
 
+## Amendment (2026-12-02): reconnect policy
+
+The owner decided on 2026-12-02 that the envd client reconnects automatically, with bounded retries.
+This replaces the "deferred reconnect" answer to decision item 7 (2026-10-28). Deferred schedules are
+unchanged.
+
+- **Decided:** reconnect is automatic and bounded. It is not unbounded and it is not left to the user.
+- **Not decided:** the retry cap, the backoff, which failures are retried, and what happens to requests
+  in flight when the connection drops. The implementing slice proposes them and the owner ratifies them
+  before the slice lands.
+- **Not authorized by this amendment:** implementation. The slice needs its own plan and acceptance
+  criterion under the sequencing and evidence gates above.
+
 ## Status in omp
 
 **Status: Partially implemented.** Alternative F is accepted. P8 W1-W9 evidence is complete; vocabulary extraction (ENVD-02), the `server.rs` split (ENVD-03), and the `tools.rs` / `mcp/` split (ENVD-04) landed. ENVD-03 moved `crates/envd/src/server.rs` to `crates/envd/src/server/` (`dispatch`, `control_factories`, `devices`, `diagnostics`, `connection`, `forward`, `runtime`, `session`, `identity`, `error`) with no public API change and each file under 5k lines. ENVD-04 moved `crates/envd/src/tools.rs` to `crates/envd/src/tools/` (`bridges`, `hooks`, `registry`, `roster_host`) and grouped `crates/envd/src/mcp/` into `transport/` and `config/`, re-exporting the previous `mcp::` paths. No public API change, no roster-table change, and each new module is under 5k lines. Phase 3 PR1 gates the computer host: `omp-desktop` is optional on `omp-envd` behind `cap-computer`, default-on in `omp-app`. Selected unification omits `omp-desktop` from the `omp-envd` graph. Phase 3 PR2 gates the browser host: `omp-webview` is optional on `omp-envd` behind `cap-browser`, default-on in `omp-app`. Selected unification omits `omp-webview` from the `omp-envd` graph. Phase 3 PR3 gates media: `omp-audio` is optional on `omp-envd` behind `cap-media`, default-on in `omp-app`. Selected unification omits `omp-audio` from the `omp-envd` graph. The rest of the periphery remains. Containment is implemented and accepted by the W8 proofs.
@@ -130,7 +143,7 @@ The owner accepted Alternative F on 2026-10-28. Implementation is authorized und
 - W8 containment is implemented and verified by the partition and real-daemon proofs:
   - `w8_probe_remote_close_leaves_stream_pending_then_drops_local_stream` passes in `omp-env`.
   - `w8_sigkill_daemon_leaves_remote_pending_then_drops_local` passes against the production daemon on macOS.
-- Owner answers in decision item 7 are recorded: host-side admission with envd enforcement, issuing-connection-only approval relay, bounded reflection relay, envd-owned MCP, digest-matched daemon sharing, deferred reconnect and deferred schedules. P8 W1-W9 baselines are complete through PR #450 and workflow run 41070076113.
+- Owner answers in decision item 7 are recorded: host-side admission with envd enforcement, issuing-connection-only approval relay, bounded reflection relay, envd-owned MCP, digest-matched daemon sharing, deferred schedules, and reconnect deferred until the 2026-12-02 amendment decided it (automatic, bounded retries). P8 W1-W9 baselines are complete through PR #450 and workflow run 41070076113.
 - `adr0045-slice-b.md` remains supporting investigation evidence.
 
 ## Build-weight baseline (ADR 0049 Phase 0)

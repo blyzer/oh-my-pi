@@ -1583,8 +1583,8 @@ What is measured:
     threshold for each recipe: `omp-envd`, `omp-core`, and `clippy` have substantially different
     local peaks. Apply the threshold to the lower relief bound, the end least favourable to passing,
     so a shared envd cannot flatter the result. After the first valid quiet-host run, the owner must
-    set the numeric threshold for each recipe and the repetition rule (all repetitions, median, or
-    worst case). The existing §G1 figures cannot support a relief verdict. Until then there is no
+    set the numeric threshold for each recipe. The repetition rule is DECIDED 2026-12-02: every
+    repetition must meet the threshold. The existing §G1 figures cannot support a relief verdict. Until then there is no
     pass/fail memory criterion. The current `measure-recipe.py` reports
     tree RSS only and cannot calculate the role-inclusive bound; the harness must capture it
     before this measure is computable. Prior §G1 client figures may omit envd.
@@ -1707,8 +1707,8 @@ None touches a backend.
    client peak. The threshold is absolute, not a fraction of local peak, and is set per recipe.
    Apply it to the lower relief bound when envd is shared. A fractional threshold would let a
    heavier recipe make the same unchanged client pass. After the first valid quiet-host run, the
-   owner must set the numeric threshold for each recipe and the repetition rule (all repetitions,
-   median, or worst case). The §G1 figures cannot support a relief verdict. Role-inclusive envd
+   owner must set the numeric threshold for each recipe. The repetition rule is DECIDED 2026-12-02:
+   every repetition must meet the threshold. The §G1 figures cannot support a relief verdict. Role-inclusive envd
    accounting is also missing from the harness. Warm wall time remains unjudgeable until a
    warm-state backend exists. See Measurement plan and Gap to acceptance.
 8. **Scope of the production gate: DECIDED 2026-11-04.** Build the execution-job producer and a
