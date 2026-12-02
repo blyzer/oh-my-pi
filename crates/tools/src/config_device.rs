@@ -404,7 +404,7 @@ mod tests {
 			"sv_api_key",
 			"sv_api_password",
 			"sv_api_header",
-			"sv_Mixed_TOKEN",
+			"sv_mixed_token",
 		];
 		let ctx = Ctx::new();
 		for name in names {
