@@ -2641,9 +2641,9 @@ impl EnvClient {
 	) -> Result<RequestStream, ClientError> {
 		let request_id = self.allocate_request_id()?;
 		let stream = self.register(request_id);
-		if self.send(request_id, body, scope).await.is_err() {
+		if let Err(error) = self.send(request_id, body, scope).await {
 			stream.unregister();
-			return Err(ClientError::TransportClosed);
+			return Err(error);
 		}
 		Ok(stream)
 	}
@@ -2670,10 +2670,10 @@ impl EnvClient {
 			|scope| scoped_cancel_sender(Arc::downgrade(&self.inner), scope),
 		);
 		let guard = RunGuard::new(request_id, cancel);
-		if self.send_wire(request_id, body, scope).await.is_err() {
+		if let Err(error) = self.send_wire(request_id, body, scope).await {
 			stream.unregister();
 			guard.relinquish();
-			return Err(ClientError::TransportClosed);
+			return Err(error);
 		}
 		Ok((stream, guard))
 	}
