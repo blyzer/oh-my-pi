@@ -219,6 +219,8 @@ ADR status: **accepted by the owner 2026-11-11 with conditions**. Placement is A
 - **DONE** S3: core line-selector peel for live declared schemes only; `HostUriJudgment` + `HostResources::judge` + `SchemeGeneration::is_live`; fold copies `fetch`/`credentials` from FREEZE-visible capabilities (`env.net.fetch`/`env.net`) and non-empty `credentials.allow`; `UrlResolver::Host` delegates `read_fetch` (no blanket anonymous Fetch); undeclared + `mcp://` stay selector-opaque; `read@3` Foreign path stays subset-safe (`None` for Unknown/Undeclared). Exit tests in `crates/envd/tests/declared_scheme_s3.rs`; S2 suite stays green.
 - **DONE** S4: same envd-owned `SchemeGeneration`; `PendingControlActivation` carries `scheme_generation` so `refresh_control_generation` FREEZE re-folds on hot-reload / crash; `clear_owner` from `publish_host_down` and `quarantine` before Shutdown (D6); `omp.schemes.*` allowlisted on `dispatch_extension_callback`; refused co-claimant does not auto-inherit. Exit tests in `crates/envd/tests/declared_scheme_s4.rs`; S2/S3 suites stay green.
 - **DONE** S5: model-facing listing via CONTROL `omp.schemes.live` / `SchemeGeneration::listing_payload` and additive Python `omp.schemes.live()` (`LiveDeclaration`), separate from process-local `declared()`; `omp.urls.schemes` unchanged; no roster/schema/`Scheme` growth. Joined conformance in `crates/envd/tests/declared_scheme_s5.rs` covers install, read, selector, reload, quarantine, builtin `pr://`, and listing; S2–S4 suites stay green.
+- **DONE** owner decision (2026-12-02): accept the write-contract amendment (ADR 0058 O1; text in ADR 0058 D1a). The amendment is in ADR 0050 ("Amendment (2026-12-02)").
+- **OPEN** WC1: the write contract in code (`max_write_bytes` through the fold, core bound, caller gate on `SV_TASK_RECURSION_DEPTH`, declaration-based write approval, dispatch to the owning handler). Not started; depends on S2 to S4, which are done. Outside Phase 2S.
 
 ## ADRs 0051 to 0053 and the factory and harness plan (2026-11-12)
 
@@ -451,7 +453,7 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 ## ADR 0058 — context tools: `out://` and `cfg://` (accepted 2026-12-02, with conditions)
 Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O7 (see `STATUS.md`).
 - **OPEN** C1 the `config` device, read only, behind `sv_config_device_enabled` (default off).
-- **OPEN** X0 the ADR 0050 amendment that adds the write contract (ADR 0050 S1 to S5 already exist in code) (the text is in ADR 0058 D1a; the owner accepted it under O1). X1, the `out` extension, follows X0.
+- **DONE** X0 the ADR 0050 amendment that adds the write contract (ADR 0050 S1 to S5 already exist in code) (the text is in ADR 0058 D1a; the owner accepted it under O1). It is in ADR 0050 as the amendment of 2026-12-02, which adds slice WC1 (not started). X1, the `out` extension, follows X0.
 - **DEFERRED** X2 the shell-redirect and eval transports (O3).
 - **BLOCKED** C2 session writes through the allowlist, until O7 is answered: whether a persisted `omp config set` takes effect in the running session, and whether the config directory is inside the default sandbox's writable roots.
 - **OPEN** a separate record on real gates for `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` (O6); it changes existing behaviour and is not part of C1 or C2.
