@@ -29,7 +29,8 @@ provides the one client that routes between them.
   environment backend), which drops the network endpoints the connection
   approved for the session when its conversation is rewound or switched to
   another session. `CLIENT_FEATURES` lists the `ClientHello`
-  capabilities that name such client features; hosts never read them as DATA
+  capabilities that name such client features (recursion-depth among them,
+ADR 0050); hosts never read them as DATA
   grant requests.
 - `ExtensionEnvClient` and `WorkerEnvClient` are capability-reduced DATA
   clients for host-managed children; they are not host implementations.

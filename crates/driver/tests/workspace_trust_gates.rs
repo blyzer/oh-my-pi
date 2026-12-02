@@ -37,6 +37,7 @@ use omp_core::{Str, sf};
 use omp_driver::{
 	headless::kernel::{ComposedInference, KernelOptions, PromptOverrides, compose_kernel},
 	prompt_input::resolve_system_inputs,
+	subagent::settings::SV_TASK_RECURSION_DEPTH,
 	workspace_trust::{
 		WITHHELD_NOTICE, WithheldInputs, WorkspaceTrustSource, evaluate_workspace, journaled_decision,
 	},
@@ -554,6 +555,23 @@ async fn a_digest_bound_grant_admits_the_inputs_until_one_changes() {
 	assert_eq!(withheld.decision, TrustDecisionKind::DigestChanged);
 	assert!(withheld.named.iter().any(|path| path == ".omp/mcp.json"), "{withheld:?}");
 }
+/// A subagent's ctx carries its recursion depth into the kernel composed over
+/// it: `compose_kernel` reads `SV_TASK_RECURSION_DEPTH` once, and every
+/// `InvokeTool` of that kernel carries the depth to envd's declared-scheme
+/// write gate (ADR 0050, second amendment; the agent's roster tests pin the
+/// `InvokeTool` leg).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subagent_ctx_composes_a_kernel_at_its_recursion_depth() {
+	let workspace = Workspace::new();
+	SV_TASK_RECURSION_DEPTH
+		.set(&workspace.con, 1)
+		.expect("the spawner's depth");
+	let gateway = Gateway::start(workspace.home.parent().expect("scratch")).await;
+	let _daemon = workspace.daemon(WorkspaceTrust::Untrusted).await;
+	let (kernel, _session) = workspace.compose(&gateway).await;
+	assert_eq!(kernel.recursion_depth(), 1, "the composed kernel runs at the ctx's depth");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consult_child_is_read_only_and_never_opens_the_source_for_write() {
 	use omp_driver::consult::{ConsultSource, child_options, prepare_root};
