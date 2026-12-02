@@ -334,6 +334,10 @@ async fn route_reconnecting(
 						},
 						Err(flume::TrySendError::Full(frame)) if fresh_request => {
 							end_fresh_request(&mut routes, frame.request_id);
+							// Retired like a redial refusal: the failed call's Cancel must not be sent
+							// on the remote queue, where it would take a control slot for a request
+							// the daemon never saw.
+							reconnect.remote.discard(std::iter::once(frame.request_id));
 							send_error(
 								&client_tx,
 								frame.request_id,
@@ -491,7 +495,10 @@ fn dead_sender() -> Sender<ClientFrame> {
 
 /// Refuses a NEW remote request before it is sent. The refusal travels as a
 /// loss marker, in order with the frames the client already holds, and the
-/// client fails the call with the matching typed error.
+/// client fails the call with the matching typed error. The id is retired: the
+/// Cancel that the failed call's guard queues on drop, and any later frame of
+/// the request, are never sent on a transport, because the daemon never saw the
+/// request.
 async fn refuse_request(
 	reconnect: &Reconnect,
 	client: &Sender<ServerFrame>,
@@ -500,6 +507,7 @@ async fn refuse_request(
 	refusal: Refusal,
 ) -> Result<(), PartitionError> {
 	end_fresh_request(routes, request_id);
+	reconnect.remote.discard(std::iter::once(request_id));
 	reconnect
 		.client
 		.push_loss(Loss::Refused { request_id, refusal });
