@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::{
 	auth_broker_cmd,
 	cli::{AuthGatewayArgs, AuthGatewayCommand},
-	daemon::{DaemonConfig, DaemonHandle},
+	daemon::{DaemonConfig, DaemonHandle, is_loopback_gateway_address},
 	endpoint::LocalEndpoint,
 };
 
@@ -39,7 +39,7 @@ pub enum AuthGatewayError {
 
 /// Accepts only loopback bind addresses (127.0.0.0/8 and `::1`) for `serve`.
 const fn ensure_loopback_bind(bind: SocketAddr) -> Result<(), AuthGatewayError> {
-	if bind.ip().is_loopback() {
+	if is_loopback_gateway_address(bind) {
 		Ok(())
 	} else {
 		Err(AuthGatewayError::NonLoopbackBind(bind))
@@ -82,8 +82,12 @@ pub async fn run(args: AuthGatewayArgs) -> miette::Result<()> {
 			}
 			Ok(())
 		},
-		AuthGatewayCommand::Status { bind, json } => status(&data_dir, bind, json).await,
+		AuthGatewayCommand::Status { bind, json } => {
+			ensure_loopback_bind(bind).into_diagnostic()?;
+			status(&data_dir, bind, json).await
+		},
 		AuthGatewayCommand::Check { bind, strict, json } => {
+			ensure_loopback_bind(bind).into_diagnostic()?;
 			check(&data_dir, bind, strict, json).await
 		},
 	}
@@ -265,5 +269,21 @@ mod tests {
 		);
 		assert!(!token_path(&data_dir).exists(), "a refused serve writes no bearer token");
 		std::net::TcpListener::bind(bind).expect("refused serve left the port unbound");
+	}
+
+	#[tokio::test]
+	async fn gateway_clients_refuse_non_loopback_before_reading_the_token() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		// No token file exists, so a token read would fail with another error.
+		let data_dir = directory.path().join("gateway");
+		let bind: SocketAddr = "0.0.0.0:4000".parse().expect("socket address");
+		let status = AuthGatewayCommand::Status { bind, json: false };
+		let check = AuthGatewayCommand::Check { bind, strict: false, json: false };
+		for command in [status, check] {
+			let args = AuthGatewayArgs { data_dir: Some(data_dir.clone()), command };
+			let error = run(args).await.expect_err("non-loopback client is refused");
+			let message = error.to_string();
+			assert!(message.contains("refuses non-loopback bind address"), "{message}");
+		}
 	}
 }
