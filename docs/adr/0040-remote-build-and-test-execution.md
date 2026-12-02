@@ -1138,9 +1138,11 @@ run. The owner-acceptance gate is merged: the marker is `sv_exec_accepted`, defa
 (commit `636e78312c`). The per-recipe memory-relief threshold does not exist in `scripts/` or
 `crates/`. A proposal for owner review, with no numbers because no existing measurement is
 usable, is in the Measurement plan under "Proposed relief threshold (2026-12-02, for owner
-review)". The 2026-11-05 ruling holds in code except for two leftovers in core, both generic code
-that still carries a vendor name: `crates/driver/src/exec_composer.rs` (`DELEGATED_PROFILE =
-"buildbuddy"`) and `crates/driver/src/delegated_backend.rs` (`REVISION = "buildbuddy.1"`). The
+review)". The 2026-11-05 ruling holds in code. Its two leftovers in core,
+`crates/driver/src/exec_composer.rs` (`DELEGATED_PROFILE = "buildbuddy"`) and
+`crates/driver/src/delegated_backend.rs` (`REVISION = "buildbuddy.1"`), are removed on branch
+`refactor/adr0040-vendor-names-out-of-core`, not yet merged: the delegate is the
+`exec@<family>.<rev>` parent an admitted extension declares. The
 client-CPU verdict, a warm-state backend, the relief threshold, owner acceptance (D1) and a live
 check are still open. The record stays `proposed`. The 2026-11-04 section below is superseded by the
 2026-11-11 amendment.
