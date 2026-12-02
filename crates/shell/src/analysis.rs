@@ -606,6 +606,7 @@ impl<'a> Analyzer<'a> {
 			},
 			"chmod" if self.enabled_name(name) => self.chmod_operands(command),
 			"sd" if self.enabled_name(name) => self.sd_operands(command),
+			"tar" if self.enabled_name(name) => self.tar_operands(command),
 			"dd" => {
 				for arg in args.iter().skip(1) {
 					if let Some(value) = arg.text.strip_prefix("of=") {
@@ -786,6 +787,118 @@ impl<'a> Analyzer<'a> {
 				command.index,
 				arg.span,
 			));
+		}
+	}
+
+	/// ADR 0054 slice 6: the enabled `tar` writes its `-c` archive and the `-x`
+	/// directory (the working directory without `-C`), reads its `-t` and `-x`
+	/// archive and the FILE operands of `-c`. Member names given to `-t`/`-x`
+	/// and `-` for stdio are no paths.
+	fn tar_operands(&mut self, command: &CommandIr) {
+		let mut mode: Option<char> = None;
+		let mut archive: Option<ArgIr> = None;
+		let mut directory: Option<ArgIr> = None;
+		let mut operands: SmallVec<ArgIr, 8> = SmallVec::new();
+		let mut options_done = false;
+		let mut args = command.argv.iter().skip(1);
+		while let Some(arg) = args.next() {
+			let text = arg.text.as_str();
+			if options_done || !text.starts_with('-') || text == "-" {
+				operands.push(arg.clone());
+			} else if text == "--" {
+				options_done = true;
+			} else if let Some(long) = text.strip_prefix("--") {
+				let (key, attached) = match long.split_once('=') {
+					Some((key, value)) => (key, Some(value)),
+					None => (long, None),
+				};
+				match key {
+					"create" => mode = Some('c'),
+					"extract" => mode = Some('x'),
+					"list" => mode = Some('t'),
+					"file" | "directory" => {
+						let value = match attached {
+							Some(value) => ArgIr { text: Str::from(value), ..arg.clone() },
+							None => match args.next() {
+								Some(next) => next.clone(),
+								None => continue,
+							},
+						};
+						if key == "file" {
+							archive = Some(value);
+						} else {
+							directory = Some(value);
+						}
+					},
+					_ => {},
+				}
+			} else {
+				for (at, short) in text.char_indices().skip(1) {
+					match short {
+						'c' => mode = Some('c'),
+						'x' => mode = Some('x'),
+						't' => mode = Some('t'),
+						'f' | 'C' => {
+							let value = if at + 1 < text.len() {
+								ArgIr { text: Str::from(&text[at + 1..]), ..arg.clone() }
+							} else {
+								match args.next() {
+									Some(next) => next.clone(),
+									None => break,
+								}
+							};
+							if short == 'f' {
+								archive = Some(value);
+							} else {
+								directory = Some(value);
+							}
+							break;
+						},
+						_ => {},
+					}
+				}
+			}
+		}
+		let Some(mode) = mode else {
+			return;
+		};
+		if let Some(value) = archive.filter(|value| value.text.as_str() != "-") {
+			let access = if mode == 'c' { WRITE } else { READ };
+			self.record_path(self.path(
+				value.text,
+				value.dynamism,
+				access,
+				"tar",
+				command.index,
+				value.span,
+			));
+		}
+		if mode == 'x' {
+			let value = directory.unwrap_or_else(|| ArgIr {
+				text:     Str::from("."),
+				dynamism: 0,
+				span:     command.argv[0].span,
+			});
+			self.record_path(self.path(
+				value.text,
+				value.dynamism,
+				WRITE,
+				"tar",
+				command.index,
+				value.span,
+			));
+		}
+		if mode == 'c' {
+			for value in operands {
+				self.record_path(self.path(
+					value.text,
+					value.dynamism,
+					READ,
+					"tar",
+					command.index,
+					value.span,
+				));
+			}
 		}
 	}
 
@@ -1407,9 +1520,9 @@ mod tests {
 			"tar -xf a.tar -C out; sd old new file; sd -i old new file; dd if=a of=b",
 			"cd /etc && chmod 600 passwd; sd x y z > out",
 		];
-		let neutral = ["tar", "rmdir", "dd"].map(Str::new_static);
-		let armed =
-			[["all"].as_slice(), &["chmod"], &["sd"], &["chmod", "sd"], &["cp"]].map(|names| {
+		let neutral = ["rmdir", "dd"].map(Str::new_static);
+		let armed = [["all"].as_slice(), &["chmod"], &["sd"], &["chmod", "sd"], &["cp"], &["tar"]]
+			.map(|names| {
 				names
 					.iter()
 					.copied()
@@ -1428,7 +1541,7 @@ mod tests {
 			}
 			let runs_an_arm = source
 				.split(|c: char| !c.is_alphanumeric())
-				.any(|word| word == "chmod" || word == "sd" || word == "cp");
+				.any(|word| word == "chmod" || word == "sd" || word == "cp" || word == "tar");
 			if !runs_an_arm {
 				for enabled in &armed {
 					assert_eq!(
@@ -1439,6 +1552,33 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// ADR 0054 slice 6: the enabled `tar` records its archive (written by `-c`,
+	/// read by `-t` and `-x`), its `-x` directory and the `-c` operands; member
+	/// names and `-` stdio are no paths. Without `tar` enabled nothing is
+	/// written.
+	#[test]
+	fn tar_arm_records_archive_and_directory_paths_only_when_enabled() {
+		let program = parsed(
+			"tar -czf out.tgz src docs; tar -xf a.tar -C out member; tar -tf b.tar name; tar \
+			 --file=c.tar --directory=d -x; tar -xf - -C e; tar -cf - f",
+		);
+		let off = analyze(&program, "/work", "/work");
+		assert!(off.writes.is_empty(), "{:?}", names_of(&off.writes));
+		let enabled = [Str::new_static("tar")];
+		let on = analyze_with(&program, "/work", "/work", &enabled);
+		assert_eq!(names_of(&on.writes), ["out.tgz", "out", "d", "e"]);
+		assert_eq!(names_of(&on.reads), ["src", "docs", "a.tar", "b.tar", "c.tar", "f"]);
+		assert!(on.opaque.is_empty(), "{:?}", on.opaque);
+		assert!(on.writes.iter().all(|path| path.access & WRITE != 0));
+		assert!(on.reads.iter().all(|path| path.access & READ != 0));
+		let other = ["cp", "sd"].map(Str::new_static);
+		assert!(
+			analyze_with(&program, "/work", "/work", &other)
+				.writes
+				.is_empty()
+		);
 	}
 
 	fn names_of(paths: &[PathRefIr]) -> Vec<&str> {

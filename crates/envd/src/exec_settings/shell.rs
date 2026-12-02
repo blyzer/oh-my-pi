@@ -349,6 +349,24 @@ mod tests {
 		);
 	}
 
+	/// ADR 0054 slice 6: envd admits `tar` only in a build with
+	/// cap-shell-archive. Off, the convar is rejected and nothing registers;
+	/// on, it validates and registers alone.
+	#[test]
+	fn tar_is_admitted_only_with_the_cap_shell_archive_feature() {
+		let names = [Str::from("tar")];
+		let registered = omp_shell_builtins::extra_builtins::<
+			omp_shell::extensions::DefaultShellExtensions,
+		>(&names);
+		if cfg!(all(unix, feature = "cap-shell-archive")) {
+			assert!(validate_extra_builtins(&names).is_ok());
+			assert_eq!(registered.len(), 1);
+		} else {
+			assert!(validate_extra_builtins(&names).is_err());
+			assert!(registered.is_empty());
+		}
+	}
+
 	/// ADR 0054 D2: the master switch suppresses the extras, whatever is listed.
 	#[test]
 	fn embedded_builtins_off_suppresses_extra_builtins() {

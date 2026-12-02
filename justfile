@@ -274,6 +274,11 @@ check:
 check-pkg pkg:
     cargo check -p {{ pkg }} --locked
 
+# Typecheck a single crate with a feature set, e.g. `just check-pkg-features omp-envd cap-shell-archive`.
+[group('build & check')]
+check-pkg-features pkg features:
+    cargo check -p {{ pkg }} --features {{ features }} --locked
+
 # ADR 0049 Phase 3: default `omp` (`omp-app`, every `cap-*` on) and the
 # minimal profile (`local` only). Selected unification is required so the
 # workspace resolver cannot turn a cap back on through another member.
