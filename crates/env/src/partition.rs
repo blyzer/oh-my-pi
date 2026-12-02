@@ -106,7 +106,7 @@ impl PartitionedEnvTransport {
 		remote_tools: Arc<FastHashSet<Str>>,
 	) -> (EnvClient, JoinHandle<Result<(), PartitionError>>) {
 		let (client, final_transport) = EnvClient::in_process(0);
-		let task = tokio::spawn(route(final_transport, local, remote, remote_tools, None));
+		let task = tokio::spawn(route(final_transport, local, remote, remote_tools));
 		(client, task)
 	}
 
@@ -138,7 +138,8 @@ impl PartitionedEnvTransport {
 		let reconnect = Reconnect { remote: remote_link, client: client_link };
 		let task = tokio::spawn(async move {
 			let _alive = alive;
-			route(final_transport, local, remote_pipe, remote_tools, Some(reconnect)).await
+			route_reconnecting(final_transport, local, remote_pipe, remote_tools, Some(reconnect))
+				.await
 		});
 		(client, task)
 	}
@@ -160,6 +161,17 @@ impl Backend {
 }
 
 async fn route(
+	final_transport: InProcessEnvTransport,
+	local: FramePipe,
+	remote: FramePipe,
+	remote_tools: Arc<FastHashSet<Str>>,
+) -> Result<(), PartitionError> {
+	route_reconnecting(final_transport, local, remote, remote_tools, None).await
+}
+
+/// Routes frames between the client and both backends, with an optional
+/// reconnecting remote route.
+async fn route_reconnecting(
 	final_transport: InProcessEnvTransport,
 	local: FramePipe,
 	remote: FramePipe,
