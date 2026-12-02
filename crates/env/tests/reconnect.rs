@@ -1217,3 +1217,173 @@ async fn queued_frames_of_a_lost_remote_request_never_reach_the_new_daemon() {
 	}
 	drop(lost);
 }
+
+/// Review 822c (final, the reviewer's test): the Cancel the router queues for a
+/// request it ended by saturation is granted for the live connection only. The
+/// daemon dies with that Cancel still queued behind its unread frames; the
+/// replacement daemon must not receive it. Mutation caught: a loss that does
+/// not clear the grants (`link.granted.lock().clear()` removed from the link's
+/// loss branch).
+#[tokio::test]
+async fn a_cancel_granted_on_saturation_never_reaches_the_replacement_daemon() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	let mut owner = client
+		.invoke(invoke("saturated-owner", "bash"))
+		.await
+		.expect("open the owner");
+	remote
+		.recv()
+		.await
+		.expect("the owner's invoke reaches the daemon");
+	let _stalled = stall_remote(&client, 120).await;
+	owner
+		.commit_args(Bytes::new(), Bytes::new(), 0, None)
+		.await
+		.expect("the follow-up is accepted into the caller's stream");
+	let error = owner
+		.next_event()
+		.await
+		.expect_err("the saturated request ends as outcome unknown");
+	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
+
+	drop(remote);
+	let replacement = daemon.next_server().await;
+	let repeated = replacement.recv().await.expect("the repeated hello");
+	assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+	replacement
+		.send(hello_frame(daemon_hello()))
+		.await
+		.expect("answer the repeated hello");
+	let (_fresh, sent) = first_sent_call(&client, &replacement, "after-reconnect").await;
+	assert!(
+		matches!(sent.body, Some(client_frame::Body::InvokeTool(_))),
+		"a frame of the lost connection reached the replacement daemon: {sent:?}"
+	);
+}
+
+/// Review 822c (final): after saturation ends a request, nothing more of it
+/// reaches the daemon. The router sends its one granted Cancel; the Cancel that
+/// the caller's dropped handle queues afterwards is dropped as retired. Real
+/// time, because the dropped handle queues its Cancel on a client thread.
+/// Mutation caught: `end_in_flight_as_unknown` not retiring the request
+/// (`reconnect.remote.discard(std::iter::once(request_id))` removed), so the
+/// caller's Cancel is forwarded to the live daemon as a second Cancel.
+#[tokio::test]
+async fn nothing_of_a_request_ended_by_saturation_reaches_the_daemon_after_its_cancel() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	let mut owner = client
+		.invoke(invoke("ended-owner", "bash"))
+		.await
+		.expect("open the owner");
+	let delivered = remote
+		.recv()
+		.await
+		.expect("the owner's invoke reaches the daemon");
+	assert!(matches!(delivered.body, Some(client_frame::Body::InvokeTool(_))), "{delivered:?}");
+	let owner_id = delivered.request_id;
+	let _stalled = stall_remote(&client, 120).await;
+	owner
+		.commit_args(Bytes::new(), Bytes::new(), 0, None)
+		.await
+		.expect("the follow-up is accepted into the caller's stream");
+	let error = owner
+		.next_event()
+		.await
+		.expect_err("the saturated request ends as outcome unknown");
+	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
+	// The ended handle is dropped without being relinquished, so it queues its
+	// own Cancel for the owner on a client thread.
+	drop(owner);
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	let mut owner_frames = Vec::new();
+	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(200), remote.recv()).await {
+		let targets_owner = matches!(&frame.body, Some(client_frame::Body::Cancel(cancel))
+			if matches!(cancel.target, Some(frame::cancel_request::Target::TargetRequestId(id)) if id == owner_id));
+		if frame.request_id == owner_id || targets_owner {
+			owner_frames.push(frame);
+		}
+	}
+	assert_eq!(
+		owner_frames.len(),
+		1,
+		"only the router's Cancel of request {owner_id} may reach the daemon: {owner_frames:?}"
+	);
+	assert!(matches!(owner_frames[0].body, Some(client_frame::Body::Cancel(_))), "{owner_frames:?}");
+}
+
+/// Review 822c (final): when saturation ends a request and the router's Cancel
+/// for it cannot be queued because all 64 slots are full, the remote route
+/// fails with `ControlQueueFull`; the request is never left running on the
+/// daemon without a Cancel. Probe calls fill the data limit (56) until one is
+/// refused, then interrupts of queued calls fill the 8 reserved control slots.
+/// Real time, so the link's forwarder has stopped before the slots are counted.
+/// Mutation caught: ignoring a failed `try_send` of that Cancel (the
+/// `Ok(false)` arm of `end_in_flight_as_unknown` and its `ControlQueueFull`
+/// branch).
+#[tokio::test]
+async fn a_saturation_cancel_that_cannot_be_queued_fails_the_remote_route() {
+	// partition.rs CONTROL_RESERVE: the slots only control frames may take.
+	const RESERVED_CONTROL_SLOTS: usize = 8;
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	let mut owner = client
+		.invoke(invoke("unqueued-cancel-owner", "bash"))
+		.await
+		.expect("open the owner");
+	remote
+		.recv()
+		.await
+		.expect("the owner's invoke reaches the daemon");
+	let mut stalled = stall_remote(&client, 120).await;
+	// Let the forwarder fill the daemon's pipe and stop.
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	// Top the queue up to its data limit: a probe that is queued never answers,
+	// and the first refused probe proves the limit is reached. Every queued call
+	// stays alive, so no dropped handle queues a Cancel into a control slot.
+	loop {
+		let mut probe = client
+			.invoke(invoke("probe", "bash"))
+			.await
+			.expect("open a probe call");
+		let outcome = tokio::time::timeout(Duration::from_millis(200), probe.next_event()).await;
+		match outcome {
+			Err(_) => stalled.push(probe),
+			Ok(Err(refused)) => {
+				assert!(
+					matches!(&refused, ClientError::Protocol(error)
+						if error.code == frame::ProtocolErrorCode::ResourceExhausted as i32),
+					"{refused:?}"
+				);
+				break;
+			},
+			Ok(Ok(event)) => panic!("a stalled daemon answered a probe: {event:?}"),
+		}
+	}
+	for call in stalled.iter().take(RESERVED_CONTROL_SLOTS) {
+		call
+			.interrupt(Str::from("fill a control slot"))
+			.await
+			.expect("queue an interrupt of a queued call");
+	}
+	owner
+		.commit_args(Bytes::new(), Bytes::new(), 0, None)
+		.await
+		.expect("the follow-up is accepted into the caller's stream");
+	tokio::time::timeout(Duration::from_secs(5), link_reaches(&client, LinkStatus::Failed))
+		.await
+		.expect("a Cancel that cannot be queued must fail the remote route");
+	let failure = failure_after_stop(&client).await;
+	assert!(matches!(failure.as_ref(), ReconnectFailure::ControlQueueFull), "{failure:?}");
+	drop(owner);
+}
