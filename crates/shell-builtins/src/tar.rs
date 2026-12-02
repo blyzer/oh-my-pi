@@ -399,7 +399,7 @@ fn add_operands(
 		if host.is_cancelled() {
 			return Err(io::Error::from(io::ErrorKind::Interrupted));
 		}
-		let name: PathBuf = Path::new(operand)
+		let mut name: PathBuf = Path::new(operand)
 			.components()
 			.filter_map(|part| match part {
 				Component::Normal(name) => Some(name),
@@ -407,7 +407,23 @@ fn add_operands(
 			})
 			.collect();
 		if name.as_os_str().is_empty() {
-			continue;
+			// `.` names the working tree and is archived under `.`; any other
+			// operand with no normal component (`/`, `..`) is reported, not
+			// dropped, so a create never succeeds with an empty archive.
+			if !operand.is_empty()
+				&& Path::new(operand)
+					.components()
+					.all(|part| matches!(part, Component::CurDir))
+			{
+				name = PathBuf::from(".");
+			} else {
+				let shown = quote(operand.as_encoded_bytes());
+				host.error(
+					member_fault(&shown, "Cannot add", io::Error::from(io::ErrorKind::InvalidInput)),
+					2,
+				);
+				continue;
+			}
 		}
 		let path = host.resolve(operand);
 		add(host, builder, &path, &name)?;
@@ -662,10 +678,10 @@ impl Extractor {
 		if raw.split(|&byte| byte == b'/').any(|part| part == b"..") {
 			return Err(Fault::DotDot { quoted: shown.to_owned() });
 		}
-		let parts: Vec<String> = raw
+		let parts: Vec<OsString> = raw
 			.split(|&byte| byte == b'/')
 			.filter(|part| !part.is_empty() && *part != b".")
-			.map(quote)
+			.map(|part| <OsString as std::os::unix::ffi::OsStringExt>::from_vec(part.to_vec()))
 			.collect();
 		if parts.is_empty() {
 			return Ok(());
@@ -697,14 +713,28 @@ impl Extractor {
 			return Ok(());
 		}
 		if kind.is_hard_link() {
-			return make_hard_link(host, &self.root, &rel, &link.unwrap_or_default(), shown);
+			let target = link.unwrap_or_default();
+			let target_parts: Vec<&[u8]> = target
+				.split(|&byte| byte == b'/')
+				.filter(|part| !part.is_empty() && *part != b".")
+				.collect();
+			for end in 1..target_parts.len() {
+				let prefix: PathBuf = target_parts[..end]
+					.iter()
+					.map(|part| Path::new(OsStr::from_bytes(part)))
+					.collect();
+				if self.links.contains(&prefix) {
+					return Err(Fault::ThroughLink { quoted: quote(&target) });
+				}
+			}
+			return make_hard_link(host, &self.root, &rel, &target, shown);
 		}
 		Err(Fault::Special { quoted: shown.to_owned() })
 	}
 }
 
 /// Creates `parts` as directories under `root`, each through a no-follow site.
-fn ensure_dirs(host: &Host, root: &Path, parts: &[String], shown: &str) -> Result<(), Fault> {
+fn ensure_dirs(host: &Host, root: &Path, parts: &[OsString], shown: &str) -> Result<(), Fault> {
 	for end in 1..=parts.len() {
 		let rel: PathBuf = parts[..end].iter().collect();
 		let site = host
@@ -816,6 +846,11 @@ fn make_hard_link(
 	let source = host
 		.open_write_site(root.join(&source_rel))
 		.map_err(|source| member(shown, "Cannot hard link", source))?;
+	// `open_write_site` resolves links in the parent once and admits the physical
+	// path, so a link that already exists beneath the root can lead outside it.
+	if !source.path.starts_with(root) {
+		return Err(member(shown, "Cannot hard link", io::Error::from(io::ErrorKind::InvalidInput)));
+	}
 	match source.dir.stat_at(&source.name, SymlinkBehavior::NoFollow) {
 		Ok(stat) if is_file(&stat) => {},
 		Ok(_) => {

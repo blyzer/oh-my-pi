@@ -334,3 +334,78 @@ fn an_existing_symlink_is_replaced_not_followed() {
 	assert_eq!((code, capture.err()), (0, String::new()));
 	assert_eq!(fs::read_to_string(outside.path().join("keep")).expect("keep"), "kept");
 }
+
+/// A create from `.` archives the tree; the archive is written outside it.
+#[test]
+fn creating_from_dot_archives_the_tree() {
+	let tree = tree();
+	let (code, capture) = run(&["-c", "-f", "../a.tar", "."], &tree.path().join("src"));
+	assert_eq!((code, capture.err()), (0, String::new()));
+	let (code, capture) = run(&["-t", "-f", "a.tar"], tree.path());
+	assert_eq!(code, 0, "{}", capture.err());
+	assert!(capture.out().contains("sub/b.txt"), "{}", capture.out());
+	assert!(capture.out().contains("a.txt"), "{}", capture.out());
+}
+
+/// An operand with no normal component is reported, never skipped silently.
+#[test]
+fn creating_from_a_root_operand_is_reported_not_skipped() {
+	let tree = tree();
+	let (code, capture) = run(&["-c", "-f", "a.tar", "/"], tree.path());
+	assert_eq!(code, 2, "{}", capture.err());
+	assert!(capture.err().contains("Cannot add"), "{}", capture.err());
+}
+
+#[test]
+fn a_hard_link_through_a_symlink_the_archive_made_is_refused() {
+	let tree = tree();
+	raw_archive(&tree.path().join("a.tar"), &[
+		(b"link", ::tar::EntryType::Symlink, 0o777, b"", b".."),
+		(b"h", ::tar::EntryType::Link, 0o644, b"", b"link/src/a.txt"),
+	]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, capture) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 2, "{}", capture.err());
+	assert!(!tree.path().join("out/h").exists());
+	let outside = fs::metadata(tree.path().join("src/a.txt")).expect("outside file");
+	assert_eq!(std::os::unix::fs::MetadataExt::nlink(&outside), 1);
+}
+
+#[test]
+fn a_hard_link_through_an_existing_symlink_that_leaves_the_root_is_refused() {
+	let tree = tree();
+	fs::create_dir(tree.path().join("out")).expect("out");
+	symlink(tree.path().join("src"), tree.path().join("out/ln")).expect("link");
+	raw_archive(&tree.path().join("a.tar"), &[(
+		b"h",
+		::tar::EntryType::Link,
+		0o644,
+		b"",
+		b"ln/a.txt",
+	)]);
+	let (code, capture) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 2, "{}", capture.err());
+	assert!(!tree.path().join("out/h").exists());
+	let outside = fs::metadata(tree.path().join("src/a.txt")).expect("outside file");
+	assert_eq!(std::os::unix::fs::MetadataExt::nlink(&outside), 1);
+}
+
+/// Member names are bytes: a name that is not UTF-8 extracts under those bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_member_names_extract_under_their_own_bytes() {
+	use std::os::unix::ffi::OsStrExt;
+	let tree = tree();
+	raw_archive(&tree.path().join("a.tar"), &[(
+		b"caf\xe9.txt",
+		::tar::EntryType::Regular,
+		0o644,
+		b"x",
+		b"",
+	)]);
+	fs::create_dir(tree.path().join("out")).expect("out");
+	let (code, capture) = run(&["-x", "-f", "a.tar", "-C", "out"], tree.path());
+	assert_eq!(code, 0, "{}", capture.err());
+	let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+	assert!(tree.path().join("out").join(name).is_file());
+}
