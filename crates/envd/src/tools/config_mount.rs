@@ -12,7 +12,7 @@ use omp_con::Ctx;
 use omp_core::sf;
 use omp_tool::{Claims, Precedence, Presentation, Registry};
 
-use crate::error::EnvdError;
+use crate::server::EnvdError;
 
 pub(super) fn mount_config_device(
 	registry: &mut Registry,
