@@ -283,6 +283,8 @@ pub(crate) struct Link {
 	unknown: Mutex<FastHashSet<u64>>,
 	/// The loss the consumer must apply when the marker reaches it.
 	loss:    Mutex<Option<Loss>>,
+	/// Loss markers the consumer has applied; the link waits here for its own.
+	applied: watch::Sender<u64>,
 	/// Why reconnecting stopped, once it has.
 	failure: Mutex<Option<Arc<ReconnectFailure>>>,
 }
@@ -295,8 +297,19 @@ impl Link {
 			retired: Mutex::new(FastHashSet::default()),
 			unknown: Mutex::new(FastHashSet::default()),
 			loss: Mutex::new(None),
+			applied: watch::channel(0).0,
 			failure: Mutex::new(None),
 		})
+	}
+
+	pub(crate) fn acknowledge_loss(&self) {
+		self.applied.send_modify(|count| *count += 1);
+	}
+
+	/// Resolves once the consumer has applied `target` loss markers.
+	pub(crate) async fn wait_applied(&self, target: u64) {
+		let mut applied = self.applied.subscribe();
+		let _ = applied.wait_for(|count| *count >= target).await;
 	}
 
 	pub(crate) fn is_connected(&self) -> bool {
@@ -427,6 +440,7 @@ impl LinkTask {
 		let mut server_hello: Option<ServerHello> = None;
 		let mut current = first;
 		let mut epoch = 0_u32;
+		let mut markers = 0_u64;
 		loop {
 			let (pipe, end) = current.into_parts();
 			let (outgoing, incoming) = pipe.into_parts();
@@ -447,6 +461,11 @@ impl LinkTask {
 			link.set_loss(Loss::All);
 			if responses.send_async(loss_marker()).await.is_err() {
 				return;
+			}
+			markers += 1;
+			tokio::select! {
+				 _ = closed.changed() => return,
+				 () = link.wait_applied(markers) => {},
 			}
 			let cause = tokio::select! {
 				 _ = closed.changed() => return,

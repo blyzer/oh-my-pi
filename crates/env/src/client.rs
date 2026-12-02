@@ -625,9 +625,11 @@ impl ClientInner {
 			return;
 		};
 		let Some(loss) = link.take_loss() else {
+			link.acknowledge_loss();
 			return;
 		};
 		self.retire_in_flight(|request_id| loss.covers(request_id));
+		link.acknowledge_loss();
 		if matches!(loss, Loss::All) {
 			for withdrawal in self.open_relay_withdrawals() {
 				let _ = divert_relay_frame(self, withdrawal, relays);

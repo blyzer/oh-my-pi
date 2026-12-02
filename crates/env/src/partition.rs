@@ -420,6 +420,7 @@ async fn lose_remote(
 		.retain(|_, backend| *backend != Backend::Remote);
 	reconnect.remote.discard(lost.iter().copied());
 	reconnect.client.set_loss(Loss::Requests(lost));
+	reconnect.remote.acknowledge_loss();
 	client
 		.send_async(ServerFrame { request_id: LOSS_MARKER, ..ServerFrame::default() })
 		.await
