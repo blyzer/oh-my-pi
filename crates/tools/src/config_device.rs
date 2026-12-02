@@ -29,12 +29,8 @@ use serde::{Deserialize, Serialize};
 /// ADR 0058 D2. Every member is a plain enum, bool or short preset string, and
 /// none names an endpoint, URL, environment entry, header, credential, command
 /// prefix or extension-declared variable.
-pub const ALLOWED: &[&str] = &[
-	"ai_default_thinking",
-	"cl_display_show_token_usage",
-	"cl_display_show_turn_time",
-	"cl_status_line_preset",
-];
+pub const ALLOWED: &[&str] =
+	&["ai_default_thinking", "cl_display_show_turn_time", "cl_status_line_preset"];
 
 /// Arguments accepted by `config@1`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
