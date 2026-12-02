@@ -620,7 +620,7 @@ impl ClientInner {
 
 	/// Applies the loss marker of a lost transport: retires the requests the
 	/// loss covers, and withdraws the relayed prompts of a lost connection.
-	pub(crate) fn apply_loss(&self, relays: &RelayQueues) {
+	fn apply_loss(&self, relays: &RelayQueues) {
 		let Some(link) = self.link.as_ref() else {
 			return;
 		};
