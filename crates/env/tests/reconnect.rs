@@ -14,8 +14,8 @@ use std::{
 
 use omp_core::{FastHashSet, Str};
 use omp_env::{
-	ClientError, DialedPipe, EnvClient, EnvConnector, InProcessEnvTransport, LinkLoss, LinkStatus,
-	PartitionedEnvTransport, ReconnectFailure, ReconnectPolicy, frame,
+	ClientError, DialedPipe, EnvClient, EnvConnector, FramePipe, InProcessEnvTransport, LinkLoss,
+	LinkStatus, PartitionError, PartitionedEnvTransport, ReconnectFailure, ReconnectPolicy, frame,
 	frame::{client_frame, server_frame},
 	in_process_frames,
 };
@@ -29,6 +29,8 @@ enum Dial {
 	Accept,
 	/// Fail with an I/O error of this kind.
 	Fail(io::ErrorKind),
+	/// Never complete: the dial hangs.
+	Hang,
 }
 
 /// The fake daemon behind a scripted connector.
@@ -66,6 +68,7 @@ fn scripted(script: impl IntoIterator<Item = Dial>) -> (Daemon, impl EnvConnecto
 		async move {
 			match dial {
 				Dial::Fail(kind) => Err(io::Error::from(kind)),
+				Dial::Hang => std::future::pending().await,
 				Dial::Accept => {
 					let (pipe, server) = in_process_frames(0);
 					let _ = accepted.send(server);
@@ -649,4 +652,283 @@ async fn a_reconnecting_remote_route_does_not_block_the_local_route() {
 	tokio::time::sleep(Duration::from_millis(1)).await;
 	let (listed, _) = tokio::join!(list(&client), serve_list(&replacement));
 	listed.expect("a remote call succeeds after the remote route reconnects");
+}
+
+/// The remote tool names that route to the remote route.
+fn remote_tools() -> Arc<FastHashSet<Str>> {
+	let mut tools = FastHashSet::default();
+	tools.insert(Str::from("bash"));
+	Arc::new(tools)
+}
+
+/// Starts a partitioned client whose remote route dials through `connector`
+/// and completes the hello on both routes.
+async fn partitioned(
+	connector: impl EnvConnector,
+	remote: &InProcessEnvTransport,
+	local: &InProcessEnvTransport,
+	remote_pipe: DialedPipe,
+	local_pipe: FramePipe,
+) -> (EnvClient, JoinHandle<Result<(), PartitionError>>) {
+	let (client, router) = PartitionedEnvTransport::spawn_reconnecting(
+		local_pipe,
+		remote_pipe,
+		remote_tools(),
+		connector,
+		ReconnectPolicy::DEFAULT,
+	);
+	let (served, (), ()) = tokio::join!(
+		client.hello(client_hello()),
+		accept(local, daemon_hello()),
+		accept(&remote, daemon_hello()),
+	);
+	served.expect("partitioned hello");
+	(client, router)
+}
+
+/// Sends `count` remote calls that the daemon never reads.
+async fn stall_remote(client: &EnvClient, count: usize) -> Vec<omp_env::Invocation> {
+	let mut calls = Vec::new();
+	for index in 0..count {
+		calls.push(
+			client
+				.invoke(invoke(&format!("stalled-{index}"), "bash"))
+				.await
+				.expect("open a remote call"),
+		);
+	}
+	calls
+}
+
+/// A remote route whose daemon never reads fills its bounded queue. The router
+/// must answer the call it cannot queue with a typed saturation error, and the
+/// Local route must keep serving. Mutation caught: an awaited send in the
+/// router (the Local frame never arrives and the saturated call never answers).
+#[tokio::test]
+async fn a_stalled_remote_route_saturates_with_a_typed_error_and_never_blocks_local() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	let mut calls = stall_remote(&client, 256).await;
+
+	let mut local_call = client
+		.invoke(invoke("local-call", "ask"))
+		.await
+		.expect("open the local call");
+	let local_frame = tokio::time::timeout(Duration::from_secs(5), local.recv())
+		.await
+		.expect("a saturated remote route must not block the Local route")
+		.expect("the local frame");
+	local
+		.send(update(local_frame.request_id, "local-call"))
+		.await
+		.expect("local update");
+	let event = tokio::time::timeout(Duration::from_secs(5), local_call.next_event())
+		.await
+		.expect("the Local call is served")
+		.expect("the Local event");
+	assert!(matches!(event, Some(omp_env::InvocationEvent::Update(_))), "{event:?}");
+
+	let saturated =
+		tokio::time::timeout(Duration::from_secs(5), calls.last_mut().expect("calls").next_event())
+			.await
+			.expect("the call that found the queue full is answered")
+			.expect_err("a call that cannot be queued must fail");
+	assert!(
+		matches!(&saturated, ClientError::Protocol(error)
+			if error.code == frame::ProtocolErrorCode::ResourceExhausted as i32),
+		"{saturated:?}"
+	);
+	assert!(!matches!(saturated, ClientError::OutcomeUnknown { .. }), "{saturated:?}");
+}
+
+/// Dropping the last client must end the router even while the remote route is
+/// stalled. Mutation caught: an awaited send in the router, which blocks on a
+/// full queue and never sees the client drop.
+#[tokio::test]
+async fn dropping_the_client_while_the_remote_route_is_stalled_ends_the_router() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	let calls = stall_remote(&client, 256).await;
+
+	drop(client);
+	let ended = tokio::time::timeout(Duration::from_secs(5), router)
+		.await
+		.expect("a stalled router must still end once its client is gone")
+		.expect("the router task");
+	assert!(matches!(ended, Err(PartitionError::ClientClosed)), "{ended:?}");
+	drop(calls);
+}
+
+/// Owner decision 4: once reconnecting stops on the production (partitioned)
+/// route, a remote call fails with `ReconnectFailed` carrying the attempt count
+/// and the last cause. Mutation caught: answering with the pre-amendment
+/// `Protocol(Internal, "remote environment backend closed")`.
+#[tokio::test(start_paused = true)]
+async fn exhaustion_on_the_partitioned_route_fails_remote_calls_with_the_typed_error() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (_daemon, connector) = scripted([refused; 5]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+
+	let failure = tokio::time::timeout(Duration::from_secs(60), async {
+		link_reaches(&client, LinkStatus::Failed).await;
+		failure_after_stop(&client).await
+	})
+	.await
+	.expect("reconnecting must stop after five refused attempts");
+	let ReconnectFailure::Exhausted { attempts, last } = failure.as_ref() else {
+		panic!("expected Exhausted, got {failure:?}");
+	};
+	assert_eq!(*attempts, 5);
+	assert!(
+		matches!(last, LinkLoss::Io(cause) if cause.kind() == io::ErrorKind::ConnectionRefused),
+		"{last:?}"
+	);
+}
+
+/// Owner decision 5 (bounded time): a dial that never completes is a timed-out
+/// attempt, and the next attempt reattaches. Mutation caught: no attempt
+/// timeout, so the link waits in the dial forever.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_never_completes_times_out_and_the_next_attempt_succeeds() {
+	let (client, _link, daemon, server) = connected([Dial::Hang]).await;
+	drop(server);
+
+	tokio::time::timeout(Duration::from_secs(60), async {
+		let replacement = daemon.next_server().await;
+		accept(&replacement, daemon_hello()).await;
+		link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
+	})
+	.await
+	.expect("a hung dial must time out and the next attempt must reattach");
+	assert_eq!(daemon.dials(), 1 + 2, "the first dial, the hung attempt and the reattach");
+}
+
+/// A daemon that accepts the socket but never answers the repeated hello must
+/// not hold the link forever. Mutation caught: no timeout around the handshake.
+#[tokio::test(start_paused = true)]
+async fn a_handshake_that_never_answers_times_out_and_the_next_attempt_succeeds() {
+	let (client, _link, daemon, server) = connected([]).await;
+	drop(server);
+
+	tokio::time::timeout(Duration::from_secs(60), async {
+		let silent = daemon.next_server().await;
+		let repeated = silent.recv().await.expect("the repeated hello");
+		assert!(matches!(repeated.body, Some(client_frame::Body::Hello(_))), "{repeated:?}");
+		let replacement = daemon.next_server().await;
+		accept(&replacement, daemon_hello()).await;
+		link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
+	})
+	.await
+	.expect("a silent handshake must time out and the next attempt must reattach");
+	assert_eq!(daemon.dials(), 1 + 2, "the first dial, the silent attempt and the reattach");
+}
+
+/// Attempt-budget rule (decision 1, recorded for ratification): a transport
+/// that is lost again before it has stayed up for `max_delay` does not refresh
+/// the budget. A flapping peer therefore exhausts five attempts in total.
+/// Mutation caught: resetting the attempt count on every successful handshake.
+#[tokio::test(start_paused = true)]
+async fn a_flapping_daemon_exhausts_one_attempt_budget_across_its_reattaches() {
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (client, link, daemon, server) =
+		connected([Dial::Accept, refused, refused, refused, refused]).await;
+	drop(server);
+
+	let flapping = daemon.next_server().await;
+	accept(&flapping, daemon_hello()).await;
+	link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
+	drop(flapping);
+
+	let failure = tokio::time::timeout(Duration::from_secs(60), async {
+		link
+			.await
+			.expect("the link task ends after the budget is spent");
+		failure_after_stop(&client).await
+	})
+	.await
+	.expect("a flapping daemon must exhaust the shared budget");
+	let ReconnectFailure::Exhausted { attempts, last } = failure.as_ref() else {
+		panic!("expected Exhausted, got {failure:?}");
+	};
+	assert_eq!(*attempts, 5);
+	assert!(
+		matches!(last, LinkLoss::Io(cause) if cause.kind() == io::ErrorKind::ConnectionRefused),
+		"{last:?}"
+	);
+	assert_eq!(daemon.dials(), 1 + 1 + 4, "the first dial, one reattach and four attempts");
+}
+
+/// The guard for the flapping rule: a reattached transport that stays up for
+/// `max_delay` starts a fresh budget, so five refused attempts follow. Mutation
+/// caught: carrying the budget over without a stability window.
+#[tokio::test(start_paused = true)]
+async fn a_transport_that_stays_up_for_max_delay_resets_the_attempt_budget() {
+	let refused = Dial::Fail(io::ErrorKind::ConnectionRefused);
+	let (client, link, daemon, server) =
+		connected([Dial::Accept, refused, refused, refused, refused, refused]).await;
+	drop(server);
+
+	let stable = daemon.next_server().await;
+	accept(&stable, daemon_hello()).await;
+	link_reaches(&client, LinkStatus::Connected { epoch: 1 }).await;
+	tokio::time::sleep(ReconnectPolicy::DEFAULT.max_delay).await;
+	drop(stable);
+
+	let failure = tokio::time::timeout(Duration::from_secs(60), async {
+		link
+			.await
+			.expect("the link task ends after the fresh budget is spent");
+		failure_after_stop(&client).await
+	})
+	.await
+	.expect("a fresh budget must still end in exhaustion");
+	let ReconnectFailure::Exhausted { attempts, .. } = failure.as_ref() else {
+		panic!("expected Exhausted, got {failure:?}");
+	};
+	assert_eq!(*attempts, 5);
+	assert_eq!(daemon.dials(), 1 + 1 + 5, "the first dial, one reattach and five fresh attempts");
+}
+
+/// Owner decision 3 on the production route: frames queued for a request when
+/// its transport drops are never written to the new daemon. This passes at the
+/// reviewed head only because `lose_remote` discards the lost ids; it is kept
+/// as the guard for that fix.
+#[tokio::test(start_paused = true)]
+async fn queued_frames_of_a_lost_remote_request_never_reach_the_new_daemon() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(1);
+	let (daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+	// The daemon reads nothing: one frame fills the one-slot pipe and the rest
+	// queue.
+	let lost = stall_remote(&client, 8).await;
+	drop(remote);
+	let replacement = daemon.next_server().await;
+	accept(&replacement, daemon_hello()).await;
+	tokio::time::sleep(Duration::from_millis(1)).await;
+	let _after = client
+		.invoke(invoke("after-reconnect", "bash"))
+		.await
+		.expect("open a call after the reconnect");
+	let sent = replacement
+		.recv()
+		.await
+		.expect("the new call reaches the reconnected daemon");
+	match sent.body {
+		Some(client_frame::Body::InvokeTool(request)) => {
+			assert_eq!(request.invocation_id, "after-reconnect");
+		},
+		other => panic!("a queued frame of a lost request reached the new daemon: {other:?}"),
+	}
+	drop(lost);
 }
