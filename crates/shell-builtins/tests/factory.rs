@@ -124,12 +124,15 @@ fn validation_rejects_the_first_unknown_name() {
 	);
 }
 
-/// ADR 0054 slices 3 to 5: `chmod`, `cp`, `dd`, `rmdir` and `sd` are the
-/// offered names on unix and none is offered elsewhere (D4, O2); each registers
-/// alone when it is the only name enabled.
+/// ADR 0054 slices 3 to 6: `chmod`, `cp`, `dd`, `rmdir` and `sd` are the
+/// offered names on unix and none is offered elsewhere (D4, O2); `tar` is
+/// offered on unix only when the `cap-shell-archive` feature is on (D8). Each
+/// registers alone when it is the only name enabled.
 #[test]
-fn slices_three_to_five_offer_chmod_cp_dd_rmdir_and_sd_on_unix_only() {
-	let expected: &[&str] = if cfg!(unix) {
+fn slices_three_to_six_offer_their_names_on_unix_only() {
+	let expected: &[&str] = if cfg!(all(unix, feature = "cap-shell-archive")) {
+		&["chmod", "cp", "dd", "rmdir", "sd", "tar"]
+	} else if cfg!(unix) {
 		&["chmod", "cp", "dd", "rmdir", "sd"]
 	} else {
 		&[]
