@@ -759,7 +759,7 @@ mod tests {
 		for (url, endpoint) in [
 			(
 				"https://www.youtube.com/@ExampleChannel",
-				"https://youtube.com/api/v1/statuses/ExampleChannel",
+				"https://youtube.com/api/v1/statuses/@ExampleChannel",
 			),
 			("https://stackoverflow.com/users/1/ada", "https://stackoverflow.com/api/v1/statuses/ada"),
 			("https://medium.com/@ada/post-title", "https://medium.com/api/v1/statuses/post-title"),
