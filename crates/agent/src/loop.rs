@@ -676,6 +676,14 @@ impl<C> Kernel<C> {
 		self
 	}
 
+	/// The subagent recursion depth this session runs at: every request's
+	/// roster restrictions carry it to the environment (ADR 0050, second
+	/// amendment).
+	#[must_use]
+	pub const fn recursion_depth(&self) -> u32 {
+		self.recursion_depth
+	}
+
 	/// Injects the host-owned live-session routing authority.
 	#[must_use]
 	pub fn with_session_authority(mut self, authority: Arc<dyn crate::SessionAuthority>) -> Self {
