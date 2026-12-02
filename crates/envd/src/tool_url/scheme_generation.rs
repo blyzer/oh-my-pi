@@ -672,6 +672,31 @@ mod tests {
 		assert_eq!(generation.snapshot().len(), 1);
 	}
 
+	/// Hot-reload re-folds the owner's claims through replace_owner. The flag
+	/// comes from the new claim each time: a reload that drops it refuses a
+	/// subagent write again, and one that restores it admits (ADR 0050, second
+	/// amendment).
+	#[test]
+	fn a_reload_refolds_the_subagent_flag_from_the_new_claim() {
+		let generation = SchemeGeneration::new();
+		let gate = |generation: &SchemeGeneration| {
+			admit_write_caller(Some(generation as &dyn HostResources), "widget://item", CallerDepth::Known(1))
+				.is_ok()
+		};
+		generation
+			.replace_owner("acme.widgets", None, vec![SchemeClaim { subagent_writable: true, ..claim("widget") }])
+			.expect("first fold");
+		assert!(gate(&generation), "the declared flag admits a subagent write");
+		generation
+			.replace_owner("acme.widgets", None, vec![claim("widget")])
+			.expect("reload without the flag");
+		assert!(!gate(&generation), "a reload that drops the flag refuses again");
+		generation
+			.replace_owner("acme.widgets", None, vec![SchemeClaim { subagent_writable: true, ..claim("widget") }])
+			.expect("reload with the flag");
+		assert!(gate(&generation), "a reload that restores the flag admits again");
+	}
+
 	#[test]
 	fn listing_payload_is_builtin_free() {
 		let generation = SchemeGeneration::new();
