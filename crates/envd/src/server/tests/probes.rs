@@ -840,6 +840,7 @@ async fn native_bash_relays_its_amendment_on_the_invocation_request() {
 
 fn scoped_policy(tool: &'static str, scope: WriteScope) -> InvocationExecutionPolicy {
 	InvocationExecutionPolicy {
+		caller:         crate::CallerDepth::Unannounced,
 		tool:           sf!(tool),
 		write_scope:    Some(Arc::new(scope)),
 		core_admission: false,
@@ -1165,6 +1166,110 @@ async fn scoped_probe_client(
 		.await
 		.expect("hello");
 	(client, serving)
+}
+
+/// ADR 0050, second amendment, over the wire: a `write` to a declared scheme
+/// meets the caller gate with the depth the connection reports in
+/// `ToolRestrictions.recursion_depth`. An announcing connection that sends no
+/// field is depth 0; a connection that did not announce `recursion-depth` is
+/// depth-unknown and refused unless the scheme declares `subagent_writable`.
+/// Known limitation: this binds the process-wide host broker and unbinds it at
+/// the end; a second test in this binary that binds one makes the `expect`
+/// below fail, which is a test-hygiene failure, not a gate failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
+	use crate::tool_url::scheme_generation::{SchemeClaim, SchemeGeneration, WRITE_NOT_ENABLED};
+	let claim = |name: &str, subagent_writable: bool| SchemeClaim {
+		scheme: omp_core::Str::new(name),
+		description: None,
+		writable: true,
+		subagent_writable,
+		immutable: false,
+		fetch: false,
+		credentials: false,
+	};
+	let generation = SchemeGeneration::new();
+	generation
+		.replace_owner("acme.widgets", None, vec![claim("widget", true), claim("gadget", false)])
+		.expect("fold widget and gadget");
+	let broker: Arc<dyn crate::HostResources> = Arc::new(generation);
+	crate::tool_url::host::bind(&broker).expect("no other broker is bound");
+	let (server, _root, _state) = unconfined_server().await;
+	let connect = |announce: bool| {
+		let server = Arc::clone(&server);
+		async move {
+			let (client, transport) = EnvClient::in_process(64);
+			client.set_admitter(AllowAdmission);
+			let host = Arc::clone(&server);
+			let serving = tokio::spawn(async move { host.serve_in_process(transport).await });
+			client
+				.hello(pb::ClientHello {
+					client: "depth-gate".to_owned(),
+					schema_rev: omp_proto::SCHEMA_REV,
+					approval_mode: pb::ApprovalMode::Yolo as i32,
+					capabilities: if announce {
+						vec![omp_env::RECURSION_DEPTH_CAPABILITY.to_owned()]
+					} else {
+						Vec::new()
+					},
+					..pb::ClientHello::default()
+				})
+				.await
+				.expect("hello");
+			(client, serving)
+		}
+	};
+	let depth = |depth: u32| {
+		Some(pb::ToolRestrictions { recursion_depth: Some(depth), ..pb::ToolRestrictions::default() })
+	};
+	let (announced, announced_serving) = connect(true).await;
+	let (unannounced, unannounced_serving) = connect(false).await;
+	let cases = [
+		("announced-top-gadget", &announced, "gadget", None, WRITE_NOT_ENABLED),
+		("announced-zero-gadget", &announced, "gadget", depth(0), WRITE_NOT_ENABLED),
+		("announced-top-widget", &announced, "widget", None, WRITE_NOT_ENABLED),
+		(
+			"subagent-gadget",
+			&announced,
+			"gadget",
+			depth(1),
+			"at recursion depth 1 may not write here",
+		),
+		("subagent-widget", &announced, "widget", depth(1), WRITE_NOT_ENABLED),
+		("nested-gadget", &announced, "gadget", depth(2), "at recursion depth 2 may not write here"),
+		("unannounced-gadget", &unannounced, "gadget", None, "did not announce its recursion depth"),
+		(
+			"unannounced-zero-gadget",
+			&unannounced,
+			"gadget",
+			depth(0),
+			"did not announce its recursion depth",
+		),
+		("unannounced-widget", &unannounced, "widget", None, WRITE_NOT_ENABLED),
+	];
+	for (id, client, scheme, restrictions, expected) in cases {
+		let outcome = invoke_probe(
+			client,
+			&server,
+			"write",
+			id,
+			serde_json::json!({"path": format!("{scheme}://item"), "content": "x"}),
+			restrictions,
+		)
+		.await;
+		let text = match outcome {
+			Ok(verdict) => String::from_utf8_lossy(&verdict.json).into_owned(),
+			Err(error) => format!("{error:?}"),
+		};
+		assert!(text.contains(expected), "{id}: expected {expected:?} in {text}");
+		if expected != WRITE_NOT_ENABLED {
+			assert!(!text.contains(WRITE_NOT_ENABLED), "{id}: refused before dispatch, got {text}");
+		}
+	}
+	drop((announced, unannounced));
+	announced_serving.abort();
+	unannounced_serving.abort();
+	crate::tool_url::host::unbind(&broker);
 }
 
 /// Invokes the probe tool `name` with `args` under `restrictions` and

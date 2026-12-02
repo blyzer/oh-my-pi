@@ -2771,6 +2771,37 @@ fn only_advertising_application_connections_get_relays() {
 	assert_eq!(relays(&extension), (false, false));
 }
 
+/// Only an application connection that announces `recursion-depth` reports
+/// its callers' depth. An extension connection never does, even when it
+/// announces it: extension code could otherwise claim depth 0 at the
+/// declared-scheme write gate (ADR 0050, second amendment).
+#[test]
+fn only_announcing_application_connections_report_recursion_depth() {
+	let authority = Arc::new(AuthorityTable::default());
+	let connection = |hello, policy: &ConnectionPolicy| {
+		ConnectionState::new(
+			ExecHost::new(),
+			hello,
+			&ToolSettings::default(),
+			Arc::clone(&authority),
+			policy,
+		)
+	};
+	let announcing = || AcceptedHello {
+		capabilities: BTreeSet::from([Str::from(omp_env::RECURSION_DEPTH_CAPABILITY)]),
+		..accepted_hello(Grants::all(), None)
+	};
+	let application = connection(announcing(), &ConnectionPolicy::external(None));
+	assert!(application.reports_recursion_depth());
+	let silent = connection(accepted_hello(Grants::all(), None), &ConnectionPolicy::external(None));
+	assert!(!silent.reports_recursion_depth(), "a connection that did not announce it");
+	let extension = connection(
+		announcing(),
+		&ConnectionPolicy::extension(HostKey::new("workspace", "sandboxed", "depth"), ["env.exec"]),
+	);
+	assert!(!extension.reports_recursion_depth(), "an extension connection never reports a depth");
+}
+
 fn relay_hello() -> AcceptedHello {
 	AcceptedHello {
 		grants:        Grants::all(),

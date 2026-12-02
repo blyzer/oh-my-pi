@@ -258,6 +258,31 @@ async fn vibe_bind_and_user_allowlist_refuse_with_their_own_reason() {
 	assert!(journal.contains("\"rules\":[\"sv_tools\"]"), "{journal}");
 }
 
+/// ADR 0050, second amendment: the composition's recursion depth reaches the
+/// restrictions every tool call carries, so the environment can gate it. A
+/// kernel without the depth hands depth 0. Mutation check: dropping the
+/// `roster.with_recursion_depth` line in `roster_basis` makes the depth-2 run
+/// record 0 and fail.
+#[tokio::test]
+async fn the_kernels_recursion_depth_reaches_every_invocation() {
+	let temp = tempfile::tempdir().expect("tempdir");
+	let con = Arc::new(Ctx::new());
+	for (label, depth, expected) in [("top", 0_u32, 0_u32), ("subagent", 2, 2)] {
+		let depths = Arc::new(parking_lot::Mutex::new(Vec::new()));
+		let probe = spec("depth", 1, "depth ran").depth_probe(Arc::clone(&depths));
+		let (inference, _requests) = ScriptedInference::new([
+			tool_script("call-1", "depth", serde_json::json!({})),
+			text_script("done"),
+		]);
+		let mut kernel =
+			kernel(inference, [probe], &temp.path().join(format!("blobs-{label}")), &con)
+				.with_recursion_depth(depth);
+		let mut session = fresh_session(&temp.path().join(format!("{label}.oms")));
+		run(&mut kernel, &mut session).await;
+		assert_eq!(*depths.lock(), [expected], "{label}: the depth the call carried");
+	}
+}
+
 /// A subagent spawned under plan mode carries the read-only ceiling: it never
 /// sees or runs a mutating tool, even when its own allowlist names one, and
 /// its `hub` stays off processes. The plan file belongs to the parent alone.

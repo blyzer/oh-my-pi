@@ -456,6 +456,16 @@ pub trait HostResources: Send + Sync + 'static {
 		let _ = url;
 		HostUriJudgment::Undeclared
 	}
+
+	/// Whether the live declaration of the URL's scheme sets subagent_writable
+	/// (ADR 0050).
+	///
+	/// Default: false, so a broker that knows no declarations refuses subagent
+	/// writes.
+	fn subagent_writable(&self, url: &str) -> bool {
+		let _ = url;
+		false
+	}
 }
 
 /// Starts background telemetry delivery once the credential bridge exists.

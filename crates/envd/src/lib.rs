@@ -118,7 +118,8 @@ pub mod tool_settings;
 pub mod tool_shell;
 pub mod tool_url;
 pub use tool_url::scheme_generation::{
-	LiveScheme, SchemeClaim, SchemeFoldError, SchemeGeneration, WRITE_NOT_ENABLED,
+	CallerDepth, LiveScheme, SchemeClaim, SchemeFoldError, SchemeGeneration, SubagentWriteRefused,
+	WRITE_NOT_ENABLED, admit_write_caller,
 };
 mod tools;
 mod vault;
@@ -1863,6 +1864,8 @@ fn client_hello(
 		.iter()
 		.map(|feature| (*feature).to_owned())
 		.collect();
+	let mut capabilities: Vec<String> = capabilities;
+	capabilities.push(String::from(omp_env::RECURSION_DEPTH_CAPABILITY));
 	let props = edit_model.map(|model| ValueMap {
 		fields: std::iter::once(("edit-model".to_owned(), Value {
 			kind: Some(value::Kind::String(model.to_string())),
@@ -2579,21 +2582,34 @@ mod tests {
 	fn attached_hello_relays_approvals_and_reflections_and_advertises_only_supplied_edit_repair_facts()
 	 {
 		let plain = client_hello(None, &[], None);
-		assert!(plain.capabilities.is_empty(), "embedded and isolated hellos advertise nothing");
+		assert_eq!(
+			plain.capabilities,
+			["recursion-depth"],
+			"embedded and isolated hellos advertise only the depth capability"
+		);
 		assert!(plain.props.is_none());
 
 		let attached = client_hello(None, attached_features(false), None);
-		assert_eq!(attached.capabilities, ["approval-relay", "reflection-relay"]);
+		assert_eq!(attached.capabilities, ["approval-relay", "reflection-relay", "recursion-depth"]);
 		assert!(attached.props.is_none());
 
 		let repair = client_hello(None, attached_features(true), None);
-		assert_eq!(repair.capabilities, ["approval-relay", "reflection-relay", "edit-repair"]);
+		assert_eq!(repair.capabilities, [
+			"approval-relay",
+			"reflection-relay",
+			"edit-repair",
+			"recursion-depth"
+		]);
 		assert!(repair.props.is_none());
 
 		let model = sf!("smol");
 		let model_only =
 			client_hello(Some(ApprovalMode::Write), attached_features(false), Some(&model));
-		assert_eq!(model_only.capabilities, ["approval-relay", "reflection-relay"]);
+		assert_eq!(model_only.capabilities, [
+			"approval-relay",
+			"reflection-relay",
+			"recursion-depth"
+		]);
 		assert_eq!(model_only.approval_mode, ProtoApprovalMode::Write as i32);
 		let model = model_only
 			.props

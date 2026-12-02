@@ -11,7 +11,9 @@ use omp_tools::read::{
 };
 use parking_lot::RwLock;
 
-use crate::{HostResources, HostUriJudgment};
+use crate::{
+	CallerDepth, HostResources, HostUriJudgment, SubagentWriteRefused, admit_write_caller,
+};
 
 static BROKER: RwLock<Option<Weak<dyn HostResources>>> = RwLock::new(None);
 
@@ -150,14 +152,48 @@ fn live_read_target(
 	Ok((url, effective))
 }
 
-/// Routes one whole-resource write through the same declared generation.
-pub(crate) async fn write(uri: &str, content: String) -> Result<u64, Str> {
-	let byte_len = content.len() as u64;
+/// Why a whole-resource host write was not admitted. It stays typed until
+/// the write-fault boundary renders it once (ADR 0035).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HostWriteAdmission {
+	/// No RPC host resource authority is registered.
+	#[error("RPC host resource authority is unavailable.")]
+	Unavailable,
+	/// The caller gate refused the write before dispatch (ADR 0050, second
+	/// amendment).
+	#[error(transparent)]
+	Refused(#[from] SubagentWriteRefused),
+}
+
+/// One whole-resource write the caller gate admitted, bound to the broker
+/// snapshot that judged it: the gate and the write share that snapshot, so no
+/// caller can admit against one authority and write to another (ADR 0050,
+/// second amendment).
+pub(crate) struct AdmittedWrite<'uri> {
+	broker: Arc<dyn HostResources>,
+	uri:    &'uri str,
+}
+
+/// Admits one whole-resource write to `uri` for `caller` against the live
+/// declared generation.
+pub(crate) fn admit_write(
+	uri: &str,
+	caller: CallerDepth,
+) -> Result<AdmittedWrite<'_>, HostWriteAdmission> {
 	let broker = BROKER
 		.read()
 		.as_ref()
 		.and_then(Weak::upgrade)
-		.ok_or_else(|| Str::new_static("RPC host resource authority is unavailable."))?;
-	broker.resolve_write(uri, content).await?;
-	Ok(byte_len)
+		.ok_or(HostWriteAdmission::Unavailable)?;
+	admit_write_caller(Some(broker.as_ref()), uri, caller)?;
+	Ok(AdmittedWrite { broker, uri })
+}
+
+impl AdmittedWrite<'_> {
+	/// Routes the admitted write through the same declared generation.
+	pub(crate) async fn write(self, content: String) -> Result<u64, Str> {
+		let byte_len = content.len() as u64;
+		self.broker.resolve_write(self.uri, content).await?;
+		Ok(byte_len)
+	}
 }
