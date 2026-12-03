@@ -1192,3 +1192,42 @@ async fn a_pre_s3_base_is_refused_when_the_merge_loads_it() {
 		.expect_err("an OMPWS2 base must be refused");
 	assert!(error.to_string().contains("manifest magic mismatch"), "{error}");
 }
+
+/// ADR 0073 D6: the child deletes every file of a directory that the base holds
+/// only as the parent of those files. The files are deleted, and the directory
+/// stays, because the base does not record it as a directory of its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_the_files_of_a_directory_keeps_the_directory() {
+	let fixture = Fixture::new().await;
+	fixture.write("dir/a.txt", b"a\n");
+	fixture.write("dir/b.txt", b"b\n");
+	let (created, view) = create_view_of(&fixture.operations, "emptied", &[]);
+	fs::remove_file(view.join("dir/a.txt")).expect("child removes a.txt");
+	fs::remove_file(view.join("dir/b.txt")).expect("child removes b.txt");
+
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+
+	assert!(merge.conflicts.is_empty(), "{:?}", merge.conflicts);
+	assert!(fs::symlink_metadata(fixture.path().join("dir/a.txt")).is_err(), "a.txt is deleted");
+	assert!(fs::symlink_metadata(fixture.path().join("dir/b.txt")).is_err(), "b.txt is deleted");
+	assert!(fixture.path().join("dir").is_dir(), "the emptied directory stays (ADR 0073 D6)");
+}
+
+/// ADR 0073 D6: the child removes a whole directory that the base holds only as
+/// the parent of its files. The files are deleted, and the directory is not
+/// removed, because the base does not record it as a directory of its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn removing_a_directory_of_files_deletes_them_and_keeps_the_directory() {
+	let fixture = Fixture::new().await;
+	fixture.write("dir/a.txt", b"a\n");
+	let (created, view) = create_view_of(&fixture.operations, "removed", &[]);
+	fs::remove_dir_all(view.join("dir")).expect("child removes the directory");
+
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+
+	assert!(merge.conflicts.is_empty(), "{:?}", merge.conflicts);
+	assert!(fs::symlink_metadata(fixture.path().join("dir/a.txt")).is_err(), "a.txt is deleted");
+	assert!(fixture.path().join("dir").is_dir(), "the directory stays (ADR 0073 D6)");
+}

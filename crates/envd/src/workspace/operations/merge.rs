@@ -680,3 +680,91 @@ fn deepest_first(operations: &mut [MergeOperation]) {
 fn depth(path: &str) -> usize {
 	path.matches('/').count()
 }
+
+#[cfg(test)]
+mod tests {
+	use std::fs;
+
+	use omp_core::{Hash32, Str};
+	use omp_proto::env::v1 as pb;
+	use tempfile::TempDir;
+
+	use super::{
+		super::{
+			Manifest,
+			manifest::{Entry, Kind, Tree},
+		},
+		MergeOperation, Roots, merge_by_kind,
+	};
+
+	fn file(path: &str, hash: u8) -> Entry {
+		Entry { path: Str::from(path), kind: Kind::File { mode: 0o644, hash: [hash; 32] } }
+	}
+
+	fn directory(path: &str) -> Entry {
+		Entry { path: Str::from(path), kind: Kind::Directory }
+	}
+
+	fn link(path: &str, target: &str) -> Entry {
+		Entry { path: Str::from(path), kind: Kind::Symlink { target: target.as_bytes().to_vec() } }
+	}
+
+	fn manifest(entries: Vec<Entry>) -> Manifest {
+		Manifest::from_tree(Tree { prefixes: Vec::new(), entries })
+	}
+
+	/// ADR 0073 D6: removals come first, children before parents, and creations
+	/// come parents first. A base directory that held files and only became
+	/// empty is not in the plan.
+	#[test]
+	fn plan_orders_removals_before_creations_and_keeps_emptied_directories() {
+		let parent_root = TempDir::new().expect("parent root");
+		let child_root = TempDir::new().expect("child root");
+		fs::create_dir(parent_root.path().join("e")).expect("the parent holds the directory e");
+		let base =
+			manifest(vec![file("gone.txt", 1), file("d/old.txt", 2), directory("e"), link("l1", "x")]);
+		let parent = base.clone();
+		let child = manifest(vec![file("n/f.txt", 9), link("l2", "n/f.txt")]);
+
+		let merged = merge_by_kind(&base, &parent, &child, Roots {
+			parent: parent_root.path(),
+			child:  child_root.path(),
+		});
+
+		assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+		assert_eq!(merged.plan.operations(), &[
+			MergeOperation::DeleteFile { path: Str::from("d/old.txt") },
+			MergeOperation::RemoveLink { path: Str::from("l1") },
+			MergeOperation::DeleteFile { path: Str::from("gone.txt") },
+			MergeOperation::RemoveDirectory { path: Str::from("e") },
+			MergeOperation::CreateDirectory { path: Str::from("n") },
+			MergeOperation::WriteFile {
+				path: Str::from("n/f.txt"),
+				mode: 0o644,
+				hash: Hash32::new([9; 32]),
+			},
+			MergeOperation::CreateLink { path: Str::from("l2"), target: b"n/f.txt".to_vec() },
+		]);
+	}
+
+	/// ADR 0073 D6: a kind change is a conflict, and the plan holds nothing for
+	/// that path.
+	#[test]
+	fn a_kind_change_conflicts_and_plans_nothing() {
+		let parent_root = TempDir::new().expect("parent root");
+		let child_root = TempDir::new().expect("child root");
+		let base = manifest(vec![file("x", 1)]);
+		let parent = base.clone();
+		let child = manifest(vec![link("x", "y")]);
+
+		let merged = merge_by_kind(&base, &parent, &child, Roots {
+			parent: parent_root.path(),
+			child:  child_root.path(),
+		});
+
+		assert_eq!(merged.conflicts.len(), 1, "{:?}", merged.conflicts);
+		assert_eq!(merged.conflicts[0].path, "x");
+		assert_eq!(merged.conflicts[0].reason, pb::ConflictReason::PathChanged as i32);
+		assert!(merged.plan.operations().is_empty(), "{:?}", merged.plan);
+	}
+}

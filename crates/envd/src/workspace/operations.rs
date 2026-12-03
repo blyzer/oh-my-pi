@@ -200,14 +200,15 @@ pub struct WorktreeMerge {
 	/// Structured conflicts that prevented the requested disposition.
 	pub conflicts:         Vec<pb::WorkspaceConflict>,
 	/// The pre-apply parent snapshot: restoring it returns the parent to its
-	/// state before the merge (ADR 0073 D6, O4). Always empty until S4.
+	/// state before the merge (ADR 0073 D6, O4). Empty until the apply reports
+	/// it.
 	pub recovery_snapshot: Option<Str>,
 	/// The paths of the plans that committed before the apply stopped (ADR 0073
-	/// D6, O4). Always empty until S4.
+	/// D6, O4). Empty until the apply reports it.
 	pub committed_plans:   Vec<Str>,
 	/// The kind-typed operations the merge planned, in apply order (ADR 0073
-	/// D6). A conflict anywhere blocks the whole apply. Until S4 applies links
-	/// and directories, the apply writes the plan's file operations only.
+	/// D6). A conflict anywhere blocks the whole apply. The apply writes only
+	/// the file operations until it lands links and directories (ADR 0073 S4).
 	pub plan:              MergePlan,
 }
 
@@ -1752,11 +1753,11 @@ fn create_detail(slot: Slot) -> Option<Str> {
 /// Builds the D8 kind-guard conflicts (ADR 0073 D8, slice S1) for one merge. It
 /// runs after the typed merge (`merge::merge_by_kind`) and before the Patch
 /// apply, and it skips every path the typed merge already reported. A base
-/// file the child lacks is a
-/// delete only when its path is confirmed absent in the child root, which also
-/// covers a regular file hidden by the child's ignore rules (O8). A path the
-/// child writes needs a free slot in the parent root, so the apply never writes
-/// through a parent link or below a parent file.
+/// file the child lacks is a delete only when its path is confirmed absent in
+/// the child root, which also covers a regular file hidden by the child's
+/// ignore rules (O8). A path the child writes needs a free slot in the parent
+/// root, so the apply never writes through a parent link or below a parent
+/// file.
 fn kind_guard_conflicts(
 	base: &Manifest,
 	parent: &Manifest,
