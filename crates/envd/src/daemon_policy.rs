@@ -283,6 +283,27 @@ mod tests {
 		assert_ne!(policy, from_con(&ctx, trust), "the path still keys the daemon");
 	}
 
+	/// The config root is one of the protected paths the daemon digest covers
+	/// (ADR 0072 D5; continuation-authority Amendment 3). Removing it changes
+	/// the policy, so a daemon that does not protect the root does not share
+	/// it.
+	#[test]
+	fn the_config_root_is_covered_by_the_daemon_digest() {
+		let Some(home) = omp_core::dirs::home_dir() else {
+			return;
+		};
+		let ctx = Ctx::new();
+		let trust = WorkspaceTrust::Untrusted;
+		let tools = ToolSettings::from_con(&ctx);
+		let shell = ShellSettings::from_con(&ctx);
+		let sandbox = SandboxSettings::from_con(&ctx);
+		let root = crate::exec_settings::protected_spelling(omp_core::dirs::config_dir(&home));
+		assert!(sandbox.protected_write_paths.contains(&root), "{root:?} is not protected");
+		let mut without = sandbox.clone();
+		without.protected_write_paths.retain(|path| path != &root);
+		assert_ne!(of(&sandbox, &tools, &shell, trust), of(&without, &tools, &shell, trust));
+	}
+
 	/// Distinct protected paths key distinct daemons even when their lossy
 	/// spellings coincide: two different invalid byte strings and a path that
 	/// holds U+FFFD all digest differently.
