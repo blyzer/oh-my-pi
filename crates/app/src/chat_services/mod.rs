@@ -186,7 +186,7 @@ impl Services for AppServices {
 		&self,
 		target: omp_chat::overlays::services::JobOutputTarget,
 	) -> omp_chat::overlays::services::ServiceResult<omp_chat::overlays::services::JobOutputFeed> {
-		Ok(job_output::start(&self.runtime, self.env.clone(), target))
+		Ok(job_output::start(&self.state.runtime, self.state.env.clone(), target))
 	}
 
 	fn settings_inventory(&self) -> ServiceResult<SettingsInventory> {
