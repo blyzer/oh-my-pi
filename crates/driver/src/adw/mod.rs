@@ -1279,6 +1279,49 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn adw_resume_refuses_a_changed_definition_before_any_phase_dispatches() {
+		let (project, definition) = two_phase_project();
+		let runs = project.path().join("runs");
+		fs::create_dir_all(&runs).expect("runs directory");
+		let id = "01JADWTEST0000000000000000";
+		let journal = runs.join(format!("{id}.oms"));
+		drop(RunLog::create(&journal, start(&definition)).expect("create"));
+		let recorded = RunLog::read(&journal).expect("read").len();
+
+		// The run started from the original text; editing the prompt changes the
+		// definition's digest, so resume must refuse before any phase dispatches.
+		fs::write(
+			project.path().join(WORKFLOWS_DIR).join("flow.toml"),
+			r#"name = "flow"
+
+[[phase]]
+name = "build"
+kind = "agent"
+prompt = "changed"
+
+[[phase]]
+name = "review"
+kind = "agent"
+prompt = "r"
+depends_on = ["build"]
+"#,
+		)
+		.expect("edit workflow");
+
+		let host = Scripted::new(project.path(), CONFINED);
+		let seen = std::sync::Arc::clone(&host.seen);
+		let refused = resume::resume(
+			resume_request(resume::RunRef::Id { runs_dir: &runs, id }, project.path(), true),
+			|_| opened(host, WorkspaceTrust::Trusted),
+			&CancellationToken::new(),
+		)
+		.await;
+		assert!(matches!(refused, Err(resume::ResumeError::DigestMismatch { .. })), "{refused:?}");
+		assert!(seen.lock().is_empty(), "a changed definition dispatches nothing");
+		assert_eq!(RunLog::read(&journal).expect("read").len(), recorded, "nothing is appended");
+	}
+
+	#[tokio::test]
 	async fn adw_resume_continues_a_halted_run_through_the_shared_path() {
 		let (project, definition) = two_phase_project();
 		let runs = project.path().join("runs");

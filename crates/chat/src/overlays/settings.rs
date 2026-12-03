@@ -2273,6 +2273,18 @@ impl SettingsPanel {
 				Err(_) => PanelEvent::Ignored,
 			},
 			Event::Action { act, value, .. } => self.prefs_action(act, value.as_deref()),
+			// A row the sheet selects moves the cursor, as a click does; nothing commits.
+			Event::Select { item, .. } if self.editor.is_none() => {
+				if self.select_convar(item).is_some() {
+					PanelEvent::Consumed
+				} else {
+					PanelEvent::Ignored
+				}
+			},
+			// Activating a row opens its control, as Enter does on the selected row.
+			Event::Activate { item, .. } => self.prefs_action(PREFS_EDIT, Some(item.as_str())),
+			// The sheet asks for the keys; the open panel already holds them.
+			Event::Focus { .. } => PanelEvent::Consumed,
 			_ => PanelEvent::Ignored,
 		}
 	}
@@ -3372,6 +3384,43 @@ mod tests {
 		);
 		assert!(panel.editor.is_none(), "closing the menu cancels the editor");
 		assert_eq!(panel.tsp_prefs_event(&action("close", None)), PanelEvent::Close);
+	}
+
+	#[test]
+	fn the_prefs_sheet_routes_select_activate_and_focus() {
+		let mut panel = SettingsPanel::from_rows(fixture(), &UiContext::default());
+		assert_eq!(panel.tsp_prefs_event(&action("page", Some("model"))), PanelEvent::Consumed);
+		let select = |item: &str| Event::Select {
+			sf:     Str::new_static("omp-screen"),
+			id:     Str::new_static(PREFS_ID),
+			item:   Str::new(item),
+			values: None,
+		};
+		let activate = |item: &str| Event::Activate {
+			sf:     Str::new_static("omp-screen"),
+			id:     Str::new_static(PREFS_ID),
+			item:   Str::new(item),
+			values: None,
+		};
+		let focus = Event::Focus { sf: Str::new_static("omp-screen"), id: Str::new_static(PREFS_ID) };
+
+		// Select moves the cursor to a shown row and commits nothing.
+		assert_eq!(panel.tsp_prefs_event(&select("internal_thinking_level")), PanelEvent::Consumed);
+		assert_eq!(panel.selected().map(|row| row.convar.as_str()), Some("internal_thinking_level"));
+		assert!(panel.editor.is_none());
+		assert_eq!(panel.tsp_prefs_event(&select("no_such_setting")), PanelEvent::Ignored);
+
+		// Activate opens the row's control, as Enter does.
+		panel.tsp_prefs_event(&activate("internal_thinking_level"));
+		assert!(panel.editor.is_some(), "activating a choice row opens its menu");
+
+		// Focus asks for the keys; the open panel keeps them and its editor.
+		assert_eq!(panel.tsp_prefs_event(&focus), PanelEvent::Consumed);
+		assert!(panel.editor.is_some());
+
+		// With an editor open, select is ignored so the open editor keeps its row.
+		assert_eq!(panel.tsp_prefs_event(&select("internal_thinking_level")), PanelEvent::Ignored);
+		assert_eq!(panel.selected().map(|row| row.convar.as_str()), Some("internal_thinking_level"));
 	}
 
 	#[test]

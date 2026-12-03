@@ -37,6 +37,7 @@ pub(crate) struct AstSearchAuthority {
 	read_sources:         ReadSourceAdapter,
 	resolvers:            Arc<ResolverTable<UrlResolver>>,
 	materialization_root: PathBuf,
+	site_extractors:      bool,
 }
 
 impl AstSearchAuthority {
@@ -46,12 +47,14 @@ impl AstSearchAuthority {
 		workspace: WorkspaceHost,
 		read_sources: ReadSourceAdapter,
 		resolvers: Arc<ResolverTable<UrlResolver>>,
+		site_extractors: bool,
 		state_dir: &Path,
 	) -> Self {
 		Self {
 			workspace,
 			read_sources,
 			resolvers,
+			site_extractors,
 			materialization_root: state_dir.join("ast-search"),
 		}
 	}
@@ -183,7 +186,7 @@ impl AstSearchAuthority {
 			.map_err(|_| ResolveFault::InvalidTarget { target: target.clone() })?
 			.ok_or_else(|| ResolveFault::InvalidTarget { target: target.clone() })?;
 		let raw = matches!(parsed.selector, ParsedSelector::Raw);
-		let rendered = web::read(&self.read_sources, &parsed.url, raw)
+		let rendered = web::read_with(&self.read_sources, &parsed.url, raw, self.site_extractors)
 			.await
 			.map_err(|error| match error {
 				web::types::WebError::ResponseTooLarge { .. } => {

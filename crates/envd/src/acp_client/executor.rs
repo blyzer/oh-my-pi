@@ -10,7 +10,10 @@
 //! - ACP has no sandbox parameter; the only mappable policy is
 //!   [`DelegatedPolicy::STRICTEST`].
 
-use std::{ffi::OsString, time::Duration};
+use std::{
+	ffi::{OsStr, OsString},
+	time::Duration,
+};
 
 use omp_contract::delegated::{
 	AuthStatus, Capabilities, DelegatedExecutor, ExecutorError, ExecutorId, Feature, FeatureSet,
@@ -20,6 +23,7 @@ use tokio::process::Command;
 
 use super::{
 	delegated_session::{AcpDelegatedSession, AcpProfile, AcpSessionConfig},
+	launch::{ApprovedProgram, LaunchFault},
 	policy::supported_policies,
 };
 use crate::{child_env::ChildEnv, child_tree::ChildTree};
@@ -46,6 +50,7 @@ pub struct AcpExecutor {
 	args:    Vec<OsString>,
 	cfg:     AcpSessionConfig,
 	env:     ChildEnv,
+	launch:  Option<Result<ApprovedProgram, LaunchFault>>,
 }
 
 impl AcpExecutor {
@@ -70,6 +75,7 @@ impl AcpExecutor {
 				profile:           AcpProfile::default(),
 			},
 			env:     ChildEnv::ambient(),
+			launch:  None,
 		}
 	}
 
@@ -98,6 +104,15 @@ impl AcpExecutor {
 		self
 	}
 
+	/// Gates the launch on an operator approval (see [`ApprovedProgram`]). A
+	/// program that was refused or missing at approval fails `probe` and `open`
+	/// with the matching error and is never spawned.
+	#[must_use]
+	pub fn with_launch(mut self, launch: Result<ApprovedProgram, LaunchFault>) -> Self {
+		self.launch = Some(launch);
+		self
+	}
+
 	/// Names this executor, so a host that runs several ACP CLIs (dsh, Devin,
 	/// Grok) can tell their sessions and journal entries apart.
 	#[must_use]
@@ -110,6 +125,34 @@ impl AcpExecutor {
 	#[must_use]
 	pub const fn executor_id() -> ExecutorId {
 		ExecutorId::new_static(EXECUTOR_NAME)
+	}
+}
+
+impl AcpExecutor {
+	/// The program to spawn, after the launch gate. With an approval, the file
+	/// is hashed again first; a changed or removed file is refused before
+	/// spawning. With no approval (direct embedders and tests) the program is
+	/// used as named.
+	async fn launch_program(&self) -> Result<&OsStr, ExecutorError> {
+		match &self.launch {
+			None => Ok(self.program.as_os_str()),
+			Some(Ok(approved)) => match approved.verify().await {
+				Ok(()) => Ok(approved.path().as_os_str()),
+				Err(fault) => Err(self.launch_error(fault)),
+			},
+			Some(Err(fault)) => Err(self.launch_error(*fault)),
+		}
+	}
+
+	fn launch_error(&self, fault: LaunchFault) -> ExecutorError {
+		match fault {
+			LaunchFault::Missing => {
+				ExecutorError::ExecutableMissing { executor: self.caps.executor.clone() }
+			},
+			LaunchFault::Refused(reason) => {
+				ExecutorError::LaunchRefused { executor: self.caps.executor.clone(), reason }
+			},
+		}
 	}
 }
 
@@ -155,7 +198,8 @@ impl DelegatedExecutor for AcpExecutor {
 	async fn probe(&self) -> Result<ProbeReport, ExecutorError> {
 		// Check that the program exists by attempting a zero-argument spawn
 		// and immediately killing it.
-		let mut cmd = Command::new(&self.program);
+		let program = self.launch_program().await?;
+		let mut cmd = Command::new(program);
 		cmd.args(&self.args).kill_on_drop(true);
 		self.env.apply_tokio(&mut cmd);
 		match cmd.spawn() {
@@ -174,7 +218,8 @@ impl DelegatedExecutor for AcpExecutor {
 		&'a self,
 		request: &'a SessionRequest,
 	) -> Result<(Self::Session, SessionInfo), ExecutorError> {
-		let mut cmd = Command::new(&self.program);
+		let program = self.launch_program().await?;
+		let mut cmd = Command::new(program);
 		cmd.args(&self.args);
 		self.env.apply_tokio(&mut cmd);
 		if !request.workdir.as_os_str().is_empty() {

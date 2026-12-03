@@ -1171,6 +1171,72 @@ fn prefs_switch(tern: &FakeTern, convar: &str) -> Option<bool> {
 		.as_bool()
 }
 
+/// The prefs sheet routes a row's `select` and `activate` (ADR 0041 phase 3):
+/// `select` moves the cursor to the row and commits nothing; `activate` acts on
+/// the row as Enter does, so a switch row toggles and reaches `config.cfg`.
+#[test]
+fn tsp_a_prefs_select_and_activate_route_to_the_row() {
+	const ROW: &str = "cl_show_progress";
+	let sandbox = Sandbox::new();
+	let config = sandbox.config_dir().join("config.cfg");
+	let mut tern = FakeTern::spawn(&sandbox, &Script::tern().with_kinds(&["prefs"]));
+	tern.until("composer mounted", |tern| tern.doc.contains("composer"));
+	tern.until("the hello reply", |tern| tern.hello_replies > 0);
+
+	tern.write(b"/settings");
+	tern.until("command typed", |tern| {
+		prop(&tern.doc, "composer", "text")
+			.and_then(|text| text.as_str().map(str::to_owned))
+			.is_some_and(|text| text.trim_end() == "/settings")
+	});
+	for _ in 0..4 {
+		tern.write(b"\r");
+		tern.settle(Duration::from_millis(700));
+		if tern.screen.is_some() {
+			break;
+		}
+	}
+	tern.until("settings as a prefs sheet on the cover", |tern| {
+		prefs_switch(tern, ROW) == Some(false)
+	});
+
+	let select = Event::Select {
+		sf:     Str::new_static(COVER),
+		id:     Str::new_static(PREFS),
+		item:   Str::new_static(ROW),
+		values: None,
+	};
+	tern.event(&select);
+	tern.settle(Duration::from_millis(700));
+	assert_eq!(prefs_switch(&tern, ROW), Some(false), "select commits nothing");
+	assert!(
+		!fs::read_to_string(&config)
+			.unwrap_or_default()
+			.lines()
+			.any(|line| line.trim() == format!("{ROW} true")),
+		"select writes nothing to config.cfg"
+	);
+
+	let activate = Event::Activate {
+		sf:     Str::new_static(COVER),
+		id:     Str::new_static(PREFS),
+		item:   Str::new_static(ROW),
+		values: None,
+	};
+	tern.event(&activate);
+	tern.until("activate toggles the row and writes config.cfg", |tern| {
+		prefs_switch(tern, ROW) == Some(true)
+			&& fs::read_to_string(&config)
+				.unwrap_or_default()
+				.lines()
+				.any(|line| line.trim() == format!("{ROW} true"))
+	});
+
+	tern.write(b"\x1b");
+	tern.until("cover closed with the panel", |tern| tern.screen.is_none());
+	assert!(tern.rejected.is_empty(), "Tern rejected ops: {:?}\n{}", tern.rejected, tern.report());
+}
+
 /// The settings panel as a native `prefs` sheet (ADR 0041 phase 3): a Tern
 /// that draws `prefs` gets the sheet on the screen cover, and a `change` from
 /// it commits through the cell UI's path, so the setting reaches the user

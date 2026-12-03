@@ -24,6 +24,17 @@ pub enum ExitFact {
 	Unknown,
 }
 
+/// Why a launch program may not run, decided before anything is spawned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchRefusal {
+	/// The program is an interpreter or shell; it runs whatever it is handed.
+	Interpreter,
+	/// The file's digest differs from the one taken at approval.
+	DigestChanged,
+	/// The file could not be read to check it.
+	Unreadable,
+}
+
 /// Why one frame of the CLI's output could not be decoded.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FrameFault {
@@ -265,6 +276,14 @@ pub enum ExecutorError {
 		supplied:  Hash32,
 		/// Digest of what the backend reports having delivered.
 		forwarded: Hash32,
+	},
+	/// The launch program was refused before it was spawned.
+	#[error("`{executor}` launch refused: {reason:?}")]
+	LaunchRefused {
+		/// The executor.
+		executor: ExecutorId,
+		/// Why the program may not run.
+		reason:   LaunchRefusal,
 	},
 	/// The session was already closed.
 	#[error("`{executor}` session is closed")]

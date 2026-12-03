@@ -27,8 +27,8 @@ use omp_tools::read::{
 	SnapshotRecord, SourceKind, SourceStat,
 	markit::Conversion,
 	web::types::{
-		CachedDocument, DocumentCacheLocation, DocumentCacheRequest, HttpClient, HttpRequest,
-		HttpResponse, MAX_BYTES, USER_AGENTS, WebError,
+		CachedDocument, DocumentCacheLocation, DocumentCacheRequest, HttpClient, HttpPostRequest,
+		HttpRequest, HttpResponse, MAX_BYTES, USER_AGENTS, WebError,
 	},
 };
 use omp_walker::{FileType, WalkDetail, WalkOrder, WalkRequest};
@@ -59,6 +59,11 @@ use reqwest::redirect;
 use thiserror::Error;
 use tokio::task;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest POST request body the transport sends. ADR 0055 D2 names no figure;
+/// this bound is a judgement. The planned POST reader (VS Code Marketplace,
+/// `filterType: 7`) sends one small JSON query. A later reader that needs more
+/// raises this bound in the same change that adds it.
+const MAX_POST_BODY_BYTES: usize = 64 * 1024;
 static MEDIA_COMMIT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Failure while committing one extracted document-media directory.
@@ -158,6 +163,16 @@ impl SystemHttpClient {
 			.map_err(|_| WebError::request("request timed out after 30s"))?
 	}
 
+	/// Sends one POST: no retry, no user-agent rotation, no redirect, no cache.
+	async fn post_request(&self, request: HttpPostRequest) -> Result<HttpResponse, WebError> {
+		let mut authored_url = Url::parse(&request.url).map_err(invalid_url_fault)?;
+		validate_http_url(&authored_url)?;
+		authored_url.set_fragment(None);
+		time::timeout(HTTP_TIMEOUT, post_once(&authored_url, request))
+			.await
+			.map_err(|_| WebError::request("request timed out after 30s"))?
+	}
+
 	async fn request_with_retries(
 		&self,
 		authored_url: Url,
@@ -232,6 +247,59 @@ impl HttpClient for SystemHttpClient {
 	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
 		self.request(request)
 	}
+
+	fn post(
+		&self,
+		request: HttpPostRequest,
+	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
+		self.post_request(request)
+	}
+}
+
+/// Performs the single POST attempt behind `SystemHttpClient::post`.
+async fn post_once(url: &Url, request: HttpPostRequest) -> Result<HttpResponse, WebError> {
+	if request.body.len() > MAX_POST_BODY_BYTES {
+		return Err(request_fault("request body", format!("exceeds {MAX_POST_BODY_BYTES} bytes")));
+	}
+	let max_bytes = request.max_bytes.min(MAX_BYTES);
+	let headers = post_headers(&request)?;
+	let client = omp_http::no_redirect_client();
+	let response = client
+		.post(url.as_str())
+		.headers(headers)
+		.body(request.body)
+		.send()
+		.await
+		.map_err(WebError::request)?;
+	let final_url = Str::new(response.url().as_str());
+	let status = response.status();
+	if status.is_redirection() {
+		return Err(WebError::HttpStatus { url: final_url, status: status.as_u16() });
+	}
+	let headers = response.headers().clone();
+	let body = read_bounded(response, max_bytes).await?;
+	Ok(build_http_response(final_url, status.as_u16(), headers, body))
+}
+
+/// Builds POST headers: caller headers, then the fixed transport defaults
+/// where the caller set none. POST sends no HTML accept headers.
+fn post_headers(request: &HttpPostRequest) -> Result<HeaderMap, WebError> {
+	let mut headers = parse_request_headers(&request.headers)?;
+	if headers.contains_key(USER_AGENT) {
+		return Err(request_fault("invalid request header", "user-agent is fixed by the transport"));
+	}
+	headers.insert(USER_AGENT, HeaderValue::from_static(omp_core::USER_AGENT));
+	if !headers.contains_key(ACCEPT_ENCODING) {
+		headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+	}
+	if !headers.contains_key(CONTENT_TYPE)
+		&& let Some(content_type) = &request.content_type
+	{
+		let value = HeaderValue::from_str(content_type.as_str())
+			.map_err(|error| request_fault("invalid content type", error))?;
+		headers.insert(CONTENT_TYPE, value);
+	}
+	Ok(headers)
 }
 
 fn validate_http_url(url: &Url) -> Result<(), WebError> {
@@ -573,6 +641,13 @@ impl HttpClient for ReadSourceAdapter {
 		request: HttpRequest,
 	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
 		self.http.get(request)
+	}
+
+	fn post(
+		&self,
+		request: HttpPostRequest,
+	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
+		self.http.post(request)
 	}
 
 	async fn document_cache_get(&self, request: DocumentCacheRequest) -> Option<CachedDocument> {

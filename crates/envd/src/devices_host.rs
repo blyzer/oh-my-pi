@@ -1461,6 +1461,7 @@ mod tests {
 			omp_tools::ast_grep::tool(workspace, omp_tools::grep::SearchPolicy {
 				fetch_enabled:      true,
 				credentialed_fetch: true,
+				site_extractors:    false,
 			}),
 		);
 		let (host, _registry) =

@@ -554,6 +554,20 @@ depends_on = ["a"]
 		assert_eq!(def.digest(), expected);
 	}
 
+	/// Golden vector: the digest a run journals in `RunStart::workflow_digest`.
+	/// It is the SHA-256 of the raw definition text. ADR 0051 S2 names a
+	/// canonical `adw-def/1` encoding that is not built; changing this value
+	/// changes every recorded run digest, so every run journaled before the
+	/// change would refuse to resume.
+	#[test]
+	fn workflow_digest_golden_vector_pins_the_journaled_value() {
+		let project = tempfile::tempdir().expect("project");
+		let content = "[[phase]]\nname = \"x\"\nkind = \"agent\"\nprompt = \"do it\"\n";
+		write(project.path(), "flow", content);
+		let def = load(project.path(), "flow").expect("load");
+		assert_eq!(def.digest(), "a1f50af3d7fd4130ddeea533a1809d85a40d5f44f4c143265827b413d2d3e3e8");
+	}
+
 	#[test]
 	fn native_verification_is_an_explicit_code_provider_with_bounded_defaults() {
 		let project = tempfile::tempdir().unwrap();

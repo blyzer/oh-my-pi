@@ -98,13 +98,17 @@ pub struct SearchPolicy {
 	/// maxima ([`ToolSpec::effects`]); a call whose resolver reports a
 	/// credentialed fetch a maximum withholds is refused, never run.
 	pub credentialed_fetch: bool,
+	/// `sv_read_site_extractors`: offer URL roots to the deterministic site
+	/// extractors before the generic fetch, as `read` does, so grep and
+	/// ast_grep see the same text as read.
+	pub site_extractors:    bool,
 }
 
 impl Default for SearchPolicy {
 	/// URL roots enabled, as `tools.fetch.enabled` defaults; no credentialed
 	/// resolvers, as a host-free workspace has none.
 	fn default() -> Self {
-		Self { fetch_enabled: true, credentialed_fetch: false }
+		Self { fetch_enabled: true, credentialed_fetch: false, site_extractors: false }
 	}
 }
 

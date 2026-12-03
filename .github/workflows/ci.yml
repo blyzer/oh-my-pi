@@ -64,6 +64,7 @@ jobs:
       p7_linux: ${{ steps.paths.outputs.p7_linux }}
       remote_linux: ${{ steps.paths.outputs.remote_linux }}
       macos_controls: ${{ steps.paths.outputs.macos_controls }}
+      tla_model: ${{ steps.paths.outputs.tla_model }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Select checks from changed paths and their dependencies
@@ -288,6 +289,19 @@ jobs:
         env:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_ORG_API_KEY }}
         run: scripts/remote-verify.sh ci-runtime-spec
+
+  # ADR 0034: TLC model-checks the elastic-slots specs (docs/adr/0034). Pinned jar,
+  # verified by SHA-256 in scripts/check-tla-models.sh. Not a required check yet.
+  tla_model:
+    name: TLA+ model check (ADR 0034 elastic slots)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.tla_model != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Model-check ElasticSlots and its bridge configuration with pinned TLC
+        run: scripts/check-tla-models.sh
 
   # ADR 0049 D5: wave-1 first-party extensions against frozen omp.* (stdlib + stubs).
   # Informational — not listed in .github/rulesets/omp2-protected.json required checks.

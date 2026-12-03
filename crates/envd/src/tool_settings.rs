@@ -456,6 +456,9 @@ pub struct ToolSettings {
 	pub read_summarize: bool,
 	/// Include source line numbers in text reads.
 	pub read_line_numbers: bool,
+	/// Offer web reads to the deterministic site extractors before the generic
+	/// fetch.
+	pub read_site_extractors: bool,
 	/// Context lines before each grep match.
 	pub grep_context_before: u16,
 	/// Context lines after each grep match.
@@ -512,6 +515,7 @@ impl Default for ToolSettings {
 			read_max_bytes: 1024 * 1024,
 			read_summarize: true,
 			read_line_numbers: false,
+			read_site_extractors: false,
 			grep_context_before: 1,
 			grep_context_after: 3,
 			eval_interpreters: BTreeMap::new(),
@@ -575,6 +579,7 @@ impl ToolSettings {
 			read_max_bytes: SV_TOOLS_READ_MAX_BYTES.get(ctx) as u64,
 			read_summarize: SV_TOOLS_READ_SUMMARIZE.get(ctx),
 			read_line_numbers: SV_TOOLS_READ_LINE_NUMBERS.get(ctx),
+			read_site_extractors: omp_tools::settings::SV_READ_SITE_EXTRACTORS.get(ctx),
 			grep_context_before: SV_TOOLS_GREP_CONTEXT_BEFORE.get(ctx),
 			grep_context_after: SV_TOOLS_GREP_CONTEXT_AFTER.get(ctx),
 			eval_interpreters: string_map(SV_TOOLS_EVAL_INTERPRETERS.get(ctx)),

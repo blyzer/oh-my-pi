@@ -1423,7 +1423,8 @@ mod tests {
 	fn url_roots_are_the_only_fetches_and_follow_the_fetch_policy() {
 		let anonymous = Some(FetchEffects { credentials: false });
 		for fetch_enabled in [true, false] {
-			let policy = SearchPolicy { fetch_enabled, credentialed_fetch: true };
+			let policy =
+				SearchPolicy { fetch_enabled, credentialed_fetch: true, site_extractors: false };
 			let tool = tool(CountingResolver::default(), policy);
 			assert_eq!(
 				tool.spec().effects,
@@ -1463,6 +1464,7 @@ mod tests {
 		let disabled = tool(resolver.clone(), SearchPolicy {
 			fetch_enabled:      false,
 			credentialed_fetch: true,
+			site_extractors:    false,
 		});
 		let (feed, incoming) = IncomingParams::channel();
 		feed

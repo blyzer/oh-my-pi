@@ -170,6 +170,10 @@ class Disconnected(EnvError):
     """The DATA transport closed permanently."""
 
 
+class OutcomeUnknown(Disconnected):
+    """A request was in flight when its transport dropped. The daemon may or may not have applied it; it was never replayed."""
+
+
 class StreamLost(EnvError):
     """A correlated event stream lost continuity."""
 
@@ -2262,6 +2266,7 @@ __all__ = (
     "DirectFilesystemDenied",
     "DirectFilesystemGrant",
     "Disconnected",
+    "OutcomeUnknown",
     "Doc",
     "EffectsNotAuthorized",
     "Entry",

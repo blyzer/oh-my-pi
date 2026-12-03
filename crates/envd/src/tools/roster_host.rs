@@ -676,6 +676,9 @@ impl<'a> EnvironmentHost<'a> {
 				self.documents.clone(),
 				self.read_sources.clone().expect("read sources"),
 				Arc::clone(self.resolvers.as_ref().expect("url resolvers")),
+				self
+					.search_policy
+					.is_some_and(|policy| policy.site_extractors),
 			));
 		}
 		self.search.clone().expect("workspace search")
@@ -1040,6 +1043,7 @@ impl EnvironmentInstall for EnvironmentHost<'_> {
 			self.workspace.clone(),
 			self.read_sources.clone().expect("read sources"),
 			Arc::clone(self.resolvers.as_ref().expect("url resolvers")),
+			policy.site_extractors,
 			self.state_dir,
 		);
 		self.register(omp_tools::ast_grep::tool(ast_search, policy), row)

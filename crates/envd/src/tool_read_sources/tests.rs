@@ -14,7 +14,7 @@ use http::{
 	HeaderValue, StatusCode,
 	header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RETRY_AFTER, USER_AGENT},
 };
-use http_body_util::{Full, StreamBody};
+use http_body_util::{BodyExt as _, Full, StreamBody};
 use hyper::{
 	Request, Response,
 	body::{Frame, Incoming},
@@ -23,9 +23,16 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time};
+use tokio::{io::duplex, net::TcpListener, sync::oneshot, task::JoinHandle, time};
 
 use super::*;
+use crate::{
+	docserver::{
+		Environment, ServerConfig,
+		connection::{ConnectionConfig, serve_connection},
+	},
+	document_cache::project_document_cache,
+};
 
 #[test]
 fn document_media_commit_publishes_files_and_rewrites_placeholders() {
@@ -381,6 +388,259 @@ async fn rejects_a_chunked_fifty_one_mibibyte_response_at_the_hard_cap() {
 		.expect_err("51 MiB chunked response must fail");
 	server.abort();
 	assert_eq!(error, WebError::ResponseTooLarge { max_bytes: MAX_BYTES });
+}
+
+/// One request as the recording server received it.
+#[derive(Clone, Debug)]
+struct Recorded {
+	method:  String,
+	path:    String,
+	headers: http::HeaderMap,
+	body:    Bytes,
+}
+
+fn header(recorded: &Recorded, name: &str) -> Option<String> {
+	recorded
+		.headers
+		.get(name)
+		.and_then(|value| value.to_str().ok())
+		.map(str::to_owned)
+}
+
+/// Like `serve`, but reads each request body and records the request first.
+async fn serve_recording(
+	respond: impl Fn(&Recorded) -> Response<Full<Bytes>> + Send + Sync + 'static,
+) -> (TestServer, Arc<Mutex<Vec<Recorded>>>) {
+	let listener = TcpListener::bind(("127.0.0.1", 0))
+		.await
+		.expect("bind recording server");
+	let address = listener.local_addr().expect("read recording address");
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let respond = Arc::new(respond);
+	let accepted = Arc::clone(&seen);
+	let task = tokio::spawn(async move {
+		loop {
+			let Ok((stream, _)) = listener.accept().await else {
+				break;
+			};
+			let seen = Arc::clone(&accepted);
+			let respond = Arc::clone(&respond);
+			tokio::spawn(async move {
+				let service = service_fn(move |request: Request<Incoming>| {
+					let seen = Arc::clone(&seen);
+					let respond = Arc::clone(&respond);
+					async move {
+						let (parts, body) = request.into_parts();
+						let body = body
+							.collect()
+							.await
+							.map(|collected| collected.to_bytes())
+							.unwrap_or_default();
+						let recorded = Recorded {
+							method: parts.method.to_string(),
+							path: parts.uri.path().to_owned(),
+							headers: parts.headers,
+							body,
+						};
+						let response = respond(&recorded);
+						seen.lock().push(recorded);
+						Ok::<_, Infallible>(response)
+					}
+				});
+				let _ = http1::Builder::new()
+					.serve_connection(TokioIo::new(stream), service)
+					.await;
+			});
+		}
+	});
+	(TestServer { base: format!("http://{address}"), task }, seen)
+}
+
+fn plain(status: StatusCode, body: &'static [u8]) -> Response<Full<Bytes>> {
+	Response::builder()
+		.status(status)
+		.body(Full::new(Bytes::from_static(body)))
+		.expect("plain response")
+}
+
+#[tokio::test]
+async fn post_sends_one_request_with_its_body_headers_and_fixed_user_agent() {
+	let (server, seen) = serve_recording(|_| plain(StatusCode::OK, b"accepted")).await;
+	let request = HttpPostRequest::new(format!("{}/api", server.base), "{\"q\":1}")
+		.with_content_type("application/json")
+		.with_header("x-trace", "one");
+	let response = SystemHttpClient::new()
+		.post(request)
+		.await
+		.expect("post succeeds");
+
+	assert_eq!(response.status, 200);
+	assert_eq!(response.body, Bytes::from_static(b"accepted"));
+	let seen = seen.lock();
+	assert_eq!(seen.len(), 1);
+	assert_eq!(seen[0].method, "POST");
+	assert_eq!(seen[0].path, "/api");
+	assert_eq!(seen[0].body, Bytes::from_static(b"{\"q\":1}"));
+	assert_eq!(header(&seen[0], "content-type").as_deref(), Some("application/json"));
+	assert_eq!(header(&seen[0], "x-trace").as_deref(), Some("one"));
+	assert_eq!(header(&seen[0], "user-agent").as_deref(), Some(omp_core::USER_AGENT));
+	assert_eq!(header(&seen[0], "accept-encoding").as_deref(), Some("identity"));
+	assert!(header(&seen[0], "accept-language").is_none());
+}
+
+#[tokio::test]
+async fn read_source_adapter_forwards_post_method_body_and_headers() {
+	let (server, seen) = serve_recording(|_| plain(StatusCode::OK, b"forwarded")).await;
+	let directory = tempfile::tempdir().expect("workspace");
+	let root = fs::canonicalize(directory.path()).expect("canonical workspace");
+	let environment = Environment::new(ServerConfig::new(root.as_path()).expect("docserver config"))
+		.expect("document authority");
+	let (client_stream, server_stream) = duplex(256 * 1024);
+	tokio::spawn(serve_connection(environment, server_stream, ConnectionConfig::default()));
+	let documents = DocumentHost::connect(client_stream)
+		.await
+		.expect("document hello");
+	let workspace = WorkspaceHost::open(&root).expect("workspace host");
+	let adapter =
+		ReadSourceAdapter::new(documents, workspace, project_document_cache(root.as_path()));
+	let request = HttpPostRequest::new(format!("{}/forward", server.base), "payload")
+		.with_content_type("text/plain")
+		.with_header("x-forward", "yes");
+
+	let response = adapter.post(request).await.expect("adapter post");
+
+	assert_eq!(response.body, Bytes::from_static(b"forwarded"));
+	let seen = seen.lock();
+	assert_eq!(seen.len(), 1);
+	assert_eq!(seen[0].method, "POST");
+	assert_eq!(seen[0].path, "/forward");
+	assert_eq!(seen[0].body, Bytes::from_static(b"payload"));
+	assert_eq!(header(&seen[0], "content-type").as_deref(), Some("text/plain"));
+	assert_eq!(header(&seen[0], "x-forward").as_deref(), Some("yes"));
+}
+
+#[tokio::test]
+async fn post_returns_a_redirect_status_without_following_it() {
+	let (server, seen) = serve_recording(|request| match request.path.as_str() {
+		"/start" => Response::builder()
+			.status(StatusCode::TEMPORARY_REDIRECT)
+			.header(LOCATION, "/elsewhere")
+			.body(Full::new(Bytes::new()))
+			.expect("redirect response"),
+		_ => plain(StatusCode::OK, b"followed"),
+	})
+	.await;
+
+	let error = SystemHttpClient::new()
+		.post(HttpPostRequest::new(format!("{}/start", server.base), "payload"))
+		.await
+		.expect_err("a POST redirect is refused");
+
+	assert!(matches!(error, WebError::HttpStatus { status: 307, .. }), "{error:?}");
+	let paths: Vec<String> = seen.lock().iter().map(|r| r.path.clone()).collect();
+	assert_eq!(paths, ["/start"], "the redirect target is never requested");
+}
+
+#[tokio::test]
+async fn post_is_single_shot_even_when_the_server_rate_limits() {
+	let (server, seen) = serve_recording(|_| {
+		Response::builder()
+			.status(StatusCode::TOO_MANY_REQUESTS)
+			.header(RETRY_AFTER, "0")
+			.body(Full::new(Bytes::from_static(b"slow down")))
+			.expect("rate limit response")
+	})
+	.await;
+
+	let response = SystemHttpClient::new()
+		.post(HttpPostRequest::new(format!("{}/limited", server.base), "x"))
+		.await
+		.expect("a status is a response, not a retry");
+
+	assert_eq!(response.status, 429);
+	assert_eq!(seen.lock().len(), 1, "a POST is never retried");
+}
+
+#[tokio::test]
+async fn post_enforces_the_response_size_bound() {
+	let server = serve(|_| plain(StatusCode::OK, &[b'x'; 64])).await;
+
+	let error = SystemHttpClient::new()
+		.post(HttpPostRequest::new(format!("{}/big", server.base), "x").with_max_bytes(8))
+		.await
+		.expect_err("oversize response is refused");
+
+	assert_eq!(error, WebError::ResponseTooLarge { max_bytes: 8 });
+}
+
+#[tokio::test]
+async fn post_is_not_cached_by_url() {
+	let (server, seen) = serve_recording(|request| {
+		Response::builder()
+			.status(StatusCode::OK)
+			.body(Full::new(request.body.clone()))
+			.expect("echo response")
+	})
+	.await;
+	let client = SystemHttpClient::new();
+	let url = format!("{}/same", server.base);
+
+	let first = client
+		.post(HttpPostRequest::new(url.clone(), "first"))
+		.await
+		.expect("first post");
+	let second = client
+		.post(HttpPostRequest::new(url, "second"))
+		.await
+		.expect("second post");
+
+	assert_eq!(first.body, Bytes::from_static(b"first"));
+	assert_eq!(second.body, Bytes::from_static(b"second"));
+	assert_eq!(seen.lock().len(), 2, "both POSTs reach the server");
+}
+
+#[tokio::test]
+async fn post_refuses_a_request_body_over_the_bound_before_connecting() {
+	// Port 9 (discard) must never be reached: the size check runs first.
+	let body = "x".repeat(MAX_POST_BODY_BYTES + 1);
+	let error = SystemHttpClient::new()
+		.post(HttpPostRequest::new("http://127.0.0.1:9/never", body))
+		.await
+		.expect_err("oversize request body is refused");
+
+	assert!(
+		error
+			.to_string()
+			.contains(&format!("exceeds {MAX_POST_BODY_BYTES} bytes")),
+		"{error:?}"
+	);
+}
+
+#[tokio::test]
+async fn post_refuses_a_caller_user_agent_because_the_transport_fixes_it() {
+	let error = SystemHttpClient::new()
+		.post(
+			HttpPostRequest::new("http://127.0.0.1:9/never", "x").with_header("user-agent", "custom"),
+		)
+		.await
+		.expect_err("caller user-agent is refused");
+
+	assert!(
+		error
+			.to_string()
+			.contains("user-agent is fixed by the transport"),
+		"{error:?}"
+	);
+}
+
+#[tokio::test]
+async fn post_refuses_non_http_urls_before_connecting() {
+	let error = SystemHttpClient::new()
+		.post(HttpPostRequest::new("ftp://fixture.invalid/x", "b"))
+		.await
+		.expect_err("non-HTTP scheme is refused");
+
+	assert!(matches!(error, WebError::InvalidUrl(_)), "{error:?}");
 }
 
 struct DropProbeStream {

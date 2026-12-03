@@ -101,7 +101,7 @@ Update the section, `STATUS.md`, and `TASKS.md` in the same change that moves th
 - [0036](0036-python-for-extensions.md) — Embedded Python for extensions, `@remote`, and `Eval`
 - [0042](0042-apple-pcc-integration.md) — Apple PCC extends the existing Apple Foundation Models boundary
 - [0043](0043-native-cli-integration.md) — Native provider CLIs are delegated agent executors, not direct model transports
-- [0044](0044-presentation-surface-and-agent-boundaries.md) — Proposed presentation, surface, and inter-agent boundaries
+- [0044](0044-presentation-surface-and-agent-boundaries.md) — Presentation, surface, and inter-agent boundaries
 - [0045](0045-envd-responsibility-boundaries.md) — Proposed envd responsibility boundaries
 - [0046](0046-recover-v1-extensibility-without-centralization.md) — Recover v1 extension properties without routing every feature through envd
 - [0047](0047-agent-build-execution-model.md) — Agents build through a capability-shaped `omp-exec`

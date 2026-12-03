@@ -2514,7 +2514,8 @@ pub struct AuthGatewayArgs {
 pub enum AuthGatewayCommand {
 	/// Start the bearer-authenticated TCP forward proxy.
 	Serve {
-		/// TCP bind address.
+		/// TCP bind address. Loopback only (127.0.0.0/8 or ::1): non-loopback
+		/// addresses are refused until a TLS listener exists.
 		#[arg(long, default_value = "127.0.0.1:4000", value_name = "HOST:PORT")]
 		bind: SocketAddr,
 	},

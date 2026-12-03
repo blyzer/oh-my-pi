@@ -321,11 +321,14 @@ Phase 3 done:
   v1. P7 `tsp_a_prefs_change_commits_the_setting_like_the_cell_ui`. The status band carries
   thinking effort as an `effort` seg, falling back to a four-step `blocks` meter and then to
   text. A click cycles the level (`thinking.cycle`).
+- `select`, `activate` and `focus` events on the `prefs` sheet route to the same panel paths as a
+  click and Enter: `select` moves the cursor and commits nothing, `activate` opens the row's control,
+  `focus` is acknowledged. Unit test `the_prefs_sheet_routes_select_activate_and_focus`; P7
+  `tsp_a_prefs_select_and_activate_route_to_the_row`.
 
 Phase 3 not done:
 - `aside` docking. v1 docks the `prefs` sheet in `layer` when Tern advertises `aside`; omp
   always uses the screen cover;
-- `select`, `activate` and `focus` events on the `prefs` sheet are not routed;
 - no P7 proof covers `effort`, because the sandbox model reports no reasoning. Unit tests against
   the reference applier cover it;
 - a P7 run on the merged prefs branch twice failed one test with "chat did not quit": the
