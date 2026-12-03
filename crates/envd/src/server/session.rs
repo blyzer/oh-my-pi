@@ -567,6 +567,7 @@ impl EnvServer {
 			user_config_root: Some(document_user_config_root()?),
 			claude_plugins: Arc::clone(&bridges.content.claude_plugins),
 			workspace_trust,
+			protected_writes: protected_write_paths.clone(),
 		};
 		let server_build = Str::from(omp_env::build_id::current());
 		let (documents, mut document_authority) = connect_or_start_docserver(

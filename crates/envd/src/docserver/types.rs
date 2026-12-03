@@ -757,11 +757,16 @@ impl ServerConfig {
 		Arc::clone(&self.protected_writes)
 	}
 
-	/// Replaces the protected set, so a test can place a protected location
-	/// inside the Environment root.
-	#[cfg(test)]
-	pub(crate) fn with_protected_writes(mut self, paths: &[PathBuf]) -> Self {
-		self.protected_writes = paths.into();
+	/// Adds `paths` to the protected set; the set only grows. A session adds its
+	/// own list here, so the document owner refuses what the session refuses.
+	pub(crate) fn extend_protected_writes(mut self, paths: &[PathBuf]) -> Self {
+		let mut merged = self.protected_writes.to_vec();
+		for path in paths {
+			if !merged.contains(path) {
+				merged.push(path.clone());
+			}
+		}
+		self.protected_writes = merged.into();
 		self
 	}
 

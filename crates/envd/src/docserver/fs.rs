@@ -3037,7 +3037,7 @@ mod tests {
 		fs::create_dir(real.join("config-sibling")).expect("sibling folder");
 		let config = ServerConfig::new(&real)
 			.expect("server config")
-			.with_protected_writes(std::slice::from_ref(&config_root));
+			.extend_protected_writes(std::slice::from_ref(&config_root));
 		let filesystem = LocalFs::new(&config).expect("local filesystem");
 		let expected = present_expectation(&filesystem, &config_file);
 		let Err(Error::Io { source, .. }) =

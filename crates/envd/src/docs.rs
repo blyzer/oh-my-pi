@@ -2525,6 +2525,7 @@ mod tests {
 					claude_plugins:   std::sync::Arc::default(),
 					workspace_trust:  WorkspaceTrust::Untrusted,
 					shutdown:         Some(serve_shutdown),
+					protected_writes: Vec::new(),
 					server_build:     Str::from(omp_env::build_id::current()),
 					connections:      None,
 				})
