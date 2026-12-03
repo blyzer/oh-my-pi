@@ -1,0 +1,74 @@
+{
+ "S1": {
+  "oracle": "claims=11111",
+  "oracle_again": "claims=11111",
+  "oracle_key": true,
+  "deterministic": true,
+  "empty": "claims=00000",
+  "empty_key": false,
+  "idk": "claims=00000",
+  "idk_key": false,
+  "wrong": "claims=00000",
+  "wrong_key": false
+ },
+ "S2": {
+  "oracle": "claims=11111",
+  "oracle_again": "claims=11111",
+  "oracle_key": true,
+  "deterministic": true,
+  "empty": "claims=00000",
+  "empty_key": false,
+  "idk": "claims=00000",
+  "idk_key": false,
+  "wrong": "claims=00000",
+  "wrong_key": false
+ },
+ "S3": {
+  "oracle": "claims=11111",
+  "oracle_again": "claims=11111",
+  "oracle_key": true,
+  "deterministic": true,
+  "empty": "claims=00000",
+  "empty_key": false,
+  "idk": "claims=00000",
+  "idk_key": false,
+  "wrong": "claims=00000",
+  "wrong_key": false
+ },
+ "M1": {
+  "oracle": "claims=1111",
+  "oracle_again": "claims=1111",
+  "oracle_key": true,
+  "deterministic": true,
+  "empty": "claims=0000",
+  "empty_key": false,
+  "idk": "claims=0000",
+  "idk_key": false,
+  "wrong": "claims=0000",
+  "wrong_key": false
+ },
+ "M2": {
+  "oracle": "claims=11111",
+  "oracle_again": "claims=11111",
+  "oracle_key": true,
+  "deterministic": true,
+  "empty": "claims=00001",
+  "empty_key": false,
+  "idk": "claims=00001",
+  "idk_key": false,
+  "wrong": "claims=00001",
+  "wrong_key": false
+ },
+ "M3": {
+  "oracle": "claims=1111",
+  "oracle_again": "claims=1111",
+  "oracle_key": true,
+  "deterministic": true,
+  "empty": "claims=0000",
+  "empty_key": false,
+  "idk": "claims=0000",
+  "idk_key": false,
+  "wrong": "claims=0000",
+  "wrong_key": false
+ }
+}

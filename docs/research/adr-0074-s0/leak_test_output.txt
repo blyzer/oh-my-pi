@@ -1,0 +1,5 @@
+scrub_on_hostile_stub_anthropic_judge exit 0 stub stats {"anthropic_key_ok": 50, "anthropic_key_bad": 0, "gemini_key_ok": 0, "gemini_key_bad": 0, "beta_seen": 18, "requests": 50, "errors_echoed": 12}
+scrub_off_clean_stub_anthropic_judge exit 0 stub stats {"anthropic_key_ok": 59, "anthropic_key_bad": 0, "gemini_key_ok": 0, "gemini_key_bad": 0, "beta_seen": 22, "requests": 59, "errors_echoed": 0}
+scrub_on_hostile_stub_gemini_judge exit 0 stub stats {"anthropic_key_ok": 39, "anthropic_key_bad": 0, "gemini_key_ok": 11, "gemini_key_bad": 0, "beta_seen": 21, "requests": 50, "errors_echoed": 10}
+files searched: 9 leaks: 0
+RESULT PASS

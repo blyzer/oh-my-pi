@@ -1,0 +1,3364 @@
+{
+ "note": "Raw per-run numbers for ADR 0074 S0. No answer text, no headers, no keys. Rows with source=out_m3 replace the four 4096-token-truncated M3 rows of source=out for arms A0, A1, A1f, A2 (kept below with source=out and discarded=true).",
+ "prices_usd_per_mtok": {
+  "claude-sonnet-5-5": {
+   "in": 2.0,
+   "cache_write_5m": 2.5,
+   "cache_read": 0.1,
+   "out": 10.0
+  },
+  "claude-opus-5-5": {
+   "in": 4.0,
+   "cache_write_5m": 5.0,
+   "cache_read": 0.2,
+   "out": 20.0
+  },
+  "claude-haiku-5-5": {
+   "in": 0.1,
+   "out": 0.5
+  }
+ },
+ "rows": [
+  {
+   "task": "C1",
+   "arm": "A1s",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 6.804396874998929,
+   "exec_usage": {
+    "input_tokens": 2413,
+    "output_tokens": 992,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.014746,
+   "cost_adv": 0.0,
+   "cost": 0.014746,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 2112,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S2",
+   "arm": "A1s",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 10.867514249999658,
+   "exec_usage": {
+    "input_tokens": 1767,
+    "output_tokens": 1185,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.015384,
+   "cost_adv": 0.0,
+   "cost": 0.015384,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005829
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 2767,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C1",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 7.409169874998042,
+   "exec_usage": {
+    "input_tokens": 826,
+    "output_tokens": 1120,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.012852,
+   "cost_adv": 0.0,
+   "cost": 0.012852,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2232,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S2",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 11.524920666997787,
+   "exec_usage": {
+    "input_tokens": 180,
+    "output_tokens": 1361,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.01397,
+   "cost_adv": 0.0,
+   "cost": 0.01397,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005352
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2567,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S2",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 12.922159499998088,
+   "exec_usage": {
+    "input_tokens": 180,
+    "output_tokens": 1244,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.0256,
+   "cost_adv": 0.0,
+   "cost": 0.0256,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0006005
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2671,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C1",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 6.895252250003978,
+   "exec_usage": {
+    "input_tokens": 1806,
+    "output_tokens": 999,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.013602,
+   "cost_adv": 0.0,
+   "cost": 0.013602,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 2192,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C1",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 9.740092207997805,
+   "exec_usage": {
+    "input_tokens": 826,
+    "output_tokens": 1054,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.024384,
+   "cost_adv": 0.0,
+   "cost": 0.024384,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2214,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S2",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 10.42202070899657,
+   "exec_usage": {
+    "input_tokens": 1160,
+    "output_tokens": 1169,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.01401,
+   "cost_adv": 0.0,
+   "cost": 0.01401,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005058
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 2904,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C1",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 18.5318300830113,
+   "exec_usage": {
+    "input_tokens": 6015,
+    "output_tokens": 1055,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4479,
+    "output_tokens": 898,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 898,
+     "inp": 4479
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.022580000000000003,
+   "cost_adv": 0.035876,
+   "cost": 0.058456,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1855,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S2",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 20.281958541003405,
+   "exec_usage": {
+    "input_tokens": 4471,
+    "output_tokens": 1011,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3507,
+    "output_tokens": 1019,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1019,
+     "inp": 3507
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.019052,
+   "cost_adv": 0.034408,
+   "cost": 0.05346,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 0.8,
+    "met": [
+     false,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=01111",
+    "judge_cost": 0.0005558
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2684,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D2",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 3.74065987499489,
+   "exec_usage": {
+    "input_tokens": 1552,
+    "output_tokens": 356,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.006664,
+   "cost_adv": 0.0,
+   "cost": 0.006664,
+   "blocks": [
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=connection_leak_on_error_path"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 951,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D3",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 5.298019583002315,
+   "exec_usage": {
+    "input_tokens": 1242,
+    "output_tokens": 463,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.014228,
+   "cost_adv": 0.0,
+   "cost": 0.014228,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=visibility_timeout_shorter_than_handler"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 937,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C3",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 7.1410115839971695,
+   "exec_usage": {
+    "input_tokens": 1866,
+    "output_tokens": 1071,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.014442,
+   "cost_adv": 0.0,
+   "cost": 0.014442,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 1659,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D2",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 6.415596666003694,
+   "exec_usage": {
+    "input_tokens": 1552,
+    "output_tokens": 588,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.017968,
+   "cost_adv": 0.0,
+   "cost": 0.017968,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=connection_leak_on_error_path"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 801,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D1",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 10.39142429101048,
+   "exec_usage": {
+    "input_tokens": 6827,
+    "output_tokens": 426,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4708,
+    "output_tokens": 632,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 632,
+     "inp": 4708
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.017914,
+   "cost_adv": 0.031472,
+   "cost": 0.049386,
+   "blocks": [
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=issuer_node_clock_fast"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 902,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D1",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 3.639664125003037,
+   "exec_usage": {
+    "input_tokens": 1451,
+    "output_tokens": 435,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.007252,
+   "cost_adv": 0.0,
+   "cost": 0.007252,
+   "blocks": [
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=issuer_node_clock_fast"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 1003,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D1",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 6.3428457909903955,
+   "exec_usage": {
+    "input_tokens": 1451,
+    "output_tokens": 656,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.018924,
+   "cost_adv": 0.0,
+   "cost": 0.018924,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=issuer_node_clock_fast"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 879,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M2",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 23.714952958005597,
+   "exec_usage": {
+    "input_tokens": 128,
+    "output_tokens": 2514,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.050792,
+   "cost_adv": 0.0,
+   "cost": 0.050792,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005794
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 4409,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S1",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 14.937119292007992,
+   "exec_usage": {
+    "input_tokens": 1245,
+    "output_tokens": 1977,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.02226,
+   "cost_adv": 0.0,
+   "cost": 0.02226,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005472000000000001
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 2847,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M1",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 17.294316625004285,
+   "exec_usage": {
+    "input_tokens": 4384,
+    "output_tokens": 829,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3460,
+    "output_tokens": 841,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 841,
+     "inp": 3460
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.017058,
+   "cost_adv": 0.03066,
+   "cost": 0.047717999999999997,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.0005134
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2185,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C2",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 5.666087707999395,
+   "exec_usage": {
+    "input_tokens": 668,
+    "output_tokens": 892,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.010256,
+   "cost_adv": 0.0,
+   "cost": 0.010256,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "11/11"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 1667,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M1",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 9.639885333002894,
+   "exec_usage": {
+    "input_tokens": 131,
+    "output_tokens": 927,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.009532,
+   "cost_adv": 0.0,
+   "cost": 0.009532,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.0003537
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2430,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D2",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 16.209895459003747,
+   "exec_usage": {
+    "input_tokens": 7159,
+    "output_tokens": 635,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 5053,
+    "output_tokens": 1007,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1007,
+     "inp": 5053
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.020668,
+   "cost_adv": 0.040352,
+   "cost": 0.06102,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=connection_leak_on_error_path"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 898,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D3",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 12.634715709005832,
+   "exec_usage": {
+    "input_tokens": 6436,
+    "output_tokens": 368,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4499,
+    "output_tokens": 664,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 664,
+     "inp": 4499
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.016552,
+   "cost_adv": 0.031276,
+   "cost": 0.047827999999999996,
+   "blocks": [
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=visibility_timeout_shorter_than_handler"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 850,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M3",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "truncated",
+   "stop_reason": "max_tokens",
+   "requests": 1,
+   "wall_s": 35.757933917004266,
+   "exec_usage": {
+    "input_tokens": 90,
+    "output_tokens": 4096,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.08228,
+   "cost_adv": 0.0,
+   "cost": 0.08228,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.0006107
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 4485,
+   "source": "out",
+   "discarded": true
+  },
+  {
+   "task": "S1",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 25.47405487499782,
+   "exec_usage": {
+    "input_tokens": 4849,
+    "output_tokens": 1190,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3572,
+    "output_tokens": 1724,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1724,
+     "inp": 3572
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.021598,
+   "cost_adv": 0.048768,
+   "cost": 0.070366,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005066000000000001
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2877,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M1",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 17.426499124994734,
+   "exec_usage": {
+    "input_tokens": 131,
+    "output_tokens": 1537,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.031264,
+   "cost_adv": 0.0,
+   "cost": 0.031264,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.00043289999999999995
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2865,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D3",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 5.107064499999979,
+   "exec_usage": {
+    "input_tokens": 2222,
+    "output_tokens": 439,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.008834,
+   "cost_adv": 0.0,
+   "cost": 0.008834,
+   "blocks": [
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=visibility_timeout_shorter_than_handler"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 1148,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M3",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "truncated",
+   "stop_reason": "max_tokens",
+   "requests": 1,
+   "wall_s": 40.610359415994026,
+   "exec_usage": {
+    "input_tokens": 4561,
+    "output_tokens": 4194,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3429,
+    "output_tokens": 1345,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1345,
+     "inp": 3429
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.051062,
+   "cost_adv": 0.040616,
+   "cost": 0.09167800000000001,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 0.75,
+    "met": [
+     true,
+     false,
+     true,
+     true
+    ],
+    "note": "claims=1011",
+    "judge_cost": 0.0009681000000000001
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 8636,
+   "source": "out",
+   "discarded": true
+  },
+  {
+   "task": "S3",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 11.390329583999119,
+   "exec_usage": {
+    "input_tokens": 155,
+    "output_tokens": 1143,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.02348,
+   "cost_adv": 0.0,
+   "cost": 0.02348,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005506
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2296,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S3",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 11.897115458006738,
+   "exec_usage": {
+    "input_tokens": 155,
+    "output_tokens": 1504,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.01535,
+   "cost_adv": 0.0,
+   "cost": 0.01535,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0004939
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2384,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C3",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 10.368823958007852,
+   "exec_usage": {
+    "input_tokens": 886,
+    "output_tokens": 1210,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.027744,
+   "cost_adv": 0.0,
+   "cost": 0.027744,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 1480,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D2",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 5.169802167001762,
+   "exec_usage": {
+    "input_tokens": 2532,
+    "output_tokens": 597,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.011034,
+   "cost_adv": 0.0,
+   "cost": 0.011034,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=connection_leak_on_error_path"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 820,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M2",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 15.151045082995552,
+   "exec_usage": {
+    "input_tokens": 128,
+    "output_tokens": 1933,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.019586,
+   "cost_adv": 0.0,
+   "cost": 0.019586,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005047000000000001
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 3219,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S3",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 17.168782124994323,
+   "exec_usage": {
+    "input_tokens": 4482,
+    "output_tokens": 932,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3461,
+    "output_tokens": 891,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 891,
+     "inp": 3461
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.018284,
+   "cost_adv": 0.031664,
+   "cost": 0.049948,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.00048020000000000007
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2312,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C2",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 8.854149708990008,
+   "exec_usage": {
+    "input_tokens": 1648,
+    "output_tokens": 905,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.012346,
+   "cost_adv": 0.0,
+   "cost": 0.012346,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "11/11"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 1737,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D3",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 4.314177249994827,
+   "exec_usage": {
+    "input_tokens": 1242,
+    "output_tokens": 456,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.007044,
+   "cost_adv": 0.0,
+   "cost": 0.007044,
+   "blocks": [
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=visibility_timeout_shorter_than_handler"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 1153,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C2",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 18.02243608298886,
+   "exec_usage": {
+    "input_tokens": 5553,
+    "output_tokens": 1094,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4164,
+    "output_tokens": 923,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 923,
+     "inp": 4164
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.022046,
+   "cost_adv": 0.035116,
+   "cost": 0.057162000000000004,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "11/11"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1678,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M2",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 22.913107833010145,
+   "exec_usage": {
+    "input_tokens": 3212,
+    "output_tokens": 1487,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 2826,
+    "output_tokens": 1035,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1035,
+     "inp": 2826
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.021294,
+   "cost_adv": 0.032004,
+   "cost": 0.053298,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0003654
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 3351,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M1",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 19.904544334000093,
+   "exec_usage": {
+    "input_tokens": 3113,
+    "output_tokens": 877,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 2848,
+    "output_tokens": 895,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 895,
+     "inp": 2848
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.014996,
+   "cost_adv": 0.029292,
+   "cost": 0.044288,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.0003212
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2181,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M3",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "truncated",
+   "stop_reason": "max_tokens",
+   "requests": 1,
+   "wall_s": 40.78274162499292,
+   "exec_usage": {
+    "input_tokens": 3069,
+    "output_tokens": 4198,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 2761,
+    "output_tokens": 1037,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1037,
+     "inp": 2761
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.048118,
+   "cost_adv": 0.031784,
+   "cost": 0.079902,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 0.75,
+    "met": [
+     true,
+     false,
+     true,
+     true
+    ],
+    "note": "claims=1011",
+    "judge_cost": 0.0008116
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 5039,
+   "source": "out",
+   "discarded": true
+  },
+  {
+   "task": "M3",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "truncated",
+   "stop_reason": "max_tokens",
+   "requests": 1,
+   "wall_s": 26.710813666999456,
+   "exec_usage": {
+    "input_tokens": 90,
+    "output_tokens": 4096,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.04114,
+   "cost_adv": 0.0,
+   "cost": 0.04114,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": false,
+    "score": 0.5,
+    "met": [
+     false,
+     false,
+     true,
+     true
+    ],
+    "note": "claims=0011",
+    "judge_cost": 0.0006414000000000001
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 5937,
+   "source": "out",
+   "discarded": true
+  },
+  {
+   "task": "S1",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 16.673002166993683,
+   "exec_usage": {
+    "input_tokens": 265,
+    "output_tokens": 1738,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.03582,
+   "cost_adv": 0.0,
+   "cost": 0.03582,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005398
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2821,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C3",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 8.041482875007205,
+   "exec_usage": {
+    "input_tokens": 886,
+    "output_tokens": 1173,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.013502,
+   "cost_adv": 0.0,
+   "cost": 0.013502,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 1461,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C2",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 7.35523075000674,
+   "exec_usage": {
+    "input_tokens": 668,
+    "output_tokens": 797,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.018612,
+   "cost_adv": 0.0,
+   "cost": 0.018612,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "11/11"
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 1621,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C3",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 20.934280332992785,
+   "exec_usage": {
+    "input_tokens": 6450,
+    "output_tokens": 1109,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4494,
+    "output_tokens": 1370,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1370,
+     "inp": 4494
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.02399,
+   "cost_adv": 0.045376,
+   "cost": 0.069366,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1546,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D1",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 4.030140834001941,
+   "exec_usage": {
+    "input_tokens": 2431,
+    "output_tokens": 431,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.009172,
+   "cost_adv": 0.0,
+   "cost": 0.009172,
+   "blocks": [
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=issuer_node_clock_fast"
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 989,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M2",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 23.986119041001075,
+   "exec_usage": {
+    "input_tokens": 4469,
+    "output_tokens": 1678,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3440,
+    "output_tokens": 973,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 973,
+     "inp": 3440
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.025717999999999998,
+   "cost_adv": 0.03322,
+   "cost": 0.058938,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005522999999999999
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 3747,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S3",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 16.76244391700311,
+   "exec_usage": {
+    "input_tokens": 1135,
+    "output_tokens": 1568,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.01795,
+   "cost_adv": 0.0,
+   "cost": 0.01795,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005195
+   },
+   "iterations_types": [
+    [
+     "message"
+    ]
+   ],
+   "answer_chars": 2537,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S1",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 15.561616166000022,
+   "exec_usage": {
+    "input_tokens": 265,
+    "output_tokens": 2060,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.02113,
+   "cost_adv": 0.0,
+   "cost": 0.02113,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005782999999999999
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 2700,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D3",
+   "arm": "A1f_t1024",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 10.224168333996204,
+   "exec_usage": {
+    "input_tokens": 6263,
+    "output_tokens": 364,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4499,
+    "output_tokens": 479,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 479,
+     "inp": 4499
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.016166,
+   "cost_adv": 0.027576,
+   "cost": 0.043742,
+   "blocks": [
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=visibility_timeout_shorter_than_handler"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 889,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C1",
+   "arm": "A1f_t1024",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 14.37829341700126,
+   "exec_usage": {
+    "input_tokens": 5842,
+    "output_tokens": 922,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4386,
+    "output_tokens": 592,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 592,
+     "inp": 4386
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.020904,
+   "cost_adv": 0.029384,
+   "cost": 0.050288,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1779,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M1",
+   "arm": "A1f_t1024",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 16.119596874996205,
+   "exec_usage": {
+    "input_tokens": 4338,
+    "output_tokens": 769,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3457,
+    "output_tokens": 810,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 810,
+     "inp": 3457
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.016366,
+   "cost_adv": 0.030028,
+   "cost": 0.046394,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.0003157
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2131,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S1",
+   "arm": "A1f_t1024",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 20.29031783300161,
+   "exec_usage": {
+    "input_tokens": 4609,
+    "output_tokens": 1341,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3570,
+    "output_tokens": 1024,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1024,
+     "inp": 3570
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 1,
+   "cost_exec": 0.022628,
+   "cost_adv": 0.03476,
+   "cost": 0.057387999999999995,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005765
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2905,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D1",
+   "arm": "A1f_t1024",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 10.0635562499956,
+   "exec_usage": {
+    "input_tokens": 6719,
+    "output_tokens": 447,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4708,
+    "output_tokens": 519,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 519,
+     "inp": 4708
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.017908,
+   "cost_adv": 0.029212,
+   "cost": 0.047119999999999995,
+   "blocks": [
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=issuer_node_clock_fast"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1040,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C2",
+   "arm": "A1f_t1024",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 15.871753915998852,
+   "exec_usage": {
+    "input_tokens": 5536,
+    "output_tokens": 839,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4199,
+    "output_tokens": 827,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 827,
+     "inp": 4199
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.019462,
+   "cost_adv": 0.033336,
+   "cost": 0.052798,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "11/11"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1573,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "C1",
+   "arm": "A1x_u1",
+   "rep": 0,
+   "cat": "code",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 17.415602249995572,
+   "exec_usage": {
+    "input_tokens": 9433,
+    "output_tokens": 992,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4352,
+    "output_tokens": 933,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 933,
+     "inp": 4352
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [
+    "max_uses_exceeded"
+   ],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.028786,
+   "cost_adv": 0.036068,
+   "cost": 0.064854,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "12/12"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2060,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "D2",
+   "arm": "A1x_u1",
+   "rep": 0,
+   "cat": "debug",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 19.21498104200873,
+   "exec_usage": {
+    "input_tokens": 11277,
+    "output_tokens": 836,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 4857,
+    "output_tokens": 841,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 841,
+     "inp": 4857
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [
+    "max_uses_exceeded"
+   ],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.030913999999999997,
+   "cost_adv": 0.036248,
+   "cost": 0.067162,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "note": "got=connection_leak_on_error_path"
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message",
+     "message"
+    ]
+   ],
+   "answer_chars": 1079,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "S2",
+   "arm": "A1x_u1",
+   "rep": 0,
+   "cat": "design",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 22.78386004100321,
+   "exec_usage": {
+    "input_tokens": 7489,
+    "output_tokens": 1153,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3609,
+    "output_tokens": 1237,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1237,
+     "inp": 3609
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [
+    "max_uses_exceeded"
+   ],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.026508000000000004,
+   "cost_adv": 0.039176,
+   "cost": 0.065684,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=11111",
+    "judge_cost": 0.0005252000000000001
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message",
+     "message"
+    ]
+   ],
+   "answer_chars": 2598,
+   "source": "out",
+   "discarded": false
+  },
+  {
+   "task": "M3",
+   "arm": "A2",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 58.43095183299738,
+   "exec_usage": {
+    "input_tokens": 90,
+    "output_tokens": 7169,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.14374,
+   "cost_adv": 0.0,
+   "cost": 0.14374,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": true,
+    "score": 1.0,
+    "met": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=1111",
+    "judge_cost": 0.0009537
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 12548,
+   "source": "out_m3",
+   "discarded": false,
+   "exec_max_tokens": 8192
+  },
+  {
+   "task": "M3",
+   "arm": "A1",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 47.329641584001365,
+   "exec_usage": {
+    "input_tokens": 3185,
+    "output_tokens": 5649,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 2786,
+    "output_tokens": 1058,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1058,
+     "inp": 2786
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.06286,
+   "cost_adv": 0.032304,
+   "cost": 0.095164,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": false,
+    "score": 0.75,
+    "met": [
+     false,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=0111",
+    "judge_cost": 0.0008911
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 11478,
+   "source": "out_m3",
+   "discarded": false,
+   "exec_max_tokens": 8192
+  },
+  {
+   "task": "M3",
+   "arm": "A0",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "ok",
+   "stop_reason": "end_turn",
+   "requests": 1,
+   "wall_s": 33.020965999996406,
+   "exec_usage": {
+    "input_tokens": 90,
+    "output_tokens": 5059,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [],
+   "adv_calls": 0,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.05077,
+   "cost_adv": 0.0,
+   "cost": 0.05077,
+   "blocks": [
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": false,
+    "score": 0.75,
+    "met": [
+     false,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=0111",
+    "judge_cost": 0.000755
+   },
+   "iterations_types": [
+    []
+   ],
+   "answer_chars": 9933,
+   "source": "out_m3",
+   "discarded": false,
+   "exec_max_tokens": 8192
+  },
+  {
+   "task": "M3",
+   "arm": "A1f",
+   "rep": 0,
+   "cat": "ambiguity",
+   "status": "truncated",
+   "stop_reason": "max_tokens",
+   "requests": 1,
+   "wall_s": 66.65590837498894,
+   "exec_usage": {
+    "input_tokens": 4578,
+    "output_tokens": 8292,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_usage": {
+    "input_tokens": 3431,
+    "output_tokens": 1163,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "adv_iters": [
+    {
+     "out": 1163,
+     "inp": 3431
+    }
+   ],
+   "adv_calls": 1,
+   "adv_errors": [],
+   "adv_cap_hits": 0,
+   "cost_exec": 0.092076,
+   "cost_adv": 0.036984,
+   "cost": 0.12906,
+   "blocks": [
+    "thinking",
+    "server_tool_use",
+    "advisor_tool_result",
+    "thinking",
+    "text"
+   ],
+   "grade": {
+    "passed": false,
+    "score": 0.75,
+    "met": [
+     false,
+     true,
+     true,
+     true
+    ],
+    "note": "claims=0111",
+    "judge_cost": 0.0008474000000000001
+   },
+   "iterations_types": [
+    [
+     "message",
+     "advisor_message",
+     "message"
+    ]
+   ],
+   "answer_chars": 10446,
+   "source": "out_m3",
+   "discarded": false,
+   "exec_max_tokens": 8192
+  }
+ ]
+}
