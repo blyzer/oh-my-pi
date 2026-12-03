@@ -717,10 +717,11 @@ fn decodes<T: DeserializeOwned>(raw: &str) -> bool {
 }
 
 /// The identifier shape `^[\w.:/@+-]{1,128}$`, refusing absolute and home
-/// paths.
+/// paths, and any value with more than one `/`, which can carry a user path.
 fn is_identifier(value: &str) -> bool {
 	(1..=128).contains(&value.chars().count())
 		&& !value.starts_with(['/', '~'])
+		&& value.matches('/').count() <= 1
 		&& value
 			.chars()
 			.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | ':' | '/' | '@' | '+' | '-'))

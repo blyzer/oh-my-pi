@@ -394,7 +394,8 @@ fn typed_data_payload_goes_through_its_rules() {
 /// modules.
 fn label_literals(text: &str) -> Vec<String> {
 	const NEEDLE: &str = "label: Some(Str::new_static(\"";
-	let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+	let code = without_test_modules(text);
+	let code = code.as_str();
 	let mut out = Vec::new();
 	let mut rest = code;
 	while let Some(start) = rest.find(NEEDLE) {
@@ -404,6 +405,49 @@ fn label_literals(text: &str) -> Vec<String> {
 		rest = &after[end..];
 	}
 	out
+}
+
+/// Returns `text` with every `#[cfg(test)] mod ... { ... }` block removed, so
+/// only production source feeds the label scan.
+fn without_test_modules(text: &str) -> String {
+	const MARKER: &str = "#[cfg(test)]";
+	let mut out = String::new();
+	let mut rest = text;
+	while let Some(start) = rest.find(MARKER) {
+		out.push_str(&rest[..start]);
+		let after_marker = &rest[start + MARKER.len()..];
+		let after = after_marker.trim_start();
+		if !after.starts_with("mod ") {
+			out.push_str(MARKER);
+			rest = after_marker;
+			continue;
+		}
+		let Some(open) = after.find('{') else { break };
+		let mut depth = 0_usize;
+		let mut end = after.len();
+		for (index, byte) in after.bytes().enumerate().skip(open) {
+			match byte {
+				b'{' => depth += 1,
+				b'}' => {
+					depth -= 1;
+					if depth == 0 {
+						end = index + 1;
+						break;
+					}
+				},
+				_ => {},
+			}
+		}
+		rest = &after[end..];
+	}
+	out.push_str(rest);
+	out
+}
+
+#[test]
+fn label_scan_skips_only_test_modules() {
+	let text = "fn a() { Txn { label: Some(Str::new_static(\"live.one\")), ops } }\n#[cfg(test)]\nmod tests { fn t() { Txn { label: Some(Str::new_static(\"test.only\")) }; } }\nfn b() { Txn { label: Some(Str::new_static(\"live.two\")), ops } }";
+	assert_eq!(label_literals(text), vec![\"live.one\".to_owned(), \"live.two\".to_owned()]);
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -601,6 +645,19 @@ fn canary_set_does_not_survive() {
 	for canary in ["CANARY", "alice", "Users", "work", "payroll", "secret", blob.as_str()] {
 		assert!(!output.contains(canary), "{canary} survived:\n{output}");
 	}
+}
+
+#[test]
+fn identifier_shaped_paths_are_tokenized() {
+	let out = anonymized(
+		KindName::MsgAssistantStart,
+		&json!({ "model": "anthropic/claude-opus-4", "provider": "Users/alice/work/payroll/secret", "route": "/Users/alice/x" }),
+	);
+	assert_eq!(out["model"], "anthropic/claude-opus-4");
+	assert_eq!(out["provider"], "id_1");
+	assert_eq!(out["route"], "id_2");
+	let text = out.to_string();
+	assert!(!text.contains("alice") && !text.contains("payroll"), "{text}");
 }
 
 #[test]
