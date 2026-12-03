@@ -1,6 +1,6 @@
 # 0080. Local inference placement and shared residency: out-of-process C and C++ runtimes, one memory budget per process
 
-Status: proposed (draft written by the gateway-capabilities research; not owner-reviewed, not approved)
+Status: proposed (draft written by the gateway-capabilities research; not accepted as a whole; owner answers to O1 to O3 recorded 2026-12-03; implementation gated on B1 and B2)
 Date: 2026-11-28
 Area: inference
 
@@ -33,6 +33,12 @@ Two concurrent OMP processes with the feature on load one embedding model; a fai
 ## Owner questions
 
 O1. Is semantic recall over local embeddings a product intent (OQ-08)? O2. Accept the process boundary rule and decide on `fastembed` (OQ-07). O3. Approve one memory budget (OQ-09).
+
+**Owner answers, 2026-12-03.** This ADR is still a draft written by the gateway-capabilities research and is not accepted as a whole. The answers fix three questions only, and no code has changed:
+
+- **O1: yes.** Semantic recall over local embeddings is a product intent. ompv1 is already open to it.
+- **O2: option A.** The process boundary rule is accepted: C and C++ runtimes run only out of process. `fastembed`, which pulls ONNX Runtime, stays only inside the out-of-process embedding worker and not in the main program. The owner noted that benchmarks B1 and B2 (deliverable 10) cannot be run at present. This fixes the direction, and the implementation stays gated on B1 and B2. Nothing may be built before they run.
+- **O3: yes.** One `MemoryPool` per process, and a per-machine lock or socket for the embedding worker. The budget size is not decided here. It is set when this is implemented.
 
 ## References
 

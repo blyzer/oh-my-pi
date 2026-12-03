@@ -1,0 +1,58 @@
+{
+ "oracle": {
+  "recall5@0.5": 17,
+  "recall5@0.2": 17,
+  "n_pos": 21,
+  "neg_abstain@0.5": 4,
+  "n_neg": 4,
+  "cand_recall": 17,
+  "read_recall": 17,
+  "med_req": 12,
+  "max_req": 19,
+  "med_bytes_in": 255136,
+  "max_bytes_in": 435564,
+  "secs": 29.5
+ },
+ "null0": {
+  "recall5@0.5": 0,
+  "recall5@0.2": 0,
+  "n_pos": 21,
+  "neg_abstain@0.5": 4,
+  "n_neg": 4,
+  "cand_recall": 17,
+  "read_recall": 4,
+  "med_req": 11,
+  "max_req": 12,
+  "med_bytes_in": 246332,
+  "max_bytes_in": 273767,
+  "secs": 27.9
+ },
+ "null100": {
+  "recall5@0.5": 1,
+  "recall5@0.2": 1,
+  "n_pos": 21,
+  "neg_abstain@0.5": 0,
+  "n_neg": 4,
+  "cand_recall": 17,
+  "read_recall": 4,
+  "med_req": 31,
+  "max_req": 33,
+  "med_bytes_in": 572444,
+  "max_bytes_in": 632900,
+  "secs": 30.8
+ },
+ "const50": {
+  "recall5@0.5": 1,
+  "recall5@0.2": 1,
+  "n_pos": 21,
+  "neg_abstain@0.5": 0,
+  "n_neg": 4,
+  "cand_recall": 17,
+  "read_recall": 4,
+  "med_req": 31,
+  "max_req": 33,
+  "med_bytes_in": 572444,
+  "max_bytes_in": 632900,
+  "secs": 32.5
+ }
+}
