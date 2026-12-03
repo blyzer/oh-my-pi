@@ -9,7 +9,7 @@ Classes: **a** already covered, **b** not needed, **c** port, **d** propose. Dec
 | `/anon` | **d** | Upstream spells it `/dump anon` plus `omp anonymize`; omp2 has a credential-redacted bundle but no content-anonymized export |
 | `/record` | **d** | Screen recorder to `.ompcast`; nothing in omp2 |
 | `omp play` | **d** | Player for `/record` files; goes with `/record` |
-| `/local` | **c** | `local://` exists; the open-in-editor command does not |
+| `/local` | **c** | `local://` exists; the open-in-editor command is built on `w1/adr-0057` (not merged) |
 | `/forget-approvals` | **b** | omp2 has no persisted approval cache to forget |
 | Model presets | **c** | omp2 has `ai_model_roles` and `ai_default_thinking`; no named snapshots or command |
 
@@ -38,7 +38,7 @@ Classes: **a** already covered, **b** not needed, **c** port, **d** propose. Dec
 ## 3. `/local`
 
 **Upstream.** `up:slash-commands/builtin-session.ts:606`: "Open a session local:// file in $EDITOR (picker when no name given)".
-**omp2.** `local://` exists: `crates/envd/src/tool_url/local.rs` (`session_local_root` 29, `migrate_session_artifacts` 170, which moves it across `/fork` and `/resume`), registered at `crates/envd/src/tool_url.rs:689`. An editor round trip exists for the composer draft: `crates/chat/src/editor.rs` (`resolve_editor_command` 107, `edit_draft` 137; `VISUAL`/`EDITOR`). No `/local` slash command. `omp local` in `COMMAND_REGISTRY` is local inference (`Command::Local(LocalArgs)`, cli.rs:1141), unrelated; the slash name does not collide.
+**omp2.** `local://` exists: `crates/envd/src/tool_url/local.rs` (`session_local_root` 29, `migrate_session_artifacts` 170, which moves it across `/fork` and `/resume`), registered at `crates/envd/src/tool_url.rs:689`. An editor round trip exists for the composer draft: `crates/chat/src/editor.rs` (`resolve_editor_command` 107, `edit_draft` 137; `VISUAL`/`EDITOR`). The `/local` slash command is built on `w1/adr-0057` (not merged): picker, convar, editor handoff. Line citations in this section are for the tree before L1 (`eaaf286ea4`). `omp local` in `COMMAND_REGISTRY` is local inference (`Command::Local(LocalArgs)`, cli.rs:1141), unrelated; the slash name does not collide.
 **Class c.** **Options:** (A) reuse `edit_draft`: it copies through a temp file; (B) open the real file in place under the containment `local://` already has (chosen). The rules, from the EGM review: symlink containment (canonicalize plus component-wise `starts_with`, `crates/envd/src/tool_url/local.rs:267-279`, listings skip escaping entries at 281-310), regular files only (no directories, no creation), non-UTF-8 names open by exact path, the path is re-validated after the picker returns, and the launch passes the path as argv through `launch_editor` (`crates/chat/src/editor.rs:157`, to be made `pub(crate)`). **Plan (default-off `cl_local_command_enabled`):** one PR; tests for a symlink out, a swap between pick and launch, `..`, a directory, a missing name, a non-UTF-8 name, and a name with quotes and `$` reaching a fake editor's `$1`.
 
 ## 4. `/forget-approvals`
