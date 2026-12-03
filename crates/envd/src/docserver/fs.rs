@@ -571,6 +571,19 @@ impl LocalFs {
 	) -> Result<PreparedWrite> {
 		self.ensure_document_size(path.as_ref(), u64::try_from(content.len()).unwrap_or(u64::MAX))?;
 		let resolved = self.resolve_target(path.as_ref())?;
+		// Also refused for an approved privileged write: a protected location is
+		// never written through the file tools (ADR 0072 D5).
+		crate::exec_settings::refuse_protected_write(
+			&resolved.absolute,
+			&self.inner.protected_writes,
+		)
+		.map_err(|error| {
+			Self::io_error(
+				"refuse a protected write",
+				&resolved.absolute,
+				io::Error::new(io::ErrorKind::PermissionDenied, error),
+			)
+		})?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
 		let (parent, destination_name) = self.open_parent(&resolved)?;

@@ -1855,6 +1855,10 @@ impl WriteDocuments for DocumentHost {
 		// Before any effect (parent directories included): plan mode and a
 		// read-only subagent change nothing but the plan file.
 		write_scope::admit_path(&resolved.path).map_err(scope_rejected)?;
+		// Before any folder is created and on either branch: a protected
+		// location is never written, even by an approved request (ADR 0072 D5).
+		crate::exec_settings::refuse_protected_write(&resolved.path, &self.protected_writes())
+			.map_err(write_rejected)?;
 		let existed = match std_fs::symlink_metadata(&resolved.path) {
 			Ok(_) => true,
 			Err(error)
