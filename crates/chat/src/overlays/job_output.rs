@@ -4,6 +4,12 @@
 //! The application folds a named process's log into an [`OutputWindow`] by
 //! absolute byte offset; the inspector reads [`OutputWindow::line`]. The
 //! window does no I/O, so these tests feed chunks directly.
+//!
+//! UTF-8 carry: `xutf` 1.6 has no chunk-carry decoder (its `read` module is
+//! a strict `BufRead` decoder), so an incomplete trailing sequence is carried
+//! as `OutputStream::decode` in `omp-agent` does, with the standard library.
+
+use omp_tui::{RichSink, Style, decompose};
 
 use super::services::ServiceError;
 
@@ -31,14 +37,98 @@ pub enum JobOutputState {
 	Gone,
 }
 
+/// Escape-free text of one decomposed line; control characters are dropped.
+#[derive(Default)]
+struct PlainText(String);
+
+impl RichSink for PlainText {
+	fn run(&mut self, _style: Style, text: &str) {
+		for character in text.chars() {
+			match character {
+				'\t' => self.0.push(' '),
+				character if character.is_control() => {},
+				character => self.0.push(character),
+			}
+		}
+	}
+
+	fn newline(&mut self) {}
+}
+
+/// Decomposes one raw line once; `None` when it holds no visible text.
+fn plain(raw: &str) -> Option<String> {
+	let mut sink = PlainText::default();
+	decompose(raw, &mut sink);
+	let text = sink.0.trim();
+	(!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Decodes `bytes` after the pending `carry`, appending to `out`. An
+/// incomplete trailing sequence stays in `carry`; an invalid one is U+FFFD.
+fn decode_into(carry: &mut Vec<u8>, bytes: &[u8], out: &mut String) {
+	let mut buffer = std::mem::take(carry);
+	buffer.extend_from_slice(bytes);
+	let mut rest: &[u8] = &buffer;
+	loop {
+		match std::str::from_utf8(rest) {
+			Ok(text) => {
+				out.push_str(text);
+				break;
+			},
+			Err(error) => {
+				let valid = error.valid_up_to();
+				out.push_str(&String::from_utf8_lossy(&rest[..valid]));
+				match error.error_len() {
+					Some(len) => {
+						out.push('\u{fffd}');
+						rest = &rest[valid + len..];
+					},
+					None => {
+						carry.extend_from_slice(&rest[valid..]);
+						break;
+					},
+				}
+			},
+		}
+	}
+}
+
+/// Cuts `text` to its newest `max` bytes on a character boundary.
+fn keep_newest(text: &mut String, max: usize) {
+	if text.len() <= max {
+		return;
+	}
+	let mut start = text.len() - max;
+	while !text.is_char_boundary(start) {
+		start += 1;
+	}
+	text.drain(..start);
+}
+
 /// The newest non-empty line of a job's output, folded by absolute offset.
 #[derive(Debug, Default)]
 pub struct OutputWindow {
-	next:     Option<u64>,
-	state:    JobOutputState,
-	error:    Option<ServiceError>,
-	revision: u64,
+	/// Offset of the next expected byte; `None` before any chunk.
+	next:       Option<u64>,
+	/// Bytes of an incomplete trailing UTF-8 sequence.
+	carry:      Vec<u8>,
+	/// The still-open line, raw; decomposed whenever it changes.
+	open:       String,
+	/// The open line decomposed, when it has visible text.
+	open_plain: Option<String>,
+	/// The newest completed non-empty line, decomposed.
+	last:       Option<String>,
+	/// The open line began before the window's knowledge; its bytes are dropped.
+	dropping:   bool,
+	/// The previous byte was a CR, so a following LF belongs to the same break.
+	after_cr:   bool,
+	skipped:    bool,
+	state:      JobOutputState,
+	error:      Option<ServiceError>,
+	revision:   u64,
 }
+
+type Visible = (Option<String>, JobOutputState, bool, Option<ServiceError>);
 
 impl OutputWindow {
 	/// An empty window in the `Starting` state.
@@ -48,33 +138,76 @@ impl OutputWindow {
 	}
 
 	/// Folds the history read once before live output (ADR 0066 D3 step 2).
-	pub fn history(&mut self, _offset: u64, _data: &[u8], _aligned_at_start: bool) {
-		unimplemented!("ADR 0066 S1: history is not implemented yet")
+	///
+	/// `data` starts at `offset`, the byte before the history's start unless
+	/// `aligned_at_start`. That byte only says whether the first line is whole.
+	pub fn history(&mut self, offset: u64, data: &[u8], aligned_at_start: bool) {
+		let before = self.visible();
+		self.next = Some(offset);
+		self.reset_line();
+		let boundary_terminates = matches!(data.first(), Some(b'\n' | b'\r'));
+		self.dropping = !aligned_at_start && !boundary_terminates;
+		self.fold(data);
+		self.finish(before);
 	}
 
 	/// Folds one live chunk starting at absolute `offset`.
-	pub fn push(&mut self, _offset: u64, _data: &[u8]) {
-		unimplemented!("ADR 0066 S1: push is not implemented yet")
+	pub fn push(&mut self, offset: u64, data: &[u8]) {
+		let before = self.visible();
+		match self.next {
+			None => {
+				self.next = Some(offset);
+				self.dropping = offset != 0;
+				self.fold(data);
+			},
+			Some(next) => {
+				let end = offset.saturating_add(data.len() as u64);
+				if end <= next {
+					return;
+				}
+				if offset > next {
+					self.skipped = true;
+					self.next = Some(offset);
+					self.reset_line();
+					self.dropping = true;
+					self.fold(data);
+				} else {
+					let skip = usize::try_from(next - offset).unwrap_or(data.len());
+					self.fold(&data[skip..]);
+				}
+			},
+		}
+		self.finish(before);
 	}
 
 	/// Records the process lifecycle.
 	pub fn set_state(&mut self, state: JobOutputState) {
+		let before = self.visible();
 		self.state = state;
+		self.finish(before);
 	}
 
 	/// Records a feed failure, shown once in the inspector heading.
 	pub fn fail(&mut self, error: ServiceError) {
+		let before = self.visible();
 		self.error = Some(error);
+		self.finish(before);
 	}
 
-	/// The newest non-empty line, escape-free.
+	/// The newest non-empty line, escape-free. While inside a dropped line the
+	/// open line is not shown, so the last complete line stands.
 	#[must_use]
 	pub fn line(&self) -> Option<&str> {
-		let _ = self.next;
-		unimplemented!("ADR 0066 S1: line is not implemented yet")
+		if !self.dropping
+			&& let Some(open) = &self.open_plain
+		{
+			return Some(open.as_str());
+		}
+		self.last.as_deref()
 	}
 
-	/// Changes only when the line, the state or `skipped` changes.
+	/// Changes only when [`Self::line`], the state, the error or
+	/// [`Self::skipped`] changes.
 	#[must_use]
 	pub const fn revision(&self) -> u64 {
 		self.revision
@@ -94,14 +227,90 @@ impl OutputWindow {
 
 	/// Whether a gap in the offsets dropped output.
 	#[must_use]
-	pub fn skipped(&self) -> bool {
-		unimplemented!("ADR 0066 S1: skipped is not implemented yet")
+	pub const fn skipped(&self) -> bool {
+		self.skipped
 	}
 
 	/// Whether the window is inside a line whose start it never saw.
 	#[must_use]
-	pub fn inside_dropped_line(&self) -> bool {
-		unimplemented!("ADR 0066 S1: inside_dropped_line is not implemented yet")
+	pub const fn inside_dropped_line(&self) -> bool {
+		self.dropping
+	}
+
+	fn visible(&self) -> Visible {
+		(self.line().map(str::to_owned), self.state, self.skipped, self.error.clone())
+	}
+
+	fn finish(&mut self, before: Visible) {
+		if before != self.visible() {
+			self.revision = self.revision.wrapping_add(1);
+		}
+	}
+
+	fn reset_line(&mut self) {
+		self.carry.clear();
+		self.open.clear();
+		self.open_plain = None;
+		self.after_cr = false;
+	}
+
+	/// Folds contiguous bytes that start at the expected offset.
+	fn fold(&mut self, data: &[u8]) {
+		if let Some(next) = self.next.as_mut() {
+			*next = next.saturating_add(data.len() as u64);
+		}
+		let mut start = 0;
+		for (index, &byte) in data.iter().enumerate() {
+			match byte {
+				b'\n' | b'\r' => {
+					let swallowed = byte == b'\n' && self.after_cr;
+					self.after_cr = byte == b'\r';
+					if !swallowed {
+						if !self.dropping {
+							self.append(&data[start..index]);
+						}
+						self.end_line();
+					}
+					start = index + 1;
+				},
+				_ => self.after_cr = false,
+			}
+		}
+		if !self.dropping {
+			self.append(&data[start..]);
+		}
+		self.open_plain = if self.dropping {
+			None
+		} else {
+			plain(&self.open)
+		};
+	}
+
+	/// Decodes bytes onto the open line, keeping its newest bytes bounded.
+	fn append(&mut self, bytes: &[u8]) {
+		if bytes.is_empty() {
+			return;
+		}
+		decode_into(&mut self.carry, bytes, &mut self.open);
+		keep_newest(&mut self.open, OPEN_LINE_MAX_BYTES);
+	}
+
+	/// Ends the open line at a terminator.
+	fn end_line(&mut self) {
+		if self.dropping {
+			self.dropping = false;
+		} else {
+			if !self.carry.is_empty() {
+				let carry = std::mem::take(&mut self.carry);
+				self.open.push_str(&String::from_utf8_lossy(&carry));
+			}
+			if let Some(text) = plain(&self.open) {
+				self.last = Some(text);
+			}
+		}
+		self.open.clear();
+		self.carry.clear();
+		self.open_plain = None;
 	}
 }
 
@@ -109,8 +318,19 @@ impl OutputWindow {
 /// plainly running.
 #[must_use]
 pub fn state_label(window: &OutputWindow) -> Option<String> {
-	let _ = window;
-	unimplemented!("ADR 0066 S1: state_label is not implemented yet")
+	if let Some(error) = window.error() {
+		return Some(format!("unavailable: {error}"));
+	}
+	let label = match window.state() {
+		JobOutputState::Exited { code: Some(code) } => return Some(format!("exited {code}")),
+		JobOutputState::Exited { code: None } => "exited",
+		JobOutputState::Stopped => "stopped",
+		JobOutputState::Failed => "failed",
+		JobOutputState::Gone => "gone",
+		JobOutputState::Starting | JobOutputState::Running if window.skipped() => "skipped",
+		JobOutputState::Starting | JobOutputState::Running => return None,
+	};
+	Some(label.to_owned())
 }
 
 #[cfg(test)]
