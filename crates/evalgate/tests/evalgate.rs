@@ -82,7 +82,7 @@ fn tagged_cases(count: usize, tags: &[&'static str]) -> Vec<(String, &'static st
 		.collect()
 }
 
-fn pairs(cases: &[(String, &'static str)]) -> impl Iterator<Item = (&str, &str)> {
+fn pairs<'a>(cases: &'a [(String, &'static str)]) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
 	cases.iter().map(|(id, tag)| (id.as_str(), *tag))
 }
 
