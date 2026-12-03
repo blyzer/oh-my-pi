@@ -584,6 +584,8 @@ struct Inner {
 	late_inflight:      Mutex<FastHashSet<Bytes>>,
 	late_inflight_uris: Mutex<FastHashSet<Str>>,
 	late_sink:          RwLock<Option<(u64, LateDiagnosticsSink)>>,
+	/// Paths the file tools refuse to write (ADR 0072 D5).
+	protected_writes:   RwLock<Arc<[PathBuf]>>,
 }
 
 impl fmt::Debug for Inner {
@@ -859,9 +861,28 @@ impl DocumentHost {
 			late_inflight: Mutex::new(FastHashSet::default()),
 			late_inflight_uris: Mutex::new(FastHashSet::default()),
 			late_sink: RwLock::new(None),
+			protected_writes: RwLock::new(crate::exec_settings::host_protected_write_paths().into()),
 		});
 		install_connection(&inner, negotiated.1, negotiated.2, negotiated.3, negotiated.4, None);
 		Ok(Self { inner })
+	}
+
+	/// The paths the file tools refuse to write (ADR 0072 D5).
+	pub(crate) fn protected_writes(&self) -> Arc<[PathBuf]> {
+		self.inner.protected_writes.read().clone()
+	}
+
+	/// Adds the session's protected paths to this host's set. The set only
+	/// grows.
+	pub(crate) fn extend_protected_writes(&self, paths: &[PathBuf]) {
+		let mut current = self.inner.protected_writes.write();
+		let mut merged = current.to_vec();
+		for path in paths {
+			if !merged.contains(path) {
+				merged.push(path.clone());
+			}
+		}
+		*current = merged.into();
 	}
 
 	/// Installs the cold authority-rehost path used only by project connections.

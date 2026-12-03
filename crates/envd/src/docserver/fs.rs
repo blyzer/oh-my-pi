@@ -330,6 +330,7 @@ struct LocalFsInner {
 	root:               Dir,
 	root_path:          PathBuf,
 	max_document_bytes: u64,
+	protected_writes:   Arc<[PathBuf]>,
 	temp_sequence:      AtomicU64,
 	#[cfg(test)]
 	mutation_hook:      Mutex<Option<MutationHook>>,
@@ -501,6 +502,7 @@ impl LocalFs {
 				root,
 				root_path,
 				max_document_bytes: config.max_document_bytes().get(),
+				protected_writes: config.protected_writes(),
 				temp_sequence: AtomicU64::new(0),
 				#[cfg(test)]
 				mutation_hook: Mutex::new(None),
@@ -3005,6 +3007,41 @@ mod tests {
 			),
 			Err(Error::InvalidContent { .. })
 		));
+	}
+
+	/// A config root inside the Environment root refuses every write under it
+	/// through `prepare_write`, and the bytes stay unchanged; the same write
+	/// elsewhere in the root still lands (ADR 0072 D5, T11).
+	#[cfg(unix)]
+	#[test]
+	fn config_root_inside_the_environment_root_is_not_writable_through_the_document_host() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		fs::create_dir(real.join("config-sibling")).expect("sibling folder");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.with_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let expected = present_expectation(&filesystem, &config_file);
+		let Err(Error::Io { source, .. }) =
+			filesystem.prepare_write(&config_file, Bytes::from_static(b"changed"), expected)
+		else {
+			panic!("a write under the protected config root was admitted");
+		};
+		assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		let sibling = real.join("config-sibling/notes.txt");
+		let prepared = filesystem
+			.prepare_write(&sibling, Bytes::from_static(b"ok"), DiskExpectation::Missing)
+			.expect("sibling write");
+		filesystem
+			.commit_prepared(prepared)
+			.expect("commit sibling write");
+		assert_eq!(fs::read(&sibling).expect("sibling bytes"), b"ok");
 	}
 
 	#[test]

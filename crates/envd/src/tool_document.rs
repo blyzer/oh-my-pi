@@ -2648,6 +2648,65 @@ mod tests {
 		assert!(!relative.use_document_host);
 	}
 
+	/// A write outside the Environment root cannot reach a protected config
+	/// root: absolute, parent-relative and folder-link spellings are refused
+	/// before any folder is created or byte lands, and an unprotected outside
+	/// write still lands (ADR 0072 D5, T12).
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn write_outside_the_environment_root_cannot_reach_the_config_root() {
+		let sandbox = tempfile::tempdir().expect("sandbox");
+		let real = std_fs::canonicalize(sandbox.path()).expect("canonical sandbox");
+		let workspace = real.join("workspace");
+		let config_root = real.join("config-root");
+		std_fs::create_dir_all(&workspace).expect("workspace");
+		std_fs::create_dir_all(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		std_fs::write(&config_file, b"keep").expect("config fixture");
+		std::os::unix::fs::symlink(&config_root, workspace.join("alias")).expect("folder link");
+		let environment = crate::docserver::environment::Environment::new(
+			crate::docserver::ServerConfig::new(&workspace).expect("server config"),
+		)
+		.expect("environment");
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		tokio::spawn(async move {
+			let _ = crate::docserver::connection::serve_connection(
+				environment,
+				server,
+				crate::docserver::connection::ConnectionConfig::default(),
+			)
+			.await;
+		});
+		let host = DocumentHost::connect(client).await.expect("document host");
+		host.extend_protected_writes(std::slice::from_ref(&config_root));
+		let request = |path: &Path, content: &str| PlainWriteRequest {
+			path:            Str::from(path.to_string_lossy().into_owned()),
+			content:         Str::from(content),
+			format_policy:   FormatPolicy::Disabled,
+			guard_generated: false,
+		};
+		for spelling in [
+			config_file.clone(),
+			config_root.join("new-folder/extra.cfg"),
+			workspace.join("alias/config.cfg"),
+			workspace.join("../config-root/config.cfg"),
+		] {
+			let refused = host.write_plain(request(&spelling, "changed")).await;
+			assert!(
+				matches!(refused, Err(WriteCommitError::Rejected(_))),
+				"{spelling:?} was not refused: {refused:?}"
+			);
+		}
+		assert_eq!(std_fs::read(&config_file).expect("config bytes"), b"keep");
+		assert!(!config_root.join("new-folder").exists(), "a refused write created a folder");
+		let sibling = real.join("other/notes.txt");
+		host
+			.write_plain(request(&sibling, "ok"))
+			.await
+			.expect("an unprotected outside write");
+		assert_eq!(std_fs::read(&sibling).expect("sibling bytes"), b"ok");
+	}
+
 	#[test]
 	fn generated_file_markers_and_suffixes_are_blocked() {
 		assert!(auto_generated_file(

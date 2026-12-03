@@ -569,6 +569,7 @@ pub struct ServerConfig {
 	max_document_bytes: NonZeroU64,
 	project_binaries:   bool,
 	workspace_trust:    WorkspaceTrust,
+	protected_writes:   Arc<[PathBuf]>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -593,6 +594,7 @@ impl PartialEq for ServerConfig {
 			&& self.max_document_bytes == other.max_document_bytes
 			&& self.project_binaries == other.project_binaries
 			&& self.workspace_trust == other.workspace_trust
+			&& self.protected_writes == other.protected_writes
 	}
 }
 
@@ -704,6 +706,7 @@ impl ServerConfig {
 				.expect("default document limit is nonzero"),
 			project_binaries:   false,
 			workspace_trust:    WorkspaceTrust::Untrusted,
+			protected_writes:   crate::exec_settings::host_protected_write_paths().into(),
 		})
 	}
 
@@ -746,6 +749,20 @@ impl ServerConfig {
 	/// clients.
 	pub const fn server_build(&self) -> &Str {
 		&self.server_build
+	}
+
+	/// The paths the file tools and the document owner refuse to write
+	/// (ADR 0072 D5).
+	pub(crate) fn protected_writes(&self) -> Arc<[PathBuf]> {
+		Arc::clone(&self.protected_writes)
+	}
+
+	/// Replaces the protected set, so a test can place a protected location
+	/// inside the Environment root.
+	#[cfg(test)]
+	pub(crate) fn with_protected_writes(mut self, paths: &[PathBuf]) -> Self {
+		self.protected_writes = paths.into();
+		self
 	}
 
 	/// Returns the canonical absolute Environment root.

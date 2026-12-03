@@ -629,7 +629,7 @@ pub(crate) fn protected_spelling(path: PathBuf) -> PathBuf {
 		.unwrap_or_else(|_| std::path::absolute(&path).unwrap_or(path))
 }
 
-fn host_protected_write_paths() -> Vec<PathBuf> {
+pub fn host_protected_write_paths() -> Vec<PathBuf> {
 	protected_paths_for_host(
 		omp_core::dirs::data_dir(None).ok().as_deref(),
 		omp_core::dirs::home_dir().as_deref(),
@@ -678,6 +678,62 @@ pub fn canonical_protected_location(path: &Path) -> io::Result<PathBuf> {
 			Err(source) => return Err(source),
 		}
 	}
+}
+
+/// A file-tool write refused because its target is, or sits under, a
+/// protected write path (ADR 0072 D5).
+#[derive(Debug, thiserror::Error)]
+pub enum ProtectedWriteError {
+	/// The target resolves into a protected location.
+	#[error("{} is inside the protected location {}", target.display(), protected.display())]
+	Protected {
+		/// The canonical target.
+		target:    PathBuf,
+		/// The protected location that contains it.
+		protected: PathBuf,
+	},
+	/// The target has no canonical spelling, so it cannot be shown to lie
+	/// outside every protected location.
+	#[error("cannot resolve the write target {}", target.display())]
+	Unresolved {
+		/// The target as given.
+		target: PathBuf,
+		/// Why it could not be resolved.
+		#[source]
+		source: io::Error,
+	},
+}
+
+/// Refuses a write whose target is, or sits under, one of `protected`.
+///
+/// Both sides are compared canonically, through the deepest existing folder,
+/// so a symbolic link, a `..` spelling or a protected location created after
+/// the list was built cannot hide the target. Paths are compared by
+/// component, never as string prefixes: `config-sibling` is not under
+/// `config`. The check and the write are separate steps, so a link swapped
+/// in between them is not caught.
+///
+/// # Errors
+///
+/// [`ProtectedWriteError::Protected`] when the target is inside a protected
+/// location, and [`ProtectedWriteError::Unresolved`] when the target cannot
+/// be resolved: an unresolvable target is refused, not admitted.
+pub fn refuse_protected_write(
+	target: &Path,
+	protected: &[PathBuf],
+) -> Result<(), ProtectedWriteError> {
+	if protected.is_empty() {
+		return Ok(());
+	}
+	let canonical = canonical_protected_location(target)
+		.map_err(|source| ProtectedWriteError::Unresolved { target: target.to_path_buf(), source })?;
+	for location in protected {
+		let location = protected_spelling(location.clone());
+		if canonical.starts_with(&location) {
+			return Err(ProtectedWriteError::Protected { target: canonical, protected: location });
+		}
+	}
+	Ok(())
 }
 
 fn validation_error(message: &'static str) -> Str {
@@ -1133,6 +1189,42 @@ mod tests {
 		expected.dedup();
 
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
+	}
+
+	/// A write is refused at or under a protected location, through a folder
+	/// link too, but not in a sibling whose name shares the prefix; a target
+	/// that cannot be resolved is refused (ADR 0072 D5).
+	#[cfg(unix)]
+	#[test]
+	fn protected_writes_are_refused_by_component_and_through_links() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		let protected = real.join("config");
+		fs::create_dir(&protected).expect("protected folder");
+		fs::create_dir(real.join("config-sibling")).expect("sibling folder");
+		std::os::unix::fs::symlink(&protected, real.join("alias")).expect("folder link");
+		let list = [protected.clone()];
+		for target in [
+			protected.clone(),
+			protected.join("new/config.cfg"),
+			real.join("alias/config.cfg"),
+			real.join("config-sibling/../config/config.cfg"),
+		] {
+			assert!(
+				matches!(
+					refuse_protected_write(&target, &list),
+					Err(ProtectedWriteError::Protected { .. })
+				),
+				"{target:?} was not refused"
+			);
+		}
+		assert!(matches!(
+			refuse_protected_write(&real.join("missing/../config/config.cfg"), &list),
+			Err(ProtectedWriteError::Unresolved { .. })
+		));
+		refuse_protected_write(&real.join("config-sibling/config.cfg"), &list)
+			.expect("a sibling stays writable");
+		refuse_protected_write(&protected.join("config.cfg"), &[]).expect("nothing is protected");
 	}
 
 	/// The config root (`config.cfg`, agent assets, cfg scripts) is a protected
