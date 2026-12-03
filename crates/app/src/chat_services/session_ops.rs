@@ -10,7 +10,7 @@ use std::{
 	sync::Arc,
 };
 
-use omp_chat::overlays::services::{ServiceError, ServiceResult, SideEvent, TreeEntry};
+use omp_chat::overlays::services::{LocalFile, ServiceError, ServiceResult, SideEvent, TreeEntry};
 use omp_core::{Str, Ulid};
 use omp_dom::{Op, PropId, Txn, Value};
 use omp_journal::{Journal, kind};
@@ -137,6 +137,30 @@ pub(super) fn write_local(state: &ServiceState, name: &str, content: &str) -> Se
 		return Err(io(&error));
 	}
 	Ok(Str::new(format!("local://{name}")))
+}
+
+/// Lists the regular files the `/local` picker offers in the live session's
+/// `local://` root.
+pub(super) fn local_files(state: &ServiceState) -> ServiceResult<Vec<LocalFile>> {
+	let root = local_root(state).ok_or(ServiceError::Unavailable { feed: "local files" })?;
+	omp_envd::tool_url::list_local_root_files(&root)
+		.map(|entries| {
+			entries
+				.into_iter()
+				.map(|entry| LocalFile { name: entry.name, size: entry.size })
+				.collect()
+		})
+		.map_err(ServiceError::failed)
+}
+
+/// Resolves one `/local` name under the live session's `local://` root, with
+/// the same containment check the picker used.
+pub(super) fn open_local(
+	state: &ServiceState,
+	name: &std::ffi::OsStr,
+) -> ServiceResult<std::path::PathBuf> {
+	let root = local_root(state).ok_or(ServiceError::Unavailable { feed: "local files" })?;
+	omp_envd::tool_url::open_local_root_file(&root, name).map_err(ServiceError::failed)
 }
 
 /// Lists `local://` artifacts of the live session ending in `suffix`,

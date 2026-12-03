@@ -57,6 +57,8 @@ pub mod hub;
 pub mod info;
 /// `/live` realtime voice visualizer and typed observer reducer.
 pub mod live;
+/// `/local` picker over the session's `local://` files.
+pub mod local_files;
 /// Login dialog, logout account selector, and provider picker.
 pub mod login;
 /// Full-screen two-pane model picker (provider rail + model list).
@@ -168,6 +170,12 @@ pub enum PanelEvent {
 	CloseNotice(Str),
 	/// Close the panel and place text in the composer.
 	Recall(Str),
+	/// Close the picker and open this `local://` file in `$EDITOR`. The name
+	/// stays exact, so a non-UTF-8 file opens by its own bytes.
+	OpenLocal {
+		/// The exact file name the picker listed.
+		name: std::ffi::OsString,
+	},
 	/// Close the large-paste menu and land the held paste as chosen.
 	Paste {
 		/// The pasted text the menu held back.

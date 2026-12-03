@@ -17,6 +17,7 @@ client and framing boundary; it does not contain an alternate host.
 - `exec`, `process_store`, `process_log`, and `direnv` manage
   commands, named processes, logs, and shell environment setup.
 - `tools` and the `tool_*` modules implement daemon-backed tool operations.
+- `tool_url` resolves `local://` session files. `open_local_root_file` and `list_local_root_files` are its root-confined API for the chat `/local` picker, re-exported from `tool_url`.
 - `exthost` owns extension manifests, lifecycle, CONTROL routing, quotas,
   service routing, cancellation, and the sole Python extension child role,
   `__omp-ext-host`.

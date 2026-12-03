@@ -453,6 +453,14 @@ impl Services for AppServices {
 		session_ops::write_local(&self.state, name, content)
 	}
 
+	fn local_files(&self) -> ServiceResult<Vec<omp_chat::overlays::services::LocalFile>> {
+		session_ops::local_files(&self.state)
+	}
+
+	fn open_local(&self, name: &std::ffi::OsStr) -> ServiceResult<PathBuf> {
+		session_ops::open_local(&self.state, name)
+	}
+
 	fn agent_view(&self, id: &str) -> ServiceResult<Pending<AgentView>> {
 		agents::view(&self.state, id)
 	}

@@ -154,7 +154,7 @@ fn prepared_draft(content: &str, extension: &str) -> Result<DraftFile, EditorErr
 /// the platform shell with the draft path appended as a quoted positional,
 /// never re-split by us — `sh -c '<editor> "$1"' sh <draft>` on POSIX,
 /// `cmd.exe /d /s /c "<editor> "<draft>""` on Windows.
-fn launch_editor(editor: &str, path: &Path) -> Result<ExitStatus, EditorError> {
+pub(crate) fn launch_editor(editor: &str, path: &Path) -> Result<ExitStatus, EditorError> {
 	let mut child = shell_command(editor, path);
 	child
 		.stdin(Stdio::inherit())
@@ -362,5 +362,34 @@ mod tests {
 			matches!(failing, Ok(None)),
 			"a non-zero shell exit keeps the original draft: {failing:?}"
 		);
+	}
+}
+
+#[cfg(all(test, unix))]
+mod launch_argument_tests {
+	use super::*;
+
+	#[test]
+	fn name_with_spaces_quotes_and_dollar_reaches_the_editor_unchanged() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let name = "a b \"c\" $HOME'x.txt";
+		let path = temp.path().join(name);
+		std::fs::write(&path, "x").expect("write");
+
+		// `touch "$1"` leaves the editor's argument observable: the only entry in
+		// the directory must be the exact name, not an expansion of `$HOME`.
+		let status = launch_editor("touch", &path).expect("launch");
+		assert!(status.success());
+		let names: Vec<String> = std::fs::read_dir(temp.path())
+			.expect("read dir")
+			.map(|entry| {
+				entry
+					.expect("entry")
+					.file_name()
+					.to_string_lossy()
+					.into_owned()
+			})
+			.collect();
+		assert_eq!(names, vec![name.to_owned()]);
 	}
 }

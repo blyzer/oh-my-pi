@@ -66,6 +66,14 @@ omp_con::var! {
 	};
 }
 
+omp_con::var! {
+	/// Offer `/local`, which opens a session `local://` file in `$EDITOR`.
+	pub static CL_LOCAL_COMMAND_ENABLED = cl_local_command_enabled: bool {
+		default: false,
+		flags: archive,
+	};
+}
+
 /// Usage line for `/seance` when no session selector was given.
 pub const SEANCE_USAGE: &str = "Usage: /seance [session id|path] [--model selector]";
 
@@ -304,6 +312,14 @@ omp_con::cmd! {
 		post(ctx, CommandAction::Seance { selector: parsed.selector, model: parsed.model })
 	};
 
+	/// Opens a session `local://` file in `$EDITOR`; a bare `/local` picks one.
+	local(?name: Str) = |ctx, args| {
+		if !CL_LOCAL_COMMAND_ENABLED.get(ctx) {
+			return Err(usage("/local is off; set cl_local_command_enabled true"));
+		}
+		post(ctx, CommandAction::Local { name: rest(args, 0) })
+	};
+
 	/// Runs a tangential task on a background agent.
 	tan(work: Str) = |ctx, args| {
 		let task = rest(args, 0).ok_or_else(|| usage("Usage: /tan <work>"))?;
@@ -458,6 +474,23 @@ mod tests {
 				.as_str(),
 			"unknown /seance flag `--continue`"
 		);
+	}
+
+	#[test]
+	fn local_is_gated_by_its_convar_and_hidden_from_the_palette_until_then() {
+		let con = std::sync::Arc::new(omp_con::CtxBuilder::default().build());
+		let offered = || {
+			crate::autocomplete::slash::roster(&con)
+				.iter()
+				.any(|command| command.name() == "local")
+		};
+		assert!(!offered(), "local is hidden while cl_local_command_enabled is false");
+		let off = con
+			.exec("local notes.md", omp_con::Source::Console)
+			.expect_err("gated");
+		assert_eq!(off.to_string(), "/local is off; set cl_local_command_enabled true");
+		CL_LOCAL_COMMAND_ENABLED.set(&con, true).expect("enable");
+		assert!(offered(), "local is offered once cl_local_command_enabled is true");
 	}
 
 	#[test]

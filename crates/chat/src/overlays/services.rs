@@ -42,6 +42,16 @@ impl ServiceError {
 /// Result of a service request.
 pub type ServiceResult<T> = Result<T, ServiceError>;
 
+/// One file the `/local` picker offers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalFile {
+	/// The exact file name; passing it to [`Services::open_local`] opens the
+	/// same file.
+	pub name: std::ffi::OsString,
+	/// The size in bytes when the directory was listed.
+	pub size: u64,
+}
+
 /// Completion of an asynchronous service request: the host polls it from
 /// a panel's `tick`, never blocking the actor.
 pub type Pending<T> = Receiver<ServiceResult<T>>;
@@ -1375,6 +1385,19 @@ pub trait Services: Send + Sync {
 	/// newest first.
 	fn list_local(&self, _suffix: &str) -> ServiceResult<Vec<Str>> {
 		Err(ServiceError::Unavailable { feed: "local artifacts" })
+	}
+
+	/// `/local`: the regular files directly under the live session's `local://`
+	/// root, sorted by name. Links that leave the root are not listed.
+	fn local_files(&self) -> ServiceResult<Vec<LocalFile>> {
+		Err(ServiceError::Unavailable { feed: "local files" })
+	}
+
+	/// `/local <name>`: resolves one plain file name under the live session's
+	/// `local://` root to the path to open. The host calls it again just before
+	/// launching the editor, so a swap after the pick is checked again.
+	fn open_local(&self, _name: &std::ffi::OsStr) -> ServiceResult<PathBuf> {
+		Err(ServiceError::Unavailable { feed: "local files" })
 	}
 
 	/// Writes a session-local artifact `name` (`paste-1.md`, no directory

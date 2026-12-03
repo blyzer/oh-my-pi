@@ -341,6 +341,12 @@ pub enum CommandAction {
 		/// Model override. `None` uses the model saved in the session.
 		model:    Option<Str>,
 	},
+	/// `/local [name]`: opens a session `local://` file in `$EDITOR`. A bare
+	/// `/local` opens the file picker instead.
+	Local {
+		/// The file name typed after the command, if any.
+		name: Option<Str>,
+	},
 	/// `/tan <task>`: fire-and-forget tangent task on a child kernel.
 	Tan {
 		/// The tangent task.

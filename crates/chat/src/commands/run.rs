@@ -254,6 +254,10 @@ impl Presenter {
 					Ok(Box::new(SidePanel::btw(selector.clone(), events, cx)) as Box<_>)
 				})))?
 			},
+			CommandAction::Local { name: Some(name) } => {
+				self.launch_local(std::ffi::OsString::from(name.as_str()))
+			},
+			CommandAction::Local { name: None } => self.open_local_picker()?,
 			CommandAction::Tan { task } => {
 				let _ = self
 					.commands
