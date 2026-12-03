@@ -67,6 +67,19 @@ So the author's recommendation was revised in every one of the four. That is the
 
 Undefined: the field types, wire form and parse rule of `Verdict` (a starting point is the `reviewer` agent's result: `overall_correctness`, `explanation`, `confidence`, findings with priority, confidence, file and line range, which OMP2 already produces and OMP1's `/review` command consumes); a `Run` state for `NeedsHuman`; the TOML schema for acceptance criteria, required gates, criterion ids and `accept_on_claim`; how a dependent phase declares it requires verified input (`Run` has no such concept); the mechanism that makes a judge read-only; the definition of "context digest"; the contract for collecting artifacts (diff, check output, CI run ids); a migration for existing workflows if the recommended default (O1) is adopted; and tests for D8 and for "the advisor never accepts". This record is a proposal, not implementation-ready.
 
+## VerificationIR (owner answer 2026-12-03, OQ-17)
+
+On 2026-12-03 the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1). `VerificationIR` becomes a real type, and this record is where it is defined. `CodeQueryResult` (ADR 0079) does not stand in for it: that type describes code relations, not test or CI results. The judge (D1, D4) is its consumer. This section changes none of D1 to D8.
+
+What it must unify. Three sources report whether checks passed, and no two share a shape (read on `origin/omp2` on 2026-12-03):
+- `omp-ci`: `Pipeline` (`provider`, `id`, `name`, `status`, `web_url`, `revision`, `jobs`) and `Job` (`id`, `name`, `status`, `web_url`); status is `CiStatus` (`Queued`, `Running`, `Success`, `Failure`, `Canceled`, `Skipped`, `Manual`). `crates/ci/src/run.rs:88,118`, `crates/ci/src/status.rs:29`.
+- `forge::Check`: `name`, `state`, `required`, `web_url`; state is `CheckState` (`Pending`, `Success`, `Failure`, `Error`, `Neutral`), a different enum from `CiStatus`. `crates/forge/src/check.rs:31,58`.
+- The `green-loop` extension's cache: the path and run watermarks live under `omp.state_dir()/green-loop/` as a rebuildable cache, and session rewind does not restore them. Its truth is a cache, not a record. `extensions/green-loop/README.md:17-20`.
+
+One thing the comparison did not list: the driver already has its own types for required-check results and retained evidence (`CheckOutcome`, `CheckDisposition`, `GateVerdict` in `crates/driver/src/verification/policy.rs:56,85,113`; `EvidenceRecord` in `crates/driver/src/verification/evidence.rs:117`; the S1 to S3 work under Status in omp). Whether `VerificationIR` sits above those or replaces them is not decided here.
+
+Slices are not defined yet. The S1 to S4 under Status in omp are the native-check slices of this record; they are not slices of `VerificationIR`. No field list, wire form or implementation order is set here. They need the same readiness review as the "Not yet specified" list above before code, and this record is still `proposed`.
+
 ## Acceptance tests
 
 1. A failed required gate rejects a phase even when the judge says `Accept`.
@@ -118,7 +131,8 @@ Status: Partially implemented.
   independence, and the interaction of `ai_advisor_*` settings with judge routing.
   Slice build/test observations are recorded in the verification research's
   implementation notes; source presence alone is not runtime proof.
+- `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there.
 
 ## References
 
-ADR 0051; ADR 0052; ADR 0039 (advisor transcript redaction notes); `crates/agent/src/directors/advisor.rs`; `crates/driver/src/adw/production.rs`; EGM, github.com/google/elephant-goldfish-model.
+ADR 0051; ADR 0052; ADR 0079 (`CodeQueryResult` and the OQ-17 combination); ADR 0082 (`ReviewIR`, proposed); ADR 0039 (advisor transcript redaction notes); `crates/agent/src/directors/advisor.rs`; `crates/driver/src/adw/production.rs`; EGM, github.com/google/elephant-goldfish-model.
