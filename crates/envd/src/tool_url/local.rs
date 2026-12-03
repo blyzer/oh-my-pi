@@ -138,6 +138,64 @@ pub fn resolve_write_target(
 	Ok(resolved)
 }
 
+/// Why `/local` cannot open a session-local file.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalFileError {
+	/// The name is empty, nested, `.` or `..`, or absolute: not one plain file
+	/// name.
+	#[error("local file name must be one plain name in the session scratch root")]
+	Invalid,
+	/// No such name exists under the scratch root. Nothing was created.
+	#[error("no local file named `{0}`")]
+	Missing(String),
+	/// The name resolves to a directory or another non-regular file.
+	#[error("local file must be a regular file")]
+	NotRegular,
+	/// The name, after following symbolic links, lies outside the scratch root.
+	#[error("local file escapes the session scratch root")]
+	Escapes,
+	/// The scratch root or the file could not be inspected.
+	#[error("session scratch root is unreadable: {0}")]
+	Io(#[source] io::Error),
+}
+
+/// Resolves one plain file name in the session scratch root to the canonical
+/// path to open. Symbolic links are followed before the containment check, so
+/// a link that leaves the root is refused. Nothing is created on disk.
+///
+/// The caller runs this when the file is picked and again immediately before
+/// launching the editor, so a file swapped for an escaping link in between is
+/// refused.
+pub fn open_local_file(
+	sessions_dir: &Path,
+	principal: &str,
+	name: &ffi::OsStr,
+) -> Result<PathBuf, LocalFileError> {
+	let mut components = Path::new(name).components();
+	match (components.next(), components.next()) {
+		(Some(Component::Normal(_)), None) => {},
+		_ => return Err(LocalFileError::Invalid),
+	}
+	let root = principal_local_root(sessions_dir, principal).map_err(LocalFileError::Io)?;
+	let root = fs::canonicalize(&root).map_err(LocalFileError::Io)?;
+	let candidate = root.join(name);
+	let canonical = fs::canonicalize(&candidate).map_err(|source| {
+		if source.kind() == io::ErrorKind::NotFound {
+			LocalFileError::Missing(name.to_string_lossy().into_owned())
+		} else {
+			LocalFileError::Io(source)
+		}
+	})?;
+	if canonical == root || !canonical.starts_with(&root) {
+		return Err(LocalFileError::Escapes);
+	}
+	let metadata = fs::metadata(&canonical).map_err(LocalFileError::Io)?;
+	if !metadata.is_file() {
+		return Err(LocalFileError::NotRegular);
+	}
+	Ok(canonical)
+}
+
 /// Canonicalizes the longest existing ancestor of an absolute `path` and
 /// appends the missing remainder unchanged.
 pub fn canonicalize_allowing_missing(path: &Path) -> Result<PathBuf, io::Error> {
@@ -680,5 +738,113 @@ mod tests {
 		let hostile = session_local_root(sessions, "../escape");
 		assert!(hostile.starts_with(sessions));
 		assert_eq!(hostile.parent().and_then(Path::parent), Some(sessions));
+	}
+}
+
+#[cfg(all(test, unix))]
+mod open_local_file_tests {
+	use std::os::unix::fs::symlink;
+
+	use super::*;
+
+	fn scratch(sessions: &Path, session: &str) -> PathBuf {
+		let root = session_local_root(sessions, session);
+		fs::create_dir_all(&root).expect("create scratch root");
+		root
+	}
+
+	#[test]
+	fn plain_name_opens_to_its_canonical_path() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		let root = scratch(&sessions, "01TEST");
+		fs::write(root.join("notes.txt"), "hi").expect("write");
+
+		let opened = open_local_file(&sessions, "01TEST", ffi::OsStr::new("notes.txt"))
+			.expect("regular file inside the root opens");
+		assert_eq!(opened, fs::canonicalize(root.join("notes.txt")).expect("canonical"));
+	}
+
+	#[test]
+	fn name_with_spaces_quotes_and_dollar_is_kept_exact() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		let root = scratch(&sessions, "01TEST");
+		let name = "a b \"c\" $d'e.txt";
+		fs::write(root.join(name), "x").expect("write");
+
+		let opened = open_local_file(&sessions, "01TEST", ffi::OsStr::new(name)).expect("opens");
+		assert_eq!(opened.file_name().and_then(|n| n.to_str()), Some(name));
+	}
+
+	#[test]
+	fn missing_name_errors_and_creates_nothing() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		let root = scratch(&sessions, "01TEST");
+
+		let error = open_local_file(&sessions, "01TEST", ffi::OsStr::new("gone.txt"))
+			.expect_err("missing name must fail");
+		assert!(matches!(error, LocalFileError::Missing(ref name) if name == "gone.txt"));
+		assert!(!root.join("gone.txt").exists(), "a missing name must not be created");
+	}
+
+	#[test]
+	fn traversal_and_nested_names_are_invalid() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		scratch(&sessions, "01TEST");
+
+		for name in ["..", ".", "sub/x.txt", "../escape.txt", "", "/abs.txt"] {
+			let error = open_local_file(&sessions, "01TEST", ffi::OsStr::new(name))
+				.expect_err("non-plain name must fail");
+			assert!(matches!(error, LocalFileError::Invalid), "{name:?} must be invalid");
+		}
+	}
+
+	#[test]
+	fn directory_is_refused() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		let root = scratch(&sessions, "01TEST");
+		fs::create_dir(root.join("dir")).expect("mkdir");
+
+		let error = open_local_file(&sessions, "01TEST", ffi::OsStr::new("dir"))
+			.expect_err("a directory must be refused");
+		assert!(matches!(error, LocalFileError::NotRegular));
+	}
+
+	#[test]
+	fn symlink_out_of_the_root_is_refused_at_pick() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		let root = scratch(&sessions, "01TEST");
+		let outside = temp.path().join("outside.txt");
+		fs::write(&outside, "secret").expect("write outside");
+		symlink(&outside, root.join("leak.txt")).expect("symlink");
+
+		let error = open_local_file(&sessions, "01TEST", ffi::OsStr::new("leak.txt"))
+			.expect_err("an escaping symlink must be refused");
+		assert!(matches!(error, LocalFileError::Escapes));
+	}
+
+	#[test]
+	fn swap_to_an_escaping_symlink_after_pick_is_refused_at_launch() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let sessions = temp.path().join("sessions");
+		let root = scratch(&sessions, "01TEST");
+		fs::write(root.join("draft.md"), "ok").expect("write");
+		let picked = open_local_file(&sessions, "01TEST", ffi::OsStr::new("draft.md"))
+			.expect("picked while regular");
+
+		let outside = temp.path().join("outside.md");
+		fs::write(&outside, "secret").expect("write outside");
+		fs::remove_file(root.join("draft.md")).expect("remove");
+		symlink(&outside, root.join("draft.md")).expect("swap in symlink");
+
+		let error = open_local_file(&sessions, "01TEST", ffi::OsStr::new("draft.md"))
+			.expect_err("re-validation at launch must refuse the swap");
+		assert!(matches!(error, LocalFileError::Escapes));
+		assert_ne!(picked, outside);
 	}
 }
