@@ -70,4 +70,4 @@ Research: Anthropic advisor tool, beta (`https://platform.claude.com/docs/en/age
 
 ## Status in omp
 
-Not started. S0 is the first slice.
+Not started. S0 is the first slice and is not measured yet: on 2026-12-03 no request was sent, because no route omp already has carries the `advisor_20260301` tool entry without handling a credential (omp2 has no `Advisor` variant; the only Anthropic account in the omp2 vault is a login account, not an API key). Spend US$0.00. What is missing, the protocol for O1 to O4 and the open doc discrepancies are in `docs/research/adr-0074-s0-server-advisor-measurement.md`. S1 stays blocked on S0.
