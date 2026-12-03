@@ -146,8 +146,8 @@ pub enum LocalFileError {
 	#[error("local file name must be one plain name in the session scratch root")]
 	Invalid,
 	/// No such name exists under the scratch root. Nothing was created.
-	#[error("no local file named `{0}`")]
-	Missing(String),
+	#[error("no local file named `{name}`")]
+	Missing { name: String },
 	/// The name resolves to a directory or another non-regular file.
 	#[error("local file must be a regular file")]
 	NotRegular,
@@ -175,14 +175,14 @@ pub fn open_local_root_file(root: &Path, name: &ffi::OsStr) -> Result<PathBuf, L
 	let root = match fs::canonicalize(root) {
 		Ok(root) => root,
 		Err(source) if source.kind() == io::ErrorKind::NotFound => {
-			return Err(LocalFileError::Missing(name.to_string_lossy().into_owned()));
+			return Err(LocalFileError::Missing { name: name.to_string_lossy().into_owned() });
 		},
 		Err(source) => return Err(LocalFileError::Io(source)),
 	};
 	let candidate = root.join(name);
 	let canonical = fs::canonicalize(&candidate).map_err(|source| {
 		if source.kind() == io::ErrorKind::NotFound {
-			LocalFileError::Missing(name.to_string_lossy().into_owned())
+			LocalFileError::Missing { name: name.to_string_lossy().into_owned() }
 		} else {
 			LocalFileError::Io(source)
 		}
@@ -223,8 +223,9 @@ pub fn list_local_root_files(root: &Path) -> Result<Vec<LocalFileEntry>, LocalFi
 				let size = fs::metadata(&canonical).map_err(LocalFileError::Io)?.len();
 				files.push(LocalFileEntry { name, size });
 			},
-			Err(LocalFileError::Escapes | LocalFileError::NotRegular | LocalFileError::Missing(_)) => {
-			},
+			Err(
+				LocalFileError::Escapes | LocalFileError::NotRegular | LocalFileError::Missing { .. },
+			) => {},
 			Err(error) => return Err(error),
 		}
 	}
@@ -822,7 +823,7 @@ mod open_local_file_tests {
 		let temp = tempfile::tempdir().expect("temp dir");
 		let root = scratch(&temp.path().join("sessions"), "01TEST");
 		let error = open_local_root_file(&root, ffi::OsStr::new("gone.txt")).expect_err("missing");
-		assert!(matches!(error, LocalFileError::Missing(ref name) if name == "gone.txt"));
+		assert!(matches!(error, LocalFileError::Missing { ref name } if name == "gone.txt"));
 		assert!(!root.join("gone.txt").exists(), "a missing name must not be created");
 	}
 
@@ -831,7 +832,7 @@ mod open_local_file_tests {
 		let temp = tempfile::tempdir().expect("temp dir");
 		let root = temp.path().join("never-created");
 		let error = open_local_root_file(&root, ffi::OsStr::new("a.txt")).expect_err("no root");
-		assert!(matches!(error, LocalFileError::Missing(_)));
+		assert!(matches!(error, LocalFileError::Missing { .. }));
 		assert!(!root.exists(), "opening must not create the scratch root");
 	}
 
