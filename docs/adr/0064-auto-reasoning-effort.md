@@ -1,6 +1,6 @@
 # 0064. Automatic reasoning effort is a Director that chooses effort only and never switches models
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1, O2, O3, O5, O6, O7 and O9 below; O4 and O8 stay open (machine-reviewed by EGM, 3 rounds)
 Date: 2026-11-13 (revised 2026-11-14)
 Area: control-plane
 
@@ -188,15 +188,15 @@ Drawn from `upstream:packages/coding-agent/src/auto-thinking/classifier.ts`, the
 
 ## Open questions for the owner
 
-- **O1. `auto` as a value of `ai_thinking`, or the separate gate?** Recommendation: the gate `ai_auto_effort`, so an existing convar's values do not change. A value would let the host's existing level controls leave auto as upstream does, at the cost of changing every reader of `ai_thinking`.
-- **O2. Should picking or cycling a level clear `ai_auto_effort`?** It changes existing chat-host behaviour (`crates/chat/src/host.rs:3956-3967`, `crates/chat/src/host.rs:4003-4009`, `crates/chat/src/host.rs:4044-4047`); surfacing `SetReport::shadowed_by` is a smaller alternative (`crates/con/src/ctx.rs:1333-1389`). Recommendation: rule before S4, the first slice a user can see.
-- **O3. Should task children classify (upstream's `solutionSpace`)?** D11 keeps them off. Recommendation: revisit with data from O9.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** `auto` as a value of `ai_thinking`, or the separate gate? Recommendation: the gate `ai_auto_effort`, so an existing convar's values do not change. A value would let the host's existing level controls leave auto as upstream does, at the cost of changing every reader of `ai_thinking`.
+- **O2. Answered 2026-12-03: the recommendation is accepted.** Should picking or cycling a level clear `ai_auto_effort`? It changes existing chat-host behaviour (`crates/chat/src/host.rs:3956-3967`, `crates/chat/src/host.rs:4003-4009`, `crates/chat/src/host.rs:4044-4047`); surfacing `SetReport::shadowed_by` is a smaller alternative (`crates/con/src/ctx.rs:1333-1389`). Recommendation: rule before S4, the first slice a user can see.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** Should task children classify (upstream's `solutionSpace`)? D11 keeps them off. Recommendation: revisit with data from O9.
 - **O4.** Closed in round 2: the classifier uses `@tiny`.
-- **O5. A judge receipt role.** `ReceiptRole::Judge` would put spend in usage totals but changes a journaled enum (`crates/journal/src/data.rs:630-636`). Recommendation: owner decides; `tracing` meanwhile.
-- **O6. Map `defaultThinkingLevel: auto` in the importer, and show "auto" on the badge?** Both change existing surfaces (`crates/catalog/src/settings.rs:1199`, `crates/chat/src/host.rs:951-953`). Recommendation: follow-ups after O1.
-- **O7. The ungated fixes S0a and S0b change existing driver behaviour.** They must not land until ruled; S3 waits on them. Recommendation: accept both; gating a drop fix would keep the advisor's leak.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** A judge receipt role. `ReceiptRole::Judge` would put spend in usage totals but changes a journaled enum (`crates/journal/src/data.rs:630-636`). Recommendation: owner decides; `tracing` meanwhile.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** Map `defaultThinkingLevel: auto` in the importer, and show "auto" on the badge? Both change existing surfaces (`crates/catalog/src/settings.rs:1199`, `crates/chat/src/host.rs:951-953`). Recommendation: follow-ups after O1.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** The ungated fixes S0a and S0b change existing driver behaviour. They must not land until ruled; S3 waits on them. Recommendation: accept both; gating a drop fix would keep the advisor's leak.
 - **O8.** `ultrathink` and `chillax`: out of scope.
-- **O9. Counters or measurement?** Round 3 asked both to drop the breaker and counters (S11) and to measure classifier quality and latency (S28). This record takes S11: state holds only what behaviour needs, and outcomes go to `tracing`. Recommendation: before any default-on proposal, add a non-gating recorder in the P8 pattern for added latency, share of turns changed, and agreement on a labelled prompt set, and decide hysteresis from it.
+- **O9. Answered 2026-12-03: the recommendation is accepted.** Counters or measurement? Round 3 asked both to drop the breaker and counters (S11) and to measure classifier quality and latency (S28). This record takes S11: state holds only what behaviour needs, and outcomes go to `tracing`. Recommendation: before any default-on proposal, add a non-gating recorder in the P8 pattern for added latency, share of turns changed, and agreement on a labelled prompt set, and decide hysteresis from it.
 
 ## What the review changed
 

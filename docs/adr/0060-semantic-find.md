@@ -1,6 +1,6 @@
 # 0060. Semantic file search: measure first, then a bounded T1 device over a judge; no index, no wire slot
 
-Status: proposed
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 to O7 below (reviewed by EGM 2026-11-13)
 Date: 2026-11-13
 Area: tools
 
@@ -160,13 +160,13 @@ Design critic and zoom-out:
 
 ## Open questions for the owner
 
-- **O1. Spike thresholds.** Go if top-5 recall improves by at least 20 percentage points over `grep`, median cost at most US$0.10, p95 wall time at most 20 s. Recommendation: use these; the owner may adjust before S0 starts.
-- **O2. Is the `locate` name acceptable?** Recommendation: yes.
-- **O3. Route-naming approval text.** Can a tool supply an approval summary that names the resolved route and that file content leaves the machine? Not traced. Recommendation: if yes, add it; if no, keep the result-details route record and the fail-closed rule.
-- **O4. How does a builtin get its own ceiling in `InferenceLedger`?** Attribution defaults to `core`. Recommendation: rely on the cascade's own accounting; add a ledger policy only if the attribution is cheap to scope.
-- **O5. Root `LICENSE` and upstream notices.** Recommendation: list the upstream copyright lines.
-- **O6. ADR 0053 status says the judge role is Not started although the selector exists.** Recommendation: correct that text in its own change; this record does not edit it.
-- **O7. Should `cap-locate` be default-on in `omp-app` (ADR 0049's T1 rule)?** Recommendation: yes; the runtime convar keeps it off.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** Spike thresholds. Go if top-5 recall improves by at least 20 percentage points over `grep`, median cost at most US$0.10, p95 wall time at most 20 s. Recommendation: use these; the owner may adjust before S0 starts.
+- **O2. Answered 2026-12-03: the recommendation is accepted.** Is the `locate` name acceptable? Recommendation: yes.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** Route-naming approval text. Can a tool supply an approval summary that names the resolved route and that file content leaves the machine? Not traced. Recommendation: if yes, add it; if no, keep the result-details route record and the fail-closed rule.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** How does a builtin get its own ceiling in `InferenceLedger`? Attribution defaults to `core`. Recommendation: rely on the cascade's own accounting; add a ledger policy only if the attribution is cheap to scope.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** Root `LICENSE` and upstream notices. Recommendation: list the upstream copyright lines.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** ADR 0053 status says the judge role is Not started although the selector exists. Recommendation: correct that text in its own change; this record does not edit it.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** Should `cap-locate` be default-on in `omp-app` (ADR 0049's T1 rule)? Recommendation: yes; the runtime convar keeps it off.
 
 ## Status in omp
 

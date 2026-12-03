@@ -1,6 +1,6 @@
 # 0079. A shared code index is keyed by workspace identity and revision, and queries return one typed result
 
-Status: proposed (draft written by the gateway-capabilities research; not owner-reviewed, not approved)
+Status: proposed (draft written by the gateway-capabilities research); the owner answered O1 on 2026-12-03 (combination accepted, Decision 2 to be rewritten), O2 is open
 Date: 2026-11-28
 Area: tools
 
@@ -33,7 +33,7 @@ Two children created at snapshot S receive the same index digest; a child edit n
 
 ## Owner questions
 
-O1. Do the four IR names mean types you intend to build (OQ-17)? O2. Approve a read-only agent query surface.
+O1. Do the four IR names mean types you intend to build (OQ-17)? **Answered 2026-12-03: the owner accepts the combination in `docs/research/oq-17-ir-comparison.md`.** The owner's chain has six names: CodeIR, QueryIR (called CodeQueryIR here), DecisionIR, ChangeIR, ReviewIR, VerificationIR. CodeIR, DecisionIR and ChangeIR are NOT new types (existing `omp-kb` and `omp-ast`; `ApprovalDecision` and the ADR 0053 judge; `vcs`, `merge_worktree` and `ChangeRequest`). QueryIR becomes `CodeQueryResult`, an evolution of `omp-kb`'s `Query`. VerificationIR becomes a real type inside ADR 0053. ReviewIR becomes a real type in its own ADR. This narrows Decision 2, which says the result replaces all four: the decision text must be rewritten to match. O2. Approve a read-only agent query surface. **Open.**
 
 ## References
 

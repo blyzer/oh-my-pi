@@ -1,6 +1,6 @@
 # 0078. Credential refresh has a per-process owner, and in-process subagents share the parent auth stack
 
-Status: proposed (draft written by the gateway-capabilities research; not owner-reviewed, not approved)
+Status: proposed (draft written by the gateway-capabilities research); the owner approved O1 on 2026-12-03, O2 is open
 Date: 2026-11-28
 Area: inference
 
@@ -33,7 +33,7 @@ With N processes and one expiring account exactly one provider refresh is made p
 
 ## Owner questions
 
-O1. Approve the per-process owner and the shared stack (OQ-03). O2. Confirm the terminal-error set for disabling an account.
+O1. Approve the per-process owner and the shared stack (OQ-03). **Answered 2026-12-03: approved, after the implications were explained** (affects only renewable OAuth accounts; amends ADR 0018, which is recorded as Implemented; changes `omp auth status` and the `credential_disabled` event; only the at-most-once marker migrates `credentials.db`; after a crash the lease lasts 30 s and the user may be asked to log in again with no deadline; the marker format and the network-cut-after-send case are not specified yet). O2. Confirm the terminal-error set for disabling an account. **Open.** The code already treats `invalid_grant`, `invalid_client` and `access_denied` as a rejected refresh; `invalid_grant` is the clearest but a cross-process race also produces it, `invalid_client` is arguable, `access_denied` is ambiguous.
 
 ## References
 
