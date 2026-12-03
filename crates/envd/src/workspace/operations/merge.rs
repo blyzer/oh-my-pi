@@ -26,13 +26,13 @@ use omp_core::{Hash32, Str, sf};
 use omp_proto::env::v1 as pb;
 
 use super::{
-	Manifest, ManifestEntry, Slot, delete_detail, is_manifest_path, lstat_slot, slot_error,
+	Manifest, Slot, delete_detail, is_manifest_path, lstat_slot, selected, slot_error,
 	view::{self, MAX_LINK_CHAIN, Omission, WalkedLink},
 	workspace_conflict,
 };
 
 /// The detail of a child link whose target is not in normal form (D6, O5).
-const UNVERBATIM: &str = "unverbatim";
+pub(super) const UNVERBATIM: &str = "unverbatim";
 
 /// One kind-typed step of a merge plan (ADR 0073 D6).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +88,14 @@ impl MergeOperation {
 			| Self::RemoveLink { path } => path,
 		}
 	}
+
+	/// Whether the operation removes an entry rather than writing one.
+	pub const fn is_removal(&self) -> bool {
+		matches!(
+			self,
+			Self::DeleteFile { .. } | Self::RemoveDirectory { .. } | Self::RemoveLink { .. }
+		)
+	}
 }
 
 /// The kind-typed operations of one merge, in the order D6 applies them.
@@ -105,32 +113,6 @@ impl MergePlan {
 	/// The operations in apply order.
 	pub const fn operations(&self) -> &[MergeOperation] {
 		self.operations.as_slice()
-	}
-
-	/// The parent's regular files with the plan's file writes and deletes laid
-	/// over them. The apply writes this projection until it applies links and
-	/// directories too (ADR 0073 S4).
-	pub(super) fn file_target(&self, parent: &Manifest) -> Manifest {
-		let mut target = parent.clone();
-		for operation in &self.operations {
-			match operation {
-				MergeOperation::WriteFile { path, mode, hash } => {
-					target.entries.insert(path.clone(), ManifestEntry {
-						path: path.clone(),
-						mode: *mode,
-						hash: *hash.as_bytes(),
-					});
-				},
-				MergeOperation::DeleteFile { path } => {
-					target.entries.remove(path);
-				},
-				MergeOperation::CreateDirectory { .. }
-				| MergeOperation::RemoveDirectory { .. }
-				| MergeOperation::CreateLink { .. }
-				| MergeOperation::RemoveLink { .. } => {},
-			}
-		}
-		target
 	}
 }
 
@@ -465,6 +447,194 @@ impl<'a> Merge<'a> {
 		self
 			.planner
 			.push(MergeOperation::RemoveDirectory { path: Str::from(path) });
+		Ok(())
+	}
+}
+
+/// Plans a restore by kind (ADR 0073 D7): the operations that make the paths
+/// `target` selects hold what it records, compared by kind and payload with
+/// `current`, the workspace as captured just before. It reads `root` with
+/// `lstat` and writes nothing. As in D6, only a directory that `current`
+/// records itself is removed, and only when it is empty on disk; a directory
+/// that only held entries stays. A link is planned only when its target does
+/// not resolve on disk through a link and is in normal form.
+pub(super) fn restore_by_kind<'a>(
+	target: &'a Manifest,
+	current: &'a Manifest,
+	root: &'a Path,
+) -> TypedMerge {
+	let mut restore = Restore {
+		want: Kinds::new(target),
+		have: Kinds::new(current),
+		root,
+		planner: Planner::default(),
+		conflicts: Vec::new(),
+	};
+	let paths = restore
+		.want
+		.paths()
+		.chain(
+			restore
+				.have
+				.paths()
+				.filter(|path| selected(path, &target.prefixes)),
+		)
+		.collect::<BTreeSet<_>>();
+	for path in paths {
+		restore.path(path);
+	}
+	TypedMerge { plan: restore.planner.finish(), conflicts: restore.conflicts }
+}
+
+/// One restore by kind while it walks the selected paths.
+struct Restore<'a> {
+	/// What the restored snapshot records.
+	want:      Kinds<'a>,
+	/// What the workspace held when the restore began.
+	have:      Kinds<'a>,
+	root:      &'a Path,
+	planner:   Planner,
+	conflicts: Vec<pb::WorkspaceConflict>,
+}
+
+impl<'a> Restore<'a> {
+	/// Plans one path, or records why it cannot be restored.
+	fn path(&mut self, path: &'a str) {
+		let want = self.want.node(path);
+		let have = self.have.node(path);
+		if want == have {
+			return;
+		}
+		if let Err(conflict) = self.plan(path, have, want) {
+			self.conflicts.push(conflict);
+		}
+	}
+
+	fn plan(
+		&mut self,
+		path: &str,
+		have: Option<Node<'a>>,
+		want: Option<Node<'a>>,
+	) -> Result<(), pb::WorkspaceConflict> {
+		if !is_manifest_path(Path::new(path)) {
+			return Err(conflict(path, pb::ConflictReason::OutsideRoot, None));
+		}
+		if have == Some(Node::Directory) && !self.have.records_directory(path) {
+			// A directory that only holds entries stays, as in D6; its entries are
+			// planned on their own paths.
+			return if want.is_none() {
+				Ok(())
+			} else {
+				Err(conflict(
+					path,
+					pb::ConflictReason::PathChanged,
+					Some(sf!("a restore cannot change the kind of a directory that holds entries")),
+				))
+			};
+		}
+		if let Some(Node::Link(target)) = want {
+			self.check_link(path, target)?;
+		}
+		let create = match have {
+			Some(Node::File { .. }) => {
+				if !matches!(want, Some(Node::File { .. })) {
+					self
+						.planner
+						.push(MergeOperation::DeleteFile { path: Str::from(path) });
+				}
+				true
+			},
+			Some(Node::Link(_)) => {
+				self
+					.planner
+					.push(MergeOperation::RemoveLink { path: Str::from(path) });
+				true
+			},
+			Some(Node::Directory) => {
+				self.remove_directory(path)?;
+				true
+			},
+			None => self.free(path, want)?,
+		};
+		if create {
+			match want {
+				Some(Node::File { mode, hash }) => self.planner.push(MergeOperation::WriteFile {
+					path: Str::from(path),
+					mode,
+					hash: Hash32::new(*hash),
+				}),
+				Some(Node::Directory) => self
+					.planner
+					.push(MergeOperation::CreateDirectory { path: Str::from(path) }),
+				Some(Node::Link(target)) => self.planner.push(MergeOperation::CreateLink {
+					path:   Str::from(path),
+					target: target.to_vec(),
+				}),
+				None => {},
+			}
+		}
+		Ok(())
+	}
+
+	/// A path `current` lacks may still hold an entry its snapshot skipped, such
+	/// as an ignored one. A real directory there already serves a planned
+	/// directory, and anything else is a conflict. Returns whether to create
+	/// the entry.
+	fn free(&self, path: &str, want: Option<Node<'a>>) -> Result<bool, pb::WorkspaceConflict> {
+		match lstat_slot(self.root, Path::new(path)) {
+			// A blocked path lies below an entry that the plan replaces with a
+			// directory first; the apply re-checks its ancestors.
+			Ok(Slot::Absent | Slot::Blocked) => Ok(true),
+			Ok(Slot::Dir) if want == Some(Node::Directory) => Ok(false),
+			Ok(Slot::File | Slot::Dir | Slot::Link) => Err(conflict(
+				path,
+				pb::ConflictReason::PathChanged,
+				Some(sf!("the workspace holds an entry at the path that its manifest lacks")),
+			)),
+			Err(error) => Err(slot_error(Str::from(path), &error)),
+		}
+	}
+
+	/// Removes a directory `current` records itself, when it is empty on disk.
+	fn remove_directory(&mut self, path: &str) -> Result<(), pb::WorkspaceConflict> {
+		match lstat_slot(self.root, Path::new(path)) {
+			Ok(Slot::Dir) => {},
+			Ok(Slot::Absent | Slot::File | Slot::Link | Slot::Blocked) => {
+				return Err(conflict(
+					path,
+					pb::ConflictReason::PathChanged,
+					Some(sf!("the workspace no longer holds the directory its manifest records")),
+				));
+			},
+			Err(error) => return Err(slot_error(Str::from(path), &error)),
+		}
+		let empty = fs::read_dir(self.root.join(path))
+			.map(|mut entries| entries.next().is_none())
+			.map_err(|error| slot_error(Str::from(path), &error))?;
+		if !empty {
+			return Err(conflict(
+				path,
+				pb::ConflictReason::PathChanged,
+				Some(sf!("the workspace holds entries in a directory its snapshot lacks")),
+			));
+		}
+		self
+			.planner
+			.push(MergeOperation::RemoveDirectory { path: Str::from(path) });
+		Ok(())
+	}
+
+	/// Checks a link the restore writes: resolved on disk in the workspace with
+	/// `lstat` (D6, physical check), then in normal form (O5).
+	fn check_link(&self, path: &str, target: &[u8]) -> Result<(), pb::WorkspaceConflict> {
+		match resolve_on_disk(self.root, path, target) {
+			Ok(None) => {},
+			Ok(Some(reason)) => return Err(link_conflict(path, reason)),
+			Err(error) => return Err(slot_error(Str::from(path), &error)),
+		}
+		if !is_normal_form(target) {
+			return Err(conflict(path, pb::ConflictReason::PathChanged, Some(sf!(UNVERBATIM))));
+		}
 		Ok(())
 	}
 }

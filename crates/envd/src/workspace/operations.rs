@@ -20,7 +20,7 @@ use std::{fs::OpenOptions, os::fd::AsRawFd as _};
 
 use bytes::Bytes;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use omp_core::{Hash32, Str, Ulid, encoding::hex, sf};
+use omp_core::{Str, Ulid, encoding::hex, sf};
 use omp_exec::DEFAULT_UPLOAD_DENY;
 use omp_proto::{
 	document::v1::{
@@ -44,11 +44,11 @@ use super::{
 	super::{
 		blobs::{BlobError, BlobHost, BlobId},
 		docs::{DocumentError, DocumentHost, DocumentLease, WorkspaceLease, lease_target},
-		tool_document::read_whole,
 	},
 	WorkspaceError, WorkspaceHost,
 };
 
+mod apply;
 mod manifest;
 mod merge;
 mod view;
@@ -199,16 +199,15 @@ pub struct WorktreeMerge {
 	pub branch:            Option<Str>,
 	/// Structured conflicts that prevented the requested disposition.
 	pub conflicts:         Vec<pb::WorkspaceConflict>,
-	/// The pre-apply parent snapshot: restoring it returns the parent to its
-	/// state before the merge (ADR 0073 D6, O4). Empty until the apply reports
-	/// it.
+	/// The pre-apply parent snapshot of a Patch merge that is not a dry run:
+	/// restoring it returns the parent to its state before the merge. The apply
+	/// is not atomic and never rolls back (ADR 0073 D6, O4).
 	pub recovery_snapshot: Option<Str>,
-	/// The paths of the plans that committed before the apply stopped (ADR 0073
-	/// D6, O4). Empty until the apply reports it.
+	/// The paths of the plans that committed, in apply order. When the apply
+	/// stops at a failure, these stay committed (ADR 0073 D6, O4).
 	pub committed_plans:   Vec<Str>,
 	/// The kind-typed operations the merge planned, in apply order (ADR 0073
-	/// D6). A conflict anywhere blocks the whole apply. The apply writes only
-	/// the file operations until it lands links and directories (ADR 0073 S4).
+	/// D6). A conflict anywhere blocks the whole apply.
 	pub plan:              MergePlan,
 }
 
@@ -663,14 +662,27 @@ impl WorkspaceOperations {
 			));
 			return Ok(restored);
 		}
-		let plans = self.plan_restore(&target, &current, cancel).await?;
-		restored.written = plans.iter().filter(|plan| !plan.is_delete()).count() as u64;
-		restored.deleted = plans.iter().filter(|plan| plan.is_delete()).count() as u64;
+		// A restore compares and applies kinds, with the typed operations of a
+		// merge (ADR 0073 D7).
+		let planned = merge::restore_by_kind(&target, &current, self.inner.workspace.root());
+		let plan = planned.plan;
+		restored.written = plan
+			.operations()
+			.iter()
+			.filter(|operation| !operation.is_removal())
+			.count() as u64;
+		restored.deleted = plan
+			.operations()
+			.iter()
+			.filter(|operation| operation.is_removal())
+			.count() as u64;
+		restored.conflicts.extend(planned.conflicts);
+		let paths = apply::lease_paths(&plan);
 		let (workspace_lease, lease_conflicts) = self
-			.acquire_restore_lease(&plans, request.dry_run, cancel)
+			.acquire_restore_lease(&paths, request.dry_run, cancel)
 			.await?;
 		restored.conflicts.extend(lease_conflicts);
-		if request.dry_run || !restored.conflicts.is_empty() || plans.is_empty() {
+		if request.dry_run || !restored.conflicts.is_empty() || paths.is_empty() {
 			return Ok(restored);
 		}
 		let reserved = match self.publish_snapshot(undo.clone(), None, undo.generation, true) {
@@ -700,26 +712,14 @@ impl WorkspaceOperations {
 		// tree and violate the cancellation boundary.
 		let commit_cancel = CancellationToken::new();
 
-		let mut written = 0_u64;
-		let mut deleted = 0_u64;
-		for plan in plans {
-			let path = plan.path().clone();
-			let delete = plan.is_delete();
-			match self.apply_restore_plan(plan, &commit_cancel).await {
-				Ok(()) if delete => deleted += 1,
-				Ok(()) => written += 1,
-				Err(failure) => {
-					restored.partial = written != 0 || deleted != 0 || failure.effects;
-					restored
-						.conflicts
-						.push(workspace_conflict(path, failure.reason, None));
-					break;
-				},
-			}
+		let applied = self.apply_plan(&plan, &current, &commit_cancel).await?;
+		if let Some(conflict) = applied.stopped {
+			restored.partial = !applied.committed.is_empty() || applied.effects;
+			restored.conflicts.push(conflict);
 		}
 		drop(workspace_lease);
-		restored.written = written;
-		restored.deleted = deleted;
+		restored.written = applied.written;
+		restored.deleted = applied.deleted;
 		if restored.partial || restored.conflicts.is_empty() {
 			let current = self.publish_snapshot(
 				self.snapshot_at(self.inner.workspace.root(), &[], &commit_cancel)?,
@@ -927,7 +927,6 @@ impl WorkspaceOperations {
 			parent: self.inner.workspace.root(),
 			child:  &record.root,
 		});
-		let target = merged.plan.file_target(&parent);
 		let mut conflicts = merged.conflicts;
 		let guard = kind_guard_conflicts(
 			&base,
@@ -962,12 +961,17 @@ impl WorkspaceOperations {
 		} else {
 			record.branch.clone()
 		};
+		let mut recovery_snapshot = None;
+		let mut committed_plans = Vec::new();
 		if mode == pb::MergeMode::Patch && conflicts.is_empty() {
+			// The pre-apply parent snapshot is the recovery point: the apply is not
+			// atomic and never rolls back (ADR 0073 D6, O4).
 			let parent_record = self.publish_snapshot(parent_snapshot.clone(), None, 0, false)?;
-			conflicts = self
-				.apply_merge_target(&target, &parent, request.dry_run, cancel, before_apply)
+			(conflicts, committed_plans) = self
+				.apply_merge_target(&merged.plan, &parent, request.dry_run, cancel, before_apply)
 				.await?;
 			if !request.dry_run {
+				recovery_snapshot = Some(Str::from(parent_record.snapshot_id.as_str()));
 				let merged = self.snapshot_at(self.inner.workspace.root(), &[], cancel)?;
 				if merged.snapshot_id != parent_record.snapshot_id {
 					self.publish_snapshot(merged, None, parent_record.generation, true)?;
@@ -979,25 +983,28 @@ impl WorkspaceOperations {
 			artifact,
 			branch,
 			conflicts,
-			recovery_snapshot: None,
-			committed_plans: Vec::new(),
+			recovery_snapshot,
+			committed_plans,
 			plan: merged.plan,
 		})
 	}
 
+	/// Applies a typed merge plan under the workspace lease (ADR 0073 D6, O5)
+	/// and returns the conflict that stopped it, if any, and the paths of the
+	/// plans that committed. `before_apply` runs once the lease is held.
 	async fn apply_merge_target(
 		&self,
-		target: &Manifest,
+		plan: &MergePlan,
 		parent: &Manifest,
 		dry_run: bool,
 		cancel: &CancellationToken,
 		before_apply: impl FnOnce(),
-	) -> Result<Vec<pb::WorkspaceConflict>, WorkspaceOperationError> {
-		let plans = self.plan_restore(target, parent, cancel).await?;
-		let (workspace_lease, mut conflicts) =
-			self.acquire_restore_lease(&plans, dry_run, cancel).await?;
-		if dry_run || !conflicts.is_empty() || plans.is_empty() {
-			return Ok(conflicts);
+	) -> Result<(Vec<pb::WorkspaceConflict>, Vec<Str>), WorkspaceOperationError> {
+		let paths = apply::lease_paths(plan);
+		let (workspace_lease, conflicts) =
+			self.acquire_restore_lease(&paths, dry_run, cancel).await?;
+		if dry_run || !conflicts.is_empty() || paths.is_empty() {
+			return Ok((conflicts, Vec::new()));
 		}
 		let Some(workspace_lease) = workspace_lease else {
 			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
@@ -1005,18 +1012,9 @@ impl WorkspaceOperations {
 			)));
 		};
 		before_apply();
-		for plan in plans {
-			if cancel.is_cancelled() {
-				return Err(WorkspaceError::Cancelled.into());
-			}
-			let path = plan.path().clone();
-			if let Err(failure) = self.apply_restore_plan(plan, cancel).await {
-				conflicts.push(workspace_conflict(path, failure.reason, None));
-				break;
-			}
-		}
+		let applied = self.apply_plan(plan, parent, cancel).await?;
 		drop(workspace_lease);
-		Ok(conflicts)
+		Ok((applied.stopped.into_iter().collect(), applied.committed))
 	}
 
 	/// Captures the git-defined working tree as a content-addressed manifest
@@ -1393,65 +1391,19 @@ impl WorkspaceOperations {
 		parse_tree(&bytes)
 	}
 
-	async fn plan_restore(
-		&self,
-		target: &Manifest,
-		current: &Manifest,
-		cancel: &CancellationToken,
-	) -> Result<Vec<RestorePlan>, WorkspaceOperationError> {
-		let mut plans = Vec::new();
-		for entry in target.entries.values() {
-			if cancel.is_cancelled() {
-				return Err(WorkspaceError::Cancelled.into());
-			}
-			let path = checked_join(self.inner.workspace.root(), entry.path.as_str())?;
-			let uri = file_uri(&path)?;
-			let lease = self.inner.documents.open(uri, None, cancel).await?;
-			let presence = document_pb::DocumentPresence::try_from(lease.head().presence)
-				.unwrap_or(document_pb::DocumentPresence::Unspecified);
-			if presence == document_pb::DocumentPresence::Present {
-				let content = read_whole(&self.inner.documents, &lease).await?;
-				let actual = Hash32::sum(&content).into_bytes();
-				let mode = fs::metadata(&path).map_or(0, |metadata| file_mode(&metadata));
-				if actual == entry.hash && mode == entry.mode {
-					continue;
-				}
-				plans.push(RestorePlan::Replace { entry: entry.clone(), lease });
-			} else {
-				plans.push(RestorePlan::Create { entry: entry.clone(), lease });
-			}
-		}
-		for entry in current.entries.values() {
-			if !selected(entry.path.as_str(), &target.prefixes)
-				|| target.entries.contains_key(&entry.path)
-			{
-				continue;
-			}
-			let path = checked_join(self.inner.workspace.root(), entry.path.as_str())?;
-			let lease = self
-				.inner
-				.documents
-				.open(file_uri(&path)?, None, cancel)
-				.await?;
-			plans.push(RestorePlan::Delete { path: entry.path.clone(), lease });
-		}
-		Ok(plans)
-	}
-
 	async fn acquire_restore_lease(
 		&self,
-		plans: &[RestorePlan],
+		plan_paths: &[Str],
 		dry_run: bool,
 		cancel: &CancellationToken,
 	) -> Result<(Option<WorkspaceLease>, Vec<pb::WorkspaceConflict>), WorkspaceOperationError> {
-		if plans.is_empty() {
+		if plan_paths.is_empty() {
 			return Ok((None, Vec::new()));
 		}
 		let mut paths = BTreeMap::new();
-		for plan in plans {
-			let path = plan.path().clone();
+		for path in plan_paths {
 			let absolute = checked_join(self.inner.workspace.root(), path.as_str())?;
-			paths.insert(file_uri(&absolute)?.to_string(), path);
+			paths.insert(file_uri(&absolute)?.to_string(), path.clone());
 		}
 		let (lease, response) = self
 			.inner
@@ -1970,19 +1922,6 @@ enum RestorePlan {
 struct ApplyFailure {
 	reason:  pb::ConflictReason,
 	effects: bool,
-}
-
-impl RestorePlan {
-	const fn path(&self) -> &Str {
-		match self {
-			Self::Replace { entry, .. } | Self::Create { entry, .. } => &entry.path,
-			Self::Delete { path, .. } => path,
-		}
-	}
-
-	const fn is_delete(&self) -> bool {
-		matches!(self, Self::Delete { .. })
-	}
 }
 
 fn normalize_prefixes(paths: &[String]) -> Result<Vec<Str>, WorkspaceOperationError> {

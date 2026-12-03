@@ -7,7 +7,9 @@ use std::fs;
 
 use omp_proto::{
 	SCHEMA_REV,
-	env::v1::{ConflictReason, CreateWorktree, MergeMode, MergeWorktree, RestoreWorkspace},
+	env::v1::{
+		ConflictReason, CreateWorktree, MergeMode, MergeWorktree, RestoreWorkspace, SnapshotWorkspace,
+	},
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -155,5 +157,59 @@ async fn failure_part_way_through_the_apply_reports_committed_plans_and_recovery
 		fs::read(root.path().join("a.txt")).expect("a"),
 		b"parent-a\n",
 		"the recovery snapshot restores the parent to its state before the merge"
+	);
+}
+
+/// ADR 0073 D7: a restore compares and applies kinds, with the typed operations
+/// of a merge. Restoring a snapshot brings back the link and the empty
+/// directory it held, and removes a link and an empty directory made after it.
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_applies_links_and_empty_directories_by_kind() {
+	use std::os::unix::fs::symlink;
+
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("a.txt"), b"a\n").expect("a");
+	fs::create_dir(root.path().join("kept")).expect("kept directory");
+	symlink("a.txt", root.path().join("link")).expect("link");
+	let operations = operations(root.path(), state.path()).await;
+	let snapshot = operations
+		.snapshot(
+			&SnapshotWorkspace { wire_revision: SCHEMA_REV, ..Default::default() },
+			&CancellationToken::new(),
+		)
+		.expect("snapshot");
+	fs::remove_dir(root.path().join("kept")).expect("remove the directory");
+	fs::remove_file(root.path().join("link")).expect("remove the link");
+	fs::create_dir(root.path().join("later")).expect("a later directory");
+	symlink("a.txt", root.path().join("later-link")).expect("a later link");
+
+	let restored = operations
+		.restore(
+			&RestoreWorkspace {
+				snapshot_id: snapshot.snapshot_id.clone(),
+				dry_run: false,
+				wire_revision: SCHEMA_REV,
+				..Default::default()
+			},
+			&CancellationToken::new(),
+		)
+		.await
+		.expect("restore");
+
+	assert!(restored.conflicts.is_empty(), "{:?}", restored.conflicts);
+	assert!(root.path().join("kept").is_dir(), "the snapshot's empty directory is back");
+	assert_eq!(
+		fs::read_link(root.path().join("link")).expect("the snapshot's link is back"),
+		std::path::Path::new("a.txt")
+	);
+	assert!(
+		fs::symlink_metadata(root.path().join("later")).is_err(),
+		"the directory made after the snapshot is removed"
+	);
+	assert!(
+		fs::symlink_metadata(root.path().join("later-link")).is_err(),
+		"the link made after the snapshot is removed"
 	);
 }
