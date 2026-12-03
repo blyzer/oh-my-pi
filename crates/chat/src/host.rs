@@ -4726,9 +4726,13 @@ impl Host {
 			TspEvent::Action { ref act, .. } if act.as_str() == THINKING_CYCLE => {
 				let _ = self.presenter.cycle_thinking();
 			},
-			// The `prefs` sheet's changes and actions go to the panel it describes,
+			// The `prefs` sheet's events go to the panel it describes,
 			// which lowers them through its own commit and validation path.
-			TspEvent::Change { ref id, .. } | TspEvent::Action { ref id, .. }
+			TspEvent::Change { ref id, .. }
+			| TspEvent::Action { ref id, .. }
+			| TspEvent::Select { ref id, .. }
+			| TspEvent::Activate { ref id, .. }
+			| TspEvent::Focus { ref id, .. }
 				if id.as_str() == PREFS_ID =>
 			{
 				let panel_event = match self.presenter.overlays.active_mut() {
