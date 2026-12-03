@@ -1249,7 +1249,7 @@ pub enum RegistryError {
 	#[error("tool value serialization failed: {0}")]
 	Serialize(#[from] serde_json::Error),
 	/// Stored or streamed verdict does not match its registered typed revision.
-	#[error("stored verdict does not match registered tool revision {name}")]
+	#[error("stored verdict does not match registered tool revision {name}: {source}")]
 	VerdictShape {
 		/// Tool whose registered revision rejected the verdict.
 		name:   Str,
