@@ -61,6 +61,8 @@ Research: Anthropic advisor tool, beta (`https://platform.claude.com/docs/en/age
 - **O3.** Run alongside the local advisor director, or replace it.
 - **O4.** Cost ceiling. The doc describes conversation-level limits that this record has not read.
 
+Owner (2026-12-03): the missing S0 measurement is to be done to complete this ADR. O1 to O4 stay open.
+
 ## Acceptance tests
 
 - Encoded body contains the `advisor_20260301` entry with the configured fields, and the header contains `advisor-tool-2026-03-01` exactly once when a beta is already present.

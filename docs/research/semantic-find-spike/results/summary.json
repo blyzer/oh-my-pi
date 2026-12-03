@@ -1,0 +1,34 @@
+{
+ "n_positive": 21,
+ "n_negative": 4,
+ "n_cascade_completed": 1,
+ "grep_G1_recall5": 0.38095238095238093,
+ "grep_G1_hits": 8,
+ "grep_G2_recall5": 0.19047619047619047,
+ "grep_G1_negative_abstentions": 0,
+ "grep_G1_negative_false_positive_queries": 4,
+ "cascade_completed_ids": [
+  "q21"
+ ],
+ "cascade_recall5_at_0_5": 1.0,
+ "cascade_n_scored": 1,
+ "median_cost_lower_usd": 0.5967,
+ "median_cost_upper_usd": 1.6956,
+ "p95_wall_s": 387.266,
+ "p95_request_s": 154.409,
+ "ledger": {
+  "cap_usd": 5.0,
+  "tier": "slow",
+  "spent_upper_usd": 1.6956,
+  "spent_lower_usd": 0.5967,
+  "requests": 15
+ },
+ "noise_floor_recall_pts": 21.8,
+ "gates": {
+  "recall_gain_ge_20pts": false,
+  "median_cost_le_0_10": false,
+  "p95_wall_le_20s": false
+ },
+ "verdict": "NO-GO",
+ "verdict_note": "NO-GO is decided by the cost and wall gates on the measured pilot (n=1). The run was stopped after the pilot with 20 of 21 positive queries unrun; the recall gate cannot pass on fewer than all positive queries, so recall is not established for the cascade."
+}
