@@ -52,6 +52,9 @@ use super::{
 mod manifest;
 mod view;
 
+#[cfg(test)]
+mod merge_tests;
+
 use manifest::{Kind, Recorder, Tree, encode_tree, parse_tree, view_base};
 use view::WalkedLink;
 
@@ -186,14 +189,20 @@ impl WorkspaceOperationError {
 #[derive(Clone, Debug)]
 pub struct WorktreeMerge {
 	/// Current worktree identity and generation.
-	pub worktree:  pb::WorktreeInfo,
+	pub worktree:          pb::WorktreeInfo,
 	/// Content-addressed manifest-diff artifact preserved for patch and branch
 	/// recovery.
-	pub artifact:  Option<BlobId>,
+	pub artifact:          Option<BlobId>,
 	/// Internal branch metadata produced by `branch` strategy.
-	pub branch:    Option<Str>,
+	pub branch:            Option<Str>,
 	/// Structured conflicts that prevented the requested disposition.
-	pub conflicts: Vec<pb::WorkspaceConflict>,
+	pub conflicts:         Vec<pb::WorkspaceConflict>,
+	/// The pre-apply parent snapshot: restoring it returns the parent to its
+	/// state before the merge (ADR 0073 D6, O4). Always empty until S4.
+	pub recovery_snapshot: Option<Str>,
+	/// The paths of the plans that committed before the apply stopped (ADR 0073
+	/// D6, O4). Always empty until S4.
+	pub committed_plans:   Vec<Str>,
 }
 
 /// Environment-owned content-addressed workspace and worktree service.
@@ -861,6 +870,20 @@ impl WorkspaceOperations {
 		request: &pb::MergeWorktree,
 		cancel: &CancellationToken,
 	) -> Result<WorktreeMerge, WorkspaceOperationError> {
+		self
+			.merge_worktree_before_apply(request, cancel, || {})
+			.await
+	}
+
+	/// Merges like `merge_worktree`, and runs `before_apply` once the plans and
+	/// the workspace lease are built, before the first plan is applied (ADR 0073
+	/// D6, M3). The seam proves that a parent change in that window is caught.
+	async fn merge_worktree_before_apply(
+		&self,
+		request: &pb::MergeWorktree,
+		cancel: &CancellationToken,
+		before_apply: impl FnOnce() + Send,
+	) -> Result<WorktreeMerge, WorkspaceOperationError> {
 		let _transition = self.inner.transition.lock().await;
 		let key = Str::from(request.id.as_str());
 		let mut record = self
@@ -881,10 +904,12 @@ impl WorkspaceOperations {
 			omp_proto::env::v1::MergeMode::None | omp_proto::env::v1::MergeMode::Unspecified
 		) {
 			return Ok(WorktreeMerge {
-				worktree:  worktree_info(&record)?,
-				artifact:  None,
-				branch:    record.branch,
-				conflicts: Vec::new(),
+				worktree:          worktree_info(&record)?,
+				artifact:          None,
+				branch:            record.branch,
+				conflicts:         Vec::new(),
+				recovery_snapshot: None,
+				committed_plans:   Vec::new(),
 			});
 		}
 		let artifact = Some(self.write_manifest_diff(&base, &current, cancel)?);
@@ -927,7 +952,7 @@ impl WorkspaceOperations {
 		if mode == pb::MergeMode::Patch && conflicts.is_empty() {
 			let parent_record = self.publish_snapshot(parent_snapshot.clone(), None, 0, false)?;
 			conflicts = self
-				.apply_merge_target(&target, &parent, request.dry_run, cancel)
+				.apply_merge_target(&target, &parent, request.dry_run, cancel, before_apply)
 				.await?;
 			if !request.dry_run {
 				let merged = self.snapshot_at(self.inner.workspace.root(), &[], cancel)?;
@@ -936,7 +961,14 @@ impl WorkspaceOperations {
 				}
 			}
 		}
-		Ok(WorktreeMerge { worktree: worktree_info(&record)?, artifact, branch, conflicts })
+		Ok(WorktreeMerge {
+			worktree: worktree_info(&record)?,
+			artifact,
+			branch,
+			conflicts,
+			recovery_snapshot: None,
+			committed_plans: Vec::new(),
+		})
 	}
 
 	async fn apply_merge_target(
@@ -945,6 +977,7 @@ impl WorkspaceOperations {
 		parent: &Manifest,
 		dry_run: bool,
 		cancel: &CancellationToken,
+		before_apply: impl FnOnce(),
 	) -> Result<Vec<pb::WorkspaceConflict>, WorkspaceOperationError> {
 		let plans = self.plan_restore(target, parent, cancel).await?;
 		let (workspace_lease, mut conflicts) =
@@ -957,6 +990,7 @@ impl WorkspaceOperations {
 				"document authority omitted an uncontested workspace lease",
 			)));
 		};
+		before_apply();
 		for plan in plans {
 			if cancel.is_cancelled() {
 				return Err(WorkspaceError::Cancelled.into());

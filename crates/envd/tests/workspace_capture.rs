@@ -11,9 +11,12 @@ use omp_envd::{
 		Environment, ServerConfig,
 		connection::{ConnectionConfig, serve_connection},
 	},
-	workspace::{WorkspaceHost, WorkspaceOperationError, WorkspaceOperations},
+	workspace::{WorkspaceHost, WorkspaceOperationError, WorkspaceOperations, WorktreeMerge},
 };
-use omp_proto::env::v1::{CaptureInputsReply, CaptureInputsRequest, ListWorkspaceSnapshots};
+use omp_proto::env::v1::{
+	CaptureInputsReply, CaptureInputsRequest, ConflictReason, ListWorkspaceSnapshots, MergeMode,
+	MergeWorktree, WorkspaceConflict,
+};
 use omp_vcs::testing::run as git;
 use tempfile::TempDir;
 use tokio::{io, time};
@@ -861,4 +864,331 @@ async fn capture_requires_a_git_repository_and_the_current_wire_revision() {
 		),
 		Err(WorkspaceOperationError::WireRevision)
 	));
+}
+
+/// ADR 0073 S4 (D6). A tree shape at one path. A directory with a child is
+/// its own shape: any entry beneath a path makes it a directory for the kind
+/// compare.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+	File,
+	Directory,
+	DirectoryWithChild,
+	Link,
+}
+
+#[cfg(unix)]
+fn place(root: &Path, relative: &str, shape: Shape) {
+	use std::os::unix::fs::symlink;
+	let at = root.join(relative);
+	match shape {
+		Shape::File => fs::write(&at, b"file\n").expect("file"),
+		Shape::Directory => fs::create_dir(&at).expect("directory"),
+		Shape::DirectoryWithChild => {
+			fs::create_dir(&at).expect("directory");
+			fs::write(at.join("child.txt"), b"child\n").expect("child file");
+		},
+		Shape::Link => symlink("target.txt", &at).expect("link"),
+	}
+}
+
+#[cfg(unix)]
+fn clear(root: &Path, relative: &str, shape: Shape) {
+	let at = root.join(relative);
+	match shape {
+		Shape::File | Shape::Link => fs::remove_file(&at).expect("remove entry"),
+		Shape::Directory => fs::remove_dir(&at).expect("remove directory"),
+		Shape::DirectoryWithChild => fs::remove_dir_all(&at).expect("remove directory tree"),
+	}
+}
+
+/// What a path holds: its kind, link target, directory listing or file body.
+#[cfg(unix)]
+fn describe(path: &Path) -> String {
+	let Ok(meta) = fs::symlink_metadata(path) else {
+		return "missing".to_owned();
+	};
+	if meta.file_type().is_symlink() {
+		format!("link:{}", fs::read_link(path).expect("link target").display())
+	} else if meta.is_dir() {
+		let mut names: Vec<String> = fs::read_dir(path)
+			.expect("directory")
+			.map(|entry| {
+				entry
+					.expect("entry")
+					.file_name()
+					.to_string_lossy()
+					.into_owned()
+			})
+			.collect();
+		names.sort();
+		format!("dir:{names:?}")
+	} else {
+		format!("file:{}", String::from_utf8_lossy(&fs::read(path).expect("file")))
+	}
+}
+
+async fn merge_patch(operations: &WorkspaceOperations, id: &str) -> WorktreeMerge {
+	operations
+		.merge_worktree(
+			&MergeWorktree { id: id.to_owned(), mode: MergeMode::Patch as i32, ..Default::default() },
+			&CancellationToken::new(),
+		)
+		.await
+		.expect("patch merge")
+}
+
+fn conflict_at<'a>(merge: &'a WorktreeMerge, path: &str) -> Option<&'a WorkspaceConflict> {
+	merge
+		.conflicts
+		.iter()
+		.find(|conflict| conflict.path == path)
+}
+
+/// The base holds `x` as `base`; the child replaces it with `child`. The
+/// merge must conflict at `x` as a kind change and leave the parent's `x`
+/// exactly as it was.
+#[cfg(unix)]
+async fn kind_change_conflicts(base: Shape, child: Shape) {
+	let fixture = Fixture::new().await;
+	fixture.write("keep.txt", b"keep\n");
+	place(fixture.path(), "x", base);
+	let name = format!("kind-{base:?}-to-{child:?}").to_lowercase();
+	let (created, view) = create_view_of(&fixture.operations, &name, &[]);
+	clear(&view, "x", base);
+	place(&view, "x", child);
+	let before = describe(&fixture.path().join("x"));
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+	let conflict = conflict_at(&merge, "x")
+		.unwrap_or_else(|| panic!("{base:?} -> {child:?} must conflict at x: {:?}", merge.conflicts));
+	assert_eq!(conflict.reason, ConflictReason::PathChanged as i32, "{conflict:?}");
+	assert_eq!(
+		describe(&fixture.path().join("x")),
+		before,
+		"{base:?} -> {child:?} changed the parent"
+	);
+}
+
+/// S4 kind-change matrix. Each test is one ordered pair of distinct kinds,
+/// base to child.
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_file_to_directory_is_a_conflict() {
+	kind_change_conflicts(Shape::File, Shape::Directory).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_file_to_directory_with_children_is_a_conflict() {
+	kind_change_conflicts(Shape::File, Shape::DirectoryWithChild).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_file_to_link_is_a_conflict() {
+	kind_change_conflicts(Shape::File, Shape::Link).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_directory_to_file_is_a_conflict() {
+	kind_change_conflicts(Shape::Directory, Shape::File).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_directory_with_children_to_file_is_a_conflict() {
+	kind_change_conflicts(Shape::DirectoryWithChild, Shape::File).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_directory_to_link_is_a_conflict() {
+	kind_change_conflicts(Shape::Directory, Shape::Link).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_directory_with_children_to_link_is_a_conflict() {
+	kind_change_conflicts(Shape::DirectoryWithChild, Shape::Link).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_link_to_file_is_a_conflict() {
+	kind_change_conflicts(Shape::Link, Shape::File).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_link_to_directory_is_a_conflict() {
+	kind_change_conflicts(Shape::Link, Shape::Directory).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kind_change_link_to_directory_with_children_is_a_conflict() {
+	kind_change_conflicts(Shape::Link, Shape::DirectoryWithChild).await;
+}
+
+/// S4 (D3, D6): a link the view omitted because it escapes the root is written
+/// again by the child. A child-made escaping link is OutsideRoot.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_link_that_escapes_the_root_is_outside_root_at_an_omitted_path() {
+	use std::os::unix::fs::symlink;
+	let fixture = Fixture::new().await;
+	fixture.write("keep.txt", b"keep\n");
+	symlink("../outside-the-root", fixture.path().join("esc")).expect("escaping base link");
+	let (created, view) = create_view_of(&fixture.operations, "escape", &[]);
+	assert!(
+		fs::symlink_metadata(view.join("esc")).is_err(),
+		"an escaping link is omitted from the view (ADR 0073 D3)"
+	);
+	symlink("../outside-the-root", view.join("esc")).expect("child link");
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+	let conflict = conflict_at(&merge, "esc")
+		.unwrap_or_else(|| panic!("an escaping child link must conflict: {:?}", merge.conflicts));
+	assert_eq!(conflict.reason, ConflictReason::OutsideRoot as i32, "{conflict:?}");
+	assert_eq!(
+		describe(&fixture.path().join("esc")),
+		"link:../outside-the-root",
+		"the parent link is unchanged"
+	);
+}
+
+/// S4 (D3, D6): the child's link resolves through a link that exists only in
+/// the parent. The classification reads the whole merge target, so the link is
+/// OutsideRoot with the detail `via-symlink`.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_link_through_a_parent_only_link_is_outside_root_via_symlink() {
+	use std::os::unix::fs::symlink;
+	let fixture = Fixture::new().await;
+	fixture.write("src/a.txt", b"a\n");
+	let (created, view) = create_view_of(&fixture.operations, "via", &[]);
+	symlink("src", fixture.path().join("vendor")).expect("parent-only link");
+	symlink("vendor/a.txt", view.join("l")).expect("child link through it");
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+	let conflict = conflict_at(&merge, "l").unwrap_or_else(|| {
+		panic!("a child link through a parent link must conflict: {:?}", merge.conflicts)
+	});
+	assert_eq!(conflict.reason, ConflictReason::OutsideRoot as i32, "{conflict:?}");
+	assert!(
+		conflict
+			.detail
+			.as_deref()
+			.is_some_and(|detail| detail.contains("via-symlink")),
+		"{conflict:?}"
+	);
+	assert!(
+		fs::symlink_metadata(fixture.path().join("l")).is_err(),
+		"nothing was written to the parent"
+	);
+}
+
+/// The case-folding variant of the test above. It needs a case-folding volume,
+/// so it is compiled for macOS only (APFS).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn child_link_through_a_case_folded_parent_only_link_is_outside_root_via_symlink() {
+	use std::os::unix::fs::symlink;
+	let fixture = Fixture::new().await;
+	fixture.write("src/a.txt", b"a\n");
+	let (created, view) = create_view_of(&fixture.operations, "folded", &[]);
+	symlink("src", fixture.path().join("Vendor")).expect("parent-only link");
+	symlink("vendor/a.txt", view.join("l")).expect("child link through it");
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+	let conflict =
+		conflict_at(&merge, "l").expect("a case-folded link through a parent link must conflict");
+	assert_eq!(conflict.reason, ConflictReason::OutsideRoot as i32, "{conflict:?}");
+	assert!(
+		conflict
+			.detail
+			.as_deref()
+			.is_some_and(|detail| detail.contains("via-symlink"))
+	);
+}
+
+/// S4 (D6, O5): a child link whose target has `..` is not in normal form. It
+/// is refused as PathChanged with the detail `unverbatim`.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_link_whose_target_has_dot_dot_is_pathchanged_unverbatim() {
+	use std::os::unix::fs::symlink;
+	let fixture = Fixture::new().await;
+	fixture.write("src/a.txt", b"a\n");
+	let (created, view) = create_view_of(&fixture.operations, "dotdot", &[]);
+	symlink("src/../src/a.txt", view.join("d")).expect("child link");
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+	let conflict = conflict_at(&merge, "d")
+		.unwrap_or_else(|| panic!("a child link with .. must conflict: {:?}", merge.conflicts));
+	assert_eq!(conflict.reason, ConflictReason::PathChanged as i32, "{conflict:?}");
+	assert_eq!(conflict.detail.as_deref(), Some("unverbatim"), "{conflict:?}");
+	assert!(fs::symlink_metadata(fixture.path().join("d")).is_err(), "nothing was written");
+}
+
+/// S4 (D6): the child removes an empty directory the base held, and the parent
+/// has since put a file in it. The rmdir cannot succeed, so the path is
+/// PathChanged and the parent file survives.
+#[cfg(unix)]
+#[tokio::test]
+async fn removing_a_directory_the_parent_filled_is_pathchanged() {
+	let fixture = Fixture::new().await;
+	fs::create_dir(fixture.path().join("e")).expect("base directory");
+	let (created, view) = create_view_of(&fixture.operations, "rmdir", &[]);
+	fs::remove_dir(view.join("e")).expect("child removes the empty directory");
+	fixture.write("e/parent.txt", b"parent\n");
+	let merge = within(merge_patch(&fixture.operations, &created.id)).await;
+	let conflict = conflict_at(&merge, "e")
+		.unwrap_or_else(|| panic!("a non-empty rmdir must conflict: {:?}", merge.conflicts));
+	assert_eq!(conflict.reason, ConflictReason::PathChanged as i32, "{conflict:?}");
+	assert_eq!(fs::read(fixture.path().join("e/parent.txt")).expect("parent file"), b"parent\n");
+}
+
+/// ADR 0073 D7: a merge loads its base as `OMPWS3` only. A worktree whose
+/// recorded base is an `OMPWS2` manifest is refused with the magic mismatch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pre_s3_base_is_refused_when_the_merge_loads_it() {
+	let fixture = Fixture::new().await;
+	fixture.write("a.txt", b"a\n");
+	let (created, _view) = create_view_of(&fixture.operations, "pre-s3", &[]);
+	let content = fixture.blobs.put(b"a\n").expect("content blob");
+	let mut manifest = b"OMPWS2\0".to_vec();
+	manifest.extend_from_slice(&0_u32.to_be_bytes());
+	manifest.extend_from_slice(&5_u32.to_be_bytes());
+	manifest.extend_from_slice(b"a.txt");
+	manifest.extend_from_slice(&0o644_u32.to_be_bytes());
+	manifest.extend_from_slice(&content.hash);
+	let stored = fixture.blobs.put(&manifest).expect("manifest blob");
+	let id: String = stored
+		.hash
+		.iter()
+		.map(|byte| format!("{byte:02x}"))
+		.collect();
+	let record_path = fixture
+		.state_path()
+		.join("worktrees")
+		.join(".records")
+		.join(format!("{}.json", created.id));
+	let mut record: serde_json::Value =
+		serde_json::from_slice(&fs::read(&record_path).expect("worktree record"))
+			.expect("record json");
+	record["base"] = serde_json::Value::String(id);
+	fs::write(&record_path, record.to_string()).expect("rewrite record base");
+	let fixture = fixture.reopen().await;
+	let error = fixture
+		.operations
+		.merge_worktree(
+			&MergeWorktree {
+				id: created.id.clone(),
+				mode: MergeMode::Patch as i32,
+				..Default::default()
+			},
+			&CancellationToken::new(),
+		)
+		.await
+		.expect_err("an OMPWS2 base must be refused");
+	assert!(error.to_string().contains("manifest magic mismatch"), "{error}");
 }
