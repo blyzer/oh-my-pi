@@ -629,6 +629,8 @@ pub(crate) fn protected_spelling(path: PathBuf) -> PathBuf {
 		.unwrap_or_else(|_| std::path::absolute(&path).unwrap_or(path))
 }
 
+/// The protected write paths of this host, as the sandbox and the file tools
+/// see them (ADR 0072 D5).
 pub fn host_protected_write_paths() -> Vec<PathBuf> {
 	protected_paths_for_host(
 		omp_core::dirs::data_dir(None).ok().as_deref(),
