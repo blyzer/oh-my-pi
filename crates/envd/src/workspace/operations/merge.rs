@@ -275,6 +275,11 @@ impl<'a> Merge<'a> {
 		if old == new {
 			return;
 		}
+		// A directory the base holds only as the parent of its files stays when the
+		// child drops those files: D6 removes only a directory the base records.
+		if new.is_none() && old == Some(Node::Directory) && !self.before.records_directory(path) {
+			return;
+		}
 		if let Err(conflict) = self.plan(path, old, new) {
 			self.conflicts.push(conflict);
 		}
