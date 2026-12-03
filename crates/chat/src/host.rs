@@ -776,6 +776,8 @@ pub(crate) struct Presenter {
 	pub(crate) clipboard: Option<Str>,
 	/// Editor command resolved before terminal ownership is released.
 	pending_editor: Option<Str>,
+	/// The `/local` file and editor awaiting the terminal handoff.
+	pending_local: Option<(std::ffi::OsString, Str)>,
 	/// Live git facts for the band; `None` outside a checkout. The watch is
 	/// a drop guard: it runs for the presenter's lifetime.
 	#[expect(dead_code, reason = "drop guard keeping the git watcher task alive")]
@@ -1037,6 +1039,9 @@ pub(crate) enum Routed {
 	DisplayReset,
 	/// Leave the terminal, run the external editor over the draft, re-enter.
 	ExternalEditor,
+	/// Leave the terminal, run `$EDITOR` over one picked `local://` file,
+	/// re-enter.
+	LocalEditor,
 	/// Job-control suspend: leave the terminal, stop, re-enter on resume.
 	Suspend,
 	/// Leave the host.
@@ -1052,6 +1057,8 @@ enum Pause {
 	Suspend,
 	/// Run the external editor over the draft.
 	ExternalEditor,
+	/// Run `$EDITOR` over the pending `local://` file.
+	LocalEditor,
 	/// Re-probe capabilities and repaint from the retained document.
 	DisplayReset,
 }
@@ -1253,6 +1260,7 @@ impl Presenter {
 			retry_confirm: Vec::new(),
 			clipboard: None,
 			pending_editor: None,
+			pending_local: None,
 			git_watch,
 			git_facts,
 			welcome: options.welcome,
@@ -2915,6 +2923,59 @@ impl Presenter {
 		)
 	}
 
+	/// Starts `/local` on one picked or typed `local://` file: checks it through
+	/// the session's containment, resolves `$EDITOR`, and asks for the terminal.
+	pub(crate) fn launch_local(&mut self, name: std::ffi::OsString) -> Routed {
+		if let Err(error) = self.services.open_local(&name) {
+			return self.notice(crate::fault(error));
+		}
+		match crate::editor::configured_editor_command() {
+			Ok(editor) => {
+				self.pending_local = Some((name, editor));
+				Routed::LocalEditor
+			},
+			Err(error) => self.notice(crate::fault(error)),
+		}
+	}
+
+	/// Opens the `/local` picker over the session's regular `local://` files.
+	pub(crate) fn open_local_picker(&mut self) -> Result<Routed, HostError> {
+		let files = match self.services.local_files() {
+			Ok(files) => files,
+			Err(error) => return Ok(self.notice(crate::fault(error))),
+		};
+		if files.is_empty() {
+			return Ok(self.notice(
+				"No local files yet. Write one with write local://<name>, then run /local again.",
+			));
+		}
+		self.act(HostAction::Open(crate::overlays::PanelOpener::new(move |cx| {
+			let panel = crate::overlays::local_files::LocalFiles::new(files.clone(), cx.ui);
+			Ok(Box::new(panel) as Box<dyn crate::overlays::Panel>)
+		})))
+	}
+
+	/// Runs the pending `/local` editor. The file is checked again right before
+	/// the launch, so a file swapped for an escaping link after the pick is
+	/// refused.
+	pub(crate) fn run_pending_local(&mut self) {
+		let Some((name, editor)) = self.pending_local.take() else {
+			return;
+		};
+		let shown = name.to_string_lossy().into_owned();
+		let text = match self.services.open_local(&name) {
+			Err(error) => crate::fault(error),
+			Ok(path) => match crate::editor::launch_editor(&editor, &path) {
+				Ok(status) if status.success() => Str::new(format!("Edited local://{shown}")),
+				Ok(status) => {
+					Str::new(format!("Editor exited with {status}; local://{shown} may be unchanged"))
+				},
+				Err(error) => crate::fault(error),
+			},
+		};
+		self.notice(text);
+	}
+
 	pub(crate) fn notice(&mut self, text: impl Into<Str>) -> Routed {
 		self.overlays.notify(text);
 		Routed::Repaint
@@ -3732,6 +3793,10 @@ impl Presenter {
 				self.composer.set_text(text.as_str());
 				Routed::Repaint
 			},
+			PanelEvent::OpenLocal { name } => {
+				self.close_overlay();
+				self.launch_local(name)
+			},
 			PanelEvent::Paste { text, choice } => {
 				self.close_overlay();
 				self.land_paste(&text, choice)
@@ -4449,6 +4514,7 @@ impl Host {
 						});
 					self.presenter.finish_external_editor(result);
 				},
+				Pause::LocalEditor => self.presenter.run_pending_local(),
 				Pause::DisplayReset => {},
 			}
 		}
@@ -4697,6 +4763,7 @@ impl Host {
 			Routed::Quit => Ok(Some(Pause::Quit)),
 			Routed::Suspend => Ok(Some(Pause::Suspend)),
 			Routed::ExternalEditor => Ok(Some(Pause::ExternalEditor)),
+			Routed::LocalEditor => Ok(Some(Pause::LocalEditor)),
 			Routed::DisplayReset => Ok(Some(Pause::DisplayReset)),
 			Routed::Ignored => Ok(None),
 			Routed::Repaint => {
@@ -5494,7 +5561,7 @@ impl NativeHost {
 		match self.presenter.drain_mailbox()? {
 			Routed::Quit => return Ok(NativeEffect::Quit),
 			Routed::Ignored => {},
-			routed @ (Routed::ExternalEditor | Routed::Suspend) => {
+			routed @ (Routed::ExternalEditor | Routed::LocalEditor | Routed::Suspend) => {
 				return Ok(self.finish_native_input(routed));
 			},
 			Routed::Repaint | Routed::RebuildProjection | Routed::DisplayReset => changed = true,
@@ -5655,6 +5722,12 @@ impl NativeHost {
 		match routed {
 			Routed::Quit => NativeEffect::Quit,
 			Routed::Ignored => NativeEffect::Ignored,
+			// A `/local` file runs in place as well.
+			Routed::LocalEditor => {
+				self.presenter.run_pending_local();
+				self.refresh();
+				NativeEffect::Consumed
+			},
 			// A window has no tty to release: the external editor runs in
 			// place, suspend and display reset degrade to a repaint.
 			Routed::ExternalEditor => {

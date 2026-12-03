@@ -108,6 +108,13 @@ pub fn roster(con: &Arc<Ctx>) -> Vec<Command> {
 			{
 				None
 			},
+			// `/local` is hidden from the palette until `cl_local_command_enabled` is on.
+			RegItem::Cmd(spec)
+				if spec.name == "local"
+					&& !crate::commands::session::CL_LOCAL_COMMAND_ENABLED.get(con) =>
+			{
+				None
+			},
 			RegItem::Cmd(spec) => Some(spec),
 			RegItem::Var(_) | RegItem::Action(_) => None,
 		})
