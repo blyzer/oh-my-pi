@@ -62,7 +62,10 @@ Price assumption: `slow` resolves to `anthropic/claude-fable-5-2` (read from the
 - Oracle judge: 17/21 recall@5, 4/4 negatives abstained.
 - Null judge at 0: 0/21. Null judge at 100: 1/21 (an arbitrary top-5 from the sort order).
 - Constant 50: 1/21.
-- Induced API error: the runner records it in `errors.jsonl` and retries; a fully failed query is marked `error`, never scored as zero. This path was not exercised by the real run.
+- Induced API error, every third call: the runner retried and all 11 requests succeeded (5 retries, 0 failed after retries), so `errors.jsonl` stayed empty and the run was scored. Deviation: the ADR contract's strict scoring treats pass-on-retry as a fail; this runner scores it and counts it in `retries`. The pilot had 0 retries, so no reported number is affected. Recorded here rather than changed after the fact.
+- Every call failing: 28 of 28 requests failed, the query is marked `status: error`, and no file is scored as zero.
+- Determinism: the same oracle judge on the same query, run twice, gives identical top-5 (`docs/research/minimizer-savings.md` first).
+- Not run: a judge that answers a confident answer to the wrong question. That needs a live judge, which the zero-spend preflight does not have.
 
 ## Judgement
 
