@@ -50,10 +50,11 @@ const INTERNAL_ROOT_MAX_ENTRIES: usize = 4_096;
 /// session document state.
 #[derive(Clone)]
 pub struct WorkspaceSearchAdapter {
-	host:         WorkspaceHost,
-	documents:    DocumentHost,
-	read_sources: ReadSourceAdapter,
-	resolvers:    sync::Arc<ResolverTable<UrlResolver>>,
+	host:            WorkspaceHost,
+	documents:       DocumentHost,
+	read_sources:    ReadSourceAdapter,
+	resolvers:       sync::Arc<ResolverTable<UrlResolver>>,
+	site_extractors: bool,
 }
 
 impl WorkspaceSearchAdapter {
@@ -64,8 +65,9 @@ impl WorkspaceSearchAdapter {
 		documents: DocumentHost,
 		read_sources: ReadSourceAdapter,
 		resolvers: sync::Arc<ResolverTable<UrlResolver>>,
+		site_extractors: bool,
 	) -> Self {
-		Self { host, documents, read_sources, resolvers }
+		Self { host, documents, read_sources, resolvers, site_extractors }
 	}
 }
 
@@ -100,6 +102,7 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 		let host = self.host.clone();
 		let read_sources = self.read_sources.clone();
 		let resolvers = sync::Arc::clone(&self.resolvers);
+		let site_extractors = self.site_extractors;
 		async move {
 			let cancel = CancellationToken::new();
 			let blocking_cancel = Arc::new(AtomicBool::new(false));
@@ -117,6 +120,7 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 				&request,
 				deadline,
 				&cancel,
+				site_extractors,
 			)
 			.await?;
 			let operation = task::spawn_blocking(move || {
@@ -476,6 +480,7 @@ async fn materialize_external_roots(
 	request: &grep::SearchRequest,
 	deadline: Instant,
 	cancel: &CancellationToken,
+	site_extractors: bool,
 ) -> Result<ExternalMaterialization, grep::Fault> {
 	let mut materialized = ExternalMaterialization::default();
 	for (root_index, root) in request.roots.iter().enumerate() {
@@ -516,9 +521,12 @@ async fn materialize_external_roots(
 				}
 			},
 			SearchRootKind::Url => {
-				let target = time::timeout(remaining, materialize_url_root(sources, root, root_index))
-					.await
-					.map_err(|_| grep::Fault::TimedOut)??;
+				let target = time::timeout(
+					remaining,
+					materialize_url_root(sources, root, root_index, site_extractors),
+				)
+				.await
+				.map_err(|_| grep::Fault::TimedOut)??;
 				materialized.by_root.insert(root_index, vec![target]);
 			},
 			SearchRootKind::Internal => {
@@ -645,11 +653,12 @@ async fn materialize_url_root<C: web::types::HttpClient + Sync>(
 	client: &C,
 	root: &SearchRoot,
 	root_index: usize,
+	site_extractors: bool,
 ) -> Result<MemorySearchTarget, grep::Fault> {
 	let parsed = web::parse_target(root.path.as_str())
 		.map_err(grep_workspace_message)?
 		.ok_or_else(|| grep_workspace_message(format!("invalid URL: {}", root.path)))?;
-	let rendered = web::read(client, &parsed.url, false)
+	let rendered = web::read_with(client, &parsed.url, false, site_extractors)
 		.await
 		.map_err(grep_workspace_message)?;
 	Ok(MemorySearchTarget {
@@ -1635,6 +1644,7 @@ mod tests {
 			documents,
 			read_sources,
 			sync::Arc::new(ResolverTable::default()),
+			false,
 		)
 	}
 
@@ -2290,6 +2300,52 @@ mod tests {
 		}
 	}
 
+	#[derive(Clone)]
+	struct KevFeedClient;
+
+	const KEV_TEST_FEED: &str = r#"{"vulnerabilities":[{"cveID":"CVE-2021-44228","vulnerabilityName":"First"},{"cveID":"CVE-2021-45046","vulnerabilityName":"Second","vendorProject":"Apache"}]}"#;
+
+	impl web::types::HttpClient for KevFeedClient {
+		fn get(
+			&self,
+			request: web::types::HttpRequest,
+		) -> impl Future<Output = Result<web::types::HttpResponse, WebError>> + Send + '_ {
+			future::ready(Ok(web::types::HttpResponse {
+				final_url:    request.url,
+				status:       200,
+				content_type: Some(sf!("application/json")),
+				headers:      Default::default(),
+				body:         Bytes::from_static(KEV_TEST_FEED.as_bytes()),
+			}))
+		}
+	}
+
+	/// Grep and read must agree on a CISA URL: with the flag on, the URL root
+	/// holds the named entry only, as read renders it; with it off, the
+	/// catalog's first-40 dump.
+	#[tokio::test]
+	async fn url_root_offers_cisa_urls_to_site_extractors_only_when_enabled() {
+		let url = "https://www.cisa.gov/known-exploited-vulnerabilities/CVE-2021-45046";
+		let root = SearchRoot {
+			original: sf!(url),
+			path:     sf!(url),
+			kind:     SearchRootKind::Url,
+			ranges:   Box::default(),
+		};
+		let on = materialize_url_root(&KevFeedClient, &root, 0, true)
+			.await
+			.expect("materialize with extractors");
+		let on_text = String::from_utf8_lossy(&on.content);
+		assert!(on_text.starts_with("# CVE-2021-45046\n"), "{on_text}");
+		assert!(!on_text.contains("CVE-2021-44228"), "{on_text}");
+
+		let off = materialize_url_root(&KevFeedClient, &root, 0, false)
+			.await
+			.expect("materialize through catalog");
+		let off_text = String::from_utf8_lossy(&off.content);
+		assert!(off_text.contains("CVE-2021-44228"), "{off_text}");
+	}
+
 	#[tokio::test]
 	async fn url_root_round_trips_canned_http_into_memory_search() {
 		let root = SearchRoot {
@@ -2298,7 +2354,7 @@ mod tests {
 			kind:     SearchRootKind::Url,
 			ranges:   Box::default(),
 		};
-		let target = materialize_url_root(&CannedHttpClient, &root, 3)
+		let target = materialize_url_root(&CannedHttpClient, &root, 3, false)
 			.await
 			.expect("materialize URL");
 		let result = omp_grep::search(&target.content, &omp_grep::GrepOptions {

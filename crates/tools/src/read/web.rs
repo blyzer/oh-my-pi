@@ -113,7 +113,20 @@ pub async fn read<C: HttpClient + Sync>(
 	url: &Url,
 	raw: bool,
 ) -> Result<RenderResult, WebError> {
-	Ok(read_resource(client, url, raw).await?.render)
+	read_with(client, url, raw, false).await
+}
+
+/// Like read, but with site_extractors on the URL is first offered to the site
+/// extractors.
+pub async fn read_with<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	raw: bool,
+	site_extractors: bool,
+) -> Result<RenderResult, WebError> {
+	Ok(read_resource_with(client, url, raw, site_extractors)
+		.await?
+		.render)
 }
 
 /// Fetches and renders a URL while retaining media bytes needed by `read`.

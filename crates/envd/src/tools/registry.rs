@@ -1401,6 +1401,7 @@ pub(super) const fn production_search_policy(
 	omp_tools::grep::SearchPolicy {
 		fetch_enabled:      tool_settings.fetch_enabled,
 		credentialed_fetch: true,
+		site_extractors:    tool_settings.read_site_extractors,
 	}
 }
 

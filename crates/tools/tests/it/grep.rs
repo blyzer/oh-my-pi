@@ -582,8 +582,11 @@ fn judging_registry(policy: grep::SearchPolicy) -> omp_tool::Registry {
 
 /// The production policy shape: URL roots enabled and credentialed resolvers
 /// registered.
-const PRODUCTION_POLICY: grep::SearchPolicy =
-	grep::SearchPolicy { fetch_enabled: true, credentialed_fetch: true };
+const PRODUCTION_POLICY: grep::SearchPolicy = grep::SearchPolicy {
+	fetch_enabled:      true,
+	credentialed_fetch: true,
+	site_extractors:    false,
+};
 
 /// Each call is judged by what its roots fetch, with the root kinds the
 /// workspace routes them by: a local path, a line selector, an archive
@@ -661,7 +664,7 @@ fn grep_maximum_holds_the_fetches_its_policy_permits() {
 		(false, true, credentialed),
 		(false, false, None),
 	] {
-		let policy = grep::SearchPolicy { fetch_enabled, credentialed_fetch };
+		let policy = grep::SearchPolicy { fetch_enabled, credentialed_fetch, site_extractors: false };
 		assert_eq!(grep::spec(policy).effects, search_effects(ceiling), "{policy:?}");
 		let registry = judging_registry(policy);
 		let judge = |path: &str| {
@@ -724,7 +727,11 @@ fn url_roots_are_refused_before_the_search_while_fetches_are_disabled() {
 			.collect::<Vec<_>>();
 		(terminal, searched)
 	};
-	let disabled = grep::SearchPolicy { fetch_enabled: false, credentialed_fetch: true };
+	let disabled = grep::SearchPolicy {
+		fetch_enabled:      false,
+		credentialed_fetch: true,
+		site_extractors:    false,
+	};
 	let mixed = r#"{"pattern":"needle","path":"src; https://docs.rs/x:1-5"}"#;
 	let (terminal, searched) = run(disabled, mixed);
 	assert_eq!(terminal, Err(grep::Fault::UrlRootDisabled { root: sf!("https://docs.rs/x:1-5") }));
