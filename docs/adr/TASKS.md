@@ -434,6 +434,20 @@ Found while building units 2 and 4, and not part of R1:
 
 - **DONE** ADR 0054 slice 6: tar (opt-in, unix only, behind cap-shell-archive, forwarded through omp-envd and omp-app; not in app's default features). Create, list and extract with gz, bz2, xz and zst. Extraction refuses ../ and absolute members, members through a link this archive made, escaping or absolute hard links, setuid and setgid files, and devices and FIFOs; writes go through the no-follow seam. analysis.rs tar arm is enabled-only, and envd admission is tested. Deviations and residuals from GNU tar are in ADR 0054 Status in omp. Remote runs on BuildBuddy: omp-shell-builtins 1323 passed with cap-shell-archive and 1306 without (99bcf79bed); omp-shell 367 passed (60d825db25); omp-envd 1421 passed, 3 skipped, with the feature (7c38eb67a5) and 1421 passed, 3 skipped without it (60d825db25, before the awk example change, not rerun); check-pkg with the feature for omp-envd and omp-app passed (60d825db25); license-check with the pinned cargo-deny 0.20.2 passed licenses and sources after a package-scoped libbz2-rs-sys exception (29eb4b4040). Recipes added: remote-plain-test-features (4cef73a614), check-pkg-features (60d825db25), remote-license-check (f01b9c7009). Not verified: omp-app test suite, full workspace suite, a concurrent race test, Windows (unix only). No PR opened.
 
+## ADR 0061 — ratchet policy: host-owned held-out gate (proposed 2026-11-13; reviewed 2026-11-13)
+
+Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-owner-answers-1203`. This section follows the slice table; the ADR header still reads `proposed` on `omp2`, and O2 (the ADR 0006 amendment) is not answered in this file.
+
+- **DONE** R0 pure crate `omp-evalgate` (`crates/evalgate`): frozen stratified split, mulberry32, t-table noise, paired verdicts, keep/revert/rerun decision with upstream precedence, completeness and test-trace refusal, plateau counters. Tests written first (red commit `b04232a065` and its fix); green on BuildBuddy, 25 of 25 tests, clippy clean for the crate.
+- **OPEN** P0 owner prerequisites: accept the ADR 0006 amendment adding `__evalgate__` (D8, O2) and the host-owned evidence layout (D7). R0 did not need them.
+- **OPEN** E1 Director spike (D13, O6). Gates R4 only.
+- **OPEN** R1 host storage under `omp_core::dirs` keyed by project and flow (O3), and approval digests. Blocked on the storage directory API being traced.
+- **OPEN** R2 `__evalgate__` op, helper, approvals and pricing, behind `sv_evalgate_enabled` (D8, D10, O4, O5). Needs the 0006 amendment.
+- **OPEN** R3 `/ratchet` and the `evalgate` prompt mode.
+- **OPEN** R4 Director engagement, only if E1 passes.
+- **OPEN** R5 stall categorisation, after ADR 0060 slice L5.
+- **OPEN** S1 publish-time credential scan and S2 `omp ext new --skills` stub entry (O8). Independent of the ratchet.
+
 ## ADR 0075 — extension credential host placement (accepted 2026-11-25, with conditions)
 
 Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). All slices are present in code: S-amend, S0, S1 and S3 landed in PR #734, S2 in PR #738, S4 in PR #741, and S5 after it (re-read 2026-12-02 at `omp2` `31ceada225`). The credentials CONTROL domain is not bound in production; S4 placement uses its own `PlacementAuthority`, bound in the headless kernel. The owner chose option A: the host places the credential header and the key never reaches the extension. Slices are one PR each, in this order.

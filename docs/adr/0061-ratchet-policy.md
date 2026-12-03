@@ -182,7 +182,7 @@ Readiness verdict (provisional; the reviewer read fragments), and resolution:
 
 ## Status in omp
 
-**Status: Not started.** Reusable: ADW acceptance and replay; the autoresearch Director's resume loop; `agent()` and `completion()` in the eval prelude; `Pricing::cost`; the signed extension index and `omp ext`; `omp-secrets` credential rules. Not implemented: the gate, the store, the bridge op, the helper, `/ratchet`, the credential scan on publish, the skill-only template, autoresearch's tools. Unverified: whether a bridge handler can raise a dialog (O4); the host storage directory API (O3); the served-model-to-pricing lookup (O5); whether a Director can read a handler-written journal entry (E1); install, lock and sync with a stub-entry skill pack.
+**Status: Partially implemented (R0 only).** R0, the pure gate crate `omp-evalgate` (`crates/evalgate`), is in code: 25 tests pass on BuildBuddy (run `5134f7a5-b248-438f-a272-470ebfb1b450`), and the golden vectors come from upstream `c308970263` (`crates/evalgate/tests/golden/generate.ts`). Reusable: ADW acceptance and replay; the autoresearch Director's resume loop; `agent()` and `completion()` in the eval prelude; `Pricing::cost`; the signed extension index and `omp ext`; `omp-secrets` credential rules. Not implemented: the host gate wiring, the store, the bridge op, the helper, `/ratchet`, the credential scan on publish, the skill-only template, autoresearch's tools. Unverified: whether a bridge handler can raise a dialog (O4); the host storage directory API (O3); the served-model-to-pricing lookup (O5); whether a Director can read a handler-written journal entry (E1); install, lock and sync with a stub-entry skill pack.
 
 ## References
 
