@@ -15,6 +15,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use omp_agent::{DispatchPolicy, Kernel, RunControl, StaticPrompt, TurnInput};
 use omp_ai::{BlockKind, ChatEvent, Completion, ExecutionReceipt, FinishReason, Usage};
+use omp_app::{attach_cmd, cli::AttachArgs};
 use omp_core::Str;
 use omp_dom::{Dom, PropId, Value};
 use omp_driver::{
@@ -305,5 +306,106 @@ async fn p16_an_observer_over_ssh_converges_and_follows_a_live_turn() -> Result<
 	drop(stream);
 	forward.close().await.context("close the forward")?;
 	host.abort();
+	Ok(())
+}
+
+/// Runs the host's side of a watched attachment: answers the subscription,
+/// runs a live turn that the attachment must carry, then tears the host down
+/// so the attachment ends.
+async fn drive_watched_turn(
+	owner: &Owner,
+	session: &mut Session,
+	kernel: &mut Kernel<ScriptedInference>,
+	host: tokio::task::AbortHandle,
+) -> Result<()> {
+	owner.serve_one(session).await?;
+	kernel
+		.run_turn(
+			session,
+			TurnInput { text: Str::new_static(SECOND_QUESTION), attachments: Vec::new() },
+			RunControl::default(),
+		)
+		.await
+		.context("watched turn")?;
+	host.abort();
+	Ok(())
+}
+
+/// `omp attach --observe --via` is the command the operator runs. Its own path
+/// (the forward, the dial, the observation and the close) runs against the same
+/// host, and the observation attaches rather than being refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn p16_the_attach_command_observes_over_the_forward() -> Result<()> {
+	let scratch = tempfile::tempdir().context("scratch")?;
+	let data_dir = scratch.path().join("data");
+	let project = scratch.path().join("project");
+	std::fs::create_dir_all(&project).context("project root")?;
+
+	let mut session = create_session(&scratch.path().join("p16cmd.oms")).context("session")?;
+	let (inference, _) = ScriptedInference::new([reply(FIRST_ANSWER), reply(SECOND_ANSWER)]);
+	let mut kernel = Kernel::new(
+		inference,
+		Arc::new(Registry::new()),
+		DispatchPolicy::new(BlobStore::open(scratch.path().join("blobs")).context("blobs")?),
+		StaticPrompt(Str::new_static("P16")),
+	);
+	kernel
+		.run_turn(
+			&mut session,
+			TurnInput { text: Str::new_static(FIRST_QUESTION), attachments: Vec::new() },
+			RunControl::default(),
+		)
+		.await
+		.context("history turn")?;
+
+	let sessions = Arc::new(SessionRegistry::new());
+	let owner = register(&sessions, &kernel, &project);
+	let wire = build_wire(&sessions)?;
+	let host = tokio::spawn({
+		let wire = Arc::clone(&wire);
+		let data_dir = data_dir.clone();
+		async move { wire.serve(&data_dir).await }
+	});
+	let owner_socket = omp_driver::session_wire::socket_path(&data_dir);
+	for _ in 0..200 {
+		if owner_socket.exists() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(25)).await;
+	}
+	if !owner_socket.exists() {
+		return Err(omp_e2e::error(format!("the wire never bound {}", owner_socket.display())));
+	}
+
+	let ssh = test_support::spawn()
+		.await
+		.map_err(|error| omp_e2e::error(error.to_string()))?;
+	let service = test_support::fixture_service(ssh.addr, scratch.path())
+		.map_err(|error| omp_e2e::error(error.to_string()))?;
+	let alias = Str::new(test_support::FIXTURE_ALIAS);
+	let args = AttachArgs {
+		session:       Some(Str::new(SESSION)),
+		observe:       true,
+		socket:        None,
+		via:           Some(alias.clone()),
+		remote_socket: Some(owner_socket),
+		resume:        None,
+		json:          false,
+		project:       None,
+	};
+
+	let (attached, driven) = tokio::join!(
+		attach_cmd::attach_over_forward(args, &service, &alias, &data_dir),
+		drive_watched_turn(&owner, &mut session, &mut kernel, host.abort_handle()),
+	);
+	driven?;
+	let _ = host.await;
+
+	// The host tore the attachment down mid-stream, so the command reports a
+	// truncated attachment. A refusal would mean the command never attached.
+	let error = attached.expect_err("a torn-down host ends the attachment");
+	let text = format!("{error:?}");
+	assert!(text.contains("truncated"), "the attachment was live and cut short, got {text}");
+	assert!(!text.contains("refused"), "the command attached rather than being refused, got {text}");
 	Ok(())
 }
