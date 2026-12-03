@@ -2,8 +2,9 @@
 
 use std::{
 	collections::BTreeMap,
-	io::Cursor,
-	path::{Path, PathBuf},
+	fs,
+	io::{self, Cursor},
+	path::{Component, Path, PathBuf},
 	sync::Arc,
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -36,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	approval_relay::OwnedApprovals,
-	exec_settings::{canonical_protected_location, protected_write_paths},
+	exec_settings::protected_write_paths,
 	fetch_host::{NETWORK_APPROVAL_KIND, NamedFetches},
 };
 
@@ -848,10 +849,11 @@ pub(crate) fn bash_ir(
 	})
 }
 
-/// The protected write locations of this host: the sandbox's protected set
-/// ([`protected_write_paths`]) for the host's data directory and home, none
-/// when either is unknown. A call that touches one asks in every approval
-/// mode ([`protected_touch`]).
+/// The protected write locations of this host.
+///
+/// They are the sandbox's protected set ([`protected_write_paths`]) for the
+/// host's data directory and home, none when either is unknown. A call that
+/// touches one asks in every approval mode ([`protected_touch`]).
 pub fn host_protected_paths() -> Arc<[PathBuf]> {
 	match (omp_core::dirs::data_dir(None), omp_core::dirs::home_dir()) {
 		(Ok(data_dir), Some(home)) => protected_write_paths(&data_dir, &home).into(),
@@ -859,10 +861,11 @@ pub fn host_protected_paths() -> Arc<[PathBuf]> {
 	}
 }
 
-/// What a call's arguments touch that only the user may change (ADR 0072
-/// Q2), relative paths resolved against `root`: an `omp config set` or
-/// `omp config unset` command, or a write under one of `protected` by a
-/// shell command, a write-tier call's `path` argument or an `edit` section.
+/// What a call's arguments touch that only the user may change (ADR 0072 Q2).
+///
+/// That is an `omp config set` or `omp config unset` command, or a write
+/// under one of `protected` by a shell command, a write-tier call's `path`
+/// argument or an `edit` section, relative paths resolved against `root`.
 ///
 /// The shell rule is a heuristic over the parsed command. A command name,
 /// word or path the parser cannot read statically (a variable, `$(...)`,
@@ -963,15 +966,38 @@ fn writes_authored_target(
 }
 
 /// Whether `target` lies under one of `protected`, compared by component
-/// after resolving symbolic links through its deepest existing folder. A
-/// target that cannot be resolved counts as protected.
+/// after [`resolve_target`]. A target that cannot be resolved counts as
+/// protected.
 fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
-	match canonical_protected_location(target) {
-		Ok(canonical) => protected
+	match resolve_target(target) {
+		Ok(resolved) => protected
 			.iter()
-			.any(|location| canonical.starts_with(location)),
+			.any(|location| resolved.starts_with(location)),
 		Err(_) => true,
 	}
+}
+
+/// `target` made absolute, with symbolic links resolved through every
+/// existing prefix and `..` applied in order. A `..` after a missing folder
+/// cancels it, which is exact because a missing folder is not a link: a
+/// write to `new/../notes.md` lands in the workspace.
+fn resolve_target(target: &Path) -> io::Result<PathBuf> {
+	let mut resolved = PathBuf::new();
+	for component in std::path::absolute(target)?.components() {
+		match component {
+			Component::CurDir => {},
+			Component::ParentDir => {
+				resolved.pop();
+			},
+			named => {
+				resolved.push(named);
+				if fs::symlink_metadata(&resolved).is_ok() {
+					resolved = fs::canonicalize(&resolved)?;
+				}
+			},
+		}
+	}
+	Ok(resolved)
 }
 
 fn timeout_denial(invocation_id: &str) -> PolicyDenied {
@@ -2262,6 +2288,16 @@ mod tests {
 		let outside = sibling.join("a.cfg");
 		assert!(!asks("write", serde_json::json!({ "path": outside, "content": "x" }), &write));
 		assert!(!asks("write", serde_json::json!({ "path": "notes.md", "content": "x" }), &write));
+		assert!(!asks(
+			"write",
+			serde_json::json!({ "path": "new/../notes.md", "content": "x" }),
+			&write
+		));
+		assert!(asks(
+			"write",
+			serde_json::json!({ "path": "new/../link/config.cfg", "content": "x" }),
+			&write
+		));
 		assert!(!asks("bash", shell(String::from("echo x > notes.md")), &none));
 		assert!(!asks("read", serde_json::json!({ "path": config }), &none));
 	}
