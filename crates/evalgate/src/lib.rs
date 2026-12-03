@@ -8,7 +8,7 @@
 //! ([`FlowState::gate`]).
 //!
 //! The crate is pure: no I/O, no clock, no randomness of its own. The caller
-//! supplies the seed, the rows and their priced cost. The rules port OMPv1
+//! supplies the seed, the rows and their priced cost. The rules port `OMPv1`
 //! `ratchet.ts` at `c308970263`; the tests pin them with golden vectors
 //! produced by running the upstream functions.
 

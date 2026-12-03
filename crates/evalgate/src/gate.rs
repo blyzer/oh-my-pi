@@ -611,7 +611,7 @@ impl FlowState {
 	}
 
 	/// Whether the baseline has been gated, which freezes the split.
-	pub fn baseline_gated(&self) -> bool {
+	pub const fn baseline_gated(&self) -> bool {
 		!self.rounds.is_empty()
 	}
 

@@ -1,4 +1,4 @@
-//! ADR 0061 slice R0: the pure gate, pinned to OMPv1 `ratchet.ts` at
+//! ADR 0061 slice R0: the pure gate, pinned to `OMPv1` `ratchet.ts` at
 //! `c308970263`.
 #![allow(
 	clippy::suboptimal_flops,
