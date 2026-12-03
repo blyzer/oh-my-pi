@@ -15,7 +15,7 @@
 //! already committed stay committed: nothing is rolled back (D6).
 
 use std::{
-	collections::BTreeSet,
+	collections::{BTreeMap, BTreeSet},
 	fs, io,
 	path::{Path, PathBuf},
 };
@@ -29,6 +29,9 @@ use super::{
 	RestorePlan, Slot, WorkspaceError, WorkspaceOperationError, WorkspaceOperations, checked_join,
 	file_uri, lstat_slot, map_operation_error, merge::UNVERBATIM, workspace_conflict,
 };
+
+/// The documents a plan opened before the workspace lease, by path.
+pub(super) type PlanLeases = BTreeMap<Str, DocumentLease>;
 
 /// What one apply did.
 #[derive(Default)]
@@ -128,8 +131,8 @@ impl Stop {
 			) => pb::ConflictReason::ModifiedAfterSnapshot,
 			_ => pb::ConflictReason::PathChanged,
 		};
-		// The lease-holder conflict names its holder in the detail, so the
-		// authority's refusal text is kept for every other reason only.
+		// An open-lease conflict names its holder in the detail, so the authority's
+		// message is kept for every other reason only.
 		let detail = (reason != pb::ConflictReason::OpenLease).then(|| message.clone());
 		Self { reason, detail, effects: false }
 	}
@@ -142,6 +145,44 @@ impl From<ApplyFailure> for Stop {
 }
 
 impl WorkspaceOperations {
+	/// Opens, before the workspace lease is taken, the documents the plan writes
+	/// or deletes. The authority refuses an open under a lease, even one this
+	/// connection holds, so the restore has always opened its documents first. A
+	/// file under a directory the plan creates has no parent yet: no document is
+	/// opened for it, and it is created by URI instead.
+	pub(super) async fn open_plan_documents(
+		&self,
+		plan: &MergePlan,
+		cancel: &CancellationToken,
+	) -> Result<PlanLeases, WorkspaceOperationError> {
+		let root = self.inner.workspace.root();
+		let mut leases = PlanLeases::new();
+		for operation in plan.operations() {
+			let (path, writes) = match operation {
+				MergeOperation::WriteFile { path, .. } => (path, true),
+				MergeOperation::DeleteFile { path } if !replaced_by_another_kind(plan, path) => {
+					(path, false)
+				},
+				_ => continue,
+			};
+			let Ok(slot) = lstat_slot(root, Path::new(path.as_str())) else {
+				continue;
+			};
+			let openable = if writes {
+				matches!(slot, Slot::Absent | Slot::File)
+			} else {
+				slot == Slot::File
+			};
+			if !openable || !parent_is_directory(root, path) {
+				continue;
+			}
+			let uri = file_uri(&checked_join(root, path.as_str())?)?;
+			let lease = self.inner.documents.open(uri, None, cancel).await?;
+			leases.insert(path.clone(), lease);
+		}
+		Ok(leases)
+	}
+
 	/// Applies `plan` in order, under the workspace lease the caller holds.
 	/// `prior` is the manifest the plan was made against: the parent for a
 	/// merge, the workspace before a restore. The apply stops at the first plan
@@ -150,6 +191,7 @@ impl WorkspaceOperations {
 		&self,
 		plan: &MergePlan,
 		prior: &Manifest,
+		leases: &mut PlanLeases,
 		cancel: &CancellationToken,
 	) -> Result<Applied, WorkspaceOperationError> {
 		let mut applied = Applied::default();
@@ -157,7 +199,10 @@ impl WorkspaceOperations {
 			if cancel.is_cancelled() {
 				return Err(WorkspaceError::Cancelled.into());
 			}
-			match self.apply_operation(plan, operation, prior, cancel).await {
+			match self
+				.apply_operation(plan, operation, prior, leases, cancel)
+				.await
+			{
 				Ok(()) => {
 					if operation.is_removal() {
 						applied.deleted += 1;
@@ -183,22 +228,25 @@ impl WorkspaceOperations {
 		plan: &MergePlan,
 		operation: &MergeOperation,
 		prior: &Manifest,
+		leases: &mut PlanLeases,
 		cancel: &CancellationToken,
 	) -> Result<(), Stop> {
 		check_ancestors(self.inner.workspace.root(), operation.path().as_str())?;
 		match operation {
 			MergeOperation::WriteFile { path, mode, hash } => {
-				self.write_file(path, *mode, hash, prior, cancel).await
+				self
+					.write_file(path, *mode, hash, prior, leases, cancel)
+					.await
 			},
 			// A file that the plan replaces with a directory or a link is removed
-			// by path, not through its document: a document transaction leaves the
-			// document open for about 250 ms after the lease is released, and the
-			// authority refuses to create a link or a directory where a document
-			// is open. The removal here opens no document.
+			// by path, not through its document: a document opened for the file
+			// stays open for about 250 ms after its lease is released, and the
+			// authority refuses to create a link or a directory where a document is
+			// open. So no document is opened for it.
 			MergeOperation::DeleteFile { path } if replaced_by_another_kind(plan, path) => {
 				self.delete_file_by_path(path, prior, cancel).await
 			},
-			MergeOperation::DeleteFile { path } => self.delete_file(path, prior, cancel).await,
+			MergeOperation::DeleteFile { path } => self.delete_file(path, prior, leases, cancel).await,
 			MergeOperation::CreateDirectory { path } => self.create_directory(path, cancel).await,
 			MergeOperation::RemoveDirectory { path } => self.remove_directory(path, cancel).await,
 			MergeOperation::CreateLink { path, target } => {
@@ -224,9 +272,10 @@ impl WorkspaceOperations {
 
 	/// Checks that the path still holds the kind the plan was made against.
 	fn expect_slot(&self, path: &Str, expected: Slot) -> Result<(), Stop> {
-		match self.slot_at(path)? {
-			slot if slot == expected => Ok(()),
-			_ => Err(Stop::modified(sf!("the path no longer holds what the plan was made against"))),
+		if self.slot_at(path)? == expected {
+			Ok(())
+		} else {
+			Err(Stop::modified(sf!("the path no longer holds what the plan was made against")))
 		}
 	}
 
@@ -248,31 +297,26 @@ impl WorkspaceOperations {
 		}
 	}
 
-	/// Opens the document at `path`. When the plan recorded a file there, the
-	/// file must still hold it. The document opens first, so a change after the
-	/// check fails the commit on the document's revision.
-	async fn open_checked(
+	/// Checks an opened document against the file the plan recorded at its path.
+	/// The document was opened before the lease, so a change after the check
+	/// fails the commit on the document's revision.
+	fn check_lease(
 		&self,
 		path: &Str,
+		lease: &DocumentLease,
 		expected: Option<&ManifestEntry>,
 		cancel: &CancellationToken,
-	) -> Result<DocumentLease, Stop> {
-		let (absolute, uri) = self.locate(path)?;
-		let lease = self
-			.inner
-			.documents
-			.open(uri, None, cancel)
-			.await
-			.map_err(|error| Stop::document(&error))?;
-		if let Some(entry) = expected {
-			if !document_present(&lease) {
-				return Err(Stop::modified(sf!(
-					"the document is gone: the plan recorded a file at the path"
-				)));
-			}
-			self.expect_content(&absolute, entry, cancel)?;
+	) -> Result<(), Stop> {
+		let Some(entry) = expected else {
+			return Ok(());
+		};
+		if !document_present(lease) {
+			return Err(Stop::modified(sf!(
+				"the document is gone: the plan recorded a file at the path"
+			)));
 		}
-		Ok(lease)
+		let (absolute, _) = self.locate(path)?;
+		self.expect_content(&absolute, entry, cancel)
 	}
 
 	/// Writes a regular file. A file the plan recorded is replaced only while it
@@ -285,25 +329,38 @@ impl WorkspaceOperations {
 		mode: u32,
 		hash: &Hash32,
 		prior: &Manifest,
+		leases: &mut PlanLeases,
 		cancel: &CancellationToken,
 	) -> Result<(), Stop> {
 		let expected = prior.entries.get(path);
-		let slot = self.slot_at(path)?;
-		let fits = match expected {
-			Some(_) => slot == Slot::File,
-			None => matches!(slot, Slot::Absent | Slot::File),
+		let fits = match (expected, self.slot_at(path)?) {
+			(Some(_), slot) => slot == Slot::File,
+			(None, slot) => matches!(slot, Slot::Absent | Slot::File),
 		};
 		if !fits {
 			return Err(Stop::modified(sf!(
 				"the path no longer holds what the plan was made against"
 			)));
 		}
-		let lease = self.open_checked(path, expected, cancel).await?;
+		let (_, uri) = self.locate(path)?;
 		let entry = ManifestEntry { path: path.clone(), mode, hash: *hash.as_bytes() };
-		let plan = if document_present(&lease) {
-			RestorePlan::Replace { entry, lease }
-		} else {
-			RestorePlan::Create { entry, lease }
+		let plan = match leases.remove(path) {
+			Some(lease) => {
+				self.check_lease(path, &lease, expected, cancel)?;
+				if document_present(&lease) {
+					RestorePlan::Replace { entry, lease }
+				} else {
+					RestorePlan::Create { entry, uri, lease: Some(lease) }
+				}
+			},
+			// The plan makes the parent, so no document was opened for the path. It
+			// can record no file there: a recorded file's parent is a directory.
+			None if expected.is_none() => RestorePlan::Create { entry, uri, lease: None },
+			None => {
+				return Err(Stop::modified(sf!(
+					"the document for the path was not opened before the lease"
+				)));
+			},
 		};
 		self
 			.apply_restore_plan(plan, cancel)
@@ -316,11 +373,17 @@ impl WorkspaceOperations {
 		&self,
 		path: &Str,
 		prior: &Manifest,
+		leases: &mut PlanLeases,
 		cancel: &CancellationToken,
 	) -> Result<(), Stop> {
 		let expected = prior_file(prior, path)?;
 		self.expect_slot(path, Slot::File)?;
-		let lease = self.open_checked(path, Some(expected), cancel).await?;
+		let Some(lease) = leases.remove(path) else {
+			return Err(Stop::modified(sf!(
+				"the document for the path was not opened before the lease"
+			)));
+		};
+		self.check_lease(path, &lease, Some(expected), cancel)?;
 		self
 			.apply_restore_plan(RestorePlan::Delete { path: path.clone(), lease }, cancel)
 			.await
@@ -491,6 +554,15 @@ fn replaced_by_another_kind(plan: &MergePlan, path: &Str) -> bool {
 				| MergeOperation::CreateLink { path: other, .. } if other == path
 		)
 	})
+}
+
+/// Whether the parent of `path` is a real directory now, or `path` is at the
+/// root.
+fn parent_is_directory(root: &Path, path: &Str) -> bool {
+	match path.as_str().rsplit_once('/') {
+		None => true,
+		Some((parent, _)) => matches!(lstat_slot(root, Path::new(parent)), Ok(Slot::Dir)),
+	}
 }
 
 /// Re-checks, just before a plan is applied, that every ancestor of `path` is

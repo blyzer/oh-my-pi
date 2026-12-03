@@ -677,6 +677,7 @@ impl WorkspaceOperations {
 			.filter(|operation| operation.is_removal())
 			.count() as u64;
 		restored.conflicts.extend(planned.conflicts);
+		let mut leases = self.open_plan_documents(&plan, cancel).await?;
 		let paths = apply::lease_paths(&plan);
 		let (workspace_lease, lease_conflicts) = self
 			.acquire_restore_lease(&paths, request.dry_run, cancel)
@@ -712,7 +713,9 @@ impl WorkspaceOperations {
 		// tree and violate the cancellation boundary.
 		let commit_cancel = CancellationToken::new();
 
-		let applied = self.apply_plan(&plan, &current, &commit_cancel).await?;
+		let applied = self
+			.apply_plan(&plan, &current, &mut leases, &commit_cancel)
+			.await?;
 		if let Some(conflict) = applied.stopped {
 			restored.partial = !applied.committed.is_empty() || applied.effects;
 			restored.conflicts.push(conflict);
@@ -1000,6 +1003,7 @@ impl WorkspaceOperations {
 		cancel: &CancellationToken,
 		before_apply: impl FnOnce(),
 	) -> Result<(Vec<pb::WorkspaceConflict>, Vec<Str>), WorkspaceOperationError> {
+		let mut leases = self.open_plan_documents(plan, cancel).await?;
 		let paths = apply::lease_paths(plan);
 		let (workspace_lease, conflicts) =
 			self.acquire_restore_lease(&paths, dry_run, cancel).await?;
@@ -1012,7 +1016,7 @@ impl WorkspaceOperations {
 			)));
 		};
 		before_apply();
-		let applied = self.apply_plan(plan, parent, cancel).await?;
+		let applied = self.apply_plan(plan, parent, &mut leases, cancel).await?;
 		drop(workspace_lease);
 		Ok((applied.stopped.into_iter().collect(), applied.committed))
 	}
@@ -1441,7 +1445,8 @@ impl WorkspaceOperations {
 		cancel: &CancellationToken,
 	) -> Result<(), ApplyFailure> {
 		let before_commit = |reason| ApplyFailure { reason, effects: false };
-		let (path, lease, operation, mode) = match plan {
+		// The lease, when there is one, stays alive until the commit.
+		let (path, _lease, target, operation, mode) = match plan {
 			RestorePlan::Replace { entry, lease } => {
 				let bytes = self
 					.read_entry_blob(&entry)
@@ -1457,9 +1462,16 @@ impl WorkspaceOperations {
 					stale_policy:  document_pb::StalePolicy::Fail as i32,
 					format_policy: document_pb::FormatPolicy::Disabled as i32,
 				};
-				(entry.path, lease, document_mutation::Operation::Text(mutation), Some(entry.mode))
+				let target = lease_target(&lease);
+				(
+					entry.path,
+					Some(lease),
+					target,
+					document_mutation::Operation::Text(mutation),
+					Some(entry.mode),
+				)
 			},
-			RestorePlan::Create { entry, lease } => {
+			RestorePlan::Create { entry, uri, lease } => {
 				let bytes = self
 					.read_entry_blob(&entry)
 					.map_err(|error| before_commit(map_operation_error(&error)))?;
@@ -1468,7 +1480,17 @@ impl WorkspaceOperations {
 					existing_document: document_pb::ExistingDocumentPolicy::FailIfExists as i32,
 					format_policy:     document_pb::FormatPolicy::Disabled as i32,
 				};
-				(entry.path, lease, document_mutation::Operation::Create(mutation), Some(entry.mode))
+				let target = match &lease {
+					Some(lease) => lease_target(lease),
+					None => uri_target(&uri),
+				};
+				(
+					entry.path,
+					lease,
+					target,
+					document_mutation::Operation::Create(mutation),
+					Some(entry.mode),
+				)
 			},
 			RestorePlan::Delete { path, lease } => {
 				let revision = lease
@@ -1476,9 +1498,11 @@ impl WorkspaceOperations {
 					.revision
 					.clone()
 					.ok_or_else(|| before_commit(pb::ConflictReason::ModifiedAfterSnapshot))?;
+				let target = lease_target(&lease);
 				(
 					path,
-					lease,
+					Some(lease),
+					target,
 					document_mutation::Operation::Delete(document_pb::DeleteMutation {
 						base_revision: Some(revision),
 					}),
@@ -1492,7 +1516,7 @@ impl WorkspaceOperations {
 			.commit_transaction(
 				Bytes::copy_from_slice(&Ulid::generate().to_bytes()),
 				vec![document_pb::DocumentMutation {
-					document:  Some(lease_target(&lease)),
+					document:  Some(target),
 					operation: Some(operation),
 				}],
 				cancel,
@@ -1914,9 +1938,22 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 enum RestorePlan {
-	Replace { entry: ManifestEntry, lease: DocumentLease },
-	Create { entry: ManifestEntry, lease: DocumentLease },
-	Delete { path: Str, lease: DocumentLease },
+	Replace {
+		entry: ManifestEntry,
+		lease: DocumentLease,
+	},
+	/// A new document. Its lease is absent when the path had no parent to open
+	/// before the workspace lease was taken (ADR 0073 S4); the URI names it
+	/// then.
+	Create {
+		entry: ManifestEntry,
+		uri:   Str,
+		lease: Option<DocumentLease>,
+	},
+	Delete {
+		path:  Str,
+		lease: DocumentLease,
+	},
 }
 
 struct ApplyFailure {
@@ -2090,6 +2127,14 @@ fn worktree_info(record: &WorktreeRecord) -> Result<pb::WorktreeInfo, WorkspaceO
 		generation: record.generation,
 		props:      Default::default(),
 	})
+}
+
+/// The document target that names a document by URI, for one with no lease
+/// (ADR 0073 S4).
+fn uri_target(uri: &Str) -> document_pb::DocumentTarget {
+	document_pb::DocumentTarget {
+		target: Some(document_pb::document_target::Target::Uri(uri.to_string())),
+	}
 }
 
 fn file_uri(path: &Path) -> Result<Str, WorkspaceOperationError> {
