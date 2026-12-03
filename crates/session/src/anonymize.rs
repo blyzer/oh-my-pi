@@ -41,7 +41,7 @@ pub const REVIEW_NOTE: &str = "This export was anonymized by fixed rules. The re
 /// Entry labels chosen by code. They are kept; any other label becomes a
 /// placeholder.
 ///
-/// A test fails when a `label: Some(Str::new_static("..."))` literal in
+/// A test fails when a label literal given to `Str::new_static` in
 /// `crates/session/src` is missing here.
 pub const KNOWN_LABELS: &[&str] = &[
 	"con.remove",
