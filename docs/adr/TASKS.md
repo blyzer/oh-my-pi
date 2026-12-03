@@ -247,6 +247,7 @@ Owner prompt 2026-11-12, roadmap P0 to P5. New records: [0051](0051-durable-resu
   - **Owner decision status (2026-11-16):** Q10/Q15 resolve the bare program once at approval, then hash and re-hash it; Q14 places the kind in host vocabulary (`crates/ext`) with vendor rows in T2 and an `omp_api` bump; Q17 re-applies skipped settings only when the approval digest matches; Q2, Q5, Q11, Q12 and Q16 use the corrected recommendations recorded in the ACP design doc. AS is REV=2 with an end-to-end Python `Continue` test and denied-decision log; XS is method-first as above. RO1 (ADR 0052 router), accepted as corrected: required policy is a hard filter by exact match, and required features by containment (an extra feature is not a miss); cost and availability only order the executors that pass and never drop one; a confinement-bearing capability counts only when verified, not when advertised; when only unavailable executors pass the filters, the router refuses. The 11 unanimous items remain recommendations only. These are decisions and follow-up scope, not completed implementation.
   - ADR 0040 Gaps 1, 3, 4: do not accept yet. The two Step 2 tests ADR 0040 D1 requires do not exist (`execution_no_node_no_start_on_restart`, `execution_t13_crash_between_acceptance...`). Defer the Gap 2 live check with a hard trigger: before stage-2 work, before enabling `sv_exec_agent_runs` on any other machine, or before any non-test recipe. Keep the default off.
 - **DECIDED 2026-12-02** ADR 0051 is accepted with the ADR's recommended answers to O1 to O3 (STATUS.md). ADRs 0052 and 0053 stay proposals.
+- **OPEN** ADR 0053 `VerificationIR` (owner answer 2026-12-03, OQ-17): a real type defined in 0053 that must unify `omp-ci` `Pipeline`/`Job`, `forge::Check` and the `green-loop` cache. Slices are not defined; the S1 to S4 native-check slices are not slices of it. Define it (with the "Not yet specified" list) before code.
 - **OPEN** ADRs 0052 and 0053 are proposals, not implementation-ready (ADR 0051 was accepted 2026-12-02): an EGM implementation-readiness review (2026-11-12) found factual errors, now corrected, and decisions left open, now listed in each record's "Not yet specified" section. Settle those lists before code.
 - **OPEN** the question text for the four decisions above was judged not decidable from its own text for three of them (reviewer finding); rewrite with definitions before asking the owner again.
 
@@ -500,6 +501,16 @@ Not authorized for production change: the record is Proposed and O2 is open (see
 - **BLOCKED** S4 at-most-once marker. On the marker format (Q1) and the network-cut-after-send decision (Q2); lands after S1; needs S3's row or its own exemption for the extension path's disable-on-any-error. The only slice that migrates `credentials.db`.
 - **OPEN** ADR 0018 amendments, one per slice, in the slice's PR. Not applied.
 - **OPEN** Mixed-version behaviour: not verified, reading only.
+
+## ADR 0082 — review session and findings (proposed 2026-12-03)
+
+Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md` (ADR 0079 O1): `ReviewIR` is a real type in its own record. Nothing is decided and no code exists. Slices are not defined, because none is grounded in code yet.
+
+- **DONE** Draft written 2026-12-03: owner intent from the parked P14 notes, what ompv1 and omp2 have, the gap (disposition, coverage and finding source recorded by neither), three options (extension types, Rust type, journal kind) and a recommendation.
+- **OPEN** Owner questions 1 to 7 in the ADR (home of the type, storage, severity scale, human source, lifecycle and disposition values, coverage unit, scope of R4 and R10 to R12).
+- **BLOCKED** Slices: blocked on owner questions 1 to 3 and an EGM implementation-readiness review. Do not write slices before them.
+- **OPEN** Verify whether `extensions/pr-review` can persist typed state (its README is silent; `extensions/green-loop/README.md:17-20` says typed entry kinds and `omp.state` were removed) and read the rest of `device.py`.
+- **OPEN** The OQ-17 comparison's omp2 column and ADR 0053's context do not name `crates/tools/src/review.rs`, which already holds the ompv1 finding and verdict shapes with no user. Correct both notes when the owner has read ADR 0082.
 
 ## Validation rule for future sessions
 
