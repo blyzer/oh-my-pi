@@ -75,7 +75,7 @@ pub fn current_user_pipe_scope() -> io::Result<Str> {
 	let mut hasher = omp_core::Hash32::hasher();
 	hasher.update(b"omp/windows-user-pipe-scope/v1");
 	hasher.update(sid);
-	Ok(hasher.finalize().to_hex())
+	Ok(Str::new(hasher.finalize().to_hex().as_str()))
 }
 
 /// Returns the current Windows account name from the authenticated process
