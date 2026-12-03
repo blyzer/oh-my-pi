@@ -30,7 +30,8 @@ use crate::{
 	},
 };
 
-/// Fixed refusal for declared-scheme writes in S2.
+/// Fixed refusal for a declared-scheme write whose scheme is not live and
+/// writable.
 pub const WRITE_NOT_ENABLED: &str = "declared scheme writes are not enabled";
 
 /// The subagent recursion depth a write's connection reported (ADR 0050, second
@@ -101,7 +102,7 @@ pub struct LiveScheme {
 	pub scheme:            Str,
 	/// Optional model-facing description.
 	pub description:       Option<Str>,
-	/// Whether the extension accepts writes (S2 still refuses writes).
+	/// Whether the extension accepts writes.
 	pub writable:          bool,
 	/// Manifest subagent_writable: a subagent may write this scheme (ADR 0050,
 	/// second amendment).
@@ -213,6 +214,9 @@ pub struct SchemeGeneration {
 	/// is not wired. Production always uses CONTROL via
 	/// [`Self::bind_callbacks`].
 	test_reader: RwLock<Option<Arc<dyn SchemeTestReader>>>,
+	/// Optional in-process writer used by tests (and only tests) when CONTROL
+	/// is not wired, the write counterpart of [`Self::test_reader`].
+	test_writer: RwLock<Option<Arc<dyn SchemeTestWriter>>>,
 }
 
 /// Test-only read hook so unit tests can prove resolve without a live child.
@@ -220,6 +224,14 @@ pub struct SchemeGeneration {
 pub trait SchemeTestReader: Send + Sync {
 	/// Returns the body for one declared-scheme URL.
 	async fn read(&self, scheme: &str, url: &str) -> Result<HostResourceResult, Str>;
+}
+
+/// Test-only write hook, the write counterpart of [`SchemeTestReader`]. Its
+/// reply takes the same normalization route as the CONTROL reply.
+#[async_trait]
+pub trait SchemeTestWriter: Send + Sync {
+	/// Receives one declared-scheme write and returns the handler's reply.
+	async fn write(&self, scheme: &str, url: &str, content: &str) -> Result<serde_json::Value, Str>;
 }
 
 impl SchemeGeneration {
@@ -237,6 +249,11 @@ impl SchemeGeneration {
 	/// Test-only reader used when CONTROL is absent.
 	pub fn bind_test_reader(&self, reader: Arc<dyn SchemeTestReader>) {
 		*self.test_reader.write() = Some(reader);
+	}
+
+	/// Test-only writer used when CONTROL is absent.
+	pub fn bind_test_writer(&self, writer: Arc<dyn SchemeTestWriter>) {
+		*self.test_writer.write() = Some(writer);
 	}
 
 	/// Snapshot of every live scheme, in scheme order.
@@ -304,12 +321,18 @@ impl SchemeGeneration {
 		let scheme = scheme_of(url)?;
 		let schemes = self.schemes.read();
 		let live = schemes.get(scheme.as_str())?;
-		live.writable.then(|| {
-			live
-				.max_write_bytes
-				.unwrap_or(MAX_DECLARED_WRITE_BYTES)
-				.min(MAX_DECLARED_WRITE_BYTES)
-		})
+		live.writable.then(|| write_bound(live))
+	}
+
+	/// The live declaration of the URL's scheme, when it is writable.
+	fn writable_live(&self, url: &str) -> Option<LiveScheme> {
+		let scheme = scheme_of(url)?;
+		self
+			.schemes
+			.read()
+			.get(scheme.as_str())
+			.filter(|live| live.writable)
+			.cloned()
 	}
 
 	/// Declaration-based judgment for `url` (ADR 0050 D5).
@@ -463,15 +486,54 @@ impl HostResources for SchemeGeneration {
 	}
 
 	async fn resolve_write(&self, url: &str, content: String) -> Result<HostResourceResult, Str> {
-		if let Some(bound) = self.live_write_bound(url)
-			&& content.len() as u64 > bound
-		{
+		let Some(live) = self.writable_live(url) else {
+			return Err(Str::new_static(WRITE_NOT_ENABLED));
+		};
+		if live.fetch || live.credentials {
+			return Err(sf!(
+				"writes to {} are refused: its extension declares fetch or credentials, which a \
+				 declared-scheme write does not admit",
+				live.scheme
+			));
+		}
+		let bound = write_bound(&live);
+		if content.len() as u64 > bound {
 			return Err(Str::from(format!(
 				"a write body of {} bytes exceeds the {bound}-byte bound for {url}",
 				content.len()
 			)));
 		}
-		Err(Str::new_static(WRITE_NOT_ENABLED))
+		let test_writer = self.test_writer.read().clone();
+		if let Some(writer) = test_writer {
+			let value = writer.write(live.scheme.as_str(), url, &content).await?;
+			return normalize_write_value(value);
+		}
+		let identity = live
+			.identity
+			.clone()
+			.ok_or_else(|| sf!("declared scheme {} has no live extension host", live.scheme))?;
+		let callbacks = self
+			.callbacks
+			.read()
+			.clone()
+			.ok_or_else(|| Str::new_static("extension callback supervisor is not active"))?;
+		let nested = NestedCallbackDispatcher::new(callbacks);
+		let mut arguments = serde_json::Map::new();
+		arguments.insert("scheme".into(), serde_json::Value::String(live.scheme.to_string()));
+		arguments.insert("url".into(), serde_json::Value::String(url.to_owned()));
+		arguments.insert("content".into(), serde_json::Value::String(content));
+		let value = nested
+			.dispatch_host(
+				identity,
+				"omp.schemes.write",
+				arguments,
+				CallbackConcurrency::Serialized,
+				Duration::from_secs(30),
+				None,
+			)
+			.await
+			.map_err(control_error)?;
+		normalize_write_value(value)
 	}
 
 	fn judge(&self, url: &str) -> HostUriJudgment {
@@ -480,6 +542,13 @@ impl HostResources for SchemeGeneration {
 
 	fn subagent_writable(&self, url: &str) -> bool {
 		SchemeGeneration::subagent_writable(self, url)
+	}
+
+	fn write_effects(&self, url: &str) -> omp_tool::Effects {
+		match self.writable_live(url) {
+			Some(live) if !live.fetch && !live.credentials => omp_tool::Effects::empty(),
+			_ => omp_tool::Effects::unknown(),
+		}
 	}
 }
 
@@ -545,6 +614,37 @@ fn normalize_read_value(value: serde_json::Value) -> Result<HostResourceResult, 
 		},
 		_ => Err(Str::new_static("omp.schemes.read must return a string or a mapping with content")),
 	}
+}
+
+/// Normalizes the reply of CONTROL `omp.schemes.write`: null, or a mapping
+/// whose only field is an optional list of note strings.
+fn normalize_write_value(value: serde_json::Value) -> Result<HostResourceResult, Str> {
+	let mut map = match value {
+		serde_json::Value::Null => serde_json::Map::new(),
+		serde_json::Value::Object(map) => map,
+		_ => return Err(Str::new_static("omp.schemes.write must return null or a mapping")),
+	};
+	let notes = match map.remove("notes") {
+		Some(serde_json::Value::Array(items)) => items
+			.into_iter()
+			.map(|item| match item {
+				serde_json::Value::String(note) => Ok(note),
+				_ => Err(Str::new_static("omp.schemes.write notes must be strings")),
+			})
+			.collect::<Result<Vec<_>, _>>()?,
+		Some(serde_json::Value::Null) | None => Vec::new(),
+		Some(_) => return Err(Str::new_static("omp.schemes.write notes must be an array")),
+	};
+	Ok(HostResourceResult { content: None, notes })
+}
+
+/// The byte bound a writable live declaration enforces: its `max_write_bytes`
+/// capped by the core ceiling, which alone applies when the field is absent.
+fn write_bound(live: &LiveScheme) -> u64 {
+	live
+		.max_write_bytes
+		.unwrap_or(MAX_DECLARED_WRITE_BYTES)
+		.min(MAX_DECLARED_WRITE_BYTES)
 }
 
 const _: () = assert!(size_of::<SchemeClaim>() <= 128, "SchemeClaim must stay compact");
@@ -646,8 +746,8 @@ mod tests {
 		let within = generation
 			.resolve_write("widget://records/1", String::from("1234"))
 			.await
-			.expect_err("a body within the bound reaches the unwired dispatch");
-		assert_eq!(within.as_str(), WRITE_NOT_ENABLED);
+			.expect_err("a body within the bound reaches the dispatch, which has no live host");
+		assert!(within.as_str().contains("has no live extension host"), "{}", within.as_str());
 		generation
 			.replace_owner("acme.widgets", None, vec![SchemeClaim {
 				writable: true,
