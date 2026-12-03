@@ -485,7 +485,7 @@ Each finding was verified against source. The confirmed blocker was closed only 
 - **O8. Answered 2026-12-03: the recommendation is accepted.** Turn `sv_computer_release_on_abort` on by default, or make D6 and D7 unconditional? And check the Win32 posted-message drag (`crates/desktop/src/win32/input.rs:324-341`)? Recommendation: yes to all. A held button after a cancel is never intended.
 - **O10. Answered 2026-12-03: the recommendation is accepted.** Port drag-and-drop session detection, so an aborted drag that lifted an item returns it to the start (`upstream:crates/pi-natives/src/desktop/macos/input.rs:2716-2734`)? Recommendation: yes, after C1.
 - **O11. Answered 2026-12-03: the recommendation is accepted.** Add a typed code for "the active layout cannot produce this character"? Recommendation: yes, additive, with the usual caveat for a new `FaultCode`.
-- **O12. Answered 2026-12-03: the recommendation is accepted.** Is the guard (Part B) still wanted as its own record? Recommendation: yes, after the owner rules on the `UserIntervened` code.
+- **O12. Answered 2026-12-03: accepted in part.** Is the guard (Part B) still wanted as its own record? Recommendation: yes, after the owner rules on the `UserIntervened` code. The owner accepts that Part B is wanted as its own record. The ruling on the `UserIntervened` code is NOT given yet and stays open; Part B's record waits for it.
 - **O13. Answered 2026-12-03: the recommendation is accepted.** How should libei release on abort be done (D10): validate every path point before pressing, as upstream does, or let cancellation reach the Linux desktop actor? Recommendation: validate first. It fixes the failure that actually strands a button and needs no cross-thread state.
 
 ## Status in omp

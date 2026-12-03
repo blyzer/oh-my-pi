@@ -4,7 +4,7 @@ Status: accepted by the owner on 2026-12-03, with the recommended answers to O2 
 Date: 2026-11-14 (first draft 2026-11-13)
 Area: interface
 
-Research: [docs/research/rpc-clients.md](../research/rpc-clients.md) (gap 18 of the upstream gap closure, `docs/research/upstream-gap-closure-brief.md`). This record states a research and deferral decision. It authorizes no implementation. It lists the facts a later client record must settle first. "Machine-reviewed" means three rounds of fresh-context reviewers, with each finding checked against source (see "What the review changed"). No person has approved it. Nothing was built, run or generated for this record.
+Research: [docs/research/rpc-clients.md](../research/rpc-clients.md) (gap 18 of the upstream gap closure, `docs/research/upstream-gap-closure-brief.md`). This record states a research and deferral decision. It authorizes no implementation by itself. Owner note 2026-12-03: the owner wants the generated gRPC clients built (O1), which fires ADR 0048 Decision 2's trigger. Until the owner answers that trigger and a client record defines the slices, nothing here is authorized to be built. It lists the facts a later client record must settle first. "Machine-reviewed" means three rounds of fresh-context reviewers, with each finding checked against source (see "What the review changed"). No person has approved it. Nothing was built, run or generated for this record.
 
 ## Terms
 
@@ -149,7 +149,7 @@ Generating is not a supported client path. The project makes no compatibility pr
 
 ## Slices
 
-None. This record is research and deferral only, and it authorizes no implementation. If a consumer is named and the owner answers O1-O3, a new record defines the slices with acceptance tests: unit tests, crate integration tests, an e2e proof in `crates/e2e` where behaviour is user-visible, and a golden journal where a journal kind changes.
+None yet. This record is research and deferral only, and it authorizes no implementation by itself; the owner's 2026-12-03 answer to O1 (build the clients) moves the work to a new client record once ADR 0048 Decision 2's trigger is answered. If a consumer is named and the owner answers O1-O3, a new record defines the slices with acceptance tests: unit tests, crate integration tests, an e2e proof in `crates/e2e` where behaviour is user-visible, and a golden journal where a journal kind changes.
 
 ## Upstream origin and license
 
