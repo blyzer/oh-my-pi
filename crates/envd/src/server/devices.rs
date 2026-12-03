@@ -31,6 +31,71 @@ pub(in crate::server) fn internal_worker_authorization() -> (Bytes, u64) {
 	(token, authorized_at_ms)
 }
 
+fn diag_chain(error: &dyn std::error::Error) {
+	let mut cause = error.source();
+	while let Some(inner) = cause {
+		eprintln!("DIAG-VERDICT cause={inner:?}");
+		cause = inner.source();
+	}
+}
+
+fn diag_event(event: &ExtHostEvent) {
+	let name = match event {
+		ExtHostEvent::Update(_) => "Update",
+		ExtHostEvent::ProtocolError(_) => "ProtocolError",
+		ExtHostEvent::Complete(_) => "Complete",
+		ExtHostEvent::Aborted(_) => "Aborted",
+	};
+	let mut short = format!("{event:?}");
+	let mut end = short.len().min(200);
+	while !short.is_char_boundary(end) {
+		end -= 1;
+	}
+	short.truncate(end);
+	eprintln!("DIAG-EVENT {name} {short}");
+}
+
+fn diag_payload(blobs: &BlobHost, complete: &ExtHostCompletion) {
+	eprintln!(
+		"DIAG-VERDICT complete kind={:?} faulted={} args_issue={:?} terminate={} useless={}",
+		complete.kind,
+		matches!(complete.kind, ExtHostOutcomeKind::Faulted),
+		complete.args_issue,
+		complete.terminate,
+		complete.useless
+	);
+	let payload: Option<Bytes> = match complete.details_blob.as_ref() {
+		Some(blob) => {
+			let hash: Result<[u8; 32], _> = blob.hash.as_ref().try_into();
+			match hash {
+				Ok(hash) => match blobs.get(BlobId { hash, size: blob.size }) {
+					Ok(bytes) => Some(bytes),
+					Err(error) => {
+						eprintln!("DIAG-VERDICT payload blob get failed: {error:?}");
+						None
+					},
+				},
+				Err(_) => {
+					eprintln!("DIAG-VERDICT payload blob hash invalid len={}", blob.hash.len());
+					None
+				},
+			}
+		},
+		None => complete.details_json.clone(),
+	};
+	match payload {
+		Some(bytes) => {
+			let head = &bytes[..bytes.len().min(300)];
+			eprintln!(
+				"DIAG-VERDICT payload len={} head={:?}",
+				bytes.len(),
+				String::from_utf8_lossy(head)
+			);
+		},
+		None => eprintln!("DIAG-VERDICT payload absent parts={}", complete.parts.len()),
+	}
+}
+
 impl DeviceInvoker for WorkerDeviceInvoker {
 	async fn invoke(&self, request: DeviceInvokeRequest) -> omp_tool::ErasedStream<'static> {
 		let hosts = Arc::clone(&self.hosts);
@@ -39,6 +104,8 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 			let deadline = match request.deadline.to_std() {
 				Ok(deadline) => deadline,
 				Err(error) => {
+					eprintln!("DIAG-VERDICT site=deadline tool={} source={:?}", request.name, error);
+					diag_chain(&error);
 					yield Err(RegistryError::VerdictShape {
 						name:   request.name.clone(),
 						source: Box::new(error),
@@ -57,6 +124,8 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 			}) {
 				Ok(invocation) => invocation,
 				Err(error) => {
+					eprintln!("DIAG-VERDICT site=open tool={} source={:?}", request.name, error);
+					diag_chain(&error);
 					yield Err(RegistryError::VerdictShape {
 						name:   request.name.clone(),
 						source: Box::new(error),
@@ -74,6 +143,8 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 				..omp_proto::env::v1::ArgsCommitted::default()
 			};
 			if let Err(error) = invocation.args_committed(committed) {
+				eprintln!("DIAG-VERDICT site=args_committed tool={} source={:?}", request.name, error);
+				diag_chain(&error);
 				yield Err(RegistryError::VerdictShape {
 					name:   request.name.clone(),
 					source: Box::new(error),
@@ -81,6 +152,7 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 				return;
 			}
 			while let Ok(event) = invocation.next().await {
+			diag_event(&event);
 				match event {
 					ExtHostEvent::Update(update) => yield Ok(ErasedEv::Update(Bytes::from(update.encode_to_vec()))),
 					ExtHostEvent::Complete(complete) => match materialize_worker_completion(&blobs, &complete) {
@@ -92,6 +164,9 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 							return;
 						},
 						Err(error) => {
+							eprintln!("DIAG-VERDICT site=materialize_worker_completion tool={} source={:?}", request.name, error);
+							diag_chain(&error);
+							diag_payload(&blobs, &complete);
 							yield Err(RegistryError::VerdictShape {
 								name:   request.name.clone(),
 								source: Box::new(ExtHostError::Protocol(error)),
@@ -100,6 +175,7 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 						},
 					},
 					ExtHostEvent::Aborted(abort) => {
+						eprintln!("DIAG-VERDICT site=aborted tool={} source={:?}", request.name, abort.reason);
 						yield Err(RegistryError::VerdictShape {
 							name:   request.name.clone(),
 							source: Box::new(ExtHostError::Protocol(abort.reason)),
@@ -107,6 +183,7 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 						return;
 					},
 					ExtHostEvent::ProtocolError(_) => {
+						eprintln!("DIAG-VERDICT site=protocol_error tool={} source={:?}", request.name, "protocol rejected final invocation");
 						yield Err(RegistryError::VerdictShape {
 							name:   request.name.clone(),
 							source: Box::new(ExtHostError::Protocol(sf!(
