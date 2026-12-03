@@ -1,6 +1,6 @@
 # 0063. Desktop input: layout-aware XKB typing on Wayland and macOS drag release on abort; the macOS intervention guard is deferred
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved; C1 implemented behind the default-off `sv_computer_release_on_abort`, convar default not turned on
+Status: accepted by the owner on 2026-12-03 for Part A and Part C, with the recommended answers below; Part B stays deferred (machine-reviewed by EGM, 3 rounds); C1 implemented behind the default-off `sv_computer_release_on_abort`, convar default not turned on
 Date: 2026-11-14 (first draft 2026-11-13)
 Area: tools
 
@@ -480,13 +480,13 @@ Each finding was verified against source. The confirmed blocker was closed only 
 
 ## Open questions for the owner
 
-- **O1.** Turn `sv_computer_xkb_layout` on by default after A2 and the manual check? Recommendation: yes. It changes what is typed, from wrong to right. It also makes `Char` chords fail on a compositor without a keymap.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** Turn `sv_computer_xkb_layout` on by default after A2 and the manual check? Recommendation: yes. It changes what is typed, from wrong to right. It also makes `Char` chords fail on a compositor without a keymap.
 - **O2-O7, O9.** Part B questions. They move to Part B's record.
-- **O8.** Turn `sv_computer_release_on_abort` on by default, or make D6 and D7 unconditional? And check the Win32 posted-message drag (`crates/desktop/src/win32/input.rs:324-341`)? Recommendation: yes to all. A held button after a cancel is never intended.
-- **O10.** Port drag-and-drop session detection, so an aborted drag that lifted an item returns it to the start (`upstream:crates/pi-natives/src/desktop/macos/input.rs:2716-2734`)? Recommendation: yes, after C1.
-- **O11.** Add a typed code for "the active layout cannot produce this character"? Recommendation: yes, additive, with the usual caveat for a new `FaultCode`.
-- **O12.** Is the guard (Part B) still wanted as its own record? Recommendation: yes, after the owner rules on the `UserIntervened` code.
-- **O13.** How should libei release on abort be done (D10): validate every path point before pressing, as upstream does, or let cancellation reach the Linux desktop actor? Recommendation: validate first. It fixes the failure that actually strands a button and needs no cross-thread state.
+- **O8. Answered 2026-12-03: the recommendation is accepted.** Turn `sv_computer_release_on_abort` on by default, or make D6 and D7 unconditional? And check the Win32 posted-message drag (`crates/desktop/src/win32/input.rs:324-341`)? Recommendation: yes to all. A held button after a cancel is never intended.
+- **O10. Answered 2026-12-03: the recommendation is accepted.** Port drag-and-drop session detection, so an aborted drag that lifted an item returns it to the start (`upstream:crates/pi-natives/src/desktop/macos/input.rs:2716-2734`)? Recommendation: yes, after C1.
+- **O11. Answered 2026-12-03: the recommendation is accepted.** Add a typed code for "the active layout cannot produce this character"? Recommendation: yes, additive, with the usual caveat for a new `FaultCode`.
+- **O12. Answered 2026-12-03: accepted in part.** Is the guard (Part B) still wanted as its own record? Recommendation: yes, after the owner rules on the `UserIntervened` code. The owner accepts that Part B is wanted as its own record. The ruling on the `UserIntervened` code is NOT given yet and stays open; Part B's record waits for it.
+- **O13. Answered 2026-12-03: the recommendation is accepted.** How should libei release on abort be done (D10): validate every path point before pressing, as upstream does, or let cancellation reach the Linux desktop actor? Recommendation: validate first. It fixes the failure that actually strands a button and needs no cross-thread state.
 
 ## Status in omp
 
