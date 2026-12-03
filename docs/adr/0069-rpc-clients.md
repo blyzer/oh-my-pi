@@ -1,6 +1,6 @@
 # 0069. RPC clients: no generated gRPC clients now; the `.proto` sources are the contract, and one documented `protox` command turns them into a descriptor set
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved; research and deferral only, no implementation slices
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O2 to O5 below; O1 is answered differently and stays open for ADR 0048 Decision 2 (machine-reviewed by EGM, 3 rounds; research and deferral only, no implementation slices)
 Date: 2026-11-14 (first draft 2026-11-13)
 Area: interface
 
@@ -164,10 +164,10 @@ Nothing is ported, copied or run. Upstream's `LICENSE` is MIT, copyright Mario Z
 
 ## Open questions for the owner
 
-- **O1. Scope of gap 18.** Is deferring generated gRPC clients until a named consumer exists acceptable? A later client record fires ADR 0048 Decision 2's trigger (`:65-67`) and needs the owner's answer to it. Recommendation: yes, defer.
-- **O2. Hello capabilities.** Should the daemon advertise `blob.v1` and the inference ids that `gateway.proto:15-18` lists, or should the contract text change? This is an existing-server change, so this record does not decide it. Recommendation: decide it before any client record.
-- **O3. `SessionControl` and Hello.** The session host's socket has no `Gateway` (`crates/driver/src/session_wire.rs:311-331`), but `session.proto:11-12` says negotiation uses it. Should it be registered there? Recommendation: decide it with O2.
-- **O4. Stdio SDK probe, an owner-run measurement.** Does the owner want to know how far upstream's Python SDK works against `omp rpc` (47 shared names)? The result could only support a statement such as "works for the shared commands, unsupported". Adopting upstream's SDKs as supported clients would make upstream's `rpc-wire.schema.json` a compatibility input for omp2, and would leave omp2's seven own verbs untyped. Recommendation: do not adopt them as supported clients; run the probe only if that statement is wanted. Known prerequisites for a run, verified in source:
+- **O1. Scope of gap 18. Answered 2026-12-03: the owner wants the generated gRPC clients built, not deferred. This answer is NOT the recommendation.** Is deferring generated gRPC clients until a named consumer exists acceptable? A later client record fires ADR 0048 Decision 2's trigger (`:65-67`) and needs the owner's answer to it. Building the clients now fires that trigger, so it needs the owner's explicit answer under ADR 0048 Decision 2. That answer is still open (listed in STATUS.md). Recommendation (not accepted): yes, defer.
+- **O2. Answered 2026-12-03: the recommendation is accepted.** Hello capabilities. Should the daemon advertise `blob.v1` and the inference ids that `gateway.proto:15-18` lists, or should the contract text change? This is an existing-server change, so this record does not decide it. Recommendation: decide it before any client record.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** `SessionControl` and Hello. The session host's socket has no `Gateway` (`crates/driver/src/session_wire.rs:311-331`), but `session.proto:11-12` says negotiation uses it. Should it be registered there? Recommendation: decide it with O2.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** Stdio SDK probe, an owner-run measurement. Does the owner want to know how far upstream's Python SDK works against `omp rpc` (47 shared names)? The result could only support a statement such as "works for the shared commands, unsupported". Adopting upstream's SDKs as supported clients would make upstream's `rpc-wire.schema.json` a compatibility input for omp2, and would leave omp2's seven own verbs untyped. Recommendation: do not adopt them as supported clients; run the probe only if that statement is wanted. Known prerequisites for a run, verified in source:
   - **A scripted daemon.** Today that is only the test-only `DaemonHandle::start_for_test` (`crates/app/src/daemon.rs:327`), wrapped per proof in P7 and P6.
   - **`--envd-idle-timeout`.** The hidden flag "used by isolated acceptance harnesses" (`crates/app/src/cli.rs:1995-1997`; P7 passes `2`). Without it, each `omp rpc` leaves an envd running until its default idle exit.
   - **A seeded journal.** `--session` reopens an existing ULID session strictly (`crates/app/src/cli.rs:1872-1874`); P7 seeds one with `Session::create` (`crates/e2e/tests/p7_tui.rs:912-915`, `:1065-1066`).
@@ -180,7 +180,7 @@ Nothing is ported, copied or run. Upstream's `LICENSE` is MIT, copyright Mario Z
   - `bash` under Yolo and `login` have host side effects.
 
   A run should record its raw output, the omp2 commit and the SDK pin in the research note.
-- **O5. A schema for `omp rpc`.** The only route to first-party typed stdio clients is for omp2 to own a schema for `omp rpc`. That was rejected here as very high cost while the params are free-form `Value`. Should it be planned? Recommendation: not now. The Rust `omp-rpc` client (`crates/rpc/README.md:7`) stays the typed client.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** A schema for `omp rpc`. The only route to first-party typed stdio clients is for omp2 to own a schema for `omp rpc`. That was rejected here as very high cost while the params are free-form `Value`. Should it be planned? Recommendation: not now. The Rust `omp-rpc` client (`crates/rpc/README.md:7`) stays the typed client.
 
 ## What the review changed
 

@@ -1,6 +1,6 @@
 # 0061. Ratchet: a host-owned held-out gate (omp-evalgate); Skillshare: covered by the signed index plus two small additions
 
-Status: proposed
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 and O3 to O8 below; O2 and O9 stay open (reviewed by EGM 2026-11-13)
 Date: 2026-11-13
 Area: runtime
 
@@ -170,14 +170,14 @@ Readiness verdict (provisional; the reviewer read fragments), and resolution:
 
 ## Open questions for the owner
 
-- **O1. Held-out case contents stay readable in the workspace, as in v1.** Recommendation: accept for now and say so in the mode prompt; stronger isolation (running the grader host-side or in a separate sandbox) is a later ADR.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** Held-out case contents stay readable in the workspace, as in v1. Recommendation: accept for now and say so in the mode prompt; stronger isolation (running the grader host-side or in a separate sandbox) is a later ADR.
 - **O2. Does the owner accept the ADR 0006 amendment adding `__evalgate__` (D8)?** It gates R2.
-- **O3. Where exactly does host storage live (R1)?** Recommendation: under the host data directory from `omp_core::dirs`, keyed by project and flow, so flows survive session resume.
-- **O4. Can a bridge handler raise a user dialog?** Not traced. Recommendation: if not, approvals use an ask-style round trip through the model's session, with the digest checked by the host.
-- **O5. How does a served model id map to a `Pricing`?** Recommendation: add a lookup in `omp-catalog` in R2 if none exists.
-- **O6. E1 outcome decides R4.** Recommendation: if the spike fails, drop the Director engagement; the gate is complete without it.
-- **O7. Keep the `/ratchet` spelling for users?** Recommendation: yes; internal names are `evalgate`.
-- **O8. Skill-only packages: stub entry or an empty-`entry` load path?** Recommendation: stub entry (S2); the load-path change needs its own decision and a test that no extension host starts.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** Where exactly does host storage live (R1)? Recommendation: under the host data directory from `omp_core::dirs`, keyed by project and flow, so flows survive session resume.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** Can a bridge handler raise a user dialog? Not traced. Recommendation: if not, approvals use an ask-style round trip through the model's session, with the digest checked by the host.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** How does a served model id map to a `Pricing`? Recommendation: add a lookup in `omp-catalog` in R2 if none exists.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** E1 outcome decides R4. Recommendation: if the spike fails, drop the Director engagement; the gate is complete without it.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** Keep the `/ratchet` spelling for users? Recommendation: yes; internal names are `evalgate`.
+- **O8. Answered 2026-12-03: the recommendation is accepted.** Skill-only packages: stub entry or an empty-`entry` load path? Recommendation: stub entry (S2); the load-path change needs its own decision and a test that no extension host starts.
 - **O9. Root `LICENSE` upstream notices.** Same as ADR 0060 O5.
 
 ## Status in omp

@@ -1,6 +1,6 @@
 # 0067. Browser inspection: React helpers in the `run` runtime, an axe-core audit pending a licence ruling; ABKit is not adopted in this pass
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved
+Status: accepted by the owner on 2026-12-03: the owner's answers to O1 and O2 below, the recommended answers to O3, O5, O6 and O7; O4 was resolved in round 2 (machine-reviewed by EGM, 3 rounds)
 Date: 2026-11-14
 Area: tools
 
@@ -199,13 +199,13 @@ S2 and S3 draw from `upstream:packages/coding-agent/src/tools/browser/react/` (`
 
 ## Open questions for the owner
 
-- **O1. ABKit binary notices.** The inspected 0.1.1 archive ships BSD and LGPL components with no licence texts or notices. Recommendation: ask Stencil to ship notices in the archives; until then do not fetch them for users.
-- **O2. ABKit acquisition.** May a third-party client download `build.stencil.so` releases for its users under the Terms (sections 1.2, 1.3, 5(g))? Recommendation: ask in writing; if yes, the downloader is an extension (ADR 0049).
-- **O3. axe-core.** Is an unmodified vendored MPL-2.0 JavaScript file with bundled MIT and ISC parts, handled as D7 says, acceptable when `deny.toml` admits MPL-2.0 per crate only (`deny.toml:28-35`)? Recommendation: yes; otherwise omp2 ships no audit in this pass.
+- **O1. ABKit binary notices. Answered 2026-12-03 (the owner's words, not the recommendation):** The inspected 0.1.1 archive ships BSD and LGPL components with no licence texts or notices. ABKit has no licence file, so acquisition stays as it is today: the user installs it themselves, and omp does not bundle or download it for users. A missing licence grants no redistribution right, so this record keeps "omp does not ship or fetch it". Recommendation (not accepted): ask Stencil to ship notices in the archives.
+- **O2. ABKit acquisition. Answered 2026-12-03 (the owner's words, not the recommendation):** ABKit has no licence file, so acquisition stays as it is today: the user installs it themselves; omp does not bundle or download it for users. A missing licence grants no redistribution right, so omp does not ship or fetch it. Recommendation (not accepted): ask in writing; if yes, the downloader is an extension (ADR 0049).
+- **O3. Answered 2026-12-03: the recommendation is accepted.** axe-core. Is an unmodified vendored MPL-2.0 JavaScript file with bundled MIT and ISC parts, handled as D7 says, acceptable when `deny.toml` admits MPL-2.0 per crate only (`deny.toml:28-35`)? Recommendation: yes; otherwise omp2 ships no audit in this pass.
 - **O4.** Resolved in round 2: S2 requires a pinned React 18.3.1 fixture.
-- **O5. An engine seam.** ABKit, or any stdio browser host, needs a vendor-neutral `Engine` variant for a host at a user-supplied path, or an extension seam for engines. Recommendation: a separate record.
-- **O6. Advertising the helpers.** Listing them in the description changes `browser@3`'s model-facing projection, which ADR 0026 says bumps the revision; the additive-only rule forbids changing an existing tool's revision. Options: (a) a `browser@4` with a lift from `@3`, chosen when the roster host builds the tool (`crates/envd/src/tools/roster_host.rs:779-782`) from the session's `sv_browser_inspect`, which is fixed for the session so the tool set stays stable; (b) leave the description unchanged and ship a skill that documents the helpers with the gate; (c) leave them unadvertised. Recommendation: (a), owner to rule. S3, S4 and S5 wait on it.
-- **O7. Relay tabs.** Should `reactEnable` be allowed on relay tabs, where the registration is tab-wide across relay clients and outlives a daemon crash while another client holds the tab? Recommendation: allow it, since the gate is an explicit opt-in, and revisit if the relay gains per-client cleanup.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** An engine seam. ABKit, or any stdio browser host, needs a vendor-neutral `Engine` variant for a host at a user-supplied path, or an extension seam for engines. Recommendation: a separate record.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** Advertising the helpers. Listing them in the description changes `browser@3`'s model-facing projection, which ADR 0026 says bumps the revision; the additive-only rule forbids changing an existing tool's revision. Options: (a) a `browser@4` with a lift from `@3`, chosen when the roster host builds the tool (`crates/envd/src/tools/roster_host.rs:779-782`) from the session's `sv_browser_inspect`, which is fixed for the session so the tool set stays stable; (b) leave the description unchanged and ship a skill that documents the helpers with the gate; (c) leave them unadvertised. Recommendation: (a), owner to rule. S3, S4 and S5 wait on it.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** Relay tabs. Should `reactEnable` be allowed on relay tabs, where the registration is tab-wide across relay clients and outlives a daemon crash while another client holds the tab? Recommendation: allow it, since the gate is an explicit opt-in, and revisit if the relay gains per-client cleanup.
 
 ## What the review changed
 
