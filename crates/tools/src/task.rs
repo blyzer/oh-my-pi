@@ -209,17 +209,32 @@ pub struct StructuredOutput {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct WorkspaceOutcome {
 	/// Environment worktree identity the child ran in.
-	pub worktree:  Str,
+	pub worktree:         Str,
 	/// Content-addressed patch of the child's changes (`artifact://sha256/…`).
-	pub patch:     Option<Str>,
+	pub patch:            Option<Str>,
 	/// Branch the changes were published to, when the merge mode was `branch`.
-	pub branch:    Option<Str>,
+	pub branch:           Option<Str>,
 	/// Whether the changes were applied to the parent workspace.
-	pub applied:   bool,
+	pub applied:          bool,
 	/// Paths that conflicted with the parent while applying.
-	pub conflicts: Vec<Str>,
+	pub conflicts:        Vec<Str>,
+	/// Reason and detail for each entry of `conflicts`, in the same order
+	/// (additive, ADR 0073 O4).
+	#[serde(default)]
+	pub conflict_reasons: Vec<WorkspaceConflictReason>,
 }
 
+/// One conflict behind a `WorkspaceOutcome`, with the environment reason (ADR
+/// 0073 O4).
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct WorkspaceConflictReason {
+	/// Workspace-relative path that conflicted.
+	pub path:   Str,
+	/// Environment reason name, for example `CONFLICT_REASON_PATH_CHANGED`.
+	pub reason: Str,
+	/// Environment detail for the conflict, when it gave one.
+	pub detail: Option<Str>,
+}
 /// Presentation-safe accounting retained for one settled child.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct ChildStats {

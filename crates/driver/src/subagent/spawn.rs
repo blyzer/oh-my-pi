@@ -1039,6 +1039,14 @@ pub(crate) async fn create_isolation(
 	Ok(IsolationRun { id: Str::new(worktree.id), root })
 }
 
+/// Stable proto name of a merge conflict reason, for example
+/// `CONFLICT_REASON_PATH_CHANGED`.
+fn conflict_reason_name(reason: i32) -> String {
+	omp_proto::env::v1::ConflictReason::try_from(reason)
+		.map_or("CONFLICT_REASON_UNSPECIFIED", |reason| reason.as_str_name())
+		.to_owned()
+}
+
 pub(crate) async fn finish_isolation(
 	env: &EnvClient,
 	isolation: IsolationRun,
@@ -1064,6 +1072,15 @@ pub(crate) async fn finish_isolation(
 			.collect::<String>();
 		Str::new(format!("artifact://sha256/{digest}"))
 	});
+	let conflict_reasons = result
+		.conflicts
+		.iter()
+		.map(|conflict| omp_tools::task::WorkspaceConflictReason {
+			path:   Str::new(conflict.path.clone()),
+			reason: Str::new(conflict_reason_name(conflict.reason)),
+			detail: conflict.detail.clone().map(Str::new),
+		})
+		.collect::<Vec<_>>();
 	let conflicts = result
 		.conflicts
 		.into_iter()
@@ -1076,7 +1093,14 @@ pub(crate) async fn finish_isolation(
 	if settings.isolation.merge == TaskIsolationMerge::Patch {
 		destroy_isolation(env, isolation.id.as_str()).await?;
 	}
-	Ok(WorkspaceOutcome { worktree: isolation.id, patch, branch, applied, conflicts })
+	Ok(WorkspaceOutcome {
+		worktree: isolation.id,
+		patch,
+		branch,
+		applied,
+		conflicts,
+		conflict_reasons,
+	})
 }
 
 pub(crate) async fn discard_isolation(
@@ -1085,11 +1109,12 @@ pub(crate) async fn discard_isolation(
 ) -> Result<WorkspaceOutcome, SpawnError> {
 	destroy_isolation(env, isolation.id.as_str()).await?;
 	Ok(WorkspaceOutcome {
-		worktree:  isolation.id,
-		patch:     None,
-		branch:    None,
-		applied:   false,
-		conflicts: Vec::new(),
+		worktree:         isolation.id,
+		patch:            None,
+		branch:           None,
+		applied:          false,
+		conflicts:        Vec::new(),
+		conflict_reasons: Vec::new(),
 	})
 }
 

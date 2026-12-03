@@ -821,6 +821,15 @@ impl WorkspaceOperations {
 		let parent_snapshot = self.snapshot_at(self.inner.workspace.root(), &[], cancel)?;
 		let parent = self.load_manifest(&parent_snapshot.snapshot_id)?;
 		let (target, mut conflicts) = merge_target(&base, &parent, &current);
+		let guard = kind_guard_conflicts(
+			&base,
+			&parent,
+			&current,
+			self.inner.workspace.root(),
+			&record.root,
+			&conflicts,
+		);
+		conflicts.extend(guard);
 		let branch = if mode == pb::MergeMode::Branch {
 			let branch = Str::from(format!("omp/agent/{}", record.id));
 			if !request.dry_run {
@@ -1498,6 +1507,166 @@ impl WorkspaceOperations {
 		}
 		Ok(())
 	}
+}
+
+/// Physical state of one manifest path under a root, read with `lstat` one
+/// component at a time (ADR 0073 D8). The snapshot walk reports files only, so
+/// the guard reads the live tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Slot {
+	/// Nothing at the path, and every ancestor that exists is a real directory.
+	Absent,
+	/// A regular file at the path.
+	File,
+	/// A real directory at the path.
+	Dir,
+	/// A symbolic link at the path.
+	Link,
+	/// An ancestor that exists but is not a real directory.
+	Blocked,
+}
+
+/// Reads `relative` under `root` with `lstat`, one component at a time. The
+/// caller checks that every component is a normal name, so the path cannot
+/// leave `root`.
+fn lstat_slot(root: &Path, relative: &Path) -> io::Result<Slot> {
+	let mut current = root.to_path_buf();
+	let mut parts = relative.components().peekable();
+	while let Some(part) = parts.next() {
+		current.push(part.as_os_str());
+		let kind = match fs::symlink_metadata(&current) {
+			Ok(metadata) => metadata.file_type(),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Slot::Absent),
+			Err(error) => return Err(error),
+		};
+		if parts.peek().is_none() {
+			return Ok(if kind.is_symlink() {
+				Slot::Link
+			} else if kind.is_dir() {
+				Slot::Dir
+			} else {
+				Slot::File
+			});
+		}
+		if !kind.is_dir() {
+			return Ok(Slot::Blocked);
+		}
+	}
+	Ok(Slot::Absent)
+}
+
+/// Whether a manifest path names something inside a root: a non-empty path of
+/// normal names.
+fn is_manifest_path(path: &Path) -> bool {
+	let mut parts = path.components().peekable();
+	parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Maps an `lstat` failure on a guarded path to the conflict it names.
+fn slot_error(path: Str, error: &io::Error) -> pb::WorkspaceConflict {
+	let reason = if error.kind() == io::ErrorKind::PermissionDenied {
+		pb::ConflictReason::Permission
+	} else {
+		pb::ConflictReason::PathChanged
+	};
+	workspace_conflict(path, reason, Some(sf!("the path could not be read with lstat")))
+}
+
+/// The detail a delete conflict names for what the child root holds at the base
+/// path.
+fn delete_detail(slot: Slot) -> Str {
+	match slot {
+		Slot::Dir => sf!("the child replaced the base file with a directory"),
+		Slot::Link => sf!("the child replaced the base file with a symlink"),
+		Slot::File => {
+			sf!("the child root still holds the base file, hidden from its snapshot by ignore rules")
+		},
+		Slot::Blocked => sf!("an ancestor of the path in the child root is not a real directory"),
+		Slot::Absent => sf!("the base file is absent in the child root"),
+	}
+}
+
+/// The detail a create conflict names for what the parent root holds where the
+/// child writes.
+fn create_detail(slot: Slot) -> Option<Str> {
+	match slot {
+		Slot::Dir => Some(sf!("the parent root holds a directory at the path")),
+		Slot::Link => Some(sf!("the parent root holds a symlink at the path")),
+		Slot::Blocked => Some(sf!("a write below a parent symlink or file")),
+		Slot::Absent | Slot::File => None,
+	}
+}
+
+/// Builds the D8 kind-guard conflicts (ADR 0073 D8, slice S1) for one merge. It
+/// runs after `merge_target` and before the Patch apply, and it skips every
+/// path `merge_target` already reported. A base file the child lacks is a
+/// delete only when its path is confirmed absent in the child root, which also
+/// covers a regular file hidden by the child's ignore rules (O8). A path the
+/// child writes needs a free slot in the parent root, so the apply never writes
+/// through a parent link or below a parent file.
+fn kind_guard_conflicts(
+	base: &Manifest,
+	parent: &Manifest,
+	child: &Manifest,
+	parent_root: &Path,
+	child_root: &Path,
+	existing: &[pb::WorkspaceConflict],
+) -> Vec<pb::WorkspaceConflict> {
+	let reported = existing
+		.iter()
+		.map(|conflict| conflict.path.as_str())
+		.collect::<BTreeSet<_>>();
+	let paths = base
+		.entries
+		.keys()
+		.chain(child.entries.keys())
+		.cloned()
+		.collect::<BTreeSet<_>>();
+	let mut conflicts = Vec::new();
+	for path in paths {
+		if reported.contains(path.as_str()) {
+			continue;
+		}
+		let baseline = base.entries.get(&path);
+		let isolated = child.entries.get(&path);
+		if isolated == baseline {
+			continue;
+		}
+		let relative = Path::new(path.as_str());
+		if !is_manifest_path(relative) {
+			conflicts.push(workspace_conflict(path, pb::ConflictReason::OutsideRoot, None));
+			continue;
+		}
+		if isolated.is_none() {
+			// merge_target plans a delete only while the parent still holds the base entry.
+			if parent.entries.get(&path) != baseline {
+				continue;
+			}
+			match lstat_slot(child_root, relative) {
+				Ok(Slot::Absent) => {},
+				Ok(slot) => conflicts.push(workspace_conflict(
+					path,
+					pb::ConflictReason::PathChanged,
+					Some(delete_detail(slot)),
+				)),
+				Err(error) => conflicts.push(slot_error(path, &error)),
+			}
+		} else {
+			match lstat_slot(parent_root, relative) {
+				Ok(slot) => {
+					if let Some(detail) = create_detail(slot) {
+						conflicts.push(workspace_conflict(
+							path,
+							pb::ConflictReason::PathChanged,
+							Some(detail),
+						));
+					}
+				},
+				Err(error) => conflicts.push(slot_error(path, &error)),
+			}
+		}
+	}
+	conflicts
 }
 
 fn merge_target(
