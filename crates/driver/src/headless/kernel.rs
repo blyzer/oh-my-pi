@@ -5958,7 +5958,20 @@ mod tests {
 	/// with the given script. Returns the routes, the judge call metadata and
 	/// the live target.
 	fn isolated_fixture(script: FakeScript) -> (PinnedRoutes, CallMeta, Target) {
-		let catalog = Arc::new(Catalog::embedded().clone());
+		let mut compiled = Catalog::embedded().compiled().clone();
+		for provider in &mut compiled.providers {
+			provider.management = omp_catalog::ManagementCapabilities {
+				operations:        omp_catalog::OperationBits::empty(),
+				multiple_accounts: false,
+				refresh:           false,
+				principal_quota:   false,
+			};
+		}
+		let artifacts = Catalog::encode(compiled, omp_catalog::snapshot::SnapshotProvenance {
+			source_digest: [0; 32],
+		})
+		.expect("catalog snapshot");
+		let catalog = Arc::new(Catalog::decode(&artifacts.postcard).expect("catalog decode"));
 		let judge = catalog
 			.models()
 			.iter()
