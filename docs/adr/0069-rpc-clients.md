@@ -1,6 +1,6 @@
 # 0069. RPC clients: no generated gRPC clients now; the `.proto` sources are the contract, and one documented `protox` command turns them into a descriptor set
 
-Status: accepted by the owner on 2026-12-03, with the recommended answers to O2 to O5 below; O1 is answered differently and stays open for ADR 0048 Decision 2 (machine-reviewed by EGM, 3 rounds; research and deferral only, no implementation slices)
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O2 to O5 below; O1 is answered differently and stays open for ADR 0048 Decision 2 (machine-reviewed by EGM, 3 rounds; research and deferral only, no implementation slices). The client record this status refers to is [ADR 0083](0083-python-sdk-generated-client.md) (proposed 2026-12-03).
 Date: 2026-11-14 (first draft 2026-11-13)
 Area: interface
 

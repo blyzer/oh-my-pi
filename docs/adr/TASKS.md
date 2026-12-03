@@ -470,6 +470,12 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **BLOCKED** C2 session writes through the allowlist, until O7 is answered: whether a persisted `omp config set` takes effect in the running session, and whether the config directory is inside the default sandbox's writable roots.
 - **OPEN** a separate record on real gates for `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` (O6); it changes existing behaviour and is not part of C1 or C2.
 
+## ADR 0083 — Python SDK generated client (proposed 2026-12-03)
+Proposed; not owner-reviewed. Follows the owner's 2026-12-03 answers to ADR 0069 O1 and ADR 0048 Decision 2 ("si procede"). The code shows the extension SDK does not use gRPC (CONTROL is u32-length JSON, DATA is the Rust `omp-env` client), so the ADR separates the SDK from the generated client and recommends building the client inside the omp release (no registry, trigger not fired).
+- **OPEN** (O1) confirm the first consumer: an out-of-process Python program, the SDK's message types, or both. (O2) gRPC runtime and generator for 3.14t. (O3) Hello capabilities, ADR 0069 O2. (O4) compatibility promise. (O5) CONTROL wire: keep JSON and fix the documents, or move to protobuf. (O6) descriptor set in `omp-proto`. (O7) Go consumer, recommended none.
+- **OPEN** S0 correct the CONTROL framing text in `toolhost.proto:15-16`, `docs/py/00-overview.md:121`, `:1222`, `docs/py/11-env.md:1769` (ready on acceptance).
+- **BLOCKED** S1 descriptor set from `crates/proto/build.rs` (O6); S2 generator step and never-committed guard (O2); S3 handshake and unary conformance (O2, O3; streaming also waits for a scripted daemon); S4 wheel attached to the omp release (S2, S3).
+
 ## Superseded task snapshots
 
 - `adr-task-list` is **HISTORICAL**. It is a session snapshot, predates ADR
