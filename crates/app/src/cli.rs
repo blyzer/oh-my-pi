@@ -2514,7 +2514,8 @@ pub struct AuthGatewayArgs {
 pub enum AuthGatewayCommand {
 	/// Start the bearer-authenticated TCP forward proxy.
 	Serve {
-		/// TCP bind address.
+		/// TCP bind address. Loopback only (127.0.0.0/8 or ::1): non-loopback
+		/// addresses are refused until a TLS listener exists.
 		#[arg(long, default_value = "127.0.0.1:4000", value_name = "HOST:PORT")]
 		bind: SocketAddr,
 	},
@@ -3236,12 +3237,15 @@ async fn dispatch_with_input(cli: OmpCli, piped_input: Option<Str>) -> miette::R
 		Command::Envd(args) => {
 			let project = std::fs::canonicalize(&args.root).into_diagnostic()?;
 			let ctx = Arc::new(crate::process_ctx(&project)?);
-			let bridges = omp_driver::bridges::builtin(
+			let mut bridges = omp_driver::bridges::builtin(
 				&args.root,
 				Arc::new(InferenceBridge::default()),
 				AgentGoalControl,
 				None,
 			);
+			// Same settings handle as the kernel composition, so the `config`
+			// device (ADR 0058 C1) mounts when its convar is on at depth 0.
+			bridges.config_context = Some(Arc::clone(&ctx));
 			omp_envd::run(args.into_config(), ctx, bridges).await
 		},
 		Command::Chat(args) => {

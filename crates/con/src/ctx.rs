@@ -821,6 +821,22 @@ impl Ctx {
 		self.value(name).ok()
 	}
 
+	/// Reports the layer the effective value of variable `name` comes from;
+	/// [`Origin::Default`] when no layer sets it.
+	///
+	/// # Errors
+	///
+	/// [`ConError::Unknown`] when `name` names nothing, [`ConError::NotAVar`]
+	/// when it is not a variable.
+	pub fn value_origin(&self, name: &str) -> ConResult<Origin> {
+		self.var(name)?;
+		Ok(self
+			.layers
+			.read()
+			.effective_origin(name)
+			.unwrap_or(Origin::Default))
+	}
+
 	/// Sets a variable from trusted host code.
 	pub fn set_typed<T: crate::ConType>(&self, name: &str, value: T) -> ConResult<SetReport> {
 		self.set(name, value.into_value(), Origin::Host)

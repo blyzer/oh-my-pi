@@ -282,7 +282,8 @@ Owner decisions live in [docs/adr/](adr/). Status table: [adr/STATUS.md](adr/STA
 
 - **0001 / 0039** — remote-driver and factory modes incomplete
 - **0042** — Apple PCC blocked on entitlement
-- **0044 / 0046** — proposed; production changes gated on owner review
+- **0044** — accepted 2026-12-02 for items 1–4 (items 5–6 deferred); production changes gated on owner review and benchmarks
+- **0046** — proposed; production changes gated on owner review
 - **0035** — error-formatting lintx ratchet still migrating legacy sites
 - **0040 / 0047** — `omp-exec` backends exist; some remote proofs still open
 

@@ -1010,6 +1010,7 @@ impl EnvServer {
 			ask_presenter,
 			content,
 			selected_roster,
+			config_context: _,
 		} = bridges;
 		let declarations = build_environment_declaration_inputs(
 			state_dir,

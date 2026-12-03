@@ -1,4 +1,4 @@
-# 0044. Proposed presentation, surface, and inter-agent boundaries
+# 0044. Presentation, surface, and inter-agent boundaries
 
 Status: accepted by the owner on 2026-12-02 (the minimal direction, items 1 to 4; items 5 and 6 stay deferred until their evidence exists)
 Date: 2026-10-11

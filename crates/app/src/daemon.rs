@@ -103,6 +103,12 @@ impl DaemonConfig {
 	}
 }
 
+/// Whether a TCP gateway address is loopback (127.0.0.0/8 or `::1`). The
+/// bearer-authenticated gateway may listen only there until TLS exists.
+pub const fn is_loopback_gateway_address(address: SocketAddr) -> bool {
+	address.ip().is_loopback()
+}
+
 /// Runtime facts available once registry construction succeeds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaemonReadiness {
@@ -175,6 +181,13 @@ pub enum DaemonError {
 	/// A TCP listener was configured without bearer authentication.
 	#[error("TCP gateway endpoints require bearer authentication")]
 	UnauthenticatedTcp,
+	/// A TCP gateway endpoint named a non-loopback address. Its bearer token
+	/// would cross the network in plaintext, and no TLS listener exists yet.
+	#[error(
+		"TCP gateway address {0} is not loopback: its bearer token would cross the network in \
+		 plaintext and no TLS listener exists; bind 127.0.0.1 or ::1 instead"
+	)]
+	NonLoopbackTcp(SocketAddr),
 	/// The gateway bearer token could not be loaded.
 	#[error("could not load gateway bearer token")]
 	GatewayToken(#[source] io::Error),
@@ -415,6 +428,9 @@ impl DaemonHandle {
 			},
 			LocalEndpoint::Tcp(address) => {
 				let path = bearer_token_file.ok_or(DaemonError::UnauthenticatedTcp)?;
+				if !is_loopback_gateway_address(*address) {
+					return Err(DaemonError::NonLoopbackTcp(*address));
+				}
 				let listener = TcpListener::bind(address)
 					.await
 					.map_err(DaemonError::TcpListen)?;
@@ -577,6 +593,25 @@ mod message_limit_tests {
 			matches!(refused.code(), Code::OutOfRange | Code::ResourceExhausted),
 			"unexpected status {refused:?}"
 		);
+	}
+}
+
+#[cfg(test)]
+mod gateway_address_tests {
+	use std::net::SocketAddr;
+
+	use super::is_loopback_gateway_address;
+
+	#[test]
+	fn gateway_listens_only_on_loopback_addresses() {
+		for address in ["127.0.0.1:4000", "127.0.0.2:4000", "[::1]:4000"] {
+			let address: SocketAddr = address.parse().expect("socket address");
+			assert!(is_loopback_gateway_address(address), "{address} is loopback");
+		}
+		for address in ["0.0.0.0:4000", "192.168.1.10:4000", "[::]:4000"] {
+			let address: SocketAddr = address.parse().expect("socket address");
+			assert!(!is_loopback_gateway_address(address), "{address} is not loopback");
+		}
 	}
 }
 
