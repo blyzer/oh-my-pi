@@ -49,6 +49,10 @@ use super::{
 	WorkspaceError, WorkspaceHost,
 };
 
+mod view;
+
+use view::ViewCollector;
+
 const MANIFEST_MAGIC: &[u8; 7] = b"OMPWS2\0";
 const DIFF_MAGIC: &[u8; 8] = b"OMPWSD1\0";
 const IO_BUFFER_BYTES: usize = 64 * 1024;
@@ -675,12 +679,26 @@ impl WorkspaceOperations {
 		request: &pb::CreateWorktree,
 		cancel: &CancellationToken,
 	) -> Result<pb::WorktreeInfo, WorkspaceOperationError> {
+		self.create_worktree_after_walk(request, cancel, || {})
+	}
+
+	/// Builds a worktree. `after_walk` runs once the snapshot walk has read
+	/// every link target, before the view is replayed: the seam that proves a
+	/// view keeps the targets the walk saw (ADR 0073 D4).
+	fn create_worktree_after_walk(
+		&self,
+		request: &pb::CreateWorktree,
+		cancel: &CancellationToken,
+		after_walk: impl FnOnce(),
+	) -> Result<pb::WorktreeInfo, WorkspaceOperationError> {
 		validate_worktree_name(&request.name)?;
 		let root = self.inner.workspace.root();
 		let untracked = untracked_paths(root)?;
+		let mut view = ViewCollector::default();
 		let snapshot = prepare_isolation_baseline(root, untracked, untracked_entry_bytes, || {
-			self.snapshot_at(root, &request.paths, cancel)
+			self.snapshot_walk(root, &request.paths, cancel, Some(&mut view))
 		})?;
+		after_walk();
 		if request
 			.base
 			.as_deref()
@@ -705,7 +723,11 @@ impl WorkspaceOperations {
 		let owner = serde_json::to_vec(&IsolationOwner { pid: owner_pid, id: id.as_str() })
 			.map_err(WorkspaceOperationError::invalid_worktree_record)?;
 		fs::write(root.join(ISOLATION_OWNER_FILE), owner)?;
+		let view_root = view::open_root(&root)?;
 		let manifest = self.load_manifest(&snapshot.snapshot_id)?;
+		let plan = view.finish();
+		plan.report_omissions();
+		plan.create_directories(&root, &view_root, cancel)?;
 		for entry in manifest.entries.values() {
 			if entry.path.as_str() == ISOLATION_OWNER_FILE {
 				continue;
@@ -725,6 +747,7 @@ impl WorkspaceOperations {
 			clone_file_cow(&source, &destination)?;
 			set_mode(&destination, entry.mode)?;
 		}
+		plan.create_links(&root, &view_root, cancel)?;
 		let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
 		let record = WorktreeRecord {
 			id: id.clone(),
@@ -1033,6 +1056,19 @@ impl WorkspaceOperations {
 		paths: &[String],
 		cancel: &CancellationToken,
 	) -> Result<pb::WorkspaceSnapshot, WorkspaceOperationError> {
+		self.snapshot_walk(root, paths, cancel, None)
+	}
+
+	/// Walks `root` once and hashes each selected regular file. When `view` is
+	/// given, every visited entry also feeds the isolated view, and each link's
+	/// target is read here, during the walk (ADR 0073 D3, D4).
+	fn snapshot_walk(
+		&self,
+		root: &Path,
+		paths: &[String],
+		cancel: &CancellationToken,
+		mut view: Option<&mut ViewCollector>,
+	) -> Result<pb::WorkspaceSnapshot, WorkspaceOperationError> {
 		let root = fs::canonicalize(root)?;
 		let isolated = root != self.inner.workspace.root();
 		if isolated {
@@ -1059,6 +1095,19 @@ impl WorkspaceOperations {
 		let mut bytes = 0_u64;
 		let mut failure = None;
 		host.walk_stream(&request, cancel, |entry| {
+			if let Some(collector) = view.as_mut() {
+				let in_view = selected(entry.relative_path, &prefixes);
+				let visited = collector.visit(
+					entry.file_type,
+					entry.relative_path,
+					entry.absolute_path.as_ref(),
+					in_view,
+				);
+				if let Err(error) = visited {
+					failure = Some(WorkspaceOperationError::from(error));
+					return ControlFlow::Break(());
+				}
+			}
 			if entry.file_type != FileType::File
 				|| (isolated && entry.relative_path == ISOLATION_OWNER_FILE)
 				|| !selected(entry.relative_path, &prefixes)
