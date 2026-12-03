@@ -281,8 +281,8 @@ mod tests {
 		fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
 	}
 
-	fn refused(reason: LaunchRefusal) -> Option<LaunchFault> {
-		Some(LaunchFault::Refused(reason))
+	const fn refused(reason: LaunchRefusal) -> LaunchFault {
+		LaunchFault::Refused(reason)
 	}
 
 	#[test]
@@ -291,7 +291,7 @@ mod tests {
 			["sh", "/bin/bash", "python3.12", "node20", "env", "/usr/bin/env", "Perl", "pwsh.exe"]
 		{
 			let result = ApprovedProgram::approve_in(OsStr::new(name), None);
-			assert_eq!(result.err(), refused(LaunchRefusal::Interpreter), "{name}");
+			assert_eq!(result.err(), Some(refused(LaunchRefusal::Interpreter)), "{name}");
 		}
 	}
 
@@ -308,7 +308,7 @@ exit 0
 		let agent = dir.path().join("agent");
 		symlink(&shell, &agent).expect("symlink");
 		let result = ApprovedProgram::approve_in(agent.as_os_str(), None);
-		assert_eq!(result.err(), refused(LaunchRefusal::Interpreter));
+		assert_eq!(result.err(), Some(refused(LaunchRefusal::Interpreter)));
 	}
 
 	#[test]

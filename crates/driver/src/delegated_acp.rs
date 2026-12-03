@@ -289,8 +289,7 @@ mod tests {
 		assert_eq!(executors.len(), 1, "the refused CLI stays registered, so its refusal is visible");
 		let error = omp_agent::delegated::DelegatedExecutor::probe(&executors[0])
 			.await
-			.err()
-			.expect("refused");
+			.expect_err("refused");
 		assert!(
 			matches!(error, omp_agent::delegated::ExecutorError::LaunchRefused {
 				reason: omp_agent::delegated::LaunchRefusal::Interpreter,
