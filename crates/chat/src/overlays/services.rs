@@ -42,6 +42,25 @@ impl ServiceError {
 /// Result of a service request.
 pub type ServiceResult<T> = Result<T, ServiceError>;
 
+/// One named-process generation whose output the `/hub` inspector shows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobOutputTarget {
+	/// The named process.
+	pub name:       omp_core::Str,
+	/// The generation the output belongs to.
+	pub generation: u64,
+}
+
+/// A live output feed: the shared window the task folds into, and the sender
+/// whose drop or send stops the task (ADR 0066 D4).
+#[derive(Clone, Debug)]
+pub struct JobOutputFeed {
+	/// The window the feed task folds events into.
+	pub window: Arc<parking_lot::Mutex<super::job_output::OutputWindow>>,
+	/// Dropping or sending on this ends the feed task.
+	pub cancel: Sender<()>,
+}
+
 /// One file the `/local` picker offers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalFile {
@@ -1242,6 +1261,11 @@ impl Mutations for NoMutations {
 /// method defaults to [`ServiceError::Unavailable`]. Mutations live on
 /// [`Mutations`], which only the controller holds.
 pub trait Services: Send + Sync {
+	/// Opens the newest-line feed of a named process's output (ADR 0066 D4).
+	fn job_output(&self, _target: JobOutputTarget) -> ServiceResult<JobOutputFeed> {
+		Err(ServiceError::Unavailable { feed: "job output" })
+	}
+
 	/// Runtime choice rosters for the curated settings selector.
 	fn settings_inventory(&self) -> ServiceResult<SettingsInventory> {
 		Ok(SettingsInventory::default())

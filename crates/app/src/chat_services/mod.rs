@@ -27,6 +27,7 @@ mod debug;
 /// Production `UiControlOwner`: extension `omp.ui.*` requests as chat dialogs.
 pub mod extension_ui;
 mod extensions;
+mod job_output;
 mod mcp;
 pub use mcp::mcp_config_paths;
 mod misc;
@@ -181,6 +182,13 @@ impl AppServices {
 }
 
 impl Services for AppServices {
+	fn job_output(
+		&self,
+		target: omp_chat::overlays::services::JobOutputTarget,
+	) -> omp_chat::overlays::services::ServiceResult<omp_chat::overlays::services::JobOutputFeed> {
+		Ok(job_output::start(&self.runtime, self.env.clone(), target))
+	}
+
 	fn settings_inventory(&self) -> ServiceResult<SettingsInventory> {
 		let themes = self
 			.state

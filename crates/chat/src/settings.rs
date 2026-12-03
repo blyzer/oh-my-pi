@@ -403,6 +403,17 @@ omp_con::var! {
 			"legacy.path": "goal.enabled",
 		},
 	};
+	/// Show the newest output line of a running shell job in the `/hub` inspector
+	/// (ADR 0066 S1). Off until S1's tests pass in CI for one release.
+	pub static CL_HUB_JOB_OUTPUT = cl_hub_job_output: bool {
+		default: false,
+		flags: archive,
+		meta: {
+			"ui.tab": "tasks",
+			"ui.group": "Jobs",
+			"ui.label": "Job Output in Hub",
+		},
+	};
 	/// Display the active Goal director in the status footer.
 	pub static CL_GOAL_STATUS_IN_FOOTER = cl_goal_status_in_footer: bool {
 		default: true,
