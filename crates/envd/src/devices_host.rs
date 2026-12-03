@@ -538,7 +538,7 @@ impl DynHost {
 				});
 				// A pinned leaf is judged by its own path; every other call by its root, as
 				// before.
-				let judged = path
+				let admitted_name = path
 					.sub
 					.as_ref()
 					.map(|sub| format!("{}/{}", path.root(), sub))
@@ -552,7 +552,7 @@ impl DynHost {
 						.admission
 						.admit(
 							invocation_id.clone(),
-							judged.clone(),
+							admitted_name.clone(),
 							&effects,
 							target.confinement,
 							&fetches,
