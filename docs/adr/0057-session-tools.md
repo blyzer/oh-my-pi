@@ -45,16 +45,16 @@ Research: [session-tools](../research/session-tools.md). Ledger gap 10. This rec
 - *Placement and input.* A pure module in `omp-session` over entries read by `Journal::scan` (read-only, lock-free; the current live session can be exported). The output is a zip of `session.anon.jsonl` (one anonymized entry per line, same `id, kind, by, prior, label, data` envelope) and is **not** a resumable journal.
 - *Default deny, as upstream.* Every field that leaves has an explicit rule. A field, prop, tag, kind or payload with no rule is replaced by an opaque marker under a tokenized key. A journal kind outside the closed vocabulary is opaque whole.
 - *Rules.*
-  - Envelope: `id`, `by`, `prior` kept (machine-minted ids); `kind` kept; `label` kept only if it is in an explicit table of code-chosen labels (for example `file.mention`), else a placeholder.
-  - Numbers, booleans and null are kept (counts, sizes, timings), except under an opaque rule.
-  - Identifiers (`model`, `provider`, `route`, `stop_reason`, tool names) are kept only when built-in and matching `^[\w.:/@+-]{1,128}$`; otherwise tokenized, as upstream does.
-  - Paths (`Genesis.cwd`, `MentionedFile.path`, `SkillPrompt.path`, any path prop) become mock paths: every segment tokenized except `.`, `..`, `~`; extension, scheme and read selector kept. Home-directory and username segments are therefore tokenized like any other.
-  - Text (`stream.text`, `MsgUser.text`, node content, `compaction.summary` and `warning`, advisor and IRC `body`, skill `args` and `prompt_body`) becomes a size-annotated marker `[redacted #N: C chars, L lines]`.
+  - Envelope: `id`, `by`, `prior` tokenized like other machine ids, because a ULID carries its creation time; `kind` kept; `label` kept only if it is in an explicit table of code-chosen labels (for example `file.mention`), else a placeholder.
+  - Booleans and null are kept, except under an opaque rule. A number keeps two significant digits (counts, sizes, durations); a structural integer (handle, revision, ordinal, exit code) is kept exactly. Absolute times (`created`, `timestamp_ms`, the `until` prop) are dropped.
+  - Identifiers are kept only from closed tables: a journal or tool enum, a fixed vocabulary (stop reasons, statuses, signal names, node kinds, compaction methods, MIME types) or the caller's built-in names (the tool roster and the model catalog's model, provider and route names). Every other string is tokenized, and so is every machine id (`call_id`, job ids, recovery rule ids). No value is kept for its shape alone.
+  - Paths (`Genesis.cwd`, `MentionedFile.path`, `SkillPrompt.path`, any path prop) become mock paths: every segment tokenized except `.`, `..`, `~`; scheme, read selector and an extension from a fixed table of common file types kept; a segment with any other extension is tokenized whole. Home-directory and username segments are therefore tokenized like any other.
+  - Text (`stream.text`, `MsgUser.text`, node content, `compaction.summary` and `warning`, advisor and IRC `body`, skill `args` and `prompt_body`) becomes a marker `[redacted #N: up to C chars, up to L lines]` whose C and L are power-of-two size classes (C at least 16), not exact counts.
   - **File bodies.** `MentionedFile.content` and the duplicated `<file>` body in the DOM `User` node (`session.rs:752-757`) are replaced by the marker; the path is mocked, the `state` kept.
-  - Tool calls: the tool name is kept if built-in; `args` and the intent `i` are opaque. Tool results and updates: keep the exit status and numeric fields; everything else is opaque.
+  - Tool calls: the tool name is kept if built-in; `args` and the intent `i` are opaque. Tool results and updates: keep the exit status and numeric fields; a status string is kept only when it is a known status or signal name; everything else is opaque.
   - Blobs and attachments: the hash is dropped; `mime` and size are kept.
   - `patch` ops: parse as `Vec<Op>`; keep op kind, handles and structural ids; keep a node tag only if it is a known tag; a prop is kept only through a per-`PropId` rule (status and duration kept, text props to marker, `Data` JSON only through the typed-payload rules above); an unknown prop or custom key is opaque under a tokenized key.
-  - Receipts: token counts, costs and times kept; `identity` by the identifier rule.
+  - Receipts: token counts, costs and durations kept with two significant digits; `identity` through the closed tables.
 - *One token table per run*, shared across every entry and any subagent journal, so equal originals map to equal tokens.
 - *Output note.* The manifest and the command output say the redaction is rule-based, not a guarantee, as `up:session/session-anonymizer.ts:26` does.
 - *Surfaces.* `omp anonymize [session] [-o dir]` and `/dump anon` (a new subcommand; plain `/dump` is unchanged). Source resolution reuses ADR 0056's resolver once it lands; until then an id or a path under `sessions_dir`.
@@ -83,6 +83,19 @@ Research: [session-tools](../research/session-tools.md). Ledger gap 10. This rec
 - The anonymizer's guarantee is only as good as its rules, and any new prop, tag, kind or payload is opaque until a rule exists. That is deliberate. Because the rules go down to DOM props, they must track `PropId` additions; a test fails when a `PropId` has no rule.
 - Preset apply writes the global config, as the picker does, and does not honour role storage.
 - A recording is worth nothing without the redactor; D4 makes the redactor a prerequisite.
+
+## Amendment (2026-12-03)
+
+The owner accepted findings 1 to 5 and 7 of the Codex review of A1 (PR #860), and D3's rules above were revised in place:
+
+1. **No value is kept for its shape.** An email, a host name, a hex digest, a JWT, `alice/secret`, `C:/secret` or a name in lookalike letters all fit `^[\w.:/@+-]{1,128}$`. A string is now kept only from a closed table, and every machine id, such as `call_id`, is tokenized.
+2. **Path extensions.** A path keeps only an extension from a fixed table; `/tmp/report.alice` no longer keeps `.alice`.
+3. **Tool status.** A tool result's `status`, `code`, `exit`, `exitCode`, `exit_code` or `signal` string is kept only when it is a known status or signal name.
+4. **Entry ids.** `id`, `by` and `prior` are tokenized: a ULID gives away its creation time and lets two exports be linked. A `compaction.boundary` or `cause` naming the same entry gets the same token.
+5. **Times and counts.** Absolute times are dropped, and a number keeps two significant digits unless it is a structural integer.
+7. **Markers.** A text marker gives a power-of-two size class instead of the exact length and line count.
+
+Not changed: the output keeps the entry order and the length of every list, which the envelope needs. Finding 6 (the label scan sees only `Str::new_static` literals) stays open.
 
 ## Slices
 
@@ -123,7 +136,7 @@ Settled by the code, not open: `auto` thinking survives presets through role sel
 
 ## Status in omp
 
-**L1 built on `w1/adr-0057`, not merged.** The L1 `/local` slice is built and its acceptance tests pass on BuildBuddy (see the TASKS.md line). P1, A1 and R1 to R3 are not started. The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O4: recording (R1 to R3) is deferred and an external recorder is documented, the export covers the main journal only, apply follows `ai_model_role_storage` in the PR that adds a consumer, and there are no project presets. Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).
+**L1 built on `w1/adr-0057`, not merged.** The L1 `/local` slice is built and its acceptance tests pass on BuildBuddy (see the TASKS.md line). A1 is built on `feat/adr0057-a1-anonymizer` (PR #860, not merged) with D3 as amended 2026-12-03. P1 and R1 to R3 are not started. The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O4: recording (R1 to R3) is deferred and an external recorder is documented, the export covers the main journal only, apply follows `ai_model_role_storage` in the PR that adds a consumer, and there are no project presets. Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).
 
 ## Review (EGM, 2026-11-13)
 
