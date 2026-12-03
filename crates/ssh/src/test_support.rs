@@ -5,7 +5,7 @@
 //! derived from fixed seeds at run time, so the repository stores no private
 //! key material.
 
-use std::{error::Error, net::SocketAddr, path::Path, sync::Arc};
+use std::{error::Error, future::Future, net::SocketAddr, path::Path, sync::Arc};
 
 use omp_core::Str;
 use russh::{
@@ -60,12 +60,12 @@ pub struct Forwarder;
 impl server::Handler for Forwarder {
 	type Error = russh::Error;
 
-	async fn auth_publickey(
+	fn auth_publickey(
 		&mut self,
 		_user: &str,
 		_public_key: &PublicKey,
-	) -> Result<Auth, Self::Error> {
-		Ok(Auth::Accept)
+	) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+		std::future::ready(Ok(Auth::Accept))
 	}
 
 	async fn channel_open_direct_streamlocal(

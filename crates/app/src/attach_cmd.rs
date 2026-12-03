@@ -12,7 +12,7 @@
 
 use std::{
 	io::{self, Write},
-	path::{Path, PathBuf},
+	path::Path,
 };
 
 use miette::{Context as _, IntoDiagnostic as _, miette};
