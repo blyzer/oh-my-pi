@@ -420,6 +420,50 @@ async fn capture_manifest_layout_is_unchanged_by_view_links() {
 	assert_eq!(reply.manifest_size, (MANIFEST_MAGIC_LEN + 4 + body) as u64);
 }
 
+/// ADR 0073 S2 golden (D10): the snapshot id of a fixed tree does not change
+/// when S2 puts leaf directories and in-root links into the isolated view,
+/// because no manifest byte changes. The tree holds a file, a leaf directory,
+/// an in-root link and a gitignored file; modes are set explicitly so the id
+/// does not depend on the umask.
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_id_of_a_fixed_tree_is_unchanged_by_view_replay() {
+	use std::os::unix::fs::{PermissionsExt, symlink};
+
+	let fixture = Fixture::new().await;
+	git(fixture.path(), &["init", "-b", "main"]);
+	fixture.write(".gitignore", b"ignored.txt\n");
+	fixture.write("src/a.txt", b"a\n");
+	fixture.write("ignored.txt", b"ignored\n");
+	for file in [".gitignore", "src/a.txt", "ignored.txt"] {
+		fs::set_permissions(fixture.path().join(file), fs::Permissions::from_mode(0o644))
+			.expect("file mode");
+	}
+	fs::create_dir(fixture.path().join("empty")).expect("leaf directory");
+	symlink("src/a.txt", fixture.path().join("link")).expect("in-root link");
+
+	let snapshot = fixture
+		.operations
+		.snapshot(
+			&omp_proto::env::v1::SnapshotWorkspace {
+				wire_revision: omp_proto::SCHEMA_REV,
+				..Default::default()
+			},
+			&CancellationToken::new(),
+		)
+		.expect("snapshot");
+	// Recorded by running this same test on base commit a5ac4c0779, where the view
+	// holds no links and no leaf directories but the manifest is identical
+	// (BuildBuddy invocation 3b8138b0-8327-4f58-8be3-28b58172c750, linux x86_64).
+	// Two files are listed: `.gitignore` and `src/a.txt`. `ignored.txt` is skipped,
+	// and the link and the leaf directory are never written to the manifest.
+	assert_eq!(snapshot.files, 2);
+	assert_eq!(
+		snapshot.snapshot_id,
+		"7483d7787fa6a8f439f3a235f2356aeb710e31ac0096a6e4e68cb4867f9776ff"
+	);
+}
+
 #[tokio::test]
 async fn manifest_digest_is_deterministic_and_content_sensitive() {
 	let fixture = Fixture::new().await;
