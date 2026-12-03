@@ -488,6 +488,20 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **OPEN** P1 `ai_model_presets` store, validator and pure save/apply; P2 `/modelpreset` verbs and picker rows (`cl_modelpreset_enabled`); P3 the v1 importer maps `modelPresets`; A1 the pure anonymizer in `omp-session`; A2 `omp anonymize`; A3 `/dump anon` (`cl_anonymize_enabled`).
 - **DECIDED** (O1) recording R1 to R3 is deferred and an external recorder is documented; (O2) the export covers the main journal only, a later slice adds subagents under the same token table; (O3) `/modelpreset` apply follows `ai_model_role_storage` in the PR that adds a consumer; (O4) no project-defined presets.
 
+## ADR 0078 — credential refresh owner and shared auth stack (proposed; O1 approved 2026-12-03, O2 open)
+
+Not authorized for production change: the record is Proposed and O2 is open (see the ADR's Implementation gate). Four slices were defined on 2026-12-03 from the owner's O1 answer, one PR each; the ADR holds the acceptance tests, flags, dependencies and the ADR 0018 amendment each needs. Read-only verification at `omp2` `666dce2412`; no code.
+
+- **DONE** O1 answered 2026-12-03 (approved; the implications are written under "What a user will notice").
+- **DONE** Slices S1 to S4 defined in the ADR. No code.
+- **OPEN** O2, the terminal-error set (owner). Blocks S3.
+- **OPEN** S1 per-process owner token (`crates/driver/src/registry.rs:1386`). Needs the owner's go-ahead, a multi-process stub with a rotating single-use refresh token, and a short-TTL policy seam for tests. No dependency; lands first.
+- **OPEN** S2 shared stack for in-process children, behind a default-off convar. Needs Q4 to Q6 answered; coordinate with the swarm area, which owns the spawn path.
+- **BLOCKED** S3 one disable rule. On O2; the provider code must first cross `refresh_oauth_operation`; lands after S1.
+- **BLOCKED** S4 at-most-once marker. On the marker format (Q1) and the network-cut-after-send decision (Q2); lands after S1; needs S3's row or its own exemption for the extension path's disable-on-any-error. The only slice that migrates `credentials.db`.
+- **OPEN** ADR 0018 amendments, one per slice, in the slice's PR. Not applied.
+- **OPEN** Mixed-version behaviour: not verified, reading only.
+
 ## ADR 0082 — review session and findings (proposed 2026-12-03)
 
 Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md` (ADR 0079 O1): `ReviewIR` is a real type in its own record. Nothing is decided and no code exists. Slices are not defined, because none is grounded in code yet.
