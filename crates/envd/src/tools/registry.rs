@@ -1382,6 +1382,7 @@ pub(super) fn production_read_policy(
 			&& selected_edit.family.as_str() == "hl",
 		summarize:          tool_settings.read_summarize,
 		line_numbers:       tool_settings.read_line_numbers,
+		site_extractors:    tool_settings.read_site_extractors,
 	}
 }
 

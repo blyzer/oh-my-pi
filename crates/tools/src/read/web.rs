@@ -122,7 +122,18 @@ pub async fn read_resource<C: HttpClient + Sync>(
 	url: &Url,
 	raw: bool,
 ) -> Result<WebRead, WebError> {
-	if !raw && let Some(render) = scrapers::render(client, url).await? {
+	read_resource_with(client, url, raw, false).await
+}
+
+/// Fetches and renders a URL, offering it to the site extractors first when
+/// site_extractors is on.
+pub async fn read_resource_with<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	raw: bool,
+	site_extractors: bool,
+) -> Result<WebRead, WebError> {
+	if !raw && let Some(render) = scrapers::render_with(client, url, site_extractors).await? {
 		return Ok(WebRead {
 			final_url: Str::new(url.as_str()),
 			render:    finish(render),

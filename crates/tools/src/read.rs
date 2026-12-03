@@ -478,6 +478,9 @@ pub struct ReadPolicy {
 	pub line_numbers:       bool,
 	/// Record snapshots and expose hashline headers for editable local text.
 	pub hashline_headers:   bool,
+	/// Offer web reads to the deterministic site extractors before the catalog
+	/// and generic fetch.
+	pub site_extractors:    bool,
 }
 
 impl Default for ReadPolicy {
@@ -490,6 +493,7 @@ impl Default for ReadPolicy {
 			summarize:          true,
 			line_numbers:       true,
 			hashline_headers:   true,
+			site_extractors:    false,
 		}
 	}
 }
@@ -1534,9 +1538,14 @@ impl<S: ReadSources, B: ReadBlobs, R: resolver::Resolve> ReadTool<S, B, R> {
 	}
 
 	async fn read_web(&self, target: web::ParsedTarget) -> Result<ReadSection, Fault> {
-		let fetched = web::read_resource(&self.sources, &target.url, target.selector.is_raw())
-			.await
-			.map_err(|error| Fault::Web { message: error.message() })?;
+		let fetched = web::read_resource_with(
+			&self.sources,
+			&target.url,
+			target.selector.is_raw(),
+			self.policy.site_extractors,
+		)
+		.await
+		.map_err(|error| Fault::Web { message: error.message() })?;
 		let framed = format!(
 			"URL: {}\nContent-Type: {}\nMethod: {}\n\n---\n\n{}",
 			fetched.final_url,

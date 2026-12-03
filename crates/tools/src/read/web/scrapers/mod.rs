@@ -17,6 +17,7 @@ mod mdn;
 mod npm;
 mod pypi;
 mod reddit;
+mod site_extractors;
 mod stackoverflow;
 mod twitter;
 pub(super) mod utils;
@@ -162,6 +163,21 @@ pub async fn render<C: HttpClient + Sync>(
 	client: &C,
 	url: &Url,
 ) -> Result<Option<RenderResult>, WebError> {
+	render_with(client, url, false).await
+}
+
+/// Like render, but with site_extractors on the URL is first offered to the
+/// deterministic extractors for CISA KEV, pub.dev, Firefox add-ons and the
+/// JetBrains Marketplace. A URL those extractors own never reaches the catalog,
+/// even when they decline it.
+pub async fn render_with<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	site_extractors: bool,
+) -> Result<Option<RenderResult>, WebError> {
+	if site_extractors && site_extractors::recognizes(url) {
+		return site_extractors::render(client, url).await;
+	}
 	for scraper in Scraper::ALL {
 		if let Some(rendered) = scraper.render(client, url).await? {
 			return Ok(Some(rendered));
