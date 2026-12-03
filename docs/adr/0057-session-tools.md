@@ -97,7 +97,7 @@ The fixes:
 5. **Times and counts.** Absolute times are dropped, and a number keeps two significant digits unless it is a structural integer.
 7. **Markers.** A text marker gives a power-of-two size class instead of the exact length and line count.
 
-Not changed: the output keeps the entry order and the length of every list, which the envelope needs. Finding 6 (the label scan sees only `Str::new_static` literals) stays open.
+The manifest's entry count (D3) uses the same size classes, so A2 writes no exact count. Not changed: the output keeps the entry order and the length of every list, which the envelope needs. Finding 6 (the label scan sees only `Str::new_static` literals) stays open.
 
 ## Slices
 
