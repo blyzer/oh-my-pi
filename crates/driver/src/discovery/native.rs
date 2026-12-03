@@ -979,7 +979,18 @@ fn admitted_credential_grants(
 			return CredentialGrants::default();
 		},
 	};
-	let identity = path_grant_identity(id, canonical_root, manifest_text, declared_capabilities);
+	let identity =
+		match path_grant_identity(id, canonical_root, manifest_text, declared_capabilities) {
+			Ok(identity) => identity,
+			Err(error) => {
+				tracing::warn!(
+					extension = %id,
+					reason = %error,
+					"withholding extension credential grants"
+				);
+				return CredentialGrants::default();
+			},
+		};
 	let held = grants.credential_grants_for(
 		id,
 		&identity.publisher,
