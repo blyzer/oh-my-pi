@@ -8452,6 +8452,7 @@ dependencies = [
  "omp-session",
  "omp-shell",
  "omp-shell-builtins",
+ "omp-ssh",
  "omp-tool",
  "omp-tools",
  "omp-tui",

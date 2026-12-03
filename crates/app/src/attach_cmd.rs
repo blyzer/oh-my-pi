@@ -12,7 +12,7 @@
 
 use std::{
 	io::{self, Write},
-	path::{Path, PathBuf},
+	path::Path,
 };
 
 use miette::{Context as _, IntoDiagnostic as _, miette};
@@ -28,16 +28,23 @@ use crate::cli::AttachArgs;
 /// Returns a diagnostic when the socket cannot be dialled, when the host
 /// refuses the attachment, or when a frame does not decode.
 pub async fn run(args: AttachArgs, data_dir: &Path) -> miette::Result<()> {
-	let socket = args
-		.socket
-		.clone()
-		.unwrap_or_else(|| omp_driver::session_wire::socket_path(data_dir));
-	let channel = omp_rpc::uds::connect(&socket)
-		.await
-		.into_diagnostic()
-		.wrap_err_with(|| format!("no session host answers {}", socket.display()))?;
-	let mut client = pb::session_control_client::SessionControlClient::new(channel);
+	let Some(alias) = args.via.clone() else {
+		let socket = args
+			.socket
+			.clone()
+			.unwrap_or_else(|| omp_driver::session_wire::socket_path(data_dir));
+		let channel = omp_rpc::uds::connect(&socket)
+			.await
+			.into_diagnostic()
+			.wrap_err_with(|| format!("no session host answers {}", socket.display()))?;
+		return dispatch(args, channel).await;
+	};
+	run_via(args, &alias, data_dir).await
+}
 
+/// Runs one attachment over an already-dialled owner channel.
+async fn dispatch(args: AttachArgs, channel: tonic::transport::Channel) -> miette::Result<()> {
+	let mut client = pb::session_control_client::SessionControlClient::new(channel);
 	let Some(session) = args.session.clone() else {
 		return list(&mut client, args.project.as_deref()).await;
 	};
@@ -47,6 +54,71 @@ pub async fn run(args: AttachArgs, data_dir: &Path) -> miette::Result<()> {
 		));
 	}
 	observe(&mut client, session, &args).await
+}
+
+/// Forwards the remote owner socket to a local socket under `data_dir`, dials
+/// it, and runs the attachment. The forward closes when the attachment ends.
+#[cfg(unix)]
+async fn run_via(args: AttachArgs, alias: &omp_core::Str, data_dir: &Path) -> miette::Result<()> {
+	let paths = crate::ssh_cmd::host_paths()?;
+	let trust = crate::ssh_cmd::workspace_trust(&paths)?;
+	let service = crate::ssh_cmd::service(alias.as_str(), &paths, trust)?;
+	attach_over_forward(args, &service, alias, data_dir).await
+}
+
+/// Forwards the owner socket named by `args.remote_socket` on the `alias` host
+/// to a local socket under `data_dir`, runs `args` over that forward, and
+/// closes the forward when the command ends.
+///
+/// # Errors
+/// Returns a diagnostic when `args` names a local socket instead of a remote
+/// one, when the forward cannot be opened, or when the attachment fails.
+#[cfg(unix)]
+pub async fn attach_over_forward(
+	args: AttachArgs,
+	service: &omp_ssh::SshService,
+	alias: &omp_core::Str,
+	data_dir: &Path,
+) -> miette::Result<()> {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	if args.socket.is_some() {
+		return Err(miette!(
+			"--via reaches the owner socket over SSH; pass --remote-socket instead of --socket"
+		));
+	}
+	let remote = args
+		.remote_socket
+		.clone()
+		.ok_or_else(|| miette!("--via needs --remote-socket: the owner socket path on that host"))?;
+
+	let run = data_dir.join("run");
+	std::fs::create_dir_all(&run).into_diagnostic()?;
+	std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).into_diagnostic()?;
+	let local = run.join(format!("via-{}.sock", std::process::id()));
+
+	let forward = service
+		.local_streamlocal_forward(alias.as_str(), &local, &remote.to_string_lossy())
+		.await
+		.into_diagnostic()
+		.wrap_err_with(|| format!("cannot forward {} from {}", remote.display(), alias.as_str()))?;
+	let channel = omp_rpc::uds::connect(forward.path())
+		.await
+		.into_diagnostic()
+		.wrap_err("the forwarded owner socket did not answer")?;
+	let outcome = dispatch(args, channel).await;
+	forward.close().await.into_diagnostic()?;
+	outcome
+}
+
+/// Stream-local forwarding needs Unix-domain sockets.
+#[cfg(not(unix))]
+async fn run_via(
+	_args: AttachArgs,
+	_alias: &omp_core::Str,
+	_data_dir: &Path,
+) -> miette::Result<()> {
+	Err(miette!("--via needs Unix-domain sockets, which this platform does not have"))
 }
 
 /// Prints one line per session the host serves.

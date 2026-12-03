@@ -2559,22 +2559,28 @@ pub enum AuthGatewayCommand {
 #[derive(Clone, Debug, Args)]
 pub struct AttachArgs {
 	/// Session to observe; omitted lists the sessions this host serves.
-	pub session: Option<Str>,
+	pub session:       Option<Str>,
 	/// Confirm the attachment is read-only. This build serves no other mode.
 	#[arg(long)]
-	pub observe: bool,
+	pub observe:       bool,
 	/// Owner socket to dial; defaults to the one under the data directory.
 	#[arg(long, value_name = "PATH")]
-	pub socket:  Option<PathBuf>,
+	pub socket:        Option<PathBuf>,
+	/// Reach the owner socket through this SSH host alias over native SSH.
+	#[arg(long, value_name = "ALIAS", requires = "remote_socket")]
+	pub via:           Option<Str>,
+	/// Owner socket path on the `--via` host.
+	#[arg(long, value_name = "PATH", requires = "via")]
+	pub remote_socket: Option<PathBuf>,
 	/// Resume a prior attachment from `<epoch>:<seq>`.
 	#[arg(long, value_name = "EPOCH:SEQ")]
-	pub resume:  Option<Str>,
+	pub resume:        Option<Str>,
 	/// Print each frame as a JSON line instead of rendering the transcript.
 	#[arg(long)]
-	pub json:    bool,
+	pub json:          bool,
 	/// Restrict the listing to sessions under this project root.
 	#[arg(long, value_name = "PATH")]
-	pub project: Option<PathBuf>,
+	pub project:       Option<PathBuf>,
 }
 
 /// Execution-job inspection and reattach options.
