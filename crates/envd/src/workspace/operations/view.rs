@@ -14,16 +14,18 @@
 use std::{
 	collections::{BTreeSet, HashMap},
 	fmt, fs, io,
-	path::{Component, Path},
+	path::{Component, Path, PathBuf},
 };
 
+use cap_std::{ambient_authority, fs::Dir};
 use omp_walker::FileType;
 use tokio_util::sync::CancellationToken;
 
 use super::{ISOLATION_OWNER_FILE, WorkspaceError, WorkspaceOperationError, checked_join};
 
-/// Longest chain of links, each naming the next as its final component, that a
-/// view still recreates (ADR 0073 D3). A longer chain, or a cycle, is omitted.
+/// Longest chain of distinct links, each naming the next as its final
+/// component, that a view still recreates (ADR 0073 D3). A longer chain is
+/// omitted; a cycle is recreated.
 const MAX_LINK_CHAIN: usize = 32;
 /// Upper bound on the steps spent classifying one link, so names that alias
 /// many links cannot make classification explode.
@@ -98,11 +100,22 @@ impl ViewCollector {
 					self.directories.push(relative.to_owned());
 				}
 			},
-			FileType::Symlink => {
-				let target = fs::read_link(absolute)?.into_os_string().into_string().ok();
-				self
-					.links
-					.push(WalkedLink { path: relative.to_owned(), target, selected });
+			FileType::Symlink => match fs::read_link(absolute) {
+				Ok(target) => {
+					let target = target.into_os_string().into_string().ok();
+					self
+						.links
+						.push(WalkedLink { path: relative.to_owned(), target, selected });
+				},
+				// Omission is never an error (D3): a link that vanished after the walk
+				// reported it is left out of the view.
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {
+					tracing::warn!(
+						path = %relative,
+						"symlink vanished after the walk reported it; leaving it out of the isolated view"
+					);
+				},
+				Err(error) => return Err(error),
 			},
 		}
 		Ok(())
@@ -124,7 +137,7 @@ impl ViewCollector {
 				continue;
 			}
 			let mut budget = CLASSIFY_STEP_BUDGET;
-			match index.check(at, 0, &mut budget) {
+			match index.check(at, &mut budget) {
 				Ok(target) => {
 					links.push(PlannedLink { path: link.path.clone(), target: target.to_owned() })
 				},
@@ -207,8 +220,33 @@ impl<'a> LinkIndex<'a> {
 	/// right (ADR 0073 D3). A prefix that is a link before the last component
 	/// makes the target `via-symlink`; `..` above the root makes it
 	/// `escapes-root`; a final component that is a link must itself be a
-	/// recreated link, within [MAX_LINK_CHAIN].
-	fn check(&self, at: usize, depth: usize, budget: &mut usize) -> Result<&'a str, Omission> {
+	/// recreated link, within [MAX_LINK_CHAIN] distinct links. A final component
+	/// that is a link already on the chain closes a cycle, which is recreated:
+	/// nothing in it can leave the root, and the kernel reports `ELOOP` on use.
+	fn check(&self, at: usize, budget: &mut usize) -> Result<&'a str, Omission> {
+		self.walk(at, &mut Vec::new(), budget)
+	}
+
+	/// Classifies link `at` with `chain` holding the distinct links followed so
+	/// far, `at` included once it is pushed.
+	fn walk(
+		&self,
+		at: usize,
+		chain: &mut Vec<usize>,
+		budget: &mut usize,
+	) -> Result<&'a str, Omission> {
+		chain.push(at);
+		let outcome = self.scan(at, chain, budget);
+		chain.pop();
+		outcome
+	}
+
+	fn scan(
+		&self,
+		at: usize,
+		chain: &mut Vec<usize>,
+		budget: &mut usize,
+	) -> Result<&'a str, Omission> {
 		let links: &'a [WalkedLink] = self.links;
 		let link = links.get(at).ok_or(Omission::Unrepresentable)?;
 		let target: &'a str = link
@@ -242,13 +280,20 @@ impl<'a> LinkIndex<'a> {
 					if hits.is_empty() {
 						continue;
 					}
-					if !last || depth >= MAX_LINK_CHAIN {
+					if !last {
 						return Err(Omission::ViaSymlink);
 					}
 					for hit in hits {
+						// A link already on the chain is a cycle: recreated (D3).
+						if chain.contains(&hit) {
+							continue;
+						}
+						if chain.len() >= MAX_LINK_CHAIN {
+							return Err(Omission::ViaSymlink);
+						}
 						*budget = budget.checked_sub(1).ok_or(Omission::ViaSymlink)?;
 						self
-							.check(hit, depth + 1, budget)
+							.walk(hit, chain, budget)
 							.map_err(|_| Omission::ViaSymlink)?;
 					}
 				},
@@ -297,39 +342,44 @@ impl ViewPlan {
 	}
 
 	/// Makes the leaf directories with the default mode, as parents are made
-	/// today (ADR 0073 D5). Call before files.
+	/// today (ADR 0073 D5). Call before files. `root` is the capability from
+	/// [open_root]; every call resolves beneath it.
 	pub(super) fn create_directories(
 		&self,
 		view: &Path,
+		root: &Dir,
 		cancel: &CancellationToken,
 	) -> Result<(), WorkspaceOperationError> {
 		for directory in &self.directories {
 			if cancel.is_cancelled() {
 				return Err(WorkspaceError::Cancelled.into());
 			}
-			fs::create_dir_all(checked_join(view, directory)?)?;
+			root.create_dir_all(beneath(view, directory)?)?;
 		}
 		Ok(())
 	}
 
 	/// Recreates the links with their walked targets. Call after files, so every
 	/// real ancestor exists. Each ancestor of a link is checked with `lstat` and
-	/// must be a real directory inside the view; a missing one is made. Nothing
-	/// is canonicalized or given a mode (D4).
+	/// must be a real directory inside the view; a missing one is made. Every
+	/// call goes through the capability `root`, so a component swapped for a
+	/// link between the check and the use still cannot resolve outside the view.
+	/// Nothing is canonicalized or given a mode (D4).
 	pub(super) fn create_links(
 		&self,
 		view: &Path,
+		root: &Dir,
 		cancel: &CancellationToken,
 	) -> Result<(), WorkspaceOperationError> {
 		for link in &self.links {
 			if cancel.is_cancelled() {
 				return Err(WorkspaceError::Cancelled.into());
 			}
-			let destination = checked_join(view, &link.path)?;
-			if let Some(parent) = destination.parent() {
-				ensure_real_ancestors(view, parent)?;
+			let relative = beneath(view, &link.path)?;
+			if let Some(parent) = relative.parent() {
+				ensure_real_ancestors(root, parent)?;
 			}
-			make_link(&link.target, &destination)?;
+			make_link(root, &link.target, &relative)?;
 		}
 		Ok(())
 	}
@@ -354,31 +404,44 @@ impl ViewPlan {
 	}
 }
 
-fn make_link(target: &str, destination: &Path) -> io::Result<()> {
+/// Opens the view root as a capability (ADR 0073 D4). Replay resolves every
+/// path beneath it, so no component can be followed out of the root.
+pub(super) fn open_root(view: &Path) -> io::Result<Dir> {
+	Dir::open_ambient_dir(view, ambient_authority())
+}
+
+/// The path of `relative` beneath `view`, validated by [checked_join] and
+/// returned relative to the view root for the capability calls.
+fn beneath(view: &Path, relative: &str) -> Result<PathBuf, WorkspaceOperationError> {
+	let joined = checked_join(view, relative)?;
+	joined
+		.strip_prefix(view)
+		.map(Path::to_path_buf)
+		.map_err(|_| WorkspaceOperationError::OutsideRoot)
+}
+
+fn make_link(root: &Dir, target: &str, relative: &Path) -> io::Result<()> {
 	#[cfg(unix)]
 	{
-		std::os::unix::fs::symlink(target, destination)
+		root.symlink(target, relative)
 	}
 	#[cfg(not(unix))]
 	{
-		let _ = (target, destination);
+		let _ = (root, target, relative);
 		Err(io::Error::from(io::ErrorKind::Unsupported))
 	}
 }
 
-/// Makes each missing ancestor of `parent`, one component at a time, and
-/// rejects any ancestor that is not a real directory inside the view.
-fn ensure_real_ancestors(view: &Path, parent: &Path) -> Result<(), WorkspaceOperationError> {
-	let relative = parent
-		.strip_prefix(view)
-		.map_err(|_| WorkspaceOperationError::OutsideRoot)?;
-	let mut current = view.to_path_buf();
-	for component in relative.components() {
+/// Makes each missing ancestor of `parent` (relative to the view root), one
+/// component at a time, and rejects any ancestor that is not a real directory.
+fn ensure_real_ancestors(root: &Dir, parent: &Path) -> Result<(), WorkspaceOperationError> {
+	let mut current = PathBuf::new();
+	for component in parent.components() {
 		current.push(component);
-		match fs::symlink_metadata(&current) {
+		match root.symlink_metadata(&current) {
 			Ok(metadata) if metadata.is_dir() => {},
 			Ok(_) => return Err(WorkspaceOperationError::OutsideRoot),
-			Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => root.create_dir(&current)?,
 			Err(error) => return Err(error.into()),
 		}
 	}
@@ -387,7 +450,7 @@ fn ensure_real_ancestors(view: &Path, parent: &Path) -> Result<(), WorkspaceOper
 
 #[cfg(test)]
 mod tests {
-	use std::{fs, path::Path};
+	use std::{fs, io, path::Path};
 
 	use omp_proto::env::v1::CreateWorktree;
 	use omp_walker::FileType;
@@ -506,29 +569,121 @@ mod tests {
 	}
 
 	#[test]
-	fn short_chains_are_kept_and_long_chains_or_cycles_are_omitted() {
+	fn short_chains_are_kept_and_long_chains_are_omitted() {
 		let short = plan(&[("a", Some("b")), ("b", Some("c")), ("c", Some("file"))]);
 		assert_eq!(short.outcome("a"), Some(Ok("b")));
 
-		let mut chain = Vec::new();
-		for at in 0..=MAX_LINK_CHAIN + 2 {
-			let name = format!("c{at}");
-			let next = format!("c{}", at + 1);
-			chain.push((name, next));
-		}
-		let links: Vec<(&str, Option<&str>)> = chain
+		// `n` distinct links, each naming the next; the last names a file.
+		let chain = |n: usize| -> Vec<(String, Option<String>)> {
+			(0..n)
+				.map(|at| {
+					let next = if at + 1 == n {
+						"file".to_owned()
+					} else {
+						format!("c{}", at + 1)
+					};
+					(format!("c{at}"), Some(next))
+				})
+				.collect()
+		};
+		let exact = chain(MAX_LINK_CHAIN);
+		let exact_links: Vec<(&str, Option<&str>)> = exact
 			.iter()
-			.map(|(name, next)| (name.as_str(), Some(next.as_str())))
+			.map(|(name, next)| (name.as_str(), next.as_deref()))
 			.collect();
-		let long = plan(&links);
-		assert_eq!(long.outcome("c0"), Some(Err(Omission::ViaSymlink)));
+		assert_eq!(plan(&exact_links).outcome("c0"), Some(Ok("c1")));
 
-		let cycle = plan_cycle();
-		assert_eq!(cycle.outcome("loop"), Some(Err(Omission::ViaSymlink)));
+		let long = chain(MAX_LINK_CHAIN + 1);
+		let long_links: Vec<(&str, Option<&str>)> = long
+			.iter()
+			.map(|(name, next)| (name.as_str(), next.as_deref()))
+			.collect();
+		assert_eq!(plan(&long_links).outcome("c0"), Some(Err(Omission::ViaSymlink)));
 	}
 
-	fn plan_cycle() -> ViewPlan {
-		plan(&[("loop", Some("loop"))])
+	/// ADR 0073 D3: a cycle is recreated, because nothing in it can leave the
+	/// root.
+	#[test]
+	fn cycles_are_recreated_with_their_walked_targets() {
+		let self_loop = plan(&[("loop", Some("loop"))]);
+		assert_eq!(self_loop.outcome("loop"), Some(Ok("loop")));
+
+		let pair = plan(&[("a", Some("b")), ("b", Some("a"))]);
+		assert_eq!(pair.outcome("a"), Some(Ok("b")));
+		assert_eq!(pair.outcome("b"), Some(Ok("a")));
+
+		let behind = plan(&[("x", Some("a")), ("a", Some("b")), ("b", Some("a"))]);
+		assert_eq!(behind.outcome("x"), Some(Ok("a")));
+	}
+
+	/// A cycle that is kept in the plan must also be made in the view: the links
+	/// exist and point at each other, so the kernel reports ELOOP on use.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_cycle_is_recreated_in_the_view() {
+		use std::os::unix::fs::symlink;
+
+		let (root, _state, operations) = operations().await;
+		symlink("b", root.path().join("a")).expect("a");
+		symlink("a", root.path().join("b")).expect("b");
+		let request = CreateWorktree { name: "cycle".to_owned(), ..Default::default() };
+		let created = operations
+			.create_worktree_after_walk(&request, &CancellationToken::new(), || {})
+			.expect("create worktree");
+		let view = url::Url::parse(&created.root_uri)
+			.expect("worktree root URI")
+			.to_file_path()
+			.expect("worktree file URI");
+		assert_eq!(fs::read_link(view.join("a")).expect("a in view"), Path::new("b"));
+		assert_eq!(fs::read_link(view.join("b")).expect("b in view"), Path::new("a"));
+	}
+
+	/// Omission is never an error (D3): a link reported by the walk and gone
+	/// before it is read is left out, not a failed build.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_that_vanished_before_it_was_read_is_omitted_not_an_error() {
+		let mut collector = ViewCollector::default();
+		collector
+			.visit(FileType::Symlink, "gone", Path::new("/no/such/envd/link"), true)
+			.expect("a vanished link is omitted");
+		let plan = collector.finish();
+		assert_eq!(plan.outcome("gone"), None);
+	}
+
+	/// Only a vanished link is omitted; any other read failure stays an error.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_read_failure_other_than_vanishing_is_an_error() {
+		let tree = tempfile::tempdir().expect("tree");
+		let file = tree.path().join("file");
+		fs::write(&file, b"x").expect("file");
+		let mut collector = ViewCollector::default();
+		let error = collector
+			.visit(FileType::Symlink, "not-a-link", &file, true)
+			.expect_err("a regular file is not a link");
+		assert_ne!(error.kind(), io::ErrorKind::NotFound);
+	}
+
+	/// A link ancestor planted in the view is refused, and nothing is written
+	/// through it outside the view.
+	#[cfg(unix)]
+	#[test]
+	fn a_symlinked_ancestor_is_refused_and_nothing_is_written_outside_the_view() {
+		use std::os::unix::fs::symlink;
+
+		use super::WorkspaceOperationError;
+
+		let outside = tempfile::tempdir().expect("outside");
+		let view = tempfile::tempdir().expect("view");
+		symlink(outside.path(), view.path().join("sub")).expect("planted link");
+		let p = plan(&[("sub/l", Some("x"))]);
+		let root = super::open_root(view.path()).expect("view root");
+		let error = p
+			.create_links(view.path(), &root, &CancellationToken::new())
+			.expect_err("a link ancestor is refused");
+		assert!(matches!(error, WorkspaceOperationError::OutsideRoot));
+		assert!(fs::symlink_metadata(outside.path().join("l")).is_err());
 	}
 
 	#[test]

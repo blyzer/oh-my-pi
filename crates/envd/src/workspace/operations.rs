@@ -723,10 +723,11 @@ impl WorkspaceOperations {
 		let owner = serde_json::to_vec(&IsolationOwner { pid: owner_pid, id: id.as_str() })
 			.map_err(WorkspaceOperationError::invalid_worktree_record)?;
 		fs::write(root.join(ISOLATION_OWNER_FILE), owner)?;
+		let view_root = view::open_root(&root)?;
 		let manifest = self.load_manifest(&snapshot.snapshot_id)?;
 		let plan = view.finish();
 		plan.report_omissions();
-		plan.create_directories(&root, cancel)?;
+		plan.create_directories(&root, &view_root, cancel)?;
 		for entry in manifest.entries.values() {
 			if entry.path.as_str() == ISOLATION_OWNER_FILE {
 				continue;
@@ -746,7 +747,7 @@ impl WorkspaceOperations {
 			clone_file_cow(&source, &destination)?;
 			set_mode(&destination, entry.mode)?;
 		}
-		plan.create_links(&root, cancel)?;
+		plan.create_links(&root, &view_root, cancel)?;
 		let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
 		let record = WorktreeRecord {
 			id: id.clone(),
