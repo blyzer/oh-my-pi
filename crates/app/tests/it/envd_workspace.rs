@@ -1,6 +1,11 @@
 //! Workspace-generation and detach-in-place integration contracts.
 
-use std::{fs, future::Future, time::Duration};
+use std::{
+	fs,
+	future::Future,
+	path::{Path, PathBuf},
+	time::Duration,
+};
 
 use bytes::Bytes;
 use omp_core::Str;
@@ -12,7 +17,7 @@ use omp_envd::{
 		connection::{ConnectionConfig, serve_connection},
 	},
 	exec::{ExecHost, ProcessEvent},
-	workspace::{WorkspaceHost, WorkspaceOperationError, WorkspaceOperations},
+	workspace::{WorkspaceHost, WorkspaceOperationError, WorkspaceOperations, WorktreeMerge},
 };
 use omp_exec::ExecEvent;
 use omp_proto::env::v1::{
@@ -325,6 +330,177 @@ async fn worktree_isolation_applies_clean_patch_and_preserves_conflict_recovery(
 		)
 		.expect("destroy worktree");
 	assert!(!worktree_root.exists());
+}
+
+/// Creates an isolated worktree and returns its id and the absolute path of its
+/// root.
+fn isolated_worktree(
+	operations: &WorkspaceOperations,
+	name: &str,
+	cancel: &CancellationToken,
+) -> (String, PathBuf) {
+	let created = operations
+		.create_worktree(&CreateWorktree { name: name.to_owned(), ..Default::default() }, cancel)
+		.expect("create worktree");
+	let root = Url::parse(&created.root_uri)
+		.expect("root URI")
+		.to_file_path()
+		.expect("file URI");
+	(created.id, root)
+}
+
+/// Makes `root` a real git repository. The VCS preflight of an isolated
+/// worktree opens the repository, so a bare `.git` directory does not exercise
+/// the ignore rules.
+fn init_repository(root: &Path) {
+	let status = std::process::Command::new("git")
+		.args(["init", "-q", "-b", "main"])
+		.current_dir(root)
+		.status()
+		.expect("git init");
+	assert!(status.success(), "git init failed");
+}
+
+/// Runs the Patch disposition of an isolated worktree under the deterministic
+/// deadline.
+async fn patch_merge(
+	operations: &WorkspaceOperations,
+	id: &str,
+	cancel: &CancellationToken,
+) -> WorktreeMerge {
+	within(operations.merge_worktree(
+		&MergeWorktree { id: id.to_owned(), mode: MergeMode::Patch as i32, ..Default::default() },
+		cancel,
+	))
+	.await
+	.expect("patch disposition")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_merge_refuses_to_delete_a_base_file_the_child_replaced_with_a_symlink() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("tracked.txt"), b"parent\n").expect("fixture");
+	let (operations, _external) = operations(&root, &state).await;
+	let cancel = CancellationToken::new();
+	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	fs::remove_file(child.join("tracked.txt")).expect("child removes base file");
+	std::os::unix::fs::symlink("elsewhere.txt", child.join("tracked.txt")).expect("child link");
+
+	let merge = patch_merge(&operations, &id, &cancel).await;
+
+	assert_eq!(merge.conflicts.len(), 1);
+	assert_eq!(merge.conflicts[0].path, "tracked.txt");
+	assert_eq!(merge.conflicts[0].reason, ConflictReason::PathChanged as i32);
+	assert_eq!(fs::read(root.path().join("tracked.txt")).expect("parent file"), b"parent\n");
+}
+
+#[tokio::test]
+async fn isolated_merge_refuses_to_delete_a_base_file_the_child_replaced_with_a_directory() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("tracked.txt"), b"parent\n").expect("fixture");
+	let (operations, _external) = operations(&root, &state).await;
+	let cancel = CancellationToken::new();
+	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	fs::remove_file(child.join("tracked.txt")).expect("child removes base file");
+	fs::create_dir(child.join("tracked.txt")).expect("child directory");
+	fs::write(child.join("tracked.txt").join("inner"), b"child\n").expect("child file");
+
+	let merge = patch_merge(&operations, &id, &cancel).await;
+
+	assert!(
+		merge
+			.conflicts
+			.iter()
+			.any(|conflict| conflict.path == "tracked.txt"
+				&& conflict.reason == ConflictReason::PathChanged as i32)
+	);
+	assert!(root.path().join("tracked.txt").is_file());
+	assert_eq!(fs::read(root.path().join("tracked.txt")).expect("parent file"), b"parent\n");
+}
+
+#[tokio::test]
+async fn isolated_merge_refuses_to_delete_a_base_file_the_child_ignore_rules_hide() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	init_repository(root.path());
+	fs::write(root.path().join("ignored.log"), b"parent\n").expect("fixture");
+	let (operations, _external) = operations(&root, &state).await;
+	let cancel = CancellationToken::new();
+	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	init_repository(&child);
+	fs::write(child.join(".gitignore"), b"*.log\n").expect("child ignore rule");
+
+	let merge = patch_merge(&operations, &id, &cancel).await;
+
+	assert_eq!(merge.conflicts.len(), 1);
+	assert_eq!(merge.conflicts[0].path, "ignored.log");
+	assert_eq!(merge.conflicts[0].reason, ConflictReason::PathChanged as i32);
+	assert_eq!(fs::read(root.path().join("ignored.log")).expect("parent file"), b"parent\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_merge_refuses_to_write_through_a_parent_relative_symlink() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::create_dir(root.path().join("src")).expect("fixture directory");
+	fs::write(root.path().join("src").join("existing.txt"), b"src\n").expect("fixture");
+	std::os::unix::fs::symlink("src", root.path().join("vendor")).expect("parent link");
+	let (operations, _external) = operations(&root, &state).await;
+	let cancel = CancellationToken::new();
+	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	fs::create_dir(child.join("vendor")).expect("child directory");
+	fs::write(child.join("vendor").join("x"), b"child\n").expect("child write");
+
+	let merge = patch_merge(&operations, &id, &cancel).await;
+
+	assert_eq!(merge.conflicts.len(), 1);
+	assert_eq!(merge.conflicts[0].path, "vendor/x");
+	assert_eq!(merge.conflicts[0].reason, ConflictReason::PathChanged as i32);
+	assert!(!root.path().join("src").join("x").exists());
+	let link = fs::symlink_metadata(root.path().join("vendor")).expect("parent link");
+	assert!(link.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_merge_refuses_to_create_a_file_over_a_parent_symlink() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("tracked.txt"), b"parent\n").expect("fixture");
+	std::os::unix::fs::symlink("tracked.txt", root.path().join("link")).expect("parent link");
+	let (operations, _external) = operations(&root, &state).await;
+	let cancel = CancellationToken::new();
+	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	fs::write(child.join("link"), b"child\n").expect("child file");
+
+	let merge = patch_merge(&operations, &id, &cancel).await;
+
+	assert_eq!(merge.conflicts.len(), 1);
+	assert_eq!(merge.conflicts[0].path, "link");
+	assert_eq!(merge.conflicts[0].reason, ConflictReason::PathChanged as i32);
+	let link = fs::symlink_metadata(root.path().join("link")).expect("parent link");
+	assert!(link.file_type().is_symlink());
+	assert_eq!(fs::read(root.path().join("tracked.txt")).expect("target"), b"parent\n");
+}
+
+#[tokio::test]
+async fn isolated_merge_still_deletes_a_base_file_the_child_removed() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("gone.txt"), b"parent\n").expect("fixture");
+	let (operations, _external) = operations(&root, &state).await;
+	let cancel = CancellationToken::new();
+	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	fs::remove_file(child.join("gone.txt")).expect("child removes base file");
+
+	let merge = patch_merge(&operations, &id, &cancel).await;
+
+	assert!(merge.conflicts.is_empty());
+	assert!(!root.path().join("gone.txt").exists());
 }
 
 #[tokio::test]
