@@ -3459,40 +3459,49 @@ impl EnvServer {
 			Duration::from_millis(request.deadline_ms)
 		};
 		let cancellation = CancellationToken::new();
-		let call = devices.call_client_device(&request.path, args, cancellation.clone(), issuer);
-		let outcome = match tokio::time::timeout(deadline, call).await {
-			Ok(outcome) => outcome,
-			Err(_) => {
-				cancellation.cancel();
-				send_error(
-					responses,
-					request_id,
-					pb::ProtocolErrorCode::DeadlineExceeded,
-					"the device call passed its deadline",
-				)
-				.await;
-				return;
-			},
-		};
-		match outcome.map(|call| device_result_json(call.output)) {
-			Ok(Ok(result_json)) => {
-				send_body(
-					responses,
-					request_id,
-					server_frame::Body::DeviceResult(pb::DeviceResult {
-						result_json,
-						props: Default::default(),
-					}),
-				)
-				.await;
-			},
-			Ok(Err(message)) => {
-				send_error(responses, request_id, pb::ProtocolErrorCode::Unsupported, message).await;
-			},
-			Err(fault) => {
-				send_error(responses, request_id, pb::ProtocolErrorCode::Internal, fault.message).await;
-			},
-		}
+		// Spawned: a prompt the call waits on is answered by a frame on this
+		// connection, which the frame loop cannot read while it awaits the call
+		// itself.
+		let path = request.path.clone();
+		let responses = responses.clone();
+		tokio::spawn(async move {
+			let responses = &responses;
+			let call = devices.call_client_device(&path, args, cancellation.clone(), issuer);
+			let outcome = match tokio::time::timeout(deadline, call).await {
+				Ok(outcome) => outcome,
+				Err(_) => {
+					cancellation.cancel();
+					send_error(
+						responses,
+						request_id,
+						pb::ProtocolErrorCode::DeadlineExceeded,
+						"the device call passed its deadline",
+					)
+					.await;
+					return;
+				},
+			};
+			match outcome.map(|call| device_result_json(call.output)) {
+				Ok(Ok(result_json)) => {
+					send_body(
+						responses,
+						request_id,
+						server_frame::Body::DeviceResult(pb::DeviceResult {
+							result_json,
+							props: Default::default(),
+						}),
+					)
+					.await;
+				},
+				Ok(Err(message)) => {
+					send_error(responses, request_id, pb::ProtocolErrorCode::Unsupported, message).await;
+				},
+				Err(fault) => {
+					send_error(responses, request_id, pb::ProtocolErrorCode::Internal, fault.message)
+						.await;
+				},
+			}
+		});
 	}
 
 	pub(in crate::server) async fn open_invocation(

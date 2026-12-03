@@ -536,6 +536,14 @@ impl DynHost {
 					};
 					Ok::<_, RegistryError>((effects, fetches))
 				});
+				// A pinned leaf is judged by its own path; every other call by its root, as
+				// before.
+				let judged = path
+					.sub
+					.as_ref()
+					.map(|sub| format!("{}/{}", path.root(), sub))
+					.filter(|leaf| crate::admission::PINNED_LEAVES.contains(&leaf.as_str()))
+					.map_or_else(|| target.name.clone(), Str::from);
 				let invocation_id = self.invocation_id();
 				async {
 					let (effects, fetches) =
@@ -544,7 +552,7 @@ impl DynHost {
 						.admission
 						.admit(
 							invocation_id.clone(),
-							target.name.clone(),
+							judged.clone(),
 							&effects,
 							target.confinement,
 							&fetches,

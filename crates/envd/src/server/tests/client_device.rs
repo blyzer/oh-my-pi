@@ -56,10 +56,13 @@ mod client_device {
 
 		fn prompt(
 			&self,
-			_view: Result<&serde_json::Value, &serde_json::Value>,
+			view: Result<&serde_json::Value, &serde_json::Value>,
 			_caps: &omp_tool::PromptCaps,
 		) -> Vec<omp_tool::Part> {
-			Vec::new()
+			match view {
+				Ok(value) => vec![omp_tool::Part::Text { text: Str::from(value.to_string()) }],
+				Err(_) => Vec::new(),
+			}
 		}
 	}
 
@@ -147,8 +150,12 @@ mod client_device {
 		}
 	}
 
+	/// The leaf's JSON value. A native tool's result is its prompt text, so the
+	/// frame carries that text as a JSON string and the value is one level
+	/// down.
 	fn json_of(result: &pb::DeviceResult) -> serde_json::Value {
-		serde_json::from_slice(&result.result_json).expect("JSON result")
+		let text: String = serde_json::from_slice(&result.result_json).expect("JSON string result");
+		serde_json::from_str(&text).expect("the leaf's JSON value")
 	}
 
 	/// Sends `request` and reports whether the call asked first or settled
