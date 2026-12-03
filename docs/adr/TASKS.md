@@ -488,6 +488,16 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **OPEN** P1 `ai_model_presets` store, validator and pure save/apply; P2 `/modelpreset` verbs and picker rows (`cl_modelpreset_enabled`); P3 the v1 importer maps `modelPresets`; A1 the pure anonymizer in `omp-session`; A2 `omp anonymize`; A3 `/dump anon` (`cl_anonymize_enabled`).
 - **DECIDED** (O1) recording R1 to R3 is deferred and an external recorder is documented; (O2) the export covers the main journal only, a later slice adds subagents under the same token table; (O3) `/modelpreset` apply follows `ai_model_role_storage` in the PR that adds a consumer; (O4) no project-defined presets.
 
+## ADR 0082 — review session and findings (proposed 2026-12-03)
+
+Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md` (ADR 0079 O1): `ReviewIR` is a real type in its own record. Nothing is decided and no code exists. Slices are not defined, because none is grounded in code yet.
+
+- **DONE** Draft written 2026-12-03: owner intent from the parked P14 notes, what ompv1 and omp2 have, the gap (disposition, coverage and finding source recorded by neither), three options (extension types, Rust type, journal kind) and a recommendation.
+- **OPEN** Owner questions 1 to 7 in the ADR (home of the type, storage, severity scale, human source, lifecycle and disposition values, coverage unit, scope of R4 and R10 to R12).
+- **BLOCKED** Slices: blocked on owner questions 1 to 3 and an EGM implementation-readiness review. Do not write slices before them.
+- **OPEN** Verify whether `extensions/pr-review` can persist typed state (its README is silent; `extensions/green-loop/README.md:17-20` says typed entry kinds and `omp.state` were removed) and read the rest of `device.py`.
+- **OPEN** The OQ-17 comparison's omp2 column and ADR 0053's context do not name `crates/tools/src/review.rs`, which already holds the ompv1 finding and verdict shapes with no user. Correct both notes when the owner has read ADR 0082.
+
 ## Validation rule for future sessions
 
 Before starting an ADR task, verify the current branch, merged PR state, the
