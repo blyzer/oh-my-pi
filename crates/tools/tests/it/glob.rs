@@ -486,7 +486,7 @@ fn glob_declares_the_remote_walks_its_resource_targets_take() {
 	for (fetch_enabled, credentialed_fetch) in
 		[(true, true), (false, true), (true, false), (false, false)]
 	{
-		let policy = grep::SearchPolicy { fetch_enabled, credentialed_fetch };
+		let policy = grep::SearchPolicy { fetch_enabled, credentialed_fetch, site_extractors: false };
 		assert_eq!(
 			glob::spec(policy).effects,
 			search_effects(credentialed.filter(|_| credentialed_fetch)),
@@ -494,8 +494,11 @@ fn glob_declares_the_remote_walks_its_resource_targets_take() {
 		);
 	}
 
-	let registry =
-		judging_registry(grep::SearchPolicy { fetch_enabled: true, credentialed_fetch: true });
+	let registry = judging_registry(grep::SearchPolicy {
+		fetch_enabled:      true,
+		credentialed_fetch: true,
+		site_extractors:    false,
+	});
 	for (path, fetch, locators) in [
 		(None, None, &[][..]),
 		(Some("src/**/*.rs"), None, &[]),
@@ -524,8 +527,11 @@ fn glob_declares_the_remote_walks_its_resource_targets_take() {
 		);
 	}
 
-	let withheld =
-		judging_registry(grep::SearchPolicy { fetch_enabled: true, credentialed_fetch: false });
+	let withheld = judging_registry(grep::SearchPolicy {
+		fetch_enabled:      true,
+		credentialed_fetch: false,
+		site_extractors:    false,
+	});
 	assert_eq!(
 		withheld
 			.invocation_effects("glob", &json!({ "path": "src/**" }).to_string())

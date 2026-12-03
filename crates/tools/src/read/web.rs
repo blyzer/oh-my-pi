@@ -113,7 +113,20 @@ pub async fn read<C: HttpClient + Sync>(
 	url: &Url,
 	raw: bool,
 ) -> Result<RenderResult, WebError> {
-	Ok(read_resource(client, url, raw).await?.render)
+	read_with(client, url, raw, false).await
+}
+
+/// Like read, but with site_extractors on the URL is first offered to the site
+/// extractors.
+pub async fn read_with<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	raw: bool,
+	site_extractors: bool,
+) -> Result<RenderResult, WebError> {
+	Ok(read_resource_with(client, url, raw, site_extractors)
+		.await?
+		.render)
 }
 
 /// Fetches and renders a URL while retaining media bytes needed by `read`.
@@ -122,7 +135,18 @@ pub async fn read_resource<C: HttpClient + Sync>(
 	url: &Url,
 	raw: bool,
 ) -> Result<WebRead, WebError> {
-	if !raw && let Some(render) = scrapers::render(client, url).await? {
+	read_resource_with(client, url, raw, false).await
+}
+
+/// Fetches and renders a URL, offering it to the site extractors first when
+/// site_extractors is on.
+pub async fn read_resource_with<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	raw: bool,
+	site_extractors: bool,
+) -> Result<WebRead, WebError> {
+	if !raw && let Some(render) = scrapers::render_with(client, url, site_extractors).await? {
 		return Ok(WebRead {
 			final_url: Str::new(url.as_str()),
 			render:    finish(render),
