@@ -22,7 +22,8 @@ use omp_tools::read::{
 		self,
 		scrapers::{self, Scraper},
 		types::{
-			HttpClient, HttpRequest, HttpResponse, MAX_BYTES, MAX_OUTPUT_CHARS, RenderResult, WebError,
+			HttpClient, HttpMethod, HttpPostRequest, HttpRequest, HttpResponse, MAX_BYTES,
+			MAX_OUTPUT_CHARS, RenderResult, WebError,
 		},
 	},
 };
@@ -1390,4 +1391,81 @@ async fn ml_academic_and_reference_scrapers_render_canned_api_responses() {
 		"canned article body with enough detail",
 	)
 	.await;
+}
+
+/// Answers POSTs from a queue and records each request. GET is not used here.
+#[derive(Clone, Default)]
+struct PostRecorder {
+	responses: Arc<Mutex<VecDeque<Result<HttpResponse, WebError>>>>,
+	posts:     Arc<Mutex<Vec<HttpPostRequest>>>,
+}
+
+impl HttpClient for PostRecorder {
+	fn get(
+		&self,
+		request: HttpRequest,
+	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
+		drop(request);
+		ready(Err(WebError::request("PostRecorder serves POST only")))
+	}
+
+	fn post(
+		&self,
+		request: HttpPostRequest,
+	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
+		self.posts.lock().push(request);
+		let result = self
+			.responses
+			.lock()
+			.pop_front()
+			.unwrap_or_else(|| Err(WebError::request("no canned POST response remains")));
+		ready(result)
+	}
+}
+
+/// A transport that overrides only GET: the defaulted `post` must refuse.
+struct GetOnly;
+
+impl HttpClient for GetOnly {
+	fn get(
+		&self,
+		request: HttpRequest,
+	) -> impl Future<Output = Result<HttpResponse, WebError>> + Send + '_ {
+		drop(request);
+		ready(Err(WebError::request("GetOnly serves GET only")))
+	}
+}
+
+#[tokio::test]
+async fn client_without_post_returns_unsupported() {
+	let error = GetOnly
+		.post(HttpPostRequest::new("https://fixture.invalid/api", "body"))
+		.await
+		.expect_err("the defaulted post refuses");
+
+	assert_eq!(error, WebError::Unsupported { method: HttpMethod::Post });
+	assert_eq!(error.message(), "HTTP POST is not supported by this transport");
+}
+
+#[tokio::test]
+async fn post_seam_passes_method_body_headers_and_limit_unchanged() {
+	let recorder = PostRecorder {
+		responses: Arc::new(Mutex::new(VecDeque::from([
+			Ok(response(200, "text/plain", "first")),
+			Ok(response(200, "text/plain", "second")),
+		]))),
+		posts:     Arc::default(),
+	};
+	let first = HttpPostRequest::new("https://fixture.invalid/api", "{\"a\":1}")
+		.with_content_type("application/json")
+		.with_header("x-trace", "one")
+		.with_max_bytes(64);
+	let second = HttpPostRequest::new("https://fixture.invalid/api", "{\"a\":2}");
+
+	let a = recorder.post(first.clone()).await.expect("first post");
+	let b = recorder.post(second.clone()).await.expect("second post");
+
+	assert_eq!(a.body, Bytes::from_static(b"first"));
+	assert_eq!(b.body, Bytes::from_static(b"second"));
+	assert_eq!(*recorder.posts.lock(), vec![first, second]);
 }
