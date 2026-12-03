@@ -76,7 +76,7 @@ mod tests {
 		assert_eq!(route.codec.as_str(), CODEC_ID);
 		let context = EncodeContext { auth_scheme, route, ..EncodeContext::default() };
 		KeenableSearchCodec::new()
-			.encode(&context, &OperationCall::Search(SearchRequest::new(sf!("rust sans-io"), 70)))
+			.encode(&context, &OperationCall::Search(std::sync::Arc::new(SearchRequest::new(sf!("rust sans-io"), 70))))
 			.expect("Keenable request")
 	}
 
