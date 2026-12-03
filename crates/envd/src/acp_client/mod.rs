@@ -23,12 +23,14 @@
 
 pub mod delegated_session;
 pub mod executor;
+pub mod launch;
 pub mod policy;
 pub mod session;
 pub mod wire;
 
 pub use delegated_session::{AcpDelegatedSession, AcpProfile, LoginNotice};
 pub use executor::AcpExecutor;
+pub use launch::{ApprovedProgram, LaunchFault};
 pub use session::{AcpSession, InboundMessage, MAX_FRAME_BYTES, MalformedLine, SessionError};
 
 #[cfg(test)]
