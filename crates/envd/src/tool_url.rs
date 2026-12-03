@@ -6,6 +6,7 @@ mod attachment;
 pub(crate) mod docs;
 pub mod host;
 pub(super) mod local;
+pub use local::{LocalFileEntry, LocalFileError, list_local_root_files, open_local_root_file};
 pub(crate) mod mcp;
 mod memory;
 pub mod scheme_generation;
