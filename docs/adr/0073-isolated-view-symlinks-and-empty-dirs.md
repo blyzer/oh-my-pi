@@ -206,7 +206,16 @@ Outcome: 20 items resolved, 8 partly resolved, 1 rejected (item 13). Four sub-pr
 - **O4: yes.** Additive proto and struct fields, with `conflict_reasons` first, in S1. The omitted entries and the recovery snapshot and committed plans follow with the slices that need them.
 - **O9: yes.** S2 is Option H: leaf directories and in-root links enter views, and merges still ignore them until S4.
 
-Still open: O3 (applied as recommended in S0), O5, O6, O10, O11 and O12. S4 does not start until O5 and O10 are answered.
+**Owner answers, 2026-12-03.** The ADR is still not accepted as a whole. The remaining questions are answered, each as recommended:
+
+- **O3: ok.** The pin test merged `#[ignore]`d in S0, and S2 removed the attribute. No repository-wide rule.
+- **O5: the recommendation.** Links and directories apply through the separate requests under the workspace lease (`CreateDirectory`, `CreateSymlink`, `RemovePath` with `recursive` false), pre-checked by D6 and re-checked for each plan. Until a verbatim write exists, a target that is not in normal form is an `unverbatim` conflict.
+- **O6: yes.** ADR 0071's carry step adopts D3's relative-escape rule, in a follow-up. This record does not edit 0071.
+- **O10: the recommendation.** S4 accepts the lease window that remains after the per-plan check, with the recovery snapshot (O4). Revisit it when the lease API changes.
+- **O11: follow up.** A later record replays file content from blobs. It does not gate this one.
+- **O12: ok.** S0 does not land the S1 data-loss test. S1 landed its own six tests.
+
+Nothing in O1 to O12 is open. S4 is no longer blocked by a question.
 
 - **O1. S3 format.** Approve `OMPWS3` for snapshot manifests in S3. Recommendation as written: yes, with the legacy reader mandatory (D7). The owner answered yes without the legacy reader; see the owner answers above. Not needed for S0, S1 or S2.
 - **O2. S1 guard.** Approve D8 (confirmed absence, the create rule, the presence rule for ignored files, and conflicts blocking the apply) and its six tests. Recommendation: yes. It changes merge outcomes: a delete becomes a conflict where the child replaced, hid or ignored a base file, and a write under a parent link becomes a conflict. Its driver field needs O4.
@@ -223,7 +232,7 @@ Still open: O3 (applied as recommended in S0), O5, O6, O10, O11 and O12. S4 does
 
 ## Status in omp
 
-**Status: Not started.** S0 only: this record and the pinned test. No code slice has started. The owner answered O1, O2, O4, O7 and O9 on 2026-12-02, so S1 and S2 may start; S3 follows them, and S4 waits on O5 and O10.
+**Status: Partially implemented.** S0, S1 and S2 landed. S0 is this record and the pin test, which S2 un-ignored. S1 (#844) adds the D8 kind guard on isolated merges and `conflict_reasons` beside `conflicts`. S2 (#845) makes the view keep leaf directories and in-root links; merges still ignore them until S4. S3 and S4 have not started. The owner has answered every open question (2026-12-02 and 2026-12-03), so no slice is blocked by one.
 
 - Test: `crates/envd/tests/workspace_capture.rs`, `isolated_view_keeps_empty_directories_and_in_root_symlinks`. It is `#[cfg(unix)]` and ignored until S2 (D10). Its body is unchanged since `b392f70258`; the doc comment and the attribute changed.
 - Coordinator run on macOS, before the attribute (2026-11-15): `cargo nextest run -p omp-envd --locked --test workspace_capture isolated_view_keeps_empty_directories_and_in_root_symlinks`. It failed at `crates/envd/tests/workspace_capture.rs:317:5` with `isolated view dropped entries the live workspace has: ["empty/ (directory)", "link -> src/a.txt (symlink)"] (ADR 0073)`, as predicted. With the attribute in place the assertion is at `:318:5`.
