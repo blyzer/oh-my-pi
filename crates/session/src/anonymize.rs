@@ -15,11 +15,12 @@
 //! No string is kept because of its shape. A string is kept only when a
 //! closed table holds it: a journal or tool enum, a fixed vocabulary in this
 //! module, or the caller's built-in roster (only names of the shape
-//! `^[a-z0-9][a-z0-9_.-]{0,63}$`). Every other string is tokenized, and so is
-//! every entry id, because a ULID carries its creation time. Absolute times
-//! are dropped, a number keeps two significant digits unless it is a
-//! structural integer below [`EPOCH_FLOOR`], and a text marker gives a size
-//! class instead of an exact length.
+//! a name of the shape `^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)?$` and at
+//! most 64 bytes, so a `provider/model` route is kept). Every other string is
+//! tokenized, and so is every entry id, because a ULID carries its creation
+//! time. Absolute times are dropped, a number keeps two significant digits
+//! unless it is a structural integer below [`EPOCH_FLOOR`], and a text marker
+//! gives a size class instead of an exact length.
 //!
 //! Each export has its own token table (see [`Export`]): equal originals map
 //! to equal tokens inside one export. Tokens are numbered from one counter
@@ -259,7 +260,7 @@ const MARKER_MIN_CHARS: usize = 16;
 /// milliseconds, so it keeps two significant digits like other numbers.
 pub const EPOCH_FLOOR: u64 = 1_000_000_000;
 
-/// The longest built-in name the caller can have kept.
+/// The longest built-in name the caller can have kept, in bytes.
 const BUILTIN_NAME_MAX: usize = 64;
 
 /// How one JSON value is anonymized.
@@ -583,11 +584,11 @@ impl Anonymizer {
 	/// The caller passes the built-in roster only: the built-in tool names and
 	/// the built-in model catalog's model, provider and route names, never a
 	/// value read from a session, a setting or the user. A name is kept only
-	/// when it has the shape `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other
-	/// supplied value, such as an email or a path, is not kept and is
-	/// tokenized wherever it appears. A route written `provider/model` has a
-	/// slash, so it is tokenized too. Every other tool, skill, advisor,
-	/// daemon, job type, model, provider or route name is tokenized.
+	/// when it has the shape `^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)?$`
+	/// and at most 64 bytes; any other supplied value, such as an email or a
+	/// path, is not kept and is tokenized wherever it appears. A route written
+	/// `provider/model` has the shape and is kept. Every other tool, skill,
+	/// advisor, daemon, job type, model, provider or route name is tokenized.
 	pub fn new<I, S>(builtin_names: I) -> Self
 	where
 		I: IntoIterator<Item = S>,
@@ -1001,13 +1002,22 @@ fn exact(number: &Number) -> Value {
 }
 
 /// Returns whether `name` has the built-in name shape
-/// `^[a-z0-9][a-z0-9_.-]{0,63}$`.
+/// `^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)?$` and at most
+/// [`BUILTIN_NAME_MAX`] bytes. A segment starts with an ASCII lowercase letter
+/// or digit and continues with lowercase letters, digits, `_`, `.` or `-`; one
+/// optional slash joins a provider and a model.
 fn builtin_name_shape(name: &str) -> bool {
+	fn segment(part: &str) -> bool {
+		part.starts_with(|ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+			&& part.bytes().all(|byte| {
+				byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+			})
+	}
 	(1..=BUILTIN_NAME_MAX).contains(&name.len())
-		&& name.starts_with(|ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit())
-		&& name.bytes().all(|byte| {
-			byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
-		})
+		&& match name.split_once('/') {
+			Some((provider, model)) => segment(provider) && segment(model),
+			None => segment(name),
+		}
 }
 
 /// Keeps two significant digits of a number, so a count, size or time keeps

@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const BY: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 /// The built-in roster as the caller passes it: tool and model catalog
-/// names. A route with a slash is not on it, because every supplied name
-/// must have the name shape (ADR 0057 D3).
-const BUILTIN: &[&str] = &["bash", "read", "anthropic", "claude", "claude-opus-4"];
+/// names, including a `provider/model` route (ADR 0057 D3).
+const BUILTIN: &[&str] =
+	&["bash", "read", "anthropic", "claude", "claude-opus-4", "anthropic/claude-opus-4"];
 
 fn anonymizer() -> Anonymizer {
 	Anonymizer::new(BUILTIN.iter().copied())
@@ -316,7 +316,7 @@ const PROP_GOLDEN: &[(PropId, Expect)] = &[
 	(PropId::Severity, Expect::Closed("error")),
 	(PropId::Model, Expect::Closed("claude")),
 	(PropId::Provider, Expect::Closed("anthropic")),
-	(PropId::Route, Expect::Token),
+	(PropId::Route, Expect::Closed("anthropic/claude-opus-4")),
 	(PropId::StopReason, Expect::Closed("end_turn")),
 	(PropId::Text, Expect::Text),
 	(PropId::Thinking, Expect::Text),
@@ -1101,9 +1101,9 @@ fn identifier_shaped_paths_are_tokenized() {
 		KindName::MsgAssistantStart,
 		&json!({ "model": "anthropic/claude-opus-4", "provider": "Users/alice/work/payroll/secret", "route": "/Users/alice/x" }),
 	);
-	assert_eq!(out["model"], "id_1");
-	assert_eq!(out["provider"], "id_2");
-	assert_eq!(out["route"], "id_3");
+	assert_eq!(out["model"], "anthropic/claude-opus-4");
+	assert_eq!(out["provider"], "id_1");
+	assert_eq!(out["route"], "id_2");
 	let text = out.to_string();
 	assert!(!text.contains("alice") && !text.contains("payroll"), "{text}");
 }
@@ -1117,7 +1117,7 @@ fn identifier_shaped_personal_values_are_tokenized() {
 			KindName::MsgAssistantStart,
 			&json!({ "model": "alice@example.com", "provider": "alice-mbp.local", "route": "anthropic/claude-opus-4" }),
 		),
-		json!({ "model": "id_1", "provider": "id_2", "route": "id_3" })
+		json!({ "model": "id_1", "provider": "id_2", "route": "anthropic/claude-opus-4" })
 	);
 	assert_eq!(
 		anonymized(KindName::MsgAssistantEnd, &json!({ "stop_reason": "\u{430}lice" }))
@@ -1253,8 +1253,9 @@ fn each_export_has_its_own_token_table() {
 }
 
 /// Second review, finding (b): a caller-supplied built-in name is kept only
-/// when it has the name shape `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other
-/// value, such as an email or a path, is tokenized.
+/// when it has the name shape `^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)?$`
+/// and at most 64 bytes; any other value, such as an email or a path, is
+/// tokenized.
 #[test]
 fn builtin_names_outside_the_name_shape_are_tokenized() {
 	let kept = |name: &str| -> bool {
@@ -1271,7 +1272,6 @@ fn builtin_names_outside_the_name_shape_are_tokenized() {
 	for name in [
 		"alice@example.com",
 		"/Users/alice/x",
-		"anthropic/claude-opus-4",
 		r"C:\secret",
 		"Alice",
 		"-flag",
@@ -1282,6 +1282,55 @@ fn builtin_names_outside_the_name_shape_are_tokenized() {
 		too_long.as_str(),
 	] {
 		assert!(!kept(name), "{name} is outside the name shape");
+	}
+}
+
+/// Owner decision 2026-12-03: a supplied route name written `provider/model`
+/// is kept in clear, up to the same 64-byte limit.
+#[test]
+fn provider_model_route_names_are_kept() {
+	let route = "anthropic/claude-opus-4";
+	let longest = format!("{}/{}", "a".repeat(31), "b".repeat(32));
+	for name in [route, "openai/gpt-4.1", "x/y", longest.as_str()] {
+		let out = Anonymizer::new([name]).journal(&[known(
+			KindName::MsgAssistantStart,
+			&json!({ "model": name, "provider": "anthropic", "route": name }),
+		)]);
+		let entry: Value = serde_json::from_str(out.trim_end()).expect("one JSON line");
+		assert_eq!(entry["data"]["route"], name, "{name}");
+		assert_eq!(entry["data"]["model"], name, "{name}");
+	}
+}
+
+/// A supplied name with a space, a second slash, an empty side or any other
+/// punctuation is still tokenized.
+#[test]
+fn names_with_spaces_or_other_punctuation_are_tokenized() {
+	let too_long = format!("{}/{}", "a".repeat(32), "b".repeat(32));
+	for name in [
+		"anthropic/claude opus",
+		"anthropic /claude",
+		"a//b",
+		"a/b/c",
+		"/claude",
+		"anthropic/",
+		"anthropic/-claude",
+		"anthropic/.claude",
+		"Anthropic/claude",
+		"anthropic:claude",
+		"anthropic+claude",
+		"anthropic@claude",
+		r"anthropic\claude",
+		"anthropic/claude?x",
+		"anthropic/claude#x",
+		"anthropic,claude",
+		too_long.as_str(),
+	] {
+		let out = Anonymizer::new([name])
+			.journal(&[known(KindName::MsgAssistantStart, &json!({ "route": name }))]);
+		let entry: Value = serde_json::from_str(out.trim_end()).expect("one JSON line");
+		let token = entry["data"]["route"].as_str().expect("token string");
+		assert!(token.starts_with("id_"), "{name:?} must be tokenized, got {token}");
 	}
 }
 
