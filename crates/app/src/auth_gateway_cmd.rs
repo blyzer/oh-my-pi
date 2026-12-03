@@ -19,11 +19,32 @@ use zeroize::Zeroizing;
 use crate::{
 	auth_broker_cmd,
 	cli::{AuthGatewayArgs, AuthGatewayCommand},
-	daemon::{DaemonConfig, DaemonHandle},
+	daemon::{DaemonConfig, DaemonHandle, is_loopback_gateway_address},
 	endpoint::LocalEndpoint,
 };
 
 const TOKEN_FILE: &str = "auth-gateway.token";
+
+/// Refusals that keep the gateway bearer token off the network.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthGatewayError {
+	/// The gateway serves gRPC over plaintext HTTP/2 behind one bearer token,
+	/// so it may listen only on loopback until a TLS listener exists.
+	#[error(
+		"auth-gateway refuses non-loopback bind address {0}: it has no TLS listener, so its bearer \
+		 token would cross the network in plaintext; bind 127.0.0.1 or ::1 instead"
+	)]
+	NonLoopbackBind(SocketAddr),
+}
+
+/// Accepts only loopback bind addresses (127.0.0.0/8 and `::1`) for `serve`.
+const fn ensure_loopback_bind(bind: SocketAddr) -> Result<(), AuthGatewayError> {
+	if is_loopback_gateway_address(bind) {
+		Ok(())
+	} else {
+		Err(AuthGatewayError::NonLoopbackBind(bind))
+	}
+}
 
 /// Starts, rotates, and health-checks the gateway without owning credentials.
 pub async fn run(args: AuthGatewayArgs) -> miette::Result<()> {
@@ -31,6 +52,7 @@ pub async fn run(args: AuthGatewayArgs) -> miette::Result<()> {
 	fs::create_dir_all(&data_dir).into_diagnostic()?;
 	match args.command {
 		AuthGatewayCommand::Serve { bind } => {
+			ensure_loopback_bind(bind).into_diagnostic()?;
 			ensure_token(&data_dir, false)?;
 			let config = DaemonConfig::tcp(bind, token_path(&data_dir));
 			let handle = DaemonHandle::start(config.with_data_dir(data_dir.clone()))
@@ -60,8 +82,12 @@ pub async fn run(args: AuthGatewayArgs) -> miette::Result<()> {
 			}
 			Ok(())
 		},
-		AuthGatewayCommand::Status { bind, json } => status(&data_dir, bind, json).await,
+		AuthGatewayCommand::Status { bind, json } => {
+			ensure_loopback_bind(bind).into_diagnostic()?;
+			status(&data_dir, bind, json).await
+		},
 		AuthGatewayCommand::Check { bind, strict, json } => {
+			ensure_loopback_bind(bind).into_diagnostic()?;
 			check(&data_dir, bind, strict, json).await
 		},
 	}
@@ -198,5 +224,66 @@ mod tests {
 		let request = authenticated((), "gateway-secret-marker").expect("bearer request");
 		let debug = format!("{:?}", request.metadata());
 		assert!(!debug.contains("gateway-secret-marker"));
+	}
+
+	#[test]
+	fn serve_accepts_loopback_bind_addresses() {
+		for bind in ["127.0.0.1:4000", "127.0.0.2:4000", "[::1]:4000"] {
+			let bind: SocketAddr = bind.parse().expect("socket address");
+			ensure_loopback_bind(bind).expect("loopback bind is accepted");
+		}
+	}
+
+	#[test]
+	fn serve_refuses_non_loopback_bind_addresses() {
+		for bind in ["0.0.0.0:4000", "192.168.1.10:4000", "[::]:4000"] {
+			let bind: SocketAddr = bind.parse().expect("socket address");
+			assert!(
+				matches!(
+					ensure_loopback_bind(bind),
+					Err(AuthGatewayError::NonLoopbackBind(refused)) if refused == bind
+				),
+				"{bind} must be refused"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn serve_refuses_non_loopback_before_any_listener_or_token() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let data_dir = directory.path().join("gateway");
+		// Reserve a free port, release it, then prove the refused serve never bound it.
+		let probe = std::net::TcpListener::bind("0.0.0.0:0").expect("probe port");
+		let bind = probe.local_addr().expect("probe address");
+		drop(probe);
+		let args = AuthGatewayArgs {
+			data_dir: Some(data_dir.clone()),
+			command:  AuthGatewayCommand::Serve { bind },
+		};
+		let error = run(args).await.expect_err("non-loopback serve is refused");
+		assert!(
+			error
+				.to_string()
+				.contains("refuses non-loopback bind address"),
+			"{error}"
+		);
+		assert!(!token_path(&data_dir).exists(), "a refused serve writes no bearer token");
+		std::net::TcpListener::bind(bind).expect("refused serve left the port unbound");
+	}
+
+	#[tokio::test]
+	async fn gateway_clients_refuse_non_loopback_before_reading_the_token() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		// No token file exists, so a token read would fail with another error.
+		let data_dir = directory.path().join("gateway");
+		let bind: SocketAddr = "0.0.0.0:4000".parse().expect("socket address");
+		let status = AuthGatewayCommand::Status { bind, json: false };
+		let check = AuthGatewayCommand::Check { bind, strict: false, json: false };
+		for command in [status, check] {
+			let args = AuthGatewayArgs { data_dir: Some(data_dir.clone()), command };
+			let error = run(args).await.expect_err("non-loopback client is refused");
+			let message = error.to_string();
+			assert!(message.contains("refuses non-loopback bind address"), "{message}");
+		}
 	}
 }
