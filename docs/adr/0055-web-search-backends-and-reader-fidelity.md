@@ -137,7 +137,7 @@ License: MIT (`upstream:LICENSE`), "Copyright (c) 2025 Mario Zechner" and "Copyr
 
 ## Status in omp
 
-**Status: S1 and S2 done; S3 to S7 not started.** The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist.
+**Status: S1, S2, S6 and S7 done; S3 to S5 not started.** S6 and S7 landed on `feat/adr0055-s6-s7-codecs` (commits `61e562bc83`, `21a7de83be`, `8085fb4561`, `edd154dd95`); BuildBuddy run `916d2243-8252-417c-892f-662e4dae8ab4` (`omp-ai`, 1273 passed, 0 failed). The owner accepted this ADR on 2026-12-02, with the recommended answers to O1 to O4. The reader table, the dedicated scrapers and the search codec machinery exist.
 
 S2 landed dormant: `HttpMethod`, `HttpPostRequest`, `WebError::Unsupported`, a defaulted `HttpClient::post`, `SystemHttpClient`'s single-shot POST path (no retry, fixed `USER_AGENT`, no redirect so a 3xx is `HttpStatus`, no URL cache) and the explicit `ReadSourceAdapter::post` forward. No reader calls `HttpClient::post`; that forward is the only non-test call of it (reqwest's own `.post` inside `SystemHttpClient` is the transport, not the trait). Two details D2 does not state: a caller-set `User-Agent` is refused, and a request body over 64 KiB is refused before connecting (a judgement sized for the S5 query body, not a figure from this ADR). Remote evidence for `c47df603d0` is in the `STATUS.md` row.
 
