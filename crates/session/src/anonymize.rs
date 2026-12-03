@@ -14,16 +14,19 @@
 //!
 //! No string is kept because of its shape. A string is kept only when a
 //! closed table holds it: a journal or tool enum, a fixed vocabulary in this
-//! module, or the caller's built-in names. Every other string is tokenized,
-//! and so is every entry id, because a ULID carries its creation time.
-//! Absolute times are dropped, a number keeps two significant digits unless
-//! it is a structural integer, and a text marker gives a size class instead
-//! of an exact length.
+//! module, or the caller's built-in roster (only names of the shape
+//! `^[a-z0-9][a-z0-9_.-]{0,63}$`). Every other string is tokenized, and so is
+//! every entry id, because a ULID carries its creation time. Absolute times
+//! are dropped, a number keeps two significant digits unless it is a
+//! structural integer below [`EPOCH_FLOOR`], and a text marker gives a size
+//! class instead of an exact length.
 //!
-//! One [`Anonymizer`] holds one token table, so equal originals map to equal
-//! tokens across every entry it reads. The output keeps the entry order and
-//! the length of every list. The redaction is rule-based, not a guarantee;
-//! see [`REVIEW_NOTE`].
+//! Each export has its own token table (see [`Export`]): equal originals map
+//! to equal tokens inside one export. Tokens are numbered from one counter
+//! per [`Anonymizer`], so a token never repeats across the exports of one
+//! anonymizer: the same secret in two exports gets two different tokens. The
+//! output keeps the entry order and the length of every list. The redaction is
+//! rule-based, not a guarantee; see [`REVIEW_NOTE`].
 //!
 //! The module is pure: it reads entries and returns values, with no file
 //! system, settings or process access.
@@ -231,12 +234,21 @@ const EXTENSIONS: &[&str] = &[
 /// one class.
 const MARKER_MIN_CHARS: usize = 16;
 
+/// The smallest structural integer that is not kept exactly.
+///
+/// A value of this magnitude or more may be a Unix time in seconds or in
+/// milliseconds, so it keeps two significant digits like other numbers.
+pub const EPOCH_FLOOR: u64 = 1_000_000_000;
+
+/// The longest built-in name the caller can have kept.
+const BUILTIN_NAME_MAX: usize = 64;
+
 /// How one JSON value is anonymized.
 ///
 /// Booleans and null are kept under every rule except [`Rule::Opaque`] and
 /// [`Rule::Drop`]. A number keeps two significant digits (see [`coarse`]),
-/// except under [`Rule::Exact`]. A value whose shape does not fit its rule
-/// is opaque.
+/// except under [`Rule::Exact`] (see [`exact`]). A value whose shape does
+/// not fit its rule is opaque.
 #[derive(Clone, Copy, Debug)]
 enum Rule {
 	/// Kept when the closed table holds it, else tokenized.
@@ -249,7 +261,8 @@ enum Rule {
 	/// Always tokenized: user names and machine-minted ids.
 	Token,
 	/// A structural integer (a handle, revision, ordinal or exit code), kept
-	/// exactly. Any other shape is opaque.
+	/// exactly below [`EPOCH_FLOOR`] and with two significant digits from
+	/// there. Any other shape is opaque.
 	Exact,
 	/// A count, size, duration or flag: a number keeps two significant
 	/// digits and a boolean is kept. Any other shape is opaque.
@@ -534,29 +547,72 @@ fn exit_status(value: &str) -> bool {
 	STATUSES.contains(&value) || signal(value)
 }
 
-/// One anonymization run with one token table.
+/// The anonymizer's fixed rules, the built-in names it keeps and the token
+/// counter shared by its exports.
 ///
-/// Equal originals get equal tokens across every entry this value reads.
+/// Each [`Self::export`] (and each [`Self::journal`] call) starts its own token
+/// table, but the numbers come from one counter, so reusing one value for
+/// several exports never gives the same secret the same token in two of them.
 pub struct Anonymizer {
 	builtin: HashSet<String>,
-	tokens:  HashMap<String, usize>,
+	minted:  usize,
 }
 
 impl Anonymizer {
-	/// Creates an anonymizer with an empty token table.
+	/// Creates an anonymizer that keeps the given built-in names.
 	///
-	/// `builtin_names` lists the names kept as written: the built-in tool
-	/// roster and the model catalog's model, provider and route names. Every
-	/// other tool, skill, advisor, daemon, job type, model, provider or route
-	/// name is tokenized.
+	/// The caller passes the built-in roster only: the built-in tool names and
+	/// the built-in model catalog's model, provider and route names, never a
+	/// value read from a session, a setting or the user. A name is kept only
+	/// when it has the shape `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other
+	/// supplied value, such as an email or a path, is not kept and is
+	/// tokenized wherever it appears. A route written `provider/model` has a
+	/// slash, so it is tokenized too. Every other tool, skill, advisor,
+	/// daemon, job type, model, provider or route name is tokenized.
 	pub fn new<I, S>(builtin_names: I) -> Self
 	where
 		I: IntoIterator<Item = S>,
 		S: Into<String>,
 	{
-		Self { builtin: builtin_names.into_iter().map(Into::into).collect(), tokens: HashMap::new() }
+		let builtin = builtin_names
+			.into_iter()
+			.map(Into::into)
+			.filter(|name: &String| builtin_name_shape(name))
+			.collect();
+		Self { builtin, minted: 0 }
 	}
 
+	/// Starts one export with an empty token table.
+	pub fn export(&mut self) -> Export<'_> {
+		Export { builtin: &self.builtin, minted: &mut self.minted, tokens: HashMap::new() }
+	}
+
+	/// Returns the anonymized entries as JSON Lines, one entry per line.
+	///
+	/// Each call is one export with its own token table.
+	pub fn journal(&mut self, entries: &[Entry]) -> String {
+		let mut export = self.export();
+		let mut out = String::new();
+		for entry in entries {
+			out.push_str(&export.entry(entry).to_string());
+			out.push('\n');
+		}
+		out
+	}
+}
+
+/// One export and its token table.
+///
+/// Equal originals get equal tokens across every entry this value reads. A
+/// token is the order of first appearance, so the same token in two exports
+/// says nothing about the originals.
+pub struct Export<'a> {
+	builtin: &'a HashSet<String>,
+	minted:  &'a mut usize,
+	tokens:  HashMap<String, usize>,
+}
+
+impl Export<'_> {
 	/// Returns one anonymized entry as a JSON object with the journal's
 	/// `id`, `kind`, `by`, `prior`, `label` and `data` envelope.
 	///
@@ -574,7 +630,8 @@ impl Anonymizer {
 			(entry.kind.to_string(), self.payload(kind_rule(name), entry.data.as_str()))
 		} else {
 			let token = self.index(entry.kind.name.as_str());
-			(format!("kind_{token}@{}", entry.kind.rev), opaque())
+			let rev = exact(&Number::from(entry.kind.rev));
+			(format!("kind_{token}@{rev}"), opaque())
 		};
 		let label = entry.label.as_ref().map(|label| self.label(label.as_str()));
 		let id = self.token(&entry.id.to_string());
@@ -588,16 +645,6 @@ impl Anonymizer {
 			"label": label,
 			"data": data,
 		})
-	}
-
-	/// Returns the anonymized entries as JSON Lines, one entry per line.
-	pub fn journal(&mut self, entries: &[Entry]) -> String {
-		let mut out = String::new();
-		for entry in entries {
-			out.push_str(&self.entry(entry).to_string());
-			out.push('\n');
-		}
-		out
 	}
 
 	fn payload(&mut self, rule: Rule, data: &str) -> Value {
@@ -617,7 +664,7 @@ impl Anonymizer {
 		}
 		match value {
 			Value::Null | Value::Bool(_) => return Some(value.clone()),
-			Value::Number(_) if matches!(rule, Rule::Exact) => return Some(value.clone()),
+			Value::Number(number) if matches!(rule, Rule::Exact) => return Some(exact(number)),
 			Value::Number(number) => return Some(coarse(number)),
 			_ => {},
 		}
@@ -679,7 +726,7 @@ impl Anonymizer {
 					let item = if STATUS_KEYS.contains(&key.as_str()) {
 						match item {
 							Value::String(text) => Value::String(self.checked(exit_status, text)),
-							Value::Number(_) => item.clone(),
+							Value::Number(number) => exact(number),
 							_ => self.output(item),
 						}
 					} else {
@@ -789,10 +836,15 @@ impl Anonymizer {
 		self.apply(rule, value).unwrap_or_else(opaque)
 	}
 
-	/// Returns the table index of `original`, minting the next one when new.
+	/// Returns the table index of `original`, minting the next number of the
+	/// anonymizer's counter when this export has not seen it.
 	fn index(&mut self, original: &str) -> usize {
-		let next = self.tokens.len() + 1;
-		*self.tokens.entry(original.to_owned()).or_insert(next)
+		if let Some(index) = self.tokens.get(original) {
+			return *index;
+		}
+		*self.minted += 1;
+		self.tokens.insert(original.to_owned(), *self.minted);
+		*self.minted
 	}
 
 	fn token(&mut self, original: &str) -> String {
@@ -904,6 +956,34 @@ impl Anonymizer {
 
 fn opaque() -> Value {
 	Value::String(OPAQUE.to_owned())
+}
+
+/// Keeps a structural integer exactly while it is below [`EPOCH_FLOOR`] in
+/// magnitude; from there it may be an epoch time, so it keeps two
+/// significant digits (see [`coarse`]).
+fn exact(number: &Number) -> Value {
+	let epoch_like = if let Some(value) = number.as_u64() {
+		value >= EPOCH_FLOOR
+	} else if let Some(value) = number.as_i64() {
+		value.unsigned_abs() >= EPOCH_FLOOR
+	} else {
+		number.as_f64().is_none_or(|value| value.abs() >= 1e9)
+	};
+	if epoch_like {
+		coarse(number)
+	} else {
+		Value::Number(number.clone())
+	}
+}
+
+/// Returns whether `name` has the built-in name shape
+/// `^[a-z0-9][a-z0-9_.-]{0,63}$`.
+fn builtin_name_shape(name: &str) -> bool {
+	(1..=BUILTIN_NAME_MAX).contains(&name.len())
+		&& name.starts_with(|ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+		&& name.bytes().all(|byte| {
+			byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+		})
 }
 
 /// Keeps two significant digits of a number, so a count, size or time keeps

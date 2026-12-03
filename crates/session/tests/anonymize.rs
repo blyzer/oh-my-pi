@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const BY: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-/// Names the caller keeps: the tool roster and the model catalog.
-const BUILTIN: &[&str] =
-	&["bash", "read", "anthropic", "claude", "claude-opus-4", "anthropic/claude-opus-4"];
+/// The built-in roster as the caller passes it: tool and model catalog
+/// names. A route with a slash is not on it, because every supplied name
+/// must have the name shape (ADR 0057 D3).
+const BUILTIN: &[&str] = &["bash", "read", "anthropic", "claude", "claude-opus-4"];
 
 fn anonymizer() -> Anonymizer {
 	Anonymizer::new(BUILTIN.iter().copied())
@@ -38,7 +39,7 @@ fn known(kind: KindName, data: &Value) -> Entry {
 
 /// Anonymizes one entry with a fresh token table and returns its `data`.
 fn anonymized(kind: KindName, data: &Value) -> Value {
-	anonymizer().entry(&known(kind, data))["data"].clone()
+	anonymizer().export().entry(&known(kind, data))["data"].clone()
 }
 
 fn ops(ops: &Value) -> Value {
@@ -61,7 +62,7 @@ fn short_marker(index: usize) -> String {
 
 #[test]
 fn envelope_tokenizes_entry_ids_and_keeps_known_kind() {
-	let out = anonymizer().entry(&entry(
+	let out = anonymizer().export().entry(&entry(
 		Kind::known(KindName::Journal),
 		Some("session.switch"),
 		r#"{"version":1}"#,
@@ -82,13 +83,14 @@ fn envelope_tokenizes_entry_ids_and_keeps_known_kind() {
 #[test]
 fn entry_ids_share_tokens_with_their_references() {
 	let mut anonymizer = anonymizer();
-	let first = anonymizer.entry(&known(KindName::TurnStart, &json!({})));
+	let mut export = anonymizer.export();
+	let first = export.entry(&known(KindName::TurnStart, &json!({})));
 	let mut next = known(
 		KindName::Compaction,
 		&json!({ "summary": { "h": hex("ab"), "n": 1 }, "boundary": ID }),
 	);
 	next.prior = Some(ID.parse().expect("valid entry id"));
-	let second = anonymizer.entry(&next);
+	let second = export.entry(&next);
 	assert_eq!(first["id"], "id_1");
 	assert_eq!(first["by"], "id_2");
 	assert_eq!(second["id"], "id_1");
@@ -310,7 +312,7 @@ const PROP_GOLDEN: &[(PropId, Expect)] = &[
 	(PropId::Severity, Expect::Closed("error")),
 	(PropId::Model, Expect::Closed("claude")),
 	(PropId::Provider, Expect::Closed("anthropic")),
-	(PropId::Route, Expect::Closed("anthropic/claude-opus-4")),
+	(PropId::Route, Expect::Token),
 	(PropId::StopReason, Expect::Closed("end_turn")),
 	(PropId::Text, Expect::Text),
 	(PropId::Thinking, Expect::Text),
@@ -529,10 +531,11 @@ fn every_label_literal_in_session_source_has_a_rule() {
 #[test]
 fn labels_are_kept_only_from_the_table() {
 	let mut anonymizer = anonymizer();
+	let mut export = anonymizer.export();
 	let data = r#"{"ops":[]}"#;
-	let known = anonymizer.entry(&entry(Kind::known(KindName::Patch), Some("file.mention"), data));
-	let other = anonymizer.entry(&entry(Kind::known(KindName::Patch), Some("CANARY-LABEL"), data));
-	let none = anonymizer.entry(&entry(Kind::known(KindName::Patch), None, data));
+	let known = export.entry(&entry(Kind::known(KindName::Patch), Some("file.mention"), data));
+	let other = export.entry(&entry(Kind::known(KindName::Patch), Some("CANARY-LABEL"), data));
+	let none = export.entry(&entry(Kind::known(KindName::Patch), None, data));
 	assert_eq!(known["label"], "file.mention");
 	// Table indices 1 and 2 are the entry ids of the first entry.
 	assert_eq!(other["label"], "label_3");
@@ -545,7 +548,9 @@ fn unknown_kind_is_opaque_whole() {
 		(Kind::new("ext.secret", 1).expect("valid kind"), "kind_1@1"),
 		(Kind::new("patch", 2).expect("valid kind"), "kind_1@2"),
 	] {
-		let out = anonymizer().entry(&entry(kind, None, r#"{"text":"CANARY"}"#));
+		let out = anonymizer()
+			.export()
+			.entry(&entry(kind, None, r#"{"text":"CANARY"}"#));
 		assert_eq!(out["kind"], expected);
 		assert_eq!(out["data"], OPAQUE);
 	}
@@ -578,7 +583,9 @@ fn unknown_payloads_and_fields_are_opaque() {
 		json!({ "stop_reason": "id_1", "key_2": OPAQUE })
 	);
 	assert_eq!(anonymized(KindName::Patch, &json!({ "ops": [["bogus"]] }))["ops"], OPAQUE);
-	let out = anonymizer().entry(&entry(Kind::known(KindName::MsgUser), None, "not json"));
+	let out = anonymizer()
+		.export()
+		.entry(&entry(Kind::known(KindName::MsgUser), None, "not json"));
 	assert_eq!(out["data"], OPAQUE);
 }
 
@@ -603,8 +610,9 @@ fn one_token_table_spans_entries() {
 		known(KindName::Patch, &json!({ "ops": [["set", 1, "path", "/Users/alice/work/x.rs"]] })),
 	];
 	let mut anonymizer = anonymizer();
-	let first = anonymizer.entry(&entries[0]);
-	let second = anonymizer.entry(&entries[1]);
+	let mut export = anonymizer.export();
+	let first = export.entry(&entries[0]);
+	let second = export.entry(&entries[1]);
 	assert_eq!(first["data"]["cwd"], "/seg_1/seg_2/seg_3");
 	// Table indices 4 and 5 are the entry ids, which both entries share.
 	assert_eq!(first["id"], "id_4");
@@ -718,9 +726,9 @@ fn identifier_shaped_paths_are_tokenized() {
 		KindName::MsgAssistantStart,
 		&json!({ "model": "anthropic/claude-opus-4", "provider": "Users/alice/work/payroll/secret", "route": "/Users/alice/x" }),
 	);
-	assert_eq!(out["model"], "anthropic/claude-opus-4");
-	assert_eq!(out["provider"], "id_1");
-	assert_eq!(out["route"], "id_2");
+	assert_eq!(out["model"], "id_1");
+	assert_eq!(out["provider"], "id_2");
+	assert_eq!(out["route"], "id_3");
 	let text = out.to_string();
 	assert!(!text.contains("alice") && !text.contains("payroll"), "{text}");
 }
@@ -734,7 +742,7 @@ fn identifier_shaped_personal_values_are_tokenized() {
 			KindName::MsgAssistantStart,
 			&json!({ "model": "alice@example.com", "provider": "alice-mbp.local", "route": "anthropic/claude-opus-4" }),
 		),
-		json!({ "model": "id_1", "provider": "id_2", "route": "anthropic/claude-opus-4" })
+		json!({ "model": "id_1", "provider": "id_2", "route": "id_3" })
 	);
 	assert_eq!(
 		anonymized(KindName::MsgAssistantEnd, &json!({ "stop_reason": "\u{430}lice" }))
@@ -839,4 +847,119 @@ fn text_markers_give_only_a_size_class() {
 #[test]
 fn review_note_says_rule_based() {
 	assert!(REVIEW_NOTE.contains("rule-based, not a guarantee"));
+}
+
+/// Second review, finding (a): tokens are per export. Inside one export the
+/// same secret gets one token; across two exports of one anonymizer the same
+/// secret never gets the same token.
+#[test]
+fn each_export_has_its_own_token_table() {
+	let user = |author: &str| known(KindName::MsgUser, &json!({ "author": author }));
+	let author = |out: &str, line: usize| -> String {
+		let entry: Value = serde_json::from_str(out.lines().nth(line).expect("one line per entry"))
+			.expect("JSON line");
+		entry["data"]["author"]
+			.as_str()
+			.expect("token string")
+			.to_owned()
+	};
+	let mut anonymizer = anonymizer();
+	let first = anonymizer.journal(&[user("bob@example.com"), user("alice@example.com")]);
+	let second = anonymizer.journal(&[user("alice@example.com")]);
+	let same = anonymizer.journal(&[user("alice@example.com"), user("alice@example.com")]);
+	assert_ne!(author(&first, 0), author(&first, 1), "two secrets, two tokens");
+	assert_eq!(author(&same, 0), author(&same, 1), "one export: one token per secret");
+	assert_ne!(author(&first, 1), author(&second, 0), "alice in two exports");
+	assert_ne!(author(&first, 1), author(&same, 0), "alice in two exports");
+	assert_ne!(author(&second, 0), author(&same, 0), "alice in two exports");
+	for out in [&first, &second, &same] {
+		assert!(!out.contains("alice") && !out.contains("bob"), "{out}");
+	}
+}
+
+/// Second review, finding (b): a caller-supplied built-in name is kept only
+/// when it has the name shape `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other
+/// value, such as an email or a path, is tokenized.
+#[test]
+fn builtin_names_outside_the_name_shape_are_tokenized() {
+	let kept = |name: &str| -> bool {
+		let out = Anonymizer::new([name])
+			.journal(&[known(KindName::ToolCall, &json!({ "name": name, "rev": 1 }))]);
+		let entry: Value = serde_json::from_str(out.trim_end()).expect("one JSON line");
+		entry["data"]["name"] == name
+	};
+	let longest = "a".repeat(64);
+	for name in ["bash", "claude-opus-4", "gpt-4.1", "web_search", "0x", longest.as_str()] {
+		assert!(kept(name), "{name} has the name shape");
+	}
+	let too_long = "a".repeat(65);
+	for name in [
+		"alice@example.com",
+		"/Users/alice/x",
+		"anthropic/claude-opus-4",
+		r"C:\secret",
+		"Alice",
+		"-flag",
+		".hidden",
+		"has space",
+		"\u{430}lice",
+		"",
+		too_long.as_str(),
+	] {
+		assert!(!kept(name), "{name} is outside the name shape");
+	}
+}
+
+/// Second review, finding (c): a structural integer that looks like an
+/// epoch time (at least `1_000_000_000`) keeps two significant digits like
+/// other numbers.
+#[test]
+fn epoch_sized_structural_integers_keep_two_digits() {
+	const EPOCH: u64 = 1_764_756_000;
+	const ROUNDED: u64 = 1_700_000_000;
+	for id in [
+		PropId::Turn,
+		PropId::Revision,
+		PropId::Exit,
+		PropId::Usage,
+		PropId::Rev,
+		PropId::Sid,
+		PropId::Order,
+	] {
+		assert_eq!(
+			ops(&json!([["set", 1, prop(id), 999_999_999], ["set", 2, prop(id), EPOCH]])),
+			json!([["set", 1, prop(id), 999_999_999], ["set", 2, prop(id), ROUNDED]]),
+			"{id}"
+		);
+	}
+	assert_eq!(
+		ops(&json!([["set", 1, prop(PropId::Turn), 1_764_756_000_123_u64], [
+			"set",
+			2,
+			prop(PropId::Exit),
+			-1_764_756_000_i64
+		],])),
+		json!([["set", 1, prop(PropId::Turn), 1_700_000_000_000_u64], [
+			"set",
+			2,
+			prop(PropId::Exit),
+			-1_700_000_000_i64
+		],])
+	);
+	assert_eq!(
+		anonymized(KindName::ToolUpdate, &json!({ "exit_code": EPOCH, "code": 137 })),
+		json!({ "exit_code": ROUNDED, "code": 137 })
+	);
+	assert_eq!(
+		anonymized(KindName::ToolCall, &json!({ "name": "bash", "rev": EPOCH })),
+		json!({ "name": "bash", "rev": ROUNDED })
+	);
+	assert_eq!(
+		anonymized(KindName::Journal, &json!({ "version": EPOCH })),
+		json!({ "version": ROUNDED })
+	);
+	let kind = Kind::new("ext.secret", 1_764_756_000).expect("valid kind");
+	let out = anonymizer().journal(&[entry(kind, None, "{}")]);
+	let line: Value = serde_json::from_str(out.trim_end()).expect("one JSON line");
+	assert_eq!(line["kind"], "kind_1@1700000000");
 }
