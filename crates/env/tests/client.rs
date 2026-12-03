@@ -14,10 +14,10 @@ use frame::{
 	client_frame, data_event, data_request, data_response, document_op, document_result,
 	server_frame,
 };
-use omp_core::{EnvPath, sf};
+use omp_core::{EnvPath, Str, sf};
 use omp_env::{
-	ClientError, DataScope, EnvClient, InvocationEvent, InvocationGrant, LspStreamEvent,
-	SearchEvent, TransactionOutcome, WalkEvent, frame,
+	ClientError, DataScope, EnvClient, InvocationEvent, InvocationGrant, LspStreamEvent, OutputTail,
+	OutputTailEvent, SearchEvent, TailOutput, TransactionOutcome, WalkEvent, frame,
 };
 use omp_proto::document::v1::{self as document, commit_transaction_response};
 
@@ -1249,6 +1249,117 @@ fn host_info_api_preserves_versioned_bounded_facts() {
 	assert_eq!(info.os, "Darwin");
 	assert_eq!(info.architecture, "arm64");
 	server.join().expect("host-info server");
+}
+
+fn tail_request() -> TailOutput {
+	TailOutput { name: Str::new("job"), generation: 3, history_bytes: 8 * 1024 }
+}
+
+fn expect_attach(frame: frame::ClientFrame, after_sequence: u64, max_bytes: u64) -> u64 {
+	assert_ne!(frame.request_id, 0);
+	match frame.body {
+		Some(client_frame::Body::AttachOutput(request)) => {
+			assert_eq!(request.name, "job");
+			assert_eq!(request.generation, 3);
+			assert_eq!(request.after_sequence, after_sequence);
+			assert_eq!(request.max_bytes, max_bytes);
+		},
+		body => panic!("expected AttachOutput, got {body:?}"),
+	}
+	frame.request_id
+}
+
+fn output_attached(log_start_offset: u64, log_end_offset: u64) -> server_frame::Body {
+	server_frame::Body::OutputAttached(frame::OutputAttached {
+		name: "job".into(),
+		generation: 3,
+		log_start_offset,
+		log_end_offset,
+		..frame::OutputAttached::default()
+	})
+}
+
+fn process_output(log_offset: u64, data: &'static [u8]) -> server_frame::Body {
+	server_frame::Body::ProcessOutput(frame::ProcessOutput {
+		name: "job".into(),
+		generation: 3,
+		data: Bytes::from_static(data),
+		log_offset,
+		..frame::ProcessOutput::default()
+	})
+}
+
+fn process_state() -> server_frame::Body {
+	server_frame::Body::ProcessState(frame::ProcessStateEvent {
+		process: Some(frame::ProcessInfo {
+			name: "job".into(),
+			generation: 3,
+			state: frame::ProcessState::Exited as i32,
+			..frame::ProcessInfo::default()
+		}),
+		..frame::ProcessStateEvent::default()
+	})
+}
+
+/// Runs `tail_output` against the scripted transport: live attach, then one
+/// history attach that ends at the live start, then its cancel.
+fn establish_tail(
+	client: EnvClient,
+	requests: &Receiver<frame::ClientFrame>,
+	responses: &flume::Sender<frame::ServerFrame>,
+) -> (OutputTail, u64) {
+	let tailing = thread::spawn(move || block_on(client.tail_output(tail_request())));
+	let live_id = expect_attach(receive(requests), u64::MAX, 1);
+	respond(responses, live_id, output_attached(0, 100));
+	let history_id = expect_attach(receive(requests), 0, 100);
+	respond(responses, history_id, process_output(0, b"hello\n"));
+	respond(responses, history_id, process_state());
+	expect_scoped_cancel(receive(requests), history_id);
+	let tail = tailing.join().expect("tail thread").expect("output tail");
+	(tail, live_id)
+}
+
+#[test]
+fn tail_output_sends_live_then_capped_history_attach() {
+	let (client, transport) = EnvClient::in_process(0);
+	let (requests, responses) = transport.into_parts();
+	let (mut tail, _live_id) = establish_tail(client, &requests, &responses);
+	assert!(matches!(
+		block_on(tail.next_event()),
+		Ok(Some(OutputTailEvent::History { offset: 0, aligned_at_start: true, ref data }))
+			if data.as_ref() == b"hello\n"
+	));
+}
+
+#[test]
+fn dropping_output_tail_sends_both_cancel_frames() {
+	let (client, transport) = EnvClient::in_process(0);
+	let (requests, responses) = transport.into_parts();
+	let (tail, live_id) = establish_tail(client, &requests, &responses);
+	drop(tail);
+	expect_scoped_cancel(receive(&requests), live_id);
+	assert!(matches!(requests.recv_timeout(QUIET_PERIOD), Err(flume::RecvTimeoutError::Timeout)));
+}
+
+#[test]
+fn history_failure_cancels_the_live_attach() {
+	let (client, transport) = EnvClient::in_process(0);
+	let (requests, responses) = transport.into_parts();
+	let tailing = thread::spawn(move || block_on(client.tail_output(tail_request())));
+	let live_id = expect_attach(receive(&requests), u64::MAX, 1);
+	respond(&responses, live_id, output_attached(0, 100));
+	let history_id = expect_attach(receive(&requests), 0, 100);
+	respond(
+		&responses,
+		history_id,
+		server_frame::Body::Error(frame::ProtocolError {
+			message: "history is gone".into(),
+			..frame::ProtocolError::default()
+		}),
+	);
+	expect_scoped_cancel(receive(&requests), live_id);
+	let outcome = tailing.join().expect("tail thread");
+	assert!(matches!(outcome, Err(ClientError::Protocol(_))));
 }
 
 #[test]

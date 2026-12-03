@@ -869,6 +869,57 @@ pub enum ProcessAttachmentEvent {
 	State(ProcessStateEvent),
 }
 
+/// Parameters for [`EnvClient::tail_output`]: one named-process generation,
+/// with the bytes of history read before live output (ADR 0066 D3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TailOutput {
+	/// The named process.
+	pub name:          Str,
+	/// The generation the output belongs to.
+	pub generation:    u64,
+	/// Upper bound on the history read before live output; clamped to 1..=64
+	/// KiB.
+	pub history_bytes: u64,
+}
+
+/// One event of an [`OutputTail`], in delivery order.
+#[derive(Clone, Debug)]
+pub enum OutputTailEvent {
+	/// The history read once before live output. `offset` is the byte the
+	/// history starts at; `aligned_at_start` is true only when that is offset 0.
+	History {
+		/// Absolute log offset of `data`.
+		offset:           u64,
+		/// The history bytes.
+		data:             bytes::Bytes,
+		/// Whether `data` starts at the log's first byte.
+		aligned_at_start: bool,
+	},
+	/// Live output at its absolute log offset.
+	Output {
+		/// Absolute log offset of `data`.
+		offset: u64,
+		/// The output bytes.
+		data:   bytes::Bytes,
+	},
+	/// A lifecycle transition of the process.
+	State(ProcessStateEvent),
+}
+
+/// A named-process output tail: history, then live output. Dropping it cancels
+/// its live attachment.
+#[derive(Debug)]
+pub struct OutputTail {
+	_private: (),
+}
+
+impl OutputTail {
+	/// Waits for the next tail event.
+	pub async fn next_event(&mut self) -> Result<Option<OutputTailEvent>, ClientError> {
+		unimplemented!("ADR 0066 S1: OutputTail::next_event is not implemented yet")
+	}
+}
+
 /// A streaming blob download.
 ///
 /// Unlike a detached raw request stream, dropping an incomplete blob download
@@ -2572,6 +2623,12 @@ impl EnvClient {
 			.open(client_frame::Body::AttachOutput(request), None)
 			.await?;
 		Ok(ProcessAttachment { stream })
+	}
+
+	/// Tails one named-process generation: live output first, then capped
+	/// history (ADR 0066 D3).
+	pub async fn tail_output(&self, _request: TailOutput) -> Result<OutputTail, ClientError> {
+		unimplemented!("ADR 0066 S1: EnvClient::tail_output is not implemented yet")
 	}
 
 	/// Sends bytes or EOF to one generation of a server-owned named process.
