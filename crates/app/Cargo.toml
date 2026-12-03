@@ -153,6 +153,7 @@ omp-exec.workspace = true
 flume.workspace = true
 insta.workspace = true
 omp-ai.workspace = true
+omp-ssh = { workspace = true, features = ["test-support"] }
 # Hermetic `git` fixtures: tests never read the developer's git configuration.
 omp-vcs = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

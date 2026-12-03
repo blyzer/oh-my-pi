@@ -60,6 +60,26 @@ async fn dispatch(args: AttachArgs, channel: tonic::transport::Channel) -> miett
 /// it, and runs the attachment. The forward closes when the attachment ends.
 #[cfg(unix)]
 async fn run_via(args: AttachArgs, alias: &omp_core::Str, data_dir: &Path) -> miette::Result<()> {
+	let paths = crate::ssh_cmd::host_paths()?;
+	let trust = crate::ssh_cmd::workspace_trust(&paths)?;
+	let service = crate::ssh_cmd::service(alias.as_str(), &paths, trust)?;
+	attach_over_forward(args, &service, alias, data_dir).await
+}
+
+/// Forwards the owner socket named by `args.remote_socket` on the `alias` host
+/// to a local socket under `data_dir`, runs `args` over that forward, and
+/// closes the forward when the command ends.
+///
+/// # Errors
+/// Returns a diagnostic when `args` names a local socket instead of a remote
+/// one, when the forward cannot be opened, or when the attachment fails.
+#[cfg(unix)]
+pub async fn attach_over_forward(
+	args: AttachArgs,
+	service: &omp_ssh::SshService,
+	alias: &omp_core::Str,
+	data_dir: &Path,
+) -> miette::Result<()> {
 	use std::os::unix::fs::PermissionsExt as _;
 
 	if args.socket.is_some() {
@@ -71,9 +91,6 @@ async fn run_via(args: AttachArgs, alias: &omp_core::Str, data_dir: &Path) -> mi
 		.remote_socket
 		.clone()
 		.ok_or_else(|| miette!("--via needs --remote-socket: the owner socket path on that host"))?;
-	let paths = crate::ssh_cmd::host_paths()?;
-	let trust = crate::ssh_cmd::workspace_trust(&paths)?;
-	let service = crate::ssh_cmd::service(alias.as_str(), &paths, trust)?;
 
 	let run = data_dir.join("run");
 	std::fs::create_dir_all(&run).into_diagnostic()?;
