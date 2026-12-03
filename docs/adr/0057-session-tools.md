@@ -86,7 +86,9 @@ Research: [session-tools](../research/session-tools.md). Ledger gap 10. This rec
 
 ## Amendment (2026-12-03)
 
-The owner accepted findings 1 to 5 and 7 of the Codex review of A1 (PR #860), and D3's rules above were revised in place:
+Findings 1 to 5 and 7 of the Codex review of A1 (PR #860) were fixed on 2026-12-03, and D3's rules above were revised in place to match the code. Owner confirmation of this amendment is pending.
+
+The fixes:
 
 1. **No value is kept for its shape.** An email, a host name, a hex digest, a JWT, `alice/secret`, `C:/secret` or a name in lookalike letters all fit `^[\w.:/@+-]{1,128}$`. A string is now kept only from a closed table, and every machine id, such as `call_id`, is tokenized.
 2. **Path extensions.** A path keeps only an extension from a fixed table; `/tmp/report.alice` no longer keeps `.alice`.
