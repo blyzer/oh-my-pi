@@ -2007,6 +2007,8 @@ default = false
 		let manifest = fs::read_to_string(root.join("omp.toml")).expect("manifest");
 		let manifest_digest = Hash32::sum(manifest.as_bytes()).into_bytes();
 		let canonical_root = fs::canonicalize(root).expect("canonical extension root");
+		let tree = tree_inventory(&canonical_root, &InventoryBudget::default()).expect("source tree");
+		let code_digest = tree.digest().hash().as_bytes();
 		let grant = CredentialGrant {
 			id:                id.clone(),
 			publisher:         native_path_publisher(&canonical_root),
@@ -2014,6 +2016,7 @@ default = false
 			capability_digest: path_grant_digest(
 				declared.iter().map(|name| Str::new(name)),
 				&manifest_digest,
+				code_digest,
 			),
 			provider:          sf!("buildbuddy"),
 			origins:           vec![
