@@ -452,6 +452,9 @@ async fn isolated_merge_refuses_to_write_through_a_parent_relative_symlink() {
 	let (operations, _external) = operations(&root, &state).await;
 	let cancel = CancellationToken::new();
 	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	// S2 replays the base link into the view; the child replaces it with a
+	// directory.
+	fs::remove_file(child.join("vendor")).expect("child link");
 	fs::create_dir(child.join("vendor")).expect("child directory");
 	fs::write(child.join("vendor").join("x"), b"child\n").expect("child write");
 
@@ -475,6 +478,8 @@ async fn isolated_merge_refuses_to_create_a_file_over_a_parent_symlink() {
 	let (operations, _external) = operations(&root, &state).await;
 	let cancel = CancellationToken::new();
 	let (id, child) = isolated_worktree(&operations, "agent", &cancel);
+	// S2 replays the base link into the view; the child replaces it with a file.
+	fs::remove_file(child.join("link")).expect("child link");
 	fs::write(child.join("link"), b"child\n").expect("child file");
 
 	let merge = patch_merge(&operations, &id, &cancel).await;
