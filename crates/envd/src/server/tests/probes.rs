@@ -1184,6 +1184,7 @@ async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 		description: None,
 		writable: true,
 		subagent_writable,
+		max_write_bytes: None,
 		immutable: false,
 		fetch: false,
 		credentials: false,
@@ -1224,10 +1225,13 @@ async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 	};
 	let (announced, announced_serving) = connect(true).await;
 	let (unannounced, unannounced_serving) = connect(false).await;
+	// The probe binds no CONTROL callback, so a write that passes the caller gate
+	// reaches the dispatch seam with no live extension host behind it.
+	const NO_LIVE_HOST: &str = "has no live extension host";
 	let cases = [
-		("announced-top-gadget", &announced, "gadget", None, WRITE_NOT_ENABLED),
-		("announced-zero-gadget", &announced, "gadget", depth(0), WRITE_NOT_ENABLED),
-		("announced-top-widget", &announced, "widget", None, WRITE_NOT_ENABLED),
+		("announced-top-gadget", &announced, "gadget", None, NO_LIVE_HOST),
+		("announced-zero-gadget", &announced, "gadget", depth(0), NO_LIVE_HOST),
+		("announced-top-widget", &announced, "widget", None, NO_LIVE_HOST),
 		(
 			"subagent-gadget",
 			&announced,
@@ -1235,7 +1239,7 @@ async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 			depth(1),
 			"at recursion depth 1 may not write here",
 		),
-		("subagent-widget", &announced, "widget", depth(1), WRITE_NOT_ENABLED),
+		("subagent-widget", &announced, "widget", depth(1), NO_LIVE_HOST),
 		("nested-gadget", &announced, "gadget", depth(2), "at recursion depth 2 may not write here"),
 		("unannounced-gadget", &unannounced, "gadget", None, "did not announce its recursion depth"),
 		(
@@ -1245,7 +1249,7 @@ async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 			depth(0),
 			"did not announce its recursion depth",
 		),
-		("unannounced-widget", &unannounced, "widget", None, WRITE_NOT_ENABLED),
+		("unannounced-widget", &unannounced, "widget", None, NO_LIVE_HOST),
 	];
 	for (id, client, scheme, restrictions, expected) in cases {
 		let outcome = invoke_probe(

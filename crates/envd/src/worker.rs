@@ -1577,6 +1577,10 @@ fn fold_declared_schemes(
 			subagent_writable: declarations
 				.claim(name)
 				.is_ok_and(|claim| claim.subagent_writable),
+			max_write_bytes: declarations
+				.claim(name)
+				.ok()
+				.and_then(|claim| claim.max_write_bytes),
 			description: row
 				.get("description")
 				.and_then(serde_json::Value::as_str)
@@ -4462,6 +4466,7 @@ mod tests {
 			immutable: false,
 			writable: true,
 			subagent_writable,
+			max_write_bytes: None,
 		};
 		let declarations =
 			SchemeDeclarations::new(vec![declaration("widget", true), declaration("gadget", false)])

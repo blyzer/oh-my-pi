@@ -43,6 +43,13 @@ pub const MAX_SCHEMES: usize = 32;
 /// Equals `omp_rpc::protocol::MAX_HOST_URI_DESCRIPTION_BYTES`.
 pub const MAX_SCHEME_DESCRIPTION_BYTES: usize = 4 * 1024;
 
+/// Core ceiling on the body of one write to a declared scheme, in bytes
+/// (ADR 0050, write-contract amendment).
+///
+/// The effective bound is the smaller of a claim's `max_write_bytes` and this
+/// value, so an absent or larger field applies this ceiling.
+pub const MAX_DECLARED_WRITE_BYTES: u64 = 64 * 1024;
+
 /// A refused URL-scheme claim.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SchemeError {
@@ -88,6 +95,12 @@ pub enum SchemeError {
 	#[error("URL scheme {scheme} is not claimed by the manifest")]
 	Unclaimed {
 		/// The canonical spelling that was asked for.
+		scheme: SchemeName,
+	},
+	/// The manifest sets `max_write_bytes` on a scheme that is not `writable`.
+	#[error("URL scheme {scheme} sets max_write_bytes but is not writable")]
+	WriteBoundWithoutWritable {
+		/// The claimed scheme.
 		scheme: SchemeName,
 	},
 }
@@ -190,6 +203,11 @@ pub struct SchemeDeclaration {
 	/// runtime registration.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub subagent_writable: bool,
+	/// Byte bound on one write under this scheme (ADR 0050, write-contract
+	/// amendment). Requires `writable`. The core ceiling
+	/// [`MAX_DECLARED_WRITE_BYTES`] applies when absent or larger.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_write_bytes:   Option<u64>,
 }
 
 /// The URL schemes one manifest claims, in manifest order.
@@ -215,6 +233,9 @@ impl SchemeDeclarations {
 					scheme: claim.name.clone(),
 					bytes:  description.len(),
 				});
+			}
+			if claim.max_write_bytes.is_some() && !claim.writable {
+				return Err(SchemeError::WriteBoundWithoutWritable { scheme: claim.name.clone() });
 			}
 			if claims[..index].iter().any(|prior| prior.name == claim.name) {
 				return Err(SchemeError::Duplicate { scheme: claim.name.clone() });
@@ -313,6 +334,7 @@ subagent_writable = true
 			description:       None,
 			immutable:         false,
 			writable:          false,
+			max_write_bytes:   None,
 		}
 	}
 
@@ -341,6 +363,7 @@ subagent_writable = true
 				description:       Some(Str::new_static("Widget records by id")),
 				immutable:         true,
 				writable:          false,
+				max_write_bytes:   None,
 			},
 			&SchemeDeclaration {
 				writable: true,
@@ -550,6 +573,29 @@ subagent_writable = true
 			let error = manifest_with(schemes).expect_err(schemes);
 			assert_eq!(error.code, ExtensionCode::EManifestParse, "{schemes}");
 		}
+	}
+
+	#[test]
+	fn max_write_bytes_needs_writable_and_stays_absent_by_default() {
+		let mut bounded = declaration("widget");
+		bounded.max_write_bytes = Some(4096);
+		assert_eq!(
+			SchemeDeclarations::new(vec![bounded]),
+			Err(SchemeError::WriteBoundWithoutWritable { scheme: name("widget") })
+		);
+		let mut writable = declaration("widget-draft");
+		writable.writable = true;
+		writable.max_write_bytes = Some(4096);
+		let accepted =
+			SchemeDeclarations::new(vec![writable]).expect("a writable scheme takes a bound");
+		assert_eq!(
+			accepted
+				.claim("widget-draft")
+				.expect("claimed")
+				.max_write_bytes,
+			Some(4096)
+		);
+		assert_eq!(declaration("widget").max_write_bytes, None);
 	}
 
 	#[test]

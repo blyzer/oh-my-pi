@@ -471,6 +471,17 @@ pub trait HostResources: Send + Sync + 'static {
 		let _ = url;
 		false
 	}
+
+	/// The effects a write to `url` would perform (ADR 0050 WC1).
+	///
+	/// Default: [`omp_tool::Effects::unknown`], so a broker that knows no
+	/// declaration for the URL claims nothing about the write. A broker returns
+	/// [`omp_tool::Effects::empty`] only for a live, writable declaration that
+	/// holds neither fetch nor credentials.
+	fn write_effects(&self, url: &str) -> omp_tool::Effects {
+		let _ = url;
+		omp_tool::Effects::unknown()
+	}
 }
 
 /// Starts background telemetry delivery once the credential bridge exists.

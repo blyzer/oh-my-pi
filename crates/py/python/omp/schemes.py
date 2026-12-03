@@ -9,8 +9,9 @@ loads (``https`` and ``pr`` included). One extension registers at most
 :data:`MAX_SCHEMES` schemes; a description fits :data:`MAX_DESCRIPTION_BYTES`.
 
 Registration gates on the loaded manifest's claims (ADR 0050 S2). An optional
-``read`` callable is stored for CONTROL ``omp.schemes.read``; writable declared
-schemes are refused by the host in S2. :func:`live` lists every scheme currently
+``read`` callable is stored for CONTROL ``omp.schemes.read``. An optional ``write``
+callable, for a writable declaration only, is stored for CONTROL
+``omp.schemes.write``. :func:`live` lists every scheme currently
 live in the Environment generation (ADR 0050 S5); :func:`declared` stays
 process-local. :func:`omp.urls.schemes` remains the built-in table only.
 """
@@ -68,6 +69,7 @@ _BUILTIN_WIRE_NAMES: _Final = frozenset(
 _lock: _Final = _threading.Lock()
 _declared: tuple[Declaration, ...] = ()
 _readers: dict[str, _Callable[[str], _Any]] = {}
+_writers: dict[str, _Callable[[str, str], _Any]] = {}
 _claimed: frozenset[str] | None = None
 _claims_configured: bool = False
 
@@ -185,6 +187,7 @@ def _require_claimed(name: str) -> None:
 def register(
     *declarations: Declaration | str,
     read: _Callable[[str], _Any] | None = None,
+    write: _Callable[[str, str], _Any] | None = None,
 ) -> tuple[Declaration, ...]:
     """Register URL schemes for this extension and publish them into envd.
 
@@ -192,11 +195,16 @@ def register(
     extension manifest configured claims, every spelling must be claimed.
     Built-in wire names are refused. Optional ``read`` is invoked by CONTROL
     ``omp.schemes.read`` with the authored URL and may return ``str``,
-    ``bytes``, or a mapping with a ``content`` field.
+    ``bytes``, or a mapping with a ``content`` field. Optional ``write`` is
+    invoked by CONTROL ``omp.schemes.write`` with the URL and the text body; it
+    needs a writable declaration and may return ``None`` or a mapping with
+    ``notes``.
     """
     global _declared
     if read is not None and not callable(read):
         raise TypeError("scheme read handler must be callable or None")
+    if write is not None and not callable(write):
+        raise TypeError("scheme write handler must be callable or None")
     if len(declarations) > MAX_SCHEMES:
         raise SchemeLimitError(
             f"{len(declarations)} URL schemes declared; the limit is {MAX_SCHEMES}"
@@ -207,6 +215,13 @@ def register(
     )
     for declaration in batch:
         _require_claimed(declaration.name)
+    if write is not None:
+        for declaration in batch:
+            if not declaration.writable:
+                raise SchemeError(
+                    f"URL scheme {declaration.name!r} is not declared writable; "
+                    "a write handler needs writable=True"
+                )
     with _lock:
         names = {declaration.name for declaration in _declared}
         for declaration in batch:
@@ -223,6 +238,9 @@ def register(
         if read is not None:
             for declaration in batch:
                 _readers[declaration.name] = read
+        if write is not None:
+            for declaration in batch:
+                _writers[declaration.name] = write
     _publish_registered(batch)
     return batch
 
@@ -348,6 +366,42 @@ def dispatch_read(*, scheme: str, url: str) -> object:
     raise SchemeError("scheme read handler must return str, bytes, or a mapping")
 
 
+def dispatch_write(*, scheme: str, url: str, content: str) -> object:
+    """CONTROL ``omp.schemes.write`` entry: invoke the registered write callable."""
+    if not isinstance(scheme, str) or not scheme:
+        raise SchemeError("omp.schemes.write requires a non-empty scheme")
+    if not isinstance(url, str) or not url:
+        raise SchemeError("omp.schemes.write requires a non-empty url")
+    if not isinstance(content, str):
+        raise SchemeError("omp.schemes.write requires str content")
+    canonical = scheme.translate(_ASCII_LOWER)
+    with _lock:
+        writer = _writers.get(canonical)
+        owned = next(
+            (declaration for declaration in _declared if declaration.name == canonical),
+            None,
+        )
+    if owned is None:
+        raise UnclaimedSchemeError(
+            f"URL scheme {canonical!r} is not registered in this extension"
+        )
+    if not owned.writable:
+        raise SchemeError(f"URL scheme {canonical!r} is not writable")
+    if writer is None:
+        raise SchemeError(f"URL scheme {canonical!r} has no write handler")
+    value = writer(url, content)
+    if value is None:
+        return None
+    if not isinstance(value, _Mapping):
+        raise SchemeError("scheme write handler must return None or a mapping")
+    notes = value.get("notes")
+    if notes is None:
+        return None
+    if isinstance(notes, (str, bytes)) or not isinstance(notes, (list, tuple)):
+        raise SchemeError("scheme write notes must be a sequence of strings")
+    return {"notes": [str(note) for note in notes]}
+
+
 def freeze_publication() -> list[dict[str, object]]:
     """Rows included in the FREEZE CONTROL publication for envd fold."""
     return _publication_rows()
@@ -368,6 +422,7 @@ __all__ = (
     "configure_claims",
     "declared",
     "dispatch_read",
+    "dispatch_write",
     "freeze_publication",
     "live",
     "register",

@@ -1161,6 +1161,7 @@ def _builtin_dispatch(operation: str) -> DispatchHandler | None:
         "omp.verdicts.project": ("omp._verdicts", "_dispatch_prompt"),
         "omp.provider.callback": ("omp.provider", "dispatch_provider_callback"),
         "omp.schemes.read": ("omp.schemes", "dispatch_read"),
+        "omp.schemes.write": ("omp.schemes", "dispatch_write"),
     }
     if operation == "omp.lifecycle.freeze":
         return _freeze_registry_ack
