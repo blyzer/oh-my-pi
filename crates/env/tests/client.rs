@@ -1304,11 +1304,14 @@ fn process_state() -> server_frame::Body {
 /// Runs `tail_output` against the scripted transport: live attach, then one
 /// history attach that ends at the live start, then its cancel.
 fn establish_tail(
-	client: EnvClient,
+	client: &EnvClient,
 	requests: &Receiver<frame::ClientFrame>,
 	responses: &flume::Sender<frame::ServerFrame>,
 ) -> (OutputTail, u64) {
-	let tailing = thread::spawn(move || block_on(client.tail_output(tail_request())));
+	// The live stream holds a Weak client: the caller keeps the client alive so
+	// the drop-time cancel can still reach the transport.
+	let worker = client.clone();
+	let tailing = thread::spawn(move || block_on(worker.tail_output(tail_request())));
 	let live_id = expect_attach(receive(requests), u64::MAX, 1);
 	respond(responses, live_id, output_attached(0, 100));
 	let history_id = expect_attach(receive(requests), 0, 100);
@@ -1323,7 +1326,7 @@ fn establish_tail(
 fn tail_output_sends_live_then_capped_history_attach() {
 	let (client, transport) = EnvClient::in_process(0);
 	let (requests, responses) = transport.into_parts();
-	let (mut tail, _live_id) = establish_tail(client, &requests, &responses);
+	let (mut tail, _live_id) = establish_tail(&client, &requests, &responses);
 	assert!(matches!(
 		block_on(tail.next_event()),
 		Ok(Some(OutputTailEvent::History { offset: 0, aligned_at_start: true, ref data }))
@@ -1338,7 +1341,7 @@ fn dropping_output_tail_sends_both_cancel_frames() {
 	// test.
 	let (client, transport) = EnvClient::in_process(8);
 	let (requests, responses) = transport.into_parts();
-	let (tail, live_id) = establish_tail(client, &requests, &responses);
+	let (tail, live_id) = establish_tail(&client, &requests, &responses);
 	drop(tail);
 	expect_scoped_cancel(receive(&requests), live_id);
 	assert!(matches!(requests.recv_timeout(QUIET_PERIOD), Err(flume::RecvTimeoutError::Timeout)));
