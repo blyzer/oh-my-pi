@@ -1,6 +1,6 @@
 # 0077. Route runtime evidence gets production producers; a circuit breaker is a health state
 
-Status: proposed (draft written by the gateway-capabilities research; not owner-reviewed, not approved)
+Status: proposed; the owner answered O1 (wire the evidence feed: yes) and O2 ("run the benchmark") on 2026-12-03; the benchmark cannot run until the router seam in "Status in omp" exists; not owner-approved as a whole; not started
 Date: 2026-11-28
 Area: inference
 
@@ -36,6 +36,14 @@ After N classified failures inside a window the next plan ranks the route below 
 ## Owner questions
 
 O1. Approve wiring the evidence feed (research open question OQ-02). O2. Set the failure rate and window that justify a breaker (OQ-11).
+
+## Status in omp
+
+**Owner answers, 2026-12-03.** O1: wire the evidence feed (OQ-02), yes. O2: "run the benchmark" for the breaker threshold (the ADR's "OQ-11", which in deliverable 20 is the overhead question; see the note). Nothing is built yet.
+
+**Why the benchmark did not run.** `RouteHealth` is a stateless enum and `Router` reads a construction-time evidence map with no production producer, no clock and no health timer, so a test cannot drive a health transition from failed attempts. Details, the file:line evidence and the seam list are in [`docs/research/adr0077-breaker-benchmark-seam-audit.md`](../research/adr0077-breaker-benchmark-seam-audit.md) (pin `omp2@666dce2412`). The seam OQ-02 must add first: a mutable evidence handle; an attempt-outcome observer; an injectable clock; a health state with open, half-open and closed timers; an explicit 429 classification rule; fake-provider latency, status and header knobs; a rate-limit telemetry variant (PRV-02).
+
+**Not decided here.** The failure rate and window thresholds are the owner's to set from the benchmark table, which does not exist yet. Decision 3 (a breaker only after its benchmark) is unchanged.
 
 ## References
 
