@@ -1333,7 +1333,10 @@ fn tail_output_sends_live_then_capped_history_attach() {
 
 #[test]
 fn dropping_output_tail_sends_both_cancel_frames() {
-	let (client, transport) = EnvClient::in_process(0);
+	// A buffered queue: a zero-capacity transport drops the drop-time cancel unless
+	// the test is already parked in `receive`, which is not the drop path under
+	// test.
+	let (client, transport) = EnvClient::in_process(8);
 	let (requests, responses) = transport.into_parts();
 	let (tail, live_id) = establish_tail(client, &requests, &responses);
 	drop(tail);
