@@ -53,7 +53,7 @@ Research: [session-tools](../research/session-tools.md). Ledger gap 10. This rec
   - **File bodies.** `MentionedFile.content` and the duplicated `<file>` body in the DOM `User` node (`session.rs:752-757`) are replaced by the marker; the path is mocked, the `state` kept.
   - Tool calls: the tool name is kept if built-in; `args` and the intent `i` are opaque. Tool results and updates: keep the exit status and numeric fields; a status string is kept only when it is a known status or signal name; everything else is opaque.
   - Blobs and attachments: the hash is dropped; `mime` and size are kept.
-  - `patch` ops: parse as `Vec<Op>`; keep op kind, handles and structural ids; keep a node tag only if it is a known tag; a prop is kept only through a per-`PropId` rule (status and duration kept, text props to marker, `Data` JSON only through the typed-payload rules above); an unknown prop or custom key is opaque under a tokenized key.
+  - `patch` ops: parse as `Vec<Op>`; keep op kind, handles and structural ids; keep a node tag only if it is a known tag, or a custom tag that `KNOWN_TAGS` holds (kept as `tool:<name>`); a prop is kept only through a per-`PropId` rule (status and duration kept, text props to marker, `Data` JSON only through the typed-payload rules above); an unknown prop or custom key is opaque under a tokenized key.
   - Receipts: token counts, costs and durations kept with two significant digits; `identity` through the closed tables.
 - *One token table per run*, shared across every entry and any subagent journal, so equal originals map to equal tokens.
 - *Output note.* The manifest and the command output say the redaction is rule-based, not a guarantee, as `up:session/session-anonymizer.ts:26` does.
@@ -97,7 +97,11 @@ The fixes:
 5. **Times and counts.** Absolute times are dropped, and a number keeps two significant digits unless it is a structural integer.
 7. **Markers.** A text marker gives a power-of-two size class instead of the exact length and line count.
 
-The manifest's entry count (D3) uses the same size classes, so A2 writes no exact count. Not changed: the output keeps the entry order and the length of every list, which the envelope needs. Finding 6 (the label scan sees only `Str::new_static` literals) stays open.
+The manifest's entry count (D3) uses the same size classes, so A2 writes no exact count. Not changed: the output keeps the entry order and the length of every list, which the envelope needs.
+
+Second review of A1, fixed in `26991a702f` (per-export tokens, name shape, epoch integers): (a) the token table is per export, so the same secret in two exports never gets the same token, and the counter is shared so a number never repeats across the exports of one anonymizer; (b) a caller-supplied built-in name is kept only when it has the shape `^[a-z0-9][a-z0-9_.-]{0,63}$`; (c) a structural integer of at least `EPOCH_FLOOR` (`1_000_000_000`) keeps two significant digits, since it may be a Unix time.
+
+Finding 6 is fixed in `2cb1977666`: the label and tag scan reads every syntax form that builds a label or a tag in `crates/session/src` (a field or shorthand initializer, a commit argument, a `Tag::Custom` argument, a call to `insert_root` or `insert_root_with`). It resolves a literal and a constant, fails on a value built at run time, and fails on a literal that `KNOWN_LABELS` or `KNOWN_TAGS` does not hold. A value that a form only passes on is listed in `PASSED_ON` with where it is built.
 
 ## Slices
 
@@ -109,7 +113,7 @@ One PR each, in this order: L, P, A, R. Convars: `cl_local_command_enabled`, `cl
 | P1 | `ai_model_presets` Kv, validator and pure save/apply | Apply is one roles value then thinking, with a compensating restore; values validated first | Round trip; a failing thinking write restores the previous roles; `true`, `false`, `1`, `1.5` leaves refused; `:auto` selector preserved; apply does not read `ai_model_role_storage`; a project overlay that shadows a role is reported by name |
 | P2 | `/modelpreset` verbs list, save, switch, delete, and picker rows | Four verbs work; absent when the convar is off | Command parse table; switch changes `ai_model_roles` and writes `config.cfg`; list shows the active preset |
 | P3 | v1 importer maps `modelPresets` | A v1 preset becomes an omp2 preset; an unmappable one is reported, not dropped silently | Import fixture with a valid and an unmappable preset |
-| A1 | Pure anonymizer in `omp-session` | D3 rules; default deny; one token table | Golden output per kind and per `PropId`; a test fails when a `PropId` or a label literal in `crates/session/src` has no rule; unknown kind, tag, prop and custom key are opaque; the canary set below does not survive |
+| A1 | Pure anonymizer in `omp-session` | D3 rules; default deny; one token table | Golden output per kind and per `PropId`; a test fails when a `PropId` or a label or tag built in `crates/session/src` (a literal, a constant or a `format!`) has no rule; unknown kind, tag, prop and custom key are opaque; the canary set below does not survive |
 | A2 | `omp anonymize [session] [-o dir]` | Reads with `Journal::scan`; writes the zip; prints the review note | Source bytes unchanged; output contains no canary |
 | A3 | `/dump anon` | Subcommand writes the zip; `/dump` without args unchanged | Existing `/dump` test (`crates/chat/tests/pi_commands.rs`) passes |
 | R1 | Frame source and redactor | A seeded secret never reaches a frame | Redactor table; frame golden |
@@ -138,7 +142,7 @@ Settled by the code, not open: `auto` thinking survives presets through role sel
 
 ## Status in omp
 
-**L1 built on `w1/adr-0057`, not merged.** The L1 `/local` slice is built and its acceptance tests pass on BuildBuddy (see the TASKS.md line). A1 is built on `feat/adr0057-a1-anonymizer` (PR #860, not merged) with D3 as amended 2026-12-03. P1 and R1 to R3 are not started. The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O4: recording (R1 to R3) is deferred and an external recorder is documented, the export covers the main journal only, apply follows `ai_model_role_storage` in the PR that adds a consumer, and there are no project presets. Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).
+**L1 built on `w1/adr-0057`, not merged.** The L1 `/local` slice is built and its acceptance tests pass on BuildBuddy (see the TASKS.md line). A1 is built on `feat/adr0057-a1-anonymizer` (PR #860, draft, not merged) with D3 as amended 2026-12-03. Head `2cb1977666`: `remote-plain-test omp-session` gives 100 run, 100 passed, 1 skipped (BuildBuddy `7b32ac99-7759-4171-ae37-dd6c72360db7`); the same tree is clippy-clean in `anonymize.rs` and `tests/anonymize.rs` (BuildBuddy `4adf2530-8afc-47b9-8e78-b814fd6e3449`). The label and tag scan reads 16 label sites and 16 tag sites (`SITE_COUNTS`); its red run with two injected sites failed as intended (BuildBuddy `6dc44f63-1e2e-47a8-b648-e4e290d96cb1`). P1 and R1 to R3 are not started. The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O4: recording (R1 to R3) is deferred and an external recorder is documented, the export covers the main journal only, apply follows `ai_model_role_storage` in the PR that adds a consumer, and there are no project presets. Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).
 
 ## Review (EGM, 2026-11-13)
 
