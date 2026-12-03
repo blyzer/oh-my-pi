@@ -426,7 +426,7 @@ impl Anonymizer {
 			(Rule::List(item), Value::Array(items)) => Value::Array(
 				items
 					.iter()
-					.filter_map(|entry| self.apply(**item, entry))
+					.filter_map(|entry| self.apply(*item, entry))
 					.collect(),
 			),
 			(Rule::Output, _) => self.output(value),
