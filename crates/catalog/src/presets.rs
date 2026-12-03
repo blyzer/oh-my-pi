@@ -326,9 +326,9 @@ fn check_preset(preset: &Value) -> Result<(), PresetFault> {
 		}
 	}
 	if let Some(thinking) = thinking
-		&& !thinking
+		&& thinking
 			.as_str()
-			.is_some_and(|effort| effort.parse::<ThinkingEffort>().is_ok())
+			.is_none_or(|effort| effort.parse::<ThinkingEffort>().is_err())
 	{
 		return Err(PresetFault::Thinking);
 	}
