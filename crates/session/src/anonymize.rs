@@ -119,7 +119,7 @@ enum Rule {
 	/// tokenized key.
 	Struct(&'static [Field]),
 	/// An array whose items share one rule.
-	List(&'static Rule),
+	List(&'static Self),
 }
 
 /// One field name and its rule.
@@ -375,12 +375,11 @@ impl Anonymizer {
 		} else {
 			None
 		};
-		let (kind, data) = match known {
-			Some(name) => (entry.kind.to_string(), self.payload(kind_rule(name), entry.data.as_str())),
-			None => {
-				let token = self.index(entry.kind.name.as_str());
-				(format!("kind_{token}@{}", entry.kind.rev), opaque())
-			},
+		let (kind, data) = if let Some(name) = known {
+			(entry.kind.to_string(), self.payload(kind_rule(name), entry.data.as_str()))
+		} else {
+			let token = self.index(entry.kind.name.as_str());
+			(format!("kind_{token}@{}", entry.kind.rev), opaque())
 		};
 		let label = entry.label.as_ref().map(|label| self.label(label.as_str()));
 		json!({
@@ -518,7 +517,7 @@ impl Anonymizer {
 	/// (which can hold a file body) replaced by a marker.
 	fn node(&mut self, node: &NodeSpec) -> Value {
 		let mut out = Map::new();
-		let tag = self.tag(&node.tag);
+		let tag = Self::tag(&node.tag);
 		out.insert("tag".to_owned(), Value::String(tag));
 		if !node.props.is_empty() {
 			let mut props = Vec::with_capacity(node.props.len());
@@ -535,7 +534,7 @@ impl Anonymizer {
 		Value::Object(out)
 	}
 
-	fn tag(&mut self, tag: &Tag) -> String {
+	fn tag(tag: &Tag) -> String {
 		match tag {
 			Tag::Known(known) => <&'static str>::from(*known).to_owned(),
 			Tag::Custom(_) => OPAQUE.to_owned(),
