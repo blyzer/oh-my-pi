@@ -5,7 +5,7 @@ what it changed, and where the fix lives. Written because these existed only in 
 transcript and would not survive the session.
 
 Legend: **A** = reviewer advisory, **I** = implementer finding (agent correcting the
-coordinator), **C** = coordinator self-correction.
+coordinator), **C** = coordinator self-correction. **R** = independent review.
 
 ---
 

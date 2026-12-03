@@ -151,7 +151,7 @@ row says otherwise.
   - The main checkout's `target/` holds `debug` 28 GB, `release` 8.2 GB and `clippy` 2.6 GB.
   - Four `omp2-wt-*` worktrees hold 17-22 GB of `target/` each.
   - 36 GiB of disk was free.
-- **Memory.** 13.7 of 15.4 GB of swap was in use while this record was written.
+- **Memory.** 13.7 of 15.4 GB of swap was in use while this record was written (2026-10-08). It says nothing about the later G1 runs, whose host load was not recorded (M1 to M3).
 - **No RAM measurement.** The repository has no peak-RSS measurement of any recipe.
 
 **Reading [I].** Two sources load the laptop:
@@ -1140,8 +1140,7 @@ run. The owner-acceptance gate is merged: the marker is `sv_exec_accepted`, defa
 usable, is in the Measurement plan under "Proposed relief threshold (2026-12-02, for owner
 review)". The 2026-11-05 ruling holds in code. Its two leftovers in core,
 `crates/driver/src/exec_composer.rs` (`DELEGATED_PROFILE = "buildbuddy"`) and
-`crates/driver/src/delegated_backend.rs` (`REVISION = "buildbuddy.1"`), are removed on branch
-`refactor/adr0040-vendor-names-out-of-core`, not yet merged: the delegate is the
+`crates/driver/src/delegated_backend.rs` (`REVISION = "buildbuddy.1"`), were removed by #821 (merged 2026-12-02): the delegate is the
 `exec@<family>.<rev>` parent an admitted extension declares. The
 client-CPU verdict, a warm-state backend, the relief threshold, owner acceptance (D1) and a live
 check are still open. The record stays `proposed`. The 2026-11-04 section below is superseded by the
