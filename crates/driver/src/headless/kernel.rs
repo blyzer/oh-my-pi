@@ -435,8 +435,10 @@ fn default_reasoning(
 	}
 }
 
-/// One isolated call on `meta`'s target. The client is re-targeted for the
-/// call and restored only after the call completes.
+/// One isolated call on `meta`'s target. The client is re-targeted only while
+/// the call is planned, and restored before the call awaits: `Client::plan`
+/// copies the call metadata synchronously, so a dropped or timed-out call
+/// leaves the live target in place (ADR 0064 S0a).
 async fn isolated_chat(
 	routes: &mut PinnedRoutes,
 	meta: CallMeta,
@@ -444,9 +446,9 @@ async fn isolated_chat(
 ) -> Result<ChatStream, omp_ai::Error> {
 	let live = routes.client().call_meta().clone();
 	routes.client_mut().set_call_meta(meta);
-	let result = routes.client_mut().execute(request).await;
+	let planned = routes.client().plan(&request);
 	routes.client_mut().set_call_meta(live);
-	result
+	routes.client_mut().execute_plan(planned?).await
 }
 
 /// Gives an isolated call the reasoning its request asks for: an explicit
@@ -458,7 +460,56 @@ fn isolated_call_reasoning(
 	model: &omp_catalog::ModelKey<str>,
 	request: &mut ChatRequest,
 ) {
-	default_reasoning(catalog, con, model, request);
+	let explicit = match &request.reasoning {
+		Setting::Prefer(requested) if requested.effort.is_some() => {
+			Some(isolated_reasoning(catalog, model, requested).map(Setting::Prefer))
+		},
+		Setting::Require(requested) if requested.effort.is_some() => {
+			Some(isolated_reasoning(catalog, model, requested).map(Setting::Require))
+		},
+		_ => None,
+	};
+	match explicit {
+		Some(resolved) => request.reasoning = resolved.unwrap_or(Setting::Unset),
+		None => default_reasoning(catalog, con, model, request),
+	}
+}
+
+/// Resolves an explicit reasoning effort for an isolated call to `model`
+/// (ADR 0064 S0b). An effort the policy supports is kept. An `off` the policy
+/// does not support takes its lowest listed effort, and any other effort
+/// clamps to the policy ceiling. The policy default is never used. `None`
+/// (unset) when the model has no thinking policy or its routing cannot spell
+/// the resolved effort. Only the effort changes.
+fn isolated_reasoning(
+	catalog: &omp_catalog::snapshot::Catalog,
+	model: &omp_catalog::ModelKey<str>,
+	requested: &omp_ai::ReasoningRequest,
+) -> Option<omp_ai::ReasoningRequest> {
+	let spec = catalog.model(model)?;
+	let policy = catalog.thinking_policy(spec.thinking.as_ref()?)?;
+	let wanted = omp_catalog::ThinkingEffort::from(requested.effort?);
+	let effort = if policy.supports(wanted) {
+		wanted
+	} else if wanted == omp_catalog::ThinkingEffort::Off {
+		policy
+			.efforts
+			.iter()
+			.copied()
+			.filter(|listed| *listed != omp_catalog::ThinkingEffort::Off)
+			.min()?
+	} else {
+		omp_catalog::clamp_thinking_effort(policy, Some(wanted), None)?
+	};
+	let wire_model = omp_catalog::WireModelId::from_ref(model.as_str());
+	if spec
+		.thinking_routing
+		.resolve(policy, Some(effort), wire_model)
+		.is_err()
+	{
+		return None;
+	}
+	Some(omp_ai::ReasoningRequest { effort: Some(effort.into()), ..requested.clone() })
 }
 
 /// `base` re-targeted at `model`, keeping an explicit provider constraint.
@@ -6133,11 +6184,12 @@ mod tests {
 		let policy = gpt5_policy(Catalog::embedded());
 		let reasoning =
 			isolated_reasoning_for(GPT5, "high", Setting::Prefer(hidden_effort(ThinkingEffort::Off)));
-		assert_eq!(
-			effort(&reasoning),
-			lowest_listed(policy),
-			"explicit off on gpt-5 takes its lowest listed effort, not ai_thinking"
-		);
+		let expected = if policy.supports(ThinkingEffort::Off) {
+			Some(ReasoningEffort::from(ThinkingEffort::Off))
+		} else {
+			lowest_listed(policy)
+		};
+		assert_eq!(effort(&reasoning), expected, "explicit off is not replaced by ai_thinking");
 	}
 
 	#[test]
