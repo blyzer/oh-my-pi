@@ -3651,6 +3651,9 @@ impl EnvServer {
 		let argument_scoped = registry.scopes_invocation_effects(&request.name);
 		// One snapshot of the opt-in builtins for every gate of this call.
 		let enabled_builtins = connection.exec_host.extra_builtins();
+		// What only the user may change: a call that touches it asks in every
+		// mode (ADR 0072 Q2), at every gate of this call.
+		let protected = crate::admission::host_protected_paths();
 		let gate = |name: Str| {
 			let gate = if execution.core_admission {
 				AdmissionGate::with_deferred_policy(
@@ -3664,7 +3667,9 @@ impl EnvServer {
 			} else {
 				AdmissionGate::with_policy(invocation_id.clone(), name, deadline, approval_policy)
 			};
-			gate.with_enabled_builtins(Arc::clone(&enabled_builtins))
+			gate
+				.with_enabled_builtins(Arc::clone(&enabled_builtins))
+				.with_protected_paths(Arc::clone(&protected))
 		};
 		let cancel = CancellationToken::new();
 		let delivery = VerdictDelivery {

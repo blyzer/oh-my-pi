@@ -3,7 +3,7 @@
 use std::{
 	collections::BTreeMap,
 	io::Cursor,
-	path::Path,
+	path::{Path, PathBuf},
 	sync::Arc,
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -12,20 +12,22 @@ use bytes::{Bytes, BytesMut};
 use flume::Receiver;
 pub use omp_contract::posture::{
 	APPROVAL_POSTURE_NOTICE, ApprovalMode, ApprovalPolicy, ApprovalPosture, ApprovalPostureReason,
-	ApprovalSource, ApprovalTier, ConfiguredApproval, Provenance, ResolvedApproval, SandboxState,
-	SandboxUnavailable, call_approval_mode, effective_approval_mode, resolve_approval,
+	ApprovalSource, ApprovalTier, ConfiguredApproval, ProtectedTouch, Provenance, ResolvedApproval,
+	SandboxState, SandboxUnavailable, call_approval_mode, effective_approval_mode, resolve_approval,
 };
 use omp_contract::{ApprovalRoute, ApprovalSource as DecisionSource, ApprovalSpec};
 use omp_core::{Str, sf};
+use omp_edit::modes::hashline::input::{Patch, SplitOptions};
 use omp_proto::{
 	env::v1::{Admission, AdmitInvocation},
-	policy::v1::{BashIr, EffectEnvelope, PolicyDenied},
+	policy::v1::{BashCommand, BashIr, EffectEnvelope, PathRef, PolicyDenied},
 };
 use omp_shell::{
 	analysis,
 	parser::{Parser, ParserOptions},
 };
 use omp_tool::{Confinement, Effects, RegistryError};
+use omp_tools::read::selector::expand_tilde;
 use parking_lot::RwLock;
 use serde_json::Value;
 use thiserror::Error;
@@ -34,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	approval_relay::OwnedApprovals,
+	exec_settings::{canonical_protected_location, protected_write_paths},
 	fetch_host::{NETWORK_APPROVAL_KIND, NamedFetches},
 };
 
@@ -45,6 +48,9 @@ pub fn probe_sandbox(ctx: &omp_con::Ctx, workspace_root: &Path) -> SandboxState 
 
 /// Name of the tool whose `command` argument is parsed into [`BashIr`].
 const SHELL_TOOL: &str = "bash";
+
+/// Name of the tool whose hashline `input` names the files it writes.
+const EDIT_TOOL: &str = "edit";
 
 /// Origin of a nested invocation admitted through the environment host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
@@ -394,6 +400,10 @@ pub struct AdmissionGate {
 	/// The opt-in builtins (ADR 0054 D6) the call's shell registers, snapshot
 	/// when the gate opens; its shell commands are analysed under them.
 	enabled_builtins:   Arc<[Str]>,
+	/// What only the user may change (ADR 0072 Q2): a call that writes under
+	/// one of these asks whatever the policy allows
+	/// ([`Self::with_protected_paths`]); with none, only `omp config` writes do.
+	protected:          Arc<[PathBuf]>,
 }
 
 impl AdmissionGate {
@@ -463,6 +473,7 @@ impl AdmissionGate {
 			answer_tx: Some(answer_tx),
 			answer_rx,
 			enabled_builtins: Arc::from([]),
+			protected: Arc::from([]),
 		}
 	}
 
@@ -471,6 +482,15 @@ impl AdmissionGate {
 	#[must_use]
 	pub(crate) fn with_enabled_builtins(mut self, enabled: Arc<[Str]>) -> Self {
 		self.enabled_builtins = enabled;
+		self
+	}
+
+	/// Asks before a call that touches `protected` or runs an `omp config`
+	/// write ([`protected_touch`]), whatever the policy allows; a denial still
+	/// refuses.
+	#[must_use]
+	pub(crate) fn with_protected_paths(mut self, protected: Arc<[PathBuf]>) -> Self {
+		self.protected = protected;
 		self
 	}
 
@@ -575,6 +595,12 @@ impl AdmissionGate {
 		effects: &Effects,
 	) -> Option<AdmitInvocation> {
 		let bash = bash_ir(&self.tool_name, &value, cwd, root, &self.enabled_builtins);
+		// A call that touches what only the user may change asks in every mode,
+		// `yolo` included (ADR 0072 Q2); a pending policy asks anyway.
+		if touch_of(&self.tool_name, bash.as_ref(), &value, effects, root, &self.protected).is_some()
+		{
+			self.policy = self.policy.map(ApprovalPolicy::touching_protected);
+		}
 		self.requested = Some(value);
 		self.query_emitted = true;
 		match self.policy {
@@ -822,6 +848,132 @@ pub(crate) fn bash_ir(
 	})
 }
 
+/// The protected write locations of this host: the sandbox's protected set
+/// ([`protected_write_paths`]) for the host's data directory and home, none
+/// when either is unknown. A call that touches one asks in every approval
+/// mode ([`protected_touch`]).
+pub fn host_protected_paths() -> Arc<[PathBuf]> {
+	match (omp_core::dirs::data_dir(None), omp_core::dirs::home_dir()) {
+		(Ok(data_dir), Some(home)) => protected_write_paths(&data_dir, &home).into(),
+		_ => Arc::from([]),
+	}
+}
+
+/// What a call's arguments touch that only the user may change (ADR 0072
+/// Q2), relative paths resolved against `root`: an `omp config set` or
+/// `omp config unset` command, or a write under one of `protected` by a
+/// shell command, a write-tier call's `path` argument or an `edit` section.
+///
+/// The shell rule is a heuristic over the parsed command. A command name,
+/// word or path the parser cannot read statically (a variable, `$(...)`,
+/// `eval`, a script, an alias) is not seen, so with `sv_sandbox_mode off`
+/// an unsandboxed shell that hides `omp config` or the path still changes
+/// the configuration.
+pub fn protected_touch(
+	tool_name: &str,
+	args: &Value,
+	effects: &Effects,
+	root: &Path,
+	protected: &[PathBuf],
+) -> Option<ProtectedTouch> {
+	let bash = bash_ir(tool_name, args, root, root, &[]);
+	touch_of(tool_name, bash.as_ref(), args, effects, root, protected)
+}
+
+fn touch_of(
+	tool_name: &str,
+	bash: Option<&BashIr>,
+	args: &Value,
+	effects: &Effects,
+	root: &Path,
+	protected: &[PathBuf],
+) -> Option<ProtectedTouch> {
+	if bash.is_some_and(|bash| bash.commands.iter().any(runs_config_write)) {
+		return Some(ProtectedTouch::ConfigCommand);
+	}
+	if protected.is_empty() {
+		return None;
+	}
+	let shell_write = bash.is_some_and(|bash| {
+		bash
+			.writes
+			.iter()
+			.filter_map(shell_target)
+			.any(|target| is_protected(&target, protected))
+	});
+	let authored_write = ApprovalTier::from_effects(effects) >= ApprovalTier::Write
+		&& writes_authored_target(tool_name, args, root, protected);
+	(shell_write || authored_write).then_some(ProtectedTouch::Path)
+}
+
+/// Whether `command` runs `omp config set` or `omp config unset`: a literal
+/// `omp` word in any folder (so a wrapper such as `env` or `sudo` counts),
+/// then `config` and `set` or `unset` among its later non-option words.
+fn runs_config_write(command: &BashCommand) -> bool {
+	let mut words = command
+		.argv
+		.iter()
+		.filter(|argument| !argument.dynamic)
+		.map(|argument| argument.text.trim_matches(['"', '\'']));
+	if !words.any(|word| {
+		Path::new(word)
+			.file_name()
+			.is_some_and(|name| name == "omp")
+	}) {
+		return false;
+	}
+	let mut operands = words.filter(|word| !word.starts_with('-'));
+	operands.any(|word| word == "config") && matches!(operands.next(), Some("set" | "unset"))
+}
+
+/// The absolute target of a shell write: the one the analysis resolved, or
+/// one spelled from `~`, the only expansion resolved here.
+fn shell_target(path: &PathRef) -> Option<PathBuf> {
+	if let Some(resolved) = path.resolved.as_deref().or(path.absolute.as_deref()) {
+		return Some(PathBuf::from(resolved));
+	}
+	let lexical = path.lexical.as_str();
+	((lexical == "~" || lexical.starts_with("~/"))
+		&& !lexical.contains(['$', '`', '*', '?', '[', '{']))
+	.then(|| expand_tilde(lexical, None))
+}
+
+/// Whether a write-tier call names a target under one of `protected`: its
+/// `path` argument, or a section path of an `edit` call's hashline input,
+/// relative to `root` and spelled from `~` as the file tools resolve them.
+fn writes_authored_target(
+	tool_name: &str,
+	args: &Value,
+	root: &Path,
+	protected: &[PathBuf],
+) -> bool {
+	let under = |target: &str| is_protected(&root.join(expand_tilde(target, None)), protected);
+	args.get("path").and_then(Value::as_str).is_some_and(&under)
+		|| (tool_name == EDIT_TOOL
+			&& args
+				.get("input")
+				.and_then(Value::as_str)
+				.and_then(|input| Patch::parse(input, &SplitOptions::default()).ok())
+				.is_some_and(|patch| {
+					patch
+						.sections
+						.iter()
+						.any(|section| under(section.path.as_str()))
+				}))
+}
+
+/// Whether `target` lies under one of `protected`, compared by component
+/// after resolving symbolic links through its deepest existing folder. A
+/// target that cannot be resolved counts as protected.
+fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
+	match canonical_protected_location(target) {
+		Ok(canonical) => protected
+			.iter()
+			.any(|location| canonical.starts_with(location)),
+		Err(_) => true,
+	}
+}
+
 fn timeout_denial(invocation_id: &str) -> PolicyDenied {
 	PolicyDenied {
 		reason:      "admission deadline elapsed".into(),
@@ -889,10 +1041,10 @@ mod tests {
 	use super::{
 		AdmissionDecision, AdmissionError, AdmissionGate, ApprovalMode, ApprovalPolicy,
 		ApprovalPosture, ApprovalSource, ApprovalTier, ConfiguredApproval, DynamicAdmission,
-		DynamicAdmissionError, DynamicInvocationSource, Provenance, SandboxState, SandboxUnavailable,
-		apply_admission_patch, bash_ir, call_approval_mode, effective_approval_mode,
-		effects_narrow_or_refuse, github_mutation_targets, registered_builtin_names,
-		resolve_approval,
+		DynamicAdmissionError, DynamicInvocationSource, ProtectedTouch, Provenance, SandboxState,
+		SandboxUnavailable, apply_admission_patch, bash_ir, call_approval_mode,
+		effective_approval_mode, effects_narrow_or_refuse, github_mutation_targets,
+		registered_builtin_names, resolve_approval,
 	};
 	use crate::fetch_host::{FetchHost, NamedFetches};
 
@@ -1966,6 +2118,152 @@ mod tests {
 				"policy_key": "bash"
 			})
 		);
+	}
+
+	/// ADR 0072 Q2: a protected touch asks in every approval mode, ahead of a
+	/// per-tool `allow`, and is receipted as `protected`; a per-tool `deny`
+	/// still refuses, and a call that touches nothing keeps its resolution.
+	#[test]
+	fn a_protected_touch_asks_in_every_mode_unless_denied() {
+		let effects = Effects {
+			exec: Some(ToolExecEffects { commands: Arc::from([sf!("*")]), network: true }),
+			..Effects::empty()
+		};
+		let resolve = |mode, override_policy| {
+			resolve_approval(
+				"call",
+				"bash",
+				&effects,
+				Confinement::Host,
+				explicit(mode),
+				SandboxState::Off,
+				override_policy,
+			)
+		};
+		for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Write, ApprovalMode::Yolo] {
+			for touch in [ProtectedTouch::Path, ProtectedTouch::ConfigCommand] {
+				for override_policy in [None, Some(ApprovalPolicy::Allow), Some(ApprovalPolicy::Prompt)]
+				{
+					let decision = resolve(mode, override_policy).touching(Some(touch));
+					assert_eq!(decision.policy, ApprovalPolicy::Prompt, "{mode:?} {touch:?}");
+					assert_eq!(decision.source, ApprovalSource::Protected, "{mode:?} {touch:?}");
+					assert_eq!(decision.policy_key, None, "{mode:?} {touch:?}");
+				}
+				let denied = resolve(mode, Some(ApprovalPolicy::Deny)).touching(Some(touch));
+				assert_eq!(denied.policy, ApprovalPolicy::Deny, "{mode:?} {touch:?}");
+				assert_eq!(denied.source, ApprovalSource::User, "{mode:?} {touch:?}");
+			}
+		}
+		let yolo = resolve(ApprovalMode::Yolo, None);
+		assert_eq!(yolo.policy, ApprovalPolicy::Allow);
+		assert_eq!(yolo.clone().touching(None), yolo);
+	}
+
+	/// ADR 0072 Q2 at the environment's gate: under a policy that allows, as an
+	/// explicit `yolo` does, `omp config set` and `omp config unset` still
+	/// ask however the command is spelled; other `omp` commands do not, and a
+	/// per-tool `deny` still refuses without asking.
+	#[tokio::test]
+	async fn an_allowing_gate_asks_for_omp_config_writes() {
+		let work = Path::new("/work");
+		let asks = |command: &str| {
+			let mut gate = AdmissionGate::with_policy(
+				sf!("call"),
+				sf!("bash"),
+				Duration::ZERO,
+				ApprovalPolicy::Allow,
+			);
+			let raw = serde_json::to_vec(&serde_json::json!({ "command": command }))
+				.expect("arguments encode");
+			gate
+				.finalize(&raw, work, work)
+				.expect("valid arguments")
+				.is_some()
+		};
+		for command in [
+			"omp config set sv_tools_approval_mode yolo",
+			"omp config unset sv_sandbox_mode",
+			"/usr/local/bin/omp --profile work config set sv_sandbox_mode off",
+			"env OMP_LOG=debug omp config set --scope project sv_tools bash",
+			"echo ready && omp config unset sv_sandbox_mode",
+		] {
+			assert!(asks(command), "`{command}` must ask");
+		}
+		for command in ["omp config get sv_sandbox_mode", "omp config list", "echo omp config"] {
+			assert!(!asks(command), "`{command}` asks for nothing");
+		}
+		let mut denied =
+			AdmissionGate::with_policy(sf!("call"), sf!("bash"), Duration::ZERO, ApprovalPolicy::Deny);
+		assert!(
+			denied
+				.finalize(br#"{"command":"omp config set sv_sandbox_mode off"}"#, work, work)
+				.expect("valid arguments")
+				.is_none()
+		);
+		let AdmissionDecision::Denied(refused) = denied.decide(work, work).await else {
+			panic!("a per-tool deny still refuses");
+		};
+		assert_eq!(refused.code, "approval_policy_denied");
+	}
+
+	/// ADR 0072 Q2 at the environment's gate: under a policy that allows, a
+	/// shell write and a write-tier `path` under a protected folder ask, spelled
+	/// absolute, relative or through a symbolic link; a sibling folder, a
+	/// workspace file and a read do not.
+	#[cfg(unix)]
+	#[test]
+	fn an_allowing_gate_asks_for_writes_under_a_protected_path() {
+		let scratch = tempfile::tempdir().expect("scratch folder");
+		let base = scratch
+			.path()
+			.canonicalize()
+			.expect("canonical scratch folder");
+		let protected = base.join("config");
+		let sibling = base.join("config-sibling");
+		let workspace = base.join("work");
+		std::fs::create_dir_all(&protected).expect("protected folder");
+		std::fs::create_dir_all(&sibling).expect("sibling folder");
+		std::fs::create_dir_all(&workspace).expect("workspace");
+		std::os::unix::fs::symlink(&protected, workspace.join("link")).expect("link");
+		let protected_paths: Arc<[std::path::PathBuf]> = Arc::from([protected.clone()]);
+		let write = Effects {
+			documents: Some(DocEffects { read: true, write_globs: Arc::from([sf!("**")]) }),
+			..Effects::empty()
+		};
+		let none = Effects::empty();
+		let asks = |tool: &str, args: serde_json::Value, effects: &Effects| {
+			let mut gate = AdmissionGate::with_policy(
+				sf!("call"),
+				Str::new(tool),
+				Duration::ZERO,
+				ApprovalPolicy::Allow,
+			)
+			.with_protected_paths(Arc::clone(&protected_paths));
+			gate
+				.stage(&serde_json::to_vec(&args).expect("arguments encode"))
+				.expect("valid arguments");
+			gate.emit(&workspace, &workspace, effects).is_some()
+		};
+		let shell = |command: String| serde_json::json!({ "command": command });
+		let config = protected.join("config.cfg");
+		assert!(asks("bash", shell(format!("echo x > {}", config.display())), &none));
+		assert!(asks("bash", shell(String::from("echo x > link/config.cfg")), &none));
+		assert!(asks("write", serde_json::json!({ "path": config, "content": "x" }), &write));
+		assert!(asks(
+			"write",
+			serde_json::json!({ "path": "../config/new/a.cfg", "content": "x" }),
+			&write
+		));
+		assert!(asks(
+			"write",
+			serde_json::json!({ "path": "link/config.cfg", "content": "x" }),
+			&write
+		));
+		let outside = sibling.join("a.cfg");
+		assert!(!asks("write", serde_json::json!({ "path": outside, "content": "x" }), &write));
+		assert!(!asks("write", serde_json::json!({ "path": "notes.md", "content": "x" }), &write));
+		assert!(!asks("bash", shell(String::from("echo x > notes.md")), &none));
+		assert!(!asks("read", serde_json::json!({ "path": config }), &none));
 	}
 
 	#[tokio::test]

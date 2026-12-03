@@ -629,7 +629,7 @@ pub(crate) fn protected_spelling(path: PathBuf) -> PathBuf {
 		.unwrap_or_else(|_| std::path::absolute(&path).unwrap_or(path))
 }
 
-fn host_protected_write_paths() -> Vec<PathBuf> {
+pub fn host_protected_write_paths() -> Vec<PathBuf> {
 	protected_paths_for_host(
 		omp_core::dirs::data_dir(None).ok().as_deref(),
 		omp_core::dirs::home_dir().as_deref(),

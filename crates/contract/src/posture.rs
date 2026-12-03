@@ -344,6 +344,18 @@ pub enum ApprovalPolicy {
 	Prompt,
 }
 
+impl ApprovalPolicy {
+	/// The policy of a call that touches what only the user may change
+	/// ([`ProtectedTouch`], ADR 0072 Q2): a denial still refuses, and anything
+	/// else asks, whatever the approval mode or a per-tool `allow` would do.
+	pub const fn touching_protected(self) -> Self {
+		match self {
+			Self::Deny => Self::Deny,
+			Self::Allow | Self::Prompt => Self::Prompt,
+		}
+	}
+}
+
 /// Conservative capability tier derived from a tool's declared [`Effects`].
 #[derive(
 	Clone,
@@ -420,6 +432,25 @@ pub enum ApprovalSource {
 	Mode,
 	/// A named per-tool user override.
 	User,
+	/// The call touches what only the user may change ([`ProtectedTouch`]):
+	/// it asks in every approval mode.
+	Protected,
+}
+
+/// What a call touches that only the user may change (ADR 0072 Q2). A call
+/// that touches one asks in every approval mode, `yolo` included, and a
+/// per-tool `deny` still refuses it ([`ResolvedApproval::touching`]).
+#[derive(
+	Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ProtectedTouch {
+	/// A write under a protected location: the config root, the active profile
+	/// directory, the extension root or the credential store.
+	Path,
+	/// An `omp config set` or `omp config unset` command.
+	ConfigCommand,
 }
 
 /// Stable per-invocation approval outcome suitable for the admission receipt.
@@ -444,6 +475,21 @@ pub struct ResolvedApproval {
 	pub policy_key:    Option<Str>,
 }
 
+impl ResolvedApproval {
+	/// Applies the protected-touch rule (ADR 0072 Q2): a call that touches what
+	/// only the user may change asks, with source [`ApprovalSource::Protected`],
+	/// ahead of a per-tool `allow` and of the mode's tier ceiling; a per-tool
+	/// `deny` still refuses. Without a touch the resolution is unchanged.
+	pub fn touching(mut self, touch: Option<ProtectedTouch>) -> Self {
+		if touch.is_some() && self.policy != ApprovalPolicy::Deny {
+			self.policy = self.policy.touching_protected();
+			self.source = ApprovalSource::Protected;
+			self.policy_key = None;
+		}
+		self
+	}
+}
+
 /// Resolves a durable invocation decision from the declared effect ceiling
 /// and where those effects happen.
 ///
@@ -455,6 +501,9 @@ pub struct ResolvedApproval {
 /// sandbox, so its exec-tier calls prompt. Explicit `yolo` is respected only
 /// in a trusted workspace. A sandboxed tool declares no effects the sandbox
 /// confines; without a sandbox it is process authority and resolves to `exec`.
+///
+/// A call whose arguments touch what only the user may change still asks
+/// ([`ResolvedApproval::touching`]).
 pub fn resolve_approval(
 	invocation_id: impl Into<Str>,
 	tool_name: impl Into<Str>,

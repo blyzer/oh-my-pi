@@ -938,13 +938,20 @@ fn admission_specs(
 /// It reports the session's approval posture only once
 /// [`install_tool_authority`] installs it.
 pub struct SettingsAdmission {
-	settings:    omp_envd::tool_settings::ToolSettings,
-	sandbox:     omp_contract::posture::SandboxState,
-	posture:     PostureNotice,
+	settings:       omp_envd::tool_settings::ToolSettings,
+	sandbox:        omp_contract::posture::SandboxState,
+	posture:        PostureNotice,
 	/// Names the hosts the fetches of the native tools this kernel runs reach
 	/// ([`Self::with_fetch_hosts`]); without it every such fetch is asked as
 	/// the tool's own.
-	fetch_hosts: Option<FetchHostNamer>,
+	fetch_hosts:    Option<FetchHostNamer>,
+	/// Resolves a native call's relative paths for the protected-touch rule
+	/// ([`omp_envd::admission::protected_touch`]).
+	workspace_root: PathBuf,
+	/// What only the user may change (ADR 0072 Q2): a native call that writes
+	/// under one of these, or runs `omp config set` or `omp config unset`, asks
+	/// in every approval mode ([`Self::with_protected_write_paths`]).
+	protected:      Arc<[PathBuf]>,
 }
 
 /// The live session's one report that its `yolo` runs with no sandbox
@@ -1073,11 +1080,13 @@ impl SettingsAdmission {
 		workspace_root: &Path,
 	) -> Self {
 		Self {
-			settings:    omp_envd::tool_settings::ToolSettings::from_con(ctx)
+			settings:       omp_envd::tool_settings::ToolSettings::from_con(ctx)
 				.with_approval_mode_override(approval_mode),
-			sandbox:     omp_envd::admission::probe_sandbox(ctx, workspace_root),
-			posture:     PostureNotice::default(),
-			fetch_hosts: None,
+			sandbox:        omp_envd::admission::probe_sandbox(ctx, workspace_root),
+			posture:        PostureNotice::default(),
+			fetch_hosts:    None,
+			workspace_root: workspace_root.to_path_buf(),
+			protected:      omp_envd::admission::host_protected_paths(),
 		}
 	}
 
@@ -1096,6 +1105,15 @@ impl SettingsAdmission {
 	#[must_use]
 	pub fn with_fetch_hosts(mut self, namer: FetchHostNamer) -> Self {
 		self.fetch_hosts = Some(namer);
+		self
+	}
+
+	/// Asks before any native call that touches `protected` instead of the
+	/// host's protected set (ADR 0072 Q2), so the kernel's admission guards the
+	/// locations the session's sandbox protects.
+	#[must_use]
+	pub fn with_protected_write_paths(mut self, protected: &[PathBuf]) -> Self {
+		self.protected = Arc::from(protected);
 		self
 	}
 }
@@ -1121,23 +1139,33 @@ impl omp_agent::ToolAdmission for SettingsAdmission {
 		fetch_locators: &[Str],
 	) -> omp_agent::ToolAdmissionVerdict {
 		self.posture.post();
+		let value = serde_json::from_str::<serde_json::Value>(args.get()).ok();
+		// What only the user may change asks in every mode (ADR 0072 Q2).
+		let touch = value.as_ref().and_then(|value| {
+			omp_envd::admission::protected_touch(
+				name,
+				value,
+				effects,
+				&self.workspace_root,
+				&self.protected,
+			)
+		});
 		let resolved = self
 			.settings
-			.approval_for(name, name, effects, confinement, self.sandbox);
+			.approval_for(name, name, effects, confinement, self.sandbox)
+			.touching(touch);
 		match resolved.policy {
 			omp_contract::posture::ApprovalPolicy::Allow => omp_agent::ToolAdmissionVerdict::Allow,
 			omp_contract::posture::ApprovalPolicy::Deny => omp_agent::ToolAdmissionVerdict::Deny(sf!(
 				"tool `{name}` is denied by approval policy (tools.approval.{name})"
 			)),
 			omp_contract::posture::ApprovalPolicy::Prompt => {
-				let command = serde_json::from_str::<serde_json::Value>(args.get())
-					.ok()
-					.and_then(|value| {
-						value
-							.get("command")
-							.and_then(serde_json::Value::as_str)
-							.map(str::to_owned)
-					});
+				let command = value.as_ref().and_then(|value| {
+					value
+						.get("command")
+						.and_then(serde_json::Value::as_str)
+						.map(str::to_owned)
+				});
 				let evidence = admission_evidence(
 					&resolved,
 					omp_contract::posture::effective_approval_mode(
@@ -1210,6 +1238,11 @@ fn admission_evidence(
 	if resolved.mode != session_mode {
 		evidence.push(Str::new_static(
 			"the default `yolo` covers only tools the sandbox confines; this tool runs outside it",
+		));
+	}
+	if resolved.source == omp_contract::posture::ApprovalSource::Protected {
+		evidence.push(Str::new_static(
+			"this call touches what only the user may change, so it asks in every approval mode",
 		));
 	}
 	evidence
@@ -3089,7 +3122,8 @@ pub async fn compose_kernel(
 	let fetch_hosts = kernel.inference().environment().fetch_hosts();
 	let admission = SettingsAdmission::new(&ctx, options.approval_mode, &project_root)
 		.with_workspace_trust(kernel.inference().workspace_trust().trust())
-		.with_fetch_hosts(fetch_hosts);
+		.with_fetch_hosts(fetch_hosts)
+		.with_protected_write_paths(&protected_write_paths);
 	// The kernel's admission and the calls the environment admits (every
 	// environment tool of a session attached to the project daemon, worker
 	// tools everywhere) report the session's approval posture, once, at
@@ -4595,11 +4629,13 @@ mod tests {
 		let args = serde_json::value::RawValue::from_string(String::from(r#"{"url":"x"}"#))
 			.expect("raw args");
 		let admission = super::SettingsAdmission {
-			settings:    ToolSettings::default()
+			settings:       ToolSettings::default()
 				.with_approval_mode_override(Some(omp_contract::posture::ApprovalMode::AlwaysAsk)),
-			sandbox:     SandboxState::Off,
-			posture:     super::PostureNotice::default(),
-			fetch_hosts: None,
+			sandbox:        SandboxState::Off,
+			posture:        super::PostureNotice::default(),
+			fetch_hosts:    None,
+			workspace_root: std::path::PathBuf::from("/work"),
+			protected:      std::sync::Arc::from([]),
 		};
 		let locators = [sf!("https://docs.rs/serde")];
 		let ToolAdmissionVerdict::Prompt(specs) = admission.admit(
@@ -4636,6 +4672,69 @@ mod tests {
 		assert_eq!(keyed(&specs), [("exec", "ls")]);
 	}
 
+	/// ADR 0072 Q2 at the kernel's admission point: `omp config set` and `omp
+	/// config unset` ask in every approval mode, a trusted explicit `yolo`
+	/// included, and say why; another `omp` command under that `yolo` proceeds.
+	#[test]
+	fn settings_admission_asks_for_omp_config_writes_in_every_mode() {
+		use omp_agent::{ToolAdmission, ToolAdmissionVerdict};
+		use omp_contract::posture::{ApprovalMode, SandboxState};
+		use omp_envd::tool_settings::ToolSettings;
+		use omp_tool::{Confinement, Effects};
+
+		let raw = |command: &str| {
+			serde_json::value::RawValue::from_string(
+				serde_json::json!({ "command": command }).to_string(),
+			)
+			.expect("raw args")
+		};
+		let admission = |mode| {
+			super::SettingsAdmission {
+				settings:       ToolSettings::default().with_approval_mode_override(Some(mode)),
+				sandbox:        SandboxState::Off,
+				posture:        super::PostureNotice::default(),
+				fetch_hosts:    None,
+				workspace_root: std::path::PathBuf::from("/work"),
+				protected:      std::sync::Arc::from([]),
+			}
+			.with_workspace_trust(WorkspaceTrust::Trusted)
+		};
+		for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Write, ApprovalMode::Yolo] {
+			for command in
+				["omp config set sv_sandbox_mode off", "omp config unset sv_tools_approval_mode"]
+			{
+				let ToolAdmissionVerdict::Prompt(specs) = admission(mode).admit(
+					"bash",
+					&Effects::unknown(),
+					Confinement::Host,
+					&raw(command),
+					&[],
+				) else {
+					panic!("`{command}` must ask under {mode:?}");
+				};
+				assert_eq!(keyed(&specs), [("exec", command)]);
+				assert!(
+					specs[0]
+						.evidence
+						.iter()
+						.any(|line| line.as_str().contains("every approval mode")),
+					"{:?}",
+					specs[0].evidence
+				);
+			}
+		}
+		assert_eq!(
+			admission(ApprovalMode::Yolo).admit(
+				"bash",
+				&Effects::unknown(),
+				Confinement::Host,
+				&raw("omp config get sv_sandbox_mode"),
+				&[],
+			),
+			ToolAdmissionVerdict::Allow
+		);
+	}
+
 	/// The kernel admission point applies decision 4 with an injected active
 	/// sandbox (Linux CI never constructs one): under the shipped `yolo`, a
 	/// `Host` network tool prompts and says why, while `bash` and `Host` read
@@ -4662,6 +4761,8 @@ mod tests {
 			sandbox: SandboxState::Active,
 			posture: super::PostureNotice::default(),
 			fetch_hosts: None,
+			workspace_root: std::path::PathBuf::from("/work"),
+			protected: std::sync::Arc::from([]),
 		};
 
 		let defaulted = admission(ToolSettings::default());
@@ -4747,6 +4848,8 @@ mod tests {
 			sandbox: SandboxState::Off,
 			posture: executor.clone(),
 			fetch_hosts: None,
+			workspace_root: std::path::PathBuf::from("/work"),
+			protected: std::sync::Arc::from([]),
 		};
 		let admit = || {
 			let _ = admission.admit("bash", &Effects::empty(), Confinement::ExecSandbox, &args, &[]);
@@ -4835,6 +4938,8 @@ mod tests {
 			sandbox,
 			posture: super::PostureNotice::default(),
 			fetch_hosts: None,
+			workspace_root: std::path::PathBuf::from("/work"),
+			protected: std::sync::Arc::from([]),
 		};
 		let downgraded = |sandbox| ApprovalPosture {
 			configured: ApprovalMode::Yolo,
