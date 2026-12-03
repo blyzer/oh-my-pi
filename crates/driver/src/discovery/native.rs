@@ -891,6 +891,15 @@ fn admitted_control_grants(
 			return BTreeSet::new();
 		},
 	};
+	if !grants.grants.iter().any(|grant| {
+		grant.id == *id
+			&& grant.layer == Layer::Client
+			&& grant.workspace.is_none()
+			&& grant.ship.as_str() == PATH_GRANT_SHIP
+	}) {
+		return BTreeSet::new();
+	}
+
 	let identity =
 		match path_grant_identity(id, canonical_root, manifest_text, declared_capabilities) {
 			Ok(identity) => identity,
@@ -1831,6 +1840,50 @@ failure = "fault"
 
 		assert_eq!(specs.len(), 2);
 		assert!(specs.iter().all(|spec| spec.control_grants.is_empty()));
+	}
+
+	#[test]
+	fn source_change_under_unchanged_manifest_voids_control_grant() {
+		let tree = security_test_tree();
+		let (home, project, data_dir, root) = user_fixture(tree.path(), "test.user");
+		persist_control_grant(&data_dir, &root, &sf!("test.user"));
+		let granted = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		let extension = granted
+			.extensions
+			.iter()
+			.find(|item| item.spec.key.extension().as_str() == "test.user")
+			.expect("user extension admitted");
+		assert!(
+			!extension.spec.control_grants.is_empty(),
+			"the grant admits CONTROL before the source is edited"
+		);
+
+		fs::write(root.join("src/demo/__init__.py"), "# edited after approval\n")
+			.expect("change source under an unchanged manifest");
+		let report = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		let extension = report
+			.extensions
+			.iter()
+			.find(|item| item.spec.key.extension().as_str() == "test.user")
+			.expect("user extension admitted");
+		assert!(
+			extension.spec.control_grants.is_empty(),
+			"an edited source file voids the CONTROL grant even though omp.toml is unchanged"
+		);
 	}
 
 	#[test]
