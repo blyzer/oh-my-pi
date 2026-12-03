@@ -165,7 +165,6 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 						},
 						Err(error) => {
 							eprintln!("DIAG-VERDICT site=materialize_worker_completion tool={} source={:?}", request.name, error);
-							diag_chain(&error);
 							diag_payload(&blobs, &complete);
 							yield Err(RegistryError::VerdictShape {
 								name:   request.name.clone(),
