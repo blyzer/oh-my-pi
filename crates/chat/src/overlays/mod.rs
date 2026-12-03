@@ -53,6 +53,8 @@ pub mod fireworks;
 pub mod git;
 /// `/hub` live agent supervisor and its transcript viewer.
 pub mod hub;
+/// Newest-line model of a shell job's output for the `/hub` inspector (ADR 0066).
+pub mod job_output;
 /// Debug tools selector plus the context, hotkeys, and changelog reports.
 pub mod info;
 /// `/live` realtime voice visualizer and typed observer reducer.
