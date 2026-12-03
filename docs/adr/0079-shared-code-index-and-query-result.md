@@ -1,12 +1,14 @@
 # 0079. A shared code index is keyed by workspace identity and revision, and queries return one typed result
 
-Status: proposed (draft written by the gateway-capabilities research; not owner-reviewed, not approved)
+Status: proposed (draft written by the gateway-capabilities research); the owner answered O1 on 2026-12-03 (combination accepted) and Decision 2 was rewritten to match that answer the same day; O2 is open
 Date: 2026-11-28
 Area: tools
 
 Read against `omp2` at `85d219ae7f`. Number 0079 is provisional: it is the next free number on that commit and may be taken by another record; the owner may renumber.
 
 **Review status.** Draft. One agent read the code and wrote this from the capability cards named below in [`docs/research/gateway-capabilities/`](../research/gateway-capabilities/README.md). No machine review, no owner review, nothing measured. It changes no existing ADR; where it would amend one, that is a proposal for the owner to apply.
+
+**Rewrite (2026-12-03).** Decision 2, Consequences, Alternatives and Acceptance were rewritten to match the owner's answer to O1 (kept verbatim below). The lines they cite were re-read on `origin/omp2` the same day (`crates/kb/src/graph.rs:114-123`, `crates/contract/src/approvals.rs:193`, `crates/envd/src/workspace/operations.rs:812` and the `vcs`, `ci` and `forge` lines listed in Decision 2). The record is still a proposal: the rewrite has no machine review, no owner review and nothing was measured, and O2 (a read-only agent query surface) is open.
 
 ## Context
 
@@ -15,25 +17,30 @@ Read against `omp2` at `85d219ae7f`. Number 0079 is provisional: it is the next 
 ## Decision
 
 1. **The index is named independently of Git**: (canonical primary root, base snapshot id and manifest hash from envd, producer name and version). Children open the parent's index read-only through the Environment; files a child changed form an overlay labelled `syntactic` until the parent reindexes after merge (CIX-03).
-2. **One typed `CodeQueryResult`** (workspace identity, revision, fingerprint, per-relation origin and staleness) serialised by the CLI, a future read-only agent tool and children; it has no field for model-derived relations (CIX-11). It replaces, rather than adds to, the four parked IRs.
+2. **One typed `CodeQueryResult`** (workspace identity, revision, fingerprint, per-relation origin and staleness), an evolution of `omp-kb`'s `Query`. Today `Query<'a>` derives only `Serialize` and borrows `revision`, `fingerprint` and `query` from the `Index` (`crates/kb/src/graph.rs:114-123`), so a child or a tool cannot deserialise it. `CodeQueryResult` owns its data and derives `Serialize` and `Deserialize`; the CLI, a future read-only agent tool and children use that one type. It has no field for model-derived relations (CIX-11). It replaces the `QueryIR` job (the owner's `QueryIR`, called `CodeQueryIR` in the cards) and nothing else. The other names of the owner's chain are not replaced by it; each keeps the type named here:
+   - `CodeIR`: not a new type. `omp-kb::Index` (`crates/kb/src/graph.rs:83`) and `omp-ast` (`SummaryResult`, `crates/ast/src/summary.rs:73`); SCIP producers at `crates/kb/src/producer.rs:57-76`, tree-sitter symbols at `crates/kb/src/graph/syntax.rs:75`.
+   - `DecisionIR`: not a new type. `ApprovalDecision` (`crates/contract/src/approvals.rs:193`) and the ADR 0053 judge verdict (`Accept`, `Reject`, `NeedsHuman`; ADR 0053 D1 and D4).
+   - `ChangeIR`: not a new type. `Repo` (`crates/vcs/src/lib.rs:57`), `DiffOptions` (`crates/vcs/src/types.rs:151`), `HunkSelection` (`crates/vcs/src/types.rs:221`), `merge_worktree` (`crates/envd/src/workspace/operations.rs:812`) and `ChangeRequest` (`crates/forge/src/change.rs:63`). It becomes a type only when two crates must exchange a structure no existing artifact carries (card note, [deliverable 11](../research/gateway-capabilities/11-code-intelligence-and-scip-assessment.md) `:233`).
+   - `VerificationIR`: a real type, but not this one: `CodeQueryResult` describes code relations, not test or CI results. It is defined inside ADR 0053 (section "VerificationIR (owner answer 2026-12-03, OQ-17)").
+   - `ReviewIR`: a real type in its own record, `docs/adr/0082-review-session-and-findings.md` (proposed).
 3. **Provenance is a contract on every relation**: authoritative (from a SCIP producer), syntactic (tree-sitter) or associative (advisory), and semantic or associative results never carry authority (CIX-05, CIX-10).
 4. A read-only query surface for agents is added only on top of (1) and (2) (CIX-02).
 
 ## Consequences
 
-Children share one index without needing `.git`; stale bases are refused or flagged as `RevisionChangedDuringProducers` is today; authoritative symbol relationships never come from embeddings, text matching or an LLM. No SCIP exporter, Glean or Tantivy is introduced (CIX-04, CIX-08, CIX-09).
+Children share one index without needing `.git`; stale bases are refused or flagged as `RevisionChangedDuringProducers` is today; authoritative symbol relationships never come from embeddings, text matching or an LLM. No SCIP exporter, Glean or Tantivy is introduced (CIX-04, CIX-08, CIX-09). The type replaces one name, not four. `omp-kb` has one importer outside its own crate today, `crates/app/src/kb_cmd.rs:8` (the `omp kb` command; the standalone binary is the other caller), so making `Query` owned and deserialisable changes a surface only the CLI reads. Three of the owner's names (`CodeIR`, `DecisionIR`, `ChangeIR`) get no new type, so no contract is added without a consumer; adding one later needs a new owner decision. The cost is two more decisions outside this record, `VerificationIR` in ADR 0053 and `ReviewIR` in ADR 0082, neither accepted; until they are, those two names have no type.
 
 ## Alternatives considered
 
-Each child runs `omp kb update` (needs `.git`, repeats minutes of producer work). Copying `.git` into every view (excluded by ADR 0007). One global index server (a second control plane, ADR 0006). Building the four IRs as new layers (CIX-12).
+Each child runs `omp kb update` (needs `.git`, repeats minutes of producer work). Copying `.git` into every view (excluded by ADR 0007). One global index server (a second control plane, ADR 0006). Building the four IRs as new layers (CIX-12). Options compared in [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) section 3. (A) Existing types and ad hoc JSON for every name: not chosen, because JSON read by a tool and by children breaks when the shape changes. (B) One result type for all the names, which is what this record's first Decision 2 said: not chosen, because it mixes test evidence with code queries and leaves `DecisionIR` and `ReviewIR` uncovered. (C) One `CodeQueryResult`, existing types for three names and a real type each for `VerificationIR` and `ReviewIR`: accepted by the owner on 2026-12-03.
 
 ## Acceptance (from the cards)
 
-Two children created at snapshot S receive the same index digest; a child edit never changes the parent's index; a query in a child names its base snapshot, overlay file count and whether any overlay file is `syntactic`; one crate-owned type is serialised by the CLI and a tool with golden tests.
+Two children created at snapshot S receive the same index digest; a child edit never changes the parent's index; a query in a child names its base snapshot, overlay file count and whether any overlay file is `syntactic`; one crate-owned type is serialised by the CLI and a tool with golden tests. Added with the 2026-12-03 rewrite (not from a card): `CodeQueryResult` has no borrowed lifetime and derives `Serialize` and `Deserialize`, and a test deserialises the CLI's output as a child or a tool would.
 
 ## Owner questions
 
-O1. Do the four IR names mean types you intend to build (OQ-17)? O2. Approve a read-only agent query surface.
+O1. Do the four IR names mean types you intend to build (OQ-17)? **Answered 2026-12-03: the owner accepts the combination in `docs/research/oq-17-ir-comparison.md`.** The owner's chain has six names: CodeIR, QueryIR (called CodeQueryIR here), DecisionIR, ChangeIR, ReviewIR, VerificationIR. CodeIR, DecisionIR and ChangeIR are NOT new types (existing `omp-kb` and `omp-ast`; `ApprovalDecision` and the ADR 0053 judge; `vcs`, `merge_worktree` and `ChangeRequest`). QueryIR becomes `CodeQueryResult`, an evolution of `omp-kb`'s `Query`. VerificationIR becomes a real type inside ADR 0053. ReviewIR becomes a real type in its own ADR. This narrows Decision 2, which says the result replaces all four: the decision text must be rewritten to match. O2. Approve a read-only agent query surface. **Open.**
 
 ## References
 
