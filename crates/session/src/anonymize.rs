@@ -57,8 +57,10 @@ pub const REVIEW_NOTE: &str = "This export was anonymized by fixed rules. The re
 /// Entry labels chosen by code. They are kept; any other label becomes a
 /// placeholder.
 ///
-/// A test fails when a label literal given to `Str::new_static` in
-/// `crates/session/src` is missing here.
+/// A test fails when a label built in `crates/session/src`, as a literal, a
+/// constant or a `format!`, is missing here. The test is
+/// `every_label_and_tag_built_in_session_source_has_a_rule` in
+/// `crates/session/tests/anonymize.rs`.
 pub const KNOWN_LABELS: &[&str] = &[
 	"con.remove",
 	"con.write",
@@ -71,6 +73,23 @@ pub const KNOWN_LABELS: &[&str] = &[
 	"session.exit.acknowledge",
 	"session.switch",
 	"skill.prompt",
+];
+
+/// Custom tags chosen by code, kept as `tool:<name>`, the journal's form of a
+/// custom tag. Any other custom tag is opaque. `todo` is listed because a
+/// custom `todo` is a different tag from `KnownTag::Todo`.
+pub const KNOWN_TAGS: &[&str] = &[
+	"active-tool",
+	"checkpoint",
+	"deferred-activation",
+	"entry",
+	"foreign-artifact",
+	"plan-mode",
+	"session-exit",
+	"session-transitions",
+	"todo",
+	"tool-roster",
+	"turn-counter",
 ];
 
 /// Keys of a tool result or update that are kept as written. Any other key
@@ -786,9 +805,14 @@ impl Export<'_> {
 		Value::Object(out)
 	}
 
+	/// A known tag keeps its name. A custom tag keeps `tool:<name>` only when
+	/// [`KNOWN_TAGS`] holds the name; any other custom tag is opaque.
 	fn tag(tag: &Tag) -> String {
 		match tag {
 			Tag::Known(known) => <&'static str>::from(*known).to_owned(),
+			Tag::Custom(name) if KNOWN_TAGS.contains(&name.as_str()) => {
+				format!("tool:{}", name.as_str())
+			},
 			Tag::Custom(_) => OPAQUE.to_owned(),
 		}
 	}

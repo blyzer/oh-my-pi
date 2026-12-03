@@ -5,10 +5,14 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use omp_ast::{
+	SupportLang,
+	ops::{collect_matches, compile_pattern, resolve_strictness},
+};
 use omp_core::Str;
 use omp_dom::PropId;
 use omp_journal::{Entry, Kind, KindName};
-use omp_session::anonymize::{Anonymizer, KNOWN_LABELS, OPAQUE, REVIEW_NOTE};
+use omp_session::anonymize::{Anonymizer, KNOWN_LABELS, KNOWN_TAGS, OPAQUE, REVIEW_NOTE};
 use serde_json::{Value, json};
 
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -435,58 +439,381 @@ fn typed_data_payload_goes_through_its_rules() {
 	);
 }
 
-/// Returns every `label: Some(Str::new_static("..."))` literal outside test
-/// modules.
-fn label_literals(text: &str) -> Vec<String> {
-	const NEEDLE: &str = "label: Some(Str::new_static(\"";
-	let code = without_test_modules(text);
-	let code = code.as_str();
-	let mut out = Vec::new();
-	let mut rest = code;
-	while let Some(start) = rest.find(NEEDLE) {
-		let after = &rest[start + NEEDLE.len()..];
-		let Some(end) = after.find('"') else { break };
-		out.push(after[..end].to_owned());
-		rest = &after[end..];
-	}
-	out
+/// A label or a tag that a journal construct puts in the session tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+	/// The `label` of a journal entry or of a transaction.
+	Label,
+	/// A custom tag of a session-tree node.
+	Tag,
 }
 
-/// Returns `text` with every `#[cfg(test)] mod ... { ... }` block removed, so
-/// only production source feeds the label scan.
-fn without_test_modules(text: &str) -> String {
+/// One syntax form that builds a label or a tag, matched through `omp-ast`.
+struct Form {
+	site:     Site,
+	context:  &'static str,
+	selector: Option<&'static str>,
+}
+
+/// Every syntax form that builds a label or a tag. A form that only passes a
+/// value on is listed in `PASSED_ON` instead.
+const FORMS: &[Form] = &[
+	Form {
+		site:     Site::Label,
+		context:  "fn f() { S { label: $V }; }",
+		selector: Some("field_initializer"),
+	},
+	Form {
+		site:     Site::Label,
+		context:  "fn f() { S { label }; }",
+		selector: Some("shorthand_field_initializer"),
+	},
+	Form { site: Site::Label, context: "$R.commit($K, $B, $V, $P, $D)", selector: None },
+	Form { site: Site::Tag, context: "Tag::Custom($V)", selector: None },
+	Form { site: Site::Tag, context: "insert_root($D, $T, $V)", selector: None },
+	Form { site: Site::Tag, context: "insert_root_with($D, $T, $V, $$$R)", selector: None },
+];
+
+/// Values that a form passes on rather than builds, as (file under `src`,
+/// expression, where the value is built). Each one is covered because its
+/// origin is a scanned site or a default-deny rule of the anonymizer.
+const PASSED_ON: &[(&str, &str, &str)] = &[
+	("session.rs", "label", "the `label` of `commit`; its callers are scanned"),
+	("session.rs", "txn.label", "a transaction's label, built by its caller at a scanned site"),
+	("fold.rs", "entry.label", "a journal entry's label, written at a scanned site"),
+	(
+		"fold.rs",
+		"payload.name",
+		"a tool name from a payload; a custom tag is kept only from KNOWN_TAGS",
+	),
+	(
+		"components/lifecycle.rs",
+		"tag",
+		"the `tag` of `insert_root` and `insert_root_with`; their call sites are scanned",
+	),
+];
+
+/// Returns `text` ready for the scan: `vec![` becomes `[` at the same width, so
+/// the struct literals inside a macro parse, and every `#[cfg(test)] mod` is
+/// blanked with its line breaks kept, so line numbers stay true.
+fn production(text: &str) -> String {
 	const MARKER: &str = "#[cfg(test)]";
-	let mut out = String::new();
-	let mut rest = text;
+	let text = text.replace("vec![", "    [");
+	let mut out = String::with_capacity(text.len());
+	let mut rest = text.as_str();
 	while let Some(start) = rest.find(MARKER) {
-		out.push_str(&rest[..start]);
-		let after_marker = &rest[start + MARKER.len()..];
-		let after = after_marker.trim_start();
-		if !after.starts_with("mod ") {
-			out.push_str(MARKER);
-			rest = after_marker;
+		let after = &rest[start + MARKER.len()..];
+		let body = after.trim_start();
+		if !body.starts_with("mod ") {
+			out.push_str(&rest[..start + MARKER.len()]);
+			rest = after;
 			continue;
 		}
-		let Some(open) = after.find('{') else { break };
+		let Some(open) = body.find('{') else { break };
 		let mut depth = 0_usize;
-		let mut end = after.len();
-		for (index, byte) in after.bytes().enumerate().skip(open) {
+		let mut close = body.len();
+		for (index, byte) in body.bytes().enumerate().skip(open) {
 			match byte {
 				b'{' => depth += 1,
 				b'}' => {
 					depth -= 1;
 					if depth == 0 {
-						end = index + 1;
+						close = index + 1;
 						break;
 					}
 				},
 				_ => {},
 			}
 		}
-		rest = &after[end..];
+		let block_end = rest.len() - body.len() + close;
+		out.push_str(&rest[..start]);
+		out.extend(
+			rest[start..block_end]
+				.chars()
+				.map(|ch| if ch == '\n' { '\n' } else { ' ' }),
+		);
+		rest = &rest[block_end..];
 	}
 	out.push_str(rest);
 	out
+}
+
+/// One match of a form: its line, its text and the text bound to each
+/// metavariable, keyed by its name without the `$`.
+struct Hit {
+	line:  usize,
+	text:  String,
+	binds: Vec<(String, String)>,
+}
+
+impl Hit {
+	fn bind(&self, name: &str) -> Option<&str> {
+		self
+			.binds
+			.iter()
+			.find(|(key, _)| key == name)
+			.map(|(_, value)| value.as_str())
+	}
+}
+
+/// Matches `context` (with `selector`) against `text` and returns every hit.
+fn hits(text: &str, context: &str, selector: Option<&str>) -> Vec<Hit> {
+	let pattern = compile_pattern(context, selector, &resolve_strictness(None), SupportLang::Rust)
+		.expect("the scan pattern compiles");
+	collect_matches(text, SupportLang::Rust, std::slice::from_ref(&pattern))
+		.into_iter()
+		.map(|found| Hit {
+			line:  found.line,
+			text:  found.text.as_str().to_owned(),
+			binds: found
+				.bindings
+				.iter()
+				.map(|binding| {
+					let name = binding.name.as_str().trim_start_matches('$');
+					(name.to_owned(), binding.value.as_str().to_owned())
+				})
+				.collect(),
+		})
+		.collect()
+}
+
+/// A `const` in one file, for a label or tag that is passed by name.
+struct Const {
+	file:  String,
+	name:  String,
+	value: String,
+}
+
+fn constants(files: &[(String, String)]) -> Vec<Const> {
+	let mut out = Vec::new();
+	for (file, text) in files {
+		for context in
+			["const $N: $T = $V;", "pub const $N: $T = $V;", "pub(crate) const $N: $T = $V;"]
+		{
+			for hit in hits(text, context, None) {
+				if let (Some(name), Some(value)) = (hit.bind("N"), hit.bind("V")) {
+					out.push(Const {
+						file:  file.clone(),
+						name:  name.to_owned(),
+						value: value.to_owned(),
+					});
+				}
+			}
+		}
+	}
+	out
+}
+
+/// The text of a plain string literal, without its quotes.
+fn literal(text: &str) -> Option<&str> {
+	text
+		.strip_prefix('"')?
+		.strip_suffix('"')
+		.filter(|inner| !inner.contains(['"', '\\']))
+}
+
+/// The string value of the constant `name` as `file` sees it: its own file's
+/// declaration, else the one declaration in the scanned source.
+fn constant(consts: &[Const], file: &str, name: &str) -> Option<String> {
+	let own: Vec<&Const> = consts
+		.iter()
+		.filter(|item| item.file == file && item.name == name)
+		.collect();
+	let named: Vec<&Const> = if own.is_empty() {
+		consts.iter().filter(|item| item.name == name).collect()
+	} else {
+		own
+	};
+	let mut values: Vec<&str> = named
+		.iter()
+		.filter_map(|item| literal(&item.value))
+		.collect();
+	values.sort_unstable();
+	values.dedup();
+	match values.as_slice() {
+		[only] => Some((*only).to_owned()),
+		_ => None,
+	}
+}
+
+/// Strips the wrappers that keep a label or tag the same: `Some`, the `Str`
+/// constructors, `String::from`, `&` and `.clone()`.
+fn peel(expr: &str) -> &str {
+	let mut expr = expr.trim();
+	loop {
+		let inner = ["Some", "Str::new_static", "Str::new", "Str::from", "String::from"]
+			.into_iter()
+			.find_map(|name| call_inside(expr, name))
+			.or_else(|| expr.strip_suffix(".clone()"))
+			.or_else(|| expr.strip_prefix('&'));
+		match inner {
+			Some(inner) => expr = inner.trim(),
+			None => return expr,
+		}
+	}
+}
+
+/// The argument of `name(...)` when the call's parentheses close at the end.
+fn call_inside<'a>(expr: &'a str, name: &str) -> Option<&'a str> {
+	let inner = expr
+		.strip_prefix(name)?
+		.strip_prefix('(')?
+		.strip_suffix(')')?;
+	let mut depth = 0_usize;
+	for byte in inner.bytes() {
+		match byte {
+			b'(' => depth += 1,
+			b')' if depth == 0 => return None,
+			b')' => depth -= 1,
+			_ => {},
+		}
+	}
+	(depth == 0).then_some(inner)
+}
+
+/// What a label or tag argument is: nothing, a string literal, a name, or a
+/// value built at run time.
+enum Shape<'a> {
+	Absent,
+	Literal(&'a str),
+	Named(&'a str),
+	Built,
+}
+
+fn shape(expr: &str) -> Shape<'_> {
+	let inner = peel(expr);
+	if inner.is_empty() || inner == "None" {
+		Shape::Absent
+	} else if let Some(text) = literal(inner) {
+		Shape::Literal(text)
+	} else if inner
+		.chars()
+		.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+	{
+		Shape::Named(inner)
+	} else {
+		Shape::Built
+	}
+}
+
+fn is_constant(name: &str) -> bool {
+	name
+		.chars()
+		.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+/// The problem with a literal that its closed table does not hold, if any.
+fn rule(site: Site, text: &str) -> Option<String> {
+	match site {
+		Site::Label if !KNOWN_LABELS.contains(&text) => {
+			Some(format!("`{text}` is not in KNOWN_LABELS, so it has no anonymizer rule"))
+		},
+		Site::Tag if !KNOWN_TAGS.contains(&text) => {
+			Some(format!("`{text}` is not in KNOWN_TAGS, so it has no anonymizer rule"))
+		},
+		_ => None,
+	}
+}
+
+/// One construct that puts a label or a tag in the session tree, and its value
+/// when the scan can read it.
+struct Found {
+	site:  Site,
+	value: Option<String>,
+}
+
+/// Finds every construct that builds a label or a tag in `files` (each a path
+/// under `src` and its text). Returns the constructs and one problem for each
+/// that no anonymizer rule covers.
+fn scan(files: &[(String, String)]) -> (Vec<Found>, Vec<String>) {
+	let files: Vec<(String, String)> = files
+		.iter()
+		.map(|(file, text)| (file.clone(), production(text)))
+		.collect();
+	let consts = constants(&files);
+	let mut found = Vec::new();
+	let mut problems = Vec::new();
+	let mut passed = [false; PASSED_ON.len()];
+	for (file, text) in &files {
+		let file = file.as_str();
+		for form in FORMS {
+			for hit in hits(text, form.context, form.selector) {
+				let expr = hit
+					.bind("V")
+					.map_or_else(|| hit.text.clone(), str::to_owned);
+				let (value, problem) = match shape(&expr) {
+					Shape::Absent => continue,
+					Shape::Literal(literal_text) => {
+						(Some(literal_text.to_owned()), rule(form.site, literal_text))
+					},
+					Shape::Named(name) if is_constant(name) => match constant(&consts, file, name) {
+						Some(value) => {
+							let problem = rule(form.site, &value);
+							(Some(value), problem)
+						},
+						None => (
+							None,
+							Some(format!(
+								"constant `{name}` has no single string value in the scanned source"
+							)),
+						),
+					},
+					Shape::Named(name) => {
+						match PASSED_ON
+							.iter()
+							.position(|(from, origin, _)| *from == file && *origin == name)
+						{
+							Some(index) => {
+								passed[index] = true;
+								(None, None)
+							},
+							None => (
+								None,
+								Some(format!(
+									"passes `{name}` on, and PASSED_ON does not list where it is built"
+								)),
+							),
+						}
+					},
+					Shape::Built => {
+						(None, Some("built at run time, so no closed table can hold it".to_owned()))
+					},
+				};
+				if let Some(problem) = problem {
+					problems.push(format!("{file}:{}: {:?} `{expr}`: {problem}", hit.line, form.site));
+				}
+				found.push(Found { site: form.site, value });
+			}
+		}
+	}
+	for (index, (origin_file, origin, _)) in PASSED_ON.iter().enumerate() {
+		let scanned = files.iter().any(|(name, _)| name.as_str() == *origin_file);
+		if scanned && !passed[index] {
+			problems
+				.push(format!("{origin_file}: `{origin}` is in PASSED_ON but matches no construct"));
+		}
+	}
+	(found, problems)
+}
+
+/// Every `.rs` file under `crates/session/src`, as its path under `src` and its
+/// text.
+fn source_files() -> Vec<(String, String)> {
+	let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	let mut paths = Vec::new();
+	rust_files(&src, &mut paths);
+	paths.sort();
+	paths
+		.into_iter()
+		.map(|path| {
+			let name = path
+				.strip_prefix(&src)
+				.expect("a file under src")
+				.to_string_lossy()
+				.replace('\\', "/");
+			(name, fs::read_to_string(&path).expect("read source file"))
+		})
+		.collect()
 }
 
 #[test]
@@ -495,7 +822,9 @@ fn label_scan_skips_only_test_modules() {
 	            }\n#[cfg(test)]\nmod tests { fn t() { Txn { label: \
 	            Some(Str::new_static(\"test.only\")) }; } }\nfn b() { Txn { label: \
 	            Some(Str::new_static(\"live.two\")), ops } }";
-	assert_eq!(label_literals(text), vec!["live.one".to_owned(), "live.two".to_owned()]);
+	let (found, _) = scan(&[("fixture.rs".to_owned(), text.to_owned())]);
+	let values: Vec<Option<&str>> = found.iter().map(|site| site.value.as_deref()).collect();
+	assert_eq!(values, [Some("live.one"), Some("live.two")]);
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -510,22 +839,68 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn every_label_literal_in_session_source_has_a_rule() {
-	let mut files = Vec::new();
-	rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-	let mut found = 0_usize;
-	let mut missing = Vec::new();
-	for file in files {
-		let text = fs::read_to_string(&file).expect("read source file");
-		for literal in label_literals(&text) {
-			found += 1;
-			if !KNOWN_LABELS.contains(&literal.as_str()) {
-				missing.push(format!("{}: {literal}", file.display()));
-			}
-		}
+fn custom_tags_are_kept_only_from_known_tags() {
+	let tagged = |tag: &str| ops(&json!([["ins", 1, null, { "tag": tag }]]));
+	for kept in ["tool:session-exit", "tool:checkpoint", "tool:todo"] {
+		assert_eq!(tagged(kept), json!([["ins", 1, null, { "tag": kept }]]), "{kept}");
 	}
-	assert!(found > 0, "the label scan found no literals; the needle is stale");
-	assert!(missing.is_empty(), "labels without an anonymizer rule: {missing:?}");
+	assert_eq!(tagged("tool:secret-widget"), json!([["ins", 1, null, { "tag": OPAQUE }]]));
+	assert_eq!(tagged("todo"), json!([["ins", 1, null, { "tag": "todo" }]]));
+}
+
+#[test]
+fn label_and_tag_scan_reads_constants_and_flags_the_rest() {
+	let text = "const KEPT: &str = \"session.switch\";\nconst SECRET: &str = \"secret.label\";\nfn \
+	            a() -> Txn { Txn { cause, label: Some(Str::new_static(KEPT)), ops } }\nfn b() -> \
+	            Txn { Txn { cause, label: Some(Str::new_static(SECRET)), ops } }\nfn c(n: u8) -> \
+	            Txn { Txn { cause, label: Some(Str::new(format!(\"step {n}\"))), ops } }\nfn d() \
+	            -> Tag { Tag::Custom(Str::new_static(\"secret-tag\")) }\nfn e() -> Tag { \
+	            Tag::Custom(Str::new_static(\"entry\")) }\n";
+	let (found, problems) = scan(&[("fixture.rs".to_owned(), text.to_owned())]);
+	let values: Vec<Option<&str>> = found.iter().map(|site| site.value.as_deref()).collect();
+	assert_eq!(values, [
+		Some("session.switch"),
+		Some("secret.label"),
+		None,
+		Some("secret-tag"),
+		Some("entry")
+	]);
+	assert_eq!(problems.len(), 3, "{problems:#?}");
+	assert!(
+		problems
+			.iter()
+			.any(|problem| problem.contains("secret.label")),
+		"{problems:#?}"
+	);
+	assert!(
+		problems
+			.iter()
+			.any(|problem| problem.contains("built at run time")),
+		"{problems:#?}"
+	);
+	assert!(
+		problems
+			.iter()
+			.any(|problem| problem.contains("secret-tag")),
+		"{problems:#?}"
+	);
+}
+
+/// Label and tag sites in `crates/session/src` at this commit. A new site needs
+/// a rule, and these counts change with it.
+const SITE_COUNTS: (usize, usize) = (16, 16);
+
+#[test]
+fn every_label_and_tag_built_in_session_source_has_a_rule() {
+	let (found, problems) = scan(&source_files());
+	let labels = found.iter().filter(|site| site.site == Site::Label).count();
+	let tags = found.iter().filter(|site| site.site == Site::Tag).count();
+	assert!(problems.is_empty(), "constructs with no anonymizer rule: {problems:#?}");
+	assert_eq!(
+		(labels, tags),
+		SITE_COUNTS,
+		"a label or tag site was added or removed: give it a rule and update SITE_COUNTS"
+	);
 }
 
 #[test]
