@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const BY: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-const BUILTIN: &[&str] = &["bash", "read"];
+/// Names the caller keeps: the tool roster and the model catalog.
+const BUILTIN: &[&str] =
+	&["bash", "read", "anthropic", "claude", "claude-opus-4", "anthropic/claude-opus-4"];
 
 fn anonymizer() -> Anonymizer {
 	Anonymizer::new(BUILTIN.iter().copied())
@@ -47,8 +49,18 @@ fn hex(byte: &str) -> String {
 	byte.repeat(32)
 }
 
+/// The wire name of one property.
+fn prop(id: PropId) -> &'static str {
+	id.into()
+}
+
+/// The marker of a single-line text of at most 16 chars.
+fn short_marker(index: usize) -> String {
+	format!("[redacted #{index}: up to 16 chars, up to 1 lines]")
+}
+
 #[test]
-fn envelope_keeps_ids_and_known_kind() {
+fn envelope_tokenizes_entry_ids_and_keeps_known_kind() {
 	let out = anonymizer().entry(&entry(
 		Kind::known(KindName::Journal),
 		Some("session.switch"),
@@ -57,14 +69,33 @@ fn envelope_keeps_ids_and_known_kind() {
 	assert_eq!(
 		out,
 		json!({
-			"id": ID,
+			"id": "id_1",
 			"kind": "journal@1",
-			"by": BY,
+			"by": "id_2",
 			"prior": null,
 			"label": "session.switch",
 			"data": { "version": 1 },
 		})
 	);
+}
+
+#[test]
+fn entry_ids_share_tokens_with_their_references() {
+	let mut anonymizer = anonymizer();
+	let first = anonymizer.entry(&known(KindName::TurnStart, &json!({})));
+	let mut next = known(
+		KindName::Compaction,
+		&json!({ "summary": { "h": hex("ab"), "n": 1 }, "boundary": ID }),
+	);
+	next.prior = Some(ID.parse().expect("valid entry id"));
+	let second = anonymizer.entry(&next);
+	assert_eq!(first["id"], "id_1");
+	assert_eq!(first["by"], "id_2");
+	assert_eq!(second["id"], "id_1");
+	assert_eq!(second["prior"], "id_1");
+	assert_eq!(second["data"]["boundary"], "id_1");
+	let text = format!("{first}{second}");
+	assert!(!text.contains(ID) && !text.contains(BY), "{text}");
 }
 
 #[test]
@@ -81,7 +112,6 @@ fn golden_output_per_kind() {
 			json!({
 				"version": 1,
 				"cwd": "/seg_1/seg_2/seg_3",
-				"created": "2026-12-03T10:00:00Z",
 				"key_4": OPAQUE,
 			}),
 		),
@@ -95,7 +125,7 @@ fn golden_output_per_kind() {
 				"key": "submit-7",
 			}),
 			json!({
-				"text": "[redacted #1: 11 chars, 2 lines]",
+				"text": "[redacted #1: up to 16 chars, up to 2 lines]",
 				"attachments": [{ "n": 5, "mime": "image/png" }],
 				"author": "id_2",
 				"key": "id_3",
@@ -114,7 +144,7 @@ fn golden_output_per_kind() {
 				"op": "append",
 				"node": 9,
 				"prop": "text",
-				"text": "[redacted #1: 5 chars, 1 lines]",
+				"text": short_marker(1),
 			}),
 		),
 		(
@@ -135,7 +165,7 @@ fn golden_output_per_kind() {
 			json!({
 				"name": "id_1",
 				"rev": 1,
-				"call_id": "call_1",
+				"call_id": "id_2",
 				"i": OPAQUE,
 				"args": OPAQUE,
 				"sid": 2,
@@ -162,21 +192,21 @@ fn golden_output_per_kind() {
 		(
 			KindName::TurnReceipt,
 			json!({
-				"tokens_in": 10,
+				"tokens_in": 12_345,
 				"tokens_out": 20,
-				"cost_nano_usd": 30,
+				"cost_nano_usd": 98_765,
 				"identity": { "role": "primary", "provider": "anthropic", "model": "claude" },
 				"recoveries": [
 					{ "attempt": 1, "kind": "json_repair", "rule": "r1", "input_bytes": 5, "steps": 2 }
 				],
 			}),
 			json!({
-				"tokens_in": 10,
+				"tokens_in": 12_000,
 				"tokens_out": 20,
-				"cost_nano_usd": 30,
+				"cost_nano_usd": 98_000,
 				"identity": { "role": "primary", "provider": "anthropic", "model": "claude" },
 				"recoveries": [
-					{ "attempt": 1, "kind": "json_repair", "rule": "r1", "input_bytes": 5, "steps": 2 }
+					{ "attempt": 1, "kind": "json_repair", "rule": "id_1", "input_bytes": 5, "steps": 2 }
 				],
 			}),
 		),
@@ -201,10 +231,10 @@ fn golden_output_per_kind() {
 						"tag": "user",
 						"props": [
 							["status", "done"],
-							["text", "[redacted #1: 5 chars, 1 lines]"],
+							["text", short_marker(1)],
 							["key_2", OPAQUE],
 						],
-						"content": "[redacted #3: 4 chars, 1 lines]",
+						"content": short_marker(3),
 					}],
 					["set", 2, "path", "/seg_4/seg_5/seg_6.rs"],
 					["mv", 3, 1, null],
@@ -218,7 +248,7 @@ fn golden_output_per_kind() {
 			json!({
 				"summary": { "h": hex("ef"), "n": 100 },
 				"boundary": ID,
-				"method": "llm",
+				"method": "handoff",
 				"tokens_before": 1000,
 				"tokens_after": 100,
 				"warning": "careful now",
@@ -226,11 +256,11 @@ fn golden_output_per_kind() {
 			}),
 			json!({
 				"summary": { "n": 100 },
-				"boundary": ID,
-				"method": "llm",
+				"boundary": "id_1",
+				"method": "handoff",
 				"tokens_before": 1000,
 				"tokens_after": 100,
-				"warning": "[redacted #1: 11 chars, 1 lines]",
+				"warning": short_marker(2),
 				"frames": [{ "n": 3, "mime": "image/png" }],
 			}),
 		),
@@ -250,86 +280,91 @@ fn builtin_tool_names_are_kept() {
 	assert_eq!(out["name"], "bash");
 }
 
-/// What a `set` of `"alice"` and of `7` becomes under each property rule.
+/// What a `set` of `"alice"` and of `12345` becomes under each property
+/// rule.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
-	/// Identifier rule: both kept.
-	Keep,
-	/// Tokenized string, number kept.
+	/// A closed table: the given value is kept, `"alice"` is tokenized and
+	/// the number keeps two significant digits.
+	Closed(&'static str),
+	/// Tokenized string, number with two significant digits.
 	Token,
-	/// Text marker, number kept.
+	/// A structural integer: the string is opaque, the number exact.
+	Exact,
+	/// Text marker, number with two significant digits.
 	Text,
-	/// Mock path, number kept.
+	/// Mock path, number with two significant digits.
 	Path,
-	/// The string has the wrong shape for the rule, number kept.
+	/// The string has the wrong shape for the rule; number with two
+	/// significant digits.
 	Shape,
 	/// Both opaque.
 	Opaque,
 }
 
 const PROP_GOLDEN: &[(PropId, Expect)] = &[
-	(PropId::Id, Expect::Keep),
-	(PropId::Status, Expect::Keep),
-	(PropId::Rev, Expect::Keep),
+	(PropId::Id, Expect::Token),
+	(PropId::Status, Expect::Closed("running")),
+	(PropId::Rev, Expect::Exact),
 	(PropId::I, Expect::Opaque),
-	(PropId::Severity, Expect::Keep),
-	(PropId::Model, Expect::Keep),
-	(PropId::Provider, Expect::Keep),
-	(PropId::Route, Expect::Keep),
-	(PropId::StopReason, Expect::Keep),
+	(PropId::Severity, Expect::Closed("error")),
+	(PropId::Model, Expect::Closed("claude")),
+	(PropId::Provider, Expect::Closed("anthropic")),
+	(PropId::Route, Expect::Closed("anthropic/claude-opus-4")),
+	(PropId::StopReason, Expect::Closed("end_turn")),
 	(PropId::Text, Expect::Text),
 	(PropId::Thinking, Expect::Text),
-	(PropId::Name, Expect::Token),
-	(PropId::Kind, Expect::Keep),
-	(PropId::Engaged, Expect::Keep),
-	(PropId::Sid, Expect::Keep),
+	(PropId::Name, Expect::Closed("bash")),
+	(PropId::Kind, Expect::Closed("advisor")),
+	(PropId::Engaged, Expect::Shape),
+	(PropId::Sid, Expect::Exact),
 	(PropId::Path, Expect::Path),
-	(PropId::Lines, Expect::Keep),
-	(PropId::Cause, Expect::Keep),
+	(PropId::Lines, Expect::Shape),
+	(PropId::Cause, Expect::Token),
 	(PropId::Args, Expect::Opaque),
 	(PropId::Outcome, Expect::Opaque),
 	(PropId::Fault, Expect::Opaque),
 	(PropId::Data, Expect::Shape),
-	(PropId::CallId, Expect::Keep),
-	(PropId::TokensIn, Expect::Keep),
-	(PropId::TokensOut, Expect::Keep),
-	(PropId::CostNanoUsd, Expect::Keep),
-	(PropId::CacheRead, Expect::Keep),
-	(PropId::CacheWrite, Expect::Keep),
-	(PropId::TtftMs, Expect::Keep),
-	(PropId::DurationMs, Expect::Keep),
-	(PropId::PremiumRequests, Expect::Keep),
-	(PropId::Boundary, Expect::Keep),
+	(PropId::CallId, Expect::Token),
+	(PropId::TokensIn, Expect::Shape),
+	(PropId::TokensOut, Expect::Shape),
+	(PropId::CostNanoUsd, Expect::Shape),
+	(PropId::CacheRead, Expect::Shape),
+	(PropId::CacheWrite, Expect::Shape),
+	(PropId::TtftMs, Expect::Shape),
+	(PropId::DurationMs, Expect::Shape),
+	(PropId::PremiumRequests, Expect::Shape),
+	(PropId::Boundary, Expect::Token),
 	(PropId::Summary, Expect::Text),
-	(PropId::Method, Expect::Keep),
-	(PropId::TokensBefore, Expect::Keep),
-	(PropId::TokensAfter, Expect::Keep),
+	(PropId::Method, Expect::Closed("handoff")),
+	(PropId::TokensBefore, Expect::Shape),
+	(PropId::TokensAfter, Expect::Shape),
 	(PropId::Frames, Expect::Shape),
-	(PropId::FrameCount, Expect::Keep),
+	(PropId::FrameCount, Expect::Shape),
 	(PropId::Warning, Expect::Text),
 	(PropId::Author, Expect::Token),
-	(PropId::Synthetic, Expect::Keep),
-	(PropId::Turn, Expect::Keep),
-	(PropId::Order, Expect::Keep),
-	(PropId::Revision, Expect::Keep),
+	(PropId::Synthetic, Expect::Shape),
+	(PropId::Turn, Expect::Exact),
+	(PropId::Order, Expect::Exact),
+	(PropId::Revision, Expect::Exact),
 	(PropId::Detail, Expect::Text),
-	(PropId::Live, Expect::Keep),
-	(PropId::Bytes, Expect::Keep),
-	(PropId::Exit, Expect::Keep),
-	(PropId::Signal, Expect::Keep),
-	(PropId::Op, Expect::Keep),
-	(PropId::Until, Expect::Keep),
+	(PropId::Live, Expect::Shape),
+	(PropId::Bytes, Expect::Shape),
+	(PropId::Exit, Expect::Exact),
+	(PropId::Signal, Expect::Closed("SIGTERM")),
+	(PropId::Op, Expect::Token),
+	(PropId::Until, Expect::Opaque),
 	(PropId::Selector, Expect::Text),
 	(PropId::Value, Expect::Opaque),
 	(PropId::Label, Expect::Text),
-	(PropId::Usage, Expect::Keep),
-	(PropId::Mime, Expect::Keep),
+	(PropId::Usage, Expect::Exact),
+	(PropId::Mime, Expect::Closed("image/png")),
 	(PropId::Blob, Expect::Opaque),
-	(PropId::Truncated, Expect::Keep),
-	(PropId::Recovery, Expect::Keep),
-	(PropId::Continuation, Expect::Keep),
-	(PropId::Omitted, Expect::Keep),
-	(PropId::Unit, Expect::Keep),
+	(PropId::Truncated, Expect::Shape),
+	(PropId::Recovery, Expect::Path),
+	(PropId::Continuation, Expect::Text),
+	(PropId::Omitted, Expect::Shape),
+	(PropId::Unit, Expect::Closed("lines")),
 ];
 
 #[test]
@@ -341,16 +376,17 @@ fn golden_output_per_prop_id() {
 		};
 		let name: &'static str = prop.into();
 		let text = match expect {
-			Expect::Keep => json!("alice"),
-			Expect::Token => json!("id_1"),
-			Expect::Text => json!("[redacted #1: 5 chars, 1 lines]"),
+			Expect::Closed(_) | Expect::Token => json!("id_1"),
+			Expect::Text => json!(short_marker(1)),
 			Expect::Path => json!("seg_1"),
-			Expect::Shape | Expect::Opaque => json!(OPAQUE),
+			Expect::Exact | Expect::Shape | Expect::Opaque => json!(OPAQUE),
 		};
-		let number = if matches!(expect, Expect::Opaque) {
-			json!(OPAQUE)
-		} else {
-			json!(7)
+		let number = match expect {
+			Expect::Exact => json!(12_345),
+			Expect::Opaque => json!(OPAQUE),
+			Expect::Closed(_) | Expect::Token | Expect::Text | Expect::Path | Expect::Shape => {
+				json!(12_000)
+			},
 		};
 		assert_eq!(
 			ops(&json!([["set", 1, name, "alice"]])),
@@ -358,10 +394,17 @@ fn golden_output_per_prop_id() {
 			"string value of {prop}"
 		);
 		assert_eq!(
-			ops(&json!([["set", 1, name, 7]])),
+			ops(&json!([["set", 1, name, 12_345]])),
 			json!([["set", 1, name, number]]),
 			"number value of {prop}"
 		);
+		if let Expect::Closed(value) = expect {
+			assert_eq!(
+				ops(&json!([["set", 1, name, value]])),
+				json!([["set", 1, name, value]]),
+				"known value of {prop}"
+			);
+		}
 	}
 }
 
@@ -382,7 +425,7 @@ fn typed_data_payload_goes_through_its_rules() {
 			"tag": "user",
 			"props": [["data", { "files": [{
 				"path": "seg_1/seg_2.rs",
-				"content": "[redacted #3: 12 chars, 1 lines]",
+				"content": short_marker(3),
 				"state": "lines",
 				"line_count": 1,
 			}] }]],
@@ -491,7 +534,8 @@ fn labels_are_kept_only_from_the_table() {
 	let other = anonymizer.entry(&entry(Kind::known(KindName::Patch), Some("CANARY-LABEL"), data));
 	let none = anonymizer.entry(&entry(Kind::known(KindName::Patch), None, data));
 	assert_eq!(known["label"], "file.mention");
-	assert_eq!(other["label"], "label_1");
+	// Table indices 1 and 2 are the entry ids of the first entry.
+	assert_eq!(other["label"], "label_3");
 	assert_eq!(none["label"], Value::Null);
 }
 
@@ -531,7 +575,7 @@ fn unknown_payloads_and_fields_are_opaque() {
 	);
 	assert_eq!(
 		anonymized(KindName::MsgAssistantEnd, &json!({ "stop_reason": "x", "extra": "CANARY" })),
-		json!({ "stop_reason": "x", "key_1": OPAQUE })
+		json!({ "stop_reason": "id_1", "key_2": OPAQUE })
 	);
 	assert_eq!(anonymized(KindName::Patch, &json!({ "ops": [["bogus"]] }))["ops"], OPAQUE);
 	let out = anonymizer().entry(&entry(Kind::known(KindName::MsgUser), None, "not json"));
@@ -545,6 +589,8 @@ fn mock_paths_keep_structure_only() {
 		(r"C:\Users\alice\a.txt", r"C:\seg_1\seg_2\seg_3.txt"),
 		("~/../src/lib.rs:10-20", "~/../seg_1/seg_2.rs:10-20"),
 		(".env", "seg_1"),
+		("/tmp/report.alice", "/seg_1/seg_2"),
+		("notes/archive.tar.gz", "seg_1/seg_2.gz"),
 	] {
 		assert_eq!(anonymized(KindName::Journal, &json!({ "cwd": path }))["cwd"], expected, "{path}");
 	}
@@ -560,7 +606,11 @@ fn one_token_table_spans_entries() {
 	let first = anonymizer.entry(&entries[0]);
 	let second = anonymizer.entry(&entries[1]);
 	assert_eq!(first["data"]["cwd"], "/seg_1/seg_2/seg_3");
-	assert_eq!(second["data"]["ops"][0][3], "/seg_1/seg_2/seg_3/seg_4.rs");
+	// Table indices 4 and 5 are the entry ids, which both entries share.
+	assert_eq!(first["id"], "id_4");
+	assert_eq!(first["by"], "id_5");
+	assert_eq!(second["id"], "id_4");
+	assert_eq!(second["data"]["ops"][0][3], "/seg_1/seg_2/seg_3/seg_6.rs");
 }
 
 #[test]
@@ -645,7 +695,19 @@ fn canary_set_does_not_survive() {
 	for line in output.lines() {
 		serde_json::from_str::<Value>(line).expect("every output line is JSON");
 	}
-	for canary in ["CANARY", "alice", "Users", "work", "payroll", "secret", blob.as_str()] {
+	for canary in [
+		"CANARY",
+		"alice",
+		"Users",
+		"work",
+		"payroll",
+		"secret",
+		"2026-12-03",
+		"timestamp_ms",
+		ID,
+		BY,
+		blob.as_str(),
+	] {
 		assert!(!output.contains(canary), "{canary} survived:\n{output}");
 	}
 }
@@ -661,6 +723,117 @@ fn identifier_shaped_paths_are_tokenized() {
 	assert_eq!(out["route"], "id_2");
 	let text = out.to_string();
 	assert!(!text.contains("alice") && !text.contains("payroll"), "{text}");
+}
+
+/// Review finding 1: a value with the identifier shape is kept only from a
+/// closed table.
+#[test]
+fn identifier_shaped_personal_values_are_tokenized() {
+	assert_eq!(
+		anonymized(
+			KindName::MsgAssistantStart,
+			&json!({ "model": "alice@example.com", "provider": "alice-mbp.local", "route": "anthropic/claude-opus-4" }),
+		),
+		json!({ "model": "id_1", "provider": "id_2", "route": "anthropic/claude-opus-4" })
+	);
+	assert_eq!(
+		anonymized(KindName::MsgAssistantEnd, &json!({ "stop_reason": "\u{430}lice" }))
+			["stop_reason"],
+		"id_1"
+	);
+	let call = anonymized(
+		KindName::ToolCall,
+		&json!({ "name": "bash", "rev": 1, "call_id": "sk-live-0123456789abcdef" }),
+	);
+	assert_eq!(call["call_id"], "id_1");
+	assert_eq!(
+		anonymized(
+			KindName::TurnReceipt,
+			&json!({ "identity": { "role": "primary", "provider": "C:/secret", "model": "eyJhbGciOiJub25lIn0.e30.deadbeef" } }),
+		)["identity"],
+		json!({ "role": "primary", "provider": "id_1", "model": "id_2" })
+	);
+	assert_eq!(
+		ops(&json!([
+			["set", 1, prop(PropId::Status), "alice/secret"],
+			["set", 1, prop(PropId::Kind), "deadbeefdeadbeefdeadbeefdeadbeef"],
+			["set", 1, prop(PropId::Mime), "alice/secret"],
+		])),
+		json!([["set", 1, prop(PropId::Status), "id_1"], ["set", 1, prop(PropId::Kind), "id_2"], [
+			"set",
+			1,
+			prop(PropId::Mime),
+			"id_1"
+		],])
+	);
+}
+
+/// Review finding 3: a status key keeps only a known status or signal name.
+#[test]
+fn tool_status_keeps_only_known_names() {
+	assert_eq!(
+		anonymized(
+			KindName::ToolUpdate,
+			&json!({ "status": "alice@example.com", "signal": "SIGKILL", "exit_code": 137, "code": "ENOENT alice" }),
+		),
+		json!({ "status": "id_1", "signal": "SIGKILL", "exit_code": 137, "code": "id_2" })
+	);
+	assert_eq!(
+		anonymized(
+			KindName::ToolResult,
+			&json!({ "outcome": { "status": "failed", "exit": "TERM" } })
+		),
+		json!({ "outcome": { "status": "failed", "exit": "TERM" } })
+	);
+}
+
+/// Review finding 5: absolute times are dropped and numbers keep two
+/// significant digits, except structural integers.
+#[test]
+fn times_are_dropped_and_counts_keep_two_digits() {
+	assert_eq!(
+		anonymized(
+			KindName::TurnReceipt,
+			&json!({ "tokens_in": 123_456, "cost_nano_usd": 99, "duration_ms": 1_764_756_000_123_u64 }),
+		),
+		json!({ "tokens_in": 120_000, "cost_nano_usd": 99, "duration_ms": 1_700_000_000_000_u64 })
+	);
+	assert_eq!(
+		anonymized(KindName::Journal, &json!({ "version": 1, "created": "2026-12-03T10:00:00Z" })),
+		json!({ "version": 1 })
+	);
+	assert_eq!(
+		ops(&json!([
+			["set", 1, prop(PropId::Data), {
+				"direction": "incoming",
+				"body": "x",
+				"timestamp_ms": 1_764_756_000_123_u64,
+			}],
+			["set", 2, prop(PropId::Until), 1_764_756_000_123_u64],
+			["set", 3, prop(PropId::Turn), 12_345],
+		])),
+		json!([
+			["set", 1, prop(PropId::Data), { "direction": "incoming", "body": short_marker(1) }],
+			["set", 2, prop(PropId::Until), OPAQUE],
+			["set", 3, prop(PropId::Turn), 12_345],
+		])
+	);
+}
+
+/// Review finding 7: a marker gives a size class, not the exact length.
+#[test]
+fn text_markers_give_only_a_size_class() {
+	for (text, expected) in [
+		("pw", "[redacted #1: up to 16 chars, up to 1 lines]"),
+		("hunter2-hunter2!", "[redacted #1: up to 16 chars, up to 1 lines]"),
+		("a longer secret\nwith two lines", "[redacted #1: up to 32 chars, up to 2 lines]"),
+	] {
+		assert_eq!(
+			anonymized(KindName::MsgUser, &json!({ "text": text }))["text"],
+			expected,
+			"{text}"
+		);
+	}
 }
 
 #[test]
