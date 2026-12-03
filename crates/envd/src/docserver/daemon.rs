@@ -243,7 +243,8 @@ async fn run_with_shutdown(root: PathBuf, transport: Transport, options: ServeOp
 	let config = ServerConfig::new(root)?
 		.with_server_build(options.server_build)
 		.with_project_binaries(options.lsp.project_binaries)
-		.with_workspace_trust(options.workspace_trust);
+		.with_workspace_trust(options.workspace_trust)
+		.extend_protected_writes(&options.protected_writes);
 	let authority_lock = config.try_lock_authority()?;
 	let environment = Environment::new(config)?;
 	if options.lsp.enabled {
