@@ -50,12 +50,14 @@ use super::{
 };
 
 mod manifest;
+mod merge;
 mod view;
 
 #[cfg(test)]
 mod merge_tests;
 
 use manifest::{Kind, Recorder, Tree, encode_tree, parse_tree, view_base};
+pub use merge::{MergeOperation, MergePlan};
 use view::WalkedLink;
 
 const CAPTURE_MANIFEST_MAGIC: &[u8; 7] = b"OMPWS2\0";
@@ -203,6 +205,10 @@ pub struct WorktreeMerge {
 	/// The paths of the plans that committed before the apply stopped (ADR 0073
 	/// D6, O4). Always empty until S4.
 	pub committed_plans:   Vec<Str>,
+	/// The kind-typed operations the merge planned, in apply order (ADR 0073
+	/// D6). A conflict anywhere blocks the whole apply. Until S4 applies links
+	/// and directories, the apply writes the plan's file operations only.
+	pub plan:              MergePlan,
 }
 
 /// Environment-owned content-addressed workspace and worktree service.
@@ -910,12 +916,18 @@ impl WorkspaceOperations {
 				conflicts:         Vec::new(),
 				recovery_snapshot: None,
 				committed_plans:   Vec::new(),
+				plan:              MergePlan::default(),
 			});
 		}
 		let artifact = Some(self.write_manifest_diff(&base, &current, cancel)?);
 		let parent_snapshot = self.snapshot_at(self.inner.workspace.root(), &[], cancel)?;
 		let parent = self.load_manifest(&parent_snapshot.snapshot_id)?;
-		let (target, mut conflicts) = merge_target(&base, &parent, &current);
+		let merged = merge::merge_by_kind(&base, &parent, &current, merge::Roots {
+			parent: self.inner.workspace.root(),
+			child:  &record.root,
+		});
+		let target = merged.plan.file_target(&parent);
+		let mut conflicts = merged.conflicts;
 		let guard = kind_guard_conflicts(
 			&base,
 			&parent,
@@ -968,6 +980,7 @@ impl WorkspaceOperations {
 			conflicts,
 			recovery_snapshot: None,
 			committed_plans: Vec::new(),
+			plan: merged.plan,
 		})
 	}
 
@@ -1737,8 +1750,9 @@ fn create_detail(slot: Slot) -> Option<Str> {
 }
 
 /// Builds the D8 kind-guard conflicts (ADR 0073 D8, slice S1) for one merge. It
-/// runs after `merge_target` and before the Patch apply, and it skips every
-/// path `merge_target` already reported. A base file the child lacks is a
+/// runs after the typed merge (`merge::merge_by_kind`) and before the Patch
+/// apply, and it skips every path the typed merge already reported. A base
+/// file the child lacks is a
 /// delete only when its path is confirmed absent in the child root, which also
 /// covers a regular file hidden by the child's ignore rules (O8). A path the
 /// child writes needs a free slot in the parent root, so the apply never writes
@@ -1777,7 +1791,8 @@ fn kind_guard_conflicts(
 			continue;
 		}
 		if isolated.is_none() {
-			// merge_target plans a delete only while the parent still holds the base entry.
+			// The typed merge plans a delete only while the parent still holds the base
+			// entry.
 			if parent.entries.get(&path) != baseline {
 				continue;
 			}
@@ -1806,43 +1821,6 @@ fn kind_guard_conflicts(
 		}
 	}
 	conflicts
-}
-
-fn merge_target(
-	base: &Manifest,
-	parent: &Manifest,
-	child: &Manifest,
-) -> (Manifest, Vec<pb::WorkspaceConflict>) {
-	let paths = base
-		.entries
-		.keys()
-		.chain(child.entries.keys())
-		.cloned()
-		.collect::<BTreeSet<_>>();
-	let mut target = parent.clone();
-	let mut conflicts = Vec::new();
-	for path in paths {
-		let baseline = base.entries.get(&path);
-		let isolated = child.entries.get(&path);
-		if isolated == baseline {
-			continue;
-		}
-		let current = parent.entries.get(&path);
-		if current != baseline && current != isolated {
-			conflicts.push(workspace_conflict(
-				path,
-				pb::ConflictReason::PathChanged,
-				Some(sf!("parent and isolated workspace both changed relative to baseline")),
-			));
-			continue;
-		}
-		if let Some(entry) = isolated {
-			target.entries.insert(path, entry.clone());
-		} else {
-			target.entries.remove(&path);
-		}
-	}
-	(target, conflicts)
 }
 
 fn load_worktree_records(

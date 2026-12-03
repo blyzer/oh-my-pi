@@ -23,7 +23,7 @@ use super::{WorkspaceError, WorkspaceOperationError, checked_join};
 /// Longest chain of distinct links, each naming the next as its final
 /// component, that a view still recreates (ADR 0073 D3). A longer chain is
 /// omitted; a cycle is recreated.
-const MAX_LINK_CHAIN: usize = 32;
+pub(super) const MAX_LINK_CHAIN: usize = 32;
 /// Upper bound on the steps spent classifying one link, so names that alias
 /// many links cannot make classification explode.
 const CLASSIFY_STEP_BUDGET: usize = 4096;
