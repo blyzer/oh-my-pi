@@ -1248,9 +1248,15 @@ pub enum RegistryError {
 	/// Typed event or verdict serialization failed.
 	#[error("tool value serialization failed: {0}")]
 	Serialize(#[from] serde_json::Error),
-	/// Stored verdict does not match its registered typed revision.
-	#[error("stored verdict does not match registered tool revision: {0}")]
-	VerdictShape(Str),
+	/// Stored or streamed verdict does not match its registered typed revision.
+	#[error("stored verdict does not match registered tool revision {name}")]
+	VerdictShape {
+		/// Tool whose registered revision rejected the verdict.
+		name:   Str,
+		/// Typed cause of the mismatch.
+		#[source]
+		source: Box<dyn std::error::Error + Send + Sync>,
+	},
 	/// Serialized update does not match its registered typed revision.
 	#[error("tool update does not match registered revision {name}@{rev}: {source}")]
 	UpdateShape {
@@ -1352,8 +1358,11 @@ impl HostTool {
 		verdict: &[u8],
 		recorded_useless: bool,
 	) -> Result<ProjectedVerdict, RegistryError> {
-		let verdict: CallOutcome<Value, Value> = serde_json::from_slice(verdict)
-			.map_err(|_| RegistryError::VerdictShape(self.spec.name.clone()))?;
+		let verdict: CallOutcome<Value, Value> =
+			serde_json::from_slice(verdict).map_err(|source| RegistryError::VerdictShape {
+				name:   self.spec.name.clone(),
+				source: Box::new(source),
+			})?;
 		let (value, is_error, useless) = match verdict {
 			CallOutcome::Ok(value) => (value, false, recorded_useless),
 			CallOutcome::Faulted(value) => (value, true, recorded_useless),
@@ -1570,8 +1579,11 @@ impl<T: Tool> Registered<T> {
 		recorded_useless: bool,
 		caps: PromptCaps,
 	) -> Result<ProjectedVerdict, RegistryError> {
-		let verdict: CallOutcome<T::Payload, T::Fault> = serde_json::from_slice(verdict)
-			.map_err(|_| RegistryError::VerdictShape(self.tool.spec().name.clone()))?;
+		let verdict: CallOutcome<T::Payload, T::Fault> =
+			serde_json::from_slice(verdict).map_err(|source| RegistryError::VerdictShape {
+				name:   self.tool.spec().name.clone(),
+				source: Box::new(source),
+			})?;
 		Ok(match &verdict {
 			CallOutcome::Ok(payload) => {
 				let projected = self.tool.projection(Ok(payload), &caps);
@@ -1753,8 +1765,11 @@ impl<T: Tool> ErasedTool for Registered<T> {
 		verdict: &[u8],
 		receipt: &VisibilityReceipt,
 	) -> Result<(), RegistryError> {
-		let verdict: CallOutcome<T::Payload, T::Fault> = serde_json::from_slice(verdict)
-			.map_err(|_| RegistryError::VerdictShape(self.tool.spec().name.clone()))?;
+		let verdict: CallOutcome<T::Payload, T::Fault> =
+			serde_json::from_slice(verdict).map_err(|source| RegistryError::VerdictShape {
+				name:   self.tool.spec().name.clone(),
+				source: Box::new(source),
+			})?;
 		let view = match &verdict {
 			CallOutcome::Ok(payload) => Ok(payload),
 			CallOutcome::Faulted(fault) => Err(fault),
