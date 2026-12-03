@@ -446,8 +446,11 @@ fn without_test_modules(text: &str) -> String {
 
 #[test]
 fn label_scan_skips_only_test_modules() {
-	let text = "fn a() { Txn { label: Some(Str::new_static(\"live.one\")), ops } }\n#[cfg(test)]\nmod tests { fn t() { Txn { label: Some(Str::new_static(\"test.only\")) }; } }\nfn b() { Txn { label: Some(Str::new_static(\"live.two\")), ops } }";
-	assert_eq!(label_literals(text), vec![\"live.one\".to_owned(), \"live.two\".to_owned()]);
+	let text = "fn a() { Txn { label: Some(Str::new_static(\"live.one\")), ops } \
+	            }\n#[cfg(test)]\nmod tests { fn t() { Txn { label: \
+	            Some(Str::new_static(\"test.only\")) }; } }\nfn b() { Txn { label: \
+	            Some(Str::new_static(\"live.two\")), ops } }";
+	assert_eq!(label_literals(text), vec!["live.one".to_owned(), "live.two".to_owned()]);
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
