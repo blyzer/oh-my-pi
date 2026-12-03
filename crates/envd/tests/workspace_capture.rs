@@ -274,13 +274,10 @@ async fn untracked_symlinks_are_skipped_and_counted_tracked_ones_refuse() {
 	assert_eq!(reply.excluded_symlinks, 0);
 }
 
-/// ADR 0073 (ADR 0071 O4): the isolated view omits an empty directory and a
-/// symlink that stays inside the workspace, because the snapshot walk keeps
-/// regular files only. Ignored until S2 replays both into the view (ADR
-/// 0073 D3-D5); S2 removes the attribute. Unix only (ADR 0073 D9).
+/// ADR 0073 S2 (ADR 0071 O4): the isolated view keeps an empty directory and a
+/// symlink that stays inside the workspace (D3 to D5). Unix only (ADR 0073 D9).
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "ADR 0073 S2: the view does not replay links or leaf directories yet"]
 async fn isolated_view_keeps_empty_directories_and_in_root_symlinks() {
 	use std::os::unix::fs::symlink;
 
@@ -319,6 +316,108 @@ async fn isolated_view_keeps_empty_directories_and_in_root_symlinks() {
 		missing.is_empty(),
 		"isolated view dropped entries the live workspace has: {missing:?} (ADR 0073)"
 	);
+}
+
+/// Creates an isolated view of the fixture's live workspace and returns its
+/// root.
+fn create_view(operations: &WorkspaceOperations, name: &str) -> std::path::PathBuf {
+	let request = omp_proto::env::v1::CreateWorktree { name: name.to_owned(), ..Default::default() };
+	let created = operations
+		.create_worktree(&request, &CancellationToken::new())
+		.expect("create worktree");
+	url::Url::parse(&created.root_uri)
+		.expect("worktree root URI")
+		.to_file_path()
+		.expect("worktree file URI")
+}
+
+/// ADR 0073 S2 (D3): a dangling link whose target stays inside the root is
+/// recreated with the same spelling.
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_view_recreates_a_dangling_in_root_symlink() {
+	use std::os::unix::fs::symlink;
+
+	let fixture = Fixture::new().await;
+	symlink("src/missing.txt", fixture.path().join("dangle")).expect("dangling link");
+
+	let view = create_view(&fixture.operations, "dangle");
+	assert_eq!(
+		fs::read_link(view.join("dangle")).expect("recreated link"),
+		Path::new("src/missing.txt")
+	);
+}
+
+/// ADR 0073 S2 (D3): each omitted reason (absolute, escapes-root, via-symlink,
+/// unrepresentable) leaves its link out of the view, and the rest of the list
+/// is still replayed.
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_view_omits_each_unsafe_link_and_keeps_the_rest() {
+	use std::{
+		ffi::OsStr,
+		os::unix::{ffi::OsStrExt, fs::symlink},
+	};
+
+	let fixture = Fixture::new().await;
+	fixture.write("src/a.txt", b"a\n");
+	let root = fixture.path().to_path_buf();
+	symlink(root.join("src/a.txt"), root.join("absolute")).expect("absolute link");
+	symlink("../outside.txt", root.join("escapes")).expect("escaping link");
+	symlink("src", root.join("dir")).expect("in-root directory link");
+	symlink("dir/a.txt", root.join("via")).expect("link through a link");
+	symlink(OsStr::from_bytes(b"bad\xff"), root.join("unrepresentable")).expect("non-UTF-8 link");
+	symlink("src/a.txt", root.join("kept")).expect("in-root link");
+
+	let view = create_view(&fixture.operations, "omit");
+	for omitted in ["absolute", "escapes", "via", "unrepresentable"] {
+		assert!(
+			fs::symlink_metadata(view.join(omitted)).is_err(),
+			"{omitted} must be omitted from the view (ADR 0073 D3)"
+		);
+	}
+	assert_eq!(fs::read_link(view.join("kept")).expect("kept link"), Path::new("src/a.txt"));
+	assert_eq!(fs::read_link(view.join("dir")).expect("directory link"), Path::new("src"));
+}
+
+/// ADR 0073 S2 (D5): a leaf directory whose files are all gitignored is
+/// recreated empty, and its ignored files stay out.
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_view_recreates_a_leaf_directory_holding_only_ignored_files() {
+	let fixture = Fixture::new().await;
+	fixture.commit_baseline();
+	fixture.write(".gitignore", b"ignored.txt\nignored-dir/\n*.skip\n");
+	fixture.write("only-skip/inner.skip", b"skipped\n");
+
+	let view = create_view(&fixture.operations, "leaf");
+	assert!(fs::symlink_metadata(view.join("only-skip")).is_ok_and(|meta| meta.is_dir()));
+	assert!(!view.join("only-skip/inner.skip").exists());
+}
+
+/// ADR 0073 S2 (no format change, O9): the capture manifest keeps the OMPWS2
+/// layout when the tree holds a link and an empty directory. A link is counted,
+/// never listed, and the manifest size follows the documented layout exactly.
+#[cfg(unix)]
+#[tokio::test]
+async fn capture_manifest_layout_is_unchanged_by_view_links() {
+	use std::os::unix::fs::symlink;
+
+	let fixture = Fixture::new().await;
+	fixture.commit_baseline();
+	fixture.write("src/a.txt", b"a\n");
+	fs::create_dir(fixture.path().join("empty")).expect("empty directory");
+	symlink("src/a.txt", fixture.path().join("link")).expect("untracked link");
+
+	let reply = fixture.capture(request(true));
+	assert_eq!(reply.excluded_symlinks, 1);
+	let paths = fixture.manifest_paths(&reply);
+	assert!(paths.contains(&"src/a.txt".to_owned()));
+	assert!(!paths.iter().any(|path| path == "link" || path == "empty"));
+	// Magic, a zero prefix count, then per file: a length-prefixed path, a u32 mode
+	// and a 32-byte hash.
+	let body: usize = paths.iter().map(|path| 4 + path.len() + 4 + 32).sum();
+	assert_eq!(reply.manifest_size, (MANIFEST_MAGIC_LEN + 4 + body) as u64);
 }
 
 #[tokio::test]
