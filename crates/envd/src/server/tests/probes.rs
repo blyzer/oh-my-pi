@@ -1184,6 +1184,7 @@ async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 		description: None,
 		writable: true,
 		subagent_writable,
+		max_write_bytes: None,
 		immutable: false,
 		fetch: false,
 		credentials: false,

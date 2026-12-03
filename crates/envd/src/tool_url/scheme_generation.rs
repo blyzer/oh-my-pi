@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use omp_core::{Str, sf};
+use omp_ext::scheme::MAX_DECLARED_WRITE_BYTES;
 use omp_tool::FetchEffects;
 use omp_tools::read::resolver::Scheme;
 use parking_lot::RwLock;
@@ -105,6 +106,8 @@ pub struct LiveScheme {
 	/// Manifest subagent_writable: a subagent may write this scheme (ADR 0050,
 	/// second amendment).
 	pub subagent_writable: bool,
+	/// Manifest `max_write_bytes`: the byte bound on a write (ADR 0050).
+	pub max_write_bytes:   Option<u64>,
 	/// Whether reads are immutable.
 	pub immutable:         bool,
 	/// Extension has `env.net.fetch` / `env.net` at fold (ADR 0050 D4).
@@ -129,6 +132,9 @@ pub struct SchemeClaim {
 	/// Manifest subagent_writable, copied from the authenticated manifest at
 	/// fold.
 	pub subagent_writable: bool,
+	/// Manifest `max_write_bytes`, copied from the authenticated manifest at
+	/// fold.
+	pub max_write_bytes:   Option<u64>,
 	/// Immutable flag from the declaration.
 	pub immutable:         bool,
 	/// Per-extension fetch capability copied onto every claim at fold.
@@ -289,6 +295,23 @@ impl SchemeGeneration {
 		})
 	}
 
+	/// The effective byte bound on a write to `url` (ADR 0050, write-contract
+	/// amendment): the smaller of the live declaration's `max_write_bytes` and
+	/// the core ceiling, the ceiling alone when the field is absent. `None`
+	/// unless the scheme is live and writable.
+	#[must_use]
+	pub fn live_write_bound(&self, url: &str) -> Option<u64> {
+		let scheme = scheme_of(url)?;
+		let schemes = self.schemes.read();
+		let live = schemes.get(scheme.as_str())?;
+		live.writable.then(|| {
+			live
+				.max_write_bytes
+				.unwrap_or(MAX_DECLARED_WRITE_BYTES)
+				.min(MAX_DECLARED_WRITE_BYTES)
+		})
+	}
+
 	/// Declaration-based judgment for `url` (ADR 0050 D5).
 	#[must_use]
 	pub fn judge(&self, url: &str) -> HostUriJudgment {
@@ -334,6 +357,7 @@ impl SchemeGeneration {
 				description: claim.description,
 				writable: claim.writable,
 				subagent_writable: claim.subagent_writable,
+				max_write_bytes: claim.max_write_bytes,
 				immutable: claim.immutable,
 				fetch: claim.fetch,
 				credentials: claim.credentials,
@@ -438,7 +462,15 @@ impl HostResources for SchemeGeneration {
 		normalize_read_value(value)
 	}
 
-	async fn resolve_write(&self, _url: &str, _content: String) -> Result<HostResourceResult, Str> {
+	async fn resolve_write(&self, url: &str, content: String) -> Result<HostResourceResult, Str> {
+		if let Some(bound) = self.live_write_bound(url)
+			&& content.len() as u64 > bound
+		{
+			return Err(Str::from(format!(
+				"a write body of {} bytes exceeds the {bound}-byte bound for {url}",
+				content.len()
+			)));
+		}
 		Err(Str::new_static(WRITE_NOT_ENABLED))
 	}
 
@@ -538,6 +570,7 @@ mod tests {
 			scheme:            Str::new(name),
 			description:       None,
 			writable:          false,
+			max_write_bytes:   None,
 			immutable:         false,
 			fetch:             false,
 			credentials:       false,
@@ -593,6 +626,47 @@ mod tests {
 			.await
 			.expect_err("write refused");
 		assert_eq!(write.as_str(), WRITE_NOT_ENABLED);
+	}
+
+	#[tokio::test]
+	async fn declared_write_bound_refuses_over_the_smaller_of_field_and_ceiling() {
+		let generation = SchemeGeneration::new();
+		generation
+			.replace_owner("acme.widgets", None, vec![SchemeClaim {
+				writable: true,
+				max_write_bytes: Some(4),
+				..claim("widget")
+			}])
+			.expect("fold a bounded writable scheme");
+		let over = generation
+			.resolve_write("widget://records/1", String::from("12345"))
+			.await
+			.expect_err("a body over the field bound is refused");
+		assert!(over.as_str().contains("exceeds"), "{}", over.as_str());
+		let within = generation
+			.resolve_write("widget://records/1", String::from("1234"))
+			.await
+			.expect_err("a body within the bound reaches the unwired dispatch");
+		assert_eq!(within.as_str(), WRITE_NOT_ENABLED);
+		generation
+			.replace_owner("acme.widgets", None, vec![SchemeClaim {
+				writable: true,
+				..claim("widget")
+			}])
+			.expect("fold without a field");
+		let ceiling = generation
+			.resolve_write("widget://records/1", "x".repeat(64 * 1024 + 1))
+			.await
+			.expect_err("a body over the core ceiling is refused when the field is absent");
+		assert!(ceiling.as_str().contains("exceeds"), "{}", ceiling.as_str());
+		generation
+			.replace_owner("acme.widgets", None, vec![claim("widget")])
+			.expect("fold read-only");
+		let read_only = generation
+			.resolve_write("widget://records/1", "x".repeat(64 * 1024 + 1))
+			.await
+			.expect_err("a read-only scheme keeps the dispatch refusal");
+		assert_eq!(read_only.as_str(), WRITE_NOT_ENABLED);
 	}
 
 	#[test]
@@ -724,6 +798,7 @@ mod tests {
 				description:       Some(Str::new_static("desc")),
 				writable:          false,
 				immutable:         true,
+				max_write_bytes:   None,
 				fetch:             false,
 				credentials:       false,
 			}])

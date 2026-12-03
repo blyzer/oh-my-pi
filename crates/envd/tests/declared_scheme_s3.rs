@@ -25,6 +25,7 @@ fn claim(name: &str) -> SchemeClaim {
 		scheme:            Str::new(name),
 		description:       None,
 		writable:          false,
+		max_write_bytes:   None,
 		immutable:         false,
 		fetch:             false,
 		credentials:       false,
