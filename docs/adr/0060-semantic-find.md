@@ -170,7 +170,7 @@ Design critic and zoom-out:
 
 ## Status in omp
 
-**Status: Not started.** Reusable today: `omp_grep` and `omp_walker`; `DEFAULT_UPLOAD_DENY`; the `@judge` selector (chat-backed); Device roster rows; Composer registration; `InferenceEffects` and the budget ledger; `omp-kb` (unused by tools). Unverified: the convar plumbing into `composer_dynamic_tools`; a route-naming approval summary; a builtin's ledger attribution; extension access to a judge role.
+**Status: S0 spike NO-GO (2026-12-03, measured; [research note](../research/semantic-find-spike.md)).** Cost (median US$0.60 to 1.70 per query against a US$0.10 gate) and wall time (p95 387 s against 20 s) fail on the pilot; recall is not established (1 of 21 positive queries run; grep G1 38.1%). No product code; S1 not started. Reusable today: `omp_grep` and `omp_walker`; `DEFAULT_UPLOAD_DENY`; the `@judge` selector (chat-backed); Device roster rows; Composer registration; `InferenceEffects` and the budget ledger; `omp-kb` (unused by tools). Unverified: the convar plumbing into `composer_dynamic_tools`; a route-naming approval summary; a builtin's ledger attribution; extension access to a judge role.
 
 ## References
 
