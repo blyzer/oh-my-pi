@@ -275,6 +275,9 @@ pub(in crate::server) struct DocumentConfigInputs {
 	/// configuration and local bins under, and that a running one must report
 	/// to be joined.
 	pub(in crate::server) workspace_trust:  WorkspaceTrust,
+	/// Extra paths the file tools refuse to write, from the session's sandbox
+	/// list (ADR 0072 D5).
+	pub(in crate::server) protected_writes: Vec<PathBuf>,
 }
 
 /// The user configuration root the document authority probes for `lsp.json`
@@ -395,6 +398,7 @@ pub(in crate::server) async fn connect_or_start_docserver(
 					claude_plugins:   task_config.claude_plugins,
 					workspace_trust:  task_config.workspace_trust,
 					shutdown:         Some(task_shutdown),
+					protected_writes: task_config.protected_writes,
 					server_build:     task_server_build,
 					connections:      task_connections,
 				},
