@@ -420,6 +420,9 @@ pub enum ApprovalSource {
 	Mode,
 	/// A named per-tool user override.
 	User,
+	/// A host-pinned prompt for one device leaf the operator set no policy for
+	/// (ADR 0081 R3).
+	Host,
 }
 
 /// Stable per-invocation approval outcome suitable for the admission receipt.

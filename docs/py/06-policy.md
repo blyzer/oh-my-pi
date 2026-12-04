@@ -2613,6 +2613,7 @@ mechanism (**D5**).
    bounds the blast radius even if the engine's check is wrong, and the session survives. This
    is the single largest unresolved risk in the design and it should be written down as such
    rather than discovered.
+   **Note, 2026-12-03: superseded for extension workers.** The owner answered O1 of [ADR 0076](../adr/0076-extension-permission-middle-level.md) on 2026-12-03: the 2026-08-19 ruling recorded here (ship no sandbox enforcement; extensions are not a security boundary; isolation waits for VM-grade work) no longer stands for extension workers. The worker has run under a kernel profile since 2026-08-26, and [ADR 0075](../adr/0075-extension-credential-host-placement.md) D12 (accepted 2026-11-25) depends on it. What still holds: the DATA socket alone does not stop `import os`; the profile limits what a process can reach, not whether it can start one (ADR 0076 item 3); Windows cannot start a sandboxed worker; D12 is proved on macOS Seatbelt only. The text above is kept as written.
 2. **Resolved (2026-08-19 user ruling): ship nothing — no SOCKS filter, no netns redirect, no
    PROXY_ONLY grading in v1; egress enforcement is deferred to the vibevmm/isobox integration.**
    **Domain allowlisting is not a kernel capability.** Landlock's network rules arrive at ABI
@@ -2630,6 +2631,7 @@ mechanism (**D5**).
    confining an arbitrary child process outside the App Sandbox. Unresolved: ship the
    deprecated path, or a notarized Endpoint Security / Network Extension helper with the
    distribution burden that implies?
+   **Note, 2026-12-03: superseded for extension workers.** The owner answered O1 of [ADR 0076](../adr/0076-extension-permission-middle-level.md) on 2026-12-03: the 2026-08-19 ruling recorded here (ship no sandbox enforcement; extensions are not a security boundary; isolation waits for VM-grade work) no longer stands for extension workers. The worker has run under a kernel profile since 2026-08-26, and [ADR 0075](../adr/0075-extension-credential-host-placement.md) D12 (accepted 2026-11-25) depends on it. What still holds: the DATA socket alone does not stop `import os`; the profile limits what a process can reach, not whether it can start one (ADR 0076 item 3); Windows cannot start a sandboxed worker; D12 is proved on macOS Seatbelt only. On macOS the worker's profile is Seatbelt, which this item called deprecated and not to be shipped. The text above is kept as written.
 4. **Resolved (2026-08-19 user ruling): ship nothing on Windows — sessions open unconfined; the
    ENFORCE-refuses-vs-low-requirements dilemma dissolves because no enforcement ships.**
    **Windows.** No equivalent exists; AppContainer plus job objects covers part of the
