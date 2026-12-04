@@ -657,6 +657,14 @@ async fn a_reconnecting_remote_route_does_not_block_the_local_route() {
 /// is never dropped silently. The remote route must fail with a typed cause
 /// that every later remote call reports. Mutation caught: the reviewed `Ok(())`
 /// for an owner-less frame that finds the queue full.
+///
+/// The room a Cancel finds is not fixed: the link queue holds 64 frames, data
+/// frames stop at 56, and the forwarder moves frames out of the queue into the
+/// daemon's 8-deep pipe (and holds one more) as it gets scheduled. So 8 to 17
+/// Cancels fit, depending on whether the forwarder has run yet. Sixteen drops
+/// fail the route only when the Cancels reach the router first; otherwise they
+/// all fit and nothing fails. Every admitted call is dropped here, and there
+/// are at least 56 of them, so the route fails on any schedule.
 #[tokio::test]
 async fn a_cancel_that_cannot_be_queued_fails_the_remote_route_with_a_typed_cause() {
 	let (local_pipe, local) = in_process_frames(8);
@@ -665,11 +673,25 @@ async fn a_cancel_that_cannot_be_queued_fails_the_remote_route_with_a_typed_caus
 	let (client, _router) =
 		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
 	let mut calls = stall_remote(&client, 256).await;
-
+	// The router reads the invokes in order. The daemon never reads, so the router
+	// admits calls up to the queue's data limit and refuses the rest. The last
+	// call's refusal therefore proves that the router handled every invoke before
+	// it.
+	let refused =
+		tokio::time::timeout(Duration::from_secs(5), calls.last_mut().expect("calls").next_event())
+			.await
+			.expect("the call that found the queue full is answered")
+			.expect_err("a call that cannot be queued must fail");
+	assert!(
+		matches!(&refused, ClientError::Protocol(error)
+			if error.code == frame::ProtocolErrorCode::ResourceExhausted as i32),
+		"{refused:?}"
+	);
 	// Dropping an invocation cancels its request: each drop sends one Cancel frame.
-	for call in calls.drain(..16) {
-		drop(call);
-	}
+	// The router discards the Cancels of the refused calls (their ids are
+	// retired), and the Cancels of the admitted calls compete for the room
+	// described above.
+	drop(calls);
 	tokio::time::timeout(Duration::from_secs(5), link_reaches(&client, LinkStatus::Failed))
 		.await
 		.expect("a Cancel that cannot be queued must fail the remote route, not vanish");
