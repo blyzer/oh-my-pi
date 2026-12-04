@@ -126,7 +126,7 @@ class HostedRunnerPolicy(unittest.TestCase):
             control = next(step for step in job['steps'] if step.get('name') == 'Check out reviewed macOS controller')
             self.assertEqual(control['with']['ref'], '${{ env.CI_MACOS_WORKER_SHA }}')
             coordinate = next(step for step in job['steps'] if step.get('name') == 'Coordinate macOS objective')
-            self.assertEqual(coordinate['env']['CI_MACOS_FALLBACK_ENABLED'], 'false')
+            self.assertEqual(coordinate['env']['CI_MACOS_FALLBACK_ENABLED'], 'true')
             self.assertNotIn('CI_MACOS_WORKER_SHA', coordinate['env'])
 
     @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
