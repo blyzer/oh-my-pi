@@ -133,6 +133,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(api.calls), 2)
         self.assertTrue(all("/actions/" in path for path in api.calls))
 
+    def test_lease_check_fails_closed_when_parent_job_is_unavailable(self):
+        req = request()
+        data = observations(req)
+        data[f"repos/{req['repository']}/actions/jobs/{req['parent_job_id']}"] = None
+        with self.assertRaises(common.VerificationError):
+            common.verify_parent_liveness(FakeAPI(data), req)
+
     def test_mac_policy_requires_explicit_acceptance_and_actual_workflow_digest(self):
         req = request()
         code = b"reviewed workflow bytes"
