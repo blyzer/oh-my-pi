@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use omp_core::Str;
 use omp_evalgate::{
 	CaseMeans, DEFAULT_TEST_FRACTION, Decision, Direction, FlowState, GateError, GateOutcome, Goal,
-	Mulberry32, PlanError, Reason, Row, SplitError, Stop, Variant, VariantData, Verdict, Warning,
-	mean_and_half, paired, paired_delta, split_cases, t_critical,
+	Mulberry32, PlanError, Reason, Row, RowError, SplitError, Stop, Variant, VariantData, Verdict,
+	Warning, mean_and_half, paired, paired_delta, split_cases, t_critical,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -181,6 +181,37 @@ fn gate(
 	state
 		.gate(v(round), "change", &data, Some(reference))
 		.expect("gate")
+}
+
+#[test]
+fn test_trace_with_a_path_or_unknown_name_is_rejected() {
+	let mut state = flow(&[]);
+	for leaked in [
+		format!("traces/{}_rep0.json", state.test_ids()[0]),
+		format!("{}_rep0.JSON", state.test_ids()[0]),
+		"notes.txt".to_owned(),
+	] {
+		let mut data = run(&state, scored(0.5, 0.0, 0.0));
+		let file = Str::new(leaked);
+		data.traces.push(file.clone());
+		assert_eq!(
+			state.gate(Variant::BASELINE, "baseline", &data, None),
+			Err(GateError::UnverifiableTrace { variant: Variant::BASELINE, file })
+		);
+	}
+}
+
+#[test]
+fn test_non_finite_cost_is_rejected() {
+	let row = json!({ "prompt_id": "a", "grade": true });
+	for cost in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+		assert_eq!(
+			Row::parse(&row, Some(cost)),
+			Err(RowError::NonFiniteCost { prompt_id: Str::new("a") })
+		);
+	}
+	let priced = Row::parse(&row, Some(0.25)).expect("finite cost parses");
+	assert_eq!(priced.metric("cost_usd"), Some(0.25));
 }
 
 #[test]

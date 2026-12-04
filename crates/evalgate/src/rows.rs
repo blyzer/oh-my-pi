@@ -28,6 +28,12 @@ pub enum RowError {
 	/// The line is not an object with a string `prompt_id`.
 	#[error("every row needs a string prompt_id")]
 	MissingPromptId,
+	/// The host-priced `cost_usd` is NaN or infinite.
+	#[error("row {prompt_id} has a non-finite cost_usd")]
+	NonFiniteCost {
+		/// Case the row belongs to.
+		prompt_id: Str,
+	},
 	/// `rep` is present but not a non-negative integer.
 	#[error("row {prompt_id} has an invalid rep")]
 	InvalidRep {
@@ -97,6 +103,9 @@ impl Row {
 			}
 		}
 		if let Some(cost) = cost_usd {
+			if !cost.is_finite() {
+				return Err(RowError::NonFiniteCost { prompt_id });
+			}
 			set(&mut metrics, "cost_usd", cost);
 		}
 		Ok(Self { prompt_id, rep, truncated, metrics })

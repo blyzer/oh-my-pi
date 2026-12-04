@@ -478,6 +478,17 @@ pub enum GateError {
 		/// First leaked file.
 		file:    Str,
 	},
+	/// A transcript is not provably a train case's.
+	#[error(
+		"{variant}/traces holds {file}, which is not named <train id>_rep<k>.json; the gate cannot \
+		 prove it is not a test case's transcript"
+	)]
+	UnverifiableTrace {
+		/// The gated variant.
+		variant: Variant,
+		/// First file that is not an exact train transcript name.
+		file:    Str,
+	},
 	/// No row carries the target metric.
 	#[error("no row carries the target metric {target}")]
 	NoTargetMetric {
@@ -799,6 +810,14 @@ impl FlowState {
 				file: file.clone(),
 			});
 		}
+		// A name that is not provably a train transcript could still be a test one.
+		if let Some(file) = candidate
+			.traces
+			.iter()
+			.find(|file| trace_case(file.as_str()).is_none())
+		{
+			return Err(GateError::UnverifiableTrace { variant, file: file.clone() });
+		}
 
 		let known: FastHashSet<&str> = split_ids().map(Str::as_str).collect();
 		let mut warnings = Vec::new();
@@ -956,8 +975,12 @@ impl FlowState {
 }
 
 /// Case id of a trace file named `<id>_rep<k>.json` (upstream
-/// `/^(.*)_rep\d+\.json$/`).
+/// `/^(.*)_rep\d+\.json$/`). A name with a path separator is not a bare file
+/// name, so its case cannot be read and it yields `None`.
 fn trace_case(file: &str) -> Option<&str> {
+	if file.contains(['/', '\\']) {
+		return None;
+	}
 	let stem = file.strip_suffix(".json")?;
 	let at = stem.rfind("_rep")?;
 	let digits = &stem[at + "_rep".len()..];
