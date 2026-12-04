@@ -85,9 +85,11 @@ use crate::{
 		search_exa::ExaSearchCodec,
 		search_firecrawl::FirecrawlSearchCodec,
 		search_google::GoogleSearchCodec,
+		search_hackernews::HackerNewsSearchCodec,
 		search_hosted::{KimiSearchCodec, SyntheticSearchCodec, ZaiSearchCodec},
 		search_jina::JinaSearchCodec,
 		search_kagi::KagiSearchCodec,
+		search_keenable::KeenableSearchCodec,
 		search_mojeek::MojeekSearchCodec,
 		search_parallel::ParallelSearchCodec,
 		search_perplexity::PerplexitySearchCodec,
@@ -1187,6 +1189,12 @@ fn codec_binding(
 		},
 		("search-tinyfish", CodecProfile::Standard) => {
 			(Arc::new(TinyfishSearchCodec), operation_bits(&[OperationKind::Search]), None, false)
+		},
+		("search-hackernews", CodecProfile::Standard) => {
+			(Arc::new(HackerNewsSearchCodec), operation_bits(&[OperationKind::Search]), None, false)
+		},
+		("search-keenable", CodecProfile::Standard) => {
+			(Arc::new(KeenableSearchCodec), operation_bits(&[OperationKind::Search]), None, false)
 		},
 		_ => return Err(unavailable(route, "codec-or-profile-not-implemented")),
 	};
