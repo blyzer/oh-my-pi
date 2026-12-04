@@ -20,7 +20,7 @@ use std::{fs::OpenOptions, os::fd::AsRawFd as _};
 
 use bytes::Bytes;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use omp_core::{Hash32, Str, Ulid, encoding::hex, sf};
+use omp_core::{Str, Ulid, encoding::hex, sf};
 use omp_exec::DEFAULT_UPLOAD_DENY;
 use omp_proto::{
 	document::v1::{
@@ -44,15 +44,20 @@ use super::{
 	super::{
 		blobs::{BlobError, BlobHost, BlobId},
 		docs::{DocumentError, DocumentHost, DocumentLease, WorkspaceLease, lease_target},
-		tool_document::read_whole,
 	},
 	WorkspaceError, WorkspaceHost,
 };
 
+mod apply;
 mod manifest;
+mod merge;
 mod view;
 
+#[cfg(test)]
+mod merge_tests;
+
 use manifest::{Kind, Recorder, Tree, encode_tree, parse_tree, view_base};
+pub use merge::{MergeOperation, MergePlan};
 use view::WalkedLink;
 
 const CAPTURE_MANIFEST_MAGIC: &[u8; 7] = b"OMPWS2\0";
@@ -186,14 +191,24 @@ impl WorkspaceOperationError {
 #[derive(Clone, Debug)]
 pub struct WorktreeMerge {
 	/// Current worktree identity and generation.
-	pub worktree:  pb::WorktreeInfo,
+	pub worktree:          pb::WorktreeInfo,
 	/// Content-addressed manifest-diff artifact preserved for patch and branch
 	/// recovery.
-	pub artifact:  Option<BlobId>,
+	pub artifact:          Option<BlobId>,
 	/// Internal branch metadata produced by `branch` strategy.
-	pub branch:    Option<Str>,
+	pub branch:            Option<Str>,
 	/// Structured conflicts that prevented the requested disposition.
-	pub conflicts: Vec<pb::WorkspaceConflict>,
+	pub conflicts:         Vec<pb::WorkspaceConflict>,
+	/// The pre-apply parent snapshot of a Patch merge that is not a dry run:
+	/// restoring it returns the parent to its state before the merge. The apply
+	/// is not atomic and never rolls back (ADR 0073 D6, O4).
+	pub recovery_snapshot: Option<Str>,
+	/// The paths of the plans that committed, in apply order. When the apply
+	/// stops at a failure, these stay committed (ADR 0073 D6, O4).
+	pub committed_plans:   Vec<Str>,
+	/// The kind-typed operations the merge planned, in apply order (ADR 0073
+	/// D6). A conflict anywhere blocks the whole apply.
+	pub plan:              MergePlan,
 }
 
 /// Environment-owned content-addressed workspace and worktree service.
@@ -647,14 +662,28 @@ impl WorkspaceOperations {
 			));
 			return Ok(restored);
 		}
-		let plans = self.plan_restore(&target, &current, cancel).await?;
-		restored.written = plans.iter().filter(|plan| !plan.is_delete()).count() as u64;
-		restored.deleted = plans.iter().filter(|plan| plan.is_delete()).count() as u64;
+		// A restore compares and applies kinds, with the typed operations of a
+		// merge (ADR 0073 D7).
+		let planned = merge::restore_by_kind(&target, &current, self.inner.workspace.root());
+		let plan = planned.plan;
+		restored.written = plan
+			.operations()
+			.iter()
+			.filter(|operation| !operation.is_removal())
+			.count() as u64;
+		restored.deleted = plan
+			.operations()
+			.iter()
+			.filter(|operation| operation.is_removal())
+			.count() as u64;
+		restored.conflicts.extend(planned.conflicts);
+		let mut leases = self.open_plan_documents(&plan, cancel).await?;
+		let paths = apply::lease_paths(&plan);
 		let (workspace_lease, lease_conflicts) = self
-			.acquire_restore_lease(&plans, request.dry_run, cancel)
+			.acquire_restore_lease(&paths, request.dry_run, cancel)
 			.await?;
 		restored.conflicts.extend(lease_conflicts);
-		if request.dry_run || !restored.conflicts.is_empty() || plans.is_empty() {
+		if request.dry_run || !restored.conflicts.is_empty() || paths.is_empty() {
 			return Ok(restored);
 		}
 		let reserved = match self.publish_snapshot(undo.clone(), None, undo.generation, true) {
@@ -684,26 +713,16 @@ impl WorkspaceOperations {
 		// tree and violate the cancellation boundary.
 		let commit_cancel = CancellationToken::new();
 
-		let mut written = 0_u64;
-		let mut deleted = 0_u64;
-		for plan in plans {
-			let path = plan.path().clone();
-			let delete = plan.is_delete();
-			match self.apply_restore_plan(plan, &commit_cancel).await {
-				Ok(()) if delete => deleted += 1,
-				Ok(()) => written += 1,
-				Err(failure) => {
-					restored.partial = written != 0 || deleted != 0 || failure.effects;
-					restored
-						.conflicts
-						.push(workspace_conflict(path, failure.reason, None));
-					break;
-				},
-			}
+		let applied = self
+			.apply_plan(&plan, &current, &mut leases, &commit_cancel)
+			.await?;
+		if let Some(conflict) = applied.stopped {
+			restored.partial = !applied.committed.is_empty() || applied.effects;
+			restored.conflicts.push(conflict);
 		}
 		drop(workspace_lease);
-		restored.written = written;
-		restored.deleted = deleted;
+		restored.written = applied.written;
+		restored.deleted = applied.deleted;
 		if restored.partial || restored.conflicts.is_empty() {
 			let current = self.publish_snapshot(
 				self.snapshot_at(self.inner.workspace.root(), &[], &commit_cancel)?,
@@ -861,6 +880,20 @@ impl WorkspaceOperations {
 		request: &pb::MergeWorktree,
 		cancel: &CancellationToken,
 	) -> Result<WorktreeMerge, WorkspaceOperationError> {
+		self
+			.merge_worktree_before_apply(request, cancel, || {})
+			.await
+	}
+
+	/// Merges like `merge_worktree`, and runs `before_apply` once the plans and
+	/// the workspace lease are built, before the first plan is applied (ADR 0073
+	/// D6, M3). The seam proves that a parent change in that window is caught.
+	async fn merge_worktree_before_apply(
+		&self,
+		request: &pb::MergeWorktree,
+		cancel: &CancellationToken,
+		before_apply: impl FnOnce() + Send,
+	) -> Result<WorktreeMerge, WorkspaceOperationError> {
 		let _transition = self.inner.transition.lock().await;
 		let key = Str::from(request.id.as_str());
 		let mut record = self
@@ -881,16 +914,23 @@ impl WorkspaceOperations {
 			omp_proto::env::v1::MergeMode::None | omp_proto::env::v1::MergeMode::Unspecified
 		) {
 			return Ok(WorktreeMerge {
-				worktree:  worktree_info(&record)?,
-				artifact:  None,
-				branch:    record.branch,
-				conflicts: Vec::new(),
+				worktree:          worktree_info(&record)?,
+				artifact:          None,
+				branch:            record.branch,
+				conflicts:         Vec::new(),
+				recovery_snapshot: None,
+				committed_plans:   Vec::new(),
+				plan:              MergePlan::default(),
 			});
 		}
 		let artifact = Some(self.write_manifest_diff(&base, &current, cancel)?);
 		let parent_snapshot = self.snapshot_at(self.inner.workspace.root(), &[], cancel)?;
 		let parent = self.load_manifest(&parent_snapshot.snapshot_id)?;
-		let (target, mut conflicts) = merge_target(&base, &parent, &current);
+		let merged = merge::merge_by_kind(&base, &parent, &current, merge::Roots {
+			parent: self.inner.workspace.root(),
+			child:  &record.root,
+		});
+		let mut conflicts = merged.conflicts;
 		let guard = kind_guard_conflicts(
 			&base,
 			&parent,
@@ -924,51 +964,61 @@ impl WorkspaceOperations {
 		} else {
 			record.branch.clone()
 		};
+		let mut recovery_snapshot = None;
+		let mut committed_plans = Vec::new();
 		if mode == pb::MergeMode::Patch && conflicts.is_empty() {
+			// The pre-apply parent snapshot is the recovery point: the apply is not
+			// atomic and never rolls back (ADR 0073 D6, O4).
 			let parent_record = self.publish_snapshot(parent_snapshot.clone(), None, 0, false)?;
-			conflicts = self
-				.apply_merge_target(&target, &parent, request.dry_run, cancel)
+			(conflicts, committed_plans) = self
+				.apply_merge_target(&merged.plan, &parent, request.dry_run, cancel, before_apply)
 				.await?;
 			if !request.dry_run {
+				recovery_snapshot = Some(Str::from(parent_record.snapshot_id.as_str()));
 				let merged = self.snapshot_at(self.inner.workspace.root(), &[], cancel)?;
 				if merged.snapshot_id != parent_record.snapshot_id {
 					self.publish_snapshot(merged, None, parent_record.generation, true)?;
 				}
 			}
 		}
-		Ok(WorktreeMerge { worktree: worktree_info(&record)?, artifact, branch, conflicts })
+		Ok(WorktreeMerge {
+			worktree: worktree_info(&record)?,
+			artifact,
+			branch,
+			conflicts,
+			recovery_snapshot,
+			committed_plans,
+			plan: merged.plan,
+		})
 	}
 
+	/// Applies a typed merge plan under the workspace lease (ADR 0073 D6, O5)
+	/// and returns the conflict that stopped it, if any, and the paths of the
+	/// plans that committed. `before_apply` runs once the lease is held.
 	async fn apply_merge_target(
 		&self,
-		target: &Manifest,
+		plan: &MergePlan,
 		parent: &Manifest,
 		dry_run: bool,
 		cancel: &CancellationToken,
-	) -> Result<Vec<pb::WorkspaceConflict>, WorkspaceOperationError> {
-		let plans = self.plan_restore(target, parent, cancel).await?;
-		let (workspace_lease, mut conflicts) =
-			self.acquire_restore_lease(&plans, dry_run, cancel).await?;
-		if dry_run || !conflicts.is_empty() || plans.is_empty() {
-			return Ok(conflicts);
+		before_apply: impl FnOnce(),
+	) -> Result<(Vec<pb::WorkspaceConflict>, Vec<Str>), WorkspaceOperationError> {
+		let mut leases = self.open_plan_documents(plan, cancel).await?;
+		let paths = apply::lease_paths(plan);
+		let (workspace_lease, conflicts) =
+			self.acquire_restore_lease(&paths, dry_run, cancel).await?;
+		if dry_run || !conflicts.is_empty() || paths.is_empty() {
+			return Ok((conflicts, Vec::new()));
 		}
 		let Some(workspace_lease) = workspace_lease else {
 			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
 				"document authority omitted an uncontested workspace lease",
 			)));
 		};
-		for plan in plans {
-			if cancel.is_cancelled() {
-				return Err(WorkspaceError::Cancelled.into());
-			}
-			let path = plan.path().clone();
-			if let Err(failure) = self.apply_restore_plan(plan, cancel).await {
-				conflicts.push(workspace_conflict(path, failure.reason, None));
-				break;
-			}
-		}
+		before_apply();
+		let applied = self.apply_plan(plan, parent, &mut leases, cancel).await?;
 		drop(workspace_lease);
-		Ok(conflicts)
+		Ok((applied.stopped.into_iter().collect(), applied.committed))
 	}
 
 	/// Captures the git-defined working tree as a content-addressed manifest
@@ -1345,65 +1395,19 @@ impl WorkspaceOperations {
 		parse_tree(&bytes)
 	}
 
-	async fn plan_restore(
-		&self,
-		target: &Manifest,
-		current: &Manifest,
-		cancel: &CancellationToken,
-	) -> Result<Vec<RestorePlan>, WorkspaceOperationError> {
-		let mut plans = Vec::new();
-		for entry in target.entries.values() {
-			if cancel.is_cancelled() {
-				return Err(WorkspaceError::Cancelled.into());
-			}
-			let path = checked_join(self.inner.workspace.root(), entry.path.as_str())?;
-			let uri = file_uri(&path)?;
-			let lease = self.inner.documents.open(uri, None, cancel).await?;
-			let presence = document_pb::DocumentPresence::try_from(lease.head().presence)
-				.unwrap_or(document_pb::DocumentPresence::Unspecified);
-			if presence == document_pb::DocumentPresence::Present {
-				let content = read_whole(&self.inner.documents, &lease).await?;
-				let actual = Hash32::sum(&content).into_bytes();
-				let mode = fs::metadata(&path).map_or(0, |metadata| file_mode(&metadata));
-				if actual == entry.hash && mode == entry.mode {
-					continue;
-				}
-				plans.push(RestorePlan::Replace { entry: entry.clone(), lease });
-			} else {
-				plans.push(RestorePlan::Create { entry: entry.clone(), lease });
-			}
-		}
-		for entry in current.entries.values() {
-			if !selected(entry.path.as_str(), &target.prefixes)
-				|| target.entries.contains_key(&entry.path)
-			{
-				continue;
-			}
-			let path = checked_join(self.inner.workspace.root(), entry.path.as_str())?;
-			let lease = self
-				.inner
-				.documents
-				.open(file_uri(&path)?, None, cancel)
-				.await?;
-			plans.push(RestorePlan::Delete { path: entry.path.clone(), lease });
-		}
-		Ok(plans)
-	}
-
 	async fn acquire_restore_lease(
 		&self,
-		plans: &[RestorePlan],
+		plan_paths: &[Str],
 		dry_run: bool,
 		cancel: &CancellationToken,
 	) -> Result<(Option<WorkspaceLease>, Vec<pb::WorkspaceConflict>), WorkspaceOperationError> {
-		if plans.is_empty() {
+		if plan_paths.is_empty() {
 			return Ok((None, Vec::new()));
 		}
 		let mut paths = BTreeMap::new();
-		for plan in plans {
-			let path = plan.path().clone();
+		for path in plan_paths {
 			let absolute = checked_join(self.inner.workspace.root(), path.as_str())?;
-			paths.insert(file_uri(&absolute)?.to_string(), path);
+			paths.insert(file_uri(&absolute)?.to_string(), path.clone());
 		}
 		let (lease, response) = self
 			.inner
@@ -1441,7 +1445,8 @@ impl WorkspaceOperations {
 		cancel: &CancellationToken,
 	) -> Result<(), ApplyFailure> {
 		let before_commit = |reason| ApplyFailure { reason, effects: false };
-		let (path, lease, operation, mode) = match plan {
+		// The lease, when there is one, stays alive until the commit.
+		let (path, _lease, target, operation, mode) = match plan {
 			RestorePlan::Replace { entry, lease } => {
 				let bytes = self
 					.read_entry_blob(&entry)
@@ -1457,9 +1462,16 @@ impl WorkspaceOperations {
 					stale_policy:  document_pb::StalePolicy::Fail as i32,
 					format_policy: document_pb::FormatPolicy::Disabled as i32,
 				};
-				(entry.path, lease, document_mutation::Operation::Text(mutation), Some(entry.mode))
+				let target = lease_target(&lease);
+				(
+					entry.path,
+					Some(lease),
+					target,
+					document_mutation::Operation::Text(mutation),
+					Some(entry.mode),
+				)
 			},
-			RestorePlan::Create { entry, lease } => {
+			RestorePlan::Create { entry, uri, lease } => {
 				let bytes = self
 					.read_entry_blob(&entry)
 					.map_err(|error| before_commit(map_operation_error(&error)))?;
@@ -1468,7 +1480,17 @@ impl WorkspaceOperations {
 					existing_document: document_pb::ExistingDocumentPolicy::FailIfExists as i32,
 					format_policy:     document_pb::FormatPolicy::Disabled as i32,
 				};
-				(entry.path, lease, document_mutation::Operation::Create(mutation), Some(entry.mode))
+				let target = match &lease {
+					Some(lease) => lease_target(lease),
+					None => uri_target(&uri),
+				};
+				(
+					entry.path,
+					lease,
+					target,
+					document_mutation::Operation::Create(mutation),
+					Some(entry.mode),
+				)
 			},
 			RestorePlan::Delete { path, lease } => {
 				let revision = lease
@@ -1476,9 +1498,11 @@ impl WorkspaceOperations {
 					.revision
 					.clone()
 					.ok_or_else(|| before_commit(pb::ConflictReason::ModifiedAfterSnapshot))?;
+				let target = lease_target(&lease);
 				(
 					path,
-					lease,
+					Some(lease),
+					target,
 					document_mutation::Operation::Delete(document_pb::DeleteMutation {
 						base_revision: Some(revision),
 					}),
@@ -1492,7 +1516,7 @@ impl WorkspaceOperations {
 			.commit_transaction(
 				Bytes::copy_from_slice(&Ulid::generate().to_bytes()),
 				vec![document_pb::DocumentMutation {
-					document:  Some(lease_target(&lease)),
+					document:  Some(target),
 					operation: Some(operation),
 				}],
 				cancel,
@@ -1703,12 +1727,13 @@ fn create_detail(slot: Slot) -> Option<Str> {
 }
 
 /// Builds the D8 kind-guard conflicts (ADR 0073 D8, slice S1) for one merge. It
-/// runs after `merge_target` and before the Patch apply, and it skips every
-/// path `merge_target` already reported. A base file the child lacks is a
-/// delete only when its path is confirmed absent in the child root, which also
-/// covers a regular file hidden by the child's ignore rules (O8). A path the
-/// child writes needs a free slot in the parent root, so the apply never writes
-/// through a parent link or below a parent file.
+/// runs after the typed merge (`merge::merge_by_kind`) and before the Patch
+/// apply, and it skips every path the typed merge already reported. A base
+/// file the child lacks is a delete only when its path is confirmed absent in
+/// the child root, which also covers a regular file hidden by the child's
+/// ignore rules (O8). A path the child writes needs a free slot in the parent
+/// root, so the apply never writes through a parent link or below a parent
+/// file.
 fn kind_guard_conflicts(
 	base: &Manifest,
 	parent: &Manifest,
@@ -1743,7 +1768,8 @@ fn kind_guard_conflicts(
 			continue;
 		}
 		if isolated.is_none() {
-			// merge_target plans a delete only while the parent still holds the base entry.
+			// The typed merge plans a delete only while the parent still holds the base
+			// entry.
 			if parent.entries.get(&path) != baseline {
 				continue;
 			}
@@ -1772,43 +1798,6 @@ fn kind_guard_conflicts(
 		}
 	}
 	conflicts
-}
-
-fn merge_target(
-	base: &Manifest,
-	parent: &Manifest,
-	child: &Manifest,
-) -> (Manifest, Vec<pb::WorkspaceConflict>) {
-	let paths = base
-		.entries
-		.keys()
-		.chain(child.entries.keys())
-		.cloned()
-		.collect::<BTreeSet<_>>();
-	let mut target = parent.clone();
-	let mut conflicts = Vec::new();
-	for path in paths {
-		let baseline = base.entries.get(&path);
-		let isolated = child.entries.get(&path);
-		if isolated == baseline {
-			continue;
-		}
-		let current = parent.entries.get(&path);
-		if current != baseline && current != isolated {
-			conflicts.push(workspace_conflict(
-				path,
-				pb::ConflictReason::PathChanged,
-				Some(sf!("parent and isolated workspace both changed relative to baseline")),
-			));
-			continue;
-		}
-		if let Some(entry) = isolated {
-			target.entries.insert(path, entry.clone());
-		} else {
-			target.entries.remove(&path);
-		}
-	}
-	(target, conflicts)
 }
 
 fn load_worktree_records(
@@ -1949,27 +1938,27 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 enum RestorePlan {
-	Replace { entry: ManifestEntry, lease: DocumentLease },
-	Create { entry: ManifestEntry, lease: DocumentLease },
-	Delete { path: Str, lease: DocumentLease },
+	Replace {
+		entry: ManifestEntry,
+		lease: DocumentLease,
+	},
+	/// A new document. Its lease is absent when the path had no parent to open
+	/// before the workspace lease was taken (ADR 0073 S4); the URI names it
+	/// then.
+	Create {
+		entry: ManifestEntry,
+		uri:   Str,
+		lease: Option<DocumentLease>,
+	},
+	Delete {
+		path:  Str,
+		lease: DocumentLease,
+	},
 }
 
 struct ApplyFailure {
 	reason:  pb::ConflictReason,
 	effects: bool,
-}
-
-impl RestorePlan {
-	const fn path(&self) -> &Str {
-		match self {
-			Self::Replace { entry, .. } | Self::Create { entry, .. } => &entry.path,
-			Self::Delete { path, .. } => path,
-		}
-	}
-
-	const fn is_delete(&self) -> bool {
-		matches!(self, Self::Delete { .. })
-	}
 }
 
 fn normalize_prefixes(paths: &[String]) -> Result<Vec<Str>, WorkspaceOperationError> {
@@ -2138,6 +2127,14 @@ fn worktree_info(record: &WorktreeRecord) -> Result<pb::WorktreeInfo, WorkspaceO
 		generation: record.generation,
 		props:      Default::default(),
 	})
+}
+
+/// The document target that names a document by URI, for one with no lease
+/// (ADR 0073 S4).
+fn uri_target(uri: &Str) -> document_pb::DocumentTarget {
+	document_pb::DocumentTarget {
+		target: Some(document_pb::document_target::Target::Uri(uri.to_string())),
+	}
 }
 
 fn file_uri(path: &Path) -> Result<Str, WorkspaceOperationError> {
