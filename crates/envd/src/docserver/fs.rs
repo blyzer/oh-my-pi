@@ -573,17 +573,7 @@ impl LocalFs {
 		let resolved = self.resolve_target(path.as_ref())?;
 		// Also refused for an approved privileged write: a protected location is
 		// never written through the file tools (ADR 0072 D5).
-		crate::exec_settings::refuse_protected_write(
-			&resolved.absolute,
-			&self.inner.protected_writes,
-		)
-		.map_err(|error| {
-			Self::io_error(
-				"refuse a protected write",
-				&resolved.absolute,
-				io::Error::new(io::ErrorKind::PermissionDenied, error),
-			)
-		})?;
+		self.refuse_protected_entry(&resolved.absolute)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
 		let (parent, destination_name) = self.open_parent(&resolved)?;
@@ -1190,17 +1180,7 @@ impl LocalFs {
 	) -> Result<DiskState> {
 		let resolved = self.resolve_entry(path.as_ref())?;
 		// An approved unlink is still a write to the protected location (ADR 0072 D5).
-		crate::exec_settings::refuse_protected_write(
-			&resolved.absolute,
-			&self.inner.protected_writes,
-		)
-		.map_err(|error| {
-			Self::io_error(
-				"refuse a protected write",
-				&resolved.absolute,
-				io::Error::new(io::ErrorKind::PermissionDenied, error),
-			)
-		})?;
+		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -1258,9 +1238,24 @@ impl LocalFs {
 		Ok(DiskState::Missing)
 	}
 
+	/// Refuses any mutation that would write to a protected location (ADR 0072
+	/// D5).
+	fn refuse_protected_entry(&self, absolute: &Path) -> Result<()> {
+		crate::exec_settings::refuse_protected_write(absolute, &self.inner.protected_writes).map_err(
+			|error| {
+				Self::io_error(
+					"refuse a protected write",
+					absolute,
+					io::Error::new(io::ErrorKind::PermissionDenied, error),
+				)
+			},
+		)
+	}
+
 	/// Removes a file, link, empty directory, or recursively a directory tree.
 	pub fn remove(&self, path: impl AsRef<Path>, recursive: bool) -> Result<()> {
 		let resolved = self.resolve_entry(path.as_ref())?;
+		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let metadata = self
 			.inner
@@ -1290,6 +1285,8 @@ impl LocalFs {
 		let destination = self.resolve_entry(destination.as_ref())?;
 		Self::reject_root_entry(&source, "rename")?;
 		Self::reject_root_entry(&destination, "rename")?;
+		self.refuse_protected_entry(&source.absolute)?;
+		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = self
 			.inner
 			.root
@@ -1326,6 +1323,7 @@ impl LocalFs {
 		};
 		let destination = self.resolve_entry(destination.as_ref())?;
 		Self::reject_root_entry(&destination, "copy")?;
+		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = match follow_source {
 			FollowSymlinks::No => self.inner.root.symlink_metadata(&source.relative),
 			FollowSymlinks::Yes => self.inner.root.metadata(&source.relative),
@@ -2200,17 +2198,7 @@ impl LocalFs {
 		let resolved = self.resolve_entry(path)?;
 		// Deletes and moves are file-tool writes too: a protected location is never
 		// removed, moved out of, or moved into (ADR 0072 D5).
-		crate::exec_settings::refuse_protected_write(
-			&resolved.absolute,
-			&self.inner.protected_writes,
-		)
-		.map_err(|error| {
-			Self::io_error(
-				"refuse a protected write",
-				&resolved.absolute,
-				io::Error::new(io::ErrorKind::PermissionDenied, error),
-			)
-		})?;
+		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, operation)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -3126,6 +3114,68 @@ mod tests {
 			assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
 			assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
 		}
+	}
+
+	#[test]
+	fn protected_config_root_is_not_removed_renamed_or_copied_into_through_the_filesystem() {
+		fn refused<T>(result: Result<T>) -> bool {
+			matches!(result, Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
+		}
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let outside = real.join("evil.cfg");
+		fs::write(&outside, b"plant").expect("outside fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		assert!(
+			refused(filesystem.remove(&config_file, false)),
+			"a remove inside the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.rename(
+				&config_file,
+				real.join("moved.cfg"),
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a move out of the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.rename(
+				&outside,
+				config_root.join("planted.cfg"),
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a move into the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.copy(
+				&outside,
+				config_root.join("copied.cfg"),
+				FollowSymlinks::No,
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a copy into the protected config root was admitted"
+		);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		assert_eq!(fs::read(&outside).expect("outside bytes"), b"plant");
+		assert!(!real.join("moved.cfg").exists());
+		assert!(!config_root.join("planted.cfg").exists());
+		assert!(!config_root.join("copied.cfg").exists());
+		filesystem
+			.copy(
+				&config_file,
+				real.join("readout.cfg"),
+				FollowSymlinks::No,
+				DestinationOverwritePolicy::FailIfExists,
+			)
+			.expect("reading a protected file out stays allowed");
+		assert_eq!(fs::read(real.join("readout.cfg")).expect("readout bytes"), b"keep");
 	}
 
 	#[test]
