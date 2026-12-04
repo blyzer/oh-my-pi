@@ -22,7 +22,9 @@ use omp_envd::{
 use omp_ext::config::{StaticDeclaration, StaticDeclarations};
 use omp_proto::{
 	SCHEMA_REV,
-	env::v1::{Admission, AdmitInvocation, ClientHello, CreateWorktree, InvokeTool},
+	env::v1::{
+		Admission, AdmitInvocation, ClientHello, CreateWorktree, InvokeTool, MergeMode, MergeWorktree,
+	},
 };
 use omp_tool::{CallOutcome, Registry};
 use serde_json::{Value, json};
@@ -302,6 +304,61 @@ async fn p9_control_extension_is_rooted_in_the_isolated_worktree() -> Result<()>
 	);
 
 	drop(child);
+	parent_env.shutdown().await?;
+	Ok(())
+}
+
+/// ADR 0073 S4 (D6), end to end through the Environment wire: a child-made
+/// in-root link and a child-made empty directory reach the parent on a merge,
+/// with no conflict.
+#[tokio::test]
+async fn p9_merge_lands_child_links_and_empty_directories_in_the_parent() -> Result<()> {
+	use std::os::unix::fs::symlink;
+
+	let parent = Scratch::new().context("create parent project")?;
+	parent.write("src/a.txt", b"a\n")?;
+	let parent_env = EnvHarness::spawn(&parent, Registry::new()).await?;
+	let created = within(
+		"create isolated worktree",
+		DEFAULT_TIMEOUT,
+		parent_env.client().create_worktree(CreateWorktree {
+			name: "p9-merge-kinds".to_owned(),
+			owner_pid: process::id(),
+			..CreateWorktree::default()
+		}),
+	)
+	.await??;
+	let worktree = created
+		.worktree
+		.context("environment omitted worktree identity")?;
+	let root = Url::parse(&worktree.root_uri)
+		.context("parse worktree root URI")?
+		.to_file_path()
+		.map_err(|()| error(format!("worktree root was not a file URI")))?;
+	fs::create_dir(root.join("newdir")).context("child creates a directory")?;
+	symlink("src/a.txt", root.join("newlink")).context("child creates an in-root link")?;
+
+	let merged = within(
+		"merge isolated worktree",
+		DEFAULT_TIMEOUT,
+		parent_env.client().merge_worktree(MergeWorktree {
+			id: worktree.id.clone(),
+			mode: MergeMode::Patch as i32,
+			..MergeWorktree::default()
+		}),
+	)
+	.await??;
+	assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+	assert!(
+		parent.project().join("newdir").is_dir(),
+		"the child's empty directory did not reach the parent",
+	);
+	assert_eq!(
+		fs::read_link(parent.project().join("newlink")).context("parent link")?,
+		PathBuf::from("src/a.txt"),
+		"the child's in-root link did not reach the parent",
+	);
+
 	parent_env.shutdown().await?;
 	Ok(())
 }

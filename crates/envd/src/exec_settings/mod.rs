@@ -7,7 +7,7 @@ mod shell;
 pub use async_jobs::AsyncJobSettings;
 pub(crate) use sandbox::{
 	EnvironmentInheritance, ReadMode, SandboxSettings, UnscopedWrites, is_credential_store_path,
-	valid_domain_name,
+	protected_spelling, valid_domain_name,
 };
 pub use sandbox::{
 	ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, SV_SANDBOX_NETWORK_MODE,
