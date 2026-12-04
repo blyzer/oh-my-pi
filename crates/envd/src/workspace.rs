@@ -26,7 +26,9 @@ mod operations;
 
 use std::{fs, num, thread};
 
-pub use operations::{WorkspaceOperationError, WorkspaceOperations, WorktreeMerge};
+pub use operations::{
+	MergeOperation, MergePlan, WorkspaceOperationError, WorkspaceOperations, WorktreeMerge,
+};
 
 const SEARCH_CHANNEL_DEPTH: usize = 16;
 const SEARCH_POLL_INTERVAL: Duration = Duration::from_millis(10);

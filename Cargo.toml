@@ -136,6 +136,7 @@ omp-core = { path = "crates/core", version = "2.0.0" }
 omp-dom = { path = "crates/dom", version = "2.0.0" }
 omp-journal = { path = "crates/journal", version = "2.0.0" }
 omp-kb = { path = "crates/kb", version = "2.0.0" }
+omp-evalgate = { path = "crates/evalgate", version = "2.0.0" }
 objc2-core-graphics = "=0.3.2"
 omp-desktop = { path = "crates/desktop", version = "2.0.0" }
 omp-driver = { path = "crates/driver", version = "2.0.0", default-features = false }
