@@ -1,6 +1,6 @@
 # 0063. Desktop input: layout-aware XKB typing on Wayland and macOS drag release on abort; the macOS intervention guard is deferred
 
-Status: accepted by the owner on 2026-12-03 for Part A and Part C, with the recommended answers below; Part B stays deferred (machine-reviewed by EGM, 3 rounds)
+Status: accepted by the owner on 2026-12-03 for Part A and Part C, with the recommended answers below; Part B stays deferred (machine-reviewed by EGM, 3 rounds); C1 implemented behind the default-off `sv_computer_release_on_abort`, convar default not turned on
 Date: 2026-11-14 (first draft 2026-11-13)
 Area: tools
 

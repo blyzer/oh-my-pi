@@ -30,4 +30,8 @@ operations for that target, so scaled and multi-display images remain aligned
 with native desktop coordinates. Window IDs and accessibility references are
 opaque, backend-owned capabilities are reported explicitly, and permission or
 backend failures are returned as typed `DesktopError` values rather than
-silently degrading an operation.
+silently degrading an operation. When `sv_computer_release_on_abort` is
+enabled, a cancelled or failed macOS drag posts a mouse-up at the last
+delivered point, and key chords resolve every key code before pressing any, so
+an invalid key after a modifier posts nothing. The setting is off by default;
+with it off, drag and chord behaviour is unchanged.
