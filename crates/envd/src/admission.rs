@@ -89,6 +89,12 @@ pub(crate) enum DynamicAdmissionError {
 	},
 }
 
+/// Device leaves the host asks for on every call, in every approval mode,
+/// unless an operator policy names the leaf or its root (ADR 0081 R3).
+/// `exec/start` starts remote execution the operator pays for. Admission judges
+/// such a call by the leaf's own path, so its prompt names the leaf.
+pub(crate) const PINNED_LEAVES: &[&str] = &["exec/start"];
+
 /// Shared admission authority for targets resolved inside another tool.
 ///
 /// Dynamic and native routes pass the resolved target's own [`Effects`] and
@@ -150,15 +156,33 @@ impl DynamicAdmission {
 		if cancellation.is_cancelled() {
 			return Err(DynamicAdmissionError::Cancelled { target });
 		}
-		let resolved = resolve_approval(
+		let user_policy = self
+			.overrides
+			.get(&target)
+			.or_else(|| {
+				self
+					.overrides
+					.get(target.as_str().split('/').next().unwrap_or_default())
+			})
+			.copied();
+		let pinned = PINNED_LEAVES.contains(&target.as_str()) && user_policy.is_none();
+		let mut resolved = resolve_approval(
 			invocation_id.clone(),
 			target.clone(),
 			effects,
 			confinement,
 			self.mode,
 			self.sandbox,
-			self.overrides.get(&target).copied(),
+			if pinned {
+				Some(ApprovalPolicy::Prompt)
+			} else {
+				user_policy
+			},
 		);
+		if pinned {
+			resolved.source = ApprovalSource::Host;
+			resolved.policy_key = None;
+		}
 		match resolved.policy {
 			ApprovalPolicy::Allow => return Ok(resolved),
 			ApprovalPolicy::Deny => {
@@ -204,7 +228,7 @@ impl DynamicAdmission {
 					NETWORK_APPROVAL_KIND,
 				)
 			});
-		let reasons = (resolved.tier != ApprovalTier::Fetch)
+		let reasons = (resolved.tier != ApprovalTier::Fetch || pinned)
 			.then(|| {
 				requirement(
 					sf!("Approve dynamic target"),
