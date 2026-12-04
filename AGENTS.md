@@ -826,6 +826,15 @@ Follow these stages:
 - Preserve user edits and in-flight renames. Never revert or use destructive
   checkout operations against them.
 
+### Commit and push authorization
+
+Commit and push task-related changes without asking for confirmation. This
+standing authorization applies to future sessions in this repository. Include
+only your own task changes, preserve unrelated work, and run normal
+verification and hooks. Push only to task branches. This does not authorize
+force-pushing, rewriting shared history, pushing directly to protected
+branches, or merging outside previously agreed conditions.
+
 ### Autonomous runs
 
 Applies to any run the user has delegated end to end, whatever tool the
