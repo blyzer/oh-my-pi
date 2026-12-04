@@ -8618,6 +8618,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-evalgate"
+version = "2.0.0"
+dependencies = [
+ "omp-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "omp-exec"
 version = "2.0.0"
 dependencies = [
