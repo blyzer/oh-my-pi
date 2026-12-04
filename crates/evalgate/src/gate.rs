@@ -810,11 +810,13 @@ impl FlowState {
 				file: file.clone(),
 			});
 		}
-		// A name that is not provably a train transcript could still be a test one.
+		// Only a transcript provably named for a train case remains acceptable; any
+		// other name (unparsable, empty or unknown id) could still be a held-out one.
+		let train_ids: FastHashSet<&str> = split.train().iter().map(Str::as_str).collect();
 		if let Some(file) = candidate
 			.traces
 			.iter()
-			.find(|file| trace_case(file.as_str()).is_none())
+			.find(|file| !trace_case(file.as_str()).is_some_and(|id| train_ids.contains(id)))
 		{
 			return Err(GateError::UnverifiableTrace { variant, file: file.clone() });
 		}

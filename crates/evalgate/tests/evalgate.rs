@@ -190,6 +190,9 @@ fn test_trace_with_a_path_or_unknown_name_is_rejected() {
 		format!("traces/{}_rep0.json", state.test_ids()[0]),
 		format!("{}_rep0.JSON", state.test_ids()[0]),
 		"notes.txt".to_owned(),
+		"unknown_rep0.json".to_owned(),
+		"_rep0.json".to_owned(),
+		"traces/unknown_rep0.json".to_owned(),
 	] {
 		let mut data = run(&state, scored(0.5, 0.0, 0.0));
 		let file = Str::new(leaked);
@@ -199,6 +202,33 @@ fn test_trace_with_a_path_or_unknown_name_is_rejected() {
 			Err(GateError::UnverifiableTrace { variant: Variant::BASELINE, file })
 		);
 	}
+}
+
+#[test]
+fn train_traces_stay_accepted_beside_the_membership_check() {
+	let mut state = flow(&[]);
+	let mut data = run(&state, scored(0.5, 0.0, 0.0));
+	for id in state.train_ids() {
+		for rep in 0..REPS {
+			data.traces.push(Str::new(format!("{id}_rep{rep}.json")));
+		}
+	}
+	state
+		.gate(Variant::BASELINE, "baseline", &data, None)
+		.expect("every train transcript is accepted");
+}
+
+#[test]
+fn test_trace_takes_precedence_over_unverifiable_trace() {
+	let mut state = flow(&[]);
+	let mut data = run(&state, scored(0.5, 0.0, 0.0));
+	data.traces.push(Str::new("unknown_rep0.json"));
+	let leaked = Str::new(format!("{}_rep0.json", state.test_ids()[0]));
+	data.traces.push(leaked.clone());
+	assert_eq!(
+		state.gate(Variant::BASELINE, "baseline", &data, None),
+		Err(GateError::TestTrace { variant: Variant::BASELINE, count: 1, file: leaked })
+	);
 }
 
 #[test]
