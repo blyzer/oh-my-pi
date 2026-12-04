@@ -579,8 +579,14 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
 	candidates.extend(credential_store_paths(data_dir));
-	if let Ok(config_root) = omp_core::dirs::profile_config_dir(home) {
-		candidates.push(config_root.join("agent/extensions"));
+	// The config root holds `config.cfg`, the agent assets and the cfg scripts
+	// (`~/.o2`, or `OMP_CONFIG_DIR`). The active profile directory sits under
+	// it; both are named so each stays protected when a profile is selected
+	// (ADR 0072 D5). The data directory is outside it by default.
+	candidates.push(omp_core::dirs::config_dir(home));
+	if let Ok(profile_dir) = omp_core::dirs::profile_config_dir(home) {
+		candidates.push(profile_dir.join("agent/extensions"));
+		candidates.push(profile_dir);
 	}
 	let mut paths = candidates
 		.into_iter()
@@ -618,7 +624,7 @@ fn path_digest_spelling(path: &Path) -> Cow<'_, str> {
 
 /// The canonical spelling of a protected location, or its absolute spelling
 /// when no ancestor of it can be canonicalized.
-fn protected_spelling(path: PathBuf) -> PathBuf {
+pub(crate) fn protected_spelling(path: PathBuf) -> PathBuf {
 	canonical_protected_location(&path)
 		.unwrap_or_else(|_| std::path::absolute(&path).unwrap_or(path))
 }
@@ -1111,11 +1117,44 @@ mod tests {
 			Ok(inside) => real.join("home-real").join(inside),
 			Err(_) => extension_root,
 		};
-		let mut expected = vec![real.join("data-real/ext"), canonical_extension_root];
+		// The config root and the active profile directory are protected too.
+		let canonical_under_home = |path: PathBuf| match path.strip_prefix(&home) {
+			Ok(inside) => real.join("home-real").join(inside),
+			Err(_) => path,
+		};
+		let config_root = canonical_under_home(omp_core::dirs::config_dir(&home));
+		let profile_dir = canonical_under_home(
+			omp_core::dirs::profile_config_dir(&home).expect("profile config root"),
+		);
+		let mut expected =
+			vec![real.join("data-real/ext"), canonical_extension_root, config_root, profile_dir];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
+		expected.dedup();
 
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
+	}
+
+	/// The config root (`config.cfg`, agent assets, cfg scripts) is a protected
+	/// write path with or without a data directory override, so sandboxed shell
+	/// writes and the file tools both see it as protected (ADR 0072 D5).
+	#[cfg(unix)]
+	#[test]
+	fn the_config_root_is_a_protected_write_path() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		let home = real.join("home");
+		let data_dir = real.join("data");
+		let protected = protected_write_paths(&data_dir, &home);
+		let config_root = protected_spelling(omp_core::dirs::config_dir(&home));
+		assert!(protected.contains(&config_root), "{protected:?} lacks {config_root:?}");
+		// It is a directory above the extension root, not a sibling of it.
+		assert!(
+			protected
+				.iter()
+				.any(|path| path != &config_root && path.starts_with(&config_root)),
+			"the extension root sits under the config root: {protected:?}"
+		);
 	}
 
 	/// Two spellings of one location collapse to a single protected path.
@@ -1140,7 +1179,8 @@ mod tests {
 		// The store resolves to the extension root, so both candidates name it.
 		symlink(&extension_root, data_dir.join("ext")).expect("store link");
 
-		let mut expected = vec![extension_root];
+		// The config root contains the extension root, so it is one more entry.
+		let mut expected = vec![extension_root, omp_core::dirs::config_dir(&home)];
 		expected.extend(credential_store_paths(&data_dir));
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);

@@ -2963,6 +2963,37 @@ mod tests {
 	/// The grants store and the user extension root are denied to sandboxed
 	/// writes even under a writable root, whether they exist yet or not; only
 	/// absolute paths are accepted.
+	/// The config root is a protected write path even under a writable
+	/// workspace: `config.cfg` and the profile directory are refused by the
+	/// sandbox policy, and a sibling file stays writable (ADR 0072 D5, T9).
+	#[test]
+	fn sandbox_denies_writes_to_the_config_root_under_the_workspace() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let root = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		let config_root = root.join(".o2");
+		let profile = config_root.join("profiles/work");
+		fs::create_dir_all(&profile).expect("profile directory");
+		fs::write(config_root.join("config.cfg"), "").expect("config.cfg");
+		let settings = SandboxSettings {
+			protected_write_paths: vec![config_root.clone(), profile.clone()],
+			..SandboxSettings::default()
+		};
+		let parts = policy_parts(&settings, &root, WriteMode::Scoped, None, None).expect("policy");
+		for denied in [
+			config_root.join("config.cfg"),
+			config_root.join("new.cfg"),
+			config_root.join("agent/skill.md"),
+			profile.join("config.cfg"),
+		] {
+			assert!(
+				parts.file_policy.check_write(&denied).is_err(),
+				"allowed a write to {}",
+				denied.display()
+			);
+		}
+		assert!(parts.file_policy.check_write(&root.join("src.rs")).is_ok());
+	}
+
 	#[test]
 	fn sandbox_denies_write_to_protected_paths() {
 		let workspace = tempfile::tempdir().expect("workspace");
