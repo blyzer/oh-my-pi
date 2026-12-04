@@ -1189,6 +1189,18 @@ impl LocalFs {
 		recursive: bool,
 	) -> Result<DiskState> {
 		let resolved = self.resolve_entry(path.as_ref())?;
+		// An approved unlink is still a write to the protected location (ADR 0072 D5).
+		crate::exec_settings::refuse_protected_write(
+			&resolved.absolute,
+			&self.inner.protected_writes,
+		)
+		.map_err(|error| {
+			Self::io_error(
+				"refuse a protected write",
+				&resolved.absolute,
+				io::Error::new(io::ErrorKind::PermissionDenied, error),
+			)
+		})?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -3105,6 +3117,15 @@ mod tests {
 			"a move into the protected config root was admitted"
 		);
 		assert_eq!(fs::read(&outside).expect("outside bytes"), b"plant");
+		for recursive in [false, true] {
+			let Err(Error::Io { source, .. }) =
+				filesystem.remove_no_follow_if(&config_file, true, recursive)
+			else {
+				panic!("an approved unlink inside the protected config root was admitted");
+			};
+			assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+			assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		}
 	}
 
 	#[test]
