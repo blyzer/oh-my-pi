@@ -435,6 +435,83 @@ fn default_reasoning(
 	}
 }
 
+/// One isolated call on `meta`'s target. The client is re-targeted only while
+/// the call is planned, and restored before the call awaits: `Client::plan`
+/// copies the call metadata synchronously, so a dropped or timed-out call
+/// leaves the live target in place (ADR 0064 S0a).
+async fn isolated_chat(
+	routes: &mut PinnedRoutes,
+	meta: CallMeta,
+	request: ChatRequest,
+) -> Result<ChatStream, omp_ai::Error> {
+	let live = routes.client().call_meta().clone();
+	routes.client_mut().set_call_meta(meta);
+	let planned = routes.client().plan(&request);
+	routes.client_mut().set_call_meta(live);
+	routes.client_mut().execute_plan(planned?).await
+}
+
+/// Gives an isolated call the reasoning its request asks for: an explicit
+/// effort resolves for `model` (ADR 0064 S0b), anything else takes
+/// `ai_thinking` through [`default_reasoning`].
+fn isolated_call_reasoning(
+	catalog: &omp_catalog::snapshot::Catalog,
+	con: &omp_con::Ctx,
+	model: &omp_catalog::ModelKey<str>,
+	request: &mut ChatRequest,
+) {
+	let explicit = match &request.reasoning {
+		Setting::Prefer(requested) if requested.effort.is_some() => {
+			Some(isolated_reasoning(catalog, model, requested).map(Setting::Prefer))
+		},
+		Setting::Require(requested) if requested.effort.is_some() => {
+			Some(isolated_reasoning(catalog, model, requested).map(Setting::Require))
+		},
+		_ => None,
+	};
+	match explicit {
+		Some(resolved) => request.reasoning = resolved.unwrap_or(Setting::Unset),
+		None => default_reasoning(catalog, con, model, request),
+	}
+}
+
+/// Resolves an explicit reasoning effort for an isolated call to `model`
+/// (ADR 0064 S0b). An effort the policy supports is kept. An `off` the policy
+/// does not support takes its lowest listed effort, and any other effort
+/// clamps to the policy ceiling. The policy default is never used. `None`
+/// (unset) when the model has no thinking policy or its routing cannot spell
+/// the resolved effort. Only the effort changes.
+fn isolated_reasoning(
+	catalog: &omp_catalog::snapshot::Catalog,
+	model: &omp_catalog::ModelKey<str>,
+	requested: &omp_ai::ReasoningRequest,
+) -> Option<omp_ai::ReasoningRequest> {
+	let spec = catalog.model(model)?;
+	let policy = catalog.thinking_policy(spec.thinking.as_ref()?)?;
+	let wanted = omp_catalog::ThinkingEffort::from(requested.effort?);
+	let effort = if policy.supports(wanted) {
+		wanted
+	} else if wanted == omp_catalog::ThinkingEffort::Off {
+		policy
+			.efforts
+			.iter()
+			.copied()
+			.filter(|listed| *listed != omp_catalog::ThinkingEffort::Off)
+			.min()?
+	} else {
+		omp_catalog::clamp_thinking_effort(policy, Some(wanted), None)?
+	};
+	let wire_model = omp_catalog::WireModelId::from_ref(model.as_str());
+	if spec
+		.thinking_routing
+		.resolve(policy, Some(effort), wire_model)
+		.is_err()
+	{
+		return None;
+	}
+	Some(omp_ai::ReasoningRequest { effort: Some(effort.into()), ..requested.clone() })
+}
+
 /// `base` re-targeted at `model`, keeping an explicit provider constraint.
 fn retarget(base: &Target, model: omp_catalog::ModelKey) -> Target {
 	match base {
@@ -1831,14 +1908,10 @@ impl omp_agent::Inference for ProductionInference {
 		let resolved = isolated_call_model(self.routes.catalog().as_ref(), &self.con, selector);
 		async move {
 			let key = resolved?;
-			default_reasoning(self.routes.catalog().as_ref(), &self.con, &key, &mut request);
-			let live = self.routes.client_mut().call_meta().clone();
+			isolated_call_reasoning(self.routes.catalog().as_ref(), &self.con, &key, &mut request);
 			let mut meta = self.meta.clone();
 			meta.target = retarget(&self.meta.target, key);
-			self.routes.client_mut().set_call_meta(meta);
-			let result = self.routes.client_mut().execute(request).await;
-			self.routes.client_mut().set_call_meta(live);
-			result
+			isolated_chat(&mut self.routes, meta, request).await
 		}
 	}
 
@@ -4186,24 +4259,31 @@ mod tests {
 	use std::sync::Arc;
 
 	use omp_ai::{
-		ChatRequest, NegotiationPolicy, RequestId, Sampling, Setting,
+		CallAffinity, CallMeta, ChatRequest, ContentPart, ExecutionBudget, Message,
+		NegotiationPolicy, ReasoningVisibility, Registry, RequestId, Role, Sampling, Setting, Target,
 		codec::{
 			EncodeContext,
 			openai_responses::{OpenAiResponsesCodec, OpenAiResponsesOptions},
 		},
+		layer::{LayerCall, stack::RouteProviderService},
+		provider::fake::{FakeProvider, FakeScript},
+		receipt::ReasonId,
+		registry::RouteUnavailable,
 	};
 	use omp_catalog::{
-		ModelKey, ReasoningEffort, ThinkingEffort, ThinkingPolicy, WireTarget, snapshot::Catalog,
+		ModelKey, OperationKind, ReasoningEffort, ThinkingEffort, ThinkingPolicy, WireTarget,
+		snapshot::Catalog,
 	};
-	use omp_core::sf;
+	use omp_core::{Str, sf};
 	use omp_ext::workspace_trust::WorkspaceTrust;
 
 	use super::{
-		EphemeralJournal, HeadlessError, KernelOptions, PromptOverrides, apply_model_override,
-		convar_reasoning, install_prompt_facts, install_workpool_yield_contract,
-		install_yield_contract, isolated_call_model, remember_terminal_session,
-		replicate_outcome_blob, replicate_verdict_parts, retarget, route_facts, select_journal_path,
-		session_local_tree, validate_tool_names,
+		EphemeralJournal, HeadlessError, KernelOptions, PinnedRoutes, PromptOverrides,
+		apply_model_override, convar_reasoning, install_prompt_facts,
+		install_workpool_yield_contract, install_yield_contract, isolated_call_model,
+		isolated_call_reasoning, isolated_chat, remember_terminal_session, replicate_outcome_blob,
+		replicate_verdict_parts, retarget, route_facts, select_journal_path, session_local_tree,
+		validate_tool_names,
 	};
 
 	const GPT5: &str = "openai/gpt-5";
@@ -5896,5 +5976,304 @@ mod tests {
 		assert!(!super::resumable_blob_error(&omp_env::ClientError::ReconnectFailed(Arc::new(
 			omp_env::ReconnectFailure::Fault(std::io::Error::other("fault")),
 		))));
+	}
+
+	// S0a and S0b (ADR 0064): isolated calls. Each test fails before its fix.
+
+	/// A one-message chat request carrying the given reasoning.
+	fn isolated_request(reasoning: Setting<omp_ai::ReasoningRequest>) -> ChatRequest {
+		ChatRequest {
+			messages: Arc::from([Message {
+				role:    Role::User,
+				content: Arc::from([ContentPart::Text { text: Str::new_static("hi"), proof: None }]),
+				name:    None,
+			}]),
+			tools: Arc::from([]),
+			hosted_tools: Arc::from([]),
+			tool_choice: Setting::Unset,
+			output: Setting::Unset,
+			reasoning,
+			verbosity: Setting::Unset,
+			cache_retention: Setting::Unset,
+			service_tier: Setting::Unset,
+			sampling: Sampling::default(),
+			max_output_tokens: Some(16),
+			top_logprobs: None,
+			safety: Arc::from([]),
+			negotiation: NegotiationPolicy::default(),
+			forced_call: None,
+		}
+	}
+
+	/// Routes pinned to gpt-5, whose judge model has one route that answers
+	/// with the given script. Returns the routes, the judge call metadata and
+	/// the live target.
+	fn isolated_fixture(script: FakeScript) -> (PinnedRoutes, CallMeta, Target) {
+		let mut compiled = Catalog::embedded().compiled().clone();
+		for provider in &mut compiled.providers {
+			provider.management = omp_catalog::ManagementCapabilities {
+				operations:        omp_catalog::OperationBits::empty(),
+				multiple_accounts: false,
+				refresh:           false,
+				principal_quota:   false,
+			};
+		}
+		let artifacts = Catalog::encode(compiled, omp_catalog::snapshot::SnapshotProvenance {
+			source_digest: [0; 32],
+		})
+		.expect("catalog snapshot");
+		let catalog = Arc::new(Catalog::decode(&artifacts.postcard).expect("catalog decode"));
+		let judge = catalog
+			.models()
+			.iter()
+			.find(|spec| {
+				spec.key.as_str() != GPT5
+					&& spec.routes.len() == 1
+					&& spec
+						.capabilities
+						.operations
+						.contains_kind(OperationKind::Chat)
+			})
+			.expect("a single-route chat model other than gpt-5");
+		let route_id = judge.routes.first().expect("judge route").clone();
+		let provider = catalog
+			.route(&route_id)
+			.expect("judge route spec")
+			.provider
+			.clone();
+		let fake = FakeProvider::new(provider, route_id.clone());
+		fake.push(script);
+		let service = {
+			let fake = fake.clone();
+			RouteProviderService::new(tower::service_fn(move |call: LayerCall<omp_ai::Call>| {
+				tower::ServiceExt::oneshot(fake.clone(), call.payload)
+			}))
+		};
+		let mut builder = Registry::builder(Arc::clone(&catalog));
+		for candidate in catalog.routes() {
+			builder = if candidate.id == route_id {
+				builder.register_route(candidate.id.clone(), service.clone())
+			} else {
+				builder.register_unavailable(RouteUnavailable::new(
+					candidate.id.clone(),
+					ReasonId(sf!("isolated-call-scripted-route-only")),
+					None,
+				))
+			}
+			.expect("route registers");
+		}
+		let registry = builder.build().expect("registry");
+		let live = CallMeta {
+			id:             RequestId::from("isolated-live"),
+			target:         Target::Model(ModelKey::from(GPT5)),
+			deadline:       None,
+			budget:         ExecutionBudget::default(),
+			session:        None,
+			debug_session:  None,
+			response_hooks: Default::default(),
+		};
+		let judge_meta = CallMeta {
+			id: RequestId::from("isolated-judge"),
+			target: Target::Model(judge.key.clone()),
+			..live.clone()
+		};
+		let target = live.target.clone();
+		(PinnedRoutes::new(registry.into_handle(), live, CallAffinity::none()), judge_meta, target)
+	}
+
+	/// Polls one isolated call once, then drops it while it is still in flight.
+	async fn drop_mid_flight(routes: &mut PinnedRoutes, meta: CallMeta, request: ChatRequest) {
+		let mut call = std::pin::pin!(isolated_chat(routes, meta, request));
+		std::future::poll_fn(|cx| {
+			let _ = std::future::Future::poll(call.as_mut(), cx);
+			std::task::Poll::Ready(())
+		})
+		.await;
+	}
+
+	#[tokio::test]
+	async fn dropped_chat_on_restores_the_live_target() {
+		let (script, _cancellation) = FakeScript::cancellable(OperationKind::Chat);
+		let (mut routes, judge, live) = isolated_fixture(script);
+		drop_mid_flight(&mut routes, judge, isolated_request(Setting::Unset)).await;
+		assert_eq!(
+			routes.client().call_meta().target,
+			live,
+			"a dropped judge call left the client on the judge model"
+		);
+	}
+
+	#[tokio::test]
+	async fn timed_out_chat_on_restores_the_live_target() {
+		let (script, _cancellation) = FakeScript::cancellable(OperationKind::Chat);
+		let (mut routes, judge, live) = isolated_fixture(script);
+		let timed_out = tokio::time::timeout(
+			std::time::Duration::from_millis(20),
+			isolated_chat(&mut routes, judge, isolated_request(Setting::Unset)),
+		)
+		.await;
+		assert!(timed_out.is_err(), "the scripted judge never answers");
+		assert_eq!(
+			routes.client().call_meta().target,
+			live,
+			"a timed-out judge call left the client on the judge model"
+		);
+	}
+
+	#[tokio::test]
+	async fn completed_chat_on_still_restores() {
+		let (mut routes, judge, live) = isolated_fixture(FakeScript::chat(Vec::new()));
+		let answered = isolated_chat(&mut routes, judge, isolated_request(Setting::Unset)).await;
+		assert!(answered.is_ok(), "the scripted judge completes");
+		assert_eq!(
+			routes.client().call_meta().target,
+			live,
+			"a completed judge call left the client on the judge model"
+		);
+	}
+
+	/// The reasoning an isolated call to `model` carries after the seam, with
+	/// ai_thinking set to `thinking`.
+	fn isolated_reasoning_for(
+		model: &str,
+		thinking: &str,
+		reasoning: Setting<omp_ai::ReasoningRequest>,
+	) -> Setting<omp_ai::ReasoningRequest> {
+		let ctx = omp_con::Ctx::new();
+		ctx.restore_session_write("ai_thinking", thinking)
+			.expect("restored thinking");
+		let mut request = isolated_request(reasoning);
+		isolated_call_reasoning(Catalog::embedded(), &ctx, ModelKey::from_ref(model), &mut request);
+		request.reasoning
+	}
+
+	fn hidden_effort(effort: ThinkingEffort) -> omp_ai::ReasoningRequest {
+		omp_ai::ReasoningRequest {
+			visibility:          ReasoningVisibility::Hidden,
+			effort:              Some(ReasoningEffort::from(effort)),
+			max_tokens:          None,
+			preserve_signatures: false,
+		}
+	}
+
+	/// The lowest effort a policy lists, ignoring off.
+	fn lowest_listed(policy: &ThinkingPolicy) -> Option<ReasoningEffort> {
+		policy
+			.efforts
+			.iter()
+			.copied()
+			.filter(|effort| *effort != ThinkingEffort::Off)
+			.min()
+			.map(ReasoningEffort::from)
+	}
+
+	/// A model that cannot stop reasoning, with its id and thinking policy.
+	fn effort_required(catalog: &Catalog) -> (String, &ThinkingPolicy) {
+		catalog
+			.models()
+			.iter()
+			.find_map(|spec| {
+				let policy = catalog.thinking_policy(spec.thinking.as_ref()?)?;
+				(policy.requires_effort == Some(true)).then(|| (spec.key.as_str().to_owned(), policy))
+			})
+			.expect("embedded catalog has a model that cannot stop reasoning")
+	}
+
+	#[test]
+	fn explicit_off_ignores_ai_thinking() {
+		let policy = gpt5_policy(Catalog::embedded());
+		let reasoning =
+			isolated_reasoning_for(GPT5, "high", Setting::Prefer(hidden_effort(ThinkingEffort::Off)));
+		let expected = if policy.supports(ThinkingEffort::Off) {
+			Some(ReasoningEffort::from(ThinkingEffort::Off))
+		} else {
+			lowest_listed(policy)
+		};
+		assert_eq!(effort(&reasoning), expected, "explicit off is not replaced by ai_thinking");
+	}
+
+	#[test]
+	fn explicit_effort_on_policyless_model_is_unset() {
+		let model = Catalog::embedded()
+			.models()
+			.iter()
+			.find(|spec| spec.thinking.is_none())
+			.expect("embedded catalog has a non-reasoning model")
+			.key
+			.as_str()
+			.to_owned();
+		let reasoning = isolated_reasoning_for(
+			&model,
+			"high",
+			Setting::Prefer(hidden_effort(ThinkingEffort::High)),
+		);
+		assert!(
+			matches!(reasoning, Setting::Unset),
+			"{model}: an explicit effort has no policy to resolve against"
+		);
+	}
+
+	#[test]
+	fn explicit_off_on_effort_required_model_takes_lowest_listed() {
+		let (model, policy) = effort_required(Catalog::embedded());
+		let reasoning = isolated_reasoning_for(
+			&model,
+			"high",
+			Setting::Prefer(hidden_effort(ThinkingEffort::Off)),
+		);
+		assert_eq!(
+			effort(&reasoning),
+			lowest_listed(policy),
+			"{model}: explicit off takes the lowest listed effort"
+		);
+	}
+
+	#[test]
+	fn explicit_off_never_takes_default_level() {
+		let (model, policy) = effort_required(Catalog::embedded());
+		let reasoning = isolated_reasoning_for(
+			&model,
+			"high",
+			Setting::Prefer(hidden_effort(ThinkingEffort::Off)),
+		);
+		let resolved = effort(&reasoning);
+		assert_eq!(
+			resolved,
+			lowest_listed(policy),
+			"{model}: explicit off takes the lowest listed effort"
+		);
+		assert_ne!(
+			resolved,
+			policy.default_level.map(ReasoningEffort::from),
+			"{model}: explicit off never takes the policy default level"
+		);
+	}
+
+	#[test]
+	fn explicit_effort_keeps_variant_visibility_and_budget() {
+		let requested = omp_ai::ReasoningRequest {
+			visibility:          ReasoningVisibility::Summary,
+			effort:              Some(ReasoningEffort::from(ThinkingEffort::XHigh)),
+			max_tokens:          Some(2048),
+			preserve_signatures: true,
+		};
+		let reasoning = isolated_reasoning_for(GPT5, "low", Setting::Require(requested));
+		let Setting::Require(resolved) = reasoning else {
+			panic!("an explicit Require stays Require");
+		};
+		assert_eq!(
+			resolved.effort,
+			Some(ReasoningEffort::from(ThinkingEffort::High)),
+			"xhigh clamps to gpt-5's ceiling"
+		);
+		assert_eq!(resolved.visibility, ReasoningVisibility::Summary);
+		assert_eq!(resolved.max_tokens, Some(2048));
+		assert!(resolved.preserve_signatures);
+	}
+
+	#[test]
+	fn unset_isolated_call_still_inherits_ai_thinking() {
+		let reasoning = isolated_reasoning_for(GPT5, "low", Setting::Unset);
+		assert_eq!(effort(&reasoning), Some(ReasoningEffort::from(ThinkingEffort::Low)));
 	}
 }

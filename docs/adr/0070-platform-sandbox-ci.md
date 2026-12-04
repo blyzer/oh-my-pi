@@ -1,6 +1,6 @@
 # 0070. Platform sandbox and CI: no VM-backed macOS sandbox and no Windows test job now; the existing fallbacks stand
 
-Status: Proposed 2026-11-14; research-only, machine-reviewed (EGM, 2 rounds), not owner-approved
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O4, O9 and O10 below and the owner's answer to O7; O1, O2, O3, O5, O6, O8, O11 and O12 stay open (research-only, machine-reviewed by EGM, 2 rounds)
 Date: 2026-11-14
 Area: runtime
 
@@ -145,13 +145,13 @@ Nothing from upstream is reused: it has no VM sandbox, and its Vibemon client is
 - **O1.** Apple's macOS licence for guests: how many macOS guests a Mac may run. Not read (UNVERIFIED). Read it before any macOS-guest work.
 - **O2.** Nested virtualization: whether Virtualization.framework or HVF runs inside GitHub-hosted macOS runners is unknown. Assume VM work is testable only on a self-hosted Mac and a Linux host with `/dev/kvm`.
 - **O3.** Signing and entitlements for a VM backend. `package-macos.yml` is manual, "publishes nothing" and has no signing step (`.github/workflows/package-macos.yml:3-14`), so omp has no signing story to reuse; Vibemon's own macOS binaries need an ad-hoc signature with `hvf.entitlements` (its README).
-- **O4.** May a recipe name Tart, given its FSL licence? Recommendation: name Lima and Apple `container` first.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** May a recipe name Tart, given its FSL licence? Recommendation: name Lima and Apple `container` first.
 - **O5.** Seatbelt's removal date. None found. D4 trigger S stands until Apple states one.
 - **O6.** Can general tools (write, shell), not only reads and build runs, target an SSH host? Only `ssh://` reads were found (`crates/ssh/README.md:5-8`); not exhaustively searched. It gates any guest-over-SSH recipe.
-- **O7.** Does the owner want a Windows release? It decides WIN1 and the `omp-py` work.
+- **O7. Answered 2026-12-03: no Windows release for now; WIN1 and the `omp-py` Windows work stay unscheduled.** Does the owner want a Windows release? It decides WIN1 and the `omp-py` work.
 - **O8.** Hosted Windows minute rates and the cost of one run: not checked. NOT MEASURED.
-- **O9.** Ratify or replace the D5 and D6 numbers, and rule on how a VM-backed view would be requested: `CreateWorktree` has no backend field and an additive field changes the schema revision (`crates/proto/proto/omp/env/v1/env.proto:1154-1160`, `crates/proto/src/lib.rs:51`). Recommendation: keep the view as is and put any VM beneath an environment target, so no schema change is needed.
-- **O10.** Is "E2B API only" a requirement? The reference adapter uses Vibemon-specific calls. Recommendation: allow a Vibemon-specific call behind the adapter if X8 cannot pass otherwise, and record the adapter as Vibemon-specific.
+- **O9. Answered 2026-12-03: the recommendation is accepted.** Ratify or replace the D5 and D6 numbers, and rule on how a VM-backed view would be requested: `CreateWorktree` has no backend field and an additive field changes the schema revision (`crates/proto/proto/omp/env/v1/env.proto:1154-1160`, `crates/proto/src/lib.rs:51`). Recommendation: keep the view as is and put any VM beneath an environment target, so no schema change is needed.
+- **O10. Answered 2026-12-03: the recommendation is accepted.** Is "E2B API only" a requirement? The reference adapter uses Vibemon-specific calls. Recommendation: allow a Vibemon-specific call behind the adapter if X8 cannot pass otherwise, and record the adapter as Vibemon-specific.
 - **O11.** How can a vendor MicroVM backend be supplied? No extension API for `ExecutionBackend` exists and the `Delegated` execution adapter is not in code (Context). Options: a generic in-core adapter that drives a Python extension, or a Rust crate behind a feature. To be settled in ADR 0052's work before any MicroVM code.
 - **O12.** What should the exec sandbox and extension-host spawn do, and show the user, when `sandbox-exec` is gone? They have no fallback today (Context). Decide before trigger S1 or S2 fires, not after.
 
