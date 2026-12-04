@@ -1,0 +1,564 @@
+{
+ "version": 1,
+ "frozen_on": "2026-12-03",
+ "authored_by": "the assistant, from reading the repository; expected answers were never taken from grep or cascade output; no run had happened when this file was frozen",
+ "protocol": {
+  "adr": "docs/adr/0060-semantic-find.md (D1, S0; open question O1 answered by the owner on 2026-12-03 with the recommended thresholds)",
+  "corpus": {
+   "repo": "blyzer/oh-my-pi",
+   "branch": "origin/omp2",
+   "commit": "666dce2412af192e9f483f2a7b6b0cc6fb33d533",
+   "snapshot": "git archive of that commit (5,068 files, 93 MB) extracted outside the worktree so later edits never change what either arm searches"
+  },
+  "thresholds_go_only_if_all": {
+   "recall_at_5_gain_over_grep_pct_points_min": 20,
+   "median_cost_usd_per_query_max": 0.1,
+   "p95_wall_s_max": 20
+  },
+  "metric": "recall@5 over the 21 positive queries: the query is a hit when at least one expected file is among the first five distinct files a method returns (exact repo-relative path match, or path under an expected directory). Programmatic; no model grades anything.",
+  "negatives": "Reported separately, never folded into recall: a negative is a correct abstention when the method returns no file.",
+  "arms": {
+   "grep_G1_primary": "Grep alone. Both arms get the same grep_keywords. Fixed-string case-insensitive match over every eligible file; rank by (distinct keywords present, descending; total matching-line occurrences, descending; path ascending); top 5. Returns nothing when no file contains at least ceil(k/2) of the k keywords.",
+   "grep_G2_diagnostic": "The cascade's own lexical prior (v1 lexical.ts: idf clamped to [0.5,6] times 2*inPath + ln(1+count)); top 5. Not used for the verdict.",
+   "cascade": "Python port of the v1 cascade (omp-v19.2.1 packages/coding-agent/src/tools/jfind): lexical prior, wave 1 file names (128 candidates, batches of 64), wave 2 sketches (<=20 files, <=24 windows of 8192 B, 384 B sketches, <=46 cards per request, cutoff 0.45, <=40 survivors), wave 3 verification (<=3 passages per request, 24 KiB), 16 in flight. Judge answer = JSON object entry id -> integer 0..100 (ADR D6); unanswered sketch scores 1, unanswered name or verification entry is unanswered, never 0. Files ranked by max verified passage probability, top 5. Primary hit threshold 0.5 (ADR D6 default); 0.2 (v1) reported as a sensitivity, decided now.",
+   "judge": "completion(model=\"slow\") on the eval kernel, as ADR D1 specifies. The model under test is that same tier; nothing else grades, so no judge/model-under-test overlap exists. The kernel does not report the resolved model, tokens or cost."
+  },
+  "eligibility": "v1 tree.ts: deny dirs, lockfiles, secret files and extensions, binary extensions, zero size, NUL in the first 8 KiB. Same universe for every arm.",
+  "keywords_rule": "grep_keywords are 3 to 5 words taken from the query text, plus at most one obvious synonym, written before any run and never tuned against the corpus.",
+  "cost": {
+   "price_assumption_usd_per_mtok": {
+    "slow": {
+     "model_assumed": "anthropic/claude-fable-5-2",
+     "input": 8.0,
+     "output": 40.0,
+     "source": "Anthropic list price as quoted by docs.litellm.ai/blog/claude-fable-5-2 (retrieved 2026-12-03); not the omp catalog, which does not expose prices to this kernel"
+    }
+   },
+   "tokens_from_bytes_nominal": "bytes/4 (the ADR's own assumption)",
+   "tokens_from_bytes_cap_ledger": "bytes/3, plus a 1,500-token hidden-reasoning allowance per request",
+   "reported_cost": "lower bound = nominal input tokens + nominal visible output tokens at the price above; upper bound = cap-ledger estimate. completion() returns text only, so hidden reasoning tokens cannot be observed and the true spend lies between them or above the lower bound.",
+   "spend_cap_usd": 5.0,
+   "cap_basis": "upper-bound estimate of spike completions only (the assistant's own session tokens are not counted); a request that would cross the cap is not sent"
+  },
+  "time": "wall seconds per query from the first lexical scan to the last judge answer, with no deadline applied; per-request completion timestamps are kept so the 20 s product deadline can be replayed.",
+  "reps": 1,
+  "noise_floor": "1/sqrt(n_queries*reps) as a proportion; stated with the actual number of queries completed.",
+  "run_order_seed": 60,
+  "run_order": [
+   "q21",
+   "q22",
+   "q24",
+   "q04",
+   "q20",
+   "q06",
+   "q18",
+   "q01",
+   "q07",
+   "q12",
+   "q03",
+   "q17",
+   "q23",
+   "q14",
+   "q13",
+   "q02",
+   "q11",
+   "q15",
+   "q16",
+   "q08",
+   "q09",
+   "q05",
+   "q19",
+   "q25",
+   "q10"
+  ],
+  "stop_rule": "Run the cascade in run_order; stop at the spend cap and report the unfinished queries."
+ },
+ "queries": [
+  {
+   "id": "q01",
+   "kind": "positive",
+   "query": "How does the model client notice that a model's chain of thought has gone quiet or is going around in circles, so the turn can be recovered?",
+   "grep_keywords": [
+    "thought",
+    "quiet",
+    "circles",
+    "recover"
+   ],
+   "expected": [
+    "crates/ai/src/recovery/reasoning.rs",
+    "crates/ai/src/recovery/repetition.rs"
+   ],
+   "expected_source": "recovery/reasoning.rs doc: \"Incremental reasoning-progress and stall detection\"; recovery/repetition.rs doc: \"Deterministic within-attempt and cross-turn repetition guards\". Both read.",
+   "hard_because": "Vocabulary mismatch: the code says reasoning, stall and repetition; the query says chain of thought, quiet and circles; \"thought\" and \"recover\" are common words.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q02",
+   "kind": "positive",
+   "query": "When an MCP server answers with a redirect, which rules stop our request headers from leaking to another origin, and which headers may a user-supplied config never override?",
+   "grep_keywords": [
+    "redirect",
+    "origin",
+    "headers",
+    "mcp"
+   ],
+   "expected": [
+    "crates/envd/src/mcp/transport/header_policy.rs"
+   ],
+   "expected_source": "header_policy.rs doc: \"MCP protocol-header precedence and redirect-origin enforcement\"; RESERVED_HEADERS and MAX_REDIRECT_HOPS read.",
+   "hard_because": "The target sits among a dozen MCP transport, config and doc files that share all four words; ranking, not recall of the words, is the problem.",
+   "known_decoys": [
+    "crates/envd/src/mcp/config/mod.rs"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q03",
+   "kind": "positive",
+   "query": "A parent agent wants to interrupt or redirect a running sub-agent mid-turn: where is the single upward channel those messages travel on, and how are accepted ones kept across a crash?",
+   "grep_keywords": [
+    "interrupt",
+    "parent",
+    "queue",
+    "crash",
+    "redirect"
+   ],
+   "expected": [
+    "crates/agent/src/steering.rs"
+   ],
+   "expected_source": "steering.rs doc: \"One upward mailbox for steering and cancellation\"; durability paragraph read.",
+   "hard_because": "The code's own word, steering, is absent from the query; interrupt, parent, queue and crash are generic across the agent and journal crates.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q04",
+   "kind": "positive",
+   "query": "Where do we check that a client-supplied retry token on a mutating call is not empty and not too long?",
+   "grep_keywords": [
+    "retry",
+    "token",
+    "empty",
+    "long",
+    "mutating"
+   ],
+   "expected": [
+    "crates/journal/src/idempotency.rs"
+   ],
+   "expected_source": "idempotency.rs doc: \"Client-chosen keys that make one remote mutation exactly-once\"; IdempotencyKeyError Empty/TooLong read.",
+   "hard_because": "Vocabulary mismatch: the code says idempotency key, the query says retry token; \"token\" and \"retry\" are dominated by oauth and retry-layer files.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q05",
+   "kind": "positive",
+   "query": "Where do we shrink the noisy output of the GitHub command-line tool before it is shown to the model?",
+   "grep_keywords": [
+    "github",
+    "output",
+    "shrink",
+    "noisy",
+    "model"
+   ],
+   "expected": [
+    "crates/minimizer/src/filters/gh.rs"
+   ],
+   "expected_source": "gh.rs doc: \"GitHub CLI output filters\"; filter functions read.",
+   "hard_because": "Dozens of sibling per-tool filter files and the forge crates share \"github\" and \"output\"; only the file name says gh.",
+   "known_decoys": [
+    "crates/forge/"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q06",
+   "kind": "positive",
+   "query": "Where are secrets stripped for good, with no way to get them back, when a transcript leaves the machine?",
+   "grep_keywords": [
+    "secrets",
+    "stripped",
+    "transcript",
+    "export",
+    "restore"
+   ],
+   "expected": [
+    "crates/secrets/src/redact.rs"
+   ],
+   "expected_source": "redact.rs doc: \"Irreversible secret projection for export and other leakage boundaries\"; SecretRedactor read.",
+   "hard_because": "Near-duplicate siblings share the vocabulary; the discriminating idea is one-way versus reversible.",
+   "known_decoys": [
+    "crates/ai/src/layer/secrets.rs",
+    "crates/secrets/src/obfuscator.rs"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q07",
+   "kind": "positive",
+   "query": "If a language server keeps crashing at startup, where do we throttle restarts and let concurrent callers share one in-flight startup?",
+   "grep_keywords": [
+    "language",
+    "server",
+    "crash",
+    "restart",
+    "startup"
+   ],
+   "expected": [
+    "crates/envd/src/docserver/lsp_pool.rs"
+   ],
+   "expected_source": "lsp_pool.rs doc: \"Concurrent per-server/workspace client initialization and crash backoff\".",
+   "hard_because": "A dozen LSP files under docserver/ and tools share these words; the throttle and the startup sharing are one small module.",
+   "known_decoys": [
+    "crates/envd/src/docserver/"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q08",
+   "kind": "positive",
+   "query": "What picks the model when a named role such as plan or advisor has nothing configured?",
+   "grep_keywords": [
+    "role",
+    "model",
+    "configured",
+    "fallback",
+    "advisor"
+   ],
+   "expected": [
+    "crates/catalog/src/selection.rs"
+   ],
+   "expected_source": "selection.rs line 465: match arm \"slow\" | \"plan\" | \"advisor\" | \"judge\" => find_slow(...); read in context.",
+   "hard_because": "The answer is one match arm inside a 1,500-line file named only selection; role, model and configured occur in hundreds of files and docs.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q09",
+   "kind": "positive",
+   "query": "Where is the logic that decides how big a popup layer is and which screen edge or corner it sticks to?",
+   "grep_keywords": [
+    "popup",
+    "size",
+    "edge",
+    "corner",
+    "layer"
+   ],
+   "expected": [
+    "crates/tui/src/overlay.rs"
+   ],
+   "expected_source": "overlay.rs doc: \"Viewport-anchored sizing and placement for z-ordered layers\"; anchor types read.",
+   "hard_because": "The code says overlay, the query says popup; dialogs and panels in the tui and chat crates share size and edge.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q10",
+   "kind": "positive",
+   "query": "Where does the system cap how many times an extension may ask to keep a tool call going within one session?",
+   "grep_keywords": [
+    "extension",
+    "cap",
+    "times",
+    "session",
+    "continue"
+   ],
+   "expected": [
+    "crates/envd/src/tools/continuation.rs",
+    "crates/contract/src/hooks.rs"
+   ],
+   "expected_source": "continuation.rs doc: \"Session-scoped continuation ledger and per-extension policy\"; hooks.rs line 325: SETTLE_CONTINUATION_CAP: u32 = 8. Both read.",
+   "hard_because": "The limit is a constant in the hooks contract and the per-session ledger is in another crate; extension, session and cap are generic.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q11",
+   "kind": "positive",
+   "query": "When a command running in a background daemon needs the user's permission, how does that prompt reach the terminal that started the command?",
+   "grep_keywords": [
+    "permission",
+    "prompt",
+    "daemon",
+    "terminal",
+    "command"
+   ],
+   "expected": [
+    "crates/envd/src/approval_relay.rs"
+   ],
+   "expected_source": "approval_relay.rs doc: \"Relays the approval prompts a daemon-side command needs to the connection that issued the command\".",
+   "hard_because": "The code says approval, the query says permission; prompt, command and terminal occur throughout the tui, chat and shell crates.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q12",
+   "kind": "positive",
+   "query": "What stops a chain of retries of one model call from exceeding a total time or spend limit?",
+   "grep_keywords": [
+    "retries",
+    "limit",
+    "spend",
+    "time",
+    "model"
+   ],
+   "expected": [
+    "crates/ai/src/layer/budget.rs"
+   ],
+   "expected_source": "budget.rs doc: \"Logical-execution budgets shared by all retries and semantic attempts.\"",
+   "hard_because": "Sibling layer files (attempt, retry) share retries, limit and time; the word budget is not in the query.",
+   "known_decoys": [
+    "crates/ai/src/layer/attempt.rs"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q13",
+   "kind": "positive",
+   "query": "In the Python evaluation sandbox, which helper lets a snippet make one stateless call to a language model at a chosen quality tier?",
+   "grep_keywords": [
+    "python",
+    "stateless",
+    "model",
+    "tier",
+    "call"
+   ],
+   "expected": [
+    "crates/envd/src/eval/python_prelude.py"
+   ],
+   "expected_source": "python_prelude.py line 824: def completion(prompt, *, model=\"default\", system=None, schema=None); docstring read.",
+   "hard_because": "The helper is one function in a 1,100-line prelude; \"completion\" is polysemous (shell completion, ADR prose) and absent from the query.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q14",
+   "kind": "positive",
+   "query": "Where do we stage only some hunks of a diff instead of a whole file?",
+   "grep_keywords": [
+    "stage",
+    "hunks",
+    "diff",
+    "file",
+    "partial"
+   ],
+   "expected": [
+    "crates/vcs/src/git/patch.rs"
+   ],
+   "expected_source": "patch.rs line 209: pub fn stage_hunks(&self, selections: &[HunkSelection], ...); validate_hunk_selections at 569.",
+   "hard_because": "Stage, diff and hunk are common across the edit and tui crates and docs; the target is one method in a 5,800-line file.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q15",
+   "kind": "positive",
+   "query": "Which code writes the interactive shell's remembered commands to disk and loads them back?",
+   "grep_keywords": [
+    "shell",
+    "commands",
+    "history",
+    "disk",
+    "load"
+   ],
+   "expected": [
+    "crates/shell/src/history.rs"
+   ],
+   "expected_source": "history.rs doc: \"Facilities for tracking and persisting shell command history.\"",
+   "hard_because": "\"History\" also means session history, chat history and git history in hundreds of other files; crates/shell has 391 files.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q16",
+   "kind": "positive",
+   "query": "Where is the tiny config language parsed: how are quoted strings, double-slash comments and list literals handled?",
+   "grep_keywords": [
+    "config",
+    "parsed",
+    "quoted",
+    "comments",
+    "literals"
+   ],
+   "expected": [
+    "crates/con/src/script.rs"
+   ],
+   "expected_source": "script.rs doc: \"Config-script parsing: statements, quoting, comments, list and kv literals.\"",
+   "hard_because": "Config, parse and comment are among the commonest words in the repo, and the crate name con says nothing.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q17",
+   "kind": "positive",
+   "query": "How are calls routed to an extension host that restarted, so a stale answer from the previous process is ignored?",
+   "grep_keywords": [
+    "extension",
+    "host",
+    "restarted",
+    "stale",
+    "routed"
+   ],
+   "expected": [
+    "crates/envd/src/exthost/dispatch.rs"
+   ],
+   "expected_source": "dispatch.rs doc: \"Multiplexed, generation-fenced extension-host invocation routing.\"",
+   "hard_because": "The code term generation-fenced is paraphrased; exthost/ has many siblings sharing extension and host.",
+   "known_decoys": [
+    "crates/envd/src/exthost/"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q18",
+   "kind": "positive",
+   "query": "When migrating from the old major version, how are the saved logins read from the old profile directory?",
+   "grep_keywords": [
+    "migrating",
+    "logins",
+    "old",
+    "profile",
+    "version"
+   ],
+   "expected": [
+    "crates/driver/src/v1_import/credentials.rs"
+   ],
+   "expected_source": "credentials.rs doc: \"Access to a target profile's credential stores: opened offline for `omp config import-v1`\".",
+   "hard_because": "Login, profile and version are ubiquitous; v1_import/ has a dozen siblings and ADR prose repeats the story.",
+   "known_decoys": [
+    "crates/driver/src/v1_import/"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q19",
+   "kind": "positive",
+   "query": "Where do we load a directory's environment-variable file before running a command, but only for directories the user trusted, giving up if it takes too long?",
+   "grep_keywords": [
+    "environment",
+    "trusted",
+    "directory",
+    "timeout",
+    "load"
+   ],
+   "expected": [
+    "crates/envd/src/direnv.rs"
+   ],
+   "expected_source": "direnv.rs doc: \"Bounded, allow-list-respecting direnv environment preflight.\"",
+   "hard_because": "The tool name direnv is absent from the query; decoys exec_settings/shell.rs and daemon_policy.rs share trusted, environment and timeout.",
+   "known_decoys": [
+    "crates/envd/src/exec_settings/shell.rs",
+    "crates/envd/src/daemon_policy.rs"
+   ],
+   "tag": "hard"
+  },
+  {
+   "id": "q20",
+   "kind": "positive",
+   "query": "Where is the shell command that sorts, merges or checks sortedness of lines implemented?",
+   "grep_keywords": [
+    "sort",
+    "merge",
+    "lines",
+    "check",
+    "shell"
+   ],
+   "expected": [
+    "crates/shell-builtins/src/sort.rs"
+   ],
+   "expected_source": "sort.rs doc: \"`sort` builtin: sort, merge, or check lines of text.\"",
+   "hard_because": "Control, deliberately lexical-friendly: the file name contains a keyword. Included to show whether the cascade loses what grep finds; 122 sibling builtins and common words still add noise.",
+   "known_decoys": [],
+   "tag": "control"
+  },
+  {
+   "id": "q21",
+   "kind": "positive",
+   "query": "Where are the per-command measurements of how many model tokens the output shortener saves written up?",
+   "grep_keywords": [
+    "tokens",
+    "savings",
+    "measured",
+    "shortener",
+    "commands"
+   ],
+   "expected": [
+    "docs/research/minimizer-savings.md",
+    "docs/research/minimizer-savings/tables.md"
+   ],
+   "expected_source": "docs/research/minimizer-savings.md and minimizer-savings/tables.md (\"Per capture\" table with Raw tok / Minimized tok / Saved) read.",
+   "hard_because": "The answer is a research note; the word minimizer is absent from the query while tokens, commands and measured saturate docs and code.",
+   "known_decoys": [],
+   "tag": "hard"
+  },
+  {
+   "id": "q22",
+   "kind": "negative",
+   "query": "Where is the Kubernetes operator loop that reconciles custom resources into running pods?",
+   "grep_keywords": [
+    "kubernetes",
+    "operator",
+    "reconcile",
+    "pods",
+    "custom"
+   ],
+   "expected": [],
+   "expected_source": "Corpus check: \"kubernetes\" occurs in 9 files, all mentions (docs, a proto comment, a docker filter warning); no operator, reconcile loop or pod code.",
+   "hard_because": "Kubernetes appears only as a mention, so a lexical hit looks plausible but nothing implements it.",
+   "known_decoys": [],
+   "tag": "negative"
+  },
+  {
+   "id": "q23",
+   "kind": "negative",
+   "query": "Where do we receive Stripe payment webhooks and verify their signatures before fulfilling an order?",
+   "grep_keywords": [
+    "stripe",
+    "webhook",
+    "signature",
+    "payment",
+    "order"
+   ],
+   "expected": [],
+   "expected_source": "Corpus check: \"stripe\" occurs in 5 files (a vendor proto field, a cost heuristic string, docs); no webhook receiver for payments.",
+   "hard_because": "Webhook and signature exist elsewhere (remote-approve, release tooling), so partial lexical hits are plausible.",
+   "known_decoys": [],
+   "tag": "negative"
+  },
+  {
+   "id": "q24",
+   "kind": "negative",
+   "query": "Where does the Kafka consumer commit offsets and handle group rebalances?",
+   "grep_keywords": [
+    "kafka",
+    "consumer",
+    "offsets",
+    "rebalance",
+    "group"
+   ],
+   "expected": [],
+   "expected_source": "Corpus check: \"kafka\" occurs in 4 files, all docs; no consumer code.",
+   "hard_because": "Consumer, offsets and group are generic words that match unrelated files.",
+   "known_decoys": [],
+   "tag": "negative"
+  },
+  {
+   "id": "q25",
+   "kind": "negative",
+   "query": "Where does the code publish messages to a RabbitMQ broker and dead-letter ones that keep failing?",
+   "grep_keywords": [
+    "rabbitmq",
+    "broker",
+    "dead",
+    "letter",
+    "publish"
+   ],
+   "expected": [],
+   "expected_source": "Corpus check: no file mentions rabbitmq or amqp in code, config or docs.",
+   "hard_because": "The distinctive term matches nothing; publish, dead and letter are generic, so this tests abstention.",
+   "known_decoys": [],
+   "tag": "negative"
+  }
+ ]
+}

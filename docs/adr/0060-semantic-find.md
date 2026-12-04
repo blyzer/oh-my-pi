@@ -1,6 +1,6 @@
 # 0060. Semantic file search: measure first, then a bounded T1 device over a judge; no index, no wire slot
 
-Status: proposed
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 to O7 below (reviewed by EGM 2026-11-13)
 Date: 2026-11-13
 Area: tools
 
@@ -160,17 +160,17 @@ Design critic and zoom-out:
 
 ## Open questions for the owner
 
-- **O1. Spike thresholds.** Go if top-5 recall improves by at least 20 percentage points over `grep`, median cost at most US$0.10, p95 wall time at most 20 s. Recommendation: use these; the owner may adjust before S0 starts.
-- **O2. Is the `locate` name acceptable?** Recommendation: yes.
-- **O3. Route-naming approval text.** Can a tool supply an approval summary that names the resolved route and that file content leaves the machine? Not traced. Recommendation: if yes, add it; if no, keep the result-details route record and the fail-closed rule.
-- **O4. How does a builtin get its own ceiling in `InferenceLedger`?** Attribution defaults to `core`. Recommendation: rely on the cascade's own accounting; add a ledger policy only if the attribution is cheap to scope.
-- **O5. Root `LICENSE` and upstream notices.** Recommendation: list the upstream copyright lines.
-- **O6. ADR 0053 status says the judge role is Not started although the selector exists.** Recommendation: correct that text in its own change; this record does not edit it.
-- **O7. Should `cap-locate` be default-on in `omp-app` (ADR 0049's T1 rule)?** Recommendation: yes; the runtime convar keeps it off.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** Spike thresholds. Go if top-5 recall improves by at least 20 percentage points over `grep`, median cost at most US$0.10, p95 wall time at most 20 s. Recommendation: use these; the owner may adjust before S0 starts.
+- **O2. Answered 2026-12-03: the recommendation is accepted.** Is the `locate` name acceptable? Recommendation: yes.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** Route-naming approval text. Can a tool supply an approval summary that names the resolved route and that file content leaves the machine? Not traced. Recommendation: if yes, add it; if no, keep the result-details route record and the fail-closed rule.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** How does a builtin get its own ceiling in `InferenceLedger`? Attribution defaults to `core`. Recommendation: rely on the cascade's own accounting; add a ledger policy only if the attribution is cheap to scope.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** Root `LICENSE` and upstream notices. Recommendation: list the upstream copyright lines.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** ADR 0053 status says the judge role is Not started although the selector exists. Recommendation: correct that text in its own change; this record does not edit it.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** Should `cap-locate` be default-on in `omp-app` (ADR 0049's T1 rule)? Recommendation: yes; the runtime convar keeps it off.
 
 ## Status in omp
 
-**Status: Not started.** Reusable today: `omp_grep` and `omp_walker`; `DEFAULT_UPLOAD_DENY`; the `@judge` selector (chat-backed); Device roster rows; Composer registration; `InferenceEffects` and the budget ledger; `omp-kb` (unused by tools). Unverified: the convar plumbing into `composer_dynamic_tools`; a route-naming approval summary; a builtin's ledger attribution; extension access to a judge role.
+**Status: S0 spike NO-GO (2026-12-03, measured; [research note](../research/semantic-find-spike.md)).** Cost (median US$0.60 to 1.70 per query against a US$0.10 gate) and wall time (p95 387 s against 20 s) fail on the pilot; recall is not established (1 of 21 positive queries run; grep G1 38.1%). No product code; S1 not started. Reusable today: `omp_grep` and `omp_walker`; `DEFAULT_UPLOAD_DENY`; the `@judge` selector (chat-backed); Device roster rows; Composer registration; `InferenceEffects` and the budget ledger; `omp-kb` (unused by tools). Unverified: the convar plumbing into `composer_dynamic_tools`; a route-naming approval summary; a builtin's ledger attribution; extension access to a judge role.
 
 ## References
 

@@ -1,6 +1,6 @@
 # 0066. Job output in `/hub`: a model-free newest-line view of shell jobs first; widgets, charts and model specs deferred
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 to O7 below (machine-reviewed by EGM, 3 rounds)
 Date: 2026-11-13 (revised 2026-11-14)
 Area: interface
 
@@ -228,13 +228,13 @@ S1 ports no upstream code. It follows upstream's model-free fallback, the newest
 
 ## Open questions for the owner
 
-- **O1. Scope.** This record cuts to S1. The alternative is a full widget plan here: a rule runtime, a sparkline, a status-band glance and model specs. Recommendation: S1 now; decide on widgets after S1 has been used, starting from "Deferred work".
-- **O2. Default.** When does `cl_hub_job_output` default on? Recommendation: after S1's tests pass in CI for one release and the owner has used it.
-- **O3. Named `process` jobs.** Add a generation prop to their `<job>` (a schema change) or a name-only lookup to `EnvClient` (additive)? Recommendation: the lookup.
-- **O4. `widget` role**, if model specs are ever built: a new role or an alias of `smol`? Recommendation: the alias.
-- **O5. Foreground coverage.** Does a foreground `bash` reach envd as a named process (the shell's auto-background, possibly shortened by the invocation deadline at `crates/driver/src/headless/kernel.rs:1283`), or does the dispatcher's 30 s limit detach it first as an `agent_loop` job? Recommendation: settle it with a P3 detached-jobs case before S1 merges, and state the answer in this record.
-- **O6. envd slot release.** Cancelling a `ProcessAttach` request does not release its stream slot (`crates/envd/src/server/connection.rs:910-913`; the `DataStream` arm at `:914-917` does). Recommendation: a one-line `omp-envd` fix with its own test at the envd seam, as a separate change; S1 does not depend on it on owner connections.
-- **O7. UTF-8 carry helper.** `AGENTS.md` asks for `xutf` for UTF-8 handling. No chunk-carry decoder was found in `xutf` 1.6.0 (its `read` module is a strict `BufRead` decoder), and `OutputStream::decode` uses the standard library (`crates/agent/src/dispatch.rs:999-1016`). Recommendation: implement S1's carry in `OutputWindow` with `xutf` if a suitable API exists, else follow `OutputStream::decode` and record the exception in the S1 PR.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** Scope. This record cuts to S1. The alternative is a full widget plan here: a rule runtime, a sparkline, a status-band glance and model specs. Recommendation: S1 now; decide on widgets after S1 has been used, starting from "Deferred work".
+- **O2. Answered 2026-12-03: the recommendation is accepted.** Default. When does `cl_hub_job_output` default on? Recommendation: after S1's tests pass in CI for one release and the owner has used it.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** Named `process` jobs. Add a generation prop to their `<job>` (a schema change) or a name-only lookup to `EnvClient` (additive)? Recommendation: the lookup.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** `widget` role , if model specs are ever built: a new role or an alias of `smol`? Recommendation: the alias.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** Foreground coverage. Does a foreground `bash` reach envd as a named process (the shell's auto-background, possibly shortened by the invocation deadline at `crates/driver/src/headless/kernel.rs:1283`), or does the dispatcher's 30 s limit detach it first as an `agent_loop` job? Recommendation: settle it with a P3 detached-jobs case before S1 merges, and state the answer in this record.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** envd slot release. Cancelling a `ProcessAttach` request does not release its stream slot (`crates/envd/src/server/connection.rs:910-913`; the `DataStream` arm at `:914-917` does). Recommendation: a one-line `omp-envd` fix with its own test at the envd seam, as a separate change; S1 does not depend on it on owner connections.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** UTF-8 carry helper. `AGENTS.md` asks for `xutf` for UTF-8 handling. No chunk-carry decoder was found in `xutf` 1.6.0 (its `read` module is a strict `BufRead` decoder), and `OutputStream::decode` uses the standard library (`crates/agent/src/dispatch.rs:999-1016`). Recommendation: implement S1's carry in `OutputWindow` with `xutf` if a suitable API exists, else follow `OutputStream::decode` and record the exception in the S1 PR.
 
 ## What the review changed
 

@@ -2665,3 +2665,18 @@ fn on_unsupported_error_refuses_when_a_budget_would_drop_it() {
 		("second".into(), "tool-count-budget")
 	);
 }
+
+/// A device leaf whose extension handler refuses reaches the caller as
+/// `VerdictShape`. The refusal is the only diagnostic the caller gets, so the
+/// rendered message has to carry it, not just the tool name.
+#[test]
+fn a_verdict_shape_error_names_its_cause() {
+	let cause = "Python callback failed: args.run must be an object";
+	let error = RegistryError::VerdictShape {
+		name:   Str::from("ci_host"),
+		source: Box::new(io::Error::other(cause)),
+	};
+	let rendered = error.to_string();
+	assert!(rendered.contains("ci_host"), "names the tool: {rendered}");
+	assert!(rendered.contains(cause), "carries the cause: {rendered}");
+}
