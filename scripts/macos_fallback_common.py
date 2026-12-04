@@ -264,9 +264,13 @@ PARENT_STATE_RETRY_SECONDS = 2.0
 def verify_parent_liveness(api, request, require_running=True):
     """Lightweight lease check; full source fences run at admission/publication.
 
-    A run or job that GitHub reports as not yet in progress while still live is
-    re-read a bounded number of times, because the API can lag its own state.
-    A completed run is final and is never re-read.
+    The parent job is the lease: it must be this attempt's exact job, in progress
+    and without a conclusion. GitHub can report the aggregate workflow run as
+    queued while that job executes (its other jobs wait for runners), so a queued
+    run is accepted only beside such a job. A run in any other status, or with any
+    conclusion, is refused. A job or run still reported as not running is re-read a
+    bounded number of times because the API can lag its own state; a completed or
+    concluded object is final and is never re-read.
     """
     prefix = f"repos/{request['repository']}"
     for attempt in range(PARENT_STATE_READS):
@@ -279,9 +283,14 @@ def verify_parent_liveness(api, request, require_running=True):
                 or job.get("run_attempt") != request["parent_attempt"]
                 or job.get("name") != GATES[request["objective"]]):
             raise VerificationError("parent generation/job changed")
-        if not require_running or (run.get("status") == "in_progress" and job.get("status") == "in_progress"):
+        if not require_running:
             return run
-        final = run.get("status") == "completed" or job.get("status") == "completed"
+        lease_held = job.get("status") == "in_progress" and job.get("conclusion") is None
+        run_live = run.get("conclusion") is None and run.get("status") in ("in_progress", "queued")
+        if lease_held and run_live:
+            return run
+        final = (run.get("status") == "completed" or job.get("status") == "completed"
+                 or run.get("conclusion") is not None or job.get("conclusion") is not None)
         if final or attempt + 1 == PARENT_STATE_READS:
             raise VerificationError(
                 f"parent admission revoked (run {run.get('status')}/{run.get('conclusion')}, "
