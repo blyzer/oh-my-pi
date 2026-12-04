@@ -1501,6 +1501,7 @@ impl LocalFs {
 				"hard links cannot replace directories",
 			));
 		}
+		self.refuse_protected_entry(&self.resolve_entry(link.as_ref())?.absolute)?;
 		let source = match follow_source {
 			FollowSymlinks::No => self.resolve_entry(source.as_ref())?,
 			FollowSymlinks::Yes => self.resolve_target(source.as_ref())?,
@@ -3235,6 +3236,16 @@ mod tests {
 			)),
 			"a link created inside the protected config root was admitted"
 		);
+		assert!(
+			refused(filesystem.create_hard_link(
+				&outside,
+				config_root.join("hard.cfg"),
+				FollowSymlinks::No,
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a hard link created inside the protected config root was admitted"
+		);
+		assert!(!config_root.join("hard.cfg").exists());
 		assert!(
 			refused(filesystem.set_permissions(
 				&config_file,
