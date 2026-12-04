@@ -601,8 +601,8 @@ clone).
 ### Working Style
 - Orchestrate in parallel: one agent per crate/util/provider/category; `sonic`
   for mechanical moves/renames (`sd`/bash bulk renames, never hand edits);
-  scouts only for genuinely unknown files. Sequential one-agent-at-a-time =
-  failure mode.
+  scouts only for genuinely unknown files. Sequential one-agent-at-a-time on
+  independent tracks = failure mode.
 - Finish the whole ask: no scaffolds, no "rest is trivial", no half-ports.
   Done = compiles, wired, exercised.
 - Verify by running: TUI changes get real-PTY proof (Testing & QA) before
@@ -823,8 +823,9 @@ Follow these stages:
 
 ### Execution policy
 
-- During planning and implementation, orchestrate in parallel. Use one agent
-  per crate, utility, provider, or independent category.
+- During planning and implementation, orchestrate independent tracks in
+  parallel. Use one agent per crate, utility, provider, or independent
+  category.
 - Use `sonic` for mechanical moves and renames. Never use hand-written bulk
   rewrite scripts.
 - Use scouts only when files or ownership are genuinely unknown.
@@ -835,6 +836,27 @@ Follow these stages:
   trivial” work.
 - Preserve user edits and in-flight renames. Never revert or use destructive
   checkout operations against them.
+
+### Persistent vertical workers
+
+- A vertical task (one slice from specification through validation) has one
+  persistent worker. That worker owns its specification, open questions,
+  implementation, and validation.
+- The coordinator presents human decisions and returns the answers to the same
+  worker while it runs (`hub send`). Reviving a settled worker is an operator
+  action (chat control); an agent may only reuse a session it still holds, and
+  otherwise spawns a replacement and says so.
+- Compaction must retain decisions, changes, evidence, and remaining steps.
+- Run workers in parallel only for independent tasks, each with explicit file
+  ownership. The per-crate rule in Execution policy applies to those
+  independent tracks.
+- For a slice that changes a shared contract, Execution policy wins: the
+  coordinator owns that contract. The human-decision relay applies when a human
+  is present or an Autonomous runs stop condition is hit. Persistent workers are
+  bounded: an idle worker parks after `sv_task_agent_idle_ttl` (default 420 s).
+- An independent reviewer checks the result; the original worker fixes the
+  findings.
+- Apply the Verification policy; do not report success without evidence.
 
 ### Autonomous runs
 
