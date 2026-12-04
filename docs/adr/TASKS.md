@@ -435,6 +435,14 @@ Found while building units 2 and 4, and not part of R1:
 
 - **DONE** ADR 0054 slice 6: tar (opt-in, unix only, behind cap-shell-archive, forwarded through omp-envd and omp-app; not in app's default features). Create, list and extract with gz, bz2, xz and zst. Extraction refuses ../ and absolute members, members through a link this archive made, escaping or absolute hard links, setuid and setgid files, and devices and FIFOs; writes go through the no-follow seam. analysis.rs tar arm is enabled-only, and envd admission is tested. Deviations and residuals from GNU tar are in ADR 0054 Status in omp. Remote runs on BuildBuddy: omp-shell-builtins 1323 passed with cap-shell-archive and 1306 without (99bcf79bed); omp-shell 367 passed (60d825db25); omp-envd 1421 passed, 3 skipped, with the feature (7c38eb67a5) and 1421 passed, 3 skipped without it (60d825db25, before the awk example change, not rerun); check-pkg with the feature for omp-envd and omp-app passed (60d825db25); license-check with the pinned cargo-deny 0.20.2 passed licenses and sources after a package-scoped libbz2-rs-sys exception (29eb4b4040). Recipes added: remote-plain-test-features (4cef73a614), check-pkg-features (60d825db25), remote-license-check (f01b9c7009). Not verified: omp-app test suite, full workspace suite, a concurrent race test, Windows (unix only). No PR opened.
 
+## ADR 0076 — extension permission middle level (proposed 2026-11-27; owner answered O1 to O9 on 2026-12-03)
+
+Docs `docs/adr/0076-extension-permission-middle-level.md`. Not accepted as a whole yet.
+
+- **DONE** S0 docs: dated 2026-12-03 notes on the 2026-08-19 no-sandbox rulings in `docs/py/00-overview.md`, `06-policy.md` and `11-env.md`, saying they are superseded for extension workers by ADR 0075 D12 and the kernel profile, and what still holds. Old text kept. O9 recorded: keep both `env.net.fetch` and `env.net`.
+- **OPEN** S0 remainder: align the other document names with the code's; the three manifests that do not parse (`green-loop`, `pr-review`, `welcome-chrome`); the effect half of the `remote-approve` network grant; the `approvals.decide` capability.
+- **OPEN** S1 data model, S2 Environment-side enforcement (`net` first), S3 operator narrowing, S4 kernel side (`env.fs` scope), S5 loose ends.
+
 ## ADR 0075 — extension credential host placement (accepted 2026-11-25, with conditions)
 
 Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). All slices are present in code: S-amend, S0, S1 and S3 landed in PR #734, S2 in PR #738, S4 in PR #741, and S5 after it (re-read 2026-12-02 at `omp2` `31ceada225`). The credentials CONTROL domain is not bound in production; S4 placement uses its own `PlacementAuthority`, bound in the headless kernel. The owner chose option A: the host places the credential header and the key never reaches the extension. Slices are one PR each, in this order.
