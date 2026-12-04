@@ -746,7 +746,7 @@ impl Export<'_> {
 					let item = if STATUS_KEYS.contains(&key.as_str()) {
 						match item {
 							Value::String(text) => Value::String(self.checked(exit_status, text)),
-							Value::Number(number) => exact(number),
+							Value::Number(number) => status_number(number),
 							_ => self.output(item),
 						}
 					} else {
@@ -981,6 +981,25 @@ impl Export<'_> {
 
 fn opaque() -> Value {
 	Value::String(OPAQUE.to_owned())
+}
+
+/// The largest exit status or signal number kept exactly. A Unix exit status is
+/// one byte, and the conventional `128 + signal` codes stay inside it (130 is
+/// SIGINT, 137 SIGKILL, 143 SIGTERM). A larger integer under a status key is
+/// not a conventional code, so it is treated as an arbitrary number.
+const STATUS_MAX: u64 = 255;
+
+/// Keeps a number under a tool status key (`code`, `exit`, `exitCode`,
+/// `exit_code`, `signal`, `status`) exactly when it is a conventional exit
+/// status or signal number, 0 to 255 (see [`STATUS_MAX`]). Any other number,
+/// a float, a negative value or a larger integer, keeps two significant digits
+/// (see [`coarse`]). [`exact`] is unchanged and still serves the other
+/// structural integers.
+fn status_number(number: &Number) -> Value {
+	match number.as_u64() {
+		Some(value) if value <= STATUS_MAX => Value::Number(number.clone()),
+		_ => coarse(number),
+	}
 }
 
 /// Keeps a structural integer exactly while it is below [`EPOCH_FLOOR`] in

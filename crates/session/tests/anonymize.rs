@@ -1387,3 +1387,72 @@ fn epoch_sized_structural_integers_keep_two_digits() {
 	let line: Value = serde_json::from_str(out.trim_end()).expect("one JSON line");
 	assert_eq!(line["kind"], "kind_1@1700000000");
 }
+
+/// The keys of a tool result or update that hold an exit status.
+const STATUS_KEYS: [&str; 6] = ["code", "exit", "exitCode", "exit_code", "signal", "status"];
+
+fn status_update(key: &str, value: &Value) -> Value {
+	let mut map = serde_json::Map::new();
+	map.insert(key.to_owned(), value.clone());
+	Value::Object(map)
+}
+
+/// A number under a status key is kept exactly only when it is a
+/// conventional exit status or signal number, `0..=255` (an exit status is
+/// one byte, and `128 + signal` stays inside it). Any other number keeps two
+/// significant digits like a count, so an arbitrary `code` is not a side
+/// channel.
+#[test]
+fn tool_status_numbers_keep_only_conventional_codes() {
+	for key in STATUS_KEYS {
+		for code in [0_u64, 1, 2, 9, 15, 64, 99, 100, 126, 127, 128, 130, 137, 143, 255] {
+			let input = status_update(key, &json!(code));
+			assert_eq!(anonymized(KindName::ToolUpdate, &input), input, "{key}={code}");
+		}
+		for (given, kept) in [
+			(json!(256), json!(250)),
+			(json!(1000), json!(1000)),
+			(json!(65_535), json!(65_000)),
+			(json!(482_913), json!(480_000)),
+			(json!(4_294_967_295_u64), json!(4_200_000_000_u64)),
+			(json!(-137), json!(-130)),
+			(json!(-482_913), json!(-480_000)),
+			(json!(i64::from(i32::MIN)), json!(-2_100_000_000_i64)),
+			(json!(0.123_456_789_123_f64), json!(0.12)),
+			(json!(137.0), json!(140.0)),
+			(json!(12_345_678_912.5), json!(12_000_000_000.0)),
+		] {
+			assert_eq!(
+				anonymized(KindName::ToolUpdate, &status_update(key, &given)),
+				status_update(key, &kept),
+				"{key}={given}"
+			);
+		}
+		// A small negative number is a signal reported as `-N`; two digits keep it.
+		for code in [-1, -9, -15] {
+			let input = status_update(key, &json!(code));
+			assert_eq!(anonymized(KindName::ToolUpdate, &input), input, "{key}={code}");
+		}
+	}
+}
+
+/// A status number nested in a result, and a number under an unlisted key,
+/// follow the same rules: the unlisted key is tokenized and its number
+/// keeps two digits.
+#[test]
+fn tool_status_numbers_hold_inside_nested_results() {
+	assert_eq!(
+		anonymized(
+			KindName::ToolUpdate,
+			&json!({ "code": 482_913, "fraction": 0.123_456_789_123_f64 })
+		),
+		json!({ "code": 480_000, "key_1": 0.12 })
+	);
+	assert_eq!(
+		anonymized(
+			KindName::ToolResult,
+			&json!({ "outcome": { "exit_code": 126, "signal": 15, "status": 482_913 } })
+		),
+		json!({ "outcome": { "exit_code": 126, "signal": 15, "status": 480_000 } })
+	);
+}
