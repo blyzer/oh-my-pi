@@ -1052,6 +1052,11 @@ impl LocalFs {
 	/// Returns stat or lstat metadata according to `follow`.
 	pub fn stat(&self, path: impl AsRef<Path>, follow: FollowSymlinks) -> Result<PathMetadata> {
 		let path = path.as_ref();
+		let guarded = match follow {
+			FollowSymlinks::No => self.resolve_entry(path)?,
+			FollowSymlinks::Yes => self.resolve_target(path)?,
+		};
+		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -1071,6 +1076,11 @@ impl LocalFs {
 		follow: FollowSymlinks,
 	) -> Result<Vec<DirectoryEntry>> {
 		let path = path.as_ref();
+		let guarded = match follow {
+			FollowSymlinks::No => self.resolve_entry(path)?,
+			FollowSymlinks::Yes => self.resolve_target(path)?,
+		};
+		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -1132,6 +1142,7 @@ impl LocalFs {
 	) -> Result<PathMetadata> {
 		let path = path.as_ref();
 		let requested_relative = self.lexical_relative(path)?;
+		self.refuse_protected_entry(&self.inner.root_path.join(&requested_relative))?;
 		let relative = if recursive {
 			self.resolve_creation_relative(&requested_relative, path)?
 		} else {
@@ -1449,6 +1460,7 @@ impl LocalFs {
 				"symbolic links cannot replace directories",
 			));
 		}
+		self.refuse_protected_entry(&self.resolve_entry(link.as_ref())?.absolute)?;
 		let target_relative = self.normalize_semantic_path(&target.path, &target.path)?;
 		let link = self.resolve_entry(link.as_ref())?;
 		Self::reject_root_entry(&link, "create symbolic link")?;
@@ -1533,6 +1545,11 @@ impl LocalFs {
 		if changes.read_only.is_none() && changes.executable.is_none() {
 			return Err(Self::invalid_argument(path, "at least one permission property is required"));
 		}
+		let guarded = match follow {
+			FollowSymlinks::No => self.resolve_entry(path)?,
+			FollowSymlinks::Yes => self.resolve_target(path)?,
+		};
+		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -1601,6 +1618,11 @@ impl LocalFs {
 		if changes.read_only.is_none() && changes.executable.is_none() {
 			return Err(Self::invalid_argument(path, "at least one permission property is required"));
 		}
+		let guarded = match follow {
+			FollowSymlinks::No => self.resolve_entry(path)?,
+			FollowSymlinks::Yes => self.resolve_target(path)?,
+		};
+		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -3176,6 +3198,63 @@ mod tests {
 			)
 			.expect("reading a protected file out stays allowed");
 		assert_eq!(fs::read(real.join("readout.cfg")).expect("readout bytes"), b"keep");
+	}
+
+	#[test]
+	fn protected_config_root_is_not_created_into_or_chmodded_through_the_filesystem() {
+		fn refused<T>(result: Result<T>) -> bool {
+			matches!(result, Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
+		}
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let outside = real.join("evil.cfg");
+		fs::write(&outside, b"plant").expect("outside fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let target = SymlinkTarget { path: outside.clone(), form: SymlinkTargetForm::Absolute };
+		assert!(
+			refused(filesystem.create_directory(
+				config_root.join("newdir"),
+				false,
+				ExistingDirectoryPolicy::FailIfExists,
+			)),
+			"a folder created inside the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.create_symlink(
+				&target,
+				config_root.join("link.cfg"),
+				SymlinkTargetKind::File,
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a link created inside the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.set_permissions(
+				&config_file,
+				PortablePermissions { read_only: Some(true), executable: None },
+				FollowSymlinks::No,
+			)),
+			"a permission change inside the protected config root was admitted"
+		);
+		assert!(!config_root.join("newdir").exists());
+		assert!(!config_root.join("link.cfg").exists());
+		assert!(
+			!fs::metadata(&config_file)
+				.expect("config metadata")
+				.permissions()
+				.readonly()
+		);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		filesystem
+			.create_directory(real.join("sibling-dir"), false, ExistingDirectoryPolicy::FailIfExists)
+			.expect("creating a folder outside the protected root stays allowed");
 	}
 
 	#[test]
