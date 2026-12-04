@@ -2303,6 +2303,7 @@ synchronization* (100-108), *Atomic text edit and workspace edit application eng
    at most one hop. `HttpResponse.final_url` identifies the URL that produced the response, so
    security-sensitive callers can revalidate every hop while remaining on brokered `env.net`
    egress.
+   **Note, 2026-12-03: superseded for extension workers.** The owner answered O1 of [ADR 0076](../adr/0076-extension-permission-middle-level.md) on 2026-12-03: the 2026-08-19 ruling recorded here (ship no sandbox enforcement; extensions are not a security boundary; isolation waits for VM-grade work) no longer stands for extension workers. The worker has run under a kernel profile since 2026-08-26, and [ADR 0075](../adr/0075-extension-credential-host-placement.md) D12 (accepted 2026-11-25) depends on it. What still holds: the DATA socket alone does not stop `import os`; the profile limits what a process can reach, not whether it can start one (ADR 0076 item 3); Windows cannot start a sandboxed worker; D12 is proved on macOS Seatbelt only. The HTTP half of this item was already superseded by the 2026-08-20 ruling earlier in this item. The text above is kept as written.
 
 7. **Worker grant negotiation across respawn.** A worker's scope is the declaring extension's grant
    intersected with the invocation's scope, computed env-side. But the supervisor respawns a
@@ -2324,6 +2325,7 @@ synchronization* (100-108), *Atomic text edit and workspace edit application eng
    host's profile by descent (cheap, but wrong the moment two extensions with different profiles
    share a supervisor). Unresolved, and it is the one place where "placement is only a performance
    optimization" is not yet literally true.
+   **Note, 2026-12-03: superseded for extension workers.** The owner answered O1 of [ADR 0076](../adr/0076-extension-permission-middle-level.md) on 2026-12-03: the 2026-08-19 ruling recorded here (ship no sandbox enforcement; extensions are not a security boundary; isolation waits for VM-grade work) no longer stands for extension workers. The worker has run under a kernel profile since 2026-08-26, and [ADR 0075](../adr/0075-extension-credential-host-placement.md) D12 (accepted 2026-11-25) depends on it. What still holds: the DATA socket alone does not stop `import os`; the profile limits what a process can reach, not whether it can start one (ADR 0076 item 3); Windows cannot start a sandboxed worker; D12 is proved on macOS Seatbelt only. Only the premise "no sandbox" is superseded; manifest-compiled profiles are still not implemented, and this note does not re-open the question. The text above is kept as written.
 9. **`Doc.pin()` in a worker.** Documented above as a warning-and-no-op, because there is no
    post-invocation host lifetime to survive into. The alternative — the supervisor holding the
    lease on
