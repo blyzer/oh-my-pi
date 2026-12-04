@@ -9,7 +9,7 @@
 set -euo pipefail
 
 TLC_VERSION=v1.8.0
-TLC_SHA256=71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7
+TLC_SHA256=05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SPEC_DIR="$ROOT/docs/adr/0034"
