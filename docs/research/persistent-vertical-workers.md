@@ -151,6 +151,8 @@ The follow-up validation used a clean worktree at PR #861 head `d6f8897e7ce6a596
 | `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote remote-plain-test omp-catalog` | 219 tests passed, 0 skipped; all five preset tests passed | [BuildBuddy invocation](https://app.buildbuddy.io/invocation/3196bc82-1551-4625-b8a6-8103d493d67b); `/tmp/omp-preset-guide-remote-tests.log` |
 | `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote remote-plain-test omp-con` | 73 tests passed, 0 skipped | [BuildBuddy invocation](https://app.buildbuddy.io/invocation/d4d9e614-0cc4-414f-b3ab-e379d22f2659); `/tmp/omp-preset-guide-con-tests.log` |
 
+Remote CLI proof (same PR #861 head): a temporary recipe ran `omp config` against an isolated `OMP_CONFIG_DIR` and `HOME` in a temporary directory, with no provider request and no production configuration change. It passed 12 of 12 checks: the isolated global path; a typed role map persisting and reloading; thinking persisting and reloading; a preset Kv saved and reloaded; rejection of a numeric leaf and of an unknown thinking level, each leaving the saved preset intact; refusal of a project-scope preset definition; a project role map shadowing the global map whole; clearing the project map revealing the global roles; a reload skipping an invalid appended statement while keeping the valid preset; and both unset defaults. Invocation https://app.buildbuddy.io/invocation/25d8f7d8-4c06-488b-aea7-51bab335ec1a; log `/tmp/omp-preset-cli-proof.log`. The temporary recipe was removed afterwards, and the proof worktree is clean.
+
 The preset contracts exercised saving, config replay, applying roles and thinking, preserving `:auto`, rejecting non-string leaves, rollback after a failed thinking write, role-storage scope, and reporting shadowed roles.
 
 The console suite exercised multiline Kv parsing, validator vetoes, config dump/reload, and layered resolution. These are executed library contracts, not proof of an interactive picker or the proposed worker lifecycle.
@@ -164,7 +166,7 @@ ai_default_thinking low
 
 It calls `save_preset(ctx, "fast")`, reloads the saved config through `Source::Config`, changes the current roles and thinking, and calls `apply_preset(ctx, "fast")`. Assertions check both restored roles and `low` thinking. No provider request is made.
 
-The illustrative `provider/model` example above is syntax guidance, not a model-availability check. No end-to-end `omp config` CLI sequence or interactive save/switch operation was executed in this validation.
+The illustrative `provider/model` example above is syntax guidance, not a model-availability check. The `omp config` CLI sequence above was executed remotely (Remote CLI proof). The interactive picker and the `/modelpreset` and `/preset` slash commands were not executed.
 
 ### 7.2 OMP v1: two distinct slash commands
 
@@ -240,6 +242,6 @@ Not run: `cargo` (any build, test or lint), `just test`, `just lint` (its Rust s
 - Option C is unsafe for parallel phases until the ADW global `ai_model` overwrite is removed (`production.rs:511-529`).
 - Per-spawn effort is lost on revive (`revive.rs:127`); the class effort applies instead.
 - ADR 0057 P1 presets depend on PR #861, which is BLOCKED with a moved base.
-- The installed binary is v1, so it cannot validate omp2 config. The omp2 config and preset library tests pass remotely (Section 7.1); the end-to-end `omp config` CLI sequence is still unverified.
+- The installed binary is v1, so it cannot validate omp2 config. The omp2 config and preset library tests pass remotely (Section 7.1); the end-to-end `omp config` CLI sequence passes remotely (Section 7.1).
 - `ai_model_roles` and `ai_thinking` are project-settable, so a repository overlay can change roles and effort. Per-agent overrides are not.
 - Owner decision needed (human, via the coordinator): whether option A is enough, or whether per-phase effort on revive and phase-level ADW models justify an ADR (C).
