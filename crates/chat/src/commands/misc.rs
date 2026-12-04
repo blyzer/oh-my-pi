@@ -169,8 +169,6 @@ pub(crate) fn share_snapshot(dom: &omp_dom::Dom) -> serde_json::Value {
 /// same facts as a markdown block).
 pub(crate) fn security_report(cx: &PanelCx<'_>) -> Str {
 	let mut out = StrMut::new("**Security posture**\n\n");
-	let _ =
-		writeln!(out, "- Host approval: `sv_approval_mode {}`", var_text(cx, "sv_approval_mode"));
 	let posture = cx.services.approval_posture();
 	match &posture {
 		Ok(posture) => {
@@ -836,6 +834,7 @@ mod tests {
 		// Without a feed the panel still reports what is configured.
 		let report = security_text(std::sync::Arc::new(crate::overlays::services::NoServices));
 		assert!(report.contains("`sv_tools_approval_mode "), "{report}");
+		assert!(!report.contains("`sv_approval_mode"), "{report}");
 		assert!(!report.contains("in force"), "{report}");
 	}
 
