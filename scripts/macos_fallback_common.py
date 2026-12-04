@@ -266,8 +266,8 @@ def verify_parent_liveness(api, request, require_running=True):
 
     The parent job is the lease: it must be this attempt's exact job, in progress
     and without a conclusion. GitHub can report the aggregate workflow run as
-    queued while that job executes (its other jobs wait for runners), so a queued
-    run is accepted only beside such a job. A run in any other status, or with any
+    queued while that job executes. A queued run is accepted only beside such a
+    job. A run in any other status, or with any
     conclusion, is refused. A job or run still reported as not running is re-read a
     bounded number of times because the API can lag its own state; a completed or
     concluded object is final and is never re-read.
