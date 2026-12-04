@@ -4,3 +4,4 @@
 //! module-size budget. Paths remain `server::tests::*`.
 include!("tests/protocol.rs");
 include!("tests/probes.rs");
+include!("tests/client_device.rs");

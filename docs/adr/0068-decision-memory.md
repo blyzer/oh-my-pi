@@ -1,6 +1,6 @@
 # 0068. Decision memory: friction-gated project decision files as a separate subsystem; Hindsight stays an extension
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 to O24 below (machine-reviewed by EGM, 3 rounds)
 Date: 2026-11-13 (revised 2026-11-14)
 Area: memory
 
@@ -200,30 +200,30 @@ Drawn from `upstream:packages/coding-agent/src/sharpshooter/`, the prompts `upst
 
 ## Open questions for the owner
 
-- **O1. Directive wording?** Recommendation: directive, framed, subordinate to policy and the current user.
-- **O2. Convar or enum value?** Recommendation: the convar.
-- **O3. Crate or driver module?** A module avoids a single-consumer crate. Recommendation: the crate, so prompts, schemas and storage test without the driver.
-- **O4. `@memory` or a dedicated setting (upstream defaults to `smol`)?** Recommendation: `@memory`.
-- **O5. Triggers?** Recommendation: D6.
-- **O6. Drop or hold prompts during an extraction?** Recommendation: drop.
-- **O7. Token limit?** Recommendation: 4,000.
-- **O8. Hindsight seams?** Recommendation: a separate Hindsight record.
-- **O9. Write Mnemopi's snapshot into `memory`?** That turns on injection for every Mnemopi user. Recommendation: a separate decision.
-- **O10. Own `SlotId`?** Recommendation: no.
-- **O11. Controls under `/memory`?** Recommendation: `/decisions`.
-- **O12. Inject into subagents?** Recommendation: not in the first cut.
-- **O13. Promote memory rules into export and capture redaction?** Recommendation: separately.
-- **O14. ADR 0049 tier?** Not a vendor integration. T2 fails (no `omp.*` producer). No T1 admission reason applies cleanly. Recommendation: core and uncapped, like `omp-memory` (`crates/app/Cargo.toml:97`).
-- **O15. Acceptance default?** Recommendation: `auto_accept = false`.
-- **O16. Skill, authored, custom and command-submitted turns supply evidence.** Recommendation: accept, bounded by acceptance; a source field would change the payload.
-- **O17. Wire provider-bound obfuscation for auxiliary requests?** Recommendation: separately.
-- **O18. A reject or revert path** (`/decisions reject`, consolidating on `accepted` instead of `latest`)? Recommendation: add `reject` (discard `latest`, re-queue nothing) in a follow-up.
-- **O19. Make decision memory exclusive with Mnemopi, as upstream does?** Recommendation: keep them separate.
-- **O20. Apply D2's linked-worktree check to Mnemopi's bank identity too?** Recommendation: yes, in a separate change.
-- **O21. Extract while extensions subscribe `before_agent_start`, by holding the prompt until the matching `agent_start` (`crates/contract/src/hooks.rs:1093-1096`, `crates/agent/src/loop.rs:1076-1107`)?** That sees denials, not rewrites. Recommendation: consider after the first cut.
-- **O22. Flush an in-flight extraction at exit (upstream waits 5 s)?** Recommendation: no flush in the first cut.
-- **O23. A periodic pass in long sessions, or drop the interval and backoff?** Recommendation: keep D6 and add a timer only on evidence.
-- **O24. Consolidation output cap: 8,192 or upstream's 32,768 with a context clamp?** Recommendation: upstream's 32,768 clamped to the free context, if the owner prefers parity.
+- **O1. Answered 2026-12-03: the recommendation is accepted.** Directive wording? Recommendation: directive, framed, subordinate to policy and the current user.
+- **O2. Answered 2026-12-03: the recommendation is accepted.** Convar or enum value? Recommendation: the convar.
+- **O3. Answered 2026-12-03: the recommendation is accepted.** Crate or driver module? A module avoids a single-consumer crate. Recommendation: the crate, so prompts, schemas and storage test without the driver.
+- **O4. Answered 2026-12-03: the recommendation is accepted.** `@memory` or a dedicated setting (upstream defaults to `smol`)? Recommendation: `@memory`.
+- **O5. Answered 2026-12-03: the recommendation is accepted.** Triggers? Recommendation: D6.
+- **O6. Answered 2026-12-03: the recommendation is accepted.** Drop or hold prompts during an extraction? Recommendation: drop.
+- **O7. Answered 2026-12-03: the recommendation is accepted.** Token limit? Recommendation: 4,000.
+- **O8. Answered 2026-12-03: the recommendation is accepted.** Hindsight seams? Recommendation: a separate Hindsight record.
+- **O9. Answered 2026-12-03: the recommendation is accepted.** Write Mnemopi's snapshot into `memory`? That turns on injection for every Mnemopi user. Recommendation: a separate decision.
+- **O10. Answered 2026-12-03: the recommendation is accepted.** Own `SlotId`? Recommendation: no.
+- **O11. Answered 2026-12-03: the recommendation is accepted.** Controls under `/memory`? Recommendation: `/decisions`.
+- **O12. Answered 2026-12-03: the recommendation is accepted.** Inject into subagents? Recommendation: not in the first cut.
+- **O13. Answered 2026-12-03: the recommendation is accepted.** Promote memory rules into export and capture redaction? Recommendation: separately.
+- **O14. Answered 2026-12-03: the recommendation is accepted.** ADR 0049 tier? Not a vendor integration. T2 fails (no `omp.*` producer). No T1 admission reason applies cleanly. Recommendation: core and uncapped, like `omp-memory` (`crates/app/Cargo.toml:97`).
+- **O15. Answered 2026-12-03: the recommendation is accepted.** Acceptance default? Recommendation: `auto_accept = false`.
+- **O16. Answered 2026-12-03: the recommendation is accepted.** Skill, authored, custom and command-submitted turns supply evidence. Recommendation: accept, bounded by acceptance; a source field would change the payload.
+- **O17. Answered 2026-12-03: the recommendation is accepted.** Wire provider-bound obfuscation for auxiliary requests? Recommendation: separately.
+- **O18. Answered 2026-12-03: the recommendation is accepted.** A reject or revert path (`/decisions reject`, consolidating on `accepted` instead of `latest`)? Recommendation: add `reject` (discard `latest`, re-queue nothing) in a follow-up.
+- **O19. Answered 2026-12-03: the recommendation is accepted.** Make decision memory exclusive with Mnemopi, as upstream does? Recommendation: keep them separate.
+- **O20. Answered 2026-12-03: the recommendation is accepted.** Apply D2's linked-worktree check to Mnemopi's bank identity too? Recommendation: yes, in a separate change.
+- **O21. Answered 2026-12-03: the recommendation is accepted.** Extract while extensions subscribe `before_agent_start`, by holding the prompt until the matching `agent_start` (`crates/contract/src/hooks.rs:1093-1096`, `crates/agent/src/loop.rs:1076-1107`)? That sees denials, not rewrites. Recommendation: consider after the first cut.
+- **O22. Answered 2026-12-03: the recommendation is accepted.** Flush an in-flight extraction at exit (upstream waits 5 s)? Recommendation: no flush in the first cut.
+- **O23. Answered 2026-12-03: the recommendation is accepted.** A periodic pass in long sessions, or drop the interval and backoff? Recommendation: keep D6 and add a timer only on evidence.
+- **O24. Answered 2026-12-03: the recommendation is accepted.** Consolidation output cap: 8,192 or upstream's 32,768 with a context clamp? Recommendation: upstream's 32,768 clamped to the free context, if the owner prefers parity.
 
 ## What the review changed
 
