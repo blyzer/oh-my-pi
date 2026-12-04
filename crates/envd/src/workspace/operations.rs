@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},
 	fs::{self, File},
-	io::{self, Cursor, Read, Write},
+	io::{self, Read, Write},
 	ops::ControlFlow,
 	path::{Component, Path, PathBuf},
 	process, slice,
@@ -49,11 +49,13 @@ use super::{
 	WorkspaceError, WorkspaceHost,
 };
 
+mod manifest;
 mod view;
 
-use view::ViewCollector;
+use manifest::{Kind, Recorder, Tree, encode_tree, parse_tree, view_base};
+use view::WalkedLink;
 
-const MANIFEST_MAGIC: &[u8; 7] = b"OMPWS2\0";
+const CAPTURE_MANIFEST_MAGIC: &[u8; 7] = b"OMPWS2\0";
 const DIFF_MAGIC: &[u8; 8] = b"OMPWSD1\0";
 const IO_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
@@ -289,6 +291,8 @@ struct DurableSnapshotRecord {
 	entry_count:        u64,
 	bytes:              u64,
 	partial:            bool,
+	#[serde(default)]
+	files:              Option<u64>,
 }
 #[derive(Serialize)]
 struct IsolationOwner<'a> {
@@ -321,8 +325,48 @@ struct ManifestEntry {
 
 #[derive(Clone)]
 struct Manifest {
-	prefixes: Vec<Str>,
-	entries:  BTreeMap<Str, ManifestEntry>,
+	prefixes:    Vec<Str>,
+	/// Regular files. Merges and restores compare these only (ADR 0073 S3).
+	entries:     BTreeMap<Str, ManifestEntry>,
+	directories: BTreeSet<Str>,
+	links:       BTreeMap<Str, Vec<u8>>,
+}
+
+impl Manifest {
+	fn from_tree(tree: Tree) -> Self {
+		let mut manifest = Self {
+			prefixes:    tree.prefixes,
+			entries:     BTreeMap::new(),
+			directories: BTreeSet::new(),
+			links:       BTreeMap::new(),
+		};
+		for entry in tree.entries {
+			match entry.kind {
+				Kind::File { mode, hash } => {
+					manifest.entries.insert(entry.path.clone(), ManifestEntry {
+						path: entry.path,
+						mode,
+						hash,
+					});
+				},
+				Kind::Directory => {
+					manifest.directories.insert(entry.path);
+				},
+				Kind::Symlink { target } => {
+					manifest.links.insert(entry.path, target);
+				},
+			}
+		}
+		manifest
+	}
+
+	/// Whether both manifests hold the same paths with the same kinds (ADR 0073
+	/// item 4).
+	fn same_tree(&self, other: &Self) -> bool {
+		self.entries == other.entries
+			&& self.directories == other.directories
+			&& self.links == other.links
+	}
 }
 
 /// Rule name reported when a tracked symlink refuses an input capture.
@@ -694,9 +738,9 @@ impl WorkspaceOperations {
 		validate_worktree_name(&request.name)?;
 		let root = self.inner.workspace.root();
 		let untracked = untracked_paths(root)?;
-		let mut view = ViewCollector::default();
+		let mut walked = Vec::new();
 		let snapshot = prepare_isolation_baseline(root, untracked, untracked_entry_bytes, || {
-			self.snapshot_walk(root, &request.paths, cancel, Some(&mut view))
+			self.snapshot_walk(root, &request.paths, cancel, Some(&mut walked))
 		})?;
 		after_walk();
 		if request
@@ -724,10 +768,13 @@ impl WorkspaceOperations {
 			.map_err(WorkspaceOperationError::invalid_worktree_record)?;
 		fs::write(root.join(ISOLATION_OWNER_FILE), owner)?;
 		let view_root = view::open_root(&root)?;
-		let manifest = self.load_manifest(&snapshot.snapshot_id)?;
-		let plan = view.finish();
-		plan.report_omissions();
-		plan.create_directories(&root, &view_root, cancel)?;
+		let tree = self.load_tree(&snapshot.snapshot_id)?;
+		let omitted = view::omitted(&walked);
+		view::report_omissions(&omitted);
+		let base = view_base(&tree, &view::omitted_paths(&omitted));
+		let base_id = self.write_tree(&base)?;
+		let manifest = Manifest::from_tree(base);
+		view::create_directories(&root, &view_root, &manifest.directories, cancel)?;
 		for entry in manifest.entries.values() {
 			if entry.path.as_str() == ISOLATION_OWNER_FILE {
 				continue;
@@ -747,12 +794,12 @@ impl WorkspaceOperations {
 			clone_file_cow(&source, &destination)?;
 			set_mode(&destination, entry.mode)?;
 		}
-		plan.create_links(&root, &view_root, cancel)?;
+		view::create_links(&root, &view_root, &manifest.links, cancel)?;
 		let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
 		let record = WorktreeRecord {
 			id: id.clone(),
 			root,
-			base: Str::from(snapshot.snapshot_id),
+			base: Str::from(base_id),
 			generation,
 			branch: None,
 			owner_pid,
@@ -788,7 +835,7 @@ impl WorkspaceOperations {
 			let current = self.snapshot_at(&record.root, &[], cancel)?;
 			let current = self.load_manifest(&current.snapshot_id)?;
 			let base = self.load_manifest(record.base.as_str())?;
-			if current.entries != base.entries {
+			if !current.same_tree(&base) {
 				return Err(WorkspaceOperationError::InvalidGeneration(sf!(
 					"worktree has unmerged changes",
 				)));
@@ -1028,9 +1075,9 @@ impl WorkspaceOperations {
 			return Ok(reply);
 		}
 		let mut manifest = self.inner.blobs.begin_spill()?;
-		manifest.write_all(MANIFEST_MAGIC)?;
+		manifest.write_all(CAPTURE_MANIFEST_MAGIC)?;
 		write_u32(&mut manifest, 0)?;
-		let mut manifest_bytes = MANIFEST_MAGIC.len() as u64 + 4;
+		let mut manifest_bytes = CAPTURE_MANIFEST_MAGIC.len() as u64 + 4;
 		for relative in kept {
 			let (blob, mode) = self.hash_file(&checked_join(&root, relative)?, cancel)?;
 			manifest_bytes = manifest_bytes.saturating_add(4 + relative.len() as u64 + 4 + 32);
@@ -1060,14 +1107,14 @@ impl WorkspaceOperations {
 	}
 
 	/// Walks `root` once and hashes each selected regular file. When `view` is
-	/// given, every visited entry also feeds the isolated view, and each link's
-	/// target is read here, during the walk (ADR 0073 D3, D4).
+	/// given, every visited link joins it with the target the walk read,
+	/// selected or not (ADR 0073 D3, D4).
 	fn snapshot_walk(
 		&self,
 		root: &Path,
 		paths: &[String],
 		cancel: &CancellationToken,
-		mut view: Option<&mut ViewCollector>,
+		mut view: Option<&mut Vec<WalkedLink>>,
 	) -> Result<pb::WorkspaceSnapshot, WorkspaceOperationError> {
 		let root = fs::canonicalize(root)?;
 		let isolated = root != self.inner.workspace.root();
@@ -1082,48 +1129,45 @@ impl WorkspaceOperations {
 			.gitignore(true)
 			.skip_git(true)
 			.order(WalkOrder::Path);
-		let mut manifest = self.inner.blobs.begin_spill()?;
-		manifest.write_all(MANIFEST_MAGIC)?;
-		write_u32(&mut manifest, prefixes.len())?;
-		let mut manifest_bytes = MANIFEST_MAGIC.len() as u64 + 4;
-		for prefix in &prefixes {
-			manifest_bytes = manifest_bytes.saturating_add(4 + prefix.len() as u64);
-			check_manifest_bound(manifest_bytes)?;
-			write_bytes(&mut manifest, prefix.as_bytes())?;
-		}
+		let mut recorder = Recorder::start(self.inner.blobs.begin_spill()?, &prefixes)?;
 		let mut files = 0_u64;
 		let mut bytes = 0_u64;
 		let mut failure = None;
 		host.walk_stream(&request, cancel, |entry| {
-			if let Some(collector) = view.as_mut() {
-				let in_view = selected(entry.relative_path, &prefixes);
-				let visited = collector.visit(
-					entry.file_type,
-					entry.relative_path,
-					entry.absolute_path.as_ref(),
-					in_view,
-				);
-				if let Err(error) = visited {
-					failure = Some(WorkspaceOperationError::from(error));
-					return ControlFlow::Break(());
-				}
-			}
-			if entry.file_type != FileType::File
-				|| (isolated && entry.relative_path == ISOLATION_OWNER_FILE)
-				|| !selected(entry.relative_path, &prefixes)
-			{
-				return ControlFlow::Continue(());
-			}
 			let result = (|| {
-				let (blob, mode) = self.hash_file(entry.absolute_path.as_ref(), cancel)?;
-				let encoded = 4_u64 + entry.relative_path.len() as u64 + 4 + 32;
-				manifest_bytes = manifest_bytes.saturating_add(encoded);
-				check_manifest_bound(manifest_bytes)?;
-				write_bytes(&mut manifest, entry.relative_path.as_bytes())?;
-				manifest.write_all(&mode.to_be_bytes())?;
-				manifest.write_all(&blob.hash)?;
-				files += 1;
-				bytes = bytes.saturating_add(blob.size);
+				recorder.enter(entry.relative_path)?;
+				if isolated && entry.relative_path == ISOLATION_OWNER_FILE {
+					return Ok(());
+				}
+				let in_view = selected(entry.relative_path, &prefixes);
+				match entry.file_type {
+					FileType::Dir => recorder.directory(entry.relative_path, in_view),
+					FileType::Symlink => {
+						if !in_view && view.is_none() {
+							return Ok(());
+						}
+						let Some(target) = view::read_target(entry.absolute_path.as_ref())? else {
+							return Ok(());
+						};
+						if let Some(links) = view.as_mut() {
+							links.push(WalkedLink {
+								path:     entry.relative_path.to_owned(),
+								target:   String::from_utf8(target.clone()).ok(),
+								selected: in_view,
+							});
+						}
+						if in_view {
+							recorder.link(entry.relative_path, target);
+						}
+					},
+					FileType::File if in_view => {
+						let (blob, mode) = self.hash_file(entry.absolute_path.as_ref(), cancel)?;
+						recorder.file(entry.relative_path, mode, blob.hash)?;
+						files += 1;
+						bytes = bytes.saturating_add(blob.size);
+					},
+					FileType::File => {},
+				}
 				Ok::<(), WorkspaceOperationError>(())
 			})();
 			if let Err(error) = result {
@@ -1139,7 +1183,8 @@ impl WorkspaceOperations {
 		if cancel.is_cancelled() {
 			return Err(WorkspaceError::Cancelled.into());
 		}
-		let reference = manifest.finish().map_err(BlobError::from)?;
+		let spill = recorder.finish()?;
+		let reference = spill.finish().map_err(BlobError::from)?;
 		let snapshot_id = reference.hash.to_string();
 		Ok(pb::WorkspaceSnapshot {
 			snapshot_id,
@@ -1275,7 +1320,18 @@ impl WorkspaceOperations {
 		Ok((blob, fingerprint.mode))
 	}
 
+	/// Writes a tree as its own content-addressed blob and returns its id.
+	fn write_tree(&self, tree: &Tree) -> Result<Str, WorkspaceOperationError> {
+		let stage = encode_tree(self.inner.blobs.begin_spill()?, tree, MAX_MANIFEST_BYTES)?;
+		let reference = stage.finish().map_err(BlobError::from)?;
+		Ok(Str::from(reference.hash.to_string()))
+	}
+
 	fn load_manifest(&self, snapshot_id: &str) -> Result<Manifest, WorkspaceOperationError> {
+		Ok(Manifest::from_tree(self.load_tree(snapshot_id)?))
+	}
+
+	fn load_tree(&self, snapshot_id: &str) -> Result<Tree, WorkspaceOperationError> {
 		let hash = hex::decode(snapshot_id)
 			.into_array::<32>()
 			.map_err(|_| WorkspaceOperationError::InvalidGeneration(sf!("invalid manifest hash")))?;
@@ -1286,7 +1342,7 @@ impl WorkspaceOperations {
 			)));
 		}
 		let bytes = self.inner.blobs.get(BlobId { hash, size: stat.size })?;
-		parse_manifest(&bytes)
+		parse_tree(&bytes)
 	}
 
 	async fn plan_restore(
@@ -1810,6 +1866,7 @@ impl DurableSnapshotRecord {
 			parent_snapshot_id: snapshot.parent_snapshot_id.clone(),
 			tree_hash:          snapshot.tree_hash.clone(),
 			entry_count:        snapshot.entry_count,
+			files:              Some(snapshot.files),
 			bytes:              snapshot.bytes,
 			partial:            snapshot.partial,
 		}
@@ -1839,7 +1896,7 @@ impl DurableSnapshotRecord {
 		Ok(pb::WorkspaceSnapshot {
 			snapshot_id:        self.snapshot_id,
 			manifest_hash:      Bytes::from(self.manifest_hash),
-			files:              self.entry_count,
+			files:              self.files.unwrap_or(self.entry_count),
 			bytes:              self.bytes,
 			generation:         self.generation,
 			label:              self.label,
@@ -1959,6 +2016,12 @@ fn restrict_manifest(
 	manifest
 		.entries
 		.retain(|path, _| selected(path.as_str(), &prefixes));
+	manifest
+		.directories
+		.retain(|path| selected(path.as_str(), &prefixes));
+	manifest
+		.links
+		.retain(|path, _| selected(path.as_str(), &prefixes));
 	manifest.prefixes = prefixes;
 	Ok(manifest)
 }
@@ -2016,58 +2079,6 @@ fn checked_join(root: &Path, relative: &str) -> Result<PathBuf, WorkspaceOperati
 	} else {
 		Err(WorkspaceOperationError::OutsideRoot)
 	}
-}
-
-fn parse_manifest(bytes: &[u8]) -> Result<Manifest, WorkspaceOperationError> {
-	let mut input = Cursor::new(bytes);
-	let mut magic = [0_u8; MANIFEST_MAGIC.len()];
-	input.read_exact(&mut magic).map_err(invalid_manifest)?;
-	if &magic != MANIFEST_MAGIC {
-		return Err(WorkspaceOperationError::InvalidGeneration(sf!("manifest magic mismatch",)));
-	}
-	let prefix_count = read_u32(&mut input)?;
-	if u64::from(prefix_count) > (bytes.len() as u64).saturating_sub(input.position()) / 4 {
-		return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-			"manifest prefix count exceeds remaining bytes",
-		)));
-	}
-	let mut prefixes = Vec::with_capacity(prefix_count as usize);
-	for _ in 0..prefix_count {
-		let prefix = Str::from(read_string(&mut input)?);
-		if normalize_relative(prefix.as_str())? != prefix {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"manifest prefix is not canonical",
-			)));
-		}
-		prefixes.push(prefix);
-	}
-	if !prefixes.windows(2).all(|pair| pair[0] < pair[1]) {
-		return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-			"manifest prefixes are not strictly sorted",
-		)));
-	}
-	let mut entries = BTreeMap::new();
-	while input.position() < bytes.len() as u64 {
-		let path = Str::from(read_string(&mut input)?);
-		if normalize_relative(path.as_str())? != path {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"manifest path is not canonical",
-			)));
-		}
-		let mut mode = [0_u8; 4];
-		input.read_exact(&mut mode).map_err(invalid_manifest)?;
-		let mode = u32::from_be_bytes(mode);
-		if mode & !0o7777 != 0 {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!("manifest mode is invalid",)));
-		}
-		let mut hash = [0_u8; 32];
-		input.read_exact(&mut hash).map_err(invalid_manifest)?;
-		let entry = ManifestEntry { path: path.clone(), mode, hash };
-		if entries.insert(path, entry).is_some() {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!("duplicate manifest path",)));
-		}
-	}
-	Ok(Manifest { prefixes, entries })
 }
 
 fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {

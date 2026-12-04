@@ -262,6 +262,8 @@ def verify_parent_liveness(api, request, require_running=True):
     prefix = f"repos/{request['repository']}"
     run = api.get(f"{prefix}/actions/runs/{request['parent_run_id']}")
     job = api.get(f"{prefix}/actions/jobs/{request['parent_job_id']}")
+    if not run or not job:
+        raise VerificationError("parent run or job unavailable")
     if (run.get("run_attempt") != request["parent_attempt"]
             or job.get("run_id") != request["parent_run_id"]
             or job.get("run_attempt") != request["parent_attempt"]
