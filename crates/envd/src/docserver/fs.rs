@@ -2186,6 +2186,19 @@ impl LocalFs {
 		operation: &'static str,
 	) -> Result<PreparedEntry> {
 		let resolved = self.resolve_entry(path)?;
+		// Deletes and moves are file-tool writes too: a protected location is never
+		// removed, moved out of, or moved into (ADR 0072 D5).
+		crate::exec_settings::refuse_protected_write(
+			&resolved.absolute,
+			&self.inner.protected_writes,
+		)
+		.map_err(|error| {
+			Self::io_error(
+				"refuse a protected write",
+				&resolved.absolute,
+				io::Error::new(io::ErrorKind::PermissionDenied, error),
+			)
+		})?;
 		Self::reject_root_entry(&resolved, operation)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -3055,6 +3068,43 @@ mod tests {
 			.commit_prepared(prepared)
 			.expect("commit sibling write");
 		assert_eq!(fs::read(&sibling).expect("sibling bytes"), b"ok");
+	}
+
+	#[test]
+	fn protected_config_root_is_not_deleted_or_moved_into_through_the_document_host() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let outside = real.join("evil.cfg");
+		fs::write(&outside, b"plant").expect("outside fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let delete_expected = present_expectation(&filesystem, &config_file);
+		assert!(
+			filesystem
+				.prepare_delete(&config_file, delete_expected)
+				.is_err(),
+			"a delete inside the protected config root was admitted"
+		);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		let source_expected = present_expectation(&filesystem, &outside);
+		assert!(
+			filesystem
+				.prepare_move(
+					&outside,
+					&config_root.join("planted.cfg"),
+					source_expected,
+					DiskExpectation::Missing,
+				)
+				.is_err(),
+			"a move into the protected config root was admitted"
+		);
+		assert_eq!(fs::read(&outside).expect("outside bytes"), b"plant");
 	}
 
 	#[test]
