@@ -108,7 +108,7 @@ try {
 	await slash("/extended-context on", ["Extended context: on"]);
 	await slash("/browser visible", ["Browser mode: visible"]);
 	await slash("/computer", ["Computer use:"]);
-	await slash("/security", ["Security posture", "sv_approval_mode"]);
+	await slash("/security", ["Security posture", "sv_tools_approval_mode"]);
 	await esc();
 	await slash("/tools", ["Tools", "read"]);
 	await esc();
