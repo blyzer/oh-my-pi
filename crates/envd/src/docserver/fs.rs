@@ -1052,11 +1052,6 @@ impl LocalFs {
 	/// Returns stat or lstat metadata according to `follow`.
 	pub fn stat(&self, path: impl AsRef<Path>, follow: FollowSymlinks) -> Result<PathMetadata> {
 		let path = path.as_ref();
-		let guarded = match follow {
-			FollowSymlinks::No => self.resolve_entry(path)?,
-			FollowSymlinks::Yes => self.resolve_target(path)?,
-		};
-		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -1076,11 +1071,6 @@ impl LocalFs {
 		follow: FollowSymlinks,
 	) -> Result<Vec<DirectoryEntry>> {
 		let path = path.as_ref();
-		let guarded = match follow {
-			FollowSymlinks::No => self.resolve_entry(path)?,
-			FollowSymlinks::Yes => self.resolve_target(path)?,
-		};
-		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -3091,6 +3081,31 @@ mod tests {
 			.commit_prepared(prepared)
 			.expect("commit sibling write");
 		assert_eq!(fs::read(&sibling).expect("sibling bytes"), b"ok");
+	}
+
+	#[test]
+	fn stat_and_list_directory_admit_reads_of_the_protected_config_root() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		for follow in [FollowSymlinks::No, FollowSymlinks::Yes] {
+			let metadata = filesystem
+				.stat(&config_root, follow)
+				.expect("protected config root metadata stays readable");
+			assert_eq!(metadata.kind, FileKind::Directory);
+			let entries = filesystem
+				.list_directory(&config_root, follow)
+				.expect("protected config root listing stays readable");
+			assert_eq!(entries.len(), 1);
+		}
+		assert!(matches!(filesystem.stable_read(&config_file), Ok(DiskState::Present { .. })));
 	}
 
 	#[test]
