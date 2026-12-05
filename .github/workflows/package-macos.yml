@@ -1,11 +1,12 @@
 name: Package macOS
 
-# Builds the release omp for aarch64-apple-darwin, packages it with
-# scripts/package-macos.sh and installs the result into a scratch prefix with
-# scripts/install-smoke-macos.sh. The same two steps run locally as
-# `just package-macos` and `just install-smoke-macos`; this workflow only
-# runs them on the macOS runner and keeps validated artifacts. An explicit owner
-# dispatch on omp2 can also publish those same bytes as a draft GitHub Release.
+# Release omp for aarch64-apple-darwin. The macOS build runs on Bitrise
+# (bitrise.yml at the repository root, workflow release-macos): it packages
+# with scripts/package-macos.sh, install-smokes with scripts/install-smoke-macos.sh
+# and records provenance. This workflow starts that build through the Bitrise API,
+# downloads and checksums the packages, and keeps them as a validated artifact.
+# An explicit owner dispatch on omp2 can also publish those same bytes as a draft
+# GitHub Release.
 #
 # Manual only: a cold release build (thin LTO, one codegen unit, the LTO
 # CPython bundle) is far too slow for every push.
@@ -30,117 +31,101 @@ env:
 
 jobs:
   package:
-    name: Package and install-smoke omp (macOS arm64)
-    runs-on: macos-15
+    name: Build, package and install-smoke omp on Bitrise (macOS arm64)
+    runs-on: ubuntu-24.04
     outputs:
       build_attempt: ${{ steps.provenance.outputs.build_attempt }}
       artifact_name: ${{ steps.provenance.outputs.artifact_name }}
-    # Bound manual runner occupancy while leaving time to upload artifacts.
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
-      # The `secrets` context is not available in a step `if` (the run never
-      # even parsed: GitHub recorded a job-less failure on every push). The
-      # job env is where secrets may be read; steps test `env` instead.
-      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_ORG_API_KEY }}
-      CARGO_BUILD_JOBS: "4"
+      SOURCE_SHA: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-
-      - name: Select pinned Rust toolchain
-        run: |
-          test "$(uname -m)" = arm64
-          rustup show active-toolchain
-
-      # Same provisioning as the rust job in ci.yml. The release build links
-      # the LTO CPython bundle, which needs ld64.lld.
-      - uses: ./.github/actions/macos-native-tools
-
-      - uses: ./.github/actions/macos-build-state
-        with:
-          min-free-gb: ${{ vars.CI_MIN_FREE_GB || '60' }}
-
-      # `just build-release`, spelled out so the runner needs no `just`.
-      # sccache caches pre-LTO crate compilations via BuildBuddy when the org
-      # key is available. Fork PRs compile uncached. The LTO link always runs
-      # locally (LTO bitcode is architecture-specific).
-      # Limit concurrent Cargo units: the LTO CPython link is memory-heavy and
-      # unrestricted parallelism can swap until the package timeout.
-      - name: Install sccache
-        if: ${{ env.BUILDBUDDY_API_KEY != '' }}
+      - name: Trigger Bitrise release build
+        id: trigger
         env:
-          SCCACHE_VERSION: 0.10.0
-          SCCACHE_SHA256: 5aba39252e2efa26bd76144f87ac59787d60fe567ab785e27e2a8c8190892eac
+          BITRISE_API_TOKEN: ${{ secrets.BITRISE_API_TOKEN }}
+          BITRISE_APP_SLUG: ${{ vars.BITRISE_APP_SLUG }}
+          BITRISE_RELEASE_WORKFLOW: ${{ vars.BITRISE_RELEASE_WORKFLOW }}
         run: |
           set -euo pipefail
-          # Self-hosted runners have no writable /usr/local/bin; a scratch
-          # directory on GITHUB_PATH works on hosted images too.
-          install_dir="$RUNNER_TEMP/sccache-bin"
-          mkdir -p "$install_dir"
-          curl --fail --location --silent --show-error \
-            "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-aarch64-apple-darwin.tar.gz" \
-            --output sccache.tar.gz
-          printf '%s  %s\n' "$SCCACHE_SHA256" sccache.tar.gz | shasum -a 256 --check --status
-          tar -xz --strip-components=1 -C "$install_dir" \
-            "sccache-v${SCCACHE_VERSION}-aarch64-apple-darwin/sccache" < sccache.tar.gz
-          rm sccache.tar.gz
-          "$install_dir/sccache" --version
-          echo "$install_dir" >> "$GITHUB_PATH"
+          : "${BITRISE_API_TOKEN:?missing BITRISE_API_TOKEN secret}"
+          : "${BITRISE_APP_SLUG:?missing BITRISE_APP_SLUG variable}"
+          : "${BITRISE_RELEASE_WORKFLOW:?missing BITRISE_RELEASE_WORKFLOW variable}"
+          body=$(jq -n \
+            --arg sha "$SOURCE_SHA" --arg wf "$BITRISE_RELEASE_WORKFLOW" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" '
+            {hook_info: {type: "bitrise"},
+             build_params: {
+               commit_hash: $sha,
+               workflow_id: $wf,
+               commit_message: ("GitHub Actions run " + $run + " attempt " + $attempt),
+               environments: [
+                 {key: "SOURCE_SHA", value: $sha, is_expand: false},
+                 {key: "GITHUB_RUN_ID", value: $run, is_expand: false},
+                 {key: "BUILD_ATTEMPT", value: $attempt, is_expand: false}]}}')
+          response=$(curl --fail --silent --show-error -X POST \
+            "https://api.bitrise.io/v0.1/apps/${BITRISE_APP_SLUG}/builds" \
+            -H "Authorization: ${BITRISE_API_TOKEN}" \
+            -H 'Content-Type: application/json' --data "$body")
+          slug=$(jq -er '.build_slug' <<<"$response")
+          echo "build_slug=${slug}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Bitrise build ${slug} started for ${SOURCE_SHA}"
 
-      - name: Build release omp
-        timeout-minutes: 105
+      - name: Wait for Bitrise build
+        env:
+          BITRISE_API_TOKEN: ${{ secrets.BITRISE_API_TOKEN }}
+          BITRISE_APP_SLUG: ${{ vars.BITRISE_APP_SLUG }}
+          SLUG: ${{ steps.trigger.outputs.build_slug }}
         run: |
-          echo '::group::cargo build (release, LTO, embedded Python)'
-          if [ -n "${BUILDBUDDY_API_KEY-}" ] && command -v sccache >/dev/null 2>&1; then
-            echo "::notice::sccache + BuildBuddy GCS cache active for crate compilations"
-            export RUSTC_WRAPPER="sccache"
-            sccache --start-server 2>/dev/null || true
-          fi
-          PYO3_CONFIG_FILE="$GITHUB_WORKSPACE/vendor/python-release/pyo3-config.txt" \
-            cargo build -p omp-app --bin omp --release --locked
-          if [ -n "${RUSTC_WRAPPER-}" ]; then sccache --show-stats || true; fi
-          echo '::endgroup::'
+          set -euo pipefail
+          for _ in $(seq 1 130); do
+            response=$(curl --fail --silent --show-error \
+              -H "Authorization: ${BITRISE_API_TOKEN}" \
+              "https://api.bitrise.io/v0.1/apps/${BITRISE_APP_SLUG}/builds/${SLUG}")
+            status=$(jq -r '(.build // .).status' <<<"$response")
+            case "$status" in
+              1) echo "::notice::Bitrise build ${SLUG} succeeded"; exit 0 ;;
+              2|3) echo "::error::Bitrise build ${SLUG} finished with status ${status}"; exit 1 ;;
+            esac
+            sleep 60
+          done
+          echo "::error::Bitrise build ${SLUG} did not finish within 130 minutes"
+          exit 1
 
-      - name: Package
-        timeout-minutes: 5
-        run: |
-          target=$(cargo metadata --no-deps --format-version 1 --locked |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-          scripts/package-macos.sh "$target/release/omp"
-
-      - name: Install smoke
-        timeout-minutes: 5
-        run: scripts/install-smoke-macos.sh dist
-
-      - name: Record validated package provenance
+      - name: Download and verify Bitrise packages
         id: provenance
         env:
-          SOURCE_SHA: ${{ github.sha }}
+          BITRISE_API_TOKEN: ${{ secrets.BITRISE_API_TOKEN }}
+          BITRISE_APP_SLUG: ${{ vars.BITRISE_APP_SLUG }}
+          SLUG: ${{ steps.trigger.outputs.build_slug }}
         run: |
-          python3 scripts/package_macos_evidence.py record dist \
-            --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          set -euo pipefail
+          api="https://api.bitrise.io/v0.1/apps/${BITRISE_APP_SLUG}/builds/${SLUG}"
+          mkdir -p .ci-packages
+          listing=$(curl --fail --silent --show-error -H "Authorization: ${BITRISE_API_TOKEN}" "${api}/artifacts")
+          while IFS=$'\t' read -r aslug title; do
+            case "$title" in
+              *.tar.gz|*.pkg|*.sha256|package-provenance.json) ;;
+              *) continue ;;
+            esac
+            detail=$(curl --fail --silent --show-error -H "Authorization: ${BITRISE_API_TOKEN}" "${api}/artifacts/${aslug}")
+            url=$(jq -er '(.data // .artifact).download_url' <<<"$detail")
+            curl --fail --location --silent --show-error "$url" --output ".ci-packages/${title}"
+          done < <(jq -r '(.data // .artifacts // [])[] | [.slug, .title] | @tsv' <<<"$listing")
+          test -s .ci-packages/package-provenance.json
+          (cd .ci-packages && shasum -a 256 -c ./*.sha256)
           printf 'build_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           printf 'artifact_name=omp-macos-arm64-%s-attempt-%s\n' "$SOURCE_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      - name: Upload partial artifacts on failure
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: omp-macos-arm64-partial-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: |
-            dist/
-            target/release/omp
-          if-no-files-found: ignore
-          retention-days: 3
 
       - name: Upload packages
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.provenance.outputs.artifact_name }}
           path: |
-            dist/*.tar.gz
-            dist/*.pkg
-            dist/*.sha256
-            dist/package-provenance.json
+            .ci-packages/*.tar.gz
+            .ci-packages/*.pkg
+            .ci-packages/*.sha256
+            .ci-packages/package-provenance.json
           if-no-files-found: error
           retention-days: 14
 
