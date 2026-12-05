@@ -3105,10 +3105,7 @@ mod tests {
 				.expect("protected config root listing stays readable");
 			assert_eq!(entries.len(), 1);
 		}
-		assert!(matches!(
-			filesystem.stable_read(&config_file),
-			Ok(DiskState::Present { .. })
-		));
+		assert!(matches!(filesystem.stable_read(&config_file), Ok(DiskState::Present { .. })));
 	}
 
 	#[test]
