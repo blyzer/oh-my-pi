@@ -472,10 +472,11 @@ too_many_lines = "allow"     # Arbitrary limits don't account for necessary comp
 [profile.dev]
 debug = false
 split-debuginfo = "off"
-# Cold builds do not benefit from incremental bookkeeping. Disabling it also
-# makes workspace crates cacheable by sccache; 256 CGUs preserve parallel
-# backend codegen rather than falling back to the non-incremental default.
-incremental = false
+# Incremental on: edit-rebuild loops reuse per-crate state. Trade-off: incremental
+# builds are not cacheable by sccache, so workspace crates lose the sccache hit
+# that disabling it provided (measured by the owner, not in this file). 256 CGUs
+# preserve parallel backend codegen rather than falling back to the non-incremental default.
+incremental = true
 codegen-units = 256
 
 # Extension artifact verification and the b3sum builtin stay hot in dev builds.
