@@ -98,3 +98,5 @@ workflows:
     triggers:
       push:
       - branch: "*"
+      pull_request:
+      - target_branch: "*"
