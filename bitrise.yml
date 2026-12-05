@@ -111,6 +111,19 @@ workflows:
     - RUST_BACKTRACE: "1"
     steps:
     - script@1:
+        title: Install rustup and pinned toolchain
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            envman add --key PATH --value "$PATH"
+            rustup show active-toolchain
+    - script@1:
         title: Verify Apple Silicon and pinned Rust toolchain
         inputs:
         - content: |-
