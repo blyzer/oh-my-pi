@@ -178,13 +178,17 @@ workflows:
             #!/usr/bin/env bash
             set -euo pipefail
             cd "$BITRISE_SOURCE_DIR"
+            echo "MEASURE head=$(git rev-parse --short=10 HEAD) target_kib_before=$(du -sk target 2>/dev/null | cut -f1 || echo 0)"
+            log="$(mktemp)"
             start=$(date +%s)
             PYO3_CONFIG_FILE="$BITRISE_SOURCE_DIR/vendor/python-release/pyo3-config.txt" \
-              cargo test --workspace --no-run --locked
+              cargo test --workspace --no-run --locked 2>&1 | tee "$log"
             end=$(date +%s)
-            echo "MEASURE variant=${CARGO_PROFILE_DEV_INCREMENTAL} group=${RUN_GROUP} restore=${RESTORE} edit=${EDIT} seconds=$((end-start))"
-            echo "MEASURE target_kib=$(du -sk target | cut -f1)"
+            compiled=$(grep -c '^ *Compiling ' "$log" || true)
+            echo "MEASURE variant=${CARGO_PROFILE_DEV_INCREMENTAL} group=${RUN_GROUP} restore=${RESTORE} edit=${EDIT} seconds=$((end-start)) compiled_crates=${compiled}"
+            echo "MEASURE target_kib_after=$(du -sk target | cut -f1)"
     - save-cache@1:
+        run_if: '{{getenv "RESTORE" | eq "0"}}'
         inputs:
         - key: |-
             measure-{{ getenv "CARGO_PROFILE_DEV_INCREMENTAL" }}-{{ getenv "RUN_GROUP" }}-{{ checksum "Cargo.lock" }}
