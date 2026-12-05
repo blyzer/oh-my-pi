@@ -110,6 +110,7 @@ workflows:
     - EDIT: "0"
     - RUST_BACKTRACE: "1"
     steps:
+    - git-clone@8: {}
     - script@1:
         title: Install rustup and pinned toolchain
         inputs:
