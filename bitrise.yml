@@ -92,6 +92,6 @@ workflows:
             cd "$BITRISE_SOURCE_DIR"
             python3 scripts/package_macos_evidence.py record dist \
               --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$BUILD_ATTEMPT"
-    - deploy-to-bitrise-io@2:
+    - deploy-to-bitrise-io@3:
         inputs:
         - deploy_path: $BITRISE_SOURCE_DIR/dist
