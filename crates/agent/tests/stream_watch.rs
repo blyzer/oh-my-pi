@@ -20,8 +20,8 @@ use omp_dom::{KnownTag, PropId, PropKey, Tag, Value};
 use omp_journal::blob::BlobStore;
 use omp_proto::toolhost::v1::HookEventId;
 use omp_tool::{
-	Claims, Ev, IncomingParams, Part, Precedence, Presentation, PromptCaps, Registry, Tool, ToolSpec,
-	ToolTerminal,
+	Claims, Ev, IncomingParams, Part, Precedence, Presentation, PromptCaps, Registry, Tool,
+	ToolSpec, ToolTerminal,
 };
 
 mod support;
@@ -856,7 +856,10 @@ impl Tool for ProjectedTool {
 		vec![Part::Text { text }]
 	}
 
-	fn stream_match_text(&self, _arguments: &serde_json::Value) -> Option<Vec<omp_tool::StreamMatchText>> {
+	fn stream_match_text(
+		&self,
+		_arguments: &serde_json::Value,
+	) -> Option<Vec<omp_tool::StreamMatchText>> {
 		Some(Vec::new())
 	}
 }

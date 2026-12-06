@@ -567,6 +567,10 @@ impl<D: WriteDocuments> Tool for WriteTool<D> {
 	type Payload = Payload;
 	type Update = Update;
 
+	/// Stream rules match this tool's authored text at `call_ready`
+	/// ([`Tool::stream_match_text`]), so its argument fragments do not stream.
+	const PROJECTS_STREAM_MATCH_TEXT: bool = true;
+
 	fn spec(&self) -> &ToolSpec {
 		&self.spec
 	}
