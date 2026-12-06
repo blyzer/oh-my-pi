@@ -1,9 +1,11 @@
 //! Extension-host child spawning over a dedicated CONTROL descriptor.
 
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
 use std::{
 	env, fs, io, mem,
 	os::fd,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{
 		Arc,
@@ -11,8 +13,6 @@ use std::{
 	},
 	time::Duration,
 };
-#[cfg(target_os = "macos")]
-use std::{ffi::CStr, path::Path};
 
 use flume::Receiver;
 #[cfg(unix)]
@@ -528,6 +528,31 @@ fn allow_loaded_runtime_images(
 	Ok(())
 }
 
+/// Builds the sandbox policy for one sandboxed extension host.
+///
+/// The Environment DATA socket is granted by exact path today. This keeps that
+/// shape unchanged; the Linux path change lands in a later commit.
+fn sandboxed_host_spec(spec: &SpawnSpec, env_socket: &Path) -> Result<SandboxSpec, SandboxError> {
+	let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
+	sandbox.arg(EXT_HOST_ARG);
+	sandbox.allow_read(&spec.executable)?;
+	allow_loaded_runtime_images(&mut sandbox, &spec.executable)?;
+	sandbox.allow_read(&spec.python_site)?;
+	if let Some(entry_path) = &spec.entry_path {
+		sandbox.allow_read(entry_path)?;
+	}
+	sandbox.set_write(WriteMode::Scoped);
+	sandbox.allow_write(env_socket)?;
+	if let Some(root) = &spec.workspace_root {
+		sandbox.allow_read(root)?;
+		sandbox.allow_write(root)?;
+	}
+	sandbox.allow_unix_socket(env_socket)?;
+	sandbox.set_network(NetworkMode::Disabled);
+	sandbox.set_degradation(DegradationPolicy::Reject);
+	Ok(sandbox)
+}
+
 /// Spawns one isolated extension host with CONTROL on descriptor three.
 #[tracing::instrument(
 	level = "debug",
@@ -552,23 +577,7 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 	};
 	let sandbox_launch = match spec.key.tier().as_str() {
 		"sandboxed" => {
-			let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
-			sandbox.arg(EXT_HOST_ARG);
-			sandbox.allow_read(&spec.executable)?;
-			allow_loaded_runtime_images(&mut sandbox, &spec.executable)?;
-			sandbox.allow_read(&spec.python_site)?;
-			if let Some(entry_path) = &spec.entry_path {
-				sandbox.allow_read(entry_path)?;
-			}
-			sandbox.set_write(WriteMode::Scoped);
-			sandbox.allow_write(&env_socket)?;
-			if let Some(root) = &spec.workspace_root {
-				sandbox.allow_read(root)?;
-				sandbox.allow_write(root)?;
-			}
-			sandbox.allow_unix_socket(&env_socket)?;
-			sandbox.set_network(NetworkMode::Disabled);
-			sandbox.set_degradation(DegradationPolicy::Reject);
+			let sandbox = sandboxed_host_spec(&spec, &env_socket)?;
 			Some({
 				let runner = Runner::native_command()?;
 				let plan = runner.compile(&sandbox)?;
@@ -830,5 +839,69 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(result, Err(SpawnError::UnsupportedTier { tier }) if tier == "unknown"));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_host_spec_compiles_on_bubblewrap() {
+		use std::os::unix::net::UnixListener;
+
+		use omp_sandbox::{Backend, Runner};
+
+		let root = tempfile::tempdir().expect("temporary root");
+		let env_socket = root.path().join("env.sock");
+		let _listener = UnixListener::bind(&env_socket).expect("Environment DATA listener");
+		let python_site = root.path().join("site");
+		fs::create_dir(&python_site).expect("python site directory");
+		let spawn_spec = SpawnSpec {
+			key:                 HostKey::new("workspace", "sandboxed", "fixture"),
+			executable:          std::env::current_exe().expect("test executable"),
+			python_site:         python_site.clone(),
+			entry_path:          None,
+			env_socket:          env_socket.clone(),
+			current_dir:         None,
+			workspace_root:      None,
+			host_generation:     1,
+			session_generation:  1,
+			package_snapshot:    None,
+			manifest_snapshot:   Str::new_static("{}"),
+			declaration_modules: Box::new([]),
+		};
+		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket).expect("sandboxed host spec");
+		Runner::for_backend(Backend::Bubblewrap)
+			.compile(&sandbox)
+			.expect("the sandboxed extension host must compile on Bubblewrap");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn seatbelt_spec_keeps_the_exact_socket_grant() {
+		use std::os::unix::net::UnixListener;
+
+		use omp_sandbox::{Backend, Runner};
+
+		let root = tempfile::tempdir().expect("temporary root");
+		let env_socket = root.path().join("env.sock");
+		let _listener = UnixListener::bind(&env_socket).expect("Environment DATA listener");
+		let python_site = root.path().join("site");
+		fs::create_dir(&python_site).expect("python site directory");
+		let spawn_spec = SpawnSpec {
+			key:                 HostKey::new("workspace", "sandboxed", "fixture"),
+			executable:          std::env::current_exe().expect("test executable"),
+			python_site:         python_site.clone(),
+			entry_path:          None,
+			env_socket:          env_socket.clone(),
+			current_dir:         None,
+			workspace_root:      None,
+			host_generation:     1,
+			session_generation:  1,
+			package_snapshot:    None,
+			manifest_snapshot:   Str::new_static("{}"),
+			declaration_modules: Box::new([]),
+		};
+		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket).expect("sandboxed host spec");
+		Runner::for_backend(Backend::Seatbelt)
+			.compile(&sandbox)
+			.expect("the macOS shape keeps its exact Unix-socket grant");
 	}
 }
