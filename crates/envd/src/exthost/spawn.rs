@@ -19,7 +19,8 @@ use flume::Receiver;
 use nix::{sys::signal, unistd::Pid};
 use omp_core::Str;
 use omp_sandbox::{
-	DegradationPolicy, NetworkMode, PreparedSandbox, Runner, SandboxError, SandboxSpec, WriteMode,
+	Backend, DegradationPolicy, NetworkMode, PreparedSandbox, Runner, SandboxError, SandboxSpec,
+	WriteMode,
 };
 use pyo3::{
 	prelude::*,
@@ -530,9 +531,17 @@ fn allow_loaded_runtime_images(
 
 /// Builds the sandbox policy for one sandboxed extension host.
 ///
-/// The Environment DATA socket is granted by exact path today. This keeps that
-/// shape unchanged; the Linux path change lands in a later commit.
-fn sandboxed_host_spec(spec: &SpawnSpec, env_socket: &Path) -> Result<SandboxSpec, SandboxError> {
+/// A backend that enforces exact Unix-socket paths (Seatbelt) gets the
+/// Environment DATA socket as a write and connect grant. A backend that rejects
+/// path grants (Bubblewrap, Landlock) gets no grant for it: the host reaches
+/// DATA only through an inherited descriptor, never by naming a path. Every
+/// other rule is the same on every backend.
+fn sandboxed_host_spec(
+	spec: &SpawnSpec,
+	env_socket: &Path,
+	backend: Backend,
+) -> Result<SandboxSpec, SandboxError> {
+	let grants_socket_path = !backend.rejects_unix_socket_path_grants();
 	let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
 	sandbox.arg(EXT_HOST_ARG);
 	sandbox.allow_read(&spec.executable)?;
@@ -542,12 +551,16 @@ fn sandboxed_host_spec(spec: &SpawnSpec, env_socket: &Path) -> Result<SandboxSpe
 		sandbox.allow_read(entry_path)?;
 	}
 	sandbox.set_write(WriteMode::Scoped);
-	sandbox.allow_write(env_socket)?;
+	if grants_socket_path {
+		sandbox.allow_write(env_socket)?;
+	}
 	if let Some(root) = &spec.workspace_root {
 		sandbox.allow_read(root)?;
 		sandbox.allow_write(root)?;
 	}
-	sandbox.allow_unix_socket(env_socket)?;
+	if grants_socket_path {
+		sandbox.allow_unix_socket(env_socket)?;
+	}
 	sandbox.set_network(NetworkMode::Disabled);
 	sandbox.set_degradation(DegradationPolicy::Reject);
 	Ok(sandbox)
@@ -577,12 +590,10 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 	};
 	let sandbox_launch = match spec.key.tier().as_str() {
 		"sandboxed" => {
-			let sandbox = sandboxed_host_spec(&spec, &env_socket)?;
-			Some({
-				let runner = Runner::native_command()?;
-				let plan = runner.compile(&sandbox)?;
-				runner.prepare(plan, &sandbox)?
-			})
+			let runner = Runner::native_command()?;
+			let sandbox = sandboxed_host_spec(&spec, &env_socket, runner.backend())?;
+			let plan = runner.compile(&sandbox)?;
+			Some(runner.prepare(plan, &sandbox)?)
 		},
 		"trusted" => None,
 		tier => return Err(SpawnError::UnsupportedTier { tier: Str::from(tier) }),
@@ -846,31 +857,38 @@ mod tests {
 	fn sandboxed_host_spec_compiles_on_bubblewrap() {
 		use std::os::unix::net::UnixListener;
 
-		use omp_sandbox::{Backend, Runner};
-
 		let root = tempfile::tempdir().expect("temporary root");
 		let env_socket = root.path().join("env.sock");
 		let _listener = UnixListener::bind(&env_socket).expect("Environment DATA listener");
 		let python_site = root.path().join("site");
 		fs::create_dir(&python_site).expect("python site directory");
 		let spawn_spec = SpawnSpec {
-			key:                 HostKey::new("workspace", "sandboxed", "fixture"),
-			executable:          std::env::current_exe().expect("test executable"),
-			python_site:         python_site.clone(),
-			entry_path:          None,
-			env_socket:          env_socket.clone(),
-			current_dir:         None,
-			workspace_root:      None,
-			host_generation:     1,
-			session_generation:  1,
-			package_snapshot:    None,
-			manifest_snapshot:   Str::new_static("{}"),
+			key: HostKey::new("workspace", "sandboxed", "fixture"),
+			executable: std::env::current_exe().expect("test executable"),
+			python_site,
+			entry_path: None,
+			env_socket: env_socket.clone(),
+			current_dir: None,
+			workspace_root: None,
+			host_generation: 1,
+			session_generation: 1,
+			package_snapshot: None,
+			manifest_snapshot: Str::new_static("{}"),
 			declaration_modules: Box::new([]),
 		};
-		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket).expect("sandboxed host spec");
-		Runner::for_backend(Backend::Bubblewrap)
+		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket, Backend::Bubblewrap)
+			.expect("sandboxed host spec");
+		let plan = Runner::for_backend(Backend::Bubblewrap)
 			.compile(&sandbox)
 			.expect("the sandboxed extension host must compile on Bubblewrap");
+		let socket = env_socket.to_string_lossy();
+		assert!(
+			!plan
+				.argv()
+				.iter()
+				.any(|argument| argument.to_string_lossy().contains(socket.as_ref())),
+			"Bubblewrap must receive no path to the Environment DATA socket"
+		);
 	}
 
 	#[cfg(unix)]
@@ -878,30 +896,37 @@ mod tests {
 	fn seatbelt_spec_keeps_the_exact_socket_grant() {
 		use std::os::unix::net::UnixListener;
 
-		use omp_sandbox::{Backend, Runner};
-
 		let root = tempfile::tempdir().expect("temporary root");
 		let env_socket = root.path().join("env.sock");
 		let _listener = UnixListener::bind(&env_socket).expect("Environment DATA listener");
 		let python_site = root.path().join("site");
 		fs::create_dir(&python_site).expect("python site directory");
 		let spawn_spec = SpawnSpec {
-			key:                 HostKey::new("workspace", "sandboxed", "fixture"),
-			executable:          std::env::current_exe().expect("test executable"),
-			python_site:         python_site.clone(),
-			entry_path:          None,
-			env_socket:          env_socket.clone(),
-			current_dir:         None,
-			workspace_root:      None,
-			host_generation:     1,
-			session_generation:  1,
-			package_snapshot:    None,
-			manifest_snapshot:   Str::new_static("{}"),
+			key: HostKey::new("workspace", "sandboxed", "fixture"),
+			executable: std::env::current_exe().expect("test executable"),
+			python_site,
+			entry_path: None,
+			env_socket: env_socket.clone(),
+			current_dir: None,
+			workspace_root: None,
+			host_generation: 1,
+			session_generation: 1,
+			package_snapshot: None,
+			manifest_snapshot: Str::new_static("{}"),
 			declaration_modules: Box::new([]),
 		};
-		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket).expect("sandboxed host spec");
-		Runner::for_backend(Backend::Seatbelt)
+		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket, Backend::Seatbelt)
+			.expect("sandboxed host spec");
+		let plan = Runner::for_backend(Backend::Seatbelt)
 			.compile(&sandbox)
 			.expect("the macOS shape keeps its exact Unix-socket grant");
+		assert!(
+			plan.argv().iter().any(|argument| {
+				let argument = argument.to_string_lossy();
+				argument.contains("(remote unix-socket (path-literal")
+					&& argument.contains(env_socket.to_string_lossy().as_ref())
+			}),
+			"Seatbelt must keep the exact socket grant for the Environment DATA socket"
+		);
 	}
 }
