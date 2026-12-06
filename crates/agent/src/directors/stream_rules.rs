@@ -1476,7 +1476,7 @@ mod tests {
 			watch.fragment(fragment(0, source, br#"{"content":"forbid"#)),
 			StreamVerdict::Pass
 		));
-		let verdict = watch.fragment(fragment(0, source, br#"den "#));
+		let verdict = watch.fragment(fragment(0, source, br"den "));
 		assert!(matches!(verdict, StreamVerdict::Interrupt(_)), "must interrupt before call_ready");
 	}
 
