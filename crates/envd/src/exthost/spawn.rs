@@ -896,6 +896,32 @@ mod tests {
 	use super::*;
 	use crate::exthost::cancel::{CancelStage, CancellationJournal};
 
+	// Linux confinement re-executes the current image as the sandbox child before
+	// entering the program. Dispatch that existing entry before libtest parses
+	// argv, exactly as the application does; no alternate sandbox host is
+	// introduced. The plain `.init_array` section runs after std has recorded
+	// argv.
+	#[cfg(target_os = "linux")]
+	#[used]
+	#[unsafe(link_section = ".init_array")]
+	static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
+		extern "C" fn entry() {
+			if std::env::args_os()
+				.nth(1)
+				.is_some_and(|arg| arg == omp_sandbox::HIDDEN_CHILD_ARG)
+			{
+				match omp_sandbox::run_child_entry() {
+					Ok(()) => std::process::exit(0),
+					Err(error) => {
+						eprintln!("sandbox child: {error}");
+						std::process::exit(1);
+					},
+				}
+			}
+		}
+		entry
+	};
+
 	#[test]
 	fn forced_cancellation_stops_before_authorized_restart() {
 		assert!(!cancellation_stops_child(&CancellationOutcome::DispatchCancel));
