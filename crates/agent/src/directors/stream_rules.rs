@@ -1469,11 +1469,13 @@ mod tests {
 
 	#[test]
 	fn tool_argument_pattern_interrupts_before_call_ready() {
+		// `bash` declares no authored-text projection, so its arguments are
+		// matched as they stream; projected tools wait for `call_ready`.
 		let mut watch =
-			make_watch("forbidden", &["tool:edit"], &[], None, StreamRuleContext::Discard);
-		let source = StreamSource::ToolArgs { call_id: "call-1", tool: "edit" };
+			make_watch("forbidden", &["tool:bash"], &[], None, StreamRuleContext::Discard);
+		let source = StreamSource::ToolArgs { call_id: "call-1", tool: "bash" };
 		assert!(matches!(
-			watch.fragment(fragment(0, source, br#"{"content":"forbid"#)),
+			watch.fragment(fragment(0, source, br#"{"command":"forbid"#)),
 			StreamVerdict::Pass
 		));
 		let verdict = watch.fragment(fragment(0, source, br"den "));
