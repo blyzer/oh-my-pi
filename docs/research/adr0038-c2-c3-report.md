@@ -1,41 +1,66 @@
-# ADR 0038 C2/C3: tool-argument stream matching (report)
+# ADR 0038 C2/C3 and owner decision A: tool-argument stream matching (report)
 
-Branch: feat/adr0038-c2-c3. Code HEAD for every result below: 3471a3d57a. Later commits in this file touch docs only.
+Branch: `feat/adr0038-c2-c3`. Code HEAD for the final evidence: `a4a9158460`. Later commits touch docs only.
 
-## Commits (in order)
-- 409a9a4 test(agent): pin tool-argument stream matching (RED tests, Step 1 report)
-- e4be616 test(agent): collect decoder chunks per string (test collection shape only, as authorised)
-- 6c5e49d feat(agent): match tool-argument strings before call_ready (C2 decoder and C3 wiring together; not split into separate commits)
-- 837f232 fix(agent): accept unicode escape completing a surrogate pair (first fix: begin_escape rejected a pending high surrogate)
-- 9c158f4 fix(agent): allow unicode escape after pending high surrogate (second fix: Escape::Start rejected the u of \uDE00)
-- 91e295a refactor(agent): tidy tool-argument decoder for clippy
-- b6913cb refactor(agent): simplify tool-argument decoder helpers
-- 3471a3d style(agent): drop needless raw-string hashes in test (br#"den "# to br"den ", same bytes)
+## Correction of earlier evidence
+
+An earlier version of this report, and the PR body of #881 at `d654d6d806`, labelled several runs as BuildBuddy. They were not. `just remote-plain-test <pkg>` runs `cargo nextest` on the machine that invokes it; it does not go through the remote wrapper. So the earlier `omp-agent` result (382 passed) and the earlier RED (exit 101, E0433) ran locally. Only `just remote clippy` and `just remote fmt-check-rust` ran on BuildBuddy, at `3471a3d57a`. Every result below is labelled by how it ran.
+
+## Owner decision A (2026-12-06)
+
+Tools that declare an authored-text projection are not streamed. Their authored text is matched once at `call_ready`, over the projection, as before. Other tools match incrementally before `call_ready`. The projection for `edit`, `write` and `apply_patch` is unchanged.
+
+## Commits (in order, base `a8a081e99c`)
+
+- `409a9a4a84` test(agent): pin tool-argument stream matching (RED tests; the implementer's Step 1 RED)
+- `e4be616d05` test(agent): collect decoder chunks per string (test collection shape)
+- `6c5e49d35d` feat(agent): match tool-argument strings before call_ready (decoder and wiring together)
+- `837f23207c` fix(agent): accept unicode escape completing a surrogate pair
+- `9c158f4fd1` fix(agent): allow unicode escape after pending high surrogate
+- `91e295a77e` refactor(agent): tidy tool-argument decoder for clippy
+- `b6913cb13c` refactor(agent): simplify tool-argument decoder helpers
+- `3471a3d57a` style(agent): drop needless raw-string hashes in test
+- `76517189cc` docs(agent): record ADR 0038 C2/C3 evidence (earlier report)
+- `d654d6d806` docs(adr): record 0038 tool-argument matching before call_ready (earlier ledger)
+- `392748ae96` test(agent): pin projected tools to call_ready matching (option A RED)
+- `a4a9158460` feat(agent): stream only tools without an authored-text projection (option A GREEN)
+- this report and the ledger corrections: a docs commit after `a4a9158460`
 
 ## RED evidence
-- Step 1 on 409a9a4: just remote-plain-test omp-agent, exit 101. error[E0433]: cannot find type StreamingJsonStrings at stream_rules.rs:1116. The crate did not compile, so no behavioural RED was observed at that point.
-- After 6c5e49d: exit 100, 381 passed, 1 failed. json_string_decoder_is_invariant_under_fragment_splits failed: left [AΩ], right [AΩ, 😀, prefix𝄞suffix]. Cause: begin_escape rejected any escape while a high surrogate was pending. Fixed in 837f232. A second failure (same assertion) came from Escape::Start rejecting the u of \uDE00. Fixed in 9c158f4.
 
-## GREEN evidence (HEAD 3471a3d57a)
-- just remote-plain-test omp-agent: TEST_EXIT=0. Summary: 382 tests run: 382 passed, 0 skipped.
-  - json_string_decoder_is_invariant_under_fragment_splits: PASS
-  - tool_argument_pattern_interrupts_before_call_ready: PASS
-  - tool_scope_and_path_gate_use_decoded_json_string_values: PASS (unchanged test body, path-gate semantics unchanged)
-- just remote clippy (workspace, --all-targets): CLIPPY_EXIT=0. The workspace has many pre-existing warnings; the exit is what the gate checks. For crates/agent/src/directors/stream_rules.rs, 3 warnings remain, all on pre-existing lines: 184 (pool lock temporary in match), 1212 (pending is_empty), 1308 (map().unwrap_or). No warnings on new code. No #[allow] added.
-- cargo fmt --all -- --check (local; formatting only, no compile): FMT_EXIT=0.
+- BuildBuddy, `just remote remote-plain-test omp-agent` at `392748ae96` (clean worktree `/private/tmp/omp-0038-red`, scratch branch `scratch/0038-red-392748`): `Summary 388 tests run: 387 passed, 1 failed, 0 skipped`; `FAIL omp-agent::stream_watch projected_tools_are_matched_at_call_ready_and_plain_tools_stream`; `EXIT=100`. Log `/tmp/0038-red-remote.log`.
+- The failing assertion (local run, same test body) was `left: ["read", "edit"]`, `right: ["read"]`: the loop offered the projected tool's raw fragments.
+- Local run (not BuildBuddy), `omp-tool` at `392748ae96`: `112 passed`. The registry test `stream_projection_is_the_declared_one` passes.
 
-## What the change does
-- StreamingJsonStrings (crate-private): incremental JSON string decoder. State is bounded: container nesting as a 64-bit stack (depth limit 64), key/value position, the open escape, one pending high surrogate, and at most 3 bytes of a split UTF-8 scalar. Object keys are tracked but not emitted; values are emitted as chunks, with ends_string on the closing chunk.
-- Malformed input (bad escape, lone surrogate, raw control character, unbalanced containers, nesting over 64) poisons the decoder: nothing further is emitted, and the existing call_ready check still runs for the call. call_ready is never skipped by the streaming path.
-- Watch::fragment: ToolArgs fragments feed the decoder; each decoded chunk goes through the same DFA scan as text, keyed (3, call index, value index), with finish at each string end. Path-gated rules are not matched mid-stream because the paths are unknown until call_ready. call_ready and call_ready_with_match_text drop the per-call decoder state, and their key space (2, ...) is unchanged.
+## GREEN evidence (BuildBuddy, code HEAD `a4a9158460`, all via `just remote`)
 
-## Lint and fmt notes
-- rustfmt config applied with rustfmt --edition 2024 --config-path rustfmt.toml on the file before each commit.
+| Gate | Command | Result | Log |
+|---|---|---|---|
+| Agent tests | `just remote remote-plain-test omp-agent` | exit 0, `388 tests run: 388 passed, 0 skipped` (runner markers present) | `/tmp/0038c-agent.log` |
+| Tool tests | `just remote remote-plain-test omp-tool` | exit 0, `112 tests run: 112 passed, 0 skipped` | `/tmp/0038c-tool.log` |
+| Tools tests | `just remote remote-plain-test omp-tools` | exit 0, `858 tests run: 858 passed, 0 skipped` (`edit`, `write`, `apply_patch` live here) | `/tmp/0038c-tools.log` |
+| Format | `just remote fmt-check-rust` | exit 0 | `/tmp/0038c-fmt.log` |
+| Clippy | `just remote clippy` | exit 0, 0 error-level lines; warnings present in the workspace, none on a line this branch changes (see below) | `/tmp/0038c-clippy.log` |
 
-## Not run / gaps (be explicit)
-- Not run: the full workspace test suite; only omp-agent (the crate that contains this code). Not run: per-commit intermediate test runs for C2 alone (C2 and C3 landed in one commit).
-- Ledger facts 0038-G1 and 0038-G2: I could not locate their definitions in docs/adr/0038-stream-rules-as-a-director.md, docs/STATUS.md or docs/TASKS.md (grep returned nothing). I did not invent them. Coordinator must supply the wording.
-- Residual gap, verdict divergence: mid-stream matching scans the raw decoded JSON string values. For tools that provide stream_match_text (edit, patch, apply-patch, write), call_ready scans only authored text. Text the projection excludes (removed rows, context rows, old text) can now interrupt during streaming where call_ready alone would pass. This is stricter, not weaker, but it is not identical to today's verdict. Closing it needs projection-aware streaming, which is not implemented.
-- Residual gap: path-gated rules are only checked at call_ready, not mid-stream.
-- Residual gap: the key/value distinction is structural tracking only; malformed JSON that still parses under serde_json at call_ready is handled by call_ready.
-- Cost: call_ready still rescans every argument value, so each argument is scanned twice when no interrupt fires.
+Before the final fmt run, rustfmt reported four diffs in files this branch changed (`loop.rs` struct alignment, `stream_watch.rs` import wrapping and a signature, `contract/src/director.rs` doc wrapping). They were fixed in `a4a9158460` and the fmt gate then exited 0.
+
+Clippy check: the warning locations in the log (ANSI codes stripped) were intersected with the added and changed lines of `git diff origin/omp2...HEAD`. The intersection is empty across 14 changed files.
+
+Test-set note: the local and remote `omp-agent` runs did not list the same tests. The remote run is the authority. Every test that passed locally also passed remotely. The remote run adds four `jobs` tests (for example `execution_failed_cancellation_append_retries_with_one_settlement`) that the local run did not list. I did not establish why.
+
+## What the change does now
+
+- Owner decision A: the four built-in tool types that implement `stream_match_text` (`EditTool`, `WriteTool`, `FreeformEditTool`, `ReplaceTool`) declare `PROJECTS_STREAM_MATCH_TEXT`. The loop does not offer their raw argument fragments to stream observers. Their authored text is matched only at `call_ready`, over the projection, as before.
+- The registry answers the declaration (`Registry::projects_stream_match_text`), and the bridge forwards it. `stream_match_text` on the registry returns `None` for a tool that does not declare the projection, even if it overrides the method.
+- Other tools: argument strings are matched incrementally before `call_ready` by `StreamingJsonStrings`, as in the earlier commits. A poisoned decoder emits nothing, and `call_ready` runs as before.
+- The named unit test `tool_argument_pattern_interrupts_before_call_ready` now uses `bash`, which declares no projection.
+- `StreamSource::ToolArgs` documentation (`crates/contract/src/director.rs`) states that projected tools are not offered as argument fragments.
+
+## Remaining gaps
+
+- The decision text's description of tool arguments is not amended. Whether it should be is an owner question.
+- Projected tools are not streamed. A pattern inside `edit`, `write` or `apply_patch` arguments can interrupt only at `call_ready`, not as it streams. This is the cost of option A. Option B (projection-aware streaming) is a larger follow-up.
+- Path-gated rules are checked only at `call_ready`, not mid-stream.
+- `call_ready` still rescans every argument value, so non-projected arguments are scanned twice when no interrupt fires.
+- Not run: the full workspace test suite. The unit test `tool_argument_pattern_interrupts_before_call_ready` was re-pointed at `bash` in `392748ae96`; it is green in the BuildBuddy `omp-agent` run at `a4a9158460`.
+- The two implementation decisions listed in the ADR status remain open and were not reassessed.
