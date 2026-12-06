@@ -2887,6 +2887,40 @@ impl ExtensionEnvClient {
 			ReconnectPolicy::DEFAULT,
 		)
 		.await?;
+		Self::finish_connect(client, link, hello, scope).await
+	}
+
+	/// Connects through an inherited dial descriptor instead of a socket path,
+	/// then completes the same handshake as [`Self::connect_uds`].
+	///
+	/// Every dial, including each redial after a transport loss, asks the parent
+	/// broker for a fresh connection; the host never names the endpoint.
+	#[cfg(unix)]
+	#[tracing::instrument(name = "environment_connect_dial", level = "debug", skip_all)]
+	pub async fn connect_dial(
+		dial: &DialDescriptor,
+		hello: &ClientHello,
+		scope: DataScope,
+	) -> Result<Self, ClientError> {
+		let dial = dial.clone();
+		let (client, link) = EnvClient::connect(
+			move || {
+				let dial = dial.clone();
+				async move { dial_extension_descriptor(dial).await }
+			},
+			ReconnectPolicy::DEFAULT,
+		)
+		.await?;
+		Self::finish_connect(client, link, hello, scope).await
+	}
+
+	#[cfg(unix)]
+	async fn finish_connect(
+		client: EnvClient,
+		link: JoinHandle<()>,
+		hello: &ClientHello,
+		scope: DataScope,
+	) -> Result<Self, ClientError> {
 		let transport = Arc::new(ExtensionTransport { bridge: link.abort_handle() });
 		client.hello(hello.clone()).await?;
 		Ok(Self { worker: client.worker_scope(scope), _transport: transport })
@@ -5095,7 +5129,84 @@ const EXTENSION_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// transport is redialed by the client; the first dial is not retried.
 #[cfg(unix)]
 async fn dial_extension_uds(path: &Path) -> io::Result<crate::reconnect::DialedPipe> {
-	let stream = UnixStream::connect(path).await?;
+	dial_extension_stream(UnixStream::connect(path).await?)
+}
+
+/// The inherited descriptor on which a sandboxed host asks its parent for DATA
+/// connections (ADR 0075). Clones share one descriptor; requests are
+/// serialized.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct DialDescriptor {
+	stream: Arc<Mutex<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(unix)]
+impl DialDescriptor {
+	/// Takes ownership of the inherited dial descriptor.
+	pub fn from_owned(descriptor: std::os::fd::OwnedFd) -> Self {
+		Self { stream: Arc::new(Mutex::new(std::os::unix::net::UnixStream::from(descriptor))) }
+	}
+
+	/// Takes ownership of descriptor number `fd`, which the parent placed there
+	/// for this process.
+	///
+	/// # Errors
+	/// Returns the OS error when `fd` is not an open descriptor; nothing is
+	/// owned in that case.
+	///
+	/// # Safety
+	/// `fd` must not be owned by anything else in the process, and this must be
+	/// called at most once for it.
+	pub unsafe fn from_inherited(fd: std::os::fd::RawFd) -> io::Result<Self> {
+		use std::os::fd::FromRawFd as _;
+
+		// SAFETY: `F_GETFD` only inspects `fd`.
+		if unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFD) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: `fd` is open, and the caller guarantees sole ownership.
+		Ok(Self::from_owned(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+	}
+}
+
+/// How long the host waits for the parent's reply to one dial request.
+#[cfg(unix)]
+const DIAL_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks the parent for one DATA connection and starts its framing task. A lost
+/// transport is redialed by the client; the first dial is not retried.
+#[cfg(unix)]
+async fn dial_extension_descriptor(
+	dial: DialDescriptor,
+) -> io::Result<crate::reconnect::DialedPipe> {
+	use std::{io::Write as _, os::fd::AsFd as _};
+
+	use crate::fd_pass::{DIAL_CONNECTED, DIAL_REFUSED, DIAL_REQUEST, recv_byte};
+
+	let received = tokio::task::spawn_blocking(move || -> io::Result<std::os::fd::OwnedFd> {
+		let mut stream = dial.stream.lock();
+		stream.set_read_timeout(Some(DIAL_REPLY_TIMEOUT))?;
+		stream.write_all(&[DIAL_REQUEST])?;
+		match recv_byte(stream.as_fd())? {
+			(DIAL_CONNECTED, Some(descriptor)) => Ok(descriptor),
+			(DIAL_REFUSED, None) => Err(io::Error::new(
+				io::ErrorKind::ConnectionRefused,
+				"the parent could not reach the extension DATA listener",
+			)),
+			_ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected dial reply")),
+		}
+	})
+	.await
+	.map_err(io::Error::other)??;
+	let stream = std::os::unix::net::UnixStream::from(received);
+	stream.set_nonblocking(true)?;
+	dial_extension_stream(UnixStream::from_std(stream)?)
+}
+
+/// Starts the framing task over one connected extension DATA stream.
+#[cfg(unix)]
+fn dial_extension_stream(stream: UnixStream) -> io::Result<crate::reconnect::DialedPipe> {
 	let (outgoing, requests) = flume::bounded(crate::reconnect::LINK_CAPACITY);
 	let (responses, incoming) = flume::bounded(crate::reconnect::LINK_CAPACITY);
 	let bridge = tokio::spawn(bridge_extension_frames(stream, requests, responses));
