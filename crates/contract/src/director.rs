@@ -34,7 +34,10 @@ pub enum StreamSource<'a> {
 	Text,
 	/// Assistant reasoning text.
 	Thinking,
-	/// Incremental JSON arguments for one tool call.
+	/// Incremental JSON arguments for one tool call. Not offered for a tool that
+	/// declares an authored-text projection
+	/// (`Tool::PROJECTS_STREAM_MATCH_TEXT`): its arguments are matched once,
+	/// over the projected text, at `call_ready`.
 	#[strum(serialize = "tool")]
 	ToolArgs {
 		/// Provider call identity.
