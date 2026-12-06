@@ -589,7 +589,7 @@ impl StreamingJsonStrings {
 		end + 1
 	}
 
-	fn in_object(&self) -> bool {
+	const fn in_object(&self) -> bool {
 		self.depth > 0 && (self.objects >> (self.depth - 1)) & 1 == 1
 	}
 
@@ -603,7 +603,7 @@ impl StreamingJsonStrings {
 		Ok(())
 	}
 
-	fn leave(&mut self) {
+	const fn leave(&mut self) {
 		self.depth = self.depth.saturating_sub(1);
 		self.expect_key = false;
 	}
@@ -625,13 +625,8 @@ impl StreamingJsonStrings {
 			self.carry_len = 0;
 			&joined
 		};
-		match std::str::from_utf8(data) {
-			Ok(text) => {
-				if !self.string_key && !text.is_empty() {
-					sink(JsonStringChunk { text, ends_string: false });
-				}
-				Ok(())
-			},
+		let valid = match std::str::from_utf8(data) {
+			Ok(_) => data.len(),
 			Err(error) => {
 				if error.error_len().is_some() {
 					return Err(());
@@ -640,15 +635,16 @@ impl StreamingJsonStrings {
 				let tail = &data[valid..];
 				self.carry[..tail.len()].copy_from_slice(tail);
 				self.carry_len = tail.len();
-				if let Ok(text) = std::str::from_utf8(&data[..valid])
-					&& !self.string_key
-					&& !text.is_empty()
-				{
-					sink(JsonStringChunk { text, ends_string: false });
-				}
-				Ok(())
+				valid
 			},
+		};
+		if let Ok(text) = std::str::from_utf8(&data[..valid])
+			&& !self.string_key
+			&& !text.is_empty()
+		{
+			sink(JsonStringChunk { text, ends_string: false });
 		}
+		Ok(())
 	}
 
 	const fn begin_escape(&mut self) -> Result<(), ()> {
