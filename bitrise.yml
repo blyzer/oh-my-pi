@@ -209,3 +209,102 @@ workflows:
         - key: |-
             measure-{{ getenv "CARGO_PROFILE_DEV_INCREMENTAL" }}-{{ getenv "RUN_GROUP" }}-{{ checksum "Cargo.lock" }}
         - paths: target
+
+  incremental-measure-on:
+    description: >-
+      Measurement only, never a release path. Times the dev/test-profile compile
+      with incremental on or off. The source is identical across variants:
+      This workflow sets incremental on (group g2) in its envs. RESTORE=1 restores the
+      cold run's target/ before the timed compile. EDIT=1 appends one line to
+      crates/envd/src/lib.rs before it. Runs only when started through the API.
+    envs:
+    - CARGO_PROFILE_DEV_INCREMENTAL: "true"
+    - RUN_GROUP: "g2"
+    - RESTORE: "0"
+    - EDIT: "0"
+    - RUST_BACKTRACE: "1"
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: Install rustup and pinned toolchain
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            envman add --key PATH --value "$PATH"
+            cargo --version
+            rustc --version
+    - script@1:
+        title: Verify Apple Silicon and pinned Rust toolchain
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            test "$(uname -m)" = arm64
+            rustup show active-toolchain
+    - script@1:
+        title: Install native build tools
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            brew install lld@22 uv zstd ninja
+            ln -sf "$(brew --prefix lld@22)/bin/ld64.lld" /opt/homebrew/bin/ld64.lld
+    - script@1:
+        title: Prepare embedded Python
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            bash crates/py/scripts/fetch-python.sh
+    - script@1:
+        title: Fetch crates (untimed)
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            cargo fetch --locked
+    - restore-cache@1:
+        run_if: '{{getenv "RESTORE" | eq "1"}}'
+        inputs:
+        - key: |-
+            measure-{{ getenv "CARGO_PROFILE_DEV_INCREMENTAL" }}-{{ getenv "RUN_GROUP" }}-{{ checksum "Cargo.lock" }}
+    - script@1:
+        title: Apply one-line edit
+        run_if: '{{getenv "EDIT" | eq "1"}}'
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            echo "// measure edit $(date +%s).$RANDOM" >> crates/envd/src/lib.rs
+    - script@1:
+        title: Time dev/test-profile compile
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            echo "MEASURE head=$(git rev-parse --short=10 HEAD) target_kib_before=$(du -sk target 2>/dev/null | cut -f1 || echo 0)"
+            log="$(mktemp)"
+            start=$(date +%s)
+            PYO3_CONFIG_FILE="$BITRISE_SOURCE_DIR/vendor/python-release/pyo3-config.txt" \
+              cargo test --workspace --no-run --locked 2>&1 | tee "$log"
+            end=$(date +%s)
+            compiled=$(grep -c '^ *Compiling ' "$log" || true)
+            echo "MEASURE variant=${CARGO_PROFILE_DEV_INCREMENTAL} group=${RUN_GROUP} restore=${RESTORE} edit=${EDIT} seconds=$((end-start)) compiled_crates=${compiled}"
+            echo "MEASURE target_kib_after=$(du -sk target | cut -f1)"
+    - save-cache@1:
+        run_if: '{{getenv "RESTORE" | eq "0"}}'
+        inputs:
+        - key: |-
+            measure-{{ getenv "CARGO_PROFILE_DEV_INCREMENTAL" }}-{{ getenv "RUN_GROUP" }}-{{ checksum "Cargo.lock" }}
+        - paths: target
