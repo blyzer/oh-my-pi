@@ -575,24 +575,19 @@ remote-live-bubblewrap:
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test bubblewrap live_bubblewrap 2>&1 | cat
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-envd --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
 
-# ADR 0075: run the four P9 proofs that need a user extension's sandboxed host on a Linux BuildBuddy runner. First without bubblewrap, where every proof must fail with the backend error; then with it installed, where every proof must pass.
+# ADR 0075: run the four P9 proofs that need a user extension's sandboxed host on a Linux BuildBuddy runner. First with the bubblewrap path pointing nowhere, where every proof must fail with the backend error; then with the real bubblewrap, where every proof must pass.
 [group('remote')]
 remote-p9-linux-gates:
     #!/usr/bin/env bash
     set -euo pipefail
     gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_continuation_grants)
     run() { NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --locked --no-fail-fast --no-capture --status-level all --final-status-level all "${gates[@]}" 2>&1; }
-    if command -v bwrap >/dev/null 2>&1; then
-        echo "OMP_GATES_BWRAP_PRESENT_BEFORE=1"
-    else
-        echo "== without bubblewrap: every proof must fail =="
-        status=0
-        run || status=$?
-        echo "OMP_GATES_WITHOUT_BWRAP_EXIT=$status"
-        test "$status" -ne 0
-        sudo -n apt-get update -qq
-        sudo -n apt-get install -y -qq bubblewrap
-    fi
+    command -v bwrap >/dev/null 2>&1 || { sudo -n apt-get update -qq; sudo -n apt-get install -y -qq bubblewrap; }
+    echo "== bubblewrap path points nowhere: every proof must fail =="
+    status=0
+    OMP_SANDBOX_BWRAP=/nonexistent/bwrap run || status=$?
+    echo "OMP_GATES_WITHOUT_BWRAP_EXIT=$status"
+    test "$status" -ne 0
     echo "== with bubblewrap: every proof must pass =="
     status=0
     run || status=$?
