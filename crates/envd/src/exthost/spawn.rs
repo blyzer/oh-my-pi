@@ -550,7 +550,14 @@ fn sandboxed_host_spec(
 	if let Some(entry_path) = &spec.entry_path {
 		sandbox.allow_read(entry_path)?;
 	}
-	sandbox.set_write(WriteMode::Scoped);
+	// Scoped writes need at least one writable path. With no workspace root and no
+	// socket grant nothing is writable, which is exactly `WriteMode::Deny`.
+	let writes_anywhere = grants_socket_path || spec.workspace_root.is_some();
+	sandbox.set_write(if writes_anywhere {
+		WriteMode::Scoped
+	} else {
+		WriteMode::Deny
+	});
 	if grants_socket_path {
 		sandbox.allow_write(env_socket)?;
 	}
@@ -816,6 +823,9 @@ fn install_package_snapshot(engine: &omp_py::Engine) -> Result<(), SpawnError> {
 }
 #[cfg(test)]
 mod tests {
+	#[cfg(unix)]
+	use omp_sandbox::Capability;
+
 	use super::*;
 	use crate::exthost::cancel::{CancelStage, CancellationJournal};
 
@@ -853,15 +863,27 @@ mod tests {
 	}
 
 	#[cfg(unix)]
-	#[test]
-	fn sandboxed_host_spec_compiles_on_bubblewrap() {
-		use std::os::unix::net::UnixListener;
+	struct HostFixture {
+		_root:      tempfile::TempDir,
+		_listener:  std::os::unix::net::UnixListener,
+		spawn_spec: SpawnSpec,
+		env_socket: PathBuf,
+		workspace:  Option<PathBuf>,
+	}
 
+	#[cfg(unix)]
+	fn host_fixture(with_workspace_root: bool) -> HostFixture {
 		let root = tempfile::tempdir().expect("temporary root");
 		let env_socket = root.path().join("env.sock");
-		let _listener = UnixListener::bind(&env_socket).expect("Environment DATA listener");
+		let listener =
+			std::os::unix::net::UnixListener::bind(&env_socket).expect("Environment DATA listener");
 		let python_site = root.path().join("site");
 		fs::create_dir(&python_site).expect("python site directory");
+		let workspace = with_workspace_root.then(|| {
+			let workspace = root.path().join("workspace");
+			fs::create_dir(&workspace).expect("workspace directory");
+			workspace
+		});
 		let spawn_spec = SpawnSpec {
 			key: HostKey::new("workspace", "sandboxed", "fixture"),
 			executable: std::env::current_exe().expect("test executable"),
@@ -869,64 +891,75 @@ mod tests {
 			entry_path: None,
 			env_socket: env_socket.clone(),
 			current_dir: None,
-			workspace_root: None,
+			workspace_root: workspace.clone(),
 			host_generation: 1,
 			session_generation: 1,
 			package_snapshot: None,
 			manifest_snapshot: Str::new_static("{}"),
 			declaration_modules: Box::new([]),
 		};
-		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket, Backend::Bubblewrap)
+		HostFixture { _root: root, _listener: listener, spawn_spec, env_socket, workspace }
+	}
+
+	#[cfg(unix)]
+	fn argv_mentions(plan: &omp_sandbox::Plan, path: &Path) -> bool {
+		let path = path.to_string_lossy();
+		plan
+			.argv()
+			.iter()
+			.any(|argument| argument.to_string_lossy().contains(path.as_ref()))
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_host_spec_compiles_on_bubblewrap() {
+		let host = host_fixture(false);
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Bubblewrap)
 			.expect("sandboxed host spec");
 		let plan = Runner::for_backend(Backend::Bubblewrap)
 			.compile(&sandbox)
 			.expect("the sandboxed extension host must compile on Bubblewrap");
-		let socket = env_socket.to_string_lossy();
 		assert!(
-			!plan
-				.argv()
-				.iter()
-				.any(|argument| argument.to_string_lossy().contains(socket.as_ref())),
+			!argv_mentions(&plan, &host.env_socket),
 			"Bubblewrap must receive no path to the Environment DATA socket"
 		);
+		assert!(plan.enforced().contains(Capability::FsWriteDeny));
+		assert!(!plan.enforced().contains(Capability::FsWriteScope));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn bubblewrap_spec_keeps_the_workspace_write_scope() {
+		let host = host_fixture(true);
+		let workspace = host.workspace.as_deref().expect("workspace root");
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Bubblewrap)
+			.expect("sandboxed host spec");
+		let plan = Runner::for_backend(Backend::Bubblewrap)
+			.compile(&sandbox)
+			.expect("the workspace-scoped host must compile on Bubblewrap");
+		assert!(plan.enforced().contains(Capability::FsWriteScope));
+		assert!(argv_mentions(&plan, workspace), "the workspace root must stay a write grant");
+		assert!(!argv_mentions(&plan, &host.env_socket));
 	}
 
 	#[cfg(unix)]
 	#[test]
 	fn seatbelt_spec_keeps_the_exact_socket_grant() {
-		use std::os::unix::net::UnixListener;
-
-		let root = tempfile::tempdir().expect("temporary root");
-		let env_socket = root.path().join("env.sock");
-		let _listener = UnixListener::bind(&env_socket).expect("Environment DATA listener");
-		let python_site = root.path().join("site");
-		fs::create_dir(&python_site).expect("python site directory");
-		let spawn_spec = SpawnSpec {
-			key: HostKey::new("workspace", "sandboxed", "fixture"),
-			executable: std::env::current_exe().expect("test executable"),
-			python_site,
-			entry_path: None,
-			env_socket: env_socket.clone(),
-			current_dir: None,
-			workspace_root: None,
-			host_generation: 1,
-			session_generation: 1,
-			package_snapshot: None,
-			manifest_snapshot: Str::new_static("{}"),
-			declaration_modules: Box::new([]),
-		};
-		let sandbox = sandboxed_host_spec(&spawn_spec, &env_socket, Backend::Seatbelt)
+		let host = host_fixture(false);
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Seatbelt)
 			.expect("sandboxed host spec");
 		let plan = Runner::for_backend(Backend::Seatbelt)
 			.compile(&sandbox)
 			.expect("the macOS shape keeps its exact Unix-socket grant");
+		let socket = host.env_socket.to_string_lossy();
 		assert!(
 			plan.argv().iter().any(|argument| {
 				let argument = argument.to_string_lossy();
 				argument.contains("(remote unix-socket (path-literal")
-					&& argument.contains(env_socket.to_string_lossy().as_ref())
+					&& argument.contains(socket.as_ref())
 			}),
 			"Seatbelt must keep the exact socket grant for the Environment DATA socket"
 		);
+		assert!(plan.enforced().contains(Capability::FsWriteScope));
 	}
 }
