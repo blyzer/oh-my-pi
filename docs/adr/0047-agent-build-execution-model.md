@@ -120,6 +120,8 @@ measurement remain open. Warm wall-time acceptance requires a warm-state product
 
 **Gate enforcement (added 2026-11-26, branch `feat/0047-refuse-remote-without-c1`).** The driver refuses to compose a remote backend while the operator marker `sv_exec_accepted` is false, the default (`crates/driver/src/exec_composer.rs:99` declares the marker and `:621` is `require_accepted`; call sites `credential` `:706`, `connect` `:832`, `connect_config` `:852` and `ResumeConnection::open` `:939`, `crates/driver/src/adw/remote.rs:131`, `crates/driver/src/remote_build.rs:213`; the `omp jobs attach` caller is `crates/app/src/jobs_cmd.rs:84-91`. These line pins were refreshed against `bf0213f17f`, the tip of origin/omp2 on 2026-12-06). This covers the ADW policy and `--exec-policy`, the `remote_build` tool and `omp jobs attach`. An ADW-only form of this check existed earlier (`1d13504b56`). The marker is operator self-attestation: code cannot check A0 or G8, and cannot verify that a C1 record exists. What counts as accepted remains an owner decision. LocalOnly behaviour is unchanged.
 
+**Local developer override (Slice B).** `sv_exec_accepted` is a LOCAL DEVELOPER OVERRIDE: an operator self-attestation that remote composition is wanted. It is NOT evidence that C1 (credential containment) is satisfied; no G3 record exists. A repository's `.omp` overlay cannot set it (`crates/driver/src/exec_composer.rs:96-98`). The marker does not change the `SV_EXEC_POLICY` default (`crates/driver/src/adw/remote.rs:71`), and it does not record A0 or G8.
+
 ## Amendment (2026-11-05): vendor clients leave core
 
 ADR 0040's [2026-11-05 amendment](0040-remote-build-and-test-execution.md#amendment-2026-11-05-vendor-integration-leaves-core)
