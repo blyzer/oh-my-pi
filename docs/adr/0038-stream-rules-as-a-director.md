@@ -406,6 +406,8 @@ against current `omp2`, plus the step 5 changes recorded here. The generic `Stre
 loop redirect are in `crates/agent`; the built-in Director, incremental DFA matcher, policy
 convars, discovery filtering, and driver installation are also present.
 
+Tool-argument strings are matched incrementally, before `call_ready` (2026-12-06, on branch `feat/adr0038-c2-c3` at `3471a3d57a`; not yet on `omp2`). `StreamingJsonStrings` decodes JSON string values across fragments and emits decoded chunks; `Watch::tool_fragment` scans each chunk with the same matcher the text path uses, once per string value. Malformed input or nesting deeper than the decoder's limit poisons the decoder, which then emits nothing and leaves the call to `call_ready`. Tests: `json_string_decoder_is_invariant_under_fragment_splits`, `tool_argument_pattern_interrupts_before_call_ready`, and the existing `tool_scope_and_path_gate_use_decoded_json_string_values`. BuildBuddy `omp-agent`: 382 passed, 0 skipped, exit 0. The two implementation decisions above are not changed by this.
+
 Tool-specific authored-text projections use the `omp-tool` contract. Hashline `edit` projects
 inserted rows, replace projects replacement text, patch and apply-patch project added lines or
 created-file contents, sloppy projects rewrite candidates, and `write` projects its new content.
