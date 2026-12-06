@@ -468,7 +468,7 @@ fn has_path(rule: &CompiledRule, paths: &[Str], tool: &str) -> bool {
 	})
 }
 
-/// One decoded piece of a JSON string value. ends_string marks the chunk that
+/// One decoded piece of a JSON string value. `ends_string` marks the chunk that
 /// closes it.
 pub(crate) struct JsonStringChunk<'a> {
 	pub text:        &'a str,
@@ -483,9 +483,9 @@ const JSON_MAX_DEPTH: u32 = 64;
 /// Its state is bounded: container nesting as a bit stack, the key/value
 /// position, the open escape, a pending high surrogate, and at most three bytes
 /// of a split UTF-8 scalar. Object keys are tracked but never emitted, so only
-/// the values that collect_json_strings visits are reported. Malformed input or
-/// nesting deeper than JSON_MAX_DEPTH poisons the decoder: it emits nothing
-/// further, and the call-ready check decides the call.
+/// the values that `collect_json_strings` visits are reported. Malformed input
+/// or nesting deeper than `JSON_MAX_DEPTH` poisons the decoder: it emits
+/// nothing further, and the call-ready check decides the call.
 #[derive(Default)]
 pub(crate) struct StreamingJsonStrings {
 	depth:      u32,
@@ -651,7 +651,7 @@ impl StreamingJsonStrings {
 		}
 	}
 
-	fn begin_escape(&mut self) -> Result<(), ()> {
+	const fn begin_escape(&mut self) -> Result<(), ()> {
 		if self.carry_len != 0 {
 			return Err(());
 		}
@@ -733,30 +733,28 @@ impl StreamingJsonStrings {
 		value: u16,
 		sink: &mut impl FnMut(JsonStringChunk<'_>),
 	) -> Result<(), ()> {
-		match value {
+		let ch = match value {
 			0xd800..=0xdbff => {
 				if self.high.is_some() {
 					return Err(());
 				}
 				self.high = Some(value);
-				Ok(())
+				return Ok(());
 			},
 			0xdc00..=0xdfff => {
 				let high = self.high.take().ok_or(())?;
 				let code = 0x10000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(value) - 0xdc00);
-				let ch = char::from_u32(code).ok_or(())?;
-				self.emit_char(ch, sink);
-				Ok(())
+				char::from_u32(code).ok_or(())?
 			},
 			_ => {
 				if self.high.is_some() {
 					return Err(());
 				}
-				let ch = char::from_u32(u32::from(value)).ok_or(())?;
-				self.emit_char(ch, sink);
-				Ok(())
+				char::from_u32(u32::from(value)).ok_or(())?
 			},
-		}
+		};
+		self.emit_char(ch, sink);
+		Ok(())
 	}
 }
 
@@ -1077,9 +1075,9 @@ impl Watch {
 
 	/// Feeds one streamed tool-argument fragment through the decoder. Each
 	/// decoded value string is matched with the same key scheme as text, so a
-	/// pattern inside an argument value interrupts before call_ready. Paths are
-	/// unknown mid-stream, so path-gated rules wait for call_ready. A poisoned
-	/// decoder emits nothing and leaves the call to call_ready.
+	/// pattern inside an argument value interrupts before `call_ready`. Paths
+	/// are unknown mid-stream, so path-gated rules wait for `call_ready`. A
+	/// poisoned decoder emits nothing and leaves the call to `call_ready`.
 	fn tool_fragment(
 		&mut self,
 		index: u32,
