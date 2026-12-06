@@ -67,6 +67,13 @@ pub fn register_scheme(scheme: &'static str, resolver: SourceResolver) {
 	}
 }
 
+/// The filesystem path that an application scheme resolves `source` to (for
+/// example `artifact://sha256/<hex>`), when one is registered and the source
+/// resolves.
+pub fn resolve_source(source: &str) -> Option<PathBuf> {
+	resolve_scheme(source)
+}
+
 fn resolve_scheme(source: &str) -> Option<PathBuf> {
 	let (scheme, _) = source.split_once("://")?;
 	let resolver = SCHEMES

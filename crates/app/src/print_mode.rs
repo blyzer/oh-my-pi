@@ -320,11 +320,14 @@ async fn run_inner(args: PrintArgs, piped_input: Option<Str>) -> miette::Result<
 	}
 
 	if args.mode == "text" {
-		stdout
-			.write_all(final_response_text(&replica, first_turn, args.print_thoughts).as_bytes())
-			.await
-			.into_diagnostic()?;
-		stdout.flush().await.into_diagnostic()?;
+		let response = final_response_text(&replica, first_turn, args.print_thoughts);
+		if !present_flow_response(&response).await {
+			stdout
+				.write_all(response.as_bytes())
+				.await
+				.into_diagnostic()?;
+			stdout.flush().await.into_diagnostic()?;
+		}
 	}
 
 	session.record_exit(ExitCause::Normal).into_diagnostic()?;
@@ -527,6 +530,31 @@ fn terminal_assistant_message(dom: &Dom, turn: Handle, state: &JsonState) -> ser
 		"timestamp": timestamp,
 		"completedAt": completed_at,
 	})
+}
+
+/// Presents the text response as a Tern `flow` surface when stdout is a Tern
+/// terminal (ADR 0041 phase 4). `false` means nothing was presented, and the
+/// caller prints the text plainly.
+async fn present_flow_response(response: &str) -> bool {
+	use std::io::IsTerminal as _;
+	if response.is_empty() {
+		return false;
+	}
+	let term_program = std::env::var("TERM_PROGRAM").ok();
+	let inside_multiplexer = omp_tui::detect().inside_multiplexer;
+	if !omp_chat::print_flow_wanted(
+		std::io::stdout().is_terminal(),
+		term_program.as_deref(),
+		inside_multiplexer,
+		|name| std::env::var(name).ok(),
+	) {
+		return false;
+	}
+	let (_, probe) = omp_tui::negotiate_async(std::time::Duration::from_millis(120)).await;
+	let Some(hello) = probe.tsp else {
+		return false;
+	};
+	omp_chat::present_print_flow(&mut std::io::stdout().lock(), hello, response).is_ok()
 }
 
 /// Text-mode stdout: the last assistant response across the submitted

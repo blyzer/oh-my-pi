@@ -4,15 +4,27 @@
 //! nodes from the existing chat projection and leaves all input ownership with
 //! the ordinary terminal host.
 
-use std::{collections::VecDeque, io, time::Duration};
+use std::{
+	collections::VecDeque,
+	fs, io,
+	path::{Path, PathBuf},
+	sync::Arc,
+	time::Duration,
+};
 
 use bytes::BytesMut;
-use omp_core::{FastHashMap, Str};
-use omp_tui::tsp::{
-	DEFAULT_APC_LIMIT, DEFAULT_CREDITS,
-	frame::{Encoder, Incoming},
-	record::{Direction, Recorder},
-	wire::{Close, Event, Frame, Hello, Kind, Mode, Node, Op, Open, Reply, TextMode, Verb},
+use omp_core::{FastHashMap, Hash32, Str, base64};
+use omp_tui::{
+	IntoComponent as _,
+	components::TextLeaf,
+	tsp::{
+		DEFAULT_APC_LIMIT, DEFAULT_CREDITS,
+		frame::{Encoder, Incoming},
+		record::{Direction, Recorder},
+		wire::{
+			Close, Event, Frame, Hello, Kind, Mode, Node, Op, Open, Query, Reply, TextMode, Verb,
+		},
+	},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -20,7 +32,7 @@ use strum::{EnumCount as _, IntoStaticStr, VariantArray as _};
 
 use crate::{
 	chrome::PLACEHOLDER,
-	project::{BlockKind, RenderedBlock},
+	project::{BlockKind, BlockView, RenderedBlock},
 	settings::TspStreamPacing,
 	transcript::REVEAL_HORIZON,
 };
@@ -38,6 +50,123 @@ const DOCK_ID: &str = "dock";
 const LAYER_ID: &str = "layer";
 const COMPOSER_ID: &str = "composer";
 const STATUS_ID: &str = "status";
+
+/// Bytes of an image by its content address (sha256 hex). The application reads
+/// them from its blob store, as the cell renderer's `<img>` does
+/// ([`artifact_blob_source`]).
+pub type BlobSource = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Most blob queries kept to pair late replies.
+const MAX_BLOB_QUERIES: usize = 16;
+/// How long a `blobs` query may go unanswered before its ids go inline (v1's
+/// `BLOB_REPLY_MS`).
+const BLOB_REPLY: Duration = Duration::from_secs(3);
+
+/// One image's media type and bytes.
+#[derive(Clone)]
+struct Blob {
+	mime:  Str,
+	bytes: Arc<Vec<u8>>,
+}
+
+/// Where one content address stands on this terminal connection.
+#[derive(Clone)]
+enum BlobState {
+	/// The source has no bytes for it, or they do not hash to it.
+	Unavailable,
+	/// Asked of the terminal; sent inline if the reply lacks it or never comes.
+	Asked(Blob),
+	/// Held by the terminal, or sent inline, on this connection.
+	Sent,
+}
+
+/// A `blobs` query. The terminal answers each query once, in order.
+struct BlobQuery {
+	ids:      Vec<Str>,
+	/// When the ids go inline unless answered; `None` once that has happened.
+	deadline: Option<Duration>,
+}
+
+/// Blob delivery of one surface (ADR 0041 phase 4). Its source and cache
+/// survive a new terminal epoch; what the terminal holds does not.
+#[derive(Default)]
+struct BlobLedger {
+	source:  Option<BlobSource>,
+	cache:   Option<PathBuf>,
+	states:  FastHashMap<String, BlobState>,
+	queries: VecDeque<BlobQuery>,
+	replies: VecDeque<Vec<Str>>,
+}
+
+impl BlobLedger {
+	/// A new terminal epoch asks again: the terminal may have lost what it held.
+	fn reset(&mut self) {
+		self.states.clear();
+		self.queries.clear();
+		self.replies.clear();
+	}
+}
+
+/// Whether `id` is a sha256 content address: 64 lowercase hex digits. Only such
+/// an id ever names a file in the blob cache.
+fn is_content_address(id: &str) -> bool {
+	id.len() == 64
+		&& id
+			.bytes()
+			.all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Writes `bytes` to `<dir>/<id>` through a temporary name, unless that file is
+/// there. A failure only means Tern does not find the blob, so it is asked
+/// about and then sent inline. The directory is never created: only Tern
+/// creates it.
+fn write_aside(dir: &Path, id: &str, bytes: &[u8]) {
+	if !is_content_address(id) {
+		return;
+	}
+	let target = dir.join(id);
+	if target.exists() {
+		return;
+	}
+	let temp = dir.join(format!("{id}.tmp{}", std::process::id()));
+	if fs::write(&temp, bytes)
+		.and_then(|()| fs::rename(&temp, &target))
+		.is_err()
+	{
+		let _ = fs::remove_file(&temp);
+	}
+}
+
+/// Every `(blob id, media type)` of an `image` node under `node`.
+fn image_blobs(node: &Node, out: &mut Vec<(Str, Str)>) {
+	if matches!(node.k, Kind::Image)
+		&& let (Some(Value::String(id)), Some(Value::String(mime))) =
+			(node.p.get("blob"), node.p.get("mime"))
+	{
+		out.push((Str::new(id.as_str()), Str::new(mime.as_str())));
+	}
+	for child in &node.c {
+		image_blobs(child, out);
+	}
+}
+
+/// The terminal's blob cache directory from `TERN_BLOB_DIR`, when it is set
+/// (ADR 0041 phase 4).
+pub(crate) fn tern_blob_dir() -> Option<PathBuf> {
+	std::env::var_os("TERN_BLOB_DIR")
+		.filter(|dir| !dir.is_empty())
+		.map(PathBuf::from)
+}
+
+/// Reads an image's bytes through the application's `artifact://` resolver, the
+/// one the cell renderer's `<img>` uses, so both presentations name the same
+/// blob.
+pub(crate) fn artifact_blob_source() -> BlobSource {
+	Arc::new(|id: &str| {
+		let path = omp_tui::resolve_image_source(&format!("artifact://sha256/{id}"))?;
+		fs::read(path).ok()
+	})
+}
 
 #[derive(Clone, Debug)]
 struct BlockState {
@@ -130,6 +259,8 @@ pub struct Surface {
 	/// What each [`Sheet`] last sent, so the next one is patched in place.
 	sheets:           [Option<Node>; Sheet::COUNT],
 	cover:            Cover,
+	/// Blob delivery of this terminal connection (ADR 0041 phase 4).
+	blobs:            BlobLedger,
 	events:           VecDeque<Event>,
 }
 
@@ -275,6 +406,7 @@ impl Surface {
 			sheets: Default::default(),
 			cover: Cover::new(),
 			events: VecDeque::new(),
+			blobs: BlobLedger::default(),
 		}
 	}
 
@@ -335,6 +467,20 @@ impl Surface {
 		})
 	}
 
+	/// Sets how an image's bytes are read by content address. Without a source
+	/// no image is delivered, and its node shows what Tern draws for a missing
+	/// blob.
+	pub fn set_blob_source(&mut self, source: BlobSource) {
+		self.blobs.source = Some(source);
+	}
+
+	/// Sets the terminal's blob cache directory (`TERN_BLOB_DIR`). Bytes are
+	/// written there before the terminal is asked about them; the directory is
+	/// never created.
+	pub fn set_blob_cache(&mut self, dir: Option<PathBuf>) {
+		self.blobs.cache = dir;
+	}
+
 	/// Re-enters the surface for a new terminal epoch.
 	pub fn reenter(&mut self, adopt: bool) {
 		self.opened = false;
@@ -352,11 +498,25 @@ impl Surface {
 		self.form_id = Str::default();
 		self.sheets = Default::default();
 		self.cover.forget();
+		self.blobs.reset();
 		self.dirty = true;
 	}
 
-	/// Earliest time a paced stream should be retried.
+	/// Earliest time the surface wants a wake: a paced stream's retry, or a blob
+	/// query's deadline.
 	pub fn next_wake(&self, pacing: TspStreamPacing) -> Option<Duration> {
+		// A blob query is due at its deadline, unless the terminal answers first (ADR
+		// 0041 phase 4).
+		let blob = self
+			.blobs
+			.queries
+			.iter()
+			.filter_map(|query| query.deadline)
+			.min();
+		self.paced_next_wake(pacing).into_iter().chain(blob).min()
+	}
+
+	fn paced_next_wake(&self, pacing: TspStreamPacing) -> Option<Duration> {
 		if pacing == TspStreamPacing::Paced {
 			self
 				.last_paced
@@ -407,6 +567,7 @@ impl Surface {
 			}
 			self.opened = true;
 		}
+		self.deliver_blobs(writer, blocks, now)?;
 		self.blocks(blocks, &mut ops, now, pacing);
 		if self.mode != Mode::Flow {
 			self.composer(composer, cursor_utf16, &mut ops);
@@ -591,7 +752,10 @@ impl Surface {
 		self.record_incoming(&incoming);
 		match incoming {
 			Incoming::Reply(Reply::Hello(hello)) => self.replace_hello(hello),
-			Incoming::Reply(Reply::Blobs { .. }) => {},
+			Incoming::Reply(Reply::Blobs { have }) => {
+				self.blobs.replies.push_back(have);
+				self.dirty = true;
+			},
 			Incoming::Event(Event::Ack { sf, s }) if sf == self.id => {
 				self.acked = self.acked.max(s);
 			},
@@ -609,6 +773,7 @@ impl Surface {
 				self.adopting = false;
 				self.blocks.clear();
 				self.events.clear();
+				self.blobs.reset();
 				self.composer_mounted = false;
 				self.composer = Str::default();
 				self.composer_cursor = u32::MAX;
@@ -713,6 +878,174 @@ impl Surface {
 	/// flow mode.
 	fn supported(&self) -> bool {
 		!matches!(self.mode, Mode::Flow) || self.hello.has_feature("flow")
+	}
+
+	/// Delivers the image blobs that `blocks` name and this terminal connection
+	/// has not handled yet, before the frame that first refers to them (ADR
+	/// 0041 phase 4). With the `blobs` feature the terminal is asked first and
+	/// only the ids it lacks go inline; without it the bytes go inline at once.
+	/// A frame never waits for a blob.
+	fn deliver_blobs(
+		&mut self,
+		writer: &mut impl io::Write,
+		blocks: &[RenderedBlock],
+		now: Duration,
+	) -> io::Result<()> {
+		self.settle_blob_replies(writer)?;
+		self.expire_blob_queries(writer, now)?;
+		if self.blobs.source.is_none() || !self.hello.draws(Kind::Image) {
+			return Ok(());
+		}
+		let mut named = Vec::new();
+		for block in blocks {
+			if let Some(node) = &block.description {
+				image_blobs(node, &mut named);
+			}
+		}
+		let mut fresh = Vec::new();
+		for (id, mime) in named {
+			if self.blobs.states.contains_key(id.as_str()) {
+				continue;
+			}
+			let bytes = is_content_address(id.as_str())
+				.then(|| {
+					self
+						.blobs
+						.source
+						.as_ref()
+						.and_then(|source| source(id.as_str()))
+				})
+				.flatten()
+				.filter(|bytes| Hash32::sum(bytes).to_hex().as_str() == id.as_str());
+			match bytes {
+				Some(bytes) => fresh.push((id, Blob { mime, bytes: Arc::new(bytes) })),
+				None => {
+					self
+						.blobs
+						.states
+						.insert(id.to_string(), BlobState::Unavailable);
+				},
+			}
+		}
+		if fresh.is_empty() {
+			return Ok(());
+		}
+		if !self.hello.has_feature("blobs") {
+			for (id, blob) in fresh {
+				self.blobs.states.insert(id.to_string(), BlobState::Sent);
+				self.send_blob(writer, &id, &blob)?;
+			}
+			return Ok(());
+		}
+		if let Some(dir) = self.blobs.cache.clone() {
+			for (id, blob) in &fresh {
+				write_aside(&dir, id.as_str(), blob.bytes.as_slice());
+			}
+		}
+		while self.blobs.queries.len() >= MAX_BLOB_QUERIES
+			&& self
+				.blobs
+				.queries
+				.front()
+				.is_some_and(|query| query.deadline.is_none())
+		{
+			self.blobs.queries.pop_front();
+		}
+		let ids: Vec<Str> = fresh.iter().map(|(id, _)| id.clone()).collect();
+		for (id, blob) in fresh {
+			self
+				.blobs
+				.states
+				.insert(id.to_string(), BlobState::Asked(blob));
+		}
+		self.blobs.queries.push_back(BlobQuery {
+			ids:      ids.clone(),
+			deadline: Some(now.saturating_add(BLOB_REPLY)),
+		});
+		self.send(writer, Verb::Query, &Query::Blobs { ids })
+	}
+
+	/// Pairs each queued reply with the oldest query: an id the reply holds is
+	/// held; each other id of that query goes inline (ADR 0041 phase 4).
+	fn settle_blob_replies(&mut self, writer: &mut impl io::Write) -> io::Result<()> {
+		while let Some(have) = self.blobs.replies.pop_front() {
+			let Some(query) = self.blobs.queries.pop_front() else {
+				continue;
+			};
+			for id in &have {
+				if let Some(blob) = self.mark_sent(id.as_str()) {
+					self.record_blob(id.as_str(), &blob);
+				}
+			}
+			for id in &query.ids {
+				if !have.contains(id) {
+					self.send_asked_inline(writer, id)?;
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Sends inline the ids of each query whose deadline has passed unanswered.
+	/// The query stays queued, to pair a late reply (ADR 0041 phase 4).
+	fn expire_blob_queries(&mut self, writer: &mut impl io::Write, now: Duration) -> io::Result<()> {
+		let mut due = Vec::new();
+		for query in &mut self.blobs.queries {
+			if query.deadline.is_some_and(|deadline| now >= deadline) {
+				query.deadline = None;
+				due.extend(query.ids.iter().cloned());
+			}
+		}
+		for id in &due {
+			self.send_asked_inline(writer, id)?;
+		}
+		Ok(())
+	}
+
+	/// Moves `id` from asked to sent, returning its bytes; `None` when it was
+	/// not asked.
+	fn mark_sent(&mut self, id: &str) -> Option<Blob> {
+		let blob = match self.blobs.states.get(id) {
+			Some(BlobState::Asked(blob)) => blob.clone(),
+			_ => return None,
+		};
+		self.blobs.states.insert(id.to_owned(), BlobState::Sent);
+		Some(blob)
+	}
+
+	/// Sends `id` inline when it still waits on a query: the terminal lacked it
+	/// or did not answer.
+	fn send_asked_inline(&mut self, writer: &mut impl io::Write, id: &Str) -> io::Result<()> {
+		match self.mark_sent(id.as_str()) {
+			Some(blob) => self.send_blob(writer, id, &blob),
+			None => Ok(()),
+		}
+	}
+
+	/// Writes one blob as verb `b`, chunked as every message is.
+	fn send_blob(&mut self, writer: &mut impl io::Write, id: &Str, blob: &Blob) -> io::Result<()> {
+		let mut out = BytesMut::new();
+		self
+			.encoder
+			.blob(blob.bytes.as_slice(), Some(blob.mime.as_str()), &mut out);
+		self.record_blob(id.as_str(), blob);
+		writer.write_all(&out)?;
+		writer.flush()
+	}
+
+	/// Records a blob with its bytes, the terminal holding it or it being sent,
+	/// so that a replay of the recording (`surface-play`) can show the image.
+	fn record_blob(&mut self, id: &str, blob: &Blob) {
+		if let Some(recorder) = &mut self.recorder {
+			let mut body = Vec::new();
+			base64::encode(blob.bytes.as_slice()).extend_into(&mut body);
+			let _ = recorder.log(
+				Direction::Out,
+				Verb::Blob.into(),
+				&[("id", id), ("mime", blob.mime.as_str())],
+				&body,
+			);
+		}
 	}
 
 	fn send_open(&mut self, writer: &mut impl io::Write) -> io::Result<()> {
@@ -1118,6 +1451,55 @@ fn node_for(block: &RenderedBlock, hello: &Hello) -> (Node, Str) {
 	}
 }
 
+/// Whether print mode may present its response as a `flow` surface: stdout is a
+/// terminal, Tern is the terminal program, and no multiplexer swallows APC (ADR
+/// 0041 phase 4). `OMP_TSP=0` turns TSP off.
+pub fn print_flow_wanted(
+	stdout_is_terminal: bool,
+	term_program: Option<&str>,
+	inside_multiplexer: bool,
+	var: impl Fn(&str) -> Option<String>,
+) -> bool {
+	stdout_is_terminal
+		&& term_program.is_some_and(|program| program.eq_ignore_ascii_case("tern"))
+		&& omp_tui::tsp::probe_wanted(inside_multiplexer, var)
+}
+
+/// Presents `text` as one settled block of a `flow` surface and closes it with
+/// `keep`, so it stays in the terminal's scrollback. A terminal without the
+/// `flow` feature is refused with [`io::ErrorKind::Unsupported`] before
+/// anything is written.
+pub fn present_print_flow(writer: &mut impl io::Write, hello: Hello, text: &str) -> io::Result<()> {
+	let mut surface = Surface::new(hello, Mode::Flow, false);
+	surface.present(
+		writer,
+		&[print_block(text)],
+		"",
+		0,
+		"",
+		Duration::ZERO,
+		TspStreamPacing::Raw,
+	)?;
+	surface.close(writer, true)
+}
+
+/// The response as one finalized assistant block: print mode has no transcript
+/// to project.
+fn print_block(text: &str) -> RenderedBlock {
+	RenderedBlock {
+		view:        BlockView {
+			key:       1,
+			kind:      BlockKind::Assistant,
+			text:      Str::new(text),
+			mode:      omp_tui::slots::Mode::AppendOnly,
+			finalized: true,
+		},
+		component:   TextLeaf::new().text(text).into_component(),
+		description: None,
+		stream:      None,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{fmt, sync::Arc};
@@ -1447,6 +1829,254 @@ mod tests {
 		assert_eq!(node.p.get("tag"), Some(&Value::String("button".into())));
 	}
 
+	/// Bytes standing in for a PNG: the presenter needs only a content address
+	/// for them.
+	const PNG: &[u8] = b"\x89PNG presenter test bytes";
+
+	/// A block whose description is a card holding one `image` node for `id`.
+	fn image_block(key: u64, id: &str) -> RenderedBlock {
+		let mut props = Map::new();
+		props.insert("blob".into(), Value::String(id.into()));
+		props.insert("mime".into(), Value::String("image/png".into()));
+		let image = Node { id: Str::new_static("image"), k: Kind::Image, p: props, c: Vec::new() };
+		let card = Node { id: block_id(key), k: Kind::Card, p: Map::new(), c: vec![image] };
+		RenderedBlock {
+			view:        BlockView {
+				key,
+				kind: BlockKind::Tool,
+				text: Str::new("read logo.png"),
+				mode: Mode::AppendOnly,
+				finalized: true,
+			},
+			component:   TextLeaf::new().text("read logo.png").into_component(),
+			description: Some(card),
+			stream:      None,
+		}
+	}
+
+	fn image_surface(features: &[&'static str], source: BlobSource) -> Surface {
+		let mut surface = Surface::new(hello(features), SurfaceMode::Inline, false);
+		surface.set_blob_source(source);
+		surface
+	}
+
+	fn present_blocks(
+		surface: &mut Surface,
+		out: &mut Vec<u8>,
+		blocks: &[RenderedBlock],
+		now: Duration,
+	) {
+		surface
+			.present(out, blocks, "", 0, "", now, TspStreamPacing::Raw)
+			.expect("present");
+	}
+
+	fn source_of(bytes: &'static [u8]) -> BlobSource {
+		Arc::new(move |_: &str| Some(bytes.to_vec()))
+	}
+
+	fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+		haystack
+			.windows(needle.len())
+			.position(|window| window == needle)
+	}
+
+	#[test]
+	fn without_the_blobs_feature_an_image_goes_inline_once_before_the_frame_naming_it() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&[], source_of(PNG));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		let blob = position(&out, b"\x1b_tsp;b;").expect("the bytes");
+		let frame = position(&out, b"\x1b_tsp;f;").expect("the frame");
+		assert!(blob < frame, "the bytes arrive before the frame that names them");
+		let mut tern = Tern::default();
+		tern.read(&out);
+		assert_eq!(tern.blobs, [(id.to_owned(), "image/png".to_owned())], "sent once");
+		assert!(tern.queries.is_empty(), "no blobs query without the feature");
+	}
+
+	#[test]
+	fn with_the_blobs_feature_the_terminal_is_asked_first_and_an_id_it_lacks_goes_inline() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		let mut tern = Tern::default();
+		tern.read(&out);
+		assert_eq!(tern.queries, [vec![id.to_owned()]], "the terminal is asked first");
+		assert!(tern.blobs.is_empty(), "no bytes move before the reply");
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::from_secs(1));
+		tern.read(&out);
+		assert_eq!(
+			tern.blobs,
+			[(id.to_owned(), "image/png".to_owned())],
+			"the id it lacks goes inline"
+		);
+	}
+
+	#[test]
+	fn an_id_the_terminal_holds_is_never_sent_on_this_connection() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: vec![Str::new(id)] }));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::from_secs(1));
+		assert!(position(&out, b"\x1b_tsp;b;").is_none(), "the terminal already holds it");
+	}
+
+	#[test]
+	fn a_query_unanswered_for_three_seconds_sends_its_blob_inline() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::from_secs(2));
+		assert!(position(&out, b"\x1b_tsp;b;").is_none(), "still inside the reply window");
+		assert_eq!(
+			surface.next_wake(TspStreamPacing::Raw),
+			Some(Duration::from_secs(3)),
+			"the deadline is a wake"
+		);
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::from_secs(3));
+		assert!(position(&out, b"\x1b_tsp;b;").is_some(), "unanswered, the bytes go inline");
+	}
+
+	#[test]
+	fn a_new_terminal_epoch_asks_again() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: vec![Str::new(id)] }));
+		surface.reenter(false);
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		let mut tern = Tern::default();
+		tern.read(&out);
+		assert_eq!(
+			tern.queries,
+			[vec![id.to_owned()], vec![id.to_owned()]],
+			"the new epoch asks again"
+		);
+	}
+
+	#[test]
+	fn bytes_that_do_not_hash_to_their_id_are_never_asked_for_or_sent() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(b"other bytes"));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		let mut tern = Tern::default();
+		tern.read(&out);
+		assert!(tern.queries.is_empty() && tern.blobs.is_empty(), "a mismatch is not a blob");
+	}
+
+	#[test]
+	fn tern_blob_dir_is_written_aside_then_asked_and_an_existing_file_is_never_rewritten() {
+		let scratch = tempfile::tempdir().expect("scratch");
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let target = scratch.path().join(id);
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		surface.set_blob_cache(Some(scratch.path().to_path_buf()));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		assert_eq!(fs::read(&target).expect("written aside"), PNG);
+		let mut tern = Tern::default();
+		tern.read(&out);
+		assert_eq!(
+			tern.queries,
+			[vec![id.to_owned()]],
+			"the terminal is asked about the file it can now find"
+		);
+		assert!(tern.blobs.is_empty(), "the bytes never cross the pty");
+		fs::write(&target, b"kept").expect("overwrite fixture");
+		let mut again = image_surface(&["blobs"], source_of(PNG));
+		again.set_blob_cache(Some(scratch.path().to_path_buf()));
+		let mut out = Vec::new();
+		present_blocks(&mut again, &mut out, &[image_block(1, id)], Duration::ZERO);
+		assert_eq!(
+			fs::read(&target).expect("still there"),
+			b"kept",
+			"an existing file is not rewritten"
+		);
+	}
+
+	#[test]
+	fn a_blob_dir_that_is_missing_is_never_created() {
+		let scratch = tempfile::tempdir().expect("scratch");
+		let missing = scratch.path().join("not-yet");
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		surface.set_blob_cache(Some(missing.clone()));
+		let mut out = Vec::new();
+		present_blocks(&mut surface, &mut out, &[image_block(1, id)], Duration::ZERO);
+		assert!(!missing.exists(), "only Tern creates the cache directory");
+		let mut tern = Tern::default();
+		tern.read(&out);
+		assert_eq!(tern.queries, [vec![id.to_owned()]]);
+	}
+
+	#[test]
+	fn only_a_sha256_content_address_names_a_file_in_the_blob_cache() {
+		let digest = Hash32::sum(PNG).to_hex();
+		assert!(is_content_address(digest.as_str()));
+		assert!(!is_content_address("../escape"));
+		assert!(!is_content_address(&digest.as_str().to_uppercase()));
+	}
+
+	#[test]
+	fn print_flow_is_wanted_only_in_tern_on_a_terminal_outside_a_multiplexer() {
+		assert!(print_flow_wanted(true, Some("tern"), false, |_| None));
+		assert!(print_flow_wanted(true, Some("Tern"), false, |_| None));
+		assert!(!print_flow_wanted(false, Some("tern"), false, |_| None), "a captured stdout");
+		assert!(!print_flow_wanted(true, Some("iTerm.app"), false, |_| None));
+		assert!(!print_flow_wanted(true, None, false, |_| None));
+		assert!(!print_flow_wanted(true, Some("tern"), true, |_| None), "a multiplexer swallows APC");
+		assert!(!print_flow_wanted(true, Some("tern"), false, |name| {
+			(name == "OMP_TSP").then(|| "0".to_owned())
+		}));
+	}
+
+	#[test]
+	fn print_flow_presents_the_response_as_one_settled_block_and_keeps_it() {
+		let mut out = Vec::new();
+		present_print_flow(&mut out, hello(&["flow"]), "hello from print mode").expect("flow");
+		let mut tern = Tern::default();
+		tern.read(&out);
+		let [open] = tern.opens.as_slice() else {
+			panic!("one surface opens: {:?}", tern.opens);
+		};
+		assert_eq!(open.mode, SurfaceMode::Flow);
+		assert_eq!(open.listen, Some(false));
+		assert_eq!(tern.closes[0].1, Closed::Kept);
+		let kept = &tern.kept[0];
+		assert!(kept.contains(MAIN_ID) && kept.contains(&block_id(1)));
+		assert!(kept.is_settled(&block_id(1)));
+	}
+
+	#[test]
+	fn print_flow_without_the_flow_feature_writes_nothing() {
+		let mut out = Vec::new();
+		let error = present_print_flow(&mut out, hello(&[]), "unseen").unwrap_err();
+		assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+		assert!(out.is_empty(), "nothing is written for a feature the terminal lacks");
+	}
+
 	#[test]
 	fn stylesheet_requires_feature_and_rejects_invalid_names() {
 		let hello = Hello {
@@ -1507,11 +2137,15 @@ mod tests {
 	/// `f` applies to the live surface it names and each `x` closes one.
 	#[derive(Default)]
 	struct Tern {
-		opens:  Vec<Open>,
-		closes: Vec<(Close, Closed)>,
-		frames: usize,
-		live:   Vec<Document>,
-		kept:   Vec<Document>,
+		opens:   Vec<Open>,
+		closes:  Vec<(Close, Closed)>,
+		frames:  usize,
+		live:    Vec<Document>,
+		kept:    Vec<Document>,
+		/// Each `b` the terminal received: its content address and media type.
+		blobs:   Vec<(String, String)>,
+		/// The ids of each `q blobs` the terminal received, oldest first.
+		queries: Vec<Vec<String>>,
 	}
 
 	impl Tern {
@@ -1536,6 +2170,21 @@ mod tests {
 					"x" => {
 						let close: Close = serde_json::from_slice(raw.body).expect("valid close JSON");
 						self.close(&close);
+					},
+					"b" => self.blobs.push((
+						raw.param("id").unwrap_or_default().to_owned(),
+						raw.param("mime").unwrap_or_default().to_owned(),
+					)),
+					"q" => {
+						let query: serde_json::Value =
+							serde_json::from_slice(raw.body).expect("a blobs query is JSON");
+						let ids = query["ids"]
+							.as_array()
+							.expect("the query names ids")
+							.iter()
+							.map(|id| id.as_str().unwrap_or_default().to_owned())
+							.collect();
+						self.queries.push(ids);
 					},
 					verb => panic!("the presenter sent a {verb:?} message this terminal does not model"),
 				}
