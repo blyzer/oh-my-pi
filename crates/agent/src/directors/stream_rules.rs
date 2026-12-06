@@ -688,9 +688,6 @@ impl StreamingJsonStrings {
 		match self.escape {
 			Escape::None => Err(()),
 			Escape::Start => {
-				if self.high.is_some() {
-					return Err(());
-				}
 				let ch = match byte {
 					b'"' => '"',
 					b'\\' => '\\',
@@ -706,6 +703,9 @@ impl StreamingJsonStrings {
 					},
 					_ => return Err(()),
 				};
+				if self.high.is_some() {
+					return Err(());
+				}
 				self.escape = Escape::None;
 				self.emit_char(ch, sink);
 				Ok(())
