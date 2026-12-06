@@ -27,6 +27,7 @@ from _omp import (
     EnvUnavailable,
     PlacementError,
     _open_environment_scope,
+    _open_environment_scope_dial,
 )
 
 from . import EffectsNotAuthorized, Fault, OmpError, StaleGeneration
@@ -687,8 +688,22 @@ async def _install_invocation_backend(
         return None
     if not isinstance(data, Mapping):
         raise TypeError("dispatch DATA authority must be a mapping")
+    # A host whose sandbox grants no socket path is handed an inherited
+    # descriptor to dial through instead of a path to connect to.
     socket = os.environ.get("OMP_EXT_ENV_SOCKET")
-    if not socket:
+    dial_fd = os.environ.get("OMP_EXT_ENV_DIAL_FD")
+    if socket:
+        open_scope: Any = _open_environment_scope
+        endpoint: str | int = socket
+    elif dial_fd:
+        try:
+            endpoint = int(dial_fd)
+        except ValueError as error:
+            raise EnvUnavailable(
+                "OMP_EXT_ENV_DIAL_FD is not a descriptor number"
+            ) from error
+        open_scope = _open_environment_scope_dial
+    else:
         raise EnvUnavailable("this placement has no Environment DATA socket")
     invocation = data.get("invocation")
     effect_token = data.get("effect_token")
@@ -706,8 +721,8 @@ async def _install_invocation_backend(
     if type(pty_denied) is not bool:
         raise TypeError("dispatch DATA pty_denied fence must be bool")
     backend, raw_info = await asyncio.to_thread(
-        _open_environment_scope,
-        socket,
+        open_scope,
+        endpoint,
         invocation,
         effect_token,
         host_generation,

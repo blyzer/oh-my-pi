@@ -4097,11 +4097,78 @@ macro_rules! backend_methods {
 }
 include!("env_backend.rs");
 
+/// Where a host's Environment DATA connection comes from.
+#[cfg(unix)]
+enum EnvironmentEndpoint<'a> {
+	/// A socket path the sandbox lets the host connect to.
+	Path(&'a str),
+	/// The inherited descriptor on which the parent hands out connections, for a
+	/// sandbox that grants no socket path.
+	Dial(&'static omp_env::DialDescriptor),
+}
+
 #[pyfunction]
 #[cfg(unix)]
 fn _open_environment_scope(
 	py: Python<'_>,
 	socket: &str,
+	invocation: &str,
+	effect_token: &[u8],
+	host_generation: u64,
+	session_generation: u64,
+	pty_denied: bool,
+) -> PyResult<(Py<PyEnvironmentBackend>, Py<PyAny>)> {
+	open_environment_scope(
+		py,
+		EnvironmentEndpoint::Path(socket),
+		invocation,
+		effect_token,
+		host_generation,
+		session_generation,
+		pty_denied,
+	)
+}
+
+/// Like `_open_environment_scope`, but dials through the inherited descriptor
+/// `fd` instead of a socket path. The first call takes ownership of `fd`; later
+/// calls reuse it.
+#[pyfunction]
+#[cfg(unix)]
+fn _open_environment_scope_dial(
+	py: Python<'_>,
+	fd: i32,
+	invocation: &str,
+	effect_token: &[u8],
+	host_generation: u64,
+	session_generation: u64,
+	pty_denied: bool,
+) -> PyResult<(Py<PyEnvironmentBackend>, Py<PyAny>)> {
+	static DIAL: OnceLock<Result<omp_env::DialDescriptor, String>> = OnceLock::new();
+	let dial = DIAL.get_or_init(|| {
+		// SAFETY: the parent placed `fd` for this host and nothing else in the
+		// process owns it; `get_or_init` runs this closure at most once.
+		unsafe { omp_env::DialDescriptor::from_inherited(fd) }.map_err(|error| error.to_string())
+	});
+	let dial = dial.as_ref().map_err(|message| {
+		EnvUnavailable::new_err(format!(
+			"the extension dial descriptor {fd} is not usable: {message}"
+		))
+	})?;
+	open_environment_scope(
+		py,
+		EnvironmentEndpoint::Dial(dial),
+		invocation,
+		effect_token,
+		host_generation,
+		session_generation,
+		pty_denied,
+	)
+}
+
+#[cfg(unix)]
+fn open_environment_scope(
+	py: Python<'_>,
+	endpoint: EnvironmentEndpoint<'_>,
 	invocation: &str,
 	effect_token: &[u8],
 	host_generation: u64,
@@ -4141,9 +4208,15 @@ fn _open_environment_scope(
 		approval_mode: env_pb::ApprovalMode::Unspecified as i32,
 		props:         Default::default(),
 	};
-	let client = ASYNC_RUNTIME
-		.block_on(ExtensionEnvClient::connect_uds(socket, &hello, scope))
-		.map_err(|error| client_error(py, error))?;
+	let connected = match endpoint {
+		EnvironmentEndpoint::Path(socket) => {
+			ASYNC_RUNTIME.block_on(ExtensionEnvClient::connect_uds(socket, &hello, scope))
+		},
+		EnvironmentEndpoint::Dial(dial) => {
+			ASYNC_RUNTIME.block_on(ExtensionEnvClient::connect_dial(dial, &hello, scope))
+		},
+	};
+	let client = connected.map_err(|error| client_error(py, error))?;
 	let info = client
 		.info()
 		.ok_or_else(|| PyRuntimeError::new_err("Environment handshake receipt was lost"))?;
@@ -4189,6 +4262,21 @@ fn _open_environment_scope(
 ) -> PyResult<(Py<PyEnvironmentBackend>, Py<PyAny>)> {
 	Err(EnvUnavailable::new_err(
 		"the native Environment DATA socket transport is unavailable on this platform",
+	))
+}
+
+#[pyfunction]
+#[cfg(not(unix))]
+fn _open_environment_scope_dial(
+	_fd: i32,
+	_invocation: &str,
+	_effect_token: &[u8],
+	_host_generation: u64,
+	_session_generation: u64,
+	_pty_denied: bool,
+) -> PyResult<(Py<PyEnvironmentBackend>, Py<PyAny>)> {
+	Err(EnvUnavailable::new_err(
+		"the native Environment DATA dial transport is unavailable on this platform",
 	))
 }
 
@@ -4372,15 +4460,15 @@ pub fn register() {
 mod _omp {
 	#[pymodule_export]
 	use super::{
-		_interrupt, _local_path_string, _open_environment_scope, _phase_legality_matrix,
-		_principal_from_host, _resource_receipt_from_host, _runtime_metadata, _scheme_snapshot,
-		_scribe_canonicalize, _set_resource_receipt, _thread_id, EnvUnavailable, HostDisconnected,
-		OmpError, PlacementError, PyActivateReason, PyAgentUrl, PyArtifactUrl, PyAuthority,
-		PyBlobRef, PyBlobUpload, PyCancellation, PyClientPath, PyControlHandle, PyCostClass,
-		PyDurability, PyDuration, PyEnvPath, PyEnvironmentBackend, PyEnvironmentStream, PyHistoryUrl,
-		PyInvocationPhase, PyLifecyclePhase, PyOperationSpec, PyPrincipal, PyQuotaStatus,
-		PyResourceReceipt, PyRestartReason, PyScribeTemplate, PySecret, PySecretUse, PySessionSetup,
-		PyWorkspaceUri, StaleGeneration, TemplateError, operation_spec, resources,
+		_interrupt, _local_path_string, _open_environment_scope, _open_environment_scope_dial,
+		_phase_legality_matrix, _principal_from_host, _resource_receipt_from_host, _runtime_metadata,
+		_scheme_snapshot, _scribe_canonicalize, _set_resource_receipt, _thread_id, EnvUnavailable,
+		HostDisconnected, OmpError, PlacementError, PyActivateReason, PyAgentUrl, PyArtifactUrl,
+		PyAuthority, PyBlobRef, PyBlobUpload, PyCancellation, PyClientPath, PyControlHandle,
+		PyCostClass, PyDurability, PyDuration, PyEnvPath, PyEnvironmentBackend, PyEnvironmentStream,
+		PyHistoryUrl, PyInvocationPhase, PyLifecyclePhase, PyOperationSpec, PyPrincipal,
+		PyQuotaStatus, PyResourceReceipt, PyRestartReason, PyScribeTemplate, PySecret, PySecretUse,
+		PySessionSetup, PyWorkspaceUri, StaleGeneration, TemplateError, operation_spec, resources,
 	};
 	#[pymodule_export]
 	use crate::env_types::{
