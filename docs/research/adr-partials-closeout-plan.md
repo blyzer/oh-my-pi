@@ -25,7 +25,7 @@ The main checkout (`~/repositories/oh-my-pi`, local `omp2` at `17d8b6baa2`) is 2
 | 0035 | Rust error discipline | accepted | 1 | 1 | 0 | 0 | 1 | D10 |
 | 0036 | Python extensions | accepted | 0 | 3 | 0 | 0 | 1 | A1, D11 |
 | 0038 | Stream rules Director | accepted | 2 | 0 | 0 | 0 | 0 | C2, C3 |
-| 0039 | Remote control, factory | proposed | 0 | 1 | 4 | 0 | 1 | O-1, D12 |
+| 0039 | Remote control, factory | proposed | 0 | 0 | 4 | 0 | 2 | O-1 |
 | 0040 | Remote build and test | proposed | 0 | 3 | 3 | 4 | 1 | D1, D3, O-2 |
 | 0041 | Native surfaces over TSP | accepted | 2 | 0 | 3 | 0 | 0 | C11, C12, O-5 |
 | 0043 | Native provider CLIs | proposed | 0 | 0 | 4 | 4 | 0 | O-3 |
@@ -38,9 +38,9 @@ The main checkout (`~/repositories/oh-my-pi`, local `omp2` at `17d8b6baa2`) is 2
 | 0053 | Independent verdicts | proposed | 0 | 3 | 3 | 0 | 0 | D16, O-8 |
 | 0056 | `/seance` consult | proposed | 0 | 0 | 0 | 4 | 1 | none buildable (P1 is external) |
 | 0075 | Extension credential placement | accepted, conditions | 1 | 1 | 2 | 2 | 1 | C13, D1, O-9 |
-| **Total** | | | **20** | **33** | **32** | **24** | **16** | |
+| **Total** | | | **20** | **32** | **32** | **24** | **17** | |
 
-Reading it: 20 gaps can be built now (12 slices C2-C13, plus the seal re-runs B1 and B2). 33 need a design decision first, so their first slice is doc-only. 32 wait on 11 owner questions that can go out as one round (section 5). 24 wait on something outside the repo (section 6). 16 are already done in code and only need their ledger line corrected (A1-A3).
+Reading it: 20 gaps can be built now (12 slices C2-C13, plus the seal re-runs B1 and B2). 32 need a design decision first, so their first slice is doc-only. 32 wait on 11 owner questions that can go out as one round (section 5). 24 wait on something outside the repo (section 6). 17 are already done in code and only need their ledger line corrected (A1-A3).
 
 Start with A1 (ledger truth), C4 (test-only protocol refusals, no design needed) and send the owner round in parallel: it unlocks the most gaps and blocks nothing else.
 
@@ -76,9 +76,9 @@ Each A slice updates the ADR `## Status in omp`, the STATUS row and the TASKS li
 
 | Slice | Gaps | Change | Exit |
 | --- | --- | --- | --- |
-| A1 | 0001-G3, 0025-G2, 0031-G3, 0034-G3 text, 0036-G4 | 0001: ADW journals and resumes (`crates/driver/src/adw/mod.rs:265,271`, `adw/resume.rs:153-186`), session proto and `omp attach` exist. 0025: Bash consumes kitty passthrough (`crates/tools/src/shell.rs:20,935`). 0031: `layout!` never existed. 0034: TLC runs in CI (`.github/workflows/ci.yml:293-304`), not required. 0036: conformance CI exists (`ci.yml:308-311`), home is in-repo `extensions/`. | rows match code; bookkeeping check passes; no new STALE or malformed seal |
+| A1 | 0001-G3, 0025-G2, 0031-G3, 0034-G3 text, 0036-G4 | 0001: ADW journals and resumes (`crates/driver/src/adw/mod.rs:265,271`, `adw/resume.rs:153-186`), session proto and `omp attach` exist. 0025: Bash consumes kitty passthrough (`crates/tools/src/shell.rs:20,935`). 0031: `layout!` never existed (the row already says so; no edit needed). 0034: TLC runs in CI (`.github/workflows/ci.yml:293-304`), not required. 0036: conformance CI exists (`ci.yml:308-311`), home is in-repo `extensions/`. | rows match code; bookkeeping check passes; no new STALE or malformed seal |
 | A2 | 0006, 0023, 0035, 0040, 0041, 0045, 0046, 0047, 0049, 0056, 0075 text | 0006: eval nested-call scope is re-applied in the bridge task (`process.rs:997`), so the gap line is stale. 0023: the in-process generator is a future option (ADR 0023:51-60). 0035: owner asked to proceed 2026-11-30 (TASKS:123-128). 0056: S0-S4 wired. 0075: all slices in tree (ADR 0075:153). 0040: Step 2 tests exist (`crates/agent/tests/jobs.rs:2793,2814`), `DelegatedBackend` is in code. 0041: TASKS.md:325 open list (send, pickers, autocomplete, prefs) is built. 0045: no `crates/envd/src/github.rs`; reconnect is PR #822. 0046: item 3 step 3 done (TASKS.md:188). 0047: TASKS.md:88 branch name; `BuildExecutionPort` is rejected, not deferred (ADR 0047:113). 0049: no `GithubService` remains. | same |
-| A3 | 0039, 0052, 0053, 0075 text | 0039: header is `proposed`; drop "UNVERIFIED TLS and fleet" (both checked: `crates/rpc/src/tls.rs:23` has no caller, no `crates/fleet`). 0052: O1 answered by RO1. 0053: scope the "accepted on claim" wording to native Agent phases (ADW prompt phases are gated, `crates/driver/src/adw/production.rs:1033-1049`). 0075: the STATUS question on `omp ext grant` credential flags is answered. | same |
+| A3 | 0039, 0052, 0053, 0075 text | 0039: `omp attach --via` exists (SSH stream-local forward, `crates/app/src/attach_cmd.rs:31-42`; tests `crates/app/tests/attach_client.rs:95`, `crates/e2e/tests/p16_observe_over_ssh.rs`), the `0039:37` inventory row ("not journaled, no resume") is stale because ADW journals and resumes, header is `proposed`; drop "UNVERIFIED TLS and fleet" (both checked: `crates/rpc/src/tls.rs:23` has no caller, no `crates/fleet`). 0052: O1 answered by RO1. 0053: scope the "accepted on claim" wording to native Agent phases (ADW prompt phases are gated, `crates/driver/src/adw/production.rs:1033-1049`). 0075: the STATUS question on `omp ext grant` credential flags is answered. | same |
 | B1 | 0021-G1 | Re-run the row's re-check (`just remote remote-plain-test omp-tool`, then `omp-ai`), refresh the seal. Seal is STALE since `698f2bb784`: `crates/tool/src/registry.rs` and `crates/tool/tests/contracts.rs` changed. | `just adr-seals` reports 0021 CURRENT |
 
 ### Phase C: build now (one PR each)
@@ -117,7 +117,7 @@ Parallel tracks (disjoint ownership): agent (C2, C3), envd server tests (C4), en
 | D9 | 0034-G1 | Geometry full, compact, pulse, hidden: model in `ElasticSlots.tla` first; TUI change needs real-PTY proof. |
 | D10 | 0035-G1, 0035-G2 | Typed-source redesign of remaining `error-str-payload` sites (baseline `tools/lintx/baselines/error-formatting.toml`); tools sites change with envd in one PR; each PR lowers the baseline with `just lintx-ratchet-update`. Batch by enum. |
 | D11 | 0036-G1, G2, G3 | Route env or `worker:<name>` placed devices to their site (rows default to host, `crates/envd/src/exthost/extensions.rs:862`); then scoped env handles and spill, in that order. |
-| D12 | 0039-G3 | `omp attach --via <ssh-alias>` exec-channel bridge, no new authenticator (ADR 0039:755-759); owner go first (outside the R1 answers). |
+| D12 | withdrawn | 0039-G3 is closed: `omp attach --via` exists (see A3). |
 | D13 | 0046-G3 | Ledger of the remaining envd periphery, then move one non-authority module. |
 | D14 | 0048-G3, 0048-G7 | Injectable handoff timeout (`runtime.rs:342,346`) then T3/T4; client-compatibility rule for gateway Hello (`crates/rpc/src/hello.rs:38`). |
 | D15 | 0052-G4, G5, G6 | Settle the "Not yet specified" lists (ADR 0052:81-84), then requirement-to-policy mapping, router module, native executor capabilities. No production code while the ADR is proposed. |
@@ -169,7 +169,7 @@ C2 before C3. C5 and C6 before B2. D1 before 0040-G6. 0036-G1 before G2 and G3. 
 Class, grade, state at the pin, evidence, then slice or gate. IDs are `ADR-Gn`; duplicates point to the owning row.
 
 ### 0001
-- 0001-G1 OWNER S: network (TLS) session attach is unwired; `omp attach` is local (`crates/app/src/attach_cmd.rs:28-39`), `server_tls` has no caller (`crates/rpc/src/tls.rs:23`). Same as 0039-G2. O-1.
+- 0001-G1 OWNER S: network (TLS) session attach is unwired; `omp attach` is local or over an SSH forward (`--via`, `crates/app/src/attach_cmd.rs:28-62`), `server_tls` has no caller (`crates/rpc/src/tls.rs:23`). Same as 0039-G2. O-1.
 - 0001-G2 OWNER S: no `crates/fleet`; `docs/adr/TASKS.md:237`. Same as 0039-G5. O-1.
 - 0001-G3 CLOSED C: ADW appends `RunRecord::Uncertain` and `Halt` (`crates/driver/src/adw/mod.rs:265,271`) and resumes (`adw/resume.rs:153-186`); session proto (`crates/proto/proto/omp/session/v1/session.proto:16-37`) and `omp attach` exist. A1.
 
@@ -233,7 +233,7 @@ Class, grade, state at the pin, evidence, then slice or gate. IDs are `ADR-Gn`; 
 ### 0039 (proposed)
 - 0039-G1 OWNER S: Open resume and fork unimplemented (`crates/serve/src/session.rs:894,897-907`); needs R4 and acceptance. O-1.
 - 0039-G2 OWNER S: TLS listener R3b unwired (`crates/rpc/src/tls.rs:23`). O-1.
-- 0039-G3 DESIGN S: `omp attach --via` absent (ADR 0039:755-759; streamlocal support UNVERIFIED, :882-883). D12.
+- 0039-G3 CLOSED C: `omp attach --via <ssh-alias>` is implemented over a native SSH stream-local forward (`crates/app/src/attach_cmd.rs:31-42,62`; commits `a2f0fc4d5b`, `f9071a49f5`; tests `crates/app/tests/attach_client.rs:95`, `crates/e2e/tests/p16_observe_over_ssh.rs`). The scout's "no `--via` hit" grep missed it. A3.
 - 0039-G4 OWNER S: daemon sessions R4 not started (ADR 0039:766-769). O-1.
 - 0039-G5 OWNER S: fleet F1-F4 not built. O-1.
 - 0039-G6 CLOSED S: R2 Submit, Approve, AnswerUi served (`crates/serve/src/session.rs:410,423,437`). A3.
@@ -351,7 +351,7 @@ Commands run: `git fetch origin omp2`; `python3 scripts/check-adr-seals.py` (5 s
 
 Coordinator re-verified (grade C): 0001-G3, 0006-G2 (scout claim disproved; closed), 0021-G1, 0025-G2, 0045-G1, 0052-G1, the ADR header statuses, the 0043 Q14 and 0049 "method first" rulings. Everything else is scout-reported and graded S.
 
-Scout runs (read-only, 11 total): wave 1 (5 runs) was discarded because the shared context never reached the scouts and they read the stale main checkout at `17d8b6baa2` with their own vocabulary. Wave 2 re-ran with self-contained briefs and a canary check (`crates/ai/src/codec/search_hackernews.rs`, present only at the pin): Foundations, RemoteExec, EnvdExt, VerdictSchema delivered. The Interface track returned an empty report, so it was re-run once with `minItems` constraints (V3Interface) and delivered. Known scout defects found and corrected here: a wrong seal commit for 0021, Q14 treated as open, one externally-blocked label on a plain seal re-run, and a false 0006-G2 bug (the code already re-scopes bridge tasks). Cost by the progress counters was roughly 1 to 2 USD in total (unaudited); durations 3 to 18 minutes per run.
+Scout runs (read-only, 11 total): wave 1 (5 runs) was discarded because the shared context never reached the scouts and they read the stale main checkout at `17d8b6baa2` with their own vocabulary. Wave 2 re-ran with self-contained briefs and a canary check (`crates/ai/src/codec/search_hackernews.rs`, present only at the pin): Foundations, RemoteExec, EnvdExt, VerdictSchema delivered. The Interface track returned an empty report, so it was re-run once with `minItems` constraints (V3Interface) and delivered. Known scout defects found and corrected here: a wrong seal commit for 0021, Q14 treated as open, one externally-blocked label on a plain seal re-run, a false 0006-G2 bug (the code already re-scopes bridge tasks), and a false 0039-G3 (`omp attach --via` exists). Found on re-read in Step 2. Any S row whose claim is an absence (a grep with no hit) is UNVERIFIED until its slice re-reads it. Cost by the progress counters was roughly 1 to 2 USD in total (unaudited); durations 3 to 18 minutes per run.
 
 What would change this plan: an owner answer in section 5 reclassifies its gaps; a failed re-read of any S row's cited lines demotes that row to UNVERIFIED.
 
