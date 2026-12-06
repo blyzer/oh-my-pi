@@ -73,12 +73,12 @@ surface.** Neither MUST change the permanent roster after discovery.
 
 ## Status in omp
 
-**Status: Partially implemented.** `dyn` and the Browser and Computer code surfaces carry the long tail; Eval binding and the image passthrough consumer are missing. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** `dyn` and the Browser and Computer code surfaces carry the long tail; the Eval binding is missing. Bash consumes kitty image passthrough; the shell passthrough is kitty-only (amended 2026-12-06). (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - `dyn`: `crates/shell-builtins/src/dyn.rs` (list, `--q` search, schema-synthesized `--help`, literal/`@file`/`-` inputs); live catalog from `crates/envd/src/mcp/discovery.rs` and `crates/envd/src/mcp/manager.rs`.
 - Devices behind it: `image_gen@4`, `tts@4` (`crates/envd/src/{media_devices,media_tts}.rs`), `security_scan@2`, `report_issue@1`; code surfaces `browser@3` (`crates/tools/src/browser.rs`, `crates/envd/src/browser_daemon.rs`) and `computer` (`crates/tools/src/computer.rs`).
 - Gap: no `dyn` function in the Python/Eval prelude (searched `crates/py/python` and `crates/envd/src/eval`).
-- Gap: `crates/shell-builtins/src/graphics.rs` emits kitty graphics only (no sixel), and I found no code in `crates/tools` or `crates/envd` that parses that passthrough out of Bash output to attach images.
+- Bash consumes the passthrough: `crates/tools/src/shell.rs` (`extract_transcript_images`, `image_passthrough_ranges`) attaches kitty images out of Bash output, and a Bash test feeds it an encoded passthrough (`crates/tools/tests/it/shell.rs:179`). Source read, not run. Gap: `crates/shell-builtins/src/graphics.rs` emits kitty graphics only (no sixel); the TUI renders sixel separately (`crates/tui/src/sixel.rs`). Amended 2026-12-06.
 
 ### Implementation notes (carried over)
 
@@ -107,7 +107,7 @@ for composition. The `browser@3` code surface in `crates/tools/src/browser.rs`,
 implements session-owned named tabs, owned launch and non-owning CDP/relay attachment, a lifted
 JavaScript helper vocabulary, bounded waits/navigation/actions/extraction, CAS-backed screenshots
 and downloads, run-scoped request interception cleanup, and forcibly closable run surfaces.
-Gap: Eval binding and terminal graphics passthrough remain unproved.
+Gap: the Eval binding remains unproved; the shell passthrough is kitty-only.
 
 ## References
 
