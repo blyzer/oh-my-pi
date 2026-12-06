@@ -11,9 +11,9 @@
 //! environment, holds the key.
 //!
 //! A user extension's host is a `sandboxed`-tier host launched under the OS
-//! sandbox with an exact Unix-socket grant that only Seatbelt enforces, so the
-//! proof skips off macOS and, as in P9's other proofs, fails on macOS when
-//! Seatbelt is unavailable.
+//! sandbox: Seatbelt on macOS, Bubblewrap on Linux (the host reaches its DATA
+//! endpoint through an inherited descriptor there). The proof skips on other
+//! hosts and fails where its backend is unavailable.
 #![cfg(unix)]
 
 use std::{
@@ -34,7 +34,7 @@ use omp_catalog::{AuthSpecId, ProviderId};
 use omp_core::{SecretString, sf};
 use omp_e2e::{
 	Context as _, Result, error,
-	support::{InProcessEnvHarness, OperatorHome, Scratch, within},
+	support::{InProcessEnvHarness, OperatorHome, Scratch, runs_user_extension_hosts, within},
 };
 use omp_env::{EnvClient, InvocationEvent};
 use omp_envd::placement::{JsonlPlacementAudit, PlacementBinding, PlacementCredentials};
@@ -100,26 +100,6 @@ api = 1
 failure = "fault"
 "#
 	)
-}
-
-/// Whether this host can run a user extension's sandboxed host: only Seatbelt
-/// enforces its exact Unix-socket grant, so other hosts skip and an
-/// unavailable Seatbelt on macOS is an error.
-fn runs_user_extension_hosts() -> Result<bool> {
-	if !cfg!(target_os = "macos") {
-		eprintln!(
-			"P9 credential placement skipped: a user extension's host needs the Seatbelt sandbox \
-			 backend, which only macOS has"
-		);
-		return Ok(false);
-	}
-	if let Some(failure) = omp_sandbox::backend_status(omp_sandbox::Backend::Seatbelt).failure() {
-		return Err(error(format!(
-			"P9 credential placement needs the Seatbelt sandbox backend, and its probe failed: \
-			 {failure} ({failure:?})"
-		)));
-	}
-	Ok(true)
 }
 
 /// The loopback TLS seam: a self-signed certificate for `127.0.0.1`, trusted
@@ -301,7 +281,7 @@ async fn call_place(client: &EnvClient) -> Result<Value> {
 
 #[tokio::test]
 async fn granted_extension_request_carries_the_host_placed_key() -> Result<()> {
-	if !runs_user_extension_hosts()? {
+	if !runs_user_extension_hosts("P9 credential placement")? {
 		return Ok(());
 	}
 	let operator = OperatorHome::new()?;
@@ -328,7 +308,7 @@ async fn granted_extension_request_carries_the_host_placed_key() -> Result<()> {
 	let admission = operator.admit(scratch.project(), EXTENSION)?;
 	assert!(
 		admission.sandbox.confines(),
-		"the Seatbelt probe passed, so admission must see a confining sandbox: {:?}",
+		"the sandbox probe passed, so admission must see a confining sandbox: {:?}",
 		admission.sandbox
 	);
 	assert_eq!(
@@ -383,7 +363,7 @@ async fn granted_extension_request_carries_the_host_placed_key() -> Result<()> {
 /// grant receives no request, so no key.
 #[tokio::test]
 async fn an_endpoint_the_extension_picks_outside_the_grant_receives_nothing() -> Result<()> {
-	if !runs_user_extension_hosts()? {
+	if !runs_user_extension_hosts("P9 credential placement")? {
 		return Ok(());
 	}
 	let operator = OperatorHome::new()?;

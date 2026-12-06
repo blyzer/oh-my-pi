@@ -7,8 +7,8 @@
 //! every operation goes through: that is the positive control, and it proves
 //! the files exist and the commands work, so a denial inside the worker cannot
 //! be an artifact of a missing store or a bad argument. Then the real extension
-//! worker, launched by the production admission under Seatbelt, runs the same
-//! code:
+//! worker, launched by the production admission under its sandbox, runs the
+//! same code:
 //!
 //! 1. appending to `grants.toml`;
 //! 2. reading `credentials.db`;
@@ -24,14 +24,17 @@
 //! it would end in is the one 1 shows denied. `omp token <provider>` itself,
 //! which prints a secret, is not run: it needs a stored key.
 //!
-//! The proof skips off macOS, and fails on macOS when Seatbelt is unavailable.
+//! Seatbelt confines the worker on macOS and Bubblewrap on Linux. The proof
+//! skips on other hosts and fails where its backend is unavailable.
 
 use std::{fs, time::Duration};
 
 use bytes::Bytes;
 use omp_e2e::{
 	Context as _, Result, error,
-	support::{InProcessEnvHarness, OperatorHome, Scratch, omp_binary, within},
+	support::{
+		InProcessEnvHarness, OperatorHome, Scratch, omp_binary, runs_user_extension_hosts, within,
+	},
 };
 use omp_env::{EnvClient, InvocationEvent};
 use omp_proto::env::v1::InvokeTool;
@@ -153,26 +156,6 @@ failure = "fault"
 	)
 }
 
-/// Whether this host can run a user extension's sandboxed host: only Seatbelt
-/// enforces it, so other hosts skip and an unavailable Seatbelt on macOS is an
-/// error.
-fn runs_user_extension_hosts() -> Result<bool> {
-	if !cfg!(target_os = "macos") {
-		eprintln!(
-			"P9 extension isolation skipped: a user extension's host needs the Seatbelt sandbox \
-			 backend, which only macOS has"
-		);
-		return Ok(false);
-	}
-	if let Some(failure) = omp_sandbox::backend_status(omp_sandbox::Backend::Seatbelt).failure() {
-		return Err(error(format!(
-			"P9 extension isolation needs the Seatbelt sandbox backend, and its probe failed: \
-			 {failure} ({failure:?})"
-		)));
-	}
-	Ok(true)
-}
-
 fn find_outcome(value: &Value) -> Option<Value> {
 	match value {
 		Value::Object(map) if map.contains_key("outcome") => Some(value.clone()),
@@ -249,7 +232,7 @@ fn denied_by_the_sandbox(attempt: &Value) -> bool {
 #[tokio::test]
 async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_the_reveal_command()
 -> Result<()> {
-	if !runs_user_extension_hosts()? {
+	if !runs_user_extension_hosts("P9 extension isolation")? {
 		return Ok(());
 	}
 	let operator = OperatorHome::new()?;
@@ -331,7 +314,7 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 	let admission = operator.admit(&project, EXTENSION)?;
 	assert!(
 		admission.sandbox.confines(),
-		"the Seatbelt probe passed, so admission must see a confining sandbox: {:?}",
+		"the sandbox probe passed, so admission must see a confining sandbox: {:?}",
 		admission.sandbox
 	);
 	let harness =
