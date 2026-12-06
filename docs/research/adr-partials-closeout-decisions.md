@@ -32,3 +32,12 @@ ADR 0075 (accepted with conditions):
 ADR 0043 (proposed):
 8. Ratify design Q18 (extension data supplying the argument vector). The ratification box is unticked (`docs/adr/0043-native-cli-integration.md:203-206`); the 2026-11-12 amendment lists the controls required first. Source: 0043-G6.
 9. Antigravity bridge prerequisite and the Claude Code licence question. Source: 0043-G1, G2.
+
+
+## Owner decision: ADR 0075 Linux boundary (2026-12-06)
+
+Decision: option 1, INHERITED FILE DESCRIPTOR. The owner chose this on 2026-12-06. Docker and gVisor are not to be used for the Linux extension host.
+
+Meaning: the Unix socket the sandboxed extension host needs is passed to it as an inherited fd, so Bubblewrap and Landlock do not need a Unix-socket path grant. Every other sandbox rule is unchanged. This is a proposed slice, not an accepted ADR change: ADR 0075 is not marked accepted by this decision.
+
+Status: decision recorded. Implementation NOT started in this run. The required changes and their evidence are in docs/research/adr0075-diagnosis.md, section 5.

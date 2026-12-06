@@ -46,3 +46,28 @@ Boundary judgement (mine, not a test result): a describe leaf returns backend me
 3. Run the two not-run checks on a macOS host. They are outside this slice.
 
 Ledger: no row changed by this report. The coordinator should update the 0075 row from this evidence.
+
+
+## 5. Owner decision and implementation status (2026-12-06)
+
+Owner decision: option 1, inherited file descriptor. No Docker, no gVisor. See docs/research/adr-partials-closeout-decisions.md.
+
+Status: NOT implemented. Nothing in the tree changes. What is known, and what is not:
+
+What exists today (verified by reads at the pin):
+- The host already receives its CONTROL socket as an inherited fd. A UnixStream pair is created, and pre_exec dup2s one end onto fd 3 (crates/envd/src/exthost/spawn.rs:549-550 and :614-630; env OMP_EXT_CONTROL_FD at :589).
+- The env socket still reaches the host by path. spawn.rs:547-551 canonicalizes it, :563-569 grants it as a write path and a Unix-socket path (allow_write, allow_unix_socket), and :591 exports OMP_EXT_ENV_SOCKET.
+- The child reads that path in crates/py/python/omp/env.py:690 and passes it to the native opener at :709.
+- The native opener takes a path and connects by path: crates/py/src/bindings.rs:4102-4125 (the cfg(unix) variant); the non-unix stub is at :4182.
+- Bubblewrap refuses the path grant (crates/sandbox/src/backends/bubblewrap.rs:32-36) and Landlock refuses it too (landlock.rs:65-69). Bubblewrap is documented to pass inherited descriptors through to the final exec (bubblewrap.rs:95).
+
+Required changes, in order (none verified by a run):
+1. Test first (failing): a Linux test that starts a sandboxed host under Bubblewrap with OMP_EXT_ENV_FD set and asserts the host completes an Environment DATA scope hello over that fd. Keep the existing deny tests for grants.toml and credentials.db writes, and check they still deny. The bwrap test file exists (crates/sandbox/tests/bubblewrap.rs); the P9 tests are macOS-only and cannot prove this.
+2. Parent (crates/envd/src/exthost/spawn.rs): connect to the env socket in the parent, and dup2 that connected fd to a stable descriptor in pre_exec, next to the control fd. Export OMP_EXT_ENV_FD.
+3. Native (crates/py/src/bindings.rs and the omp_env client): add an fd-taking variant of _open_environment_scope that wraps the inherited descriptor as a stream. The client constructor that takes a stream was NOT located; it has to be found in the env client crate before this is designed.
+4. Python (crates/py/python/omp/env.py:690-709): prefer OMP_EXT_ENV_FD, falling back to the path only in the trusted tier.
+5. Sandbox grants (spawn.rs:564-569): remove allow_write, allow_read and allow_unix_socket for the env socket in the sandboxed tier only after steps 2 to 4 pass. Leaving the path grant in place would let the child connect by path, so it must go in the same change.
+
+Boundary note for the owner: step 5 removes a path grant the sandboxed host had. That tightens the host's reach, and it is the rule the fd route replaces. It is the one place where the owner's instruction to keep every other sandbox rule could be read as covering it; I have not assumed it does.
+
+Not done, and why: steps 1 to 5 touch three crates and need several BuildBuddy iterations. The run that received the decision did not have the budget to finish them with verification. No PR was opened, because a PR with no implementation would not be a real slice.
