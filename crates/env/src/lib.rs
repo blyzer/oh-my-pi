@@ -9,6 +9,8 @@ mod admit;
 pub mod build_id;
 mod bundle;
 mod client;
+#[cfg(unix)]
+pub mod fd_pass;
 mod guard;
 pub mod partition;
 pub mod project_state;
