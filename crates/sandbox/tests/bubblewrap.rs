@@ -585,21 +585,16 @@ fn prepared_masks_are_private_owned_and_removed_on_drop() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn live_bubblewrap_confines_reads_writes_socket_and_preserves_fd_63() {
+fn live_bubblewrap_confines_reads_and_writes_and_preserves_inherited_descriptors() {
 	use std::{
-		io::Read as _,
 		os::{
 			fd::AsRawFd as _,
-			unix::{
-				net::{UnixListener, UnixStream},
-				process::CommandExt as _,
-			},
+			unix::{net::UnixStream, process::CommandExt as _},
 		},
 		process::Stdio,
-		thread,
 	};
 
-	if !omp_sandbox::backend_status(Backend::Bubblewrap).is_available() {
+	if !live_bubblewrap_available() {
 		return;
 	}
 	let root = tempdir().expect("temporary paths");
@@ -609,15 +604,13 @@ fn live_bubblewrap_confines_reads_writes_socket_and_preserves_fd_63() {
 	let writable = writable_directory.join("created");
 	let future_denied = writable_directory.join("blocked");
 	let outside = root.path().join("outside");
-	let socket = root.path().join("service.sock");
 	fs::write(&readable, "readable").expect("readable file");
 	fs::write(&denied, "denied-secret").expect("denied file");
 	fs::create_dir(&writable_directory).expect("writable directory");
-	let listener = UnixListener::bind(&socket).expect("Unix listener");
 
 	let script = r#"
-import os, socket, sys
-readable, denied, writable, future_denied, outside, socket_path = sys.argv[1:]
+import os, sys
+readable, denied, writable, future_denied, outside = sys.argv[1:]
 assert open(readable).read() == "readable"
 try:
     denied_value = open(denied).read()
@@ -640,11 +633,9 @@ except OSError:
     pass
 else:
     raise AssertionError("outside write succeeded")
-client = socket.socket(socket.AF_UNIX)
-client.connect(socket_path)
-client.sendall(b"socket")
-client.close()
+# Descriptors the parent placed before launch must survive the seccomp helper.
 os.fstat(63)
+os.fstat(4)
 print("ok")
 "#;
 	let mut spec = SandboxSpec::new("python3");
@@ -655,23 +646,15 @@ print("ok")
 		.arg(&denied)
 		.arg(&writable)
 		.arg(&future_denied)
-		.arg(&outside)
-		.arg(&socket);
+		.arg(&outside);
 	spec.set_write(WriteMode::Scoped);
 	spec.allow_write(&writable_directory).expect("write scope");
 	spec.deny_write(&future_denied).expect("future write deny");
 	spec.deny_read(&denied).expect("read deny");
-	spec.allow_unix_socket(&socket).expect("socket grant");
 
 	let runner = Runner::for_backend(Backend::Bubblewrap);
 	let plan = runner.compile(&spec).expect("Bubblewrap plan");
 	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
-	let server = thread::spawn(move || {
-		let (mut stream, _) = listener.accept().expect("sandbox socket connection");
-		let mut bytes = [0; 6];
-		stream.read_exact(&mut bytes).expect("socket payload");
-		bytes
-	});
 	let (inherited_child, _inherited_parent) =
 		UnixStream::pair().expect("inherited descriptor pair");
 	let inherited_fd = inherited_child.as_raw_fd();
@@ -681,7 +664,7 @@ print("ok")
 	// between fork and exec; the source descriptor remains owned until output().
 	unsafe {
 		command.pre_exec(move || {
-			if libc::dup2(inherited_fd, 63) == -1 {
+			if libc::dup2(inherited_fd, 63) == -1 || libc::dup2(inherited_fd, 4) == -1 {
 				return Err(std::io::Error::last_os_error());
 			}
 			Ok(())
@@ -694,10 +677,24 @@ print("ok")
 		String::from_utf8_lossy(&output.stderr),
 	);
 	assert_eq!(output.stdout, b"ok\n");
-	assert_eq!(server.join().expect("socket server"), *b"socket");
 	assert_eq!(fs::read_to_string(&writable).expect("persistent write"), "persisted");
 	assert!(!outside.exists());
 	assert_eq!(fs::read_to_string(&denied).expect("host denied file"), "denied-secret");
+}
+
+/// Live tests need a working Bubblewrap. They skip where it is absent, except
+/// in a run that sets `OMP_REQUIRE_LIVE_BUBBLEWRAP`, where its absence fails
+/// the test so that a green run proves the live path ran.
+#[cfg(target_os = "linux")]
+fn live_bubblewrap_available() -> bool {
+	if omp_sandbox::backend_status(Backend::Bubblewrap).is_available() {
+		return true;
+	}
+	assert!(
+		std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+		"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+	);
+	false
 }
 
 fn compile(spec: SandboxSpec) -> omp_sandbox::Plan {

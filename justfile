@@ -568,6 +568,13 @@ remote-license-check:
     command -v cargo-deny >/dev/null 2>&1 || cargo install --locked --version 0.20.2 cargo-deny
     cargo deny --locked check licenses sources
 
+# ADR 0075: run the live Bubblewrap tests on a BuildBuddy runner. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first, then fail rather than skip when it is unavailable.
+[group('remote')]
+remote-live-bubblewrap:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test bubblewrap live_bubblewrap 2>&1 | cat
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-envd --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
+
 # Build the release binary and package it as dist/omp-<sha>-aarch64-apple-darwin.{tar.gz,pkg,sha256} (macOS arm64).
 [group('release')]
 package-macos: build-release

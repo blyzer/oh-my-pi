@@ -1090,4 +1090,97 @@ mod tests {
 	fn a_source_already_on_a_target_number_is_not_clobbered() {
 		assert_eq!(run_placement(true), (String::from("c"), String::from("d")));
 	}
+
+	/// Live Bubblewrap tests skip where it is absent, except in a run that sets
+	/// `OMP_REQUIRE_LIVE_BUBBLEWRAP`, where its absence fails the test.
+	#[cfg(target_os = "linux")]
+	fn live_bubblewrap_available() -> bool {
+		if omp_sandbox::backend_status(Backend::Bubblewrap).is_available() {
+			return true;
+		}
+		assert!(
+			std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+			"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+		);
+		false
+	}
+
+	/// A sandboxed child with no socket path grant reaches its DATA endpoint
+	/// only by asking the parent's broker on descriptor 4 (ADR 0075).
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_host_dials_through_descriptor_four() {
+		use std::os::{
+			fd::AsRawFd,
+			unix::{net::UnixStream as StdStream, process::CommandExt},
+		};
+
+		use tokio::io::AsyncReadExt as _;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let root = tempfile::tempdir().expect("temporary root");
+		let endpoint = root.path().join("data.sock");
+		let listener = tokio::net::UnixListener::bind(&endpoint).expect("DATA listener");
+		let (requests, host_end) = UnixStream::pair().expect("dial pair");
+		let _broker = DialBroker::spawn(requests, endpoint.clone());
+		let host_end = host_end.into_std().expect("std dial end");
+		host_end.set_nonblocking(false).expect("blocking dial end");
+		let (_control_parent, control_child) = StdStream::pair().expect("control pair");
+
+		let script = r#"
+import errno, os, socket, sys
+dial = socket.socket(fileno=4)
+dial.sendall(b"D")
+status, descriptors, _, _ = socket.recv_fds(dial, 1, 1)
+assert status == b"\x00" and len(descriptors) == 1, (status, descriptors)
+data = socket.socket(fileno=descriptors[0])
+data.sendall(b"hello")
+path = sys.argv[1]
+visible = os.path.exists(path)
+try:
+    attempt = socket.socket(socket.AF_UNIX)
+    attempt.connect(path)
+except OSError as error:
+    outcome = errno.errorcode.get(error.errno, str(error.errno))
+else:
+    raise AssertionError("connected to the DATA socket by path")
+print("ok visible=%s path_connect=%s" % (visible, outcome))
+"#;
+		let mut sandbox = SandboxSpec::new("python3");
+		sandbox.arg("-c").arg(script).arg(&endpoint);
+		sandbox.set_network(NetworkMode::Disabled);
+		sandbox.set_degradation(DegradationPolicy::Reject);
+		let runner = Runner::for_backend(Backend::Bubblewrap);
+		let plan = runner
+			.compile(&sandbox)
+			.expect("Bubblewrap plan without a socket grant");
+		let prepared = runner.prepare(plan, &sandbox).expect("prepared Bubblewrap");
+		let mut command = prepared.command().expect("prepared command");
+		command.stdout(Stdio::piped()).stderr(Stdio::piped());
+		let (control_fd, dial_fd) = (control_child.as_raw_fd(), host_end.as_raw_fd());
+		// SAFETY: `place_inherited` makes only async-signal-safe calls.
+		unsafe {
+			command.pre_exec(move || place_inherited(control_fd, Some(dial_fd)));
+		}
+		let output = task::spawn_blocking(move || command.output())
+			.await
+			.expect("probe task")
+			.expect("launch the Bubblewrap probe");
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		assert!(
+			output.status.success() && stdout.starts_with("ok "),
+			"sandboxed dial probe failed: stdout={stdout} stderr={}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		eprintln!("dial probe: {}", stdout.trim());
+		let (mut server, _) = listener.accept().await.expect("brokered connection");
+		let mut bytes = [0_u8; 5];
+		server
+			.read_exact(&mut bytes)
+			.await
+			.expect("payload through the dialed descriptor");
+		assert_eq!(&bytes, b"hello");
+	}
 }
