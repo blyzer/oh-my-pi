@@ -1155,19 +1155,22 @@ mod tests {
 		host_end.set_nonblocking(false).expect("blocking dial end");
 		let (_control_parent, control_child) = StdStream::pair().expect("control pair");
 
+		// The strict filter denies getsockopt, getsockname, connect and sendto, so
+		// the probe names its socket parameters (no autodetection) and sends with
+		// sendmsg, which glibc's send() does not use.
 		let script = r#"
 import errno, os, socket, sys
-dial = socket.socket(fileno=4)
-dial.sendall(b"D")
+AF, ST = socket.AF_UNIX, socket.SOCK_STREAM
+dial = socket.socket(AF, ST, 0, fileno=4)
+dial.sendmsg([b"D"])
 status, descriptors, _, _ = socket.recv_fds(dial, 1, 1)
 assert status == b"\x00" and len(descriptors) == 1, (status, descriptors)
-data = socket.socket(fileno=descriptors[0])
-data.sendall(b"hello")
+data = socket.socket(AF, ST, 0, fileno=descriptors[0])
+data.sendmsg([b"hello"])
 path = sys.argv[1]
 visible = os.path.exists(path)
 try:
-    attempt = socket.socket(socket.AF_UNIX)
-    attempt.connect(path)
+    socket.socket(AF, ST, 0).connect(path)
 except OSError as error:
     outcome = errno.errorcode.get(error.errno, str(error.errno))
 else:
