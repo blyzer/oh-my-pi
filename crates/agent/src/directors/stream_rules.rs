@@ -1115,12 +1115,18 @@ mod tests {
 			for _ in 0..256 {
 				let mut decoder = StreamingJsonStrings::default();
 				let mut actual = Vec::new();
+				let mut current = String::new();
 				let bytes = document.as_bytes();
 				let mut offset = 0;
 				while offset < bytes.len() {
 					seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
 					let end = (offset + 1 + (seed as usize % 7)).min(bytes.len());
-					decoder.push(&bytes[offset..end], &mut actual);
+					decoder.push(&bytes[offset..end], &mut |chunk| {
+						current.push_str(chunk.text);
+						if chunk.ends_string {
+							actual.push(std::mem::take(&mut current));
+						}
+					});
 					offset = end;
 				}
 				assert_eq!(actual, expected, "document: {document}");
