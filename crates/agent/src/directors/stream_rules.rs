@@ -1104,6 +1104,40 @@ mod tests {
 	}
 
 	#[test]
+	fn json_string_decoder_is_invariant_under_fragment_splits() {
+		let documents = [
+			r#"["line\nnext","quote\"here","slash\\end"]"#,
+			r#"["\u0041\u03a9","\uD83D\uDE00","prefix\uD834\uDD1Esuffix"]"#,
+		];
+		let mut seed = 0x1234_5678_u32;
+		for document in documents {
+			let expected: Vec<String> = serde_json::from_str(document).unwrap();
+			for _ in 0..256 {
+				let mut decoder = StreamingJsonStrings::default();
+				let mut actual = Vec::new();
+				let bytes = document.as_bytes();
+				let mut offset = 0;
+				while offset < bytes.len() {
+					seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+					let end = (offset + 1 + (seed as usize % 7)).min(bytes.len());
+					decoder.push(&bytes[offset..end], &mut actual);
+					offset = end;
+				}
+				assert_eq!(actual, expected, "document: {document}");
+			}
+		}
+	}
+
+	#[test]
+	fn tool_argument_pattern_interrupts_before_call_ready() {
+		let mut watch = make_watch("forbidden", &["tool:edit"], &[], None, StreamRuleContext::Discard);
+		let source = StreamSource::ToolArgs { call_id: "call-1", tool: "edit" };
+		assert!(matches!(watch.fragment(fragment(0, source, br#"{"content":"forbid"#)), StreamVerdict::Pass));
+		let verdict = watch.fragment(fragment(0, source, br#"den "#));
+		assert!(matches!(verdict, StreamVerdict::Interrupt(_)), "must interrupt before call_ready");
+	}
+
+	#[test]
 	fn matches_across_text_fragments_and_interrupts_with_context_policy() {
 		let mut watch = make_watch("danger", &["text"], &[], None, StreamRuleContext::Keep);
 		assert!(matches!(
