@@ -40,6 +40,7 @@ use super::{
 		ControlAuthority, ControlAuthoritySnapshot, ControlConnectionIdentity, ControlHandle,
 		ControlProtocolError, ControlRuntime, ControlRuntimeError,
 	},
+	dial::DialBroker,
 };
 use crate::worker::HostKey;
 
@@ -47,6 +48,13 @@ use crate::worker::HostKey;
 pub const EXT_HOST_ARG: &str = "__omp-ext-host";
 /// Environment variable carrying the inherited CONTROL descriptor number.
 pub const CONTROL_FD_ENV: &str = "OMP_EXT_CONTROL_FD";
+/// Environment variable naming the inherited descriptor on which a host asks
+/// the parent for a DATA connection when its sandbox grants no socket path.
+pub const DIAL_FD_ENV: &str = "OMP_EXT_ENV_DIAL_FD";
+/// Fixed descriptor number of the dial socketpair end in the host.
+pub const DIAL_FD: nix::libc::c_int = 4;
+/// Fixed descriptor number of the CONTROL socketpair end in the host.
+const CONTROL_FD: nix::libc::c_int = 3;
 /// Environment variable carrying the extension-scoped DATA socket path.
 pub const ENV_SOCKET_ENV: &str = "OMP_EXT_ENV_SOCKET";
 /// Environment variable carrying the extension-private Python site tree.
@@ -123,6 +131,9 @@ pub struct SpawnedHost {
 	pub logs:     Receiver<HostLog>,
 	restart_spec: SpawnSpec,
 	sandbox:      Option<PreparedSandbox>,
+	/// Answers this host's DATA dial requests when its sandbox grants no socket
+	/// path; stopped when the host is dropped.
+	_dial_broker: Option<DialBroker>,
 }
 /// Live supervised child with its sole CONTROL pump and cancellation state.
 pub struct RunningHost {
@@ -137,6 +148,7 @@ pub struct RunningHost {
 	identity:     ControlConnectionIdentity,
 	snapshot:     ControlAuthoritySnapshot,
 	sandbox:      Option<PreparedSandbox>,
+	_dial_broker: Option<DialBroker>,
 }
 
 const fn cancellation_stops_child(outcome: &CancellationOutcome) -> bool {
@@ -178,7 +190,7 @@ impl SpawnedHost {
 		authority: Arc<dyn ControlAuthority>,
 		snapshot: &ControlAuthoritySnapshot,
 	) -> Result<RunningHost, RunningHostError> {
-		let Self { key, mut child, control, logs, restart_spec, sandbox } = self;
+		let Self { key, mut child, control, logs, restart_spec, sandbox, _dial_broker } = self;
 		let (runtime, handle) =
 			ControlRuntime::new(control, key.clone(), identity.clone(), authority);
 		let pump = tokio::spawn(runtime.serve());
@@ -217,6 +229,7 @@ impl SpawnedHost {
 			identity,
 			snapshot: snapshot.clone(),
 			sandbox,
+			_dial_broker,
 		})
 	}
 }
@@ -573,6 +586,53 @@ fn sandboxed_host_spec(
 	Ok(sandbox)
 }
 
+/// Places the CONTROL end on descriptor 3 and, when present, the dial end on
+/// descriptor 4, in the child between `fork` and `exec`.
+///
+/// Sources are first copied above every target, so a source that already holds
+/// a target's number is not overwritten before it is placed. The placed
+/// descriptors are not close-on-exec and are blocking: each end was registered
+/// with tokio in the parent, and its file description carries `O_NONBLOCK`,
+/// but the host reads them synchronously.
+///
+/// Only async-signal-safe calls are made, as required after `fork`.
+#[cfg(unix)]
+fn place_inherited(control: nix::libc::c_int, dial: Option<nix::libc::c_int>) -> io::Result<()> {
+	fn stage(source: nix::libc::c_int) -> io::Result<nix::libc::c_int> {
+		// SAFETY: `fcntl` with `F_DUPFD_CLOEXEC` only reads `source` and returns a
+		// new descriptor number or -1.
+		let staged = unsafe { nix::libc::fcntl(source, nix::libc::F_DUPFD_CLOEXEC, 10) };
+		if staged == -1 {
+			Err(io::Error::last_os_error())
+		} else {
+			Ok(staged)
+		}
+	}
+	fn place(staged: nix::libc::c_int, target: nix::libc::c_int) -> io::Result<()> {
+		// SAFETY: `dup2` and `fcntl` operate on descriptors this process owns;
+		// `dup2` leaves `target` without close-on-exec.
+		unsafe {
+			if nix::libc::dup2(staged, target) == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			let status = nix::libc::fcntl(target, nix::libc::F_GETFL);
+			if status == -1
+				|| nix::libc::fcntl(target, nix::libc::F_SETFL, status & !nix::libc::O_NONBLOCK) == -1
+			{
+				return Err(io::Error::last_os_error());
+			}
+		}
+		Ok(())
+	}
+	let control = stage(control)?;
+	let dial = dial.map(stage).transpose()?;
+	place(control, CONTROL_FD)?;
+	if let Some(dial) = dial {
+		place(dial, DIAL_FD)?;
+	}
+	Ok(())
+}
+
 /// Spawns one isolated extension host with CONTROL on descriptor three.
 #[tracing::instrument(
 	level = "debug",
@@ -595,9 +655,11 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 	} else {
 		spec.env_socket.clone()
 	};
+	let mut dial_transport = false;
 	let sandbox_launch = match spec.key.tier().as_str() {
 		"sandboxed" => {
 			let runner = Runner::native_command()?;
+			dial_transport = runner.backend().rejects_unix_socket_path_grants();
 			let sandbox = sandboxed_host_spec(&spec, &env_socket, runner.backend())?;
 			let plan = runner.compile(&sandbox)?;
 			Some(runner.prepare(plan, &sandbox)?)
@@ -636,6 +698,23 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
 		.kill_on_drop(true);
+	// A host that may not name the DATA socket gets a descriptor to dial through
+	// and no path; every other host keeps the path and no descriptor.
+	if dial_transport {
+		command
+			.env_remove(ENV_SOCKET_ENV)
+			.env(DIAL_FD_ENV, DIAL_FD.to_string());
+	} else {
+		command.env_remove(DIAL_FD_ENV);
+	}
+	let dial_ends = if dial_transport {
+		Some(UnixStream::pair()?)
+	} else {
+		None
+	};
+	let dial_fd = dial_ends
+		.as_ref()
+		.map(|(_, host_end)| fd::AsRawFd::as_raw_fd(host_end));
 	if let Some(entry_path) = &spec.entry_path {
 		command.env(ENTRY_PATH_ENV, entry_path);
 	} else {
@@ -658,30 +737,17 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 				if nix::libc::setpgid(0, 0) == -1 {
 					return Err(io::Error::last_os_error());
 				}
-				if nix::libc::dup2(fd, 3) == -1 {
-					return Err(io::Error::last_os_error());
-				}
-				let flags = nix::libc::fcntl(3, nix::libc::F_GETFD);
-				if flags == -1
-					|| nix::libc::fcntl(3, nix::libc::F_SETFD, flags & !nix::libc::FD_CLOEXEC) == -1
-				{
-					return Err(io::Error::last_os_error());
-				}
-				// The socketpair end was registered with tokio in the parent and
-				// carries O_NONBLOCK on its file description; the child's codec
-				// reads synchronously and must see a blocking descriptor.
-				let status = nix::libc::fcntl(3, nix::libc::F_GETFL);
-				if status == -1
-					|| nix::libc::fcntl(3, nix::libc::F_SETFL, status & !nix::libc::O_NONBLOCK) == -1
-				{
-					return Err(io::Error::last_os_error());
-				}
-				Ok(())
+				place_inherited(fd, dial_fd)
 			});
 		}
 	}
 	let mut child = command.spawn().map_err(SpawnError::Spawn)?;
 	drop(child_control);
+	// The host owns its end now; the parent keeps only the request side.
+	let dial_broker = dial_ends.map(|(requests, host_end)| {
+		drop(host_end);
+		DialBroker::spawn(requests, env_socket.clone())
+	});
 	let (logs_tx, logs) = flume::unbounded();
 	let extension_id = spec.key.extension().clone();
 	let host_generation = spec.host_generation;
@@ -711,6 +777,7 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 		logs,
 		restart_spec,
 		sandbox: sandbox_launch,
+		_dial_broker: dial_broker,
 	})
 }
 
@@ -961,5 +1028,66 @@ mod tests {
 			"Seatbelt must keep the exact socket grant for the Environment DATA socket"
 		);
 		assert!(plan.enforced().contains(Capability::FsWriteScope));
+	}
+
+	#[cfg(unix)]
+	fn read_all(stream: std::os::unix::net::UnixStream) -> String {
+		use std::io::Read;
+
+		let mut bytes = String::new();
+		let mut stream = stream;
+		stream
+			.read_to_string(&mut bytes)
+			.expect("read the child's output");
+		bytes
+	}
+
+	/// Runs a shell that writes `c` to descriptor 3 and `d` to descriptor 4,
+	/// with the descriptors placed by `place_inherited`. `swap` first moves the
+	/// two sources onto each other's target numbers, the collision the helper
+	/// exists to survive.
+	#[cfg(unix)]
+	fn run_placement(swap: bool) -> (String, String) {
+		use std::{
+			os::{
+				fd::AsRawFd,
+				unix::{net::UnixStream as StdStream, process::CommandExt},
+			},
+			process::Command,
+		};
+
+		let (control_parent, control_child) = StdStream::pair().expect("control pair");
+		let (dial_parent, dial_child) = StdStream::pair().expect("dial pair");
+		let (control_fd, dial_fd) = (control_child.as_raw_fd(), dial_child.as_raw_fd());
+		let mut command = Command::new("/bin/sh");
+		command.arg("-c").arg("printf c >&3; printf d >&4");
+		// SAFETY: the closure makes only async-signal-safe calls.
+		unsafe {
+			command.pre_exec(move || {
+				if swap {
+					if nix::libc::dup2(control_fd, 4) == -1 || nix::libc::dup2(dial_fd, 3) == -1 {
+						return Err(io::Error::last_os_error());
+					}
+					return place_inherited(4, Some(3));
+				}
+				place_inherited(control_fd, Some(dial_fd))
+			});
+		}
+		let status = command.status().expect("spawn the placement probe");
+		assert!(status.success(), "the child must find descriptors 3 and 4 open");
+		drop((control_child, dial_child));
+		(read_all(control_parent), read_all(dial_parent))
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn inherited_descriptors_reach_their_fixed_numbers() {
+		assert_eq!(run_placement(false), (String::from("c"), String::from("d")));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_source_already_on_a_target_number_is_not_clobbered() {
+		assert_eq!(run_placement(true), (String::from("c"), String::from("d")));
 	}
 }
