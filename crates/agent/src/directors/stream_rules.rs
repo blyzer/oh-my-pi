@@ -652,7 +652,7 @@ impl StreamingJsonStrings {
 	}
 
 	fn begin_escape(&mut self) -> Result<(), ()> {
-		if self.carry_len != 0 || self.high.is_some() {
+		if self.carry_len != 0 {
 			return Err(());
 		}
 		self.escape = Escape::Start;
