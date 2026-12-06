@@ -542,8 +542,7 @@ jobs:
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "20";' 'Acquire::https::Timeout "20";' \
             | sudo tee /etc/apt/apt.conf.d/99-fail-fast >/dev/null
           sudo apt-get update
-          # bubblewrap confines a user extension's host in the P9 sandbox proofs (ADR 0075).
-          sudo apt-get install --no-install-recommends -y bubblewrap pipx zstd
+          sudo apt-get install --no-install-recommends -y pipx zstd
           command -v uv >/dev/null || pipx install uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -651,7 +650,8 @@ jobs:
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "20";' 'Acquire::https::Timeout "20";' \
             | sudo tee /etc/apt/apt.conf.d/99-fail-fast >/dev/null
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y pipx zstd
+          # bubblewrap confines a user extension's host in the P9 sandbox proofs (ADR 0075).
+          sudo apt-get install --no-install-recommends -y bubblewrap pipx zstd
           command -v uv >/dev/null || pipx install uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
