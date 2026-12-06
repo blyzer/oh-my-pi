@@ -100,7 +100,7 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 - Protocol: `crates/tui/src/slots.rs` (block states, `Mode::{Mutable, AppendOnly}`, `ResizePolicy::{Preserve, Append, Rebuild}`); chat projection `crates/chat/src/transcript.rs`; laws in `crates/tui/tests/{elastic_props,seal_rebuild}.rs`.
 - Specification: `docs/adr/0034/ElasticSlots.tla` (+ PlusCal and `.cfg`), mirrored in `elastic/proof`.
 - Not done: the 'Viewport geometry (cutover plan)' (full card to compact card to pulse row to hidden). The ADR also says there is no user-selectable resize scrollback mode, but `CL_RESIZE_POLICY` (`crates/chat/src/settings.rs`, default `Rebuild`) is an archived, user-visible setting wired in `crates/app/src/chat_cmd.rs`. Owner decision: execute the cutover or revise the ADR.
-- Unverified: no TLC invocation found in `justfile`, `scripts` or `.github/workflows`, so the 'model-check first' rule has no automated gate.
+- TLC runs in CI: the `tla_model` job (`.github/workflows/ci.yml`) runs `scripts/check-tla-models.sh` on a pinned, SHA-256-verified jar. It is not a required check yet, so the 'model-check first' rule is gated informationally only. Amended 2026-12-06.
 
 ## References
 

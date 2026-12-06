@@ -2890,6 +2890,12 @@ impl<C: Inference> Kernel<C> {
 								}),
 							)?;
 						}
+						// The projection applies at `call_ready`, which looks the tool up by
+						// this same provider name.
+						let projects_match_text = self
+							.dispatcher
+							.registry()
+							.projects_stream_match_text(name.as_str());
 						pending.insert(index, StreamingCall {
 							entry,
 							sid,
@@ -2899,6 +2905,7 @@ impl<C: Inference> Kernel<C> {
 							raw_args: String::new(),
 							refused,
 							deferred,
+							projects_match_text,
 						});
 					},
 					ChatEvent::ToolArgumentsDelta { index, bytes } => {
@@ -2921,13 +2928,16 @@ impl<C: Inference> Kernel<C> {
 						)?;
 						call.raw_args.push_str(fragment);
 						call.prepared.arg_delta(fragment);
-						if let Some((owner, interrupt)) = inspect_stream_fragment(
-							&mut watchers,
-							StreamFragment { index, source, bytes: &bytes },
-							&mut stream_effects,
-							redirect_cap_reached,
-							&mut cap_notice_sent,
-						) {
+						// A projecting tool is matched at `call_ready` over its authored
+						// text; its raw fragments would match text the projection omits.
+						if !call.projects_match_text
+							&& let Some((owner, interrupt)) = inspect_stream_fragment(
+								&mut watchers,
+								StreamFragment { index, source, bytes: &bytes },
+								&mut stream_effects,
+								redirect_cap_reached,
+								&mut cap_notice_sent,
+							) {
 							return Ok(Fold::Redirect(owner, interrupt));
 						}
 						let abort_invalid_edit = call.refused.is_none()
@@ -4034,18 +4044,21 @@ struct WireView {
 }
 
 struct StreamingCall {
-	entry:    EntryId,
-	sid:      u32,
-	identity: ToolIdentity,
-	call_id:  Str,
-	prepared: PreparedCall,
-	raw_args: String,
+	entry:               EntryId,
+	sid:                 u32,
+	identity:            ToolIdentity,
+	call_id:             Str,
+	prepared:            PreparedCall,
+	raw_args:            String,
 	/// Roster refusal decided when the call was named; the placeholder in
 	/// `prepared` never opened an execution unit.
-	refused:  Option<RosterDenial>,
+	refused:             Option<RosterDenial>,
 	/// The roster checks this call's committed arguments first; `prepared`
 	/// is an inert placeholder until they pass.
-	deferred: bool,
+	deferred:            bool,
+	/// The tool declares an authored-text projection, so stream observers see
+	/// the call only at `call_ready`, never its raw argument fragments.
+	projects_match_text: bool,
 }
 
 struct IndexedPreparedCall {
