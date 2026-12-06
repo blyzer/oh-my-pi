@@ -101,6 +101,13 @@ No, as long as the lines below hold. Each is a place a shortcut would loosen, an
 
 **Needs an owner answer, not a loosening:** whether the BuildBuddy Linux runners can run Bubblewrap at all (unprivileged user namespaces). If not, the widened gate errors and the live proof cannot run in CI. Skipping would loosen the gate, so the options are a runner change or a Linux host in the proof matrix.
 
+**Probe result, 2026-12-06 (answers the question above; one temporary remote recipe, not committed).** Run on a BuildBuddy remote Linux runner against commit `54ee93e8b8`, invocation `https://app.buildbuddy.io/invocation/88c35eb3-58eb-4866-9bfe-925a99a2fcf9`, exit 0:
+
+- Unprivileged user namespaces work. The runner user is uid 1001 (`buildbuddy`), kernel 5.15.0, `max_user_namespaces` is 66897, there is no `unprivileged_userns_clone` or AppArmor restriction knob, and `unshare --user --map-root-user id` printed `uid=0(root)` with rc 0.
+- The `bwrap` binary is not installed on the runner (`command -v bwrap` rc 1, `bwrap --version` rc 127). So the kernel allows what Bubblewrap needs, but the live Bubblewrap proof has nothing to run until the binary is present. Whether it can be installed on the runner (passwordless `sudo`, package source) is **UNVERIFIED**; the probe did not try.
+- Consequence for the plan: the compile-only tests (`sandboxed_host_spec_compiles_on_bubblewrap`, the `Backend` invariant) need no `bwrap` and run on the runner as they are. The live fd-4 test and the widened e2e gates do need `bwrap`. The gates must still error when it is missing; the fix is to provide the binary on the runner, not to skip.
+
+
 ### UNVERIFIED
 
 - U1: Bubblewrap keeps fd 4 across `--unshare-all` and the seccomp helper exec (`bubblewrap.rs:94-97`, `:210-216`). The only live test for this (`tests/bubblewrap.rs:588`) looks stale; see section 2.
