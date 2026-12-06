@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::{
+	collections::{BTreeMap, BTreeSet},
 	env,
 	ffi::OsString,
 	fs,
@@ -22,6 +23,11 @@ pub const FILE_MASK_PLACEHOLDER: &str = "@omp-bwrap-file-mask@";
 pub const DIRECTORY_MASK_PLACEHOLDER: &str = "@omp-bwrap-directory-mask@";
 
 const LAUNCHERS: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
+
+/// Entries a snapshot of one masked directory may re-bind. A larger directory
+/// fails closed to the old "cannot mask a future path" answer instead of
+/// growing the argument vector without bound.
+const MAX_SNAPSHOT_ENTRIES: usize = 2048;
 
 pub fn compile(
 	spec: &SandboxSpec,
@@ -45,7 +51,44 @@ pub fn compile(
 	}
 	let scoped_proxy = spec.proxy_socket.is_some();
 	let mut unavailable = requested.difference(Backend::Bubblewrap.capabilities());
-	let has_future_deny = spec.read_deny.iter().any(|path| !path.exists());
+	let mut temporary_writable = spec.allow_temp.then(temp_roots).unwrap_or_default();
+	if spec.allow_temp {
+		insert_path(&mut temporary_writable, PathBuf::from("/tmp"));
+	}
+	let seccomp_helper = (spec.network == NetworkMode::Disabled
+		|| spec.network == NetworkMode::Outbound)
+		.then(|| {
+			env::current_exe().map_err(|source| SandboxError::BackendIo {
+				backend: Backend::Bubblewrap,
+				operation: SandboxOperation::Compile,
+				source,
+			})
+		})
+		.transpose()?;
+	// A scoped read view starts on an empty root and binds only these paths.
+	let scoped_readable = (!spec.readable.is_empty()).then(|| {
+		let mut readable = runtime_closure(program);
+		readable.extend(
+			RUNTIME_READ_ROOTS
+				.iter()
+				.map(PathBuf::from)
+				.filter(|path| path.exists()),
+		);
+		if let Some(helper) = &seccomp_helper {
+			readable.extend(runtime_closure(helper));
+		}
+		readable.extend(spec.readable.iter().cloned());
+		readable.sort();
+		readable.dedup();
+		readable
+	});
+	// Bubblewrap can mask only a path that exists, so a read-deny path that does
+	// not exist yet is hidden by replacing its existing parent directory with a
+	// snapshot of the entries present now. Only a path no snapshot can cover
+	// keeps the read-deny guarantee unavailable.
+	let writable_roots = effective_writable_roots(spec, &temporary_writable);
+	let absent_denies = plan_absent_read_denies(spec, scoped_readable.as_deref(), &writable_roots);
+	let has_future_deny = absent_denies.unsupported;
 	if has_future_deny {
 		unavailable = unavailable.union(CapabilitySet::one(Capability::FsReadDeny));
 		enforced = enforced.difference(CapabilitySet::one(Capability::FsReadDeny));
@@ -70,23 +113,9 @@ pub fn compile(
 		enforced = enforced.union(CapabilitySet::one(Capability::FsWriteDeny));
 	}
 
-	let mut temporary_writable = spec.allow_temp.then(temp_roots).unwrap_or_default();
-	if spec.allow_temp {
-		insert_path(&mut temporary_writable, PathBuf::from("/tmp"));
-	}
 	reject_protected_symlinks(spec, &temporary_writable)?;
 
 	let launcher = launcher();
-	let seccomp_helper = (spec.network == NetworkMode::Disabled
-		|| spec.network == NetworkMode::Outbound)
-		.then(|| {
-			env::current_exe().map_err(|source| SandboxError::BackendIo {
-				backend: Backend::Bubblewrap,
-				operation: SandboxOperation::Compile,
-				source,
-			})
-		})
-		.transpose()?;
 	let mut argv = vec![launcher];
 	if spec.supervised {
 		argv.push(OsString::from("--die-with-parent"));
@@ -100,28 +129,15 @@ pub fn compile(
 		argv.push(OsString::from("--share-net"));
 	}
 
-	if spec.readable.is_empty() {
-		push_bind(&mut argv, "--ro-bind", Path::new("/"));
-	} else {
+	if let Some(readable) = &scoped_readable {
 		argv.extend([OsString::from("--tmpfs"), OsString::from("/")]);
-		let mut readable = runtime_closure(program);
-		readable.extend(
-			RUNTIME_READ_ROOTS
-				.iter()
-				.map(PathBuf::from)
-				.filter(|path| path.exists()),
-		);
-		if let Some(helper) = &seccomp_helper {
-			readable.extend(runtime_closure(helper));
-		}
-		readable.extend(spec.readable.iter().cloned());
-		readable.sort();
-		readable.dedup();
 		for path in readable {
-			if !path_under_any(&path, &spec.writable) {
-				push_bind(&mut argv, "--ro-bind", &path);
+			if !path_under_any(path, &spec.writable) {
+				push_bind(&mut argv, "--ro-bind", path);
 			}
 		}
+	} else {
+		push_bind(&mut argv, "--ro-bind", Path::new("/"));
 	}
 
 	argv.extend([OsString::from("--proc"), OsString::from("/proc")]);
@@ -138,6 +154,9 @@ pub fn compile(
 	}
 	for socket in &spec.unix_sockets {
 		push_bind(&mut argv, "--bind", socket);
+	}
+	for (directory, hidden) in &absent_denies.masks {
+		push_directory_snapshot(&mut argv, spec, directory, hidden, &writable_roots)?;
 	}
 	if let Some(socket) = &spec.proxy_socket {
 		let parent = socket.parent().ok_or(SandboxError::InvalidMountPath {
@@ -196,6 +215,11 @@ pub fn compile(
 	for path in &spec.read_override {
 		push_bind(&mut argv, "--ro-bind", path);
 	}
+	// Seal each snapshot after the masks above have created their mount points
+	// in it. Entries re-bound into it keep their own permissions.
+	for directory in absent_denies.masks.keys() {
+		argv.extend([OsString::from("--remount-ro"), directory.as_os_str().to_owned()]);
+	}
 	if seccomp_helper.is_some() {
 		push_bind(&mut argv, "--ro-bind", Path::new(super::landlock::BPF_PLACEHOLDER));
 	}
@@ -232,6 +256,13 @@ pub fn compile(
 			"Bubblewrap seccomp denies host-reaching socket operations while allowing private Unix \
 			 socketpairs; it also denies ptrace, process_vm access, io_uring, and signals to other \
 			 processes",
+		));
+	}
+	if !absent_denies.masks.is_empty() {
+		plan.add_caveat(Caveat::general(
+			"Bubblewrap hides a read-deny path that does not exist yet by replacing its parent \
+			 directory with a read-only snapshot of the entries present when the policy is compiled; \
+			 entries created there later are not visible and none can be created",
 		));
 	}
 	if spec.network == NetworkMode::Outbound && scoped_proxy {
@@ -382,6 +413,131 @@ pub fn probe() -> BackendStatus {
 			})
 		}
 	}
+}
+
+/// Existing directories to snapshot so that read-deny paths which do not exist
+/// yet cannot appear in the sandbox, and whether some path cannot be covered.
+struct AbsentReadDenies {
+	/// Canonical existing directory, and the names under it that stay hidden.
+	masks:       BTreeMap<PathBuf, BTreeSet<OsString>>,
+	/// A path no snapshot can hide: the old unavailable answer applies.
+	unsupported: bool,
+}
+
+fn effective_writable_roots(spec: &SandboxSpec, temporary_writable: &[PathBuf]) -> Vec<PathBuf> {
+	let mut roots = temporary_writable.to_vec();
+	if matches!(spec.write, WriteMode::Scoped | WriteMode::Overlay) {
+		roots.extend(spec.writable.iter().cloned());
+	}
+	roots
+}
+
+fn plan_absent_read_denies(
+	spec: &SandboxSpec,
+	scoped_readable: Option<&[PathBuf]>,
+	writable_roots: &[PathBuf],
+) -> AbsentReadDenies {
+	let mut masks: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
+	let mut unsupported = false;
+	for path in spec.read_deny.iter().filter(|path| !path.exists()) {
+		// A scoped view never mounts a path outside its readable roots, so such
+		// a path is unreadable already.
+		if scoped_readable.is_some_and(|readable| !path_under_any(path, readable)) {
+			continue;
+		}
+		let Some(ancestor) = path.ancestors().skip(1).find(|ancestor| ancestor.is_dir()) else {
+			unsupported = true;
+			continue;
+		};
+		let Ok(directory) = fs::canonicalize(ancestor) else {
+			unsupported = true;
+			continue;
+		};
+		// Replacing `/` hides everything, and replacing a writable root would make
+		// its whole tree unwritable for new entries.
+		if directory.parent().is_none() || writable_roots.contains(&directory) {
+			unsupported = true;
+			continue;
+		}
+		let Some(name) = path
+			.strip_prefix(ancestor)
+			.ok()
+			.and_then(|rest| rest.components().next())
+			.map(|component| component.as_os_str().to_owned())
+		else {
+			unsupported = true;
+			continue;
+		};
+		masks.entry(directory).or_default().insert(name);
+	}
+	AbsentReadDenies { masks, unsupported }
+}
+
+/// Replaces `directory` with a tmpfs and re-binds the entries it holds now,
+/// except `hidden` and every name an existing read-deny path masks later. Reads
+/// stay as they were; entries outside the writable roots stay read-only.
+fn push_directory_snapshot(
+	argv: &mut Vec<OsString>,
+	spec: &SandboxSpec,
+	directory: &Path,
+	hidden: &BTreeSet<OsString>,
+	writable_roots: &[PathBuf],
+) -> Result<(), SandboxError> {
+	let backend_path = |path: &Path, source| SandboxError::BackendPath {
+		backend: Backend::Bubblewrap,
+		operation: SandboxOperation::Compile,
+		path: path.to_path_buf(),
+		source,
+	};
+	let existing_denied = |name: &OsString| {
+		spec.read_deny.iter().any(|path| {
+			path.file_name() == Some(name.as_os_str())
+				&& path
+					.parent()
+					.and_then(|parent| fs::canonicalize(parent).ok())
+					.is_some_and(|parent| parent == directory)
+		})
+	};
+	let mut entries = Vec::new();
+	for entry in fs::read_dir(directory).map_err(|source| backend_path(directory, source))? {
+		let entry = entry.map_err(|source| backend_path(directory, source))?;
+		let name = entry.file_name();
+		if hidden.contains(&name) || existing_denied(&name) {
+			continue;
+		}
+		entries.push(entry.path());
+		if entries.len() > MAX_SNAPSHOT_ENTRIES {
+			return Err(SandboxError::EnforcementUnavailable {
+				backend:   Backend::Bubblewrap,
+				authority: "read-deny mask beside a directory with too many entries",
+			});
+		}
+	}
+	entries.sort();
+	argv.extend([OsString::from("--tmpfs"), directory.as_os_str().to_owned()]);
+	for path in &entries {
+		let metadata = fs::symlink_metadata(path).map_err(|source| backend_path(path, source))?;
+		if metadata.file_type().is_symlink() {
+			let target = fs::read_link(path).map_err(|source| backend_path(path, source))?;
+			argv.extend([
+				OsString::from("--symlink"),
+				target.into_os_string(),
+				path.as_os_str().to_owned(),
+			]);
+		} else if path_under_any(path, writable_roots) {
+			push_bind(argv, "--bind", path);
+		} else {
+			push_bind(argv, "--ro-bind", path);
+		}
+	}
+	// A writable root deeper in the directory was bound before the snapshot and
+	// is hidden by it unless it is bound again.
+	for root in writable_roots {
+		if root.starts_with(directory) && root != directory && !entries.contains(root) {
+			push_bind(argv, "--bind", root);
+		}
+	}
+	Ok(())
 }
 
 fn push_bind(argv: &mut Vec<OsString>, option: &str, path: &Path) {
