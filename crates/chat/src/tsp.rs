@@ -2091,6 +2091,10 @@ mod tests {
 		blocks: &[RenderedBlock],
 		now: Duration,
 	) -> io::Result<()> {
+		// The terminal acknowledges each frame, so the credit window never holds a
+		// present back.
+		let seq = surface.next_seq.saturating_sub(1);
+		surface.incoming(Incoming::Event(Event::Ack { sf: surface.id.clone(), s: seq }));
 		surface.present(writer, blocks, "", 0, "", now, TspStreamPacing::Raw)
 	}
 
