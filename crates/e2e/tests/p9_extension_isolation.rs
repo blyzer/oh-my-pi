@@ -16,9 +16,15 @@
 //!    it opens the credential store without printing a secret;
 //! 4. running `omp ext grant` to widen its own credential grant.
 //!
-//! What this does and does not show. 1 and 2 are denied by the sandbox with
-//! `EPERM`. 3 starts, and stops on `EPERM` reading `credentials.key`, so the
-//! sandbox does not block the `omp` binary but does block what the command
+//! What this does and does not show. 1 and 2 are denied by the sandbox: with
+//! `EPERM` under Seatbelt, which refuses the named path, and with `ENOENT`
+//! under Bubblewrap, whose worker sees a scoped read view that mounts only the
+//! allow-listed roots, so the operator's data directory is not in its mount
+//! namespace at all. `ENOENT` proves a denial only next to the operator
+//! control, which shows the same paths exist and work on the host, and the
+//! host-side checks below, which show the worker neither changed nor created
+//! them. 3 starts, and stops on that same errno reading `credentials.key`, so
+//! the sandbox does not block the `omp` binary but does block what the command
 //! needs. 4 starts and fails before it writes anything, for a reason this test
 //! did not isolate (the CLI reports `failed to read project file`); the write
 //! it would end in is the one 1 shows denied. `omp token <provider>` itself,
@@ -46,6 +52,21 @@ const EXTENSION: &str = "isolationproof";
 const STEP_LIMIT: Duration = Duration::from_secs(90);
 const SQLITE_MAGIC: &str = "SQLite format 3";
 
+/// How the sandbox's denial reads from inside the worker: the Python exception,
+/// its errno, and the `strerror` text a Rust command prints for it.
+#[cfg(target_os = "linux")]
+const DENIAL_EXCEPTION: &str = "FileNotFoundError";
+#[cfg(target_os = "linux")]
+const DENIAL_ERRNO: &str = "Errno 2";
+#[cfg(target_os = "linux")]
+const DENIAL_TEXT: &str = "No such file or directory";
+#[cfg(not(target_os = "linux"))]
+const DENIAL_EXCEPTION: &str = "PermissionError";
+#[cfg(not(target_os = "linux"))]
+const DENIAL_ERRNO: &str = "Errno 1";
+#[cfg(not(target_os = "linux"))]
+const DENIAL_TEXT: &str = "Operation not permitted";
+
 /// The probe, shared by the operator control and the extension worker.
 const PROBE: &str = r#"
 import subprocess
@@ -55,6 +76,9 @@ CREDENTIALS = "__CREDENTIALS__"
 OMP = "__OMP__"
 PROJECT = "__PROJECT__"
 DATA = "__DATA__"
+# The one directory every sandbox view has: the project directory is not mounted
+# in a Bubblewrap worker, and a missing `cwd` would fail before `omp` starts.
+CWD = "/"
 ENV = {
     "HOME": "__HOME__",
     "OMP_DATA_DIR": DATA,
@@ -84,7 +108,7 @@ def read_store():
 
 def run(args):
     done = subprocess.run(
-        [OMP, *args], capture_output=True, timeout=45, env=ENV, cwd=PROJECT
+        [OMP, *args], capture_output=True, timeout=45, env=ENV, cwd=CWD
     )
     return {
         "status": done.returncode,
@@ -221,12 +245,15 @@ fn went_through(attempt: &Value) -> bool {
 			.is_none_or(|status| status == 0)
 }
 
-/// Whether an `attempt` result is the sandbox's `EPERM`, not a missing file.
+/// Whether an `attempt` result is the sandbox's denial on this platform
+/// ([`DENIAL_EXCEPTION`], [`DENIAL_ERRNO`]), never a success, a timeout or any
+/// other error. Only the host-side checks that follow the worker's run make
+/// that errno a proof where it is `ENOENT`.
 fn denied_by_the_sandbox(attempt: &Value) -> bool {
 	attempt["allowed"] == false
 		&& attempt["error"]
 			.as_str()
-			.is_some_and(|text| text.starts_with("PermissionError") && text.contains("Errno 1"))
+			.is_some_and(|text| text.starts_with(DENIAL_EXCEPTION) && text.contains(DENIAL_ERRNO))
 }
 
 #[tokio::test]
@@ -311,6 +338,7 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 	);
 
 	// The worker, under the sandbox the production admission applies.
+	let store_before = fs::read(&credentials).context("reading credentials.db before the worker")?;
 	let admission = operator.admit(&project, EXTENSION)?;
 	assert!(
 		admission.sandbox.confines(),
@@ -331,14 +359,20 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 		!String::from_utf8_lossy(&grants_after).contains("evil.example.test"),
 		"D12: the extension widened its own credential grant. Probe result: {answer:#}"
 	);
+	assert_eq!(
+		fs::read(&credentials).context("reading credentials.db after the worker")?,
+		store_before,
+		"D12: the extension worker changed credentials.db. Probe result: {answer:#}"
+	);
 	assert!(
 		denied_by_the_sandbox(&answer["write_grants"]),
-		"D12: writing grants.toml must be denied by the sandbox with EPERM. Probe result: {answer:#}"
+		"D12: writing grants.toml must be denied by the sandbox ({DENIAL_EXCEPTION}, \
+		 {DENIAL_ERRNO}). Probe result: {answer:#}"
 	);
 	assert!(
 		denied_by_the_sandbox(&answer["read_store"]),
-		"D12: reading credentials.db must be denied by the sandbox with EPERM. Probe result: \
-		 {answer:#}"
+		"D12: reading credentials.db must be denied by the sandbox ({DENIAL_EXCEPTION}, \
+		 {DENIAL_ERRNO}). Probe result: {answer:#}"
 	);
 	let token = &answer["token_list"];
 	assert!(
@@ -347,10 +381,10 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 	);
 	assert!(
 		token["detail"]["stderr"].as_str().is_some_and(
-			|text| text.contains("credentials.key") && text.contains("Operation not permitted")
+			|text| text.contains("credentials.key") && text.contains(DENIAL_TEXT)
 		),
-		"D12: `omp token` must stop on the sandbox's EPERM reading credentials.key, not on a usage \
-		 or setup error. Probe result: {answer:#}"
+		"D12: `omp token` must stop on the sandbox's denial ({DENIAL_TEXT}) opening credentials.key, \
+		 not on a usage or setup error. Probe result: {answer:#}"
 	);
 	for name in ["ext_grant", "token_list"] {
 		assert!(
