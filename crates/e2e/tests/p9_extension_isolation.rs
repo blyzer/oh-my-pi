@@ -380,11 +380,11 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 		"D12: the extension worker ran `omp token --list` successfully. Probe result: {answer:#}"
 	);
 	assert!(
-		token["detail"]["stderr"].as_str().is_some_and(
-			|text| text.contains("credentials.key") && text.contains(DENIAL_TEXT)
-		),
-		"D12: `omp token` must stop on the sandbox's denial ({DENIAL_TEXT}) opening credentials.key, \
-		 not on a usage or setup error. Probe result: {answer:#}"
+		token["detail"]["stderr"]
+			.as_str()
+			.is_some_and(|text| text.contains("credentials.key") && text.contains(DENIAL_TEXT)),
+		"D12: `omp token` must stop on the sandbox's denial ({DENIAL_TEXT}) opening \
+		 credentials.key, not on a usage or setup error. Probe result: {answer:#}"
 	);
 	for name in ["ext_grant", "token_list"] {
 		assert!(

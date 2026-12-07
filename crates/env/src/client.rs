@@ -5180,11 +5180,8 @@ fn wait_readable(
 ) -> io::Result<()> {
 	use std::os::fd::AsRawFd as _;
 
-	let mut entry = nix::libc::pollfd {
-		fd:      socket.as_raw_fd(),
-		events:  nix::libc::POLLIN,
-		revents: 0,
-	};
+	let mut entry =
+		nix::libc::pollfd { fd: socket.as_raw_fd(), events: nix::libc::POLLIN, revents: 0 };
 	let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
 	loop {
 		// SAFETY: `entry` is one initialised `pollfd` for the duration of the call.

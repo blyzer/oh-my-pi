@@ -469,12 +469,7 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 			.map_err(seccompiler::Error::from)?;
 			rules.insert(libc::SYS_socket, vec![unix_only.clone()]);
 			rules.insert(libc::SYS_socketpair, vec![unix_only]);
-			for syscall in [
-				libc::SYS_accept,
-				libc::SYS_accept4,
-				libc::SYS_bind,
-				libc::SYS_listen,
-			] {
+			for syscall in [libc::SYS_accept, libc::SYS_accept4, libc::SYS_bind, libc::SYS_listen] {
 				deny(&mut rules, syscall);
 			}
 			deny_addressed_sendto(&mut rules)?;
