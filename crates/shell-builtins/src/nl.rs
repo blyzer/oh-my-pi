@@ -6,9 +6,9 @@
 //! unnumbered lines are indented by the separator's width, and malformed
 //! options get GNU's diagnostics in command-line order.
 
+use core::fmt::NumBuffer;
 use std::{
 	ffi::OsString,
-	fmt::NumBuffer,
 	io::{self, BufRead, BufReader, Write},
 	str,
 	sync::atomic::{AtomicBool, Ordering},
