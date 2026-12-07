@@ -931,7 +931,6 @@ mod tests {
 		assert_eq!(
 			stored_secret(&run.store).await,
 			Some(format!(r#"{{"token":"sk-sp-test","baseUrl":"{ALIBABA_CODING_PLAN_CN_BASE_URL}"}}"#))
-				.as_deref()
 		);
 	}
 
