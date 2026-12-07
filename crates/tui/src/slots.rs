@@ -568,9 +568,12 @@ impl Slots {
 	/// Geometry a block is painted at in the live viewport right now: the
 	/// [`geometry_for`] of the rows it holds there. Finalized and committed
 	/// blocks, and active blocks pushed out of the window, are
-	/// [`Geometry::Hidden`]. Unknown identities are hidden too.
+	/// [`Geometry::Hidden`]. An unknown identity panics, as in [`Slots::state`].
 	#[must_use]
 	pub fn geometry(&self, id: BlockId) -> Geometry {
+		if self.block(id).state != BlockState::Active {
+			return Geometry::Hidden;
+		}
 		self
 			.live_allocations()
 			.into_iter()
@@ -1086,6 +1089,15 @@ mod tests {
 		assert_eq!(slots.geometry(newest), Geometry::Pulse);
 		slots.finalize(newest);
 		assert_eq!(slots.geometry(newest), Geometry::Hidden, "finalized blocks hold no live rows");
+	}
+
+	#[test]
+	#[should_panic(expected = "unknown block identity")]
+	fn geometry_rejects_unknown_identities_like_state() {
+		let mut other = Slots::new(10, 2, ResizePolicy::Rebuild);
+		let foreign = other.open(Mode::Mutable);
+		let slots = Slots::new(10, 2, ResizePolicy::Rebuild);
+		let _ = slots.geometry(foreign);
 	}
 
 	fn one_row(width: u16, frame: &Frame, row: u16) -> Frame {
