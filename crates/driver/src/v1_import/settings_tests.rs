@@ -373,6 +373,48 @@ fn a_rejected_value_is_reported_and_commented() {
 }
 
 #[test]
+fn v1_model_presets_import_a_valid_preset_and_report_an_unmappable_one() {
+	let root = tempfile::tempdir().expect("scratch");
+	let home = root.path().join("home");
+	write(
+		&home.join(".omp/agent/config.yml"),
+		concat!(
+			"modelPresets:\n",
+			"  fast:\n",
+			"    modelRoles:\n",
+			"      default: anthropic/claude-haiku\n",
+			"      smol: openai/gpt-mini\n",
+			"    defaultThinkingLevel: low\n",
+			"  broken:\n",
+			"    modelRoles:\n",
+			"      default: \"1\"\n",
+		),
+	);
+	let v2 = roots(root.path());
+	let pairs = plan(&V1Source::new(inputs(&home)), &v2, &ProfileSelection::All).expect("plan");
+
+	let report = run(&pairs, ImportMode::Apply, offline());
+
+	let entries = settings(&report.pairs[0].entries);
+	assert_eq!(kind_of(&entries, "modelPresets.fast -> ai_model_presets"), OutcomeKind::Imported);
+	assert_eq!(
+		kind_of(&entries, "modelPresets.broken -> ai_model_presets"),
+		OutcomeKind::NotMigratable
+	);
+	// The record is handled as presets; the walk must not report it as a whole.
+	assert!(!entries.iter().any(|(subject, _)| subject == "modelPresets"), "{entries:#?}");
+	let config = fs::read_to_string(v2.config_dir.join("config.cfg")).expect("config.cfg");
+	assert!(config.contains("ai_model_presets "), "{config}");
+	assert!(config.contains("fast"), "{config}");
+	assert!(config.contains("claude-haiku"), "{config}");
+	assert!(!config.contains("broken {"), "{config}");
+	assert!(
+		config.contains("// modelPresets.broken: ai_model_presets refuses it\n"),
+		"{config}"
+	);
+}
+
+#[test]
 fn secret_keys_are_recognized_by_word() {
 	for key in ["apiToken", "llmApiKey", "basicPassword", "credentials", "token", "URLToken"] {
 		assert!(is_secret(key), "{key}");
