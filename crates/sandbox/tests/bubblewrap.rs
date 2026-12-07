@@ -920,6 +920,37 @@ print("ok")
 	assert!(!data.join("new").exists());
 }
 
+/// The strict no-network filter keeps a connected `send` working and still
+/// denies a `sendto` that names a destination. glibc's `send` is
+/// `sendto(fd, buf, len, flags, NULL, 0)`; asyncio wakes its loop from a worker
+/// thread with exactly that call on a socketpair.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_strict_network_allows_a_connected_send_and_denies_an_addressed_sendto() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let script = r#"
+import ctypes, errno, socket
+a, b = socket.socketpair()
+a.send(b"\0")
+assert b.recv(1) == b"\0", "the connected send was not delivered"
+try:
+    a.sendto(b"x", "/tmp/omp-no-such-peer")
+except PermissionError as error:
+    assert error.errno == errno.EPERM, error
+else:
+    raise AssertionError("an addressed sendto was not denied")
+libc = ctypes.CDLL(None, use_errno=True)
+sent = libc.sendto(a.fileno(), b"x", 1, 0, None, 16)
+assert sent == -1 and ctypes.get_errno() == errno.EPERM, (sent, ctypes.get_errno())
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec.set_network(NetworkMode::Disabled);
+	assert_eq!(run_live_python(spec, script, &[]), "ok\n");
+}
+
 fn compile(spec: SandboxSpec) -> omp_sandbox::Plan {
 	Runner::for_backend(Backend::Bubblewrap)
 		.compile(&spec)
