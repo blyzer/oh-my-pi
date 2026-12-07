@@ -54,6 +54,8 @@ mod mkdir;
 mod mktemp;
 mod mv;
 mod nproc;
+#[cfg(unix)]
+mod od;
 mod paste;
 mod printenv;
 #[cfg(test)]
