@@ -98,6 +98,7 @@ pub use imagereg::register as register_image_source;
 /// Installs an application resolver for one `<img src>` URI scheme.
 pub use imagereg::{
 	SourceResolver as ImageSourceResolver, register_scheme as register_image_scheme,
+	resolve_source as resolve_image_source,
 };
 pub use input::{
 	Chord, InputDecoder, InputEvent, Key, KeyEvent, Keymap, Mods, Mouse, MouseButton, MouseReport,

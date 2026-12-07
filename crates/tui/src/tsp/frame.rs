@@ -336,6 +336,19 @@ mod tests {
 	}
 
 	#[test]
+	fn a_blob_message_names_its_content_address_and_mime() {
+		let mut encoder = Encoder::default();
+		let mut out = BytesMut::new();
+		let digest = encoder.blob(b"png bytes", Some("image/png"), &mut out);
+		let found = payloads(&out);
+		assert_eq!(found.len(), 1, "one blob message");
+		let raw = split(found[0]).expect("a TSP message");
+		assert_eq!(raw.verb, "b");
+		assert_eq!(raw.param("id"), Some(digest.to_hex().as_str()));
+		assert_eq!(raw.param("mime"), Some("image/png"));
+	}
+
+	#[test]
 	fn a_small_message_is_one_unchunked_string() {
 		let mut encoder = Encoder::default();
 		let mut out = BytesMut::new();
