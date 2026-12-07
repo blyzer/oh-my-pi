@@ -21,14 +21,15 @@ use omp_journal::{Entry, Journal, JournalError};
 use omp_session::anonymize::{Anonymizer, REVIEW_NOTE, size_class};
 use serde_json::{Value, json};
 
-use crate::consult::{self, ConsultError};
+use crate::{
+	consult::{self, ConsultError},
+	sessions::SessionIndex,
+};
 
 /// Zip member that holds one anonymized entry per line.
 pub const JOURNAL_MEMBER: &str = "session.anon.jsonl";
 /// Zip member that holds the manifest.
 pub const MANIFEST_MEMBER: &str = "manifest.json";
-/// File extension of a native session journal.
-const JOURNAL_EXTENSION: &str = "oms";
 
 /// Why a session could not be exported.
 #[derive(Debug, thiserror::Error)]
@@ -93,23 +94,19 @@ pub fn resolve_session(
 	Ok(path)
 }
 
-/// The most recently modified journal directly under `root`.
+/// The most recently modified session under `root`.
+///
+/// It reads the same [`SessionIndex`] an id selector does, so the default
+/// export and `omp anonymize <id>` agree on what a session is: nested
+/// directories count and a file the index cannot read does not.
 fn newest(root: &Path) -> Result<PathBuf, ExportError> {
-	let mut journals = Vec::new();
-	for entry in fs::read_dir(root)? {
-		let entry = entry?;
-		let path = entry.path();
-		let is_journal = entry.file_type()?.is_file()
-			&& path.extension().and_then(|value| value.to_str()) == Some(JOURNAL_EXTENSION);
-		if is_journal {
-			journals.push((entry.metadata()?.modified()?, path));
-		}
-	}
-	journals
+	let index = SessionIndex::open(root)?;
+	let session = index
+		.list()
 		.into_iter()
-		.max()
-		.map(|(_, path)| path)
-		.ok_or_else(|| ExportError::NoSession { dir: root.to_path_buf() })
+		.next()
+		.ok_or_else(|| ExportError::NoSession { dir: root.to_path_buf() })?;
+	Ok(consult::confine(root, &session.path.to_string_lossy())?)
 }
 
 /// The built-in names the anonymizer keeps: the tool roster, and the embedded
@@ -454,6 +451,24 @@ mod tests {
 		let by_file_name = format!("{ID}.oms");
 		assert_eq!(resolve_session(dir.path(), Some(by_file_name.as_str())).expect("path"), older);
 		assert_eq!(resolve_session(dir.path(), None).expect("newest"), newer);
+	}
+
+	#[test]
+	fn the_default_session_is_the_newest_the_index_lists() {
+		let dir = tempdir().expect("dir");
+		let top = dir.path().join(format!("{ID}.oms"));
+		let nested_dir = dir.path().join("project");
+		fs::create_dir(&nested_dir).expect("nested dir");
+		let nested = nested_dir.join(format!("{OTHER}.oms"));
+		let junk = dir.path().join("not-a-session.oms");
+		write_canary_journal(&top);
+		write_canary_journal(&nested);
+		fs::write(&junk, b"not a journal").expect("junk");
+		stamp(&top, 1_000);
+		stamp(&nested, 2_000);
+		stamp(&junk, 3_000);
+		let nested = fs::canonicalize(nested).expect("canonical");
+		assert_eq!(resolve_session(dir.path(), None).expect("newest"), nested);
 	}
 
 	#[test]
