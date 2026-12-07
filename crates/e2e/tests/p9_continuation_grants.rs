@@ -12,9 +12,9 @@
 //! The grant store and the user extension root must lie outside every
 //! exec-writable root, and `TMPDIR` and `/tmp` are such roots, so the operator
 //! home lives under `$HOME` instead of in a `Scratch`. A user extension's host
-//! is a `sandboxed`-tier host launched under the OS sandbox with an exact
-//! Unix-socket grant that only Seatbelt enforces, so the proofs skip off macOS
-//! and, as in P12, fail on macOS when Seatbelt is unavailable.
+//! is a `sandboxed`-tier host launched under the OS sandbox: Seatbelt on macOS,
+//! Bubblewrap on Linux. The proofs skip on other hosts and fail where their
+//! backend is unavailable.
 #![cfg(unix)]
 
 use std::{collections::BTreeSet, time::Duration};
@@ -23,7 +23,10 @@ use bytes::Bytes;
 use omp_core::sf;
 use omp_e2e::{
 	Context as _, Result, error,
-	support::{InProcessEnvHarness, OperatorHome, Scratch, install_agents_owner, within},
+	support::{
+		InProcessEnvHarness, OperatorHome, Scratch, install_agents_owner, runs_user_extension_hosts,
+		within,
+	},
 };
 use omp_env::{EnvClient, InvocationEvent};
 use omp_proto::env::v1::InvokeTool;
@@ -66,26 +69,6 @@ api = 1
 failure = "fault"
 "#
 	)
-}
-
-/// Whether this host can run a user extension's sandboxed host: only Seatbelt
-/// enforces its exact Unix-socket grant, so other hosts skip and an
-/// unavailable Seatbelt on macOS is an error, as in P12.
-fn runs_user_extension_hosts() -> Result<bool> {
-	if !cfg!(target_os = "macos") {
-		eprintln!(
-			"P9 continuation grants skipped: a user extension's host needs the Seatbelt sandbox \
-			 backend, which only macOS has"
-		);
-		return Ok(false);
-	}
-	if let Some(failure) = omp_sandbox::backend_status(omp_sandbox::Backend::Seatbelt).failure() {
-		return Err(error(format!(
-			"P9 continuation grants need the Seatbelt sandbox backend, and its probe failed: \
-			 {failure} ({failure:?})"
-		)));
-	}
-	Ok(true)
 }
 
 fn find_outcome(value: &Value) -> Option<Value> {
@@ -147,7 +130,7 @@ async fn call_set_policy(client: &EnvClient) -> Result<Value> {
 
 #[tokio::test]
 async fn granted_user_extension_sets_continuation_policy() -> Result<()> {
-	if !runs_user_extension_hosts()? {
+	if !runs_user_extension_hosts("P9 continuation grants")? {
 		return Ok(());
 	}
 	let operator = OperatorHome::new()?;
@@ -158,7 +141,7 @@ async fn granted_user_extension_sets_continuation_policy() -> Result<()> {
 	let admission = operator.admit(scratch.project(), EXTENSION)?;
 	assert!(
 		admission.sandbox.confines(),
-		"the Seatbelt probe passed, so admission must see a confining sandbox: {:?}",
+		"the sandbox probe passed, so admission must see a confining sandbox: {:?}",
 		admission.sandbox
 	);
 	assert_eq!(
@@ -194,7 +177,7 @@ async fn granted_user_extension_sets_continuation_policy() -> Result<()> {
 
 #[tokio::test]
 async fn ungranted_user_extension_gets_policy_denied() -> Result<()> {
-	if !runs_user_extension_hosts()? {
+	if !runs_user_extension_hosts("P9 continuation grants")? {
 		return Ok(());
 	}
 	let operator = OperatorHome::new()?;
