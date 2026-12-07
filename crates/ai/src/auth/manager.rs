@@ -2518,11 +2518,11 @@ mod tests {
 		account::{AccountPin, AccountPool, AccountRecord, RefreshCoordinator, RefreshPolicy},
 		answer::{AccountState, AccountSummary, AuthEvent, AuthResponse as AnswerAuthResponse},
 		auth::{
-			AlibabaTokenPlanLoginEngine, AuthRejection, CredentialError, CredentialFuture,
-			CredentialLease, CredentialNeed, CredentialSource, CredentialStore, HeadlessKeySource,
-			KeyError, KeyId, LeaseMeta, OAuthClock, OAuthCustomDispatcher, OAuthHttpClient,
-			OAuthHttpRequest, OAuthHttpResponse, OAuthTransportError, SecretLoginEngine, StoreError,
-			credential_ready,
+			AlibabaCodingPlanLoginEngine, AlibabaTokenPlanLoginEngine, AuthRejection, CredentialError,
+			CredentialFuture, CredentialLease, CredentialNeed, CredentialSource, CredentialStore,
+			HeadlessKeySource, KeyError, KeyId, LeaseMeta, OAuthClock, OAuthCustomDispatcher,
+			OAuthHttpClient, OAuthHttpRequest, OAuthHttpResponse, OAuthTransportError,
+			SecretLoginEngine, StoreError, credential_ready,
 		},
 		call::{AccountRoutingContext, AuthInput, AuthMethod, LoginRequest},
 		error::{Error, ErrorKind},
@@ -3505,6 +3505,51 @@ mod tests {
 			SecretLoginEngine::new(
 				AuthMethod::ApiKey,
 				"generic".into(),
+				catalog,
+				store,
+				AccountPool::new(),
+			)
+			.expect("generic API-key engine"),
+		);
+		let engines = vec![Arc::clone(&scoped), generic];
+		let selected = select_login_engine(&engines, &provider).expect("supporting engine");
+		assert!(Arc::ptr_eq(selected, &scoped));
+		drop(engines);
+		drop(scoped);
+		let _ = fs::remove_file(path);
+	}
+
+	#[test]
+	fn alibaba_coding_plan_scoped_api_key_engine_precedes_generic_engine() {
+		let catalog = Arc::new(Catalog::embedded().clone());
+		let provider = ProviderId::from("alibaba-coding-plan");
+		let suffix = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.expect("current timestamp")
+			.as_nanos();
+		let path = env::temp_dir()
+			.join(format!("omp-alibaba-coding-dispatch-{}-{suffix}.sqlite", std::process::id()));
+		let store = Arc::new(
+			CredentialStore::open(
+				&path,
+				Arc::new(HeadlessKeySource::new(KeyId::new("alibaba-coding-dispatch"), [8; 32])),
+			)
+			.expect("credential store"),
+		);
+		let http: Arc<dyn OAuthHttpClient> = Arc::new(FixtureHttp {
+			responses: Mutex::new(VecDeque::new()),
+			requests:  Mutex::new(Vec::new()),
+		});
+		let scoped: Arc<dyn AuthLoginEngine> = Arc::new(AlibabaCodingPlanLoginEngine::new(
+			Arc::clone(&catalog),
+			Arc::clone(&store),
+			AccountPool::new(),
+			http,
+		));
+		let generic: Arc<dyn AuthLoginEngine> = Arc::new(
+			SecretLoginEngine::new(
+				AuthMethod::ApiKey,
+				"api-key".into(),
 				catalog,
 				store,
 				AccountPool::new(),
