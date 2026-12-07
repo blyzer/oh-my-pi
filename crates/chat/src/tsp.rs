@@ -962,6 +962,11 @@ impl Surface {
 				.is_some_and(|query| query.deadline.is_none())
 		{
 			self.blobs.queries.pop_front();
+			// The evicted query's reply is queued if one arrived, and goes with it;
+			// otherwise it is still owed and must be discarded when it comes.
+			if self.blobs.replies.pop_front().is_none() {
+				self.blobs.stale += 1;
+			}
 		}
 		let ids: Vec<Str> = fresh.iter().map(|(id, _)| id.clone()).collect();
 		for (id, blob) in fresh {
@@ -2147,6 +2152,44 @@ mod tests {
 		assert!(
 			position(&writer.out, b"\x1b_tsp;b;").is_some(),
 			"the new reply decides: the blob is sent"
+		);
+	}
+
+	#[test]
+	fn evicting_an_expired_query_discards_the_reply_it_is_owed() {
+		let blobs: Vec<(String, Vec<u8>)> = (0..17)
+			.map(|index| {
+				let bytes = format!("picture {index}").into_bytes();
+				(Hash32::sum(&bytes).to_hex().as_str().to_owned(), bytes)
+			})
+			.collect();
+		let ids: Vec<String> = blobs.iter().map(|(id, _)| id.clone()).collect();
+		let table = blobs.clone();
+		let source: BlobSource = Arc::new(move |id: &str| {
+			table
+				.iter()
+				.find(|(digest, _)| digest == id)
+				.map(|(_, bytes)| bytes.clone())
+		});
+		let mut surface = image_surface(&["blobs"], source);
+		let mut writer = Flaky::default();
+		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
+		for (index, id) in ids.iter().enumerate() {
+			let now = Duration::from_secs(4 * index as u64);
+			present_with(&mut surface, &mut writer, &[image_block(index as u64 + 1, id)], now)
+				.expect("present");
+		}
+		// Seventeen queries were asked; the first one expired and was evicted, so its
+		// reply arrives first and must be discarded, leaving the last query its own.
+		let owed = writer.out.len();
+		for _ in 0..16 {
+			surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
+		}
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: vec![Str::new(ids[16].as_str())] }));
+		present_with(&mut surface, &mut writer, &[], Duration::from_secs(64)).expect("settle");
+		assert!(
+			position(&writer.out[owed..], b"\x1b_tsp;b;").is_none(),
+			"the last query's reply holds its blob: nothing is sent inline"
 		);
 	}
 
