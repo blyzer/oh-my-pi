@@ -1,6 +1,6 @@
 # 0083. A generated Python client for the extension SDK: what it would replace, and ADR 0048 Decision 2's fired trigger
 
-Status: proposed (2026-12-03; not owner-reviewed; nothing here is authorized to be built until the owner answers O1 to O6)
+Status: accepted by the owner 2026-12-07, in conversation, with the recommended answers to O2 to O7. O1 is answered but open on one point (see "Owner answers"). S0 may land; nothing is built yet.
 Date: 2026-12-03
 Area: interface
 
@@ -155,9 +155,23 @@ No slice touches the extension SDK, CONTROL, DATA, the daemon's Hello response o
 - **O6. Descriptor set in `omp-proto`.** Reopen ADR 0069's rejection of embedding the descriptor set? Recommendation: yes; S1 needs it and it is additive.
 - **O7. Go.** Is there a Go consumer? Recommendation: no; items 8 and 9 stay closed.
 
+## Owner answers (2026-12-07, in conversation)
+
+The owner accepted the Decision and the recommended answers. "Si procede" on ADR 0069 O1 means "yes, proceed".
+
+- **O1, consumer:** the owner named the BuildBuddy extension, because BuildBuddy's own protocol uses gRPC. **Open on one point.** From code, that extension is not a consumer of this client. It calls BuildBuddy's REST API over https (`extensions/buildbuddy/src/omp_buildbuddy/client.py:37-45`), and it cannot cancel because cancel is gRPC-only (`client.py:272-278`). The client in D3 covers the omp daemon's `gateway`, `auth`, `blob`, `inference` and `session` services, not BuildBuddy's `.proto` files. A gRPC client for BuildBuddy's protocol would be a different client, generated from BuildBuddy's schemas. The owner is asked which one he means before S3.
+- **O2, runtime and generator:** decide by the S2 spike.
+- **O3, hello capabilities:** change the contract text in `gateway.proto` to what the daemon serves.
+- **O4, compatibility promise:** WIRE only, no source-compatibility promise, pinned per omp release.
+- **O5, CONTROL wire:** keep u32 JSON and fix the documents (D4).
+- **O6, descriptor set:** reopen ADR 0069's rejection; embed the descriptor set in `omp-proto`.
+- **O7, Go:** no consumer; Deferred items 8 and 9 stay closed.
+
+**ADR 0048 Decision 2 revisit: closed.** The owner accepted the recommended outcome: schemas stay versioned in git and are released with omp, with no BSR and no registry. ADR 0048 is not amended. A later public registry release needs its own record.
+
 ## Implementation gate
 
-Proposed. Nothing is authorized. On acceptance with the recommended answers, S0 may land first; S1 to S4 follow in order, one pull request each, each with its named tests.
+Accepted. S0 may land first; S1 and S2 follow in order, one pull request each, each with its named tests. S3 and S4 wait for the O1 point above.
 
 ## Status in omp
 
