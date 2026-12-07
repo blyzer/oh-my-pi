@@ -173,6 +173,8 @@ The owner accepted the Decision and the recommended answers. "Si procede" on ADR
 
 Accepted. S0 may land first; S1 and S2 follow in order, one pull request each, each with its named tests. S3 and S4 wait for the O1 point above.
 
+**O1 settled for now (owner, 2026-12-07, in conversation):** no consumer is named yet. S0 to S2 may proceed; S3 and S4 wait until a Python program that calls the daemon services is named.
+
 ## Status in omp
 
 Status: Not started.
