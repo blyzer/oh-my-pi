@@ -199,7 +199,8 @@ The wire format, chunking rule and examples remain useful as conformance vectors
   do not apply: TSP nodes stay addressable and Tern reflows them. The exactly-once rule moves to
   the surface: every block is added once, settled once, and replayed by Tern's own snapshot. The
   switch between cell paint and a surface mid-session must erase the painted viewport (v1 does
-  this). Needs an amendment of 0034 when phase 1 lands.
+  this). Amended 2026-12-07 in ADR 0034, section "Live TSP surfaces" (owner answer Q4), scoped to
+  the cell-paint path; the live-surface add, settle and replay layer in `ElasticSlots.tla` is still owed.
 - **0032 (presentation policy in the renderer).** Tern animates spinners, shimmer, elapsed timers
   and streamed Markdown. omp stops its own ticks for nodes Tern animates. Stream pacing becomes a
   convar (`tsp_stream_pacing`), settled by the test in the owner decisions below.
@@ -435,8 +436,9 @@ item by the owner; none of these is decided here:
   predates the merge and still says the code was not compiled and no PR was open);
 - the GUI window host stays undecided (Decision item 11).
 
-The 0034 amendment that the Consequences section asks for is not written. Native editing does
-not change the transcript protocol, so it is still owed.
+The 0034 amendment that the Consequences section asks for is written: ADR 0034, section "Live TSP
+surfaces" (accepted 2026-12-07, owner answer Q4). Its live-surface layer in `ElasticSlots.tla` is
+still owed. Native editing does not change the transcript protocol, so it needs no amendment.
 
 ## Not verified
 
