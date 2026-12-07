@@ -41,6 +41,8 @@ mod errno;
 mod extra_builtin_tests;
 mod fd;
 mod find;
+#[cfg(unix)]
+mod fold;
 mod grep;
 mod head;
 mod hostname;

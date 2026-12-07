@@ -16,6 +16,8 @@ pub(crate) mod file_backup;
 pub(crate) mod fsutil;
 pub(crate) mod human;
 pub(crate) mod line_ending;
+#[cfg(unix)]
+pub(crate) mod locale;
 pub(crate) mod mode;
 pub(crate) mod mounts;
 pub(crate) mod num;
