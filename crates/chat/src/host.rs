@@ -102,7 +102,7 @@ use crate::{
 	},
 	status_line::{StatusLine, advisor_badge, director_mode},
 	transcript::Projection,
-	tsp::{PREFS_ID, Sheet, Surface, THINKING_CYCLE},
+	tsp::{PREFS_ID, Sheet, Surface, THINKING_CYCLE, artifact_blob_source, tern_blob_dir},
 	welcome::{WelcomeFacts, tip_seeded, welcome_seed},
 };
 
@@ -4455,6 +4455,12 @@ impl Host {
 						});
 					},
 				}
+			}
+			// Blob bytes come from the application resolver and the optional TERN_BLOB_DIR
+			// cache (ADR 0041 phase 4).
+			if let Some(surface) = self.tsp_surface.as_mut() {
+				surface.set_blob_source(artifact_blob_source());
+				surface.set_blob_cache(tern_blob_dir());
 			}
 			let ui = self.presenter.ui.clone().with_terminal_caps(&caps);
 			self.presenter.set_ui_context(ui);

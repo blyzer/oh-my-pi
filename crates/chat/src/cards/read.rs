@@ -72,7 +72,9 @@ impl Card for ReadCard {
 							.unwrap_or("image/*");
 						mime.starts_with("image/").then(|| {
 							let mut image = Map::new();
-							tsp_prop(&mut image, "src", format!("artifact://sha256/{hash}"));
+							// The bytes travel as verb `b`, named by this content address (ADR 0041 phase
+							// 4).
+							tsp_prop(&mut image, "blob", hash);
 							tsp_prop(&mut image, "mime", mime);
 							tsp_node(Str::from(format!("{}-image-{index}", node.id)), Kind::Image, image)
 						})
@@ -462,6 +464,34 @@ mod tests {
 			}
 		}
 		(rows, has_image)
+	}
+
+	#[test]
+	fn a_read_image_part_describes_an_image_node_by_its_blob_id() {
+		let input = text_node(KnownTag::Input, Str::new(r#"{"path":"docs/logo.png"}"#));
+		let payload = sf!(
+			r#"{{"parts":[{{"kind":"blob","blob":{{"hash":"{HASH}","media_type":"image/png","byte_len":12}}}}]}}"#
+		);
+		let result = text_node(KnownTag::Result, payload);
+		let view = CardView {
+			input:   &input,
+			result:  Some(&result),
+			diag:    None,
+			notices: smallvec::SmallVec::new(),
+			usage:   None,
+			status:  CardStatus::Done,
+			output:  None,
+			started: None,
+		};
+		let node = ReadCard
+			.describe(Str::new_static("read"), &view)
+			.expect("a description");
+		let [image] = node.c.as_slice() else {
+			panic!("one image child: {:?}", node.c.len());
+		};
+		assert!(matches!(image.k, omp_tui::tsp::wire::Kind::Image));
+		assert_eq!(image.p.get("blob").and_then(|value| value.as_str()), Some(HASH));
+		assert!(!image.p.contains_key("src"), "no artifact URL reaches the terminal");
 	}
 
 	#[test]

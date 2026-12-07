@@ -19,11 +19,17 @@ use omp_core::{Str, sf};
 use omp_dom::{KnownTag, PropId, PropKey, Tag, Value};
 use omp_journal::blob::BlobStore;
 use omp_proto::toolhost::v1::HookEventId;
-use omp_tool::Part;
+use omp_tool::{
+	Claims, Ev, IncomingParams, Part, Precedence, Presentation, PromptCaps, Registry, Tool,
+	ToolSpec, ToolTerminal,
+};
 
 mod support;
 
-use support::{ScriptedInference, fresh_session, journal_entries, registry, spec, text_script};
+use support::{
+	Fault, Payload, ScriptedInference, fresh_session, journal_entries, registry, spec, text_script,
+	tool_spec,
+};
 const FAMILY: &str = "test-watch";
 const INJECTION: &str = "Rewrite without the forbidden word.";
 
@@ -810,4 +816,142 @@ async fn a_non_interrupting_match_records_a_diag_and_a_developer_aside() {
 		.expect("selector")
 		.count();
 	assert!(developers >= 1, "a text-source note lands as a developer aside");
+}
+
+/// A tool that declares an authored-text projection, as `edit`, `write` and
+/// `apply_patch` do.
+struct ProjectedTool {
+	spec: ToolSpec,
+}
+
+impl Tool for ProjectedTool {
+	type Fault = Fault;
+	type Params = serde_json::Value;
+	type Payload = Payload;
+	type Update = Str;
+
+	const PROJECTS_STREAM_MATCH_TEXT: bool = true;
+
+	fn spec(&self) -> &ToolSpec {
+		&self.spec
+	}
+
+	fn call<'c>(
+		&'c self,
+		_params: IncomingParams<'c>,
+	) -> impl futures::Stream<Item = Ev<Self::Update, Self::Payload, Self::Fault>> + Send + 'c {
+		futures::stream::once(async {
+			Ev::Done(ToolTerminal::Done {
+				result:  Ok(Payload { text: Str::new_static("projected") }),
+				useless: false,
+			})
+		})
+	}
+
+	fn prompt(&self, view: Result<&Self::Payload, &Self::Fault>, _caps: &PromptCaps) -> Vec<Part> {
+		let text = match view {
+			Ok(payload) => payload.text.clone(),
+			Err(fault) => fault.message.clone(),
+		};
+		vec![Part::Text { text }]
+	}
+
+	fn stream_match_text(
+		&self,
+		_arguments: &serde_json::Value,
+	) -> Option<Vec<omp_tool::StreamMatchText>> {
+		Some(Vec::new())
+	}
+}
+
+/// Records which tools the loop offers argument fragments for, and which it
+/// readies.
+struct RecordingWatchDirector {
+	fragments: Arc<parking_lot::Mutex<Vec<String>>>,
+	ready:     Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+impl Director for RecordingWatchDirector {
+	fn id(&self) -> &str {
+		FAMILY
+	}
+
+	fn watch_stream(&self, _: &DirectorCx<'_>, _: &ChatRequest) -> Option<Box<dyn StreamWatch>> {
+		Some(Box::new(RecordingWatch {
+			fragments: self.fragments.clone(),
+			ready:     self.ready.clone(),
+		}))
+	}
+}
+
+struct RecordingWatch {
+	fragments: Arc<parking_lot::Mutex<Vec<String>>>,
+	ready:     Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+impl StreamWatch for RecordingWatch {
+	fn fragment(&mut self, fragment: StreamFragment<'_>) -> StreamVerdict {
+		if let omp_agent::director::StreamSource::ToolArgs { tool, .. } = fragment.source {
+			self.fragments.lock().push(tool.to_owned());
+		}
+		StreamVerdict::Pass
+	}
+
+	fn call_ready(&mut self, _: u32, call: &ToolCall) -> StreamVerdict {
+		self.ready.lock().push(call.name.to_string());
+		StreamVerdict::Pass
+	}
+}
+
+/// ADR 0038: a tool that projects authored text is matched only at
+/// `call_ready`, where the projection applies; its raw argument fragments are
+/// not offered to observers. A tool without a projection still streams.
+#[tokio::test]
+async fn projected_tools_are_matched_at_call_ready_and_plain_tools_stream() {
+	let directory = tempfile::tempdir().expect("temporary directory");
+	let journal_path = directory.path().join("projected-tool.oms");
+	let (inference, _requests) = ScriptedInference::new([two_tool_calls(), text_script("done")]);
+	let fragments = Arc::new(parking_lot::Mutex::new(Vec::new()));
+	let ready = Arc::new(parking_lot::Mutex::new(Vec::new()));
+	let mut directors = DirectorRegistry::standard();
+	directors.register_extension(Box::new(RecordingWatchDirector {
+		fragments: fragments.clone(),
+		ready:     ready.clone(),
+	}));
+	let mut tools = Registry::new();
+	let claims = || Claims {
+		precedence: Precedence::CORE,
+		claimant:   Str::new_static("omp-agent/tests"),
+		replaces:   None,
+	};
+	tools
+		.register(spec("read", 1, "unused"), Presentation::Slot, claims())
+		.expect("read registers");
+	tools
+		.register(ProjectedTool { spec: tool_spec("edit", 1) }, Presentation::Slot, claims())
+		.expect("projected edit registers");
+	let mut kernel = Kernel::new(
+		inference,
+		Arc::new(tools),
+		DispatchPolicy::new(BlobStore::open(directory.path().join("blobs")).expect("blobs")),
+		StaticPrompt(Str::new_static("test system")),
+	)
+	.with_director_registry(directors.clone());
+	let mut session = fresh_session(&journal_path);
+	DirectorStack::from_dom(session.dom(), &directors)
+		.engage_registered(&mut session, FAMILY)
+		.expect("watcher engages");
+
+	let outcome = kernel
+		.run_turn(
+			&mut session,
+			TurnInput { text: Str::new_static("answer"), attachments: Vec::new() },
+			RunControl::default(),
+		)
+		.await
+		.expect("turn completes");
+
+	assert_eq!(outcome.stop, TurnStop::Completed);
+	assert_eq!(*fragments.lock(), ["read"], "only the tool without a projection streams");
+	assert_eq!(*ready.lock(), ["read", "edit"], "every call is still readied and matched");
 }
