@@ -1602,6 +1602,134 @@ async fn concurrent_extensions_cannot_reuse_each_others_endpoint() {
 		.expect("extension B socket shutdown");
 }
 
+/// Connects an extension client the way a sandboxed Linux host does: through an
+/// inherited dial descriptor answered by the parent's broker, with no socket
+/// path.
+#[cfg(unix)]
+async fn dial_client(
+	endpoint: &std::path::Path,
+	hello: &pb::ClientHello,
+	scope: omp_env::DataScope,
+) -> (omp_env::ExtensionEnvClient, crate::exthost::dial::DialBroker) {
+	let (requests, host_end) = tokio::net::UnixStream::pair().expect("dial pair");
+	let broker = crate::exthost::dial::DialBroker::spawn(requests, endpoint.to_path_buf());
+	let host_end = host_end.into_std().expect("std dial end");
+	// The host's end is blocking; the broker end stays non-blocking.
+	host_end.set_nonblocking(false).expect("blocking dial end");
+	let dial = omp_env::DialDescriptor::from_owned(host_end.into());
+	let client = omp_env::ExtensionEnvClient::connect_dial(&dial, hello, scope)
+		.await
+		.expect("connect through the dial descriptor");
+	(client, broker)
+}
+
+/// D12 through the dial transport: a host that can only ask its parent for a
+/// connection still reaches nothing but its own binding.
+#[cfg(unix)]
+#[tokio::test]
+async fn dialed_extensions_cannot_reuse_each_others_endpoint() {
+	let root = tempfile::tempdir().expect("workspace");
+	let state = tempfile::tempdir().expect("state");
+	let con = Arc::new(Ctx::new());
+	let convars = Arc::new(crate::exthost::ConvarControlFactory::new(Arc::clone(&con)));
+	let server = Arc::new(
+		EnvServer::open_local(
+			root.path(),
+			state.path(),
+			Registry::new(),
+			ExtHostConfig::new(
+				PathBuf::from("unused"),
+				Principal::new(sf!("test-principal"), sf!("Test Principal")),
+				sf!("test-session"),
+				1,
+			),
+			&con,
+			convars,
+			RegistryBridges::default(),
+		)
+		.await
+		.expect("local environment"),
+	);
+	let host_a = HostKey::new("workspace", "trusted", "extension-a");
+	let host_b = HostKey::new("workspace", "trusted", "extension-b");
+	let grants = Grants::supported(["env.fs.read"]);
+	let binding_a =
+		ExtensionDataBinding::scoped(state.path(), host_a.clone(), "test-session", 1, grants.clone());
+	let binding_b =
+		ExtensionDataBinding::scoped(state.path(), host_b.clone(), "test-session", 1, grants.clone());
+	let socket_a = binding_a.path().to_path_buf();
+	let socket_b = binding_b.path().to_path_buf();
+	assert_ne!(socket_a, socket_b);
+	let shutdown = CancellationToken::new();
+	let task_a = tokio::spawn(Arc::clone(&server).serve_extension_uds(binding_a, shutdown.clone()));
+	let task_b = tokio::spawn(Arc::clone(&server).serve_extension_uds(binding_b, shutdown.clone()));
+	time::timeout(Duration::from_secs(2), async {
+		while !socket_a.exists() || !socket_b.exists() {
+			time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("extension sockets were not published");
+	for (host, invocation, token) in [
+		(&host_a, "invocation-a", Bytes::from_static(b"effect-a")),
+		(&host_b, "invocation-b", Bytes::from_static(b"effect-b")),
+	] {
+		server.authority.open(host.clone(), Str::new(invocation));
+		server
+			.authority
+			.authorize(host, invocation, token, grants.clone(), 100, 1, 1)
+			.expect("authorize extension invocation");
+	}
+	let hello = pb::ClientHello {
+		client: "envd-extension-test".to_owned(),
+		schema_rev: omp_proto::SCHEMA_REV,
+		capabilities: vec!["env.fs.read".to_owned()],
+		..Default::default()
+	};
+	let (crossed, _crossed_broker) = dial_client(
+		&socket_a,
+		&hello,
+		omp_env::DataScope::new(sf!("invocation-b"), Bytes::from_static(b"effect-b"), 1, 1),
+	)
+	.await;
+	let probe = root.path().join("endpoint-probe.txt");
+	fs::write(&probe, b"endpoint isolation").expect("write endpoint probe");
+	let request = pb::DataRequest {
+		body:  Some(data_request::Body::Document(pb::DocumentOp {
+			op:    Some(document_op::Op::Stat(document_pb::StatPathRequest {
+				uri:             Url::from_file_path(&probe)
+					.expect("workspace probe URI")
+					.to_string(),
+				follow_symlinks: document_pb::FollowSymlinks::Yes as i32,
+			})),
+			props: Default::default(),
+		})),
+		props: Default::default(),
+	};
+	crossed
+		.request(request.clone())
+		.await
+		.expect_err("extension B reused extension A endpoint");
+	let (own, _own_broker) = dial_client(
+		&socket_b,
+		&hello,
+		omp_env::DataScope::new(sf!("invocation-b"), Bytes::from_static(b"effect-b"), 1, 1),
+	)
+	.await;
+	own.request(request)
+		.await
+		.expect("extension B uses its own endpoint");
+	shutdown.cancel();
+	task_a
+		.await
+		.expect("extension A socket task")
+		.expect("extension A socket shutdown");
+	task_b
+		.await
+		.expect("extension B socket task")
+		.expect("extension B socket shutdown");
+}
+
 /// App-authority DATA frame: no invocation scope, so admission rides the
 /// connection grants rather than the worker effect envelope.
 fn unscoped_data_frame(request_id: u64, body: data_request::Body) -> pb::ClientFrame {

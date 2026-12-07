@@ -160,7 +160,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.protobuf != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install pinned buf
@@ -215,6 +215,28 @@ jobs:
           mkdir -p "$base"
           git archive "refs/remotes/origin/${BASE_REF}" crates/proto | tar -x -C "$base"
           buf breaking crates/proto --against "$base/crates/proto"
+      # ADR 0083 S2: the Python gRPC client is generated from the descriptor set the
+      # build embeds, on CPython 3.14t (the interpreter crates/py embeds), and must
+      # never be committed.
+      - name: Select pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Write the embedded descriptor set
+        run: cargo run --quiet --locked -p omp-proto --example descriptor_set -- "$RUNNER_TEMP/omp-descriptor-set.bin"
+      - name: Install CPython 3.14t and the generator runtime
+        run: |
+          set -euo pipefail
+          command -v uv >/dev/null || pipx install uv
+          uv python install 3.14t
+          uv venv --python 3.14t "$RUNNER_TEMP/py314t"
+          uv pip install --python "$RUNNER_TEMP/py314t/bin/python" --only-binary :all: -r clients/python/requirements.txt
+      - name: Test the Python client generator, handshake and commit guard
+        env:
+          OMP_DESCRIPTOR_SET: ${{ runner.temp }}/omp-descriptor-set.bin
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/py314t/bin/python" scripts/test_gen_python_client.py
+          "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_hello.py
+          python3 scripts/check-generated-python.py
 
   # ADR 0035: lintx counts bare-string error variants and formatted error
   # values per crate and fails a crate whose count rose above
@@ -658,7 +680,8 @@ jobs:
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "20";' 'Acquire::https::Timeout "20";' \
             | sudo tee /etc/apt/apt.conf.d/99-fail-fast >/dev/null
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y pipx zstd
+          # bubblewrap confines a user extension's host in the P9 sandbox proofs (ADR 0075).
+          sudo apt-get install --no-install-recommends -y bubblewrap pipx zstd
           command -v uv >/dev/null || pipx install uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -709,6 +732,11 @@ jobs:
       # (`threads-required = "num-cpus"` in .config/nextest.toml), so these
       # proofs never race for sockets or the shared embedded interpreter.
       - name: Run proofs P9-P14
+        env:
+          # The hosted runner refuses Bubblewrap's loopback setup, so the P9 proofs that start a
+          # user extension's host print NOT EXERCISED here instead of running (ADR 0075). Only this
+          # step sets it; BuildBuddy's remote-p9-linux-gates run is the evidence.
+          OMP_E2E_HOSTED_BWRAP_LOOPBACK_SKIP: "1"
         run: |
           cargo nextest run --profile ci -p omp-e2e --locked \
             --test p9_isolation \

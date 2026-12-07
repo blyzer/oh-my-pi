@@ -65,6 +65,7 @@ mod data;
 pub mod keybindings;
 pub mod locate;
 mod models;
+mod presets;
 pub mod report;
 pub mod sessions;
 mod settings;
