@@ -75,15 +75,71 @@ It is not an RPC or ACP problem: Tern talks to omp through the pty, not through 
 
 ### The official Rust SDK
 
-`tern-sdk` 0.1.0 (MIT, about 10k lines) is not a fit:
-- Its `Session` opens the tty, sets raw mode, decodes keys and blocks on reads. That collides with
-  `omp-tui` owning the terminal and the one input mailbox.
-- It depends on the `base64` crate, which is banned.
-- Props are untyped `Map<String, Value>`, and errors carry `String` payloads.
-- It reads `TERN_TSP*` variables.
-- It diffs the whole view on every render and has no `settle`, so memory grows with the session.
+Re-checked on 2026-12-06 against `tern-sdk` 0.2.0 (MIT; `stencil-hq/tern-sdk`, `rust/Cargo.toml:15`;
+7,946 lines in `src/`, 10,271 with `tests/` and `examples/`). The earlier review covered 0.1.0. The
+decision stands: the wire module stays in-house and omp takes no dependency on `tern-sdk`. Some of
+the old reasons did not survive the re-check, so each is restated below with its 0.2.0 location. All
+SDK paths are relative to `rust/`. 0.1.0 is not available in the clone, which holds one commit
+(`ee7f1fd`), so nothing here says what 0.1.0 did.
 
-Its wire format, chunking rule and examples are useful as conformance vectors.
+Still true:
+- `base64` is a hard dependency: `[dependencies.base64]` 0.23.1 with no `optional` and no
+  `[features]` table (`Cargo.toml:57-58`), used by `use base64::Engine as _` and
+  `STANDARD.encode` for blob bodies (`src/wire.rs:12`, `src/wire.rs:746`). Our ban covers our own
+  direct use: `AGENTS.md:303-305` and the clippy rules at `clippy.toml:7-8` and `clippy.toml:39`. It does
+  not cover a transitive copy, and `base64` 0.13.1, 0.22.1 and 0.23.1 are already in `Cargo.lock`
+  (`Cargo.lock:764-780`) through crates such as `reqwest` and `ureq`. So the ban alone is a weak reason.
+  It does mean `tern-sdk` would be the one place a wire encoder lives outside `omp_core::encoding`.
+
+Partly true:
+- *Terminal ownership.* `Session::connect` opens the tty with `Tty::open` (raw mode, `src/session.rs:575`,
+  `src/term.rs:163-167`). `Session::with_terminal(impl Terminal + 'static, Options)` takes a host
+  terminal instead (`src/session.rs:585-590`), so "opens the tty" holds only for `connect` and `Tty`
+  is not forced on a host. Whether 0.1.0 had `with_terminal` is not re-verified.
+- *The real obstacle is input.* `Session` owns the read loop: it holds its own key `Decoder` and
+  `Parser` (`src/session.rs:604-605`), pulls bytes through `Terminal::read` (`src/session.rs:1017`,
+  `src/term.rs:101`) and hands out `Input` from the blocking `next` (`src/session.rs:974-989`) and
+  `pump` (`src/session.rs:997-1003`). `with_terminal` always runs the handshake
+  (`src/session.rs:589`, `src/session.rs:627`). It writes its own `hello` plus DA1 (`src/session.rs:663-671`)
+  and blocks on `term.read` until the `hello` reply, DA1 or its timeout (`src/session.rs:672-684`). The
+  `Session` struct is built only inside `start` (`src/session.rs:595-617`), and no public constructor
+  takes a `hello` already received. In omp the startup probe has already sent `hello` before the DA1
+  fence and consumed the reply into `ProbeResults::tsp` (`crates/tui/src/graphics.rs:291-293`,
+  `crates/tui/src/graphics.rs:448-455`), and `Terminal::handle_response` queues later `tsp;` replies
+  and events for `Terminal::take_tsp` (`crates/tui/src/terminal.rs:1813-1814`,
+  `crates/tui/src/terminal.rs:1894`). A `Session` would repeat a handshake whose answer is gone, and
+  would read the input that `omp-tui` owns as the one mailbox.
+- *Environment.* `connect` reads `TERN_TSP`, `STY`, `ZELLIJ`, `TMUX` and `TMUX_PANE` and runs
+  `tmux show-options -qv @tern-tsp` (`src/session.rs:496-517`, `src/session.rs:522-527`,
+  `src/session.rs:568`). Its only input is `Options`, so it has no override. `Options::default()` reads
+  `TERN_TSP_RECORD` (`src/session.rs:93-105`). `with_terminal` skips the tty check and the probe
+  (`src/session.rs:565-570` against `src/session.rs:589`), but not the `Options::default()` read.
+  omp gates on `OMP_TSP` and `OMP_TSP_RECORD` instead (`crates/tui/src/tsp/mod.rs:38`,
+  `crates/tui/src/tsp/record.rs:20`).
+- *Props.* The typed builders (`ui::card()`, `ui::table()`, `ui::editor()`, and others) sit on top of
+  untyped storage: `Node` keeps `Map<String, Value>` (`src/ui/node.rs:51`, `src/ui/node.rs:129`), the
+  escape hatch is `.prop(name, impl Serialize)` (`src/ui/node.rs:660`), and the wire form is
+  `WireNode.p` and `Op::Set.props`, both `Map<String, Value>` (`src/wire.rs:488`, `src/wire.rs:511`).
+  "Props are untyped" is therefore true at the wire and storage layer, not at the builder layer.
+
+No longer true:
+- *Errors.* They are a `thiserror` enum (`src/lib.rs:61`) with typed variants such as `Io`, `Json`,
+  `BlobTooLarge(usize)` and `Timeout(&'static str)` (`src/lib.rs:62-91`). Some variants still carry
+  `String` payloads: `DuplicateId { path, key }` (`src/lib.rs:73`, `src/lib.rs:75`), `InvalidView(String)` (`src/lib.rs:79`)
+  and `SurfaceClosed(String)` (`src/lib.rs:85`).
+- *`settle`.* `Session::settle` sends `Op::Settle` (`src/session.rs:857-859`). It is documented as a hint
+  that a node "won't change soon" (`src/session.rs:853`).
+- *Diffing.* The reconciler does not diff the whole view on every render when the view keeps its
+  unchanged subtrees as clones of the last render's nodes: those are "neither rebuilt nor diffed"
+  (`src/reconcile.rs:14-17`, `README.md:140-144`). The per-node diff is `src/reconcile.rs:562`.
+
+Not re-verified:
+- What a render costs for a view omp would build, which depends on whether it keeps clones.
+- Whether session memory grows without `settle`. Neither the 0.1.0 claim nor a 0.2.0 measurement is
+  recorded, so it is not carried forward as fact.
+- Whether 0.1.0 had `with_terminal`.
+
+The wire format, chunking rule and examples remain useful as conformance vectors.
 
 ## Decision
 
@@ -216,6 +272,8 @@ The owner accepted the recommendations for the six decisions left open:
     description instead of cells is deferred; nothing in phases 0 to 4 depends on it.
 
 ## Status in omp
+
+SDK re-check (2026-12-06, `tern-sdk` 0.2.0): the status is unchanged and the Decision stands. The SDK reasons in Context are corrected with 0.2.0 locations.
 
 Phase 0 done (`crates/tui/src/tsp/`):
 - typed wire messages, framing and chunking with Tern's cut rule, a reply and event reader;
