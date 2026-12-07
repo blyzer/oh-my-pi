@@ -1,8 +1,6 @@
 //! Verifies nullable worktree queries and revision- and generation-fenced
 //! process operations.
 
-#![cfg(unix)]
-
 use std::{net::TcpListener, time::Duration};
 
 use omp_envd::exec::ExecHost;
