@@ -476,8 +476,17 @@ fn plan_absent_read_denies(
 		};
 		// A snapshot that would hold too many entries is refused here, so the
 		// guarantee is reported unavailable instead of failing the launch later.
+		// Counts what the snapshot would bind: an existing read-deny entry is
+		// masked, not bound, so it does not count toward the cap.
 		let oversized = fs::read_dir(&directory).map_or(true, |entries| {
-			entries.take(MAX_SNAPSHOT_ENTRIES + 1).count() > MAX_SNAPSHOT_ENTRIES
+			entries
+				.filter(|entry| {
+					entry
+						.as_ref()
+						.map_or(true, |entry| !existing_read_deny(spec, &directory, &entry.file_name()))
+				})
+				.take(MAX_SNAPSHOT_ENTRIES + 1)
+				.count() > MAX_SNAPSHOT_ENTRIES
 		});
 		if oversized {
 			unsupported = true;
@@ -509,6 +518,17 @@ fn plan_absent_read_denies(
 	}
 	AbsentReadDenies { masks, unsupported }
 }
+/// Whether `name` in `directory` is a read-deny path that exists, which a
+/// snapshot masks instead of binding.
+fn existing_read_deny(spec: &SandboxSpec, directory: &Path, name: &OsString) -> bool {
+	spec.read_deny.iter().any(|path| {
+		path.file_name() == Some(name.as_os_str())
+			&& path
+				.parent()
+				.and_then(|parent| fs::canonicalize(parent).ok())
+				.is_some_and(|parent| parent == directory)
+	})
+}
 
 /// Replaces `directory` with a tmpfs and re-binds the entries it holds now,
 /// except `hidden` and every name an existing read-deny path masks later. Reads
@@ -526,15 +546,7 @@ fn push_directory_snapshot(
 		path: path.to_path_buf(),
 		source,
 	};
-	let existing_denied = |name: &OsString| {
-		spec.read_deny.iter().any(|path| {
-			path.file_name() == Some(name.as_os_str())
-				&& path
-					.parent()
-					.and_then(|parent| fs::canonicalize(parent).ok())
-					.is_some_and(|parent| parent == directory)
-		})
-	};
+	let existing_denied = |name: &OsString| existing_read_deny(spec, directory, name);
 	let mut entries = Vec::new();
 	for entry in fs::read_dir(directory).map_err(|source| backend_path(directory, source))? {
 		let entry = entry.map_err(|source| backend_path(directory, source))?;

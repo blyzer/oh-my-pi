@@ -571,6 +571,24 @@ fn an_absent_read_deny_beside_an_oversized_directory_drops_the_guarantee_not_the
 	assert_caveat(&plan, Capability::FsReadDeny);
 }
 
+#[test]
+fn existing_read_deny_entries_do_not_count_toward_the_snapshot_cap() {
+	let root = tempdir().expect("temporary paths");
+	let directory = fs::canonicalize(root.path()).expect("canonical directory");
+	for index in 0..2048 {
+		fs::write(directory.join(format!("entry-{index}")), "x").expect("entry");
+	}
+	let masked = directory.join("masked");
+	fs::write(&masked, "x").expect("existing denied entry");
+	let mut spec = SandboxSpec::new(executable());
+	spec.deny_read(masked).expect("existing deny");
+	spec
+		.deny_read(directory.join("not-created"))
+		.expect("future deny");
+
+	assert!(compile(spec).enforced().contains(Capability::FsReadDeny));
+}
+
 /// Moves `granted` aside and leaves a symlink to it at the old path, as when a
 /// root recorded by its canonical path is later reached through a link. Returns
 /// the path the kernel now resolves it to.
