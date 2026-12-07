@@ -1335,6 +1335,47 @@ fn apply_claude_code_fingerprint(body: &mut MessagesRequest, context: &EncodeCon
 	body.max_tokens = Some(body.max_tokens.unwrap_or(ceiling).min(ceiling));
 }
 
+/// Logs digests of the wire body with `cache_control` markers removed, so two
+/// requests can be compared for prefix equality. Markers move between requests
+/// by design (`budget_cache_breakpoints`), so they must not enter the digest.
+/// ADR 0056 P1; diagnostic only, never changes the body sent.
+fn p1_log_wire_digests(body: &[u8]) {
+	fn strip_cache_control(value: &mut serde_json::Value) {
+		match value {
+			serde_json::Value::Object(map) => {
+				map.remove("cache_control");
+				map.values_mut().for_each(strip_cache_control);
+			},
+			serde_json::Value::Array(items) => items.iter_mut().for_each(strip_cache_control),
+			_ => {},
+		}
+	}
+	fn digest(value: &serde_json::Value) -> String {
+		let mut stripped = value.clone();
+		strip_cache_control(&mut stripped);
+		let bytes = serde_json::to_vec(&stripped).unwrap_or_default();
+		let mut hasher = std::collections::hash_map::DefaultHasher::new();
+		std::hash::Hash::hash(&bytes, &mut hasher);
+		format!("{:016x}", std::hash::Hasher::finish(&hasher))
+	}
+	let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+		return;
+	};
+	let messages: Vec<String> = value
+		.get("messages")
+		.and_then(serde_json::Value::as_array)
+		.map_or_else(Vec::new, |items| items.iter().map(digest).collect());
+	let system = value.get("system").map_or_else(String::new, digest);
+	let tools = value.get("tools").map_or_else(String::new, digest);
+	tracing::info!(
+		target: "omp_p1",
+		system = %system,
+		tools = %tools,
+		messages = %serde_json::to_string(&messages).unwrap_or_default(),
+		"p1 wire digests"
+	);
+}
+
 fn serialize_body(body: &MessagesRequest) -> Result<Bytes, Error> {
 	serde_json::to_vec(body)
 		.map(Bytes::from)
@@ -2228,6 +2269,10 @@ impl Codec for AnthropicCodec {
 			betas.insert(sf!(CLAUDE_CODE_EFFORT_BETA));
 		}
 		let projected = project(MessagesIntent { body, fallbacks: Vec::new(), betas }, self.adapter)?;
+		// ADR 0056 P1 control 1: diagnostic only, emitted just for the `omp_p1` target.
+		if tracing::enabled!(target: "omp_p1", tracing::Level::INFO) {
+			p1_log_wire_digests(&projected.body);
+		}
 		let mut headers =
 			vec![RequestHeader { name: sf!("content-type"), value: sf!("application/json") }];
 		if claude_code_oauth {
