@@ -3147,6 +3147,18 @@ async fn reload_host(commands: &flume::Sender<ControlHostCommand>) -> Result<u64
 		.map_err(|_| ExtHostError::Unavailable)?
 }
 
+/// Whether a watched-tree event records a source change. Reads are the host
+/// importing its own files, not edits; among \`Access\` events only a write
+/// closing counts. Every other kind keeps forwarding.
+fn link_event_is_edit(kind: &notify::EventKind) -> bool {
+	use notify::event::{AccessKind, AccessMode};
+	match kind {
+		notify::EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+		notify::EventKind::Access(_) => false,
+		_ => true,
+	}
+}
+
 fn spawn_link_watcher(
 	root: &Path,
 	extension: Str,
@@ -3155,7 +3167,10 @@ fn spawn_link_watcher(
 ) -> Option<LinkWatcher> {
 	let (events, changes) = flume::unbounded();
 	let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-		if event.is_ok() {
+		if event
+			.as_ref()
+			.is_ok_and(|event| link_event_is_edit(&event.kind))
+		{
 			let _ = events.send(());
 		}
 	})
@@ -4451,6 +4466,17 @@ async fn dispatch_control_service(
 #[cfg(test)]
 mod tests {
 	use omp_core::Hash32;
+
+	#[test]
+	fn link_reads_are_not_source_edits() {
+		use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind};
+		assert!(!link_event_is_edit(&notify::EventKind::Access(AccessKind::Open(AccessMode::Any))));
+		assert!(!link_event_is_edit(&notify::EventKind::Access(AccessKind::Read)));
+		assert!(link_event_is_edit(&notify::EventKind::Access(AccessKind::Close(AccessMode::Write))));
+		assert!(link_event_is_edit(&notify::EventKind::Modify(ModifyKind::Data(DataChange::Any))));
+		assert!(link_event_is_edit(&notify::EventKind::Create(CreateKind::File)));
+		assert!(link_event_is_edit(&notify::EventKind::Remove(RemoveKind::File)));
+	}
 
 	/// ADR 0050, second amendment: FREEZE folds `subagent_writable` from the
 	/// authenticated manifest. The FREEZE payload claims the opposite for both
