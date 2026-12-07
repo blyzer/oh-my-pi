@@ -1,4 +1,4 @@
-# 0083. A generated Python client for the extension SDK: what it would replace, and whether ADR 0048 Decision 2 fires
+# 0083. A generated Python client for the extension SDK: what it would replace, and ADR 0048 Decision 2's fired trigger
 
 Status: proposed (2026-12-03; not owner-reviewed; nothing here is authorized to be built until the owner answers O1 to O6)
 Date: 2026-12-03
@@ -21,7 +21,7 @@ Research: [rpc-clients.md](../research/rpc-clients.md). This record is the "late
 
 - ADR 0069 O1: the owner wants the generated gRPC clients **built**, not deferred.
 - The first consumer: "el SDK deberia ser generico en python para las extensiones; si es el surface de omp2 mucho menos necesito saber el cliente; y typescript ha sido descartado como surface para extensiones en omp2".
-- ADR 0048 Decision 2's trigger: "si procede".
+- ADR 0048 Decision 2's trigger: "si procede". The trigger has fired by owner decision (ruling dated 2026-12-07); see "ADR 0048 Decision 2's trigger has fired".
 - Reading (the author's translation, to be confirmed in O1): the SDK should be one generic Python SDK for extensions; if the consumer is omp2's own surface, the owner needs to know much less about the client; TypeScript is discarded as an extension surface in omp2.
 
 Stated plainly, as the owner decided: **TypeScript is out as an extension surface. Go has no consumer unless the owner names one.** ADR 0069 Deferred item 8 (Go generation) and the Go-module half of item 9 are therefore closed as not applicable (see "Preconditions").
@@ -72,22 +72,24 @@ Stated plainly, as the owner decided: **TypeScript is out as an extension surfac
 - Protobuf means `protox`; there is no system `protoc` (cited by ADR 0069 as `AGENTS.md:656`; not re-read here).
 - ADR 0036 (Python-only) and ADR 0006 were not re-read in this pass (UNVERIFIED); nothing below touches them.
 
-## Does ADR 0048 Decision 2's trigger fire?
+## ADR 0048 Decision 2's trigger has fired
 
-The trigger is "independently released external SDKs consume these `.proto` files". It fires if and only if a Python artefact built from the `.proto` files is released outside the omp release.
+The trigger is "independently released external SDKs consume these `.proto` files". It has fired, by owner decision dated 2026-12-07: the owner's "si procede" on ADR 0069 O1 (first recorded 2026-12-03) is the answer to that trigger, and ADR 0069 already treats it as fired. This record takes the ruling as given.
 
-| Case | Released with omp? | Consumes `.proto`? | Fires? |
+ADR 0048 Decision 2 attaches one consequence to a fired trigger. Its text: "Revisit when either happens: independently released external SDKs consume these `.proto` files (then consider the BSR)" (`:63-67`). So Decision 2 (no schema registry) is to be revisited and the BSR considered. The text does not say the registry or the BSR must be adopted, and it does not say how the revisit ends.
+
+| Case | Released with omp? | Consumes `.proto`? | Independent release? |
 |---|---|---|---|
 | The in-binary SDK (`omp`) | Yes (frozen into the binary, (c)) | No: CONTROL is hand-written JSON, DATA goes through Rust | No |
-| `omp-stub` | Intended independent, no pipeline today | No | No, not today |
+| `omp-stub` | Intended independent, no pipeline today | No | Not today |
 | A generated client wheel built in CI from the same commit and attached to the omp release (version equals omp's) | Yes | Yes | No: every producer and consumer still builds from one commit |
 | The same wheel on a public registry on its own cadence | No | Yes | **Yes** |
 
-The owner's "si procede" is recorded. In this design the trigger fires only for the last row. What follows:
+The table classifies cases by whether they are independent releases. It does not decide the trigger, which has fired by owner decision. The revisit that Decision 2 requires weighs these options:
 
-- **Git-versioned schemas (Decision 2 stays).** The client is built from a tag, or from the descriptor set that one `protox` command writes (research note section 5). No external account or token. The wheel version equals the omp version, so the pairing is exact. Costs: consumers outside omp's release take the generated code from an omp release asset; there is no hosted remote generation; compatibility depends on `buf breaking` plus the Hello rules.
+- **Git-versioned schemas (keep Decision 2).** The client is built from a tag, or from the descriptor set that one `protox` command writes (research note section 5). No external account or token. The wheel version equals the omp version, so the pairing is exact. Costs: consumers outside omp's release take the generated code from an omp release asset; there is no hosted remote generation; compatibility depends on `buf breaking` plus the Hello rules.
 - **BSR.** Gives hosted generation and per-language packages, and an independent cadence. It needs an external account, a publishing token and a third-party service in the release path. It contradicts Decision 3 (remote plugins, generated SDKs), so an amendment to 0048 is needed. Its commit identities do not map to `SCHEMA_REV`, which is one manual global counter (`crates/proto/src/lib.rs:45-51`; ADR 0069 Deferred item 4). It cannot describe CONTROL at all, because CONTROL is not protobuf on the wire. [INFERENCE] The registry adds a second source of truth with no consumer that needs it.
-- **Recommendation:** git-versioned, released with omp. The trigger then does not fire, and this record does not amend ADR 0048. If the owner later wants a public registry release, that is a new record that fires the trigger, answers BSR versus git, and switches `buf breaking` to a source-level category for the packages the client exposes.
+- **Recommendation (the proposed outcome of the revisit; not owner-reviewed):** after weighing the BSR, keep git-versioned schemas, released with omp. This record does not amend ADR 0048. If the owner later wants a public registry release, that is a new record that answers BSR versus git for that release and switches `buf breaking` to a source-level category for the packages the client exposes.
 
 ## Preconditions of ADR 0069 ("Deferred", items 1 to 9)
 
@@ -107,7 +109,7 @@ The owner's "si procede" is recorded. In this design the trigger fires only for 
 
 **D1. The extension SDK keeps reaching omp through CONTROL and DATA.** It never holds a daemon gRPC channel. A generated gRPC client is not part of the `omp` package.
 
-**D2. Build the generated Python gRPC client as a product of the omp build and release.** Same commit, same version, schemas in git, no registry. Generated code is never committed. ADR 0048 is not amended and Decision 2's trigger does not fire.
+**D2. Build the generated Python gRPC client as a product of the omp build and release.** Same commit, same version, schemas in git, no registry. Generated code is never committed. ADR 0048 Decision 2's trigger has fired (owner decision, 2026-12-07). This decision is the proposed outcome of the revisit it requires; ADR 0048 is not amended.
 
 **D3. Scope: `gateway`, `auth`, `blob`, `inference` and `session` only.** `env`, `toolhost`, `control`, `telemetry`, `ui` and `collab` are not client surfaces.
 
@@ -117,7 +119,7 @@ The owner's "si procede" is recorded. In this design the trigger fires only for 
 
 ## Options
 
-| Option | What | Trigger | Verdict |
+| Option | What | Released outside omp | Verdict |
 |---|---|---|---|
 | A | Do nothing: no generated client | none | Rejected: the owner said build it |
 | B | Generate the SDK's message types from the protos and replace the hand-written dataclasses | no | Deferred (D5): needs a serde-shaped generator or CONTROL moved to real protobuf; both are bigger than a client |
