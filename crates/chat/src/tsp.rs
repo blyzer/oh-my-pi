@@ -932,8 +932,10 @@ impl Surface {
 		}
 		if !self.hello.has_feature("blobs") {
 			for (id, blob) in fresh {
-				self.blobs.states.insert(id.to_string(), BlobState::Sent);
+				// Sent only once the write succeeded: a failed one leaves the id unhandled, so
+				// the next present delivers it again.
 				self.send_blob(writer, &id, &blob)?;
+				self.blobs.states.insert(id.to_string(), BlobState::Sent);
 			}
 			return Ok(());
 		}
@@ -978,8 +980,11 @@ impl Surface {
 				}
 			}
 			for id in &query.ids {
-				if !have.contains(id) {
-					self.send_asked_inline(writer, id)?;
+				if !have.contains(id)
+					&& let Err(error) = self.send_asked_inline(writer, id)
+				{
+					self.withdraw_asked(&query.ids);
+					return Err(error);
 				}
 			}
 		}
@@ -997,28 +1002,56 @@ impl Surface {
 			}
 		}
 		for id in &due {
-			self.send_asked_inline(writer, id)?;
+			if let Err(error) = self.send_asked_inline(writer, id) {
+				self.withdraw_asked(&due);
+				return Err(error);
+			}
 		}
 		Ok(())
 	}
 
 	/// Moves `id` from asked to sent, returning its bytes; `None` when it was
-	/// not asked.
+	/// not asked. The terminal already holds it, so nothing is written.
 	fn mark_sent(&mut self, id: &str) -> Option<Blob> {
-		let blob = match self.blobs.states.get(id) {
-			Some(BlobState::Asked(blob)) => blob.clone(),
-			_ => return None,
-		};
+		let blob = self.asked_blob(id)?;
 		self.blobs.states.insert(id.to_owned(), BlobState::Sent);
 		Some(blob)
 	}
 
+	/// The bytes of `id` while it is asked; `None` when it was not asked.
+	fn asked_blob(&self, id: &str) -> Option<Blob> {
+		match self.blobs.states.get(id) {
+			Some(BlobState::Asked(blob)) => Some(blob.clone()),
+			_ => None,
+		}
+	}
+
 	/// Sends `id` inline when it still waits on a query: the terminal lacked it
-	/// or did not answer.
+	/// or did not answer. It becomes `Sent` only once the write succeeded; a
+	/// failed write withdraws it, so a later present asks the terminal again.
 	fn send_asked_inline(&mut self, writer: &mut impl io::Write, id: &Str) -> io::Result<()> {
-		match self.mark_sent(id.as_str()) {
-			Some(blob) => self.send_blob(writer, id, &blob),
-			None => Ok(()),
+		let Some(blob) = self.asked_blob(id.as_str()) else {
+			return Ok(());
+		};
+		match self.send_blob(writer, id, &blob) {
+			Ok(()) => {
+				self.blobs.states.insert(id.to_string(), BlobState::Sent);
+				Ok(())
+			},
+			Err(error) => {
+				self.withdraw_asked(std::slice::from_ref(id));
+				Err(error)
+			},
+		}
+	}
+
+	/// Forgets each asked id in `ids` that a failed write left unsent, so the
+	/// next present asks for it again. Ids already `Sent` are kept.
+	fn withdraw_asked(&mut self, ids: &[Str]) {
+		for id in ids {
+			if matches!(self.blobs.states.get(id.as_str()), Some(BlobState::Asked(_))) {
+				self.blobs.states.remove(id.as_str());
+			}
 		}
 	}
 
@@ -1970,6 +2003,73 @@ mod tests {
 			[vec![id.to_owned()], vec![id.to_owned()]],
 			"the new epoch asks again"
 		);
+	}
+
+	/// A terminal connection whose writes fail while `fail` is set, as a dropped
+	/// one does.
+	#[derive(Default)]
+	struct Flaky {
+		fail: bool,
+		out:  Vec<u8>,
+	}
+
+	impl io::Write for Flaky {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			if self.fail {
+				return Err(io::ErrorKind::BrokenPipe.into());
+			}
+			self.out.extend_from_slice(buf);
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	fn present_with(
+		surface: &mut Surface,
+		writer: &mut Flaky,
+		blocks: &[RenderedBlock],
+		now: Duration,
+	) -> io::Result<()> {
+		surface.present(writer, blocks, "", 0, "", now, TspStreamPacing::Raw)
+	}
+
+	#[test]
+	fn an_inline_blob_whose_write_failed_is_sent_by_the_next_present() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&[], source_of(PNG));
+		let mut writer = Flaky::default();
+		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
+		writer.fail = true;
+		let failed = present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO);
+		assert!(failed.is_err(), "the write fails");
+		writer.fail = false;
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO).expect("present");
+		assert!(position(&writer.out, b"\x1b_tsp;b;").is_some(), "the failed blob is sent again");
+	}
+
+	#[test]
+	fn an_asked_blob_whose_inline_write_failed_is_asked_again_then_sent() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut writer = Flaky::default();
+		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO).expect("query");
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
+		writer.fail = true;
+		let failed = present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1));
+		assert!(failed.is_err(), "the inline write fails");
+		writer.fail = false;
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
+			.expect("the id is asked again");
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
+			.expect("present");
+		assert!(position(&writer.out, b"\x1b_tsp;b;").is_some(), "the retry is answered and sent");
 	}
 
 	#[test]
