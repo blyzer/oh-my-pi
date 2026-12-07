@@ -49,6 +49,13 @@ filter = 'package(omp-e2e)'
 threads-required = "num-cpus"
 slow-timeout = { period = "120s", terminate-after = 5 }
 
+# The hosted P9 job prints NOT EXERCISED, not a pass, for the P9 proofs that need a sandboxed
+# user-extension host when its runner refuses Bubblewrap's loopback setup (ADR 0075). CI hides a
+# passing test's output unless told otherwise, so show that binary's output on success.
+[[profile.ci.overrides]]
+filter = 'binary(p9_continuation_grants)'
+success-output = "immediate"
+
 # This test drives four blocking `rust-analyzer scip` runs (two updates, a
 # live rebuild, and a corrupt-cache repair) plus one detached refresh. On a
 # quiet Mac the whole test finishes in about 50s (run 42443482393). On the
