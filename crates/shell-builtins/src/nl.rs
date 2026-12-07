@@ -706,7 +706,7 @@ fn number_files(host: &mut Host, settings: &Settings, files: &[&OsString]) -> i3
 mod tests {
 	use std::{fs, path::Path};
 
-	use super::Nl;
+	use super::{Nl, section_delimiter};
 	use crate::host::run_util;
 
 	fn nl(argv: &[&str], stdin: &str) -> (i32, String, String) {
