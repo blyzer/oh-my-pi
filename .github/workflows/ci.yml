@@ -306,6 +306,8 @@ jobs:
         with:
           path: target/tla/*.jar
           key: tla2tools-${{ runner.os }}-${{ hashFiles('scripts/check-tla-models.sh') }}
+      - name: Print the JDK the model check runs on
+        run: echo "JAVA_HOME=$JAVA_HOME" && java -version
       - name: Model-check ElasticSlots and its bridge configuration with pinned TLC
         run: scripts/check-tla-models.sh
 
