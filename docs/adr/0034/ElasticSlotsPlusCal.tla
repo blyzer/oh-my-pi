@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS N, H, MaxResizes, MaxLive, RowValues, SnapshotValues,
-          NoFinal, Placeholder, Blank, OverflowMarker
+          NoFinal, Placeholder, Blank, OverflowMarker, EagerHide
 
 ASSUME
     /\ N \in Nat \ {0}
@@ -23,6 +23,7 @@ ASSUME
     /\ Placeholder # Blank
     /\ Placeholder # OverflowMarker
     /\ Blank # OverflowMarker
+    /\ EagerHide \in BOOLEAN   \* Q1 switch, default FALSE (see ElasticSlots.tla)
 
 Blocks == 1..N
 ModelRows == {"row-a", "row-b"}
@@ -85,6 +86,9 @@ variables
 
 define {
   Maximum(left, right) == IF left >= right THEN left ELSE right
+
+  \* Viewport geometry (ADR 0034): 0 hidden, 1 pulse, 2 compact, 3 full (h >= 3).
+  GeoOf(h) == IF h >= 3 THEN 3 ELSE h
 
   RECURSIVE DoubleRows(_)
   DoubleRows(snapshot) ==
@@ -159,6 +163,7 @@ define {
   Presented(ph, finals, emission, i, wx) ==
       \/ ph[i] = "Active"
       \/ /\ ph[i] = "Finalized"
+         /\ ~EagerHide
          /\ Len(Render(Unemitted(finals[i], i, emission), wx)) > 0
 
   PresentedSet(ph, finals, emission, wx) ==
@@ -202,8 +207,11 @@ define {
                        /\ requested[i] \in 1..H
                   ELSE /\ al[i] \in 1..H
                        /\ requested[i] = al[i]
-             ELSE /\ al[i] = 0
-                  /\ requested[i] = 0
+             ELSE IF EagerHide /\ ph[i] = "Finalized"
+                  THEN /\ al[i] \in 0..1
+                       /\ requested[i] = 0
+                  ELSE /\ al[i] = 0
+                       /\ requested[i] = 0
       /\ ReservationTotal(al, requested, 1)
          + SummaryRows(ph, finals, emission, wx, hx) <= hx
 
@@ -211,13 +219,23 @@ define {
       [i \in Blocks |->
           IF VisiblePresented(ph, finals, emission, wx, hx, i) THEN 1 ELSE 0]
 
+  \* FinalizeHeights: heights a finalizing block i writes, as <<painted, requested>>.
+  \* ADR 0034 Q1, EagerHide: i paints one pulse row and drains, but only if that fits.
+  FinalizeHeights(ph, finals, emission, i, wx, hx) ==
+      LET canon == CanonicalAllocation(ph, finals, emission, wx, hx)
+          pulse == [canon EXCEPT ![i] = 1]
+          drain == [canon EXCEPT ![i] = 0]
+      IN IF EagerHide /\ AllocationStateOK(pulse, drain, ph, finals, emission, wx, hx)
+         THEN <<pulse, drain>>
+         ELSE <<canon, canon>>
+
   SnapshotHeight(ph, wants, finals, i, wx) ==
       CASE ph[i] = "Active" ->
                Maximum(1, Len(Render(Unemitted(wants[i], i, emitted), wx)))
         [] ph[i] = "Queued" ->
                Maximum(1, Len(Render(Unemitted(wants[i], i, emitted), wx)))
         [] ph[i] = "Finalized" ->
-               Len(Render(Unemitted(finals[i], i, emitted), wx))
+               IF EagerHide THEN 0 ELSE Len(Render(Unemitted(finals[i], i, emitted), wx))
         [] OTHER -> 0
 
   RECURSIVE FullRows(_, _, _, _, _)
@@ -367,6 +385,20 @@ define {
       /\ (PartialHeadExists => emitted[c + 1] <= Len(want[c + 1]))
 
   Capacity == AllocationStateOK(alloc, target, phase, final, emitted, width, height)
+
+  \* GF: geometry levels hold per block (ADR 0034, "Viewport geometry").
+  GeometryFloor ==
+      \A i \in Blocks :
+          IF VisiblePresented(phase, final, emitted, width, height, i)
+          THEN /\ GeoOf(alloc[i]) >= 1
+               /\ (phase[i] = "Finalized") => (alloc[i] = 1)
+          ELSE \/ GeoOf(alloc[i]) = 0
+               \/ (EagerHide /\ phase[i] = "Finalized" /\ alloc[i] = 1 /\ target[i] = 0)
+
+  \* RF: the reservation fits the viewport (restates the reservation half of CAP).
+  ReservationFits ==
+      ReservationTotal(alloc, target, 1)
+      + SummaryRows(phase, final, emitted, width, height) <= height
   ExactCommittedHistory == history = CommittedRows(c, final) \o PartialHeadRows
 
   NoPrematureHistory ==
@@ -622,7 +654,7 @@ EnvironmentLoop:
         with (i \in Blocks) {
           await running
                 /\ ~shutdown
-                /\ phase[i] = "Active"
+                /\ (phase[i] = "Active" \/ (EagerHide /\ phase[i] = "Finalized"))
                 /\ alloc[i] # target[i];
           with (nextHeight = BridgeHeight(alloc[i], target[i]),
                 newAlloc = [alloc EXCEPT ![i] = nextHeight]) {
@@ -646,18 +678,13 @@ EnvironmentLoop:
                 /\ (mode[i] = "Mutable" \/ Prefix(want[i], snapshot));
           with (newPhase = [phase EXCEPT ![i] = "Finalized"],
                 newFinal = [final EXCEPT ![i] = snapshot],
-                newAlloc = CanonicalAllocation(
-                    newPhase,
-                    newFinal,
-                    emitted,
-                    width,
-                    height
-                )) {
+                newAlloc = FinalizeHeights(newPhase, newFinal, emitted, i, width, height)[1],
+                newTarget = FinalizeHeights(newPhase, newFinal, emitted, i, width, height)[2]) {
             phase := newPhase ||
             want[i] := snapshot ||
             final := newFinal ||
             alloc := newAlloc ||
-            target := newAlloc;
+            target := newTarget;
           };
         };
       } or {
@@ -818,7 +845,7 @@ EnvironmentLoop:
   }
 }
 } *)
-\* BEGIN TRANSLATION (chksum(pcal) = "8b391dd3" /\ chksum(tla) = "a5bf9e80")
+\* BEGIN TRANSLATION (chksum(pcal) = "b8229a06" /\ chksum(tla) = "8a705676")
 VARIABLES c, phase, mode, want, final, emitted, alloc, target, history, 
           native, width, height, resizes, epoch, replayMode, replayCursor, 
           replayEnd, replayPartial, replayPrepared, replayCut, flush, 
@@ -826,6 +853,9 @@ VARIABLES c, phase, mode, want, final, emitted, alloc, target, history,
 
 (* define statement *)
 Maximum(left, right) == IF left >= right THEN left ELSE right
+
+
+GeoOf(h) == IF h >= 3 THEN 3 ELSE h
 
 RECURSIVE DoubleRows(_)
 DoubleRows(snapshot) ==
@@ -900,6 +930,7 @@ Unemitted(snapshot, i, emission) ==
 Presented(ph, finals, emission, i, wx) ==
     \/ ph[i] = "Active"
     \/ /\ ph[i] = "Finalized"
+       /\ ~EagerHide
        /\ Len(Render(Unemitted(finals[i], i, emission), wx)) > 0
 
 PresentedSet(ph, finals, emission, wx) ==
@@ -943,8 +974,11 @@ AllocationStateOK(al, requested, ph, finals, emission, wx, hx) ==
                      /\ requested[i] \in 1..H
                 ELSE /\ al[i] \in 1..H
                      /\ requested[i] = al[i]
-           ELSE /\ al[i] = 0
-                /\ requested[i] = 0
+           ELSE IF EagerHide /\ ph[i] = "Finalized"
+                THEN /\ al[i] \in 0..1
+                     /\ requested[i] = 0
+                ELSE /\ al[i] = 0
+                     /\ requested[i] = 0
     /\ ReservationTotal(al, requested, 1)
        + SummaryRows(ph, finals, emission, wx, hx) <= hx
 
@@ -952,13 +986,23 @@ CanonicalAllocation(ph, finals, emission, wx, hx) ==
     [i \in Blocks |->
         IF VisiblePresented(ph, finals, emission, wx, hx, i) THEN 1 ELSE 0]
 
+
+
+FinalizeHeights(ph, finals, emission, i, wx, hx) ==
+    LET canon == CanonicalAllocation(ph, finals, emission, wx, hx)
+        pulse == [canon EXCEPT ![i] = 1]
+        drain == [canon EXCEPT ![i] = 0]
+    IN IF EagerHide /\ AllocationStateOK(pulse, drain, ph, finals, emission, wx, hx)
+       THEN <<pulse, drain>>
+       ELSE <<canon, canon>>
+
 SnapshotHeight(ph, wants, finals, i, wx) ==
     CASE ph[i] = "Active" ->
              Maximum(1, Len(Render(Unemitted(wants[i], i, emitted), wx)))
       [] ph[i] = "Queued" ->
              Maximum(1, Len(Render(Unemitted(wants[i], i, emitted), wx)))
       [] ph[i] = "Finalized" ->
-             Len(Render(Unemitted(finals[i], i, emitted), wx))
+             IF EagerHide THEN 0 ELSE Len(Render(Unemitted(finals[i], i, emitted), wx))
       [] OTHER -> 0
 
 RECURSIVE FullRows(_, _, _, _, _)
@@ -1108,6 +1152,20 @@ EmissionDiscipline ==
     /\ (PartialHeadExists => emitted[c + 1] <= Len(want[c + 1]))
 
 Capacity == AllocationStateOK(alloc, target, phase, final, emitted, width, height)
+
+
+GeometryFloor ==
+    \A i \in Blocks :
+        IF VisiblePresented(phase, final, emitted, width, height, i)
+        THEN /\ GeoOf(alloc[i]) >= 1
+             /\ (phase[i] = "Finalized") => (alloc[i] = 1)
+        ELSE \/ GeoOf(alloc[i]) = 0
+             \/ (EagerHide /\ phase[i] = "Finalized" /\ alloc[i] = 1 /\ target[i] = 0)
+
+
+ReservationFits ==
+    ReservationTotal(alloc, target, 1)
+    + SummaryRows(phase, final, emitted, width, height) <= height
 ExactCommittedHistory == history = CommittedRows(c, final) \o PartialHeadRows
 
 NoPrematureHistory ==
@@ -1385,7 +1443,7 @@ environment == /\ IF replayPrepared
                              \/ /\ \E i \in Blocks:
                                      /\ running
                                         /\ ~shutdown
-                                        /\ phase[i] = "Active"
+                                        /\ (phase[i] = "Active" \/ (EagerHide /\ phase[i] = "Finalized"))
                                         /\ alloc[i] # target[i]
                                      /\ LET nextHeight == BridgeHeight(alloc[i], target[i]) IN
                                           LET newAlloc == [alloc EXCEPT ![i] = nextHeight] IN
@@ -1408,18 +1466,13 @@ environment == /\ IF replayPrepared
                                           /\ (mode[i] = "Mutable" \/ Prefix(want[i], snapshot))
                                        /\ LET newPhase == [phase EXCEPT ![i] = "Finalized"] IN
                                             LET newFinal == [final EXCEPT ![i] = snapshot] IN
-                                              LET newAlloc ==            CanonicalAllocation(
-                                                                  newPhase,
-                                                                  newFinal,
-                                                                  emitted,
-                                                                  width,
-                                                                  height
-                                                              ) IN
-                                                /\ alloc' = newAlloc
-                                                /\ final' = newFinal
-                                                /\ phase' = newPhase
-                                                /\ target' = newAlloc
-                                                /\ want' = [want EXCEPT ![i] = snapshot]
+                                              LET newAlloc == FinalizeHeights(newPhase, newFinal, emitted, i, width, height)[1] IN
+                                                LET newTarget == FinalizeHeights(newPhase, newFinal, emitted, i, width, height)[2] IN
+                                                  /\ alloc' = newAlloc
+                                                  /\ final' = newFinal
+                                                  /\ phase' = newPhase
+                                                  /\ target' = newTarget
+                                                  /\ want' = [want EXCEPT ![i] = snapshot]
                                 /\ UNCHANGED <<mode, native, width, height, resizes, epoch, replayMode, replayCursor, replayEnd, replayPartial, replayPrepared, replayCut, flush, shutdown, running, stopReason>>
                              \/ /\ \E i \in Blocks:
                                      \E snapshot \in SnapshotValues:
@@ -1593,6 +1646,21 @@ FinalsStayFixed ==
     \A i \in Blocks :
         phase[i] \in {"Finalized", "Committed"} => final'[i] = final[i]
 FinalImmutability == [][FinalsStayFixed]_vars
+
+\* Geometry action properties (ADR 0034, "Viewport geometry").
+FinalizeStep ==
+    \E i \in Blocks : phase[i] # "Finalized" /\ phase'[i] = "Finalized"
+FinalizeWritesNothing ==
+    FinalizeStep => (history' = history /\ native' = native)
+FinalizeNeverWrites == [][FinalizeWritesNothing]_vars
+
+PressureRises == ~Pressure /\ Pressure'
+ContractionStep ==
+    PressureRises =>
+        \A i \in Blocks :
+            (phase[i] = "Active" /\ phase'[i] = "Active" /\ target[i] >= 1)
+                => GeoOf(target'[i]) <= GeoOf(target[i])
+ContractionAtPressureRise == [][ContractionStep]_vars
 
 AppendOnlyPrefixStep ==
     \A i \in Blocks :

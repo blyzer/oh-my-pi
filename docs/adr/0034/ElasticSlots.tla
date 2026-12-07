@@ -14,7 +14,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* Cardinality/IsFiniteSet; TLC: model-checking utilities.
 
 CONSTANTS N, H, MaxResizes, MaxLive, RowValues, SnapshotValues,
-          NoFinal, Placeholder, Blank, OverflowMarker
+          NoFinal, Placeholder, Blank, OverflowMarker, EagerHide
 \* N            : number of block identities (blocks are 1..N, in commit order)
 \* H            : maximum viewport (live transcript) height, in rows
 \* MaxResizes   : bound on resize events (keeps the state space finite)
@@ -25,6 +25,15 @@ CONSTANTS N, H, MaxResizes, MaxLive, RowValues, SnapshotValues,
 \* Placeholder  : synthetic viewport row shown for an empty slot
 \* Blank        : synthetic viewport row for unused screen space
 \* OverflowMarker: synthetic viewport row summarizing hidden older blocks
+\* EagerHide   : owner question Q1 (ADR 0034, "Viewport geometry": finalized ->
+\*                pulse -> hidden). FALSE (default) = today's behaviour: a finalized
+\*                block keeps its one pulse row until it retires. TRUE: it paints one
+\*                pulse frame, then drains to hidden (zero rows) while it waits to retire.
+\* DRIFT, NOT RESOLVED HERE: the Rust code (crates/tui/src/slots.rs, crates/chat/src/
+\*   transcript.rs) has no overflow summary row ("N older blocks hidden") and no
+\*   "Queued" phase (the only "queued" in slots.rs, line ~507, is a comment about
+\*   finalized rows queued behind an active one). OverflowMarker and Queued stay in
+\*   this model; the owner decides whether the model or the code moves.
 
 ASSUME
     ∧ N ∈ Nat \ {0}                                \* at least one block
@@ -45,6 +54,7 @@ ASSUME
     ∧ Placeholder ≠ Blank                              \* and are pairwise
     ∧ Placeholder ≠ OverflowMarker                     \* distinct from
     ∧ Blank ≠ OverflowMarker                           \* each other.
+    ∧ EagerHide ∈ BOOLEAN                          \* Q1 switch (default FALSE, see above)
 
 Blocks ≜ 1‥N                                          \* the block identities
 ModelRows ≜ {"row-a", "row-b"}                         \* tiny concrete row alphabet for TLC
@@ -120,6 +130,11 @@ vars ≜ ⟨c, phase, mode, want, final, emitted, alloc, target,
 \* the full variable tuple, used for stuttering ([Next]_vars) and UNCHANGED
 
 Maximum(left, right) ≜ IF left ≥ right THEN left ELSE right  \* max of two naturals
+
+\* Viewport geometry (ADR 0034, "Viewport geometry (cutover plan)"): a slot's
+\* painted height is read as one of four geometries. 0 = hidden, 1 = pulse (a quiet
+\* row), 2 = compact card, 3 = full card (any height >= 3).
+GeoOf(h) ≜ IF h ≥ 3 THEN 3 ELSE h
 
 \* -------------------------------------------------------------------------
 \* Width rendering: the two-point abstraction of soft-wrap reflow.
@@ -208,6 +223,7 @@ Unemitted(snapshot, i, emission) ≜                     \* U_i(s): the part of 
 Presented(ph, finals, emission, i, wx) ≜               \* block i occupies viewport iff
     ∨ ph[i] = "Active"                                 \* it is actively producing, or
     ∨ ∧ ph[i] = "Finalized"                           \* it is finalized AND still has
+     ∧ ¬EagerHide                                      \* EagerHide: finalized blocks are not shown
      ∧ Len(Render(Unemitted(finals[i], i, emission), wx)) > 0  \* unstreamed content to show
 
 PresentedSet(ph, finals, emission, wx) ≜               \* the set of presented blocks
@@ -252,8 +268,11 @@ AllocationStateOK(al, requested, ph, finals, emission, wx, hx) ≜  \* A_OK: all
                      ∧ requested[i] ∈ 1‥H           \* target >= 1 (may differ: animating)
                 ELSE ∧ al[i] ∈ 1‥H                  \* visible finalized: painted >= 1,
                      ∧ requested[i] = al[i]            \* and frozen (no more animation)
-           ELSE ∧ al[i] = 0                            \* invisible blocks hold
-                ∧ requested[i] = 0                     \* no space at all
+           ELSE IF EagerHide ∧ ph[i] = "Finalized"
+                THEN ∧ al[i] ∈ 0‥1                    \* EagerHide: the pulse drains from
+                     ∧ requested[i] = 0               \*  one row to hidden
+                ELSE ∧ al[i] = 0                            \* invisible blocks hold
+                     ∧ requested[i] = 0                     \* no space at all
     ∧ ReservationTotal(al, requested, 1)               \* reservation invariant:
        + SummaryRows(ph, finals, emission, wx, hx) ≤ hx  \* reservations + summary fit in h
 
@@ -261,13 +280,26 @@ CanonicalAllocation(ph, finals, emission, wx, hx) ≜    \* kappa: the safe defa
     [i ∈ Blocks ↦                                   \* one row per visible block,
         IF VisiblePresented(ph, finals, emission, wx, hx, i) THEN 1 ELSE 0]  \* zero otherwise
 
+\* FinalizeHeights: the heights a finalizing block i writes, as <<painted, requested>>.
+\* EagerHide (owner question Q1): i paints one pulse row and drains to hidden, but only
+\* when that pulse state is admissible (it fits the reservation); otherwise i goes
+\* straight to hidden, as a denied admission does. FALSE: both are the canonical one.
+FinalizeHeights(ph, finals, emission, i, wx, hx) ≜
+    LET canon ≜ CanonicalAllocation(ph, finals, emission, wx, hx)
+        pulse ≜ [canon EXCEPT ![i] = 1]
+        drain ≜ [canon EXCEPT ![i] = 0]
+    IN IF EagerHide ∧ AllocationStateOK(pulse, drain, ph, finals, emission, wx, hx)
+       THEN <<pulse, drain>>
+       ELSE <<canon, canon>>
+
 SnapshotHeight(ph, wants, finals, i, wx) ≜             \* dm(i): row demand of block i
     CASE ph[i] = "Active" →
              Maximum(1, Len(Render(Unemitted(wants[i], i, emitted), wx)))  \* live: >= 1 row
       □ ph[i] = "Queued" →
              Maximum(1, Len(Render(Unemitted(wants[i], i, emitted), wx)))  \* queued demands space too
       □ ph[i] = "Finalized" →
-             Len(Render(Unemitted(finals[i], i, emitted), wx))  \* finalized: exactly its unstreamed rows
+             IF EagerHide THEN 0                       \* EagerHide: a waiting block takes no rows
+             ELSE Len(Render(Unemitted(finals[i], i, emitted), wx))  \* finalized: exactly its unstreamed rows
       □ OTHER → 0                                     \* absent/committed demand nothing
 
 RECURSIVE FullRows(_, _, _, _, _)
@@ -470,7 +502,7 @@ BridgeHeight(sampled, requested) ≜                     \* B(a,t): next painted
 ApplyAllocation(i) ≜                                   \* one animation frame is painted
     ∧ running                                          \* host alive
     ∧ ¬shutdown                                        \* not during shutdown
-    ∧ phase[i] = "Active"                              \* only active slots animate
+    ∧ (phase[i] = "Active" ∨ (EagerHide ∧ phase[i] = "Finalized"))  \* only active slots animate (EagerHide: and a draining pulse)
     ∧ alloc[i] ≠ target[i]                             \* something to do
     ∧ LET nextHeight ≜ BridgeHeight(alloc[i], target[i])  \* bridged next height
            newAlloc ≜ [alloc EXCEPT ![i] = nextHeight]
@@ -490,12 +522,14 @@ FinalizeActive(i, snapshot) ≜                          \* a live block complet
     ∧ (mode[i] = "Mutable" ∨ Prefix(want[i], snapshot))  \* final must honor the contract
     ∧ LET newPhase ≜ [phase EXCEPT ![i] = "Finalized"]
            newFinal ≜ [final EXCEPT ![i] = snapshot]   \* the final value, frozen forever
-           newAlloc ≜ CanonicalAllocation(newPhase, newFinal, emitted, width, height)
+           heights ≜ FinalizeHeights(newPhase, newFinal, emitted, i, width, height)
+           newAlloc ≜ heights[1]                    \* canonical, or one pulse row (EagerHide)
+           newTarget ≜ heights[2]                   \* canonical, or 0: the pulse drains (EagerHide)
        IN ∧ phase' = newPhase                          \* lifecycle advances
           ∧ want' = [want EXCEPT ![i] = snapshot]      \* want converges to final
           ∧ final' = newFinal                          \* (invariant: final = want)
           ∧ alloc' = newAlloc                          \* ALL slots collapse to canonical
-          ∧ target' = newAlloc                         \* 1-row previews: finished content
+          ∧ target' = newTarget                       \* 1-row previews: finished content (EagerHide: drains to 0)
     ∧ UNCHANGED ⟨c, mode, emitted, history, native, width, height,  \* no longer animates
                    resizes, epoch, replayMode, replayCursor, replayEnd, replayPartial,
                    replayPrepared, replayCut,
@@ -898,6 +932,20 @@ EmissionDiscipline ≜                                   \* ED: streaming is hea
 Capacity ≜ AllocationStateOK(alloc, target, phase, final, emitted, width, height)
 \* CAP: the reservation invariant holds of the ACTUAL alloc/target at all times
 
+GeometryFloor ≜                                        \* GF: geometry levels hold per block
+    ∀ i ∈ Blocks :
+        IF VisiblePresented(phase, final, emitted, width, height, i)
+        THEN ∧ GeoOf(alloc[i]) ≥ 1                      \* visible: never below pulse
+             ∧ (phase[i] = "Finalized" ⇒ alloc[i] = 1)  \* finalized: pulse, frozen
+        ELSE ∨ GeoOf(alloc[i]) = 0                      \* hidden: zero rows
+             ∨ (EagerHide ∧ phase[i] = "Finalized" ∧ alloc[i] = 1 ∧ target[i] = 0)
+               \* EagerHide only: the one pulse row that drains to hidden
+
+ReservationFits ≜                                      \* RF: the reservation fits the viewport.
+    ReservationTotal(alloc, target, 1)                 \* Restates the reservation half of CAP
+    + SummaryRows(phase, final, emitted, width, height)  \* (kept as a named invariant so geometry
+    ≤ height                                           \*  reports can cite it on its own)
+
 ExactCommittedHistory ≜ history = CommittedRows(c, final) ∘ PartialHeadRows
 \* ECH, the central equation: the ledger IS the committed finals in block
 \* order, plus the head's streamed prefix -- no dupes, no gaps, no reorders
@@ -985,6 +1033,24 @@ ResizeKeepsLogicalHistoryStep ≜                        \* resize logical-neutr
         ∧ final' = final                               \* finals,
         ∧ emitted' = emitted                           \* or streamed counters
 ResizeKeepsLogicalHistory ≜ □[ResizeKeepsLogicalHistoryStep]_vars
+
+\* -------------------------------------------------------------------------
+\* Geometry action properties (ADR 0034 "Viewport geometry").
+\* -------------------------------------------------------------------------
+FinalizeStep ≜                                         \* some block turns Finalized this step
+    ∃ i ∈ Blocks : phase[i] ≠ "Finalized" ∧ phase'[i] = "Finalized"
+FinalizeWritesNothing ≜                                \* a finalize step writes no output:
+    FinalizeStep ⇒ ∧ history' = history                \*  the ledger and the scrollback
+                   ∧ native' = native                  \*  are both unchanged
+FinalizeNeverWrites ≜ □[FinalizeWritesNothing]_vars    \* FW: finalizing never writes
+
+PressureRises ≜ ¬Pressure ∧ Pressure'                  \* the step that starts pressure
+ContractionStep ≜                                      \* K: a step that starts pressure never
+    PressureRises ⇒                                    \*  raises a visible active block's geometry
+        ∀ i ∈ Blocks :
+            (phase[i] = "Active" ∧ phase'[i] = "Active" ∧ target[i] ≥ 1)
+                ⇒ GeoOf(target'[i]) ≤ GeoOf(target[i])
+ContractionAtPressureRise ≜ □[ContractionStep]_vars     \* CP: contraction is monotone as pressure rises
 
 FailedWriteStops ≜ □(                                 \* fail-stop: a write failure
     stopReason = "WriteFailure" ⇒ ¬running             \* and a live host never coexist
