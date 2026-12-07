@@ -180,6 +180,18 @@ fn dump(cx: &PanelCx<'_>) -> PanelEvent {
 	cx.con.reply(Severity::Info, &status.join("\n"));
 	PanelEvent::Copy(Str::new(doc))
 }
+/// `/dump anon`: reports where the anonymized archive was written, with the
+/// review note.
+fn dump_anonymized(cx: &PanelCx<'_>) -> PanelEvent {
+	match cx.services.dump_anonymized() {
+		Ok(path) => notice(sf!(
+			"Anonymized session written to {}\n{}",
+			path.display(),
+			omp_session::anonymize::REVIEW_NOTE
+		)),
+		Err(error) => notice(crate::fault_in("Anonymized dump unavailable", error)),
+	}
+}
 
 /// Parses `/mcp <sub> [args…]` into the operation the services run, the
 /// help report, or a usage error.
@@ -485,7 +497,14 @@ omp_con::cmd! {
 	};
 
 	/// Copies the session transcript to the clipboard and writes the LLM request JSON to tmp.
-	dump() = |ctx, _args| call(ctx, PanelCall::new(dump));
+	/// `/dump anon` writes an anonymized archive of the session to tmp instead.
+	dump(?mode: Str) = |ctx, args| {
+		if rest(args, 0).unwrap_or_default().trim() == "anon" {
+			call(ctx, PanelCall::new(dump_anonymized))
+		} else {
+			call(ctx, PanelCall::new(dump))
+		}
+	};
 
 	/// Manages MCP servers, including authenticated Smithery search, login, logout, and connect.
 	mcp(?sub: Str, ?args: Str) = |ctx, args| {
