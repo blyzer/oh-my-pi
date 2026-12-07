@@ -25,8 +25,9 @@ use omp_ai::{
 		AccountPool, AccountStateStore, AccountStateStoreError, RefreshCoordinator, RefreshPolicy,
 	},
 	auth::{
-		AlibabaTokenPlanLoginEngine, AlibabaTokenPlanShaper, AuthControlHandle, AuthLoginEngine,
-		AuthManager, AuthManagerBuildError, AwsCredentialSource, CredentialAcquisitionLoginEngine,
+		AlibabaCodingPlanLoginEngine, AlibabaCodingPlanShaper, AlibabaTokenPlanLoginEngine,
+		AlibabaTokenPlanShaper, AuthControlHandle, AuthLoginEngine, AuthManager,
+		AuthManagerBuildError, AwsCredentialSource, CredentialAcquisitionLoginEngine,
 		CredentialAcquisitionLoginEngineError, CredentialAffinityResolver, CredentialBroker,
 		CredentialBrokerEngines, CredentialShaperRegistry, CredentialStore, FileCredentialKeySource,
 		FileKeyError, GithubCopilotShaper, KeyError, KeySource, OAuthCustomDispatcher,
@@ -1397,6 +1398,12 @@ async fn production_assembly_with_catalog(
 	})?;
 	let login_engines: Vec<Arc<dyn AuthLoginEngine>> = vec![
 		// Provider-scoped engines must precede generic engines for the same method.
+		Arc::new(AlibabaCodingPlanLoginEngine::new(
+			catalog.clone(),
+			credential_store.clone(),
+			accounts.clone(),
+			oauth_http.clone(),
+		)),
 		Arc::new(AlibabaTokenPlanLoginEngine::new(
 			catalog.clone(),
 			credential_store.clone(),
@@ -1547,6 +1554,9 @@ async fn production_assembly_with_catalog(
 	);
 	let exposed_usage_manager = usage_manager.clone();
 	let mut credential_shapers = CredentialShaperRegistry::new();
+	credential_shapers
+		.register(ProviderShaper::AlibabaCodingPlan(AlibabaCodingPlanShaper::new()))
+		.expect("Alibaba Coding Plan credential shaper registered once");
 	credential_shapers
 		.register(ProviderShaper::AlibabaTokenPlan(AlibabaTokenPlanShaper::new()))
 		.expect("Alibaba Token Plan credential shaper registered once");

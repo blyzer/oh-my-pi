@@ -474,6 +474,9 @@ impl DeviceControlFactory {
 				value: Arc::clone(&leaf.value),
 			})
 			.collect::<Vec<_>>();
+		if supersedes_owner_leaves(self.catalog.fence(&owner), context.connection.host_generation) {
+			leaves.clear();
+		}
 		let mut paths = Vec::with_capacity(specs.len());
 		for spec in specs {
 			let spec = spec
@@ -807,6 +810,13 @@ impl crate::forge_adapter::CiDeviceInvoker for DeviceCatalogCiInvoker {
 		let path = path.to_owned();
 		Box::pin(async move { devices.call_mounted_ci(&path, args).await })
 	}
+}
+
+/// A newer host generation supersedes the leaves its owner published under an
+/// older one, whose bindings still name the older child. The same generation
+/// still rejects a path it already mounted.
+fn supersedes_owner_leaves(fence: Option<LeafVersion>, host_generation: u64) -> bool {
+	fence.is_some_and(|fence| fence.manager_generation < host_generation)
 }
 
 fn device_catalog_json(entry: &DynamicDeviceCatalogEntry) -> JsonValue {
@@ -2868,6 +2878,16 @@ fn edit_dialect_error(cause: impl std::fmt::Display) -> EnvdError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_newer_host_generation_supersedes_owner_leaves_and_the_same_one_does_not() {
+		let fence =
+			|manager_generation| Some(LeafVersion { manager_generation, definition_epoch: 1 });
+		assert!(!supersedes_owner_leaves(None, 1));
+		assert!(supersedes_owner_leaves(fence(1), 2));
+		assert!(!supersedes_owner_leaves(fence(2), 2));
+		assert!(!supersedes_owner_leaves(fence(3), 2));
+	}
 
 	static EVAL_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 

@@ -139,9 +139,5 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tracing-subscriber.workspace = true
 
-[[test]]
-name = "browser_relay_contract"
-required-features = ["cap-browser"]
-
 [lints]
 workspace = true
