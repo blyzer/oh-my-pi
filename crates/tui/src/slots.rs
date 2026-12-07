@@ -69,6 +69,34 @@ pub enum BlockState {
 	/// Every final row has been delivered exactly once.
 	Committed,
 }
+/// How much of a block the live viewport paints (ADR 0034, "Viewport
+/// geometry"; `GeoOf` in `docs/adr/0034/ElasticSlots.tla`).
+///
+/// The size is read from the rows a block holds, never chosen on its own:
+/// [`geometry_for`] is the only mapping. Variants run from the most to the
+/// least detailed.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Geometry {
+	/// Three rows or more: the whole card.
+	Full,
+	/// Two rows: a title/status line plus one line of latest output.
+	Compact,
+	/// One row: a quiet status line.
+	Pulse,
+	/// No rows: nothing of the block is painted in the live viewport.
+	Hidden,
+}
+/// Reads a painted row count as a [`Geometry`] (`GeoOf` in the spec): zero
+/// rows are hidden, one is a pulse, two are compact, three or more are full.
+#[must_use]
+pub const fn geometry_for(rows: usize) -> Geometry {
+	match rows {
+		0 => Geometry::Hidden,
+		1 => Geometry::Pulse,
+		2 => Geometry::Compact,
+		_ => Geometry::Full,
+	}
+}
 
 /// One width-independent logical-history row.
 ///
@@ -537,6 +565,19 @@ impl Slots {
 		self.block(id).rendered.len()
 	}
 
+	/// Geometry a block is painted at in the live viewport right now: the
+	/// [`geometry_for`] of the rows it holds there. Finalized and committed
+	/// blocks, and active blocks pushed out of the window, are
+	/// [`Geometry::Hidden`]. Unknown identities are hidden too.
+	#[must_use]
+	pub fn geometry(&self, id: BlockId) -> Geometry {
+		self
+			.live_allocations()
+			.into_iter()
+			.find(|(block, _)| *block == id)
+			.map_or(Geometry::Hidden, |(_, rows)| geometry_for(rows))
+	}
+
 	/// Current terminal width.
 	pub const fn width(&self) -> u16 {
 		self.width
@@ -737,8 +778,12 @@ impl Slots {
 			.sum()
 	}
 
-	fn viewport(&self) -> Frame {
-		let mut viewport = Frame::new(Size::new(self.width, self.viewport_rows));
+	/// Rows each live block holds in the viewport, oldest first: the newest
+	/// `viewport_rows` active blocks get one row each, then extra rows (up to
+	/// three per block) are granted newest-first while room remains. Shared by
+	/// [`Slots::viewport`] and [`Slots::geometry`], so a query always matches
+	/// what is painted.
+	fn live_allocations(&self) -> Vec<(BlockId, usize)> {
 		let active = self
 			.blocks
 			.iter()
@@ -746,7 +791,7 @@ impl Slots {
 			.filter(|(_, block)| block.state == BlockState::Active)
 			.collect::<Vec<_>>();
 		if active.is_empty() {
-			return viewport;
+			return Vec::new();
 		}
 		let visible_start = active.len().saturating_sub(usize::from(self.viewport_rows));
 		let visible = &active[visible_start..];
@@ -762,9 +807,20 @@ impl Slots {
 			allocations[slot] += extra;
 			room -= extra;
 		}
-		let total: usize = allocations.iter().sum();
+		visible
+			.iter()
+			.zip(allocations)
+			.map(|((index, _), rows)| (Self::id(*index), rows))
+			.collect()
+	}
+
+	fn viewport(&self) -> Frame {
+		let mut viewport = Frame::new(Size::new(self.width, self.viewport_rows));
+		let allocations = self.live_allocations();
+		let total: usize = allocations.iter().map(|(_, rows)| rows).sum();
 		let mut y = usize::from(self.viewport_rows).saturating_sub(total);
-		for ((_, block), rows) in visible.iter().zip(allocations) {
+		for (id, rows) in allocations {
+			let block = self.block(id);
 			let available = block.rendered.len().saturating_sub(block.emitted);
 			let take = rows.min(available);
 			let source = block.rendered.len().saturating_sub(take);
@@ -989,6 +1045,47 @@ mod tests {
 			.map(|row| (id.get(), frame_text(&one_row(width, fresh.frame(), row))))
 			.collect::<Vec<_>>();
 		assert_eq!(committed, expected, "committed rows equal a fresh full render");
+	}
+
+	#[test]
+	fn geometry_for_reads_the_spec_levels() {
+		// `GeoOf` in docs/adr/0034/ElasticSlots.tla: 0 hidden, 1 pulse, 2 compact, >=3
+		// full.
+		assert_eq!(geometry_for(0), Geometry::Hidden);
+		assert_eq!(geometry_for(1), Geometry::Pulse);
+		assert_eq!(geometry_for(2), Geometry::Compact);
+		assert_eq!(geometry_for(3), Geometry::Full);
+		assert_eq!(geometry_for(usize::MAX), Geometry::Full);
+	}
+
+	#[test]
+	fn geometry_follows_viewport_rows_and_expands_back() {
+		let mut slots = Slots::new(40, 5, ResizePolicy::Rebuild);
+		let id = slots.open(Mode::Mutable);
+		slots.set(id, Pre::new().text("one\ntwo\nthree\nfour\nfive"));
+		assert_eq!(slots.geometry(id), Geometry::Full);
+		slots.resize(40, 2);
+		assert_eq!(slots.geometry(id), Geometry::Compact);
+		slots.resize(40, 1);
+		assert_eq!(slots.geometry(id), Geometry::Pulse);
+		slots.resize(40, 5);
+		assert_eq!(slots.geometry(id), Geometry::Full, "room returns, the card expands back");
+	}
+
+	#[test]
+	fn overflowed_and_finalized_blocks_are_hidden() {
+		let mut slots = Slots::new(20, 2, ResizePolicy::Rebuild);
+		let oldest = slots.open(Mode::Mutable);
+		slots.set(oldest, Pre::new().text("a"));
+		let middle = slots.open(Mode::Mutable);
+		slots.set(middle, Pre::new().text("b"));
+		let newest = slots.open(Mode::Mutable);
+		slots.set(newest, Pre::new().text("c"));
+		assert_eq!(slots.geometry(oldest), Geometry::Hidden, "pushed out of a two-row window");
+		assert_eq!(slots.geometry(middle), Geometry::Pulse);
+		assert_eq!(slots.geometry(newest), Geometry::Pulse);
+		slots.finalize(newest);
+		assert_eq!(slots.geometry(newest), Geometry::Hidden, "finalized blocks hold no live rows");
 	}
 
 	fn one_row(width: u16, frame: &Frame, row: u16) -> Frame {

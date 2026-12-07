@@ -2,7 +2,7 @@
 
 use omp_tui::{
 	Size,
-	slots::{BlockState, Delivered, Mode, ResizePolicy, Slots},
+	slots::{BlockId, BlockState, Delivered, Geometry, Mode, ResizePolicy, Slots},
 };
 use proptest::prelude::*;
 
@@ -90,6 +90,90 @@ proptest! {
 		}
 		prop_assert_eq!(slots.state(mutable), BlockState::Committed);
 		prop_assert_eq!(slots.state(streaming), BlockState::Committed);
+	}
+}
+
+/// Rank of a geometry on the spec's ladder: larger means more detail.
+const fn rank(geometry: Geometry) -> u8 {
+	match geometry {
+		Geometry::Full => 3,
+		Geometry::Compact => 2,
+		Geometry::Pulse => 1,
+		Geometry::Hidden => 0,
+	}
+}
+
+proptest! {
+	/// Mirrors `GeometryFloor` (a visible active block is at least a pulse; a finalized or
+	/// committed block is hidden while `EagerHide` is FALSE), the reservation half of
+	/// `ReservationFits` (visible blocks each hold a row and fit the viewport; this crate paints
+	/// no summary row), `ContractionAtPressureRise` for the step that opens a block (no live
+	/// block's geometry rises), and `FinalizeWritesNothing` (finalizing leaves history unchanged).
+	#[test]
+	fn geometry_floor_reservation_contraction_and_finalize_neutrality(
+		width in 4_u16..40,
+		height in 1_u16..8,
+		ops in prop::collection::vec((0_u8..5, 0_usize..8, "[a-z ]{0,14}"), 1..40),
+	) {
+		let mut slots = Slots::new(width, height, ResizePolicy::Rebuild);
+		let mut ids: Vec<BlockId> = Vec::new();
+		for (op, pick, text) in &ops {
+			let active = ids
+				.iter()
+				.copied()
+				.filter(|id| slots.state(*id) == BlockState::Active)
+				.collect::<Vec<_>>();
+			let before = active
+				.iter()
+				.map(|id| (*id, slots.geometry(*id)))
+				.collect::<Vec<_>>();
+			let history_before = history(&slots);
+			match *op {
+				0 => ids.push(slots.open(Mode::AppendOnly)),
+				1 if !active.is_empty() => slots.append(active[pick % active.len()], text),
+				2 if !active.is_empty() => slots.finalize(active[pick % active.len()]),
+				3 => {
+					let plan = slots.plan();
+					slots.commit(plan, Delivered::All);
+				}
+				4 => {
+					let rows = u16::try_from(*pick % 8 + 1).expect("viewport rows are small");
+					slots.resize(width, rows);
+				}
+				_ => {}
+			}
+			if *op == 2 {
+				prop_assert_eq!(history(&slots), history_before, "finalize wrote history");
+			}
+			if *op == 0 {
+				for (id, geometry) in &before {
+					if slots.state(*id) == BlockState::Active {
+						prop_assert!(
+							rank(slots.geometry(*id)) <= rank(*geometry),
+							"opening a block raised a live block's geometry",
+						);
+					}
+				}
+			}
+			let live = ids
+				.iter()
+				.copied()
+				.filter(|id| slots.state(*id) == BlockState::Active)
+				.collect::<Vec<_>>();
+			let window = usize::from(slots.viewport_height());
+			let visible = &live[live.len().saturating_sub(window)..];
+			let mut shown = 0_usize;
+			for id in &ids {
+				let geometry = slots.geometry(*id);
+				if slots.state(*id) == BlockState::Active && visible.contains(id) {
+					prop_assert!(geometry != Geometry::Hidden, "a visible active block is hidden");
+					shown += 1;
+				} else {
+					prop_assert_eq!(geometry, Geometry::Hidden);
+				}
+			}
+			prop_assert!(shown <= window, "visible blocks exceed the viewport rows");
+		}
 	}
 }
 
