@@ -241,8 +241,8 @@ projection, and it does not match the one-argument call in `_dispatch_component_
 ## Removed regime vocabulary
 
 The wire and manifest vocabulary that once carried regimes is gone too, so no part of the tree
-can declare, start, or dispatch one (`crates/envd/tests/control_authority.rs` and
-`crates/envd/tests/domain_control_router.rs` keep asserting that `omp.regimes.start` is not
+can declare, start, or dispatch one (`crates/envd/tests/it/control_authority.rs` and
+`crates/envd/tests/it/domain_control_router.rs` keep asserting that `omp.regimes.start` is not
 handled):
 
 - `crates/proto/proto/omp/toolhost/v1/toolhost.proto` no longer defines the `Regime*` messages
