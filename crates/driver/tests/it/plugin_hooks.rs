@@ -5,8 +5,6 @@
 //! annotate its result, add prompt context, time out, or never run — never
 //! without the operator's approval of the hook's command and trigger.
 
-mod support;
-
 use std::{
 	future::ready,
 	path::{Path, PathBuf},
@@ -45,6 +43,8 @@ use omp_ext::{
 use omp_proto::toolhost::v1::HookEventId;
 use omp_session::{ComponentRegistry, Session};
 use parking_lot::Mutex;
+
+use crate::support;
 
 /// The control plane of a hook proof. `bash` is the hooks' subject, so it must
 /// run the same on every host: with the sandbox off and `bash` allowed per
