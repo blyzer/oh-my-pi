@@ -9,8 +9,6 @@
 //! inputs' digest admits them; editing a gated input afterwards withholds them
 //! again (`digest_changed`).
 
-mod support;
-
 use std::{
 	env, fs,
 	path::{Path, PathBuf},
@@ -57,6 +55,8 @@ use omp_session::Session;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, Server};
+
+use crate::support;
 
 /// The project's own system prompt; it reaches the session only when trusted.
 const PROJECT_SYSTEM: &str = "Project system prompt from .omp/SYSTEM.md";
