@@ -369,6 +369,31 @@ impl FilterMode {
 	}
 }
 
+/// Refuses `sendto` only when it names a destination: a non-null `dest_addr`
+/// (argument 4) or a non-zero `addrlen` (argument 5). The `send(2)` form glibc
+/// issues passes both as zero, and asyncio wakes its loop over a socketpair
+/// that way. Socket creation is limited to AF_UNIX in the disabled modes, so a
+/// null-address send can only reach a Unix peer the process already connected.
+#[cfg(target_os = "linux")]
+fn deny_addressed_sendto(
+	rules: &mut std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
+) -> Result<(), SandboxError> {
+	use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+
+	let destination = SeccompRule::new(vec![
+		SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)
+			.map_err(seccompiler::Error::from)?,
+	])
+	.map_err(seccompiler::Error::from)?;
+	let length = SeccompRule::new(vec![
+		SeccompCondition::new(5, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)
+			.map_err(seccompiler::Error::from)?,
+	])
+	.map_err(seccompiler::Error::from)?;
+	rules.insert(libc::SYS_sendto, vec![destination, length]);
+	Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxError> {
 	use std::collections::BTreeMap;
@@ -422,7 +447,6 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 				libc::SYS_getpeername,
 				libc::SYS_getsockname,
 				libc::SYS_shutdown,
-				libc::SYS_sendto,
 				libc::SYS_sendmmsg,
 				libc::SYS_recvmmsg,
 				libc::SYS_getsockopt,
@@ -430,6 +454,7 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 			] {
 				deny(&mut rules, syscall);
 			}
+			deny_addressed_sendto(&mut rules)?;
 		},
 		FilterMode::DisabledUnix => {
 			let unix_only = SeccompRule::new(vec![
@@ -449,10 +474,10 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 				libc::SYS_accept4,
 				libc::SYS_bind,
 				libc::SYS_listen,
-				libc::SYS_sendto,
 			] {
 				deny(&mut rules, syscall);
 			}
+			deny_addressed_sendto(&mut rules)?;
 		},
 		FilterMode::Outbound => {
 			for syscall in [libc::SYS_accept, libc::SYS_accept4, libc::SYS_bind, libc::SYS_listen] {
