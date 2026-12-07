@@ -6,8 +6,6 @@
 //! attached to a project daemon gets the same synthesis: the daemon runs
 //! `reflect` and relays its synthesis back to the issuing session.
 
-mod support;
-
 use std::{
 	fs,
 	future::ready,
@@ -39,6 +37,8 @@ use omp_memory::runtime::SaveRequest;
 use omp_session::{ComponentRegistry, Session, components::prompts::prompts_handle};
 use parking_lot::Mutex;
 use tokio::time::timeout;
+
+use crate::support;
 
 /// The session model: one tool call per turn from `calls`, then a closing
 /// text turn.
