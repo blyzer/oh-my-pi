@@ -121,7 +121,8 @@ pub enum Attention {
 	#[strum(to_string = "v2 has a different one; kept v2's, merge the v1 one by hand if wanted")]
 	Conflict,
 	/// v1 `modelPresets` `defaultThinkingLevel: auto`: a v2 preset cannot hold
-	/// `auto`, so the preset was imported with its roles and the effort left alone.
+	/// `auto`, so the preset was imported with its roles and the effort left
+	/// alone.
 	#[strum(to_string = "v2 presets cannot hold `auto` thinking; the effort was not kept")]
 	ThinkingNotKept,
 	/// v2 cannot read the v1 data as it is, so it was not copied.

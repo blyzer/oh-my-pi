@@ -473,8 +473,14 @@ fn plan_file(
 		}
 	}
 
-	// v1 `modelPresets` is mapped by its own module; the walk must not read its entries.
-	if let Some(presets) = super::presets::plan(document, destination == Destination::Project, config_assigned.contains("ai_model_presets"), mode) {
+	// v1 `modelPresets` is mapped by its own module; the walk must not read its
+	// entries.
+	if let Some(presets) = super::presets::plan(
+		document,
+		destination == Destination::Project,
+		config_assigned.contains("ai_model_presets"),
+		mode,
+	) {
 		taken.insert(Str::new_static(super::presets::KEY));
 		for (subject, outcome) in presets.entries {
 			report(subject, outcome);

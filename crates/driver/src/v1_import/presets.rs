@@ -22,7 +22,8 @@
 //! # Mapping rules
 //!
 //! Each v1 preset becomes one entry of `ai_model_presets`, the
-//! `omp_catalog::presets` convar: `<name> { roles { <role> <selector> } thinking <effort> }`.
+//! `omp_catalog::presets` convar: `<name> { roles { <role> <selector> }
+//! thinking <effort> }`.
 //!
 //! - The name must pass `omp_catalog::presets::is_preset_name`, the same
 //!   `^[a-zA-Z][\w-]*$` rule v1 used.
@@ -63,9 +64,9 @@ const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 #[derive(Debug, Default)]
 pub(super) struct Plan {
 	/// One `(subject, outcome)` per v1 preset, in document order.
-	pub(super) entries: Vec<(String, ImportOutcome)>,
+	pub(super) entries:  Vec<(String, ImportOutcome)>,
 	/// The `ai_model_presets` line for the mapped presets, if any.
-	pub(super) line: Option<String>,
+	pub(super) line:     Option<String>,
 	/// Comment lines (with the `// ` prefix) for presets not written.
 	pub(super) comments: Vec<String>,
 }
@@ -97,22 +98,29 @@ pub(super) fn plan(
 		let mapped = match convert(name, preset) {
 			Ok(mapped) => mapped,
 			Err(reason) => {
-				plan.entries
+				plan
+					.entries
 					.push((subject, ImportOutcome::NotMigratable(NotMigratable::ValueRejected)));
 				plan.comments.push(format!("// {KEY}.{name}: {reason}"));
 				continue;
 			},
 		};
 		if project {
-			plan.entries
+			plan
+				.entries
 				.push((subject, ImportOutcome::NotMigratable(NotMigratable::NotProjectScoped)));
-			plan.comments.push(format!("// {KEY}.{name}: set it in your user config"));
+			plan
+				.comments
+				.push(format!("// {KEY}.{name}: set it in your user config"));
 			continue;
 		}
 		if !validates(name, &mapped.value) {
-			plan.entries
+			plan
+				.entries
 				.push((subject, ImportOutcome::NotMigratable(NotMigratable::ValueRejected)));
-			plan.comments.push(format!("// {KEY}.{name}: ai_model_presets refuses it"));
+			plan
+				.comments
+				.push(format!("// {KEY}.{name}: ai_model_presets refuses it"));
 			continue;
 		}
 		let outcome = if assigned {
@@ -137,8 +145,9 @@ pub(super) fn plan(
 
 /// One v1 preset mapped to a v2 preset value.
 struct Mapped {
-	/// The `ai_model_presets` entry value: `{ roles {...} [thinking <effort>] }`.
-	value: Value,
+	/// The `ai_model_presets` entry value: `{ roles {...} [thinking <effort>]
+	/// }`.
+	value:         Value,
 	/// v1 said `defaultThinkingLevel: auto`, which the value does not keep.
 	thinking_auto: bool,
 }

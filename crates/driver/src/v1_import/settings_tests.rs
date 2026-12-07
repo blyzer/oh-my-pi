@@ -408,10 +408,7 @@ fn v1_model_presets_import_a_valid_preset_and_report_an_unmappable_one() {
 	assert!(config.contains("fast"), "{config}");
 	assert!(config.contains("claude-haiku"), "{config}");
 	assert!(!config.contains("broken {"), "{config}");
-	assert!(
-		config.contains("// modelPresets.broken: ai_model_presets refuses it\n"),
-		"{config}"
-	);
+	assert!(config.contains("// modelPresets.broken: ai_model_presets refuses it\n"), "{config}");
 }
 
 #[test]
