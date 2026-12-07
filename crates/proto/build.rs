@@ -22,6 +22,8 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use prost::Message as _;
+
 fn main() {
 	// Read at run time, never `env!`: the compiled build-script binary is shared by
 	// every worktree using one `CARGO_TARGET_DIR`, so a compile-time path would
@@ -47,6 +49,11 @@ fn main() {
 	protos.push(PathBuf::from("google/protobuf/struct.proto"));
 
 	let fds = protox::compile(&protos, [&root]).expect("protox failed to compile .proto sources");
+	// The same compiled set the Rust bindings come from, embedded by
+	// `src/lib.rs` as `FILE_DESCRIPTOR_SET` (ADR 0083 S1).
+	let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
+	fs::write(out_dir.join("omp_descriptor_set.bin"), fds.encode_to_vec())
+		.expect("failed to write the descriptor set");
 	let bytes_attributes = bytes_field_attributes(&fds);
 	let generate_services = env::var_os("CARGO_FEATURE_TONIC").is_some();
 	let mut builder = tonic_prost_build::configure()
