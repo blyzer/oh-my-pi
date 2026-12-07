@@ -131,9 +131,9 @@ fn validation_rejects_the_first_unknown_name() {
 #[test]
 fn slices_three_to_six_offer_their_names_on_unix_only() {
 	let expected: &[&str] = if cfg!(all(unix, feature = "cap-shell-archive")) {
-		&["chmod", "cp", "dd", "rmdir", "sd", "tar"]
+		&["chmod", "cp", "dd", "rmdir", "sd", "strings", "tar"]
 	} else if cfg!(unix) {
-		&["chmod", "cp", "dd", "rmdir", "sd"]
+		&["chmod", "cp", "dd", "rmdir", "sd", "strings"]
 	} else {
 		&[]
 	};

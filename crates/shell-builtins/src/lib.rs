@@ -79,6 +79,8 @@ mod sha512sum;
 mod sort;
 mod sponge;
 mod stat;
+#[cfg(unix)]
+mod strings;
 mod tac;
 mod tail;
 #[cfg(all(unix, feature = "cap-shell-archive"))]
