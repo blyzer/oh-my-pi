@@ -34,7 +34,7 @@ In the test module of `crates/envd/src/tools/continuation.rs`, through `Continua
 2. `set_policy_with_grant_is_applied`: with the grant, the same call returns `Ok(null)` and the policy is stored.
 3. `reading_continuations_needs_no_grant`: `continuations` without the grant returns the snapshot.
 
-Python: in `crates/py/tests/agents_runtime_contract.rs`, the fake CONTROL server answers `set_continuation_policy` with a `PolicyDenied` error carrying those details; assert that `omp.agents.set_continuation_policy(...)` raises `omp.PolicyDenied` with `code == "capability_denied"`.
+Python: in `crates/py/tests/it/agents_runtime_contract.rs`, the fake CONTROL server answers `set_continuation_policy` with a `PolicyDenied` error carrying those details; assert that `omp.agents.set_continuation_policy(...)` raises `omp.PolicyDenied` with `code == "capability_denied"`.
 
 ## Docs
 
