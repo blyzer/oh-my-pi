@@ -1,6 +1,6 @@
 # 0081. How the delegated execution backend reaches a mounted device leaf
 
-Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 stand. S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work on `feat/adr0081-pre-s3` (not merged): `exec/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
+Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 stand. S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
 Date: 2026-11-28
 Area: extensions, env protocol, remote execution
 
