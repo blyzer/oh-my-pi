@@ -620,3 +620,9 @@ clean:
 # Reproduce the CI "format" + "rust" jobs locally before pushing (skips macOS/Linux-only Python-toolchain verification steps).
 [group('housekeeping')]
 ci: fmt-check-rust clippy test e2e
+
+# MEASUREMENT ONLY, not CI (docs/research/ci-build-size-triage.md, "Measured"): cold nextest --no-run --timings of
+# <pkg>... with per-link timing, then one run of <focus>'s tests. Changes no CI job.
+[group('remote')]
+measure-test-build label focus +pkgs:
+    scripts/measure-test-build.sh {{ label }} {{ focus }} {{ pkgs }}

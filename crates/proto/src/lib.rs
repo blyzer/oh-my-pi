@@ -50,6 +50,14 @@ pub mod value_json;
 /// compared by the `omp.gateway.v1.Hello` handshake.
 pub const SCHEMA_REV: u32 = 31;
 
+/// Every `.proto` under `proto/`, compiled to one serialized
+/// `google.protobuf.FileDescriptorSet` with imports and source info.
+///
+/// It is the set the Rust bindings in this crate are generated from, so a
+/// generator for another language reads the same contract.
+pub const FILE_DESCRIPTOR_SET: &[u8] =
+	include_bytes!(concat!(env!("OUT_DIR"), "/omp_descriptor_set.bin"));
+
 /// Generated packages under the protobuf `omp` namespace.
 pub mod omp {
 	/// Types generated from `omp.identity.v1`: shared durable wire identities.
