@@ -592,7 +592,9 @@ impl ExecHost {
 				tracing::warn!(%source, "sandbox unavailable; commands run unsandboxed under approval");
 				Ok(None)
 			},
-			Err(source) => Err(ExecError::Sandbox { mode: settings.mode.into(), source }),
+			Err(source) => {
+				Err(ExecError::Sandbox { mode: settings.mode.into(), source: Box::new(source) })
+			},
 		}
 	}
 

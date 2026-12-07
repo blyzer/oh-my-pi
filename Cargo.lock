@@ -8635,7 +8635,6 @@ dependencies = [
  "omp-adw",
  "omp-core",
  "omp-proto",
- "omp-sandbox",
  "proptest",
  "prost",
  "serde",

@@ -212,9 +212,10 @@ pub enum ExecError {
 	Sandbox {
 		/// Requested user-facing posture.
 		mode:   &'static str,
-		/// Typed sandbox compiler failure.
+		/// Sandbox compiler failure, kept opaque so omp-exec does not depend on
+		/// omp-sandbox.
 		#[source]
-		source: omp_sandbox::SandboxError,
+		source: Box<dyn std::error::Error + Send + Sync>,
 	},
 }
 
