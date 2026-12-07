@@ -64,7 +64,7 @@ The BuildBuddy profile is now configured entirely via operator convars in `~/.o2
 | ADR 0047 C1 | Credential containment undecided | Blocked |
 | Gate enforcement | ✓ `SV_EXEC_ACCEPTED` convar added | Resolved |
 | BuildBuddy extension | ✓ `extensions/buildbuddy/` created with profile data and stub delegate ops | Resolved |
-| `DelegatedBackend` | Out-of-core adapter not built | Blocked on Phase 0 |
+| `DelegatedBackend` | Adapter built (`crates/driver/src/delegated_backend.rs`, `extensions/buildbuddy/`). ADR 0040 dimension 2 (Run API move and cancel) is still open and the delegated `exec` route is not mounted (STATUS.md rows 0040 and 0075) | Open |
 
 ## Open Questions from ADR 0040
 

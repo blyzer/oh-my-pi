@@ -460,9 +460,25 @@ async fn isolated_merge_refuses_to_write_through_a_parent_relative_symlink() {
 
 	let merge = patch_merge(&operations, &id, &cancel).await;
 
-	assert_eq!(merge.conflicts.len(), 1);
-	assert_eq!(merge.conflicts[0].path, "vendor/x");
-	assert_eq!(merge.conflicts[0].reason, ConflictReason::PathChanged as i32);
+	// S4 (D6) also reports the kind change at `vendor` itself, next to `vendor/x`,
+	// so this pins the `vendor/x` conflict and that nothing else is conflicted.
+	assert!(
+		merge
+			.conflicts
+			.iter()
+			.any(|conflict| conflict.path == "vendor/x"
+				&& conflict.reason == ConflictReason::PathChanged as i32),
+		"{:?}",
+		merge.conflicts
+	);
+	assert!(
+		merge
+			.conflicts
+			.iter()
+			.all(|conflict| conflict.path == "vendor" || conflict.path == "vendor/x"),
+		"{:?}",
+		merge.conflicts
+	);
 	assert!(!root.path().join("src").join("x").exists());
 	let link = fs::symlink_metadata(root.path().join("vendor")).expect("parent link");
 	assert!(link.file_type().is_symlink());

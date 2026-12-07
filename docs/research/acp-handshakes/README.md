@@ -13,7 +13,7 @@ the vendor's own existing login (see `--inherit-login`). Every permission reques
 
 None of the three was signed in inside the probe, so no run got as far as a model turn. The three steps
 that matter most for the gate (a completed prompt, `session/cancel` mid-turn, a denied permission) are
-**not recorded for any binary** in these three. Claude (bridge) and Antigravity are not probed.
+**not recorded for any binary** in these three. Claude (bridge) and Antigravity were not probed in these three runs; Antigravity (`agy`) and Junie were recorded later, see [Live handshakes, 2026-12-06](#live-handshakes-2026-12-06).
 
 ## Signed-in runs, 2026-10-21
 
@@ -119,3 +119,56 @@ These compare the transcripts with what `AcpExecutor` (`crates/envd/src/acp_clie
   of this harness.
 - Whether Devin's `ask` and `plan` modes actually prevent writes, and whether Grok needs `authenticate`.
 - Cancel and permission behavior for every binary.
+
+## Live handshakes, 2026-12-06
+
+Five installed CLIs were checked from their own `--help` output. Two have an ACP stdio mode (`agy`, `junie`) and were probed. Three do not (`cursor-agent`, `claude`, `codex`); each has a `-no-native-acp.md` note and no probe was run. Signed-in runs use `--inherit-login` with `--connect-only` where no prompt is wanted. Throwaway working directories were created under `/tmp` (`TMPDIR=/tmp`). Every permission request was answered with a rejection. Account emails and local paths are redacted.
+
+| Binary | Version | Transcript | What it records |
+|---|---|---|---|
+| `agy acp` | 1.5.25 | [agy-no-credential](agy-no-credential.md) | isolated HOME, connect-only |
+| `agy acp` | 1.5.25 | [agy-signed-in](agy-signed-in.md) | signed in, connect-only plus one permission turn (no cancel) |
+| `agy acp` | 1.5.25 | [agy-connect-only](agy-connect-only.md) | signed in, initialize and session/new only |
+| `agy acp` | 1.5.25 | [agy-short-turn](agy-short-turn.md) | signed in, one turn: `Reply with the single word ok. Do not use any tools.` |
+| `agy acp` | 1.5.25 | [agy-permission-cancel](agy-permission-cancel.md) | signed in, shell write rejected, then a long prompt cancelled at 2.5 s |
+| `junie --acp=true` | 26.11.3 (4171.6) | [junie-no-credential](junie-no-credential.md) | isolated HOME: the launcher exits 1 before answering, so this shows nothing about the agent |
+| `junie --acp=true` | 26.11.3 (4171.6) | [junie-signed-in](junie-signed-in.md) | signed in, connect-only plus one permission turn |
+| `junie --acp=true` | 26.11.3 (4171.6) | [junie-connect-only](junie-connect-only.md) | signed in, initialize and session/new only |
+| `junie --acp=true` | 26.11.3 (4171.6) | [junie-short-turn](junie-short-turn.md) | signed in, one turn; the prompt failed, so the gate run was not made |
+| `cursor-agent` | 2026.11.22-e9042b2 | [cursor-agent-no-native-acp](cursor-agent-no-native-acp.md) | help lines only, not probed |
+| `claude` | 2.1.337 | [claude-no-native-acp](claude-no-native-acp.md) | help lines only, not probed |
+| `codex` | codex-cli 0.173.0 | [codex-no-native-acp](codex-no-native-acp.md) | help lines only, not probed |
+
+### Findings
+
+| Binary | ACP argv | protocolVersion | authMethods ids | initialize | session/new | prompt | cancel | permission |
+|---|---|---|---|---|---|---|---|---|
+| `agy` | `agy acp` | 1 | `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform` | ok, signed in or out | signed out: `-32000 Authentication required`, no `data`; signed in: ok, relative cwd also accepted | `ok`, `stopReason=end_turn` | `stopReason=cancelled` after 2.5 s | 1 request with options `allow_once` and `reject_once`; rejected; `probe.txt` not created; `stopReason=end_turn` |
+| `junie` | `junie --acp=true` | 1 | `jetbrains-account` | ok when the launcher can find its install; with an isolated HOME there is no reply | signed in: ok; relative cwd: `-32002` with `data.reason` `cwd_not_found` | `-32002 No models are currently available for submission`, `data.reason` `model_not_available` (both prompts tried) | prompt failed before a turn ran; not shown | not reached, 0 requests |
+| `cursor-agent` | none in help | not run | not run | not run | not run | not run | not run | not run |
+| `claude` | none in help | not run | not run | not run | not run | not run | not run | not run |
+| `codex` | none in help | not run | not run | not run | not run | not run | not run | not run |
+
+What the transcripts show beyond the table:
+
+- **Non-empty `authMethods` does not mean signed out.** Both `agy` and `junie` advertise it while signed in and working, as Devin and Grok do.
+- **`agy` signals a missing login at `session/new`, with no `data`.** Its error is `-32000` with the message `Authentication required`.
+- **`agy` modes.** Its `session/new` result lists modes `default`, `accept-edits`, `auto` and `plan`, starting in `default`, and config options `model`, `thought_level` and `mode`. Whether any mode prevents writes was not tested.
+- **`junie` has no `models` or `modes` in its `session/new` result.** It returns config options `mode` (`default`, `plan`) and `brave_mode` (`brave-auto`, `on`, `off`), with `brave_mode` at `brave-auto`. Whether they enforce anything was not tested.
+- **`junie` session ids are not UUIDs** (the form is `session-<date>-<time>-<4 letters>`).
+- **`junie` pushes the signed-in account email** in an `_auth/status_update` notification, a method outside `session/update`. The transcript has it redacted.
+- **`junie` ran a `SessionStart` hook that failed with exit 127** (`node` was not on the probe's cleared `PATH`), reported as `agent_thought_chunk` text. Whether that relates to `model_not_available` was not established.
+
+### Gaps against `AcpExecutor` (`crates/envd/src/acp_client`, checked at `a8a081e99c`)
+
+- **Missing-login detection does not match `agy`.** `wire::is_missing_login` accepts only code `-32000` with `data` text containing `no auth method id provided`. The `agy` signed-out error has no `data`, so by that code it is not reported as `AuthRequired`; the request-rejected path reports it as a plain protocol rejection with code `-32000`. Executing this was not tested.
+- **`junie`'s `model_not_available` has no modelled signal.** It arrives as a prompt error that is not the missing-login shape, which the code treats as `RemoteFailure::Internal`. Not executed.
+- **`authMethods` is read only in `tests.rs`.** A grep of `crates/envd/src/acp_client` finds the name nowhere in non-test code, so finding 2 above describes behaviour this tree does not appear to have. It was not re-run against the executor.
+- **Permission options fit.** `agy` offers `allow_once` and `reject_once`. The executor prefers those kinds (`delegated_session.rs`, option selection), so a deny maps to `reject_once`. Not executed against `agy`.
+- **Notification kinds.** `agy` sends `session/update` kinds `available_commands_update`, `usage_update`, `session_info_update`, `agent_message_chunk`, `tool_call` and `tool_call_update`. `junie` sends `config_option_update` and `agent_thought_chunk` plus the `_auth/status_update` method. Whether the executor handles or ignores each kind was not checked here.
+
+### Not verified in this round
+
+- `session/cancel` mid-turn for `junie`, and its permission behaviour: the prompt failed before any turn ran.
+- `agy` or `junie` behaviour in a non-default mode or with `session/set_mode`.
+- Native ACP for `cursor-agent`, `claude` and `codex`: the help shows none, and a third-party bridge was not evaluated (an owner question in each `-no-native-acp.md`).

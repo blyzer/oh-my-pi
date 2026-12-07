@@ -75,10 +75,12 @@ pub mod search_ecosia;
 pub mod search_exa;
 pub mod search_firecrawl;
 pub mod search_google;
+pub mod search_hackernews;
 pub mod search_hosted;
 pub mod search_jina;
 mod search_json;
 pub mod search_kagi;
+pub mod search_keenable;
 pub mod search_mojeek;
 pub mod search_parallel;
 pub mod search_perplexity;
@@ -1404,6 +1406,8 @@ mod tests {
 			"search-startpage" => openai_chat::join_uri(base, "/sp/search"),
 			"search-jina" | "search-tinyfish" => Str::new(base),
 			"search-searxng" => openai_chat::join_uri(base, "/search"),
+			"search-hackernews" => openai_chat::join_uri(base, "/api/v1/search"),
+			"search-keenable" => openai_chat::join_uri(base, "/v1/search"),
 			"search-kimi" | "search-synthetic" | "search-zai" => {
 				openai_chat::join_uri(base, "/chat/completions")
 			},

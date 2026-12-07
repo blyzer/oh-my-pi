@@ -161,6 +161,7 @@ crate's `Cargo.toml`.
 | `collab` | `omp-collab` | Encrypted room relay + replication |
 | `memory` | `omp-memory` | Mnemopi banks, recall, retention |
 | `adw` | `omp-adw` | ADW phase graphs and acceptance |
+| `evalgate` | `omp-evalgate` | Held-out eval gate for `/ratchet` |
 
 ### Layer 3 — Engines
 
