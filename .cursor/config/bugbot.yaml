@@ -1,0 +1,23 @@
+# Cursor Bugbot spend controls for blyzer/oh-my-pi.
+#
+# Bugbot reads this file from the PR base branch (omp2). It cannot turn Bugbot off
+# entirely; for manual-only or disable, use Cursor → Automations → Bugbot for this
+# repository, or POST https://api.cursor.com/bugbot/repo/update with
+# manualTriggerOnly: true or enabled: false.
+
+version: 1
+
+triggers:
+  drafts: false
+  frequency: oncePerPr
+
+review:
+  effort: low
+  incremental: false
+
+prSummary:
+  mode: disabled
+  riskScore: false
+
+autofix:
+  mode: disabled
