@@ -12,12 +12,11 @@ const CANARY: &str = "CANARY-CLI-USER-TEXT";
 #[test]
 fn anonymize_writes_a_canary_free_archive_and_leaves_the_source_unchanged() {
 	let scratch = tempfile::tempdir().expect("scratch directory");
-	let launch = scratch.path().join("launch");
 	let project = scratch.path().join("project");
 	let data = scratch.path().join("data");
 	let config = scratch.path().join("config");
 	let out = scratch.path().join("out");
-	for dir in [&launch, &project, &config, &out] {
+	for dir in [&project, &config, &out] {
 		fs::create_dir_all(dir).expect("directory");
 	}
 	let canonical_project = project.canonicalize().expect("canonical project");
@@ -32,17 +31,14 @@ fn anonymize_writes_a_canary_free_archive_and_leaves_the_source_unchanged() {
 	drop(session);
 	let source = fs::read(&journal).expect("source journal");
 
+	// A leading `--cwd` is stripped before a non-launch command (`cli.rs`:
+	// `strips_leading_launch_options_from_non_launch_commands_only`), so the
+	// command reads the project from the process working directory.
 	let output = Command::new(env!("CARGO_BIN_EXE_omp"))
-		.current_dir(&launch)
+		.current_dir(&canonical_project)
 		.env("OMP_DATA_DIR", &data)
 		.env("OMP_CONFIG_DIR", &config)
-		.args([
-			"--cwd",
-			canonical_project.to_str().expect("UTF-8 project path"),
-			"anonymize",
-			ID,
-			"-o",
-		])
+		.args(["anonymize", ID, "-o"])
 		.arg(&out)
 		.output()
 		.expect("run omp anonymize");
