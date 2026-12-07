@@ -2186,6 +2186,11 @@ pub enum AuthCommand {
 	Login {
 		/// Target provider identifier.
 		provider: Str,
+		/// Login method (`api-key`, `oauth-pkce`, `oauth-device`,
+		/// `session-token`). Omitted: the provider's first OAuth method, else
+		/// its first method.
+		#[arg(long)]
+		method:   Option<Str>,
 	},
 	/// List non-secret account summaries.
 	List {

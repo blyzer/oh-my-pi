@@ -229,24 +229,26 @@ fn user_jwt_request(seat_key: &str) -> auth_pb::GetUserJwtRequest {
 	}
 }
 
-/// Decodes the `GetUserJwt` reply: bare protobuf first, then gzip, as upstream
-/// reads it.
+/// Decodes a unary Devin reply: bare protobuf first, then gzip, as upstream
+/// reads it. The gzip inflation is capped at [`DECODED_REPLY_LIMIT`].
+pub(crate) fn decode_unary_reply<M: prost::Message + Default>(reply: &[u8]) -> Result<M, ()> {
+	if let Ok(message) = M::decode(reply) {
+		return Ok(message);
+	}
+	let mut inflated = Vec::new();
+	GzDecoder::new(reply)
+		.take(DECODED_REPLY_LIMIT + 1)
+		.read_to_end(&mut inflated)
+		.map_err(|_| ())?;
+	if inflated.len() as u64 > DECODED_REPLY_LIMIT {
+		return Err(());
+	}
+	M::decode(inflated.as_slice()).map_err(|_| ())
+}
+
 fn user_jwt_from_reply(reply: &[u8]) -> Result<String, DevinSeatError> {
-	let response = match auth_pb::GetUserJwtResponse::decode(reply) {
-		Ok(response) => response,
-		Err(_) => {
-			let mut inflated = Vec::new();
-			GzDecoder::new(reply)
-				.take(DECODED_REPLY_LIMIT + 1)
-				.read_to_end(&mut inflated)
-				.map_err(|_| DevinSeatError::Malformed)?;
-			if inflated.len() as u64 > DECODED_REPLY_LIMIT {
-				return Err(DevinSeatError::Malformed);
-			}
-			auth_pb::GetUserJwtResponse::decode(inflated.as_slice())
-				.map_err(|_| DevinSeatError::Malformed)?
-		},
-	};
+	let response: auth_pb::GetUserJwtResponse =
+		decode_unary_reply(reply).map_err(|()| DevinSeatError::Malformed)?;
 	if response.user_jwt.is_empty() {
 		return Err(DevinSeatError::EmptyUserJwt);
 	}

@@ -96,6 +96,7 @@ pub use oauth::{
 	OAuthHttpClient, OAuthHttpRequest, OAuthHttpResponse, OAuthProviderCode, OAuthRefreshFuture,
 	OAuthTokenSet, OAuthTransportError, PkcePending, SystemEntropySource, SystemOAuthClock,
 	SystemOAuthHttpClient,
+	devin_windsurf::{DevinWindsurfLoginEngine, DevinWindsurfLoginError},
 };
 pub use scope::{CredentialGrants, CredentialScope, CredentialScopeError};
 pub use search::{
