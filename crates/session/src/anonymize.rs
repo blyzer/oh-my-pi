@@ -1067,7 +1067,7 @@ const fn two_digits(value: u64) -> u64 {
 }
 
 /// Returns the smallest power of two that is at least `count` and `floor`.
-fn size_class(count: usize, floor: usize) -> usize {
+pub fn size_class(count: usize, floor: usize) -> usize {
 	count
 		.max(floor)
 		.checked_next_power_of_two()
