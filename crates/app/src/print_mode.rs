@@ -554,11 +554,17 @@ async fn present_flow_response(response: &str) -> bool {
 	let Some(hello) = probe.tsp else {
 		return false;
 	};
-	match omp_chat::present_print_flow(&mut std::io::stdout().lock(), hello, response) {
-		Ok(()) => true,
-		Err(omp_chat::PrintFlowError::Unpresented(_)) => false,
-		// Part of the flow reached the terminal: printing the text too would show it twice.
-		Err(omp_chat::PrintFlowError::Partial(_)) => true,
+	flow_shows_text(&omp_chat::present_print_flow(&mut std::io::stdout().lock(), hello, response))
+}
+
+/// Whether a flow presentation left the response on the terminal, so the plain
+/// text must not follow it. Only a failure before the text frame was written
+/// and flushed whole leaves it unshown: then the text is printed plainly, which
+/// may show it twice, but never loses it.
+fn flow_shows_text(outcome: &Result<(), omp_chat::PrintFlowError>) -> bool {
+	match outcome {
+		Ok(()) | Err(omp_chat::PrintFlowError::Shown(_)) => true,
+		Err(omp_chat::PrintFlowError::NotShown(_)) => false,
 	}
 }
 
@@ -2411,6 +2417,21 @@ mod tests {
 	use tempfile::tempdir;
 
 	use super::*;
+
+	#[test]
+	fn the_plain_text_is_printed_unless_the_flow_already_showed_it() {
+		assert!(flow_shows_text(&Ok(())), "the flow showed the text");
+		let closing = std::io::Error::other("the close failed");
+		assert!(
+			flow_shows_text(&Err(omp_chat::PrintFlowError::Shown(closing))),
+			"the text frame was flushed: printing it again would show it twice"
+		);
+		let frame = std::io::Error::other("the text frame failed");
+		assert!(
+			!flow_shows_text(&Err(omp_chat::PrintFlowError::NotShown(frame))),
+			"the text frame never completed: the plain text is printed"
+		);
+	}
 
 	fn current_turn(session: &omp_session::Session) -> Handle {
 		*session

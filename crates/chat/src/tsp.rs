@@ -1516,56 +1516,34 @@ pub fn print_flow_wanted(
 		&& omp_tui::tsp::probe_wanted(inside_multiplexer, var)
 }
 
-/// Why [`present_print_flow`] did not present its text as a flow.
+/// Why [`present_print_flow`] did not show its text as a flow. The text is
+/// never lost: the caller prints it plainly unless the flow already showed it.
 #[derive(Debug)]
 pub enum PrintFlowError {
-	/// Nothing reached the terminal, so the caller may print the text plainly.
-	Unpresented(io::Error),
-	/// Part of the flow reached the terminal, so printing the text plainly would
-	/// show it twice.
-	Partial(io::Error),
-}
-
-/// Records whether the terminal accepted any of the flow's bytes.
-struct Written<'a, W> {
-	inner: &'a mut W,
-	any:   bool,
-}
-
-impl<W: io::Write> io::Write for Written<'_, W> {
-	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-		let written = self.inner.write(buf)?;
-		self.any |= written > 0;
-		Ok(written)
-	}
-
-	fn flush(&mut self) -> io::Result<()> {
-		self.inner.flush()
-	}
+	/// The text frame was not known to reach the terminal whole and flushed, so
+	/// the caller prints the text plainly. Showing it twice is acceptable;
+	/// losing it is not.
+	NotShown(io::Error),
+	/// The text frame reached the terminal whole and was flushed; only closing
+	/// the surface failed. The text is on the terminal, so the caller must not
+	/// print it again.
+	Shown(io::Error),
 }
 
 /// Presents `text` as one settled block of a `flow` surface and closes it with
 /// `keep`, so it stays in the terminal's scrollback. A terminal without the
 /// `flow` feature is refused with [`io::ErrorKind::Unsupported`] before
-/// anything is written. A failure once bytes reached `writer` is
-/// [`PrintFlowError::Partial`].
+/// anything is written. Any other failure before the text frame was written and
+/// flushed is [`PrintFlowError::NotShown`], after the surface is closed
+/// (discarded) when the terminal still takes that.
 pub fn present_print_flow(
 	writer: &mut impl io::Write,
 	hello: Hello,
 	text: &str,
 ) -> Result<(), PrintFlowError> {
-	let mut written = Written { inner: writer, any: false };
-	match present_flow_block(&mut written, hello, text) {
-		Ok(()) => Ok(()),
-		Err(error) if written.any => Err(PrintFlowError::Partial(error)),
-		Err(error) => Err(PrintFlowError::Unpresented(error)),
-	}
-}
-
-/// Writes the flow: one settled block, then its close.
-fn present_flow_block(writer: &mut impl io::Write, hello: Hello, text: &str) -> io::Result<()> {
 	let mut surface = Surface::new(hello, Mode::Flow, false);
-	surface.present(
+	let frames_before = surface.next_seq;
+	let presented = surface.present(
 		writer,
 		&[print_block(text)],
 		"",
@@ -1573,8 +1551,23 @@ fn present_flow_block(writer: &mut impl io::Write, hello: Hello, text: &str) -> 
 		"",
 		Duration::ZERO,
 		TspStreamPacing::Raw,
-	)?;
-	surface.close(writer, true)
+	);
+	// `send_frame` advances `next_seq` before it writes, so only an `Ok` from
+	// `present` together with the advance means the frame was written and flushed
+	// whole. An error never shows the text: its frame may be incomplete.
+	match presented {
+		Ok(()) if surface.next_seq != frames_before => {
+			surface.close(writer, true).map_err(PrintFlowError::Shown)
+		},
+		Ok(()) => {
+			let _ = surface.close(writer, false);
+			Err(PrintFlowError::NotShown(io::Error::other("the flow frame was not sent")))
+		},
+		Err(error) => {
+			let _ = surface.close(writer, false);
+			Err(PrintFlowError::NotShown(error))
+		},
+	}
 }
 
 /// The response as one finalized assistant block: print mode has no transcript
@@ -2332,14 +2325,14 @@ mod tests {
 		let mut out = Vec::new();
 		let error = present_print_flow(&mut out, hello(&[]), "unseen").unwrap_err();
 		match error {
-			PrintFlowError::Unpresented(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
-			PrintFlowError::Partial(error) => panic!("nothing was written, yet: {error}"),
+			PrintFlowError::NotShown(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+			PrintFlowError::Shown(error) => panic!("nothing was written, yet: {error}"),
 		}
 		assert!(out.is_empty(), "nothing is written for a feature the terminal lacks");
 	}
 
 	#[test]
-	fn a_flow_that_fails_after_its_open_is_partial_not_unpresented() {
+	fn a_flow_whose_close_fails_after_its_text_frame_is_shown() {
 		struct FailAtClose {
 			out: Vec<u8>,
 		}
@@ -2359,10 +2352,72 @@ mod tests {
 		let mut writer = FailAtClose { out: Vec::new() };
 		let error = present_print_flow(&mut writer, hello(&["flow"]), "response").unwrap_err();
 		assert!(
-			matches!(error, PrintFlowError::Partial(_)),
-			"the open reached the terminal: {error:?}"
+			matches!(error, PrintFlowError::Shown(_)),
+			"the text frame was flushed before the close failed: {error:?}"
 		);
 		assert!(position(&writer.out, b"\x1b_tsp;o;").is_some(), "the surface was opened");
+		assert!(position(&writer.out, b"response").is_some(), "the text frame carries the text");
+	}
+
+	#[test]
+	fn a_flow_that_fails_before_its_text_frame_completes_is_not_shown() {
+		/// Refuses the frame: the open reaches the terminal, the frame does not.
+		struct FailAtFrame {
+			out: Vec<u8>,
+		}
+		impl io::Write for FailAtFrame {
+			fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+				if buf.starts_with(b"\x1b_tsp;f;") {
+					return Err(io::ErrorKind::BrokenPipe.into());
+				}
+				self.out.extend_from_slice(buf);
+				Ok(buf.len())
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+		let mut writer = FailAtFrame { out: Vec::new() };
+		let error = present_print_flow(&mut writer, hello(&["flow"]), "response").unwrap_err();
+		assert!(
+			matches!(error, PrintFlowError::NotShown(_)),
+			"the text frame never completed: {error:?}"
+		);
+		assert!(position(&writer.out, b"\x1b_tsp;o;").is_some(), "the surface was opened");
+		assert!(position(&writer.out, b"response").is_none(), "no text reached the terminal");
+		assert!(position(&writer.out, b"\x1b_tsp;x;").is_some(), "the surface was abandoned");
+	}
+
+	#[test]
+	fn a_flow_whose_text_frame_does_not_flush_is_not_shown() {
+		/// Accepts every write, but the flush of the text frame fails.
+		#[derive(Default)]
+		struct FlushFailsOnFrame {
+			out:  Vec<u8>,
+			last: Vec<u8>,
+		}
+		impl io::Write for FlushFailsOnFrame {
+			fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+				self.out.extend_from_slice(buf);
+				self.last = buf.to_vec();
+				Ok(buf.len())
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				if self.last.starts_with(b"\x1b_tsp;f;") {
+					return Err(io::ErrorKind::BrokenPipe.into());
+				}
+				Ok(())
+			}
+		}
+		let mut writer = FlushFailsOnFrame::default();
+		let error = present_print_flow(&mut writer, hello(&["flow"]), "response").unwrap_err();
+		assert!(
+			matches!(error, PrintFlowError::NotShown(_)),
+			"the text frame was not flushed: {error:?}"
+		);
+		assert!(position(&writer.out, b"\x1b_tsp;x;").is_some(), "the surface was abandoned");
 	}
 
 	#[test]
