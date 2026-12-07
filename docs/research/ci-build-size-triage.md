@@ -169,3 +169,44 @@ No local cold-build seconds, target size or rebuild seconds were measured for th
 - The 4 hosted failures end in a guard `PermissionError` whose cause is not in the logs.
 - The `remote-heavy` recipe and the e2e-coverage check at `ci.yml:129` were not read.
 - Hosted macOS runs print no disk telemetry.
+
+
+## Measured (suggestion 2: merge integration tests into fewer binaries)
+
+Measured on BuildBuddy with `just remote measure-test-build` (recipe in the justfile, measurement only; script `scripts/measure-test-build.sh`, per-link timer `scripts/measure-linker.sh`, summariser `scripts/measure-summarize.py`). Not measured on the Mac.
+
+**Method.** Cold `cargo nextest run --no-run --timings --locked` of omp-driver, omp-envd, omp-py and omp-app on a fresh target dir (removed before each build). The nextest build was used (the help check found `--timings`). Every link goes through the linker shim, which times `cc` per output; cargo `--timings` alone cannot separate link from codegen. Binary counts and sizes come from `cargo nextest list`. Tests: `cargo nextest run -p omp-driver --no-fail-fast` on the same runner. Doctests were not run.
+
+**Commits and runs.**
+- Baseline: `49110c697f` (the triage report plus the measurement tooling). Invocations `92879923-35ea-4f91-8505-e5af8e7dd58b` (run 1) and `8dfa199e-48c8-4296-8b5b-5ff6f3a4389b` (run 2).
+- After: `2200460143` (baseline plus the omp-driver conversion only). Invocations `53cc7812-1835-4a3e-981c-eb6f82832b83` (run 1) and `07e0270f-9dcd-407e-84e6-5f44ba3dc7dd` (run 2).
+- All four exited 0. Each log shows the runner fetched the exact commit listed.
+
+**Cache condition.** Target cold: each run deleted a 27.7 GB `omp-target` left by earlier runs on the runner (`prior_omp_target_kb` in the log), so the build started with no `target` artifacts. Warm: cargo registry (1.55 GB, identical in every run), rustup toolchain, just, nextest 0.9.146, uv and the embedded Python fetch all hit. The runner reported `Syncing existing repo`. The logs do not show whether the VM came from a snapshot.
+
+**Prototype crate: omp-driver.** It has the most flat test files of the four (29; envd 24, py 22, app 11 plus one directory). The 29 files moved into `tests/it/` as modules of one binary, with `support/` declared once and `include_bytes!` adjusted for the new depth. Only the layout changed.
+
+| Quantity (4 packages, cold build) | Baseline run 1 / 2 | After run 1 / 2 |
+|---|---|---|
+| Cold wall (s) | 567 / 570 | 489 / 485 |
+| Test binaries, 4 packages | 93 | 65 |
+| Test binaries, omp-driver | 30 | 2 (lib + `it`) |
+| Test-binary size, 4 packages (MB) | 15,705 / 15,705 | 10,072 / 10,072 |
+| Test-binary size, omp-driver (MB) | 7,018 / 7,018 | 1,385 / 1,385 |
+| Summed link time, all test binaries (s) | 276 / 277 | 163 / 161 |
+| Summed link time, omp-driver (s) | 110 / 114 | 8 / 8 |
+| Summed rustc unit time, all units (s) | 2,069 / 2,085 | 1,865 / 1,765 |
+| Summed unit time, omp-driver (s) | 248 / 256 | 116 / 107 |
+| omp-driver tests run / passed | 903 / 903 | 903 / 903 |
+| omp-driver test-name set (sha256 prefix) | d9d4fa49… | d9d4fa49… |
+
+`Summed` values add across parallel jobs; they are not wall seconds. Sizes are the sum of nextest-listed binary sizes.
+
+**Verdict.** Worth doing for the flat-file crates, on this evidence.
+- Measured for omp-driver: 28 fewer test binaries; test-binary bytes down 80 %; link time down 96 % (110 s to 8 s summed); the 4-package cold wall down 82 s (14 %). Within a configuration the spread was 3–4 s, so the gap is well outside that spread. With two samples per side, though, this is a weak variance estimate.
+- The 903 names are identical before and after; the prototype dropped no test.
+- Estimate, not measured: converting envd, py and app the same way would cut roughly 140 s more summed link time. Scaling the driver ratio gives a wall saving on the order of 100 s (15–20 %) for these four packages. Treat that as an extrapolation.
+- Not measured: the full workspace. The hosted 54–57 min figure in this report covers all 329 binaries, 135 of them linking CPython. Those were not built, so that figure is unchanged.
+- Test execution time is one sample on each side (17.8 / 17.7 s before, 17.3 / 17.7 s after): no difference is visible.
+
+**Not measured or verified.** Rebuild after an edit (dropped). Clippy with `-D warnings` on the new layout (not run). `cargo test --doc` (not run; the conversion does not touch doctests). Other crates' conversions. The workspace test suite. This report's older references to `--test verification_policy` and similar flat names are now stale.
