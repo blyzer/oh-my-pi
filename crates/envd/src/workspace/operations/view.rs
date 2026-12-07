@@ -1,32 +1,29 @@
-//! Symlinks and leaf directories in the isolated view (ADR 0073 D3 to D5, S2).
+//! Symlinks in the isolated view (ADR 0073 D3 to D5).
 //!
-//! The snapshot walk feeds a [ViewCollector]. It reads each link's target once,
-//! when the walk visits the link, and replay uses that target and nothing else:
-//! a link re-pointed after the walk keeps its walked target.
-//! [ViewCollector::finish] classifies the links lexically, without touching the
-//! file system, so a dangling link classifies like any other, and yields a
-//! [ViewPlan].
-//!
-//! Nothing here follows a link. A link is never canonicalized, cloned, hashed
-//! or given a mode, and no directory mode is stored or applied (D5). Windows
-//! keeps today's view (D9): the collector records nothing there.
+//! The snapshot walk reads each link's target once, when it visits the link.
+//! The target goes into the snapshot manifest and into a [WalkedLink].
+//! [omitted] classifies the walked links lexically, without touching the file
+//! system, so a dangling link classifies like any other. Replay recreates the
+//! links that the view's base keeps, with the targets the walk read. Nothing
+//! here follows a link: a link is never canonicalized, cloned, hashed or given
+//! a mode.
 
 use std::{
-	collections::{BTreeSet, HashMap},
+	collections::{BTreeMap, BTreeSet, HashMap},
 	fmt, fs, io,
 	path::{Component, Path, PathBuf},
 };
 
 use cap_std::{ambient_authority, fs::Dir};
-use omp_walker::FileType;
+use omp_core::Str;
 use tokio_util::sync::CancellationToken;
 
-use super::{ISOLATION_OWNER_FILE, WorkspaceError, WorkspaceOperationError, checked_join};
+use super::{WorkspaceError, WorkspaceOperationError, checked_join};
 
 /// Longest chain of distinct links, each naming the next as its final
 /// component, that a view still recreates (ADR 0073 D3). A longer chain is
 /// omitted; a cycle is recreated.
-const MAX_LINK_CHAIN: usize = 32;
+pub(super) const MAX_LINK_CHAIN: usize = 32;
 /// Upper bound on the steps spent classifying one link, so names that alias
 /// many links cannot make classification explode.
 const CLASSIFY_STEP_BUDGET: usize = 4096;
@@ -57,95 +54,113 @@ impl fmt::Display for Omission {
 	}
 }
 
-/// A link the walk visited, with the target read at that moment.
-struct WalkedLink {
-	path:     String,
+/// A link the snapshot walk visited, with the target it read.
+pub(super) struct WalkedLink {
+	pub(super) path:     String,
 	/// `None` when the target is not valid UTF-8.
-	target:   Option<String>,
-	selected: bool,
+	pub(super) target:   Option<String>,
+	/// Whether the walk's path selection includes the link. An unselected link
+	/// still takes part in classifying the selected ones.
+	pub(super) selected: bool,
 }
 
-/// Collects what the snapshot walk visits for one isolated view.
-#[derive(Default)]
-pub(super) struct ViewCollector {
-	/// Selected directories, in walk order.
-	directories: Vec<String>,
-	/// Parent of every visited entry. A visited entry beneath a directory, even
-	/// a link that is then omitted, means the directory is not a leaf (D5).
-	occupied:    BTreeSet<String>,
-	links:       Vec<WalkedLink>,
+/// A selected link the view leaves out, and why.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct OmittedLink {
+	pub(super) path:   String,
+	pub(super) reason: Omission,
 }
 
-impl ViewCollector {
-	/// Records one walked entry. `selected` is false for entries outside the
-	/// requested path prefixes: they never enter the view, but they still count
-	/// as occupying their parent.
-	pub(super) fn visit(
-		&mut self,
-		file_type: FileType,
-		relative: &str,
-		absolute: &Path,
-		selected: bool,
-	) -> io::Result<()> {
-		if !cfg!(unix) || relative.is_empty() || relative == ISOLATION_OWNER_FILE {
-			return Ok(());
-		}
-		if let Some((parent, _)) = relative.rsplit_once('/') {
-			self.occupied.insert(parent.to_owned());
-		}
-		match file_type {
-			FileType::File => {},
-			FileType::Dir => {
-				if selected {
-					self.directories.push(relative.to_owned());
-				}
-			},
-			FileType::Symlink => match fs::read_link(absolute) {
-				Ok(target) => {
-					let target = target.into_os_string().into_string().ok();
-					self
-						.links
-						.push(WalkedLink { path: relative.to_owned(), target, selected });
-				},
-				// Omission is never an error (D3): a link that vanished after the walk
-				// reported it is left out of the view.
-				Err(error) if error.kind() == io::ErrorKind::NotFound => {
-					tracing::warn!(
-						path = %relative,
-						"symlink vanished after the walk reported it; leaving it out of the isolated view"
-					);
-				},
-				Err(error) => return Err(error),
-			},
-		}
-		Ok(())
+/// Reads a link's raw target during the walk. A link that vanished after the
+/// walk reported it is `None`: omission is never an error (D3).
+pub(super) fn read_target(link: &Path) -> io::Result<Option<Vec<u8>>> {
+	match fs::read_link(link) {
+		Ok(target) => Ok(Some(target.into_os_string().into_encoded_bytes())),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => {
+			tracing::warn!(
+				path = %link.display(),
+				"symlink vanished after the walk reported it; leaving it out of the snapshot"
+			);
+			Ok(None)
+		},
+		Err(error) => Err(error),
 	}
+}
 
-	/// Classifies every selected link and keeps the directories that are leaves.
-	pub(super) fn finish(self) -> ViewPlan {
-		let occupied = self.occupied;
-		let directories: Vec<String> = self
-			.directories
-			.into_iter()
-			.filter(|directory| !occupied.contains(directory))
-			.collect();
-		let index = LinkIndex::new(&self.links);
-		let mut links = Vec::new();
-		let mut omitted = Vec::new();
-		for (at, link) in self.links.iter().enumerate() {
-			if !link.selected {
-				continue;
-			}
+/// Classifies the walked links and returns the selected ones the view omits.
+pub(super) fn omitted(links: &[WalkedLink]) -> Vec<OmittedLink> {
+	let index = LinkIndex::new(links);
+	links
+		.iter()
+		.enumerate()
+		.filter(|(_, link)| link.selected)
+		.filter_map(|(at, link)| {
 			let mut budget = CLASSIFY_STEP_BUDGET;
-			match index.check(at, &mut budget) {
-				Ok(target) => {
-					links.push(PlannedLink { path: link.path.clone(), target: target.to_owned() })
-				},
-				Err(reason) => omitted.push(OmittedLink { path: link.path.clone(), reason }),
-			}
-		}
-		ViewPlan { directories, links, omitted }
+			index
+				.check(at, &mut budget)
+				.err()
+				.map(|reason| OmittedLink { path: link.path.clone(), reason })
+		})
+		.collect()
+}
+
+/// Logs each omitted link with its path and reason. Omission is never an error;
+/// the wire report is ADR 0073 O4.
+pub(super) fn report_omissions(omitted: &[OmittedLink]) {
+	for link in omitted {
+		tracing::warn!(
+			path = %link.path,
+			reason = %link.reason,
+			"omitting symlink from the isolated view"
+		);
 	}
+}
+
+/// The paths the view omits, which its base leaves out.
+pub(super) fn omitted_paths(omitted: &[OmittedLink]) -> BTreeSet<String> {
+	omitted.iter().map(|link| link.path.clone()).collect()
+}
+
+/// Makes the leaf directories with the default mode, as parents are made today
+/// (ADR 0073 D5). Call before the files. `root` is the capability from
+/// [open_root]; every call resolves beneath it.
+pub(super) fn create_directories(
+	view: &Path,
+	root: &Dir,
+	directories: &BTreeSet<Str>,
+	cancel: &CancellationToken,
+) -> Result<(), WorkspaceOperationError> {
+	for directory in directories {
+		if cancel.is_cancelled() {
+			return Err(WorkspaceError::Cancelled.into());
+		}
+		root.create_dir_all(beneath(view, directory.as_str())?)?;
+	}
+	Ok(())
+}
+
+/// Recreates the links with their walked targets (ADR 0073 D4). Call after the
+/// files, so every real ancestor exists. Each ancestor of a link is checked
+/// with `lstat` and must be a real directory inside the view; a missing one is
+/// made. Every call goes through the capability `root`, so no component can
+/// resolve outside the view. Nothing is canonicalized or given a mode.
+pub(super) fn create_links(
+	view: &Path,
+	root: &Dir,
+	links: &BTreeMap<Str, Vec<u8>>,
+	cancel: &CancellationToken,
+) -> Result<(), WorkspaceOperationError> {
+	for (path, target) in links {
+		if cancel.is_cancelled() {
+			return Err(WorkspaceError::Cancelled.into());
+		}
+		let relative = beneath(view, path.as_str())?;
+		if let Some(parent) = relative.parent() {
+			ensure_real_ancestors(root, parent)?;
+		}
+		make_link(root, target, &relative)?;
+	}
+	Ok(())
 }
 
 /// Every link the walk saw, indexed so that a path prefix finds the links it
@@ -308,102 +323,6 @@ fn names_may_alias(left: &str, right: &str) -> bool {
 	left.eq_ignore_ascii_case(right) || !left.is_ascii() || !right.is_ascii()
 }
 
-struct PlannedLink {
-	path:   String,
-	target: String,
-}
-
-/// A selected link the view leaves out, and why.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct OmittedLink {
-	pub(super) path:   String,
-	pub(super) reason: Omission,
-}
-
-/// What one walk adds to a view: the leaf directories and the links to
-/// recreate, plus the links left out.
-pub(super) struct ViewPlan {
-	directories: Vec<String>,
-	links:       Vec<PlannedLink>,
-	omitted:     Vec<OmittedLink>,
-}
-
-impl ViewPlan {
-	/// Logs every omitted link with its path and reason. Omission is never an
-	/// error; the wire report is ADR 0073 O4.
-	pub(super) fn report_omissions(&self) {
-		for link in &self.omitted {
-			tracing::warn!(
-				path = %link.path,
-				reason = %link.reason,
-				"omitting symlink from the isolated view"
-			);
-		}
-	}
-
-	/// Makes the leaf directories with the default mode, as parents are made
-	/// today (ADR 0073 D5). Call before files. `root` is the capability from
-	/// [open_root]; every call resolves beneath it.
-	pub(super) fn create_directories(
-		&self,
-		view: &Path,
-		root: &Dir,
-		cancel: &CancellationToken,
-	) -> Result<(), WorkspaceOperationError> {
-		for directory in &self.directories {
-			if cancel.is_cancelled() {
-				return Err(WorkspaceError::Cancelled.into());
-			}
-			root.create_dir_all(beneath(view, directory)?)?;
-		}
-		Ok(())
-	}
-
-	/// Recreates the links with their walked targets. Call after files, so every
-	/// real ancestor exists. Each ancestor of a link is checked with `lstat` and
-	/// must be a real directory inside the view; a missing one is made. Every
-	/// call goes through the capability `root`, so a component swapped for a
-	/// link between the check and the use still cannot resolve outside the view.
-	/// Nothing is canonicalized or given a mode (D4).
-	pub(super) fn create_links(
-		&self,
-		view: &Path,
-		root: &Dir,
-		cancel: &CancellationToken,
-	) -> Result<(), WorkspaceOperationError> {
-		for link in &self.links {
-			if cancel.is_cancelled() {
-				return Err(WorkspaceError::Cancelled.into());
-			}
-			let relative = beneath(view, &link.path)?;
-			if let Some(parent) = relative.parent() {
-				ensure_real_ancestors(root, parent)?;
-			}
-			make_link(root, &link.target, &relative)?;
-		}
-		Ok(())
-	}
-
-	/// The outcome of one link: its walked target when recreated, or the reason
-	/// it is omitted.
-	#[cfg(test)]
-	fn outcome(&self, path: &str) -> Option<Result<&str, Omission>> {
-		if let Some(link) = self.links.iter().find(|link| link.path == path) {
-			return Some(Ok(link.target.as_str()));
-		}
-		self
-			.omitted
-			.iter()
-			.find(|link| link.path == path)
-			.map(|link| Err(link.reason))
-	}
-
-	#[cfg(test)]
-	fn directories(&self) -> &[String] {
-		&self.directories
-	}
-}
-
 /// Opens the view root as a capability (ADR 0073 D4). Replay resolves every
 /// path beneath it, so no component can be followed out of the root.
 pub(super) fn open_root(view: &Path) -> io::Result<Dir> {
@@ -420,10 +339,11 @@ fn beneath(view: &Path, relative: &str) -> Result<PathBuf, WorkspaceOperationErr
 		.map_err(|_| WorkspaceOperationError::OutsideRoot)
 }
 
-fn make_link(root: &Dir, target: &str, relative: &Path) -> io::Result<()> {
+fn make_link(root: &Dir, target: &[u8], relative: &Path) -> io::Result<()> {
 	#[cfg(unix)]
 	{
-		root.symlink(target, relative)
+		use std::os::unix::ffi::OsStrExt;
+		root.symlink(Path::new(std::ffi::OsStr::from_bytes(target)), relative)
 	}
 	#[cfg(not(unix))]
 	{
@@ -450,13 +370,13 @@ fn ensure_real_ancestors(root: &Dir, parent: &Path) -> Result<(), WorkspaceOpera
 
 #[cfg(test)]
 mod tests {
-	use std::{fs, io, path::Path};
+	use std::{collections::BTreeMap, fs, io, path::Path};
 
+	use omp_core::Str;
 	use omp_proto::env::v1::CreateWorktree;
-	use omp_walker::FileType;
 	use tokio_util::sync::CancellationToken;
 
-	use super::{MAX_LINK_CHAIN, Omission, ViewCollector, ViewPlan, WalkedLink};
+	use super::{MAX_LINK_CHAIN, Omission, OmittedLink, WalkedLink, omitted, read_target};
 	use crate::{
 		blobs::BlobHost,
 		docs::DocumentHost,
@@ -483,8 +403,171 @@ mod tests {
 		(root, state, operations)
 	}
 
+	/// The omitted reasons of `links`, all selected, keyed by path. A link that
+	/// is kept is absent from the map.
+	fn reasons(links: &[(&str, Option<&str>)]) -> BTreeMap<String, Omission> {
+		let walked: Vec<WalkedLink> = links
+			.iter()
+			.map(|(path, target)| WalkedLink {
+				path:     (*path).to_owned(),
+				target:   target.map(str::to_owned),
+				selected: true,
+			})
+			.collect();
+		omitted(&walked)
+			.into_iter()
+			.map(|link| (link.path, link.reason))
+			.collect()
+	}
+
+	#[test]
+	fn in_root_targets_are_kept_including_dangling_ones() {
+		assert!(
+			reasons(&[
+				("link", Some("src/a.txt")),
+				("dangle", Some("src/missing.txt")),
+				("dir/up", Some("../dir/x")),
+			])
+			.is_empty()
+		);
+	}
+
+	#[test]
+	fn absolute_targets_are_omitted_even_inside_the_root() {
+		let omitted = reasons(&[("abs", Some("/etc/passwd")), ("inside", Some("/tmp/root/a"))]);
+		assert_eq!(omitted.get("abs"), Some(&Omission::Absolute));
+		assert_eq!(omitted.get("inside"), Some(&Omission::Absolute));
+	}
+
+	#[test]
+	fn targets_above_the_root_are_omitted() {
+		let omitted = reasons(&[("up", Some("../outside")), ("deep/up", Some("../../x"))]);
+		assert_eq!(omitted.get("up"), Some(&Omission::EscapesRoot));
+		assert_eq!(omitted.get("deep/up"), Some(&Omission::EscapesRoot));
+	}
+
+	#[test]
+	fn a_link_as_an_intermediate_component_is_via_symlink() {
+		let omitted = reasons(&[("dir", Some("src")), ("via", Some("dir/a.txt"))]);
+		assert!(!omitted.contains_key("dir"));
+		assert_eq!(omitted.get("via"), Some(&Omission::ViaSymlink));
+	}
+
+	#[test]
+	fn a_final_component_that_is_omitted_or_escapes_is_via_symlink() {
+		let omitted = reasons(&[
+			("bad", Some("/abs")),
+			("chain", Some("bad")),
+			("escape", Some("../x")),
+			("hop", Some("escape")),
+		]);
+		assert_eq!(omitted.get("chain"), Some(&Omission::ViaSymlink));
+		assert_eq!(omitted.get("hop"), Some(&Omission::ViaSymlink));
+	}
+
+	#[test]
+	fn short_chains_are_kept_and_long_chains_are_omitted() {
+		assert!(reasons(&[("a", Some("b")), ("b", Some("c")), ("c", Some("file"))]).is_empty());
+
+		// `n` distinct links, each naming the next; the last names a file.
+		let chain = |n: usize| -> Vec<(String, Option<String>)> {
+			(0..n)
+				.map(|at| {
+					let next = if at + 1 == n {
+						"file".to_owned()
+					} else {
+						format!("c{}", at + 1)
+					};
+					(format!("c{at}"), Some(next))
+				})
+				.collect()
+		};
+		let borrowed =
+			|links: &[(String, Option<String>)]| -> Vec<(String, Option<String>)> { links.to_vec() };
+		let exact = borrowed(&chain(MAX_LINK_CHAIN));
+		let exact_links: Vec<(&str, Option<&str>)> = exact
+			.iter()
+			.map(|(name, next)| (name.as_str(), next.as_deref()))
+			.collect();
+		assert!(!reasons(&exact_links).contains_key("c0"));
+
+		let long = chain(MAX_LINK_CHAIN + 1);
+		let long_links: Vec<(&str, Option<&str>)> = long
+			.iter()
+			.map(|(name, next)| (name.as_str(), next.as_deref()))
+			.collect();
+		assert_eq!(reasons(&long_links).get("c0"), Some(&Omission::ViaSymlink));
+	}
+
+	/// ADR 0073 D3: a cycle is recreated, because nothing in it can leave the
+	/// root.
+	#[test]
+	fn cycles_are_recreated() {
+		assert!(reasons(&[("loop", Some("loop"))]).is_empty());
+		assert!(reasons(&[("a", Some("b")), ("b", Some("a"))]).is_empty());
+		assert!(reasons(&[("x", Some("a")), ("a", Some("b")), ("b", Some("a"))]).is_empty());
+	}
+
+	/// ADR 0073 S3 decision: a link outside the selected paths does not enter
+	/// the classification of the selected ones as a kept link, but it still
+	/// makes a selected link that goes through it `via-symlink`, as in S2.
+	#[test]
+	fn an_unselected_link_still_classifies_a_selected_one() {
+		let walked = [
+			WalkedLink {
+				path:     "dir".to_owned(),
+				target:   Some("src".to_owned()),
+				selected: false,
+			},
+			WalkedLink {
+				path:     "src/via".to_owned(),
+				target:   Some("../dir/a.txt".to_owned()),
+				selected: true,
+			},
+		];
+		assert_eq!(omitted(&walked), [OmittedLink {
+			path:   "src/via".to_owned(),
+			reason: Omission::ViaSymlink,
+		}]);
+	}
+
+	#[test]
+	fn names_are_matched_without_regard_to_ascii_case() {
+		let omitted = reasons(&[("Dir", Some("src")), ("via", Some("dir/a.txt"))]);
+		assert_eq!(omitted.get("via"), Some(&Omission::ViaSymlink));
+	}
+
+	#[test]
+	fn targets_that_cannot_be_represented_are_unrepresentable() {
+		let omitted = reasons(&[("none", None), ("empty", Some("")), ("nul", Some("a\0b"))]);
+		assert_eq!(omitted.get("none"), Some(&Omission::Unrepresentable));
+		assert_eq!(omitted.get("empty"), Some(&Omission::Unrepresentable));
+		assert_eq!(omitted.get("nul"), Some(&Omission::Unrepresentable));
+	}
+
+	/// ADR 0073 D3: a cycle that is kept in the view must also be made in it.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_cycle_is_recreated_in_the_view() {
+		use std::os::unix::fs::symlink;
+
+		let (root, _state, operations) = operations().await;
+		symlink("b", root.path().join("a")).expect("a");
+		symlink("a", root.path().join("b")).expect("b");
+		let request = CreateWorktree { name: "cycle".to_owned(), ..Default::default() };
+		let created = operations
+			.create_worktree_after_walk(&request, &CancellationToken::new(), || {})
+			.expect("create worktree");
+		let view = url::Url::parse(&created.root_uri)
+			.expect("worktree root URI")
+			.to_file_path()
+			.expect("worktree file URI");
+		assert_eq!(fs::read_link(view.join("a")).expect("a in view"), Path::new("b"));
+		assert_eq!(fs::read_link(view.join("b")).expect("b in view"), Path::new("a"));
+	}
+
 	/// ADR 0073 D4: a link re-pointed between the snapshot walk and replay keeps
-	/// the target the walk read.
+	/// the target the walk read, both in the view and in the view's base.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn a_link_re_pointed_after_the_walk_keeps_its_walked_target() {
@@ -509,160 +592,16 @@ mod tests {
 			.to_file_path()
 			.expect("worktree file URI");
 		assert_eq!(fs::read_link(view.join("link")).expect("view link"), Path::new("src/a.txt"));
-	}
-
-	fn plan(links: &[(&str, Option<&str>)]) -> ViewPlan {
-		let mut collector = ViewCollector::default();
-		for (path, target) in links {
-			collector.links.push(WalkedLink {
-				path:     (*path).to_owned(),
-				target:   target.map(str::to_owned),
-				selected: true,
-			});
-		}
-		collector.finish()
-	}
-
-	#[test]
-	fn in_root_targets_are_kept_including_dangling_ones() {
-		let plan = plan(&[
-			("link", Some("src/a.txt")),
-			("dangle", Some("src/missing.txt")),
-			("dir/up", Some("../dir/x")),
-		]);
-		assert_eq!(plan.outcome("link"), Some(Ok("src/a.txt")));
-		assert_eq!(plan.outcome("dangle"), Some(Ok("src/missing.txt")));
-		assert_eq!(plan.outcome("dir/up"), Some(Ok("../dir/x")));
-	}
-
-	#[test]
-	fn absolute_targets_are_omitted_even_inside_the_root() {
-		let plan = plan(&[("abs", Some("/etc/passwd")), ("inside", Some("/tmp/root/src/a.txt"))]);
-		assert_eq!(plan.outcome("abs"), Some(Err(Omission::Absolute)));
-		assert_eq!(plan.outcome("inside"), Some(Err(Omission::Absolute)));
-	}
-
-	#[test]
-	fn targets_above_the_root_are_omitted() {
-		let plan = plan(&[("up", Some("../outside")), ("deep/up", Some("../../x"))]);
-		assert_eq!(plan.outcome("up"), Some(Err(Omission::EscapesRoot)));
-		assert_eq!(plan.outcome("deep/up"), Some(Err(Omission::EscapesRoot)));
-	}
-
-	#[test]
-	fn a_link_as_an_intermediate_component_is_via_symlink() {
-		let plan = plan(&[("dir", Some("src")), ("via", Some("dir/a.txt"))]);
-		assert_eq!(plan.outcome("dir"), Some(Ok("src")));
-		assert_eq!(plan.outcome("via"), Some(Err(Omission::ViaSymlink)));
-	}
-
-	#[test]
-	fn a_final_component_that_is_omitted_or_escapes_is_via_symlink() {
-		let plan = plan(&[
-			("bad", Some("/abs")),
-			("chain", Some("bad")),
-			("escape", Some("../x")),
-			("hop", Some("escape")),
-		]);
-		assert_eq!(plan.outcome("chain"), Some(Err(Omission::ViaSymlink)));
-		assert_eq!(plan.outcome("hop"), Some(Err(Omission::ViaSymlink)));
-	}
-
-	#[test]
-	fn short_chains_are_kept_and_long_chains_are_omitted() {
-		let short = plan(&[("a", Some("b")), ("b", Some("c")), ("c", Some("file"))]);
-		assert_eq!(short.outcome("a"), Some(Ok("b")));
-
-		// `n` distinct links, each naming the next; the last names a file.
-		let chain = |n: usize| -> Vec<(String, Option<String>)> {
-			(0..n)
-				.map(|at| {
-					let next = if at + 1 == n {
-						"file".to_owned()
-					} else {
-						format!("c{}", at + 1)
-					};
-					(format!("c{at}"), Some(next))
-				})
-				.collect()
-		};
-		let exact = chain(MAX_LINK_CHAIN);
-		let exact_links: Vec<(&str, Option<&str>)> = exact
-			.iter()
-			.map(|(name, next)| (name.as_str(), next.as_deref()))
-			.collect();
-		assert_eq!(plan(&exact_links).outcome("c0"), Some(Ok("c1")));
-
-		let long = chain(MAX_LINK_CHAIN + 1);
-		let long_links: Vec<(&str, Option<&str>)> = long
-			.iter()
-			.map(|(name, next)| (name.as_str(), next.as_deref()))
-			.collect();
-		assert_eq!(plan(&long_links).outcome("c0"), Some(Err(Omission::ViaSymlink)));
-	}
-
-	/// ADR 0073 D3: a cycle is recreated, because nothing in it can leave the
-	/// root.
-	#[test]
-	fn cycles_are_recreated_with_their_walked_targets() {
-		let self_loop = plan(&[("loop", Some("loop"))]);
-		assert_eq!(self_loop.outcome("loop"), Some(Ok("loop")));
-
-		let pair = plan(&[("a", Some("b")), ("b", Some("a"))]);
-		assert_eq!(pair.outcome("a"), Some(Ok("b")));
-		assert_eq!(pair.outcome("b"), Some(Ok("a")));
-
-		let behind = plan(&[("x", Some("a")), ("a", Some("b")), ("b", Some("a"))]);
-		assert_eq!(behind.outcome("x"), Some(Ok("a")));
-	}
-
-	/// A cycle that is kept in the plan must also be made in the view: the links
-	/// exist and point at each other, so the kernel reports ELOOP on use.
-	#[cfg(unix)]
-	#[tokio::test]
-	async fn a_cycle_is_recreated_in_the_view() {
-		use std::os::unix::fs::symlink;
-
-		let (root, _state, operations) = operations().await;
-		symlink("b", root.path().join("a")).expect("a");
-		symlink("a", root.path().join("b")).expect("b");
-		let request = CreateWorktree { name: "cycle".to_owned(), ..Default::default() };
-		let created = operations
-			.create_worktree_after_walk(&request, &CancellationToken::new(), || {})
-			.expect("create worktree");
-		let view = url::Url::parse(&created.root_uri)
-			.expect("worktree root URI")
-			.to_file_path()
-			.expect("worktree file URI");
-		assert_eq!(fs::read_link(view.join("a")).expect("a in view"), Path::new("b"));
-		assert_eq!(fs::read_link(view.join("b")).expect("b in view"), Path::new("a"));
-	}
-
-	/// Omission is never an error (D3): a link reported by the walk and gone
-	/// before it is read is left out, not a failed build.
-	#[cfg(unix)]
-	#[test]
-	fn a_link_that_vanished_before_it_was_read_is_omitted_not_an_error() {
-		let mut collector = ViewCollector::default();
-		collector
-			.visit(FileType::Symlink, "gone", Path::new("/no/such/envd/link"), true)
-			.expect("a vanished link is omitted");
-		let plan = collector.finish();
-		assert_eq!(plan.outcome("gone"), None);
-	}
-
-	/// Only a vanished link is omitted; any other read failure stays an error.
-	#[cfg(unix)]
-	#[test]
-	fn a_link_read_failure_other_than_vanishing_is_an_error() {
-		let tree = tempfile::tempdir().expect("tree");
-		let file = tree.path().join("file");
-		fs::write(&file, b"x").expect("file");
-		let mut collector = ViewCollector::default();
-		let error = collector
-			.visit(FileType::Symlink, "not-a-link", &file, true)
-			.expect_err("a regular file is not a link");
-		assert_ne!(error.kind(), io::ErrorKind::NotFound);
+		let base = operations
+			.load_manifest(&created.base)
+			.expect("base manifest");
+		assert_eq!(
+			base
+				.links
+				.get(&Str::from("link".to_owned()))
+				.map(Vec::as_slice),
+			Some(b"src/a.txt".as_slice()),
+		);
 	}
 
 	/// A link ancestor planted in the view is refused, and nothing is written
@@ -677,64 +616,34 @@ mod tests {
 		let outside = tempfile::tempdir().expect("outside");
 		let view = tempfile::tempdir().expect("view");
 		symlink(outside.path(), view.path().join("sub")).expect("planted link");
-		let p = plan(&[("sub/l", Some("x"))]);
+		let links = BTreeMap::from([(Str::from("sub/l".to_owned()), b"x".to_vec())]);
 		let root = super::open_root(view.path()).expect("view root");
-		let error = p
-			.create_links(view.path(), &root, &CancellationToken::new())
+		let error = super::create_links(view.path(), &root, &links, &CancellationToken::new())
 			.expect_err("a link ancestor is refused");
 		assert!(matches!(error, WorkspaceOperationError::OutsideRoot));
 		assert!(fs::symlink_metadata(outside.path().join("l")).is_err());
 	}
 
-	#[test]
-	fn names_are_matched_without_regard_to_ascii_case() {
-		let plan = plan(&[("Dir", Some("src")), ("via", Some("dir/a.txt"))]);
-		assert_eq!(plan.outcome("via"), Some(Err(Omission::ViaSymlink)));
-	}
-
-	#[test]
-	fn targets_that_cannot_be_represented_are_unrepresentable() {
-		let plan = plan(&[("none", None), ("empty", Some("")), ("nul", Some("a\0b"))]);
-		assert_eq!(plan.outcome("none"), Some(Err(Omission::Unrepresentable)));
-		assert_eq!(plan.outcome("empty"), Some(Err(Omission::Unrepresentable)));
-		assert_eq!(plan.outcome("nul"), Some(Err(Omission::Unrepresentable)));
-	}
-
+	/// Omission is never an error (D3): a link that vanished before it was read
+	/// is `None`, not a failed walk.
 	#[cfg(unix)]
 	#[test]
-	fn a_leaf_directory_is_kept_and_an_occupied_one_is_not() {
-		let mut collector = ViewCollector::default();
-		collector
-			.visit(FileType::Dir, "empty", Path::new("/unused"), true)
-			.expect("leaf");
-		collector
-			.visit(FileType::Dir, "d", Path::new("/unused"), true)
-			.expect("parent");
-		collector
-			.visit(FileType::File, "d/f.txt", Path::new("/unused"), true)
-			.expect("file");
-		let plan = collector.finish();
-		assert_eq!(plan.directories(), ["empty".to_owned()]);
+	fn a_link_that_vanished_before_it_was_read_is_omitted_not_an_error() {
+		assert!(
+			read_target(Path::new("/no/such/envd/link"))
+				.expect("a vanished link is not an error")
+				.is_none()
+		);
 	}
 
+	/// Only a vanished link is omitted; any other read failure stays an error.
 	#[cfg(unix)]
 	#[test]
-	fn a_directory_holding_only_an_omitted_link_is_not_a_leaf() {
-		use std::os::unix::fs::symlink;
-
+	fn a_link_read_failure_other_than_vanishing_is_an_error() {
 		let tree = tempfile::tempdir().expect("tree");
-		let link = tree.path().join("link");
-		symlink("/abs/target", &link).expect("link");
-
-		let mut collector = ViewCollector::default();
-		collector
-			.visit(FileType::Dir, "d", Path::new("/unused"), true)
-			.expect("dir");
-		collector
-			.visit(FileType::Symlink, "d/l", &link, true)
-			.expect("link entry");
-		let plan = collector.finish();
-		assert!(plan.directories().is_empty());
-		assert_eq!(plan.outcome("d/l"), Some(Err(Omission::Absolute)));
+		let file = tree.path().join("file");
+		fs::write(&file, b"x").expect("file");
+		let error = read_target(&file).expect_err("a regular file is not a link");
+		assert_ne!(error.kind(), io::ErrorKind::NotFound);
 	}
 }

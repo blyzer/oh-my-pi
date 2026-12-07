@@ -241,11 +241,6 @@ omp_con::var! {
 			"legacy.path": "skillful",
 		},
 	};
-	/// Host approval policy.
-	pub static SV_APPROVAL_MODE = sv_approval_mode: Str {
-		default: Str::new_static("on-request"),
-		flags: archive | session | replicated,
-	};
 	/// Tool allowlist: stable tool names the model may call (`--tools`, Director
 	/// binds such as Vibe's `[read todo]`). The kernel snapshots it per request
 	/// and refuses any other call at dispatch (`tool.roster.restricted`). The

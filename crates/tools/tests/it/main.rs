@@ -19,4 +19,5 @@ mod pdf;
 mod read;
 mod shell;
 mod web;
+mod web_search_schema;
 mod write;

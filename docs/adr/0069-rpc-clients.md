@@ -1,6 +1,7 @@
 # 0069. RPC clients: no generated gRPC clients now; the `.proto` sources are the contract, and one documented `protox` command turns them into a descriptor set
 
-Status: accepted by the owner on 2026-12-03, with the recommended answers to O2 to O5 below; O1 is answered differently and stays open for ADR 0048 Decision 2 (machine-reviewed by EGM, 3 rounds; research and deferral only, no implementation slices)
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O2 to O5 below; O1 is answered differently and stays open for ADR 0048 Decision 2 (machine-reviewed by EGM, 3 rounds; research and deferral only, no implementation slices). The client record this status refers to is [ADR 0083](0083-python-sdk-generated-client.md) (accepted by the owner on 2026-12-07; ADR 0048 Decision 2's revisit is closed there: schemas stay in git, no BSR and no registry).
+Superseded in part by [ADR 0083](0083-python-sdk-generated-client.md) O6 (2026-12-07): the rejection of review item m6 (embed the descriptor set in `omp-proto`) no longer holds.
 Date: 2026-11-14 (first draft 2026-11-13)
 Area: interface
 
@@ -106,7 +107,7 @@ The brief's gap 18 asks for "Generated RPC clients (Go, Python) from the existin
 - the conformance suite;
 - the plugin host.
 
-**D2. ADR 0048 is respected, not reopened.** This record releases no SDK and no artefact, so ADR 0048 Decision 2's revisit trigger does not fire. A later record that releases generated clients fires it as written, and waits for the owner's answer. This record does not amend ADR 0048.
+**D2. ADR 0048 is respected, not reopened.** This record releases no SDK and no artefact, so it does not itself fire ADR 0048 Decision 2's revisit trigger. The owner's 'si procede' answer (2026-12-03) fired it, as recorded by the owner's ruling of 2026-12-07 (see [ADR 0083](0083-python-sdk-generated-client.md)). This record does not amend ADR 0048.
 
 **D3. The contract is the `.proto` sources in git; the research note documents how to compile them.** The research note's section "Generating from the schema" gives the command. It is one `protox` invocation (the `bin` feature of the workspace's pinned 0.9.1) with `--include_imports` and `--include_source_info`, writing a self-contained descriptor set. `buf build` with the CI-pinned buf works too. Anyone can generate from that descriptor set with their own tools.
 
@@ -212,6 +213,7 @@ Resolution: the record was cut to a bundle crate (S1) and a probe (S0), and the 
 - **Minors.**
   - m10 (4 of 7 verbs are documented), m11 (the session host is `omp chat`), m12 (ADR 0048:29 is Context, not stale; the old O8 was withdrawn) and m15 (citation drift) were applied.
   - m6 (embed the descriptor set) was rejected: it would change `omp-proto`'s surface.
+    - **Superseded in part (2026-12-07).** [ADR 0083](0083-python-sdk-generated-client.md) O6, accepted by the owner, reopens this rejection: `omp-proto` embeds the compiled descriptor set (ADR 0083 S1). Only the m6 rejection is superseded; the rest of this record stands.
   - m14's STATUS.md part was rejected: the orchestrator owns that file.
   - The rest were moot after the cuts.
 

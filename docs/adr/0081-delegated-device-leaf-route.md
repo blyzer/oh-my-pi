@@ -1,6 +1,6 @@
 # 0081. How the delegated execution backend reaches a mounted device leaf
 
-Status: proposed (draft; three options compared, a recommendation is made, nothing is decided; not owner-reviewed)
+Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 stand. S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
 Date: 2026-11-28
 Area: extensions, env protocol, remote execution
 
@@ -46,7 +46,7 @@ The server tries `live_identity`, then the device catalog.
 
 ### B. A new frame `InvokeDevice`
 
-`ClientFrame` gains `InvokeDevice { invocation_id, path, rev, deadline_ms, args }` (a new field number after 44). The server resolves the path to one mounted leaf, requires its claimant to be an admitted extension, runs `DynamicAdmission` with a new `DynamicInvocationSource` value for a client caller, then dispatches the leaf. The `DeviceInvokeRequest` path `dyn` uses does not carry the leaf path to a worker today, so B needs the dispatch fixed first (R7). `EnvClient` gains `invoke_device`, and the driver calls it.
+`ClientFrame` gains `InvokeDevice { invocation_id, path, rev, deadline_ms, args }` (a new field number after 44). The server resolves the path to one mounted leaf, requires its claimant to be an admitted extension, runs `DynamicAdmission` with a new `DynamicInvocationSource` value for a client caller, then dispatches the leaf. The `DeviceInvokeRequest` path `dyn` uses carries the leaf path to a worker since S1b (#773), so B does not wait on dispatch (R7). `EnvClient` gains `invoke_device`, and the driver calls it.
 
 - R1 to R4 hold by construction. R5 unchanged. R6 yes: it is a wire frame, so a remote envd gets it too. It also lets the `forge` and `ci` bridges move off the unadmitted host-issued path later (not proposed here).
 - Cost: a proto field (additive, not breaking), a server handler, one client method, a decision on which grant allows it, and a driver change. The handler can share its dispatch with the `dyn` path once that path works.
@@ -73,7 +73,7 @@ S1 set out to answer an activation question and found it was the wrong question.
 3. The `extension_activate` handler took one parameter where the host passes an event and a context.
 4. The host answered a mount with a catalog row the SDK rejects: a trust tier where a device tier belongs, and no provenance generation.
 
-After the fixes the five leaves mount when the Environment opens, with no client action, and `dyn exec/<leaf> --help` resolves each one. `ci` and `forge` have the same one-parameter handler and are not covered (see #772).
+After the fixes the five leaves mount when the Environment opens, with no client action, and `dyn exec/<leaf> --help` resolves each one. `ci` and `forge` had the same one-parameter handler; #775 fixes it.
 
 **The next gap was dispatch, and #773 closes it.** `dyn exec/describe` resolved the leaf and was then refused: `'exec' is a dynamic device parent; call one of its mounted leaves` (run). `DevicesHost` builds a `DeviceInvokeRequest` that carries the leaf `path`, but `WorkerDeviceInvoker::invoke` opened the call with `ExtHostToolCall { invocation_id, name, rev, deadline }`, which had no path, so the call landed on the parent's tool handler. #773 adds an optional `path` to `ExtHostToolCall`, set for dynamic leaves and sent as the `omp.devices.call` `path`. It needed no proto or wire change, so whether the extension-host protocol is versioned did not matter. A second fault sat behind it: the extension's five leaf bodies took one `args` mapping where the host calls a device body with keywords, which raised a `TypeError` on the first real call. After both fixes `dyn exec/describe` answers `"backend": "buildbuddy"` from the real handler (run, macOS).
 
@@ -108,7 +108,7 @@ The `[requires] python = ">=3.14"` table that native admission rejected (`invali
 
 - If B is accepted, the env protocol gains one additive frame and a handler that must be kept in step with the `dyn` path. Sharing the dispatch function in S1 is what keeps them in step.
 - With S2 the delegated backend calls the leaf through `InvokeDevice`. A live BuildBuddy run is still not done: it needs a stored `buildbuddy` account, which is S3. S2 proves the embedded Environment only; the frame is wire-level, but no test runs it against a remote envd.
-- Whichever option is chosen, the exec leaves still need DATA effects declared to pass the gate. That is the subject of ADR 0076 and is not decided here.
+- Whichever option is chosen, the exec parent declares one fetch with credentials for every leaf (`devices.py:51`), which passes the tier ceiling under `write`. `exec/start` is now pinned to prompt in every mode (`PINNED_LEAVES`, S3 pre-work); the other leaves keep the mode's answer. The wider DATA-effects question is ADR 0076 and is not decided here.
 
 ## Provisional answers (agent, under delegated autonomy; the owner may overturn)
 
@@ -134,15 +134,17 @@ The pass above was one viewpoint set, run by the same agent that drafted the ADR
 - **The ci/forge card.** The first pass answered "yes, a separate card" to a question that #775 had already settled. The card that is still worth opening is different: `call_mounted` and `call_mounted_ci` (`registry.rs:661,719`) reach leaves with no admission.
 
 **Found by the second pass only.**
-- **A paid call is allowed by default.** The `exec` parent declares one effect for every leaf, a fetch with credentials (`extensions/buildbuddy/src/omp_buildbuddy/devices.py:51`). That is the `Fetch` tier, and `ApprovalMode::Write` allows every tier up to `Write` (`crates/contract/src/posture.rs:479`), so the tier check alone lets `exec/start` through in that mode. Whether the named-host check still asks is not verified. Requirement R3 ("an authorization point") does not hold for `start` until a per-target override sets it to prompt, or the leaf declares more. S3 must settle this before a live run.
+- **A paid call is allowed by default.** The `exec` parent declares one effect for every leaf, a fetch with credentials (`extensions/buildbuddy/src/omp_buildbuddy/devices.py:51`). That is the `Fetch` tier, and `ApprovalMode::Write` allows every tier up to `Write` (`crates/contract/src/posture.rs:479`), so the tier check alone lets `exec/start` through in that mode. Verified by `under_always_ask_the_named_fetch_asks_before_it_runs`: under `always-ask` the named-host check asks, and under `write` nothing asks, because admission allows the call before it builds the named-host requirements. Requirement R3 ("an authorization point") holds for `start` now: `PINNED_LEAVES` prompts it in every mode unless an operator policy names the leaf or its root (`exec_start_asks_before_it_runs_under_write`). The live run still needs the driver to answer that prompt inside its 30-second deadline (UNVERIFIED).
 - **The frame's `rev` is ignored.** The dyn path takes the revision from the resolved target (`devices_host.rs:551`). The client's field changes nothing.
 - **Order of refusals.** A leaf routed to the remote environment is refused after admission has already run (`devices_host.rs`, the `ToolRoute::Remote` arm), so the prompt comes first and the refusal second.
-- **The proof covers `describe` only.** The driver calls `start`, `poll`, `get_log` and `cancel`; none of them is run through the frame by a test.
-- **Stale text** in this ADR: that `ci` and `forge` are "not covered", that the dispatch fix is still to come, and that the exec leaves "still need DATA effects declared" (they declare a fetch).
+- **The proof covers `describe` only.** The driver calls `start`, `poll`, `get_log` and `cancel`; all four are now run through the frame in the embedded Environment (`crates/envd/src/server/tests/client_device.rs`). The live BuildBuddy call is still S3.
+- **Stale text** in this ADR (corrected in the sections above): that `ci` and `forge` are "not covered", that the dispatch fix is still to come, and that the exec leaves "still need DATA effects declared" (they declare a fetch).
 
 None of this overturns B. It changes what S2 may claim and what S3 must do first. The Owner questions below still stand.
 
 ## Owner questions (confirm or overturn the provisional answers above)
+
+Owner answer record: owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 stand.
 
 1. Which option: B (recommended), C, or A?
 2. If B: which grant allows `InvokeDevice`, and should it be limited to named paths such as `exec/*`?

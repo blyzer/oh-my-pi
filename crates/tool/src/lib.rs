@@ -1360,6 +1360,15 @@ pub trait Tool: Send + Sync + 'static {
 	/// A tool that leaves it `false` is admitted on its declared maximum.
 	const ARGUMENT_SCOPED_EFFECTS: bool = false;
 
+	/// Whether [`Tool::stream_match_text`] projects this tool's authored text.
+	///
+	/// A projecting tool is matched by stream rules only at `call_ready`, over
+	/// its authored segments, so its raw argument fragments are not offered to
+	/// stream observers: matching them as they arrive would scan text the
+	/// projection excludes (deleted rows, context rows). The registry
+	/// consults [`Tool::stream_match_text`] only when this is set.
+	const PROJECTS_STREAM_MATCH_TEXT: bool = false;
+
 	/// Returns this implementation's immutable specification.
 	fn spec(&self) -> &ToolSpec;
 
@@ -1430,8 +1439,9 @@ pub trait Tool: Send + Sync + 'static {
 	}
 
 	/// Projects authored text that a streaming rule should treat as newly
-	/// introduced by this call. Tools that do not implement this contract keep
-	/// the default JSON string-value matching behavior.
+	/// introduced by this call. Only consulted when
+	/// [`Tool::PROJECTS_STREAM_MATCH_TEXT`] is set; other tools keep the default
+	/// JSON string-value matching behavior.
 	fn stream_match_text(&self, _arguments: &serde_json::Value) -> Option<Vec<StreamMatchText>> {
 		None
 	}

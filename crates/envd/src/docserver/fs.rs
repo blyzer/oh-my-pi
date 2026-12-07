@@ -330,6 +330,7 @@ struct LocalFsInner {
 	root:               Dir,
 	root_path:          PathBuf,
 	max_document_bytes: u64,
+	protected_writes:   Arc<[PathBuf]>,
 	temp_sequence:      AtomicU64,
 	#[cfg(test)]
 	mutation_hook:      Mutex<Option<MutationHook>>,
@@ -501,6 +502,7 @@ impl LocalFs {
 				root,
 				root_path,
 				max_document_bytes: config.max_document_bytes().get(),
+				protected_writes: config.protected_writes(),
 				temp_sequence: AtomicU64::new(0),
 				#[cfg(test)]
 				mutation_hook: Mutex::new(None),
@@ -569,6 +571,9 @@ impl LocalFs {
 	) -> Result<PreparedWrite> {
 		self.ensure_document_size(path.as_ref(), u64::try_from(content.len()).unwrap_or(u64::MAX))?;
 		let resolved = self.resolve_target(path.as_ref())?;
+		// Also refused for an approved privileged write: a protected location is
+		// never written through the file tools (ADR 0072 D5).
+		self.refuse_protected_entry(&resolved.absolute)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
 		let (parent, destination_name) = self.open_parent(&resolved)?;
@@ -1127,6 +1132,7 @@ impl LocalFs {
 	) -> Result<PathMetadata> {
 		let path = path.as_ref();
 		let requested_relative = self.lexical_relative(path)?;
+		self.refuse_protected_entry(&self.inner.root_path.join(&requested_relative))?;
 		let relative = if recursive {
 			self.resolve_creation_relative(&requested_relative, path)?
 		} else {
@@ -1174,6 +1180,8 @@ impl LocalFs {
 		recursive: bool,
 	) -> Result<DiskState> {
 		let resolved = self.resolve_entry(path.as_ref())?;
+		// An approved unlink is still a write to the protected location (ADR 0072 D5).
+		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -1231,9 +1239,24 @@ impl LocalFs {
 		Ok(DiskState::Missing)
 	}
 
+	/// Refuses any mutation that would write to a protected location (ADR 0072
+	/// D5).
+	fn refuse_protected_entry(&self, absolute: &Path) -> Result<()> {
+		crate::exec_settings::refuse_protected_write(absolute, &self.inner.protected_writes).map_err(
+			|error| {
+				Self::io_error(
+					"refuse a protected write",
+					absolute,
+					io::Error::new(io::ErrorKind::PermissionDenied, error),
+				)
+			},
+		)
+	}
+
 	/// Removes a file, link, empty directory, or recursively a directory tree.
 	pub fn remove(&self, path: impl AsRef<Path>, recursive: bool) -> Result<()> {
 		let resolved = self.resolve_entry(path.as_ref())?;
+		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let metadata = self
 			.inner
@@ -1263,6 +1286,8 @@ impl LocalFs {
 		let destination = self.resolve_entry(destination.as_ref())?;
 		Self::reject_root_entry(&source, "rename")?;
 		Self::reject_root_entry(&destination, "rename")?;
+		self.refuse_protected_entry(&source.absolute)?;
+		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = self
 			.inner
 			.root
@@ -1299,6 +1324,7 @@ impl LocalFs {
 		};
 		let destination = self.resolve_entry(destination.as_ref())?;
 		Self::reject_root_entry(&destination, "copy")?;
+		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = match follow_source {
 			FollowSymlinks::No => self.inner.root.symlink_metadata(&source.relative),
 			FollowSymlinks::Yes => self.inner.root.metadata(&source.relative),
@@ -1424,6 +1450,7 @@ impl LocalFs {
 				"symbolic links cannot replace directories",
 			));
 		}
+		self.refuse_protected_entry(&self.resolve_entry(link.as_ref())?.absolute)?;
 		let target_relative = self.normalize_semantic_path(&target.path, &target.path)?;
 		let link = self.resolve_entry(link.as_ref())?;
 		Self::reject_root_entry(&link, "create symbolic link")?;
@@ -1464,6 +1491,7 @@ impl LocalFs {
 				"hard links cannot replace directories",
 			));
 		}
+		self.refuse_protected_entry(&self.resolve_entry(link.as_ref())?.absolute)?;
 		let source = match follow_source {
 			FollowSymlinks::No => self.resolve_entry(source.as_ref())?,
 			FollowSymlinks::Yes => self.resolve_target(source.as_ref())?,
@@ -1508,6 +1536,11 @@ impl LocalFs {
 		if changes.read_only.is_none() && changes.executable.is_none() {
 			return Err(Self::invalid_argument(path, "at least one permission property is required"));
 		}
+		let guarded = match follow {
+			FollowSymlinks::No => self.resolve_entry(path)?,
+			FollowSymlinks::Yes => self.resolve_target(path)?,
+		};
+		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -1576,6 +1609,11 @@ impl LocalFs {
 		if changes.read_only.is_none() && changes.executable.is_none() {
 			return Err(Self::invalid_argument(path, "at least one permission property is required"));
 		}
+		let guarded = match follow {
+			FollowSymlinks::No => self.resolve_entry(path)?,
+			FollowSymlinks::Yes => self.resolve_target(path)?,
+		};
+		self.refuse_protected_entry(&guarded.absolute)?;
 		let resolved = match follow {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
@@ -2171,6 +2209,9 @@ impl LocalFs {
 		operation: &'static str,
 	) -> Result<PreparedEntry> {
 		let resolved = self.resolve_entry(path)?;
+		// Deletes and moves are file-tool writes too: a protected location is never
+		// removed, moved out of, or moved into (ADR 0072 D5).
+		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, operation)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -3005,6 +3046,241 @@ mod tests {
 			),
 			Err(Error::InvalidContent { .. })
 		));
+	}
+
+	/// A config root inside the Environment root refuses every write under it
+	/// through `prepare_write`, and the bytes stay unchanged; the same write
+	/// elsewhere in the root still lands (ADR 0072 D5, T11).
+	#[cfg(unix)]
+	#[test]
+	fn config_root_inside_the_environment_root_is_not_writable_through_the_document_host() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		fs::create_dir(real.join("config-sibling")).expect("sibling folder");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let expected = present_expectation(&filesystem, &config_file);
+		let Err(Error::Io { source, .. }) =
+			filesystem.prepare_write(&config_file, Bytes::from_static(b"changed"), expected)
+		else {
+			panic!("a write under the protected config root was admitted");
+		};
+		assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		let sibling = real.join("config-sibling/notes.txt");
+		let prepared = filesystem
+			.prepare_write(&sibling, Bytes::from_static(b"ok"), DiskExpectation::Missing)
+			.expect("sibling write");
+		filesystem
+			.commit_prepared(prepared)
+			.expect("commit sibling write");
+		assert_eq!(fs::read(&sibling).expect("sibling bytes"), b"ok");
+	}
+
+	#[test]
+	fn stat_and_list_directory_admit_reads_of_the_protected_config_root() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		for follow in [FollowSymlinks::No, FollowSymlinks::Yes] {
+			let metadata = filesystem
+				.stat(&config_root, follow)
+				.expect("protected config root metadata stays readable");
+			assert_eq!(metadata.kind, FileKind::Directory);
+			let entries = filesystem
+				.list_directory(&config_root, follow)
+				.expect("protected config root listing stays readable");
+			assert_eq!(entries.len(), 1);
+		}
+		assert!(matches!(filesystem.stable_read(&config_file), Ok(DiskState::Present { .. })));
+	}
+
+	#[test]
+	fn protected_config_root_is_not_deleted_or_moved_into_through_the_document_host() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let outside = real.join("evil.cfg");
+		fs::write(&outside, b"plant").expect("outside fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let delete_expected = present_expectation(&filesystem, &config_file);
+		assert!(
+			filesystem
+				.prepare_delete(&config_file, delete_expected)
+				.is_err(),
+			"a delete inside the protected config root was admitted"
+		);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		let source_expected = present_expectation(&filesystem, &outside);
+		assert!(
+			filesystem
+				.prepare_move(
+					&outside,
+					&config_root.join("planted.cfg"),
+					source_expected,
+					DiskExpectation::Missing,
+				)
+				.is_err(),
+			"a move into the protected config root was admitted"
+		);
+		assert_eq!(fs::read(&outside).expect("outside bytes"), b"plant");
+		for recursive in [false, true] {
+			let Err(Error::Io { source, .. }) =
+				filesystem.remove_no_follow_if(&config_file, true, recursive)
+			else {
+				panic!("an approved unlink inside the protected config root was admitted");
+			};
+			assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+			assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		}
+	}
+
+	#[test]
+	fn protected_config_root_is_not_removed_renamed_or_copied_into_through_the_filesystem() {
+		fn refused<T>(result: Result<T>) -> bool {
+			matches!(result, Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
+		}
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let outside = real.join("evil.cfg");
+		fs::write(&outside, b"plant").expect("outside fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		assert!(
+			refused(filesystem.remove(&config_file, false)),
+			"a remove inside the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.rename(
+				&config_file,
+				real.join("moved.cfg"),
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a move out of the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.rename(
+				&outside,
+				config_root.join("planted.cfg"),
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a move into the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.copy(
+				&outside,
+				config_root.join("copied.cfg"),
+				FollowSymlinks::No,
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a copy into the protected config root was admitted"
+		);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		assert_eq!(fs::read(&outside).expect("outside bytes"), b"plant");
+		assert!(!real.join("moved.cfg").exists());
+		assert!(!config_root.join("planted.cfg").exists());
+		assert!(!config_root.join("copied.cfg").exists());
+		filesystem
+			.copy(
+				&config_file,
+				real.join("readout.cfg"),
+				FollowSymlinks::No,
+				DestinationOverwritePolicy::FailIfExists,
+			)
+			.expect("reading a protected file out stays allowed");
+		assert_eq!(fs::read(real.join("readout.cfg")).expect("readout bytes"), b"keep");
+	}
+
+	#[test]
+	fn protected_config_root_is_not_created_into_or_chmodded_through_the_filesystem() {
+		fn refused<T>(result: Result<T>) -> bool {
+			matches!(result, Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
+		}
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let outside = real.join("evil.cfg");
+		fs::write(&outside, b"plant").expect("outside fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let target = SymlinkTarget { path: outside.clone(), form: SymlinkTargetForm::Absolute };
+		assert!(
+			refused(filesystem.create_directory(
+				config_root.join("newdir"),
+				false,
+				ExistingDirectoryPolicy::FailIfExists,
+			)),
+			"a folder created inside the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.create_symlink(
+				&target,
+				config_root.join("link.cfg"),
+				SymlinkTargetKind::File,
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a link created inside the protected config root was admitted"
+		);
+		assert!(
+			refused(filesystem.create_hard_link(
+				&outside,
+				config_root.join("hard.cfg"),
+				FollowSymlinks::No,
+				DestinationOverwritePolicy::FailIfExists,
+			)),
+			"a hard link created inside the protected config root was admitted"
+		);
+		assert!(!config_root.join("hard.cfg").exists());
+		assert!(
+			refused(filesystem.set_permissions(
+				&config_file,
+				PortablePermissions { read_only: Some(true), executable: None },
+				FollowSymlinks::No,
+			)),
+			"a permission change inside the protected config root was admitted"
+		);
+		assert!(!config_root.join("newdir").exists());
+		assert!(!config_root.join("link.cfg").exists());
+		assert!(
+			!fs::metadata(&config_file)
+				.expect("config metadata")
+				.permissions()
+				.readonly()
+		);
+		assert_eq!(fs::read(&config_file).expect("config bytes"), b"keep");
+		filesystem
+			.create_directory(real.join("sibling-dir"), false, ExistingDirectoryPolicy::FailIfExists)
+			.expect("creating a folder outside the protected root stays allowed");
 	}
 
 	#[test]

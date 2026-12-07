@@ -25,8 +25,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   # Pin admission/transport separately from the exact candidate's native commands.
-  CI_MACOS_WORKER_REF: ci-macos-worker-source-bound-v7
-  CI_MACOS_WORKER_SHA: d1e812c1acca1317467acd19f5d9e7c687dfeeda
+  CI_MACOS_WORKER_REF: ci-macos-worker-source-bound-v9
+  CI_MACOS_WORKER_SHA: f358bcc42bc659bf63cd7c7ed45ffac62adc4d19
   CI_MACOS_CONTROL_POLICY: source-bound
 
 jobs:
@@ -290,8 +290,9 @@ jobs:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_ORG_API_KEY }}
         run: scripts/remote-verify.sh ci-runtime-spec
 
-  # ADR 0034: TLC model-checks the elastic-slots specs (docs/adr/0034). Pinned jar,
-  # verified by SHA-256 in scripts/check-tla-models.sh. Not a required check yet.
+  # ADR 0034: TLC model-checks the elastic-slots specs (docs/adr/0034). TLC is built
+  # from the tlaplus/tlaplus commit pinned in scripts/check-tla-models.sh; the built jar
+  # is cached under target/tla, keyed on that script. Not a required check yet.
   tla_model:
     name: TLA+ model check (ADR 0034 elastic slots)
     needs: changes
@@ -300,6 +301,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Cache the TLC jar built by the model-check script
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: target/tla/*.jar
+          key: tla2tools-${{ runner.os }}-${{ hashFiles('scripts/check-tla-models.sh') }}
+      - name: Print the JDK the model check runs on
+        run: echo "JAVA_HOME=$JAVA_HOME" && java -version
       - name: Model-check ElasticSlots and its bridge configuration with pinned TLC
         run: scripts/check-tla-models.sh
 

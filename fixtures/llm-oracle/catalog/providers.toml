@@ -675,6 +675,33 @@ auth = { type = "header", name = "X-Subscription-Token", env = ["OMP_BRAVE_SEARC
 mapping = { kind = "replacement", component = "tool-runtime", reason = "Brave Search is a standalone web-search credential" }
 facets = ["web_search"]
 
+[providers."hackernews"]
+transport = "embedded"
+codec = "search-hackernews"
+route_transport = "http"
+base_url = "https://hn.algolia.com"
+auth = { type = "none" }
+mapping = { kind = "replacement", component = "tool-runtime", reason = "Hacker News Search is a credential-free standalone web-search route" }
+facets = ["web_search"]
+
+[providers."keenable"]
+transport = "embedded"
+codec = "search-keenable"
+route_transport = "http"
+base_url = "https://api.keenable.ai"
+auth = { type = "header", name = "X-API-Key", env = ["OMP_KEENABLE_API_KEY"] }
+mapping = { kind = "replacement", component = "tool-runtime", reason = "Keenable is a standalone web-search credential" }
+facets = ["web_search"]
+
+[providers."keenable-public"]
+transport = "embedded"
+codec = "search-keenable"
+route_transport = "http"
+base_url = "https://api.keenable.ai"
+auth = { type = "none" }
+mapping = { kind = "replacement", component = "tool-runtime", reason = "Keenable's keyless endpoint is a per-IP rate-limited standalone web-search route" }
+facets = ["web_search"]
+
 [providers."buildbuddy"]
 name = "BuildBuddy"
 transport = "embedded"

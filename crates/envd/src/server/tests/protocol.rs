@@ -2136,6 +2136,7 @@ async fn a_running_document_authority_admits_only_sessions_of_its_own_trust() {
 					user_config_root: None,
 					claude_plugins:   Arc::default(),
 					workspace_trust:  trust,
+					protected_writes: Vec::new(),
 				},
 				sf!("test-build"),
 			)
@@ -2379,6 +2380,7 @@ async fn spawned_document_authority_reports_installed_plugin_lsp_servers() {
 		DocumentConfigInputs {
 			user_config_root: None,
 			claude_plugins:   plugins.plugins.into(),
+			protected_writes: Vec::new(),
 			workspace_trust:  WorkspaceTrust::Untrusted,
 		},
 		sf!("test-build"),
@@ -2437,6 +2439,7 @@ async fn new_build_attach_waits_for_stale_docserver_authority_to_drain() {
 				claude_plugins:   Arc::default(),
 				workspace_trust:  WorkspaceTrust::Untrusted,
 				shutdown:         Some(serve_shutdown),
+				protected_writes: Vec::new(),
 				server_build:     old_config.server_build().clone(),
 				connections:      None,
 			},
