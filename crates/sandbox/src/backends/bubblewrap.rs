@@ -424,10 +424,22 @@ struct AbsentReadDenies {
 	unsupported: bool,
 }
 
+/// Every root the sandbox may write under, as granted and as the kernel
+/// resolves it. A snapshot directory is canonical, so a root reached through a
+/// symlink has to match it by its resolved path.
 fn effective_writable_roots(spec: &SandboxSpec, temporary_writable: &[PathBuf]) -> Vec<PathBuf> {
 	let mut roots = temporary_writable.to_vec();
 	if matches!(spec.write, WriteMode::Scoped | WriteMode::Overlay) {
 		roots.extend(spec.writable.iter().cloned());
+	}
+	let resolved: Vec<PathBuf> = roots
+		.iter()
+		.filter_map(|root| fs::canonicalize(root).ok())
+		.collect();
+	for root in resolved {
+		if !roots.contains(&root) {
+			roots.push(root);
+		}
 	}
 	roots
 }
@@ -439,10 +451,19 @@ fn plan_absent_read_denies(
 ) -> AbsentReadDenies {
 	let mut masks: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
 	let mut unsupported = false;
+	// A scoped view mounts its readable roots, the writable roots and the
+	// one-shot overrides, and nothing else.
+	let mounted = |candidate: &Path| {
+		scoped_readable.is_none_or(|readable| {
+			path_under_any(candidate, readable)
+				|| path_under_any(candidate, writable_roots)
+				|| path_under_any(candidate, &spec.read_override)
+				|| path_under_any(candidate, &spec.write_override)
+		})
+	};
 	for path in spec.read_deny.iter().filter(|path| !path.exists()) {
-		// A scoped view never mounts a path outside its readable roots, so such
-		// a path is unreadable already.
-		if scoped_readable.is_some_and(|readable| !path_under_any(path, readable)) {
+		// A path the view never mounts is unreadable already.
+		if !mounted(path) {
 			continue;
 		}
 		let Some(ancestor) = path.ancestors().skip(1).find(|ancestor| ancestor.is_dir()) else {
@@ -453,6 +474,13 @@ fn plan_absent_read_denies(
 			unsupported = true;
 			continue;
 		};
+		// The ancestor can be reached through a symlink that leaves the mounted
+		// roots. A snapshot of its target would bind that directory's entries into
+		// a view that never mounted them.
+		if !mounted(&directory) {
+			unsupported = true;
+			continue;
+		}
 		// Replacing `/` hides everything, and replacing a writable root would make
 		// its whole tree unwritable for new entries.
 		if directory.parent().is_none() || writable_roots.contains(&directory) {

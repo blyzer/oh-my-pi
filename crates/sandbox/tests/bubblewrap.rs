@@ -421,6 +421,148 @@ fn an_absent_read_deny_is_hidden_by_a_directory_snapshot() {
 	);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_snapshot_never_binds_a_symlink_target_outside_the_readable_roots() {
+	use std::os::unix::fs::symlink;
+
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let workspace = root.join("workspace");
+	let outside = root.join("outside");
+	fs::create_dir_all(workspace.join("a")).expect("workspace directory");
+	fs::create_dir(&outside).expect("outside directory");
+	fs::write(outside.join("private"), "private").expect("outside file");
+	let mut spec = SandboxSpec::new(executable());
+	spec.allow_read(&workspace).expect("read scope");
+	spec
+		.deny_read(workspace.join("a/link/secret"))
+		.expect("future deny");
+	// The deny path was recorded before `link` existed. A symlink planted there
+	// afterwards moves its nearest existing ancestor out of the readable roots.
+	symlink(&outside, workspace.join("a/link")).expect("symlink out of the workspace");
+
+	assert_missing(&spec, Capability::FsReadDeny);
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	assert!(
+		!plan
+			.argv()
+			.iter()
+			.any(|argument| Path::new(argument).starts_with(&outside)),
+		"nothing under the symlink target is mounted into the scoped view"
+	);
+	assert!(!plan.enforced().contains(Capability::FsReadDeny));
+	assert_caveat(&plan, Capability::FsReadDeny);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_root_reached_through_a_symlink_is_not_replaced_by_a_snapshot() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let granted = root.join("out");
+	fs::create_dir(&granted).expect("writable root");
+	let mut spec = SandboxSpec::new(executable());
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&granted).expect("write scope");
+	spec.deny_read(granted.join("secret")).expect("future deny");
+	let resolved = move_behind_a_symlink(&granted);
+
+	// Replacing the root with a sealed snapshot would refuse every new entry in
+	// it, so no snapshot can cover the path.
+	assert_missing(&spec, Capability::FsReadDeny);
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	assert!(!has_pair(plan.argv(), "--tmpfs", &resolved));
+	assert!(!has_pair(plan.argv(), "--remount-ro", &resolved));
+	assert_caveat(&plan, Capability::FsReadDeny);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_under_a_writable_root_reached_through_a_symlink_keeps_entries_writable() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let granted = root.join("out");
+	fs::create_dir_all(granted.join("data")).expect("data directory");
+	fs::write(granted.join("data/existing"), "before").expect("existing entry");
+	let mut spec = SandboxSpec::new(executable());
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&granted).expect("write scope");
+	spec
+		.deny_read(granted.join("data/secret"))
+		.expect("future deny");
+	let data = move_behind_a_symlink(&granted).join("data");
+
+	let plan = compile(spec);
+	let argv = plan.argv();
+	assert!(has_pair(argv, "--tmpfs", &data));
+	assert!(
+		has_mount(argv, "--bind", &data.join("existing"), &data.join("existing")),
+		"an entry of the granted root stays writable under the snapshot"
+	);
+	assert!(!has_mount(argv, "--ro-bind", &data.join("existing"), &data.join("existing")));
+}
+
+#[test]
+fn an_absent_read_deny_under_a_writable_root_of_a_scoped_view_is_hidden() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let readable = root.join("readable");
+	let data = root.join("writable/data");
+	fs::create_dir(&readable).expect("readable directory");
+	fs::create_dir_all(&data).expect("data directory");
+	fs::write(data.join("existing"), "before").expect("existing entry");
+	let mut spec = SandboxSpec::new(executable());
+	spec.allow_read(&readable).expect("read scope");
+	spec.set_write(WriteMode::Scoped);
+	spec
+		.allow_write(root.join("writable"))
+		.expect("write scope");
+	// The scoped view binds the writable root as well as the readable ones, so a
+	// file created there later is readable unless its name is hidden.
+	spec.deny_read(data.join("secret")).expect("future deny");
+
+	let plan = compile(spec);
+	let argv = plan.argv();
+	assert!(has_pair(argv, "--tmpfs", &data), "the directory is snapshotted");
+	assert!(has_mount(argv, "--bind", &data.join("existing"), &data.join("existing")));
+	assert!(plan.enforced().contains(Capability::FsReadDeny));
+}
+
+#[test]
+fn an_absent_read_deny_directly_in_a_writable_root_of_a_scoped_view_is_not_claimed() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let readable = root.join("readable");
+	let writable = root.join("writable");
+	fs::create_dir(&readable).expect("readable directory");
+	fs::create_dir(&writable).expect("writable directory");
+	let mut spec = SandboxSpec::new(executable());
+	spec.allow_read(&readable).expect("read scope");
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&writable).expect("write scope");
+	spec
+		.deny_read(writable.join("secret"))
+		.expect("future deny");
+
+	// Its parent is the writable root itself, which no snapshot may replace, and
+	// the root is mounted, so the path is reachable: the guarantee is unavailable.
+	assert_missing(&spec, Capability::FsReadDeny);
+}
+
+/// Moves `granted` aside and leaves a symlink to it at the old path, as when a
+/// root recorded by its canonical path is later reached through a link. Returns
+/// the path the kernel now resolves it to.
+#[cfg(unix)]
+fn move_behind_a_symlink(granted: &Path) -> PathBuf {
+	let resolved = granted.with_file_name("out-resolved");
+	fs::rename(granted, &resolved).expect("move the root aside");
+	std::os::unix::fs::symlink(&resolved, granted).expect("symlink at the granted path");
+	resolved
+}
+
 #[test]
 fn unsupported_modes_reject_or_narrow_authoritative_enforcement() {
 	let mut outbound = SandboxSpec::new(executable());
