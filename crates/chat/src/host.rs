@@ -109,6 +109,11 @@ use crate::{
 /// Rows requested per scheme for `scheme://` completion (
 /// `MAX_URL_SUGGESTIONS`); the provider ranks and trims them.
 const URL_COMPLETION_ROWS: usize = 25;
+/// The one resize behaviour (ADR 0034, owner decision Q3): a width change
+/// repaints the viewport only and never erases terminal scrollback, so rows
+/// already in scrollback keep the wrap they were written with. The inert
+/// `cl_resize_policy` convar is not consulted.
+const RESIZE_POLICY: ResizePolicy = ResizePolicy::Preserve;
 
 /// The objective-bearing `/goal` forms submitted as a prompt
 /// after engaging the goal Director. Media remains positional against the
@@ -560,8 +565,6 @@ pub struct HostOptions {
 	/// `(role, model key, thinking)` roster for `cl_model_cycle` and
 	/// `@role` picker rows, in cycle order.
 	pub cycle:         Vec<(Str, Str, Option<Str>)>,
-	/// Transcript resize policy.
-	pub resize_policy: ResizePolicy,
 	/// Launch model facts for the banner and status band.
 	pub model:         ModelBadge,
 	/// Project directory. The host watches its git checkout for the band's
@@ -4375,7 +4378,6 @@ fn localize_composer_mouse(
 /// replica.
 pub struct Host {
 	presenter:       Presenter,
-	resize_policy:   ResizePolicy,
 	projection:      Option<Projection>,
 	clipboard_write: Option<oneshot::Receiver<ClipboardWriteOutcome>>,
 	/// The live native surface, while this terminal draws one (ADR 0041).
@@ -4391,15 +4393,13 @@ impl Host {
 	/// Creates an actor. No controller or journal handle is retained.
 	#[must_use]
 	pub fn new(options: HostOptions) -> Self {
-		let resize_policy = options.resize_policy;
 		Self {
-			presenter: Presenter::new(options, 80),
-			resize_policy,
-			projection: None,
+			presenter:       Presenter::new(options, 80),
+			projection:      None,
 			clipboard_write: None,
-			tsp_surface: None,
-			tsp_adopt: false,
-			tsp_deadline: None,
+			tsp_surface:     None,
+			tsp_adopt:       false,
+			tsp_deadline:    None,
 		}
 	}
 
@@ -5214,7 +5214,7 @@ impl Host {
 		let blocks = self.presenter.blocks();
 		let mirror = self.presenter.blocks();
 		self.projection =
-			Some(Projection::new(size, self.resize_policy, &self.presenter.ui, blocks, mirror, now));
+			Some(Projection::new(size, RESIZE_POLICY, &self.presenter.ui, blocks, mirror, now));
 	}
 
 	/// Admits the current blocks into the retained ledger. Only the first
@@ -6554,8 +6554,7 @@ pub fn render_surface(
 	blocks.extend(project(&replica, &cards, ui, &options));
 	let mut mirror = vec![welcome()];
 	mirror.extend(project(&replica, &cards, ui, &options));
-	let projection =
-		Projection::new(size, ResizePolicy::Rebuild, ui, blocks, mirror, Duration::ZERO);
+	let projection = Projection::new(size, RESIZE_POLICY, ui, blocks, mirror, Duration::ZERO);
 	projection.document(composer.frame(), size)
 }
 
@@ -6666,5 +6665,85 @@ mod terminal_title_tests {
 			Presenter::sets_session_title(&Event::Reset { snapshot: dom.snapshot() }, meta),
 			"a session switch is authoritative",
 		);
+	}
+}
+
+#[cfg(test)]
+mod resize_policy_tests {
+	use omp_tui::slots::Delivered;
+
+	use super::*;
+	use crate::settings::CL_RESIZE_POLICY;
+
+	fn host(con: Arc<Ctx>) -> Host {
+		let mut dom = Dom::new();
+		let (snapshot, dom_events) = dom.subscribe();
+		let (_, kernel_events) = flume::unbounded();
+		let (commands, _) = flume::unbounded();
+		let (up, _) = flume::unbounded();
+		Host::new(HostOptions {
+			snapshot,
+			dom_events,
+			kernel_events,
+			commands,
+			up,
+			con,
+			models: Vec::new(),
+			cycle: Vec::new(),
+			model: ModelBadge::from_identifier("test/model"),
+			project: PathBuf::new(),
+			welcome: crate::welcome::WelcomeFacts::default(),
+			ui: UiContext::default(),
+			services: Arc::new(crate::overlays::NoServices),
+			speech: None,
+			resuming: true,
+			initial_panel: None,
+		})
+	}
+
+	/// Whether a width change after one retired row starts a new physical
+	/// history epoch (the sequence that erases terminal scrollback).
+	fn width_change_erases_scrollback(projection: &mut Projection) -> bool {
+		projection.retire_under_pressure(3, 1);
+		let plan = projection.slots.plan();
+		projection.slots.commit(plan, Delivered::All);
+		projection.resize(Size::new(32, 4));
+		projection.slots.plan().rebuild()
+	}
+
+	#[test]
+	fn an_archived_resize_policy_is_ignored_and_scrollback_survives_a_width_change() {
+		for value in ["preserve", "append", "rebuild"] {
+			let con = Arc::new(
+				crate::HostMailbox::new()
+					.attach(omp_con::Ctx::builder())
+					.build(),
+			);
+			con.run(&format!("cl_resize_policy {value}"))
+				.expect("the deprecated convar stays registered");
+			assert_eq!(<&str>::from(CL_RESIZE_POLICY.get(&con)), value);
+			let mut host = host(con);
+			host.rebuild_projection(Size::new(20, 4));
+			assert!(
+				!width_change_erases_scrollback(host.projection_mut()),
+				"`cl_resize_policy {value}` must not change the single Preserve behaviour"
+			);
+		}
+	}
+
+	/// Control: the helper does see an epoch reset when the policy is
+	/// `Rebuild`, so the assertion above is not vacuous.
+	#[test]
+	fn the_rebuild_policy_would_have_erased_scrollback() {
+		let host = host(Arc::new(omp_con::Ctx::new()));
+		let mut projection = Projection::new(
+			Size::new(20, 4),
+			ResizePolicy::Rebuild,
+			&host.presenter.ui,
+			host.presenter.blocks(),
+			host.presenter.blocks(),
+			Duration::ZERO,
+		);
+		assert!(width_change_erases_scrollback(&mut projection));
 	}
 }
