@@ -1,5 +1,5 @@
 //! Runs the real `omp_buildbuddy` extension against the real `omp.env` inside
-//! embedded CPython (ADR 0075 S5).
+//! embedded `CPython` (ADR 0075 S5).
 //!
 //! The extension's own unit tests fake the whole `omp.env` module so they run
 //! on any `python3`. This one keeps the native `_omp` value types and the real

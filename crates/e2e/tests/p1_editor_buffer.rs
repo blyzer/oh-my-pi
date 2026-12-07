@@ -8,7 +8,7 @@
 //! its own framed connection, through the same write-back queue
 //! ([`omp_envd::editor_sync::EditorBackend`]) the `omp acp` adapter's
 //! environment client runs; the adapter's `fs/read_text_file` and
-//! `fs/write_text_file` hop is proven by `crates/app/tests/acp_spine.rs`.
+//! `fs/write_text_file` hop is proven by `crates/app/tests/it/acp_spine.rs`.
 
 #![cfg(unix)]
 

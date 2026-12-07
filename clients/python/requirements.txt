@@ -1,0 +1,8 @@
+# Interpreter: free-threaded CPython 3.14t, the one crates/py embeds (ADR 0083 O2).
+# Pure-Python or native wheels published for cp314t only.
+grpclib==0.4.9
+protobuf==7.36.2
+multidict==7.2.1
+h2==4.4.1
+hpack==4.2.0
+hyperframe==6.1.0
