@@ -1155,8 +1155,9 @@ mod tests {
 		host_end.set_nonblocking(false).expect("blocking dial end");
 		let (_control_parent, control_child) = StdStream::pair().expect("control pair");
 
-		// The strict filter denies getsockopt, getsockname, connect and sendto, so
-		// the probe names its socket parameters (no autodetection) and sends with
+		// The strict filter denies getsockopt, getsockname, connect and an addressed
+		// sendto, so the probe names its socket parameters (no autodetection) and
+		// sends with
 		// sendmsg, which glibc's send() does not use.
 		let script = r#"
 import errno, os, socket, sys

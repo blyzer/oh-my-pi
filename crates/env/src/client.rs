@@ -5170,6 +5170,42 @@ impl DialDescriptor {
 	}
 }
 
+/// Waits until `socket` is readable or `timeout` passes. `poll(2)` gives the
+/// bound: the sandboxed host may not set `SO_RCVTIMEO`, because its seccomp
+/// policy denies `setsockopt`.
+#[cfg(unix)]
+fn wait_readable(
+	socket: std::os::fd::BorrowedFd<'_>,
+	timeout: std::time::Duration,
+) -> io::Result<()> {
+	use std::os::fd::AsRawFd as _;
+
+	let mut entry = nix::libc::pollfd {
+		fd:      socket.as_raw_fd(),
+		events:  nix::libc::POLLIN,
+		revents: 0,
+	};
+	let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+	loop {
+		// SAFETY: `entry` is one initialised `pollfd` for the duration of the call.
+		match unsafe { nix::libc::poll(&raw mut entry, 1, millis) } {
+			1.. => return Ok(()),
+			0 => {
+				return Err(io::Error::new(
+					io::ErrorKind::TimedOut,
+					"the parent did not reply to a dial request",
+				));
+			},
+			_ => {
+				let error = io::Error::last_os_error();
+				if error.kind() != io::ErrorKind::Interrupted {
+					return Err(error);
+				}
+			},
+		}
+	}
+}
+
 /// How long the host waits for the parent's reply to one dial request.
 #[cfg(unix)]
 const DIAL_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -5186,8 +5222,8 @@ async fn dial_extension_descriptor(
 
 	let received = tokio::task::spawn_blocking(move || -> io::Result<std::os::fd::OwnedFd> {
 		let mut stream = dial.stream.lock();
-		stream.set_read_timeout(Some(DIAL_REPLY_TIMEOUT))?;
 		stream.write_all(&[DIAL_REQUEST])?;
+		wait_readable(stream.as_fd(), DIAL_REPLY_TIMEOUT)?;
 		match recv_byte(stream.as_fd())? {
 			(DIAL_CONNECTED, Some(descriptor)) => Ok(descriptor),
 			(DIAL_REFUSED, None) => Err(io::Error::new(
