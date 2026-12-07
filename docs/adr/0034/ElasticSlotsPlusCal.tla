@@ -221,6 +221,7 @@ define {
 
   \* FinalizeHeights: heights a finalizing block i writes, as <<painted, requested>>.
   \* ADR 0034 Q1, EagerHide: i paints one pulse row and drains, but only if that fits.
+  \* Only FinalizeActive calls this; FinalizeQueued and BeginGracefulShutdown keep canonical heights.
   FinalizeHeights(ph, finals, emission, i, wx, hx) ==
       LET canon == CanonicalAllocation(ph, finals, emission, wx, hx)
           pulse == [canon EXCEPT ![i] = 1]
@@ -845,7 +846,7 @@ EnvironmentLoop:
   }
 }
 } *)
-\* BEGIN TRANSLATION (chksum(pcal) = "b8229a06" /\ chksum(tla) = "8a705676")
+\* BEGIN TRANSLATION (chksum(pcal) = "cf2ded68" /\ chksum(tla) = "8a705676")
 VARIABLES c, phase, mode, want, final, emitted, alloc, target, history, 
           native, width, height, resizes, epoch, replayMode, replayCursor, 
           replayEnd, replayPartial, replayPrepared, replayCut, flush, 
@@ -985,6 +986,7 @@ AllocationStateOK(al, requested, ph, finals, emission, wx, hx) ==
 CanonicalAllocation(ph, finals, emission, wx, hx) ==
     [i \in Blocks |->
         IF VisiblePresented(ph, finals, emission, wx, hx, i) THEN 1 ELSE 0]
+
 
 
 

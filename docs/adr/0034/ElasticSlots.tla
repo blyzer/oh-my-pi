@@ -284,6 +284,9 @@ CanonicalAllocation(ph, finals, emission, wx, hx) ≜    \* kappa: the safe defa
 \* EagerHide (owner question Q1): i paints one pulse row and drains to hidden, but only
 \* when that pulse state is admissible (it fits the reservation); otherwise i goes
 \* straight to hidden, as a denied admission does. FALSE: both are the canonical one.
+\* Only FinalizeActive calls this. FinalizeQueued and BeginGracefulShutdown keep the
+\* canonical heights: a queued block never held a row, and shutdown hides finished
+\* work at once, with no pulse frame.
 FinalizeHeights(ph, finals, emission, i, wx, hx) ≜
     LET canon ≜ CanonicalAllocation(ph, finals, emission, wx, hx)
         pulse ≜ [canon EXCEPT ![i] = 1]

@@ -2,7 +2,7 @@
 # Model-check the ADR 0034 elastic-slots TLA+ specs with TLC built from a pinned
 # upstream commit.
 #
-# TLC runs the `ElasticSlots.cfg` and `ElasticSlotsBridges.cfg` configurations
+# TLC runs the `ElasticSlots.cfg`, `ElasticSlotsBridges.cfg` and `ElasticSlotsGeometry.cfg` configurations
 # of docs/adr/0034/ElasticSlots.tla. The jar is built once from the pinned
 # tlaplus/tlaplus commit and cached under target/tla. Any fetch, build, parse,
 # semantic, invariant or property failure exits non-zero, and a run that reports
@@ -87,4 +87,5 @@ run_cfg() {
 
 run_cfg ElasticSlots.cfg main
 run_cfg ElasticSlotsBridges.cfg bridges
+run_cfg ElasticSlotsGeometry.cfg geometry
 echo "check-tla-models: all configurations passed"
