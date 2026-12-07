@@ -96,11 +96,17 @@ struct BlobLedger {
 	states:  FastHashMap<String, BlobState>,
 	queries: VecDeque<BlobQuery>,
 	replies: VecDeque<Vec<Str>>,
+	/// Replies still owed to queries asked before the last reset.
+	stale:   usize,
 }
 
 impl BlobLedger {
 	/// A new terminal epoch asks again: the terminal may have lost what it held.
 	fn reset(&mut self) {
+		// The terminal still owes a reply to each query it has not answered, and
+		// those replies belong to the old epoch: they must not pair with a query
+		// asked after this reset. A reply already queued is not owed.
+		self.stale = self.queries.len().saturating_sub(self.replies.len());
 		self.states.clear();
 		self.queries.clear();
 		self.replies.clear();
@@ -752,6 +758,10 @@ impl Surface {
 		self.record_incoming(&incoming);
 		match incoming {
 			Incoming::Reply(Reply::Hello(hello)) => self.replace_hello(hello),
+			Incoming::Reply(Reply::Blobs { .. }) if self.blobs.stale > 0 => {
+				// Answers a query from before the last reset: it pairs with nothing.
+				self.blobs.stale -= 1;
+			},
 			Incoming::Reply(Reply::Blobs { have }) => {
 				self.blobs.replies.push_back(have);
 				self.dirty = true;
@@ -2070,6 +2080,24 @@ mod tests {
 		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
 			.expect("present");
 		assert!(position(&writer.out, b"\x1b_tsp;b;").is_some(), "the retry is answered and sent");
+	}
+
+	#[test]
+	fn a_reply_from_before_a_new_epoch_does_not_settle_a_query_asked_after_it() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut writer = Flaky::default();
+		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO).expect("query");
+		surface.reenter(false);
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
+			.expect("the new epoch asks again");
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: vec![Str::new(id)] }));
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
+			.expect("present");
+		assert!(position(&writer.out, b"\x1b_tsp;b;").is_some(), "the new reply decides: the blob is sent");
 	}
 
 	#[test]
