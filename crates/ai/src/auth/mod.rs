@@ -10,6 +10,7 @@ pub mod aws;
 pub mod broker;
 pub mod command;
 pub mod crypto;
+pub mod devin_seat;
 pub mod github_copilot;
 pub mod key;
 pub mod lease;
@@ -60,9 +61,10 @@ pub use command::{
 	CommandCredentialError, CommandCredentialExecutor, CommandCredentialResolver,
 	CommandExecutionFuture,
 };
+pub use devin_seat::{DevinSeatError, DevinSeatShaper, DevinUnaryClient, PooledDevinUnaryClient};
 pub use github_copilot::{
-	COPILOT_API_VERSION, COPILOT_USER_AGENT, CopilotProbeFuture, GithubCopilotShaper,
-	PERSONAL_GITHUB_COPILOT_BASE_URL, PUBLIC_GITHUB_HOSTS, ParsedCopilotApiKey, copilot_base_url,
+	COPILOT_API_VERSION, COPILOT_USER_AGENT, GithubCopilotShaper, PERSONAL_GITHUB_COPILOT_BASE_URL,
+	PUBLIC_GITHUB_HOSTS, ParsedCopilotApiKey, ShapeProbeFuture, copilot_base_url,
 	discover_copilot_api_endpoint, is_personal_base_url, is_public_github_host,
 	normalize_api_endpoint, normalize_domain, normalize_enterprise_domain, parse_copilot_api_key,
 };

@@ -10,7 +10,8 @@ use thiserror::Error;
 use super::{
 	alibaba_coding_plan::AlibabaCodingPlanShaper,
 	alibaba_token_plan::AlibabaTokenPlanShaper,
-	github_copilot::{CopilotProbeFuture, GithubCopilotShaper},
+	devin_seat::DevinSeatShaper,
+	github_copilot::{GithubCopilotShaper, ShapeProbeFuture},
 };
 
 /// A requested rewrite of one provider credential.
@@ -26,9 +27,10 @@ pub struct ShapedCredential {
 /// Future returned by a built-in provider shaper.
 ///
 /// Synchronous shaping uses [`Ready`]. The probe branch is reserved for a cold
-/// Copilot endpoint request on a credential memo-cache miss; its allocation is
-/// encapsulated inside [`CopilotProbeFuture`].
-pub type ProviderShapeFuture<'a> = Either<Ready<Option<ShapedCredential>>, CopilotProbeFuture<'a>>;
+/// network exchange on a credential cache miss (a Copilot endpoint probe or a
+/// Devin user-JWT exchange); its allocation is encapsulated inside
+/// [`ShapeProbeFuture`].
+pub type ProviderShapeFuture<'a> = Either<Ready<Option<ShapedCredential>>, ShapeProbeFuture<'a>>;
 
 /// Closed set of application-supported credential shapers.
 pub enum ProviderShaper {
@@ -38,6 +40,8 @@ pub enum ProviderShaper {
 	AlibabaCodingPlan(AlibabaCodingPlanShaper),
 	/// Alibaba Token Plan envelope parsing.
 	AlibabaTokenPlan(AlibabaTokenPlanShaper),
+	/// Devin seat-key exchange and sealed credential shaping.
+	Devin(DevinSeatShaper),
 }
 
 impl ProviderShaper {
@@ -47,6 +51,7 @@ impl ProviderShaper {
 			Self::GithubCopilot(shaper) => shaper.provider(),
 			Self::AlibabaCodingPlan(shaper) => shaper.provider(),
 			Self::AlibabaTokenPlan(shaper) => shaper.provider(),
+			Self::Devin(shaper) => shaper.provider(),
 		}
 	}
 
@@ -62,6 +67,7 @@ impl ProviderShaper {
 			Self::GithubCopilot(shaper) => shaper.shape(raw, route_base_url, deadline),
 			Self::AlibabaCodingPlan(shaper) => shaper.shape(raw, route_base_url, deadline),
 			Self::AlibabaTokenPlan(shaper) => shaper.shape(raw, route_base_url, deadline),
+			Self::Devin(shaper) => shaper.shape(raw, route_base_url, deadline),
 		}
 	}
 }

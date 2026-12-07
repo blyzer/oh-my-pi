@@ -1563,6 +1563,11 @@ async fn production_assembly_with_catalog(
 	credential_shapers
 		.register(ProviderShaper::GithubCopilot(GithubCopilotShaper::new(oauth_http)))
 		.expect("GitHub Copilot credential shaper registered once");
+	credential_shapers
+		.register(ProviderShaper::Devin(omp_ai::auth::DevinSeatShaper::new(Arc::new(
+			omp_ai::auth::PooledDevinUnaryClient,
+		))))
+		.expect("Devin credential shaper registered once");
 	let sessions = ConversationSessionPlanner::open(&database, catalog.clone())?;
 	let aws_region = aws_availability
 		.as_ref()
