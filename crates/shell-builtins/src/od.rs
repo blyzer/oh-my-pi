@@ -146,6 +146,10 @@ const CANCELLED: i32 = 130;
 /// The exit status of a dump whose reader went away (a shell's `SIGPIPE`).
 const SIGPIPE_EXIT: i32 = 141;
 
+/// GNU's `ERANGE` text. It is fixed here, as in `nl`, because the platform's
+/// own text differs (macOS says "Result too large").
+const ERANGE: &str = "Numerical result out of range";
+
 /// Strips the " (os error N)" tail from an I/O error's text.
 fn strip_errno(error: &io::Error) -> String {
 	let mut message = error.to_string();
@@ -202,7 +206,7 @@ enum OdFault {
 	)]
 	ExtraOperand { operand: OsString },
 	/// A traditional offset operand that overflows.
-	#[error("{}: {}", .operand.maybe_quote(), strip_errno(&io::Error::from_raw_os_error(libc::ERANGE)))]
+	#[error("{}: {ERANGE}", .operand.maybe_quote())]
 	OffsetRange { operand: OsString },
 	/// `-j` plus `-N` overflows.
 	#[error("skip-bytes + read-bytes is too large")]
