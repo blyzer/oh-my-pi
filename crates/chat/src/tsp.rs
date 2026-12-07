@@ -2100,7 +2100,8 @@ mod tests {
 		let failed = present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO);
 		assert!(failed.is_err(), "the write fails");
 		writer.fail = false;
-		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO).expect("present");
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
+			.expect("present");
 		assert!(position(&writer.out, b"\x1b_tsp;b;").is_some(), "the failed blob is sent again");
 	}
 
@@ -2111,10 +2112,12 @@ mod tests {
 		let mut surface = image_surface(&["blobs"], source_of(PNG));
 		let mut writer = Flaky::default();
 		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
-		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO).expect("query");
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
+			.expect("query");
 		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
 		writer.fail = true;
-		let failed = present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1));
+		let failed =
+			present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1));
 		assert!(failed.is_err(), "the inline write fails");
 		writer.fail = false;
 		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
@@ -2132,7 +2135,8 @@ mod tests {
 		let mut surface = image_surface(&["blobs"], source_of(PNG));
 		let mut writer = Flaky::default();
 		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
-		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO).expect("query");
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
+			.expect("query");
 		surface.reenter(false);
 		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
 			.expect("the new epoch asks again");
@@ -2140,7 +2144,10 @@ mod tests {
 		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
 		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
 			.expect("present");
-		assert!(position(&writer.out, b"\x1b_tsp;b;").is_some(), "the new reply decides: the blob is sent");
+		assert!(
+			position(&writer.out, b"\x1b_tsp;b;").is_some(),
+			"the new reply decides: the blob is sent"
+		);
 	}
 
 	#[test]
@@ -2271,7 +2278,10 @@ mod tests {
 		}
 		let mut writer = FailAtClose { out: Vec::new() };
 		let error = present_print_flow(&mut writer, hello(&["flow"]), "response").unwrap_err();
-		assert!(matches!(error, PrintFlowError::Partial(_)), "the open reached the terminal: {error:?}");
+		assert!(
+			matches!(error, PrintFlowError::Partial(_)),
+			"the open reached the terminal: {error:?}"
+		);
 		assert!(position(&writer.out, b"\x1b_tsp;o;").is_some(), "the surface was opened");
 	}
 
