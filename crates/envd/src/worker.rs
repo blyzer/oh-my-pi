@@ -3148,7 +3148,7 @@ async fn reload_host(commands: &flume::Sender<ControlHostCommand>) -> Result<u64
 }
 
 /// Whether a watched-tree event records a source change. Reads are the host
-/// importing its own files, not edits; among \`Access\` events only a write
+/// importing its own files, not edits; among `Access` events only a write
 /// closing counts. Every other kind keeps forwarding.
 fn link_event_is_edit(kind: &notify::EventKind) -> bool {
 	use notify::event::{AccessKind, AccessMode};
