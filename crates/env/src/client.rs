@@ -5301,6 +5301,24 @@ async fn read_extension_frame_length<R: AsyncRead + Unpin>(
 	}
 	Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"))
 }
+/// The dial reply wait is bounded without `SO_RCVTIMEO`, which the sandboxed
+/// host may not set under its strict seccomp policy.
+#[cfg(all(test, unix))]
+mod dial_wait_tests {
+	use std::{io::Write as _, os::fd::AsFd as _, time::Duration};
+
+	use super::wait_readable;
+
+	#[test]
+	fn a_reply_wait_times_out_without_data_and_returns_once_data_arrives() {
+		let (mut parent, child) = std::os::unix::net::UnixStream::pair().expect("pair");
+		let error = wait_readable(child.as_fd(), Duration::from_millis(20)).expect_err("no data");
+		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+		parent.write_all(&[1]).expect("write");
+		wait_readable(child.as_fd(), Duration::from_secs(5)).expect("readable");
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::time::Duration;
