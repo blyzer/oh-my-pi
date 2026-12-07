@@ -232,6 +232,10 @@ Phase 5b's "discovery" (ADR 0046 item 5, foreign-config discovery providers unde
 
 **Owner decision (2026-11-16):** decide the counting method first and record both measures here; keep the 300 budget unchanged while the method is applied. Choose dependency-trimming options only afterwards.
 
+**Owner decision (2026-12-07, in conversation): the counting method.** The Phase 1 exit is measured as distinct packages below the crate's own node, under the repo's own `[resolver] feature-unification = "workspace"` setting, with normal and build dependencies (`cargo tree -p <crate> -e normal,build --target <triple> --locked`). The `sort -u` line count and the per-crate `selected` measurement stay recorded above for comparison, and they do not decide the exit. The 300 budget is unchanged.
+
+By that method, from the table above (Linux target / Apple target): `omp-exec-ssh` is 363 / 357, which is above 300, and `omp-exec-local` is 262 / 255, which is below it. **The Phase 1 exit is therefore not met:** `omp-exec-ssh` is 63 packages over on the Linux target. These are the figures recorded in the Phase 1 closure update; they were not measured again on 2026-12-07. The next step is to choose the dependency-trimming options, which is not done.
+
 ### Phase 3 capability matrix
 
 `omp-app` defaults are `local`, `cap-ssh`, `cap-computer`, `cap-browser`, and `cap-media`. `omp-envd` defaults are empty. A cap that is off is missing from envd's construction table. It is not a runtime toggle. App still links `omp-audio` and `omp-ssh` directly, and `omp-ai`'s `realtime` feature (which app enables unconditionally) includes `speech`, so those crates can remain in the `omp-app` graph when the envd caps are off. The absence proof is the selected `omp-envd` tree.
