@@ -9,6 +9,8 @@ mod admit;
 pub mod build_id;
 mod bundle;
 mod client;
+#[cfg(unix)]
+pub mod fd_pass;
 mod guard;
 pub mod partition;
 pub mod project_state;
@@ -21,6 +23,8 @@ pub use bundle::{
 	AirgapBundle, BundleEntry, BundleError, BundleFile, BundleManifest, pack_bundle, pull_bundle,
 	push_bundle, unpack_bundle,
 };
+#[cfg(unix)]
+pub use client::DialDescriptor;
 pub use client::{
 	APPROVAL_RELAY_CAPABILITY, AcpRequest, ActiveExecControl, ApprovalQueryEvent, BlobDownload,
 	BlobDownloadEvent, BlobUpload, CLIENT_FEATURES, CREDENTIAL_PLACEMENT_CAPABILITY, ClientError,

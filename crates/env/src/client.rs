@@ -2887,6 +2887,40 @@ impl ExtensionEnvClient {
 			ReconnectPolicy::DEFAULT,
 		)
 		.await?;
+		Self::finish_connect(client, link, hello, scope).await
+	}
+
+	/// Connects through an inherited dial descriptor instead of a socket path,
+	/// then completes the same handshake as [`Self::connect_uds`].
+	///
+	/// Every dial, including each redial after a transport loss, asks the parent
+	/// broker for a fresh connection; the host never names the endpoint.
+	#[cfg(unix)]
+	#[tracing::instrument(name = "environment_connect_dial", level = "debug", skip_all)]
+	pub async fn connect_dial(
+		dial: &DialDescriptor,
+		hello: &ClientHello,
+		scope: DataScope,
+	) -> Result<Self, ClientError> {
+		let dial = dial.clone();
+		let (client, link) = EnvClient::connect(
+			move || {
+				let dial = dial.clone();
+				async move { dial_extension_descriptor(dial).await }
+			},
+			ReconnectPolicy::DEFAULT,
+		)
+		.await?;
+		Self::finish_connect(client, link, hello, scope).await
+	}
+
+	#[cfg(unix)]
+	async fn finish_connect(
+		client: EnvClient,
+		link: JoinHandle<()>,
+		hello: &ClientHello,
+		scope: DataScope,
+	) -> Result<Self, ClientError> {
 		let transport = Arc::new(ExtensionTransport { bridge: link.abort_handle() });
 		client.hello(hello.clone()).await?;
 		Ok(Self { worker: client.worker_scope(scope), _transport: transport })
@@ -5095,7 +5129,160 @@ const EXTENSION_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// transport is redialed by the client; the first dial is not retried.
 #[cfg(unix)]
 async fn dial_extension_uds(path: &Path) -> io::Result<crate::reconnect::DialedPipe> {
-	let stream = UnixStream::connect(path).await?;
+	dial_extension_stream(UnixStream::connect(path).await?)
+}
+
+/// The inherited descriptor on which a sandboxed host asks its parent for DATA
+/// connections (ADR 0075). Clones share one descriptor; requests are
+/// serialized.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct DialDescriptor {
+	link: Arc<Mutex<DialLink>>,
+}
+
+/// The dial socket, and the replies still owed to requests that gave up.
+#[cfg(unix)]
+struct DialLink {
+	stream:    std::os::unix::net::UnixStream,
+	/// Requests that stopped waiting before their reply arrived. The parent
+	/// answers in order, so the next replies read belong to those requests and
+	/// are discarded.
+	abandoned: usize,
+}
+
+#[cfg(unix)]
+impl DialDescriptor {
+	/// Takes ownership of the inherited dial descriptor.
+	pub fn from_owned(descriptor: std::os::fd::OwnedFd) -> Self {
+		Self {
+			link: Arc::new(Mutex::new(DialLink {
+				stream:    std::os::unix::net::UnixStream::from(descriptor),
+				abandoned: 0,
+			})),
+		}
+	}
+
+	/// Takes ownership of descriptor number `fd`, which the parent placed there
+	/// for this process.
+	///
+	/// # Errors
+	/// Returns the OS error when `fd` is not an open descriptor; nothing is
+	/// owned in that case.
+	///
+	/// # Safety
+	/// `fd` must not be owned by anything else in the process, and this must be
+	/// called at most once for it.
+	pub unsafe fn from_inherited(fd: std::os::fd::RawFd) -> io::Result<Self> {
+		use std::os::fd::FromRawFd as _;
+
+		// SAFETY: `F_GETFD` only inspects `fd`.
+		if unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFD) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: `fd` is open, and the caller guarantees sole ownership.
+		Ok(Self::from_owned(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+	}
+}
+
+/// Waits until `socket` is readable or `timeout` passes. `poll(2)` gives the
+/// bound: the sandboxed host may not set `SO_RCVTIMEO`, because its seccomp
+/// policy denies `setsockopt`.
+#[cfg(unix)]
+fn wait_readable(
+	socket: std::os::fd::BorrowedFd<'_>,
+	timeout: std::time::Duration,
+) -> io::Result<()> {
+	use std::os::fd::AsRawFd as _;
+
+	let mut entry =
+		nix::libc::pollfd { fd: socket.as_raw_fd(), events: nix::libc::POLLIN, revents: 0 };
+	// `poll` is not restarted after a signal, so every retry waits only for what
+	// is left of the one deadline; a signal cannot extend the wait.
+	let deadline = std::time::Instant::now() + timeout;
+	loop {
+		let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+		let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+		// SAFETY: `entry` is one initialised `pollfd` for the duration of the call.
+		match unsafe { nix::libc::poll(&raw mut entry, 1, millis) } {
+			1.. => return Ok(()),
+			0 => {
+				return Err(io::Error::new(
+					io::ErrorKind::TimedOut,
+					"the parent did not reply to a dial request",
+				));
+			},
+			_ => {
+				let error = io::Error::last_os_error();
+				if error.kind() != io::ErrorKind::Interrupted {
+					return Err(error);
+				}
+			},
+		}
+	}
+}
+
+/// How long the host waits for the parent's reply to one dial request.
+#[cfg(unix)]
+const DIAL_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sends one dial request and returns the descriptor the parent attaches to its
+/// reply, waiting at most `timeout`. Replies owed to earlier requests that gave
+/// up are read and dropped first, so a late reply is never taken for this one.
+#[cfg(unix)]
+fn request_descriptor(
+	link: &mut DialLink,
+	timeout: std::time::Duration,
+) -> io::Result<std::os::fd::OwnedFd> {
+	use std::{io::Write as _, os::fd::AsFd as _};
+
+	use crate::fd_pass::{DIAL_CONNECTED, DIAL_REFUSED, DIAL_REQUEST, recv_byte};
+
+	link.stream.write_all(&[DIAL_REQUEST])?;
+	let deadline = std::time::Instant::now() + timeout;
+	loop {
+		let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+		if let Err(error) = wait_readable(link.stream.as_fd(), remaining) {
+			// The request is sent, so its reply may still arrive.
+			link.abandoned += 1;
+			return Err(error);
+		}
+		let reply = recv_byte(link.stream.as_fd())?;
+		if link.abandoned > 0 {
+			// Dropping the reply closes any descriptor attached to it.
+			link.abandoned -= 1;
+			continue;
+		}
+		return match reply {
+			(DIAL_CONNECTED, Some(descriptor)) => Ok(descriptor),
+			(DIAL_REFUSED, None) => Err(io::Error::new(
+				io::ErrorKind::ConnectionRefused,
+				"the parent could not reach the extension DATA listener",
+			)),
+			_ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected dial reply")),
+		};
+	}
+}
+
+/// Asks the parent for one DATA connection and starts its framing task. A lost
+/// transport is redialed by the client; the first dial is not retried.
+#[cfg(unix)]
+async fn dial_extension_descriptor(
+	dial: DialDescriptor,
+) -> io::Result<crate::reconnect::DialedPipe> {
+	let received = tokio::task::spawn_blocking(move || {
+		request_descriptor(&mut dial.link.lock(), DIAL_REPLY_TIMEOUT)
+	})
+	.await
+	.map_err(io::Error::other)??;
+	let stream = std::os::unix::net::UnixStream::from(received);
+	stream.set_nonblocking(true)?;
+	dial_extension_stream(UnixStream::from_std(stream)?)
+}
+
+/// Starts the framing task over one connected extension DATA stream.
+#[cfg(unix)]
+fn dial_extension_stream(stream: UnixStream) -> io::Result<crate::reconnect::DialedPipe> {
 	let (outgoing, requests) = flume::bounded(crate::reconnect::LINK_CAPACITY);
 	let (responses, incoming) = flume::bounded(crate::reconnect::LINK_CAPACITY);
 	let bridge = tokio::spawn(bridge_extension_frames(stream, requests, responses));
@@ -5190,6 +5377,63 @@ async fn read_extension_frame_length<R: AsyncRead + Unpin>(
 	}
 	Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"))
 }
+/// The dial reply wait is bounded without `SO_RCVTIMEO`, which the sandboxed
+/// host may not set under its strict seccomp policy.
+#[cfg(all(test, unix))]
+mod dial_wait_tests {
+	use std::{io::Write as _, os::fd::AsFd as _, time::Duration};
+
+	use super::{DialLink, request_descriptor, wait_readable};
+
+	#[test]
+	fn a_reply_wait_times_out_without_data_and_returns_once_data_arrives() {
+		let (mut parent, child) = std::os::unix::net::UnixStream::pair().expect("pair");
+		let error = wait_readable(child.as_fd(), Duration::from_millis(20)).expect_err("no data");
+		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+		parent.write_all(&[1]).expect("write");
+		wait_readable(child.as_fd(), Duration::from_secs(5)).expect("readable");
+	}
+
+	#[test]
+	fn a_reply_that_arrives_after_its_request_timed_out_is_not_taken_for_the_next_one() {
+		use std::{io::Read as _, os::unix::net::UnixStream};
+
+		use crate::fd_pass::{DIAL_CONNECTED, DIAL_REFUSED, DIAL_REQUEST, send_byte};
+
+		let (mut parent, host) = UnixStream::pair().expect("dial pair");
+		let mut link = DialLink { stream: host, abandoned: 0 };
+		let error =
+			request_descriptor(&mut link, Duration::from_millis(20)).expect_err("no reply in time");
+		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+		assert_eq!(link.abandoned, 1);
+
+		// The parent answers in order: the late refusal belongs to the first
+		// request, the connected stream to the second.
+		let (ours, mut theirs) = UnixStream::pair().expect("data pair");
+		let broker = std::thread::spawn(move || {
+			let mut request = [0_u8; 1];
+			parent.read_exact(&mut request).expect("first request");
+			assert_eq!(request[0], DIAL_REQUEST);
+			send_byte(parent.as_fd(), DIAL_REFUSED, None).expect("late refusal");
+			parent.read_exact(&mut request).expect("second request");
+			assert_eq!(request[0], DIAL_REQUEST);
+			send_byte(parent.as_fd(), DIAL_CONNECTED, Some(ours.as_fd())).expect("connected reply");
+			parent
+		});
+		let descriptor = request_descriptor(&mut link, Duration::from_secs(5))
+			.expect("the second request gets its own reply");
+		let _parent = broker.join().expect("broker thread");
+		assert_eq!(link.abandoned, 0);
+
+		theirs.write_all(b"x").expect("write to the peer");
+		let mut byte = [0_u8; 1];
+		UnixStream::from(descriptor)
+			.read_exact(&mut byte)
+			.expect("read through the passed descriptor");
+		assert_eq!(&byte, b"x");
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::time::Duration;

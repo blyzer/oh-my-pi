@@ -12,6 +12,31 @@ use omp_sandbox::{
 };
 use tempfile::tempdir;
 
+// Linux confinement re-executes the current image as the sandbox child before
+// entering the program. Dispatch that existing entry before libtest parses
+// argv, exactly as the application does; no alternate sandbox host is
+// introduced. The plain `.init_array` section runs after std has recorded argv.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
+	extern "C" fn entry() {
+		if std::env::args_os()
+			.nth(1)
+			.is_some_and(|arg| arg == omp_sandbox::HIDDEN_CHILD_ARG)
+		{
+			match omp_sandbox::run_child_entry() {
+				Ok(()) => std::process::exit(0),
+				Err(error) => {
+					eprintln!("sandbox child: {error}");
+					std::process::exit(1);
+				},
+			}
+		}
+	}
+	entry
+};
+
 #[test]
 fn broad_view_has_required_namespaces_and_runtime_mounts() {
 	let plan = compile(SandboxSpec::new(executable()));
@@ -326,11 +351,12 @@ fn existing_read_denies_compile_to_typed_mask_mounts() {
 }
 
 #[test]
-fn future_read_denies_reject_or_drop_the_unenforceable_guarantee() {
-	let root = tempdir().expect("temporary paths");
-	let future = root.path().join("not-created");
+fn a_future_read_deny_no_snapshot_can_cover_rejects_or_drops_the_guarantee() {
+	// Its nearest existing ancestor is `/`, and replacing `/` would hide the whole
+	// view, so no directory snapshot can stand in for the mask.
+	let future = Path::new("/omp-sandbox-test-no-such-top-level-directory/secret");
 	let mut strict = SandboxSpec::new(executable());
-	strict.deny_read(&future).expect("future deny");
+	strict.deny_read(future).expect("future deny");
 	let error = Runner::for_backend(Backend::Bubblewrap)
 		.compile(&strict)
 		.expect_err("future target cannot be overmounted");
@@ -350,6 +376,228 @@ fn future_read_denies_reject_or_drop_the_unenforceable_guarantee() {
 			.any(|caveat| caveat.capability == Some(Capability::FsReadDeny))
 	);
 	assert_enforced_subset(&plan);
+}
+
+#[test]
+fn an_absent_read_deny_is_hidden_by_a_directory_snapshot() {
+	let root = tempdir().expect("temporary paths");
+	let directory = fs::canonicalize(root.path()).expect("canonical directory");
+	fs::write(directory.join("kept"), "kept").expect("kept file");
+	fs::write(directory.join("denied-now"), "secret").expect("present denied file");
+	let absent = directory.join("not-created");
+	let mut spec = SandboxSpec::new(executable());
+	spec.deny_read(&absent).expect("future deny");
+	spec
+		.deny_read(directory.join("denied-now"))
+		.expect("present deny");
+
+	let plan = compile(spec);
+	assert!(plan.enforced().contains(Capability::FsReadDeny));
+	assert_enforced_subset(&plan);
+	let argv = plan.argv();
+	let snapshot = mount_pair_index(argv, "--tmpfs", &directory);
+	assert!(has_mount(argv, "--ro-bind", &directory.join("kept"), &directory.join("kept")));
+	assert!(
+		!argv.iter().any(|argument| Path::new(argument) == absent),
+		"the absent name is never mounted"
+	);
+	assert!(
+		!has_mount(argv, "--ro-bind", &directory.join("denied-now"), &directory.join("denied-now")),
+		"a denied name that exists is not re-bound from the host"
+	);
+	assert_eq!(
+		mount_source(argv, "--ro-bind", &directory.join("denied-now")).to_str(),
+		Some("@omp-bwrap-file-mask@"),
+		"it is masked as before"
+	);
+	let remount = mount_pair_index(argv, "--remount-ro", &directory);
+	assert!(snapshot < remount, "the snapshot is sealed after its masks exist");
+	assert!(
+		plan
+			.caveats()
+			.iter()
+			.any(|caveat| caveat.capability.is_none() && caveat.message.contains("snapshot")),
+		"the snapshot's visibility consequence is reported"
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_never_binds_a_symlink_target_outside_the_readable_roots() {
+	use std::os::unix::fs::symlink;
+
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let workspace = root.join("workspace");
+	let outside = root.join("outside");
+	fs::create_dir_all(workspace.join("a")).expect("workspace directory");
+	fs::create_dir(&outside).expect("outside directory");
+	fs::write(outside.join("private"), "private").expect("outside file");
+	let mut spec = SandboxSpec::new(executable());
+	spec.allow_read(&workspace).expect("read scope");
+	spec
+		.deny_read(workspace.join("a/link/secret"))
+		.expect("future deny");
+	// The deny path was recorded before `link` existed. A symlink planted there
+	// afterwards moves its nearest existing ancestor out of the readable roots.
+	symlink(&outside, workspace.join("a/link")).expect("symlink out of the workspace");
+
+	assert_missing(&spec, Capability::FsReadDeny);
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	assert!(
+		!plan
+			.argv()
+			.iter()
+			.any(|argument| Path::new(argument).starts_with(&outside)),
+		"nothing under the symlink target is mounted into the scoped view"
+	);
+	assert!(!plan.enforced().contains(Capability::FsReadDeny));
+	assert_caveat(&plan, Capability::FsReadDeny);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_root_reached_through_a_symlink_is_not_replaced_by_a_snapshot() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let granted = root.join("out");
+	fs::create_dir(&granted).expect("writable root");
+	let mut spec = SandboxSpec::new(executable());
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&granted).expect("write scope");
+	spec.deny_read(granted.join("secret")).expect("future deny");
+	let resolved = move_behind_a_symlink(&granted);
+
+	// Replacing the root with a sealed snapshot would refuse every new entry in
+	// it, so no snapshot can cover the path.
+	assert_missing(&spec, Capability::FsReadDeny);
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	assert!(!has_pair(plan.argv(), "--tmpfs", &resolved));
+	assert!(!has_pair(plan.argv(), "--remount-ro", &resolved));
+	assert_caveat(&plan, Capability::FsReadDeny);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_under_a_writable_root_reached_through_a_symlink_keeps_entries_writable() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let granted = root.join("out");
+	fs::create_dir_all(granted.join("data")).expect("data directory");
+	fs::write(granted.join("data/existing"), "before").expect("existing entry");
+	let mut spec = SandboxSpec::new(executable());
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&granted).expect("write scope");
+	spec
+		.deny_read(granted.join("data/secret"))
+		.expect("future deny");
+	let data = move_behind_a_symlink(&granted).join("data");
+
+	let plan = compile(spec);
+	let argv = plan.argv();
+	assert!(has_pair(argv, "--tmpfs", &data));
+	assert!(
+		has_mount(argv, "--bind", &data.join("existing"), &data.join("existing")),
+		"an entry of the granted root stays writable under the snapshot"
+	);
+	assert!(!has_mount(argv, "--ro-bind", &data.join("existing"), &data.join("existing")));
+}
+
+#[test]
+fn an_absent_read_deny_under_a_writable_root_of_a_scoped_view_is_hidden() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let readable = root.join("readable");
+	let data = root.join("writable/data");
+	fs::create_dir(&readable).expect("readable directory");
+	fs::create_dir_all(&data).expect("data directory");
+	fs::write(data.join("existing"), "before").expect("existing entry");
+	let mut spec = SandboxSpec::new(executable());
+	spec.allow_read(&readable).expect("read scope");
+	spec.set_write(WriteMode::Scoped);
+	spec
+		.allow_write(root.join("writable"))
+		.expect("write scope");
+	// The scoped view binds the writable root as well as the readable ones, so a
+	// file created there later is readable unless its name is hidden.
+	spec.deny_read(data.join("secret")).expect("future deny");
+
+	let plan = compile(spec);
+	let argv = plan.argv();
+	assert!(has_pair(argv, "--tmpfs", &data), "the directory is snapshotted");
+	assert!(has_mount(argv, "--bind", &data.join("existing"), &data.join("existing")));
+	assert!(plan.enforced().contains(Capability::FsReadDeny));
+}
+
+#[test]
+fn an_absent_read_deny_directly_in_a_writable_root_of_a_scoped_view_is_not_claimed() {
+	let root = tempdir().expect("temporary paths");
+	let root = fs::canonicalize(root.path()).expect("canonical root");
+	let readable = root.join("readable");
+	let writable = root.join("writable");
+	fs::create_dir(&readable).expect("readable directory");
+	fs::create_dir(&writable).expect("writable directory");
+	let mut spec = SandboxSpec::new(executable());
+	spec.allow_read(&readable).expect("read scope");
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&writable).expect("write scope");
+	spec
+		.deny_read(writable.join("secret"))
+		.expect("future deny");
+
+	// Its parent is the writable root itself, which no snapshot may replace, and
+	// the root is mounted, so the path is reachable: the guarantee is unavailable.
+	assert_missing(&spec, Capability::FsReadDeny);
+}
+
+#[test]
+fn an_absent_read_deny_beside_an_oversized_directory_drops_the_guarantee_not_the_launch() {
+	let root = tempdir().expect("temporary paths");
+	let directory = fs::canonicalize(root.path()).expect("canonical directory");
+	for index in 0..=2048 {
+		fs::write(directory.join(format!("entry-{index}")), "x").expect("entry");
+	}
+	let mut spec = SandboxSpec::new(executable());
+	spec
+		.deny_read(directory.join("not-created"))
+		.expect("future deny");
+
+	assert_missing(&spec, Capability::FsReadDeny);
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	assert!(!plan.enforced().contains(Capability::FsReadDeny));
+	assert_caveat(&plan, Capability::FsReadDeny);
+}
+
+#[test]
+fn existing_read_deny_entries_do_not_count_toward_the_snapshot_cap() {
+	let root = tempdir().expect("temporary paths");
+	let directory = fs::canonicalize(root.path()).expect("canonical directory");
+	for index in 0..2048 {
+		fs::write(directory.join(format!("entry-{index}")), "x").expect("entry");
+	}
+	let masked = directory.join("masked");
+	fs::write(&masked, "x").expect("existing denied entry");
+	let mut spec = SandboxSpec::new(executable());
+	spec.deny_read(masked).expect("existing deny");
+	spec
+		.deny_read(directory.join("not-created"))
+		.expect("future deny");
+
+	assert!(compile(spec).enforced().contains(Capability::FsReadDeny));
+}
+
+/// Moves `granted` aside and leaves a symlink to it at the old path, as when a
+/// root recorded by its canonical path is later reached through a link. Returns
+/// the path the kernel now resolves it to.
+#[cfg(unix)]
+fn move_behind_a_symlink(granted: &Path) -> PathBuf {
+	let resolved = granted.with_file_name("out-resolved");
+	fs::rename(granted, &resolved).expect("move the root aside");
+	std::os::unix::fs::symlink(&resolved, granted).expect("symlink at the granted path");
+	resolved
 }
 
 #[test]
@@ -585,21 +833,16 @@ fn prepared_masks_are_private_owned_and_removed_on_drop() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn live_bubblewrap_confines_reads_writes_socket_and_preserves_fd_63() {
+fn live_bubblewrap_confines_reads_and_writes_and_preserves_inherited_descriptors() {
 	use std::{
-		io::Read as _,
 		os::{
 			fd::AsRawFd as _,
-			unix::{
-				net::{UnixListener, UnixStream},
-				process::CommandExt as _,
-			},
+			unix::{net::UnixStream, process::CommandExt as _},
 		},
 		process::Stdio,
-		thread,
 	};
 
-	if !omp_sandbox::backend_status(Backend::Bubblewrap).is_available() {
+	if !live_bubblewrap_available() {
 		return;
 	}
 	let root = tempdir().expect("temporary paths");
@@ -609,15 +852,13 @@ fn live_bubblewrap_confines_reads_writes_socket_and_preserves_fd_63() {
 	let writable = writable_directory.join("created");
 	let future_denied = writable_directory.join("blocked");
 	let outside = root.path().join("outside");
-	let socket = root.path().join("service.sock");
 	fs::write(&readable, "readable").expect("readable file");
 	fs::write(&denied, "denied-secret").expect("denied file");
 	fs::create_dir(&writable_directory).expect("writable directory");
-	let listener = UnixListener::bind(&socket).expect("Unix listener");
 
 	let script = r#"
-import os, socket, sys
-readable, denied, writable, future_denied, outside, socket_path = sys.argv[1:]
+import os, sys
+readable, denied, writable, future_denied, outside = sys.argv[1:]
 assert open(readable).read() == "readable"
 try:
     denied_value = open(denied).read()
@@ -640,11 +881,9 @@ except OSError:
     pass
 else:
     raise AssertionError("outside write succeeded")
-client = socket.socket(socket.AF_UNIX)
-client.connect(socket_path)
-client.sendall(b"socket")
-client.close()
+# Descriptors the parent placed before launch must survive the seccomp helper.
 os.fstat(63)
+os.fstat(4)
 print("ok")
 "#;
 	let mut spec = SandboxSpec::new("python3");
@@ -655,23 +894,15 @@ print("ok")
 		.arg(&denied)
 		.arg(&writable)
 		.arg(&future_denied)
-		.arg(&outside)
-		.arg(&socket);
+		.arg(&outside);
 	spec.set_write(WriteMode::Scoped);
 	spec.allow_write(&writable_directory).expect("write scope");
 	spec.deny_write(&future_denied).expect("future write deny");
 	spec.deny_read(&denied).expect("read deny");
-	spec.allow_unix_socket(&socket).expect("socket grant");
 
 	let runner = Runner::for_backend(Backend::Bubblewrap);
 	let plan = runner.compile(&spec).expect("Bubblewrap plan");
 	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
-	let server = thread::spawn(move || {
-		let (mut stream, _) = listener.accept().expect("sandbox socket connection");
-		let mut bytes = [0; 6];
-		stream.read_exact(&mut bytes).expect("socket payload");
-		bytes
-	});
 	let (inherited_child, _inherited_parent) =
 		UnixStream::pair().expect("inherited descriptor pair");
 	let inherited_fd = inherited_child.as_raw_fd();
@@ -681,7 +912,7 @@ print("ok")
 	// between fork and exec; the source descriptor remains owned until output().
 	unsafe {
 		command.pre_exec(move || {
-			if libc::dup2(inherited_fd, 63) == -1 {
+			if libc::dup2(inherited_fd, 63) == -1 || libc::dup2(inherited_fd, 4) == -1 {
 				return Err(std::io::Error::last_os_error());
 			}
 			Ok(())
@@ -694,10 +925,209 @@ print("ok")
 		String::from_utf8_lossy(&output.stderr),
 	);
 	assert_eq!(output.stdout, b"ok\n");
-	assert_eq!(server.join().expect("socket server"), *b"socket");
 	assert_eq!(fs::read_to_string(&writable).expect("persistent write"), "persisted");
 	assert!(!outside.exists());
 	assert_eq!(fs::read_to_string(&denied).expect("host denied file"), "denied-secret");
+}
+
+/// Live tests need a working Bubblewrap. They skip where it is absent, except
+/// in a run that sets `OMP_REQUIRE_LIVE_BUBBLEWRAP`, where its absence fails
+/// the test so that a green run proves the live path ran.
+#[cfg(target_os = "linux")]
+fn live_bubblewrap_available() -> bool {
+	if omp_sandbox::backend_status(Backend::Bubblewrap).is_available() {
+		return true;
+	}
+	assert!(
+		std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+		"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+	);
+	false
+}
+
+/// Runs `script` under Bubblewrap with `args`; returns its stdout.
+#[cfg(target_os = "linux")]
+fn run_live_python(mut spec: SandboxSpec, script: &str, args: &[&Path]) -> String {
+	spec.arg("-c").arg(script);
+	for argument in args {
+		spec.arg(argument);
+	}
+	let runner = Runner::for_backend(Backend::Bubblewrap);
+	let plan = runner.compile(&spec).expect("Bubblewrap plan");
+	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
+	let output = prepared
+		.command()
+		.expect("prepared command")
+		.output()
+		.expect("launch Bubblewrap probe");
+	assert!(
+		output.status.success(),
+		"sandbox probe failed: {}",
+		String::from_utf8_lossy(&output.stderr),
+	);
+	String::from_utf8(output.stdout).expect("probe output")
+}
+
+/// An absent read-deny path stays absent, the directory around it is a
+/// read-only snapshot, and a writable root nested inside it survives.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_hides_an_absent_read_deny_path_and_writes_nothing_to_the_host() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let root = tempdir().expect("temporary paths");
+	let directory = fs::canonicalize(root.path()).expect("canonical directory");
+	let nested = directory.join("dir").join("w");
+	fs::create_dir_all(&nested).expect("nested writable root");
+	fs::write(directory.join("present"), "visible").expect("present file");
+	let absent = directory.join("secret");
+
+	let script = r#"
+import os, sys
+directory, nested = sys.argv[1:]
+assert open(directory + "/present").read() == "visible"
+assert sorted(os.listdir(directory)) == ["dir", "present"], os.listdir(directory)
+assert not os.path.exists(directory + "/secret")
+for name in ("secret", "other"):
+    try:
+        open(directory + "/" + name, "w").write("x")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("created " + name + " beside the snapshot")
+open(nested + "/made", "w").write("kept")
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&nested).expect("nested write scope");
+	spec.deny_read(&absent).expect("absent read deny");
+	assert_eq!(run_live_python(spec, script, &[&directory, &nested]), "ok\n");
+
+	assert!(!absent.exists(), "nothing created the denied name on the host");
+	assert!(!directory.join("other").exists());
+	assert_eq!(fs::read_to_string(nested.join("made")).expect("nested write"), "kept");
+	let mut names: Vec<_> = fs::read_dir(&directory)
+		.expect("host directory")
+		.map(|entry| entry.expect("entry").file_name())
+		.collect();
+	names.sort();
+	assert_eq!(names, ["dir", "present"], "the host directory holds only what it held");
+}
+
+/// A denied name that exists when the sandbox starts is still unreadable under
+/// the snapshot, and the host file is untouched.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_keeps_a_present_denied_name_unreadable_under_the_snapshot() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let root = tempdir().expect("temporary paths");
+	let directory = fs::canonicalize(root.path()).expect("canonical directory");
+	fs::write(directory.join("present"), "visible").expect("present file");
+	fs::write(directory.join("secret"), "denied-secret").expect("denied file");
+
+	let script = r#"
+import os, sys
+directory, = sys.argv[1:]
+assert open(directory + "/present").read() == "visible"
+try:
+    value = open(directory + "/secret").read()
+except OSError:
+    value = ""
+assert value != "denied-secret", "the denied file was readable"
+assert not os.path.exists(directory + "/absent")
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec
+		.deny_read(directory.join("secret"))
+		.expect("present read deny");
+	spec
+		.deny_read(directory.join("absent"))
+		.expect("absent read deny");
+	assert_eq!(run_live_python(spec, script, &[&directory]), "ok\n");
+	assert_eq!(
+		fs::read_to_string(directory.join("secret")).expect("host denied file"),
+		"denied-secret"
+	);
+	assert!(!directory.join("absent").exists());
+}
+
+/// A snapshot inside a writable root keeps the existing entries writable, hides
+/// the denied name, and leaves the rest of the writable root alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_snapshot_inside_a_writable_root_keeps_existing_entries_writable() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let root = tempdir().expect("temporary paths");
+	let writable = fs::canonicalize(root.path()).expect("canonical directory");
+	let data = writable.join("data");
+	fs::create_dir(&data).expect("data directory");
+	fs::write(data.join("existing"), "before").expect("existing entry");
+
+	let script = r#"
+import os, sys
+root, = sys.argv[1:]
+data = root + "/data"
+open(data + "/existing", "w").write("after")
+open(root + "/sibling", "w").write("made")
+for name in ("secret", "new"):
+    try:
+        open(data + "/" + name, "w").write("x")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("created " + name + " in the snapshot")
+assert not os.path.exists(data + "/secret")
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&writable).expect("write scope");
+	spec
+		.deny_read(data.join("secret"))
+		.expect("absent read deny");
+	assert_eq!(run_live_python(spec, script, &[&writable]), "ok\n");
+	assert_eq!(fs::read_to_string(data.join("existing")).expect("existing entry"), "after");
+	assert_eq!(fs::read_to_string(writable.join("sibling")).expect("sibling"), "made");
+	assert!(!data.join("secret").exists());
+	assert!(!data.join("new").exists());
+}
+
+/// The strict no-network filter keeps a connected `send` working and still
+/// denies a `sendto` that names a destination. glibc's `send` is
+/// `sendto(fd, buf, len, flags, NULL, 0)`; asyncio wakes its loop from a worker
+/// thread with exactly that call on a socketpair.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_strict_network_allows_a_connected_send_and_denies_an_addressed_sendto() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let script = r#"
+import ctypes, errno, socket
+a, b = socket.socketpair()
+a.send(b"\0")
+assert b.recv(1) == b"\0", "the connected send was not delivered"
+try:
+    a.sendto(b"x", "/tmp/omp-no-such-peer")
+except PermissionError as error:
+    assert error.errno == errno.EPERM, error
+else:
+    raise AssertionError("an addressed sendto was not denied")
+libc = ctypes.CDLL(None, use_errno=True)
+sent = libc.sendto(a.fileno(), b"x", 1, 0, None, 16)
+assert sent == -1 and ctypes.get_errno() == errno.EPERM, (sent, ctypes.get_errno())
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec.set_network(NetworkMode::Disabled);
+	assert_eq!(run_live_python(spec, script, &[]), "ok\n");
 }
 
 fn compile(spec: SandboxSpec) -> omp_sandbox::Plan {
@@ -745,6 +1175,13 @@ fn has_mount(argv: &[std::ffi::OsString], option: &str, source: &Path, target: &
 	argv.windows(3).any(|window| {
 		window[0] == option && Path::new(&window[1]) == source && Path::new(&window[2]) == target
 	})
+}
+
+fn mount_pair_index(argv: &[std::ffi::OsString], option: &str, value: &Path) -> usize {
+	argv
+		.windows(2)
+		.position(|window| window[0] == option && Path::new(&window[1]) == value)
+		.expect("option and value")
 }
 
 fn mount_index(argv: &[std::ffi::OsString], option: &str, target: &Path) -> usize {

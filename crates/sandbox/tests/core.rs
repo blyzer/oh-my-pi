@@ -338,3 +338,32 @@ fn plan_id(plan: &omp_sandbox::Plan) -> &str {
 		.to_str()
 		.expect("ASCII plan id")
 }
+
+#[cfg(unix)]
+#[test]
+fn backends_declare_exactly_when_compile_rejects_unix_socket_path_grants() {
+	use std::os::unix::net::UnixListener;
+
+	let root = tempdir().expect("temporary paths");
+	let socket = root.path().join("service.sock");
+	let _listener = UnixListener::bind(&socket).expect("Unix listener");
+	let program = std::env::current_exe().expect("test executable");
+	let mut spec = SandboxSpec::new(&program);
+	spec.allow_read(&program).expect("scoped executable");
+	spec.set_network(NetworkMode::Disabled);
+	spec.allow_unix_socket(&socket).expect("socket grant");
+	for backend in [Backend::Bubblewrap, Backend::Landlock, Backend::Seatbelt] {
+		let rejected = matches!(
+			Runner::for_backend(backend).compile(&spec),
+			Err(SandboxError::EnforcementUnavailable {
+				authority: "Unix-domain socket path grants",
+				..
+			})
+		);
+		assert_eq!(rejected, backend.rejects_unix_socket_path_grants(), "{backend}");
+	}
+	let rejecting = Backend::all()
+		.filter(|backend| backend.rejects_unix_socket_path_grants())
+		.collect::<Vec<_>>();
+	assert_eq!(rejecting, [Backend::Bubblewrap, Backend::Landlock]);
+}

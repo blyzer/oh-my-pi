@@ -1,9 +1,11 @@
 //! Extension-host child spawning over a dedicated CONTROL descriptor.
 
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
 use std::{
 	env, fs, io, mem,
 	os::fd,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{
 		Arc,
@@ -11,15 +13,14 @@ use std::{
 	},
 	time::Duration,
 };
-#[cfg(target_os = "macos")]
-use std::{ffi::CStr, path::Path};
 
 use flume::Receiver;
 #[cfg(unix)]
 use nix::{sys::signal, unistd::Pid};
 use omp_core::Str;
 use omp_sandbox::{
-	DegradationPolicy, NetworkMode, PreparedSandbox, Runner, SandboxError, SandboxSpec, WriteMode,
+	Backend, DegradationPolicy, NetworkMode, PreparedSandbox, Runner, SandboxError, SandboxSpec,
+	WriteMode,
 };
 use pyo3::{
 	prelude::*,
@@ -39,6 +40,7 @@ use super::{
 		ControlAuthority, ControlAuthoritySnapshot, ControlConnectionIdentity, ControlHandle,
 		ControlProtocolError, ControlRuntime, ControlRuntimeError,
 	},
+	dial::DialBroker,
 };
 use crate::worker::HostKey;
 
@@ -46,6 +48,13 @@ use crate::worker::HostKey;
 pub const EXT_HOST_ARG: &str = "__omp-ext-host";
 /// Environment variable carrying the inherited CONTROL descriptor number.
 pub const CONTROL_FD_ENV: &str = "OMP_EXT_CONTROL_FD";
+/// Environment variable naming the inherited descriptor on which a host asks
+/// the parent for a DATA connection when its sandbox grants no socket path.
+pub const DIAL_FD_ENV: &str = "OMP_EXT_ENV_DIAL_FD";
+/// Fixed descriptor number of the dial socketpair end in the host.
+pub const DIAL_FD: nix::libc::c_int = 4;
+/// Fixed descriptor number of the CONTROL socketpair end in the host.
+const CONTROL_FD: nix::libc::c_int = 3;
 /// Environment variable carrying the extension-scoped DATA socket path.
 pub const ENV_SOCKET_ENV: &str = "OMP_EXT_ENV_SOCKET";
 /// Environment variable carrying the extension-private Python site tree.
@@ -122,6 +131,9 @@ pub struct SpawnedHost {
 	pub logs:     Receiver<HostLog>,
 	restart_spec: SpawnSpec,
 	sandbox:      Option<PreparedSandbox>,
+	/// Answers this host's DATA dial requests when its sandbox grants no socket
+	/// path; stopped when the host is dropped.
+	_dial_broker: Option<DialBroker>,
 }
 /// Live supervised child with its sole CONTROL pump and cancellation state.
 pub struct RunningHost {
@@ -136,6 +148,7 @@ pub struct RunningHost {
 	identity:     ControlConnectionIdentity,
 	snapshot:     ControlAuthoritySnapshot,
 	sandbox:      Option<PreparedSandbox>,
+	_dial_broker: Option<DialBroker>,
 }
 
 const fn cancellation_stops_child(outcome: &CancellationOutcome) -> bool {
@@ -177,7 +190,7 @@ impl SpawnedHost {
 		authority: Arc<dyn ControlAuthority>,
 		snapshot: &ControlAuthoritySnapshot,
 	) -> Result<RunningHost, RunningHostError> {
-		let Self { key, mut child, control, logs, restart_spec, sandbox } = self;
+		let Self { key, mut child, control, logs, restart_spec, sandbox, _dial_broker } = self;
 		let (runtime, handle) =
 			ControlRuntime::new(control, key.clone(), identity.clone(), authority);
 		let pump = tokio::spawn(runtime.serve());
@@ -216,6 +229,7 @@ impl SpawnedHost {
 			identity,
 			snapshot: snapshot.clone(),
 			sandbox,
+			_dial_broker,
 		})
 	}
 }
@@ -528,6 +542,97 @@ fn allow_loaded_runtime_images(
 	Ok(())
 }
 
+/// Builds the sandbox policy for one sandboxed extension host.
+///
+/// A backend that enforces exact Unix-socket paths (Seatbelt) gets the
+/// Environment DATA socket as a write and connect grant. A backend that rejects
+/// path grants (Bubblewrap, Landlock) gets no grant for it: the host reaches
+/// DATA only through an inherited descriptor, never by naming a path. Every
+/// other rule is the same on every backend.
+fn sandboxed_host_spec(
+	spec: &SpawnSpec,
+	env_socket: &Path,
+	backend: Backend,
+) -> Result<SandboxSpec, SandboxError> {
+	let grants_socket_path = !backend.rejects_unix_socket_path_grants();
+	let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
+	sandbox.arg(EXT_HOST_ARG);
+	sandbox.allow_read(&spec.executable)?;
+	allow_loaded_runtime_images(&mut sandbox, &spec.executable)?;
+	sandbox.allow_read(&spec.python_site)?;
+	if let Some(entry_path) = &spec.entry_path {
+		sandbox.allow_read(entry_path)?;
+	}
+	// Scoped writes need at least one writable path. With no workspace root and no
+	// socket grant nothing is writable, which is exactly `WriteMode::Deny`.
+	let writes_anywhere = grants_socket_path || spec.workspace_root.is_some();
+	sandbox.set_write(if writes_anywhere {
+		WriteMode::Scoped
+	} else {
+		WriteMode::Deny
+	});
+	if grants_socket_path {
+		sandbox.allow_write(env_socket)?;
+	}
+	if let Some(root) = &spec.workspace_root {
+		sandbox.allow_read(root)?;
+		sandbox.allow_write(root)?;
+	}
+	if grants_socket_path {
+		sandbox.allow_unix_socket(env_socket)?;
+	}
+	sandbox.set_network(NetworkMode::Disabled);
+	sandbox.set_degradation(DegradationPolicy::Reject);
+	Ok(sandbox)
+}
+
+/// Places the CONTROL end on descriptor 3 and, when present, the dial end on
+/// descriptor 4, in the child between `fork` and `exec`.
+///
+/// Sources are first copied above every target, so a source that already holds
+/// a target's number is not overwritten before it is placed. The placed
+/// descriptors are not close-on-exec and are blocking: each end was registered
+/// with tokio in the parent, and its file description carries `O_NONBLOCK`,
+/// but the host reads them synchronously.
+///
+/// Only async-signal-safe calls are made, as required after `fork`.
+#[cfg(unix)]
+fn place_inherited(control: nix::libc::c_int, dial: Option<nix::libc::c_int>) -> io::Result<()> {
+	fn stage(source: nix::libc::c_int) -> io::Result<nix::libc::c_int> {
+		// SAFETY: `fcntl` with `F_DUPFD_CLOEXEC` only reads `source` and returns a
+		// new descriptor number or -1.
+		let staged = unsafe { nix::libc::fcntl(source, nix::libc::F_DUPFD_CLOEXEC, 10) };
+		if staged == -1 {
+			Err(io::Error::last_os_error())
+		} else {
+			Ok(staged)
+		}
+	}
+	fn place(staged: nix::libc::c_int, target: nix::libc::c_int) -> io::Result<()> {
+		// SAFETY: `dup2` and `fcntl` operate on descriptors this process owns;
+		// `dup2` leaves `target` without close-on-exec.
+		unsafe {
+			if nix::libc::dup2(staged, target) == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			let status = nix::libc::fcntl(target, nix::libc::F_GETFL);
+			if status == -1
+				|| nix::libc::fcntl(target, nix::libc::F_SETFL, status & !nix::libc::O_NONBLOCK) == -1
+			{
+				return Err(io::Error::last_os_error());
+			}
+		}
+		Ok(())
+	}
+	let control = stage(control)?;
+	let dial = dial.map(stage).transpose()?;
+	place(control, CONTROL_FD)?;
+	if let Some(dial) = dial {
+		place(dial, DIAL_FD)?;
+	}
+	Ok(())
+}
+
 /// Spawns one isolated extension host with CONTROL on descriptor three.
 #[tracing::instrument(
 	level = "debug",
@@ -550,30 +655,14 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 	} else {
 		spec.env_socket.clone()
 	};
+	let mut dial_transport = false;
 	let sandbox_launch = match spec.key.tier().as_str() {
 		"sandboxed" => {
-			let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
-			sandbox.arg(EXT_HOST_ARG);
-			sandbox.allow_read(&spec.executable)?;
-			allow_loaded_runtime_images(&mut sandbox, &spec.executable)?;
-			sandbox.allow_read(&spec.python_site)?;
-			if let Some(entry_path) = &spec.entry_path {
-				sandbox.allow_read(entry_path)?;
-			}
-			sandbox.set_write(WriteMode::Scoped);
-			sandbox.allow_write(&env_socket)?;
-			if let Some(root) = &spec.workspace_root {
-				sandbox.allow_read(root)?;
-				sandbox.allow_write(root)?;
-			}
-			sandbox.allow_unix_socket(&env_socket)?;
-			sandbox.set_network(NetworkMode::Disabled);
-			sandbox.set_degradation(DegradationPolicy::Reject);
-			Some({
-				let runner = Runner::native_command()?;
-				let plan = runner.compile(&sandbox)?;
-				runner.prepare(plan, &sandbox)?
-			})
+			let runner = Runner::native_command()?;
+			dial_transport = runner.backend().rejects_unix_socket_path_grants();
+			let sandbox = sandboxed_host_spec(&spec, &env_socket, runner.backend())?;
+			let plan = runner.compile(&sandbox)?;
+			Some(runner.prepare(plan, &sandbox)?)
 		},
 		"trusted" => None,
 		tier => return Err(SpawnError::UnsupportedTier { tier: Str::from(tier) }),
@@ -609,6 +698,23 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
 		.kill_on_drop(true);
+	// A host that may not name the DATA socket gets a descriptor to dial through
+	// and no path; every other host keeps the path and no descriptor.
+	if dial_transport {
+		command
+			.env_remove(ENV_SOCKET_ENV)
+			.env(DIAL_FD_ENV, DIAL_FD.to_string());
+	} else {
+		command.env_remove(DIAL_FD_ENV);
+	}
+	let dial_ends = if dial_transport {
+		Some(UnixStream::pair()?)
+	} else {
+		None
+	};
+	let dial_fd = dial_ends
+		.as_ref()
+		.map(|(_, host_end)| fd::AsRawFd::as_raw_fd(host_end));
 	if let Some(entry_path) = &spec.entry_path {
 		command.env(ENTRY_PATH_ENV, entry_path);
 	} else {
@@ -631,30 +737,17 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 				if nix::libc::setpgid(0, 0) == -1 {
 					return Err(io::Error::last_os_error());
 				}
-				if nix::libc::dup2(fd, 3) == -1 {
-					return Err(io::Error::last_os_error());
-				}
-				let flags = nix::libc::fcntl(3, nix::libc::F_GETFD);
-				if flags == -1
-					|| nix::libc::fcntl(3, nix::libc::F_SETFD, flags & !nix::libc::FD_CLOEXEC) == -1
-				{
-					return Err(io::Error::last_os_error());
-				}
-				// The socketpair end was registered with tokio in the parent and
-				// carries O_NONBLOCK on its file description; the child's codec
-				// reads synchronously and must see a blocking descriptor.
-				let status = nix::libc::fcntl(3, nix::libc::F_GETFL);
-				if status == -1
-					|| nix::libc::fcntl(3, nix::libc::F_SETFL, status & !nix::libc::O_NONBLOCK) == -1
-				{
-					return Err(io::Error::last_os_error());
-				}
-				Ok(())
+				place_inherited(fd, dial_fd)
 			});
 		}
 	}
 	let mut child = command.spawn().map_err(SpawnError::Spawn)?;
 	drop(child_control);
+	// The host owns its end now; the parent keeps only the request side.
+	let dial_broker = dial_ends.map(|(requests, host_end)| {
+		drop(host_end);
+		DialBroker::spawn(requests, env_socket.clone())
+	});
 	let (logs_tx, logs) = flume::unbounded();
 	let extension_id = spec.key.extension().clone();
 	let host_generation = spec.host_generation;
@@ -684,6 +777,7 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 		logs,
 		restart_spec,
 		sandbox: sandbox_launch,
+		_dial_broker: dial_broker,
 	})
 }
 
@@ -796,8 +890,37 @@ fn install_package_snapshot(engine: &omp_py::Engine) -> Result<(), SpawnError> {
 }
 #[cfg(test)]
 mod tests {
+	#[cfg(unix)]
+	use omp_sandbox::Capability;
+
 	use super::*;
 	use crate::exthost::cancel::{CancelStage, CancellationJournal};
+
+	// Linux confinement re-executes the current image as the sandbox child before
+	// entering the program. Dispatch that existing entry before libtest parses
+	// argv, exactly as the application does; no alternate sandbox host is
+	// introduced. The plain `.init_array` section runs after std has recorded
+	// argv.
+	#[cfg(target_os = "linux")]
+	#[used]
+	#[unsafe(link_section = ".init_array")]
+	static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
+		extern "C" fn entry() {
+			if std::env::args_os()
+				.nth(1)
+				.is_some_and(|arg| arg == omp_sandbox::HIDDEN_CHILD_ARG)
+			{
+				match omp_sandbox::run_child_entry() {
+					Ok(()) => std::process::exit(0),
+					Err(error) => {
+						eprintln!("sandbox child: {error}");
+						std::process::exit(1);
+					},
+				}
+			}
+		}
+		entry
+	};
 
 	#[test]
 	fn forced_cancellation_stops_before_authorized_restart() {
@@ -830,5 +953,264 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(result, Err(SpawnError::UnsupportedTier { tier }) if tier == "unknown"));
+	}
+
+	#[cfg(unix)]
+	struct HostFixture {
+		_root:      tempfile::TempDir,
+		_listener:  std::os::unix::net::UnixListener,
+		spawn_spec: SpawnSpec,
+		env_socket: PathBuf,
+		workspace:  Option<PathBuf>,
+	}
+
+	#[cfg(unix)]
+	fn host_fixture(with_workspace_root: bool) -> HostFixture {
+		let root = tempfile::tempdir().expect("temporary root");
+		let env_socket = root.path().join("env.sock");
+		let listener =
+			std::os::unix::net::UnixListener::bind(&env_socket).expect("Environment DATA listener");
+		let python_site = root.path().join("site");
+		fs::create_dir(&python_site).expect("python site directory");
+		let workspace = with_workspace_root.then(|| {
+			let workspace = root.path().join("workspace");
+			fs::create_dir(&workspace).expect("workspace directory");
+			workspace
+		});
+		let spawn_spec = SpawnSpec {
+			key: HostKey::new("workspace", "sandboxed", "fixture"),
+			executable: std::env::current_exe().expect("test executable"),
+			python_site,
+			entry_path: None,
+			env_socket: env_socket.clone(),
+			current_dir: None,
+			workspace_root: workspace.clone(),
+			host_generation: 1,
+			session_generation: 1,
+			package_snapshot: None,
+			manifest_snapshot: Str::new_static("{}"),
+			declaration_modules: Box::new([]),
+		};
+		HostFixture { _root: root, _listener: listener, spawn_spec, env_socket, workspace }
+	}
+
+	#[cfg(unix)]
+	fn argv_mentions(plan: &omp_sandbox::Plan, path: &Path) -> bool {
+		let path = path.to_string_lossy();
+		plan
+			.argv()
+			.iter()
+			.any(|argument| argument.to_string_lossy().contains(path.as_ref()))
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_host_spec_compiles_on_bubblewrap() {
+		let host = host_fixture(false);
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Bubblewrap)
+			.expect("sandboxed host spec");
+		let plan = Runner::for_backend(Backend::Bubblewrap)
+			.compile(&sandbox)
+			.expect("the sandboxed extension host must compile on Bubblewrap");
+		assert!(
+			!argv_mentions(&plan, &host.env_socket),
+			"Bubblewrap must receive no path to the Environment DATA socket"
+		);
+		assert!(plan.enforced().contains(Capability::FsWriteDeny));
+		assert!(!plan.enforced().contains(Capability::FsWriteScope));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn bubblewrap_spec_keeps_the_workspace_write_scope() {
+		let host = host_fixture(true);
+		let workspace = host.workspace.as_deref().expect("workspace root");
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Bubblewrap)
+			.expect("sandboxed host spec");
+		let plan = Runner::for_backend(Backend::Bubblewrap)
+			.compile(&sandbox)
+			.expect("the workspace-scoped host must compile on Bubblewrap");
+		assert!(plan.enforced().contains(Capability::FsWriteScope));
+		assert!(argv_mentions(&plan, workspace), "the workspace root must stay a write grant");
+		assert!(!argv_mentions(&plan, &host.env_socket));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn seatbelt_spec_keeps_the_exact_socket_grant() {
+		let host = host_fixture(false);
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Seatbelt)
+			.expect("sandboxed host spec");
+		let plan = Runner::for_backend(Backend::Seatbelt)
+			.compile(&sandbox)
+			.expect("the macOS shape keeps its exact Unix-socket grant");
+		let socket = host.env_socket.to_string_lossy();
+		assert!(
+			plan.argv().iter().any(|argument| {
+				let argument = argument.to_string_lossy();
+				argument.contains("(remote unix-socket (path-literal")
+					&& argument.contains(socket.as_ref())
+			}),
+			"Seatbelt must keep the exact socket grant for the Environment DATA socket"
+		);
+		assert!(plan.enforced().contains(Capability::FsWriteScope));
+	}
+
+	#[cfg(unix)]
+	fn read_all(stream: std::os::unix::net::UnixStream) -> String {
+		use std::io::Read;
+
+		let mut bytes = String::new();
+		let mut stream = stream;
+		stream
+			.read_to_string(&mut bytes)
+			.expect("read the child's output");
+		bytes
+	}
+
+	/// Runs a shell that writes `c` to descriptor 3 and `d` to descriptor 4,
+	/// with the descriptors placed by `place_inherited`. `swap` first moves the
+	/// two sources onto each other's target numbers, the collision the helper
+	/// exists to survive.
+	#[cfg(unix)]
+	fn run_placement(swap: bool) -> (String, String) {
+		use std::{
+			os::{
+				fd::AsRawFd,
+				unix::{net::UnixStream as StdStream, process::CommandExt},
+			},
+			process::Command,
+		};
+
+		let (control_parent, control_child) = StdStream::pair().expect("control pair");
+		let (dial_parent, dial_child) = StdStream::pair().expect("dial pair");
+		let (control_fd, dial_fd) = (control_child.as_raw_fd(), dial_child.as_raw_fd());
+		let mut command = Command::new("/bin/sh");
+		command.arg("-c").arg("printf c >&3; printf d >&4");
+		// SAFETY: the closure makes only async-signal-safe calls.
+		unsafe {
+			command.pre_exec(move || {
+				if swap {
+					if nix::libc::dup2(control_fd, 4) == -1 || nix::libc::dup2(dial_fd, 3) == -1 {
+						return Err(io::Error::last_os_error());
+					}
+					return place_inherited(4, Some(3));
+				}
+				place_inherited(control_fd, Some(dial_fd))
+			});
+		}
+		let status = command.status().expect("spawn the placement probe");
+		assert!(status.success(), "the child must find descriptors 3 and 4 open");
+		drop((control_child, dial_child));
+		(read_all(control_parent), read_all(dial_parent))
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn inherited_descriptors_reach_their_fixed_numbers() {
+		assert_eq!(run_placement(false), (String::from("c"), String::from("d")));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_source_already_on_a_target_number_is_not_clobbered() {
+		assert_eq!(run_placement(true), (String::from("c"), String::from("d")));
+	}
+
+	/// Live Bubblewrap tests skip where it is absent, except in a run that sets
+	/// `OMP_REQUIRE_LIVE_BUBBLEWRAP`, where its absence fails the test.
+	#[cfg(target_os = "linux")]
+	fn live_bubblewrap_available() -> bool {
+		if omp_sandbox::backend_status(Backend::Bubblewrap).is_available() {
+			return true;
+		}
+		assert!(
+			std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+			"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+		);
+		false
+	}
+
+	/// A sandboxed child with no socket path grant reaches its DATA endpoint
+	/// only by asking the parent's broker on descriptor 4 (ADR 0075).
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_host_dials_through_descriptor_four() {
+		use std::os::{
+			fd::AsRawFd,
+			unix::{net::UnixStream as StdStream, process::CommandExt},
+		};
+
+		use tokio::io::AsyncReadExt as _;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let root = tempfile::tempdir().expect("temporary root");
+		let endpoint = root.path().join("data.sock");
+		let listener = tokio::net::UnixListener::bind(&endpoint).expect("DATA listener");
+		let (requests, host_end) = UnixStream::pair().expect("dial pair");
+		let _broker = DialBroker::spawn(requests, endpoint.clone());
+		let host_end = host_end.into_std().expect("std dial end");
+		host_end.set_nonblocking(false).expect("blocking dial end");
+		let (_control_parent, control_child) = StdStream::pair().expect("control pair");
+
+		// The strict filter denies getsockopt, getsockname, connect and an addressed
+		// sendto, so the probe names its socket parameters (no autodetection) and
+		// sends with
+		// sendmsg, which glibc's send() does not use.
+		let script = r#"
+import errno, os, socket, sys
+AF, ST = socket.AF_UNIX, socket.SOCK_STREAM
+dial = socket.socket(AF, ST, 0, fileno=4)
+dial.sendmsg([b"D"])
+status, descriptors, _, _ = socket.recv_fds(dial, 1, 1)
+assert status == b"\x00" and len(descriptors) == 1, (status, descriptors)
+data = socket.socket(AF, ST, 0, fileno=descriptors[0])
+data.sendmsg([b"hello"])
+path = sys.argv[1]
+visible = os.path.exists(path)
+try:
+    socket.socket(AF, ST, 0).connect(path)
+except OSError as error:
+    outcome = errno.errorcode.get(error.errno, str(error.errno))
+else:
+    raise AssertionError("connected to the DATA socket by path")
+print("ok visible=%s path_connect=%s" % (visible, outcome))
+"#;
+		let mut sandbox = SandboxSpec::new("python3");
+		sandbox.arg("-c").arg(script).arg(&endpoint);
+		sandbox.set_network(NetworkMode::Disabled);
+		sandbox.set_degradation(DegradationPolicy::Reject);
+		let runner = Runner::for_backend(Backend::Bubblewrap);
+		let plan = runner
+			.compile(&sandbox)
+			.expect("Bubblewrap plan without a socket grant");
+		let prepared = runner.prepare(plan, &sandbox).expect("prepared Bubblewrap");
+		let mut command = prepared.command().expect("prepared command");
+		command.stdout(Stdio::piped()).stderr(Stdio::piped());
+		let (control_fd, dial_fd) = (control_child.as_raw_fd(), host_end.as_raw_fd());
+		// SAFETY: `place_inherited` makes only async-signal-safe calls.
+		unsafe {
+			command.pre_exec(move || place_inherited(control_fd, Some(dial_fd)));
+		}
+		let output = task::spawn_blocking(move || command.output())
+			.await
+			.expect("probe task")
+			.expect("launch the Bubblewrap probe");
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		assert!(
+			output.status.success() && stdout.starts_with("ok "),
+			"sandboxed dial probe failed: stdout={stdout} stderr={}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		eprintln!("dial probe: {}", stdout.trim());
+		let (mut server, _) = listener.accept().await.expect("brokered connection");
+		let mut bytes = [0_u8; 5];
+		server
+			.read_exact(&mut bytes)
+			.await
+			.expect("payload through the dialed descriptor");
+		assert_eq!(&bytes, b"hello");
 	}
 }
