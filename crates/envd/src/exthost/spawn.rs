@@ -3,7 +3,9 @@
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
 use std::{
-	env, fs, io, mem,
+	env,
+	ffi::OsString,
+	fs, io, mem,
 	os::fd,
 	path::{Path, PathBuf},
 	process::Stdio,
@@ -19,8 +21,8 @@ use flume::Receiver;
 use nix::{sys::signal, unistd::Pid};
 use omp_core::Str;
 use omp_sandbox::{
-	Backend, DegradationPolicy, NetworkMode, PreparedSandbox, Runner, SandboxError, SandboxSpec,
-	WriteMode,
+	Backend, DegradationPolicy, EnvironmentSource, NetworkMode, PreparedSandbox, Runner,
+	SandboxError, SandboxSpec, WriteMode,
 };
 use pyo3::{
 	prelude::*,
@@ -42,7 +44,7 @@ use super::{
 	},
 	dial::DialBroker,
 };
-use crate::worker::HostKey;
+use crate::{child_env::ChildEnv, worker::HostKey};
 
 /// Hidden argv selector for one extension-host child.
 pub const EXT_HOST_ARG: &str = "__omp-ext-host";
@@ -542,6 +544,21 @@ fn allow_loaded_runtime_images(
 	Ok(())
 }
 
+/// The ambient allowlist as `NAME=VALUE` entries, for a sandbox that scrubs its
+/// environment. The same list a trusted host gets through
+/// `ChildEnv::apply_tokio`.
+fn ambient_entries() -> Vec<OsString> {
+	ChildEnv::ambient()
+		.iter()
+		.map(|(name, value)| {
+			let mut entry = name.to_os_string();
+			entry.push("=");
+			entry.push(value);
+			entry
+		})
+		.collect()
+}
+
 /// Builds the sandbox policy for one sandboxed extension host.
 ///
 /// A backend that enforces exact Unix-socket paths (Seatbelt) gets the
@@ -556,6 +573,10 @@ fn sandboxed_host_spec(
 ) -> Result<SandboxSpec, SandboxError> {
 	let grants_socket_path = !backend.rejects_unix_socket_path_grants();
 	let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
+	// ADR 0047 Slice C: the host starts from the ambient allowlist, never the
+	// driver's full environment. `spawn` adds its own `OMP_EXT_*` names after
+	// this.
+	sandbox.set_environment(EnvironmentSource::Exact(ambient_entries()));
 	sandbox.arg(EXT_HOST_ARG);
 	sandbox.allow_read(&spec.executable)?;
 	allow_loaded_runtime_images(&mut sandbox, &spec.executable)?;
@@ -671,6 +692,9 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 		Command::from(launch.command()?)
 	} else {
 		let mut command = Command::new(&spec.executable);
+		// ADR 0047 Slice C: a trusted host is a plain child, so it starts from the same
+		// ambient allowlist; the driver's other variables never reach it.
+		ChildEnv::ambient().apply_tokio(&mut command);
 		command.arg(EXT_HOST_ARG);
 		command
 	};
