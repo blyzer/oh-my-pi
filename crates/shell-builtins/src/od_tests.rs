@@ -437,13 +437,14 @@ fn traditional() {
 		 a   a   a   a   a   a   a   z\n0001131\n",
 		"",
 	);
-	stdin_case(
-		&["+7777777777777777777777"],
-		"abc",
-		1,
-		"",
-		"od: +7777777777777777777777: Result too large\n",
-	);
+	{
+		// `strerror(ERANGE)` is the platform's wording (macOS "Result too large",
+		// Linux "Numerical result out of range"); GNU od prints the same text.
+		let range = std::io::Error::from_raw_os_error(libc::ERANGE).to_string();
+		let range = range.split(" (os error").next().unwrap_or_default();
+		let err = format!("od: +7777777777777777777777: {range}\n");
+		stdin_case(&["+7777777777777777777777"], "abc", 1, "", &err);
+	}
 	stdin_case(&["+08"], "abc", 1, "", "od: +08: No such file or directory\n");
 }
 
