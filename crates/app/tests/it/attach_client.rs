@@ -4,8 +4,6 @@
 //! the driver binds, so the command's own path — socket resolution, dial,
 //! and the listing it prints — is exercised end to end.
 
-#![cfg(unix)]
-
 use std::{path::Path, sync::Arc, time::Duration};
 
 use omp_app::{attach_cmd, cli::AttachArgs};
