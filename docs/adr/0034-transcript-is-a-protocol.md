@@ -100,7 +100,7 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 
 ## Status in omp
 
-**Status: Partially implemented.** Elastic slots, delivery transactions and the TLA+ artifacts exist; the viewport-geometry cutover is not done and the one resize behaviour is now fixed to Preserve. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** Elastic slots, delivery transactions and the TLA+ artifacts exist; the viewport-geometry cutover is not done and the one resize behaviour is now fixed to Preserve. (Verified 2026-12-07 against `omp2` at `dc3cbc7b90`.)
 
 - Protocol: `crates/tui/src/slots.rs` (block states, `Mode::{Mutable, AppendOnly}`, `ResizePolicy::{Preserve, Append, Rebuild}`); chat projection `crates/chat/src/transcript.rs`; laws in `crates/tui/tests/{elastic_props,seal_rebuild}.rs`.
 - Specification: `docs/adr/0034/ElasticSlots.tla` (+ PlusCal and `.cfg`), mirrored in `elastic/proof`.
@@ -115,7 +115,6 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 - Lamport, TLA+ (lamport.azurewebsites.net/tla)
 - `crates/tui/src/slots.rs`, `crates/chat/src/transcript.rs` (the retained
   transcript projection), `crates/tui/src/renderer.rs`, `crates/tui/README.md`. The former
-  `crates/chat/src/blocks.rs` and `crates/chat/src/scene.rs` no longer exist; `PLAN.md` is a
-  local-only, gitignored file
+  `crates/chat/src/blocks.rs` and `crates/chat/src/scene.rs` no longer exist.
 - 0003 (the journal is the canonical record the transcript projects), 0005 (views are
   projections), 0033 (how the protocol is exercised on a real PTY), 0030
