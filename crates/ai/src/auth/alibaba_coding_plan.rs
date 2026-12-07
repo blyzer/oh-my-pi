@@ -314,6 +314,13 @@ async fn run_login(
 /// Official endpoint and console page for a region menu choice, or `None` when
 /// the choice is a custom proxy URL. Anything but `2` and `3` is the
 /// international default, as in the Token Plan menu.
+/// Whether a base URL is one of the official Coding Plan hosts, whichever
+/// region the user chose. Those hosts take the one-token chat probe, not the
+/// model list, which they do not expose.
+fn is_official_base(base_url: &str) -> bool {
+	matches!(base_url, ALIBABA_CODING_PLAN_BASE_URL | ALIBABA_CODING_PLAN_CN_BASE_URL)
+}
+
 fn official_endpoint(choice: &str) -> Option<(&'static str, &'static str)> {
 	match choice.trim() {
 		"3" => None,
@@ -341,7 +348,12 @@ async fn run_login_inner(
 			if custom.is_empty() {
 				return Err(AlibabaCodingPlanLoginError::CustomUrlRequired);
 			}
-			(Str::new(custom), INTERNATIONAL_AUTH_URL, false)
+			let official = is_official_base(custom);
+			let auth_url = match custom {
+				ALIBABA_CODING_PLAN_CN_BASE_URL => CHINA_AUTH_URL,
+				_ => INTERNATIONAL_AUTH_URL,
+			};
+			(Str::new(custom), auth_url, official)
 		},
 	};
 	driver
@@ -940,8 +952,20 @@ mod tests {
 			drive("custom-default", ok("3", Some("https://coding-intl.dashscope.aliyuncs.com/v1/")))
 				.await;
 		assert_eq!(run.result, Ok(()));
-		assert_eq!(run.requests, vec![model_list(ALIBABA_CODING_PLAN_BASE_URL)]);
+		assert_eq!(run.requests, vec![probe(ALIBABA_CODING_PLAN_BASE_URL)]);
 		assert_eq!(stored_secret(&run.store).await.as_deref(), Some("sk-sp-test"));
+	}
+
+	#[tokio::test]
+	async fn custom_url_equal_to_the_china_endpoint_probes_completion_on_china_auth() {
+		let run = drive("custom-cn", ok("3", Some(ALIBABA_CODING_PLAN_CN_BASE_URL))).await;
+		assert_eq!(run.result, Ok(()));
+		assert_eq!(run.open_url.as_deref(), Some(CHINA_AUTH_URL));
+		assert_eq!(run.requests, vec![probe(ALIBABA_CODING_PLAN_CN_BASE_URL)]);
+		assert_eq!(
+			stored_secret(&run.store).await.as_deref(),
+			Some(format!(r#"{{"token":"sk-sp-test","baseUrl":"{ALIBABA_CODING_PLAN_CN_BASE_URL}"}}"#))
+		);
 	}
 
 	#[tokio::test]
