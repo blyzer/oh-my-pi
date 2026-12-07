@@ -221,7 +221,7 @@ Semantics (`PyComponent`, `crates/agent/src/loop.rs`):
 **Unknown:** how a Python Component obtains the integer handles its operations need. The callback
 receives only `entry` (no DOM, no handles), and `omp.journal.insert(parent, after, tag, ...)`
 requires a positive-integer parent handle. The Rust `LiveComponent::reduce` receives the DOM but
-`PyComponent` ignores it. Also, `crates/py/tests/frozen_surface.rs` declares a Component as
+`PyComponent` ignores it. Also, `crates/py/tests/it/frozen_surface.rs` declares a Component as
 `ext_state(entry, dom)` returning a string-handle tuple; that test only proves declaration
 projection, and it does not match the one-argument call in `_dispatch_component_apply`.
 
@@ -232,7 +232,7 @@ projection, and it does not match the one-argument call in `_dispatch_component_
 - FREEZE seals the registry. A late `omp.director(...)` / `omp.component(...)` raises
   `omp.DeclarationSealed`. The frozen projection lists `directors` (id, callable, claims, binds,
   trigger) and `components` (id, callable, interested, trigger)
-  (`crates/py/tests/extension_registrar_contract.rs`).
+  (`crates/py/tests/it/extension_registrar_contract.rs`).
 - A callable is identified by `module.qualname`; the host rejects a dispatch whose identity does
   not match the frozen registry.
 - Python callbacks run in the killable extension host; the engine, not the extension, owns
@@ -241,8 +241,8 @@ projection, and it does not match the one-argument call in `_dispatch_component_
 ## Removed regime vocabulary
 
 The wire and manifest vocabulary that once carried regimes is gone too, so no part of the tree
-can declare, start, or dispatch one (`crates/envd/tests/control_authority.rs` and
-`crates/envd/tests/domain_control_router.rs` keep asserting that `omp.regimes.start` is not
+can declare, start, or dispatch one (`crates/envd/tests/it/control_authority.rs` and
+`crates/envd/tests/it/domain_control_router.rs` keep asserting that `omp.regimes.start` is not
 handled):
 
 - `crates/proto/proto/omp/toolhost/v1/toolhost.proto` no longer defines the `Regime*` messages

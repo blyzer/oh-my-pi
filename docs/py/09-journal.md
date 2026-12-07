@@ -76,7 +76,7 @@ the same fold. Extension callbacks return operations; the host commits them:
 
 There is no `journal.append` and no way to define a journal kind. The host control router
 asserts that `journal.append`, `state.latest`, and `regimes.start` (each under the `omp.` prefix) are not handled
-(`crates/envd/tests/domain_control_router.rs`).
+(`crates/envd/tests/it/domain_control_router.rs`).
 
 ### Where an extension's bytes live
 
@@ -225,7 +225,7 @@ The top-level `state` object (`append`, `entries`, `latest`, `fold`, `cas_put`, 
 `StateScope` vocabulary, and `StateScopeDenied` no longer exist: the Python object, the native
 vocabulary, and the runtime-symbol rows were deleted together. No host authority ever handled
 the `state.*` requests, and the router asserts `state.latest` is not handled
-(`crates/envd/tests/domain_control_router.rs`), so that assertion is kept as a negative guard.
+(`crates/envd/tests/it/domain_control_router.rs`), so that assertion is kept as a negative guard.
 
 There is no documented replacement for cross-session extension state. Extension-declared settings
 ride the control plane through `omp.convars` ([`18-convars.md`](18-convars.md)); anything else

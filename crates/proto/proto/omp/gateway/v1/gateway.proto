@@ -14,8 +14,10 @@ package omp.gateway.v1;
 //
 // Capability strings gate optional facets and features independently of the
 // schema revision. A client only uses an optional surface when both peers
-// advertise its stable id: "inference.turn", "inference.invoke", "auth",
-// "blob.v1", "search", or "media".
+// advertise its stable id. The daemon advertises "auth", "inference.native" and
+// "gateway.forward" (crates/app/src/daemon.rs). "blob.v1", "inference.turn" and
+// "inference.invoke" are served by the contract but not advertised yet, so a
+// client must not use them until the daemon advertises them (ADR 0083 O3).
 import "omp/inference/v1/inference.proto";
 
 service Gateway {

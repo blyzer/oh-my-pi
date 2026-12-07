@@ -21,7 +21,9 @@
 //! reaches the extension (draft ADR 0081, "What S1 found"). Turn that last
 //! test around when a route that dispatches a mounted worker leaf exists.
 //!
-//! It skips off macOS, where a user extension's host needs Seatbelt.
+//! It runs where a user extension's host has a sandbox backend (Seatbelt on
+//! macOS, Bubblewrap on Linux), fails where that backend is unavailable, and
+//! skips on other hosts.
 
 use std::{
 	fs,
@@ -32,7 +34,7 @@ use std::{
 use omp_core::{EnvPath, Str};
 use omp_e2e::{
 	Context as _, Result, error,
-	support::{InProcessEnvHarness, OperatorHome, Scratch, within},
+	support::{InProcessEnvHarness, OperatorHome, Scratch, runs_user_extension_hosts, within},
 };
 use omp_env::ExecEvent;
 use omp_proto::env::v1::{ExecRequest, InvokeDevice, InvokeTool, OpenSessionRequest, Script};
@@ -41,17 +43,6 @@ use url::Url;
 const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const EXTENSION_ID: &str = "omp.buildbuddy";
 const STEP_LIMIT: Duration = Duration::from_secs(60);
-
-fn runs_user_extension_hosts() -> Result<bool> {
-	if !cfg!(target_os = "macos") {
-		eprintln!("P9 delegated route skipped: a user extension's host needs Seatbelt (macOS only)");
-		return Ok(false);
-	}
-	if let Some(failure) = omp_sandbox::backend_status(omp_sandbox::Backend::Seatbelt).failure() {
-		return Err(error(format!("P9 delegated route needs Seatbelt: {failure} ({failure:?})")));
-	}
-	Ok(true)
-}
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 	fs::create_dir_all(to).context("creating a destination directory")?;
@@ -87,7 +78,7 @@ async fn admit_package(
 	package: &str,
 	id: &str,
 ) -> Result<Option<(OperatorHome, InProcessEnvHarness)>> {
-	if !runs_user_extension_hosts()? {
+	if !runs_user_extension_hosts("P9 delegated route")? {
 		return Ok(None);
 	}
 	let operator = OperatorHome::new()?;

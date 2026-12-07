@@ -8,7 +8,7 @@ use omp_py::{
 	},
 };
 
-const URL_VOCAB_JSON: &str = include_str!("../../tools/url-vocab.json");
+const URL_VOCAB_JSON: &str = include_str!("../../../tools/url-vocab.json");
 
 #[test]
 fn declared_schemes_refuse_builtins_and_stay_inert() {

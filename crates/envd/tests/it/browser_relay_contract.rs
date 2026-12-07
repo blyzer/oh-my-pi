@@ -1,7 +1,7 @@
 #![cfg(feature = "cap-browser")]
 //! End-to-end native browser-relay protocol, security, and lifetime contracts.
 //!
-//! Skipped unless `cap-browser` is on (`required-features` on the test target).
+//! Compiled only when `cap-browser` is on (the file-level `#![cfg]` above).
 //! The relay and `BrowserSettings` are not compiled into that build.
 
 use std::{
@@ -461,7 +461,7 @@ fn proxy_bypassed_probe() {
 		}
 	});
 	let mut child = Command::new(std::env::current_exe().expect("current test executable"))
-		.args(["--exact", "proxy_bypassed_probe", "--nocapture"])
+		.args(["--exact", "browser_relay_contract::proxy_bypassed_probe", "--nocapture"])
 		.env("OMP_TEST_RELAY_PROBE_CHILD", format!("http://127.0.0.1:{}", server.port()))
 		.env("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"))
 		.env("http_proxy", format!("http://127.0.0.1:{proxy_port}"))
@@ -501,7 +501,7 @@ fn startup_child_exit_surfaces_stderr_and_operating_system_cause() {
 	let mut child = Command::new(std::env::current_exe().expect("current test executable"))
 		.args([
 			"--exact",
-			"startup_child_exit_surfaces_stderr_and_operating_system_cause",
+			"browser_relay_contract::startup_child_exit_surfaces_stderr_and_operating_system_cause",
 			"--nocapture",
 		])
 		.env("OMP_TEST_RELAY_BIND_CHILD", port.to_string())
@@ -543,7 +543,11 @@ async fn managed_relay_lives_until_last_cross_project_lease_closes() {
 	let endpoint = format!("http://127.0.0.1:{}", server.port());
 	let first = acquire_relay_lease(&endpoint, IO_BOUND).expect("first project lease");
 	let mut child = Command::new(std::env::current_exe().expect("current test executable"))
-		.args(["--exact", "managed_relay_lives_until_last_cross_project_lease_closes", "--nocapture"])
+		.args([
+			"--exact",
+			"browser_relay_contract::managed_relay_lives_until_last_cross_project_lease_closes",
+			"--nocapture",
+		])
 		.env("OMP_TEST_RELAY_LEASE_CHILD", &endpoint)
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())

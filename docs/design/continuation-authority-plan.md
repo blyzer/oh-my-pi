@@ -32,7 +32,7 @@
 
 **Files:**
 - Modify: `crates/envd/src/tools/continuation.rs` (constant; `authorize` at :368-385; test module at :412)
-- Modify: `crates/py/tests/agents_runtime_contract.rs` (fake server near :61-89, assertions near :218)
+- Modify: `crates/py/tests/it/agents_runtime_contract.rs` (fake server near :61-89, assertions near :218)
 - Modify: `docs/py/12-agents.md`, `docs/py/14-deploy.md`, `docs/adr/TASKS.md`
 
 **Interfaces:**
