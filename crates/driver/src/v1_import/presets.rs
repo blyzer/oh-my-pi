@@ -166,7 +166,7 @@ enum ConvertError {
 	#[error("`modelRoles` is missing or not a mapping")]
 	RolesMissing,
 	#[error("role `{role}` is not a model selector")]
-	RoleNotSelector { role: String },
+	RoleNotSelector { role: Str },
 	#[error("`defaultThinkingLevel` is not a thinking level")]
 	ThinkingLevel,
 }
