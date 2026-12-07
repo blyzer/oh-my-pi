@@ -2169,8 +2169,9 @@ Several things above route through `omp.env` — `models_discover` doing its HTT
 frozen, but the host has not installed the Python DATA binding; without that binding each arm fails explicitly
 with `NotWiredError`. The scoped-egress HTTP frame and envd client themselves are implemented.
 
-What exists is one socket, not two. The Python side is a `toolhost/v1` stdio worker: varint-length-
-delimited protobuf over stdin/stdout, whose entire frame vocabulary is
+What exists is one socket, not two. The Python side is an extension host reached over the CONTROL
+descriptor (length-prefixed JSON frames, not stdio protobuf). The `toolhost/v1` contract it
+names has an entire message vocabulary of
 `WorkerHello`/`RegisterTools`/`InvokeTool`/`CancelTool`/`ToolUpdate`/`ToolComplete`/`ToolAborted`/
 `Ping`/`Pong`/`ProtocolError`. There is no world access in that list. On the environment side,
 `EnvServer` (`crates/app/src/envd/server.rs:177-186`) holds `exec` and `blobs` as live dispatched
