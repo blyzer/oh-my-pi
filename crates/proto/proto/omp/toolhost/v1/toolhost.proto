@@ -12,7 +12,10 @@ import "omp/telemetry/v1/telemetry.proto";
 import "omp/thread/v1/thread.proto";
 import "omp/ui/v1/ui.proto";
 
-// Python extension-host CONTROL protocol. Frames are varint-length-delimited;
+// Python extension-host CONTROL protocol. These messages are not the wire
+// encoding: a CONTROL frame is a 4-byte big-endian length followed by one JSON
+// object {kind, correlation, body}, capped at 64 MiB (ADR 0083, Context (a);
+// crates/envd/src/exthost/control.rs, crates/py/python/omp/_host.py).
 // request_id 0 is registration, unsolicited-event, and health traffic.
 //
 // Evolution rules:

@@ -131,7 +131,7 @@ The table classifies cases by whether they are independent releases. It does not
 
 | Slice | Change | Grounded in | Acceptance tests (to be written) | State |
 |---|---|---|---|---|
-| S0 | Correct the framing text: `toolhost.proto:15-16` (comment only), `docs/py/00-overview.md:121`, `:1222`, `docs/py/11-env.md:1769` | `control.rs:3776-3835`, `_host.py:222-248` | `check-editing-discipline`, `check-adr-bookkeeping`; `buf breaking` passes (comment-only change) | Ready on owner acceptance |
+| S0 | Correct the framing text: `toolhost.proto:15-16` (comment only), `docs/py/00-overview.md:121`, `:1222`, `docs/py/11-env.md:1769` | `control.rs:3776-3835`, `_host.py:222-248` | `check-editing-discipline`, `check-adr-bookkeeping`; `buf breaking` passes (comment-only change) | Done 2026-12-07 (docs and comment only) |
 | S1 | Emit the compiled descriptor set from `crates/proto/build.rs` (it already holds `fds`, `build.rs:49`) | `build.rs:49-65` | `descriptor_set_lists_all_19_files_and_6_services`; `descriptor_set_is_deterministic` | Blocked on O6 (reopens ADR 0069 review item m6) |
 | S2 | A generator step writes the Python stubs for D3 into the build output; a guard fails if generated Python is committed | ADR 0048 `:11`; `requirements.txt:6-8` | `generated_python_is_never_tracked`; `generation_is_byte_identical_on_rerun` | Blocked on O2 (runtime and generator) |
 | S3 | Handshake helper and unary conformance over the daemon's Unix socket | `daemon.rs:400-404`; ADR 0069 Deferred 5 to 7 | `py_client_hello_equal_rev`; `py_client_aborts_when_server_older`; `py_client_refused_below_minimum`; `py_client_respects_64_mib_limit`; streaming tests blocked on the scripted daemon | Blocked on O2, O3 |
@@ -177,10 +177,10 @@ Accepted. S0 may land first; S1 and S2 follow in order, one pull request each, e
 
 ## Status in omp
 
-Status: Not started.
+Status: Partially implemented (S0 only; no client is built).
 
 - No generated Python client, descriptor set export or generator step exists. The SDK's wire is hand-written CONTROL JSON plus the Rust `omp-env` DATA client.
-- Divergence: three documents and one `.proto` comment describe CONTROL as protobuf (see Context (a)).
+- S0 is done: the `toolhost.proto` comment, `docs/py/00-overview.md` (two places) and `docs/py/11-env.md` now state the JSON framing. Other `docs/py` design chapters still say "varint-length-delimited protobuf" (`01-devices.md`, `02-verdicts.md`, `04-placement.md`, `06-policy.md`, `08-context.md`, `10-telemetry.md`, `12-agents.md`, `13-inference.md`, `14-deploy.md`); they were outside S0 and are not corrected.
 - Not verified in this pass: any build, test, wheel, generator or runtime.
 
 ## References
