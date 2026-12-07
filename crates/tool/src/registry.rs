@@ -643,8 +643,8 @@ impl<T> LeafReplacementRegistry<T> {
 		Ok(state.epoch)
 	}
 
-	/// Returns the fence of the last replacement published for \`owner\`, or
-	/// \`None\` before its first one.
+	/// Returns the fence of the last replacement published for `owner`, or
+	/// `None` before its first one.
 	pub fn fence(&self, owner: &LeafOwner) -> Option<LeafVersion> {
 		self.state.read().fences.get(owner).copied()
 	}
