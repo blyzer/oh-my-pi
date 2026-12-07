@@ -28,5 +28,6 @@ strum = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+omp-ast = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }

@@ -320,11 +320,14 @@ async fn run_inner(args: PrintArgs, piped_input: Option<Str>) -> miette::Result<
 	}
 
 	if args.mode == "text" {
-		stdout
-			.write_all(final_response_text(&replica, first_turn, args.print_thoughts).as_bytes())
-			.await
-			.into_diagnostic()?;
-		stdout.flush().await.into_diagnostic()?;
+		let response = final_response_text(&replica, first_turn, args.print_thoughts);
+		if !present_flow_response(&response).await {
+			stdout
+				.write_all(response.as_bytes())
+				.await
+				.into_diagnostic()?;
+			stdout.flush().await.into_diagnostic()?;
+		}
 	}
 
 	session.record_exit(ExitCause::Normal).into_diagnostic()?;
@@ -527,6 +530,42 @@ fn terminal_assistant_message(dom: &Dom, turn: Handle, state: &JsonState) -> ser
 		"timestamp": timestamp,
 		"completedAt": completed_at,
 	})
+}
+
+/// Presents the text response as a Tern `flow` surface when stdout is a Tern
+/// terminal (ADR 0041 phase 4). `false` means nothing was presented, and the
+/// caller prints the text plainly.
+async fn present_flow_response(response: &str) -> bool {
+	use std::io::IsTerminal as _;
+	if response.is_empty() {
+		return false;
+	}
+	let term_program = std::env::var("TERM_PROGRAM").ok();
+	let inside_multiplexer = omp_tui::detect().inside_multiplexer;
+	if !omp_chat::print_flow_wanted(
+		std::io::stdout().is_terminal(),
+		term_program.as_deref(),
+		inside_multiplexer,
+		|name| std::env::var(name).ok(),
+	) {
+		return false;
+	}
+	let (_, probe) = omp_tui::negotiate_async(std::time::Duration::from_millis(120)).await;
+	let Some(hello) = probe.tsp else {
+		return false;
+	};
+	flow_shows_text(&omp_chat::present_print_flow(&mut std::io::stdout().lock(), hello, response))
+}
+
+/// Whether a flow presentation left the response on the terminal, so the plain
+/// text must not follow it. Only a failure before the text frame was written
+/// and flushed whole leaves it unshown: then the text is printed plainly, which
+/// may show it twice, but never loses it.
+fn flow_shows_text(outcome: &Result<(), omp_chat::PrintFlowError>) -> bool {
+	match outcome {
+		Ok(()) | Err(omp_chat::PrintFlowError::Shown(_)) => true,
+		Err(omp_chat::PrintFlowError::NotShown(_)) => false,
+	}
 }
 
 /// Text-mode stdout: the last assistant response across the submitted
@@ -2378,6 +2417,21 @@ mod tests {
 	use tempfile::tempdir;
 
 	use super::*;
+
+	#[test]
+	fn the_plain_text_is_printed_unless_the_flow_already_showed_it() {
+		assert!(flow_shows_text(&Ok(())), "the flow showed the text");
+		let closing = std::io::Error::other("the close failed");
+		assert!(
+			flow_shows_text(&Err(omp_chat::PrintFlowError::Shown(closing))),
+			"the text frame was flushed: printing it again would show it twice"
+		);
+		let frame = std::io::Error::other("the text frame failed");
+		assert!(
+			!flow_shows_text(&Err(omp_chat::PrintFlowError::NotShown(frame))),
+			"the text frame never completed: the plain text is printed"
+		);
+	}
 
 	fn current_turn(session: &omp_session::Session) -> Handle {
 		*session

@@ -14,6 +14,7 @@ pub mod discover;
 pub mod id;
 pub mod model;
 pub mod policy;
+pub mod presets;
 pub mod pricing;
 pub mod provider;
 pub mod resolve;

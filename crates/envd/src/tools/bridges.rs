@@ -175,6 +175,7 @@ where
 	type Update = T::Update;
 
 	const ARGUMENT_SCOPED_EFFECTS: bool = T::ARGUMENT_SCOPED_EFFECTS;
+	const PROJECTS_STREAM_MATCH_TEXT: bool = T::PROJECTS_STREAM_MATCH_TEXT;
 
 	fn spec(&self) -> &ToolSpec {
 		self.inner.spec()

@@ -85,6 +85,9 @@ pub struct ServeOptions {
 	pub server_build:     Str,
 	/// Socket-connection gauge receiving the live accepted-connection count.
 	pub connections:      Option<watch::Sender<usize>>,
+	/// Extra paths the file tools refuse to write, beyond the daemon's own
+	/// protected set: the session's sandbox list (ADR 0072 D5).
+	pub protected_writes: Vec<PathBuf>,
 }
 
 /// An error that prevents the document authority from starting or serving its
@@ -240,7 +243,8 @@ async fn run_with_shutdown(root: PathBuf, transport: Transport, options: ServeOp
 	let config = ServerConfig::new(root)?
 		.with_server_build(options.server_build)
 		.with_project_binaries(options.lsp.project_binaries)
-		.with_workspace_trust(options.workspace_trust);
+		.with_workspace_trust(options.workspace_trust)
+		.extend_protected_writes(&options.protected_writes);
 	let authority_lock = config.try_lock_authority()?;
 	let environment = Environment::new(config)?;
 	if options.lsp.enabled {
@@ -851,6 +855,7 @@ mod tests {
 				claude_plugins:   Arc::default(),
 				workspace_trust:  WorkspaceTrust::Untrusted,
 				shutdown:         Some(task_shutdown),
+				protected_writes: Vec::new(),
 				server_build:     Str::default(),
 				connections:      None,
 			})
@@ -891,6 +896,7 @@ mod tests {
 			claude_plugins:   Arc::default(),
 			workspace_trust:  WorkspaceTrust::Untrusted,
 			shutdown:         Some(shutdown.clone()),
+			protected_writes: Vec::new(),
 			server_build:     sf!("test-build"),
 			connections:      Some(connection_tx),
 		}));
@@ -950,6 +956,7 @@ mod tests {
 			claude_plugins:   Arc::default(),
 			workspace_trust:  WorkspaceTrust::Untrusted,
 			shutdown:         Some(shutdown.clone()),
+			protected_writes: Vec::new(),
 			server_build:     Str::default(),
 			connections:      Some(connection_tx),
 		}));
@@ -982,6 +989,78 @@ mod tests {
 		})
 		.await
 		.expect("connection gauge update");
+	}
+
+	/// A session's protected paths reach the daemon's own filesystem checks: a
+	/// write the client admits is refused by the daemon under a protected path,
+	/// and an unprotected write still lands (ADR 0072 D5).
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn daemon_refuses_a_write_under_a_session_protected_path() {
+		use omp_tools::{
+			edit::FormatPolicy,
+			write::{PlainWriteRequest, WriteCommitError, WriteDocuments as _},
+		};
+
+		let scratch = TempDir::new().expect("temporary directory");
+		let project = fs::canonicalize(scratch.path())
+			.expect("canonical scratch")
+			.join("project");
+		fs::create_dir_all(project.join("guarded")).expect("guarded folder");
+		let runtime = scratch.path().join("runtime");
+		fs::create_dir(&runtime).expect("runtime directory");
+		let socket = runtime.join("document.sock");
+		let shutdown = CancellationToken::new();
+		let task =
+			tokio::spawn(serve(project.clone(), Transport::Socket(socket.clone()), ServeOptions {
+				lsp_config_paths: Vec::new(),
+				lsp:              NativeLspOptions { enabled: false, ..NativeLspOptions::default() },
+				user_config_root: None,
+				claude_plugins:   Arc::default(),
+				workspace_trust:  WorkspaceTrust::Untrusted,
+				protected_writes: vec![project.join("guarded")],
+				shutdown:         Some(shutdown.clone()),
+				server_build:     sf!("test-build"),
+				connections:      None,
+			}));
+		let host = {
+			let mut attempts = 0;
+			loop {
+				match crate::docs::DocumentHost::connect_uds(&socket).await {
+					Ok(host) => break host,
+					Err(_) if attempts < 500 => {
+						attempts += 1;
+						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+					},
+					Err(error) => panic!("document daemon did not accept connections: {error}"),
+				}
+			}
+		};
+		let request = |path: PathBuf, content: &str| PlainWriteRequest {
+			path:            Str::from(path.to_string_lossy().into_owned()),
+			content:         Str::from(content),
+			format_policy:   FormatPolicy::Disabled,
+			guard_generated: false,
+		};
+		let refused = host
+			.write_plain(request(project.join("guarded/note.txt"), "written"))
+			.await;
+		assert!(
+			matches!(refused, Err(WriteCommitError::Rejected(_))),
+			"the daemon admitted a write under a protected path: {refused:?}"
+		);
+		assert!(!project.join("guarded/note.txt").exists());
+		host
+			.write_plain(request(project.join("open.txt"), "written"))
+			.await
+			.expect("an unprotected write through the daemon");
+		assert_eq!(fs::read(project.join("open.txt")).expect("unprotected file"), b"written");
+		drop(host);
+		shutdown.cancel();
+		task
+			.await
+			.expect("document daemon task")
+			.expect("document daemon result");
 	}
 
 	#[test]

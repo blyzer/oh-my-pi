@@ -579,8 +579,14 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
 	candidates.extend(credential_store_paths(data_dir));
-	if let Ok(config_root) = omp_core::dirs::profile_config_dir(home) {
-		candidates.push(config_root.join("agent/extensions"));
+	// The config root holds `config.cfg`, the agent assets and the cfg scripts
+	// (`~/.o2`, or `OMP_CONFIG_DIR`). The active profile directory sits under
+	// it; both are named so each stays protected when a profile is selected
+	// (ADR 0072 D5). The data directory is outside it by default.
+	candidates.push(omp_core::dirs::config_dir(home));
+	if let Ok(profile_dir) = omp_core::dirs::profile_config_dir(home) {
+		candidates.push(profile_dir.join("agent/extensions"));
+		candidates.push(profile_dir);
 	}
 	let mut paths = candidates
 		.into_iter()
@@ -618,12 +624,14 @@ fn path_digest_spelling(path: &Path) -> Cow<'_, str> {
 
 /// The canonical spelling of a protected location, or its absolute spelling
 /// when no ancestor of it can be canonicalized.
-fn protected_spelling(path: PathBuf) -> PathBuf {
+pub(crate) fn protected_spelling(path: PathBuf) -> PathBuf {
 	canonical_protected_location(&path)
 		.unwrap_or_else(|_| std::path::absolute(&path).unwrap_or(path))
 }
 
-fn host_protected_write_paths() -> Vec<PathBuf> {
+/// The protected write paths of this host, as the sandbox and the file tools
+/// see them (ADR 0072 D5).
+pub fn host_protected_write_paths() -> Vec<PathBuf> {
 	protected_paths_for_host(
 		omp_core::dirs::data_dir(None).ok().as_deref(),
 		omp_core::dirs::home_dir().as_deref(),
@@ -672,6 +680,62 @@ pub fn canonical_protected_location(path: &Path) -> io::Result<PathBuf> {
 			Err(source) => return Err(source),
 		}
 	}
+}
+
+/// A file-tool write refused because its target is, or sits under, a
+/// protected write path (ADR 0072 D5).
+#[derive(Debug, thiserror::Error)]
+pub enum ProtectedWriteError {
+	/// The target resolves into a protected location.
+	#[error("{} is inside the protected location {}", target.display(), protected.display())]
+	Protected {
+		/// The canonical target.
+		target:    PathBuf,
+		/// The protected location that contains it.
+		protected: PathBuf,
+	},
+	/// The target has no canonical spelling, so it cannot be shown to lie
+	/// outside every protected location.
+	#[error("cannot resolve the write target {}", target.display())]
+	Unresolved {
+		/// The target as given.
+		target: PathBuf,
+		/// Why it could not be resolved.
+		#[source]
+		source: io::Error,
+	},
+}
+
+/// Refuses a write whose target is, or sits under, one of `protected`.
+///
+/// Both sides are compared canonically, through the deepest existing folder,
+/// so a symbolic link, a `..` spelling or a protected location created after
+/// the list was built cannot hide the target. Paths are compared by
+/// component, never as string prefixes: `config-sibling` is not under
+/// `config`. The check and the write are separate steps, so a link swapped
+/// in between them is not caught.
+///
+/// # Errors
+///
+/// [`ProtectedWriteError::Protected`] when the target is inside a protected
+/// location, and [`ProtectedWriteError::Unresolved`] when the target cannot
+/// be resolved: an unresolvable target is refused, not admitted.
+pub fn refuse_protected_write(
+	target: &Path,
+	protected: &[PathBuf],
+) -> Result<(), ProtectedWriteError> {
+	if protected.is_empty() {
+		return Ok(());
+	}
+	let canonical = canonical_protected_location(target)
+		.map_err(|source| ProtectedWriteError::Unresolved { target: target.to_path_buf(), source })?;
+	for location in protected {
+		let location = protected_spelling(location.clone());
+		if canonical.starts_with(&location) {
+			return Err(ProtectedWriteError::Protected { target: canonical, protected: location });
+		}
+	}
+	Ok(())
 }
 
 fn validation_error(message: &'static str) -> Str {
@@ -1111,11 +1175,80 @@ mod tests {
 			Ok(inside) => real.join("home-real").join(inside),
 			Err(_) => extension_root,
 		};
-		let mut expected = vec![real.join("data-real/ext"), canonical_extension_root];
+		// The config root and the active profile directory are protected too.
+		let canonical_under_home = |path: PathBuf| match path.strip_prefix(&home) {
+			Ok(inside) => real.join("home-real").join(inside),
+			Err(_) => path,
+		};
+		let config_root = canonical_under_home(omp_core::dirs::config_dir(&home));
+		let profile_dir = canonical_under_home(
+			omp_core::dirs::profile_config_dir(&home).expect("profile config root"),
+		);
+		let mut expected =
+			vec![real.join("data-real/ext"), canonical_extension_root, config_root, profile_dir];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
+		expected.dedup();
 
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
+	}
+
+	/// A write is refused at or under a protected location, through a folder
+	/// link too, but not in a sibling whose name shares the prefix; a target
+	/// that cannot be resolved is refused (ADR 0072 D5).
+	#[cfg(unix)]
+	#[test]
+	fn protected_writes_are_refused_by_component_and_through_links() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		let protected = real.join("config");
+		fs::create_dir(&protected).expect("protected folder");
+		fs::create_dir(real.join("config-sibling")).expect("sibling folder");
+		std::os::unix::fs::symlink(&protected, real.join("alias")).expect("folder link");
+		let list = [protected.clone()];
+		for target in [
+			protected.clone(),
+			protected.join("new/config.cfg"),
+			real.join("alias/config.cfg"),
+			real.join("config-sibling/../config/config.cfg"),
+		] {
+			assert!(
+				matches!(
+					refuse_protected_write(&target, &list),
+					Err(ProtectedWriteError::Protected { .. })
+				),
+				"{target:?} was not refused"
+			);
+		}
+		assert!(matches!(
+			refuse_protected_write(&real.join("missing/../config/config.cfg"), &list),
+			Err(ProtectedWriteError::Unresolved { .. })
+		));
+		refuse_protected_write(&real.join("config-sibling/config.cfg"), &list)
+			.expect("a sibling stays writable");
+		refuse_protected_write(&protected.join("config.cfg"), &[]).expect("nothing is protected");
+	}
+
+	/// The config root (`config.cfg`, agent assets, cfg scripts) is a protected
+	/// write path with or without a data directory override, so sandboxed shell
+	/// writes and the file tools both see it as protected (ADR 0072 D5).
+	#[cfg(unix)]
+	#[test]
+	fn the_config_root_is_a_protected_write_path() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		let home = real.join("home");
+		let data_dir = real.join("data");
+		let protected = protected_write_paths(&data_dir, &home);
+		let config_root = protected_spelling(omp_core::dirs::config_dir(&home));
+		assert!(protected.contains(&config_root), "{protected:?} lacks {config_root:?}");
+		// It is a directory above the extension root, not a sibling of it.
+		assert!(
+			protected
+				.iter()
+				.any(|path| path != &config_root && path.starts_with(&config_root)),
+			"the extension root sits under the config root: {protected:?}"
+		);
 	}
 
 	/// Two spellings of one location collapse to a single protected path.
@@ -1140,7 +1273,8 @@ mod tests {
 		// The store resolves to the extension root, so both candidates name it.
 		symlink(&extension_root, data_dir.join("ext")).expect("store link");
 
-		let mut expected = vec![extension_root];
+		// The config root contains the extension root, so it is one more entry.
+		let mut expected = vec![extension_root, omp_core::dirs::config_dir(&home)];
 		expected.extend(credential_store_paths(&data_dir));
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);

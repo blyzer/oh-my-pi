@@ -732,7 +732,8 @@ impl BankStore {
 		{
 			let mut statement = transaction.prepare(
 				"INSERT OR IGNORE INTO facts(fact_id, session_id, subject, predicate, object, \
-				 timestamp, source_memory_id, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+				 timestamp, source_memory_id, confidence, valid_until) VALUES (?1, ?2, ?3, ?4, ?5, \
+				 ?6, ?7, ?8, ?9)",
 			)?;
 			for fact in facts {
 				inserted += statement.execute(params![
@@ -744,6 +745,7 @@ impl BankStore {
 					fact.timestamp,
 					fact.source_memory_id,
 					fact.confidence.clamp(0.0, 1.0),
+					fact.valid_until,
 				])?;
 			}
 		}
@@ -822,8 +824,25 @@ impl BankStore {
 		self.search_fts("fts_episodes", "episodic_memory", MemoryTier::Episodic, query, limit)
 	}
 
-	/// FTS-ranked immutable extracted facts.
+	/// FTS-ranked immutable extracted facts that are still valid now.
+	///
+	/// Expired facts (`valid_until` reached) are hidden from recall only;
+	/// [`Self::get`] still returns them.
 	pub fn search_facts(&self, query: &str, limit: usize) -> Result<Vec<RankedCandidate>> {
+		self.search_facts_at(query, limit, now_millis())
+	}
+
+	/// [`Self::search_facts`] as of `now_ms`, in UTC epoch milliseconds.
+	///
+	/// A fact is expired once `now_ms >= valid_until`. The filter sits in the
+	/// `WHERE` clause, ahead of `LIMIT`, so expired rows never use up result
+	/// slots.
+	pub(crate) fn search_facts_at(
+		&self,
+		query: &str,
+		limit: usize,
+		now_ms: i64,
+	) -> Result<Vec<RankedCandidate>> {
 		let Some(fts_query) = lexical_query(query) else {
 			return Ok(Vec::new());
 		};
@@ -832,10 +851,10 @@ impl BankStore {
 			"SELECT f.fact_id, trim(f.subject || ' ' || f.predicate || ' ' || f.object), \
 			 'mnemopi-extraction', f.session_id, COALESCE(f.timestamp, ''), f.confidence, \
 			 'extracted', 'fact', '{}', NULL, bm25(fts_facts) FROM fts_facts JOIN facts f ON \
-			 f.fact_id = fts_facts.fact_id WHERE fts_facts MATCH ?1 ORDER BY bm25(fts_facts), \
-			 f.fact_id LIMIT ?2",
+			 f.fact_id = fts_facts.fact_id WHERE fts_facts MATCH ?1 AND (f.valid_until IS NULL OR \
+			 f.valid_until > ?3) ORDER BY bm25(fts_facts), f.fact_id LIMIT ?2",
 		)?;
-		let rows = statement.query_map(params![fts_query, limit.clamp(1, 100)], |row| {
+		let rows = statement.query_map(params![fts_query, limit.clamp(1, 100), now_ms], |row| {
 			let rank = row.get::<_, f64>(10)?;
 			let record = row_to_record(row, &self.bank, MemoryTier::Fact)?;
 			let lexical = 1.0 / (1.0 + rank.abs());
@@ -1222,6 +1241,7 @@ impl BankStore {
 			transaction.execute_batch(RESET_REBUILDABLE_INDEXES)?;
 		}
 		transaction.execute_batch(SCHEMA)?;
+		add_missing_fact_columns(&transaction)?;
 		normalize_authoritative_rows(&transaction)?;
 		if version < SCHEMA_VERSION {
 			transaction.execute_batch(REBUILD_SEARCH_INDEXES)?;
@@ -1370,6 +1390,15 @@ fn add_column_if_missing(
 	Ok(())
 }
 
+/// Adds the additive `facts` columns on every open.
+///
+/// They are nullable, so they do not bump [`SCHEMA_VERSION`]: a bump drops
+/// `memory_embeddings` and the graph tables, and locks older binaries out of
+/// the bank, neither of which an added column needs.
+fn add_missing_fact_columns(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+	add_column_if_missing(transaction, "facts", "valid_until", "INTEGER")
+}
+
 /// Immutable extracted fact projection.
 pub struct NewFact<'a> {
 	/// Stable fact identifier.
@@ -1388,6 +1417,9 @@ pub struct NewFact<'a> {
 	pub source_memory_id: &'a str,
 	/// Extraction confidence.
 	pub confidence:       f64,
+	/// Exclusive end of validity in UTC epoch milliseconds; `None` never
+	/// expires. Recall hides the fact from this instant on.
+	pub valid_until:      Option<i64>,
 }
 /// Rebuildable graph fact.
 pub struct GraphTriple<'a> {
@@ -1547,6 +1579,11 @@ fn new_memory_id(bank: &str, session: &str, content: &str) -> Str {
 
 fn utc_timestamp() -> String {
 	jiff::Timestamp::now().to_string()
+}
+
+/// Current UTC time in epoch milliseconds.
+fn now_millis() -> i64 {
+	jiff::Timestamp::now().as_millisecond()
 }
 
 fn unix_millis() -> Result<u128> {
@@ -1745,7 +1782,8 @@ CREATE TABLE IF NOT EXISTS facts (
 	object TEXT NOT NULL,
 	timestamp TEXT,
 	source_memory_id TEXT,
-	confidence REAL NOT NULL DEFAULT 1.0
+	confidence REAL NOT NULL DEFAULT 1.0,
+	valid_until INTEGER
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_facts USING fts5(fact_id UNINDEXED, content);
 CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
@@ -1885,6 +1923,7 @@ mod tests {
 				timestamp:        None,
 				source_memory_id: "stale",
 				confidence:       1.0,
+				valid_until:      None,
 			}])
 			.expect("save linked fact");
 		let generation = store.generations().expect("generation").durable;
@@ -2106,5 +2145,192 @@ mod tests {
 			seen += page.len();
 		}
 		assert_eq!(seen, 1_005);
+	}
+
+	fn expiring_fact<'a>(id: &'a str, object: &'a str, valid_until: Option<i64>) -> NewFact<'a> {
+		NewFact {
+			fact_id: id,
+			session_id: "session",
+			subject: "project",
+			predicate: "uses",
+			object,
+			timestamp: None,
+			source_memory_id: "memory",
+			confidence: 0.9,
+			valid_until,
+		}
+	}
+
+	fn visible_fact_ids(candidates: &[RankedCandidate]) -> Vec<String> {
+		let mut ids = candidates
+			.iter()
+			.map(|candidate| candidate.record.id.as_str().to_owned())
+			.collect::<Vec<_>>();
+		ids.sort();
+		ids
+	}
+
+	fn facts_column_count(store: &BankStore, column: &str) -> i64 {
+		store
+			.connection()
+			.query_row(
+				"SELECT COUNT(*) FROM pragma_table_info('facts') WHERE name = ?1",
+				[column],
+				|row| row.get::<_, i64>(0),
+			)
+			.expect("column count")
+	}
+
+	#[test]
+	fn recall_hides_expired_facts_and_keeps_the_rest() {
+		let store = store(10, 24);
+		store
+			.save_extracted_facts(&[
+				expiring_fact("fact-perpetual", "alpha perpetual", None),
+				expiring_fact("fact-future", "alpha future", Some(2_000)),
+				expiring_fact("fact-boundary", "alpha boundary", Some(1_000)),
+				expiring_fact("fact-past", "alpha past", Some(500)),
+			])
+			.expect("save facts");
+
+		let visible = store
+			.search_facts_at("alpha", 10, 1_000)
+			.expect("recall at 1000");
+		assert_eq!(visible_fact_ids(&visible), ["fact-future", "fact-perpetual"]);
+		let earlier = store
+			.search_facts_at("alpha", 10, 400)
+			.expect("recall at 400");
+		assert_eq!(earlier.len(), 4, "nothing has expired yet at 400");
+	}
+
+	#[test]
+	fn expired_facts_do_not_use_up_the_result_limit() {
+		let store = store(10, 24);
+		let expired_ids = (0..6)
+			.map(|index| format!("fact-expired-{index}"))
+			.collect::<Vec<_>>();
+		let mut facts = expired_ids
+			.iter()
+			.map(|id| expiring_fact(id, "beta", Some(1)))
+			.collect::<Vec<_>>();
+		facts.push(expiring_fact("fact-live-a", "beta", None));
+		facts.push(expiring_fact("fact-live-b", "beta", None));
+		store.save_extracted_facts(&facts).expect("save facts");
+
+		let visible = store.search_facts_at("beta", 2, 1_000).expect("recall");
+		assert_eq!(visible_fact_ids(&visible), ["fact-live-a", "fact-live-b"]);
+	}
+
+	#[test]
+	fn reading_by_id_still_returns_expired_facts() {
+		let store = store(10, 24);
+		store
+			.save_extracted_facts(&[expiring_fact("fact-old", "gamma", Some(1))])
+			.expect("save fact");
+
+		assert!(
+			store
+				.search_facts_at("gamma", 10, 1_000)
+				.expect("recall")
+				.is_empty()
+		);
+		let record = store
+			.get("fact-old")
+			.expect("lookup")
+			.expect("an expired fact stays readable by id");
+		assert_eq!(record.id, "fact-old");
+	}
+
+	#[test]
+	fn an_existing_facts_table_gains_valid_until_without_resetting_indexes() {
+		let root = std::env::temp_dir().join(format!("omp-memory-{}", omp_core::Ulid::generate()));
+		let path = root.join("memory.sqlite3");
+		let open = || {
+			BankStore::open(&path, BankId::configured("test").expect("bank"), root.clone())
+				.expect("store")
+		};
+		let first = open();
+		save(&first, "kept");
+		let generation = first.generations().expect("generation").durable;
+		first
+			.replace_vectors(generation, "test-model", &[VectorEntry {
+				memory_id: "kept",
+				vector:    &[1.0],
+			}])
+			.expect("save vector");
+		first
+			.save_extracted_facts(&[expiring_fact("fact-before", "delta", None)])
+			.expect("save fact");
+		first
+			.connection()
+			.execute("ALTER TABLE facts DROP COLUMN valid_until", [])
+			.expect("simulate a bank written before the column existed");
+		assert_eq!(facts_column_count(&first, "valid_until"), 0);
+		drop(first);
+
+		let reopened = open();
+		assert_eq!(facts_column_count(&reopened, "valid_until"), 1);
+		let embeddings = reopened
+			.connection()
+			.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |row| row.get::<_, i64>(0))
+			.expect("embedding count");
+		assert_eq!(embeddings, 1, "an additive column must not reset rebuildable indexes");
+		let before = reopened
+			.search_facts_at("delta", 10, 1_000)
+			.expect("recall");
+		assert_eq!(visible_fact_ids(&before), ["fact-before"]);
+
+		reopened
+			.save_extracted_facts(&[expiring_fact("fact-after", "delta", Some(1))])
+			.expect("save with the restored column");
+		let after = reopened
+			.search_facts_at("delta", 10, 1_000)
+			.expect("recall");
+		assert_eq!(visible_fact_ids(&after), ["fact-before"]);
+	}
+
+	#[test]
+	fn a_legacy_facts_table_accepts_new_expiring_facts() {
+		let root = std::env::temp_dir().join(format!("omp-memory-{}", omp_core::Ulid::generate()));
+		fs::create_dir_all(&root).expect("root");
+		let path = root.join("mnemopi.db");
+		let connection = Connection::open(&path).expect("legacy database");
+		connection
+			.execute_batch(
+				"CREATE TABLE facts (
+					fact_id TEXT PRIMARY KEY,
+					session_id TEXT NOT NULL,
+					subject TEXT NOT NULL,
+					predicate TEXT NOT NULL,
+					object TEXT NOT NULL,
+					timestamp TEXT,
+					source_msg_id TEXT,
+					confidence REAL
+				);
+				INSERT INTO facts
+					(fact_id, session_id, subject, predicate, object, timestamp, source_msg_id,
+					 confidence)
+				VALUES
+					('legacy-fact', 'session', 'project', 'uses', 'epsilon legacy',
+					 '2026-09-04T12:00:00Z', 'legacy-memory', 0.9);
+				PRAGMA user_version = 0;",
+			)
+			.expect("legacy schema");
+		drop(connection);
+
+		let store = BankStore::open(&path, BankId::configured("default").expect("bank"), root)
+			.expect("migration");
+		store
+			.save_extracted_facts(&[expiring_fact("fact-new", "epsilon new", Some(1))])
+			.expect("a migrated legacy bank accepts new facts");
+
+		let expired = store
+			.search_facts_at("epsilon", 10, 1_000)
+			.expect("recall after expiry");
+		assert_eq!(visible_fact_ids(&expired), ["legacy-fact"]);
+		let earlier = store
+			.search_facts_at("epsilon", 10, 0)
+			.expect("recall before expiry");
+		assert_eq!(visible_fact_ids(&earlier), ["fact-new", "legacy-fact"]);
 	}
 }

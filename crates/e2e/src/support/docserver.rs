@@ -77,6 +77,7 @@ impl DocServerTask {
 				user_config_root: None,
 				claude_plugins: std::sync::Arc::default(),
 				workspace_trust: WorkspaceTrust::Untrusted,
+				protected_writes: Vec::new(),
 				shutdown: None,
 				server_build,
 				connections: None,

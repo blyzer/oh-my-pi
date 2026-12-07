@@ -6,6 +6,7 @@
 
 #![cfg_attr(windows, feature(windows_change_time))]
 
+pub mod anonymize;
 mod component;
 pub mod custom_message;
 pub mod components {

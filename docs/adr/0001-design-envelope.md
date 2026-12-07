@@ -55,8 +55,8 @@ Five consequences follow and bind the rest of the records:
 
 - Multiplexed workspace: journal-first composition in `crates/driver/src/headless/kernel.rs` (`compose_kernel`); joined-system proofs `crates/e2e/tests/p1_doc_race.rs` through `p10_lift_idempotence.rs`.
 - Spectator: `crates/collab` plus `crates/driver/src/collab/{session,observer,admission,registry}.rs`; `crates/e2e/tests/p11_collab_spectator.rs` proves convergence and no viewer mutation through the in-process `omp_collab::test_relay`. The production relay is the hosted one; no relay server ships in the tree.
-- Remote driver: only stdio `omp rpc` / `omp acp` exist. No `omp.session.v1` proto, no `omp attach`, and `omp_rpc::server_tls` has no caller outside `crates/rpc` (0039 phases R1-R4 open).
-- Factory: no `crates/fleet`; `crates/driver/src/adw` has no journal references and `crates/adw/src/lib.rs` leaves durability to the caller, consistent with the 0039 inventory (transitions not journaled, no resume).
+- Remote driver: `omp rpc` / `omp acp` over stdio, plus a local owner socket (`omp.session.v1`, `crates/proto/proto/omp/session/v1/session.proto`) with read-only `omp attach --observe`, also over an SSH forward (`omp attach --via`, `crates/app/src/attach_cmd.rs`). `omp_rpc::server_tls` still has no caller outside `crates/rpc`, so there is no network (TLS) listener (0039 phases R3b and R4 open). Amended 2026-12-06.
+- Factory: no `crates/fleet`. ADW journals its run (`RunRecord::{Start,Uncertain,Halt,Done}`, `crates/driver/src/adw/mod.rs`) and resumes from the journal (`crates/driver/src/adw/resume.rs`); `crates/adw/src/lib.rs` itself leaves durability to the caller. Amended 2026-12-06 against `omp2` at `a8a081e99c`. The 0039 inventory row (`0039:37`, "not journaled, no resume") is stale and is left to its own slice.
 - The prior note cited `PLAN.md` for the final P7 rerun. `PLAN.md` is gitignored and absent from a clean clone, so that claim cannot be checked here.
 
 ## References

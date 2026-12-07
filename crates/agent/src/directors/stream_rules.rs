@@ -468,6 +468,292 @@ fn has_path(rule: &CompiledRule, paths: &[Str], tool: &str) -> bool {
 	})
 }
 
+/// One decoded piece of a JSON string value. `ends_string` marks the chunk that
+/// closes it.
+pub(crate) struct JsonStringChunk<'a> {
+	pub text:        &'a str,
+	pub ends_string: bool,
+}
+
+/// Container nesting the streaming decoder tracks; deeper input fails open.
+const JSON_MAX_DEPTH: u32 = 64;
+
+/// Incremental decoder for JSON string values streamed as tool arguments.
+///
+/// Its state is bounded: container nesting as a bit stack, the key/value
+/// position, the open escape, a pending high surrogate, and at most three bytes
+/// of a split UTF-8 scalar. Object keys are tracked but never emitted, so only
+/// the values that `collect_json_strings` visits are reported. Malformed input
+/// or nesting deeper than `JSON_MAX_DEPTH` poisons the decoder: it emits
+/// nothing further, and the call-ready check decides the call.
+#[derive(Default)]
+pub(crate) struct StreamingJsonStrings {
+	depth:      u32,
+	objects:    u64,
+	expect_key: bool,
+	in_string:  bool,
+	string_key: bool,
+	escape:     Escape,
+	high:       Option<u16>,
+	carry:      [u8; 3],
+	carry_len:  usize,
+	poisoned:   bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Escape {
+	#[default]
+	None,
+	Start,
+	Unicode {
+		value:  u16,
+		digits: u8,
+	},
+}
+
+impl StreamingJsonStrings {
+	pub(crate) fn push(&mut self, bytes: &[u8], sink: &mut impl FnMut(JsonStringChunk<'_>)) {
+		let mut index = 0;
+		while index < bytes.len() && !self.poisoned {
+			if self.in_string {
+				index = self.push_string(bytes, index, sink);
+			} else {
+				if self.push_structure(bytes[index]).is_err() {
+					self.poisoned = true;
+				}
+				index += 1;
+			}
+		}
+	}
+
+	fn push_structure(&mut self, byte: u8) -> Result<(), ()> {
+		match byte {
+			b'"' => {
+				self.in_string = true;
+				self.string_key = self.expect_key && self.in_object();
+				self.expect_key = false;
+			},
+			b'{' => self.enter(true)?,
+			b'[' => self.enter(false)?,
+			b'}' => {
+				if !self.in_object() {
+					return Err(());
+				}
+				self.leave();
+			},
+			b']' => {
+				if self.in_object() {
+					return Err(());
+				}
+				self.leave();
+			},
+			b',' => self.expect_key = self.in_object(),
+			b':' => self.expect_key = false,
+			_ => {},
+		}
+		Ok(())
+	}
+
+	/// Consumes bytes of one string; returns the index after the consumed bytes.
+	fn push_string(
+		&mut self,
+		bytes: &[u8],
+		index: usize,
+		sink: &mut impl FnMut(JsonStringChunk<'_>),
+	) -> usize {
+		if self.escape != Escape::None {
+			if self.step_escape(bytes[index], sink).is_err() {
+				self.poisoned = true;
+			}
+			return index + 1;
+		}
+		let end = bytes[index..]
+			.iter()
+			.position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+			.map_or(bytes.len(), |offset| index + offset);
+		if end > index && self.emit_plain(&bytes[index..end], sink).is_err() {
+			self.poisoned = true;
+			return bytes.len();
+		}
+		if end == bytes.len() {
+			return end;
+		}
+		let result = match bytes[end] {
+			b'"' => self.close_string(sink),
+			b'\\' => self.begin_escape(),
+			_ => Err(()),
+		};
+		if result.is_err() {
+			self.poisoned = true;
+		}
+		end + 1
+	}
+
+	const fn in_object(&self) -> bool {
+		self.depth > 0 && (self.objects >> (self.depth - 1)) & 1 == 1
+	}
+
+	fn enter(&mut self, object: bool) -> Result<(), ()> {
+		if self.depth == JSON_MAX_DEPTH {
+			return Err(());
+		}
+		self.objects = (self.objects & !(1 << self.depth)) | (u64::from(object) << self.depth);
+		self.depth += 1;
+		self.expect_key = object;
+		Ok(())
+	}
+
+	const fn leave(&mut self) {
+		self.depth = self.depth.saturating_sub(1);
+		self.expect_key = false;
+	}
+
+	fn emit_plain(
+		&mut self,
+		run: &[u8],
+		sink: &mut impl FnMut(JsonStringChunk<'_>),
+	) -> Result<(), ()> {
+		if self.high.is_some() {
+			return Err(());
+		}
+		let mut joined = Vec::new();
+		let data: &[u8] = if self.carry_len == 0 {
+			run
+		} else {
+			joined.extend_from_slice(&self.carry[..self.carry_len]);
+			joined.extend_from_slice(run);
+			self.carry_len = 0;
+			&joined
+		};
+		let valid = match std::str::from_utf8(data) {
+			Ok(_) => data.len(),
+			Err(error) => {
+				if error.error_len().is_some() {
+					return Err(());
+				}
+				let valid = error.valid_up_to();
+				let tail = &data[valid..];
+				self.carry[..tail.len()].copy_from_slice(tail);
+				self.carry_len = tail.len();
+				valid
+			},
+		};
+		if let Ok(text) = std::str::from_utf8(&data[..valid])
+			&& !self.string_key
+			&& !text.is_empty()
+		{
+			sink(JsonStringChunk { text, ends_string: false });
+		}
+		Ok(())
+	}
+
+	const fn begin_escape(&mut self) -> Result<(), ()> {
+		if self.carry_len != 0 {
+			return Err(());
+		}
+		self.escape = Escape::Start;
+		Ok(())
+	}
+
+	fn close_string(&mut self, sink: &mut impl FnMut(JsonStringChunk<'_>)) -> Result<(), ()> {
+		if self.carry_len != 0 || self.high.is_some() {
+			return Err(());
+		}
+		self.in_string = false;
+		if !self.string_key {
+			sink(JsonStringChunk { text: "", ends_string: true });
+		}
+		self.string_key = false;
+		Ok(())
+	}
+
+	fn emit_char(&self, ch: char, sink: &mut impl FnMut(JsonStringChunk<'_>)) {
+		if self.string_key {
+			return;
+		}
+		let mut buffer = [0; 4];
+		let text: &str = ch.encode_utf8(&mut buffer);
+		sink(JsonStringChunk { text, ends_string: false });
+	}
+
+	fn step_escape(
+		&mut self,
+		byte: u8,
+		sink: &mut impl FnMut(JsonStringChunk<'_>),
+	) -> Result<(), ()> {
+		match self.escape {
+			Escape::None => Err(()),
+			Escape::Start => {
+				let ch = match byte {
+					b'"' => '"',
+					b'\\' => '\\',
+					b'/' => '/',
+					b'b' => '\u{8}',
+					b'f' => '\u{c}',
+					b'n' => '\n',
+					b'r' => '\r',
+					b't' => '\t',
+					b'u' => {
+						self.escape = Escape::Unicode { value: 0, digits: 0 };
+						return Ok(());
+					},
+					_ => return Err(()),
+				};
+				if self.high.is_some() {
+					return Err(());
+				}
+				self.escape = Escape::None;
+				self.emit_char(ch, sink);
+				Ok(())
+			},
+			Escape::Unicode { value, digits } => {
+				let nibble = match byte {
+					b'0'..=b'9' => byte - b'0',
+					b'a'..=b'f' => byte - b'a' + 10,
+					b'A'..=b'F' => byte - b'A' + 10,
+					_ => return Err(()),
+				};
+				let value = (value << 4) | u16::from(nibble);
+				if digits < 3 {
+					self.escape = Escape::Unicode { value, digits: digits + 1 };
+					return Ok(());
+				}
+				self.escape = Escape::None;
+				self.finish_unicode(value, sink)
+			},
+		}
+	}
+
+	fn finish_unicode(
+		&mut self,
+		value: u16,
+		sink: &mut impl FnMut(JsonStringChunk<'_>),
+	) -> Result<(), ()> {
+		let ch = match value {
+			0xd800..=0xdbff => {
+				if self.high.is_some() {
+					return Err(());
+				}
+				self.high = Some(value);
+				return Ok(());
+			},
+			0xdc00..=0xdfff => {
+				let high = self.high.take().ok_or(())?;
+				let code = 0x10000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(value) - 0xdc00);
+				char::from_u32(code).ok_or(())?
+			},
+			_ => {
+				if self.high.is_some() {
+					return Err(());
+				}
+				char::from_u32(u32::from(value)).ok_or(())?
+			},
+		};
+		self.emit_char(ch, sink);
+		Ok(())
+	}
+}
+
 fn collect_json_strings<'a>(value: &'a serde_json::Value, visit: &mut impl FnMut(&'a str)) {
 	match value {
 		serde_json::Value::String(text) => visit(text),
@@ -741,6 +1027,16 @@ struct Watch {
 	/// text/thinking matches, durably staged under the `pending` state key
 	/// and delivered at the next yield or request instead of this turn.
 	pending:          Str,
+	/// Per-call incremental decoders for streamed tool arguments, keyed by call
+	/// index.
+	tool_json:        omp_core::FastHashMap<u32, ToolJson>,
+}
+
+/// Streamed-argument state of one tool call.
+#[derive(Default)]
+struct ToolJson {
+	decoder: StreamingJsonStrings,
+	values:  u32,
 }
 
 impl Drop for Watch {
@@ -769,7 +1065,42 @@ impl Watch {
 			context,
 			response_ordinal,
 			pending,
+			tool_json: omp_core::FastHashMap::default(),
 		}
+	}
+
+	/// Feeds one streamed tool-argument fragment through the decoder. Each
+	/// decoded value string is matched with the same key scheme as text, so a
+	/// pattern inside an argument value interrupts before `call_ready`. Paths
+	/// are unknown mid-stream, so path-gated rules wait for `call_ready`. A
+	/// poisoned decoder emits nothing and leaves the call to `call_ready`.
+	fn tool_fragment(
+		&mut self,
+		index: u32,
+		source: StreamSource<'_>,
+		bytes: &[u8],
+	) -> StreamVerdict {
+		let mut state = self.tool_json.remove(&index).unwrap_or_default();
+		let mut verdict = StreamVerdict::Pass;
+		state
+			.decoder
+			.push(bytes, &mut |chunk: JsonStringChunk<'_>| {
+				if !matches!(verdict, StreamVerdict::Pass) {
+					return;
+				}
+				let key = (3, index, state.values);
+				if !chunk.text.is_empty() {
+					verdict = self.scan(key, chunk.text.as_bytes(), source, &[]);
+				}
+				if chunk.ends_string {
+					if matches!(verdict, StreamVerdict::Pass) {
+						verdict = self.finish(key, source, &[]);
+					}
+					state.values += 1;
+				}
+			});
+		self.tool_json.insert(index, state);
+		verdict
 	}
 
 	fn scan(
@@ -996,8 +1327,8 @@ impl Watch {
 
 impl StreamWatch for Watch {
 	fn fragment(&mut self, fragment: StreamFragment<'_>) -> StreamVerdict {
-		if matches!(fragment.source, StreamSource::ToolArgs { .. }) {
-			return StreamVerdict::Pass;
+		if let StreamSource::ToolArgs { .. } = fragment.source {
+			return self.tool_fragment(fragment.index, fragment.source, fragment.bytes);
 		}
 		let key = match fragment.source {
 			StreamSource::Text => (0, fragment.index, 0),
@@ -1016,6 +1347,7 @@ impl StreamWatch for Watch {
 	}
 
 	fn call_ready(&mut self, index: u32, call: &ToolCall) -> StreamVerdict {
+		self.tool_json.remove(&index);
 		let mut values = Vec::new();
 		collect_json_strings(call.arguments.as_value(), &mut |value| values.push(value));
 		self.call_ready_values(index, call, &values)
@@ -1027,6 +1359,7 @@ impl StreamWatch for Watch {
 		call: &ToolCall,
 		match_text: Option<&[omp_tool::StreamMatchText]>,
 	) -> StreamVerdict {
+		self.tool_json.remove(&index);
 		let Some(match_text) = match_text else {
 			return self.call_ready(index, call);
 		};
@@ -1101,6 +1434,52 @@ mod tests {
 
 	fn fragment<'a>(index: u32, source: StreamSource<'a>, text: &'a [u8]) -> StreamFragment<'a> {
 		StreamFragment { index, source, bytes: text }
+	}
+
+	#[test]
+	fn json_string_decoder_is_invariant_under_fragment_splits() {
+		let documents = [
+			r#"["line\nnext","quote\"here","slash\\end"]"#,
+			r#"["\u0041\u03a9","\uD83D\uDE00","prefix\uD834\uDD1Esuffix"]"#,
+		];
+		let mut seed = 0x1234_5678_u32;
+		for document in documents {
+			let expected: Vec<String> = serde_json::from_str(document).unwrap();
+			for _ in 0..256 {
+				let mut decoder = StreamingJsonStrings::default();
+				let mut actual = Vec::new();
+				let mut current = String::new();
+				let bytes = document.as_bytes();
+				let mut offset = 0;
+				while offset < bytes.len() {
+					seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+					let end = (offset + 1 + (seed as usize % 7)).min(bytes.len());
+					decoder.push(&bytes[offset..end], &mut |chunk| {
+						current.push_str(chunk.text);
+						if chunk.ends_string {
+							actual.push(std::mem::take(&mut current));
+						}
+					});
+					offset = end;
+				}
+				assert_eq!(actual, expected, "document: {document}");
+			}
+		}
+	}
+
+	#[test]
+	fn tool_argument_pattern_interrupts_before_call_ready() {
+		// `bash` declares no authored-text projection, so its arguments are
+		// matched as they stream; projected tools wait for `call_ready`.
+		let mut watch =
+			make_watch("forbidden", &["tool:bash"], &[], None, StreamRuleContext::Discard);
+		let source = StreamSource::ToolArgs { call_id: "call-1", tool: "bash" };
+		assert!(matches!(
+			watch.fragment(fragment(0, source, br#"{"command":"forbid"#)),
+			StreamVerdict::Pass
+		));
+		let verdict = watch.fragment(fragment(0, source, br"den "));
+		assert!(matches!(verdict, StreamVerdict::Interrupt(_)), "must interrupt before call_ready");
 	}
 
 	#[test]

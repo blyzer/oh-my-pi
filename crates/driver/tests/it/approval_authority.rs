@@ -15,8 +15,6 @@
 //! environment names for it, and a session grant for one host never covers
 //! another. A command the daemon runs reaches the model with its own output.
 
-mod support;
-
 use std::{
 	future::ready,
 	path::{Path, PathBuf},
@@ -47,6 +45,8 @@ use omp_envd::{
 use omp_ext::workspace_trust::WorkspaceTrust;
 use omp_journal::kind;
 use omp_session::{ComponentRegistry, Session};
+
+use crate::support;
 
 /// One scripted tool call, then a closing text turn, for every turn the
 /// kernel runs: turn `n` calls `call-n`. `write` declares document write

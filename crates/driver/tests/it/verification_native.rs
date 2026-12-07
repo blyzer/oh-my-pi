@@ -99,8 +99,11 @@ impl Fixture {
 			 \"0.1.0\"\n",
 		)
 		.unwrap();
-		fs::write(root.join("rust-toolchain.toml"), include_bytes!("../../../rust-toolchain.toml"))
-			.unwrap();
+		fs::write(
+			root.join("rust-toolchain.toml"),
+			include_bytes!("../../../../rust-toolchain.toml"),
+		)
+		.unwrap();
 		fs::write(root.join("justfile"), JUSTFILE).unwrap();
 		fs::write(root.join("src/lib.rs"), PASSING_SOURCE).unwrap();
 		fs::write(root.join("build.rs"), CONTROL_PROBE).unwrap();

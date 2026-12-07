@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "source_digest": "90f043e98fb82386141746e7f17b0e6681b72e70a9ba7ceff61827f88c02c4e7",
+  "source_digest": "44608ff50ed295e582523afb328a3721658d6952d1f2eb718635bc2c063c5285",
   "inputs": [
     {
       "id": "catalog.models.compressed.v1",
@@ -71,7 +71,7 @@
     {
       "id": "catalog.providers.source.v1",
       "path": "fixtures/llm-oracle/catalog/providers.toml",
-      "sha256": "2573387ba23f6c97fe2053c8ad94530fbb45c7edfd79ef2b83cd7d2b284e3e8b",
+      "sha256": "a2fe8988a541d290b7617fc0242d58ef664291f6e5ff949eeee254b413dbd4d3",
       "source": "oracle:catalog.providers.source.v1"
     },
     {

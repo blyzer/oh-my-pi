@@ -161,6 +161,15 @@ A fourth update came with PRs #758 and #759: `buildbuddy` can now declare effect
 - Which approvals and which sandbox apply to a command an extension runs through `env.exec` (ADR 0028).
 - Whether the `"*"` request path and `--yes` are reachable in the shipped CLI for a sandboxed install. I read the function, not a run.
 
+## Status in omp
+
+Updated 2026-12-03 (S0, docs only; no decision above changes).
+
+- **Done, S0 (docs).** The 2026-08-19 "ship no sandbox enforcement; extensions are not a security boundary; isolation waits for VM-grade work" rulings now carry a dated note saying they are superseded for extension workers by ADR 0075 D12 and the kernel profile (O1). The notes are in `docs/py/00-overview.md` (open questions 1 and 4), `docs/py/06-policy.md` (open questions 1 and 3) and `docs/py/11-env.md` (open questions 6 and 8). The old text stays visible. The notes also say what still holds: the DATA socket alone does not stop `import os`; the profile limits what a process can reach, not whether it can start one (item 3); Windows cannot start a sandboxed worker; D12 is proved on macOS Seatbelt only.
+- **Recorded, O9.** `env.net.fetch` and `env.net` both stay in manifests for now. Nothing in the docs or code changed for it.
+- **Not done in S0.** Aligning the remaining document names with the code's; the three manifests that still do not parse; the effect half of the network grant for `remote-approve`; the `approvals.decide` capability. The last three are code or manifest work, not docs. `docs/py/06-policy.md` open questions 2 and 4 (egress, Windows) are not amended: they make different claims from the ruling O1 answered.
+- **Not started.** S1 to S5.
+
 ## References
 
 - ADR 0075, extension credential host placement (D12, S2).

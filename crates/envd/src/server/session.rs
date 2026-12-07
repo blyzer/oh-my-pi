@@ -349,6 +349,7 @@ impl EnvServer {
 			blobs.store().clone(),
 		)?;
 		let (mut host_settings, shell_settings, sandbox_settings) = execution_settings(con, &[]);
+		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
 		#[cfg(feature = "cap-browser")]
 		let browser_settings = BrowserSettings::from_con(con);
 		host_settings.tools = host_settings.tools.with_workspace_trust(workspace_trust);
@@ -566,6 +567,7 @@ impl EnvServer {
 			user_config_root: Some(document_user_config_root()?),
 			claude_plugins: Arc::clone(&bridges.content.claude_plugins),
 			workspace_trust,
+			protected_writes: protected_write_paths.clone(),
 		};
 		let server_build = Str::from(omp_env::build_id::current());
 		let (documents, mut document_authority) = connect_or_start_docserver(
@@ -698,6 +700,7 @@ impl EnvServer {
 		)?;
 		let (mut host_settings, shell_settings, sandbox_settings) =
 			execution_settings(con, &protected_write_paths);
+		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
 		#[cfg(feature = "cap-browser")]
 		let browser_settings = BrowserSettings::from_con(con);
 		let enforced = crate::daemon_policy::of(
