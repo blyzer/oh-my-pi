@@ -96,11 +96,10 @@ pub fn runs_user_extension_hosts(proof: &str) -> Result<bool> {
 		let hosted_opt_in = env::var(HOSTED_LOOPBACK_SKIP_ENV).is_ok_and(|value| value == "1");
 		if skips_probe_failure(failure, hosted_opt_in) {
 			eprintln!(
-				"{proof} NOT EXERCISED on this runner: the {backend:?} probe was refused with `{}`, a \
-				 runner limit on loopback in a new network namespace (ADR 0075). The hosted CI job \
-				 accepts that limit; BuildBuddy's remote-p9-linux-gates run with Bubblewrap is the \
-				 evidence for this proof.",
-				BWRAP_LOOPBACK_REFUSAL
+				"{proof} NOT EXERCISED on this runner: the {backend:?} probe was refused with \
+				 `{BWRAP_LOOPBACK_REFUSAL}`, a runner limit on loopback in a new network namespace \
+				 (ADR 0075). The hosted CI job accepts that limit; BuildBuddy's remote-p9-linux-gates \
+				 run with Bubblewrap is the evidence for this proof."
 			);
 			return Ok(false);
 		}
