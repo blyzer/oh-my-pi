@@ -47,6 +47,7 @@
 use omp_catalog::presets::{AI_MODEL_PRESETS, is_preset_name};
 use omp_con::{Ctx, Kv, Origin, Value};
 use omp_core::Str;
+use thiserror::Error;
 
 use super::{
 	ImportMode, ImportOutcome,
@@ -97,11 +98,13 @@ pub(super) fn plan(
 		let subject = format!("{KEY}.{name} -> {}", AI_MODEL_PRESETS.name());
 		let mapped = match convert(name, preset) {
 			Ok(mapped) => mapped,
-			Err(reason) => {
+			Err(failure) => {
 				plan
 					.entries
 					.push((subject, ImportOutcome::NotMigratable(NotMigratable::ValueRejected)));
-				plan.comments.push(format!("// {KEY}.{name}: {reason}"));
+				plan
+					.comments
+					.push(PresetComment { name: name.clone(), failure }.to_string());
 				continue;
 			},
 		};
@@ -153,15 +156,39 @@ struct Mapped {
 }
 
 /// Maps one v1 preset, or says why it cannot be.
-fn convert(name: &str, preset: &LegacyValue) -> Result<Mapped, String> {
+/// Why one v1 preset cannot become a v2 preset.
+#[derive(Debug, Error)]
+enum ConvertError {
+	#[error("the name must start with a letter, then letters, digits, `-` or `_`")]
+	BadName,
+	#[error("it is not a mapping")]
+	NotAMapping,
+	#[error("`modelRoles` is missing or not a mapping")]
+	RolesMissing,
+	#[error("role `{role}` is not a model selector")]
+	RoleNotSelector { role: String },
+	#[error("`defaultThinkingLevel` is not a thinking level")]
+	ThinkingLevel,
+}
+
+/// The comment line that keeps an unmappable v1 preset visible in `config.cfg`.
+#[derive(Debug, Error)]
+#[error("// modelPresets.{name}: {failure}")]
+struct PresetComment {
+	name:    Str,
+	#[source]
+	failure: ConvertError,
+}
+
+fn convert(name: &str, preset: &LegacyValue) -> Result<Mapped, ConvertError> {
 	if !is_preset_name(name) {
-		return Err("the name must start with a letter, then letters, digits, `-` or `_`".to_owned());
+		return Err(ConvertError::BadName);
 	}
 	let LegacyValue::Map(fields) = preset else {
-		return Err("it is not a mapping".to_owned());
+		return Err(ConvertError::NotAMapping);
 	};
 	let Some(LegacyValue::Map(roles)) = fields.get("modelRoles") else {
-		return Err("`modelRoles` is missing or not a mapping".to_owned());
+		return Err(ConvertError::RolesMissing);
 	};
 	let mut role_values = Vec::with_capacity(roles.iter().len());
 	for (role, selector) in roles.iter() {
@@ -169,7 +196,7 @@ fn convert(name: &str, preset: &LegacyValue) -> Result<Mapped, String> {
 			Some(selector) if !selector.trim().is_empty() => {
 				role_values.push((role.clone(), Value::Str(Str::from(selector))));
 			},
-			_ => return Err(format!("role `{role}` is not a model selector")),
+			_ => return Err(ConvertError::RoleNotSelector { role: role.clone() }),
 		}
 	}
 	let mut parts = vec![(Str::new_static("roles"), Value::Kv(Kv(role_values)))];
@@ -181,7 +208,7 @@ fn convert(name: &str, preset: &LegacyValue) -> Result<Mapped, String> {
 			Some(level) if EFFORTS.contains(&level) => {
 				parts.push((Str::new_static("thinking"), Value::Str(Str::from(level))));
 			},
-			_ => return Err("`defaultThinkingLevel` is not a thinking level".to_owned()),
+			_ => return Err(ConvertError::ThinkingLevel),
 		},
 	}
 	Ok(Mapped { value: Value::Kv(Kv(parts)), thinking_auto })
