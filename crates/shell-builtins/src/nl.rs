@@ -20,7 +20,7 @@ use omp_shell::{ShellExtensions, builtins::Registration};
 
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser, os_bytes, util},
-	support::{bre, quote::Quotable},
+	support::{bre, fault::fault, quote::Quotable},
 };
 
 mod options {
@@ -228,7 +228,7 @@ impl Style {
 					.map_err(|error| Invalid::Fatal(error.message().to_owned()))?;
 				Regex::new(&ere)
 					.map(Self::Matching)
-					.map_err(|error| Invalid::Fatal(error.to_string()))
+					.map_err(|error| Invalid::Fatal(fault(error)))
 			},
 			_ => Err(Invalid::Usage(format!("invalid {section} numbering style: {}", spec.quote()))),
 		}

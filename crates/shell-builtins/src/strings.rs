@@ -30,7 +30,10 @@ use std::{
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
 use omp_shell::{ShellExtensions, builtins::Registration};
 
-use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes_lossy, util};
+use crate::{
+	host::{Host, Utility, format_usage, matches_parser, os_bytes_lossy, util},
+	support::fault::fault_in,
+};
 
 /// Exit status for a process terminated by `SIGPIPE` (`128 + 13`).
 const SIGPIPE_EXIT_CODE: i32 = 141;
@@ -169,9 +172,9 @@ impl Utility for Strings {
 					},
 					Err(err) => {
 						host.error(
-							format!(
-								"Warning: could not locate '{display}'.  reason: {}",
-								strip_errno(&err)
+							fault_in(
+								format_args!("Warning: could not locate '{display}'.  reason"),
+								strip_errno(&err),
 							),
 							1,
 						);
