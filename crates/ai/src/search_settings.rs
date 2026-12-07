@@ -53,7 +53,7 @@ impl Default for WebSearchSettings {
 	fn default() -> Self {
 		Self {
 			order:                default_order(),
-			exclusions:           Vec::new(),
+			exclusions:           default_exclusions(),
 			timeout_seconds:      60,
 			searxng_endpoint:     None,
 			gemini_model:         None,
@@ -100,6 +100,18 @@ impl WebSearchSettings {
 			&& matches!(self.antigravity_mode.as_str(), "auto" | "production" | "sandbox")
 			&& endpoint_valid
 	}
+}
+
+/// Search backends kept out of automatic search until a user removes them
+/// from the exclusions (ADR 0055 D5). `WebSearchSettings::default` and
+/// `AI_SEARCH_EXCLUSIONS` both start from this list.
+const DEFAULT_EXCLUSIONS: [&str; 3] = ["hackernews", "keenable", "keenable-public"];
+
+fn default_exclusions() -> Vec<Str> {
+	DEFAULT_EXCLUSIONS
+		.into_iter()
+		.map(Str::new_static)
+		.collect()
 }
 
 fn default_order() -> Vec<Str> {
@@ -164,7 +176,7 @@ omp_con::var! {
 	/// Prioritized providers for the web_search tool; unlisted providers retain their default order afterward
 	pub static AI_SEARCH_ORDER = ai_search_order: Vec<Str> {
 		default: default_order(),
-		suggest: ["perplexity", "gemini", "anthropic", "codex", "xai", "zai", "exa", "tinyfish", "jina", "kagi", "tavily", "firecrawl", "brave", "kimi", "parallel", "synthetic", "searxng", "startpage", "duckduckgo", "ecosia", "google", "mojeek", "public"],
+		suggest: ["perplexity", "gemini", "anthropic", "codex", "xai", "zai", "exa", "tinyfish", "jina", "kagi", "tavily", "firecrawl", "brave", "kimi", "parallel", "synthetic", "searxng", "startpage", "duckduckgo", "ecosia", "google", "mojeek", "public", "hackernews", "keenable", "keenable-public"],
 		validate: validate_unique,
 		flags: archive,
 		meta: {
@@ -218,13 +230,19 @@ omp_con::var! {
 			"ui.option.mojeek.desc": "Credential-free browser-backed scrape of Mojeek's independent index",
 			"ui.option.public": "Public Web",
 			"ui.option.public.desc": "Queries every credential-free engine in parallel and consolidates deduplicated results",
+			"ui.option.hackernews": "Hacker News",
+			"ui.option.hackernews.desc": "Credential-free Hacker News story and comment search (HN Search API); excluded from automatic search by default",
+			"ui.option.keenable": "Keenable",
+			"ui.option.keenable.desc": "Requires OMP_KEENABLE_API_KEY or a stored keenable key; excluded from automatic search by default",
+			"ui.option.keenable-public": "Keenable (keyless)",
+			"ui.option.keenable-public.desc": "Keyless, per-IP rate-limited Keenable endpoint; excluded from automatic search by default",
 			"legacy.path": "providers.webSearchOrder",
 		},
 	};
 	/// Providers that web_search should never use, even as fallbacks
 	pub static AI_SEARCH_EXCLUSIONS = ai_search_exclusions: Vec<Str> {
-		default: Vec::new(),
-		suggest: ["perplexity", "gemini", "anthropic", "codex", "xai", "zai", "exa", "tinyfish", "jina", "kagi", "tavily", "firecrawl", "brave", "kimi", "parallel", "synthetic", "searxng", "startpage", "duckduckgo", "ecosia", "google", "mojeek", "public"],
+		default: default_exclusions(),
+		suggest: ["perplexity", "gemini", "anthropic", "codex", "xai", "zai", "exa", "tinyfish", "jina", "kagi", "tavily", "firecrawl", "brave", "kimi", "parallel", "synthetic", "searxng", "startpage", "duckduckgo", "ecosia", "google", "mojeek", "public", "hackernews", "keenable", "keenable-public"],
 		validate: validate_unique,
 		flags: archive,
 		meta: {
@@ -277,6 +295,12 @@ omp_con::var! {
 			"ui.option.mojeek.desc": "Credential-free browser-backed scrape of Mojeek's independent index",
 			"ui.option.public": "Public Web",
 			"ui.option.public.desc": "Queries every credential-free engine in parallel and consolidates deduplicated results",
+			"ui.option.hackernews": "Hacker News",
+			"ui.option.hackernews.desc": "Credential-free Hacker News story and comment search (HN Search API); excluded from automatic search by default",
+			"ui.option.keenable": "Keenable",
+			"ui.option.keenable.desc": "Requires OMP_KEENABLE_API_KEY or a stored keenable key; excluded from automatic search by default",
+			"ui.option.keenable-public": "Keenable (keyless)",
+			"ui.option.keenable-public.desc": "Keyless, per-IP rate-limited Keenable endpoint; excluded from automatic search by default",
 			"legacy.path": "providers.webSearchExclude",
 		},
 	};
@@ -360,5 +384,45 @@ mod tests {
 		assert_eq!(projected.timeout_seconds, 42);
 		assert!(projected.validate());
 		assert!(!WebSearchSettings { timeout_seconds: 301, ..Default::default() }.validate());
+	}
+
+	/// ADR 0055 D5: both default exclusion locations name the new backends
+	/// and agree, and no default-order provider is excluded.
+	#[test]
+	fn new_backends_are_excluded_by_default_in_both_locations() {
+		let ctx = Ctx::new();
+		let convar = AI_SEARCH_EXCLUSIONS.get(&ctx);
+		let fallback = WebSearchSettings::default().exclusions;
+		assert_eq!(convar, fallback);
+		assert_eq!(WebSearchSettings::from_con(&ctx).exclusions, fallback);
+		for id in ["hackernews", "keenable", "keenable-public"] {
+			assert!(convar.iter().any(|value| value.as_str() == id), "{id}");
+		}
+		assert!(default_order().iter().all(|id| !convar.contains(id)));
+		assert!(WebSearchSettings::default().validate());
+	}
+
+	/// ADR 0055 D6: `order` accepts provider ids the `web_search@2` enum does
+	/// not list, and each maps to the catalog provider of the same name.
+	#[test]
+	fn order_accepts_provider_ids_outside_the_tool_enum() {
+		let ctx = Ctx::new();
+		let order: Vec<Str> = ["hackernews", "keenable", "keenable-public", "brave"]
+			.into_iter()
+			.map(Str::new_static)
+			.collect();
+		AI_SEARCH_ORDER
+			.set(&ctx, order.clone())
+			.expect("unlisted provider ids are accepted");
+		AI_SEARCH_EXCLUSIONS
+			.set(&ctx, Vec::new())
+			.expect("exclusions cleared");
+		let projected = WebSearchSettings::from_con(&ctx);
+		assert_eq!(projected.order, order);
+		assert!(projected.exclusions.is_empty());
+		assert!(projected.validate());
+		for id in ["hackernews", "keenable", "keenable-public"] {
+			assert_eq!(catalog_provider_name(id), id);
+		}
 	}
 }

@@ -1249,7 +1249,7 @@ pub enum RegistryError {
 	#[error("tool value serialization failed: {0}")]
 	Serialize(#[from] serde_json::Error),
 	/// Stored or streamed verdict does not match its registered typed revision.
-	#[error("stored verdict does not match registered tool revision {name}")]
+	#[error("stored verdict does not match registered tool revision {name}: {source}")]
 	VerdictShape {
 		/// Tool whose registered revision rejected the verdict.
 		name:   Str,
@@ -1317,6 +1317,9 @@ trait ErasedTool: Send + Sync {
 	) -> Result<Option<InvokeInput>, RegistryError>;
 	fn stream_match_text(&self, _arguments: &Value) -> Option<Vec<StreamMatchText>> {
 		None
+	}
+	fn projects_stream_match_text(&self) -> bool {
+		false
 	}
 	fn scopes_invocation_effects(&self) -> bool {
 		false
@@ -1799,7 +1802,14 @@ impl<T: Tool> ErasedTool for Registered<T> {
 	}
 
 	fn stream_match_text(&self, arguments: &Value) -> Option<Vec<StreamMatchText>> {
+		if !T::PROJECTS_STREAM_MATCH_TEXT {
+			return None;
+		}
 		self.tool.stream_match_text(arguments)
+	}
+
+	fn projects_stream_match_text(&self) -> bool {
+		T::PROJECTS_STREAM_MATCH_TEXT
 	}
 
 	fn scopes_invocation_effects(&self) -> bool {
@@ -2928,6 +2938,16 @@ impl Registry {
 			.live_entry(name)
 			.map(|entry| entry.tool.stream_match_text(arguments))
 			.unwrap_or(None)
+	}
+
+	/// Whether `name`'s live typed revision projects authored text for stream
+	/// rules ([`Tool::PROJECTS_STREAM_MATCH_TEXT`]). Host, worker and unknown
+	/// tools never do.
+	#[must_use]
+	pub fn projects_stream_match_text(&self, name: &str) -> bool {
+		self
+			.live_entry(name)
+			.is_ok_and(|entry| entry.tool.projects_stream_match_text())
 	}
 
 	/// Dispatches one host tool with caller-supplied transport correlation.
@@ -4239,6 +4259,82 @@ mod tests {
 			})
 			.expect("scoped tool registers");
 		registry
+	}
+
+	/// A tool that overrides [`Tool::stream_match_text`]; `PROJECTS` is its
+	/// declaration.
+	struct ProjectingTool<const PROJECTS: bool> {
+		spec: ToolSpec,
+	}
+
+	impl<const PROJECTS: bool> Tool for ProjectingTool<PROJECTS> {
+		type Fault = Value;
+		type Params = Value;
+		type Payload = Value;
+		type Update = Value;
+
+		const PROJECTS_STREAM_MATCH_TEXT: bool = PROJECTS;
+
+		fn spec(&self) -> &ToolSpec {
+			&self.spec
+		}
+
+		fn call<'c>(
+			&'c self,
+			_params: IncomingParams<'c>,
+		) -> impl Stream<Item = Ev<Self::Update, Self::Payload, Self::Fault>> + Send + 'c {
+			futures::stream::empty()
+		}
+
+		fn prompt(
+			&self,
+			_view: Result<&Self::Payload, &Self::Fault>,
+			_caps: &PromptCaps,
+		) -> Vec<Part> {
+			Vec::new()
+		}
+
+		fn stream_match_text(&self, _arguments: &Value) -> Option<Vec<StreamMatchText>> {
+			Some(vec![StreamMatchText { path: None, text: sf!("authored") }])
+		}
+	}
+
+	fn projecting_registry<const PROJECTS: bool>() -> Registry {
+		let mut registry = Registry::new();
+		let mut spec = tool(1).spec;
+		spec.name = sf!("projecting");
+		registry
+			.register(ProjectingTool::<PROJECTS> { spec }, Presentation::Slot, Claims {
+				precedence: Precedence::DEFAULT,
+				claimant:   sf!("test/projecting"),
+				replaces:   None,
+			})
+			.expect("projecting tool registers");
+		registry
+	}
+
+	/// The declaration, not the override, makes a tool a projecting one: a
+	/// tool that declares it is projected and reported; an override left
+	/// undeclared is neither, and an unknown name never is.
+	#[test]
+	fn stream_projection_is_the_declared_one() {
+		let declared = projecting_registry::<true>();
+		assert!(declared.projects_stream_match_text("projecting"));
+		assert_eq!(
+			declared
+				.stream_match_text("projecting", &serde_json::json!({}))
+				.expect("a declared projection")
+				.len(),
+			1
+		);
+		let undeclared = projecting_registry::<false>();
+		assert!(!undeclared.projects_stream_match_text("projecting"));
+		assert!(
+			undeclared
+				.stream_match_text("projecting", &serde_json::json!({}))
+				.is_none()
+		);
+		assert!(!undeclared.projects_stream_match_text("unknown"));
 	}
 
 	/// A declared classifier narrows a call to its envelope after the

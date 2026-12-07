@@ -257,21 +257,45 @@ def resolve_worker_ref(api, repository, ref):
     raise VerificationError("invalid worker release tag")
 
 
+PARENT_STATE_READS = 3
+PARENT_STATE_RETRY_SECONDS = 2.0
+
+
 def verify_parent_liveness(api, request, require_running=True):
-    """Lightweight lease check; full source fences run at admission/publication."""
+    """Lightweight lease check; full source fences run at admission/publication.
+
+    The parent job is the lease: it must be this attempt's exact job, in progress
+    and without a conclusion. GitHub can report the aggregate workflow run as
+    queued while that job executes. A queued run is accepted only beside such a
+    job. A run in any other status, or with any
+    conclusion, is refused. A job or run still reported as not running is re-read a
+    bounded number of times because the API can lag its own state; a completed or
+    concluded object is final and is never re-read.
+    """
     prefix = f"repos/{request['repository']}"
-    run = api.get(f"{prefix}/actions/runs/{request['parent_run_id']}")
-    job = api.get(f"{prefix}/actions/jobs/{request['parent_job_id']}")
-    if (run.get("run_attempt") != request["parent_attempt"]
-            or job.get("run_id") != request["parent_run_id"]
-            or job.get("run_attempt") != request["parent_attempt"]
-            or job.get("name") != GATES[request["objective"]]):
-        raise VerificationError("parent generation/job changed")
-    if require_running and (run.get("status") != "in_progress" or job.get("status") != "in_progress"):
-        raise VerificationError(
-            f"parent admission revoked (run {run.get('status')}/{run.get('conclusion')}, "
-            f"job {job.get('status')}/{job.get('conclusion')})")
-    return run
+    for attempt in range(PARENT_STATE_READS):
+        run = api.get(f"{prefix}/actions/runs/{request['parent_run_id']}")
+        job = api.get(f"{prefix}/actions/jobs/{request['parent_job_id']}")
+        if not run or not job:
+            raise VerificationError("parent run or job unavailable")
+        if (run.get("run_attempt") != request["parent_attempt"]
+                or job.get("run_id") != request["parent_run_id"]
+                or job.get("run_attempt") != request["parent_attempt"]
+                or job.get("name") != GATES[request["objective"]]):
+            raise VerificationError("parent generation/job changed")
+        if not require_running:
+            return run
+        lease_held = job.get("status") == "in_progress" and job.get("conclusion") is None
+        run_live = run.get("conclusion") is None and run.get("status") in ("in_progress", "queued")
+        if lease_held and run_live:
+            return run
+        final = (run.get("status") == "completed" or job.get("status") == "completed"
+                 or run.get("conclusion") is not None or job.get("conclusion") is not None)
+        if final or attempt + 1 == PARENT_STATE_READS:
+            raise VerificationError(
+                f"parent admission revoked (run {run.get('status')}/{run.get('conclusion')}, "
+                f"job {job.get('status')}/{job.get('conclusion')})")
+        time.sleep(PARENT_STATE_RETRY_SECONDS)
 
 
 def verify_source_current(api, request):

@@ -808,11 +808,39 @@ mod open_local_file_tests {
 		assert_eq!(opened.file_name().and_then(|n| n.to_str()), Some(name));
 	}
 
+	/// A file name that is not valid UTF-8 opens by its exact bytes.
+	///
+	/// APFS refuses to create such a name (`EILSEQ`), so on a filesystem that
+	/// does the fixture cannot exist and the property cannot be exercised
+	/// there; `decomposed_unicode_name_opens_by_its_exact_bytes` covers the
+	/// same property with a name every filesystem accepts. Any other write
+	/// error still fails the test.
 	#[test]
 	fn non_utf8_name_opens_by_its_exact_bytes() {
 		let temp = tempfile::tempdir().expect("temp dir");
 		let root = scratch(&temp.path().join("sessions"), "01TEST");
 		let name = ffi::OsStr::from_bytes(b"caf\xff-notes.txt");
+		if let Err(error) = fs::write(root.join(name), "x") {
+			assert_eq!(
+				error.raw_os_error(),
+				Some(libc::EILSEQ),
+				"only a filesystem that rejects non-UTF-8 names may skip: {error}"
+			);
+			eprintln!("skipped: this filesystem rejects non-UTF-8 file names ({error})");
+			return;
+		}
+		let opened = open_local_root_file(&root, name).expect("opens by exact path");
+		assert_eq!(opened.file_name(), Some(name));
+	}
+
+	/// The decomposed (NFD) spelling of a name is kept as written, not
+	/// normalised to its composed (NFC) form. APFS preserves the spelling it is
+	/// given, so this holds on macOS as well as Linux.
+	#[test]
+	fn decomposed_unicode_name_opens_by_its_exact_bytes() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let root = scratch(&temp.path().join("sessions"), "01TEST");
+		let name = ffi::OsStr::new("cafe\u{301}-notes.txt");
 		fs::write(root.join(name), "x").expect("write");
 		let opened = open_local_root_file(&root, name).expect("opens by exact path");
 		assert_eq!(opened.file_name(), Some(name));

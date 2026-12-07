@@ -454,6 +454,10 @@ impl<D: EditDocuments, P: EditInputParams> Tool for FreeformEditTool<D, P> {
 	type Payload = Payload;
 	type Update = EditUpdate;
 
+	/// Stream rules match this tool's authored text at `call_ready`
+	/// ([`Tool::stream_match_text`]), so its argument fragments do not stream.
+	const PROJECTS_STREAM_MATCH_TEXT: bool = true;
+
 	fn spec(&self) -> &ToolSpec {
 		&self.spec
 	}

@@ -133,6 +133,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(api.calls), 2)
         self.assertTrue(all("/actions/" in path for path in api.calls))
 
+    def test_lease_check_fails_closed_when_parent_job_is_unavailable(self):
+        req = request()
+        data = observations(req)
+        data[f"repos/{req['repository']}/actions/jobs/{req['parent_job_id']}"] = None
+        with self.assertRaises(common.VerificationError):
+            common.verify_parent_liveness(FakeAPI(data), req)
+
     def test_mac_policy_requires_explicit_acceptance_and_actual_workflow_digest(self):
         req = request()
         code = b"reviewed workflow bytes"
@@ -212,12 +219,108 @@ class ProtocolTests(unittest.TestCase):
 
     def test_parent_liveness_refusal_names_what_github_reported(self):
         req = request()
-        for run_status, conclusion in (("queued", None), ("completed", "cancelled")):
+        for run_status, conclusion in (("completed", None), ("completed", "cancelled")):
             data = observations(req)
             data["repos/blyzer/oh-my-pi/actions/runs/20"].update(status=run_status, conclusion=conclusion)
-            with self.assertRaisesRegex(common.VerificationError,
+            with patch.object(common.time, "sleep"), self.assertRaisesRegex(common.VerificationError,
                                         rf"parent admission revoked \(run {run_status}/{conclusion}, job in_progress/None\)"):
                 common.verify_parent_liveness(FakeAPI(data), req)
+    def test_queued_run_keeps_its_running_parent_job_lease(self):
+        req = request()
+        data = observations(req)
+        data["repos/blyzer/oh-my-pi/actions/runs/20"].update(status="queued", conclusion=None)
+        api = FakeAPI(data)
+        with patch.object(common.time, "sleep") as sleep:
+            self.assertEqual(common.verify_parent_liveness(api, req)["status"], "queued")
+            common.verify_parent(FakeAPI(data), req)
+        sleep.assert_not_called()
+        self.assertEqual(len(api.calls), 2)
+
+    def test_queued_run_still_rejects_a_stale_source(self):
+        req = request()
+        data = observations(req)
+        data["repos/blyzer/oh-my-pi/actions/runs/20"]["status"] = "queued"
+        data["repos/blyzer/oh-my-pi/pulls/42"]["head"]["sha"] = "0" * 40
+        with patch.object(common.time, "sleep"), self.assertRaisesRegex(
+                common.VerificationError, "pull request source is stale or mismatched"):
+            common.verify_parent(FakeAPI(data), req)
+
+    def test_queued_run_still_rejects_parent_generation_and_job_changes(self):
+        req = request()
+        for path, field, value in (
+                ("actions/runs/20", "run_attempt", 2),
+                ("actions/jobs/30", "run_id", 21),
+                ("actions/jobs/30", "run_attempt", 2),
+                ("actions/jobs/30", "name", "Other objective")):
+            with self.subTest(path=path, field=field):
+                data = observations(req)
+                data["repos/blyzer/oh-my-pi/actions/runs/20"]["status"] = "queued"
+                data["repos/blyzer/oh-my-pi/" + path][field] = value
+                with patch.object(common.time, "sleep") as sleep, self.assertRaisesRegex(
+                        common.VerificationError, "parent generation/job changed"):
+                    common.verify_parent_liveness(FakeAPI(data), req)
+                sleep.assert_not_called()
+
+    def test_parent_liveness_rejects_terminal_objects_and_unknown_run_states(self):
+        req = request()
+        for run_status, job_status, run_conclusion, job_conclusion in (
+                ("completed", "in_progress", "cancelled", None),
+                ("queued", "completed", None, "cancelled"),
+                ("in_progress", "completed", None, "success"),
+                ("queued", "in_progress", "cancelled", None),
+                ("in_progress", "in_progress", "failure", None),
+                ("in_progress", "in_progress", None, "cancelled"),
+                ("waiting", "in_progress", None, None),
+                ("unknown", "in_progress", None, None),
+                (None, "in_progress", None, None)):
+            with self.subTest(run=run_status, job=job_status,
+                              run_conclusion=run_conclusion, job_conclusion=job_conclusion):
+                data = observations(req)
+                data["repos/blyzer/oh-my-pi/actions/runs/20"].update(
+                    status=run_status, conclusion=run_conclusion)
+                data["repos/blyzer/oh-my-pi/actions/jobs/30"].update(
+                    status=job_status, conclusion=job_conclusion)
+                with patch.object(common.time, "sleep") as sleep, self.assertRaisesRegex(
+                        common.VerificationError, "parent admission revoked"):
+                    common.verify_parent_liveness(FakeAPI(data), req)
+                if run_conclusion is not None or job_conclusion is not None or job_status == "completed":
+                    sleep.assert_not_called()
+
+    def test_parent_liveness_rides_out_a_transient_stale_job_state(self):
+        req = request()
+        fresh = observations(req)
+        stale_job = dict(fresh["repos/blyzer/oh-my-pi/actions/jobs/30"], status="queued", conclusion=None)
+        api = FakeAPI(fresh)
+        first_read = {"pending": True}
+        original = api.get
+        def get(path):
+            if path.endswith("/actions/jobs/30") and first_read["pending"]:
+                first_read["pending"] = False
+                api.calls.append(path)
+                return stale_job
+            return original(path)
+        api.get = get
+        with patch.object(common.time, "sleep") as sleep:
+            self.assertEqual(common.verify_parent_liveness(api, req)["status"], "in_progress")
+        sleep.assert_called_once_with(common.PARENT_STATE_RETRY_SECONDS)
+    def test_parent_liveness_gives_up_after_bounded_reads_on_persistent_revocation(self):
+        req = request()
+        data = observations(req)
+        data["repos/blyzer/oh-my-pi/actions/jobs/30"].update(status="queued", conclusion=None)
+        api = FakeAPI(data)
+        with patch.object(common.time, "sleep") as sleep, self.assertRaisesRegex(common.VerificationError, "parent admission revoked"):
+            common.verify_parent_liveness(api, req)
+        self.assertEqual(sleep.call_count, common.PARENT_STATE_READS - 1)
+        self.assertEqual(api.calls.count("repos/blyzer/oh-my-pi/actions/runs/20"), common.PARENT_STATE_READS)
+    def test_parent_liveness_does_not_retry_a_completed_run(self):
+        req = request()
+        data = observations(req)
+        data["repos/blyzer/oh-my-pi/actions/runs/20"].update(status="completed", conclusion="cancelled")
+        api = FakeAPI(data)
+        with patch.object(common.time, "sleep") as sleep, self.assertRaises(common.VerificationError):
+            common.verify_parent_liveness(api, req)
+        sleep.assert_not_called()
+        self.assertEqual(api.calls.count("repos/blyzer/oh-my-pi/actions/runs/20"), 1)
     def test_safe_reads_ride_out_a_short_server_error(self):
         api = common.GitHub("fixture")
         with patch.object(api, "_request", side_effect=[common.APIError(503)] * 5 + [{"ok": True}]) as call, patch.object(common.time, "sleep") as sleep:

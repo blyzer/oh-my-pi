@@ -1,6 +1,6 @@
 # 0076. A middle level for extension permissions: scoped capability grants, and an explicit scope where the worker profile widens today
 
-Status: proposed
+Status: proposed; the owner answered O1 to O9 on 2026-12-03 (O2's window is 90 days from the release that ships scoped grants)
 Date: 2026-11-27
 Area: control-plane
 
@@ -120,15 +120,15 @@ Each slice is a PR with its own proof. None starts before O1 is answered.
 
 ## Open questions for the owner
 
-- **O1. Do the 2026-08-19 rulings stand for extension workers?** The code ships a kernel profile and ADR 0075 D12 depends on it. Recommendation: superseded for the worker, and the documents say so (S0). Nothing else here can be accepted without an answer.
-- **O2. Unscoped capabilities.** Keep, deprecate after a window, or refuse an unscoped `env.exec` and `env.net` in new manifests. Recommendation: deprecate. The length of the window is yours: I did not find a release-versioning scheme that would make "one minor version" meaningful.
-- **O3. A graded receipt for workers.** Build one, or keep the current rule that a host with no backend refuses the worker. Recommendation: keep refusing, record the applied profile (S4), and defer the graded receipt.
-- **O4. Who may add scope.** Narrowing only, including narrowing a manifest that declares a capability unscoped. Recommendation: narrowing only.
-- **O5. First slice for enforcement.** `net` or `exec`. Recommendation: `net`. The worker has no network, so the host's egress is the only path and the scope is enforceable there. An `exec` scope only authorizes a program name (item 8). Two manifests declare `env.exec`. Two declare `env.net`, `buildbuddy` and `remote-approve`, since PR #756, and they are the two that call an HTTP operation.
-- **O6. Is there a real extension that needs `trusted`?** None in the tree does, and I found no runtime reader of a recorded tier. Recommendation: do not design for `trusted` until one is shown.
-- **O7. `trusted.direct-filesystem`.** Wire it with a scope, or delete it including the SDK side (`_host.py:560`, `env.py:557-578`). Recommendation: delete unless O6 produces a case.
-- **O8. Workspace and explicit roots.** They have no carrier for an operator record. Keep admitting their declared names unscoped as today and record the gap, or refuse an unscoped `env.exec` and `env.net` from them. Recommendation: keep today's behavior for now, and decide with O2.
-- **O9. `env.net.fetch` against `env.net`.** Which spelling stands once host grants align (the conformance script says "until host grants align on `env.net` alone"). Recommendation: keep both in manifests for now, as the conformance rule requires, and drop `env.net.fetch` only when the host reads it for URL schemes under `env.net`. Do not alias it in `Grants::supported`: a typo that grants nothing is the failure this record found, and an alias hides the next one.
+- **O1. Do the 2026-08-19 rulings stand for extension workers?** The code ships a kernel profile and ADR 0075 D12 depends on it. Recommendation: superseded for the worker, and the documents say so (S0). Nothing else here can be accepted without an answer. **Owner answer 2026-12-03: yes, those rulings no longer stand for extension workers.** The owner recalled accepting ADR 0075 D12; that is correct (accepted 2026-11-25, D12 included), and D12 depends on the kernel profile. The owner answered the yes or no question with 'si esta bien asi', recorded here as yes (superseded). S0 must now amend `docs/py/00-overview.md:1325`, `:1328` and `docs/py/06-policy.md:2626` so the documents stop contradicting the code.
+- **O2. Unscoped capabilities.** Keep, deprecate after a window, or refuse an unscoped `env.exec` and `env.net` in new manifests. Recommendation: deprecate. The length of the window is yours: I did not find a release-versioning scheme that would make "one minor version" meaningful. **Owner answer 2026-12-03: deprecate.** The owner accepted the proposed length of 90 days ('si esta bien asi'), counted from the release in which scoped grants ship (S2), with a visible warning at every consent. It is the time during which an unscoped `env.exec` or `env.net` keeps working with a visible warning before a new manifest that declares it unscoped is refused.
+- **O3. A graded receipt for workers.** Build one, or keep the current rule that a host with no backend refuses the worker. Recommendation: keep refusing, record the applied profile (S4), and defer the graded receipt. **Owner answer 2026-12-03: agreed.** Keep refusing, record the applied profile (S4), defer the graded receipt.
+- **O4. Who may add scope.** Narrowing only, including narrowing a manifest that declares a capability unscoped. Recommendation: narrowing only. **Owner answer 2026-12-03: agreed.** Narrowing only.
+- **O5. First slice for enforcement.** `net` or `exec`. Recommendation: `net`. The worker has no network, so the host's egress is the only path and the scope is enforceable there. An `exec` scope only authorizes a program name (item 8). Two manifests declare `env.exec`. Two declare `env.net`, `buildbuddy` and `remote-approve`, since PR #756, and they are the two that call an HTTP operation. **Owner answer 2026-12-03: agreed that `net` first stands.** The owner asked why `buildbuddy` and `remote-approve` declare `env.net` and whether BuildBuddy should be an extension rather than omp2 code. It already is: ADR 0049 moved it out, it lives in `extensions/buildbuddy/`, and `crates/exec-buildbuddy` is absent on `origin/omp2`. The declaration is the extension asking the host for an HTTP operation; the host places the credential. Vendor items that may remain inside `omp-exec-reapi` were not checked.
+- **O6. Is there a real extension that needs `trusted`?** None in the tree does, and I found no runtime reader of a recorded tier. Recommendation: do not design for `trusted` until one is shown. **Owner answer 2026-12-03: agreed.** Do not design for `trusted` until the moment comes.
+- **O7. `trusted.direct-filesystem`.** Wire it with a scope, or delete it including the SDK side (`_host.py:560`, `env.py:557-578`). Recommendation: delete unless O6 produces a case. **Owner answer 2026-12-03: do NOT delete it. This is not the recommendation.** Having no extension that uses it today does not mean an SDK cannot offer it later. It stays as a reserved capability: unwired and failing closed (an explicit refusal, nothing granted), documented as reserved, until a case produces the wiring and its scope.
+- **O8. Workspace and explicit roots.** They have no carrier for an operator record. Keep admitting their declared names unscoped as today and record the gap, or refuse an unscoped `env.exec` and `env.net` from them. Recommendation: keep today's behavior for now, and decide with O2. **Owner answer 2026-12-03: agreed.** Keep today's behaviour and record the gap.
+- **O9. `env.net.fetch` against `env.net`.** Which spelling stands once host grants align (the conformance script says "until host grants align on `env.net` alone"). Recommendation: keep both in manifests for now, as the conformance rule requires, and drop `env.net.fetch` only when the host reads it for URL schemes under `env.net`. Do not alias it in `Grants::supported`: a typo that grants nothing is the failure this record found, and an alias hides the next one. **Owner answer 2026-12-03: agreed.** Keep both spellings for now.
 
 ## Corrections from review
 
@@ -160,6 +160,15 @@ A fourth update came with PRs #758 and #759: `buildbuddy` can now declare effect
 - How `HttpEgressHost` constrains the hosts of an extension's non-credential requests beyond the credential grant of ADR 0075. `env.net` gates the request (`forward.rs`), and I did not map the egress policy behind it.
 - Which approvals and which sandbox apply to a command an extension runs through `env.exec` (ADR 0028).
 - Whether the `"*"` request path and `--yes` are reachable in the shipped CLI for a sandboxed install. I read the function, not a run.
+
+## Status in omp
+
+Updated 2026-12-03 (S0, docs only; no decision above changes).
+
+- **Done, S0 (docs).** The 2026-08-19 "ship no sandbox enforcement; extensions are not a security boundary; isolation waits for VM-grade work" rulings now carry a dated note saying they are superseded for extension workers by ADR 0075 D12 and the kernel profile (O1). The notes are in `docs/py/00-overview.md` (open questions 1 and 4), `docs/py/06-policy.md` (open questions 1 and 3) and `docs/py/11-env.md` (open questions 6 and 8). The old text stays visible. The notes also say what still holds: the DATA socket alone does not stop `import os`; the profile limits what a process can reach, not whether it can start one (item 3); Windows cannot start a sandboxed worker; D12 is proved on macOS Seatbelt only.
+- **Recorded, O9.** `env.net.fetch` and `env.net` both stay in manifests for now. Nothing in the docs or code changed for it.
+- **Not done in S0.** Aligning the remaining document names with the code's; the three manifests that still do not parse; the effect half of the network grant for `remote-approve`; the `approvals.decide` capability. The last three are code or manifest work, not docs. `docs/py/06-policy.md` open questions 2 and 4 (egress, Windows) are not amended: they make different claims from the ruling O1 answered.
+- **Not started.** S1 to S5.
 
 ## References
 

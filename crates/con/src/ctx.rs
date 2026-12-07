@@ -821,6 +821,14 @@ impl Ctx {
 		self.value(name).ok()
 	}
 
+	/// The value a project overlay (`<project>/.omp/<name>.cfg`) sets for
+	/// variable `name`, if any. A console write outranks it in this session,
+	/// but the overlay outranks the user's saved value on the next start.
+	#[must_use]
+	pub fn project_value(&self, name: &str) -> Option<Value> {
+		self.layers.read().project.get(name).cloned()
+	}
+
 	/// Reports the layer the effective value of variable `name` comes from;
 	/// [`Origin::Default`] when no layer sets it.
 	///
