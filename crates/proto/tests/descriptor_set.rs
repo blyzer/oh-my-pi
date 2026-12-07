@@ -58,17 +58,21 @@ fn descriptor_set_lists_all_19_files_and_6_services() {
 		.iter()
 		.flat_map(|file| {
 			let package = file.package.clone().unwrap_or_default();
-			file
-				.service
-				.iter()
-				.filter_map(move |service| service.name.as_ref().map(|name| format!("{package}.{name}")))
+			file.service.iter().filter_map(move |service| {
+				service
+					.name
+					.as_ref()
+					.map(|name| format!("{package}.{name}"))
+			})
 		})
 		.collect();
 	services.sort();
 	assert_eq!(services.len(), 6, "{services:?}");
 	for name in ["Auth", "Blob", "ForwardProxy", "Gateway", "Inference", "SessionControl"] {
 		assert!(
-			services.iter().any(|service| service.rsplit('.').next() == Some(name)),
+			services
+				.iter()
+				.any(|service| service.rsplit('.').next() == Some(name)),
 			"missing service {name} in {services:?}"
 		);
 	}
@@ -78,8 +82,12 @@ fn descriptor_set_lists_all_19_files_and_6_services() {
 fn descriptor_set_is_deterministic() {
 	let (root, mut protos) = sources();
 	protos.push(PathBuf::from("google/protobuf/struct.proto"));
-	let first = protox::compile(&protos, [&root]).expect("sources compile").encode_to_vec();
-	let second = protox::compile(&protos, [&root]).expect("sources compile").encode_to_vec();
+	let first = protox::compile(&protos, [&root])
+		.expect("sources compile")
+		.encode_to_vec();
+	let second = protox::compile(&protos, [&root])
+		.expect("sources compile")
+		.encode_to_vec();
 	assert_eq!(first, second, "two compilations differ");
 	assert_eq!(first, FILE_DESCRIPTOR_SET, "the embedded set is not what the sources compile to");
 }
