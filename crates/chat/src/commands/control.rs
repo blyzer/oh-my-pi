@@ -106,6 +106,23 @@ pub fn fast_op(word: Option<&str>) -> Result<FastOp, ConError> {
 	})
 }
 
+/// Whether a `/dump` word asks for the anonymized archive.
+///
+/// Only a bare `/dump` writes the raw transcript. Any word other than `anon`
+/// is refused, so a mistyped `/dump Anon ...` can never fall through to the
+/// raw dump.
+///
+/// # Errors
+///
+/// Returns the usage line for any word other than `anon`.
+pub fn dump_anon(word: Option<&str>) -> Result<bool, ConError> {
+	Ok(match word.map(|word| word.trim().to_ascii_lowercase()).as_deref() {
+		None | Some("") => false,
+		Some("anon") => true,
+		Some(_) => return Err(usage("Usage: /dump [anon]")),
+	})
+}
+
 /// Applies a `/fast` word against the live convar and returns a status line.
 fn apply_fast(cx: &PanelCx<'_>, op: FastOp) -> PanelEvent {
 	let current = omp_agent::AI_FASTMODE.get(cx.con);
@@ -499,7 +516,7 @@ omp_con::cmd! {
 	/// Copies the session transcript to the clipboard and writes the LLM request JSON to tmp.
 	/// `/dump anon` writes an anonymized archive of the session to tmp instead.
 	dump(?mode: Str) = |ctx, args| {
-		if rest(args, 0).unwrap_or_default().trim() == "anon" {
+		if dump_anon(rest(args, 0).as_deref())? {
 			call(ctx, PanelCall::new(dump_anonymized))
 		} else {
 			call(ctx, PanelCall::new(dump))
