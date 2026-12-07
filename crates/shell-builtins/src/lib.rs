@@ -53,6 +53,8 @@ mod md5sum;
 mod mkdir;
 mod mktemp;
 mod mv;
+#[cfg(unix)]
+mod nl;
 mod nproc;
 mod paste;
 mod printenv;
