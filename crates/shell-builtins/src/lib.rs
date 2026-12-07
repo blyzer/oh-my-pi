@@ -41,6 +41,8 @@ mod errno;
 mod extra_builtin_tests;
 mod fd;
 mod find;
+#[cfg(unix)]
+mod fold;
 mod grep;
 mod head;
 mod hostname;
@@ -53,7 +55,11 @@ mod md5sum;
 mod mkdir;
 mod mktemp;
 mod mv;
+#[cfg(unix)]
+mod nl;
 mod nproc;
+#[cfg(unix)]
+mod od;
 mod paste;
 mod printenv;
 #[cfg(test)]
@@ -79,6 +85,8 @@ mod sha512sum;
 mod sort;
 mod sponge;
 mod stat;
+#[cfg(unix)]
+mod strings;
 mod tac;
 mod tail;
 #[cfg(all(unix, feature = "cap-shell-archive"))]
