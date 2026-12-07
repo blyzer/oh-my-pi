@@ -554,7 +554,12 @@ async fn present_flow_response(response: &str) -> bool {
 	let Some(hello) = probe.tsp else {
 		return false;
 	};
-	omp_chat::present_print_flow(&mut std::io::stdout().lock(), hello, response).is_ok()
+	match omp_chat::present_print_flow(&mut std::io::stdout().lock(), hello, response) {
+		Ok(()) => true,
+		Err(omp_chat::PrintFlowError::Unpresented(_)) => false,
+		// Part of the flow reached the terminal: printing the text too would show it twice.
+		Err(omp_chat::PrintFlowError::Partial(_)) => true,
+	}
 }
 
 /// Text-mode stdout: the last assistant response across the submitted

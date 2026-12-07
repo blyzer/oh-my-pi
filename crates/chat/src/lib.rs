@@ -61,7 +61,7 @@ pub mod thinking;
 pub mod transcript;
 /// Native Tern Surface Protocol presentation.
 pub(crate) mod tsp;
-pub use tsp::{present_print_flow, print_flow_wanted};
+pub use tsp::{PrintFlowError, present_print_flow, print_flow_wanted};
 /// Welcome banner.
 pub mod welcome;
 

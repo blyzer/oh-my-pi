@@ -1508,11 +1508,54 @@ pub fn print_flow_wanted(
 		&& omp_tui::tsp::probe_wanted(inside_multiplexer, var)
 }
 
+/// Why [`present_print_flow`] did not present its text as a flow.
+#[derive(Debug)]
+pub enum PrintFlowError {
+	/// Nothing reached the terminal, so the caller may print the text plainly.
+	Unpresented(io::Error),
+	/// Part of the flow reached the terminal, so printing the text plainly would
+	/// show it twice.
+	Partial(io::Error),
+}
+
+/// Records whether the terminal accepted any of the flow's bytes.
+struct Written<'a, W> {
+	inner: &'a mut W,
+	any:   bool,
+}
+
+impl<W: io::Write> io::Write for Written<'_, W> {
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		let written = self.inner.write(buf)?;
+		self.any |= written > 0;
+		Ok(written)
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.inner.flush()
+	}
+}
+
 /// Presents `text` as one settled block of a `flow` surface and closes it with
 /// `keep`, so it stays in the terminal's scrollback. A terminal without the
 /// `flow` feature is refused with [`io::ErrorKind::Unsupported`] before
-/// anything is written.
-pub fn present_print_flow(writer: &mut impl io::Write, hello: Hello, text: &str) -> io::Result<()> {
+/// anything is written. A failure once bytes reached `writer` is
+/// [`PrintFlowError::Partial`].
+pub fn present_print_flow(
+	writer: &mut impl io::Write,
+	hello: Hello,
+	text: &str,
+) -> Result<(), PrintFlowError> {
+	let mut written = Written { inner: writer, any: false };
+	match present_flow_block(&mut written, hello, text) {
+		Ok(()) => Ok(()),
+		Err(error) if written.any => Err(PrintFlowError::Partial(error)),
+		Err(error) => Err(PrintFlowError::Unpresented(error)),
+	}
+}
+
+/// Writes the flow: one settled block, then its close.
+fn present_flow_block(writer: &mut impl io::Write, hello: Hello, text: &str) -> io::Result<()> {
 	let mut surface = Surface::new(hello, Mode::Flow, false);
 	surface.present(
 		writer,
@@ -2201,8 +2244,35 @@ mod tests {
 	fn print_flow_without_the_flow_feature_writes_nothing() {
 		let mut out = Vec::new();
 		let error = present_print_flow(&mut out, hello(&[]), "unseen").unwrap_err();
-		assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+		match error {
+			PrintFlowError::Unpresented(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+			PrintFlowError::Partial(error) => panic!("nothing was written, yet: {error}"),
+		}
 		assert!(out.is_empty(), "nothing is written for a feature the terminal lacks");
+	}
+
+	#[test]
+	fn a_flow_that_fails_after_its_open_is_partial_not_unpresented() {
+		struct FailAtClose {
+			out: Vec<u8>,
+		}
+		impl io::Write for FailAtClose {
+			fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+				if buf.starts_with(b"\x1b_tsp;x;") {
+					return Err(io::ErrorKind::BrokenPipe.into());
+				}
+				self.out.extend_from_slice(buf);
+				Ok(buf.len())
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+		let mut writer = FailAtClose { out: Vec::new() };
+		let error = present_print_flow(&mut writer, hello(&["flow"]), "response").unwrap_err();
+		assert!(matches!(error, PrintFlowError::Partial(_)), "the open reached the terminal: {error:?}");
+		assert!(position(&writer.out, b"\x1b_tsp;o;").is_some(), "the surface was opened");
 	}
 
 	#[test]
