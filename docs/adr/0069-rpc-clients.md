@@ -106,7 +106,7 @@ The brief's gap 18 asks for "Generated RPC clients (Go, Python) from the existin
 - the conformance suite;
 - the plugin host.
 
-**D2. ADR 0048 is respected, not reopened.** This record releases no SDK and no artefact, so ADR 0048 Decision 2's revisit trigger does not fire. A later record that releases generated clients fires it as written, and waits for the owner's answer. This record does not amend ADR 0048.
+**D2. ADR 0048 is respected, not reopened.** This record releases no SDK and no artefact, so it does not itself fire ADR 0048 Decision 2's revisit trigger. The owner's 'si procede' answer (2026-12-03) fired it, as recorded by the owner's ruling of 2026-12-07 (see [ADR 0083](0083-python-sdk-generated-client.md)). This record does not amend ADR 0048.
 
 **D3. The contract is the `.proto` sources in git; the research note documents how to compile them.** The research note's section "Generating from the schema" gives the command. It is one `protox` invocation (the `bin` feature of the workspace's pinned 0.9.1) with `--include_imports` and `--include_source_info`, writing a self-contained descriptor set. `buf build` with the CI-pinned buf works too. Anyone can generate from that descriptor set with their own tools.
 
