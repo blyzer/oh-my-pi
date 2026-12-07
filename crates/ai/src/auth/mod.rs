@@ -2,6 +2,7 @@
 //! login protocols.
 
 pub mod adc;
+pub mod alibaba_coding_plan;
 pub mod alibaba_token_plan;
 pub mod apply;
 pub mod attribution;
@@ -25,6 +26,11 @@ pub mod spec;
 pub mod store;
 pub use adc::{
 	AdcEngine, AdcError, AdcResolution, AdcRuntime, AdcRuntimeError, AdcSourceKind, SystemAdcRuntime,
+};
+pub use alibaba_coding_plan::{
+	ALIBABA_CODING_PLAN_BASE_URL, ALIBABA_CODING_PLAN_CN_BASE_URL, AlibabaCodingPlanCredential,
+	AlibabaCodingPlanLoginEngine, AlibabaCodingPlanLoginError, AlibabaCodingPlanShaper,
+	parse_alibaba_coding_plan_credential, serialize_alibaba_coding_plan_credential,
 };
 pub use alibaba_token_plan::{
 	ALIBABA_TOKEN_PLAN_BASE_URL, ALIBABA_TOKEN_PLAN_CN_BASE_URL, AlibabaTokenPlanCredential,

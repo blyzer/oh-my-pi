@@ -8,6 +8,7 @@ use omp_core::{SecretString, Str};
 use thiserror::Error;
 
 use super::{
+	alibaba_coding_plan::AlibabaCodingPlanShaper,
 	alibaba_token_plan::AlibabaTokenPlanShaper,
 	github_copilot::{CopilotProbeFuture, GithubCopilotShaper},
 };
@@ -33,6 +34,8 @@ pub type ProviderShapeFuture<'a> = Either<Ready<Option<ShapedCredential>>, Copil
 pub enum ProviderShaper {
 	/// GitHub Copilot envelope parsing and plan-endpoint discovery.
 	GithubCopilot(GithubCopilotShaper),
+	/// Alibaba Coding Plan envelope parsing and endpoint routing.
+	AlibabaCodingPlan(AlibabaCodingPlanShaper),
 	/// Alibaba Token Plan envelope parsing.
 	AlibabaTokenPlan(AlibabaTokenPlanShaper),
 }
@@ -42,6 +45,7 @@ impl ProviderShaper {
 	pub fn provider(&self) -> &ProviderId<str> {
 		match self {
 			Self::GithubCopilot(shaper) => shaper.provider(),
+			Self::AlibabaCodingPlan(shaper) => shaper.provider(),
 			Self::AlibabaTokenPlan(shaper) => shaper.provider(),
 		}
 	}
@@ -56,6 +60,7 @@ impl ProviderShaper {
 	) -> ProviderShapeFuture<'a> {
 		match self {
 			Self::GithubCopilot(shaper) => shaper.shape(raw, route_base_url, deadline),
+			Self::AlibabaCodingPlan(shaper) => shaper.shape(raw, route_base_url, deadline),
 			Self::AlibabaTokenPlan(shaper) => shaper.shape(raw, route_base_url, deadline),
 		}
 	}
@@ -103,6 +108,26 @@ impl CredentialShaperRegistry {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn coding_plan_and_token_plan_shapers_register_side_by_side() {
+		let mut registry = CredentialShaperRegistry::new();
+		registry
+			.register(ProviderShaper::AlibabaTokenPlan(AlibabaTokenPlanShaper::new()))
+			.expect("token plan shaper");
+		registry
+			.register(ProviderShaper::AlibabaCodingPlan(AlibabaCodingPlanShaper::new()))
+			.expect("coding plan shaper");
+		assert!(
+			registry
+				.get(ProviderId::from_ref("alibaba-coding-plan"))
+				.is_some()
+		);
+		let error = registry
+			.register(ProviderShaper::AlibabaCodingPlan(AlibabaCodingPlanShaper::new()))
+			.expect_err("duplicate coding plan shaper");
+		assert_eq!(error.provider.as_str(), "alibaba-coding-plan");
+	}
 
 	#[test]
 	fn duplicate_provider_registration_is_rejected() {
