@@ -6,6 +6,7 @@ use std::{
 	fmt::Display,
 	future::Future,
 	hash::{Hash, Hasher},
+	io,
 	str::{self, FromStr},
 	sync::{Arc, LazyLock, OnceLock, atomic},
 };
@@ -1223,6 +1224,26 @@ fn edit_rejection_exception(py: Python<'_>, rejected: &document_pb::TransactionR
 		Ok(PyErr::from_value(value))
 	})();
 	result.unwrap_or_else(|error| error)
+}
+
+/// The inherited dial descriptor could not be adopted. The typed I/O cause
+/// stays attached as the source; `rendered_chain` renders it at the boundary.
+#[derive(Debug)]
+struct DialDescriptorUnusable {
+	fd:     i32,
+	source: Arc<io::Error>,
+}
+
+impl Display for DialDescriptorUnusable {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "the extension dial descriptor {} is not usable", self.fd)
+	}
+}
+
+impl std::error::Error for DialDescriptorUnusable {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(self.source.as_ref())
+	}
 }
 
 /// Renders an error and its source chain once, at the Python boundary: the
@@ -4143,16 +4164,17 @@ fn _open_environment_scope_dial(
 	session_generation: u64,
 	pty_denied: bool,
 ) -> PyResult<(Py<PyEnvironmentBackend>, Py<PyAny>)> {
-	static DIAL: OnceLock<Result<omp_env::DialDescriptor, String>> = OnceLock::new();
+	static DIAL: OnceLock<Result<omp_env::DialDescriptor, Arc<io::Error>>> = OnceLock::new();
 	let dial = DIAL.get_or_init(|| {
 		// SAFETY: the parent placed `fd` for this host and nothing else in the
 		// process owns it; `get_or_init` runs this closure at most once.
-		unsafe { omp_env::DialDescriptor::from_inherited(fd) }.map_err(|error| error.to_string())
+		unsafe { omp_env::DialDescriptor::from_inherited(fd) }.map_err(Arc::new)
 	});
-	let dial = dial.as_ref().map_err(|message| {
-		EnvUnavailable::new_err(format!(
-			"the extension dial descriptor {fd} is not usable: {message}"
-		))
+	let dial = dial.as_ref().map_err(|source| {
+		EnvUnavailable::new_err(rendered_chain(&DialDescriptorUnusable {
+			fd,
+			source: Arc::clone(source),
+		}))
 	})?;
 	open_environment_scope(
 		py,
