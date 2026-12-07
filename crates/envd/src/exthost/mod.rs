@@ -7,6 +7,8 @@
 pub mod backends;
 pub mod cancel;
 pub mod control;
+#[cfg(unix)]
+pub mod dial;
 pub mod dispatch;
 pub mod extensions;
 pub mod lifecycle;

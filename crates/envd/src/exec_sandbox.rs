@@ -2368,6 +2368,42 @@ mod tests {
 		assert!(!runs_unsandboxed(refused), "a refused policy keeps failing the session open");
 	}
 
+	/// ADR 0075: a fresh data directory has none of the credential store files,
+	/// and the command sandbox always read-denies them. Bubblewrap can only mask
+	/// a read-deny path that exists, so without a way to deny an absent path
+	/// every command sandbox on Linux is refused (`FsReadDeny` missing) and a
+	/// sandboxed extension is never admitted. Skips where bwrap is absent,
+	/// except when `OMP_REQUIRE_LIVE_BUBBLEWRAP` is set.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn live_bubblewrap_command_sandbox_is_active_over_an_absent_credential_store() {
+		if !omp_sandbox::backend_status(omp_sandbox::Backend::Bubblewrap).is_available() {
+			assert!(
+				std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+				"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+			);
+			return;
+		}
+		let workspace = tempfile::tempdir().expect("workspace");
+		let data = tempfile::tempdir().expect("fresh data directory");
+		let store = crate::exec_settings::credential_store_paths(data.path());
+		assert!(
+			store.iter().all(|path| !path.exists()),
+			"a fresh data directory has none of the store files"
+		);
+		let settings = SandboxSettings {
+			mode: ExecSandboxMode::WorkspaceWrite,
+			protected_write_paths: store,
+			..SandboxSettings::default()
+		};
+		assert_eq!(
+			probe(&settings, workspace.path()),
+			SandboxState::Active,
+			"the credential store files are denied to reads, so the sandbox must be constructible \
+			 when they do not exist yet"
+		);
+	}
+
 	#[test]
 	fn probing_an_off_sandbox_constructs_nothing_and_reports_off() {
 		let workspace = tempfile::tempdir().expect("workspace");

@@ -658,7 +658,8 @@ jobs:
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "20";' 'Acquire::https::Timeout "20";' \
             | sudo tee /etc/apt/apt.conf.d/99-fail-fast >/dev/null
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y pipx zstd
+          # bubblewrap confines a user extension's host in the P9 sandbox proofs (ADR 0075).
+          sudo apt-get install --no-install-recommends -y bubblewrap pipx zstd
           command -v uv >/dev/null || pipx install uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -709,6 +710,11 @@ jobs:
       # (`threads-required = "num-cpus"` in .config/nextest.toml), so these
       # proofs never race for sockets or the shared embedded interpreter.
       - name: Run proofs P9-P14
+        env:
+          # The hosted runner refuses Bubblewrap's loopback setup, so the P9 proofs that start a
+          # user extension's host print NOT EXERCISED here instead of running (ADR 0075). Only this
+          # step sets it; BuildBuddy's remote-p9-linux-gates run is the evidence.
+          OMP_E2E_HOSTED_BWRAP_LOOPBACK_SKIP: "1"
         run: |
           cargo nextest run --profile ci -p omp-e2e --locked \
             --test p9_isolation \

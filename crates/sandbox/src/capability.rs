@@ -407,6 +407,18 @@ impl Backend {
 		}
 	}
 
+	/// Returns whether `Runner::compile` refuses every exact Unix-domain socket
+	/// path grant on this backend.
+	///
+	/// Bubblewrap and Landlock cannot scope `connect` to one socket path, so
+	/// they fail closed with [`crate::SandboxError::EnforcementUnavailable`]
+	/// rather than widening Unix-socket access. A caller that must run there
+	/// passes the socket as an inherited descriptor and requests no path grant.
+	#[must_use]
+	pub const fn rejects_unix_socket_path_grants(self) -> bool {
+		matches!(self, Self::Bubblewrap | Self::Landlock)
+	}
+
 	/// Iterates over every known backend in serialized-name order.
 	pub fn all() -> impl ExactSizeIterator<Item = Self> {
 		[
