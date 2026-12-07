@@ -8634,7 +8634,6 @@ dependencies = [
  "bytes",
  "omp-adw",
  "omp-core",
- "omp-journal",
  "omp-proto",
  "omp-sandbox",
  "proptest",
