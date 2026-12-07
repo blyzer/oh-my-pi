@@ -1357,7 +1357,8 @@ print("ok visible=%s path_connect=%s" % (visible, outcome))
 	async fn trusted_host_does_not_inherit_the_drivers_environment() {
 		let mut host = host_fixture(false);
 		host.spawn_spec.key = HostKey::new("workspace", "trusted", "fixture");
-		host.spawn_spec.executable = environment_printing_host(host._root.path());
+		host.spawn_spec.executable =
+			environment_printing_host(host.env_socket.parent().expect("temp root"));
 		export_driver_secrets();
 		let spawned = spawn(host.spawn_spec.clone())
 			.await
@@ -1375,7 +1376,8 @@ print("ok visible=%s path_connect=%s" % (visible, outcome))
 			return;
 		}
 		let mut host = host_fixture(false);
-		host.spawn_spec.executable = environment_printing_host(host._root.path());
+		host.spawn_spec.executable =
+			environment_printing_host(host.env_socket.parent().expect("temp root"));
 		export_driver_secrets();
 		let spawned = spawn(host.spawn_spec.clone())
 			.await
