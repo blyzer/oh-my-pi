@@ -286,7 +286,7 @@ per event, set if *anything* answers for it. The core stores it as `[AtomicU64; 
 site is a single masked bit test.
 
 An unsubscribed event therefore costs one `u64` load, one AND, one branch. No payload dataclass is
-constructed, no protobuf message is encoded, no CONTROL frame is written, no per-extension map is
+constructed, no JSON body is encoded, no CONTROL frame is written, no per-extension map is
 walked. pi has the right instinct — `hasHandlers(eventType)` and the zero-handler bypass avoid
 `structuredClone(messages)` in `emitContext` (`runner.ts:1328`, `1600`) — but pays a `Map` lookup
 per extension per emit and still allocates a context object per event that has any subscriber at
@@ -2461,8 +2461,8 @@ the protobuf files themselves.
   exists.** `WorkerHello`, `RegisterTools`, `ToolDecl`, `SchemaConstraint`, `GrammarConstraint`,
   `ToolConstraint`, `GrammarSyntax`, `InvokeTool`, `CancelTool`, `ToolUpdate`, `ToolComplete`,
   `ToolAborted`, `Ping`, `Pong`, `ProtocolError`, `ProtocolErrorCode`, and the
-  `HostFrame` / `WorkerFrame` envelopes (`toolhost.proto:20-156`). Varint-length-delimited protobuf
-  over stdio; `request_id` 0 reserved for hello, registration and health; nonzero unique per
+  `HostFrame` / `WorkerFrame` envelopes (`toolhost.proto:20-156`). Carried as 4-byte big-endian length
+  plus one JSON object frames on an inherited descriptor, not stdio protobuf; `request_id` 0 reserved for hello, registration and health; nonzero unique per
   in-flight invocation; a terminal `ToolComplete` / `ToolAborted` fuses the invocation stream.
   Three things in it are already the design this document assumes: `ToolDecl` "adds revision and
   constraint identity to the canonical inference tool definition instead of duplicating

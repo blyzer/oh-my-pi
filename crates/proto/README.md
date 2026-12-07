@@ -14,7 +14,7 @@
   conflict, partial-effect, and dry-run projections; every operation is schema
   revision-fenced and restores may additionally reject a stale workspace
   generation. Process endpoints are optional readiness-derived data.
-- `proto/omp/toolhost/v1` defines the varint-framed stdio protocol between the environment host and a supervised Python worker.
+- `proto/omp/toolhost/v1` defines the message contract for the Python extension host's CONTROL channel and the `__omp-py-worker` child. Only the child speaks it as varint-framed protobuf over stdio (`crates/envd/src/worker_child.rs`); the extension host's CONTROL frame is a 4-byte big-endian length plus one JSON object on an inherited descriptor (ADR 0083).
 - `build.rs` recursively compiles the schemas with the pure-Rust `protox` compiler and `tonic-prost-build`, writing one generated Rust file per Protobuf package to `OUT_DIR`.
 - `src/lib.rs` includes those generated package files, re-exports their modules, and exposes the wire-visible `SCHEMA_REV`.
 - `buf.yaml` configures `buf format`/`buf lint` over `.proto` sources; run them via `just proto-fmt` / `just proto-lint` from the workspace root, or `buf format -w` / `buf lint` from this directory. This is formatting and linting only — Rust bindings still come from `build.rs`/`protox`, never `buf generate`.

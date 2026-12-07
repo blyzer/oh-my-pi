@@ -491,8 +491,8 @@ command *name* position, or a `WordPiece::CommandSubstitution` inside an argumen
 declared opaque evaluator consumes. It is the flag that must force review rather than silently
 passing an allowlist: `eval "$CMD"` has no argv worth matching.
 
-Channel: the IR travels on CONTROL, attached to the `tool_call` event, as one protobuf
-sub-message. Latency class: per call, computed once by the parser the shell engine will use
+Channel: the IR travels on CONTROL, attached to the `tool_call` event, as a structured value in the
+CONTROL frame body. Latency class: per call, computed once by the parser the shell engine will use
 anyway. Fail policy: a parse failure never fails the event — it arrives with `parse_ok=False`
 so the policy decides, matching `pi-menshen`'s degrade-to-review behaviour rather than
 `cc-safety-net`'s hard `i0` denial.
@@ -2274,8 +2274,9 @@ establish the final state (`crates/tools/src/shell.rs:143`).
 
 #### `toolhost/v1` — dispatching the phases to the host
 
-CONTROL is `toolhost/v1` (`crates/proto/proto/omp/toolhost/v1/toolhost.proto`): varint-length-
-delimited `HostFrame`/`WorkerFrame` over stdio, `request_id 0` reserved for hello, registration
+CONTROL is described by `toolhost/v1` (`crates/proto/proto/omp/toolhost/v1/toolhost.proto`) but framed as
+a 4-byte big-endian length plus one JSON object on an inherited descriptor; its `HostFrame`/`WorkerFrame`
+message contract reserves `request_id 0` for hello, registration
 and health, nonzero ids unique per in-flight invocation, and a terminal frame fusing a stream.
 Policy needs exactly two frame pairs on top of that, and the event/verdict pair itself is
 `docs/py/05-hooks.md`'s to define:

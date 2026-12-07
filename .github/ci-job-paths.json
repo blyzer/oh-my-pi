@@ -19,7 +19,7 @@
         "lintx_ratchet": ["**/*.rs", "tools/lintx/**", "Cargo.toml", "Cargo.lock", ".cargo/**", ".config/**", "rust-toolchain.toml", "justfile", "scripts/remote-verify.sh", "scripts/remote-verify-runner.sh", ".github/actions/buildbuddy-*/**", "!docs/*.rs"],
         "runtime_spec": ["crates/**", "scripts/check-spec.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain.toml", "justfile", "scripts/remote-verify.sh", "scripts/remote-verify-runner.sh", ".github/actions/buildbuddy-*/**"],
         "extensions_conformance": ["extensions/**", "crates/py/**", "docs/py/**", "scripts/check-extension-conformance.py"],
-        "tla_model": ["docs/adr/0034/**", "scripts/check-tla-models.sh"],
+        "tla_model": ["docs/adr/0034/**", "scripts/check-tla-models.sh", "crates/tui/src/slots.rs", "crates/tui/tests/elastic_props.rs", "crates/tui/tests/seal_rebuild.rs", "crates/chat/src/transcript.rs"],
         "licenses": ["Cargo.toml", "Cargo.lock", "**/Cargo.toml", "about.toml", "deny.toml", "LICENSE*", "**/LICENSE*", "THIRD-PARTY-NOTICES*", "**/THIRD-PARTY-NOTICES*", "crates/py/requirements.txt", "crates/py/notices/**", "justfile"],
         "rust": ["@build", "@mac_native", "docs/py/**", "scripts/affected-crates.py"],
         "lint_macos": ["@build", "@mac_native", "clippy.toml"],
