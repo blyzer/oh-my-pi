@@ -474,6 +474,15 @@ fn plan_absent_read_denies(
 			unsupported = true;
 			continue;
 		};
+		// A snapshot that would hold too many entries is refused here, so the
+		// guarantee is reported unavailable instead of failing the launch later.
+		let oversized = fs::read_dir(&directory).map_or(true, |entries| {
+			entries.take(MAX_SNAPSHOT_ENTRIES + 1).count() > MAX_SNAPSHOT_ENTRIES
+		});
+		if oversized {
+			unsupported = true;
+			continue;
+		}
 		// The ancestor can be reached through a symlink that leaves the mounted
 		// roots. A snapshot of its target would bind that directory's entries into
 		// a view that never mounted them.

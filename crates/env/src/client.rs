@@ -5197,8 +5197,12 @@ fn wait_readable(
 
 	let mut entry =
 		nix::libc::pollfd { fd: socket.as_raw_fd(), events: nix::libc::POLLIN, revents: 0 };
-	let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+	// `poll` is not restarted after a signal, so every retry waits only for what
+	// is left of the one deadline; a signal cannot extend the wait.
+	let deadline = std::time::Instant::now() + timeout;
 	loop {
+		let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+		let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
 		// SAFETY: `entry` is one initialised `pollfd` for the duration of the call.
 		match unsafe { nix::libc::poll(&raw mut entry, 1, millis) } {
 			1.. => return Ok(()),
