@@ -96,17 +96,20 @@ struct BlobLedger {
 	states:  FastHashMap<String, BlobState>,
 	queries: VecDeque<BlobQuery>,
 	replies: VecDeque<Vec<Str>>,
-	/// Replies still owed to queries asked before the last reset.
+	/// Replies still owed to queries asked before a reset. Each reset adds what
+	/// it leaves owed, and each such reply pops one: a later reset keeps the
+	/// count an earlier one left.
 	stale:   usize,
 }
 
 impl BlobLedger {
 	/// A new terminal epoch asks again: the terminal may have lost what it held.
 	fn reset(&mut self) {
-		// The terminal still owes a reply to each query it has not answered, and
-		// those replies belong to the old epoch: they must not pair with a query
-		// asked after this reset. A reply already queued is not owed.
-		self.stale = self.queries.len().saturating_sub(self.replies.len());
+		// The terminal still owes a reply to each query it has not answered. Those
+		// replies belong to the old epoch and must not pair with a query asked after
+		// this reset. A reply already queued is not owed. Owed replies from an earlier
+		// reset stay owed, so the count accumulates.
+		self.stale += self.queries.len().saturating_sub(self.replies.len());
 		self.states.clear();
 		self.queries.clear();
 		self.replies.clear();
@@ -2156,6 +2159,36 @@ mod tests {
 		assert!(
 			position(&writer.out, b"\x1b_tsp;b;").is_some(),
 			"the new reply decides: the blob is sent"
+		);
+	}
+
+	#[test]
+	fn replies_owed_across_two_resets_do_not_settle_a_query_of_the_third_epoch() {
+		let digest = Hash32::sum(PNG).to_hex();
+		let id = digest.as_str();
+		let mut surface = image_surface(&["blobs"], source_of(PNG));
+		let mut writer = Flaky::default();
+		present_with(&mut surface, &mut writer, &[], Duration::ZERO).expect("open");
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
+			.expect("the first epoch asks");
+		// Tern drops the surface, then the program re-enters it, before the first
+		// epoch's reply arrives: two resets in a row, with no query between them.
+		surface.incoming(Incoming::Event(Event::Gone {
+			sf:  None,
+			ids: vec![Str::new_static(SURFACE_ID)],
+		}));
+		surface.reenter(false);
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::ZERO)
+			.expect("the third epoch asks again");
+		// The first epoch's reply claims the terminal holds the blob. It settles
+		// nothing; the third epoch's own reply says it lacks the blob.
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: vec![Str::new(id)] }));
+		surface.incoming(Incoming::Reply(Reply::Blobs { have: Vec::new() }));
+		present_with(&mut surface, &mut writer, &[image_block(1, id)], Duration::from_secs(1))
+			.expect("present");
+		assert!(
+			position(&writer.out, b"\x1b_tsp;b;").is_some(),
+			"the third epoch's own reply decides: the blob is sent"
 		);
 	}
 
