@@ -1586,8 +1586,9 @@ normalized bytes, masked to 4 hex digits, `snapshots.rs:566-570`) and the dialec
 **`crates/proto`** — the wire contract, and more of Lesson #8 is already on it than the
 Rust-side survey suggests.
 
-- `omp/toolhost/v1/toolhost.proto` is the Python worker stdio protocol: varint-length-
-  delimited protobuf, `request_id` 0 reserved for hello/registration/health, nonzero and
+- `omp/toolhost/v1/toolhost.proto` names the CONTROL message contract between the supervisor and
+  the extension host; the frame is a 4-byte big-endian length plus one JSON object, not stdio
+  protobuf. The contract reserves `request_id` 0 for hello/registration/health, nonzero and
   unique per in-flight invocation, and a terminal `ToolComplete`/`ToolAborted` fusing the
   stream (`toolhost.proto:9-18`).
 - **`ToolDecl.rev` (tag 2)** — `family@rev` already has a wire home, and the file's own

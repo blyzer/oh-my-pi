@@ -30,7 +30,7 @@ Citation rules for this record:
 
 ### Owner question: remote execution in core or an extension?
 
-Should remote build execution remain in omp core, or move outside as an extension? The [2026-11-05 amendment](#amendment-2026-11-05-vendor-integration-leaves-core) records the owner's ruling. Dimension 1 is decided, and dimension 2 is scoped but not built. The ruling does not reverse the existing acceptance gate. The following observations describe the tree at `3271627d1e`, not the historical source pin above.
+Should remote build execution remain in omp core, or move outside as an extension? The [2026-11-05 amendment](#amendment-2026-11-05-vendor-integration-leaves-core) records the owner's ruling. Dimension 1 is decided. Dimension 2 has code (`crates/driver/src/delegated_backend.rs`, `extensions/buildbuddy/`; checked 2026-12-07), but it is unproven live: the ADR 0081 S3 live run, remote envd and cancel through the extension are open. The ruling does not reverse the existing acceptance gate. The following observations describe the tree at `3271627d1e`, not the historical source pin above.
 
 - `crates/exec/src/backend.rs:ExecutionBackend` is a generic, statically dispatched trait, not an enum or a dyn-compatible trait. An external crate can implement it, and `crates/agent/src/jobs.rs:JobBoard::attach_execution_run` accepts a generic `ExecutionRun`. A runtime-loaded backend cannot be dropped in as `dyn ExecutionBackend`. [INFERENCE] A concrete in-core adapter could delegate to an external implementation. See ADR 0047 for the trait definition.
 - Among omp crates, `crates/exec-reapi/Cargo.toml` depends on `omp-exec`, `omp-adw`, `omp-core`, and `omp-observability`; `crates/exec-buildbuddy/Cargo.toml` depends on `omp-exec`, `omp-adw`, `omp-core`, and optionally `omp-exec-reapi`. Neither backend depends on envd, driver, session, journal, or agent. They can be separated from envd without first replacing envd internals, though their other dependencies and composition still need handling. `crates/exec-local/src/lib.rs:LocalBackend` uses `omp_envd::exec::ExecHost`, and `crates/exec-ssh/src/lib.rs:SshBackend` uses `omp_envd::ssh::SshService`; moving those backends independently requires replacing or exposing those dependencies.
@@ -1146,6 +1146,8 @@ client-CPU verdict, a warm-state backend, the relief threshold, owner acceptance
 check are still open. The record stays `proposed`. The 2026-11-04 section below is superseded by the
 2026-11-11 amendment.
 
+Owner ruling on the relief measurement (pointer only): it will not be run. See `docs/research/adr-partials-closeout-decisions.md:9`, dated 2026-12-06, relayed there from the Step 2 brief rather than quoted from the owner.
+
 Composed into a product path (Part L Slice 1 and the Slice 2 local path):
 
 - The ADW remote code phase. `crates/driver/src/adw/remote.rs:ProductionAdwHost::run_remote`
@@ -1876,7 +1878,7 @@ None touches a backend.
    job-board integration (accepted with conditions 2026-11-11) does not yet specify the producer caller.
 9. **Code location and shipping: dimension 1 DECIDED 2026-11-05.** BuildBuddy does not stay in
    `omp2`. Core keeps only the generic, extensible ground, and vendor integration moves outside as
-   an extension. Dimension 2, what ships in the binary, is scoped but not built. See
+   an extension. Dimension 2, what ships in the binary, was scoped on 2026-11-05 and now has code, unproven live (see "Status in omp"). See
    [Amendment (2026-11-05)](#amendment-2026-11-05-vendor-integration-leaves-core).
 
 ### Review record (2026-10-08)
@@ -1964,6 +1966,8 @@ The owner ruled on the first two dimensions of the owner question in Context.
 Nothing in this amendment is implemented. At `230efc0df8` every vendor item named below is still
 in core. This record stays proposed. The production gate of the 2026-10-31 amendment, the gap to
 acceptance, and the success criteria are unchanged.
+
+Note 2026-12-07: "scoped but not built" and "Nothing in this amendment is implemented" describe `230efc0df8`. Dimension 2 now has code: `crates/driver/src/delegated_backend.rs` (`DelegatedBackend`, which reaches `exec/describe`, `exec/start`, `exec/poll`, `exec/get_log` and `exec/cancel` through `InvokeDevice`, ADR 0081 S2) and `extensions/buildbuddy/`. It is unproven live (ADR 0081 S3), and the backend declares `CancelSupport::None`.
 
 ### Grounds for the ruling
 
