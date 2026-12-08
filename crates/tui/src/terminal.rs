@@ -408,7 +408,53 @@ mod platform {
 		drain_fd(input_fd(tty), maximum, idle)
 	}
 
+	/// Holds a descriptor nonblocking for one drain and restores its mode on
+	/// drop.
+	///
+	/// The drain polls before it reads, and another reader can take the bytes in
+	/// between. A blocking `read` would then wait for input that never comes, so
+	/// nonblocking reads return `EAGAIN` and the drain's own deadline ends it.
+	struct NonblockingScope {
+		fd:              RawFd,
+		was_nonblocking: bool,
+	}
+
+	impl NonblockingScope {
+		fn enter(fd: RawFd) -> io::Result<Self> {
+			// SAFETY: `F_GETFL` only reads the status flags of `fd`.
+			let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+			if flags < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			let was_nonblocking = flags & libc::O_NONBLOCK != 0;
+			if !was_nonblocking {
+				// SAFETY: `F_SETFL` with the flags just read plus `O_NONBLOCK` changes only
+				// that bit.
+				if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+					return Err(io::Error::last_os_error());
+				}
+			}
+			Ok(Self { fd, was_nonblocking })
+		}
+	}
+
+	impl Drop for NonblockingScope {
+		fn drop(&mut self) {
+			if self.was_nonblocking {
+				return;
+			}
+			// SAFETY: clears only `O_NONBLOCK` on the descriptor this scope set it on.
+			unsafe {
+				let flags = libc::fcntl(self.fd, libc::F_GETFL);
+				if flags >= 0 {
+					libc::fcntl(self.fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+				}
+			}
+		}
+	}
+
 	fn drain_fd(fd: RawFd, maximum: Duration, idle: Duration) -> io::Result<()> {
+		let _nonblocking = NonblockingScope::enter(fd)?;
 		let started = Instant::now();
 		let mut last_data = started;
 		let mut buffer = [0; 256];
@@ -1518,8 +1564,9 @@ impl Terminal {
 		record_error(terminal_write_all(&mut self.tty, &input_reports_off), &mut first_error);
 		record_error(self.tty.flush(), &mut first_error);
 		record_error(self.stop_progress(false), &mut first_error);
-		// The pump thread reads the same handle; stop it before the drain
-		// below so teardown owns the descriptor exclusively.
+		// The pump thread reads the same device through its own handle; stop it
+		// first so it stops reading. The drain below does not depend on that: a
+		// byte the pump takes is simply not waited for.
 		self.pump.stop();
 		record_error(
 			platform::drain(&self.tty, &self.platform, DRAIN_MAX, DRAIN_IDLE),
@@ -3091,6 +3138,65 @@ mod tests {
 		assert!(elapsed >= Duration::from_millis(15));
 		assert!(elapsed < Duration::from_millis(200));
 	}
+	fn descriptor_flags(fd: std::os::fd::RawFd) -> libc::c_int {
+		// SAFETY: `F_GETFL` only reads the status flags of `fd`, which the test owns.
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+		assert!(flags >= 0, "descriptor flags read");
+		flags
+	}
+
+	#[test]
+	fn input_drain_restores_the_descriptor_mode_it_found() {
+		let (reader, writer) = pipe().expect("pipe opens");
+		let fd = reader.as_raw_fd();
+		write(&writer, b"late release").expect("pipe accepts input");
+		let before = descriptor_flags(fd);
+		platform::drain_for_test(fd, Duration::from_millis(300), Duration::from_millis(20))
+			.expect("drain succeeds");
+		assert_eq!(descriptor_flags(fd) & libc::O_NONBLOCK, before & libc::O_NONBLOCK);
+	}
+
+	/// Regression: `drain` polls before it reads, so a byte another reader takes
+	/// in between used to leave the drain blocked in `read` with no writer to
+	/// wake it. The drain must return on its own deadline instead.
+	#[test]
+	fn drain_returns_when_another_reader_takes_the_byte() {
+		let (reader, writer) = pipe().expect("pipe opens");
+		let fd = reader.as_raw_fd();
+		for round in 0..50 {
+			let (done_tx, done_rx) = std::sync::mpsc::channel();
+			thread::spawn(move || {
+				let _ = done_tx.send(platform::drain_for_test(
+					fd,
+					Duration::from_secs(2),
+					Duration::from_millis(50),
+				));
+			});
+			let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+			thread::spawn(move || {
+				let mut byte = [0_u8; 1];
+				// SAFETY: `byte` is writable for one byte, and `fd` stays open until the test
+				// returns.
+				let count = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+				let _ = taken_tx.send(count);
+			});
+			// Both readers wait when the byte arrives: whichever wakes first takes it.
+			thread::sleep(Duration::from_millis(5));
+			write(&writer, b"x").expect("pipe accepts input");
+			match done_rx.recv_timeout(Duration::from_secs(5)) {
+				Ok(drained) => drained.expect("drain succeeds"),
+				Err(_) => panic!("drain hung in round {round}"),
+			}
+			if taken_rx.try_recv().is_err() {
+				// The drain took the byte, so the other read still waits: release it.
+				write(&writer, b"y").expect("pipe accepts input");
+				taken_rx
+					.recv_timeout(Duration::from_secs(5))
+					.expect("competing read is released");
+			}
+		}
+	}
+
 	#[test]
 	fn resize_pipe_wakes_coalesces_and_preserves_input() {
 		if env::var_os("OMP_TUI_RESIZE_PIPE_CHILD").is_none() {
