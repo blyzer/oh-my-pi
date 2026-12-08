@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Tests for clients/python/omp_sessions.py (ADR 0083 O1, S3).
+
+Two kinds of test live here, and the names say which:
+
+* fake-host tests run the client against in-process fake services on Unix
+  sockets. They check the client's own logic: frame order, the Welcome cursor,
+  refusals, the timeout, size checks. They do NOT prove the real daemon behaves
+  this way.
+* the real-daemon tests need an omp binary built from this commit and a harness
+  that starts `omp serve`. No such harness exists in Python yet, so they are
+  skipped with the reason stated (BLOCKED_REASON).
+
+Set `OMP_DESCRIPTOR_SET` to the descriptor set written by
+`cargo run -p omp-proto --example descriptor_set -- <path>` (or any descriptor
+set that `scripts/gen-python-client.py` accepts).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+GENERATOR = REPO / "scripts/gen-python-client.py"
+
+BLOCKED_REASON = (
+    "BLOCKED: needs an omp binary built from this commit (Rust builds run on BuildBuddy, "
+    "see remote-build-verification) and a Python harness that starts `omp serve` and waits "
+    "for its socket. No such harness exists yet (ADR 0069 Deferred 7; ADR 0083 S3)."
+)
+
+
+def build_client(out: Path) -> None:
+    spec = importlib.util.spec_from_file_location("gen_python_client", GENERATOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.generate(Path(os.environ["OMP_DESCRIPTOR_SET"]), out)
+
+
+WORK = tempfile.mkdtemp(prefix="omp-sessions-")
+build_client(Path(WORK))
+sys.path.insert(0, WORK)
+
+from grpclib.client import Channel  # noqa: E402
+from grpclib.const import Status  # noqa: E402
+from grpclib.exceptions import GRPCError  # noqa: E402
+from grpclib.server import Server  # noqa: E402
+from omp_client.gateway.v1 import gateway_pb2  # noqa: E402
+from omp_client.gateway.v1.gateway_grpc import GatewayBase  # noqa: E402
+from omp_client.session.v1 import session_pb2  # noqa: E402
+from omp_client.session.v1.session_grpc import SessionControlBase, SessionControlStub  # noqa: E402
+
+import omp_hello  # noqa: E402
+import omp_sessions  # noqa: E402
+
+LIVE = "01HLIVE0000000000000000000"
+DETACHED = "01HDETACHED0000000000000"
+
+
+def event(seq: int, body: dict | bytes) -> session_pb2.AttachFrame:
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return session_pb2.AttachFrame(event=session_pb2.EventFrame(epoch=1, seq=seq, bytes=raw))
+
+
+def append(seq: int, text: str) -> session_pb2.AttachFrame:
+    return event(seq, {"kind": "stream@1", "cause": "01HCAUSE", "sid": "s1", "op": "append", "text": text})
+
+
+def welcome(head_seq: int) -> session_pb2.AttachFrame:
+    return session_pb2.AttachFrame(
+        welcome=session_pb2.WelcomeFrame(epoch=1, head_seq=head_seq, label="demo", granted_scopes=["control"])
+    )
+
+
+class FakeSessionHost(SessionControlBase):
+    """A session owner socket that replays scripted frames. Not the real host."""
+
+    def __init__(
+        self,
+        sessions: list[session_pb2.SessionRef] | None = None,
+        frames: list[session_pb2.AttachFrame] | None = None,
+        accepted: bool = True,
+        hold: bool = False,
+    ) -> None:
+        self.sessions = sessions or []
+        self.frames = frames or []
+        self.accepted = accepted
+        self.hold = hold
+        self.submitted: list[session_pb2.ControlCommand] = []
+
+    async def ListSessions(self, stream) -> None:  # noqa: N802 (generated name)
+        await stream.recv_message()
+        await stream.send_message(session_pb2.SessionList(sessions=self.sessions))
+
+    async def Attach(self, stream) -> None:  # noqa: N802
+        await stream.recv_message()
+        for frame in self.frames:
+            await stream.send_message(frame)
+        if self.hold:
+            await asyncio.Event().wait()
+
+    async def Submit(self, stream) -> None:  # noqa: N802
+        self.submitted.append(await stream.recv_message())
+        await stream.send_message(
+            session_pb2.CommandReceipt(idempotency_key="k", accepted=self.accepted, seq=7, entry_id="01HENTRY")
+        )
+
+    async def Approve(self, stream) -> None:  # noqa: N802
+        raise GRPCError(Status.UNIMPLEMENTED, "fake host")
+
+    async def AnswerUi(self, stream) -> None:  # noqa: N802
+        raise GRPCError(Status.UNIMPLEMENTED, "fake host")
+
+    async def Open(self, stream) -> None:  # noqa: N802
+        raise GRPCError(Status.UNIMPLEMENTED, "fake host")
+
+
+class FakeGateway(GatewayBase):
+    """A daemon socket that answers Hello. Not the real daemon."""
+
+    async def Hello(self, stream) -> None:  # noqa: N802
+        await stream.recv_message()
+        await stream.send_message(
+            gateway_pb2.HelloResponse(
+                schema_rev=omp_hello.CLIENT_SCHEMA_REV,
+                min_schema_rev=1,
+                capabilities=[],
+                server_version="fake",
+            )
+        )
+
+
+def ref(session_id: str, is_live: bool, label: str = "demo") -> session_pb2.SessionRef:
+    return session_pb2.SessionRef(session_id=session_id, label=label, is_live=is_live, epoch=1)
+
+
+def with_session_socket(host, scenario):
+    """Serve host on a fresh Unix socket, run scenario(stub), and tear the server down."""
+
+    async def driver():
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "session.sock")
+            server = Server([host])
+            await server.start(path=path)
+            channel = Channel(path=path)
+            try:
+                return await scenario(SessionControlStub(channel))
+            finally:
+                channel.close()
+                server.close()
+                await server.wait_closed()
+
+    return asyncio.run(driver())
+
+
+class SessionListing(unittest.TestCase):
+    def test_lists_most_recent_first_and_picks_the_live_one(self) -> None:
+        sessions = [ref(DETACHED, False, "old"), ref(LIVE, True, "new")]
+        listed = with_session_socket(FakeSessionHost(sessions=sessions), omp_sessions.list_sessions)
+        self.assertEqual([s.session_id for s in listed], [DETACHED, LIVE])
+        self.assertEqual(omp_sessions.pick_session(listed).session_id, LIVE)
+
+    def test_a_named_session_must_exist_and_be_live(self) -> None:
+        sessions = [ref(DETACHED, False)]
+        with self.assertRaises(omp_sessions.NoLiveSession):
+            omp_sessions.pick_session(sessions, DETACHED)
+        with self.assertRaises(omp_sessions.NoSuchSession):
+            omp_sessions.pick_session(sessions, "01HNOPE")
+        with self.assertRaises(omp_sessions.NoLiveSession):
+            omp_sessions.pick_session(sessions)
+
+
+class PromptStreaming(unittest.TestCase):
+    def send(self, host: FakeSessionHost, **kwargs) -> omp_sessions.Reply:
+        async def scenario(stub):
+            return await omp_sessions.send_prompt(stub, LIVE, "hi", **kwargs)
+
+        return with_session_socket(host, scenario)
+
+    def test_collects_deltas_after_the_welcome_cursor_in_order(self) -> None:
+        frames = [
+            welcome(5),
+            session_pb2.AttachFrame(snapshot_chunk=session_pb2.SnapshotChunk(epoch=1, seq=5, index=0, bytes=b"{}", final=True)),
+            append(4, "before the cursor"),
+            append(6, "Hel"),
+            append(7, "lo"),
+        ]
+        seen: list[str] = []
+        host = FakeSessionHost(frames=frames)
+        reply = self.send(host, on_text=seen.append)
+        self.assertEqual(reply.text, "Hello")
+        self.assertEqual(seen, ["Hel", "lo"])
+        self.assertEqual(reply.ended, "stream_closed")
+        self.assertEqual(reply.receipt.entry_id, "01HENTRY")
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(host.submitted[0].prompt.text, "hi")
+        self.assertTrue(host.submitted[0].idempotency_key)
+
+    def test_only_append_text_counts(self) -> None:
+        frames = [
+            welcome(0),
+            event(1, {"kind": "stream@1", "sid": "s1", "op": "open"}),
+            event(2, {"kind": "patch@1", "data": {}}),
+            append(3, "kept"),
+            event(4, {"kind": "stream@1", "sid": "s1", "op": "close"}),
+        ]
+        self.assertEqual(self.send(FakeSessionHost(frames=frames)).text, "kept")
+
+    def test_a_refused_prompt_is_reported(self) -> None:
+        with self.assertRaises(omp_sessions.PromptRefused):
+            self.send(FakeSessionHost(frames=[welcome(0)], accepted=False))
+
+    def test_a_resync_is_reported_not_hidden(self) -> None:
+        frames = [welcome(0), session_pb2.AttachFrame(resync=session_pb2.ResyncFrame(reason="lagged"))]
+        with self.assertRaises(omp_sessions.ReplyIncomplete):
+            self.send(FakeSessionHost(frames=frames))
+
+    def test_a_stream_that_ends_before_welcome_is_reported(self) -> None:
+        with self.assertRaises(omp_sessions.ReplyIncomplete):
+            self.send(FakeSessionHost(frames=[]))
+
+    def test_non_json_event_bytes_are_refused(self) -> None:
+        frames = [welcome(0), event(1, b"not json")]
+        with self.assertRaises(omp_sessions.MalformedEvent):
+            self.send(FakeSessionHost(frames=frames))
+
+    def test_timeout_returns_the_partial_reply_and_says_so(self) -> None:
+        host = FakeSessionHost(frames=[welcome(0), append(1, "Hi")], hold=True)
+        reply = self.send(host, timeout=0.3)
+        self.assertEqual(reply.text, "Hi")
+        self.assertEqual(reply.ended, "timeout")
+
+
+class Limits(unittest.TestCase):
+    def test_limits_match_the_rust_sources(self) -> None:
+        def rust_const(path: str, name: str) -> int:
+            text = (REPO / path).read_text(encoding="utf-8")
+            match = re.search(rf"const {name}: usize = ([^;]+);", text)
+            if match is None:
+                self.fail(f"{name} is not declared in {path}")
+            return math.prod(int(part) for part in match.group(1).split("*"))
+
+        self.assertEqual(
+            omp_sessions.DAEMON_MESSAGE_MAX_BYTES,
+            rust_const("crates/proto/src/bounds.rs", "FRAME_MAX_BYTES"),
+        )
+        self.assertEqual(
+            omp_sessions.SESSION_MESSAGE_MAX_BYTES,
+            rust_const("crates/driver/src/session_wire.rs", "CONTROL_MESSAGE_MAX_BYTES"),
+        )
+        daemon = (REPO / "crates/app/src/daemon.rs").read_text(encoding="utf-8")
+        self.assertRegex(daemon, r"const RPC_MESSAGE_MAX_BYTES: usize = omp_proto::bounds::FRAME_MAX_BYTES;")
+
+    def test_py_client_respects_64_mib_limit(self) -> None:
+        """Client side only: a 64 MiB message is refused before it is sent, and one at the limit passes."""
+        limit = omp_sessions.DAEMON_MESSAGE_MAX_BYTES
+        base = gateway_pb2.HelloRequest(client="").ByteSize()
+        size = limit - base
+        for _ in range(3):
+            request = gateway_pb2.HelloRequest(client="x" * size)
+            size += limit - request.ByteSize()
+        exact = gateway_pb2.HelloRequest(client="x" * size)
+        self.assertEqual(exact.ByteSize(), limit)
+        omp_sessions.check_size(exact, limit)
+        over = gateway_pb2.HelloRequest(client="x" * (size + 1))
+        with self.assertRaises(omp_sessions.MessageTooLarge):
+            omp_sessions.check_size(over, limit)
+
+    def test_an_oversized_prompt_is_refused_before_anything_is_sent(self) -> None:
+        host = FakeSessionHost(frames=[welcome(0)])
+        prompt = "x" * (omp_sessions.SESSION_MESSAGE_MAX_BYTES + 1)
+
+        async def scenario(stub):
+            return await omp_sessions.send_prompt(stub, LIVE, prompt)
+
+        with self.assertRaises(omp_sessions.MessageTooLarge):
+            with_session_socket(host, scenario)
+        self.assertEqual(host.submitted, [])
+
+
+class CommandLine(unittest.TestCase):
+    def test_lists_then_streams_over_both_sockets(self) -> None:
+        sessions = [ref(LIVE, True, "demo")]
+        host = FakeSessionHost(sessions=sessions, frames=[welcome(0), append(1, "ok")])
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as directory:
+                daemon = str(Path(directory) / "daemon.sock")
+                session = str(Path(directory) / "session.sock")
+                gateway_server = Server([FakeGateway()])
+                session_server = Server([host])
+                await gateway_server.start(path=daemon)
+                await session_server.start(path=session)
+                out = io.StringIO()
+                err = io.StringIO()
+                try:
+                    await omp_sessions.run(daemon, session, "hi", out=out, err=err)
+                finally:
+                    session_server.close()
+                    gateway_server.close()
+                    await session_server.wait_closed()
+                    await gateway_server.wait_closed()
+                return out.getvalue(), err.getvalue()
+
+        out, err = asyncio.run(scenario())
+        self.assertIn("schema_rev", out.splitlines()[0])
+        self.assertIn(f"{LIVE}\tlive\tdemo", out)
+        self.assertTrue(out.endswith("ok\n"), out)
+        self.assertEqual(err, "")
+
+
+BLOCKED = unittest.skip(BLOCKED_REASON)
+
+
+class RealDaemon(unittest.TestCase):
+    """Real-daemon versions of the S3 tests. Each is skipped until a harness can start `omp serve`."""
+
+    @BLOCKED
+    def test_real_daemon_respects_64_mib_limit(self) -> None:
+        """The daemon refuses a message over FRAME_MAX_BYTES (RESOURCE_EXHAUSTED or OUT_OF_RANGE)."""
+
+    @BLOCKED
+    def test_real_daemon_unary_hello_and_list(self) -> None:
+        """Hello equal revision, then a unary ListSessions on the session socket."""
+
+    @BLOCKED
+    def test_real_daemon_streams_a_reply(self) -> None:
+        """A prompt on a live session streams append deltas and ends on a closed stream."""
+
+
+if __name__ == "__main__":
+    unittest.main()

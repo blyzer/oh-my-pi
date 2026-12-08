@@ -1,6 +1,6 @@
 # 0083. A generated Python client for the extension SDK: what it would replace, and ADR 0048 Decision 2's fired trigger
 
-Status: accepted by the owner 2026-12-07, in conversation, with the recommended answers to O2 to O7. O1 is answered but open on one point (see "Owner answers"). S0 may land; nothing is built yet.
+Status: accepted by the owner 2026-12-07, in conversation, with the recommended answers to O2 to O7. O1 answered 2026-12-07 (see "Owner answers"): the first consumer is `clients/python/omp_sessions.py`. S0 to S2 are done; S3 is partly done (real-daemon tests blocked); S4 is not started.
 Date: 2026-12-03
 Area: interface
 
@@ -134,8 +134,8 @@ The table classifies cases by whether they are independent releases. It does not
 | S0 | Correct the framing text: `toolhost.proto:15-16` (comment only), `docs/py/00-overview.md:121`, `:1222`, `docs/py/11-env.md:1769` | `control.rs:3776-3835`, `_host.py:222-248` | `check-editing-discipline`, `check-adr-bookkeeping`; `buf breaking` passes (comment-only change) | Done 2026-12-07 (docs and comment only) |
 | S1 | Emit the compiled descriptor set from `crates/proto/build.rs` (it already holds `fds`, `build.rs:49`) | `build.rs:49-65` | `descriptor_set_lists_all_19_files_and_6_services`; `descriptor_set_is_deterministic` | Blocked on O6 (reopens ADR 0069 review item m6) |
 | S2 | A generator step writes the Python stubs for D3 into the build output; a guard fails if generated Python is committed | ADR 0048 `:11`; `requirements.txt:6-8` | `generated_python_is_never_tracked`; `generation_is_byte_identical_on_rerun`; `generated_modules_cover_the_five_services_and_import` | Done 2026-12-07 on CPython 3.14t (grpclib 0.4.9, protobuf 7.36.2; O2 as accepted). Generator `scripts/gen-python-client.py`; guard `scripts/check-generated-python.py`; tests `scripts/test_gen_python_client.py` (3 of 3). Wired into the `protobuf` job of `ci.yml` |
-| S3 | Handshake helper and unary conformance over the daemon's Unix socket | `daemon.rs:400-404`; ADR 0069 Deferred 5 to 7 | `py_client_hello_equal_rev`; `py_client_aborts_when_server_older`; `py_client_refused_below_minimum`; `py_client_respects_64_mib_limit`; streaming tests blocked on the scripted daemon | Partly done 2026-12-07: O3 corrected the capability text in `gateway.proto` (comment only); helper `clients/python/omp_hello.py`; 4 of 4 handshake tests in `clients/python/test_omp_hello.py` against an in-process gateway on a Unix socket. Not done: the 64 MiB limit test and the streaming and daemon-backed tests (Deferred 5 to 7 remain open) |
-| S4 | Build the wheel in CI and attach it to the omp release | `justfile:581` (release assets) | `wheel_version_equals_omp_version`; `wheel_schema_rev_equals_omp_proto` | Blocked on S2, S3 |
+| S3 | Handshake helper and unary conformance over the daemon's Unix socket | `daemon.rs:400-404`; ADR 0069 Deferred 5 to 7 | `py_client_hello_equal_rev`; `py_client_aborts_when_server_older`; `py_client_refused_below_minimum`; `py_client_respects_64_mib_limit`; streaming tests blocked on the scripted daemon | Partly done 2026-12-07. O3 corrected the capability text (`gateway.proto`, comment only); helper `clients/python/omp_hello.py` with 4 handshake tests (`test_omp_hello.py`). O1 consumer `clients/python/omp_sessions.py` with 13 tests run in `test_omp_sessions.py` (fake-host, pins and client-side size checks). `py_client_respects_64_mib_limit` is client-side only. BLOCKED, 3 tests skipped with reasons: the daemon-side 64 MiB test, the unary daemon-backed test and the streaming test (need an omp binary from this commit and a harness that starts `omp serve`; ADR 0069 Deferred 5 to 7) |
+| S4 | Build the wheel in CI and attach it to the omp release | `justfile:581` (release assets) | `wheel_version_equals_omp_version`; `wheel_schema_rev_equals_omp_proto` | Not started. Blocked on S3 (its real-daemon tests); see "Status in omp" for what it still needs |
 
 No slice touches the extension SDK, CONTROL, DATA, the daemon's Hello response or any `.proto` field.
 
@@ -159,7 +159,7 @@ No slice touches the extension SDK, CONTROL, DATA, the daemon's Hello response o
 
 The owner accepted the Decision and the recommended answers. "Si procede" on ADR 0069 O1 means "yes, proceed".
 
-- **O1, consumer:** the owner named the BuildBuddy extension, because BuildBuddy's own protocol uses gRPC. **Open on one point.** From code, that extension is not a consumer of this client. It calls BuildBuddy's REST API over https (`extensions/buildbuddy/src/omp_buildbuddy/client.py:37-45`), and it cannot cancel because cancel is gRPC-only (`client.py:272-278`). The client in D3 covers the omp daemon's `gateway`, `auth`, `blob`, `inference` and `session` services, not BuildBuddy's `.proto` files. A gRPC client for BuildBuddy's protocol would be a different client, generated from BuildBuddy's schemas. The owner is asked which one he means before S3.
+- **O1, consumer (answered 2026-12-07, owner decision; two reviewer models agreed):** the first consumer is an out-of-process Python program in this repository, `clients/python/omp_sessions.py`. It uses only the generated stubs for D3 services and leaves the extension SDK unchanged (D1). The BuildBuddy extension named in the earlier answer is not this consumer: it calls BuildBuddy's REST API over https (`extensions/buildbuddy/src/omp_buildbuddy/client.py:37-45`) and cannot cancel without gRPC (`client.py:272-278`). A gRPC client for BuildBuddy's own protocol would be a different client, generated from BuildBuddy's schemas, and needs its own record.
 - **O2, runtime and generator:** decide by the S2 spike.
 - **O3, hello capabilities:** change the contract text in `gateway.proto` to what the daemon serves.
 - **O4, compatibility promise:** WIRE only, no source-compatibility promise, pinned per omp release.
@@ -171,17 +171,20 @@ The owner accepted the Decision and the recommended answers. "Si procede" on ADR
 
 ## Implementation gate
 
-Accepted. S0 may land first; S1 and S2 follow in order, one pull request each, each with its named tests. S3 and S4 wait for the O1 point above.
+Accepted. S0 may land first; S1 and S2 follow in order, one pull request each, each with its named tests. S3 may proceed now that O1 names a consumer; S4 waits for the real-daemon S3 tests.
 
-**O1 settled for now (owner, 2026-12-07, in conversation):** no consumer is named yet. S0 to S2 may proceed; S3 and S4 wait until a Python program that calls the daemon services is named.
+**O1 answered (owner, 2026-12-07):** the consumer is `clients/python/omp_sessions.py`. S3 proceeds on it. The earlier "settled for now" line is superseded by this answer.
 
 ## Status in omp
 
-Status: Partially implemented (S0 only; no client is built).
+Status: Partially implemented (S0 to S2 done; S3 partly done; S4 not started).
 
-- No generated Python client, descriptor set export or generator step exists. The SDK's wire is hand-written CONTROL JSON plus the Rust `omp-env` DATA client.
+- Generated client: the descriptor set is embedded in `omp-proto` (S1); `scripts/gen-python-client.py` (S2) builds `omp_client` from it; the output is a build product and `scripts/check-generated-python.py` fails if it is tracked. The SDK's wire is still hand-written CONTROL JSON plus the Rust `omp-env` DATA client, and no SDK code changed (D1).
+- S3 handshake: `clients/python/omp_hello.py` mirrors the Rust Hello checks (`crates/rpc/src/hello.rs`); 4 tests in `test_omp_hello.py`.
+- First consumer (O1): `clients/python/omp_sessions.py` lists sessions on the owner socket (`<data_dir>/run/session.sock`, served by `crates/driver/src/session_wire.rs`) and sends one prompt. It prints the text of every `stream@1` append event after the Welcome cursor. Gaps, stated in the module: tool arguments and thinking are append streams too, so the text is not only the reply; the end of a turn is not detected (that needs a DOM replica); nothing has run against a real session host.
 - S0 is done: the `toolhost.proto` comment, `docs/py/00-overview.md` (two places) and `docs/py/11-env.md` now state the JSON framing. A follow-up pass then corrected the wire text in 11 further `docs/py` chapters (`01-devices.md`, `02-verdicts.md`, `03-params.md`, `04-placement.md`, `05-hooks.md`, `06-policy.md`, `08-context.md`, `10-telemetry.md`, `12-agents.md`, `13-inference.md`, `14-deploy.md`; the first count of nine missed `03` and `05`), the second sentence of `00-overview.md:121`, soft mentions in `05-hooks.md`, `06-policy.md` and `07-ui.md`, `crates/proto/README.md` and `docs/research/rpc-clients.md`. Varint-delimited protobuf is real only for the `__omp-py-worker` child's stdio (`crates/envd/src/worker_child.rs`, `worker_process.rs`), for DATA (`omp.env.v1`), and for the proposed telemetry exporter framing in `10-telemetry.md`.
-- Not verified in this pass: any build, test, wheel, generator or runtime.
+- Tests run locally on CPython 3.14t with the cargo-built descriptor set: `test_omp_hello.py` 4 of 4; `test_omp_sessions.py` 13 ran, 3 skipped as BLOCKED; `test_gen_python_client.py` 3 of 3; guard ok. Blocked, with reasons in `test_omp_sessions.py`: the daemon-side 64 MiB test (`py_client_respects_64_mib_limit` is covered client-side only, against the Rust constant), the unary daemon-backed test and the streaming test. They need an omp binary built from this commit (Rust builds run on BuildBuddy only) and a harness that starts `omp serve`; ADR 0069 Deferred 5 to 7 stay open.
+- Not verified: any round trip against a real daemon or session host; the wheel (S4).
 
 ## References
 
