@@ -191,7 +191,7 @@ pub enum ExecError {
 	SessionClosed,
 	/// Shell output could not enter the content-addressed artifact store.
 	#[error(transparent)]
-	OutputStore(#[from] omp_journal::blob::Error),
+	OutputStore(Box<dyn std::error::Error + Send + Sync>),
 	/// A named process used an invalid durable name.
 	#[error("process name must be 1-48 ASCII letters, digits, dot, underscore, or hyphen")]
 	InvalidProcessName,
@@ -212,9 +212,10 @@ pub enum ExecError {
 	Sandbox {
 		/// Requested user-facing posture.
 		mode:   &'static str,
-		/// Typed sandbox compiler failure.
+		/// Sandbox compiler failure, kept opaque so omp-exec does not depend on
+		/// omp-sandbox.
 		#[source]
-		source: omp_sandbox::SandboxError,
+		source: Box<dyn std::error::Error + Send + Sync>,
 	},
 }
 

@@ -78,8 +78,7 @@ use crate::{
 /// every workspace once more.
 pub const INVENTORY_DOMAIN: &[u8] = b"omp.workspace-trust.inputs.v1\0";
 
-/// The project's own configuration directory.
-pub const PROJECT_DIR: &str = ".omp";
+pub use omp_core::workspace_trust::{HOSTS_FILE, PROJECT_DIR};
 
 /// Native MCP configuration: `<project>/.omp/mcp.json`, and the user's
 /// `<config root>/mcp.json`.
@@ -133,9 +132,6 @@ pub const LSP_CONFIG_NAMES: [&str; 6] =
 pub const DAP_CONFIG_NAMES: [&str; 6] =
 	["dap.json", ".dap.json", "dap.yaml", ".dap.yaml", "dap.yml", ".dap.yml"];
 
-/// SSH host aliases: `<project>/.omp/hosts.toml` and the user's
-/// `<config root>/hosts.toml`.
-pub const HOSTS_FILE: &str = "hosts.toml";
 /// Obsidian vault roots: `<project>/.omp/vaults.toml` and the user's
 /// `<config root>/vaults.toml`.
 pub const VAULTS_FILE: &str = "vaults.toml";

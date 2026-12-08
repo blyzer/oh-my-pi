@@ -48,10 +48,11 @@ fmt-check: fmt-check-rust proto-fmt-check
 fmt-check-rust:
     cargo fmt --all -- --check
 
-# Format every `.proto` schema under crates/proto in place (buf.yaml).
+# Format every `.proto` schema under crates/proto in place (buf.yaml), then regenerate the committed descriptor set (`proto-regen`) so a format change cannot leave the drift test red.
 [group('format & lint')]
 proto-fmt:
     cd crates/proto && buf format -w
+    {{ just_executable() }} proto-regen
 
 # Check `.proto` formatting under crates/proto without writing.
 [group('format & lint')]
@@ -67,6 +68,12 @@ proto-lint:
 [group('format & lint')]
 proto-breaking:
     buf breaking crates/proto --against '.git#branch=omp2,subdir=crates/proto'
+
+# Rewrite crates/proto/omp_descriptor_set.bin from crates/proto/proto, then re-run the drift check (ADR 0083 S1).
+[group('format & lint')]
+proto-regen:
+    cargo test -p omp-proto --locked --test descriptor_set -- --ignored --exact regenerate_descriptor_set
+    cargo test -p omp-proto --locked --test descriptor_set -- --exact descriptor_set_is_deterministic
 
 # Lint the Rust workspace with clippy (CI flags; own target dir so the
 # RUSTC_WORKSPACE_WRAPPER fingerprint never ping-pongs check/test artifacts).
