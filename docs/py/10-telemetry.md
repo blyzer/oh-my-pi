@@ -2148,8 +2148,8 @@ Three alignment rules, all enforceable:
 ### `crates/proto` — additive on `toolhost/v1`, plus `omp/telemetry/v1`
 
 The host wire protocol already exists. `crates/proto/proto/omp/toolhost/v1/toolhost.proto` is the
-varint-length-delimited protobuf stdio protocol between the environment host and a supervised Python
-worker: `WorkerHello`, `RegisterTools`, `ToolDecl`, `SchemaConstraint`, `GrammarConstraint`,
+message contract for the JSON-framed CONTROL channel (4-byte big-endian length, one JSON object) between the extension supervisor and the Python extension
+host: `WorkerHello`, `RegisterTools`, `ToolDecl`, `SchemaConstraint`, `GrammarConstraint`,
 `ToolConstraint`, `InvokeTool`, `CancelTool`, `ToolUpdate`, `ToolComplete`, `ToolAborted`, `Ping`,
 `Pong`, `ProtocolError`, and the `HostFrame`/`WorkerFrame` envelopes. Its evolution rules are
 explicit (`toolhost.proto:14-18`): unknown fields and enum values are skipped, field numbers are

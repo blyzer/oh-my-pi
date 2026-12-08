@@ -1,6 +1,6 @@
 # 0040. Build and test commands are placed by an omp-owned execution router; BuildBuddy is one replaceable REAPI backend
 
-Status: proposed
+Status: accepted by the owner on 2026-12-07, without the measured remote-build relief tests. The relief threshold, the quiet-host run and the relief verdict no longer gate acceptance. The 2026-11-04 production gate (a producer and a real reattach) is not changed by that answer; see "Status in omp"
 Date: 2026-10-08
 Area: runtime
 
@@ -30,7 +30,7 @@ Citation rules for this record:
 
 ### Owner question: remote execution in core or an extension?
 
-Should remote build execution remain in omp core, or move outside as an extension? The [2026-11-05 amendment](#amendment-2026-11-05-vendor-integration-leaves-core) records the owner's ruling. Dimension 1 is decided, and dimension 2 is scoped but not built. The ruling does not reverse the existing acceptance gate. The following observations describe the tree at `3271627d1e`, not the historical source pin above.
+Should remote build execution remain in omp core, or move outside as an extension? The [2026-11-05 amendment](#amendment-2026-11-05-vendor-integration-leaves-core) records the owner's ruling. Dimension 1 is decided. Dimension 2 has code (`crates/driver/src/delegated_backend.rs`, `extensions/buildbuddy/`; checked 2026-12-07), but it is unproven live: the ADR 0081 S3 live run, remote envd and cancel through the extension are open. The ruling does not reverse the existing acceptance gate. The following observations describe the tree at `3271627d1e`, not the historical source pin above.
 
 - `crates/exec/src/backend.rs:ExecutionBackend` is a generic, statically dispatched trait, not an enum or a dyn-compatible trait. An external crate can implement it, and `crates/agent/src/jobs.rs:JobBoard::attach_execution_run` accepts a generic `ExecutionRun`. A runtime-loaded backend cannot be dropped in as `dyn ExecutionBackend`. [INFERENCE] A concrete in-core adapter could delegate to an external implementation. See ADR 0047 for the trait definition.
 - Among omp crates, `crates/exec-reapi/Cargo.toml` depends on `omp-exec`, `omp-adw`, `omp-core`, and `omp-observability`; `crates/exec-buildbuddy/Cargo.toml` depends on `omp-exec`, `omp-adw`, `omp-core`, and optionally `omp-exec-reapi`. Neither backend depends on envd, driver, session, journal, or agent. They can be separated from envd without first replacing envd internals, though their other dependencies and composition still need handling. `crates/exec-local/src/lib.rs:LocalBackend` uses `omp_envd::exec::ExecHost`, and `crates/exec-ssh/src/lib.rs:SshBackend` uses `omp_envd::ssh::SshService`; moving those backends independently requires replacing or exposing those dependencies.
@@ -1146,6 +1146,9 @@ client-CPU verdict, a warm-state backend, the relief threshold, owner acceptance
 check are still open. The record stays `proposed`. The 2026-11-04 section below is superseded by the
 2026-11-11 amendment.
 
+Owner ruling on the relief measurement (pointer only): it will not be run. See `docs/research/adr-partials-closeout-decisions.md:9`, dated 2026-12-06, relayed there from the Step 2 brief rather than quoted from the owner.
+
+**Owner answers (2026-12-07).** Relayed by the agent, in conversation, not quoted. (1) The record is accepted without the measured remote-build relief tests: the relief threshold, the quiet-host run and the relief verdict are dropped from acceptance (D1). The sentences above that say the record "stays `proposed`" describe the earlier state. The 2026-11-04 production gate, a producer and a real reattach, was not mentioned: the producer and `reattach_execution` exist, are off by default, and have no live kill-and-resume run (Step 3 of the 2026-11-11 amendment). Whether the acceptance also waives that run is not settled. (2) ADW's own placement rule (below) is recorded as a known exception to `place()` for now. (3) The live proof of the delegated backend (`DelegatedBackend`, dimension 2) is packed into the one shared live run, the same run as ADR 0081 S3, which runs once for all pending live proofs.
 Composed into a product path (Part L Slice 1 and the Slice 2 local path):
 
 - The ADW remote code phase. `crates/driver/src/adw/remote.rs:ProductionAdwHost::run_remote`
@@ -1161,7 +1164,7 @@ Composed into a product path (Part L Slice 1 and the Slice 2 local path):
   `RemoteError::PreAcceptanceFailed`. `crates/exec/src/error.rs:fallback_eligible` is false for
   every error after acceptance, so the ADW path never starts a second action for an accepted one.
   ADW placement does not call `crates/exec/src/place.rs:place`. Its policy type is
-  `AdwExecPolicy`, not `omp_exec::ExecutionPolicy`.
+  `AdwExecPolicy`, not `omp_exec::ExecutionPolicy`. Known exception (owner, 2026-12-07): this stays as it is for now. Two routers can drift, so a rule added to `place()` does not reach ADW. Routing ADW through `place()` (closeout item D3, `0040-G4`) waits until remote runs are in use.
 - The local backend (`crates/exec-local/`). `run_command` and
   `crates/driver/src/cleanse/production.rs:run_checker` compose `LocalBackend`. `run_checker` is
   the one product caller of `place`. It offers no backend, so the call can only refuse an
@@ -1876,7 +1879,7 @@ None touches a backend.
    job-board integration (accepted with conditions 2026-11-11) does not yet specify the producer caller.
 9. **Code location and shipping: dimension 1 DECIDED 2026-11-05.** BuildBuddy does not stay in
    `omp2`. Core keeps only the generic, extensible ground, and vendor integration moves outside as
-   an extension. Dimension 2, what ships in the binary, is scoped but not built. See
+   an extension. Dimension 2, what ships in the binary, was scoped on 2026-11-05 and now has code, unproven live (see "Status in omp"). See
    [Amendment (2026-11-05)](#amendment-2026-11-05-vendor-integration-leaves-core).
 
 ### Review record (2026-10-08)
@@ -1964,6 +1967,8 @@ The owner ruled on the first two dimensions of the owner question in Context.
 Nothing in this amendment is implemented. At `230efc0df8` every vendor item named below is still
 in core. This record stays proposed. The production gate of the 2026-10-31 amendment, the gap to
 acceptance, and the success criteria are unchanged.
+
+Note 2026-12-07: "scoped but not built" and "Nothing in this amendment is implemented" describe `230efc0df8`. Dimension 2 now has code: `crates/driver/src/delegated_backend.rs` (`DelegatedBackend`, which reaches `exec/describe`, `exec/start`, `exec/poll`, `exec/get_log` and `exec/cancel` through `InvokeDevice`, ADR 0081 S2) and `extensions/buildbuddy/`. It is unproven live (ADR 0081 S3), and the backend declares `CancelSupport::None`.
 
 ### Grounds for the ruling
 
