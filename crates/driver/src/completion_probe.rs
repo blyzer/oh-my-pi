@@ -131,6 +131,11 @@ pub fn parse_reply(reply: &str) -> Result<Estimate, EstimateError> {
 	if line.contains(['\n', '\r']) {
 		return Err(EstimateError::NotOneLine);
 	}
+	// A derived struct also accepts a JSON array (by position), so the object shape
+	// is checked first; a map rejects arrays, scalars and null with the decoder's
+	// own error.
+	serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line)
+		.map_err(|source| EstimateError::Malformed { source })?;
 	let raw: Reply =
 		serde_json::from_str(line).map_err(|source| EstimateError::Malformed { source })?;
 	let pct = u8::try_from(raw.pct)
