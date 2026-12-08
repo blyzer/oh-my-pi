@@ -6,6 +6,7 @@
 
 mod acp_spine;
 mod adw_cfg;
+mod anonymize_cli;
 #[cfg(unix)]
 mod attach_client;
 mod config;

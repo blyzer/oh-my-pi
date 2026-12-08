@@ -40,6 +40,21 @@ pub(super) fn dump_request(state: &ServiceState, dom: &omp_dom::Dom) -> ServiceR
 	Ok(path)
 }
 
+/// `/dump anon`: writes the live session as an anonymized archive in the temp
+/// directory. The source journal is only read (ADR 0057 A3).
+pub(super) fn dump_anonymized(state: &ServiceState) -> ServiceResult<PathBuf> {
+	let journal = state.live_journal.read().clone();
+	let stem = journal
+		.file_stem()
+		.and_then(|stem| stem.to_str())
+		.unwrap_or("session");
+	let archive =
+		omp_driver::anonymize_export::export_session(&journal).map_err(ServiceError::failed)?;
+	let path = std::env::temp_dir().join(format!("omp-anonymized-{stem}.zip"));
+	fs::write(&path, archive).map_err(ServiceError::failed)?;
+	Ok(path)
+}
+
 /// `/restart`: the launcher re-execs after the host returns.
 pub(super) fn request_restart() {
 	RESTART_REQUESTED.store(true, Ordering::Release);
