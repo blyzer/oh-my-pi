@@ -10,8 +10,9 @@ Two kinds of test live here, and the names say which:
 * real-daemon tests start `$OMP_BIN serve` (clients/python/omp_daemon.py) and run
   only when OMP_BIN names an omp built from the commit under test. Without it they
   are skipped and the output says so. Nothing here builds Rust.
-* the session-socket tests (ListSessions, Attach) need a chat host: SessionControl
-  is hosted by the chat run, not by `omp serve`. They are skipped as BLOCKED.
+* the session-socket tests (ListSessions, Attach) start a real `$OMP_BIN chat`
+  (clients/python/omp_chat_host.py). SessionControl is hosted by the chat run, not by
+  `omp serve`. They run only when OMP_BIN is set, like the daemon tests.
 
 Set `OMP_DESCRIPTOR_SET` to the descriptor set written by
 `cargo run -p omp-proto --example descriptor_set -- <path>` (or any descriptor
@@ -41,11 +42,6 @@ NOT_RUN_REASON = (
     "NOT RUN: set OMP_BIN to an omp binary built from this commit. None exists in this "
     "environment, and Rust builds run on BuildBuddy only (remote-build-verification)."
 )
-CHAT_HOST_REASON = (
-    "BLOCKED: SessionControl is hosted by the chat run (crates/app/src/chat_cmd.rs, "
-    "SessionWire::serve), not by `omp serve`. No Python harness starts a chat host yet "
-    "(ADR 0069 Deferred 7; ADR 0083 S3)."
-)
 
 
 def build_client(out: Path) -> None:
@@ -68,6 +64,7 @@ from omp_client.gateway.v1.gateway_grpc import GatewayBase, GatewayStub  # noqa:
 from omp_client.session.v1 import session_pb2  # noqa: E402
 from omp_client.session.v1.session_grpc import SessionControlBase, SessionControlStub  # noqa: E402
 
+import omp_chat_host  # noqa: E402
 import omp_daemon  # noqa: E402
 import omp_hello  # noqa: E402
 import omp_sessions  # noqa: E402
@@ -151,6 +148,19 @@ class FakeGateway(GatewayBase):
 
 def ref(session_id: str, is_live: bool, label: str = "demo") -> session_pb2.SessionRef:
     return session_pb2.SessionRef(session_id=session_id, label=label, is_live=is_live, epoch=1)
+
+
+def with_stub(socket: str, scenario):
+    """Run scenario(stub) against the session socket of a running host and close the channel."""
+
+    async def driver():
+        channel = Channel(path=socket)
+        try:
+            return await scenario(SessionControlStub(channel))
+        finally:
+            channel.close()
+
+    return asyncio.run(driver())
 
 
 def with_session_socket(host, scenario):
@@ -333,7 +343,13 @@ class CommandLine(unittest.TestCase):
 
 RUN_DAEMON = omp_daemon.binary()
 needs_binary = unittest.skipUnless(RUN_DAEMON, NOT_RUN_REASON)
-needs_chat_host = unittest.skip(CHAT_HOST_REASON)
+# The prompt test needs a scripted provider inside the chat host (ADR 0069 Deferred 7). The
+# owner's S3b gate names ListSessions and Attach only, so this one stays skipped.
+PROMPT_REASON = (
+    "BLOCKED: a prompt needs a scripted provider inside the chat host (ADR 0069 Deferred 7). "
+    "Not in the S3b gate (ListSessions and Attach only)."
+)
+needs_scripted_provider = unittest.skip(PROMPT_REASON)
 
 
 class RealDaemon(unittest.TestCase):
@@ -366,11 +382,34 @@ class RealDaemon(unittest.TestCase):
                 asyncio.run(call(daemon.socket))
         self.assertIn(caught.exception.status, {Status.OUT_OF_RANGE, Status.RESOURCE_EXHAUSTED})
 
-    @needs_chat_host
+    @needs_binary
     def test_real_session_list_over_owner_socket(self) -> None:
         """Unary ListSessions on <data_dir>/run/session.sock of a running chat host."""
+        with omp_chat_host.start(RUN_DAEMON) as host:
+            sessions = with_stub(host.session_socket, omp_sessions.list_sessions)
+        live = [session for session in sessions if session.is_live]
+        self.assertEqual(len(live), 1, f"expected one live session, got {sessions}")
+        self.assertEqual(live[0].project_root, host.project)
 
-    @needs_chat_host
+    @needs_binary
+    def test_real_session_attach_sends_welcome(self) -> None:
+        """Attach on the live session returns a Welcome frame; its cursor is the head sequence."""
+        with omp_chat_host.start(RUN_DAEMON) as host:
+
+            async def attach(stub: SessionControlStub) -> tuple[str, int]:
+                live = omp_sessions.pick_session(await omp_sessions.list_sessions(stub))
+                async with stub.Attach.open() as stream:
+                    await stream.send_message(
+                        session_pb2.AttachRequest(session_id=live.session_id), end=True
+                    )
+                    cursor = await omp_sessions._await_welcome(stream)
+                return live.session_id, cursor
+
+            session_id, cursor = with_stub(host.session_socket, attach)
+        self.assertTrue(session_id)
+        self.assertGreaterEqual(cursor, 0)
+
+    @needs_scripted_provider
     def test_real_session_prompt_streams_on_real_host(self) -> None:
         """A prompt on a live session streams append deltas and ends on a closed stream."""
 

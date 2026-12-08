@@ -160,7 +160,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.protobuf != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install pinned buf
@@ -229,9 +229,14 @@ jobs:
           uv python install 3.14t
           uv venv --python 3.14t "$RUNNER_TEMP/py314t"
           uv pip install --python "$RUNNER_TEMP/py314t/bin/python" --only-binary :all: -r clients/python/requirements.txt
+      # ADR 0083 S3b: the session-socket and real-daemon tests run only with OMP_BIN set,
+      # so this job builds the debug omp it names. The same steps are `just python-client-tests`.
+      - name: Build the debug omp for the Python session tests
+        run: cargo build --quiet -p omp-app --bin omp --locked
       - name: Test the Python client generator, handshake, session client and commit guard
         env:
           OMP_DESCRIPTOR_SET: ${{ runner.temp }}/omp-descriptor-set.bin
+          OMP_BIN: ${{ github.workspace }}/target/debug/omp
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/py314t/bin/python" scripts/test_gen_python_client.py

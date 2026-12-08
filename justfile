@@ -323,6 +323,33 @@ check-minimal-caps:
 build:
     cargo build -p omp-app --bin omp --locked
 
+# ADR 0083 S3b: the Python client tests. OMP_DESCRIPTOR_SET names the descriptor set the generator reads; OMP_BIN names an omp built from this commit, without which the real-daemon and session-socket tests skip. PYTHON picks the CPython interpreter with grpclib installed.
+[group('python')]
+python-client-tests:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    py="${PYTHON:-python3}"
+    "$py" scripts/test_gen_python_client.py
+    "$py" clients/python/test_omp_hello.py
+    "$py" clients/python/test_omp_sessions.py
+
+# ADR 0083 S3b: `python-client-tests` on a BuildBuddy runner against a debug omp built from this checkout. The steps match the CI protobuf job.
+[group('remote')]
+remote-python-client-tests:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work="$(mktemp -d)"
+    cargo run --quiet --locked -p omp-proto --example descriptor_set -- "$work/descriptor-set.bin"
+    cargo build --quiet -p omp-app --bin omp --locked
+    target="$(cargo metadata --no-deps --format-version 1 --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+    export OMP_DESCRIPTOR_SET="$work/descriptor-set.bin"
+    export OMP_BIN="$target/debug/omp"
+    interpreter="$PWD/vendor/python/install/bin/python3.14td"
+    [ -x "$interpreter" ] || interpreter="$PWD/vendor/python/install/bin/python3.14t"
+    "$interpreter" -m venv "$work/venv"
+    "$work/venv/bin/python" -m pip install --quiet --only-binary :all: -r clients/python/requirements.txt
+    PYTHON="$work/venv/bin/python" just python-client-tests
+
 # Build the `omp` CLI/daemon binary (release profile; macOS needs vendored release Python + Homebrew LLD, see AGENTS.md "Embedded Python").
 [group('build & check')]
 build-release:
