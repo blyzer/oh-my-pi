@@ -18,7 +18,7 @@ use omp_chat::{
 };
 use omp_con::Value;
 use omp_core::Str;
-use omp_tui::{Key, Size, UiContext, frame_text, slots::ResizePolicy};
+use omp_tui::{Key, Size, UiContext, frame_text};
 use tempfile::{TempDir, tempdir};
 use test_support::ScratchSession;
 
@@ -261,7 +261,6 @@ fn harness(models: Vec<omp_chat::ModelRow>) -> Harness {
 			con: Arc::clone(&con),
 			models,
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: project.clone(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),

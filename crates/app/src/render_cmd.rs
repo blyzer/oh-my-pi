@@ -18,7 +18,7 @@ use omp_chat::{
 };
 use omp_core::{Str, encoding::base64};
 use omp_dom::{KnownTag, PropId, Tag, Value};
-use omp_tui::{Frame, Size, UiContext, frame_ansi, frame_text, slots::ResizePolicy};
+use omp_tui::{Frame, Size, UiContext, frame_ansi, frame_text};
 
 /// Output projection selected by `omp render --format`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -275,7 +275,6 @@ fn production_host(
 			con,
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			model: ModelBadge::from_identifier(model),
 			project: project.to_path_buf(),
 			welcome: WelcomeFacts::default(),
