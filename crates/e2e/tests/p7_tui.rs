@@ -972,6 +972,23 @@ fn assert_journal_chain(text: &str) {
 	}
 }
 
+/// ADR 0034 (owner decision Q3): a width change never erases terminal
+/// scrollback. `RESET_HISTORY` in `omp-tui`'s renderer is home, erase display,
+/// erase scrollback; the `ESC [ 3 J` it ends with is the part no resize may
+/// write, whatever the rows around it.
+fn assert_no_history_reset_after(raw: &Arc<Mutex<Vec<u8>>>, from: usize, step: &str) {
+	const ERASE_SCROLLBACK: &[u8] = b"\x1b[3J";
+	let raw = raw.lock();
+	let after = raw.get(from..).unwrap_or_default();
+	assert!(
+		!after
+			.windows(ERASE_SCROLLBACK.len())
+			.any(|window| window == ERASE_SCROLLBACK),
+		"{step}: the width change wrote a history reset; raw since the resize:\n{}",
+		visible(after)
+	);
+}
+
 fn assert_restored(raw: &[u8], before: &Termios, after: &Termios, diagnostics: &str) {
 	let alt_enter = raw.windows(8).rposition(|window| window == b"\x1b[?1049h");
 	let alt_exit = raw.windows(8).rposition(|window| window == b"\x1b[?1049l");
@@ -1184,12 +1201,13 @@ async fn chat_tui_drives_real_pty_tools_interrupt_resize_and_clean_quit() {
 	);
 
 	mark("sending resize");
+	let raw_before_resize = raw_capture.lock().len();
 	process.resize(32, 92);
 	debug
 		.op("resize")
 		.unwrap_or_else(|error| panic!("resize injection failed: {error}"));
 	// At 32 rows the settled cards retire into native scrollback; the live
-	// card, band, and composer must survive the rebuild.
+	// card, band, and composer must survive the repaint.
 	let resized = wait_snapshot(&mut debug, &raw_capture, "streaming resize", |snapshot| {
 		let surface = snapshot.combined();
 		surface.contains("sleep 30")
@@ -1204,6 +1222,7 @@ async fn chat_tui_drives_real_pty_tools_interrupt_resize_and_clean_quit() {
 	assert_eq!(info.get("rows").and_then(Value::as_u64), Some(32), "resize rows: {info}");
 	assert_eq!(info.get("cols").and_then(Value::as_u64), Some(92), "resize cols: {info}");
 	mark("resize settled");
+	assert_no_history_reset_after(&raw_capture, raw_before_resize, "streaming resize");
 
 	// Escape, not `ctrl+c`: `omp_chat::ctrl_c_action` resolves a first `C-c`
 	// press to `Clear` and only a repeat within 500ms to `Quit`, so it never
@@ -1493,6 +1512,7 @@ async fn chat_tui_renders_a_stream_rule_redirect_through_resize_and_clean_quit()
 	assert_journal_chain(&session_journal);
 	mark("stream rule redirect painted");
 
+	let raw_before_resize = raw_capture.lock().len();
 	process.resize(30, 96);
 	debug
 		.op("resize")
@@ -1512,6 +1532,7 @@ async fn chat_tui_renders_a_stream_rule_redirect_through_resize_and_clean_quit()
 	});
 	assert_eq!(info.get("cols").and_then(Value::as_u64), Some(96), "resize cols: {info}");
 	mark("resize settled");
+	assert_no_history_reset_after(&raw_capture, raw_before_resize, "redirect resize");
 
 	debug.keys("ctrl+c ctrl+c");
 	drop(debug);

@@ -386,6 +386,61 @@ impl Default for HttpTransport {
 	}
 }
 
+/// Largest unary Connect reply the seat-key exchange reads.
+const UNARY_REPLY_LIMIT: usize = 1024 * 1024;
+
+/// Failure of one bounded unary POST outside a model turn.
+#[derive(Debug, thiserror::Error)]
+pub enum UnaryPostError {
+	/// The endpoint could not be represented as an HTTP URI.
+	#[error("unary POST endpoint is not a valid URI")]
+	InvalidUri,
+	/// The request could not be sent or no reply arrived.
+	#[error("unary POST transport failed")]
+	Transport,
+	/// The reply body could not be read in full.
+	#[error("unary POST reply could not be read")]
+	Read,
+	/// The reply exceeded the fixed ceiling.
+	#[error("unary POST reply exceeds its ceiling")]
+	TooLarge,
+}
+
+/// Sends one bare-protobuf Connect unary POST and returns the HTTP status with
+/// the unread reply, bounded to [`UNARY_REPLY_LIMIT`].
+pub async fn unary_connect_post(uri: &str, body: Bytes) -> Result<(u16, Bytes), UnaryPostError> {
+	let uri = uri.parse::<Uri>().map_err(|_| UnaryPostError::InvalidUri)?;
+	let request = Request::builder()
+		.method(Method::POST)
+		.uri(uri)
+		.header(header::CONTENT_TYPE, "application/proto")
+		.header("connect-protocol-version", "1")
+		.header(header::ACCEPT, "*/*")
+		.body(
+			Full::new(body)
+				.map_err(|never: Infallible| match never {})
+				.boxed_unsync(),
+		)
+		.map_err(|_| UnaryPostError::InvalidUri)?;
+	let response = pooled_client()
+		.request(request)
+		.await
+		.map_err(|_| UnaryPostError::Transport)?;
+	let status = response.status().as_u16();
+	let mut incoming = response.into_body();
+	let mut reply = BytesMut::new();
+	while let Some(frame) = incoming.frame().await {
+		let frame = frame.map_err(|_| UnaryPostError::Read)?;
+		if let Some(data) = frame.data_ref() {
+			if reply.len().saturating_add(data.len()) > UNARY_REPLY_LIMIT {
+				return Err(UnaryPostError::TooLarge);
+			}
+			reply.extend_from_slice(data);
+		}
+	}
+	Ok((status, reply.freeze()))
+}
+
 /// Creates a bounded deferred HTTPS download stream for a provider-returned
 /// artifact URL.
 pub(crate) fn remote_artifact_stream(uri: &str, maximum_bytes: u64) -> Result<ByteStream, Error> {

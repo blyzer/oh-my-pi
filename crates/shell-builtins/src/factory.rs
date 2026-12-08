@@ -104,12 +104,15 @@ pub const ALL_EXTRAS: &str = "all";
 /// only when the embedding shell lists it (ADR 0054 D2). No name may collide
 /// with [`utility_builtins`], [`process_builtins`], or the shell's own
 /// builtins; the factory tests enforce that. A build that lacks a port's cargo
-/// feature or platform leaves its name out: `chmod`, `cp`, `dd`, `rmdir` and
-/// `sd` are unix-only until a Windows owner exists (ADR 0054 D4, O2).
+/// feature or platform leaves its name out: `chmod`, `cp`, `dd`, `fold`, `nl`,
+/// `od`, `rmdir`, `sd` and `strings` are unix-only until a Windows owner exists
+/// (ADR 0054 D4, O2).
 #[cfg(all(unix, not(feature = "cap-shell-archive")))]
-pub const OFFERED_EXTRAS: &[&str] = &["chmod", "cp", "dd", "rmdir", "sd"];
+pub const OFFERED_EXTRAS: &[&str] =
+	&["chmod", "cp", "dd", "fold", "nl", "od", "rmdir", "sd", "strings"];
 #[cfg(all(unix, feature = "cap-shell-archive"))]
-pub const OFFERED_EXTRAS: &[&str] = &["chmod", "cp", "dd", "rmdir", "sd", "tar"];
+pub const OFFERED_EXTRAS: &[&str] =
+	&["chmod", "cp", "dd", "fold", "nl", "od", "rmdir", "sd", "strings", "tar"];
 /// Names [`extra_builtins`] can register in this build; none off unix.
 #[cfg(not(unix))]
 pub const OFFERED_EXTRAS: &[&str] = &[];
@@ -178,11 +181,19 @@ fn extra_registration<SE: omp_shell::ShellExtensions>(
 		#[cfg(unix)]
 		"dd" => Some(dd::dd_builtin::<SE>()),
 		#[cfg(unix)]
+		"fold" => Some(fold::fold_builtin::<SE>()),
+		#[cfg(unix)]
+		"nl" => Some(nl::nl_builtin::<SE>()),
+		#[cfg(unix)]
+		"od" => Some(od::od_builtin::<SE>()),
+		#[cfg(unix)]
 		"rmdir" => Some(rmdir::rmdir_builtin::<SE>()),
-		#[cfg(all(unix, feature = "cap-shell-archive"))]
-		"tar" => Some(tar::tar_builtin::<SE>()),
 		#[cfg(unix)]
 		"sd" => Some(sd::sd_builtin::<SE>()),
+		#[cfg(unix)]
+		"strings" => Some(strings::strings_builtin::<SE>()),
+		#[cfg(all(unix, feature = "cap-shell-archive"))]
+		"tar" => Some(tar::tar_builtin::<SE>()),
 		_ => None,
 	}
 }

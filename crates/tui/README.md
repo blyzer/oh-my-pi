@@ -988,9 +988,10 @@ Blocks move `Active → Finalized → Committed`; the frontier advances only acr
 fully acknowledged finalized prefix. Live viewport slots allocate one row first, then grow toward
 three rows while capacity remains; finalized-but-waiting blocks consume no live rows. Resizing
 never changes the logical ledger. Width changes use `ResizePolicy::Preserve`, `Append`, or
-`Rebuild` (the default); Rebuild starts a new physical epoch and replays logical history at the new
-width. The host reads `cl_resize_policy` and passes the parsed enum into `Slots::new`; `omp-tui`
-does not depend on the control plane.
+`Rebuild` (the `Slots` default); Rebuild starts a new physical epoch and replays logical history at
+the new width. The chat host always passes `Preserve`, so a width change never erases scrollback
+and old rows keep their old wrap; the other variants stay for the spec and tests. `omp-tui` does
+not depend on the control plane.
 
 `Ui::present(&mut renderer, viewport_height)` remains the history-neutral path for non-transcript
 surfaces. It never infers durable output from scene geometry and never scrolls terminal history.

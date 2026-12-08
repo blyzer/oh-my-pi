@@ -29,12 +29,12 @@ use omp_ai::{
 		AlibabaTokenPlanShaper, AuthControlHandle, AuthLoginEngine, AuthManager,
 		AuthManagerBuildError, AwsCredentialSource, CredentialAcquisitionLoginEngine,
 		CredentialAcquisitionLoginEngineError, CredentialAffinityResolver, CredentialBroker,
-		CredentialBrokerEngines, CredentialShaperRegistry, CredentialStore, FileCredentialKeySource,
-		FileKeyError, GithubCopilotShaper, KeyError, KeySource, OAuthCustomDispatcher,
-		OAuthLoginEngine, OAuthLoginEngineError, OsCredentialKeySource, ProviderShaper,
-		RefreshingCredentialSource, SecretLoginEngine, SecretLoginEngineError, StoreError,
-		StoredOAuthRefreshEngine, SystemOAuthClock, SystemOAuthHttpClient, UnavailableKeySource,
-		oauth::OAuthCustomDispatchError,
+		CredentialBrokerEngines, CredentialShaperRegistry, CredentialStore, DevinWindsurfLoginEngine,
+		FileCredentialKeySource, FileKeyError, GithubCopilotShaper, KeyError, KeySource,
+		OAuthCustomDispatcher, OAuthLoginEngine, OAuthLoginEngineError, OsCredentialKeySource,
+		ProviderShaper, RefreshingCredentialSource, SecretLoginEngine, SecretLoginEngineError,
+		StoreError, StoredOAuthRefreshEngine, SystemOAuthClock, SystemOAuthHttpClient,
+		UnavailableKeySource, oauth::OAuthCustomDispatchError,
 	},
 	call::AuthMethod,
 	codec::google_cca::{
@@ -1404,6 +1404,12 @@ async fn production_assembly_with_catalog(
 			accounts.clone(),
 			oauth_http.clone(),
 		)),
+		Arc::new(DevinWindsurfLoginEngine::new(
+			catalog.clone(),
+			credential_store.clone(),
+			accounts.clone(),
+			Arc::new(omp_ai::auth::PooledDevinUnaryClient),
+		)),
 		Arc::new(AlibabaTokenPlanLoginEngine::new(
 			catalog.clone(),
 			credential_store.clone(),
@@ -1563,6 +1569,11 @@ async fn production_assembly_with_catalog(
 	credential_shapers
 		.register(ProviderShaper::GithubCopilot(GithubCopilotShaper::new(oauth_http)))
 		.expect("GitHub Copilot credential shaper registered once");
+	credential_shapers
+		.register(ProviderShaper::Devin(omp_ai::auth::DevinSeatShaper::new(Arc::new(
+			omp_ai::auth::PooledDevinUnaryClient,
+		))))
+		.expect("Devin credential shaper registered once");
 	let sessions = ConversationSessionPlanner::open(&database, catalog.clone())?;
 	let aws_region = aws_availability
 		.as_ref()

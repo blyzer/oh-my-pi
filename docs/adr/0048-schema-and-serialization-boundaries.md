@@ -8,7 +8,7 @@ Research: `docs/research/protocols-schemas-serialization.md`
 
 ## Context
 
-OMP² owns 18 proto3 files in 14 `omp.*.v1` packages (`crates/proto/proto/omp/**`). `crates/proto/build.rs` compiles them with protox + tonic-prost-build into `OUT_DIR`. Generated code is never committed, and there is no system `protoc` (`AGENTS.md:616`).
+OMP² owns 18 proto3 files in 14 `omp.*.v1` packages (`crates/proto/proto/omp/**`). `crates/proto/build.rs` compiles them with protox + tonic-prost-build into `OUT_DIR`. Generated code is never committed, and there is no system `protoc` (`AGENTS.md:616`). Amended 2026-12-07 (owner decision, relayed by the agent): the compiled descriptor set `crates/proto/omp_descriptor_set.bin` is committed; the generated Rust is still never committed; `build.rs` decodes the committed set; `protox` is a dev-dependency used by `just proto-regen` and by the drift test `descriptor_set_is_deterministic`, which the owner states fails CI when a `.proto` changes without regeneration. The citation `AGENTS.md:616` above was wrong: that line belongs to the mutation-testing rule. The protoc rule is at `AGENTS.md:704` ("Protobuf: `protox`; no system `protoc`."); that line number can drift.
 
 Alongside them:
 
@@ -45,7 +45,7 @@ The durable formats audit found four concrete decode risks. All of them are in d
 
 No serialization or IDL migration.
 
-- Protobuf, built by protox + prost/tonic in `build.rs`, stays the process and network contract.
+- Protobuf, built by protox + prost/tonic in `build.rs`, stays the process and network contract. (Amended 2026-12-07: `build.rs` now decodes the committed descriptor set; protox runs only through `just proto-regen` and the drift test. See the amendment in Context.)
 - The journal stays SSE+JSON:
   - replay depends on decoded meaning and deterministic handle minting, not on bytes;
   - torn-tail recovery is a proven property of the format;
