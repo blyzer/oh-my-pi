@@ -68,6 +68,12 @@ proto-lint:
 proto-breaking:
     buf breaking crates/proto --against '.git#branch=omp2,subdir=crates/proto'
 
+# Rewrite crates/proto/omp_descriptor_set.bin from crates/proto/proto, then re-run the drift check (ADR 0083 S1).
+[group('format & lint')]
+proto-regen:
+    cargo test -p omp-proto --locked --test descriptor_set -- --ignored --exact regenerate_descriptor_set
+    cargo test -p omp-proto --locked --test descriptor_set -- --exact descriptor_set_is_deterministic
+
 # Lint the Rust workspace with clippy (CI flags; own target dir so the
 # RUSTC_WORKSPACE_WRAPPER fingerprint never ping-pongs check/test artifacts).
 # `--all-targets` holds tests, examples and benches to the same policy as
