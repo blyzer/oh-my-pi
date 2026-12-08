@@ -1507,10 +1507,10 @@ fn lower_service_tier(body: &mut MessagesRequest, tier: &ServiceTier) -> Result<
 	Ok(())
 }
 
-/// Async-result notices (`<system-notice>`) keep their own wire message. Merging
-/// them with an adjacent tool result, or with a later user prompt, moves the
-/// notice inside an already-cached prefix and breaks cache reuse for the next
-/// request (ADR 0056 P1).
+/// Async-result notices (`<system-notice>`) keep their own wire message.
+/// Merging them with an adjacent tool result, or with a later user prompt,
+/// moves the notice inside an already-cached prefix and breaks cache reuse for
+/// the next request (ADR 0056 P1).
 fn is_system_notice(blocks: &[ContentBlock]) -> bool {
 	blocks.iter().any(|block| {
 		matches!(block, ContentBlock::Text { text, .. } if text.as_str().starts_with("<system-notice>"))
@@ -1518,10 +1518,9 @@ fn is_system_notice(blocks: &[ContentBlock]) -> bool {
 }
 
 fn append_message(messages: &mut Vec<Message>, role: &'static str, mut blocks: Vec<ContentBlock>) {
-	if let Some(last) = messages
-		.last_mut()
-		.filter(|last| last.role == role && !is_system_notice(&last.content) && !is_system_notice(&blocks))
-	{
+	if let Some(last) = messages.last_mut().filter(|last| {
+		last.role == role && !is_system_notice(&last.content) && !is_system_notice(&blocks)
+	}) {
 		last.content.append(&mut blocks);
 	} else {
 		messages.push(Message { role: sf!(role), content: blocks });
