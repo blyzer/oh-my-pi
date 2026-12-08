@@ -9397,6 +9397,7 @@ dependencies = [
  "strum",
  "syntect",
  "tempfile",
+ "tern-sdk",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -13033,6 +13034,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.5",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tern-sdk"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdd2e17898b82d216e8b70770271fa28d33c40b69d838af4ba1002bfecdcbb07"
+dependencies = [
+ "base64 0.23.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
