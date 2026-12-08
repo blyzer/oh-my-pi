@@ -406,8 +406,9 @@ pub struct PreparedExecution {
 
 const BACKEND_NAME: &str = "remote";
 /// The backend id a delegated backend's handles carry. It is distinct from
-/// [`BACKEND_NAME`] so `omp jobs attach` can tell a delegated handle from a REAPI
-/// one: a delegated handle is refused, and a stored REAPI handle still resumes.
+/// [`BACKEND_NAME`] so `omp jobs attach` can tell a delegated handle from a
+/// REAPI one: a delegated handle is refused, and a stored REAPI handle still
+/// resumes.
 const DELEGATED_BACKEND_NAME: &str = "remote-delegated";
 const INSTANCE: &str = "";
 
@@ -843,8 +844,11 @@ impl ExecutionSettings {
 		if let Some(parent) = self.delegate(parents) {
 			// The credential is not handed on: the extension's HTTP requests name
 			// the provider and the host places the header at egress (ADR 0075 S4).
-			let backend =
-				DelegatedBackend::new(environment, BackendId::new_static(DELEGATED_BACKEND_NAME), parent);
+			let backend = DelegatedBackend::new(
+				environment,
+				BackendId::new_static(DELEGATED_BACKEND_NAME),
+				parent,
+			);
 			return Ok(ComposedBackend::Delegated(backend));
 		}
 		let credential = credential.ok_or(RemoteError::MissingCredential)?;
