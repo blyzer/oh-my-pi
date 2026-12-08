@@ -1507,11 +1507,53 @@ fn lower_service_tier(body: &mut MessagesRequest, tier: &ServiceTier) -> Result<
 	Ok(())
 }
 
+/// Async-result notices (`<system-notice>`) keep their own wire message. Merging
+/// them with an adjacent tool result, or with a later user prompt, moves the
+/// notice inside an already-cached prefix and breaks cache reuse for the next
+/// request (ADR 0056 P1).
+fn is_system_notice(blocks: &[ContentBlock]) -> bool {
+	blocks.iter().any(|block| {
+		matches!(block, ContentBlock::Text { text, .. } if text.as_str().starts_with("<system-notice>"))
+	})
+}
+
 fn append_message(messages: &mut Vec<Message>, role: &'static str, mut blocks: Vec<ContentBlock>) {
-	if let Some(last) = messages.last_mut().filter(|last| last.role == role) {
+	if let Some(last) = messages
+		.last_mut()
+		.filter(|last| last.role == role && !is_system_notice(&last.content) && !is_system_notice(&blocks))
+	{
 		last.content.append(&mut blocks);
 	} else {
 		messages.push(Message { role: sf!(role), content: blocks });
+	}
+}
+
+#[cfg(test)]
+mod async_notice_wire_tests {
+	use super::*;
+
+	fn text(value: &str) -> ContentBlock {
+		ContentBlock::Text { text: Str::new(value), cache_control: None }
+	}
+
+	#[test]
+	fn notice_keeps_its_own_wire_message_and_later_prompt_does_not_merge_into_it() {
+		let mut messages = Vec::new();
+		append_message(&mut messages, "user", vec![text("tool output")]);
+		append_message(&mut messages, "user", vec![text("<system-notice>\njob done")]);
+		append_message(&mut messages, "user", vec![text("probe")]);
+		assert_eq!(messages.len(), 3);
+		assert!(is_system_notice(&messages[1].content));
+		assert_eq!(messages[2].content.len(), 1);
+	}
+
+	#[test]
+	fn ordinary_user_messages_still_merge() {
+		let mut messages = Vec::new();
+		append_message(&mut messages, "user", vec![text("a")]);
+		append_message(&mut messages, "user", vec![text("b")]);
+		assert_eq!(messages.len(), 1);
+		assert_eq!(messages[0].content.len(), 2);
 	}
 }
 
