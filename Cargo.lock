@@ -9271,7 +9271,6 @@ version = "2.0.0"
 dependencies = [
  "flume",
  "omp-core",
- "omp-ext",
  "parking_lot",
  "russh",
  "russh-sftp",
