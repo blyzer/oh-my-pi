@@ -11,8 +11,9 @@ Two listeners, because the services are served on two sockets:
   blob and auth (crates/app/src/daemon.rs, the add_service list). Hello runs
   here. SessionControl is not on it.
 * the session owner socket (`<data_dir>/run/session.sock`) serves SessionControl
-  only (crates/driver/src/session_wire.rs, SessionWire::serve). It has no
-  Gateway, so Hello cannot run on it.
+  only. It is hosted by the chat run (crates/app/src/chat_cmd.rs, which calls
+  SessionWire::serve), not by `omp serve`, so a daemon alone has no session
+  socket. It has no Gateway, so Hello cannot run on it.
 
 grpclib enforces no message limit, so this client checks encoded sizes itself
 before a call is sent: 64 MiB on the daemon (omp_proto::bounds::FRAME_MAX_BYTES)

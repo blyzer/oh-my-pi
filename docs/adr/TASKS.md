@@ -499,7 +499,7 @@ Accepted by the owner 2026-12-07 (in conversation). O1 answered 2026-12-07: the 
 - **DONE** O1 (consumer named), O2 (grpclib 0.4.9 on CPython 3.14t), O3 (gateway capability text), O4 to O7 answered as recommended.
 - **DONE** S0 (#894), S1 (#895), S2 (generator `scripts/gen-python-client.py`, guard `scripts/check-generated-python.py`, tests, CI).
 - **PARTIAL** S3: handshake helper and 4 tests (`test_omp_hello.py`); `omp_sessions.py` lists sessions and streams raw `stream@1` append text after the Welcome cursor (13 tests run in `test_omp_sessions.py`). Not solved: the text includes tool arguments and thinking, and the end of a turn is not detected (needs a DOM replica).
-- **BLOCKED** S3 real-daemon tests, skipped in `test_omp_sessions.py` with the reason: `py_client_respects_64_mib_limit` (daemon side), the unary daemon-backed test and the streaming test. Needs an omp binary built from this commit (Rust builds run on BuildBuddy only) and a harness that starts `omp serve` (ADR 0069 Deferred 5 to 7).
+- **BLOCKED** S3 real-daemon tests. `omp_daemon.py` starts `$OMP_BIN serve`; the 64 MiB daemon test and the Hello test run only with `OMP_BIN` set (NOT RUN here, no binary from this commit). The session-socket tests (ListSessions, Attach) are blocked: SessionControl is hosted by the chat run (`crates/app/src/chat_cmd.rs`), not `omp serve` (ADR 0069 Deferred 5 to 7).
 - **NOT STARTED** S4 wheel attached to the omp release; blocked on the real-daemon S3 tests. See ADR 0083 "Status in omp".
 
 ## Superseded task snapshots

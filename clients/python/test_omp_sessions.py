@@ -7,9 +7,11 @@ Two kinds of test live here, and the names say which:
   sockets. They check the client's own logic: frame order, the Welcome cursor,
   refusals, the timeout, size checks. They do NOT prove the real daemon behaves
   this way.
-* the real-daemon tests need an omp binary built from this commit and a harness
-  that starts `omp serve`. No such harness exists in Python yet, so they are
-  skipped with the reason stated (BLOCKED_REASON).
+* real-daemon tests start `$OMP_BIN serve` (clients/python/omp_daemon.py) and run
+  only when OMP_BIN names an omp built from the commit under test. Without it they
+  are skipped and the output says so. Nothing here builds Rust.
+* the session-socket tests (ListSessions, Attach) need a chat host: SessionControl
+  is hosted by the chat run, not by `omp serve`. They are skipped as BLOCKED.
 
 Set `OMP_DESCRIPTOR_SET` to the descriptor set written by
 `cargo run -p omp-proto --example descriptor_set -- <path>` (or any descriptor
@@ -35,10 +37,14 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 GENERATOR = REPO / "scripts/gen-python-client.py"
 
-BLOCKED_REASON = (
-    "BLOCKED: needs an omp binary built from this commit (Rust builds run on BuildBuddy, "
-    "see remote-build-verification) and a Python harness that starts `omp serve` and waits "
-    "for its socket. No such harness exists yet (ADR 0069 Deferred 7; ADR 0083 S3)."
+NOT_RUN_REASON = (
+    "NOT RUN: set OMP_BIN to an omp binary built from this commit. None exists in this "
+    "environment, and Rust builds run on BuildBuddy only (remote-build-verification)."
+)
+CHAT_HOST_REASON = (
+    "BLOCKED: SessionControl is hosted by the chat run (crates/app/src/chat_cmd.rs, "
+    "SessionWire::serve), not by `omp serve`. No Python harness starts a chat host yet "
+    "(ADR 0069 Deferred 7; ADR 0083 S3)."
 )
 
 
@@ -58,10 +64,11 @@ from grpclib.const import Status  # noqa: E402
 from grpclib.exceptions import GRPCError  # noqa: E402
 from grpclib.server import Server  # noqa: E402
 from omp_client.gateway.v1 import gateway_pb2  # noqa: E402
-from omp_client.gateway.v1.gateway_grpc import GatewayBase  # noqa: E402
+from omp_client.gateway.v1.gateway_grpc import GatewayBase, GatewayStub  # noqa: E402
 from omp_client.session.v1 import session_pb2  # noqa: E402
 from omp_client.session.v1.session_grpc import SessionControlBase, SessionControlStub  # noqa: E402
 
+import omp_daemon  # noqa: E402
 import omp_hello  # noqa: E402
 import omp_sessions  # noqa: E402
 
@@ -243,6 +250,17 @@ class PromptStreaming(unittest.TestCase):
         self.assertEqual(reply.ended, "timeout")
 
 
+def hello_of_size(total: int) -> gateway_pb2.HelloRequest:
+    """A HelloRequest whose encoded size is exactly total bytes."""
+    size = total - gateway_pb2.HelloRequest(client="").ByteSize()
+    for _ in range(3):
+        request = gateway_pb2.HelloRequest(client="x" * size)
+        size += total - request.ByteSize()
+    exact = gateway_pb2.HelloRequest(client="x" * size)
+    assert exact.ByteSize() == total, (exact.ByteSize(), total)
+    return exact
+
+
 class Limits(unittest.TestCase):
     def test_limits_match_the_rust_sources(self) -> None:
         def rust_const(path: str, name: str) -> int:
@@ -266,17 +284,9 @@ class Limits(unittest.TestCase):
     def test_py_client_respects_64_mib_limit(self) -> None:
         """Client side only: a 64 MiB message is refused before it is sent, and one at the limit passes."""
         limit = omp_sessions.DAEMON_MESSAGE_MAX_BYTES
-        base = gateway_pb2.HelloRequest(client="").ByteSize()
-        size = limit - base
-        for _ in range(3):
-            request = gateway_pb2.HelloRequest(client="x" * size)
-            size += limit - request.ByteSize()
-        exact = gateway_pb2.HelloRequest(client="x" * size)
-        self.assertEqual(exact.ByteSize(), limit)
-        omp_sessions.check_size(exact, limit)
-        over = gateway_pb2.HelloRequest(client="x" * (size + 1))
+        omp_sessions.check_size(hello_of_size(limit), limit)
         with self.assertRaises(omp_sessions.MessageTooLarge):
-            omp_sessions.check_size(over, limit)
+            omp_sessions.check_size(hello_of_size(limit + 1), limit)
 
     def test_an_oversized_prompt_is_refused_before_anything_is_sent(self) -> None:
         host = FakeSessionHost(frames=[welcome(0)])
@@ -321,22 +331,47 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(err, "")
 
 
-BLOCKED = unittest.skip(BLOCKED_REASON)
+RUN_DAEMON = omp_daemon.binary()
+needs_binary = unittest.skipUnless(RUN_DAEMON, NOT_RUN_REASON)
+needs_chat_host = unittest.skip(CHAT_HOST_REASON)
 
 
 class RealDaemon(unittest.TestCase):
-    """Real-daemon versions of the S3 tests. Each is skipped until a harness can start `omp serve`."""
+    """Tests against a real `omp serve` process named by OMP_BIN."""
 
-    @BLOCKED
-    def test_real_daemon_respects_64_mib_limit(self) -> None:
-        """The daemon refuses a message over FRAME_MAX_BYTES (RESOURCE_EXHAUSTED or OUT_OF_RANGE)."""
+    @needs_binary
+    def test_py_client_hello_equal_rev_on_real_daemon(self) -> None:
+        with omp_daemon.serve(RUN_DAEMON) as daemon:
+            response = asyncio.run(omp_hello.hello(daemon.socket))
+        self.assertEqual(response.schema_rev, omp_hello.CLIENT_SCHEMA_REV)
 
-    @BLOCKED
-    def test_real_daemon_unary_hello_and_list(self) -> None:
-        """Hello equal revision, then a unary ListSessions on the session socket."""
+    @needs_binary
+    def test_real_daemon_refuses_over_64_mib(self) -> None:
+        """The daemon refuses one message over FRAME_MAX_BYTES (tonic: OUT_OF_RANGE).
 
-    @BLOCKED
-    def test_real_daemon_streams_a_reply(self) -> None:
+        The request goes straight to the stub: the client-side check would refuse it
+        before the daemon saw it, and this test is about the daemon.
+        """
+        request = hello_of_size(omp_sessions.DAEMON_MESSAGE_MAX_BYTES + 1)
+
+        async def call(socket: str) -> None:
+            channel = Channel(path=socket)
+            try:
+                await GatewayStub(channel).Hello(request)
+            finally:
+                channel.close()
+
+        with omp_daemon.serve(RUN_DAEMON) as daemon:
+            with self.assertRaises(GRPCError) as caught:
+                asyncio.run(call(daemon.socket))
+        self.assertIn(caught.exception.status, {Status.OUT_OF_RANGE, Status.RESOURCE_EXHAUSTED})
+
+    @needs_chat_host
+    def test_real_session_list_over_owner_socket(self) -> None:
+        """Unary ListSessions on <data_dir>/run/session.sock of a running chat host."""
+
+    @needs_chat_host
+    def test_real_session_prompt_streams_on_real_host(self) -> None:
         """A prompt on a live session streams append deltas and ends on a closed stream."""
 
 
