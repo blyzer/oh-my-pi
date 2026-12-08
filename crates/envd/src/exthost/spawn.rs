@@ -3,7 +3,9 @@
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
 use std::{
-	env, fs, io, mem,
+	env,
+	ffi::OsString,
+	fs, io, mem,
 	os::fd,
 	path::{Path, PathBuf},
 	process::Stdio,
@@ -19,8 +21,8 @@ use flume::Receiver;
 use nix::{sys::signal, unistd::Pid};
 use omp_core::Str;
 use omp_sandbox::{
-	Backend, DegradationPolicy, NetworkMode, PreparedSandbox, Runner, SandboxError, SandboxSpec,
-	WriteMode,
+	Backend, DegradationPolicy, EnvironmentSource, NetworkMode, PreparedSandbox, Runner,
+	SandboxError, SandboxSpec, WriteMode,
 };
 use pyo3::{
 	prelude::*,
@@ -42,7 +44,7 @@ use super::{
 	},
 	dial::DialBroker,
 };
-use crate::worker::HostKey;
+use crate::{child_env::ChildEnv, worker::HostKey};
 
 /// Hidden argv selector for one extension-host child.
 pub const EXT_HOST_ARG: &str = "__omp-ext-host";
@@ -542,6 +544,21 @@ fn allow_loaded_runtime_images(
 	Ok(())
 }
 
+/// The ambient allowlist as `NAME=VALUE` entries, for a sandbox that scrubs its
+/// environment. The same list a trusted host gets through
+/// `ChildEnv::apply_tokio`.
+fn ambient_entries() -> Vec<OsString> {
+	ChildEnv::ambient()
+		.iter()
+		.map(|(name, value)| {
+			let mut entry = name.to_os_string();
+			entry.push("=");
+			entry.push(value);
+			entry
+		})
+		.collect()
+}
+
 /// Builds the sandbox policy for one sandboxed extension host.
 ///
 /// A backend that enforces exact Unix-socket paths (Seatbelt) gets the
@@ -556,6 +573,10 @@ fn sandboxed_host_spec(
 ) -> Result<SandboxSpec, SandboxError> {
 	let grants_socket_path = !backend.rejects_unix_socket_path_grants();
 	let mut sandbox = SandboxSpec::new(spec.executable.as_os_str());
+	// ADR 0047 Slice C: the host starts from the ambient allowlist, never the
+	// driver's full environment. `spawn` adds its own `OMP_EXT_*` names after
+	// this.
+	sandbox.set_environment(EnvironmentSource::Exact(ambient_entries()));
 	sandbox.arg(EXT_HOST_ARG);
 	sandbox.allow_read(&spec.executable)?;
 	allow_loaded_runtime_images(&mut sandbox, &spec.executable)?;
@@ -671,6 +692,9 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 		Command::from(launch.command()?)
 	} else {
 		let mut command = Command::new(&spec.executable);
+		// ADR 0047 Slice C: a trusted host is a plain child, so it starts from the same
+		// ambient allowlist; the driver's other variables never reach it.
+		ChildEnv::ambient().apply_tokio(&mut command);
 		command.arg(EXT_HOST_ARG);
 		command
 	};
@@ -1212,5 +1236,153 @@ print("ok visible=%s path_connect=%s" % (visible, outcome))
 			.await
 			.expect("payload through the dialed descriptor");
 		assert_eq!(&bytes, b"hello");
+	}
+
+	/// Names a driver may export that an extension host must never see: provider
+	/// and service credentials, and one plain name that is on no allowlist.
+	#[cfg(unix)]
+	const DRIVER_ONLY_NAMES: [&str; 5] = [
+		"ANTHROPIC_API_KEY",
+		"BUILDBUDDY_API_KEY",
+		"GITHUB_TOKEN",
+		"AWS_SECRET_ACCESS_KEY",
+		"OMP_TEST_EXTHOST_UNLISTED",
+	];
+
+	/// The end marker the host stand-in prints after its environment.
+	#[cfg(unix)]
+	const ENVIRONMENT_END: &str = "OMP_TEST_ENVIRONMENT_END";
+
+	/// ADR 0047 Slice C: the sandboxed host's environment policy is an
+	/// allowlist, so what the driver exports never reaches an extension worker.
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_host_policy_withholds_the_drivers_environment() {
+		let host = host_fixture(false);
+		let sandbox = sandboxed_host_spec(&host.spawn_spec, &host.env_socket, Backend::Bubblewrap)
+			.expect("sandboxed host spec");
+		let wrapper = omp_sandbox::CommandWrapper::environment_only(&sandbox);
+		for name in DRIVER_ONLY_NAMES {
+			assert!(!wrapper.env_allowed(name), "the sandboxed host policy lets {name} through");
+		}
+		let driver = DRIVER_ONLY_NAMES
+			.iter()
+			.map(|name| (*name, "driver-value"))
+			.chain([("PATH", "/usr/bin")]);
+		for (name, _) in wrapper.resolve_env(driver) {
+			assert!(
+				crate::child_env::is_ambient_name(&name),
+				"the sandboxed host would see {name:?}, which is not an ambient name"
+			);
+		}
+	}
+
+	/// A host stand-in: a script that prints its environment to stdout, where
+	/// `spawn` captures it as host output, then an end marker.
+	#[cfg(unix)]
+	fn environment_printing_host(root: &Path) -> PathBuf {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let script = root.join("host.sh");
+		fs::write(&script, format!("#!/bin/sh\n/usr/bin/env\necho {ENVIRONMENT_END}\n"))
+			.expect("host stand-in script");
+		fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("host stand-in mode");
+		script
+	}
+
+	/// Reads a host's captured stdout up to the end marker. Never prints values:
+	/// a runner's own environment may hold a key.
+	#[cfg(unix)]
+	async fn captured_environment(host: &SpawnedHost) -> String {
+		let mut seen = String::new();
+		let read = time::timeout(Duration::from_secs(30), async {
+			while !seen.contains(ENVIRONMENT_END) {
+				let Ok(log) = host.logs.recv_async().await else {
+					break;
+				};
+				if log.stream == HostLogStream::Stdout {
+					seen.push_str(&String::from_utf8_lossy(&log.bytes));
+				}
+			}
+		})
+		.await;
+		assert!(
+			read.is_ok() && seen.contains(ENVIRONMENT_END),
+			"the host stand-in printed no environment ({} bytes)",
+			seen.len()
+		);
+		seen
+	}
+
+	/// Sets the driver-side secrets the stand-in must not see.
+	#[cfg(unix)]
+	fn export_driver_secrets() {
+		// SAFETY: set before the child spawns; the names are unique to these tests and
+		// nextest runs each test in its own process.
+		unsafe {
+			env::set_var("OMP_TEST_EXTHOST_SECRET_TOKEN", "must-not-leak-1");
+			env::set_var("OMP_TEST_EXTHOST_UNLISTED", "must-not-leak-2");
+		}
+	}
+
+	/// Asserts on names only; the values of a runner's environment stay out of
+	/// logs.
+	#[cfg(unix)]
+	fn assert_host_environment_scrubbed(seen: &str, tier: &str) {
+		let names: Vec<&str> = seen
+			.lines()
+			.filter_map(|line| line.split_once('=').map(|(name, _)| name))
+			.collect();
+		for leaked in ["OMP_TEST_EXTHOST_SECRET_TOKEN", "OMP_TEST_EXTHOST_UNLISTED"] {
+			assert!(!names.contains(&leaked), "the {tier} host inherited {leaked}; it saw {names:?}");
+		}
+		assert!(!seen.contains("must-not-leak"), "the {tier} host saw a driver secret value");
+		assert!(names.contains(&"PATH"), "the {tier} host lost PATH; it saw {names:?}");
+		assert!(
+			seen.lines().any(|line| line == "OMP_EXT_CONTROL_FD=3"),
+			"the {tier} host lost its CONTROL descriptor number; it saw {names:?}"
+		);
+		assert!(
+			seen
+				.lines()
+				.any(|line| line == format!("OMP_EXT_TIER={tier}")),
+			"the {tier} host lost its tier marker; it saw {names:?}"
+		);
+	}
+
+	/// ADR 0047 Slice C: a trusted host is a plain child, so it inherited every
+	/// variable the driver exported until the allowlist was applied to it.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn trusted_host_does_not_inherit_the_drivers_environment() {
+		let mut host = host_fixture(false);
+		host.spawn_spec.key = HostKey::new("workspace", "trusted", "fixture");
+		host.spawn_spec.executable =
+			environment_printing_host(host.env_socket.parent().expect("temp root"));
+		export_driver_secrets();
+		let spawned = spawn(host.spawn_spec.clone())
+			.await
+			.expect("spawn the trusted host stand-in");
+		let seen = captured_environment(&spawned).await;
+		assert_host_environment_scrubbed(&seen, "trusted");
+	}
+
+	/// The same property through the real sandbox runner: the policy is applied
+	/// to a live Bubblewrap child, not only declared on the spec.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_host_does_not_inherit_the_drivers_environment() {
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let mut host = host_fixture(false);
+		host.spawn_spec.executable =
+			environment_printing_host(host.env_socket.parent().expect("temp root"));
+		export_driver_secrets();
+		let spawned = spawn(host.spawn_spec.clone())
+			.await
+			.expect("spawn the sandboxed host stand-in");
+		let seen = captured_environment(&spawned).await;
+		assert_host_environment_scrubbed(&seen, "sandboxed");
 	}
 }
