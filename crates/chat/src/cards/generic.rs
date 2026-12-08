@@ -32,17 +32,7 @@ impl GenericCard {
 			.filter_map(Value::as_str)
 			.map(|artifact| result_image(&Str::new(artifact), "image/*", None, _ui))
 			.collect::<Vec<_>>();
-		let fault = view
-			.fault_json()
-			.as_ref()
-			.and_then(human_fault)
-			.or_else(|| {
-				view
-					.diag
-					.and_then(node_text)
-					.filter(|text| !text.is_empty() && !text.trim_start().starts_with(['{', '[']))
-					.map(Str::new)
-			});
+		let fault = fault_text(view);
 		dom! {
 			<col pad="1 0">
 				<row pad-x=1 gap=1 bg={if view.status == CardStatus::Failed { "error_surface" } else { "panel" }}>
@@ -185,15 +175,24 @@ fn latest_line(view: &CardView<'_>) -> Option<Str> {
 			.or_else(|| view.result_text())
 			.unwrap_or_default(),
 	)
-	.or_else(|| view.fault_json().as_ref().and_then(human_fault))
-	.or_else(|| {
-		view
-			.diag
-			.and_then(node_text)
-			.filter(|text| !text.is_empty() && !text.trim_start().starts_with(['{', '[']))
-			.and_then(first_line)
-	})
+	.or_else(|| fault_text(view).and_then(|fault| first_line(&fault)))
 	.or_else(|| compact_args(parsed_args(view.args_text().unwrap_or_default()).as_ref()))
+}
+
+/// The failure a generic card shows: the human-readable fault, else the
+/// diagnostic text when it is not a serialized protocol object.
+fn fault_text(view: &CardView<'_>) -> Option<Str> {
+	view
+		.fault_json()
+		.as_ref()
+		.and_then(human_fault)
+		.or_else(|| {
+			view
+				.diag
+				.and_then(node_text)
+				.filter(|text| !text.is_empty() && !text.trim_start().starts_with(['{', '[']))
+				.map(Str::new)
+		})
 }
 
 fn parsed_args(text: &str) -> Option<Value> {

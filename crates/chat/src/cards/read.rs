@@ -24,17 +24,8 @@ impl Card for ReadCard {
 		if let Some(targets) = args.get("targets").and_then(Value::as_array) {
 			return render_group(targets, view.status);
 		}
-		let target = string_at(&args, "path")
-			.or_else(|| partial_string(view.args_text().unwrap_or_default(), "path"))
-			.unwrap_or_default();
-		let question = string_at(&args, "question")
-			.or_else(|| partial_string(view.args_text().unwrap_or_default(), "question"))
-			.filter(|question| !question.trim().is_empty());
-		let title = if question.is_some() {
-			"Inspect"
-		} else {
-			"Read"
-		};
+		let (target, question) = target_and_question(&args, view.args_text().unwrap_or_default());
+		let title = verb_for(question);
 		match view.status {
 			CardStatus::StreamingArgs | CardStatus::InProgress => dom! {
 				<col>
@@ -400,13 +391,8 @@ fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
 	if let Some(targets) = args.get("targets").and_then(Value::as_array) {
 		return (Str::from(format!("Read {} files", targets.len())), None);
 	}
-	let target = string_at(&args, "path")
-		.or_else(|| partial_string(raw, "path"))
-		.unwrap_or_default();
-	let question = string_at(&args, "question")
-		.or_else(|| partial_string(raw, "question"))
-		.is_some_and(|question| !question.trim().is_empty());
-	let verb = if question { "Inspect" } else { "Read" };
+	let (target, question) = target_and_question(&args, raw);
+	let verb = verb_for(question);
 	let result = typed_result::<omp_tools::read::Payload>(view).unwrap_or(Value::Null);
 	let line = result
 		.get("parts")
@@ -415,7 +401,35 @@ fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
 		.flatten()
 		.find_map(|part| string_at(part, "text"))
 		.and_then(|text| last_line(&display_content(text).text));
-	(Str::from(format!("{verb} {target}")), line)
+	// The full card puts a colon after the verb only while the call is running.
+	let separator = if matches!(view.status, CardStatus::StreamingArgs | CardStatus::InProgress) {
+		": "
+	} else {
+		" "
+	};
+	(Str::from(format!("{verb}{separator}{target}")), line)
+}
+
+/// The target path and the inspection question of a read card, from the
+/// streamed or settled arguments.
+fn target_and_question<'a>(args: &'a Value, raw: &'a str) -> (&'a str, Option<&'a str>) {
+	let target = string_at(args, "path")
+		.or_else(|| partial_string(raw, "path"))
+		.unwrap_or_default();
+	let question = string_at(args, "question")
+		.or_else(|| partial_string(raw, "question"))
+		.filter(|question| !question.trim().is_empty());
+	(target, question)
+}
+
+/// The verb a read card's title leads with: an inspection when it has a
+/// question.
+const fn verb_for(question: Option<&str>) -> &'static str {
+	if question.is_some() {
+		"Inspect"
+	} else {
+		"Read"
+	}
 }
 
 fn string_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

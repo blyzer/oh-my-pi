@@ -115,6 +115,20 @@ fn read_compact_and_pulse_show_the_target_and_newest_row() {
 }
 
 #[test]
+fn read_title_separates_verb_and_target_like_the_full_card() {
+	let registry = CardRegistry::standard();
+	let input = node(KnownTag::Input, r#"{"path":"crates/chat/src/cards/bash.rs"}"#);
+	let running = view(&input, None, None, CardStatus::InProgress);
+	let running = at_widths(&registry, "read", &running, Form::Compact);
+	assert!(running.contains("Read: crates/chat/src/cards/bash.rs"), "{running}");
+	let result = settled(&json!({"parts": [{"kind": "text", "text": "1:alpha"}]}));
+	let done = view(&input, Some(&result), None, CardStatus::Done);
+	let done = at_widths(&registry, "read", &done, Form::Compact);
+	assert!(done.contains("Read crates/chat/src/cards/bash.rs"), "{done}");
+	assert!(!done.contains("Read:"), "{done}");
+}
+
+#[test]
 fn edit_compact_and_pulse_show_the_path_and_last_changed_line() {
 	let registry = CardRegistry::standard();
 	let input = node(KnownTag::Input, r#"{"file_path":"src/chat.rs"}"#);

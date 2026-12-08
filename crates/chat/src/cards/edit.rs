@@ -79,13 +79,7 @@ fn render_section(
 	expanded: bool,
 	ui: &UiContext,
 ) -> Component {
-	let input = string_at(args, "input").unwrap_or_default();
-	let source = section
-		.and_then(|v| string_at(v, "path"))
-		.or_else(|| string_at(args, "file_path"))
-		.or_else(|| string_at(args, "path"))
-		.or_else(|| hashline_path(input))
-		.unwrap_or_default();
+	let source = source_path(section, args);
 	let destination = section
 		.and_then(|v| string_at(v, "move_dest"))
 		.or_else(|| string_at(args, "rename"));
@@ -277,13 +271,7 @@ fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
 	let title = if sections.len() > 1 {
 		Str::from(format!("Edit {} files", sections.len()))
 	} else {
-		let path = section
-			.and_then(|v| string_at(v, "path"))
-			.or_else(|| string_at(&args, "file_path"))
-			.or_else(|| string_at(&args, "path"))
-			.or_else(|| hashline_path(string_at(&args, "input").unwrap_or_default()))
-			.unwrap_or_default();
-		Str::from(format!("Edit {path}"))
+		Str::from(format!("Edit: {}", source_path(section, &args)))
 	};
 	let diff = section
 		.and_then(|v| string_at(v, "diff"))
@@ -294,6 +282,17 @@ fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
 		.or_else(|| typed_fault::<omp_tools::edit::Fault>(view))
 		.or_else(|| diag_text(view.diag));
 	(title, line)
+}
+
+/// The file an edit section describes: the settled section's path, else the
+/// streamed arguments' path, else the path of a hashline-style input.
+fn source_path<'a>(section: Option<&'a Value>, args: &'a Value) -> &'a str {
+	section
+		.and_then(|v| string_at(v, "path"))
+		.or_else(|| string_at(args, "file_path"))
+		.or_else(|| string_at(args, "path"))
+		.or_else(|| hashline_path(string_at(args, "input").unwrap_or_default()))
+		.unwrap_or_default()
 }
 
 fn string_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
