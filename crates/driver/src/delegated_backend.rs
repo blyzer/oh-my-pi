@@ -138,6 +138,25 @@ struct BackendInner {
 	capabilities: Arc<BackendCapabilities>,
 }
 
+/// The capabilities a delegated backend declares.
+///
+/// `resume` is `Unsupported`: a delegated handle names work the extension's
+/// device leaf accepted, which `ResumeConnection` cannot reattach (it opens a
+/// REAPI backend), so the backend makes no resume claim it cannot keep.
+fn delegated_capabilities() -> BackendCapabilities {
+	BackendCapabilities {
+		platforms:      Arc::new([Platform::LINUX_X86_64]),
+		needs:          Default::default(),
+		max_timeout:    Some(Duration::from_secs(60 * 30)),
+		action_cache:   CacheSupport::None,
+		cancel:         CancelSupport::None,
+		resume:         ResumeSupport::Unsupported,
+		max_blob_bytes: None,
+		warm_caches:    false,
+		enforced:       REMOTE_POSTURE,
+	}
+}
+
 impl DelegatedBackend {
 	/// Creates a new delegated backend served by `parent`.
 	///
@@ -149,17 +168,7 @@ impl DelegatedBackend {
 				client,
 				id,
 				revision: parent.revision(),
-				capabilities: Arc::new(BackendCapabilities {
-					platforms:      Arc::new([Platform::LINUX_X86_64]),
-					needs:          Default::default(),
-					max_timeout:    Some(Duration::from_secs(60 * 30)),
-					action_cache:   CacheSupport::None,
-					cancel:         CancelSupport::None,
-					resume:         ResumeSupport::Reattach,
-					max_blob_bytes: None,
-					warm_caches:    false,
-					enforced:       REMOTE_POSTURE,
-				}),
+				capabilities: Arc::new(delegated_capabilities()),
 			}),
 		}
 	}
@@ -505,6 +514,12 @@ mod tests {
 	};
 
 	use super::*;
+
+	#[test]
+	fn delegated_backend_declares_no_resume() {
+		let capabilities = delegated_capabilities();
+		assert!(matches!(capabilities.resume, ResumeSupport::Unsupported));
+	}
 
 	#[test]
 	fn backend_id_is_preserved() {
