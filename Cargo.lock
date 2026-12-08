@@ -8634,9 +8634,7 @@ dependencies = [
  "bytes",
  "omp-adw",
  "omp-core",
- "omp-journal",
  "omp-proto",
- "omp-sandbox",
  "proptest",
  "prost",
  "serde",
@@ -9273,7 +9271,6 @@ version = "2.0.0"
 dependencies = [
  "flume",
  "omp-core",
- "omp-ext",
  "parking_lot",
  "russh",
  "russh-sftp",

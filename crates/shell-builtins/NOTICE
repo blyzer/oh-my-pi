@@ -24,6 +24,14 @@ including:
   `tar`; original work under the workspace MIT license, with the `tar`,
   `bzip2`, `lzma-rust2`, `flate2` and `zstd` crates behind
   `cap-shell-archive`; and
+* `nl`, `fold` and `od` (ADR 0054 slice 7), independent ports of the upstream
+  `pi-builtins` modules: `od` cites uutils coreutils 0.8.0 in its header, `nl`
+  is named under uutils coreutils in the upstream LICENSE, and `fold` mirrors
+  uutils' obsolete-option handling (MIT, Copyright (c) uutils developers);
+  `support/bre` and `support/locale` are ported from the upstream helpers of the
+  same names;
+* `strings` (ADR 0054 slice 7), original work under the workspace MIT license,
+  matching the output of GNU binutils `strings`;
 * utilities ported from earlier `pi-shell` in-process implementations.
 
 The identified upstream code is distributed under the MIT License. The

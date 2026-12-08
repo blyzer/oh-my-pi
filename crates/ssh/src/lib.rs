@@ -20,10 +20,7 @@ use flume::Receiver;
 use omp_core::{
 	CowBytes, Str,
 	project_file::{self, Containment, ProjectFileError, containment_root},
-};
-use omp_ext::workspace_trust::{
-	WorkspaceTrust,
-	inventory::{HOSTS_FILE, PROJECT_DIR},
+	workspace_trust::{HOSTS_FILE, PROJECT_DIR, WorkspaceTrust},
 };
 use parking_lot::RwLock;
 use russh::{

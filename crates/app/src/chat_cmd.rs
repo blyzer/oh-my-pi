@@ -1239,11 +1239,6 @@ pub(crate) async fn run(
 	);
 	let up = kernel.mailbox();
 	let (commands, command_rx) = flume::unbounded();
-	let resize_policy = match omp_chat::settings::CL_RESIZE_POLICY.get(ctx) {
-		omp_chat::settings::ResizePolicy::Preserve => omp_tui::slots::ResizePolicy::Preserve,
-		omp_chat::settings::ResizePolicy::Append => omp_tui::slots::ResizePolicy::Append,
-		omp_chat::settings::ResizePolicy::Rebuild => omp_tui::slots::ResizePolicy::Rebuild,
-	};
 	let model_badge = {
 		// A resumed session restores its journaled `ai_model` route; the
 		// badge follows it rather than the launch default.
@@ -1423,7 +1418,6 @@ pub(crate) async fn run(
 		con: Arc::clone(ctx),
 		models,
 		cycle,
-		resize_policy,
 		model: model_badge,
 		resuming,
 		initial_panel: (start == ChatStart::SessionIndex).then_some(omp_chat::InitialPanel::Sessions),
