@@ -992,8 +992,7 @@ rows or more, `Compact` for two, `Pulse` for one, `Hidden` for none), through th
 which is the `GeoOf` mapping in `docs/adr/0034/ElasticSlots.tla`. `Hidden` covers finalized and committed
 blocks and active blocks pushed out of the window. The query reads the same allocation `plan` paints, so
 it changes no output; the finalize -> pulse -> hidden path (`EagerHide`) waits on owner question Q1.
-Resizing
-never changes the logical ledger. Width changes use `ResizePolicy::Preserve`, `Append`, or
+Resizing never changes the logical ledger. Width changes use `ResizePolicy::Preserve`, `Append`, or
 `Rebuild` (the `Slots` default); Rebuild starts a new physical epoch and replays logical history at
 the new width. The chat host always passes `Preserve`, so a width change never erases scrollback
 and old rows keep their old wrap; the other variants stay for the spec and tests. `omp-tui` does

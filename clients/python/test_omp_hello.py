@@ -77,19 +77,19 @@ class Handshake(unittest.TestCase):
     def test_client_revision_matches_the_rust_schema(self) -> None:
         self.assertEqual(omp_hello.CLIENT_SCHEMA_REV, omp_hello.rust_schema_rev(REPO))
 
-    def test_equal_revision_is_accepted_and_capabilities_are_returned(self) -> None:
+    def test_py_client_hello_equal_rev(self) -> None:
         rev = omp_hello.CLIENT_SCHEMA_REV
         response = self.run_with(FakeGateway(rev, 1, ["auth", "inference.native"]), capabilities=("auth",))
         self.assertEqual(response.schema_rev, rev)
         self.assertEqual(list(response.capabilities), ["auth", "inference.native"])
 
-    def test_aborts_when_server_is_older_than_client(self) -> None:
+    def test_py_client_aborts_when_server_older(self) -> None:
         rev = omp_hello.CLIENT_SCHEMA_REV
         with self.assertRaises(omp_hello.SchemaTooOld) as caught:
             self.run_with(FakeGateway(rev - 1, 1, []))
         self.assertEqual((caught.exception.server, caught.exception.client), (rev - 1, rev))
 
-    def test_refused_when_client_is_below_the_gateway_minimum(self) -> None:
+    def test_py_client_refused_below_minimum(self) -> None:
         rev = omp_hello.CLIENT_SCHEMA_REV
         with self.assertRaises(omp_hello.SchemaUnsupported) as caught:
             self.run_with(FakeGateway(rev + 1, rev + 1, []))

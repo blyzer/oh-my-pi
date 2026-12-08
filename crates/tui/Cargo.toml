@@ -63,3 +63,4 @@ objc2-foundation.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tern-sdk.workspace = true

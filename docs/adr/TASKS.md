@@ -502,11 +502,13 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **BLOCKED** C2 session writes through the allowlist, until O7 is answered: whether a persisted `omp config set` takes effect in the running session, and whether the config directory is inside the default sandbox's writable roots.
 - **OPEN** a separate record on real gates for `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` (O6); it changes existing behaviour and is not part of C1 or C2.
 
-## ADR 0083 — Python SDK generated client (proposed 2026-12-03)
-Proposed; not owner-reviewed. Follows the owner's 2026-12-03 answers to ADR 0069 O1 and ADR 0048 Decision 2 ("si procede"). The code shows the extension SDK does not use gRPC (CONTROL is u32-length JSON, DATA is the Rust `omp-env` client), so the ADR separates the SDK from the generated client and recommends building the client inside the omp release (no registry; ADR 0048 Decision 2's trigger has fired by owner decision, 2026-12-07, and the BSR is considered and not recommended).
-- **OPEN** (O1) confirm the first consumer: an out-of-process Python program, the SDK's message types, or both. (O2) gRPC runtime and generator for 3.14t. (O3) Hello capabilities, ADR 0069 O2. (O4) compatibility promise. (O5) CONTROL wire: keep JSON and fix the documents, or move to protobuf. (O6) descriptor set in `omp-proto`. (O7) Go consumer, recommended none.
-- **OPEN** S0 correct the CONTROL framing text in `toolhost.proto:15-16`, `docs/py/00-overview.md:121`, `:1222`, `docs/py/11-env.md:1769` (ready on acceptance).
-- **BLOCKED** S1 descriptor set from `crates/proto/build.rs` (O6); S2 generator step and never-committed guard (O2); S3 handshake and unary conformance (O2, O3; streaming also waits for a scripted daemon); S4 wheel attached to the omp release (S2, S3).
+## ADR 0083 — Python SDK generated client (accepted 2026-12-07)
+Accepted by the owner 2026-12-07 (in conversation). O1 answered 2026-12-07: the first consumer is `clients/python/omp_sessions.py`, an out-of-process program; the extension SDK is unchanged (D1). The recommendation to build the client inside the omp release (no registry) stands (ADR 0048 Decision 2's trigger fired; no BSR).
+- **DONE** O1 (consumer named), O2 (grpclib 0.4.9 on CPython 3.14t), O3 (gateway capability text), O4 to O7 answered as recommended.
+- **DONE** S0 (#894), S1 (#895), S2 (generator `scripts/gen-python-client.py`, guard `scripts/check-generated-python.py`, tests, CI).
+- **PARTIAL** S3: handshake helper and 4 tests (`test_omp_hello.py`); `omp_sessions.py` lists sessions and streams raw `stream@1` append text after the Welcome cursor (13 tests run in `test_omp_sessions.py`). Not solved: the text includes tool arguments and thinking, and the end of a turn is not detected (needs a DOM replica).
+- **BLOCKED** S3 real-daemon tests. `omp_daemon.py` starts `$OMP_BIN serve`; the 64 MiB daemon test and the Hello test run only with `OMP_BIN` set (NOT RUN here, no binary from this commit). The session-socket tests (ListSessions, Attach) are blocked: SessionControl is hosted by the chat run (`crates/app/src/chat_cmd.rs`), not `omp serve` (ADR 0069 Deferred 5 to 7).
+- **NOT STARTED** S4 wheel attached to the omp release; blocked on the real-daemon S3 tests. See ADR 0083 "Status in omp".
 
 ## Superseded task snapshots
 
