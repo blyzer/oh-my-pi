@@ -229,13 +229,14 @@ jobs:
           uv python install 3.14t
           uv venv --python 3.14t "$RUNNER_TEMP/py314t"
           uv pip install --python "$RUNNER_TEMP/py314t/bin/python" --only-binary :all: -r clients/python/requirements.txt
-      - name: Test the Python client generator, handshake and commit guard
+      - name: Test the Python client generator, handshake, session client and commit guard
         env:
           OMP_DESCRIPTOR_SET: ${{ runner.temp }}/omp-descriptor-set.bin
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/py314t/bin/python" scripts/test_gen_python_client.py
           "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_hello.py
+          "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_sessions.py
           python3 scripts/check-generated-python.py
 
   # ADR 0035: lintx counts bare-string error variants and formatted error
