@@ -430,3 +430,55 @@ mod read_only_denial {
 		assert_eq!((code, capture.err()), (0, String::new()));
 	}
 }
+
+/// ADR 0054 slice 7: each text utility reads its file operands only through
+/// the policy, in the style of `sed_r_files_honour_the_read_policy`: the
+/// hidden operand is refused with the denial on stderr and no secret printed,
+/// and the admitted twin reads normally.
+#[cfg(unix)]
+mod slice_seven_read_policy {
+	use super::{Fixture, SECRET, admitted_reads, refused};
+	use crate::{fold::Fold, nl::Nl, od::Od, strings::Strings};
+
+	#[test]
+	fn nl_honours_the_read_policy() {
+		let fixture = Fixture::new();
+		refused::<Nl>(&fixture, &["hidden/secret"]);
+		admitted_reads::<Nl>(&fixture, &["open"]);
+	}
+
+	#[test]
+	fn fold_honours_the_read_policy() {
+		let fixture = Fixture::new();
+		refused::<Fold>(&fixture, &["hidden/secret"]);
+		refused::<Fold>(&fixture, &["-w", "8", "hidden/secret"]);
+		admitted_reads::<Fold>(&fixture, &["open"]);
+	}
+
+	#[test]
+	fn od_honours_the_read_policy() {
+		let fixture = Fixture::new();
+		refused::<Od>(&fixture, &["hidden/secret"]);
+		refused::<Od>(&fixture, &["-c", "hidden/secret"]);
+		// `od -c` spells the bytes out with spaces, so check the status alone.
+		let (code, capture) = fixture.run::<Od>(&["-c", "open"]);
+		assert_eq!((code, capture.err()), (0, String::new()));
+	}
+
+	#[test]
+	fn strings_honours_the_read_policy() {
+		let fixture = Fixture::new();
+		refused::<Strings>(&fixture, &["hidden/secret"]);
+		refused::<Strings>(&fixture, &["-n", "4", "hidden/secret"]);
+		admitted_reads::<Strings>(&fixture, &["open"]);
+	}
+
+	/// The secret never appears in a refusal's output, whichever command.
+	#[test]
+	fn slice_seven_refusals_never_print_the_secret() {
+		let fixture = Fixture::new();
+		let (_, capture) = fixture.run::<Od>(&["hidden/secret"]);
+		assert!(!capture.out().contains(SECRET));
+		assert!(!capture.err().contains(SECRET));
+	}
+}

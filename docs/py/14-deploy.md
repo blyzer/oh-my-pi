@@ -2984,7 +2984,7 @@ resolution, integrity, trust, CLI — is missing. Verified before writing this s
 | Thing | Where | State |
 |---|---|---|
 | Python extension host process | `crates/app/src/envd/worker.rs:231` `ToolWorkerSupervisor` — "One-worker warm supervisor for Python extension tools" | **exists**, one worker |
-| Host↔worker wire protocol | `crates/proto/proto/omp/toolhost/v1/toolhost.proto` — varint-length-delimited protobuf over stdio; `HostFrame`/`WorkerFrame`; `request_id` 0 for hello/registration/health | **exists** |
+| Host↔worker wire protocol | `crates/proto/proto/omp/toolhost/v1/toolhost.proto` — message contract; wire is a 4-byte big-endian length plus one JSON object on an inherited descriptor; `HostFrame`/`WorkerFrame`; `request_id` 0 for hello/registration/health | **exists** |
 | Extension module loading | `crates/app/src/envd/worker.rs:910-933` `run_worker_entry()` → `serve_worker()` → `load_tools()`; modules from `configured_modules()` (`:1038`) reading **`OMP_PY_MODULES`** (`:1039`) | **exists** |
 | Per-host site tree | `ToolWorkerConfig::python_site` (`worker.rs:61`) passed as `OMP_PY_SITE` at spawn (`worker.rs:387-389`) | **exists** |
 | Admission list at spawn | `ToolWorkerConfig::modules` (`worker.rs:63`) joined into `OMP_PY_MODULES` (`worker.rs:390-400`) | **exists** |
@@ -3005,7 +3005,7 @@ Two things it assumes are **not** true of the code today, and a build section th
 them would be fiction.
 
 **There is no DATA edge from Python.** The two-socket topology (CONTROL ⇄ Agent Core,
-DATA → Environment) is one socket today: a `toolhost/v1` stdio pipe carrying no world access.
+DATA → Environment) is one CONTROL socket today (inherited descriptor) carrying no world access.
 `crates/app/src/envd/server.rs:179,182` holds `_documents: DocumentHost` and
 `_workspace: WorkspaceHost` as underscore-prefixed fields — constructed, never dispatched.
 `env/v1` has `ServerHello` (`env.proto:29`) and is wire-complete for exec, named processes,

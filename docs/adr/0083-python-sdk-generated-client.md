@@ -180,7 +180,7 @@ Accepted. S0 may land first; S1 and S2 follow in order, one pull request each, e
 Status: Partially implemented (S0 only; no client is built).
 
 - No generated Python client, descriptor set export or generator step exists. The SDK's wire is hand-written CONTROL JSON plus the Rust `omp-env` DATA client.
-- S0 is done: the `toolhost.proto` comment, `docs/py/00-overview.md` (two places) and `docs/py/11-env.md` now state the JSON framing. Other `docs/py` design chapters still say "varint-length-delimited protobuf" (`01-devices.md`, `02-verdicts.md`, `04-placement.md`, `06-policy.md`, `08-context.md`, `10-telemetry.md`, `12-agents.md`, `13-inference.md`, `14-deploy.md`); they were outside S0 and are not corrected.
+- S0 is done: the `toolhost.proto` comment, `docs/py/00-overview.md` (two places) and `docs/py/11-env.md` now state the JSON framing. A follow-up pass then corrected the wire text in 11 further `docs/py` chapters (`01-devices.md`, `02-verdicts.md`, `03-params.md`, `04-placement.md`, `05-hooks.md`, `06-policy.md`, `08-context.md`, `10-telemetry.md`, `12-agents.md`, `13-inference.md`, `14-deploy.md`; the first count of nine missed `03` and `05`), the second sentence of `00-overview.md:121`, soft mentions in `05-hooks.md`, `06-policy.md` and `07-ui.md`, `crates/proto/README.md` and `docs/research/rpc-clients.md`. Varint-delimited protobuf is real only for the `__omp-py-worker` child's stdio (`crates/envd/src/worker_child.rs`, `worker_process.rs`), for DATA (`omp.env.v1`), and for the proposed telemetry exporter framing in `10-telemetry.md`.
 - Not verified in this pass: any build, test, wheel, generator or runtime.
 
 ## References

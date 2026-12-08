@@ -1926,9 +1926,9 @@ Before any of it: the reference section above marks channels as CONTROL or DATA,
 and that is the target topology, not the current one. State the gap first so
 nothing below reads as a confident fiction.
 
-- **CONTROL exists in embryo, as `toolhost/v1`.** A varint-length-delimited
-  stdio frame pair, correlated by `request_id`, with hello/registration/health
-  on `request_id 0`. Everything this document adds to it is additive tags on
+- **CONTROL exists in embryo, as `toolhost/v1`.** A length-prefixed JSON
+  frame, correlated by `correlation` (the toolhost message contract uses `request_id`), with
+  hello/registration/health on `request_id 0`. Everything this document adds to it is additive tags on
   `HostFrame`/`WorkerFrame`, per the plan below.
 - **DATA does not exist as a Python edge at all.** `EnvServer` holds
   `_documents: DocumentHost` and `_workspace: WorkspaceHost` as
@@ -2056,7 +2056,7 @@ More than the assignment implies, which changes the shape of the work from
   `docs/py/01-devices.md` lands.
 - **The host protocol already exists.** `omp/toolhost/v1`
   (`crates/proto/proto/omp/toolhost/v1/toolhost.proto`) is a
-  varint-length-delimited `HostFrame`/`WorkerFrame` pair with `request_id`
+  `HostFrame`/`WorkerFrame` message pair (carried as length-prefixed JSON on CONTROL) with `request_id`
   correlation, a reserved `request_id 0`, declared evolution rules, and a
   namespaced `ValueMap` at tag 15 for experiments.
 - **Python placement is implemented.** `crates/py/python/omp_remote.py`
@@ -2132,7 +2132,7 @@ defines `WorkerHello`, `RegisterTools`, `ToolDecl`, `SchemaConstraint`,
 `GrammarConstraint`, `ToolConstraint`, `GrammarSyntax`, `InvokeTool`,
 `CancelTool`, `ToolUpdate`, `ToolComplete`, `ToolAborted`, `Ping`, `Pong`,
 `ProtocolError`, `ProtocolErrorCode`, and the `HostFrame`/`WorkerFrame`
-envelopes, carried as varint-length-delimited protobuf. Its stated evolution
+envelopes, carried as JSON in a length-prefixed CONTROL frame. Its stated evolution
 rules bind every proposal below: receivers skip unknown fields and enum values,
 field numbers are never reused, removed fields are reserved, experimental
 extensions ride a namespaced `ValueMap` at tag 15, `request_id 0` is reserved

@@ -190,8 +190,8 @@ The wire format, chunking rule and examples remain useful as conformance vectors
 | 0 | Wire module, probe arm, input routing, a port of v1's reference applier (`apply.ts`) as a test oracle, opt-out and recording | Unit tests: chunk cut rule (property), framing round-trip, probe demux; no user-visible change | Done |
 | 1 | Handshake, with the optimistic start on `TERM_PROGRAM=tern` (revoked after 1 s without a reply); inline surface; transcript blocks as `card`/`md` (append)/`section`/generic `tool`/`rows`; `settle`; credits and ack; composer as a minimal `editor` (caret, no native editing) and status band as `rows`; overlays fall back to cell rendering; close/adopt across epochs | Real-PTY e2e against a scripted fake Tern (hello before DA1, acks, document assertions) plus the fallback paths (DA1 first, multiplexer, `OMP_TSP=0`) | Done |
 | 2 | Per-card descriptions (bash `ansi`+`follow`, edit `diff`, read `code`, todo `checklist`, task `agent`), status as `status`/`seg`, toasts, images via blobs (no palette `t`: Tern's theme applies) | Each card's description checked against the applier; `rows` count per frame logged | Done, except the `rows` count per frame: nothing logs it |
-| 3 | `editor` with `edit`/`undo`/`send`, autocomplete overlay at the caret, pickers and settings as `picker`/`prefs`, modal approvals in `layer`, `screen` surfaces for full-screen apps | Editor edits round-trip through UTF-16 offsets; picker selection drives the same commands as the cell UI | Done (2026-11-15; #648, #650, #653). Modal approvals, settings as a `prefs` sheet (an `el` form for an older Tern), `screen` covers, native `edit`, `undo` and `send`, data-first pickers, the autocomplete overlay at the caret and the `effort` seg. Both halves of the criterion are proven in P7. Owed: `aside` docking of the sheet, and `select`/`activate`/`focus` on it |
-| 4 (optional) | `flow` surfaces for print-mode output, stylesheets and `el`, Windows ConPTY input, `TERN_BLOB_DIR` | Owner decision per item | Partial. Done: the typed `el` builder, OSC 877 input. Owed: a `flow` caller, a stylesheet caller, a `TERN_BLOB_DIR` reader |
+| 3 | `editor` with `edit`/`undo`/`send`, autocomplete overlay at the caret, pickers and settings as `picker`/`prefs`, modal approvals in `layer`, `screen` surfaces for full-screen apps | Editor edits round-trip through UTF-16 offsets; picker selection drives the same commands as the cell UI | Done (2026-11-15; #648, #650, #653). Modal approvals, settings as a `prefs` sheet (an `el` form for an older Tern), `screen` covers, native `edit`, `undo` and `send`, data-first pickers, the autocomplete overlay at the caret and the `effort` seg. Both halves of the criterion are proven in P7. Owed: `aside` docking of the sheet. `select`/`activate`/`focus` on it are routed and proven (P7 `tsp_a_prefs_select_and_activate_route_to_the_row`) |
+| 4 (optional) | `flow` surfaces for print-mode output, stylesheets and `el`, Windows ConPTY input, `TERN_BLOB_DIR` | Owner decision per item | Partial. Done: the typed `el` builder, OSC 877 input, and (#885, `34e45e064e`, merged to `omp2` 2026-12-07) print-mode `flow`, blob delivery and the `TERN_BLOB_DIR` reader. Open, not decided here: stylesheets (no caller), a real-Tern check of all of it, the ADR 0034 amendment |
 
 ## Consequences
 
@@ -199,7 +199,8 @@ The wire format, chunking rule and examples remain useful as conformance vectors
   do not apply: TSP nodes stay addressable and Tern reflows them. The exactly-once rule moves to
   the surface: every block is added once, settled once, and replayed by Tern's own snapshot. The
   switch between cell paint and a surface mid-session must erase the painted viewport (v1 does
-  this). Needs an amendment of 0034 when phase 1 lands.
+  this). Amended 2026-12-07 in ADR 0034, section "Live TSP surfaces" (owner answer Q4), scoped to
+  the cell-paint path; the live-surface add, settle and replay layer in `ElasticSlots.tla` is still owed.
 - **0032 (presentation policy in the renderer).** Tern animates spinners, shimmer, elapsed timers
   and streamed Markdown. omp stops its own ticks for nodes Tern animates. Stream pacing becomes a
   convar (`tsp_stream_pacing`), settled by the test in the owner decisions below.
@@ -384,7 +385,7 @@ Phase 3 done:
   `focus` is acknowledged. Unit test `the_prefs_sheet_routes_select_activate_and_focus`; P7
   `tsp_a_prefs_select_and_activate_route_to_the_row`.
 
-Phase 3 not done:
+Phase 3 not done (only `aside` docking is owed; the two items after it are open observations, not deliverables):
 - `aside` docking. v1 docks the `prefs` sheet in `layer` when Tern advertises `aside`; omp
   always uses the screen cover;
 - no P7 proof covers `effort`, because the sandbox model reports no reasoning. Unit tests against
@@ -393,14 +394,22 @@ Phase 3 not done:
   surface closed and the terminal was restored, but the process did not exit within 20 s. Each
   time the test passed when rerun, alone and in the full suite. The cause is unknown.
 
-Phase 4 partly done (`f44c83c249`, `ee8b23083f`):
+Phase 4 partly done (`f44c83c249`, `ee8b23083f`, and #885, `34e45e064e`):
 - a typed `ElementTag` builder (`crates/chat/src/tsp.rs:element_node`) keeps Tern's tag
   vocabulary closed; the approval and settings forms use it;
 - OSC 877 input, Tern's framing through a Windows ConPTY, is decoded in
   `crates/tui/src/tsp/frame.rs` (`OSC_PREFIX`);
 - surface-scoped stylesheets. `crates/chat/src/tsp.rs:Surface::set_stylesheet` sends one only
   when `hello` advertises the `styles` feature, with validated names and Tern's 256 KiB
-  per-surface budget. Nothing calls it: `cargo check -p omp-chat` reports it as never used.
+  per-surface budget. Nothing outside tests calls it (checked by grep on 2026-12-07);
+- print-mode `flow` (#885, merged to `omp2` 2026-12-07). `omp_chat::print_flow_wanted` and
+  `present_print_flow` (`crates/chat/src/tsp.rs:1508`, `:1539`) are called from
+  `crates/app/src/print_mode.rs:545-557`. Text stdout is unchanged unless stdout is a Tern
+  terminal that advertises `flow` and no multiplexer is in between;
+- blob delivery (#885). Image nodes carry a blob hash instead of `src`
+  (`crates/chat/src/cards/read.rs`), and `Surface` ships the bytes with an inline fallback;
+- `TERN_BLOB_DIR` (#885). `crates/chat/src/tsp.rs:162-165` reads it and writes bytes aside into
+  the terminal's cache directory, never creating it.
 
 Surface modes, phases 3 and 4 (`crates/tui/src/tsp/doc.rs`, `crates/chat/src/tsp.rs`):
 - `screen` and `flow` need no new node kind. A TSP node joins `wire::Kind`, and `Mode::Screen` and
@@ -415,15 +424,21 @@ Surface modes, phases 3 and 4 (`crates/tui/src/tsp/doc.rs`, `crates/chat/src/tsp
   surface whatever `keep` says and keeps the `main` of an inline or flow one. The specification's own
   frames and its static `ls` table run through it in every mode.
 
-Phase 4 not done, checked against the code on `omp2`:
-- `flow`. No production code opens a flow surface. `crates/chat/src/host.rs:Host` builds its
-  surface inline, through `Surface::new` with `Mode::Inline` or `Surface::optimistic`; flow
-  surfaces are built only by the tests in `crates/chat/src/tsp.rs`; and
-  `crates/app/src/print_mode.rs` has no TSP code;
-- `TERN_BLOB_DIR`. Nothing in `crates/` reads it.
+Phase 4 open, checked against the code on `omp2` after #885. Phase 4 is optional and decided per
+item by the owner; none of these is decided here:
+- stylesheets. `Surface::set_stylesheet` has no caller outside tests. The plan at
+  `docs/research/adr0041-phase4-plan.md` recommends declining them; that recommendation is not an
+  owner decision;
+- Windows ConPTY. OSC 877 decoding exists with unit tests (`crates/tui/src/tsp/frame.rs`); no
+  Windows runner has exercised it;
+- real-Tern verification. Print `flow`, blob delivery and `TERN_BLOB_DIR` are proven only against
+  the scripted fake Tern and unit tests, not a real Tern (`docs/research/adr0041-phase4-status.md`
+  predates the merge and still says the code was not compiled and no PR was open);
+- the GUI window host stays undecided (Decision item 11).
 
-The 0034 amendment that the Consequences section asks for is not written. Native editing does
-not change the transcript protocol, so it is still owed.
+The 0034 amendment that the Consequences section asks for is written: ADR 0034, section "Live TSP
+surfaces" (accepted 2026-12-07, owner answer Q4). Its live-surface layer in `ElasticSlots.tla` is
+still owed. Native editing does not change the transcript protocol, so it needs no amendment.
 
 ## Not verified
 

@@ -1759,10 +1759,11 @@ must inspect `route` before granting execution. Until `advertise` filters by rou
 in this document of the form "seven tools become seven devices, taxing zero schema slots"
 describe the intended behaviour and not the current one. Owner: `docs/py/01-devices.md`.
 
-**Wire protocol.** These are additive variants on the existing Python worker stdio protocol,
+**Wire protocol.** These are additive variants on the existing Python extension-host message contract,
 `crates/proto/proto/omp/toolhost/v1/toolhost.proto` — not a new channel. That file already
-defines varint-length-delimited `HostFrame` / `WorkerFrame` envelopes with `request_id` 0
-reserved for hello, registration, and health, nonzero and unique per in-flight request. The
+defines the `HostFrame` / `WorkerFrame` message contract; on the wire each frame is a 4-byte big-endian
+length plus one JSON object, and the contract reserves `request_id` 0
+for hello, registration, and health, nonzero and unique per in-flight request. The
 CONTROL channel this document has been describing *is* that protocol; context and compaction
 traffic are new `oneof body` variants at the next free tags:
 

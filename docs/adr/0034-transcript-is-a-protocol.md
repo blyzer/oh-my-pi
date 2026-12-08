@@ -56,20 +56,47 @@ where *e_j* is the number of rows of the streaming head already let through (*e_
 
 Resize changes nothing logical: every *W_i*, every *F_i*, and *c* survive. Only wrapping and
 viewport allocation are recomputed. Because rows already in *S* cannot be rewritten, resize has one
-explicit policy for them: **Preserve** (keep emulator-wrapped history), **Append** (append a
-re-rendered history, possibly duplicating physical rows), or **Rebuild** (start a new physical
-epoch and replay history into it).
+policy for them: **Preserve** (keep emulator-wrapped history; old rows keep their old wrap). The
+spec and `omp-tui` still model **Append** (append a re-rendered history, possibly duplicating
+physical rows) and **Rebuild** (start a new physical epoch and replay history into it) so tests
+can prove every policy logically neutral, but the product runs Preserve only and no user setting
+chooses among them (owner answer Q3, 2026-12-07).
 
 ### Viewport geometry (cutover plan)
 
-Under height pressure every active block contracts through one geometry:
-`full card (h ≥ 3) → compact card (h = 2) → quiet pulse row (h = 1)`, and on finalization
-`pulse (h = 1) → hidden finalized block (h = 0)`. Finalized-but-waiting blocks consume zero
-viewport rows; the host retires the maximal contiguous finalized prefix into *S* in creation order.
-There is one presentation model: no retained inline transcript frame, no inferred stable-row
+Under height pressure a block that changes in place (tool cards, thinking, local commands)
+contracts through one geometry: `full card (h ≥ 3) → compact card (h = 2) → quiet pulse row
+(h = 1)`. Append-only assistant text is outside this geometry: its stable rows keep streaming into
+*S* under pressure. A finished block is not hidden on finalization. It stays on screen at its
+settled height while there is room, and contracts and retires only under row pressure; the host
+then retires the maximal contiguous finalized prefix into *S* in creation order (owner answers Q1
+and Q2, 2026-12-07). The geometry is the cell-paint path only (see Live TSP surfaces). There is one
+presentation model: no retained inline transcript frame, no inferred stable-row
 boundary, no height watermarks, no width epochs or scrollback reflow, no rewind by rewriting
 scrollback, no user-selectable resize scrollback mode. Export, replay, and history inspection read
 the canonical journal (0003), not a second presentation-side transcript.
+
+### Live TSP surfaces (amendment, accepted 2026-12-07)
+
+The owner accepted this amendment on 2026-12-07 (answer Q4), scoped to the cell-paint path. It was
+drafted in `docs/research/adr0034-tsp-amendment-draft.md` and is re-pinned here to this ADR's
+current sections. ADR 0041 carries the matching note. Blocks rendered on a live TSP surface (ADR
+0041) follow these rules:
+
+1. Scope. Cell-paint rendering keeps every rule in Decision and Specification. The viewport
+   geometry cutover above applies to cell paint only: a live Tern surface reflows its own nodes.
+2. Exactly-once moves to the surface. Each block is added once, settled once, and replayed from
+   the surface's own snapshot. omp keeps the logical history ledger (Specification, layer 2) but
+   does not own physical rows on a live surface.
+3. No resize policy applies on a live surface. Tern reflows TSP nodes. Cell paint runs Preserve
+   (Resize above).
+4. Switching. A switch between cell paint and a live surface in the same session first erases
+   the painted viewport (ADR 0041 v1 already does this).
+5. Spec first. The live surface gets its own layer (add, settle, replay) in `ElasticSlots.tla`,
+   model-checked with TLC before any live-surface code is written. Until that layer lands, this
+   section is the target and no code is written against it.
+
+Mutable and append-only modes are unchanged by this amendment.
 
 ### Specification
 
@@ -95,12 +122,24 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 
 ## Status in omp
 
-**Status: Partially implemented.** Elastic slots, delivery transactions and the TLA+ artifacts exist; the viewport-geometry cutover is not done and a user-selectable resize mode remains. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** Elastic slots, delivery transactions and the TLA+ artifacts exist; the viewport-geometry cutover is not done and a user-selectable resize mode remains. (Verified 2026-12-07 against `omp2` at `dc3cbc7b90`.)
 
 - Protocol: `crates/tui/src/slots.rs` (block states, `Mode::{Mutable, AppendOnly}`, `ResizePolicy::{Preserve, Append, Rebuild}`); chat projection `crates/chat/src/transcript.rs`; laws in `crates/tui/tests/{elastic_props,seal_rebuild}.rs`.
 - Specification: `docs/adr/0034/ElasticSlots.tla` (+ PlusCal and `.cfg`), mirrored in `elastic/proof`.
-- Not done: the 'Viewport geometry (cutover plan)' (full card to compact card to pulse row to hidden). The ADR also says there is no user-selectable resize scrollback mode, but `CL_RESIZE_POLICY` (`crates/chat/src/settings.rs`, default `Rebuild`) is an archived, user-visible setting wired in `crates/app/src/chat_cmd.rs`. Owner decision: execute the cutover or revise the ADR.
+- Not done: the 'Viewport geometry (cutover plan)' (cell paint only, per the owner answers below). The `CL_RESIZE_POLICY` convar (`crates/chat/src/settings.rs`, default `Rebuild`, read in `crates/app/src/chat_cmd.rs`) is still live; the owner answer below makes it inert, then removes it. Live-surface layer: not in `ElasticSlots.tla` yet.
 - TLC runs in CI: the `tla_model` job (`.github/workflows/ci.yml`) runs `scripts/check-tla-models.sh`, which builds TLC from a pinned upstream commit. It is not a required check yet, so the 'model-check first' rule is gated informationally only. Amended 2026-12-07.
+
+## Owner answers (2026-12-07)
+
+Answers to the open questions in `/tmp/adr0034-finish-plan.md` section 4. The owner approved each
+recommendation. The text above already reflects Q1 to Q4; Q5 and Q6 change no ADR text.
+
+- Q1 (finished block): a finished block stays while there is room and contracts/retires only under row pressure; eager hide-on-finalize is not adopted.
+- Q2 (compact/pulse scope): compact and pulse apply only to blocks that change in place (tool cards, thinking, local commands); append-only assistant text keeps its stable-row path.
+- Q3 (resize): Preserve is the one resize behaviour, hardwired; `cl_resize_policy` stays registered but inert for one release, is removed from prefs, then deleted (code change is a separate task, not this one).
+- Q4 (TSP amendment): the amendment in "Live TSP surfaces" is accepted, scoped to the cell-paint path, and written in both this ADR and ADR 0041.
+- Q5 (`tla_model` as required check): yes, after S0 (PR #908) lands and one week stays green. Record only; the repository setting is changed by the parent, not in this change.
+- Q6 (rewind marker): implement a one-row journaled rewind marker, as a separate PR (plan S8). Not built in this change; until it lands, `transcript.rs` announces nothing on rewind and criterion 26 stays the target.
 
 ## References
 
@@ -109,7 +148,6 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 - Lamport, TLA+ (lamport.azurewebsites.net/tla)
 - `crates/tui/src/slots.rs`, `crates/chat/src/transcript.rs` (the retained
   transcript projection), `crates/tui/src/renderer.rs`, `crates/tui/README.md`. The former
-  `crates/chat/src/blocks.rs` and `crates/chat/src/scene.rs` no longer exist; `PLAN.md` is a
-  local-only, gitignored file
+  `crates/chat/src/blocks.rs` and `crates/chat/src/scene.rs` no longer exist.
 - 0003 (the journal is the canonical record the transcript projects), 0005 (views are
   projections), 0033 (how the protocol is exercised on a real PTY), 0030
