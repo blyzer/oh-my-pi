@@ -1,6 +1,6 @@
 # 0040. Build and test commands are placed by an omp-owned execution router; BuildBuddy is one replaceable REAPI backend
 
-Status: proposed
+Status: accepted by the owner on 2026-12-07, without the measured remote-build relief tests. The relief threshold, the quiet-host run and the relief verdict no longer gate acceptance. The 2026-11-04 production gate (a producer and a real reattach) is not changed by that answer; see "Status in omp"
 Date: 2026-10-08
 Area: runtime
 
@@ -1148,6 +1148,7 @@ check are still open. The record stays `proposed`. The 2026-11-04 section below 
 
 Owner ruling on the relief measurement (pointer only): it will not be run. See `docs/research/adr-partials-closeout-decisions.md:9`, dated 2026-12-06, relayed there from the Step 2 brief rather than quoted from the owner.
 
+**Owner answers (2026-12-07).** Relayed by the agent, in conversation, not quoted. (1) The record is accepted without the measured remote-build relief tests: the relief threshold, the quiet-host run and the relief verdict are dropped from acceptance (D1). The sentences above that say the record "stays `proposed`" describe the earlier state. The 2026-11-04 production gate, a producer and a real reattach, was not mentioned: the producer and `reattach_execution` exist, are off by default, and have no live kill-and-resume run (Step 3 of the 2026-11-11 amendment). Whether the acceptance also waives that run is not settled. (2) ADW's own placement rule (below) is recorded as a known exception to `place()` for now. (3) The live proof of the delegated backend (`DelegatedBackend`, dimension 2) is packed into the one shared live run, the same run as ADR 0081 S3, which runs once for all pending live proofs.
 Composed into a product path (Part L Slice 1 and the Slice 2 local path):
 
 - The ADW remote code phase. `crates/driver/src/adw/remote.rs:ProductionAdwHost::run_remote`
@@ -1163,7 +1164,7 @@ Composed into a product path (Part L Slice 1 and the Slice 2 local path):
   `RemoteError::PreAcceptanceFailed`. `crates/exec/src/error.rs:fallback_eligible` is false for
   every error after acceptance, so the ADW path never starts a second action for an accepted one.
   ADW placement does not call `crates/exec/src/place.rs:place`. Its policy type is
-  `AdwExecPolicy`, not `omp_exec::ExecutionPolicy`.
+  `AdwExecPolicy`, not `omp_exec::ExecutionPolicy`. Known exception (owner, 2026-12-07): this stays as it is for now. Two routers can drift, so a rule added to `place()` does not reach ADW. Routing ADW through `place()` (closeout item D3, `0040-G4`) waits until remote runs are in use.
 - The local backend (`crates/exec-local/`). `run_command` and
   `crates/driver/src/cleanse/production.rs:run_checker` compose `LocalBackend`. `run_checker` is
   the one product caller of `place`. It offers no backend, so the call can only refuse an

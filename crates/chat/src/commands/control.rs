@@ -106,6 +106,23 @@ pub fn fast_op(word: Option<&str>) -> Result<FastOp, ConError> {
 	})
 }
 
+/// Whether a `/dump` word asks for the anonymized archive.
+///
+/// Only a bare `/dump` writes the raw transcript. Any word other than `anon`
+/// is refused, so a mistyped `/dump Anon ...` can never fall through to the
+/// raw dump.
+///
+/// # Errors
+///
+/// Returns the usage line for any word other than `anon`.
+pub fn dump_anon(word: Option<&str>) -> Result<bool, ConError> {
+	Ok(match word.map(|word| word.trim().to_ascii_lowercase()).as_deref() {
+		None | Some("") => false,
+		Some("anon") => true,
+		Some(_) => return Err(usage("Usage: /dump [anon]")),
+	})
+}
+
 /// Applies a `/fast` word against the live convar and returns a status line.
 fn apply_fast(cx: &PanelCx<'_>, op: FastOp) -> PanelEvent {
 	let current = omp_agent::AI_FASTMODE.get(cx.con);
@@ -179,6 +196,18 @@ fn dump(cx: &PanelCx<'_>) -> PanelEvent {
 	}
 	cx.con.reply(Severity::Info, &status.join("\n"));
 	PanelEvent::Copy(Str::new(doc))
+}
+/// `/dump anon`: reports where the anonymized archive was written, with the
+/// review note.
+fn dump_anonymized(cx: &PanelCx<'_>) -> PanelEvent {
+	match cx.services.dump_anonymized() {
+		Ok(path) => notice(sf!(
+			"Anonymized session written to {}\n{}",
+			path.display(),
+			omp_session::anonymize::REVIEW_NOTE
+		)),
+		Err(error) => notice(crate::fault_in("Anonymized dump unavailable", error)),
+	}
 }
 
 /// Parses `/mcp <sub> [args…]` into the operation the services run, the
@@ -485,7 +514,14 @@ omp_con::cmd! {
 	};
 
 	/// Copies the session transcript to the clipboard and writes the LLM request JSON to tmp.
-	dump() = |ctx, _args| call(ctx, PanelCall::new(dump));
+	/// `/dump anon` writes an anonymized archive of the session to tmp instead.
+	dump(?mode: Str) = |ctx, args| {
+		if dump_anon(rest(args, 0).as_deref())? {
+			call(ctx, PanelCall::new(dump_anonymized))
+		} else {
+			call(ctx, PanelCall::new(dump))
+		}
+	};
 
 	/// Manages MCP servers, including authenticated Smithery search, login, logout, and connect.
 	mcp(?sub: Str, ?args: Str) = |ctx, args| {

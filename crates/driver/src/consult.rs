@@ -156,7 +156,7 @@ pub fn resolve_source(
 	Ok(ConsultSource { id, path, model })
 }
 
-fn confine(root: &Path, selector: &str) -> Result<PathBuf, ConsultError> {
+pub(crate) fn confine(root: &Path, selector: &str) -> Result<PathBuf, ConsultError> {
 	let candidate = Path::new(selector);
 	let joined = if candidate.is_absolute() {
 		candidate.to_path_buf()
@@ -174,7 +174,7 @@ fn confine(root: &Path, selector: &str) -> Result<PathBuf, ConsultError> {
 	}
 }
 
-fn by_id(root: &Path, token: &str) -> Result<PathBuf, ConsultError> {
+pub(crate) fn by_id(root: &Path, token: &str) -> Result<PathBuf, ConsultError> {
 	if token.chars().count() < MIN_PREFIX_LEN {
 		return Err(ConsultError::PrefixTooShort { prefix: Str::new(token) });
 	}
