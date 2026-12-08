@@ -71,7 +71,11 @@ pub async fn run(args: AuthBrokerArgs) -> miette::Result<()> {
 			if let Some(alias) = via {
 				remote_login(provider.as_str(), alias.as_str(), dry_run).await
 			} else {
-				auth_cli::run(data_dir.join("credentials.db"), AuthCommand::Login { provider }).await
+				auth_cli::run(data_dir.join("credentials.db"), AuthCommand::Login {
+					provider,
+					method: None,
+				})
+				.await
 			}
 		},
 		AuthBrokerCommand::Logout { provider } => logout(&data_dir, provider.as_str()).await,

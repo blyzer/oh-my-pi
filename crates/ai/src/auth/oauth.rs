@@ -2,6 +2,7 @@
 
 mod callback;
 mod custom;
+pub(crate) mod devin_windsurf;
 
 use std::{
 	fmt,

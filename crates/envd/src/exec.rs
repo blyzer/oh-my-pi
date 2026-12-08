@@ -592,7 +592,9 @@ impl ExecHost {
 				tracing::warn!(%source, "sandbox unavailable; commands run unsandboxed under approval");
 				Ok(None)
 			},
-			Err(source) => Err(ExecError::Sandbox { mode: settings.mode.into(), source }),
+			Err(source) => {
+				Err(ExecError::Sandbox { mode: settings.mode.into(), source: Box::new(source) })
+			},
 		}
 	}
 
@@ -3377,7 +3379,10 @@ impl OutputCapture {
 			omp_tool::OutputRequest::Complete => (COMPLETE_OUTPUT_BYTES, COMPLETE_OUTPUT_FRAMES),
 		};
 		Ok(Self {
-			stage: store.map(BlobStore::begin_put).transpose()?,
+			stage: store
+				.map(BlobStore::begin_put)
+				.transpose()
+				.map_err(|source| ExecError::OutputStore(Box::new(source)))?,
 			request,
 			inline_limit,
 			frame_limit,

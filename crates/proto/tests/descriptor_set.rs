@@ -1,5 +1,7 @@
 //! The embedded descriptor set is the whole first-party contract and is
-//! reproducible from the sources (ADR 0083 S1).
+//! reproducible from the sources (ADR 0083 S1). `just proto-regen` rewrites the
+//! committed file; `descriptor_set_is_deterministic` fails and names that
+//! command when the sources and the committed set drift apart.
 
 use std::{
 	fs,
@@ -78,16 +80,33 @@ fn descriptor_set_lists_all_19_files_and_6_services() {
 	}
 }
 
-#[test]
-fn descriptor_set_is_deterministic() {
+/// Compiles the first-party sources and `struct.proto`, which `src/lib.rs`
+/// includes, into the descriptor set the bindings must come from.
+fn compile() -> Vec<u8> {
 	let (root, mut protos) = sources();
 	protos.push(PathBuf::from("google/protobuf/struct.proto"));
-	let first = protox::compile(&protos, [&root])
+	protox::compile(&protos, [&root])
 		.expect("sources compile")
-		.encode_to_vec();
-	let second = protox::compile(&protos, [&root])
-		.expect("sources compile")
-		.encode_to_vec();
-	assert_eq!(first, second, "two compilations differ");
-	assert_eq!(first, FILE_DESCRIPTOR_SET, "the embedded set is not what the sources compile to");
+		.encode_to_vec()
+}
+
+#[test]
+fn descriptor_set_is_deterministic() {
+	let first = compile();
+	assert_eq!(first, compile(), "two compilations differ");
+	assert!(
+		first.as_slice() == FILE_DESCRIPTOR_SET,
+		"crates/proto/omp_descriptor_set.bin is stale: the .proto sources under crates/proto/proto \
+		 no longer compile to it. Run `just proto-regen` and commit the result."
+	);
+}
+
+/// Rewrites `omp_descriptor_set.bin` from the sources. Only `just proto-regen`
+/// runs it, and then re-checks the result with
+/// `descriptor_set_is_deterministic`.
+#[test]
+#[ignore = "rewrites omp_descriptor_set.bin; run it with `just proto-regen`"]
+fn regenerate_descriptor_set() {
+	let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("omp_descriptor_set.bin");
+	fs::write(path, compile()).expect("the descriptor set is writable");
 }

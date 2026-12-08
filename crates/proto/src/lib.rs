@@ -1,9 +1,10 @@
 //! Generated protobuf types for the workspace.
 //!
-//! `.proto` sources live in `proto/`; `build.rs` compiles them at build time
-//! with protox + tonic-prost-build (no system `protoc` needed). Each protobuf
-//! package maps to one module here — add an `include!` module when you add a
-//! new package.
+//! `.proto` sources live in `proto/`. `build.rs` generates their bindings at
+//! build time from the committed descriptor set `omp_descriptor_set.bin` with
+//! tonic-prost-build (`just proto-regen` writes that set with protox; no system
+//! `protoc` needed). Each protobuf package maps to one module here — add an
+//! `include!` module when you add a new package.
 //!
 //! Generated modules are transport bindings. Small hand-written modules hold
 //! transport-neutral values that must remain identical across crate boundaries.
@@ -53,10 +54,10 @@ pub const SCHEMA_REV: u32 = 31;
 /// Every `.proto` under `proto/`, compiled to one serialized
 /// `google.protobuf.FileDescriptorSet` with imports and source info.
 ///
-/// It is the set the Rust bindings in this crate are generated from, so a
-/// generator for another language reads the same contract.
-pub const FILE_DESCRIPTOR_SET: &[u8] =
-	include_bytes!(concat!(env!("OUT_DIR"), "/omp_descriptor_set.bin"));
+/// It is the committed `omp_descriptor_set.bin` that the Rust bindings in this
+/// crate are generated from, so a generator for another language reads the same
+/// contract. `just proto-regen` rewrites it from `proto/`.
+pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("../omp_descriptor_set.bin");
 
 /// Generated packages under the protobuf `omp` namespace.
 pub mod omp {

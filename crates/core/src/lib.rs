@@ -47,6 +47,7 @@ pub mod str;
 pub mod string_id;
 pub mod time;
 pub mod ulid;
+pub mod workspace_trust;
 
 pub use append_vec::{AppendSlice, AppendVec};
 pub use cache::MemoCache;

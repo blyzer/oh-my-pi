@@ -55,12 +55,15 @@ where *e_j* is the number of rows of the streaming head already let through (*e_
 ### Resize
 
 Resize changes nothing logical: every *W_i*, every *F_i*, and *c* survive. Only wrapping and
-viewport allocation are recomputed. Because rows already in *S* cannot be rewritten, resize has one
-policy for them: **Preserve** (keep emulator-wrapped history; old rows keep their old wrap). The
-spec and `omp-tui` still model **Append** (append a re-rendered history, possibly duplicating
-physical rows) and **Rebuild** (start a new physical epoch and replay history into it) so tests
-can prove every policy logically neutral, but the product runs Preserve only and no user setting
-chooses among them (owner answer Q3, 2026-12-07).
+viewport allocation are recomputed. Rows already in *S* cannot be rewritten, so resize has exactly one behaviour
+for them: **Preserve**. A width change repaints the viewport and leaves terminal scrollback alone;
+rows already in *S* keep the wrap they were written with. Owner decision, 2026-12-07. It is hard-wired and
+not user-selectable: no width epoch, no scrollback reflow, no erase of scrollback. `Append`
+(append a re-rendered history, possibly duplicating physical rows) and `Rebuild` (start a new
+physical epoch and replay history into it) stay in `ResizePolicy` as specification and test
+vocabulary only; no host selects them. One narrow path still rewrites rows: a block finalized
+while only part of its rows were committed is repaired in place when the width changes (see
+Status).
 
 ### Viewport geometry (cutover plan)
 
@@ -122,11 +125,12 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 
 ## Status in omp
 
-**Status: Partially implemented.** Elastic slots, delivery transactions and the TLA+ artifacts exist; the viewport-geometry cutover is not done and a user-selectable resize mode remains. (Verified 2026-12-07 against `omp2` at `dc3cbc7b90`.)
+**Status: Partially implemented.** Elastic slots, delivery transactions and the TLA+ artifacts exist; the viewport-geometry cutover is not done and the one resize behaviour is now fixed to Preserve. (Verified 2026-12-07 against `omp2` at `dc3cbc7b90`.)
 
 - Protocol: `crates/tui/src/slots.rs` (block states, `Mode::{Mutable, AppendOnly}`, `ResizePolicy::{Preserve, Append, Rebuild}`); chat projection `crates/chat/src/transcript.rs`; laws in `crates/tui/tests/{elastic_props,seal_rebuild}.rs`.
 - Specification: `docs/adr/0034/ElasticSlots.tla` (+ PlusCal and `.cfg`), mirrored in `elastic/proof`.
-- Not done: the 'Viewport geometry (cutover plan)' (cell paint only, per the owner answers below). The `CL_RESIZE_POLICY` convar (`crates/chat/src/settings.rs`, default `Rebuild`, read in `crates/app/src/chat_cmd.rs`) is still live; the owner answer below makes it inert, then removes it. Live-surface layer: not in `ElasticSlots.tla` yet.
+- Resize (owner decision Q3, 2026-12-07): the single behaviour is Preserve, hard-wired in `crates/chat/src/host.rs`. A width change no longer erases terminal scrollback and old rows keep their old wrap; the old default `Rebuild` did erase it. `cl_resize_policy` (`crates/chat/src/settings.rs`) stays registered for one release so archived configs load, but nothing reads it and it has left the settings UI; an archived `append` or `rebuild` is ignored (`resize_policy_tests` in `host.rs`). The next release deletes it. `crates/e2e/tests/p7_tui.rs` asserts the raw PTY capture has no `ESC[3J` after a width change. Still open: a finalized block whose rows were only partly committed is repaired in place on a width change (`Slots::resize`, `begin_repair`), which does write a history reset; this is the committed-band rewrite named under the invariant above and is not covered by the Preserve decision.
+- Not done: the 'Viewport geometry (cutover plan)' (cell paint only, per the owner answers below). Live-surface layer: not in `ElasticSlots.tla` yet.
 - TLC runs in CI: the `tla_model` job (`.github/workflows/ci.yml`) runs `scripts/check-tla-models.sh`, which builds TLC from a pinned upstream commit. It is not a required check yet, so the 'model-check first' rule is gated informationally only. Amended 2026-12-07.
 
 ## Owner answers (2026-12-07)
