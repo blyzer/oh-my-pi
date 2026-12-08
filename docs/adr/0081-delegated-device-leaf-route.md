@@ -160,6 +160,22 @@ The owner answered the three open questions on 2026-12-07, in conversation. The 
 - **S3, the live run.** Authorised, with the stored key. It runs once, together with every other pending live proof (ADRs 0075, 0040 and 0047). On 2026-12-07 the credential store at `~/.local/share/omp/credentials.db` held no `buildbuddy` account (metadata only was read) and `ext/grants.toml` held no credential grant, so the run is not yet possible. No spend cap was given.
 - **Question 4** (a separate card for `green-loop`, `pr-review`, `welcome-chrome`) is unchanged.
 
+## Reviewer-delegated decision (2026-12-07): delegated resume is unsupported
+
+Decision by delegation, not by the owner. Two fresh reviewer models (`slow` and `default`) answered the plan's question 5 the same way in `/tmp/adr0081-plan-review.json`: mark `DelegatedBackend` `ResumeSupport::Unsupported` now, and do not compose it in `omp jobs attach`. This is build-plan item B5 (`/tmp/adr0081-build-plan.md`). The owner can overturn it.
+
+Before this change, `DelegatedBackend` took the backend id `remote`, the same id as the REAPI backend, and declared `ResumeSupport::Reattach`. `omp jobs attach` always opens a `ReapiBackend`, and `ResumeConnection::open` checked only the id. A delegated handle therefore passed the name check and resumed through the wrong backend.
+
+What changed:
+
+- `DelegatedBackend` declares `ResumeSupport::Unsupported` (`delegated_capabilities()`).
+- A delegated backend's handles carry the backend id `remote-delegated` (`DELEGATED_BACKEND_NAME`), not `remote`. A stored REAPI handle still names `remote` and still resumes unchanged.
+- `ResumeConnection::open` refuses a `remote-delegated` handle with `RemoteError::DelegatedHandle`. The check runs after the acceptance gate and before any credential resolves or any Environment starts.
+
+Not done: attach does not compose the delegated backend, so a delegated execution cannot be resumed by attach. Detach still returns a handle, and attach refuses it with the typed error.
+
+Tests: `delegated_backend::tests::delegated_backend_declares_no_resume` and `exec_composer::tests::resume_refuses_a_delegated_handle_with_a_typed_error`.
+
 ## References
 
 ADR 0040 (remote build and test execution, Part F); ADR 0075 (credential host placement, S4); ADR 0076 (permission middle level); review of PR #720; `crates/e2e/tests/p9_delegated_route.rs`.
