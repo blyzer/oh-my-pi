@@ -15,9 +15,9 @@
   revision-fenced and restores may additionally reject a stale workspace
   generation. Process endpoints are optional readiness-derived data.
 - `proto/omp/toolhost/v1` defines the varint-framed stdio protocol between the environment host and a supervised Python worker.
-- `build.rs` recursively compiles the schemas with the pure-Rust `protox` compiler and `tonic-prost-build`, writing one generated Rust file per Protobuf package to `OUT_DIR`.
+- `omp_descriptor_set.bin` is the committed `FileDescriptorSet` for every schema, compiled with the pure-Rust `protox` compiler by `just proto-regen`. `build.rs` decodes that file and runs `tonic-prost-build`, writing one generated Rust file per Protobuf package to `OUT_DIR`. The `descriptor_set_is_deterministic` test in `tests/descriptor_set.rs` fails until the committed set matches the sources, so run `just proto-regen` after any `.proto` edit.
 - `src/lib.rs` includes those generated package files, re-exports their modules, and exposes the wire-visible `SCHEMA_REV`.
-- `buf.yaml` configures `buf format`/`buf lint` over `.proto` sources; run them via `just proto-fmt` / `just proto-lint` from the workspace root, or `buf format -w` / `buf lint` from this directory. This is formatting and linting only — Rust bindings still come from `build.rs`/`protox`, never `buf generate`.
+- `buf.yaml` configures `buf format`/`buf lint` over `.proto` sources; run them via `just proto-fmt` / `just proto-lint` from the workspace root, or `buf format -w` / `buf lint` from this directory. This is formatting and linting only — Rust bindings still come from `build.rs` over the committed descriptor set, never `buf generate`.
 
 ## Philosophy
 
