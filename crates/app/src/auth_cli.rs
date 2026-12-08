@@ -20,7 +20,7 @@ use omp_ai::{
 		AuthResponse, AuthSession,
 	},
 	auth::CredentialAuditEntry,
-	call::{AuthInput, AuthRequest, CallMeta, LoginRequest, Target},
+	call::{AuthInput, AuthMethod, AuthRequest, CallMeta, LoginRequest, Target},
 	id::{AccountId, RequestId},
 	receipt::ExecutionBudget,
 	router,
@@ -33,6 +33,25 @@ use crate::cli::AuthCommand;
 
 /// Opens encrypted credential state and executes one typed authentication
 /// operation.
+/// Parses the optional `--method` of `omp auth login` into a typed method.
+///
+/// Omitted leaves the choice to the catalog. Any other spelling is refused
+/// before the login starts.
+fn parse_login_method(method: Option<&str>) -> miette::Result<Option<AuthMethod>> {
+	let Some(method) = method else {
+		return Ok(None);
+	};
+	match method {
+		"api-key" => Ok(Some(AuthMethod::ApiKey)),
+		"oauth-pkce" => Ok(Some(AuthMethod::OAuthPkce)),
+		"oauth-device" => Ok(Some(AuthMethod::OAuthDevice)),
+		"session-token" => Ok(Some(AuthMethod::SessionToken)),
+		other => Err(miette!(
+			"unknown login method `{other}`; use api-key, oauth-pkce, oauth-device or session-token"
+		)),
+	}
+}
+
 pub async fn run(database: PathBuf, command: AuthCommand) -> miette::Result<()> {
 	let data_dir = database
 		.parent()
@@ -62,9 +81,15 @@ pub async fn run(database: PathBuf, command: AuthCommand) -> miette::Result<()> 
 		AuthCommand::Audit { .. } | AuthCommand::Rename { .. } => {
 			unreachable!("audit and rename commands returned before registry composition")
 		},
-		AuthCommand::Login { provider } => {
+		AuthCommand::Login { provider, method } => {
 			let provider = ProviderId::from(provider);
-			(provider.clone(), AuthRequest::Login(LoginRequest { provider, method: None }))
+			(
+				provider.clone(),
+				AuthRequest::Login(LoginRequest {
+					provider,
+					method: parse_login_method(method.as_deref())?,
+				}),
+			)
 		},
 		AuthCommand::List { provider } | AuthCommand::Status { provider } => {
 			let requested = provider.map(ProviderId::from);
