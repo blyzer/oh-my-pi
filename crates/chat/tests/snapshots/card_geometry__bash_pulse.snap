@@ -1,0 +1,10 @@
+---
+source: crates/chat/tests/card_geometry.rs
+expression: "at_widths(&registry, \"bash\", &view, Form::Pulse)"
+---
+── width 28 ──
+ • $ cargo test -p omp-chat
+── width 56 ──
+ • $ cargo test -p omp-chat
+── width 96 ──
+ • $ cargo test -p omp-chat

@@ -7,8 +7,8 @@ use omp_tui::{IntoComponent as _, UiContext, dom, tsp::wire::Kind};
 use serde_json::{Map, Value};
 
 use super::{
-	Card, CardStatus, CardView, Component, elapsed_badge, result_image, tsp_node, tsp_prop,
-	typed_fault, typed_input, typed_result,
+	Card, CardStatus, CardView, Component, compact_card, elapsed_badge, last_line, pulse_row,
+	result_image, tsp_node, tsp_prop, typed_fault, typed_input, typed_result,
 };
 
 /// Card for `read` calls.
@@ -24,17 +24,8 @@ impl Card for ReadCard {
 		if let Some(targets) = args.get("targets").and_then(Value::as_array) {
 			return render_group(targets, view.status);
 		}
-		let target = string_at(&args, "path")
-			.or_else(|| partial_string(view.args_text().unwrap_or_default(), "path"))
-			.unwrap_or_default();
-		let question = string_at(&args, "question")
-			.or_else(|| partial_string(view.args_text().unwrap_or_default(), "question"))
-			.filter(|question| !question.trim().is_empty());
-		let title = if question.is_some() {
-			"Inspect"
-		} else {
-			"Read"
-		};
+		let (target, question) = target_and_question(&args, view.args_text().unwrap_or_default());
+		let title = verb_for(question);
 		match view.status {
 			CardStatus::StreamingArgs | CardStatus::InProgress => dom! {
 				<col>
@@ -50,6 +41,15 @@ impl Card for ReadCard {
 			CardStatus::Done => render_done(view, target, question, expanded, ui),
 			CardStatus::Failed => render_failed(view, target, question, ui),
 		}
+	}
+
+	fn render_compact(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		let (title, line) = compact_parts(view);
+		compact_card(view, title, line)
+	}
+
+	fn render_pulse(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		pulse_row(view, compact_parts(view).0)
 	}
 
 	fn describe(&self, id: Str, view: &CardView<'_>) -> Option<omp_tui::tsp::wire::Node> {
@@ -381,6 +381,55 @@ fn number_preview(text: &str, start: u64) -> Str {
 		out.push_str(&display);
 	}
 	Str::new(out)
+}
+
+/// Title and newest content row of a compact or pulse read card: the verb and
+/// target, and the last line of the read text once it has settled.
+fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
+	let args = typed_input::<omp_tools::read::Params>(view).unwrap_or(Value::Null);
+	let raw = view.args_text().unwrap_or_default();
+	if let Some(targets) = args.get("targets").and_then(Value::as_array) {
+		return (Str::from(format!("Read {} files", targets.len())), None);
+	}
+	let (target, question) = target_and_question(&args, raw);
+	let verb = verb_for(question);
+	let result = typed_result::<omp_tools::read::Payload>(view).unwrap_or(Value::Null);
+	let line = result
+		.get("parts")
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+		.find_map(|part| string_at(part, "text"))
+		.and_then(|text| last_line(&display_content(text).text));
+	// The full card puts a colon after the verb only while the call is running.
+	let separator = if matches!(view.status, CardStatus::StreamingArgs | CardStatus::InProgress) {
+		": "
+	} else {
+		" "
+	};
+	(Str::from(format!("{verb}{separator}{target}")), line)
+}
+
+/// The target path and the inspection question of a read card, from the
+/// streamed or settled arguments.
+fn target_and_question<'a>(args: &'a Value, raw: &'a str) -> (&'a str, Option<&'a str>) {
+	let target = string_at(args, "path")
+		.or_else(|| partial_string(raw, "path"))
+		.unwrap_or_default();
+	let question = string_at(args, "question")
+		.or_else(|| partial_string(raw, "question"))
+		.filter(|question| !question.trim().is_empty());
+	(target, question)
+}
+
+/// The verb a read card's title leads with: an inspection when it has a
+/// question.
+const fn verb_for(question: Option<&str>) -> &'static str {
+	if question.is_some() {
+		"Inspect"
+	} else {
+		"Read"
+	}
 }
 
 fn string_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

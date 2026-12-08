@@ -1,0 +1,13 @@
+---
+source: crates/chat/tests/card_geometry.rs
+expression: "at_widths(&registry, \"edit\", &view, Form::Compact)"
+---
+── width 28 ──
+ • Edit: src/chat.rs
+  └─ +ALPHA
+── width 56 ──
+ • Edit: src/chat.rs
+  └─ +ALPHA
+── width 96 ──
+ • Edit: src/chat.rs
+  └─ +ALPHA
