@@ -986,7 +986,13 @@ stop rather than risk duplicating that uncertain row.
 
 Blocks move `Active → Finalized → Committed`; the frontier advances only across a contiguous,
 fully acknowledged finalized prefix. Live viewport slots allocate one row first, then grow toward
-three rows while capacity remains; finalized-but-waiting blocks consume no live rows. Resizing
+three rows while capacity remains; finalized-but-waiting blocks consume no live rows.
+`Slots::geometry(id)` reports how much of a block the viewport paints as a `Geometry` (`Full` for three
+rows or more, `Compact` for two, `Pulse` for one, `Hidden` for none), through the pure `geometry_for`,
+which is the `GeoOf` mapping in `docs/adr/0034/ElasticSlots.tla`. `Hidden` covers finalized and committed
+blocks and active blocks pushed out of the window. The query reads the same allocation `plan` paints, so
+it changes no output; the finalize -> pulse -> hidden path (`EagerHide`) waits on owner question Q1.
+Resizing Resizing
 never changes the logical ledger. Width changes use `ResizePolicy::Preserve`, `Append`, or
 `Rebuild` (the `Slots` default); Rebuild starts a new physical epoch and replays logical history at
 the new width. The chat host always passes `Preserve`, so a width change never erases scrollback
