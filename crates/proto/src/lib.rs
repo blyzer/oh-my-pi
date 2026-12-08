@@ -1,9 +1,10 @@
 //! Generated protobuf types for the workspace.
 //!
-//! `.proto` sources live in `proto/`; `build.rs` compiles them at build time
-//! with protox + tonic-prost-build (no system `protoc` needed). Each protobuf
-//! package maps to one module here — add an `include!` module when you add a
-//! new package.
+//! `.proto` sources live in `proto/`. `build.rs` generates their bindings at
+//! build time from the committed descriptor set `omp_descriptor_set.bin` with
+//! tonic-prost-build (`just proto-regen` writes that set with protox; no system
+//! `protoc` needed). Each protobuf package maps to one module here — add an
+//! `include!` module when you add a new package.
 //!
 //! Generated modules are transport bindings. Small hand-written modules hold
 //! transport-neutral values that must remain identical across crate boundaries.
