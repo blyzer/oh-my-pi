@@ -1535,6 +1535,11 @@ pub trait Services: Send + Sync {
 	fn dump_request(&self, _dom: &omp_dom::Dom) -> ServiceResult<PathBuf> {
 		Err(ServiceError::Unavailable { feed: "request dump" })
 	}
+	/// `/dump anon`: writes the current session as an anonymized archive and
+	/// returns its path. Plain `/dump` does not use this.
+	fn dump_anonymized(&self) -> ServiceResult<PathBuf> {
+		Err(ServiceError::Unavailable { feed: "anonymized dump" })
+	}
 
 	/// `/restart`: marks the process for re-exec with its launch flags once
 	/// the host hands the terminal back.

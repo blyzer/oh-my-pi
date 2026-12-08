@@ -7,6 +7,8 @@
 pub(crate) mod atomic_write;
 pub(crate) mod backup;
 pub(crate) mod basenc;
+#[cfg(unix)]
+pub(crate) mod bre;
 pub(crate) mod checksum;
 pub(crate) mod clap_ext;
 pub(crate) mod entries;
@@ -16,6 +18,8 @@ pub(crate) mod file_backup;
 pub(crate) mod fsutil;
 pub(crate) mod human;
 pub(crate) mod line_ending;
+#[cfg(unix)]
+pub(crate) mod locale;
 pub(crate) mod mode;
 pub(crate) mod mounts;
 pub(crate) mod num;

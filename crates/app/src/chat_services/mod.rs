@@ -500,6 +500,10 @@ impl Services for AppServices {
 		control::dump_request(&self.state, dom)
 	}
 
+	fn dump_anonymized(&self) -> ServiceResult<PathBuf> {
+		control::dump_anonymized(&self.state)
+	}
+
 	fn request_restart(&self) -> ServiceResult<()> {
 		control::request_restart();
 		Ok(())

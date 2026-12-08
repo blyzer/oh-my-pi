@@ -186,6 +186,10 @@ impl Services for Feed {
 		Ok(PathBuf::from("/tmp/omp-request-commands.json"))
 	}
 
+	fn dump_anonymized(&self) -> ServiceResult<PathBuf> {
+		Ok(PathBuf::from("/tmp/omp-anonymized-commands.zip"))
+	}
+
 	fn request_restart(&self) -> ServiceResult<()> {
 		*self.restarts.lock() += 1;
 		Ok(())
@@ -509,6 +513,29 @@ fn dump_copies_the_transcript_with_the_sidecar_path() {
 		"{:?}",
 		h.host.notice()
 	);
+}
+
+#[test]
+fn dump_anon_names_the_anonymized_archive_and_the_review_note() {
+	let mut h = harness(Vec::new());
+	h.host.console("dump anon").expect("dump anon");
+	let text = h.host.notice().expect("notice").to_owned();
+	assert!(text.contains("/tmp/omp-anonymized-commands.zip"), "{text}");
+	assert!(text.contains("rule-based"), "the review note is shown: {text}");
+}
+
+#[test]
+fn dump_with_an_unknown_word_writes_no_raw_transcript() {
+	for line in ["dump anonymized", "dump anon please", "dump raw"] {
+		let mut h = harness(Vec::new());
+		let _ = h.host.console(line);
+		assert!(h.host.take_clipboard().is_none(), "`{line}` must not copy the raw transcript");
+	}
+	let mut h = harness(Vec::new());
+	h.host.console("dump ANON").expect("dump anon, any case");
+	let text = h.host.notice().expect("notice").to_owned();
+	assert!(text.contains("/tmp/omp-anonymized-commands.zip"), "{text}");
+	assert!(h.host.take_clipboard().is_none(), "the anonymized dump copies nothing");
 }
 
 // ---------------------------------------------------------------------- /mcp
