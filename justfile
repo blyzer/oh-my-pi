@@ -48,10 +48,11 @@ fmt-check: fmt-check-rust proto-fmt-check
 fmt-check-rust:
     cargo fmt --all -- --check
 
-# Format every `.proto` schema under crates/proto in place (buf.yaml).
+# Format every `.proto` schema under crates/proto in place (buf.yaml), then regenerate the committed descriptor set (`proto-regen`) so a format change cannot leave the drift test red.
 [group('format & lint')]
 proto-fmt:
     cd crates/proto && buf format -w
+    {{ just_executable() }} proto-regen
 
 # Check `.proto` formatting under crates/proto without writing.
 [group('format & lint')]
