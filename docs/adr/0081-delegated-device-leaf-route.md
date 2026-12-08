@@ -1,6 +1,6 @@
 # 0081. How the delegated execution backend reaches a mounted device leaf
 
-Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 stand. S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
+Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 are replaced by the owner answers of 2026-12-07 (see "Owner answers (2026-12-07)": the grant is folded into ADR 0076, remote envd support is wanted now, the S3 live run is authorised). S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
 Date: 2026-11-28
 Area: extensions, env protocol, remote execution
 
@@ -150,6 +150,15 @@ Owner answer record: owner said to proceed on 2026-12-03, in conversation; provi
 2. If B: which grant allows `InvokeDevice`, and should it be limited to named paths such as `exec/*`?
 3. Does a remote envd need this route now, or only the embedded Environment?
 4. Are `green-loop`, `pr-review` and `welcome-chrome` a separate card?
+
+## Owner answers (2026-12-07)
+
+The owner answered the three open questions on 2026-12-07, in conversation. The agent relays them here; they are not quoted. They replace provisional answers 2 and 3 above. The build plan for them is kept outside the repository (`/tmp/adr0081-build-plan.md`, 2026-12-07).
+
+- **Question 2, the grant.** Folded into ADR 0076's scoped capabilities. The authority that allows a client to send `InvokeDevice` becomes a scope under 0076, not a flag of its own. Until a 0076 slice replaces them, the narrowing flag `InvocationGrant::deny_devices` and the fixed root list `CLIENT_DEVICE_ROOTS` (`crates/envd/src/server/dispatch.rs:117-119`) stay. ADR 0076 has no code for S1 to S5 (its Status in omp: "Not started"), so this answer adds no code today and makes the grant depend on 0076 S1 and S2.
+- **Question 3, remote envd.** The frame must work against a remote envd now, not later. Read, not run: the code has no network or SSH Environment; "remote" means the attached composition, a daemon behind a partition router (`docs/research/adr-0075-s0-remote-env-placement-transports.md:21-25`), and that router sends `InvokeDevice` to the daemon (`crates/env/src/partition.rs:773`) while Python extensions run on the local host. A remote Environment also has no credential authority and refuses placement (ADR 0075 D8). Both are open work.
+- **S3, the live run.** Authorised, with the stored key. It runs once, together with every other pending live proof (ADRs 0075, 0040 and 0047). On 2026-12-07 the credential store at `~/.local/share/omp/credentials.db` held no `buildbuddy` account (metadata only was read) and `ext/grants.toml` held no credential grant, so the run is not yet possible. No spend cap was given.
+- **Question 4** (a separate card for `green-loop`, `pr-review`, `welcome-chrome`) is unchanged.
 
 ## References
 
