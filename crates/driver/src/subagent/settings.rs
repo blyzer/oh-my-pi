@@ -244,6 +244,18 @@ omp_con::var! {
 			"legacy.path": "task.enableLsp",
 		},
 	};
+	/// Run the completion estimator for a running subagent (ADR 0056 D6, slice P2). Off by
+	/// default: the probe reads a private copy of the child's journal and spends tokens, and its
+	/// measured cache reuse (ADR 0056 P1) is the only evidence that it is worth turning on.
+	pub static SV_TASK_COMPLETION_PROBE = sv_task_completion_probe: bool {
+		default: false,
+		flags: archive,
+		meta: {
+			"ui.tab": "tasks",
+			"ui.group": "Subagents",
+			"ui.label": "Completion Probe",
+		},
+	};
 	/// Idle interval before a child loop is parked.
 	pub static SV_TASK_AGENT_IDLE_TTL = sv_task_agent_idle_ttl: omp_con::Span {
 		default: omp_con::Span::Finite(omp_core::Duration::new(

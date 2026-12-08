@@ -126,7 +126,8 @@ Status: Partially implemented.
 - S1–S3 (#692, #694, #695): `crates/driver/src/consult.rs`. `resolve_source`, `prepare_root`, `sweep`, `child_options`, and the bundled `SEANCE_PROMPT`. The wire roster is `read`, `grep`, `glob`.
 - S4: `cl_seance_enabled` (bool, default false) in `crates/chat/src/commands/session.rs`. The slash palette omits `/seance` while the convar is off; a typed `/seance` returns one line that tells the operator to set it. `parse_seance_args` accepts `[selector] [--model]`. A missing selector posts usage (`SEANCE_USAGE`) and the host prints that line. The resume picker stays closed. `AppServices::seance` (`crates/app/src/chat_services/session_ops.rs`) resolves the source, copies it with `prepare_root`, composes `child_options`, and streams the answer through `SidePanel::btw`. Each `ConsultError` is shown as one line. `AppServices::new` sweeps abandoned `omp-consult-*` roots. A held private root stays outside `sessions_dir`, so `SessionIndex::list` gains no row (`a_held_private_root_adds_nothing_the_picker_lists`).
 - The `task` schema is unchanged.
-- P1 is measured (see the P1 result); it found and #925 fixed a notice placement that cut copy-point cache reuse to 0.70. P2–P3 are unbuilt. There is no consult-specific session picker.
+- P1 is measured (see the P1 result); it found and #925 fixed a notice placement that cut copy-point cache reuse to 0.70.
+- P2 is built, pure and unwired: `crates/driver/src/completion_probe.rs` (`parse_reply`, `probe_delay`, `run_probe`). The probe is gated by `sv_task_completion_probe` (`crates/driver/src/subagent/settings.rs`, bool, default false). Nothing calls it yet. P3 (wiring at depth 0, the `/hub` row) is unbuilt. There is no consult-specific session picker.
 
 ## Review (EGM, 2026-11-13)
 
