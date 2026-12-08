@@ -403,6 +403,9 @@ class RealDaemon(unittest.TestCase):
                         session_pb2.AttachRequest(session_id=live.session_id), end=True
                     )
                     cursor = await omp_sessions._await_welcome(stream)
+                    # The host keeps the stream open. Reset it (RST_STREAM) instead of
+                    # waiting for trailers, which only come when the stream ends.
+                    await stream.cancel()
                 return live.session_id, cursor
 
             session_id, cursor = with_stub(host.session_socket, attach)

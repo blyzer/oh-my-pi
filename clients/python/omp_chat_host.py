@@ -25,6 +25,7 @@ import os
 import pty
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -131,12 +132,18 @@ def start(binary_path: str, *, timeout: float = 60.0) -> Iterator[ChatHost]:
         drain = threading.Thread(target=_drain, args=(master, log), daemon=True)
         drain.start()
         _wait_for_socket(process, socket, log, timeout)
-        yield ChatHost(
+        host = ChatHost(
             session_socket=socket,
             project=os.path.realpath(project),
             data_dir=data_dir,
             log=log,
         )
+        try:
+            yield host
+        except BaseException:
+            # The chat log says why a session call failed; the temporary root is removed below.
+            sys.stderr.write(f"omp chat log tail ({log}):\n{_tail(log)}\n")
+            raise
     finally:
         if process is not None and process.poll() is None:
             process.terminate()
