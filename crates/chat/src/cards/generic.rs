@@ -80,6 +80,17 @@ impl GenericCard {
 	}
 }
 
+/// Compact form under an explicit tool name: the generic card's, and the
+/// registry's fallback for unknown tools.
+pub(super) fn compact_named(tool: &str, view: &CardView<'_>) -> Component {
+	compact_card(view, Str::new(tool), latest_line(view))
+}
+
+/// Pulse form under an explicit tool name, for the registry's fallback.
+pub(super) fn pulse_named(tool: &str, view: &CardView<'_>) -> Component {
+	pulse_row(view, Str::new(tool))
+}
+
 impl Card for GenericCard {
 	fn tool(&self) -> &'static str {
 		"*"
@@ -88,6 +99,101 @@ impl Card for GenericCard {
 	fn render(&self, view: &CardView<'_>, expanded: bool, ui: &UiContext) -> Component {
 		self.render_named("tool", view, expanded, ui)
 	}
+
+	fn render_compact(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		compact_named("tool", view)
+	}
+
+	fn render_pulse(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		pulse_named("tool", view)
+	}
+}
+
+const fn surface(status: CardStatus) -> &'static str {
+	if matches!(status, CardStatus::Failed) {
+		"error_surface"
+	} else {
+		"panel"
+	}
+}
+
+/// One row: status glyph, title and the live elapsed badge. The title is
+/// clipped, so the row never wraps to a second line.
+pub(super) fn pulse_row(view: &CardView<'_>, title: Str) -> Component {
+	dom! {
+		<row pad-x=1 gap=1 bg={surface(view.status)}>
+			match view.status {
+				CardStatus::Failed => <i:error fg=err/>,
+				CardStatus::Done => <i:done fg=ok/>,
+				CardStatus::StreamingArgs | CardStatus::InProgress => <spinner kind=status/>,
+			}
+			<text fg=accent truncate>{title}</text>
+			if let Some(badge) = elapsed_badge(view) { {badge} }
+		</row>
+	}
+	.into_component()
+}
+
+/// Two rows: the pulse row and one clipped line of latest output.
+pub(super) fn compact_card(view: &CardView<'_>, title: Str, line: Option<Str>) -> Component {
+	let line = line.unwrap_or_else(|| Str::new_static(""));
+	dom! {
+		<col>
+			{pulse_row(view, title)}
+			<row pad-x=2 gap=1 bg={surface(view.status)}>
+				<text fg=muted>{"└─"}</text><text fg=muted truncate>{line}</text>
+			</row>
+		</col>
+	}
+	.into_component()
+}
+
+fn single_line(line: &str) -> Str {
+	Str::from(
+		line
+			.chars()
+			.filter(|ch| !ch.is_control())
+			.collect::<String>(),
+	)
+}
+
+/// The newest non-empty line of `text`.
+pub(super) fn last_line(text: &str) -> Option<Str> {
+	text
+		.lines()
+		.rev()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.map(single_line)
+}
+
+/// The first non-empty line of `text`.
+pub(super) fn first_line(text: &str) -> Option<Str> {
+	text
+		.lines()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.map(single_line)
+}
+
+/// What the generic compact form shows under the title: the newest output
+/// line, else the fault, else the call's own arguments.
+fn latest_line(view: &CardView<'_>) -> Option<Str> {
+	last_line(
+		view
+			.output
+			.or_else(|| view.result_text())
+			.unwrap_or_default(),
+	)
+	.or_else(|| view.fault_json().as_ref().and_then(human_fault))
+	.or_else(|| {
+		view
+			.diag
+			.and_then(node_text)
+			.filter(|text| !text.is_empty() && !text.trim_start().starts_with(['{', '[']))
+			.and_then(first_line)
+	})
+	.or_else(|| compact_args(parsed_args(view.args_text().unwrap_or_default()).as_ref()))
 }
 
 fn parsed_args(text: &str) -> Option<Value> {

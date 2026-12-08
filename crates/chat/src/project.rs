@@ -44,6 +44,17 @@ pub enum BlockKind {
 	Divider,
 }
 
+impl BlockKind {
+	/// Whether blocks of this class may take the compact and pulse card forms
+	/// (ADR 0034 owner decision Q2): only blocks that change in place do —
+	/// tool cards, reasoning and local executions. Assistant text never
+	/// contracts, and neither do the static classes.
+	#[must_use]
+	pub const fn takes_geometry_forms(self) -> bool {
+		matches!(self, Self::Thinking | Self::Local | Self::Tool)
+	}
+}
+
 /// Test- and status-facing description of one projected block.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockView {

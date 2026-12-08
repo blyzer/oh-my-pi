@@ -7,8 +7,8 @@ use omp_tui::{IntoComponent as _, UiContext, dom, tsp::wire::Kind};
 use serde_json::{Map, Value};
 
 use super::{
-	Card, CardStatus, CardView, Component, elapsed_badge, result_image, tsp_node, tsp_prop,
-	typed_fault, typed_input, typed_result,
+	Card, CardStatus, CardView, Component, compact_card, elapsed_badge, last_line, pulse_row,
+	result_image, tsp_node, tsp_prop, typed_fault, typed_input, typed_result,
 };
 
 /// Card for `read` calls.
@@ -50,6 +50,15 @@ impl Card for ReadCard {
 			CardStatus::Done => render_done(view, target, question, expanded, ui),
 			CardStatus::Failed => render_failed(view, target, question, ui),
 		}
+	}
+
+	fn render_compact(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		let (title, line) = compact_parts(view);
+		compact_card(view, title, line)
+	}
+
+	fn render_pulse(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		pulse_row(view, compact_parts(view).0)
 	}
 
 	fn describe(&self, id: Str, view: &CardView<'_>) -> Option<omp_tui::tsp::wire::Node> {
@@ -381,6 +390,32 @@ fn number_preview(text: &str, start: u64) -> Str {
 		out.push_str(&display);
 	}
 	Str::new(out)
+}
+
+/// Title and newest content row of a compact or pulse read card: the verb and
+/// target, and the last line of the read text once it has settled.
+fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
+	let args = typed_input::<omp_tools::read::Params>(view).unwrap_or(Value::Null);
+	let raw = view.args_text().unwrap_or_default();
+	if let Some(targets) = args.get("targets").and_then(Value::as_array) {
+		return (Str::from(format!("Read {} files", targets.len())), None);
+	}
+	let target = string_at(&args, "path")
+		.or_else(|| partial_string(raw, "path"))
+		.unwrap_or_default();
+	let question = string_at(&args, "question")
+		.or_else(|| partial_string(raw, "question"))
+		.is_some_and(|question| !question.trim().is_empty());
+	let verb = if question { "Inspect" } else { "Read" };
+	let result = typed_result::<omp_tools::read::Payload>(view).unwrap_or(Value::Null);
+	let line = result
+		.get("parts")
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+		.find_map(|part| string_at(part, "text"))
+		.and_then(|text| last_line(&display_content(text).text));
+	(Str::from(format!("{verb} {target}")), line)
 }
 
 fn string_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

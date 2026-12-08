@@ -1,11 +1,12 @@
 //! Typed card for `bash@1`.
 
+use omp_core::Str;
 use omp_tui::{IntoComponent as _, UiContext, dom, tsp::wire::Kind};
 use serde_json::{Map, Value};
 
 use super::{
-	Card, CardStatus, CardView, Component, elapsed_badge, tsp_node, tsp_prop, typed_fault,
-	typed_input, typed_result,
+	Card, CardStatus, CardView, Component, compact_card, elapsed_badge, first_line, last_line,
+	pulse_row, tsp_node, tsp_prop, typed_fault, typed_input, typed_result,
 };
 
 /// Collapsed output rows shown while a command runs: the tail of the live
@@ -46,13 +47,7 @@ impl Card for BashCard {
 
 	fn render(&self, view: &CardView<'_>, expanded: bool, _ui: &UiContext) -> Component {
 		let args = typed_input::<omp_tools::shell::Params>(view);
-		let command = args
-			.as_ref()
-			.and_then(|value| value.get("command"))
-			.and_then(Value::as_str)
-			.map(str::to_owned)
-			.or_else(|| partial_string(view.args_text().unwrap_or_default(), "command"))
-			.unwrap_or_default();
+		let command = command_of(view);
 		let cwd = args
 			.as_ref()
 			.and_then(|value| value.get("cwd"))
@@ -62,15 +57,7 @@ impl Card for BashCard {
 		// A non-zero exit is `Fault::CommandFailed { payload }`: paint it as
 		// the ordinary output box with `Exit: N`, so the failed payload is
 		// the result and the fault line is dropped.
-		let failed = view
-			.fault::<omp_tools::shell::Fault>()
-			.and_then(|fault| match fault {
-				omp_tools::shell::Fault::CommandFailed { payload } => {
-					serde_json::to_value(payload).ok()
-				},
-				_ => None,
-			});
-		let result = failed.or_else(|| typed_result::<omp_tools::shell::Payload>(view));
+		let result = settled_payload(view);
 		let output = result.as_ref().map(output_text).unwrap_or_default();
 		let fault = if result.is_some() && view.status == CardStatus::Failed {
 			None
@@ -149,6 +136,14 @@ impl Card for BashCard {
 		.into_component()
 	}
 
+	fn render_compact(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		compact_card(view, command_title(view), latest_output(view))
+	}
+
+	fn render_pulse(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		pulse_row(view, command_title(view))
+	}
+
 	fn describe(&self, id: omp_core::Str, view: &CardView<'_>) -> Option<omp_tui::tsp::wire::Node> {
 		let text = view
 			.output
@@ -159,6 +154,47 @@ impl Card for BashCard {
 		tsp_prop(&mut props, "follow", view.status == CardStatus::InProgress);
 		Some(tsp_node(id, Kind::Ansi, props))
 	}
+}
+
+/// The settled payload: the `CommandFailed` payload when the command exited
+/// non-zero (its output is the card's output box), else the typed success
+/// payload.
+fn settled_payload(view: &CardView<'_>) -> Option<Value> {
+	view
+		.fault::<omp_tools::shell::Fault>()
+		.and_then(|fault| match fault {
+			omp_tools::shell::Fault::CommandFailed { payload } => serde_json::to_value(payload).ok(),
+			_ => None,
+		})
+		.or_else(|| typed_result::<omp_tools::shell::Payload>(view))
+}
+
+/// The command as the model wrote it, from the streamed or settled arguments.
+fn command_of(view: &CardView<'_>) -> String {
+	typed_input::<omp_tools::shell::Params>(view)
+		.as_ref()
+		.and_then(|value| value.get("command"))
+		.and_then(Value::as_str)
+		.map(str::to_owned)
+		.or_else(|| partial_string(view.args_text().unwrap_or_default(), "command"))
+		.unwrap_or_default()
+}
+
+/// The first line of the command behind a `$` prompt: the pulse and compact
+/// title.
+fn command_title(view: &CardView<'_>) -> Str {
+	first_line(&command_of(view))
+		.map_or_else(|| Str::new_static("$"), |line| Str::from(format!("$ {line}")))
+}
+
+/// The newest output line: the live output while the command runs, else the
+/// settled output.
+fn latest_output(view: &CardView<'_>) -> Option<Str> {
+	let text = view
+		.output
+		.map(str::to_owned)
+		.or_else(|| settled_payload(view).map(|result| output_text(&result)))?;
+	last_line(&text)
 }
 
 fn output_text(result: &Value) -> String {
