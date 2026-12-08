@@ -1371,7 +1371,7 @@ print("ok visible=%s path_connect=%s" % (visible, outcome))
 	/// to a live Bubblewrap child, not only declared on the spec.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
-	async fn sandboxed_host_does_not_inherit_the_drivers_environment() {
+	async fn live_bubblewrap_host_does_not_inherit_the_drivers_environment() {
 		if !live_bubblewrap_available() {
 			return;
 		}
