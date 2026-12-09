@@ -357,14 +357,16 @@ impl SessionTool for TaskSessionTool {
 					.as_ref()
 					.filter(|_| super::probe::enabled(&self.parent_ctx))
 					.map(|mutator| super::probe::ProbeTarget {
-						id:           prepared.id.clone(),
-						model:        omp_agent::AI_MODEL.get(&prepared.ctx),
-						session_path: prepared.session_path.clone(),
-						data_dir:     prepared.data_dir.clone(),
-						project_root: prepared.project_root.clone(),
-						ctx:          Arc::clone(&prepared.ctx),
-						options:      prepared.kernel_options(),
-						mutator:      mutator.clone(),
+						source:  super::probe::ProbeSource {
+							id:           prepared.id.clone(),
+							model:        omp_agent::AI_MODEL.get(&prepared.ctx),
+							session_path: prepared.session_path.clone(),
+							data_dir:     prepared.data_dir.clone(),
+							project_root: prepared.project_root.clone(),
+							ctx:          Arc::clone(&prepared.ctx),
+							options:      prepared.kernel_options(),
+						},
+						mutator: mutator.clone(),
 					});
 				let factory = move |cancel| spawn_child_task(prepared.clone(), cancel);
 				if !cx

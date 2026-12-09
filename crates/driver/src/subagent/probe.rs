@@ -44,15 +44,27 @@ pub fn enabled(parent: &Ctx) -> bool {
 }
 
 /// Everything one probe reads from the child it estimates.
-pub struct ProbeTarget {
-	pub(super) id:           Str,
-	pub(super) model:        Str,
-	pub(super) session_path: PathBuf,
-	pub(super) data_dir:     PathBuf,
-	pub(super) project_root: PathBuf,
-	pub(super) ctx:          Arc<Ctx>,
-	pub(super) options:      KernelOptions,
-	pub(super) mutator:      SessionMutator,
+pub struct ProbeSource {
+	/// The child's job id.
+	pub id:           Str,
+	/// The child's model selector.
+	pub model:        Str,
+	/// The child's own journal; it is only read, through a private copy.
+	pub session_path: PathBuf,
+	/// Data directory the child composed under.
+	pub data_dir:     PathBuf,
+	/// Project root the child works in.
+	pub project_root: PathBuf,
+	/// The probe copy's own context, never the child's.
+	pub ctx:          Arc<Ctx>,
+	/// The child's kernel options; the probe overrides the session and posture.
+	pub options:      KernelOptions,
+}
+
+/// A probe source plus the parent's write path for its estimate.
+pub(super) struct ProbeTarget {
+	pub(super) source:  ProbeSource,
+	pub(super) mutator: SessionMutator,
 }
 
 /// Starts the probe loop for one child. The loop ends when the job no longer
@@ -70,7 +82,7 @@ async fn run(target: Arc<ProbeTarget>) {
 		attempt = attempt.saturating_add(1);
 		match target
 			.mutator
-			.job_running(&cancel, target.id.as_str())
+			.job_running(&cancel, target.source.id.as_str())
 			.await
 		{
 			Ok(true) => {},
@@ -81,7 +93,7 @@ async fn run(target: Arc<ProbeTarget>) {
 			ProbeOutcome::Estimate(estimate) => {
 				match target
 					.mutator
-					.record_estimate(&cancel, target.id.as_str(), &estimate)
+					.record_estimate(&cancel, target.source.id.as_str(), &estimate)
 					.await
 				{
 					Ok(true) => {},
@@ -100,12 +112,18 @@ async fn run(target: Arc<ProbeTarget>) {
 /// over it, and one turn that asks for the JSON line. Any failure reads as an
 /// empty reply, which the parser drops.
 async fn ask(target: Arc<ProbeTarget>) -> String {
-	let source = ConsultSource {
-		id:    target.id.clone(),
-		path:  target.session_path.clone(),
-		model: target.model.clone(),
+	ask_source(&target.source).await
+}
+
+/// One probe over `source`: the body of the loop's `ask`, public so a host
+/// test can drive it against a scripted gateway.
+pub async fn ask_source(source: &ProbeSource) -> String {
+	let consult_source = ConsultSource {
+		id:    source.id.clone(),
+		path:  source.session_path.clone(),
+		model: source.model.clone(),
 	};
-	let root = match consult::prepare_root(&std::env::temp_dir(), &source) {
+	let root = match consult::prepare_root(&std::env::temp_dir(), &consult_source) {
 		Ok(root) => root,
 		Err(error) => {
 			tracing::debug!(%error, "completion probe copy failed");
@@ -119,13 +137,13 @@ async fn ask(target: Arc<ProbeTarget>) -> String {
 		session_name: None,
 		parent_session: None,
 		approval_mode: Some(omp_contract::posture::ApprovalMode::AlwaysAsk),
-		..target.options.clone()
+		..source.options.clone()
 	};
 	let composed = compose_kernel(
-		&target.data_dir,
-		&target.project_root,
-		target.model.as_str(),
-		Arc::clone(&target.ctx),
+		&source.data_dir,
+		&source.project_root,
+		source.model.as_str(),
+		Arc::clone(&source.ctx),
 		options,
 	)
 	.await;

@@ -120,7 +120,7 @@ Settled by the code, not open: a side turn on a live child is possible without o
 
 ## Status in omp
 
-Status: Partially implemented. P3 wiring landed on `feat/adr0056-p3-wiring` (`f178cd9f37`); the two P3 acceptance tests are open, and the mid-turn source is still unmeasured.
+Status: Partially implemented. P3 wiring landed on `feat/adr0056-p3-wiring` (`f178cd9f37`); the two P3 acceptance tests pass (remote invocation `4f9b1273-1cbe-44b8-86b0-1692d73be26e`); the mid-turn source is still unmeasured.
 
 - S0 (#647): `Journal::is_live(path) -> Result<bool, JournalError>` in `crates/journal/src/lib.rs` (backed by the private `WriterLock::is_held`). Tests in `crates/journal/tests/journal.rs` (`is_live_*`).
 - S1–S3 (#692, #694, #695): `crates/driver/src/consult.rs`. `resolve_source`, `prepare_root`, `sweep`, `child_options`, and the bundled `SEANCE_PROMPT`. The wire roster is `read`, `grep`, `glob`.
