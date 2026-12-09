@@ -249,8 +249,8 @@ pub use runtime::run;
 pub use runtime::run_with_registry;
 #[cfg(all(test, unix))]
 use runtime::{
-	DocumentConfigInputs, connect_or_start_docserver, ensure_document_socket_free,
-	rehost_document_authority, validate_document_authority, wait_idle,
+	DocumentConfigInputs, connect_or_start_docserver, connect_or_start_docserver_with_handoff,
+	ensure_document_socket_free, rehost_document_authority, validate_document_authority, wait_idle,
 };
 #[cfg(all(test, unix))]
 use session::start_memory_runtime;

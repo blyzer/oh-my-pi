@@ -3549,3 +3549,61 @@ fn data_binding_carries_the_admitted_grants_to_its_policy() {
 	let plain = ExtensionDataBinding::scoped(state.path(), key, "session", 1, Grants::default());
 	assert!(plain.policy().credential_grants.is_empty(), "no grant unless admission supplied one");
 }
+
+/// DA7: a stale-build owner that never drains makes a newer launcher fail
+/// closed with `DocumentAuthorityHeldBy` once the handoff bound passes, rather
+/// than waiting forever or starting a second authority. A short bound keeps
+/// the test fast; production uses the 5 s `HANDOFF_TIMEOUT`.
+#[tokio::test]
+async fn a_stale_owner_that_never_drains_fails_closed_at_the_handoff_bound() {
+	let project = tempfile::tempdir().expect("document workspace");
+	let state = tempfile::tempdir().expect("document socket directory");
+	let socket = state.path().join("document.sock");
+	let config = || DocumentConfigInputs {
+		user_config_root: None,
+		claude_plugins:   Arc::default(),
+		workspace_trust:  WorkspaceTrust::Trusted,
+		protected_writes: Vec::new(),
+	};
+
+	// The owner keeps its session alive for the whole test, so it never drains.
+	let (_owner_documents, owner_authority) = connect_or_start_docserver(
+		project.path(),
+		&socket,
+		None,
+		false,
+		NativeLspOptions { enabled: false, ..Default::default() },
+		config(),
+		sf!("owner-build"),
+	)
+	.await
+	.expect("owner session");
+	assert!(owner_authority.is_some(), "the first session must own the authority");
+
+	let bound = Duration::from_millis(300);
+	let started = std::time::Instant::now();
+	let refused = connect_or_start_docserver_with_handoff(
+		project.path(),
+		&socket,
+		None,
+		false,
+		NativeLspOptions { enabled: false, ..Default::default() },
+		config(),
+		sf!("launcher-build"),
+		bound,
+	)
+	.await
+	.err()
+	.expect("a stale owner that never drains must not be joined or replaced");
+	let waited = started.elapsed();
+
+	assert!(
+		matches!(&refused, EnvdError::DocumentAuthorityHeldBy { path } if path == project.path()),
+		"unexpected refusal: {refused}"
+	);
+	assert!(waited >= bound, "refused before the handoff bound: {waited:?}");
+	assert!(
+		waited < bound + Duration::from_secs(5),
+		"handoff wait overran the bound: {waited:?}"
+	);
+}
