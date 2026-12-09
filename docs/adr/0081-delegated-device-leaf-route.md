@@ -191,3 +191,5 @@ Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr
 ## References
 
 ADR 0040 (remote build and test execution, Part F); ADR 0075 (credential host placement, S4); ADR 0076 (permission middle level); review of PR #720; `crates/e2e/tests/p9_delegated_route.rs`.
+
+**S3 live re-run after the get_log fix (2026-12-09).** `just remote-live-delegated` passed on BuildBuddy: runner invocation `054278b6-5102-4847-ba41-fbb39b2cfaf6`, live invocation `1ccd19d8-fd52-42d7-aafd-821d11249972`. The test `p9_delegated_live` passed (1 passed, 0 failed) and the log contains `omp-adr0081-s3-live-ok`. Dollar spend is not reported by the BuildBuddy API.
