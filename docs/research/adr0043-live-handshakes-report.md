@@ -8,7 +8,7 @@ Branch `docs/adr0043-live-handshakes` (from `origin/omp2` at `a8a081e99c`). Evid
 |---|---|---|
 | `agy` 1.5.25 | yes: `agy acp` | **Recorded in full.** Connects signed in, completes a turn (`ok`, `end_turn`), asks permission once before a shell write and honours the rejection (`probe.txt` not created), and `session/cancel` ends a running turn with `cancelled`. Signed out it fails at `session/new` with `-32000 Authentication required` and no `data`, which the executor's `is_missing_login` does not match (read from code, not executed). |
 | `junie` 26.11.3 (4171.6) | yes: `--acp=true` | **Recorded in part.** `initialize` and `session/new` succeed signed in. Both prompts tried (the step 1 permission prompt and the step 2 short turn) failed with `-32002 No models are currently available for submission`, `data.reason` `model_not_available`, so the gate run was not made and cancel and permission behaviour are unknown. With an isolated HOME the launcher exits 1 before replying, which says nothing about the agent. |
-| `grok-build` 2026.11.22-e9042b2 | no | **Not run.** No ACP mode in its help. Note written, bridge question open. |
+| `grok` 2026.11.22-e9042b2 | no | **Not run.** No ACP mode in its help. Note written, bridge question open. |
 | `claude` 2.1.337 | no | **Not run.** Same. |
 | `codex` codex-cli 0.173.0 | no | **Not run.** Same. |
 
@@ -19,8 +19,8 @@ Exit codes are the shell's where I captured them. Where output was piped to `tai
 | Command | Exit |
 |---|---|
 | `python3 scripts/acp-probe.py --help` | printed usage; code not captured |
-| `<bin> --help` for `agy`, `junie`, `claude`, `codex`, `grok-build` | 0 each |
-| `agy --version`, `junie --version`, `claude --version`, `codex --version`, `grok-build --version` | printed a version each; codes not captured |
+| `<bin> --help` for `agy`, `junie`, `claude`, `codex`, `grok` | 0 each |
+| `agy --version`, `junie --version`, `claude --version`, `codex --version`, `grok --version` | printed a version each; codes not captured |
 | probe, `agy acp`, isolated HOME, connect-only (`agy-no-credential`) | not captured; the probe exits 0 when `initialize` returns a result, so 0 |
 | probe, `agy acp`, `--inherit-login`, connect-only plus permission prompt (`agy-signed-in`) | not captured; 0 by the same rule |
 | probe, `junie --acp=true`, isolated HOME, connect-only (`junie-no-credential`) | not captured; no `initialize` reply, so 1 by the same rule |
@@ -46,7 +46,7 @@ Every transcript was scanned before commit for: emails, bearer tokens, JWTs, `sk
 | `junie-short-turn.md` | 1 email and 2 local-name hits, all on line 30 | 0 |
 | `agy-no-credential.md`, `agy-signed-in.md`, `agy-connect-only.md`, `agy-short-turn.md`, `agy-permission-cancel.md` | 0 | 0 |
 | `junie-no-credential.md`, `junie-connect-only.md` | 0 | 0 |
-| `grok-build-no-native-acp.md`, `claude-no-native-acp.md`, `codex-no-native-acp.md` | 0 | 0 |
+| `grok-no-native-acp.md`, `claude-no-native-acp.md`, `codex-no-native-acp.md` | 0 | 0 |
 | `README.md` | 0 | 0 |
 
 A final scan of the 12 transcripts and notes returned 0 matches in total. The scan helper lives outside the repository.
@@ -54,14 +54,14 @@ A final scan of the 12 transcripts and notes returned 0 matches in total. The sc
 ## What did not run, and why
 
 - **`junie` gate run** (permission rejection, cancel at 2.5 s): stopped at the first model-availability error, as the assignment says. The same error appeared in both prompt attempts.
-- **`grok-build`, `claude`, `codex` probes**: no ACP mode in their `--help`. No bridge or package was installed.
+- **`grok`, `claude`, `codex` probes**: no ACP mode in their `--help`. No bridge or package was installed.
 - **Isolated (signed-out) short turn and gate runs** for `agy` and `junie`: not requested, and no model turn is possible without a login.
 - **`dsh`, `devin`, `grok`**: not re-run. Their versions were not checked, since checking would need commands outside the authorised list.
 - **Native-bridge evaluation**: left as an owner question per CLI.
 
 ## Open questions for the owner
 
-1. Bridges for `claude` and `codex` (for example Zed's adapters, named from general knowledge and unverified here) and `grok-build` (no adapter identified): evaluate, or record as not ACP-native?
+1. Bridges for `claude` and `codex` (for example Zed's adapters, named from general knowledge and unverified here) and `grok` (no adapter identified): evaluate, or record as not ACP-native?
 2. `junie`: retry once the account has a model available, and with `node` on the probe's `PATH` (a `SessionStart` hook failed with exit 127 under the cleared `PATH`)? That is the only way to get its cancel and permission behaviour.
 3. Should the `agy` signed-out error (`-32000 Authentication required`, no `data`) become a per-binary missing-login rule? The code comment says other shapes stay ordinary failures until one is decided.
 
@@ -72,7 +72,7 @@ A final scan of the 12 transcripts and notes returned 0 matches in total. The sc
 | `4c1cc4b58c` | docs(acp): record agy and junie handshakes |
 | `8d88f0cb0b` | docs(acp): record agy connect-only, short-turn and gate handshakes |
 | `816f2e2e95` | docs(acp): record junie connect-only and short-turn handshake |
-| `27658ace5e` | docs(acp): note grok-build has no native ACP mode in --help |
+| `27658ace5e` | docs(acp): note grok has no native ACP mode in --help |
 | `08da7a47b1` | docs(acp): note claude has no native ACP mode in --help |
 | `9ee7deb6fb` | docs(acp): note codex has no native ACP mode in --help |
 
