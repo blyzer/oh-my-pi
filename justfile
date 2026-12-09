@@ -171,6 +171,7 @@ remote-live-delegated:
 # The body of `remote-live-delegated`: the #[ignore]d live test, with its output shown.
 [group('remote')]
 remote-live-delegated-tests:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Print every nextest result so remote test evidence includes its Summary line.
