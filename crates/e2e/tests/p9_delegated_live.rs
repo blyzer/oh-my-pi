@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! P9 live: the delegated execution backend runs one real BuildBuddy job
+//! P9 live: the delegated execution backend runs one real `BuildBuddy` job
 //! through the production route (ADR 0081, S3).
 //!
 //! Everything but the network is production code. The real
@@ -13,9 +13,9 @@
 //! host places the header at egress and the extension never holds the key
 //! (ADR 0075).
 //!
-//! It spends BuildBuddy runner time, so it is `#[ignore]`d and runs only when
+//! It spends `BuildBuddy` runner time, so it is `#[ignore]`d and runs only when
 //! `LIVE_DELEGATED_TESTS=1`. `just remote-live-delegated` runs it on a
-//! BuildBuddy Linux runner (Bubblewrap). One run submits one `echo` step.
+//! `BuildBuddy` Linux runner (Bubblewrap). One run submits one `echo` step.
 //!
 //! The test never prints the key and fails if the key appears in the run's
 //! log or in the placement audit.
@@ -23,7 +23,7 @@
 use std::{
 	fs,
 	path::{Path, PathBuf},
-	sync::{Arc, Mutex},
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
@@ -49,6 +49,7 @@ use omp_exec::{
 	ResourceRequirements, ToolchainId,
 };
 use omp_proto::env::v1 as pb;
+use parking_lot::Mutex;
 
 const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const EXTENSION_ID: &str = "omp.buildbuddy";
@@ -187,7 +188,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	let server = Arc::clone(harness.server());
 	let (client, transport) = EnvClient::in_process(64);
 	client.set_admitter(AllowAdmission);
-	let serving = tokio::spawn(async move { server.serve_in_process(transport).await });
+	let serving = tokio::spawn(Box::pin(async move { server.serve_in_process(transport).await }));
 	client
 		.hello(pb::ClientHello {
 			client: "delegated-live".to_owned(),
@@ -204,7 +205,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 			while let Ok(event) = queries.recv_async().await {
 				if let omp_env::ApprovalQueryEvent::Requested { request_id, query } = event {
 					let approve = {
-						let mut list = asked.lock().expect("asked list");
+						let mut list = asked.lock();
 						let approve = list.len() < MAX_APPROVALS;
 						list.push(format!("{query:?}").chars().take(240).collect());
 						approve
@@ -266,7 +267,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 				break;
 			},
 			Some(ExecutionEvent::Output(frame)) => {
-				log.push_str(&String::from_utf8_lossy(&frame.bytes))
+				log.push_str(&String::from_utf8_lossy(&frame.bytes));
 			},
 			Some(_) => {},
 			None => break,
@@ -282,7 +283,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	serving.abort();
 
 	println!("LIVE elapsed: {elapsed:?} over {events} poll events");
-	println!("LIVE approvals asked: {:#?}", asked.lock().expect("asked list"));
+	println!("LIVE approvals asked: {:#?}", asked.lock());
 	println!("LIVE log ({} bytes):\n{log}", log.len());
 	println!("LIVE settled: {settled:?}");
 	let audit = fs::read_to_string(&audit_path).unwrap_or_default();
@@ -293,11 +294,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	assert!(!audit.contains(&key), "the placement audit holds the key");
 	assert!(audit.contains("credential_placed"), "no placement was audited: {audit}");
 	assert!(
-		asked
-			.lock()
-			.expect("asked list")
-			.iter()
-			.any(|line| line.contains("exec/start")),
+		asked.lock().iter().any(|line| line.contains("exec/start")),
 		"exec/start did not ask before it ran"
 	);
 	let result = settled
