@@ -109,7 +109,15 @@ jobs:
         run: rustup show active-toolchain
       - name: Check formatting
         if: needs.changes.outputs.format_rust != 'false'
-        run: cargo fmt --all -- --check
+        run: |
+          rustup show
+          cargo fmt --version
+          set +e
+          cargo fmt --all -- --check > /tmp/fmt.log 2>&1
+          status=$?
+          cat /tmp/fmt.log
+          echo "cargo fmt exit=$status"
+          exit $status
       - name: Check the CI gate
         run: python3 scripts/check-ci-paths.py
       - name: Test the CI gate script
