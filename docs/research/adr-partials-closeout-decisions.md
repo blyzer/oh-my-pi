@@ -8,7 +8,7 @@ Branch `docs/adr-partials-closeout-plan`, pinned to `origin/omp2` `a8a081e99c`. 
 | --- | --- | --- |
 | ADR 0040 | Owner decided not to measure. | No measurement, threshold or acceptance work. 0040-G8, G9, G10 stay parked. Status note only. |
 | ADR 0041 phase 4 | Owned by agent `Adr0041Phase4` on `feat/adr0041-phase4`. | Not duplicated here (flow mode, `TERN_BLOB_DIR`, 0034 amendment). |
-| ADR 0043 | Live handshakes and short bounded turns are allowed with agy, junie, claude, codex, grok, devin, cursor-agent. | Record redacted transcripts under `docs/research/acp-handshakes/`. Profiles stay disabled by default. Not run yet (see the step 2 report). |
+| ADR 0043 | Live handshakes and short bounded turns are allowed with agy, junie, claude, codex, grok, devin, grok. | Record redacted transcripts under `docs/research/acp-handshakes/`. Profiles stay disabled by default. Not run yet (see the step 2 report). |
 | ADR 0075 | Diagnosis only. | Widening the sandbox is an owner decision. |
 | Merge | The agent may squash-merge its own PR only when every required check is green and there are no unresolved threads or open comments. | No PR was opened, so nothing was merged. |
 
