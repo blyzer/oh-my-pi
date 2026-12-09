@@ -509,7 +509,7 @@ Accepted by the owner 2026-12-07 (in conversation). O1 answered 2026-12-07: the 
 - **DONE** O1 (consumer named), O2 (grpclib 0.4.9 on CPython 3.14t), O3 (gateway capability text), O4 to O7 answered as recommended.
 - **DONE** S0 (#894), S1 (#895), S2 (generator `scripts/gen-python-client.py`, guard `scripts/check-generated-python.py`, tests, CI).
 - **DONE** S3 (S3b, 2026-12-08, `feat/adr0083-s3b`): handshake helper and 4 tests (`test_omp_hello.py`); `omp_sessions.py` 13 tests; the real-daemon Hello and 64 MiB tests run with `OMP_BIN`; ListSessions and Attach (Welcome) run on a real `omp chat` through `clients/python/omp_chat_host.py`. Green on BuildBuddy at `a5c036310a` (debug omp, `just remote remote-python-client-tests`). The prompt test (`test_real_session_prompt_streams_on_real_host`) stays skipped: it needs a scripted provider in the chat host (ADR 0069 Deferred 7), outside the owner's gate.
-- **NOT STARTED** S4 wheel attached to the omp release; unblocked by S3b (merge S3b first; S4 rebases onto it). See ADR 0083 "Status in omp".
+- **DONE** S4 wheel (2026-12-09, `feat/adr0083-s4`): `scripts/build-python-wheel.py`, `scripts/test_build_python_wheel.py` (9 tests, including `wheel_version_equals_omp_version` and `wheel_schema_rev_equals_omp_proto`), `.github/workflows/python-wheel.yml`, and the wheel tests in the `protobuf` job and `just python-client-tests`. Green on BuildBuddy at `e7b6cbed86` (https://app.buildbuddy.io/invocation/a46de872-6dcc-45c4-835b-ae9e0a71564f). Not verified: the owner-only `attach` job against a real draft release; `pip install` of the wheel. No public registry (needs a new record).
 
 ## Superseded task snapshots
 
