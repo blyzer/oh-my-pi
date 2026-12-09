@@ -184,8 +184,8 @@ Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr
 - **BuildBuddy job:** <https://app.buildbuddy.io/invocation/efe3450a-c2d2-4435-8e7a-351f6cc7f0fb>, command `echo omp-adr0081-s3-live-ok`, `COMPLETE`, `success: true`, exit 0 (read with `GetInvocation`, then `GetLog`).
 - **Path exercised:** `exec/describe`; `DelegatedBackend::start` (`exec/start` asked for approval, approved once by the test's relay); reattach; poll and get_log through `InvokeDevice`. The key was absent from the run log and the placement audit (3 rows, `credential_placed`).
 - **Credential:** the grant was written by the shipped `omp ext grant` path. The key was NOT a stored `buildbuddy` account: the test binds `BUILDBUDDY_API_KEY` into a host-side stand-in for the credential store. No account was created in `credentials.db`.
-- **Open defect:** the extension's `get_log` reads a `chunks` field, but BuildBuddy's `GetLog` returns `log.contents`, so the proof's log is empty (`LIVE log (0 bytes)`). The job itself succeeded. Fix the extension and re-run before counting the log path as proven.
-- **Not run:** `exec/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), and the stored-account path.
+- **Defect, fixed in code (not yet live-proven):** the extension's `get_log` read a `chunks` field, but BuildBuddy's `GetLog` returns `log.contents` and `nextPageToken`, so the proof's log was empty (`LIVE log (0 bytes)`). The job itself succeeded. Fixed in `76ff4a0ea3` and covered by offline tests that replay the real reply. The live proof has not been re-run: the owner authorised one S3 run, so a re-run needs a fresh authorisation and spend cap.
+- **Not run:** `exec/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), the stored-account path, and a live re-run after the `get_log` fix.
 - **Spend:** two runner invocations (the first failed before any BuildBuddy job, on a missing `bwrap`); one `echo` job of about 61 ms. The API gives no dollar figure, so the cost is UNVERIFIED. Runner time was about 3 and 3.5 minutes.
 
 ## References
