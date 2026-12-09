@@ -332,6 +332,7 @@ python-client-tests:
     "$py" scripts/test_gen_python_client.py
     "$py" clients/python/test_omp_hello.py
     "$py" clients/python/test_omp_sessions.py
+    "$py" scripts/test_build_python_wheel.py
 
 # ADR 0083 S3b: `python-client-tests` on a BuildBuddy runner against a debug omp built from this checkout. The steps match the CI protobuf job.
 [group('remote')]

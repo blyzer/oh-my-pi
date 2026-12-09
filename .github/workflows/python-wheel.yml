@@ -1,0 +1,110 @@
+name: Python wheel
+
+# ADR 0083 S4: builds the omp Python client wheel (scripts/build-python-wheel.py) from the
+# descriptor set this commit embeds, tests it, and uploads it as an artifact. The wheel is never
+# committed (ADR 0083 D2, O4). Its version is the workspace version in Cargo.toml, the one omp
+# reports in Hello, and it embeds SCHEMA_REV. The tests the ADR names, `wheel_version_equals_omp_version`
+# and `wheel_schema_rev_equals_omp_proto`, run here against the built wheel; the `protobuf` job in
+# ci.yml runs them again with a built omp (OMP_BIN), so the daemon's Hello answer is compared too.
+#
+# Manual only. An explicit owner dispatch on omp2 with `attach_to_release` also attaches the wheel
+# and its checksum to the existing draft release `omp-macos-<this commit>` that package-macos.yml
+# creates. It never creates a release or tag, and never replaces an asset.
+on:
+  workflow_dispatch:
+    inputs:
+      attach_to_release:
+        description: Attach the wheel to the draft release omp-macos-<this commit> (owner on omp2 only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  wheel:
+    name: Build and test the omp Python client wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      artifact_name: ${{ steps.names.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Select pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Write the embedded descriptor set
+        run: cargo run --quiet --locked -p omp-proto --example descriptor_set -- "$RUNNER_TEMP/omp-descriptor-set.bin"
+      - name: Install CPython 3.14t and the client runtime
+        run: |
+          set -euo pipefail
+          command -v uv >/dev/null || pipx install uv
+          uv python install 3.14t
+          uv venv --python 3.14t "$RUNNER_TEMP/py314t"
+          uv pip install --python "$RUNNER_TEMP/py314t/bin/python" --only-binary :all: -r clients/python/requirements.txt
+      - name: Build the wheel
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/py314t/bin/python" scripts/build-python-wheel.py \
+            --descriptor-set "$RUNNER_TEMP/omp-descriptor-set.bin" --out-dir dist
+          (cd dist && sha256sum ./*.whl > omp-python-wheel.sha256)
+          ls -l dist
+      - name: Test the wheel
+        env:
+          OMP_DESCRIPTOR_SET: ${{ runner.temp }}/omp-descriptor-set.bin
+        run: '"$RUNNER_TEMP/py314t/bin/python" scripts/test_build_python_wheel.py'
+      - name: Name the artifact
+        id: names
+        run: printf 'artifact_name=omp-python-wheel-%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Upload the wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.names.outputs.artifact_name }}
+          path: |
+            dist/*.whl
+            dist/omp-python-wheel.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  attach:
+    name: Attach the wheel to the draft release
+    needs: wheel
+    if: ${{ inputs.attach_to_release && github.event_name == 'workflow_dispatch' && github.repository == 'blyzer/oh-my-pi' && github.ref == 'refs/heads/omp2' && github.actor == 'blyzer' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download this run's wheel
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: ${{ needs.wheel.outputs.artifact_name }}
+          path: .ci-wheel
+      - name: Attach the wheel and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="omp-macos-$SOURCE_SHA"
+          # The release must already exist, as a draft, for this exact commit.
+          view=$(gh release view "$tag" --repo blyzer/oh-my-pi --json isDraft,targetCommitish \
+            --jq '[.isDraft, .targetCommitish] | @tsv')
+          [ "$view" = "$(printf 'true\t%s' "$SOURCE_SHA")" ] || {
+            echo "::error::release $tag is not a draft targeting $SOURCE_SHA: $view" >&2
+            exit 1
+          }
+          shopt -s nullglob
+          wheels=(.ci-wheel/omp_client-*-py3-none-any.whl)
+          [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected exactly one wheel" >&2; exit 1; }
+          (cd .ci-wheel && sha256sum --check omp-python-wheel.sha256)
+          # An asset of the same name makes this step fail: nothing is replaced.
+          gh release upload "$tag" "${wheels[0]}" .ci-wheel/omp-python-wheel.sha256 --repo blyzer/oh-my-pi
