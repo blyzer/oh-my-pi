@@ -15,7 +15,7 @@
       "jobs": {
         "format": ["@policy", "@build", "@mac_native", "about.toml", "deny.toml", "clippy.toml", "rustfmt.toml", "LICENSE*", "THIRD-PARTY-NOTICES*", "tools/lintx/**", "scripts/check-spec.rs", "scripts/check-extension-conformance.py", ".githooks/**", "scripts/install-githooks.sh", "scripts/test_githooks.py", "docs/adr/**", "scripts/check-adr-bookkeeping.py", "scripts/test_check_adr_bookkeeping.py", "scripts/check-adr-seals.py", "scripts/test_check_adr_seals.py"],
         "format_rust": ["**/*.rs", "Cargo.toml", "**/Cargo.toml", "rustfmt.toml", "rust-toolchain.toml", ".cargo/**", "!docs/*.rs"],
-        "protobuf": ["crates/proto/**", "scripts/gen-python-client.py", "scripts/check-generated-python.py", "scripts/test_gen_python_client.py", "clients/python/**"],
+        "protobuf": ["crates/proto/**", "scripts/gen-python-client.py", "scripts/check-generated-python.py", "scripts/test_gen_python_client.py", "scripts/build-python-wheel.py", "scripts/test_build_python_wheel.py", "clients/python/**", ".github/workflows/python-wheel.yml"],
         "lintx_ratchet": ["**/*.rs", "tools/lintx/**", "Cargo.toml", "Cargo.lock", ".cargo/**", ".config/**", "rust-toolchain.toml", "justfile", "scripts/remote-verify.sh", "scripts/remote-verify-runner.sh", ".github/actions/buildbuddy-*/**", "!docs/*.rs"],
         "runtime_spec": ["crates/**", "scripts/check-spec.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain.toml", "justfile", "scripts/remote-verify.sh", "scripts/remote-verify-runner.sh", ".github/actions/buildbuddy-*/**"],
         "extensions_conformance": ["extensions/**", "crates/py/**", "docs/py/**", "scripts/check-extension-conformance.py"],
