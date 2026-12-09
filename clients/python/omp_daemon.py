@@ -9,8 +9,8 @@ OMP_BIN skips the real-daemon tests instead of building.
 inference, blob and auth services on the endpoint (crates/app/src/daemon.rs).
 It does not serve SessionControl: the owner session socket
 (<data_dir>/run/session.sock) is hosted by the chat run (crates/app/src/chat_cmd.rs,
-`SessionWire::serve`). So a session test needs a chat host, which this module
-does not start.
+`SessionWire::serve`). So a session test starts a chat host with
+clients/python/omp_chat_host.py instead.
 
 AF_UNIX paths are limited to about 104 bytes on macOS, so the sockets live in a
 short directory under /tmp.
