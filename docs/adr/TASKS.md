@@ -559,3 +559,5 @@ Before starting an ADR task, verify the current branch, merged PR state, the
 ADR implementation gate, and the cited code/test evidence. When a task lands,
 update the affected ADR's `Status in omp`, `STATUS.md`, and this ledger in the
 same change. Do not copy completed items into another task list.
+
+- **BLOCKED** ADR 0059 S7 (Factory Droid, 2026-12-09): the four provider wires and the WorkOS and org flows are not on the client. Desktop and `droid exec` chat run over a JSON-RPC relay (`relay.factory.ai`); the Python SDK wraps a local `droid` subprocess. No synthetic fixtures. Owner decision needed: a capture point on Factory's side, or owner-provided recorded fixtures.
