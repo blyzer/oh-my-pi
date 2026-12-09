@@ -78,7 +78,8 @@ fn script_tool_call(gateway: &Gateway, name: &'static str, args: serde_json::Val
 	]));
 }
 
-/// Composes the child as a launch does and runs one turn, so its journal exists.
+/// Composes the child as a launch does and runs one turn, so its journal
+/// exists.
 async fn child_journal(workspace: &Workspace, gateway: &Gateway) {
 	let (mut kernel, mut session) = workspace.compose(gateway).await;
 	turn(gateway, &mut kernel, &mut session).await;
@@ -112,10 +113,14 @@ async fn alwaysask_without_a_ui_refuses_a_write_and_a_shell_call_in_the_probe_co
 	child_journal(&workspace, &gateway).await;
 
 	let written = workspace.project.join("probe-write.txt");
-	script_tool_call(&gateway, "write", serde_json::json!({
-		"path": written.display().to_string(),
-		"content": "probe",
-	}));
+	script_tool_call(
+		&gateway,
+		"write",
+		serde_json::json!({
+			"path": written.display().to_string(),
+			"content": "probe",
+		}),
+	);
 	let _ = tokio::time::timeout(
 		Duration::from_secs(120),
 		ask_source(&probe_source(&workspace, &gateway)),
@@ -126,9 +131,13 @@ async fn alwaysask_without_a_ui_refuses_a_write_and_a_shell_call_in_the_probe_co
 	assert!(!written.exists(), "a write inside the probe copy is refused");
 
 	let touched = workspace.project.join("probe-shell.txt");
-	script_tool_call(&gateway, "bash", serde_json::json!({
-		"command": format!("touch {}", touched.display()),
-	}));
+	script_tool_call(
+		&gateway,
+		"bash",
+		serde_json::json!({
+			"command": format!("touch {}", touched.display()),
+		}),
+	);
 	let _ = tokio::time::timeout(
 		Duration::from_secs(120),
 		ask_source(&probe_source(&workspace, &gateway)),
