@@ -92,7 +92,7 @@ Recommend **B for the route**. The faults every option shared (the extension not
 - **S1, the extension loads and mounts its leaves** (PR #772, done). Four faults fixed, with a test that resolves all five leaves and a test that pins the dispatch gap.
 - **S1b, dispatch carries the leaf path** (PR #773, done). The S1 pin is turned around: `dyn exec/describe` answers from the real handler. No wire change was needed.
 - **S2, the route** (done). The frame, the handler, `EnvClient::invoke_device`, and the driver switch. The handler shares one dispatch function with `dyn` (`DynHost::call_from`), so judgment and admission are the same code, recorded as `DynamicInvocationSource::ClientDevice`. The server checks, in order: a non-empty `invocation_id`, the scope's `devices_denied`, the root against the fixed list (`exec` only), a mounted leaf, JSON arguments. A root off the list is refused whether or not the leaf exists. A leaf that returns media or several parts is refused with `Unsupported`, because `DeviceResult` carries one JSON value. `partition.rs` routes the frame to the environment, as `Exec`. `SCHEMA_REV` is 31. The `InvokeTool` NotFound test stays, as it should: a top-level tool call of a leaf is still not found.
-- **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money).
+- **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money). **Done 2026-12-09, with caveats**: one passing BuildBuddy job through the production route; see "S3 live run result (2026-12-09)".
 
 If the owner declines protocol growth, **C** needs no wire change and can ship sooner, at the cost above, and is now unblocked. **A** is not recommended: it spends R4 to save a proto field.
 
@@ -175,6 +175,18 @@ What changed:
 Not done: attach does not compose the delegated backend, so a delegated execution cannot be resumed by attach. Detach still returns a handle, and attach refuses it with the typed error.
 
 Tests: `delegated_backend::tests::delegated_backend_declares_no_resume` and `exec_composer::tests::resume_refuses_a_delegated_handle_with_a_typed_error`.
+
+## S3 live run result (2026-12-09)
+
+Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr0081-s3-live` (harness `515a4808b9`, bubblewrap install `4ed8e7f8c6`). The test is `crates/e2e/tests/p9_delegated_live.rs`, `#[ignore]`d and gated by `LIVE_DELEGATED_TESTS=1`.
+
+- **Result: PASS** (`Summary: 1 test run: 1 passed`). Runner invocation `1bf8262a-3cd7-407c-9d08-1814b85d1eac`, log <https://app.buildbuddy.io/invocation/1bf8262a-3cd7-407c-9d08-1814b85d1eac>.
+- **BuildBuddy job:** <https://app.buildbuddy.io/invocation/efe3450a-c2d2-4435-8e7a-351f6cc7f0fb>, command `echo omp-adr0081-s3-live-ok`, `COMPLETE`, `success: true`, exit 0 (read with `GetInvocation`, then `GetLog`).
+- **Path exercised:** `exec/describe`; `DelegatedBackend::start` (`exec/start` asked for approval, approved once by the test's relay); reattach; poll and get_log through `InvokeDevice`. The key was absent from the run log and the placement audit (3 rows, `credential_placed`).
+- **Credential:** the grant was written by the shipped `omp ext grant` path. The key was NOT a stored `buildbuddy` account: the test binds `BUILDBUDDY_API_KEY` into a host-side stand-in for the credential store. No account was created in `credentials.db`.
+- **Open defect:** the extension's `get_log` reads a `chunks` field, but BuildBuddy's `GetLog` returns `log.contents`, so the proof's log is empty (`LIVE log (0 bytes)`). The job itself succeeded. Fix the extension and re-run before counting the log path as proven.
+- **Not run:** `exec/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), and the stored-account path.
+- **Spend:** two runner invocations (the first failed before any BuildBuddy job, on a missing `bwrap`); one `echo` job of about 61 ms. The API gives no dollar figure, so the cost is UNVERIFIED. Runner time was about 3 and 3.5 minutes.
 
 ## References
 
