@@ -489,7 +489,8 @@ impl omp_env::Admitter for OutsideWriteRefusal {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_gate_analyses_bash_under_the_builtin_snapshot() {
 	let (server, _root, _state) = unconfined_server().await;
-	let extra = |names: Vec<Str>| ShellSettings { builtins_extra: names, ..ShellSettings::default() };
+	let extra =
+		|names: Vec<Str>| ShellSettings { builtins_extra: names, ..ShellSettings::default() };
 	server.exec.configure_shell(&extra(vec![sf!("chmod")]));
 	let admissions = OutsideWriteRefusal::default();
 	let (client, serving) =
