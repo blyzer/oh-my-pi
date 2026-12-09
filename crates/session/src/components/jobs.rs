@@ -79,6 +79,13 @@ pub const EXECUTION_APPROVAL: &str = "approval";
 pub const EXECUTION_RESULT: &str = "execution_result";
 /// Typed failure class property for an execution job.
 pub const EXECUTION_FAILURE: &str = "execution_failure";
+/// Completion estimate (0 to 100) the probe wrote on a running subagent job
+/// (ADR 0056 P3).
+pub const ESTIMATE_PCT: &str = "estimate_pct";
+/// What the child is doing now, from its completion estimate.
+pub const ESTIMATE_STAGE: &str = "estimate_stage";
+/// What to watch for, from its completion estimate.
+pub const ESTIMATE_WATCH: &str = "estimate_watch";
 
 /// Builds a status update for one DOM job handle.
 
@@ -257,6 +264,72 @@ pub fn set_status(cause: EntryId, handle: Handle, status: impl Into<Str>) -> Txn
 			value: Value::Str(status.into()),
 		}],
 	}
+}
+
+/// One completion estimate as the hub reads it off a job node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobEstimate {
+	/// Estimated completion, 0 to 100.
+	pub pct:   u8,
+	/// What the child is doing now.
+	pub stage: Str,
+	/// What to watch for; possibly empty.
+	pub watch: Str,
+}
+
+/// Builds the update that records a completion estimate on one job node
+/// (ADR 0056 P3). The estimate is data the parent journals; it never reaches
+/// the child's own journal.
+#[must_use]
+pub fn set_estimate(
+	cause: EntryId,
+	handle: Handle,
+	pct: u8,
+	stage: impl Into<Str>,
+	watch: impl Into<Str>,
+) -> Txn {
+	Txn {
+		cause,
+		label: Some(Str::new_static("jobs.estimate")),
+		ops: vec![
+			Op::Set {
+				h:     handle,
+				prop:  PropKey::Custom(Str::new_static(ESTIMATE_PCT)),
+				value: Value::Int(i64::from(pct)),
+			},
+			Op::Set {
+				h:     handle,
+				prop:  PropKey::Custom(Str::new_static(ESTIMATE_STAGE)),
+				value: Value::Str(stage.into()),
+			},
+			Op::Set {
+				h:     handle,
+				prop:  PropKey::Custom(Str::new_static(ESTIMATE_WATCH)),
+				value: Value::Str(watch.into()),
+			},
+		],
+	}
+}
+
+/// Reads the completion estimate recorded on a job node, if any. A percent
+/// outside 0 to 100 reads as no estimate.
+#[must_use]
+pub fn estimate(node: &omp_dom::Node) -> Option<JobEstimate> {
+	let text = |name: &'static str| {
+		node
+			.prop(&PropKey::Custom(Str::new_static(name)))
+			.and_then(Value::as_str)
+			.map(Str::new)
+	};
+	let Some(Value::Int(pct)) = node.prop(&PropKey::Custom(Str::new_static(ESTIMATE_PCT))) else {
+		return None;
+	};
+	let pct = u8::try_from(*pct).ok().filter(|pct| *pct <= 100)?;
+	Some(JobEstimate {
+		pct,
+		stage: text(ESTIMATE_STAGE)?,
+		watch: text(ESTIMATE_WATCH).unwrap_or_default(),
+	})
 }
 
 /// Builds the clean running-state transition for an explicitly revived

@@ -2,6 +2,7 @@
 
 pub mod autoreply;
 pub mod hub;
+pub mod probe;
 pub mod revive;
 pub mod settings;
 pub mod spawn;
