@@ -11,6 +11,7 @@ pub mod cfg;
 pub mod cleanse;
 pub mod collab;
 pub mod commit;
+pub mod completion_probe;
 pub mod compress;
 pub mod consult;
 pub mod control_visibility;

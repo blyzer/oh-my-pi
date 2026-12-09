@@ -253,12 +253,13 @@ Owner prompt 2026-11-12, roadmap P0 to P5. New records: [0051](0051-durable-resu
 
 ## ADR 0056 — consult a saved session
 
-ADR status: **proposed; S0–S4 implemented, P1 measured, P2–P3 open**.
+ADR status: **proposed; S0–S4 implemented, P1 measured, P2 built, P3 open**.
 
 - **DONE** S0–S3: `Journal::is_live`, `resolve_source`, the private root and sweep, and the read-only child (`read`, `grep`, `glob`) in `crates/driver/src/consult.rs`.
 - **DONE** S4: `/seance [selector] [--model]` behind `cl_seance_enabled` (bool, default false). The slash palette omits the command while the convar is off. A bare `/seance` prints usage and leaves the resume picker closed. The app service copies the source to a private root and shows the answer in the `/btw` side panel. Each `ConsultError` is one line. Chat startup sweeps abandoned `omp-consult-*` roots.
 - **DONE** P1: measured 2026-12-08. A copy reuses the child's prompt cache: 0.995 at the copy point after #925 (0.70 before), on two clean-source replicates. O2 is answered.
-- **OPEN** P2–P3: the completion probe's estimator and wiring.
+- **DONE** P2: the completion estimator is pure and unwired (`crates/driver/src/completion_probe.rs`), gated by `sv_task_completion_probe` (bool, default false).
+- **OPEN** P3: wiring at depth 0 and the `/hub` row.
 - **OPEN** Re-measure a mid-turn source after #925.
 
 ## ADR 0048 — schema and serialization boundaries
