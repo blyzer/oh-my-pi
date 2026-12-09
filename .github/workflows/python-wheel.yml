@@ -63,7 +63,7 @@ jobs:
         run: '"$RUNNER_TEMP/py314t/bin/python" scripts/test_build_python_wheel.py'
       - name: Name the artifact
         id: names
-        run: printf 'artifact_name=omp-python-wheel-%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+        run: printf 'artifact_name=omp-python-wheel-%s-%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Upload the wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
