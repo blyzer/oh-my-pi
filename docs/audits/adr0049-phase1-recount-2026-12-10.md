@@ -16,7 +16,7 @@ Count = distinct packages in the closure of `<crate>`, root included (`distinct_
 ## Runner
 
 - Host: macOS 27.2.1 (build 26B131), arm64, local scratch worktree `/private/tmp/Adr0049Count`. No compile: `cargo tree` reads metadata only (`--locked --offline`), which `remote-build-verification` allows locally.
-- Cargo observed inside the scratch worktree (every measurement ran there): `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`. `rust-toolchain.toml` pins `nightly-2026-08-08`; that the observed cargo is that pin was not verified. Outside the scratch worktree the same cargo reported `cargo 1.99.0 (5f94df478 2026-08-27)`, which is not used for any count.
+- Cargo observed inside the scratch worktree (every measurement ran there): `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`. `rust-toolchain.toml` pins `nightly-2026-08-08` at all six measured commits. Verified 2026-12-10 on the same host, after the measurements: in a checkout carrying that file, `rustup which cargo` resolves to the `nightly-2026-08-08-aarch64-apple-darwin` toolchain, and both `cargo --version` there and `rustup run nightly-2026-08-08 cargo --version` print `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`, the string observed during the measurements. The scratch worktree was already removed, so this check ran in the PR worktree, not in it. Outside a checkout with the pin the same cargo reported `cargo 1.99.0 (5f94df478 2026-08-27)` (the rustup default `stable-aarch64-apple-darwin`), which is not used for any count.
 - Feature unification: `workspace` (`.cargo/config.toml:61-62`). Under this setting cargo prints every workspace member, so the raw file is the whole workspace graph; the root argument selects the closure. Raw files for two roots at the same commit are byte-identical (the hashes below show this).
 - Raw files stay outside the repo at `/tmp/adr0049-*.txt` (sha256 prefix in the table). `make_log.py` regenerates this table from them.
 
@@ -46,13 +46,13 @@ Baseline → landed: 70 packages removed, 0 added.
 
 Removed: addr2line v0.25.1, adler2 v2.0.1, ambient-authority v0.0.2, arrayvec v0.7.8, backtrace v0.3.76, backtrace-ext v0.2.1, beef v0.5.2, blake3 v1.8.7, bstr v1.13.1, cap-primitives v4.0.3, cap-std v4.0.3, constant_time_eq v0.4.2, crc32fast v1.5.2, enumflags2 v0.7.12, enumflags2_derive v0.7.12, flate2 v1.1.10, fs-set-times v0.20.3, gimli v0.32.3, globset v0.4.20, icu_locale_fallback v2.3.0, icu_locale_fallback_data v2.3.0, icu_segmenter v2.3.0, icu_segmenter_data v2.3.0, io-extras v0.19.0, io-lifetimes v2.0.4, io-lifetimes v3.0.1, is_ci v1.2.0, landlock v0.4.7, lazy_static v1.5.1, logos v0.15.1, logos v0.16.1, logos-codegen v0.15.1, logos-codegen v0.16.1, logos-derive v0.15.1, logos-derive v0.16.1, maybe-owned v0.3.4, miette v7.6.0, miette-derive v7.6.0, miniz_oxide v0.8.9, miniz_oxide v0.9.1, object v0.37.3, omp-ar v2.0.0, omp-ext v2.0.0, omp-journal v2.0.0, omp-sandbox v2.0.0, owo-colors v4.4.0, pep440_rs v0.7.3, pkg-config v0.3.34, prost-reflect v0.16.5, protox v0.9.1, protox-parse v0.9.0, rustc-demangle v0.1.28, rustix-linux-procfs v0.1.1, seccompiler v0.5.0, simd-adler32 v0.3.10, supports-color v3.0.2, supports-hyperlinks v3.2.0, supports-unicode v3.0.0, terminal_size v0.4.4, textwrap v0.16.4, unicode-width v0.1.14, unicode-width v0.2.2, unscanny v0.1.0, xutf v1.6.0, zerocopy v0.8.63, zerocopy-derive v0.8.63, zlib-rs v0.6.8, zstd v0.13.3, zstd-safe v7.3.0, zstd-sys v2.1.2+zstd.1.5.7.
 
-## Candidate sets that reach 300
+## Candidate sets measured against the 300 budget
 
 Only sets measured above are listed. Other sets in earlier notes (for example J+P2, P1+T) were not measured here and are not claimed.
 
-- **Landed J+S+X+P1: 293 (Linux) / 292 (Apple); exec-local 194 / 192.** Meets the ≤300 budget with margin 7.
-- **J+S+P1 (not committed): 300 (Linux, root incl.) / 299 (Apple); exec-local 194 (Linux; Apple not measured).** Meets ≤300 with margin 0 (root incl.), or 1 (below root: 299 / 298 and 193).
-- J+S (334) and J+S+X (328) do not reach 300. P1 is needed to reach it.
+- **Landed J+S+X+P1: 293 (Linux) / 292 (Apple); exec-local 194 / 192.** Meets the ≤300 budget with margin 7. Owner decision 2026-12-10: keep this set; X is not reverted.
+- **J+S+P1 (not committed): 300 (Linux, root incl.) / 299 (Apple); exec-local 194 (Linux; Apple not measured).** Meets ≤300 with margin 0 (root incl.), or 1 (below root: 299 / 298 and 193). Not adopted: the owner kept the landed set.
+- J+S (334) and J+S+X (328) are above the 300 budget; P1 brings the count under it.
 
 ## Log of commands run
 

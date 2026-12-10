@@ -67,7 +67,7 @@ Count = distinct packages in the closure of `<crate>`, root included (`distinct_
 ## Runner
 
 - Host: macOS 27.2.1 (build 26B131), arm64, local scratch worktree `/private/tmp/Adr0049Count`. No compile: `cargo tree` reads metadata only (`--locked --offline`), which `remote-build-verification` allows locally.
-- Cargo observed inside the scratch worktree (every measurement ran there): `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`. `rust-toolchain.toml` pins `nightly-2026-08-08`; that the observed cargo is that pin was not verified. Outside the scratch worktree the same cargo reported `cargo 1.99.0 (5f94df478 2026-08-27)`, which is not used for any count.
+- Cargo observed inside the scratch worktree (every measurement ran there): `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`. `rust-toolchain.toml` pins `nightly-2026-08-08` at all six measured commits. Verified 2026-12-10 on the same host, after the measurements: in a checkout carrying that file, `rustup which cargo` resolves to the `nightly-2026-08-08-aarch64-apple-darwin` toolchain, and both `cargo --version` there and `rustup run nightly-2026-08-08 cargo --version` print `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`, the string observed during the measurements. The scratch worktree was already removed, so this check ran in the PR worktree, not in it. Outside a checkout with the pin the same cargo reported `cargo 1.99.0 (5f94df478 2026-08-27)` (the rustup default `stable-aarch64-apple-darwin`), which is not used for any count.
 - Feature unification: `workspace` (`.cargo/config.toml:61-62`). Under this setting cargo prints every workspace member, so the raw file is the whole workspace graph; the root argument selects the closure. Raw files for two roots at the same commit are byte-identical (the hashes below show this).
 - Raw files stay outside the repo at `/tmp/adr0049-*.txt` (sha256 prefix in the table). `make_log.py` regenerates this table from them.
 
@@ -83,13 +83,13 @@ Baseline → landed: {len(removed)} packages removed, {len(added)} added.
 
 Removed: {", ".join(removed)}.
 
-## Candidate sets that reach 300
+## Candidate sets measured against the 300 budget
 
 Only sets measured above are listed. Other sets in earlier notes (for example J+P2, P1+T) were not measured here and are not claimed.
 
-- **Landed J+S+X+P1: 293 (Linux) / 292 (Apple); exec-local 194 / 192.** Meets the ≤300 budget with margin 7.
-- **J+S+P1 (not committed): 300 (Linux, root incl.) / 299 (Apple); exec-local 194 (Linux; Apple not measured).** Meets ≤300 with margin 0 (root incl.), or 1 (below root: 299 / 298 and 193).
-- J+S (334) and J+S+X (328) do not reach 300. P1 is needed to reach it.
+- **Landed J+S+X+P1: 293 (Linux) / 292 (Apple); exec-local 194 / 192.** Meets the ≤300 budget with margin 7. Owner decision 2026-12-10: keep this set; X is not reverted.
+- **J+S+P1 (not committed): 300 (Linux, root incl.) / 299 (Apple); exec-local 194 (Linux; Apple not measured).** Meets ≤300 with margin 0 (root incl.), or 1 (below root: 299 / 298 and 193). Not adopted: the owner kept the landed set.
+- J+S (334) and J+S+X (328) are above the 300 budget; P1 brings the count under it.
 
 ## Log of commands run
 
