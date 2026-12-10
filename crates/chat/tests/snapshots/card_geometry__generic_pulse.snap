@@ -1,0 +1,10 @@
+---
+source: crates/chat/tests/card_geometry.rs
+expression: "at_widths(&registry, \"custom_tool\", &view, Form::Pulse)"
+---
+── width 28 ──
+ • custom_tool
+── width 56 ──
+ • custom_tool
+── width 96 ──
+ • custom_tool

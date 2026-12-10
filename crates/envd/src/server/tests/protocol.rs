@@ -3549,3 +3549,190 @@ fn data_binding_carries_the_admitted_grants_to_its_policy() {
 	let plain = ExtensionDataBinding::scoped(state.path(), key, "session", 1, Grants::default());
 	assert!(plain.policy().credential_grants.is_empty(), "no grant unless admission supplied one");
 }
+
+/// DA7: a stale-build owner that never drains makes a newer launcher fail
+/// closed with `DocumentAuthorityHeldBy` once the handoff bound passes, rather
+/// than waiting forever or starting a second authority. A short bound keeps
+/// the test fast; production uses the 5 s `HANDOFF_TIMEOUT`.
+#[tokio::test]
+async fn a_stale_owner_that_never_drains_fails_closed_at_the_handoff_bound() {
+	let project = tempfile::tempdir().expect("document workspace");
+	let state = tempfile::tempdir().expect("document socket directory");
+	let socket = state.path().join("document.sock");
+	let config = || DocumentConfigInputs {
+		user_config_root: None,
+		claude_plugins:   Arc::default(),
+		workspace_trust:  WorkspaceTrust::Trusted,
+		protected_writes: Vec::new(),
+	};
+
+	// The owner keeps its session alive for the whole test, so it never drains.
+	let (_owner_documents, owner_authority) = connect_or_start_docserver(
+		project.path(),
+		&socket,
+		None,
+		false,
+		NativeLspOptions { enabled: false, ..Default::default() },
+		config(),
+		sf!("owner-build"),
+	)
+	.await
+	.expect("owner session");
+	assert!(owner_authority.is_some(), "the first session must own the authority");
+
+	let bound = Duration::from_millis(300);
+	let started = std::time::Instant::now();
+	let refused = connect_or_start_docserver_with_handoff(
+		project.path(),
+		&socket,
+		None,
+		false,
+		NativeLspOptions { enabled: false, ..Default::default() },
+		config(),
+		sf!("launcher-build"),
+		bound,
+	)
+	.await
+	.err()
+	.expect("a stale owner that never drains must not be joined or replaced");
+	let waited = started.elapsed();
+
+	assert!(
+		matches!(&refused, EnvdError::DocumentAuthorityHeldBy { path } if path == project.path()),
+		"unexpected refusal: {refused}"
+	);
+	assert!(waited >= bound, "refused before the handoff bound: {waited:?}");
+	assert!(
+		waited < bound + Duration::from_secs(5),
+		"handoff wait overran the bound: {waited:?}"
+	);
+}
+
+// ADR 0048 DA5 (T1, T2): protocol-version negotiation on the document wire.
+
+async fn fake_document_authority(stream: DuplexStream, major: u32, minor: u32) {
+	use crate::docserver::wire::{self, FrameConfig};
+	use omp_proto::document::v1 as doc_pb;
+	let config = FrameConfig::default();
+	let (mut reader, mut writer) = split(stream);
+	let mut read_scratch = BytesMut::new();
+	let _ = wire::read_client_frame(&mut reader, config, &mut read_scratch).await;
+	let mut write_scratch = BytesMut::new();
+	let _ = wire::write_server_frame(
+		&mut writer,
+		&doc_pb::ServerFrame {
+			request_id: 0,
+			body:       Some(doc_pb::server_frame::Body::Hello(doc_pb::ServerHello {
+				protocol_major: major,
+				protocol_minor: minor,
+				..Default::default()
+			})),
+		},
+		config,
+		&mut write_scratch,
+	)
+	.await;
+}
+
+#[tokio::test]
+async fn document_client_refuses_another_major_or_a_higher_minor() {
+	use crate::docserver::connection::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
+	for (major, minor, refused) in [
+		(PROTOCOL_MAJOR + 1, PROTOCOL_MINOR, true),
+		(PROTOCOL_MAJOR, PROTOCOL_MINOR + 1, true),
+		(PROTOCOL_MAJOR, PROTOCOL_MINOR, false),
+		(PROTOCOL_MAJOR, PROTOCOL_MINOR - 1, false),
+	] {
+		let (client, authority) = duplex(64 * 1024);
+		tokio::spawn(fake_document_authority(authority, major, minor));
+		let result = DocumentHost::connect(client).await;
+		assert_eq!(
+			result.is_err(),
+			refused,
+			"authority major {major} minor {minor}: refused={refused}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn docserver_refuses_another_major_and_answers_a_lower_minor() {
+	use crate::docserver::connection::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
+	use crate::docserver::wire::{self, FrameConfig};
+	use omp_proto::document::v1 as doc_pb;
+	let root = tempfile::tempdir().expect("document root");
+	let config = ServerConfig::new(root.path())
+		.expect("document config")
+		.with_server_build("envd-test");
+	let environment = Environment::new(config).expect("document environment");
+	let second = Environment::new(
+		ServerConfig::new(root.path()).expect("document config").with_server_build("envd-test"),
+	)
+	.expect("second document environment");
+	let frame = FrameConfig::default();
+
+	// A higher major is refused with Unsupported, and the connection then ends.
+	let (mut client, server) = duplex(64 * 1024);
+	let serving = tokio::spawn(serve_connection(second, server, ConnectionConfig::default()));
+	let mut scratch = BytesMut::new();
+	wire::write_client_frame(
+		&mut client,
+		&doc_pb::ClientFrame {
+			request_id: 0,
+			body:       Some(doc_pb::client_frame::Body::Hello(doc_pb::ClientHello {
+				protocol_major: PROTOCOL_MAJOR + 1,
+				protocol_minor: PROTOCOL_MINOR,
+				client_id:      Bytes::new(),
+			})),
+		},
+		frame,
+		&mut scratch,
+	)
+	.await
+	.expect("write hello");
+	let (mut reader, _writer) = split(client);
+	let mut read_scratch = BytesMut::new();
+	let reply = wire::read_server_frame(&mut reader, frame, &mut read_scratch)
+		.await
+		.expect("read reply")
+		.expect("server sent a frame");
+	match reply.body {
+		Some(doc_pb::server_frame::Body::Error(error)) => {
+			assert_eq!(error.code, doc_pb::ProtocolErrorCode::Unsupported as i32);
+		},
+		other => panic!("expected Unsupported error, got {other:?}"),
+	}
+	serving.await.expect("serve task");
+
+	// A lower minor is answered with that minor, not the server's.
+	let (mut client, server) = duplex(64 * 1024);
+	tokio::spawn(serve_connection(environment, server, ConnectionConfig::default()));
+	let mut scratch = BytesMut::new();
+	wire::write_client_frame(
+		&mut client,
+		&doc_pb::ClientFrame {
+			request_id: 0,
+			body:       Some(doc_pb::client_frame::Body::Hello(doc_pb::ClientHello {
+				protocol_major: PROTOCOL_MAJOR,
+				protocol_minor: PROTOCOL_MINOR - 1,
+				client_id:      Bytes::new(),
+			})),
+		},
+		frame,
+		&mut scratch,
+	)
+	.await
+	.expect("write lower-minor hello");
+	let (mut reader, _writer) = split(client);
+	let mut read_scratch = BytesMut::new();
+	let reply = wire::read_server_frame(&mut reader, frame, &mut read_scratch)
+		.await
+		.expect("read hello")
+		.expect("server sent a hello");
+	match reply.body {
+		Some(doc_pb::server_frame::Body::Hello(hello)) => {
+			assert_eq!(hello.protocol_major, PROTOCOL_MAJOR);
+			assert_eq!(hello.protocol_minor, PROTOCOL_MINOR - 1);
+		},
+		other => panic!("expected ServerHello, got {other:?}"),
+	}
+}

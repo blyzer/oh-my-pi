@@ -50,6 +50,9 @@ const DEFAULT_MAX_OUTPUT: u64 = 64_000;
 const MAX_CONNECT_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 
 const SESSION_TOKEN_PREFIX: &str = "devin-session-token$";
+/// Composite sealed secret for a seat key exchanged for its user JWT:
+/// `devin-seat$<user JWT>$<seat key>`.
+pub(crate) const SEAT_PREFIX: &str = "devin-seat$";
 
 pub(crate) enum DevinSealedBody {
 	Chat(Bytes),
@@ -58,11 +61,7 @@ pub(crate) enum DevinSealedBody {
 
 impl DevinSealedBody {
 	pub(crate) fn bind(self, secret: &str) -> Result<Bytes, CredentialApplyError> {
-		let token = secret.trim_start_matches(SESSION_TOKEN_PREFIX);
-		if token.is_empty() {
-			return Err(CredentialApplyError::InvalidSealedBody);
-		}
-		let api_key = format!("{SESSION_TOKEN_PREFIX}{token}");
+		let (api_key, token) = bound_credential(secret)?;
 		match self {
 			Self::Chat(bytes) => {
 				let mut request = GetChatMessageRequest::decode(bytes)
@@ -85,6 +84,28 @@ impl DevinSealedBody {
 			},
 		}
 	}
+}
+
+/// Splits a sealed secret into the API key and the user JWT its metadata
+/// carries.
+///
+/// A `devin-seat$` composite carries a seat key already exchanged for its JWT.
+/// Every other secret is a session token and binds exactly as before.
+fn bound_credential(secret: &str) -> Result<(String, &str), CredentialApplyError> {
+	if let Some(composite) = secret.strip_prefix(SEAT_PREFIX) {
+		let (user_jwt, api_key) = composite
+			.split_once('$')
+			.ok_or(CredentialApplyError::InvalidSealedBody)?;
+		if user_jwt.is_empty() || api_key.is_empty() {
+			return Err(CredentialApplyError::InvalidSealedBody);
+		}
+		return Ok((api_key.to_owned(), user_jwt));
+	}
+	let token = secret.trim_start_matches(SESSION_TOKEN_PREFIX);
+	if token.is_empty() {
+		return Err(CredentialApplyError::InvalidSealedBody);
+	}
+	Ok((format!("{SESSION_TOKEN_PREFIX}{token}"), token))
 }
 
 impl fmt::Debug for DevinSealedBody {
@@ -186,6 +207,7 @@ mod wire {
 	}
 }
 
+pub(crate) use wire::exa::{api_server_pb, auth_pb, codeium_common_pb};
 use wire::exa::{
 	api_server_pb::{
 		ChatMessageRequestType, GetChatMessageRequest, GetChatMessageResponse,

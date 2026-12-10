@@ -225,19 +225,20 @@ pub async fn discover_copilot_api_endpoint(token: &str, http: &dyn OAuthHttpClie
 	normalize_api_endpoint(&parsed.endpoints.api)
 }
 
-/// Cold boxed future for one bounded Copilot plan-endpoint probe.
+/// Cold boxed future for one bounded shaping exchange: a Copilot endpoint
+/// probe or a Devin user-JWT exchange.
 ///
 /// The allocation is quarantined behind this type and is constructed only on
 /// a positive need to perform network I/O after a memo-cache miss.
-pub struct CopilotProbeFuture<'a>(BoxFuture<'a, Option<ShapedCredential>>);
+pub struct ShapeProbeFuture<'a>(BoxFuture<'a, Option<ShapedCredential>>);
 
-impl<'a> CopilotProbeFuture<'a> {
-	const fn new(future: BoxFuture<'a, Option<ShapedCredential>>) -> Self {
+impl<'a> ShapeProbeFuture<'a> {
+	pub(super) const fn new(future: BoxFuture<'a, Option<ShapedCredential>>) -> Self {
 		Self(future)
 	}
 }
 
-impl Future for CopilotProbeFuture<'_> {
+impl Future for ShapeProbeFuture<'_> {
 	type Output = Option<ShapedCredential>;
 
 	fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -303,7 +304,7 @@ impl GithubCopilotShaper {
 				})));
 			}
 			let remaining = probe_duration(deadline);
-			return Either::Right(CopilotProbeFuture::new(
+			return Either::Right(ShapeProbeFuture::new(
 				async move {
 					let discovered = time::timeout(
 						remaining,
@@ -337,7 +338,7 @@ impl GithubCopilotShaper {
 			})));
 		}
 		let remaining = probe_duration(deadline);
-		Either::Right(CopilotProbeFuture::new(
+		Either::Right(ShapeProbeFuture::new(
 			async move {
 				let discovered =
 					time::timeout(remaining, discover_copilot_api_endpoint(token, self.http.as_ref()))

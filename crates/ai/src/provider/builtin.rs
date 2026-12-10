@@ -550,7 +550,7 @@ impl ProductionRouteComposer {
 	}
 }
 
-fn catalog_auth_for_route(
+pub(crate) fn catalog_auth_for_route(
 	route: &RouteDef,
 	auth: &omp_catalog::provider::AuthSpec,
 ) -> omp_catalog::provider::AuthSpec {
@@ -559,6 +559,13 @@ fn catalog_auth_for_route(
 		&& let Some(signing) = auth.signing.as_mut()
 	{
 		signing.service = sf!("bedrock-mantle");
+	}
+	if route.codec.as_str() == "devin" {
+		// Devin carries its credential in the sealed protobuf metadata, never in a
+		// header, so the route binds its Bearer lease through the sealed body.
+		auth.header_name = None;
+		auth.prefix = None;
+		auth.sealed_body = Some(omp_catalog::provider::SealedBodyPlacement::DevinMetadata);
 	}
 	auth
 }

@@ -1794,11 +1794,13 @@ defines `WorkerHello`, `RegisterTools`, `ToolDecl`, `ToolConstraint`,
 `SchemaConstraint`, `GrammarConstraint`, `GrammarSyntax`, `InvokeTool`,
 `CancelTool`, `ToolUpdate`, `ToolComplete`, `ToolAborted`, `Ping`, `Pong`,
 `ProtocolError`, `ProtocolErrorCode`, and the `HostFrame`/`WorkerFrame`
-envelopes as varint-length-delimited protobuf over stdio, with `request_id` 0
-reserved for hello, registration, and health traffic, nonzero ids unique per
-in-flight invocation, and a terminal `ToolComplete`/`ToolAborted` fusing the
-invocation stream
-(`crates/proto/proto/omp/toolhost/v1/toolhost.proto:9-18`, `:133-156`).
+envelopes. As a toolhost message contract these carry `request_id` 0 for
+hello, registration, and health traffic, nonzero ids unique per in-flight
+invocation, and a terminal `ToolComplete`/`ToolAborted` fusing the invocation
+stream (`crates/proto/proto/omp/toolhost/v1/toolhost.proto:9-18`, `:133-156`).
+The extension host's CONTROL frames are a 4-byte big-endian length followed by
+one JSON object `{kind, correlation, body}` on an inherited descriptor, not
+protobuf over stdio (ADR 0083).
 
 Two parts of this design are therefore already wired, and must be built on
 rather than reinvented:

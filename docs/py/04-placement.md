@@ -1771,8 +1771,8 @@ beside a real one is a wish rather than a design.** Two wire contracts already
 exist and neither is replaced here:
 
 - **`crates/proto/proto/omp/toolhost/v1/toolhost.proto`** is the host↔Python
-  tool-worker stdio protocol: varint-length-delimited protobuf, `request_id` 0
-  reserved for `WorkerHello`/`RegisterTools`/health, nonzero unique per in-flight
+  CONTROL message contract: length-prefixed JSON frames on an inherited descriptor
+  (not stdio), with `request_id` 0 reserved for `WorkerHello`/`RegisterTools`/health, nonzero unique per in-flight
   invocation, and a terminal `ToolComplete`/`ToolAborted` fusing the stream. It is
   *not* the placement transport, and the file says why: "Python workers receive only
   committed args; speculative `ArgText` never crosses this boundary"

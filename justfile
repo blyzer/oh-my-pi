@@ -48,10 +48,11 @@ fmt-check: fmt-check-rust proto-fmt-check
 fmt-check-rust:
     cargo fmt --all -- --check
 
-# Format every `.proto` schema under crates/proto in place (buf.yaml).
+# Format every `.proto` schema under crates/proto in place (buf.yaml), then regenerate the committed descriptor set (`proto-regen`) so a format change cannot leave the drift test red.
 [group('format & lint')]
 proto-fmt:
     cd crates/proto && buf format -w
+    {{ just_executable() }} proto-regen
 
 # Check `.proto` formatting under crates/proto without writing.
 [group('format & lint')]
@@ -67,6 +68,12 @@ proto-lint:
 [group('format & lint')]
 proto-breaking:
     buf breaking crates/proto --against '.git#branch=omp2,subdir=crates/proto'
+
+# Rewrite crates/proto/omp_descriptor_set.bin from crates/proto/proto, then re-run the drift check (ADR 0083 S1).
+[group('format & lint')]
+proto-regen:
+    cargo test -p omp-proto --locked --test descriptor_set -- --ignored --exact regenerate_descriptor_set
+    cargo test -p omp-proto --locked --test descriptor_set -- --exact descriptor_set_is_deterministic
 
 # Lint the Rust workspace with clippy (CI flags; own target dir so the
 # RUSTC_WORKSPACE_WRAPPER fingerprint never ping-pongs check/test artifacts).
@@ -150,6 +157,22 @@ remote-live-reapi:
     set -euo pipefail
     LIVE_REAPI_TESTS=1 scripts/remote-verify.sh remote-live-reapi-tests
 
+
+# Run the live delegated-route proof (crates/e2e/tests/p9_delegated_live.rs, ADR 0081 S3) on a
+# BuildBuddy Linux runner. It submits one real `echo` job through the production route, so it
+# spends runner time: run it only when the owner has authorised the spend. The runner keeps
+# BUILDBUDDY_API_KEY for this recipe only, as the host-held key the placement authority leases.
+[group('remote')]
+remote-live-delegated:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    LIVE_DELEGATED_TESTS=1 scripts/remote-verify.sh remote-live-delegated-tests
+
+# The body of `remote-live-delegated`: the #[ignore]d live test, with its output shown.
+[group('remote')]
+remote-live-delegated-tests:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Print every nextest result so remote test evidence includes its Summary line.
 [group('remote')]
@@ -316,6 +339,34 @@ check-minimal-caps:
 build:
     cargo build -p omp-app --bin omp --locked
 
+# ADR 0083 S3b: the Python client tests. OMP_DESCRIPTOR_SET names the descriptor set the generator reads; OMP_BIN names an omp built from this commit, without which the real-daemon and session-socket tests skip. PYTHON picks the CPython interpreter with grpclib installed.
+[group('python')]
+python-client-tests:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    py="${PYTHON:-python3}"
+    "$py" scripts/test_gen_python_client.py
+    "$py" clients/python/test_omp_hello.py
+    "$py" clients/python/test_omp_sessions.py
+    "$py" scripts/test_build_python_wheel.py
+
+# ADR 0083 S3b: `python-client-tests` on a BuildBuddy runner against a debug omp built from this checkout. The steps match the CI protobuf job.
+[group('remote')]
+remote-python-client-tests:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work="$(mktemp -d)"
+    cargo run --quiet --locked -p omp-proto --example descriptor_set -- "$work/descriptor-set.bin"
+    cargo build --quiet -p omp-app --bin omp --locked
+    target="$(cargo metadata --no-deps --format-version 1 --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+    export OMP_DESCRIPTOR_SET="$work/descriptor-set.bin"
+    export OMP_BIN="$target/debug/omp"
+    interpreter="$PWD/vendor/python/install/bin/python3.14td"
+    [ -x "$interpreter" ] || interpreter="$PWD/vendor/python/install/bin/python3.14t"
+    "$interpreter" -m venv "$work/venv"
+    "$work/venv/bin/python" -m pip install --quiet --only-binary :all: -r clients/python/requirements.txt
+    PYTHON="$work/venv/bin/python" just python-client-tests
+
 # Build the `omp` CLI/daemon binary (release profile; macOS needs vendored release Python + Homebrew LLD, see AGENTS.md "Embedded Python").
 [group('build & check')]
 build-release:
@@ -414,6 +465,7 @@ e2e-p9:
         --test p9_hot_reload_devices \
         --test p9_credential_placement \
         --test p9_delegated_route \
+        --test p9_delegated_live \
         --test p9_session_shell_isolation
 
 # Run proof P10: idempotent historical tool lift through live dispatch.
@@ -627,3 +679,8 @@ ci: fmt-check-rust clippy test e2e
 [group('remote')]
 measure-test-build label focus +pkgs:
     scripts/measure-test-build.sh {{ label }} {{ focus }} {{ pkgs }}
+
+# MEASUREMENT ONLY, not CI (ADR 0049 D3.7): cold `--timings` build and binary size of `omp` per feature set. Details: scripts/measure-feature-builds.sh.
+[group('remote')]
+measure-feature-builds:
+    scripts/measure-feature-builds.sh

@@ -66,7 +66,9 @@ use omp_envd::{
 use tokio::io::{AsyncWriteExt as _, stdout};
 
 use crate::{
-	acp_mode, adw_cmd, auth_broker_cmd, auth_cli, auth_gateway_cmd, bench_cmd, chat_cmd,
+	acp_mode, adw_cmd, anonymize_cmd,
+	anonymize_cmd::AnonymizeArgs,
+	auth_broker_cmd, auth_cli, auth_gateway_cmd, bench_cmd, chat_cmd,
 	chat_cmd::{ChatPresentation, ChatStart},
 	cleanse_cmd, complete_cmd,
 	complete_cmd::CompletionKind,
@@ -1124,6 +1126,8 @@ pub enum Command {
 	Print(PrintArgs),
 	/// Replay a durable session through the production transcript renderer.
 	Render(RenderArgs),
+	/// Write an anonymized archive of one session that is safe to share.
+	Anonymize(AnonymizeArgs),
 	/// Run the stateful newline-delimited JSON RPC server on standard I/O.
 	Rpc(RpcArgs),
 	/// Run RPC with retained UI frame support.
@@ -1512,6 +1516,7 @@ pub const COMMAND_REGISTRY: &[CommandSpec] = &[
 	CommandSpec { name: "chat", aliases: &["i", "launch"] },
 	CommandSpec { name: "print", aliases: &["p"] },
 	CommandSpec { name: "render", aliases: &[] },
+	CommandSpec { name: "anonymize", aliases: &[] },
 	CommandSpec { name: "infer", aliases: &[] },
 	CommandSpec { name: "rpc", aliases: &[] },
 	CommandSpec { name: "rpc-ui", aliases: &[] },
@@ -2186,6 +2191,11 @@ pub enum AuthCommand {
 	Login {
 		/// Target provider identifier.
 		provider: Str,
+		/// Login method (`api-key`, `oauth-pkce`, `oauth-device`,
+		/// `session-token`). Omitted: the provider's first OAuth method, else
+		/// its first method.
+		#[arg(long)]
+		method:   Option<Str>,
 	},
 	/// List non-secret account summaries.
 	List {
@@ -2675,6 +2685,7 @@ enum DispatchTarget {
 	Collab,
 	Print,
 	Render,
+	Anonymize,
 	Rpc,
 	RpcUi,
 	Acp,
@@ -2732,6 +2743,7 @@ const fn dispatch_target(command: Option<&Command>) -> DispatchTarget {
 		Some(Command::Commit(_)) => DispatchTarget::Commit,
 		Some(Command::Print(_)) => DispatchTarget::Print,
 		Some(Command::Render(_)) => DispatchTarget::Render,
+		Some(Command::Anonymize(_)) => DispatchTarget::Anonymize,
 		Some(Command::Rpc(_)) => DispatchTarget::Rpc,
 		Some(Command::RpcUi(_)) => DispatchTarget::RpcUi,
 		Some(Command::Acp(_)) => DispatchTarget::Acp,
@@ -3290,6 +3302,9 @@ async fn dispatch_with_input(cli: OmpCli, piped_input: Option<Str>) -> miette::R
 		},
 		Command::Render(args) => {
 			render_cmd::run(args, &omp_core::dirs::data_dir(None).into_diagnostic()?)
+		},
+		Command::Anonymize(args) => {
+			anonymize_cmd::run(args, &omp_core::dirs::data_dir(None).into_diagnostic()?)
 		},
 		Command::Rpc(mut args) => {
 			args.launch.extension_launch = launch_extensions;

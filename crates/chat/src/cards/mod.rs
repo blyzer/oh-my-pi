@@ -37,6 +37,7 @@ pub mod write;
 use std::{collections::BTreeMap, fmt::Write as _, sync::Arc, time::Duration};
 
 pub use generic::GenericCard;
+use generic::{compact_card, compact_named, first_line, last_line, pulse_named, pulse_row};
 use omp_core::{Str, StrMut, sf};
 use omp_dom::{Node, PropId};
 use omp_tool::{ArgPath, CallOutcome};
@@ -632,6 +633,24 @@ pub trait Card: Send + Sync {
 	/// Builds retained semantic markup for the current element state.
 	fn render(&self, el: &CardView<'_>, expanded: bool, ui: &UiContext) -> Component;
 
+	/// Two-row compact form: a title/status row and one line of the latest
+	/// output (ADR 0034, "Viewport geometry"). The default is the generic
+	/// card's: status glyph, [`Card::tool`], live elapsed badge, then the newest
+	/// output line. Never expanded.
+	///
+	/// Only blocks that change in place take this form (owner decision Q2):
+	/// tool cards, thinking and local commands. Assistant text never does; see
+	/// `BlockKind::takes_geometry_forms`. Nothing calls it yet.
+	fn render_compact(&self, el: &CardView<'_>, _ui: &UiContext) -> Component {
+		compact_named(self.tool(), el)
+	}
+
+	/// One-row pulse form: status glyph, [`Card::tool`] and the live elapsed
+	/// badge, nothing else. Same eligibility as [`Card::render_compact`].
+	fn render_pulse(&self, el: &CardView<'_>, _ui: &UiContext) -> Component {
+		pulse_named(self.tool(), el)
+	}
+
 	/// Describes the current card as a native TSP node when supported.
 	fn describe(&self, id: Str, view: &CardView<'_>) -> Option<omp_tui::tsp::wire::Node> {
 		let _ = (id, view);
@@ -757,6 +776,28 @@ impl CardRegistry {
 		} else {
 			dom! { <col>{card}{notices}</col> }.into_component()
 		}
+	}
+}
+
+impl CardRegistry {
+	/// Renders one tool's compact form (two rows), falling back to the generic
+	/// card.
+	#[must_use]
+	pub fn render_compact(&self, tool: &str, view: &CardView<'_>, ui: &UiContext) -> Component {
+		self
+			.cards
+			.get(tool)
+			.map_or_else(|| compact_named(tool, view), |card| card.render_compact(view, ui))
+	}
+
+	/// Renders one tool's pulse form (one row), falling back to the generic
+	/// card.
+	#[must_use]
+	pub fn render_pulse(&self, tool: &str, view: &CardView<'_>, ui: &UiContext) -> Component {
+		self
+			.cards
+			.get(tool)
+			.map_or_else(|| pulse_named(tool, view), |card| card.render_pulse(view, ui))
 	}
 }
 

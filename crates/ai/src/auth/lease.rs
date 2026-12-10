@@ -615,7 +615,7 @@ impl AppliedCredentials {
 			AuthSpec::SessionToken(super::spec::SessionTokenSpec {
 				placement: KeyPlacement::Body(_),
 				..
-			})
+			}) | AuthSpec::Bearer { placement: KeyPlacement::Body(_), .. }
 		)
 	}
 
@@ -655,7 +655,8 @@ impl AppliedCredentials {
 			AuthSpec::SessionToken(SpecSessionTokenSpec {
 				placement: KeyPlacement::Body(placement),
 				..
-			}) => *placement,
+			})
+			| AuthSpec::Bearer { placement: KeyPlacement::Body(placement), .. } => *placement,
 			_ => return Err(CredentialApplyError::RequiresSealedBody),
 		};
 		if template.placement() != placement {
@@ -1023,6 +1024,32 @@ mod tests {
 			sources:   vec![CredentialSourceSpec::Interactive],
 			placement: KeyPlacement::Body(BodyPlacement::DevinMetadata),
 		})
+	}
+
+	#[test]
+	fn bundled_devin_route_binds_a_stored_oauth_bearer_into_its_sealed_body() {
+		let catalog = omp_catalog::snapshot::Catalog::embedded();
+		let route = catalog
+			.routes()
+			.iter()
+			.find(|route| route.provider.as_str() == "devin")
+			.expect("bundled devin route");
+		let auth = catalog.auth_spec(&route.auth).expect("devin catalog auth");
+		let oauth = auth.oauth.as_ref().and_then(|id| catalog.oauth_spec(id));
+		let route_auth = crate::provider::builtin::catalog_auth_for_route(route, auth);
+		let runtime = AuthSpec::from_catalog(&route_auth, oauth, None).expect("devin runtime auth");
+		let lease = CredentialLease::bearer(
+			meta(),
+			omp_core::SecretString::from("stored-oauth-token".to_owned()),
+		);
+		let applied = lease
+			.prepare(&runtime, std::time::SystemTime::now())
+			.expect("a stored bearer prepares for the devin route");
+		let template =
+			SealedBodyTemplate::Devin(DevinSealedBody::Discovery(Bytes::from_static(&[0x0a, 0x00])));
+		applied
+			.finalize_sealed_body(template, &crate::codec::Cancellation::default(), 4096)
+			.expect("the devin sealed body binds a stored bearer");
 	}
 
 	#[test]

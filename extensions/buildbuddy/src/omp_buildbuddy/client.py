@@ -189,8 +189,8 @@ async def poll_run(
     """Call `poll` — get invocation status via `POST /api/v1/GetInvocation`.
 
     BuildBuddy's GetInvocation endpoint returns invocation metadata including
-    success status, duration, and exit code. Uses pagination via
-    `next_page_token` for log output.
+    success status, duration, and exit code. It has no page token (the log is
+    paged by GetLog), so the returned cursor is empty.
 
     Returns the execution state, output page, and next cursor.
     """
@@ -238,8 +238,9 @@ async def get_log(
 ) -> dict[str, Any]:
     """Call `get_log` — fetch invocation logs via `POST /api/v1/GetLog`.
 
-    BuildBuddy's GetLog endpoint returns log chunks for an invocation.
-    Logs are streamed live and can be fetched in parallel with the run.
+    BuildBuddy's GetLog endpoint returns one page of log text (see `_log_page`)
+    and the token of the next page. Logs are streamed live and can be fetched
+    in parallel with the run.
 
     Returns log output and the next page token for pagination.
     """
@@ -248,21 +249,25 @@ async def get_log(
         payload["page_token"] = cursor
 
     result = await _request("GetLog", payload=payload)
-
-    # BuildBuddy returns log chunks in the response
-    chunks = result.get("chunks", [])
-    output_parts = []
-    for chunk in chunks:
-        data = chunk.get("data", "")
-        if data:
-            output_parts.append(data)
-
-    next_cursor = result.get("next_page_token", "")
-
+    output, next_cursor = _log_page(result)
     return {
-        "output": "\n".join(output_parts),
+        "output": output,
         "nextCursor": next_cursor,
     }
+
+
+def _log_page(result: dict[str, Any]) -> tuple[str, str]:
+    """Return one GetLog page: its log text and the next page token.
+
+    BuildBuddy answers `{"log": {"contents": "<text>"}, "nextPageToken": "<token>"}`
+    (camelCase JSON, verified against a live invocation on 2026-12-09). Earlier
+    code read a `chunks` list and a `next_page_token` key, which BuildBuddy never
+    sends, so every log came back empty.
+    """
+    log = result.get("log")
+    contents = log.get("contents") if isinstance(log, dict) else None
+    token = result.get("nextPageToken") or result.get("next_page_token") or ""
+    return (contents if isinstance(contents, str) else ""), str(token)
 
 
 async def cancel_run(operation: str) -> dict[str, Any]:

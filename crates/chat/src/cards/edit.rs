@@ -6,8 +6,8 @@ use omp_tui::{IntoComponent as _, UiContext, dom, tsp::wire::Kind};
 use serde_json::{Map, Value};
 
 use super::{
-	Card, CardStatus, CardView, Component, elapsed_badge, file_link, path_language_icon, tsp_node,
-	tsp_prop, typed_fault, typed_input, typed_result,
+	Card, CardStatus, CardView, Component, compact_card, elapsed_badge, file_link, last_line,
+	path_language_icon, pulse_row, tsp_node, tsp_prop, typed_fault, typed_input, typed_result,
 };
 
 /// Card for `edit` calls.
@@ -20,6 +20,15 @@ impl Card for EditCard {
 
 	fn render(&self, view: &CardView<'_>, expanded: bool, ui: &UiContext) -> Component {
 		render_edit(view, expanded, false, ui)
+	}
+
+	fn render_compact(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		let (title, line) = compact_parts(view);
+		compact_card(view, title, line)
+	}
+
+	fn render_pulse(&self, view: &CardView<'_>, _ui: &UiContext) -> Component {
+		pulse_row(view, compact_parts(view).0)
 	}
 
 	fn describe(&self, id: Str, view: &CardView<'_>) -> Option<omp_tui::tsp::wire::Node> {
@@ -70,13 +79,7 @@ fn render_section(
 	expanded: bool,
 	ui: &UiContext,
 ) -> Component {
-	let input = string_at(args, "input").unwrap_or_default();
-	let source = section
-		.and_then(|v| string_at(v, "path"))
-		.or_else(|| string_at(args, "file_path"))
-		.or_else(|| string_at(args, "path"))
-		.or_else(|| hashline_path(input))
-		.unwrap_or_default();
+	let source = source_path(section, args);
 	let destination = section
 		.and_then(|v| string_at(v, "move_dest"))
 		.or_else(|| string_at(args, "rename"));
@@ -251,6 +254,45 @@ fn diff_stats(diff: &str) -> (u64, u64) {
 			(add, del)
 		}
 	})
+}
+
+/// Title and newest diff line of a compact or pulse edit card: the first
+/// section's path (or the file count of a multi-section transaction), and the
+/// last changed line, else the fault.
+fn compact_parts(view: &CardView<'_>) -> (Str, Option<Str>) {
+	let args = typed_input::<omp_tools::edit::Params>(view).unwrap_or(Value::Null);
+	let result = typed_result::<omp_tools::edit::Payload>(view).unwrap_or(Value::Null);
+	let sections = result
+		.get("sections")
+		.and_then(Value::as_array)
+		.map(Vec::as_slice)
+		.unwrap_or_default();
+	let section = sections.first();
+	let title = if sections.len() > 1 {
+		Str::from(format!("Edit {} files", sections.len()))
+	} else {
+		Str::from(format!("Edit: {}", source_path(section, &args)))
+	};
+	let diff = section
+		.and_then(|v| string_at(v, "diff"))
+		.or_else(|| string_at(&args, "previewDiff"))
+		.or_else(|| string_at(&args, "preview_diff"))
+		.unwrap_or_default();
+	let line = last_line(diff)
+		.or_else(|| typed_fault::<omp_tools::edit::Fault>(view))
+		.or_else(|| diag_text(view.diag));
+	(title, line)
+}
+
+/// The file an edit section describes: the settled section's path, else the
+/// streamed arguments' path, else the path of a hashline-style input.
+fn source_path<'a>(section: Option<&'a Value>, args: &'a Value) -> &'a str {
+	section
+		.and_then(|v| string_at(v, "path"))
+		.or_else(|| string_at(args, "file_path"))
+		.or_else(|| string_at(args, "path"))
+		.or_else(|| hashline_path(string_at(args, "input").unwrap_or_default()))
+		.unwrap_or_default()
 }
 
 fn string_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

@@ -128,4 +128,5 @@ fi
 # in crates/exec-reapi/tests/live_buildbuddy.rs can authenticate (see runner.sh).
 GIT_REPO_DEFAULT_BRANCH=$default_branch bb remote "${args[@]}" \
 	"--env=LIVE_REAPI_TESTS=${LIVE_REAPI_TESTS-}" \
+	"--env=LIVE_DELEGATED_TESTS=${LIVE_DELEGATED_TESTS-}" \
 	--script="$(<scripts/remote-verify-runner.sh)"

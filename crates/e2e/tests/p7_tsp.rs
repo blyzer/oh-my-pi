@@ -646,6 +646,45 @@ impl FakeTern {
 		out
 	}
 
+	/// Each thread of a chat that did not quit: its state, wait channel and
+	/// the syscall it is blocked in, from Linux `/proc`. Empty elsewhere.
+	fn thread_states(&self) -> String {
+		#[cfg(target_os = "linux")]
+		{
+			use std::fmt::Write as _;
+			let pid = self.child.id();
+			let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+				return format!("threads: /proc/{pid}/task is unreadable");
+			};
+			let mut out = format!("threads of chat pid {pid}:\n");
+			for entry in entries.flatten() {
+				let base = entry.path();
+				let read = |name: &str| std::fs::read_to_string(base.join(name)).unwrap_or_default();
+				// `stat` is `tid (comm) S ...`: the state follows the last `)`.
+				let state = read("stat")
+					.rsplit(')')
+					.next()
+					.and_then(|rest| rest.split_whitespace().next())
+					.unwrap_or("?")
+					.to_owned();
+				let _ = writeln!(
+					out,
+					"tid={} comm={} state={} wchan={} syscall={}",
+					entry.file_name().to_string_lossy(),
+					read("comm").trim(),
+					state,
+					read("wchan").trim(),
+					read("syscall").trim()
+				);
+			}
+			out
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			String::new()
+		}
+	}
+
 	/// Quits the chat with the two-press `C-c` and returns the exit evidence.
 	fn quit(self) -> Quit {
 		self.write(b"\x03\x03");
@@ -661,7 +700,12 @@ impl FakeTern {
 			if let Some(status) = self.child.try_wait().expect("poll chat") {
 				break status;
 			}
-			assert!(Instant::now() < deadline, "chat did not quit\n{}", self.report());
+			assert!(
+				Instant::now() < deadline,
+				"chat did not quit\n{}\n{}",
+				self.report(),
+				self.thread_states()
+			);
 		};
 		self.settle(Duration::from_millis(300));
 		let mut stdout = String::new();

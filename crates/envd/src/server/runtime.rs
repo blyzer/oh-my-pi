@@ -329,6 +329,10 @@ pub(in crate::server) async fn rehost_document_authority(
 	Ok(authority)
 }
 
+/// Bounded wait for a stale-build owner to drain (DA7), in production.
+#[cfg(unix)]
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[cfg(unix)]
 pub(in crate::server) async fn connect_or_start_docserver(
 	root: &Path,
@@ -339,11 +343,37 @@ pub(in crate::server) async fn connect_or_start_docserver(
 	config: DocumentConfigInputs,
 	server_build: Str,
 ) -> Result<(DocumentHost, Option<DocumentAuthority>), EnvdError> {
-	const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+	connect_or_start_docserver_with_handoff(
+		root,
+		socket,
+		connections,
+		require_ownership,
+		lsp,
+		config,
+		server_build,
+		HANDOFF_TIMEOUT,
+	)
+	.await
+}
+
+/// Same as [`connect_or_start_docserver`], with the stale-owner handoff bound
+/// given by the caller.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::server) async fn connect_or_start_docserver_with_handoff(
+	root: &Path,
+	socket: &Path,
+	connections: Option<watch::Sender<usize>>,
+	require_ownership: bool,
+	lsp: crate::docserver::NativeLspOptions,
+	config: DocumentConfigInputs,
+	server_build: Str,
+	handoff_timeout: Duration,
+) -> Result<(DocumentHost, Option<DocumentAuthority>), EnvdError> {
 	const RETRY_STEP: Duration = Duration::from_millis(50);
 	const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-	let handoff_deadline = Instant::now() + HANDOFF_TIMEOUT;
+	let handoff_deadline = Instant::now() + handoff_timeout;
 	'connect_or_serve: loop {
 		if let Ok(stream) = UnixStream::connect(socket).await {
 			if require_ownership {

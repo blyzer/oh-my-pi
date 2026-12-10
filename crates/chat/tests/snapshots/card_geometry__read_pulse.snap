@@ -1,0 +1,10 @@
+---
+source: crates/chat/tests/card_geometry.rs
+expression: "at_widths(&registry, \"read\", &view, Form::Pulse)"
+---
+── width 28 ──
+ • Read crates/chat/src/ca…
+── width 56 ──
+ • Read crates/chat/src/cards/bash.rs
+── width 96 ──
+ • Read crates/chat/src/cards/bash.rs

@@ -75,7 +75,9 @@ pub use error::{
 	Unplaceable, fallback_eligible,
 };
 pub use handle::{ReattachHandle, ReattachSchema, ResumeSupport};
-pub use host::{ExecError, ExecEvent, ExecHost, ExecRun, IdentityError, LeaseError, StoreError};
+pub use host::{
+	ExecError, ExecEvent, ExecHost, ExecRun, IdentityError, LeaseError, ReadinessFault, StoreError,
+};
 pub use ids::{BackendId, CacheName, ExecutionId, ToolchainId};
 pub use place::{Placement, admit, place};
 pub use platform::{

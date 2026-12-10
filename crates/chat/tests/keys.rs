@@ -30,7 +30,6 @@ use omp_tui::{
 	Chord, Frame, InputDecoder, InputEvent, Key, KeyEvent, Mods, Mouse, MouseButton, MouseReport,
 	Size, UiContext,
 	paste::{Clipboard, ClipboardRead, ClipboardReadOutcome, ClipboardWriteOutcome},
-	slots::ResizePolicy,
 };
 use tempfile::tempdir;
 use test_support::ScratchSession;
@@ -102,7 +101,6 @@ fn harness(mut session: ScratchSession) -> Harness {
 			con: Arc::clone(&con),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),

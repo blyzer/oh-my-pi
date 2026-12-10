@@ -3,6 +3,7 @@
 //! Journal-first production composition for OMP application modes.
 
 pub mod adw;
+pub mod anonymize_export;
 pub mod auth_backend;
 pub mod auth_flow;
 pub mod bridges;
@@ -10,6 +11,7 @@ pub mod cfg;
 pub mod cleanse;
 pub mod collab;
 pub mod commit;
+pub mod completion_probe;
 pub mod compress;
 pub mod consult;
 pub mod control_visibility;

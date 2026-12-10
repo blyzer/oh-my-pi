@@ -699,3 +699,6 @@ async fn consult_child_is_read_only_and_never_opens_the_source_for_write() {
 		"source journal unchanged after full turn"
 	);
 }
+
+#[cfg(test)]
+mod probe_copy;

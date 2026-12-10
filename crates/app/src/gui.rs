@@ -723,7 +723,7 @@ mod tests {
 		HostOptions, ModelBadge, NativeHost, overlays::NoServices, welcome::WelcomeFacts,
 	};
 	use omp_core::Str;
-	use omp_tui::{Dim, Notification, OverlayOptions, Size, UiContext, debug, slots::ResizePolicy};
+	use omp_tui::{Dim, Notification, OverlayOptions, Size, UiContext, debug};
 	use tempfile::tempdir;
 
 	use super::{Effect, GuiDebug, GuiScene, NativeEffect, deliver_notifications, native_debug_op};
@@ -761,7 +761,6 @@ mod tests {
 						efforts:     Vec::new(),
 					}],
 					cycle: Vec::new(),
-					resize_policy: ResizePolicy::Rebuild,
 					model: ModelBadge::from_identifier("test/model"),
 					project: scratch,
 					welcome: WelcomeFacts::default(),

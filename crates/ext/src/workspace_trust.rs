@@ -38,6 +38,7 @@ use std::{
 };
 
 use jiff::Timestamp;
+pub use omp_core::workspace_trust::WorkspaceTrust;
 use omp_core::{Hash32, Hash32ParseError, Str, project_file::ProjectFileError, sf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use strum::{Display, EnumDiscriminants, EnumString, IntoStaticStr};
@@ -45,35 +46,6 @@ use thiserror::Error;
 
 use self::inventory::BudgetLimit;
 use crate::{plugin_command::PluginId, trust::GrantDuration};
-
-/// Whether a workspace's project-sourced inputs load with the operator's
-/// authority.
-///
-/// The host supplies this from [`evaluate`]; it is never a convar, so a
-/// project cannot raise its own trust.
-#[derive(
-	Clone,
-	Copy,
-	Debug,
-	Default,
-	Display,
-	EnumString,
-	Eq,
-	Hash,
-	IntoStaticStr,
-	PartialEq,
-	Serialize,
-	Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum WorkspaceTrust {
-	/// Project-sourced inputs are withheld (fail closed).
-	#[default]
-	Untrusted,
-	/// Project-sourced inputs load with the operator's authority.
-	Trusted,
-}
 
 /// The operator channel that recorded a workspace trust row.
 #[derive(

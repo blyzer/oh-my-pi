@@ -33,6 +33,7 @@ use super::{
 	spawn::SpawnError,
 	workpool::{WorkpoolProducer, WorkpoolProducerError, WorkpoolReceipt, WorkpoolRegistry},
 };
+use crate::completion_probe::Estimate;
 
 /// Reads the latest durable pool snapshot from a live or replayed session.
 ///
@@ -94,6 +95,57 @@ impl SessionMutator {
 			},
 		}
 	}
+
+	/// Whether job `id` still reads `running` in the parent tree (ADR 0056 P3).
+	pub(super) async fn job_running(
+		&self,
+		cancel: &CancellationToken,
+		id: &str,
+	) -> Result<bool, WorkpoolSchedulerError> {
+		let id = id.to_owned();
+		self
+			.mutate(cancel, move |parent| Ok(running(parent, &id)))
+			.await
+	}
+
+	/// Records one completion estimate on a running job (ADR 0056 P3). Returns
+	/// `false` and writes nothing once the job has settled.
+	pub(super) async fn record_estimate(
+		&self,
+		cancel: &CancellationToken,
+		id: &str,
+		estimate: &Estimate,
+	) -> Result<bool, WorkpoolSchedulerError> {
+		let id = id.to_owned();
+		let estimate = estimate.clone();
+		self
+			.mutate(cancel, move |parent| {
+				if !running(parent, &id) {
+					return Ok(false);
+				}
+				let handle = job_handle(parent, &id).ok_or(WorkpoolSchedulerError::MissingJobs)?;
+				let cause = parent
+					.head()
+					.ok_or(WorkpoolSchedulerError::MissingParentHead)?;
+				parent.patch(jobs::set_estimate(
+					cause,
+					handle,
+					estimate.pct,
+					estimate.stage,
+					estimate.watch,
+				))?;
+				Ok(true)
+			})
+			.await
+	}
+}
+
+fn running(session: &Session, id: &str) -> bool {
+	job_handle(session, id)
+		.and_then(|handle| session.dom().get(handle))
+		.and_then(|node| node.prop(&PropKey::from(PropId::Status)))
+		.and_then(Value::as_str)
+		== Some("running")
 }
 
 /// Live scheduling policy. Reading the limit at each dispatch lets convar

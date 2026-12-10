@@ -9,8 +9,9 @@
 set -euo pipefail
 # bb remote exports these to every process of the run (ADR 0040, Part H.2); drop them first.
 # Exception: LIVE_REAPI_TESTS=1 preserves BUILDBUDDY_API_KEY so the live gRPC tests in
-# crates/exec-reapi/tests/live_buildbuddy.rs can authenticate against BuildBuddy.
-if [ "${LIVE_REAPI_TESTS-}" = "1" ]; then
+# crates/exec-reapi/tests/live_buildbuddy.rs can authenticate against BuildBuddy, and
+# LIVE_DELEGATED_TESTS=1 does the same for crates/e2e/tests/p9_delegated_live.rs (ADR 0081, S3).
+if [ "${LIVE_REAPI_TESTS-}" = "1" ] || [ "${LIVE_DELEGATED_TESTS-}" = "1" ]; then
 	export BUILDBUDDY_API_KEY
 	unset REPO_TOKEN REPO_USER
 else

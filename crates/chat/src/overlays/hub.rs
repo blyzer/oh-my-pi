@@ -106,6 +106,8 @@ pub struct JobRow {
 	pub started_ms: Option<u64>,
 	/// Detached tool payload (JSON text).
 	pub data:       Option<Str>,
+	/// Completion estimate the probe recorded on this job, if any (ADR 0056 P3).
+	pub estimate:   Option<omp_session::components::jobs::JobEstimate>,
 }
 
 /// Reads every `<subagent>`/`<job>` under `<meta><jobs>`.
@@ -129,6 +131,7 @@ pub fn job_rows(dom: &Dom) -> Vec<JobRow> {
 			agent:      custom_text(node, "agent"),
 			model:      prop_text(node, PropId::Model),
 			started_ms: custom_text(node, "started").and_then(|text| text.parse().ok()),
+			estimate:   omp_session::components::jobs::estimate(node),
 			data:       node
 				.prop(&PropId::Data.into())
 				.and_then(|value| match value {
@@ -746,6 +749,15 @@ impl AgentHub {
 			.then(|| job.model.as_deref())
 			.flatten()
 			.map(resolved_model_badge);
+		let estimate = job
+			.estimate
+			.as_ref()
+			.filter(|_| job.status.as_str() == "running")
+			.map(|estimate| sf!("{}%", estimate.pct));
+		let model = match (estimate, model) {
+			(Some(estimate), Some(model)) => Some(sf!("{estimate} {model}")),
+			(estimate, model) => estimate.or(model),
+		};
 		match self.view {
 			View::Roster => {
 				let id = sf!("{:width$}", job.id.as_str(), width = id_width);
@@ -854,6 +866,24 @@ impl AgentHub {
 			dom! { <row><pre fg=muted>{"elapsed  "}</pre><text truncate>{elapsed}</text></row> }
 				.into_component(),
 		);
+		if let Some(estimate) = job
+			.estimate
+			.as_ref()
+			.filter(|_| job.status.as_str() == "running")
+		{
+			let progress = sf!("{}% · {}", estimate.pct, estimate.stage);
+			lines.push(
+				dom! { <row><pre fg=muted>{"estimate "}</pre><text truncate>{progress}</text></row> }
+					.into_component(),
+			);
+			if !estimate.watch.as_str().is_empty() {
+				let watch = estimate.watch.clone();
+				lines.push(
+					dom! { <row><pre fg=muted>{"watch    "}</pre><text truncate>{watch}</text></row> }
+						.into_component(),
+				);
+			}
+		}
 		if let Some(data) = &job.data {
 			lines.push(dom! { <text>{" "}</text> }.into_component());
 			lines.push(dom! { <text bold fg=accent>{"Data"}</text> }.into_component());
@@ -2198,6 +2228,7 @@ mod tests {
 			agent:      Some(Str::new_static("task")),
 			model:      None,
 			started_ms: Some(epoch_ms()),
+			estimate:   None,
 			data:       None,
 		}
 	}

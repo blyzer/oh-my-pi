@@ -25,7 +25,7 @@ use nix::errno::Errno;
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{ApprovalRoute, ApprovalScope, ApprovalSpec, TicketState};
 use omp_core::{Hash32, Str, sf};
-use omp_exec::{ExecError, ExecEvent, IdentityError, LeaseError};
+use omp_exec::{ExecError, ExecEvent, IdentityError, LeaseError, ReadinessFault};
 use omp_journal::blob::{BlobStage, BlobStore};
 use omp_proto::{
 	bounds::{FRAME_MAX_BYTES, FrameBoundsError, validate_worker_frame},
@@ -81,7 +81,6 @@ use super::{
 	reflection_relay::OwnedReflection,
 	sandbox_proxy::{BrokerDenial, EgressGrants},
 };
-use crate::fault;
 
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
@@ -592,7 +591,9 @@ impl ExecHost {
 				tracing::warn!(%source, "sandbox unavailable; commands run unsandboxed under approval");
 				Ok(None)
 			},
-			Err(source) => Err(ExecError::Sandbox { mode: settings.mode.into(), source }),
+			Err(source) => {
+				Err(ExecError::Sandbox { mode: settings.mode.into(), source: Box::new(source) })
+			},
 		}
 	}
 
@@ -1130,7 +1131,7 @@ impl ExecHost {
 		let source = request
 			.source
 			.take()
-			.ok_or_else(|| ExecError::Shell(sf!("missing script")))?;
+			.ok_or_else(|| ExecError::MissingShellInput { input: "script" })?;
 		let environment = take_run_environment(&mut request)?;
 		let github_targets = admission::bash_ir(
 			"bash",
@@ -1288,7 +1289,7 @@ impl ExecHost {
 		let ready = request.ready;
 		let spec = request
 			.spec
-			.ok_or_else(|| ExecError::Shell(sf!("missing process spec")))?;
+			.ok_or_else(|| ExecError::MissingShellInput { input: "process spec" })?;
 		let timeout = timeout.or_else(|| {
 			spec
 				.timeout_ms
@@ -1499,7 +1500,7 @@ impl ExecHost {
 		let source = spec
 			.source
 			.as_ref()
-			.ok_or_else(|| ExecError::Shell(sf!("missing process script")))?
+			.ok_or_else(|| ExecError::MissingShellInput { input: "process script" })?
 			.text
 			.clone();
 		let cwd = cwd_from_uri(&spec.cwd_uri)?.map_or_else(env::current_dir, Ok)?;
@@ -3377,7 +3378,10 @@ impl OutputCapture {
 			omp_tool::OutputRequest::Complete => (COMPLETE_OUTPUT_BYTES, COMPLETE_OUTPUT_FRAMES),
 		};
 		Ok(Self {
-			stage: store.map(BlobStore::begin_put).transpose()?,
+			stage: store
+				.map(BlobStore::begin_put)
+				.transpose()
+				.map_err(|source| ExecError::OutputStore(Box::new(source)))?,
 			request,
 			inline_limit,
 			frame_limit,
@@ -3903,8 +3907,8 @@ async fn wait_ready_probe(process: Arc<NamedProcess>, probe: ReadyProbe) -> Resu
 	let timeout = Duration::from_millis(probe.timeout_ms);
 	match probe.probe {
 		Some(ready_probe::Probe::Log(log)) => {
-			let pattern =
-				Regex::new(&log.pattern).map_err(|error| ExecError::Readiness(fault(error)))?;
+			let pattern = Regex::new(&log.pattern)
+				.map_err(|error| ExecError::Readiness(ReadinessFault::Pattern(Box::new(error))))?;
 			let (backlog, events) = readiness_events(&process);
 			let wait = async {
 				let mut output = Vec::new();
@@ -3927,28 +3931,24 @@ async fn wait_ready_probe(process: Arc<NamedProcess>, probe: ReadyProbe) -> Resu
 							}
 						},
 						ProcessEvent::State(info) if process_state_is_terminal(info.state) => {
-							return Err(ExecError::Readiness(sf!(
-								"process exited before its log probe passed",
-							)));
+							return Err(ExecError::Readiness(ReadinessFault::LogProcessExited));
 						},
 						_ => {},
 					}
 				}
-				Err(ExecError::Readiness(sf!("process output closed before its log probe passed",)))
+				Err(ExecError::Readiness(ReadinessFault::LogOutputClosed))
 			};
 			time::timeout(timeout, wait)
 				.await
-				.map_err(|_| ExecError::Readiness(sf!("log probe timed out")))?
+				.map_err(|_| ExecError::Readiness(ReadinessFault::LogTimedOut))?
 		},
 		Some(ready_probe::Probe::Tcp(tcp)) => {
 			let port = u16::try_from(tcp.port)
-				.map_err(|_| ExecError::Readiness(sf!("TCP probe port is out of range")))?;
+				.map_err(|_| ExecError::Readiness(ReadinessFault::TcpPortOutOfRange))?;
 			let wait = async {
 				loop {
 					if process.control.finished.load(Ordering::Acquire) {
-						return Err(ExecError::Readiness(sf!(
-							"process exited before its TCP probe passed",
-						)));
+						return Err(ExecError::Readiness(ReadinessFault::TcpProcessExited));
 					}
 					if TcpStream::connect((tcp.host.as_str(), port)).await.is_ok() {
 						record_tcp_ready(&process, &tcp.host, tcp.port);
@@ -3959,7 +3959,7 @@ async fn wait_ready_probe(process: Arc<NamedProcess>, probe: ReadyProbe) -> Resu
 			};
 			time::timeout(timeout, wait)
 				.await
-				.map_err(|_| ExecError::Readiness(sf!("TCP probe timed out")))?
+				.map_err(|_| ExecError::Readiness(ReadinessFault::TcpTimedOut))?
 		},
 		Some(ready_probe::Probe::Ping(ping)) => {
 			let (_, events) = readiness_events(&process);
@@ -3987,20 +3987,18 @@ async fn wait_ready_probe(process: Arc<NamedProcess>, probe: ReadyProbe) -> Resu
 							}
 						},
 						ProcessEvent::State(info) if process_state_is_terminal(info.state) => {
-							return Err(ExecError::Readiness(sf!(
-								"process exited before its Ping probe passed",
-							)));
+							return Err(ExecError::Readiness(ReadinessFault::PingProcessExited));
 						},
 						_ => {},
 					}
 				}
-				Err(ExecError::Readiness(sf!("process output closed before its Ping probe passed",)))
+				Err(ExecError::Readiness(ReadinessFault::PingOutputClosed))
 			};
 			time::timeout(timeout, wait)
 				.await
-				.map_err(|_| ExecError::Readiness(sf!("Ping probe timed out")))?
+				.map_err(|_| ExecError::Readiness(ReadinessFault::PingTimedOut))?
 		},
-		None => Err(ExecError::Readiness(sf!("readiness probe has no kind"))),
+		None => Err(ExecError::Readiness(ReadinessFault::NoKind)),
 	}
 }
 
@@ -4075,7 +4073,7 @@ fn take_worker_frame(buffer: &mut BytesMut) -> Result<Option<WorkerFrame>, ExecE
 	let mut prefix = None;
 	for (index, byte) in buffer.iter().copied().take(10).enumerate() {
 		if index == 9 && byte > 1 {
-			return Err(ExecError::Readiness(sf!("Ping probe received an invalid frame length",)));
+			return Err(ExecError::Readiness(ReadinessFault::PingInvalidFrameLength));
 		}
 		length |= u64::from(byte & 0x7f) << (index * 7);
 		if byte & 0x80 == 0 {
@@ -4085,12 +4083,12 @@ fn take_worker_frame(buffer: &mut BytesMut) -> Result<Option<WorkerFrame>, ExecE
 	}
 	let Some(prefix) = prefix else {
 		if buffer.len() >= 10 {
-			return Err(ExecError::Readiness(sf!("Ping probe received an invalid frame length",)));
+			return Err(ExecError::Readiness(ReadinessFault::PingInvalidFrameLength));
 		}
 		return Ok(None);
 	};
 	let length = usize::try_from(length)
-		.map_err(|_| ExecError::Readiness(sf!("Ping probe frame is too large")))?;
+		.map_err(|_| ExecError::Readiness(ReadinessFault::PingFrameTooLarge))?;
 	// Reject an oversized declaration before waiting for it: otherwise a
 	// process declaring a huge length makes the caller buffer its output
 	// without bound while this returns `None`.
@@ -4101,7 +4099,7 @@ fn take_worker_frame(buffer: &mut BytesMut) -> Result<Option<WorkerFrame>, ExecE
 	}
 	let total = prefix
 		.checked_add(length)
-		.ok_or_else(|| ExecError::Readiness(sf!("Ping probe frame length overflow")))?;
+		.ok_or_else(|| ExecError::Readiness(ReadinessFault::PingFrameLengthOverflow))?;
 	if buffer.len() < total {
 		return Ok(None);
 	}
@@ -4491,7 +4489,7 @@ fn clamp_u16(value: u32) -> u16 {
 }
 
 fn shell_error(error: omp_shell::Error) -> ExecError {
-	ExecError::Shell(Str::from(error.to_string()))
+	ExecError::Shell(Box::new(error))
 }
 
 fn errno_io(error: Errno) -> ExecError {

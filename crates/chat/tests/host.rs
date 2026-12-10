@@ -17,7 +17,7 @@ use omp_chat::{
 };
 use omp_dom::{Dom, Event, KnownTag, PropId, Tag};
 use omp_session::{ComponentRegistry, Session};
-use omp_tui::{Key, Mods, Mouse, MouseButton, MouseReport, Size, UiContext, slots::ResizePolicy};
+use omp_tui::{Key, Mods, Mouse, MouseButton, MouseReport, Size, UiContext};
 use tempfile::tempdir;
 use test_support::ScratchSession;
 
@@ -93,7 +93,6 @@ fn terminal_and_native_project_the_same_detached_snapshot() {
 			con: Arc::new(omp_con::Ctx::new()),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			model: omp_chat::ModelBadge::from_identifier("test/model"),
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
@@ -216,7 +215,6 @@ fn approval_host(session: &mut Session) -> (NativeHost, flume::Receiver<HostComm
 			con: Arc::new(omp_con::Ctx::new()),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -331,7 +329,6 @@ fn bound_host_with_session(
 			con,
 			models,
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -453,7 +450,6 @@ fn empty_host_with_ctx(resuming: bool, quiet: bool) -> (NativeHost, Arc<omp_con:
 			con: Arc::clone(&con),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			model: omp_chat::ModelBadge::from_identifier("test/model"),
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
@@ -504,7 +500,6 @@ fn dropping_terminal_host_requests_controller_teardown_exactly_once() {
 		con: Arc::new(omp_con::Ctx::new()),
 		models: Vec::new(),
 		cycle: Vec::new(),
-		resize_policy: ResizePolicy::Rebuild,
 		model: omp_chat::ModelBadge::from_identifier("test/model"),
 		project: std::path::PathBuf::new(),
 		welcome: omp_chat::welcome::WelcomeFacts::default(),
@@ -542,7 +537,6 @@ fn dropping_native_host_requests_controller_teardown_exactly_once() {
 			con: Arc::new(omp_con::Ctx::new()),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			model: omp_chat::ModelBadge::from_identifier("test/model"),
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
@@ -609,7 +603,6 @@ fn fixture_host(resuming: bool) -> NativeHost {
 			con: Arc::new(omp_con::Ctx::new()),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -677,7 +670,6 @@ fn host_with_services(
 			con: Arc::new(omp_con::Ctx::new()),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -902,7 +894,6 @@ fn saving_host(
 			con: Arc::clone(&con),
 			models,
 			cycle: vec![("default".into(), "test/model".into(), None)],
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -990,7 +981,6 @@ fn model_picker_fills_the_screen_assigns_roles_and_accepts_a_replaced_roster() {
 			con: Arc::clone(&con),
 			models: vec![row("test/model", &[]), other.clone()],
 			cycle: vec![("default".into(), "test/model".into(), None)],
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -1170,7 +1160,6 @@ fn durable_history_seeds_up_down_and_records_accepted_submissions() {
 			con: Arc::new(omp_con::Ctx::new()),
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::from("/project"),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),
@@ -1244,7 +1233,6 @@ fn kernel_host()
 			con,
 			models: Vec::new(),
 			cycle: Vec::new(),
-			resize_policy: ResizePolicy::Rebuild,
 			project: std::path::PathBuf::new(),
 			welcome: omp_chat::welcome::WelcomeFacts::default(),
 			ui: UiContext::default(),

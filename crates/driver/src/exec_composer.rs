@@ -179,6 +179,12 @@ pub enum RemoteError {
 		 set"
 	)]
 	CachePolicyConflict,
+	/// A reattach handle names the delegated backend, which declares no resume.
+	#[error("the reattach handle names delegated backend {backend}, which declares no resume")]
+	DelegatedHandle {
+		/// The delegated backend the handle names.
+		backend: BackendId,
+	},
 	/// A reattach handle names a backend generic execution does not compose.
 	#[error("the reattach handle names backend {backend}, which generic execution does not compose")]
 	UnknownBackend {
@@ -399,6 +405,11 @@ pub struct PreparedExecution {
 }
 
 const BACKEND_NAME: &str = "remote";
+/// The backend id a delegated backend's handles carry. It is distinct from
+/// [`BACKEND_NAME`] so `omp jobs attach` can tell a delegated handle from a
+/// REAPI one: a delegated handle is refused, and a stored REAPI handle still
+/// resumes.
+const DELEGATED_BACKEND_NAME: &str = "remote-delegated";
 const INSTANCE: &str = "";
 
 /// A backend connected to either REAPI or a delegated extension.
@@ -833,8 +844,11 @@ impl ExecutionSettings {
 		if let Some(parent) = self.delegate(parents) {
 			// The credential is not handed on: the extension's HTTP requests name
 			// the provider and the host places the header at egress (ADR 0075 S4).
-			let backend =
-				DelegatedBackend::new(environment, BackendId::new_static(BACKEND_NAME), parent);
+			let backend = DelegatedBackend::new(
+				environment,
+				BackendId::new_static(DELEGATED_BACKEND_NAME),
+				parent,
+			);
 			return Ok(ComposedBackend::Delegated(backend));
 		}
 		let credential = credential.ok_or(RemoteError::MissingCredential)?;
@@ -937,6 +951,9 @@ impl ResumeConnection {
 		cancel: &CancellationToken,
 	) -> Result<Self, RemoteError> {
 		settings.require_accepted()?;
+		if handle.backend.as_str() == DELEGATED_BACKEND_NAME {
+			return Err(RemoteError::DelegatedHandle { backend: handle.backend.clone() });
+		}
 		if handle.backend.as_str() != BACKEND_NAME {
 			return Err(RemoteError::UnknownBackend { backend: handle.backend.clone() });
 		}
@@ -1170,6 +1187,30 @@ mod tests {
 		assert_eq!(config.cache, CachePolicy::Read);
 		assert!(config.platform_properties.is_empty());
 		assert!(config.toolchains.is_empty());
+	}
+
+	#[tokio::test]
+	async fn resume_refuses_a_delegated_handle_with_a_typed_error() {
+		let settings = ExecutionSettings::generic(&context("grpcs://example.com")).unwrap();
+		let handle = ReattachHandle::new(
+			BackendId::new_static(DELEGATED_BACKEND_NAME),
+			Str::new_static("operations/1"),
+			omp_exec::ExecutionId::new_static("exec-1"),
+		);
+		let missing = Path::new("/nonexistent/omp-resume");
+		let opened = ResumeConnection::open(
+			&settings,
+			&handle,
+			Arc::new(Ctx::new()),
+			missing,
+			missing,
+			&CancellationToken::new(),
+		)
+		.await;
+		assert!(matches!(
+			&opened,
+			Err(RemoteError::DelegatedHandle { backend }) if backend.as_str() == DELEGATED_BACKEND_NAME
+		));
 	}
 
 	#[tokio::test]

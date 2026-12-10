@@ -163,10 +163,16 @@ pub enum ExecError {
 	},
 	/// The shell engine rejected the requested operation.
 	#[error("shell execution failed: {0}")]
-	Shell(Str),
+	Shell(Box<dyn std::error::Error + Send + Sync>),
+	/// A shell request omitted a required input.
+	#[error("shell execution failed: missing {input}")]
+	MissingShellInput {
+		/// The input the request left out.
+		input: &'static str,
+	},
 	/// A named-process readiness probe was invalid or did not pass.
 	#[error("process readiness failed: {0}")]
-	Readiness(Str),
+	Readiness(ReadinessFault),
 	/// A readiness-probe reply frame failed the protobuf preflight, so it was
 	/// not decoded.
 	#[error("readiness probe reply frame rejected before decoding")]
@@ -191,7 +197,7 @@ pub enum ExecError {
 	SessionClosed,
 	/// Shell output could not enter the content-addressed artifact store.
 	#[error(transparent)]
-	OutputStore(#[from] omp_journal::blob::Error),
+	OutputStore(Box<dyn std::error::Error + Send + Sync>),
 	/// A named process used an invalid durable name.
 	#[error("process name must be 1-48 ASCII letters, digits, dot, underscore, or hyphen")]
 	InvalidProcessName,
@@ -212,9 +218,10 @@ pub enum ExecError {
 	Sandbox {
 		/// Requested user-facing posture.
 		mode:   &'static str,
-		/// Typed sandbox compiler failure.
+		/// Sandbox compiler failure, kept opaque so omp-exec does not depend on
+		/// omp-sandbox.
 		#[source]
-		source: omp_sandbox::SandboxError,
+		source: Box<dyn std::error::Error + Send + Sync>,
 	},
 }
 
@@ -276,4 +283,51 @@ pub trait ExecHost: Clone + Send + Sync + 'static {
 
 	/// Closes a session and the shell-owned background jobs it still holds.
 	fn close_session(&self, session: &[u8]) -> Result<CloseSessionResponse, ExecError>;
+}
+
+/// Why a named-process readiness probe was invalid or did not pass.
+#[derive(Debug, Error)]
+pub enum ReadinessFault {
+	/// The readiness log pattern did not compile.
+	#[error("{0}")]
+	Pattern(Box<dyn std::error::Error + Send + Sync>),
+	/// The process exited before its log probe matched.
+	#[error("process exited before its log probe passed")]
+	LogProcessExited,
+	/// The process output closed before its log probe matched.
+	#[error("process output closed before its log probe passed")]
+	LogOutputClosed,
+	/// The log probe did not match within its deadline.
+	#[error("log probe timed out")]
+	LogTimedOut,
+	/// The process exited before its TCP probe connected.
+	#[error("process exited before its TCP probe passed")]
+	TcpProcessExited,
+	/// The TCP probe port is not a valid port number.
+	#[error("TCP probe port is out of range")]
+	TcpPortOutOfRange,
+	/// The TCP probe did not connect within its deadline.
+	#[error("TCP probe timed out")]
+	TcpTimedOut,
+	/// The process exited before its Ping probe answered.
+	#[error("process exited before its Ping probe passed")]
+	PingProcessExited,
+	/// The process output closed before its Ping probe answered.
+	#[error("process output closed before its Ping probe passed")]
+	PingOutputClosed,
+	/// The Ping probe did not answer within its deadline.
+	#[error("Ping probe timed out")]
+	PingTimedOut,
+	/// The readiness probe names no probe kind.
+	#[error("readiness probe has no kind")]
+	NoKind,
+	/// The Ping probe reply frame length was invalid.
+	#[error("Ping probe received an invalid frame length")]
+	PingInvalidFrameLength,
+	/// The Ping probe reply frame exceeded its size limit.
+	#[error("Ping probe frame is too large")]
+	PingFrameTooLarge,
+	/// The Ping probe reply frame length overflowed.
+	#[error("Ping probe frame length overflow")]
+	PingFrameLengthOverflow,
 }

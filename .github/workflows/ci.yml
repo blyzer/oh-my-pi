@@ -109,7 +109,15 @@ jobs:
         run: rustup show active-toolchain
       - name: Check formatting
         if: needs.changes.outputs.format_rust != 'false'
-        run: cargo fmt --all -- --check
+        run: |
+          rustup show
+          cargo fmt --version
+          set +e
+          cargo fmt --all -- --check > /tmp/fmt.log 2>&1
+          status=$?
+          cat /tmp/fmt.log
+          echo "cargo fmt exit=$status"
+          exit $status
       - name: Check the CI gate
         run: python3 scripts/check-ci-paths.py
       - name: Test the CI gate script
@@ -160,7 +168,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.protobuf != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install pinned buf
@@ -215,6 +223,53 @@ jobs:
           mkdir -p "$base"
           git archive "refs/remotes/origin/${BASE_REF}" crates/proto | tar -x -C "$base"
           buf breaking crates/proto --against "$base/crates/proto"
+      # ADR 0083 S2: the Python gRPC client is generated from the descriptor set the
+      # build embeds, on CPython 3.14t (the interpreter crates/py embeds), and must
+      # never be committed.
+      - name: Select pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Write the embedded descriptor set
+        run: cargo run --quiet --locked -p omp-proto --example descriptor_set -- "$RUNNER_TEMP/omp-descriptor-set.bin"
+      - name: Install CPython 3.14t and the generator runtime
+        run: |
+          set -euo pipefail
+          command -v uv >/dev/null || pipx install uv
+          uv python install 3.14t
+          uv venv --python 3.14t "$RUNNER_TEMP/py314t"
+          uv pip install --python "$RUNNER_TEMP/py314t/bin/python" --only-binary :all: -r clients/python/requirements.txt
+      # ADR 0083 S3b: the session-socket and real-daemon tests run only with OMP_BIN set,
+      # so this job builds the debug omp it names. The same steps are `just python-client-tests`.
+      # omp-app embeds CPython through pyo3: .cargo/config.toml points PYO3_CONFIG_FILE at
+      # vendor/python/pyo3-config.txt, which crates/py/scripts/fetch-python.sh writes.
+      - name: Install the embedded Python prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y zstd
+      - name: Cache embedded Python
+        id: python-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: vendor/python
+          key: python-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/py/scripts/fetch-python.sh', 'crates/py/scripts/pack-pymodules.py', 'crates/py/scripts/gen-py-notices.py', 'crates/py/requirements.txt') }}
+      - name: Prepare embedded Python
+        if: steps.python-cache.outputs.cache-hit != 'true'
+        run: crates/py/scripts/fetch-python.sh
+      - name: Verify embedded Python toolchain
+        run: test -f vendor/python/pyo3-config.txt
+      - name: Build the debug omp for the Python session tests
+        run: cargo build --quiet -p omp-app --bin omp --locked
+      - name: Test the Python client generator, handshake, session client, wheel and commit guard
+        env:
+          OMP_DESCRIPTOR_SET: ${{ runner.temp }}/omp-descriptor-set.bin
+          OMP_BIN: ${{ github.workspace }}/target/debug/omp
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/py314t/bin/python" scripts/test_gen_python_client.py
+          "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_hello.py
+          "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_sessions.py
+          "$RUNNER_TEMP/py314t/bin/python" scripts/test_build_python_wheel.py
+          python3 scripts/check-generated-python.py
 
   # ADR 0035: lintx counts bare-string error variants and formatted error
   # values per crate and fails a crate whose count rose above
@@ -308,6 +363,29 @@ jobs:
           key: tla2tools-${{ runner.os }}-${{ hashFiles('scripts/check-tla-models.sh') }}
       - name: Print the JDK the model check runs on
         run: echo "JAVA_HOME=$JAVA_HOME" && java -version
+      - name: Model-check ElasticSlots and its bridge configuration with pinned TLC
+        run: scripts/check-tla-models.sh
+
+  # The same TLC run on a GitHub-hosted macOS runner (plain hosted label, so the
+  # self-hosted fork policy in scripts/check-ci-paths.py does not apply). The script
+  # needs only java, git and ant. Informational, like `tla_model`.
+  tla_model_macos:
+    name: TLA+ model check on macOS (ADR 0034 elastic slots)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.tla_model != 'false' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Cache the TLC jar built by the model-check script
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: target/tla/*.jar
+          key: tla2tools-${{ runner.os }}-${{ hashFiles('scripts/check-tla-models.sh') }}
+      - name: Install Apache Ant when the image lacks it
+        run: command -v ant >/dev/null 2>&1 || brew install ant
+      - name: Print the JDK the model check runs on
+        run: echo "JAVA_HOME=$JAVA_HOME" && java -version && ant -version
       - name: Model-check ElasticSlots and its bridge configuration with pinned TLC
         run: scripts/check-tla-models.sh
 

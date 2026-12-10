@@ -1,6 +1,6 @@
 # 0056. Consult a saved session read-only; subagent progress is opt-in and measured
 
-Status: proposed
+Status: accepted
 Date: 2026-11-13
 Area: tools
 
@@ -85,9 +85,24 @@ One PR each. `cl_seance_enabled` (bool, default false) gates S1-S4; `sv_task_com
 
 **P1 controls.** The copy's first request differs from the child's in two ways that can hide or fake a cache hit: `recover_process_disappearance` (`exit_diagnostics.rs:311`) may append a record, and composition journals class, trust and prompt facts (`kernel.rs:2864-2900`). The spike therefore (1) serializes the system prompt and tool declarations of the child's last request and of the copy's first request and compares their hashes; a cache figure is reported only when the hashes are equal, and otherwise the result is "prefix mismatch", not a cost; (2) runs once against a source that ended cleanly at a turn boundary (no recovery record) and once against a mid-turn copy, so the recovery effect is measured, not assumed; (3) takes cached-token counts from the provider's response for both requests and reports the copy's against the child's own next request.
 
+**P1 mid-turn result (2026-12-09).** Run locally with the debug build, `anthropic/claude-sonnet-5`, two replicates per source, 18 requests, $1.2128 of the $1.50 cap. Clean source: copy 0.999, next 0.999. Mid-turn source: copy 0.997, next 0.998. No prefix mismatches. Re-run 2026-12-10 with `anthropic/claude-sonnet-5-5` (added to the user config with the omp1 prices, since the bundled catalog lacks it): clean copy 0.999 and next 0.999, mid-turn copy 0.997 and next 0.997, no prefix mismatches, 1.079 USD reported plus one uncounted run under 0.50 USD. Audit: `docs/audits/adr0056-p1-midturn-20261210-sonnet-5-5.md`. The release build was not measured. Audit: `docs/audits/adr0056-p1-midturn-20261209.md`.
+
+**P1 result (2026-12-08).** A copy does reuse the child's prompt cache, after one fix. Figures are the provider's cached-token counts, as a share of the request's input tokens.
+
+| Run | Cache hit at the copy point | Cache hit on the child's next turn |
+|---|---|---|
+| Before the fix, clean source (median of 5) | 0.699 | 0.995 |
+| Before the fix, mid-turn source (median of 5) | 0.700 | 0.995 |
+| After the fix, clean source, replicate 1 | 0.995 (child read 8,146 and wrote 3,311; copy read 11,403 and wrote 90) | not recorded here |
+| After the fix, clean source, replicate 2 | 0.995 (child read 8,154 and wrote 3,316; copy read 11,416) | 0.992 |
+
+- Cause of the 0.70: an async-result notice was merged into the adjacent tool-result message, so the copy's request placed it inside a prefix the child had already cached and the provider could not match the child's last cache entry. #925 keeps a notice in its own wire message (`crates/ai/src/codec/anthropic.rs`, `notice_keeps_its_own_wire_message_and_later_prompt_does_not_merge_into_it`).
+- Limits: two replicates after the fix, clean source only; the mid-turn source was not re-measured after the fix. The after-fix runs used a build with the fix plus measurement-only patches (wire-digest logging, and `usage` in the RPC message listing) that are not in #925. The harness, logs and per-run results were kept only in a temporary directory and are gone; these figures come from the session reports. Total spend was 1.081 USD.
+- Consequence: the stop condition of P1 (cached tokens about zero) is not met, so D6 is not rejected. The probe stays proposed and off; P2 and P3 are unbuilt.
+
 ## Open questions
 
-- **O2.** Does a copy-based probe share the child's prompt cache? The code cannot settle it. Recommendation: P1, with the controls above, answers it before any P2 work.
+- **O2.** Does a copy-based probe share the child's prompt cache? Answered by P1: yes, about 0.995 at the copy point after #925, on two clean-source replicates (see the P1 result). A mid-turn source is unmeasured after the fix.
 - **O3.** Should the model be able to consult a session (a `task@2` revision with `sourceSession`)? Recommendation: no. It is a schema change, and the user command covers the need.
 - **O4.** Where is the estimate shown, and does it need an additive job DOM property? Recommendation: the `/hub` row, with one additive property.
 - **O5.** Cross-project consult (upstream's `includeGlobal`)? Recommendation: not in v1; the user switches to the project.
@@ -107,13 +122,14 @@ Settled by the code, not open: a side turn on a live child is possible without o
 
 ## Status in omp
 
-Status: Partially implemented.
+Status: Partially implemented. P3 wiring landed on `feat/adr0056-p3-wiring` (`f178cd9f37`); the two P3 acceptance tests pass (remote invocation `4f9b1273-1cbe-44b8-86b0-1692d73be26e`); the mid-turn source is still unmeasured.
 
 - S0 (#647): `Journal::is_live(path) -> Result<bool, JournalError>` in `crates/journal/src/lib.rs` (backed by the private `WriterLock::is_held`). Tests in `crates/journal/tests/journal.rs` (`is_live_*`).
 - S1–S3 (#692, #694, #695): `crates/driver/src/consult.rs`. `resolve_source`, `prepare_root`, `sweep`, `child_options`, and the bundled `SEANCE_PROMPT`. The wire roster is `read`, `grep`, `glob`.
 - S4: `cl_seance_enabled` (bool, default false) in `crates/chat/src/commands/session.rs`. The slash palette omits `/seance` while the convar is off; a typed `/seance` returns one line that tells the operator to set it. `parse_seance_args` accepts `[selector] [--model]`. A missing selector posts usage (`SEANCE_USAGE`) and the host prints that line. The resume picker stays closed. `AppServices::seance` (`crates/app/src/chat_services/session_ops.rs`) resolves the source, copies it with `prepare_root`, composes `child_options`, and streams the answer through `SidePanel::btw`. Each `ConsultError` is shown as one line. `AppServices::new` sweeps abandoned `omp-consult-*` roots. A held private root stays outside `sessions_dir`, so `SessionIndex::list` gains no row (`a_held_private_root_adds_nothing_the_picker_lists`).
 - The `task` schema is unchanged.
-- P1–P3 are unbuilt. O2, whether a copy reuses the child's prompt cache, is unverified. There is no consult-specific session picker.
+- P1 is measured (see the P1 result); it found and #925 fixed a notice placement that cut copy-point cache reuse to 0.70.
+- P2 is built, pure and unwired: `crates/driver/src/completion_probe.rs` (`parse_reply`, `probe_delay`, `run_probe`). The probe is gated by `sv_task_completion_probe` (`crates/driver/src/subagent/settings.rs`, bool, default false). P3 is built: `crates/driver/src/subagent/probe.rs` runs the probe for a child of a depth-0 session, only on an interactive host (`KernelOptions::interactive_host`, set by the chat host) and only while `sv_task_completion_probe` is on. Each probe copies the child's journal through the consult root (D3), asks one question, and writes the parsed estimate to the child's `<subagent>` node (`components::jobs::set_estimate`). The hub shows it on running rows. The probe is not yet measured for cache reuse in this wiring; the P1 result is the only cache evidence. There is no consult-specific session picker.
 
 ## Review (EGM, 2026-11-13)
 

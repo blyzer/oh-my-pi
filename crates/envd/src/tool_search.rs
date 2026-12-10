@@ -1028,9 +1028,10 @@ fn map_native_grep_fault(error: omp_grep::GrepError) -> grep::Fault {
 		omp_grep::GrepError::PathNotFound { path } => {
 			grep::Fault::AllPathsMissing { paths: vec![path] }
 		},
-		omp_grep::GrepError::InvalidGlob { message }
-		| omp_grep::GrepError::Walk { message }
-		| omp_grep::GrepError::Search { message } => grep::Fault::Workspace { message },
+		omp_grep::GrepError::InvalidGlob { cause } | omp_grep::GrepError::Search { cause } => {
+			grep::Fault::Workspace { message: crate::fault(cause) }
+		},
+		omp_grep::GrepError::Walk { message } => grep::Fault::Workspace { message },
 	}
 }
 fn strip_regex_error_prefix(message: &str) -> &str {
