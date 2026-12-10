@@ -88,7 +88,7 @@ pub enum EditRepairError {
 	#[error("edit repair service is unavailable")]
 	Unavailable,
 	/// The repair model rejected or failed the completion.
-	// lintx-allow: error-str-payload provider completion failure text crossing the repair-service boundary; rendered once here
+	// lintx-allow: error-str-payload boundary: provider completion text
 	#[error("edit repair completion failed: {message}")]
 	Completion {
 		/// Typed provider-facing diagnostic.

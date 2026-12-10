@@ -190,11 +190,11 @@ impl RenderResult {
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum WebError {
 	/// The authored target is not a valid supported URL.
-	// lintx-allow: error-str-payload URL rejection reason from several parsers; rendered once into the web fault
+	// lintx-allow: error-str-payload boundary: foreign URL-parser reason
 	#[error("invalid URL: {0}")]
 	InvalidUrl(Str),
 	/// The HTTP transport failed before producing a response.
-	// lintx-allow: error-str-payload foreign HTTP-client transport error; rendered once at the web transport boundary
+	// lintx-allow: error-str-payload boundary: foreign HTTP-client error
 	#[error("HTTP request failed: {0}")]
 	Request(Str),
 	/// A server returned a non-successful status required by a scraper.
@@ -212,11 +212,11 @@ pub enum WebError {
 		max_bytes: usize,
 	},
 	/// Response text or structured data could not be decoded.
-	// lintx-allow: error-str-payload foreign decoder error text; rendered once at the web transport boundary
+	// lintx-allow: error-str-payload boundary: foreign decoder error text
 	#[error("failed to decode web response: {0}")]
 	Decode(Str),
 	/// Site-specific extraction failed.
-	// lintx-allow: error-str-payload site-extractor failure text; rendered once at the web transport boundary
+	// lintx-allow: error-str-payload boundary: site-extractor failure text
 	#[error("failed to render web content: {0}")]
 	Render(Str),
 	/// The transport does not implement this HTTP method.
