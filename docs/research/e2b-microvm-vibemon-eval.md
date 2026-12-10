@@ -1,6 +1,6 @@
 # E2B, MicroVM and Vibemon as execution backends for ADR 0052 P2 to P5 and ADR 0051 P3
 Scope: ADR 0052 P2 to P5 and ADR 0051 P3 (owner roadmap, `docs/adr/TASKS.md:232-239`): what each phase needs from an execution backend, compared against E2B, MicroVM and Vibemon.
-Status: research note. Nothing here is implemented or authorized. Section 6 records the owner's decisions of 2026-12-10 (Q2 to Q9); section 2.4 records the Vibemon licence reading. The ADR and ledger amendments that carry the decisions are in the same change. No code or setting was changed. No account was created, no money was spent, no E2B sandbox was started and no SDK was installed. V0 gate results are in `docs/research/microvm-v0.md`.
+Status: research note. Nothing here is implemented or authorized. Section 6 records the owner's decisions of 2026-12-10 (Q2 to Q9); section 2.4 records the Vibemon licence reading. The ADR and ledger amendments that carry the decisions are in the same change. No code or setting was changed. No account was created, no money was spent, no E2B sandbox was started and no SDK was installed. V0 gate results are in `docs/research/microvm-v0.md`. TASKS.md line numbers in the decisions and amendments refer to `origin/omp2` at `2f12974cdc`, where P3 is line 238; the question text keeps its original citations.
 Date: 2026-12-10
 omp2 pin: `origin/omp2` at `9d0de5374a`. Every repo file cited below was read at `9d0de5374a` and is unchanged between that commit and the baseline. Citations are `path:line`.
 OMP1 pin: `upstream/main` at `8113bb7815` (2026-12-02), read offline from the local `upstream` remote (`can1357/oh-my-pi`). Paths carry the `upstream:` prefix.
@@ -153,7 +153,7 @@ X0 (`0070:84`) asks for a commit at most 90 days old and a Linux/KVM suite repor
 
 **Chosen (proposal for the owner): A, gated.**
 1. P2 proceeds with no vendor decision. Do not hold it for this evaluation.
-2. For P3 and P5, take the E2B API as the adapter interface and Vibemon as the first endpoint to evaluate. Do not run the V0 spike until a reopen trigger fires (`0070:67`); ask whether P3 or P5 is that trigger (Q2).
+2. For P3 and P5, take the E2B API as the adapter interface and Vibemon as the first endpoint to evaluate. Do not run the V0 spike until a reopen trigger fires (`0070:67`); ask whether P3 or P5 is that trigger (Q2). **Decided 2026-12-10 (Q2): P3 and P5 are reopen triggers and the spike starts; see section 6.**
 3. Do the spend-free steps now (section 5, items 1 to 3). They fix the contract gaps with a mock backend and need no vendor.
 4. Treat E2B Cloud as a possible second endpoint, not the first, until Q3 and Q4 are answered.
 5. Treat the Vibemon health gate X0 as the first thing the spike measures; its Linux/KVM half is the main open risk.
