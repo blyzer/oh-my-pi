@@ -18,6 +18,8 @@ SPEC.loader.exec_module(CI_PATHS)
 
 BUILDBUDDY_JOBS = {"lintx_ratchet", "runtime_spec", "remote_linux", "remote_seed"}
 MACOS_JOBS = {"rust", "lint_macos"}
+# Plain GitHub-hosted macOS jobs (no controller, no self-hosted route). Owner-approved 2026-12-10.
+HOSTED_MACOS_JOBS = {"tla_model_macos"}
 CI_PATH = ROOT / ".github/workflows/ci.yml"
 
 
@@ -29,7 +31,7 @@ def native_runner_failures(text):
             continue
         if job in MACOS_JOBS and runner == CI_PATHS.MACOS_CONTROLLER_RUNNER:
             continue
-        expected = "macos-15" if job in MACOS_JOBS else "ubuntu-24.04"
+        expected = "macos-15" if job in MACOS_JOBS or job in HOSTED_MACOS_JOBS else "ubuntu-24.04"
         if runner != expected:
             failures.append((job, runner, expected))
     return failures
