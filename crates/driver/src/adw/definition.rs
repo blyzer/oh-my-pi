@@ -655,11 +655,8 @@ depends_on = ["a"]
 			.collect();
 		assert_eq!(build, ["pr.create", "git.push"], "declaration order is kept");
 		assert!(definition.effects(PhaseName::from_ref("review")).is_empty());
-		let all: Vec<&str> = definition
-			.declared_effects()
-			.iter()
-			.map(Str::as_str)
-			.collect();
+		let declared = definition.declared_effects();
+		let all: Vec<&str> = declared.iter().map(Str::as_str).collect();
 		assert_eq!(all, ["git.push", "pr.create"], "sorted across the workflow");
 	}
 
