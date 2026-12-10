@@ -678,3 +678,8 @@ ci: fmt-check-rust clippy test e2e
 [group('remote')]
 measure-test-build label focus +pkgs:
     scripts/measure-test-build.sh {{ label }} {{ focus }} {{ pkgs }}
+
+# MEASUREMENT ONLY, not CI (ADR 0049 D3.7): cold `--timings` build and binary size of `omp` per feature set. Details: scripts/measure-feature-builds.sh.
+[group('remote')]
+measure-feature-builds:
+    scripts/measure-feature-builds.sh
