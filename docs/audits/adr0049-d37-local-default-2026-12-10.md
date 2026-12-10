@@ -123,7 +123,7 @@ Notes on the table:
 - Single run per set: differences of a few seconds are not significant. Variation between runs was not measured.
 - Retained HTML: default 54 lines, decodes to 1,137,738 bytes; no-default 54 lines, 1,137,845 bytes; local-embedding 56 lines, 1,192,947 bytes; local-all 56 lines, 1,195,026 bytes. Each decoded file contains `UNIT_DATA`.
 
-**Other checks on the redefinition** (same branch, same head `597d5ab0d6`):
+**Other checks on the redefinition** (run on `c77ea1c14c`, the commit that changed the Cargo.toml files; the later commits `597d5ab0d6` and `d51864b240` change only scripts and docs):
 - `just remote check-pkg omp-app`: exit 0, 210 s, invocation `846e9792-9a0d-416d-acbd-f741d2246162`.
 - `just remote check-pkg omp-driver`: exit 0, 194 s, invocation `13921f47-5ace-4fa2-971c-b1df1f04f57a`.
 
