@@ -176,10 +176,10 @@ pub enum GrepError {
 		path: Str,
 	},
 	/// A filename glob was invalid.
-	#[error("invalid glob pattern: {message}")]
+	#[error("invalid glob pattern: {cause}")]
 	InvalidGlob {
-		/// Glob compiler diagnostic.
-		message: Str,
+		/// Glob compiler error.
+		cause: Box<dyn std::error::Error + Send + Sync>,
 	},
 	/// Workspace traversal failed.
 	#[error("filesystem traversal failed: {message}")]
@@ -188,10 +188,10 @@ pub enum GrepError {
 		message: Str,
 	},
 	/// A readable input could not be searched.
-	#[error("search failed: {message}")]
+	#[error("search failed: {cause}")]
 	Search {
-		/// Searcher diagnostic.
-		message: Str,
+		/// Searcher error.
+		cause: Box<dyn std::error::Error + Send + Sync>,
 	},
 	/// The configured operation deadline elapsed.
 	#[error("grep timed out after {timeout_ms}ms")]
@@ -207,8 +207,8 @@ pub enum GrepError {
 impl GrepError {
 	/// Creates a glob-compilation error, rendering the cause once at this
 	/// model-facing fault boundary.
-	fn invalid_glob(cause: impl std::fmt::Display) -> Self {
-		Self::InvalidGlob { message: sf!("{cause}") }
+	fn invalid_glob(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self::InvalidGlob { cause: Box::new(cause) }
 	}
 
 	/// Creates a traversal error, rendering the cause once at this
@@ -219,8 +219,8 @@ impl GrepError {
 
 	/// Creates a search error, rendering the cause once at this model-facing
 	/// fault boundary.
-	fn search(cause: impl std::fmt::Display) -> Self {
-		Self::Search { message: sf!("{cause}") }
+	fn search(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self::Search { cause: Box::new(cause) }
 	}
 }
 /// Regex-engine options used when compiling a [`CompiledGrep`].
@@ -663,6 +663,8 @@ impl Display for CompiledMatcherError {
 		}
 	}
 }
+
+impl std::error::Error for CompiledMatcherError {}
 
 impl Matcher for CompiledMatcher {
 	type Captures = grep_matcher::NoCaptures;

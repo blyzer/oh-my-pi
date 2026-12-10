@@ -26,7 +26,7 @@ Accepted and proposed decisions point the same way, but none says **where a new 
 | `omp-exec-ssh` uses only `omp_envd::ssh::SshService`: 1,165 crates, 200 without envd. It has no composer since PR #486 | `crates/exec-ssh/src`, ADR 0040 amendment |
 | `omp-desktop` (`computer`) is used only by envd and adds 67 crates to `omp`, many of them Linux-only | `Cargo.lock` |
 | `russh`/`russh-sftp` are used only by envd and add 30 crates | `Cargo.lock` |
-| `candle` adds 29 crates through `omp-ai`, enabled by `app`'s `default = ["local"]` | `crates/app/Cargo.toml` |
+| Correction 2026-12-10: `local` (in `app`'s default) adds 0 packages to `omp-app` by itself; `candle` is pulled only by `omp-ai`'s `local-stt` (+72 packages) and `local-tts` (+67), which are not default. The former figure "29 crates" is not reproduced (see `docs/audits/adr0049-d37-local-default-2026-12-10.md`) | `crates/ai/Cargo.toml:18-35`, `crates/app/Cargo.toml:25-35` |
 | `omp-ai/realtime` (WebRTC/DTLS/Opus) is used by `app` voice, so it earns its weight | `crates/app/src/{chat_voice.rs,voice/synth.rs}` |
 | GitHub vendor code sat in core (`envd/src/github.rs`, historically `github_url.rs`, `github@3`); Phase 4–5 moved forge/CI to Dyn T2 extensions and neutralized schemes/credentials to `forge_url.rs` | `crates/{envd,tools}/src`, `extensions/{forge,ci,github,gitlab}/` |
 | Built-ins are closed at compile time (`Scheme` + `url-vocab.json`); the unknown-scheme fallback (`install_unknown_fallback` → `HostUriResolver`) already resolves schemes declared by the RPC host, with selectors in core; extensions cannot declare schemes today | `crates/tools/src/read/resolver.rs`, `crates/tools/url-vocab.json`, `crates/py/build.rs`, `crates/envd/src/tool_url.rs`, `omp/urls.py`; [ADR 0050](0050-extension-declared-url-schemes.md) |
@@ -97,7 +97,7 @@ Each item is one reversible change.
    - Each is default-on in `omp-app`, and absent from envd, `exec-*` and `driver` tests and from headless builds.
    - A compiled-out capability is absent from the construction table; it never becomes a runtime toggle.
 6. **Vendor code leaves the workspace**: `envd/src/github*.rs` (Phase 4) and `omp-exec-buildbuddy` plus the vendor items in `omp-exec-reapi` (ADR 0040 amendment).
-7. **`local` (candle) default** is an owner choice, recorded with timings.
+7. **`local` (candle) default** (D3.7): ACCEPTED (owner decision, 2026-12-10): keep heavy local features opt-in. The default `local` feature adds no packages and enables only `omp-ai`'s `pub mod local` (`crates/ai/src/lib.rs:25`). Heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) stay opt-in and are not added to `default`. Evidence: distinct-package counts in the audit note (`docs/audits/adr0049-d37-local-default-2026-12-10.md`): no-default 1313, `-F local` 1313, default 1352, `-F local-tts` 1380, `-F local-stt` 1385. Per-feature-set `omp` build timings and binary size: `docs/audits/adr0049-d37-local-default-2026-12-10.md` section 5. Default, `--no-default-features` and `local-embedding` (`local-all` is now `local-embedding`) are measured on Linux (audit section 6, re-run 2026-12-10). `local-stt` and `local-tts` do not build on Linux (candle's workspace `metal` feature reaches `objc2`), so they are not timed; `local-applefm` is Apple-only and not measured. The measured numbers do not argue against opt-in.
 
 CI builds the default `omp` profile and a minimal profile with all `cap-*` off.
 
@@ -264,6 +264,34 @@ Consequences of this amendment:
 - **DONE (2026-11-10):** conformance CI + first-cut manifest effect checks — `scripts/check-extension-conformance.py`, `just check-extensions` / `just test-extensions`, CI job `First-party extension conformance` (informational). Host-claim discovery is DONE. The home location is settled.
 - **DONE (rescue wave 1):** eight D5 candidate ports restored under `extensions/` against the frozen `omp.*` API (`extensions/RESCUE.md`). Documented Gaps remain where typed journal / `omp.state` APIs were removed.
 - **DONE (ADR 0046 item 4):** chat-host slot/overlay/`dynamic_mount` arms; UI-bound ports `sidebar`, `hover-cards`, `welcome-chrome` restored. Phase 5 remainder is empty.
+
+## Amendment (2026-12-10)
+
+**Owner decision (2026-12-10): keep the landed Phase 1 set (292 under the count convention of record, margin 8; 293 root-included); X stays.** The budget is unchanged. The four trims J, S, X, P1 stay as merged in #922. This amendment records that decision, a measured count, and the choices still open. It leaves the status line above unchanged.
+
+**Recount.** The figures below were measured on 2026-12-10, not relayed. The convention of record (owner, 2026-12-10) does not count the root crate: each count is the distinct packages below the crate's own node, as the 2026-12-07 method text says. Each count is `cargo tree -p <crate> -e normal,build --target <triple> --locked --offline --prefix depth --format '{p}'` on the commit named, with the root line skipped by `docs/audits/adr0049-recount/count.py`. The command, commit, runner, log and raw-output hashes are in the [root-excluded recount log](../audits/adr0049-phase1-recount-below-root-2026-12-10.md). The earlier root-included log ([adr0049-phase1-recount-2026-12-10.md](../audits/adr0049-phase1-recount-2026-12-10.md)) gave the figures in parentheses; they reproduce this ADR's 363 and 357.
+
+| Measure (root not counted) | Linux x86_64 | Apple aarch64 |
+|---|---:|---:|
+| Baseline `6b19998751` (before J): `omp-exec-ssh` | 362 (363 root-included) | 356 (357 root-included) |
+| Baseline: `omp-exec-local` | 261 (262) | 254 (255) |
+| Landed `origin/omp2` `49ae1f1dd5` (J, S, X, P1, squashed in #922): `omp-exec-ssh` | **292** (293) | **291** (292) |
+| Landed: `omp-exec-local` | 193 (194) | 191 (192) |
+
+On the convention of record the Phase 1 exit holds at `49ae1f1dd5`: both `exec-*` closures are at most 300 (292 and 193 on Linux), and neither has an `omp-envd` edge. The 293 in the 2026-12-07 paragraph was owner-relayed and then measured at that commit; it is the root-included count, one above the convention of record. The four trims remove 70 packages from the Linux `omp-exec-ssh` closure and add none. They also cut `omp-exec-local` from 262 to 194, because `omp-exec` drops `omp-journal` and `omp-sandbox`.
+
+**Set chosen (owner, 2026-12-10): landed J+S+X+P1, kept.** Candidate sets measured (Linux `omp-exec-ssh`, root included): J+S 334 and J+S+X 328, both above 300; J+S+P1 300 (margin 0, not committed); J+S+X+P1 293 root-included, 292 on the convention of record (landed). The ADR's rules do not choose between the two sets at or under 300. D3 allows any set of reversible items and sets no tie-breaker or margin. D4 does not separate them, because X moves `workspace_trust` into `omp-core` without weakening it. The owner kept the landed set because it is already on the base, it is measured, and it keeps a margin of 8 on the convention of record (7 root-included). X (`58a83a56af`) is not reverted.
+
+**Rows dropped by this amendment: none.** X (`58a83a56af`, `omp-ssh` stops depending on `omp-ext`, 6 packages) stays in the set (owner, 2026-12-10).
+
+**Counting rule (new).** A count recorded in this ADR, `STATUS.md`, `TASKS.md`, or an audit must carry: the exact command; the commit SHA measured; the runner (host, architecture, cargo version, and toolchain pin); the date; and a log in `docs/audits/` with the sha256 of the raw output. A figure without these is labelled owner-relayed and is not a measurement.
+
+**Still open, owner decisions:** none in this amendment.
+
+**Decided:**
+1. **Count convention (decided, owner, 2026-12-10).** The root crate is not counted: the count is the distinct packages below the crate's own node, as the 2026-12-07 method text says. The root-included figures (363, 357, 293) are one higher than the convention of record (362, 356, 292, 291 on the same commits). The exit does not change: both readings are at most 300 for the landed set.
+
+The `local` (candle) default (D3.7) is not open: the owner accepted "keep heavy local features opt-in" on 2026-12-10 (item 7 under D3).
 
 ## References
 - ADRs 0024, 0025, 0027, 0028, 0036, 0040 (2026-11-05 amendment), 0045, 0046, 0047 (2026-11-05 amendment), 0050 (accepted 2026-11-11; Phase 2S).

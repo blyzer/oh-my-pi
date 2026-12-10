@@ -13,6 +13,7 @@
 
 pub mod definition;
 pub mod production;
+pub mod reconcile;
 pub mod remote;
 pub mod resume;
 
@@ -25,8 +26,8 @@ use omp_adw::{
 };
 use omp_core::Str;
 use omp_journal::runlog::{
-	InputVersion, PhaseDispatch, PhaseSettle, PhaseUncertain, RunDone, RunHalt, RunLog, RunLogError,
-	RunRecord, SettleStatus,
+	EffectKey, InputVersion, PhaseDispatch, PhaseSettle, PhaseUncertain, RunDone, RunHalt, RunLog,
+	RunLogError, RunRecord, SettleStatus,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -345,6 +346,25 @@ fn open_dispatch<'a>(
 	})
 }
 
+/// The keys of the effects one attempt may perform, derived from the run id
+/// the log records (ADR 0051 D5). Empty without a log: nothing can be recovered
+/// without a journal, so nothing needs a key.
+fn effect_keys(
+	log: Option<&RunLog>,
+	definition: &WorkflowDefinition,
+	phase: &PhaseName<str>,
+	attempt: u32,
+) -> Vec<EffectKey> {
+	let Some(log) = log else {
+		return Vec::new();
+	};
+	definition
+		.effects(phase)
+		.iter()
+		.map(|effect| EffectKey::derive(log.run_id(), phase.as_str(), attempt, effect.as_str()))
+		.collect()
+}
+
 fn had_no_effect(dispatch: &PhaseDispatch) -> bool {
 	dispatch.effects.is_empty()
 		&& parse_posture(&dispatch.posture).is_some_and(|posture| {
@@ -410,6 +430,7 @@ async fn drive<H: AdwHost>(
 				if let Err(source) = host.admit(&phase, spec) {
 					return host_failed(&mut log, records, &phase, attempt, source);
 				}
+				let effects = effect_keys(log.as_deref(), definition, &phase.name, attempt);
 				append(&mut log, || {
 					RunRecord::Dispatch(PhaseDispatch {
 						phase: Str::new(phase.name.as_str()),
@@ -427,7 +448,7 @@ async fn drive<H: AdwHost>(
 						},
 						posture: dispatched_posture
 							.map_or_else(|| Str::new_static("unreported"), encode_posture),
-						effects: Vec::new(),
+						effects,
 					})
 				})?;
 				let result = match host
@@ -1216,6 +1237,45 @@ mod tests {
 		.await;
 		assert!(matches!(unknown, Err(resume::ResumeError::UnknownRun { .. })), "{unknown:?}");
 		assert!(!reached.get(), "a refused run id opens no host");
+	}
+
+	/// A declared effect reaches the dispatch record under the key the log's run
+	/// id and the attempt derive (ADR 0051 D5). Without a log nothing is keyed.
+	#[tokio::test]
+	async fn a_declared_effect_is_recorded_with_its_derived_key_on_dispatch() {
+		let project = tempfile::tempdir().expect("project");
+		let directory = project.path().join(WORKFLOWS_DIR);
+		fs::create_dir_all(&directory).expect("workflow directory");
+		fs::write(
+			directory.join("ship.toml"),
+			"name = \"ship\"\n\n[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \
+			 \"b\"\neffects = [\"pr.create\"]\n",
+		)
+		.expect("workflow file");
+		let definition = definition::load(project.path(), "ship").expect("definition");
+		let run = "01JADWTEST0000000000000000";
+		let journal = project.path().join("run.oms");
+		let mut log = RunLog::create(&journal, start(&definition)).expect("create");
+		run_with_log(
+			&definition,
+			2,
+			&Scripted::new(project.path(), CONFINED),
+			&CancellationToken::new(),
+			Some(&mut log),
+		)
+		.await
+		.expect("run");
+		drop(log);
+		let dispatches: Vec<PhaseDispatch> = RunLog::read(&journal)
+			.expect("read")
+			.into_iter()
+			.filter_map(|record| match record {
+				RunRecord::Dispatch(dispatch) => Some(dispatch),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(dispatches.len(), 1);
+		assert_eq!(dispatches[0].effects, vec![EffectKey::derive(run, "build", 1, "pr.create")]);
 	}
 
 	#[tokio::test]

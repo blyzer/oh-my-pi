@@ -44,12 +44,9 @@ cap-ci = ["omp-envd/cap-ci", "omp-chat/cap-ci", "omp-tools/cap-ci"]
 # ADR 0054 slice 6: forwards the `tar` builtin and its codecs to the environment host.
 cap-shell-archive = ["omp-envd/cap-shell-archive"]
 gui = ["dep:omp-gui"]
-local-all = [
-	"local-applefm",
-	"local-embedding",
-	"local-stt",
-	"local-tts",
-]
+# Linux-buildable local engines only (ADR 0049 D3.7). local-applefm is Apple-only and stays opt-in;
+# local-stt and local-tts pull candle-core with its metal feature, which fails on Linux (objc2).
+local-all = ["local-embedding"]
 local-applefm = ["local", "omp-driver/local-applefm", "omp-ai/local-applefm"]
 local-embedding = [
 	"local",

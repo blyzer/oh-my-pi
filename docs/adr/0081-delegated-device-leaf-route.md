@@ -188,6 +188,18 @@ Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr
 - **Not run:** `exec/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), the stored-account path, and a live re-run after the `get_log` fix.
 - **Spend:** two runner invocations (the first failed before any BuildBuddy job, on a missing `bwrap`); one `echo` job of about 61 ms. The API gives no dollar figure, so the cost is UNVERIFIED. Runner time was about 3 and 3.5 minutes.
 
+## Re-run 2026-12-10 (after the `get_log` fix)
+
+Run by `just remote-live-delegated` from `feat/adr0081-s3-complete`: commit `0866bb5525` (the echo assertion and the cancel probe) with the `remote-live-reapi-tests` flag fix `7449eb1c8a` on top.
+
+- **Result: PASS** (`Summary: 1 test run: 1 passed`). Runner invocation `256c3ceb-9221-49ad-85ee-c0eea1559239`; BuildBuddy job <https://app.buildbuddy.io/invocation/47e5b24c-966c-44ee-80bf-8f7a5ecb6525>, `echo omp-adr0081-s3-live-ok`, `COMPLETE`, exit 0.
+- **Now proven live:** the job's stdout reaches the run log (the test asserts the echo line; `get_log` reads `log.contents`), and `exec/cancel` reaches the extension, which replies `unsupported`; the driver maps that to `CancelOutcome::Unsupported`. A successful cancel is still not proven, because the BuildBuddy REST API has no cancel endpoint.
+- **Still not run:** the stored `buildbuddy` account path (ADR 0075); a successful live cancel.
+- **Spend:** not reported by the run. Runner time about 87 s on the runner's own timer (about 100 s wall). Cost not reported.
+- **Offline checks on the same commit:** `omp-driver` `remote-plain-test`: `938 tests run: 938 passed, 0 skipped`. `remote-p9-linux-gates` (installs Bubblewrap): 13 of 13 fail with the Bubblewrap path pointing nowhere, then 13 of 13 pass with it (`Summary [76.035s] 13 tests run: 13 passed`), invocation `786004a6-c000-4257-8fe1-01a42835ee80`.
+
+This ADR stays Proposed. It is not accepted by this re-run.
+
 ## References
 
 ADR 0040 (remote build and test execution, Part F); ADR 0075 (credential host placement, S4); ADR 0076 (permission middle level); review of PR #720; `crates/e2e/tests/p9_delegated_route.rs`.

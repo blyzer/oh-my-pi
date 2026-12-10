@@ -118,6 +118,8 @@ args=(
     --runner_exec_properties=snapshot-read-policy=local-first
     --timeout=60m
     "$just_args_env"
+    "--env=OMP_REMOTE_HEAD_COMMIT=$(git rev-parse HEAD)"
+    "--env=OMP_REMOTE_HEAD_DIRTY=$(git status --porcelain | wc -l | tr -d ' ')"
 )
 if [ "$seed" = true ]; then
     args+=(

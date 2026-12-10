@@ -195,9 +195,22 @@ Minors:
 - **m8. "Do not bundle Tart" four times.** Accepted: D3 holds it; Rejected options points to it.
 - **m9. Context altitude.** Accepted: test counts, timings and the stderr truncation size removed from the ADR.
 
+## Amendment (2026-12-10): V0 reopened; hosts and the Q7 rule
+
+Owner decisions on the open questions of `docs/research/e2b-microvm-vibemon-eval.md` section 6 (each question text is kept there). Nothing here accepts a record or ratifies a D5 or D6 number; the numbers stay proposals for the owner (O9).
+
+1. **Trigger P (added to D4's list by this amendment).** P3 or P5 of the owner roadmap (`docs/adr/TASKS.md:238-240`, at `origin/omp2` `2f12974cdc`) is a reopen trigger, and the V0 spike (D5, D6) starts now (Q2). D4's list of named events (S, H, I) gains trigger P; D4's text is otherwise not edited. D4 also says a reopen "writes a new record with slices". This amendment does not write that record. **Open for the owner:** whether a V0 result may be used without it.
+2. **Hosts (D5, Q8).** The hosts are this Mac (Apple silicon, HVF) and agent-run experiments. There is no Linux/KVM host. D5 requires one Linux host with `/dev/kvm` running the same Vibemon commit as the Mac, so V0 cannot complete until the owner supplies that host. The D5 rule still applies: the Mac must not be the CI Mac while CI runs, and this Mac runs oh-my-pi's self-hosted GitHub Actions runners.
+3. **Q7 rule (P4).** A MicroVM cannot count as scoped native execution enforcement for P4 macOS admission (the P4 entry of `docs/adr/TASKS.md`). A Linux guest is not macOS. A MicroVM may add a Linux-side boundary only.
+4. **Repo source and spend (Q3, Q4).** Repo source may not leave the machine for a third-party sandbox, so E2B Cloud is not a P3 or P4 option. There is no spend: Vibemon runs on owner-supplied hosts only.
+5. **Vibemon coupling (Q6, O10).** Vibemon is acceptable only behind the E2B-API adapter, and only after X0 is measured. Another agent builds that adapter (Q5); this amendment does not change it. The licence reading is in `docs/research/e2b-microvm-vibemon-eval.md` section 2.4.
+6. **Call sites.** Where the body names only triggers S, H and I (D4's list, the "Spike gate" paragraph, and the "B0 and V0" entry under Slices), trigger P is read as added. Those passages are not edited. The spikes run after S1, S2, H, I or P fires. Gates X0 to X9 use the D5 method (30 repeats where repeated) and write results to `docs/research/microvm-v0.md`.
+
+This amendment changes no record's status.
+
 ## Status in omp
 
-**Status: Not started; research only.** Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).
+**Status: Not started; research only.** V0 reopened 2026-12-10 (Amendment above, trigger P); no VM backend or spike code exists. Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).
 
 ## References
 
