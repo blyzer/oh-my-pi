@@ -97,7 +97,7 @@ Each item is one reversible change.
    - Each is default-on in `omp-app`, and absent from envd, `exec-*` and `driver` tests and from headless builds.
    - A compiled-out capability is absent from the construction table; it never becomes a runtime toggle.
 6. **Vendor code leaves the workspace**: `envd/src/github*.rs` (Phase 4) and `omp-exec-buildbuddy` plus the vendor items in `omp-exec-reapi` (ADR 0040 amendment).
-7. **`local` (candle) default** (D3.7): PROPOSED, not decided. The default `local` feature adds no packages and enables only `omp-ai`'s `pub mod local` (`crates/ai/src/lib.rs:25`). Heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) are opt-in. Owner direction (2026-12-10): keep them opt-in unless timings argue otherwise. Timings are not measured yet; the remote mechanism has no recipe for them (see the audit note).
+7. **`local` (candle) default** (D3.7): ACCEPTED (owner decision, 2026-12-10): keep heavy local features opt-in. The default `local` feature adds no packages and enables only `omp-ai`'s `pub mod local` (`crates/ai/src/lib.rs:25`). Heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) stay opt-in and are not added to `default`. Evidence: distinct-package counts in the audit note (`docs/audits/adr0049-d37-local-default-2026-12-10.md`): no-default 1313, `-F local` 1313, default 1352, `-F local-tts` 1380, `-F local-stt` 1385. Per-feature-set `omp` build timings and binary size: `docs/audits/adr0049-d37-local-default-2026-12-10.md` section 5. Default and `--no-default-features` are measured on Linux; `--features local-all` does not build on Linux (`objc2`), so the heavy features are not yet timed. The measured numbers do not argue against opt-in.
 
 CI builds the default `omp` profile and a minimal profile with all `cap-*` off.
 
@@ -288,7 +288,8 @@ On the recorded convention the Phase 1 exit holds at `49ae1f1dd5`: both `exec-*`
 
 **Still open, owner decisions (not decided here):**
 1. Count convention. The 2026-12-07 method text says "below the crate's own node", but the figures (363, 357, 293) reproduce only with the root included. Without the root the counts are one lower (362, 356, 292, 291). Both readings are at most 300 for the landed set, so the exit does not change. The owner must choose the convention of record.
-2. The `local` (candle) default (D3.7) is still undecided. It is listed here and is not decided by this amendment.
+
+The `local` (candle) default (D3.7) is not open: the owner accepted "keep heavy local features opt-in" on 2026-12-10 (item 7 under D3).
 
 ## References
 - ADRs 0024, 0025, 0027, 0028, 0036, 0040 (2026-11-05 amendment), 0045, 0046, 0047 (2026-11-05 amendment), 0050 (accepted 2026-11-11; Phase 2S).
