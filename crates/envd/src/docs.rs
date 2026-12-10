@@ -431,7 +431,7 @@ impl DocumentLease {
 			.head
 			.revision
 			.clone()
-			.ok_or(DocumentError::MalformedResponse(sf!("document head omitted its revision",)))
+			.ok_or(DocumentError::MalformedResponse(MalformedReason::HeadOmittedRevision))
 	}
 }
 
@@ -494,6 +494,43 @@ impl Drop for DocumentLease {
 	}
 }
 
+/// Why a document-server response frame was rejected.
+#[derive(Clone, Copy, Debug)]
+pub enum MalformedReason {
+	/// A document head reply omitted its committed revision.
+	HeadOmittedRevision,
+	/// A lease was presented on a connection that did not issue it.
+	LeaseOtherConnection,
+	/// The first server frame was not the expected handshake hello.
+	ExpectedServerHello,
+	/// The server negotiated a protocol version this client does not speak.
+	UnsupportedProtocolVersion,
+	/// The server answered with a revision other than the one requested.
+	RevisionMismatch,
+	/// A response frame lacked the field or variant the caller required.
+	Unexpected {
+		/// Description of the response shape that was required.
+		expected: &'static str,
+	},
+}
+
+impl fmt::Display for MalformedReason {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(match self {
+			Self::HeadOmittedRevision => "document head omitted its revision",
+			Self::LeaseOtherConnection => "document lease belongs to another document connection",
+			Self::ExpectedServerHello => "expected ServerHello as the first server frame",
+			Self::UnsupportedProtocolVersion => {
+				"document server negotiated an unsupported protocol version"
+			},
+			Self::RevisionMismatch => {
+				"document server returned a revision other than the requested revision"
+			},
+			Self::Unexpected { expected } => expected,
+		})
+	}
+}
+
 /// A document host connection, protocol, or server operation failed.
 #[derive(Debug, Error)]
 pub enum DocumentError {
@@ -516,7 +553,7 @@ pub enum DocumentError {
 	},
 	/// Server response frame was invalid or unexpected.
 	#[error("malformed document-server response: {0}")]
-	MalformedResponse(Str),
+	MalformedResponse(MalformedReason),
 	/// The calling invocation's write scope (plan mode, or a read-only
 	/// subagent of a plan-mode session) refused the mutation before it
 	/// reached the authority.
@@ -1580,9 +1617,7 @@ impl DocumentHost {
 		if Arc::ptr_eq(&self.inner, &lease.host) {
 			Ok(())
 		} else {
-			Err(DocumentError::MalformedResponse(sf!(
-				"document lease belongs to another document connection",
-			)))
+			Err(DocumentError::MalformedResponse(MalformedReason::LeaseOtherConnection))
 		}
 	}
 
@@ -1878,15 +1913,11 @@ where
 			});
 		},
 		_ => {
-			return Err(DocumentError::MalformedResponse(sf!(
-				"expected ServerHello as the first server frame",
-			)));
+			return Err(DocumentError::MalformedResponse(MalformedReason::ExpectedServerHello));
 		},
 	};
 	if hello.protocol_major != PROTOCOL_MAJOR || hello.protocol_minor > PROTOCOL_MINOR {
-		return Err(DocumentError::MalformedResponse(sf!(
-			"document server negotiated an unsupported protocol version",
-		)));
+		return Err(DocumentError::MalformedResponse(MalformedReason::UnsupportedProtocolVersion));
 	}
 	Ok((
 		DocumentHello {
@@ -2202,9 +2233,7 @@ fn ensure_requested_head(
 		.and_then(|head| head.revision.as_ref())
 		.ok_or_else(|| unexpected("revision-pinned response head"))?;
 	if requested_revision.is_some_and(|requested| requested != revision) {
-		return Err(DocumentError::MalformedResponse(sf!(
-			"document server returned a revision other than the requested revision",
-		)));
+		return Err(DocumentError::MalformedResponse(MalformedReason::RevisionMismatch));
 	}
 	Ok(())
 }
@@ -2447,7 +2476,7 @@ const fn closed_stream_error(stream: pb::EventStreamKind) -> EventStreamError {
 }
 
 fn unexpected(expected: &'static str) -> DocumentError {
-	DocumentError::MalformedResponse(Str::new(expected))
+	DocumentError::MalformedResponse(MalformedReason::Unexpected { expected })
 }
 #[cfg(all(test, unix))]
 mod tests {
