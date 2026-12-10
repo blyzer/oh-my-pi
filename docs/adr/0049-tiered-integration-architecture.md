@@ -26,7 +26,7 @@ Accepted and proposed decisions point the same way, but none says **where a new 
 | `omp-exec-ssh` uses only `omp_envd::ssh::SshService`: 1,165 crates, 200 without envd. It has no composer since PR #486 | `crates/exec-ssh/src`, ADR 0040 amendment |
 | `omp-desktop` (`computer`) is used only by envd and adds 67 crates to `omp`, many of them Linux-only | `Cargo.lock` |
 | `russh`/`russh-sftp` are used only by envd and add 30 crates | `Cargo.lock` |
-| `candle` adds 29 crates through `omp-ai`, enabled by `app`'s `default = ["local"]` | `crates/app/Cargo.toml` |
+| Correction 2026-12-10: `local` (in `app`'s default) adds 0 packages to `omp-app` by itself; `candle` is pulled only by `omp-ai`'s `local-stt` (+72 packages) and `local-tts` (+67), which are not default. The former figure "29 crates" is not reproduced (see `docs/audits/adr0049-d37-local-default-2026-12-10.md`) | `crates/ai/Cargo.toml:18-35`, `crates/app/Cargo.toml:25-35` |
 | `omp-ai/realtime` (WebRTC/DTLS/Opus) is used by `app` voice, so it earns its weight | `crates/app/src/{chat_voice.rs,voice/synth.rs}` |
 | GitHub vendor code sat in core (`envd/src/github.rs`, historically `github_url.rs`, `github@3`); Phase 4–5 moved forge/CI to Dyn T2 extensions and neutralized schemes/credentials to `forge_url.rs` | `crates/{envd,tools}/src`, `extensions/{forge,ci,github,gitlab}/` |
 | Built-ins are closed at compile time (`Scheme` + `url-vocab.json`); the unknown-scheme fallback (`install_unknown_fallback` → `HostUriResolver`) already resolves schemes declared by the RPC host, with selectors in core; extensions cannot declare schemes today | `crates/tools/src/read/resolver.rs`, `crates/tools/url-vocab.json`, `crates/py/build.rs`, `crates/envd/src/tool_url.rs`, `omp/urls.py`; [ADR 0050](0050-extension-declared-url-schemes.md) |
@@ -97,7 +97,7 @@ Each item is one reversible change.
    - Each is default-on in `omp-app`, and absent from envd, `exec-*` and `driver` tests and from headless builds.
    - A compiled-out capability is absent from the construction table; it never becomes a runtime toggle.
 6. **Vendor code leaves the workspace**: `envd/src/github*.rs` (Phase 4) and `omp-exec-buildbuddy` plus the vendor items in `omp-exec-reapi` (ADR 0040 amendment).
-7. **`local` (candle) default** is an owner choice, recorded with timings.
+7. **`local` (candle) default** (D3.7): PROPOSED, not decided. The default `local` feature adds no packages and enables only `omp-ai`'s `pub mod local` (`crates/ai/src/lib.rs:25`). Heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) are opt-in. Owner direction (2026-12-10): keep them opt-in unless timings argue otherwise. Timings are not measured yet; the remote mechanism has no recipe for them (see the audit note).
 
 CI builds the default `omp` profile and a minimal profile with all `cap-*` off.
 
