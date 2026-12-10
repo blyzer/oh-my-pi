@@ -625,7 +625,10 @@ impl NativeReply {
 /// before the process (or the session switch) goes on without them.
 pub const SESSION_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1500);
 
-/// [`SESSION_SHUTDOWN_BUDGET`] as the payload's `budget` field.
+/// The production default of [`SESSION_SHUTDOWN_BUDGET`], as the payload's
+/// `budget` field. This field is informational only: it is written once, before
+/// any host is known. The budget actually applied is each host's
+/// `shutdown_budget()`, bounded per hook by the driver.
 const SESSION_SHUTDOWN_BUDGET_TEXT: &str = "1500ms";
 
 /// Why a session ends (Python `ShutdownReason`).

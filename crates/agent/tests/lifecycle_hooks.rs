@@ -1138,7 +1138,7 @@ async fn a_session_end_waits_on_native_hosts_only_within_the_budget_then_notifie
 			.to_std()
 			.expect("std duration"),
 		omp_agent::SESSION_SHUTDOWN_BUDGET,
-		"the payload's budget is the budget"
+		"the payload's budget field is the production default (informational)"
 	);
 }
 
