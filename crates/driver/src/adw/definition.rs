@@ -57,6 +57,7 @@ pub enum PhaseSpec {
 pub struct WorkflowDefinition {
 	workflow: Workflow,
 	specs:    FastHashMap<PhaseName, PhaseSpec>,
+	effects:  FastHashMap<PhaseName, Vec<Str>>,
 	digest:   Str,
 }
 
@@ -74,6 +75,24 @@ impl WorkflowDefinition {
 	/// handle a missing spec.
 	pub fn spec(&self, phase: &PhaseName<str>) -> Option<&PhaseSpec> {
 		self.specs.get(phase)
+	}
+
+	/// The external effects one phase declares, in declaration order. Empty when
+	/// it declares none.
+	pub fn effects(&self, phase: &PhaseName<str>) -> &[Str] {
+		match self.effects.get(phase) {
+			Some(names) => names.as_slice(),
+			None => &[],
+		}
+	}
+
+	/// Every effect any phase declares, sorted and deduplicated. A run must have
+	/// a reconciler for each one before it starts (ADR 0051 R1).
+	pub fn declared_effects(&self) -> Vec<Str> {
+		let mut names: Vec<Str> = self.effects.values().flatten().cloned().collect();
+		names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+		names.dedup_by(|a, b| a.as_str() == b.as_str());
+		names
 	}
 
 	/// SHA-256 digest of the workflow definition content.
@@ -169,6 +188,22 @@ pub enum DefinitionError {
 		#[source]
 		source: NativeVerificationError,
 	},
+	/// A phase declared an effect name that is not dotted lowercase.
+	#[error("phase `{phase}` declares effect `{effect}`, which is not a dotted lowercase name")]
+	BadEffect {
+		/// The phase carrying the rejected effect.
+		phase:  PhaseName,
+		/// The rejected effect name.
+		effect: Str,
+	},
+	/// A phase declared the same effect twice.
+	#[error("phase `{phase}` declares effect `{effect}` twice")]
+	DuplicateEffect {
+		/// The phase carrying the repeated effect.
+		phase:  PhaseName,
+		/// The repeated effect name.
+		effect: Str,
+	},
 }
 
 /// Loads `<project>/.omp/workflows/<name>.toml`.
@@ -224,6 +259,7 @@ fn lower(
 ) -> Result<WorkflowDefinition, DefinitionError> {
 	let mut phases = Vec::with_capacity(file.phase.len());
 	let mut specs = FastHashMap::default();
+	let mut effects = FastHashMap::default();
 	for declared in file.phase {
 		let name = PhaseName::new(declared.name);
 		let spec = if let Some(verification) = declared.verification {
@@ -289,6 +325,7 @@ fn lower(
 			phase = phase.depending_on(names.into_iter().map(PhaseName::new));
 		}
 		phases.push(phase);
+		effects.insert(name.clone(), declared_effects(&name, declared.effects)?);
 		specs.insert(name, spec);
 	}
 
@@ -299,8 +336,38 @@ fn lower(
 	Ok(WorkflowDefinition {
 		workflow: Workflow::new(WorkflowName::new(name), phases)?,
 		specs,
+		effects,
 		digest,
 	})
+}
+
+/// Validates one phase's declared effects: dotted lowercase names, each
+/// declared once. The names are returned unchanged.
+fn declared_effects(phase: &PhaseName, declared: Vec<Str>) -> Result<Vec<Str>, DefinitionError> {
+	let mut seen = std::collections::BTreeSet::new();
+	for effect in &declared {
+		if !valid_effect_name(effect.as_str()) {
+			return Err(DefinitionError::BadEffect { phase: phase.clone(), effect: effect.clone() });
+		}
+		if !seen.insert(effect.as_str()) {
+			return Err(DefinitionError::DuplicateEffect {
+				phase:  phase.clone(),
+				effect: effect.clone(),
+			});
+		}
+	}
+	Ok(declared)
+}
+
+/// A dotted lowercase name: non-empty segments of `a-z`, `0-9`, `-` and `_`.
+fn valid_effect_name(name: &str) -> bool {
+	!name.is_empty()
+		&& name.split('.').all(|segment| {
+			!segment.is_empty()
+				&& segment.bytes().all(|byte| {
+					byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+				})
+		})
 }
 
 fn escapes_project(cwd: &str) -> bool {
@@ -345,6 +412,8 @@ struct FilePhase {
 	cwd:             Option<Str>,
 	#[serde(default)]
 	verification:    Option<NativeVerificationSpec>,
+	#[serde(default)]
+	effects:         Vec<Str>,
 }
 
 /// Matches `Phase::new`, whose undeclared rejection route is a retry.
@@ -566,6 +635,50 @@ depends_on = ["a"]
 		write(project.path(), "flow", content);
 		let def = load(project.path(), "flow").expect("load");
 		assert_eq!(def.digest(), "a1f50af3d7fd4130ddeea533a1809d85a40d5f44f4c143265827b413d2d3e3e8");
+	}
+
+	#[test]
+	fn declared_effects_are_listed_per_phase_and_across_the_workflow() {
+		let project = tempfile::tempdir().expect("project");
+		write(
+			project.path(),
+			"ship",
+			"[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \"b\"\neffects = \
+			 [\"pr.create\", \"git.push\"]\n\n[[phase]]\nname = \"review\"\nkind = \"agent\"\nprompt \
+			 = \"r\"\n",
+		);
+		let definition = load(project.path(), "ship").expect("load");
+		let build: Vec<&str> = definition
+			.effects(PhaseName::from_ref("build"))
+			.iter()
+			.map(Str::as_str)
+			.collect();
+		assert_eq!(build, ["pr.create", "git.push"], "declaration order is kept");
+		assert!(definition.effects(PhaseName::from_ref("review")).is_empty());
+		let all: Vec<&str> = definition
+			.declared_effects()
+			.iter()
+			.map(Str::as_str)
+			.collect();
+		assert_eq!(all, ["git.push", "pr.create"], "sorted across the workflow");
+	}
+
+	#[test]
+	fn an_effect_name_must_be_dotted_lowercase_and_declared_once() {
+		let project = tempfile::tempdir().expect("project");
+		let phase = "[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \"b\"\neffects = ";
+		write(project.path(), "upper", &format!("{phase}[\"PR.create\"]\n"));
+		write(project.path(), "empty-segment", &format!("{phase}[\"pr..create\"]\n"));
+		write(project.path(), "twice", &format!("{phase}[\"pr.create\", \"pr.create\"]\n"));
+		assert!(matches!(load(project.path(), "upper"), Err(DefinitionError::BadEffect { .. })));
+		assert!(matches!(
+			load(project.path(), "empty-segment"),
+			Err(DefinitionError::BadEffect { .. })
+		));
+		assert!(matches!(
+			load(project.path(), "twice"),
+			Err(DefinitionError::DuplicateEffect { .. })
+		));
 	}
 
 	#[test]
