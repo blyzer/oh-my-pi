@@ -260,7 +260,8 @@ ADR status: **proposed; S0–S4 implemented, P1 measured, P2 built, P3 open**.
 - **DONE** P1: measured 2026-12-08. A copy reuses the child's prompt cache: 0.995 at the copy point after #925 (0.70 before), on two clean-source replicates. O2 is answered.
 - **DONE** P2: the completion estimator is pure and unwired (`crates/driver/src/completion_probe.rs`), gated by `sv_task_completion_probe` (bool, default false).
 - **OPEN** P3: wiring at depth 0 and the `/hub` row.
-- **OPEN** Re-measure a mid-turn source after #925.
+- **OPEN** Re-measure a mid-turn source after #925 (`docs/audits/adr0056-p1-midturn-measurement.md`,
+  `scripts/measure-adr0056-p1-midturn.py`; live provider credentials required).
 
 ## ADR 0048 — schema and serialization boundaries
 
