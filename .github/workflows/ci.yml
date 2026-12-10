@@ -109,7 +109,15 @@ jobs:
         run: rustup show active-toolchain
       - name: Check formatting
         if: needs.changes.outputs.format_rust != 'false'
-        run: cargo fmt --all -- --check
+        run: |
+          rustup show
+          cargo fmt --version
+          set +e
+          cargo fmt --all -- --check > /tmp/fmt.log 2>&1
+          status=$?
+          cat /tmp/fmt.log
+          echo "cargo fmt exit=$status"
+          exit $status
       - name: Check the CI gate
         run: python3 scripts/check-ci-paths.py
       - name: Test the CI gate script
@@ -251,7 +259,7 @@ jobs:
         run: test -f vendor/python/pyo3-config.txt
       - name: Build the debug omp for the Python session tests
         run: cargo build --quiet -p omp-app --bin omp --locked
-      - name: Test the Python client generator, handshake, session client and commit guard
+      - name: Test the Python client generator, handshake, session client, wheel and commit guard
         env:
           OMP_DESCRIPTOR_SET: ${{ runner.temp }}/omp-descriptor-set.bin
           OMP_BIN: ${{ github.workspace }}/target/debug/omp
@@ -260,6 +268,7 @@ jobs:
           "$RUNNER_TEMP/py314t/bin/python" scripts/test_gen_python_client.py
           "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_hello.py
           "$RUNNER_TEMP/py314t/bin/python" clients/python/test_omp_sessions.py
+          "$RUNNER_TEMP/py314t/bin/python" scripts/test_build_python_wheel.py
           python3 scripts/check-generated-python.py
 
   # ADR 0035: lintx counts bare-string error variants and formatted error

@@ -260,7 +260,7 @@ ADR status: **proposed; S0–S4 implemented, P1 measured, P2 built, P3 wiring an
 - **DONE** P1: measured 2026-12-08. A copy reuses the child's prompt cache: 0.995 at the copy point after #925 (0.70 before), on two clean-source replicates. O2 is answered.
 - **DONE** P2: the completion estimator is pure and unwired (`crates/driver/src/completion_probe.rs`), gated by `sv_task_completion_probe` (bool, default false).
 - **DONE** P3 wiring (branch `feat/adr0056-p3-wiring`, commit `f178cd9f37`): depth 0, interactive host only, gated by `sv_task_completion_probe`; estimate on the `/hub` row. **DONE** P3 acceptance tests (remote invocation `4f9b1273-1cbe-44b8-86b0-1692d73be26e`, 924 passed): child journal byte-identical after a probe; AlwaysAsk with no UI leaves write and shell calls in the probe copy refused, file absent. No `compose_kernel` seam was needed: `KernelOptions.gateway` already injects the scripted gateway.
-- **OPEN** Re-measure a mid-turn source after #925 (still unmeasured).
+- **DONE** Re-measure a mid-turn source after #925: measured 2026-12-09, `docs/audits/adr0056-p1-midturn-20261209.md` (debug build, `claude-sonnet-5`, 18 requests). `claude-sonnet-5-5` was not in the catalog.
 
 ## ADR 0048 — schema and serialization boundaries
 
@@ -478,7 +478,7 @@ Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). 
 
 - **DONE** S0, S1, S1b, S2, S3 pre-work (#770, #772, #773, #779, #854).
 - **DECIDED 2026-12-07** the `InvokeDevice` grant is folded into ADR 0076 scoped capabilities; remote envd support is wanted now; the S3 live run is authorised and runs once with every other pending live proof (ADRs 0075, 0040, 0047).
-- **OPEN** the grant under ADR 0076 (depends on 0076 S1 and S2, not started); `InvokeDevice` against the attached daemon composition and a credential authority there (ADR 0075 D8, ADR 0047 C1); the three `omp-envd` lifecycle tests (`crates/envd/src/lib.rs:2835`, `:2923`, `crates/envd/src/eval/process.rs:3026`) last seen failing on 2026-10-24; the shared live run, blocked by: no stored `buildbuddy` account and no credential grant on 2026-12-07, no spend cap. Plan: `/tmp/adr0081-build-plan.md` (outside the repository).
+- **OPEN** the grant under ADR 0076 (depends on 0076 S1 and S2, not started); `InvokeDevice` against the attached daemon composition and a credential authority there (ADR 0075 D8, ADR 0047 C1); the three `omp-envd` lifecycle tests (`crates/envd/src/lib.rs:2835`, `:2923`, `crates/envd/src/eval/process.rs:3026`) last seen failing on 2026-10-24; S3 live run DONE 2026-12-09 for ADR 0081 alone, with caveats (see the ADR's "S3 live run result"): one passing BuildBuddy job; the key came from `BUILDBUDDY_API_KEY` through a host stand-in, not a stored account. FIXED in `76ff4a0ea3` (offline tests replay the real GetLog reply; a live re-run needs fresh authorisation). Not run: `exec/cancel`; ADRs 0075, 0040 and 0047 live proofs. Plan: `/tmp/adr0081-build-plan.md` (outside the repository).
 
 ## ADR 0055 — web search backends and reader fidelity (accepted 2026-12-02)
 Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to O4 (see `STATUS.md`). Slices are one PR each, in the ADR's order.
@@ -509,7 +509,7 @@ Accepted by the owner 2026-12-07 (in conversation). O1 answered 2026-12-07: the 
 - **DONE** O1 (consumer named), O2 (grpclib 0.4.9 on CPython 3.14t), O3 (gateway capability text), O4 to O7 answered as recommended.
 - **DONE** S0 (#894), S1 (#895), S2 (generator `scripts/gen-python-client.py`, guard `scripts/check-generated-python.py`, tests, CI).
 - **DONE** S3 (S3b, 2026-12-08, `feat/adr0083-s3b`): handshake helper and 4 tests (`test_omp_hello.py`); `omp_sessions.py` 13 tests; the real-daemon Hello and 64 MiB tests run with `OMP_BIN`; ListSessions and Attach (Welcome) run on a real `omp chat` through `clients/python/omp_chat_host.py`. Green on BuildBuddy at `a5c036310a` (debug omp, `just remote remote-python-client-tests`). The prompt test (`test_real_session_prompt_streams_on_real_host`) stays skipped: it needs a scripted provider in the chat host (ADR 0069 Deferred 7), outside the owner's gate.
-- **NOT STARTED** S4 wheel attached to the omp release; unblocked by S3b (merge S3b first; S4 rebases onto it). See ADR 0083 "Status in omp".
+- **DONE** S4 wheel (2026-12-09, `feat/adr0083-s4`): `scripts/build-python-wheel.py`, `scripts/test_build_python_wheel.py` (9 tests, including `wheel_version_equals_omp_version` and `wheel_schema_rev_equals_omp_proto`), `.github/workflows/python-wheel.yml`, and the wheel tests in the `protobuf` job and `just python-client-tests`. Green on BuildBuddy at `e7b6cbed86` (https://app.buildbuddy.io/invocation/a46de872-6dcc-45c4-835b-ae9e0a71564f). Not verified: the owner-only `attach` job against a real draft release; `pip install` of the wheel. No public registry (needs a new record).
 
 ## Superseded task snapshots
 

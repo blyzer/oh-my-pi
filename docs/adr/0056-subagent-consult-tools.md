@@ -1,6 +1,6 @@
 # 0056. Consult a saved session read-only; subagent progress is opt-in and measured
 
-Status: proposed
+Status: accepted
 Date: 2026-11-13
 Area: tools
 
@@ -84,6 +84,8 @@ One PR each. `cl_seance_enabled` (bool, default false) gates S1-S4; `sv_task_com
 | P3 | Wiring | Depth 0 and interactive only; estimate shown on the hub row | No probe at depth 1 or when off; child journal hash unchanged |
 
 **P1 controls.** The copy's first request differs from the child's in two ways that can hide or fake a cache hit: `recover_process_disappearance` (`exit_diagnostics.rs:311`) may append a record, and composition journals class, trust and prompt facts (`kernel.rs:2864-2900`). The spike therefore (1) serializes the system prompt and tool declarations of the child's last request and of the copy's first request and compares their hashes; a cache figure is reported only when the hashes are equal, and otherwise the result is "prefix mismatch", not a cost; (2) runs once against a source that ended cleanly at a turn boundary (no recovery record) and once against a mid-turn copy, so the recovery effect is measured, not assumed; (3) takes cached-token counts from the provider's response for both requests and reports the copy's against the child's own next request.
+
+**P1 mid-turn result (2026-12-09).** Run locally with the debug build, `anthropic/claude-sonnet-5`, two replicates per source, 18 requests, $1.2128 of the $1.50 cap. Clean source: copy 0.999, next 0.999. Mid-turn source: copy 0.997, next 0.998. No prefix mismatches. The requested `claude-sonnet-5-5` is not in this build's catalog. The release build was not measured. Audit: `docs/audits/adr0056-p1-midturn-20261209.md`.
 
 **P1 result (2026-12-08).** A copy does reuse the child's prompt cache, after one fix. Figures are the provider's cached-token counts, as a share of the request's input tokens.
 

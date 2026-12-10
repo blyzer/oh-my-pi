@@ -122,7 +122,7 @@ These compare the transcripts with what `AcpExecutor` (`crates/envd/src/acp_clie
 
 ## Live handshakes, 2026-12-06
 
-Five installed CLIs were checked from their own `--help` output. Two have an ACP stdio mode (`agy`, `junie`) and were probed. Three do not (`cursor-agent`, `claude`, `codex`); each has a `-no-native-acp.md` note and no probe was run. Signed-in runs use `--inherit-login` with `--connect-only` where no prompt is wanted. Throwaway working directories were created under `/tmp` (`TMPDIR=/tmp`). Every permission request was answered with a rejection. Account emails and local paths are redacted.
+Five installed CLIs were checked from their own `--help` output. Two have an ACP stdio mode (`agy`, `junie`) and were probed. Three do not (`grok`, `claude`, `codex`); each has a `-no-native-acp.md` note and no probe was run. Signed-in runs use `--inherit-login` with `--connect-only` where no prompt is wanted. Throwaway working directories were created under `/tmp` (`TMPDIR=/tmp`). Every permission request was answered with a rejection. Account emails and local paths are redacted.
 
 | Binary | Version | Transcript | What it records |
 |---|---|---|---|
@@ -135,7 +135,7 @@ Five installed CLIs were checked from their own `--help` output. Two have an ACP
 | `junie --acp=true` | 26.11.3 (4171.6) | [junie-signed-in](junie-signed-in.md) | signed in, connect-only plus one permission turn |
 | `junie --acp=true` | 26.11.3 (4171.6) | [junie-connect-only](junie-connect-only.md) | signed in, initialize and session/new only |
 | `junie --acp=true` | 26.11.3 (4171.6) | [junie-short-turn](junie-short-turn.md) | signed in, one turn; the prompt failed, so the gate run was not made |
-| `cursor-agent` | 2026.11.22-e9042b2 | [cursor-agent-no-native-acp](cursor-agent-no-native-acp.md) | help lines only, not probed |
+| `grok` | 2026.11.22-e9042b2 | [grok-no-native-acp](grok-no-native-acp.md) | help lines only, not probed |
 | `claude` | 2.1.337 | [claude-no-native-acp](claude-no-native-acp.md) | help lines only, not probed |
 | `codex` | codex-cli 0.173.0 | [codex-no-native-acp](codex-no-native-acp.md) | help lines only, not probed |
 
@@ -145,7 +145,7 @@ Five installed CLIs were checked from their own `--help` output. Two have an ACP
 |---|---|---|---|---|---|---|---|---|
 | `agy` | `agy acp` | 1 | `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform` | ok, signed in or out | signed out: `-32000 Authentication required`, no `data`; signed in: ok, relative cwd also accepted | `ok`, `stopReason=end_turn` | `stopReason=cancelled` after 2.5 s | 1 request with options `allow_once` and `reject_once`; rejected; `probe.txt` not created; `stopReason=end_turn` |
 | `junie` | `junie --acp=true` | 1 | `jetbrains-account` | ok when the launcher can find its install; with an isolated HOME there is no reply | signed in: ok; relative cwd: `-32002` with `data.reason` `cwd_not_found` | `-32002 No models are currently available for submission`, `data.reason` `model_not_available` (both prompts tried) | prompt failed before a turn ran; not shown | not reached, 0 requests |
-| `cursor-agent` | none in help | not run | not run | not run | not run | not run | not run | not run |
+| `grok` | none in help | not run | not run | not run | not run | not run | not run | not run |
 | `claude` | none in help | not run | not run | not run | not run | not run | not run | not run |
 | `codex` | none in help | not run | not run | not run | not run | not run | not run | not run |
 
@@ -171,4 +171,4 @@ What the transcripts show beyond the table:
 
 - `session/cancel` mid-turn for `junie`, and its permission behaviour: the prompt failed before any turn ran.
 - `agy` or `junie` behaviour in a non-default mode or with `session/set_mode`.
-- Native ACP for `cursor-agent`, `claude` and `codex`: the help shows none, and a third-party bridge was not evaluated (an owner question in each `-no-native-acp.md`).
+- Native ACP for `grok`, `claude` and `codex`: the help shows none, and a third-party bridge was not evaluated (an owner question in each `-no-native-acp.md`).
