@@ -1418,3 +1418,122 @@ async fn continue_visible_role_and_collapse_prior_are_honored() {
 		.expect("user-role continuation");
 	assert_eq!(second.2, Some(Value::Bool(false)), "visible=false on the user continuation");
 }
+
+/// Never answers `session_shutdown`; the budget it reports is the one under
+/// test.
+struct SilentShutdownHost {
+	budget: Option<Duration>,
+}
+
+impl omp_agent::NativeHookHost for SilentShutdownHost {
+	fn decide<'a>(
+		&'a self,
+		_: HookEventId,
+		_: &'a Value,
+	) -> omp_agent::BoxFut<'a, omp_agent::NativeReply> {
+		Box::pin(std::future::pending())
+	}
+
+	fn shutdown_budget(&self) -> Option<Duration> {
+		self.budget
+	}
+}
+
+/// Answers `session_shutdown` only after the end has yielded once, and has no
+/// budget.
+struct LateShutdownHost {
+	replied: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl omp_agent::NativeHookHost for LateShutdownHost {
+	fn decide<'a>(
+		&'a self,
+		_: HookEventId,
+		_: &'a Value,
+	) -> omp_agent::BoxFut<'a, omp_agent::NativeReply> {
+		let replied = Arc::clone(&self.replied);
+		Box::pin(async move {
+			tokio::task::yield_now().await;
+			replied.store(true, std::sync::atomic::Ordering::SeqCst);
+			omp_agent::NativeReply::defer()
+		})
+	}
+
+	fn shutdown_budget(&self) -> Option<Duration> {
+		None
+	}
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().extend_from_slice(bytes);
+		Ok(bytes.len())
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+	type Writer = Self;
+
+	fn make_writer(&'a self) -> Self::Writer {
+		self.clone()
+	}
+}
+
+#[tokio::test]
+async fn a_host_past_its_shutdown_budget_is_dropped_and_the_drop_is_logged() {
+	let logs = LogBuffer::default();
+	let subscriber = tracing_subscriber::fmt()
+		.with_max_level(tracing::Level::WARN)
+		.with_ansi(false)
+		.with_writer(logs.clone())
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let (gate, _receiver) = HookGate::channel();
+	let gate = Arc::new(gate);
+	gate.attach_native(Arc::new(SilentShutdownHost { budget: Some(Duration::ZERO) }), &[
+		HookEventId::HookEventSessionShutdown,
+	]);
+	let hooks = LifecycleHooks::new(gate);
+	let directory = tempfile::tempdir().expect("temporary directory");
+	let session = fresh_session(&directory.path().join("ending.oms"));
+	hooks
+		.session_shutdown(&omp_agent::SessionShutdown::new(
+			&session,
+			omp_agent::ShutdownReason::UserExit,
+		))
+		.await;
+	let logged = String::from_utf8(logs.0.lock().clone()).expect("utf-8 log");
+	assert!(logged.contains("outlived its shutdown budget"), "{logged}");
+	assert!(logged.contains("HookEventSessionShutdown"), "{logged}");
+	assert!(logged.contains("user_exit"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_host_without_a_shutdown_budget_is_awaited_to_its_reply() {
+	let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let (gate, _receiver) = HookGate::channel();
+	let gate = Arc::new(gate);
+	gate.attach_native(Arc::new(LateShutdownHost { replied: Arc::clone(&replied) }), &[
+		HookEventId::HookEventSessionShutdown,
+	]);
+	let hooks = LifecycleHooks::new(gate);
+	let directory = tempfile::tempdir().expect("temporary directory");
+	let session = fresh_session(&directory.path().join("ending.oms"));
+	hooks
+		.session_shutdown(&omp_agent::SessionShutdown::new(
+			&session,
+			omp_agent::ShutdownReason::UserExit,
+		))
+		.await;
+	assert!(
+		replied.load(std::sync::atomic::Ordering::SeqCst),
+		"the end waited for the host's reply"
+	);
+}
