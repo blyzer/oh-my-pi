@@ -133,10 +133,17 @@ Notes on the table:
 - `local-stt` and `local-tts` cannot be built on Linux at all today. Keeping them opt-in is consistent with that, and it is a separate problem (below).
 - Acceptance is not changed.
 
-**Owner question (not decided here).** The workspace enables candle's `metal` feature unconditionally (root `Cargo.toml` lines 43–45), so Linux builds `objc2`. Moving `metal` into a macOS-only dependency entry would let `local-stt` and `local-tts` build on Linux and be timed. It was not done here: the change alters macOS wiring, and no macOS build can be run from this environment (no macOS runner; see `remote-verification-trial.md`).
+**Owner question: decided and done (2026-12-10, branch `chore/candle-metal-macos-only`).** Owner decision: yes, move candle's `metal` feature to macOS only. Done: the workspace entries for `candle-core`, `candle-nn` and `candle-transformers` keep their versions without `metal` (root `Cargo.toml`); `crates/ai/Cargo.toml` enables `metal` in its existing `cfg(target_os = "macos")` table. `Cargo.lock` is unchanged. Remote evidence on pushed commit `e5d153628f` (BuildBuddy invocation ids):
+- Before, `origin/omp2` `ef3ba56e48`: `check-pkg-features omp-ai local-stt,local-tts` exit 101, `objc2 only works on Apple platforms` (`a35b6b3c-1ff4-4af7-b238-a774674afd29`).
+- After: a forced re-check of `omp-ai` with `local-stt,local-tts` compiled it (`Compiling omp-ai`, `Finished`, exit 0; `6460cc7b-4f32-44e2-bc68-d29e2a8b7d2e`). The committed recipe `check-pkg-features omp-ai local-stt,local-tts` also exited 0 (`256ad3b7-3844-4d50-a57d-c9477405eb6b`), but cargo found `omp-ai` fresh there, so it is not counted alone.
+- Linux graph, read with `cargo tree` (no compile): `objc2@0.6.5` and `candle-metal-kernels` are absent for `omp-app` in the default, `local-stt,local-tts` and `local-all` sets (`59c644da-9339-4893-80c2-4555dccb9093`, `949b7c4f-a7ce-4b5c-836a-f17c8031a3f2`). The same query with `--target all` finds `objc2` through `candle-metal-kernels`, so the query can see it. candle-core, candle-nn and candle-transformers have no `metal` feature on Linux.
+- macOS graph, `cargo tree --target aarch64-apple-darwin`: `metal` is on for candle-core, candle-nn and candle-transformers (`59c644da-9339-4893-80c2-4555dccb9093`).
+- Guards: `check-pkg omp-ai` exit 0 (`927cd914-b190-4671-b027-f4caf7256979`); `lintx-ratchet` exit 0, `error-str-payload` 45 found against baseline 45 (`c95666d8-7d75-4be9-825e-1175bc4d02b8`); `check-minimal-caps` exit 0 (`a11d56ee-e967-4f0d-8541-f5dd764e71b9`).
+- macOS compilation is verified by CI only. No local or remote macOS build was run.
+`local-stt` and `local-tts` are still left out of `local-all`. Whether they join it is an owner call, not part of this change.
 
 **Not measured.**
 - `local-applefm`: Apple-only (`objc2` Apple path, no macOS runner).
-- `local-stt` and `local-tts`: cold builds fail on Linux (above); no timing, no incremental, no binary size.
+- `local-stt` and `local-tts`: not timed (no timing, no incremental, no binary size). They build on Linux since the change in the owner question above.
 - macOS hosts (no runner). Counts from section 2 (Darwin host) are not comparable with the Linux counts here.
 - Run-to-run noise: one run per set.
