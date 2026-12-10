@@ -44,9 +44,9 @@ use omp_e2e::{
 use omp_env::EnvClient;
 use omp_envd::placement::{JsonlPlacementAudit, PlacementBinding, PlacementCredentials};
 use omp_exec::{
-	BackendId, Eligibility, ExecutionBackend, ExecutionEvent, ExecutionId, ExecutionRequest,
-	ExecutionRun, Intent, NeedSet, OutputSpec, Platform, PlatformRequirement, ReattachContext,
-	ResourceRequirements, ToolchainId,
+	BackendId, CancelOutcome, Eligibility, ExecutionBackend, ExecutionEvent, ExecutionId,
+	ExecutionRequest, ExecutionRun, Intent, NeedSet, OutputSpec, Platform, PlatformRequirement,
+	ReattachContext, ResourceRequirements, ToolchainId,
 };
 use omp_proto::env::v1 as pb;
 use parking_lot::Mutex;
@@ -275,10 +275,11 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 		tokio::time::sleep(POLL_PACE).await;
 	}
 	let elapsed = started.elapsed();
-	if settled.is_none() {
-		let outcome = run.cancel().await;
-		println!("LIVE cancel after the {RUN_LIMIT:?} limit: {outcome:?}");
-	}
+	// `exec/cancel` through the route, before the relay stops. The extension has no
+	// REST cancel, so it replies `unsupported`, which the driver maps to
+	// `CancelOutcome::Unsupported`.
+	let cancel = run.cancel().await;
+	println!("LIVE exec/cancel: {cancel:?} (settled before cancel: {})", settled.is_some());
 	relay.abort();
 	serving.abort();
 
@@ -296,6 +297,14 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	assert!(
 		asked.lock().iter().any(|line| line.contains("exec/start")),
 		"exec/start did not ask before it ran"
+	);
+	// The job's own stdout reached the log: `get_log` read the real reply (ADR 0081
+	// S3 fix).
+	assert!(log.contains("omp-adr0081-s3-live-ok"), "the run's log lacks the echo line: {log:?}");
+	assert_eq!(
+		cancel,
+		CancelOutcome::Unsupported,
+		"exec/cancel must reach the extension and map its reply"
 	);
 	let result = settled
 		.ok_or_else(|| error(format!("the run did not settle within {RUN_LIMIT:?}")))?
