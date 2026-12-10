@@ -91,7 +91,7 @@ AGENTS.md asks for two passes: several viewpoints, and fresh-context reviewers. 
 
 ## Flip trigger
 
-Measure on a build that contains #952 (`origin/omp2` at or after `1b7815d914`), with `sv_task_completion_probe` on, `claude-sonnet-5-5` as the child model, and driver debug logging on. A dropped reply already logs at `probe.rs:112` as `completion probe reply dropped`, and a `TooLong` error names the field and length (`completion_probe.rs` `EstimateError::TooLong`, about lines 88-93). No code change is needed to count.
+Measure on a build that contains #952 (`origin/omp2` at or after `1b7815d914`), with `sv_task_completion_probe` on, `claude-sonnet-5-5` as the child model, and driver debug logging on. A dropped reply already logs at `probe.rs:112` as `completion probe reply dropped`, and a `TooLong` error names the field and length (`completion_probe.rs` `EstimateError::TooLong`, lines 87-94). No code change is needed to count.
 
 Switch to Option A if either holds over at least 40 real probes on at least 3 different children:
 
