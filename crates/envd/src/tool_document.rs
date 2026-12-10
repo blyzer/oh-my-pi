@@ -63,7 +63,7 @@ use url::Url;
 use super::tool_url::ssh;
 use super::{
 	blobs::BlobHost,
-	docs::{DocumentError, DocumentHost, DocumentLease, lease_target},
+	docs::{DocumentError, DocumentHost, DocumentLease, MalformedReason, lease_target},
 	editor_base::{CommitAnchor, EditorConflict, start_write_backs},
 	tool_url::local::{self, LocalWriteError},
 };
@@ -844,9 +844,9 @@ pub(super) async fn read_whole(
 		.await?;
 	match response.body {
 		Some(read_document_response::Body::Content(content)) => Ok(content),
-		_ => {
-			Err(DocumentError::MalformedResponse(sf!("whole document read did not return content",)))
-		},
+		_ => Err(DocumentError::MalformedResponse(MalformedReason::Unexpected {
+			expected: "whole document read did not return content",
+		})),
 	}
 }
 

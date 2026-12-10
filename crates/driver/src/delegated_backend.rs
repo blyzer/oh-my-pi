@@ -382,16 +382,7 @@ impl ExecutionRun for DelegatedRun {
 				.await;
 
 			match result {
-				Ok(v) => {
-					let outcome = v.get("outcome").and_then(|o| o.as_str()).unwrap_or("");
-					match outcome {
-						"unsupported" => CancelOutcome::Unsupported,
-						"cancelled" => CancelOutcome::Cancelled,
-						"already-settled" => CancelOutcome::AlreadySettled,
-						"requested" => CancelOutcome::Requested,
-						_ => CancelOutcome::Failed,
-					}
-				},
+				Ok(v) => cancel_outcome(&v),
 				Err(_) => CancelOutcome::Failed,
 			}
 		}
@@ -446,14 +437,7 @@ impl DelegatedBackend {
 		}
 		let (output, next_log_cursor) = match self.call_device(device::GET_LOG, log_args).await {
 			Ok(result) => {
-				let output = result
-					.get("output")
-					.and_then(Value::as_str)
-					.filter(|output| !output.is_empty())
-					.map(|output| OutputFrame {
-						stream: Stream::Combined,
-						bytes:  CowBytes::from(output.as_bytes().to_vec()),
-					});
+				let output = log_frame(&result);
 				(output, next_cursor(&result).or(log_cursor))
 			},
 			Err(error) => {
@@ -494,6 +478,30 @@ impl DelegatedBackend {
 			_ => ExecutionEvent::Queued,
 		};
 		DelegatedNext { event, output, poll_cursor: next_poll_cursor, log_cursor: next_log_cursor }
+	}
+}
+
+/// The output of one `exec/get_log` reply as a combined frame; none when the
+/// reply holds no output.
+fn log_frame(result: &Value) -> Option<OutputFrame> {
+	result
+		.get("output")
+		.and_then(Value::as_str)
+		.filter(|output| !output.is_empty())
+		.map(|output| OutputFrame {
+			stream: Stream::Combined,
+			bytes:  CowBytes::from(output.as_bytes().to_vec()),
+		})
+}
+
+/// Maps the extension's `exec/cancel` reply to the backend's cancel outcome.
+fn cancel_outcome(reply: &Value) -> CancelOutcome {
+	match reply.get("outcome").and_then(Value::as_str).unwrap_or("") {
+		"unsupported" => CancelOutcome::Unsupported,
+		"cancelled" => CancelOutcome::Cancelled,
+		"already-settled" => CancelOutcome::AlreadySettled,
+		"requested" => CancelOutcome::Requested,
+		_ => CancelOutcome::Failed,
 	}
 }
 
@@ -572,6 +580,52 @@ mod tests {
 		let spec = ExtHostSpec::new(HostKey::new("client", "sandboxed", "test.acme"), manifest);
 		let declared = DelegateParent::declared_by(&[spec]);
 		assert_eq!(&declared[..], &[DelegateParent::new("acme", 2)]);
+	}
+
+	#[test]
+	fn cancel_reply_maps_to_the_backend_outcome() {
+		let reply = |outcome: &str| serde_json::json!({ "outcome": outcome });
+		assert_eq!(cancel_outcome(&reply("unsupported")), CancelOutcome::Unsupported);
+		assert_eq!(cancel_outcome(&reply("cancelled")), CancelOutcome::Cancelled);
+		assert_eq!(cancel_outcome(&reply("already-settled")), CancelOutcome::AlreadySettled);
+		assert_eq!(cancel_outcome(&reply("requested")), CancelOutcome::Requested);
+		assert_eq!(cancel_outcome(&reply("refused")), CancelOutcome::Failed);
+		assert_eq!(cancel_outcome(&serde_json::json!({})), CancelOutcome::Failed);
+	}
+
+	#[test]
+	fn the_extension_unsupported_cancel_reply_maps_to_unsupported() {
+		// The reply the extension's REST client gives (`client.py` `cancel_run`), with
+		// its reason.
+		let reply = serde_json::json!({
+			"outcome": "unsupported",
+			"reason": "BuildBuddy REST API has no cancel endpoint; gRPC required",
+		});
+		assert_eq!(cancel_outcome(&reply), CancelOutcome::Unsupported);
+	}
+
+	#[test]
+	fn log_reply_output_becomes_one_combined_frame() {
+		let frame = log_frame(&serde_json::json!({
+			"output": "omp-adr0081-s3-live-ok\n",
+			"nextCursor": "",
+		}))
+		.map(|frame| (frame.stream, String::from_utf8_lossy(&frame.bytes).into_owned()));
+		assert_eq!(frame, Some((Stream::Combined, "omp-adr0081-s3-live-ok\n".to_owned())));
+	}
+
+	#[test]
+	fn log_reply_without_output_yields_no_frame() {
+		assert!(log_frame(&serde_json::json!({ "output": "", "nextCursor": "t2" })).is_none());
+		assert!(log_frame(&serde_json::json!({ "nextCursor": "" })).is_none());
+	}
+
+	#[test]
+	fn next_cursor_is_read_only_when_non_empty() {
+		let cursor = |result: Value| next_cursor(&result).map(|c| c.as_str().to_owned());
+		assert_eq!(cursor(serde_json::json!({ "nextCursor": "t2" })), Some("t2".to_owned()));
+		assert_eq!(cursor(serde_json::json!({ "nextCursor": "" })), None);
+		assert_eq!(cursor(serde_json::json!({})), None);
 	}
 
 	#[test]

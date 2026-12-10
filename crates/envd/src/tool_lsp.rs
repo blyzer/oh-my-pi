@@ -160,7 +160,7 @@ fn document_error_detail(error: DocumentError) -> Str {
 		DocumentError::Protocol { code, message } => {
 			Str::from(format!("document server error {code}: {message}"))
 		},
-		DocumentError::MalformedResponse(message) => message,
+		DocumentError::MalformedResponse(message) => Str::from(message.to_string()),
 		DocumentError::WriteScope(denied) => Str::from(denied.to_string()),
 	}
 }
