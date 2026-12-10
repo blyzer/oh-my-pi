@@ -265,6 +265,32 @@ Consequences of this amendment:
 - **DONE (rescue wave 1):** eight D5 candidate ports restored under `extensions/` against the frozen `omp.*` API (`extensions/RESCUE.md`). Documented Gaps remain where typed journal / `omp.state` APIs were removed.
 - **DONE (ADR 0046 item 4):** chat-host slot/overlay/`dynamic_mount` arms; UI-bound ports `sidebar`, `hover-cards`, `welcome-chrome` restored. Phase 5 remainder is empty.
 
+## Amendment (2026-12-10)
+
+**Owner decision (2026-12-10): trim Phase 1 to the 300 budget, not 363.** The budget is unchanged. This amendment records a measured count and the open choices. It leaves the status line above unchanged and does not accept any new decision.
+
+**Recount.** The figures below were measured on 2026-12-10, not relayed. The command, commit, runner, log, and raw-output hashes are in the [recount log](../audits/adr0049-phase1-recount-2026-12-10.md); the counter is `docs/audits/adr0049-recount/count.py`. Each count is `cargo tree -p <crate> -e normal,build --target <triple> --locked --offline`, root included, the convention that reproduces this ADR's 363 and 357.
+
+| Measure | Linux x86_64 | Apple aarch64 |
+|---|---:|---:|
+| Baseline `6b19998751` (before J): `omp-exec-ssh` | 363 (reproduces) | 357 (reproduces) |
+| Baseline: `omp-exec-local` | 262 (reproduces) | 255 (reproduces) |
+| Landed `origin/omp2` `49ae1f1dd5` (J, S, X, P1, squashed in #922): `omp-exec-ssh` | **293** | **292** |
+| Landed: `omp-exec-local` | 194 | 192 |
+
+On the recorded convention the Phase 1 exit holds at `49ae1f1dd5`: both `exec-*` closures are at most 300, and neither has an `omp-envd` edge. The 293 in the 2026-12-07 paragraph was owner-relayed; it is now measured at that commit. The four trims remove 70 packages from the Linux `omp-exec-ssh` closure and add none. They also cut `omp-exec-local` from 262 to 194, because `omp-exec` drops `omp-journal` and `omp-sandbox`.
+
+**Set chosen: landed J+S+X+P1.** Candidate sets measured (Linux `omp-exec-ssh`, root included): J+S 334 and J+S+X 328, neither reaches 300; J+S+P1 300, which reaches it with margin 0 and is not committed; J+S+X+P1 293, which is landed. The ADR's rules do not choose between the two sets that reach 300. D3 allows any set of reversible items and sets no tie-breaker or margin. D4 does not separate them, because X moves `workspace_trust` into `omp-core` without weakening it. The landed set is chosen because it is already on the base, it is measured, and it keeps a margin of 7. Dropping X would need a code revert (`58a83a56af`), which this change does not make.
+
+**Rows dropped by this amendment: none.** X (`58a83a56af`, `omp-ssh` stops depending on `omp-ext`, 6 packages) is the one row the owner may drop if the set must be minimal; see the open questions.
+
+**Counting rule (new).** A count recorded in this ADR, `STATUS.md`, `TASKS.md`, or an audit must carry: the exact command; the commit SHA measured; the runner (host, architecture, cargo version, and toolchain pin); the date; and a log in `docs/audits/` with the sha256 of the raw output. A figure without these is labelled owner-relayed and is not a measurement.
+
+**Open, owner decisions (not decided here):**
+1. Keep the landed set (293, margin 7), or revert X to reach the minimal J+S+P1 (300 with the root included, 299 without; margin 0 or 1).
+2. Count convention. The 2026-12-07 method text says "below the crate's own node", but the figures (363, 357, 293) reproduce only with the root included. Without the root the counts are one lower (362, 356, 292, 291). Both readings are at most 300 for both sets, so the exit does not change. The owner must choose the convention of record.
+3. The `local` (candle) default (D3.7) is still undecided. It is listed here and is not decided by this amendment.
+
 ## References
 - ADRs 0024, 0025, 0027, 0028, 0036, 0040 (2026-11-05 amendment), 0045, 0046, 0047 (2026-11-05 amendment), 0050 (accepted 2026-11-11; Phase 2S).
 - `docs/research/envd-responsibility-audit.md`; `docs/research/exec-out-of-core.md`; `docs/research/omp-v1-vs-omp2-architecture.md`.
