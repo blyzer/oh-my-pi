@@ -1,0 +1,26 @@
+id = "omp.e2b"
+name = "E2B-API execution adapter"
+version = "0.1.0"
+omp_api = 1
+description = "Execution backend over the E2B sandbox API (ADR 0052 D8): one sandbox per execution; Vibemon or any E2B-compatible endpoint"
+entry = "omp_e2b"
+capabilities = ["env.net", "env.net.fetch"]
+
+# Delegate parent. The family e2b selects this adapter through sv_exec_remote_profile.
+[[declarations]]
+id = "exec"
+kind = "soft"
+module = "omp_e2b"
+key = "exec@e2b.1"
+trigger = "lazy"
+api = 1
+failure = "fail-closed"
+
+[[declarations]]
+id = "mount_exec_leaves"
+kind = "hook"
+module = "omp_e2b"
+key = "extension_activate/observe"
+trigger = "lazy"
+api = 1
+failure = "fail-open"
