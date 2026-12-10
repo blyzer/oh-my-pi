@@ -24,10 +24,18 @@ use crate::{
 };
 
 /// The one question a probe asks, answered as one JSON line.
-pub const PROBE_TASK: &str = "Estimate how far this subagent's work has progressed. Reply with \
-                              exactly one line of JSON and nothing else: {\"pct\": <0-100>, \
-                              \"stage\": \"<what it is doing now>\", \"watch\": \"<what to watch \
-                              for>\"}. Do not call tools.";
+///
+/// It states the reply limits of ADR 0056 D7, because `parse_reply` drops a
+/// reply that breaks them. The numbers here must equal
+/// [`MAX_STAGE_CHARS`](crate::completion_probe::MAX_STAGE_CHARS) and
+/// [`MAX_WATCH_CHARS`](crate::completion_probe::MAX_WATCH_CHARS); a test below
+/// fails when they drift.
+pub const PROBE_TASK: &str =
+	"Estimate how far this subagent's work has progressed. Reply with exactly one line of JSON and \
+	 nothing else: {\"pct\": <0-100>, \"stage\": \"<what it is doing now>\", \"watch\": \"<what to \
+	 watch for>\"}. pct is an integer from 0 to 100. stage is at most 80 characters. watch is at \
+	 most 200 characters. A longer stage or watch makes the whole reply unusable, so keep both \
+	 short. Do not call tools.";
 
 /// Whether a probe may run for a child spawned by a session at `depth`: depth
 /// 0 only, and only while the convar is on. The interactive-host condition is
@@ -167,7 +175,8 @@ pub async fn ask_source(source: &ProbeSource) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::gate;
+	use super::{PROBE_TASK, gate};
+	use crate::completion_probe::{MAX_STAGE_CHARS, MAX_WATCH_CHARS};
 
 	#[test]
 	fn the_probe_runs_only_at_depth_zero_with_the_convar_on() {
@@ -175,5 +184,19 @@ mod tests {
 		assert!(!gate(0, false), "off by default: the convar gates the probe");
 		assert!(!gate(1, true), "no probe for a child of a child");
 		assert!(!gate(2, true));
+	}
+
+	#[test]
+	fn the_probe_question_states_the_reply_limits() {
+		// PROBE_TASK spells the limits out as literals; these assertions fail
+		// when a constant in completion_probe.rs changes without the question.
+		assert!(
+			PROBE_TASK.contains(&format!("at most {MAX_STAGE_CHARS} characters")),
+			"stage limit missing from PROBE_TASK"
+		);
+		assert!(
+			PROBE_TASK.contains(&format!("at most {MAX_WATCH_CHARS} characters")),
+			"watch limit missing from PROBE_TASK"
+		);
 	}
 }
