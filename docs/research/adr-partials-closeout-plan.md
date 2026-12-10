@@ -141,7 +141,7 @@ C2 before C3. C5 and C6 before B2. D1 before 0040-G6. 0036-G1 before G2 and G3. 
 | O-3 | Ratify design Q18 (extension-supplied argument vector); Antigravity bridge and Claude Code licence | 0043-G1, G2, G6, G7 |
 | O-4 | Ratify the 2026-12-02 reconnect rules; Stdin control or data; queued-invoke drop on saturation (`docs/adr/TASKS.md:137-139`) | 0045-G2, G3, G4 |
 | O-5 | ADR 0041 phase 4, per item: `flow` surface, `set_stylesheet` caller, `TERN_BLOB_DIR` (`TASKS.md:326`) | 0041-G2, G3, G4 |
-| O-6 | ADR 0049 Phase 1: which counting method (workspace 363 packages or selected 273) and budget 300; owner chose "method first" on 2026-11-16 (`TASKS.md:245`) | 0049-G1 |
+| O-6 | ADR 0049 Phase 1: counting method decided 2026-12-07; budget 300 trim decided 2026-12-10 (PR #951, recount `docs/audits/adr0049-phase1-recount-2026-12-10.md`). Open: keep the landed 293 set or revert X to reach 300; count convention (root included or not) | 0049-G1 |
 | O-7 | ADR 0052 O2: router in `omp-driver` or a new crate; accept 0052 | 0052-G2 |
 | O-8 | ADR 0053 O1 (unverified by default), O2 (what counts as independent), O3 (EGM dependency) | 0053-G1, G2, G3 |
 | O-9 | ADR 0075: ratify `PlacementBinding.client` hook; PR #738 questions (manifest request grammar, `url` in `omp-ext`) | 0075-G3, G5 |
@@ -304,7 +304,7 @@ Class, grade, state at the pin, evidence, then slice or gate. IDs are `ADR-Gn`; 
 - 0048-G7 DESIGN S: gateway Hello ignores its request (`crates/rpc/src/hello.rs:38`). D14.
 
 ### 0049
-- 0049-G1 OWNER L: Phase 1 exit (exec-* closure at most 300) awaits the counting method (`TASKS.md:245`). O-6.
+- 0049-G1 OWNER L: Phase 1 trimmed to the 300 budget (owner 2026-12-10); measured at `49ae1f1dd5`: `omp-exec-ssh` 293, `omp-exec-local` 194 (PR #951, `docs/audits/adr0049-phase1-recount-2026-12-10.md`). Open: keep the 293 set or revert X to reach 300 with margin 0; count convention (root included or not). O-6.
 - 0049-G2 DESIGN S: same as 0045-G6. D2.
 - 0049-G3 DESIGN S: same as 0040-G5. D1.
 - 0049-G4 IMPL S: path-grant re-issue after an extension source edit untested. C9.
