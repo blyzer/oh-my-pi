@@ -625,7 +625,10 @@ impl NativeReply {
 /// before the process (or the session switch) goes on without them.
 pub const SESSION_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1500);
 
-/// [`SESSION_SHUTDOWN_BUDGET`] as the payload's `budget` field.
+/// The production default of [`SESSION_SHUTDOWN_BUDGET`], as the payload's
+/// `budget` field. This field is informational only: it is written once, before
+/// any host is known. The budget actually applied is each host's
+/// `shutdown_budget()`, bounded per hook by the driver.
 const SESSION_SHUTDOWN_BUDGET_TEXT: &str = "1500ms";
 
 /// Why a session ends (Python `ShutdownReason`).
@@ -824,8 +827,14 @@ pub fn journal_name(session: &omp_session::Session) -> Str {
 pub trait NativeHookHost: Send + Sync + 'static {
 	/// Decides one gateable (or `agent_settled`) event. `session_shutdown`
 	/// arrives here too: the session's end awaits the reply for at most
-	/// [`SESSION_SHUTDOWN_BUDGET`] and ignores its verdict.
+	/// [`NativeHookHost::shutdown_budget`] and ignores its verdict.
 	fn decide<'a>(&'a self, event: HookEventId, payload: &'a JsonValue) -> BoxFut<'a, NativeReply>;
+	/// How long a session's end awaits this host's `session_shutdown` reply:
+	/// [`SESSION_SHUTDOWN_BUDGET`] by default. `None` awaits the reply with no
+	/// wall-clock bound of the end's own; the host's hook deadlines still apply.
+	fn shutdown_budget(&self) -> Option<Duration> {
+		Some(SESSION_SHUTDOWN_BUDGET)
+	}
 	/// Observes one lifecycle notification; must not block the caller.
 	fn observe(&self, event: HookEventId, payload: &JsonValue) {
 		let _ = (event, payload);
@@ -1046,10 +1055,11 @@ impl LifecycleHooks {
 
 	/// Reaches the end of a session (quit, a finished one-shot run, a switch
 	/// to another session): in-process hosts that declared
-	/// `session_shutdown` run concurrently for at most
-	/// [`SESSION_SHUTDOWN_BUDGET`], their verdicts ignored, then extension
+	/// `session_shutdown` run concurrently, each for at most its
+	/// [`NativeHookHost::shutdown_budget`], their verdicts ignored; a host past
+	/// its budget is dropped with a `warn!` naming the event. Then extension
 	/// observers get the lossy observation. Nothing here blocks or fails the
-	/// end past the budget.
+	/// end past the budgets.
 	pub async fn session_shutdown(&self, shutdown: &SessionShutdown) {
 		let event = HookEventId::HookEventSessionShutdown;
 		let native = self.gate.native_subscribed(event);
@@ -1068,14 +1078,26 @@ impl LifecycleHooks {
 		};
 		if native {
 			let hosts = self.gate.native_hosts(event);
-			let replies =
-				futures::future::join_all(hosts.iter().map(|host| host.decide(event, &payload)));
-			if tokio::time::timeout(SESSION_SHUTDOWN_BUDGET, replies)
-				.await
-				.is_err()
-			{
-				tracing::debug!("session_shutdown hosts outlived the shutdown budget");
-			}
+			futures::future::join_all(hosts.iter().map(|host| {
+				let reply = host.decide(event, &payload);
+				let budget = host.shutdown_budget();
+				async move {
+					let Some(budget) = budget else {
+						let _ = reply.await;
+						return;
+					};
+					if tokio::time::timeout(budget, reply).await.is_err() {
+						tracing::warn!(
+							event = ?event,
+							session = %shutdown.session_id,
+							reason = %shutdown.reason,
+							?budget,
+							"a session-end hook outlived its shutdown budget; the event was dropped"
+						);
+					}
+				}
+			}))
+			.await;
 		}
 		if self.gate.subscribed(event)
 			&& let Ok(encoded) = serde_json::to_vec(&payload)
