@@ -28,6 +28,7 @@ use crate::read::{
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Fault {
 	/// The resource refused the write.
+	// lintx-allow: error-str-payload model-facing special-write refusal text from the resource; rendered once at this boundary
 	#[error("{message}")]
 	Message {
 		/// Exact model-facing error text.
