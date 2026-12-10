@@ -39,7 +39,11 @@ class DeviceSourceTests(unittest.TestCase):
             and any(isinstance(t, ast.Name) and t.id == "EXEC_PARENT" for t in node.targets)
         )
         name = call.args[0].value
-        kwargs = {keyword.arg: keyword.value.value for keyword in call.keywords}
+        kwargs = {
+            keyword.arg: keyword.value.value
+            for keyword in call.keywords
+            if isinstance(keyword.value, ast.Constant)
+        }
         self.assertEqual(name, "exec_buildbuddy")
         self.assertEqual(kwargs["family"], "buildbuddy")
         manifest = tomllib.loads((ROOT / "omp.toml").read_text(encoding="utf-8"))
