@@ -629,7 +629,13 @@ An ADW run is never itself a workstream. A workstream owns several runs, some co
 
 **Not decided here.** (No fleet crate exists yet, so workstream types have no home until one is created; B3's lease protocol is the fleet one, and the single-host lease is ADR 0051 D6.) The workstream record schema; the compensation policy language; how a workstream is created from a human request (the Foreman path versus a ticket). These need the owner.
 
+## Amendment (2026-12-10): no pause for leased workers in v1
+
+The owner decided (Q9 of `docs/research/e2b-microvm-vibemon-eval.md` section 6) that pause is not used for leased workers in v1. The lease rules above are unchanged. A result, renewal or artifact claim with a stale `lease_gen` is refused (Fencing), and an expired lease requeues the item at the same attempt with a new `lease_gen` (Expiry). No rule makes a lease TTL longer than a pause, so a worker that is paused past its TTL and resumes after requeue has its result refused. A pause-tolerant lease is a future record, if a need is shown. This sets no MicroVM design; see ADR 0052 Amendment (2026-12-10).
+
 ## Status in omp
+
+Amendment 2026-12-10 (no pause for leased workers in v1) records a decision and changes no code.
 
 **Status: Partially implemented.** R2 is complete: Submit, Approve, and AnswerUi are served by `crates/serve/src/session.rs:SessionControlRpc::{submit,approve,answer_ui}` and `crates/driver/src/session_wire.rs:SessionWire::{submit,approve,answer_ui}`. Local attach uses `crates/app/src/attach_cmd.rs:run`. New-session Open is served by `crates/serve/src/session.rs:SessionControlRpc::open` and `crates/driver/src/session_wire.rs:SessionWire::open_session`; resume and fork remain `UNIMPLEMENTED` in `SessionControlRpc::open`. Remaining phases are R3a, R3b, R4 and F1-F4; network and fleet status was not reassessed.
 
