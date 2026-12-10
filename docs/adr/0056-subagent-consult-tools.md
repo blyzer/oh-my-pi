@@ -122,14 +122,14 @@ Settled by the code, not open: a side turn on a live child is possible without o
 
 ## Status in omp
 
-Status: Partially implemented.
+Status: Partially implemented. P3 wiring landed on `feat/adr0056-p3-wiring` (`f178cd9f37`); the two P3 acceptance tests pass (remote invocation `4f9b1273-1cbe-44b8-86b0-1692d73be26e`); the mid-turn source is still unmeasured.
 
 - S0 (#647): `Journal::is_live(path) -> Result<bool, JournalError>` in `crates/journal/src/lib.rs` (backed by the private `WriterLock::is_held`). Tests in `crates/journal/tests/journal.rs` (`is_live_*`).
 - S1–S3 (#692, #694, #695): `crates/driver/src/consult.rs`. `resolve_source`, `prepare_root`, `sweep`, `child_options`, and the bundled `SEANCE_PROMPT`. The wire roster is `read`, `grep`, `glob`.
 - S4: `cl_seance_enabled` (bool, default false) in `crates/chat/src/commands/session.rs`. The slash palette omits `/seance` while the convar is off; a typed `/seance` returns one line that tells the operator to set it. `parse_seance_args` accepts `[selector] [--model]`. A missing selector posts usage (`SEANCE_USAGE`) and the host prints that line. The resume picker stays closed. `AppServices::seance` (`crates/app/src/chat_services/session_ops.rs`) resolves the source, copies it with `prepare_root`, composes `child_options`, and streams the answer through `SidePanel::btw`. Each `ConsultError` is shown as one line. `AppServices::new` sweeps abandoned `omp-consult-*` roots. A held private root stays outside `sessions_dir`, so `SessionIndex::list` gains no row (`a_held_private_root_adds_nothing_the_picker_lists`).
 - The `task` schema is unchanged.
 - P1 is measured (see the P1 result); it found and #925 fixed a notice placement that cut copy-point cache reuse to 0.70.
-- P2 is built, pure and unwired: `crates/driver/src/completion_probe.rs` (`parse_reply`, `probe_delay`, `run_probe`). The probe is gated by `sv_task_completion_probe` (`crates/driver/src/subagent/settings.rs`, bool, default false). Nothing calls it yet. P3 (wiring at depth 0, the `/hub` row) is unbuilt. There is no consult-specific session picker.
+- P2 is built, pure and unwired: `crates/driver/src/completion_probe.rs` (`parse_reply`, `probe_delay`, `run_probe`). The probe is gated by `sv_task_completion_probe` (`crates/driver/src/subagent/settings.rs`, bool, default false). P3 is built: `crates/driver/src/subagent/probe.rs` runs the probe for a child of a depth-0 session, only on an interactive host (`KernelOptions::interactive_host`, set by the chat host) and only while `sv_task_completion_probe` is on. Each probe copies the child's journal through the consult root (D3), asks one question, and writes the parsed estimate to the child's `<subagent>` node (`components::jobs::set_estimate`). The hub shows it on running rows. The probe is not yet measured for cache reuse in this wiring; the P1 result is the only cache evidence. There is no consult-specific session picker.
 
 ## Review (EGM, 2026-11-13)
 

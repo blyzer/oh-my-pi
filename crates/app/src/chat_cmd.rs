@@ -595,6 +595,7 @@ impl Launch {
 		prompt_policy.include_rules = !no_rules;
 		prompt_policy.additional_roots = add_dir;
 		let options = KernelOptions {
+			interactive_host: true,
 			continue_session,
 			session: resume.as_ref().map(|value| PathBuf::from(value.as_str())),
 			fork: fork.as_ref().map(|value| PathBuf::from(value.as_str())),

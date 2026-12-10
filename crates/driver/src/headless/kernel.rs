@@ -165,6 +165,9 @@ pub struct KernelOptions {
 	pub launch_model:       LaunchModelPolicy,
 	/// Stable prompt projection overrides.
 	pub prompt:             PromptOverrides,
+	/// Whether an interactive chat host composes this kernel. The completion
+	/// probe (ADR 0056 P3) runs for its subagents only.
+	pub interactive_host:   bool,
 	/// Skill discovery snapshot shared with an interactive command host.
 	pub discovered_skills:  Option<Arc<crate::discovery::skills::ActiveSkills>>,
 	/// Installed marketplace plugin set the launching host resolved and
@@ -3234,6 +3237,11 @@ pub async fn compose_kernel(
 		host.attach(&admission_gate);
 	}
 	let session_mutator = crate::subagent::workpool_scheduler::SessionMutator::new(up.clone());
+	// Taken before `up` moves into the scheduler below: the probe is attached
+	// to the task tool only for an interactive host (ADR 0056 P3).
+	let probe_mutator = options
+		.interactive_host
+		.then(|| crate::subagent::workpool_scheduler::SessionMutator::new(up.clone()));
 	kernel
 		.inference()
 		.refresh_agent_control(Arc::new(omp_agent::UpMailbox(up.clone())), session.dom());
@@ -3325,7 +3333,7 @@ pub async fn compose_kernel(
 		// never advertised `task`, so it cannot plan a delegation the spawner
 		// would refuse, and a switch back to the main session advertises it
 		// again.
-		kernel = kernel.with_session_tool(Arc::new(crate::subagent::spawn::TaskSessionTool::new(
+		let mut task_tool = crate::subagent::spawn::TaskSessionTool::new(
 			data_dir.to_path_buf(),
 			project_root.clone(),
 			sessions_dir.clone(),
@@ -3336,7 +3344,11 @@ pub async fn compose_kernel(
 			name.clone(),
 			model,
 			workspace_trust.clone(),
-		)));
+		);
+		if let Some(mutator) = probe_mutator {
+			task_tool = task_tool.with_completion_probe(mutator);
+		}
+		kernel = kernel.with_session_tool(Arc::new(task_tool));
 		kernel = kernel.with_session_tool(Arc::new(crate::subagent::hub::HubSessionTool::new(
 			hub_environment,
 			project_root.clone(),

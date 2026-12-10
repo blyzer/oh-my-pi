@@ -66,6 +66,7 @@ pub const KNOWN_LABELS: &[&str] = &[
 	"con.remove",
 	"con.write",
 	"file.mention",
+	"jobs.estimate",
 	"jobs.insert",
 	"jobs.restart",
 	"jobs.status",

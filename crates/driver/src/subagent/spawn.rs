@@ -233,6 +233,9 @@ pub struct TaskSessionTool {
 	model:           Str,
 	workspace_trust: TrustDecision,
 	spec:            ToolSpec,
+	/// Parent mutator for the completion probe (ADR 0056 P3); `None` unless an
+	/// interactive host composed this session.
+	probe:           Option<super::workpool_scheduler::SessionMutator>,
 }
 
 impl TaskSessionTool {
@@ -262,7 +265,21 @@ impl TaskSessionTool {
 			model,
 			workspace_trust,
 			spec: omp_tools::task::spec(),
+			probe: None,
 		}
+	}
+}
+
+impl TaskSessionTool {
+	/// Attaches the parent's mutator so this session's children get a
+	/// completion probe (ADR 0056 P3). Without it no probe runs.
+	#[must_use]
+	pub fn with_completion_probe(
+		mut self,
+		mutator: super::workpool_scheduler::SessionMutator,
+	) -> Self {
+		self.probe = Some(mutator);
+		self
 	}
 }
 
@@ -335,6 +352,22 @@ impl SessionTool for TaskSessionTool {
 				let id = prepared.id.clone();
 				let agent = prepared.agent.clone();
 				let session_path = prepared.session_path.clone();
+				let probe_target = self
+					.probe
+					.as_ref()
+					.filter(|_| super::probe::enabled(&self.parent_ctx))
+					.map(|mutator| super::probe::ProbeTarget {
+						source:  super::probe::ProbeSource {
+							id:           prepared.id.clone(),
+							model:        omp_agent::AI_MODEL.get(&prepared.ctx),
+							session_path: prepared.session_path.clone(),
+							data_dir:     prepared.data_dir.clone(),
+							project_root: prepared.project_root.clone(),
+							ctx:          Arc::clone(&prepared.ctx),
+							options:      prepared.kernel_options(),
+						},
+						mutator: mutator.clone(),
+					});
 				let factory = move |cancel| spawn_child_task(prepared.clone(), cancel);
 				if !cx
 					.jobs
@@ -344,6 +377,9 @@ impl SessionTool for TaskSessionTool {
 						message: Str::new_static("subagent job could not be attached"),
 					})?;
 					return Ok(CallOutcome::Faulted(fault));
+				}
+				if let Some(target) = probe_target {
+					super::probe::spawn(target);
 				}
 				jobs.push(StartedChild {
 					id,
