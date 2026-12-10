@@ -26,7 +26,7 @@ Area: runtime
 
 **D4. A structured verdict replaces the first-word parse.** The judge returns `Verdict { decision, feedback, criteria: [{id, met, evidence}] }`. An unparseable answer stays a rejection ("a reviewer that did not say ACCEPT has not accepted", kept from `judge`). The criteria list ties each acceptance criterion to the evidence for it.
 
-**D5. A phase declares acceptance.** A phase can list acceptance criteria and required gates. A producing phase that declares none is accepted on its completion claim only when the workflow says so explicitly (`accept_on_claim`); otherwise it is `Unverified` and cannot satisfy a dependent phase that requires verified input. This is a behavior change and needs the owner's decision (O1).
+**D5. A phase declares acceptance.** A phase can list acceptance criteria and required gates. A producing phase that declares none is accepted on its completion claim only when the workflow says so explicitly (`accept_on_claim`); otherwise it is `Unverified` and cannot satisfy a dependent phase that requires verified input. This is a behavior change; the owner ratified it as shipped on 2026-12-10 (O1, Open questions).
 
 **D6. Executors report evidence, never verdicts.** An `EvidenceBundle` holds gate results, diff and artifact digests and the executor's own claim. ADW alone decides acceptance from it (ADR 0052 D4). The judge's identity, model route, context digest and the evidence digest are written into the `adw.phase.settle` entry (ADR 0051 D3), so provenance answers who accepted which work on what evidence.
 
@@ -42,9 +42,17 @@ Area: runtime
 
 ## Open questions for the owner
 
+O1 to O3 were answered by the owner on 2026-12-10. The questions are kept as asked; each answer follows it. The sources are [`docs/research/adr0053-o8-omp-v1-research.md`](../research/adr0053-o8-omp-v1-research.md) (O1 to O3) and [`docs/research/adr0053-verification-ir-comparison.md`](../research/adr0053-verification-ir-comparison.md) (VerificationIR Q1, Q2). This record stays `proposed`; recording these answers does not accept it, and acceptance is the owner's alone.
+
 - **O1.** D5 default: unverified-by-default (recommended) or keep claim-acceptance by default and opt in to verification? The recommended default changes today's behavior.
+  - **Owner decision 2026-12-10: ratify unverified-by-default as shipped** (option A of section 1 of the O8 research note). A phase with no acceptance criteria is rejected unless the gate passes or the workflow says `accept_on_claim`. The research note records that ADW prompt phases already behave this way and that `accept_on_claim` defaults to false, so this ratifies the runtime and changes no code. The Context and Status in omp lines of this record that say producing Agent phases are accepted on their completion claim predate that behaviour; correcting them is a separate follow-up and is not part of this decision.
+  - **Still open:** who may declare `accept_on_claim` (closeout item D16, gap 0053-G5). Not decided here.
 - **O2.** Is a model on the same provider but a different model "independent"? Recommendation: independent means a different model; a different provider is better and is recorded, not required.
+  - **Owner decision 2026-12-10: accept as written.** Independent means a different model; a different provider is better and is recorded, not required.
+  - **Still open, not decided:** (1) the identity rule for "different" (for example the model id after suffix and gateway-prefix collapse, the family, or the provider); (2) whether an `independent: false` Accept counts as accepted or needs `NeedsHuman` or a rejection; (3) whether an explicit `--model` run may claim independence (today it does not, silently).
 - **O3.** EGM as a dependency: install the plugin as an expert for design questions (owner-authorized), but ship the review loop as OMP's own recipe so core never depends on it.
+  - **Owner decision 2026-12-10: accept as written.** EGM is a development expert aid. The shipped review loop is OMP's own recipe (D7). Core and runtime never depend on EGM.
+  - **Still open, not decided:** (1) whether the D7 recipe may vendor EGM persona text or must author its own; (2) whether the `AGENTS.md` "when installed" rule for owner questions becomes required evidence before an ADR is accepted.
 
 ## Related upstream request: decision models as judges (can1357/oh-my-pi issue 18621)
 
@@ -76,9 +84,15 @@ What it must unify. Three sources report whether checks passed, and no two share
 - `forge::Check`: `name`, `state`, `required`, `web_url`; state is `CheckState` (`Pending`, `Success`, `Failure`, `Error`, `Neutral`), a different enum from `CiStatus`. `crates/forge/src/check.rs:31,58`.
 - The `green-loop` extension's cache: the path and run watermarks live under `omp.state_dir()/green-loop/` as a rebuildable cache, and session rewind does not restore them. Its truth is a cache, not a record. `extensions/green-loop/README.md:17-20`.
 
-One thing the comparison did not list: the driver already has its own types for required-check results and retained evidence (`CheckOutcome`, `CheckDisposition`, `GateVerdict` in `crates/driver/src/verification/policy.rs:56,85,113`; `EvidenceRecord` in `crates/driver/src/verification/evidence.rs:117`; the S1 to S3 work under Status in omp). Whether `VerificationIR` sits above those or replaces them is not decided here.
+One thing the comparison did not list: the driver already has its own types for required-check results and retained evidence (`CheckOutcome`, `CheckDisposition`, `GateVerdict` in `crates/driver/src/verification/policy.rs:56,85,113`; `EvidenceRecord` in `crates/driver/src/verification/evidence.rs:117`; the S1 to S3 work under Status in omp). Whether `VerificationIR` sits above those or replaces them was left open here and is answered below (owner decision 2026-12-10, Q1): it sits beneath them.
 
 Slices are not defined yet. The S1 to S4 under Status in omp are the native-check slices of this record; they are not slices of `VerificationIR`. No field list, wire form or implementation order is set here. They need the same readiness review as the "Not yet specified" list above before code, and this record is still `proposed`.
+
+**Owner decision 2026-12-10 (VerificationIR Q1): beneath the driver types.** `VerificationIR` is the provider-neutral shape of a *reported* check result: the shape that feeds driver admission (option B of the comparison note). `omp-ci`, `forge::Check` and the `green-loop` cache are its adapters. A host admission step maps a reported item to a `CheckObservation`, or to `Inconclusive` unless admitted. `CheckOutcome`, `CheckDisposition`, `GateVerdict` and `EvidenceRecord` stay the *established* half and the only gate input. The type is additive: it changes none of the S1 to S4 types or tests. It is not above the driver types and does not replace them.
+
+**Owner decision 2026-12-10 (VerificationIR Q2): no, keep today's behaviour.** A provider-reported CI or forge result informs the judge and never counts toward a required PASS in the driver, because the reducer does not inspect result bytes or verify a tool's coverage (`crates/driver/src/verification/policy.rs:67-70`). This is revisitable. A change needs a defined admission path first; without one, a reported result cannot become a host-established PASS.
+
+**Still open, not decided:** the field list, the wire form, the mapping table from `CiStatus` and `CheckState`, the admission rule, and the slices (closeout item D16). These need the same readiness review as the "Not yet specified" list before code.
 
 ## Acceptance tests
 
@@ -131,7 +145,7 @@ Status: Partially implemented.
   independence, and the interaction of `ai_advisor_*` settings with judge routing.
   Slice build/test observations are recorded in the verification research's
   implementation notes; source presence alone is not runtime proof.
-- `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there.
+- `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). Field list, wire form, admission rule and slices remain undefined.
 
 ## References
 
