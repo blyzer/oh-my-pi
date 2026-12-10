@@ -1968,7 +1968,9 @@ Nothing in this amendment is implemented. At `230efc0df8` every vendor item name
 in core. This record stays proposed. The production gate of the 2026-10-31 amendment, the gap to
 acceptance, and the success criteria are unchanged.
 
-Note 2026-12-07: "scoped but not built" and "Nothing in this amendment is implemented" describe `230efc0df8`. Dimension 2 now has code: `crates/driver/src/delegated_backend.rs` (`DelegatedBackend`, which reaches `exec/describe`, `exec/start`, `exec/poll`, `exec/get_log` and `exec/cancel` through `InvokeDevice`, ADR 0081 S2) and `extensions/buildbuddy/`. It is unproven live (ADR 0081 S3), and the backend declares `CancelSupport::None`.
+Note 2026-12-07: "scoped but not built" and "Nothing in this amendment is implemented" describe `230efc0df8`. Dimension 2 now has code: `crates/driver/src/delegated_backend.rs` (`DelegatedBackend`, which reaches `exec_<family>/describe`, `exec_<family>/start`, `exec_<family>/poll`, `exec_<family>/get_log` and `exec_<family>/cancel` through `InvokeDevice`, ADR 0081 S2; for the BuildBuddy delegate the root is `exec_buildbuddy`) and `extensions/buildbuddy/`. It is unproven live (ADR 0081 S3), and the backend declares `CancelSupport::None`.
+
+Note 2026-12-10 (owner decision, option 1, per-family device roots): the delegate is the parent `exec_<family>@<family>.<rev>`, and its leaves mount under the root `exec_<family>`, not under the shared root `exec`. Two first-party delegates both declared the tool name `exec`, and production assembly refuses a second tool of one name, so the Environment did not open with both loaded. `DelegateParent::declared_by` keeps only a parent named `exec_<its family>`. The statement of 2026-12-02 above that the delegate is the `exec@<family>.<rev>` parent is superseded by this note. ADR 0081, section "Owner decision (2026-12-10): per-family device roots", holds the decision and its scope.
 
 ### Grounds for the ruling
 
