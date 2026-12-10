@@ -106,11 +106,14 @@ audiopus_sys = { workspace = true, optional = true }
 opus = { workspace = true, optional = true }
 webrtc = { workspace = true, optional = true }
 
+# Candle's Metal backend (`candle-metal-kernels` -> `objc2`) builds only on Apple. Enabled here, not in the
+# workspace table, so Linux and Windows graphs never see it. Cargo unions these features with the
+# `[dependencies]` entries above only when the target is macOS.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true, optional = true }
-candle-core = { workspace = true, optional = true }
-candle-nn = { workspace = true, optional = true }
-candle-transformers = { workspace = true, optional = true }
+candle-core = { workspace = true, optional = true, features = ["metal"] }
+candle-nn = { workspace = true, optional = true, features = ["metal"] }
+candle-transformers = { workspace = true, optional = true, features = ["metal"] }
 objc2 = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 security-framework.workspace = true

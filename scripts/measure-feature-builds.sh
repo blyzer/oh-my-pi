@@ -8,7 +8,8 @@
 #   3. the distinct-package count of the feature set (cargo tree, normal+build edges, Linux host).
 # Feature sets (label: cargo flags). Every set except no-default is on top of the default features:
 #   default; no-default (--no-default-features); local-embedding; local-stt; local-tts; local-all
-#   (the redefined aggregate: local-embedding, local-stt, local-tts; Apple-only local-applefm is not in it).
+#   (local-all is local-embedding only, as in crates/app/Cargo.toml; local-stt, local-tts and Apple-only
+#   local-applefm are not in it).
 # With no label arguments all sets run in that order; labels select and order a subset.
 # Result lines start with MEASURE, so they can be grepped out of the run log. Raw cargo logs stay on the runner.
 # Commit: scripts/remote-verify.sh sends the local HEAD in OMP_REMOTE_HEAD_COMMIT and the number of
