@@ -49,8 +49,8 @@ Why no timings were run:
 
 ## 4. Conclusion
 
-No timings exist, so no conclusion is drawn from them. The package counts show the default `local` adds nothing; heavy features cost 51-72 packages each and are already opt-in. D3.7 is recorded as PROPOSED: keep heavy local features opt-in, pending timings and the owner's acceptance.
+The package counts show the default `local` adds nothing; heavy features cost 51-72 packages each and are already opt-in. Owner decision (2026-12-10): ACCEPT D3.7 as "keep heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) opt-in". The decision rests on the package counts above. Timings were not measured when it was made; they are added by a remote recipe in the same PR (section 5 once run). If they argue against opt-in, that is an owner question and the acceptance is not changed here.
 
 ## Owner question left open
 
-Accept D3.7 as "keep heavy local features opt-in" (PROPOSED → accepted), and whether a remote recipe for per-feature `omp` timings and binary size should be added (`just remote`), so that step 2 can be run.
+Answered 2026-12-10 (owner): D3.7 is accepted as "keep heavy local features opt-in", and a `just remote` recipe for per-feature `omp` timings and binary size is to be added and run once. No question is left open unless the measured timings argue against opt-in.
