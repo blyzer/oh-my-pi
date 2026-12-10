@@ -107,7 +107,7 @@ Sketch of slices, detail deferred to `omp-slice-plan`:
 ## Observations outside this scope (not fixed here)
 
 - `docs/adr/0053-independent-verdicts.md:105` cites `crates/driver/tests/verification_policy.rs`. The file is `crates/driver/tests/it/verification_policy.rs`.
-- `docs/adr/STATUS.md:80` says the `Verdict` struct's `independent` field is persisted in journal settle entries. On the judge path in `crates/driver/src/adw/production.rs`, every `PhaseResult` sets `independent: None` (`:995,1008,1025,1041,1053`), and `Verdict` is `#[allow(dead_code)]` (`:954`). Other crates were not searched: **UNVERIFIED**.
+- `docs/adr/STATUS.md:80` says the `Verdict` struct's `independent` field is persisted in journal settle entries. That is true of the field's path: `PhaseResult.independent` (`crates/driver/src/adw/mod.rs:47`) is written into `PhaseSettle` (`crates/driver/src/adw/mod.rs:466`). But on every judge path in `crates/driver/src/adw/production.rs`, `PhaseResult.independent` is `None` (`:995`, `:1008`, `:1025`, `:1041`, `:1053`), and the private `Verdict` struct it mentions is `#[allow(dead_code)]` (`:954`). A search of `crates/driver` for `independent: Some(` and `independent = true` found no setter (`git grep`, pin `9d0de5374a`). So ADR 0053 D2 (independence computed by OMP) is not computed on this path today. **Searched:** `crates/driver` only; other crates were not searched.
 
 ## Limits
 
