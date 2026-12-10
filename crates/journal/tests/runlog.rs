@@ -55,6 +55,36 @@ fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
 	})
 }
 
+/// Golden vector (ADR 0051 D5, R1): the full SHA-256 of the length-prefixed
+/// encoding of (run, phase, attempt, effect). Changing it changes every
+/// idempotency key a recorded run has already journaled.
+#[test]
+fn effect_key_golden_vector_pins_the_journaled_value() {
+	let key = EffectKey::derive("01JADWTEST0000000000000000", "build", 1, "pr.create");
+	assert_eq!(key.effect.as_str(), "pr.create");
+	assert_eq!(key.key.as_str(), "9946337dcc81bf45047942c049882694abb620f9491acfeadb0039f203a6cb8e");
+	assert_eq!(key.key.as_str().len(), 64);
+	key.key
+		.validate()
+		.expect("a derived key fits the idempotency bound");
+}
+
+#[test]
+fn effect_keys_change_with_the_attempt_and_the_effect() {
+	let base = EffectKey::derive("01RUN", "build", 1, "pr.create");
+	assert_ne!(base.key, EffectKey::derive("01RUN", "build", 2, "pr.create").key);
+	assert_ne!(base.key, EffectKey::derive("01RUN", "build", 1, "git.push").key);
+	assert_ne!(base.key, EffectKey::derive("01RUN", "review", 1, "pr.create").key);
+	assert_ne!(base.key, EffectKey::derive("01OTHER", "build", 1, "pr.create").key);
+}
+
+/// The length prefix keeps a boundary shift from colliding: the same bytes
+/// split differently across run and phase must give different keys.
+#[test]
+fn effect_keys_do_not_collide_across_a_boundary_shift() {
+	assert_ne!(EffectKey::derive("ab", "c", 1, "x").key, EffectKey::derive("a", "bc", 1, "x").key);
+}
+
 #[test]
 fn records_round_trip_in_order_and_chain_through_by() {
 	let directory = tempdir().expect("tempdir");

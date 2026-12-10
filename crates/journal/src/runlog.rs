@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use omp_core::Str;
+use omp_core::{Str, hash32::Hasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -95,6 +95,35 @@ pub struct EffectKey {
 	pub effect: Str,
 	/// The key that makes the effect safe to retry or reconcile.
 	pub key:    IdempotencyKey,
+}
+
+impl EffectKey {
+	/// Derives the key of one declared effect of one phase attempt (ADR 0051
+	/// D5, R1).
+	///
+	/// The key is the full 64-character hex SHA-256 of a length-prefixed
+	/// encoding of the run id, the phase, the attempt and the effect name: each
+	/// string is its byte length as a big-endian `u64` followed by its bytes,
+	/// and the attempt is a big-endian `u32`. The prefixes keep a boundary
+	/// shift (`("ab", "c")` against `("a", "bc")`) from colliding. The key is
+	/// never truncated, and it stays inside [`IdempotencyKey::MAX_BYTES`].
+	#[must_use]
+	pub fn derive(run: &str, phase: &str, attempt: u32, effect: &str) -> Self {
+		let mut hasher = Hasher::new();
+		absorb(&mut hasher, run);
+		absorb(&mut hasher, phase);
+		hasher.update(attempt.to_be_bytes());
+		absorb(&mut hasher, effect);
+		Self {
+			effect: Str::new(effect),
+			key:    IdempotencyKey::new(hasher.finalize().to_hex().as_str()),
+		}
+	}
+}
+
+fn absorb(hasher: &mut Hasher, text: &str) {
+	hasher.update((text.len() as u64).to_be_bytes());
+	hasher.update(text);
 }
 
 /// Payload of `adw.phase.dispatch@1`.
