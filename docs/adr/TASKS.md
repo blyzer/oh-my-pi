@@ -122,7 +122,7 @@ Work is ordered below. **PENDING** means work remains, including work in flight.
 
 ## ADR 0035 — error discipline (OPEN)
 - **OPEN** Migrate the remaining `error-str-payload` sites to typed `#[source]` errors, crate by crate, and lower `tools/lintx/baselines/error-formatting.toml` with `just lintx-ratchet-update` in the same pull request. Verified open on 2026-11-30 by CI run 46553084652 (`Error-formatting ratchet (lintx)`, `omp2` at `7667c71f95`); the count is in that log and in the baseline file, not copied here.
-- **OPEN** The `tools` sites that `envd` constructs or matches (`WebError`, `EditRepairError::Completion`, `write::backends::Fault`) change together with `envd` in one pull request.
+- **DECIDED** (2026-12-10, PR #954) The `tools` sites that `envd` constructs or matches (`WebError`, `EditRepairError::Completion`, `write::backends::Fault`) and `core`'s `ParseError::Custom` are boundaries: `lintx-allow` markers, derives kept, no `envd` change. Baseline 58 → 47 via `just lintx-ratchet-update`; `grep` `Walk` (1) and `envd` (46) stay open.
 - **DONE** `error-format`: no section in the baseline, so a ceiling of zero, and the job passes. The `FOLLOW-0035 … 1042 → 639` line under "Deferred PR audit" is superseded by this entry.
 - Not audited: Strum-derived enum/string tables and allocation replacements (named in the ADR's `Status in omp`).
 
