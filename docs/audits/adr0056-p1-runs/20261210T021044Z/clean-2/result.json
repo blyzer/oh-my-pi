@@ -1,0 +1,12 @@
+{
+  "source": "clean",
+  "verdict": "harness error: clean child exited 1; not a clean source",
+  "meta": {
+    "nonce": "dbaa19571d50",
+    "source": "clean",
+    "started": "2026-12-10T02:18:45.291382+00:00",
+    "child_exit": 1,
+    "child_stderr_tail": "  \u00d7 unknown model `xai/grok4.7`\n\n",
+    "child_killed_for_requests": false
+  }
+}

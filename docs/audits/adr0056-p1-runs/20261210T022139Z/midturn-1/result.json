@@ -1,0 +1,11 @@
+{
+  "source": "midturn",
+  "verdict": "harness error: the child never started a tool call (no tool_execution_start)",
+  "meta": {
+    "nonce": "8a0a6fc5bafc",
+    "source": "midturn",
+    "started": "2026-12-10T02:21:39.152456+00:00",
+    "child_stderr_tail": "inference Authentication error during Authentication (no_source): no usable xai credential: no credential is configured\n",
+    "child_killed_for_requests": false
+  }
+}

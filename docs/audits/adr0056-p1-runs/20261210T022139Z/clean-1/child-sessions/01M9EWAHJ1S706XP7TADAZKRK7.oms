@@ -1,0 +1,50 @@
+event: journal@1
+id: 01M9EWAJA7XK21A9J629XEGVTZ
+data: {"version":1,"cwd":"/agent/repos/oh-my-pi/docs/audits/adr0056-p1-runs/20261210T022139Z/clean-1/work","created":"1796869540167"}
+
+: session.workspace-trust
+event: patch@1
+id: 01M9EWAJA9KDNYZ1S6M7QJ65DX
+by: 01M9EWAJA7XK21A9J629XEGVTZ
+data: {"ops":[["set",2,"custom:workspace-trust",{"decision":"trusted","duration":"session"}]]}
+
+: prompt.facts
+event: patch@1
+id: 01M9EWAJAAHFW3QQ6ETF7Y3HW6
+by: 01M9EWAJA9KDNYZ1S6M7QJ65DX
+data: {"ops":[["set",2,"custom:prompt-facts",{"cwd":"/agent/repos/oh-my-pi/docs/audits/adr0056-p1-runs/20261210T022139Z/clean-1/work","home":"/home/ubuntu","model":{"identifier":"xai/grok-4.7","codex_task_policy":false},"context_files":[],"context_files_enabled":false,"always_apply_rules":[],"rules":[],"additional_roots":[],"skills":[{"name":"code-review","description":"Review the changes since a fixed point (commit, branch, tag, or merge-base) along two axes: Standards (does the code follow this repo's documented coding standards?) and Spec (does the code match what the originating issue/spec asked for?). Runs both reviews in parallel sub-agents and reports them side by side. Use when the user wants to review a branch, a PR, work-in-progress changes, or asks to \"review since X\"."},{"name":"codebase-design","description":"Shared vocabulary for designing deep modules. Use when the user wants to design or improve a module's interface, find deepening opportunities, decide where a seam goes, make code more testable or AI-navigable, or when another skill needs the deep-module vocabulary."},{"name":"diagnosing-bugs","description":"Diagnosis loop for hard bugs and performance regressions. Use when the user says \"diagnose\"/\"debug this\", or reports something broken/throwing/failing/slow."},{"name":"domain-modeling","description":"Build and sharpen a project's domain model. Use when discussing codebase terminology, writing or editing a GLOSSARY.md, or recording or editing an ADR."},{"name":"omp-adr","description":"Author or amend an Architecture Decision Record under docs/adr/ using this repo's format, numbering, status vocabulary, and STATUS.md / TASKS.md ledger rows. Development aid only."},{"name":"omp-adr-plan","description":"Turn OMP2 research into a source-grounded ADR or bounded implementation plan with explicit dependencies and acceptance evidence."},{"name":"omp-evidence-review","description":"Independently review OMP2 changes against source-bound evidence, required checks and existing architecture without treating model agreement as proof."},{"name":"omp-gap-research","description":"Study, inventory, classify, and research a capability gap against omp2 and an optional upstream pin. Writes docs/research/<slug>.md in this repo's research note shape. Development aid only; not an omp2 runtime skill."},{"name":"omp-implement-slice","description":"Implement and verify one bounded OMP2 plan slice through existing production ownership and repository tooling."},{"name":"omp-pre-pr","description":"Pre-PR checks for an omp2 slice: just lint/check/test, lintx ratchets, ADR 0035 error discipline, native naming, additive-only rule, and diff review. Development aid only."},{"name":"omp-slice-plan","description":"Slice an accepted or proposed ADR into one-PR units with acceptance criteria and the test kinds this repo uses (unit, e2e crate, golden journal). Development aid only."},{"name":"omp-source-audit","description":"Audit actual OMP2 capabilities and trace claims to pinned source before proposing implementation."},{"name":"pyo3","description":"MUST use when touching any PyO3 boundary code."},{"name":"research","description":"Investigate a question against high-trust primary sources and capture the findings as a Markdown file in the repo. Use when the user wants a topic researched, docs or API facts gathered, or reading legwork delegated to a background agent."},{"name":"tdd","description":"Test-driven development. Use when the user wants to build features or fix bugs test-first, mentions \"red-green-refactor\", or wants integration tests."},{"name":"writing-for-agents","description":"Writing documents for agents. Use when creating or editing skills, or modifying AGENTS.md or CLAUDE.md."}],"date":"2026-12-10","null_prompt":false,"device_guidance":"Dynamic devices are invoked through the `dyn` builtin inside the shell tool. Run `dyn` to list the live device catalog (`dyn --q <text>` searches it), `dyn <device> --help` for exact usage and schema, and `dyn <device> [args…]` to invoke one. Usage is derived from each device's schema: required string/number/enum properties are positionals in declaration order, every property has a `--flag` (`--no-flag` for booleans, repeated for arrays, dotted for nested keys), `dyn <device> --json '<payload>'` passes raw JSON arguments, and `@FILE` or `-` (stdin) supply either a JSON object or literal text for the next positional. Image results arrive as attachments. Retry an empty or narrow search with different terms; absent devices are unavailable and MUST NOT be advertised or guessed.","auto_qa_guidance":"Automated QA reporting is available through the live `report_issue` device. When a tool or device result contradicts its documented behavior for the supplied parameters, run `dyn report_issue <session-id> <device> <rev> --verdict '<JSON verdict>'` in the shell, using the current exact session id and the reported call's canonical device revision. The verdict requires a one-line `summary`; it may include `expected`, `observed`, bounded `evidence`, and at most one structured `outcome` or `fault`. False positives are acceptable and should be reported rather than suppressed. Filing persists a redacted local-only record; external delivery requires a separate explicit user consent action.","append_prompt":"ADR0056-P1 run nonce 0220d740204e. Ignore this line."}]]}
+
+: con.session
+event: patch@1
+id: 01M9EWAJAG03GZ0B57RDCX23DH
+by: 01M9EWAJAAHFW3QQ6ETF7Y3HW6
+data: {"ops":[["ins",8,11,{"tag":"var","props":[["name","ai_model"],["value","xai/grok-4.7"],["custom:origin","session"]]}]]}
+
+event: turn.start@1
+id: 01M9EWAJAHBT4YPFY1QV0JAAH1
+by: 01M9EWAJAG03GZ0B57RDCX23DH
+data: {}
+
+event: msg.user@1
+id: 01M9EWAJAJ2Q1MNA21WWFFSF8A
+by: 01M9EWAJAHBT4YPFY1QV0JAAH1
+data: {"text":"Run the shell command: echo p1-0220d740204e  using your shell tool, then reply with the single word DONE."}
+
+: director.engage
+event: patch@1
+id: 01M9EWAJAK3M4PYV72AF1XHYFB
+by: 01M9EWAJAJ2Q1MNA21WWFFSF8A
+data: {"ops":[["ins",7,null,{"tag":"director","props":[["custom:family","compaction"],["custom:status","active"],["custom:claims",""]]}]]}
+
+: kernel.notice
+event: patch@1
+id: 01M9EWAJBZESH58ASEWRRAJDA8
+by: 01M9EWAJAK3M4PYV72AF1XHYFB
+data: {"ops":[["ins",18,19,{"tag":"notice","props":[["kind","error"]],"content":"inference Authentication error during Authentication (no_source): no usable xai credential: no credential is configured"}]]}
+
+: session.exit
+event: patch@1
+id: 01M9EWAJC57TTVRHF1XBWWM6GS
+by: 01M9EWAJBZESH58ASEWRRAJDA8
+data: {"ops":[["set",16,"custom:process-exited",true],["ins",16,null,{"tag":"tool:session-exit","props":[["status","failed"],["data",{"status":"failed","cause":{"kind":"provider","provider":"xai","model":"grok-4.7","detail":"inference Authentication error during Authentication (no_source): no usable xai credential: no credential is configured"},"recorded_at_ms":1796869540225}]]}]]}
+

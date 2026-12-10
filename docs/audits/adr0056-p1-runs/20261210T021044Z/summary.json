@@ -1,0 +1,52 @@
+{
+  "status": "completed",
+  "summary": {},
+  "results": [
+    {
+      "source": "clean",
+      "verdict": "harness error: clean child exited 1; not a clean source",
+      "meta": {
+        "nonce": "0cdfe0e58035",
+        "source": "clean",
+        "started": "2026-12-10T02:14:44.061333+00:00",
+        "child_exit": 1,
+        "child_stderr_tail": "  \u00d7 unknown model `xai/grok4.7`\n\n",
+        "child_killed_for_requests": false
+      }
+    },
+    {
+      "source": "clean",
+      "verdict": "harness error: clean child exited 1; not a clean source",
+      "meta": {
+        "nonce": "dbaa19571d50",
+        "source": "clean",
+        "started": "2026-12-10T02:18:45.291382+00:00",
+        "child_exit": 1,
+        "child_stderr_tail": "  \u00d7 unknown model `xai/grok4.7`\n\n",
+        "child_killed_for_requests": false
+      }
+    },
+    {
+      "source": "midturn",
+      "verdict": "harness error: the child never started a tool call (no tool_execution_start)",
+      "meta": {
+        "nonce": "e649d972e885",
+        "source": "midturn",
+        "started": "2026-12-10T02:10:44.049260+00:00",
+        "child_stderr_tail": "  \u00d7 unknown model `xai/grok4.7`\n\n",
+        "child_killed_for_requests": false
+      }
+    },
+    {
+      "source": "midturn",
+      "verdict": "harness error: the child never started a tool call (no tool_execution_start)",
+      "meta": {
+        "nonce": "2bc3916f0f9e",
+        "source": "midturn",
+        "started": "2026-12-10T02:14:45.285482+00:00",
+        "child_stderr_tail": "  \u00d7 unknown model `xai/grok4.7`\n\n",
+        "child_killed_for_requests": false
+      }
+    }
+  ]
+}
