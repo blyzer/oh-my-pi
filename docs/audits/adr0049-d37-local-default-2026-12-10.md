@@ -36,21 +36,55 @@ The default-vs-no-default delta of +39 is from `cap-*` features (`omp-ci`, `omp-
 
 Resolution is the host's (Darwin arm64). Phase 0 (ADR 0045) used a Linux target, so its counts do not compare directly.
 
-## 3. Timings: not measured
+## 3. Timings: measured in section 5
 
 Phase 0 method (ADR 0045, "Build-weight baseline"): `cargo build --timings --bin omp --locked` cold and incremental, on a Linux x86_64 host.
 
 Remote mechanism present: `just remote <recipe>` → `scripts/remote-verify.sh` → BuildBuddy runner (`scripts/remote-verify-runner.sh`, Linux x86_64 only; `docs/audits/remote-verification-trial.md` line 62 says macOS is unavailable on the free tier).
 
-Why no timings were run:
+Why no timings existed at the decision (this PR adds `just remote measure-feature-builds`; results in section 5):
 - No recipe runs `cargo build --timings --bin omp` per feature set. `build`/`build-release` (`justfile:339-374`) take no feature arguments.
 - `measure-test-build` (`justfile:676`, `scripts/measure-test-build.sh`) runs `nextest --no-run --timings` on named packages. It does not build the `omp` binary, record binary size, or take feature flags.
 - No macOS runner. Cold builds are about 250-290 s on 4 vCPU (Phase 0), so an improvised paid remote build was not run.
 
 ## 4. Conclusion
 
-The package counts show the default `local` adds nothing; heavy features cost 51-72 packages each and are already opt-in. Owner decision (2026-12-10): ACCEPT D3.7 as "keep heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) opt-in". The decision rests on the package counts above. Timings were not measured when it was made; they are added by a remote recipe in the same PR (section 5 once run). If they argue against opt-in, that is an owner question and the acceptance is not changed here.
+The package counts show the default `local` adds nothing; heavy features cost 51-72 packages each and are already opt-in. Owner decision (2026-12-10): ACCEPT D3.7 as "keep heavy local features (`local-stt`, `local-tts`, `local-embedding`, `local-applefm`) opt-in". The decision rests on the package counts above. Timings were not measured when it was made; they are measured in section 5. If they argue against opt-in, that is an owner question and the acceptance is not changed here.
 
 ## Owner question left open
 
-Answered 2026-12-10 (owner): D3.7 is accepted as "keep heavy local features opt-in", and a `just remote` recipe for per-feature `omp` timings and binary size is to be added and run once. No question is left open unless the measured timings argue against opt-in.
+Answered 2026-12-10 (owner): D3.7 is accepted as "keep heavy local features opt-in". The recipe was added and run once (section 5). Two questions remain for the owner:
+1. `--features local-all` does not build on Linux (`objc2` is Apple-only). The heavy features are therefore not timed. Fix the gating, or redefine the set?
+2. Fund a follow-up run for a Linux-buildable heavy set (`local-stt,local-tts,local-embedding`, without `local-applefm`)?
+
+The measured numbers do not argue against keep-opt-in (section 5).
+
+## 5. Measured timings and binary size (2026-12-10, Linux remote runner)
+
+Command: `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote measure-feature-builds` (Keychain service `buildbuddy-omp2-trial`, the repo's documented override). Job `just-remote-28`; BuildBuddy invocation `09767040-ce3e-4c29-a4a6-e180b8cb9212`; host log kept outside the repo, not committed.
+
+Recipe: commit `fdc68ab1eb` on `feat/adr0049-d37-accept-timings` (`scripts/measure-feature-builds.sh`). Tree measured: runner checkout `origin/omp2` `b76123b818` plus this branch's diff, applied by `bb remote` as one patch (`git apply`, 7 files, all clean).
+
+Runner: BuildBuddy `flame-public/rbe-ubuntu24-04`, linux/amd64, `nproc` 11, `CARGO_BUILD_JOBS=4`, rustc `1.99.0-nightly (1a98b1e13 2026-08-07)`, cargo `1.99.0-nightly (c79e8f894 2026-08-04)`. Each command: `cargo build --timings --locked -p omp-app --bin omp` (dev profile).
+
+Cold = fresh `CARGO_TARGET_DIR` per feature set (no compiled artifacts reused; the runner's crate registry was warm). Incremental = one appended line in `crates/app/src/lib.rs`, restored afterwards, rebuilt in the same target dir.
+
+| Feature set | Cold wall (s) | cargo `Finished` (cold) | `omp` binary (bytes) | Incremental wall (s) |
+|---|---|---|---|---|
+| default | 398 | 6m 37s | 997,186,344 | 37 (cargo 36.95 s) |
+| `--no-default-features` | 384 | 6m 23s | 997,113,192 | 40 (cargo 39.91 s) |
+| `--features local-all` | FAILED after 50 s (rc 101) | n/a | n/a | not run |
+
+`local-all` failure: `error: \`objc2\` only works on Apple platforms` (`objc2` 0.6.5, `compile_error!`). The dependency path from `local-all` to `objc2` was not isolated (`cargo tree -i objc2 -F local-all` on the runner would show it; not run). The app's own `objc2` dependency is in a macOS-only table (`crates/app/Cargo.toml:142`).
+
+Difference default minus no-default: +14 s cold, +73,152 bytes (+0.007 %). Default adds the `cap-*` features as well as `local`; `local` alone adds 0 packages (section 2), so this delta is not a `local` measurement.
+
+Limitations (stated, not fixed in this run):
+- One run per set. No repeat, so no noise estimate. Timing differences of seconds are not significant.
+- The run log's `commit=` line prints the base (`b76123b`), not the branch head. The measured tree is base plus the branch diff, as above.
+- The cargo timing HTML files were deleted with each per-set target dir and not retrieved; the path printed is on the runner. The recorded total is cargo's `Finished` line.
+- Heavy features (`local-stt`, `local-tts`, `local-embedding`) were not built, so D3.7's question is not measured.
+- macOS was not measured (no macOS runner; see `remote-verification-trial.md`).
+- ADR 0045 Phase 0 measured a cold `omp` build at 282.2 s on a 4-vCPU host (same nightly date). This runner's default cold build is 398 s. Different hosts, so the figures are not compared.
+
+Conclusion: the two measured sets do not argue against keep-opt-in. They also do not time the heavy features, which is what D3.7 concerns, so the acceptance stands. The `local-all` build failure is a separate finding for the owner (question 1 above).
