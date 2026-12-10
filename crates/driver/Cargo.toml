@@ -15,12 +15,9 @@ default = []
 # `BrowserFetchAdapter` and envd does not link `omp-webview`.
 cap-browser = ["omp-envd/cap-browser"]
 local = ["omp-ai/local"]
-local-all = [
-	"local-applefm",
-	"local-embedding",
-	"local-stt",
-	"local-tts",
-]
+# Linux-buildable local engines only (ADR 0049 D3.7). local-applefm is Apple-only and stays opt-in;
+# local-stt and local-tts pull candle-core with its metal feature, which fails on Linux (objc2).
+local-all = ["local-embedding"]
 local-applefm = ["local", "omp-ai/local-applefm"]
 local-embedding = ["local", "omp-ai/local-embedding", "omp-memory/local-embedding"]
 local-stt = ["local", "omp-ai/local-stt"]
