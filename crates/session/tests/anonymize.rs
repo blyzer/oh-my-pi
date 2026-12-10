@@ -888,7 +888,7 @@ fn label_and_tag_scan_reads_constants_and_flags_the_rest() {
 
 /// Label and tag sites in `crates/session/src` at this commit. A new site needs
 /// a rule, and these counts change with it.
-const SITE_COUNTS: (usize, usize) = (16, 16);
+const SITE_COUNTS: (usize, usize) = (17, 16);
 
 #[test]
 fn every_label_and_tag_built_in_session_source_has_a_rule() {
