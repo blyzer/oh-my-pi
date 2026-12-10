@@ -31,7 +31,7 @@ Both probes parsed. Neither was dropped. Both estimates reached the parent's job
 
 ### Did an estimate reach /hub
 
-Yes. `/hub` was opened once, at about 09:46:40 (the overlay does not live-refresh, so it was opened after probe 2). The `task` row showed `55%`. The detail pane showed `estimate 55% · Step 5 aborted, outcome unknown; steps 1…` and `watch Step 5's process vanished, so step-5 may or ma…` (clipped by the pane width). The first estimate (20%) had been overwritten by then; only the latest estimate is kept per job.
+Yes. `/hub` was opened once, after the 09:46:24 poll (the exact open time was not recorded; the overlay does not live-refresh, so it was opened after probe 2). The `task` row showed `55%`. The detail pane showed `estimate 55% · Step 5 aborted, outcome unknown; steps 1…` and `watch Step 5's process vanished, so step-5 may or ma…` (clipped by the pane width). The first estimate (20%) had been overwritten by then; only the latest estimate is kept per job.
 
 ### Probe turn usage and cost (probe 2 only)
 
