@@ -77,7 +77,7 @@ surface with `just run -- <args>`; use `just e2e` or an exact narrower E2E
 recipe from `just --list` for joined behavior.
 
 The default `omp` build keeps optional native engines off the critical path.
-Use `--features local-all` for the local model backends that build on Linux (currently
-embedding only), `--features local-stt`/`local-tts` for speech (candle-based; they do not
-build on Linux yet), `--features local-applefm` for Apple Foundation Models (macOS only), and
+Use `--features local-all` for the local model backends in that set (currently embedding
+only), `--features local-stt`/`local-tts` for speech (candle-based; they build on Linux and
+macOS but are not in `local-all` yet), `--features local-applefm` for Apple Foundation Models (macOS only), and
 `--features gui` for the native GPU presentation host.

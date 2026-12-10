@@ -130,7 +130,7 @@ Notes on the table:
 **Does any measurement argue against D3.7?** No. Keep-opt-in is supported:
 - Opting into `local-embedding` adds 36,320,472 bytes over default (+3.6%) and 51 distinct packages (1434 against 1383, same host). That is the cost opt-in avoids.
 - Cold build wall time did not move: 395 s against 396 s for default, in one run. The measurement does not show a build-time cost for embedding; it shows a binary-size and package cost.
-- `local-stt` and `local-tts` cannot be built on Linux at all today. Keeping them opt-in is consistent with that, and it is a separate problem (below).
+- `local-stt` and `local-tts` did not build on Linux before the candle `metal` change (see the owner question below). They build now and stay opt-in.
 - Acceptance is not changed.
 
 **Owner question: decided and done (2026-12-10, branch `chore/candle-metal-macos-only`).** Owner decision: yes, move candle's `metal` feature to macOS only. Done: the workspace entries for `candle-core`, `candle-nn` and `candle-transformers` keep their versions without `metal` (root `Cargo.toml`); `crates/ai/Cargo.toml` enables `metal` in its existing `cfg(target_os = "macos")` table. `Cargo.lock` is unchanged. Remote evidence on pushed commit `e5d153628f` (BuildBuddy invocation ids):
