@@ -45,7 +45,7 @@ use omp_driver::{
 	},
 };
 use omp_e2e::{
-	Context as _, Result, error,
+	Result, error,
 	support::{InProcessEnvHarness, OperatorHome, Scratch, runs_user_extension_hosts, within},
 };
 use omp_proto::env::v1::InvokeDevice;
