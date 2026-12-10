@@ -92,7 +92,7 @@ Recommend **B for the route**. The faults every option shared (the extension not
 - **S1, the extension loads and mounts its leaves** (PR #772, done). Four faults fixed, with a test that resolves all five leaves and a test that pins the dispatch gap.
 - **S1b, dispatch carries the leaf path** (PR #773, done). The S1 pin is turned around: `dyn exec/describe` answers from the real handler. No wire change was needed.
 - **S2, the route** (done). The frame, the handler, `EnvClient::invoke_device`, and the driver switch. The handler shares one dispatch function with `dyn` (`DynHost::call_from`), so judgment and admission are the same code, recorded as `DynamicInvocationSource::ClientDevice`. The server checks, in order: a non-empty `invocation_id`, the scope's `devices_denied`, the root against the fixed list (`exec` only), a mounted leaf, JSON arguments. A root off the list is refused whether or not the leaf exists. A leaf that returns media or several parts is refused with `Unsupported`, because `DeviceResult` carries one JSON value. `partition.rs` routes the frame to the environment, as `Exec`. `SCHEMA_REV` is 31. The `InvokeTool` NotFound test stays, as it should: a top-level tool call of a leaf is still not found.
-- **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money).
+- **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money). **Done 2026-12-09, with caveats**: one passing BuildBuddy job through the production route; see "S3 live run result (2026-12-09)".
 
 If the owner declines protocol growth, **C** needs no wire change and can ship sooner, at the cost above, and is now unblocked. **A** is not recommended: it spends R4 to save a proto field.
 
@@ -176,6 +176,20 @@ Not done: attach does not compose the delegated backend, so a delegated executio
 
 Tests: `delegated_backend::tests::delegated_backend_declares_no_resume` and `exec_composer::tests::resume_refuses_a_delegated_handle_with_a_typed_error`.
 
+## S3 live run result (2026-12-09)
+
+Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr0081-s3-live` (harness `515a4808b9`, bubblewrap install `4ed8e7f8c6`). The test is `crates/e2e/tests/p9_delegated_live.rs`, `#[ignore]`d and gated by `LIVE_DELEGATED_TESTS=1`.
+
+- **Result: PASS** (`Summary: 1 test run: 1 passed`). Runner invocation `1bf8262a-3cd7-407c-9d08-1814b85d1eac`, log <https://app.buildbuddy.io/invocation/1bf8262a-3cd7-407c-9d08-1814b85d1eac>.
+- **BuildBuddy job:** <https://app.buildbuddy.io/invocation/efe3450a-c2d2-4435-8e7a-351f6cc7f0fb>, command `echo omp-adr0081-s3-live-ok`, `COMPLETE`, `success: true`, exit 0 (read with `GetInvocation`, then `GetLog`).
+- **Path exercised:** `exec/describe`; `DelegatedBackend::start` (`exec/start` asked for approval, approved once by the test's relay); reattach; poll and get_log through `InvokeDevice`. The key was absent from the run log and the placement audit (3 rows, `credential_placed`).
+- **Credential:** the grant was written by the shipped `omp ext grant` path. The key was NOT a stored `buildbuddy` account: the test binds `BUILDBUDDY_API_KEY` into a host-side stand-in for the credential store. No account was created in `credentials.db`.
+- **Defect, fixed in code (not yet live-proven):** the extension's `get_log` read a `chunks` field, but BuildBuddy's `GetLog` returns `log.contents` and `nextPageToken`, so the proof's log was empty (`LIVE log (0 bytes)`). The job itself succeeded. Fixed in `76ff4a0ea3` and covered by offline tests that replay the real reply. The live proof has not been re-run: the owner authorised one S3 run, so a re-run needs a fresh authorisation and spend cap.
+- **Not run:** `exec/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), the stored-account path, and a live re-run after the `get_log` fix.
+- **Spend:** two runner invocations (the first failed before any BuildBuddy job, on a missing `bwrap`); one `echo` job of about 61 ms. The API gives no dollar figure, so the cost is UNVERIFIED. Runner time was about 3 and 3.5 minutes.
+
 ## References
 
 ADR 0040 (remote build and test execution, Part F); ADR 0075 (credential host placement, S4); ADR 0076 (permission middle level); review of PR #720; `crates/e2e/tests/p9_delegated_route.rs`.
+
+**S3 live re-run after the get_log fix (2026-12-09).** `just remote-live-delegated` passed on BuildBuddy: runner invocation `054278b6-5102-4847-ba41-fbb39b2cfaf6`, live invocation `1ccd19d8-fd52-42d7-aafd-821d11249972`. The test `p9_delegated_live` passed (1 passed, 0 failed) and the log contains `omp-adr0081-s3-live-ok`. Dollar spend is not reported by the BuildBuddy API.

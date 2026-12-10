@@ -158,6 +158,22 @@ remote-live-reapi:
     LIVE_REAPI_TESTS=1 scripts/remote-verify.sh remote-live-reapi-tests
 
 
+# Run the live delegated-route proof (crates/e2e/tests/p9_delegated_live.rs, ADR 0081 S3) on a
+# BuildBuddy Linux runner. It submits one real `echo` job through the production route, so it
+# spends runner time: run it only when the owner has authorised the spend. The runner keeps
+# BUILDBUDDY_API_KEY for this recipe only, as the host-held key the placement authority leases.
+[group('remote')]
+remote-live-delegated:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    LIVE_DELEGATED_TESTS=1 scripts/remote-verify.sh remote-live-delegated-tests
+
+# The body of `remote-live-delegated`: the #[ignore]d live test, with its output shown.
+[group('remote')]
+remote-live-delegated-tests:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
 # Print every nextest result so remote test evidence includes its Summary line.
 [group('remote')]
 remote-plain-test pkg:
@@ -448,6 +464,7 @@ e2e-p9:
         --test p9_extension_isolation \
         --test p9_credential_placement \
         --test p9_delegated_route \
+        --test p9_delegated_live \
         --test p9_session_shell_isolation
 
 # Run proof P10: idempotent historical tool lift through live dispatch.
