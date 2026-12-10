@@ -464,6 +464,7 @@ e2e-p9:
         --test p9_extension_isolation \
         --test p9_credential_placement \
         --test p9_delegated_route \
+        --test p9_delegated_live \
         --test p9_session_shell_isolation
 
 # Run proof P10: idempotent historical tool lift through live dispatch.
