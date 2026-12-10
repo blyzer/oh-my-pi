@@ -87,7 +87,7 @@ Per-phase notes:
 - **Microsandbox** (`superradcompany/microsandbox`, Apache-2.0, last push 2026-12-10): local-first microVM runtime; fork and snapshot of live sandboxes ([M1] `:51`); Linux with KVM, macOS Apple silicon, Windows with WHP (`:127-129`); TypeScript, Python and Go SDKs (`:105-119`); `msb` CLI for sandboxes, snapshots, images and volumes (`:137`).
 - **smolvm** (`smol-machines/smolvm`, Apache-2.0, last push 2026-12-10): "branchable microVMs" ([M2] `:21`); sub-second boot (`:47`); a Smolfile declares image, resources, ports, mounts and network policy (`:57`); in-process SDKs for Node, Python and Go with no daemon (`:64-70`); macOS, Linux, Windows (`:28-32`).
 - **CelestoAI/SmolVM** ([M3], Apache-2.0 badge `:9`): Python 3.11 or later, QEMU on macOS (`:45`), about 500 ms start (`:20`), a usage-telemetry notice (`:77`). The GitHub API answered "Moved Permanently" for this path, so the repository has moved; the new location was not followed.
-- "SmolVM" matches at least two projects. ADR 0052 cites a SmolVM coding-agent example that mounts the host project read/write (`0052:61`, owner report, unchecked); which project that is was not determined (Q1).
+- "SmolVM" matches at least two projects (answered 2026-12-10 under Q1: the one meant is smol-machines/smolvm). ADR 0052 cites a SmolVM coding-agent example that mounts the host project read/write (`0052:61`, owner report, unchecked); which project that is was not determined (Q1).
 - Streaming exec, cancel, reattach, egress enforcement, host gateway, artifact transfer and concurrency are UNVERIFIED for all three.
 
 ## 3. Class
@@ -148,7 +148,7 @@ X0 (`0070:84`) asks for a commit at most 90 days old and a Linux/KVM suite repor
 
 ## 6. Open questions for the owner
 Each has a recommendation, none is decided.
-- **Q1. Which "MicroVM" and which "SmolVM"?** Is MicroVM the generic `MicroVmBackend` category of ADR 0052, and is the SmolVM in `0052:61` `CelestoAI/SmolVM` or `smol-machines/smolvm`? Recommendation: generic category; name the project in the ADR.
+- **Q1. Which "MicroVM" and which "SmolVM"?** ANSWERED by owner 2026-12-10: MicroVM means Firecracker-style microVMs (the technology E2B uses); SmolVM is `smol-machines/smolvm`, recorded in ADR 0052 ("Names", line 42). Sources: `smol-machines/smolvm` README and `e2b-dev/infra` README, fetched 2026-12-10. Is MicroVM the generic `MicroVmBackend` category of ADR 0052, and is the SmolVM in `0052:61` `CelestoAI/SmolVM` or `smol-machines/smolvm`? Recommendation: generic category; name the project in the ADR.
 - **Q2. Is P3 or P5 a V0 reopen trigger?** ADR 0070 D4 lets V0 run only on trigger S, H or I (`0070:67`). Recommendation: decide explicitly; until then no spike.
 - **Q3. May repo source leave the machine for a third-party sandbox?** Needed before E2B Cloud is a P3 or P4 option. Recommendation: no, until stated otherwise.
 - **Q4. Spend.** E2B Pro has a $150 per month base and the Hobby tier a one-time $100 credit ([E5] `:17-18`). Recommendation: no spend; Vibemon on owner-supplied hosts only.
