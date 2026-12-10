@@ -143,7 +143,7 @@ just remote-live-reapi
 This recipe sets `LIVE_REAPI_TESTS=1`, which tells the runner script to
 preserve `BUILDBUDDY_API_KEY` on the remote runner so the live tests can
 authenticate. It then runs `remote-live-reapi-tests`, which calls nextest
-with `--include-ignored` so the `#[ignore]`d live tests actually execute.
+with `--run-ignored only` so the `#[ignore]`d live tests actually execute (nextest on the runner rejects `--include-ignored`).
 
 **Security note:** `LIVE_REAPI_TESTS=1` preserves `BUILDBUDDY_API_KEY` on the
 remote runner. This is intentional for live tests but means the key is available

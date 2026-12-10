@@ -50,3 +50,7 @@ The [Not verified](../adr/0040-remote-build-and-test-execution.md#not-verified) 
 The agent producer and `JobBoard::reattach_execution` were not exercised. That path requires an authorized execution and a journaled session, and `omp-agent` is not a dependency of the permitted `omp-exec-reapi` integration test. The existing agent test uses a fake backend, not this live server.
 
 No managed arm64 executor, PTY, UI visibility, nested sandbox, output artifact, snapshot, or runner recycling behavior is tested here.
+
+## Re-run 2026-12-10
+
+`just remote-live-reapi` from `feat/adr0081-s3-complete` (`7449eb1c8a`, after the `--run-ignored only` fix). Runner invocation and job: BuildBuddy invocation `0fc0ee51-68d0-4f60-8a82-d4c4ca32cdd4`. `Summary [60.994s] 5 tests run: 5 passed (1 slow), 63 skipped`: `live_capabilities`, `live_execute_echo`, `live_execute_nonzero`, `live_detach_and_reattach` and `live_cancel` all PASS. Spend not reported; runner time about 69 s on the runner timer. The 2026-11-09 run above is unchanged.
