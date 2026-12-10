@@ -77,7 +77,7 @@ TERM=xterm-256color cargo nextest run --profile ci -p omp-e2e --test p7_tui --te
 )
 (
 cargo nextest run --profile ci -p omp-e2e --test p12_daemon_approvals --test p9_continuation_grants \
-  --test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_delegated_live \
+  --test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_exec_profile_routing --test p9_delegated_live \
   --test p9_session_shell_isolation --locked
 )
 (

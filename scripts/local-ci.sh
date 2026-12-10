@@ -80,7 +80,7 @@ if [ "$MODE" = tail ] || [ "$MODE" = all ]; then
   step py-examples python3 scripts/check-python-examples.py
   step e2e-core cargo nextest run --profile ci -p omp-e2e --locked --no-fail-fast --lib --test p1_doc_race --test p1_editor_buffer --test p2_cancel_matrix --test p3_detached_jobs --test p4_schema_isolation --test p5_prefix_stability --test p6_crash_resume
   step e2e-p7 env TERM=xterm-256color cargo nextest run --profile ci -p omp-e2e --test p7_tui --test p7_tsp --locked --no-fail-fast
-  step e2e-p9-p12 cargo nextest run --profile ci -p omp-e2e --locked --no-fail-fast --test p12_daemon_approvals --test p9_continuation_grants --test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_session_shell_isolation
+  step e2e-p9-p12 cargo nextest run --profile ci -p omp-e2e --locked --no-fail-fast --test p12_daemon_approvals --test p9_continuation_grants --test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_exec_profile_routing --test p9_session_shell_isolation
   step e2e-p8 cargo nextest run --profile ci -p omp-e2e --test p8_baselines --locked --no-fail-fast
 fi
 echo "FAILED STEPS: $fails (logs in $OUT)" | tee -a "$OUT/summary.txt"
