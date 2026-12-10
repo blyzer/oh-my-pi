@@ -54,12 +54,14 @@ The package counts show the default `local` adds nothing; heavy features cost 51
 ## Owner question left open
 
 Answered 2026-12-10 (owner): D3.7 is accepted as "keep heavy local features opt-in". The recipe was added and run once (section 5). Two questions remain for the owner:
-1. `--features local-all` does not build on Linux (`objc2` is Apple-only). The heavy features are therefore not timed. Fix the gating, or redefine the set?
+1. `--features local-all` does not build on Linux (`objc2` is Apple-only). The heavy features are therefore not timed. Fix the gating, or redefine the set? **Answered 2026-12-10: redefined (section 6).**
 2. Fund a follow-up run for a Linux-buildable heavy set (`local-stt,local-tts,local-embedding`, without `local-applefm`)?
 
 The measured numbers do not argue against keep-opt-in (section 5).
 
 ## 5. Measured timings and binary size (2026-12-10, Linux remote runner)
+
+> **Partly superseded (2026-12-10, section 6).** The `local-all` row below measured the old set (`local-applefm`, `local-stt`, `local-tts`, `local-embedding`), which is no longer `local-all`. `local-all` is now `local-embedding`; section 6 has its timing. The `commit=` line printed the base commit and cargo's timing HTML was not kept; both are fixed (section 6). The default and `--no-default-features` rows stand.
 
 Command: `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote measure-feature-builds` (Keychain service `buildbuddy-omp2-trial`, the repo's documented override). Job `just-remote-28`; BuildBuddy invocation `09767040-ce3e-4c29-a4a6-e180b8cb9212`; host log kept outside the repo, not committed.
 
@@ -88,3 +90,53 @@ Limitations (stated, not fixed in this run):
 - ADR 0045 Phase 0 measured a cold `omp` build at 282.2 s on a 4-vCPU host (same nightly date). This runner's default cold build is 398 s. Different hosts, so the figures are not compared.
 
 Conclusion: the two measured sets do not argue against keep-opt-in. They also do not time the heavy features, which is what D3.7 concerns, so the acceptance stands. The `local-all` build failure is a separate finding for the owner (question 1 above).
+
+## 6. Re-run after the local-all redefinition (2026-12-10)
+
+Owner decisions (2026-12-10): (a) `local-all` is redefined to the features that build on Linux; (b) the recipe is fixed; (c) it is re-run and recorded. Only `local-applefm` is excluded from measurement, because it is Apple-only.
+
+**What changed.** `local-all` is now `["local-embedding"]` in `crates/app/Cargo.toml` and `crates/driver/Cargo.toml`. `local-applefm` stays opt-in and out of `local-all`. Why `local-stt` and `local-tts` are out: both pull `candle-core`, `candle-nn` and `candle-transformers` from the workspace with `features = ["metal"]` (root `Cargo.toml` lines 43–45). That reaches `candle-metal-kernels` and then `objc2` on Linux, and `objc2` 0.6.5 is a `compile_error!` off Apple. Read-only check: `cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p omp-app --features local-stt -i objc2@0.6.5` shows the path; `--features local-all` and `--features local-embedding` show no `objc2` at all.
+
+**Recipe fixes** (`scripts/measure-feature-builds.sh`, `justfile`, `scripts/remote-verify.sh`):
+- The `MEASURE env` line prints `head=` (the measured branch head, sent by `remote-verify.sh` as `OMP_REMOTE_HEAD_COMMIT`) and `dirty=` (uncommitted paths). `runner_base=` is the runner checkout's own HEAD.
+- Cargo's timing HTML: for each set that builds, the cold HTML is written into the run log as gzip+base64 lines (`MEASURE-TIMING-HTML`) and decodes back to a complete report. Failed sets keep only the summary lines (`MEASURE-TIMING`). The run log, not the runner, is the retention.
+- Feature sets: default, no-default, local-embedding, local-stt, local-tts, local-all. `just measure-feature-builds [labels]` takes an optional subset.
+- The package count runs after the cold build (`cargo tree --offline` needs the registry the build populates).
+
+**Run.** Command: `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote measure-feature-builds` (one run, six sets, one cold build per set, one incremental edit per built set).
+- Measured head: `597d5ab0d6` (branch `feat/adr0049-local-all-timings`: `c77ea1c14c` redefinition and recipe, `597d5ab0d6` count order). Runner base `2f12974cdc` (`origin/omp2`). `dirty=0`.
+- Runner: BuildBuddy `flame-public/rbe-ubuntu24-04`, linux/amd64, nproc 11, `CARGO_BUILD_JOBS=4`, cargo `1.99.0-nightly (c79e8f894 2026-08-04)`, rustc `1.99.0-nightly (1a98b1e13 2026-08-07)`.
+- Invocation: `fc364648-2f76-4bc2-a610-586152cfa704` (https://app.buildbuddy.io/invocation/fc364648-2f76-4bc2-a610-586152cfa704). Runner exit 1 after 1836 s, caused by the two expected objc2 failures; no infrastructure retry was needed.
+
+| Feature set (`omp-app --bin omp`, dev) | Cold wall (s) | Cargo Finished | Binary (bytes) | Incr wall (s) | Distinct packages | Result |
+|---|---|---|---|---|---|---|
+| default | 396 | 6m 35s | 997,196,464 | 37 | 1383 | built |
+| no-default (`--no-default-features`) | 390 | 6m 29s | 997,131,496 | 40 | 1312 | built |
+| local-embedding | 395 | 6m 35s | 1,033,516,936 | 38 | 1434 | built |
+| local-stt | 50 | n/a | n/a | n/a | 1463 | FAILED rc 101: `objc2` compile_error |
+| local-tts | 52 | n/a | n/a | n/a | 1458 | FAILED rc 101: `objc2` compile_error |
+| local-all (= local-embedding) | 393 | 6m 32s | 1,033,516,968 | 36 | 1434 | built |
+
+Notes on the table:
+- "Distinct packages" is `cargo tree --config 'resolver.feature-unification="selected"' --locked --offline -p omp-app <flags> -e normal,build --prefix none | sort -u | wc -l` on the Linux runner host. It is not comparable to section 2, which ran on the Darwin host.
+- local-all and local-embedding are the same feature set. Their binaries differ by 32 bytes; that is unexplained build-to-build variation, not investigated.
+- Single run per set: differences of a few seconds are not significant. Variation between runs was not measured.
+- Retained HTML: default 54 lines, decodes to 1,137,738 bytes; no-default 54 lines, 1,137,845 bytes; local-embedding 56 lines, 1,192,947 bytes; local-all 56 lines, 1,195,026 bytes. Each decoded file contains `UNIT_DATA`.
+
+**Other checks on the redefinition** (same branch, same head `597d5ab0d6`):
+- `just remote check-pkg omp-app`: exit 0, 210 s, invocation `846e9792-9a0d-416d-acbd-f741d2246162`.
+- `just remote check-pkg omp-driver`: exit 0, 194 s, invocation `13921f47-5ace-4fa2-971c-b1df1f04f57a`.
+
+**Does any measurement argue against D3.7?** No. Keep-opt-in is supported:
+- Opting into `local-embedding` adds 36,320,472 bytes over default (+3.6%) and 51 distinct packages (1434 against 1383, same host). That is the cost opt-in avoids.
+- Cold build wall time did not move: 395 s against 396 s for default, in one run. The measurement does not show a build-time cost for embedding; it shows a binary-size and package cost.
+- `local-stt` and `local-tts` cannot be built on Linux at all today. Keeping them opt-in is consistent with that, and it is a separate problem (below).
+- Acceptance is not changed.
+
+**Owner question (not decided here).** The workspace enables candle's `metal` feature unconditionally (root `Cargo.toml` lines 43–45), so Linux builds `objc2`. Moving `metal` into a macOS-only dependency entry would let `local-stt` and `local-tts` build on Linux and be timed. It was not done here: the change alters macOS wiring, and no macOS build can be run from this environment (no macOS runner; see `remote-verification-trial.md`).
+
+**Not measured.**
+- `local-applefm`: Apple-only (`objc2` Apple path, no macOS runner).
+- `local-stt` and `local-tts`: cold builds fail on Linux (above); no timing, no incremental, no binary size.
+- macOS hosts (no runner). Counts from section 2 (Darwin host) are not comparable with the Linux counts here.
+- Run-to-run noise: one run per set.
