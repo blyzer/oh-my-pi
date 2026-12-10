@@ -19,8 +19,8 @@
 //! backend's marker is absent from the answer.
 //!
 //! Cases, as the PR #965 gate defines them:
-//! - (a) profile `e2b` reaches the E2B delegate, never BuildBuddy.
-//! - (b) profile `buildbuddy` reaches the BuildBuddy delegate, never E2B.
+//! - (a) profile `e2b` reaches the E2B delegate, never `BuildBuddy`.
+//! - (b) profile `buildbuddy` reaches the `BuildBuddy` delegate, never E2B.
 //! - (c) both load orders, for both profiles.
 //! - (d) no profile set (the default `reapi`): documented, not invented. The
 //!   profile names no admitted parent, so the host builds no delegate and takes
