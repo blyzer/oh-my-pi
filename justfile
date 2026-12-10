@@ -679,7 +679,8 @@ ci: fmt-check-rust clippy test e2e
 measure-test-build label focus +pkgs:
     scripts/measure-test-build.sh {{ label }} {{ focus }} {{ pkgs }}
 
-# MEASUREMENT ONLY, not CI (ADR 0049 D3.7): cold `--timings` build and binary size of `omp` per feature set. Details: scripts/measure-feature-builds.sh.
+# MEASUREMENT ONLY, not CI (ADR 0049 D3.7): cold `--timings` build, binary size, package count and timing summary of `omp` per feature set.
+# Optional labels select and order a subset: default, no-default, local-embedding, local-stt, local-tts, local-all. Details: scripts/measure-feature-builds.sh.
 [group('remote')]
-measure-feature-builds:
-    scripts/measure-feature-builds.sh
+measure-feature-builds *labels:
+    scripts/measure-feature-builds.sh {{ labels }}
