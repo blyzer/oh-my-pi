@@ -411,6 +411,7 @@ e2e-p9:
         --test p9_hook_data_authority \
         --test p9_continuation_grants \
         --test p9_extension_isolation \
+        --test p9_hot_reload_devices \
         --test p9_credential_placement \
         --test p9_delegated_route \
         --test p9_session_shell_isolation
@@ -580,7 +581,7 @@ remote-live-bubblewrap:
 remote-p9-linux-gates:
     #!/usr/bin/env bash
     set -euo pipefail
-    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_continuation_grants)
+    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_continuation_grants --test p9_hot_reload_devices)
     run() { NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --locked --no-fail-fast --no-capture --status-level all --final-status-level all "${gates[@]}" 2>&1; }
     command -v bwrap >/dev/null 2>&1 || { sudo -n apt-get update -qq; sudo -n apt-get install -y -qq bubblewrap; }
     echo "== bubblewrap path points nowhere: every proof must fail =="
