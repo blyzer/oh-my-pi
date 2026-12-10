@@ -2,6 +2,7 @@
 
 use std::{
 	collections::HashMap,
+	io,
 	path::{Path, PathBuf},
 	str::FromStr,
 	sync::{
@@ -16,7 +17,7 @@ use omp_contract::{
 	ApprovalDecision, ApprovalRoute, ApprovalScope, ApprovalSource, ApprovalSpec, ApprovalTicket,
 	TicketState,
 };
-use omp_core::{InvocationPhase, LifecyclePhase, Str, sf};
+use omp_core::{InvocationPhase, LifecyclePhase, Str};
 use omp_proto::policy::v1;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -655,16 +656,10 @@ pub enum PolicyControlFailure {
 	HumanRequired,
 	/// Durable audit failed before state could change.
 	#[error("policy audit append failed: {0}")]
-	Audit(Str),
+	Audit(io::Error),
 }
 
 impl PolicyControlFailure {
-	/// Constructs an audit failure, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn audit(cause: impl std::fmt::Display) -> Self {
-		Self::Audit(sf!("{cause}"))
-	}
-
 	fn protocol(&self) -> ControlProtocolError {
 		let code = match self {
 			Self::StaleGeneration => "StaleGeneration",

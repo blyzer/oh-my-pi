@@ -676,7 +676,7 @@ impl PolicyAuditSink for DurablePolicyAuditSink {
 		};
 		append_json_line(&self.path, &self.append, &record)
 			.await
-			.map_err(PolicyControlFailure::audit)
+			.map_err(PolicyControlFailure::Audit)
 	}
 }
 
