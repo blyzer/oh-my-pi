@@ -97,14 +97,15 @@ for label in "${want[@]}"; do
 	for entry in "${sets[@]}"; do [ "${entry%%|*}" = "$label" ] && flags=${entry#*|}; done
 	# shellcheck disable=SC2206
 	fl=($flags)
-	pkgs=$(cargo tree --config 'resolver.feature-unification="selected"' --locked --offline -p omp-app "${fl[@]}" -e normal,build --prefix none 2>/dev/null | sort -u | wc -l)
-	echo "MEASURE label=$label phase=packages distinct_packages=$pkgs (cargo tree -e normal,build, Linux host)"
 	rm -rf "$tdir"
 	t0=$(date +%s)
 	rc=0
 	timeout 36m cargo build --timings --locked -p omp-app --bin omp "${fl[@]}" >"$ldir/$label-cold.log" 2>&1 || rc=$?
 	wall=$(( $(date +%s) - t0 ))
 	finished=$(grep -a '^ *Finished' "$ldir/$label-cold.log" | tail -n 1 || true)
+	# Counted after the build: cargo tree --offline needs the registry the build just populated.
+	pkgs=$(cargo tree --config 'resolver.feature-unification="selected"' --locked --offline -p omp-app "${fl[@]}" -e normal,build --prefix none 2>/dev/null | sort -u | wc -l)
+	echo "MEASURE label=$label phase=packages distinct_packages=$pkgs (cargo tree -e normal,build, Linux host)"
 	if [ "$rc" -ne 0 ]; then
 		grep -aE '^error' -A9 "$ldir/$label-cold.log" | head -n 40 || true
 		echo "MEASURE label=$label phase=cold FAILED rc=$rc wall_s=$wall (124 = timeout)"
