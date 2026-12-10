@@ -53,6 +53,7 @@ pub enum ParseError {
 	DepthExceeded,
 	/// Typed-deserialization mismatch surfaced through [`serde::de::Error`]
 	/// (e.g. a string where a `u32` field was expected).
+	// lintx-allow: error-str-payload boundary: serde custom message text
 	#[error("{0}")]
 	Custom(Str),
 }

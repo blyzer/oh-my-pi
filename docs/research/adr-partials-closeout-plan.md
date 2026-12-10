@@ -115,7 +115,7 @@ Parallel tracks (disjoint ownership): agent (C2, C3), envd server tests (C4), en
 | D7 | 0029-G1, 0029-G2 | Define misattribution; decide whether the consent lease (`crates/driver/src/telemetry_upload.rs:123`) is the enable gate or a convar is added. |
 | D8 | 0031-G1, 0031-G2 | Grammar for runtime `{#if}` (then `{#each}`, `{@render}`) in `crates/tui/src/markup.rs`; web projection has no consumer, lowest priority. |
 | D9 | 0034-G1 | Geometry full, compact, pulse, hidden: model in `ElasticSlots.tla` first; TUI change needs real-PTY proof. |
-| D10 | 0035-G1, 0035-G2 | Typed-source redesign of remaining `error-str-payload` sites (baseline `tools/lintx/baselines/error-formatting.toml`); tools sites change with envd in one PR; each PR lowers the baseline with `just lintx-ratchet-update`. Batch by enum. |
+| D10 | 0035-G1, 0035-G2 | Typed-source redesign of remaining `error-str-payload` sites (baseline `tools/lintx/baselines/error-formatting.toml`); tools boundary sites carry `lintx-allow` markers (PR #954, 2026-12-10), so they do not change with envd; each PR lowers the baseline with `just lintx-ratchet-update`. Batch by enum. |
 | D11 | 0036-G1, G2, G3 | Route env or `worker:<name>` placed devices to their site (rows default to host, `crates/envd/src/exthost/extensions.rs:862`); then scoped env handles and spill, in that order. |
 | D12 | withdrawn | 0039-G3 is closed: `omp attach --via` exists (see A3). |
 | D13 | 0046-G3 | Ledger of the remaining envd periphery, then move one non-authority module. |
