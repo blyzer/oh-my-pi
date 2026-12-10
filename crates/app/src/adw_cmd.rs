@@ -77,6 +77,12 @@ async fn execute(
 	exec_policy: Option<AdwExecPolicy>,
 ) -> miette::Result<(PathBuf, u8)> {
 	let definition = definition::load(project, workflow).into_diagnostic()?;
+	// A run whose definition declares an effect with no reconciler is refused
+	// before anything is journaled (ADR 0051 R1). Production registers none yet,
+	// so such a definition does not start.
+	let reconcilers = omp_driver::adw::reconcile::ReconcilerRegistry::default();
+	omp_driver::adw::reconcile::check_declared(&definition.declared_effects(), &reconcilers)
+		.into_diagnostic()?;
 	let explicit = model.is_some();
 	let model = model.unwrap_or_else(|| Str::new_static("default"));
 	let host = open_host(project, data_dir.clone(), model.clone(), explicit)?;
