@@ -1,7 +1,8 @@
 #![cfg(unix)]
 
 //! Reproduces the first P1 of the PR #720 review: the delegated backend sends
-//! `exec/start` as a top-level `InvokeTool`, and the server cannot route it.
+//! `exec_buildbuddy/start` as a top-level `InvokeTool`, and the server cannot
+//! route it.
 //!
 //! `DelegatedBackend::call_device` opens `InvokeTool { name: "exec/<op>", rev:
 //! "buildbuddy.1" }`. The server resolves that name against
@@ -105,7 +106,12 @@ async fn a_top_level_invoke_of_an_exec_leaf_is_not_found_today() -> Result<()> {
 	// The leaves are device leaves, not tool identities. The parent `exec` is a
 	// tool identity now that the extension loads (its handler only refuses), so
 	// it is not part of this finding.
-	for name in ["exec/describe", "exec/start", "exec/poll", "exec/get_log"] {
+	for name in [
+		"exec_buildbuddy/describe",
+		"exec_buildbuddy/start",
+		"exec_buildbuddy/poll",
+		"exec_buildbuddy/get_log",
+	] {
 		assert!(
 			registry.live_identity(name).is_none(),
 			"`{name}` is a live tool identity, so the finding no longer holds and this test must be \
@@ -114,7 +120,12 @@ async fn a_top_level_invoke_of_an_exec_leaf_is_not_found_today() -> Result<()> {
 	}
 
 	// The call `DelegatedBackend::call_device` makes, for every operation it uses.
-	for leaf in ["exec/describe", "exec/start", "exec/poll", "exec/get_log"] {
+	for leaf in [
+		"exec_buildbuddy/describe",
+		"exec_buildbuddy/start",
+		"exec_buildbuddy/poll",
+		"exec_buildbuddy/get_log",
+	] {
 		let mut invocation = within(
 			"open the leaf invocation",
 			STEP_LIMIT,
@@ -197,7 +208,7 @@ async fn the_shipped_extension_mounts_its_exec_leaves() -> Result<()> {
 	.session;
 	// `--help` resolves the leaf and prints its schema without running it.
 	for leaf in ["describe", "start", "poll", "get_log", "cancel"] {
-		let command = format!("dyn exec/{leaf} --help");
+		let command = format!("dyn exec_buildbuddy/{leaf} --help");
 		let mut output = String::new();
 		let mut found = false;
 		for _ in 0..40 {
@@ -216,8 +227,8 @@ async fn the_shipped_extension_mounts_its_exec_leaves() -> Result<()> {
 }
 
 /// A shell `dyn` call runs a mounted worker leaf in the extension, not the
-/// parent's refusing handler. `exec/describe` answers from static data and
-/// sends nothing over the network.
+/// parent's refusing handler. `exec_buildbuddy/describe` answers from static
+/// data and sends nothing over the network.
 ///
 /// This was red because `WorkerDeviceInvoker` opened the worker call by the
 /// parent's name and revision alone: `ExtHostToolCall` had no leaf path, so
@@ -243,7 +254,7 @@ async fn a_shell_dyn_call_runs_the_mounted_exec_leaf() -> Result<()> {
 	.session;
 	let mut output = String::new();
 	for _ in 0..40 {
-		output = shell(&harness, &session, "dyn exec/describe").await?;
+		output = shell(&harness, &session, "dyn exec_buildbuddy/describe").await?;
 		if !output.contains("unknown MCP device") {
 			break;
 		}
@@ -251,7 +262,7 @@ async fn a_shell_dyn_call_runs_the_mounted_exec_leaf() -> Result<()> {
 	}
 	assert!(
 		output.contains("\"backend\"") && output.contains("buildbuddy"),
-		"`dyn exec/describe` did not reach the extension's leaf handler (it answers with \
+		"`dyn exec_buildbuddy/describe` did not reach the extension's leaf handler (it answers with \
 		 `\"backend\": \"buildbuddy\"`); got: {output}"
 	);
 	Ok(())
@@ -389,26 +400,26 @@ async fn invoke_device_when_mounted(
 }
 
 /// A client reaches a mounted exec leaf through the `InvokeDevice` frame. The
-/// call is accepted and reaches the extension's handler: `exec/describe`
-/// answers from static data with `"backend": "buildbuddy"` and sends nothing
-/// over the network.
+/// call is accepted and reaches the extension's handler:
+/// `exec_buildbuddy/describe` answers from static data with `"backend":
+/// "buildbuddy"` and sends nothing over the network.
 ///
-/// Until this frame existed, `InvokeTool { name: "exec/describe" }` was
-/// `NotFound`, because leaves are device leaves and not tool identities (ADR
-/// 0081, option B).
+/// Until this frame existed, `InvokeTool { name: "exec_buildbuddy/describe" }`
+/// was `NotFound`, because leaves are device leaves and not tool identities
+/// (ADR 0081, option B).
 #[tokio::test]
 async fn an_invoke_device_frame_runs_the_exec_leaf() -> Result<()> {
 	let Some((_operator, harness)) = admitted_harness().await? else {
 		return Ok(());
 	};
-	let result = invoke_device_when_mounted(&harness, "exec/describe", "{}")
+	let result = invoke_device_when_mounted(&harness, "exec_buildbuddy/describe", "{}")
 		.await?
-		.context("InvokeDevice exec/describe")?;
+		.context("InvokeDevice exec_buildbuddy/describe")?;
 	let text = String::from_utf8_lossy(&result.result_json).into_owned();
 	assert!(
 		text.contains("\"backend\"") && text.contains("buildbuddy"),
-		"`InvokeDevice exec/describe` did not reach the extension's leaf handler (it answers with \
-		 `\"backend\": \"buildbuddy\"`); got: {text}"
+		"`InvokeDevice exec_buildbuddy/describe` did not reach the extension's leaf handler (it \
+		 answers with `\"backend\": \"buildbuddy\"`); got: {text}"
 	);
 	Ok(())
 }
@@ -450,15 +461,15 @@ async fn a_client_with_a_devices_denied_grant_cannot_invoke_a_device() -> Result
 		return Ok(());
 	};
 	// Wait until the leaf is mounted, so the refusal below cannot be a miss.
-	invoke_device_when_mounted(&harness, "exec/describe", "{}")
+	invoke_device_when_mounted(&harness, "exec_buildbuddy/describe", "{}")
 		.await?
-		.context("InvokeDevice exec/describe before the grant is narrowed")?;
+		.context("InvokeDevice exec_buildbuddy/describe before the grant is narrowed")?;
 	let denied = harness
 		.client()
 		.with_invocation_grant(omp_env::InvocationGrant::unrestricted().deny_devices());
 	let request = InvokeDevice {
 		invocation_id: "p9-device-denied".to_owned(),
-		path: "exec/describe".to_owned(),
+		path: "exec_buildbuddy/describe".to_owned(),
 		rev: "buildbuddy.1".to_owned(),
 		args: bytes::Bytes::from_static(b"{}"),
 		..InvokeDevice::default()
@@ -478,12 +489,12 @@ async fn an_invoke_device_frame_refuses_arguments_that_are_not_json() -> Result<
 	let Some((_operator, harness)) = admitted_harness().await? else {
 		return Ok(());
 	};
-	invoke_device_when_mounted(&harness, "exec/describe", "{}")
+	invoke_device_when_mounted(&harness, "exec_buildbuddy/describe", "{}")
 		.await?
-		.context("InvokeDevice exec/describe before the bad call")?;
+		.context("InvokeDevice exec_buildbuddy/describe before the bad call")?;
 	let request = InvokeDevice {
 		invocation_id: "p9-device-bad-args".to_owned(),
-		path: "exec/describe".to_owned(),
+		path: "exec_buildbuddy/describe".to_owned(),
 		rev: "buildbuddy.1".to_owned(),
 		args: bytes::Bytes::from_static(b"{not json"),
 		..InvokeDevice::default()

@@ -111,9 +111,17 @@ class DeclarationTests(LeafCase):
         )
 
     def test_the_parent_is_the_exec_delegate_of_family_e2b_without_credentials(self) -> None:
-        self.assertEqual(devices.EXEC_PARENT.name, "exec")
+        self.assertEqual(devices.EXEC_PARENT.name, "exec_e2b")
         self.assertEqual(devices.EXEC_PARENT.kwargs["family"], "e2b")
         self.assertIs(devices.EXEC_PARENT.kwargs["effects"].kwargs["fetch"].credentials, False)
+
+    def test_the_manifest_key_names_the_family_root_the_leaves_mount_under(self) -> None:
+        import tomllib
+        from pathlib import Path
+
+        manifest = tomllib.loads((Path(__file__).resolve().parents[1] / "omp.toml").read_text(encoding="utf-8"))
+        keys = [d["key"] for d in manifest["declarations"] if d["id"] == devices.EXEC_PARENT.name]
+        self.assertEqual(keys, ["exec_e2b@e2b.1"])
 
 
 if __name__ == "__main__":

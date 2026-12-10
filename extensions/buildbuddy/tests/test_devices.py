@@ -26,6 +26,26 @@ CLIENT_PY = ROOT / "src" / "omp_buildbuddy" / "client.py"
 class DeviceSourceTests(unittest.TestCase):
     """Verify device structure by inspecting source AST."""
 
+    def test_the_parent_is_the_family_root_the_manifest_declares(self) -> None:
+        # The host binds a mounted leaf to the manifest key `<name>@<family>.<rev>`
+        # (ADR 0081, owner decision 2026-12-10): the name must be `exec_<family>`.
+        import tomllib
+
+        tree = ast.parse(self.devices_source)
+        call = next(
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "EXEC_PARENT" for t in node.targets)
+        )
+        name = call.args[0].value
+        kwargs = {keyword.arg: keyword.value.value for keyword in call.keywords}
+        self.assertEqual(name, "exec_buildbuddy")
+        self.assertEqual(kwargs["family"], "buildbuddy")
+        manifest = tomllib.loads((ROOT / "omp.toml").read_text(encoding="utf-8"))
+        keys = [d["key"] for d in manifest["declarations"] if d["id"] == name]
+        self.assertEqual(keys, [f"{name}@buildbuddy.{kwargs.get('rev', 1)}"])
+
     def setUp(self) -> None:
         self.devices_source = DEVICES_PY.read_text(encoding="utf-8")
         self.devices_tree = ast.parse(self.devices_source, filename=str(DEVICES_PY))

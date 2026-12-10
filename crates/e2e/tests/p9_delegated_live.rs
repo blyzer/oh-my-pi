@@ -6,8 +6,9 @@
 //! Everything but the network is production code. The real
 //! `extensions/buildbuddy` package is installed as a user extension, the
 //! operator's credential grant is written by the shipped `omp ext grant`, the
-//! driver admits the extension, and `DelegatedBackend` calls `exec/start`,
-//! `exec/poll` and `exec/get_log` through the `InvokeDevice` frame. The only
+//! driver admits the extension, and `DelegatedBackend` calls
+//! `exec_buildbuddy/start`, `exec_buildbuddy/poll` and
+//! `exec_buildbuddy/get_log` through the `InvokeDevice` frame. The only
 //! stand-in is the credential store: the host-held key is the
 //! `BUILDBUDDY_API_KEY` variable, leased to the placement authority, so the
 //! host places the header at egress and the extension never holds the key
@@ -183,8 +184,8 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 		})
 		.map_err(|_| error("the placement authority was already bound"))?;
 
-	// A client that advertises the approval relay: `exec/start` prompts in
-	// every mode, and the owner authorised this one run.
+	// A client that advertises the approval relay: `exec_buildbuddy/start` prompts
+	// in every mode, and the owner authorised this one run.
 	let server = Arc::clone(harness.server());
 	let (client, transport) = EnvClient::in_process(64);
 	client.set_admitter(AllowAdmission);
@@ -218,13 +219,13 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 		})
 	};
 
-	// 1. `exec/describe`: static data, no network.
+	// 1. `exec_buildbuddy/describe`: static data, no network.
 	let describe = within(
-		"exec/describe",
+		"exec_buildbuddy/describe",
 		STEP_LIMIT,
 		client.invoke_device(pb::InvokeDevice {
 			invocation_id: "live-describe".to_owned(),
-			path: "exec/describe".to_owned(),
+			path: "exec_buildbuddy/describe".to_owned(),
 			rev: "buildbuddy.1".to_owned(),
 			deadline_ms: 30_000,
 			args: bytes::Bytes::from_static(b"{}"),
@@ -232,7 +233,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 		}),
 	)
 	.await?
-	.map_err(|source| error(format!("exec/describe failed: {source}")))?;
+	.map_err(|source| error(format!("exec_buildbuddy/describe failed: {source}")))?;
 	println!("LIVE describe: {}", String::from_utf8_lossy(&describe.result_json));
 
 	// 2. The backend: start, then poll and get_log until it settles.
@@ -240,9 +241,9 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	let backend =
 		DelegatedBackend::new(client.clone(), BackendId::new_static("remote-delegated"), &parent);
 	let started = Instant::now();
-	let run = within("exec/start", STEP_LIMIT, backend.start(request()))
+	let run = within("exec_buildbuddy/start", STEP_LIMIT, backend.start(request()))
 		.await?
-		.map_err(|source| error(format!("exec/start failed: {source}")))?;
+		.map_err(|source| error(format!("exec_buildbuddy/start failed: {source}")))?;
 	let handle = run.detach();
 	let invocation = handle.operation.to_string();
 	println!("LIVE invocation: {invocation}");
@@ -275,11 +276,14 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 		tokio::time::sleep(POLL_PACE).await;
 	}
 	let elapsed = started.elapsed();
-	// `exec/cancel` through the route, before the relay stops. The extension has no
-	// REST cancel, so it replies `unsupported`, which the driver maps to
-	// `CancelOutcome::Unsupported`.
+	// `exec_buildbuddy/cancel` through the route, before the relay stops. The
+	// extension has no REST cancel, so it replies `unsupported`, which the driver
+	// maps to `CancelOutcome::Unsupported`.
 	let cancel = run.cancel().await;
-	println!("LIVE exec/cancel: {cancel:?} (settled before cancel: {})", settled.is_some());
+	println!(
+		"LIVE exec_buildbuddy/cancel: {cancel:?} (settled before cancel: {})",
+		settled.is_some()
+	);
 	relay.abort();
 	serving.abort();
 
@@ -295,8 +299,11 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	assert!(!audit.contains(&key), "the placement audit holds the key");
 	assert!(audit.contains("credential_placed"), "no placement was audited: {audit}");
 	assert!(
-		asked.lock().iter().any(|line| line.contains("exec/start")),
-		"exec/start did not ask before it ran"
+		asked
+			.lock()
+			.iter()
+			.any(|line| line.contains("exec_buildbuddy/start")),
+		"exec_buildbuddy/start did not ask before it ran"
 	);
 	// The job's own stdout reached the log: `get_log` read the real reply (ADR 0081
 	// S3 fix).
@@ -304,7 +311,7 @@ async fn delegated_backend_runs_one_real_buildbuddy_job() -> Result<()> {
 	assert_eq!(
 		cancel,
 		CancelOutcome::Unsupported,
-		"exec/cancel must reach the extension and map its reply"
+		"exec_buildbuddy/cancel must reach the extension and map its reply"
 	);
 	let result = settled
 		.ok_or_else(|| error(format!("the run did not settle within {RUN_LIMIT:?}")))?

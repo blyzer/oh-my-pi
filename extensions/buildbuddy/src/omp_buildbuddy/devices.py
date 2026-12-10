@@ -1,4 +1,4 @@
-"""Dyn ``exec/*`` device mounts for BuildBuddy remote execution.
+"""Dyn ``exec_buildbuddy/*`` device mounts for BuildBuddy remote execution.
 
 Declares one dynamic parent with ``omp.devices.parent`` and mounts five
 delegate operations (describe, start, poll, get_log, cancel) at
@@ -44,7 +44,7 @@ _ARGS_SCHEMA: dict[str, Any] = {
 # with credentials is what derives it. It is a remote call and changes nothing
 # locally, so it is a fetch and not an exec effect.
 EXEC_PARENT = omp.devices.parent(
-    "exec",
+    "exec_buildbuddy",
     family="buildbuddy",
     rev=1,
     place="host",

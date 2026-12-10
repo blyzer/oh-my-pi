@@ -6,12 +6,13 @@ description = "Execution backend over the E2B sandbox API (ADR 0052 D8): one san
 entry = "omp_e2b"
 capabilities = ["env.net", "env.net.fetch"]
 
-# Delegate parent. The family e2b selects this adapter through sv_exec_remote_profile.
+# Delegate parent. The family e2b selects this adapter through sv_exec_remote_profile;
+# its leaves mount under exec_e2b, the family's own root (ADR 0081).
 [[declarations]]
-id = "exec"
+id = "exec_e2b"
 kind = "soft"
 module = "omp_e2b"
-key = "exec@e2b.1"
+key = "exec_e2b@e2b.1"
 trigger = "lazy"
 api = 1
 failure = "fail-closed"

@@ -24,7 +24,7 @@ from .errors import E2BError, PauseRefused
 _ARGS_SCHEMA: dict[str, Any] = {"type": "object", "additionalProperties": True}
 
 EXEC_PARENT = omp.devices.parent(
-    "exec",
+    "exec_e2b",
     family="e2b",
     rev=1,
     place="host",

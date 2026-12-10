@@ -2933,7 +2933,7 @@ mod tests {
 	#[test]
 	fn catalog_row_satisfies_the_python_device_parser() {
 		let entry = DynamicDeviceCatalogEntry {
-			path:       Str::from("exec/describe"),
+			path:       Str::from("exec_buildbuddy/describe"),
 			family:     Str::from("buildbuddy"),
 			rev:        1,
 			claimant:   Str::from("omp.buildbuddy"),

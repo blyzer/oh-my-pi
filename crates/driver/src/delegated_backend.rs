@@ -20,7 +20,7 @@ use std::{
 
 use omp_core::{CowBytes, Str, sf};
 use omp_env::{ClientError, EnvClient};
-use omp_envd::worker::ExtHostSpec;
+use omp_envd::{device_root, worker::ExtHostSpec};
 use omp_exec::{
 	BackendCapabilities, BackendId, CacheSupport, CancelOutcome, CancelSupport, ExecutionBackend,
 	ExecutionError, ExecutionEvent, ExecutionRequest, ExecutionResult, ExecutionRun, Outcome,
@@ -34,20 +34,19 @@ use crate::exec_composer::REMOTE_POSTURE;
 /// Global counter for invocation IDs.
 static INVOCATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Device operation names for the delegate contract.
+/// Leaf names of the delegate contract. A delegate mounts them under its own
+/// root, `exec_<family>` (ADR 0081, owner decision 2026-12-10), so the device
+/// path of `START` for the BuildBuddy delegate is `exec_buildbuddy/start`.
 mod device {
-	/// The device root every delegate leaf lives under. An extension declares
-	/// its parent as the tool `exec@<family>.<rev>`, and `exec` is that name.
-	pub const ROOT: &str = "exec";
-	pub const DESCRIBE: &str = "exec/describe";
-	pub const START: &str = "exec/start";
-	pub const POLL: &str = "exec/poll";
-	pub const GET_LOG: &str = "exec/get_log";
-	pub const CANCEL: &str = "exec/cancel";
+	pub const DESCRIBE: &str = "describe";
+	pub const START: &str = "start";
+	pub const POLL: &str = "poll";
+	pub const GET_LOG: &str = "get_log";
+	pub const CANCEL: &str = "cancel";
 }
 
-/// The `exec` device parent one admitted extension declares, read from its
-/// manifest key `exec@<family>.<rev>`.
+/// The `exec_<family>` device parent one admitted extension declares, read from
+/// its manifest key `exec_<family>@<family>.<rev>`.
 ///
 /// The family is the profile name that selects this delegate through
 /// `sv_exec_remote_profile`, and `<family>.<rev>` is the parent revision every
@@ -67,14 +66,20 @@ impl DelegateParent {
 		Self { family: family.into(), rev }
 	}
 
-	/// The `exec` parents `extensions` declare, in their order. A parent with
-	/// an empty family names no profile and is left out.
+	/// The delegate parents `extensions` declare, in their order. A parent is a
+	/// delegate when its name is its own family's root, `exec_<family>`. A
+	/// parent with an empty family names no profile and is left out, and a
+	/// parent under any other name (including the retired shared `exec`) is not
+	/// a delegate.
 	#[must_use]
 	pub fn declared_by(extensions: &[ExtHostSpec]) -> Arc<[Self]> {
 		extensions
 			.iter()
 			.flat_map(|extension| extension.manifest.declarations.tools())
-			.filter(|key| key.name.as_str() == device::ROOT && !key.family.is_empty())
+			.filter(|key| {
+				!key.family.is_empty()
+					&& key.name.as_str() == device_root::delegate_root(key.family.as_str()).as_str()
+			})
 			.map(|key| Self::new(key.family.clone(), key.rev))
 			.collect()
 	}
@@ -89,6 +94,18 @@ impl DelegateParent {
 	#[must_use]
 	pub fn revision(&self) -> Str {
 		sf!("{}.{}", self.family, self.rev)
+	}
+
+	/// The device root the delegate's leaves live under: `exec_<family>`.
+	#[must_use]
+	pub fn root(&self) -> String {
+		device_root::delegate_root(self.family())
+	}
+
+	/// The device path of one leaf the delegate mounts: `exec_<family>/<leaf>`.
+	#[must_use]
+	pub fn leaf_path(&self, leaf: &str) -> String {
+		format!("{}/{leaf}", self.root())
 	}
 }
 
@@ -134,6 +151,9 @@ struct BackendInner {
 	id:           BackendId,
 	/// The admitted parent's revision, which every device call carries.
 	revision:     Str,
+	/// The admitted parent's device root, `exec_<family>`, which every leaf is
+	/// under.
+	root:         Str,
 	/// Capabilities for this backend.
 	capabilities: Arc<BackendCapabilities>,
 }
@@ -168,6 +188,7 @@ impl DelegatedBackend {
 				client,
 				id,
 				revision: parent.revision(),
+				root: Str::from(parent.root()),
 				capabilities: Arc::new(delegated_capabilities()),
 			}),
 		}
@@ -175,21 +196,22 @@ impl DelegatedBackend {
 
 	/// Calls one device operation and returns its JSON result.
 	///
-	/// The operation is a device path (`exec/start`), so the call goes through
-	/// the `InvokeDevice` frame and not `InvokeTool`, which only names tools
-	/// (ADR 0081). The arguments travel in the frame and no secret is among them
-	/// (ADR 0075).
+	/// `operation` is a leaf (`start`) under this delegate's root, so the device
+	/// path is `exec_<family>/start`. The call goes through the `InvokeDevice`
+	/// frame and not `InvokeTool`, which only names tools (ADR 0081). The
+	/// arguments travel in the frame and no secret is among them (ADR 0075).
 	async fn call_device(
 		&self,
 		operation: &'static str,
 		args: Value,
 	) -> Result<Value, DelegatedError> {
 		let seq = INVOCATION_COUNTER.fetch_add(1, Ordering::Relaxed);
-		let invocation_id = format!("delegated-{}-{}", operation, seq);
+		let path = format!("{}/{operation}", self.inner.root);
+		let invocation_id = format!("delegated-{path}-{seq}");
 		tracing::debug!(operation, invocation_id, "delegated backend invoking device");
 		let request = omp_env::frame::InvokeDevice {
 			invocation_id,
-			path: operation.to_string(),
+			path,
 			rev: self.inner.revision.to_string(),
 			deadline_ms: u64::try_from(Duration::from_secs(30).as_millis()).unwrap_or(u64::MAX),
 			args: bytes::Bytes::from(serde_json::to_vec(&args).unwrap_or_else(|_| b"{}".to_vec())),
@@ -481,7 +503,7 @@ impl DelegatedBackend {
 	}
 }
 
-/// The output of one `exec/get_log` reply as a combined frame; none when the
+/// The output of one `get_log` reply as a combined frame; none when the
 /// reply holds no output.
 fn log_frame(result: &Value) -> Option<OutputFrame> {
 	result
@@ -494,7 +516,7 @@ fn log_frame(result: &Value) -> Option<OutputFrame> {
 		})
 }
 
-/// Maps the extension's `exec/cancel` reply to the backend's cancel outcome.
+/// Maps the extension's `cancel` reply to the backend's cancel outcome.
 fn cancel_outcome(reply: &Value) -> CancelOutcome {
 	match reply.get("outcome").and_then(Value::as_str).unwrap_or("") {
 		"unsupported" => CancelOutcome::Unsupported,
@@ -538,13 +560,20 @@ mod tests {
 	}
 
 	#[test]
-	fn device_operation_names_are_correct() {
-		assert_eq!(device::DESCRIBE, "exec/describe");
-		assert_eq!(device::START, "exec/start");
-		assert_eq!(device::POLL, "exec/poll");
-		assert_eq!(device::GET_LOG, "exec/get_log");
-		assert_eq!(device::CANCEL, "exec/cancel");
-		assert_eq!(device::ROOT, "exec");
+	fn device_leaf_names_are_correct() {
+		assert_eq!(device::DESCRIBE, "describe");
+		assert_eq!(device::START, "start");
+		assert_eq!(device::POLL, "poll");
+		assert_eq!(device::GET_LOG, "get_log");
+		assert_eq!(device::CANCEL, "cancel");
+	}
+
+	#[test]
+	fn a_delegate_mounts_its_leaves_under_its_own_family_root() {
+		let parent = DelegateParent::new("buildbuddy", 1);
+		assert_eq!(parent.root(), "exec_buildbuddy");
+		assert_eq!(parent.leaf_path(device::START), "exec_buildbuddy/start");
+		assert_eq!(parent.leaf_path(device::CANCEL), "exec_buildbuddy/cancel");
 	}
 
 	#[test]
@@ -553,11 +582,16 @@ mod tests {
 	}
 
 	#[test]
-	fn only_exec_parents_with_a_family_are_declared() {
+	fn only_delegate_roots_with_a_family_are_declared() {
 		let tools = [
+			ToolDeclarationKey::new("exec_acme", "acme", 2),
+			// The retired shared root names no delegate.
 			ToolDeclarationKey::new("exec", "acme", 2),
-			ToolDeclarationKey::new("exec", "", 1),
-			ToolDeclarationKey::new("other", "zeta", 1),
+			// A family-less parent names no profile.
+			ToolDeclarationKey::new("exec_", "", 1),
+			// A parent whose name is not its own family's root is not a delegate.
+			ToolDeclarationKey::new("exec_other", "zeta", 1),
+			ToolDeclarationKey::new("ci_host", "zeta", 1),
 		];
 		let provenance = Provenance::new(
 			sf!("path:/ext/acme"),
