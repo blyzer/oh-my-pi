@@ -89,9 +89,23 @@ The reviewer found these undefined: the field lists of `WorkAssignment`, `WorkOu
 3. A required policy that no executor can enforce yields a rejected assignment, never a weaker run.
 4. A fake "advertises sandbox but does not enforce" executor is not trusted for a phase that requires confinement.
 
+## Amendment (2026-12-10): owner answers on the MicroVM questions
+
+Owner decisions from `docs/research/e2b-microvm-vibemon-eval.md` section 6 (question text kept there). Q1 is recorded by another agent and is not changed here.
+
+- **Vendor path (Q5, Q6).** The MicroVM backend's vendor adapter is a Python adapter over the E2B API, built by another agent. Vibemon is acceptable only behind that adapter, and only after X0 is measured (ADR 0070 Amendment, 2026-12-10). Vibemon-specific calls stay behind the adapter and are declared, as ADR 0070 O10 records.
+- **No third-party sandbox for repo source (Q3, Q4).** Repo source may not leave the machine for a third-party sandbox, and there is no spend. A hosted E2B backend is therefore not an option for P3 or P4 work.
+- **Pause (Q9).** Pause is not used for leased workers in v1 (ADR 0039 Amendment, 2026-12-10). Pause to disk stays an optional capability declared in `BackendCapabilities` under D2; no assignment that needs a lease requires it.
+- **Not native enforcement (Q7).** A MicroVM is not scoped native execution enforcement for P4 macOS admission. A Linux guest is not macOS.
+- **Host requirement.** A Linux/KVM host is still missing, so the MicroVM guide's host requirement stays open (ADR 0070 Amendment, 2026-12-10).
+
+This record stays proposed. Its other open items are unchanged.
+
 ## Status in omp
 
 **Status: Partially implemented.** P0 is partly done: an ADW prompt phase can name an `executor` and is routed through `run_delegated_prompt` (`crates/driver/src/delegated_host.rs`), the first production caller of `run_delegated_turn`; delegated phases run read-only with no approver (`DelegatedPolicy::STRICTEST`, `DenyAll`) until the requirement-to-policy mapping is specified, and no real Codex run has been proven. The delegated contract, `Capabilities`, the ACP client and the Codex adapter exist (see ADR 0043 status). The router, the assignment layer, the native-as-executor path and the production wiring do not. Unverified: the OMP1 metaharness beyond `vmon.ts`; whether the `task` tool can name an executor today.
+
+MicroVM backend: no code exists, and this record holds no spike result. Amendment 2026-12-10 records the owner's answers; the V0 gate results are in `docs/research/microvm-v0.md`.
 
 ## References
 
