@@ -16,7 +16,8 @@ default = []
 cap-browser = ["omp-envd/cap-browser"]
 local = ["omp-ai/local"]
 # Linux-buildable local engines only (ADR 0049 D3.7). local-applefm is Apple-only and stays opt-in;
-# local-stt and local-tts pull candle-core with its metal feature, which fails on Linux (objc2).
+# local-stt and local-tts build on Linux since candle's metal feature became macOS-only (audit section 6);
+# they stay out of local-all until the owner decides.
 local-all = ["local-embedding"]
 local-applefm = ["local", "omp-ai/local-applefm"]
 local-embedding = ["local", "omp-ai/local-embedding", "omp-memory/local-embedding"]
