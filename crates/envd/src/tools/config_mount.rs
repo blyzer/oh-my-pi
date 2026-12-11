@@ -118,10 +118,10 @@ mod tests {
 
 	#[test]
 	fn the_mounted_config_device_is_list_only() {
-		let ctx = context(true, 0);
+		let ctx = Arc::new(Ctx::new());
+		let on = gate(true, 0);
 		let mut registry = Registry::new();
-		let context = Arc::clone(&ctx);
-		mount_config_device(&mut registry, Some(&context), true, &ctx).expect("mount");
+		mount_config_device(&mut registry, Some(&ctx), true, Some(&on)).expect("mount");
 		assert!(registry.list_only("config").expect("config presentation"));
 	}
 

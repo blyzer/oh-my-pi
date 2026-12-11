@@ -1443,6 +1443,7 @@ mod tests {
 				json!({"name": "ai_default_thinking"}),
 				CancellationToken::new(),
 				CommandIssuer::default(),
+				config_admitting_gate(),
 			)
 			.await
 			.expect("the config device runs through dyn");
@@ -1454,6 +1455,16 @@ mod tests {
 			"unexpected config output through dyn: {}",
 			text.as_str()
 		);
+	}
+
+	/// The gate a top-level session with the convar on sends (ADR 0058 C1): the
+	/// one that admits the `config` device, as #981's own tests build it.
+	fn config_admitting_gate() -> crate::device_gate::DeviceGate {
+		crate::device_gate::DeviceGate::from_wire(Some(&omp_proto::env::v1::SessionDeviceGate {
+			config_device_enabled: true,
+			recursion_depth:       0,
+			props:                 Default::default(),
+		}))
 	}
 
 	fn admission(mode: ApprovalMode) -> DynamicAdmission {
