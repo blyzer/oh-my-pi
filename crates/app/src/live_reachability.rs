@@ -32,6 +32,7 @@ pub(crate) enum LiveFailureClass {
 	Dns,
 	Ice,
 	Media,
+	MediaUnavailable,
 	Permission,
 	Protocol,
 	Proxy,
@@ -63,7 +64,10 @@ impl LiveFailureClass {
 	}
 
 	pub(crate) const fn user_recoverable(self) -> bool {
-		!matches!(self, Self::Authentication | Self::Configuration | Self::Protocol)
+		!matches!(
+			self,
+			Self::Authentication | Self::Configuration | Self::Protocol | Self::MediaUnavailable
+		)
 	}
 
 	const fn probes_network(self) -> bool {
@@ -365,6 +369,10 @@ fn diagnosis(
 		},
 		LiveFailureClass::Media => {
 			"The local audio path failed. Check the selected microphone and speaker, then reconnect."
+		},
+		LiveFailureClass::MediaUnavailable => {
+			"Live voice needs a build with the `realtime` feature. Rebuild omp with `--features \
+			 realtime`, then reconnect."
 		},
 		LiveFailureClass::Permission => {
 			"Grant microphone permission in system settings, then reconnect."
