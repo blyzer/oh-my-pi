@@ -77,8 +77,8 @@ The design relies on upstream shelling out to the system `ssh`, which does the r
 
 | Item | Upstream | omp2 | Gap |
 |---|---|---|---|
-| `.github/copilot-instructions.md` (project) | context file, priority 30 | absent from `PROJECT_CONTEXT_PROVIDERS` | one table row, plus a priority decision |
-| `~/.copilot/copilot-instructions.md` (user) | yes, `COPILOT_HOME` | absent from `USER_CONTEXT_PROVIDERS` | one table row |
+| `.github/copilot-instructions.md` (project) | context file, priority 30 | absent from `PROJECT_CONTEXT_SOURCES` | one table row, plus a priority decision |
+| `~/.copilot/copilot-instructions.md` (user) | yes, `COPILOT_HOME` | absent from `USER_CONTEXT_SOURCES` | one table row |
 | `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` | yes | none | optional; adds an env-driven read path, so defer |
 | `.github/instructions/**/*.instructions.md` | rules with `applyTo` | no `.github` rule provider | new rule source with an `applyTo` mapper |
 | `applyTo` to `globs` / `alwaysApply` | yes | `globs` and `alwaysApply` exist in `RuleHeader` | mapping only |
