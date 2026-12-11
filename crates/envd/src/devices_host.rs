@@ -1271,15 +1271,6 @@ mod tests {
 	async fn the_list_only_config_device_still_runs_through_dyn() {
 		let scratch = tempfile::tempdir().expect("scratch");
 		let ctx = Arc::new(omp_con::Ctx::new());
-		ctx.register_dynamic_var(omp_con::DynamicVarSpec {
-			name:    omp_core::Str::new("ai_default_thinking"),
-			desc:    omp_core::Str::new("default thinking level"),
-			ty:      <omp_core::Str as omp_con::ConType>::SPEC,
-			flags:   omp_con::VarFlags::NONE,
-			default: omp_con::Value::Str(omp_core::Str::new("high")),
-			meta:    Arc::from([]),
-		})
-		.expect("register the setting the config device reads");
 		let mut registry = Registry::new();
 		registry
 			.register(
