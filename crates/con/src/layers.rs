@@ -163,42 +163,42 @@ impl Layers {
 			.find_map(|layer| layer.values.get(name))
 	}
 
-	/// The layered value of `name`, innermost first; `None` means the
-	/// registration default applies.
-	pub(crate) fn effective(&self, name: &str) -> Option<&Value> {
-		self
-			.engagement_value(name)
-			.or_else(|| self.session.get(name))
-			.or_else(|| self.class.get(name))
-			.or_else(|| self.inherited.get(name))
-			.or_else(|| self.project.get(name))
-			.or_else(|| self.archive.get(name))
-	}
-
-	/// The layer [`Self::effective`] reads `name` from; `None` means the
-	/// registration default applies.
-	pub(crate) fn effective_origin(&self, name: &str) -> Option<Origin> {
+	/// The innermost layer that sets `name`, with its origin. The one place the
+	/// precedence chain is written; [`Self::effective`] and
+	/// [`Self::effective_origin`] read it.
+	fn innermost(&self, name: &str) -> Option<(Origin, &Value)> {
 		if let Some(layer) = self
 			.engagements
 			.iter()
 			.rev()
 			.find(|layer| layer.values.contains_key(name))
 		{
-			return Some(Origin::Engagement(layer.id));
+			return layer
+				.values
+				.get(name)
+				.map(|value| (Origin::Engagement(layer.id), value));
 		}
-		if self.session.contains_key(name) {
-			return Some(Origin::Session);
-		}
-		if self.class.contains_key(name) {
-			return Some(Origin::Class);
-		}
-		if self.inherited.contains_key(name) {
-			return Some(Origin::Inherited);
-		}
-		if self.project.contains_key(name) {
-			return Some(Origin::Project);
-		}
-		self.archive.contains_key(name).then_some(Origin::Archive)
+		[
+			(&self.session, Origin::Session),
+			(&self.class, Origin::Class),
+			(&self.inherited, Origin::Inherited),
+			(&self.project, Origin::Project),
+			(&self.archive, Origin::Archive),
+		]
+		.into_iter()
+		.find_map(|(layer, origin)| layer.get(name).map(|value| (origin, value)))
+	}
+
+	/// The layered value of `name`, innermost first; `None` means the
+	/// registration default applies.
+	pub(crate) fn effective(&self, name: &str) -> Option<&Value> {
+		self.innermost(name).map(|(_, value)| value)
+	}
+
+	/// The layer [`Self::effective`] reads `name` from; `None` means the
+	/// registration default applies.
+	pub(crate) fn effective_origin(&self, name: &str) -> Option<Origin> {
+		self.innermost(name).map(|(origin, _)| origin)
 	}
 
 	/// [`Self::effective`] with every engagement layer popped: what the user,
@@ -240,5 +240,34 @@ impl Layers {
 			.rev()
 			.find(|layer| layer.values.contains_key(name))
 			.map(|layer| (layer.id, layer.owner.clone()))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use omp_core::Str;
+
+	use super::{Layers, Origin};
+	use crate::Value;
+
+	#[test]
+	fn the_innermost_layer_wins_and_its_origin_is_reported() {
+		let mut layers = Layers::default();
+		let name = Str::new("cl_probe");
+		assert_eq!(layers.effective_origin("cl_probe"), None);
+
+		layers.archive.insert(name.clone(), Value::Bool(false));
+		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Archive));
+
+		layers.project.insert(name.clone(), Value::Bool(true));
+		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Project));
+
+		layers.session.insert(name.clone(), Value::Bool(false));
+		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Session));
+		assert_eq!(layers.effective("cl_probe"), Some(&Value::Bool(false)));
+
+		let id = layers.push(Str::new("probe"), &[(name, Value::Bool(true))]);
+		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Engagement(id)));
+		assert_eq!(layers.effective("cl_probe"), Some(&Value::Bool(true)));
 	}
 }
