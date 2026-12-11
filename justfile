@@ -212,6 +212,10 @@ remote-heavy:
     cargo nextest run --workspace --exclude omp-e2e --locked
     cargo test --doc --workspace --exclude omp-e2e --locked
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
+    # ADR 0049 D3.7: the workspace runs above build realtime-core only. The native live peer
+    # (realtime-media) and its unit tests run here.
+    cargo nextest run -p omp-ai --features realtime-media --locked --no-fail-fast
+    CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy -p omp-ai --all-targets --features realtime-media --locked
 
 # The Cargo bodies of the Linux CI jobs, for `vars.CI_LINUX_MODE` = `remote`: the job then runs
 # on the self-hosted Mac and hands these commands to `scripts/remote-verify.sh <recipe>`

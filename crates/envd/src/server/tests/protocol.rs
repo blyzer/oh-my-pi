@@ -2182,9 +2182,9 @@ fn hello_for(root_uri: &str, workspace_trust: ServedWorkspaceTrust) -> DocumentH
 	DocumentHello {
 		protocol_major: PROTOCOL_MAJOR,
 		protocol_minor: PROTOCOL_MINOR,
-		workspace_id: Bytes::new(),
+		workspace_id: Bytes::from_static(b"workspace"),
 		root_uri: Str::from(root_uri),
-		server_epoch: Bytes::new(),
+		server_epoch: Bytes::from_static(b"epoch"),
 		server_build: Str::default(),
 		workspace_trust,
 	}
@@ -2295,6 +2295,346 @@ async fn a_running_document_authority_admits_only_sessions_of_its_own_trust() {
 		drop(joined);
 		drop(documents);
 		drop(authority);
+	}
+}
+
+/// Starts or joins the document authority for `root` at `socket` the way a
+/// session does, with the caller's ownership demand, trust and handoff bound.
+async fn start_document_authority(
+	root: &Path,
+	socket: &Path,
+	require_ownership: bool,
+	trust: WorkspaceTrust,
+	server_build: &str,
+	handoff_timeout: Duration,
+) -> Result<(DocumentHost, Option<DocumentAuthority>), EnvdError> {
+	connect_or_start_docserver_with_handoff(
+		root,
+		socket,
+		None,
+		require_ownership,
+		NativeLspOptions { enabled: false, ..Default::default() },
+		DocumentConfigInputs {
+			user_config_root: None,
+			claude_plugins:   Arc::default(),
+			workspace_trust:  trust,
+			protected_writes: Vec::new(),
+		},
+		Str::from(server_build),
+		handoff_timeout,
+	)
+	.await
+}
+
+/// Answers the first client with `hello`, then holds the connection open.
+async fn serve_document_hello(listener: UnixListener, hello: omp_proto::document::v1::ServerHello) {
+	use omp_proto::document::v1 as doc_pb;
+
+	use crate::docserver::wire::{self, FrameConfig};
+	let config = FrameConfig::default();
+	let Ok((stream, _)) = listener.accept().await else {
+		return;
+	};
+	let (mut reader, mut writer) = split(stream);
+	let mut read_scratch = BytesMut::new();
+	let _ = wire::read_client_frame(&mut reader, config, &mut read_scratch).await;
+	let mut write_scratch = BytesMut::new();
+	let _ = wire::write_server_frame(
+		&mut writer,
+		&doc_pb::ServerFrame {
+			request_id: 0,
+			body:       Some(doc_pb::server_frame::Body::Hello(hello)),
+		},
+		config,
+		&mut write_scratch,
+	)
+	.await;
+	while let Ok(Some(_)) = wire::read_client_frame(&mut reader, config, &mut read_scratch).await {}
+}
+
+/// DA6 (T3): a stale-build owner that serves another root, or another trust,
+/// is refused at once with the DA2 or DA3 error and is never waited on as
+/// "stale". The launcher's build differs from the owner's, so a drain wait
+/// would run to its five-second bound before any refusal.
+#[tokio::test]
+async fn a_stale_owner_of_another_root_or_trust_is_refused_without_a_drain_wait() {
+	let owner_root = tempfile::tempdir().expect("owner workspace");
+	let other_root = tempfile::tempdir().expect("other workspace");
+	for foreign_root in [true, false] {
+		let state = tempfile::tempdir().expect("document socket directory");
+		let socket = state.path().join("document.sock");
+		let (owner_documents, owner_authority) = start_document_authority(
+			owner_root.path(),
+			&socket,
+			false,
+			WorkspaceTrust::Trusted,
+			"owner-build",
+			Duration::from_secs(5),
+		)
+		.await
+		.expect("owner session");
+		assert!(owner_authority.is_some(), "the first session must own the authority");
+
+		let (launch_root, launch_trust) = if foreign_root {
+			(other_root.path(), WorkspaceTrust::Trusted)
+		} else {
+			(owner_root.path(), WorkspaceTrust::Untrusted)
+		};
+		let started = Instant::now();
+		let refused = start_document_authority(
+			launch_root,
+			&socket,
+			false,
+			launch_trust,
+			"launcher-build",
+			Duration::from_secs(5),
+		)
+		.await
+		.err()
+		.expect("a stale owner serving another root or trust was joined");
+		let waited = started.elapsed();
+
+		if foreign_root {
+			assert!(
+				matches!(&refused, EnvdError::Document(message) if message.as_str().contains("root does not match")),
+				"unexpected refusal: {refused}"
+			);
+		} else {
+			assert!(
+				matches!(
+					&refused,
+					EnvdError::DocumentAuthorityTrustMismatch { expected, served, .. }
+						if *expected == WorkspaceTrust::Untrusted && *served == ServedWorkspaceTrust::Trusted
+				),
+				"unexpected refusal: {refused}"
+			);
+		}
+		assert!(waited < Duration::from_secs(1), "refused only after a drain wait: {waited:?}");
+		drop(owner_documents);
+		drop(owner_authority);
+	}
+}
+
+/// DA8 (T5): a caller that requires ownership is refused with
+/// `DocumentAuthorityHeldBy` while an authority answers, and the authority it
+/// refused keeps serving the same epoch and is not stopped.
+#[tokio::test]
+async fn requiring_ownership_of_a_served_document_authority_is_refused_and_leaves_it_serving() {
+	let project = tempfile::tempdir().expect("document workspace");
+	let state = tempfile::tempdir().expect("document socket directory");
+	let socket = state.path().join("document.sock");
+	let bound = Duration::from_secs(5);
+	let (owner_documents, owner_authority) = start_document_authority(
+		project.path(),
+		&socket,
+		true,
+		WorkspaceTrust::Trusted,
+		"owner-build",
+		bound,
+	)
+	.await
+	.expect("an ownership demand on a free socket starts the authority");
+	assert!(owner_authority.is_some(), "the demand must own the new authority");
+	let owner_hello = owner_documents.hello().clone();
+
+	let refused = start_document_authority(
+		project.path(),
+		&socket,
+		true,
+		WorkspaceTrust::Trusted,
+		"rival-build",
+		bound,
+	)
+	.await
+	.err()
+	.expect("an ownership demand joined a live authority");
+	assert!(
+		matches!(&refused, EnvdError::DocumentAuthorityHeldBy { path } if path == project.path()),
+		"unexpected refusal: {refused}"
+	);
+
+	let (joined, joined_authority) = start_document_authority(
+		project.path(),
+		&socket,
+		false,
+		WorkspaceTrust::Trusted,
+		"owner-build",
+		bound,
+	)
+	.await
+	.expect("the live authority still answers a plain join");
+	assert!(joined_authority.is_none(), "a plain join must not take ownership");
+	assert_eq!(joined.hello().server_epoch, owner_hello.server_epoch, "another authority answered");
+	assert_eq!(joined.hello().workspace_id, owner_hello.workspace_id, "another authority answered");
+	assert!(
+		owner_authority
+			.as_ref()
+			.and_then(|authority| authority.task.as_ref())
+			.is_some_and(|task| !task.is_finished()),
+		"the refused demand stopped the authority"
+	);
+	drop(joined);
+	drop(owner_documents);
+	drop(owner_authority);
+}
+
+/// DA2 (T6): a project root reached through a symlink is the same canonical
+/// root as its target, so it validates and joins. A root with another
+/// canonical path is refused.
+#[tokio::test]
+async fn a_project_root_reached_through_a_symlink_is_the_same_root_as_its_target() {
+	use std::os::unix::fs::symlink;
+	let scratch = tempfile::tempdir().expect("scratch directory");
+	let real = scratch.path().join("real");
+	let other = scratch.path().join("other");
+	let link = scratch.path().join("link");
+	let other_link = scratch.path().join("other-link");
+	fs::create_dir(&real).expect("real root");
+	fs::create_dir(&other).expect("other root");
+	symlink(&real, &link).expect("symlink to the real root");
+	symlink(&other, &other_link).expect("symlink to the other root");
+
+	let uri = |path: &Path| {
+		Url::from_directory_path(path)
+			.expect("file URI")
+			.to_string()
+	};
+	let validate = |authority: &Path, root: &Path| {
+		validate_document_authority(
+			root,
+			&hello_for(&uri(authority), ServedWorkspaceTrust::Untrusted),
+			WorkspaceTrust::Untrusted,
+		)
+	};
+	for (authority, root) in [
+		(link.as_path(), real.as_path()),
+		(real.as_path(), link.as_path()),
+		(link.as_path(), link.as_path()),
+	] {
+		assert!(
+			validate(authority, root).is_ok(),
+			"authority {} refused for root {}",
+			authority.display(),
+			root.display()
+		);
+	}
+	for (authority, root) in
+		[(link.as_path(), other.as_path()), (other_link.as_path(), real.as_path())]
+	{
+		assert!(
+			matches!(validate(authority, root), Err(EnvdError::Document(_))),
+			"authority {} admitted for root {}",
+			authority.display(),
+			root.display()
+		);
+	}
+
+	// Through the wire: an authority that serves the real root answers a join
+	// made through the symlink, and a foreign root is refused.
+	let state = tempfile::tempdir().expect("document socket directory");
+	let socket = state.path().join("document.sock");
+	let bound = Duration::from_secs(5);
+	let (owner_documents, owner_authority) = start_document_authority(
+		&link,
+		&socket,
+		false,
+		WorkspaceTrust::Untrusted,
+		"owner-build",
+		bound,
+	)
+	.await
+	.expect("owner through the symlink");
+	assert!(owner_authority.is_some(), "the first session must own the authority");
+	let (joined, joined_authority) = start_document_authority(
+		&real,
+		&socket,
+		false,
+		WorkspaceTrust::Untrusted,
+		"owner-build",
+		bound,
+	)
+	.await
+	.expect("a join through the target of the symlink");
+	assert!(joined_authority.is_none(), "a matching root must join, not own");
+	let refused = start_document_authority(
+		&other_link,
+		&socket,
+		false,
+		WorkspaceTrust::Untrusted,
+		"owner-build",
+		bound,
+	)
+	.await
+	.err()
+	.expect("a foreign root through a symlink was joined");
+	assert!(
+		matches!(&refused, EnvdError::Document(message) if message.as_str().contains("root does not match")),
+		"unexpected refusal: {refused}"
+	);
+	drop(joined);
+	drop(owner_documents);
+	drop(owner_authority);
+}
+
+/// DA4 (T7): a document authority whose hello carries an empty workspace id or
+/// server epoch is refused, by validation and when it is joined over the wire.
+/// The build matches the launcher's, so an unmodified client would join it.
+#[tokio::test]
+async fn a_document_authority_hello_without_an_identity_is_refused() {
+	let project = tempfile::tempdir().expect("document workspace");
+	let uri = Url::from_directory_path(project.path())
+		.expect("file URI")
+		.to_string();
+	let identified = hello_for(&uri, ServedWorkspaceTrust::Untrusted);
+	assert!(
+		validate_document_authority(project.path(), &identified, WorkspaceTrust::Untrusted).is_ok(),
+		"a hello with both identities must be admitted"
+	);
+	for (hello, field) in [
+		(DocumentHello { workspace_id: Bytes::new(), ..identified.clone() }, "workspace id"),
+		(DocumentHello { server_epoch: Bytes::new(), ..identified.clone() }, "server epoch"),
+	] {
+		let refused = validate_document_authority(project.path(), &hello, WorkspaceTrust::Untrusted)
+			.expect_err("an empty identity was admitted");
+		assert!(
+			matches!(&refused, EnvdError::Document(message) if message.as_str().contains(field)),
+			"unexpected refusal: {refused}"
+		);
+	}
+
+	for (workspace_id, server_epoch, field) in [
+		(Bytes::new(), Bytes::from_static(b"epoch"), "workspace id"),
+		(Bytes::from_static(b"workspace"), Bytes::new(), "server epoch"),
+	] {
+		let state = tempfile::tempdir().expect("document socket directory");
+		let socket = state.path().join("document.sock");
+		let listener = UnixListener::bind(&socket).expect("bind fake document socket");
+		let hello = omp_proto::document::v1::ServerHello {
+			protocol_major: PROTOCOL_MAJOR,
+			protocol_minor: PROTOCOL_MINOR,
+			workspace_id,
+			root_uri: uri.clone(),
+			server_epoch,
+			server_build: "test-build".to_owned(),
+			workspace_trust: omp_proto::document::v1::WorkspaceTrust::Untrusted as i32,
+		};
+		let fake = tokio::spawn(serve_document_hello(listener, hello));
+		let refused = start_document_authority(
+			project.path(),
+			&socket,
+			false,
+			WorkspaceTrust::Untrusted,
+			"test-build",
+			Duration::from_secs(5),
+		)
+		.await
+		.err()
+		.expect("a hello without an identity was joined");
+		fake.abort();
+		assert!(
+			matches!(&refused, EnvdError::Document(message) if message.as_str().contains(field)),
+			"unexpected refusal: {refused}"
+		);
 	}
 }
 

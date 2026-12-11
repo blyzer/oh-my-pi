@@ -96,7 +96,8 @@ jobs:
             sccache --start-server 2>/dev/null || true
           fi
           PYO3_CONFIG_FILE="$GITHUB_WORKSPACE/vendor/python-release/pyo3-config.txt" \
-            cargo build -p omp-app --bin omp --release --locked
+            # ADR 0049 D3.7: realtime is opt-in for default builds; shipped binaries keep live voice.
+            cargo build -p omp-app --bin omp --release --locked --features realtime
           if [ -n "${RUSTC_WRAPPER-}" ]; then sccache --show-stats || true; fi
           echo '::endgroup::'
 
