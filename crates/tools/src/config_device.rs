@@ -78,6 +78,9 @@ pub struct ConfigDevice {
 	redact: fn(&str) -> String,
 }
 
+/// The device's stable name, as `dyn` and the device catalog spell it.
+pub const NAME: &str = "config";
+
 /// Creates the `config` device over `ctx`. `redact` scrubs every rendered text.
 pub fn tool(ctx: Arc<Ctx>, redact: fn(&str) -> String) -> ConfigDevice {
 	ConfigDevice {

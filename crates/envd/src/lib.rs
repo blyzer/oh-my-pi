@@ -28,6 +28,8 @@ pub mod codex_app_server;
 #[cfg(feature = "cap-computer")]
 mod computer;
 pub mod daemon_policy;
+mod device_gate;
+pub use device_gate::session_device_gate;
 pub mod device_root;
 mod devices_host;
 mod direnv;

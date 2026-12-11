@@ -38,7 +38,7 @@ use omp_proto::{
 			ExitEvent, GetProcess, OpenSessionRequest, OpenSessionResponse, OutputAttached,
 			OutputChannel, OutputFrame, ProcessCommandAccepted, ProcessInfo, ProcessList,
 			ProcessOutput, ProcessSpec, ProcessStarted, ProcessState, PtySpec, ReadyProbe,
-			RestartPolicy, RestartProcess, StartProcess, ready_probe,
+			RestartPolicy, RestartProcess, SessionDeviceGate, StartProcess, ready_probe,
 		},
 	},
 	inference::v1::{Value as WireValue, ValueMap as WireValueMap, value as wire_value},
@@ -64,6 +64,7 @@ use super::{
 	admission,
 	admission::GithubMutationTarget,
 	approval_relay::{EnvApprover, OwnedApprovals, RouteBinding},
+	device_gate::DeviceGate,
 	devices_host::{CommandDevices, CommandIssuer, IssuerCell},
 	exec_network_diag::{
 		CommandEnd, NetworkAnnouncements, NetworkInForce, NetworkMarkerScan, NetworkSign,
@@ -229,6 +230,7 @@ struct HostInner {
 	environment:            Mutex<WorkspaceEnvironment>,
 	forge_cache:            Mutex<Option<Arc<ForgeCache>>>,
 	devices:                Mutex<Option<Arc<crate::devices_host::DynHost>>>,
+	tool_device_gate:       Mutex<Option<SessionDeviceGate>>,
 	output_store:           Mutex<Option<BlobStore>>,
 	persistence:            Mutex<Option<ProcessPersistence>>,
 	next_order:             AtomicU64,
@@ -470,6 +472,7 @@ impl ExecHost {
 				environment:            Mutex::new(read_workspace_environment()),
 				forge_cache:            Mutex::new(None),
 				devices:                Mutex::new(None),
+				tool_device_gate:       Mutex::new(None),
 				output_store:           Mutex::new(None),
 				persistence:            Mutex::new(None),
 				next_order:             AtomicU64::new(1),
@@ -812,6 +815,18 @@ impl ExecHost {
 		*self.inner.devices.lock() = Some(host);
 	}
 
+	/// Installs the gate the composition's own tool shells carry (ADR 0058 C1).
+	/// Until one is installed a tool shell's `dyn` admits no session-scoped
+	/// device.
+	pub fn install_tool_device_gate(&self, gate: SessionDeviceGate) {
+		*self.inner.tool_device_gate.lock() = Some(gate);
+	}
+
+	/// The gate a tool shell opens with; `None` until one is installed.
+	pub(crate) fn tool_device_gate(&self) -> Option<SessionDeviceGate> {
+		self.inner.tool_device_gate.lock().clone()
+	}
+
 	/// Opens a persistent shell carrying its own cwd and environment state.
 	pub async fn open_session(
 		&self,
@@ -875,11 +890,12 @@ impl ExecHost {
 		// The shell's `dyn` answers to the connection that issued the command
 		// the shell is running, which the session loop records here.
 		let issuer = IssuerCell::default();
+		// The shell's `dyn` admits what the gate the request carries admits: an
+		// absent gate (an older client) admits no session-scoped device.
+		let gate = DeviceGate::from_wire(request.device_gate.as_ref());
 		if let Some(host) = self.inner.devices.lock().clone() {
-			builder = builder.builtin(
-				"dyn",
-				omp_shell_builtins::dyn_builtin(Arc::new(CommandDevices::new(host, issuer.clone()))),
-			);
+			let devices = CommandDevices::new(host, issuer.clone(), gate);
+			builder = builder.builtin("dyn", omp_shell_builtins::dyn_builtin(Arc::new(devices)));
 		}
 		for (name, value) in &variables {
 			let Some(name) = name.to_str() else { continue };
@@ -1343,6 +1359,9 @@ impl ExecHost {
 				pty:           spec.pty.clone(),
 				lease:         None,
 				shell_profile: None,
+				// A named process's commands run under the composition's own gate, as
+				// its foreground shell's do.
+				device_gate:   self.tool_device_gate(),
 				props:         Default::default(),
 			})
 			.await?;
