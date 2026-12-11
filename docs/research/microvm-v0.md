@@ -8,7 +8,7 @@ Repo base: `origin/omp2` at `2f12974cdc`, worktree branch `docs/adr0070-v0-reope
 
 Vibemon pin: `stencil-hq/vibemon` `main` = `748458de7633d6eb829ab774b2553e15db8bf90e` (committed 2026-11-29T00:41:10Z). `main` is identical to the pin. v0.4.1 is 20 commits behind it.
 
-Host: this Mac, Envers-MacBook-Pro.local; macOS 27.2.1 (Darwin 27.2.0); arm64 (Apple silicon); 10 CPUs; 16 GiB; `kern.hv_support` = 1. There is no Linux/KVM host (owner decision Q8). Since 2026-12-11 V0's first adapter is Apple `container` on this Mac (ADR 0070 Amendment, 2026-12-11), so the Linux/KVM host is needed only for the later Vibemon/E2B and other KVM adapters. The Apple `container` pass lines are proposed in the section before "What V0 still needs" and are not ratified.
+Host: this Mac, Envers-MacBook-Pro.local; macOS 27.2.1 (Darwin 27.2.0); arm64 (Apple silicon); 10 CPUs; 16 GiB; `kern.hv_support` = 1. There is no Linux/KVM host on this Mac (owner decision Q8); a free GitHub-hosted `ubuntu-latest` runner provides one for x86_64 (see K0). Since 2026-12-11 V0's first adapter is Apple `container` on this Mac (ADR 0070 Amendment, 2026-12-11), so the Linux/KVM host is needed only for the later Vibemon/E2B and other KVM adapters. The Apple `container` pass lines are proposed in the section before "What V0 still needs" and are not ratified.
 
 Raw logs: `/tmp/vibemon-v0/logs/` (outside the repo). The Vibemon shallow clone is `/tmp/vibemon-v0/src`; it is scratch and was not built. The H0 probe lives in `/tmp/vibemon-v0/h0`.
 
@@ -66,6 +66,19 @@ Results (log `h0-hvf-probe.log`):
 - Ad hoc, with the hypervisor entitlement: `hv_vm_create` returned `0x0` (`HV_SUCCESS`); `hv_vm_destroy` returned `0x0`.
 
 H0 verdict: PASS. This shows the entitlement path works on this Mac. It does not show that Vibemon runs here.
+
+## K0 Linux/KVM host probe on a GitHub-hosted runner (2026-12-11; not an X gate)
+
+Purpose: check whether a free GitHub-hosted Linux runner can serve as V0's Linux/KVM host, instead of an owner-supplied machine. The repository is public, so standard runner minutes cost nothing. Nothing from Vibemon ran.
+
+Method: workflow `.github/workflows/kvm-probe.yml` on the throwaway branch `probe/kvm-github-runner` (commit `3351e7f27c`, push-triggered on that branch only, not for merge), run `48729240602`. Two runners: `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm`. Steps: host facts; a udev rule giving the runner user `/dev/kvm`; the `KVM_GET_API_VERSION` and `KVM_CREATE_VM` ioctls from Python; then QEMU with `-accel kvm` only (no TCG fallback) booting the runner's own kernel with no root disk.
+
+Results (job logs of run `48729240602`):
+
+- `ubuntu-latest`: kernel `7.0.0-1018-aws`, x86_64, 4 CPUs, 15.7 GiB, `vmx` flag present. `/dev/kvm` exists (`root:kvm 0660`; `0666` after the udev rule). `KVM_GET_API_VERSION` = 12, `KVM_CREATE_VM` returned a descriptor. The guest kernel printed `Hypervisor detected: KVM` and `Booting paravirtualized kernel on KVM`, then reached the expected no-root panic at 0.95 s guest time; the whole QEMU run took about 1 s.
+- `ubuntu-24.04-arm`: kernel `7.0.0-1020-azure`, aarch64, no `/dev/kvm`. The job failed at the udev step, as expected.
+
+K0 verdict: PASS for x86_64 only. A free `ubuntu-latest` runner gives a working `/dev/kvm` and boots a KVM guest. It does not show that Vibemon runs there: X1 to X9 were not run. Limits: one run, not 30; ephemeral host (6 h job cap, no state kept between jobs); 4 CPUs and about 16 GiB; the host kernel and image change when GitHub updates the runner image, so a run records the image version. No aarch64 Linux/KVM host is available this way.
 
 ## Build gate: why X1 to X9 are NOT RUN
 
@@ -152,7 +165,7 @@ Limits of this run: one sample per measurement, no repeated runs, no network-con
 
 1. For Apple `container`: the owner ratifies or changes the pass lines above (O9); the owner approves installing Apple `container` (a user-installed tool) and the version to pin; the warm image and the A8 route are defined.
 2. A quiet window on this Mac for A2 to A9, B0r and B0c (no runner job, load below 8).
-3. For the later Vibemon/E2B and other KVM adapters: a Linux/KVM host (`/dev/kvm`), owner-supplied, running the same Vibemon commit (D5; Q8). These are not needed for Apple `container`.
+3. For the later Vibemon/E2B and other KVM adapters: a Linux/KVM host (`/dev/kvm`) running the same Vibemon commit (D5; Q8). K0 shows a free `ubuntu-latest` runner can be that host for x86_64, so no owner-supplied machine is needed for it; the X1 to X9 workflow there is still to be written and run. These are not needed for Apple `container`.
 4. A Vibemon Linux/KVM run reported at the pin (the compat page says it has not run), or an owner decision to accept the pin without it. This is the open half of X0, and it belongs to the later adapter.
 5. The E2B SDK approved and installed in the scratch area for the Vibemon adapter's calls (another agent builds the adapter, Q5). Later adapter.
 6. The Vibemon host-gateway implementation located, for X8 (UNVERIFIED). Later adapter.
