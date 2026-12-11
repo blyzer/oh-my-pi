@@ -1131,6 +1131,7 @@ mod forge_bind_tests {
 	use omp_core::Str;
 	use omp_forge::{ChangeRequest, ForgeError, ForgeHost as _, ForgeOp, RepoRef, RequestState};
 	use omp_tool::{Registry, ToolsPolicy};
+	use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 	use omp_tools::roster::SessionInstall;
 	use parking_lot::Mutex;
 	use serde_json::Value;
