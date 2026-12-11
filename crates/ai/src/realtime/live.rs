@@ -15,14 +15,11 @@ use std::{
 use bytes::Bytes;
 use flume::Receiver;
 use omp_audio::{
-	AudioError,
 	audio::{CaptureStream, PlaybackStream, PlaybackWriter},
 	coordinator::{AudioCoordinator, MicrophoneLease},
 };
 use opus::{Application, Channels, Decoder, Encoder};
 use parking_lot::Mutex;
-use strum::{Display, IntoStaticStr};
-use thiserror::Error;
 use tokio::{sync::watch, task::JoinHandle, time, time::MissedTickBehavior};
 use webrtc::{
 	api::{
@@ -52,50 +49,7 @@ use webrtc::{
 	},
 };
 
-/// Errors returned by the native live media session.
-#[derive(Debug, Error)]
-pub enum LiveMediaError {
-	/// Audio ownership could not be acquired.
-	#[error(transparent)]
-	Coordinator(#[from] omp_audio::coordinator::CoordinatorError),
-	/// Native audio playback or capture failed.
-	#[error(transparent)]
-	Audio(#[from] AudioError),
-	/// A live WebRTC transport operation failed.
-	#[error("live WebRTC {operation} failed")]
-	WebRtc {
-		/// Transport operation that failed.
-		operation: &'static str,
-		/// Typed WebRTC failure.
-		#[source]
-		source:    webrtc::Error,
-	},
-	/// The live peer rejected an operation in its current lifecycle state.
-	#[error("native live WebRTC peer {state}")]
-	PeerState {
-		/// Lifecycle state that rejected the operation.
-		state: &'static str,
-	},
-	/// Live audio input was used after its channel closed.
-	#[error("native live audio input is closed")]
-	InputClosed,
-	/// An established native media peer reported a classified terminal failure.
-	#[error("realtime media failed: {source}")]
-	LiveMedia {
-		/// Typed media-path failure.
-		#[source]
-		source: LiveMediaFailure,
-	},
-}
-
-/// Backward-compatible alias for [`LiveMediaError`].
-pub type VoiceError = LiveMediaError;
-
-/// Result type for live media operations.
-pub type LiveMediaResult<T> = Result<T, LiveMediaError>;
-
-/// Backward-compatible alias for [`LiveMediaResult`].
-pub type VoiceResult<T> = LiveMediaResult<T>;
+pub use super::live_types::*;
 
 const DATA_CHANNEL_LABEL: &str = "oai-events";
 const INPUT_SAMPLE_RATE: u32 = 16_000;
@@ -107,9 +61,6 @@ const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 const MAX_DECODED_OPUS_SAMPLES: usize = 5_760;
 const OUTPUT_LEVEL_SAMPLES: usize = 2_400;
 const OUTPUT_FRAME_SAMPLES: usize = 960;
-/// Default `wait_for_open` timeout, exposed so the N-API adapter can apply it
-/// when TypeScript passes no override.
-pub const DEFAULT_OPEN_TIMEOUT_MS: u32 = 20_000;
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_TASK_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -120,67 +71,6 @@ const OPUS_CAPABILITY: RTCRtpCodecCapability = RTCRtpCodecCapability {
 	sdp_fmtp_line: String::new(),
 	rtcp_feedback: Vec::new(),
 };
-
-/// Privacy-safe ICE candidate class for a selected media path.
-///
-/// Addresses, ports, foundations, protocols, and related candidates are
-/// discarded before this value crosses the native media boundary.
-#[derive(Clone, Copy, Debug, Display, Eq, IntoStaticStr, PartialEq)]
-#[strum(serialize_all = "kebab-case")]
-pub enum LiveIceCandidateClass {
-	/// Candidate gathered from a local interface.
-	Host,
-	/// Candidate discovered through a STUN binding.
-	ServerReflexive,
-	/// Candidate discovered from the remote peer during connectivity checks.
-	PeerReflexive,
-	/// Candidate allocated through a relay.
-	Relay,
-}
-
-/// Aggregate routing mode of one selected ICE candidate pair.
-#[derive(Clone, Copy, Debug, Display, Eq, IntoStaticStr, PartialEq)]
-#[strum(serialize_all = "lowercase")]
-pub enum LiveIcePathKind {
-	/// Neither selected candidate uses a relay.
-	Direct,
-	/// At least one selected candidate uses a relay.
-	Relay,
-}
-
-/// Privacy-redacted selected ICE path emitted by the native media peer.
-///
-/// This is deliberately closed over candidate classes and aggregate routing;
-/// it cannot carry addresses, ports, credentials, interface names, or SSIDs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LiveIcePath {
-	/// Local candidate class.
-	pub local:  LiveIceCandidateClass,
-	/// Remote candidate class.
-	pub remote: LiveIceCandidateClass,
-	/// Aggregate relay/direct routing mode.
-	pub kind:   LiveIcePathKind,
-}
-
-/// Typed terminal failure from an established native media peer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum LiveMediaFailure {
-	/// ICE could not retain a viable UDP media path.
-	#[error("WebRTC ICE connectivity failed")]
-	Ice,
-	/// The WebRTC peer connection failed independently of ICE state.
-	#[error("the WebRTC peer connection failed")]
-	WebRtc,
-	/// The authenticated WebRTC data channel failed or closed.
-	#[error("the WebRTC data channel failed")]
-	DataChannel,
-	/// Local or negotiated audio encoding failed.
-	#[error("the realtime audio codec failed")]
-	Codec,
-	/// Audio RTP transmission, receipt, or playback failed.
-	#[error("the realtime audio stream failed")]
-	Audio,
-}
 
 #[derive(Clone, Debug)]
 enum PeerSignal {
@@ -194,21 +84,6 @@ enum InputCommand {
 	Audio(Vec<f32>),
 	Muted(bool),
 	Close,
-}
-
-/// Host callbacks for peer lifecycle and media events. Every callback is
-/// invoked from Tokio or native audio worker threads and must not block.
-pub struct LiveCallbacks {
-	/// One `oai-events` data-channel text payload.
-	pub event:        Box<dyn Fn(String) + Send + Sync>,
-	/// RMS microphone level in `[0, 1]`.
-	pub input_level:  Box<dyn Fn(f64) + Send + Sync>,
-	/// RMS output level in `[0, 1]`, one report per level window.
-	pub output_level: Box<dyn Fn(f64) + Send + Sync>,
-	/// Privacy-redacted selected ICE candidate pair.
-	pub ice_path:     Box<dyn Fn(LiveIcePath) + Send + Sync>,
-	/// Typed terminal transport failure; reported at most once per peer.
-	pub failure:      Box<dyn Fn(LiveMediaFailure) + Send + Sync>,
 }
 
 struct LiveResources {
