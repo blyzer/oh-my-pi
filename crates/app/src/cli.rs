@@ -3255,15 +3255,15 @@ async fn dispatch_with_input(cli: OmpCli, piped_input: Option<Str>) -> miette::R
 		Command::Envd(args) => {
 			let project = std::fs::canonicalize(&args.root).into_diagnostic()?;
 			let ctx = Arc::new(crate::process_ctx(&project)?);
-			let mut bridges = omp_driver::bridges::builtin(
+			let bridges = omp_driver::bridges::builtin(
 				&args.root,
 				Arc::new(InferenceBridge::default()),
 				AgentGoalControl,
 				None,
 			);
-			// Same settings handle as the kernel composition, so the `config`
-			// device (ADR 0058 C1) mounts when its convar is on at depth 0.
-			bridges.config_context = Some(Arc::clone(&ctx));
+			// The daemon serves many sessions and is no session itself: it mounts no
+			// `config` device, and each session's gate decides its shell's `dyn`
+			// (ADR 0058 C1).
 			omp_envd::run(args.into_config(), ctx, bridges).await
 		},
 		Command::Chat(args) => {

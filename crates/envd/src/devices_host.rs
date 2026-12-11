@@ -31,7 +31,7 @@ use super::{
 	mcp::manager::McpManager,
 	reflection_relay::OwnedReflection,
 };
-use crate::{fault, fault_in};
+use crate::{device_gate::DeviceGate, fault, fault_in};
 
 tokio::task_local! {
 	static EXEC_DIAGS: Arc<Mutex<Vec<Diag>>>;
@@ -110,22 +110,25 @@ impl Drop for IssuedCommand<'_> {
 pub(crate) struct CommandDevices {
 	host:   Arc<DynHost>,
 	issuer: IssuerCell,
+	/// The gate the session that opened this shell sent (ADR 0058 C1).
+	gate:   DeviceGate,
 }
 
 impl CommandDevices {
-	/// Serves `host` to a shell whose running command `issuer` records.
-	pub(crate) const fn new(host: Arc<DynHost>, issuer: IssuerCell) -> Self {
-		Self { host, issuer }
+	/// Serves `host` to a shell whose running command `issuer` records, and
+	/// admits only the session-scoped devices `gate` admits.
+	pub(crate) const fn new(host: Arc<DynHost>, issuer: IssuerCell, gate: DeviceGate) -> Self {
+		Self { host, issuer, gate }
 	}
 }
 
 impl ShellDynHost for CommandDevices {
 	fn list(&self) -> DynFuture<'_, Vec<DynDevice>> {
-		self.host.list()
+		self.host.list(self.gate)
 	}
 
 	fn schema(&self, name: &str) -> DynFuture<'_, DynSchema> {
-		self.host.schema(name)
+		self.host.schema(name, self.gate)
 	}
 
 	fn call(
@@ -136,7 +139,7 @@ impl ShellDynHost for CommandDevices {
 	) -> DynFuture<'_, DynCallOutput> {
 		self
 			.host
-			.call_issued(name, args, cancellation, self.issuer.current())
+			.call_issued(name, args, cancellation, self.issuer.current(), self.gate)
 	}
 }
 
@@ -200,12 +203,14 @@ impl DynHost {
 		&self,
 		registry: &Registry,
 		dynamic: &[DynDevice],
+		gate: DeviceGate,
 	) -> Result<Option<BTreeSet<Str>>, DynFault> {
 		if !self.hooks.subscribed(HookEventId::HookEventDeviceList) {
 			return Ok(None);
 		}
 		let mut catalog_hash = Hash32::hasher();
 		catalog_hash.update(registry.device_hash().as_bytes());
+		catalog_hash.update(&[gate.fingerprint()]);
 		for device in dynamic {
 			catalog_hash.update(device.name.as_bytes());
 			catalog_hash.update(b"\0");
@@ -217,6 +222,7 @@ impl DynHost {
 		let device_hash = catalog_hash.finalize();
 		let mut devices = registry
 			.devices()
+			.filter(|device| gate.admits(device.name.as_str()))
 			.map(device_event_json)
 			.collect::<Vec<_>>();
 		devices.extend(dynamic.iter().map(|device| {
@@ -365,16 +371,17 @@ fn recovery_snapshot_diag(payload: &Value) -> Option<Diag> {
 }
 
 impl DynHost {
-	fn list(&self) -> DynFuture<'_, Vec<DynDevice>> {
+	fn list(&self, gate: DeviceGate) -> DynFuture<'_, Vec<DynDevice>> {
 		Box::pin(async move {
 			let registry = self
 				.catalog
 				.registry()
 				.ok_or_else(|| DynFault::new("device catalog is not available in this session"))?;
 			let mcp = self.mcp.list().await?;
-			let visible = self.visible_names(&registry, &mcp).await?;
+			let visible = self.visible_names(&registry, &mcp, gate).await?;
 			let mut devices = registry
 				.devices()
+				.filter(|device| gate.admits(device.name.as_str()))
 				.map(|device| DynDevice {
 					name:        device.name.clone(),
 					description: Some(device.summary.clone()),
@@ -404,7 +411,7 @@ impl DynHost {
 		})
 	}
 
-	fn schema(&self, name: &str) -> DynFuture<'_, DynSchema> {
+	fn schema(&self, name: &str, gate: DeviceGate) -> DynFuture<'_, DynSchema> {
 		let name = Str::new(name);
 		Box::pin(async move {
 			if let Some(schema) = Self::proposal_schema(name.as_str()) {
@@ -417,7 +424,7 @@ impl DynHost {
 			if let Ok(path) = DevicePath::parse(name.as_str())
 				&& let Some(device) = registry
 					.devices()
-					.find(|device| device.name.as_str() == path.root())
+					.find(|device| device.name.as_str() == path.root() && gate.admits(path.root()))
 			{
 				let schema = serde_json::from_slice(device.schema)
 					.map_err(|_| DynFault::new(format!("device `{name}` has an invalid JSON schema")))?;
@@ -437,8 +444,9 @@ impl DynHost {
 		args: Value,
 		cancellation: CancellationToken,
 		issuer: CommandIssuer,
+		gate: DeviceGate,
 	) -> DynFuture<'_, DynCallOutput> {
-		self.call_from(DynamicInvocationSource::ShellDyn, name, args, cancellation, issuer)
+		self.call_from(DynamicInvocationSource::ShellDyn, name, args, cancellation, issuer, gate)
 	}
 
 	/// Reports whether `path` names one mounted device leaf, so a caller can
@@ -466,7 +474,16 @@ impl DynHost {
 		cancellation: CancellationToken,
 		issuer: CommandIssuer,
 	) -> DynFuture<'_, DynCallOutput> {
-		self.call_from(DynamicInvocationSource::ClientDevice, path, args, cancellation, issuer)
+		// A client's frame reaches delegate roots only, and `config` is not one: no
+		// session-scoped device is admitted here.
+		self.call_from(
+			DynamicInvocationSource::ClientDevice,
+			path,
+			args,
+			cancellation,
+			issuer,
+			DeviceGate::CLOSED,
+		)
 	}
 
 	fn call_from(
@@ -476,6 +493,7 @@ impl DynHost {
 		args: Value,
 		cancellation: CancellationToken,
 		issuer: CommandIssuer,
+		gate: DeviceGate,
 	) -> DynFuture<'_, DynCallOutput> {
 		let name = Str::new(name);
 		Box::pin(async move {
@@ -498,6 +516,12 @@ impl DynHost {
 						.call_mcp(name, args, cancellation, approvals.as_ref())
 						.await;
 				};
+				// A hidden root takes the route an unknown one does: it is not named.
+				if !gate.admits(path.root()) {
+					return self
+						.call_mcp(name, args, cancellation, approvals.as_ref())
+						.await;
+				}
 				let target = match registry.resolve_device(&path) {
 					Ok(target) => target,
 					Err(_)
@@ -1070,13 +1094,23 @@ mod tests {
 			let issuer = IssuerCell::default();
 			let _command =
 				issuer.enter(CommandIssuer { owner: Some(owner), ..CommandIssuer::default() });
-			CommandDevices::new(Arc::clone(&host), issuer.clone())
-				.call("eval", json!({}), CancellationToken::new())
-				.await
-				.expect("eval call");
+			CommandDevices::new(
+				Arc::clone(&host),
+				issuer.clone(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
+			.call("eval", json!({}), CancellationToken::new())
+			.await
+			.expect("eval call");
 		}
 		let ownerless = host
-			.call_issued("eval", json!({}), CancellationToken::new(), CommandIssuer::default())
+			.call_issued(
+				"eval",
+				json!({}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect_err("eval must reject an ownerless issuing command");
 		assert_eq!(ownerless.message, "eval requires an authenticated issuing session owner");
@@ -1166,6 +1200,100 @@ mod tests {
 		assert_eq!(owners.lock().as_slice(), &[sf!("session-a"), sf!("session-b")]);
 	}
 
+	/// ADR 0058 C1 (P0-1): a shell's `dyn` exposes `config` only under the gate
+	/// its own session sent, whatever the environment hosting it has. One host
+	/// serves every shell here: a top-level session with the convar on lists and
+	/// reaches the device, while a convar-off session, a subagent at depth 1 and
+	/// a client that sent no gate neither list it nor run it.
+	#[tokio::test]
+	async fn a_shell_exposes_config_only_under_its_own_session_gate() {
+		use omp_exec::ExecEvent;
+		use omp_proto::env::v1::{
+			ExecOutcome, ExecRequest, OpenSessionRequest, Script, SessionDeviceGate,
+		};
+
+		use crate::exec::ExecHost;
+
+		let scratch = tempfile::tempdir().expect("scratch");
+		let calls = Arc::new(AtomicUsize::new(0));
+		let mut registry = Registry::new();
+		register_device(
+			&mut registry,
+			counting_device("config", Effects::empty(), Confinement::Host, &calls),
+		);
+		let (devices, _registry) =
+			dyn_host_over(scratch.path(), registry, admission(ApprovalMode::Yolo));
+		let exec = ExecHost::new();
+		exec.install_devices(Arc::new(devices));
+
+		let gate = |config_device_enabled, recursion_depth| SessionDeviceGate {
+			config_device_enabled,
+			recursion_depth,
+			props: Default::default(),
+		};
+		let cases = [
+			("a top-level session with the convar on", Some(gate(true, 0)), true),
+			("a session with the convar off", Some(gate(false, 0)), false),
+			("a subagent at recursion depth 1", Some(gate(true, 1)), false),
+			("a client that sent no gate", None, false),
+		];
+		let script = |session: &Bytes, text: &str| ExecRequest {
+			session: session.clone(),
+			source: Some(Script { text: String::from(text), ..Script::default() }),
+			..ExecRequest::default()
+		};
+		let settle = |run: crate::exec::ExecRun| async move {
+			let mut output = Vec::new();
+			loop {
+				match run.next_event().await {
+					Some(ExecEvent::Exit(event)) => {
+						let status = event.status.expect("exit status");
+						return (
+							status.outcome,
+							status.exit_code,
+							String::from_utf8_lossy(&output).into_owned(),
+						);
+					},
+					Some(ExecEvent::Output(frame)) => output.extend_from_slice(&frame.data),
+					Some(ExecEvent::Started { .. }) => {},
+					None => panic!("exec event stream closed before exit"),
+				}
+			}
+		};
+
+		for (label, device_gate, visible) in cases {
+			let opened = exec
+				.open_session(OpenSessionRequest { device_gate, ..OpenSessionRequest::default() })
+				.await
+				.expect("session opens");
+			let (_, listing) = exec
+				.exec(script(&opened.session, "dyn"), None)
+				.await
+				.expect("listing starts");
+			let (_, _, listed) = settle(listing).await;
+			assert_eq!(listed.contains("config"), visible, "{label}: {listed}");
+
+			let before = calls.load(Ordering::Relaxed);
+			let (_, run) = exec
+				.exec(script(&opened.session, "dyn config"), None)
+				.await
+				.expect("call starts");
+			let (outcome, exit_code, output) = settle(run).await;
+			let reached = calls.load(Ordering::Relaxed) - before;
+			if visible {
+				assert_eq!(
+					(outcome, exit_code, reached),
+					(ExecOutcome::Exited as i32, Some(0), 1),
+					"{label}: {output}"
+				);
+			} else {
+				assert_ne!(exit_code, Some(0), "{label}: {output}");
+				assert_eq!(reached, 0, "{label}: the device ran");
+			}
+			exec.close_session(&opened.session).expect("session closes");
+		}
+	}
+
 	fn commands_and_network() -> Effects {
 		Effects {
 			exec: Some(ExecEffects { commands: Arc::from([sf!("*")]), network: true }),
@@ -1194,7 +1322,13 @@ mod tests {
 		);
 
 		let refused = host
-			.call_issued("danger", json!({}), CancellationToken::new(), CommandIssuer::default())
+			.call_issued(
+				"danger",
+				json!({}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect_err("an always-ask exec-tier target needs a prompt");
 		assert!(
@@ -1242,7 +1376,13 @@ mod tests {
 		);
 
 		let refused = host
-			.call_issued("net", json!({}), CancellationToken::new(), CommandIssuer::default())
+			.call_issued(
+				"net",
+				json!({}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect_err("a host exec-tier target needs a prompt");
 		assert!(
@@ -1253,12 +1393,24 @@ mod tests {
 		);
 		assert_eq!(network.load(Ordering::Relaxed), 0);
 		host
-			.call_issued("peek", json!({}), CancellationToken::new(), CommandIssuer::default())
+			.call_issued(
+				"peek",
+				json!({}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect("a host read-tier target proceeds");
 		assert_eq!(peek.load(Ordering::Relaxed), 1);
 		host
-			.call_issued("confined", json!({}), CancellationToken::new(), CommandIssuer::default())
+			.call_issued(
+				"confined",
+				json!({}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect("a sandboxed target keeps the sandbox-kept yolo");
 		assert_eq!(sandboxed.load(Ordering::Relaxed), 1);
@@ -1296,7 +1448,13 @@ mod tests {
 		let issuer =
 			CommandIssuer { approvals: Some(approvals.owned(9)), ..CommandIssuer::default() };
 		for (approved, expected_calls) in [(true, 1), (false, 1)] {
-			let call = host.call_issued("danger", json!({}), CancellationToken::new(), issuer.clone());
+			let call = host.call_issued(
+				"danger",
+				json!({}),
+				CancellationToken::new(),
+				issuer.clone(),
+				crate::device_gate::DeviceGate::CLOSED,
+			);
 			tokio::pin!(call);
 			let frame = tokio::select! {
 				frame = frames.recv_async() => frame.expect("relayed admission prompt"),
@@ -1325,7 +1483,13 @@ mod tests {
 		// A closed connection fails the prompt closed; no host route answers.
 		approvals.disconnect();
 		let refused = host
-			.call_issued("danger", json!({}), CancellationToken::new(), issuer)
+			.call_issued(
+				"danger",
+				json!({}),
+				CancellationToken::new(),
+				issuer,
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect_err("a closed relay never falls back");
 		assert!(refused.message.contains("denied"), "{refused:?}");
@@ -1380,7 +1544,13 @@ mod tests {
 		let args = || json!({ "query": "deploy target", "i": "Proving the relay" });
 
 		let fallback = host
-			.call_issued("reflect", args(), CancellationToken::new(), CommandIssuer::default())
+			.call_issued(
+				"reflect",
+				args(),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect("evidence fallback");
 		let fallback = format!("{:?}", fallback.output);
@@ -1390,7 +1560,13 @@ mod tests {
 		let reflection = ConnectionReflection::new(responses);
 		let issuer =
 			CommandIssuer { reflection: Some(reflection.owned(9)), ..CommandIssuer::default() };
-		let call = host.call_issued("reflect", args(), CancellationToken::new(), issuer);
+		let call = host.call_issued(
+			"reflect",
+			args(),
+			CancellationToken::new(),
+			issuer,
+			crate::device_gate::DeviceGate::CLOSED,
+		);
 		tokio::pin!(call);
 		let frame = tokio::select! {
 			frame = frames.recv_async() => frame.expect("relayed reflection"),
@@ -1485,6 +1661,7 @@ mod tests {
 				json!({ "pat": "call($A)", "path": "lib.rs" }),
 				CancellationToken::new(),
 				issuer.clone(),
+				crate::device_gate::DeviceGate::CLOSED,
 			)
 			.await
 			.expect("a local search runs unasked");
@@ -1497,6 +1674,7 @@ mod tests {
 			json!({ "pat": "call($A)", "path": "lib.rs; https://docs.rs/a.rs" }),
 			CancellationToken::new(),
 			issuer,
+			crate::device_gate::DeviceGate::CLOSED,
 		);
 		tokio::pin!(call);
 		let (reasons, query_id) = relayed_prompt(&frames, &mut call).await;
@@ -1592,7 +1770,13 @@ mod tests {
 		let issuer =
 			CommandIssuer { approvals: Some(approvals.owned(9)), ..CommandIssuer::default() };
 
-		let call = host.call_issued("pinning", json!({}), CancellationToken::new(), issuer.clone());
+		let call = host.call_issued(
+			"pinning",
+			json!({}),
+			CancellationToken::new(),
+			issuer.clone(),
+			crate::device_gate::DeviceGate::CLOSED,
+		);
 		tokio::pin!(call);
 		let (reasons, query_id) = relayed_prompt(&frames, &mut call).await;
 		assert_eq!(reasons, [("write".to_owned(), "pinning".to_owned())]);
@@ -1603,7 +1787,13 @@ mod tests {
 		assert_eq!(*ran.lock(), [Some(judged.clone())]);
 
 		let refused = host
-			.call_issued("pinning", json!({ "widen": true }), CancellationToken::new(), issuer)
+			.call_issued(
+				"pinning",
+				json!({ "widen": true }),
+				CancellationToken::new(),
+				issuer,
+				crate::device_gate::DeviceGate::CLOSED,
+			)
 			.await
 			.expect_err("a call beyond the maximum is refused");
 		// The refusal names the reason and the revision whose maximum the
