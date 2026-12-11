@@ -2196,6 +2196,14 @@ mod tests {
 		) -> impl Stream<Item = Ev<Self::Update, Self::Payload, Self::Fault>> + Send + 'c {
 			self.0.call(params)
 		}
+
+		fn prompt(
+			&self,
+			view: Result<&Value, &Value>,
+			caps: &omp_tool::PromptCaps,
+		) -> Vec<omp_tool::Part> {
+			self.0.prompt(view, caps)
+		}
 	}
 
 	#[tokio::test]
