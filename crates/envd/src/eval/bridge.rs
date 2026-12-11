@@ -23,7 +23,7 @@ use omp_core::{ExposeSecret as _, SecretString, Str, Ulid, sf};
 use omp_proto::toolhost::v1::PreludeParamKind;
 use omp_tool::{
 	CapsBase, Diag, DiagEnvelope, ErasedEv, ErasedOutcome, IncomingParams, ModelClass, Part,
-	PromptCaps, Registry, ToolIdentity, ToolRestrictions, ToolRoute,
+	Presentation, PromptCaps, Registry, ToolIdentity, ToolRestrictions, ToolRoute,
 };
 use omp_tools::eval::{RuntimeSnapshot, idle_timeout::TimeoutHandle, kernel::NamespaceInstaller};
 use parking_lot::Mutex;
@@ -695,6 +695,13 @@ impl BridgeHost for RegistryBridgeHost {
 		let Some((live_name, revision)) = self.registry.live_identity(name) else {
 			return Err(BridgeHostError::message(format!("Unknown tool from py runtime: {name}")));
 		};
+		// Owner decision 2026-12-11 (ADR 0058 C1 P1-5): devices are list-only from
+		// Eval.
+		if self.registry.presentation(name).map_err(registry_error)? == Presentation::Device {
+			return Err(BridgeHostError::message(format!(
+				"Device tool from py runtime is list-only from Eval and cannot be invoked: {name}"
+			)));
+		}
 		if !matches!(self.registry.route(name).map_err(registry_error)?, ToolRoute::Native) {
 			return Err(BridgeHostError::message(format!(
 				"Tool from py runtime is not available through the native eval bridge: {name}"
@@ -963,6 +970,9 @@ impl SessionBridgeHost {
 					&& registry
 						.route(name.as_str())
 						.is_ok_and(|route| matches!(route, ToolRoute::Native))
+					&& registry
+						.presentation(name.as_str())
+						.is_ok_and(|presentation| presentation != Presentation::Device)
 			})
 			.map(|(name, _)| name.clone());
 		let capabilities = BridgeCapabilities::new(tools);
@@ -2158,6 +2168,65 @@ mod tests {
 			.await
 			.expect("privileged parent helpers are not roster tool names");
 		assert_eq!(parent.calls.load(Ordering::Relaxed), 1);
+	}
+
+	fn device_claims() -> Claims {
+		Claims { precedence: Precedence::DEFAULT, claimant: sf!("omp/test"), replaces: None }
+	}
+
+	#[tokio::test]
+	async fn eval_bridge_refuses_device_invocation_but_keeps_roster_tools() {
+		let mut registry = Registry::new();
+		registry
+			.register(
+				StreamingProbe::new("device_probe", false),
+				Presentation::Device,
+				device_claims(),
+			)
+			.expect("register device probe");
+		registry
+			.register(StreamingProbe::new("update_probe", false), Presentation::Slot, test_claims())
+			.expect("register roster probe");
+		let host = RegistryBridgeHost::new(Arc::new(registry));
+
+		let error = host
+			.call("device_probe", json!({"i":"py prelude"}), &NoopBridgeProgress)
+			.await
+			.expect_err("device invocation from Eval unexpectedly succeeded");
+		assert!(
+			error.to_string().contains("list-only from Eval"),
+			"unexpected device refusal: {error}"
+		);
+
+		assert_eq!(
+			host
+				.call("update_probe", json!({"i":"py prelude"}), &NoopBridgeProgress)
+				.await
+				.expect("roster probe call")["result"],
+			json!("done")
+		);
+	}
+
+	#[test]
+	fn eval_capabilities_list_roster_tools_but_not_devices() {
+		let mut registry = Registry::new();
+		registry
+			.register(
+				StreamingProbe::new("device_probe", false),
+				Presentation::Device,
+				device_claims(),
+			)
+			.expect("register device probe");
+		registry
+			.register(StreamingProbe::new("update_probe", false), Presentation::Slot, test_claims())
+			.expect("register roster probe");
+		let host = SessionBridgeHost::new();
+		host
+			.bind_registry(Arc::new(registry))
+			.expect("bind registry");
+		let capabilities = host.capabilities().expect("bound capabilities");
+		assert!(capabilities.allows("update_probe"));
+		assert!(!capabilities.allows("device_probe"));
 	}
 
 	#[tokio::test]
