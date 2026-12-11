@@ -1074,7 +1074,7 @@ pub(super) fn configured_model_edit_revision(ctx: &Ctx) -> Result<Option<Rev>, E
 	revision
 		.parse::<Rev>()
 		.map(Some)
-		.map_err(edit_dialect_error)
+		.map_err(EnvdError::edit_dialect)
 }
 
 pub(super) fn configured_model_identity(ctx: &Ctx) -> Option<Str> {
@@ -1310,7 +1310,7 @@ pub(crate) fn build_environment_declaration_inputs(
 		force_hashline,
 		..EditRevisionCandidates::default()
 	})
-	.map_err(EnvdError::EditDialect)?
+	.map_err(EnvdError::edit_dialect)?
 	.revision;
 	let prelude = build_prelude_table(workers)?;
 	let helper_docs = prelude
@@ -2867,12 +2867,6 @@ fn eval_error(cause: impl std::fmt::Display) -> EnvdError {
 /// this model-facing fault boundary.
 fn eval_error_from(context: &str, cause: impl std::fmt::Display) -> EnvdError {
 	EnvdError::Eval(sf!("{context}: {cause}"))
-}
-
-/// Creates an edit-dialect error, rendering the cause once at this
-/// model-facing fault boundary.
-fn edit_dialect_error(cause: impl std::fmt::Display) -> EnvdError {
-	EnvdError::EditDialect(sf!("{cause}"))
 }
 
 #[cfg(test)]

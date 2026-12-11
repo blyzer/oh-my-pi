@@ -630,7 +630,7 @@ impl<'a> EnvironmentHost<'a> {
 				force_hashline,
 				..omp_tools::edit::EditRevisionCandidates::default()
 			})
-			.map_err(EnvdError::EditDialect)?
+			.map_err(EnvdError::edit_dialect)?
 			.revision;
 		self.read_policy = Some(production_read_policy(self.tool_settings, &selected_edit));
 		self.search_policy = Some(production_search_policy(self.tool_settings));

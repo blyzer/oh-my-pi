@@ -53,7 +53,7 @@ pub enum EnvdError {
 	WorkerProtocolSchema(#[from] omp_tool::ProtocolSchemaError),
 	/// The selected edit dialect was not a registered built-in revision.
 	#[error("invalid edit dialect: {0}")]
-	EditDialect(Str),
+	EditDialect(EditDialectFault),
 	/// Production assembly encountered a second live declaration for one name.
 	#[error("duplicate production tool name: {name}")]
 	DuplicateToolName {
@@ -142,7 +142,23 @@ pub enum EnvdError {
 	},
 }
 
+/// Why the selected edit dialect was refused.
+#[derive(Debug, Error)]
+pub enum EditDialectFault {
+	/// The configured revision cascade rejected its candidate.
+	#[error(transparent)]
+	Revision(#[from] omp_tools::edit::EditRevisionError),
+	/// A catalog-declared revision stamp did not parse.
+	#[error(transparent)]
+	Parse(#[from] omp_tool::RevParseError),
+}
+
 impl EnvdError {
+	/// Creates an edit-dialect error from the typed revision failure.
+	pub(crate) fn edit_dialect(cause: impl Into<EditDialectFault>) -> Self {
+		Self::EditDialect(cause.into())
+	}
+
 	/// Creates a document-authority error, rendering the cause once at this
 	/// model-facing fault boundary.
 	pub(crate) fn document(cause: impl std::fmt::Display) -> Self {
