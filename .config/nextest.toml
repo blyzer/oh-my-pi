@@ -81,6 +81,10 @@ slow-timeout = { period = "180s", terminate-after = 5 }
 # about 20s regardless of this limit. The limit therefore only bounds the fixture
 # writes and the uncancelled walks, which have no internal deadline. Allow 480s:
 # 2x the observed 240s kill. Keep the 60s slow warning so a slow run is visible.
+[[profile.default.overrides]]
+filter = 'test(workspace_host_matches_direct_walker_and_cancels_an_active_walk)'
+slow-timeout = { period = "60s", terminate-after = 8 }
+
 [[profile.ci.overrides]]
 filter = 'test(workspace_host_matches_direct_walker_and_cancels_an_active_walk)'
 slow-timeout = { period = "60s", terminate-after = 8 }
