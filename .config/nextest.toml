@@ -73,3 +73,18 @@ slow-timeout = { period = "180s", terminate-after = 5 }
 filter = 'test(indexes_calls_implementations_and_preserves_last_good_snapshot)'
 threads-required = "num-cpus"
 slow-timeout = { period = "180s", terminate-after = 5 }
+
+# This test writes a 12,000-file fixture, then runs a hosted walk, a direct walk,
+# and a cancelled walk. Repeated runs take 0.3-0.4s, yet the macOS CI run hit the
+# 240s profile limit (4 x 60s). The two cancellation waits in the test are each
+# bounded by a 10s DEADLINE, so a hang in the cancelled walk fails the test within
+# about 20s regardless of this limit. The limit therefore only bounds the fixture
+# writes and the uncancelled walks, which have no internal deadline. Allow 480s:
+# 2x the observed 240s kill. Keep the 60s slow warning so a slow run is visible.
+[[profile.default.overrides]]
+filter = 'test(workspace_host_matches_direct_walker_and_cancels_an_active_walk)'
+slow-timeout = { period = "60s", terminate-after = 8 }
+
+[[profile.ci.overrides]]
+filter = 'test(workspace_host_matches_direct_walker_and_cancels_an_active_walk)'
+slow-timeout = { period = "60s", terminate-after = 8 }
