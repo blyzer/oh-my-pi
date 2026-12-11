@@ -71,6 +71,9 @@ pub struct PromptOverrides {
 	pub include_rules:          bool,
 	/// Additional workspace roots the prompt names beside the project.
 	pub additional_roots:       Vec<PathBuf>,
+	/// Whether the AutoQA guidance names `report_issue` (`SV_AUTOQA_ENABLED`).
+	/// Off, the guidance is omitted and the device is not registered.
+	pub auto_qa_guidance:       bool,
 }
 
 impl Default for PromptOverrides {
@@ -88,6 +91,7 @@ impl Default for PromptOverrides {
 			include_context_files:  true,
 			include_rules:          true,
 			additional_roots:       Vec::new(),
+			auto_qa_guidance:       true,
 		}
 	}
 }
@@ -3057,11 +3061,17 @@ pub async fn compose_kernel(
 		}
 	}
 	let facts = prompt_facts(&project_root, &agent, &skills, &context_files, rule_scope.rules());
+	// The setting gates the device (ToolSettings) and this guidance alike.
+	let prompt_overrides = PromptOverrides {
+		auto_qa_guidance: options.prompt.auto_qa_guidance
+			&& omp_tools::settings::SV_AUTOQA_ENABLED.get(&ctx),
+		..options.prompt.clone()
+	};
 	install_prompt_facts(
 		&mut session,
 		&project_root,
 		model.as_str(),
-		&options.prompt,
+		&prompt_overrides,
 		&facts,
 		tools_enabled,
 	)?;
@@ -4223,10 +4233,12 @@ fn install_prompt_facts(
 			"device_guidance".to_owned(),
 			serde_json::Value::String(omp_tools::device::PROMPT_GUIDANCE.to_owned()),
 		);
-		object.insert(
-			"auto_qa_guidance".to_owned(),
-			serde_json::Value::String(omp_tools::device::AUTO_QA_PROMPT_GUIDANCE.to_owned()),
-		);
+		if overrides.auto_qa_guidance {
+			object.insert(
+				"auto_qa_guidance".to_owned(),
+				serde_json::Value::String(omp_tools::device::AUTO_QA_PROMPT_GUIDANCE.to_owned()),
+			);
+		}
 	}
 	// Only a resolved repository is journaled: `active-repo.md` renders
 	// whenever the key is present, so a JSON null would misfire.
@@ -5354,6 +5366,43 @@ mod tests {
 		drop(cleanup);
 
 		assert!(!root.exists(), "the no-session namespace must not leak");
+	}
+
+	#[test]
+	fn autoqa_guidance_is_journaled_only_when_enabled() {
+		let scratch = tempfile::tempdir().expect("tempdir");
+		let facts_for = |auto_qa_guidance: bool| {
+			let path = scratch.path().join(format!("{auto_qa_guidance}.oms"));
+			let mut session =
+				omp_session::Session::create(path, omp_session::ComponentRegistry::standard())
+					.expect("session");
+			let overrides = PromptOverrides { auto_qa_guidance, ..PromptOverrides::default() };
+			install_prompt_facts(
+				&mut session,
+				scratch.path(),
+				"provider/model",
+				&overrides,
+				&crate::discovery::PromptFacts::default(),
+				true,
+			)
+			.expect("prompt facts");
+			let value = session
+				.dom()
+				.get(session.dom().meta())
+				.and_then(|meta| {
+					meta.prop(&omp_dom::PropKey::Custom(omp_core::Str::new_static("prompt-facts")))
+				})
+				.expect("prompt facts prop");
+			let omp_dom::Value::Json(raw) = value else {
+				panic!("prompt facts are structured JSON");
+			};
+			serde_json::from_str::<serde_json::Value>(raw.get()).expect("facts JSON")
+		};
+		let on = facts_for(true);
+		assert_eq!(on["auto_qa_guidance"], omp_tools::device::AUTO_QA_PROMPT_GUIDANCE);
+		let off = facts_for(false);
+		assert!(off.get("auto_qa_guidance").is_none(), "guidance omitted when AutoQA is off");
+		assert_eq!(off["device_guidance"], omp_tools::device::PROMPT_GUIDANCE);
 	}
 
 	#[test]

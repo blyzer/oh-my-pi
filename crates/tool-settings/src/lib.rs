@@ -543,6 +543,9 @@ impl ToolSettings {
 		if !omp_tools::settings::SV_COMPUTER_ENABLED.get(ctx) {
 			enabled.entry(Str::new_static("computer")).or_insert(false);
 		}
+		if !omp_tools::settings::SV_AUTOQA_ENABLED.get(ctx) {
+			enabled.insert(Str::new_static("report_issue"), false);
+		}
 		Self {
 			enabled,
 			max_timeout: SV_TOOLS_MAX_TIMEOUT.get(ctx).as_finite(),
@@ -923,6 +926,20 @@ mod tests {
 			.set(&ctx, true)
 			.expect("enable computer");
 		assert!(ToolSettings::from_con(&ctx).enabled("computer"));
+	}
+
+	#[test]
+	fn autoqa_gate_removes_the_report_issue_device_when_off() {
+		let ctx = Ctx::new();
+		assert!(ToolSettings::from_con(&ctx).enabled("report_issue"));
+		omp_tools::settings::SV_AUTOQA_ENABLED
+			.set(&ctx, false)
+			.expect("disable autoqa");
+		assert!(!ToolSettings::from_con(&ctx).enabled("report_issue"));
+		omp_tools::settings::SV_AUTOQA_ENABLED
+			.set(&ctx, true)
+			.expect("enable autoqa");
+		assert!(ToolSettings::from_con(&ctx).enabled("report_issue"));
 	}
 
 	#[test]
