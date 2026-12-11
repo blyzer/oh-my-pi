@@ -13,7 +13,7 @@ pub enum EnvdError {
 	Document(Str),
 	/// The canonical workspace could not be opened.
 	#[error("workspace host failed: {0}")]
-	Workspace(Str),
+	Workspace(WorkspaceFault),
 	/// The content-addressed blob store could not be opened.
 	#[error("blob host failed: {0}")]
 	Blob(BlobFault),
@@ -337,6 +337,17 @@ pub enum BlobFault {
 	Site(#[from] crate::site::SiteError),
 }
 
+/// Why the canonical workspace could not be opened or operated.
+#[derive(Debug, Error)]
+pub enum WorkspaceFault {
+	/// The workspace host failed.
+	#[error(transparent)]
+	Host(#[from] WorkspaceError),
+	/// A workspace operation failed.
+	#[error(transparent)]
+	Operation(#[from] WorkspaceOperationError),
+}
+
 /// Why the embedded eval runtime could not be composed.
 #[derive(Debug, Error)]
 pub enum EvalFault {
@@ -394,7 +405,7 @@ impl From<DocumentError> for EnvdError {
 
 impl From<WorkspaceError> for EnvdError {
 	fn from(error: WorkspaceError) -> Self {
-		Self::Workspace(Str::from(error.to_string()))
+		Self::Workspace(WorkspaceFault::Host(error))
 	}
 }
 
@@ -406,6 +417,6 @@ impl From<BlobError> for EnvdError {
 
 impl From<WorkspaceOperationError> for EnvdError {
 	fn from(error: WorkspaceOperationError) -> Self {
-		Self::Workspace(Str::from(error.to_string()))
+		Self::Workspace(WorkspaceFault::Operation(error))
 	}
 }

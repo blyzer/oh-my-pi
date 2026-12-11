@@ -194,7 +194,7 @@ pub use presence::PresenceError;
 pub use server::AgentControlBinding;
 pub use server::{
 	BlobFault, EditDialectFault, EnvServer, EnvdError, EvalFault, ExtensionDataBinding,
-	WorkerDeclarationFault, document_user_config_root,
+	WorkerDeclarationFault, WorkspaceFault, document_user_config_root,
 };
 pub use site::validate_trusted_module;
 #[cfg(unix)]

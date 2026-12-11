@@ -222,7 +222,9 @@ pub use diagnostics::AgentControlBinding;
 use diagnostics::LateDiagnosticsBatcher;
 #[cfg(all(test, unix))]
 use dispatch::requires_environment_host;
-pub use error::{BlobFault, EditDialectFault, EnvdError, EvalFault, WorkerDeclarationFault};
+pub use error::{
+	BlobFault, EditDialectFault, EnvdError, EvalFault, WorkerDeclarationFault, WorkspaceFault,
+};
 #[cfg(all(test, unix))]
 use forward::{
 	DEFAULT_RESULT_PROJECTION_BYTES, UNPROJECTED_NATIVE_RESULT, authorize_visibility_receipt,
