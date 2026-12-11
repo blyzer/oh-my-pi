@@ -77,7 +77,7 @@ surface.** Neither MUST change the permanent roster after discovery.
 
 - `dyn`: `crates/shell-builtins/src/dyn.rs` (list, `--q` search, schema-synthesized `--help`, literal/`@file`/`-` inputs); live catalog from `crates/envd/src/mcp/discovery.rs` and `crates/envd/src/mcp/manager.rs`.
 - Devices behind it: `image_gen@4`, `tts@4` (`crates/envd/src/{media_devices,media_tts}.rs`), `security_scan@2`, `report_issue@1`; code surfaces `browser@3` (`crates/tools/src/browser.rs`, `crates/envd/src/browser_daemon.rs`) and `computer` (`crates/tools/src/computer.rs`).
-- Gap: no `dyn` function in the Python/Eval prelude (searched `crates/py/python` and `crates/envd/src/eval`).
+- Eval `dyn` is bound as discovery only: `dyn.list()`, `dyn.search(query)` and `dyn.help(name)` in the Eval prelude (`crates/envd/src/eval/python_prelude.py`), served by the reserved `__dyn__` bridge from the bound session registry (`crates/envd/src/eval/bridge.rs`, `SessionBridgeHost::call_dyn`). The binding has no call operation. List-only devices (the config device, ADR 0058 C1 P1-5) are listed and described, and the Eval bridge refuses to invoke them. The `dyn` capability is advertised only with a bound registry. `crates/py/python/omp/` is the declarative extension API with no bridge access, so the binding lives in the Eval prelude.
 - Bash consumes the passthrough: `crates/tools/src/shell.rs` (`extract_transcript_images`, `image_passthrough_ranges`) attaches kitty images out of Bash output, and a Bash test feeds it an encoded passthrough (`crates/tools/tests/it/shell.rs:179`). Source read, not run. Gap: `crates/shell-builtins/src/graphics.rs` emits kitty graphics only (no sixel); the TUI renders sixel separately (`crates/tui/src/sixel.rs`). Amended 2026-12-06.
 
 ### Implementation notes (carried over)
@@ -107,7 +107,7 @@ for composition. The `browser@3` code surface in `crates/tools/src/browser.rs`,
 implements session-owned named tabs, owned launch and non-owning CDP/relay attachment, a lifted
 JavaScript helper vocabulary, bounded waits/navigation/actions/extraction, CAS-backed screenshots
 and downloads, run-scoped request interception cleanup, and forcibly closable run surfaces.
-Gap: the Eval binding remains unproved; the shell passthrough is kitty-only.
+Gap: the shell passthrough is kitty-only. The Eval binding is list/search/help only; it proves the discovery surface, not a call path. Eval listing does not apply the shell-side `DeviceGate` (the Eval bridge holds no session gate), so a config device listed there is visible under the registry the session was bound with.
 
 ## References
 

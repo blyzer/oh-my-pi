@@ -483,6 +483,106 @@ else:
 	)]);
 }
 
+/// Routes `__dyn__` through the real session bridge, so the Python prelude
+/// exercises the same `call_for` path a bound Eval cell does.
+struct SessionDynHost {
+	host:    super::bridge::SessionBridgeHost,
+	session: bytes::Bytes,
+}
+
+#[async_trait]
+impl BridgeHost for SessionDynHost {
+	async fn call(
+		&self,
+		name: &str,
+		args: Value,
+		progress: &dyn BridgeProgressSink,
+	) -> Result<Value, BridgeHostError> {
+		self
+			.host
+			.call_for("owner", &self.session, name, args, None, progress)
+			.await
+	}
+}
+
+#[test]
+fn dyn_prelude_lists_searches_and_helps_but_has_no_call() {
+	let runtime = Runtime::new().expect("test runtime");
+	let dispatcher = BridgeDispatcher::new();
+	let mut registry = omp_tool::Registry::new();
+	registry
+		.register(
+			omp_tools::config_device::tool(Arc::new(omp_con::Ctx::new()), |text: &str| {
+				text.to_owned()
+			}),
+			omp_tool::Presentation::Device,
+			omp_tool::Claims {
+				precedence: omp_tool::Precedence::ENHANCEMENT,
+				claimant:   sf!("omp/core"),
+				replaces:   None,
+			},
+		)
+		.expect("register the config device");
+	let session_host = super::bridge::SessionBridgeHost::new();
+	session_host
+		.bind_registry(Arc::new(registry))
+		.expect("bind registry");
+	let registration = dispatcher
+		.register(
+			sf!("session-dyn"),
+			sf!("run-dyn"),
+			BridgeCapabilities::new(std::iter::empty::<omp_core::Str>()).with_dyn(),
+			Arc::new(SessionDynHost {
+				host:    session_host,
+				session: bytes::Bytes::from_static(b"dyn-session"),
+			}),
+			TimeoutHandle::new(None),
+		)
+		.expect("bridge registration");
+
+	python()
+		.attach(|py| -> PyResult<()> {
+			let globals = PyDict::new(py);
+			globals.set_item("__builtins__", PyModule::import(py, "builtins")?)?;
+			run(
+				py,
+				&globals,
+				r#"__omp_timeout_events = []
+def __omp_display(value, raw=False):
+    pass
+def __omp_timeout_pause__():
+    pass
+def __omp_timeout_resume__():
+    pass
+"#
+				.to_owned(),
+			)?;
+			install_python_bridge(py, &globals, registration.client(), runtime.handle().clone())?;
+			install_python_prelude(py, &globals)?;
+			run(
+				py,
+				&globals,
+				r#"
+assert "__dyn__" in __omp_bridge_capabilities__
+listed = {device["name"]: device for device in dyn.list()}
+assert listed["config"]["list_only"] is True, listed
+assert [device["name"] for device in dyn.search("CONFIG")] == ["config"]
+card = dyn.help("config")
+assert card["list_only"] is True and isinstance(card["schema"], dict)
+assert not hasattr(dyn, "call"), "dyn must not expose a call"
+try:
+    dyn.help("absent")
+except RuntimeError as error:
+    assert "Unknown device" in str(error)
+else:
+    raise AssertionError("unknown device help did not fail")
+"#
+				.to_owned(),
+			)
+		})
+		.expect("dyn prelude assertions hold");
+}
+
 #[test]
 fn python_bridge_propagates_host_errors_and_capability_denial() {
 	let runtime = Runtime::new().expect("test runtime");

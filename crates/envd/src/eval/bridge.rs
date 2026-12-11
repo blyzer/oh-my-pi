@@ -46,6 +46,7 @@ const AGENT: &str = "__agent__";
 const WORKPOOL: &str = "__workpool__";
 const CONCURRENCY: &str = "__concurrency__";
 const BUDGET: &str = "__budget__";
+const DYN: &str = "__dyn__";
 /// Wire prefix reserved for extension-provided eval prelude helpers.
 pub const PRELUDE_PREFIX: &str = "__prelude__:";
 
@@ -67,6 +68,7 @@ pub const PRELUDE_RESERVED_NAMES: &[&str] = &[
 	"log",
 	"phase",
 	"budget",
+	"dyn",
 	"Path",
 	"os",
 	"json",
@@ -274,6 +276,7 @@ pub struct BridgeCapabilities {
 	workpool:    bool,
 	concurrency: bool,
 	budget:      bool,
+	dynamic:     bool,
 }
 
 impl BridgeCapabilities {
@@ -306,6 +309,11 @@ impl BridgeCapabilities {
 		self
 	}
 
+	pub(crate) const fn with_dyn(mut self) -> Self {
+		self.dynamic = true;
+		self
+	}
+
 	pub(crate) fn with_prelude(mut self, helpers: impl IntoIterator<Item = Str>) -> Self {
 		self.prelude.extend(helpers);
 		self
@@ -324,6 +332,7 @@ impl BridgeCapabilities {
 			WORKPOOL => self.workpool,
 			CONCURRENCY => self.concurrency,
 			BUDGET => self.budget,
+			DYN => self.dynamic,
 			_ => self.tools.iter().any(|tool| tool.as_str() == name),
 		}
 	}
@@ -351,6 +360,9 @@ impl BridgeCapabilities {
 		if self.budget {
 			names.push(sf!(BUDGET));
 		}
+		if self.dynamic {
+			names.push(sf!(DYN));
+		}
 		names
 	}
 
@@ -367,6 +379,7 @@ impl BridgeCapabilities {
 				WORKPOOL => capabilities.workpool = true,
 				CONCURRENCY => capabilities.concurrency = true,
 				BUDGET => capabilities.budget = true,
+				DYN => capabilities.dynamic = true,
 				_ => {
 					capabilities.tools.insert(name);
 				},
@@ -668,6 +681,106 @@ impl BridgeCallError {
 	/// model-facing fault boundary.
 	fn host(cause: impl fmt::Display) -> Self {
 		Self::Host { message: sf!("{cause}") }
+	}
+}
+
+/// One request to the reserved `__dyn__` discovery bridge. Eval gets list,
+/// search and help only; a device call is not a request shape.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum DynRequest {
+	List,
+	Search { query: String },
+	Help { name: String },
+}
+
+/// One device in the session catalog. `list_only` devices are listed and
+/// described but never invoked from Eval.
+#[derive(Debug, Serialize)]
+struct DynDevice {
+	name:      String,
+	summary:   String,
+	place:     String,
+	list_only: bool,
+}
+
+/// Help for one device: its summary, Eval call policy and complete JSON Schema.
+#[derive(Debug, Serialize)]
+struct DynHelp {
+	name:      String,
+	summary:   String,
+	place:     String,
+	list_only: bool,
+	schema:    Value,
+}
+
+/// Reply shapes for `__dyn__`: list and search return devices, help returns
+/// one.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum DynReply {
+	Devices { devices: Vec<DynDevice> },
+	Help(DynHelp),
+}
+
+fn dyn_place(route: &ToolRoute) -> String {
+	match route {
+		ToolRoute::Native => "env".to_owned(),
+		ToolRoute::Remote => "remote".to_owned(),
+		ToolRoute::Worker { name, .. } => format!("worker:{name}"),
+	}
+}
+
+fn dyn_devices(
+	registry: &Registry,
+	keep: impl Fn(&omp_tool::MountedDevice<'_>) -> bool,
+) -> Result<DynReply, BridgeHostError> {
+	let mut devices = Vec::new();
+	for device in registry.devices().filter(|device| keep(device)) {
+		devices.push(DynDevice {
+			name:      device.name.to_string(),
+			summary:   device.summary.to_string(),
+			place:     dyn_place(device.route),
+			list_only: registry
+				.list_only(device.name.as_str())
+				.map_err(registry_error)?,
+		});
+	}
+	devices.sort_by(|left, right| left.name.cmp(&right.name));
+	Ok(DynReply::Devices { devices })
+}
+
+fn dyn_catalog(registry: &Registry, request: DynRequest) -> Result<DynReply, BridgeHostError> {
+	match request {
+		DynRequest::List => dyn_devices(registry, |_| true),
+		DynRequest::Search { query } => {
+			let needle = query.trim().to_lowercase();
+			if needle.is_empty() {
+				return Err(BridgeHostError::message("dyn search needs a non-empty query"));
+			}
+			dyn_devices(registry, |device| {
+				device.name.as_str().to_lowercase().contains(&needle)
+					|| device.summary.as_str().to_lowercase().contains(&needle)
+			})
+		},
+		DynRequest::Help { name } => {
+			let device = registry
+				.devices()
+				.find(|device| device.name.as_str() == name)
+				.ok_or_else(|| {
+					BridgeHostError::message(format!("Unknown device from py runtime: {name}"))
+				})?;
+			let schema: Value = serde_json::from_slice(device.schema).map_err(|error| {
+				BridgeHostError::message(format!("device `{name}` has an invalid JSON schema: {error}"))
+			})?;
+			Ok(DynReply::Help(DynHelp {
+				name: name.clone(),
+				summary: device.summary.to_string(),
+				place: dyn_place(device.route),
+				list_only: registry.list_only(&name).map_err(registry_error)?,
+				schema,
+			}))
+		},
 	}
 }
 
@@ -981,6 +1094,7 @@ impl SessionBridgeHost {
 		} else {
 			capabilities
 		};
+		let capabilities = capabilities.with_dyn();
 		if self.parents.is_empty() {
 			return Ok(capabilities);
 		}
@@ -1044,6 +1158,9 @@ impl SessionBridgeHost {
 			})?;
 			return invoker.invoke(helper_name, helper.rev.as_str(), args).await;
 		}
+		if name == DYN {
+			return self.call_dyn(args);
+		}
 		let lease = self
 			.runtime_snapshots
 			.lock()
@@ -1085,8 +1202,24 @@ impl SessionBridgeHost {
 			WORKPOOL => parent.workpool(args, progress).await,
 			CONCURRENCY => parent.concurrency(args).await,
 			BUDGET => parent.budget(args).await,
+			DYN => self.call_dyn(args),
 			_ => self.call_native(name, args, restrictions, progress).await,
 		}
+	}
+}
+
+impl SessionBridgeHost {
+	/// Serves the reserved `__dyn__` discovery bridge from the bound session
+	/// registry. Only list, search and help exist; no device call is reachable.
+	fn call_dyn(&self, args: Value) -> Result<Value, BridgeHostError> {
+		let registry = self
+			.registry
+			.get()
+			.ok_or_else(|| BridgeHostError::message("eval bridge registry is not bound"))?;
+		let request = serde_json::from_value::<DynRequest>(args)
+			.map_err(|error| BridgeHostError::message(format!("invalid dyn request: {error}")))?;
+		serde_json::to_value(dyn_catalog(registry, request)?)
+			.map_err(|error| BridgeHostError::message(format!("failed to encode dyn reply: {error}")))
 	}
 }
 
@@ -2241,6 +2374,120 @@ mod tests {
 				.expect("roster probe call")["result"],
 			json!("done")
 		);
+	}
+
+	async fn dyn_request(host: &SessionBridgeHost, args: Value) -> Result<Value, BridgeHostError> {
+		host
+			.call_for(
+				"owner",
+				&Bytes::from_static(b"dyn-session"),
+				DYN,
+				args,
+				None,
+				&NoopBridgeProgress,
+			)
+			.await
+	}
+
+	fn dyn_session_host() -> SessionBridgeHost {
+		let mut registry = Registry::new();
+		registry
+			.register(
+				ListOnlyProbe(StreamingProbe::new("device_probe", false)),
+				omp_tool::Presentation::Device,
+				device_claims(),
+			)
+			.expect("register list-only device probe");
+		registry
+			.register(
+				StreamingProbe::new("worker_probe", false),
+				omp_tool::Presentation::Device,
+				device_claims(),
+			)
+			.expect("register callable device probe");
+		let host = SessionBridgeHost::new();
+		host
+			.bind_registry(Arc::new(registry))
+			.expect("bind registry");
+		host
+	}
+
+	#[tokio::test]
+	async fn dyn_lists_searches_and_helps_including_list_only_devices() {
+		let host = dyn_session_host();
+		let listed = dyn_request(&host, json!({"op":"list"}))
+			.await
+			.expect("list devices");
+		let devices = listed["devices"].as_array().expect("device list");
+		let entry = |name: &str| {
+			devices
+				.iter()
+				.find(|device| device["name"] == name)
+				.unwrap_or_else(|| panic!("missing device {name}: {listed}"))
+				.clone()
+		};
+		assert_eq!(entry("device_probe")["list_only"], json!(true));
+		assert_eq!(entry("worker_probe")["list_only"], json!(false));
+
+		let searched = dyn_request(&host, json!({"op":"search","query":"DEVICE_PROBE"}))
+			.await
+			.expect("search devices");
+		let names = searched["devices"]
+			.as_array()
+			.expect("search results")
+			.iter()
+			.map(|device| device["name"].as_str().expect("device name").to_owned())
+			.collect::<Vec<_>>();
+		assert_eq!(names, ["device_probe"]);
+
+		let help = dyn_request(&host, json!({"op":"help","name":"device_probe"}))
+			.await
+			.expect("help for a list-only device");
+		assert_eq!(help["name"], json!("device_probe"));
+		assert_eq!(help["list_only"], json!(true));
+		assert!(help["schema"].is_object(), "help must carry the device schema: {help}");
+
+		let missing = dyn_request(&host, json!({"op":"help","name":"absent"}))
+			.await
+			.expect_err("unknown device help");
+		assert!(missing.to_string().contains("Unknown device"), "unexpected help error: {missing}");
+	}
+
+	#[tokio::test]
+	async fn dyn_exposes_no_call_operation_and_list_only_devices_stay_uncallable() {
+		let host = dyn_session_host();
+		let attempt = dyn_request(&host, json!({"op":"call","name":"device_probe","args":{}}))
+			.await
+			.expect_err("dyn must not expose a call operation");
+		assert!(attempt.to_string().contains("unknown variant"), "unexpected dyn refusal: {attempt}");
+
+		let invoked = host
+			.call_for(
+				"owner",
+				&Bytes::from_static(b"dyn-session"),
+				"device_probe",
+				json!({"i":"py prelude"}),
+				None,
+				&NoopBridgeProgress,
+			)
+			.await
+			.expect_err("list-only device must not run from Eval");
+		assert!(
+			invoked.to_string().contains("list-only from Eval"),
+			"unexpected device refusal: {invoked}"
+		);
+	}
+
+	#[test]
+	fn dyn_is_advertised_only_with_a_bound_registry() {
+		let host = SessionBridgeHost::new();
+		assert!(host.capabilities().is_err(), "an unbound registry must not advertise dyn");
+		host
+			.bind_registry(Arc::new(Registry::new()))
+			.expect("bind registry");
+		let names = host.capabilities().expect("capabilities").allowed_names();
+		assert!(names.iter().any(|name| name.as_str() == DYN), "dyn missing from {names:?}");
+		assert!(BridgeCapabilities::from_allowed_names(names).allows(DYN));
 	}
 
 	#[tokio::test]
