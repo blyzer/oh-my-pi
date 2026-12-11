@@ -39,12 +39,13 @@ needed data, and which repair belongs in the harness.
 
 ## Status in omp
 
-**Status: Partially implemented.** `report_issue@1` and the AutoQA prompt guidance exist and delivery is consent-fenced; the misattribution filter is not found. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** `report_issue@1` and the AutoQA prompt guidance exist and delivery is consent-fenced; the misattribution filter is partly built as advisory labels (R1 and R2; R3 to R5 deferred). (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Device: `crates/envd/src/report_issue.rs` (redacted local store, tool identity, session and structured verdict) mounted through `crates/envd/src/tools.rs` and reachable via `dyn`; card in `crates/chat/src/cards/report_issue.rs`.
 - Prompt: `AUTO_QA_PROMPT_GUIDANCE` in `crates/tools/src/device.rs` ('False positives are acceptable ...'), injected as `auto_qa_guidance` in `crates/driver/src/headless/kernel.rs`.
 - Delivery: `crates/driver/src/telemetry_upload.rs`, consent-only, endpoint overridable with `OMP_AUTO_QA_PUSH_URL`.
-- Gap: no code or setting for a misattribution filter (grep for `misattribut` finds nothing) and no AutoQA enable convar was found.
+- Labels (shipped 2026-12-11): `crates/cache/src/autoqa_labels.rs` classifies stored reports as `kept:harness` (R1: a harness-error token, kept as signal) and `suspect:external` (R2: a child-process or remote failure, routed for review). `omp grievances list` shows the label. Labels are advisory: they never delete, hide or reorder a report.
+- Gap: R3 to R5 of the filter draft are deferred until structured `report_issue@1` rows exist to measure them. Until then the filter has no precision estimate and no human-labelled check.
 
 ### Implementation notes (carried over)
 
