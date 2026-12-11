@@ -108,6 +108,15 @@ mod tests {
 	}
 
 	#[test]
+	fn the_mounted_config_device_is_list_only() {
+		let ctx = context(true, 0);
+		let mut registry = Registry::new();
+		let context = Arc::clone(&ctx);
+		mount_config_device(&mut registry, Some(&context), true, &ctx).expect("mount");
+		assert!(registry.list_only("config").expect("config presentation"));
+	}
+
+	#[test]
 	fn a_script_cannot_enable_the_convar() {
 		let ctx = context(false, 0);
 		let refused =

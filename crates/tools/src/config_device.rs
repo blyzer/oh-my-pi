@@ -114,6 +114,10 @@ impl Tool for ConfigDevice {
 	type Payload = Payload;
 	type Update = Update;
 
+	/// Listed but never invoked from Eval or through `InvokeTool` (ADR 0058
+	/// C1 P1-5, owner option A).
+	const LIST_ONLY: bool = true;
+
 	fn spec(&self) -> &ToolSpec {
 		&self.spec
 	}
