@@ -157,7 +157,7 @@ Owner decisions from `docs/research/e2b-microvm-vibemon-eval.md` section 6 (ques
 - **No third-party sandbox for repo source (Q3, Q4).** Repo source may not leave the machine for a third-party sandbox, and there is no spend. A hosted E2B backend is therefore not an option for P3 or P4 work. A temporary, per-trial owner exception for ComputeSDK content only is in ADR 0070 (second amendment, 2026-12-10).
 - **Pause (Q9).** Pause is not used for leased workers in v1 (ADR 0039 Amendment, 2026-12-10). Pause to disk stays an optional capability declared in `BackendCapabilities` under D2; no assignment that needs a lease requires it.
 - **Not native enforcement (Q7).** A MicroVM is not scoped native execution enforcement for P4 macOS admission. A Linux guest is not macOS.
-- **Host requirement.** A Linux/KVM host is still missing, so the MicroVM guide's host requirement stays open (ADR 0070 Amendment, 2026-12-10).
+- **Host requirement.** A Linux/KVM host is still missing, so the MicroVM guide's host requirement stays open (ADR 0070 Amendment, 2026-12-10). *Replaced 2026-12-11: see the Amendment below; the host is declared per adapter.*
 
 This record stays proposed. Its other open items are unchanged.
 

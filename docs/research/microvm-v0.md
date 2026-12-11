@@ -8,7 +8,7 @@ Repo base: `origin/omp2` at `2f12974cdc`, worktree branch `docs/adr0070-v0-reope
 
 Vibemon pin: `stencil-hq/vibemon` `main` = `748458de7633d6eb829ab774b2553e15db8bf90e` (committed 2026-11-29T00:41:10Z). `main` is identical to the pin. v0.4.1 is 20 commits behind it.
 
-Host: this Mac, Envers-MacBook-Pro.local; macOS 27.2.1 (Darwin 27.2.0); arm64 (Apple silicon); 10 CPUs; 16 GiB; `kern.hv_support` = 1. There is no Linux/KVM host (owner decision Q8).
+Host: this Mac, Envers-MacBook-Pro.local; macOS 27.2.1 (Darwin 27.2.0); arm64 (Apple silicon); 10 CPUs; 16 GiB; `kern.hv_support` = 1. There is no Linux/KVM host (owner decision Q8). Since 2026-12-11 V0's first adapter is Apple `container` on this Mac (ADR 0070 Amendment, 2026-12-11), so the Linux/KVM host is needed only for the later Vibemon/E2B and other KVM adapters. The Apple `container` pass lines are proposed in the section before "What V0 still needs" and are not ratified.
 
 Raw logs: `/tmp/vibemon-v0/logs/` (outside the repo). The Vibemon shallow clone is `/tmp/vibemon-v0/src`; it is scratch and was not built. The H0 probe lives in `/tmp/vibemon-v0/h0`.
 
@@ -105,16 +105,40 @@ When the owner approves the downloads, and the Mac is idle (no `Runner.Worker` f
 
 The Linux/KVM half (X1 to X9 on a Linux host at the same pin) is separate work, and it needs the owner to supply the host.
 
+## Apple `container` adapter: proposed pass lines (2026-12-11; not ratified, nothing run)
+
+Owner decision of 2026-12-11 (ADR 0070 Amendment, 2026-12-11): V0's first adapter is Apple `container` on this Mac (Apple silicon M1 Pro, macOS 27.2.1). The user installs it; omp does not bundle it (ADR 0070 D3). The gates below are proposals for the owner to ratify under ADR 0070 O9. No number is claimed until each gate runs with the D5 method (30 repeats where repeated; a latency bound passes when at most 1 of 30 runs exceeds it; a pass-or-fail gate passes with 0 failures in 30).
+
+Known before any run: the Apple `container` README (read 2026-11-13, `docs/research/platform-sandbox-ci.md:60`) says it needs a Mac with Apple silicon and macOS 26 or later. This Mac meets that line on the README's word; the install and version are not verified.
+
+Gates that apply to any adapter keep their D5 numbers as proposals. Gates that depend on the Vibemon/E2B client or gateway are not restated here: X0, X1 (the `vmon.ts` reference adapter), X2 (the E2B resume basis), X3 (the E2B client) and X8 (the Vibemon gateway route, O10) wait for the later adapter.
+
+| Gate | What runs for Apple `container` | Proposed bound | Basis | Status |
+|---|---|---|---|---|
+| A0 install and health | `container` installed by the user; version and macOS build recorded in this note; the CLI's own status command run and its output saved | installed and version pinned; macOS at or above the README's line | README read, not run | NOT RUN |
+| A1 conformance | the minimum contract of ADR 0052's guide (create, exec, stream, cancel, status, reattach, teardown, artifact transfer), each through the adapter, against the mock backend's contract tests | 0 failures in 30 | D5 X1 method; test list to be written before the run | NOT RUN |
+| A2 start | create from the warm image to the first `true` exit 0 | at most 2.0 s, at most 1 of 30 over | D5 X2 value; the warm image for Apple `container` (contents stated in the note) is not yet defined | NOT RUN |
+| A3 exec overhead | exec through the adapter minus `true` run locally on the same host | at most 250 ms, at most 1 of 30 over | D5 X3 value; baseline is the local exec on this Mac | NOT RUN |
+| A4 workspace in | copy of this repository's non-ignored manifest into the guest, against B0c | at most 2 times B0c | D5 X4; whether Apple `container` shares a directory or must copy is not verified | NOT RUN (B0c first) |
+| A5 cancel and kill | cancel to process exit; kill of the guest | at most 5 s and at most 10 s | D5 X5 | NOT RUN |
+| A6 reattach | detach, then reattach by a stored handle | 0 lost or duplicated results | D5 X6 | NOT RUN |
+| A7 egress | network blocked: a TCP connect to a public IP and a DNS lookup of a public name both fail; a scoped allow is declared unsupported unless the CLI's own controls are shown to enforce it | 0 failures and 0 mismatches; an unsupported control is declared, not claimed | D5 X7; the CLI's network controls are UNVERIFIED | NOT RUN |
+| A8 inference path | a guest turn against a host-side endpoint with a canary credential kept off the guest; the route recorded | 0 matches; route recorded | D5 X8 rewritten for a route not through Vibemon; the route is not yet defined | NOT RUN (route undefined) |
+| A9 density | 8 sandboxes of 2 vCPU and 1 GiB each on a 16 GiB host, 10 rounds | 0 failures; idle memory per sandbox recorded | D5 X9 | NOT RUN; this Mac is also a CI runner |
+| B0r, B0c | `create_worktree` on this repository's manifest, reflink path (B0r) and forced copy path (B0c) | measured first on this host | D5 baselines | NOT RUN |
+
+Conditions for any run on this Mac (D5, unchanged): the Mac is not the CI Mac while a CI job is running; no oh-my-pi runner job is active; load below 8. Build and download steps need owner approval first.
+
 ## What V0 still needs
 
-1. A Linux/KVM host (`/dev/kvm`), owner-supplied, running the same Vibemon commit as the Mac (D5; Q8). Without it, V0 cannot complete.
-2. Owner approval for the macOS build downloads (toolchain `nightly-2026-09-14`, crates.io), or a mirror the owner pre-approves.
-3. A quiet window on this Mac: no oh-my-pi runner job, load below 8, for the build and the 30-repeat gates.
-4. A Vibemon Linux/KVM run reported at the pin (the compat page says it has not run), or an owner decision to accept the pin without it. This is the open half of X0.
-5. The E2B SDK approved and installed in the scratch area for the adapter's calls (another agent builds the adapter, Q5).
-6. The Vibemon host-gateway implementation located, for X8 (UNVERIFIED).
+1. For Apple `container`: the owner ratifies or changes the pass lines above (O9); the owner approves installing Apple `container` (a user-installed tool) and the version to pin; the warm image and the A8 route are defined.
+2. A quiet window on this Mac for A2 to A9, B0r and B0c (no runner job, load below 8).
+3. For the later Vibemon/E2B and other KVM adapters: a Linux/KVM host (`/dev/kvm`), owner-supplied, running the same Vibemon commit (D5; Q8). These are not needed for Apple `container`.
+4. A Vibemon Linux/KVM run reported at the pin (the compat page says it has not run), or an owner decision to accept the pin without it. This is the open half of X0, and it belongs to the later adapter.
+5. The E2B SDK approved and installed in the scratch area for the Vibemon adapter's calls (another agent builds the adapter, Q5). Later adapter.
+6. The Vibemon host-gateway implementation located, for X8 (UNVERIFIED). Later adapter.
 7. An owner decision on whether D4's "new record with slices" is needed before a V0 result is used.
-8. Owner ratification of the X1 to X9 numbers (O9). They are proposals until then.
+8. Owner ratification of the X1 to X9 and A1 to A9 numbers (O9). They are proposals until then.
 
 ## Reproduce
 
