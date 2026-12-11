@@ -208,9 +208,23 @@ Owner decisions on the open questions of `docs/research/e2b-microvm-vibemon-eval
 
 This amendment changes no record's status.
 
+## Amendment (2026-12-10): temporary ComputeSDK exception to the repo-source rule
+
+Owner decision of 2026-12-10. It is a time-boxed exception to item 4 of the amendment above (Q3 of `docs/research/e2b-microvm-vibemon-eval.md` section 6, decided NO the same day), so that third-party CI research on ComputeSDK can see repo content. Item 4 stands in every other respect. Nothing here accepts a record or ratifies a D5 or D6 number.
+
+1. **Exception.** Until **2027-01-09** (30 days from 2026-12-10), repo content may be sent to one third-party provider, ComputeSDK, for CI research only. Nothing else in item 4 is relaxed: E2B Cloud stays excluded, and the no-spend decision (Q4) is not changed. Any spend needs its own owner approval.
+2. **It takes effect per trial, not by this text.** The exception applies to a specific trial only when the owner approves that trial, by name. Until then no repo content may be sent. This amendment authorizes no run: not Trial 1 (Hetzner), not any ComputeSDK run.
+3. **Data covered.** Repo contents and branches only. Not covered, and never sent: secrets, credentials, CI tokens, private submodules. The E2B cloud key stays out of every run. E2B is used only for the local Vibemon endpoint on an owner-supplied host (item 4, item 5).
+4. **Approver.** The repo owner (EnverFrancisco). No agent may approve, extend or widen a trial.
+5. **Deletion.** By 2027-01-09 all repo content and branches held by ComputeSDK are deleted, and the owner confirms it. After that date nothing more is sent. The exception is closed only when the owner's confirmation is recorded in the STATUS row for this record.
+6. **Evidence before any extension.** An extension past 2027-01-09, or any use of ComputeSDK as a P3 or P4 option, needs a new amendment. The trial must first show a measured gain over the current runner on the same workload (same commit, both runners measured, the baseline first as D5 does), with the numbers written to a research note. ComputeSDK's pricing, limits, data retention and terms: not verified (no repo document covers them); the trial's approval lists what the owner read.
+7. **Unchanged.** Item 3 (the Q7 rule), item 5 (Vibemon coupling), the D5 host rules and gates X0 to X9.
+
+This amendment changes no record's status.
+
 ## Status in omp
 
-**Status: Not started; research only.** V0 reopened 2026-12-10 (Amendment above, trigger P); no VM backend or spike code exists. Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).
+**Status: Not started; research only.** V0 reopened 2026-12-10 (Amendment above, trigger P); no VM backend or spike code exists. A temporary ComputeSDK content exception (second amendment of 2026-12-10) runs to 2027-01-09 and takes effect only for an owner-approved trial; none is approved. Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).
 
 ## References
 
