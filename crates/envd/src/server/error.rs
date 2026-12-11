@@ -16,7 +16,7 @@ pub enum EnvdError {
 	Workspace(Str),
 	/// The content-addressed blob store could not be opened.
 	#[error("blob host failed: {0}")]
-	Blob(Str),
+	Blob(BlobFault),
 	/// The scoped exec materialization store could not be opened.
 	#[error(transparent)]
 	Materialization(#[from] MaterializationError),
@@ -326,6 +326,17 @@ pub enum WorkerDeclarationFault {
 	},
 }
 
+/// Why the content-addressed blob store could not be opened.
+#[derive(Debug, Error)]
+pub enum BlobFault {
+	/// The blob store itself failed.
+	#[error(transparent)]
+	Store(#[from] BlobError),
+	/// The extension site materializer failed.
+	#[error(transparent)]
+	Site(#[from] crate::site::SiteError),
+}
+
 /// Why the embedded eval runtime could not be composed.
 #[derive(Debug, Error)]
 pub enum EvalFault {
@@ -369,10 +380,9 @@ impl EnvdError {
 		Self::State(Box::new(cause))
 	}
 
-	/// Creates a blob-host error, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn blob(cause: impl std::fmt::Display) -> Self {
-		Self::Blob(sf!("{cause}"))
+	/// Creates a blob-host error from its typed cause.
+	pub(crate) fn blob(cause: impl Into<BlobFault>) -> Self {
+		Self::Blob(cause.into())
 	}
 }
 
@@ -390,7 +400,7 @@ impl From<WorkspaceError> for EnvdError {
 
 impl From<BlobError> for EnvdError {
 	fn from(error: BlobError) -> Self {
-		Self::Blob(Str::from(error.to_string()))
+		Self::Blob(BlobFault::Store(error))
 	}
 }
 
