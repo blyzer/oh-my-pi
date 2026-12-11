@@ -1896,4 +1896,150 @@ mod tests {
 			["rule://main-only", "rule://not-scout"]
 		);
 	}
+	/// Every rule source written once, in the pinned discovery order. The
+	/// provider table must reproduce this order exactly (ADR 0046 item 5).
+	#[test]
+	fn rule_sources_admit_in_pinned_precedence_order() {
+		use omp_ext::claude_plugin::{InstallScope, InstalledPluginEntry, InstalledPluginsRegistry};
+
+		let (_temp, home, repo, project) = layout();
+		let config_root = home.join(".o2");
+		write(&repo.join(".omp/rules/np.md"), "np");
+		write(&config_root.join("agent/rules/nu.md"), "nu");
+		write(&config_root.join("agent/RULES.md"), "sticky user");
+		write(&repo.join(".omp/RULES.md"), "sticky project");
+		write(&project.join(".agents/rules/ap_app.md"), "ap app");
+		write(&repo.join(".agent/rules/ap_repo.md"), "ap repo");
+		write(&home.join(".agent/rules/au.md"), "au");
+		write(&home.join(".cursor/rules/cu.mdc"), "cu");
+		write(&project.join(".cursor/rules/cp.mdc"), "cp");
+		write(&project.join(".cursorrules"), "cursorrules");
+		write(&home.join(".codeium/windsurf/memories/global_rules.md"), "global");
+		write(&project.join(".windsurf/rules/wp.md"), "wp");
+		write(&project.join(".windsurfrules"), "windsurfrules");
+		write(&repo.join(".clinerules/cl.md"), "cl");
+
+		let data = home.join("data");
+		let plugin = data.join("plugins/cache/plugins/h___house___1");
+		write(&plugin.join("rules/house.md"), "house");
+		let mut registry = InstalledPluginsRegistry::default();
+		registry
+			.plugins
+			.insert(Str::new("house@h"), vec![InstalledPluginEntry {
+				scope:          InstallScope::User,
+				install_path:   plugin,
+				version:        Str::new_static("1"),
+				installed_at:   Str::new_static("t"),
+				last_updated:   Str::new_static("t"),
+				git_commit_sha: None,
+				enabled:        true,
+			}]);
+		write(
+			&data.join("plugins/installed_plugins.json"),
+			&serde_json::to_string(&registry).unwrap(),
+		);
+
+		let plugins = ClaudePlugins::resolve(&data, &project, None, WorkspaceTrust::Untrusted);
+		let rules = ActiveRules::discover(&project, &home, &config_root, &plugins);
+		assert!(rules.warnings.is_empty(), "{:?}", rules.warnings);
+		let order = rules
+			.rules
+			.iter()
+			.map(|rule| (rule.provider.as_str(), rule.name.as_str(), rule.level))
+			.collect::<Vec<_>>();
+		assert_eq!(order, [
+			("native", "np", Level::Project),
+			("native", "nu", Level::User),
+			("native", "RULES", Level::User),
+			("native", "RULES@project", Level::Project),
+			("agents", "ap_app", Level::Project),
+			("agents", "ap_repo", Level::Project),
+			("agents", "au", Level::User),
+			("claude-plugins", "house", Level::User),
+			("cursor", "cu", Level::User),
+			("cursor", "cp", Level::Project),
+			("cursor", "cursorrules", Level::Project),
+			("windsurf", "global_rules", Level::User),
+			("windsurf", "wp", Level::Project),
+			("windsurf", "windsurfrules", Level::Project),
+			("cline", "cl", Level::Project),
+		]);
+	}
+
+	/// Every subset of the user context candidates admits exactly the first
+	/// present provider in priority order.
+	#[test]
+	fn user_context_admits_the_first_present_provider_for_every_subset() {
+		const USER: [(&str, &str); 5] = [
+			("native", "agent/AGENTS.md"),
+			("claude", ".claude/CLAUDE.md"),
+			("codex", ".codex/AGENTS.md"),
+			("gemini", ".gemini/GEMINI.md"),
+			("opencode", ".config/opencode/AGENTS.md"),
+		];
+		for mask in 0_u32..32 {
+			let (_temp, home, _repo, project) = layout();
+			let config_root = home.join(".o2");
+			for (bit, (provider, relative)) in USER.iter().enumerate() {
+				if ((mask >> bit) & 1) == 1 {
+					let base = if *provider == "native" {
+						&config_root
+					} else {
+						&home
+					};
+					write(&base.join(relative), &format!("{provider} user"));
+				}
+			}
+			let expected = USER
+				.iter()
+				.enumerate()
+				.find(|(bit, _)| ((mask >> bit) & 1) == 1)
+				.map(|(_, (provider, _))| *provider);
+			let files = ContextFiles::discover(&project, &home, &config_root);
+			let got = files
+				.files
+				.iter()
+				.filter(|file| file.level == Level::User)
+				.map(|file| file.provider.as_str())
+				.collect::<Vec<_>>();
+			assert_eq!(got, expected.into_iter().collect::<Vec<_>>(), "mask {mask:05b}");
+		}
+	}
+
+	/// Every subset of the project-root context candidates admits exactly the
+	/// first present provider at that depth. The native row needs a `.omp`
+	/// directory, which the subset creates when it includes that row.
+	#[test]
+	fn project_context_admits_the_first_present_provider_at_one_depth() {
+		const PROJECT: [(&str, &str); 5] = [
+			("native", ".omp/AGENTS.md"),
+			("claude", ".claude/CLAUDE.md"),
+			("gemini", ".gemini/GEMINI.md"),
+			("agents-md", "AGENTS.md"),
+			("claude-md", "CLAUDE.md"),
+		];
+		for mask in 0_u32..32 {
+			let (_temp, home, _repo, project) = layout();
+			let config_root = home.join(".o2");
+			for (bit, (_, relative)) in PROJECT.iter().enumerate() {
+				if ((mask >> bit) & 1) == 1 {
+					write(&project.join(relative), "project");
+				}
+			}
+			let expected = PROJECT
+				.iter()
+				.enumerate()
+				.find(|(bit, _)| ((mask >> bit) & 1) == 1)
+				.map(|(_, (provider, _))| *provider);
+			let files = ContextFiles::discover(&project, &home, &config_root);
+			let got = files
+				.files
+				.iter()
+				.filter(|file| file.level == Level::Project)
+				.map(|file| file.provider.as_str())
+				.collect::<Vec<_>>();
+			assert_eq!(got, expected.into_iter().collect::<Vec<_>>(), "mask {mask:05b}");
+			assert!(files.files.iter().all(|file| file.depth == 0), "mask {mask:05b}");
+		}
+	}
 }
