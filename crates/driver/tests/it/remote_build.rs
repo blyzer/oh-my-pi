@@ -676,7 +676,7 @@ async fn remote_build_refuses_until_c1_is_recorded_as_accepted() {
 #[tokio::test]
 async fn a_tool_policy_denial_prevents_prompts_connections_and_jobs() {
 	let ctx = agent_runs("grpcs://build-a.example");
-	omp_envd::tool_settings::SV_TOOLS_APPROVAL
+	omp_tool_settings::SV_TOOLS_APPROVAL
 		.set(
 			&ctx,
 			omp_con::Kv(vec![(
@@ -720,7 +720,7 @@ async fn a_missing_tool_admission_authority_fails_closed() {
 async fn non_deny_tool_policies_still_require_one_human_network_approval() {
 	for policy in ["allow", "prompt"] {
 		let ctx = agent_runs("grpcs://build-a.example");
-		omp_envd::tool_settings::SV_TOOLS_APPROVAL
+		omp_tool_settings::SV_TOOLS_APPROVAL
 			.set(
 				&ctx,
 				omp_con::Kv(vec![(

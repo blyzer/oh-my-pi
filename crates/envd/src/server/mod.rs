@@ -167,7 +167,6 @@ mod prelude {
 		search_backend::SearchBridgeHost,
 		site::{SiteError, SiteMaterializer, record_modules},
 		tool_document::{PrivilegedMutationFault, privileged_unlink, privileged_write},
-		tool_settings::{ApprovalMode, ForgeCacheSettings, ToolSettings},
 		tool_url::UrlResolver,
 		tools::{
 			AgentCheckpointControl, DeviceCatalogObserver, DeviceControlFactory,
@@ -204,6 +203,8 @@ mod prelude {
 	reason = "state types in this module and server::tests (`use super::*`) share the prelude; \
 	          most names are used by only one of them"
 )]
+use omp_contract::posture::ApprovalMode;
+use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 use prelude::*;
 
 mod connection;

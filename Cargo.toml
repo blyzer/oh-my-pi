@@ -181,6 +181,7 @@ omp-cache = { path = "crates/cache", version = "2.0.0" }
 omp-observability = { path = "crates/observability", version = "2.0.0" }
 omp-tool = { path = "crates/tool", version = "2.0.0" }
 omp-tools = { path = "crates/tools", version = "2.0.0", default-features = false }
+omp-tool-settings = { path = "crates/tool-settings", version = "2.0.0" }
 omp-tui = { path = "crates/tui", version = "2.0.0" }
 omp-vocab = { path = "crates/vocab", version = "2.0.0" }
 omp-vcs = { path = "crates/vcs", version = "2.0.0" }

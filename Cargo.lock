@@ -7930,6 +7930,7 @@ dependencies = [
  "omp-shell-builtins",
  "omp-ssh",
  "omp-tool",
+ "omp-tool-settings",
  "omp-tools",
  "omp-tui",
  "omp-vcs",
@@ -8381,6 +8382,7 @@ dependencies = [
  "omp-session",
  "omp-ssh",
  "omp-tool",
+ "omp-tool-settings",
  "omp-tools",
  "omp-tui",
  "omp-vcs",
@@ -8580,6 +8582,7 @@ dependencies = [
  "omp-shell-builtins",
  "omp-ssh",
  "omp-tool",
+ "omp-tool-settings",
  "omp-tools",
  "omp-vcs",
  "omp-walker",
@@ -9305,6 +9308,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "omp-tool-settings"
+version = "2.0.0"
+dependencies = [
+ "omp-cache",
+ "omp-con",
+ "omp-contract",
+ "omp-core",
+ "omp-ext",
+ "omp-tool",
+ "omp-tools",
+ "serde",
 ]
 
 [[package]]

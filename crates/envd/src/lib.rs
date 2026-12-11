@@ -116,7 +116,8 @@ mod tool_document;
 mod tool_lsp;
 mod tool_read_sources;
 mod tool_search;
-pub mod tool_settings;
+#[cfg(all(test, feature = "cap-computer"))]
+mod tool_settings_computer_tests;
 /// Shell-tool execution, managed process sessions, and shell URI resolution.
 pub mod tool_shell;
 pub mod tool_url;
@@ -173,7 +174,7 @@ use nix::{
 };
 use omp_ai::auth::AuthControlHandle;
 use omp_con::Ctx;
-use omp_contract::KernelSender;
+use omp_contract::{KernelSender, posture::ApprovalMode};
 use omp_core::{Str, Ulid, sf};
 use omp_env::{
 	AcpRequest, DialedPipe, EnvClient, EnvConnector, FramePipe, PartitionedEnvTransport,
@@ -215,10 +216,7 @@ pub use tools::{
 	RegistryBridges, RegistryControlFactory, SearchInference, TelemetryUpload,
 };
 
-use self::{
-	tool_settings::ApprovalMode,
-	worker::{ExtHostConfig, ExtHostSpec},
-};
+use self::worker::{ExtHostConfig, ExtHostSpec};
 use crate::eval::{BridgeHostError, ParentSessionHost};
 
 omp_con::var! {

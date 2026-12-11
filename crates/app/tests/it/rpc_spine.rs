@@ -993,7 +993,7 @@ async fn rpc_bash_runs_in_the_environment_session_shell() {
 async fn rpc_bash_is_refused_by_environment_policy() {
 	let temp = tempfile::tempdir().expect("tempdir");
 	let con = omp_con::Ctx::new();
-	omp_envd::tool_settings::SV_TOOLS_APPROVAL
+	omp_tool_settings::SV_TOOLS_APPROVAL
 		.set(
 			&con,
 			omp_con::Kv(vec![(Str::new_static("bash"), omp_con::Value::Str(Str::new_static("deny")))]),
@@ -1089,7 +1089,7 @@ async fn rpc_abort_bash_cancels_the_running_command() {
 async fn rpc_reports_a_downgraded_default_yolo_once() {
 	let temp = tempfile::tempdir().expect("tempdir");
 	let con = omp_con::Ctx::new();
-	omp_envd::tool_settings::SV_TOOLS_APPROVAL
+	omp_tool_settings::SV_TOOLS_APPROVAL
 		.set(
 			&con,
 			omp_con::Kv(vec![(

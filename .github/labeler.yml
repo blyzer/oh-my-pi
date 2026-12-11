@@ -54,6 +54,7 @@ area/tools:
       - any-glob-to-any-file:
           - 'crates/tool/**'
           - 'crates/tools/**'
+          - 'crates/tool-settings/**'
           - 'crates/roster-probe/**'
           - 'crates/edit/**'
           - 'crates/ast/**'
