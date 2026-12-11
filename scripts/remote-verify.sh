@@ -102,6 +102,9 @@ if ! git rev-parse --verify --quiet "refs/heads/$default_branch" >/dev/null; the
         "+refs/heads/$default_branch:refs/heads/$default_branch"
 fi
 
+# `bb remote` splits an --env value at commas, so the helper escapes them (see remote-verify-env.sh).
+just_args_env=$(scripts/remote-verify-env.sh "$@")
+
 # The key stays out of argv (visible in `ps`): bb reads BUILDBUDDY_API_KEY, exported above, from
 # its environment (ADR 0040, Findings 4).
 args=(
@@ -114,7 +117,7 @@ args=(
     --runner_exec_properties=remote-snapshot-save-policy=none-available
     --runner_exec_properties=snapshot-read-policy=local-first
     --timeout=60m
-    "--env=OMP_REMOTE_JUST_ARGS=$*"
+    "$just_args_env"
     "--env=OMP_REMOTE_HEAD_COMMIT=$(git rev-parse HEAD)"
     "--env=OMP_REMOTE_HEAD_DIRTY=$(git status --porcelain | wc -l | tr -d ' ')"
 )
