@@ -408,7 +408,7 @@ impl EnvdError {
 		Self::Document(cause.into())
 	}
 
-	/// Creates a state-authority error, keeping the typed cause as its source.
+	/// Creates a state-authority error from its typed cause.
 	pub(crate) fn state(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
 		Self::State(Box::new(cause))
 	}
