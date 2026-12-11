@@ -10,7 +10,7 @@ pub enum EnvdError {
 	Io(#[from] io::Error),
 	/// The document authority could not be connected or verified.
 	#[error("document authority failed: {0}")]
-	Document(Str),
+	Document(DocumentAuthorityFault),
 	/// The canonical workspace could not be opened.
 	#[error("workspace host failed: {0}")]
 	Workspace(WorkspaceFault),
@@ -348,6 +348,29 @@ pub enum WorkspaceFault {
 	Operation(#[from] WorkspaceOperationError),
 }
 
+/// Why the document authority could not be connected or verified.
+#[derive(Debug, Error)]
+pub enum DocumentAuthorityFault {
+	/// The document host connection or protocol failed.
+	#[error(transparent)]
+	Client(#[from] DocumentError),
+	/// The embedded document server failed.
+	#[error(transparent)]
+	Server(#[from] crate::docserver::Error),
+	/// The standalone document daemon failed.
+	#[error(transparent)]
+	Daemon(#[from] crate::docserver::daemon::Error),
+	/// The authority hello carried an empty workspace id.
+	#[error("document authority hello has an empty workspace id")]
+	EmptyWorkspaceId,
+	/// The authority hello carried an empty server epoch.
+	#[error("document authority hello has an empty server epoch")]
+	EmptyServerEpoch,
+	/// The authority serves a different root than the environment.
+	#[error("document authority root does not match environment root")]
+	RootMismatch,
+}
+
 /// Why the embedded eval runtime could not be composed.
 #[derive(Debug, Error)]
 pub enum EvalFault {
@@ -380,10 +403,9 @@ impl EnvdError {
 		Self::EditDialect(cause.into())
 	}
 
-	/// Creates a document-authority error, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn document(cause: impl std::fmt::Display) -> Self {
-		Self::Document(sf!("{cause}"))
+	/// Creates a document-authority error from its typed cause.
+	pub(crate) fn document(cause: impl Into<DocumentAuthorityFault>) -> Self {
+		Self::Document(cause.into())
 	}
 
 	/// Creates a state-authority error, keeping the typed cause as its source.
@@ -399,7 +421,7 @@ impl EnvdError {
 
 impl From<DocumentError> for EnvdError {
 	fn from(error: DocumentError) -> Self {
-		Self::Document(Str::from(error.to_string()))
+		Self::Document(DocumentAuthorityFault::Client(error))
 	}
 }
 

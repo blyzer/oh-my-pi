@@ -193,8 +193,8 @@ pub use presence::PresenceError;
 /// active Agent session.
 pub use server::AgentControlBinding;
 pub use server::{
-	BlobFault, EditDialectFault, EnvServer, EnvdError, EvalFault, ExtensionDataBinding,
-	WorkerDeclarationFault, WorkspaceFault, document_user_config_root,
+	BlobFault, DocumentAuthorityFault, EditDialectFault, EnvServer, EnvdError, EvalFault,
+	ExtensionDataBinding, WorkerDeclarationFault, WorkspaceFault, document_user_config_root,
 };
 pub use site::validate_trusted_module;
 #[cfg(unix)]

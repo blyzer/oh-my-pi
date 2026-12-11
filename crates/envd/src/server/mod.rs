@@ -223,7 +223,8 @@ use diagnostics::LateDiagnosticsBatcher;
 #[cfg(all(test, unix))]
 use dispatch::requires_environment_host;
 pub use error::{
-	BlobFault, EditDialectFault, EnvdError, EvalFault, WorkerDeclarationFault, WorkspaceFault,
+	BlobFault, DocumentAuthorityFault, EditDialectFault, EnvdError, EvalFault,
+	WorkerDeclarationFault, WorkspaceFault,
 };
 #[cfg(all(test, unix))]
 use forward::{

@@ -2396,7 +2396,7 @@ async fn a_stale_owner_of_another_root_or_trust_is_refused_without_a_drain_wait(
 
 		if foreign_root {
 			assert!(
-				matches!(&refused, EnvdError::Document(message) if message.as_str().contains("root does not match")),
+				matches!(&refused, EnvdError::Document(message) if message.to_string().contains("root does not match")),
 				"unexpected refusal: {refused}"
 			);
 		} else {
@@ -2568,7 +2568,7 @@ async fn a_project_root_reached_through_a_symlink_is_the_same_root_as_its_target
 	.err()
 	.expect("a foreign root through a symlink was joined");
 	assert!(
-		matches!(&refused, EnvdError::Document(message) if message.as_str().contains("root does not match")),
+		matches!(&refused, EnvdError::Document(message) if message.to_string().contains("root does not match")),
 		"unexpected refusal: {refused}"
 	);
 	drop(joined);
@@ -2597,7 +2597,7 @@ async fn a_document_authority_hello_without_an_identity_is_refused() {
 		let refused = validate_document_authority(project.path(), &hello, WorkspaceTrust::Untrusted)
 			.expect_err("an empty identity was admitted");
 		assert!(
-			matches!(&refused, EnvdError::Document(message) if message.as_str().contains(field)),
+			matches!(&refused, EnvdError::Document(message) if message.to_string().contains(field)),
 			"unexpected refusal: {refused}"
 		);
 	}
@@ -2632,7 +2632,7 @@ async fn a_document_authority_hello_without_an_identity_is_refused() {
 		.expect("a hello without an identity was joined");
 		fake.abort();
 		assert!(
-			matches!(&refused, EnvdError::Document(message) if message.as_str().contains(field)),
+			matches!(&refused, EnvdError::Document(message) if message.to_string().contains(field)),
 			"unexpected refusal: {refused}"
 		);
 	}
