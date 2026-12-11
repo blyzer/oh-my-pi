@@ -1078,9 +1078,10 @@ mod tests {
 
 	use super::{
 		FilterMode, RelayChildFailure, RelayStage, at, compile_filter, compile_relay_filter,
-		configure_relay_process, read_program, relay_ready_pipe, wait_for_relay_ready, write_program,
+		configure_relay_process, read_program, relay_launch_error, relay_ready_pipe,
+		wait_for_relay_ready, write_program,
 	};
-	use crate::{Backend, NetworkMode, SandboxError, SandboxOperation, SandboxSpec};
+	use crate::{Backend, ErrorChain, NetworkMode, SandboxError, SandboxOperation, SandboxSpec};
 
 	#[test]
 	fn strict_filter_serializes_as_a_larger_deny_program() {
@@ -1198,6 +1199,19 @@ mod tests {
 				.is_none()
 		);
 		assert_eq!(error.to_string(), "scoped relay initialization failed");
+	}
+
+	#[test]
+	fn relay_failure_stage_and_os_error_appear_in_the_printed_error() {
+		let (ready, mut child_ready) = relay_ready_pipe().expect("readiness pipe");
+		RelayChildFailure::new(RelayStage::BindListener, Some(libc::EADDRINUSE))
+			.report(&mut child_ready);
+		let error = wait_for_relay_ready(ready).expect_err("a failure marker is not readiness");
+
+		// What every child-entry dispatch site prints for the error it receives.
+		let printed = ErrorChain(&relay_launch_error(error)).to_string();
+		assert!(printed.contains("binding the relay listener"), "stage missing from {printed:?}");
+		assert!(printed.contains("os error 98"), "errno missing from {printed:?}");
 	}
 
 	#[test]

@@ -16,9 +16,10 @@ static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
 			.is_some_and(|arg| arg == omp_sandbox::HIDDEN_CHILD_ARG)
 		{
 			match omp_sandbox::run_child_entry() {
-				Ok(()) => std::process::exit(0),
+				// A successful child entry execs and never returns.
+				Ok(()) => std::process::exit(1),
 				Err(error) => {
-					eprintln!("app test sandbox child: {error}");
+					eprintln!("app test sandbox child: {}", omp_sandbox::ErrorChain(&error));
 					std::process::exit(1);
 				},
 			}
