@@ -53,8 +53,8 @@ Primary implementation: `crates/envd/src/report_issue.rs`, mounted through
 `crates/envd/src/tools.rs` and documented by `crates/tools/src/device.rs`. `report_issue@1` records
 an exact session, device path, canonical revision, and bounded structured verdict in the redacted
 local issue store; typed results state that delivery requires a separate user-owned consent action.
-The consent-fenced delivery worker is `crates/driver/src/telemetry_upload.rs`. Gap: report-store
-misattribution filtering is not proved.
+The consent-fenced delivery worker is `crates/driver/src/telemetry_upload.rs`. Advisory labels R1 and
+`suspect:external` (R2) are in `crates/cache/src/autoqa_labels.rs`; the rest of misattribution filtering is not proved.
 
 ## References
 
