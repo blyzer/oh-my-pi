@@ -174,9 +174,10 @@ remote-live-delegated-tests:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
-# Print every nextest result so remote test evidence includes its Summary line.
+# Print every nextest result so remote test evidence includes its Summary line. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first (the same line as `remote-live-bubblewrap`): without it the Bubblewrap probe fails the P9 proofs in `omp-e2e`.
 [group('remote')]
 remote-plain-test pkg:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Same as remote-plain-test with a feature set, for opt-in capabilities such as cap-shell-archive.
@@ -466,6 +467,7 @@ e2e-p9:
         --test p9_hook_data_authority \
         --test p9_continuation_grants \
         --test p9_extension_isolation \
+        --test p9_hot_reload_devices \
         --test p9_credential_placement \
         --test p9_delegated_route \
         --test p9_exec_profile_routing \
@@ -637,7 +639,7 @@ remote-live-bubblewrap:
 remote-p9-linux-gates:
     #!/usr/bin/env bash
     set -euo pipefail
-    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_exec_profile_routing --test p9_continuation_grants)
+    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_exec_profile_routing --test p9_continuation_grants --test p9_hot_reload_devices)
     run() { NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --locked --no-fail-fast --no-capture --status-level all --final-status-level all "${gates[@]}" 2>&1; }
     command -v bwrap >/dev/null 2>&1 || { sudo -n apt-get update -qq; sudo -n apt-get install -y -qq bubblewrap; }
     echo "== bubblewrap path points nowhere: every proof must fail =="
