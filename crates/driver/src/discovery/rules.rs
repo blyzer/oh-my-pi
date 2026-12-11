@@ -147,26 +147,98 @@ pub struct ContextFiles {
 	pub warnings: Vec<Warning>,
 }
 
+/// A user-level context root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UserRoot {
+	/// The configuration root.
+	Config,
+	/// The home directory.
+	Home,
+}
+
+/// A user-level context candidate. The capability admits one user context
+/// file, so the first present provider owns the scope.
+#[derive(Clone, Copy, Debug)]
+struct UserContextSource {
+	provider: &'static str,
+	root:     UserRoot,
+	relative: &'static str,
+}
+
+/// The walk-up depths a project context candidate may claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContextDepth {
+	/// The directory holding the nearest `.omp` directory only.
+	NearestOmp,
+	/// The active project root only.
+	ProjectRoot,
+	/// Every walk-up directory.
+	Every,
+}
+
+/// A project context candidate. One file per depth: the first provider that
+/// may claim the depth and holds content wins it.
+#[derive(Clone, Copy, Debug)]
+struct ProjectContextSource {
+	provider: &'static str,
+	relative: &'static str,
+	depth:    ContextDepth,
+}
+
+/// User context candidates in provider-priority order.
+const USER_CONTEXT_SOURCES: [UserContextSource; 5] = [
+	UserContextSource {
+		provider: "native",
+		root:     UserRoot::Config,
+		relative: "agent/AGENTS.md",
+	},
+	UserContextSource {
+		provider: "claude",
+		root:     UserRoot::Home,
+		relative: ".claude/CLAUDE.md",
+	},
+	UserContextSource { provider: "codex", root: UserRoot::Home, relative: ".codex/AGENTS.md" },
+	UserContextSource {
+		provider: "gemini",
+		root:     UserRoot::Home,
+		relative: ".gemini/GEMINI.md",
+	},
+	UserContextSource {
+		provider: "opencode",
+		root:     UserRoot::Home,
+		relative: ".config/opencode/AGENTS.md",
+	},
+];
+
 /// Project context candidates in provider-priority order. Native context is
 /// admitted from the nearest `.omp` root, Claude/Gemini only from the active
 /// project root, and the standalone files walk every project depth.
-const PROJECT_CONTEXT_PROVIDERS: [(&str, &str); 5] = [
-	("native", ".omp/AGENTS.md"),
-	("claude", ".claude/CLAUDE.md"),
-	("gemini", ".gemini/GEMINI.md"),
-	("agents-md", "AGENTS.md"),
-	("claude-md", "CLAUDE.md"),
-];
-
-/// User context candidates in provider-priority order. The capability admits
-/// one user context file, so a higher-priority ecosystem owns the scope even
-/// when lower-priority files also exist.
-const USER_CONTEXT_PROVIDERS: [(&str, &str); 5] = [
-	("native", "agent/AGENTS.md"),
-	("claude", ".claude/CLAUDE.md"),
-	("codex", ".codex/AGENTS.md"),
-	("gemini", ".gemini/GEMINI.md"),
-	("opencode", ".config/opencode/AGENTS.md"),
+const PROJECT_CONTEXT_SOURCES: [ProjectContextSource; 5] = [
+	ProjectContextSource {
+		provider: "native",
+		relative: ".omp/AGENTS.md",
+		depth:    ContextDepth::NearestOmp,
+	},
+	ProjectContextSource {
+		provider: "claude",
+		relative: ".claude/CLAUDE.md",
+		depth:    ContextDepth::ProjectRoot,
+	},
+	ProjectContextSource {
+		provider: "gemini",
+		relative: ".gemini/GEMINI.md",
+		depth:    ContextDepth::ProjectRoot,
+	},
+	ProjectContextSource {
+		provider: "agents-md",
+		relative: "AGENTS.md",
+		depth:    ContextDepth::Every,
+	},
+	ProjectContextSource {
+		provider: "claude-md",
+		relative: "CLAUDE.md",
+		depth:    ContextDepth::Every,
+	},
 ];
 
 impl ContextFiles {
@@ -174,11 +246,10 @@ impl ContextFiles {
 	#[must_use]
 	pub fn discover(project_root: &Path, home: &Path, config_root: &Path) -> Self {
 		let mut out = Self::default();
-		for (provider, relative) in USER_CONTEXT_PROVIDERS {
-			let path = if provider == "native" {
-				config_root.join(relative)
-			} else {
-				home.join(relative)
+		for source in USER_CONTEXT_SOURCES {
+			let path = match source.root {
+				UserRoot::Config => config_root.join(source.relative),
+				UserRoot::Home => home.join(source.relative),
 			};
 			let Some(content) = read_non_empty(&path, Containment::Unconfined, &mut out.warnings)
 			else {
@@ -189,26 +260,27 @@ impl ContextFiles {
 				content,
 				level: Level::User,
 				depth: 0,
-				provider: Str::new_static(provider),
+				provider: Str::new_static(source.provider),
 			});
 			break;
 		}
 		let mut project = Vec::new();
 		let repo_root = containment_root(project_root);
 		let ancestors = walk_up(project_root, home);
-		// `.omp/AGENTS.md` is read from the
-		// nearest `.omp/` directory only; the standalone files walk every
-		// level.
+		// `.omp/AGENTS.md` is read from the nearest `.omp/` directory only; the
+		// standalone files walk every level.
 		let nearest_config = ancestors.iter().position(|dir| dir.join(".omp").is_dir());
 		for (depth, dir) in ancestors.iter().enumerate() {
-			for (provider, relative) in PROJECT_CONTEXT_PROVIDERS {
-				if provider == "native" && nearest_config != Some(depth) {
+			for source in PROJECT_CONTEXT_SOURCES {
+				let admitted = match source.depth {
+					ContextDepth::NearestOmp => nearest_config == Some(depth),
+					ContextDepth::ProjectRoot => depth == 0,
+					ContextDepth::Every => true,
+				};
+				if !admitted {
 					continue;
 				}
-				if matches!(provider, "claude" | "gemini") && depth != 0 {
-					continue;
-				}
-				let path = dir.join(relative);
+				let path = dir.join(source.relative);
 				let containment = project_containment(&path, repo_root);
 				let Some(content) = read_non_empty(&path, containment, &mut out.warnings) else {
 					continue;
@@ -218,9 +290,8 @@ impl ContextFiles {
 					content,
 					level: Level::Project,
 					depth,
-					provider: Str::new_static(provider),
+					provider: Str::new_static(source.provider),
 				});
-				// One file per depth: the first provider to claim it wins.
 				break;
 			}
 		}
@@ -365,9 +436,8 @@ pub struct ActiveRules {
 }
 
 impl ActiveRules {
-	/// Discovers rules for `project_root` from the native, agents, installed
-	/// marketplace plugin (`rules/` of each enabled Claude-layout install),
-	/// cursor, windsurf, and cline providers in priority order.
+	/// Discovers rules for `project_root` from every provider in
+	/// [`RULE_SOURCES`], in that order. A name collision keeps the earlier rule.
 	#[must_use]
 	pub fn discover(
 		project_root: &Path,
@@ -393,171 +463,24 @@ impl ActiveRules {
 		let mut warnings = Vec::new();
 		let repo_root = containment_root(project_root);
 		let ancestors = walk_up(project_root, home);
-		let nearest_config = ancestors
+		let nearest_omp = ancestors
 			.iter()
 			.map(|dir| dir.join(".omp"))
 			.find(|dir| dir.is_dir());
-
-		// native (100): project `.omp/rules`, user `agent/rules`, sticky RULES.md.
-		if let Some(config) = &nearest_config {
-			for rule in rules_in_dir(
-				&config.join("rules"),
-				"native",
-				Level::Project,
-				&["md", "mdc"],
-				&mut warnings,
-			) {
-				admit(rule, &mut warnings);
-			}
-		}
-		for rule in rules_in_dir(
-			&config_root.join("agent/rules"),
-			"native",
-			Level::User,
-			&["md", "mdc"],
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		if let Some(rule) = whole_file_rule(
-			&config_root.join("agent/RULES.md"),
-			Containment::Unconfined,
-			"RULES",
-			"native",
-			Level::User,
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		if let Some(config) = &nearest_config {
-			let rules_file = config.join("RULES.md");
-			if let Some(rule) = whole_file_rule(
-				&rules_file,
-				project_containment(&rules_file, repo_root),
-				"RULES@project",
-				"native",
-				Level::Project,
-				&mut warnings,
-			) {
-				admit(rule, &mut warnings);
-			}
-		}
-		// agents: `.agent/rules` and `.agents/rules` (project walk-up + home).
-		for dir in &ancestors {
-			for name in [".agent/rules", ".agents/rules"] {
-				for rule in rules_in_dir(
-					&dir.join(name),
-					"agents",
-					Level::Project,
-					&["md", "mdc"],
-					&mut warnings,
-				) {
+		let roots = RuleRoots {
+			project_root,
+			home,
+			config_root,
+			ancestors: &ancestors,
+			nearest_omp: nearest_omp.as_deref(),
+		};
+		for source in RULE_SOURCES {
+			for (target, level) in source.targets(&roots, plugins) {
+				for rule in
+					admit_target(&target, source.provider, level, source.shape, repo_root, &mut warnings)
+				{
 					admit(rule, &mut warnings);
 				}
-			}
-		}
-		for name in [".agent/rules", ".agents/rules"] {
-			for rule in
-				rules_in_dir(&home.join(name), "agents", Level::User, &["md", "mdc"], &mut warnings)
-			{
-				admit(rule, &mut warnings);
-			}
-		}
-		// claude-plugins: installed marketplace plugins, project installs first.
-		for plugin in &plugins.plugins {
-			let Some(dir) = plugin
-				.claude_components()
-				.and_then(|components| components.rules.as_deref())
-			else {
-				continue;
-			};
-			let level = match plugin.scope {
-				PluginScope::Project => Level::Project,
-				PluginScope::User => Level::User,
-			};
-			for rule in rules_in_dir(dir, "claude-plugins", level, &["md", "mdc"], &mut warnings) {
-				admit(rule, &mut warnings);
-			}
-		}
-		// cursor: user rules precede project rules within the provider, then
-		// the legacy project `.cursorrules` file.
-		for rule in rules_in_dir(
-			&home.join(".cursor/rules"),
-			"cursor",
-			Level::User,
-			&["mdc", "md"],
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		for rule in rules_in_dir(
-			&project_root.join(".cursor/rules"),
-			"cursor",
-			Level::Project,
-			&["mdc", "md"],
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		if let Some(rule) = whole_file_rule(
-			&project_root.join(".cursorrules"),
-			Containment::Within(repo_root),
-			"cursorrules",
-			"cursor",
-			Level::Project,
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		// windsurf: user memories precede project rules within the provider.
-		if let Some(rule) = whole_file_rule(
-			&home.join(".codeium/windsurf/memories/global_rules.md"),
-			Containment::Unconfined,
-			"global_rules",
-			"windsurf",
-			Level::User,
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		for rule in rules_in_dir(
-			&project_root.join(".windsurf/rules"),
-			"windsurf",
-			Level::Project,
-			&["md"],
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		if let Some(rule) = whole_file_rule(
-			&project_root.join(".windsurfrules"),
-			Containment::Within(repo_root),
-			"windsurfrules",
-			"windsurf",
-			Level::Project,
-			&mut warnings,
-		) {
-			admit(rule, &mut warnings);
-		}
-		// cline: `.clinerules` file or directory, nearest ancestor.
-		if let Some(found) = ancestors
-			.iter()
-			.map(|dir| dir.join(".clinerules"))
-			.find(|path| path.exists())
-		{
-			if found.is_dir() {
-				for rule in rules_in_dir(&found, "cline", Level::Project, &["md"], &mut warnings) {
-					admit(rule, &mut warnings);
-				}
-			} else if let Some(rule) = whole_file_rule(
-				&found,
-				project_containment(&found, repo_root),
-				"clinerules",
-				"cline",
-				Level::Project,
-				&mut warnings,
-			) {
-				admit(rule, &mut warnings);
 			}
 		}
 		out.warnings = warnings;
@@ -1007,6 +930,307 @@ fn load_rule(
 		provider: Str::new_static(provider),
 		level,
 	})
+}
+
+/// Where a rule source's paths are anchored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Anchor {
+	/// The configuration root.
+	Config,
+	/// The home directory.
+	Home,
+	/// The active project root.
+	Project,
+	/// The `.omp` directory of the nearest walk-up directory that has one.
+	NearestOmp,
+	/// Every walk-up directory, nearest first; each path under each.
+	Ancestors,
+	/// The nearest walk-up directory where the first path exists.
+	NearestAncestor,
+	/// Each enabled installed plugin's `rules/` directory, at its own scope.
+	InstalledPlugins,
+}
+
+/// Which containment a whole-file rule must satisfy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileContainment {
+	/// Any location: the user-level files the home directory owns.
+	Unconfined,
+	/// Inside the repository root.
+	Repository,
+	/// Inside the repository root, or inside the directory that holds a file
+	/// outside it ([`project_containment`]).
+	RepositoryOrOwnDir,
+}
+
+impl FileContainment {
+	fn for_path<'a>(self, file: &'a Path, repo_root: &'a Path) -> Containment<'a> {
+		match self {
+			Self::Unconfined => Containment::Unconfined,
+			Self::Repository => Containment::Within(repo_root),
+			Self::RepositoryOrOwnDir => project_containment(file, repo_root),
+		}
+	}
+}
+
+/// What one rule source reads at each resolved target.
+#[derive(Clone, Copy, Debug)]
+enum RuleShape {
+	/// The rule files directly below the directory, by extension.
+	Dir { extensions: &'static [&'static str] },
+	/// One whole file as one rule named `name`.
+	File { name: &'static str, containment: FileContainment },
+	/// A rule directory, or one whole file when the target is not a directory.
+	DirOrFile {
+		extensions:  &'static [&'static str],
+		name:        &'static str,
+		containment: FileContainment,
+	},
+}
+
+/// One provider's rule source: where it anchors, which paths, and what it
+/// reads.
+#[derive(Clone, Copy, Debug)]
+struct RuleSource {
+	provider: &'static str,
+	anchor:   Anchor,
+	paths:    &'static [&'static str],
+	level:    Level,
+	shape:    RuleShape,
+}
+
+/// Markdown rule files: `.md` and `.mdc`.
+const MARKDOWN_RULES: &[&str] = &["md", "mdc"];
+/// Cursor rule files; `.mdc` first, as Cursor lists them.
+const CURSOR_RULES: &[&str] = &["mdc", "md"];
+
+/// Rule providers in precedence order (ADR 0046 item 5). The table order is
+/// the discovery order; a name collision keeps the earlier row.
+const RULE_SOURCES: [RuleSource; 14] = [
+	RuleSource {
+		provider: "native",
+		anchor:   Anchor::NearestOmp,
+		paths:    &["rules"],
+		level:    Level::Project,
+		shape:    RuleShape::Dir { extensions: MARKDOWN_RULES },
+	},
+	RuleSource {
+		provider: "native",
+		anchor:   Anchor::Config,
+		paths:    &["agent/rules"],
+		level:    Level::User,
+		shape:    RuleShape::Dir { extensions: MARKDOWN_RULES },
+	},
+	RuleSource {
+		provider: "native",
+		anchor:   Anchor::Config,
+		paths:    &["agent/RULES.md"],
+		level:    Level::User,
+		shape:    RuleShape::File { name: "RULES", containment: FileContainment::Unconfined },
+	},
+	RuleSource {
+		provider: "native",
+		anchor:   Anchor::NearestOmp,
+		paths:    &["RULES.md"],
+		level:    Level::Project,
+		shape:    RuleShape::File {
+			name:        "RULES@project",
+			containment: FileContainment::RepositoryOrOwnDir,
+		},
+	},
+	RuleSource {
+		provider: "agents",
+		anchor:   Anchor::Ancestors,
+		paths:    &[".agent/rules", ".agents/rules"],
+		level:    Level::Project,
+		shape:    RuleShape::Dir { extensions: MARKDOWN_RULES },
+	},
+	RuleSource {
+		provider: "agents",
+		anchor:   Anchor::Home,
+		paths:    &[".agent/rules", ".agents/rules"],
+		level:    Level::User,
+		shape:    RuleShape::Dir { extensions: MARKDOWN_RULES },
+	},
+	RuleSource {
+		provider: "claude-plugins",
+		anchor:   Anchor::InstalledPlugins,
+		paths:    &[],
+		level:    Level::User,
+		shape:    RuleShape::Dir { extensions: MARKDOWN_RULES },
+	},
+	RuleSource {
+		provider: "cursor",
+		anchor:   Anchor::Home,
+		paths:    &[".cursor/rules"],
+		level:    Level::User,
+		shape:    RuleShape::Dir { extensions: CURSOR_RULES },
+	},
+	RuleSource {
+		provider: "cursor",
+		anchor:   Anchor::Project,
+		paths:    &[".cursor/rules"],
+		level:    Level::Project,
+		shape:    RuleShape::Dir { extensions: CURSOR_RULES },
+	},
+	RuleSource {
+		provider: "cursor",
+		anchor:   Anchor::Project,
+		paths:    &[".cursorrules"],
+		level:    Level::Project,
+		shape:    RuleShape::File {
+			name:        "cursorrules",
+			containment: FileContainment::Repository,
+		},
+	},
+	RuleSource {
+		provider: "windsurf",
+		anchor:   Anchor::Home,
+		paths:    &[".codeium/windsurf/memories/global_rules.md"],
+		level:    Level::User,
+		shape:    RuleShape::File {
+			name:        "global_rules",
+			containment: FileContainment::Unconfined,
+		},
+	},
+	RuleSource {
+		provider: "windsurf",
+		anchor:   Anchor::Project,
+		paths:    &[".windsurf/rules"],
+		level:    Level::Project,
+		shape:    RuleShape::Dir { extensions: &["md"] },
+	},
+	RuleSource {
+		provider: "windsurf",
+		anchor:   Anchor::Project,
+		paths:    &[".windsurfrules"],
+		level:    Level::Project,
+		shape:    RuleShape::File {
+			name:        "windsurfrules",
+			containment: FileContainment::Repository,
+		},
+	},
+	RuleSource {
+		provider: "cline",
+		anchor:   Anchor::NearestAncestor,
+		paths:    &[".clinerules"],
+		level:    Level::Project,
+		shape:    RuleShape::DirOrFile {
+			extensions:  &["md"],
+			name:        "clinerules",
+			containment: FileContainment::RepositoryOrOwnDir,
+		},
+	},
+];
+
+/// The directories a rule source may anchor to, resolved once per discovery.
+struct RuleRoots<'a> {
+	project_root: &'a Path,
+	home:         &'a Path,
+	config_root:  &'a Path,
+	ancestors:    &'a [PathBuf],
+	nearest_omp:  Option<&'a Path>,
+}
+
+impl RuleRoots<'_> {
+	/// The anchor directories of `anchor`. `paths` selects the nearest
+	/// ancestor that holds the first of them for [`Anchor::NearestAncestor`].
+	fn anchored(&self, anchor: Anchor, paths: &[&str]) -> Vec<PathBuf> {
+		match anchor {
+			Anchor::Config => vec![self.config_root.to_path_buf()],
+			Anchor::Home => vec![self.home.to_path_buf()],
+			Anchor::Project => vec![self.project_root.to_path_buf()],
+			Anchor::NearestOmp => self
+				.nearest_omp
+				.map(Path::to_path_buf)
+				.into_iter()
+				.collect(),
+			Anchor::Ancestors => self.ancestors.to_vec(),
+			Anchor::NearestAncestor => paths
+				.first()
+				.and_then(|first| self.ancestors.iter().find(|dir| dir.join(first).exists()))
+				.cloned()
+				.into_iter()
+				.collect(),
+			// Plugin directories come from the installed registry, not a path.
+			Anchor::InstalledPlugins => Vec::new(),
+		}
+	}
+}
+
+impl RuleSource {
+	/// The `(target, level)` pairs this source reads, in order: each anchor
+	/// directory, then each path under it.
+	fn targets(self, roots: &RuleRoots<'_>, plugins: &ClaudePlugins) -> Vec<(PathBuf, Level)> {
+		if self.anchor == Anchor::InstalledPlugins {
+			return installed_plugin_rule_dirs(plugins);
+		}
+		let mut targets = Vec::new();
+		for base in roots.anchored(self.anchor, self.paths) {
+			for relative in self.paths {
+				targets.push((base.join(relative), self.level));
+			}
+		}
+		targets
+	}
+}
+
+/// The `rules/` directory of every enabled installed plugin, at its scope.
+fn installed_plugin_rule_dirs(plugins: &ClaudePlugins) -> Vec<(PathBuf, Level)> {
+	plugins
+		.plugins
+		.iter()
+		.filter_map(|plugin| {
+			let dir = plugin
+				.claude_components()
+				.and_then(|components| components.rules.as_deref())?;
+			let level = match plugin.scope {
+				PluginScope::Project => Level::Project,
+				PluginScope::User => Level::User,
+			};
+			Some((dir.to_path_buf(), level))
+		})
+		.collect()
+}
+
+/// The rules one target yields: a directory's rule files, or one whole file.
+fn admit_target(
+	target: &Path,
+	provider: &'static str,
+	level: Level,
+	shape: RuleShape,
+	repo_root: &Path,
+	warnings: &mut Vec<Warning>,
+) -> Vec<Rule> {
+	match shape {
+		RuleShape::Dir { extensions } => rules_in_dir(target, provider, level, extensions, warnings),
+		RuleShape::File { name, containment } => whole_file_rule(
+			target,
+			containment.for_path(target, repo_root),
+			name,
+			provider,
+			level,
+			warnings,
+		)
+		.into_iter()
+		.collect(),
+		RuleShape::DirOrFile { extensions, name, containment } => {
+			if target.is_dir() {
+				rules_in_dir(target, provider, level, extensions, warnings)
+			} else {
+				whole_file_rule(
+					target,
+					containment.for_path(target, repo_root),
+					name,
+					provider,
+					level,
+					warnings,
+				)
+				.into_iter()
+				.collect()
+			}
+		},
+	}
 }
 
 /// Rules from the files directly below `dir` with one of `extensions`, in
