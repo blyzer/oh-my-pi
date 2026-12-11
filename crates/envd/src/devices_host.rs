@@ -1264,6 +1264,49 @@ mod tests {
 		assert_eq!(sandboxed.load(Ordering::Relaxed), 1);
 	}
 
+	/// The `config` device is list-only from Eval and `InvokeTool` (ADR 0058 C1
+	/// P1-5, owner option A), but `dyn` reaches a native leaf through the
+	/// registry and must still run it. This is the route the model uses.
+	#[tokio::test]
+	async fn the_list_only_config_device_still_runs_through_dyn() {
+		let scratch = tempfile::tempdir().expect("scratch");
+		let ctx = Arc::new(omp_con::Ctx::new());
+		omp_tools::settings::SV_CONFIG_DEVICE_ENABLED
+			.set(&ctx, true)
+			.expect("enable the config device");
+		let mut registry = Registry::new();
+		registry
+			.register(
+				omp_tools::config_device::tool(Arc::clone(&ctx), |text: &str| text.to_owned()),
+				Presentation::Device,
+				Claims {
+					precedence: Precedence::ENHANCEMENT,
+					claimant:   sf!("omp/core"),
+					replaces:   None,
+				},
+			)
+			.expect("register the config device");
+		let (host, _registry) =
+			dyn_host_over(scratch.path(), registry, admission(ApprovalMode::Yolo));
+		let output = host
+			.call_issued(
+				"config",
+				json!({"name": "sv_config_device_enabled"}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+			)
+			.await
+			.expect("the config device runs through dyn");
+		let DynOutput::Text(text) = output.output else {
+			panic!("the config device did not render text through dyn");
+		};
+		assert!(
+			text.as_str().contains("sv_config_device_enabled"),
+			"unexpected config output through dyn: {}",
+			text.as_str()
+		);
+	}
+
 	fn admission(mode: ApprovalMode) -> DynamicAdmission {
 		DynamicAdmission::new(
 			crate::admission::ConfiguredApproval {
