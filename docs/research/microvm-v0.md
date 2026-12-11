@@ -129,6 +129,25 @@ Gates that apply to any adapter keep their D5 numbers as proposals. Gates that d
 
 Conditions for any run on this Mac (D5, unchanged): the Mac is not the CI Mac while a CI job is running; no oh-my-pi runner job is active; load below 8. Build and download steps need owner approval first.
 
+## Apple `container` adapter: first measurements (2026-12-11; one run, not ratified)
+
+Host: this M1 Pro Mac (macOS 27.2, arm64), no `/dev/kvm`. Apple `container` CLI `1.4.1` (build release, commit 9a8917c), already installed at `/usr/local/bin/container`; the newer `1.7.1` installer needs an admin password and was not installed. Image `ubuntu:24.04` (docker.io/library/ubuntu:24.04, arm64). Nothing was run against the repository; the guest ran only `uname`, `/proc/meminfo` and `nproc`.
+
+| Measurement | Result | Pass line |
+|---|---|---|
+| `container system start` | 3 s | A0 (health; version and status recorded here) |
+| Image pull, `ubuntu:24.04` (183.9 MB) | 6 s | none proposed |
+| `container run -d --cpus 2 --memory 1G` | 2 s | A2 (start; not comparable yet: no warm image defined, one sample) |
+| First `container exec` | under 1 s | A3 related only (no local exec baseline run; not a pass) |
+| Guest kernel | Linux 6.18.35 aarch64 | none (identity note only) |
+| Guest `MemTotal` | 1,127,948 kB | none (identity note only) |
+| Guest `nproc` with `--cpus 2` | 3 (unexplained) | none; a CPU-cap question for A9 |
+| Guest `/dev/kvm` | absent | expected (Q7; no nested virtualization) |
+| 4 VMs started in parallel | 4 s total | A9 related only (4 not 8 sandboxes, not 10 rounds) |
+| Host RSS per idle VM (`Virtualization.VirtualMachine` + `container-runtime-linux`) | about 190–205 MB + about 21 MB; one process showed 14 MB | A9 (idle memory per sandbox recorded); open question why one VM showed 14 MB |
+
+Limits of this run: one sample per measurement, no repeated runs, no network-control check (A7), no inference route (A8), and RSS measures touched pages, not the 1 GB guest allocation. Cleanup: all four test containers removed; `container system stop` run; the service is not running.
+
 ## What V0 still needs
 
 1. For Apple `container`: the owner ratifies or changes the pass lines above (O9); the owner approves installing Apple `container` (a user-installed tool) and the version to pin; the warm image and the A8 route are defined.
