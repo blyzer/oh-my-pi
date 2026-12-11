@@ -47,7 +47,7 @@ pub enum EnvdError {
 	/// A worker advertised a declaration that cannot have a stable registry
 	/// identity.
 	#[error("invalid worker tool declaration: {0}")]
-	WorkerDeclaration(Str),
+	WorkerDeclaration(WorkerDeclarationFault),
 	/// A worker advertised a malformed or incompatible protocol argument schema.
 	#[error("invalid worker tool declaration schema")]
 	WorkerProtocolSchema(#[from] omp_tool::ProtocolSchemaError),
@@ -151,6 +151,176 @@ pub enum EditDialectFault {
 	/// A catalog-declared revision stamp did not parse.
 	#[error(transparent)]
 	Parse(#[from] omp_tool::RevParseError),
+}
+
+/// Why a worker or prelude declaration was refused by the registry. Each
+/// variant is one refusal; the enclosing `EnvdError` adds its prefix.
+#[derive(Debug, Error)]
+pub enum WorkerDeclarationFault {
+	/// Refusal `PreludeNoDefinition`.
+	#[error("prelude helper declaration has no definition")]
+	PreludeNoDefinition,
+	/// Refusal `PreludeNoExtensionId`.
+	#[error("prelude helper declaration has no extension id")]
+	PreludeNoExtensionId,
+	/// Refusal `PreludeDeclaredByBoth`.
+	#[error("prelude helper {helper} is declared by both {first} and {owner}")]
+	PreludeDeclaredByBoth {
+		/// The `helper` fact.
+		helper: Str,
+		/// The `first` fact.
+		first:  Str,
+		/// The `owner` fact.
+		owner:  Str,
+	},
+	/// Refusal `PreludeShadowsBuiltin`.
+	#[error("prelude helper {helper} shadows a prelude builtin")]
+	PreludeShadowsBuiltin {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeDunderNamespace`.
+	#[error("prelude helper {helper} uses the reserved dunder namespace")]
+	PreludeDunderNamespace {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeInvalidName`.
+	#[error("prelude helper {helper} has an invalid name")]
+	PreludeInvalidName {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludePythonKeyword`.
+	#[error("prelude helper {helper} uses a Python keyword")]
+	PreludePythonKeyword {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeCollidesWithTool`.
+	#[error("prelude helper {helper} collides with a worker tool")]
+	PreludeCollidesWithTool {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeParamInvalidName`.
+	#[error("prelude helper {helper} parameter {parameter} has an invalid name")]
+	PreludeParamInvalidName {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamPythonKeyword`.
+	#[error("prelude helper {helper} parameter {parameter} uses a Python keyword")]
+	PreludeParamPythonKeyword {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamDuplicate`.
+	#[error("prelude helper {helper} declares parameter {parameter} more than once")]
+	PreludeParamDuplicate {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamInvalidKind`.
+	#[error("prelude helper {helper} parameter {parameter} has an invalid kind")]
+	PreludeParamInvalidKind {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamUnspecifiedKind`.
+	#[error("prelude helper {helper} parameter {parameter} has an unspecified kind")]
+	PreludeParamUnspecifiedKind {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludePositionalAfterKeywordOnly`.
+	#[error("prelude helper {helper} has a positional parameter after a keyword-only parameter")]
+	PreludePositionalAfterKeywordOnly {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeRequiredAfterDefault`.
+	#[error("prelude helper {helper} has a required positional parameter after a default")]
+	PreludeRequiredAfterDefault {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `WorkerNoDefinition`.
+	#[error("worker tool declaration has no definition")]
+	WorkerNoDefinition,
+	/// Refusal `WorkerNoExtensionId`.
+	#[error("worker tool declaration has no extension id")]
+	WorkerNoExtensionId,
+	/// Refusal `WorkerRequiresJsonSchema`.
+	#[error("worker tool definition requires a JSON Schema input")]
+	WorkerRequiresJsonSchema,
+	/// Refusal `WorkerTextualConstraint`.
+	#[error("worker textual constraints are not supported")]
+	WorkerTextualConstraint,
+	/// Refusal `WorkerJsonConstraint`.
+	#[error("worker JSON constraints are not supported")]
+	WorkerJsonConstraint,
+	/// Refusal `WorkerGrammarUnsupportedSyntax`.
+	#[error("worker grammar constraint has an unsupported syntax")]
+	WorkerGrammarUnsupportedSyntax,
+	/// Refusal `WorkerConstraintFallbackInvalid`.
+	#[error("worker constraint fallback is invalid")]
+	WorkerConstraintFallbackInvalid,
+	/// Refusal `WorkerConstraintPriorityOverflow`.
+	#[error("worker constraint priority exceeds u8")]
+	WorkerConstraintPriorityOverflow,
+	/// Refusal `WorkerExecutionModeInvalid`.
+	#[error("worker execution mode is invalid")]
+	WorkerExecutionModeInvalid,
+	/// Refusal `DynamicDeviceCatalogInstalledTwice`.
+	#[error("dynamic device catalog installed twice")]
+	DynamicDeviceCatalogInstalledTwice,
+	/// Refusal `PreludeParamJsonDefault`.
+	#[error("prelude helper {helper} parameter {parameter} has an invalid JSON default: {source}")]
+	PreludeParamJsonDefault {
+		/// The helper name.
+		helper:    Str,
+		/// The parameter name.
+		parameter: Str,
+		/// The decoding failure.
+		source:    serde_json::Error,
+	},
+	/// Refusal `PreludeParamUtf8Default`.
+	#[error("prelude helper {helper} parameter {parameter} has a non-UTF-8 default: {source}")]
+	PreludeParamUtf8Default {
+		/// The helper name.
+		helper:    Str,
+		/// The parameter name.
+		parameter: Str,
+		/// The decoding failure.
+		source:    std::str::Utf8Error,
+	},
+	/// A worker revision string is not a valid revision.
+	#[error(transparent)]
+	Revision(#[from] omp_tool::RevParseError),
+	/// A worker declared effects that do not decode.
+	#[error(transparent)]
+	Effects(#[from] omp_tool::EffectsWireError),
+	/// Two owners flatten onto the same `tool_only` slot.
+	#[error("tool_only slot {slot} is owned by both {existing_owner} and {conflicting_owner}")]
+	SlotCollision {
+		/// The flattened slot spelling.
+		slot:              Str,
+		/// The existing owner.
+		existing_owner:    Str,
+		/// The conflicting owner.
+		conflicting_owner: Str,
+	},
 }
 
 /// Why the embedded eval runtime could not be composed.

@@ -66,7 +66,7 @@ use crate::media_devices;
 #[cfg(feature = "cap-media")]
 use crate::media_tts::{SpeechConfig, SpeechPreference};
 use crate::{
-	EnvdError,
+	EnvdError, WorkerDeclarationFault,
 	admission::DynamicAdmission,
 	blobs::BlobHost,
 	devices_host::DynHost,
@@ -1221,7 +1221,7 @@ fn register_session_workers(
 				.declaration
 				.definition
 				.as_ref()
-				.ok_or_else(|| worker_declaration_error("worker tool declaration has no definition"))?;
+				.ok_or_else(|| worker_declaration_error(WorkerDeclarationFault::WorkerNoDefinition))?;
 			slots.push((Str::from(definition.name.as_str()), registration.owner.extension().clone()));
 		}
 		Some(flatten_slots(slots).map_err(slot_collision_error)?)
@@ -1245,7 +1245,11 @@ fn register_session_workers(
 				ExecutionMode::Parallel
 			},
 			Ok(WorkerExecutionMode::Sequential) => ExecutionMode::Sequential,
-			Err(_) => return Err(worker_declaration_error("worker execution mode is invalid")),
+			Err(_) => {
+				return Err(worker_declaration_error(
+					WorkerDeclarationFault::WorkerExecutionModeInvalid,
+				));
+			},
 		};
 		registry.register_worker_with_mode(
 			spec,
@@ -1825,7 +1829,9 @@ pub(crate) fn production_registry<
 	let registry = Arc::new(registry);
 	catalog
 		.install_registry(Arc::clone(&registry))
-		.map_err(|_| EnvdError::WorkerDeclaration(sf!("dynamic device catalog installed twice")))?;
+		.map_err(|_| {
+			EnvdError::WorkerDeclaration(WorkerDeclarationFault::DynamicDeviceCatalogInstalledTwice)
+		})?;
 	eval_host
 		.bind_registry(Arc::clone(&registry))
 		.map_err(EnvdError::eval)?;
@@ -2538,9 +2544,9 @@ pub(super) fn build_prelude_table(workers: &ExtHostSupervisor) -> Result<Prelude
 			.declaration
 			.definition
 			.as_ref()
-			.ok_or_else(|| worker_declaration_error("prelude helper declaration has no definition"))?;
+			.ok_or_else(|| worker_declaration_error(WorkerDeclarationFault::PreludeNoDefinition))?;
 		if registration.declaration.extension_id.is_empty() {
-			return Err(worker_declaration_error("prelude helper declaration has no extension id"));
+			return Err(worker_declaration_error(WorkerDeclarationFault::PreludeNoExtensionId));
 		}
 		registrations.push((
 			Str::from(definition.name.as_str()),
@@ -2554,34 +2560,36 @@ pub(super) fn build_prelude_table(workers: &ExtHostSupervisor) -> Result<Prelude
 	let mut declared_by = BTreeMap::<Str, Str>::new();
 	for (name, owner, declaration) in registrations {
 		if let Some(first) = declared_by.get(&name) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {name} is declared by both {first} and {owner}"
-			))));
+			return Err(EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeDeclaredByBoth {
+				helper: name.clone(),
+				first:  first.clone(),
+				owner:  owner.clone(),
+			}));
 		}
 		if PRELUDE_RESERVED_NAMES.contains(&name.as_str()) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {name} shadows a prelude builtin"
-			))));
+			return Err(EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeShadowsBuiltin {
+				helper: name.clone(),
+			}));
 		}
 		if name.starts_with("__") {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {name} uses the reserved dunder namespace"
-			))));
+			return Err(EnvdError::WorkerDeclaration(
+				WorkerDeclarationFault::PreludeDunderNamespace { helper: name.clone() },
+			));
 		}
 		if !valid_prelude_name(name.as_str()) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {name} has an invalid name"
-			))));
+			return Err(EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeInvalidName {
+				helper: name.clone(),
+			}));
 		}
 		if PRELUDE_PYTHON_KEYWORDS.contains(&name.as_str()) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {name} uses a Python keyword"
-			))));
+			return Err(EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludePythonKeyword {
+				helper: name.clone(),
+			}));
 		}
 		if ordinary_names.contains(&name) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {name} collides with a worker tool"
-			))));
+			return Err(EnvdError::WorkerDeclaration(
+				WorkerDeclarationFault::PreludeCollidesWithTool { helper: name.clone() },
+			));
 		}
 		let params = prelude_params(&name, declaration)?;
 		let helper = PreludeHelper::new(
@@ -2628,51 +2636,59 @@ fn prelude_params(
 	let mut positional_default = false;
 	for param in &declaration.prelude_params {
 		if !valid_prelude_param_name(&param.name) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {helper_name} parameter {} has an invalid name",
-				param.name
-			))));
+			return Err(EnvdError::WorkerDeclaration(
+				WorkerDeclarationFault::PreludeParamInvalidName {
+					helper:    Str::from(helper_name),
+					parameter: Str::from(param.name.as_str()),
+				},
+			));
 		}
 		if PRELUDE_PYTHON_KEYWORDS.contains(&param.name.as_str()) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {helper_name} parameter {} uses a Python keyword",
-				param.name
-			))));
+			return Err(EnvdError::WorkerDeclaration(
+				WorkerDeclarationFault::PreludeParamPythonKeyword {
+					helper:    Str::from(helper_name),
+					parameter: Str::from(param.name.as_str()),
+				},
+			));
 		}
 		let param_name = Str::from(param.name.as_str());
 		if !names.insert(param_name.clone()) {
-			return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {helper_name} declares parameter {} more than once",
-				param.name
-			))));
+			return Err(EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeParamDuplicate {
+				helper:    Str::from(helper_name),
+				parameter: Str::from(param.name.as_str()),
+			}));
 		}
 		let kind = PreludeParamKind::try_from(param.kind).map_err(|_| {
-			EnvdError::WorkerDeclaration(Str::from(format!(
-				"prelude helper {helper_name} parameter {} has an invalid kind",
-				param.name
-			)))
+			EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeParamInvalidKind {
+				helper:    Str::from(helper_name),
+				parameter: Str::from(param.name.as_str()),
+			})
 		})?;
 		match kind {
 			PreludeParamKind::Unspecified => {
-				return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-					"prelude helper {helper_name} parameter {} has an unspecified kind",
-					param.name
-				))));
+				return Err(EnvdError::WorkerDeclaration(
+					WorkerDeclarationFault::PreludeParamUnspecifiedKind {
+						helper:    Str::from(helper_name),
+						parameter: Str::from(param.name.as_str()),
+					},
+				));
 			},
 			PreludeParamKind::PositionalOrKeyword => {
 				if keyword_only {
-					return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-						"prelude helper {helper_name} has a positional parameter after a keyword-only \
-						 parameter"
-					))));
+					return Err(EnvdError::WorkerDeclaration(
+						WorkerDeclarationFault::PreludePositionalAfterKeywordOnly {
+							helper: Str::from(helper_name),
+						},
+					));
 				}
 				if param.default_json.is_some() {
 					positional_default = true;
 				} else if positional_default {
-					return Err(EnvdError::WorkerDeclaration(Str::from(format!(
-						"prelude helper {helper_name} has a required positional parameter after a \
-						 default"
-					))));
+					return Err(EnvdError::WorkerDeclaration(
+						WorkerDeclarationFault::PreludeRequiredAfterDefault {
+							helper: Str::from(helper_name),
+						},
+					));
 				}
 			},
 			PreludeParamKind::KeywordOnly => keyword_only = true,
@@ -2682,22 +2698,18 @@ fn prelude_params(
 			.as_deref()
 			.map(|raw| {
 				serde_json::from_slice::<serde_json::Value>(raw).map_err(|error| {
-					worker_declaration_from(
-						&format!(
-							"prelude helper {helper_name} parameter {} has an invalid JSON default",
-							param.name
-						),
-						error,
-					)
+					EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeParamJsonDefault {
+						helper:    Str::from(helper_name),
+						parameter: Str::from(param.name.as_str()),
+						source:    error,
+					})
 				})?;
 				Str::from_utf8(raw).map_err(|error| {
-					worker_declaration_from(
-						&format!(
-							"prelude helper {helper_name} parameter {} has a non-UTF-8 default",
-							param.name
-						),
-						error,
-					)
+					EnvdError::WorkerDeclaration(WorkerDeclarationFault::PreludeParamUtf8Default {
+						helper:    Str::from(helper_name),
+						parameter: Str::from(param.name.as_str()),
+						source:    error,
+					})
 				})
 			})
 			.transpose()?;
@@ -2729,14 +2741,15 @@ fn is_prelude_declaration(declaration: &ToolDecl) -> Result<bool, EnvdError> {
 /// ([`HostKey::undeclared_effects`]), so an undeclared tool is never the
 /// auto-approved `read` tier.
 pub fn worker_spec(declaration: &ToolDecl, owner: &HostKey) -> Result<ToolSpec, EnvdError> {
-	let definition = declaration.definition.as_ref().ok_or_else(|| {
-		EnvdError::WorkerDeclaration(sf!("worker tool declaration has no definition"))
-	})?;
+	let definition = declaration
+		.definition
+		.as_ref()
+		.ok_or_else(|| EnvdError::WorkerDeclaration(WorkerDeclarationFault::WorkerNoDefinition))?;
 	if declaration.extension_id.is_empty() {
-		return Err(worker_declaration_error("worker tool declaration has no extension id"));
+		return Err(worker_declaration_error(WorkerDeclarationFault::WorkerNoExtensionId));
 	}
 	let Some(tool_def::Input::JsonSchema(json_schema)) = definition.input.as_ref() else {
-		return Err(worker_declaration_error("worker tool definition requires a JSON Schema input"));
+		return Err(worker_declaration_error(WorkerDeclarationFault::WorkerRequiresJsonSchema));
 	};
 	Ok(ToolSpec {
 		name:            Str::from(definition.name.as_str()),
@@ -2794,7 +2807,7 @@ fn worker_constraint(declaration: &ToolDecl) -> Result<Constraint, EnvdError> {
 				Ok(WorkerGrammarSyntax::Ebnf) => GrammarSyntax::Ebnf,
 				_ => {
 					return Err(worker_declaration_error(
-						"worker grammar constraint has an unsupported syntax",
+						WorkerDeclarationFault::WorkerGrammarUnsupportedSyntax,
 					));
 				},
 			};
@@ -2806,49 +2819,41 @@ fn worker_constraint(declaration: &ToolDecl) -> Result<Constraint, EnvdError> {
 			})
 		},
 		tool_constraint::Kind::Textual(_) => {
-			Err(worker_declaration_error("worker textual constraints are not supported"))
+			Err(worker_declaration_error(WorkerDeclarationFault::WorkerTextualConstraint))
 		},
 		tool_constraint::Kind::Json(_) => {
-			Err(worker_declaration_error("worker JSON constraints are not supported"))
+			Err(worker_declaration_error(WorkerDeclarationFault::WorkerJsonConstraint))
 		},
 	}
 }
 
 fn worker_fallback(value: i32) -> Result<v1::Fallback, EnvdError> {
-	v1::Fallback::try_from(value)
-		.map_err(|_| worker_declaration_error("worker constraint fallback is invalid"))
+	v1::Fallback::try_from(value).map_err(|_| {
+		worker_declaration_error(WorkerDeclarationFault::WorkerConstraintFallbackInvalid)
+	})
 }
 
 fn constraint_priority(priority: u32) -> Result<u8, EnvdError> {
-	u8::try_from(priority)
-		.map_err(|_| worker_declaration_error("worker constraint priority exceeds u8"))
+	u8::try_from(priority).map_err(|_| {
+		worker_declaration_error(WorkerDeclarationFault::WorkerConstraintPriorityOverflow)
+	})
 }
 
-const fn worker_declaration_error(message: &'static str) -> EnvdError {
-	EnvdError::WorkerDeclaration(sf!(message))
+fn worker_declaration_error(fault: WorkerDeclarationFault) -> EnvdError {
+	EnvdError::WorkerDeclaration(fault)
 }
 
-/// Creates a worker-declaration error, rendering the cause once at this
-/// model-facing fault boundary.
-fn worker_declaration_fault(cause: impl std::fmt::Display) -> EnvdError {
-	EnvdError::WorkerDeclaration(sf!("{cause}"))
+/// Creates a worker-declaration error from a typed cause.
+fn worker_declaration_fault(fault: impl Into<WorkerDeclarationFault>) -> EnvdError {
+	EnvdError::WorkerDeclaration(fault.into())
 }
 
-/// Creates a worker-declaration error with leading context, rendering the
-/// cause once at this model-facing fault boundary.
-fn worker_declaration_from(context: &str, cause: impl std::fmt::Display) -> EnvdError {
-	EnvdError::WorkerDeclaration(sf!("{context}: {cause}"))
-}
-
-/// Creates a slot-collision error, rendering the collision once at this
-/// model-facing fault boundary.
 fn slot_collision_error(collision: FlattenCollision) -> EnvdError {
-	EnvdError::WorkerDeclaration(sf!(
-		"tool_only slot {} is owned by both {} and {}",
-		collision.slot,
-		collision.existing_owner,
-		collision.conflicting_owner
-	))
+	EnvdError::WorkerDeclaration(WorkerDeclarationFault::SlotCollision {
+		slot:              collision.slot,
+		existing_owner:    collision.existing_owner,
+		conflicting_owner: collision.conflicting_owner,
+	})
 }
 
 /// Creates a state error, rendering the cause once at this model-facing
