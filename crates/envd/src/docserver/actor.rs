@@ -34,6 +34,7 @@ use crate::docserver::{
 	DocumentSnapshot, Error, FileFingerprint, FileWatchEvent, FileWatchKind, LeaseId, LineRange,
 	Result, Revision, ServerConfig, TransactionId,
 	environment::WorkspaceLeaseTable,
+	error::{InvalidContentReason, ProtocolViolation},
 	fs::{
 		DiskExpectation, DiskState, FollowSymlinks, LocalFs, PathMetadata, PortablePermissions,
 		PreparedDelete, PreparedMove, PreparedWrite,
@@ -1971,7 +1972,7 @@ impl DocumentActor {
 				.sequence()
 				.checked_add(1)
 				.ok_or_else(|| Error::InvalidContent {
-					reason: sf!("document revision sequence exhausted"),
+					reason: InvalidContentReason::RevisionSequenceExhausted,
 				})?;
 		let (snapshot, fingerprint) = snapshot_from_disk(self.document_id, sequence, disk, None)?;
 		let presence = snapshot.head().presence();
@@ -2636,7 +2637,7 @@ impl DocumentActor {
 				.sequence()
 				.checked_add(1)
 				.ok_or_else(|| Error::InvalidContent {
-					reason: sf!("document revision sequence exhausted"),
+					reason: InvalidContentReason::RevisionSequenceExhausted,
 				})?;
 		let (snapshot, fingerprint) =
 			snapshot_from_disk(self.document_id, sequence, disk, Some(metadata.kind))?;
@@ -2766,7 +2767,7 @@ const fn join_error(source: JoinError) -> Error {
 }
 
 const fn actor_unavailable() -> Error {
-	Error::Protocol { reason: Str::new_static("document actor is unavailable") }
+	Error::Protocol { reason: ProtocolViolation::ActorUnavailable }
 }
 
 #[cfg(test)]

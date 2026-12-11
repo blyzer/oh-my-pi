@@ -4,10 +4,9 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use omp_core::sf;
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 
-use crate::docserver::{ByteRange, Error, Result};
+use crate::docserver::{ByteRange, Error, Result, error::InvalidContentReason};
 
 // `similar` falls back to a coarse but valid diff at the deadline, preventing
 // adversarial whole-content replacements from monopolizing a request worker.
@@ -104,9 +103,7 @@ pub fn validate_edits(base_len: u64, edits: &[ByteEdit]) -> Result<()> {
 			let starts_not_increasing = range.start() <= prior_range.start();
 			let overlaps_prior = range.start() < prior_range.end();
 			if starts_not_increasing || overlaps_prior {
-				return Err(invalid_edits(
-					"byte edits must be sorted, non-overlapping, and have distinct starts",
-				));
+				return Err(invalid_edits(InvalidContentReason::EditsNotSorted));
 			}
 		}
 		previous = Some(edit);
@@ -149,10 +146,10 @@ pub fn canonical_edits(base: &Bytes, proposed: &Bytes) -> Result<Vec<ByteEdit>> 
 		};
 		let old_end = old_start
 			.checked_add(old_len)
-			.ok_or_else(|| invalid_edits("canonical edit range overflowed usize"))?;
+			.ok_or_else(|| invalid_edits(InvalidContentReason::CanonicalEditRangeOverflow))?;
 		let new_end = new_start
 			.checked_add(new_len)
-			.ok_or_else(|| invalid_edits("canonical replacement range overflowed usize"))?;
+			.ok_or_else(|| invalid_edits(InvalidContentReason::CanonicalReplacementRangeOverflow))?;
 		let range = ByteRange::new(usize_to_u64(old_start)?, usize_to_u64(old_end)?)?;
 		edits.push(ByteEdit::new(range, proposed.slice(new_start..new_end)));
 	}
@@ -236,10 +233,10 @@ fn equal_regions(base: &Bytes, head: &Bytes) -> Result<Vec<EqualRegion>> {
 		if let DiffOp::Equal { old_index, new_index, len } = operation {
 			let base_end = old_index
 				.checked_add(len)
-				.ok_or_else(|| invalid_edits("base mapping overflowed usize"))?;
+				.ok_or_else(|| invalid_edits(InvalidContentReason::BaseMappingOverflow))?;
 			let head_end = new_index
 				.checked_add(len)
-				.ok_or_else(|| invalid_edits("head mapping overflowed usize"))?;
+				.ok_or_else(|| invalid_edits(InvalidContentReason::HeadMappingOverflow))?;
 			let bytes = &base[old_index..base_end];
 			regions.push(EqualRegion {
 				base_start: old_index,
@@ -299,11 +296,11 @@ fn apply_mapped(base: &Bytes, edits: &[MappedEdit<'_>]) -> Result<AppliedEdits> 
 		let removed = edit
 			.end
 			.checked_sub(edit.start)
-			.ok_or_else(|| invalid_edits("mapped edit range was reversed"))?;
+			.ok_or_else(|| invalid_edits(InvalidContentReason::MappedEditRangeReversed))?;
 		final_len = final_len
 			.checked_sub(removed)
 			.and_then(|length| length.checked_add(edit.replacement.len()))
-			.ok_or_else(|| invalid_edits("edited content length overflowed usize"))?;
+			.ok_or_else(|| invalid_edits(InvalidContentReason::EditedContentLengthOverflow))?;
 	}
 
 	let mut output = BytesMut::with_capacity(final_len);
@@ -311,7 +308,7 @@ fn apply_mapped(base: &Bytes, edits: &[MappedEdit<'_>]) -> Result<AppliedEdits> 
 	let mut changed_ranges = Vec::with_capacity(edits.len());
 	for edit in edits {
 		if edit.start < source_cursor || edit.end > base.len() {
-			return Err(invalid_edits("mapped edits were out of bounds or overlapping"));
+			return Err(invalid_edits(InvalidContentReason::MappedEditsOutOfBounds));
 		}
 		output.extend_from_slice(&base[source_cursor..edit.start]);
 		let changed_start = output.len();
@@ -323,7 +320,7 @@ fn apply_mapped(base: &Bytes, edits: &[MappedEdit<'_>]) -> Result<AppliedEdits> 
 	}
 	output.extend_from_slice(&base[source_cursor..]);
 	if output.len() != final_len {
-		return Err(invalid_edits("edited content length did not match its checked size"));
+		return Err(invalid_edits(InvalidContentReason::EditedContentLengthMismatch));
 	}
 	Ok(AppliedEdits { content: output.freeze(), changed_ranges })
 }
@@ -339,15 +336,15 @@ fn occurs_once(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn usize_to_u64(value: usize) -> Result<u64> {
-	u64::try_from(value).map_err(|_| invalid_edits("byte coordinate does not fit in u64"))
+	u64::try_from(value).map_err(|_| invalid_edits(InvalidContentReason::ByteCoordinateU64))
 }
 
 fn u64_to_usize(value: u64) -> Result<usize> {
-	usize::try_from(value).map_err(|_| invalid_edits("byte coordinate does not fit in usize"))
+	usize::try_from(value).map_err(|_| invalid_edits(InvalidContentReason::ByteCoordinateUsize))
 }
 
-const fn invalid_edits(reason: &'static str) -> Error {
-	Error::InvalidContent { reason: sf!(reason) }
+const fn invalid_edits(reason: InvalidContentReason) -> Error {
+	Error::InvalidContent { reason }
 }
 
 #[cfg(test)]

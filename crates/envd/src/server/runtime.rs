@@ -575,10 +575,10 @@ pub(in crate::server) fn validate_document_authority(
 	trust: WorkspaceTrust,
 ) -> Result<(), EnvdError> {
 	if hello.workspace_id.is_empty() {
-		return Err(EnvdError::Document(sf!("document authority hello has an empty workspace id")));
+		return Err(EnvdError::Document(crate::DocumentAuthorityFault::EmptyWorkspaceId));
 	}
 	if hello.server_epoch.is_empty() {
-		return Err(EnvdError::Document(sf!("document authority hello has an empty server epoch")));
+		return Err(EnvdError::Document(crate::DocumentAuthorityFault::EmptyServerEpoch));
 	}
 	let authority_root = Url::parse(&hello.root_uri)
 		.ok()
@@ -586,9 +586,7 @@ pub(in crate::server) fn validate_document_authority(
 		.and_then(|path| fs::canonicalize(path).ok());
 	let expected_root = fs::canonicalize(root)?;
 	if authority_root.as_deref() != Some(expected_root.as_path()) {
-		return Err(EnvdError::Document(sf!(
-			"document authority root does not match environment root"
-		)));
+		return Err(EnvdError::Document(crate::DocumentAuthorityFault::RootMismatch));
 	}
 	let served = hello.workspace_trust;
 	if served.is(trust) {

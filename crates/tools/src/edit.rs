@@ -123,6 +123,23 @@ pub struct ResolvedEditRevision {
 	pub source:   EditRevisionSource,
 }
 
+/// Why the edit-revision cascade refused a candidate revision.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum EditRevisionError {
+	/// A strict candidate named no selectable registered revision.
+	#[error("unknown edit revision {value:?}; use hl.1, rep.2, patch.2, apply_patch.1, or sloppy.1")]
+	Unknown {
+		/// The configured revision text that matched no registration.
+		value: Str,
+	},
+	/// A registered revision is retired and cannot be selected.
+	#[error("edit revision {revision} is historical and cannot be selected")]
+	Historical {
+		/// The retired revision.
+		revision: Rev,
+	},
+}
+
 /// Resolves edit mode as a registered revision, never as a mutable mode flag.
 ///
 /// The caller may then derive [`PromptCaps::dialect`] with
@@ -130,7 +147,7 @@ pub struct ResolvedEditRevision {
 /// projection was paired with an incompatible dialect.
 pub fn resolve_edit_revision(
 	candidates: EditRevisionCandidates<'_>,
-) -> Result<ResolvedEditRevision, Str> {
+) -> Result<ResolvedEditRevision, EditRevisionError> {
 	if let Some(pin) = candidates.pin {
 		return registered_revision(pin, EditRevisionSource::EmbedderPin);
 	}
@@ -153,13 +170,7 @@ pub fn resolve_edit_revision(
 				return Ok(ResolvedEditRevision { revision, source });
 			},
 			_ if candidates.strict => {
-				return Err(
-					format!(
-						"unknown edit revision {value:?}; use hl.1, rep.2, patch.2, apply_patch.1, or \
-						 sloppy.1"
-					)
-					.into(),
-				);
+				return Err(EditRevisionError::Unknown { value: Str::new(value) });
 			},
 			_ => {},
 		}
@@ -175,11 +186,11 @@ pub fn revision_matches_caps(revision: &Rev, caps: &PromptCaps) -> bool {
 fn registered_revision(
 	revision: &Rev,
 	source: EditRevisionSource,
-) -> Result<ResolvedEditRevision, Str> {
+) -> Result<ResolvedEditRevision, EditRevisionError> {
 	if is_selectable_edit_revision(revision) {
 		Ok(ResolvedEditRevision { revision: revision.clone(), source })
 	} else {
-		Err(format!("edit revision {revision} is historical and cannot be selected").into())
+		Err(EditRevisionError::Historical { revision: revision.clone() })
 	}
 }
 
@@ -1659,11 +1670,16 @@ mod tests {
 				strict: true,
 				..EditRevisionCandidates::default()
 			}),
-			Err(
-				"unknown edit revision \"unknown.7\"; use hl.1, rep.2, patch.2, apply_patch.1, or \
-				 sloppy.1"
-					.into()
-			)
+			Err(EditRevisionError::Unknown { value: "unknown.7".into() })
+		);
+		assert_eq!(
+			EditRevisionError::Unknown { value: "unknown.7".into() }.to_string(),
+			"unknown edit revision \"unknown.7\"; use hl.1, rep.2, patch.2, apply_patch.1, or \
+			 sloppy.1"
+		);
+		assert_eq!(
+			EditRevisionError::Historical { revision: Rev { family: sf!("rep"), n: 1 } }.to_string(),
+			"edit revision rep.1 is historical and cannot be selected"
 		);
 	}
 

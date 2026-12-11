@@ -11,7 +11,6 @@ use omp_edit::{
 	modes::hashline::{
 		apply::{ApplyOptions, EmptyPaste, apply_edits, is_head_tail_only},
 		input::{Patch, SplitOptions},
-		patcher::no_change_loop_diagnostic,
 		recovery::{RecoveryChain, recover_text},
 	},
 	span_edits,
@@ -23,7 +22,8 @@ use serde::Deserialize;
 use smallvec::SmallVec;
 
 use crate::docserver::{
-	ByteEdit, ByteRange, DocumentSnapshot, Error, ReadSelection, Result, validate_edits,
+	ByteEdit, ByteRange, DocumentSnapshot, Error, ReadSelection, Result,
+	error::InvalidContentReason, validate_edits,
 };
 
 /// Built-in hashline edit-intent format name.
@@ -196,7 +196,7 @@ impl EditAdapterRegistry {
 					reason: sf!("unknown edit format"),
 				})?;
 		let base_len = u64::try_from(base_snapshot.content().len()).map_err(|_| {
-			Error::InvalidContent { reason: sf!("base snapshot is too large for byte coordinates") }
+			Error::InvalidContent { reason: InvalidContentReason::BaseSnapshotTooLarge }
 		})?;
 		let edits = adapter.lower(path, base_snapshot, payload, options_json)?;
 		validate_edits(base_len, &edits)?;
@@ -246,10 +246,9 @@ impl TextEditAdapter for HashlineAdapter {
 		let path_text = path_key(path)?;
 		let payload_text =
 			str::from_utf8(&payload).map_err(|source| Error::HashlinePayloadUtf8 { source })?;
-		let base_exact =
-			str::from_utf8(base_snapshot.content()).map_err(|_| Error::InvalidContent {
-				reason: sf!("base snapshot is not valid UTF-8 and cannot be edited as text"),
-			})?;
+		let base_exact = str::from_utf8(base_snapshot.content()).map_err(|_| {
+			Error::InvalidContent { reason: InvalidContentReason::BaseSnapshotNotUtf8 }
+		})?;
 		let (bom, without_bom) = strip_bom(base_exact);
 		let ending = detect_line_ending(without_bom);
 		let base_lf = normalize_to_lf(without_bom);
@@ -258,7 +257,7 @@ impl TextEditAdapter for HashlineAdapter {
 			.map_err(|source| Error::HashlineParse { source })?;
 		if patch.sections.len() != 1 {
 			return Err(Error::InvalidContent {
-				reason: sf!("omp.hashline payload must contain exactly one file section"),
+				reason: InvalidContentReason::HashlinePayloadSections,
 			});
 		}
 		let section = &patch.sections[0];
@@ -272,14 +271,14 @@ impl TextEditAdapter for HashlineAdapter {
 			.file_hash
 			.as_deref()
 			.ok_or_else(|| Error::InvalidContent {
-				reason: sf!("omp.hashline section must include an exact snapshot tag"),
+				reason: InvalidContentReason::HashlineMissingSnapshotTag,
 			})?;
 		let parsed = section
 			.parse()
 			.map_err(|source| Error::HashlineParse { source })?;
 		if parsed.file_op.is_some() {
 			return Err(Error::InvalidContent {
-				reason: sf!("omp.hashline text intents cannot contain filesystem operations",),
+				reason: InvalidContentReason::HashlineFilesystemOperations,
 			});
 		}
 		let anchor_lines = section
@@ -351,7 +350,7 @@ impl TextEditAdapter for HashlineAdapter {
 			let (count, escalate) = self.store.record_noop(path, payload_hash(payload_text));
 			if escalate {
 				return Err(Error::InvalidContent {
-					reason: Str::new(no_change_loop_diagnostic(&path_text, count)),
+					reason: InvalidContentReason::NoChangeLoop { path: path_text, count },
 				});
 			}
 		} else {
@@ -404,10 +403,9 @@ impl TextEditAdapter for ReplaceAdapter {
 			serde_json::from_slice(&options_json)
 				.map_err(|source| Error::ReplaceOptionsJson { source })?
 		};
-		let base_exact =
-			str::from_utf8(base_snapshot.content()).map_err(|_| Error::InvalidContent {
-				reason: sf!("base snapshot is not valid UTF-8 and cannot be edited as text"),
-			})?;
+		let base_exact = str::from_utf8(base_snapshot.content()).map_err(|_| {
+			Error::InvalidContent { reason: InvalidContentReason::BaseSnapshotNotUtf8 }
+		})?;
 		let (bom, without_bom) = strip_bom(base_exact);
 		let ending = detect_line_ending(without_bom);
 		let base_lf = normalize_to_lf(without_bom);
@@ -460,8 +458,9 @@ fn selected_lines(content: &str, selection: &ReadSelection) -> Result<Vec<u32>> 
 	let line_count = if content.is_empty() {
 		0
 	} else {
-		u32::try_from(content.lines().count())
-			.map_err(|_| Error::InvalidContent { reason: sf!("snapshot has too many lines") })?
+		u32::try_from(content.lines().count()).map_err(|_| Error::InvalidContent {
+			reason: InvalidContentReason::SnapshotTooManyLines,
+		})?
 	};
 	match selection {
 		ReadSelection::Whole => Ok((1..=line_count).collect()),
@@ -472,7 +471,7 @@ fn selected_lines(content: &str, selection: &ReadSelection) -> Result<Vec<u32>> 
 				let range = range.validate(u64::from(line_count))?;
 				for line in range.start() + 1..=range.end() {
 					lines.push(u32::try_from(line).map_err(|_| Error::InvalidContent {
-						reason: sf!("snapshot has too many lines"),
+						reason: InvalidContentReason::SnapshotTooManyLines,
 					})?);
 				}
 			}

@@ -244,8 +244,8 @@ pub(crate) struct SessionReadBlobs {
 
 impl SessionReadBlobs {
 	/// Binds read-family spills to the journal blob store.
-	pub(crate) fn open(blobs: BlobHost, _session_id: &str) -> Result<Self, Str> {
-		Ok(Self { blobs })
+	pub(crate) fn open(blobs: BlobHost, _session_id: &str) -> Self {
+		Self { blobs }
 	}
 }
 
