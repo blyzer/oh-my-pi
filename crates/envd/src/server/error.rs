@@ -31,7 +31,7 @@ pub enum EnvdError {
 	ConfigRoot(#[from] omp_core::dirs::DataDirError),
 	/// The embedded Python runtime used by `eval` could not be initialized.
 	#[error("eval runtime failed: {0}")]
-	Eval(Str),
+	Eval(EvalFault),
 	/// A Python extension host could not be started or supervised.
 	#[error(transparent)]
 	ExtensionHost(#[from] ExtHostError),
@@ -153,7 +153,33 @@ pub enum EditDialectFault {
 	Parse(#[from] omp_tool::RevParseError),
 }
 
+/// Why the embedded eval runtime could not be composed.
+#[derive(Debug, Error)]
+pub enum EvalFault {
+	/// The eval bridge host refused a binding.
+	#[error(transparent)]
+	Bridge(#[from] crate::eval::BridgeHostError),
+	/// An explicitly requested `py_eval` executor could not be constructed.
+	#[error(
+		"environment composition could not construct the explicitly requested py_eval executor: \
+		 {source}"
+	)]
+	Composition {
+		/// The executor construction failure.
+		#[source]
+		source: io::Error,
+	},
+	/// The embedded Python engine could not be initialized (shared by tests).
+	#[error(transparent)]
+	Engine(Arc<omp_py::InitError>),
+}
+
 impl EnvdError {
+	/// Creates an eval-runtime error from its typed cause.
+	pub(crate) fn eval(cause: impl Into<EvalFault>) -> Self {
+		Self::Eval(cause.into())
+	}
+
 	/// Creates an edit-dialect error from the typed revision failure.
 	pub(crate) fn edit_dialect(cause: impl Into<EditDialectFault>) -> Self {
 		Self::EditDialect(cause.into())

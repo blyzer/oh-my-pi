@@ -1828,15 +1828,15 @@ pub(crate) fn production_registry<
 		.map_err(|_| EnvdError::WorkerDeclaration(sf!("dynamic device catalog installed twice")))?;
 	eval_host
 		.bind_registry(Arc::clone(&registry))
-		.map_err(eval_error)?;
+		.map_err(EnvdError::eval)?;
 	eval_host
 		.bind_prelude(prelude, Arc::new(prelude_invoker))
-		.map_err(eval_error)?;
+		.map_err(EnvdError::eval)?;
 	// Nested `tool.<name>()` calls obey explicit per-tool `deny` overrides,
 	// frozen at composition like the `dyn` builtin's nested admission.
 	eval_host
 		.bind_approval_overrides(tool_settings.approval.clone())
-		.map_err(eval_error)?;
+		.map_err(EnvdError::eval)?;
 	Ok((
 		registry,
 		eval_host,
@@ -1857,10 +1857,9 @@ pub(super) fn compose_eval_executor<T>(
 ) -> Result<Option<T>, EnvdError> {
 	match executor {
 		Ok(executor) => Ok(Some(executor)),
-		Err(error) if py_eval_explicit => Err(eval_error_from(
-			"environment composition could not construct the explicitly requested py_eval executor",
-			error,
-		)),
+		Err(error) if py_eval_explicit => {
+			Err(EnvdError::eval(crate::EvalFault::Composition { source: error }))
+		},
 		Err(error) => {
 			tracing::warn!(
 				error = %error,
@@ -2487,16 +2486,17 @@ fn checkpoint_fault(
 
 #[cfg(test)]
 pub(crate) fn python_engine() -> Result<Arc<omp_py::Engine>, EnvdError> {
-	static ENGINE: LazyLock<Result<Arc<omp_py::Engine>, Str>> = LazyLock::new(|| {
-		omp_py::Engine::builder()
-			.init()
-			.map(Arc::new)
-			.map_err(|error| Str::from(error.to_string()))
-	});
+	static ENGINE: LazyLock<Result<Arc<omp_py::Engine>, Arc<omp_py::InitError>>> =
+		LazyLock::new(|| {
+			omp_py::Engine::builder()
+				.init()
+				.map(Arc::new)
+				.map_err(Arc::new)
+		});
 	ENGINE
 		.as_ref()
 		.map(Arc::clone)
-		.map_err(|error| EnvdError::Eval(error.clone()))
+		.map_err(|error| EnvdError::eval(crate::EvalFault::Engine(Arc::clone(error))))
 }
 
 fn ensure_name_absent(registry: &Registry, name: &str) -> Result<(), EnvdError> {
@@ -2857,18 +2857,6 @@ pub(super) fn state_error(cause: impl std::fmt::Display) -> EnvdError {
 	EnvdError::State(sf!("{cause}"))
 }
 
-/// Creates an eval error, rendering the cause once at this model-facing
-/// fault boundary.
-fn eval_error(cause: impl std::fmt::Display) -> EnvdError {
-	EnvdError::Eval(sf!("{cause}"))
-}
-
-/// Creates an eval error with leading context, rendering the cause once at
-/// this model-facing fault boundary.
-fn eval_error_from(context: &str, cause: impl std::fmt::Display) -> EnvdError {
-	EnvdError::Eval(sf!("{context}: {cause}"))
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2983,9 +2971,11 @@ mod tests {
 			Err(error) => error,
 			Ok(_) => panic!("explicit py_eval must reject an invalid environment override"),
 		};
-		let EnvdError::Eval(message) = error else {
-			panic!("explicit py_eval failure must use the typed eval composition error");
-		};
+		let message = error.to_string();
+		assert!(
+			matches!(error, EnvdError::Eval(crate::EvalFault::Composition { .. })),
+			"explicit py_eval failure must use the typed eval composition error"
+		);
 		assert!(message.contains("explicitly requested py_eval"));
 		assert!(
 			message.contains(invalid_override.to_string_lossy().as_ref()),

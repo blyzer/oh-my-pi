@@ -4,5 +4,5 @@
 # with `just lintx-ratchet-update` after migrating sites; it refuses to raise any count.
 
 [error-str-payload]
-envd = 41
+envd = 40
 grep = 1
