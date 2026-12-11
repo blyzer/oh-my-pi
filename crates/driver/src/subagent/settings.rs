@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use omp_con::{CfgLoader, Ctx, Kv, Origin, Value};
+/// Declared in `omp-contract` so the environment host can read it typed.
+pub use omp_contract::vars::SV_TASK_RECURSION_DEPTH;
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
@@ -97,11 +99,6 @@ omp_con::con_enum!(TaskEffortCeiling);
 omp_con::con_enum!(TaskIsolationMerge);
 
 omp_con::var! {
-	/// Current child depth, seeded into descendants and advanced by the spawner.
-	pub static SV_TASK_RECURSION_DEPTH = sv_task_recursion_depth: u32 {
-		default: 0,
-		flags: readonly,
-	};
 	/// How many levels deep subagents can spawn their own subagents.
 	pub static SV_TASK_MAX_RECURSION_DEPTH = sv_task_max_recursion_depth: i32 {
 		default: 2,
