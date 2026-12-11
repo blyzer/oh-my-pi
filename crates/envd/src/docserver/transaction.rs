@@ -28,6 +28,7 @@ use crate::docserver::{
 		PathReservation, ReservedDocument,
 	},
 	apply_edits, canonical_edits,
+	error::InvalidContentReason,
 	fs::{DiskExpectation, PreparedDelete, PreparedMove, PreparedWrite},
 	rebase_content,
 };
@@ -2090,7 +2091,7 @@ fn finalized_ranges(base: &Bytes, finalized: &Bytes) -> Result<Vec<ByteRange>> {
 fn validate_text(content: &Bytes) -> Result<()> {
 	str::from_utf8(content)
 		.map(|_| ())
-		.map_err(|_| Error::InvalidContent { reason: sf!("text content is not valid UTF-8") })
+		.map_err(|_| Error::InvalidContent { reason: InvalidContentReason::TextContentNotUtf8 })
 }
 
 fn classify_error(error: &Error) -> (TransactionRejectReason, Str) {
@@ -2164,7 +2165,7 @@ mod tests {
 	use tokio::sync::Notify;
 
 	use super::*;
-	use crate::docserver::{ReadBody, ReadSelection, ServerConfig};
+	use crate::docserver::{ProtocolViolation, ReadBody, ReadSelection, ServerConfig};
 
 	fn id(value: u8) -> TransactionId {
 		TransactionId::from_bytes([value; 16])
@@ -2476,7 +2477,7 @@ mod tests {
 		) -> impl Future<Output = Result<FormatResult>> + Send + '_ {
 			self.calls.fetch_add(1, Ordering::SeqCst);
 			let result = if self.fail {
-				Err(Error::Protocol { reason: sf!("formatter failed") })
+				Err(Error::Protocol { reason: ProtocolViolation::FormatterFailed })
 			} else {
 				if self.cancel_after_format {
 					cancel.cancel();

@@ -25,7 +25,9 @@ use parking_lot::Mutex;
 use rustix::fs::RenameFlags;
 use xutf::IntoAnsiStripped as _;
 
-use crate::docserver::{Error, FileFingerprint, FileMetadata, Result, ServerConfig};
+use crate::docserver::{
+	Error, FileFingerprint, FileMetadata, Result, ServerConfig, error::InvalidContentReason,
+};
 
 const STABLE_READ_ATTEMPTS: usize = 4;
 const TEMP_CREATE_ATTEMPTS: usize = 128;
@@ -548,11 +550,11 @@ impl LocalFs {
 	fn ensure_document_size(&self, path: &Path, byte_length: u64) -> Result<()> {
 		if byte_length > self.inner.max_document_bytes {
 			return Err(Error::InvalidContent {
-				reason: sf!(
-					"document {} is {byte_length} bytes; the configured limit is {} bytes",
-					path.display(),
-					self.inner.max_document_bytes
-				),
+				reason: InvalidContentReason::DocumentTooLarge {
+					path:  path.to_path_buf(),
+					bytes: byte_length,
+					limit: self.inner.max_document_bytes,
+				},
 			});
 		}
 		Ok(())
