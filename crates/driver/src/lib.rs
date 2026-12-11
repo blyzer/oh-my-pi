@@ -31,6 +31,8 @@ pub mod registry;
 pub mod remote_build;
 pub(crate) mod roster;
 pub mod rules;
+#[cfg(all(test, target_os = "linux"))]
+mod sandbox_child_entry;
 pub mod secrets;
 pub mod session_bridge;
 pub mod session_wire;

@@ -937,7 +937,7 @@ mod tests {
 				match omp_sandbox::run_child_entry() {
 					Ok(()) => std::process::exit(0),
 					Err(error) => {
-						eprintln!("sandbox child: {error}");
+						eprintln!("sandbox child: {}", omp_sandbox::ErrorChain(&error));
 						std::process::exit(1);
 					},
 				}

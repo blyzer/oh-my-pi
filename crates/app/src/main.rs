@@ -69,7 +69,7 @@ async fn main() -> ExitCode {
 		return match omp_sandbox::run_child_entry() {
 			Ok(()) => ExitCode::SUCCESS,
 			Err(error) => {
-				eprintln!("omp sandbox child: {error}");
+				eprintln!("omp sandbox child: {}", omp_sandbox::ErrorChain(&error));
 				ExitCode::FAILURE
 			},
 		};
