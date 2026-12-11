@@ -1702,6 +1702,7 @@ pub(crate) fn production_registry<
 		content,
 		selected_roster,
 		config_context,
+		session_device_gate,
 	} = bridges;
 	let roster = resolve_roster(selected_roster);
 	exec.configure_sandbox(sandbox_settings, workspace.root());
@@ -1786,6 +1787,9 @@ pub(crate) fn production_registry<
 		omp_tools::roster::InstallPhase::Environment,
 	)?;
 	let catalog = DeviceCatalog::default();
+	if let Some(gate) = session_device_gate.as_ref() {
+		exec.install_tool_device_gate(gate.clone());
+	}
 	let dyn_installed = tool_settings.enabled("dyn") && dyn_enabled(policy);
 	if dyn_installed {
 		let resolvers = environment.resolvers();
@@ -1823,7 +1827,7 @@ pub(crate) fn production_registry<
 		&mut registry,
 		config_context.as_ref(),
 		dyn_installed,
-		con,
+		session_device_gate.as_ref(),
 	)?;
 	register_session_workers(&mut registry, workers, policy)?;
 	let registry = Arc::new(registry);

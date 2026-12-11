@@ -78,6 +78,9 @@ pub struct ConfigDevice {
 	redact: fn(&str) -> String,
 }
 
+/// The device's stable name, as `dyn` and the device catalog spell it.
+pub const NAME: &str = "config";
+
 /// Creates the `config` device over `ctx`. `redact` scrubs every rendered text.
 pub fn tool(ctx: Arc<Ctx>, redact: fn(&str) -> String) -> ConfigDevice {
 	ConfigDevice {
@@ -163,13 +166,10 @@ pub fn render_with(
 	name: Option<&str>,
 	redact: fn(&str) -> String,
 ) -> Result<String, Fault> {
-	let vars: Vec<VarView<'_>> = ctx
-		.vars()
-		.filter(|var| allowed.contains(&var.name))
-		.collect();
+	let listed = || ctx.vars().filter(|var| allowed.contains(&var.name));
 	let Some(name) = name else {
 		let mut namespaces: BTreeMap<&str, usize> = BTreeMap::new();
-		for var in &vars {
+		for var in listed() {
 			*namespaces.entry(namespace(var.name)).or_default() += 1;
 		}
 		let mut out = String::from("namespaces (name prefix before the first underscore):\n");
@@ -178,19 +178,17 @@ pub fn render_with(
 		}
 		return Ok(out);
 	};
-	if let Some(var) = vars.iter().find(|var| var.name == name) {
-		return setting_report(ctx, var, redact);
-	}
-	let members: Vec<&VarView<'_>> = vars
-		.iter()
-		.filter(|var| namespace(var.name) == name)
-		.collect();
-	if members.is_empty() {
-		return Err(Fault::Unknown { name: Str::new(name) });
+	if let Some(var) = listed().find(|var| var.name == name) {
+		return setting_report(ctx, &var, redact);
 	}
 	let mut out = format!("settings in {name}:\n");
-	for var in members {
+	let mut members = 0_usize;
+	for var in listed().filter(|var| namespace(var.name) == name) {
+		members += 1;
 		let _ = writeln!(out, "  {}", var.name);
+	}
+	if members == 0 {
+		return Err(Fault::Unknown { name: Str::new(name) });
 	}
 	Ok(out)
 }

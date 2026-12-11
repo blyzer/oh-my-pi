@@ -1014,6 +1014,7 @@ impl EnvServer {
 			content,
 			selected_roster,
 			config_context: _,
+			session_device_gate: _,
 		} = bridges;
 		let declarations = build_environment_declaration_inputs(
 			state_dir,
