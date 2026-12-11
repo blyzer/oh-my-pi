@@ -1,17 +1,20 @@
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
-use std::{ffi::OsString, path::Path};
 #[cfg(target_os = "linux")]
 use std::{
+	error, fmt,
 	fs::{self, File},
 	io::{self, Read as _, Write},
 	os::fd::{AsRawFd as _, FromRawFd as _},
 	path::PathBuf,
 	time::Duration,
 };
+use std::{ffi::OsString, path::Path};
 
 #[cfg(target_os = "linux")]
 use tempfile::{Builder, NamedTempFile};
+#[cfg(target_os = "linux")]
+use thiserror::Error;
 
 #[cfg(target_os = "linux")]
 use super::relay;
@@ -42,6 +45,11 @@ const POLICY_MAGIC: &[u8; 8] = b"OMPLL\0\0\x01";
 const MIN_ABI: u32 = 5;
 #[cfg(target_os = "linux")]
 const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Length of the relay child's failure report: a zero marker byte, the failed
+/// [`RelayStage`] code, and the little-endian OS error number (zero when the
+/// step failed without one).
+#[cfg(target_os = "linux")]
+const RELAY_FAILURE_FRAME_LEN: usize = 6;
 
 const LANDLOCK_CAPABILITIES: CapabilitySet = CapabilitySet::one(Capability::EnvScrub)
 	.union(CapabilitySet::one(Capability::FsReadHost))
@@ -719,8 +727,8 @@ fn spawn_proxy_relay(socket: PathBuf, port: u16) -> Result<(), SandboxError> {
 		0 => {
 			drop(ready);
 			let status = relay_child(&socket, port, &mut child_ready);
-			if status.is_err() {
-				let _ = child_ready.write_all(&[0]);
+			if let Err(failure) = &status {
+				failure.report(&mut child_ready);
 			}
 			std::process::exit(i32::from(status.is_err()));
 		},
@@ -742,6 +750,100 @@ fn relay_launch_error(source: io::Error) -> SandboxError {
 		operation: SandboxOperation::Launch,
 		source,
 	}
+}
+
+/// Relay child setup step that failed, reported to the helper over the
+/// readiness pipe.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RelayStage {
+	ConfigureProcess = 1,
+	LoopbackUp,
+	BindListener,
+	InstallFilter,
+	SignalReady,
+	Serve,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayStage {
+	const ALL: [Self; 6] = [
+		Self::ConfigureProcess,
+		Self::LoopbackUp,
+		Self::BindListener,
+		Self::InstallFilter,
+		Self::SignalReady,
+		Self::Serve,
+	];
+
+	fn from_code(code: u8) -> Option<Self> {
+		Self::ALL.into_iter().find(|stage| *stage as u8 == code)
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Display for RelayStage {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::ConfigureProcess => "configuring the relay process",
+			Self::LoopbackUp => "bringing loopback up",
+			Self::BindListener => "binding the relay listener",
+			Self::InstallFilter => "installing the relay seccomp filter",
+			Self::SignalReady => "signalling relay readiness",
+			Self::Serve => "serving relay connections",
+		})
+	}
+}
+
+/// Why the relay child exited instead of reporting readiness.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Error)]
+#[error("scoped relay child failed while {stage}")]
+struct RelayChildFailure {
+	stage: RelayStage,
+	/// The OS error behind the failure; absent when the step failed without one.
+	#[source]
+	cause: Option<io::Error>,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayChildFailure {
+	fn new(stage: RelayStage, errno: Option<i32>) -> Self {
+		Self { stage, cause: errno.map(io::Error::from_raw_os_error) }
+	}
+
+	/// Tells the helper why this relay child is about to exit.
+	fn report(&self, ready: &mut File) {
+		let errno = self
+			.cause
+			.as_ref()
+			.and_then(io::Error::raw_os_error)
+			.unwrap_or(0);
+		let mut frame = [0_u8; RELAY_FAILURE_FRAME_LEN];
+		frame[1] = self.stage as u8;
+		frame[2..].copy_from_slice(&errno.to_le_bytes());
+		let _ = ready.write_all(&frame);
+	}
+}
+
+/// Builds the failure for one relay child step, keeping the OS error number
+/// carried anywhere in the failing error's source chain.
+#[cfg(target_os = "linux")]
+fn at<E: error::Error + 'static>(stage: RelayStage) -> impl FnOnce(E) -> RelayChildFailure {
+	move |failure| RelayChildFailure::new(stage, os_error_code(&failure))
+}
+
+#[cfg(target_os = "linux")]
+fn os_error_code(failure: &(dyn error::Error + 'static)) -> Option<i32> {
+	let mut current = Some(failure);
+	while let Some(failure) = current {
+		if let Some(io_error) = failure.downcast_ref::<io::Error>() {
+			return io_error.raw_os_error();
+		}
+		current = failure.source();
+	}
+	None
 }
 
 #[cfg(target_os = "linux")]
@@ -782,8 +884,23 @@ fn wait_for_relay_ready(mut ready: File) -> io::Result<()> {
 	if byte == [1] {
 		Ok(())
 	} else {
-		Err(io::Error::new(io::ErrorKind::Other, "scoped relay initialization failed"))
+		Err(read_relay_failure(&mut ready))
 	}
+}
+
+/// Decodes the report that follows the relay child's failure marker. The child
+/// sends the whole report in one pipe write, so a short read means it sent
+/// none.
+#[cfg(target_os = "linux")]
+fn read_relay_failure(ready: &mut File) -> io::Error {
+	let mut report = [0_u8; RELAY_FAILURE_FRAME_LEN - 1];
+	if ready.read_exact(&mut report).is_ok()
+		&& let Some(stage) = RelayStage::from_code(report[0])
+	{
+		let errno = i32::from_le_bytes([report[1], report[2], report[3], report[4]]);
+		return io::Error::other(RelayChildFailure::new(stage, (errno != 0).then_some(errno)));
+	}
+	io::Error::other("scoped relay initialization failed")
 }
 
 #[cfg(target_os = "linux")]
@@ -801,14 +918,14 @@ fn wait_for_relay_exit(pid: libc::pid_t) {
 }
 
 #[cfg(target_os = "linux")]
-fn relay_child(socket: &Path, port: u16, ready: &mut File) -> Result<(), SandboxError> {
-	configure_relay_process().map_err(relay_launch_error)?;
+fn relay_child(socket: &Path, port: u16, ready: &mut File) -> Result<(), RelayChildFailure> {
+	configure_relay_process().map_err(at(RelayStage::ConfigureProcess))?;
 
-	bring_loopback_up().map_err(relay_launch_error)?;
-	let listener = relay::bind(port).map_err(relay_launch_error)?;
-	install_relay_filter()?;
-	ready.write_all(&[1]).map_err(relay_launch_error)?;
-	relay::serve(socket, &listener).map_err(relay_launch_error)
+	bring_loopback_up().map_err(at(RelayStage::LoopbackUp))?;
+	let listener = relay::bind(port).map_err(at(RelayStage::BindListener))?;
+	install_relay_filter().map_err(at(RelayStage::InstallFilter))?;
+	ready.write_all(&[1]).map_err(at(RelayStage::SignalReady))?;
+	relay::serve(socket, &listener).map_err(at(RelayStage::Serve))
 }
 
 #[cfg(target_os = "linux")]
@@ -957,13 +1074,13 @@ fn take<'a>(bytes: &'a [u8], cursor: &mut usize, length: usize) -> io::Result<&'
 }
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-	use std::io::Write as _;
+	use std::io::{self, Write as _};
 
 	use super::{
-		FilterMode, compile_filter, compile_relay_filter, configure_relay_process, read_program,
-		relay_ready_pipe, wait_for_relay_ready, write_program,
+		FilterMode, RelayChildFailure, RelayStage, at, compile_filter, compile_relay_filter,
+		configure_relay_process, read_program, relay_ready_pipe, wait_for_relay_ready, write_program,
 	};
-	use crate::{NetworkMode, SandboxSpec};
+	use crate::{Backend, NetworkMode, SandboxError, SandboxOperation, SandboxSpec};
 
 	#[test]
 	fn strict_filter_serializes_as_a_larger_deny_program() {
@@ -1047,6 +1164,57 @@ mod tests {
 		let (ready, child_ready) = relay_ready_pipe().expect("failure pipe");
 		drop(child_ready);
 		assert!(wait_for_relay_ready(ready).is_err());
+	}
+
+	#[test]
+	fn relay_failure_report_reaches_the_helper_with_stage_and_os_error() {
+		for stage in RelayStage::ALL {
+			for errno in [Some(libc::EADDRINUSE), None] {
+				let (ready, mut child_ready) = relay_ready_pipe().expect("readiness pipe");
+				RelayChildFailure::new(stage, errno).report(&mut child_ready);
+
+				let error = wait_for_relay_ready(ready).expect_err("a failure marker is not readiness");
+				let failure = error
+					.get_ref()
+					.and_then(|inner| inner.downcast_ref::<RelayChildFailure>())
+					.expect("the relay child's reason, not the generic message");
+				assert_eq!(failure.stage, stage);
+				assert_eq!(failure.cause.as_ref().and_then(io::Error::raw_os_error), errno);
+			}
+		}
+	}
+
+	#[test]
+	fn relay_failure_marker_without_a_report_keeps_the_generic_message() {
+		let (ready, mut child_ready) = relay_ready_pipe().expect("readiness pipe");
+		child_ready.write_all(&[0]).expect("failure marker");
+		drop(child_ready);
+
+		let error = wait_for_relay_ready(ready).expect_err("a failure marker is not readiness");
+		assert!(
+			error
+				.get_ref()
+				.and_then(|inner| inner.downcast_ref::<RelayChildFailure>())
+				.is_none()
+		);
+		assert_eq!(error.to_string(), "scoped relay initialization failed");
+	}
+
+	#[test]
+	fn relay_step_failures_keep_the_os_error_behind_them() {
+		let direct = at(RelayStage::LoopbackUp)(io::Error::from_raw_os_error(libc::EPERM));
+		assert_eq!(direct.stage, RelayStage::LoopbackUp);
+		assert_eq!(direct.cause.as_ref().and_then(io::Error::raw_os_error), Some(libc::EPERM));
+
+		let wrapped = at(RelayStage::InstallFilter)(SandboxError::BackendIo {
+			backend:   Backend::Bubblewrap,
+			operation: SandboxOperation::Launch,
+			source:    io::Error::from_raw_os_error(libc::EACCES),
+		});
+		assert_eq!(wrapped.cause.as_ref().and_then(io::Error::raw_os_error), Some(libc::EACCES));
+
+		let without = at(RelayStage::ConfigureProcess)(io::Error::other("relay parent exited"));
+		assert!(without.cause.is_none());
 	}
 
 	#[test]
