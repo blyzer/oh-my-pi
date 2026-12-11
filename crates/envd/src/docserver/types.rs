@@ -19,7 +19,7 @@ use omp_ext::workspace_trust::WorkspaceTrust;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::docserver::{Error, RangeKind, Result};
+use crate::docserver::{Error, RangeKind, Result, error::InvalidContentReason};
 
 const DEFAULT_REVISION_CAPACITY: usize = 64;
 const DEFAULT_MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -146,7 +146,7 @@ impl LanguageId {
 	pub fn new(value: impl AsRef<str>) -> Result<Self> {
 		let value = value.as_ref();
 		if value.is_empty() {
-			return Err(Error::InvalidContent { reason: sf!("language id must not be empty") });
+			return Err(Error::InvalidContent { reason: InvalidContentReason::EmptyLanguageId });
 		}
 		Ok(Self(Str::new(value)))
 	}
@@ -343,7 +343,7 @@ impl DocumentHead {
 	) -> Result<Self> {
 		if presence == DocumentPresence::Missing && byte_length != 0 {
 			return Err(Error::InvalidContent {
-				reason: sf!("a missing document cannot have content"),
+				reason: InvalidContentReason::MissingDocumentWithContent,
 			});
 		}
 		Ok(Self { document_id, revision, presence, kind, byte_length })
@@ -388,23 +388,21 @@ impl DocumentSnapshot {
 	pub fn new(head: DocumentHead, content: Bytes) -> Result<Self> {
 		if content.len() as u64 != head.byte_length {
 			return Err(Error::InvalidContent {
-				reason: sf!("snapshot byte length does not match its head"),
+				reason: InvalidContentReason::SnapshotLengthMismatch,
 			});
 		}
 		if !head.revision.matches(&content) {
 			return Err(Error::InvalidContent {
-				reason: sf!("snapshot bytes do not match their revision"),
+				reason: InvalidContentReason::SnapshotRevisionMismatch,
 			});
 		}
 		if head.presence == DocumentPresence::Missing && !content.is_empty() {
 			return Err(Error::InvalidContent {
-				reason: sf!("a missing document cannot have content"),
+				reason: InvalidContentReason::MissingDocumentWithContent,
 			});
 		}
 		if matches!(&head.kind, DocumentKind::Text(_)) && str::from_utf8(&content).is_err() {
-			return Err(Error::InvalidContent {
-				reason: sf!("text document content is not valid UTF-8"),
-			});
+			return Err(Error::InvalidContent { reason: InvalidContentReason::TextDocumentNotUtf8 });
 		}
 		Ok(Self { head, content })
 	}

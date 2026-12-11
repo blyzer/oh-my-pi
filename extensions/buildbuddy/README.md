@@ -43,14 +43,16 @@ REAPI client handles the gRPC communication.
 
 ## Delegate Declaration
 
-The manifest declares the delegate as the tool key `exec@buildbuddy.1` (`omp.toml`,
-`[[declarations]]` with `id = "exec"`). Core reads the family `buildbuddy` and the
-revision `1` from that key (`DelegateParent`, `crates/driver/src/delegated_backend.rs`).
-The profile table above names `operator` (REAPI path). Set `sv_exec_remote_profile`
-to `buildbuddy` to select this delegate: a profile selects the admitted parent whose
-family equals its name. Core names no vendor, so another extension declares its own
-`exec@<family>.<rev>` key and is selected the same way. If two admitted extensions
-declare the same family, the first one wins; core does not refuse the duplicate yet.
+The manifest declares the delegate as the tool key `exec_buildbuddy@buildbuddy.1`
+(`omp.toml`, `[[declarations]]` with `id = "exec_buildbuddy"`). The leaves mount under
+the family's own root, `exec_buildbuddy/<leaf>` (ADR 0081, owner decision 2026-12-10).
+Core reads the family `buildbuddy` and the revision `1` from that key (`DelegateParent`,
+`crates/driver/src/delegated_backend.rs`). The profile table above names `operator`
+(REAPI path). Set `sv_exec_remote_profile` to `buildbuddy` to select this delegate: a
+profile selects the admitted parent whose family equals its name. Core names no vendor,
+so another extension declares its own `exec_<family>@<family>.<rev>` key, mounts under
+`exec_<family>`, and is selected the same way. Two admitted delegates with different
+families never share a root, so they load together without a name clash.
 
 ## Delegate Operations
 

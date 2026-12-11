@@ -114,9 +114,6 @@ impl ApprovalAuthoritySlot {
 	}
 }
 
-/// Device roots a client may reach through `InvokeDevice`. A root off this list
-/// is refused before its path is looked up. It grows only by amending ADR 0081.
-const CLIENT_DEVICE_ROOTS: &[&str] = &["exec"];
 /// Renders a leaf's output as the JSON `DeviceResult` carries. Media and mixed
 /// outputs have no JSON form here, so they are refused rather than guessed.
 fn device_result_json(output: omp_shell_builtins::DynOutput) -> Result<Bytes, &'static str> {
@@ -3399,7 +3396,9 @@ impl EnvServer {
 			return;
 		}
 		let root = request.path.split('/').next().unwrap_or_default();
-		if !CLIENT_DEVICE_ROOTS.contains(&root) {
+		// A client reaches the delegate roots only (`exec_<family>`, ADR 0081). Any
+		// other root is refused before its path is looked up.
+		if !crate::device_root::is_delegate_root(root) {
 			send_error(
 				responses,
 				request_id,

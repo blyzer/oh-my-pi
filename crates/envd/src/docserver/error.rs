@@ -7,9 +7,12 @@ use std::{
 };
 
 use omp_core::Str;
+use omp_edit::modes::hashline::patcher::no_change_loop_diagnostic;
 use tokio::task::JoinError;
 
-use crate::docserver::{DocumentId, LeaseId, Revision, TransactionId};
+use crate::docserver::{
+	DocumentId, LeaseId, Revision, TransactionId, lsp_registry::LspRegistryError,
+};
 
 /// The range coordinate system associated with an invalid range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,7 +71,7 @@ pub enum Error {
 	#[error("invalid content: {reason}")]
 	InvalidContent {
 		/// Why the content was rejected.
-		reason: Str,
+		reason: InvalidContentReason,
 	},
 
 	/// The requested document is not known to the Environment.
@@ -171,7 +174,7 @@ pub enum Error {
 	#[error("protocol failure: {reason}")]
 	Protocol {
 		/// The protocol violation.
-		reason: Str,
+		reason: ProtocolViolation,
 	},
 
 	/// A document worker task failed.
@@ -271,6 +274,120 @@ pub enum Error {
 		#[source]
 		source:    io::Error,
 	},
+}
+
+/// Why supplied document content was rejected. Each message is fixed text, so
+/// the reason is a variant rather than a rendered string.
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidContentReason {
+	/// A language identifier was empty.
+	#[error("language id must not be empty")]
+	EmptyLanguageId,
+	/// A document reported as missing still carried content.
+	#[error("a missing document cannot have content")]
+	MissingDocumentWithContent,
+	/// Snapshot length disagrees with the head it claims.
+	#[error("snapshot byte length does not match its head")]
+	SnapshotLengthMismatch,
+	/// Snapshot bytes do not hash to the revision they claim.
+	#[error("snapshot bytes do not match their revision")]
+	SnapshotRevisionMismatch,
+	/// Text document content is not UTF-8.
+	#[error("text document content is not valid UTF-8")]
+	TextDocumentNotUtf8,
+	/// Text content supplied to a write is not UTF-8.
+	#[error("text content is not valid UTF-8")]
+	TextContentNotUtf8,
+	/// The base snapshot is too large to address with byte coordinates.
+	#[error("base snapshot is too large for byte coordinates")]
+	BaseSnapshotTooLarge,
+	/// The base snapshot is not UTF-8 and cannot be edited as text.
+	#[error("base snapshot is not valid UTF-8 and cannot be edited as text")]
+	BaseSnapshotNotUtf8,
+	/// An `omp.hashline` payload did not contain exactly one file section.
+	#[error("omp.hashline payload must contain exactly one file section")]
+	HashlinePayloadSections,
+	/// An `omp.hashline` section named no exact snapshot tag.
+	#[error("omp.hashline section must include an exact snapshot tag")]
+	HashlineMissingSnapshotTag,
+	/// A text intent in `omp.hashline` also requested filesystem operations.
+	#[error("omp.hashline text intents cannot contain filesystem operations")]
+	HashlineFilesystemOperations,
+	/// A snapshot has more lines than the line index can address.
+	#[error("snapshot has too many lines")]
+	SnapshotTooManyLines,
+	/// A copy source is longer than the protocol allows.
+	#[error("copy source length exceeds the protocol limit")]
+	CopySourceTooLarge,
+	/// A document ran out of revision sequence numbers.
+	#[error("document revision sequence exhausted")]
+	RevisionSequenceExhausted,
+	/// A document is larger than the configured limit.
+	#[error("document {} is {bytes} bytes; the configured limit is {limit} bytes", .path.display())]
+	DocumentTooLarge {
+		/// The oversized document path.
+		path:  PathBuf,
+		/// The document's byte length.
+		bytes: u64,
+		/// The configured byte limit.
+		limit: u64,
+	},
+	/// Byte edits were not sorted, non-overlapping, and distinct.
+	#[error("byte edits must be sorted, non-overlapping, and have distinct starts")]
+	EditsNotSorted,
+	/// A byte coordinate does not fit in `u64`.
+	#[error("byte coordinate does not fit in u64")]
+	ByteCoordinateU64,
+	/// A byte coordinate does not fit in `usize`.
+	#[error("byte coordinate does not fit in usize")]
+	ByteCoordinateUsize,
+	/// A canonical edit range overflowed `usize`.
+	#[error("canonical edit range overflowed usize")]
+	CanonicalEditRangeOverflow,
+	/// A canonical replacement range overflowed `usize`.
+	#[error("canonical replacement range overflowed usize")]
+	CanonicalReplacementRangeOverflow,
+	/// A base-side mapping overflowed `usize`.
+	#[error("base mapping overflowed usize")]
+	BaseMappingOverflow,
+	/// A head-side mapping overflowed `usize`.
+	#[error("head mapping overflowed usize")]
+	HeadMappingOverflow,
+	/// A mapped edit range was reversed.
+	#[error("mapped edit range was reversed")]
+	MappedEditRangeReversed,
+	/// The edited content length overflowed `usize`.
+	#[error("edited content length overflowed usize")]
+	EditedContentLengthOverflow,
+	/// Mapped edits were out of bounds or overlapping.
+	#[error("mapped edits were out of bounds or overlapping")]
+	MappedEditsOutOfBounds,
+	/// The edited content length did not match its checked size.
+	#[error("edited content length did not match its checked size")]
+	EditedContentLengthMismatch,
+	/// An edit intent produced no change repeatedly; the patcher's diagnostic
+	/// names the path and the repeat count.
+	#[error("{}", no_change_loop_diagnostic(.path, *.count))]
+	NoChangeLoop {
+		/// The document path the repeated no-op edit targeted.
+		path:  Str,
+		/// How many consecutive no-change edits were seen.
+		count: u32,
+	},
+}
+
+/// Why a protocol message or protocol state transition was invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolViolation {
+	/// The document actor stopped before answering.
+	#[error("document actor is unavailable")]
+	ActorUnavailable,
+	/// A document formatter reported failure (test fixtures).
+	#[error("formatter failed")]
+	FormatterFailed,
+	/// The LSP registry rejected the request.
+	#[error(transparent)]
+	LspRegistry(Box<LspRegistryError>),
 }
 
 /// A document-server result.

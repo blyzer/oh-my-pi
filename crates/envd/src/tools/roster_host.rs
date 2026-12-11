@@ -583,9 +583,7 @@ impl<'a> EnvironmentHost<'a> {
 			self.workspace.clone(),
 			document_cache::project_document_cache(self.state_dir),
 		));
-		self.read_blobs = Some(
-			SessionReadBlobs::open(self.blobs.clone(), self.session_id).map_err(EnvdError::State)?,
-		);
+		self.read_blobs = Some(SessionReadBlobs::open(self.blobs.clone(), self.session_id));
 		let conflicts = Arc::new(ConflictRegistry::default());
 		self.conflicts = Some(Arc::clone(&conflicts));
 		self.ensure_security_service();
@@ -630,7 +628,7 @@ impl<'a> EnvironmentHost<'a> {
 				force_hashline,
 				..omp_tools::edit::EditRevisionCandidates::default()
 			})
-			.map_err(EnvdError::EditDialect)?
+			.map_err(EnvdError::edit_dialect)?
 			.revision;
 		self.read_policy = Some(production_read_policy(self.tool_settings, &selected_edit));
 		self.search_policy = Some(production_search_policy(self.tool_settings));

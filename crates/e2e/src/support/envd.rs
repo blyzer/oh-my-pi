@@ -14,8 +14,8 @@ use omp_env::{
 	Admitter, BlobDownloadEvent, EnvClient, FramePipe, InProcessEnvTransport, in_process_frames,
 };
 use omp_envd::{
-	ActiveContentInputs, EnvServer, RegistryBridges, exthost::ConvarControlFactory,
-	worker::ExtHostConfig,
+	ActiveContentInputs, EnvServer, ExtensionDataBinding, RegistryBridges,
+	exthost::ConvarControlFactory, worker::ExtHostConfig,
 };
 use omp_ext::workspace_trust::WorkspaceTrust;
 use omp_proto::{
@@ -316,6 +316,7 @@ enum OpenKind {
 enum Registered<'a> {
 	Fixture(&'a PythonExtension),
 	Admitted(&'a AdmittedNativeExtension),
+	AdmittedMany(&'a [AdmittedNativeExtension]),
 }
 
 /// Owner resources [`OpenKind::SessionHost`] keeps alive for the harness
@@ -330,12 +331,13 @@ struct SessionOwner {
 /// It serves `EnvClient::in_process` channels, so no process, socket or frame
 /// codec sits between a client and the production host.
 pub struct InProcessEnvHarness {
-	primary:   InProcessConnection,
-	data_task: Option<JoinHandle<()>>,
-	shutdown:  CancellationToken,
-	server:    Arc<EnvServer>,
-	roots:     InProcessRoots,
-	_owner:    Option<SessionOwner>,
+	primary:          InProcessConnection,
+	data_task:        Option<JoinHandle<()>>,
+	extra_data_tasks: Vec<JoinHandle<()>>,
+	shutdown:         CancellationToken,
+	server:           Arc<EnvServer>,
+	roots:            InProcessRoots,
+	_owner:           Option<SessionOwner>,
 }
 
 /// One hello-complete client connection to an [`InProcessEnvHarness`].
@@ -428,6 +430,25 @@ impl InProcessEnvHarness {
 		.await
 	}
 
+	/// Opens the local authority over `scratch` with every admitted extension in
+	/// `extensions` registered behind its own CONTROL extension host, in the
+	/// order given. Each one keeps its own DATA socket.
+	pub async fn spawn_with_admitted_extensions(
+		scratch: Scratch,
+		extensions: &[AdmittedNativeExtension],
+	) -> Result<Self> {
+		let (project, state) = (scratch.project().to_path_buf(), scratch.state().to_path_buf());
+		Self::open(
+			project,
+			state,
+			InProcessRoots::Scratch(scratch),
+			OpenKind::Local,
+			Some(Registered::AdmittedMany(extensions)),
+			None,
+		)
+		.await
+	}
+
 	/// Opens the project-mode authority over `scratch` with `extension`
 	/// registered behind its CONTROL extension host.
 	///
@@ -514,6 +535,7 @@ impl InProcessEnvHarness {
 		owner: Option<SessionOwner>,
 	) -> Result<Self> {
 		let (mut ext_host_config, con, convars) = open_inputs()?;
+		let mut extra_bindings: Vec<ExtensionDataBinding> = Vec::new();
 		let binding = match extension {
 			Some(Registered::Fixture(extension)) => {
 				let install = extension.install(&project, &state, SESSION_ID, SESSION_GENERATION)?;
@@ -524,6 +546,14 @@ impl InProcessEnvHarness {
 				let install = install_admitted(extension, &state, SESSION_ID, SESSION_GENERATION)?;
 				ext_host_config.extensions.push(install.spec);
 				Some(install.binding)
+			},
+			Some(Registered::AdmittedMany(extensions)) => {
+				for extension in extensions {
+					let install = install_admitted(extension, &state, SESSION_ID, SESSION_GENERATION)?;
+					ext_host_config.extensions.push(install.spec);
+					extra_bindings.push(install.binding);
+				}
+				None
 			},
 			None => None,
 		};
@@ -589,9 +619,21 @@ impl InProcessEnvHarness {
 					.await;
 			})
 		});
+		let extra_data_tasks = extra_bindings
+			.into_iter()
+			.map(|binding| {
+				let data_server = Arc::clone(&server);
+				let data_shutdown = shutdown.clone();
+				tokio::spawn(async move {
+					let _ = data_server
+						.serve_extension_uds(binding, data_shutdown)
+						.await;
+				})
+			})
+			.collect::<Vec<_>>();
 		let primary = InProcessConnection::open(&server, "omp-e2e-embedded").await?;
 		cleanup.disarm();
-		Ok(Self { primary, data_task, shutdown, server, roots, _owner: owner })
+		Ok(Self { primary, data_task, extra_data_tasks, shutdown, server, roots, _owner: owner })
 	}
 
 	/// Opens another hello-complete connection to the same authority.
@@ -633,6 +675,10 @@ impl InProcessEnvHarness {
 			task.abort();
 			let _ = task.await;
 		}
+		for task in self.extra_data_tasks.drain(..) {
+			task.abort();
+			let _ = task.await;
+		}
 	}
 }
 
@@ -640,6 +686,9 @@ impl Drop for InProcessEnvHarness {
 	fn drop(&mut self) {
 		self.shutdown.cancel();
 		if let Some(task) = self.data_task.take() {
+			task.abort();
+		}
+		for task in &self.extra_data_tasks {
 			task.abort();
 		}
 	}

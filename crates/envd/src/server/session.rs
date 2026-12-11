@@ -424,7 +424,7 @@ impl EnvServer {
 		control_bindings
 			.resources
 			.set(Arc::clone(&resources))
-			.map_err(|_| EnvdError::State(sf!("CONTROL URL resolver owner was already bound")))?;
+			.map_err(|_| EnvdError::ControlUrlResolverAlreadyBound)?;
 		ext_hosts.activate_control_hosts().await?;
 		let identity = ServerIdentity {
 			workspace_id: hello.workspace_id,
@@ -778,7 +778,7 @@ impl EnvServer {
 		control_bindings
 			.resources
 			.set(Arc::clone(&resources))
-			.map_err(|_| EnvdError::State(sf!("CONTROL URL resolver owner was already bound")))?;
+			.map_err(|_| EnvdError::ControlUrlResolverAlreadyBound)?;
 		ext_hosts.activate_control_hosts().await?;
 		let identity = ServerIdentity {
 			workspace_id: hello.workspace_id,
@@ -1064,7 +1064,7 @@ impl EnvServer {
 		control_bindings
 			.resources
 			.set(Arc::clone(&resources))
-			.map_err(|_| EnvdError::State(sf!("CONTROL URL resolver owner was already bound")))?;
+			.map_err(|_| EnvdError::ControlUrlResolverAlreadyBound)?;
 		ext_hosts.activate_control_hosts().await?;
 		let identity = ServerIdentity {
 			workspace_id: owner_info.workspace_id,

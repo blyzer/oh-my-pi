@@ -84,7 +84,7 @@ pub use edit_adapter::{
 pub use environment::{
 	Environment, EnvironmentSession, WorkspaceLeaseConflict, WorkspaceLeaseId, WorkspaceLeaseOutcome,
 };
-pub use error::{Error, RangeKind, Result};
+pub use error::{Error, InvalidContentReason, ProtocolViolation, RangeKind, Result};
 pub use fs::{
 	CopyOutcome, DestinationOverwritePolicy, DirectoryEntry, ExistingDirectoryPolicy, FileKind,
 	FollowSymlinks, PathMetadata, PortablePermissions, SymlinkTarget, SymlinkTargetForm,

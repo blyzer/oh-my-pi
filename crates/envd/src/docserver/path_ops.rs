@@ -16,6 +16,7 @@ use crate::docserver::{
 	DocumentHead, DocumentId, DocumentPresence, DocumentStore, Error, ReadBody, ReadSelection,
 	Result, Revision, TransactionId,
 	environment::WorkspaceMutationGuard,
+	error::InvalidContentReason,
 	fs::{
 		CopyOutcome, DestinationOverwritePolicy, DirectoryEntry, DiskState, ExistingDirectoryPolicy,
 		FileKind, FollowSymlinks, PathMetadata, PortablePermissions, SymlinkTarget,
@@ -325,7 +326,7 @@ impl PathService {
 					.copy_source_bytes(&source, follow_source, cancellation)
 					.await?;
 				let bytes_copied = u64::try_from(bytes.len()).map_err(|_| Error::InvalidContent {
-					reason: sf!("copy source length exceeds the protocol limit"),
+					reason: InvalidContentReason::CopySourceTooLarge,
 				})?;
 				ensure_not_cancelled(cancellation, &destination_metadata.path, "copy path")?;
 				let outcome = self

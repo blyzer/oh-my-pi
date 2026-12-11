@@ -1,9 +1,9 @@
 /// ADR 0081 piece 1 and piece 2: the `InvokeDevice` frame, run over the wire
-/// against an embedded Environment whose `exec` root is a native test double.
-/// The double declares what the BuildBuddy `exec` parent declares for every
-/// leaf (`extensions/buildbuddy/src/omp_buildbuddy/devices.py`): one fetch with
-/// credentials, on the host. It counts the calls that reach it, so a test can
-/// tell a call that ran from one that was asked for or refused.
+/// against an embedded Environment whose `exec_buildbuddy` root is a native
+/// test double. The double declares what the BuildBuddy `exec` parent declares
+/// for every leaf (`extensions/buildbuddy/src/omp_buildbuddy/devices.py`): one
+/// fetch with credentials, on the host. It counts the calls that reach it, so a
+/// test can tell a call that ran from one that was asked for or refused.
 mod client_device {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,7 +22,7 @@ mod client_device {
 	}
 
 	/// A native `exec` device that counts its calls and answers each with an
-	/// operation identity, as `exec/start` does.
+	/// operation identity, as `exec_buildbuddy/start` does.
 	struct ExecDouble {
 		spec:  omp_tool::ToolSpec,
 		calls: Arc<AtomicUsize>,
@@ -66,13 +66,13 @@ mod client_device {
 		}
 	}
 
-	/// The `exec` root as the BuildBuddy parent declares it: one fetch with
-	/// credentials for every leaf, run on the host.
+	/// The `exec_buildbuddy` root as the BuildBuddy parent declares it: one
+	/// fetch with credentials for every leaf, run on the host.
 	fn exec_spec() -> omp_tool::ToolSpec {
 		omp_tool::ToolSpec {
-			name:            sf!("exec"),
-			rev:             omp_tool::Rev { family: sf!("test"), n: 1 },
-			description:     sf!("exec test double"),
+			name:            sf!("exec_buildbuddy"),
+			rev:             omp_tool::Rev { family: sf!("buildbuddy"), n: 1 },
+			description:     sf!("exec_buildbuddy test double"),
 			schema:          Bytes::from_static(br#"{"type":"object"}"#),
 			constraint:      omp_tool::Constraint::None,
 			effects:         Effects {
@@ -92,8 +92,9 @@ mod client_device {
 		}
 	}
 
-	/// An embedded Environment whose `exec` root is the native double, under the
-	/// approval `mode` (`sv_tools_approval_mode`). Returns the call counter.
+	/// An embedded Environment whose `exec_buildbuddy` root is the native
+	/// double, under the approval `mode` (`sv_tools_approval_mode`). Returns
+	/// the call counter.
 	async fn exec_daemon(
 		mode: &str,
 	) -> (Arc<EnvServer>, Arc<AtomicUsize>, tempfile::TempDir, tempfile::TempDir) {
@@ -183,23 +184,25 @@ mod client_device {
 
 	/// ADR 0081, second review, "A paid call is allowed by default". The `exec`
 	/// parent declares one fetch with credentials for every leaf, and `write`
-	/// admits every tier up to `write`, so the tier alone lets `exec/start`
-	/// through. `exec/start` starts remote execution the operator pays for: it
-	/// must ask first, and it must ask for the leaf's own path, so a grant for a
-	/// sibling cannot cover it. Refused, it never reaches the leaf; approved, it
-	/// runs once.
+	/// admits every tier up to `write`, so the tier alone lets
+	/// `exec_buildbuddy/start` through. `exec_buildbuddy/start` starts remote
+	/// execution the operator pays for: it must ask first, and it must ask for
+	/// the leaf's own path, so a grant for a sibling cannot cover it. Refused,
+	/// it never reaches the leaf; approved, it runs once.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn exec_start_asks_before_it_runs_under_write() {
 		let (server, calls, _root, _state) = exec_daemon("write").await;
 		let (client, serving) = relay_client(&server).await;
 
-		let Met::Asked { request_id, query, call } =
-			call_and_watch(&client, invoke("start-refused", "exec/start", "buildbuddy.1", b"{}"))
-				.await
+		let Met::Asked { request_id, query, call } = call_and_watch(
+			&client,
+			invoke("start-refused", "exec_buildbuddy/start", "buildbuddy.1", b"{}"),
+		)
+		.await
 		else {
 			panic!(
-				"`exec/start` ran under `write` without asking: no approval query for the leaf or its \
-				 named host ({} call(s) reached the leaf)",
+				"`exec_buildbuddy/start` ran under `write` without asking: no approval query for the \
+				 leaf or its named host ({} call(s) reached the leaf)",
 				calls.load(Ordering::SeqCst)
 			);
 		};
@@ -207,7 +210,7 @@ mod client_device {
 			query
 				.reasons
 				.iter()
-				.any(|reason| reason.subject.ends_with("exec/start")),
+				.any(|reason| reason.subject.ends_with("exec_buildbuddy/start")),
 			"the query does not name the leaf, so a grant for a sibling could cover it: {:?}",
 			query
 				.reasons
@@ -221,13 +224,19 @@ mod client_device {
 			.expect("refuse the query");
 		let refused = format!("{:?}", call.await.expect("device call task"));
 		assert!(refused.contains("denied by approval policy"), "{refused}");
-		assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused `exec/start` reached the leaf");
+		assert_eq!(
+			calls.load(Ordering::SeqCst),
+			0,
+			"a refused `exec_buildbuddy/start` reached the leaf"
+		);
 
-		let Met::Asked { request_id, query, call } =
-			call_and_watch(&client, invoke("start-approved", "exec/start", "buildbuddy.1", b"{}"))
-				.await
+		let Met::Asked { request_id, query, call } = call_and_watch(
+			&client,
+			invoke("start-approved", "exec_buildbuddy/start", "buildbuddy.1", b"{}"),
+		)
+		.await
 		else {
-			panic!("`exec/start` ran without asking after a refusal");
+			panic!("`exec_buildbuddy/start` ran without asking after a refusal");
 		};
 		client
 			.answer_approval(request_id, query.query_id, decision(true))
@@ -236,9 +245,13 @@ mod client_device {
 		let result = call
 			.await
 			.expect("device call task")
-			.expect("an approved `exec/start` runs");
+			.expect("an approved `exec_buildbuddy/start` runs");
 		assert_eq!(json_of(&result), serde_json::json!({"operation": "op-1"}));
-		assert_eq!(calls.load(Ordering::SeqCst), 1, "an approved `exec/start` did not run once");
+		assert_eq!(
+			calls.load(Ordering::SeqCst),
+			1,
+			"an approved `exec_buildbuddy/start` did not run once"
+		);
 		drop(client);
 		serving.abort();
 	}
@@ -251,11 +264,13 @@ mod client_device {
 	async fn under_always_ask_the_named_fetch_asks_before_it_runs() {
 		let (server, calls, _root, _state) = exec_daemon("always-ask").await;
 		let (client, serving) = relay_client(&server).await;
-		let Met::Asked { request_id, query, call } =
-			call_and_watch(&client, invoke("fetch-asks", "exec/describe", "buildbuddy.1", b"{}"))
-				.await
+		let Met::Asked { request_id, query, call } = call_and_watch(
+			&client,
+			invoke("fetch-asks", "exec_buildbuddy/describe", "buildbuddy.1", b"{}"),
+		)
+		.await
 		else {
-			panic!("`exec/describe` ran under `always-ask` without asking its host");
+			panic!("`exec_buildbuddy/describe` ran under `always-ask` without asking its host");
 		};
 		assert!(
 			query.reasons.iter().all(|reason| reason.kind == "network"),
@@ -280,9 +295,14 @@ mod client_device {
 	async fn the_other_exec_leaves_run_unasked_under_write() {
 		let (server, calls, _root, _state) = exec_daemon("write").await;
 		let (client, serving) = relay_client(&server).await;
-		for (done, leaf) in ["exec/describe", "exec/poll", "exec/get_log", "exec/cancel"]
-			.into_iter()
-			.enumerate()
+		for (done, leaf) in [
+			"exec_buildbuddy/describe",
+			"exec_buildbuddy/poll",
+			"exec_buildbuddy/get_log",
+			"exec_buildbuddy/cancel",
+		]
+		.into_iter()
+		.enumerate()
 		{
 			let request =
 				invoke(&format!("leaf-{done}"), leaf, "buildbuddy.1", br#"{"operation":"op-1"}"#);
@@ -308,9 +328,9 @@ mod client_device {
 			.into_iter()
 			.enumerate()
 		{
-			let request = invoke(&format!("rev-{done}"), "exec/describe", rev, b"{}");
+			let request = invoke(&format!("rev-{done}"), "exec_buildbuddy/describe", rev, b"{}");
 			let Met::Ran(result) = call_and_watch(&client, request).await else {
-				panic!("`exec/describe` at rev {rev:?} asked under `write`");
+				panic!("`exec_buildbuddy/describe` at rev {rev:?} asked under `write`");
 			};
 			let result = result.unwrap_or_else(|error| panic!("rev {rev:?} was refused: {error:?}"));
 			assert_eq!(json_of(&result), serde_json::json!({"operation": "op-1"}), "rev {rev:?}");
@@ -339,11 +359,13 @@ mod client_device {
 			configured_probe_daemon(registry, &["sv_tools_approval_mode always-ask"]).await;
 		let (client, serving) = relay_client(&server).await;
 
-		let Met::Asked { request_id, query, call } =
-			call_and_watch(&client, invoke("remote-refused", "exec/describe", "buildbuddy.1", b"{}"))
-				.await
+		let Met::Asked { request_id, query, call } = call_and_watch(
+			&client,
+			invoke("remote-refused", "exec_buildbuddy/describe", "buildbuddy.1", b"{}"),
+		)
+		.await
 		else {
-			panic!("a remote `exec/describe` settled under `always-ask` before it asked");
+			panic!("a remote `exec_buildbuddy/describe` settled under `always-ask` before it asked");
 		};
 		client
 			.answer_approval(request_id, query.query_id, decision(false))
@@ -355,11 +377,13 @@ mod client_device {
 			"{refused}"
 		);
 
-		let Met::Asked { request_id, query, call } =
-			call_and_watch(&client, invoke("remote-approved", "exec/describe", "buildbuddy.1", b"{}"))
-				.await
+		let Met::Asked { request_id, query, call } = call_and_watch(
+			&client,
+			invoke("remote-approved", "exec_buildbuddy/describe", "buildbuddy.1", b"{}"),
+		)
+		.await
 		else {
-			panic!("a remote `exec/describe` settled under `always-ask` before it asked");
+			panic!("a remote `exec_buildbuddy/describe` settled under `always-ask` before it asked");
 		};
 		client
 			.answer_approval(request_id, query.query_id, decision(true))
@@ -367,6 +391,28 @@ mod client_device {
 			.expect("approve the query");
 		let refused = format!("{:?}", call.await.expect("device call task"));
 		assert!(refused.contains("owned by the remote environment host"), "{refused}");
+		drop(client);
+		serving.abort();
+	}
+
+	/// The client reaches the delegate roots only. The retired shared `exec`
+	/// root and roots that name no delegate are refused before their path is
+	/// looked up, so nothing under them runs (ADR 0081, owner decision
+	/// 2026-12-10).
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_root_that_is_not_a_delegate_root_is_refused_before_lookup() {
+		let (server, calls, _root, _state) = exec_daemon("write").await;
+		let (client, serving) = relay_client(&server).await;
+		for path in ["exec/describe", "exec_/describe", "ci_host/status"] {
+			let request =
+				invoke(&format!("refused-{}", path.replace('/', "-")), path, "buildbuddy.1", b"{}");
+			let refused = format!("{:?}", client.invoke_device(request).await);
+			assert!(
+				refused.contains("the device root is not invocable by a client"),
+				"{path}: {refused}"
+			);
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused root reached a leaf");
 		drop(client);
 		serving.abort();
 	}

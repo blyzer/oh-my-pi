@@ -35,6 +35,7 @@ use crate::docserver::{
 	DocumentSnapshot, DocumentStore, Error as DocumentError, LanguageId, LeaseId, ReadBody,
 	ReadSelection, Result as DocumentResult, Revision, TransactionId,
 	diagnostics_ledger::{DiagnosticDelta, DiagnosticsLedger},
+	error::ProtocolViolation,
 	format_options,
 	lsp::{
 		LspActivity, LspDocument, LspError, LspResponse, LspResponseOutcome, LspServer,
@@ -2847,7 +2848,7 @@ const fn language_for_head(head: &DocumentHead) -> Option<&LanguageId> {
 }
 
 fn registry_protocol_error(error: LspRegistryError) -> DocumentError {
-	DocumentError::Protocol { reason: Str::new(error.to_string()) }
+	DocumentError::Protocol { reason: ProtocolViolation::LspRegistry(Box::new(error)) }
 }
 
 const fn lsp_document<'a>(

@@ -208,9 +208,37 @@ Owner decisions on the open questions of `docs/research/e2b-microvm-vibemon-eval
 
 This amendment changes no record's status.
 
+## Amendment (2026-12-10): temporary ComputeSDK exception to the repo-source rule
+
+Owner decision of 2026-12-10. It is a time-boxed exception to item 4 of the amendment above (Q3 of `docs/research/e2b-microvm-vibemon-eval.md` section 6, decided NO the same day), so that third-party CI research on ComputeSDK can see repo content. Item 4 stands in every other respect. Nothing here accepts a record or ratifies a D5 or D6 number.
+
+1. **Exception.** Until **2027-01-09** (30 days from 2026-12-10), repo content may be sent to one third-party provider, ComputeSDK, for CI research only. Nothing else in item 4 is relaxed: E2B Cloud stays excluded, and the no-spend decision (Q4) is not changed. Any spend needs its own owner approval.
+2. **It takes effect per trial, not by this text.** The exception applies to a specific trial only when the owner approves that trial, by name. Until then no repo content may be sent. This amendment authorizes no run: not Trial 1 (Hetzner), not any ComputeSDK run.
+3. **Data covered.** Repo contents and branches only. Not covered, and never sent: secrets, credentials, CI tokens, private submodules. The E2B cloud key stays out of every run. E2B is used only for the local Vibemon endpoint on an owner-supplied host (item 4, item 5).
+4. **Approver.** The repo owner (EnverFrancisco). No agent may approve, extend or widen a trial.
+5. **Deletion.** By 2027-01-09 all repo content and branches held by ComputeSDK are deleted, and the owner confirms it. After that date nothing more is sent. The exception is closed only when the owner's confirmation is recorded in the STATUS row for this record.
+6. **Evidence before any extension.** An extension past 2027-01-09, or any use of ComputeSDK as a P3 or P4 option, needs a new amendment. The trial must first show a measured gain over the current runner on the same workload (same commit, both runners measured, the baseline first as D5 does), with the numbers written to a research note. ComputeSDK's pricing, limits, data retention and terms: not verified (no repo document covers them); the trial's approval lists what the owner read.
+7. **Unchanged.** Item 3 (the Q7 rule), item 5 (Vibemon coupling), the D5 host rules and gates X0 to X9.
+
+This amendment changes no record's status.
+
+## Amendment (2026-12-11): V0's first adapter is Apple `container` on this Mac; vendors are extension adapters (O11); Windows hypervisor deferred
+
+Owner decisions of 2026-12-11. They amend D5 and item 2 ("Hosts") of the first amendment of 2026-12-10, and answer O11. Nothing here accepts a record or ratifies a D5 or D6 number; the numbers stay proposals for the owner (O9).
+
+1. **First adapter (amends D5 and item 2 of the first amendment of 2026-12-10).** The V0 spike runs on this Mac (Apple silicon M1 Pro, macOS 27.2.1) with Apple `container` as its first adapter. Apple `container` is Apple's open-source container tool on Virtualization.framework. The user installs it; omp neither bundles nor redistributes it (D3). V0 no longer needs a Linux/KVM host to start. The Vibemon/E2B half (Linux/KVM) and other KVM-based tools (Firecracker, libkrun, Cloud Hypervisor) become later adapters, measured when a Linux/KVM host exists. None is dropped. Where D5 names one Linux/KVM host and the same Vibemon commit on both hosts, that rule binds the Vibemon half only. The D5 rule that the Mac must not be the CI Mac while CI runs still applies, and this Mac still runs oh-my-pi's self-hosted GitHub Actions runners.
+2. **What is known about this host.** Recorded in the repo: the H0 probe passed on this Mac (`hv_vm_create` returned `HV_SUCCESS` with the hypervisor entitlement; `docs/research/microvm-v0.md`, section H0). Stated by the owner and not recorded in the repo: this M1 Pro has no nested virtualization, so a Linux guest has no `/dev/kvm`. Not verified: Apple `container` install, version, start latency, memory, parallel behavior.
+3. **Gates (D5, D6).** X0 to X9 and the baselines stay proposals (O9 unchanged). This is a reading of the D5 table, for the owner to confirm. Vibemon-specific, so they wait for the later adapter: X0 (Vibemon commit age and its own Linux/KVM suite; its FAIL at the pin stays recorded in the V0 note and says nothing about Apple `container`), the "same Vibemon commit" host rule, and the Vibemon/E2B coupling in X1 (the `vmon.ts` reference adapter), X2 (the E2B resume basis), X3 (the E2B client) and X8 (the Vibemon gateway route, O10). The other gates (X4 workspace in, X5 cancel and kill, X6 reattach, X7 egress, X9 density, baselines B0r and B0c) measure behavior any adapter has. Even so, the Apple `container` adapter needs its own pass lines, proposed in the V0 note for the owner to ratify under O9, before any number is claimed for it. The D5 method (30 repeats where repeated) is unchanged.
+4. **O11 answered (D2, O11).** The core holds one generic MicroVM capability behind the existing `ExecutionBackend` contract, plus the mock backend of ADR 0052's order of work. Every vendor or VM tool (Apple `container`, Vibemon/E2B, Firecracker, libkrun, and future ones) is an adapter shipped as an extension (ADR 0049 T2). It is not a `Backend` variant in `omp-sandbox` and not a core crate; this restates D2. The Apple `container` adapter drives the `container` CLI as a subprocess first. The text of O11 above is not edited.
+5. **Host requirement.** Answered per adapter in ADR 0052 (Amendment, 2026-12-11). The core capability is host-neutral, and each adapter declares its host: Apple `container` on macOS with Apple silicon through Virtualization.framework; KVM adapters on Linux with `/dev/kvm`.
+6. **Windows hypervisor (WHP, Hyper-V).** Deferred and out of scope. If a Windows trigger of D7 fires, a Windows adapter uses the same adapter slot. No Windows work now; O7 stands.
+7. **Unchanged.** The Q7 rule (item 3 of the first amendment of 2026-12-10): a Linux VM is never macOS confinement, and Seatbelt stays. D1: no VM-backed macOS sandbox backend. D2: no production MicroVM backend ships until V0 passes, and this amendment authorizes no code. The ComputeSDK exception (second amendment of 2026-12-10), and items 4 and 5 of the first (repo source, Vibemon coupling). Every open question other than O11.
+
+This amendment changes no record's status.
+
 ## Status in omp
 
-**Status: Not started; research only.** V0 reopened 2026-12-10 (Amendment above, trigger P); no VM backend or spike code exists. Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).
+**Status: Not started; research only.** V0 reopened 2026-12-10 (Amendment above, trigger P); no VM backend or spike code exists. V0's first adapter is Apple `container` on this Mac (Amendment of 2026-12-11); it is not installed or run, and no Apple `container` gate number is claimed. A temporary ComputeSDK content exception (second amendment of 2026-12-10) runs to 2027-01-09 and takes effect only for an owner-approved trial; none is approved. Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).
 
 ## References
 

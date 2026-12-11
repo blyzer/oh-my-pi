@@ -10,13 +10,13 @@ pub enum EnvdError {
 	Io(#[from] io::Error),
 	/// The document authority could not be connected or verified.
 	#[error("document authority failed: {0}")]
-	Document(Str),
+	Document(DocumentAuthorityFault),
 	/// The canonical workspace could not be opened.
 	#[error("workspace host failed: {0}")]
-	Workspace(Str),
+	Workspace(WorkspaceFault),
 	/// The content-addressed blob store could not be opened.
 	#[error("blob host failed: {0}")]
-	Blob(Str),
+	Blob(BlobFault),
 	/// The scoped exec materialization store could not be opened.
 	#[error(transparent)]
 	Materialization(#[from] MaterializationError),
@@ -25,13 +25,16 @@ pub enum EnvdError {
 	Exec(#[from] ExecError),
 	/// The non-session durable state authority could not be opened.
 	#[error("state authority failed: {0}")]
-	State(Str),
+	State(Box<dyn std::error::Error + Send + Sync>),
+	/// The per-session `CONTROL URL` resolver owner was bound twice.
+	#[error("state authority failed: CONTROL URL resolver owner was already bound")]
+	ControlUrlResolverAlreadyBound,
 	/// The owner's `~/.o2` configuration root could not be resolved.
 	#[error("user configuration root could not be resolved")]
 	ConfigRoot(#[from] omp_core::dirs::DataDirError),
 	/// The embedded Python runtime used by `eval` could not be initialized.
 	#[error("eval runtime failed: {0}")]
-	Eval(Str),
+	Eval(EvalFault),
 	/// A Python extension host could not be started or supervised.
 	#[error(transparent)]
 	ExtensionHost(#[from] ExtHostError),
@@ -47,13 +50,13 @@ pub enum EnvdError {
 	/// A worker advertised a declaration that cannot have a stable registry
 	/// identity.
 	#[error("invalid worker tool declaration: {0}")]
-	WorkerDeclaration(Str),
+	WorkerDeclaration(WorkerDeclarationFault),
 	/// A worker advertised a malformed or incompatible protocol argument schema.
 	#[error("invalid worker tool declaration schema")]
 	WorkerProtocolSchema(#[from] omp_tool::ProtocolSchemaError),
 	/// The selected edit dialect was not a registered built-in revision.
 	#[error("invalid edit dialect: {0}")]
-	EditDialect(Str),
+	EditDialect(EditDialectFault),
 	/// Production assembly encountered a second live declaration for one name.
 	#[error("duplicate production tool name: {name}")]
 	DuplicateToolName {
@@ -142,46 +145,300 @@ pub enum EnvdError {
 	},
 }
 
+/// Why the selected edit dialect was refused.
+#[derive(Debug, Error)]
+pub enum EditDialectFault {
+	/// The configured revision cascade rejected its candidate.
+	#[error(transparent)]
+	Revision(#[from] omp_tools::edit::EditRevisionError),
+	/// A catalog-declared revision stamp did not parse.
+	#[error(transparent)]
+	Parse(#[from] omp_tool::RevParseError),
+}
+
+/// Why a worker or prelude declaration was refused by the registry. Each
+/// variant is one refusal; the enclosing `EnvdError` adds its prefix.
+#[derive(Debug, Error)]
+pub enum WorkerDeclarationFault {
+	/// Refusal `PreludeNoDefinition`.
+	#[error("prelude helper declaration has no definition")]
+	PreludeNoDefinition,
+	/// Refusal `PreludeNoExtensionId`.
+	#[error("prelude helper declaration has no extension id")]
+	PreludeNoExtensionId,
+	/// Refusal `PreludeDeclaredByBoth`.
+	#[error("prelude helper {helper} is declared by both {first} and {owner}")]
+	PreludeDeclaredByBoth {
+		/// The `helper` fact.
+		helper: Str,
+		/// The `first` fact.
+		first:  Str,
+		/// The `owner` fact.
+		owner:  Str,
+	},
+	/// Refusal `PreludeShadowsBuiltin`.
+	#[error("prelude helper {helper} shadows a prelude builtin")]
+	PreludeShadowsBuiltin {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeDunderNamespace`.
+	#[error("prelude helper {helper} uses the reserved dunder namespace")]
+	PreludeDunderNamespace {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeInvalidName`.
+	#[error("prelude helper {helper} has an invalid name")]
+	PreludeInvalidName {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludePythonKeyword`.
+	#[error("prelude helper {helper} uses a Python keyword")]
+	PreludePythonKeyword {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeCollidesWithTool`.
+	#[error("prelude helper {helper} collides with a worker tool")]
+	PreludeCollidesWithTool {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeParamInvalidName`.
+	#[error("prelude helper {helper} parameter {parameter} has an invalid name")]
+	PreludeParamInvalidName {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamPythonKeyword`.
+	#[error("prelude helper {helper} parameter {parameter} uses a Python keyword")]
+	PreludeParamPythonKeyword {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamDuplicate`.
+	#[error("prelude helper {helper} declares parameter {parameter} more than once")]
+	PreludeParamDuplicate {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamInvalidKind`.
+	#[error("prelude helper {helper} parameter {parameter} has an invalid kind")]
+	PreludeParamInvalidKind {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludeParamUnspecifiedKind`.
+	#[error("prelude helper {helper} parameter {parameter} has an unspecified kind")]
+	PreludeParamUnspecifiedKind {
+		/// The `helper` fact.
+		helper:    Str,
+		/// The `parameter` fact.
+		parameter: Str,
+	},
+	/// Refusal `PreludePositionalAfterKeywordOnly`.
+	#[error("prelude helper {helper} has a positional parameter after a keyword-only parameter")]
+	PreludePositionalAfterKeywordOnly {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `PreludeRequiredAfterDefault`.
+	#[error("prelude helper {helper} has a required positional parameter after a default")]
+	PreludeRequiredAfterDefault {
+		/// The `helper` fact.
+		helper: Str,
+	},
+	/// Refusal `WorkerNoDefinition`.
+	#[error("worker tool declaration has no definition")]
+	WorkerNoDefinition,
+	/// Refusal `WorkerNoExtensionId`.
+	#[error("worker tool declaration has no extension id")]
+	WorkerNoExtensionId,
+	/// Refusal `WorkerRequiresJsonSchema`.
+	#[error("worker tool definition requires a JSON Schema input")]
+	WorkerRequiresJsonSchema,
+	/// Refusal `WorkerTextualConstraint`.
+	#[error("worker textual constraints are not supported")]
+	WorkerTextualConstraint,
+	/// Refusal `WorkerJsonConstraint`.
+	#[error("worker JSON constraints are not supported")]
+	WorkerJsonConstraint,
+	/// Refusal `WorkerGrammarUnsupportedSyntax`.
+	#[error("worker grammar constraint has an unsupported syntax")]
+	WorkerGrammarUnsupportedSyntax,
+	/// Refusal `WorkerConstraintFallbackInvalid`.
+	#[error("worker constraint fallback is invalid")]
+	WorkerConstraintFallbackInvalid,
+	/// Refusal `WorkerConstraintPriorityOverflow`.
+	#[error("worker constraint priority exceeds u8")]
+	WorkerConstraintPriorityOverflow,
+	/// Refusal `WorkerExecutionModeInvalid`.
+	#[error("worker execution mode is invalid")]
+	WorkerExecutionModeInvalid,
+	/// Refusal `DynamicDeviceCatalogInstalledTwice`.
+	#[error("dynamic device catalog installed twice")]
+	DynamicDeviceCatalogInstalledTwice,
+	/// Refusal `PreludeParamJsonDefault`.
+	#[error("prelude helper {helper} parameter {parameter} has an invalid JSON default: {source}")]
+	PreludeParamJsonDefault {
+		/// The helper name.
+		helper:    Str,
+		/// The parameter name.
+		parameter: Str,
+		/// The decoding failure.
+		source:    serde_json::Error,
+	},
+	/// Refusal `PreludeParamUtf8Default`.
+	#[error("prelude helper {helper} parameter {parameter} has a non-UTF-8 default: {source}")]
+	PreludeParamUtf8Default {
+		/// The helper name.
+		helper:    Str,
+		/// The parameter name.
+		parameter: Str,
+		/// The decoding failure.
+		source:    std::str::Utf8Error,
+	},
+	/// A worker revision string is not a valid revision.
+	#[error(transparent)]
+	Revision(#[from] omp_tool::RevParseError),
+	/// A worker declared effects that do not decode.
+	#[error(transparent)]
+	Effects(#[from] omp_tool::EffectsWireError),
+	/// Two owners flatten onto the same `tool_only` slot.
+	#[error("tool_only slot {slot} is owned by both {existing_owner} and {conflicting_owner}")]
+	SlotCollision {
+		/// The flattened slot spelling.
+		slot:              Str,
+		/// The existing owner.
+		existing_owner:    Str,
+		/// The conflicting owner.
+		conflicting_owner: Str,
+	},
+}
+
+/// Why the content-addressed blob store could not be opened.
+#[derive(Debug, Error)]
+pub enum BlobFault {
+	/// The blob store itself failed.
+	#[error(transparent)]
+	Store(#[from] BlobError),
+	/// The extension site materializer failed.
+	#[error(transparent)]
+	Site(#[from] crate::site::SiteError),
+}
+
+/// Why the canonical workspace could not be opened or operated.
+#[derive(Debug, Error)]
+pub enum WorkspaceFault {
+	/// The workspace host failed.
+	#[error(transparent)]
+	Host(#[from] WorkspaceError),
+	/// A workspace operation failed.
+	#[error(transparent)]
+	Operation(#[from] WorkspaceOperationError),
+}
+
+/// Why the document authority could not be connected or verified.
+#[derive(Debug, Error)]
+pub enum DocumentAuthorityFault {
+	/// The document host connection or protocol failed.
+	#[error(transparent)]
+	Client(#[from] DocumentError),
+	/// The embedded document server failed.
+	#[error(transparent)]
+	Server(#[from] crate::docserver::Error),
+	/// The standalone document daemon failed.
+	#[error(transparent)]
+	Daemon(#[from] crate::docserver::daemon::Error),
+	/// The authority hello carried an empty workspace id.
+	#[error("document authority hello has an empty workspace id")]
+	EmptyWorkspaceId,
+	/// The authority hello carried an empty server epoch.
+	#[error("document authority hello has an empty server epoch")]
+	EmptyServerEpoch,
+	/// The authority serves a different root than the environment.
+	#[error("document authority root does not match environment root")]
+	RootMismatch,
+}
+
+/// Why the embedded eval runtime could not be composed.
+#[derive(Debug, Error)]
+pub enum EvalFault {
+	/// The eval bridge host refused a binding.
+	#[error(transparent)]
+	Bridge(#[from] crate::eval::BridgeHostError),
+	/// An explicitly requested `py_eval` executor could not be constructed.
+	#[error(
+		"environment composition could not construct the explicitly requested py_eval executor: \
+		 {source}"
+	)]
+	Composition {
+		/// The executor construction failure.
+		#[source]
+		source: io::Error,
+	},
+	/// The embedded Python engine could not be initialized (shared by tests).
+	#[error(transparent)]
+	Engine(Arc<omp_py::InitError>),
+}
+
 impl EnvdError {
-	/// Creates a document-authority error, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn document(cause: impl std::fmt::Display) -> Self {
-		Self::Document(sf!("{cause}"))
+	/// Creates an eval-runtime error from its typed cause.
+	pub(crate) fn eval(cause: impl Into<EvalFault>) -> Self {
+		Self::Eval(cause.into())
 	}
 
-	/// Creates a state-authority error, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn state(cause: impl std::fmt::Display) -> Self {
-		Self::State(sf!("{cause}"))
+	/// Creates an edit-dialect error from the typed revision failure.
+	pub(crate) fn edit_dialect(cause: impl Into<EditDialectFault>) -> Self {
+		Self::EditDialect(cause.into())
 	}
 
-	/// Creates a blob-host error, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn blob(cause: impl std::fmt::Display) -> Self {
-		Self::Blob(sf!("{cause}"))
+	/// Creates a document-authority error from its typed cause.
+	pub(crate) fn document(cause: impl Into<DocumentAuthorityFault>) -> Self {
+		Self::Document(cause.into())
+	}
+
+	/// Creates a state-authority error from its typed cause.
+	pub(crate) fn state(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self::State(Box::new(cause))
+	}
+
+	/// Creates a blob-host error from its typed cause.
+	pub(crate) fn blob(cause: impl Into<BlobFault>) -> Self {
+		Self::Blob(cause.into())
 	}
 }
 
 impl From<DocumentError> for EnvdError {
 	fn from(error: DocumentError) -> Self {
-		Self::Document(Str::from(error.to_string()))
+		Self::Document(DocumentAuthorityFault::Client(error))
 	}
 }
 
 impl From<WorkspaceError> for EnvdError {
 	fn from(error: WorkspaceError) -> Self {
-		Self::Workspace(Str::from(error.to_string()))
+		Self::Workspace(WorkspaceFault::Host(error))
 	}
 }
 
 impl From<BlobError> for EnvdError {
 	fn from(error: BlobError) -> Self {
-		Self::Blob(Str::from(error.to_string()))
+		Self::Blob(BlobFault::Store(error))
 	}
 }
 
 impl From<WorkspaceOperationError> for EnvdError {
 	fn from(error: WorkspaceOperationError) -> Self {
-		Self::Workspace(Str::from(error.to_string()))
+		Self::Workspace(WorkspaceFault::Operation(error))
 	}
 }

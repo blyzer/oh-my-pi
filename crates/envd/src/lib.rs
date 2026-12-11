@@ -28,6 +28,7 @@ pub mod codex_app_server;
 #[cfg(feature = "cap-computer")]
 mod computer;
 pub mod daemon_policy;
+pub mod device_root;
 mod devices_host;
 mod direnv;
 pub mod docs;
@@ -192,7 +193,10 @@ pub use presence::PresenceError;
 /// Generation-fenced lease routing environment checkpoint controls to one
 /// active Agent session.
 pub use server::AgentControlBinding;
-pub use server::{EnvServer, EnvdError, ExtensionDataBinding, document_user_config_root};
+pub use server::{
+	BlobFault, DocumentAuthorityFault, EditDialectFault, EnvServer, EnvdError, EvalFault,
+	ExtensionDataBinding, WorkerDeclarationFault, WorkspaceFault, document_user_config_root,
+};
 pub use site::validate_trusted_module;
 #[cfg(unix)]
 use tokio::net::UnixStream;
