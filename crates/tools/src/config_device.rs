@@ -230,6 +230,10 @@ const REDACTED: &str = "<redacted>";
 /// Credential-like names; their values and descriptions never leave the device.
 /// This is the second barrier behind the allowlist: an allowlisted name still
 /// reads redacted when it carries one of these words.
+///
+/// The match ignores ASCII case even though `Ctx` folds registered names to
+/// lowercase. That is deliberate: this barrier must not depend on how `omp-con`
+/// folds names, so a name that reaches the device another way still redacts.
 fn is_sensitive(name: &str) -> bool {
 	const MARKERS: [&str; 6] = ["credential", "secret", "token", "key", "password", "header"];
 	MARKERS

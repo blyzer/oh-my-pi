@@ -753,7 +753,7 @@ impl Ctx {
 			return Some(idx);
 		}
 		if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-			return names.get(name.to_ascii_lowercase().as_str()).copied();
+			return names.get(fold_name(name).as_str()).copied();
 		}
 		None
 	}
@@ -826,7 +826,12 @@ impl Ctx {
 	/// but the overlay outranks the user's saved value on the next start.
 	#[must_use]
 	pub fn project_value(&self, name: &str) -> Option<Value> {
-		self.layers.read().project.get(name).cloned()
+		self
+			.layers
+			.read()
+			.project
+			.get(fold_name(name).as_str())
+			.cloned()
 	}
 
 	/// Reports the layer the effective value of variable `name` comes from;
@@ -837,11 +842,11 @@ impl Ctx {
 	/// [`ConError::Unknown`] when `name` names nothing, [`ConError::NotAVar`]
 	/// when it is not a variable.
 	pub fn value_origin(&self, name: &str) -> ConResult<Origin> {
-		self.var(name)?;
+		let var = self.var(name)?;
 		Ok(self
 			.layers
 			.read()
-			.effective_origin(name)
+			.effective_origin(var.name)
 			.unwrap_or(Origin::Default))
 	}
 
