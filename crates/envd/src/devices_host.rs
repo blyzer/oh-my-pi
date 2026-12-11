@@ -1416,6 +1416,57 @@ mod tests {
 		assert_eq!(sandboxed.load(Ordering::Relaxed), 1);
 	}
 
+	/// The `config` device is list-only from Eval and `InvokeTool` (ADR 0058 C1
+	/// P1-5, owner option A), but `dyn` reaches a native leaf through the
+	/// registry and must still run it. This is the route the model uses.
+	#[tokio::test]
+	async fn the_list_only_config_device_still_runs_through_dyn() {
+		let scratch = tempfile::tempdir().expect("scratch");
+		let ctx = Arc::new(omp_con::Ctx::new());
+		let mut registry = Registry::new();
+		registry
+			.register(
+				omp_tools::config_device::tool(Arc::clone(&ctx), |text: &str| text.to_owned()),
+				Presentation::Device,
+				Claims {
+					precedence: Precedence::ENHANCEMENT,
+					claimant:   sf!("omp/core"),
+					replaces:   None,
+				},
+			)
+			.expect("register the config device");
+		let (host, _registry) =
+			dyn_host_over(scratch.path(), registry, admission(ApprovalMode::Yolo));
+		let output = host
+			.call_issued(
+				"config",
+				json!({"name": "ai_default_thinking"}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				config_admitting_gate(),
+			)
+			.await
+			.expect("the config device runs through dyn");
+		let DynOutput::Text(text) = output.output else {
+			panic!("the config device did not render text through dyn");
+		};
+		assert!(
+			text.as_str().contains("ai_default_thinking"),
+			"unexpected config output through dyn: {}",
+			text.as_str()
+		);
+	}
+
+	/// The gate a top-level session with the convar on sends (ADR 0058 C1): the
+	/// one that admits the `config` device, as #981's own tests build it.
+	fn config_admitting_gate() -> crate::device_gate::DeviceGate {
+		crate::device_gate::DeviceGate::from_wire(Some(&omp_proto::env::v1::SessionDeviceGate {
+			config_device_enabled: true,
+			recursion_depth:       0,
+			props:                 Default::default(),
+		}))
+	}
+
 	fn admission(mode: ApprovalMode) -> DynamicAdmission {
 		DynamicAdmission::new(
 			crate::admission::ConfiguredApproval {

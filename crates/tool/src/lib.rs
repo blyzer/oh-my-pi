@@ -1369,6 +1369,14 @@ pub trait Tool: Send + Sync + 'static {
 	/// consults [`Tool::stream_match_text`] only when this is set.
 	const PROJECTS_STREAM_MATCH_TEXT: bool = false;
 
+	/// Whether this tool is listed but never invoked from Eval or through
+	/// `InvokeTool`.
+	///
+	/// A list-only tool still appears in catalogs; the Eval bridge and the
+	/// `InvokeTool` handler refuse a call to it (ADR 0058 C1 P1-5). Every other
+	/// tool, device or not, stays invokable.
+	const LIST_ONLY: bool = false;
+
 	/// Returns this implementation's immutable specification.
 	fn spec(&self) -> &ToolSpec;
 

@@ -1327,6 +1327,9 @@ trait ErasedTool: Send + Sync {
 	fn projects_stream_match_text(&self) -> bool {
 		false
 	}
+	fn list_only(&self) -> bool {
+		false
+	}
 	fn scopes_invocation_effects(&self) -> bool {
 		false
 	}
@@ -1820,6 +1823,10 @@ impl<T: Tool> ErasedTool for Registered<T> {
 
 	fn scopes_invocation_effects(&self) -> bool {
 		T::ARGUMENT_SCOPED_EFFECTS
+	}
+
+	fn list_only(&self) -> bool {
+		T::LIST_ONLY
 	}
 
 	/// Decodes the call's arguments with [`decode_params`], the decoder
@@ -2715,6 +2722,16 @@ impl Registry {
 			.and_then(|roster| roster.entries.get(name))
 			.map(|entry| entry.presentation)
 			.ok_or_else(|| RegistryError::UnknownTool { name: Str::new(name) })
+	}
+
+	/// Returns whether the resolved live tool is list-only: it stays listed,
+	/// but Eval and `InvokeTool` refuse to invoke it (ADR 0058 C1 P1-5).
+	/// Roster tools carry no declaration and are never list-only.
+	pub fn list_only(&self, name: &str) -> Result<bool, RegistryError> {
+		if let Ok(entry) = self.live_entry(name) {
+			return Ok(entry.tool.list_only());
+		}
+		self.presentation(name).map(|_| false)
 	}
 
 	/// Returns the batch scheduling constraint of the resolved live tool.
