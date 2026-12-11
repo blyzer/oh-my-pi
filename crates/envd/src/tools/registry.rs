@@ -2858,8 +2858,8 @@ fn slot_collision_error(collision: FlattenCollision) -> EnvdError {
 
 /// Creates a state error, rendering the cause once at this model-facing
 /// fault boundary.
-pub(super) fn state_error(cause: impl std::fmt::Display) -> EnvdError {
-	EnvdError::State(sf!("{cause}"))
+pub(super) fn state_error(cause: impl std::error::Error + Send + Sync + 'static) -> EnvdError {
+	EnvdError::state(cause)
 }
 
 #[cfg(test)]

@@ -25,7 +25,10 @@ pub enum EnvdError {
 	Exec(#[from] ExecError),
 	/// The non-session durable state authority could not be opened.
 	#[error("state authority failed: {0}")]
-	State(Str),
+	State(Box<dyn std::error::Error + Send + Sync>),
+	/// The per-session `CONTROL URL` resolver owner was bound twice.
+	#[error("state authority failed: CONTROL URL resolver owner was already bound")]
+	ControlUrlResolverAlreadyBound,
 	/// The owner's `~/.o2` configuration root could not be resolved.
 	#[error("user configuration root could not be resolved")]
 	ConfigRoot(#[from] omp_core::dirs::DataDirError),
@@ -361,10 +364,9 @@ impl EnvdError {
 		Self::Document(sf!("{cause}"))
 	}
 
-	/// Creates a state-authority error, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn state(cause: impl std::fmt::Display) -> Self {
-		Self::State(sf!("{cause}"))
+	/// Creates a state-authority error, keeping the typed cause as its source.
+	pub(crate) fn state(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self::State(Box::new(cause))
 	}
 
 	/// Creates a blob-host error, rendering the cause once at this
