@@ -3602,6 +3602,22 @@ impl EnvServer {
 			.await;
 			return;
 		}
+		// Owner decision 2026-12-11 (ADR 0058 C1 P1-5): devices are list-only, so
+		// `InvokeTool` refuses them as the Eval bridge does; a client reaches a
+		// device through `InvokeDevice`.
+		if matches!(registry.presentation(&request.name), Ok(omp_tool::Presentation::Device)) {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::PermissionDenied,
+				format!(
+					"Device tool is list-only and cannot be invoked through InvokeTool: {}",
+					request.name
+				),
+			)
+			.await;
+			return;
+		}
 		// The exact tool revision that runs a native call also renders its
 		// verdict for the model.
 		let identity = ToolIdentity { name: live_name.clone(), rev: revision.clone() };

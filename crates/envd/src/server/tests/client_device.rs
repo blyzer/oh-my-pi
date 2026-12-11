@@ -416,4 +416,69 @@ mod client_device {
 		drop(client);
 		serving.abort();
 	}
+
+	/// Owner decision 2026-12-11 (ADR 0058 C1 P1-5): `InvokeTool` refuses a
+	/// device as the Eval bridge does, and a roster tool beside it still runs.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn invoke_tool_refuses_a_device_and_runs_a_roster_tool() {
+		let device_calls = Arc::new(AtomicUsize::new(0));
+		let roster_calls = Arc::new(AtomicUsize::new(0));
+		let mut registry = Registry::new();
+		registry
+			.register(
+				ExecDouble { spec: exec_spec(), calls: Arc::clone(&device_calls) },
+				omp_tool::Presentation::Device,
+				claims(),
+			)
+			.expect("register the device double");
+		registry
+			.register(
+				ExecDouble {
+					spec:  omp_tool::ToolSpec {
+						name: sf!("roster_probe"),
+						effects: Effects::empty(),
+						..exec_spec()
+					},
+					calls: Arc::clone(&roster_calls),
+				},
+				omp_tool::Presentation::Slot,
+				claims(),
+			)
+			.expect("register the roster double");
+		let (server, _root, _state) = configured_probe_daemon(registry, &[]).await;
+		let (client, serving) =
+			scoped_probe_client(&server, pb::ApprovalMode::Yolo, AllowAdmission).await;
+
+		let device_rev = server
+			.registry()
+			.live_identity("exec_buildbuddy")
+			.map(|(_, rev)| rev.to_string())
+			.expect("the device is registered");
+		let refused: Result<Option<omp_env::InvocationEvent>, omp_env::ClientError> = async {
+			let mut invocation = client
+				.invoke(pb::InvokeTool {
+					invocation_id: "device-invoke-refused".to_owned(),
+					name: "exec_buildbuddy".to_owned(),
+					rev: device_rev,
+					..pb::InvokeTool::default()
+				})
+				.await?;
+			invocation.next_event().await
+		}
+		.await;
+		let Err(omp_env::ClientError::Protocol(error)) = refused else {
+			panic!("a device invoked through InvokeTool was not refused: {refused:?}");
+		};
+		assert_eq!(error.code, pb::ProtocolErrorCode::PermissionDenied as i32, "{}", error.message);
+		assert!(error.message.contains("list-only"), "unexpected device refusal: {}", error.message);
+		assert_eq!(device_calls.load(Ordering::SeqCst), 0, "the refused device ran");
+
+		invoke_probe(&client, &server, "roster_probe", "roster-invoke", serde_json::json!({}), None)
+			.await
+			.expect("the roster tool still runs through InvokeTool");
+		assert_eq!(roster_calls.load(Ordering::SeqCst), 1, "the roster tool did not run");
+		assert_eq!(device_calls.load(Ordering::SeqCst), 0, "the device ran after the roster call");
+		drop(client);
+		serving.abort();
+	}
 }
