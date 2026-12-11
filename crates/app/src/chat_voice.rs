@@ -1432,6 +1432,7 @@ fn classify_voice_failure(error: &NativeVoiceError) -> LiveFailureClass {
 		NativeVoiceError::WebRtc { .. }
 		| NativeVoiceError::PeerState { .. }
 		| NativeVoiceError::InputClosed => LiveFailureClass::WebRtc,
+		NativeVoiceError::MediaUnavailable => LiveFailureClass::MediaUnavailable,
 		NativeVoiceError::Coordinator(_)
 		| NativeVoiceError::Audio(
 			AudioError::Coordinator { .. }
