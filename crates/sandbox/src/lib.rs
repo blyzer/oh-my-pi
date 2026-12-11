@@ -23,8 +23,8 @@ pub use environment::{
 	EnvironmentPolicy, EnvironmentSource, core_environment_names, validate_env_pattern,
 };
 pub use error::{
-	BackendStatus, CleanupFailure, CleanupFailures, ProbeFailure, ResourceKind, RunFailure,
-	SandboxError, SandboxOperation, SpecViolation,
+	BackendStatus, CleanupFailure, CleanupFailures, ErrorChain, ProbeFailure, ResourceKind,
+	RunFailure, SandboxError, SandboxOperation, SpecViolation,
 };
 pub use plan::{Caveat, FilesystemVirtualizationKind, Plan};
 pub use runner::{

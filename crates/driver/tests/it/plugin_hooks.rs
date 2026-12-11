@@ -271,15 +271,16 @@ impl Fixture {
 		let host = PluginHookHost::new(
 			environment.client().clone(),
 			PluginHookSession {
-				session_id:   Str::new_static("hooks"),
-				transcript:   journal,
-				project_root: std::fs::canonicalize(&self.root).expect("root"),
-				data_dir:     self.data.clone(),
-				subagent:     kind.subagent.is_some(),
-				agent:        kind
+				session_id:      Str::new_static("hooks"),
+				transcript:      journal,
+				project_root:    std::fs::canonicalize(&self.root).expect("root"),
+				data_dir:        self.data.clone(),
+				subagent:        kind.subagent.is_some(),
+				agent:           kind
 					.subagent
 					.map(|name| AgentName::new(Str::new_static(name))),
-				idle_prompt:  kind.idle_prompt,
+				idle_prompt:     kind.idle_prompt,
+				shutdown_budget: kind.shutdown_budget,
 			},
 			&plugins,
 		);
@@ -293,14 +294,27 @@ impl Fixture {
 }
 
 /// What kind of kernel a harness runs.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Kind {
 	/// A subagent of this agent class.
-	subagent:    Option<&'static str>,
+	subagent:        Option<&'static str>,
 	/// The model's first request fails with this provider error.
-	fail:        Option<ErrorKind>,
+	fail:            Option<ErrorKind>,
 	/// The idle wait before `idle_prompt`; `None` never raises it.
-	idle_prompt: Option<Duration>,
+	idle_prompt:     Option<Duration>,
+	/// The session's shutdown budget; `None` waits for each hook to finish.
+	shutdown_budget: Option<Duration>,
+}
+
+impl Default for Kind {
+	fn default() -> Self {
+		Self {
+			subagent:        None,
+			fail:            None,
+			idle_prompt:     None,
+			shutdown_budget: Some(omp_agent::SESSION_SHUTDOWN_BUDGET),
+		}
+	}
 }
 
 /// A live kernel, its environment, and its session.
@@ -668,7 +682,9 @@ async fn a_switch_ends_the_session_as_clear_and_the_host_follows_the_next_sessio
 		true,
 	)
 	.approved();
-	let harness = fixture.harness(BASH, Kind::default()).await;
+	let harness = fixture
+		.harness(BASH, Kind { shutdown_budget: None, ..Kind::default() })
+		.await;
 	let next_path = fixture.scratch.path().join("next.oms");
 	let next = Session::create(&next_path, ComponentRegistry::standard()).expect("next session");
 	let lifecycle = harness.lifecycle();
@@ -1113,5 +1129,30 @@ async fn agent_completed_runs_when_a_subagents_run_ends() {
 	assert_eq!(completed["agent_type"], "reviewer");
 	assert_eq!(completed["agent_id"], "hooks");
 	assert_eq!(completed["summary"], "done");
+	drop(harness);
+}
+
+#[tokio::test]
+async fn a_session_end_past_a_zero_shutdown_budget_is_dropped_and_the_switch_goes_on() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command",
+			"command":"cat >> \"$CLAUDE_PLUGIN_DATA/ends.jsonl\"; echo >> \"$CLAUDE_PLUGIN_DATA/ends.jsonl\""}]}]}}"#,
+		true,
+	)
+	.approved();
+	let harness = fixture
+		.harness(BASH, Kind { shutdown_budget: Some(Duration::ZERO), ..Kind::default() })
+		.await;
+	let next_path = fixture.scratch.path().join("next.oms");
+	let next = Session::create(&next_path, ComponentRegistry::standard()).expect("next session");
+	harness
+		.lifecycle()
+		.session_switch(&harness.session, &next, Some(SwitchReason::New))
+		.await;
+	assert_eq!(
+		read(&fixture.plugin_data().join("ends.jsonl")),
+		"",
+		"a zero budget ends the wait before the hook can start"
+	);
 	drop(harness);
 }

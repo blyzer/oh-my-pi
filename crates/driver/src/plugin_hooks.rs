@@ -33,16 +33,16 @@
 //! [`SV_PLUGIN_HOOK_IDLE_PROMPT`], and `agent_completed` when a subagent's
 //! run ends; [`NotificationType::seam`] names every type omp does not raise.
 //! `SessionEnd` runs at the session's end (`session_shutdown`: quit, a finished
-//! run, a switch to another session) within [`SESSION_SHUTDOWN_BUDGET`], its
-//! output discarded. `SessionStart` runs on every session start
-//! (`session_start`): launch (`startup`, or `resume` for a journal that already
-//! holds a conversation), `/new` (`clear`), `/resume` and a hand-off
-//! (`resume`), and a fork (`fork`). Every session switch moves the host onto
-//! the next session's id and journal ([`NativeHookHost::session_switched`]),
-//! whether or not the previous session's end ran (an ACP `session/close`
-//! already ended it) and whatever events the host's hooks use. `SubagentStart`
-//! runs on a subagent's first prompt, its `additionalContext` opening the
-//! subagent's context.
+//! run, a switch to another session) within its shutdown budget
+//! ([`PluginHookSession::shutdown_budget`]), its output discarded.
+//! `SessionStart` runs on every session start (`session_start`): launch
+//! (`startup`, or `resume` for a journal that already holds a conversation),
+//! `/new` (`clear`), `/resume` and a hand-off (`resume`), and a fork (`fork`).
+//! Every session switch moves the host onto the next session's id and journal
+//! ([`NativeHookHost::session_switched`]), whether or not the previous
+//! session's end ran (an ACP `session/close` already ended it) and whatever
+//! events the host's hooks use. `SubagentStart` runs on a subagent's first
+//! prompt, its `additionalContext` opening the subagent's context.
 //!
 //! A hook runs only when the operator approved its command for its trigger
 //! (event and matcher) at the plugin's version, as every other command a
@@ -66,7 +66,7 @@ use std::{
 use bytes::Bytes;
 use omp_agent::{
 	BoxFut, EnvEvent, HookContext, HookGate, ModelChangeReason, NativeHookHost, NativeReply,
-	NativeVerdict, SESSION_SHUTDOWN_BUDGET, SessionSwitched, ShutdownReason, SwitchReason, Up,
+	NativeVerdict, SessionSwitched, ShutdownReason, SwitchReason, Up,
 };
 use omp_ai::ErrorKind;
 use omp_core::{EnvPath, Str, sf};
@@ -184,24 +184,28 @@ struct LoadedHook {
 #[derive(Clone, Debug)]
 pub struct PluginHookSession {
 	/// The session identifier (the journal's stem).
-	pub session_id:   Str,
+	pub session_id:      Str,
 	/// The session journal (`transcript_path`).
-	pub transcript:   PathBuf,
+	pub transcript:      PathBuf,
 	/// Project root: the hook's working directory and `CLAUDE_PROJECT_DIR`.
-	pub project_root: PathBuf,
+	pub project_root:    PathBuf,
 	/// omp's data directory, holding each plugin's `${CLAUDE_PLUGIN_DATA}`.
-	pub data_dir:     PathBuf,
+	pub data_dir:        PathBuf,
 	/// Whether this kernel runs a subagent: `SubagentStop` replaces `Stop`,
 	/// `SubagentStart` runs on its first prompt, and prompt/session events
 	/// stay with the main session.
-	pub subagent:     bool,
+	pub subagent:        bool,
 	/// The agent class this kernel runs (`SubagentStart`'s `agent_type`);
 	/// `None` is the default `task` class.
-	pub agent:        Option<crate::subagent::AgentName>,
+	pub agent:           Option<crate::subagent::AgentName>,
 	/// How long a main session's run may be followed by no prompt before
 	/// `Notification` raises `idle_prompt`; `None` never raises it
 	/// ([`SV_PLUGIN_HOOK_IDLE_PROMPT`]).
-	pub idle_prompt:  Option<Duration>,
+	pub idle_prompt:     Option<Duration>,
+	/// How long this session's end waits for its hooks before dropping the
+	/// rest (`omp_agent::SESSION_SHUTDOWN_BUDGET` in production). `None` waits
+	/// for each hook to finish, bounded only by its own timeout.
+	pub shutdown_budget: Option<Duration>,
 }
 
 /// The session a hook input names: the one the host serves now. A session
@@ -747,7 +751,7 @@ impl PluginHookHost {
 	}
 
 	/// `SessionEnd`: the live session ends. Every matching hook runs to
-	/// completion or [`SESSION_SHUTDOWN_BUDGET`], whichever is first; its
+	/// completion or the shutdown budget, whichever is first; its
 	/// output is discarded. The session it names is the one the host serves;
 	/// a switch then moves the host through
 	/// [`NativeHookHost::session_switched`].
@@ -768,7 +772,8 @@ impl PluginHookHost {
 				ClaudeHookEvent::SessionEnd,
 				Subject::Value(reason),
 				EventFields::SessionEnd { reason },
-				Some(SESSION_SHUTDOWN_BUDGET),
+				// `Duration::MAX` leaves each hook at its declared timeout.
+				Some(self.session.shutdown_budget.unwrap_or(Duration::MAX)),
 			)
 			.await;
 		for effect in &effects {
@@ -1023,6 +1028,10 @@ impl PluginHookHost {
 }
 
 impl NativeHookHost for PluginHookHost {
+	fn shutdown_budget(&self) -> Option<Duration> {
+		self.session.shutdown_budget
+	}
+
 	fn decide<'a>(&'a self, event: HookEventId, payload: &'a JsonValue) -> BoxFut<'a, NativeReply> {
 		Box::pin(async move {
 			match event {
