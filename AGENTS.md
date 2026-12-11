@@ -581,7 +581,7 @@ clone).
   parses their `condition`/`scope` frontmatter. Further TTSR-like behavior MUST
   also be a Director.
 - Runtime: tokio + rayon only (custom executor crates prohibited); local
-  audio/ML via candle, never C/C++ binding graphs (whisper-rs, llama-cpp). The `realtime` voice feature (the WebRTC and Opus bindings enabled by `crates/app/Cargo.toml`) is the one allowed exception, scoped to WebRTC voice realtime only, and it adds no new ML or audio binding graphs.
+  audio/ML via candle, never C/C++ binding graphs (whisper-rs, llama-cpp).
 - Feature graphs earn their weight: a crate enabling a feature whose code it
   never imports (e.g. app → `omp-ai/realtime` → WebRTC/DTLS/
   Opus) is a defect; cold `cargo run --bin omp` build time is a gate. No
