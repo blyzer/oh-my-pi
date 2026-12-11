@@ -1271,9 +1271,15 @@ mod tests {
 	async fn the_list_only_config_device_still_runs_through_dyn() {
 		let scratch = tempfile::tempdir().expect("scratch");
 		let ctx = Arc::new(omp_con::Ctx::new());
-		omp_tools::settings::SV_CONFIG_DEVICE_ENABLED
-			.set(&ctx, true)
-			.expect("enable the config device");
+		ctx.register_dynamic_var(omp_con::DynamicVarSpec {
+			name:    omp_core::Str::new("ai_default_thinking"),
+			desc:    omp_core::Str::new("default thinking level"),
+			ty:      <omp_core::Str as omp_con::ConType>::SPEC,
+			flags:   omp_con::VarFlags::NONE,
+			default: omp_con::Value::Str(omp_core::Str::new("high")),
+			meta:    Arc::from([]),
+		})
+		.expect("register the setting the config device reads");
 		let mut registry = Registry::new();
 		registry
 			.register(
@@ -1291,7 +1297,7 @@ mod tests {
 		let output = host
 			.call_issued(
 				"config",
-				json!({"name": "sv_config_device_enabled"}),
+				json!({"name": "ai_default_thinking"}),
 				CancellationToken::new(),
 				CommandIssuer::default(),
 			)
@@ -1301,7 +1307,7 @@ mod tests {
 			panic!("the config device did not render text through dyn");
 		};
 		assert!(
-			text.as_str().contains("sv_config_device_enabled"),
+			text.as_str().contains("ai_default_thinking"),
 			"unexpected config output through dyn: {}",
 			text.as_str()
 		);
