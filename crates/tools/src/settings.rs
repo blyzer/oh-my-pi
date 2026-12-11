@@ -341,6 +341,16 @@ omp_con::var! {
 			"legacy.path": "computer.enabled",
 		},
 	};
+	/// Enable AutoQA: the `report_issue` device and its prompt guidance. Off removes both from the session.
+	pub static SV_AUTOQA_ENABLED = sv_autoqa_enabled: bool {
+		default: true,
+		flags: archive,
+		meta: {
+			"ui.tab": "tools",
+			"ui.group": "Available Tools",
+			"ui.label": "AutoQA Bug Reports",
+		},
+	};
 	/// Enable the vault:// internal URL for reading and editing Obsidian vault content via the
 	/// Obsidian CLI. When disabled, vault:// resolution is refused and the vault:// entry is omitted
 	/// from the system prompt.
