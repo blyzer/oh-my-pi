@@ -542,7 +542,7 @@ impl DynHost {
 					.sub
 					.as_ref()
 					.map(|sub| format!("{}/{}", path.root(), sub))
-					.filter(|leaf| crate::admission::PINNED_LEAVES.contains(&leaf.as_str()))
+					.filter(|leaf| crate::admission::is_pinned_leaf(leaf))
 					.map_or_else(|| target.name.clone(), Str::from);
 				let invocation_id = self.invocation_id();
 				async {

@@ -13,10 +13,10 @@ capabilities = ["env.net", "env.net.fetch"]
 # The future DelegatedBackend adapter will call the Run API operations.
 
 [[declarations]]
-id = "exec"
+id = "exec_buildbuddy"
 kind = "soft"
 module = "omp_buildbuddy"
-key = "exec@buildbuddy.1"
+key = "exec_buildbuddy@buildbuddy.1"
 trigger = "lazy"
 api = 1
 failure = "fail-closed"

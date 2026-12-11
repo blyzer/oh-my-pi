@@ -1,6 +1,6 @@
 # 0081. How the delegated execution backend reaches a mounted device leaf
 
-Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 are replaced by the owner answers of 2026-12-07 (see "Owner answers (2026-12-07)": the grant is folded into ADR 0076, remote envd support is wanted now, the S3 live run is authorised). S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
+Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 are replaced by the owner answers of 2026-12-07 (see "Owner answers (2026-12-07)": the grant is folded into ADR 0076, remote envd support is wanted now, the S3 live run is authorised). S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec_buildbuddy/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
 Date: 2026-11-28
 Area: extensions, env protocol, remote execution
 
@@ -10,7 +10,7 @@ Read against `omp2` at `31cc30fa9f`. Number 0081 is the next free number on that
 
 ## Context
 
-`DelegatedBackend::call_device` (`crates/driver/src/delegated_backend.rs:116-139`) opens `InvokeTool { name: "exec/<op>", rev: "buildbuddy.1" }` for each of `exec/describe`, `exec/start`, `exec/poll` and `exec/get_log`. The server resolves an `InvokeTool` name against `Registry::live_identity`. The BuildBuddy extension's leaves are device leaves: `mount_many` puts them in the dynamic device catalog when the extension activates, and they are not tool identities. `crates/e2e/tests/p9_delegated_route.rs` installs the real `extensions/buildbuddy` package, admits it through the production driver and pins that all four calls answer `NotFound ... not registered`. This is the first P1 of the review of PR #720 (see [`STATUS.md`](STATUS.md) and [`TASKS.md`](TASKS.md)). The reviewer's remedy was: "Dispatch through an admitted, claimant-bound device route; prove it reaches the mounted handler before testing the network."
+`DelegatedBackend::call_device` (`crates/driver/src/delegated_backend.rs:116-139`) opens `InvokeTool { name: "exec/<op>", rev: "buildbuddy.1" }` for each of `exec_buildbuddy/describe`, `exec_buildbuddy/start`, `exec_buildbuddy/poll` and `exec_buildbuddy/get_log`. The server resolves an `InvokeTool` name against `Registry::live_identity`. The BuildBuddy extension's leaves are device leaves: `mount_many` puts them in the dynamic device catalog when the extension activates, and they are not tool identities. `crates/e2e/tests/p9_delegated_route.rs` installs the real `extensions/buildbuddy` package, admits it through the production driver and pins that all four calls answer `NotFound ... not registered`. This is the first P1 of the review of PR #720 (see [`STATUS.md`](STATUS.md) and [`TASKS.md`](TASKS.md)). The reviewer's remedy was: "Dispatch through an admitted, claimant-bound device route; prove it reaches the mounted handler before testing the network."
 
 The client protocol has no frame that invokes a mounted leaf. `ClientFrame.body` (`crates/proto/proto/omp/env/v1/env.proto:2178-2224`) runs from `InvokeTool` (3) to `ReflectionAnswer` (44) and has no device call. `EnvClient::invoke` (`crates/env/src/client.rs:2202`) sends `InvokeTool` with a grant on the wire.
 
@@ -18,11 +18,11 @@ Three server-side paths already dispatch a mounted leaf (*read*):
 
 1. **CONTROL, from an extension.** `DeviceControlFactory::invoke` (`crates/envd/src/tools/registry.rs:603`) needs an active invocation, finds the one mounted leaf by path, runs `admission.admit(context, entry, args)` (`:631`) and dispatches the `omp.devices.call` callback to the owning extension.
 2. **Host-issued, from inside envd.** `call_mounted` (`:661`) and `call_mounted_ci` (`:719`) find the leaf the same way and dispatch the same callback with `dispatch_host`. They have **no admission step** and no nested CONTROL parent. Composition binds the CI one at `crates/envd/src/server/control_factories.rs:941-942` (`client.bind(device_factory.ci_invoker())`). Their callers are envd-resident `forge` and `ci` roster tools, not a client.
-3. **The shell `dyn` builtin.** `crates/envd/src/devices_host.rs:480-560` judges the leaf's effects, calls `DynamicAdmission::admit(.., DynamicInvocationSource::ShellDyn, approvals, ..)`, then runs a native leaf with `registry.invoke_device` or a worker leaf with `invoker.invoke(DeviceInvokeRequest { path, name, rev, owner: claimant, site, worker, .. })` (`:545-560`, five-minute deadline). **It did not reach a dynamic worker leaf until PR #773**: `WorkerDeviceInvoker` opened the worker call by the parent's name and revision and dropped the `path` (see "What S1 found"). After #773 `dyn exec/describe` runs the real handler (run, not read).
+3. **The shell `dyn` builtin.** `crates/envd/src/devices_host.rs:480-560` judges the leaf's effects, calls `DynamicAdmission::admit(.., DynamicInvocationSource::ShellDyn, approvals, ..)`, then runs a native leaf with `registry.invoke_device` or a worker leaf with `invoker.invoke(DeviceInvokeRequest { path, name, rev, owner: claimant, site, worker, .. })` (`:545-560`, five-minute deadline). **It did not reach a dynamic worker leaf until PR #773**: `WorkerDeviceInvoker` opened the worker call by the parent's name and revision and dropped the `path` (see "What S1 found"). After #773 `dyn exec_buildbuddy/describe` runs the real handler (run, not read).
 
-`exec/start` starts remote execution that the operator pays for with a key the host places at egress (ADR 0075). Reaching it is an authorization point, not a lookup. The profile is embedded Environment only today.
+`exec_buildbuddy/start` starts remote execution that the operator pays for with a key the host places at egress (ADR 0075). Reaching it is an authorization point, not a lookup. The profile is embedded Environment only today.
 
-**Activation.** `exec@buildbuddy.1` is `trigger = "lazy"` and `mount_exec_leaves` is a hook on `extension_activate`. S1 first read the empty catalog as "nothing activates the extension". That was wrong: the host was started and then quarantined by four faults, and the hook ran at Environment open once they were fixed (see "What S1 found").
+**Activation.** `exec_buildbuddy@buildbuddy.1` is `trigger = "lazy"` and `mount_exec_leaves` is a hook on `extension_activate`. S1 first read the empty catalog as "nothing activates the extension". That was wrong: the host was started and then quarantined by four faults, and the hook ran at Environment open once they were fixed (see "What S1 found").
 
 ## Requirements any option must meet
 
@@ -53,7 +53,7 @@ The server tries `live_identity`, then the device catalog.
 
 ### C. Through a session shell, no protocol change
 
-The driver opens a session and runs `dyn exec/start '<json>'` with `ExecRequest`.
+The driver opens a session and runs `dyn exec_buildbuddy/start '<json>'` with `ExecRequest`.
 
 - R1 to R4 would hold if the shell could run a worker leaf; today it resolves, judges and admits, then cannot dispatch (R7). R6 yes.
 - Cost: a structured, paid, polled operation becomes shell round trips. It needs a session cwd, JSON passed through shell quoting, stdout parsed back, and one exec per poll. Approval prompts from `ShellDyn` surface in a run the operator does not watch. The `dyn` worker deadline is fixed at five minutes in `devices_host.rs`.
@@ -75,7 +75,7 @@ S1 set out to answer an activation question and found it was the wrong question.
 
 After the fixes the five leaves mount when the Environment opens, with no client action, and `dyn exec/<leaf> --help` resolves each one. `ci` and `forge` had the same one-parameter handler; #775 fixes it.
 
-**The next gap was dispatch, and #773 closes it.** `dyn exec/describe` resolved the leaf and was then refused: `'exec' is a dynamic device parent; call one of its mounted leaves` (run). `DevicesHost` builds a `DeviceInvokeRequest` that carries the leaf `path`, but `WorkerDeviceInvoker::invoke` opened the call with `ExtHostToolCall { invocation_id, name, rev, deadline }`, which had no path, so the call landed on the parent's tool handler. #773 adds an optional `path` to `ExtHostToolCall`, set for dynamic leaves and sent as the `omp.devices.call` `path`. It needed no proto or wire change, so whether the extension-host protocol is versioned did not matter. A second fault sat behind it: the extension's five leaf bodies took one `args` mapping where the host calls a device body with keywords, which raised a `TypeError` on the first real call. After both fixes `dyn exec/describe` answers `"backend": "buildbuddy"` from the real handler (run, macOS).
+**The next gap was dispatch, and #773 closes it.** `dyn exec_buildbuddy/describe` resolved the leaf and was then refused: `'exec' is a dynamic device parent; call one of its mounted leaves` (run). `DevicesHost` builds a `DeviceInvokeRequest` that carries the leaf `path`, but `WorkerDeviceInvoker::invoke` opened the call with `ExtHostToolCall { invocation_id, name, rev, deadline }`, which had no path, so the call landed on the parent's tool handler. #773 adds an optional `path` to `ExtHostToolCall`, set for dynamic leaves and sent as the `omp.devices.call` `path`. It needed no proto or wire change, so whether the extension-host protocol is versioned did not matter. A second fault sat behind it: the extension's five leaf bodies took one `args` mapping where the host calls a device body with keywords, which raised a `TypeError` on the first real call. After both fixes `dyn exec_buildbuddy/describe` answers `"backend": "buildbuddy"` from the real handler (run, macOS).
 
 What that changes:
 
@@ -90,7 +90,7 @@ Recommend **B for the route**. The faults every option shared (the extension not
 
 - **S0, hygiene, independent of the choice** (PR #770). Delete the manifest-stripping code and its stale comment in `p9_delegated_route.rs`, and correct the two documents that still name `[requires]` as a blocker (see "The `[requires]` table" below).
 - **S1, the extension loads and mounts its leaves** (PR #772, done). Four faults fixed, with a test that resolves all five leaves and a test that pins the dispatch gap.
-- **S1b, dispatch carries the leaf path** (PR #773, done). The S1 pin is turned around: `dyn exec/describe` answers from the real handler. No wire change was needed.
+- **S1b, dispatch carries the leaf path** (PR #773, done). The S1 pin is turned around: `dyn exec_buildbuddy/describe` answers from the real handler. No wire change was needed.
 - **S2, the route** (done). The frame, the handler, `EnvClient::invoke_device`, and the driver switch. The handler shares one dispatch function with `dyn` (`DynHost::call_from`), so judgment and admission are the same code, recorded as `DynamicInvocationSource::ClientDevice`. The server checks, in order: a non-empty `invocation_id`, the scope's `devices_denied`, the root against the fixed list (`exec` only), a mounted leaf, JSON arguments. A root off the list is refused whether or not the leaf exists. A leaf that returns media or several parts is refused with `Unsupported`, because `DeviceResult` carries one JSON value. `partition.rs` routes the frame to the environment, as `Exec`. `SCHEMA_REV` is 31. The `InvokeTool` NotFound test stays, as it should: a top-level tool call of a leaf is still not found.
 - **S3, a live run** with a stored `buildbuddy` account, which is the owner's call (a key and money). **Done 2026-12-09, with caveats**: one passing BuildBuddy job through the production route; see "S3 live run result (2026-12-09)".
 
@@ -108,7 +108,7 @@ The `[requires] python = ">=3.14"` table that native admission rejected (`invali
 
 - If B is accepted, the env protocol gains one additive frame and a handler that must be kept in step with the `dyn` path. Sharing the dispatch function in S1 is what keeps them in step.
 - With S2 the delegated backend calls the leaf through `InvokeDevice`. A live BuildBuddy run is still not done: it needs a stored `buildbuddy` account, which is S3. S2 proves the embedded Environment only; the frame is wire-level, but no test runs it against a remote envd.
-- Whichever option is chosen, the exec parent declares one fetch with credentials for every leaf (`devices.py:51`), which passes the tier ceiling under `write`. `exec/start` is now pinned to prompt in every mode (`PINNED_LEAVES`, S3 pre-work); the other leaves keep the mode's answer. The wider DATA-effects question is ADR 0076 and is not decided here.
+- Whichever option is chosen, the exec parent declares one fetch with credentials for every leaf (`devices.py:51`), which passes the tier ceiling under `write`. `exec_buildbuddy/start` is now pinned to prompt in every mode (`PINNED_LEAVES`, S3 pre-work); the other leaves keep the mode's answer. The wider DATA-effects question is ADR 0076 and is not decided here.
 
 ## Provisional answers (agent, under delegated autonomy; the owner may overturn)
 
@@ -134,7 +134,7 @@ The pass above was one viewpoint set, run by the same agent that drafted the ADR
 - **The ci/forge card.** The first pass answered "yes, a separate card" to a question that #775 had already settled. The card that is still worth opening is different: `call_mounted` and `call_mounted_ci` (`registry.rs:661,719`) reach leaves with no admission.
 
 **Found by the second pass only.**
-- **A paid call is allowed by default.** The `exec` parent declares one effect for every leaf, a fetch with credentials (`extensions/buildbuddy/src/omp_buildbuddy/devices.py:51`). That is the `Fetch` tier, and `ApprovalMode::Write` allows every tier up to `Write` (`crates/contract/src/posture.rs:479`), so the tier check alone lets `exec/start` through in that mode. Verified by `under_always_ask_the_named_fetch_asks_before_it_runs`: under `always-ask` the named-host check asks, and under `write` nothing asks, because admission allows the call before it builds the named-host requirements. Requirement R3 ("an authorization point") holds for `start` now: `PINNED_LEAVES` prompts it in every mode unless an operator policy names the leaf or its root (`exec_start_asks_before_it_runs_under_write`). The live run still needs the driver to answer that prompt inside its 30-second deadline (UNVERIFIED).
+- **A paid call is allowed by default.** The `exec` parent declares one effect for every leaf, a fetch with credentials (`extensions/buildbuddy/src/omp_buildbuddy/devices.py:51`). That is the `Fetch` tier, and `ApprovalMode::Write` allows every tier up to `Write` (`crates/contract/src/posture.rs:479`), so the tier check alone lets `exec_buildbuddy/start` through in that mode. Verified by `under_always_ask_the_named_fetch_asks_before_it_runs`: under `always-ask` the named-host check asks, and under `write` nothing asks, because admission allows the call before it builds the named-host requirements. Requirement R3 ("an authorization point") holds for `start` now: `PINNED_LEAVES` prompts it in every mode unless an operator policy names the leaf or its root (`exec_start_asks_before_it_runs_under_write`). The live run still needs the driver to answer that prompt inside its 30-second deadline (UNVERIFIED).
 - **The frame's `rev` is ignored.** The dyn path takes the revision from the resolved target (`devices_host.rs:551`). The client's field changes nothing.
 - **Order of refusals.** A leaf routed to the remote environment is refused after admission has already run (`devices_host.rs`, the `ToolRoute::Remote` arm), so the prompt comes first and the refusal second.
 - **The proof covers `describe` only.** The driver calls `start`, `poll`, `get_log` and `cancel`; all four are now run through the frame in the embedded Environment (`crates/envd/src/server/tests/client_device.rs`). The live BuildBuddy call is still S3.
@@ -182,10 +182,10 @@ Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr
 
 - **Result: PASS** (`Summary: 1 test run: 1 passed`). Runner invocation `1bf8262a-3cd7-407c-9d08-1814b85d1eac`, log <https://app.buildbuddy.io/invocation/1bf8262a-3cd7-407c-9d08-1814b85d1eac>.
 - **BuildBuddy job:** <https://app.buildbuddy.io/invocation/efe3450a-c2d2-4435-8e7a-351f6cc7f0fb>, command `echo omp-adr0081-s3-live-ok`, `COMPLETE`, `success: true`, exit 0 (read with `GetInvocation`, then `GetLog`).
-- **Path exercised:** `exec/describe`; `DelegatedBackend::start` (`exec/start` asked for approval, approved once by the test's relay); reattach; poll and get_log through `InvokeDevice`. The key was absent from the run log and the placement audit (3 rows, `credential_placed`).
+- **Path exercised:** `exec_buildbuddy/describe`; `DelegatedBackend::start` (`exec_buildbuddy/start` asked for approval, approved once by the test's relay); reattach; poll and get_log through `InvokeDevice`. The key was absent from the run log and the placement audit (3 rows, `credential_placed`).
 - **Credential:** the grant was written by the shipped `omp ext grant` path. The key was NOT a stored `buildbuddy` account: the test binds `BUILDBUDDY_API_KEY` into a host-side stand-in for the credential store. No account was created in `credentials.db`.
 - **Defect, fixed in code (not yet live-proven):** the extension's `get_log` read a `chunks` field, but BuildBuddy's `GetLog` returns `log.contents` and `nextPageToken`, so the proof's log was empty (`LIVE log (0 bytes)`). The job itself succeeded. Fixed in `76ff4a0ea3` and covered by offline tests that replay the real reply. The live proof has not been re-run: the owner authorised one S3 run, so a re-run needs a fresh authorisation and spend cap.
-- **Not run:** `exec/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), the stored-account path, and a live re-run after the `get_log` fix.
+- **Not run:** `exec_buildbuddy/cancel` (the extension returns unsupported), the other pending live proofs (ADRs 0075, 0040, 0047), the stored-account path, and a live re-run after the `get_log` fix.
 - **Spend:** two runner invocations (the first failed before any BuildBuddy job, on a missing `bwrap`); one `echo` job of about 61 ms. The API gives no dollar figure, so the cost is UNVERIFIED. Runner time was about 3 and 3.5 minutes.
 
 ## Re-run 2026-12-10 (after the `get_log` fix)
@@ -193,12 +193,29 @@ Run by `just remote-live-delegated` on a BuildBuddy Linux runner, from `feat/adr
 Run by `just remote-live-delegated` from `feat/adr0081-s3-complete`: commit `0866bb5525` (the echo assertion and the cancel probe) with the `remote-live-reapi-tests` flag fix `7449eb1c8a` on top.
 
 - **Result: PASS** (`Summary: 1 test run: 1 passed`). Runner invocation `256c3ceb-9221-49ad-85ee-c0eea1559239`; BuildBuddy job <https://app.buildbuddy.io/invocation/47e5b24c-966c-44ee-80bf-8f7a5ecb6525>, `echo omp-adr0081-s3-live-ok`, `COMPLETE`, exit 0.
-- **Now proven live:** the job's stdout reaches the run log (the test asserts the echo line; `get_log` reads `log.contents`), and `exec/cancel` reaches the extension, which replies `unsupported`; the driver maps that to `CancelOutcome::Unsupported`. A successful cancel is still not proven, because the BuildBuddy REST API has no cancel endpoint.
+- **Now proven live:** the job's stdout reaches the run log (the test asserts the echo line; `get_log` reads `log.contents`), and `exec_buildbuddy/cancel` reaches the extension, which replies `unsupported`; the driver maps that to `CancelOutcome::Unsupported`. A successful cancel is still not proven, because the BuildBuddy REST API has no cancel endpoint.
 - **Still not run:** the stored `buildbuddy` account path (ADR 0075); a successful live cancel.
 - **Spend:** not reported by the run. Runner time about 87 s on the runner's own timer (about 100 s wall). Cost not reported.
 - **Offline checks on the same commit:** `omp-driver` `remote-plain-test`: `938 tests run: 938 passed, 0 skipped`. `remote-p9-linux-gates` (installs Bubblewrap): 13 of 13 fail with the Bubblewrap path pointing nowhere, then 13 of 13 pass with it (`Summary [76.035s] 13 tests run: 13 passed`), invocation `786004a6-c000-4257-8fe1-01a42835ee80`.
 
 This ADR stays Proposed. It is not accepted by this re-run.
+
+## Owner decision (2026-12-10): per-family device roots
+
+Owner decision, option 1, relayed by the controller agent on 2026-12-10 (in conversation, not quoted). It is the decision the route now follows.
+
+- **A root per delegate.** Each delegate mounts its leaves under its own root, `exec_<family>`, as `ci_host` and `forge_host` already do. `omp.buildbuddy` mounts `exec_buildbuddy/<leaf>`. `omp.e2b` mounts `exec_e2b/<leaf>`.
+- **Manifest and parent.** The parent is the tool `exec_<family>@<family>.<rev>` (`extensions/*/omp.toml`), and the Python parent is named `exec_<family>` (`omp.devices.parent`). `DelegateParent::declared_by` keeps a parent only when its name is `exec_<its family>`. A parent with no family, and a parent under any other name (including the retired `exec`), is not a delegate.
+- **Leaf path.** `DelegateParent::leaf_path(leaf)` builds `exec_<family>/<leaf>`. `DelegatedBackend::call_device` builds the same path from the selected parent's root. The leaf names themselves are unchanged.
+- **Client allow-list.** The `InvokeDevice` root rule (S2) is now "a root named `exec_<family>` with a non-empty family" (`crates/envd/src/device_root.rs`). The retired root `exec` is refused before its path is looked up, and so is any other root, such as `ci_host`.
+- **Admission pin.** `start` under a delegate root is pinned to a prompt in every mode, as `exec/start` was (R3). The pin is a rule over delegate roots, not a list of names.
+- **Unchanged.** `ci_host` and `forge_host`. The live BuildBuddy leaf behaviour: the `exec_buildbuddy/cancel` reply and the echo line are asserted by the same tests, and only the root name moved.
+
+**Why.** Both first-party delegates declared the tool name `exec`. Production assembly refuses a second tool of one name (`duplicate production tool name: exec`), so the Environment did not open with both loaded. The routing gate `p9_exec_profile_routing` (PR #965) failed for that reason at `c786db9cb9`.
+
+**Reading the older sections.** Where this record says `exec/<leaf>` or `exec@buildbuddy.1`, read the root as `exec_buildbuddy`. That covers the Activation and Decision text and the 2026-12-09 and 2026-12-10 live-run records. Those runs used the retired root `exec`, and their records stay as they were observed.
+
+This record stays Proposed. The verification of this change is in PR #965 and is not claimed here.
 
 ## References
 

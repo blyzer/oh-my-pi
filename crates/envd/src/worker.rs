@@ -564,10 +564,11 @@ pub struct ExtHostToolCall {
 	pub name:          Str,
 	/// Registered tool revision.
 	pub rev:           Str,
-	/// Mounted leaf path (`exec/describe`) when the call targets a dynamic
-	/// device leaf. The route is still found by `name` and `rev`, the parent's,
-	/// and the extension receives this path so it can select the leaf's body.
-	/// `None` for every other call, which addresses its tool by name.
+	/// Mounted leaf path (`exec_buildbuddy/describe`) when the call targets a
+	/// dynamic device leaf. The route is still found by `name` and `rev`, the
+	/// parent's, and the extension receives this path so it can select the
+	/// leaf's body. `None` for every other call, which addresses its tool by
+	/// name.
 	pub path:          Option<Str>,
 	/// Maximum execution duration after the worker receives the call.
 	pub deadline:      Duration,

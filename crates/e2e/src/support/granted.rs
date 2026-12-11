@@ -205,8 +205,8 @@ impl OperatorHome {
 
 	/// Runs the production driver's native admission over this home, with the
 	/// host facts `compose_kernel` derives from a default console, and returns
-	/// the admitted extension `id`.
-	pub fn admit(&self, project: &Path, id: &str) -> Result<Admission> {
+	/// every extension the one pass admitted with the sandbox it probed.
+	fn admit_report(&self, project: &Path) -> Result<(Vec<AdmittedNativeExtension>, SandboxState)> {
 		let ctx = omp_con::Ctx::new();
 		let writable_roots = SV_SANDBOX_WRITABLE_ROOTS
 			.get(&ctx)
@@ -235,12 +235,35 @@ impl OperatorHome {
 		if !report.errors.is_empty() {
 			return Err(error(format!("native admission failed: {:?}", report.errors)));
 		}
-		let extension = report
-			.extensions
+		Ok((report.extensions, sandbox))
+	}
+
+	/// Runs the production driver's native admission over this home and returns
+	/// the admitted extension `id`.
+	pub fn admit(&self, project: &Path, id: &str) -> Result<Admission> {
+		let (extensions, sandbox) = self.admit_report(project)?;
+		let extension = extensions
 			.into_iter()
 			.find(|extension| extension.spec.key.extension().as_str() == id)
 			.with_context(|| format!("native admission did not admit `{id}`"))?;
 		Ok(Admission { extension, sandbox })
+	}
+
+	/// Runs one production native-admission pass over this home and returns the
+	/// admitted extensions named in `ids`, in that order. Every id must be
+	/// present in the one report, so two extensions admitted together are the
+	/// same pass the driver makes for a real operator home.
+	pub fn admit_all(&self, project: &Path, ids: &[&str]) -> Result<Vec<AdmittedNativeExtension>> {
+		let (mut extensions, _sandbox) = self.admit_report(project)?;
+		let mut chosen = Vec::with_capacity(ids.len());
+		for id in ids {
+			let position = extensions
+				.iter()
+				.position(|extension| extension.spec.key.extension().as_str() == *id)
+				.with_context(|| format!("native admission did not admit `{id}`"))?;
+			chosen.push(extensions.remove(position));
+		}
+		Ok(chosen)
 	}
 }
 

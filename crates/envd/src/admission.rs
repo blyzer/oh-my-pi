@@ -89,11 +89,17 @@ pub(crate) enum DynamicAdmissionError {
 	},
 }
 
-/// Device leaves the host asks for on every call, in every approval mode,
-/// unless an operator policy names the leaf or its root (ADR 0081 R3).
-/// `exec/start` starts remote execution the operator pays for. Admission judges
-/// such a call by the leaf's own path, so its prompt names the leaf.
-pub(crate) const PINNED_LEAVES: &[&str] = &["exec/start"];
+/// Whether `leaf` is a device leaf the host asks for on every call, in every
+/// approval mode, unless an operator policy names the leaf or its root (ADR
+/// 0081 R3). The pinned leaf is `start` under a delegate root
+/// (`exec_<family>/start`): it starts remote execution the operator pays for.
+/// Admission judges such a call by the leaf's own path, so its prompt names the
+/// leaf.
+pub(crate) fn is_pinned_leaf(leaf: &str) -> bool {
+	leaf
+		.split_once('/')
+		.is_some_and(|(root, sub)| sub == "start" && crate::device_root::is_delegate_root(root))
+}
 
 /// Shared admission authority for targets resolved inside another tool.
 ///
@@ -165,7 +171,7 @@ impl DynamicAdmission {
 					.get(target.as_str().split('/').next().unwrap_or_default())
 			})
 			.copied();
-		let pinned = PINNED_LEAVES.contains(&target.as_str()) && user_policy.is_none();
+		let pinned = is_pinned_leaf(target.as_str()) && user_policy.is_none();
 		let mut resolved = resolve_approval(
 			invocation_id.clone(),
 			target.clone(),
