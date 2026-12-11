@@ -78,6 +78,9 @@ pub struct ConfigDevice {
 	redact: fn(&str) -> String,
 }
 
+/// The device's stable name, as `dyn` and the device catalog spell it.
+pub const NAME: &str = "config";
+
 /// Creates the `config` device over `ctx`. `redact` scrubs every rendered text.
 pub fn tool(ctx: Arc<Ctx>, redact: fn(&str) -> String) -> ConfigDevice {
 	ConfigDevice {
@@ -113,6 +116,10 @@ impl Tool for ConfigDevice {
 	type Params = Params;
 	type Payload = Payload;
 	type Update = Update;
+
+	/// Listed but never invoked from Eval or through `InvokeTool` (ADR 0058
+	/// C1 P1-5, owner option A).
+	const LIST_ONLY: bool = true;
 
 	fn spec(&self) -> &ToolSpec {
 		&self.spec

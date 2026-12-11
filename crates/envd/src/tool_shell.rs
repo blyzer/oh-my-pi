@@ -400,6 +400,7 @@ impl ShellExec for ShellExecHost {
 			pty: pty
 				.then(|| PtySpec { terminal: String::from("xterm-256color"), ..Default::default() }),
 			shell_profile: Some(self.shell_profile()),
+			device_gate: self.host.tool_device_gate(),
 			..Default::default()
 		};
 		let opened = self

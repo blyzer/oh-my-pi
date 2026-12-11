@@ -416,4 +416,73 @@ mod client_device {
 		drop(client);
 		serving.abort();
 	}
+
+	/// Owner decision 2026-12-11 (ADR 0058 C1 P1-5, option A): `InvokeTool`
+	/// refuses a list-only entry as the Eval bridge does, and a roster tool
+	/// beside it still runs. The list-only entry is the real `config` device.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn invoke_tool_refuses_a_list_only_device_and_runs_a_roster_tool() {
+		let roster_calls = Arc::new(AtomicUsize::new(0));
+		let mut registry = Registry::new();
+		registry
+			.register(
+				omp_tools::config_device::tool(Arc::new(omp_con::Ctx::new()), |text: &str| {
+					text.to_owned()
+				}),
+				omp_tool::Presentation::Device,
+				omp_tool::Claims {
+					precedence: omp_tool::Precedence::ENHANCEMENT,
+					claimant:   sf!("omp/core"),
+					replaces:   None,
+				},
+			)
+			.expect("register the config device");
+		registry
+			.register(
+				ExecDouble {
+					spec:  omp_tool::ToolSpec {
+						name: sf!("roster_probe"),
+						effects: Effects::empty(),
+						..exec_spec()
+					},
+					calls: Arc::clone(&roster_calls),
+				},
+				omp_tool::Presentation::Slot,
+				claims(),
+			)
+			.expect("register the roster double");
+		let (server, _root, _state) = configured_probe_daemon(registry, &[]).await;
+		let (client, serving) =
+			scoped_probe_client(&server, pb::ApprovalMode::Yolo, AllowAdmission).await;
+
+		let config_rev = server
+			.registry()
+			.live_identity("config")
+			.map(|(_, rev)| rev.to_string())
+			.expect("the config device is registered");
+		let refused: Result<Option<omp_env::InvocationEvent>, omp_env::ClientError> = async {
+			let mut invocation = client
+				.invoke(pb::InvokeTool {
+					invocation_id: "config-invoke-refused".to_owned(),
+					name: "config".to_owned(),
+					rev: config_rev,
+					..pb::InvokeTool::default()
+				})
+				.await?;
+			invocation.next_event().await
+		}
+		.await;
+		let Err(omp_env::ClientError::Protocol(error)) = refused else {
+			panic!("a list-only device invoked through InvokeTool was not refused: {refused:?}");
+		};
+		assert_eq!(error.code, pb::ProtocolErrorCode::PermissionDenied as i32, "{}", error.message);
+		assert!(error.message.contains("list-only"), "unexpected device refusal: {}", error.message);
+
+		invoke_probe(&client, &server, "roster_probe", "roster-invoke", serde_json::json!({}), None)
+			.await
+			.expect("the roster tool still runs through InvokeTool");
+		assert_eq!(roster_calls.load(Ordering::SeqCst), 1, "the roster tool did not run");
+		drop(client);
+		serving.abort();
+	}
 }

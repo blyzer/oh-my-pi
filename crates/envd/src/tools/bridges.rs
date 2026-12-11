@@ -115,9 +115,15 @@ pub struct RegistryBridges {
 	pub selected_roster:        Option<omp_tools::roster::SelectedRoster>,
 	/// Settings context the read-only `config` device reads (ADR 0058 C1).
 	///
-	/// `None` leaves the device unmounted whatever `sv_config_device_enabled`
-	/// says.
+	/// The device mounts only when `session_device_gate` admits it, so `None`
+	/// leaves it unmounted whatever the composing session's settings say.
 	pub config_context:         Option<Arc<omp_con::Ctx>>,
+	/// The composing session's own device gate (ADR 0058 C1), from
+	/// `omp_envd::session_device_gate`. It decides whether the `config` device
+	/// mounts and what this composition's own tool shells admit. `None`, which a
+	/// shared environment daemon has, mounts nothing and admits nothing: the
+	/// daemon never decides from its own settings.
+	pub session_device_gate:    Option<omp_proto::env::v1::SessionDeviceGate>,
 }
 
 /// Builds the command credential executor from the live Environment client.
@@ -175,6 +181,7 @@ where
 	type Update = T::Update;
 
 	const ARGUMENT_SCOPED_EFFECTS: bool = T::ARGUMENT_SCOPED_EFFECTS;
+	const LIST_ONLY: bool = T::LIST_ONLY;
 	const PROJECTS_STREAM_MATCH_TEXT: bool = T::PROJECTS_STREAM_MATCH_TEXT;
 
 	fn spec(&self) -> &ToolSpec {

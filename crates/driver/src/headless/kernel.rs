@@ -2704,6 +2704,7 @@ pub async fn compose_kernel(
 			dynamic_tools: crate::roster::composer_dynamic_tools(&roster),
 			selected_roster: Some(roster),
 			config_context: Some(Arc::clone(&ctx)),
+			session_device_gate: Some(omp_envd::session_device_gate(&ctx)),
 			..omp_envd::RegistryBridges::default()
 		}
 	} else {
