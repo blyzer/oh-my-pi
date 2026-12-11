@@ -34,6 +34,7 @@ mod prelude {
 	pub(in crate::server) use omp_con::Ctx;
 	pub(in crate::server) use omp_contract::{
 		ApprovalBook, ApprovalRoute, ApprovalSpec, HookGate, KernelSender, SessionRole, TicketState,
+		posture::ApprovalMode,
 	};
 	pub(in crate::server) use omp_core::{Hash32, Str, Ulid, sf};
 	pub(in crate::server) use omp_env::{
@@ -61,6 +62,7 @@ mod prelude {
 		ErasedOutcome, IncomingParams, Interrupt, InvocationPins, ModelClass, PromptCaps, Registry,
 		RegistryError, ToolIdentity, ToolRoute, ToolTerminal,
 	};
+	pub(in crate::server) use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 	pub(in crate::server) use omp_tools::{
 		ask::PresenterSlot,
 		device::{DeviceInvokeRequest, DeviceInvoker},
@@ -203,8 +205,6 @@ mod prelude {
 	reason = "state types in this module and server::tests (`use super::*`) share the prelude; \
 	          most names are used by only one of them"
 )]
-use omp_contract::posture::ApprovalMode;
-use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 use prelude::*;
 
 mod connection;
