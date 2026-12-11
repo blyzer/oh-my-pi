@@ -323,3 +323,20 @@ fn user_set_reads_the_user_layers_and_not_default_project_or_engagement() {
 		assert!(!ctx.is_user_set("test_layered"), "writing the default back clears the user layers");
 	}
 }
+
+#[test]
+fn a_mixed_case_name_reads_the_registered_lowercase_variable() {
+	let ctx = Ctx::new();
+	ctx.set("test_layered", Value::Int(4), Origin::Session)
+		.unwrap();
+	assert_eq!(ctx.get("TEST_Layered"), Some(Value::Int(4)));
+	assert_eq!(ctx.value_origin("Test_Layered").unwrap(), Origin::Session);
+}
+
+#[test]
+fn a_mixed_case_name_reads_the_project_overlay() {
+	let ctx = Ctx::new();
+	ctx.set("test_layered", Value::Int(6), Origin::Project)
+		.unwrap();
+	assert_eq!(ctx.project_value("TEST_LAYERED"), Some(Value::Int(6)));
+}
