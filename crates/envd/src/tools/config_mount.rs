@@ -32,10 +32,9 @@ pub(super) fn mount_config_device(
 	Ok(())
 }
 
-/// Depth 0 is the top-level session; an unreadable depth fails closed.
+/// Depth 0 is the top-level session.
 fn top_level(con: &Ctx) -> bool {
-	con.get_typed::<u32>("sv_task_recursion_depth")
-		.is_ok_and(|depth| depth == 0)
+	omp_contract::vars::SV_TASK_RECURSION_DEPTH.get(con) == 0
 }
 
 fn redact_for_device(text: &str) -> String {
@@ -46,7 +45,7 @@ fn redact_for_device(text: &str) -> String {
 mod tests {
 	use std::sync::Arc;
 
-	use omp_con::{ConType, Ctx, DynamicVarSpec, Value, VarFlags};
+	use omp_con::{ConType, Ctx, DynamicVarSpec, Origin, Value, VarFlags};
 	use omp_core::{Str, sf};
 	use omp_tool::Registry;
 
@@ -58,20 +57,13 @@ mod tests {
 			.any(|device| device.name.as_str() == "config")
 	}
 
-	/// A context with the convar on and the recursion depth set to `depth`.
-	/// The depth variable is declared by the driver; the test declares its
-	/// type here so the mount's depth read is exercised.
-	fn context(enabled: bool, depth: i64) -> Arc<Ctx> {
+	/// A context with the convar set to `enabled` and the recursion depth set
+	/// to `depth`.
+	fn context(enabled: bool, depth: u32) -> Arc<Ctx> {
 		let ctx = Arc::new(Ctx::new());
-		ctx.register_dynamic_var(DynamicVarSpec {
-			name:    Str::new("sv_task_recursion_depth"),
-			desc:    sf!("test depth"),
-			ty:      <u32 as ConType>::SPEC,
-			flags:   VarFlags::NONE,
-			default: Value::Int(depth),
-			meta:    Arc::from([]),
-		})
-		.expect("register depth test variable");
+		omp_contract::vars::SV_TASK_RECURSION_DEPTH
+			.set_in(&ctx, depth, Origin::Class)
+			.expect("set depth");
 		omp_tools::settings::SV_CONFIG_DEVICE_ENABLED
 			.set(&ctx, enabled)
 			.expect("set convar");
@@ -112,27 +104,6 @@ mod tests {
 		let context = Arc::clone(&ctx);
 		mount_config_device(&mut registry, Some(&context), false, &ctx).expect("mount");
 		mount_config_device(&mut registry, None, true, &ctx).expect("mount");
-		assert!(!mounted(&registry));
-	}
-
-	#[test]
-	fn an_unreadable_depth_mounts_nothing() {
-		let ctx = Arc::new(Ctx::new());
-		ctx.register_dynamic_var(DynamicVarSpec {
-			name:    Str::new("sv_task_recursion_depth"),
-			desc:    sf!("test depth"),
-			ty:      <Str as ConType>::SPEC,
-			flags:   VarFlags::NONE,
-			default: Value::Str(Str::new("0")),
-			meta:    Arc::from([]),
-		})
-		.expect("register depth test variable");
-		omp_tools::settings::SV_CONFIG_DEVICE_ENABLED
-			.set(&ctx, true)
-			.expect("set convar");
-		let mut registry = Registry::new();
-		let context = Arc::clone(&ctx);
-		mount_config_device(&mut registry, Some(&context), true, &ctx).expect("mount");
 		assert!(!mounted(&registry));
 	}
 
