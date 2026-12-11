@@ -564,15 +564,22 @@ pub(in crate::server) async fn connect_or_start_docserver(
 	Ok((documents, Some(authority)))
 }
 
-/// Admits the document authority that answered `hello` only when it serves
-/// `root` and loads the project's LSP/DAP configuration under the session's
-/// own workspace `trust`, so a trusted and an untrusted session never share
-/// one language- and debug-server roster.
+/// Admits the document authority that answered `hello` only when it carries a
+/// workspace identity and a server epoch (ADR 0048 DA4), serves `root` and
+/// loads the project's LSP/DAP configuration under the session's own workspace
+/// `trust`, so a trusted and an untrusted session never share one language- and
+/// debug-server roster.
 pub(in crate::server) fn validate_document_authority(
 	root: &Path,
 	hello: &DocumentHello,
 	trust: WorkspaceTrust,
 ) -> Result<(), EnvdError> {
+	if hello.workspace_id.is_empty() {
+		return Err(EnvdError::Document(sf!("document authority hello has an empty workspace id")));
+	}
+	if hello.server_epoch.is_empty() {
+		return Err(EnvdError::Document(sf!("document authority hello has an empty server epoch")));
+	}
 	let authority_root = Url::parse(&hello.root_uri)
 		.ok()
 		.and_then(|uri| uri.to_file_path().ok())

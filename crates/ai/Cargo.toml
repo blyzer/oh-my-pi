@@ -35,15 +35,24 @@ local-tts = [
 ]
 device-attestation = ["dep:block2", "dep:objc2", "dep:objc2-foundation"]
 # `rewrite_for_speech` links `omp-audio`. `omp-envd` does not enable this.
-# `realtime` includes it, so a voice build still normalizes speech.
+# `realtime-core` includes it, so a voice build still normalizes speech.
 speech = ["dep:omp-audio"]
-realtime = [
-	"speech",
+# Realtime voice is split so the default `omp-app` build does not compile the media stack
+# (AGENTS.md "Feature graphs earn their weight"). `realtime-core` is the typed signaling,
+# attestation and sideband surface plus a stand-in media session whose start fails with
+# `LiveMediaError::MediaUnavailable`. It links no WebRTC, DTLS or Opus code.
+# Attestation stays in core: `transport` calls `generate_codex_attestation`, and dropping
+# the feature would silently omit `x-oai-attestation` on macOS. Its objc2/block2 deps are macOS-only.
+realtime-core = ["speech", "device-attestation"]
+# `realtime-media` adds the native WebRTC/Opus media peer in `realtime::live`.
+realtime-media = [
+	"realtime-core",
 	"dep:audiopus_sys",
 	"dep:opus",
 	"dep:webrtc",
-	"device-attestation",
 ]
+# Alias kept so `--features realtime` still selects the full voice stack.
+realtime = ["realtime-media"]
 
 [dependencies]
 omp-audio = { workspace = true, optional = true }
@@ -106,11 +115,14 @@ audiopus_sys = { workspace = true, optional = true }
 opus = { workspace = true, optional = true }
 webrtc = { workspace = true, optional = true }
 
+# Candle's Metal backend (`candle-metal-kernels` -> `objc2`) builds only on Apple. Enabled here, not in the
+# workspace table, so Linux and Windows graphs never see it. Cargo unions these features with the
+# `[dependencies]` entries above only when the target is macOS.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true, optional = true }
-candle-core = { workspace = true, optional = true }
-candle-nn = { workspace = true, optional = true }
-candle-transformers = { workspace = true, optional = true }
+candle-core = { workspace = true, optional = true, features = ["metal"] }
+candle-nn = { workspace = true, optional = true, features = ["metal"] }
+candle-transformers = { workspace = true, optional = true, features = ["metal"] }
 objc2 = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 security-framework.workspace = true

@@ -44,8 +44,13 @@ cap-ci = ["omp-envd/cap-ci", "omp-chat/cap-ci", "omp-tools/cap-ci"]
 # ADR 0054 slice 6: forwards the `tar` builtin and its codecs to the environment host.
 cap-shell-archive = ["omp-envd/cap-shell-archive"]
 gui = ["dep:omp-gui"]
+# Native WebRTC/Opus live voice (ADR 0049 D3 capability gating; AGENTS.md feature-graph rule).
+# Without it, live voice fails with the typed `MediaUnavailable` error and the default build
+# compiles no media stack.
+realtime = ["omp-ai/realtime-media"]
 # Linux-buildable local engines only (ADR 0049 D3.7). local-applefm is Apple-only and stays opt-in;
-# local-stt and local-tts pull candle-core with its metal feature, which fails on Linux (objc2).
+# local-stt and local-tts build on Linux since candle's metal feature became macOS-only (audit section 6);
+# they stay out of local-all until the owner decides.
 local-all = ["local-embedding"]
 local-applefm = ["local", "omp-driver/local-applefm", "omp-ai/local-applefm"]
 local-embedding = [
@@ -90,7 +95,7 @@ omp-edit.workspace = true
 omp-http.workspace = true
 omp-catalog.workspace = true
 omp-audio.workspace = true
-omp-ai = { workspace = true, features = ["realtime"] }
+omp-ai = { workspace = true, features = ["realtime-core"] }
 omp-journal.workspace = true
 omp-kb.workspace = true
 omp-memory.workspace = true

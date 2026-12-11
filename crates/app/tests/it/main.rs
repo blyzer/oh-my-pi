@@ -26,6 +26,8 @@ mod export_cwd;
 mod keybindings;
 mod process_smoke;
 mod rpc_spine;
+#[cfg(target_os = "linux")]
+mod sandbox_child;
 mod session_import;
 mod stock_sdk_clients;
 #[cfg(unix)]

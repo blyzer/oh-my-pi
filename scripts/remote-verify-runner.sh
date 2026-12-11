@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # remote-verify-runner.sh: the script scripts/remote-verify.sh sends to a BuildBuddy remote runner
 # (ADR 0040, Slice 0). It runs on the runner, in the mirrored checkout: it prepares the toolchain
-# the repository pins, then runs `just $OMP_REMOTE_JUST_ARGS`.
+# the repository pins, then runs `just` with the (comma-escaped) $OMP_REMOTE_JUST_ARGS.
 #
 # Everything the runner should keep between runs lives under $HOME, which the VM snapshot carries:
 # `bb remote` runs `git clean -x -d --force` in the checkout before every run, so target/ and vendor/
@@ -104,7 +104,9 @@ else
 	stamp "cache python miss"
 	crates/py/scripts/fetch-python.sh
 fi
-stamp "just ${OMP_REMOTE_JUST_ARGS}"
+# remote-verify.sh escaped `,` and `%` because bb splits --env values at commas; undo it.
+just_args=$(printf '%s' "$OMP_REMOTE_JUST_ARGS" | sed -e 's/%2C/,/g' -e 's/%25/%/g')
+stamp "just ${just_args}"
 start=$(date +%s)
 status=0
 (
@@ -115,6 +117,6 @@ status=0
 monitor=$!
 trap 'kill "$monitor" 2>/dev/null || true; wait "$monitor" 2>/dev/null || true' EXIT
 # shellcheck disable=SC2086 # the recipe and its arguments are words on purpose
-just ${OMP_REMOTE_JUST_ARGS} || status=$?
+just ${just_args} || status=$?
 stamp "exit ${status} after $(($(date +%s) - start))s; target $(du -sh "$CARGO_TARGET_DIR" | cut -f1); $(disk_gb avail) GB free"
 exit "$status"

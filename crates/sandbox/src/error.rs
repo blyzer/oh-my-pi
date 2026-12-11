@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
+use std::{ffi::OsString, fmt, io, path::PathBuf, sync::Arc};
 
 use omp_core::{CowBytes, Str};
 use strum::{Display, EnumString, IntoStaticStr};
@@ -684,4 +684,26 @@ pub enum SandboxError {
 		/// Bounded diagnostic bytes.
 		diagnostic: CowBytes<'static>,
 	},
+}
+
+/// Displays an error followed by each error in its source chain, `: `
+/// separated.
+///
+/// [`SandboxError`] messages name the failed operation and leave the cause in
+/// [`source`](std::error::Error::source), so printing only `{error}` hides why
+/// it failed. Formatting writes straight to the sink without allocating, which
+/// keeps it usable from the sandbox child's entry hooks.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorChain<'a>(pub &'a dyn std::error::Error);
+
+impl fmt::Display for ErrorChain<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}", self.0)?;
+		let mut source = self.0.source();
+		while let Some(cause) = source {
+			write!(f, ": {cause}")?;
+			source = cause.source();
+		}
+		Ok(())
+	}
 }
