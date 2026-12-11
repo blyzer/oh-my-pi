@@ -174,9 +174,10 @@ remote-live-delegated-tests:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
-# Print every nextest result so remote test evidence includes its Summary line.
+# Print every nextest result so remote test evidence includes its Summary line. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first (the same line as `remote-live-bubblewrap`): without it the Bubblewrap probe fails the P9 proofs in `omp-e2e`.
 [group('remote')]
 remote-plain-test pkg:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Same as remote-plain-test with a feature set, for opt-in capabilities such as cap-shell-archive.
