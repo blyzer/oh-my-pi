@@ -154,10 +154,22 @@ The reviewer found these undefined: the field lists of `WorkAssignment`, `WorkOu
 Owner decisions from `docs/research/e2b-microvm-vibemon-eval.md` section 6 (question text kept there). Q1 is recorded by another agent and is not changed here.
 
 - **Vendor path (Q5, Q6).** The MicroVM backend's vendor adapter is a Python adapter over the E2B API, built by another agent. Vibemon is acceptable only behind that adapter, and only after X0 is measured (ADR 0070 Amendment, 2026-12-10). Vibemon-specific calls stay behind the adapter and are declared, as ADR 0070 O10 records.
-- **No third-party sandbox for repo source (Q3, Q4).** Repo source may not leave the machine for a third-party sandbox, and there is no spend. A hosted E2B backend is therefore not an option for P3 or P4 work.
+- **No third-party sandbox for repo source (Q3, Q4).** Repo source may not leave the machine for a third-party sandbox, and there is no spend. A hosted E2B backend is therefore not an option for P3 or P4 work. A temporary, per-trial owner exception for ComputeSDK content only is in ADR 0070 (second amendment, 2026-12-10).
 - **Pause (Q9).** Pause is not used for leased workers in v1 (ADR 0039 Amendment, 2026-12-10). Pause to disk stays an optional capability declared in `BackendCapabilities` under D2; no assignment that needs a lease requires it.
 - **Not native enforcement (Q7).** A MicroVM is not scoped native execution enforcement for P4 macOS admission. A Linux guest is not macOS.
 - **Host requirement.** A Linux/KVM host is still missing, so the MicroVM guide's host requirement stays open (ADR 0070 Amendment, 2026-12-10).
+
+This record stays proposed. Its other open items are unchanged.
+
+## Amendment (2026-12-11): owner answers on MicroVM vendor placement and host requirement
+
+Owner decisions of 2026-12-11 (ADR 0070 Amendment, 2026-12-11). They answer the guide's open item "host requirements (KVM or HVF)" and ADR 0070 O11.
+
+- **One capability, vendors as extensions (ADR 0070 O11).** The core holds one generic MicroVM capability behind the existing `ExecutionBackend` contract, plus the mock backend of the order of work. Every vendor or VM tool (Apple `container`, Vibemon/E2B, Firecracker, libkrun, and future ones) is an adapter shipped as an extension (ADR 0049 T2). It is not a `Backend` variant in `omp-sandbox` and not a core crate (D2).
+- **First adapter for the V0 spike.** Apple `container` is the first adapter of the V0 spike on this Mac (ADR 0070 Amendment, 2026-12-11). It drives the `container` CLI as a subprocess first, and the user installs it. The guide's Shape diagram and Order of work still name the E2B/Vibemon adapter first and are not edited; which adapter comes first in production is not decided here.
+- **Host requirement (answered per adapter).** The core capability is host-neutral. Each adapter declares its host: Apple `container` on macOS with Apple silicon through Virtualization.framework; KVM adapters (Vibemon/E2B, Firecracker, libkrun, Cloud Hypervisor) on Linux with `/dev/kvm`. This replaces the "Host requirement" bullet of the 2026-12-10 amendment, which left it open. CI coverage and VM cost accounting (B8) stay open.
+- **Windows hypervisor (WHP, Hyper-V).** Deferred and out of scope. If an ADR 0070 D7 trigger fires, a Windows adapter uses the same adapter slot. No Windows work now.
+- **Unchanged.** A Linux guest is not macOS confinement (Q7). D2 still forbids shipping a production MicroVM backend until V0 passes, and this amendment authorizes no code. The ComputeSDK exception of ADR 0070 (second amendment, 2026-12-10) and the "No third-party sandbox" bullet above stand.
 
 This record stays proposed. Its other open items are unchanged.
 
@@ -165,7 +177,7 @@ This record stays proposed. Its other open items are unchanged.
 
 **Status: Partially implemented.** P0 is partly done: an ADW prompt phase can name an `executor` and is routed through `run_delegated_prompt` (`crates/driver/src/delegated_host.rs`), the first production caller of `run_delegated_turn`; delegated phases run read-only with no approver (`DelegatedPolicy::STRICTEST`, `DenyAll`) until the requirement-to-policy mapping is specified, and no real Codex run has been proven. The delegated contract, `Capabilities`, the ACP client and the Codex adapter exist (see ADR 0043 status). The router, the assignment layer, the native-as-executor path and the production wiring do not. Unverified: the OMP1 metaharness beyond `vmon.ts`; whether the `task` tool can name an executor today. **E2B-API adapter (2026-12-10):** design recorded in the section above; the adapter is in `extensions/e2b/` and is proven only against a loopback fake (48 tests). No live Vibemon or E2B run. ADR stays proposed.
 
-MicroVM backend: no code exists, and this record holds no spike result. Amendment 2026-12-10 records the owner's answers; the V0 gate results are in `docs/research/microvm-v0.md`.
+MicroVM backend: no code exists, and this record holds no spike result. Amendments 2026-12-10 and 2026-12-11 record the owner's answers; the V0 gate results are in `docs/research/microvm-v0.md`.
 
 ## References
 
