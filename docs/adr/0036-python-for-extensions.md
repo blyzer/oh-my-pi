@@ -122,7 +122,9 @@ Director/Component registration, and atomically retarget retained Python callbac
 supervised child advances generation during crash recovery or hot reload. The authenticated eval bridge in
 `crates/envd/src/eval/bridge.rs` capability-gates `__workpool__`; the Python prelude exposes
 `workpool()`/`WorkPool` only while a live parent scheduler is bound, and binding retirement cancels
-its process-local pools. Eval cells can define typed, revisioned `@tool` handlers; an authenticated
+its process-local pools. It also capability-gates `__dyn__` (ADR 0025): the prelude exposes
+`dyn.list()`, `dyn.search(query)` and `dyn.help(name)` only while the session has a bound device
+registry, and exposes no `dyn.call`. Eval cells can define typed, revisioned `@tool` handlers; an authenticated
 workpool creation seals their schema, opaque handler identity, namespace generation, and reset
 epoch, then worker calls execute in the owning retained eval process through the ordinary registry
 and cancellation/CAS path. No process-global tool roster exists. Gap: complete `@remote` placement,
