@@ -154,6 +154,7 @@ pub(crate) fn prompt_overrides(
 		include_context_files:  true,
 		include_rules:          true,
 		additional_roots:       Vec::new(),
+		auto_qa_guidance:       true,
 	})
 }
 
@@ -594,6 +595,7 @@ impl Launch {
 		prompt_policy.include_context_files = !no_context_files;
 		prompt_policy.include_rules = !no_rules;
 		prompt_policy.additional_roots = add_dir;
+		prompt_policy.auto_qa_guidance = omp_tools::settings::SV_AUTOQA_ENABLED.get(&ctx);
 		let options = KernelOptions {
 			interactive_host: true,
 			continue_session,
