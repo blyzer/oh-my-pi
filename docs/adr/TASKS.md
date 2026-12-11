@@ -501,7 +501,7 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **OPEN** C1 follow-up P0-1: the gate and mount are evaluated in the shared `omp envd` daemon from its own Ctx (`session.rs:1013`, `registry.rs:1806`, `cli.rs:3247`), not the calling session; a depth-1 subagent or a session with the convar off may reach the device when the daemon has it on. By code reading the feature is dead for normal peer sessions (not reproduced end to end). Owner chooses A (wire field in `OpenSessionRequest`, per-shell `dyn` filter), B (gate and depth class in `DaemonPolicy`), or C (no mount in the daemon).
 - **OPEN** C1 follow-up P1-5: the device is reachable beyond `dyn`, from the eval bridge (`eval/bridge.rs:955-966`) and `InvokeTool` (`dispatch.rs:3577`). A fix changes every device's eval exposure, so it is an owner call.
 - **OPEN** C1 follow-up typed depth read: `sv_task_recursion_depth` is read by string key; a typed read needs its declaration moved, since envd cannot depend on driver.
-- **OPEN** C1 follow-up P3-9: `value_origin` duplicates the precedence chain, and case folding is done in two places.
+- **DONE** C1 follow-up P3-9: the precedence chain is written once (`Layers::innermost` in `crates/con/src/layers.rs`; `effective` and `effective_origin` read it), pinned by `layers::tests::the_innermost_layer_wins_and_its_origin_is_reported`, 74 of 74 `omp-con` tests pass on BuildBuddy (PR #977). Case folding in two places is not changed by this slice and stays OPEN with the other follow-ups.
 - **OPEN** C1 follow-up P3-10: `render` still collects a `Vec`.
 - **OPEN** C1 follow-up P3-11: no type-level proof that the device cannot write.
 - **OPEN** C1 follow-up P3-12: the global redactor retains values.
