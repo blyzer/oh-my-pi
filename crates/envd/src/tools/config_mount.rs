@@ -18,7 +18,7 @@ use omp_tool::{Claims, Precedence, Presentation, Registry, RegistryError};
 
 use crate::device_gate::DeviceGate;
 
-pub(super) fn mount_config_device(
+pub(crate) fn mount_config_device(
 	registry: &mut Registry,
 	context: Option<&Arc<Ctx>>,
 	dyn_installed: bool,

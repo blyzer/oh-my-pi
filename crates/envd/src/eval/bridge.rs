@@ -2105,6 +2105,7 @@ mod tests {
 			.expect("bind registry");
 		let capabilities = host.capabilities().expect("bound capabilities");
 		assert!(!capabilities.allows(WORKPOOL));
+		assert!(capabilities.allows(DYN), "dyn is session-served, so it needs no parent");
 		let registration = dispatcher()
 			.register(sf!("owner"), sf!("cell"), capabilities, host, TimeoutHandle::new(None))
 			.expect("register owner");
@@ -2490,6 +2491,67 @@ mod tests {
 		assert!(BridgeCapabilities::from_allowed_names(names).allows(DYN));
 	}
 
+	/// Eval's `dyn` reads the registry the composition mounts the config device
+	/// into (`tools/registry.rs` binds that same registry), so the session gate
+	/// that decides the mount also decides what `dyn.list()` shows: a gated-out
+	/// `config` device is not listed, a mounted one is listed and described,
+	/// and Eval cannot invoke it either way.
+	#[tokio::test]
+	async fn dyn_lists_the_config_device_only_where_the_session_gate_mounts_it() {
+		use omp_proto::env::v1::SessionDeviceGate;
+		let gate = |config_device_enabled, recursion_depth| SessionDeviceGate {
+			config_device_enabled,
+			recursion_depth,
+			props: Default::default(),
+		};
+		let cases = [
+			(Some(gate(true, 0)), true),
+			(Some(gate(false, 0)), false),
+			(Some(gate(true, 1)), false),
+			(None, false),
+		];
+		for (session_gate, expect_listed) in cases {
+			let mut registry = Registry::new();
+			crate::tools::config_mount::mount_config_device(
+				&mut registry,
+				Some(&Arc::new(omp_con::Ctx::new())),
+				true,
+				session_gate.as_ref(),
+			)
+			.expect("mount the config device under the session gate");
+			let host = SessionBridgeHost::new();
+			host
+				.bind_registry(Arc::new(registry))
+				.expect("bind registry");
+			let listed = dyn_request(&host, json!({"op":"list"}))
+				.await
+				.expect("dyn list");
+			let entry = listed["devices"]
+				.as_array()
+				.expect("device list")
+				.iter()
+				.find(|device| device["name"] == "config");
+			assert_eq!(entry.is_some(), expect_listed, "gate {session_gate:?}: {listed}");
+			if let Some(entry) = entry {
+				assert_eq!(entry["list_only"], json!(true));
+				let refused = host
+					.call_for(
+						"owner",
+						&Bytes::from_static(b"dyn-session"),
+						"config",
+						json!({}),
+						None,
+						&NoopBridgeProgress,
+					)
+					.await
+					.expect_err("Eval must not invoke the config device");
+				assert!(
+					refused.to_string().contains("list-only from Eval"),
+					"unexpected refusal: {refused}"
+				);
+			}
+		}
+	}
 	#[tokio::test]
 	async fn eval_bridge_refuses_the_config_device() {
 		let mut registry = Registry::new();

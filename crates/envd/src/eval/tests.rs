@@ -359,6 +359,33 @@ fn workpool_helper_is_absent_without_an_authenticated_parent_capability() {
 }
 
 #[test]
+fn dyn_is_absent_without_the_dyn_capability() {
+	let runtime = Runtime::new().expect("test runtime");
+	let dispatcher = BridgeDispatcher::new();
+	let registration = dispatcher
+		.register(
+			sf!("session-without-dyn"),
+			sf!("run-without-dyn"),
+			BridgeCapabilities::new([]),
+			Arc::new(PreludeHost::default()),
+			TimeoutHandle::new(None),
+		)
+		.expect("bridge registration");
+
+	python()
+		.attach(|py| -> PyResult<()> {
+			let globals = PyDict::new(py);
+			globals.set_item("__builtins__", PyModule::import(py, "builtins")?)?;
+			globals.set_item("__omp_display", py.None())?;
+			install_python_bridge(py, &globals, registration.client(), runtime.handle().clone())?;
+			install_python_prelude(py, &globals)?;
+			assert!(!globals.contains("dyn")?);
+			Ok(())
+		})
+		.expect("prelude without dyn capability");
+}
+
+#[test]
 fn extension_prelude_helpers_bind_signatures_before_host_dispatch() {
 	let runtime = Runtime::new().expect("test runtime");
 	let dispatcher = BridgeDispatcher::new();
