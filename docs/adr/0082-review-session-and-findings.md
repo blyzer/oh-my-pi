@@ -6,7 +6,7 @@ Area: runtime
 
 Read against `origin/omp2` at `98b29b390b`. Number 0082 was the next free number on 2026-12-03, when the highest `docs/adr/NNNN-*.md` across `origin/omp2` and every remote branch (399 refs under `refs/remotes/origin`) was 0081. At `98b29b390b` the highest is 0084 (`0083-python-sdk-generated-client.md`, `0084-provider-capabilities-beyond-the-wire.md`), so the next free number is 0085. It may be renumbered.
 
-**Review status.** Draft by one agent, written after the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1): `ReviewIR` becomes a real type, in its own record. The owner answered the open questions on 2026-12-12 (see "Owner decisions 2026-12-12"). Nothing measured, no code written. It proposes no slices: none is grounded in code yet (see Implementation gate).
+**Review status.** Draft by one agent, written after the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1): `ReviewIR` becomes a real type, in its own record. The owner answered the open questions on 2026-12-12 (see "Owner decisions 2026-12-12"). Nothing measured, no code written. It scopes slice S1 only; S2 to S9 are blocked by open owner decisions (see Implementation gate).
 
 ## Context
 
@@ -78,13 +78,13 @@ One review shape instead of three, readable by the extension, a tool, a child an
 
 ## Implementation gate
 
-Nothing is authorized. This record needs the owner's answers below first, then an EGM implementation-readiness review before code, as ADR 0053's "Not yet specified" section records for 0053. No slices are proposed: the only grounded work that can be named is merging three shapes and choosing a home, and both depend on owner questions 1 to 3. Hand off to `omp-slice-plan` after acceptance.
+Nothing is authorized. This record needs the owner's answers below first, then an EGM implementation-readiness review before code, as ADR 0053's "Not yet specified" section records for 0053. Only slice S1 is scoped (see "Slice S1" below); it has no open owner decision. S2 to S9 are not proposed as work: each is blocked by the open owner decisions B1 to B9. Hand off to `omp-slice-plan` after acceptance.
 
 Update 2026-12-12: the owner answered the questions (see "Owner decisions 2026-12-12"). The gate is satisfied for S0, which is this record, only. Before any implementation, an `egm-implementation-readiness` review must run on the amended ADR. S1 and later are not started and no slice is authorized.
 
 ## Status in omp
 
-Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 and later: not started. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
+Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 and later: not started. S1 is scoped below; S2 to S9 stay not started and blocked by the open owner decisions B1 to B9. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
 - No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `98b29b390b` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
 - Existing and unconsumed: `crates/tools/src/review.rs` (finding, priority and verdict types). Existing and producing findings: `extensions/pr-review`.
 - Unverified: whether `pr-review` can persist typed state, and the rest of `device.py`.
@@ -144,6 +144,42 @@ Answered by the owner on 2026-12-12. Where an answer above and this section disa
 - **Persistence.** A session, its findings and its coverage written as the three journal kinds read back equal after a restart and under replay.
 - **Separation of authorizations.** An `accept` does not authorize `publish`, merging, or skipping verification; only a `publish` approval does. The review-approval type does not convert to or from the permission `ApprovalDecision`.
 
+
+### Slice S1: move the shared review types into `omp-review` (scoped, not started)
+
+Move the Rust review types into a new pure leaf crate `crates/review` (`omp-review`), per owner answer G1. No I/O and no vendor names in the crate. Behaviour does not change.
+
+- **Moved (one owned serde definition each, no second copy):** `FindingPriority`, `FindingDetails`, `ReviewVerdict`, `OverallCorrectness`, and their functions `normalize_finding_priority`, `parse_finding_details`, `parse_review_verdict` and `verdict_summary`, with the private helpers they use. This is the whole of `crates/tools/src/review.rs` (181 lines at `98b29b390b`).
+- **Files:**
+  - `crates/review/Cargo.toml` (new): workspace package fields and lints as in `crates/forge/Cargo.toml`; dependencies `omp-core`, `serde`, `serde_json`, `strum` only.
+  - `crates/review/src/lib.rs` (new): the moved code.
+  - `crates/tools/src/review.rs`: the definitions are removed and replaced by a re-export from `omp-review`, so the public path `omp_tools::review` keeps compiling.
+  - `crates/tools/Cargo.toml`: add the `omp-review` dependency. The root `Cargo.toml` already includes `crates/*` as members; add the `omp-review` entry to `[workspace.dependencies]` next to `omp-forge`.
+- **Acceptance:**
+  - a serde round-trip test for each moved type that serializes (`FindingPriority`, `FindingDetails`, `ReviewVerdict`, `OverallCorrectness`);
+  - no behaviour change: the moved code is byte-for-byte the same apart from the module path, and no logic is edited;
+  - every call site of the old types still compiles. At `98b29b390b` a grep for the old type and function names under `crates` and `extensions` finds no use outside `crates/tools/src/review.rs`; the check is repeated after the move, and any hit must resolve through the re-export;
+  - `grep -rn "enum FindingPriority" crates` returns one hit, in `crates/review`.
+- **Scope notes.**
+  - The three shapes this record names are not three Rust types. In Rust there is one finding type, `FindingDetails`, whose seven fields match ompv1's `ReviewFinding`. `ReviewFinding` is TypeScript in a local ompv1 checkout, not in this repository. `Finding` is Python in `extensions/pr-review` and stays there until the review`2 slice (S5). S1 therefore leaves one Rust definition and does not touch the Python type.
+  - The G2 fields (`id`, `target`, `category`) and the source, session and coverage types are not added in S1. They are S2.
+- **Gate:** an `egm-implementation-readiness` review of this record, then the owner's go-ahead. S1 has no open owner decision.
+
+### Open owner decisions B1 to B9 (block S2 to S9)
+
+The implementation-readiness review found these gaps. Each needs a decision or a fact from the owner. All are open.
+
+- **B1. Journal kinds.** G8 registers three kinds. Disposition and coverage events, the payload fields and the revision of each kind are not named. Blocks S3.
+- **B2. Store.** Reviews outside an ADW run have no store, and there is no named handoff from the Python `review` device to a Rust journal writer. Choose: (a) standalone reviews are not persisted, or (b) name the store. Blocks S3 and S5; S9 exists only under (b).
+- **B3. Coverage rule (G7).** The device cuts the diff by bytes and does not split it by file, and reviewers can read files beyond the preview. Decide what counts as reviewed and skipped, and whether coverage is per file, per file and area, or per file once all areas return. Blocks S2 and S6.
+- **B4. Target variants (G3).** Name the variants of the git-ref-range enum (at least a base and head range) and whether baseline and candidate hold resolved revisions. Blocks S2.
+- **B5. review`2 and the compatibility fixture (G11).** The review`2 schema, the fixture source for review`1 replay, the "unknown" mapping per field and its Rust form are not defined. Blocks S2 and S5.
+- **B6. Authorization separation (G10).** Name the function under test, the wire form of the review-approval type (accept, revise, publish; the meaning of revise is undefined), and the merge and verification gates. Decide whether `approve_publish` moves to the new type. Blocks S7.
+- **B7. Dropped behaviour.** The owner's request lists a session that can be reopened, listed and take new comments; no decision or journal kind covers these. Decide in or out, in writing. Blocks the scope of S2 to S4.
+- **B8. Lifecycle transitions (G6).** The legal from-to pairs and the trigger for `Obsolete` are not tabled. Blocks S8 and S2 (disposition type).
+- **B9. `reviewer` value in `Agent { reviewer, model }` (G9).** It could be the area name, the subagent name or an agent id. Blocks S2.
+
+Slices S2 to S9 (types; journal kinds; fold and persistence; compatibility; coverage producer; review-approval type; lifecycle operations; non-ADW store) stay not started until B1 to B9 are answered and S1 has landed.
 
 ## References
 
