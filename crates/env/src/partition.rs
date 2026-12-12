@@ -224,6 +224,11 @@ async fn route_reconnecting(
 				let frame = frame.map_err(|_| PartitionError::ClientClosed)?;
 				let (backend, invocation) = route_client_frame(&frame, &remote_tools, &routes);
 				// A request is new when no route for its id exists yet.
+				let link_epoch = if backend == Backend::Remote {
+					reconnect.as_ref().and_then(|reconnect| reconnect.remote.connected_epoch())
+				} else {
+					None
+				};
 				let fresh_request = frame.request_id != 0
 					&& opens_response_route(&frame)
 					&& !routes.requests.contains_key(&frame.request_id);
@@ -272,7 +277,7 @@ async fn route_reconnecting(
 				}
 				if backend == Backend::Remote
 					&& let Some(reconnect) = reconnect.as_ref()
-					&& (!remote_open || reconnect.remote.is_failed() || !reconnect.remote.is_connected())
+					&& (!remote_open || reconnect.remote.is_failed() || link_epoch.is_none())
 				{
 					// Owner decision for ratification: a NEW request made while the remote route
 					// redials fails at once, so it cannot stall Local or reach the new daemon late.
@@ -309,13 +314,21 @@ async fn route_reconnecting(
 					continue;
 				}
 				if backend == Backend::Remote && let Some(reconnect) = reconnect.as_ref() {
+					let Some(epoch) = link_epoch else {
+						// Not connected: the refusal above has already ended this frame.
+						continue;
+					};
 					// Never await here: a stalled remote route must not stop the Local route or
 					// the client drop. A full queue is answered, not waited for.
 					// A NEW request is never control: it must not take the reserved slots.
 					let control = !fresh_request && is_control_frame(&frame);
 					let limit = if control { LINK_CAPACITY } else { LINK_CAPACITY - CONTROL_RESERVE };
 					let queued = if remote_tx.len() < limit {
-						remote_tx.try_send(frame)
+						if fresh_request {
+							reconnect.remote.queue_opening(&remote_tx, frame)
+						} else {
+							remote_tx.try_send(frame)
+						}
 					} else {
 						Err(flume::TrySendError::Full(frame))
 					};
@@ -348,7 +361,7 @@ async fn route_reconnecting(
 							.await?;
 						},
 						Err(flume::TrySendError::Full(frame)) => {
-							if !end_in_flight_as_unknown(reconnect, &client_tx, &remote_tx, &mut routes, &frame).await? {
+							if !end_in_flight_as_unknown(reconnect, &client_tx, &remote_tx, &mut routes, &frame, epoch).await? {
 								// The Cancel of the ended request cannot be queued: the remote route fails with
 								// the typed control error, as for any control frame.
 								reconnect.remote.fail(ReconnectFailure::ControlQueueFull);
@@ -493,13 +506,14 @@ async fn lose_remote(
 /// Control frames take the reserved queue slots, and a control frame that
 /// cannot be queued fails the remote route. Every frame kind is control by
 /// default, so a new kind is never silently droppable. The only data frames are
-/// the stream chunks whose loss ends their request as OutcomeUnknown with a
-/// Cancel on the live daemon (see `end_in_flight_as_unknown`).
+/// the stream chunks and stdin, whose loss ends their request as OutcomeUnknown
+/// with a Cancel on the live daemon (see `end_in_flight_as_unknown`).
 fn is_control_frame(frame: &ClientFrame) -> bool {
 	!matches!(
 		frame.body,
 		Some(
 			client_frame::Body::ArgText(_)
+				| client_frame::Body::Stdin(_)
 				| client_frame::Body::ArgsCommitted(_)
 				| client_frame::Body::BlobPutChunk(_)
 		)
@@ -586,6 +600,7 @@ async fn end_in_flight_as_unknown(
 	remote_tx: &Sender<ClientFrame>,
 	routes: &mut Routes,
 	frame: &ClientFrame,
+	epoch: u32,
 ) -> Result<bool, PartitionError> {
 	let owner = if frame.request_id != 0 && routes.requests.contains_key(&frame.request_id) {
 		Some(frame.request_id)
@@ -602,22 +617,27 @@ async fn end_in_flight_as_unknown(
 		// No live request owns the frame: it belongs to a request already ended.
 		return Ok(true);
 	};
-	// The daemon never saw this frame and keeps running the request on this live
-	// connection, so the request is cancelled there. The Cancel is granted past
-	// retirement; a loss clears the grant, so it never reaches a new connection.
-	// If it cannot be queued, the caller fails the route.
-	reconnect.remote.grant_cancel(request_id);
-	let cancel = ClientFrame {
-		request_id: 0,
-		body: Some(client_frame::Body::Cancel(omp_proto::env::v1::CancelRequest {
-			target: Some(omp_proto::env::v1::cancel_request::Target::TargetRequestId(request_id)),
-			..Default::default()
-		})),
-		scope: frame.scope.clone(),
-		..ClientFrame::default()
-	};
-	if remote_tx.try_send(cancel).is_err() {
-		return Ok(false);
+	// A request whose invoke is still queued is ended without a Cancel: the link
+	// filter drops that invoke, so the daemon never runs it (ADR 0045, owner
+	// decision 2026-12-12). Otherwise the daemon keeps running the request on this
+	// live connection, so its Cancel is granted on this connection's epoch; a loss
+	// clears the grant, and a grant of an older epoch is refused. If it cannot be
+	// queued, the caller fails the route.
+	let claimed = reconnect.remote.claim_unforwarded(request_id);
+	if !claimed {
+		reconnect.remote.grant_cancel(request_id, epoch);
+		let cancel = ClientFrame {
+			request_id: 0,
+			body: Some(client_frame::Body::Cancel(omp_proto::env::v1::CancelRequest {
+				target: Some(omp_proto::env::v1::cancel_request::Target::TargetRequestId(request_id)),
+				..Default::default()
+			})),
+			scope: frame.scope.clone(),
+			..ClientFrame::default()
+		};
+		if remote_tx.try_send(cancel).is_err() {
+			return Ok(false);
+		}
 	}
 	end_fresh_request(routes, request_id);
 	reconnect.remote.discard(std::iter::once(request_id));
@@ -909,10 +929,9 @@ mod tests {
 	/// Mutation caught: the reviewed data default, which classed Signal, Stdin,
 	/// Resize, answers and Admission as data (silently droppable).
 	#[test]
-	fn frames_the_daemon_awaits_are_control_and_only_stream_chunks_are_data() {
+	fn frames_the_daemon_awaits_are_control_and_only_stream_chunks_and_stdin_are_data() {
 		for body in [
 			client_frame::Body::Signal(Default::default()),
-			client_frame::Body::Stdin(Default::default()),
 			client_frame::Body::Resize(Default::default()),
 			client_frame::Body::EditRepairAnswer(Default::default()),
 			client_frame::Body::Admission(Default::default()),
@@ -926,6 +945,7 @@ mod tests {
 			client_frame::Body::ArgText(Default::default()),
 			client_frame::Body::ArgsCommitted(Default::default()),
 			client_frame::Body::BlobPutChunk(Default::default()),
+			client_frame::Body::Stdin(Default::default()),
 		] {
 			let frame = frame_of(body);
 			assert!(!is_control_frame(&frame), "not data: {frame:?}");

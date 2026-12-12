@@ -1409,3 +1409,117 @@ async fn a_saturation_cancel_that_cannot_be_queued_fails_the_remote_route() {
 	assert!(matches!(failure.as_ref(), ReconnectFailure::ControlQueueFull), "{failure:?}");
 	drop(owner);
 }
+
+/// Owner decision 2026-12-09: Stdin is data. A stdin burst that finds the
+/// remote queue full ends only its own request as OutcomeUnknown, with a Cancel
+/// on the live daemon. The route stays up: the Cancel takes a control slot, and
+/// a later call still reaches the daemon. Mutation caught: Stdin classed as
+/// control, which fails the whole remote route with ControlQueueFull.
+#[tokio::test(start_paused = true)]
+async fn stdin_saturation_ends_only_its_own_request() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+
+	let mut run = client
+		.exec(frame::ExecRequest::default())
+		.await
+		.expect("open the exec");
+	let delivered = remote.recv().await.expect("the exec reaches the daemon");
+	assert!(matches!(delivered.body, Some(client_frame::Body::Exec(_))), "{delivered:?}");
+	let exec_id = delivered.request_id;
+
+	// The daemon never reads again. Kept alive, so no drop queues a Cancel of its
+	// own.
+	let _stalled = stall_remote(&client, 120).await;
+	let input = frame::StdinFrame {
+		exec: Bytes::new(),
+		input: Some(frame::stdin_frame::Input::Data(Bytes::from_static(b"burst"))),
+		..Default::default()
+	};
+	run.stdin(input)
+		.await
+		.expect("the stdin is accepted into the caller's stream");
+	let error = run
+		.next_event()
+		.await
+		.expect_err("the exec ends as outcome unknown");
+	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
+
+	let mut cancelled = false;
+	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(50), remote.recv()).await {
+		if let Some(client_frame::Body::Cancel(cancel)) = frame.body.as_ref() {
+			cancelled |= matches!(
+				 cancel.target,
+				 Some(frame::cancel_request::Target::TargetRequestId(id)) if id == exec_id
+			);
+		}
+	}
+	assert!(cancelled, "the daemon kept running the exec: no Cancel of request {exec_id} arrived");
+
+	// The queue has drained. A later call still reaches the daemon, so the remote
+	// route was not failed with ControlQueueFull.
+	let _later = client
+		.invoke(invoke("after-stdin", "bash"))
+		.await
+		.expect("the remote route still accepts calls");
+	let mut reached = false;
+	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(50), remote.recv()).await {
+		if let Some(client_frame::Body::InvokeTool(request)) = frame.body.as_ref() {
+			reached |= request.invocation_id == "after-stdin";
+		}
+	}
+	assert!(reached, "the call after the stdin burst never reached the daemon");
+	drop(run);
+}
+
+/// Owner decision 2026-12-12: a request ended by saturation whose invoke was
+/// never forwarded is not run, and no Cancel is sent for it. The daemon reads
+/// nothing, so the link filter forwards eight frames and holds the ninth; the
+/// owner's invoke is queued behind it and is never forwarded. Its follow-up
+/// saturates the queue and the owner ends as outcome unknown. Once the daemon
+/// drains, the filter drops the invoke and no Cancel frame exists. Mutation
+/// caught: the router queuing a Cancel for a never-forwarded invoke, which the
+/// daemon would receive as a no-op.
+#[tokio::test(start_paused = true)]
+async fn a_saturated_request_whose_invoke_was_never_forwarded_is_not_run_or_cancelled() {
+	let (local_pipe, local) = in_process_frames(8);
+	let (remote_pipe, remote) = in_process_frames(8);
+	let (_daemon, connector) = scripted([]);
+	let (client, _router) =
+		partitioned(connector, &remote, &local, DialedPipe::new(remote_pipe), local_pipe).await;
+
+	// Nine calls: eight reach the transport, the ninth is held by the filter.
+	let _held = stall_remote(&client, 9).await;
+	let mut owner = client
+		.invoke(invoke("never-forwarded-owner", "bash"))
+		.await
+		.expect("open the owner");
+	let _stalled = stall_remote(&client, 120).await;
+	owner
+		.commit_args(Bytes::new(), Bytes::new(), 0, None)
+		.await
+		.expect("the follow-up is accepted into the caller's stream");
+	let error = owner
+		.next_event()
+		.await
+		.expect_err("the saturated request ends as outcome unknown");
+	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
+
+	let mut owner_forwarded = false;
+	let mut cancel_sent = false;
+	while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(50), remote.recv()).await {
+		match frame.body.as_ref() {
+			Some(client_frame::Body::InvokeTool(request)) => {
+				owner_forwarded |= request.invocation_id == "never-forwarded-owner";
+			},
+			Some(client_frame::Body::Cancel(_)) => cancel_sent = true,
+			_ => {},
+		}
+	}
+	assert!(!owner_forwarded, "the owner's invoke was forwarded, so the daemon would run it");
+	assert!(!cancel_sent, "a Cancel was sent for an invoke the daemon never saw");
+	drop(owner);
+}

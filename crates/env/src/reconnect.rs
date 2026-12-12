@@ -313,6 +313,19 @@ impl Loss {
 	}
 }
 
+/// The request a frame belongs to: the target of a Cancel, else the frame's own
+/// id. `None` for connection-level frames.
+fn named_request(frame: &ClientFrame) -> Option<u64> {
+	let request_id = match frame.body.as_ref() {
+		Some(client_frame::Body::Cancel(cancel)) => match cancel.target {
+			Some(cancel_request::Target::TargetRequestId(request_id)) => request_id,
+			_ => return None,
+		},
+		_ => frame.request_id,
+	};
+	(request_id != 0).then_some(request_id)
+}
+
 /// The loss marker frame that follows every frame of a lost transport.
 pub(crate) fn loss_marker() -> ServerFrame {
 	ServerFrame { request_id: LOSS_MARKER, body: None, ..ServerFrame::default() }
@@ -320,26 +333,32 @@ pub(crate) fn loss_marker() -> ServerFrame {
 
 /// State one reconnecting link shares with the consumer of its frames.
 pub(crate) struct Link {
-	status:   watch::Sender<LinkStatus>,
+	status:       watch::Sender<LinkStatus>,
 	/// Requests a loss failed; their later frames are dropped, never replayed.
-	retired:  Mutex<FastHashSet<u64>>,
+	retired:      Mutex<FastHashSet<u64>>,
 	/// Retired requests whose callers have not yet observed `OutcomeUnknown`.
-	unknown:  Mutex<FastHashSet<u64>>,
+	unknown:      Mutex<FastHashSet<u64>>,
 	/// The losses the consumer applies at successive markers, oldest first.
-	losses:   Mutex<VecDeque<Loss>>,
+	losses:       Mutex<VecDeque<Loss>>,
 	/// Whether reconnecting stopped. Set before the status reports `Failed`, so
 	/// a call is refused without waiting on the status lock.
-	failed:   AtomicBool,
+	failed:       AtomicBool,
 	/// Refusals the router recorded for new requests, taken by each caller.
-	refusals: Mutex<FastHashMap<u64, Refusal>>,
+	refusals:     Mutex<FastHashMap<u64, Refusal>>,
 	/// Cancels the router queued for requests it ended on the live connection. A
 	/// retired request's Cancel passes the link filter only when granted; a loss
 	/// clears every grant, so no grant reaches a new connection.
-	granted:  Mutex<FastHashSet<u64>>,
+	granted:      Mutex<FastHashMap<u64, u32>>,
+	/// Fresh remote requests the router queued whose frames the link filter has
+	/// not forwarded. A saturation that ends one of them finds it here: its
+	/// invoke is still queued, so the filter drops it and no Cancel is sent.
+	/// This lock is taken before `retired`, so the filter's forward decision
+	/// and the router's saturation decision cannot interleave.
+	queued_opens: Mutex<FastHashSet<u64>>,
 	/// Loss markers the consumer has applied; the link waits here for its own.
-	applied:  watch::Sender<u64>,
+	applied:      watch::Sender<u64>,
 	/// Why reconnecting stopped, once it has.
-	failure:  Mutex<Option<Arc<ReconnectFailure>>>,
+	failure:      Mutex<Option<Arc<ReconnectFailure>>>,
 }
 
 impl Link {
@@ -352,7 +371,8 @@ impl Link {
 			losses: Mutex::new(VecDeque::new()),
 			failed: AtomicBool::new(false),
 			refusals: Mutex::new(FastHashMap::default()),
-			granted: Mutex::new(FastHashSet::default()),
+			granted: Mutex::new(FastHashMap::default()),
+			queued_opens: Mutex::new(FastHashSet::default()),
 			applied: watch::channel(0).0,
 			failure: Mutex::new(None),
 		})
@@ -368,18 +388,21 @@ impl Link {
 		let _ = applied.wait_for(|count| *count >= target).await;
 	}
 
-	pub(crate) fn is_connected(&self) -> bool {
-		matches!(*self.status.borrow(), LinkStatus::Connected { .. })
+	pub(crate) fn connected_epoch(&self) -> Option<u32> {
+		match *self.status.borrow() {
+			LinkStatus::Connected { epoch } => Some(epoch),
+			LinkStatus::Reconnecting { .. } | LinkStatus::Failed => None,
+		}
 	}
 
 	/// Grants the Cancel the router queues for request `request_id` on the live
 	/// connection, past its retirement.
-	pub(crate) fn grant_cancel(&self, request_id: u64) {
-		self.granted.lock().insert(request_id);
+	pub(crate) fn grant_cancel(&self, request_id: u64, epoch: u32) {
+		self.granted.lock().insert(request_id, epoch);
 	}
 
 	/// Takes the grant of a Cancel frame, if one was made for its target.
-	pub(crate) fn take_granted_cancel(&self, frame: &ClientFrame) -> bool {
+	pub(crate) fn take_granted_cancel(&self, frame: &ClientFrame, epoch: u32) -> bool {
 		let Some(client_frame::Body::Cancel(cancel)) = frame.body.as_ref() else {
 			return false;
 		};
@@ -388,9 +411,57 @@ impl Link {
 		else {
 			return false;
 		};
-		self.granted.lock().remove(request_id)
+		self.granted.lock().remove(request_id) == Some(epoch)
 	}
 
+	/// Queues a NEW remote request's frame. The request is recorded as queued
+	/// and not yet forwarded, under the lock the link filter takes to forward
+	/// it. The record is undone when the send fails.
+	pub(crate) fn queue_opening(
+		&self,
+		remote_tx: &Sender<ClientFrame>,
+		frame: ClientFrame,
+	) -> Result<(), flume::TrySendError<ClientFrame>> {
+		let request_id = frame.request_id;
+		let mut queued = self.queued_opens.lock();
+		queued.insert(request_id);
+		let sent = remote_tx.try_send(frame);
+		if sent.is_err() {
+			queued.remove(&request_id);
+		}
+		sent
+	}
+
+	/// Ends request `request_id` for a saturation the router caused, when its
+	/// invoke is still queued and the link filter has not forwarded it. The
+	/// request is retired in the same step, so the filter drops its queued
+	/// frames and the daemon never runs it: no Cancel is needed. Returns false
+	/// when a frame of the request was already forwarded.
+	pub(crate) fn claim_unforwarded(&self, request_id: u64) -> bool {
+		let mut queued = self.queued_opens.lock();
+		if !queued.remove(&request_id) {
+			return false;
+		}
+		self.retired.lock().insert(request_id);
+		true
+	}
+
+	/// Decides whether the link filter forwards `frame` on connection `epoch`.
+	/// Deciding marks the frame's request as forwarded. A frame of a retired
+	/// request is dropped, unless it is a Cancel granted on this epoch.
+	pub(crate) fn admit(&self, frame: &ClientFrame, epoch: u32) -> bool {
+		let Some(request_id) = named_request(frame) else {
+			return true;
+		};
+		let retired = {
+			let mut queued = self.queued_opens.lock();
+			queued.remove(&request_id);
+			self.retired.lock().contains(&request_id)
+		};
+		!retired || self.take_granted_cancel(frame, epoch)
+	}
+
+	/// Drops later frames of requests a lost transport took with it, without an
 	/// Drops later frames of requests a lost transport took with it, without an
 	/// unknown-outcome mark: frames still queued for that transport must not
 	/// reach a new one.
@@ -542,7 +613,7 @@ impl LinkTask {
 			let (outgoing, incoming) = pipe.into_parts();
 			let flow = tokio::select! {
 				 _ = closed.changed() => return,
-				 flow = forward_requests(&requests, &outgoing, &link, &mut hello) => flow,
+				 flow = forward_requests(&requests, &outgoing, &link, &mut hello, epoch) => flow,
 				 flow = forward_responses(&incoming, &responses, &mut server_hello) => flow,
 			};
 			drop(outgoing);
@@ -617,9 +688,10 @@ async fn forward_requests(
 	outgoing: &Sender<ClientFrame>,
 	link: &Link,
 	hello: &mut Option<ClientFrame>,
+	epoch: u32,
 ) -> Flow {
 	while let Ok(frame) = requests.recv_async().await {
-		if link.is_retired(&frame) && !link.take_granted_cancel(&frame) {
+		if !link.admit(&frame, epoch) {
 			continue;
 		}
 		if hello.is_none()
@@ -847,4 +919,44 @@ const fn is_transport_loss(kind: io::ErrorKind) -> bool {
 			| io::ErrorKind::NetworkUnreachable
 			| io::ErrorKind::NetworkDown
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn cancel_of(request_id: u64) -> ClientFrame {
+		ClientFrame {
+			request_id: 0,
+			body: Some(client_frame::Body::Cancel(omp_proto::env::v1::CancelRequest {
+				target: Some(cancel_request::Target::TargetRequestId(request_id)),
+				..Default::default()
+			})),
+			..ClientFrame::default()
+		}
+	}
+
+	/// A Cancel the router granted on the connection of epoch 0 is refused on
+	/// epoch 1, after the loss and the reconnect. The loss can land between the
+	/// router's connected check and its grant, so a grant can outlive the
+	/// connection it names; the epoch is what refuses it. The race is not
+	/// reachable through the public API, so this pins the link rule directly.
+	/// Mutation caught: `take_granted_cancel` ignoring the epoch, which
+	/// forwards the stale Cancel to the replacement daemon.
+	#[test]
+	fn a_cancel_granted_on_an_old_epoch_is_refused_after_reconnect() {
+		let link = Link::new();
+		link.grant_cancel(7, 0);
+		assert!(
+			!link.take_granted_cancel(&cancel_of(7), 1),
+			"a Cancel granted on epoch 0 passed the link on epoch 1"
+		);
+		assert!(
+			!link.take_granted_cancel(&cancel_of(7), 0),
+			"a refused grant was not consumed by the refusal"
+		);
+
+		link.grant_cancel(8, 1);
+		assert!(link.take_granted_cancel(&cancel_of(8), 1), "a grant of the live epoch was refused");
+	}
 }
