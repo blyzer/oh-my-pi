@@ -3168,6 +3168,7 @@ impl Presenter {
 				}
 			},
 			HostAction::DisplayReset => Routed::DisplayReset,
+			HostAction::DisplaySettingChanged => Routed::RebuildProjection,
 			HostAction::ModelsReplaced(roster) => {
 				self.replace_models(roster.into_rows());
 				Routed::Repaint
@@ -4759,10 +4760,10 @@ impl Host {
 	}
 
 	/// Applies a routing outcome to the terminal; `Some` releases the tty.
-	fn apply_routed(
+	fn apply_routed<W: io::Write>(
 		&mut self,
 		routed: Routed,
-		renderer: &mut Renderer<TtyOut>,
+		renderer: &mut Renderer<W>,
 		size: Size,
 	) -> Result<Option<Pause>, HostError> {
 		match routed {
@@ -5249,7 +5250,7 @@ impl Host {
 	///
 	/// A full-screen panel that describes itself natively covers the pane with a
 	/// screen surface while the session surface stays live underneath.
-	fn present_tsp(&mut self, renderer: &mut Renderer<TtyOut>) -> Result<bool, HostError> {
+	fn present_tsp<W: io::Write>(&mut self, renderer: &mut Renderer<W>) -> Result<bool, HostError> {
 		let overlay_open = self.presenter.overlays.active().is_some();
 		let composer = self.presenter.composer.text_displayed();
 		let cursor_byte = self.presenter.composer.cursor().min(composer.len());
@@ -5339,7 +5340,11 @@ impl Host {
 		}
 	}
 
-	fn present(&mut self, renderer: &mut Renderer<TtyOut>, size: Size) -> Result<(), HostError> {
+	fn present<W: io::Write>(
+		&mut self,
+		renderer: &mut Renderer<W>,
+		size: Size,
+	) -> Result<(), HostError> {
 		self.presenter.sync_status();
 		self.presenter.viewport_height = size.height;
 		if self.present_tsp(renderer)? {
@@ -6675,7 +6680,7 @@ mod resize_policy_tests {
 	use super::*;
 	use crate::settings::CL_RESIZE_POLICY;
 
-	fn host(con: Arc<Ctx>) -> Host {
+	pub(super) fn host(con: Arc<Ctx>) -> Host {
 		let mut dom = Dom::new();
 		let (snapshot, dom_events) = dom.subscribe();
 		let (_, kernel_events) = flume::unbounded();
@@ -6745,5 +6750,282 @@ mod resize_policy_tests {
 			Duration::ZERO,
 		);
 		assert!(width_change_erases_scrollback(&mut projection));
+	}
+}
+
+#[cfg(test)]
+mod session_projection_tests {
+	use omp_con::{SetSource, Value};
+
+	use super::{resize_policy_tests::host, *};
+	use crate::actions::CL_TOOLS_EXPANDED;
+
+	/// A session-layer write to `cl_tools_expanded` made after the host has
+	/// started reaches the next projection without a restart: the projection
+	/// options are re-read from the live convar on each call.
+	#[test]
+	fn a_session_write_after_start_reaches_the_next_projection() {
+		let con = Arc::new(
+			crate::HostMailbox::new()
+				.attach(omp_con::Ctx::builder())
+				.build(),
+		);
+		let host = host(Arc::clone(&con));
+		assert!(!host.presenter.project_options().expanded);
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write after start");
+		assert!(CL_TOOLS_EXPANDED.get(&con));
+		assert!(host.presenter.project_options().expanded);
+	}
+}
+
+#[cfg(test)]
+mod display_redraw_tests {
+	use std::time::Duration;
+
+	use omp_con::{SetSource, Value};
+	use omp_tui::frame_text;
+
+	use super::*;
+	use crate::{
+		actions::{forward_display_writes, redraw_for_session_write},
+		notices::update::UpdateAvailable,
+	};
+
+	/// Host options on `con`, with the receivers of every command channel the
+	/// host could send on, so a test can assert that none carried traffic.
+	fn host_options(
+		con: Arc<Ctx>,
+	) -> (HostOptions, flume::Receiver<HostCommand>, flume::Receiver<Up>) {
+		let mut dom = Dom::new();
+		let (snapshot, dom_events) = dom.subscribe();
+		let (_, kernel_events) = flume::unbounded();
+		let (commands, command_rx) = flume::unbounded();
+		let (up, up_rx) = flume::unbounded();
+		let options = HostOptions {
+			snapshot,
+			dom_events,
+			kernel_events,
+			commands,
+			up,
+			con,
+			models: Vec::new(),
+			cycle: Vec::new(),
+			model: ModelBadge::from_identifier("test/model"),
+			project: PathBuf::new(),
+			welcome: crate::welcome::WelcomeFacts::default(),
+			ui: UiContext::default(),
+			services: Arc::new(crate::overlays::NoServices),
+			speech: None,
+			resuming: true,
+			initial_panel: None,
+		};
+		(options, command_rx, up_rx)
+	}
+
+	fn native_host(
+		con: Arc<Ctx>,
+	) -> (NativeHost, flume::Receiver<HostCommand>, flume::Receiver<Up>) {
+		let (options, commands, up) = host_options(con);
+		(NativeHost::new(options, Size::new(80, 24)), commands, up)
+	}
+
+	fn mailbox_con() -> Arc<Ctx> {
+		Arc::new(HostMailbox::new().attach(Ctx::builder()).build())
+	}
+
+	/// Takes every queued redraw request, returning how many were queued.
+	fn queued_redraws(con: &Ctx) -> usize {
+		con.user::<HostMailbox>()
+			.expect("mailbox")
+			.drain()
+			.filter(|action| matches!(action, HostAction::DisplaySettingChanged))
+			.count()
+	}
+
+	/// An update card shows its expanded body only while `cl_tools_expanded` is
+	/// set, so the rendered frame tells the two projections apart.
+	const EXPANDED_ONLY: &str = "channel. Run:";
+
+	/// A session write to `cl_tools_expanded` reaches an idle native host: the
+	/// host's mailbox wakes it with a redraw request, the projection rebuilds,
+	/// and the next frame shows the expanded state. Nothing is sent to the
+	/// controller, the kernel, or the agent.
+	#[tokio::test]
+	async fn an_idle_host_repaints_after_a_session_write_to_a_display_setting() {
+		let con = mailbox_con();
+		let mailbox = con.user::<HostMailbox>().expect("mailbox");
+		let (mut host, commands, up) = native_host(Arc::clone(&con));
+		mailbox.post(HostAction::UpdateAvailable(
+			UpdateAvailable::new("99.0.0", "stable").expect("valid update"),
+		));
+		host.poll().expect("apply the update card");
+		let collapsed = frame_text(&host.frame);
+		assert!(collapsed.contains("Update Available"), "{collapsed}");
+		assert!(!collapsed.contains(EXPANDED_ONLY), "{collapsed}");
+
+		let forwarder =
+			tokio::spawn(forward_display_writes(Arc::clone(&con), con.subscribe_session_writes()));
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write");
+
+		// No input and no other message: the host waits on its mailbox exactly as
+		// the terminal loop does, and the forwarder is the only thing that can wake it.
+		let action = tokio::time::timeout(Duration::from_secs(5), mailbox.next())
+			.await
+			.expect("a redraw request within 5s")
+			.expect("mailbox open");
+		forwarder.abort();
+		assert_eq!(action, HostAction::DisplaySettingChanged);
+		let routed = host
+			.presenter
+			.act(action)
+			.expect("handle the redraw request");
+		assert_eq!(routed, Routed::RebuildProjection);
+		host.refresh();
+
+		let expanded = frame_text(&host.frame);
+		assert!(expanded.contains(EXPANDED_ONLY), "{expanded}");
+		assert!(host.presenter.project_options().expanded);
+		assert!(
+			host
+				.blocks()
+				.iter()
+				.any(|block| block.kind == BlockKind::Notice),
+			"the redraw keeps the transcript"
+		);
+		assert!(!host.presenter.turn_active, "a redraw starts no turn");
+		assert!(commands.try_recv().is_err(), "a redraw sends no controller command");
+		assert!(up.try_recv().is_err(), "a redraw sends no kernel command");
+	}
+
+	/// Bytes left once every TSP APC message (`ESC _ ... ESC \\`) is removed:
+	/// what a cell paint would have written.
+	fn without_tsp_messages(output: &[u8]) -> Vec<u8> {
+		let mut rest = output;
+		let mut kept = Vec::new();
+		while let Some(start) = rest.windows(2).position(|pair| pair == b"\x1b_") {
+			kept.extend_from_slice(&rest[..start]);
+			let after = &rest[start + 2..];
+			let end = after
+				.windows(2)
+				.position(|pair| pair == b"\x1b\\")
+				.expect("terminated TSP message");
+			rest = &after[end + 2..];
+		}
+		kept.extend_from_slice(rest);
+		kept
+	}
+
+	/// With a live TSP surface owning the transcript, a session write to a
+	/// display setting takes the route a DOM event takes: `RebuildProjection`,
+	/// then `apply_routed`, where `reconcile_projection` leaves the cell ledger
+	/// idle and `present_tsp` presents the live state to the surface. The draft
+	/// is changed without routing, so it can only reach the surface through
+	/// that redraw; the idle host paints no cells, starts no turn, and sends no
+	/// command.
+	///
+	/// `cl_tools_expanded` does not change a TSP document: the terminal draws a
+	/// native tool card and its descriptor carries no expanded state. So the
+	/// surface's frame is not asserted to differ for it; only that the redraw
+	/// reached the surface, with the live projection options reading expanded.
+	#[tokio::test]
+	async fn a_tsp_surface_is_presented_by_a_display_write_with_no_input() {
+		let con = mailbox_con();
+		let mailbox = con.user::<HostMailbox>().expect("mailbox");
+		let (options, commands, up) = host_options(Arc::clone(&con));
+		let mut host = Host::new(options);
+		host.tsp_surface = Some(Surface::optimistic(false));
+		let size = Size::new(80, 24);
+		let mut renderer = Renderer::new(Vec::<u8>::new());
+		host
+			.present(&mut renderer, size)
+			.expect("first paint opens the surface");
+		assert!(renderer.writer_mut().starts_with(b"\x1b_"), "the surface opened over TSP");
+		renderer.writer_mut().clear();
+		assert!(!host.presenter.project_options().expanded);
+
+		// State changed outside any routed path; nothing has painted it.
+		host
+			.presenter
+			.composer
+			.set_text("draft that only a redraw can present");
+		assert!(renderer.writer_mut().is_empty(), "no paint without a redraw");
+
+		let forwarder =
+			tokio::spawn(forward_display_writes(Arc::clone(&con), con.subscribe_session_writes()));
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write");
+		let action = tokio::time::timeout(Duration::from_secs(5), mailbox.next())
+			.await
+			.expect("a redraw request within 5s")
+			.expect("mailbox open");
+		forwarder.abort();
+		let routed = host
+			.presenter
+			.act(action)
+			.expect("handle the redraw request");
+		assert_eq!(routed, Routed::RebuildProjection);
+		assert!(
+			host
+				.apply_routed(routed, &mut renderer, size)
+				.expect("route")
+				.is_none()
+		);
+
+		assert!(host.presenter.project_options().expanded);
+		let written = renderer.writer_mut().clone();
+		let text = String::from_utf8_lossy(&written);
+		assert!(text.contains("\x1b_tsp;f;"), "the surface was presented: {text:?}");
+		assert!(text.contains("draft that only a redraw can present"), "{text:?}");
+		assert!(without_tsp_messages(&written).is_empty(), "no cell paint under a TSP surface");
+		assert!(!host.presenter.turn_active, "a redraw starts no turn");
+		assert!(commands.try_recv().is_err(), "a redraw sends no controller command");
+		assert!(up.try_recv().is_err(), "a redraw sends no kernel command");
+	}
+
+	/// Five rapid writes to one display setting coalesce into one pending
+	/// redraw. The host takes it once, and a write after that posts a fresh
+	/// request.
+	#[test]
+	fn rapid_display_writes_post_one_redraw_until_the_host_takes_it() {
+		let con = mailbox_con();
+		let writes = con.subscribe_session_writes();
+		for n in 0..5 {
+			con.set_value("cl_tools_expanded", Value::Bool(n % 2 == 0), SetSource::Script)
+				.expect("session write");
+		}
+		let posted = writes
+			.try_iter()
+			.filter(|(name, _)| redraw_for_session_write(&con, name.as_str()))
+			.count();
+		assert_eq!(posted, 1, "five writes coalesce into one request");
+		assert_eq!(queued_redraws(&con), 1);
+		assert_eq!(queued_redraws(&con), 0, "the host took the one request");
+
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write");
+		let posted = writes
+			.try_iter()
+			.filter(|(name, _)| redraw_for_session_write(&con, name.as_str()))
+			.count();
+		assert_eq!(posted, 1, "a write after the take posts again");
+	}
+
+	/// A session write to a setting outside `DISPLAY_SETTINGS` posts nothing,
+	/// though the write itself commits.
+	#[test]
+	fn a_session_write_outside_the_display_set_posts_nothing() {
+		let con = mailbox_con();
+		let writes = con.subscribe_session_writes();
+		con.set_value("cl_status_compact_thinking", Value::Bool(false), SetSource::Script)
+			.expect("session write to a non-display setting");
+		assert!(!crate::actions::is_display_setting("cl_status_compact_thinking"));
+		let posted = writes
+			.try_iter()
+			.filter(|(name, _)| redraw_for_session_write(&con, name.as_str()))
+			.count();
+		assert_eq!(posted, 0);
+		assert_eq!(queued_redraws(&con), 0);
 	}
 }

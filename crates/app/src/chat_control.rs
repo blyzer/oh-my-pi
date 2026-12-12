@@ -599,6 +599,8 @@ pub(crate) struct Controller<C = ComposedInference> {
 	catalog:        Option<omp_driver::registry::LiveCatalog>,
 	/// Continuous presence/session-state projection into the chat actor.
 	collab_status:  tokio::task::JoinHandle<()>,
+	/// Forwards session writes to display settings into host redraws.
+	display_redraw: tokio::task::JoinHandle<()>,
 	/// Host dialogs projected into this guest actor.
 	collab_ui:      tokio::task::JoinHandle<()>,
 	/// Ordered events following the collaboration guest snapshot.
@@ -675,6 +677,10 @@ impl<C: omp_agent::Inference> Controller<C> {
 		));
 		let collab_status =
 			spawn_collab_status(collab.clone(), Arc::clone(&ctx), catalog.clone(), home.model.clone());
+		let display_redraw = tokio::spawn(omp_chat::actions::forward_display_writes(
+			Arc::clone(&ctx),
+			ctx.subscribe_session_writes(),
+		));
 		let (tan_tx, tan_rx) = flume::unbounded();
 		// An observer attaching between turns cannot be served by the kernel:
 		// it drains its mailbox only inside one. The session is held here
@@ -696,6 +702,7 @@ impl<C: omp_agent::Inference> Controller<C> {
 			collab,
 			catalog,
 			collab_status,
+			display_redraw,
 			collab_ui,
 			collab_replica,
 			collab_remote,
@@ -865,6 +872,7 @@ impl<C: omp_agent::Inference> Controller<C> {
 	/// Commits process exit before observers see the bounded shutdown edge.
 	async fn shutdown(&mut self) -> miette::Result<()> {
 		self.collab_status.abort();
+		self.display_redraw.abort();
 		self.collab_ui.abort();
 		if let Some(mailbox) = self.ctx.user::<HostMailbox>() {
 			mailbox.post(HostAction::CollabStatus(None));
@@ -4702,6 +4710,25 @@ mod tests {
 			PNG,
 			"the queued bytes were content-addressed once and reach the turn"
 		);
+	}
+
+	/// The controller's own context: a session write to a display setting, made
+	/// with no input in flight, wakes the host mailbox. The forwarder is the one
+	/// `Controller::new` spawns, so this covers the app wiring, not only the
+	/// forwarder called directly.
+	#[tokio::test]
+	async fn a_session_write_to_a_display_setting_wakes_the_host_mailbox() {
+		let harness = harness(Duration::ZERO);
+		let mailbox = harness.ctx.user::<HostMailbox>().expect("mailbox");
+		harness
+			.ctx
+			.set_value("cl_tools_expanded", omp_con::Value::Bool(true), omp_con::SetSource::Script)
+			.expect("session write");
+		let action = tokio::time::timeout(Duration::from_secs(5), mailbox.next())
+			.await
+			.expect("redraw request arrives")
+			.expect("mailbox open");
+		assert_eq!(action, HostAction::DisplaySettingChanged);
 	}
 
 	/// A paused controller hands an idle `!` line back instead of dropping it.
