@@ -6680,7 +6680,7 @@ mod resize_policy_tests {
 	use super::*;
 	use crate::settings::CL_RESIZE_POLICY;
 
-	fn host(con: Arc<Ctx>) -> Host {
+	pub(super) fn host(con: Arc<Ctx>) -> Host {
 		let mut dom = Dom::new();
 		let (snapshot, dom_events) = dom.subscribe();
 		let (_, kernel_events) = flume::unbounded();
