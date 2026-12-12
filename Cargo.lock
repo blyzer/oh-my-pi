@@ -8985,6 +8985,16 @@ name = "omp-py-link"
 version = "2.0.0"
 
 [[package]]
+name = "omp-review"
+version = "2.0.0"
+dependencies = [
+ "omp-core",
+ "serde",
+ "serde_json",
+ "strum",
+]
+
+[[package]]
 name = "omp-roster-probe"
 version = "2.0.0"
 dependencies = [
@@ -9357,6 +9367,7 @@ dependencies = [
  "omp-proto",
  "omp-py",
  "omp-py-link",
+ "omp-review",
  "omp-shell",
  "omp-shell-builtins",
  "omp-tool",
