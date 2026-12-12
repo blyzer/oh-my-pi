@@ -430,9 +430,9 @@ pub enum CredentialFailure {
 	#[error("the credential could not be refreshed")]
 	RefreshFailed,
 	/// A refresh of this stored credential was already sent and its outcome is
-	/// unknown. OMP never sends that grant again, so signing in again may be
-	/// needed (ADR 0078 S4).
-	#[error("the credential refresh outcome is unknown; signing in again may be needed")]
+	/// unknown. OMP never sends that grant again; the text the failure shows
+	/// names the login that replaces it (ADR 0078 S4, Decision 3).
+	#[error("the credential refresh outcome is unknown")]
 	RefreshOutcomeUnknown,
 	/// The credential source failed without a more specific reason (a stored
 	/// row that cannot be decrypted or read, or an external source error).
@@ -458,6 +458,19 @@ impl CredentialFailure {
 			| Self::RefreshOutcomeUnknown
 			| Self::SourceFailed => ErrorKind::Authentication,
 		}
+	}
+}
+
+/// The text a credential failure shows for `provider`. A refresh whose outcome
+/// is unknown names the login that replaces the stored grant (ADR 0078 S4,
+/// Decision 3); every other reason shows its own text.
+fn credential_message(reason: &CredentialFailure, provider: &impl Display) -> String {
+	match reason {
+		CredentialFailure::RefreshOutcomeUnknown => format!(
+			"a token refresh was sent and its result was not stored; sign in again: omp auth login \
+			 {provider}"
+		),
+		other => other.to_string(),
 	}
 }
 
@@ -589,7 +602,7 @@ pub enum ErrorDetail {
 		reason:   PinFailure,
 	},
 	/// No usable credential could authenticate the request.
-	#[error("no usable {provider} credential: {reason}")]
+	#[error("no usable {} credential: {}", .provider, credential_message(.reason, .provider))]
 	Credential {
 		/// Provider whose credential failed.
 		provider: ProviderId,

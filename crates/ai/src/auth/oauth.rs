@@ -3133,6 +3133,92 @@ mod tests {
 		}
 	}
 
+	/// A refresh that fails cleanly releases its lease, but the marker it wrote
+	/// stays: the grant may have left. The failure is a 503, which no ledger can
+	/// prove unsent. A peer then sends nothing; both counts are taken in the
+	/// stub where requests arrive.
+	#[tokio::test]
+	async fn marker_survives_clean_failed_release() {
+		let (directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("clean-release-account", [0x72; 32]);
+		let path = directory.path().join("credentials.sqlite");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let endpoint = CountingHttp::scripted(vec![Ok(OAuthHttpResponse {
+			status:  503,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(r#"{"error":"temporarily_unavailable"}"#.to_owned()),
+		})]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&endpoint, &clock, FixedEntropy);
+		let failed = engine
+			.refresh_persisted(
+				&dispatch_coordinator("failing-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("the 503 fails the refresh");
+		assert!(
+			matches!(
+				&failed,
+				OAuthCredentialManagerError::Refresh(refresh)
+					if !matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"{failed:?}"
+		);
+		assert_eq!(endpoint.count(), 1, "the endpoint saw the grant once");
+		let inspect = rusqlite::Connection::open(&path).expect("inspect store");
+		let leases: u64 = inspect
+			.query_row(
+				"SELECT COUNT(*) FROM leases WHERE account_id = ?1",
+				[meta.account.as_str()],
+				|row| row.get(0),
+			)
+			.expect("lease rows");
+		assert_eq!(leases, 0, "the failed refresh released its lease");
+		let state: String = inspect
+			.query_row(
+				"SELECT state FROM refresh_send_markers WHERE account_id = ?1",
+				[meta.account.as_str()],
+				|row| row.get(0),
+			)
+			.expect("the marker row");
+		assert_eq!(state, "dispatching", "the clean release leaves the marker");
+		assert!(store.refresh_blocked(&meta.account).expect("blocked read"));
+		// A peer finds no lease to wait for, is refused, and sends nothing.
+		let peer_endpoint = CountingHttp::scripted(vec![Ok(OAuthHttpResponse {
+			status:  200,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(
+				r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#
+					.to_owned(),
+			),
+		})]);
+		let peer_clock = TestClock(issued_at);
+		let peer_engine = OAuthEngine::with_entropy(&peer_endpoint, &peer_clock, FixedEntropy);
+		let refused = peer_engine
+			.refresh_persisted(
+				&dispatch_coordinator("surviving-peer"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("the marker refuses the peer");
+		assert_eq!(peer_endpoint.count(), 0, "the peer sent nothing");
+		assert!(
+			matches!(
+				&refused,
+				OAuthCredentialManagerError::Refresh(refresh)
+					if matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"{refused:?}"
+		);
+	}
+
 	/// How the token endpoint treats one request.
 	#[derive(Clone, Copy)]
 	enum Provider {

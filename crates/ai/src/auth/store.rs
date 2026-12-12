@@ -3525,7 +3525,7 @@ mod tests {
 	}
 
 	#[test]
-	fn schema_four_store_keeps_a_live_lease_and_credentials_across_the_marker_migration() {
+	fn migrating_a_schema_4_store_keeps_credentials_and_leases() {
 		let directory = tempdir().expect("temporary directory");
 		let path = directory.path().join("credentials.sqlite");
 		let account = AccountId::new("account");

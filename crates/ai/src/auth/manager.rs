@@ -1044,7 +1044,7 @@ impl AuthLoginEngine for CredentialAcquisitionLoginEngine {
 							valid_after: SystemTime::now(),
 						})
 						.await
-						.map_err(credential_error)?;
+						.map_err(|error| credential_error(&provider_id, error))?;
 					accounts
 						.upsert(AccountRecord {
 							account: account.clone(),
@@ -2520,8 +2520,14 @@ fn oauth_manager_error(error: OAuthCredentialManagerError) -> Error {
 	}
 }
 
-fn credential_error(error: CredentialError) -> Error {
+fn credential_error(provider: &ProviderId, error: CredentialError) -> Error {
 	match error {
+		CredentialError::RefreshOutcomeUnknown => Error::credential(
+			provider.clone(),
+			CredentialFailure::RefreshOutcomeUnknown,
+			RetryAction::Never,
+			ExecutionReceipt::default(),
+		),
 		CredentialError::Cancelled => Error::new(
 			ErrorKind::Cancelled,
 			ErrorPhase::Authentication,
@@ -2545,7 +2551,6 @@ fn credential_error(error: CredentialError) -> Error {
 		| CredentialError::InvalidSource
 		| CredentialError::SourceFailure
 		| CredentialError::RefreshFailed
-		| CredentialError::RefreshOutcomeUnknown
 		| CredentialError::KindMismatch { .. } => auth_unavailable(),
 	}
 }
@@ -3781,6 +3786,90 @@ mod tests {
 		assert_eq!(observer.calls(), 1);
 		assert!(accounts.account(&account).expect("account").enabled);
 		assert!(observer.causes().is_empty());
+	}
+
+	/// Stands in for an extension whose `provider_refresh` reads the account's
+	/// marker at the instant it is called, then fails.
+	struct MarkerProbeHook {
+		store:    Arc<CredentialStore>,
+		account:  AccountId,
+		observed: Mutex<Vec<bool>>,
+	}
+
+	impl ProviderHookObserver for MarkerProbeHook {
+		fn provider_refresh_subscribed(&self, _provider: &ProviderId<str>) -> bool {
+			true
+		}
+
+		fn provider_refresh<'a>(
+			&'a self,
+			_request: ProviderRefreshHookRequest,
+		) -> std::pin::Pin<
+			Box<dyn Future<Output = Result<ProviderHookCredential, ProviderHookError>> + Send + 'a>,
+		> {
+			let blocked = self
+				.store
+				.refresh_blocked(&self.account)
+				.expect("marker read");
+			self.observed.lock().push(blocked);
+			Box::pin(async { Err(ProviderHookError::Failed) })
+		}
+	}
+
+	impl ProviderResponseObserver for MarkerProbeHook {
+		fn subscribed(&self) -> bool {
+			true
+		}
+
+		fn observe(&self, _observation: ProviderResponseObservation) {}
+	}
+
+	/// The extension path commits `dispatching` before it hands the grant to the
+	/// hook, because a hook is never provably unsent (ADR 0078 S4). The hook
+	/// reads the marker from inside its own call.
+	#[tokio::test]
+	async fn extension_hook_path_writes_marker_before_calling_hook() {
+		let (_accounts, account, engine) = renewable_refresh_fixture_with(
+			"refresh-marker-hook-order",
+			Arc::new(Unreachable),
+			crate::auth::StoreOptions { refresh_send_marker: true },
+		);
+		let probe = Arc::new(MarkerProbeHook {
+			store:    Arc::clone(&engine.store),
+			account:  account.clone(),
+			observed: Mutex::new(Vec::new()),
+		});
+		engine.bind_provider_hooks(ProviderResponseHooks::new(probe.clone()));
+		assert!(
+			!engine.store.refresh_blocked(&account).expect("marker read"),
+			"no marker before the refresh"
+		);
+		engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the hook fails the refresh");
+		assert_eq!(
+			*probe.observed.lock(),
+			[true],
+			"the hook ran once and found `dispatching` already committed"
+		);
+		assert!(
+			engine.store.refresh_blocked(&account).expect("marker read"),
+			"a failed hook never proves the grant unsent, so the marker stays"
+		);
+	}
+
+	/// The unknown-outcome failure names the login that replaces the stored
+	/// grant, for the provider whose refresh it is, and keeps its own code (ADR
+	/// 0078 S4, Decision 3). It used to surface as the generic unavailable
+	/// error.
+	#[test]
+	fn unknown_refresh_outcome_names_the_login_for_its_provider() {
+		let error =
+			credential_error(&ProviderId::from("kimi-code"), CredentialError::RefreshOutcomeUnknown);
+		assert_eq!(error.code.as_deref(), Some("refresh_outcome_unknown"));
+		let text = error.to_string();
+		assert!(text.contains("omp auth login kimi-code"), "{text}");
 	}
 
 	#[tokio::test]
