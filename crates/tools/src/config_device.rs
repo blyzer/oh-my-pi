@@ -232,6 +232,7 @@ fn namespace(name: &str) -> &str {
 const REDACTED: &str = "<redacted>";
 
 /// Exact names exempt from the name barrier while they are declared `bool`.
+///
 /// Owner decision 2026-12-12: `cl_display_show_token_usage` holds a boolean, so
 /// the `token` in its name does not make its value a credential. Exact match
 /// only: a near-miss name, or the same name declared with another kind, still
