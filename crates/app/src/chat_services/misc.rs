@@ -43,7 +43,7 @@ fn failed(error: impl std::fmt::Display) -> ServiceError {
 /// confines, one for every other tool), and the network confinement the
 /// sandbox compiler applies.
 pub fn approval_posture(state: &ServiceState) -> ApprovalPostureRow {
-	let settings = omp_envd::tool_settings::ToolSettings::from_con(&state.con)
+	let settings = omp_tool_settings::ToolSettings::from_con(&state.con)
 		.with_workspace_trust(state.workspace_trust)
 		.with_approval_mode_override(state.approval_override);
 	let sandbox = probe_sandbox(&state.con, &state.project);
@@ -63,7 +63,7 @@ pub fn approval_posture(state: &ServiceState) -> ApprovalPostureRow {
 }
 
 pub(super) fn adw_approval_ceiling(state: &ServiceState) -> omp_adw::ApprovalScope {
-	let settings = omp_envd::tool_settings::ToolSettings::from_con(&state.con)
+	let settings = omp_tool_settings::ToolSettings::from_con(&state.con)
 		.with_workspace_trust(state.workspace_trust)
 		.with_approval_mode_override(state.approval_override);
 	let mode = omp_contract::posture::effective_approval_mode(

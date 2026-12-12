@@ -33,15 +33,16 @@
 use std::collections::BTreeMap;
 
 use omp_con::Ctx;
+use omp_contract::posture::ApprovalMode;
 use omp_core::{Hash32, Str};
 use omp_env::project_state::DaemonPolicy;
 use omp_ext::workspace_trust::WorkspaceTrust;
+use omp_tool_settings::{SV_TOOLS_APPROVAL, SV_TOOLS_APPROVAL_MODE, ToolSettings};
 use serde::Serialize;
 
 use crate::{
 	admission::{ApprovalPolicy, ConfiguredApproval},
 	exec_settings::{SandboxSettings, ShellSettings},
-	tool_settings::ToolSettings,
 };
 
 /// Separates the policy digest from every other SHA-256 use; bump it when the
@@ -133,11 +134,8 @@ mod tests {
 	use omp_con::{Kv, Value};
 
 	use super::*;
-	use crate::{
-		exec_settings::{
-			ExecSandboxMode, SV_SANDBOX_MODE, SV_SANDBOX_NETWORK_MODE, SandboxNetworkMode,
-		},
-		tool_settings::{ApprovalMode, SV_TOOLS_APPROVAL, SV_TOOLS_APPROVAL_MODE},
+	use crate::exec_settings::{
+		ExecSandboxMode, SV_SANDBOX_MODE, SV_SANDBOX_NETWORK_MODE, SandboxNetworkMode,
 	};
 
 	fn policy(configure: impl FnOnce(&Ctx)) -> DaemonPolicy {
@@ -223,7 +221,7 @@ mod tests {
 		assert_eq!(
 			shipped,
 			policy(|ctx| {
-				crate::tool_settings::SV_TOOLS_READ_LINE_NUMBERS
+				omp_tool_settings::SV_TOOLS_READ_LINE_NUMBERS
 					.set(ctx, true)
 					.expect("read setting");
 			})

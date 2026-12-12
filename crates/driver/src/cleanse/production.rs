@@ -15,7 +15,6 @@ use omp_dom::{NodeSpec, Op, Tag, Txn};
 use omp_envd::{
 	admission::probe_sandbox,
 	exec_settings::{ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, network_confinement},
-	tool_settings::ToolSettings,
 };
 use omp_exec::{
 	BackendId, Eligibility, EnvEntry, ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId,
@@ -25,6 +24,7 @@ use omp_exec::{
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
 use omp_journal::blob::BlobStore;
 use omp_session::{ComponentRegistry, Session};
+use omp_tool_settings::ToolSettings;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 

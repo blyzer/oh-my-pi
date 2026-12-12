@@ -11,6 +11,7 @@ use omp_con::Ctx;
 use omp_core::{Str, sf};
 use omp_memory::Capabilities;
 use omp_tool::{Registry, Rev, Tool, ToolSpec, ToolsPolicy};
+use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 #[cfg(feature = "cap-media")]
 use omp_tools::ask::AskVocalizer;
 use omp_tools::{
@@ -67,7 +68,6 @@ use crate::{
 	tool_lsp::DocumentLspControl,
 	tool_read_sources::ReadSourceAdapter,
 	tool_search::WorkspaceSearchAdapter,
-	tool_settings::ToolSettings,
 	tool_shell::ShellExecHost,
 	tool_url::{UrlResolver, production_url_resolvers},
 	vault::{VaultPaths, VaultService},
@@ -1131,6 +1131,7 @@ mod forge_bind_tests {
 	use omp_core::Str;
 	use omp_forge::{ChangeRequest, ForgeError, ForgeHost as _, ForgeOp, RepoRef, RequestState};
 	use omp_tool::{Registry, ToolsPolicy};
+	use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 	use omp_tools::roster::SessionInstall;
 	use parking_lot::Mutex;
 	use serde_json::Value;
@@ -1142,7 +1143,6 @@ mod forge_bind_tests {
 			ForgeDeviceInvoker, GITLAB_HOST, LiveForgeDeviceClient, forge_device_paths as paths,
 			forge_op_for_path,
 		},
-		tool_settings::{ForgeCacheSettings, ToolSettings},
 	};
 
 	struct RecordingInvoker {

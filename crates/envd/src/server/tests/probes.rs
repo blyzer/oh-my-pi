@@ -1776,9 +1776,10 @@ fn closed_loopback_port() -> u16 {
 /// maximum keeps the credentialed fetch and a URL read fetches nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_read_declares_its_fetches_and_local_reads_stay_read() {
-	use crate::{
-		admission::{ApprovalMode, ApprovalPolicy, ApprovalTier, SandboxState, SandboxUnavailable},
-		tool_settings::ToolSettings,
+	use omp_tool_settings::ToolSettings;
+
+	use crate::admission::{
+		ApprovalMode, ApprovalPolicy, ApprovalTier, SandboxState, SandboxUnavailable,
 	};
 
 	let anonymous = Some(omp_tool::FetchEffects { credentials: false });
@@ -2004,10 +2005,11 @@ async fn read_queries_name_the_hosts_its_targets_fetch() {
 /// the credentialed maxima stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_search_tools_declare_their_remote_roots_and_local_roots_stay_read() {
+	use omp_tool_settings::ToolSettings;
+
 	use crate::{
 		admission::{ApprovalMode, ApprovalPolicy, ApprovalTier, SandboxState, SandboxUnavailable},
 		fetch_host::FetchHost,
-		tool_settings::ToolSettings,
 	};
 
 	let anonymous = Some(omp_tool::FetchEffects { credentials: false });

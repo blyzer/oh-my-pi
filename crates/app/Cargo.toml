@@ -89,6 +89,7 @@ omp-core = { workspace = true, features = ["open"] }
 omp-driver.workspace = true
 omp-env.workspace = true
 omp-envd.workspace = true
+omp-tool-settings.workspace = true
 omp-ext.workspace = true
 omp-gui = { workspace = true, optional = true }
 omp-edit.workspace = true

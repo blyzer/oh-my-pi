@@ -75,6 +75,7 @@ omp-cache.workspace = true
 omp-observability.workspace = true
 omp-tool.workspace = true
 omp-tools.workspace = true
+omp-tool-settings.workspace = true
 omp-vcs.workspace = true
 omp-walker.workspace = true
 omp-webview = { workspace = true, optional = true }
