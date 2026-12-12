@@ -30,6 +30,12 @@ administration all use one parser and one registry.
   Overlay values for `config.cfg` live in the `Origin::Project` layer, which
   `writecfg` never persists; `subagent.cfg`/`<agent>.cfg` overlays commit to
   the class layer under the same restriction.
+- A model-attributed write (`SetSource::Model`) commits to the session layer
+  only for a variable flagged `model_writable` (`VarFlags::MODEL_WRITABLE`); any
+  other variable is refused with `ConError::ModelVarDenied`. The value takes
+  effect in-session, is tagged as model-attributed, and is skipped by
+  `Layers::persisted`, `dump` and `writecfg`. Any later non-model session write
+  to that name clears the tag.
 - `SESSION` writes are projected into `<meta><con><var name value origin>` by
   `omp-session`. Replaying or rewinding the journal therefore reconstructs
   control state without a second settings database.

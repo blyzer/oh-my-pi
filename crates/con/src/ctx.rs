@@ -58,6 +58,11 @@ pub enum SetSource {
 	Script,
 	/// Authority patch on a replica; bypasses gates and `validate`.
 	Replication,
+	/// A write made on behalf of the model through a tool call. Gated like
+	/// `Script` (`READONLY`, `UNSAFE`), and refused unless the variable carries
+	/// [`VarFlags::MODEL_WRITABLE`]. It commits to the session layer, tagged so
+	/// that persistence skips it.
+	Model,
 }
 
 /// Origin of a command stream.
@@ -863,14 +868,33 @@ impl Ctx {
 
 	/// Sets a variable from a dynamic value with explicit provenance.
 	pub fn set_value(&self, name: &str, value: Value, source: SetSource) -> ConResult<()> {
+		self.set_value_report(name, value, source).map(|_| ())
+	}
+
+	/// [`Ctx::set_value`], reporting the layer that received the write.
+	///
+	/// A [`SetSource::Model`] write is gated like a script write and is
+	/// refused unless the variable carries [`VarFlags::MODEL_WRITABLE`]. It
+	/// commits to the session layer, so `committed_to` is [`Origin::Session`],
+	/// and the key is tagged so that persistence never records it.
+	///
+	/// # Errors
+	///
+	/// The errors [`Ctx::set_value`] gives, including
+	/// [`ConError::ModelVarDenied`] for an unflagged variable.
+	pub fn set_value_report(
+		&self,
+		name: &str,
+		value: Value,
+		source: SetSource,
+	) -> ConResult<SetReport> {
 		let origin = match source {
 			SetSource::Code | SetSource::Replication => Origin::Host,
 			SetSource::Script => Origin::Script(Str::new_static("console")),
+			SetSource::Model => Origin::Session,
 		};
 		let var = self.var(name)?;
-		self
-			.commit_layer_source(var, value, origin, source)
-			.map(|_| ())
+		self.commit_layer_source(var, value, origin, source)
 	}
 
 	/// Parses `text` as a value of variable `name`'s declared type, with the
@@ -919,9 +943,36 @@ impl Ctx {
 	/// `SESSION` variable's session override publishes `None` on
 	/// [`Ctx::subscribe_session_writes`].
 	pub fn unset(&self, name: &str, origin: &Origin) -> ConResult<()> {
+		self.unset_with_source(name, origin, statement_source(origin))
+	}
+
+	/// [`Ctx::unset`] with explicit provenance, the removal twin of
+	/// [`Ctx::set_value`].
+	///
+	/// A [`SetSource::Model`] removal is gated like a model write: it is
+	/// refused with [`ConError::ModelVarDenied`] unless the variable carries
+	/// [`VarFlags::MODEL_WRITABLE`], and `READONLY`/`UNSAFE` apply. It always
+	/// clears the session layer, whatever `origin` names, as a model write only
+	/// ever commits there: a model never removes an archive, project or class
+	/// value.
+	///
+	/// # Errors
+	///
+	/// The errors [`Ctx::unset`] gives, plus [`ConError::ModelVarDenied`].
+	pub fn unset_with_source(
+		&self,
+		name: &str,
+		origin: &Origin,
+		source: SetSource,
+	) -> ConResult<()> {
 		let var = self.var(name)?;
-		let source = statement_source(origin);
 		self.check_gates(&var, source)?;
+		let session = Origin::Session;
+		let origin = if source == SetSource::Model {
+			&session
+		} else {
+			origin
+		};
 		let name = var.name.to_str();
 		let session_removed = {
 			let mut layers = self.layers.write();
@@ -944,18 +995,18 @@ impl Ctx {
 				},
 				Origin::Default => {
 					layers.archive.remove(name.as_str());
-					layers.session.remove(name.as_str()).is_some()
+					layers.remove_session(name.as_str())
 				},
 				Origin::Engagement(id) => {
 					if let Some(layer) = layers.engagements.iter_mut().find(|layer| layer.id == *id) {
 						layer.values.remove(name.as_str());
 						false
 					} else {
-						layers.session.remove(name.as_str()).is_some()
+						layers.remove_session(name.as_str())
 					}
 				},
 				Origin::Session | Origin::Script(_) | Origin::Host => {
-					layers.session.remove(name.as_str()).is_some()
+					layers.remove_session(name.as_str())
 				},
 			}
 		};
@@ -1081,12 +1132,14 @@ impl Ctx {
 					let main = std::mem::take(&mut layers.session);
 					touched.extend(main.keys().cloned());
 					layers.parked = Some(main);
+					layers.parked_tags = Some(std::mem::take(&mut layers.model));
 				},
 				ScopeSession::Restore => {
 					if let Some(main) = layers.parked.take() {
 						touched.extend(layers.session.keys().cloned());
 						touched.extend(main.keys().cloned());
 						layers.session = main;
+						layers.model = layers.parked_tags.take().unwrap_or_default();
 					}
 				},
 				ScopeSession::Park => {},
@@ -1254,7 +1307,7 @@ impl Ctx {
 	/// or publishing a session write; the effective value is refreshed.
 	pub fn clear_session_write(&self, name: &str) -> ConResult<()> {
 		let var = self.var(name)?;
-		let removed = self.layers.write().session.remove(var.name).is_some();
+		let removed = self.layers.write().remove_session(var.name);
 		if removed {
 			self.refresh(var.name, SetSource::Code);
 		}
@@ -1334,7 +1387,8 @@ impl Ctx {
 	}
 
 	pub(crate) fn has_session_write(&self, name: &str) -> bool {
-		self.layers.read().session.contains_key(name)
+		let layers = self.layers.read();
+		layers.session.contains_key(name) && !layers.model.contains(name)
 	}
 
 	fn refresh(&self, name: &str, source: SetSource) {
@@ -1400,7 +1454,7 @@ impl Ctx {
 				},
 				Origin::Default => {
 					layers.archive.remove(name.as_str());
-					layers.session.remove(name.as_str());
+					layers.remove_session(name.as_str());
 					Origin::Default
 				},
 				Origin::Engagement(id) => {
@@ -1408,12 +1462,12 @@ impl Ctx {
 						layer.values.insert(name.clone(), value);
 						Origin::Engagement(id)
 					} else {
-						layers.session.insert(name.clone(), value);
+						layers.set_session(name.clone(), value, source == SetSource::Model);
 						Origin::Session
 					}
 				},
 				Origin::Session | Origin::Script(_) | Origin::Host => {
-					layers.session.insert(name.clone(), value);
+					layers.set_session(name.clone(), value, source == SetSource::Model);
 					Origin::Session
 				},
 			};
@@ -1467,7 +1521,10 @@ impl Ctx {
 		{
 			return Err(ConError::ReplicatedWrite { name: name() });
 		}
-		if source == SetSource::Script {
+		if source == SetSource::Model && !var.flags.contains(VarFlags::MODEL_WRITABLE) {
+			return Err(ConError::ModelVarDenied { name: name() });
+		}
+		if matches!(source, SetSource::Script | SetSource::Model) {
 			if var.flags.contains(VarFlags::READONLY) {
 				return Err(ConError::ReadOnly { name: name() });
 			}
@@ -1615,12 +1672,44 @@ impl Ctx {
 	}
 
 	/// Restores one `<meta><con><var>` value into the session layer.
+	///
+	/// The journal does not record who made a write, so a replayed write has
+	/// unknown provenance. For a variable that carries
+	/// [`VarFlags::MODEL_WRITABLE`] the write may have been the model's, so it
+	/// is restored as a model-tagged session write: it takes effect for the
+	/// session but is never persistence-eligible through `writecfg`, and the
+	/// archive layer (the user's saved preference) is left untouched. This
+	/// fails closed until the journal records provenance; a user's own session
+	/// write to such a variable is therefore not persisted after a resume
+	/// either. The same gates a [`SetSource::Model`] write meets apply
+	/// (`READONLY`, `UNSAFE`, type and range checks), but unknown provenance
+	/// alone never refuses the restore. Every other variable replays exactly
+	/// as a session-sourced script.
+	///
+	/// # Errors
+	///
+	/// [`ConError::Unknown`] for an unregistered name, a parse or type error
+	/// for a malformed value, and the gates above for a model-writable
+	/// variable.
 	pub fn restore_session_write(&self, name: &str, value: &str) -> ConResult<()> {
-		self.var(name)?;
+		let var = self.var(name)?;
 		let mut script = StrMut::new(name);
 		script.push(' ');
 		script.push_str(value);
-		self.exec(script.as_str(), Source::Session).map(|_| ())
+		if !var.flags.contains(VarFlags::MODEL_WRITABLE) {
+			return self.exec(script.as_str(), Source::Session).map(|_| ());
+		}
+		// Parse the journaled literal exactly as a console statement would,
+		// but accept one statement only: a journaled value never runs commands.
+		let statements = script::parse(&script.as_str().to_str())?;
+		let [statement] = statements.as_slice() else {
+			return Err(ConError::Invalid { name: var.name.to_str() });
+		};
+		let value = script::coerce_set_args(&statement.args[1..], var.ty)
+			.map_err(|issue| issue_error_str(var.name.to_str(), issue))?;
+		self
+			.commit_layer_source(var, value, Origin::Session, SetSource::Model)
+			.map(|_| ())
 	}
 
 	/// Writes the current replayable archive diff through the installed saver.
@@ -1823,7 +1912,13 @@ impl Ctx {
 			return match item.spec {
 				RegItem::Var(spec) => self.dispatch_var(spec, &item.state, &stmt.args[1..], origin),
 				RegItem::Cmd(spec) => {
-					let args = Args { cmd: spec.name, spec: spec.args, values: &stmt.args[1..], origin };
+					let args = Args {
+						cmd: spec.name,
+						spec: spec.args,
+						values: &stmt.args[1..],
+						origin,
+						source: SetSource::Script,
+					};
 					for (i, arg) in spec.args.iter().enumerate() {
 						if arg.required && i >= args.len() {
 							return Err(ConError::MissingArg {
@@ -2201,6 +2296,8 @@ pub struct Args<'a> {
 	spec:   &'static [crate::ArgSpec],
 	values: &'a [Arg],
 	origin: &'a Origin,
+	/// Write provenance a variable-writing command commits with.
+	source: SetSource,
 }
 
 impl<'a> Args<'a> {
@@ -2209,6 +2306,13 @@ impl<'a> Args<'a> {
 	#[must_use]
 	pub const fn origin(&self) -> &'a Origin {
 		self.origin
+	}
+
+	/// Write provenance a variable-writing command commits with: the caller's
+	/// [`SetSource`], so a model-attributed call stays [`SetSource::Model`].
+	#[must_use]
+	pub const fn source(&self) -> SetSource {
+		self.source
 	}
 
 	/// Canonical name of the dispatched static command.
