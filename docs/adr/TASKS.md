@@ -509,11 +509,11 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **DONE** C1 follow-up P3-10: `render_with` iterates the filtered `Ctx::vars()` per branch and counts namespace members while writing, with no `Vec` (PR #979); 858 of 858 `omp-tools` tests pass on BuildBuddy.
 - **OPEN** C1 follow-up P3-11: no type-level proof that the device cannot write.
 - **OPEN** C1 follow-up P3-12: the global redactor retains values.
-- **OPEN** C1 follow-up C2 seed: `cl_display_show_token_usage` is in the C2 write seed list (ADR 0058 D2), but its name contains `token`, so the device redacts it and its value can never be read; owner decision before C2.
+- **DONE** (owner decision 2026-12-12; on branch `feat/adr0058-c2-session-writes`, not merged) C1 follow-up C2 seed: `cl_display_show_token_usage` is exempt from the name barrier by exact name while declared `bool`, and joins the read allowlist (`NAME_BARRIER_EXEMPT` and `ALLOWED` in `crates/tools/src/config_device.rs`; ADR 0058 Amendment 2026-12-12).
 - **OPEN** C1 follow-up not proven: a real `dyn config` call; the model-visible roster identical before and after; `cfg://` URLs unchanged in both convar states.
 - **DONE** X0 the ADR 0050 amendment that adds the write contract (ADR 0050 S1 to S5 already exist in code) (the text is in ADR 0058 D1a; the owner accepted it under O1). It is in ADR 0050 as the amendment of 2026-12-02, which adds slice WC1 (not started). X1, the `out` extension, follows X0.
 - **DEFERRED** X2 the shell-redirect and eval transports (O3).
-- **BLOCKED** C2 session writes through the allowlist, until O7 is answered: whether a persisted `omp config set` takes effect in the running session, and whether the config directory is inside the default sandbox's writable roots.
+- **STOPPED** C2 session writes through the allowlist. O7 answered 2026-12-12 (ADR 0058 O7): a persisted value takes no effect in a running session, and the config directory is write-denied to a sandboxed command. But a session write persists at the next `writecfg` (`Layers::persisted`, `dump`), which D2a does not allow. Owner decision needed: keep device writes out of the archive seed set, or build the non-persisting `SetSource::Model` provenance first (ADR 0072 D3), or amend D2a.
 - **OPEN** a separate record on real gates for `sv_cheats`, `sv_approval_mode`, `sv_sandbox_*`, `sv_exec_remote_*` and `sv_browser_cdp_url` (O6); it changes existing behaviour and is not part of C1 or C2.
 
 ## ADR 0083 — Python SDK generated client (accepted 2026-12-07)

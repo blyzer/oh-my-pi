@@ -7,8 +7,9 @@
 //! not on the allowlist fails with [`Fault::Unknown`], the same fault a name
 //! that is not a setting gets, so a reply never shows whether a name exists.
 //! Names containing `credential`, `secret`, `token`, `key`, `password` or
-//! `header` still read as `<redacted>`, and every rendered text passes the
-//! caller's redactor. The device writes nothing.
+//! `header` still read as `<redacted>`, except the exact names in
+//! [`NAME_BARRIER_EXEMPT`] while they hold a bool, and every rendered text
+//! passes the caller's redactor. The device writes nothing.
 
 use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
@@ -29,8 +30,12 @@ use serde::{Deserialize, Serialize};
 /// ADR 0058 D2. Every member is a plain enum, bool or short preset string, and
 /// none names an endpoint, URL, environment entry, header, credential, command
 /// prefix or extension-declared variable.
-pub const ALLOWED: &[&str] =
-	&["ai_default_thinking", "cl_display_show_turn_time", "cl_status_line_preset"];
+pub const ALLOWED: &[&str] = &[
+	"ai_default_thinking",
+	"cl_display_show_token_usage",
+	"cl_display_show_turn_time",
+	"cl_status_line_preset",
+];
 
 /// Arguments accepted by `config@1`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -202,7 +207,7 @@ fn setting_report(
 	let value = ctx.value(var.name).map_err(|_| unreadable())?;
 	let origin = ctx.value_origin(var.name).map_err(|_| unreadable())?;
 	let kind: &'static str = var.ty.kind.into();
-	let description = if is_sensitive(var.name) {
+	let description = if is_sensitive(var.name, var.ty.kind) {
 		REDACTED.to_owned()
 	} else {
 		redact(var.desc)
@@ -226,6 +231,13 @@ fn namespace(name: &str) -> &str {
 /// The text a value is replaced with when it may not leave the device.
 const REDACTED: &str = "<redacted>";
 
+/// Exact names exempt from the name barrier while they are declared `bool`.
+/// Owner decision 2026-12-12: `cl_display_show_token_usage` holds a boolean, so
+/// the `token` in its name does not make its value a credential. Exact match
+/// only: a near-miss name, or the same name declared with another kind, still
+/// redacts.
+pub const NAME_BARRIER_EXEMPT: &[&str] = &["cl_display_show_token_usage"];
+
 /// Credential-like names; their values and descriptions never leave the device.
 /// This is the second barrier behind the allowlist: an allowlisted name still
 /// reads redacted when it carries one of these words.
@@ -233,7 +245,11 @@ const REDACTED: &str = "<redacted>";
 /// The match ignores ASCII case even though `Ctx` folds registered names to
 /// lowercase. That is deliberate: this barrier must not depend on how `omp-con`
 /// folds names, so a name that reaches the device another way still redacts.
-fn is_sensitive(name: &str) -> bool {
+/// The exemption in [`NAME_BARRIER_EXEMPT`] applies only to a bool.
+fn is_sensitive(name: &str, kind: ValueKind) -> bool {
+	if matches!(kind, ValueKind::Bool) && NAME_BARRIER_EXEMPT.contains(&name) {
+		return false;
+	}
 	const MARKERS: [&str; 6] = ["credential", "secret", "token", "key", "password", "header"];
 	MARKERS
 		.iter()
@@ -263,7 +279,7 @@ const fn kind_shown(kind: ValueKind) -> bool {
 }
 
 fn shown(name: &str, value: &Value, redact: fn(&str) -> String) -> String {
-	if is_sensitive(name) || !kind_shown(value.kind()) {
+	if is_sensitive(name, value.kind()) || !kind_shown(value.kind()) {
 		return REDACTED.to_owned();
 	}
 	redact(&value.to_string())
@@ -317,7 +333,7 @@ fn protocol_issue(message: Str) -> ArgIssue {
 mod tests {
 	use std::sync::Arc;
 
-	use omp_con::{Ctx, DynamicVarSpec, Kv, Value, VarFlags};
+	use omp_con::{Ctx, DynamicVarSpec, Kv, SetSource, Value, VarFlags};
 	use omp_core::{Str, sf};
 
 	use super::{Fault, render, render_with};
@@ -333,6 +349,18 @@ mod tests {
 	/// Stands in for the production redactor: masks the seeded token only.
 	fn mask(text: &str) -> String {
 		text.replace(TOKEN, "<masked>")
+	}
+
+	fn bool_var(ctx: &Ctx, name: &str) {
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new(name),
+			desc:    sf!("Show per-turn token usage on assistant messages."),
+			ty:      <bool as omp_con::ConType>::SPEC,
+			flags:   VarFlags::NONE,
+			default: Value::Bool(false),
+			meta:    Arc::from([]),
+		})
+		.expect("register bool test variable");
 	}
 
 	fn str_var(ctx: &Ctx, name: &str, default: &str) {
@@ -475,5 +503,48 @@ mod tests {
 		let report =
 			render_with(&ctx, &["sv_test_token"], Some("sv_test_token"), no_redact).expect("read");
 		assert!(!report.contains(SECRET), "report: {report}");
+	}
+
+	#[test]
+	fn the_exempt_bool_reads_its_value_type_default_and_description() {
+		let ctx = Ctx::new();
+		bool_var(&ctx, "cl_display_show_token_usage");
+		ctx.set_value("cl_display_show_token_usage", Value::Bool(true), SetSource::Code)
+			.expect("set exempt bool");
+		let report = render_with(
+			&ctx,
+			&["cl_display_show_token_usage"],
+			Some("cl_display_show_token_usage"),
+			no_redact,
+		)
+		.expect("read exempt bool");
+		assert!(report.contains("type: bool"), "report: {report}");
+		assert!(report.contains("value: true"), "report: {report}");
+		assert!(report.contains("default: false"), "report: {report}");
+		assert!(report.contains("description: Show per-turn token usage"), "report: {report}");
+	}
+
+	#[test]
+	fn the_exemption_is_exact_and_bool_only() {
+		let near = Ctx::new();
+		bool_var(&near, "sv_token_flag");
+		near
+			.set_value("sv_token_flag", Value::Bool(true), SetSource::Code)
+			.expect("set near-miss bool");
+		let report = render_with(&near, &["sv_token_flag"], Some("sv_token_flag"), no_redact)
+			.expect("read near-miss");
+		assert!(report.contains("value: <redacted>"), "report: {report}");
+
+		let typed = Ctx::new();
+		str_var(&typed, "cl_display_show_token_usage", SECRET);
+		let report = render_with(
+			&typed,
+			&["cl_display_show_token_usage"],
+			Some("cl_display_show_token_usage"),
+			no_redact,
+		)
+		.expect("read same name as str");
+		assert!(!report.contains(SECRET), "report: {report}");
+		assert!(report.contains("value: <redacted>"), "report: {report}");
 	}
 }
