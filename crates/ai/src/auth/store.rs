@@ -2852,6 +2852,460 @@ mod tests {
 		assert_eq!(version, SCHEMA_VERSION);
 	}
 
+	/// Column names and declared types of the marker table.
+	fn marker_columns(store: &CredentialStore) -> Vec<(String, String)> {
+		let connection = store.connection();
+		let mut statement = connection
+			.prepare("SELECT name, type FROM pragma_table_info('refresh_send_markers') ORDER BY cid")
+			.expect("table info");
+		statement
+			.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+			.expect("column query")
+			.collect::<Result<Vec<_>, _>>()
+			.expect("column rows")
+	}
+
+	/// Every cell of the account's marker row, rendered as text.
+	fn marker_cells(store: &CredentialStore, account: &AccountId<str>) -> Vec<String> {
+		use rusqlite::types::ValueRef;
+
+		let connection = store.connection();
+		let mut statement = connection
+			.prepare("SELECT * FROM refresh_send_markers WHERE account_id = ?1")
+			.expect("marker select");
+		let width = statement.column_count();
+		let cells: rusqlite::Result<Vec<String>> = statement.query_row([account.as_str()], |row| {
+			let mut cells = Vec::with_capacity(width);
+			for index in 0..width {
+				let cell = match row.get_ref(index)? {
+					ValueRef::Null => "NULL".to_owned(),
+					ValueRef::Integer(value) => value.to_string(),
+					ValueRef::Real(value) => value.to_string(),
+					ValueRef::Text(value) => String::from_utf8_lossy(value).into_owned(),
+					ValueRef::Blob(value) => format!("{value:02x?}"),
+				};
+				cells.push(cell);
+			}
+			Ok(cells)
+		});
+		cells.expect("marker cells")
+	}
+
+	fn marker_count(store: &CredentialStore) -> u64 {
+		store
+			.connection()
+			.query_row("SELECT COUNT(*) FROM refresh_send_markers", [], |row| row.get::<_, u64>(0))
+			.expect("marker count")
+	}
+
+	/// Races one acquisition per store. Each store is its own SQLite connection,
+	/// as a separate process would be, so only the database file serialises
+	/// them.
+	fn race_acquire(
+		stores: &[CredentialStore],
+		account: &AccountId<str>,
+		now: SystemTime,
+		rejected_generation: u64,
+	) -> Vec<(String, RefreshAcquireOutcome)> {
+		let barrier = std::sync::Barrier::new(stores.len());
+		std::thread::scope(|scope| {
+			let handles: Vec<_> = stores
+				.iter()
+				.enumerate()
+				.map(|(index, store)| {
+					let barrier = &barrier;
+					scope.spawn(move || {
+						let owner = format!("owner-{index}");
+						barrier.wait();
+						let outcome = acquire_refresh(store, account, &owner, now, rejected_generation);
+						(owner, outcome)
+					})
+				})
+				.collect();
+			handles
+				.into_iter()
+				.map(|handle| handle.join().expect("racer thread"))
+				.collect()
+		})
+	}
+
+	#[test]
+	fn refresh_marker_holds_identifiers_and_counters_and_no_token_material() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		let secret: &[u8] = b"access-secret-6f1d-refresh-secret-91ac";
+		put(&store, &account, secret, 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		// The schema offers no column a token could be written to.
+		let columns: Vec<(&str, &str)> = [
+			("account_id", "TEXT"),
+			("generation", "INTEGER"),
+			("owner", "TEXT"),
+			("epoch", "INTEGER"),
+			("written_at_ms", "INTEGER"),
+		]
+		.to_vec();
+		let found = marker_columns(&store);
+		assert_eq!(
+			found
+				.iter()
+				.map(|(name, kind)| (name.as_str(), kind.as_str()))
+				.collect::<Vec<_>>(),
+			columns
+		);
+		// The row is exactly the account, generation, owner token, epoch and time.
+		let cells = marker_cells(&store, &account);
+		assert_eq!(cells, ["account", "1", "owner-a", "1", "100000"]);
+		let joined = cells.join("|");
+		for token in ["access-secret", "refresh-secret", "6f1d", "91ac"] {
+			assert!(!joined.contains(token), "marker cell carries token text {token}");
+		}
+	}
+
+	#[test]
+	fn concurrent_acquirers_elect_one_sender_and_write_one_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let stores: Vec<CredentialStore> = (0..8)
+			.map(|_| CredentialStore::open(&path, source("key", KEY_ONE)).expect("open racer"))
+			.collect();
+		put(&stores[0], &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+
+		let first = race_acquire(&stores, &account, start, 1);
+		let winners: Vec<&String> = first
+			.iter()
+			.filter(|(_, outcome)| matches!(outcome, RefreshAcquireOutcome::Acquired(_)))
+			.map(|(owner, _)| owner)
+			.collect();
+		assert_eq!(winners.len(), 1, "exactly one racer may be handed the send");
+		assert_eq!(
+			first
+				.iter()
+				.filter(|(_, outcome)| matches!(outcome, RefreshAcquireOutcome::Held { .. }))
+				.count(),
+			7,
+			"every other racer sees the live lease"
+		);
+		assert_eq!(marker_count(&stores[0]), 1);
+		assert_eq!(
+			marker_row(&stores[0], &account).map(|row| (row.1, row.2)),
+			Some((winners[0].clone(), 1))
+		);
+
+		// The winner crashes without releasing. When its lease expires, no racer
+		// may send: the marker outlives the lease.
+		let second = race_acquire(&stores, &account, start + Duration::from_secs(31), 1);
+		assert!(
+			second
+				.iter()
+				.all(|(_, outcome)| matches!(outcome, RefreshAcquireOutcome::OutcomeUnknown {
+					generation: 1,
+				}))
+		);
+		assert_eq!(marker_count(&stores[0]), 1);
+		assert_eq!(
+			marker_row(&stores[0], &account).map(|row| (row.1, row.2)),
+			Some((winners[0].clone(), 1))
+		);
+	}
+
+	#[test]
+	fn a_failed_marker_write_leaves_no_lease_behind() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		store
+			.connection()
+			.execute_batch(
+				"CREATE TRIGGER refuse_marker BEFORE INSERT ON refresh_send_markers BEGIN SELECT \
+				 RAISE(ABORT, 'marker refused'); END;",
+			)
+			.expect("trigger");
+		assert!(
+			store
+				.try_acquire_refresh_lease(&account, "owner-a", start, Duration::from_secs(30), 1)
+				.is_err(),
+			"a lease without its marker must not be handed out"
+		);
+		assert_eq!(marker_row(&store, &account), None);
+		store
+			.connection()
+			.execute_batch("DROP TRIGGER refuse_marker")
+			.expect("drop trigger");
+		// A leaked lease row would hold this contender off, or hand it epoch 2.
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-b", start, 1)
+		else {
+			panic!("the failed acquisition left a lease behind");
+		};
+		assert_eq!(lease.epoch, 1);
+		assert_eq!(marker_row(&store, &account).map(|row| row.1), Some("owner-b".to_owned()));
+	}
+
+	#[test]
+	fn crash_after_acquire_before_send_reports_unknown_outcome() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("open");
+			put(&store, &account, b"stored", 1);
+			assert!(matches!(
+				acquire_refresh(&store, &account, "owner-a", start, 1),
+				RefreshAcquireOutcome::Acquired(_)
+			));
+			// The process dies here, before or after the grant left. The store
+			// cannot tell which, and the lease is never released.
+		}
+		let restarted = CredentialStore::open(&path, source("key", KEY_ONE)).expect("reopen");
+		for owner in ["owner-b", "owner-a"] {
+			assert!(
+				matches!(
+					acquire_refresh(&restarted, &account, owner, start + Duration::from_secs(31), 1),
+					RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+				),
+				"{owner} must be refused after the crash"
+			);
+		}
+		assert_eq!(marker_row(&restarted, &account).map(|row| row.1), Some("owner-a".to_owned()));
+		// Only a new generation reopens refresh.
+		let generation = put(&restarted, &account, b"relogin", 3).generation;
+		assert!(generation > 1);
+		assert!(matches!(
+			acquire_refresh(
+				&restarted,
+				&account,
+				"owner-b",
+				start + Duration::from_secs(31),
+				generation
+			),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+	}
+
+	#[test]
+	fn rejected_fenced_stores_leave_the_marker_in_place() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let refreshed = boxed_secret(b"refreshed");
+		let write = |expected: u64| CredentialWrite {
+			account_id:          &account,
+			principal_id:        PrincipalId::from_ref("principal"),
+			kind:                "bearer",
+			secret:              &refreshed,
+			expires_at_ms:       None,
+			origin:              CredentialOrigin::Persistent,
+			now_ms:              2,
+			expected_generation: Some(expected),
+		};
+		let intact = |store: &CredentialStore| {
+			assert_eq!(marker_row(store, &account), Some((1, "owner-a".to_owned(), 1, 100_000)));
+			assert_eq!(store.get(&account).expect("stored").metadata.generation, 1);
+		};
+		// An expired lease cannot store.
+		assert!(matches!(
+			store.put_under_lease(write(1), &lease, start + Duration::from_secs(31)),
+			Err(StoreError::LeaseLost)
+		));
+		intact(&store);
+		// A forged fencing epoch cannot store.
+		let forged = PersistentLease { epoch: lease.epoch + 1, ..lease.clone() };
+		assert!(matches!(
+			store.put_under_lease(write(1), &forged, start + Duration::from_secs(1)),
+			Err(StoreError::LeaseLost)
+		));
+		intact(&store);
+		// A holder of the live lease that names another generation cannot store.
+		assert!(matches!(
+			store.put_under_lease(write(7), &lease, start + Duration::from_secs(1)),
+			Err(StoreError::GenerationConflict)
+		));
+		intact(&store);
+		// The validated store with matching fencing is what resolves it.
+		store
+			.put_under_lease(write(1), &lease, start + Duration::from_secs(1))
+			.expect("fenced store");
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn a_marker_for_an_older_generation_is_superseded_not_obeyed() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"first", 1);
+		let generation = put(&store, &account, b"second", 2).generation;
+		assert_eq!(generation, 2);
+		// A writer that never heard of markers stored the newer generation and
+		// left the old marker behind.
+		store
+			.connection()
+			.execute(
+				"INSERT INTO refresh_send_markers (account_id, generation, owner, epoch, \
+				 written_at_ms) VALUES (?1, 1, 'owner-old', 1, 1)",
+				[account.as_str()],
+			)
+			.expect("plant stale marker");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start, 2),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(
+			marker_row(&store, &account).map(|row| (row.0, row.1)),
+			Some((2, "owner-b".to_owned()))
+		);
+	}
+
+	#[test]
+	fn a_stale_request_neither_obeys_nor_clears_a_marker_for_the_stored_generation() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		// A request that rejected generation 0 is stale against generation 1: it
+		// gets the lease so it can adopt generation 1, and sends nothing.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), 0),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(
+			marker_row(&store, &account),
+			Some((1, "owner-a".to_owned(), 1, 100_000)),
+			"a stale request neither writes nor clears the marker"
+		);
+	}
+
+	#[test]
+	fn schema_four_store_keeps_a_live_lease_and_credentials_across_the_marker_migration() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("open store");
+			put(&store, &account, b"kept-secret", 1);
+			assert!(matches!(
+				store
+					.try_acquire_lease(
+						&account,
+						"refresh",
+						"owner-before",
+						start,
+						Duration::from_secs(100)
+					)
+					.expect("lease before the migration"),
+				LeaseOutcome::Acquired(_)
+			));
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch("DROP TABLE refresh_send_markers; PRAGMA user_version = 4;")
+				.expect("simulate schema 4");
+		}
+		let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("migrate");
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		// The lease written before the migration is still live and still respected.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-after", start + Duration::from_secs(5), 1),
+			RefreshAcquireOutcome::Held { .. }
+		));
+		assert_eq!(marker_row(&store, &account), None);
+		// Once it expires, the new table takes the marker.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-after", start + Duration::from_secs(101), 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_row(&store, &account).map(|row| row.1), Some("owner-after".to_owned()));
+		drop(store);
+		// Opening again is a no-op: the version holds and the marker survives.
+		let reopened = CredentialStore::open(&path, source("key", KEY_ONE)).expect("reopen");
+		let version: u32 = Connection::open(&path)
+			.expect("raw database")
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.expect("schema version");
+		assert_eq!(version, SCHEMA_VERSION);
+		assert_eq!(marker_row(&reopened, &account).map(|row| row.1), Some("owner-after".to_owned()));
+	}
+
+	#[test]
+	fn relogin_after_logout_is_not_blocked_by_the_old_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(store.delete(&account).expect("logout"));
+		// A new account row may reuse generation 1: the old marker must not
+		// follow it.
+		let generation = put(&store, &account, b"relogin", 3).generation;
+		assert_eq!(marker_row(&store, &account), None);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), generation),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+	}
+
+	#[test]
+	fn logout_and_new_login_touch_only_their_own_account_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let one = AccountId::new("one");
+		let two = AccountId::new("two");
+		let three = AccountId::new("three");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		for account in [&one, &two, &three] {
+			put(&store, account, b"stored", 1);
+			assert!(matches!(
+				acquire_refresh(&store, account, "owner-a", start, 1),
+				RefreshAcquireOutcome::Acquired(_)
+			));
+		}
+		assert_eq!(marker_count(&store), 3);
+		assert!(store.delete(&one).expect("logout"));
+		put(&store, &two, b"new-login", 3);
+		assert_eq!(marker_row(&store, &one), None);
+		assert_eq!(marker_row(&store, &two), None);
+		assert!(marker_row(&store, &three).is_some());
+		assert_eq!(marker_count(&store), 1);
+	}
+
 	#[test]
 	fn diagnostics_and_metadata_backup_are_secret_free() {
 		let directory = tempdir().expect("temporary directory");

@@ -2743,6 +2743,361 @@ mod tests {
 		));
 	}
 
+	const REFRESH_SENTINEL: &str = "REFRESH-TOKEN-SENTINEL-7f3a";
+	const ACCESS_SENTINEL: &str = "ACCESS-TOKEN-SENTINEL-9c1d";
+	const MARKER_COLUMNS: [&str; 5] =
+		["account_id", "generation", "owner", "epoch", "written_at_ms"];
+
+	struct SeenRequest {
+		url:  String,
+		body: String,
+	}
+
+	/// Scripted OAuth transport that counts every request where it arrives.
+	struct CountingHttp {
+		script:   Mutex<VecDeque<Result<OAuthHttpResponse, OAuthTransportError>>>,
+		requests: Mutex<Vec<SeenRequest>>,
+	}
+
+	impl CountingHttp {
+		fn scripted(script: Vec<Result<OAuthHttpResponse, OAuthTransportError>>) -> Self {
+			Self { script: Mutex::new(script.into()), requests: Mutex::new(Vec::new()) }
+		}
+
+		fn count(&self) -> usize {
+			self.requests.lock().len()
+		}
+	}
+
+	impl OAuthHttpClient for CountingHttp {
+		fn execute(
+			&self,
+			request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			let (_, url, _, body) = request.into_parts();
+			self.requests.lock().push(SeenRequest {
+				url:  url.to_string(),
+				body: body
+					.map(|body| body.expose_secret().to_owned())
+					.unwrap_or_default(),
+			});
+			// A send with no scripted answer is still counted, then it fails.
+			let answer = self
+				.script
+				.lock()
+				.pop_front()
+				.unwrap_or(Err(OAuthTransportError));
+			async move { answer }.boxed()
+		}
+	}
+
+	/// Records every tracing span and event field as text.
+	struct CapturedTracing {
+		text: Arc<Mutex<String>>,
+		next: std::sync::atomic::AtomicU64,
+	}
+
+	struct TextVisitor<'a>(&'a mut String);
+
+	impl tracing::field::Visit for TextVisitor<'_> {
+		fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+			use std::fmt::Write as _;
+			let _ = write!(self.0, "{}={value:?} ", field.name());
+		}
+	}
+
+	impl tracing::Subscriber for CapturedTracing {
+		fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+			true
+		}
+
+		fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+			let mut text = self.text.lock();
+			attributes.record(&mut TextVisitor(&mut text));
+			tracing::span::Id::from_u64(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+		}
+
+		fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+			let mut text = self.text.lock();
+			values.record(&mut TextVisitor(&mut text));
+		}
+
+		fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+		fn event(&self, event: &tracing::Event<'_>) {
+			use std::fmt::Write as _;
+			let mut text = self.text.lock();
+			let _ = write!(text, "{} {} ", event.metadata().target(), event.metadata().name());
+			event.record(&mut TextVisitor(&mut text));
+		}
+
+		fn enter(&self, _: &tracing::span::Id) {}
+
+		fn exit(&self, _: &tracing::span::Id) {}
+	}
+
+	/// Captures tracing for the current thread until the guard drops. The
+	/// runtime of a `#[tokio::test]` is single-threaded, so this covers the
+	/// whole operation under test.
+	fn capture_tracing() -> (Arc<Mutex<String>>, tracing::subscriber::DefaultGuard) {
+		let text = Arc::new(Mutex::new(String::new()));
+		let guard = tracing::subscriber::set_default(CapturedTracing {
+			text: Arc::clone(&text),
+			next: std::sync::atomic::AtomicU64::new(1),
+		});
+		// A probe proves the capture is live, so an empty capture means silence.
+		tracing::info!("capture probe");
+		assert!(text.lock().contains("capture probe"), "tracing capture is not live");
+		(text, guard)
+	}
+
+	/// Every spelling of a sentinel a marker could hold: the value, its ends,
+	/// its SHA-256 digest raw and in hex, and a digest prefix.
+	fn sentinel_needles() -> Vec<(String, Vec<u8>)> {
+		use sha2::Digest as _;
+		let mut needles = Vec::new();
+		for sentinel in [REFRESH_SENTINEL, ACCESS_SENTINEL] {
+			let bytes = sentinel.as_bytes();
+			let digest = sha2::Sha256::digest(bytes);
+			let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+			needles.push((format!("{sentinel}"), bytes.to_vec()));
+			needles.push((format!("first 8 bytes of {sentinel}"), bytes[..8].to_vec()));
+			needles.push((format!("last 8 bytes of {sentinel}"), bytes[bytes.len() - 8..].to_vec()));
+			needles.push((format!("raw SHA-256 of {sentinel}"), digest.to_vec()));
+			needles.push((format!("raw SHA-256 prefix of {sentinel}"), digest[..8].to_vec()));
+			needles.push((format!("hex SHA-256 of {sentinel}"), hex.to_lowercase().into_bytes()));
+			needles
+				.push((format!("upper hex SHA-256 of {sentinel}"), hex.to_uppercase().into_bytes()));
+		}
+		needles
+	}
+
+	fn assert_free_of_sentinels(label: &str, haystack: &[u8]) {
+		for (name, needle) in sentinel_needles() {
+			assert!(
+				!haystack
+					.windows(needle.len())
+					.any(|window| window == needle.as_slice()),
+				"{label} contains {name}"
+			);
+		}
+	}
+
+	/// Every row of `refresh_send_markers`, read from the file, one byte string
+	/// per column. The column list is pinned, so a column added later fails
+	/// here instead of escaping the scan.
+	fn marker_table_cells(path: &std::path::Path) -> Vec<Vec<Vec<u8>>> {
+		use rusqlite::types::ValueRef;
+		let connection = rusqlite::Connection::open(path).expect("inspect store");
+		let mut statement = connection
+			.prepare("SELECT * FROM refresh_send_markers")
+			.expect("prepare marker scan");
+		let columns: Vec<String> = statement
+			.column_names()
+			.into_iter()
+			.map(str::to_owned)
+			.collect();
+		assert_eq!(columns, MARKER_COLUMNS, "the marker table changed; review it for token material");
+		statement
+			.query_map([], |row| {
+				(0..columns.len())
+					.map(|index| {
+						Ok(match row.get_ref(index)? {
+							ValueRef::Null => Vec::new(),
+							ValueRef::Integer(value) => value.to_string().into_bytes(),
+							ValueRef::Real(value) => value.to_string().into_bytes(),
+							ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.to_vec(),
+						})
+					})
+					.collect::<rusqlite::Result<Vec<_>>>()
+			})
+			.expect("marker scan")
+			.collect::<rusqlite::Result<Vec<_>>>()
+			.expect("marker rows")
+	}
+
+	fn sentinel_tokens() -> OAuthTokenSet {
+		OAuthTokenSet {
+			access_token:      SecretString::from(ACCESS_SENTINEL.to_owned()),
+			refresh_token:     Some(SecretString::from(REFRESH_SENTINEL.to_owned())),
+			token_type:        "Bearer".into(),
+			expires_in:        Some(Duration::from_secs(1)),
+			identity_response: SecretString::from("{}".to_owned()),
+			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
+		}
+	}
+
+	fn sentinel_request(
+		meta: &LeaseMeta,
+		issued_at: SystemTime,
+		freshness: &CredentialFreshness,
+		requested_at: SystemTime,
+	) -> RefreshRequest {
+		RefreshRequest {
+			account: meta.account.clone(),
+			principal: meta.principal.clone(),
+			rejected: CredentialFreshness {
+				generation:  freshness.generation,
+				issued_at:   Some(issued_at),
+				expires_at:  freshness.expires_at,
+				observed_at: requested_at,
+			},
+			requested_at,
+		}
+	}
+
+	#[tokio::test]
+	async fn refresh_marker_holds_no_token_material() {
+		let (traced, _tracing) = capture_tracing();
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-sentinel-key"), [0x5c; 32]));
+		let store = Arc::new(CredentialStore::open(path.clone(), keys).expect("credential store"));
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("sentinel-account"),
+			principal:  PrincipalId::from("sentinel-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		// The one send is ambiguous: the stub has the request, the caller gets a
+		// transport failure. A second send would be counted and fail the test.
+		let http = CountingHttp::scripted(vec![Err(OAuthTransportError)]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, sentinel_tokens(), &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		let coordinator = RefreshCoordinator::new("oauth-sentinel-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let attempt = || {
+			engine.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+		};
+		let first = attempt().await.expect_err("the ambiguous send fails");
+		// The grant left through the stub exactly once, and it is the only place
+		// the stored refresh token was sent.
+		assert_eq!(http.count(), 1, "first attempt");
+		{
+			let seen = http.requests.lock();
+			assert_eq!(seen[0].url, "https://auth.example/token");
+			assert!(seen[0].body.contains(REFRESH_SENTINEL), "the grant carries the stored token");
+			assert!(!seen[0].body.contains(ACCESS_SENTINEL), "a refresh grant has no access token");
+		}
+		let rows = marker_table_cells(&path);
+		assert_eq!(rows.len(), 1, "the sent grant leaves one marker");
+		let second = attempt().await.expect_err("the marker refuses the retry");
+		assert!(
+			matches!(
+				&second,
+				OAuthCredentialManagerError::Refresh(error)
+					if matches!(
+						error.kind,
+						crate::account::RefreshErrorKind::OutcomeUnknown { generation }
+							if generation == freshness.generation
+					)
+			),
+			"{second:?}"
+		);
+		assert_eq!(http.count(), 1, "no request after the marker is in place");
+		for (row, cells) in marker_table_cells(&path).iter().enumerate() {
+			for (column, cell) in cells.iter().enumerate() {
+				assert_free_of_sentinels(
+					&format!("marker row {row} column {}", MARKER_COLUMNS[column]),
+					cell,
+				);
+			}
+		}
+		for (label, text) in [
+			("first error Display", format!("{first}")),
+			("first error Debug", format!("{first:?}")),
+			("second error Display", format!("{second}")),
+			("second error Debug", format!("{second:?}")),
+			("tracing output", traced.lock().clone()),
+		] {
+			assert_free_of_sentinels(label, text.as_bytes());
+		}
+	}
+
+	#[tokio::test]
+	async fn marker_refusal_sends_no_authenticated_request() {
+		let (traced, _tracing) = capture_tracing();
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-refusal-key"), [0x3e; 32]));
+		let store = Arc::new(CredentialStore::open(path.clone(), keys).expect("credential store"));
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("refusal-account"),
+			principal:  PrincipalId::from("refusal-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		// Nothing is scripted: every request the stub sees is counted and fails.
+		let http = CountingHttp::scripted(Vec::new());
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, sentinel_tokens(), &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		// A peer process took the refresh lease, sent its grant and crashed. The
+		// lease has lapsed by the time this process asks, and the marker remains.
+		store
+			.try_acquire_refresh_lease(
+				&meta.account,
+				"crashed-peer-owner",
+				issued_at + Duration::from_secs(1),
+				Duration::from_secs(30),
+				freshness.generation,
+			)
+			.expect("crashed peer lease");
+		let before = marker_table_cells(&path);
+		assert_eq!(before.len(), 1, "the peer's acquisition wrote the marker");
+		assert_eq!(before[0][2], b"crashed-peer-owner");
+		let coordinator = RefreshCoordinator::new("oauth-refusal-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(120);
+		let error = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("an unresolved marker refuses the acquisition");
+		assert!(
+			matches!(
+				&error,
+				OAuthCredentialManagerError::Refresh(refusal)
+					if matches!(
+						refusal.kind,
+						crate::account::RefreshErrorKind::OutcomeUnknown { generation }
+							if generation == freshness.generation
+					)
+			),
+			"{error:?}"
+		);
+		// Counted at the stub: no request of any kind, so none with credentials.
+		assert_eq!(http.count(), 0, "the refusal sent a request");
+		assert_eq!(marker_table_cells(&path), before, "the refusal changed the marker");
+		for (label, text) in [
+			("refusal Display", format!("{error}")),
+			("refusal Debug", format!("{error:?}")),
+			("tracing output", traced.lock().clone()),
+		] {
+			assert_free_of_sentinels(label, text.as_bytes());
+		}
+	}
+
 	#[tokio::test]
 	async fn principal_resolution_uses_only_catalog_selected_evidence() {
 		let claim = "https://api.example/account";
