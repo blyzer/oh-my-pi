@@ -103,6 +103,12 @@ The owner accepted this record together with ADR 0049.
 2. **envd's `omp-agent` dependency:** not intentional. ENVD-02 removed it. The shared types live in `omp-contract`, which `omp-agent`, `omp-envd`, and `omp-driver` depend on. `crates/envd/Cargo.toml` no longer names `omp-agent`.
 3. **Catalog-driven default adapter arm:** compatible with typed wire structs, provided payloads stay typed prost/serde structs and only rendering falls back to the default arm.
 
+## Owner rulings (2026-12-11)
+
+- Item 2 (additive events and UI) is closed as covered by the item 3 hook catalog and the item 4 UI arms. No separate slice follows.
+- Item 5 (data-only discovery) is closed with PR #985. The foreign-config readers are static tables: skills (`SKILL_SOURCES`, #592) and rules and context files (`RULE_SOURCES`, `USER_CONTEXT_SOURCES`, `PROJECT_CONTEXT_SOURCES` in `crates/driver/src/discovery/rules.rs`). Prompts, models, native, roles, protected, active_repo and v1_import are not foreign-config discovery and are not turned into tables.
+- The refactor keeps the existing discovery order, quirks included: cursor and windsurf read user rules before project rules, the native project `RULES.md` comes after the user one, cline reads the nearest ancestor only, and agents reads project then user. Three oracle tests in `rules.rs` pin that order. Changing any of it is a separate, owner-approved change.
+
 ## Implementation gate
 
 Owner acceptance is recorded (2026-11-09). Each numbered decision item becomes a separate, reviewable task. A task may begin once the baseline measurements above are recorded (ADR 0049 Phase 0), in the order ADR 0049 sets: item 2 in Phase 1, item 1 in Phase 2, item 4 in Phase 5, items 3 and 5 in Phase 5b. Item 6 is realized by ADR 0049's tiers.
