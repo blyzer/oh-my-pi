@@ -103,6 +103,10 @@ The owner accepted this record together with ADR 0049.
 2. **envd's `omp-agent` dependency:** not intentional. ENVD-02 removed it. The shared types live in `omp-contract`, which `omp-agent`, `omp-envd`, and `omp-driver` depend on. `crates/envd/Cargo.toml` no longer names `omp-agent`.
 3. **Catalog-driven default adapter arm:** compatible with typed wire structs, provided payloads stay typed prost/serde structs and only rendering falls back to the default arm.
 
+## Owner rulings (2026-12-11)
+
+- Decision item 2 (additive events and UI) is closed as covered: the item 3 hook catalog and the item 4 UI arms deliver it. No separate slice follows.
+
 ## Implementation gate
 
 Owner acceptance is recorded (2026-11-09). Each numbered decision item becomes a separate, reviewable task. A task may begin once the baseline measurements above are recorded (ADR 0049 Phase 0), in the order ADR 0049 sets: item 2 in Phase 1, item 1 in Phase 2, item 4 in Phase 5, items 3 and 5 in Phase 5b. Item 6 is realized by ADR 0049's tiers.
