@@ -306,7 +306,7 @@ mod tests {
 		let mut layers = Layers::default();
 		let name = Str::new("cl_probe");
 		layers.archive.insert(name.clone(), Value::Bool(false));
-		layers.set_session(name.clone(), Value::Bool(true), true);
+		layers.set_session(name, Value::Bool(true), true);
 		assert_eq!(layers.effective("cl_probe"), Some(&Value::Bool(true)));
 		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Session));
 		assert_eq!(layers.persisted("cl_probe"), Some(&Value::Bool(false)));
@@ -324,7 +324,7 @@ mod tests {
 		let mut layers = Layers::default();
 		let name = Str::new("cl_probe");
 		layers.set_session(name.clone(), Value::Bool(true), true);
-		layers.set_session(name.clone(), Value::Bool(false), false);
+		layers.set_session(name, Value::Bool(false), false);
 		assert_eq!(layers.persisted("cl_probe"), Some(&Value::Bool(false)));
 		assert!(layers.user_set("cl_probe"));
 	}
@@ -333,7 +333,7 @@ mod tests {
 	fn removing_a_session_override_clears_its_model_tag() {
 		let mut layers = Layers::default();
 		let name = Str::new("cl_probe");
-		layers.set_session(name.clone(), Value::Bool(true), true);
+		layers.set_session(name, Value::Bool(true), true);
 		assert!(layers.remove_session("cl_probe"));
 		assert!(!layers.model.contains("cl_probe"));
 		assert!(!layers.remove_session("cl_probe"));
