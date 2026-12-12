@@ -161,7 +161,7 @@ Move the Rust review types into a new pure leaf crate `crates/review` (`omp-revi
   - every call site of the old types still compiles. At `98b29b390b` a grep for the old type and function names under `crates` and `extensions` finds no use outside `crates/tools/src/review.rs`; the check is repeated after the move, and any hit must resolve through the re-export;
   - `grep -rn "enum FindingPriority" crates` returns one hit, in `crates/review`.
 - **Scope notes.**
-  - The three shapes this record names are not three Rust types. In Rust there is one finding type, `FindingDetails`, whose seven fields match ompv1's `ReviewFinding`. `ReviewFinding` is TypeScript in a local ompv1 checkout, not in this repository. `Finding` is Python in `extensions/pr-review` and stays there until the review`2 slice (S5). S1 therefore leaves one Rust definition and does not touch the Python type.
+  - The three shapes this record names are not three Rust types. In Rust there is one finding type, `FindingDetails`, whose seven fields match ompv1's `ReviewFinding`. `ReviewFinding` is TypeScript in a local ompv1 checkout, not in this repository. `Finding` is Python in `extensions/pr-review` and stays there until the review@2 slice (S5). S1 therefore leaves one Rust definition and does not touch the Python type.
   - The G2 fields (`id`, `target`, `category`) and the source, session and coverage types are not added in S1. They are S2.
 - **Gate:** an `egm-implementation-readiness` review of this record, then the owner's go-ahead. S1 has no open owner decision.
 
