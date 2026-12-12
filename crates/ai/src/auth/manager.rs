@@ -1932,30 +1932,38 @@ impl AuthManager {
 				Ok(AuthAnswer::Submitted(session))
 			},
 			AuthRequest::ListAccounts { provider } => {
-				let accounts = self
-					.accounts
-					.accounts()
-					.into_iter()
-					.filter(|record| {
-						provider
-							.as_ref()
-							.is_none_or(|provider| provider == &record.provider)
-					})
-					.map(|record| AccountSummary {
-						label:     self
+				let mut accounts = Vec::new();
+				for record in self.accounts.accounts() {
+					if provider
+						.as_ref()
+						.is_some_and(|provider| provider != &record.provider)
+					{
+						continue;
+					}
+					// ADR 0078 S4: an enabled account whose refresh outcome is unknown
+					// needs a new login; it is not active until then.
+					let state = if !record.enabled {
+						AccountState::Disabled
+					} else if self
+						.store
+						.refresh_blocked(&record.account)
+						.map_err(|_| auth_store_failure())?
+					{
+						AccountState::RefreshRequired
+					} else {
+						AccountState::Active
+					};
+					accounts.push(AccountSummary {
+						label: self
 							.accounts
 							.name(&record.account)
 							.map(AccountName::into_inner),
-						account:   record.account,
-						provider:  record.provider,
+						account: record.account,
+						provider: record.provider,
 						principal: Some(record.principal),
-						state:     if record.enabled {
-							AccountState::Active
-						} else {
-							AccountState::Disabled
-						},
-					})
-					.collect();
+						state,
+					});
+				}
 				Ok(AuthAnswer::Accounts(accounts))
 			},
 			AuthRequest::Refresh { account } => self
@@ -2579,6 +2587,94 @@ mod tests {
 		error::{Error, ErrorKind},
 		id::{AccountId, PrincipalId},
 	};
+
+	/// ADR 0078 S4: a refresh that reached `dispatching` and left no stored
+	/// result reports `RefreshRequired` through the real `ListAccounts`
+	/// request. A refresh that only reserved its lease stays `Active`.
+	#[tokio::test]
+	async fn list_accounts_reports_refresh_required_only_after_a_dispatch() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("list-refresh-key"), [0x61; 32]));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				directory.path().join("credentials.sqlite"),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("credential store"),
+		);
+		let state = Arc::new(
+			crate::account::AccountStateStore::open(directory.path().join("credentials.sqlite"))
+				.expect("state"),
+		);
+		let pool = AccountPool::with_store(state).expect("pool");
+		let account = AccountId::from("list-refresh:acct");
+		let principal = PrincipalId::from("list-refresh-principal");
+		let metadata = store
+			.put(super::CredentialWrite {
+				account_id:          &account,
+				principal_id:        &principal,
+				kind:                "oauth",
+				secret:              &omp_core::SecretBox::new(Box::new(b"bundle".to_vec())),
+				expires_at_ms:       None,
+				origin:              super::CredentialOrigin::Persistent,
+				now_ms:              1,
+				expected_generation: None,
+			})
+			.expect("stored credential");
+		pool
+			.upsert(AccountRecord {
+				account:               account.clone(),
+				principal:             principal.clone(),
+				provider:              ProviderId::from("provider"),
+				routes:                BTreeSet::new(),
+				enabled:               true,
+				credential_generation: metadata.generation,
+				routing:               AccountRoutingContext::default(),
+			})
+			.expect("register account");
+		let control = super::AuthControlHandle::offline(
+			Arc::new(Catalog::embedded().clone()),
+			Arc::clone(&store),
+			pool,
+		)
+		.expect("control");
+		let listed = |control: &super::AuthControlHandle| {
+			let control = control.clone();
+			async move {
+				match control
+					.execute(crate::call::AuthRequest::ListAccounts { provider: None })
+					.await
+				{
+					Ok(crate::answer::AuthAnswer::Accounts(accounts)) => accounts,
+					other => panic!("ListAccounts answers accounts: {other:?}"),
+				}
+			}
+		};
+		assert_eq!(listed(&control).await[0].state, AccountState::Active);
+
+		// A lease that only reserved, then expired, does not block.
+		let lease = match store
+			.try_acquire_refresh_lease(
+				&account,
+				"list-owner",
+				SystemTime::now(),
+				Duration::from_secs(30),
+				metadata.generation,
+			)
+			.expect("acquire")
+		{
+			crate::auth::RefreshAcquireOutcome::Acquired(lease) => lease,
+			other => panic!("the lease is acquired: {other:?}"),
+		};
+		assert_eq!(listed(&control).await[0].state, AccountState::Active, "reserved never blocks");
+
+		// Once the dispatch boundary is committed, the account needs a login.
+		store
+			.mark_refresh_dispatching(&lease, metadata.generation, SystemTime::now())
+			.expect("dispatch commit");
+		assert_eq!(listed(&control).await[0].state, AccountState::RefreshRequired);
+	}
 
 	#[test]
 	fn credential_affinity_restores_without_persisting_identity() {

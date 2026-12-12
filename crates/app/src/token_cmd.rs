@@ -34,16 +34,18 @@ pub(crate) async fn run(args: TokenArgs) -> miette::Result<()> {
 			 OMP_LLM_KEY_SOURCE=local-file for the owner-only local encrypted store",
 		)?;
 	let provider = ProviderId::from(args.provider.clone());
-	let accounts = match auth
+	let listed = match auth
 		.execute(AuthRequest::ListAccounts { provider: Some(provider.clone()) })
 		.await
 		.into_diagnostic()?
 	{
-		AuthAnswer::Accounts(accounts) => {
-			stored_active_accounts(&store, accounts).into_diagnostic()?
-		},
+		AuthAnswer::Accounts(accounts) => accounts,
 		_ => return Err(miette!("provider account listing returned an unexpected response")),
 	};
+	let refresh_required = listed
+		.iter()
+		.any(|account| account.state == AccountState::RefreshRequired);
+	let accounts = stored_active_accounts(&store, listed).into_diagnostic()?;
 	if args.list {
 		for (index, account) in accounts.iter().enumerate() {
 			println!("{}. {}", index + 1, account.account);
@@ -51,6 +53,14 @@ pub(crate) async fn run(args: TokenArgs) -> miette::Result<()> {
 		return Ok(());
 	}
 	if accounts.is_empty() {
+		if refresh_required {
+			return Err(miette!(
+				"a token refresh for provider `{}` was sent and its result was not stored; sign in \
+				 again: omp auth login {}",
+				args.provider,
+				args.provider
+			));
+		}
 		return Err(miette!("no active credential found for provider `{}`", args.provider));
 	}
 	let account = &accounts[select_account_index(accounts.len(), args.account)?];

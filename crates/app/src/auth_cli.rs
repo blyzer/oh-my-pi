@@ -16,8 +16,8 @@ use omp_ai::{
 	Client,
 	account::{AccountName, AccountPool, AccountSelectError, AccountStateStore},
 	answer::{
-		AccountSummary, AuthAnswer, AuthEvent, AuthPrompt, AuthPromptKind as InferenceAuthPromptKind,
-		AuthResponse, AuthSession,
+		AccountState, AccountSummary, AuthAnswer, AuthEvent, AuthPrompt,
+		AuthPromptKind as InferenceAuthPromptKind, AuthResponse, AuthSession,
 	},
 	auth::CredentialAuditEntry,
 	call::{AuthInput, AuthMethod, AuthRequest, CallMeta, LoginRequest, Target},
@@ -210,6 +210,13 @@ async fn print_auth(answer: AuthAnswer, database: &Path) -> miette::Result<()> {
 					print!(" name={name}");
 				}
 				println!();
+				if account.state == AccountState::RefreshRequired {
+					println!(
+						"  a token refresh was sent and its result was not stored; the account cannot \
+						 be used until you sign in again: omp auth login {}",
+						account.provider
+					);
+				}
 			}
 		},
 		AuthAnswer::Refreshed(account) => println!("{} {}", account.account, account.provider),
