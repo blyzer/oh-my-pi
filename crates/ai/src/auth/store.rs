@@ -3738,7 +3738,7 @@ mod tests {
 			panic!("a reserved marker blocked a peer after expiry");
 		};
 		assert_eq!(lease.epoch, 2);
-		assert_eq!(marker_row(&store, &account), Some((1, "owner-b".to_owned(), 1, 131_000)));
+		assert_eq!(marker_row(&store, &account), Some((1, "owner-b".to_owned(), 2, 131_000)));
 		assert_eq!(marker_cells(&store, &account)[5], "reserved");
 	}
 

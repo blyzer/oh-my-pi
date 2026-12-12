@@ -2667,8 +2667,12 @@ mod tests {
 		let directory = tempdir().expect("temporary directory");
 		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-unknown-key"), [0x6b; 32]));
 		let store = Arc::new(
-			CredentialStore::open(directory.path().join("credentials.sqlite"), keys)
-				.expect("credential store"),
+			CredentialStore::open_with(
+				directory.path().join("credentials.sqlite"),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("credential store"),
 		);
 		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
 		let meta = LeaseMeta {
@@ -2745,8 +2749,8 @@ mod tests {
 
 	const REFRESH_SENTINEL: &str = "REFRESH-TOKEN-SENTINEL-7f3a";
 	const ACCESS_SENTINEL: &str = "ACCESS-TOKEN-SENTINEL-9c1d";
-	const MARKER_COLUMNS: [&str; 5] =
-		["account_id", "generation", "owner", "epoch", "written_at_ms"];
+	const MARKER_COLUMNS: [&str; 7] =
+		["account_id", "generation", "owner", "epoch", "written_at_ms", "state", "dispatched_at_ms"];
 
 	struct SeenRequest {
 		url:  String,
@@ -2953,7 +2957,12 @@ mod tests {
 		let directory = tempdir().expect("temporary directory");
 		let path = directory.path().join("credentials.sqlite");
 		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-sentinel-key"), [0x5c; 32]));
-		let store = Arc::new(CredentialStore::open(path.clone(), keys).expect("credential store"));
+		let store = Arc::new(
+			CredentialStore::open_with(path.clone(), keys, crate::auth::StoreOptions {
+				refresh_send_marker: true,
+			})
+			.expect("credential store"),
+		);
 		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
 		let meta = LeaseMeta {
 			account:    AccountId::from("sentinel-account"),
@@ -3032,7 +3041,12 @@ mod tests {
 		let directory = tempdir().expect("temporary directory");
 		let path = directory.path().join("credentials.sqlite");
 		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-refusal-key"), [0x3e; 32]));
-		let store = Arc::new(CredentialStore::open(path.clone(), keys).expect("credential store"));
+		let store = Arc::new(
+			CredentialStore::open_with(path.clone(), keys, crate::auth::StoreOptions {
+				refresh_send_marker: true,
+			})
+			.expect("credential store"),
+		);
 		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
 		let meta = LeaseMeta {
 			account:    AccountId::from("refusal-account"),
