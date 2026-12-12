@@ -6,7 +6,7 @@ Area: runtime
 
 Read against `origin/omp2` at `98b29b390b`. Number 0082 was the next free number on 2026-12-03, when the highest `docs/adr/NNNN-*.md` across `origin/omp2` and every remote branch (399 refs under `refs/remotes/origin`) was 0081. At `98b29b390b` the highest is 0084 (`0083-python-sdk-generated-client.md`, `0084-provider-capabilities-beyond-the-wire.md`), so the next free number is 0085. It may be renumbered.
 
-**Review status.** Draft by one agent, written after the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1): `ReviewIR` becomes a real type, in its own record. The owner answered the open questions on 2026-12-12 (see "Owner decisions 2026-12-12"). Nothing measured, no code written. It scopes slice S1 only; S2 to S9 are blocked by open owner decisions (see Implementation gate).
+**Review status.** Draft by one agent, written after the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1): `ReviewIR` becomes a real type, in its own record. The owner answered the open questions on 2026-12-12 (see "Owner decisions 2026-12-12"). Nothing measured, no code written. It scopes slice S1 only; S2 to S9 are not started; the owner answered B1 to B9 on 2026-12-12 (see "Owner decisions B1 to B9").
 
 ## Context
 
@@ -78,13 +78,13 @@ One review shape instead of three, readable by the extension, a tool, a child an
 
 ## Implementation gate
 
-Nothing is authorized. This record needs the owner's answers below first, then an EGM implementation-readiness review before code, as ADR 0053's "Not yet specified" section records for 0053. Only slice S1 is scoped (see "Slice S1" below); it has no open owner decision. S2 to S9 are not proposed as work: each is blocked by the open owner decisions B1 to B9. Hand off to `omp-slice-plan` after acceptance.
+Nothing is authorized. This record needs the owner's answers below first, then an EGM implementation-readiness review before code, as ADR 0053's "Not yet specified" section records for 0053. Only slice S1 is scoped (see "Slice S1" below); it has no open owner decision. S2 to S9 are not started. The owner answered B1 to B9 on 2026-12-12; the follow-ups those answers name (S3 kind names and payloads, B6 entry points, B8 transition table) must be settled before each slice. Hand off to `omp-slice-plan` after acceptance.
 
 Update 2026-12-12: the owner answered the questions (see "Owner decisions 2026-12-12"). The gate is satisfied for S0, which is this record, only. Before any implementation, an `egm-implementation-readiness` review must run on the amended ADR. S1 and later are not started and no slice is authorized.
 
 ## Status in omp
 
-Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 and later: not started. S1 is scoped below; S2 to S9 stay not started and blocked by the open owner decisions B1 to B9. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
+Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 and later: not started. S1 is scoped below; S2 to S9 stay not started; B1 to B9 are answered (2026-12-12) and the follow-ups they name remain. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
 - No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `98b29b390b` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
 - Existing and unconsumed: `crates/tools/src/review.rs` (finding, priority and verdict types). Existing and producing findings: `extensions/pr-review`.
 - Unverified: whether `pr-review` can persist typed state, and the rest of `device.py`.
@@ -132,9 +132,9 @@ Answered by the owner on 2026-12-12. Where an answer above and this section disa
 - **G4. Priority.** P0 = critical, P1 = high, P2 = medium, P3 = low. The mapping is held in the `pr-review` adapter, not in the type.
 - **Answered 2026-12-12 (owner) (G5 disposition and publication):** Disposition is per session. Publication stays per finding.
 - **G6. Lifecycle.** The reviewer sets `Open`. A human or the approval step sets `Fixed`, `RejectedWithReason` (a reason is required) or `Waived`. `Obsolete` is set automatically when the head revision changes. `VerifiedResolved` needs a re-review that finds the finding gone.
-- **G7. Coverage.** The unit is the file. Reviewed means a verdict was returned for the file. Skipped means the file was cut off by the 24,000-byte diff preview.
+- **G7. Coverage.** The unit is the file. Reviewed means a verdict was returned for the file. Skipped means the file was cut off by the 24,000-byte diff preview. (Refined by B3 below, which governs.)
 - **G8. Journal.** ADW journal kinds `review.session.opened`, `review.finding.recorded` and `review.session.closed`, revision 1, registered in `runlog::vocabulary()` (`crates/journal/src/runlog.rs` lines 40-46, where the current run kinds are registered).
-- **G9. Provenance.** The source is an enum: `Human { handle }` or `Agent { reviewer, model }`. Only the necessary fields. The reviewer identity is carried only here, by `Agent { reviewer, model }`; the finding has no separate `reviewer` field (resolved by the owner 2026-12-12; see G2).
+- **G9. Provenance.** The source is an enum: `Human { handle }` or `Agent { reviewer, model }`. Only the necessary fields (refined by B9 below, which governs). The reviewer identity is carried only here, by `Agent { reviewer, model }`; the finding has no separate `reviewer` field (resolved by the owner 2026-12-12; see G2).
 - **G10. Review approval and authorization.** A new review-approval type (accept, revise, publish) is separate from the permission `ApprovalDecision`. Publication authorization is also separate: `accept` does NOT authorize publishing, merging, or bypassing verification. Only `publish` authorizes publication. A review never replaces a gate or the judge (ADR 0053 D1).
 - **G11. Device schema.** The `pr-review` device moves to `review@2` with the new schema. `review@1` stays readable and replayable for old journals. Historical data that a `review@1` record does not hold (source, target, category, coverage, disposition) stays explicitly unknown on read. It is never defaulted to a value such as `Open`, an empty coverage, or an agent source.
 
@@ -165,21 +165,23 @@ Move the Rust review types into a new pure leaf crate `crates/review` (`omp-revi
   - The G2 fields (`id`, `target`, `category`) and the source, session and coverage types are not added in S1. They are S2.
 - **Gate:** an `egm-implementation-readiness` review of this record, then the owner's go-ahead. S1 has no open owner decision.
 
-### Open owner decisions B1 to B9 (block S2 to S9)
+### Owner decisions B1 to B9 (2026-12-12)
 
-The implementation-readiness review found these gaps. Each needs a decision or a fact from the owner. All are open.
+The implementation-readiness review found nine gaps. Answered 2026-12-12 (owner) on each; none is open. Where an answer here refines G3, G6, G7, G8 or G9, the answer here governs; no other decision changes.
 
-- **B1. Journal kinds.** G8 registers three kinds. Disposition and coverage events, the payload fields and the revision of each kind are not named. Blocks S3.
-- **B2. Store.** Reviews outside an ADW run have no store, and there is no named handoff from the Python `review` device to a Rust journal writer. Choose: (a) standalone reviews are not persisted, or (b) name the store. Blocks S3 and S5; S9 exists only under (b).
-- **B3. Coverage rule (G7).** The device cuts the diff by bytes and does not split it by file, and reviewers can read files beyond the preview. Decide what counts as reviewed and skipped, and whether coverage is per file, per file and area, or per file once all areas return. Blocks S2 and S6.
-- **B4. Target variants (G3).** Name the variants of the git-ref-range enum (at least a base and head range) and whether baseline and candidate hold resolved revisions. Blocks S2.
-- **B5. review`2 and the compatibility fixture (G11).** The review`2 schema, the fixture source for review`1 replay, the "unknown" mapping per field and its Rust form are not defined. Blocks S2 and S5.
-- **B6. Authorization separation (G10).** Name the function under test, the wire form of the review-approval type (accept, revise, publish; the meaning of revise is undefined), and the merge and verification gates. Decide whether `approve_publish` moves to the new type. Blocks S7.
-- **B7. Dropped behaviour.** The owner's request lists a session that can be reopened, listed and take new comments; no decision or journal kind covers these. Decide in or out, in writing. Blocks the scope of S2 to S4.
-- **B8. Lifecycle transitions (G6).** The legal from-to pairs and the trigger for `Obsolete` are not tabled. Blocks S8 and S2 (disposition type).
-- **B9. `reviewer` value in `Agent { reviewer, model }` (G9).** It could be the area name, the subagent name or an agent id. Blocks S2.
+- **B1. Journal events.** Answered 2026-12-12 (owner): explicit events for disposition, finding lifecycle changes and coverage, on the existing dedicated run journal infrastructure (the same place as the G8 kinds, `runlog::vocabulary()`). The closed session-journal vocabulary is not widened. Events carry stable session and finding identifiers and revision bindings. Exact kind names and payload fields are fixed in S3. Tests: deterministic replay, rejection of invalid transitions, handling of duplicate events.
+- **B2. Store.** Answered 2026-12-12 (owner): ADW runs only for now. Outside an ADW run the review reports explicitly that durable review-session storage is unavailable; it never substitutes an extension cache and never claims persistence. Standalone durable storage is tracked as a follow-up requirement on the existing journal infrastructure. S9 is that follow-up and is not started.
+- **B3. Coverage.** Answered 2026-12-12 (owner): per file. Inclusion in the 24,000-byte preview does NOT prove review. A file is `Reviewed` only after its complete diff was supplied and its review completed successfully. Truncated, omitted, failed or cancelled work stays explicitly incomplete, with a reason. Coverage is recorded against the exact baseline and candidate SHAs. This refines G7.
+- **B4. Target.** Answered 2026-12-12 (owner): `RefRange { base, head }` with resolved immutable SHAs. Other variants are deferred.
+- **B5. Compatibility fixture.** Answered 2026-12-12 (owner): use an existing recorded `review@1` fixture and preserve its provenance. Fields the historical record lacks become an explicit `Unknown`. Synthetic edge-case fixtures are allowed only if clearly labelled synthetic and never presented as recordings.
+- **B6. Authorization.** Answered 2026-12-12 (owner): identify the actual authorization entry points and the wire contract before implementation. Tests: review acceptance alone cannot publish; publication approval cannot bypass verification; a stale approval cannot authorize a different revision.
+- **B7. Session operations.** Answered 2026-12-12 (owner): listing, reopening and commenting are deferred to a follow-up slice. Durable session identity, replay and extensibility are preserved now. These operations are pending requirements of the intended architecture, not removed.
+- **B8. Lifecycle transitions.** Answered 2026-12-12 (owner): the legal transitions are defined and tested before implementation. A head change invalidates current applicability; historical findings are preserved and need explicit revalidation before being carried forward. `Obsolete` never means resolved or verified. This refines G6.
+- **B9. Agent source.** Answered 2026-12-12 (owner): the `Agent` source holds the review area name (the `pr-review` `config.area`) as a separate field, plus a stable reviewer or agent identity, the subagent invocation identity and model metadata where available. An area name alone does not identify who produced a finding. This refines G9; the finding still has no `reviewer` field.
 
-Slices S2 to S9 (types; journal kinds; fold and persistence; compatibility; coverage producer; review-approval type; lifecycle operations; non-ADW store) stay not started until B1 to B9 are answered and S1 has landed.
+Added planned tests (none written): the B1 replay, invalid-transition and duplicate-event tests; the three B6 authorization tests; and a B8 table test of every legal and illegal lifecycle transition.
+
+Slices S2 to S9 (types; journal kinds; fold and persistence; compatibility; coverage producer; review-approval type; lifecycle operations; non-ADW store) stay not started. Their open items are now the follow-ups the answers name: the S3 kind names and payload fields (B1), the B6 entry points and wire contract, the B8 transition table, and standalone storage (B2, S9). S1 has landed nothing yet.
 
 ## References
 
