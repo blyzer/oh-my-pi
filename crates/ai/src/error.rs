@@ -429,6 +429,11 @@ pub enum CredentialFailure {
 	/// network, or a concurrent refresh).
 	#[error("the credential could not be refreshed")]
 	RefreshFailed,
+	/// A refresh of this stored credential was already sent and its outcome is
+	/// unknown. OMP never sends that grant again, so signing in again may be
+	/// needed (ADR 0078 S4).
+	#[error("the credential refresh outcome is unknown; signing in again may be needed")]
+	RefreshOutcomeUnknown,
 	/// The credential source failed without a more specific reason (a stored
 	/// row that cannot be decrypted or read, or an external source error).
 	#[error("the credential source failed")]
@@ -450,6 +455,7 @@ impl CredentialFailure {
 			| Self::Expired
 			| Self::NotRenewable
 			| Self::RefreshFailed
+			| Self::RefreshOutcomeUnknown
 			| Self::SourceFailed => ErrorKind::Authentication,
 		}
 	}

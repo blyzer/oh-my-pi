@@ -1392,6 +1392,10 @@ fn refresh_failure(error: &Error, unrenewable: CredentialError) -> CredentialErr
 		(_, Some(ErrorDetail::Credential { reason: CredentialFailure::NotRenewable, .. })) => {
 			unrenewable
 		},
+		(
+			_,
+			Some(ErrorDetail::Credential { reason: CredentialFailure::RefreshOutcomeUnknown, .. }),
+		) => CredentialError::RefreshOutcomeUnknown,
 		(ErrorKind::Cancelled, _) => CredentialError::Cancelled,
 		_ => CredentialError::RefreshFailed,
 	}
@@ -1553,7 +1557,7 @@ where
 					Ok(outcome) => outcome,
 					Err(error) => {
 						disable_after_terminal_refresh(&accounts, &hooks, &record, &error);
-						return Err(oauth_manager_error(error));
+						return Err(refresh_manager_failure(&record.provider, error));
 					},
 				};
 				if !accounts
@@ -1650,7 +1654,7 @@ where
 			}
 			.map_err(|error| {
 				disable_after_terminal_refresh(&accounts, &hooks, &record, &error);
-				oauth_manager_error(error)
+				refresh_manager_failure(&record.provider, error)
 			})?;
 			if !accounts
 				.update_credential_generation(
@@ -2477,6 +2481,22 @@ fn disable_after_terminal_refresh(
 	}
 }
 
+/// The refresh failure as the request path reads it. A refresh whose outcome is
+/// unknown carries its typed reason (ADR 0078 S4).
+fn refresh_manager_failure(provider: &ProviderId, error: OAuthCredentialManagerError) -> Error {
+	if let OAuthCredentialManagerError::Refresh(refresh) = &error
+		&& matches!(refresh.kind, RefreshErrorKind::OutcomeUnknown { .. })
+	{
+		return Error::credential(
+			provider.clone(),
+			CredentialFailure::RefreshOutcomeUnknown,
+			RetryAction::Never,
+			ExecutionReceipt::default(),
+		);
+	}
+	oauth_manager_error(error)
+}
+
 fn oauth_manager_error(error: OAuthCredentialManagerError) -> Error {
 	match error {
 		OAuthCredentialManagerError::OAuth(error) => oauth_error(*error),
@@ -2517,6 +2537,7 @@ fn credential_error(error: CredentialError) -> Error {
 		| CredentialError::InvalidSource
 		| CredentialError::SourceFailure
 		| CredentialError::RefreshFailed
+		| CredentialError::RefreshOutcomeUnknown
 		| CredentialError::KindMismatch { .. } => auth_unavailable(),
 	}
 }

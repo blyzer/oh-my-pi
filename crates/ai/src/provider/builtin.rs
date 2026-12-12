@@ -2598,6 +2598,13 @@ impl LeaseProvider<Call, RouteAccount> for RouteLeaseProvider {
 							.committed(context.is_committed()),
 						);
 					},
+					Err(CredentialError::RefreshOutcomeUnknown) => {
+						return Err(credential_failure(
+							context,
+							&self.provider,
+							CredentialFailure::RefreshOutcomeUnknown,
+						));
+					},
 					Err(CredentialError::RefreshFailed) => {
 						return Err(credential_failure(
 							context,
@@ -2686,6 +2693,7 @@ fn keep_significant(kept: &mut Option<CredentialFailure>, reason: CredentialFail
 			| CredentialFailure::Expired
 			| CredentialFailure::NotRenewable
 			| CredentialFailure::RefreshFailed
+			| CredentialFailure::RefreshOutcomeUnknown
 			| CredentialFailure::SourceFailed => 0,
 		}
 	}

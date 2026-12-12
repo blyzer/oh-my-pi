@@ -2663,6 +2663,87 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn refresh_after_a_sent_grant_reports_outcome_unknown_without_resending() {
+		let directory = tempdir().expect("temporary directory");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-unknown-key"), [0x6b; 32]));
+		let store = Arc::new(
+			CredentialStore::open(directory.path().join("credentials.sqlite"), keys)
+				.expect("credential store"),
+		);
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("unknown-account"),
+			principal:  PrincipalId::from("unknown-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let initial = OAuthTokenSet {
+			access_token:      SecretString::from("old-access".to_owned()),
+			refresh_token:     Some(SecretString::from("refresh-once".to_owned())),
+			token_type:        "Bearer".into(),
+			expires_in:        Some(Duration::from_secs(1)),
+			identity_response: SecretString::from("{}".to_owned()),
+			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
+		};
+		// One answer for the first send, which fails retryably. TestHttp panics
+		// on an empty queue, so a second send would fail this test.
+		let http = TestHttp(Mutex::new(VecDeque::from([OAuthHttpResponse {
+			status:  503,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(r#"{"error":"temporarily_unavailable"}"#.to_owned()),
+		}])));
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		let coordinator = RefreshCoordinator::new("oauth-unknown-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let request = || RefreshRequest {
+			account: meta.account.clone(),
+			principal: meta.principal.clone(),
+			rejected: CredentialFreshness {
+				generation:  freshness.generation,
+				issued_at:   Some(issued_at),
+				expires_at:  freshness.expires_at,
+				observed_at: requested_at,
+			},
+			requested_at,
+		};
+		assert!(
+			engine
+				.refresh_persisted(
+					&coordinator,
+					store.clone(),
+					client(),
+					request(),
+					CredentialOrigin::Persistent,
+				)
+				.await
+				.is_err()
+		);
+		let second = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				request(),
+				CredentialOrigin::Persistent,
+			)
+			.await;
+		assert!(matches!(
+			 second,
+			 Err(OAuthCredentialManagerError::Refresh(error))
+				  if matches!(
+						error.kind,
+						crate::account::RefreshErrorKind::OutcomeUnknown { generation: 1 }
+				  )
+		));
+	}
+
+	#[tokio::test]
 	async fn principal_resolution_uses_only_catalog_selected_evidence() {
 		let claim = "https://api.example/account";
 		let claims = format!(

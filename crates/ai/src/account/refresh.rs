@@ -98,15 +98,18 @@ pub enum RefreshPolicyError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefreshLeaseRequest {
 	/// Account being refreshed.
-	pub account:            AccountId,
+	pub account:             AccountId,
 	/// Stable process owner token; it is not credential material.
-	pub owner:              Str,
+	pub owner:               Str,
 	/// Lease acquisition clock instant.
-	pub now:                SystemTime,
+	pub now:                 SystemTime,
 	/// Requested lease duration.
-	pub ttl:                Duration,
+	pub ttl:                 Duration,
 	/// Lowest acceptable published credential generation.
-	pub minimum_generation: u64,
+	pub minimum_generation:  u64,
+	/// Generation whose refresh the caller rejected. The lease refuses to
+	/// acquire when that generation's grant was already sent (ADR 0078 S4).
+	pub rejected_generation: u64,
 }
 
 /// Opaque metadata proving ownership of a persistent refresh lease.
@@ -127,6 +130,12 @@ pub struct PersistentRefreshLease {
 pub enum RefreshLeaseAcquire {
 	/// This process owns the refresh lease.
 	Acquired(PersistentRefreshLease),
+	/// The stored generation's refresh was already sent and its outcome is
+	/// unknown: no grant may be sent for it (ADR 0078 S4).
+	OutcomeUnknown {
+		/// Stored generation whose refresh was sent.
+		generation: u64,
+	},
 	/// Another process owns the lease until the supplied instant.
 	HeldByPeer {
 		/// Expiry at which another process's lease ceases to fence refresh work.
@@ -386,6 +395,13 @@ pub enum RefreshErrorKind {
 	/// The persistent fencing lease was lost while refresh was still running.
 	#[error("persistent refresh lease lost")]
 	LeaseLost,
+	/// The stored generation's refresh was already sent and its outcome is
+	/// unknown, so the grant is not sent again (ADR 0078 S4).
+	#[error("credential refresh outcome is unknown")]
+	OutcomeUnknown {
+		/// Stored generation whose refresh was sent.
+		generation: u64,
+	},
 	/// Persistent peer leases repeatedly expired without publishing.
 	#[error("refresh coordination exhausted")]
 	CoordinationExhausted,
@@ -571,6 +587,7 @@ impl RefreshCoordinator {
 				now,
 				ttl: self.policy.lease_ttl,
 				minimum_generation,
+				rejected_generation: request.rejected.generation,
 			};
 			let acquired = store
 				.try_acquire(&lease_request)
@@ -580,6 +597,12 @@ impl RefreshCoordinator {
 					receipt: Box::new(receipt.clone()),
 				})?;
 			match acquired {
+				RefreshLeaseAcquire::OutcomeUnknown { generation } => {
+					return Err(RefreshError {
+						kind:    RefreshErrorKind::OutcomeUnknown { generation },
+						receipt: Box::new(receipt.clone()),
+					});
+				},
 				RefreshLeaseAcquire::HeldByPeer { expires_at } => {
 					receipt
 						.steps

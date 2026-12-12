@@ -37,7 +37,7 @@ use crate::{
 	id::{AccountId, PrincipalId},
 };
 
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const OAUTH_RENEWABLE_KIND: &str = "oauth-renewable-v1";
 
@@ -328,6 +328,28 @@ pub enum LeaseOutcome {
 		epoch:         u64,
 		/// Expiry in Unix milliseconds.
 		expires_at_ms: u64,
+	},
+}
+
+/// Outcome of one refresh-lease acquisition, which also writes the send marker
+/// (ADR 0078 S4).
+pub(crate) enum RefreshAcquireOutcome {
+	/// Caller acquired the lease. Its send marker was written when the stored
+	/// generation is the rejected one.
+	Acquired(PersistentLease),
+	/// Another process owns an unexpired lease.
+	Held {
+		/// Current opaque owner.
+		owner:         Str,
+		/// Current fencing epoch.
+		epoch:         u64,
+		/// Expiry in Unix milliseconds.
+		expires_at_ms: u64,
+	},
+	/// The stored generation's refresh was already sent; nothing is sent again.
+	OutcomeUnknown {
+		/// Stored generation whose refresh was sent.
+		generation: u64,
 	},
 }
 
@@ -714,6 +736,11 @@ impl CredentialStore {
 				],
 			)?;
 		}
+		// A new generation supersedes any send marker: the spent token it named
+		// is no longer the stored one (ADR 0078 S4).
+		transaction.execute("DELETE FROM refresh_send_markers WHERE account_id = ?1", [write
+			.account_id
+			.as_str()])?;
 		transaction.commit()?;
 		Ok(CredentialMetadata {
 			account_id: write.account_id.to_owned(),
@@ -1222,6 +1249,89 @@ impl CredentialStore {
 		}))
 	}
 
+	/// Acquires the refresh lease and, in the same transaction, writes the send
+	/// marker when the stored generation is the one the caller rejected
+	/// (ADR 0078 S4). A marker for that generation refuses the acquisition: its
+	/// grant was sent and its outcome is unknown.
+	pub(crate) fn try_acquire_refresh_lease(
+		&self,
+		account_id: &AccountId<str>,
+		owner: &str,
+		now: SystemTime,
+		ttl: Duration,
+		rejected_generation: u64,
+	) -> Result<RefreshAcquireOutcome, StoreError> {
+		let now_ms = unix_ms(now)?;
+		let expires_at_ms = now_ms
+			.checked_add(u64::try_from(ttl.as_millis()).map_err(|_| StoreError::InvalidTime)?)
+			.ok_or(StoreError::InvalidTime)?;
+		let mut connection = self.connection();
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+		let stored: u64 = transaction
+			.query_row(
+				"SELECT generation FROM credentials WHERE account_id = ?1",
+				[account_id.as_str()],
+				|row| row.get::<_, u64>(0),
+			)
+			.optional()?
+			.ok_or(StoreError::NotFound)?;
+		let current = transaction
+			.query_row(
+				"SELECT owner, epoch, expires_at_ms FROM leases WHERE account_id = ?1 AND kind = ?2",
+				params![account_id.as_str(), "refresh"],
+				|row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?)),
+			)
+			.optional()?;
+		if let Some((held_owner, epoch, held_until)) = &current
+			&& *held_until > now_ms
+			&& held_owner != owner
+		{
+			return Ok(RefreshAcquireOutcome::Held {
+				owner:         Str::new(held_owner.as_str()),
+				epoch:         *epoch,
+				expires_at_ms: *held_until,
+			});
+		}
+		let marked: Option<u64> = transaction
+			.query_row(
+				"SELECT generation FROM refresh_send_markers WHERE account_id = ?1",
+				[account_id.as_str()],
+				|row| row.get::<_, u64>(0),
+			)
+			.optional()?;
+		if stored == rejected_generation && marked == Some(stored) {
+			return Ok(RefreshAcquireOutcome::OutcomeUnknown { generation: stored });
+		}
+		let epoch = current
+			.map_or(Ok(1), |(_, epoch, _)| epoch.checked_add(1).ok_or(StoreError::CounterExhausted))?;
+		transaction.execute(
+			"INSERT INTO leases (account_id, kind, owner, epoch, expires_at_ms)
+			 VALUES (?1, ?2, ?3, ?4, ?5)
+			 ON CONFLICT(account_id, kind) DO UPDATE SET
+				owner = excluded.owner, epoch = excluded.epoch, expires_at_ms = excluded.expires_at_ms",
+			params![account_id.as_str(), "refresh", owner, epoch, expires_at_ms],
+		)?;
+		if stored == rejected_generation {
+			transaction.execute(
+				"INSERT INTO refresh_send_markers (account_id, generation, owner, epoch, \
+				 written_at_ms)
+				 VALUES (?1, ?2, ?3, ?4, ?5)
+				 ON CONFLICT(account_id) DO UPDATE SET
+					generation = excluded.generation, owner = excluded.owner,
+					epoch = excluded.epoch, written_at_ms = excluded.written_at_ms",
+				params![account_id.as_str(), stored, owner, epoch, now_ms],
+			)?;
+		}
+		transaction.commit()?;
+		Ok(RefreshAcquireOutcome::Acquired(PersistentLease {
+			account_id: account_id.to_owned(),
+			kind: Str::new("refresh"),
+			owner: Str::new(owner),
+			epoch,
+			expires_at_ms,
+		}))
+	}
+
 	/// Renews a still-owned, unexpired lease.
 	pub fn renew_lease(
 		&self,
@@ -1416,16 +1526,16 @@ impl RefreshLeaseStore for CredentialStore {
 	) -> Pin<Box<dyn Future<Output = Result<RefreshLeaseAcquire, RefreshStoreError>> + Send + 'a>> {
 		Box::pin(async move {
 			let outcome = self
-				.try_acquire_lease(
+				.try_acquire_refresh_lease(
 					&request.account,
-					"refresh",
 					request.owner.as_str(),
 					request.now,
 					request.ttl,
+					request.rejected_generation,
 				)
 				.map_err(refresh_store_error)?;
 			match outcome {
-				LeaseOutcome::Acquired(lease) => {
+				RefreshAcquireOutcome::Acquired(lease) => {
 					Ok(RefreshLeaseAcquire::Acquired(PersistentRefreshLease {
 						id:         Str::new(lease.epoch.to_string()),
 						account:    lease.account_id,
@@ -1434,9 +1544,14 @@ impl RefreshLeaseStore for CredentialStore {
 							.map_err(refresh_store_error)?,
 					}))
 				},
-				LeaseOutcome::Held { expires_at_ms, .. } => Ok(RefreshLeaseAcquire::HeldByPeer {
-					expires_at: system_time_from_ms(expires_at_ms).map_err(refresh_store_error)?,
-				}),
+				RefreshAcquireOutcome::Held { expires_at_ms, .. } => {
+					Ok(RefreshLeaseAcquire::HeldByPeer {
+						expires_at: system_time_from_ms(expires_at_ms).map_err(refresh_store_error)?,
+					})
+				},
+				RefreshAcquireOutcome::OutcomeUnknown { generation } => {
+					Ok(RefreshLeaseAcquire::OutcomeUnknown { generation })
+				},
 			}
 		})
 	}
@@ -1647,6 +1762,13 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
 		 );
 		 CREATE INDEX IF NOT EXISTS credentials_principal ON credentials(principal_id);
 		 CREATE INDEX IF NOT EXISTS leases_expiry ON leases(expires_at_ms);
+		 CREATE TABLE IF NOT EXISTS refresh_send_markers (
+			account_id TEXT PRIMARY KEY REFERENCES credentials(account_id) ON DELETE CASCADE,
+			generation INTEGER NOT NULL CHECK(generation > 0),
+			owner TEXT NOT NULL,
+			epoch INTEGER NOT NULL CHECK(epoch > 0),
+			written_at_ms INTEGER NOT NULL
+		 );
 		 CREATE TABLE IF NOT EXISTS credential_reveal_audit (
 			extension TEXT NOT NULL,
 			caller_principal TEXT NOT NULL,
@@ -2460,6 +2582,243 @@ mod tests {
 			})
 			.expect("unchanged envelope");
 		assert_eq!(unchanged_nonce, after.1);
+	}
+
+	fn acquire_refresh(
+		store: &CredentialStore,
+		account: &AccountId<str>,
+		owner: &str,
+		now: SystemTime,
+		rejected_generation: u64,
+	) -> RefreshAcquireOutcome {
+		store
+			.try_acquire_refresh_lease(
+				account,
+				owner,
+				now,
+				Duration::from_secs(30),
+				rejected_generation,
+			)
+			.expect("refresh lease attempt")
+	}
+
+	fn marker_row(
+		store: &CredentialStore,
+		account: &AccountId<str>,
+	) -> Option<(u64, String, u64, u64)> {
+		let connection = store.connection();
+		connection
+			.query_row(
+				"SELECT generation, owner, epoch, written_at_ms FROM refresh_send_markers
+				 WHERE account_id = ?1",
+				[account.as_str()],
+				|row| {
+					Ok((
+						row.get::<_, u64>(0)?,
+						row.get::<_, String>(1)?,
+						row.get::<_, u64>(2)?,
+						row.get::<_, u64>(3)?,
+					))
+				},
+			)
+			.optional()
+			.expect("marker query")
+	}
+
+	fn marker_store(directory: &tempfile::TempDir) -> CredentialStore {
+		CredentialStore::open(directory.path().join("credentials.sqlite"), source("key", KEY_ONE))
+			.expect("open store")
+	}
+
+	#[test]
+	fn refresh_marker_is_written_with_the_lease_it_guards() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		assert_eq!(lease.epoch, 1);
+		assert_eq!(marker_row(&store, &account), Some((1, "owner-a".to_owned(), 1, 100_000)));
+	}
+
+	#[test]
+	fn unresolved_marker_refuses_a_send_after_a_crashed_lease_expires() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		// The leader acquires, sends, and never releases: a crash.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), 1),
+			RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+		));
+		assert_eq!(marker_row(&store, &account).map(|row| row.1), Some("owner-a".to_owned()));
+	}
+
+	#[test]
+	fn marker_survives_a_clean_release_and_a_same_owner_retry() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		assert!(store.release_lease(&lease).expect("release"));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start + Duration::from_secs(1), 1),
+			RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+		));
+		assert!(marker_row(&store, &account).is_some());
+	}
+
+	#[test]
+	fn live_peer_lease_is_held_before_the_marker_is_consulted() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(5), 1),
+			RefreshAcquireOutcome::Held { .. }
+		));
+	}
+
+	#[test]
+	fn fenced_store_clears_the_marker_and_the_next_generation_may_refresh() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let refreshed = boxed_secret(b"refreshed");
+		let stored = store
+			.put_under_lease(
+				CredentialWrite {
+					account_id:          &account,
+					principal_id:        PrincipalId::from_ref("principal"),
+					kind:                "bearer",
+					secret:              &refreshed,
+					expires_at_ms:       None,
+					origin:              CredentialOrigin::Persistent,
+					now_ms:              2,
+					expected_generation: Some(1),
+				},
+				&lease,
+				start + Duration::from_secs(1),
+			)
+			.expect("fenced store");
+		assert_eq!(stored.generation, 2);
+		assert_eq!(marker_row(&store, &account), None);
+		assert!(store.release_lease(&lease).expect("release"));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(2), 2),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+	}
+
+	#[test]
+	fn stale_generation_request_writes_no_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 0),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn new_login_supersedes_the_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(marker_row(&store, &account).is_some());
+		put(&store, &account, b"new-login", 3);
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn logout_cascades_the_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(store.delete(&account).expect("logout"));
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn schema_four_store_gains_the_marker_table_without_losing_rows() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		{
+			let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("open store");
+			put(&store, &account, b"kept-secret", 1);
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch("DROP TABLE refresh_send_markers; PRAGMA user_version = 4;")
+				.expect("simulate schema 4");
+		}
+		let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("migrate");
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", UNIX_EPOCH + Duration::from_secs(1), 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		let version: u32 = Connection::open(&path)
+			.expect("raw database")
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.expect("schema version");
+		assert_eq!(version, SCHEMA_VERSION);
 	}
 
 	#[test]
