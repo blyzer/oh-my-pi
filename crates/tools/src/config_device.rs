@@ -9,18 +9,22 @@
 //! Names containing `credential`, `secret`, `token`, `key`, `password` or
 //! `header` still read as `<redacted>`, except the exact names in
 //! [`NAME_BARRIER_EXEMPT`] while they hold a bool, and every rendered text
-//! passes the caller's redactor. The device writes nothing.
+//! passes the caller's redactor. Reads write nothing. C2 writes go through
+//! [`ConfigDevice::set`] and [`ConfigDevice::reset`] only: the session layer,
+//! for names on [`WRITE_ALLOWED`] that are not archive-flagged. The tool-call
+//! surface stays list-only.
 
 use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use async_stream::stream;
 use futures::Stream;
-use omp_con::{Ctx, Origin, Value, ValueKind, VarView};
+use omp_con::{Ctx, Origin, SetSource, Value, ValueKind, VarFlags, VarView};
 use omp_core::{Str, sf};
 use omp_tool::{
 	Abort, ArgIssue, ArgIssueKind, CommitError, Constraint, Effects, Ev, IncomingParams, ParamError,
 	Part, PromptCaps, Rev, Tool, ToolSpec, ToolTerminal,
 };
+use parking_lot::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +40,15 @@ pub const ALLOWED: &[&str] = &[
 	"cl_display_show_turn_time",
 	"cl_status_line_preset",
 ];
+
+/// The names the device may write (ADR 0058 C2).
+///
+/// Empty on purpose. Every member of [`ALLOWED`] is archive-flagged, and an
+/// archive-flagged name is never device-writable: its session value would join
+/// the user's `config.cfg` at the next `writecfg` (ADR 0058 O7; owner decision
+/// 2026-12-12, option (a)). Growth is by reviewed PR, one non-archive name at a
+/// time.
+pub const WRITE_ALLOWED: &[&str] = &[];
 
 /// Arguments accepted by `config@1`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -76,11 +89,53 @@ pub enum Fault {
 	},
 }
 
+/// A typed device write failure.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+pub enum WriteFault {
+	/// The name is not on [`WRITE_ALLOWED`] or names no setting. Also returned
+	/// for a name that is allowlisted for reads only, so the reply does not
+	/// reveal whether the name exists.
+	#[error("unknown console name `{name}`")]
+	Unknown {
+		/// The name as written.
+		name: Str,
+	},
+	/// The setting is archive-flagged, so its value persists to `config.cfg`.
+	#[error("setting `{name}` is saved to config.cfg and cannot be written through the device")]
+	Persisted {
+		/// The setting name.
+		name: Str,
+	},
+	/// `reset` of a name this device did not write in this session.
+	#[error("setting `{name}` was not written through the device in this session")]
+	NotWritten {
+		/// The setting name.
+		name: Str,
+	},
+	/// The console refused the value: a gate, or a value that does not parse as
+	/// the setting's type.
+	#[error("setting `{name}` refused: {reason}")]
+	Refused {
+		/// The setting name.
+		name:   Str,
+		/// Why the console refused.
+		reason: Str,
+	},
+	/// The write committed, but the setting could not be read back.
+	#[error("setting `{name}` could not be read back")]
+	Unreadable {
+		/// The setting name.
+		name: Str,
+	},
+}
+
 /// The `config` device.
 pub struct ConfigDevice {
-	spec:   ToolSpec,
-	ctx:    Arc<Ctx>,
-	redact: fn(&str) -> String,
+	spec:    ToolSpec,
+	ctx:     Arc<Ctx>,
+	redact:  fn(&str) -> String,
+	/// Names this device wrote in the session; the only names `reset` removes.
+	written: Mutex<Vec<Str>>,
 }
 
 /// The device's stable name, as `dyn` and the device catalog spell it.
@@ -113,7 +168,83 @@ pub fn tool(ctx: Arc<Ctx>, redact: fn(&str) -> String) -> ConfigDevice {
 		},
 		ctx,
 		redact,
+		written: Mutex::new(Vec::new()),
 	}
+}
+
+impl ConfigDevice {
+	/// Sets a [`WRITE_ALLOWED`] setting for this session. Commits to the session
+	/// layer only (`SetSource::Script`, so the console's gates apply), so the
+	/// value never reaches `config.cfg`. Returns the setting's report.
+	pub fn set(&self, name: &str, text: &str) -> Result<Payload, WriteFault> {
+		self.set_over(WRITE_ALLOWED, name, text)
+	}
+
+	/// Removes this device's session write to `name`, so the setting falls back
+	/// to what its archive and default layers hold. Refused for a name this
+	/// device did not write.
+	pub fn reset(&self, name: &str) -> Result<Payload, WriteFault> {
+		let written = self.written.lock().iter().any(|kept| kept.as_str() == name);
+		if !written {
+			return Err(WriteFault::NotWritten { name: Str::new(name) });
+		}
+		let origin = Origin::Script(Str::new_static("console"));
+		self
+			.ctx
+			.unset(name, &origin)
+			.map_err(|error| refused(name, error))?;
+		self.written.lock().retain(|kept| kept.as_str() != name);
+		self.report(name)
+	}
+
+	/// [`Self::set`] over an explicit allowlist, so a test can put a non-archive
+	/// test setting behind the write path.
+	fn set_over(&self, allowed: &[&str], name: &str, text: &str) -> Result<Payload, WriteFault> {
+		let unknown = || WriteFault::Unknown { name: Str::new(name) };
+		if !allowed.contains(&name) {
+			return Err(unknown());
+		}
+		let var = self
+			.ctx
+			.vars()
+			.find(|var| var.name == name)
+			.ok_or_else(unknown)?;
+		if var.flags.contains(VarFlags::ARCHIVE) {
+			return Err(WriteFault::Persisted { name: Str::new(name) });
+		}
+		let value = self
+			.ctx
+			.parse_value(name, text)
+			.map_err(|error| refused(name, error))?;
+		self
+			.ctx
+			.set_value(name, value, SetSource::Script)
+			.map_err(|error| refused(name, error))?;
+		let mut written = self.written.lock();
+		if !written.iter().any(|kept| kept.as_str() == name) {
+			written.push(Str::new(name));
+		}
+		drop(written);
+		self.report(name)
+	}
+
+	/// The setting's report after a write, redacted like a read.
+	fn report(&self, name: &str) -> Result<Payload, WriteFault> {
+		let unknown = || WriteFault::Unknown { name: Str::new(name) };
+		let var = self
+			.ctx
+			.vars()
+			.find(|var| var.name == name)
+			.ok_or_else(unknown)?;
+		setting_report(&self.ctx, &var, self.redact)
+			.map(|text| Payload { text: Str::new(text) })
+			.map_err(|_| WriteFault::Unreadable { name: Str::new(name) })
+	}
+}
+
+/// Maps a console refusal to the device's typed fault.
+fn refused(name: &str, error: impl std::fmt::Display) -> WriteFault {
+	WriteFault::Refused { name: Str::new(name), reason: Str::new(error.to_string()) }
 }
 
 impl Tool for ConfigDevice {
@@ -334,10 +465,10 @@ fn protocol_issue(message: Str) -> ArgIssue {
 mod tests {
 	use std::sync::Arc;
 
-	use omp_con::{Ctx, DynamicVarSpec, Kv, SetSource, Value, VarFlags};
+	use omp_con::{Ctx, DumpOptions, DynamicVarSpec, Kv, Origin, SetSource, Value, VarFlags};
 	use omp_core::{Str, sf};
 
-	use super::{Fault, render, render_with};
+	use super::{Fault, WriteFault, render, render_with};
 
 	const SECRET: &str = "hunter2-do-not-print";
 	/// Token-shaped: a GitHub personal access token prefix and 36 characters.
@@ -547,5 +678,167 @@ mod tests {
 		.expect("read same name as str");
 		assert!(!report.contains(SECRET), "report: {report}");
 		assert!(report.contains("value: <redacted>"), "report: {report}");
+	}
+
+	fn archive_str_var(ctx: &Ctx, name: &str, default: &str) {
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new(name),
+			desc:    sf!("a saved user preference"),
+			ty:      <Str as omp_con::ConType>::SPEC,
+			flags:   VarFlags::ARCHIVE,
+			default: Value::Str(Str::new(default)),
+			meta:    Arc::from([]),
+		})
+		.expect("register archive test variable");
+	}
+
+	/// A session as it starts: a saved preference, and a non-archive setting the
+	/// device may write.
+	fn session() -> Ctx {
+		let ctx = Ctx::new();
+		archive_str_var(&ctx, "cl_test_saved", "default");
+		bool_var(&ctx, "cl_test_device");
+		ctx
+	}
+
+	/// Loads `text` as the user's `config.cfg`, as a session does at start.
+	fn load_config(ctx: &Ctx, text: &str) {
+		ctx.exec_configs(&|name: &str| Ok((name == "config.cfg").then(|| Str::new(text))), None)
+			.expect("load config.cfg");
+	}
+
+	/// The text `writecfg` persists: the options of `Ctx::write_cfg`.
+	fn writecfg_text(ctx: &Ctx) -> String {
+		ctx.dump_with_options(DumpOptions {
+			include_archived_defaults: true,
+			include_session_defaults: true,
+			..DumpOptions::default()
+		})
+		.as_str()
+		.to_owned()
+	}
+
+	#[test]
+	fn a_device_write_lands_in_the_session_layer() {
+		let ctx = Arc::new(session());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		device
+			.set_over(&["cl_test_device"], "cl_test_device", "true")
+			.expect("device write");
+		assert_eq!(ctx.value("cl_test_device").expect("read back"), Value::Bool(true));
+		assert_eq!(ctx.value_origin("cl_test_device").expect("origin"), Origin::Session);
+	}
+
+	#[test]
+	fn writecfg_leaves_the_device_write_out_and_keeps_the_saved_preference() {
+		let ctx = Arc::new(session());
+		load_config(&ctx, "cl_test_saved nerd\n");
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		device
+			.set_over(&["cl_test_device"], "cl_test_device", "true")
+			.expect("device write");
+		let saved = writecfg_text(&ctx);
+		assert!(!saved.contains("cl_test_device"), "device write persisted: {saved}");
+		assert!(
+			saved.lines().any(|line| line.starts_with("cl_test_saved ")),
+			"saved preference lost: {saved}"
+		);
+	}
+
+	#[test]
+	fn a_new_session_does_not_restore_the_device_write() {
+		let ctx = Arc::new(session());
+		load_config(&ctx, "cl_test_saved nerd\n");
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		device
+			.set_over(&["cl_test_device"], "cl_test_device", "true")
+			.expect("device write");
+		let restarted = session();
+		load_config(&restarted, &writecfg_text(&ctx));
+		assert_eq!(restarted.value("cl_test_device").expect("device setting"), Value::Bool(false));
+		assert_eq!(
+			restarted.value("cl_test_saved").expect("saved preference"),
+			Value::Str(Str::new("nerd"))
+		);
+	}
+
+	#[test]
+	fn reset_restores_the_saved_value_and_removes_only_the_device_write() {
+		let ctx = Arc::new(session());
+		load_config(&ctx, "cl_test_device true\n");
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		device
+			.set_over(&["cl_test_device"], "cl_test_device", "false")
+			.expect("device write");
+		assert_eq!(ctx.value("cl_test_device").expect("written"), Value::Bool(false));
+		device.reset("cl_test_device").expect("reset own write");
+		assert_eq!(ctx.value("cl_test_device").expect("restored"), Value::Bool(true));
+		assert_eq!(ctx.value_origin("cl_test_device").expect("origin"), Origin::Archive);
+	}
+
+	#[test]
+	fn reset_refuses_a_name_the_device_did_not_write() {
+		let ctx = Arc::new(session());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		ctx.set_value("cl_test_device", Value::Bool(true), SetSource::Code)
+			.expect("host write");
+		assert_eq!(
+			device.reset("cl_test_device"),
+			Err(WriteFault::NotWritten { name: Str::new("cl_test_device") })
+		);
+		assert_eq!(ctx.value("cl_test_device").expect("host value"), Value::Bool(true));
+	}
+
+	#[test]
+	fn the_device_refuses_every_name_outside_its_write_allowlist() {
+		let ctx = Arc::new(Ctx::new());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		for name in [
+			"sv_cheats",
+			"sv_sandbox_allow_domains",
+			"sv_approval_mode",
+			"sv_exec_remote_endpoint",
+			"sv_browser_cdp_url",
+			"cl_status_line_preset",
+			"no_such_setting",
+		] {
+			assert_eq!(
+				device.set(name, "true"),
+				Err(WriteFault::Unknown { name: Str::new(name) }),
+				"{name}"
+			);
+		}
+	}
+
+	#[test]
+	fn an_archive_flagged_name_is_never_device_writable() {
+		let ctx = Arc::new(session());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		assert_eq!(
+			device.set_over(&["cl_test_saved"], "cl_test_saved", "other"),
+			Err(WriteFault::Persisted { name: Str::new("cl_test_saved") })
+		);
+		assert_eq!(ctx.value("cl_test_saved").expect("saved"), Value::Str(Str::new("default")));
+	}
+
+	#[test]
+	fn a_value_the_setting_type_refuses_is_not_written() {
+		let ctx = Arc::new(session());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		let refused = device.set_over(&["cl_test_device"], "cl_test_device", "maybe");
+		assert!(matches!(refused, Err(WriteFault::Refused { .. })), "{refused:?}");
+		assert_eq!(ctx.value("cl_test_device").expect("unchanged"), Value::Bool(false));
+	}
+
+	#[test]
+	fn a_write_reply_redacts_a_credential_like_name() {
+		let ctx = Arc::new(Ctx::new());
+		bool_var(&ctx, "cl_test_token");
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		let reply = device
+			.set_over(&["cl_test_token"], "cl_test_token", "true")
+			.expect("device write");
+		assert!(reply.text.as_str().contains("value: <redacted>"), "reply: {}", reply.text.as_str());
+		assert_eq!(ctx.value("cl_test_token").expect("written"), Value::Bool(true));
 	}
 }
