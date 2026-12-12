@@ -4,7 +4,7 @@ Back to the [index](../README.md). Cards: [`05b`](../05b-authentication-and-cred
 
 ## A. Current: lazy refresh, two OMP processes sharing one data directory
 
-Status: CURRENT, verified at 85d219ae7f
+Status: CURRENT, verified at 85d219ae7f (the owner is since replaced by ADR 0078 S1, `909d3e3f48`, unmerged; the body below is the pre-S1 record)
 
 ```mermaid
 sequenceDiagram
@@ -45,7 +45,7 @@ Inside one process: static FLIGHTS map dedups callers per account (no duplicate 
 ```
 
 Evidence:
-- `crates/driver/src/registry.rs:1381` `RefreshCoordinator::new("omp-auth-refresh", ...)`.
+- `crates/driver/src/registry.rs:1381` `RefreshCoordinator::new("omp-auth-refresh", ...)` (pre-S1; replaced by `process_refresh_owner()` in `909d3e3f48`).
 - `crates/ai/src/auth/store.rs:1196-1213` `try_acquire_lease` (`held_owner != owner` before `Held`; epoch increment).
 - `crates/ai/src/auth/store.rs:591-630` `put_inner` (owner, epoch and expiry re-checked; `LeaseLost`).
 - `crates/ai/src/account/refresh.rs:381` `FLIGHTS`; `:458-509` `refresh`.

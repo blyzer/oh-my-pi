@@ -1,6 +1,6 @@
 # 0078. Credential refresh has a per-process owner, and in-process subagents share the parent auth stack
 
-Status: proposed (draft written by the gateway-capabilities research); the owner approved O1 on 2026-12-03, O2 is open; four slices defined 2026-12-03 (S1 to S4), none authorized or started, S3 waits on O2 and S4 on its marker format
+Status: proposed (draft written by the gateway-capabilities research); the owner approved O1 on 2026-12-03, O2 is open; four slices defined 2026-12-03 (S1 to S4), S1 is started on `feat/adr0078-s1-owner-token` (not merged, see TASKS.md); S2 to S4 are not authorized or started; S3 waits on O2 and S4 on its marker format
 Date: 2026-11-28
 Area: inference
 
@@ -127,7 +127,7 @@ This record is Proposed and O2 is open, so it does not authorize production chan
 
 Status: Not started. The four slices are defined and no code or test exists for any of them. Verified 2026-12-03 by reading `origin/omp2` at `666dce2412`; nothing was built or run.
 
-- **Owner.** The production coordinator is built with the literal `"omp-auth-refresh"` (`crates/driver/src/registry.rs:1386`, in `production_assembly_with_catalog`). Every other `RefreshCoordinator::new` found is in a test module (`crates/ai/tests/account.rs`, `crates/ai/tests/conformance.rs`, `manager.rs:3219,3679`, `oauth.rs:2592`, `provider/builtin.rs:5353`). The fence itself is tested at store level with different owners (`crates/ai/src/auth/store.rs:2288-2313`); production never passes one. A same-owner caller re-acquires the lease and bumps the epoch (`store.rs:1196-1215`).
+- **Owner.** Before S1 the production coordinator was built with the literal `"omp-auth-refresh"` (`crates/driver/src/registry.rs:1386`, in `production_assembly_with_catalog`). S1 replaces it with a per-process owner on `feat/adr0078-s1-owner-token` (`909d3e3f48`, not merged). Every other `RefreshCoordinator::new` found is in a test module (`crates/ai/tests/account.rs`, `crates/ai/tests/conformance.rs`, `manager.rs:3219,3679`, `oauth.rs:2592`, `provider/builtin.rs:5353`). The fence itself is tested at store level with different owners (`crates/ai/src/auth/store.rs:2288-2313`); production never passed one before S1. A same-owner caller re-acquires the lease and bumps the epoch (`store.rs:1196-1215`).
 - **Children.** `PreparedChild::kernel_options` sets no stack and no provider or key (`crates/driver/src/subagent/spawn.rs:726-740`), so `compose_kernel` takes the `None` arm and builds a stack per child (`kernel.rs:2791`). The pool hydrates once (`crates/ai/src/account/pool.rs:385-396`). `FLIGHTS` already dedupes a same-account refresh within a process (`refresh.rs:381`).
 - **Failure rule.** The extension branch disables on every error and emits `credential_disabled` (`manager.rs:1555-1562`); the built-in branch returns the error and leaves the account enabled (`:1658`). The provider code is dropped at `refresh_oauth_operation` (`oauth.rs:1596-1607`).
 - **Marker.** None. `SCHEMA_VERSION` is 4 (`store.rs:40`); the `leases` table has no marker column (`store.rs:1640-1647`). `OAuthTransportError` is a unit struct (`crates/oauth/src/http.rs:113`).
