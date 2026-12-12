@@ -12,12 +12,14 @@
 //! `ratchet.ts` at `c308970263`; the tests pin them with golden vectors
 //! produced by running the upstream functions.
 
+mod digest;
 mod gate;
 mod prng;
 mod rows;
 mod split;
 mod stats;
 
+pub use digest::{FileEntry, PlanInput, PriceOverride, files_digest, plan_digest};
 pub use gate::{
 	Best, DEFAULT_PLATEAU, Decision, FlowState, GateError, GateOutcome, Goal, PlanError, Progress,
 	Reason, Round, SplitDeltas, Stop, Variant, VariantData, VariantError, Warning,
