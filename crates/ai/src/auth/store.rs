@@ -1821,6 +1821,7 @@ impl Clone for CredentialStore {
 		Self {
 			path:       self.path.clone(),
 			keys:       Arc::clone(&self.keys),
+			options:    self.options,
 			connection: Arc::clone(&self.connection),
 		}
 	}
