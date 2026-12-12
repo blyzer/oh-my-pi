@@ -93,6 +93,7 @@ Precondition whatever O2 answers: after `refresh_oauth_operation` the provider c
 These are design questions the slices cannot start without; the owner may not need to rule on them. None is an O-question yet.
 
 - **Q1. The marker format and where it lives (S4).** See "What the marker must record". Includes whether the migration is gated.
+  - **Answered 2026-12-12 (owner).** The marker is a row in a new `refresh_send_markers` table of `credentials.db`, committed in the same transaction that acquires the refresh lease. It is resolved only by a validated new-token store under the same fence, a new login, or a logout or delete. The migration is additive and ungated. The design, what follows from it and what it leaves open are under "S4 design (owner answer to Q1, 2026-12-12)".
 - **Q2. A network cut after the send (S3 and S4).** The same failure is "transport, do not disable" under Decision 3 and "result unknown, do not resend" under Decision 4. See "What a user will notice". The transport reports no difference between "never sent" and "sent, reply lost".
   - **Answered 2026-12-12 (owner).** A cut after the send is reported as a typed "outcome unknown, re-login may be needed" failure. The account stays enabled and the grant is never resent. S3 keeps the account enabled; the never-resend half is S4's marker.
 - **Q3. How the extension path learns a terminal answer (S3).** ADR 0018 Decision 4 lets an extension contribute `provider_refresh` as a cold-path hook and nothing else. The hook's failure carries no provider code today (`oauth.rs:805-808`). Until a typed channel exists the rule can only keep extension accounts enabled, which is a change from today, where they are disabled on any error.
@@ -103,6 +104,23 @@ These are design questions the slices cannot start without; the owner may not ne
   - **Answered 2026-12-12 (owner): B.** Forward child `credential_disabled` events to the parent observer, preserving child identity and account attribution, without exposing credentials. Test delivery, deduplication and observer shutdown.
 - **Q6. A parent that has an override (S2).** Children are built with no provider and no key (`spawn.rs:762-775` on `aaba3fe568`), so a child does not use the parent's invocation key today (`kernel.rs:2876-2883`). Sharing the parent's stack would give it that key, since the key is passed into the assembly (`registry.rs:1208-1218`; its use inside `production_assembly_with_catalog` was not traced). Decision 2 words the rule about children that have overrides, not parents.
   - **Answered 2026-12-12 (owner): B.** Do not inherit provider or key overrides by default. Allow explicit authorized propagation through the child spec. Persist only a safe credential reference or redacted metadata, never the key.
+
+### S4 design (owner answer to Q1, 2026-12-12)
+
+The owner answered Q1 on 2026-12-12. The answer fixes the marker's place and its rules; the code follows it.
+
+- **Where and what.** A new table `refresh_send_markers` in `credentials.db`, created by an additive migration (`SCHEMA_VERSION` 4 to 5). One row per account: the generation whose stored refresh token was sent, the owner token and lease epoch that wrote it, and the write time in Unix milliseconds. It holds no credential material.
+- **When it is written.** In the same transaction that acquires the refresh lease, before any grant is sent. Built-in, custom and extension-hook refreshes all take that acquisition (`RefreshCoordinator::run_leader`, then `RefreshLeaseStore::try_acquire`), so the marker exists before the grant leaves OMP on every path.
+- **What it blocks.** While a marker exists for the account and its stored generation, no refresh is sent. The attempt returns the typed `refresh_outcome_unknown` failure and leaves the lease alone. The account stays enabled (Q2).
+- **What clears it.** Only a new generation written under its fence: a validated new-token store with a matching fencing token, a new login, or a logout or delete (the foreign-key cascade). Lease release, lease expiry, cancellation, a provider's answer and elapsed time do not clear it.
+- **Fencing.** A marker applies only to the generation it names. A request for a stale generation writes no marker and sends nothing, because the existing generation check fails it before the grant.
+
+Consequences to read before merging:
+
+- A crash after the lease is acquired and before the grant is sent cannot be told apart from a crash after the send. Crash point 1 therefore changes from "a peer sends once after lease expiry" to "the account reports outcome unknown". The S1 test `leader_killed_before_send_peer_takes_over_after_lease_expiry` must expect the refusal once S4 lands.
+- The marker has no outcome column. A provider's rejection, a retryable answer (408, 429, 5xx), a transport failure and a cancellation all leave it in place, because the transport cannot say whether bytes left (`crates/oauth/src/http.rs:109-113`). An account whose refresh failed in any of those ways then needs a new login, and nothing lapses the marker. This follows from the answer as written and is wider than the crash case; the owner should confirm it.
+- The slice table's Flag column says "default-off convar for enforcement". The answer above does not carry a convar, so none is added. Confirm before merge.
+- A binary built before this change refuses `credentials.db` once it is migrated (`NewerSchema`, `store.rs:1614-1616`). Not observed.
 
 ## What a user will notice
 
