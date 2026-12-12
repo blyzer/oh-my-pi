@@ -3,7 +3,10 @@
 use std::{fs, sync::Arc};
 
 use miette::{IntoDiagnostic as _, Result, miette};
-use omp_cache::telemetry_cache::{IssueDeleteSelector, IssueInventoryFilter, TelemetryIndex};
+use omp_cache::{
+	autoqa_labels::{AutoQaLabel, ReportText, classify},
+	telemetry_cache::{IssueDeleteSelector, IssueFinding, IssueInventoryFilter, TelemetryIndex},
+};
 use omp_envd::forge_url::ForgeCredentialBridge;
 use serde_json::json;
 
@@ -49,6 +52,7 @@ fn list(index: &TelemetryIndex, args: &GrievancesArgs) -> Result<()> {
 		let rows = findings
 			.iter()
 			.map(|finding| {
+				let (report, label) = advisory_report(finding);
 				json!({
 					"id": finding.issue.id,
 					"session": finding.issue.session_id,
@@ -56,7 +60,8 @@ fn list(index: &TelemetryIndex, args: &GrievancesArgs) -> Result<()> {
 					"revision": finding.issue.rev,
 					"createdAtMs": finding.issue.created_at_ms,
 					"uploaded": finding.issue.remote_ack.is_some(),
-					"report": omp_observability::autoqa::project_payload(&finding.payload),
+					"report": report,
+					"label": label.map(AutoQaLabel::as_str),
 				})
 			})
 			.collect::<Vec<_>>();
@@ -68,9 +73,13 @@ fn list(index: &TelemetryIndex, args: &GrievancesArgs) -> Result<()> {
 		return Ok(());
 	}
 	for finding in &findings {
+		let (report, label) = advisory_report(finding);
 		let revision = finding.issue.rev.as_deref().unwrap_or("unknown");
 		println!("#{} {} (rev {revision})", finding.issue.id, finding.issue.device);
-		println!("  {}", omp_observability::autoqa::project_payload(&finding.payload));
+		if let Some(label) = label {
+			println!("  label: {}", label.as_str());
+		}
+		println!("  {report}");
 		println!();
 	}
 	if let Some(tool) = args.tool.as_deref() {
@@ -79,6 +88,15 @@ fn list(index: &TelemetryIndex, args: &GrievancesArgs) -> Result<()> {
 		println!("Showing {} most recent", findings.len());
 	}
 	Ok(())
+}
+
+/// Projects a stored report and its advisory ADR 0029 label. The label
+/// annotates the row; the report is returned whichever label it gets.
+fn advisory_report(finding: &IssueFinding) -> (serde_json::Value, Option<AutoQaLabel>) {
+	let report = omp_observability::autoqa::project_payload(&finding.payload);
+	let text = report.to_string();
+	let row = ReportText { tool: &finding.issue.device, report: &text };
+	(report, classify(&row))
 }
 
 fn clean(index: &TelemetryIndex, args: &GrievancesArgs) -> Result<()> {

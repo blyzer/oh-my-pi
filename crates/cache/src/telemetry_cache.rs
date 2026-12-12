@@ -802,6 +802,38 @@ mod tests {
 		assert_eq!(index.append("s", "turn_start", 1, b"one").unwrap(), TelemetryWatermark(0));
 		assert_eq!(index.watermark(), TelemetryWatermark(7));
 	}
+	#[test]
+	fn advisory_labels_annotate_without_removing_reports() {
+		let temporary = tempdir().unwrap();
+		let index =
+			TelemetryIndex::open(temporary.path(), &temporary.path().join("telemetry.sqlite"))
+				.unwrap();
+		// The issue id becomes the report text, so each row carries a known token.
+		store_test_issue(&index, "E_NOT_FOUND", "s", "bash", 10);
+		store_test_issue(&index, "Unknown flag", "s", "bash", 11);
+		store_test_issue(&index, "docs promised a flag the tool ignores", "s", "bash", 12);
+
+		let rows = index
+			.issue_inventory(&IssueInventoryFilter { device: None, limit: 20 })
+			.unwrap();
+		// Advisory: classification happens on read and removes nothing.
+		assert_eq!(rows.len(), 3);
+		let label_of = |id: &str| {
+			let row = rows.iter().find(|row| row.issue.id == id).unwrap();
+			let report = String::from_utf8_lossy(&row.payload);
+			crate::autoqa_labels::classify(&crate::autoqa_labels::ReportText {
+				tool:   &row.issue.device,
+				report: &report,
+			})
+		};
+		assert_eq!(label_of("E_NOT_FOUND"), Some(crate::autoqa_labels::AutoQaLabel::KeptHarness));
+		assert_eq!(
+			label_of("Unknown flag"),
+			Some(crate::autoqa_labels::AutoQaLabel::SuspectExternal)
+		);
+		assert_eq!(label_of("docs promised a flag the tool ignores"), None);
+	}
+
 	fn store_test_issue(
 		index: &TelemetryIndex,
 		id: &'static str,
