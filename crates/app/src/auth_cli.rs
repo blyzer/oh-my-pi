@@ -61,7 +61,7 @@ pub async fn run(database: PathBuf, command: AuthCommand) -> miette::Result<()> 
 	if let AuthCommand::Rename { account, name, .. } = &command {
 		return rename(&database, account, name.as_deref());
 	}
-	let store = omp_driver::registry::open_credential_store(&database).into_diagnostic()?;
+	let store = crate::open_process_credential_store(&database)?;
 	if let AuthCommand::Audit { provider, extension, limit, json } = &command {
 		let entries = store
 			.credential_audit(provider.as_deref(), extension.as_deref(), *limit)

@@ -145,6 +145,23 @@ pub fn process_ctx(project_root: &Path) -> Result<omp_con::Ctx> {
 	process_ctx_with(project_root, omp_con::Ctx::builder())
 }
 
+/// The process console for the current working directory, as [`process_ctx`]
+/// resolves it.
+pub fn current_process_ctx() -> Result<omp_con::Ctx> {
+	let cwd = std::env::current_dir().into_diagnostic()?;
+	process_ctx(&cwd)
+}
+
+/// Opens the credential store under the process console, so that
+/// `sv_auth_refresh_send_marker` governs every refresh this process sends (ADR
+/// 0078 S4). Production openers go through here, not the default policy.
+pub fn open_process_credential_store(
+	database: impl AsRef<Path>,
+) -> Result<std::sync::Arc<omp_ai::auth::CredentialStore>> {
+	let ctx = current_process_ctx()?;
+	omp_driver::registry::open_credential_store_from_con(database, &ctx).into_diagnostic()
+}
+
 /// [`process_ctx`] over a caller-prepared builder (reply sink, user objects).
 ///
 /// The [`omp_driver::cfg::CfgFiles`] resolver stays installed as the

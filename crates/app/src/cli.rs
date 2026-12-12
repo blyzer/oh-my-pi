@@ -3957,8 +3957,7 @@ async fn serve(args: ServeArgs) -> miette::Result<()> {
 
 async fn infer(args: InferArgs) -> miette::Result<()> {
 	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
-	let store = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let store = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let registry = omp_driver::registry::production_registry(&data_dir, store)
 		.await
 		.into_diagnostic()?;

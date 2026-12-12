@@ -1066,8 +1066,9 @@ pub async fn production_registry_from_con(
 /// credential and account stores.
 pub async fn production_usage_manager(
 	data_dir: &Path,
+	ctx: &omp_con::Ctx,
 ) -> Result<ConsoleUsageManager, RegistryError> {
-	let credential_store = open_credential_store(data_dir.join("credentials.db"))?;
+	let credential_store = open_credential_store_from_con(data_dir.join("credentials.db"), ctx)?;
 	production_assembly(data_dir, credential_store)
 		.await
 		.map(|assembly| assembly.usage_manager)
@@ -1076,9 +1077,10 @@ pub async fn production_usage_manager(
 /// Redeems one saved Codex reset for an exact durable account.
 pub async fn redeem_codex_reset(
 	data_dir: &Path,
+	ctx: &omp_con::Ctx,
 	account: &AccountId<str>,
 ) -> Result<Option<bool>, RegistryError> {
-	let Some(service) = production_codex_redemption(data_dir)? else {
+	let Some(service) = production_codex_redemption(data_dir, ctx)? else {
 		return Ok(None);
 	};
 	Ok(Some(
@@ -1088,9 +1090,12 @@ pub async fn redeem_codex_reset(
 	))
 }
 
-fn production_codex_redemption(data_dir: &Path) -> Result<Option<CodexRedemption>, RegistryError> {
+fn production_codex_redemption(
+	data_dir: &Path,
+	ctx: &omp_con::Ctx,
+) -> Result<Option<CodexRedemption>, RegistryError> {
 	let catalog = snapshot::Catalog::try_embedded().map_err(RegistryError::Catalog)?;
-	let credential_store = open_credential_store(data_dir.join("credentials.db"))?;
+	let credential_store = open_credential_store_from_con(data_dir.join("credentials.db"), ctx)?;
 	let stored = Arc::new(auth_backend::combined_authority(credential_store));
 	let credentials = CredentialBroker::system(catalog, CredentialBrokerEngines {
 		stored: Some(stored),
@@ -2048,6 +2053,37 @@ mod tests {
 			.expect("send marker convar");
 		assert!(credential_store_options(&on).refresh_send_marker);
 		assert_eq!(open(&on), (5, 1), "on migrates to schema 5 and creates the marker table");
+	}
+
+	/// Production openers take the caller's console, so the usage manager opens
+	/// the store under the policy it is given: with the convar on it creates the
+	/// marker table, and with it off it does not (ADR 0078 S4).
+	#[tokio::test]
+	async fn production_usage_manager_opens_the_store_under_the_given_policy() {
+		let marker_table = |path: &Path| -> u32 {
+			rusqlite::Connection::open(path)
+				.expect("inspect store")
+				.query_row(
+					"SELECT COUNT(*) FROM sqlite_master WHERE name = 'refresh_send_markers'",
+					[],
+					|row| row.get(0),
+				)
+				.expect("marker table count")
+		};
+		let on = omp_con::Ctx::new();
+		SV_AUTH_REFRESH_SEND_MARKER
+			.set(&on, true)
+			.expect("send marker convar");
+		let enabled = tempfile::tempdir().expect("data dir");
+		production_usage_manager(enabled.path(), &on)
+			.await
+			.expect("usage manager under the convar on");
+		assert_eq!(marker_table(&enabled.path().join("credentials.db")), 1);
+		let disabled = tempfile::tempdir().expect("data dir");
+		production_usage_manager(disabled.path(), &omp_con::Ctx::new())
+			.await
+			.expect("usage manager under the default policy");
+		assert_eq!(marker_table(&disabled.path().join("credentials.db")), 0);
 	}
 
 	#[test]

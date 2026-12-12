@@ -20,12 +20,10 @@ use crate::cli::TokenArgs;
 /// Lists or prints one provider credential after durable reveal auditing.
 pub(crate) async fn run(args: TokenArgs) -> miette::Result<()> {
 	let data = omp_core::dirs::data_dir(None).into_diagnostic()?;
-	let store = omp_driver::registry::open_credential_store(data.join("credentials.db"))
-		.into_diagnostic()
-		.wrap_err(
-			"credential storage could not be unlocked; unattended callers may set \
-			 OMP_LLM_KEY_SOURCE=local-file for the owner-only local encrypted store",
-		)?;
+	let store = crate::open_process_credential_store(data.join("credentials.db")).wrap_err(
+		"credential storage could not be unlocked; unattended callers may set \
+		 OMP_LLM_KEY_SOURCE=local-file for the owner-only local encrypted store",
+	)?;
 	let (_registry, auth) = omp_driver::registry::production_rpc_registry(&data, store.clone())
 		.await
 		.into_diagnostic()

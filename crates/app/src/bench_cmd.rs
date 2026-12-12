@@ -246,8 +246,7 @@ struct BenchReport {
 pub async fn run(args: BenchArgs) -> miette::Result<()> {
 	let config = BenchConfig::resolve(&args)?;
 	let data_dir = omp_core::dirs::data_dir(args.data_dir).into_diagnostic()?;
-	let store = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let store = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let registry = omp_driver::registry::production_registry(&data_dir, store)
 		.await
 		.into_diagnostic()?;

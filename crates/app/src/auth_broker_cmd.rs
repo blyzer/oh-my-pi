@@ -272,8 +272,7 @@ fn import(
 		return Ok(());
 	}
 
-	let credentials = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let credentials = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let state = AccountStateStore::open(data_dir.join("credentials.db")).into_diagnostic()?;
 	let imported_at = SystemTime::now();
 	for plan in plans {
@@ -489,8 +488,7 @@ fn resolve_cli_proxy_provider(
 }
 
 fn migrate(data_dir: &Path, dry_run: bool) -> miette::Result<()> {
-	let store = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let store = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let count = if dry_run {
 		store.list_metadata().into_diagnostic()?.len()
 	} else {
@@ -501,8 +499,7 @@ fn migrate(data_dir: &Path, dry_run: bool) -> miette::Result<()> {
 }
 
 fn status(data_dir: &Path) -> miette::Result<()> {
-	let store = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let store = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let accounts = store.list_metadata().into_diagnostic()?.len();
 	let token = data_dir.join("auth-broker.token").is_file();
 	println!(

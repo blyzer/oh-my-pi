@@ -57,8 +57,7 @@ async fn composed_catalog(
 async fn refresh() -> miette::Result<()> {
 	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
 	fs::create_dir_all(&data_dir).into_diagnostic()?;
-	let credentials = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let credentials = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let registry = omp_driver::registry::production_registry(&data_dir, credentials.clone())
 		.await
 		.into_diagnostic()?;
