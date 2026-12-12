@@ -33,7 +33,7 @@ use omp_ai::{
 		FileCredentialKeySource, FileKeyError, GithubCopilotShaper, KeyError, KeySource,
 		OAuthCustomDispatcher, OAuthLoginEngine, OAuthLoginEngineError, OsCredentialKeySource,
 		ProviderShaper, RefreshingCredentialSource, SecretLoginEngine, SecretLoginEngineError,
-		StoreError, StoredOAuthRefreshEngine, SystemOAuthClock, SystemOAuthHttpClient,
+		StoreError, StoreOptions, StoredOAuthRefreshEngine, SystemOAuthClock, SystemOAuthHttpClient,
 		UnavailableKeySource, oauth::OAuthCustomDispatchError,
 	},
 	call::AuthMethod,
@@ -118,6 +118,15 @@ omp_con::var! {
 	/// Encryption-key source for the durable credential database.
 	pub static SV_CREDENTIAL_KEY_SOURCE = sv_credential_key_source: CredentialKeySourceSetting {
 		default: CredentialKeySourceSetting::Auto,
+		flags: archive,
+	};
+}
+
+omp_con::var! {
+	/// Writes a refresh send marker and migrates the credential store to schema 5
+	/// (ADR 0078 S4). Off: no new marker, no migration; existing markers still block.
+	pub static SV_AUTH_REFRESH_SEND_MARKER = sv_auth_refresh_send_marker: bool {
+		default: false,
 		flags: archive,
 	};
 }
@@ -286,30 +295,35 @@ pub fn open_credential_store_from_con(
 	database: impl AsRef<Path>,
 	ctx: &omp_con::Ctx,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
-	open_credential_store_with_mode(database.as_ref(), credential_key_mode(ctx))
+	let options = StoreOptions { refresh_send_marker: SV_AUTH_REFRESH_SEND_MARKER.get(ctx) };
+	open_credential_store_with_mode(database.as_ref(), credential_key_mode(ctx), options)
 }
 
 fn open_credential_store_with_mode(
 	database: &Path,
 	mode: CredentialKeyMode,
+	options: StoreOptions,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
 	match mode {
-		CredentialKeyMode::Unavailable => {
-			open_credential_store_with_key_source(database, Arc::new(UnavailableKeySource))
-		},
-		CredentialKeyMode::LocalFile => open_local_file_credential_store(database.as_ref()),
+		CredentialKeyMode::Unavailable => open_credential_store_with_key_source_and_options(
+			database,
+			Arc::new(UnavailableKeySource),
+			options,
+		),
+		CredentialKeyMode::LocalFile => open_local_file_credential_store(database.as_ref(), options),
 		CredentialKeyMode::OsKeychain => {
 			let key_source = OsCredentialKeySource::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
 			if key_source.active_key().is_err() {
 				key_source.rotate()?;
 			}
-			open_credential_store_with_key_source(database, Arc::new(key_source))
+			open_credential_store_with_key_source_and_options(database, Arc::new(key_source), options)
 		},
 	}
 }
 
 fn open_local_file_credential_store(
 	database: &Path,
+	options: StoreOptions,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
 	let file = FileCredentialKeySource::open(database.with_extension("key"))?;
 	#[cfg(target_os = "macos")]
@@ -323,13 +337,14 @@ fn open_local_file_credential_store(
 			file,
 			OsCredentialKeySource::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT),
 		);
-		let store = open_credential_store_with_key_source(database, Arc::new(source))?;
+		let store =
+			open_credential_store_with_key_source_and_options(database, Arc::new(source), options)?;
 		store.rotate_keys()?;
 		Ok(store)
 	}
 	#[cfg(not(target_os = "macos"))]
 	{
-		open_credential_store_with_key_source(database, Arc::new(file))
+		open_credential_store_with_key_source_and_options(database, Arc::new(file), options)
 	}
 }
 
@@ -339,7 +354,17 @@ pub fn open_credential_store_with_key_source(
 	database: impl AsRef<Path>,
 	key_source: Arc<dyn KeySource>,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
-	Ok(Arc::new(CredentialStore::open(database.as_ref(), key_source)?))
+	open_credential_store_with_key_source_and_options(database, key_source, StoreOptions::default())
+}
+
+/// Opens encrypted credential state with an explicit non-secret key source and
+/// the store options the effective console policy resolves (ADR 0078 S4).
+pub fn open_credential_store_with_key_source_and_options(
+	database: impl AsRef<Path>,
+	key_source: Arc<dyn KeySource>,
+	options: StoreOptions,
+) -> Result<Arc<CredentialStore>, RegistryError> {
+	Ok(Arc::new(CredentialStore::open_with(database.as_ref(), key_source, options)?))
 }
 
 /// The credential key source this process resolves from `ctx`

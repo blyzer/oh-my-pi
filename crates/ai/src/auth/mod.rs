@@ -117,6 +117,6 @@ pub use spec::{
 pub use store::{
 	AuditedCredentialImport, AuditedCredentialReveal, CredentialAuditEntry, CredentialMetadata,
 	CredentialOrigin, CredentialStore, CredentialWrite, LeaseOutcome, OAuthCredentialImport,
-	PersistentLease, ScopedCredentialGrant, ScopedCredentialToken, StoreError,
+	PersistentLease, ScopedCredentialGrant, ScopedCredentialToken, StoreError, StoreOptions,
 	StoredCredentialSource,
 };
