@@ -258,8 +258,8 @@ fn process_refresh_owner() -> &'static str {
 }
 
 /// Builds the production refresh coordinator carrying the process owner token.
-fn production_refresh_coordinator() -> Result<RefreshCoordinator, omp_ai::account::RefreshPolicyError>
-{
+fn production_refresh_coordinator()
+-> Result<RefreshCoordinator, omp_ai::account::RefreshPolicyError> {
 	RefreshCoordinator::new(process_refresh_owner(), RefreshPolicy::default())
 }
 
@@ -1922,7 +1922,12 @@ mod tests {
 		assert_eq!(ulid.len(), 26, "ULID suffix");
 		assert!(ulid.chars().all(|c| c.is_ascii_alphanumeric()));
 		assert_ne!(owner, "omp-auth-refresh");
-		assert_eq!(production_refresh_coordinator().expect("coordinator").owner(), owner);
+		assert_eq!(
+			production_refresh_coordinator()
+				.expect("coordinator")
+				.owner(),
+			owner
+		);
 	}
 
 	#[test]

@@ -24,10 +24,10 @@ use omp_ai::{
 		RefreshRequest, RefreshResult, RefreshStep, RefreshStoreError, RefreshedCredential,
 		RetryAfterInput, RotationPolicy, parse_retry_after_inputs,
 	},
-};
-use omp_ai::auth::{
-	key::{HeadlessKeySource, KeyId},
-	store::{CredentialOrigin, CredentialStore, LeaseOutcome, OAuthCredentialImport},
+	auth::{
+		key::{HeadlessKeySource, KeyId},
+		store::{CredentialOrigin, CredentialStore, LeaseOutcome, OAuthCredentialImport},
+	},
 };
 use omp_catalog::{ProviderId, RouteId};
 use omp_core::{SecretString, Ulid};
@@ -1196,11 +1196,7 @@ struct RotationState {
 impl RotatingProvider {
 	fn new() -> Arc<Self> {
 		Arc::new(Self {
-			state: Mutex::new(RotationState {
-				accepted: "rt-0".to_owned(),
-				grants:   0,
-				replays:  0,
-			}),
+			state: Mutex::new(RotationState { accepted: "rt-0".to_owned(), grants: 0, replays: 0 }),
 		})
 	}
 
@@ -1263,13 +1259,13 @@ async fn distinct_owner_tokens_hand_off_one_refresh_lease_without_replaying_the_
 	let imported_at = SystemTime::now();
 	store
 		.import_oauth_bundle(OAuthCredentialImport {
-			account_id:    account.clone(),
-			principal_id:  principal.clone(),
-			access_token:  SecretString::from("access-rt-0"),
+			account_id: account.clone(),
+			principal_id: principal.clone(),
+			access_token: SecretString::from("access-rt-0"),
 			refresh_token: SecretString::from("rt-0"),
-			expires_at:    imported_at + Duration::from_secs(3_600),
+			expires_at: imported_at + Duration::from_secs(3_600),
 			imported_at,
-			origin:        CredentialOrigin::Persistent,
+			origin: CredentialOrigin::Persistent,
 		})
 		.expect("import OAuth bundle");
 	let stored = Arc::new(Mutex::new("rt-0".to_owned()));
@@ -1297,8 +1293,8 @@ async fn distinct_owner_tokens_hand_off_one_refresh_lease_without_replaying_the_
 		principal:    principal.clone(),
 		rejected:     CredentialFreshness {
 			generation,
-			issued_at:   Some(now),
-			expires_at:  Some(now + Duration::from_secs(3_600)),
+			issued_at: Some(now),
+			expires_at: Some(now + Duration::from_secs(3_600)),
 			observed_at: now,
 		},
 		requested_at: now,
@@ -1308,8 +1304,8 @@ async fn distinct_owner_tokens_hand_off_one_refresh_lease_without_replaying_the_
 		principal: principal.clone(),
 		freshness: CredentialFreshness {
 			generation,
-			issued_at:   Some(now),
-			expires_at:  Some(now + Duration::from_secs(3_600)),
+			issued_at: Some(now),
+			expires_at: Some(now + Duration::from_secs(3_600)),
 			observed_at: now,
 		},
 	};
@@ -1343,20 +1339,16 @@ async fn distinct_owner_tokens_hand_off_one_refresh_lease_without_replaying_the_
 		"leader observed the holder's lease before refreshing"
 	);
 
-	// A third owner refreshes after the leader released and presents the rotated token.
+	// A third owner refreshes after the leader released and presents the rotated
+	// token.
 	let (later_store, later_provider, later_stored) =
 		(Arc::clone(&store), Arc::clone(&provider), Arc::clone(&stored));
 	let (later_account, later_principal) = (account.clone(), principal.clone());
 	let later = RefreshCoordinator::new(owner_later.clone(), policy)
 		.expect("later coordinator")
 		.refresh(Arc::clone(&store), request(SystemTime::now(), 2), move |_lease| async move {
-			let generation = rotate(
-				&later_store,
-				&later_provider,
-				&later_stored,
-				&later_account,
-				&later_principal,
-			);
+			let generation =
+				rotate(&later_store, &later_provider, &later_stored, &later_account, &later_principal);
 			Ok(fresh(SystemTime::now(), generation))
 		})
 		.await
