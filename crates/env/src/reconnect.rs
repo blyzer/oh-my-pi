@@ -346,9 +346,10 @@ pub(crate) struct Link {
 	/// Refusals the router recorded for new requests, taken by each caller.
 	refusals:     Mutex<FastHashMap<u64, Refusal>>,
 	/// Cancels the router queued for requests it ended on the live connection. A
-	/// retired request's Cancel passes the link filter only when granted on the epoch the
-	/// filter forwards on; a loss
-	/// clears every grant, and a grant of an older epoch is refused and consumed.
+	/// retired request's Cancel passes the link filter only when granted on the
+	/// epoch the filter forwards on; a loss
+	/// clears every grant, and a grant of an older epoch is refused and
+	/// consumed.
 	granted:      Mutex<FastHashMap<u64, u32>>,
 	/// Fresh remote requests the router queued whose frames the link filter has
 	/// not forwarded. A saturation that ends one of them finds it here: its
