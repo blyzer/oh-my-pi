@@ -452,12 +452,12 @@ Found while building units 2 and 4, and not part of R1:
 
 ## ADR 0061 — ratchet policy: host-owned held-out gate (proposed 2026-11-13; reviewed 2026-11-13)
 
-Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-owner-answers-1203`. This section follows the slice table; the ADR header still reads `proposed` on `omp2`, and O2 (the ADR 0006 amendment) is not answered in this file.
+Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-owner-answers-1203`. This section follows the slice table; the ADR header still reads `proposed` on `omp2`, and O2 (the ADR 0006 amendment) is answered in the ADR (2026-12-03); its text is in ADR 0006 as of 2026-12-11.
 
 - **DONE** R0 pure crate `omp-evalgate` (`crates/evalgate`): frozen stratified split, mulberry32, t-table noise, paired verdicts, keep/revert/rerun decision with upstream precedence, completeness and test-trace refusal, plateau counters. Tests written first (red commit `b04232a065` and its fix); green on BuildBuddy, 25 of 25 tests, clippy clean for the crate.
-- **OPEN** P0 owner prerequisites: accept the ADR 0006 amendment adding `__evalgate__` (D8, O2) and the host-owned evidence layout (D7). R0 did not need them.
+- **DONE** P0 owner prerequisites: O2 answered 2026-12-03; the ADR 0006 amendment adding `__evalgate__` is written (2026-12-11, not implemented); the host-owned evidence layout (D7) is accepted with the ADR. R0 did not need them.
 - **OPEN** E1 Director spike (D13, O6). Gates R4 only.
-- **OPEN** R1 host storage under `omp_core::dirs` keyed by project and flow (O3), and approval digests. Blocked on the storage directory API being traced.
+- **DONE** R1 host storage under `omp_core::dirs::data_dir` keyed by project and flow (O3), and approval digests. No new `omp_core::dirs` function was needed. Pure digests in `omp-evalgate` (`files_digest`, `plan_digest`); host store in `crates/driver/src/evalgate_store.rs`. Commit `45878a6bce`. BuildBuddy: `omp-evalgate` 33 of 33 pass; `omp-driver` `evalgate_store` 8 of 8 pass; full `omp-driver` 953 of 954, the failure being `adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace` (a sandbox refusal of an in-workspace write on the runner; not verified on the base). Covered: an edited input makes its approval stale, a missing path hashes differently from an empty file, corrupt state is refused, state stays outside the workspace, path keying. Not covered yet: grader and plan staleness as store-level tests, and the split, baseline and recorded-round cases in the ADR R1 list (they need the R2 gate wiring).
 - **OPEN** R2 `__evalgate__` op, helper, approvals and pricing, behind `sv_evalgate_enabled` (D8, D10, O4, O5). Needs the 0006 amendment.
 - **OPEN** R3 `/ratchet` and the `evalgate` prompt mode.
 - **OPEN** R4 Director engagement, only if E1 passes.
