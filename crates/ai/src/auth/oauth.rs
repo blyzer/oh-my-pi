@@ -42,8 +42,9 @@ use super::{
 };
 use crate::{
 	account::{
-		CredentialFreshness, RefreshCoordinator, RefreshError, RefreshOperationError, RefreshOutcome,
-		RefreshRequest, RefreshedCredential, TerminalRefreshCode,
+		CredentialFreshness, PersistentRefreshLease, RefreshCoordinator, RefreshError,
+		RefreshOperationError, RefreshOutcome, RefreshRequest, RefreshedCredential,
+		TerminalRefreshCode,
 	},
 	answer::{AuthEvent, AuthPrompt, AuthPromptKind},
 	call::AuthInput,
