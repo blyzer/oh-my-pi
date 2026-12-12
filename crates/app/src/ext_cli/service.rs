@@ -713,7 +713,7 @@ fn sanitize_version(version: &str) -> String {
 		.collect()
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> miette::Result<()> {
+pub(super) fn copy_tree(source: &Path, destination: &Path) -> miette::Result<()> {
 	fs::create_dir_all(destination).into_diagnostic()?;
 	for entry in fs::read_dir(source).into_diagnostic()? {
 		let entry = entry.into_diagnostic()?;

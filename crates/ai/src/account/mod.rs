@@ -32,7 +32,7 @@ pub use refresh::{
 	RefreshError, RefreshErrorKind, RefreshLeaseAcquire, RefreshLeaseRequest, RefreshLeaseStore,
 	RefreshLeaseWait, RefreshOperationError, RefreshOutcome, RefreshPolicy, RefreshPolicyError,
 	RefreshReceipt, RefreshRequest, RefreshResult, RefreshStep, RefreshStoreError,
-	RefreshedCredential,
+	RefreshedCredential, TerminalRefreshCode,
 };
 pub use store::{
 	AccountAffinity, AccountStateStore, AccountStateStoreError, AffinityScope,

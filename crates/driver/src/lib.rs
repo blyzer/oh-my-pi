@@ -17,6 +17,7 @@ pub mod consult;
 pub mod control_visibility;
 pub mod delegated_prompt;
 pub mod discovery;
+pub mod evalgate_store;
 pub mod exec_composer;
 pub mod ext_updates;
 pub mod headless;

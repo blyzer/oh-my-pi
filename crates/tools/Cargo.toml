@@ -50,6 +50,7 @@ omp-edit.workspace = true
 omp-memory.workspace = true
 omp-proto.workspace = true
 omp-py.workspace = true
+omp-review.workspace = true
 omp-shell-builtins.workspace = true
 omp-shell.workspace = true
 omp-tool.workspace = true

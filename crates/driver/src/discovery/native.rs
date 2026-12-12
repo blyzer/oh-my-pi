@@ -24,7 +24,7 @@ use omp_envd::{
 	worker::{ExtHostSpec, HostKey},
 };
 use omp_ext::{
-	Layer, TrustTier,
+	Layer, TrustTier, WorkspaceUri,
 	config::{
 		CliSettingOverride, DeploymentManifest, StaticDeclarations, resolve_extension_settings,
 	},
@@ -736,6 +736,23 @@ fn lower_manifest(
 			control,
 		)
 	});
+	// A trusted workspace's own extension holds DATA only through an operator
+	// record: the manifest's declaration alone grants nothing (ADR 0049). The user
+	// and explicit layers keep their declared DATA capabilities.
+	let data_grants = match origin {
+		RootOrigin::Workspace => control.map_or_else(Grants::default, |control| {
+			admitted_workspace_data_grants(
+				&manifest.id,
+				&root,
+				&text,
+				&declared_capabilities,
+				project_root,
+				home,
+				control,
+			)
+		}),
+		RootOrigin::User | RootOrigin::Explicit => Grants::supported(&declared_capabilities),
+	};
 	let mut properties = BTreeMap::new();
 	properties.insert(
 		Str::new_static("declarations"),
@@ -816,7 +833,7 @@ fn lower_manifest(
 		.map_err(|source| NativeExtensionError::Settings { path: path.clone(), source })?;
 	let key = HostKey::new(layer, "sandboxed", manifest.id.clone());
 	let mut spec = ExtHostSpec::new(key, runtime_manifest);
-	spec.data_grants = Grants::supported(projection.capabilities);
+	spec.data_grants = data_grants;
 	spec.control_grants = control_grants;
 	spec.credential_grants = credential_grants;
 	spec.python_site = Some(python_site);
@@ -921,6 +938,94 @@ fn admitted_control_grants(
 		wanted
 	} else {
 		BTreeSet::new()
+	}
+}
+
+/// The DATA grants a trusted workspace's own extension holds: the declared set
+/// when an operator record binds this exact manifest, code tree and workspace,
+/// otherwise none (ADR 0049). The gate mirrors [`admitted_control_grants`]: the
+/// same store checks, the same kernel-enforced sandbox requirement and the same
+/// record matching, with a workspace-layer record in place of the user-layer
+/// path grant.
+fn admitted_workspace_data_grants(
+	id: &Str,
+	canonical_root: &Path,
+	manifest_text: &str,
+	declared_capabilities: &[Str],
+	workspace_root: &Path,
+	home: &Path,
+	options: &NativeControlGrantOptions<'_>,
+) -> Grants {
+	let wanted = Grants::supported(declared_capabilities);
+	if wanted.iter().next().is_none() {
+		return wanted;
+	}
+	if options.sandbox_mode == ExecSandboxMode::Off || !options.sandbox_available.get() {
+		tracing::warn!(
+			extension = %id,
+			mode = %options.sandbox_mode,
+			sandbox_available = ?options.sandbox_available.probed(),
+			"withholding workspace extension DATA grants because no kernel-enforced exec sandbox is active"
+		);
+		return Grants::default();
+	}
+	let extension_root = match user_extension_root(home) {
+		Ok(path) => path,
+		Err(error) => {
+			tracing::warn!(extension = %id, path = %home.display(), reason = %error, "withholding workspace extension DATA grants");
+			return Grants::default();
+		},
+	};
+	if let Err(error) = check_grant_locations(
+		options.data_dir,
+		&extension_root,
+		workspace_root,
+		options.writable_roots,
+	) {
+		tracing::warn!(
+			extension = %id,
+			reason = %error,
+			"withholding workspace extension DATA grants because a protected location is unsafe"
+		);
+		return Grants::default();
+	}
+	let grants_file = grants_path(options.data_dir);
+	let grants = match GrantsFile::read(&grants_file) {
+		Ok(grants) => grants,
+		Err(error) => {
+			tracing::warn!(
+				extension = %id,
+				path = %grants_file.display(),
+				reason = %error,
+				"withholding workspace extension DATA grants because the grant store is unreadable"
+			);
+			return Grants::default();
+		},
+	};
+	let identity =
+		match path_grant_identity(id, canonical_root, manifest_text, declared_capabilities) {
+			Ok(identity) => identity,
+			Err(error) => {
+				tracing::warn!(extension = %id, reason = %error, "withholding workspace extension DATA grants");
+				return Grants::default();
+			},
+		};
+	let workspace =
+		fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+	let workspace = WorkspaceUri::for_directory(&workspace);
+	if grant_covers(
+		&grants,
+		id,
+		&identity.publisher,
+		Layer::Workspace,
+		Some(&workspace),
+		&identity.capability_digest,
+		TrustTier::Sandboxed,
+		&Str::new_static(PATH_GRANT_SHIP),
+	) {
+		wanted
+	} else {
+		Grants::default()
 	}
 }
 
@@ -1971,6 +2076,185 @@ failure = "fault"
 			.find(|item| item.spec.key.extension().as_str() == "test.workspace")
 			.expect("workspace extension admitted");
 		assert!(extension.spec.control_grants.is_empty());
+	}
+
+	/// The DATA capabilities a workspace extension asks for in its manifest.
+	const DATA_REQUEST: [&str; 1] = ["env.net"];
+
+	/// A workspace extension asking for DATA by its manifest. The manifest
+	/// alone grants nothing.
+	fn workspace_data_extension(project: &Path) -> PathBuf {
+		let root = project.join(EXTENSIONS_DIR).join("test.data");
+		credential_extension(&root, "test.data", &DATA_REQUEST);
+		root
+	}
+
+	/// Writes the operator's DATA record for the workspace extension at `root`
+	/// as its manifest and code are now, bound to `workspace`.
+	fn persist_workspace_data_grant(data_dir: &Path, root: &Path, workspace: &Path) {
+		use omp_ext::trust::{Grant, GrantDuration, GrantScope};
+
+		let manifest = fs::read_to_string(root.join("omp.toml")).expect("manifest");
+		let manifest_digest = Hash32::sum(manifest.as_bytes()).into_bytes();
+		let canonical_root = fs::canonicalize(root).expect("canonical extension root");
+		let tree = tree_inventory(&canonical_root, &InventoryBudget::default()).expect("source tree");
+		let code_digest = tree.digest().hash().as_bytes();
+		let capability_digest =
+			path_grant_digest(DATA_REQUEST.map(Str::from), &manifest_digest, code_digest);
+		let grant = Grant {
+			id: sf!("test.data"),
+			publisher: native_path_publisher(&canonical_root),
+			layer: Layer::Workspace,
+			workspace: Some(WorkspaceUri::for_directory(
+				&fs::canonicalize(workspace).expect("canonical workspace"),
+			)),
+			scope: GrantScope::Exact,
+			capability_digest,
+			tier: TrustTier::Sandboxed,
+			ship: sf!("path"),
+			granted_at: sf!("2026-12-12T00:00:00Z"),
+			granted_by: sf!("explicit-grant"),
+			duration: GrantDuration::Persistent,
+		};
+		let file = grants_path(data_dir);
+		fs::create_dir_all(file.parent().expect("grant parent")).expect("grant directory");
+		GrantsFile::update(&file, |store| store.grants.push(grant)).expect("persist grant");
+	}
+
+	/// The DATA names the admitted extension `test.data` holds, in lexical
+	/// order.
+	fn admitted_data(report: &NativeAdmissionReport) -> Vec<String> {
+		let extension = report
+			.extensions
+			.iter()
+			.find(|item| item.spec.key.extension().as_str() == "test.data")
+			.expect("extension admitted");
+		extension
+			.spec
+			.data_grants
+			.iter()
+			.map(str::to_owned)
+			.collect()
+	}
+
+	#[test]
+	fn workspace_data_is_withheld_without_an_operator_record() {
+		let tree = security_test_tree();
+		let home = tree.path().join("home");
+		let project = tree.path().join("workspace");
+		let data_dir = tree.path().join("data");
+		fs::create_dir_all(&project).expect("workspace");
+		fs::create_dir_all(&data_dir).expect("data dir");
+		workspace_data_extension(&project);
+		let report = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		assert_eq!(admitted_data(&report), Vec::<String>::new());
+	}
+
+	#[test]
+	fn workspace_data_is_exactly_the_recorded_grant() {
+		let tree = security_test_tree();
+		let home = tree.path().join("home");
+		let project = tree.path().join("workspace");
+		let data_dir = tree.path().join("data");
+		fs::create_dir_all(&project).expect("workspace");
+		fs::create_dir_all(&data_dir).expect("data dir");
+		let root = workspace_data_extension(&project);
+		persist_workspace_data_grant(&data_dir, &root, &project);
+		let report = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		assert_eq!(admitted_data(&report), ["env.net"]);
+	}
+
+	#[test]
+	fn workspace_data_is_withdrawn_by_an_edit_another_workspace_or_no_sandbox() {
+		let tree = security_test_tree();
+		let home = tree.path().join("home");
+		let project = tree.path().join("workspace");
+		let other = tree.path().join("other");
+		let data_dir = tree.path().join("data");
+		fs::create_dir_all(&project).expect("workspace");
+		fs::create_dir_all(&other).expect("other workspace");
+		fs::create_dir_all(&data_dir).expect("data dir");
+		let root = workspace_data_extension(&project);
+		persist_workspace_data_grant(&data_dir, &root, &project);
+
+		// An edited manifest changes the digest the record is bound to.
+		let manifest = fs::read_to_string(root.join("omp.toml")).expect("manifest");
+		fs::write(root.join("omp.toml"), format!("{manifest}# edited after the grant\n"))
+			.expect("edited manifest");
+		let edited = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		assert_eq!(admitted_data(&edited), Vec::<String>::new(), "an edited manifest voids DATA");
+		fs::write(root.join("omp.toml"), manifest).expect("restored manifest");
+
+		// A record for another workspace is not this workspace's record.
+		let restored = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		assert_eq!(admitted_data(&restored), ["env.net"]);
+		fs::remove_file(grants_path(&data_dir)).expect("remove grants");
+		persist_workspace_data_grant(&data_dir, &root, &other);
+		let foreign = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		assert_eq!(admitted_data(&foreign), Vec::<String>::new(), "another workspace's record");
+
+		// Without a kernel-enforced sandbox the record grants nothing, as for CONTROL.
+		fs::remove_file(grants_path(&data_dir)).expect("remove grants");
+		persist_workspace_data_grant(&data_dir, &root, &project);
+		let unsandboxed =
+			user_control_admission(&project, &home, &data_dir, ExecSandboxMode::Off, true, &[]);
+		assert_eq!(admitted_data(&unsandboxed), Vec::<String>::new(), "no exec sandbox");
+	}
+
+	#[test]
+	fn user_layer_data_still_follows_the_manifest() {
+		let tree = security_test_tree();
+		let home = tree.path().join("home");
+		let project = tree.path().join("workspace");
+		let data_dir = tree.path().join("data");
+		let root = home.join(".o2/agent/extensions").join("test.data");
+		fs::create_dir_all(&project).expect("workspace");
+		fs::create_dir_all(&data_dir).expect("data dir");
+		credential_extension(&root, "test.data", &DATA_REQUEST);
+		let report = user_control_admission(
+			&project,
+			&home,
+			&data_dir,
+			ExecSandboxMode::WorkspaceWrite,
+			true,
+			&[],
+		);
+		assert_eq!(admitted_data(&report), ["env.net"]);
 	}
 
 	const CREDENTIAL_REQUEST: [&str; 2] = ["credentials.allow:buildbuddy", "env.net"];
