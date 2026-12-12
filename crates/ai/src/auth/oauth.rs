@@ -1411,12 +1411,14 @@ pub enum OAuthError {
 		retryable: bool,
 	},
 	/// Refresh grant rejection must reach credential-source rejection policy.
-	/// `terminal` is the typed provider answer that disables the account, if any.
+	/// `terminal` is the typed provider answer that disables the account, if
+	/// any.
 	#[error("OAuth refresh grant was rejected")]
 	RefreshRejected {
 		/// Sanitized rejection evidence.
 		rejection: AuthRejection,
-		/// Terminal provider answer (ADR 0078 Decision 3), if the provider gave one.
+		/// Terminal provider answer (ADR 0078 Decision 3), if the provider gave
+		/// one.
 		terminal:  Option<TerminalRefreshCode>,
 	},
 	/// Catalog explicitly declares that this flow cannot refresh.
@@ -1617,8 +1619,8 @@ fn refresh_oauth_operation(error: OAuthError) -> RefreshOperationError {
 		_ => "oauth-protocol",
 	};
 	RefreshOperationError {
-		code:     Str::new(code),
-		summary:  sf!("OAuth credential refresh failed"),
+		code: Str::new(code),
+		summary: sf!("OAuth credential refresh failed"),
 		terminal,
 	}
 }
@@ -1631,8 +1633,8 @@ fn provider_refresh_operation(error: ProviderHookError) -> RefreshOperationError
 		_ => None,
 	};
 	RefreshOperationError {
-		code:     sf!("provider-refresh-hook"),
-		summary:  sf!("extension credential refresh failed"),
+		code: sf!("provider-refresh-hook"),
+		summary: sf!("extension credential refresh failed"),
 		terminal,
 	}
 }
@@ -1786,7 +1788,7 @@ fn provider_error(status: u16, body: &SecretString, refresh: bool) -> OAuthError
 				code:        Some(sf!(code.as_str())),
 				refreshable: false,
 			},
-			terminal: match code {
+			terminal:  match code {
 				OAuthProviderCode::InvalidGrant => Some(TerminalRefreshCode::InvalidGrant),
 				_ => None,
 			},

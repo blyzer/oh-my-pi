@@ -2455,9 +2455,9 @@ fn terminal_refresh_code(error: &OAuthCredentialManagerError) -> Option<Terminal
 	}
 }
 
-/// Disables the account and emits `credential_disabled` for a refresh the provider
-/// answered with a terminal code. Every other refresh failure keeps the
-/// account enabled, on both the built-in and the extension branch.
+/// Disables the account and emits `credential_disabled` for a refresh the
+/// provider answered with a terminal code. Every other refresh failure keeps
+/// the account enabled, on both the built-in and the extension branch.
 fn disable_after_terminal_refresh(
 	accounts: &AccountPool,
 	hooks: &ProviderResponseHooks,
@@ -3347,8 +3347,8 @@ mod tests {
 		},
 	};
 
-	/// Stands in for an extension: its `provider_refresh` fails with a fixed answer, and
-	/// every `credential_disabled` fact it is offered is recorded.
+	/// Stands in for an extension: its `provider_refresh` fails with a fixed
+	/// answer, and every `credential_disabled` fact it is offered is recorded.
 	struct RefreshHookAnswer {
 		subscribed: bool,
 		answer:     ProviderHookError,
@@ -3361,7 +3361,8 @@ mod tests {
 		}
 
 		fn causes(&self) -> Vec<String> {
-			self.disabled
+			self
+				.disabled
 				.lock()
 				.iter()
 				.map(|observation| observation.cause.as_str().to_owned())
@@ -3401,7 +3402,8 @@ mod tests {
 		}
 	}
 
-	/// Answers every request with the token endpoint's refusal of a revoked grant.
+	/// Answers every request with the token endpoint's refusal of a revoked
+	/// grant.
 	struct RevokedGrant;
 
 	impl OAuthHttpClient for RevokedGrant {

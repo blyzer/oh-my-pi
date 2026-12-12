@@ -40,6 +40,7 @@ pub mod speech_settings;
 pub mod staging;
 pub mod transport;
 
+pub use account::TerminalRefreshCode;
 pub use answer::*;
 pub use call::*;
 pub use client::*;
@@ -50,7 +51,6 @@ pub use codec::{
 	ProviderRefreshReason, ProviderResponseHooks, ProviderResponseObservation,
 	ProviderResponseObserver, ProviderSignHookRequest, ProviderSignature,
 };
-pub use account::TerminalRefreshCode;
 pub use error::*;
 pub use event::*;
 pub use id::*;
