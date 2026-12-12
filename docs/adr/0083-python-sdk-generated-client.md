@@ -1,6 +1,6 @@
 # 0083. A generated Python client for the extension SDK: what it would replace, and ADR 0048 Decision 2's fired trigger
 
-Status: accepted by the owner 2026-12-07, in conversation, with the recommended answers to O2 to O7. O1 answered 2026-12-07 (see "Owner answers"): the first consumer is `clients/python/omp_sessions.py`. S0 to S2 are done; S3 is done (S3b, 2026-12-08: the real-daemon and session-socket tests run on BuildBuddy; prompt streaming stays skipped, ADR 0069 Deferred 7); S4 is done in code (2026-12-09, `feat/adr0083-s4`): the wheel is built and tested in CI, and attached to a draft omp release only by an owner dispatch. No release has carried it yet.
+Status: accepted by the owner 2026-12-07, in conversation, with the recommended answers to O2 to O7. O1 answered 2026-12-07 (see "Owner answers"): the first consumer is `clients/python/omp_sessions.py`. S0 to S2 are done; S3 is done (S3b, 2026-12-08: the real-daemon and session-socket tests run on BuildBuddy; prompt streaming stays skipped, ADR 0069 Deferred 7); S4 is done in code (2026-12-09, `feat/adr0083-s4`): the wheel is built and tested in CI, and attached to a draft omp release only by an owner dispatch. No release has carried it yet. Owner ruling 2026-12-11: status is implemented, not released; the wheel ships with the next omp release the owner cuts.
 Date: 2026-12-03
 Area: interface
 

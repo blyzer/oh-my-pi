@@ -4,7 +4,7 @@
 //! and privacy match the previous single file.
 
 mod bridges;
-mod config_mount;
+pub(crate) mod config_mount;
 mod continuation;
 mod hooks;
 mod registry;

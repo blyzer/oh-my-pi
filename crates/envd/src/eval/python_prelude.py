@@ -1141,3 +1141,22 @@ if "__omp_prelude_loaded__" not in globals():
                 return "<budget unavailable>"
 
     budget = _Budget()
+
+    if "__dyn__" in globals().get("__omp_bridge_capabilities__", ()):
+
+        class _Dyn:
+            """Session device discovery: list, search and help. Eval never calls a device through this object."""
+
+            def list(self):
+                """Every cataloged device, including list-only devices."""
+                return list(_bridge_call("__dyn__", {"op": "list"})["devices"])
+
+            def search(self, query):
+                """Devices whose name or summary contains the query, case-insensitively."""
+                return list(_bridge_call("__dyn__", {"op": "search", "query": str(query)})["devices"])
+
+            def help(self, name):
+                """One device's summary, list-only flag, and JSON Schema."""
+                return _bridge_call("__dyn__", {"op": "help", "name": str(name)})
+
+        dyn = _Dyn()
