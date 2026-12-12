@@ -10,10 +10,16 @@
 //! Commands only *ask*; presentation state stays observer-local (ADR 0005)
 //! and never enters the session DOM.
 
-use std::{fmt, sync::Arc};
+use std::{
+	fmt,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 
 use flume::{Receiver, Sender};
-use omp_con::{ConResult, Ctx, CtxBuilder, Severity};
+use omp_con::{ConResult, Ctx, CtxBuilder, SessionWrite, Severity};
 use omp_core::Str;
 
 use crate::{
@@ -179,6 +185,13 @@ pub enum HostAction {
 	/// `cl_display_reset` (Alt+L): repaint from the
 	/// retained document after re-probing the terminal.
 	DisplayReset,
+	/// A display setting the transcript projection reads (see
+	/// [`crate::project::DISPLAY_SETTINGS`]) changed in the session layer
+	/// outside the host's own input paths: re-derive the projection and
+	/// repaint. Posted only through [`HostMailbox::request_redraw`], which
+	/// holds at most one pending. It never touches the transcript, the
+	/// session, or the agent.
+	DisplaySettingChanged,
 	/// `cl_thinking_cycle` (Shift+Tab): step
 	/// `ai_thinking` through the current model's catalog efforts.
 	ThinkingCycle,
@@ -323,12 +336,39 @@ pub enum HostAction {
 	},
 }
 
+/// Whether a session write to `name` changes what the transcript projection
+/// shows: one of [`crate::project::DISPLAY_SETTINGS`].
+#[must_use]
+pub fn is_display_setting(name: &str) -> bool {
+	crate::project::DISPLAY_SETTINGS.contains(&name)
+}
+
+/// Posts one redraw request for a committed session write to `name` when it
+/// is a display setting. Returns whether a request was newly posted: a burst
+/// coalesces into the one already pending.
+pub fn redraw_for_session_write(ctx: &Ctx, name: &str) -> bool {
+	is_display_setting(name)
+		&& ctx
+			.user::<HostMailbox>()
+			.is_some_and(|mailbox| mailbox.request_redraw())
+}
+
+/// Forwards committed session writes to the host as redraw requests until the
+/// subscription closes. The app spawns one per context.
+pub async fn forward_display_writes(ctx: Arc<Ctx>, writes: Receiver<SessionWrite>) {
+	while let Ok((name, _)) = writes.recv_async().await {
+		redraw_for_session_write(&ctx, name.as_str());
+	}
+}
+
 /// The actor's one inbound console mailbox: commands post actions, the
 /// reply sink posts output lines, and the actor drains both after every
 /// `exec`.
 pub struct HostMailbox {
-	tx: Sender<HostAction>,
-	rx: Receiver<HostAction>,
+	tx:             Sender<HostAction>,
+	rx:             Receiver<HostAction>,
+	/// A [`HostAction::DisplaySettingChanged`] is queued and not yet taken.
+	redraw_pending: AtomicBool,
 }
 
 impl Default for HostMailbox {
@@ -342,7 +382,7 @@ impl HostMailbox {
 	#[must_use]
 	pub fn new() -> Self {
 		let (tx, rx) = flume::unbounded();
-		Self { tx, rx }
+		Self { tx, rx, redraw_pending: AtomicBool::new(false) }
 	}
 
 	/// Installs this mailbox as the builder's user object and routes the
@@ -367,15 +407,37 @@ impl HostMailbox {
 		let _ = self.tx.send(action);
 	}
 
+	/// Asks the host to repaint after a display setting changed. A burst
+	/// coalesces: while one [`HostAction::DisplaySettingChanged`] is queued,
+	/// further requests post nothing. The flag clears when the action is taken
+	/// ([`Self::drain`], [`Self::next`]), so a write after that posts again and
+	/// the host, which reads the live value when it handles the action, never
+	/// misses the latest one.
+	pub fn request_redraw(&self) -> bool {
+		if self.redraw_pending.swap(true, Ordering::AcqRel) {
+			return false;
+		}
+		let _ = self.tx.send(HostAction::DisplaySettingChanged);
+		true
+	}
+
+	fn taken(&self, action: &HostAction) {
+		if matches!(action, HostAction::DisplaySettingChanged) {
+			self.redraw_pending.store(false, Ordering::Release);
+		}
+	}
+
 	/// Takes every queued action without blocking.
 	pub fn drain(&self) -> impl Iterator<Item = HostAction> + '_ {
-		self.rx.try_iter()
+		self.rx.try_iter().inspect(|action| self.taken(action))
 	}
 
 	/// Waits for the next posted action (app-side results such as a
 	/// speech transcript wake the actor through this).
 	pub async fn next(&self) -> Option<HostAction> {
-		self.rx.recv_async().await.ok()
+		let action = self.rx.recv_async().await.ok()?;
+		self.taken(&action);
+		Some(action)
 	}
 }
 
