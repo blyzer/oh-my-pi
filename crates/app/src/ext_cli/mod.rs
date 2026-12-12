@@ -4,6 +4,7 @@ mod credential;
 pub(crate) mod service;
 
 use std::{
+	collections::BTreeMap,
 	fs,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -864,11 +865,18 @@ pub async fn run(args: ExtArgs) -> miette::Result<()> {
 			if args.target.is_empty() {
 				args.target.clone_from(&environment.targets);
 			}
-			install(&scoped_state, args, environment.uv.clone(), environment.grant.as_deref(), json)
-				.await
+			install(
+				&scoped_state,
+				&user_layer_root()?,
+				args,
+				environment.uv.clone(),
+				environment.grant.as_deref(),
+				json,
+			)
+			.await
 		},
 		ExtCommand::New(args) => new_extension(&project, args),
-		ExtCommand::Uninstall(args) => uninstall(&scoped_state, args),
+		ExtCommand::Uninstall(args) => uninstall(&scoped_state, &user_layer_root()?, args),
 		ExtCommand::Link(args) => link(&scoped_state, args, json),
 		ExtCommand::Unlink { id } => unlink(&scoped_state, &id, json),
 		ExtCommand::Enable { id } => enable(&scoped_state, &id, true),
@@ -1200,6 +1208,7 @@ fn info(state: &StatePaths, args: ExtInfoArgs, json: bool) -> miette::Result<()>
 }
 async fn install(
 	state: &StatePaths,
+	user_root: &Path,
 	args: ExtInstallArgs,
 	uv: Option<PathBuf>,
 	grant_request: Option<&str>,
@@ -1209,6 +1218,11 @@ async fn install(
 	let mut installed = InstalledRecord::read(&state.client_installed).map_err(extension_failure)?;
 	let mut lock = read_lock_or_empty(&state.client_lock, state.layer)?;
 	let mut signed_install = false;
+	let previous = installed
+		.extensions
+		.iter()
+		.map(|entry| (entry.id.clone(), entry.source.clone()))
+		.collect::<BTreeMap<_, _>>();
 	for spec in &args.specs {
 		let (source, bracket_selection) =
 			SourceSpec::parse_install(spec).map_err(extension_failure)?;
@@ -1284,6 +1298,9 @@ async fn install(
 		}
 		return Ok(());
 	}
+	if state.layer == BackendLayer::Client {
+		place_installed_extensions(&mut installed, &previous, user_root)?;
+	}
 	if signed_install {
 		let generation = Generation { lock, installed };
 		omp_ext::upgrade::commit_generation(
@@ -1308,13 +1325,110 @@ async fn install(
 	Ok(())
 }
 
-fn uninstall(state: &StatePaths, args: ExtUninstallArgs) -> miette::Result<()> {
+/// The user-layer root omp ext installs extensions into and admits them from
+/// (ADR 0049).
+fn user_layer_root() -> miette::Result<PathBuf> {
+	let home = omp_core::dirs::home_dir()
+		.ok_or(omp_core::dirs::DataDirError::HomeUnset)
+		.into_diagnostic()?;
+	omp_driver::discovery::native::user_extension_root(&home).map_err(|error| miette!("{error}"))
+}
+
+/// The copy an install placed under the user layer, read from its source.
+fn placed_copy(source: &toml::Value) -> Option<PathBuf> {
+	source
+		.as_table()?
+		.get("placed")?
+		.as_str()
+		.map(PathBuf::from)
+}
+
+/// Places each extension this run installed under the user layer, so native
+/// admission loads it and omp ext grant covers it (ADR 0049). A copy is
+/// recorded as placed in its source, and only a copy the record already placed
+/// is ever replaced. A failure removes the copies this call made.
+fn place_installed_extensions(
+	installed: &mut InstalledRecord,
+	previous: &BTreeMap<Str, toml::Value>,
+	user_root: &Path,
+) -> miette::Result<()> {
+	let mut made = Vec::new();
+	for entry in &mut installed.extensions {
+		match place_installed_extension(entry, previous, user_root) {
+			Ok(Some(destination)) => made.push(destination),
+			Ok(None) => {},
+			Err(error) => {
+				for destination in made {
+					let _ = fs::remove_dir_all(destination);
+				}
+				return Err(error);
+			},
+		}
+	}
+	Ok(())
+}
+
+fn place_installed_extension(
+	entry: &mut InstalledExtension,
+	previous: &BTreeMap<Str, toml::Value>,
+	user_root: &Path,
+) -> miette::Result<Option<PathBuf>> {
+	if previous.get(&entry.id) == Some(&entry.source) {
+		return Ok(None);
+	}
+	let Some(origin) = entry
+		.source
+		.as_table()
+		.and_then(|source| source.get("path").or_else(|| source.get("root")))
+		.and_then(toml::Value::as_str)
+		.map(PathBuf::from)
+	else {
+		return Ok(None);
+	};
+	// Already in the user layer: copying it onto itself would delete it.
+	if origin.starts_with(user_root) {
+		return Ok(None);
+	}
+	let destination = user_root.join(entry.id.as_str());
+	if destination.exists() {
+		let placed_before = previous.get(&entry.id).and_then(placed_copy);
+		if placed_before.as_deref() != Some(destination.as_path()) {
+			return Err(miette!(
+				"{} already exists and was not placed by omp ext install; move or remove it first",
+				destination.display()
+			));
+		}
+		fs::remove_dir_all(&destination).into_diagnostic()?;
+	}
+	service::copy_tree(&origin, &destination)?;
+	if let Some(source) = entry.source.as_table_mut() {
+		source.insert("placed".to_owned(), toml::Value::String(destination.display().to_string()));
+	}
+	Ok(Some(destination))
+}
+
+fn uninstall(state: &StatePaths, user_root: &Path, args: ExtUninstallArgs) -> miette::Result<()> {
 	let mut installed = InstalledRecord::read(&state.client_installed).map_err(extension_failure)?;
 	let mut lock = read_lock_or_empty(&state.client_lock, state.layer)?;
 	let plan = plan_uninstall(&installed, &lock, args.ids, args.keep_lock);
 	println!("remove {} installed and {} locked entries", plan.installed.len(), plan.locked.len());
 	if args.dry_run {
 		return Ok(());
+	}
+	// Only a copy the record placed is removed, and before the record changes: a
+	// failure keeps the extension installed rather than orphaning a copy.
+	for entry in installed
+		.extensions
+		.iter()
+		.filter(|entry| plan.installed.contains(&entry.id))
+	{
+		if let Some(placed) =
+			placed_copy(&entry.source).filter(|placed| placed.starts_with(user_root))
+		{
+			if placed.exists() {
+				fs::remove_dir_all(&placed).into_diagnostic()?;
+			}
+		}
 	}
 	apply_uninstall(&mut installed, &mut lock, &plan);
 	installed.write(&state.client_installed).into_diagnostic()?;
@@ -1938,6 +2052,7 @@ async fn upgrade(
 		}
 		install(
 			state,
+			&user_layer_root()?,
 			ExtInstallArgs {
 				specs:          vec![Str::new(format!(
 					"index:{}/{}@{}",
@@ -2971,13 +3086,7 @@ impl StatePaths {
 						.as_str(),
 				)
 			});
-		let workspace_uri = url::Url::from_directory_path(&project)
-			.map(|url| url.to_string())
-			.unwrap_or_else(|()| sf!("file://{}", project.display()).to_string());
-		let workspace_identity = omp_ext::WorkspaceUri {
-			digest: sf!("b3:{}", blake3::hash(workspace_uri.as_bytes()).to_hex()),
-			uri:    Str::new(workspace_uri),
-		};
+		let workspace_identity = omp_ext::WorkspaceUri::for_directory(&project);
 		let workspace = project.join(".omp");
 		Self {
 			project:             project.clone(),
@@ -3855,6 +3964,7 @@ mod tests {
 		let install_state = StatePaths::new(&install_data, tree.path()).scoped(Scope::User);
 		install(
 			&install_state,
+			&tree.path().join("user-layer"),
 			ExtInstallArgs {
 				specs:          vec![Str::new(root.display().to_string())],
 				tier:           Tier::Sandboxed,
@@ -4292,6 +4402,7 @@ mod tests {
 		data:          PathBuf,
 		state:         StatePaths,
 		publisher_key: Str,
+		user_root:     PathBuf,
 	}
 
 	fn grant_fixture() -> GrantFixture {
@@ -4382,7 +4493,8 @@ mod tests {
 			.expect("index key");
 		fs::write(&state.index_snapshot, serde_json::to_vec(&index).expect("signed index"))
 			.expect("signed index");
-		GrantFixture { _tree: tree, data, state, publisher_key }
+		let user_root = tree.path().join("user-layer");
+		GrantFixture { _tree: tree, data, state, publisher_key, user_root }
 	}
 
 	impl GrantFixture {
@@ -4474,6 +4586,7 @@ mod tests {
 		async fn install(&self, yes: bool, dry_run: bool) -> miette::Result<()> {
 			install(
 				&self.state,
+				&self.user_root,
 				ExtInstallArgs {
 					specs: vec![Str::new_static(DEMO)],
 					tier: Tier::Sandboxed,
@@ -4499,7 +4612,7 @@ mod tests {
 		}
 
 		fn uninstall(&self) -> miette::Result<()> {
-			uninstall(&self.state, ExtUninstallArgs {
+			uninstall(&self.state, &self.user_root, ExtUninstallArgs {
 				ids:        vec![Str::new_static(DEMO)],
 				keep_grant: false,
 				keep_lock:  false,
@@ -4843,6 +4956,142 @@ mod grant_tests {
 			.spec
 			.credential_grants
 			.providers()
+	}
+
+	/// A development extension to install, the user layer it places into, and
+	/// the grant store.
+	struct InstallFixture {
+		_tree:     tempfile::TempDir,
+		source:    PathBuf,
+		data:      PathBuf,
+		project:   PathBuf,
+		home:      PathBuf,
+		user_root: PathBuf,
+	}
+
+	/// A tree outside TMPDIR and /tmp, which are exec-writable roots.
+	fn install_fixture() -> InstallFixture {
+		let base = std::env::var_os("HOME")
+			.map(PathBuf::from)
+			.expect("test home");
+		let tree = tempfile::tempdir_in(base).expect("tree outside TMPDIR");
+		let source = tree.path().join("source/demo");
+		let home = tree.path().join("home");
+		let data = tree.path().join("data");
+		let project = tree.path().join("workspace");
+		let user_root = home.join(".o2/agent/extensions");
+		std::fs::create_dir_all(source.join("src/demo")).expect("source package");
+		std::fs::write(source.join("src/demo/__init__.py"), "# inert\n").expect("entry");
+		std::fs::write(
+			source.join("omp.toml"),
+			"id = \"demo\"\nentry = \"demo\"\ncapabilities = [\"agents.continuation\", \
+			 \"policy.write\"]\n",
+		)
+		.expect("manifest");
+		std::fs::create_dir_all(data.join("ext")).expect("store");
+		std::fs::create_dir_all(&project).expect("workspace");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+
+			// The default umask must not decide whether the store passes the mode check.
+			std::fs::set_permissions(data.join("ext"), std::fs::Permissions::from_mode(0o700))
+				.expect("private store");
+		}
+		InstallFixture { _tree: tree, source, data, project, home, user_root }
+	}
+
+	fn install_args(spec: &Path) -> ExtInstallArgs {
+		ExtInstallArgs {
+			specs:          vec![Str::new(spec.display().to_string())],
+			tier:           Tier::Sandboxed,
+			pool:           None,
+			features:       None,
+			capabilities:   None,
+			yes:            false,
+			dry_run:        false,
+			no_preresolved: false,
+			target:         Vec::new(),
+			no_lock:        false,
+			force:          false,
+		}
+	}
+
+	#[tokio::test]
+	async fn an_installed_extension_is_placed_in_the_user_layer_and_grant_accepts_it() {
+		let f = install_fixture();
+		let state = StatePaths::new(&f.data, &f.project).scoped(Scope::User);
+		let dry = ExtInstallArgs { dry_run: true, ..install_args(&f.source) };
+		install(&state, &f.user_root, dry, None, None, false)
+			.await
+			.expect("dry-run install");
+		assert!(!f.user_root.exists(), "a dry run places nothing");
+
+		install(&state, &f.user_root, install_args(&f.source), None, None, false)
+			.await
+			.expect("install");
+		assert!(f.user_root.join("demo/omp.toml").is_file(), "the copy is in the user layer");
+		assert!(f.source.join("omp.toml").is_file(), "the source tree is left alone");
+
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+
+			std::fs::set_permissions(&f.user_root, std::fs::Permissions::from_mode(0o700))
+				.expect("private user layer");
+		}
+		let stored = StatePaths::new(&f.data, &f.project);
+		grant_with(&stored, &f.data, &f.home, &[], &args("demo", false), |_| Ok(true))
+			.expect("grant accepts the installed extension");
+		let grants = GrantsFile::read(&omp_ext::trust::grants_path(&f.data)).expect("grants");
+		assert_eq!(grants.grants.len(), 1);
+
+		let removed = ExtUninstallArgs {
+			ids:        vec![Str::new("demo")],
+			keep_grant: false,
+			keep_lock:  false,
+			purge:      false,
+			dry_run:    false,
+		};
+		uninstall(&state, &f.user_root, removed).expect("uninstall");
+		assert!(!f.user_root.join("demo").exists(), "uninstall removes the copy it placed");
+	}
+
+	#[tokio::test]
+	async fn install_refuses_to_replace_a_user_layer_extension_it_did_not_place() {
+		let f = install_fixture();
+		std::fs::create_dir_all(f.user_root.join("demo")).expect("hand-made extension");
+		std::fs::write(f.user_root.join("demo/keep.txt"), "mine").expect("hand-made file");
+		let state = StatePaths::new(&f.data, &f.project).scoped(Scope::User);
+		let error = install(&state, &f.user_root, install_args(&f.source), None, None, false)
+			.await
+			.expect_err("install must refuse");
+		assert!(
+			error
+				.to_string()
+				.contains("was not placed by omp ext install"),
+			"unexpected refusal: {error}"
+		);
+		assert_eq!(
+			std::fs::read_to_string(f.user_root.join("demo/keep.txt")).expect("kept file"),
+			"mine"
+		);
+		assert!(!f.data.join("ext/installed.toml").exists(), "a refused install records nothing");
+	}
+
+	#[tokio::test]
+	async fn a_forced_reinstall_refreshes_only_the_copy_the_record_placed() {
+		let f = install_fixture();
+		let state = StatePaths::new(&f.data, &f.project).scoped(Scope::User);
+		install(&state, &f.user_root, install_args(&f.source), None, None, false)
+			.await
+			.expect("install");
+		std::fs::write(f.source.join("src/demo/extra.py"), "# added\n").expect("source change");
+		let forced = ExtInstallArgs { force: true, ..install_args(&f.source) };
+		install(&state, &f.user_root, forced, None, None, false)
+			.await
+			.expect("forced reinstall");
+		assert!(f.user_root.join("demo/src/demo/extra.py").is_file(), "the placed copy is refreshed");
 	}
 
 	#[test]

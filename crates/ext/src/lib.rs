@@ -275,9 +275,36 @@ pub struct WorkspaceUri {
 	pub digest: Str,
 }
 
+impl WorkspaceUri {
+	/// The identity of the workspace rooted at `project`.
+	///
+	/// Pass the canonical root: the identity is derived from the path as given.
+	/// `omp ext` records grants under this identity and native admission looks
+	/// them up by it, so both build it here and cannot drift.
+	#[must_use]
+	pub fn for_directory(project: &std::path::Path) -> Self {
+		let uri = url::Url::from_directory_path(project)
+			.map(|url| url.to_string())
+			.unwrap_or_else(|()| sf!("file://{}", project.display()).to_string());
+		Self { digest: sf!("b3:{}", blake3::hash(uri.as_bytes()).to_hex()), uri: Str::new(uri) }
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn workspace_identity_for_a_directory_is_its_file_uri_and_a_b3_digest() {
+		let identity = WorkspaceUri::for_directory(std::path::Path::new("/work/space"));
+		assert_eq!(identity.uri.as_str(), "file:///work/space/");
+		assert_eq!(
+			identity.digest.as_str(),
+			format!("b3:{}", blake3::hash(b"file:///work/space/").to_hex())
+		);
+		assert_eq!(identity, WorkspaceUri::for_directory(std::path::Path::new("/work/space")));
+		assert_ne!(identity, WorkspaceUri::for_directory(std::path::Path::new("/work/other")));
+	}
 
 	#[test]
 	fn extension_diagnostic_exit_statuses_follow_the_cli_contract() {
