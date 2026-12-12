@@ -72,6 +72,8 @@ use omp_core::{Str, sf};
 use omp_forge::{ChangeRequest, ForgeError, ForgeHost, ForgeOp, RepoRef, SearchKind, SearchQuery};
 #[cfg(feature = "cap-forge")]
 use omp_forge_delegated::{Delegated as ForgeDelegated, PermitAll as ForgePermitAll};
+#[cfg(any(feature = "cap-forge", feature = "cap-ci"))]
+use omp_tool_settings::SV_FORGE_DYN_HOSTS;
 #[cfg(feature = "cap-forge")]
 use parking_lot::Mutex;
 #[cfg(any(feature = "cap-forge", feature = "cap-ci"))]
@@ -80,8 +82,6 @@ use smallvec::SmallVec;
 use tokio::time;
 
 use crate::forge_url;
-#[cfg(any(feature = "cap-forge", feature = "cap-ci"))]
-use crate::tool_settings::SV_FORGE_DYN_HOSTS;
 
 /// Hosts registered on the dyn forge / CI arms (ADR 0049 D2.7 / D2.8).
 ///

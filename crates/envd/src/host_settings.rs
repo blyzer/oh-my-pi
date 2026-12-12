@@ -9,12 +9,11 @@ use omp_con::Ctx;
 use omp_core::{Duration, DurationError, Str};
 use omp_memory::config::{AutolearnSettings, MemorySettings, MnemopiSettings};
 use omp_tool::DEFAULT_INTERRUPT_GRACE;
+use omp_tool_settings::ToolSettings;
 use serde::{
 	Deserialize, Deserializer, Serialize, Serializer,
 	de::{self, Visitor},
 };
-
-use super::tool_settings::ToolSettings;
 
 /// Memory backend value exposed by the command stream.
 #[derive(

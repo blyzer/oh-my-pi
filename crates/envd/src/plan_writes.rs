@@ -67,8 +67,8 @@ fn hermetic_con() -> Arc<omp_con::Ctx> {
 	crate::exec_settings::SV_SANDBOX_MODE
 		.set(&con, crate::exec_settings::ExecSandboxMode::Off)
 		.expect("sandbox off");
-	crate::tool_settings::SV_TOOLS_APPROVAL_MODE
-		.set(&con, crate::tool_settings::ApprovalMode::Yolo)
+	omp_tool_settings::SV_TOOLS_APPROVAL_MODE
+		.set(&con, omp_contract::posture::ApprovalMode::Yolo)
 		.expect("explicit yolo");
 	Arc::new(con)
 }

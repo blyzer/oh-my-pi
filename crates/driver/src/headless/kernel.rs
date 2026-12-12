@@ -1022,7 +1022,7 @@ fn admission_specs(
 /// It reports the session's approval posture only once
 /// [`install_tool_authority`] installs it.
 pub struct SettingsAdmission {
-	settings:    omp_envd::tool_settings::ToolSettings,
+	settings:    omp_tool_settings::ToolSettings,
 	sandbox:     omp_contract::posture::SandboxState,
 	posture:     PostureNotice,
 	/// Names the hosts the fetches of the native tools this kernel runs reach
@@ -1157,7 +1157,7 @@ impl SettingsAdmission {
 		workspace_root: &Path,
 	) -> Self {
 		Self {
-			settings:    omp_envd::tool_settings::ToolSettings::from_con(ctx)
+			settings:    omp_tool_settings::ToolSettings::from_con(ctx)
 				.with_approval_mode_override(approval_mode),
 			sandbox:     omp_envd::admission::probe_sandbox(ctx, workspace_root),
 			posture:     PostureNotice::default(),
@@ -3094,7 +3094,7 @@ pub async fn compose_kernel(
 		.get(&ctx)
 		.to_std()?;
 	let output_spill_bytes =
-		usize::try_from(omp_envd::tool_settings::SV_TOOLS_OUTPUT_SPILL_BYTES.get(&ctx))
+		usize::try_from(omp_tool_settings::SV_TOOLS_OUTPUT_SPILL_BYTES.get(&ctx))
 			.unwrap_or(usize::MAX);
 	let artifact_head_bytes =
 		usize::try_from(omp_tools::settings::SV_TOOLS_ARTIFACT_HEAD_BYTES.get(&ctx))
@@ -4696,7 +4696,7 @@ mod tests {
 	fn settings_admission_asks_an_unnamed_kernel_fetch_as_the_tools_own() {
 		use omp_agent::{ToolAdmission, ToolAdmissionVerdict};
 		use omp_contract::posture::SandboxState;
-		use omp_envd::tool_settings::ToolSettings;
+		use omp_tool_settings::ToolSettings;
 
 		let args = serde_json::value::RawValue::from_string(String::from(r#"{"url":"x"}"#))
 			.expect("raw args");
@@ -4750,8 +4750,8 @@ mod tests {
 	fn settings_admission_prompts_for_host_tools_under_a_sandboxed_default_yolo() {
 		use omp_agent::{ToolAdmission, ToolAdmissionVerdict};
 		use omp_contract::posture::SandboxState;
-		use omp_envd::tool_settings::ToolSettings;
 		use omp_tool::{Confinement, DocEffects, Effects, ExecEffects, InferenceEffects, Usd};
+		use omp_tool_settings::ToolSettings;
 
 		let args = serde_json::value::RawValue::from_string(String::from("{}")).expect("raw args");
 		let web_search = Effects {
@@ -4821,8 +4821,8 @@ mod tests {
 	fn the_posture_report_posts_once_until_the_journal_lacks_it() {
 		use omp_agent::{EnvEvent, SessionObserver as _, ToolAdmission as _, Up};
 		use omp_contract::posture::{ApprovalPosture, SandboxState};
-		use omp_envd::tool_settings::ToolSettings;
 		use omp_tool::{Confinement, Effects};
+		use omp_tool_settings::ToolSettings;
 
 		let scratch = tempfile::tempdir().expect("scratch");
 		let session = super::Session::create(
@@ -4934,7 +4934,7 @@ mod tests {
 			ApprovalMode, ApprovalPosture, Provenance, SandboxState, SandboxUnavailable,
 		};
 		use omp_env::frame::SandboxState as Reported;
-		use omp_envd::tool_settings::ToolSettings;
+		use omp_tool_settings::ToolSettings;
 
 		let probed = |sandbox| super::SettingsAdmission {
 			settings: ToolSettings::default(),
