@@ -1,10 +1,10 @@
 //! Host-owned storage for `/ratchet` flows (ADR 0061 D7, R1).
 //!
-//! A flow's plan, split, rounds, best round and approval digests live under the
-//! owner's data directory, never in the project tree or the sandbox. The
-//! directory is keyed by a digest of the canonical project path and by the flow
-//! name, so one flow resolves to the same state in every session and two flows
-//! never share one.
+//! A flow's plan, split, rounds, best round, approval digests and round
+//! snapshots live under the owner's data directory, never in the project tree
+//! or the sandbox. The directory is keyed by a digest of the canonical project
+//! path and by the flow name, so one flow resolves to the same state in every
+//! session and two flows never share one.
 
 use std::{
 	collections::BTreeMap,
@@ -13,14 +13,16 @@ use std::{
 };
 
 use omp_core::{Hash32, dirs::DataDirError};
-use omp_evalgate::{FileEntry, FlowState, PlanInput, files_digest, plan_digest};
+use omp_evalgate::{FileEntry, FlowState, PlanInput, Variant, files_digest, plan_digest};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Directory under the data root that holds every flow store.
 pub const STORE_DIR_NAME: &str = "evalgate";
-/// File inside a flow directory that holds its state and approvals.
+/// File inside a flow directory that holds its state, approvals and digests.
 pub const STATE_FILE_NAME: &str = "state.json";
+/// Directory inside a flow directory that holds the round snapshots.
+pub const ROUNDS_DIR_NAME: &str = "rounds";
 /// Longest accepted flow name, in bytes.
 pub const MAX_FLOW_NAME_LEN: usize = 64;
 
@@ -66,6 +68,12 @@ pub enum StoreError {
 	/// The plan could not be encoded for its digest.
 	#[error("plan cannot be encoded for its digest")]
 	PlanEncoding(#[source] serde_json::Error),
+	/// The round has no recorded snapshot to load.
+	#[error("round {variant} has no recorded snapshot")]
+	RoundNotRecorded { variant: String },
+	/// A round snapshot no longer matches the digest recorded for it.
+	#[error("round snapshot at {path:?} no longer matches its recorded digest")]
+	SnapshotTampered { path: PathBuf },
 	/// The atomic commit failed or was refused.
 	#[error(transparent)]
 	Commit(#[from] omp_cache::atomic::Error),
@@ -83,17 +91,21 @@ pub enum Stage {
 	Plan,
 }
 
-/// One flow's stored state: its gate state and the digest each stage was
-/// approved at.
+/// One flow's stored state: its gate state, the digest each stage was approved
+/// at, and the digest of each gated round's result snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredFlow {
 	/// The gate's state. Only the gate changes it.
 	#[serde(default)]
-	pub state:     FlowState,
+	pub state:      FlowState,
 	/// Digest each stage was approved at. A current digest that differs makes
 	/// the approval stale.
 	#[serde(default)]
-	pub approvals: BTreeMap<Stage, Hash32>,
+	pub approvals:  BTreeMap<Stage, Hash32>,
+	/// Digest of the result rows each round was judged on, keyed by variant
+	/// name.
+	#[serde(default)]
+	pub round_rows: BTreeMap<String, Hash32>,
 }
 
 impl StoredFlow {
@@ -106,6 +118,14 @@ impl StoredFlow {
 	#[must_use]
 	pub fn approval_is_current(&self, stage: Stage, current: Hash32) -> bool {
 		self.approvals.get(&stage) == Some(&current)
+	}
+
+	/// Whether changed case inputs can no longer join this flow. Once the
+	/// baseline is gated the split and the cases are frozen, so an input whose
+	/// approval no longer matches needs a new flow.
+	#[must_use]
+	pub fn changed_inputs_need_new_flow(&self, current: Hash32) -> bool {
+		self.state.baseline_gated() && !self.approval_is_current(Stage::Inputs, current)
 	}
 }
 
@@ -201,6 +221,56 @@ pub fn save(flow_dir: &Path, stored: &StoredFlow) -> Result<(), StoreError> {
 	Ok(())
 }
 
+/// Snapshots the result rows a round was judged on and records their digest,
+/// then saves the state. The snapshot is the store's own copy: later edits to
+/// the workspace results file do not reach it.
+///
+/// # Errors
+///
+/// Fails when the snapshot or the state cannot be written.
+pub fn snapshot_round(
+	flow_dir: &Path,
+	stored: &mut StoredFlow,
+	variant: Variant,
+	rows: &[u8],
+) -> Result<Hash32, StoreError> {
+	let rounds = flow_dir.join(ROUNDS_DIR_NAME);
+	fs::create_dir_all(&rounds).map_err(|source| StoreError::Io { path: rounds.clone(), source })?;
+	omp_cache::atomic::commit(&rounds.join(format!("{variant}.jsonl")), rows, || true)?;
+	let digest = Hash32::sum(rows);
+	stored.round_rows.insert(variant.to_string(), digest);
+	save(flow_dir, stored)?;
+	Ok(digest)
+}
+
+/// Loads the snapshot a round was judged on, refusing one that no longer
+/// matches the digest recorded for it.
+///
+/// # Errors
+///
+/// Returns [`StoreError::RoundNotRecorded`] when the round has no recorded
+/// digest, [`StoreError::SnapshotTampered`] when the snapshot differs from it,
+/// and [`StoreError::Io`] when the snapshot cannot be read.
+pub fn load_round_snapshot(
+	flow_dir: &Path,
+	stored: &StoredFlow,
+	variant: Variant,
+) -> Result<Vec<u8>, StoreError> {
+	let name = variant.to_string();
+	let Some(recorded) = stored.round_rows.get(&name).copied() else {
+		return Err(StoreError::RoundNotRecorded { variant: name });
+	};
+	let path = flow_dir
+		.join(ROUNDS_DIR_NAME)
+		.join(format!("{variant}.jsonl"));
+	let bytes = fs::read(&path).map_err(|source| StoreError::Io { path: path.clone(), source })?;
+	if Hash32::sum(&bytes) == recorded {
+		Ok(bytes)
+	} else {
+		Err(StoreError::SnapshotTampered { path })
+	}
+}
+
 /// Rejects configured paths that are empty, absolute, or climb out of the
 /// project.
 fn ensure_relative(rel: &str) -> Result<(), StoreError> {
@@ -275,8 +345,13 @@ pub fn plan_stage_digest(plan: PlanInput<'_>) -> Result<Hash32, StoreError> {
 
 #[cfg(test)]
 mod tests {
-	use std::{fs, path::PathBuf};
+	use std::{collections::BTreeMap, fs, path::PathBuf};
 
+	use omp_core::Str;
+	use omp_evalgate::{
+		DEFAULT_TEST_FRACTION, Decision, Goal, PriceOverride, Row, SplitError, Stop, VariantData,
+	};
+	use serde_json::json;
 	use tempfile::TempDir;
 
 	use super::*;
@@ -284,6 +359,60 @@ mod tests {
 	/// The canonical form of a fresh temporary directory.
 	fn canonical(dir: &TempDir) -> PathBuf {
 		fs::canonicalize(dir.path()).expect("canonical temp dir")
+	}
+
+	/// Ten cases, alternating between two tags.
+	fn case_list() -> Vec<(String, &'static str)> {
+		(0..10)
+			.map(|n| (format!("case-{n}"), if n % 2 == 0 { "easy" } else { "hard" }))
+			.collect()
+	}
+
+	/// A flow whose baseline is gated, so its split is frozen.
+	fn gated_flow() -> FlowState {
+		let mut state = FlowState::new();
+		state
+			.set_goal(Goal::new(Str::new("score"), None, Vec::new(), BTreeMap::new()).expect("goal"));
+		state.set_reps(2).expect("reps");
+		let cases = case_list();
+		state
+			.split_cases(cases.iter().map(|(id, tag)| (id.as_str(), *tag)), DEFAULT_TEST_FRACTION, 7)
+			.expect("split");
+		let mut rows = Vec::new();
+		for id in state.train_ids().iter().chain(state.test_ids()) {
+			for rep in 0_u32..2 {
+				let value = json!({ "prompt_id": id.as_str(), "rep": rep, "grade": { "score": 0.5 } });
+				rows.push(Row::parse(&value, None).expect("row"));
+			}
+		}
+		let data = VariantData { rows, errors: Vec::new(), traces: Vec::new() };
+		let outcome = state
+			.gate(Variant::BASELINE, "baseline", &data, None)
+			.expect("baseline gates");
+		assert_eq!(outcome.round.decision, Decision::Baseline);
+		state
+	}
+
+	/// The plan digest for a fixed plan that differs only in `command`.
+	fn plan_digest_with(command: &str) -> Hash32 {
+		let goal = Goal::new(Str::new("score"), None, Vec::new(), BTreeMap::new()).expect("goal");
+		let change: Vec<String> = vec!["prompts/system.md".to_owned()];
+		let off_limits: Vec<String> = Vec::new();
+		let train: Vec<String> = vec!["case-0".to_owned()];
+		let test: Vec<String> = vec!["case-1".to_owned()];
+		let prices: BTreeMap<String, PriceOverride> = BTreeMap::new();
+		plan_stage_digest(PlanInput {
+			goal: &goal,
+			reps: 2,
+			stop: Stop::default(),
+			command,
+			change: &change,
+			off_limits: &off_limits,
+			train_ids: &train,
+			test_ids: &test,
+			prices: &prices,
+		})
+		.expect("plan digest")
 	}
 
 	#[test]
@@ -318,7 +447,7 @@ mod tests {
 	}
 
 	#[test]
-	fn flow_dir_sits_under_the_data_root_not_the_project() {
+	fn state_is_not_under_the_workspace() {
 		let data = TempDir::new().expect("data dir");
 		let repo = TempDir::new().expect("repo dir");
 		let root = canonical(&repo);
@@ -337,7 +466,7 @@ mod tests {
 	}
 
 	#[test]
-	fn approval_digest_changes_when_approved_content_changes() {
+	fn edit_to_cases_makes_inputs_approval_stale() {
 		let repo = TempDir::new().expect("repo dir");
 		let root = canonical(&repo);
 		fs::create_dir_all(root.join("cases")).expect("cases dir");
@@ -353,6 +482,69 @@ mod tests {
 		let after = files_stage_digest(&root, &paths).expect("digest");
 		assert_ne!(approved, after);
 		assert!(!stored.approval_is_current(Stage::Inputs, after));
+	}
+
+	#[test]
+	fn edit_to_harness_makes_grader_approval_stale() {
+		let repo = TempDir::new().expect("repo dir");
+		let root = canonical(&repo);
+		fs::create_dir_all(root.join("harness")).expect("harness dir");
+		fs::write(root.join("harness/grade.ts"), b"score = 1").expect("write grader");
+		let paths = vec!["harness".to_owned()];
+
+		let approved = files_stage_digest(&root, &paths).expect("digest");
+		let mut stored = StoredFlow::default();
+		stored.approve(Stage::Grader, approved);
+
+		fs::write(root.join("harness/grade.ts"), b"score = 0").expect("edit grader");
+		let after = files_stage_digest(&root, &paths).expect("digest");
+		assert!(!stored.approval_is_current(Stage::Grader, after));
+	}
+
+	#[test]
+	fn plan_change_makes_plan_approval_stale() {
+		let mut stored = StoredFlow::default();
+		stored.approve(Stage::Plan, plan_digest_with("bun eval/run.ts"));
+		assert!(stored.approval_is_current(Stage::Plan, plan_digest_with("bun eval/run.ts")));
+		assert!(!stored.approval_is_current(Stage::Plan, plan_digest_with("bun eval/run.ts --fast")));
+	}
+
+	#[test]
+	fn missing_path_hashes_differently_from_empty_file() {
+		let repo = TempDir::new().expect("repo dir");
+		let root = canonical(&repo);
+		let paths = vec!["cases.jsonl".to_owned()];
+		let missing = files_stage_digest(&root, &paths).expect("digest");
+		fs::write(root.join("cases.jsonl"), b"").expect("empty file");
+		let empty = files_stage_digest(&root, &paths).expect("digest");
+		assert_ne!(missing, empty);
+	}
+
+	#[test]
+	fn digest_ignores_file_order_on_disk() {
+		let first = TempDir::new().expect("first repo");
+		let second = TempDir::new().expect("second repo");
+		fs::create_dir_all(first.path().join("cases")).expect("cases dir");
+		fs::write(first.path().join("cases/a.jsonl"), b"a").expect("write a");
+		fs::write(first.path().join("cases/b.jsonl"), b"b").expect("write b");
+		fs::create_dir_all(second.path().join("cases")).expect("cases dir");
+		fs::write(second.path().join("cases/b.jsonl"), b"b").expect("write b");
+		fs::write(second.path().join("cases/a.jsonl"), b"a").expect("write a");
+		let paths = vec!["cases".to_owned()];
+		assert_eq!(
+			files_stage_digest(&canonical(&first), &paths).expect("digest"),
+			files_stage_digest(&canonical(&second), &paths).expect("digest"),
+		);
+	}
+
+	#[test]
+	fn configured_paths_must_stay_inside_the_project() {
+		let repo = TempDir::new().expect("repo dir");
+		let root = canonical(&repo);
+		for rel in ["/etc/passwd", "../outside", "", "./cases"] {
+			let paths = vec![rel.to_owned()];
+			assert!(files_stage_digest(&root, &paths).is_err(), "{rel:?} should be refused");
+		}
 	}
 
 	#[test]
@@ -379,12 +571,82 @@ mod tests {
 	}
 
 	#[test]
-	fn configured_paths_must_stay_inside_the_project() {
+	fn split_cannot_change_after_baseline() {
+		let data = TempDir::new().expect("data dir");
+		let repo = TempDir::new().expect("repo dir");
+		let dir = flow_dir(data.path(), &canonical(&repo), "inbox").expect("flow dir");
+		save(&dir, &StoredFlow { state: gated_flow(), ..StoredFlow::default() }).expect("save");
+
+		let mut state = load(&dir).expect("reload").state;
+		assert!(state.baseline_gated());
+		let cases = case_list();
+		let refused = state.split_cases(
+			cases.iter().map(|(id, tag)| (id.as_str(), *tag)),
+			DEFAULT_TEST_FRACTION,
+			99,
+		);
+		assert!(matches!(refused, Err(SplitError::Frozen)));
+	}
+
+	#[test]
+	fn changing_cases_after_baseline_needs_a_new_flow() {
 		let repo = TempDir::new().expect("repo dir");
 		let root = canonical(&repo);
-		for rel in ["/etc/passwd", "../outside", "", "./cases"] {
-			let paths = vec![rel.to_owned()];
-			assert!(files_stage_digest(&root, &paths).is_err(), "{rel:?} should be refused");
-		}
+		fs::create_dir_all(root.join("cases")).expect("cases dir");
+		fs::write(root.join("cases/a.jsonl"), br#"{"id":1}"#).expect("write case");
+		let paths = vec!["cases".to_owned()];
+
+		let approved = files_stage_digest(&root, &paths).expect("digest");
+		let mut stored = StoredFlow { state: gated_flow(), ..StoredFlow::default() };
+		stored.approve(Stage::Inputs, approved);
+		assert!(!stored.changed_inputs_need_new_flow(approved));
+
+		fs::write(root.join("cases/a.jsonl"), br#"{"id":2}"#).expect("edit case");
+		let after = files_stage_digest(&root, &paths).expect("digest");
+		assert!(stored.changed_inputs_need_new_flow(after));
+
+		let plain = StoredFlow::default();
+		assert!(!plain.changed_inputs_need_new_flow(after));
+	}
+
+	#[test]
+	fn recorded_round_ignores_later_edits_to_results_files() {
+		let data = TempDir::new().expect("data dir");
+		let repo = TempDir::new().expect("repo dir");
+		let root = canonical(&repo);
+		let dir = flow_dir(data.path(), &root, "inbox").expect("flow dir");
+		fs::create_dir_all(root.join("runs")).expect("runs dir");
+		fs::write(root.join("runs/results.jsonl"), br#"{"score":1}"#).expect("write results");
+		let rows = fs::read(root.join("runs/results.jsonl")).expect("read results");
+
+		let mut stored = StoredFlow::default();
+		snapshot_round(&dir, &mut stored, Variant::BASELINE, &rows).expect("snapshot");
+
+		fs::write(root.join("runs/results.jsonl"), br#"{"score":0}"#).expect("later edit");
+		let reloaded = load(&dir).expect("reload");
+		assert_eq!(
+			load_round_snapshot(&dir, &reloaded, Variant::BASELINE).expect("load snapshot"),
+			rows,
+		);
+	}
+
+	#[test]
+	fn round_snapshot_that_no_longer_matches_is_refused() {
+		let data = TempDir::new().expect("data dir");
+		let repo = TempDir::new().expect("repo dir");
+		let dir = flow_dir(data.path(), &canonical(&repo), "inbox").expect("flow dir");
+		let mut stored = StoredFlow::default();
+		snapshot_round(&dir, &mut stored, Variant::BASELINE, br#"{"score":1}"#).expect("snapshot");
+
+		fs::write(dir.join(ROUNDS_DIR_NAME).join("baseline.jsonl"), br#"{"score":9}"#)
+			.expect("tamper");
+		assert!(matches!(
+			load_round_snapshot(&dir, &stored, Variant::BASELINE),
+			Err(StoreError::SnapshotTampered { .. })
+		));
+		assert!(matches!(
+			load_round_snapshot(&dir, &stored, "v1".parse().expect("variant")),
+			Err(StoreError::RoundNotRecorded { .. })
+		));
 	}
 }

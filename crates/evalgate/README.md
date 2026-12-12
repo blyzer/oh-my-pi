@@ -22,6 +22,8 @@ which cannot depend on each other.
 Authority stays with the host. Flow state, approvals and recorded rounds live in
 host-owned storage outside the workspace (ADR 0061 slice R1); the model reaches the
 gate only through a bridged operation (slice R2) and has no write path to the state.
+The approval digests (`files_digest`, `plan_digest`) are pure functions here: the caller reads
+the files and passes the bytes in. The host store that reads them is `crates/driver/src/evalgate_store.rs`.
 
 The rules port OMPv1 `packages/coding-agent/src/ratchet/ratchet.ts` at
 `c308970263`. Floating-point operations keep upstream order, and `tests/golden/`
