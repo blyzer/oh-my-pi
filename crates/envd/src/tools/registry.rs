@@ -32,6 +32,7 @@ use omp_tool::{
 	LeafReplacementError, LeafReplacementRegistry, LeafVersion, Precedence, Presentation, Registry,
 	RegistryLeaf, Rev, ToolLocus, ToolSpec, ToolsPolicy,
 };
+use omp_tool_settings::ToolSettings;
 use omp_tools::{
 	ask::PresenterSlot,
 	checkpoint,
@@ -92,7 +93,6 @@ use crate::{
 	mcp::{McpService, manager::McpManager},
 	memory::ReflectionBridgeHost,
 	search_backend::SearchBridgeHost,
-	tool_settings::ToolSettings,
 	tool_url::UrlResolver,
 	worker::{ExtHostSupervisor, HostKey},
 	workspace::{WorkspaceHost, WorkspaceOperationError, WorkspaceOperations},
@@ -3409,7 +3409,7 @@ mod tests {
 			Arc::new(
 				ForgeCache::open(
 					scratch.path().join("forge-cache.sqlite3"),
-					crate::tool_settings::ForgeCacheSettings::from_con(&con).policy(),
+					omp_tool_settings::ForgeCacheSettings::from_con(&con).policy(),
 				)
 				.expect("forge cache"),
 			),

@@ -34,6 +34,7 @@ mod prelude {
 	pub(in crate::server) use omp_con::Ctx;
 	pub(in crate::server) use omp_contract::{
 		ApprovalBook, ApprovalRoute, ApprovalSpec, HookGate, KernelSender, SessionRole, TicketState,
+		posture::ApprovalMode,
 	};
 	pub(in crate::server) use omp_core::{Hash32, Str, Ulid, sf};
 	pub(in crate::server) use omp_env::{
@@ -61,6 +62,7 @@ mod prelude {
 		ErasedOutcome, IncomingParams, Interrupt, InvocationPins, ModelClass, PromptCaps, Registry,
 		RegistryError, ToolIdentity, ToolRoute, ToolTerminal,
 	};
+	pub(in crate::server) use omp_tool_settings::{ForgeCacheSettings, ToolSettings};
 	pub(in crate::server) use omp_tools::{
 		ask::PresenterSlot,
 		device::{DeviceInvokeRequest, DeviceInvoker},
@@ -167,7 +169,6 @@ mod prelude {
 		search_backend::SearchBridgeHost,
 		site::{SiteError, SiteMaterializer, record_modules},
 		tool_document::{PrivilegedMutationFault, privileged_unlink, privileged_write},
-		tool_settings::{ApprovalMode, ForgeCacheSettings, ToolSettings},
 		tool_url::UrlResolver,
 		tools::{
 			AgentCheckpointControl, DeviceCatalogObserver, DeviceControlFactory,

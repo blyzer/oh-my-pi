@@ -4,6 +4,8 @@
 //! contains only rebuildable or non-session cache data.
 
 pub mod atomic;
+/// Advisory ADR 0029 labels for stored AutoQA reports (never deletes a report).
+pub mod autoqa_labels;
 /// User-wide document-conversion cache and daemon-owned collection policy.
 pub mod document_cache;
 /// Rebuildable forge issue/change-request response cache.

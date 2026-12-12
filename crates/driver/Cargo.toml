@@ -48,6 +48,7 @@ omp-core = { workspace = true, features = ["schemars"] }
 omp-scribe.workspace = true
 omp-env.workspace = true
 omp-envd.workspace = true
+omp-tool-settings.workspace = true
 omp-exec.workspace = true
 omp-exec-local.workspace = true
 omp-exec-reapi = { workspace = true, default-features = false }

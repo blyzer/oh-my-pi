@@ -55,7 +55,7 @@ fn hermetic_con() -> Arc<omp_con::Ctx> {
 	omp_envd::exec_settings::SV_SANDBOX_MODE
 		.set(&con, omp_envd::exec_settings::ExecSandboxMode::Off)
 		.expect("sandbox off");
-	omp_envd::tool_settings::SV_TOOLS_APPROVAL
+	omp_tool_settings::SV_TOOLS_APPROVAL
 		.set(
 			&con,
 			omp_con::Kv(vec![(

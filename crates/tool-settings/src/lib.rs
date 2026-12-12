@@ -4,16 +4,14 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use omp_cache::forge_cache::ForgeCachePolicy;
 use omp_con::{Ctx, Kv, Span, Value};
+use omp_contract::posture::{
+	ApprovalMode, ApprovalPolicy, ConfiguredApproval, Provenance, ResolvedApproval, SandboxState,
+	resolve_approval,
+};
 use omp_core::{Duration, Str};
 use omp_tool::{Confinement, Effects};
 use omp_tools::edit::FormatPolicy;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-
-/// Runtime posture for automatic tool-admission decisions.
-pub use super::admission::ApprovalMode;
-use super::admission::{
-	ApprovalPolicy, ConfiguredApproval, Provenance, ResolvedApproval, SandboxState, resolve_approval,
-};
 
 omp_con::var! {
 	/// Per-tool availability overrides.
@@ -479,7 +477,7 @@ pub struct ToolSettings {
 	/// Extra dyn-forge / CI hosts from [`SV_FORGE_DYN_HOSTS`] (raw list text).
 	///
 	/// Resolved together with `GITLAB_HOST` / `GITHUB_HOST` by
-	/// [`crate::forge_adapter::ForgeDynHosts`]. Empty by default; `gitlab.com`
+	/// `ForgeDynHosts`. Empty by default; `gitlab.com`
 	/// and `github.com` are always registered on Dyn regardless.
 	#[serde(skip_serializing_if = "Str::is_empty")]
 	pub forge_dyn_hosts: Str,
@@ -744,13 +742,11 @@ mod optional_duration {
 
 #[cfg(test)]
 mod tests {
+	use omp_contract::posture::{ApprovalPolicy, ApprovalSource, ApprovalTier, SandboxUnavailable};
 	use omp_core::sf;
 	use omp_tool::{Effects, ExecEffects};
 
 	use super::*;
-	use crate::admission::{ApprovalPolicy, ApprovalSource, ApprovalTier, SandboxUnavailable};
-	#[cfg(feature = "cap-computer")]
-	use crate::{blobs::BlobHost, computer::ComputerSessionHost};
 
 	#[test]
 	fn typed_con_projection_round_trips() {
@@ -859,68 +855,6 @@ mod tests {
 		let decide = |settings: &ToolSettings, sandbox| {
 			let decision =
 				settings.approval_for("c", "reflect", &spec.effects, spec.confinement, sandbox);
-			(decision.tier, decision.mode, decision.policy)
-		};
-		let unavailable = SandboxState::Unavailable { cause: SandboxUnavailable::BackendUnavailable };
-		for sandbox in [SandboxState::Active, SandboxState::Off, unavailable] {
-			assert_eq!(
-				decide(&ToolSettings::default(), sandbox),
-				(ApprovalTier::Exec, ApprovalMode::Write, ApprovalPolicy::Prompt),
-				"default posture with sandbox {sandbox:?}"
-			);
-		}
-		for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Write] {
-			let settings = ToolSettings::default().with_approval_mode_override(Some(mode));
-			assert_eq!(
-				decide(&settings, SandboxState::Active),
-				(ApprovalTier::Exec, mode, ApprovalPolicy::Prompt)
-			);
-		}
-		let explicit = ToolSettings::default()
-			.with_workspace_trust(omp_ext::workspace_trust::WorkspaceTrust::Trusted)
-			.with_approval_mode_override(Some(ApprovalMode::Yolo));
-		assert_eq!(
-			decide(&explicit, SandboxState::Active),
-			(ApprovalTier::Exec, ApprovalMode::Yolo, ApprovalPolicy::Allow)
-		);
-	}
-
-	/// A `read_only` `computer` call is judged by its narrowed envelope, which
-	/// keeps capture, accessibility and clipboard reads and loses input, and
-	/// still asks exactly as every `computer` call did: desktop reads rank as
-	/// `exec` until the owner decides how they are approved. Only an explicit
-	/// `yolo` runs it unprompted.
-	///
-	/// The host is `omp-desktop`, so this proof exists only with `cap-computer`.
-	#[cfg(feature = "cap-computer")]
-	#[test]
-	fn a_read_only_computer_call_keeps_the_exec_tier() {
-		let scratch = tempfile::tempdir().expect("scratch");
-		let host =
-			ComputerSessionHost::new(BlobHost::open(scratch.path()).expect("blobs"), &Ctx::new());
-		let mut registry = omp_tool::Registry::new();
-		registry
-			.register(
-				omp_tools::computer::tool(host),
-				omp_tool::Presentation::Slot,
-				omp_tool::Claims {
-					precedence: omp_tool::Precedence::DEFAULT,
-					claimant:   sf!("test/computer"),
-					replaces:   None,
-				},
-			)
-			.expect("computer registers");
-		let effects = registry
-			.invocation_effects(
-				"computer",
-				r#"{"action":"run","code":"await desktop.clipboardRead()","read_only":true}"#,
-			)
-			.expect("a read-only envelope");
-		let desktop = effects.desktop.expect("desktop reads");
-		assert!(desktop.capture && desktop.accessibility && desktop.clipboard && !desktop.input);
-		let decide = |settings: &ToolSettings, sandbox| {
-			let decision =
-				settings.approval_for("c", "computer", &effects, Confinement::Host, sandbox);
 			(decision.tier, decision.mode, decision.policy)
 		};
 		let unavailable = SandboxState::Unavailable { cause: SandboxUnavailable::BackendUnavailable };
