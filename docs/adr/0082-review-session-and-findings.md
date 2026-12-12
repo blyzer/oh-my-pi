@@ -1,6 +1,6 @@
 # 0082. A review session is a recorded object, kept apart from verification
 
-Status: proposed (draft; three options compared, a recommendation is made, nothing is decided; not owner-reviewed)
+Status: proposed (three options compared; the owner answered the questions on 2026-12-12 and the answers are recorded below; S0 recorded, S1 and later not started)
 Date: 2026-12-03
 Area: runtime
 
@@ -24,7 +24,7 @@ The requested ranges (1176-1236, 1694-1716) are the chain diagram, the review-ve
 - The `pr-review` extension: `Finding { area, severity, path, line, rationale }` (`extensions/pr-review/src/omp_pr_review/findings.py:23-30`), severity `low | medium | high | critical` (`:10`), one line and no range, no confidence. `AreaResult { area, model, status, accepted, rejected }` (`device.py:57-65`) counts findings its schema check accepted or rejected (`device.py:259-281`); that is validation of the model's output, not a human disposition. `ReviewReport { base, head, findings, rejected_findings, areas, diff_bytes, diff_blob }` (`device.py:68-78`) is the tool's return payload; publishing goes through `review/publish` behind an approval ticket (`extensions/pr-review/README.md:3-6`). No code was found that stores the report as a session object or journal entry.
 - A Rust port of the ompv1 shapes that the OQ-17 comparison and ADR 0053's context do not name: `crates/tools/src/review.rs` has `FindingPriority` P0 to P3 (`:25-34`), `FindingDetails` with the same seven fields as ompv1's `ReviewFinding` (`:59-74`), `ReviewVerdict` and `OverallCorrectness` (`:78-98`), `parse_finding_details`, `parse_review_verdict` and `verdict_summary` (`:116-164`); `pub mod review;` at `crates/tools/src/lib.rs:93`. The reviewer role prompt emits that shape (`crates/agent/prompts/roles/reviewer.md:9,112-123`). A search of the whole tree on `origin/omp2` (docs excluded) for these identifiers and for `omp_tools::review` finds no use outside `review.rs`. The shape exists and nothing consumes it.
 
-**Where the journal stands.** The session journal's event names are a closed revision-1 set of 12 kinds with no review kind (`crates/journal/src/kind.rs:49`); `Vocabulary::with` widens only a dedicated journal, never the session journal (`:136-168`); the ADW run journal registers `adw.phase.settle` that way (`crates/journal/src/runlog.rs:25`). The `green-loop` extension's README records that typed entry kinds and `omp.state` were removed from the frozen extension API and that its state is now a rebuildable cache not restored by session rewind (`extensions/green-loop/README.md:17-20`). Whether the same holds for `pr-review` was not checked.
+**Where the journal stands.** The session journal's event names are a closed revision-1 set of 12 kinds with no review kind (`crates/journal/src/kind.rs:49`); `Vocabulary::with` widens only a dedicated journal, never the session journal (`:136-168`); the ADW run journal registers `adw.phase.settle` that way (`crates/journal/src/runlog.rs:40-46`). The `green-loop` extension's README records that typed entry kinds and `omp.state` were removed from the frozen extension API and that its state is now a rebuildable cache not restored by session rewind (`extensions/green-loop/README.md:17-20`). Whether the same holds for `pr-review` was not checked.
 
 **The gap.** Disposition, coverage and finding source are recorded by neither side:
 
@@ -47,7 +47,7 @@ Two caveats from the comparison stand: `device.py` was read only at the lines ci
 Add source, lifecycle, coverage and disposition to `Finding` and `ReviewReport` in `extensions/pr-review`. Smallest change and stays in Python (ADR 0036). But it reaches one extension; the Rust side (`review.rs`, the judge in ADR 0053) cannot read it without a wire contract; and if `pr-review` is under the same frozen-API limit as `green-loop`, a session kept there is a cache that rewind loses.
 
 ### B. A Rust type in a crate
-One owned type with `Serialize` and `Deserialize`, shared by the extension's payload, a tool, a child and the judge. This is the lesson of ADR 0079: `omp-kb`'s `Query<'a>` derives only `Serialize` and borrows from the index, so a child or a tool cannot deserialise it. Two places: grow `omp_tools::review` in place, or a leaf contract crate in the style of `omp-forge` and `omp-ci` (ADR 0049). `omp-driver` depends on `omp-tools` (`crates/driver/Cargo.toml:73`) and `omp-tools` does not depend on `omp-driver`, so either place is reachable from the judge; whether `crates/tools` is the right home for a session object was not decided by reading. B alone gives a shape, not persistence.
+One owned type with `Serialize` and `Deserialize`, shared by the extension's payload, a tool, a child and the judge. This is the lesson of ADR 0079: `omp-kb`'s `Query<'a>` derives only `Serialize` and borrows from the index, so a child or a tool cannot deserialise it. Two places: grow `omp_tools::review` in place, or a leaf contract crate in the style of `omp-forge` and `omp-ci` (ADR 0049). `omp-driver` depends on `omp-tools` (`crates/driver/Cargo.toml:72`) and `omp-tools` does not depend on `omp-driver`, so either place is reachable from the judge; whether `crates/tools` is the right home for a session object was not decided by reading. B alone gives a shape, not persistence.
 
 ### C. A journal kind
 Record the session as events (finding added, finding disposed, coverage marked) in a registered kind of a dedicated journal, as `adw.phase.settle` is, and fold them into the session object. Gives persistence, replay and an audit trail, and matches the notes' `EventLog` wording (lines 1274-1276). It cannot go into the session journal without changing its closed set (`kind.rs:139-141`), and a review of a pull request with no ADW run has no run journal to write to. C alone gives persistence, not a shared shape.
@@ -80,22 +80,70 @@ One review shape instead of three, readable by the extension, a tool, a child an
 
 Nothing is authorized. This record needs the owner's answers below first, then an EGM implementation-readiness review before code, as ADR 0053's "Not yet specified" section records for 0053. No slices are proposed: the only grounded work that can be named is merging three shapes and choosing a home, and both depend on owner questions 1 to 3. Hand off to `omp-slice-plan` after acceptance.
 
+Update 2026-12-12: the owner answered the questions (see "Owner decisions 2026-12-12"). The gate is satisfied for S0, which is this record, only. Before any implementation, an `egm-implementation-readiness` review must run on the amended ADR. S1 and later are not started and no slice is authorized.
+
 ## Status in omp
 
-Status: Not started.
-- No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `666dce2412` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
+Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 and later: not started. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
+- No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `98b29b390b` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
 - Existing and unconsumed: `crates/tools/src/review.rs` (finding, priority and verdict types). Existing and producing findings: `extensions/pr-review`.
 - Unverified: whether `pr-review` can persist typed state, and the rest of `device.py`.
 
 ## Owner questions
 
+Each answer is marked "Answered 2026-12-12 (owner)". Recommendations are kept for reference; the answer governs.
+
 1. **Where does the type live?** Recommendation: a small leaf contract crate (as `omp-forge` and `omp-ci`), with the types in `crates/tools/src/review.rs` moved into it. Alternative: grow `omp_tools::review` in place.
+   **Answered 2026-12-12 (owner) (G1):** a new pure leaf crate `omp-review` (no I/O, no vendor names) holds the finding, session and coverage types and is the shared contract. The existing types move into it, with no duplicate representation. Reviewer logic stays where it is.
+
 2. **Where is a session stored?** Recommendation: journal kinds in the ADW run journal (option C) when there is a run, and the type alone (option B) elsewhere until a store is chosen; not the extension's cache.
-3. **Which severity scale?** `pr-review` uses `low` to `critical`; ompv1 and `review.rs` use P0 to P3. Recommendation: P0 to P3, which the reviewer role prompt already emits, with `pr-review` mapping to it.
-4. **Is a human finding source in scope now?** Nothing in omp2 produces one. Recommendation: the type carries a source from the start (human or agent plus reviewer), because adding it later changes recorded data; no human input surface is built here.
-5. **Are lifecycle and disposition values those of the notes?** Recommendation: take the notes' lifecycle (lines 1325-1333) and the notes' separate publication states (`Local`, `Reviewed`, `ApprovedForPublication`, `Published`; lines 1592-1595) as the starting list, and have the owner strike any value.
-6. **What is a coverage unit?** The notes use `total_units`, `reviewed_units`, `skipped_units` (lines 1501-1505). Recommendation: record the three counts and name the unit per session (file or hunk); fix one unit when the first producer reports coverage. `pr-review` records only `diff_bytes` today.
+   **Answered 2026-12-12 (owner) (G8):** ADW journal kinds `review.session.opened`, `review.finding.recorded` and `review.session.closed`, revision 1, registered in `runlog::vocabulary()`.
+
+3. **Which severity scale?** `pr-review` uses `low` to `critical`; ompv1 and `review.rs` use P0 to P3. Recommendation: P0 to P3, with `pr-review` mapping to it.
+   **Answered 2026-12-12 (owner) (G4):** P0 = critical, P1 = high, P2 = medium, P3 = low. The mapping is held in the `pr-review` adapter, not in the type.
+
+4. **Is a human finding source in scope now?** Recommendation: the type carries a source from the start, because adding it later changes recorded data; no human input surface is built here.
+   **Answered 2026-12-12 (owner) (G9):** the source is an enum, `Human { handle }` or `Agent { reviewer, model }`. Only the necessary fields; no human input surface is built here.
+
+5. **Are lifecycle and disposition values those of the notes?** Recommendation: take the notes' lifecycle (lines 1325-1333) and publication states (lines 1592-1595) as the starting list.
+   **Answered 2026-12-12 (owner) (G6):** the reviewer sets `Open`. A human or the approval step sets `Fixed`, `RejectedWithReason` (a reason is required) or `Waived`. `Obsolete` is set automatically when the head revision changes. `VerifiedResolved` needs a re-review that finds the finding gone. Disposition is per session and publication stays per finding (G5); neither is a permission decision.
+
+6. **What is a coverage unit?** Recommendation: record the counts and name the unit per session; fix one unit when the first producer reports coverage.
+   **Answered 2026-12-12 (owner) (G7):** the unit is the file. Reviewed means a verdict was returned for it. Skipped means it was cut off by the 24,000-byte diff preview.
+
 7. **Is R4, R10, R11 and R12 out of this record?** Recommendation: yes; they are separate records if wanted.
+   **Open:** not answered on 2026-12-12; the recommendation stands as a recommendation.
+
+Further answers (not numbered questions above):
+
+- **Answered 2026-12-12 (owner) (G2 finding fields):** the ADR's fields stay, plus `id`, `target` and `category` from the notes. The finding has no separate `reviewer` field: the reviewer identity lives only in the source (G9). The notes' `content` merges into `body`.
+- **Answered 2026-12-12 (owner) (G3 target):** `baseline` and `candidate` revisions are added. `target` is an enum of git ref ranges; the notes' `ChangeRef` does not exist in omp2.
+- **Answered 2026-12-12 (owner) (G10 review approval):** a new review-approval type (accept, revise, publish) separate from the permission `ApprovalDecision`.
+- **Answered 2026-12-12 (owner) (G11 device schema):** the `pr-review` device moves to `review@2`; `review@1` stays readable for old journals.
+
+
+## Owner decisions 2026-12-12
+
+Answered by the owner on 2026-12-12. Where an answer above and this section disagree, this section governs.
+
+- **G1. Shared contract crate.** A new pure leaf crate `omp-review` (no I/O, no vendor names) is the shared contract. It holds the finding, session and coverage types. The existing types in `crates/tools/src/review.rs` move into it; no duplicate representation of finding, session or coverage exists. Reviewer logic stays where it is.
+- **G2. Finding fields.** The ADR's fields stay (title, body, priority, confidence, path, line range), plus `id`, `target` and `category` from the notes. The finding has no separate `reviewer` field: the reviewer identity lives only in the source (G9). The notes' `content` merges into `body`.
+- **G3. Target.** `baseline` and `candidate` revisions are added. `target` is an enum of git ref ranges. The notes' `ChangeRef` does not exist in omp2.
+- **G4. Priority.** P0 = critical, P1 = high, P2 = medium, P3 = low. The mapping is held in the `pr-review` adapter, not in the type.
+- **Answered 2026-12-12 (owner) (G5 disposition and publication):** Disposition is per session. Publication stays per finding.
+- **G6. Lifecycle.** The reviewer sets `Open`. A human or the approval step sets `Fixed`, `RejectedWithReason` (a reason is required) or `Waived`. `Obsolete` is set automatically when the head revision changes. `VerifiedResolved` needs a re-review that finds the finding gone.
+- **G7. Coverage.** The unit is the file. Reviewed means a verdict was returned for the file. Skipped means the file was cut off by the 24,000-byte diff preview.
+- **G8. Journal.** ADW journal kinds `review.session.opened`, `review.finding.recorded` and `review.session.closed`, revision 1, registered in `runlog::vocabulary()` (`crates/journal/src/runlog.rs` lines 40-46, where the current run kinds are registered).
+- **G9. Provenance.** The source is an enum: `Human { handle }` or `Agent { reviewer, model }`. Only the necessary fields. The reviewer identity is carried only here, by `Agent { reviewer, model }`; the finding has no separate `reviewer` field (resolved by the owner 2026-12-12; see G2).
+- **G10. Review approval and authorization.** A new review-approval type (accept, revise, publish) is separate from the permission `ApprovalDecision`. Publication authorization is also separate: `accept` does NOT authorize publishing, merging, or bypassing verification. Only `publish` authorizes publication. A review never replaces a gate or the judge (ADR 0053 D1).
+- **G11. Device schema.** The `pr-review` device moves to `review@2` with the new schema. `review@1` stays readable and replayable for old journals. Historical data that a `review@1` record does not hold (source, target, category, coverage, disposition) stays explicitly unknown on read. It is never defaulted to a value such as `Open`, an empty coverage, or an agent source.
+
+### Planned tests (S1 and later; none written)
+
+- **Compatibility.** A recorded `review@1` journal replays under the new code and yields the same findings, with the fields it lacks reported as unknown.
+- **Persistence.** A session, its findings and its coverage written as the three journal kinds read back equal after a restart and under replay.
+- **Separation of authorizations.** An `accept` does not authorize `publish`, merging, or skipping verification; only a `publish` approval does. The review-approval type does not convert to or from the permission `ApprovalDecision`.
+
 
 ## References
 
