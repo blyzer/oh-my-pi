@@ -123,6 +123,26 @@ def group_alive(pgid):
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # macOS answers EPERM when every member is a zombie, and also for a live
+        # member this user may not signal (a setuid descendant). Only the process
+        # table tells them apart; an unreadable table counts as alive.
+        return group_has_live_member(pgid)
+
+
+def group_has_live_member(pgid):
+    try:
+        listed = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,pgid=,stat="],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if listed.returncode != 0:
+        return True
+    for line in listed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == str(pgid) and not fields[2].startswith("Z"):
+            return True
+    return False
 
 
 def stop_group(proc, clock=time.monotonic, sleep=time.sleep):
@@ -132,6 +152,8 @@ def stop_group(proc, clock=time.monotonic, sleep=time.sleep):
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
             return
+        except PermissionError:
+            pass  # Zombie-only on macOS, or a member we may not signal; the probe decides.
         deadline = clock() + budget
         while clock() < deadline:
             proc.poll()  # Reap our child before testing its process group.
