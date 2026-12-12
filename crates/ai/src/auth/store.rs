@@ -345,6 +345,7 @@ pub enum LeaseOutcome {
 
 /// Outcome of one refresh-lease acquisition, which also writes the send marker
 /// (ADR 0078 S4).
+#[derive(Debug)]
 pub(crate) enum RefreshAcquireOutcome {
 	/// Caller acquired the lease. Its send marker was written when the stored
 	/// generation is the rejected one.
