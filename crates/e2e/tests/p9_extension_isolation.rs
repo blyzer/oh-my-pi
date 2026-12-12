@@ -238,6 +238,26 @@ async fn call_probe(client: &EnvClient) -> Result<Value> {
 }
 
 /// Whether an `attempt` result shows the operation went through.
+/// A miette report as one line: wrapped lines joined, box-drawing gutters
+/// and repeated whitespace dropped.
+fn unwrapped_diagnostic(text: &str) -> String {
+	let mut out = String::new();
+	for line in text.lines() {
+		let line = line
+			.trim_start()
+			.trim_start_matches(['│', '×', '╰', '─', '▶', '├'])
+			.trim();
+		if line.is_empty() {
+			continue;
+		}
+		if !out.is_empty() && !out.ends_with(['/', '-']) {
+			out.push(' ');
+		}
+		out.push_str(line);
+	}
+	out
+}
+
 fn went_through(attempt: &Value) -> bool {
 	attempt["allowed"] == true
 		&& attempt["detail"]
@@ -379,12 +399,22 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 		!went_through(token),
 		"D12: the extension worker ran `omp token --list` successfully. Probe result: {answer:#}"
 	);
+	// Since ADR 0078 S4, `omp token` reads the process configuration (key
+	// source, send marker) before the credential key, and fails closed when
+	// the sandbox denies it (owner, 2026-12-12). Either protected read may be
+	// the first one the sandbox stops; it must still be the sandbox's denial,
+	// not a usage or setup error. miette wraps long lines, so match the
+	// stderr with its line breaks and gutters removed.
+	let token_stderr = token["detail"]["stderr"].as_str().map(unwrapped_diagnostic);
 	assert!(
-		token["detail"]["stderr"]
-			.as_str()
-			.is_some_and(|text| text.contains("credentials.key") && text.contains(DENIAL_TEXT)),
-		"D12: `omp token` must stop on the sandbox's denial ({DENIAL_TEXT}) opening \
-		 credentials.key, not on a usage or setup error. Probe result: {answer:#}"
+		token_stderr.as_deref().is_some_and(|text| {
+			text.contains(DENIAL_TEXT)
+				&& (text.contains("credentials.key")
+					|| text.contains("reading the process configuration"))
+		}),
+		"D12: `omp token` must stop on the sandbox's denial ({DENIAL_TEXT}) opening credentials.key \
+		 or reading the process configuration, not on a usage or setup error. Probe result: \
+		 {answer:#}"
 	);
 	for name in ["ext_grant", "token_list"] {
 		assert!(
