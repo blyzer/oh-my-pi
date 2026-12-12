@@ -2,8 +2,8 @@
 //! plain value kind and no credential marker (ADR 0058 D2). This test binary
 //! links every declaration, so the lookup sees the production registry.
 
-use omp_con::{Ctx, ValueKind};
-use omp_tools::config_device::ALLOWED;
+use omp_con::{Ctx, SetSource, Value, ValueKind};
+use omp_tools::config_device::{ALLOWED, NAME_BARRIER_EXEMPT};
 
 const MARKERS: [&str; 6] = ["credential", "secret", "token", "key", "password", "header"];
 
@@ -29,10 +29,24 @@ fn every_allowlisted_name_is_a_declared_plain_setting() {
 			var.ty.kind
 		);
 		assert!(
-			!MARKERS.iter().any(|marker| name.contains(marker)),
-			"{name} carries a credential marker"
+			!MARKERS.iter().any(|marker| name.contains(marker)) || NAME_BARRIER_EXEMPT.contains(name),
+			"{name} carries a credential marker and is not exempt"
 		);
 	}
+}
+
+#[test]
+fn the_exempt_token_usage_bool_reads_its_value_through_the_production_device() {
+	fn plain(text: &str) -> String {
+		text.to_owned()
+	}
+	let ctx = Ctx::new();
+	ctx.set_value("cl_display_show_token_usage", Value::Bool(true), SetSource::Code)
+		.expect("set exempt bool");
+	let report = omp_tools::config_device::render(&ctx, Some("cl_display_show_token_usage"), plain)
+		.expect("read the exempt bool through the production allowlist");
+	assert!(report.contains("value: true"), "report: {report}");
+	assert!(report.contains("type: bool"), "report: {report}");
 }
 
 #[test]

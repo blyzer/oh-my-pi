@@ -873,6 +873,26 @@ impl Ctx {
 			.map(|_| ())
 	}
 
+	/// Parses `text` as a value of variable `name`'s declared type, with the
+	/// console's own coercion. Writes nothing: a caller commits the value with
+	/// [`Ctx::set_value`].
+	///
+	/// # Errors
+	///
+	/// The errors [`Ctx::value`] gives for an unknown name, and
+	/// [`ConError::TypeMismatch`] when `text` does not parse as the variable's
+	/// type.
+	pub fn parse_value(&self, name: &str, text: &str) -> ConResult<Value> {
+		let var = self.var(name)?;
+		script::coerce_one(&script::Arg::Atom(Str::new(text)), var.ty).map_err(|_| {
+			ConError::TypeMismatch {
+				name:     var.name.to_str(),
+				expected: var.ty.kind,
+				got:      Str::new(text),
+			}
+		})
+	}
+
 	/// Drops the host/session override of a variable, so it falls back to the
 	/// value its scope inherits (see [`Ctx::unset`]).
 	pub fn reset(&self, name: &str) -> ConResult<()> {
