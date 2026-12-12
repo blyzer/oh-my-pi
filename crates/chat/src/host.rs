@@ -3168,6 +3168,7 @@ impl Presenter {
 				}
 			},
 			HostAction::DisplayReset => Routed::DisplayReset,
+			HostAction::DisplaySettingChanged => Routed::RebuildProjection,
 			HostAction::ModelsReplaced(roster) => {
 				self.replace_models(roster.into_rows());
 				Routed::Repaint
@@ -6745,5 +6746,193 @@ mod resize_policy_tests {
 			Duration::ZERO,
 		);
 		assert!(width_change_erases_scrollback(&mut projection));
+	}
+}
+
+#[cfg(test)]
+mod session_projection_tests {
+	use omp_con::{SetSource, Value};
+
+	use super::{resize_policy_tests::host, *};
+	use crate::actions::CL_TOOLS_EXPANDED;
+
+	/// A session-layer write to `cl_tools_expanded` made after the host has
+	/// started reaches the next projection without a restart: the projection
+	/// options are re-read from the live convar on each call.
+	#[test]
+	fn a_session_write_after_start_reaches_the_next_projection() {
+		let con = Arc::new(
+			crate::HostMailbox::new()
+				.attach(omp_con::Ctx::builder())
+				.build(),
+		);
+		let host = host(Arc::clone(&con));
+		assert!(!host.presenter.project_options().expanded);
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write after start");
+		assert!(CL_TOOLS_EXPANDED.get(&con));
+		assert!(host.presenter.project_options().expanded);
+	}
+}
+
+#[cfg(test)]
+mod display_redraw_tests {
+	use std::time::Duration;
+
+	use omp_con::{SetSource, Value};
+	use omp_tui::frame_text;
+
+	use super::{resize_policy_tests::host as _unused, *};
+	use crate::{
+		actions::{forward_display_writes, redraw_for_session_write},
+		notices::update::UpdateAvailable,
+	};
+
+	/// A native host on `con`, with the receivers of every command channel it
+	/// could send on, so a test can assert that none carried traffic.
+	fn native_host(
+		con: Arc<Ctx>,
+	) -> (NativeHost, flume::Receiver<HostCommand>, flume::Receiver<Up>) {
+		let mut dom = Dom::new();
+		let (snapshot, dom_events) = dom.subscribe();
+		let (_, kernel_events) = flume::unbounded();
+		let (commands, command_rx) = flume::unbounded();
+		let (up, up_rx) = flume::unbounded();
+		let host = NativeHost::new(
+			HostOptions {
+				snapshot,
+				dom_events,
+				kernel_events,
+				commands,
+				up,
+				con,
+				models: Vec::new(),
+				cycle: Vec::new(),
+				model: ModelBadge::from_identifier("test/model"),
+				project: PathBuf::new(),
+				welcome: crate::welcome::WelcomeFacts::default(),
+				ui: UiContext::default(),
+				services: Arc::new(crate::overlays::NoServices),
+				speech: None,
+				resuming: true,
+				initial_panel: None,
+			},
+			Size::new(80, 24),
+		);
+		(host, command_rx, up_rx)
+	}
+
+	fn mailbox_con() -> Arc<Ctx> {
+		Arc::new(HostMailbox::new().attach(Ctx::builder()).build())
+	}
+
+	/// Takes every queued redraw request, returning how many were queued.
+	fn queued_redraws(con: &Ctx) -> usize {
+		con.user::<HostMailbox>()
+			.expect("mailbox")
+			.drain()
+			.filter(|action| matches!(action, HostAction::DisplaySettingChanged))
+			.count()
+	}
+
+	/// An update card shows its expanded body only while `cl_tools_expanded` is
+	/// set, so the rendered frame tells the two projections apart.
+	const EXPANDED_ONLY: &str = "channel. Run:";
+
+	/// A session write to `cl_tools_expanded` reaches an idle native host: the
+	/// host's mailbox wakes it with a redraw request, the projection rebuilds,
+	/// and the next frame shows the expanded state. Nothing is sent to the
+	/// controller, the kernel, or the agent.
+	#[tokio::test]
+	async fn an_idle_host_repaints_after_a_session_write_to_a_display_setting() {
+		let con = mailbox_con();
+		let mailbox = con.user::<HostMailbox>().expect("mailbox");
+		let (mut host, commands, up) = native_host(Arc::clone(&con));
+		mailbox.post(HostAction::UpdateAvailable(
+			UpdateAvailable::new("99.0.0", "stable").expect("valid update"),
+		));
+		host.poll().expect("apply the update card");
+		let collapsed = frame_text(&host.frame);
+		assert!(collapsed.contains("Update Available"), "{collapsed}");
+		assert!(!collapsed.contains(EXPANDED_ONLY), "{collapsed}");
+
+		let forwarder =
+			tokio::spawn(forward_display_writes(Arc::clone(&con), con.subscribe_session_writes()));
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write");
+
+		// No input and no other message: the host waits on its mailbox exactly as
+		// the terminal loop does, and the forwarder is the only thing that can wake it.
+		let action = tokio::time::timeout(Duration::from_secs(5), mailbox.next())
+			.await
+			.expect("a redraw request within 5s")
+			.expect("mailbox open");
+		forwarder.abort();
+		assert_eq!(action, HostAction::DisplaySettingChanged);
+		let routed = host
+			.presenter
+			.act(action)
+			.expect("handle the redraw request");
+		assert_eq!(routed, Routed::RebuildProjection);
+		host.refresh();
+
+		let expanded = frame_text(&host.frame);
+		assert!(expanded.contains(EXPANDED_ONLY), "{expanded}");
+		assert!(host.presenter.project_options().expanded);
+		assert!(
+			host
+				.blocks()
+				.iter()
+				.any(|block| block.kind == BlockKind::Notice),
+			"the redraw keeps the transcript"
+		);
+		assert!(!host.presenter.turn_active, "a redraw starts no turn");
+		assert!(commands.try_recv().is_err(), "a redraw sends no controller command");
+		assert!(up.try_recv().is_err(), "a redraw sends no kernel command");
+	}
+
+	/// Five rapid writes to one display setting coalesce into one pending
+	/// redraw. The host takes it once, and a write after that posts a fresh
+	/// request.
+	#[test]
+	fn rapid_display_writes_post_one_redraw_until_the_host_takes_it() {
+		let con = mailbox_con();
+		let writes = con.subscribe_session_writes();
+		for n in 0..5 {
+			con.set_value("cl_tools_expanded", Value::Bool(n % 2 == 0), SetSource::Script)
+				.expect("session write");
+		}
+		let posted = writes
+			.try_iter()
+			.filter(|(name, _)| redraw_for_session_write(&con, name.as_str()))
+			.count();
+		assert_eq!(posted, 1, "five writes coalesce into one request");
+		assert_eq!(queued_redraws(&con), 1);
+		assert_eq!(queued_redraws(&con), 0, "the host took the one request");
+
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Script)
+			.expect("session write");
+		let posted = writes
+			.try_iter()
+			.filter(|(name, _)| redraw_for_session_write(&con, name.as_str()))
+			.count();
+		assert_eq!(posted, 1, "a write after the take posts again");
+	}
+
+	/// A session write to a setting outside `DISPLAY_SETTINGS` posts nothing,
+	/// though the write itself commits.
+	#[test]
+	fn a_session_write_outside_the_display_set_posts_nothing() {
+		let con = mailbox_con();
+		let writes = con.subscribe_session_writes();
+		con.set_value("cl_status_compact_thinking", Value::Bool(false), SetSource::Script)
+			.expect("session write to a non-display setting");
+		assert!(!crate::actions::is_display_setting("cl_status_compact_thinking"));
+		let posted = writes
+			.try_iter()
+			.filter(|(name, _)| redraw_for_session_write(&con, name.as_str()))
+			.count();
+		assert_eq!(posted, 0);
+		assert_eq!(queued_redraws(&con), 0);
 	}
 }
