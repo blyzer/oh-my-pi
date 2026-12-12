@@ -2589,6 +2589,37 @@ mod tests {
 		id::{AccountId, PrincipalId},
 	};
 
+	/// A login engine that refuses every login. Listing accounts never starts
+	/// one.
+	#[derive(Clone, Copy)]
+	struct InertLogin(AuthMethod);
+
+	impl AuthLoginEngine for InertLogin {
+		fn method(&self) -> AuthMethod {
+			self.0
+		}
+
+		fn supports(&self, _provider: &omp_catalog::ProviderId<str>) -> bool {
+			true
+		}
+
+		fn begin(
+			&self,
+			_request: LoginRequest,
+			_spec: omp_catalog::AuthSpecId,
+		) -> BoxFuture<'_, Result<crate::answer::AuthSession, Error>> {
+			async {
+				Err(Error::new(
+					ErrorKind::InternalInvariant,
+					crate::error::ErrorPhase::Authentication,
+					crate::error::RetryAction::Never,
+					crate::receipt::ExecutionReceipt::default(),
+				))
+			}
+			.boxed()
+		}
+	}
+
 	/// ADR 0078 S4: a refresh that reached `dispatching` and left no stored
 	/// result reports `RefreshRequired` through the real `ListAccounts`
 	/// request. A refresh that only reserved its lease stays `Active`.
@@ -2634,16 +2665,30 @@ mod tests {
 				routing:               AccountRoutingContext::default(),
 			})
 			.expect("register account");
+		// The constructor requires a login engine for every method the catalog
+		// names. Listing never starts a login, so each engine only refuses.
+		let catalog = Arc::new(Catalog::embedded().clone());
+		let engines = [
+			AuthMethod::ApiKey,
+			AuthMethod::OAuthPkce,
+			AuthMethod::OAuthDevice,
+			AuthMethod::ApplicationDefault,
+			AuthMethod::AwsCredentialChain,
+			AuthMethod::SessionToken,
+		]
+		.into_iter()
+		.map(|method| Arc::new(InertLogin(method)) as Arc<dyn AuthLoginEngine>)
+		.collect();
 		let manager = AuthManager::new(
-			Arc::new(Catalog::embedded().clone()),
+			Arc::clone(&catalog),
 			Arc::clone(&store),
 			crate::auth::CredentialBroker::system(
-				&Catalog::embedded().clone(),
+				&catalog,
 				crate::auth::CredentialBrokerEngines::default(),
 			)
 			.expect("broker"),
 			pool,
-			Vec::new(),
+			engines,
 			Arc::new(OfflineRefresh),
 		)
 		.expect("manager");
