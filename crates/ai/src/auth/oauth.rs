@@ -2982,8 +2982,9 @@ mod tests {
 			expires_at: None,
 		};
 		let initial = sentinel_tokens();
-		let unused = CountingHttp::scripted(Vec::new());
-		let engine = OAuthEngine::with_entropy(&unused, &TestClock(issued_at), FixedEntropy);
+		let persist_http = CountingHttp::scripted(Vec::new());
+		let persist_clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&persist_http, &persist_clock, FixedEntropy);
 		let freshness = engine
 			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
 			.expect("persist login");
@@ -2999,7 +3000,8 @@ mod tests {
 		let (_directory, store, meta, freshness, issued_at) =
 			dispatch_fixture("dispatch-retry-account", [0x4d; 32]);
 		let http = ScriptedDispatch::new(vec![Exchange::Unsent, Exchange::Unsent, Exchange::Token]);
-		let engine = OAuthEngine::with_entropy(&http, &TestClock(issued_at), FixedEntropy);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
 		let requested_at = issued_at + Duration::from_secs(2);
 		let started = tokio::time::Instant::now();
 		let outcome = engine
@@ -3028,7 +3030,8 @@ mod tests {
 		let requested_at = issued_at + Duration::from_secs(2);
 		let unsent =
 			ScriptedDispatch::new(vec![Exchange::Unsent, Exchange::Unsent, Exchange::Unsent]);
-		let engine = OAuthEngine::with_entropy(&unsent, &TestClock(issued_at), FixedEntropy);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&unsent, &clock, FixedEntropy);
 		let error = engine
 			.refresh_persisted(
 				&dispatch_coordinator("dispatch-exhausted-owner"),
@@ -3054,7 +3057,8 @@ mod tests {
 		);
 		// The next refresh starts over and may now succeed.
 		let next = ScriptedDispatch::new(vec![Exchange::Token]);
-		let engine = OAuthEngine::with_entropy(&next, &TestClock(issued_at), FixedEntropy);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&next, &clock, FixedEntropy);
 		let outcome = engine
 			.refresh_persisted(
 				&dispatch_coordinator("dispatch-exhausted-owner"),
@@ -3078,7 +3082,8 @@ mod tests {
 			let (_directory, store, meta, freshness, issued_at) = dispatch_fixture(account, key);
 			let requested_at = issued_at + Duration::from_secs(2);
 			let http = ScriptedDispatch::new(vec![exchange]);
-			let engine = OAuthEngine::with_entropy(&http, &TestClock(issued_at), FixedEntropy);
+			let clock = TestClock(issued_at);
+			let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
 			let error = engine
 				.refresh_persisted(
 					&dispatch_coordinator("unproven-owner"),
@@ -3104,7 +3109,8 @@ mod tests {
 			);
 			// The next attempt is refused as outcome unknown and sends nothing.
 			let refused = ScriptedDispatch::new(vec![Exchange::Token]);
-			let engine = OAuthEngine::with_entropy(&refused, &TestClock(issued_at), FixedEntropy);
+			let clock = TestClock(issued_at);
+			let engine = OAuthEngine::with_entropy(&refused, &clock, FixedEntropy);
 			let again = engine
 				.refresh_persisted(
 					&dispatch_coordinator("unproven-owner"),
