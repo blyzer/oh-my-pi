@@ -1,6 +1,6 @@
 # 0061. Ratchet: a host-owned held-out gate (omp-evalgate); Skillshare: covered by the signed index plus two small additions
 
-Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 and O3 to O8 below; O2 and O9 stay open (reviewed by EGM 2026-11-13)
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 and O3 to O8 below; O2 answered 2026-12-03 and its ADR 0006 amendment written 2026-12-11; O9 stays open (reviewed by EGM 2026-11-13)
 Date: 2026-11-13
 Area: runtime
 
@@ -171,7 +171,7 @@ Readiness verdict (provisional; the reviewer read fragments), and resolution:
 ## Open questions for the owner
 
 - **O1. Answered 2026-12-03: the recommendation is accepted.** Held-out case contents stay readable in the workspace, as in v1. Recommendation: accept for now and say so in the mode prompt; stronger isolation (running the grader host-side or in a separate sandbox) is a later ADR.
-- **O2. Answered 2026-12-03: yes, the amendment is accepted (the owner accepted this ADR whole).** Does the owner accept the ADR 0006 amendment adding `__evalgate__` (D8)? It gates R2. The amendment text still has to be written and sealed in ADR 0006.
+- **O2. Answered 2026-12-03: yes, the amendment is accepted (the owner accepted this ADR whole).** Does the owner accept the ADR 0006 amendment adding `__evalgate__` (D8)? It gates R2. The amendment text is written in ADR 0006 (2026-12-11, not implemented).
 - **O3. Answered 2026-12-03: the recommendation is accepted.** Where exactly does host storage live (R1)? Recommendation: under the host data directory from `omp_core::dirs`, keyed by project and flow, so flows survive session resume.
 - **O4. Answered 2026-12-03: the recommendation is accepted.** Can a bridge handler raise a user dialog? Not traced. Recommendation: if not, approvals use an ask-style round trip through the model's session, with the digest checked by the host.
 - **O5. Answered 2026-12-03: the recommendation is accepted.** How does a served model id map to a `Pricing`? Recommendation: add a lookup in `omp-catalog` in R2 if none exists.
@@ -182,7 +182,7 @@ Readiness verdict (provisional; the reviewer read fragments), and resolution:
 
 ## Status in omp
 
-**Status: Partially implemented (R0 only).** R0, the pure gate crate `omp-evalgate` (`crates/evalgate`), is in code: 25 tests pass on BuildBuddy (run `5134f7a5-b248-438f-a272-470ebfb1b450`), and the golden vectors come from upstream `c308970263` (`crates/evalgate/tests/golden/generate.ts`). Reusable: ADW acceptance and replay; the autoresearch Director's resume loop; `agent()` and `completion()` in the eval prelude; `Pricing::cost`; the signed extension index and `omp ext`; `omp-secrets` credential rules. Not implemented: the host gate wiring, the store, the bridge op, the helper, `/ratchet`, the credential scan on publish, the skill-only template, autoresearch's tools. Unverified: whether a bridge handler can raise a dialog (O4); the host storage directory API (O3); the served-model-to-pricing lookup (O5); whether a Director can read a handler-written journal entry (E1); install, lock and sync with a stub-entry skill pack.
+**Status: Partially implemented (P0, R0, R1).** P0 is done: O2 is answered (2026-12-03) and the ADR 0006 amendment adding `__evalgate__` is written (ADR 0006, Status in omp; not implemented). R1 is in code: the host store `crates/driver/src/evalgate_store.rs` keys each flow at `evalgate/<sha256 of the canonical project path>/<flow>` under `omp_core::dirs::data_dir(None)` (O3), writes `state.json` atomically through `omp_cache::atomic`, and records approvals by stage as digests from `omp_evalgate::files_digest` and `plan_digest` (D7, R1). BuildBuddy at 19fc878407 (omp-evalgate passed at 45878a6bce, unchanged since): `omp-evalgate` 33 of 33 pass; `omp-driver` `evalgate_store` 17 of 17 pass; full `omp-driver` 961 of 962. The one failure, `adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace`, is a sandbox refusal of an in-workspace write on the runner; it is not verified on the base. R0, the pure gate crate `omp-evalgate` (`crates/evalgate`), is in code: 25 tests pass on BuildBuddy (run `5134f7a5-b248-438f-a272-470ebfb1b450`), and the golden vectors come from upstream `c308970263` (`crates/evalgate/tests/golden/generate.ts`). Reusable: ADW acceptance and replay; the autoresearch Director's resume loop; `agent()` and `completion()` in the eval prelude; `Pricing::cost`; the signed extension index and `omp ext`; `omp-secrets` credential rules. Not implemented: the host gate wiring (nothing calls the store yet), the bridge op, the helper, `/ratchet`, the credential scan on publish, the skill-only template, autoresearch's tools. Unverified: whether a bridge handler can raise a dialog (O4); the served-model-to-pricing lookup (O5); whether a Director can read a handler-written journal entry (E1); install, lock and sync with a stub-entry skill pack.
 
 ## References
 

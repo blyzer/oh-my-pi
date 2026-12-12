@@ -67,6 +67,7 @@ omp-proto = { workspace = true, features = ["tonic"] }
 omp-rpc.workspace = true
 omp-secrets.workspace = true
 omp-cache.workspace = true
+omp-evalgate.workspace = true
 omp-observability.workspace = true
 omp-tool.workspace = true
 omp-tools.workspace = true
