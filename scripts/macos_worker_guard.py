@@ -133,7 +133,7 @@ def group_alive(pgid):
 def group_has_live_member(pgid):
     try:
         listed = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,pgid=,stat="],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return True
     if listed.returncode != 0:
