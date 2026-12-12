@@ -208,14 +208,47 @@ pub struct RefreshedCredential {
 	pub freshness: CredentialFreshness,
 }
 
+/// Terminal provider answer to a refresh: the one answer after which the
+/// stored grant can never renew, so the account is disabled (ADR 0078
+/// Decision 3). Every other failure leaves the account enabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalRefreshCode {
+	/// The provider answered `invalid_grant`: the refresh grant is revoked or
+	/// already spent.
+	InvalidGrant,
+}
+
+impl TerminalRefreshCode {
+	/// The provider's spelling of this answer.
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::InvalidGrant => "invalid_grant",
+		}
+	}
+
+	/// Parses a provider-reported code. Anything outside the terminal set,
+	/// including an unknown spelling, is `None` and keeps the account enabled.
+	#[must_use]
+	pub fn parse(code: &str) -> Option<Self> {
+		match code {
+			"invalid_grant" => Some(Self::InvalidGrant),
+			_ => None,
+		}
+	}
+}
+
 /// Sanitized provider refresh-operation failure.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("credential refresh {code}: {summary}")]
 pub struct RefreshOperationError {
 	/// Stable machine-readable failure code.
-	pub code:    Str,
+	pub code:     Str,
 	/// Bounded secret-free context.
-	pub summary: Str,
+	pub summary:  Str,
+	/// Terminal provider answer, when the provider gave one. `None` for every
+	/// failure that must leave the account enabled.
+	pub terminal: Option<TerminalRefreshCode>,
 }
 
 /// One observable step in refresh coordination.

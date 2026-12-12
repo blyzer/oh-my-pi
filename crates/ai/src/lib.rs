@@ -50,6 +50,7 @@ pub use codec::{
 	ProviderRefreshReason, ProviderResponseHooks, ProviderResponseObservation,
 	ProviderResponseObserver, ProviderSignHookRequest, ProviderSignature,
 };
+pub use account::TerminalRefreshCode;
 pub use error::*;
 pub use event::*;
 pub use id::*;
