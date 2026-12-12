@@ -4843,8 +4843,8 @@ mod grant_tests {
 	use omp_core::Str;
 
 	use super::{
-		ExtGrantArgs, Grant, GrantRefusal, GrantsFile, StatePaths, credential, grant_consent,
-		grant_with, revoke_report,
+		ExtGrantArgs, ExtInstallArgs, ExtUninstallArgs, Grant, GrantRefusal, GrantsFile, Scope,
+		StatePaths, Tier, credential, grant_consent, grant_with, install, revoke_report, uninstall,
 	};
 
 	struct Fixture {
