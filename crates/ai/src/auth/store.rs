@@ -339,10 +339,6 @@ pub(crate) enum RefreshAcquireOutcome {
 	Acquired(PersistentLease),
 	/// Another process owns an unexpired lease.
 	Held {
-		/// Current opaque owner.
-		owner:         Str,
-		/// Current fencing epoch.
-		epoch:         u64,
 		/// Expiry in Unix milliseconds.
 		expires_at_ms: u64,
 	},
@@ -1282,15 +1278,11 @@ impl CredentialStore {
 				|row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?)),
 			)
 			.optional()?;
-		if let Some((held_owner, epoch, held_until)) = &current
+		if let Some((held_owner, _, held_until)) = &current
 			&& *held_until > now_ms
 			&& held_owner != owner
 		{
-			return Ok(RefreshAcquireOutcome::Held {
-				owner:         Str::new(held_owner.as_str()),
-				epoch:         *epoch,
-				expires_at_ms: *held_until,
-			});
+			return Ok(RefreshAcquireOutcome::Held { expires_at_ms: *held_until });
 		}
 		let marked: Option<u64> = transaction
 			.query_row(
