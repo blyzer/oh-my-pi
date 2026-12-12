@@ -25,7 +25,12 @@ use omp_ai::{
 		RetryAfterInput, RotationPolicy, parse_retry_after_inputs,
 	},
 };
+use omp_ai::auth::{
+	key::{HeadlessKeySource, KeyId},
+	store::{CredentialOrigin, CredentialStore, LeaseOutcome, OAuthCredentialImport},
+};
 use omp_catalog::{ProviderId, RouteId};
+use omp_core::{SecretString, Ulid};
 use parking_lot::Mutex;
 use tokio::time;
 
@@ -1174,4 +1179,152 @@ fn failed_durable_removal_leaves_the_live_account_and_name_unchanged() {
 	assert!(pool.account(&account).is_some());
 	assert_eq!(pool.name(&account), Some(name("work")));
 	assert_eq!(store.load_names().unwrap().len(), 1, "name deletion rolls back too");
+}
+
+/// Models one provider that accepts only the refresh token it last issued, and
+/// the credential store's copy of that token (ADR 0078 S1 owner fencing).
+struct RotatingProvider {
+	state: Mutex<RotationState>,
+}
+
+struct RotationState {
+	accepted: String,
+	stored:   String,
+	grants:   u64,
+	replays:  u64,
+}
+
+impl RotatingProvider {
+	fn new() -> Arc<Self> {
+		Arc::new(Self {
+			state: Mutex::new(RotationState {
+				accepted: "rt-0".to_owned(),
+				stored:   "rt-0".to_owned(),
+				grants:   0,
+				replays:  0,
+			}),
+		})
+	}
+
+	/// One refresh as a leader performs it: present the stored token, rotate on
+	/// success, and persist the rotated token. Returns the new generation.
+	fn refresh(&self) -> u64 {
+		let mut state = self.state.lock();
+		let presented = state.stored.clone();
+		if presented != state.accepted {
+			state.replays += 1;
+			panic!("provider rejected the stored refresh token");
+		}
+		state.grants += 1;
+		let next = format!("rt-{}", state.grants);
+		state.accepted = next.clone();
+		state.stored = next;
+		state.grants + 1
+	}
+}
+
+#[tokio::test]
+async fn distinct_owner_tokens_hand_off_one_refresh_lease_without_replaying_the_token() {
+	let directory = std::env::temp_dir().join(format!("omp-adr0078-s1-{}", Ulid::generate()));
+	std::fs::create_dir_all(&directory).expect("temporary directory");
+	let keys = Arc::new(HeadlessKeySource::new(KeyId::new("key"), [7_u8; 32]));
+	let store = Arc::new(
+		CredentialStore::open(directory.join("credentials.sqlite"), keys).expect("open store"),
+	);
+	let account = AccountId::new("anthropic:owner-handoff");
+	let principal = PrincipalId::new("owner-handoff");
+	let imported_at = UNIX_EPOCH + Duration::from_secs(100);
+	store
+		.import_oauth_bundle(OAuthCredentialImport {
+			account_id:    account.clone(),
+			principal_id:  principal.clone(),
+			access_token:  SecretString::from("access-0"),
+			refresh_token: SecretString::from("rt-0"),
+			expires_at:    imported_at + Duration::from_secs(3_600),
+			imported_at,
+			origin:        CredentialOrigin::Persistent,
+		})
+		.expect("import OAuth bundle");
+
+	let policy = RefreshPolicy {
+		lease_ttl:         Duration::from_millis(300),
+		renew_interval:    Duration::from_millis(100),
+		max_peer_handoffs: 4,
+	};
+	let owner_holder = format!("{}-{}", std::process::id(), Ulid::generate());
+	let owner_leader = format!("{}-{}", std::process::id(), Ulid::generate());
+	let owner_later = format!("{}-{}", std::process::id(), Ulid::generate());
+	assert_ne!(owner_holder, owner_leader);
+	assert_ne!(owner_leader, owner_later);
+	let provider = RotatingProvider::new();
+
+	// Another owner holds the refresh lease until it expires.
+	let held_now = SystemTime::now();
+	let held = store
+		.try_acquire_lease(&account, "refresh", &owner_holder, held_now, policy.lease_ttl)
+		.expect("holder takes the lease");
+	assert!(matches!(held, LeaseOutcome::Acquired(_)));
+
+	let request = |now: SystemTime, generation: u64| RefreshRequest {
+		account:      account.clone(),
+		principal:    principal.clone(),
+		rejected:     CredentialFreshness {
+			generation,
+			issued_at:   Some(now),
+			expires_at:  Some(now + Duration::from_secs(3_600)),
+			observed_at: now,
+		},
+		requested_at: now,
+	};
+	let fresh = |now: SystemTime, generation: u64| RefreshedCredential {
+		account:   account.clone(),
+		principal: principal.clone(),
+		freshness: CredentialFreshness {
+			generation,
+			issued_at:   Some(now),
+			expires_at:  Some(now + Duration::from_secs(3_600)),
+			observed_at: now,
+		},
+	};
+
+	// The leader must wait for the holder's lease to lapse, then refresh once.
+	let leader_provider = Arc::clone(&provider);
+	let leader_now = SystemTime::now();
+	let leader = RefreshCoordinator::new(owner_leader.clone(), policy.clone())
+		.expect("leader coordinator")
+		.refresh(Arc::clone(&store), request(leader_now, 1), move |_lease| async move {
+			let generation = leader_provider.refresh();
+			Ok(fresh(SystemTime::now(), generation))
+		})
+		.await
+		.expect("leader refresh after holder expiry");
+	assert_eq!(leader.result.freshness.generation, 2);
+	assert!(
+		leader
+			.result
+			.receipt
+			.steps
+			.iter()
+			.any(|step| matches!(step, RefreshStep::PersistentLeaseObserved { .. })),
+		"leader observed the holder's lease before refreshing"
+	);
+
+	// A third owner refreshes after the leader released; it presents the rotated token.
+	let later_provider = Arc::clone(&provider);
+	let later_now = SystemTime::now();
+	let later = RefreshCoordinator::new(owner_later.clone(), policy)
+		.expect("later coordinator")
+		.refresh(Arc::clone(&store), request(later_now, 2), move |_lease| async move {
+			let generation = later_provider.refresh();
+			Ok(fresh(SystemTime::now(), generation))
+		})
+		.await
+		.expect("later refresh");
+	assert_eq!(later.result.freshness.generation, 3);
+
+	let state = provider.state.lock();
+	assert_eq!(state.grants, 2, "exactly one provider grant per refresh");
+	assert_eq!(state.replays, 0, "no spent refresh token was presented");
+	drop(state);
+	let _ = std::fs::remove_dir_all(&directory);
 }
