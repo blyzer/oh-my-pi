@@ -506,8 +506,9 @@ async fn lose_remote(
 /// Control frames take the reserved queue slots, and a control frame that
 /// cannot be queued fails the remote route. Every frame kind is control by
 /// default, so a new kind is never silently droppable. The only data frames are
-/// the stream chunks and stdin, whose loss ends their request as OutcomeUnknown
-/// with a Cancel on the live daemon (see `end_in_flight_as_unknown`).
+/// the stream chunks and stdin, whose loss ends their request as
+/// `OutcomeUnknown` with a Cancel on the live daemon (see
+/// `end_in_flight_as_unknown`).
 fn is_control_frame(frame: &ClientFrame) -> bool {
 	!matches!(
 		frame.body,

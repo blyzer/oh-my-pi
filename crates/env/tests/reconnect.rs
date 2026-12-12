@@ -1411,10 +1411,11 @@ async fn a_saturation_cancel_that_cannot_be_queued_fails_the_remote_route() {
 }
 
 /// Owner decision 2026-12-09: Stdin is data. A stdin burst that finds the
-/// remote queue full ends only its own request as OutcomeUnknown, with a Cancel
-/// on the live daemon. The route stays up: the Cancel takes a control slot, and
-/// a later call still reaches the daemon. Mutation caught: Stdin classed as
-/// control, which fails the whole remote route with ControlQueueFull.
+/// remote queue full ends only its own request as `OutcomeUnknown`, with a
+/// Cancel on the live daemon. The route stays up: the Cancel takes a control
+/// slot, and a later call still reaches the daemon. Mutation caught: Stdin
+/// classed as control, which fails the whole remote route with
+/// `ControlQueueFull`.
 #[tokio::test(start_paused = true)]
 async fn stdin_saturation_ends_only_its_own_request() {
 	let (local_pipe, local) = in_process_frames(8);

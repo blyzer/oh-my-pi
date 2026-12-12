@@ -389,7 +389,8 @@ impl Link {
 	}
 
 	pub(crate) fn connected_epoch(&self) -> Option<u32> {
-		match *self.status.borrow() {
+		let status = *self.status.borrow();
+		match status {
 			LinkStatus::Connected { epoch } => Some(epoch),
 			LinkStatus::Reconnecting { .. } | LinkStatus::Failed => None,
 		}
@@ -417,6 +418,10 @@ impl Link {
 	/// Queues a NEW remote request's frame. The request is recorded as queued
 	/// and not yet forwarded, under the lock the link filter takes to forward
 	/// it. The record is undone when the send fails.
+	#[allow(
+		clippy::result_large_err,
+		reason = "the Err returns the frame to the router, which must not lose it"
+	)]
 	pub(crate) fn queue_opening(
 		&self,
 		remote_tx: &Sender<ClientFrame>,
