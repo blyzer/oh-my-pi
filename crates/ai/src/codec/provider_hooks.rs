@@ -9,7 +9,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use url::Url;
 
 use super::RequestHeader;
-use crate::call::AuthMethod;
+use crate::{account::TerminalRefreshCode, call::AuthMethod};
 
 /// Credential material returned by an extension-owned login or refresh hook.
 pub struct ProviderHookCredential {
@@ -205,6 +205,10 @@ pub enum ProviderHookError {
 	/// The callback returned a value outside its SDK contract.
 	#[error("provider hook returned an invalid result")]
 	InvalidResult,
+	/// The `provider_refresh` callback failed with a terminal provider answer
+	/// (ADR 0078 Decision 3); every other failure is [`Self::Failed`].
+	#[error("provider hook reported a terminal refresh answer")]
+	TerminalRefresh(TerminalRefreshCode),
 }
 
 /// Object-safe callback surface implemented by the extension host composer.
