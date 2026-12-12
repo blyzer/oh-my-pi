@@ -158,7 +158,18 @@ pub fn current_process_ctx() -> Result<omp_con::Ctx> {
 pub fn open_process_credential_store(
 	database: impl AsRef<Path>,
 ) -> Result<std::sync::Arc<omp_ai::auth::CredentialStore>> {
-	let ctx = current_process_ctx()?;
+	// The console decides the key source and the send marker, so a process
+	// that cannot read its configuration fails closed here. Name the root it
+	// was reading: the underlying I/O error carries no path.
+	let ctx = current_process_ctx().map_err(|error| {
+		let root = omp_core::dirs::user_config_root().map_or_else(
+			|_| "the user config root".to_owned(),
+			|root| format!("`{}`", root.display()),
+		);
+		error.wrap_err(format!(
+			"reading the process configuration under {root} before opening the credential store"
+		))
+	})?;
 	omp_driver::registry::open_credential_store_from_con(database, &ctx).into_diagnostic()
 }
 
