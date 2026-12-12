@@ -1442,10 +1442,10 @@ async fn stdin_saturation_ends_only_its_own_request() {
 	run.stdin(input)
 		.await
 		.expect("the stdin is accepted into the caller's stream");
-	let error = run
-		.next_event()
+	let outcome = bounded(run.next_event())
 		.await
-		.expect_err("the exec ends as outcome unknown");
+		.expect("the exec ends within 30 s of real time");
+	let error = outcome.expect_err("the exec ends as outcome unknown");
 	assert!(matches!(error, ClientError::OutcomeUnknown { .. }), "{error:?}");
 
 	let mut cancelled = false;
