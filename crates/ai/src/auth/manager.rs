@@ -3549,6 +3549,86 @@ mod tests {
 		assert!(observer.causes().is_empty());
 	}
 
+	#[tokio::test]
+	async fn refresh_failure_disable_rule_is_identical_on_both_paths() {
+		/// The token endpoint the built-in branch refreshes against.
+		enum Endpoint {
+			Rejects(&'static str),
+			Down,
+		}
+
+		impl OAuthHttpClient for Endpoint {
+			fn execute(
+				&self,
+				_request: OAuthHttpRequest,
+			) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+				async move {
+					match self {
+						Self::Rejects(code) => Ok(OAuthHttpResponse {
+							status:  400,
+							headers: HeaderMap::new(),
+							body:    SecretString::from(format!(r#"{{"error":"{code}"}}"#)),
+						}),
+						Self::Down => Err(OAuthTransportError),
+					}
+				}
+				.boxed()
+			}
+		}
+
+		/// Fails one fresh account's refresh and returns whether it is still
+		/// enabled and the causes of the `credential_disabled` facts emitted. An
+		/// `extension` answer routes the refresh through `provider_refresh`.
+		async fn refresh_failing(
+			name: &'static str,
+			endpoint: Endpoint,
+			extension: Option<ProviderHookError>,
+		) -> (bool, Vec<String>) {
+			let (accounts, account, engine) = renewable_refresh_fixture(name, Arc::new(endpoint));
+			let observer = Arc::new(match extension {
+				Some(answer) => RefreshHookAnswer::new(true, answer),
+				None => RefreshHookAnswer::new(false, ProviderHookError::Failed),
+			});
+			engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+			engine
+				.refresh(account.clone())
+				.await
+				.expect_err("the refresh fails");
+			(accounts.account(&account).expect("account").enabled, observer.causes())
+		}
+
+		let cases = [
+			(
+				"terminal invalid_grant",
+				["refresh-parity-terminal-builtin", "refresh-parity-terminal-extension"],
+				Endpoint::Rejects("invalid_grant"),
+				ProviderHookError::TerminalRefresh(TerminalRefreshCode::InvalidGrant),
+				(false, &["invalid_grant"][..]),
+			),
+			(
+				"non-terminal rejection",
+				["refresh-parity-rejected-builtin", "refresh-parity-rejected-extension"],
+				Endpoint::Rejects("invalid_client"),
+				ProviderHookError::Failed,
+				(true, &[][..]),
+			),
+			(
+				"transport failure",
+				["refresh-parity-transport-builtin", "refresh-parity-transport-extension"],
+				Endpoint::Down,
+				ProviderHookError::Unavailable,
+				(true, &[][..]),
+			),
+		];
+		for (label, [builtin_name, extension_name], endpoint, answer, (enabled, causes)) in cases {
+			let builtin = refresh_failing(builtin_name, endpoint, None).await;
+			let extension = refresh_failing(extension_name, Endpoint::Down, Some(answer)).await;
+			assert_eq!(builtin, extension, "{label}: the two paths end differently");
+			let expected = (enabled, causes.iter().map(|cause| (*cause).to_owned()).collect());
+			assert_eq!(builtin, expected, "{label}: the shared rule");
+		}
+	}
+
 	/// A process environment with no credential variable set.
 	struct NoEnvironment;
 
