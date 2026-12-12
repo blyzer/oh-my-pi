@@ -1229,8 +1229,8 @@ fn rotate(
 	store: &CredentialStore,
 	provider: &RotatingProvider,
 	stored: &Mutex<String>,
-	account: &AccountId<str>,
-	principal: &PrincipalId<str>,
+	account: &AccountId,
+	principal: &PrincipalId,
 ) -> u64 {
 	let presented = stored.lock().clone();
 	let next = provider.grant(&presented);
