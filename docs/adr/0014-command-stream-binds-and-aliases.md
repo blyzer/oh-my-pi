@@ -60,7 +60,7 @@ express.
 
 ## Status in omp
 
-**Status: Implemented.** Binds, toggles, aliases, `exec` and cfg dump/write share one command language. RPC exposes typed verbs only; the owner ruled on 2026-12-11 that a raw remote console-line channel is not wanted, so its absence is the intended design, not a gap. (Earlier reading: "Partially implemented", verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** Binds, toggles, aliases, `exec` and cfg dump/write share one command language; a raw remote console channel was not found. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Language: `bind`, `toggle` (bool flip, enum cycle, explicit value cycle), `alias`, `exec`, `dumpcfg`/`writecfg` in `crates/con/src/builtins.rs`; `+name`/`-name` press and release dispatch in `crates/con/src/ctx.rs`.
 - Default bindings are cfg `bind` lines: `crates/driver/src/keybindings/default.cfg`, `default-macos.cfg`, `default-windows.cfg`.

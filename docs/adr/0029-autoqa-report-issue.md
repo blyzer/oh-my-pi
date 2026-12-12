@@ -39,12 +39,13 @@ needed data, and which repair belongs in the harness.
 
 ## Status in omp
 
-**Status: Partially implemented.** `report_issue@1` and the AutoQA prompt guidance exist and delivery is consent-fenced; the misattribution filter is not found. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** `report_issue@1` and the AutoQA prompt guidance exist and delivery is consent-fenced; the AutoQA enable gate exists (`sv_autoqa_enabled`, added 2026-12-11); the misattribution filter is not found. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Device: `crates/envd/src/report_issue.rs` (redacted local store, tool identity, session and structured verdict) mounted through `crates/envd/src/tools.rs` and reachable via `dyn`; card in `crates/chat/src/cards/report_issue.rs`.
 - Prompt: `AUTO_QA_PROMPT_GUIDANCE` in `crates/tools/src/device.rs` ('False positives are acceptable ...'), injected as `auto_qa_guidance` in `crates/driver/src/headless/kernel.rs`.
 - Delivery: `crates/driver/src/telemetry_upload.rs`, consent-only, endpoint overridable with `OMP_AUTO_QA_PUSH_URL`.
-- Gap: no code or setting for a misattribution filter (grep for `misattribut` finds nothing) and no AutoQA enable convar was found.
+- Gate (owner decision 2026-12-11): `sv_autoqa_enabled` (`SV_AUTOQA_ENABLED`, `crates/tools/src/settings.rs`, default on) removes the `report_issue` device (`ToolSettings::from_con` and the roster row `settings_key`) and omits `auto_qa_guidance` (`PromptOverrides::auto_qa_guidance`, `crates/driver/src/headless/kernel.rs`) when off.
+- Gap: no code or setting for a misattribution filter (grep for `misattribut` finds nothing).
 
 ### Implementation notes (carried over)
 
