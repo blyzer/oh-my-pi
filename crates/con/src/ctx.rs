@@ -1672,12 +1672,44 @@ impl Ctx {
 	}
 
 	/// Restores one `<meta><con><var>` value into the session layer.
+	///
+	/// The journal does not record who made a write, so a replayed write has
+	/// unknown provenance. For a variable that carries
+	/// [`VarFlags::MODEL_WRITABLE`] the write may have been the model's, so it
+	/// is restored as a model-tagged session write: it takes effect for the
+	/// session but is never persistence-eligible through `writecfg`, and the
+	/// archive layer (the user's saved preference) is left untouched. This
+	/// fails closed until the journal records provenance; a user's own session
+	/// write to such a variable is therefore not persisted after a resume
+	/// either. The same gates a [`SetSource::Model`] write meets apply
+	/// (`READONLY`, `UNSAFE`, type and range checks), but unknown provenance
+	/// alone never refuses the restore. Every other variable replays exactly
+	/// as a session-sourced script.
+	///
+	/// # Errors
+	///
+	/// [`ConError::Unknown`] for an unregistered name, a parse or type error
+	/// for a malformed value, and the gates above for a model-writable
+	/// variable.
 	pub fn restore_session_write(&self, name: &str, value: &str) -> ConResult<()> {
-		self.var(name)?;
+		let var = self.var(name)?;
 		let mut script = StrMut::new(name);
 		script.push(' ');
 		script.push_str(value);
-		self.exec(script.as_str(), Source::Session).map(|_| ())
+		if !var.flags.contains(VarFlags::MODEL_WRITABLE) {
+			return self.exec(script.as_str(), Source::Session).map(|_| ());
+		}
+		// Parse the journaled literal exactly as a console statement would,
+		// but accept one statement only: a journaled value never runs commands.
+		let statements = script::parse(&script.as_str().to_str())?;
+		let [statement] = statements.as_slice() else {
+			return Err(ConError::Invalid { name: var.name.to_str() });
+		};
+		let value = script::coerce_set_args(&statement.args[1..], var.ty)
+			.map_err(|issue| issue_error_str(var.name.to_str(), issue))?;
+		self
+			.commit_layer_source(var, value, Origin::Session, SetSource::Model)
+			.map(|_| ())
 	}
 
 	/// Writes the current replayable archive diff through the installed saver.
