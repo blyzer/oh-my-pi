@@ -2576,7 +2576,7 @@ mod tests {
 	use super::{
 		AuthLoginEngine, AuthManager, AuthRefreshEngine, CredentialAffinityError,
 		CredentialAffinityResolver, OAuthLoginEngine, OfflineRefresh, RefreshingCredentialSource,
-		StoredOAuthRefreshEngine, auth_method, auth_store_error, select_auth_spec,
+		StoredOAuthRefreshEngine, auth_method, auth_store_error, credential_error, select_auth_spec,
 		select_login_engine,
 	};
 	use crate::{
