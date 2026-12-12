@@ -1413,6 +1413,22 @@ impl CredentialStore {
 		Ok(DispatchMark::Marked)
 	}
 
+	/// Commits the dispatch boundary for a refresh held under `lease`, just
+	/// before its request leaves the process (ADR 0078 S4). A lost lease sends
+	/// nothing, so it is an error here.
+	pub(crate) fn commit_refresh_dispatch(
+		&self,
+		lease: &PersistentRefreshLease,
+		generation: u64,
+		now: SystemTime,
+	) -> Result<(), StoreError> {
+		let persistent = PersistentLease::from_refresh(lease)?;
+		match self.mark_refresh_dispatching(&persistent, generation, now)? {
+			DispatchMark::Marked | DispatchMark::Unmarked => Ok(()),
+			DispatchMark::LeaseLost => Err(StoreError::LeaseLost),
+		}
+	}
+
 	/// Returns this lease's `dispatching` marker for `generation` to `reserved`
 	/// after a failure proven to happen before the request left the process
 	/// (ADR 0078 S4). Changes no other row; returns whether one changed.

@@ -797,6 +797,10 @@ where
 					let bundle =
 						StoredOAuthBundle::decode(&stored.bundle).map_err(refresh_oauth_operation)?;
 					let refresh_token = bundle.into_refresh().map_err(refresh_oauth_operation)?;
+					// ADR 0078 S4: commit the dispatch boundary before the hook runs.
+					store
+						.commit_refresh_dispatch(&refresh_lease, rejected_generation, requested_at)
+						.map_err(refresh_store_operation)?;
 					let refreshed = hooks
 						.provider_refresh(ProviderRefreshHookRequest {
 							provider,
@@ -901,6 +905,10 @@ where
 						StoredOAuthBundle::decode(&stored.bundle).map_err(refresh_oauth_operation)?;
 					let account_binding = bundle.account_binding().clone();
 					let refresh_token = bundle.into_refresh().map_err(refresh_oauth_operation)?;
+					// ADR 0078 S4: commit the dispatch boundary before the grant leaves.
+					store
+						.commit_refresh_dispatch(&refresh_lease, rejected_generation, requested_at)
+						.map_err(refresh_store_operation)?;
 					let tokens = refresh(refresh_token, account_binding)
 						.await
 						.map_err(refresh_oauth_operation)?;
@@ -2747,6 +2755,95 @@ mod tests {
 		));
 	}
 
+	#[tokio::test]
+	async fn flag_off_refresh_writes_no_marker_and_sends_again() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-flag-off-key"), [0x2d; 32]));
+		// Default options: the send marker is off (ADR 0078 S4).
+		let store = Arc::new(CredentialStore::open(&path, keys).expect("credential store"));
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("flag-off-account"),
+			principal:  PrincipalId::from("flag-off-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let initial = OAuthTokenSet {
+			access_token:      SecretString::from("old-access".to_owned()),
+			refresh_token:     Some(SecretString::from("refresh-once".to_owned())),
+			token_type:        "Bearer".into(),
+			expires_in:        Some(Duration::from_secs(1)),
+			identity_response: SecretString::from("{}".to_owned()),
+			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
+		};
+		// Two retryable answers. The second refresh must reach the transport again:
+		// with no marker, nothing refuses it, and an unconsumed answer fails the test.
+		let retryable = || OAuthHttpResponse {
+			status:  503,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(r#"{"error":"temporarily_unavailable"}"#.to_owned()),
+		};
+		let http = TestHttp(Mutex::new(VecDeque::from([retryable(), retryable()])));
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		let coordinator = RefreshCoordinator::new("oauth-flag-off-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let request = || RefreshRequest {
+			account: meta.account.clone(),
+			principal: meta.principal.clone(),
+			rejected: CredentialFreshness {
+				generation:  freshness.generation,
+				issued_at:   Some(issued_at),
+				expires_at:  freshness.expires_at,
+				observed_at: requested_at,
+			},
+			requested_at,
+		};
+		let first = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				request(),
+				CredentialOrigin::Persistent,
+			)
+			.await;
+		assert!(first.is_err(), "the first answer is a retryable failure");
+		let second = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				request(),
+				CredentialOrigin::Persistent,
+			)
+			.await;
+		assert!(
+			matches!(
+				&second,
+				Err(OAuthCredentialManagerError::Refresh(error))
+					if !matches!(error.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"a flag-off store must not refuse the second refresh as outcome unknown"
+		);
+		assert!(http.0.lock().is_empty(), "the second refresh reached the transport");
+		let tables: u64 = rusqlite::Connection::open(&path)
+			.expect("inspect store")
+			.query_row(
+				"SELECT COUNT(*) FROM sqlite_master WHERE name = 'refresh_send_markers'",
+				[],
+				|row| row.get(0),
+			)
+			.expect("table count");
+		assert_eq!(tables, 0, "a flag-off refresh creates no marker table");
+	}
+
 	const REFRESH_SENTINEL: &str = "REFRESH-TOKEN-SENTINEL-7f3a";
 	const ACCESS_SENTINEL: &str = "ACCESS-TOKEN-SENTINEL-9c1d";
 	const MARKER_COLUMNS: [&str; 7] =
@@ -3063,7 +3160,7 @@ mod tests {
 			.expect("persist login");
 		// A peer process took the refresh lease, sent its grant and crashed. The
 		// lease has lapsed by the time this process asks, and the marker remains.
-		store
+		let peer = match store
 			.try_acquire_refresh_lease(
 				&meta.account,
 				"crashed-peer-owner",
@@ -3071,7 +3168,15 @@ mod tests {
 				Duration::from_secs(30),
 				freshness.generation,
 			)
-			.expect("crashed peer lease");
+			.expect("crashed peer lease")
+		{
+			crate::auth::store::RefreshAcquireOutcome::Acquired(lease) => lease,
+			other => panic!("the peer acquires the lease: {other:?}"),
+		};
+		// The peer committed the dispatch boundary before its grant left.
+		store
+			.mark_refresh_dispatching(&peer, freshness.generation, issued_at + Duration::from_secs(1))
+			.expect("peer dispatch commit");
 		let before = marker_table_cells(&path);
 		assert_eq!(before.len(), 1, "the peer's acquisition wrote the marker");
 		assert_eq!(before[0][2], b"crashed-peer-owner");

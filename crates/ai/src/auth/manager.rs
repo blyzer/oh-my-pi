@@ -3476,6 +3476,19 @@ mod tests {
 	where
 		C: OAuthHttpClient + 'static,
 	{
+		renewable_refresh_fixture_with(name, http, crate::auth::StoreOptions::default())
+	}
+
+	/// The renewable-refresh fixture over a credential store opened with
+	/// `options`.
+	fn renewable_refresh_fixture_with<C>(
+		name: &'static str,
+		http: Arc<C>,
+		options: crate::auth::StoreOptions,
+	) -> (AccountPool, AccountId, StoredOAuthRefreshEngine<C, ImmediateClock>)
+	where
+		C: OAuthHttpClient + 'static,
+	{
 		let suffix = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.unwrap()
@@ -3483,9 +3496,10 @@ mod tests {
 		let store_path =
 			env::temp_dir().join(format!("omp-{name}-{}-{suffix}.sqlite", std::process::id()));
 		let store = Arc::new(
-			CredentialStore::open(
+			CredentialStore::open_with(
 				&store_path,
 				Arc::new(HeadlessKeySource::new(KeyId::new(name), [12; 32])),
+				options,
 			)
 			.expect("credential store"),
 		);
@@ -3596,8 +3610,11 @@ mod tests {
 			}
 		}
 
-		let (accounts, account, engine) =
-			renewable_refresh_fixture("refresh-marker-extension", Arc::new(NoEndpoint));
+		let (accounts, account, engine) = renewable_refresh_fixture_with(
+			"refresh-marker-extension",
+			Arc::new(NoEndpoint),
+			crate::auth::StoreOptions { refresh_send_marker: true },
+		);
 		let observer = Arc::new(RefreshHookAnswer::new(true, ProviderHookError::Failed));
 		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
 		let first = engine
