@@ -771,7 +771,8 @@ fn dyn_catalog(registry: &Registry, request: DynRequest) -> Result<DynReply, Bri
 					BridgeHostError::message(format!("Unknown device from py runtime: {name}"))
 				})?;
 			let schema: Value = serde_json::from_slice(device.schema).map_err(|error| {
-				// lintx-allow: error-format model-facing dyn message, rendered once at the bridge boundary
+				// lintx-allow: error-format model-facing dyn message, rendered once at the
+				// bridge boundary
 				BridgeHostError::message(format!("device `{name}` has an invalid JSON schema: {error}"))
 			})?;
 			Ok(DynReply::Help(DynHelp {
