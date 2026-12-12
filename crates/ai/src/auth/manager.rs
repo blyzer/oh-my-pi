@@ -2569,9 +2569,10 @@ mod tests {
 	use tokio::time;
 
 	use super::{
-		AuthLoginEngine, AuthRefreshEngine, CredentialAffinityError, CredentialAffinityResolver,
-		OAuthLoginEngine, RefreshingCredentialSource, StoredOAuthRefreshEngine, auth_method,
-		auth_store_error, select_auth_spec, select_login_engine,
+		AuthLoginEngine, AuthManager, AuthRefreshEngine, CredentialAffinityError,
+		CredentialAffinityResolver, OAuthLoginEngine, OfflineRefresh, RefreshingCredentialSource,
+		StoredOAuthRefreshEngine, auth_method, auth_store_error, select_auth_spec,
+		select_login_engine,
 	};
 	use crate::{
 		account::{AccountPin, AccountPool, AccountRecord, RefreshCoordinator, RefreshPolicy},
