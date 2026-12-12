@@ -3,6 +3,8 @@
 use std::{fmt::Write as _, fs};
 
 use omp_app::{cli::ConfigScope, config_cmd::set_persisted};
+use omp_con::{ConError, Ctx, SetSource, Source, Value, ValueKind, VarFlags, VarView};
+use omp_core::Str;
 
 /// Folds `yaml` as a v1 settings document through every convar in the
 /// process registry, the way the v1 settings step does before it drops values
@@ -385,4 +387,186 @@ fn a_hostile_project_overlay_cannot_reach_the_process_context() {
 			.as_str(),
 		"low"
 	);
+}
+
+// ADR 0072 test plan, S2 (T6, T7, T8, T13, T14). The security set is the one
+// S2 names: the approval and prefix settings, and the sv_sandbox_* and
+// sv_exec_* families.
+
+const SECURITY_NAMED: [&str; 5] = [
+	"sv_cheats",
+	"sv_tools_approval_mode",
+	"sv_tools_approval",
+	"sv_shell_command_prefix",
+	"sv_browser_cdp_url",
+];
+
+/// The five families T14 writes through each user path, one name each.
+const FAMILIES: [&str; 5] = [
+	"sv_sandbox_mode",
+	"sv_exec_remote_endpoint",
+	"sv_browser_cdp_url",
+	"sv_tools_approval_mode",
+	"sv_shell_command_prefix",
+];
+
+/// Every declared name in the security set.
+fn security_names(ctx: &Ctx) -> Vec<String> {
+	let mut names: Vec<String> = ctx
+		.vars()
+		.map(|var| var.name.to_owned())
+		.filter(|name| {
+			SECURITY_NAMED.contains(&name.as_str())
+				|| name.starts_with("sv_sandbox_")
+				|| name.starts_with("sv_exec_")
+		})
+		.collect();
+	names.sort();
+	names.dedup();
+	for family in FAMILIES {
+		assert!(names.iter().any(|name| name == family), "{family} is not declared");
+	}
+	names
+}
+
+/// A console literal for the variable that differs from its default, so an
+/// accepted write would be visible in the value.
+fn hostile_literal(var: &VarView<'_>) -> String {
+	let current = var.default();
+	match (&current, var.ty.kind) {
+		(Value::Bool(flag), _) => (!flag).to_string(),
+		(_, ValueKind::Enum) => {
+			let now = current.to_str();
+			var.ty
+				.variants
+				.iter()
+				.find(|variant| now.as_str() != **variant)
+				.map_or_else(|| "\"hostile\"".to_owned(), |variant| (*variant).to_owned())
+		},
+		(Value::Int(n), _) => (n + 1).to_string(),
+		_ => "\"hostile\"".to_owned(),
+	}
+}
+
+#[test]
+fn no_security_convar_is_model_writable_or_project_scoped() {
+	let ctx = Ctx::new();
+	for name in security_names(&ctx) {
+		let var = ctx.vars().find(|var| var.name == name).expect("declared");
+		assert!(!var.flags.contains(VarFlags::MODEL_WRITABLE), "{name} is model-writable");
+		assert!(!var.flags.contains(VarFlags::PROJECT), "{name} is project-scoped");
+		let err = ctx
+			.set_value(&name, var.default(), SetSource::Model)
+			.unwrap_err();
+		assert!(matches!(err, ConError::ModelVarDenied { .. }), "{name}: {err:?}");
+	}
+}
+
+#[test]
+fn a_hostile_project_overlay_cannot_set_any_security_convar() {
+	let config = tempfile::tempdir().expect("config directory");
+	// SAFETY: nextest runs each test in its own process.
+	unsafe { std::env::set_var("OMP_CONFIG_DIR", config.path()) };
+	let project = tempfile::tempdir().expect("project directory");
+	let ctx = omp_app::process_ctx(project.path()).expect("context");
+	for name in security_names(&ctx) {
+		let (before, literal) = {
+			let var = ctx.vars().find(|var| var.name == name).expect("declared");
+			(ctx.get(&name), hostile_literal(&var))
+		};
+		let outcome =
+			ctx.exec(&format!("{name} {literal}"), Source::Project(Str::new_static("config.cfg")));
+		assert!(outcome.is_err(), "{name}: a project statement was accepted");
+		assert_eq!(ctx.get(&name), before, "{name}: the project overlay changed the value");
+	}
+}
+
+/// The user's own write paths: the user cfg, console input, an agent-class cfg,
+/// and a global set_persisted.
+#[derive(Clone, Copy, Debug)]
+enum UserPath {
+	Config,
+	Console,
+	Agent,
+	Global,
+}
+
+const USER_PATHS: [UserPath; 4] =
+	[UserPath::Config, UserPath::Console, UserPath::Agent, UserPath::Global];
+
+/// Writes `name` as `text` through one user path, then returns a context that
+/// reads it back.
+fn write_through(path: UserPath, name: &str, text: &str) -> Ctx {
+	let config = tempfile::tempdir().expect("config directory");
+	// SAFETY: nextest runs each test in its own process.
+	unsafe { std::env::set_var("OMP_CONFIG_DIR", config.path()) };
+	let project = tempfile::tempdir().expect("project directory");
+	let line = format!("{name} \"{text}\"");
+	match path {
+		UserPath::Config => {
+			fs::write(config.path().join("config.cfg"), format!("{line}\n")).expect("user cfg");
+		},
+		UserPath::Console => {
+			let ctx = omp_app::process_ctx(project.path()).expect("context");
+			ctx.exec(&line, Source::Console).expect("console write");
+			return ctx;
+		},
+		UserPath::Agent => {
+			let ctx = omp_app::process_ctx(project.path()).expect("context");
+			ctx.exec(&line, Source::Agent(Str::new_static("reviewer")))
+				.expect("agent-class write");
+			return ctx;
+		},
+		UserPath::Global => {
+			set_persisted(project.path(), ConfigScope::Global, name, text).expect("global write");
+		},
+	}
+	omp_app::process_ctx(project.path()).expect("context")
+}
+
+#[test]
+fn user_paths_still_write_the_security_set() {
+	for path in USER_PATHS {
+		let ctx = write_through(path, "sv_sandbox_mode", "read-only");
+		assert_eq!(
+			ctx.get("sv_sandbox_mode"),
+			Some(Value::Enum(Str::new_static("read-only"))),
+			"{path:?}"
+		);
+	}
+}
+
+#[test]
+fn user_paths_still_write_each_security_family() {
+	let cases: [(&str, &str, Value); 5] = [
+		("sv_sandbox_mode", "read-only", Value::Enum(Str::new_static("read-only"))),
+		(
+			"sv_exec_remote_endpoint",
+			"https://example.invalid",
+			Value::Str(Str::new_static("https://example.invalid")),
+		),
+		(
+			"sv_browser_cdp_url",
+			"http://127.0.0.1:9222",
+			Value::Str(Str::new_static("http://127.0.0.1:9222")),
+		),
+		("sv_tools_approval_mode", "always-ask", Value::Enum(Str::new_static("always-ask"))),
+		("sv_shell_command_prefix", "nice", Value::Str(Str::new_static("nice"))),
+	];
+	for (name, text, expected) in cases {
+		for path in USER_PATHS {
+			let ctx = write_through(path, name, text);
+			assert_eq!(ctx.get(name), Some(expected.clone()), "{name} through {path:?}");
+		}
+	}
+}
+
+#[test]
+fn security_names_carry_no_readonly_or_unsafe() {
+	let ctx = Ctx::new();
+	for name in security_names(&ctx) {
+		let var = ctx.vars().find(|var| var.name == name).expect("declared");
+		assert!(!var.flags.contains(VarFlags::READONLY), "{name} is READONLY");
+		assert!(!var.flags.contains(VarFlags::UNSAFE), "{name} is UNSAFE");
+	}
 }
