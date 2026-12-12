@@ -2633,25 +2633,33 @@ mod tests {
 				routing:               AccountRoutingContext::default(),
 			})
 			.expect("register account");
-		let control = super::AuthControlHandle::offline(
+		let manager = AuthManager::new(
 			Arc::new(Catalog::embedded().clone()),
 			Arc::clone(&store),
+			crate::auth::CredentialBroker::system(
+				&Catalog::embedded().clone(),
+				crate::auth::CredentialBrokerEngines::default(),
+			)
+			.expect("broker"),
 			pool,
+			Vec::new(),
+			Arc::new(OfflineRefresh),
 		)
-		.expect("control");
-		let listed = |control: &super::AuthControlHandle| {
-			let control = control.clone();
+		.expect("manager");
+		let listed = |manager: &AuthManager| {
+			let manager = manager.clone();
 			async move {
-				match control
+				match manager
 					.execute(crate::call::AuthRequest::ListAccounts { provider: None })
 					.await
 				{
 					Ok(crate::answer::AuthAnswer::Accounts(accounts)) => accounts,
-					other => panic!("ListAccounts answers accounts: {other:?}"),
+					Ok(_) => panic!("ListAccounts answers accounts"),
+					Err(error) => panic!("ListAccounts succeeds: {error:?}"),
 				}
 			}
 		};
-		assert_eq!(listed(&control).await[0].state, AccountState::Active);
+		assert_eq!(listed(&manager).await[0].state, AccountState::Active);
 
 		// A lease that only reserved, then expired, does not block.
 		let lease = match store
@@ -2664,16 +2672,16 @@ mod tests {
 			)
 			.expect("acquire")
 		{
-			crate::auth::RefreshAcquireOutcome::Acquired(lease) => lease,
+			crate::auth::store::RefreshAcquireOutcome::Acquired(lease) => lease,
 			other => panic!("the lease is acquired: {other:?}"),
 		};
-		assert_eq!(listed(&control).await[0].state, AccountState::Active, "reserved never blocks");
+		assert_eq!(listed(&manager).await[0].state, AccountState::Active, "reserved never blocks");
 
 		// Once the dispatch boundary is committed, the account needs a login.
 		store
 			.mark_refresh_dispatching(&lease, metadata.generation, SystemTime::now())
 			.expect("dispatch commit");
-		assert_eq!(listed(&control).await[0].state, AccountState::RefreshRequired);
+		assert_eq!(listed(&manager).await[0].state, AccountState::RefreshRequired);
 	}
 
 	#[test]
