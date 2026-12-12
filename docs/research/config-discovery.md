@@ -1,6 +1,6 @@
 # Gap 7: Copilot instructions, `.github/instructions` and `~/.ssh/config`
 
-Line numbers match `crates/driver/src/discovery/rules.rs` at PR #985 head `5b42691d3d`; the item name in backticks is authoritative if lines move.
+Line numbers match `crates/driver/src/discovery/rules.rs` as of PR #985 (2026-12-12); the item name in backticks is authoritative if lines move.
 
 Status: research only. Nothing here is implemented or authorized.
 Date: 2026-11-13 (plan and open questions updated 2026-11-14 to match the revised ADR)

@@ -1,7 +1,7 @@
 # 0065. Discovery of Copilot instructions, `.github/instructions` rules, and an explicit import of `~/.ssh/config`
 
 
-> Line numbers in this ADR's `rules.rs:` references match `crates/driver/src/discovery/rules.rs` at PR #985 head `5b42691d3d` (2026-12-12); the item name in backticks is authoritative if lines move.
+> Line numbers in this ADR's `rules.rs:` references match `crates/driver/src/discovery/rules.rs` as of PR #985 (2026-12-12); the item name in backticks is authoritative if lines move.
 
 Status: Proposed 2026-11-14; review findings resolved (EGM not required for gap 7)
 Date: 2026-11-13 (revised 2026-11-14)
