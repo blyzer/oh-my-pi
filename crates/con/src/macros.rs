@@ -43,6 +43,9 @@ macro_rules! __var_flag {
 	(project) => {
 		$crate::VarFlags::PROJECT
 	};
+	(model_writable) => {
+		$crate::VarFlags::MODEL_WRITABLE
+	};
 }
 
 /// Declares console variables and their typed handles.

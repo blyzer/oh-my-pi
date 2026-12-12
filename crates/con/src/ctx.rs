@@ -58,6 +58,11 @@ pub enum SetSource {
 	Script,
 	/// Authority patch on a replica; bypasses gates and `validate`.
 	Replication,
+	/// A write made on behalf of the model through a tool call. Gated like
+	/// `Script` (`READONLY`, `UNSAFE`), and refused unless the variable carries
+	/// [`VarFlags::MODEL_WRITABLE`]. It commits to the session layer, tagged so
+	/// that persistence skips it.
+	Model,
 }
 
 /// Origin of a command stream.
@@ -866,6 +871,7 @@ impl Ctx {
 		let origin = match source {
 			SetSource::Code | SetSource::Replication => Origin::Host,
 			SetSource::Script => Origin::Script(Str::new_static("console")),
+			SetSource::Model => Origin::Session,
 		};
 		let var = self.var(name)?;
 		self
@@ -924,18 +930,18 @@ impl Ctx {
 				},
 				Origin::Default => {
 					layers.archive.remove(name.as_str());
-					layers.session.remove(name.as_str()).is_some()
+					layers.remove_session(name.as_str())
 				},
 				Origin::Engagement(id) => {
 					if let Some(layer) = layers.engagements.iter_mut().find(|layer| layer.id == *id) {
 						layer.values.remove(name.as_str());
 						false
 					} else {
-						layers.session.remove(name.as_str()).is_some()
+						layers.remove_session(name.as_str())
 					}
 				},
 				Origin::Session | Origin::Script(_) | Origin::Host => {
-					layers.session.remove(name.as_str()).is_some()
+					layers.remove_session(name.as_str())
 				},
 			}
 		};
@@ -1061,12 +1067,14 @@ impl Ctx {
 					let main = std::mem::take(&mut layers.session);
 					touched.extend(main.keys().cloned());
 					layers.parked = Some(main);
+					layers.parked_tags = Some(std::mem::take(&mut layers.model));
 				},
 				ScopeSession::Restore => {
 					if let Some(main) = layers.parked.take() {
 						touched.extend(layers.session.keys().cloned());
 						touched.extend(main.keys().cloned());
 						layers.session = main;
+						layers.model = layers.parked_tags.take().unwrap_or_default();
 					}
 				},
 				ScopeSession::Park => {},
@@ -1234,7 +1242,7 @@ impl Ctx {
 	/// or publishing a session write; the effective value is refreshed.
 	pub fn clear_session_write(&self, name: &str) -> ConResult<()> {
 		let var = self.var(name)?;
-		let removed = self.layers.write().session.remove(var.name).is_some();
+		let removed = self.layers.write().remove_session(var.name);
 		if removed {
 			self.refresh(var.name, SetSource::Code);
 		}
@@ -1314,7 +1322,8 @@ impl Ctx {
 	}
 
 	pub(crate) fn has_session_write(&self, name: &str) -> bool {
-		self.layers.read().session.contains_key(name)
+		let layers = self.layers.read();
+		layers.session.contains_key(name) && !layers.model.contains(name)
 	}
 
 	fn refresh(&self, name: &str, source: SetSource) {
@@ -1380,7 +1389,7 @@ impl Ctx {
 				},
 				Origin::Default => {
 					layers.archive.remove(name.as_str());
-					layers.session.remove(name.as_str());
+					layers.remove_session(name.as_str());
 					Origin::Default
 				},
 				Origin::Engagement(id) => {
@@ -1388,12 +1397,12 @@ impl Ctx {
 						layer.values.insert(name.clone(), value);
 						Origin::Engagement(id)
 					} else {
-						layers.session.insert(name.clone(), value);
+						layers.set_session(name.clone(), value, source == SetSource::Model);
 						Origin::Session
 					}
 				},
 				Origin::Session | Origin::Script(_) | Origin::Host => {
-					layers.session.insert(name.clone(), value);
+					layers.set_session(name.clone(), value, source == SetSource::Model);
 					Origin::Session
 				},
 			};
@@ -1447,7 +1456,10 @@ impl Ctx {
 		{
 			return Err(ConError::ReplicatedWrite { name: name() });
 		}
-		if source == SetSource::Script {
+		if source == SetSource::Model && !var.flags.contains(VarFlags::MODEL_WRITABLE) {
+			return Err(ConError::ModelVarDenied { name: name() });
+		}
+		if matches!(source, SetSource::Script | SetSource::Model) {
 			if var.flags.contains(VarFlags::READONLY) {
 				return Err(ConError::ReadOnly { name: name() });
 			}

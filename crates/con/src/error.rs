@@ -113,6 +113,13 @@ pub enum ConError {
 		/// The variable name.
 		name: Str,
 	},
+	/// A model-attributed write named a variable that does not carry
+	/// `VarFlags::MODEL_WRITABLE`.
+	#[error("`{name}` is not model-writable")]
+	ModelVarDenied {
+		/// The variable name.
+		name: Str,
+	},
 	/// Var carries `UNSAFE` and the `sv_cheats` gate is disabled.
 	#[error("`{name}` is unsafe-gated; requires `sv_cheats true`")]
 	UnsafeGated {

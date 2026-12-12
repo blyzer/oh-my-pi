@@ -1,6 +1,6 @@
 //! Layered convar values and spawn seeds.
 
-use omp_core::{FastHashMap, Str};
+use omp_core::{FastHashMap, FastHashSet, Str};
 use serde::{Deserialize, Serialize};
 
 use crate::{DynamicVarSpec, Value};
@@ -137,6 +137,13 @@ pub struct Layers {
 	/// scope presents its own (`Ctx::adopt_scope`); never consulted for an
 	/// effective value, restored by `Ctx::drop_scope`.
 	pub(crate) parked:      Option<FastHashMap<Str, Value>>,
+	/// Session keys whose current value came from a model-attributed write
+	/// ([`SetSource::Model`](crate::SetSource::Model)). Such a key takes effect
+	/// in the session layer, but [`Self::persisted`] skips it. Any other session
+	/// write to the key clears the tag.
+	pub(crate) model:       FastHashSet<Str>,
+	/// The main scope's `model` tags, parked with `parked`.
+	pub(crate) parked_tags: Option<FastHashSet<Str>>,
 	pub(crate) engagements: Vec<EngagementLayer>,
 	next_id:                u64,
 }
@@ -219,15 +226,38 @@ impl Layers {
 	pub(crate) fn persisted(&self, name: &str) -> Option<&Value> {
 		self
 			.engagement_value(name)
-			.or_else(|| self.session.get(name))
+			.or_else(|| {
+				self
+					.session
+					.get(name)
+					.filter(|_| !self.model.contains(name))
+			})
 			.or_else(|| self.archive.get(name))
+	}
+
+	/// Commits `value` to the session layer. `model` tags the key as a
+	/// model-attributed write; any other session write clears the tag.
+	pub(crate) fn set_session(&mut self, name: Str, value: Value, model: bool) {
+		if model {
+			self.model.insert(name.clone());
+		} else {
+			self.model.remove(name.as_str());
+		}
+		self.session.insert(name, value);
+	}
+
+	/// Removes the session override and its model tag. Returns whether a
+	/// session override was present.
+	pub(crate) fn remove_session(&mut self, name: &str) -> bool {
+		self.model.remove(name);
+		self.session.remove(name).is_some()
 	}
 
 	/// Whether the user's own configuration supplies `name`: the session,
 	/// class, inherited, or archive layer. A project overlay, a director
 	/// engagement, and the registration default are not the user's choice.
 	pub(crate) fn user_set(&self, name: &str) -> bool {
-		self.session.contains_key(name)
+		(self.session.contains_key(name) && !self.model.contains(name))
 			|| self.class.contains_key(name)
 			|| self.inherited.contains_key(name)
 			|| self.archive.contains_key(name)
@@ -269,5 +299,43 @@ mod tests {
 		let id = layers.push(Str::new("probe"), &[(name, Value::Bool(true))]);
 		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Engagement(id)));
 		assert_eq!(layers.effective("cl_probe"), Some(&Value::Bool(true)));
+	}
+
+	#[test]
+	fn a_model_tagged_session_key_takes_effect_but_is_not_persisted() {
+		let mut layers = Layers::default();
+		let name = Str::new("cl_probe");
+		layers.archive.insert(name.clone(), Value::Bool(false));
+		layers.set_session(name.clone(), Value::Bool(true), true);
+		assert_eq!(layers.effective("cl_probe"), Some(&Value::Bool(true)));
+		assert_eq!(layers.effective_origin("cl_probe"), Some(Origin::Session));
+		assert_eq!(layers.persisted("cl_probe"), Some(&Value::Bool(false)));
+	}
+
+	#[test]
+	fn a_model_write_alone_is_not_the_users_choice() {
+		let mut layers = Layers::default();
+		layers.set_session(Str::new("cl_probe"), Value::Bool(true), true);
+		assert!(!layers.user_set("cl_probe"));
+	}
+
+	#[test]
+	fn a_later_user_session_write_replaces_the_model_tag() {
+		let mut layers = Layers::default();
+		let name = Str::new("cl_probe");
+		layers.set_session(name.clone(), Value::Bool(true), true);
+		layers.set_session(name.clone(), Value::Bool(false), false);
+		assert_eq!(layers.persisted("cl_probe"), Some(&Value::Bool(false)));
+		assert!(layers.user_set("cl_probe"));
+	}
+
+	#[test]
+	fn removing_a_session_override_clears_its_model_tag() {
+		let mut layers = Layers::default();
+		let name = Str::new("cl_probe");
+		layers.set_session(name.clone(), Value::Bool(true), true);
+		assert!(layers.remove_session("cl_probe"));
+		assert!(!layers.model.contains("cl_probe"));
+		assert!(!layers.remove_session("cl_probe"));
 	}
 }

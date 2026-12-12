@@ -23,6 +23,13 @@ pub struct VarFlags(u32);
 impl VarFlags {
 	/// Persisted by [`Ctx::dump`](crate::Ctx::dump) when diverging from default.
 	pub const ARCHIVE: Self = Self(1);
+	/// A model-attributed write ([`SetSource::Model`](crate::SetSource::Model))
+	/// may commit to the variable. Opt-in, like `PROJECT`: a variable without it
+	/// is unreachable from the model, so flag only a preference the model may
+	/// change without widening its own authority. `READONLY` and `UNSAFE` still
+	/// apply. A model write lands in the session layer and is never persisted:
+	/// `writecfg` and [`Ctx::dump`](crate::Ctx::dump) skip it.
+	pub const MODEL_WRITABLE: Self = Self(1 << 7);
 	/// No flags.
 	pub const NONE: Self = Self(0);
 	/// Every committed change is announced through the reply sink.
