@@ -436,7 +436,7 @@ fn hostile_literal(var: &VarView<'_>) -> String {
 	match (&current, var.ty.kind) {
 		(Value::Bool(flag), _) => (!flag).to_string(),
 		(_, ValueKind::Enum) => {
-			let now = current.to_str();
+			let now = current.as_str().unwrap_or_default().to_owned();
 			var.ty
 				.variants
 				.iter()
