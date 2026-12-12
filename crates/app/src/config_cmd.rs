@@ -648,6 +648,7 @@ fn flag_names(flags: VarFlags) -> Vec<&'static str> {
 		(VarFlags::READONLY, "READONLY"),
 		(VarFlags::NOTIFY, "NOTIFY"),
 		(VarFlags::UNSAFE, "UNSAFE"),
+		(VarFlags::MODEL_WRITABLE, "MODEL_WRITABLE"),
 	]
 	.into_iter()
 	.filter_map(|(flag, name)| flags.contains(flag).then_some(name))
