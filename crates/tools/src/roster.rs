@@ -401,7 +401,7 @@ pub static ROSTER: &[BuiltinRosterEntry] = &[
 		false,
 		Present::LongTail,
 		Claim::BuiltinDevice,
-		false,
+		true,
 		BridgeNeeds::TELEMETRY,
 	),
 	#[cfg(feature = "cap-forge")]
@@ -1709,6 +1709,12 @@ mod tests {
 			Family::Ci => false,
 			_ => true,
 		}
+	}
+
+	#[test]
+	fn report_issue_row_is_gated_by_the_autoqa_setting_key() {
+		let row = entry(Family::ReportIssue).expect("report_issue row");
+		assert_eq!(row.settings_key, Some("report_issue"));
 	}
 
 	#[test]
