@@ -3466,7 +3466,7 @@ mod tests {
 			.import_oauth(super::OAuthControlImport {
 				provider:      ProviderId::from("kimi-code"),
 				principal:     PrincipalId::from("kimi-user-42"),
-				identity:      Some(Str::new_static("account:refresh-rule")),
+				identity:      Some(Str::from(format!("account:{name}").as_str())),
 				access_token:  Some(SecretString::from("old-access")),
 				refresh_token: SecretString::from("old-refresh"),
 				expires_at_ms: Some(60_000),
