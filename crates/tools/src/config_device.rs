@@ -48,7 +48,22 @@ pub const ALLOWED: &[&str] = &[
 /// the user's `config.cfg` at the next `writecfg` (ADR 0058 O7; owner decision
 /// 2026-12-12, option (a)). Growth is by reviewed PR, one non-archive name at a
 /// time.
-pub const WRITE_ALLOWED: &[&str] = &[];
+pub const WRITE_ALLOWED: &[&str] = &["cl_tools_expanded"];
+
+/// The member of WRITE_ALLOWED whose device writes are model-attributed (ADR
+/// 0072 D2): committed as SetSource::Model, never as a script write.
+const MODEL_WRITE_NAME: &str = "cl_tools_expanded";
+
+/// The provenance a device write to `name` commits with. Only MODEL_WRITE_NAME
+/// is model-attributed; every other name keeps the script provenance it had
+/// before.
+fn write_source(name: &str) -> SetSource {
+	if name == MODEL_WRITE_NAME {
+		SetSource::Model
+	} else {
+		SetSource::Script
+	}
+}
 
 /// Arguments accepted by `config@1`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -177,7 +192,7 @@ impl ConfigDevice {
 	/// layer only (`SetSource::Script`, so the console's gates apply), so the
 	/// value never reaches `config.cfg`. Returns the setting's report.
 	pub fn set(&self, name: &str, text: &str) -> Result<Payload, WriteFault> {
-		self.set_over(WRITE_ALLOWED, name, text)
+		self.set_over_as(WRITE_ALLOWED, name, text, write_source(name))
 	}
 
 	/// Removes this device's session write to `name`, so the setting falls back
@@ -191,15 +206,27 @@ impl ConfigDevice {
 		let origin = Origin::Script(Str::new_static("console"));
 		self
 			.ctx
-			.unset(name, &origin)
+			.unset_with_source(name, &origin, write_source(name))
 			.map_err(|error| refused(name, error))?;
 		self.written.lock().retain(|kept| kept.as_str() != name);
 		self.report(name)
 	}
 
 	/// [`Self::set`] over an explicit allowlist, so a test can put a non-archive
-	/// test setting behind the write path.
+	/// test setting behind the write path. Commits as a script write.
+	#[cfg(test)]
 	fn set_over(&self, allowed: &[&str], name: &str, text: &str) -> Result<Payload, WriteFault> {
+		self.set_over_as(allowed, name, text, SetSource::Script)
+	}
+
+	/// [`Self::set_over`] with explicit provenance.
+	fn set_over_as(
+		&self,
+		allowed: &[&str],
+		name: &str,
+		text: &str,
+		source: SetSource,
+	) -> Result<Payload, WriteFault> {
 		let unknown = || WriteFault::Unknown { name: Str::new(name) };
 		if !allowed.contains(&name) {
 			return Err(unknown());
@@ -218,7 +245,7 @@ impl ConfigDevice {
 			.map_err(|error| refused(name, error))?;
 		self
 			.ctx
-			.set_value(name, value, SetSource::Script)
+			.set_value(name, value, source)
 			.map_err(|error| refused(name, error))?;
 		let mut written = self.written.lock();
 		if !written.iter().any(|kept| kept.as_str() == name) {
@@ -808,6 +835,19 @@ mod tests {
 				"{name}"
 			);
 		}
+	}
+
+	#[test]
+	fn a_model_device_write_to_an_unflagged_name_is_refused() {
+		let ctx = Arc::new(session());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		match device.set_over_as(&["cl_test_device"], "cl_test_device", "true", SetSource::Model) {
+			Err(WriteFault::Refused { reason, .. }) => {
+				assert!(reason.as_str().contains("not model-writable"), "{reason:?}");
+			},
+			other => panic!("expected a model denial, got {other:?}"),
+		}
+		assert_eq!(ctx.value("cl_test_device").expect("read back"), Value::Bool(false));
 	}
 
 	#[test]

@@ -398,7 +398,7 @@ omp_con::var! {
 	/// Expands tool cards in the transcript (Ctrl+O).
 	pub static CL_TOOLS_EXPANDED = cl_tools_expanded: bool {
 		default: false,
-		flags: session,
+		flags: session | model_writable,
 	};
 	/// Show model-initiated tool calls and results in the transcript.
 	pub static CL_SHOWTOOLS = cl_showtools: bool {
