@@ -4,9 +4,9 @@ Status: proposed (three options compared; the owner answered the questions on 20
 Date: 2026-12-03
 Area: runtime
 
-Read against `origin/omp2` at `666dce2412`. Number 0082 is the next free number: on 2026-12-03 the highest `docs/adr/NNNN-*.md` across `origin/omp2` and every remote branch (399 refs under `refs/remotes/origin`) is 0081. It may be renumbered.
+Read against `origin/omp2` at `98b29b390b`. Number 0082 was the next free number on 2026-12-03, when the highest `docs/adr/NNNN-*.md` across `origin/omp2` and every remote branch (399 refs under `refs/remotes/origin`) was 0081. At `98b29b390b` the highest is 0084 (`0083-python-sdk-generated-client.md`, `0084-provider-capabilities-beyond-the-wire.md`), so the next free number is 0085. It may be renumbered.
 
-**Review status.** Draft by one agent, written after the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1): `ReviewIR` becomes a real type, in its own record. No machine review, no owner review, nothing measured, no code written. It proposes no slices: none is grounded in code yet (see Implementation gate).
+**Review status.** Draft by one agent, written after the owner accepted option C of [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md) (ADR 0079, O1): `ReviewIR` becomes a real type, in its own record. The owner answered the open questions on 2026-12-12 (see "Owner decisions 2026-12-12"). Nothing measured, no code written. It proposes no slices: none is grounded in code yet (see Implementation gate).
 
 ## Context
 
@@ -54,11 +54,11 @@ Record the session as events (finding added, finding disposed, coverage marked) 
 
 These are not exclusive: B names the shape, C stores it, and A becomes the producer that fills it.
 
-## Decision (recommendation, not decided)
+## Decision (recommendation; the owner answers of 2026-12-12 govern)
 
 Recommend **B for the shape, C for storage when a run journal exists, A only as a producer**.
 1. **A review session is a recorded object**, not text pasted into a prompt: id, target (the change under review), reviewers, findings, coverage and disposition. Fields beyond those named in the notes' sketch (lines 1263-1272) are not proposed.
-2. **A finding keeps what ompv1 and `review.rs` already carry** (title, body, priority P0 to P3, confidence, path, line range) and adds a **source** (human or agent, and which reviewer) and a **lifecycle state**. The lifecycle values are the notes' list (lines 1325-1333), listed for the owner, not fixed here.
+2. **A finding keeps what ompv1 and `review.rs` already carry** (title, body, priority P0 to P3, confidence, path, line range) and adds a **source** (human or agent, and which reviewer) and a **lifecycle state**. The lifecycle values are the notes' list (lines 1325-1333); who sets each value is fixed by owner answer G6.
 3. **Coverage is recorded apart from findings.** An empty findings list never means approved (notes, lines 1507-1516).
 4. **Disposition is the session's outcome and is not verification.** A review never replaces a gate or the judge (ADR 0053 D1); it is evidence the approval step reads next to `VerificationIR`. Publishing a finding externally is a further step, behind approval, as `review/publish` is today (notes, lines 1574-1601).
 5. **One owned, serde-both-ways type.** Merge the three existing shapes (`ReviewFinding`, `FindingDetails`, `Finding`) into it; the two severity scales are reconciled in it (owner question 3).
