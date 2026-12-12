@@ -771,6 +771,7 @@ fn dyn_catalog(registry: &Registry, request: DynRequest) -> Result<DynReply, Bri
 					BridgeHostError::message(format!("Unknown device from py runtime: {name}"))
 				})?;
 			let schema: Value = serde_json::from_slice(device.schema).map_err(|error| {
+				// lintx-allow: error-format model-facing dyn message, rendered once at the bridge boundary
 				BridgeHostError::message(format!("device `{name}` has an invalid JSON schema: {error}"))
 			})?;
 			Ok(DynReply::Help(DynHelp {
@@ -1217,8 +1218,10 @@ impl SessionBridgeHost {
 			.get()
 			.ok_or_else(|| BridgeHostError::message("eval bridge registry is not bound"))?;
 		let request = serde_json::from_value::<DynRequest>(args)
+			// lintx-allow: error-format model-facing dyn message, rendered once at the bridge boundary
 			.map_err(|error| BridgeHostError::message(format!("invalid dyn request: {error}")))?;
 		serde_json::to_value(dyn_catalog(registry, request)?)
+			// lintx-allow: error-format model-facing dyn message, rendered once at the bridge boundary
 			.map_err(|error| BridgeHostError::message(format!("failed to encode dyn reply: {error}")))
 	}
 }
