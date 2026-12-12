@@ -868,15 +868,33 @@ impl Ctx {
 
 	/// Sets a variable from a dynamic value with explicit provenance.
 	pub fn set_value(&self, name: &str, value: Value, source: SetSource) -> ConResult<()> {
+		self.set_value_report(name, value, source).map(|_| ())
+	}
+
+	/// [`Ctx::set_value`], reporting the layer that received the write.
+	///
+	/// A [`SetSource::Model`] write is gated like a script write and is
+	/// refused unless the variable carries [`VarFlags::MODEL_WRITABLE`]. It
+	/// commits to the session layer, so `committed_to` is [`Origin::Session`],
+	/// and the key is tagged so that persistence never records it.
+	///
+	/// # Errors
+	///
+	/// The errors [`Ctx::set_value`] gives, including
+	/// [`ConError::ModelVarDenied`] for an unflagged variable.
+	pub fn set_value_report(
+		&self,
+		name: &str,
+		value: Value,
+		source: SetSource,
+	) -> ConResult<SetReport> {
 		let origin = match source {
 			SetSource::Code | SetSource::Replication => Origin::Host,
 			SetSource::Script => Origin::Script(Str::new_static("console")),
 			SetSource::Model => Origin::Session,
 		};
 		let var = self.var(name)?;
-		self
-			.commit_layer_source(var, value, origin, source)
-			.map(|_| ())
+		self.commit_layer_source(var, value, origin, source)
 	}
 
 	/// Parses `text` as a value of variable `name`'s declared type, with the
@@ -925,9 +943,36 @@ impl Ctx {
 	/// `SESSION` variable's session override publishes `None` on
 	/// [`Ctx::subscribe_session_writes`].
 	pub fn unset(&self, name: &str, origin: &Origin) -> ConResult<()> {
+		self.unset_with_source(name, origin, statement_source(origin))
+	}
+
+	/// [`Ctx::unset`] with explicit provenance, the removal twin of
+	/// [`Ctx::set_value`].
+	///
+	/// A [`SetSource::Model`] removal is gated like a model write: it is
+	/// refused with [`ConError::ModelVarDenied`] unless the variable carries
+	/// [`VarFlags::MODEL_WRITABLE`], and `READONLY`/`UNSAFE` apply. It always
+	/// clears the session layer, whatever `origin` names, as a model write only
+	/// ever commits there: a model never removes an archive, project or class
+	/// value.
+	///
+	/// # Errors
+	///
+	/// The errors [`Ctx::unset`] gives, plus [`ConError::ModelVarDenied`].
+	pub fn unset_with_source(
+		&self,
+		name: &str,
+		origin: &Origin,
+		source: SetSource,
+	) -> ConResult<()> {
 		let var = self.var(name)?;
-		let source = statement_source(origin);
 		self.check_gates(&var, source)?;
+		let session = Origin::Session;
+		let origin = if source == SetSource::Model {
+			&session
+		} else {
+			origin
+		};
 		let name = var.name.to_str();
 		let session_removed = {
 			let mut layers = self.layers.write();
@@ -1835,7 +1880,13 @@ impl Ctx {
 			return match item.spec {
 				RegItem::Var(spec) => self.dispatch_var(spec, &item.state, &stmt.args[1..], origin),
 				RegItem::Cmd(spec) => {
-					let args = Args { cmd: spec.name, spec: spec.args, values: &stmt.args[1..], origin };
+					let args = Args {
+						cmd: spec.name,
+						spec: spec.args,
+						values: &stmt.args[1..],
+						origin,
+						source: SetSource::Script,
+					};
 					for (i, arg) in spec.args.iter().enumerate() {
 						if arg.required && i >= args.len() {
 							return Err(ConError::MissingArg {
@@ -2213,6 +2264,8 @@ pub struct Args<'a> {
 	spec:   &'static [crate::ArgSpec],
 	values: &'a [Arg],
 	origin: &'a Origin,
+	/// Write provenance a variable-writing command commits with.
+	source: SetSource,
 }
 
 impl<'a> Args<'a> {
@@ -2221,6 +2274,13 @@ impl<'a> Args<'a> {
 	#[must_use]
 	pub const fn origin(&self) -> &'a Origin {
 		self.origin
+	}
+
+	/// Write provenance a variable-writing command commits with: the caller's
+	/// [`SetSource`], so a model-attributed call stays [`SetSource::Model`].
+	#[must_use]
+	pub const fn source(&self) -> SetSource {
+		self.source
 	}
 
 	/// Canonical name of the dispatched static command.
