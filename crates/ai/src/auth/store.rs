@@ -3843,7 +3843,7 @@ mod tests {
 				.return_refresh_to_reserved(&wrong_account, 1)
 				.expect("return")
 		);
-		let wrong_owner = PersistentLease { account_id: one.clone(), ..lease_two.clone() };
+		let wrong_owner = PersistentLease { account_id: one.clone(), ..lease_two };
 		assert!(
 			!store
 				.return_refresh_to_reserved(&wrong_owner, 1)
