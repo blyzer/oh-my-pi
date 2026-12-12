@@ -3,11 +3,14 @@
 //! These pin the engine's own rules: an unflagged variable refuses a
 //! `SetSource::Model` write, a flagged one commits to the session layer, and
 //! `READONLY`/`UNSAFE` apply to a model write as they do to a script write.
-//! Persistence and restart behaviour of model writes are not covered here.
+//! The last group covers replay: a journaled write has unknown provenance, so
+//! restoring one into a `model_writable` variable must not make it
+//! persistence-eligible (ADR 0072 D2, fail closed until the journal records
+//! provenance).
 
 use std::sync::Arc;
 
-use omp_con::{ConError, Ctx, DumpOptions, Origin, SetSource, Value, VarFlags};
+use omp_con::{ConError, Ctx, DumpOptions, Origin, SetSource, Source, Value, VarFlags};
 use parking_lot::Mutex;
 
 omp_con::var! {
@@ -30,6 +33,18 @@ omp_con::var! {
 	pub static UNSAFE_VAR = test::model_unsafe: i32 {
 		default: 0,
 		flags: unsafe | model_writable,
+	};
+	/// Persistable and model-writable, so persistence would be possible if a
+	/// replayed write lost its model tag.
+	pub static REPLAY_VAR = test::model_replay: i32 {
+		default: 0,
+		flags: archive | session | model_writable,
+	};
+	/// Persistable and session-journaled, but not model-writable: replay must
+	/// keep treating it as an ordinary session write.
+	pub static REPLAY_PLAIN_VAR = test::replay_plain: i32 {
+		default: 0,
+		flags: archive | session,
 	};
 }
 
@@ -198,4 +213,140 @@ fn the_model_cannot_enable_sv_cheats() {
 	ctx.run("sv_cheats true")
 		.expect("the console still enables it");
 	assert!(ctx.unsafe_enabled());
+}
+
+// Replay: the journal records no provenance, so a replayed write to a
+// `model_writable` variable is restored as model-tagged (ADR 0072 D2).
+
+const SAVED: &str = "config.cfg";
+
+type Saved = Arc<Mutex<Vec<String>>>;
+
+fn ctx_with_saver() -> (Ctx, Saved) {
+	let saved: Saved = Arc::default();
+	let saved_in = Arc::clone(&saved);
+	let ctx = Ctx::builder()
+		.saver(move |_name, contents| {
+			saved_in.lock().push(contents.to_string());
+			Ok(())
+		})
+		.build();
+	(ctx, saved)
+}
+
+/// What `writecfg` persists: the same dump `write_cfg` hands the saver.
+fn persisted_text(ctx: &Ctx) -> String {
+	ctx.dump_with_options(DumpOptions {
+		include_archived_defaults: true,
+		include_session_defaults: true,
+		..DumpOptions::default()
+	})
+	.as_str()
+	.to_owned()
+}
+
+fn has_line(text: &str, line: &str) -> bool {
+	text.lines().any(|candidate| candidate == line)
+}
+
+/// The user saved `A` (3) in `config.cfg`; a journal replay restores `B` (9).
+fn ctx_with_saved_a_then_replayed_b() -> (Ctx, Saved) {
+	let (ctx, saved) = ctx_with_saver();
+	ctx.exec("test::model_replay 3", Source::Config(SAVED.into()))
+		.expect("the user's saved preference");
+	ctx.restore_session_write("test::model_replay", "9")
+		.expect("replay restores the journaled value");
+	(ctx, saved)
+}
+
+#[test]
+fn a_replayed_write_to_a_model_writable_var_is_not_persisted() {
+	let (ctx, saved) = ctx_with_saved_a_then_replayed_b();
+	assert_eq!(REPLAY_VAR.get(&ctx), 9, "the replayed write takes effect for the session");
+	assert_eq!(ctx.value_origin("test::model_replay").unwrap(), Origin::Session);
+
+	let dump = persisted_text(&ctx);
+	assert!(has_line(&dump, "test::model_replay 3"), "the saved preference is kept: {dump}");
+	assert!(!dump.contains("test::model_replay 9"), "the replayed value must not persist: {dump}");
+
+	ctx.write_cfg(SAVED).expect("write_cfg");
+	let saved = saved.lock();
+	assert!(!saved.is_empty(), "write_cfg saved nothing to inspect");
+	for text in saved.iter() {
+		assert!(has_line(text, "test::model_replay 3"), "{text}");
+		assert!(!text.contains("test::model_replay 9"), "{text}");
+	}
+}
+
+#[test]
+fn a_replayed_write_keeps_the_users_saved_preference() {
+	let (ctx, _saved) = ctx_with_saved_a_then_replayed_b();
+	assert_eq!(REPLAY_VAR.get(&ctx), 9);
+
+	ctx.reset("test::model_replay")
+		.expect("dropping the session override");
+	assert_eq!(REPLAY_VAR.get(&ctx), 3, "the archive layer underneath was never touched");
+	assert!(has_line(&persisted_text(&ctx), "test::model_replay 3"));
+}
+
+#[test]
+fn a_replayed_write_to_an_ordinary_var_is_unchanged() {
+	let (ctx, saved) = ctx_with_saver();
+	ctx.exec("test::replay_plain 3", Source::Config(SAVED.into()))
+		.expect("the user's saved preference");
+	ctx.restore_session_write("test::replay_plain", "5")
+		.expect("replay restores the journaled value");
+	assert_eq!(REPLAY_PLAIN_VAR.get(&ctx), 5);
+	assert_eq!(ctx.value_origin("test::replay_plain").unwrap(), Origin::Session);
+
+	let dump = persisted_text(&ctx);
+	assert!(has_line(&dump, "test::replay_plain 5"), "an unflagged variable persists: {dump}");
+
+	ctx.write_cfg(SAVED).expect("write_cfg");
+	let saved = saved.lock();
+	assert!(
+		saved
+			.iter()
+			.all(|text| has_line(text, "test::replay_plain 5")),
+		"{saved:?}"
+	);
+}
+
+#[test]
+fn a_replay_to_writecfg_to_restart_round_trip_keeps_the_saved_value() {
+	let (ctx, saved) = ctx_with_saved_a_then_replayed_b();
+	ctx.write_cfg(SAVED).expect("write_cfg");
+	let text = saved
+		.lock()
+		.last()
+		.cloned()
+		.expect("write_cfg saved a script");
+
+	let restarted = Ctx::new();
+	restarted
+		.exec(&text, Source::Config(SAVED.into()))
+		.expect("the saved cfg replays");
+	assert_eq!(REPLAY_VAR.get(&restarted), 3, "the restart sees the user's value, not the replay's");
+}
+
+#[test]
+fn a_replayed_write_still_meets_the_model_gates() {
+	let ctx = Ctx::new();
+	let err = ctx
+		.restore_session_write("test::model_ro", "3")
+		.unwrap_err();
+	assert!(matches!(err, ConError::ReadOnly { .. }), "{err:?}");
+	assert_eq!(RO_VAR.get(&ctx), 0);
+
+	let err = ctx
+		.restore_session_write("test::model_unsafe", "3")
+		.unwrap_err();
+	assert!(matches!(err, ConError::UnsafeGated { .. }), "{err:?}");
+	assert_eq!(UNSAFE_VAR.get(&ctx), 0);
+
+	let err = ctx
+		.restore_session_write("test::model_replay", "9; test::model_ok 4")
+		.unwrap_err();
+	assert!(matches!(err, ConError::Invalid { .. } | ConError::Parse(_)), "{err:?}");
+	assert_eq!(OK_VAR.get(&ctx), 0, "a journaled value never runs another command");
 }
