@@ -2733,6 +2733,45 @@ mod tests {
 	}
 
 	#[test]
+	fn peer_after_a_fenced_write_without_release_acquires_without_a_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let refreshed = boxed_secret(b"refreshed");
+		store
+			.put_under_lease(
+				CredentialWrite {
+					account_id:          &account,
+					principal_id:        PrincipalId::from_ref("principal"),
+					kind:                "bearer",
+					secret:              &refreshed,
+					expires_at_ms:       None,
+					origin:              CredentialOrigin::Persistent,
+					now_ms:              2,
+					expected_generation: Some(1),
+				},
+				&lease,
+				start + Duration::from_secs(1),
+			)
+			.expect("fenced store");
+		// The leader crashes before it releases, so its lease expires. A peer
+		// whose request still names generation 1 finds generation 2 stored: it
+		// adopts that generation and no marker is written for it.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(40), 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
 	fn stale_generation_request_writes_no_marker() {
 		let directory = tempdir().expect("temporary directory");
 		let store = marker_store(&directory);

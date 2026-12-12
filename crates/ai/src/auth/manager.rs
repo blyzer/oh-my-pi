@@ -3374,11 +3374,17 @@ mod tests {
 		subscribed: bool,
 		answer:     ProviderHookError,
 		disabled:   Mutex<Vec<CredentialDisabledObservation>>,
+		calls:      std::sync::atomic::AtomicUsize,
 	}
 
 	impl RefreshHookAnswer {
 		fn new(subscribed: bool, answer: ProviderHookError) -> Self {
-			Self { subscribed, answer, disabled: Mutex::new(Vec::new()) }
+			Self {
+				subscribed,
+				answer,
+				disabled: Mutex::new(Vec::new()),
+				calls: std::sync::atomic::AtomicUsize::new(0),
+			}
 		}
 
 		fn causes(&self) -> Vec<String> {
@@ -3388,6 +3394,11 @@ mod tests {
 				.iter()
 				.map(|observation| observation.cause.as_str().to_owned())
 				.collect()
+		}
+
+		/// Returns how many `provider_refresh` calls the extension received.
+		fn calls(&self) -> usize {
+			self.calls.load(std::sync::atomic::Ordering::SeqCst)
 		}
 	}
 
@@ -3402,6 +3413,7 @@ mod tests {
 		) -> std::pin::Pin<
 			Box<dyn Future<Output = Result<ProviderHookCredential, ProviderHookError>> + Send + 'a>,
 		> {
+			self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			let answer = self.answer;
 			Box::pin(async move { Err(answer) })
 		}
@@ -3566,6 +3578,40 @@ mod tests {
 			.refresh(account.clone())
 			.await
 			.expect_err("the extension refresh fails");
+		assert!(accounts.account(&account).expect("account").enabled);
+		assert!(observer.causes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn an_extension_refresh_sent_once_is_not_sent_again() {
+		/// The extension path never reaches the token endpoint.
+		struct NoEndpoint;
+
+		impl OAuthHttpClient for NoEndpoint {
+			fn execute(
+				&self,
+				_request: OAuthHttpRequest,
+			) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+				async { Err(OAuthTransportError) }.boxed()
+			}
+		}
+
+		let (accounts, account, engine) =
+			renewable_refresh_fixture("refresh-marker-extension", Arc::new(NoEndpoint));
+		let observer = Arc::new(RefreshHookAnswer::new(true, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		let first = engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the first refresh fails");
+		assert_ne!(first.code.as_deref(), Some("refresh_outcome_unknown"));
+		let second = engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the second refresh is refused");
+		assert_eq!(second.code.as_deref(), Some("refresh_outcome_unknown"));
+		// The hook ran once: its grant for the stored generation was already sent.
+		assert_eq!(observer.calls(), 1);
 		assert!(accounts.account(&account).expect("account").enabled);
 		assert!(observer.causes().is_empty());
 	}
