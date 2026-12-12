@@ -43,11 +43,13 @@ use super::{
 use crate::{
 	account::{
 		CredentialFreshness, RefreshCoordinator, RefreshError, RefreshOperationError, RefreshOutcome,
-		RefreshRequest, RefreshedCredential,
+		RefreshRequest, RefreshedCredential, TerminalRefreshCode,
 	},
 	answer::{AuthEvent, AuthPrompt, AuthPromptKind},
 	call::AuthInput,
-	codec::{ProviderRefreshHookRequest, ProviderRefreshReason, ProviderResponseHooks},
+	codec::{
+		ProviderHookError, ProviderRefreshHookRequest, ProviderRefreshReason, ProviderResponseHooks,
+	},
 	id::{AccountId, PrincipalId, ProjectId},
 };
 
@@ -780,14 +782,16 @@ where
 						.map_err(refresh_store_operation)?;
 					if stored.metadata.generation != rejected_generation {
 						return Err(RefreshOperationError {
-							code:    sf!("generation-changed"),
-							summary: sf!("credential generation changed before refresh"),
+							code:     sf!("generation-changed"),
+							summary:  sf!("credential generation changed before refresh"),
+							terminal: None,
 						});
 					}
 					if stored.metadata.principal_id != principal {
 						return Err(RefreshOperationError {
-							code:    sf!("principal-changed"),
-							summary: sf!("credential principal changed before refresh"),
+							code:     sf!("principal-changed"),
+							summary:  sf!("credential principal changed before refresh"),
+							terminal: None,
 						});
 					}
 					let bundle =
@@ -803,14 +807,12 @@ where
 							reason,
 						})
 						.await
-						.map_err(|_| RefreshOperationError {
-							code:    sf!("provider-refresh-hook"),
-							summary: sf!("extension credential refresh failed"),
-						})?;
+						.map_err(provider_refresh_operation)?;
 					if !matches!(refreshed.kind.as_str(), "oauth" | "bearer") {
 						return Err(RefreshOperationError {
-							code:    sf!("provider-refresh-kind"),
-							summary: sf!("extension refresh returned an incompatible credential kind"),
+							code:     sf!("provider-refresh-kind"),
+							summary:  sf!("extension refresh returned an incompatible credential kind"),
+							terminal: None,
 						});
 					}
 					let refresh_token = refreshed.refresh_token.unwrap_or(refresh_token);
@@ -883,14 +885,16 @@ where
 						.map_err(refresh_store_operation)?;
 					if stored.metadata.generation != rejected_generation {
 						return Err(RefreshOperationError {
-							code:    sf!("generation-changed"),
-							summary: sf!("credential generation changed before refresh"),
+							code:     sf!("generation-changed"),
+							summary:  sf!("credential generation changed before refresh"),
+							terminal: None,
 						});
 					}
 					if stored.metadata.principal_id != principal {
 						return Err(RefreshOperationError {
-							code:    sf!("principal-changed"),
-							summary: sf!("credential principal changed before refresh"),
+							code:     sf!("principal-changed"),
+							summary:  sf!("credential principal changed before refresh"),
+							terminal: None,
 						});
 					}
 					let bundle =
@@ -1407,8 +1411,16 @@ pub enum OAuthError {
 		retryable: bool,
 	},
 	/// Refresh grant rejection must reach credential-source rejection policy.
+	/// `terminal` is the typed provider answer that disables the account, if
+	/// any.
 	#[error("OAuth refresh grant was rejected")]
-	RefreshRejected(AuthRejection),
+	RefreshRejected {
+		/// Sanitized rejection evidence.
+		rejection: AuthRejection,
+		/// Terminal provider answer (ADR 0078 Decision 3), if the provider gave
+		/// one.
+		terminal:  Option<TerminalRefreshCode>,
+	},
 	/// Catalog explicitly declares that this flow cannot refresh.
 	#[error("OAuth flow does not support refresh")]
 	RefreshUnsupported,
@@ -1589,28 +1601,49 @@ fn system_time_from_millis(millis: u64) -> Result<SystemTime, OAuthCredentialMan
 
 fn refresh_store_operation(_: StoreError) -> RefreshOperationError {
 	RefreshOperationError {
-		code:    sf!("credential-store"),
-		summary: sf!("encrypted credential persistence failed"),
+		code:     sf!("credential-store"),
+		summary:  sf!("encrypted credential persistence failed"),
+		terminal: None,
 	}
 }
 
 fn refresh_oauth_operation(error: OAuthError) -> RefreshOperationError {
+	let terminal = match &error {
+		OAuthError::RefreshRejected { terminal, .. } => *terminal,
+		_ => None,
+	};
 	let code = match error {
-		OAuthError::RefreshRejected(_) => "refresh-rejected",
+		OAuthError::RefreshRejected { .. } => "refresh-rejected",
 		OAuthError::Cancelled => "cancelled",
 		OAuthError::Transport(_) => "transport",
 		_ => "oauth-protocol",
 	};
 	RefreshOperationError {
-		code:    Str::new(code),
+		code: Str::new(code),
 		summary: sf!("OAuth credential refresh failed"),
+		terminal,
+	}
+}
+
+/// Maps an extension refresh callback failure; only a terminal answer the
+/// callback reported carries a code (ADR 0078 Decision 3).
+fn provider_refresh_operation(error: ProviderHookError) -> RefreshOperationError {
+	let terminal = match error {
+		ProviderHookError::TerminalRefresh(code) => Some(code),
+		_ => None,
+	};
+	RefreshOperationError {
+		code: sf!("provider-refresh-hook"),
+		summary: sf!("extension credential refresh failed"),
+		terminal,
 	}
 }
 
 fn refresh_manager_operation(_: OAuthCredentialManagerError) -> RefreshOperationError {
 	RefreshOperationError {
-		code:    sf!("credential-time"),
-		summary: sf!("OAuth credential timestamp is invalid"),
+		code:     sf!("credential-time"),
+		summary:  sf!("OAuth credential timestamp is invalid"),
+		terminal: None,
 	}
 }
 
@@ -1748,12 +1781,18 @@ fn provider_error(status: u16, body: &SecretString, refresh: bool) -> OAuthError
 				| OAuthProviderCode::InvalidClient
 				| OAuthProviderCode::AccessDenied
 		) {
-		return OAuthError::RefreshRejected(AuthRejection {
-			kind:        AuthRejectionKind::RefreshRejected,
-			status:      Some(status),
-			code:        Some(sf!(code.as_str())),
-			refreshable: false,
-		});
+		return OAuthError::RefreshRejected {
+			rejection: AuthRejection {
+				kind:        AuthRejectionKind::RefreshRejected,
+				status:      Some(status),
+				code:        Some(sf!(code.as_str())),
+				refreshable: false,
+			},
+			terminal:  match code {
+				OAuthProviderCode::InvalidGrant => Some(TerminalRefreshCode::InvalidGrant),
+				_ => None,
+			},
+		};
 	}
 	OAuthError::Provider { status, code, retryable }
 }
@@ -2426,7 +2465,7 @@ mod tests {
 			.refresh(&client(), SecretString::from("refresh-secret".to_owned()))
 			.await
 			.expect_err("rejected");
-		let OAuthError::RefreshRejected(evidence) = error else {
+		let OAuthError::RefreshRejected { rejection: evidence, .. } = error else {
 			panic!("evidence")
 		};
 		assert_eq!(evidence.code.as_deref(), Some("invalid_grant"));

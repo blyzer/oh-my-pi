@@ -8365,6 +8365,7 @@ dependencies = [
  "omp-dom",
  "omp-env",
  "omp-envd",
+ "omp-evalgate",
  "omp-exec",
  "omp-exec-local",
  "omp-exec-reapi",

@@ -15,7 +15,7 @@ use omp_ai::{
 	ModelsDiscoverHookPage, ModelsDiscoverHookRequest, ProviderHookCredential, ProviderHookError,
 	ProviderHookObserver, ProviderLoginHookRequest, ProviderRefreshHookRequest,
 	ProviderResponseObservation, ProviderResponseObserver, ProviderSignHookRequest,
-	ProviderSignature,
+	ProviderSignature, TerminalRefreshCode,
 	answer::{
 		UsageAccountMetadata, UsageAmount, UsageQuantity, UsageUnit, UsageWindow, UsageWindowKind,
 	},
@@ -975,7 +975,7 @@ impl HookControlFactory {
 				.await
 			{
 				Ok(value) => values.push(value),
-				Err(_) if fail_closed => return Err(ProviderHookError::Failed),
+				Err(error) if fail_closed => return Err(provider_hook_failure(event, &error)),
 				Err(_) => {},
 			}
 		}
@@ -1395,6 +1395,16 @@ fn gate_decision_from_json(value: JsonValue, mut payload: JsonValue) -> GateDeci
 
 /// Creates a deny decision, rendering the encode failure once at this
 /// model-facing fault boundary.
+/// Maps one fail-closed callback failure. Only `provider_refresh` may report a
+/// terminal provider answer, through the protocol code its callback raised; any
+/// other code, or none, is an ordinary failure (ADR 0078 Decision 3).
+fn provider_hook_failure(event: &str, error: &ControlProtocolError) -> ProviderHookError {
+	match TerminalRefreshCode::parse(error.code.as_str()) {
+		Some(code) if event == "provider_refresh" => ProviderHookError::TerminalRefresh(code),
+		_ => ProviderHookError::Failed,
+	}
+}
+
 fn deny_payload_encode(cause: impl std::fmt::Display) -> GateDecision {
 	GateDecision::Deny(sf!("could not encode effective hook payload: {cause}"))
 }
@@ -2896,5 +2906,26 @@ mod tests {
 		assert_eq!(seen[0]["phase"], "domain");
 		assert_eq!(seen[0]["name"], "ext/0");
 		assert_eq!(seen[0]["event"], "agent_settled");
+	}
+}
+
+#[cfg(test)]
+mod refresh_failure_tests {
+	use super::*;
+
+	#[test]
+	fn only_a_terminal_code_from_provider_refresh_is_typed() {
+		let terminal = ControlProtocolError::new("invalid_grant", "the grant was revoked");
+		assert_eq!(
+			provider_hook_failure("provider_refresh", &terminal),
+			ProviderHookError::TerminalRefresh(TerminalRefreshCode::InvalidGrant)
+		);
+		// An unknown code and a missing code both keep the account enabled.
+		let unknown = ControlProtocolError::new("invalid_client", "the client is unknown");
+		assert_eq!(provider_hook_failure("provider_refresh", &unknown), ProviderHookError::Failed);
+		let unnamed = ControlProtocolError::new("", "");
+		assert_eq!(provider_hook_failure("provider_refresh", &unnamed), ProviderHookError::Failed);
+		// The terminal rule belongs to provider_refresh alone.
+		assert_eq!(provider_hook_failure("provider_login", &terminal), ProviderHookError::Failed);
 	}
 }

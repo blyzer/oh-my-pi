@@ -41,7 +41,7 @@ use crate::{
 	account::{
 		AccountName, AccountPin, AccountPool, AccountPoolEvent, AccountRecord,
 		AccountStateStoreError, CredentialFreshness, RateWindowId, RefreshCoordinator,
-		RefreshRequest, SessionAccountPins,
+		RefreshErrorKind, RefreshRequest, SessionAccountPins, TerminalRefreshCode,
 	},
 	answer::{
 		AccountState, AccountSummary, AuthAnswer, AuthEvent, AuthPrompt, AuthPromptKind,
@@ -1552,14 +1552,7 @@ where
 				{
 					Ok(outcome) => outcome,
 					Err(error) => {
-						let _ = accounts.set_enabled(&account, false);
-						if hooks.credential_disabled_subscribed() {
-							hooks.observe_credential_disabled(CredentialDisabledObservation {
-								provider: record.provider.clone(),
-								account:  Some(account.clone()),
-								cause:    sf!("provider_refresh"),
-							});
-						}
+						disable_after_terminal_refresh(&accounts, &hooks, &record, &error);
 						return Err(oauth_manager_error(error));
 					},
 				};
@@ -1655,7 +1648,10 @@ where
 						.await
 				},
 			}
-			.map_err(oauth_manager_error)?;
+			.map_err(|error| {
+				disable_after_terminal_refresh(&accounts, &hooks, &record, &error);
+				oauth_manager_error(error)
+			})?;
 			if !accounts
 				.update_credential_generation(
 					&account,
@@ -2444,6 +2440,40 @@ fn oauth_custom_error(error: OAuthCustomDispatchError) -> Error {
 		OAuthCustomDispatchError::Duplicate(_) | OAuthCustomDispatchError::Unavailable(_) => {
 			auth_unavailable()
 		},
+	}
+}
+
+/// The terminal provider answer a refresh failed with, when it failed with one
+/// (ADR 0078 Decision 3).
+fn terminal_refresh_code(error: &OAuthCredentialManagerError) -> Option<TerminalRefreshCode> {
+	let OAuthCredentialManagerError::Refresh(error) = error else {
+		return None;
+	};
+	match &error.kind {
+		RefreshErrorKind::Operation(operation) => operation.terminal,
+		_ => None,
+	}
+}
+
+/// Disables the account and emits `credential_disabled` for a refresh the
+/// provider answered with a terminal code. Every other refresh failure keeps
+/// the account enabled, on both the built-in and the extension branch.
+fn disable_after_terminal_refresh(
+	accounts: &AccountPool,
+	hooks: &ProviderResponseHooks,
+	record: &AccountRecord,
+	error: &OAuthCredentialManagerError,
+) {
+	let Some(terminal) = terminal_refresh_code(error) else {
+		return;
+	};
+	let _ = accounts.set_enabled(&record.account, false);
+	if hooks.credential_disabled_subscribed() {
+		hooks.observe_credential_disabled(CredentialDisabledObservation {
+			provider: record.provider.clone(),
+			account:  Some(record.account.clone()),
+			cause:    Str::new(terminal.as_str()),
+		});
 	}
 }
 
@@ -3305,6 +3335,297 @@ mod tests {
 				.await
 				.expect_err("the renewal fails");
 			assert_eq!(error, expected, "renewing an expired generation, {kind:?}");
+		}
+	}
+
+	use crate::{
+		account::TerminalRefreshCode,
+		codec::{
+			CredentialDisabledObservation, ProviderHookCredential, ProviderHookError,
+			ProviderHookObserver, ProviderRefreshHookRequest, ProviderResponseHooks,
+			ProviderResponseObservation, ProviderResponseObserver,
+		},
+	};
+
+	/// Stands in for an extension: its `provider_refresh` fails with a fixed
+	/// answer, and every `credential_disabled` fact it is offered is recorded.
+	struct RefreshHookAnswer {
+		subscribed: bool,
+		answer:     ProviderHookError,
+		disabled:   Mutex<Vec<CredentialDisabledObservation>>,
+	}
+
+	impl RefreshHookAnswer {
+		fn new(subscribed: bool, answer: ProviderHookError) -> Self {
+			Self { subscribed, answer, disabled: Mutex::new(Vec::new()) }
+		}
+
+		fn causes(&self) -> Vec<String> {
+			self
+				.disabled
+				.lock()
+				.iter()
+				.map(|observation| observation.cause.as_str().to_owned())
+				.collect()
+		}
+	}
+
+	impl ProviderHookObserver for RefreshHookAnswer {
+		fn provider_refresh_subscribed(&self, _provider: &ProviderId<str>) -> bool {
+			self.subscribed
+		}
+
+		fn provider_refresh<'a>(
+			&'a self,
+			_request: ProviderRefreshHookRequest,
+		) -> std::pin::Pin<
+			Box<dyn Future<Output = Result<ProviderHookCredential, ProviderHookError>> + Send + 'a>,
+		> {
+			let answer = self.answer;
+			Box::pin(async move { Err(answer) })
+		}
+	}
+
+	impl ProviderResponseObserver for RefreshHookAnswer {
+		fn subscribed(&self) -> bool {
+			true
+		}
+
+		fn observe(&self, _observation: ProviderResponseObservation) {}
+
+		fn credential_disabled_subscribed(&self) -> bool {
+			true
+		}
+
+		fn observe_credential_disabled(&self, observation: CredentialDisabledObservation) {
+			self.disabled.lock().push(observation);
+		}
+	}
+
+	/// Answers every request with the token endpoint's refusal of a revoked
+	/// grant.
+	struct RevokedGrant;
+
+	impl OAuthHttpClient for RevokedGrant {
+		fn execute(
+			&self,
+			_request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			async {
+				Ok(OAuthHttpResponse {
+					status:  400,
+					headers: HeaderMap::new(),
+					body:    SecretString::from(r#"{"error":"invalid_grant"}"#.to_owned()),
+				})
+			}
+			.boxed()
+		}
+	}
+
+	/// Fails every request before a response arrives.
+	struct Unreachable;
+
+	impl OAuthHttpClient for Unreachable {
+		fn execute(
+			&self,
+			_request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			async { Err(OAuthTransportError) }.boxed()
+		}
+	}
+
+	/// Imports a renewable Kimi OAuth grant into a fresh store and returns the
+	/// pool holding it, its account, and an engine refreshing it over `http`.
+	fn renewable_refresh_fixture<C>(
+		name: &'static str,
+		http: Arc<C>,
+	) -> (AccountPool, AccountId, StoredOAuthRefreshEngine<C, ImmediateClock>)
+	where
+		C: OAuthHttpClient + 'static,
+	{
+		let suffix = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		let store_path =
+			env::temp_dir().join(format!("omp-{name}-{}-{suffix}.sqlite", std::process::id()));
+		let store = Arc::new(
+			CredentialStore::open(
+				&store_path,
+				Arc::new(HeadlessKeySource::new(KeyId::new(name), [12; 32])),
+			)
+			.expect("credential store"),
+		);
+		let catalog = Arc::new(Catalog::embedded().clone());
+		let accounts = AccountPool::new();
+		let control = super::AuthControlHandle::offline(
+			Arc::clone(&catalog),
+			Arc::clone(&store),
+			accounts.clone(),
+		)
+		.expect("control");
+		let (_, record) = control
+			.import_oauth(super::OAuthControlImport {
+				provider:      ProviderId::from("kimi-code"),
+				principal:     PrincipalId::from("kimi-user-42"),
+				identity:      Some(Str::from(format!("account:{name}").as_str())),
+				access_token:  Some(SecretString::from("old-access")),
+				refresh_token: SecretString::from("old-refresh"),
+				expires_at_ms: Some(60_000),
+				project:       None,
+				audit:         None,
+			})
+			.expect("imported account");
+		let engine = StoredOAuthRefreshEngine::new(
+			catalog,
+			store,
+			accounts.clone(),
+			http,
+			Arc::new(ImmediateClock(SystemTime::UNIX_EPOCH)),
+			Arc::new(OAuthCustomDispatcher::new()),
+			Arc::new(
+				RefreshCoordinator::new(name, RefreshPolicy::default()).expect("refresh coordinator"),
+			),
+		);
+		(accounts, record.account, engine)
+	}
+
+	#[tokio::test]
+	async fn builtin_refresh_disables_on_invalid_grant_and_emits_once() {
+		let (accounts, account, engine) =
+			renewable_refresh_fixture("refresh-rule-builtin-invalid-grant", Arc::new(RevokedGrant));
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		engine
+			.refresh(account.clone())
+			.await
+			.expect_err("a revoked grant does not renew");
+		assert!(!accounts.account(&account).expect("account").enabled);
+		assert_eq!(observer.causes(), vec!["invalid_grant".to_owned()]);
+	}
+
+	#[tokio::test]
+	async fn builtin_refresh_keeps_the_account_enabled_on_transport_failure() {
+		let (accounts, account, engine) =
+			renewable_refresh_fixture("refresh-rule-builtin-transport", Arc::new(Unreachable));
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the refresh fails");
+		assert!(accounts.account(&account).expect("account").enabled);
+		assert!(observer.causes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn extension_refresh_disables_on_a_terminal_invalid_grant() {
+		let (accounts, account, engine) =
+			renewable_refresh_fixture("refresh-rule-extension-terminal", Arc::new(Unreachable));
+		let observer = Arc::new(RefreshHookAnswer::new(
+			true,
+			ProviderHookError::TerminalRefresh(TerminalRefreshCode::InvalidGrant),
+		));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the extension refresh fails");
+		assert!(!accounts.account(&account).expect("account").enabled);
+		assert_eq!(observer.causes(), vec!["invalid_grant".to_owned()]);
+	}
+
+	#[tokio::test]
+	async fn extension_refresh_without_a_terminal_code_keeps_the_account_enabled() {
+		let (accounts, account, engine) =
+			renewable_refresh_fixture("refresh-rule-extension-no-code", Arc::new(Unreachable));
+		let observer = Arc::new(RefreshHookAnswer::new(true, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the extension refresh fails");
+		assert!(accounts.account(&account).expect("account").enabled);
+		assert!(observer.causes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn refresh_failure_disable_rule_is_identical_on_both_paths() {
+		/// The token endpoint the built-in branch refreshes against.
+		enum Endpoint {
+			Rejects(&'static str),
+			Down,
+		}
+
+		impl OAuthHttpClient for Endpoint {
+			fn execute(
+				&self,
+				_request: OAuthHttpRequest,
+			) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+				async move {
+					match self {
+						Self::Rejects(code) => Ok(OAuthHttpResponse {
+							status:  400,
+							headers: HeaderMap::new(),
+							body:    SecretString::from(format!(r#"{{"error":"{code}"}}"#)),
+						}),
+						Self::Down => Err(OAuthTransportError),
+					}
+				}
+				.boxed()
+			}
+		}
+
+		/// Fails one fresh account's refresh and returns whether it is still
+		/// enabled and the causes of the `credential_disabled` facts emitted. An
+		/// `extension` answer routes the refresh through `provider_refresh`.
+		async fn refresh_failing(
+			name: &'static str,
+			endpoint: Endpoint,
+			extension: Option<ProviderHookError>,
+		) -> (bool, Vec<String>) {
+			let (accounts, account, engine) = renewable_refresh_fixture(name, Arc::new(endpoint));
+			let observer = Arc::new(match extension {
+				Some(answer) => RefreshHookAnswer::new(true, answer),
+				None => RefreshHookAnswer::new(false, ProviderHookError::Failed),
+			});
+			engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+			engine
+				.refresh(account.clone())
+				.await
+				.expect_err("the refresh fails");
+			(accounts.account(&account).expect("account").enabled, observer.causes())
+		}
+
+		let cases = [
+			(
+				"terminal invalid_grant",
+				["refresh-parity-terminal-builtin", "refresh-parity-terminal-extension"],
+				Endpoint::Rejects("invalid_grant"),
+				ProviderHookError::TerminalRefresh(TerminalRefreshCode::InvalidGrant),
+				(false, &["invalid_grant"][..]),
+			),
+			(
+				"non-terminal rejection",
+				["refresh-parity-rejected-builtin", "refresh-parity-rejected-extension"],
+				Endpoint::Rejects("invalid_client"),
+				ProviderHookError::Failed,
+				(true, &[][..]),
+			),
+			(
+				"transport failure",
+				["refresh-parity-transport-builtin", "refresh-parity-transport-extension"],
+				Endpoint::Down,
+				ProviderHookError::Unavailable,
+				(true, &[][..]),
+			),
+		];
+		for (label, [builtin_name, extension_name], endpoint, answer, (enabled, causes)) in cases {
+			let builtin = refresh_failing(builtin_name, endpoint, None).await;
+			let extension = refresh_failing(extension_name, Endpoint::Down, Some(answer)).await;
+			assert_eq!(builtin, extension, "{label}: the two paths end differently");
+			let expected = (enabled, causes.iter().map(|cause| (*cause).to_owned()).collect());
+			assert_eq!(builtin, expected, "{label}: the shared rule");
 		}
 	}
 

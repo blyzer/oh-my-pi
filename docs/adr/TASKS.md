@@ -452,12 +452,12 @@ Found while building units 2 and 4, and not part of R1:
 
 ## ADR 0061 — ratchet policy: host-owned held-out gate (proposed 2026-11-13; reviewed 2026-11-13)
 
-Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-owner-answers-1203`. This section follows the slice table; the ADR header still reads `proposed` on `omp2`, and O2 (the ADR 0006 amendment) is not answered in this file.
+Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-owner-answers-1203`. This section follows the slice table; the ADR header still reads `proposed` on `omp2`, and O2 (the ADR 0006 amendment) is answered in the ADR (2026-12-03); its text is in ADR 0006 as of 2026-12-11.
 
 - **DONE** R0 pure crate `omp-evalgate` (`crates/evalgate`): frozen stratified split, mulberry32, t-table noise, paired verdicts, keep/revert/rerun decision with upstream precedence, completeness and test-trace refusal, plateau counters. Tests written first (red commit `b04232a065` and its fix); green on BuildBuddy, 25 of 25 tests, clippy clean for the crate.
-- **OPEN** P0 owner prerequisites: accept the ADR 0006 amendment adding `__evalgate__` (D8, O2) and the host-owned evidence layout (D7). R0 did not need them.
+- **DONE** P0 owner prerequisites: O2 answered 2026-12-03; the ADR 0006 amendment adding `__evalgate__` is written (2026-12-11, not implemented); the host-owned evidence layout (D7) is accepted with the ADR. R0 did not need them.
 - **OPEN** E1 Director spike (D13, O6). Gates R4 only.
-- **OPEN** R1 host storage under `omp_core::dirs` keyed by project and flow (O3), and approval digests. Blocked on the storage directory API being traced.
+- **DONE** R1 host storage under data_dir (O3), keyed by project and flow, and approval digests. No new omp_core::dirs function was needed. Pure digests in omp-evalgate (files_digest, plan_digest); host store in crates/driver/src/evalgate_store.rs. Round snapshots (snapshot_round, load_round_snapshot) keep the result rows each round was judged on and refuse a snapshot that no longer matches its digest. Commits 45878a6bce (store and digests), 8de8c9f9bb and 37bea9828a (ledgers), 19fc878407 (round snapshots, R1 checks, test renames). BuildBuddy at 19fc878407: omp-driver check passes; omp-driver evalgate_store 17 of 17 pass; full omp-driver 961 of 962, the failure being adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace (a sandbox refusal of an in-workspace write on the runner; not verified on the base). omp-evalgate 33 of 33 passed at 45878a6bce. Every R1 name in the ADR list has a same-named test. Not run: workspace clippy. No production call site yet: R2 wires snapshot_round, load_round_snapshot, changed_inputs_need_new_flow and flow_dir_for_project.
 - **OPEN** R2 `__evalgate__` op, helper, approvals and pricing, behind `sv_evalgate_enabled` (D8, D10, O4, O5). Needs the 0006 amendment.
 - **OPEN** R3 `/ratchet` and the `evalgate` prompt mode.
 - **OPEN** R4 Director engagement, only if E1 passes.
@@ -549,7 +549,7 @@ Not authorized for production change: the record is Proposed and O2 is open (see
 - **DONE** O1 answered 2026-12-03 (approved; the implications are written under "What a user will notice").
 - **DONE** Slices S1 to S4 defined in the ADR. No code.
 - **OPEN** O2, the terminal-error set (owner). Blocks S3.
-- **OPEN** S1 per-process owner token (`crates/driver/src/registry.rs:1386`). Needs the owner's go-ahead, a multi-process stub with a rotating single-use refresh token, and a short-TTL policy seam for tests. No dependency; lands first.
+- **PARTIAL** S1 per-process owner token (`crates/driver/src/registry.rs:1386`), unmerged on `feat/adr0078-s1-owner-token`. Owner: `909d3e3f48` (`process_refresh_owner()`, unit test `refresh_owner_is_per_process_and_secret_free`). Handoff test: `702bdf0807`, `69bda6dacf`, `bf29faece1` (`distinct_owner_tokens_hand_off_one_refresh_lease_without_replaying_the_token`, `crates/ai/tests/account.rs`). BuildBuddy at `bf29faece1`: omp-ai 1311 run, 1311 passed; omp-driver 946 run, 945 passed, 1 failed (`adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace`, which also fails at base `98b29b390b`). Still open from the ADR's S1 list: the two-OS-process test, `production_assembly_uses_the_process_owner`, the crash-point 1 and 2 tests, and the default-policy seam in `production_assembly_with_catalog`.
 - **OPEN** S2 shared stack for in-process children, behind a default-off convar. Needs Q4 to Q6 answered; coordinate with the swarm area, which owns the spawn path.
 - **BLOCKED** S3 one disable rule. On O2; the provider code must first cross `refresh_oauth_operation`; lands after S1.
 - **BLOCKED** S4 at-most-once marker. On the marker format (Q1) and the network-cut-after-send decision (Q2); lands after S1; needs S3's row or its own exemption for the extension path's disable-on-any-error. The only slice that migrates `credentials.db`.

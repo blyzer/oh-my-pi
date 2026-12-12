@@ -40,6 +40,7 @@ pub mod speech_settings;
 pub mod staging;
 pub mod transport;
 
+pub use account::TerminalRefreshCode;
 pub use answer::*;
 pub use call::*;
 pub use client::*;
