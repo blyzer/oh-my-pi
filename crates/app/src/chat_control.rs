@@ -4712,6 +4712,25 @@ mod tests {
 		);
 	}
 
+	/// The controller's own context: a session write to a display setting, made
+	/// with no input in flight, wakes the host mailbox. The forwarder is the one
+	/// `Controller::new` spawns, so this covers the app wiring, not only the
+	/// forwarder called directly.
+	#[tokio::test]
+	async fn a_session_write_to_a_display_setting_wakes_the_host_mailbox() {
+		let harness = harness(Duration::ZERO);
+		let mailbox = harness.ctx.user::<HostMailbox>().expect("mailbox");
+		harness
+			.ctx
+			.set_value("cl_tools_expanded", omp_con::Value::Bool(true), omp_con::SetSource::Script)
+			.expect("session write");
+		let action = tokio::time::timeout(Duration::from_secs(5), mailbox.next())
+			.await
+			.expect("redraw request arrives")
+			.expect("mailbox open");
+		assert_eq!(action, HostAction::DisplaySettingChanged);
+	}
+
 	/// A paused controller hands an idle `!` line back instead of dropping it.
 	#[tokio::test]
 	async fn paused_controller_refuses_local_runs_with_the_draft() {
