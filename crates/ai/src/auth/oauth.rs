@@ -727,7 +727,10 @@ where
 				store,
 				request,
 				origin,
-				move |refresh_token, _binding| async move { engine.refresh(&client, refresh_token).await },
+				move |refresh_token, _binding| {
+					let client = client.clone();
+					async move { engine.refresh(&client, refresh_token).await }
+				},
 			)
 			.await
 	}
@@ -748,8 +751,10 @@ where
 				store,
 				request,
 				origin,
-				move |refresh_token, binding| async move {
-					custom.refresh_bound(&spec, refresh_token, binding).await
+				move |refresh_token, binding| {
+					let custom = custom.clone();
+					let spec = spec.clone();
+					async move { custom.refresh_bound(&spec, refresh_token, binding).await }
 				},
 			)
 			.await
@@ -870,10 +875,10 @@ where
 		store: Arc<CredentialStore>,
 		request: RefreshRequest,
 		origin: CredentialOrigin,
-		refresh: F,
+		mut refresh: F,
 	) -> Result<RefreshOutcome, OAuthCredentialManagerError>
 	where
-		F: FnOnce(SecretString, AccountBinding) -> Fut + Send,
+		F: FnMut(SecretString, AccountBinding) -> Fut + Send,
 		Fut: Future<Output = Result<OAuthTokenSet, OAuthError>> + Send,
 	{
 		let account = request.account.clone();
@@ -905,13 +910,14 @@ where
 						StoredOAuthBundle::decode(&stored.bundle).map_err(refresh_oauth_operation)?;
 					let account_binding = bundle.account_binding().clone();
 					let refresh_token = bundle.into_refresh().map_err(refresh_oauth_operation)?;
-					// ADR 0078 S4: commit the dispatch boundary before the grant leaves.
-					store
-						.commit_refresh_dispatch(&refresh_lease, rejected_generation, requested_at)
-						.map_err(refresh_store_operation)?;
-					let tokens = refresh(refresh_token, account_binding)
-						.await
-						.map_err(refresh_oauth_operation)?;
+					let tokens = dispatch_refresh(
+						&store,
+						&refresh_lease,
+						rejected_generation,
+						requested_at,
+						|| refresh(refresh_token.clone(), account_binding.clone()),
+					)
+					.await?;
 					let expires_at = tokens
 						.expires_in()
 						.and_then(|duration| requested_at.checked_add(duration));
@@ -1631,6 +1637,53 @@ fn refresh_oauth_operation(error: OAuthError) -> RefreshOperationError {
 		summary: sf!("OAuth credential refresh failed"),
 		terminal,
 	}
+}
+
+/// Redispatch attempts for one refresh when each earlier one is proven unsent
+/// (ADR 0078 S4).
+const REFRESH_DISPATCH_ATTEMPTS: usize = 3;
+/// Waits before the second and third dispatch (ADR 0078 S4).
+const REFRESH_DISPATCH_BACKOFF: [Duration; REFRESH_DISPATCH_ATTEMPTS - 1] =
+	[Duration::from_millis(250), Duration::from_secs(1)];
+
+/// One refresh dispatch under the S4 boundary (ADR 0078 S4). Commits the
+/// `dispatching` marker before each exchange. When the exchange's ledger proves
+/// that no request byte left, returns the marker to `reserved` and dispatches
+/// again after a bounded wait, up to [`REFRESH_DISPATCH_ATTEMPTS`]. Any other
+/// failure keeps the marker and returns the operation error.
+async fn dispatch_refresh<F, Fut>(
+	store: &CredentialStore,
+	refresh_lease: &PersistentRefreshLease,
+	rejected_generation: u64,
+	requested_at: SystemTime,
+	mut exchange: F,
+) -> Result<OAuthTokenSet, RefreshOperationError>
+where
+	F: FnMut() -> Fut,
+	Fut: Future<Output = Result<OAuthTokenSet, OAuthError>>,
+{
+	for attempt in 1..=REFRESH_DISPATCH_ATTEMPTS {
+		store
+			.commit_refresh_dispatch(refresh_lease, rejected_generation, requested_at)
+			.map_err(refresh_store_operation)?;
+		let ledger = omp_oauth::DispatchLedger::new();
+		match ledger.scope(exchange()).await {
+			Ok(tokens) => return Ok(tokens),
+			Err(error) => {
+				if !ledger.proven_unsent() {
+					return Err(refresh_oauth_operation(error));
+				}
+				store
+					.return_refresh_dispatch_to_reserved(refresh_lease, rejected_generation)
+					.map_err(refresh_store_operation)?;
+				if attempt == REFRESH_DISPATCH_ATTEMPTS {
+					return Err(refresh_oauth_operation(error));
+				}
+				time::sleep(REFRESH_DISPATCH_BACKOFF[attempt - 1]).await;
+			},
+		}
+	}
+	unreachable!("the final dispatch attempt returns")
 }
 
 /// Maps an extension refresh callback failure; only a terminal answer the
@@ -2842,6 +2895,235 @@ mod tests {
 			)
 			.expect("table count");
 		assert_eq!(tables, 0, "a flag-off refresh creates no marker table");
+	}
+
+	/// One scripted exchange. `Unsent` fails the way a refused connection does
+	/// and records the proof inside the exchange's own poll, under the ledger
+	/// scope. `Silent` fails and records nothing; `Started` records that an
+	/// exchange began and fails without proof.
+	#[derive(Clone, Copy)]
+	enum Exchange {
+		Unsent,
+		Silent,
+		Started,
+		Token,
+	}
+
+	struct ScriptedDispatch {
+		script:     Mutex<VecDeque<Exchange>>,
+		dispatches: Mutex<u32>,
+	}
+
+	impl ScriptedDispatch {
+		fn new(script: Vec<Exchange>) -> Self {
+			Self { script: Mutex::new(script.into()), dispatches: Mutex::new(0) }
+		}
+
+		fn dispatches(&self) -> u32 {
+			*self.dispatches.lock()
+		}
+	}
+
+	impl OAuthHttpClient for ScriptedDispatch {
+		fn execute(
+			&self,
+			_request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			*self.dispatches.lock() += 1;
+			let step = self.script.lock().pop_front().unwrap_or(Exchange::Silent);
+			async move {
+				match step {
+					Exchange::Unsent => {
+						omp_oauth::note_exchange_started();
+						omp_oauth::note_exchange_unsent();
+						Err(OAuthTransportError)
+					},
+					Exchange::Silent => Err(OAuthTransportError),
+					Exchange::Started => {
+						omp_oauth::note_exchange_started();
+						Err(OAuthTransportError)
+					},
+					Exchange::Token => Ok(OAuthHttpResponse {
+						status:  200,
+						headers: HeaderMap::new(),
+						body:    SecretString::from(
+							r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#
+								.to_owned(),
+						),
+					}),
+				}
+			}
+			.boxed()
+		}
+	}
+
+	/// A flag-on store holding one persisted login, and the refresh request that
+	/// rejects its generation.
+	fn dispatch_fixture(
+		account: &'static str,
+		key: [u8; 32],
+	) -> (tempfile::TempDir, Arc<CredentialStore>, LeaseMeta, CredentialFreshness, SystemTime) {
+		let directory = tempdir().expect("temporary directory");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new(account), key));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				directory.path().join("credentials.sqlite"),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("credential store"),
+		);
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from(account),
+			principal:  PrincipalId::from("dispatch-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let initial = sentinel_tokens();
+		let unused = CountingHttp::scripted(Vec::new());
+		let engine = OAuthEngine::with_entropy(&unused, &TestClock(issued_at), FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		(directory, store, meta, freshness, issued_at)
+	}
+
+	fn dispatch_coordinator(owner: &str) -> RefreshCoordinator {
+		RefreshCoordinator::new(owner, RefreshPolicy::default()).expect("coordinator")
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_dispatch_proven_unsent_is_redispatched_after_backoff_until_it_succeeds() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("dispatch-retry-account", [0x4d; 32]);
+		let http = ScriptedDispatch::new(vec![Exchange::Unsent, Exchange::Unsent, Exchange::Token]);
+		let engine = OAuthEngine::with_entropy(&http, &TestClock(issued_at), FixedEntropy);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let started = tokio::time::Instant::now();
+		let outcome = engine
+			.refresh_persisted(
+				&dispatch_coordinator("dispatch-retry-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect("the third dispatch succeeds");
+		assert_eq!(http.dispatches(), 3, "two proven-unsent dispatches are retried");
+		assert!(
+			started.elapsed() >= Duration::from_millis(1250),
+			"the waits are 250 ms before the second dispatch and 1 s before the third"
+		);
+		assert_eq!(outcome.result.freshness.generation, freshness.generation + 1);
+		assert!(!store.refresh_blocked(&meta.account).expect("blocked read"));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn exhausted_unsent_dispatches_return_the_marker_to_reserved_and_do_not_block() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("dispatch-exhausted-account", [0x4e; 32]);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let unsent =
+			ScriptedDispatch::new(vec![Exchange::Unsent, Exchange::Unsent, Exchange::Unsent]);
+		let engine = OAuthEngine::with_entropy(&unsent, &TestClock(issued_at), FixedEntropy);
+		let error = engine
+			.refresh_persisted(
+				&dispatch_coordinator("dispatch-exhausted-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("three proven-unsent dispatches fail");
+		assert_eq!(unsent.dispatches(), 3);
+		assert!(
+			matches!(
+				&error,
+				OAuthCredentialManagerError::Refresh(refresh)
+					if !matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"{error:?}"
+		);
+		assert!(
+			!store.refresh_blocked(&meta.account).expect("blocked read"),
+			"a reserved marker never blocks"
+		);
+		// The next refresh starts over and may now succeed.
+		let next = ScriptedDispatch::new(vec![Exchange::Token]);
+		let engine = OAuthEngine::with_entropy(&next, &TestClock(issued_at), FixedEntropy);
+		let outcome = engine
+			.refresh_persisted(
+				&dispatch_coordinator("dispatch-exhausted-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect("the next refresh dispatches");
+		assert_eq!(next.dispatches(), 1);
+		assert_eq!(outcome.result.freshness.generation, freshness.generation + 1);
+	}
+
+	#[tokio::test]
+	async fn a_failure_the_ledger_cannot_prove_is_dispatched_once_and_keeps_the_marker() {
+		for (account, key, exchange) in [
+			("unproven-silent-account", [0x4f; 32], Exchange::Silent),
+			("unproven-started-account", [0x50; 32], Exchange::Started),
+		] {
+			let (_directory, store, meta, freshness, issued_at) = dispatch_fixture(account, key);
+			let requested_at = issued_at + Duration::from_secs(2);
+			let http = ScriptedDispatch::new(vec![exchange]);
+			let engine = OAuthEngine::with_entropy(&http, &TestClock(issued_at), FixedEntropy);
+			let error = engine
+				.refresh_persisted(
+					&dispatch_coordinator("unproven-owner"),
+					store.clone(),
+					client(),
+					sentinel_request(&meta, issued_at, &freshness, requested_at),
+					CredentialOrigin::Persistent,
+				)
+				.await
+				.expect_err("the exchange fails");
+			assert_eq!(http.dispatches(), 1, "{account}: an unproven failure is not retried");
+			assert!(
+				matches!(
+					&error,
+					OAuthCredentialManagerError::Refresh(refresh)
+						if !matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+				),
+				"{account}: {error:?}"
+			);
+			assert!(
+				store.refresh_blocked(&meta.account).expect("blocked read"),
+				"{account}: the dispatching marker stays"
+			);
+			// The next attempt is refused as outcome unknown and sends nothing.
+			let refused = ScriptedDispatch::new(vec![Exchange::Token]);
+			let engine = OAuthEngine::with_entropy(&refused, &TestClock(issued_at), FixedEntropy);
+			let again = engine
+				.refresh_persisted(
+					&dispatch_coordinator("unproven-owner"),
+					store.clone(),
+					client(),
+					sentinel_request(&meta, issued_at, &freshness, requested_at),
+					CredentialOrigin::Persistent,
+				)
+				.await
+				.expect_err("the dispatching marker refuses the send");
+			assert_eq!(refused.dispatches(), 0, "{account}: the refusal sent nothing");
+			assert!(
+				matches!(
+					&again,
+					OAuthCredentialManagerError::Refresh(refresh)
+						if matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+				),
+				"{account}: {again:?}"
+			);
+		}
 	}
 
 	const REFRESH_SENTINEL: &str = "REFRESH-TOKEN-SENTINEL-7f3a";

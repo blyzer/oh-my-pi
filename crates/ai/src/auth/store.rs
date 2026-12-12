@@ -1430,6 +1430,20 @@ impl CredentialStore {
 		}
 	}
 
+	/// Returns this refresh lease's `dispatching` marker for `generation` to
+	/// `reserved` after a failure proven to happen before any request byte left
+	/// (ADR 0078 S4).
+	pub(crate) fn return_refresh_dispatch_to_reserved(
+		&self,
+		lease: &PersistentRefreshLease,
+		generation: u64,
+	) -> Result<(), StoreError> {
+		let persistent = PersistentLease::from_refresh(lease)?;
+		self
+			.return_refresh_to_reserved(&persistent, generation)
+			.map(|_| ())
+	}
+
 	/// Returns this lease's `dispatching` marker for `generation` to `reserved`
 	/// after a failure proven to happen before the request left the process
 	/// (ADR 0078 S4). Changes no other row; returns whether one changed.
