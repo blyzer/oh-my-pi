@@ -247,6 +247,22 @@ impl CredentialKeyMode {
 	}
 }
 
+/// Process-wide credential-refresh lease owner: the pid plus a ULID generated
+/// once per process (ADR 0078 decision 1). It is neither credential material
+/// nor secret; it only tells peer processes sharing a data directory apart so
+/// the persistent lease fences them from one another.
+fn process_refresh_owner() -> &'static str {
+	static OWNER: LazyLock<String> =
+		LazyLock::new(|| format!("{}-{}", std::process::id(), omp_core::Ulid::generate()));
+	OWNER.as_str()
+}
+
+/// Builds the production refresh coordinator carrying the process owner token.
+fn production_refresh_coordinator() -> Result<RefreshCoordinator, omp_ai::account::RefreshPolicyError>
+{
+	RefreshCoordinator::new(process_refresh_owner(), RefreshPolicy::default())
+}
+
 fn placeholder_affinity_key() -> &'static str {
 	static KEY: LazyLock<String> = LazyLock::new(|| match omp_cache::secret_key::load_or_create() {
 		Ok(key) => key,
@@ -1383,8 +1399,7 @@ async fn production_assembly_with_catalog(
 		oauth_clock.clone(),
 		snowflake_account.clone(),
 	)?);
-	let refresh_coordinator =
-		Arc::new(RefreshCoordinator::new("omp-auth-refresh", RefreshPolicy::default())?);
+	let refresh_coordinator = Arc::new(production_refresh_coordinator()?);
 	let acquisition_credentials = CredentialBroker::system(&catalog, CredentialBrokerEngines {
 		stored: Some(stored.clone()),
 		..CredentialBrokerEngines::default()
@@ -1898,6 +1913,17 @@ fn production_azure_endpoint() -> Result<Option<AzureEndpointConfig>, RegistryEr
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn refresh_owner_is_per_process_and_secret_free() {
+		let owner = process_refresh_owner();
+		let (pid, ulid) = owner.split_once('-').expect("pid-ulid owner token");
+		assert_eq!(pid, std::process::id().to_string());
+		assert_eq!(ulid.len(), 26, "ULID suffix");
+		assert!(ulid.chars().all(|c| c.is_ascii_alphanumeric()));
+		assert_ne!(owner, "omp-auth-refresh");
+		assert_eq!(production_refresh_coordinator().expect("coordinator").owner(), owner);
+	}
 
 	#[test]
 	fn cloudflare_gateway_needs_both_values_and_refuses_invalid_ones() {

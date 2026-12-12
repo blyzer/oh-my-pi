@@ -453,6 +453,12 @@ impl RefreshCoordinator {
 		Ok(Self { owner: owner.into(), policy })
 	}
 
+	/// Returns the non-secret owner token this coordinator leases under.
+	#[must_use]
+	pub fn owner(&self) -> &str {
+		self.owner.as_str()
+	}
+
 	/// Refreshes once process-wide, coordinates with peer processes, and shares
 	/// the exact result.
 	pub async fn refresh<S, O, F>(
