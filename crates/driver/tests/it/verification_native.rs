@@ -203,6 +203,39 @@ fn assert_not_pass(result: Result<NativeVerificationReport, NativeVerificationEr
 	}
 }
 
+/// Whether this host refuses the scoped egress relay's loopback step. Such a
+/// host refuses every scoped session at open, so a strict native run cannot
+/// start.
+#[cfg(target_os = "linux")]
+fn scoped_relay_refused() -> bool {
+	omp_sandbox::scoped_relay_loopback().is_err()
+}
+
+/// Off Linux the scoped relay has no loopback step that can be refused.
+#[cfg(not(target_os = "linux"))]
+const fn scoped_relay_refused() -> bool {
+	false
+}
+
+/// On a host that refuses the scoped relay, a strict native run is refused at
+/// session open with the sandbox setup error: it runs nothing, publishes no
+/// evidence and never passes. Panics when the run proceeds, so a real failure
+/// is never hidden.
+async fn assert_strict_run_refused(fixture: &Fixture) {
+	let (_, mut session) = fixture.session();
+	let refusal = match fixture.run(&mut session, &CancellationToken::new()).await {
+		Ok(report) => panic!(
+			"a strict verification ran on a host that refuses the scoped relay: {:?}",
+			report.verdict
+		),
+		Err(refusal) => refusal,
+	};
+	let rendered = format!("{refusal:?}");
+	assert!(rendered.contains("failed to enable sandbox mode"), "{rendered}");
+	assert!(!rendered.contains("refused by the workspace sandbox"), "{rendered}");
+	assert!(evidence_publications(&session).unwrap().is_empty());
+}
+
 async fn frozen_test_marker(state: &Path) -> PathBuf {
 	loop {
 		let leases = fs::read_dir(state.join("environment/materializations"))
@@ -277,6 +310,10 @@ async fn unavailable_strict_confinement_never_falls_back_to_host_execution() {
 async fn supported_host_runs_exact_tests_retains_receipts_and_rejects_bad_inputs() {
 	let fixture = Fixture::new().await;
 	if !omp_envd::verification::strict_sandbox_available(&fixture.root).expect("sandbox probe") {
+		if scoped_relay_refused() {
+			assert_strict_run_refused(&fixture).await;
+			return;
+		}
 		eprintln!(
 			"SKIPPED supported-host execution proof: verified Bubblewrap closed-input profile \
 			 unavailable"
@@ -369,6 +406,10 @@ async fn supported_host_runs_exact_tests_retains_receipts_and_rejects_bad_inputs
 async fn supported_host_refuses_current_source_drift_after_frozen_test_started() {
 	let fixture = Fixture::new().await;
 	if !omp_envd::verification::strict_sandbox_available(&fixture.root).expect("sandbox probe") {
+		if scoped_relay_refused() {
+			assert_strict_run_refused(&fixture).await;
+			return;
+		}
 		eprintln!(
 			"SKIPPED current-source drift proof: verified Bubblewrap closed-input profile unavailable"
 		);
@@ -411,6 +452,10 @@ fn holds_verification_window() {
 async fn supported_host_cancels_running_test_and_releases_its_frozen_lease() {
 	let fixture = Fixture::new().await;
 	if !omp_envd::verification::strict_sandbox_available(&fixture.root).expect("sandbox probe") {
+		if scoped_relay_refused() {
+			assert_strict_run_refused(&fixture).await;
+			return;
+		}
 		eprintln!(
 			"SKIPPED mid-command cancellation proof: verified Bubblewrap closed-input profile \
 			 unavailable"
