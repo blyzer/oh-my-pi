@@ -217,7 +217,7 @@ crate::cmd! {
 				_ => return Err(ConError::Invalid { name: Str::new_static(spec.name) }),
 			}
 		};
-		ctx.set_value(spec.name, next, args.source())
+		ctx.set_value_from(spec.name, next, args.origin(), args.source())
 	};
 
 	/// Resets a var to the value its scope inherits: removes this scope's

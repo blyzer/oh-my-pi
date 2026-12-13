@@ -83,6 +83,15 @@ pub enum WriteProvenance {
 	Unknown,
 }
 
+/// Name of the `Origin::Script` that console input commits under. A write
+/// records the user's provenance exactly when its origin carries this name, so
+/// no other writer may use it.
+pub(crate) const CONSOLE_ORIGIN: &str = "console";
+
+/// Name of the `Origin::Script` a script-level write commits under when its
+/// caller names no script of its own. Never [`CONSOLE_ORIGIN`].
+pub(crate) const SCRIPT_ORIGIN: &str = "script";
+
 impl WriteProvenance {
 	/// The provenance a write commits with: a model-attributed write is the
 	/// model's; a console write is the user's; any other write is a script or
@@ -90,7 +99,9 @@ impl WriteProvenance {
 	fn of_write(origin: &Origin, source: SetSource) -> Self {
 		match source {
 			SetSource::Model => Self::Model,
-			SetSource::Script if matches!(origin, Origin::Script(name) if name.as_str() == "console") => {
+			SetSource::Script
+				if matches!(origin, Origin::Script(name) if name.as_str() == CONSOLE_ORIGIN) =>
+			{
 				Self::User
 			},
 			SetSource::Script | SetSource::Code | SetSource::Replication => Self::Script,
@@ -932,6 +943,28 @@ impl Ctx {
 		self.set_value_report(name, value, source).map(|_| ())
 	}
 
+	/// [`Ctx::set_value`] for a write made by a command that received its own
+	/// statement origin. The write records the provenance of the statement that
+	/// ran it: console input is the user's, any other script's is a script's.
+	/// It commits to the same layer as [`Ctx::set_value`].
+	pub fn set_value_from(
+		&self,
+		name: &str,
+		value: Value,
+		origin: &Origin,
+		source: SetSource,
+	) -> ConResult<()> {
+		if source != SetSource::Script {
+			return self.set_value(name, value, source);
+		}
+		let origin = match origin {
+			Origin::Script(script) => Origin::Script(script.clone()),
+			_ => Origin::Script(Str::new_static(SCRIPT_ORIGIN)),
+		};
+		let var = self.var(name)?;
+		self.commit_layer_source(var, value, origin, source).map(|_| ())
+	}
+
 	/// [`Ctx::set_value`], reporting the layer that received the write.
 	///
 	/// A [`SetSource::Model`] write is gated like a script write and is
@@ -951,7 +984,7 @@ impl Ctx {
 	) -> ConResult<SetReport> {
 		let origin = match source {
 			SetSource::Code | SetSource::Replication => Origin::Host,
-			SetSource::Script => Origin::Script(Str::new_static("console")),
+			SetSource::Script => Origin::Script(Str::new_static(SCRIPT_ORIGIN)),
 			SetSource::Model => Origin::Session,
 		};
 		let var = self.var(name)?;
@@ -1863,7 +1896,7 @@ impl Ctx {
 		let mut total = ExecOutcome::default();
 		if let Some(src) = user {
 			total += self.with_depth(name, |ctx| {
-				ctx.eval(&src, true, &Origin::Script(name.clone()), Authority::User)
+				ctx.eval(&src, true, &Origin::Script(cfg_script_name(name)), Authority::User)
 			})?;
 		}
 		if let Some(src) = project {
@@ -2529,6 +2562,17 @@ const fn statement_source(origin: &Origin) -> SetSource {
 	match origin {
 		Origin::Script(_) | Origin::Class | Origin::Project => SetSource::Script,
 		_ => SetSource::Code,
+	}
+}
+
+/// The script name a cfg's statements commit under. The console's own name is
+/// reserved for console input, so a cfg named after it commits under
+/// `console.cfg` and never records the user's provenance.
+fn cfg_script_name(name: &Str) -> Str {
+	if name.as_str() == CONSOLE_ORIGIN {
+		Str::new_static("console.cfg")
+	} else {
+		name.clone()
 	}
 }
 

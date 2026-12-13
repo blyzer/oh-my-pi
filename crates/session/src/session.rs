@@ -57,6 +57,16 @@ pub struct ToolReceipt {
 /// Failure to append, decode, or fold a session entry.
 #[derive(Debug, Error)]
 pub enum SessionError {
+	/// A convar carries a provenance token this build does not understand, so a
+	/// newer build wrote the journal. Resuming would replay the write with
+	/// provenance this build cannot read; the whole session is refused.
+	#[error("convar `{name}` carries provenance `{origin}` this build does not understand; the session was written by a newer build")]
+	UnrecognisedProvenance {
+		/// Canonical convar name.
+		name:   omp_core::Str,
+		/// The unrecognised `origin` token.
+		origin: omp_core::Str,
+	},
 	/// Journal persistence or framing failed.
 	#[error(transparent)]
 	Journal(#[from] JournalError),
@@ -345,6 +355,9 @@ impl Session {
 			.map(|(index, entry)| (entry.id, index))
 			.collect();
 		session.rebuild_all()?;
+		if let Some((name, origin)) = crate::components::con::unrecognised_provenance(&session.dom) {
+			return Err(SessionError::UnrecognisedProvenance { name, origin });
+		}
 		Ok(session)
 	}
 

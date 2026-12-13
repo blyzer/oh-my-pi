@@ -1,0 +1,9 @@
+event: journal@1
+id: 01M68Y0XRM4G9MZ9MXRP7MF3ZC
+data: {"version":1,"cwd":"/","created":"1"}
+
+event: patch@1
+id: 01M68Y0XS0SNAXCD38SWAM0305
+by: 01M68Y0XRM4G9MZ9MXRP7MF3ZC
+data: {"ops":[["ins",8,null,{"tag":"var","props":[["name","test::journal_model"],["value","9"],["custom:origin","session:agent"]]}]]}
+

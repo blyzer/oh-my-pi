@@ -519,6 +519,101 @@ mod tests {
 		assert!(!dump.contains("test::journal_model 9"), "{dump}");
 	}
 
+	/// Golden journals (`fixtures/journal-con/`): each is one `<meta><con>`
+	/// record of one writer, pinned as bytes. Resume replays each with the
+	/// provenance its token names.
+	const GOLDEN_SCRIPT: &str = include_str!("../../../../fixtures/journal-con/con-script.oms");
+	const GOLDEN_CONSOLE: &str = include_str!("../../../../fixtures/journal-con/con-console.oms");
+	const GOLDEN_MODEL: &str = include_str!("../../../../fixtures/journal-con/con-model.oms");
+	const GOLDEN_UNKNOWN: &str = include_str!("../../../../fixtures/journal-con/con-unknown-plain.oms");
+
+	/// Resumes golden journal `text` in a fresh process whose user configuration
+	/// is `saved`, and returns that process's console.
+	fn resume_golden(text: &str, saved: &str) -> Arc<Ctx> {
+		let directory = tempfile::tempdir().expect("tempdir");
+		let path = directory.path().join("golden.oms");
+		std::fs::write(&path, text).expect("copy the golden journal");
+		let ctx = user_config(saved);
+		let session = open(&path);
+		let _journal =
+			ConJournal::attach(Arc::clone(&ctx), session.dom(), ClassScope::Composed, TRUST);
+		ctx
+	}
+
+	#[test]
+	fn golden_script_write_resumes_as_a_persistable_session_write() {
+		let ctx = resume_golden(GOLDEN_SCRIPT, "test::journal_plain 3");
+		assert_eq!(JOURNAL_PLAIN.get(&ctx), 5, "the replayed write takes effect");
+		let dump = persisted_text(&ctx);
+		assert!(has_line(&dump, "test::journal_plain 5"), "{dump}");
+	}
+
+	#[test]
+	fn golden_console_write_resumes_as_a_persistable_session_write() {
+		let ctx = resume_golden(GOLDEN_CONSOLE, "test::journal_plain 3");
+		assert_eq!(JOURNAL_PLAIN.get(&ctx), 4, "the replayed write takes effect");
+		let dump = persisted_text(&ctx);
+		assert!(has_line(&dump, "test::journal_plain 4"), "{dump}");
+	}
+
+	/// ADR 0072 D2 on a golden journal: the model's write takes effect after a
+	/// resume, but `writecfg` persists the user's saved value, never the replay.
+	#[test]
+	fn golden_model_write_resumes_session_only() {
+		let ctx = resume_golden(GOLDEN_MODEL, "test::journal_model 3");
+		assert_eq!(JOURNAL_MODEL_VAR.get(&ctx), 9, "the replayed write takes effect");
+		let dump = persisted_text(&ctx);
+		assert!(has_line(&dump, "test::journal_model 3"), "{dump}");
+		assert!(!dump.contains("test::journal_model 9"), "{dump}");
+	}
+
+	/// The legacy layer label on an ordinary variable replays as before: it is
+	/// dumped like any other session write.
+	#[test]
+	fn golden_unknown_origin_on_an_ordinary_variable_replays_as_before() {
+		let ctx = resume_golden(GOLDEN_UNKNOWN, "test::journal_plain 3");
+		assert_eq!(JOURNAL_PLAIN.get(&ctx), 7, "the replayed write takes effect");
+		let dump = persisted_text(&ctx);
+		assert!(has_line(&dump, "test::journal_plain 7"), "{dump}");
+	}
+
+	omp_con::var! {
+		/// A bool the toggle test flips from the console.
+		pub static JOURNAL_FLAG = test::journal_flag: bool {
+			default: false,
+			flags: archive | session,
+		};
+	}
+
+	omp_con::var! {
+		/// A bool the toggle test flips from a statement that is not console input.
+		pub static JOURNAL_SCRIPTED = test::journal_scripted: bool {
+			default: false,
+			flags: archive | session,
+		};
+	}
+
+	/// A toggle commits with the provenance of the statement that ran it: console
+	/// input is the user's, any other statement's is a script's.
+	#[test]
+	fn a_toggle_journals_the_provenance_of_its_own_statement() {
+		let directory = tempfile::tempdir().expect("tempdir");
+		let path = directory.path().join("toggle.oms");
+		let ctx = Arc::new(Ctx::new());
+		let mut session = open(&path);
+		let journal =
+			Arc::new(ConJournal::attach(Arc::clone(&ctx), session.dom(), ClassScope::Composed, TRUST));
+		ctx
+			.exec("toggle test::journal_flag", omp_con::Source::Console)
+			.expect("a console toggle");
+		ctx
+			.exec("toggle test::journal_scripted", omp_con::Source::Session)
+			.expect("a statement toggle");
+		journal.flush(&mut session).expect("flush journals");
+		assert_eq!(provenance_of(&session, "test::journal_flag"), Some(ConProvenance::User));
+		assert_eq!(provenance_of(&session, "test::journal_scripted"), Some(ConProvenance::Script));
+	}
+
 	const SAVED: &str = "config.cfg";
 
 	omp_con::var! {

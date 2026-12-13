@@ -1,11 +1,12 @@
 //! The journal's `<meta><con>` provenance tokens (ADR 0072 D2; option A2 of
 //! `docs/research/journal-convar-provenance.md`). Typed tokens round-trip; a
-//! record without a recognised token reads as unknown provenance, and no
+//! record without a recognised token reads as unknown provenance; a token
+//! from a newer build refuses the session on resume, and no
 //! layer label is ever read as an actor.
 
 use omp_core::Str;
 use omp_session::{
-	ComponentRegistry, Session,
+	ComponentRegistry, Session, SessionError,
 	components::con::{ConProvenance, ConWrite, con_write_txn, con_writes},
 };
 
@@ -79,25 +80,28 @@ fn director_origin_reads_as_unknown() {
 	assert_eq!(provenance(&reopened, "ai_thinking"), ConProvenance::Unknown);
 }
 
+/// A journal a newer build wrote carries a token this build does not know.
+/// Resuming refuses the whole session: nothing is replayed with provenance
+/// this build cannot read.
 #[test]
-fn unrecognised_tokens_read_as_unknown() {
+fn unrecognised_tokens_refuse_the_session_on_resume() {
 	let directory = tempfile::tempdir().expect("tempdir");
-	let path = directory.path().join("unknown.oms");
-	let mut session = open(&path);
-	for (name, origin) in [
-		("a", "session:admin"),
-		("b", "Session:User"),
-		("c", "session:user "),
-		("d", "session:model:extra"),
-		("e", ""),
-	] {
-		write(&mut session, name, "1", origin);
-	}
-	drop(session);
+	for (index, origin) in ["session:admin", "Session:User", "session:user ", "session:model:extra", ""]
+		.into_iter()
+		.enumerate()
+	{
+		let path = directory.path().join(format!("unknown-{index}.oms"));
+		let mut session = open(&path);
+		write(&mut session, "a", "1", origin);
+		drop(session);
 
-	let reopened = open(&path);
-	for name in ["a", "b", "c", "d", "e"] {
-		assert_eq!(provenance(&reopened, name), ConProvenance::Unknown, "{name}");
+		let Err(error) = Session::open(&path, ComponentRegistry::standard()) else {
+			panic!("{origin:?} must refuse the session");
+		};
+		assert!(
+			matches!(error, SessionError::UnrecognisedProvenance { .. }),
+			"{origin:?}: {error}"
+		);
 	}
 }
 

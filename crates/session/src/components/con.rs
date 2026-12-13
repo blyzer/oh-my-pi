@@ -118,6 +118,23 @@ pub fn con_writes(dom: &Dom) -> Vec<ConWrite> {
 		.collect()
 }
 
+/// `origin` values an earlier build wrote that read as unknown provenance and
+/// replay as before: the layer label and a director binding.
+const LEGACY_ORIGINS: [&str; 2] = [LAYER_ORIGIN, "director"];
+
+/// The first convar whose `origin` token is neither a token this build knows
+/// nor a legacy value: a journal a newer build wrote. Resuming refuses the whole
+/// session rather than replay a write with provenance this build cannot read.
+#[must_use]
+pub fn unrecognised_provenance(dom: &Dom) -> Option<(Str, Str)> {
+	con_writes(dom).into_iter().find_map(|write| {
+		let token = write.origin.as_str();
+		let known = ConProvenance::from_origin(token) != ConProvenance::Unknown
+			|| LEGACY_ORIGINS.contains(&token);
+		(!known).then(|| (write.name, write.origin))
+	})
+}
+
 /// Builds the `patch@1` transaction for one session convar write.
 ///
 /// The fixed `<con>` container is created by the genesis fold. Existing vars
