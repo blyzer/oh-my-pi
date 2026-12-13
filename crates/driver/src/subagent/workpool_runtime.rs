@@ -177,11 +177,14 @@ impl WorkpoolLauncher for KernelWorkpoolLauncher {
 			ready: ready_tx,
 		};
 		let (finished_tx, finished) = flume::bounded(1);
-		let task = tokio::spawn(async move {
+		// A credential this worker disables names the worker when the parent
+		// observes the event (ADR 0078 Q5).
+		let child = run.request.id.clone();
+		let task = tokio::spawn(omp_ai::auth::with_child_session(child, async move {
 			let settlement = run_kernel_worker(run).await;
 			let _ = finished_tx.send(());
 			settlement
-		});
+		}));
 		let abort = task.abort_handle();
 		let worker_id = request.id.clone();
 		let mutation_id = request.id.clone();

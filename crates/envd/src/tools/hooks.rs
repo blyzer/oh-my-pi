@@ -1896,6 +1896,7 @@ impl ProviderResponseObserver for HookControlFactory {
 						"provider": observation.provider,
 						"account": observation.account.as_ref().map(ToString::to_string),
 						"cause": observation.cause,
+						"child_session": observation.child_session.as_ref().map(ToString::to_string),
 					}),
 				);
 				let session_generation = subscription.identity.session_generation;

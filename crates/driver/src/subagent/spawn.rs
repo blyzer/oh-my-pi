@@ -957,7 +957,10 @@ fn spawn_child_task(
 	cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<JobSettlement> {
 	prepared.cancel = BackgroundToolCancellation::from_token_for_host(cancel);
-	tokio::spawn(async move {
+	// The child's work runs as this child, so a credential it disables names it
+	// when the parent observes the event (ADR 0078 Q5).
+	let child = prepared.id.clone();
+	tokio::spawn(omp_ai::auth::with_child_session(child, async move {
 		match run_child(prepared).await {
 			Ok(execution) => JobSettlement {
 				status:     execution.status,
@@ -974,7 +977,7 @@ fn spawn_child_task(
 				execution:  None,
 			},
 		}
-	})
+	}))
 }
 
 async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError> {

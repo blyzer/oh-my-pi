@@ -89,6 +89,7 @@ pub use manager::{
 	CredentialControlWrite, OAuthControlImport, OAuthLoginEngine, OAuthLoginEngineError,
 	RefreshingCredentialSource, SecretKindRepair, SecretKindRepairError, SecretKindRepairFailure,
 	SecretKindRepairs, SecretLoginEngine, SecretLoginEngineError, StoredOAuthRefreshEngine,
+	with_child_session,
 };
 pub use oauth::{
 	DevicePending, OAuthClock, OAuthCredentialManagerError, OAuthCustomDispatchError,
