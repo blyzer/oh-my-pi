@@ -415,6 +415,93 @@ pub fn probe() -> BackendStatus {
 	}
 }
 
+/// Checks once per process that the scoped egress relay can raise loopback
+/// inside a new network namespace. Scoped egress depends on that step, so a
+/// host that refuses it has its scoped commands refused up front, never run
+/// without the relay and never with the network on.
+pub(crate) fn loopback_relay_check() -> Result<(), SandboxError> {
+	#[cfg(not(target_os = "linux"))]
+	{
+		Ok(())
+	}
+	#[cfg(target_os = "linux")]
+	{
+		static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+		match CHECK.get_or_init(|| {
+			run_loopback_probe().map_err(|failure| crate::ErrorChain(&failure).to_string())
+		}) {
+			Ok(()) => Ok(()),
+			Err(cause) => Err(SandboxError::ScopedRelayUnavailable {
+				backend: Backend::Bubblewrap,
+				source:  std::io::Error::other(cause.clone()),
+			}),
+		}
+	}
+}
+
+/// Launches the namespace the scoped relay runs in and asks the helper to raise
+/// loopback there, the step the relay child takes.
+#[cfg(target_os = "linux")]
+fn run_loopback_probe() -> Result<(), LoopbackProbeFailure> {
+	let helper = env::current_exe().map_err(LoopbackProbeFailure::Helper)?;
+	let output = Command::new(launcher())
+		.args([
+			"--die-with-parent",
+			"--new-session",
+			"--unshare-all",
+			"--ro-bind",
+			"/",
+			"/",
+			"--dev",
+			"/dev",
+			"--",
+		])
+		.arg(helper)
+		.arg(super::landlock::HIDDEN_CHILD_ARG)
+		.arg(super::landlock::LOOPBACK_PROBE_ARG)
+		.output()
+		.map_err(LoopbackProbeFailure::Launch)?;
+	loopback_probe_outcome(output.status.success(), output.status.code(), &output.stderr)
+		.map_err(|cause| LoopbackProbeFailure::Refused(std::io::Error::other(cause)))
+}
+
+/// Why the loopback probe could not show that the relay can raise loopback.
+/// Each cause stays typed until the cache boundary renders the whole chain
+/// once.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+enum LoopbackProbeFailure {
+	/// The sandbox helper binary could not be located.
+	#[error("the sandbox helper cannot be located")]
+	Helper(#[source] std::io::Error),
+	/// The bubblewrap launcher could not start the probe.
+	#[error("bubblewrap could not start the loopback probe")]
+	Launch(#[source] std::io::Error),
+	/// The probe ran and reported that loopback could not be raised.
+	#[error("the loopback probe was refused")]
+	Refused(#[source] std::io::Error),
+}
+
+/// Reads the loopback probe's outcome; its stderr names the step that failed.
+#[cfg(any(target_os = "linux", test))]
+fn loopback_probe_outcome(success: bool, status: Option<i32>, stderr: &[u8]) -> Result<(), String> {
+	if success {
+		return Ok(());
+	}
+	let cause = String::from_utf8_lossy(stderr)
+		.trim()
+		.chars()
+		.take(512)
+		.collect::<String>();
+	if cause.is_empty() {
+		return Err(match status {
+			Some(code) => format!("the loopback probe exited with status {code}"),
+			None => "the loopback probe was terminated by a signal".to_owned(),
+		});
+	}
+	Err(cause)
+}
+
 /// Existing directories to snapshot so that read-deny paths which do not exist
 /// yet cannot appear in the sandbox, and whether some path cannot be covered.
 struct AbsentReadDenies {
@@ -711,5 +798,43 @@ mod tests {
 			compile(&spec, Path::new("/bin/true"), requested, requested),
 			Err(SandboxError::ProtectedWriteDenySymlink { .. })
 		));
+	}
+}
+
+#[cfg(test)]
+mod loopback_relay_probe_tests {
+	use super::loopback_probe_outcome;
+
+	#[test]
+	fn a_successful_loopback_step_leaves_the_relay_available() {
+		assert_eq!(loopback_probe_outcome(true, Some(0), b""), Ok(()));
+	}
+
+	#[test]
+	fn a_refused_loopback_step_is_named_by_the_probe() {
+		assert_eq!(
+			loopback_probe_outcome(
+				false,
+				Some(1),
+				b"bringing loopback up: Operation not permitted (os error 1)\n",
+			),
+			Err("bringing loopback up: Operation not permitted (os error 1)".to_owned())
+		);
+	}
+
+	#[test]
+	fn a_silent_failure_reports_its_exit_status() {
+		assert_eq!(
+			loopback_probe_outcome(false, Some(1), b"  \n"),
+			Err("the loopback probe exited with status 1".to_owned())
+		);
+	}
+
+	#[test]
+	fn a_signal_is_reported_without_a_status() {
+		assert_eq!(
+			loopback_probe_outcome(false, None, b""),
+			Err("the loopback probe was terminated by a signal".to_owned())
+		);
 	}
 }

@@ -857,6 +857,23 @@ async fn read_builtin_text(client: &EnvClient, invocation_id: &str, path: &str) 
 		.to_owned()
 }
 
+/// Whether this host refuses the scoped relay's loopback step. Such a host
+/// refuses every scoped session with the relay's setup error, never a denial.
+fn scoped_relay_refused() -> bool {
+	omp_sandbox::scoped_relay_loopback().is_err()
+}
+
+/// On a host that refuses the scoped relay, a scoped operation fails with the
+/// sandbox setup error: not a denial, and never a started run. Panics when the
+/// host supports the relay, so a real failure is never hidden.
+fn assert_scoped_refusal(refused: &impl std::fmt::Debug, operation: &str) {
+	let setup = omp_sandbox::scoped_relay_loopback()
+		.expect_err("scoped operation failed on a host that supports the scoped relay");
+	let rendered = format!("{refused:?}");
+	assert!(rendered.contains("failed to enable sandbox mode"), "{operation}: {rendered}: {setup}");
+	assert!(!rendered.contains("refused by the workspace sandbox"), "{operation}: {rendered}");
+}
+
 fn hashline_tag<'o>(output: &'o str, path: &str) -> &'o str {
 	let prefix = format!("[{path}#");
 	output
@@ -1181,6 +1198,13 @@ async fn production_registry_advertises_and_dispatches_all_native_adapters() {
 		json!({"command":"printf shell-ok"}),
 	)
 	.await;
+	if scoped_relay_refused() {
+		// The shell runs in a scoped session, which this host refuses with the sandbox
+		// setup error, so the registry check stops here.
+		assert!(shell.is_error, "a refused scoped shell must be an error");
+		assert_scoped_refusal(&shell, "shell adapter");
+		return;
+	}
 	assert!(!shell.is_error, "shell adapter returned an error");
 	let grep = invoke_builtin(
 		harness.client(),
@@ -1429,7 +1453,7 @@ async fn production_eval_covers_bridge_persistence_reset_timeout_cancellation_an
 		}),
 	)
 	.await;
-	assert!(!seed.is_error, "embedded Python seed cell failed");
+	assert!(!seed.is_error, "embedded Python seed cell failed: {seed:?}");
 	let seed: CallOutcome<eval::Payload, eval::Fault> =
 		serde_json::from_slice(&seed.json).expect("typed eval seed verdict");
 	let CallOutcome::Ok(seed) = seed else {
@@ -2080,7 +2104,7 @@ async fn extension_prelude_helper_bridges_eval_without_registering_a_tool() {
 		}),
 	)
 	.await;
-	assert!(!verdict.is_error, "prelude helper eval returned an error");
+	assert!(!verdict.is_error, "prelude helper eval returned an error: {verdict:?}");
 	let verdict: CallOutcome<eval::Payload, eval::Fault> =
 		serde_json::from_slice(&verdict.json).expect("typed prelude helper eval verdict");
 	let CallOutcome::Ok(payload) = verdict else {
@@ -2955,13 +2979,22 @@ async fn same_worker_invocation_id_on_two_connections_cancels_only_its_owner() {
 async fn cancelled_exec_preserves_session_cwd_and_kills_term_ignoring_tree() {
 	let harness = Harness::start(Registry::new()).await;
 	let client = harness.client();
-	let opened = client
+	let opened = match client
 		.open_session(
 			&omp_core::EnvPath::new(cwd_uri(harness.root.path())).expect("typed cwd"),
 			OpenSessionRequest::default(),
 		)
 		.await
-		.expect("open session");
+	{
+		Ok(opened) => opened,
+		Err(refused) => {
+			// This host refuses loopback in a new network namespace, so the scoped
+			// session cannot start its relay and is refused at open: no hang, and not
+			// reported as a denial.
+			assert_scoped_refusal(&refused, "open session");
+			return;
+		},
+	};
 	let child_pid = harness.root.path().join("child.pid");
 	let grandchild_pid = harness.root.path().join("grandchild.pid");
 	let script = format!(
@@ -3062,7 +3095,17 @@ async fn blob_and_named_process_frames_route_through_one_host() {
 			},
 		)
 		.await
-		.expect("start named process");
+		.inspect(|_| {
+			assert!(
+				!scoped_relay_refused(),
+				"a scoped process started on a host that refuses the relay"
+			)
+		})
+		.inspect_err(|refused| assert_scoped_refusal(refused, "start named process"))
+		.ok();
+	if scoped_relay_refused() {
+		return;
+	}
 	let listed = client
 		.list_processes(ListProcesses::default())
 		.await
@@ -3161,7 +3204,17 @@ async fn named_process_attach_has_no_gap_between_backlog_and_future_output() {
 			},
 		)
 		.await
-		.expect("start racing named process");
+		.inspect(|_| {
+			assert!(
+				!scoped_relay_refused(),
+				"a scoped process started on a host that refuses the relay"
+			)
+		})
+		.inspect_err(|refused| assert_scoped_refusal(refused, "start racing named process"))
+		.ok();
+	if scoped_relay_refused() {
+		return;
+	}
 	let mut attachment = client
 		.attach_output(v1::AttachOutput {
 			name: "attach-race".into(),
