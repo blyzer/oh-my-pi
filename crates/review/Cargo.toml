@@ -1,0 +1,19 @@
+[package]
+name = "omp-review"
+description = "Shared review finding, verdict and priority contract: pure types and parsers, no I/O (ADR 0082 S1)"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+omp-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strum.workspace = true
+
+[lints]
+workspace = true

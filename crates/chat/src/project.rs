@@ -83,6 +83,19 @@ pub(crate) struct RenderedBlock {
 	pub stream:      Option<Str>,
 }
 
+/// Session settings [`Options`] reads. A session write to one of them changes
+/// what the transcript shows, so the idle host must repaint without another
+/// input (see [`crate::actions::forward_display_writes`]).
+pub const DISPLAY_SETTINGS: &[&str] = &[
+	"cl_showthinking",
+	"cl_showtools",
+	"cl_tools_expanded",
+	"cl_smooth_streaming",
+	"cl_thinking_prose_only",
+	"cl_display_show_token_usage",
+	"cl_display_show_turn_time",
+];
+
 /// Observer-local switches the projection reads (never DOM state).
 #[derive(Clone, Copy)]
 pub struct Options<'a> {

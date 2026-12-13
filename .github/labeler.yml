@@ -80,6 +80,11 @@ area/forge:
           - 'crates/forge/**'
           - 'crates/forge-delegated/**'
 
+area/review:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'crates/review/**'
+
 area/shell:
   - changed-files:
       - any-glob-to-any-file:

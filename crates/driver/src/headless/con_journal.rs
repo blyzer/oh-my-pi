@@ -424,6 +424,71 @@ mod tests {
 		assert!(rejournal.pending_ops(reopened.dom(), cause).is_empty());
 	}
 
+	omp_con::var! {
+		/// Persistable and model-writable: only a lost model tag would let a
+		/// replayed write reach `writecfg`.
+		pub static JOURNAL_MODEL_VAR = test::journal_model: i32 {
+			default: 0,
+			flags: archive | session | model_writable,
+		};
+	}
+
+	/// ADR 0072 D2: the journal records no provenance, so a model write comes
+	/// back after a resume as a write of unknown provenance. Hydration restores
+	/// it into the session layer tagged as the model's: it takes effect, but
+	/// `writecfg` persists the user's saved value, never the replayed one.
+	#[test]
+	fn a_journaled_model_write_resumes_without_becoming_persistable() {
+		use omp_con::{DumpOptions, SetSource, Source, Value};
+
+		let persisted = |ctx: &Ctx| {
+			ctx.dump_with_options(DumpOptions {
+				include_archived_defaults: true,
+				include_session_defaults: true,
+				..DumpOptions::default()
+			})
+			.as_str()
+			.to_owned()
+		};
+
+		let directory = tempfile::tempdir().expect("tempdir");
+		let path = directory.path().join("model.oms");
+		let ctx = Arc::new(Ctx::new());
+		let mut session = open(&path);
+		let journal =
+			Arc::new(ConJournal::attach(Arc::clone(&ctx), session.dom(), ClassScope::Composed, TRUST));
+		ctx.set_value("test::journal_model", Value::Int(9), SetSource::Model)
+			.expect("a model write to a model-writable variable");
+		journal.flush(&mut session).expect("flush journals");
+		let journaled = con_writes(session.dom())
+			.into_iter()
+			.map(|write| (write.name, write.value))
+			.collect::<Vec<_>>();
+		assert!(journaled.contains(&("test::journal_model".into(), "9".into())), "{journaled:?}");
+		drop(session);
+
+		// A fresh process: the user's saved preference loads first, then the
+		// journal is replayed over it.
+		let restored = Arc::new(Ctx::new());
+		restored
+			.exec("test::journal_model 3", Source::Config("config.cfg".into()))
+			.expect("the user's saved preference");
+		let reopened = open(&path);
+		let _rejournal =
+			ConJournal::attach(Arc::clone(&restored), reopened.dom(), ClassScope::Composed, TRUST);
+
+		assert_eq!(JOURNAL_MODEL_VAR.get(&restored), 9, "the replayed write takes effect");
+		assert!(
+			restored
+				.session_writes()
+				.any(|(name, _)| name == "test::journal_model"),
+			"restored into the session layer"
+		);
+		let dump = persisted(&restored);
+		assert!(dump.lines().any(|line| line == "test::journal_model 3"), "{dump}");
+		assert!(!dump.contains("test::journal_model 9"), "{dump}");
+	}
+
 	/// ADR 0004: rewinding past the write re-derives the console from the
 	/// live chain, so the value falls off with the branch.
 	#[test]
