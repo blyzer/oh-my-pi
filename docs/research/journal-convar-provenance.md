@@ -293,4 +293,15 @@ The proposal's `legacy_journal_fixture_reads_every_con_write_as_unknown` is cove
 
 ### Verification
 
-BuildBuddy results are recorded in the commit that carries this section, with invocation IDs.
+BuildBuddy, on code commit `806607ce87`:
+
+| Recipe | Crate | Result | Invocation |
+| --- | --- | --- | --- |
+| `check-pkg` | `omp-session` | exit 0 | `a53dd453-7922-4d6f-95a5-2183426eebee` |
+| `check-pkg` | `omp-con` | exit 0 | `5c3b39ea-60c9-49b2-9829-6d4ddfec666f` |
+| `check-pkg` | `omp-driver` | exit 0 | `fa269a49-d9ae-4a18-b7e5-3a05758b29e0` |
+| `remote-plain-test` | `omp-session` | 110 passed, 1 skipped | `e50752e6-817b-4464-bd5c-b9e8a9c2ae96` |
+| `remote-plain-test` | `omp-con` | 101 passed, 0 skipped | `39011372-2550-46b1-8214-05dcdb211ec7` |
+| `remote-plain-test` | `omp-driver` | 981 passed, 1 failed | `352b71a8-4b23-4f7b-9163-44ac6e5fbd24` |
+
+The one `omp-driver` failure is `adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace`. It panics with "command refused by the workspace sandbox" (`crates/driver/src/adw/production.rs:1471`), the environmental bubblewrap case the owner named. This run did not check it against the base.
