@@ -3599,7 +3599,9 @@ mod tests {
 
 #[cfg(test)]
 mod scoped_relay_refusal_tests {
-	use super::{ExecSandbox, SandboxConsumer, SandboxSettings, classify_unavailable, runs_unsandboxed};
+	use super::{
+		ExecSandbox, SandboxConsumer, SandboxSettings, classify_unavailable, runs_unsandboxed,
+	};
 
 	/// Whether this host refuses the scoped relay's loopback step. Such a host
 	/// refuses every session that relays scoped egress up front, so a test that
@@ -3626,7 +3628,9 @@ mod scoped_relay_refusal_tests {
 	fn a_refused_scoped_relay_is_never_run_unsandboxed() {
 		let refused = omp_sandbox::SandboxError::ScopedRelayUnavailable {
 			backend: omp_sandbox::Backend::Bubblewrap,
-			source:  std::io::Error::other("bringing loopback up: Operation not permitted (os error 1)"),
+			source:  std::io::Error::other(
+				"bringing loopback up: Operation not permitted (os error 1)",
+			),
 		};
 		assert!(!runs_unsandboxed(classify_unavailable(&refused)));
 	}

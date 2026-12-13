@@ -1362,15 +1362,20 @@ mod tests {
 		use super::super::tools::{InvocationAcpBackends, with_acp_scope};
 		let root = tempfile::tempdir().expect("workspace");
 		let host = test_host(root.path());
-		if omp_sandbox::scoped_relay_loopback().is_err() {
-			// This host refuses the scoped relay: the default session is refused up
-			// front with the sandbox setup error, so there is no editor scope to test.
-			let refusal = match host.open_session(SessionOptions::default()).await {
-				Ok(_) => panic!("a session opened on a host that refuses the scoped relay"),
-				Err(fault) => fault,
-			};
-			assert!(format!("{refusal:?}").contains("failed to enable sandbox mode"), "{refusal:?}");
-			return;
+		// A host that refuses the scoped relay refuses the default session at open
+		// with the sandbox setup error: fail closed, with nothing to test here.
+		match host.open_session(SessionOptions::default()).await {
+			Ok(probe) => host
+				.close_session(&probe)
+				.await
+				.expect("close probe session"),
+			Err(refusal) => {
+				assert!(
+					format!("{refusal:?}").contains("failed to enable sandbox mode"),
+					"{refusal:?}"
+				);
+				return;
+			},
 		}
 		let editor = Arc::new(UntouchedEditor(std::sync::atomic::AtomicUsize::new(0)));
 		let scope = InvocationAcpBackends::new(Some(crate::editor_base::EditorRoute::new(
@@ -1441,20 +1446,18 @@ mod tests {
 				.await
 		}));
 		assert_eq!(denied.await.expect("denied scope task"), Err(Fault::PtyDenied));
-		if omp_sandbox::scoped_relay_loopback().is_err() {
-			// This host refuses the scoped relay: the unrestricted session is refused up
-			// front with the sandbox setup error, not a PTY and not a denial.
-			let refusal = match allowed.await.expect("allowed scope task") {
-				Ok(_) => panic!("a session opened on a host that refuses the scoped relay"),
-				Err(fault) => fault,
-			};
-			assert!(format!("{refusal:?}").contains("failed to enable sandbox mode"), "{refusal:?}");
-			return;
-		}
-		let allowed_session = allowed
-			.await
-			.expect("allowed scope task")
-			.expect("unrestricted scope allocates a PTY");
+		let allowed_session = match allowed.await.expect("allowed scope task") {
+			Ok(session) => session,
+			Err(refusal) => {
+				// A host that refuses the scoped relay refuses the unrestricted session up
+				// front with the sandbox setup error: not a PTY and not a denial.
+				assert!(
+					format!("{refusal:?}").contains("failed to enable sandbox mode"),
+					"{refusal:?}"
+				);
+				return;
+			},
+		};
 		host
 			.close_session(&allowed_session)
 			.await

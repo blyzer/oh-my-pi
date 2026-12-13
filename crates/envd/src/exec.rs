@@ -3251,9 +3251,9 @@ fn classify_sandbox_denial(
 	};
 	(*exit_code != 0 && sandbox_denial_marker(stderr).is_some() && !is_sandbox_setup_failure(stderr))
 		.then_some(SandboxDenial {
-		exit_code: Some(*exit_code),
-		fact:      SandboxDenialFact::Unknown,
-	})
+			exit_code: Some(*exit_code),
+			fact:      SandboxDenialFact::Unknown,
+		})
 }
 
 fn shell_path_denied_path(stderr: &[u8]) -> Option<Str> {

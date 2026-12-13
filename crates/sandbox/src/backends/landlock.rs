@@ -674,7 +674,8 @@ fn loopback_probe_child() -> ! {
 	match bring_loopback_up() {
 		Ok(()) => std::process::exit(0),
 		Err(source) => {
-			let line = format!("{}: {source}\n", RelayStage::LoopbackUp);
+			let chain = crate::ErrorChain(&source).to_string();
+			let line = format!("{}: {chain}\n", RelayStage::LoopbackUp);
 			let _ = io::Write::write_all(&mut io::stderr(), line.as_bytes());
 			std::process::exit(1)
 		},
@@ -685,7 +686,10 @@ fn loopback_probe_child() -> ! {
 fn run_child_entry_linux() -> Result<(), SandboxError> {
 	use std::os::unix::process::CommandExt as _;
 
-	if std::env::args_os().nth(2).is_some_and(|arg| arg == OsStr::new(LOOPBACK_PROBE_ARG)) {
+	if std::env::args_os()
+		.nth(2)
+		.is_some_and(|arg| arg == OsStr::new(LOOPBACK_PROBE_ARG))
+	{
 		loopback_probe_child();
 	}
 

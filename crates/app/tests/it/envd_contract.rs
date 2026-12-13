@@ -857,8 +857,8 @@ async fn read_builtin_text(client: &EnvClient, invocation_id: &str, path: &str) 
 		.to_owned()
 }
 
-/// Whether this host refuses the scoped relay's loopback step. Such a host refuses
-/// every scoped session with the relay's setup error, never a denial.
+/// Whether this host refuses the scoped relay's loopback step. Such a host
+/// refuses every scoped session with the relay's setup error, never a denial.
 fn scoped_relay_refused() -> bool {
 	omp_sandbox::scoped_relay_loopback().is_err()
 }
@@ -3095,7 +3095,12 @@ async fn blob_and_named_process_frames_route_through_one_host() {
 			},
 		)
 		.await
-		.inspect(|_| assert!(!scoped_relay_refused(), "a scoped process started on a host that refuses the relay"))
+		.inspect(|_| {
+			assert!(
+				!scoped_relay_refused(),
+				"a scoped process started on a host that refuses the relay"
+			)
+		})
 		.inspect_err(|refused| assert_scoped_refusal(refused, "start named process"))
 		.ok();
 	if scoped_relay_refused() {
@@ -3199,7 +3204,12 @@ async fn named_process_attach_has_no_gap_between_backlog_and_future_output() {
 			},
 		)
 		.await
-		.inspect(|_| assert!(!scoped_relay_refused(), "a scoped process started on a host that refuses the relay"))
+		.inspect(|_| {
+			assert!(
+				!scoped_relay_refused(),
+				"a scoped process started on a host that refuses the relay"
+			)
+		})
 		.inspect_err(|refused| assert_scoped_refusal(refused, "start racing named process"))
 		.ok();
 	if scoped_relay_refused() {

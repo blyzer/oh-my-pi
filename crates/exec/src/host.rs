@@ -217,7 +217,7 @@ pub enum ExecError {
 	#[error("failed to enable sandbox mode {mode}: {cause}")]
 	Sandbox {
 		/// Requested user-facing posture.
-		mode:   &'static str,
+		mode:  &'static str,
 		/// Sandbox compiler failure, kept opaque so omp-exec does not depend on
 		/// omp-sandbox.
 		cause: Box<dyn std::error::Error + Send + Sync>,

@@ -349,12 +349,12 @@ impl CheckerRunner for ProductionCleanseHost {
 					// The command never started, so this is not a sandbox denial: name the
 					// failure and every cause it carries. The run's only output is this
 					// text, so retain it like any stream.
-					let mut text = format!("command did not start: {error}");
-					let mut cause = std::error::Error::source(&error);
+					let mut text = String::from("command did not start");
+					let mut cause: Option<&dyn std::error::Error> = Some(&error);
 					while let Some(next) = cause {
 						text.push_str(": ");
 						text.push_str(&next.to_string());
-						cause = std::error::Error::source(next);
+						cause = next.source();
 					}
 					let refused = omp_core::Str::from(text);
 					return Ok(ProcessOutput {

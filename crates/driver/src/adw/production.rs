@@ -435,12 +435,12 @@ impl ProductionAdwHost {
 			Err(error) if matches!(&error, ExecutionError::Infrastructure { .. }) => {
 				// The command never started, so this is not a sandbox denial: name the
 				// failure and every cause it carries (a refused relay, a launch error).
-				let mut text = format!("command did not start: {error}");
-				let mut cause = std::error::Error::source(&error);
+				let mut text = String::from("command did not start");
+				let mut cause: Option<&dyn std::error::Error> = Some(&error);
 				while let Some(next) = cause {
 					text.push_str(": ");
 					text.push_str(&next.to_string());
-					cause = std::error::Error::source(next);
+					cause = next.source();
 				}
 				return Ok(PhaseResult {
 					accepted:    false,
@@ -1478,7 +1478,9 @@ requires = { network = "disabled" }
 			let refusal = dispatch(&host, &phase, spec).await;
 			assert!(!refusal.accepted, "a phase ran on a host that refuses the relay");
 			assert!(
-				!refusal.feedback.contains("refused by the workspace sandbox"),
+				!refusal
+					.feedback
+					.contains("refused by the workspace sandbox"),
 				"a setup failure was reported as a denial: {}",
 				refusal.feedback
 			);

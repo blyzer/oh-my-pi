@@ -427,7 +427,9 @@ pub(crate) fn loopback_relay_check() -> Result<(), SandboxError> {
 	#[cfg(target_os = "linux")]
 	{
 		static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-		match CHECK.get_or_init(run_loopback_probe) {
+		match CHECK.get_or_init(|| {
+			run_loopback_probe().map_err(|failure| crate::ErrorChain(&failure).to_string())
+		}) {
 			Ok(()) => Ok(()),
 			Err(cause) => Err(SandboxError::ScopedRelayUnavailable {
 				backend: Backend::Bubblewrap,
@@ -440,9 +442,8 @@ pub(crate) fn loopback_relay_check() -> Result<(), SandboxError> {
 /// Launches the namespace the scoped relay runs in and asks the helper to raise
 /// loopback there, the step the relay child takes.
 #[cfg(target_os = "linux")]
-fn run_loopback_probe() -> Result<(), String> {
-	let helper = env::current_exe()
-		.map_err(|source| format!("the sandbox helper cannot be located: {source}"))?;
+fn run_loopback_probe() -> Result<(), LoopbackProbeFailure> {
+	let helper = env::current_exe().map_err(LoopbackProbeFailure::Helper)?;
 	let output = Command::new(launcher())
 		.args([
 			"--die-with-parent",
@@ -459,8 +460,26 @@ fn run_loopback_probe() -> Result<(), String> {
 		.arg(super::landlock::HIDDEN_CHILD_ARG)
 		.arg(super::landlock::LOOPBACK_PROBE_ARG)
 		.output()
-		.map_err(|source| format!("bubblewrap could not start the loopback probe: {source}"))?;
+		.map_err(LoopbackProbeFailure::Launch)?;
 	loopback_probe_outcome(output.status.success(), output.status.code(), &output.stderr)
+		.map_err(|cause| LoopbackProbeFailure::Refused(std::io::Error::other(cause)))
+}
+
+/// Why the loopback probe could not show that the relay can raise loopback.
+/// Each cause stays typed until the cache boundary renders the whole chain
+/// once.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+enum LoopbackProbeFailure {
+	/// The sandbox helper binary could not be located.
+	#[error("the sandbox helper cannot be located")]
+	Helper(#[source] std::io::Error),
+	/// The bubblewrap launcher could not start the probe.
+	#[error("bubblewrap could not start the loopback probe")]
+	Launch(#[source] std::io::Error),
+	/// The probe ran and reported that loopback could not be raised.
+	#[error("the loopback probe was refused")]
+	Refused(#[source] std::io::Error),
 }
 
 /// Reads the loopback probe's outcome; its stderr names the step that failed.
@@ -469,7 +488,11 @@ fn loopback_probe_outcome(success: bool, status: Option<i32>, stderr: &[u8]) -> 
 	if success {
 		return Ok(());
 	}
-	let cause = String::from_utf8_lossy(stderr).trim().chars().take(512).collect::<String>();
+	let cause = String::from_utf8_lossy(stderr)
+		.trim()
+		.chars()
+		.take(512)
+		.collect::<String>();
 	if cause.is_empty() {
 		return Err(match status {
 			Some(code) => format!("the loopback probe exited with status {code}"),
