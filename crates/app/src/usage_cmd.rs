@@ -117,9 +117,10 @@ pub(crate) async fn collect_quota(
 			}));
 		}
 	}
-	let manager = omp_driver::registry::production_usage_manager(data_dir)
-		.await
-		.into_diagnostic()?;
+	let manager =
+		omp_driver::registry::production_usage_manager(data_dir, &crate::current_process_ctx()?)
+			.await
+			.into_diagnostic()?;
 	let mut reports = Vec::new();
 	let mut refresh_errors = Vec::new();
 	for record in &records {
@@ -238,10 +239,14 @@ pub async fn reset_usage(data_dir: &Path, target: &str) -> miette::Result<Str> {
 	if *available == 0 {
 		return Ok(Str::from(format!("{label}: no saved resets to spend.")));
 	}
-	let redeemed = omp_driver::registry::redeem_codex_reset(data_dir, selected_account)
-		.await
-		.into_diagnostic()?
-		.ok_or_else(|| miette!("Codex reset redemption is unavailable"))?;
+	let redeemed = omp_driver::registry::redeem_codex_reset(
+		data_dir,
+		&crate::current_process_ctx()?,
+		selected_account,
+	)
+	.await
+	.into_diagnostic()?
+	.ok_or_else(|| miette!("Codex reset redemption is unavailable"))?;
 	if redeemed {
 		Ok(Str::from(format!(
 			"Reset applied for {label} — your rate-limit window has been refreshed.",

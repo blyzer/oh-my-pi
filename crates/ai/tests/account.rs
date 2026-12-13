@@ -923,6 +923,28 @@ async fn peer_process_waiters_receive_the_published_result_without_refreshing() 
 	assert_eq!(outcome.result, published);
 }
 
+#[tokio::test]
+async fn an_outcome_unknown_lease_sends_no_refresh() {
+	let store = Arc::new(MockStore::default());
+	store
+		.acquire_script
+		.lock()
+		.push_back(RefreshLeaseAcquire::OutcomeUnknown { generation: 4 });
+	let calls = Arc::new(AtomicUsize::new(0));
+	let operation_calls = Arc::clone(&calls);
+	let error = RefreshCoordinator::new("process", RefreshPolicy::default())
+		.unwrap()
+		.refresh(Arc::clone(&store), refresh_request("unknown", "principal"), move |_| async move {
+			operation_calls.fetch_add(1, Ordering::SeqCst);
+			Ok(refreshed("unknown", "principal", 5))
+		})
+		.await
+		.unwrap_err();
+	assert!(matches!(error.kind, RefreshErrorKind::OutcomeUnknown { generation: 4 }));
+	assert_eq!(calls.load(Ordering::SeqCst), 0);
+	assert_eq!(store.acquires.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn pinned_selection_is_exclusive_and_ignores_affinity_and_quota_rank() {
 	let pool = AccountPool::new();

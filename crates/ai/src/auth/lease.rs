@@ -826,6 +826,10 @@ pub enum CredentialError {
 	/// network, or the refresh bookkeeping did not produce a new generation.
 	#[error("credential refresh failed")]
 	RefreshFailed,
+	/// A refresh whose grant was already sent has an unknown outcome. The grant
+	/// is never sent again (ADR 0078 S4).
+	#[error("credential refresh outcome is unknown")]
+	RefreshOutcomeUnknown,
 	/// A source produced a credential of another kind than the catalog
 	/// authentication it was leased for.
 	#[error("credential is {actual} but the authentication requires {expected}")]

@@ -1044,7 +1044,7 @@ impl AuthLoginEngine for CredentialAcquisitionLoginEngine {
 							valid_after: SystemTime::now(),
 						})
 						.await
-						.map_err(credential_error)?;
+						.map_err(|error| credential_error(&provider_id, error))?;
 					accounts
 						.upsert(AccountRecord {
 							account: account.clone(),
@@ -1392,6 +1392,10 @@ fn refresh_failure(error: &Error, unrenewable: CredentialError) -> CredentialErr
 		(_, Some(ErrorDetail::Credential { reason: CredentialFailure::NotRenewable, .. })) => {
 			unrenewable
 		},
+		(
+			_,
+			Some(ErrorDetail::Credential { reason: CredentialFailure::RefreshOutcomeUnknown, .. }),
+		) => CredentialError::RefreshOutcomeUnknown,
 		(ErrorKind::Cancelled, _) => CredentialError::Cancelled,
 		_ => CredentialError::RefreshFailed,
 	}
@@ -1553,7 +1557,7 @@ where
 					Ok(outcome) => outcome,
 					Err(error) => {
 						disable_after_terminal_refresh(&accounts, &hooks, &record, &error);
-						return Err(oauth_manager_error(error));
+						return Err(refresh_manager_failure(&record.provider, error));
 					},
 				};
 				if !accounts
@@ -1650,7 +1654,7 @@ where
 			}
 			.map_err(|error| {
 				disable_after_terminal_refresh(&accounts, &hooks, &record, &error);
-				oauth_manager_error(error)
+				refresh_manager_failure(&record.provider, error)
 			})?;
 			if !accounts
 				.update_credential_generation(
@@ -1928,30 +1932,38 @@ impl AuthManager {
 				Ok(AuthAnswer::Submitted(session))
 			},
 			AuthRequest::ListAccounts { provider } => {
-				let accounts = self
-					.accounts
-					.accounts()
-					.into_iter()
-					.filter(|record| {
-						provider
-							.as_ref()
-							.is_none_or(|provider| provider == &record.provider)
-					})
-					.map(|record| AccountSummary {
-						label:     self
+				let mut accounts = Vec::new();
+				for record in self.accounts.accounts() {
+					if provider
+						.as_ref()
+						.is_some_and(|provider| provider != &record.provider)
+					{
+						continue;
+					}
+					// ADR 0078 S4: an enabled account whose refresh outcome is unknown
+					// needs a new login; it is not active until then.
+					let state = if !record.enabled {
+						AccountState::Disabled
+					} else if self
+						.store
+						.refresh_blocked(&record.account)
+						.map_err(|_| auth_store_failure())?
+					{
+						AccountState::RefreshRequired
+					} else {
+						AccountState::Active
+					};
+					accounts.push(AccountSummary {
+						label: self
 							.accounts
 							.name(&record.account)
 							.map(AccountName::into_inner),
-						account:   record.account,
-						provider:  record.provider,
+						account: record.account,
+						provider: record.provider,
 						principal: Some(record.principal),
-						state:     if record.enabled {
-							AccountState::Active
-						} else {
-							AccountState::Disabled
-						},
-					})
-					.collect();
+						state,
+					});
+				}
 				Ok(AuthAnswer::Accounts(accounts))
 			},
 			AuthRequest::Refresh { account } => self
@@ -2477,6 +2489,22 @@ fn disable_after_terminal_refresh(
 	}
 }
 
+/// The refresh failure as the request path reads it. A refresh whose outcome is
+/// unknown carries its typed reason (ADR 0078 S4).
+fn refresh_manager_failure(provider: &ProviderId, error: OAuthCredentialManagerError) -> Error {
+	if let OAuthCredentialManagerError::Refresh(refresh) = &error
+		&& matches!(refresh.kind, RefreshErrorKind::OutcomeUnknown { .. })
+	{
+		return Error::credential(
+			provider.clone(),
+			CredentialFailure::RefreshOutcomeUnknown,
+			RetryAction::Never,
+			ExecutionReceipt::default(),
+		);
+	}
+	oauth_manager_error(error)
+}
+
 fn oauth_manager_error(error: OAuthCredentialManagerError) -> Error {
 	match error {
 		OAuthCredentialManagerError::OAuth(error) => oauth_error(*error),
@@ -2492,8 +2520,14 @@ fn oauth_manager_error(error: OAuthCredentialManagerError) -> Error {
 	}
 }
 
-fn credential_error(error: CredentialError) -> Error {
+fn credential_error(provider: &ProviderId, error: CredentialError) -> Error {
 	match error {
+		CredentialError::RefreshOutcomeUnknown => Error::credential(
+			provider.clone(),
+			CredentialFailure::RefreshOutcomeUnknown,
+			RetryAction::Never,
+			ExecutionReceipt::default(),
+		),
 		CredentialError::Cancelled => Error::new(
 			ErrorKind::Cancelled,
 			ErrorPhase::Authentication,
@@ -2540,9 +2574,10 @@ mod tests {
 	use tokio::time;
 
 	use super::{
-		AuthLoginEngine, AuthRefreshEngine, CredentialAffinityError, CredentialAffinityResolver,
-		OAuthLoginEngine, RefreshingCredentialSource, StoredOAuthRefreshEngine, auth_method,
-		auth_store_error, select_auth_spec, select_login_engine,
+		AuthLoginEngine, AuthManager, AuthRefreshEngine, CredentialAffinityError,
+		CredentialAffinityResolver, OAuthLoginEngine, OfflineRefresh, RefreshingCredentialSource,
+		StoredOAuthRefreshEngine, auth_method, auth_store_error, credential_error, select_auth_spec,
+		select_login_engine,
 	};
 	use crate::{
 		account::{AccountPin, AccountPool, AccountRecord, RefreshCoordinator, RefreshPolicy},
@@ -2558,6 +2593,147 @@ mod tests {
 		error::{Error, ErrorKind},
 		id::{AccountId, PrincipalId},
 	};
+
+	/// A login engine that refuses every login. Listing accounts never starts
+	/// one.
+	#[derive(Clone, Copy)]
+	struct InertLogin(AuthMethod);
+
+	impl AuthLoginEngine for InertLogin {
+		fn method(&self) -> AuthMethod {
+			self.0
+		}
+
+		fn supports(&self, _provider: &omp_catalog::ProviderId<str>) -> bool {
+			true
+		}
+
+		fn begin(
+			&self,
+			_request: LoginRequest,
+			_spec: omp_catalog::AuthSpecId,
+		) -> BoxFuture<'_, Result<crate::answer::AuthSession, Error>> {
+			async {
+				Err(Error::new(
+					ErrorKind::InternalInvariant,
+					crate::error::ErrorPhase::Authentication,
+					crate::error::RetryAction::Never,
+					crate::receipt::ExecutionReceipt::default(),
+				))
+			}
+			.boxed()
+		}
+	}
+
+	/// ADR 0078 S4: a refresh that reached `dispatching` and left no stored
+	/// result reports `RefreshRequired` through the real `ListAccounts`
+	/// request. A refresh that only reserved its lease stays `Active`.
+	#[tokio::test]
+	async fn list_accounts_reports_refresh_required_only_after_a_dispatch() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("list-refresh-key"), [0x61; 32]));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				directory.path().join("credentials.sqlite"),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("credential store"),
+		);
+		let state = Arc::new(
+			crate::account::AccountStateStore::open(directory.path().join("credentials.sqlite"))
+				.expect("state"),
+		);
+		let pool = AccountPool::with_store(state).expect("pool");
+		let account = AccountId::from("list-refresh:acct");
+		let principal = PrincipalId::from("list-refresh-principal");
+		let metadata = store
+			.put(super::CredentialWrite {
+				account_id:          &account,
+				principal_id:        &principal,
+				kind:                "oauth",
+				secret:              &omp_core::SecretBox::new(Box::new(b"bundle".to_vec())),
+				expires_at_ms:       None,
+				origin:              super::CredentialOrigin::Persistent,
+				now_ms:              1,
+				expected_generation: None,
+			})
+			.expect("stored credential");
+		pool
+			.upsert(AccountRecord {
+				account:               account.clone(),
+				principal:             principal.clone(),
+				provider:              ProviderId::from("provider"),
+				routes:                BTreeSet::new(),
+				enabled:               true,
+				credential_generation: metadata.generation,
+				routing:               AccountRoutingContext::default(),
+			})
+			.expect("register account");
+		// The constructor requires a login engine for every method the catalog
+		// names. Listing never starts a login, so each engine only refuses.
+		let catalog = Arc::new(Catalog::embedded().clone());
+		let engines = [
+			AuthMethod::ApiKey,
+			AuthMethod::OAuthPkce,
+			AuthMethod::OAuthDevice,
+			AuthMethod::ApplicationDefault,
+			AuthMethod::AwsCredentialChain,
+			AuthMethod::SessionToken,
+		]
+		.into_iter()
+		.map(|method| Arc::new(InertLogin(method)) as Arc<dyn AuthLoginEngine>)
+		.collect();
+		let manager = AuthManager::new(
+			Arc::clone(&catalog),
+			Arc::clone(&store),
+			crate::auth::CredentialBroker::system(
+				&catalog,
+				crate::auth::CredentialBrokerEngines::default(),
+			)
+			.expect("broker"),
+			pool,
+			engines,
+			Arc::new(OfflineRefresh),
+		)
+		.expect("manager");
+		let listed = |manager: &AuthManager| {
+			let manager = manager.clone();
+			async move {
+				match manager
+					.execute(crate::call::AuthRequest::ListAccounts { provider: None })
+					.await
+				{
+					Ok(crate::answer::AuthAnswer::Accounts(accounts)) => accounts,
+					Ok(_) => panic!("ListAccounts answers accounts"),
+					Err(error) => panic!("ListAccounts succeeds: {error:?}"),
+				}
+			}
+		};
+		assert_eq!(listed(&manager).await[0].state, AccountState::Active);
+
+		// A lease that only reserved, then expired, does not block.
+		let lease = match store
+			.try_acquire_refresh_lease(
+				&account,
+				"list-owner",
+				SystemTime::now(),
+				Duration::from_secs(30),
+				metadata.generation,
+			)
+			.expect("acquire")
+		{
+			crate::auth::store::RefreshAcquireOutcome::Acquired(lease) => lease,
+			other => panic!("the lease is acquired: {other:?}"),
+		};
+		assert_eq!(listed(&manager).await[0].state, AccountState::Active, "reserved never blocks");
+
+		// Once the dispatch boundary is committed, the account needs a login.
+		store
+			.mark_refresh_dispatching(&lease, metadata.generation, SystemTime::now())
+			.expect("dispatch commit");
+		assert_eq!(listed(&manager).await[0].state, AccountState::RefreshRequired);
+	}
 
 	#[test]
 	fn credential_affinity_restores_without_persisting_identity() {
@@ -3353,11 +3529,17 @@ mod tests {
 		subscribed: bool,
 		answer:     ProviderHookError,
 		disabled:   Mutex<Vec<CredentialDisabledObservation>>,
+		calls:      std::sync::atomic::AtomicUsize,
 	}
 
 	impl RefreshHookAnswer {
 		fn new(subscribed: bool, answer: ProviderHookError) -> Self {
-			Self { subscribed, answer, disabled: Mutex::new(Vec::new()) }
+			Self {
+				subscribed,
+				answer,
+				disabled: Mutex::new(Vec::new()),
+				calls: std::sync::atomic::AtomicUsize::new(0),
+			}
 		}
 
 		fn causes(&self) -> Vec<String> {
@@ -3367,6 +3549,11 @@ mod tests {
 				.iter()
 				.map(|observation| observation.cause.as_str().to_owned())
 				.collect()
+		}
+
+		/// Returns how many `provider_refresh` calls the extension received.
+		fn calls(&self) -> usize {
+			self.calls.load(std::sync::atomic::Ordering::SeqCst)
 		}
 	}
 
@@ -3381,6 +3568,7 @@ mod tests {
 		) -> std::pin::Pin<
 			Box<dyn Future<Output = Result<ProviderHookCredential, ProviderHookError>> + Send + 'a>,
 		> {
+			self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			let answer = self.answer;
 			Box::pin(async move { Err(answer) })
 		}
@@ -3443,6 +3631,19 @@ mod tests {
 	where
 		C: OAuthHttpClient + 'static,
 	{
+		renewable_refresh_fixture_with(name, http, crate::auth::StoreOptions::default())
+	}
+
+	/// The renewable-refresh fixture over a credential store opened with
+	/// `options`.
+	fn renewable_refresh_fixture_with<C>(
+		name: &'static str,
+		http: Arc<C>,
+		options: crate::auth::StoreOptions,
+	) -> (AccountPool, AccountId, StoredOAuthRefreshEngine<C, ImmediateClock>)
+	where
+		C: OAuthHttpClient + 'static,
+	{
 		let suffix = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.unwrap()
@@ -3450,9 +3651,10 @@ mod tests {
 		let store_path =
 			env::temp_dir().join(format!("omp-{name}-{}-{suffix}.sqlite", std::process::id()));
 		let store = Arc::new(
-			CredentialStore::open(
+			CredentialStore::open_with(
 				&store_path,
 				Arc::new(HeadlessKeySource::new(KeyId::new(name), [12; 32])),
+				options,
 			)
 			.expect("credential store"),
 		);
@@ -3547,6 +3749,127 @@ mod tests {
 			.expect_err("the extension refresh fails");
 		assert!(accounts.account(&account).expect("account").enabled);
 		assert!(observer.causes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn an_extension_refresh_sent_once_is_not_sent_again() {
+		/// The extension path never reaches the token endpoint.
+		struct NoEndpoint;
+
+		impl OAuthHttpClient for NoEndpoint {
+			fn execute(
+				&self,
+				_request: OAuthHttpRequest,
+			) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+				async { Err(OAuthTransportError) }.boxed()
+			}
+		}
+
+		let (accounts, account, engine) = renewable_refresh_fixture_with(
+			"refresh-marker-extension",
+			Arc::new(NoEndpoint),
+			crate::auth::StoreOptions { refresh_send_marker: true },
+		);
+		let observer = Arc::new(RefreshHookAnswer::new(true, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		let first = engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the first refresh fails");
+		assert_ne!(first.code.as_deref(), Some("refresh_outcome_unknown"));
+		let second = engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the second refresh is refused");
+		assert_eq!(second.code.as_deref(), Some("refresh_outcome_unknown"));
+		// The hook ran once: its grant for the stored generation was already sent.
+		assert_eq!(observer.calls(), 1);
+		assert!(accounts.account(&account).expect("account").enabled);
+		assert!(observer.causes().is_empty());
+	}
+
+	/// Stands in for an extension whose `provider_refresh` reads the account's
+	/// marker at the instant it is called, then fails.
+	struct MarkerProbeHook {
+		store:    Arc<CredentialStore>,
+		account:  AccountId,
+		observed: Mutex<Vec<bool>>,
+	}
+
+	impl ProviderHookObserver for MarkerProbeHook {
+		fn provider_refresh_subscribed(&self, _provider: &ProviderId<str>) -> bool {
+			true
+		}
+
+		fn provider_refresh<'a>(
+			&'a self,
+			_request: ProviderRefreshHookRequest,
+		) -> std::pin::Pin<
+			Box<dyn Future<Output = Result<ProviderHookCredential, ProviderHookError>> + Send + 'a>,
+		> {
+			let blocked = self
+				.store
+				.refresh_blocked(&self.account)
+				.expect("marker read");
+			self.observed.lock().push(blocked);
+			Box::pin(async { Err(ProviderHookError::Failed) })
+		}
+	}
+
+	impl ProviderResponseObserver for MarkerProbeHook {
+		fn subscribed(&self) -> bool {
+			true
+		}
+
+		fn observe(&self, _observation: ProviderResponseObservation) {}
+	}
+
+	/// The extension path commits `dispatching` before it hands the grant to the
+	/// hook, because a hook is never provably unsent (ADR 0078 S4). The hook
+	/// reads the marker from inside its own call.
+	#[tokio::test]
+	async fn extension_hook_path_writes_marker_before_calling_hook() {
+		let (_accounts, account, engine) = renewable_refresh_fixture_with(
+			"refresh-marker-hook-order",
+			Arc::new(Unreachable),
+			crate::auth::StoreOptions { refresh_send_marker: true },
+		);
+		let probe = Arc::new(MarkerProbeHook {
+			store:    Arc::clone(&engine.store),
+			account:  account.clone(),
+			observed: Mutex::new(Vec::new()),
+		});
+		engine.bind_provider_hooks(ProviderResponseHooks::new(probe.clone()));
+		assert!(
+			!engine.store.refresh_blocked(&account).expect("marker read"),
+			"no marker before the refresh"
+		);
+		engine
+			.refresh(account.clone())
+			.await
+			.expect_err("the hook fails the refresh");
+		assert_eq!(
+			*probe.observed.lock(),
+			[true],
+			"the hook ran once and found `dispatching` already committed"
+		);
+		assert!(
+			engine.store.refresh_blocked(&account).expect("marker read"),
+			"a failed hook never proves the grant unsent, so the marker stays"
+		);
+	}
+
+	/// The unknown-outcome failure names the login that replaces the stored
+	/// grant, for the provider whose refresh it is, and keeps its own code (ADR
+	/// 0078 S4, Decision 3). It used to surface as the generic unavailable
+	/// error.
+	#[test]
+	fn unknown_refresh_outcome_names_the_login_for_its_provider() {
+		let error =
+			credential_error(&ProviderId::from("kimi-code"), CredentialError::RefreshOutcomeUnknown);
+		assert_eq!(error.code.as_deref(), Some("refresh_outcome_unknown"));
+		let text = error.to_string();
+		assert!(text.contains("omp auth login kimi-code"), "{text}");
 	}
 
 	#[tokio::test]

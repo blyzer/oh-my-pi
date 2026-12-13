@@ -50,9 +50,14 @@ pub(crate) async fn run(args: CommitCliArgs) -> miette::Result<()> {
 		.await
 		.unwrap_or_default();
 	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
-	let generator = CommitGenerator::production(&data_dir, &cwd, args.model.as_deref())
-		.await
-		.into_diagnostic()?;
+	let generator = CommitGenerator::production_from_con(
+		&data_dir,
+		&cwd,
+		args.model.as_deref(),
+		std::sync::Arc::new(crate::current_process_ctx()?),
+	)
+	.await
+	.into_diagnostic()?;
 	let generated = generator
 		.generate(CommitRequest {
 			staged_diff:     staged.as_ref(),

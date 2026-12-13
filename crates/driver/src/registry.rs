@@ -33,7 +33,7 @@ use omp_ai::{
 		FileCredentialKeySource, FileKeyError, GithubCopilotShaper, KeyError, KeySource,
 		OAuthCustomDispatcher, OAuthLoginEngine, OAuthLoginEngineError, OsCredentialKeySource,
 		ProviderShaper, RefreshingCredentialSource, SecretLoginEngine, SecretLoginEngineError,
-		StoreError, StoredOAuthRefreshEngine, SystemOAuthClock, SystemOAuthHttpClient,
+		StoreError, StoreOptions, StoredOAuthRefreshEngine, SystemOAuthClock, SystemOAuthHttpClient,
 		UnavailableKeySource, oauth::OAuthCustomDispatchError,
 	},
 	call::AuthMethod,
@@ -118,6 +118,15 @@ omp_con::var! {
 	/// Encryption-key source for the durable credential database.
 	pub static SV_CREDENTIAL_KEY_SOURCE = sv_credential_key_source: CredentialKeySourceSetting {
 		default: CredentialKeySourceSetting::Auto,
+		flags: archive,
+	};
+}
+
+omp_con::var! {
+	/// Writes a refresh send marker and migrates the credential store to schema 5
+	/// (ADR 0078 S4). Off: no new marker, no migration; existing markers still block.
+	pub static SV_AUTH_REFRESH_SEND_MARKER = sv_auth_refresh_send_marker: bool {
+		default: false,
 		flags: archive,
 	};
 }
@@ -286,30 +295,45 @@ pub fn open_credential_store_from_con(
 	database: impl AsRef<Path>,
 	ctx: &omp_con::Ctx,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
-	open_credential_store_with_mode(database.as_ref(), credential_key_mode(ctx))
+	open_credential_store_with_mode(
+		database.as_ref(),
+		credential_key_mode(ctx),
+		credential_store_options(ctx),
+	)
+}
+
+/// The store options the effective console policy resolves: the refresh send
+/// marker follows `sv_auth_refresh_send_marker`, which is off by default
+/// (ADR 0078 S4).
+pub fn credential_store_options(ctx: &omp_con::Ctx) -> StoreOptions {
+	StoreOptions { refresh_send_marker: SV_AUTH_REFRESH_SEND_MARKER.get(ctx) }
 }
 
 fn open_credential_store_with_mode(
 	database: &Path,
 	mode: CredentialKeyMode,
+	options: StoreOptions,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
 	match mode {
-		CredentialKeyMode::Unavailable => {
-			open_credential_store_with_key_source(database, Arc::new(UnavailableKeySource))
-		},
-		CredentialKeyMode::LocalFile => open_local_file_credential_store(database.as_ref()),
+		CredentialKeyMode::Unavailable => open_credential_store_with_key_source_and_options(
+			database,
+			Arc::new(UnavailableKeySource),
+			options,
+		),
+		CredentialKeyMode::LocalFile => open_local_file_credential_store(database.as_ref(), options),
 		CredentialKeyMode::OsKeychain => {
 			let key_source = OsCredentialKeySource::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
 			if key_source.active_key().is_err() {
 				key_source.rotate()?;
 			}
-			open_credential_store_with_key_source(database, Arc::new(key_source))
+			open_credential_store_with_key_source_and_options(database, Arc::new(key_source), options)
 		},
 	}
 }
 
 fn open_local_file_credential_store(
 	database: &Path,
+	options: StoreOptions,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
 	let file = FileCredentialKeySource::open(database.with_extension("key"))?;
 	#[cfg(target_os = "macos")]
@@ -323,13 +347,14 @@ fn open_local_file_credential_store(
 			file,
 			OsCredentialKeySource::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT),
 		);
-		let store = open_credential_store_with_key_source(database, Arc::new(source))?;
+		let store =
+			open_credential_store_with_key_source_and_options(database, Arc::new(source), options)?;
 		store.rotate_keys()?;
 		Ok(store)
 	}
 	#[cfg(not(target_os = "macos"))]
 	{
-		open_credential_store_with_key_source(database, Arc::new(file))
+		open_credential_store_with_key_source_and_options(database, Arc::new(file), options)
 	}
 }
 
@@ -339,7 +364,17 @@ pub fn open_credential_store_with_key_source(
 	database: impl AsRef<Path>,
 	key_source: Arc<dyn KeySource>,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
-	Ok(Arc::new(CredentialStore::open(database.as_ref(), key_source)?))
+	open_credential_store_with_key_source_and_options(database, key_source, StoreOptions::default())
+}
+
+/// Opens encrypted credential state with an explicit non-secret key source and
+/// the store options the effective console policy resolves (ADR 0078 S4).
+pub fn open_credential_store_with_key_source_and_options(
+	database: impl AsRef<Path>,
+	key_source: Arc<dyn KeySource>,
+	options: StoreOptions,
+) -> Result<Arc<CredentialStore>, RegistryError> {
+	Ok(Arc::new(CredentialStore::open_with(database.as_ref(), key_source, options)?))
 }
 
 /// The credential key source this process resolves from `ctx`
@@ -1031,8 +1066,9 @@ pub async fn production_registry_from_con(
 /// credential and account stores.
 pub async fn production_usage_manager(
 	data_dir: &Path,
+	ctx: &omp_con::Ctx,
 ) -> Result<ConsoleUsageManager, RegistryError> {
-	let credential_store = open_credential_store(data_dir.join("credentials.db"))?;
+	let credential_store = open_credential_store_from_con(data_dir.join("credentials.db"), ctx)?;
 	production_assembly(data_dir, credential_store)
 		.await
 		.map(|assembly| assembly.usage_manager)
@@ -1041,9 +1077,10 @@ pub async fn production_usage_manager(
 /// Redeems one saved Codex reset for an exact durable account.
 pub async fn redeem_codex_reset(
 	data_dir: &Path,
+	ctx: &omp_con::Ctx,
 	account: &AccountId<str>,
 ) -> Result<Option<bool>, RegistryError> {
-	let Some(service) = production_codex_redemption(data_dir)? else {
+	let Some(service) = production_codex_redemption(data_dir, ctx)? else {
 		return Ok(None);
 	};
 	Ok(Some(
@@ -1053,9 +1090,12 @@ pub async fn redeem_codex_reset(
 	))
 }
 
-fn production_codex_redemption(data_dir: &Path) -> Result<Option<CodexRedemption>, RegistryError> {
+fn production_codex_redemption(
+	data_dir: &Path,
+	ctx: &omp_con::Ctx,
+) -> Result<Option<CodexRedemption>, RegistryError> {
 	let catalog = snapshot::Catalog::try_embedded().map_err(RegistryError::Catalog)?;
-	let credential_store = open_credential_store(data_dir.join("credentials.db"))?;
+	let credential_store = open_credential_store_from_con(data_dir.join("credentials.db"), ctx)?;
 	let stored = Arc::new(auth_backend::combined_authority(credential_store));
 	let credentials = CredentialBroker::system(catalog, CredentialBrokerEngines {
 		stored: Some(stored),
@@ -1972,6 +2012,78 @@ mod tests {
 		for bad in ["https://evil.example", "http://myorg-myaccount.snowflakecomputing.com", "a/b"] {
 			assert!(snowflake_account_from(some(bad)).is_err(), "{bad}");
 		}
+	}
+
+	/// ADR 0078 S4: the convar defaults off, and the options it resolves decide
+	/// whether opening a credential database migrates it to schema 5.
+	#[test]
+	fn send_marker_convar_defaults_off_and_gates_the_store_migration() {
+		let open = |ctx: &omp_con::Ctx| {
+			let directory = tempfile::tempdir().expect("data dir");
+			let path = directory.path().join("credentials.db");
+			open_credential_store_with_key_source_and_options(
+				&path,
+				Arc::new(omp_ai::auth::HeadlessKeySource::new(
+					omp_ai::auth::KeyId::new("send-marker-convar"),
+					[0x3c; 32],
+				)),
+				credential_store_options(ctx),
+			)
+			.expect("credential store");
+			let connection = rusqlite::Connection::open(&path).expect("inspect store");
+			let version: u32 = connection
+				.pragma_query_value(None, "user_version", |row| row.get(0))
+				.expect("user_version");
+			let tables: u32 = connection
+				.query_row(
+					"SELECT COUNT(*) FROM sqlite_master WHERE name = 'refresh_send_markers'",
+					[],
+					|row| row.get(0),
+				)
+				.expect("marker table count");
+			(version, tables)
+		};
+		let off = omp_con::Ctx::new();
+		assert!(!SV_AUTH_REFRESH_SEND_MARKER.get(&off), "the marker is off by default");
+		assert!(!credential_store_options(&off).refresh_send_marker);
+		assert_eq!(open(&off), (4, 0), "off never migrates and creates no marker table");
+		let on = omp_con::Ctx::new();
+		SV_AUTH_REFRESH_SEND_MARKER
+			.set(&on, true)
+			.expect("send marker convar");
+		assert!(credential_store_options(&on).refresh_send_marker);
+		assert_eq!(open(&on), (5, 1), "on migrates to schema 5 and creates the marker table");
+	}
+
+	/// Production openers take the caller's console, so the usage manager opens
+	/// the store under the policy it is given: with the convar on it creates the
+	/// marker table, and with it off it does not (ADR 0078 S4).
+	#[tokio::test]
+	async fn production_usage_manager_opens_the_store_under_the_given_policy() {
+		let marker_table = |path: &Path| -> u32 {
+			rusqlite::Connection::open(path)
+				.expect("inspect store")
+				.query_row(
+					"SELECT COUNT(*) FROM sqlite_master WHERE name = 'refresh_send_markers'",
+					[],
+					|row| row.get(0),
+				)
+				.expect("marker table count")
+		};
+		let on = omp_con::Ctx::new();
+		SV_AUTH_REFRESH_SEND_MARKER
+			.set(&on, true)
+			.expect("send marker convar");
+		let enabled = tempfile::tempdir().expect("data dir");
+		production_usage_manager(enabled.path(), &on)
+			.await
+			.expect("usage manager under the convar on");
+		assert_eq!(marker_table(&enabled.path().join("credentials.db")), 1);
+		let disabled = tempfile::tempdir().expect("data dir");
+		production_usage_manager(disabled.path(), &omp_con::Ctx::new())
+			.await
+			.expect("usage manager under the default policy");
+		assert_eq!(marker_table(&disabled.path().join("credentials.db")), 0);
 	}
 
 	#[test]

@@ -28,8 +28,8 @@ pub use discovery::{
 	AuthChallenge, ChallengeKind, discover_auth_challenge, discover_auth_challenge_with_base,
 };
 pub use http::{
-	OAuthHttpClient, OAuthHttpRequest, OAuthHttpResponse, OAuthRequestError, OAuthTransportError,
-	SystemOAuthHttpClient,
+	DispatchLedger, OAuthHttpClient, OAuthHttpRequest, OAuthHttpResponse, OAuthRequestError,
+	OAuthTransportError, SystemOAuthHttpClient, note_exchange_started, note_exchange_unsent,
 };
 pub use metadata::{
 	AuthorizationServerMetadata, MetadataError, ProtectedResourceMetadata,

@@ -93,6 +93,10 @@ An extension's `provider_refresh` hook reports the terminal code by failing with
 
 The at-most-once marker and the rest of the refresh path are unchanged. Evidence: `crates/ai/src/account/refresh.rs` (`TerminalRefreshCode`, `RefreshOperationError::terminal`), `crates/ai/src/auth/oauth.rs` (`refresh_oauth_operation`, `provider_refresh_operation`), `crates/ai/src/auth/manager.rs` (`disable_after_terminal_refresh`), `crates/envd/src/tools/hooks.rs` (`provider_hook_failure`).
 
+## Amendment (2026-12-12): a grant that was sent is never sent again
+
+ADR 0078 Decision 4 (S4): a refresh writes a send marker for the stored generation in the same transaction that acquires its lease, before any grant is sent on the built-in, custom or extension path. While that marker is unresolved, a refresh of that generation is refused with the typed failure `refresh_outcome_unknown` and no grant is sent; the account stays enabled. The marker is cleared only by a validated store of a newer generation under its fence, a new login, or a logout. Lease release, lease expiry and provider answers do not clear it. Evidence: `crates/ai/src/auth/store.rs` (`try_acquire_refresh_lease`, `refresh_send_markers`), `crates/ai/src/account/refresh.rs` (`RefreshLeaseAcquire::OutcomeUnknown`), `crates/ai/src/auth/manager.rs` (`refresh_manager_failure`).
+
 ## References
 
 - The Harness Playbook, "The inference" — "A provider is more than `stream`"

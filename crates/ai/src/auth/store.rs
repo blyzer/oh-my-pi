@@ -37,9 +37,21 @@ use crate::{
 	id::{AccountId, PrincipalId},
 };
 
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
+/// Newest schema without the send-marker table. A store opened without the
+/// marker flag is brought to this version and no further (ADR 0078 S4).
+const PRE_MARKER_SCHEMA_VERSION: u32 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const OAUTH_RENEWABLE_KIND: &str = "oauth-renewable-v1";
+
+/// Per-process switches that change how one [`CredentialStore`] behaves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreOptions {
+	/// Migrates a schema-4 store to schema 5 on open and writes the refresh send
+	/// marker (`sv_auth_refresh_send_marker`). Off: no migration and no new
+	/// marker, but a marker already in the store is still obeyed and cleared.
+	pub refresh_send_marker: bool,
+}
 
 /// Origin of credential material presented to persistence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -331,6 +343,38 @@ pub enum LeaseOutcome {
 	},
 }
 
+/// Outcome of one refresh-lease acquisition, which also writes the send marker
+/// (ADR 0078 S4).
+#[derive(Debug)]
+pub(crate) enum RefreshAcquireOutcome {
+	/// Caller acquired the lease. Its send marker was written when the stored
+	/// generation is the rejected one.
+	Acquired(PersistentLease),
+	/// Another process owns an unexpired lease.
+	Held {
+		/// Expiry in Unix milliseconds.
+		expires_at_ms: u64,
+	},
+	/// The stored generation's refresh was already sent; nothing is sent again.
+	OutcomeUnknown {
+		/// Stored generation whose refresh was sent.
+		generation: u64,
+	},
+}
+
+/// Outcome of [`CredentialStore::mark_refresh_dispatching`] (ADR 0078 S4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DispatchMark {
+	/// The `dispatching` commit returned: the request may now leave the process.
+	Marked,
+	/// No marker covers this send: the flag is off, or the marker table or row
+	/// is absent.
+	Unmarked,
+	/// The lease no longer names this owner and epoch, or has expired: nothing
+	/// is sent.
+	LeaseLost,
+}
+
 /// Persistence failure with no secret-bearing diagnostic fields.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -416,6 +460,8 @@ impl From<rusqlite::Error> for StoreError {
 pub struct CredentialStore {
 	path:       PathBuf,
 	keys:       Arc<dyn KeySource>,
+	/// Per-process options fixed at open (ADR 0078 S4).
+	options:    StoreOptions,
 	/// The one connection every operation borrows, for the reason
 	/// `AccountStateStore` holds the same database open: a connection per
 	/// operation unlinks the WAL and shared-memory files on every drop.
@@ -449,13 +495,24 @@ impl fmt::Debug for StoredCredentialSource {
 }
 
 impl CredentialStore {
-	/// Opens or migrates a credential store.
+	/// Opens or migrates a credential store with default options: the send
+	/// marker is off, so the store is never migrated past schema 4 (ADR 0078
+	/// S4).
 	pub fn open(path: impl Into<PathBuf>, keys: Arc<dyn KeySource>) -> Result<Self, StoreError> {
+		Self::open_with(path, keys, StoreOptions::default())
+	}
+
+	/// Opens or migrates a credential store with explicit options.
+	pub fn open_with(
+		path: impl Into<PathBuf>,
+		keys: Arc<dyn KeySource>,
+		options: StoreOptions,
+	) -> Result<Self, StoreError> {
 		let path = path.into();
 		let mut connection = open_connection(&path)?;
 		connection.pragma_update(None, "journal_mode", "WAL")?;
-		migrate(&mut connection)?;
-		Ok(Self { path, keys, connection: Arc::new(Mutex::new(connection)) })
+		migrate(&mut connection, options)?;
+		Ok(Self { path, keys, options, connection: Arc::new(Mutex::new(connection)) })
 	}
 
 	/// Atomically inserts or replaces a credential and increments its
@@ -713,6 +770,13 @@ impl CredentialStore {
 					write.now_ms,
 				],
 			)?;
+		}
+		// A new generation supersedes any send marker: the spent token it named
+		// is no longer the stored one (ADR 0078 S4).
+		if marker_table(&transaction)? != MarkerTable::Absent {
+			transaction.execute("DELETE FROM refresh_send_markers WHERE account_id = ?1", [write
+				.account_id
+				.as_str()])?;
 		}
 		transaction.commit()?;
 		Ok(CredentialMetadata {
@@ -1222,6 +1286,193 @@ impl CredentialStore {
 		}))
 	}
 
+	/// Acquires the refresh lease and, in the same transaction, writes the send
+	/// marker when the stored generation is the one the caller rejected
+	/// (ADR 0078 S4). A marker for that generation refuses the acquisition: its
+	/// grant was sent and its outcome is unknown.
+	pub(crate) fn try_acquire_refresh_lease(
+		&self,
+		account_id: &AccountId<str>,
+		owner: &str,
+		now: SystemTime,
+		ttl: Duration,
+		rejected_generation: u64,
+	) -> Result<RefreshAcquireOutcome, StoreError> {
+		let now_ms = unix_ms(now)?;
+		let expires_at_ms = now_ms
+			.checked_add(u64::try_from(ttl.as_millis()).map_err(|_| StoreError::InvalidTime)?)
+			.ok_or(StoreError::InvalidTime)?;
+		let mut connection = self.connection();
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+		let stored: u64 = transaction
+			.query_row(
+				"SELECT generation FROM credentials WHERE account_id = ?1",
+				[account_id.as_str()],
+				|row| row.get::<_, u64>(0),
+			)
+			.optional()?
+			.ok_or(StoreError::NotFound)?;
+		let current = transaction
+			.query_row(
+				"SELECT owner, epoch, expires_at_ms FROM leases WHERE account_id = ?1 AND kind = ?2",
+				params![account_id.as_str(), "refresh"],
+				|row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?)),
+			)
+			.optional()?;
+		if let Some((held_owner, _, held_until)) = &current
+			&& *held_until > now_ms
+			&& held_owner != owner
+		{
+			return Ok(RefreshAcquireOutcome::Held { expires_at_ms: *held_until });
+		}
+		if self.options.refresh_send_marker {
+			ensure_marker_table(&transaction)?;
+		}
+		if stored == rejected_generation
+			&& dispatching_marker_exists(&transaction, account_id.as_str())?
+		{
+			return Ok(RefreshAcquireOutcome::OutcomeUnknown { generation: stored });
+		}
+		let epoch = current
+			.map_or(Ok(1), |(_, epoch, _)| epoch.checked_add(1).ok_or(StoreError::CounterExhausted))?;
+		transaction.execute(
+			"INSERT INTO leases (account_id, kind, owner, epoch, expires_at_ms)
+			 VALUES (?1, ?2, ?3, ?4, ?5)
+			 ON CONFLICT(account_id, kind) DO UPDATE SET
+				owner = excluded.owner, epoch = excluded.epoch, expires_at_ms = excluded.expires_at_ms",
+			params![account_id.as_str(), "refresh", owner, epoch, expires_at_ms],
+		)?;
+		if stored == rejected_generation && self.options.refresh_send_marker {
+			transaction.execute(
+				"INSERT INTO refresh_send_markers (account_id, generation, owner, epoch,
+				 written_at_ms, state, dispatched_at_ms)
+				 VALUES (?1, ?2, ?3, ?4, ?5, 'reserved', NULL)
+				 ON CONFLICT(account_id) DO UPDATE SET
+					generation = excluded.generation, owner = excluded.owner,
+					epoch = excluded.epoch, written_at_ms = excluded.written_at_ms,
+					state = 'reserved', dispatched_at_ms = NULL",
+				params![account_id.as_str(), stored, owner, epoch, now_ms],
+			)?;
+		}
+		transaction.commit()?;
+		Ok(RefreshAcquireOutcome::Acquired(PersistentLease {
+			account_id: account_id.to_owned(),
+			kind: Str::new("refresh"),
+			owner: Str::new(owner),
+			epoch,
+			expires_at_ms,
+		}))
+	}
+
+	/// Commits that a granted refresh request is about to leave the process
+	/// (ADR 0078 S4). Runs after the stored token is decoded and immediately
+	/// before the request is handed to the transport or extension hook. It
+	/// succeeds only while `lease` still names this owner and epoch and has not
+	/// expired, and the marker names the same generation, owner and epoch.
+	///
+	/// With the flag off it writes nothing and returns
+	/// [`DispatchMark::Unmarked`] without touching the database.
+	pub(crate) fn mark_refresh_dispatching(
+		&self,
+		lease: &PersistentLease,
+		generation: u64,
+		now: SystemTime,
+	) -> Result<DispatchMark, StoreError> {
+		if !self.options.refresh_send_marker {
+			return Ok(DispatchMark::Unmarked);
+		}
+		let now_ms = unix_ms(now)?;
+		let mut connection = self.connection();
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+		let leased = transaction
+			.query_row(
+				"SELECT owner, epoch, expires_at_ms FROM leases WHERE account_id = ?1 AND kind = ?2",
+				params![lease.account_id.as_str(), "refresh"],
+				|row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?)),
+			)
+			.optional()?;
+		let fenced = leased.is_some_and(|(owner, epoch, expires_at_ms)| {
+			owner == lease.owner.as_str() && epoch == lease.epoch && expires_at_ms > now_ms
+		});
+		if !fenced {
+			return Ok(DispatchMark::LeaseLost);
+		}
+		match marker_table(&transaction)? {
+			MarkerTable::Absent => return Ok(DispatchMark::Unmarked),
+			MarkerTable::Legacy => ensure_marker_table(&transaction)?,
+			MarkerTable::Current => {},
+		}
+		let marked = transaction.execute(
+			"UPDATE refresh_send_markers SET state = 'dispatching', dispatched_at_ms = ?5
+			 WHERE account_id = ?1 AND generation = ?2 AND owner = ?3 AND epoch = ?4",
+			params![lease.account_id.as_str(), generation, lease.owner.as_str(), lease.epoch, now_ms],
+		)?;
+		if marked == 0 {
+			return Ok(DispatchMark::Unmarked);
+		}
+		transaction.commit()?;
+		Ok(DispatchMark::Marked)
+	}
+
+	/// Commits the dispatch boundary for a refresh held under `lease`, just
+	/// before its request leaves the process (ADR 0078 S4). A lost lease sends
+	/// nothing, so it is an error here.
+	pub(crate) fn commit_refresh_dispatch(
+		&self,
+		lease: &PersistentRefreshLease,
+		generation: u64,
+		now: SystemTime,
+	) -> Result<(), StoreError> {
+		let persistent = PersistentLease::from_refresh(lease)?;
+		match self.mark_refresh_dispatching(&persistent, generation, now)? {
+			DispatchMark::Marked | DispatchMark::Unmarked => Ok(()),
+			DispatchMark::LeaseLost => Err(StoreError::LeaseLost),
+		}
+	}
+
+	/// Returns this refresh lease's `dispatching` marker for `generation` to
+	/// `reserved` after a failure proven to happen before any request byte left
+	/// (ADR 0078 S4).
+	pub(crate) fn return_refresh_dispatch_to_reserved(
+		&self,
+		lease: &PersistentRefreshLease,
+		generation: u64,
+	) -> Result<(), StoreError> {
+		let persistent = PersistentLease::from_refresh(lease)?;
+		self
+			.return_refresh_to_reserved(&persistent, generation)
+			.map(|_| ())
+	}
+
+	/// Returns this lease's `dispatching` marker for `generation` to `reserved`
+	/// after a failure proven to happen before the request left the process
+	/// (ADR 0078 S4). Changes no other row; returns whether one changed.
+	pub fn return_refresh_to_reserved(
+		&self,
+		lease: &PersistentLease,
+		generation: u64,
+	) -> Result<bool, StoreError> {
+		let connection = self.connection();
+		match marker_table(&connection)? {
+			MarkerTable::Absent => return Ok(false),
+			MarkerTable::Legacy => ensure_marker_table(&connection)?,
+			MarkerTable::Current => {},
+		}
+		let changed = connection.execute(
+			"UPDATE refresh_send_markers SET state = 'reserved', dispatched_at_ms = NULL
+			 WHERE account_id = ?1 AND generation = ?2 AND owner = ?3 AND epoch = ?4
+			   AND state = 'dispatching'",
+			params![lease.account_id.as_str(), generation, lease.owner.as_str(), lease.epoch],
+		)?;
+		Ok(changed > 0)
+	}
+
+	/// Whether a `dispatching` marker blocks refreshes of `account`'s stored
+	/// generation (ADR 0078 S4). A `reserved` marker never blocks.
+	pub fn refresh_blocked(&self, account: &AccountId<str>) -> Result<bool, StoreError> {
+		dispatching_marker_exists(&self.connection(), account.as_str())
+	}
+
 	/// Renews a still-owned, unexpired lease.
 	pub fn renew_lease(
 		&self,
@@ -1416,16 +1667,16 @@ impl RefreshLeaseStore for CredentialStore {
 	) -> Pin<Box<dyn Future<Output = Result<RefreshLeaseAcquire, RefreshStoreError>> + Send + 'a>> {
 		Box::pin(async move {
 			let outcome = self
-				.try_acquire_lease(
+				.try_acquire_refresh_lease(
 					&request.account,
-					"refresh",
 					request.owner.as_str(),
 					request.now,
 					request.ttl,
+					request.rejected_generation,
 				)
 				.map_err(refresh_store_error)?;
 			match outcome {
-				LeaseOutcome::Acquired(lease) => {
+				RefreshAcquireOutcome::Acquired(lease) => {
 					Ok(RefreshLeaseAcquire::Acquired(PersistentRefreshLease {
 						id:         Str::new(lease.epoch.to_string()),
 						account:    lease.account_id,
@@ -1434,9 +1685,14 @@ impl RefreshLeaseStore for CredentialStore {
 							.map_err(refresh_store_error)?,
 					}))
 				},
-				LeaseOutcome::Held { expires_at_ms, .. } => Ok(RefreshLeaseAcquire::HeldByPeer {
-					expires_at: system_time_from_ms(expires_at_ms).map_err(refresh_store_error)?,
-				}),
+				RefreshAcquireOutcome::Held { expires_at_ms, .. } => {
+					Ok(RefreshLeaseAcquire::HeldByPeer {
+						expires_at: system_time_from_ms(expires_at_ms).map_err(refresh_store_error)?,
+					})
+				},
+				RefreshAcquireOutcome::OutcomeUnknown { generation } => {
+					Ok(RefreshLeaseAcquire::OutcomeUnknown { generation })
+				},
 			}
 		})
 	}
@@ -1596,6 +1852,7 @@ impl Clone for CredentialStore {
 		Self {
 			path:       self.path.clone(),
 			keys:       Arc::clone(&self.keys),
+			options:    self.options,
 			connection: Arc::clone(&self.connection),
 		}
 	}
@@ -1609,11 +1866,120 @@ impl fmt::Debug for CredentialStore {
 	}
 }
 
-fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
-	let found = connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-	if found > SCHEMA_VERSION {
-		return Err(StoreError::NewerSchema { found, supported: SCHEMA_VERSION });
+/// Whether the send-marker table exists and which shape it has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MarkerTable {
+	/// Never created: the store has not been migrated to schema 5.
+	Absent,
+	/// Created by a branch build without the `state` column. Its rows predate
+	/// the state machine and block as `dispatching`.
+	Legacy,
+	/// The schema-5 table.
+	Current,
+}
+
+/// Classifies the send-marker table. Every marker statement asks first, so a
+/// process that never migrated touches no missing table (ADR 0078 S4).
+fn marker_table(connection: &Connection) -> rusqlite::Result<MarkerTable> {
+	let exists: bool = connection.query_row(
+		"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = \
+		 'refresh_send_markers')",
+		[],
+		|row| row.get(0),
+	)?;
+	if !exists {
+		return Ok(MarkerTable::Absent);
 	}
+	if marker_column_exists(connection, "state")? {
+		Ok(MarkerTable::Current)
+	} else {
+		Ok(MarkerTable::Legacy)
+	}
+}
+
+/// Whether `column` belongs to the send-marker table.
+fn marker_column_exists(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
+	connection.query_row(
+		"SELECT EXISTS(SELECT 1 FROM pragma_table_info('refresh_send_markers') WHERE name = ?1)",
+		[column],
+		|row| row.get(0),
+	)
+}
+
+/// Creates the send-marker table when it is missing and adds the `state` and
+/// `dispatched_at_ms` columns a branch build's table lacks. Rows that predate
+/// `state` default to `dispatching`, which blocks (ADR 0078 S4).
+fn ensure_marker_table(connection: &Connection) -> Result<(), StoreError> {
+	connection.execute_batch(
+		"CREATE TABLE IF NOT EXISTS refresh_send_markers (
+			account_id TEXT PRIMARY KEY REFERENCES credentials(account_id) ON DELETE CASCADE,
+			generation INTEGER NOT NULL CHECK(generation > 0),
+			owner TEXT NOT NULL,
+			epoch INTEGER NOT NULL CHECK(epoch > 0),
+			written_at_ms INTEGER NOT NULL,
+			state TEXT NOT NULL DEFAULT 'dispatching' CHECK(state IN ('reserved', 'dispatching')),
+			dispatched_at_ms INTEGER
+		 );",
+	)?;
+	if !marker_column_exists(connection, "state")? {
+		connection.execute_batch(
+			"ALTER TABLE refresh_send_markers ADD COLUMN state TEXT NOT NULL DEFAULT 'dispatching' \
+			 CHECK(state IN ('reserved', 'dispatching'));",
+		)?;
+	}
+	if !marker_column_exists(connection, "dispatched_at_ms")? {
+		connection
+			.execute_batch("ALTER TABLE refresh_send_markers ADD COLUMN dispatched_at_ms INTEGER;")?;
+	}
+	Ok(())
+}
+
+/// Whether a `dispatching` marker covers the stored generation of `account_id`.
+/// A missing table covers nothing; a row for another generation blocks nothing.
+/// A legacy table has no `state`, so every row for the stored generation
+/// blocks.
+fn dispatching_marker_exists(
+	connection: &Connection,
+	account_id: &str,
+) -> Result<bool, StoreError> {
+	let state_filter = match marker_table(connection)? {
+		MarkerTable::Absent => return Ok(false),
+		MarkerTable::Legacy => "",
+		MarkerTable::Current => " AND m.state = 'dispatching'",
+	};
+	let sql = format!(
+		"SELECT EXISTS(
+			SELECT 1 FROM refresh_send_markers m
+			JOIN credentials c ON c.account_id = m.account_id AND c.generation = m.generation
+			WHERE m.account_id = ?1{state_filter}
+		 )"
+	);
+	Ok(connection.query_row(&sql, [account_id], |row| row.get(0))?)
+}
+
+fn migrate(connection: &mut Connection, options: StoreOptions) -> Result<(), StoreError> {
+	migrate_to(connection, SCHEMA_VERSION, options)
+}
+
+/// Brings a store to the newest schema this process may write (ADR 0078 S4):
+/// schema 5 with the send-marker flag, schema 4 without it. `max_supported`
+/// lets a test model an older binary. `user_version` is never lowered.
+fn migrate_to(
+	connection: &mut Connection,
+	max_supported: u32,
+	options: StoreOptions,
+) -> Result<(), StoreError> {
+	let found = connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+	if found > max_supported {
+		return Err(StoreError::NewerSchema { found, supported: max_supported });
+	}
+	let marker_schema = options.refresh_send_marker && max_supported >= SCHEMA_VERSION;
+	let base = if marker_schema {
+		SCHEMA_VERSION
+	} else {
+		PRE_MARKER_SCHEMA_VERSION.min(max_supported)
+	};
+	let target = base.max(found);
 	let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 	if found == 0 {
 		transaction.execute_batch(
@@ -1696,7 +2062,10 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
 		 CREATE INDEX IF NOT EXISTS credential_scoped_grants_expiry
 		 ON credential_scoped_grants(expires_at_ms);",
 	)?;
-	transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+	if marker_schema {
+		ensure_marker_table(&transaction)?;
+	}
+	transaction.pragma_update(None, "user_version", target)?;
 	transaction.commit()?;
 	Ok(())
 }
@@ -2460,6 +2829,1184 @@ mod tests {
 			})
 			.expect("unchanged envelope");
 		assert_eq!(unchanged_nonce, after.1);
+	}
+
+	fn acquire_refresh(
+		store: &CredentialStore,
+		account: &AccountId<str>,
+		owner: &str,
+		now: SystemTime,
+		rejected_generation: u64,
+	) -> RefreshAcquireOutcome {
+		store
+			.try_acquire_refresh_lease(
+				account,
+				owner,
+				now,
+				Duration::from_secs(30),
+				rejected_generation,
+			)
+			.expect("refresh lease attempt")
+	}
+
+	fn marker_row(
+		store: &CredentialStore,
+		account: &AccountId<str>,
+	) -> Option<(u64, String, u64, u64)> {
+		let connection = store.connection();
+		connection
+			.query_row(
+				"SELECT generation, owner, epoch, written_at_ms FROM refresh_send_markers
+				 WHERE account_id = ?1",
+				[account.as_str()],
+				|row| {
+					Ok((
+						row.get::<_, u64>(0)?,
+						row.get::<_, String>(1)?,
+						row.get::<_, u64>(2)?,
+						row.get::<_, u64>(3)?,
+					))
+				},
+			)
+			.optional()
+			.expect("marker query")
+	}
+
+	fn marker_store(directory: &tempfile::TempDir) -> CredentialStore {
+		marker_store_at(&directory.path().join("credentials.sqlite"))
+	}
+
+	/// Opens the store at `path` with the send-marker flag on (ADR 0078 S4).
+	fn marker_store_at(path: &std::path::Path) -> CredentialStore {
+		CredentialStore::open_with(path, source("key", KEY_ONE), StoreOptions {
+			refresh_send_marker: true,
+		})
+		.expect("open store")
+	}
+
+	/// The `user_version` stored in the database file at `path`.
+	fn user_version_of(path: &std::path::Path) -> u32 {
+		Connection::open(path)
+			.expect("raw database")
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.expect("schema version")
+	}
+
+	/// How many tables named `refresh_send_markers` the database file holds.
+	fn marker_table_count(path: &std::path::Path) -> u64 {
+		Connection::open(path)
+			.expect("raw database")
+			.query_row(
+				"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = \
+				 'refresh_send_markers'",
+				[],
+				|row| row.get::<_, u64>(0),
+			)
+			.expect("table count")
+	}
+
+	#[test]
+	fn refresh_marker_is_written_with_the_lease_it_guards() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		assert_eq!(lease.epoch, 1);
+		assert_eq!(marker_row(&store, &account), Some((1, "owner-a".to_owned(), 1, 100_000)));
+	}
+
+	#[test]
+	fn unresolved_marker_refuses_a_send_after_a_crashed_lease_expires() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		// The leader acquires, commits that its request is leaving, and never
+		// releases: a crash after the dispatch boundary.
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease, 1, start)
+				.expect("mark"),
+			DispatchMark::Marked
+		);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), 1),
+			RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+		));
+		assert_eq!(marker_row(&store, &account).map(|row| row.1), Some("owner-a".to_owned()));
+	}
+
+	#[test]
+	fn marker_survives_a_clean_release_and_a_same_owner_retry() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease, 1, start)
+				.expect("mark"),
+			DispatchMark::Marked
+		);
+		assert!(store.release_lease(&lease).expect("release"));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start + Duration::from_secs(1), 1),
+			RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+		));
+		assert!(marker_row(&store, &account).is_some());
+	}
+
+	#[test]
+	fn live_peer_lease_is_held_before_the_marker_is_consulted() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(5), 1),
+			RefreshAcquireOutcome::Held { .. }
+		));
+	}
+
+	#[test]
+	fn fenced_store_clears_the_marker_and_the_next_generation_may_refresh() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let refreshed = boxed_secret(b"refreshed");
+		let stored = store
+			.put_under_lease(
+				CredentialWrite {
+					account_id:          &account,
+					principal_id:        PrincipalId::from_ref("principal"),
+					kind:                "bearer",
+					secret:              &refreshed,
+					expires_at_ms:       None,
+					origin:              CredentialOrigin::Persistent,
+					now_ms:              2,
+					expected_generation: Some(1),
+				},
+				&lease,
+				start + Duration::from_secs(1),
+			)
+			.expect("fenced store");
+		assert_eq!(stored.generation, 2);
+		assert_eq!(marker_row(&store, &account), None);
+		assert!(store.release_lease(&lease).expect("release"));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(2), 2),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+	}
+
+	#[test]
+	fn peer_after_a_fenced_write_without_release_acquires_without_a_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let refreshed = boxed_secret(b"refreshed");
+		store
+			.put_under_lease(
+				CredentialWrite {
+					account_id:          &account,
+					principal_id:        PrincipalId::from_ref("principal"),
+					kind:                "bearer",
+					secret:              &refreshed,
+					expires_at_ms:       None,
+					origin:              CredentialOrigin::Persistent,
+					now_ms:              2,
+					expected_generation: Some(1),
+				},
+				&lease,
+				start + Duration::from_secs(1),
+			)
+			.expect("fenced store");
+		// The leader crashes before it releases, so its lease expires. A peer
+		// whose request still names generation 1 finds generation 2 stored: it
+		// adopts that generation and no marker is written for it.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(40), 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn stale_generation_request_writes_no_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 0),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn new_login_supersedes_the_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(marker_row(&store, &account).is_some());
+		put(&store, &account, b"new-login", 3);
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn logout_cascades_the_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(store.delete(&account).expect("logout"));
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn schema_four_store_gains_the_marker_table_without_losing_rows() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"kept-secret", 1);
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch("DROP TABLE refresh_send_markers; PRAGMA user_version = 4;")
+				.expect("simulate schema 4");
+		}
+		let store = marker_store_at(&path);
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", UNIX_EPOCH + Duration::from_secs(1), 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		let version: u32 = Connection::open(&path)
+			.expect("raw database")
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.expect("schema version");
+		assert_eq!(version, SCHEMA_VERSION);
+	}
+
+	/// Column names and declared types of the marker table.
+	fn marker_columns(store: &CredentialStore) -> Vec<(String, String)> {
+		let connection = store.connection();
+		let mut statement = connection
+			.prepare("SELECT name, type FROM pragma_table_info('refresh_send_markers') ORDER BY cid")
+			.expect("table info");
+		statement
+			.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+			.expect("column query")
+			.collect::<Result<Vec<_>, _>>()
+			.expect("column rows")
+	}
+
+	/// Every cell of the account's marker row, rendered as text.
+	fn marker_cells(store: &CredentialStore, account: &AccountId<str>) -> Vec<String> {
+		use rusqlite::types::ValueRef;
+
+		let connection = store.connection();
+		let mut statement = connection
+			.prepare("SELECT * FROM refresh_send_markers WHERE account_id = ?1")
+			.expect("marker select");
+		let width = statement.column_count();
+		let cells: rusqlite::Result<Vec<String>> = statement.query_row([account.as_str()], |row| {
+			let mut cells = Vec::with_capacity(width);
+			for index in 0..width {
+				let cell = match row.get_ref(index)? {
+					ValueRef::Null => "NULL".to_owned(),
+					ValueRef::Integer(value) => value.to_string(),
+					ValueRef::Real(value) => value.to_string(),
+					ValueRef::Text(value) => String::from_utf8_lossy(value).into_owned(),
+					ValueRef::Blob(value) => format!("{value:02x?}"),
+				};
+				cells.push(cell);
+			}
+			Ok(cells)
+		});
+		cells.expect("marker cells")
+	}
+
+	fn marker_count(store: &CredentialStore) -> u64 {
+		store
+			.connection()
+			.query_row("SELECT COUNT(*) FROM refresh_send_markers", [], |row| row.get::<_, u64>(0))
+			.expect("marker count")
+	}
+
+	/// Races one acquisition per store. Each store is its own SQLite connection,
+	/// as a separate process would be, so only the database file serialises
+	/// them.
+	fn race_acquire(
+		stores: &[CredentialStore],
+		account: &AccountId<str>,
+		now: SystemTime,
+		rejected_generation: u64,
+	) -> Vec<(String, RefreshAcquireOutcome)> {
+		let barrier = std::sync::Barrier::new(stores.len());
+		std::thread::scope(|scope| {
+			let handles: Vec<_> = stores
+				.iter()
+				.enumerate()
+				.map(|(index, store)| {
+					let barrier = &barrier;
+					scope.spawn(move || {
+						let owner = format!("owner-{index}");
+						barrier.wait();
+						let outcome = acquire_refresh(store, account, &owner, now, rejected_generation);
+						(owner, outcome)
+					})
+				})
+				.collect();
+			handles
+				.into_iter()
+				.map(|handle| handle.join().expect("racer thread"))
+				.collect()
+		})
+	}
+
+	#[test]
+	fn refresh_marker_holds_identifiers_and_counters_and_no_token_material() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		let secret: &[u8] = b"access-secret-6f1d-refresh-secret-91ac";
+		put(&store, &account, secret, 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		// The schema offers no column a token could be written to.
+		let columns: Vec<(&str, &str)> = [
+			("account_id", "TEXT"),
+			("generation", "INTEGER"),
+			("owner", "TEXT"),
+			("epoch", "INTEGER"),
+			("written_at_ms", "INTEGER"),
+			("state", "TEXT"),
+			("dispatched_at_ms", "INTEGER"),
+		]
+		.to_vec();
+		let found = marker_columns(&store);
+		assert_eq!(
+			found
+				.iter()
+				.map(|(name, kind)| (name.as_str(), kind.as_str()))
+				.collect::<Vec<_>>(),
+			columns
+		);
+		// The row is exactly the account, generation, owner token, epoch and time.
+		let cells = marker_cells(&store, &account);
+		assert_eq!(cells, ["account", "1", "owner-a", "1", "100000", "reserved", "NULL"]);
+		let joined = cells.join("|");
+		for token in ["access-secret", "refresh-secret", "6f1d", "91ac"] {
+			assert!(!joined.contains(token), "marker cell carries token text {token}");
+		}
+	}
+
+	#[test]
+	fn concurrent_acquirers_elect_one_sender_and_write_one_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let stores: Vec<CredentialStore> = (0..8)
+			.map(|_| {
+				CredentialStore::open_with(&path, source("key", KEY_ONE), StoreOptions {
+					refresh_send_marker: true,
+				})
+				.expect("open racer")
+			})
+			.collect();
+		put(&stores[0], &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+
+		let first = race_acquire(&stores, &account, start, 1);
+		let winners: Vec<&String> = first
+			.iter()
+			.filter(|(_, outcome)| matches!(outcome, RefreshAcquireOutcome::Acquired(_)))
+			.map(|(owner, _)| owner)
+			.collect();
+		assert_eq!(winners.len(), 1, "exactly one racer may be handed the send");
+		assert_eq!(
+			first
+				.iter()
+				.filter(|(_, outcome)| matches!(outcome, RefreshAcquireOutcome::Held { .. }))
+				.count(),
+			7,
+			"every other racer sees the live lease"
+		);
+		assert_eq!(marker_count(&stores[0]), 1);
+		assert_eq!(
+			marker_row(&stores[0], &account).map(|row| (row.1, row.2)),
+			Some((winners[0].clone(), 1))
+		);
+
+		// The winner commits that its request is leaving, then crashes without
+		// releasing. When its lease expires, no racer may send.
+		let winning_lease = first
+			.iter()
+			.find_map(|(_, outcome)| match outcome {
+				RefreshAcquireOutcome::Acquired(lease) => Some(lease.clone()),
+				_ => None,
+			})
+			.expect("winning lease");
+		assert_eq!(
+			stores[0]
+				.mark_refresh_dispatching(&winning_lease, 1, start)
+				.expect("mark"),
+			DispatchMark::Marked
+		);
+		let second = race_acquire(&stores, &account, start + Duration::from_secs(31), 1);
+		assert!(
+			second
+				.iter()
+				.all(|(_, outcome)| matches!(outcome, RefreshAcquireOutcome::OutcomeUnknown {
+					generation: 1,
+				}))
+		);
+		assert_eq!(marker_count(&stores[0]), 1);
+		assert_eq!(
+			marker_row(&stores[0], &account).map(|row| (row.1, row.2)),
+			Some((winners[0].clone(), 1))
+		);
+	}
+
+	#[test]
+	fn a_failed_marker_write_leaves_no_lease_behind() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		store
+			.connection()
+			.execute_batch(
+				"CREATE TRIGGER refuse_marker BEFORE INSERT ON refresh_send_markers BEGIN SELECT \
+				 RAISE(ABORT, 'marker refused'); END;",
+			)
+			.expect("trigger");
+		assert!(
+			store
+				.try_acquire_refresh_lease(&account, "owner-a", start, Duration::from_secs(30), 1)
+				.is_err(),
+			"a lease without its marker must not be handed out"
+		);
+		assert_eq!(marker_row(&store, &account), None);
+		store
+			.connection()
+			.execute_batch("DROP TRIGGER refuse_marker")
+			.expect("drop trigger");
+		// A leaked lease row would hold this contender off, or hand it epoch 2.
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-b", start, 1)
+		else {
+			panic!("the failed acquisition left a lease behind");
+		};
+		assert_eq!(lease.epoch, 1);
+		assert_eq!(marker_row(&store, &account).map(|row| row.1), Some("owner-b".to_owned()));
+	}
+
+	#[test]
+	fn crash_after_dispatch_commit_reports_unknown_outcome() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"stored", 1);
+			let RefreshAcquireOutcome::Acquired(lease) =
+				acquire_refresh(&store, &account, "owner-a", start, 1)
+			else {
+				panic!("refresh lease unexpectedly refused");
+			};
+			assert_eq!(
+				store
+					.mark_refresh_dispatching(&lease, 1, start)
+					.expect("mark"),
+				DispatchMark::Marked
+			);
+			// The process dies after the dispatch commit returned. The store
+			// cannot tell whether the request left, and the lease is never
+			// released.
+		}
+		let restarted = marker_store_at(&path);
+		for owner in ["owner-b", "owner-a"] {
+			assert!(
+				matches!(
+					acquire_refresh(&restarted, &account, owner, start + Duration::from_secs(31), 1),
+					RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+				),
+				"{owner} must be refused after the crash"
+			);
+		}
+		assert_eq!(marker_row(&restarted, &account).map(|row| row.1), Some("owner-a".to_owned()));
+		// Only a new generation reopens refresh.
+		let generation = put(&restarted, &account, b"relogin", 3).generation;
+		assert!(generation > 1);
+		assert!(matches!(
+			acquire_refresh(
+				&restarted,
+				&account,
+				"owner-b",
+				start + Duration::from_secs(31),
+				generation
+			),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+	}
+
+	#[test]
+	fn rejected_fenced_stores_leave_the_marker_in_place() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let refreshed = boxed_secret(b"refreshed");
+		let write = |expected: u64| CredentialWrite {
+			account_id:          &account,
+			principal_id:        PrincipalId::from_ref("principal"),
+			kind:                "bearer",
+			secret:              &refreshed,
+			expires_at_ms:       None,
+			origin:              CredentialOrigin::Persistent,
+			now_ms:              2,
+			expected_generation: Some(expected),
+		};
+		let intact = |store: &CredentialStore| {
+			assert_eq!(marker_row(store, &account), Some((1, "owner-a".to_owned(), 1, 100_000)));
+			assert_eq!(store.get(&account).expect("stored").metadata.generation, 1);
+		};
+		// An expired lease cannot store.
+		assert!(matches!(
+			store.put_under_lease(write(1), &lease, start + Duration::from_secs(31)),
+			Err(StoreError::LeaseLost)
+		));
+		intact(&store);
+		// A forged fencing epoch cannot store.
+		let forged = PersistentLease { epoch: lease.epoch + 1, ..lease.clone() };
+		assert!(matches!(
+			store.put_under_lease(write(1), &forged, start + Duration::from_secs(1)),
+			Err(StoreError::LeaseLost)
+		));
+		intact(&store);
+		// A holder of the live lease that names another generation cannot store.
+		assert!(matches!(
+			store.put_under_lease(write(7), &lease, start + Duration::from_secs(1)),
+			Err(StoreError::GenerationConflict)
+		));
+		intact(&store);
+		// The validated store with matching fencing is what resolves it.
+		store
+			.put_under_lease(write(1), &lease, start + Duration::from_secs(1))
+			.expect("fenced store");
+		assert_eq!(marker_row(&store, &account), None);
+	}
+
+	#[test]
+	fn a_marker_for_an_older_generation_is_superseded_not_obeyed() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"first", 1);
+		let generation = put(&store, &account, b"second", 2).generation;
+		assert_eq!(generation, 2);
+		// A writer that never heard of markers stored the newer generation and
+		// left the old marker behind.
+		store
+			.connection()
+			.execute(
+				"INSERT INTO refresh_send_markers (account_id, generation, owner, epoch, \
+				 written_at_ms) VALUES (?1, 1, 'owner-old', 1, 1)",
+				[account.as_str()],
+			)
+			.expect("plant stale marker");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start, 2),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(
+			marker_row(&store, &account).map(|row| (row.0, row.1)),
+			Some((2, "owner-b".to_owned()))
+		);
+	}
+
+	#[test]
+	fn a_stale_request_neither_obeys_nor_clears_a_marker_for_the_stored_generation() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		// A request that rejected generation 0 is stale against generation 1: it
+		// gets the lease so it can adopt generation 1, and sends nothing.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), 0),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(
+			marker_row(&store, &account),
+			Some((1, "owner-a".to_owned(), 1, 100_000)),
+			"a stale request neither writes nor clears the marker"
+		);
+	}
+
+	#[test]
+	fn migrating_a_schema_4_store_keeps_credentials_and_leases() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"kept-secret", 1);
+			assert!(matches!(
+				store
+					.try_acquire_lease(
+						&account,
+						"refresh",
+						"owner-before",
+						start,
+						Duration::from_secs(100)
+					)
+					.expect("lease before the migration"),
+				LeaseOutcome::Acquired(_)
+			));
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch("DROP TABLE refresh_send_markers; PRAGMA user_version = 4;")
+				.expect("simulate schema 4");
+		}
+		let store = marker_store_at(&path);
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		// The lease written before the migration is still live and still respected.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-after", start + Duration::from_secs(5), 1),
+			RefreshAcquireOutcome::Held { .. }
+		));
+		assert_eq!(marker_row(&store, &account), None);
+		// Once it expires, the new table takes the marker.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-after", start + Duration::from_secs(101), 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_row(&store, &account).map(|row| row.1), Some("owner-after".to_owned()));
+		drop(store);
+		// Opening again is a no-op: the version holds and the marker survives.
+		let reopened = marker_store_at(&path);
+		let version: u32 = Connection::open(&path)
+			.expect("raw database")
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.expect("schema version");
+		assert_eq!(version, SCHEMA_VERSION);
+		assert_eq!(marker_row(&reopened, &account).map(|row| row.1), Some("owner-after".to_owned()));
+	}
+
+	#[test]
+	fn relogin_after_logout_is_not_blocked_by_the_old_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert!(store.delete(&account).expect("logout"));
+		// A new account row may reuse generation 1: the old marker must not
+		// follow it.
+		let generation = put(&store, &account, b"relogin", 3).generation;
+		assert_eq!(marker_row(&store, &account), None);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), generation),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+	}
+
+	#[test]
+	fn logout_and_new_login_touch_only_their_own_account_marker() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let one = AccountId::new("one");
+		let two = AccountId::new("two");
+		let three = AccountId::new("three");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		for account in [&one, &two, &three] {
+			put(&store, account, b"stored", 1);
+			assert!(matches!(
+				acquire_refresh(&store, account, "owner-a", start, 1),
+				RefreshAcquireOutcome::Acquired(_)
+			));
+		}
+		assert_eq!(marker_count(&store), 3);
+		assert!(store.delete(&one).expect("logout"));
+		put(&store, &two, b"new-login", 3);
+		assert_eq!(marker_row(&store, &one), None);
+		assert_eq!(marker_row(&store, &two), None);
+		assert!(marker_row(&store, &three).is_some());
+		assert_eq!(marker_count(&store), 1);
+	}
+
+	#[test]
+	fn migrating_is_gated_flag_off_never_migrates_a_schema_four_store() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"kept-secret", 1);
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch("DROP TABLE refresh_send_markers; PRAGMA user_version = 4;")
+				.expect("simulate schema 4");
+		}
+		// A flag-off process reads, leases, and writes a new generation on a schema-4
+		// store without creating the marker table.
+		let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("flag-off open");
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		put(&store, &account, b"rotated", 2);
+		assert_eq!(user_version_of(&path), 4);
+		assert_eq!(marker_table_count(&path), 0);
+	}
+
+	#[test]
+	fn flag_on_migrates_a_schema_four_store_to_five() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"kept-secret", 1);
+			assert!(matches!(
+				store
+					.try_acquire_lease(
+						&account,
+						"refresh",
+						"owner-before",
+						start,
+						Duration::from_secs(100)
+					)
+					.expect("lease before the migration"),
+				LeaseOutcome::Acquired(_)
+			));
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch("DROP TABLE refresh_send_markers; PRAGMA user_version = 4;")
+				.expect("simulate schema 4");
+		}
+		assert_eq!(marker_table_count(&path), 0);
+		let store = marker_store_at(&path);
+		assert_eq!(user_version_of(&path), 5);
+		assert_eq!(marker_table_count(&path), 1);
+		assert_eq!(marker_columns(&store).len(), 7);
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		// The lease written before the migration is still live.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-after", start + Duration::from_secs(5), 1),
+			RefreshAcquireOutcome::Held { .. }
+		));
+	}
+
+	#[test]
+	fn flag_off_still_refuses_a_dispatching_marker_already_in_the_store() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"stored", 1);
+			let RefreshAcquireOutcome::Acquired(lease) =
+				acquire_refresh(&store, &account, "owner-a", start, 1)
+			else {
+				panic!("refresh lease unexpectedly refused");
+			};
+			assert_eq!(
+				store
+					.mark_refresh_dispatching(&lease, 1, start)
+					.expect("mark"),
+				DispatchMark::Marked
+			);
+		}
+		let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("flag-off open");
+		assert!(store.refresh_blocked(&account).expect("blocked"));
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), 1),
+			RefreshAcquireOutcome::OutcomeUnknown { generation: 1 }
+		));
+		// The refusal writes nothing: the dispatching marker still names owner-a.
+		assert_eq!(marker_row(&store, &account), Some((1, "owner-a".to_owned(), 1, 100_000)));
+		assert_eq!(marker_cells(&store, &account)[5], "dispatching");
+	}
+
+	#[test]
+	fn reserved_marker_never_blocks_a_peer_after_expiry() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		// The leader wrote its reserved marker and died before the dispatch commit.
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-a", start, 1),
+			RefreshAcquireOutcome::Acquired(_)
+		));
+		assert_eq!(marker_cells(&store, &account)[5], "reserved");
+		assert!(!store.refresh_blocked(&account).expect("blocked"));
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-b", start + Duration::from_secs(31), 1)
+		else {
+			panic!("a reserved marker blocked a peer after expiry");
+		};
+		assert_eq!(lease.epoch, 2);
+		assert_eq!(marker_row(&store, &account), Some((1, "owner-b".to_owned(), 2, 131_000)));
+		assert_eq!(marker_cells(&store, &account)[5], "reserved");
+	}
+
+	#[test]
+	fn mark_refresh_dispatching_is_fenced_and_returns_lease_lost_for_a_stale_owner() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let account = AccountId::new("account");
+		put(&store, &account, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease) =
+			acquire_refresh(&store, &account, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let now = start + Duration::from_secs(1);
+		// A holder that does not own the lease commits nothing.
+		let stranger = PersistentLease { owner: Str::new("owner-z"), ..lease.clone() };
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&stranger, 1, now)
+				.expect("mark"),
+			DispatchMark::LeaseLost
+		);
+		// A forged epoch commits nothing.
+		let forged = PersistentLease { epoch: lease.epoch + 1, ..lease.clone() };
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&forged, 1, now)
+				.expect("mark"),
+			DispatchMark::LeaseLost
+		);
+		// An expired lease commits nothing, even for its own owner.
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease, 1, start + Duration::from_secs(31))
+				.expect("mark"),
+			DispatchMark::LeaseLost
+		);
+		assert_eq!(marker_cells(&store, &account), [
+			"account", "1", "owner-a", "1", "100000", "reserved", "NULL"
+		]);
+		// A marker names one generation: another generation matches no row.
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease, 2, now)
+				.expect("mark"),
+			DispatchMark::Unmarked
+		);
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease, 1, now)
+				.expect("mark"),
+			DispatchMark::Marked
+		);
+		assert_eq!(marker_cells(&store, &account), [
+			"account",
+			"1",
+			"owner-a",
+			"1",
+			"100000",
+			"dispatching",
+			"101000"
+		]);
+	}
+
+	#[test]
+	fn return_refresh_to_reserved_unblocks_only_its_own_dispatching_row() {
+		let directory = tempdir().expect("temporary directory");
+		let store = marker_store(&directory);
+		let one = AccountId::new("one");
+		let two = AccountId::new("two");
+		put(&store, &one, b"stored", 1);
+		put(&store, &two, b"stored", 1);
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		let RefreshAcquireOutcome::Acquired(lease_one) =
+			acquire_refresh(&store, &one, "owner-a", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		let RefreshAcquireOutcome::Acquired(lease_two) =
+			acquire_refresh(&store, &two, "owner-b", start, 1)
+		else {
+			panic!("refresh lease unexpectedly refused");
+		};
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease_one, 1, start)
+				.expect("mark"),
+			DispatchMark::Marked
+		);
+		assert_eq!(
+			store
+				.mark_refresh_dispatching(&lease_two, 1, start)
+				.expect("mark"),
+			DispatchMark::Marked
+		);
+		// Another account's lease, and a wrong owner for this account, change nothing.
+		let wrong_account = PersistentLease { account_id: two.clone(), ..lease_one.clone() };
+		assert!(
+			!store
+				.return_refresh_to_reserved(&wrong_account, 1)
+				.expect("return")
+		);
+		let wrong_owner = PersistentLease { account_id: one.clone(), ..lease_two };
+		assert!(
+			!store
+				.return_refresh_to_reserved(&wrong_owner, 1)
+				.expect("return")
+		);
+		assert!(store.refresh_blocked(&one).expect("blocked"));
+		assert!(store.refresh_blocked(&two).expect("blocked"));
+		// The lease's own row returns to reserved, and only once.
+		assert!(
+			store
+				.return_refresh_to_reserved(&lease_one, 1)
+				.expect("return")
+		);
+		assert!(
+			!store
+				.return_refresh_to_reserved(&lease_one, 1)
+				.expect("return")
+		);
+		assert!(!store.refresh_blocked(&one).expect("blocked"));
+		assert!(store.refresh_blocked(&two).expect("blocked"));
+		assert_eq!(marker_cells(&store, &one)[5], "reserved");
+		assert_eq!(marker_cells(&store, &one)[6], "NULL");
+		assert_eq!(marker_cells(&store, &two)[5], "dispatching");
+	}
+
+	#[test]
+	fn schema_five_store_recovers_to_schema_four_for_an_older_binary() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		let start = UNIX_EPOCH + Duration::from_secs(100);
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"kept-secret", 1);
+			assert!(matches!(
+				store
+					.try_acquire_lease(
+						&account,
+						"refresh",
+						"owner-before",
+						start,
+						Duration::from_secs(100)
+					)
+					.expect("lease before the recovery"),
+				LeaseOutcome::Acquired(_)
+			));
+		}
+		let mut connection = Connection::open(&path).expect("raw database");
+		// An older binary that supports schema 4 refuses the schema-5 store.
+		assert!(matches!(
+			migrate_to(&mut connection, 4, StoreOptions::default()),
+			Err(StoreError::NewerSchema { found: 5, supported: 4 })
+		));
+		connection
+			.execute_batch("BEGIN; DROP TABLE refresh_send_markers; PRAGMA user_version = 4; COMMIT;")
+			.expect("recover to schema 4");
+		migrate_to(&mut connection, 4, StoreOptions::default())
+			.expect("the older binary opens the recovered store");
+		drop(connection);
+		assert_eq!(user_version_of(&path), 4);
+		assert_eq!(marker_table_count(&path), 0);
+		// The credential and the live lease survive, untouched by the recovery.
+		let store = CredentialStore::open(&path, source("key", KEY_ONE)).expect("flag-off open");
+		assert_eq!(
+			store
+				.get(&account)
+				.expect("kept credential")
+				.secret
+				.expose_secret()
+				.as_slice(),
+			b"kept-secret"
+		);
+		assert!(matches!(
+			acquire_refresh(&store, &account, "owner-after", start + Duration::from_secs(5), 1),
+			RefreshAcquireOutcome::Held { .. }
+		));
+	}
+
+	#[test]
+	fn a_branch_built_marker_table_without_state_gains_the_state_column() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let account = AccountId::new("account");
+		{
+			let store = marker_store_at(&path);
+			put(&store, &account, b"stored", 1);
+		}
+		{
+			let connection = Connection::open(&path).expect("raw database");
+			connection
+				.execute_batch(
+					"DROP TABLE refresh_send_markers;
+					 CREATE TABLE refresh_send_markers (
+						account_id TEXT PRIMARY KEY REFERENCES credentials(account_id) ON DELETE CASCADE,
+						generation INTEGER NOT NULL CHECK(generation > 0),
+						owner TEXT NOT NULL,
+						epoch INTEGER NOT NULL CHECK(epoch > 0),
+						written_at_ms INTEGER NOT NULL
+					 );
+					 INSERT INTO refresh_send_markers (account_id, generation, owner, epoch, written_at_ms)
+					 VALUES ('account', 1, 'owner-a', 1, 100000);",
+				)
+				.expect("branch-built marker table");
+		}
+		let store = marker_store_at(&path);
+		assert_eq!(user_version_of(&path), 5);
+		assert_eq!(
+			marker_columns(&store)
+				.iter()
+				.map(|(name, kind)| (name.as_str(), kind.as_str()))
+				.collect::<Vec<_>>(),
+			[
+				("account_id", "TEXT"),
+				("generation", "INTEGER"),
+				("owner", "TEXT"),
+				("epoch", "INTEGER"),
+				("written_at_ms", "INTEGER"),
+				("state", "TEXT"),
+				("dispatched_at_ms", "INTEGER"),
+			]
+		);
+		// The row predates the state column, so it defaults to dispatching and blocks.
+		assert_eq!(marker_cells(&store, &account), [
+			"account",
+			"1",
+			"owner-a",
+			"1",
+			"100000",
+			"dispatching",
+			"NULL",
+		]);
+		assert!(store.refresh_blocked(&account).expect("blocked"));
 	}
 
 	#[test]

@@ -119,8 +119,7 @@ fn clean(index: &TelemetryIndex, args: &GrievancesArgs) -> Result<()> {
 
 async fn push(index: &TelemetryIndex, json_output: bool) -> Result<()> {
 	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
-	let credentials = omp_driver::registry::open_credential_store(data_dir.join("credentials.db"))
-		.into_diagnostic()?;
+	let credentials = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let authority: Arc<dyn omp_envd::forge_url::CredentialAuthority> =
 		Arc::new(omp_driver::auth_backend::github_authority(credentials));
 	let bridge = ForgeCredentialBridge::new();

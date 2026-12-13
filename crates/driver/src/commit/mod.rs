@@ -120,18 +120,10 @@ impl CommitGenerator {
 		Self { registry, model, cache: Arc::new(Mutex::new(FastHashMap::default())) }
 	}
 
-	/// Composes the ordinary production registry and resolves the commit role
-	/// through exact project settings.
-	pub async fn production(
-		data_dir: &Path,
-		project: &Path,
-		model_override: Option<&str>,
-	) -> Result<Self, CommitError> {
-		Self::production_from_con(data_dir, project, model_override, Arc::new(omp_con::Ctx::new()))
-			.await
-	}
-
-	/// Composes the production registry from an existing process console.
+	/// Composes the production registry from the process console and resolves
+	/// the commit role through exact project settings. The console carries the
+	/// credential policy every refresh follows (ADR 0078 S4); there is no
+	/// default.
 	pub async fn production_from_con(
 		data_dir: &Path,
 		project: &Path,

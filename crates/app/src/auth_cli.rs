@@ -16,8 +16,8 @@ use omp_ai::{
 	Client,
 	account::{AccountName, AccountPool, AccountSelectError, AccountStateStore},
 	answer::{
-		AccountSummary, AuthAnswer, AuthEvent, AuthPrompt, AuthPromptKind as InferenceAuthPromptKind,
-		AuthResponse, AuthSession,
+		AccountState, AccountSummary, AuthAnswer, AuthEvent, AuthPrompt,
+		AuthPromptKind as InferenceAuthPromptKind, AuthResponse, AuthSession,
 	},
 	auth::CredentialAuditEntry,
 	call::{AuthInput, AuthMethod, AuthRequest, CallMeta, LoginRequest, Target},
@@ -61,7 +61,7 @@ pub async fn run(database: PathBuf, command: AuthCommand) -> miette::Result<()> 
 	if let AuthCommand::Rename { account, name, .. } = &command {
 		return rename(&database, account, name.as_deref());
 	}
-	let store = omp_driver::registry::open_credential_store(&database).into_diagnostic()?;
+	let store = crate::open_process_credential_store(&database)?;
 	if let AuthCommand::Audit { provider, extension, limit, json } = &command {
 		let entries = store
 			.credential_audit(provider.as_deref(), extension.as_deref(), *limit)
@@ -210,6 +210,13 @@ async fn print_auth(answer: AuthAnswer, database: &Path) -> miette::Result<()> {
 					print!(" name={name}");
 				}
 				println!();
+				if account.state == AccountState::RefreshRequired {
+					println!(
+						"  a token refresh was sent and its result was not stored; the account cannot \
+						 be used until you sign in again: omp auth login {}",
+						account.provider
+					);
+				}
 			}
 		},
 		AuthAnswer::Refreshed(account) => println!("{} {}", account.account, account.provider),

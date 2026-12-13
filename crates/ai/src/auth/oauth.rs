@@ -42,8 +42,9 @@ use super::{
 };
 use crate::{
 	account::{
-		CredentialFreshness, RefreshCoordinator, RefreshError, RefreshOperationError, RefreshOutcome,
-		RefreshRequest, RefreshedCredential, TerminalRefreshCode,
+		CredentialFreshness, PersistentRefreshLease, RefreshCoordinator, RefreshError,
+		RefreshOperationError, RefreshOutcome, RefreshRequest, RefreshedCredential,
+		TerminalRefreshCode,
 	},
 	answer::{AuthEvent, AuthPrompt, AuthPromptKind},
 	call::AuthInput,
@@ -727,7 +728,10 @@ where
 				store,
 				request,
 				origin,
-				move |refresh_token, _binding| async move { engine.refresh(&client, refresh_token).await },
+				move |refresh_token, _binding| {
+					let client = client.clone();
+					async move { engine.refresh(&client, refresh_token).await }
+				},
 			)
 			.await
 	}
@@ -748,8 +752,10 @@ where
 				store,
 				request,
 				origin,
-				move |refresh_token, binding| async move {
-					custom.refresh_bound(&spec, refresh_token, binding).await
+				move |refresh_token, binding| {
+					let custom = custom.clone();
+					let spec = spec.clone();
+					async move { custom.refresh_bound(&spec, refresh_token, binding).await }
 				},
 			)
 			.await
@@ -797,6 +803,10 @@ where
 					let bundle =
 						StoredOAuthBundle::decode(&stored.bundle).map_err(refresh_oauth_operation)?;
 					let refresh_token = bundle.into_refresh().map_err(refresh_oauth_operation)?;
+					// ADR 0078 S4: commit the dispatch boundary before the hook runs.
+					store
+						.commit_refresh_dispatch(&refresh_lease, rejected_generation, requested_at)
+						.map_err(refresh_store_operation)?;
 					let refreshed = hooks
 						.provider_refresh(ProviderRefreshHookRequest {
 							provider,
@@ -866,10 +876,10 @@ where
 		store: Arc<CredentialStore>,
 		request: RefreshRequest,
 		origin: CredentialOrigin,
-		refresh: F,
+		mut refresh: F,
 	) -> Result<RefreshOutcome, OAuthCredentialManagerError>
 	where
-		F: FnOnce(SecretString, AccountBinding) -> Fut + Send,
+		F: FnMut(SecretString, AccountBinding) -> Fut + Send,
 		Fut: Future<Output = Result<OAuthTokenSet, OAuthError>> + Send,
 	{
 		let account = request.account.clone();
@@ -901,9 +911,14 @@ where
 						StoredOAuthBundle::decode(&stored.bundle).map_err(refresh_oauth_operation)?;
 					let account_binding = bundle.account_binding().clone();
 					let refresh_token = bundle.into_refresh().map_err(refresh_oauth_operation)?;
-					let tokens = refresh(refresh_token, account_binding)
-						.await
-						.map_err(refresh_oauth_operation)?;
+					let tokens = dispatch_refresh(
+						&store,
+						&refresh_lease,
+						rejected_generation,
+						requested_at,
+						|| refresh(refresh_token.clone(), account_binding.clone()),
+					)
+					.await?;
 					let expires_at = tokens
 						.expires_in()
 						.and_then(|duration| requested_at.checked_add(duration));
@@ -1625,6 +1640,53 @@ fn refresh_oauth_operation(error: OAuthError) -> RefreshOperationError {
 	}
 }
 
+/// Redispatch attempts for one refresh when each earlier one is proven unsent
+/// (ADR 0078 S4).
+const REFRESH_DISPATCH_ATTEMPTS: usize = 3;
+/// Waits before the second and third dispatch (ADR 0078 S4).
+const REFRESH_DISPATCH_BACKOFF: [Duration; REFRESH_DISPATCH_ATTEMPTS - 1] =
+	[Duration::from_millis(250), Duration::from_secs(1)];
+
+/// One refresh dispatch under the S4 boundary (ADR 0078 S4). Commits the
+/// `dispatching` marker before each exchange. When the exchange's ledger proves
+/// that no request byte left, returns the marker to `reserved` and dispatches
+/// again after a bounded wait, up to [`REFRESH_DISPATCH_ATTEMPTS`]. Any other
+/// failure keeps the marker and returns the operation error.
+async fn dispatch_refresh<F, Fut>(
+	store: &CredentialStore,
+	refresh_lease: &PersistentRefreshLease,
+	rejected_generation: u64,
+	requested_at: SystemTime,
+	mut exchange: F,
+) -> Result<OAuthTokenSet, RefreshOperationError>
+where
+	F: FnMut() -> Fut,
+	Fut: Future<Output = Result<OAuthTokenSet, OAuthError>>,
+{
+	for attempt in 1..=REFRESH_DISPATCH_ATTEMPTS {
+		store
+			.commit_refresh_dispatch(refresh_lease, rejected_generation, requested_at)
+			.map_err(refresh_store_operation)?;
+		let ledger = omp_oauth::DispatchLedger::new();
+		match ledger.scope(exchange()).await {
+			Ok(tokens) => return Ok(tokens),
+			Err(error) => {
+				if !ledger.proven_unsent() {
+					return Err(refresh_oauth_operation(error));
+				}
+				store
+					.return_refresh_dispatch_to_reserved(refresh_lease, rejected_generation)
+					.map_err(refresh_store_operation)?;
+				if attempt == REFRESH_DISPATCH_ATTEMPTS {
+					return Err(refresh_oauth_operation(error));
+				}
+				time::sleep(REFRESH_DISPATCH_BACKOFF[attempt - 1]).await;
+			},
+		}
+	}
+	unreachable!("the final dispatch attempt returns")
+}
+
 /// Maps an extension refresh callback failure; only a terminal answer the
 /// callback reported carries a code (ADR 0078 Decision 3).
 fn provider_refresh_operation(error: ProviderHookError) -> RefreshOperationError {
@@ -1967,7 +2029,7 @@ mod tests {
 	use parking_lot::Mutex;
 	use tempfile::tempdir;
 	use tokio::{
-		io::{AsyncReadExt as _, AsyncWriteExt as _},
+		io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
 		net::TcpStream,
 	};
 
@@ -2659,6 +2721,1638 @@ mod tests {
 		let debug = format!("{lease:?} {outcome:?} {store:?}");
 		for marker in ["refresh-marker", "new-refresh-marker", "new-access-marker"] {
 			assert!(!debug.contains(marker));
+		}
+	}
+
+	#[tokio::test]
+	async fn refresh_after_a_sent_grant_reports_outcome_unknown_without_resending() {
+		let directory = tempdir().expect("temporary directory");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-unknown-key"), [0x6b; 32]));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				directory.path().join("credentials.sqlite"),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("credential store"),
+		);
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("unknown-account"),
+			principal:  PrincipalId::from("unknown-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let initial = OAuthTokenSet {
+			access_token:      SecretString::from("old-access".to_owned()),
+			refresh_token:     Some(SecretString::from("refresh-once".to_owned())),
+			token_type:        "Bearer".into(),
+			expires_in:        Some(Duration::from_secs(1)),
+			identity_response: SecretString::from("{}".to_owned()),
+			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
+		};
+		// One answer for the first send, which fails retryably. TestHttp panics
+		// on an empty queue, so a second send would fail this test.
+		let http = TestHttp(Mutex::new(VecDeque::from([OAuthHttpResponse {
+			status:  503,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(r#"{"error":"temporarily_unavailable"}"#.to_owned()),
+		}])));
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		let coordinator = RefreshCoordinator::new("oauth-unknown-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let request = || RefreshRequest {
+			account: meta.account.clone(),
+			principal: meta.principal.clone(),
+			rejected: CredentialFreshness {
+				generation:  freshness.generation,
+				issued_at:   Some(issued_at),
+				expires_at:  freshness.expires_at,
+				observed_at: requested_at,
+			},
+			requested_at,
+		};
+		assert!(
+			engine
+				.refresh_persisted(
+					&coordinator,
+					store.clone(),
+					client(),
+					request(),
+					CredentialOrigin::Persistent,
+				)
+				.await
+				.is_err()
+		);
+		let second = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				request(),
+				CredentialOrigin::Persistent,
+			)
+			.await;
+		assert!(matches!(
+			 second,
+			 Err(OAuthCredentialManagerError::Refresh(error))
+				  if matches!(
+						error.kind,
+						crate::account::RefreshErrorKind::OutcomeUnknown { generation: 1 }
+				  )
+		));
+	}
+
+	#[tokio::test]
+	async fn flag_off_refresh_writes_no_marker_and_sends_again() {
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-flag-off-key"), [0x2d; 32]));
+		// Default options: the send marker is off (ADR 0078 S4).
+		let store = Arc::new(CredentialStore::open(&path, keys).expect("credential store"));
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("flag-off-account"),
+			principal:  PrincipalId::from("flag-off-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let initial = OAuthTokenSet {
+			access_token:      SecretString::from("old-access".to_owned()),
+			refresh_token:     Some(SecretString::from("refresh-once".to_owned())),
+			token_type:        "Bearer".into(),
+			expires_in:        Some(Duration::from_secs(1)),
+			identity_response: SecretString::from("{}".to_owned()),
+			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
+		};
+		// Two retryable answers. The second refresh must reach the transport again:
+		// with no marker, nothing refuses it, and an unconsumed answer fails the test.
+		let retryable = || OAuthHttpResponse {
+			status:  503,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(r#"{"error":"temporarily_unavailable"}"#.to_owned()),
+		};
+		let http = TestHttp(Mutex::new(VecDeque::from([retryable(), retryable()])));
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		let coordinator = RefreshCoordinator::new("oauth-flag-off-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let request = || RefreshRequest {
+			account: meta.account.clone(),
+			principal: meta.principal.clone(),
+			rejected: CredentialFreshness {
+				generation:  freshness.generation,
+				issued_at:   Some(issued_at),
+				expires_at:  freshness.expires_at,
+				observed_at: requested_at,
+			},
+			requested_at,
+		};
+		let first = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				request(),
+				CredentialOrigin::Persistent,
+			)
+			.await;
+		assert!(first.is_err(), "the first answer is a retryable failure");
+		let second = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				request(),
+				CredentialOrigin::Persistent,
+			)
+			.await;
+		assert!(
+			matches!(
+				&second,
+				Err(OAuthCredentialManagerError::Refresh(error))
+					if !matches!(error.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"a flag-off store must not refuse the second refresh as outcome unknown"
+		);
+		assert!(http.0.lock().is_empty(), "the second refresh reached the transport");
+		let tables: u64 = rusqlite::Connection::open(&path)
+			.expect("inspect store")
+			.query_row(
+				"SELECT COUNT(*) FROM sqlite_master WHERE name = 'refresh_send_markers'",
+				[],
+				|row| row.get(0),
+			)
+			.expect("table count");
+		assert_eq!(tables, 0, "a flag-off refresh creates no marker table");
+	}
+
+	/// One scripted exchange. `Unsent` fails the way a refused connection does
+	/// and records the proof inside the exchange's own poll, under the ledger
+	/// scope. `Silent` fails and records nothing; `Started` records that an
+	/// exchange began and fails without proof.
+	#[derive(Clone, Copy)]
+	enum Exchange {
+		Unsent,
+		Silent,
+		Started,
+		Token,
+	}
+
+	struct ScriptedDispatch {
+		script:     Mutex<VecDeque<Exchange>>,
+		dispatches: Mutex<u32>,
+	}
+
+	impl ScriptedDispatch {
+		fn new(script: Vec<Exchange>) -> Self {
+			Self { script: Mutex::new(script.into()), dispatches: Mutex::new(0) }
+		}
+
+		fn dispatches(&self) -> u32 {
+			*self.dispatches.lock()
+		}
+	}
+
+	impl OAuthHttpClient for ScriptedDispatch {
+		fn execute(
+			&self,
+			_request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			*self.dispatches.lock() += 1;
+			let step = self.script.lock().pop_front().unwrap_or(Exchange::Silent);
+			async move {
+				match step {
+					Exchange::Unsent => {
+						omp_oauth::note_exchange_started();
+						omp_oauth::note_exchange_unsent();
+						Err(OAuthTransportError)
+					},
+					Exchange::Silent => Err(OAuthTransportError),
+					Exchange::Started => {
+						omp_oauth::note_exchange_started();
+						Err(OAuthTransportError)
+					},
+					Exchange::Token => Ok(OAuthHttpResponse {
+						status:  200,
+						headers: HeaderMap::new(),
+						body:    SecretString::from(
+							r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#
+								.to_owned(),
+						),
+					}),
+				}
+			}
+			.boxed()
+		}
+	}
+
+	/// A flag-on store holding one persisted login, and the refresh request that
+	/// rejects its generation.
+	fn dispatch_fixture(
+		account: &'static str,
+		key: [u8; 32],
+	) -> (tempfile::TempDir, Arc<CredentialStore>, LeaseMeta, CredentialFreshness, SystemTime) {
+		let directory = tempdir().expect("temporary directory");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new(account), key));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				directory.path().join("credentials.sqlite"),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("credential store"),
+		);
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from(account),
+			principal:  PrincipalId::from("dispatch-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let initial = sentinel_tokens();
+		let persist_http = CountingHttp::scripted(Vec::new());
+		let persist_clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&persist_http, &persist_clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, initial, &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		(directory, store, meta, freshness, issued_at)
+	}
+
+	fn dispatch_coordinator(owner: &str) -> RefreshCoordinator {
+		RefreshCoordinator::new(owner, RefreshPolicy::default()).expect("coordinator")
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_dispatch_proven_unsent_is_redispatched_after_backoff_until_it_succeeds() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("dispatch-retry-account", [0x4d; 32]);
+		let http = ScriptedDispatch::new(vec![Exchange::Unsent, Exchange::Unsent, Exchange::Token]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let started = tokio::time::Instant::now();
+		let outcome = engine
+			.refresh_persisted(
+				&dispatch_coordinator("dispatch-retry-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect("the third dispatch succeeds");
+		assert_eq!(http.dispatches(), 3, "two proven-unsent dispatches are retried");
+		assert!(
+			started.elapsed() >= Duration::from_millis(1250),
+			"the waits are 250 ms before the second dispatch and 1 s before the third"
+		);
+		assert_eq!(outcome.result.freshness.generation, freshness.generation + 1);
+		assert!(!store.refresh_blocked(&meta.account).expect("blocked read"));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn exhausted_unsent_dispatches_return_the_marker_to_reserved_and_do_not_block() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("dispatch-exhausted-account", [0x4e; 32]);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let unsent =
+			ScriptedDispatch::new(vec![Exchange::Unsent, Exchange::Unsent, Exchange::Unsent]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&unsent, &clock, FixedEntropy);
+		let error = engine
+			.refresh_persisted(
+				&dispatch_coordinator("dispatch-exhausted-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("three proven-unsent dispatches fail");
+		assert_eq!(unsent.dispatches(), 3);
+		assert!(
+			matches!(
+				&error,
+				OAuthCredentialManagerError::Refresh(refresh)
+					if !matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"{error:?}"
+		);
+		assert!(
+			!store.refresh_blocked(&meta.account).expect("blocked read"),
+			"a reserved marker never blocks"
+		);
+		// The next refresh starts over and may now succeed.
+		let next = ScriptedDispatch::new(vec![Exchange::Token]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&next, &clock, FixedEntropy);
+		let outcome = engine
+			.refresh_persisted(
+				&dispatch_coordinator("dispatch-exhausted-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect("the next refresh dispatches");
+		assert_eq!(next.dispatches(), 1);
+		assert_eq!(outcome.result.freshness.generation, freshness.generation + 1);
+	}
+
+	#[tokio::test]
+	async fn a_failure_the_ledger_cannot_prove_is_dispatched_once_and_keeps_the_marker() {
+		for (account, key, exchange) in [
+			("unproven-silent-account", [0x4f; 32], Exchange::Silent),
+			("unproven-started-account", [0x50; 32], Exchange::Started),
+		] {
+			let (_directory, store, meta, freshness, issued_at) = dispatch_fixture(account, key);
+			let requested_at = issued_at + Duration::from_secs(2);
+			let http = ScriptedDispatch::new(vec![exchange]);
+			let clock = TestClock(issued_at);
+			let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+			let error = engine
+				.refresh_persisted(
+					&dispatch_coordinator("unproven-owner"),
+					store.clone(),
+					client(),
+					sentinel_request(&meta, issued_at, &freshness, requested_at),
+					CredentialOrigin::Persistent,
+				)
+				.await
+				.expect_err("the exchange fails");
+			assert_eq!(http.dispatches(), 1, "{account}: an unproven failure is not retried");
+			assert!(
+				matches!(
+					&error,
+					OAuthCredentialManagerError::Refresh(refresh)
+						if !matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+				),
+				"{account}: {error:?}"
+			);
+			assert!(
+				store.refresh_blocked(&meta.account).expect("blocked read"),
+				"{account}: the dispatching marker stays"
+			);
+			// The next attempt is refused as outcome unknown and sends nothing.
+			let refused = ScriptedDispatch::new(vec![Exchange::Token]);
+			let clock = TestClock(issued_at);
+			let engine = OAuthEngine::with_entropy(&refused, &clock, FixedEntropy);
+			let again = engine
+				.refresh_persisted(
+					&dispatch_coordinator("unproven-owner"),
+					store.clone(),
+					client(),
+					sentinel_request(&meta, issued_at, &freshness, requested_at),
+					CredentialOrigin::Persistent,
+				)
+				.await
+				.expect_err("the dispatching marker refuses the send");
+			assert_eq!(refused.dispatches(), 0, "{account}: the refusal sent nothing");
+			assert!(
+				matches!(
+					&again,
+					OAuthCredentialManagerError::Refresh(refresh)
+						if matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+				),
+				"{account}: {again:?}"
+			);
+		}
+	}
+
+	/// A refresh that fails cleanly releases its lease, but the marker it wrote
+	/// stays: the grant may have left. The failure is a 503, which no ledger can
+	/// prove unsent. A peer then sends nothing; both counts are taken in the
+	/// stub where requests arrive.
+	#[tokio::test]
+	async fn marker_survives_clean_failed_release() {
+		let (directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("clean-release-account", [0x72; 32]);
+		let path = directory.path().join("credentials.sqlite");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let endpoint = CountingHttp::scripted(vec![Ok(OAuthHttpResponse {
+			status:  503,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(r#"{"error":"temporarily_unavailable"}"#.to_owned()),
+		})]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&endpoint, &clock, FixedEntropy);
+		let failed = engine
+			.refresh_persisted(
+				&dispatch_coordinator("failing-owner"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("the 503 fails the refresh");
+		assert!(
+			matches!(
+				&failed,
+				OAuthCredentialManagerError::Refresh(refresh)
+					if !matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"{failed:?}"
+		);
+		assert_eq!(endpoint.count(), 1, "the endpoint saw the grant once");
+		let inspect = rusqlite::Connection::open(&path).expect("inspect store");
+		let leases: u64 = inspect
+			.query_row(
+				"SELECT COUNT(*) FROM leases WHERE account_id = ?1",
+				[meta.account.as_str()],
+				|row| row.get(0),
+			)
+			.expect("lease rows");
+		assert_eq!(leases, 0, "the failed refresh released its lease");
+		let state: String = inspect
+			.query_row(
+				"SELECT state FROM refresh_send_markers WHERE account_id = ?1",
+				[meta.account.as_str()],
+				|row| row.get(0),
+			)
+			.expect("the marker row");
+		assert_eq!(state, "dispatching", "the clean release leaves the marker");
+		assert!(store.refresh_blocked(&meta.account).expect("blocked read"));
+		// A peer finds no lease to wait for, is refused, and sends nothing.
+		let peer_endpoint = CountingHttp::scripted(vec![Ok(OAuthHttpResponse {
+			status:  200,
+			headers: HeaderMap::new(),
+			body:    SecretString::from(
+				r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#
+					.to_owned(),
+			),
+		})]);
+		let peer_clock = TestClock(issued_at);
+		let peer_engine = OAuthEngine::with_entropy(&peer_endpoint, &peer_clock, FixedEntropy);
+		let refused = peer_engine
+			.refresh_persisted(
+				&dispatch_coordinator("surviving-peer"),
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("the marker refuses the peer");
+		assert_eq!(peer_endpoint.count(), 0, "the peer sent nothing");
+		assert!(
+			matches!(
+				&refused,
+				OAuthCredentialManagerError::Refresh(refresh)
+					if matches!(refresh.kind, crate::account::RefreshErrorKind::OutcomeUnknown { .. })
+			),
+			"{refused:?}"
+		);
+	}
+
+	/// How the token endpoint treats one request.
+	#[derive(Clone, Copy)]
+	enum Provider {
+		/// The connection stalls before any byte of the request reaches the
+		/// endpoint.
+		StallBeforeDelivery,
+		/// The endpoint receives the request and consumes the token, then the
+		/// connection stalls before the answer returns.
+		StallAfterDelivery,
+		/// The endpoint consumes the token and answers with a fresh token set.
+		Grant,
+		/// As `Grant`, after a pause that keeps the exchange in flight.
+		SlowGrant(Duration),
+	}
+
+	/// A token endpoint with single-use rotating refresh tokens. Every count is
+	/// taken where a request is handled, never in the code under test.
+	struct RotatingProvider {
+		script:  Mutex<VecDeque<Provider>>,
+		state:   Mutex<ProviderState>,
+		stalled: tokio::sync::Notify,
+	}
+
+	#[derive(Default)]
+	struct ProviderState {
+		/// Requests the transport handed over, whether or not any byte arrived.
+		attempts:  u32,
+		/// Refresh tokens that reached the endpoint, in order.
+		presented: Vec<String>,
+		/// Fresh token sets answered.
+		grants:    u32,
+	}
+
+	impl RotatingProvider {
+		fn scripted(script: Vec<Provider>) -> Self {
+			Self {
+				script:  Mutex::new(script.into()),
+				state:   Mutex::new(ProviderState::default()),
+				stalled: tokio::sync::Notify::new(),
+			}
+		}
+
+		fn attempts(&self) -> u32 {
+			self.state.lock().attempts
+		}
+
+		fn presented(&self) -> Vec<String> {
+			self.state.lock().presented.clone()
+		}
+
+		fn grants(&self) -> u32 {
+			self.state.lock().grants
+		}
+
+		/// Presentations of a refresh token the endpoint had already consumed.
+		fn reuses(&self) -> usize {
+			let state = self.state.lock();
+			let distinct: std::collections::HashSet<&String> = state.presented.iter().collect();
+			state.presented.len() - distinct.len()
+		}
+
+		/// Records a token reaching the endpoint; true when it was consumed
+		/// before.
+		fn receive(&self, token: String) -> bool {
+			let mut state = self.state.lock();
+			let reused = state.presented.contains(&token);
+			state.presented.push(token);
+			reused
+		}
+
+		fn respond(&self, token: String) -> OAuthHttpResponse {
+			if self.receive(token) {
+				return OAuthHttpResponse {
+					status:  400,
+					headers: HeaderMap::new(),
+					body:    SecretString::from(r#"{"error":"invalid_grant"}"#.to_owned()),
+				};
+			}
+			let mut state = self.state.lock();
+			state.grants += 1;
+			let n = state.grants;
+			OAuthHttpResponse {
+				status:  200,
+				headers: HeaderMap::new(),
+				body:    SecretString::from(format!(
+					r#"{{"access_token":"access-{n}","refresh_token":"refresh-{n}","expires_in":3600}}"#
+				)),
+			}
+		}
+
+		/// Handles one request that presents `token`.
+		async fn answer(&self, token: String) -> Result<OAuthHttpResponse, OAuthTransportError> {
+			self.state.lock().attempts += 1;
+			let step = self.script.lock().pop_front();
+			match step {
+				Some(Provider::StallBeforeDelivery) => {
+					self.stalled.notify_one();
+					std::future::pending().await
+				},
+				Some(Provider::StallAfterDelivery) => {
+					self.receive(token);
+					self.stalled.notify_one();
+					std::future::pending().await
+				},
+				Some(Provider::Grant) => Ok(self.respond(token)),
+				Some(Provider::SlowGrant(pause)) => {
+					tokio::time::sleep(pause).await;
+					Ok(self.respond(token))
+				},
+				// Past the script the endpoint receives the token and fails.
+				None => {
+					self.receive(token);
+					Err(OAuthTransportError)
+				},
+			}
+		}
+	}
+
+	/// The refresh token a token request presents.
+	fn presented_refresh_token(body: &str) -> String {
+		body
+			.split('&')
+			.find_map(|field| field.strip_prefix("refresh_token="))
+			.unwrap_or_default()
+			.to_owned()
+	}
+
+	impl OAuthHttpClient for RotatingProvider {
+		fn execute(
+			&self,
+			request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			let (_, _, _, body) = request.into_parts();
+			let token = presented_refresh_token(
+				&body
+					.map(|body| body.expose_secret().to_owned())
+					.unwrap_or_default(),
+			);
+			async move { self.answer(token).await }.boxed()
+		}
+	}
+
+	/// One process's refresh of the fixture account.
+	async fn refresh_as<C: OAuthHttpClient>(
+		http: &C,
+		owner: &str,
+		store: &Arc<CredentialStore>,
+		meta: &LeaseMeta,
+		freshness: &CredentialFreshness,
+		issued_at: SystemTime,
+		requested_at: SystemTime,
+	) -> Result<crate::account::RefreshOutcome, OAuthCredentialManagerError> {
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(http, &clock, FixedEntropy);
+		engine
+			.refresh_persisted(
+				&dispatch_coordinator(owner),
+				store.clone(),
+				client(),
+				sentinel_request(meta, issued_at, freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+	}
+
+	/// Runs `work` until the endpoint stalls it, then drops it: the process died
+	/// at that instant. Nothing it wrote is undone and its lease is not
+	/// released.
+	async fn crash_at_stall<T>(provider: &RotatingProvider, work: impl Future<Output = T>) {
+		let mut work = std::pin::pin!(work);
+		tokio::select! {
+			_ = &mut work => panic!("the refresh finished before the endpoint stalled it"),
+			() = provider.stalled.notified() => {},
+		}
+	}
+
+	/// The stored generation named by an unknown-outcome refusal.
+	fn unknown_outcome_generation(
+		result: Result<crate::account::RefreshOutcome, OAuthCredentialManagerError>,
+	) -> u64 {
+		match result {
+			Err(OAuthCredentialManagerError::Refresh(error)) => match error.kind {
+				crate::account::RefreshErrorKind::OutcomeUnknown { generation } => generation,
+				other => panic!("expected an unknown outcome, got {other:?}"),
+			},
+			other => panic!("expected an unknown outcome, got {other:?}"),
+		}
+	}
+
+	/// Crash point 1a (ADR 0078 S4): the leader took the lease and wrote
+	/// `reserved`, then died before committing `dispatching`. Nothing reached a
+	/// transport, so the stored token is unspent and a peer refreshes exactly
+	/// once.
+	#[tokio::test]
+	async fn crash_before_dispatch_peer_refreshes_once_after_lease_expiry() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("crash-before-dispatch-account", [0x61; 32]);
+		let crashed_at = issued_at + Duration::from_secs(2);
+		let leader = store
+			.try_acquire_refresh_lease(
+				&meta.account,
+				"crashed-leader",
+				crashed_at,
+				Duration::from_secs(30),
+				freshness.generation,
+			)
+			.expect("the leader's lease");
+		assert!(
+			matches!(leader, crate::auth::store::RefreshAcquireOutcome::Acquired(_)),
+			"the leader holds the lease"
+		);
+		assert!(
+			!store.refresh_blocked(&meta.account).expect("blocked read"),
+			"reserved never blocks"
+		);
+		let provider = RotatingProvider::scripted(vec![Provider::Grant]);
+		let outcome = refresh_as(
+			&provider,
+			"surviving-peer",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			crashed_at + Duration::from_secs(31),
+		)
+		.await
+		.expect("the peer refreshes once the lease has lapsed");
+		assert_eq!(outcome.result.freshness.generation, freshness.generation + 1);
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "one grant, for the stored token");
+		assert_eq!((provider.attempts(), provider.grants(), provider.reuses()), (1, 1, 0));
+		assert!(!store.refresh_blocked(&meta.account).expect("blocked read"));
+	}
+
+	/// Crash point 1b: the leader committed `dispatching` and handed its request
+	/// to the transport, then died before a byte reached the endpoint. Dispatch
+	/// cannot be ruled out, so the marker refuses a peer and the endpoint sees
+	/// nothing.
+	#[tokio::test]
+	async fn crash_after_dispatch_commit_before_send_refuses_with_unknown_outcome() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("crash-after-commit-account", [0x62; 32]);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let provider = RotatingProvider::scripted(vec![Provider::StallBeforeDelivery]);
+		crash_at_stall(
+			&provider,
+			refresh_as(
+				&provider,
+				"crashed-leader",
+				&store,
+				&meta,
+				&freshness,
+				issued_at,
+				requested_at,
+			),
+		)
+		.await;
+		assert_eq!(provider.attempts(), 1, "the leader's request reached the transport");
+		assert!(provider.presented().is_empty(), "no byte reached the endpoint");
+		assert!(store.refresh_blocked(&meta.account).expect("blocked read"), "dispatching blocks");
+		let refused = refresh_as(
+			&provider,
+			"surviving-peer",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			requested_at + Duration::from_secs(31),
+		)
+		.await;
+		assert_eq!(unknown_outcome_generation(refused), freshness.generation);
+		assert_eq!(provider.attempts(), 1, "the refused peer sent nothing");
+		assert!(provider.presented().is_empty());
+	}
+
+	/// Crash point 2: the endpoint consumed the token and the leader died before
+	/// it stored the answer. The stored token is spent, so no later attempt may
+	/// present it again, and each one reports the unknown outcome.
+	#[tokio::test]
+	async fn crash_after_send_before_write_sends_no_second_grant_and_reports_unknown_outcome() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("crash-after-send-account", [0x63; 32]);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let provider = RotatingProvider::scripted(vec![Provider::StallAfterDelivery]);
+		crash_at_stall(
+			&provider,
+			refresh_as(
+				&provider,
+				"crashed-leader",
+				&store,
+				&meta,
+				&freshness,
+				issued_at,
+				requested_at,
+			),
+		)
+		.await;
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "the endpoint consumed the token");
+		for attempt in 1..=3_u64 {
+			let refused = refresh_as(
+				&provider,
+				"surviving-peer",
+				&store,
+				&meta,
+				&freshness,
+				issued_at,
+				requested_at + Duration::from_secs(30 + attempt),
+			)
+			.await;
+			assert_eq!(unknown_outcome_generation(refused), freshness.generation, "attempt {attempt}");
+		}
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "one grant across every attempt");
+		assert_eq!((provider.attempts(), provider.reuses()), (1, 0));
+		assert!(store.refresh_blocked(&meta.account).expect("blocked read"));
+	}
+
+	/// Crash point 3: the new generation is stored and the leader died before it
+	/// released its lease. The lease it left is taken again for the dead owner,
+	/// as the crash leaves it. A peer inside the window adopts the stored
+	/// generation; a peer after expiry stops at the generation check. Neither
+	/// sends.
+	#[tokio::test]
+	async fn crash_after_write_before_release_peer_adopts_new_generation_without_a_grant() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("crash-after-write-account", [0x64; 32]);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let provider = RotatingProvider::scripted(vec![Provider::Grant]);
+		let stored_generation = freshness.generation + 1;
+		let leader = refresh_as(
+			&provider,
+			"crashed-leader",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			requested_at,
+		)
+		.await
+		.expect("the leader refreshes");
+		assert_eq!(leader.result.freshness.generation, stored_generation);
+		let dead_lease = store
+			.try_acquire_refresh_lease(
+				&meta.account,
+				"crashed-leader",
+				requested_at,
+				Duration::from_secs(30),
+				freshness.generation,
+			)
+			.expect("the dead owner's lease");
+		assert!(matches!(dead_lease, crate::auth::store::RefreshAcquireOutcome::Acquired(_)));
+		assert!(!store.refresh_blocked(&meta.account).expect("blocked read"));
+		let adopted = refresh_as(
+			&provider,
+			"peer-in-window",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			requested_at + Duration::from_secs(5),
+		)
+		.await
+		.expect("the peer adopts the stored generation");
+		assert_eq!(adopted.result.freshness.generation, stored_generation);
+		let late = refresh_as(
+			&provider,
+			"peer-after-expiry",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			requested_at + Duration::from_secs(31),
+		)
+		.await;
+		assert!(
+			matches!(
+				&late,
+				Err(OAuthCredentialManagerError::Refresh(error))
+					if matches!(&error.kind, crate::account::RefreshErrorKind::Operation(operation)
+						if operation.code.as_str() == "generation-changed")
+			),
+			"{late:?}"
+		);
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "the leader's grant is the only one");
+		assert_eq!((provider.attempts(), provider.reuses()), (1, 0));
+		let stored = store
+			.metadata(&meta.account)
+			.expect("metadata read")
+			.expect("the account exists");
+		assert_eq!(stored.generation, stored_generation);
+	}
+
+	/// The lease lapses while the grant is outstanding. The lease was taken at
+	/// the simulated instant `requested_at`, and the first renewal reads the
+	/// real clock, so it finds the row lapsed and reports `LeaseLost`: the
+	/// state a holder that stalled past its TTL meets. The grant may already
+	/// have left, so the marker stays and the next attempt is refused.
+	#[tokio::test(start_paused = true)]
+	async fn lease_lost_after_send_leaves_marker() {
+		let (_directory, store, meta, freshness, issued_at) =
+			dispatch_fixture("lease-lost-account", [0x65; 32]);
+		let requested_at = issued_at + Duration::from_secs(2);
+		let provider = RotatingProvider::scripted(vec![Provider::StallAfterDelivery]);
+		let lost = refresh_as(
+			&provider,
+			"stalled-leader",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			requested_at,
+		)
+		.await;
+		assert!(
+			matches!(
+				&lost,
+				Err(OAuthCredentialManagerError::Refresh(error))
+					if matches!(error.kind, crate::account::RefreshErrorKind::LeaseLost)
+			),
+			"{lost:?}"
+		);
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "the grant had been sent");
+		assert!(store.refresh_blocked(&meta.account).expect("blocked read"), "the marker stays");
+		let refused = refresh_as(
+			&provider,
+			"surviving-peer",
+			&store,
+			&meta,
+			&freshness,
+			issued_at,
+			requested_at + Duration::from_secs(31),
+		)
+		.await;
+		assert_eq!(unknown_outcome_generation(refused), freshness.generation);
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "no second grant");
+		assert_eq!(provider.attempts(), 1);
+	}
+
+	const TWO_PROCESS_ACCOUNT: &str = "two-process-account";
+	const TWO_PROCESS_KEY: [u8; 32] = [0x77; 32];
+
+	/// The client side of the loopback token endpoint: the request body goes out
+	/// as one line, and the answer comes back as `<status> <body>` on one line.
+	struct LoopbackProvider {
+		port: u16,
+	}
+
+	impl OAuthHttpClient for LoopbackProvider {
+		fn execute(
+			&self,
+			request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			let (_, _, _, body) = request.into_parts();
+			let body = body
+				.map(|body| body.expose_secret().to_owned())
+				.unwrap_or_default();
+			async move {
+				let mut stream = TcpStream::connect(("127.0.0.1", self.port))
+					.await
+					.map_err(|_| OAuthTransportError)?;
+				stream
+					.write_all(format!("{body}\n").as_bytes())
+					.await
+					.map_err(|_| OAuthTransportError)?;
+				let mut answer = String::new();
+				BufReader::new(stream)
+					.read_line(&mut answer)
+					.await
+					.map_err(|_| OAuthTransportError)?;
+				let (status, body) = answer
+					.trim_end()
+					.split_once(' ')
+					.ok_or(OAuthTransportError)?;
+				Ok(OAuthHttpResponse {
+					status:  status.parse().map_err(|_| OAuthTransportError)?,
+					headers: HeaderMap::new(),
+					body:    SecretString::from(body.to_owned()),
+				})
+			}
+			.boxed()
+		}
+	}
+
+	/// Serves `provider` on `listener`. Each connection carries one request line
+	/// and gets one answer line; an answer the script stalls keeps its
+	/// connection open.
+	fn serve_loopback(
+		provider: Arc<RotatingProvider>,
+		listener: tokio::net::TcpListener,
+	) -> tokio::task::JoinHandle<()> {
+		tokio::spawn(async move {
+			while let Ok((stream, _)) = listener.accept().await {
+				let provider = Arc::clone(&provider);
+				tokio::spawn(async move {
+					let (read, mut write) = stream.into_split();
+					let mut line = String::new();
+					if BufReader::new(read).read_line(&mut line).await.is_err() {
+						return;
+					}
+					if let Ok(response) = provider
+						.answer(presented_refresh_token(line.trim_end()))
+						.await
+					{
+						let answer = format!("{} {}\n", response.status, response.body.expose_secret());
+						let _ = write.write_all(answer.as_bytes()).await;
+					}
+				});
+			}
+		})
+	}
+
+	/// What one child process of a two-process test is asked to do. The child is
+	/// this test binary, started again to run one test; it reads these values
+	/// from the environment.
+	struct ChildPlan {
+		test:         String,
+		db:           std::path::PathBuf,
+		port:         u16,
+		issued_at:    SystemTime,
+		generation:   u64,
+		expires_at:   SystemTime,
+		requested_at: SystemTime,
+		start_at:     SystemTime,
+	}
+
+	/// A child process, killed when its guard drops so a failed test leaves
+	/// none.
+	struct ChildGuard(std::process::Child);
+
+	impl Drop for ChildGuard {
+		fn drop(&mut self) {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+
+	fn millis_text(time: SystemTime) -> String {
+		time
+			.duration_since(SystemTime::UNIX_EPOCH)
+			.expect("after the epoch")
+			.as_millis()
+			.to_string()
+	}
+
+	impl ChildPlan {
+		fn spawn(&self, out: &std::path::Path) -> ChildGuard {
+			let child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+				.args([self.test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+				.env("OMP_S4_OUT", out)
+				.env("OMP_S4_DB", &self.db)
+				.env("OMP_S4_PORT", self.port.to_string())
+				.env("OMP_S4_GENERATION", self.generation.to_string())
+				.env("OMP_S4_ISSUED_MS", millis_text(self.issued_at))
+				.env("OMP_S4_EXPIRES_MS", millis_text(self.expires_at))
+				.env("OMP_S4_REQUESTED_MS", millis_text(self.requested_at))
+				.env("OMP_S4_START_MS", millis_text(self.start_at))
+				.stdin(std::process::Stdio::null())
+				.spawn()
+				.expect("start the child process");
+			ChildGuard(child)
+		}
+	}
+
+	/// The libtest name of the test `test` in this module.
+	fn two_process_test_name(test: &str) -> String {
+		let module = module_path!();
+		let relative = module.split_once("::").map_or(module, |(_, rest)| rest);
+		format!("{relative}::{test}")
+	}
+
+	async fn wait_for_child(child: &mut ChildGuard) -> std::process::ExitStatus {
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		loop {
+			if let Some(status) = child.0.try_wait().expect("poll the child process") {
+				return status;
+			}
+			assert!(tokio::time::Instant::now() < deadline, "a child process did not exit in time");
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	}
+
+	/// Child side of the two-process tests. Without `OMP_S4_OUT` it returns at
+	/// once, so the parent test runs as usual. With it, the process refreshes
+	/// the shared account, writes how it ended and exits.
+	async fn run_as_two_process_child() {
+		let Some(out) = std::env::var_os("OMP_S4_OUT") else {
+			return;
+		};
+		let var = |name: &str| {
+			std::env::var(name).unwrap_or_else(|_| panic!("{name} is set by the parent test"))
+		};
+		let instant = |name: &str| {
+			let millis: u64 = var(name)
+				.parse()
+				.unwrap_or_else(|_| panic!("{name} is a number"));
+			SystemTime::UNIX_EPOCH + Duration::from_millis(millis)
+		};
+		let issued_at = instant("OMP_S4_ISSUED_MS");
+		let requested_at = instant("OMP_S4_REQUESTED_MS");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new(TWO_PROCESS_ACCOUNT), TWO_PROCESS_KEY));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				std::path::PathBuf::from(var("OMP_S4_DB")),
+				keys,
+				crate::auth::StoreOptions { refresh_send_marker: true },
+			)
+			.expect("the child opens the shared store"),
+		);
+		let meta = LeaseMeta {
+			account:    AccountId::from(TWO_PROCESS_ACCOUNT),
+			principal:  PrincipalId::from("dispatch-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		let freshness = CredentialFreshness {
+			generation:  var("OMP_S4_GENERATION")
+				.parse()
+				.expect("the generation is a number"),
+			issued_at:   Some(issued_at),
+			expires_at:  Some(instant("OMP_S4_EXPIRES_MS")),
+			observed_at: issued_at,
+		};
+		if let Ok(wait) = instant("OMP_S4_START_MS").duration_since(SystemTime::now()) {
+			tokio::time::sleep(wait).await;
+		}
+		let provider =
+			LoopbackProvider { port: var("OMP_S4_PORT").parse().expect("the port is a number") };
+		let owner = format!("process-{}", std::process::id());
+		let outcome =
+			refresh_as(&provider, &owner, &store, &meta, &freshness, issued_at, requested_at).await;
+		let line = match outcome {
+			Ok(outcome) if outcome.result.freshness.issued_at.is_some() => {
+				format!("refreshed:{}", outcome.result.freshness.generation)
+			},
+			Ok(outcome) => format!("adopted:{}", outcome.result.freshness.generation),
+			Err(OAuthCredentialManagerError::Refresh(error)) => match error.kind {
+				crate::account::RefreshErrorKind::OutcomeUnknown { generation } => {
+					format!("unknown:{generation}")
+				},
+				crate::account::RefreshErrorKind::Operation(operation)
+					if operation.code.as_str() == "generation-changed" =>
+				{
+					"adopted-late".to_owned()
+				},
+				other => format!("error:{other:?}"),
+			},
+			Err(other) => format!("error:{other:?}"),
+		};
+		std::fs::write(out, line).expect("the child writes how it ended");
+		std::process::exit(0);
+	}
+
+	/// Two OS processes contend on one `credentials.db` for one expired account.
+	/// The endpoint, in this process, sees exactly one grant for the stored
+	/// token.
+	#[tokio::test]
+	async fn two_processes_contending_on_one_credentials_db_send_one_grant() {
+		run_as_two_process_child().await;
+		let (directory, store, meta, freshness, issued_at) =
+			dispatch_fixture(TWO_PROCESS_ACCOUNT, TWO_PROCESS_KEY);
+		// The grant stays in flight for 1.5 s, so the second process always arrives
+		// while the first holds the lease.
+		let provider = Arc::new(RotatingProvider::scripted(vec![Provider::SlowGrant(
+			Duration::from_millis(1500),
+		)]));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("a loopback listener");
+		let port = listener.local_addr().expect("the listener address").port();
+		let _server = serve_loopback(Arc::clone(&provider), listener);
+		let start_at = SystemTime::now() + Duration::from_secs(2);
+		let plan = ChildPlan {
+			test: two_process_test_name(
+				"two_processes_contending_on_one_credentials_db_send_one_grant",
+			),
+			db: directory.path().join("credentials.sqlite"),
+			port,
+			issued_at,
+			generation: freshness.generation,
+			expires_at: freshness.expires_at.expect("the login expires"),
+			requested_at: start_at,
+			start_at,
+		};
+		let outputs = [directory.path().join("first.result"), directory.path().join("second.result")];
+		let mut children: Vec<ChildGuard> = outputs.iter().map(|out| plan.spawn(out)).collect();
+		for child in &mut children {
+			assert!(wait_for_child(child).await.success(), "a child process failed");
+		}
+		let results: Vec<String> = outputs
+			.iter()
+			.map(|out| std::fs::read_to_string(out).expect("a finished child wrote its result"))
+			.collect();
+		assert_eq!(
+			results
+				.iter()
+				.filter(|result| result.starts_with("refreshed:"))
+				.count(),
+			1,
+			"exactly one process refreshed: {results:?}"
+		);
+		assert!(
+			results
+				.iter()
+				.all(|result| result.starts_with("refreshed:") || result.starts_with("adopted")),
+			"the other process adopted the stored generation: {results:?}"
+		);
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "one grant, for the stored token");
+		assert_eq!((provider.attempts(), provider.grants(), provider.reuses()), (1, 1, 0));
+		let stored = store
+			.metadata(&meta.account)
+			.expect("metadata read")
+			.expect("the account exists");
+		assert_eq!(stored.generation, freshness.generation + 1);
+		assert!(!store.refresh_blocked(&meta.account).expect("blocked read"));
+	}
+
+	/// A real process is killed with SIGKILL after its grant reached the
+	/// endpoint and before it stored the answer. A second process, once the
+	/// first one's lease has lapsed, is refused, and the endpoint sees no
+	/// second grant.
+	#[tokio::test]
+	async fn a_process_killed_after_its_grant_leaves_the_next_process_refused() {
+		run_as_two_process_child().await;
+		let (directory, store, meta, freshness, issued_at) =
+			dispatch_fixture(TWO_PROCESS_ACCOUNT, TWO_PROCESS_KEY);
+		let provider = Arc::new(RotatingProvider::scripted(vec![Provider::StallAfterDelivery]));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("a loopback listener");
+		let port = listener.local_addr().expect("the listener address").port();
+		let _server = serve_loopback(Arc::clone(&provider), listener);
+		let plan = |requested_at: SystemTime| ChildPlan {
+			test: two_process_test_name(
+				"a_process_killed_after_its_grant_leaves_the_next_process_refused",
+			),
+			db: directory.path().join("credentials.sqlite"),
+			port,
+			issued_at,
+			generation: freshness.generation,
+			expires_at: freshness.expires_at.expect("the login expires"),
+			requested_at,
+			start_at: SystemTime::now(),
+		};
+		let now = SystemTime::now();
+		let first_out = directory.path().join("first.result");
+		let mut first = plan(now).spawn(&first_out);
+		tokio::time::timeout(Duration::from_secs(60), provider.stalled.notified())
+			.await
+			.expect("the first process's grant reaches the endpoint");
+		first.0.kill().expect("kill the first process");
+		assert!(!wait_for_child(&mut first).await.success(), "the first process was killed");
+		assert!(!first_out.exists(), "the killed process wrote nothing");
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "the grant reached the endpoint");
+		// The second process asks once the first one's 30 s lease has lapsed.
+		let second_out = directory.path().join("second.result");
+		let mut second = plan(now + Duration::from_secs(31)).spawn(&second_out);
+		assert!(wait_for_child(&mut second).await.success(), "the second process failed");
+		assert_eq!(
+			std::fs::read_to_string(&second_out).expect("the second process wrote its result"),
+			format!("unknown:{}", freshness.generation)
+		);
+		assert_eq!(provider.presented(), [REFRESH_SENTINEL], "no second grant");
+		assert_eq!((provider.attempts(), provider.reuses()), (1, 0));
+		assert!(store.refresh_blocked(&meta.account).expect("blocked read"));
+	}
+
+	const REFRESH_SENTINEL: &str = "REFRESH-TOKEN-SENTINEL-7f3a";
+	const ACCESS_SENTINEL: &str = "ACCESS-TOKEN-SENTINEL-9c1d";
+	const MARKER_COLUMNS: [&str; 7] =
+		["account_id", "generation", "owner", "epoch", "written_at_ms", "state", "dispatched_at_ms"];
+
+	struct SeenRequest {
+		url:  String,
+		body: String,
+	}
+
+	/// Scripted OAuth transport that counts every request where it arrives.
+	struct CountingHttp {
+		script:   Mutex<VecDeque<Result<OAuthHttpResponse, OAuthTransportError>>>,
+		requests: Mutex<Vec<SeenRequest>>,
+	}
+
+	impl CountingHttp {
+		fn scripted(script: Vec<Result<OAuthHttpResponse, OAuthTransportError>>) -> Self {
+			Self { script: Mutex::new(script.into()), requests: Mutex::new(Vec::new()) }
+		}
+
+		fn count(&self) -> usize {
+			self.requests.lock().len()
+		}
+	}
+
+	impl OAuthHttpClient for CountingHttp {
+		fn execute(
+			&self,
+			request: OAuthHttpRequest,
+		) -> BoxFuture<'_, Result<OAuthHttpResponse, OAuthTransportError>> {
+			let (_, url, _, body) = request.into_parts();
+			self.requests.lock().push(SeenRequest {
+				url:  url.to_string(),
+				body: body
+					.map(|body| body.expose_secret().to_owned())
+					.unwrap_or_default(),
+			});
+			// A send with no scripted answer is still counted, then it fails.
+			let answer = self
+				.script
+				.lock()
+				.pop_front()
+				.unwrap_or(Err(OAuthTransportError));
+			async move { answer }.boxed()
+		}
+	}
+
+	/// Records every tracing span and event field as text.
+	struct CapturedTracing {
+		text: Arc<Mutex<String>>,
+		next: std::sync::atomic::AtomicU64,
+	}
+
+	struct TextVisitor<'a>(&'a mut String);
+
+	impl tracing::field::Visit for TextVisitor<'_> {
+		fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+			use std::fmt::Write as _;
+			let _ = write!(self.0, "{}={value:?} ", field.name());
+		}
+	}
+
+	impl tracing::Subscriber for CapturedTracing {
+		fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+			true
+		}
+
+		fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+			let mut text = self.text.lock();
+			attributes.record(&mut TextVisitor(&mut text));
+			tracing::span::Id::from_u64(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+		}
+
+		fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+			let mut text = self.text.lock();
+			values.record(&mut TextVisitor(&mut text));
+		}
+
+		fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+		fn event(&self, event: &tracing::Event<'_>) {
+			use std::fmt::Write as _;
+			let mut text = self.text.lock();
+			let _ = write!(text, "{} {} ", event.metadata().target(), event.metadata().name());
+			event.record(&mut TextVisitor(&mut text));
+		}
+
+		fn enter(&self, _: &tracing::span::Id) {}
+
+		fn exit(&self, _: &tracing::span::Id) {}
+	}
+
+	/// Captures tracing for the current thread until the guard drops. The
+	/// runtime of a `#[tokio::test]` is single-threaded, so this covers the
+	/// whole operation under test.
+	fn capture_tracing() -> (Arc<Mutex<String>>, tracing::subscriber::DefaultGuard) {
+		let text = Arc::new(Mutex::new(String::new()));
+		let guard = tracing::subscriber::set_default(CapturedTracing {
+			text: Arc::clone(&text),
+			next: std::sync::atomic::AtomicU64::new(1),
+		});
+		// A probe proves the capture is live, so an empty capture means silence.
+		tracing::info!("capture probe");
+		assert!(text.lock().contains("capture probe"), "tracing capture is not live");
+		(text, guard)
+	}
+
+	/// Every spelling of a sentinel a marker could hold: the value, its ends,
+	/// its SHA-256 digest raw and in hex, and a digest prefix.
+	fn sentinel_needles() -> Vec<(String, Vec<u8>)> {
+		use sha2::Digest as _;
+		let mut needles = Vec::new();
+		for sentinel in [REFRESH_SENTINEL, ACCESS_SENTINEL] {
+			let bytes = sentinel.as_bytes();
+			let digest = sha2::Sha256::digest(bytes);
+			let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+			needles.push((format!("{sentinel}"), bytes.to_vec()));
+			needles.push((format!("first 8 bytes of {sentinel}"), bytes[..8].to_vec()));
+			needles.push((format!("last 8 bytes of {sentinel}"), bytes[bytes.len() - 8..].to_vec()));
+			needles.push((format!("raw SHA-256 of {sentinel}"), digest.to_vec()));
+			needles.push((format!("raw SHA-256 prefix of {sentinel}"), digest[..8].to_vec()));
+			needles.push((format!("hex SHA-256 of {sentinel}"), hex.to_lowercase().into_bytes()));
+			needles
+				.push((format!("upper hex SHA-256 of {sentinel}"), hex.to_uppercase().into_bytes()));
+		}
+		needles
+	}
+
+	fn assert_free_of_sentinels(label: &str, haystack: &[u8]) {
+		for (name, needle) in sentinel_needles() {
+			assert!(
+				!haystack
+					.windows(needle.len())
+					.any(|window| window == needle.as_slice()),
+				"{label} contains {name}"
+			);
+		}
+	}
+
+	/// Every row of `refresh_send_markers`, read from the file, one byte string
+	/// per column. The column list is pinned, so a column added later fails
+	/// here instead of escaping the scan.
+	fn marker_table_cells(path: &std::path::Path) -> Vec<Vec<Vec<u8>>> {
+		use rusqlite::types::ValueRef;
+		let connection = rusqlite::Connection::open(path).expect("inspect store");
+		let mut statement = connection
+			.prepare("SELECT * FROM refresh_send_markers")
+			.expect("prepare marker scan");
+		let columns: Vec<String> = statement
+			.column_names()
+			.into_iter()
+			.map(str::to_owned)
+			.collect();
+		assert_eq!(columns, MARKER_COLUMNS, "the marker table changed; review it for token material");
+		statement
+			.query_map([], |row| {
+				(0..columns.len())
+					.map(|index| {
+						Ok(match row.get_ref(index)? {
+							ValueRef::Null => Vec::new(),
+							ValueRef::Integer(value) => value.to_string().into_bytes(),
+							ValueRef::Real(value) => value.to_string().into_bytes(),
+							ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.to_vec(),
+						})
+					})
+					.collect::<rusqlite::Result<Vec<_>>>()
+			})
+			.expect("marker scan")
+			.collect::<rusqlite::Result<Vec<_>>>()
+			.expect("marker rows")
+	}
+
+	fn sentinel_tokens() -> OAuthTokenSet {
+		OAuthTokenSet {
+			access_token:      SecretString::from(ACCESS_SENTINEL.to_owned()),
+			refresh_token:     Some(SecretString::from(REFRESH_SENTINEL.to_owned())),
+			token_type:        "Bearer".into(),
+			expires_in:        Some(Duration::from_secs(1)),
+			identity_response: SecretString::from("{}".to_owned()),
+			project:           None,
+			account_binding:   crate::auth::AccountBinding::Unbound,
+		}
+	}
+
+	fn sentinel_request(
+		meta: &LeaseMeta,
+		issued_at: SystemTime,
+		freshness: &CredentialFreshness,
+		requested_at: SystemTime,
+	) -> RefreshRequest {
+		RefreshRequest {
+			account: meta.account.clone(),
+			principal: meta.principal.clone(),
+			rejected: CredentialFreshness {
+				generation:  freshness.generation,
+				issued_at:   Some(issued_at),
+				expires_at:  freshness.expires_at,
+				observed_at: requested_at,
+			},
+			requested_at,
+		}
+	}
+
+	#[tokio::test]
+	async fn refresh_marker_holds_no_token_material() {
+		let (traced, _tracing) = capture_tracing();
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-sentinel-key"), [0x5c; 32]));
+		let store = Arc::new(
+			CredentialStore::open_with(path.clone(), keys, crate::auth::StoreOptions {
+				refresh_send_marker: true,
+			})
+			.expect("credential store"),
+		);
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("sentinel-account"),
+			principal:  PrincipalId::from("sentinel-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		// The one send is ambiguous: the stub has the request, the caller gets a
+		// transport failure. A second send would be counted and fail the test.
+		let http = CountingHttp::scripted(vec![Err(OAuthTransportError)]);
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, sentinel_tokens(), &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		let coordinator = RefreshCoordinator::new("oauth-sentinel-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(2);
+		let attempt = || {
+			engine.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+		};
+		let first = attempt().await.expect_err("the ambiguous send fails");
+		// The grant left through the stub exactly once, and it is the only place
+		// the stored refresh token was sent.
+		assert_eq!(http.count(), 1, "first attempt");
+		{
+			let seen = http.requests.lock();
+			assert_eq!(seen[0].url, "https://auth.example/token");
+			assert!(seen[0].body.contains(REFRESH_SENTINEL), "the grant carries the stored token");
+			assert!(!seen[0].body.contains(ACCESS_SENTINEL), "a refresh grant has no access token");
+		}
+		let rows = marker_table_cells(&path);
+		assert_eq!(rows.len(), 1, "the sent grant leaves one marker");
+		let second = attempt().await.expect_err("the marker refuses the retry");
+		assert!(
+			matches!(
+				&second,
+				OAuthCredentialManagerError::Refresh(error)
+					if matches!(
+						error.kind,
+						crate::account::RefreshErrorKind::OutcomeUnknown { generation }
+							if generation == freshness.generation
+					)
+			),
+			"{second:?}"
+		);
+		assert_eq!(http.count(), 1, "no request after the marker is in place");
+		for (row, cells) in marker_table_cells(&path).iter().enumerate() {
+			for (column, cell) in cells.iter().enumerate() {
+				assert_free_of_sentinels(
+					&format!("marker row {row} column {}", MARKER_COLUMNS[column]),
+					cell,
+				);
+			}
+		}
+		for (label, text) in [
+			("first error Display", format!("{first}")),
+			("first error Debug", format!("{first:?}")),
+			("second error Display", format!("{second}")),
+			("second error Debug", format!("{second:?}")),
+			("tracing output", traced.lock().clone()),
+		] {
+			assert_free_of_sentinels(label, text.as_bytes());
+		}
+	}
+
+	#[tokio::test]
+	async fn marker_refusal_sends_no_authenticated_request() {
+		let (traced, _tracing) = capture_tracing();
+		let directory = tempdir().expect("temporary directory");
+		let path = directory.path().join("credentials.sqlite");
+		let keys = Arc::new(HeadlessKeySource::new(KeyId::new("oauth-refusal-key"), [0x3e; 32]));
+		let store = Arc::new(
+			CredentialStore::open_with(path.clone(), keys, crate::auth::StoreOptions {
+				refresh_send_marker: true,
+			})
+			.expect("credential store"),
+		);
+		let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let meta = LeaseMeta {
+			account:    AccountId::from("refusal-account"),
+			principal:  PrincipalId::from("refusal-principal"),
+			generation: 0,
+			expires_at: None,
+		};
+		// Nothing is scripted: every request the stub sees is counted and fails.
+		let http = CountingHttp::scripted(Vec::new());
+		let clock = TestClock(issued_at);
+		let engine = OAuthEngine::with_entropy(&http, &clock, FixedEntropy);
+		let freshness = engine
+			.persist_login(&store, sentinel_tokens(), &meta, CredentialOrigin::Persistent, issued_at)
+			.expect("persist login");
+		// A peer process took the refresh lease, sent its grant and crashed. The
+		// lease has lapsed by the time this process asks, and the marker remains.
+		let peer = match store
+			.try_acquire_refresh_lease(
+				&meta.account,
+				"crashed-peer-owner",
+				issued_at + Duration::from_secs(1),
+				Duration::from_secs(30),
+				freshness.generation,
+			)
+			.expect("crashed peer lease")
+		{
+			crate::auth::store::RefreshAcquireOutcome::Acquired(lease) => lease,
+			other => panic!("the peer acquires the lease: {other:?}"),
+		};
+		// The peer committed the dispatch boundary before its grant left.
+		store
+			.mark_refresh_dispatching(&peer, freshness.generation, issued_at + Duration::from_secs(1))
+			.expect("peer dispatch commit");
+		let before = marker_table_cells(&path);
+		assert_eq!(before.len(), 1, "the peer's acquisition wrote the marker");
+		assert_eq!(before[0][2], b"crashed-peer-owner");
+		let coordinator = RefreshCoordinator::new("oauth-refusal-owner", RefreshPolicy::default())
+			.expect("coordinator");
+		let requested_at = issued_at + Duration::from_secs(120);
+		let error = engine
+			.refresh_persisted(
+				&coordinator,
+				store.clone(),
+				client(),
+				sentinel_request(&meta, issued_at, &freshness, requested_at),
+				CredentialOrigin::Persistent,
+			)
+			.await
+			.expect_err("an unresolved marker refuses the acquisition");
+		assert!(
+			matches!(
+				&error,
+				OAuthCredentialManagerError::Refresh(refusal)
+					if matches!(
+						refusal.kind,
+						crate::account::RefreshErrorKind::OutcomeUnknown { generation }
+							if generation == freshness.generation
+					)
+			),
+			"{error:?}"
+		);
+		// Counted at the stub: no request of any kind, so none with credentials.
+		assert_eq!(http.count(), 0, "the refusal sent a request");
+		assert_eq!(marker_table_cells(&path), before, "the refusal changed the marker");
+		for (label, text) in [
+			("refusal Display", format!("{error}")),
+			("refusal Debug", format!("{error:?}")),
+			("tracing output", traced.lock().clone()),
+		] {
+			assert_free_of_sentinels(label, text.as_bytes());
 		}
 	}
 
