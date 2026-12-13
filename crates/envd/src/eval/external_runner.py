@@ -370,14 +370,33 @@ def _done(run_id: int, outcome: str, started: float) -> None:
     })
 
 
+def _validate_init(init: dict, getppid=os.getppid) -> None:
+    """Checks the host-declared identity of this child before it starts.
+
+    A child the host launched through a sandbox launcher sends `wrapped: true`.
+    The launcher may have moved it into its own PID namespace, so `getppid` is
+    not the host there: the child then accepts the host's `parent_pid` and relies
+    on the token and the inherited pipes. An unwrapped child must have the host
+    as its real parent.
+    """
+    parent_pid = init.get("parent_pid")
+    if not isinstance(parent_pid, int) or parent_pid <= 1:
+        raise RuntimeError("eval child parent identity is invalid")
+    if init.get("wrapped") is True:
+        token = init.get("token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("eval child token is invalid")
+        return
+    if getppid() != parent_pid:
+        raise RuntimeError("eval child parent identity is invalid")
+
+
 def main() -> None:
     global _active_run, _next_request, _token
     init = _read()
     if init is None or init.get("kind") != "init":
         raise RuntimeError("Init must be the first eval child frame")
-    parent_pid = init.get("parent_pid")
-    if not isinstance(parent_pid, int) or parent_pid <= 1 or os.getppid() != parent_pid:
-        raise RuntimeError("eval child parent identity is invalid")
+    _validate_init(init)
     _token = init["token"]
     _next_request = 1
     namespace = {

@@ -198,10 +198,15 @@ pub(crate) enum SandboxConsumer {
 	/// A shell session. Each command attempt holds a broker capability token,
 	/// so a scoped network starts the session's egress broker.
 	Session,
-	/// An eval worker or a detached process. Neither ever holds an attempt
-	/// token, so the broker would refuse every request it made: a scoped
-	/// network compiles as disabled and starts no broker.
+	/// An eval worker. It never holds an attempt token, so the broker would
+	/// refuse every request it made: a scoped network compiles as disabled and
+	/// starts no broker.
 	Child,
+	/// A named or detached process. Like a child it never holds an attempt
+	/// token, so a scoped network compiles as disabled and starts no broker;
+	/// unlike a child it is refused up front on a host that refuses the scoped
+	/// relay, as a session is.
+	Detached,
 	/// A construction probe. Nothing runs under it, so a scoped network
 	/// compiles without starting a broker.
 	Probe,
@@ -394,6 +399,18 @@ impl ExecSandbox {
 			};
 		}
 		let runner = Runner::native_command()?;
+		if matches!(requested, NetworkConfinement::Scoped)
+			&& matches!(
+				network,
+				NetworkSource::Fresh(SandboxConsumer::Session | SandboxConsumer::Detached)
+			) {
+			// A scoped network relays through a loopback step inside a new network
+			// namespace. A host that refuses that step refuses every session and every
+			// named or detached process that asks for it up front, with the cause,
+			// rather than launching and failing. An eval worker and a probe are not
+			// gated here: a worker runs with its network disabled and a probe runs nothing.
+			omp_sandbox::scoped_relay_loopback()?;
+		}
 		let network = resolve_network(settings, requested, network, amendment).map_err(|source| {
 			SandboxError::BackendIo {
 				backend: runner.backend(),
@@ -664,6 +681,30 @@ impl ExecSandbox {
 			command.args(self.wrapper.prefix_args()).arg(program);
 		}
 		command
+	}
+
+	/// Whether [`Self::command`] and [`Self::tokio_command`] start the program
+	/// in a new PID namespace, where `getppid` is not the spawning process.
+	///
+	/// Bubblewrap does so with `--unshare-pid` or `--unshare-all`, and gVisor's
+	/// `runsc` always does. Seatbelt's `sandbox-exec` runs the program in place,
+	/// so its real parent stays comparable. Callers that hand the program a
+	/// parent identity must declare this case and only this case.
+	pub(crate) fn wraps_command(&self) -> bool {
+		let Some(launcher) = self.wrapper.launcher() else {
+			return false;
+		};
+		let name = std::path::Path::new(launcher)
+			.file_name()
+			.unwrap_or(launcher);
+		if name == "runsc" {
+			return true;
+		}
+		self
+			.wrapper
+			.prefix_args()
+			.iter()
+			.any(|arg| arg == "--unshare-pid" || arg == "--unshare-all")
 	}
 
 	/// Applies the compiled child environment policy.
@@ -1747,7 +1788,8 @@ fn resolve_network(
 	};
 	match (requested, consumer) {
 		(NetworkConfinement::Unconfined, _) => Ok(ResolvedNetwork::unconfined()),
-		(NetworkConfinement::Disabled, _) | (NetworkConfinement::Scoped, SandboxConsumer::Child) => {
+		(NetworkConfinement::Disabled, _)
+		| (NetworkConfinement::Scoped, SandboxConsumer::Child | SandboxConsumer::Detached) => {
 			Ok(ResolvedNetwork::disabled(false))
 		},
 		(NetworkConfinement::Scoped, SandboxConsumer::Probe) => Ok(ResolvedNetwork::scoped(None)),
@@ -1995,6 +2037,10 @@ mod tests {
 			assert!(compiled.is_err());
 			return;
 		}
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			assert!(compiled.is_err(), "a refusing host refuses the scoped session");
+			return;
+		}
 		let sandbox = compiled
 			.expect("network-only policy")
 			.expect("network-only wrapper");
@@ -2018,6 +2064,15 @@ mod tests {
 		assert_eq!(child.mode, NetworkMode::Disabled);
 		assert!(child.proxy.is_none(), "a tokenless child gets no broker");
 		assert!(!child.broker_unavailable);
+		let detached = resolve_network(
+			&settings,
+			NetworkConfinement::Scoped,
+			NetworkSource::Fresh(SandboxConsumer::Detached),
+			None,
+		)
+		.expect("detached network");
+		assert_eq!(detached.confinement, NetworkConfinement::Disabled);
+		assert!(detached.proxy.is_none(), "a detached process gets no broker");
 		let probe = resolve_network(
 			&settings,
 			NetworkConfinement::Scoped,
@@ -2140,6 +2195,10 @@ mod tests {
 			.expect("probe wrapper");
 		assert_eq!(probe.network, NetworkConfinement::Scoped);
 		assert!(probe.proxy.is_none());
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			super::scoped_relay_refusal_tests::assert_session_refused(&settings, workspace.path());
+			return;
+		}
 		let session =
 			ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Session)
 				.expect("session policy")
@@ -2304,6 +2363,10 @@ mod tests {
 		let workspace = tempfile::tempdir().expect("workspace");
 		let outside = tempfile::tempdir().expect("outside");
 		let settings = SandboxSettings::default();
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			super::scoped_relay_refusal_tests::assert_session_refused(&settings, workspace.path());
+			return;
+		}
 		let degraded = {
 			let _fails = BrokerStartFails::arm();
 			ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Session)
@@ -3574,5 +3637,44 @@ mod tests {
 			assert!(env.contains(&(OsString::from(name), expected_socks.clone())));
 		}
 		assert!(parts.spec_snapshot.contains("network=outbound"));
+	}
+}
+
+#[cfg(test)]
+mod scoped_relay_refusal_tests {
+	use super::{
+		ExecSandbox, SandboxConsumer, SandboxSettings, classify_unavailable, runs_unsandboxed,
+	};
+
+	/// Whether this host refuses the scoped relay's loopback step. Such a host
+	/// refuses every session that relays scoped egress up front, so a test that
+	/// expects one to compile asserts that refusal instead.
+	pub(super) fn scoped_relay_refused() -> bool {
+		omp_sandbox::scoped_relay_loopback().is_err()
+	}
+
+	/// Asserts that a scoped session compile on a refusing host is refused with
+	/// the relay setup error.
+	pub(super) fn assert_session_refused(settings: &SandboxSettings, workspace: &std::path::Path) {
+		let refusal = ExecSandbox::compile(settings, workspace, true, SandboxConsumer::Session)
+			.err()
+			.expect("a refusing host refuses the scoped session up front");
+		assert!(
+			matches!(refusal, omp_sandbox::SandboxError::ScopedRelayUnavailable { .. }),
+			"{refusal}"
+		);
+	}
+
+	/// A host that refuses the relay's loopback step must refuse the command,
+	/// never run it unsandboxed under approval.
+	#[test]
+	fn a_refused_scoped_relay_is_never_run_unsandboxed() {
+		let refused = omp_sandbox::SandboxError::ScopedRelayUnavailable {
+			backend: omp_sandbox::Backend::Bubblewrap,
+			source:  std::io::Error::other(
+				"bringing loopback up: Operation not permitted (os error 1)",
+			),
+		};
+		assert!(!runs_unsandboxed(classify_unavailable(&refused)));
 	}
 }

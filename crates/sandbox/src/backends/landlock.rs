@@ -37,6 +37,10 @@ use crate::{
 /// [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`.
 pub const HIDDEN_CHILD_ARG: &str = "--omp-sandbox-child";
 
+/// Second argument that asks the helper to raise loopback in its namespace and
+/// exit: the scoped relay's own step, run alone so the parent can probe it.
+pub const LOOPBACK_PROBE_ARG: &str = "--loopback-probe";
+
 pub const BPF_PLACEHOLDER: &str = "@omp-sandbox-bpf@";
 pub const POLICY_PLACEHOLDER: &str = "@omp-sandbox-landlock-policy@";
 #[cfg(target_os = "linux")]
@@ -664,9 +668,30 @@ fn read_program(path: &Path) -> Result<seccompiler::BpfProgram, SandboxError> {
 		.collect())
 }
 
+/// Raises loopback in this namespace and exits: the scoped relay's own step.
+#[cfg(target_os = "linux")]
+fn loopback_probe_child() -> ! {
+	match bring_loopback_up() {
+		Ok(()) => std::process::exit(0),
+		Err(source) => {
+			let chain = crate::ErrorChain(&source).to_string();
+			let line = format!("{}: {chain}\n", RelayStage::LoopbackUp);
+			let _ = io::Write::write_all(&mut io::stderr(), line.as_bytes());
+			std::process::exit(1)
+		},
+	}
+}
+
 #[cfg(target_os = "linux")]
 fn run_child_entry_linux() -> Result<(), SandboxError> {
 	use std::os::unix::process::CommandExt as _;
+
+	if std::env::args_os()
+		.nth(2)
+		.is_some_and(|arg| arg == OsStr::new(LOOPBACK_PROBE_ARG))
+	{
+		loopback_probe_child();
+	}
 
 	let mut args = std::env::args_os().skip(2);
 	let bpf_path = args
