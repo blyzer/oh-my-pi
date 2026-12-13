@@ -1660,7 +1660,12 @@ impl Ctx {
 	/// Executes one interactive command stream strictly.
 	pub fn run(&self, src: &str) -> ConResult<Output> {
 		self
-			.eval(&src.to_str(), false, &Origin::Script(Str::new_static(CONSOLE_ORIGIN)), Authority::User)
+			.eval(
+				&src.to_str(),
+				false,
+				&Origin::Script(Str::new_static(CONSOLE_ORIGIN)),
+				Authority::User,
+			)
 			.map(|_| Output { line: 1 })
 	}
 
@@ -1676,7 +1681,12 @@ impl Ctx {
 	/// continues.
 	pub fn exec_lenient(&self, src: impl IntoStr) -> ExecOutcome {
 		self
-			.eval(&src.to_str(), true, &Origin::Script(Str::new_static(CONSOLE_ORIGIN)), Authority::User)
+			.eval(
+				&src.to_str(),
+				true,
+				&Origin::Script(Str::new_static(CONSOLE_ORIGIN)),
+				Authority::User,
+			)
 			.unwrap_or_else(|_| unreachable!("lenient eval never errors"))
 	}
 
