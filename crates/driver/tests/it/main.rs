@@ -23,6 +23,7 @@ mod provider_rejection_surfaces;
 mod remote_build;
 mod session_attach_uds;
 mod session_submit;
+mod shared_auth_stack;
 mod subagent_cfg;
 mod subagent_depth_gate;
 mod support;

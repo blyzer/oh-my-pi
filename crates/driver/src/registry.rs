@@ -1162,6 +1162,30 @@ pub struct InferenceSessionOverrides {
 	pub con:                     Option<Arc<omp_con::Ctx>>,
 }
 
+/// The authentication objects one production composition owns and its
+/// in-process children reuse (ADR 0078 S2): the encrypted credential authority,
+/// the account pool, the refresh engine inside `auth_manager`, the credential
+/// broker, the usage registry and the published catalog. Each child rebuilds
+/// only its session-scoped parts: the registry handle, the builtin routes with
+/// its own inference settings, and the RPC facade.
+#[derive(Clone)]
+pub struct SharedAuth {
+	catalog:            Arc<snapshot::Catalog>,
+	credentials:        CredentialBroker,
+	accounts:           AccountPool,
+	auth_manager:       AuthManager,
+	sessions:           ConversationSessionPlanner,
+	usage_manager:      ConsoleUsageManager,
+	credential_shapers: Arc<CredentialShaperRegistry>,
+	stored:             Arc<auth_backend::CombinedAuthAuthority>,
+	authority:          Arc<dyn omp_envd::forge_url::CredentialAuthority>,
+	aws_availability:
+		Result<omp_ai::auth::aws::AwsRegistryAvailability, omp_ai::auth::aws::AwsCredentialError>,
+	auth_application:   AuthApplicationConfig,
+	google_cca:         GoogleCcaConfig,
+	snowflake_account:  Option<omp_ai::provider::snowflake::SnowflakeAccountConfig>,
+}
+
 /// Session-owned production inference authorities assembled from one credential
 /// owner.
 pub struct ProductionInference {
@@ -1192,6 +1216,8 @@ pub struct ProductionInference {
 	pub auth_control:         AuthControlHandle,
 	/// Shared provider usage registry accepting extension-scoped overlays.
 	pub usage_fetchers:       UsageFetcherRegistry,
+	/// The authentication objects in-process children reuse (ADR 0078 S2).
+	pub shared:               SharedAuth,
 }
 
 impl ProductionInference {
@@ -1283,6 +1309,7 @@ pub async fn production_inference_for_session(
 		auth_manager,
 		usage_manager,
 		builtins,
+		shared,
 	} = production_assembly_with_catalog(
 		data_dir,
 		project_root,
@@ -1319,6 +1346,7 @@ pub async fn production_inference_for_session(
 		auth_manager,
 		auth_control,
 		usage_fetchers,
+		shared,
 	};
 	tracing::debug!(provider_override, catalog_override, "production inference stack composed");
 	Ok(inference)
@@ -1357,6 +1385,8 @@ struct ProductionAssembly {
 	auth_manager:  AuthManager,
 	usage_manager: ConsoleUsageManager,
 	builtins:      BuiltinConfig,
+	/// The authentication objects a child composition reuses (ADR 0078 S2).
+	shared:        SharedAuth,
 }
 
 async fn production_assembly(
@@ -1414,16 +1444,6 @@ async fn production_assembly_with_catalog(
 		None => (production_catalog(data_dir)?, true),
 	};
 	let discovery_credentials = Arc::clone(&credential_store);
-	#[cfg(feature = "local-applefm")]
-	let apple_routes = catalog
-		.routes()
-		.iter()
-		.filter(|route| {
-			route.codec_profile == omp_catalog::CodecProfile::AppleFm
-				&& route.transport == omp_catalog::TransportKind::Local
-		})
-		.map(|route| route.id.clone())
-		.collect::<Vec<_>>();
 	let stored = Arc::new(auth_backend::combined_authority(credential_store.clone()));
 	let database = data_dir.join("credentials.db");
 	let accounts = AccountPool::with_store(Arc::new(AccountStateStore::open(&database)?))?;
@@ -1646,31 +1666,91 @@ async fn production_assembly_with_catalog(
 		antigravity_headers: CcaHeaders::antigravity(&antigravity_fingerprint, false, None),
 		antigravity_policy:  AntigravityPolicy::default(),
 	};
-	let dependencies = ProductionDependencies::new(
+	let authority: Arc<dyn omp_envd::forge_url::CredentialAuthority> =
+		Arc::new(GithubCredentialAuthority::new(Arc::clone(&stored)));
+	let shared = SharedAuth {
+		catalog: Arc::clone(&catalog),
 		credentials,
-		auth_manager,
 		accounts,
-		sessions.clone(),
-		WebSocketTransport::new(),
+		auth_manager: auth_manager.clone(),
+		sessions: sessions.clone(),
+		usage_manager: usage_manager.clone(),
+		credential_shapers: Arc::new(credential_shapers),
+		stored: Arc::clone(&stored),
+		authority: Arc::clone(&authority),
+		aws_availability,
+		auth_application,
 		google_cca,
+		snowflake_account,
+	};
+	let builtins = builtins_for_settings(&shared, inference_settings)?;
+	let registry = Registry::builder(Arc::clone(&catalog))
+		.with_builtins(builtins.clone())?
+		.build()?
+		.into_handle();
+	let discovery = refresh_discovery.then(|| DiscoveryRefresher {
+		data_dir:    data_dir.to_path_buf(),
+		credentials: discovery_credentials,
+		builtins:    builtins.clone(),
+		registry:    registry.clone(),
+	});
+	Ok(ProductionAssembly {
+		shared,
+		registry,
+		discovery,
+		sessions,
+		authority,
+		stored,
+		auth_manager: exposed_auth_manager,
+		usage_manager: exposed_usage_manager,
+		builtins,
+	})
+}
+
+/// Builds the builtin route configuration for one composition's inference
+/// settings over the authentication objects in `shared` (ADR 0078 S2). The
+/// parent and each child call it, so a child's routes read its own settings and
+/// the shared credentials.
+fn builtins_for_settings(
+	shared: &SharedAuth,
+	inference_settings: omp_ai::InferenceSettings,
+) -> Result<BuiltinConfig, RegistryError> {
+	#[cfg(feature = "local-applefm")]
+	let apple_routes = shared
+		.catalog
+		.routes()
+		.iter()
+		.filter(|route| {
+			route.codec_profile == omp_catalog::CodecProfile::AppleFm
+				&& route.transport == omp_catalog::TransportKind::Local
+		})
+		.map(|route| route.id.clone())
+		.collect::<Vec<_>>();
+	let dependencies = ProductionDependencies::new(
+		shared.credentials.clone(),
+		shared.auth_manager.clone(),
+		shared.accounts.clone(),
+		shared.sessions.clone(),
+		WebSocketTransport::new(),
+		shared.google_cca.clone(),
 		{
 			let http = HttpTransport::new();
 			#[cfg(feature = "cap-browser")]
 			let http = http.with_browser_fetch(BrowserFetchAdapter);
 			http
 		},
-		auth_application,
+		shared.auth_application.clone(),
 		AdmissionController::new(32, 128),
 		Duration::from_secs(60),
 		Arc::new(BTreeMap::new()),
-		Arc::new(credential_shapers),
+		Arc::clone(&shared.credential_shapers),
 	)
 	.with_settings(inference_settings)
-	.with_aws_registry_availability(aws_availability)
+	.with_aws_registry_availability(shared.aws_availability.clone())
 	.with_azure_endpoint(production_azure_endpoint()?)
 	.with_cloudflare_gateway(production_cloudflare_gateway()?)
-	.with_snowflake_account(snowflake_account);
-	let dependencies = dependencies.with_usage_manager(usage_manager);
+	.with_snowflake_account(shared.snowflake_account.clone());
+	let dependencies = dependencies.with_usage_manager(shared.usage_manager.clone());
 	#[cfg(feature = "local-applefm")]
 	let dependencies = {
 		use omp_ai::local::applefm::{AppleFmCodec, AppleFmTransport, FRAMEWORK_TIMEOUT};
@@ -1703,28 +1783,51 @@ async fn production_assembly_with_catalog(
 			},
 		}
 	};
-	let builtins = BuiltinConfig::production(dependencies);
-	let registry = Registry::builder(Arc::clone(&catalog))
+	Ok(BuiltinConfig::production(dependencies))
+}
+
+/// Builds an in-process child's production stack over its parent's `shared`
+/// authentication objects (ADR 0078 S2). The child opens no credential store,
+/// hydrates no account pool, starts no refresh coordinator and runs no
+/// discovery refresh: it reuses the parent's catalog. Its registry, RPC facade
+/// and inference settings are its own. Its RPC facade has no provider hooks,
+/// and the shared authentication manager keeps the parent's hook slot, so
+/// `credential_disabled` events reach the parent's observer (ADR 0078 Q5).
+pub fn production_inference_for_child(
+	shared: &SharedAuth,
+	tool_registry: Arc<omp_tool::Registry>,
+	project_root: Option<&Path>,
+	ctx: &omp_con::Ctx,
+) -> Result<ProductionInference, RegistryError> {
+	let inference_settings = inference_settings(ctx, project_root);
+	let builtins = builtins_for_settings(shared, inference_settings)?;
+	let registry = Registry::builder(Arc::clone(&shared.catalog))
 		.with_builtins(builtins.clone())?
 		.build()?
 		.into_handle();
-	let discovery = refresh_discovery.then(|| DiscoveryRefresher {
-		data_dir:    data_dir.to_path_buf(),
-		credentials: discovery_credentials,
-		builtins:    builtins.clone(),
-		registry:    registry.clone(),
-	});
-	let authority: Arc<dyn omp_envd::forge_url::CredentialAuthority> =
-		Arc::new(GithubCredentialAuthority::new(Arc::clone(&stored)));
-	Ok(ProductionAssembly {
+	let search_settings = omp_ai::search_settings::WebSearchSettings::from_con(ctx);
+	let rpc =
+		InferenceRpc::new(Registry::clone(&registry.load()), shared.sessions.clone(), tool_registry)
+			.with_session_overrides(None, None)
+			.with_provider_response_hooks(omp_ai::ProviderResponseHooks::default())
+			.with_search_settings(search_settings);
+	let mcp_oauth = Arc::new(omp_envd::mcp::oauth::McpOAuth::new(
+		Arc::new(SystemOAuthHttpClient::new()),
+		Arc::clone(&shared.stored),
+		Arc::new(omp_envd::mcp::oauth::SystemBrowserLauncher),
+	));
+	Ok(ProductionInference {
 		registry,
-		discovery,
-		sessions,
-		authority,
-		stored,
-		auth_manager: exposed_auth_manager,
-		usage_manager: exposed_usage_manager,
 		builtins,
+		discovery: None,
+		rpc,
+		credential_authority: Arc::clone(&shared.authority),
+		mcp_authority: Arc::clone(&shared.stored),
+		mcp_oauth,
+		auth_manager: shared.auth_manager.clone(),
+		auth_control: shared.auth_manager.control_handle(),
+		usage_fetchers: shared.usage_manager.fetchers(),
+		shared: shared.clone(),
 	})
 }
 

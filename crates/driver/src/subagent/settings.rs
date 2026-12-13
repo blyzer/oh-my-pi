@@ -253,6 +253,20 @@ omp_con::var! {
 			"ui.label": "Completion Probe",
 		},
 	};
+	/// Let in-process subagents reuse their parent's authentication stack (ADR 0078 S2):
+	/// the credential store, account pool, refresh engine and model discovery. Off by default:
+	/// each child then composes its own stack, as before. A child with a provider or
+	/// invocation-key override keeps a private stack either way. The default flips in a
+	/// follow-up after the 16-child test and a benchmark.
+	pub static SV_TASK_SHARED_AUTH_STACK = sv_task_shared_auth_stack: bool {
+		default: false,
+		flags: archive,
+		meta: {
+			"ui.tab": "tasks",
+			"ui.group": "Subagents",
+			"ui.label": "Shared Auth Stack in Subagents",
+		},
+	};
 	/// Idle interval before a child loop is parked.
 	pub static SV_TASK_AGENT_IDLE_TTL = sv_task_agent_idle_ttl: omp_con::Span {
 		default: omp_con::Span::Finite(omp_core::Duration::new(
