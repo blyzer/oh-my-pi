@@ -204,8 +204,8 @@ fn assert_not_pass(result: Result<NativeVerificationReport, NativeVerificationEr
 }
 
 /// Whether this host refuses the scoped egress relay's loopback step. Such a
-/// host is not a strict-sandbox host (`strict_sandbox_available` is false), so
-/// a strict native run cannot start.
+/// host refuses every scoped session at open, so a strict native run cannot
+/// start.
 #[cfg(target_os = "linux")]
 fn scoped_relay_refused() -> bool {
 	omp_sandbox::scoped_relay_loopback().is_err()
@@ -217,10 +217,10 @@ const fn scoped_relay_refused() -> bool {
 	false
 }
 
-/// On a host that refuses the scoped relay, strict confinement is unavailable,
-/// so a strict native run is refused before any session opens with
-/// `ConfinementUnavailable`: it runs nothing, publishes no evidence and never
-/// passes. Panics when the run proceeds, so a real failure is never hidden.
+/// On a host that refuses the scoped relay, a strict native run is refused at
+/// session open with the sandbox setup error: it runs nothing, publishes no
+/// evidence and never passes. Panics when the run proceeds, so a real failure
+/// is never hidden.
 async fn assert_strict_run_refused(fixture: &Fixture) {
 	let (_, mut session) = fixture.session();
 	let refusal = match fixture.run(&mut session, &CancellationToken::new()).await {
@@ -230,15 +230,18 @@ async fn assert_strict_run_refused(fixture: &Fixture) {
 		),
 		Err(refusal) => refusal,
 	};
-	// Either fail-closed refusal: strict confinement is reported unavailable before
-	// admission, or the session open is refused with the sandbox setup error.
-	let unavailable = matches!(
-		refusal,
-		NativeVerificationError::Runtime(
-			omp_envd::verification::VerificationRuntimeError::ConfinementUnavailable
-		)
-	);
 	let rendered = format!("{refusal:?}");
+	// The sandbox setup error is the required refusal. `ConfinementUnavailable` is
+	// also legitimate here only because the loopback oracle says this host refuses
+	// the scoped relay (the caller runs this only when `scoped_relay_refused()` is
+	// true).
+	let unavailable = scoped_relay_refused()
+		&& matches!(
+			refusal,
+			NativeVerificationError::Runtime(
+				omp_envd::verification::VerificationRuntimeError::ConfinementUnavailable
+			)
+		);
 	assert!(unavailable || rendered.contains("failed to enable sandbox mode"), "{rendered}");
 	assert!(!rendered.contains("refused by the workspace sandbox"), "{rendered}");
 	assert!(evidence_publications(&session).unwrap().is_empty());
