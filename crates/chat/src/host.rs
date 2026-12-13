@@ -6899,6 +6899,58 @@ mod display_redraw_tests {
 		assert!(up.try_recv().is_err(), "a redraw sends no kernel command");
 	}
 
+	/// A model-source write to `cl_tools_expanded` (a model-writable setting)
+	/// reaches an idle native host: the host's mailbox wakes it with a redraw
+	/// request, the projection rebuilds, and the next frame shows the expanded
+	/// state. Nothing is sent to the controller, the kernel, or the agent.
+	#[tokio::test]
+	async fn a_model_write_to_a_display_setting_redraws_the_idle_host() {
+		let con = mailbox_con();
+		let mailbox = con.user::<HostMailbox>().expect("mailbox");
+		let (mut host, commands, up) = native_host(Arc::clone(&con));
+		mailbox.post(HostAction::UpdateAvailable(
+			UpdateAvailable::new("99.0.0", "stable").expect("valid update"),
+		));
+		host.poll().expect("apply the update card");
+		let collapsed = frame_text(&host.frame);
+		assert!(collapsed.contains("Update Available"), "{collapsed}");
+		assert!(!collapsed.contains(EXPANDED_ONLY), "{collapsed}");
+
+		let forwarder =
+			tokio::spawn(forward_display_writes(Arc::clone(&con), con.subscribe_session_writes()));
+		con.set_value("cl_tools_expanded", Value::Bool(true), SetSource::Model)
+			.expect("session write");
+
+		// No input and no other message: the host waits on its mailbox exactly as
+		// the terminal loop does, and the forwarder is the only thing that can wake it.
+		let action = tokio::time::timeout(Duration::from_secs(5), mailbox.next())
+			.await
+			.expect("a redraw request within 5s")
+			.expect("mailbox open");
+		forwarder.abort();
+		assert_eq!(action, HostAction::DisplaySettingChanged);
+		let routed = host
+			.presenter
+			.act(action)
+			.expect("handle the redraw request");
+		assert_eq!(routed, Routed::RebuildProjection);
+		host.refresh();
+
+		let expanded = frame_text(&host.frame);
+		assert!(expanded.contains(EXPANDED_ONLY), "{expanded}");
+		assert!(host.presenter.project_options().expanded);
+		assert!(
+			host
+				.blocks()
+				.iter()
+				.any(|block| block.kind == BlockKind::Notice),
+			"the redraw keeps the transcript"
+		);
+		assert!(!host.presenter.turn_active, "a redraw starts no turn");
+		assert!(commands.try_recv().is_err(), "a redraw sends no controller command");
+		assert!(up.try_recv().is_err(), "a redraw sends no kernel command");
+	}
+
 	/// Bytes left once every TSP APC message (`ESC _ ... ESC \\`) is removed:
 	/// what a cell paint would have written.
 	fn without_tsp_messages(output: &[u8]) -> Vec<u8> {
