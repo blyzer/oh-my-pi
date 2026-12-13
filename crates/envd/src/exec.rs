@@ -7136,4 +7136,45 @@ mod sandbox_setup_failure_tests {
 		.expect("a refused action is a denial");
 		assert_eq!(denial.fact, SandboxDenialFact::Unknown);
 	}
+
+	/// A host that refuses the scoped relay refuses a named detached process up
+	/// front with the sandbox setup error, as it refuses a session. It never
+	/// starts under a scoped network the host cannot relay.
+	#[tokio::test]
+	async fn a_refusing_host_refuses_a_named_process() {
+		let root = tempfile::tempdir().expect("workspace");
+		let host = ExecHost::new();
+		host.configure_sandbox(&crate::exec_settings::SandboxSettings::default(), root.path());
+		let started = host
+			.start_process(StartProcess {
+				name: "detached-refused".to_owned(),
+				spec: Some(ProcessSpec {
+					source: Some(v1::Script { text: "printf refused".to_owned(), ..Default::default() }),
+					cwd_uri: Url::from_directory_path(root.path())
+						.expect("cwd uri")
+						.to_string(),
+					detached: true,
+					..Default::default()
+				}),
+				..Default::default()
+			})
+			.await;
+		if omp_sandbox::scoped_relay_loopback().is_ok() {
+			assert!(started.is_ok(), "a host that relays starts the detached process");
+			return;
+		}
+		match started {
+			Err(ExecError::Sandbox { cause, .. }) => assert!(
+				matches!(
+					cause.downcast_ref::<omp_sandbox::SandboxError>(),
+					Some(omp_sandbox::SandboxError::ScopedRelayUnavailable { .. })
+				),
+				"{cause}"
+			),
+			Err(error) => {
+				panic!("a refusing host refuses the named process with the setup error: {error:?}")
+			},
+			Ok(_) => panic!("a refusing host started a detached named process"),
+		}
+	}
 }

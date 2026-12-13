@@ -395,11 +395,15 @@ impl ExecSandbox {
 		}
 		let runner = Runner::native_command()?;
 		if matches!(requested, NetworkConfinement::Scoped)
-			&& matches!(network, NetworkSource::Fresh(SandboxConsumer::Session))
-		{
-			// A session's scoped egress relays through a loopback step inside a new
-			// network namespace. A host that refuses that step refuses the command
-			// up front, with the cause, rather than launching and failing.
+			&& matches!(
+				network,
+				NetworkSource::Fresh(SandboxConsumer::Session | SandboxConsumer::Child)
+			) {
+			// A scoped network relays through a loopback step inside a new network
+			// namespace. A host that refuses that step refuses every process that asks
+			// for it up front, with the cause, rather than launching and failing: a
+			// shell session, and a child (an eval worker or a named or detached
+			// process) alike. A probe runs nothing and is not refused.
 			omp_sandbox::scoped_relay_loopback()?;
 		}
 		let network = resolve_network(settings, requested, network, amendment).map_err(|source| {
@@ -2165,12 +2169,21 @@ mod tests {
 		}
 		let workspace = tempfile::tempdir().expect("workspace");
 		let settings = SandboxSettings::default();
-		let child = ExecSandbox::compile(&settings, workspace.path(), false, SandboxConsumer::Child)
-			.expect("child policy")
-			.expect("child wrapper");
-		assert_eq!(child.network, NetworkConfinement::Disabled);
-		assert!(child.proxy.is_none());
-		assert!(child.session_note().contains("network=disabled"), "{}", child.session_note());
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			super::scoped_relay_refusal_tests::assert_child_refused(
+				&settings,
+				workspace.path(),
+				false,
+			);
+		} else {
+			let child =
+				ExecSandbox::compile(&settings, workspace.path(), false, SandboxConsumer::Child)
+					.expect("child policy")
+					.expect("child wrapper");
+			assert_eq!(child.network, NetworkConfinement::Disabled);
+			assert!(child.proxy.is_none());
+			assert!(child.session_note().contains("network=disabled"), "{}", child.session_note());
+		}
 		let probe = ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Probe)
 			.expect("probe policy")
 			.expect("probe wrapper");
@@ -3640,6 +3653,23 @@ mod scoped_relay_refusal_tests {
 		let refusal = ExecSandbox::compile(settings, workspace, true, SandboxConsumer::Session)
 			.err()
 			.expect("a refusing host refuses the scoped session up front");
+		assert!(
+			matches!(refusal, omp_sandbox::SandboxError::ScopedRelayUnavailable { .. }),
+			"{refusal}"
+		);
+	}
+
+	/// Asserts that a tokenless child (an eval worker or a named or detached
+	/// process) compiled on a refusing host is refused with the relay setup
+	/// error, as a session is.
+	pub(super) fn assert_child_refused(
+		settings: &SandboxSettings,
+		workspace: &std::path::Path,
+		supervised: bool,
+	) {
+		let refusal = ExecSandbox::compile(settings, workspace, supervised, SandboxConsumer::Child)
+			.err()
+			.expect("a refusing host refuses the child up front");
 		assert!(
 			matches!(refusal, omp_sandbox::SandboxError::ScopedRelayUnavailable { .. }),
 			"{refusal}"

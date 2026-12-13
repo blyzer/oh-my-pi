@@ -3238,6 +3238,18 @@ mod tests {
 		let root = workspace.path().to_path_buf();
 		let settings =
 			SandboxSettings { mode: ExecSandboxMode::WorkspaceWrite, ..SandboxSettings::default() };
+		if omp_sandbox::scoped_relay_loopback().is_err() {
+			// A host that refuses the scoped relay refuses the eval worker's child up
+			// front, with the setup error, as it refuses a session.
+			let refusal = ExecSandbox::compile(&settings, &root, true, SandboxConsumer::Child)
+				.err()
+				.expect("a refusing host refuses the child up front");
+			assert!(
+				matches!(refusal, omp_sandbox::SandboxError::ScopedRelayUnavailable { .. }),
+				"{refusal}"
+			);
+			return;
+		}
 		let sandbox = ExecSandbox::compile(&settings, &root, true, SandboxConsumer::Child)
 			.expect("compile workspace sandbox")
 			.expect("workspace sandbox is active");
