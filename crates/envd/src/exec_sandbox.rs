@@ -666,6 +666,30 @@ impl ExecSandbox {
 		command
 	}
 
+	/// Whether [`Self::command`] and [`Self::tokio_command`] start the program
+	/// in a new PID namespace, where `getppid` is not the spawning process.
+	///
+	/// Bubblewrap does so with `--unshare-pid` or `--unshare-all`, and gVisor's
+	/// `runsc` always does. Seatbelt's `sandbox-exec` runs the program in place,
+	/// so its real parent stays comparable. Callers that hand the program a
+	/// parent identity must declare this case and only this case.
+	pub(crate) fn wraps_command(&self) -> bool {
+		let Some(launcher) = self.wrapper.launcher() else {
+			return false;
+		};
+		let name = std::path::Path::new(launcher)
+			.file_name()
+			.unwrap_or(launcher);
+		if name == "runsc" {
+			return true;
+		}
+		self
+			.wrapper
+			.prefix_args()
+			.iter()
+			.any(|arg| arg == "--unshare-pid" || arg == "--unshare-all")
+	}
+
 	/// Applies the compiled child environment policy.
 	pub(crate) fn resolve_env<I>(&self, environment: I) -> Vec<(OsString, OsString)>
 	where
