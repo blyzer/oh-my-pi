@@ -666,6 +666,16 @@ impl ExecSandbox {
 		command
 	}
 
+	/// Whether [`Self::command`] and [`Self::tokio_command`] run the program
+	/// through a launcher process (`bwrap`, `sandbox-exec`) instead of directly.
+	///
+	/// A launcher may place the program in another PID namespace, where
+	/// `getppid` is not the spawning process; callers that hand the program a
+	/// parent identity must declare it.
+	pub(crate) fn wraps_command(&self) -> bool {
+		self.wrapper.launcher().is_some()
+	}
+
 	/// Applies the compiled child environment policy.
 	pub(crate) fn resolve_env<I>(&self, environment: I) -> Vec<(OsString, OsString)>
 	where
