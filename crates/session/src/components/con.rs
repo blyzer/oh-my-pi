@@ -7,6 +7,58 @@ use crate::{Component, Draft};
 
 const ORIGIN: &str = "origin";
 
+/// The layer label every write carried before provenance was recorded. It
+/// names the session layer, not who wrote the value, so it reads as
+/// [`ConProvenance::Unknown`].
+const LAYER_ORIGIN: &str = "session";
+
+/// Who made a journaled session convar write (ADR 0072 D2; option A2 of
+/// `docs/research/journal-convar-provenance.md`).
+///
+/// The provenance is a token in the write's `origin` prop. The token grammar
+/// is the record's version: a journal needs no version bump and no migration,
+/// and a record without a recognised token reads as [`Self::Unknown`]. Never
+/// infer provenance from the layer label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConProvenance {
+	/// Typed by the user at the console or a settings panel (`session:user`).
+	User,
+	/// A cfg or exec script, or trusted host code (`session:script`).
+	Script,
+	/// A write made on behalf of the model (`session:model`). Never
+	/// persistence-eligible.
+	Model,
+	/// Legacy `session`, a director write (`director`), or any unrecognised
+	/// token.
+	Unknown,
+}
+
+impl ConProvenance {
+	/// Reads the provenance an `origin` token names; anything but an exact
+	/// known token is [`Self::Unknown`].
+	#[must_use]
+	pub fn from_origin(origin: &str) -> Self {
+		match origin {
+			"session:user" => Self::User,
+			"session:script" => Self::Script,
+			"session:model" => Self::Model,
+			_ => Self::Unknown,
+		}
+	}
+
+	/// The `origin` token this provenance is written as. [`Self::Unknown`]
+	/// has no token of its own and is written as the legacy layer label.
+	#[must_use]
+	pub const fn origin_token(self) -> &'static str {
+		match self {
+			Self::User => "session:user",
+			Self::Script => "session:script",
+			Self::Model => "session:model",
+			Self::Unknown => LAYER_ORIGIN,
+		}
+	}
+}
+
 /// One durable `<meta><con><var>` value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConWrite {
@@ -14,8 +66,17 @@ pub struct ConWrite {
 	pub name:   Str,
 	/// Script-form typed value.
 	pub value:  Str,
-	/// Write provenance.
+	/// Provenance token (see [`ConProvenance`]); the legacy layer label reads
+	/// as unknown provenance.
 	pub origin: Str,
+}
+
+impl ConWrite {
+	/// The provenance this record's `origin` token names.
+	#[must_use]
+	pub fn provenance(&self) -> ConProvenance {
+		ConProvenance::from_origin(self.origin.as_str())
+	}
 }
 
 /// Failure to address the journal-backed convar subtree.

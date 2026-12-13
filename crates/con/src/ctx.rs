@@ -65,6 +65,39 @@ pub enum SetSource {
 	Model,
 }
 
+/// Who made a committed session-layer write, as the session journal records
+/// it (ADR 0072 D2; `docs/research/journal-convar-provenance.md`).
+///
+/// A journaled value carries its provenance so that replay can keep the
+/// user's own writes persistable while a model write, or a write of unknown
+/// provenance to a model-writable variable, never reaches `writecfg`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteProvenance {
+	/// Typed by the user at the console or a settings panel.
+	User,
+	/// A cfg or exec script, or trusted host code.
+	Script,
+	/// A write made on behalf of the model ([`SetSource::Model`]).
+	Model,
+	/// No provenance is known: a legacy or unrecognised journal record.
+	Unknown,
+}
+
+impl WriteProvenance {
+	/// The provenance a write commits with: a model-attributed write is the
+	/// model's; a console write is the user's; any other write is a script or
+	/// trusted host code.
+	fn of_write(origin: &Origin, source: SetSource) -> Self {
+		match source {
+			SetSource::Model => Self::Model,
+			SetSource::Script if matches!(origin, Origin::Script(name) if name.as_str() == "console") => {
+				Self::User
+			},
+			SetSource::Script | SetSource::Code | SetSource::Replication => Self::Script,
+		}
+	}
+}
+
 /// Origin of a command stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Source {
@@ -199,6 +232,12 @@ impl std::ops::AddAssign for ExecOutcome {
 /// One committed session-layer change: `(name, committed value)`, `None` when
 /// `reset` removed the session override.
 pub type SessionWrite = (Str, Option<Value>);
+
+/// [`SessionWrite`] with the provenance each committed write records:
+/// `(name, Some((committed value, provenance)))`, or `(name, None)` when
+/// `reset` removed the session override. The session journal subscribes to
+/// this stream.
+pub type ProvenancedSessionWrite = (Str, Option<(Value, WriteProvenance)>);
 
 /// Reply sink: receives all console output.
 pub type SinkFn = dyn Fn(Severity, &str) + Send + Sync;
@@ -502,6 +541,7 @@ impl CtxBuilder {
 			completers:     RwLock::new(FastHashMap::default()),
 			observers:      RwLock::new(Vec::new()),
 			session_writes: RwLock::new(Vec::new()),
+			journal_writes: RwLock::new(Vec::new()),
 			user:           RwLock::new(self.user.into_iter().collect()),
 			layers:         RwLock::new(Layers::default()),
 			depth:          AtomicU32::new(0),
@@ -544,6 +584,9 @@ pub struct Ctx {
 	/// layer (never an engagement value), as `(name, committed value)`; `None`
 	/// when `reset` removed the session override.
 	session_writes:        RwLock<Vec<flume::Sender<SessionWrite>>>,
+	/// Session-journal subscribers: the same committed writes as
+	/// `session_writes`, each with the provenance it records.
+	journal_writes:        RwLock<Vec<flume::Sender<ProvenancedSessionWrite>>>,
 	user:                  RwLock<FastHashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 	layers:                RwLock<Layers>,
 	depth:                 AtomicU32,
@@ -659,9 +702,27 @@ impl Ctx {
 		rx
 	}
 
-	fn publish_session_write(&self, name: &Str, value: Option<&Value>) {
-		let mut subscribers = self.session_writes.write();
-		subscribers.retain(|tx| tx.send((name.clone(), value.cloned())).is_ok());
+	/// Subscribes to committed session-layer writes with the provenance each
+	/// records: the stream a session journal records (see
+	/// [`ProvenancedSessionWrite`]). Dropped receivers are pruned on the next
+	/// write.
+	pub fn subscribe_provenanced_session_writes(&self) -> flume::Receiver<ProvenancedSessionWrite> {
+		let (tx, rx) = flume::unbounded();
+		self.journal_writes.write().push(tx);
+		rx
+	}
+
+	fn publish_session_write(&self, name: &Str, value: Option<(&Value, WriteProvenance)>) {
+		let plain = value.map(|(value, _)| value.clone());
+		let provenanced = value.map(|(value, provenance)| (value.clone(), provenance));
+		self
+			.session_writes
+			.write()
+			.retain(|tx| tx.send((name.clone(), plain.clone())).is_ok());
+		self
+			.journal_writes
+			.write()
+			.retain(|tx| tx.send((name.clone(), provenanced.clone())).is_ok());
 	}
 
 	/// Number of statically registered items.
@@ -1431,6 +1492,7 @@ impl Ctx {
 		origin: Origin,
 		source: SetSource,
 	) -> ConResult<SetReport> {
+		let provenance = WriteProvenance::of_write(&origin, source);
 		let value = self.check_value(&var, value, source)?;
 		let name = var.name.to_str();
 		let (committed_to, shadowed_by, effective) = {
@@ -1485,7 +1547,7 @@ impl Ctx {
 				_ => None,
 			};
 			if let Some(committed) = committed {
-				self.publish_session_write(&name, Some(&committed));
+				self.publish_session_write(&name, Some((&committed, provenance)));
 			}
 		}
 		self.apply_effective(&var, effective, source);
@@ -1671,32 +1733,62 @@ impl Ctx {
 		}
 	}
 
-	/// Restores one `<meta><con><var>` value into the session layer.
+	/// Restores one `<meta><con><var>` value of unknown provenance: a legacy
+	/// journal record, or one whose token is not recognised. See
+	/// [`Ctx::restore_session_write_as`].
 	///
-	/// The journal does not record who made a write, so a replayed write has
-	/// unknown provenance. For a variable that carries
-	/// [`VarFlags::MODEL_WRITABLE`] the write may have been the model's, so it
-	/// is restored as a model-tagged session write: it takes effect for the
-	/// session but is never persistence-eligible through `writecfg`, and the
-	/// archive layer (the user's saved preference) is left untouched. This
-	/// fails closed until the journal records provenance; a user's own session
-	/// write to such a variable is therefore not persisted after a resume
-	/// either. The same gates a [`SetSource::Model`] write meets apply
-	/// (`READONLY`, `UNSAFE`, type and range checks), but unknown provenance
-	/// alone never refuses the restore. Every other variable replays exactly
-	/// as a session-sourced script.
+	/// # Errors
+	///
+	/// As [`Ctx::restore_session_write_as`].
+	pub fn restore_session_write(&self, name: &str, value: &str) -> ConResult<()> {
+		self.restore_session_write_as(name, value, WriteProvenance::Unknown)
+	}
+
+	/// Restores one `<meta><con><var>` value into the session layer with the
+	/// provenance the journal recorded for it.
+	///
+	/// [`WriteProvenance::Model`] is restored as a model-attributed write: it
+	/// takes effect for the session, is tagged so that `writecfg` never persists
+	/// it, and leaves the archive layer (the user's saved preference) untouched.
+	/// The model gates apply (`READONLY`, `UNSAFE`, type and range checks), so a
+	/// model restore to a variable that no longer carries
+	/// [`VarFlags::MODEL_WRITABLE`] is refused.
+	///
+	/// [`WriteProvenance::Unknown`] fails closed on a variable that carries
+	/// [`VarFlags::MODEL_WRITABLE`]: the write may have been the model's, so it
+	/// is restored model-tagged. On any other variable it replays exactly as
+	/// before provenance was recorded.
+	///
+	/// [`WriteProvenance::User`] and [`WriteProvenance::Script`] are known to be
+	/// non-model. They restore as an ordinary session write, which `writecfg`
+	/// may persist, even on a model-writable variable.
+	///
+	/// # Errors
+	///
+	/// [`ConError::Unknown`] for an unregistered name, a parse or type error
+	/// for a malformed value, and the gates above for a model restore.
 	///
 	/// # Errors
 	///
 	/// [`ConError::Unknown`] for an unregistered name, a parse or type error
 	/// for a malformed value, and the gates above for a model-writable
 	/// variable.
-	pub fn restore_session_write(&self, name: &str, value: &str) -> ConResult<()> {
+	pub fn restore_session_write_as(
+		&self,
+		name: &str,
+		value: &str,
+		provenance: WriteProvenance,
+	) -> ConResult<()> {
 		let var = self.var(name)?;
 		let mut script = StrMut::new(name);
 		script.push(' ');
 		script.push_str(value);
-		if !var.flags.contains(VarFlags::MODEL_WRITABLE) {
+		let model = match provenance {
+			WriteProvenance::Model => true,
+			WriteProvenance::Unknown => var.flags.contains(VarFlags::MODEL_WRITABLE),
+			WriteProvenance::User | WriteProvenance::Script => false,
+		};
+		if !model {
 			return self.exec(script.as_str(), Source::Session).map(|_| ());
 		}
 		// Parse the journaled literal exactly as a console statement would,
