@@ -37,7 +37,7 @@ use super::{HeadlessError, gateway::GatewayInference, reflection::bind_reflectio
 use crate::{
 	registry::{
 		InferenceSessionOverrides, PinnedRoutes, ProductionInference as ProductionStack,
-		production_inference_for_session,
+		production_inference_for_child, production_inference_for_session,
 	},
 	workspace_trust::{WITHHELD_NOTICE, WithheldInputs, WorkspaceTrustSource, journal_decision},
 };
@@ -184,6 +184,10 @@ pub struct KernelOptions {
 	pub provider:           Option<omp_catalog::ProviderId>,
 	/// Connected inference gateway used instead of local provider composition.
 	pub gateway:            Option<tonic::transport::Channel>,
+	/// The parent's shared authentication stack for an in-process child (ADR
+	/// 0078 S2). Ignored when `api_key` is set: that invocation-key override
+	/// keeps a private stack.
+	pub shared_auth:        Option<crate::registry::SharedAuth>,
 	/// Process-local live-session routing authority.
 	pub sessions:           Option<Arc<crate::sessions::SessionRegistry>>,
 	/// Human-readable routing name for this kernel.
@@ -2535,6 +2539,29 @@ pub(crate) fn install_workpool_yield_contract(
 	Ok(Arc::new(registry))
 }
 
+/// Whether a composition offers its authentication stack to its in-process
+/// children (ADR 0078 S2): only when the `sv_task_shared_auth_stack` convar is
+/// on, and an invocation-key override (which the children must not inherit, ADR
+/// 0078 Q6) is not set.
+pub(crate) const fn may_share_auth(convar_on: bool, invocation_key_set: bool) -> bool {
+	convar_on && !invocation_key_set
+}
+
+/// Keeps a stack the parent handed in only when this composition shares: the
+/// convar is on and no invocation key is set. Otherwise the child composes its
+/// own stack, so nothing shares while the flag is off (ADR 0078 S2).
+pub(crate) fn gate_inherited_auth<T>(
+	shared: Option<T>,
+	convar_on: bool,
+	invocation_key_set: bool,
+) -> Option<T> {
+	if may_share_auth(convar_on, invocation_key_set) {
+		shared
+	} else {
+		None
+	}
+}
+
 /// Composes the production environment, inference route, tools, prompt, and
 /// authoritative `.oms` session for a headless command.
 pub async fn compose_kernel(
@@ -2867,23 +2894,50 @@ pub async fn compose_kernel(
 	// composes. The launch model and every later `ai_model` switch resolve
 	// against the catalog that refresh left, so a model discovered during
 	// this composition is selectable in this session.
+	// ADR 0078 S2: an in-process child reuses the authentication stack its parent
+	// composed, unless it carries an invocation-key override (which keeps a private
+	// stack).
+	let invocation_key_set = options.api_key.is_some();
+	let share_convar = crate::subagent::settings::SV_TASK_SHARED_AUTH_STACK.get(&ctx);
+	let inherited_auth =
+		gate_inherited_auth(options.shared_auth.clone(), share_convar, invocation_key_set);
 	let backend = match options.gateway {
 		Some(channel) => Err(channel),
-		None => Ok(production_inference_for_session(
-			data_dir,
-			Arc::clone(&registry),
-			Some(&project_root),
-			InferenceSessionOverrides {
-				provider: options
-					.api_key
-					.as_ref()
-					.and_then(|_| options.provider.clone()),
-				api_key: options.api_key,
-				con: Some(Arc::clone(&ctx)),
-				..InferenceSessionOverrides::default()
+		None => Ok(match inherited_auth.as_ref() {
+			Some(shared) => production_inference_for_child(
+				shared,
+				Arc::clone(&registry),
+				Some(&project_root),
+				ctx.as_ref(),
+			)?,
+			None => {
+				production_inference_for_session(
+					data_dir,
+					Arc::clone(&registry),
+					Some(&project_root),
+					InferenceSessionOverrides {
+						provider: options
+							.api_key
+							.as_ref()
+							.and_then(|_| options.provider.clone()),
+						api_key: options.api_key,
+						con: Some(Arc::clone(&ctx)),
+						..InferenceSessionOverrides::default()
+					},
+				)
+				.await?
 			},
-		)
-		.await?),
+		}),
+	};
+	// The stack this composition offers its own in-process children: the one it
+	// inherited, else its own production stack when the convar is on and no
+	// invocation key is set.
+	let published_auth = if !may_share_auth(share_convar, invocation_key_set) {
+		None
+	} else if let Some(shared) = inherited_auth {
+		Some(shared)
+	} else {
+		backend.as_ref().ok().map(|stack| stack.shared.clone())
 	};
 	let catalog = match &backend {
 		Ok(stack) => stack.catalog(),
@@ -3286,20 +3340,23 @@ pub async fn compose_kernel(
 		let eval = kernel.inference().environment().eval_control();
 		let authority: Arc<dyn omp_agent::SessionAuthority> = live_sessions.clone();
 		let producers = Arc::new(crate::subagent::workpool::WorkpoolRegistry::new(authority));
-		let launcher = Arc::new(crate::subagent::workpool_scheduler::KernelWorkpoolLauncher::new(
-			data_dir.to_path_buf(),
-			sessions_dir.clone(),
-			Arc::clone(&live_sessions),
-			session_mutator.clone(),
-			Arc::clone(&jobs),
-			hub_environment.clone(),
-			Arc::clone(&ctx),
-			Arc::clone(&cfg),
-			model.clone(),
-			Arc::clone(kernel.tool_registry()),
-			eval.clone(),
-			workspace_trust.clone(),
-		));
+		let launcher = Arc::new(
+			crate::subagent::workpool_scheduler::KernelWorkpoolLauncher::new(
+				data_dir.to_path_buf(),
+				sessions_dir.clone(),
+				Arc::clone(&live_sessions),
+				session_mutator.clone(),
+				Arc::clone(&jobs),
+				hub_environment.clone(),
+				Arc::clone(&ctx),
+				Arc::clone(&cfg),
+				model.clone(),
+				Arc::clone(kernel.tool_registry()),
+				eval.clone(),
+				workspace_trust.clone(),
+			)
+			.with_shared_auth(published_auth.clone()),
+		);
 		let scheduler = Arc::new(crate::subagent::workpool_scheduler::SchedulerRegistry::new(
 			id.clone(),
 			session_mutator,
@@ -3356,7 +3413,8 @@ pub async fn compose_kernel(
 			name.clone(),
 			model,
 			workspace_trust.clone(),
-		);
+		)
+		.with_shared_auth(published_auth.clone());
 		if let Some(mutator) = probe_mutator {
 			task_tool = task_tool.with_completion_probe(mutator);
 		}
@@ -6338,5 +6396,43 @@ mod tests {
 	fn unset_isolated_call_still_inherits_ai_thinking() {
 		let reasoning = isolated_reasoning_for(GPT5, "low", Setting::Unset);
 		assert_eq!(effort(&reasoning), Some(ReasoningEffort::from(ThinkingEffort::Low)));
+	}
+}
+
+#[cfg(test)]
+mod shared_auth_gate_tests {
+	use super::{gate_inherited_auth, may_share_auth};
+
+	#[test]
+	fn inherited_stack_is_dropped_while_the_convar_is_off() {
+		assert_eq!(gate_inherited_auth(Some(1), false, false), None);
+		assert_eq!(gate_inherited_auth(Some(1), false, true), None);
+	}
+
+	#[test]
+	fn inherited_stack_is_dropped_under_an_invocation_key() {
+		assert_eq!(gate_inherited_auth(Some(1), true, true), None);
+	}
+
+	#[test]
+	fn inherited_stack_is_kept_only_when_sharing() {
+		assert_eq!(gate_inherited_auth(Some(1), true, false), Some(1));
+		assert_eq!(gate_inherited_auth::<u8>(None, true, false), None);
+	}
+
+	#[test]
+	fn convar_off_never_shares() {
+		assert!(!may_share_auth(false, false));
+		assert!(!may_share_auth(false, true));
+	}
+
+	#[test]
+	fn invocation_key_keeps_a_private_stack() {
+		assert!(!may_share_auth(true, true));
+	}
+
+	#[test]
+	fn convar_on_without_key_shares() {
+		assert!(may_share_auth(true, false));
 	}
 }

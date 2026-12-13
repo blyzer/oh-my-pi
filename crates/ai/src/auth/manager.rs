@@ -539,9 +539,10 @@ impl AuthControlHandle {
 			let hooks = self.manager.provider_hooks.lock().clone();
 			if hooks.credential_disabled_subscribed() {
 				hooks.observe_credential_disabled(CredentialDisabledObservation {
-					provider: record.provider.clone(),
-					account:  Some(record.account.clone()),
-					cause:    Str::new(cause.unwrap_or("disabled")),
+					provider:      record.provider.clone(),
+					account:       Some(record.account.clone()),
+					cause:         Str::new(cause.unwrap_or("disabled")),
+					child_session: disabling_child(),
 				});
 			}
 		}
@@ -2467,6 +2468,22 @@ fn terminal_refresh_code(error: &OAuthCredentialManagerError) -> Option<Terminal
 	}
 }
 
+tokio::task_local! {
+	/// The child session whose in-process work the current task runs (ADR 0078 Q5).
+	static CHILD_SESSION: Str;
+}
+
+/// Runs `future` as the work of child session `session`. A credential disable
+/// it causes names that child when it reaches the parent's observer.
+pub async fn with_child_session<F: std::future::Future>(session: Str, future: F) -> F::Output {
+	CHILD_SESSION.scope(session, future).await
+}
+
+/// The child session the current task runs for, when one scopes it.
+fn disabling_child() -> Option<Str> {
+	CHILD_SESSION.try_with(Clone::clone).ok()
+}
+
 /// Disables the account and emits `credential_disabled` for a refresh the
 /// provider answered with a terminal code. Every other refresh failure keeps
 /// the account enabled, on both the built-in and the extension branch.
@@ -2482,9 +2499,10 @@ fn disable_after_terminal_refresh(
 	let _ = accounts.set_enabled(&record.account, false);
 	if hooks.credential_disabled_subscribed() {
 		hooks.observe_credential_disabled(CredentialDisabledObservation {
-			provider: record.provider.clone(),
-			account:  Some(record.account.clone()),
-			cause:    Str::new(terminal.as_str()),
+			provider:      record.provider.clone(),
+			account:       Some(record.account.clone()),
+			cause:         Str::new(terminal.as_str()),
+			child_session: disabling_child(),
 		});
 	}
 }
@@ -3551,6 +3569,22 @@ mod tests {
 				.collect()
 		}
 
+		/// Returns the child session each recorded disable names, in arrival
+		/// order.
+		fn child_sessions(&self) -> Vec<Option<String>> {
+			self
+				.disabled
+				.lock()
+				.iter()
+				.map(|observation| {
+					observation
+						.child_session
+						.as_ref()
+						.map(|session| session.as_str().to_owned())
+				})
+				.collect()
+		}
+
 		/// Returns how many `provider_refresh` calls the extension received.
 		fn calls(&self) -> usize {
 			self.calls.load(std::sync::atomic::Ordering::SeqCst)
@@ -3704,6 +3738,53 @@ mod tests {
 			.expect_err("a revoked grant does not renew");
 		assert!(!accounts.account(&account).expect("account").enabled);
 		assert_eq!(observer.causes(), vec!["invalid_grant".to_owned()]);
+	}
+
+	#[tokio::test]
+	async fn child_refresh_failure_names_the_child_that_caused_it() {
+		let (_accounts, account, engine) =
+			renewable_refresh_fixture("refresh-child-attribution", Arc::new(RevokedGrant));
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		let _ = crate::auth::manager::with_child_session(
+			Str::new("child-a"),
+			engine.refresh(account.clone()),
+		)
+		.await;
+		assert_eq!(observer.child_sessions(), vec![Some("child-a".to_owned())]);
+	}
+
+	#[tokio::test]
+	async fn refresh_outside_a_child_names_no_child() {
+		let (_accounts, account, engine) =
+			renewable_refresh_fixture("refresh-owner-attribution", Arc::new(RevokedGrant));
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		let _ = engine.refresh(account.clone()).await;
+		assert_eq!(observer.child_sessions(), vec![None]);
+	}
+
+	#[tokio::test]
+	async fn every_child_sharing_one_refresh_is_named() {
+		let (_accounts, account, engine) =
+			renewable_refresh_fixture("refresh-shared-attribution", Arc::new(RevokedGrant));
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		engine.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		let (first, second) = tokio::join!(
+			crate::auth::manager::with_child_session(
+				Str::new("child-a"),
+				engine.refresh(account.clone()),
+			),
+			crate::auth::manager::with_child_session(
+				Str::new("child-b"),
+				engine.refresh(account.clone()),
+			),
+		);
+		first.expect_err("the shared refresh fails");
+		second.expect_err("the shared refresh fails");
+		let mut named = observer.child_sessions();
+		named.sort();
+		assert_eq!(named, vec![Some("child-a".to_owned()), Some("child-b".to_owned())]);
 	}
 
 	#[tokio::test]

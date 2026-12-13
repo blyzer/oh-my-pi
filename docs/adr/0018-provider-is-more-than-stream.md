@@ -97,6 +97,12 @@ The at-most-once marker and the rest of the refresh path are unchanged. Evidence
 
 ADR 0078 Decision 4 (S4): a refresh writes a send marker for the stored generation in the same transaction that acquires its lease, before any grant is sent on the built-in, custom or extension path. While that marker is unresolved, a refresh of that generation is refused with the typed failure `refresh_outcome_unknown` and no grant is sent; the account stays enabled. The marker is cleared only by a validated store of a newer generation under its fence, a new login, or a logout. Lease release, lease expiry and provider answers do not clear it. Evidence: `crates/ai/src/auth/store.rs` (`try_acquire_refresh_lease`, `refresh_send_markers`), `crates/ai/src/account/refresh.rs` (`RefreshLeaseAcquire::OutcomeUnknown`), `crates/ai/src/auth/manager.rs` (`refresh_manager_failure`).
 
+## Amendment (2026-12-13): an in-process child shares its parent's authentication objects
+
+ADR 0078 Decision 2 (S2), behind the default-off convar `sv_task_shared_auth_stack`. When the convar is on and the parent has no invocation key, the parent offers its credential broker, account pool, auth manager (with its refresh engine), usage registry and published catalog to its in-process children (`SharedAuth`, `crates/driver/src/registry.rs`). A child built over them with `production_inference_for_child` opens no credential store, hydrates no account pool, starts no refresh coordinator and runs no discovery refresh. It keeps its own registry, builtin routes, inference settings and RPC facade. A child with an invocation-key override keeps a private stack (`may_share_auth`, `crates/driver/src/headless/kernel.rs`). The shared auth manager keeps the parent's provider-hook slot, so a `credential_disabled` event reaches the parent's observer (ADR 0078 Q5); the event carries no child identity, and none is added.
+
+Evidence: `crates/driver/src/registry.rs` (`SharedAuth`, `builtins_for_settings`, `production_inference_for_child`), `crates/driver/src/headless/kernel.rs` (`KernelOptions::shared_auth`, `may_share_auth`), `crates/driver/src/subagent/spawn.rs` (`SpawnRequest::shared_auth`, `TaskSessionTool::with_shared_auth`), `crates/driver/src/subagent/workpool_runtime.rs`, `crates/driver/tests/it/shared_auth_stack.rs`. Not yet written: the 16-child open-counting test and the benchmark that ADR 0078 requires before the convar's default flips.
+
 ## References
 
 - The Harness Playbook, "The inference" — "A provider is more than `stream`"

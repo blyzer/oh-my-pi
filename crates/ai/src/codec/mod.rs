@@ -1100,11 +1100,15 @@ pub struct BeforeRequestDenied {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CredentialDisabledObservation {
 	/// Catalog provider identity.
-	pub provider: ProviderId,
+	pub provider:      ProviderId,
 	/// Stable account identity, when known.
-	pub account:  Option<AccountId>,
+	pub account:       Option<AccountId>,
 	/// Authority-supplied disable cause.
-	pub cause:    Str,
+	pub cause:         Str,
+	/// Child session whose in-process work caused the disable (ADR 0078 Q5), or
+	/// `None` when the owning session caused it. Every caller of a shared
+	/// refresh reports its own child.
+	pub child_session: Option<Str>,
 }
 
 /// Session hook sink for provider request gates and response observations.

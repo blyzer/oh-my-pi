@@ -775,11 +775,16 @@ class ModelChangedEvent:
 
 @dataclass(frozen=True, slots=True)
 class CredentialDisabledEvent:
-    """Describe a provider credential disabled by the router."""
+    """Describe a provider credential disabled by the router.
+
+    `child_session` names the in-process child whose work caused the disable,
+    or is None when the owning session caused it.
+    """
 
     provider: str
     account: str | None
     cause: str
+    child_session: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -111,6 +111,9 @@ pub struct DriverSubagentSpawner {
 	pub hooks:           Option<LifecycleHooks>,
 	/// The parent's workspace trust decision; every child inherits it.
 	pub workspace_trust: TrustDecision,
+	/// The parent's shared authentication stack for children (ADR 0078 S2);
+	/// `None` composes each child's own.
+	pub shared_auth:     Option<crate::registry::SharedAuth>,
 }
 
 impl SubagentSpawner for DriverSubagentSpawner {
@@ -153,6 +156,7 @@ impl SubagentSpawner for DriverSubagentSpawner {
 				model: self.model.as_str(),
 				child,
 				workspace_trust: &self.workspace_trust,
+				shared_auth: self.shared_auth.as_ref(),
 			})
 			.map_err(|source| TaskFault { message: crate::fault(source) })?;
 			let handle = prepared.handle;
@@ -232,6 +236,7 @@ pub struct TaskSessionTool {
 	owner:           Str,
 	model:           Str,
 	workspace_trust: TrustDecision,
+	shared_auth:     Option<crate::registry::SharedAuth>,
 	spec:            ToolSpec,
 	/// Parent mutator for the completion probe (ADR 0056 P3); `None` unless an
 	/// interactive host composed this session.
@@ -264,6 +269,7 @@ impl TaskSessionTool {
 			owner,
 			model,
 			workspace_trust,
+			shared_auth: None,
 			spec: omp_tools::task::spec(),
 			probe: None,
 		}
@@ -271,6 +277,14 @@ impl TaskSessionTool {
 }
 
 impl TaskSessionTool {
+	/// Gives this session's children the parent's shared authentication stack
+	/// (ADR 0078 S2).
+	#[must_use]
+	pub fn with_shared_auth(mut self, shared: Option<crate::registry::SharedAuth>) -> Self {
+		self.shared_auth = shared;
+		self
+	}
+
 	/// Attaches the parent's mutator so this session's children get a
 	/// completion probe (ADR 0056 P3). Without it no probe runs.
 	#[must_use]
@@ -340,6 +354,7 @@ impl SessionTool for TaskSessionTool {
 					model: self.model.as_str(),
 					child,
 					workspace_trust: &self.workspace_trust,
+					shared_auth: self.shared_auth.as_ref(),
 				}) {
 					Ok(prepared) => prepared,
 					Err(source) => {
@@ -687,6 +702,9 @@ pub struct SpawnRequest<'a> {
 	/// The parent's workspace trust decision, which the child inherits
 	/// instead of evaluating its isolated view.
 	pub workspace_trust: &'a TrustDecision,
+	/// The parent's shared authentication stack; the child reuses it unless it
+	/// carries an invocation key (ADR 0078 S2).
+	pub shared_auth:     Option<&'a crate::registry::SharedAuth>,
 	/// Typed child request.
 	pub child:           ChildRequest,
 }
@@ -735,6 +753,7 @@ pub async fn spawn_child(
 
 #[derive(Clone)]
 struct PreparedChild {
+	shared_auth:     Option<crate::registry::SharedAuth>,
 	data_dir:        PathBuf,
 	project_root:    PathBuf,
 	sessions_dir:    PathBuf,
@@ -771,6 +790,7 @@ impl PreparedChild {
 			schema_mode: self.child.schema_mode,
 			agent: Some(AgentName::new(self.agent.clone())),
 			workspace_trust: WorkspaceTrustSource::Fixed(self.workspace_trust.clone()),
+			shared_auth: self.shared_auth.clone(),
 			..KernelOptions::default()
 		}
 	}
@@ -928,6 +948,7 @@ fn prepare_child(
 		handle,
 		paused,
 		workspace_trust: request.workspace_trust.clone(),
+		shared_auth: request.shared_auth.cloned(),
 	})
 }
 
@@ -936,7 +957,10 @@ fn spawn_child_task(
 	cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<JobSettlement> {
 	prepared.cancel = BackgroundToolCancellation::from_token_for_host(cancel);
-	tokio::spawn(async move {
+	// The child's work runs as this child, so a credential it disables names it
+	// when the parent observes the event (ADR 0078 Q5).
+	let child = prepared.id.clone();
+	tokio::spawn(omp_ai::auth::with_child_session(child, async move {
 		match run_child(prepared).await {
 			Ok(execution) => JobSettlement {
 				status:     execution.status,
@@ -953,7 +977,7 @@ fn spawn_child_task(
 				execution:  None,
 			},
 		}
-	})
+	}))
 }
 
 async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError> {
@@ -2092,6 +2116,7 @@ mod tests {
 		let (outgoing, _) = flume::unbounded();
 		let (_, incoming) = flume::unbounded();
 		PreparedChild {
+			shared_auth:     None,
 			data_dir:        root.join("data"),
 			project_root:    root.join("proj"),
 			sessions_dir:    root.join("sessions"),
