@@ -571,6 +571,16 @@ pub enum SandboxError {
 		#[source]
 		source:    io::Error,
 	},
+	/// The scoped egress relay cannot start: this host refuses loopback inside a
+	/// new network namespace, so no scoped command can be relayed.
+	#[error("sandbox backend {backend} cannot start the scoped egress relay: loopback cannot be raised in a new network namespace on this host")]
+	ScopedRelayUnavailable {
+		/// Backend whose relay cannot start.
+		backend: Backend,
+		/// The helper's report of the failing step, with its operating-system error.
+		#[source]
+		source:  io::Error,
+	},
 	/// A path-specific backend operation failed.
 	#[error("failed to execute sandbox backend {backend} operation {operation} for {path}")]
 	BackendPath {

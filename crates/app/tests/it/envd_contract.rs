@@ -2962,6 +2962,19 @@ async fn cancelled_exec_preserves_session_cwd_and_kills_term_ignoring_tree() {
 		)
 		.await
 		.expect("open session");
+	if let Err(setup) = omp_sandbox::scoped_relay_loopback() {
+		// This host refuses loopback in a new network namespace, so the scoped
+		// session cannot start its relay. The command is refused before it runs:
+		// no hang, and not reported as a denial.
+		match client.exec(exec_request(&opened.session, String::from("true"))).await {
+			Ok(_) => panic!("a scoped command ran on a host that refuses the relay: {setup}"),
+			Err(refused) => {
+				let rendered = format!("{refused:?}");
+				assert!(!rendered.contains("refused by the workspace sandbox"), "{rendered}");
+			},
+		}
+		return;
+	}
 	let child_pid = harness.root.path().join("child.pid");
 	let grandchild_pid = harness.root.path().join("grandchild.pid");
 	let script = format!(

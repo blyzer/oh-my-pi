@@ -433,9 +433,18 @@ impl ProductionAdwHost {
 		let mut run = match backend.start(request).await {
 			Ok(run) => run,
 			Err(error) if matches!(&error, ExecutionError::Infrastructure { .. }) => {
+				// The command never started, so this is not a sandbox denial: name the
+				// failure and every cause it carries (a refused relay, a launch error).
+				let mut text = format!("command did not start: {error}");
+				let mut cause = std::error::Error::source(&error);
+				while let Some(next) = cause {
+					text.push_str(": ");
+					text.push_str(&next.to_string());
+					cause = std::error::Error::source(next);
+				}
 				return Ok(PhaseResult {
 					accepted:    false,
-					feedback:    Str::new_static("command refused by the workspace sandbox"),
+					feedback:    Str::from(text),
 					verdict:     None,
 					independent: None,
 				});
@@ -1371,7 +1380,7 @@ requires = { network = "disabled" }
 			Ok(result) => result,
 			Err(ProductionError::Execution(ExecutionError::Infrastructure { .. })) => PhaseResult {
 				accepted:    false,
-				feedback:    Str::new_static("command refused by the workspace sandbox"),
+				feedback:    Str::new_static("the command's backend failed"),
 				verdict:     None,
 				independent: None,
 			},
@@ -1462,6 +1471,21 @@ requires = { network = "disabled" }
 		let phase = Arc::clone(&definition.workflow().phases()[0]);
 		assert_eq!(phase.requires.write, Some(WriteScope::WorkspaceWrite));
 		let spec = definition.spec(&phase.name).expect("spec");
+		if let Err(setup) = omp_sandbox::scoped_relay_loopback() {
+			// This host refuses loopback in a new network namespace: the scoped relay
+			// cannot start, so the phase is refused up front with the setup error.
+			// It neither runs nor is reported as a denial of the write.
+			let refusal = dispatch(&host, &phase, spec).await;
+			assert!(!refusal.accepted, "a phase ran on a host that refuses the relay");
+			assert!(
+				!refusal.feedback.contains("refused by the workspace sandbox"),
+				"a setup failure was reported as a denial: {}",
+				refusal.feedback
+			);
+			assert!(!escaped.exists(), "the phase wrote outside the workspace");
+			assert!(setup.to_string().contains("loopback"), "{setup}");
+			return;
+		}
 		let refused = dispatch(&host, &phase, spec).await;
 		assert!(!refused.accepted, "the write outside the workspace was accepted");
 		assert!(!escaped.exists(), "the phase wrote outside the workspace");

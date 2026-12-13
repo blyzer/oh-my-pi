@@ -3249,7 +3249,8 @@ fn classify_sandbox_denial(
 	let RunTerminal::Exited(exit_code) = result else {
 		return None;
 	};
-	(*exit_code != 0 && sandbox_denial_marker(stderr).is_some()).then_some(SandboxDenial {
+	(*exit_code != 0 && sandbox_denial_marker(stderr).is_some() && !is_sandbox_setup_failure(stderr))
+		.then_some(SandboxDenial {
 		exit_code: Some(*exit_code),
 		fact:      SandboxDenialFact::Unknown,
 	})
@@ -3269,6 +3270,16 @@ fn shell_path_denied_path(stderr: &[u8]) -> Option<Str> {
 	let path = path.rsplit_once(" to ").map_or(path, |(_, path)| path);
 	(!path.is_empty()).then(|| Str::from(path))
 }
+/// Whether the sandbox backend failed to set itself up (its launch or its relay
+/// never started). That is not a denial of the program's own action, so the
+/// classifier must not report it as one.
+fn is_sandbox_setup_failure(stderr: &[u8]) -> bool {
+	const SETUP_FAILURE: &[u8] = b"failed to execute sandbox backend";
+	stderr
+		.windows(SETUP_FAILURE.len())
+		.any(|window| window == SETUP_FAILURE)
+}
+
 fn sandbox_denial_marker(stderr: &[u8]) -> Option<usize> {
 	const PHRASES: &[&[u8]] = &[
 		b"sandbox denied",
@@ -7099,5 +7110,30 @@ mod tests {
 				source: FrameBoundsError::FrameTooLarge { limit: FRAME_MAX_BYTES, .. },
 			})
 		));
+	}
+}
+
+#[cfg(test)]
+mod sandbox_setup_failure_tests {
+	use super::*;
+
+	const SETUP: &[u8] = b"failed to execute sandbox backend bubblewrap operation launch: scoped relay child failed while bringing loopback up: Operation not permitted (os error 1)\n";
+
+	#[test]
+	fn a_backend_setup_failure_is_not_a_sandbox_denial() {
+		assert!(classify_sandbox_denial(true, None, &RunTerminal::Exited(1), None, SETUP).is_none());
+	}
+
+	#[test]
+	fn a_refused_program_action_is_still_a_denial() {
+		let denial = classify_sandbox_denial(
+			true,
+			None,
+			&RunTerminal::Exited(1),
+			None,
+			b"touch: Operation not permitted\n",
+		)
+		.expect("a refused action is a denial");
+		assert_eq!(denial.fact, SandboxDenialFact::Unknown);
 	}
 }

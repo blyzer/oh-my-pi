@@ -3576,3 +3576,19 @@ mod tests {
 		assert!(parts.spec_snapshot.contains("network=outbound"));
 	}
 }
+
+#[cfg(test)]
+mod scoped_relay_refusal_tests {
+	use super::{classify_unavailable, runs_unsandboxed};
+
+	/// A host that refuses the relay's loopback step must refuse the command,
+	/// never run it unsandboxed under approval.
+	#[test]
+	fn a_refused_scoped_relay_is_never_run_unsandboxed() {
+		let refused = omp_sandbox::SandboxError::ScopedRelayUnavailable {
+			backend: omp_sandbox::Backend::Bubblewrap,
+			source:  std::io::Error::other("bringing loopback up: Operation not permitted (os error 1)"),
+		};
+		assert!(!runs_unsandboxed(classify_unavailable(&refused)));
+	}
+}
