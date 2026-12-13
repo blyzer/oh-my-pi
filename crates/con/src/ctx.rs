@@ -136,7 +136,7 @@ impl Source {
 		match self {
 			Self::Config(_) => Origin::Archive,
 			Self::Session => Origin::Session,
-			Self::Console => Origin::Script(Str::new_static("console")),
+			Self::Console => Origin::Script(Str::new_static(CONSOLE_ORIGIN)),
 			Self::Subagent | Self::Agent(_) | Self::ProjectSubagent | Self::ProjectAgent(_) => {
 				Origin::Class
 			},
@@ -1660,7 +1660,7 @@ impl Ctx {
 	/// Executes one interactive command stream strictly.
 	pub fn run(&self, src: &str) -> ConResult<Output> {
 		self
-			.eval(&src.to_str(), false, &Origin::Script(Str::new_static("console")), Authority::User)
+			.eval(&src.to_str(), false, &Origin::Script(Str::new_static(CONSOLE_ORIGIN)), Authority::User)
 			.map(|_| Output { line: 1 })
 	}
 
@@ -1676,7 +1676,7 @@ impl Ctx {
 	/// continues.
 	pub fn exec_lenient(&self, src: impl IntoStr) -> ExecOutcome {
 		self
-			.eval(&src.to_str(), true, &Origin::Script(Str::new_static("console")), Authority::User)
+			.eval(&src.to_str(), true, &Origin::Script(Str::new_static(CONSOLE_ORIGIN)), Authority::User)
 			.unwrap_or_else(|_| unreachable!("lenient eval never errors"))
 	}
 
@@ -2357,7 +2357,7 @@ impl Ctx {
 	/// press count after the single matching release.
 	fn exec_key_repeat(&self, script: &Str) -> ConResult<Vec<Output>> {
 		let stmts = script::parse(script)?;
-		let origin = Origin::Script(Str::new_static("console"));
+		let origin = Origin::Script(Str::new_static(CONSOLE_ORIGIN));
 		let mut output = Vec::new();
 		for stmt in &stmts {
 			let Some(name) = stmt.args[0].as_atom() else {
