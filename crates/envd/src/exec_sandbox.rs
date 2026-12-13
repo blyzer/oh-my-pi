@@ -394,6 +394,14 @@ impl ExecSandbox {
 			};
 		}
 		let runner = Runner::native_command()?;
+		if matches!(requested, NetworkConfinement::Scoped)
+			&& matches!(network, NetworkSource::Fresh(SandboxConsumer::Session))
+		{
+			// A session's scoped egress relays through a loopback step inside a new
+			// network namespace. A host that refuses that step refuses the command
+			// up front, with the cause, rather than launching and failing.
+			omp_sandbox::scoped_relay_loopback()?;
+		}
 		let network = resolve_network(settings, requested, network, amendment).map_err(|source| {
 			SandboxError::BackendIo {
 				backend: runner.backend(),

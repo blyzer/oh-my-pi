@@ -50,11 +50,6 @@ pub fn compile(
 		});
 	}
 	let scoped_proxy = spec.proxy_socket.is_some();
-	if scoped_proxy {
-		// The relay raises loopback in a new namespace; a host that refuses it
-		// cannot relay scoped egress, so refuse now rather than launch and fail.
-		loopback_relay_check()?;
-	}
 	let mut unavailable = requested.difference(Backend::Bubblewrap.capabilities());
 	let mut temporary_writable = spec.allow_temp.then(temp_roots).unwrap_or_default();
 	if spec.allow_temp {
