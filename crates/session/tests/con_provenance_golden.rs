@@ -16,6 +16,7 @@ const CONSOLE: &str = include_str!("../../../fixtures/journal-con/con-console.om
 const MODEL: &str = include_str!("../../../fixtures/journal-con/con-model.oms");
 const UNKNOWN: &str = include_str!("../../../fixtures/journal-con/con-unknown-plain.oms");
 const NEWER: &str = include_str!("../../../fixtures/journal-con/con-downgrade-refused.oms");
+const ORIGINLESS: &str = include_str!("../../../fixtures/journal-con/con-originless.oms");
 
 /// Copies one golden journal into a scratch directory the caller keeps alive.
 fn copy(text: &str) -> (tempfile::TempDir, PathBuf) {
@@ -87,4 +88,24 @@ fn a_newer_provenance_token_refuses_the_whole_session_untouched() {
 		"{error}"
 	);
 	assert_eq!(fs::read_to_string(&path).expect("read"), NEWER, "a refused journal is untouched");
+}
+
+#[test]
+fn a_var_without_an_origin_refuses_the_whole_session_untouched() {
+	let (_directory, path) = copy(ORIGINLESS);
+	let Err(error) = Session::open(&path, ComponentRegistry::standard()) else {
+		panic!("a var without an origin must not resume");
+	};
+	assert!(
+		matches!(
+			&error,
+			SessionError::MissingProvenance { name } if name.as_str() == "test::journal_plain"
+		),
+		"{error}"
+	);
+	assert_eq!(
+		fs::read_to_string(&path).expect("read"),
+		ORIGINLESS,
+		"a refused journal is untouched"
+	);
 }

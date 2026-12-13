@@ -15,9 +15,11 @@ const LAYER_ORIGIN: &str = "session";
 /// Who made a journaled session convar write (ADR 0072 D2; option A2 of
 /// `docs/research/journal-convar-provenance.md`).
 ///
-/// The provenance is a token in the write's `origin` prop. The token grammar
-/// is the record's version: a journal needs no version bump and no migration,
-/// and a record without a recognised token reads as [`Self::Unknown`]. Never
+/// The provenance is a token in the write's `origin` prop. A session that
+/// records it declares genesis version 2, so an older build refuses the whole
+/// session rather than replay it without provenance. No migration rewrites a
+/// version 1 session: its writes carry the legacy layer label and read as
+/// [`Self::Unknown`], as does any record whose token is not recognised. Never
 /// infer provenance from the layer label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConProvenance {
@@ -133,6 +135,28 @@ pub fn unrecognised_provenance(dom: &Dom) -> Option<(Str, Str)> {
 		let known = ConProvenance::from_origin(token) != ConProvenance::Unknown
 			|| LEGACY_ORIGINS.contains(&token);
 		(!known).then(|| (write.name, write.origin))
+	})
+}
+
+/// The name of the first `<var>` with no `origin` prop; an empty name when the
+/// record has none either. Every write omp journals carries an `origin`, so a
+/// record without one did not come from omp, and resuming refuses the session
+/// instead of skipping it.
+#[must_use]
+pub fn originless_var(dom: &Dom) -> Option<Str> {
+	let con = con_handle(dom)?;
+	let name_key = PropKey::Known(PropId::Name);
+	let origin_key = PropKey::Custom(Str::new_static(ORIGIN));
+	dom.children(con).iter().find_map(|handle| {
+		let node = dom.get(*handle)?;
+		let originless = node.tag == Tag::Known(KnownTag::Var)
+			&& node.prop(&origin_key).and_then(Value::as_str).is_none();
+		originless.then(|| {
+			node
+				.prop(&name_key)
+				.and_then(Value::as_str)
+				.map_or_else(|| Str::new_static(""), |name| Str::new(name))
+		})
 	})
 }
 

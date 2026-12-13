@@ -275,7 +275,11 @@ The last row is an owner decision (2026-12-13, "unknown/legacy keeps today's beh
 
 ### Migration
 
-None. `GENESIS_VERSION` stays `1`. An old journal loads and reads as unknown. Resuming a legacy journal writes nothing (`legacy_records_are_not_rewritten_on_resume`).
+None. A version 1 session loads and reads as unknown; resuming a legacy journal writes nothing (`legacy_records_are_not_rewritten_on_resume`).
+
+Owner decision 1 (2026-12-13): `GENESIS_VERSION` is bumped from `1` to `2` (`crates/journal/src/data.rs`). Every session this build creates declares version 2. Run journals keep version 1 (`RUN_GENESIS_VERSION`, `crates/journal/src/runlog.rs`), so run logs stay readable by builds that predate this change. A build that predates it refuses a version 2 session with `JournalError::NewerGenesisVersion`, so such a session cannot be downgraded: the cost is that every session written from now on is non-downgradable.
+
+Owner decision 2 (2026-12-13): a `<var>` with no `origin` prop is refused, not skipped. `Session::restore` returns `SessionError::MissingProvenance` and the journal file is left untouched (`originless_var` in `crates/session/src/components/con.rs`; fixture `fixtures/journal-con/con-originless.oms`).
 
 ### Recording sites (audit, 2026-12-13)
 
@@ -290,11 +294,13 @@ None. `GENESIS_VERSION` stays `1`. An old journal loads and reads as unknown. Re
 - An older binary ignores the token: `hydrate` never read `origin`, and `con_writes` still returns the record. It restores every write as unknown, so a model write it restores to a `model_writable` variable is model-tagged (its #996 behaviour). Its replay is no better than before this change.
 - An older binary that rewrites a value overwrites `origin` with `session`, which reads as unknown. A stale actor is never read back (`an_older_writer_rewrite_resets_provenance_to_unknown`).
 - Nothing in a binary that predates this change refuses: the journal kind and genesis are unchanged, and `Patch` ignores the extra token. This build refuses a journal carrying a token it does not recognise, so a future build that adds a token is refused whole by this one.
-- Making pre-change binaries refuse needs a journal format change, which this slice does not make. The options, for the owner: (A) bump `GENESIS_VERSION` to 2, which pre-change readers refuse with `NewerGenesisVersion` but makes every later session non-downgradable; (B) a new journal kind for provenance-tagged writes, refused by pre-change readers with `NewerRevision`, which only affects sessions that made such a write; (C) accept the gap. None is applied.
+- Pre-change binaries refuse a session this build writes: option A, applied by owner decision 1 (see Migration). The rejected alternatives were a new journal kind for provenance-tagged writes (B) and accepting the gap (C).
 
 ### Tests (named as implemented)
 
 - `crates/driver/src/headless/con_journal.rs`: `replay_then_writecfg_then_restart_user_write_is_persisted`, `replay_then_writecfg_then_restart_script_write_is_persisted`, `replay_then_writecfg_then_restart_model_write_is_never_persisted`, `replay_then_writecfg_then_restart_unknown_legacy_write_is_never_persisted`, `replay_then_writecfg_then_restart_unknown_legacy_ordinary_write_keeps_todays_behaviour`, `model_writes_are_never_persisted_after_resume`, `user_write_replaces_model_tag_with_same_value`, `user_preferences_in_config_cfg_survive_resume_and_writecfg`, `replayed_model_write_meets_the_model_gates`, `legacy_records_are_not_rewritten_on_resume`, `typed_origins_survive_an_older_reader`, `child_scope_resume_keeps_model_tag_and_inherited_values_are_not_persisted` (the existing child-scope tests are unchanged and pass).
+- `crates/session/tests/con_provenance_golden.rs`: `a_var_without_an_origin_refuses_the_whole_session_untouched`.
+- `crates/session/tests/newer_journal.rs`: `a_session_this_build_creates_declares_genesis_version_2`.
 - `crates/session/tests/con_provenance.rs`: `typed_tokens_round_trip_as_their_provenance`, `legacy_session_origin_reads_as_unknown`, `director_origin_reads_as_unknown`, `unrecognised_tokens_refuse_the_session_on_resume`, `an_older_writer_rewrite_resets_provenance_to_unknown`, `every_provenance_token_round_trips_through_the_grammar`.
 - `crates/con/tests/model_provenance.rs`: `restore_with_provenance_model_is_session_only_and_excluded_from_dump`, `restore_with_provenance_user_and_script_are_dumped`, `restore_with_provenance_unknown_on_an_ordinary_variable_is_dumped`, `restore_with_provenance_model_to_an_unflagged_variable_is_refused`.
 

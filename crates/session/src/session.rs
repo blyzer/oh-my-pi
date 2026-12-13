@@ -70,6 +70,14 @@ pub enum SessionError {
 		/// The unrecognised `origin` token.
 		origin: omp_core::Str,
 	},
+	/// A `<var>` record has no `origin` prop. Every write omp journals carries
+	/// one, so the record did not come from omp and its provenance cannot be
+	/// known: the whole session is refused rather than the record skipped.
+	#[error("convar `{name}` has no recorded provenance; the session was not written by omp")]
+	MissingProvenance {
+		/// Canonical convar name; empty when the record has none.
+		name: omp_core::Str,
+	},
 	/// Journal persistence or framing failed.
 	#[error(transparent)]
 	Journal(#[from] JournalError),
@@ -360,6 +368,9 @@ impl Session {
 		session.rebuild_all()?;
 		if let Some((name, origin)) = crate::components::con::unrecognised_provenance(&session.dom) {
 			return Err(SessionError::UnrecognisedProvenance { name, origin });
+		}
+		if let Some(name) = crate::components::con::originless_var(&session.dom) {
+			return Err(SessionError::MissingProvenance { name });
 		}
 		Ok(session)
 	}

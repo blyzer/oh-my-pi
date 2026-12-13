@@ -12,7 +12,12 @@ use crate::{EntryId, blob::BlobRef, idempotency::IdempotencyKey};
 /// [`crate::Journal::open`] and [`crate::Journal::scan`] refuse a journal
 /// whose genesis declares a larger version, so a file written by a newer omp
 /// fails with a typed error instead of replaying wrongly.
-pub const GENESIS_VERSION: u32 = 1;
+///
+/// Version 2 marks a session whose convar writes carry a provenance token in
+/// their `origin` prop. A build that predates it refuses such a session with
+/// [`crate::JournalError::NewerGenesisVersion`], so no older omp reopens it.
+/// Sessions created by any earlier build still open and read as before.
+pub const GENESIS_VERSION: u32 = 2;
 
 /// `journal@1` genesis payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
