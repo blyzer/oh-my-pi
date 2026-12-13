@@ -563,8 +563,9 @@ impl ExecHost {
 		self.compiled_sandbox(true, SandboxConsumer::Child)
 	}
 
+	/// Compiles the sandbox for one named or detached process.
 	fn detached_sandbox(&self) -> Result<Option<Arc<ExecSandbox>>, ExecError> {
-		self.compiled_sandbox(false, SandboxConsumer::Child)
+		self.compiled_sandbox(false, SandboxConsumer::Detached)
 	}
 
 	fn compiled_sandbox(
