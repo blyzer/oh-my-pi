@@ -325,4 +325,6 @@ BuildBuddy, on code commit `ca78085940` (audit fixes, refusal, golden fixtures):
 | `remote-plain-test` | `omp-tools` | 871 passed, 0 skipped | `ab609d5a-c380-40dd-b587-72c9bd70c283` |
 | `remote-plain-test` | `omp-driver` | 986 passed, 1 failed | `99716640-27c3-4d47-8a0a-2ce2cb23ff09` |
 
-The one `omp-driver` failure is the same sandbox test named above.
+The one `omp-driver` failure is the same sandbox test named above. It also fails on the PR's earlier commit `806607ce87`, before the changes in this section, so it is not caused by them.
+
+A later commit, `a47c75549e`, adds one assertion to the refusal test: the journal bytes are unchanged after a refused resume. Its runs: fmt-check-rust `96ad57b0-c7db-427d-a764-9dce9d881afa` (pass); `omp-session` `3761931d-a761-4aef-853f-484791e8617e` (115 passed, 1 skipped). The `omp-con`, `omp-tools` and `omp-driver` code is unchanged since `ca78085940`.
