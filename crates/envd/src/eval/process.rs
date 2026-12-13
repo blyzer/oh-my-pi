@@ -3100,6 +3100,204 @@ mod tests {
 		));
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn wrapped_child_trusts_the_declared_host_pid_instead_of_getppid() {
+		// SAFETY: getppid has no preconditions and does not access memory.
+		let actual = u32::try_from(unsafe { libc::getppid() }).expect("parent PID is positive");
+		// A launcher's pid stands in for getppid inside a PID namespace, so a
+		// declared host pid that differs from it still validates.
+		validate_parent_identity(actual.saturating_add(1), true)
+			.expect("wrapped child accepts its declared host pid");
+		assert!(matches!(
+			validate_parent_identity(0, true),
+			Err(ProcessError::InvalidParentIdentity)
+		));
+		assert!(matches!(
+			validate_parent_identity(1, true),
+			Err(ProcessError::InvalidParentIdentity)
+		));
+	}
+
+	fn external_runner_init(parent_pid: u32, wrapped: bool) -> ParentFrame {
+		ParentFrame::Init {
+			token: Str::from("runner-test-token"),
+			session_id: Bytes::from_static(b"runner-test"),
+			parent_pid,
+			wrapped,
+			capabilities: Vec::new(),
+			prelude: Vec::new(),
+			python_prelude: Str::from(PYTHON_PRELUDE),
+			interrupt_grace: Str::from("1s"),
+		}
+	}
+
+	/// Launches the real external runner, sends `init` as its first frame and
+	/// returns the first frame it answers with. A runner that accepts is
+	/// released by closing its stdin, its normal end of life.
+	#[cfg(unix)]
+	fn external_runner_first_answer(init: ParentFrame) -> serde_json::Value {
+		use std::io::{BufRead as _, BufReader, Write as _};
+
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let runner = stage_external_runner().expect("stage external runner");
+		let mut line = serde_json::to_vec(&init).expect("encode init frame");
+		line.push(b'\n');
+		let mut child = process::Command::new(&interpreter)
+			.arg("-u")
+			.arg(&runner)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.spawn()
+			.expect("launch external runner");
+		let mut stdin = child.stdin.take().expect("runner stdin");
+		stdin.write_all(&line).expect("write init frame");
+		let mut stdout = BufReader::new(child.stdout.take().expect("runner stdout"));
+		let mut first = String::new();
+		stdout
+			.read_line(&mut first)
+			.expect("read first runner frame");
+		drop(stdin);
+		let _ = child.wait();
+		let _ = fs::remove_file(&runner);
+		serde_json::from_str(&first).expect("runner frame is JSON")
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn external_runner_accepts_an_unwrapped_child_whose_parent_matches() {
+		let answer = external_runner_first_answer(external_runner_init(process::id(), false));
+		assert_eq!(answer["kind"], "ready", "{answer}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn external_runner_refuses_an_unwrapped_child_whose_parent_mismatches() {
+		let answer =
+			external_runner_first_answer(external_runner_init(process::id().saturating_add(1), false));
+		assert_eq!(answer["kind"], "fatal", "{answer}");
+		assert!(
+			answer["message"]
+				.as_str()
+				.is_some_and(|message| message.contains("parent identity is invalid")),
+			"{answer}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn external_runner_accepts_a_wrapped_child_with_the_declared_host_pid() {
+		// The runner's getppid is the test process here, not the declared pid: the
+		// same shape bwrap's PID namespace produces.
+		let answer =
+			external_runner_first_answer(external_runner_init(process::id().saturating_add(1), true));
+		assert_eq!(answer["kind"], "ready", "{answer}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn external_runner_refuses_a_wrapped_child_without_a_host_pid() {
+		let answer = external_runner_first_answer(external_runner_init(1, true));
+		assert_eq!(answer["kind"], "fatal", "{answer}");
+		assert!(
+			answer["message"]
+				.as_str()
+				.is_some_and(|message| message.contains("parent identity is invalid")),
+			"{answer}"
+		);
+	}
+
+	/// A real eval child launched through a live bubblewrap namespace must
+	/// accept its Init frame. `--unshare-all` makes its `getppid` the
+	/// launcher's, so this passes only because the host declares the child
+	/// wrapped; it also keeps the watchdog from killing a child whose getppid
+	/// never matches the host.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn sandboxed_external_eval_child_runs_under_bubblewrap() {
+		use crate::{
+			exec_sandbox::SandboxConsumer,
+			exec_settings::{ExecSandboxMode, SandboxSettings},
+		};
+
+		if !omp_sandbox::backend_status(omp_sandbox::Backend::Bubblewrap).is_available() {
+			assert!(
+				env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+				"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+			);
+			eprintln!("skipped: Bubblewrap is unavailable on this host");
+			return;
+		}
+		use omp_tool::Registry;
+
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let workspace = tempfile::tempdir().expect("workspace");
+		let root = workspace.path().to_path_buf();
+		let settings =
+			SandboxSettings { mode: ExecSandboxMode::WorkspaceWrite, ..SandboxSettings::default() };
+		let sandbox = ExecSandbox::compile(&settings, &root, true, SandboxConsumer::Child)
+			.expect("compile workspace sandbox")
+			.expect("workspace sandbox is active");
+		assert!(sandbox.wraps_command(), "a bubblewrap sandbox launches the child through bwrap");
+		let host = Arc::new(SessionBridgeHost::new());
+		host
+			.bind_registry(Arc::new(Registry::new()))
+			.expect("bind empty bridge registry");
+		let session = Bytes::from_static(b"sandboxed-runner");
+		let mut child = EvalChild::spawn(
+			Path::new("unused-for-external-python"),
+			&interpreter,
+			&session,
+			&root,
+			Arc::clone(&host),
+			"1s".parse().expect("interrupt grace"),
+			Some(sandbox),
+		)
+		.await
+		.expect("launch sandboxed external runner");
+		let (events, received) = flume::unbounded();
+		let reset = AtomicBool::new(false);
+		let disposition = child
+			.run_cell(
+				Bytes::from_static(b"sandboxed-runner:cell-1"),
+				RunRequest {
+					// The sleep spans several watchdog ticks: a child killed by a
+					// getppid mismatch would never finish this cell.
+					code:    sf!("import time\ntime.sleep(0.5)\n'sandboxed-ok'"),
+					timeout: None,
+					reset:   false,
+					runtime: runtime_snapshot(root.clone()),
+				},
+				CancellationToken::new(),
+				&events,
+				"owner",
+				&session,
+				host,
+				&reset,
+				None,
+				true,
+			)
+			.await;
+		assert!(matches!(disposition, RunCellDisposition::Keep));
+		let completion = received
+			.try_iter()
+			.find_map(|event| match event.expect("successful run event") {
+				RunEvent::Completed(completion) => Some(completion),
+				_ => None,
+			})
+			.expect("terminal completion");
+		assert!(
+			matches!(completion.status.outcome, CellOutcome::Complete),
+			"the sandboxed eval cell must complete"
+		);
+		let value = completion.result.and_then(|value| value.json);
+		assert_eq!(value, Some(Value::from("sandboxed-ok")));
+		child.terminate().await;
+	}
+
 	#[test]
 	fn dead_kernel_cancellation_retries_only_without_caller_abort_and_only_once() {
 		assert!(should_retry_dead_kernel_cancellation(CellOutcome::Cancelled, false, false, true,));
