@@ -2547,6 +2547,21 @@ pub(crate) const fn may_share_auth(convar_on: bool, invocation_key_set: bool) ->
 	convar_on && !invocation_key_set
 }
 
+/// Keeps a stack the parent handed in only when this composition shares: the
+/// convar is on and no invocation key is set. Otherwise the child composes its
+/// own stack, so nothing shares while the flag is off (ADR 0078 S2).
+pub(crate) fn gate_inherited_auth<T>(
+	shared: Option<T>,
+	convar_on: bool,
+	invocation_key_set: bool,
+) -> Option<T> {
+	if may_share_auth(convar_on, invocation_key_set) {
+		shared
+	} else {
+		None
+	}
+}
+
 /// Composes the production environment, inference route, tools, prompt, and
 /// authoritative `.oms` session for a headless command.
 pub async fn compose_kernel(
@@ -2883,7 +2898,9 @@ pub async fn compose_kernel(
 	// composed, unless it carries an invocation-key override (which keeps a private
 	// stack).
 	let invocation_key_set = options.api_key.is_some();
-	let inherited_auth = options.shared_auth.clone().filter(|_| !invocation_key_set);
+	let share_convar = crate::subagent::settings::SV_TASK_SHARED_AUTH_STACK.get(&ctx);
+	let inherited_auth =
+		gate_inherited_auth(options.shared_auth.clone(), share_convar, invocation_key_set);
 	let backend = match options.gateway {
 		Some(channel) => Err(channel),
 		None => Ok(match inherited_auth.as_ref() {
@@ -2915,10 +2932,7 @@ pub async fn compose_kernel(
 	// The stack this composition offers its own in-process children: the one it
 	// inherited, else its own production stack when the convar is on and no
 	// invocation key is set.
-	let published_auth = if !may_share_auth(
-		crate::subagent::settings::SV_TASK_SHARED_AUTH_STACK.get(&ctx),
-		invocation_key_set,
-	) {
+	let published_auth = if !may_share_auth(share_convar, invocation_key_set) {
 		None
 	} else if let Some(shared) = inherited_auth {
 		Some(shared)
@@ -6387,7 +6401,24 @@ mod tests {
 
 #[cfg(test)]
 mod shared_auth_gate_tests {
-	use super::may_share_auth;
+	use super::{gate_inherited_auth, may_share_auth};
+
+	#[test]
+	fn inherited_stack_is_dropped_while_the_convar_is_off() {
+		assert_eq!(gate_inherited_auth(Some(1), false, false), None);
+		assert_eq!(gate_inherited_auth(Some(1), false, true), None);
+	}
+
+	#[test]
+	fn inherited_stack_is_dropped_under_an_invocation_key() {
+		assert_eq!(gate_inherited_auth(Some(1), true, true), None);
+	}
+
+	#[test]
+	fn inherited_stack_is_kept_only_when_sharing() {
+		assert_eq!(gate_inherited_auth(Some(1), true, false), Some(1));
+		assert_eq!(gate_inherited_auth::<u8>(None, true, false), None);
+	}
 
 	#[test]
 	fn convar_off_never_shares() {
