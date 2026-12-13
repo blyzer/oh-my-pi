@@ -708,6 +708,11 @@ pub fn strict_sandbox_available(root: &Path) -> Result<bool, VerificationRuntime
 	if !closed_input_backend_available() {
 		return Ok(false);
 	}
+	// A host that refuses the scoped relay's loopback step cannot start the
+	// sessions a strict verification runs: it is not a supported host.
+	if omp_sandbox::scoped_relay_loopback().is_err() {
+		return Ok(false);
+	}
 	let root = canonical(root)?;
 	let ctx = strict_context(
 		&root,
