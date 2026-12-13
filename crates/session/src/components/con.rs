@@ -123,8 +123,9 @@ pub fn con_writes(dom: &Dom) -> Vec<ConWrite> {
 const LEGACY_ORIGINS: [&str; 2] = [LAYER_ORIGIN, "director"];
 
 /// The first convar whose `origin` token is neither a token this build knows
-/// nor a legacy value: a journal a newer build wrote. Resuming refuses the whole
-/// session rather than replay a write with provenance this build cannot read.
+/// nor a legacy value: a journal a newer build wrote. Resuming refuses the
+/// whole session rather than replay a write with provenance this build cannot
+/// read.
 #[must_use]
 pub fn unrecognised_provenance(dom: &Dom) -> Option<(Str, Str)> {
 	con_writes(dom).into_iter().find_map(|write| {

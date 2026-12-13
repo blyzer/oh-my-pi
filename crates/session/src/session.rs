@@ -60,7 +60,10 @@ pub enum SessionError {
 	/// A convar carries a provenance token this build does not understand, so a
 	/// newer build wrote the journal. Resuming would replay the write with
 	/// provenance this build cannot read; the whole session is refused.
-	#[error("convar `{name}` carries provenance `{origin}` this build does not understand; the session was written by a newer build")]
+	#[error(
+		"convar `{name}` carries provenance `{origin}` this build does not understand; the session \
+		 was written by a newer build"
+	)]
 	UnrecognisedProvenance {
 		/// Canonical convar name.
 		name:   omp_core::Str,

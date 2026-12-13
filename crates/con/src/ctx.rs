@@ -99,9 +99,7 @@ impl WriteProvenance {
 	fn of_write(origin: &Origin, source: SetSource) -> Self {
 		match source {
 			SetSource::Model => Self::Model,
-			SetSource::Script
-				if matches!(origin, Origin::Script(name) if name.as_str() == CONSOLE_ORIGIN) =>
-			{
+			SetSource::Script if matches!(origin, Origin::Script(name) if name.as_str() == CONSOLE_ORIGIN) => {
 				Self::User
 			},
 			SetSource::Script | SetSource::Code | SetSource::Replication => Self::Script,
@@ -962,7 +960,9 @@ impl Ctx {
 			_ => Origin::Script(Str::new_static(SCRIPT_ORIGIN)),
 		};
 		let var = self.var(name)?;
-		self.commit_layer_source(var, value, origin, source).map(|_| ())
+		self
+			.commit_layer_source(var, value, origin, source)
+			.map(|_| ())
 	}
 
 	/// [`Ctx::set_value`], reporting the layer that received the write.

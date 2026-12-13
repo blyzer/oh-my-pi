@@ -525,7 +525,8 @@ mod tests {
 	const GOLDEN_SCRIPT: &str = include_str!("../../../../fixtures/journal-con/con-script.oms");
 	const GOLDEN_CONSOLE: &str = include_str!("../../../../fixtures/journal-con/con-console.oms");
 	const GOLDEN_MODEL: &str = include_str!("../../../../fixtures/journal-con/con-model.oms");
-	const GOLDEN_UNKNOWN: &str = include_str!("../../../../fixtures/journal-con/con-unknown-plain.oms");
+	const GOLDEN_UNKNOWN: &str =
+		include_str!("../../../../fixtures/journal-con/con-unknown-plain.oms");
 
 	/// Resumes golden journal `text` in a fresh process whose user configuration
 	/// is `saved`, and returns that process's console.
@@ -593,8 +594,8 @@ mod tests {
 		};
 	}
 
-	/// A toggle commits with the provenance of the statement that ran it: console
-	/// input is the user's, any other statement's is a script's.
+	/// A toggle commits with the provenance of the statement that ran it:
+	/// console input is the user's, any other statement's is a script's.
 	#[test]
 	fn a_toggle_journals_the_provenance_of_its_own_statement() {
 		let directory = tempfile::tempdir().expect("tempdir");
@@ -603,11 +604,9 @@ mod tests {
 		let mut session = open(&path);
 		let journal =
 			Arc::new(ConJournal::attach(Arc::clone(&ctx), session.dom(), ClassScope::Composed, TRUST));
-		ctx
-			.exec("toggle test::journal_flag", omp_con::Source::Console)
+		ctx.exec("toggle test::journal_flag", omp_con::Source::Console)
 			.expect("a console toggle");
-		ctx
-			.exec("toggle test::journal_scripted", omp_con::Source::Session)
+		ctx.exec("toggle test::journal_scripted", omp_con::Source::Session)
 			.expect("a statement toggle");
 		journal.flush(&mut session).expect("flush journals");
 		assert_eq!(provenance_of(&session, "test::journal_flag"), Some(ConProvenance::User));

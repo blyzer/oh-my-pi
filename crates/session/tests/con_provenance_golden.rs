@@ -25,6 +25,10 @@ fn copy(text: &str) -> (tempfile::TempDir, PathBuf) {
 	(directory, path)
 }
 
+fn resume(path: &PathBuf) -> Session {
+	Session::open(path, ComponentRegistry::standard()).expect("the golden journal opens")
+}
+
 fn record(session: &Session, name: &str) -> ConWrite {
 	con_writes(session.dom())
 		.into_iter()
@@ -35,7 +39,7 @@ fn record(session: &Session, name: &str) -> ConWrite {
 #[test]
 fn a_script_write_resumes_with_script_provenance() {
 	let (_directory, path) = copy(SCRIPT);
-	let session = Session::open(&path, ComponentRegistry::standard()).expect("the golden journal opens");
+	let session = resume(&path);
 	let write = record(&session, "test::journal_plain");
 	assert_eq!(write.provenance(), ConProvenance::Script);
 	assert_eq!(write.value.as_str(), "5");
@@ -44,7 +48,7 @@ fn a_script_write_resumes_with_script_provenance() {
 #[test]
 fn a_console_write_resumes_with_user_provenance() {
 	let (_directory, path) = copy(CONSOLE);
-	let session = Session::open(&path, ComponentRegistry::standard()).expect("the golden journal opens");
+	let session = resume(&path);
 	let write = record(&session, "test::journal_plain");
 	assert_eq!(write.provenance(), ConProvenance::User);
 	assert_eq!(write.value.as_str(), "4");
@@ -53,7 +57,7 @@ fn a_console_write_resumes_with_user_provenance() {
 #[test]
 fn a_model_write_resumes_with_model_provenance() {
 	let (_directory, path) = copy(MODEL);
-	let session = Session::open(&path, ComponentRegistry::standard()).expect("the golden journal opens");
+	let session = resume(&path);
 	let write = record(&session, "test::journal_model");
 	assert_eq!(write.provenance(), ConProvenance::Model);
 	assert_eq!(write.value.as_str(), "9");
@@ -62,7 +66,7 @@ fn a_model_write_resumes_with_model_provenance() {
 #[test]
 fn an_unknown_origin_on_an_ordinary_write_still_resumes() {
 	let (_directory, path) = copy(UNKNOWN);
-	let session = Session::open(&path, ComponentRegistry::standard()).expect("the golden journal opens");
+	let session = resume(&path);
 	let write = record(&session, "test::journal_plain");
 	assert_eq!(write.provenance(), ConProvenance::Unknown);
 	assert_eq!(write.value.as_str(), "7");

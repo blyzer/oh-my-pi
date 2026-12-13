@@ -86,9 +86,10 @@ fn director_origin_reads_as_unknown() {
 #[test]
 fn unrecognised_tokens_refuse_the_session_on_resume() {
 	let directory = tempfile::tempdir().expect("tempdir");
-	for (index, origin) in ["session:admin", "Session:User", "session:user ", "session:model:extra", ""]
-		.into_iter()
-		.enumerate()
+	for (index, origin) in
+		["session:admin", "Session:User", "session:user ", "session:model:extra", ""]
+			.into_iter()
+			.enumerate()
 	{
 		let path = directory.path().join(format!("unknown-{index}.oms"));
 		let mut session = open(&path);
@@ -98,10 +99,7 @@ fn unrecognised_tokens_refuse_the_session_on_resume() {
 		let Err(error) = Session::open(&path, ComponentRegistry::standard()) else {
 			panic!("{origin:?} must refuse the session");
 		};
-		assert!(
-			matches!(error, SessionError::UnrecognisedProvenance { .. }),
-			"{origin:?}: {error}"
-		);
+		assert!(matches!(error, SessionError::UnrecognisedProvenance { .. }), "{origin:?}: {error}");
 	}
 }
 
