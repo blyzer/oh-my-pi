@@ -595,7 +595,7 @@ impl ExecHost {
 				Ok(None)
 			},
 			Err(source) => {
-				Err(ExecError::Sandbox { mode: settings.mode.into(), source: Box::new(source) })
+				Err(ExecError::Sandbox { mode: settings.mode.into(), cause: Box::new(source) })
 			},
 		}
 	}

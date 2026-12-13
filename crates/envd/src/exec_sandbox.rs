@@ -2003,6 +2003,10 @@ mod tests {
 			assert!(compiled.is_err());
 			return;
 		}
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			assert!(compiled.is_err(), "a refusing host refuses the scoped session");
+			return;
+		}
 		let sandbox = compiled
 			.expect("network-only policy")
 			.expect("network-only wrapper");
@@ -2148,6 +2152,10 @@ mod tests {
 			.expect("probe wrapper");
 		assert_eq!(probe.network, NetworkConfinement::Scoped);
 		assert!(probe.proxy.is_none());
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			super::scoped_relay_refusal_tests::assert_session_refused(&settings, workspace.path());
+			return;
+		}
 		let session =
 			ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Session)
 				.expect("session policy")
@@ -2312,6 +2320,10 @@ mod tests {
 		let workspace = tempfile::tempdir().expect("workspace");
 		let outside = tempfile::tempdir().expect("outside");
 		let settings = SandboxSettings::default();
+		if super::scoped_relay_refusal_tests::scoped_relay_refused() {
+			super::scoped_relay_refusal_tests::assert_session_refused(&settings, workspace.path());
+			return;
+		}
 		let degraded = {
 			let _fails = BrokerStartFails::arm();
 			ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Session)
@@ -3587,7 +3599,26 @@ mod tests {
 
 #[cfg(test)]
 mod scoped_relay_refusal_tests {
-	use super::{classify_unavailable, runs_unsandboxed};
+	use super::{ExecSandbox, SandboxConsumer, SandboxSettings, classify_unavailable, runs_unsandboxed};
+
+	/// Whether this host refuses the scoped relay's loopback step. Such a host
+	/// refuses every session that relays scoped egress up front, so a test that
+	/// expects one to compile asserts that refusal instead.
+	pub(super) fn scoped_relay_refused() -> bool {
+		omp_sandbox::scoped_relay_loopback().is_err()
+	}
+
+	/// Asserts that a scoped session compile on a refusing host is refused with
+	/// the relay setup error.
+	pub(super) fn assert_session_refused(settings: &SandboxSettings, workspace: &std::path::Path) {
+		let refusal = ExecSandbox::compile(settings, workspace, true, SandboxConsumer::Session)
+			.err()
+			.expect("a refusing host refuses the scoped session up front");
+		assert!(
+			matches!(refusal, omp_sandbox::SandboxError::ScopedRelayUnavailable { .. }),
+			"{refusal}"
+		);
+	}
 
 	/// A host that refuses the relay's loopback step must refuse the command,
 	/// never run it unsandboxed under approval.
