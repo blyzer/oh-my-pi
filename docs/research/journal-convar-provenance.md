@@ -257,7 +257,7 @@ Base: `origin/omp2` at `4ae6d754cd` (the owner's base; the pin in the header, `e
 
 ### Encoding
 
-- Tokens in the existing `origin` prop: `session:user`, `session:script`, `session:model`. The legacy `session` and `director` values, and any other value, read as `unknown`.
+- Tokens in the existing `origin` prop: `session:user`, `session:script`, `session:model`. The legacy `session` and `director` values read as `unknown`. Any other value (for example a token a newer build wrote) makes `Session::restore` refuse the whole session with `SessionError::UnrecognisedProvenance`; the journal file is left untouched (`unrecognised_provenance` in `crates/session/src/components/con.rs`).
 - `crates/session/src/components/con.rs`: `ConProvenance` (the token grammar, `from_origin`, `origin_token`) and `ConWrite::provenance`.
 - `crates/con/src/ctx.rs`: `WriteProvenance` (`User | Script | Model | Unknown`), recorded from each committed session write: a `SetSource::Model` write is `Model`; a console write is `User`; any other write is `Script`. `subscribe_provenanced_session_writes` publishes it. The existing `subscribe_session_writes` stream is unchanged. `restore_session_write_as` restores by provenance; `restore_session_write` is its `Unknown` form.
 - `crates/driver/src/headless/con_journal.rs`: the console journals the token. The pending dedupe compares provenance as well as value, so a user's write that repeats a model-tagged value is journaled. `hydrate` restores each record by its token.
@@ -268,8 +268,8 @@ Base: `origin/omp2` at `4ae6d754cd` (the owner's base; the pin in the header, `e
 | --- | --- | --- |
 | `session:user`, `session:script` | an ordinary session write | persisted |
 | `session:model` | a model-attributed write (gates apply) | never |
-| `session`, `director`, unrecognised, on a `model_writable` variable | a model-attributed write (fail closed) | never |
-| `session`, `director`, unrecognised, on any other variable | an ordinary session write, as before provenance existed | persisted |
+| `session`, `director`, on a `model_writable` variable | a model-attributed write (fail closed) | never |
+| `session`, `director`, on any other variable | an ordinary session write, as before provenance existed | persisted |
 
 The last row is an owner decision (2026-12-13, "unknown/legacy keeps today's behaviour for others"). It is the one place unknown provenance is persistence-eligible, and it departs from rule (e) in section 2: the owner should confirm it (open question 4 above).
 
@@ -277,19 +277,28 @@ The last row is an owner decision (2026-12-13, "unknown/legacy keeps today's beh
 
 None. `GENESIS_VERSION` stays `1`. An old journal loads and reads as unknown. Resuming a legacy journal writes nothing (`legacy_records_are_not_rewritten_on_resume`).
 
+### Recording sites (audit, 2026-12-13)
+
+- `set_value_report` records `script` for every non-console script write. It used to record `user` for all of them. `Ctx::set_value_from` keeps the statement's real origin, so a toggle or cycle run from a cfg, project or session statement is `script` and a console toggle stays `user`.
+- A cfg named `console` is recorded as `console.cfg`, so it cannot collide with the console sentinel.
+- `tools/src/config_device.rs` non-model writes are `script`; the model-writable `cl_tools_expanded` stays `model`. Reset records no provenance and uses the session origin.
+- `app/src/rpc_mode.rs` `set_con` stays `script`. Labelling it `user` needs proof that the RPC peer is the human; this is an open owner call.
+- The full table is in the PR #1004 description.
+
 ### Older binaries
 
 - An older binary ignores the token: `hydrate` never read `origin`, and `con_writes` still returns the record. It restores every write as unknown, so a model write it restores to a `model_writable` variable is model-tagged (its #996 behaviour). Its replay is no better than before this change.
 - An older binary that rewrites a value overwrites `origin` with `session`, which reads as unknown. A stale actor is never read back (`an_older_writer_rewrite_resets_provenance_to_unknown`).
-- Nothing refuses: the journal kind and genesis are unchanged, and `Patch` ignores the extra token.
+- Nothing in a binary that predates this change refuses: the journal kind and genesis are unchanged, and `Patch` ignores the extra token. This build refuses a journal carrying a token it does not recognise, so a future build that adds a token is refused whole by this one.
+- Making pre-change binaries refuse needs a journal format change, which this slice does not make. The options, for the owner: (A) bump `GENESIS_VERSION` to 2, which pre-change readers refuse with `NewerGenesisVersion` but makes every later session non-downgradable; (B) a new journal kind for provenance-tagged writes, refused by pre-change readers with `NewerRevision`, which only affects sessions that made such a write; (C) accept the gap. None is applied.
 
 ### Tests (named as implemented)
 
 - `crates/driver/src/headless/con_journal.rs`: `replay_then_writecfg_then_restart_user_write_is_persisted`, `replay_then_writecfg_then_restart_script_write_is_persisted`, `replay_then_writecfg_then_restart_model_write_is_never_persisted`, `replay_then_writecfg_then_restart_unknown_legacy_write_is_never_persisted`, `replay_then_writecfg_then_restart_unknown_legacy_ordinary_write_keeps_todays_behaviour`, `model_writes_are_never_persisted_after_resume`, `user_write_replaces_model_tag_with_same_value`, `user_preferences_in_config_cfg_survive_resume_and_writecfg`, `replayed_model_write_meets_the_model_gates`, `legacy_records_are_not_rewritten_on_resume`, `typed_origins_survive_an_older_reader`, `child_scope_resume_keeps_model_tag_and_inherited_values_are_not_persisted` (the existing child-scope tests are unchanged and pass).
-- `crates/session/tests/con_provenance.rs`: `typed_tokens_round_trip_as_their_provenance`, `legacy_session_origin_reads_as_unknown`, `director_origin_reads_as_unknown`, `unrecognised_tokens_read_as_unknown`, `an_older_writer_rewrite_resets_provenance_to_unknown`, `every_provenance_token_round_trips_through_the_grammar`.
+- `crates/session/tests/con_provenance.rs`: `typed_tokens_round_trip_as_their_provenance`, `legacy_session_origin_reads_as_unknown`, `director_origin_reads_as_unknown`, `unrecognised_tokens_refuse_the_session_on_resume`, `an_older_writer_rewrite_resets_provenance_to_unknown`, `every_provenance_token_round_trips_through_the_grammar`.
 - `crates/con/tests/model_provenance.rs`: `restore_with_provenance_model_is_session_only_and_excluded_from_dump`, `restore_with_provenance_user_and_script_are_dumped`, `restore_with_provenance_unknown_on_an_ordinary_variable_is_dumped`, `restore_with_provenance_model_to_an_unflagged_variable_is_refused`.
 
-The proposal's `legacy_journal_fixture_reads_every_con_write_as_unknown` is covered by `legacy_session_origin_reads_as_unknown` and the driver legacy tests. The fixture is written with the legacy writer's own `origin = session` record, not a checked-in file. The proposal's `restore_with_provenance_unknown_is_excluded_from_dump` is not implemented: it contradicts the owner's replay rule above.
+The proposal's `legacy_journal_fixture_reads_every_con_write_as_unknown` is covered by `legacy_session_origin_reads_as_unknown` and the driver legacy tests. The fixture is written with the legacy writer's own `origin = session` record, not a checked-in file. Golden journals for the script, console, model, legacy unknown-origin and newer-token-refusal cases are checked in under `fixtures/journal-con/`; they are hand-written in the `patch.oms` wire form, not emitted by the writer. The proposal's `restore_with_provenance_unknown_is_excluded_from_dump` is not implemented: it contradicts the owner's replay rule above.
 
 ### Verification
 
@@ -305,3 +314,15 @@ BuildBuddy, on code commit `806607ce87`:
 | `remote-plain-test` | `omp-driver` | 981 passed, 1 failed | `352b71a8-4b23-4f7b-9163-44ac6e5fbd24` |
 
 The one `omp-driver` failure is `adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace`. It panics with "command refused by the workspace sandbox" (`crates/driver/src/adw/production.rs:1471`), the environmental bubblewrap case the owner named. This run did not check it against the base.
+
+BuildBuddy, on code commit `ca78085940` (audit fixes, refusal, golden fixtures):
+
+| Recipe | Crate | Result | Invocation |
+| --- | --- | --- | --- |
+| `fmt-check-rust` | workspace | pass | `396f7283-89ed-4d31-ba3c-6f3a4fd4e192` |
+| `remote-plain-test` | `omp-con` | 101 passed, 0 skipped | `7f9fa6e6-0516-4b4e-b787-4137f9c7345e` |
+| `remote-plain-test` | `omp-session` | 115 passed, 1 skipped | `13587eef-e2a9-4488-afc6-ec27c321ea40` |
+| `remote-plain-test` | `omp-tools` | 871 passed, 0 skipped | `ab609d5a-c380-40dd-b587-72c9bd70c283` |
+| `remote-plain-test` | `omp-driver` | 986 passed, 1 failed | `99716640-27c3-4d47-8a0a-2ce2cb23ff09` |
+
+The one `omp-driver` failure is the same sandbox test named above.
