@@ -337,6 +337,60 @@ class GuardTests(unittest.TestCase):
                 pass
             proc.wait(timeout=5)
 
+    def test_permission_denied_probe_with_only_zombie_members_is_not_alive(self):
+        # macOS answers EPERM to a signal-0 probe of a group whose members are all zombies.
+        ps = "  100   100 Z\n  101   100 Z+\n  200   200 S\n"
+        with patch.object(guard.os, "killpg", side_effect=PermissionError), \
+                patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, ps, "")):
+            self.assertFalse(guard.group_alive(100))
+
+    def test_permission_denied_probe_with_a_live_member_is_alive(self):
+        # A setuid descendant also answers EPERM, and it is still running.
+        ps = "  100   100 Z\n  102   100 Ss\n"
+        with patch.object(guard.os, "killpg", side_effect=PermissionError), \
+                patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, ps, "")):
+            self.assertTrue(guard.group_alive(100))
+
+    def test_permission_denied_probe_without_a_process_table_is_alive(self):
+        with patch.object(guard.os, "killpg", side_effect=PermissionError), \
+                patch.object(guard.subprocess, "run", side_effect=OSError):
+            self.assertTrue(guard.group_alive(100))
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        with patch.object(guard.os, "killpg", side_effect=PermissionError), \
+                patch.object(guard.subprocess, "run", return_value=failed):
+            self.assertTrue(guard.group_alive(100))
+
+    def test_stop_group_settles_a_group_whose_probe_is_denied(self):
+        proc = subprocess.Popen(["/bin/sh", "-c", "exit 0"], start_new_session=True)
+        proc.wait(timeout=5)
+        calls = []
+
+        def killpg(pgid, sig):
+            calls.append(sig)
+            raise PermissionError
+
+        with patch.object(guard.os, "killpg", side_effect=killpg), \
+                patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            guard.stop_group(proc)
+        self.assertEqual(calls[0], signal.SIGTERM)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS answers EPERM for a zombie-only group")
+    def test_unreaped_leader_alone_is_not_alive_real_darwin(self):
+        proc = subprocess.Popen(["/bin/sh", "-c", "exit 0"], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                except PermissionError:
+                    break
+                except ProcessLookupError:
+                    self.fail("leader reaped before the probe")
+                time.sleep(0.02)
+            self.assertFalse(guard.group_alive(proc.pid))
+        finally:
+            proc.wait(timeout=5)
+
     def test_child_credentials_scrubbed_tracking_retained(self):
         class Process:
             pid = 123456789
