@@ -95,11 +95,17 @@ fn unrecognised_tokens_refuse_the_session_on_resume() {
 		let mut session = open(&path);
 		write(&mut session, "a", "1", origin);
 		drop(session);
+		let before = std::fs::read(&path).expect("read journal");
 
 		let Err(error) = Session::open(&path, ComponentRegistry::standard()) else {
 			panic!("{origin:?} must refuse the session");
 		};
 		assert!(matches!(error, SessionError::UnrecognisedProvenance { .. }), "{origin:?}: {error}");
+		assert_eq!(
+			std::fs::read(&path).expect("read journal"),
+			before,
+			"{origin:?}: a refused resume must leave the journal byte-identical"
+		);
 	}
 }
 
