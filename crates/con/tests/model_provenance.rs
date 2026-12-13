@@ -274,6 +274,18 @@ fn a_model_stream_refuses_commands_reads_and_actions() {
 	assert_eq!(OK_VAR.get(&ctx), 0, "no refused statement wrote the variable");
 }
 
+omp_con::action! {
+	/// Probe action: a model stream must refuse even its bare name.
+	pub static MODEL_PROBE_ACTION = test::model_probe;
+}
+
+#[test]
+fn a_model_stream_refuses_a_bare_action_name_without_running_it() {
+	let ctx = Ctx::new();
+	let err = ctx.exec_model("test::model_probe").unwrap_err();
+	assert!(matches!(err, ConError::ModelCommandDenied { .. }), "{err:?}");
+}
+
 #[test]
 fn a_console_stream_write_still_commits_as_script_and_persists() {
 	let (ctx, _saved) = ctx_with_saver();

@@ -2011,6 +2011,9 @@ impl Ctx {
 					(spec.handler)(self, &args)
 				},
 				RegItem::Action(spec) => {
+					if provenance == Provenance::Model {
+						return Err(ConError::ModelCommandDenied { name: name.clone() });
+					}
 					self.reply_fmt(
 						Severity::Info,
 						format_args!("`{0}` is an action; use `+{0}` / `-{0}`", spec.name),
