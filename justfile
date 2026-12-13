@@ -209,6 +209,7 @@ remote-probe:
 # type-checks the whole workspace.
 [group('remote')]
 remote-heavy:
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     cargo nextest run --workspace --exclude omp-e2e --locked
     cargo test --doc --workspace --exclude omp-e2e --locked
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked

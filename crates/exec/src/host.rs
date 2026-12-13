@@ -214,14 +214,13 @@ pub enum ExecError {
 	#[error(transparent)]
 	ProcessLease(#[from] LeaseError),
 	/// The configured command sandbox could not be compiled.
-	#[error("failed to enable sandbox mode {mode}")]
+	#[error("failed to enable sandbox mode {mode}: {cause}")]
 	Sandbox {
 		/// Requested user-facing posture.
-		mode:   &'static str,
+		mode:  &'static str,
 		/// Sandbox compiler failure, kept opaque so omp-exec does not depend on
 		/// omp-sandbox.
-		#[source]
-		source: Box<dyn std::error::Error + Send + Sync>,
+		cause: Box<dyn std::error::Error + Send + Sync>,
 	},
 }
 

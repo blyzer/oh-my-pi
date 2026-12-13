@@ -563,8 +563,9 @@ impl ExecHost {
 		self.compiled_sandbox(true, SandboxConsumer::Child)
 	}
 
+	/// Compiles the sandbox for one named or detached process.
 	fn detached_sandbox(&self) -> Result<Option<Arc<ExecSandbox>>, ExecError> {
-		self.compiled_sandbox(false, SandboxConsumer::Child)
+		self.compiled_sandbox(false, SandboxConsumer::Detached)
 	}
 
 	fn compiled_sandbox(
@@ -595,7 +596,7 @@ impl ExecHost {
 				Ok(None)
 			},
 			Err(source) => {
-				Err(ExecError::Sandbox { mode: settings.mode.into(), source: Box::new(source) })
+				Err(ExecError::Sandbox { mode: settings.mode.into(), cause: Box::new(source) })
 			},
 		}
 	}
@@ -3249,10 +3250,11 @@ fn classify_sandbox_denial(
 	let RunTerminal::Exited(exit_code) = result else {
 		return None;
 	};
-	(*exit_code != 0 && sandbox_denial_marker(stderr).is_some()).then_some(SandboxDenial {
-		exit_code: Some(*exit_code),
-		fact:      SandboxDenialFact::Unknown,
-	})
+	(*exit_code != 0 && sandbox_denial_marker(stderr).is_some() && !is_sandbox_setup_failure(stderr))
+		.then_some(SandboxDenial {
+			exit_code: Some(*exit_code),
+			fact:      SandboxDenialFact::Unknown,
+		})
 }
 
 fn shell_path_denied_path(stderr: &[u8]) -> Option<Str> {
@@ -3269,6 +3271,16 @@ fn shell_path_denied_path(stderr: &[u8]) -> Option<Str> {
 	let path = path.rsplit_once(" to ").map_or(path, |(_, path)| path);
 	(!path.is_empty()).then(|| Str::from(path))
 }
+/// Whether the sandbox backend failed to set itself up (its launch or its relay
+/// never started). That is not a denial of the program's own action, so the
+/// classifier must not report it as one.
+fn is_sandbox_setup_failure(stderr: &[u8]) -> bool {
+	const SETUP_FAILURE: &[u8] = b"failed to execute sandbox backend";
+	stderr
+		.windows(SETUP_FAILURE.len())
+		.any(|window| window == SETUP_FAILURE)
+}
+
 fn sandbox_denial_marker(stderr: &[u8]) -> Option<usize> {
 	const PHRASES: &[&[u8]] = &[
 		b"sandbox denied",
@@ -7099,5 +7111,71 @@ mod tests {
 				source: FrameBoundsError::FrameTooLarge { limit: FRAME_MAX_BYTES, .. },
 			})
 		));
+	}
+}
+
+#[cfg(test)]
+mod sandbox_setup_failure_tests {
+	use super::*;
+
+	const SETUP: &[u8] = b"failed to execute sandbox backend bubblewrap operation launch: scoped relay child failed while bringing loopback up: Operation not permitted (os error 1)\n";
+
+	#[test]
+	fn a_backend_setup_failure_is_not_a_sandbox_denial() {
+		assert!(classify_sandbox_denial(true, None, &RunTerminal::Exited(1), None, SETUP).is_none());
+	}
+
+	#[test]
+	fn a_refused_program_action_is_still_a_denial() {
+		let denial = classify_sandbox_denial(
+			true,
+			None,
+			&RunTerminal::Exited(1),
+			None,
+			b"touch: Operation not permitted\n",
+		)
+		.expect("a refused action is a denial");
+		assert_eq!(denial.fact, SandboxDenialFact::Unknown);
+	}
+
+	/// A host that refuses the scoped relay refuses a named detached process up
+	/// front with the sandbox setup error, as it refuses a session. It never
+	/// starts under a scoped network the host cannot relay.
+	#[tokio::test]
+	async fn a_refusing_host_refuses_a_named_process() {
+		let root = tempfile::tempdir().expect("workspace");
+		let host = ExecHost::new();
+		host.configure_sandbox(&crate::exec_settings::SandboxSettings::default(), root.path());
+		let started = host
+			.start_process(StartProcess {
+				name: "detached-refused".to_owned(),
+				spec: Some(ProcessSpec {
+					source: Some(v1::Script { text: "printf refused".to_owned(), ..Default::default() }),
+					cwd_uri: Url::from_directory_path(root.path())
+						.expect("cwd uri")
+						.to_string(),
+					detached: true,
+					..Default::default()
+				}),
+				..Default::default()
+			})
+			.await;
+		if omp_sandbox::scoped_relay_loopback().is_ok() {
+			assert!(started.is_ok(), "a host that relays starts the detached process");
+			return;
+		}
+		match started {
+			Err(ExecError::Sandbox { cause, .. }) => assert!(
+				matches!(
+					cause.downcast_ref::<omp_sandbox::SandboxError>(),
+					Some(omp_sandbox::SandboxError::ScopedRelayUnavailable { .. })
+				),
+				"{cause}"
+			),
+			Err(error) => {
+				panic!("a refusing host refuses the named process with the setup error: {error:?}")
+			},
+			Ok(_) => panic!("a refusing host started a detached named process"),
+		}
 	}
 }
