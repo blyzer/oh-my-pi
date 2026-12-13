@@ -1471,6 +1471,9 @@ requires = { network = "disabled" }
 		let phase = Arc::clone(&definition.workflow().phases()[0]);
 		assert_eq!(phase.requires.write, Some(WriteScope::WorkspaceWrite));
 		let spec = definition.spec(&phase.name).expect("spec");
+		// Only Linux scopes the relay to a new network namespace, so only Linux has a
+		// loopback refusal (and the `omp-sandbox` dev-dependency) to probe.
+		#[cfg(target_os = "linux")]
 		if let Err(setup) = omp_sandbox::scoped_relay_loopback() {
 			// This host refuses loopback in a new network namespace: the scoped relay
 			// cannot start, so the phase is refused up front with the setup error.
