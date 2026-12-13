@@ -197,3 +197,77 @@ fn a_session_reader_refuses_a_run_journal() {
 	RunLog::create(&path, start("d1")).expect("create");
 	assert!(matches!(Journal::scan(&path), Err(JournalError::NewerRevision { .. })));
 }
+
+/// Writes a run journal whose genesis declares `version`, the way a build of
+/// that version would, then the start record.
+fn run_journal_declaring(path: &std::path::Path, version: u32) {
+	let mut journal = Journal::create_with(path, vocabulary()).expect("create");
+	let genesis = journal
+		.append(omp_journal::EntryDraft {
+			kind:  omp_journal::Kind::new(omp_journal::kind::JOURNAL, 1).expect("kind"),
+			by:    None,
+			prior: None,
+			label: None,
+			data:  Str::new(format!(r#"{{"version":{version},"cwd":"/work/app","created":"now"}}"#)),
+		})
+		.expect("genesis");
+	let (kind, data) = RunRecord::Start(start("d1")).encode().expect("encode");
+	journal
+		.append(omp_journal::EntryDraft {
+			kind,
+			by: Some(genesis.id),
+			prior: None,
+			label: None,
+			data,
+		})
+		.expect("start");
+}
+
+/// A run log written at genesis version 1 (before this bump) still reads and
+/// resumes in this build.
+#[test]
+fn a_version_1_run_log_still_reads_and_resumes() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	run_journal_declaring(&path, 1);
+	let records = RunLog::read(&path).expect("a version 1 run log reads");
+	assert_eq!(records, vec![RunRecord::Start(start("d1"))]);
+	let (mut log, resumed) = RunLog::open(&path, "d1").expect("a version 1 run log resumes");
+	assert_eq!(resumed.len(), 1);
+	log.append(&dispatch(1))
+		.expect("append after a version 1 genesis");
+	drop(log);
+	assert_eq!(RunLog::read(&path).expect("read").len(), 2);
+}
+
+/// A run log declaring a genesis newer than this build is refused by read and
+/// resume, the same typed error a session journal gets.
+#[test]
+fn a_run_log_newer_than_this_build_is_refused() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	let newer = omp_journal::data::GENESIS_VERSION + 1;
+	run_journal_declaring(&path, newer);
+	for refused in [RunLog::read(&path).map(|_| ()), RunLog::open(&path, "d1").map(|_| ())] {
+		let error = refused.expect_err("a newer run log is refused");
+		match error {
+			RunLogError::Journal(JournalError::NewerGenesisVersion { found, supported }) => {
+				assert_eq!(found, newer);
+				assert_eq!(supported, omp_journal::data::GENESIS_VERSION);
+			},
+			other => panic!("expected NewerGenesisVersion, got {other:?}"),
+		}
+	}
+}
+
+/// A run log this build creates declares the shared genesis version.
+#[test]
+fn a_new_run_log_declares_the_current_genesis_version() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	RunLog::create(&path, start("d1")).expect("create");
+	let entries = Journal::scan_with(&path, &vocabulary()).expect("scan");
+	let genesis: omp_journal::data::Genesis =
+		serde_json::from_str(entries[0].data.as_str()).expect("genesis payload");
+	assert_eq!(genesis.version, omp_journal::data::GENESIS_VERSION);
+}
