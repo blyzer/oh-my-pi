@@ -120,6 +120,14 @@ pub enum ConError {
 		/// The variable name.
 		name: Str,
 	},
+	/// A model-attributed command stream ran a statement other than a write of a
+	/// model-writable variable or `toggle`: a command, alias, action, `exec`,
+	/// or a read of a variable.
+	#[error("`{name}` is not available to a model-attributed command stream")]
+	ModelCommandDenied {
+		/// The command, action, alias, or variable name as written.
+		name: Str,
+	},
 	/// Var carries `UNSAFE` and the `sv_cheats` gate is disabled.
 	#[error("`{name}` is unsafe-gated; requires `sv_cheats true`")]
 	UnsafeGated {

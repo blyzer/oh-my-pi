@@ -215,6 +215,91 @@ fn the_model_cannot_enable_sv_cheats() {
 	assert!(ctx.unsafe_enabled());
 }
 
+omp_con::var! {
+	/// Model-writable bool: the target of `toggle` through a model stream.
+	pub static MODEL_TOGGLE_VAR = test::model_toggle: bool {
+		default: false,
+		flags: archive | model_writable,
+	};
+	/// Ordinary bool, not model-writable: a model `toggle` must refuse it.
+	pub static PLAIN_TOGGLE_VAR = test::plain_toggle: bool {
+		default: false,
+		flags: archive,
+	};
+}
+
+#[test]
+fn a_model_stream_write_commits_as_model_and_is_never_persisted() {
+	let (ctx, saved) = ctx_with_saver();
+	ctx.exec_model("test::model_ok 9")
+		.expect("a model-stream write to a model-writable variable");
+	assert_eq!(OK_VAR.get(&ctx), 9);
+	assert!(!persisted_text(&ctx).contains("test::model_ok"), "{}", persisted_text(&ctx));
+
+	ctx.run("writecfg").expect("writecfg");
+	let saved = saved.lock();
+	assert!(saved.iter().all(|text| !text.contains("test::model_ok")), "{saved:?}");
+}
+
+#[test]
+fn a_model_stream_write_to_an_unflagged_variable_is_refused() {
+	let ctx = Ctx::new();
+	let err = ctx.exec_model("test::model_plain 5").unwrap_err();
+	assert!(matches!(err, ConError::ModelVarDenied { .. }), "{err:?}");
+	assert_eq!(PLAIN_VAR.get(&ctx), 0, "a refused model-stream write leaves the value");
+}
+
+#[test]
+fn a_model_stream_toggle_keeps_model_provenance_and_refuses_an_unflagged_bool() {
+	let (ctx, _saved) = ctx_with_saver();
+	ctx.exec_model("toggle test::model_toggle")
+		.expect("toggle of a model-writable bool");
+	assert!(MODEL_TOGGLE_VAR.get(&ctx));
+	assert!(!persisted_text(&ctx).contains("test::model_toggle"), "{}", persisted_text(&ctx));
+
+	let err = ctx.exec_model("toggle test::plain_toggle").unwrap_err();
+	assert!(matches!(err, ConError::ModelVarDenied { .. }), "{err:?}");
+	assert!(!PLAIN_TOGGLE_VAR.get(&ctx), "a refused model toggle leaves the value");
+}
+
+#[test]
+fn a_model_stream_refuses_commands_reads_and_actions() {
+	let ctx = Ctx::new();
+	for stmt in
+		["writecfg", "reset test::model_ok", "alias x sv_cheats", "+attack", "test::model_ok"]
+	{
+		let err = ctx.exec_model(stmt).unwrap_err();
+		assert!(matches!(err, ConError::ModelCommandDenied { .. }), "{stmt}: {err:?}");
+	}
+	assert_eq!(OK_VAR.get(&ctx), 0, "no refused statement wrote the variable");
+}
+
+omp_con::action! {
+	/// Probe action: a model stream must refuse even its bare name.
+	pub static MODEL_PROBE_ACTION = test::model_probe;
+}
+
+#[test]
+fn a_model_stream_refuses_a_bare_action_name_without_running_it() {
+	let ctx = Ctx::new();
+	let err = ctx.exec_model("test::model_probe").unwrap_err();
+	assert!(matches!(err, ConError::ModelCommandDenied { .. }), "{err:?}");
+}
+
+#[test]
+fn a_console_stream_write_still_commits_as_script_and_persists() {
+	let (ctx, _saved) = ctx_with_saver();
+	ctx.exec("test::model_plain 5", Source::Console)
+		.expect("a console write to an unflagged variable");
+	assert_eq!(PLAIN_VAR.get(&ctx), 5);
+	assert!(persisted_text(&ctx).contains("test::model_plain"), "{}", persisted_text(&ctx));
+
+	ctx.exec("toggle test::plain_toggle", Source::Console)
+		.expect("a console toggle of an ordinary bool");
+	assert!(PLAIN_TOGGLE_VAR.get(&ctx));
+	assert!(persisted_text(&ctx).contains("test::plain_toggle"), "{}", persisted_text(&ctx));
+}
+
 // Replay: the journal records no provenance, so a replayed write to a
 // `model_writable` variable is restored as model-tagged (ADR 0072 D2).
 
