@@ -597,6 +597,7 @@ impl Launch {
 		prompt_policy.additional_roots = add_dir;
 		prompt_policy.auto_qa_guidance = omp_tools::settings::SV_AUTOQA_ENABLED.get(&ctx);
 		let options = KernelOptions {
+			shared_auth: None,
 			interactive_host: true,
 			continue_session,
 			session: resume.as_ref().map(|value| PathBuf::from(value.as_str())),
