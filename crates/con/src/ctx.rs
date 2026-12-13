@@ -110,6 +110,20 @@ impl Source {
 	}
 }
 
+/// Who issued a command stream's writes (ADR 0072 D2).
+///
+/// `Statement` is every stream the user or host runs: its gates follow the
+/// origin. `Model` is a stream a model tool call started, see
+/// [`Ctx::exec_model`]: a write commits as [`SetSource::Model`] and only a
+/// core variable write or `toggle` is allowed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Provenance {
+	/// The user's or host's own stream; gates follow the origin.
+	Statement,
+	/// A model-attributed stream.
+	Model,
+}
+
 /// Whose authority a command stream runs with.
 ///
 /// Project cfg overlays are repository content: the user did not write them
@@ -1565,13 +1579,46 @@ impl Ctx {
 	/// Executes one interactive command stream strictly.
 	pub fn run(&self, src: &str) -> ConResult<Output> {
 		self
-			.eval(&src.to_str(), false, &Origin::Script(Str::new_static("console")), Authority::User)
+			.eval(
+				&src.to_str(),
+				false,
+				&Origin::Script(Str::new_static("console")),
+				Authority::User,
+				Provenance::Statement,
+			)
 			.map(|_| Output { line: 1 })
 	}
 
 	/// Executes a command stream strictly with explicit provenance.
 	pub fn exec(&self, src: &str, source: Source) -> ConResult<Vec<Output>> {
-		let outcome = self.eval(&src.to_str(), false, &source.origin(), source.authority())?;
+		let outcome = self.eval(
+			&src.to_str(),
+			false,
+			&source.origin(),
+			source.authority(),
+			Provenance::Statement,
+		)?;
+		Ok((0..outcome.ran)
+			.map(|index| Output { line: u32::try_from(index + 1).unwrap_or(u32::MAX) })
+			.collect())
+	}
+
+	/// Executes a model-attributed command stream strictly (ADR 0072 D2).
+	///
+	/// Two statements are allowed: a write of a core variable, which commits as
+	/// [`SetSource::Model`] to the session layer and is refused unless the
+	/// variable carries [`VarFlags::MODEL_WRITABLE`], and `toggle` of one. Every
+	/// other statement is refused with [`ConError::ModelCommandDenied`]: a read,
+	/// a command, an action, an extension convar. Statements before a refused
+	/// one have already committed.
+	///
+	/// # Errors
+	///
+	/// [`ConError::ModelCommandDenied`], [`ConError::ModelVarDenied`], and the
+	/// errors [`Ctx::exec`] gives for a parse, type or gate failure.
+	pub fn exec_model(&self, src: &str) -> ConResult<Vec<Output>> {
+		let outcome =
+			self.eval(&src.to_str(), false, &Origin::Session, Authority::User, Provenance::Model)?;
 		Ok((0..outcome.ran)
 			.map(|index| Output { line: u32::try_from(index + 1).unwrap_or(u32::MAX) })
 			.collect())
@@ -1581,7 +1628,13 @@ impl Ctx {
 	/// continues.
 	pub fn exec_lenient(&self, src: impl IntoStr) -> ExecOutcome {
 		self
-			.eval(&src.to_str(), true, &Origin::Script(Str::new_static("console")), Authority::User)
+			.eval(
+				&src.to_str(),
+				true,
+				&Origin::Script(Str::new_static("console")),
+				Authority::User,
+				Provenance::Statement,
+			)
 			.unwrap_or_else(|_| unreachable!("lenient eval never errors"))
 	}
 
@@ -1636,7 +1689,7 @@ impl Ctx {
 
 	fn run_lenient(&self, src: &Str, source: Source) -> ExecOutcome {
 		self
-			.eval(src, true, &source.origin(), source.authority())
+			.eval(src, true, &source.origin(), source.authority(), Provenance::Statement)
 			.unwrap_or_else(|_| unreachable!("lenient eval never errors"))
 	}
 
@@ -1771,12 +1824,19 @@ impl Ctx {
 		let mut total = ExecOutcome::default();
 		if let Some(src) = user {
 			total += self.with_depth(name, |ctx| {
-				ctx.eval(&src, true, &Origin::Script(name.clone()), Authority::User)
+				ctx.eval(
+					&src,
+					true,
+					&Origin::Script(name.clone()),
+					Authority::User,
+					Provenance::Statement,
+				)
 			})?;
 		}
 		if let Some(src) = project {
-			total += self
-				.with_depth(name, |ctx| ctx.eval(&src, true, &Origin::Project, Authority::Project))?;
+			total += self.with_depth(name, |ctx| {
+				ctx.eval(&src, true, &Origin::Project, Authority::Project, Provenance::Statement)
+			})?;
 		}
 		Ok(Some(total))
 	}
@@ -1787,6 +1847,7 @@ impl Ctx {
 		lenient: bool,
 		origin: &Origin,
 		authority: Authority,
+		provenance: Provenance,
 	) -> ConResult<ExecOutcome> {
 		let project = authority == Authority::Project;
 		let stmts = match script::parse(src) {
@@ -1803,7 +1864,7 @@ impl Ctx {
 		};
 		let mut outcome = ExecOutcome::default();
 		for stmt in &stmts {
-			match self.dispatch(stmt, lenient, origin, authority) {
+			match self.dispatch(stmt, lenient, origin, authority, provenance) {
 				Ok(()) => outcome.ran += 1,
 				Err(err) if lenient => {
 					let denied = err.is_project_denial();
@@ -1875,6 +1936,7 @@ impl Ctx {
 		lenient: bool,
 		origin: &Origin,
 		authority: Authority,
+		provenance: Provenance,
 	) -> ConResult<()> {
 		let Some(name) = stmt.args[0].as_atom() else {
 			return Err(ParseError::BadName { line: stmt.line }.into());
@@ -1884,8 +1946,13 @@ impl Ctx {
 		}
 		let alias = self.aliases.read().get(name.as_str()).cloned();
 		if let Some(body) = alias {
-			return self
-				.with_depth(name, |ctx| ctx.eval(&body, lenient, origin, authority).map(|_| ()));
+			return self.with_depth(name, |ctx| {
+				ctx.eval(&body, lenient, origin, authority, provenance)
+					.map(|_| ())
+			});
+		}
+		if provenance == Provenance::Model && name.starts_with(['+', '-']) {
+			return Err(ConError::ModelCommandDenied { name: name.clone() });
 		}
 		if let Some(base) = name.as_str().strip_prefix('+') {
 			return self.dispatch_action(base, true);
@@ -1894,6 +1961,9 @@ impl Ctx {
 			return self.dispatch_action(base, false);
 		}
 		if let Some(idx) = self.lookup(name.as_str()) {
+			if provenance == Provenance::Model && idx & (DYNAMIC_VAR | DYNAMIC_CMD) != 0 {
+				return Err(ConError::ModelCommandDenied { name: name.clone() });
+			}
 			if idx & DYNAMIC_VAR != 0 {
 				let item = self
 					.dynamic_vars
@@ -1910,14 +1980,25 @@ impl Ctx {
 			}
 			let item = self.items.get(idx as usize).expect("index from name table");
 			return match item.spec {
-				RegItem::Var(spec) => self.dispatch_var(spec, &item.state, &stmt.args[1..], origin),
+				RegItem::Var(spec) => {
+					if provenance == Provenance::Model && stmt.args.len() < 2 {
+						return Err(ConError::ModelCommandDenied { name: name.clone() });
+					}
+					self.dispatch_var(spec, &item.state, &stmt.args[1..], origin, provenance)
+				},
 				RegItem::Cmd(spec) => {
+					if provenance == Provenance::Model && spec.name != "toggle" {
+						return Err(ConError::ModelCommandDenied { name: name.clone() });
+					}
 					let args = Args {
 						cmd: spec.name,
 						spec: spec.args,
 						values: &stmt.args[1..],
 						origin,
-						source: SetSource::Script,
+						source: match provenance {
+							Provenance::Statement => SetSource::Script,
+							Provenance::Model => SetSource::Model,
+						},
 					};
 					for (i, arg) in spec.args.iter().enumerate() {
 						if arg.required && i >= args.len() {
@@ -1985,6 +2066,7 @@ impl Ctx {
 		state: &ItemState,
 		args: &[Arg],
 		origin: &Origin,
+		provenance: Provenance,
 	) -> ConResult<()> {
 		if args.is_empty() {
 			let value = state.value();
@@ -2013,8 +2095,8 @@ impl Ctx {
 					state,
 				},
 				value,
-				origin.clone(),
-				statement_source(origin),
+				var_write_origin(provenance, origin),
+				var_write_source(provenance, origin),
 			)
 			.map(|_| ())
 	}
@@ -2241,7 +2323,7 @@ impl Ctx {
 			if name.as_str().starts_with('+') {
 				continue;
 			}
-			self.dispatch(stmt, false, &origin, Authority::User)?;
+			self.dispatch(stmt, false, &origin, Authority::User, Provenance::Statement)?;
 			output.push(Output { line: stmt.line });
 		}
 		Ok(output)
@@ -2428,6 +2510,24 @@ enum ScopeSession {
 	Park,
 	/// Put the parked main-scope session layer back, if one is parked.
 	Restore,
+}
+
+/// The origin a variable write from `provenance` commits to. A model write
+/// always lands in the session layer, whatever stream it came from, so it can
+/// never reach the archive or class layers.
+fn var_write_origin(provenance: Provenance, origin: &Origin) -> Origin {
+	match provenance {
+		Provenance::Statement => origin.clone(),
+		Provenance::Model => Origin::Session,
+	}
+}
+
+/// The provenance a variable write from `provenance` commits with.
+const fn var_write_source(provenance: Provenance, origin: &Origin) -> SetSource {
+	match provenance {
+		Provenance::Statement => statement_source(origin),
+		Provenance::Model => SetSource::Model,
+	}
 }
 
 /// Permission provenance of a command-stream statement committing to
