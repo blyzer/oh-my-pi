@@ -43,3 +43,12 @@ fn open_reports_a_newer_genesis_version() {
 		SessionError::Journal(JournalError::NewerGenesisVersion { found: 999, .. })
 	));
 }
+
+#[test]
+fn a_session_this_build_creates_declares_genesis_version_2() {
+	let directory = tempfile::tempdir().expect("tempdir");
+	let path = directory.path().join("created.oms");
+	drop(Session::create(&path, ComponentRegistry::standard()).expect("a new session is created"));
+	let text = fs::read_to_string(&path).expect("read");
+	assert!(text.contains("\"version\":2,"), "{text}");
+}

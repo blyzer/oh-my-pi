@@ -203,7 +203,7 @@ impl ConfigDevice {
 		if !written {
 			return Err(WriteFault::NotWritten { name: Str::new(name) });
 		}
-		let origin = Origin::Script(Str::new_static("console"));
+		let origin = Origin::Session;
 		self
 			.ctx
 			.unset_with_source(name, &origin, write_source(name))

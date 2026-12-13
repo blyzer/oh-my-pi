@@ -3,14 +3,17 @@
 //! These pin the engine's own rules: an unflagged variable refuses a
 //! `SetSource::Model` write, a flagged one commits to the session layer, and
 //! `READONLY`/`UNSAFE` apply to a model write as they do to a script write.
-//! The last group covers replay: a journaled write has unknown provenance, so
-//! restoring one into a `model_writable` variable must not make it
-//! persistence-eligible (ADR 0072 D2, fail closed until the journal records
-//! provenance).
+//! The last groups cover replay. A journaled write restores with the provenance
+//! its journal token recorded: a model write, or an unknown write to a
+//! `model_writable` variable, must not become persistence-eligible; a user or
+//! script write may be (ADR 0072 D2; option A2 of the journal provenance
+//! proposal).
 
 use std::sync::Arc;
 
-use omp_con::{ConError, Ctx, DumpOptions, Origin, SetSource, Source, Value, VarFlags};
+use omp_con::{
+	ConError, Ctx, DumpOptions, Origin, SetSource, Source, Value, VarFlags, WriteProvenance,
+};
 use parking_lot::Mutex;
 
 omp_con::var! {
@@ -300,8 +303,39 @@ fn a_console_stream_write_still_commits_as_script_and_persists() {
 	assert!(persisted_text(&ctx).contains("test::plain_toggle"), "{}", persisted_text(&ctx));
 }
 
-// Replay: the journal records no provenance, so a replayed write to a
-// `model_writable` variable is restored as model-tagged (ADR 0072 D2).
+/// The session journal records what `subscribe_provenanced_session_writes`
+/// publishes, so the model stream must publish `Model` while the console and
+/// trusted host code publish `User` and `Script` (ADR 0072 D2; option A2 of the
+/// journal provenance proposal).
+#[test]
+fn a_model_stream_write_is_published_with_model_provenance() {
+	let ctx = Ctx::new();
+	let writes = ctx.subscribe_provenanced_session_writes();
+
+	ctx.exec_model("test::model_replay 4")
+		.expect("a model-stream write to a model-writable variable");
+	ctx.exec("test::replay_plain 5", Source::Console)
+		.expect("a console write");
+	ctx.set_value("test::replay_plain", Value::Int(6), SetSource::Code)
+		.expect("a host-code write");
+
+	let published: Vec<_> = writes
+		.try_iter()
+		.map(|(name, write)| {
+			let (value, provenance) = write.expect("a committed write, not a reset");
+			(name.as_str().to_owned(), value, provenance)
+		})
+		.collect();
+	assert_eq!(published, [
+		("test::model_replay".to_owned(), Value::Int(4), WriteProvenance::Model),
+		("test::replay_plain".to_owned(), Value::Int(5), WriteProvenance::User),
+		("test::replay_plain".to_owned(), Value::Int(6), WriteProvenance::Script),
+	]);
+}
+
+// Replay: a replayed write to a `model_writable` variable is restored
+// model-tagged when its provenance is `Model`, or `Unknown` (a legacy record).
+// The legacy form, `restore_session_write`, is the `Unknown` provenance.
 
 const SAVED: &str = "config.cfg";
 
@@ -434,4 +468,60 @@ fn a_replayed_write_still_meets_the_model_gates() {
 		.unwrap_err();
 	assert!(matches!(err, ConError::Invalid { .. } | ConError::Parse(_)), "{err:?}");
 	assert_eq!(OK_VAR.get(&ctx), 0, "a journaled value never runs another command");
+}
+
+#[test]
+fn restore_with_provenance_model_is_session_only_and_excluded_from_dump() {
+	let (ctx, saved) = ctx_with_saver();
+	ctx.exec("test::model_replay 3", Source::Config(SAVED.into()))
+		.expect("the user's saved preference");
+	ctx.restore_session_write_as("test::model_replay", "9", WriteProvenance::Model)
+		.expect("a model restore to a writable variable");
+	assert_eq!(REPLAY_VAR.get(&ctx), 9, "the model write takes effect");
+	assert_eq!(ctx.value_origin("test::model_replay").unwrap(), Origin::Session);
+
+	let dump = persisted_text(&ctx);
+	assert!(has_line(&dump, "test::model_replay 3"), "{dump}");
+	assert!(!dump.contains("test::model_replay 9"), "{dump}");
+	ctx.write_cfg(SAVED).expect("write_cfg");
+	for text in saved.lock().iter() {
+		assert!(!text.contains("test::model_replay 9"), "{text}");
+	}
+}
+
+#[test]
+fn restore_with_provenance_user_and_script_are_dumped() {
+	for provenance in [WriteProvenance::User, WriteProvenance::Script] {
+		let (ctx, _saved) = ctx_with_saver();
+		ctx.exec("test::model_replay 3", Source::Config(SAVED.into()))
+			.expect("the user's saved preference");
+		ctx.restore_session_write_as("test::model_replay", "9", provenance)
+			.expect("a known non-model restore");
+		assert_eq!(REPLAY_VAR.get(&ctx), 9, "{provenance:?} takes effect");
+
+		let dump = persisted_text(&ctx);
+		assert!(has_line(&dump, "test::model_replay 9"), "{provenance:?}: {dump}");
+	}
+}
+
+/// Unknown provenance on a variable that is not model-writable replays as it
+/// did before provenance was recorded, so `writecfg` persists it.
+#[test]
+fn restore_with_provenance_unknown_on_an_ordinary_variable_is_dumped() {
+	let (ctx, _saved) = ctx_with_saver();
+	ctx.exec("test::replay_plain 3", Source::Config(SAVED.into()))
+		.expect("the user's saved preference");
+	ctx.restore_session_write_as("test::replay_plain", "5", WriteProvenance::Unknown)
+		.expect("an unknown restore to an ordinary variable");
+	assert!(has_line(&persisted_text(&ctx), "test::replay_plain 5"));
+}
+
+#[test]
+fn restore_with_provenance_model_to_an_unflagged_variable_is_refused() {
+	let ctx = Ctx::new();
+	let err = ctx
+		.restore_session_write_as("test::model_plain", "3", WriteProvenance::Model)
+		.unwrap_err();
+	assert!(matches!(err, ConError::ModelVarDenied { .. }), "{err:?}");
+	assert_eq!(PLAIN_VAR.get(&ctx), 0);
 }

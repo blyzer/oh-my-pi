@@ -13,8 +13,12 @@ use thiserror::Error;
 
 use crate::{
 	Entry, EntryDraft, EntryId, Journal, JournalError, Kind, KindError, Vocabulary,
-	data::GENESIS_VERSION, idempotency::IdempotencyKey, kind::JOURNAL,
+	idempotency::IdempotencyKey, kind::JOURNAL,
 };
+
+/// Run journals keep genesis version 1: the version bump covers sessions only,
+/// so a run journal stays readable by builds that predate provenance.
+const RUN_GENESIS_VERSION: u32 = 1;
 
 /// `adw.run.start@1`: the first record of a run journal.
 pub const RUN_START: &str = "adw.run.start";
@@ -319,7 +323,7 @@ impl RunLog {
 	pub fn create(path: impl AsRef<Path>, start: RunStart) -> Result<Self, RunLogError> {
 		let mut journal = Journal::create_with(path, vocabulary())?;
 		let genesis = serde_json::to_string(&crate::data::Genesis {
-			version: GENESIS_VERSION,
+			version: RUN_GENESIS_VERSION,
 			cwd:     start.workspace_root.clone(),
 			created: start.created.clone(),
 		})?;

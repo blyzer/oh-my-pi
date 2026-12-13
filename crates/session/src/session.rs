@@ -57,6 +57,27 @@ pub struct ToolReceipt {
 /// Failure to append, decode, or fold a session entry.
 #[derive(Debug, Error)]
 pub enum SessionError {
+	/// A convar carries a provenance token this build does not understand, so a
+	/// newer build wrote the journal. Resuming would replay the write with
+	/// provenance this build cannot read; the whole session is refused.
+	#[error(
+		"convar `{name}` carries provenance `{origin}` this build does not understand; the session \
+		 was written by a newer build"
+	)]
+	UnrecognisedProvenance {
+		/// Canonical convar name.
+		name:   omp_core::Str,
+		/// The unrecognised `origin` token.
+		origin: omp_core::Str,
+	},
+	/// A `<var>` record has no `origin` prop. Every write omp journals carries
+	/// one, so the record did not come from omp and its provenance cannot be
+	/// known: the whole session is refused rather than the record skipped.
+	#[error("convar `{name}` has no recorded provenance; the session was not written by omp")]
+	MissingProvenance {
+		/// Canonical convar name; empty when the record has none.
+		name: omp_core::Str,
+	},
 	/// Journal persistence or framing failed.
 	#[error(transparent)]
 	Journal(#[from] JournalError),
@@ -345,6 +366,12 @@ impl Session {
 			.map(|(index, entry)| (entry.id, index))
 			.collect();
 		session.rebuild_all()?;
+		if let Some((name, origin)) = crate::components::con::unrecognised_provenance(&session.dom) {
+			return Err(SessionError::UnrecognisedProvenance { name, origin });
+		}
+		if let Some(name) = crate::components::con::originless_var(&session.dom) {
+			return Err(SessionError::MissingProvenance { name });
+		}
 		Ok(session)
 	}
 

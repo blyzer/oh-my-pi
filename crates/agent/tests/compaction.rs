@@ -18,7 +18,7 @@ use omp_ai::{
 };
 use omp_con::Ctx;
 use omp_core::{Str, sf};
-use omp_dom::{KnownTag, NodeSpec, Op, PropId, Txn, Value};
+use omp_dom::{KnownTag, NodeSpec, Op, PropId, PropKey, Txn, Value};
 use omp_journal::{
 	Journal,
 	blob::BlobStore,
@@ -129,7 +129,11 @@ fn set_compact_threshold(session: &mut Session, threshold: f64) {
 				after,
 				node: NodeSpec::new(KnownTag::Var)
 					.with_prop(PropId::Name, Value::Str(Str::new_static(AI_COMPACT_THRESHOLD.name())))
-					.with_prop(PropId::Value, Value::Float(threshold)),
+					.with_prop(PropId::Value, Value::Float(threshold))
+					.with_prop(
+						PropKey::Custom(Str::new_static("origin")),
+						Value::Str(Str::new_static("session:script")),
+					),
 			}],
 		})
 		.expect("threshold patch");
@@ -1018,7 +1022,11 @@ async fn journaled_ai_compaction_strategy_is_honored_without_a_console() {
 						PropId::Name,
 						Value::Str(Str::new_static(omp_agent::AI_COMPACTION_STRATEGY.name())),
 					)
-					.with_prop(PropId::Value, Value::Str(Str::new_static("snapcompact"))),
+					.with_prop(PropId::Value, Value::Str(Str::new_static("snapcompact")))
+					.with_prop(
+						PropKey::Custom(Str::new_static("origin")),
+						Value::Str(Str::new_static("session:script")),
+					),
 			}],
 		})
 		.expect("strategy patch");
