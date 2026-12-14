@@ -1397,6 +1397,7 @@ mod tests {
 			attested:                   true,
 			yanked:                     false,
 			shadows:                    Vec::new(),
+			scopes:                     Default::default(),
 			artifacts:                  vec![
 				artifact("aarch64-apple-darwin", "omp-darwin"),
 				artifact(windows, "omp.exe"),

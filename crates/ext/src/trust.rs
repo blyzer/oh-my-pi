@@ -31,7 +31,10 @@ use super::{
 		WorkspaceTrustRefusal,
 	},
 };
-use crate::credential_grant::{CredentialGrant, CredentialGrantError, CredentialGrants};
+use crate::{
+	credential_grant::{CredentialGrant, CredentialGrantError, CredentialGrants},
+	scope::{is_scoped_atom, split_atom},
+};
 
 /// The local grant file under an omp data directory:
 /// `<data>/ext/grants.toml`.
@@ -443,13 +446,33 @@ pub fn parse_grant_requests(value: &str) -> Result<Vec<GrantRequest>, ExtensionE
 /// Returns whether a parsed environment request approves the declared
 /// capability set. Unknown requested capabilities are an error, preserving the
 /// `E-GRANT-UNKNOWN` typo defense.
+/// A scoped capability is granted only by its exact atoms: a bare name or `*`
+/// does not cover it (ADR 0076 S1).
 pub fn validate_grant_request(
 	request: &GrantRequest,
 	declared: impl IntoIterator<Item = Str>,
 ) -> Result<bool, ExtensionError> {
 	let declared: BTreeSet<Str> = declared.into_iter().collect();
+	let scoped = declared.iter().any(|atom| is_scoped_atom(atom));
 	if request.capabilities.contains(&sf!("*")) {
+		if scoped {
+			return Err(ExtensionError::new(
+				ExtensionCode::EGrantUnknown,
+				"`*` does not cover a scoped capability; name each scope",
+			));
+		}
 		return Ok(true);
+	}
+	for name in &request.capabilities {
+		let scoped_name = declared
+			.iter()
+			.any(|atom| is_scoped_atom(atom) && split_atom(atom).0 == name.as_str());
+		if scoped_name && !is_scoped_atom(name) {
+			return Err(ExtensionError::new(
+				ExtensionCode::EGrantUnknown,
+				format!("`{name}` is scoped in the manifest; name each scope as `{name}=<entry>`"),
+			));
+		}
 	}
 	if !request.capabilities.is_subset(&declared) {
 		return Err(ExtensionError::new(

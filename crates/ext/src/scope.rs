@@ -1,0 +1,676 @@
+//! Scoped capability grants (ADR 0076 S1).
+//!
+//! `capabilities` in a manifest stays a list of plain names. A capability whose
+//! vocabulary has a natural scope narrows itself in the optional `[scopes]`
+//! table:
+//!
+//! ```toml
+//! capabilities = ["env.exec", "env.net", "env.blob"]
+//!
+//! [scopes]
+//! "env.exec" = ["git", "gh"]
+//! "env.net" = ["api.github.com:443"]
+//! ```
+//!
+//! Plain names keep their meaning for every existing reader, so a host that
+//! knows nothing of scopes still sees `env.exec` and `env.net`. Scopes ride
+//! beside them and are read by the digest, the grant request check and the
+//! consent display.
+//!
+//! # Grant atoms
+//!
+//! What an operator consents to, and what the capability digest hashes, is a
+//! set of *atoms*. An unscoped capability is its bare name (`env.exec`). A
+//! scoped one is one atom per entry (`env.exec=git`, `env.exec=gh`). A bare
+//! name therefore reads as an unscoped grant of that name, which is the read
+//! path for every plain-name grant written before scopes existed: a manifest
+//! with no `[scopes]` table hashes to the digest it always had.
+//!
+//! Capability names cannot contain `=`, so an atom with a scope never collides
+//! with a name.
+//!
+//! # Vocabulary (ADR 0076 D2)
+//!
+//! | Capability | Entries |
+//! |---|---|
+//! | `env.exec` | program names, never paths or shell strings |
+//! | `env.net` | `host` or `host:port`, lowercase, no wildcards |
+//! | `env.fs.read`, `env.doc.read` | workspace-relative globs naming what may be read |
+//! | `env.fs.write`, `env.doc.write` | workspace-relative globs naming what may be modified |
+//!
+//! Every other name stays a plain name and refuses a scope. This module only
+//! describes and validates scopes. Nothing here enforces one: an `exec` scope
+//! is authorization by program name and a `net` scope is a host list, and
+//! the environment side that checks them is a later slice.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use omp_core::Str;
+
+/// Most entries one capability may list in its scope.
+pub const MAX_SCOPE_ENTRIES: usize = 64;
+
+/// Longest accepted scope entry, in bytes.
+pub const MAX_SCOPE_ENTRY_BYTES: usize = 256;
+
+/// A refused scope declaration.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ScopeError {
+	/// The capability has no natural scope, so it stays a plain name.
+	#[error("`{capability}` has no natural scope; declare it as a plain name")]
+	NotScopable {
+		/// The capability that was given a scope.
+		capability: Str,
+	},
+	/// The scope names a capability the same table does not declare.
+	#[error("`{capability}` has a scope but is not in `capabilities`")]
+	Undeclared {
+		/// The capability that was given a scope.
+		capability: Str,
+	},
+	/// The scope lists nothing, which would read as either "nothing" or
+	/// "everything".
+	#[error("`{capability}` has an empty scope; leave it out to declare the capability unscoped")]
+	Empty {
+		/// The capability with the empty list.
+		capability: Str,
+	},
+	/// The scope lists more than [`MAX_SCOPE_ENTRIES`] entries.
+	#[error("`{capability}` lists {count} scope entries; the limit is {}", MAX_SCOPE_ENTRIES)]
+	TooMany {
+		/// The capability with the long list.
+		capability: Str,
+		/// Number of entries listed.
+		count:      usize,
+	},
+	/// One entry is outside the capability's vocabulary.
+	#[error("`{capability}` scope entry {entry:?} {reason}")]
+	Entry {
+		/// The capability whose scope holds the entry.
+		capability: Str,
+		/// The entry, as written.
+		entry:      Str,
+		/// Why the entry was refused.
+		reason:     &'static str,
+	},
+	/// One entry is listed twice.
+	#[error("`{capability}` lists scope entry {entry:?} more than once")]
+	Duplicate {
+		/// The capability whose scope repeats the entry.
+		capability: Str,
+		/// The repeated entry.
+		entry:      Str,
+	},
+}
+
+/// The vocabulary a scoped capability's entries are written in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopeKind {
+	/// `env.exec`: program names.
+	Program,
+	/// `env.net`: `host` or `host:port`.
+	Host,
+	/// `env.fs.read` and `env.doc.read`: workspace-relative globs.
+	ReadGlob,
+	/// `env.fs.write` and `env.doc.write`: workspace-relative globs.
+	WriteGlob,
+}
+
+impl ScopeKind {
+	/// The vocabulary of `capability`, or `None` for a name with no natural
+	/// scope.
+	pub fn of(capability: &str) -> Option<Self> {
+		match capability {
+			"env.exec" => Some(Self::Program),
+			"env.net" => Some(Self::Host),
+			"env.fs.read" | "env.doc.read" => Some(Self::ReadGlob),
+			"env.fs.write" | "env.doc.write" => Some(Self::WriteGlob),
+			_ => None,
+		}
+	}
+
+	/// Checks one entry against this vocabulary.
+	///
+	/// The error is the reason, written to follow the quoted entry.
+	pub fn check(self, entry: &str) -> Result<(), &'static str> {
+		if entry.is_empty() {
+			return Err("is empty");
+		}
+		if entry.len() > MAX_SCOPE_ENTRY_BYTES {
+			return Err("is too long");
+		}
+		match self {
+			Self::Program => check_program(entry),
+			Self::Host => check_host(entry),
+			Self::ReadGlob | Self::WriteGlob => check_glob(entry),
+		}
+	}
+
+	const fn unscoped_text(self) -> &'static str {
+		match self {
+			Self::Program => "run any program",
+			Self::Host => "reach any host",
+			Self::ReadGlob => "read any file in the workspace",
+			Self::WriteGlob => "modify any file in the workspace",
+		}
+	}
+
+	const fn scoped_verb(self) -> &'static str {
+		match self {
+			Self::Program => "run",
+			Self::Host => "reach",
+			Self::ReadGlob => "read files matching",
+			Self::WriteGlob => "modify files matching",
+		}
+	}
+}
+
+/// A program name: no path, no shell string, no option lookalike.
+fn check_program(entry: &str) -> Result<(), &'static str> {
+	if entry.starts_with('-') {
+		return Err("must not start with `-`");
+	}
+	if entry.bytes().all(|byte| byte == b'.') {
+		return Err("is not a program name");
+	}
+	let name_bytes = entry
+		.bytes()
+		.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'));
+	if name_bytes {
+		Ok(())
+	} else {
+		Err("is not a program name; use only [A-Za-z0-9._+-], not a path or a shell string")
+	}
+}
+
+/// `host` or `host:port`: lowercase dot-separated labels, a canonical port.
+fn check_host(entry: &str) -> Result<(), &'static str> {
+	let (host, port) = match entry.split_once(':') {
+		Some((host, port)) => (host, Some(port)),
+		None => (entry, None),
+	};
+	if let Some(port) = port {
+		let canonical = !port.is_empty()
+			&& !port.starts_with('0')
+			&& port.bytes().all(|byte| byte.is_ascii_digit())
+			&& port.parse::<u16>().is_ok();
+		if !canonical {
+			return Err("has a port that is not a plain number from 1 to 65535");
+		}
+	}
+	if host.len() > 253 {
+		return Err("has a host name that is too long");
+	}
+	let labels_ok = host.split('.').all(|label| {
+		!label.is_empty()
+			&& label.len() <= 63
+			&& !label.starts_with('-')
+			&& !label.ends_with('-')
+			&& label
+				.bytes()
+				.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+	});
+	if labels_ok {
+		Ok(())
+	} else {
+		Err("is not a host name; use lowercase dot-separated labels of [a-z0-9-], no wildcard")
+	}
+}
+
+/// A workspace-relative glob that cannot leave the workspace.
+fn check_glob(entry: &str) -> Result<(), &'static str> {
+	let charset_ok = entry.bytes().all(|byte| {
+		byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-' | b'/' | b'*' | b'?')
+	});
+	if !charset_ok {
+		return Err("has a character outside [A-Za-z0-9._+-/*?]");
+	}
+	if entry
+		.split('/')
+		.any(|segment| segment.is_empty() || segment == "." || segment == "..")
+	{
+		return Err("must be a workspace-relative path with no empty, `.` or `..` segment");
+	}
+	Ok(())
+}
+
+/// The atom for one entry of a scoped capability.
+pub fn atom(capability: &str, entry: &str) -> Str {
+	Str::from(format!("{capability}={entry}"))
+}
+
+/// Splits a grant atom into its capability name and, when scoped, its entry.
+///
+/// A bare name reads as an unscoped grant of that name, so every plain-name
+/// grant keeps working through this one function.
+pub fn split_atom(atom: &str) -> (&str, Option<&str>) {
+	match atom.split_once('=') {
+		Some((capability, entry)) => (capability, Some(entry)),
+		None => (atom, None),
+	}
+}
+
+/// Whether `atom` carries a scope entry.
+pub fn is_scoped_atom(atom: &str) -> bool {
+	atom.contains('=')
+}
+
+/// What a manifest declares for one capability name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CapabilityScope {
+	/// Declared by name alone: the whole capability.
+	Unscoped,
+	/// Declared for exactly these entries.
+	Scoped(BTreeSet<Str>),
+}
+
+impl CapabilityScope {
+	/// Folds in another declaration of the same capability.
+	///
+	/// Two scoped declarations union their entries. An unscoped declaration
+	/// dominates, because it already covers everything a scope could name.
+	fn absorb(&mut self, other: Self) {
+		match (&mut *self, other) {
+			(Self::Scoped(mine), Self::Scoped(theirs)) => mine.extend(theirs),
+			(declared, _) => *declared = Self::Unscoped,
+		}
+	}
+}
+
+/// How prominently the consent display must show a line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentTier {
+	/// A name with no natural scope: the grant is the name.
+	Plain,
+	/// A capability narrowed to listed entries.
+	Scoped,
+	/// A capability that has a natural scope, declared without one. It is
+	/// shown in its own highlighted tier (`docs/py/14-deploy.md`, `net = true`).
+	Unscoped,
+}
+
+/// One line of the consent display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsentLine {
+	/// The capability the line describes.
+	pub capability: Str,
+	/// How prominently to show it.
+	pub tier:       ConsentTier,
+	/// What the operator is told, without markup.
+	pub text:       String,
+}
+
+/// Every capability a manifest projection declares, with its scope.
+///
+/// Built from the base table and each selected feature, so it is what the
+/// operator consents to for one concrete feature selection.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeclaredCapabilities(BTreeMap<Str, CapabilityScope>);
+
+impl DeclaredCapabilities {
+	/// Folds in one table's `capabilities` and `[scopes]`.
+	///
+	/// A scope must name a capability the same table declares, belong to a
+	/// scopable name, and hold between one and [`MAX_SCOPE_ENTRIES`] unique
+	/// entries of that name's vocabulary. A capability declared again by another
+	/// table is merged: entries union, and an unscoped declaration wins.
+	pub fn declare(
+		&mut self,
+		capabilities: &[Str],
+		scopes: &BTreeMap<Str, Vec<Str>>,
+	) -> Result<(), ScopeError> {
+		for (capability, entries) in scopes {
+			if !capabilities.contains(capability) {
+				return Err(ScopeError::Undeclared { capability: capability.clone() });
+			}
+			let Some(kind) = ScopeKind::of(capability) else {
+				return Err(ScopeError::NotScopable { capability: capability.clone() });
+			};
+			if entries.is_empty() {
+				return Err(ScopeError::Empty { capability: capability.clone() });
+			}
+			if entries.len() > MAX_SCOPE_ENTRIES {
+				return Err(ScopeError::TooMany {
+					capability: capability.clone(),
+					count:      entries.len(),
+				});
+			}
+			let mut seen = BTreeSet::new();
+			for entry in entries {
+				kind.check(entry).map_err(|reason| ScopeError::Entry {
+					capability: capability.clone(),
+					entry: entry.clone(),
+					reason,
+				})?;
+				if !seen.insert(entry) {
+					return Err(ScopeError::Duplicate {
+						capability: capability.clone(),
+						entry:      entry.clone(),
+					});
+				}
+			}
+		}
+		for capability in capabilities {
+			let scope = scopes
+				.get(capability)
+				.map_or(CapabilityScope::Unscoped, |entries| {
+					CapabilityScope::Scoped(entries.iter().cloned().collect())
+				});
+			self
+				.0
+				.entry(capability.clone())
+				.and_modify(|declared| declared.absorb(scope.clone()))
+				.or_insert(scope);
+		}
+		Ok(())
+	}
+
+	/// The grant atoms: the bare name of an unscoped capability, one
+	/// `name=entry` per entry of a scoped one.
+	///
+	/// This is the set the capability digest hashes and a grant request must
+	/// match.
+	pub fn atoms(&self) -> BTreeSet<Str> {
+		let mut atoms = BTreeSet::new();
+		for (capability, scope) in &self.0 {
+			match scope {
+				CapabilityScope::Unscoped => {
+					atoms.insert(capability.clone());
+				},
+				CapabilityScope::Scoped(entries) => {
+					atoms.extend(entries.iter().map(|entry| atom(capability, entry)));
+				},
+			}
+		}
+		atoms
+	}
+
+	/// Whether any capability is narrowed to entries.
+	///
+	/// A blanket consent (`*`, `--yes`) never covers such a manifest.
+	pub fn has_scoped(&self) -> bool {
+		self
+			.0
+			.values()
+			.any(|scope| matches!(scope, CapabilityScope::Scoped(_)))
+	}
+
+	/// The consent display: one line per capability, ordered by name.
+	///
+	/// A scoped capability lists its entries ("run: `gh`, `git`"). A scopable
+	/// capability declared without a scope says it covers everything and sits in
+	/// its own tier. A name with no natural scope says that no scope applies.
+	pub fn consent_lines(&self) -> Vec<ConsentLine> {
+		self
+			.0
+			.iter()
+			.map(|(capability, scope)| {
+				let (tier, text) = match (ScopeKind::of(capability), scope) {
+					(None, _) => (ConsentTier::Plain, format!("`{capability}`: no scope applies")),
+					(Some(kind), CapabilityScope::Unscoped) => {
+						(ConsentTier::Unscoped, kind.unscoped_text().to_owned())
+					},
+					(Some(kind), CapabilityScope::Scoped(entries)) => {
+						let list = entries
+							.iter()
+							.map(|entry| format!("`{entry}`"))
+							.collect::<Vec<_>>()
+							.join(", ");
+						(ConsentTier::Scoped, format!("{}: {list}", kind.scoped_verb()))
+					},
+				};
+				ConsentLine { capability: capability.clone(), tier, text }
+			})
+			.collect()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn names(items: &[&str]) -> Vec<Str> {
+		items.iter().map(|item| Str::new(*item)).collect()
+	}
+
+	fn scopes(items: &[(&str, &[&str])]) -> BTreeMap<Str, Vec<Str>> {
+		items
+			.iter()
+			.map(|(name, entries)| (Str::new(*name), names(entries)))
+			.collect()
+	}
+
+	fn declared(capabilities: &[&str], table: &[(&str, &[&str])]) -> DeclaredCapabilities {
+		let mut declared = DeclaredCapabilities::default();
+		declared
+			.declare(&names(capabilities), &scopes(table))
+			.expect("the declaration is valid");
+		declared
+	}
+
+	fn atoms_of(declared: &DeclaredCapabilities) -> Vec<String> {
+		declared
+			.atoms()
+			.iter()
+			.map(|atom| atom.as_str().to_owned())
+			.collect()
+	}
+
+	#[test]
+	fn only_the_six_vocabulary_names_take_a_scope() {
+		for name in
+			["env.exec", "env.net", "env.fs.read", "env.fs.write", "env.doc.read", "env.doc.write"]
+		{
+			assert!(ScopeKind::of(name).is_some(), "{name} should take a scope");
+		}
+		for name in [
+			"env.blob",
+			"env.search",
+			"env.process",
+			"env.lsp",
+			"env.dap.read",
+			"env.net.fetch",
+			"ui.slots",
+		] {
+			assert_eq!(ScopeKind::of(name), None, "{name} should stay a plain name");
+		}
+	}
+
+	#[test]
+	fn a_program_scope_names_programs_and_nothing_else() {
+		for good in ["git", "gh", "acme-index", "g++", "python3.12", "Rscript"] {
+			assert_eq!(ScopeKind::Program.check(good), Ok(()), "{good}");
+		}
+		for bad in ["", "-rf", "/bin/git", "./git", "git status", "..", ".", "a;b", "a=b", "a,b"] {
+			assert!(ScopeKind::Program.check(bad).is_err(), "{bad:?} should be refused");
+		}
+	}
+
+	#[test]
+	fn a_host_scope_is_a_lowercase_host_with_an_optional_plain_port() {
+		for good in
+			["api.github.com", "api.github.com:443", "localhost:8080", "127.0.0.1", "a-b.example"]
+		{
+			assert_eq!(ScopeKind::Host.check(good), Ok(()), "{good}");
+		}
+		for bad in [
+			"",
+			"API.github.com",
+			"a..b",
+			".a.com",
+			"a.com.",
+			"-a.com",
+			"a-.com",
+			"a.com:",
+			"a.com:0",
+			"a.com:00443",
+			"a.com:65536",
+			"a.com:1:2",
+			"a.com:+1",
+			"*.a.com",
+			"[::1]:80",
+			"http://a.com",
+			"a.com/x",
+			"a b.com",
+		] {
+			assert!(ScopeKind::Host.check(bad).is_err(), "{bad:?} should be refused");
+		}
+	}
+
+	#[test]
+	fn a_glob_scope_stays_inside_the_workspace() {
+		for kind in [ScopeKind::ReadGlob, ScopeKind::WriteGlob] {
+			for good in ["docs/**", "**/*.md", "specs/?/x.md", "a-b/c_d.txt", ".omp/specs/**"] {
+				assert_eq!(kind.check(good), Ok(()), "{good}");
+			}
+			for bad in [
+				"",
+				"/etc/**",
+				"../x",
+				"docs/../x",
+				"./x",
+				"docs//x",
+				"docs/",
+				"a b",
+				"C:/x",
+				"docs\\x",
+				"{a,b}",
+				"a=b",
+				"a,b",
+				"a;b",
+			] {
+				assert!(kind.check(bad).is_err(), "{bad:?} should be refused");
+			}
+		}
+	}
+
+	#[test]
+	fn an_oversized_entry_is_refused() {
+		let long = "a".repeat(MAX_SCOPE_ENTRY_BYTES + 1);
+		assert_eq!(ScopeKind::Program.check(&long), Err("is too long"));
+		assert_eq!(ScopeKind::Program.check(&long[..MAX_SCOPE_ENTRY_BYTES]), Ok(()));
+	}
+
+	#[test]
+	fn unscoped_capabilities_are_their_bare_names() {
+		let declared = declared(&["env.exec", "env.blob"], &[]);
+		assert_eq!(atoms_of(&declared), ["env.blob", "env.exec"]);
+		assert!(!declared.has_scoped());
+	}
+
+	#[test]
+	fn a_scoped_capability_is_one_atom_per_entry_and_loses_its_bare_name() {
+		let declared = declared(&["env.exec", "env.blob"], &[("env.exec", &["git", "gh"])]);
+		assert_eq!(atoms_of(&declared), ["env.blob", "env.exec=gh", "env.exec=git"]);
+		assert!(declared.has_scoped());
+	}
+
+	#[test]
+	fn the_scoped_declaration_of_one_table_is_checked_against_that_table() {
+		let refused = |capabilities: &[&str], table: &[(&str, &[&str])]| {
+			DeclaredCapabilities::default()
+				.declare(&names(capabilities), &scopes(table))
+				.expect_err("the declaration is invalid")
+		};
+		assert_eq!(refused(&["env.blob"], &[("env.blob", &["x"])]), ScopeError::NotScopable {
+			capability: Str::new("env.blob"),
+		});
+		assert_eq!(refused(&["env.blob"], &[("env.exec", &["git"])]), ScopeError::Undeclared {
+			capability: Str::new("env.exec"),
+		});
+		assert_eq!(refused(&["env.exec"], &[("env.exec", &[])]), ScopeError::Empty {
+			capability: Str::new("env.exec"),
+		});
+		assert_eq!(refused(&["env.exec"], &[("env.exec", &["git", "git"])]), ScopeError::Duplicate {
+			capability: Str::new("env.exec"),
+			entry:      Str::new("git"),
+		});
+		assert!(matches!(
+			refused(&["env.exec"], &[("env.exec", &["/bin/git"])]),
+			ScopeError::Entry { .. }
+		));
+		let many = (0..=MAX_SCOPE_ENTRIES)
+			.map(|index| format!("p{index}"))
+			.collect::<Vec<_>>();
+		let many = many.iter().map(String::as_str).collect::<Vec<_>>();
+		assert_eq!(refused(&["env.exec"], &[("env.exec", many.as_slice())]), ScopeError::TooMany {
+			capability: Str::new("env.exec"),
+			count:      MAX_SCOPE_ENTRIES + 1,
+		});
+	}
+
+	#[test]
+	fn a_refused_declaration_leaves_the_set_unchanged() {
+		let mut declared = declared(&["env.blob"], &[]);
+		let before = declared.clone();
+		declared
+			.declare(&names(&["env.exec", "env.blob"]), &scopes(&[("env.exec", &["/bin/git"])]))
+			.expect_err("the entry is not a program name");
+		assert_eq!(declared, before);
+	}
+
+	#[test]
+	fn two_scoped_declarations_union_and_an_unscoped_one_wins() {
+		let mut declared = declared(&["env.exec"], &[("env.exec", &["git"])]);
+		declared
+			.declare(&names(&["env.exec"]), &scopes(&[("env.exec", &["make"])]))
+			.expect("a second scoped declaration");
+		assert_eq!(atoms_of(&declared), ["env.exec=git", "env.exec=make"]);
+		declared
+			.declare(&names(&["env.exec"]), &BTreeMap::new())
+			.expect("an unscoped declaration");
+		assert_eq!(atoms_of(&declared), ["env.exec"]);
+		assert!(!declared.has_scoped());
+		declared
+			.declare(&names(&["env.exec"]), &scopes(&[("env.exec", &["git"])]))
+			.expect("a scoped declaration after an unscoped one");
+		assert_eq!(atoms_of(&declared), ["env.exec"], "unscoped stays the broader declaration");
+	}
+
+	#[test]
+	fn a_bare_name_reads_as_an_unscoped_grant_of_that_name() {
+		assert_eq!(split_atom("env.exec"), ("env.exec", None));
+		assert_eq!(split_atom("env.net=api.github.com:443"), ("env.net", Some("api.github.com:443")));
+		assert!(!is_scoped_atom("env.exec"));
+		assert!(is_scoped_atom("env.exec=git"));
+		assert_eq!(atom("env.exec", "git").as_str(), "env.exec=git");
+	}
+
+	#[test]
+	fn the_consent_display_tells_unscoped_from_scoped_from_plain() {
+		let declared =
+			declared(&["env.exec", "env.net", "env.fs.read", "env.fs.write", "env.blob"], &[
+				("env.exec", &["git", "gh"]),
+				("env.fs.write", &["docs/**"]),
+			]);
+		let lines = declared
+			.consent_lines()
+			.into_iter()
+			.map(|line| (line.capability.to_string(), line.tier, line.text))
+			.collect::<Vec<_>>();
+		assert_eq!(lines, [
+			("env.blob".to_owned(), ConsentTier::Plain, "`env.blob`: no scope applies".to_owned()),
+			("env.exec".to_owned(), ConsentTier::Scoped, "run: `gh`, `git`".to_owned()),
+			(
+				"env.fs.read".to_owned(),
+				ConsentTier::Unscoped,
+				"read any file in the workspace".to_owned()
+			),
+			(
+				"env.fs.write".to_owned(),
+				ConsentTier::Scoped,
+				"modify files matching: `docs/**`".to_owned()
+			),
+			("env.net".to_owned(), ConsentTier::Unscoped, "reach any host".to_owned()),
+		]);
+	}
+
+	#[test]
+	fn an_unscoped_capability_never_renders_like_a_scoped_one() {
+		let unscoped = declared(&["env.exec"], &[]).consent_lines();
+		let scoped = declared(&["env.exec"], &[("env.exec", &["git"])]).consent_lines();
+		assert_ne!(unscoped[0].tier, scoped[0].tier);
+		assert_ne!(unscoped[0].text, scoped[0].text);
+		assert_eq!(unscoped[0].text, "run any program");
+	}
+}

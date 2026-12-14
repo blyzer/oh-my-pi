@@ -6,6 +6,10 @@ description = "Parallel model-tiered pull-request reviews with validated finding
 entry = "omp_pr_review"
 capabilities = ["env.exec", "env.blob"]
 
+# ADR 0076 S1: the worker's commands are git and gh (device.py ExecEffects).
+[scopes]
+"env.exec" = ["git", "gh"]
+
 # Host-side spawn / UI rail are not envd DATA grants; see README Gaps.
 
 [[declarations]]

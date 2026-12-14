@@ -6,6 +6,10 @@ description = "BuildBuddy REAPI profile data and Run API delegate (ADR 0040 Dime
 entry = "omp_buildbuddy"
 capabilities = ["env.net", "env.net.fetch"]
 
+# ADR 0076 S1: the default endpoint (profile.py ENDPOINT) over https, port 443.
+[scopes]
+"env.net" = ["app.buildbuddy.io:443"]
+
 # BuildBuddy vendor integration extension. Provides:
 # - REAPI profile data (credential header, arch spelling, fixed properties)
 # - Run API delegate operations (describe, start, poll, cancel)

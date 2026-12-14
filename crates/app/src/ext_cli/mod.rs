@@ -3409,7 +3409,7 @@ async fn install_index_source(
 	let environment_consent = grant_request
 		.as_ref()
 		.map(|request| {
-			validate_grant_request(request, projection.capabilities.iter().cloned()).map(|exact| {
+			validate_grant_request(request, projection.declared.atoms()).map(|exact| {
 				exact
 					&& request
 						.tier
@@ -3421,7 +3421,9 @@ async fn install_index_source(
 		.unwrap_or(false);
 	let trusted_tier_consent =
 		grant_request.as_ref().and_then(|request| request.tier) == Some(omp_ext::TrustTier::Trusted);
-	let interactive_consent = args.yes && (args.tier != Tier::Trusted || trusted_tier_consent);
+	let interactive_consent = args.yes
+		&& !projection.declared.has_scoped()
+		&& (args.tier != Tier::Trusted || trusted_tier_consent);
 	let consented = environment_consent || interactive_consent;
 	if args.tier == Tier::Trusted && !trusted_tier_consent {
 		return Err(extension_failure(omp_ext::ExtensionError::new(
@@ -3463,6 +3465,21 @@ async fn install_index_source(
 	}
 	let ship = Str::new_static("installed");
 	let workspace = (state.layer == BackendLayer::Workspace).then_some(&state.workspace);
+	let scope_hint = if projection.declared.has_scoped() {
+		let lines = projection
+			.declared
+			.consent_lines()
+			.iter()
+			.map(|line| line.text.as_str())
+			.collect::<Vec<_>>()
+			.join("; ");
+		format!(
+			"; `--yes` does not cover a scoped manifest; OMP_EXT_GRANT must name each scope as \
+			 `<capability>=<entry>`. The manifest declares: {lines}"
+		)
+	} else {
+		String::new()
+	};
 	let admit = |grants: &mut GrantsFile| {
 		if consented {
 			grants.grants.retain(|grant| {
@@ -3503,8 +3520,8 @@ async fn install_index_source(
 			Err(extension_failure(omp_ext::ExtensionError::new(
 				omp_ext::ExtensionCode::EConsent,
 				format!(
-					"no exact operator grant admits {} at {:?} tier with {} shipping",
-					extension.id, args.tier, ship
+					"no exact operator grant admits {} at {:?} tier with {} shipping{}",
+					extension.id, args.tier, ship, scope_hint
 				),
 			)))
 		}
@@ -4460,6 +4477,7 @@ mod tests {
 				attested: true,
 				yanked: false,
 				shadows: Vec::new(),
+				scopes: Default::default(),
 				artifacts: vec![IndexArtifact {
 					target:    Str::new_static("any"),
 					url:       "file:///demo.whl".to_owned(),
