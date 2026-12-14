@@ -169,12 +169,12 @@ omp_con::var! {
 		},
 	};
 	/// Mode prompt rendered into the system prompt while engaged: names
-	/// `prompts/modes/<name>.md` (`plan`, `vibe`, `autoresearch`); empty
+	/// `prompts/modes/<name>.md` (`plan`, `vibe`, `autoresearch`, `evalgate`); empty
 	/// renders none. Bound by Directors, so the value derives from the live
 	/// `<meta><directors>` stack (ADR 0015).
 	pub static AI_PROMPT_MODE = ai_prompt_mode: Str {
 		default: Str::new_static(""),
-		suggest: ["plan", "vibe", "autoresearch"],
+		suggest: ["plan", "vibe", "autoresearch", "evalgate"],
 		flags: session,
 	};
 	/// How automatic and bare `/compact` compaction condenses hidden history:

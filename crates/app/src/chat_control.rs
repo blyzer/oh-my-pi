@@ -2693,6 +2693,9 @@ impl<C: omp_agent::Inference> Controller<C> {
 		let director: Box<dyn omp_agent::Director> = match id {
 			"advisor" => Box::new(Advisor::new()),
 			"vibe" => Box::new(Vibe::new()),
+			"evalgate" => evalgate_director(&self.ctx, |tool| {
+				self.kernel.tool_registry().live_spec(tool).is_ok()
+			})?,
 			"goal" => {
 				let verb = args.first().map(Str::as_str).unwrap_or_default();
 				match verb {
@@ -3576,6 +3579,24 @@ fn prop_str(node: &omp_dom::Node, prop: PropId) -> Option<&str> {
 	node.prop(&prop.into()).and_then(Value::as_str)
 }
 
+/// Engages the evalgate Director (`/ratchet`). It needs the `eval` and `task`
+/// tools live, and only then enables the held-out gate helper for this session:
+/// a host write to the session layer that `writecfg` never persists.
+fn evalgate_director(
+	ctx: &Ctx,
+	live: impl Fn(&str) -> bool,
+) -> Result<Box<dyn omp_agent::Director>, DirectorFailure> {
+	if let Some(tool) = omp_agent::directors::evalgate::EVALGATE_TOOLS
+		.iter()
+		.copied()
+		.find(|tool| !live(tool))
+	{
+		return Err(DirectorFailure::MissingTool { tool });
+	}
+	omp_envd::eval::SV_EVALGATE_ENABLED.set(ctx, true)?;
+	Ok(Box::new(omp_agent::directors::evalgate::Evalgate::new()))
+}
+
 /// Why a Director command could not be applied.
 #[derive(Debug, thiserror::Error)]
 enum DirectorFailure {
@@ -3604,6 +3625,13 @@ enum DirectorFailure {
 	},
 	#[error(transparent)]
 	Director(#[from] omp_agent::DirectorError),
+	#[error("Evalgate needs the {tool} tool active in this session.")]
+	MissingTool {
+		/// The required tool that is not active.
+		tool: &'static str,
+	},
+	#[error(transparent)]
+	Convar(#[from] omp_con::ConError),
 	#[error(transparent)]
 	Session(#[from] SessionError),
 }
@@ -3988,6 +4016,37 @@ mod tests {
 
 	fn harness(inference_delay: Duration) -> Harness {
 		HarnessSpec::new(Script::Text, inference_delay).build()
+	}
+
+	#[test]
+	fn refuses_without_eval_and_task() {
+		let ctx = omp_con::Ctx::new();
+		assert!(matches!(
+			super::evalgate_director(&ctx, |tool| tool != "eval"),
+			Err(super::DirectorFailure::MissingTool { tool: "eval" })
+		));
+		assert!(matches!(
+			super::evalgate_director(&ctx, |tool| tool != "task"),
+			Err(super::DirectorFailure::MissingTool { tool: "task" })
+		));
+		assert!(
+			!omp_envd::eval::SV_EVALGATE_ENABLED.get(&ctx),
+			"a refused engagement leaves the helper off"
+		);
+	}
+
+	#[test]
+	fn does_not_persist_the_setting() {
+		let ctx = omp_con::Ctx::new();
+		assert!(super::evalgate_director(&ctx, |_| true).is_ok());
+		assert!(omp_envd::eval::SV_EVALGATE_ENABLED.get(&ctx));
+		let origin = ctx
+			.value_origin("sv_evalgate_enabled")
+			.expect("a set variable has an origin");
+		assert!(
+			matches!(origin, omp_con::Origin::Session | omp_con::Origin::Host),
+			"the helper is a session write, never archive: {origin:?}"
+		);
 	}
 
 	#[tokio::test]

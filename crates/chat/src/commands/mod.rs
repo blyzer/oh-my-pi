@@ -215,6 +215,8 @@ pub enum CommandAction {
 		/// Keep the full plan-mode context (skip the plan-exit summary).
 		keep:    bool,
 	},
+	/// `/ratchet`: toggle the evalgate Director (held-out eval gate, ADR 0061).
+	Ratchet,
 	/// `/vibe [prompt]`: toggle the vibe Director.
 	Vibe {
 		/// Prompt submitted after engaging.
