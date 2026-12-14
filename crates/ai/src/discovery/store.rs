@@ -6,7 +6,7 @@ use std::{path::Path, time::Duration};
 use omp_catalog::{DiscoveredModel, ProviderId};
 use omp_core::{Hash32, Str};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension as _, params, types};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, types};
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 
@@ -200,7 +200,10 @@ impl DiscoveryStore {
 		}
 		let expires_at_ms = now_ms.saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
 		let mut connection = self.connection.lock();
-		let transaction = connection.transaction()?;
+		// IMMEDIATE: this transaction reads before it writes. A deferred one upgrades
+		// read to write and SQLite fails that at once with SQLITE_BUSY instead of
+		// running the busy handler.
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 		let generation: u64 = transaction
 			.query_row(
 				"SELECT COALESCE(generation, 0) + 1 FROM discovery_generations
@@ -308,7 +311,8 @@ impl DiscoveryStore {
 	/// Removes expired generations and their model rows.
 	pub fn prune_expired(&self, now_ms: u64) -> Result<usize, DiscoveryStoreError> {
 		let mut connection = self.connection.lock();
-		let transaction = connection.transaction()?;
+		// IMMEDIATE for the same read-then-write reason as `publish`.
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 		let stale = {
 			let mut statement = transaction.prepare(
 				"SELECT provider, cache_scope FROM discovery_generations WHERE expires_at_ms<=?1",
