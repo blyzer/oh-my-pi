@@ -370,6 +370,14 @@ async fn chat(stream: &mut TcpStream, mock: &Mock, request: &Request) -> std::io
 	Ok(())
 }
 
+/// Notes a request the mock did not route. The guard drops before any await.
+fn record_unmatched(mock: &Mock, request: &Request) {
+	let mut unmatched = mock.unmatched.lock();
+	if unmatched.len() < 8 {
+		unmatched.push(format!("{} {}", request.method, request.path));
+	}
+}
+
 /// Answers one request; `true` keeps the connection open for the next.
 async fn respond(stream: &mut TcpStream, mock: &Mock, request: &Request) -> bool {
 	mock.requests.fetch_add(1, Ordering::SeqCst);
@@ -397,11 +405,7 @@ async fn respond(stream: &mut TcpStream, mock: &Mock, request: &Request) -> bool
 		mock.chat.fetch_add(1, Ordering::SeqCst);
 		chat(stream, mock, request).await
 	} else {
-		let mut unmatched = mock.unmatched.lock();
-		if unmatched.len() < 8 {
-			unmatched.push(format!("{} {}", request.method, request.path));
-		}
-		drop(unmatched);
+		record_unmatched(mock, request);
 		write_plain(stream, "404 Not Found", "{}").await
 	};
 	result.is_ok() && keep_alive
