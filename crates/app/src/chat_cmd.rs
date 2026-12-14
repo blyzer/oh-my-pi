@@ -586,7 +586,12 @@ impl Launch {
 		};
 
 		let gateway = match gateway.as_ref() {
-			Some(endpoint) => Some(endpoint.connect().await.into_diagnostic()?),
+			Some(endpoint) => Some(
+				endpoint
+					.connect_inference_gateway()
+					.await
+					.into_diagnostic()?,
+			),
 			None => None,
 		};
 		let live_sessions = Arc::new(omp_driver::sessions::SessionRegistry::new());
@@ -1664,6 +1669,11 @@ mod tests {
 		let serving = tokio::spawn(async move {
 			tonic::transport::Server::builder()
 				.add_service(InferenceServer::new(rpc))
+				.add_service(omp_proto::gateway::v1::gateway_server::GatewayServer::new(
+					omp_rpc::HelloService::new("test", vec![Str::new_static(
+						crate::endpoint::GATEWAY_INFERENCE_CAPABILITY,
+					)]),
+				))
 				.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
 				.await
 				.unwrap();
