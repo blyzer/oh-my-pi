@@ -32,7 +32,7 @@ Area: runtime
 
 **D7. The EGM pattern is a first-party review recipe, not core.** A review-loop recipe ships as a workflow extension: parallel fresh-context reviewers (zoom-out, comprehension, critic, readiness), a synthesizer, and the gate-first rule above. Core owns the role, the verdict contract and the independence checks; the personas and the loop are data an extension supplies, and a user may replace them.
 
-**D8. Judges do not judge themselves.** The executor or model route that produced a phase is excluded from judging it, and a judge cannot be the assigned executor of a dependency of the work it judges. The producing executor never judges its own phase. A judge on the producer's model route is allowed where D2 records it (no different route available); owner answer OD-3 governs that case: its verdict is never `independent`, it counts and is recorded, and a phase that declares `require_independent` rejects it.
+**D8. Judges do not judge themselves.** The executor that produced a phase is excluded from judging it, and a judge cannot be the assigned executor of a dependency of the work it judges. The producing executor never judges its own phase. A judge on the producer's model route is allowed where D2 records it (no different route available); owner answer OD-3 governs that case: its verdict is never `independent`, it counts and is recorded, and a phase that declares `require_independent` rejects it.
 
 ## Consequences
 
@@ -80,7 +80,7 @@ On 2026-11-12 four owner decisions (the `agent_settled` hook revision, the `omp-
 - Q1: the critic found the premise "no wire change" is false: Python subscribers already put revision 2 on the wire and envd refuses a mismatched event revision (`crates/envd/src/tools/hooks.rs:942-950`, checked by the author). It further claims a Python `agent_settled` hook can never `Continue` today because the mismatch fails open (the author confirmed `gate_domain` starts from `DomainReturn::fail_open()`, `crates/contract/src/hooks.rs:1554-1560`; the rest of the chain was not traced).
 - Q2: the critic showed that `.cargo/config.toml` sets `feature-unification = "workspace"` (checked by the author), so 363 is what the repository builds, and called the narrower 273 a goalpost move. The author's A plus C became C only.
 - Q3: all three reviewers moved from "accept" to "defer"; the critic listed concrete attacks a profile can mount through argv, environment and unverifiable sandbox claims.
-- Q4: the critic found that the two tests ADR 0040 D1 requires before acceptance do not exist (`grep` finds neither; checked by the author), and that a crash after the Accepted commit can yield a duplicate remote run. (Dated 2026-11-12. Both tests now exist: `crates/agent/tests/jobs.rs:2793` and `:2814`; whether they pass is the OD-6 verification step for ADR 0040.)
+- Q4: the critic found that the two tests ADR 0040 D1 requires before acceptance do not exist (`grep` finds neither; checked by the author), and that a crash after the Accepted commit can yield a duplicate remote run. (Dated 2026-11-12. Both tests now exist: `crates/agent/tests/jobs.rs:2793` and `:2825`; `docs/adr/TASKS.md` records them passing at `72dae41ea5`, and accepting ADR 0040 is the OD-6 step.)
 - The comprehension reviewer found Q2, Q3 and Q4 not decidable from the text alone.
 - A fourth reviewer (implementation readiness) ran on these ADRs and found factual errors in the first drafts of 0051 and 0052, now corrected: the journal is raw SSE framing and not JSON Lines, and its kind set is closed on encode and open; the delegated `Feature` variants are not the names first used; `omp adw list` already exists for workflow definitions; one citation of ADR 0039 was wrong. That is the case for running a readiness review before a record is circulated.
 
@@ -88,7 +88,7 @@ So the author's recommendation was revised in every one of the four. That is the
 
 ## Not yet specified (readiness review, 2026-11-12)
 
-Undefined: the field types, wire form and parse rule of `Verdict` (a starting point is the `reviewer` agent's result: `overall_correctness`, `explanation`, `confidence`, findings with priority, confidence, file and line range, which OMP2 already produces (now `crates/review/src/lib.rs:78-98`); OMP1's `/review` does not consume it (`docs/research/adr0053-o8-omp-v1-research.md:60`)); a `Run` state for `NeedsHuman`; the TOML schema for acceptance criteria, required gates, criterion ids and `accept_on_claim`; how a dependent phase declares it requires verified input (`Run` has no such concept); the mechanism that makes a judge read-only; the definition of "context digest"; the contract for collecting artifacts (diff, check output, CI run ids); a migration for existing workflows if the recommended default (O1) is adopted; and tests for D8 and for "the advisor never accepts". Council decision C-5 (2026-12-14) settles the judge's authority, the interim `NeedsHuman` rule, the migration item and the acceptance tests; the remaining items are gated by "Implementation gate". The decision is accepted; the record is not implementation-ready beyond that gate.
+Undefined: the field types, wire form and parse rule of `Verdict` (a starting point is the `reviewer` agent's result: `overall_correctness`, `explanation`, `confidence`, findings with priority, confidence, file and line range, which OMP2 already produces (now `crates/review/src/lib.rs:82-110`); OMP1's `/review` does not consume it (`docs/research/adr0053-o8-omp-v1-research.md:60`)); a `Run` state for `NeedsHuman`; the TOML schema for acceptance criteria, required gates, criterion ids and `accept_on_claim`; how a dependent phase declares it requires verified input (`Run` has no such concept); the mechanism that makes a judge read-only; the definition of "context digest"; the contract for collecting artifacts (diff, check output, CI run ids); a migration for existing workflows if the recommended default (O1) is adopted; and tests for D8 and for "the advisor never accepts". Council decision C-5 (2026-12-14) settles the judge's authority, the interim `NeedsHuman` rule, the migration item and the acceptance tests; the remaining items are gated by "Implementation gate". The decision is accepted; the record is not implementation-ready beyond that gate.
 
 ## VerificationIR (owner answer 2026-12-03, OQ-17)
 
@@ -101,13 +101,13 @@ What it must unify. Three sources report whether checks passed, and no two share
 
 One thing the comparison did not list: the driver already has its own types for required-check results and retained evidence (`CheckOutcome`, `CheckDisposition`, `GateVerdict` in `crates/driver/src/verification/policy.rs:56,85,113`; `EvidenceRecord` in `crates/driver/src/verification/evidence.rs:117`; the S1 to S3 work under Status in omp). Whether `VerificationIR` sits above those or replaces them was left open here and is answered below (owner decision 2026-12-10, Q1): it sits beneath them.
 
-Slices are not defined yet. The S1 to S4 under Status in omp are the native-check slices of this record; they are not slices of `VerificationIR`. No field list, wire form or implementation order is set here. They need the same readiness review as the "Not yet specified" list above before code, and this record is still `proposed`.
+The slice order is fixed by council decision C-4. The S1 to S4 under Status in omp are the native-check slices of this record; they are not slices of `VerificationIR`. No field list or wire form is set here. They need the same readiness review as the "Not yet specified" list above before code.
 
 **Owner decision 2026-12-10 (VerificationIR Q1): beneath the driver types.** `VerificationIR` is the provider-neutral shape of a *reported* check result: the shape that feeds driver admission (option B of the comparison note). `omp-ci`, `forge::Check` and the `green-loop` cache are its adapters. A host admission step maps a reported item to a `CheckObservation`, or to `Inconclusive` unless admitted. `CheckOutcome`, `CheckDisposition`, `GateVerdict` and `EvidenceRecord` stay the *established* half and the only gate input. The type is additive: it changes none of the S1 to S4 types or tests. It is not above the driver types and does not replace them.
 
 **Owner decision 2026-12-10 (VerificationIR Q2): no, keep today's behaviour.** A provider-reported CI or forge result informs the judge and never counts toward a required PASS in the driver, because the reducer does not inspect result bytes or verify a tool's coverage (the `CheckObservation` contract, `crates/driver/src/verification/policy.rs:65-70`: an adapter that cannot establish provenance must emit `Inconclusive`; no code in `crates/driver/src/verification/` names a provider, CI or forge source, so the rule is a contract, not a check). This is revisitable. A change needs a defined admission path first; without one, a reported result cannot become a host-established PASS.
 
-**Still open, not decided:** the field list, the wire form, the mapping table from `CiStatus` and `CheckState`, the admission rule, and the slices (closeout item D16). These need the same readiness review as the "Not yet specified" list before code.
+**Still open, not decided:** the field list, the wire form, the mapping table from `CiStatus` and `CheckState`, the admission rule, and the slice 1 text (closeout item D16; the slice order is fixed by C-4). These need the same readiness review as the "Not yet specified" list before code.
 
 ## Acceptance tests
 
@@ -136,7 +136,7 @@ Status: Partially implemented.
   - **D1, gates first:** a `Review` phase returns its first-word verdict without consulting the verification policy (`production.rs:990-993`; the doc comment at `:981-982` says otherwise).
   - **O1 option B:** a `VerificationPolicy::evaluate` error (`crates/driver/src/verification/policy.rs:135-150`) falls through to claim acceptance (`production.rs:997-998`, `1044-1052`).
   - **C-1:** the `independent` field (`crates/journal/src/runlog.rs:174-177`, `crates/driver/src/adw/mod.rs:46-48`) is always `None`.
-  - **D4:** the `Verdict` struct at `production.rs:962-973` is dead code. The reviewer result types live in `omp-review` (`crates/review/src/lib.rs:78-98`, ADR 0082 S1).
+  - **D4:** the `Verdict` struct at `production.rs:962-973` is dead code. The reviewer result types live in `omp-review` (`crates/review/src/lib.rs:82-110`, ADR 0082 S1).
 - `crates/driver/src/verification/policy.rs` now provides the S1 pure native
   required-check inventory and PASS/FAIL/INCONCLUSIVE reducer. It checks supplied
   scope/evidence identities and retains every declared result. Its public contract
@@ -169,7 +169,7 @@ Status: Partially implemented.
   independence, and the interaction of `ai_advisor_*` settings with judge routing.
   Slice build/test observations are recorded in the verification research's
   implementation notes; source presence alone is not runtime proof.
-- `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). Field list, wire form, admission rule and slices remain undefined.
+- `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). Field list, wire form, mapping table and admission rule remain undefined; the slice order is fixed by C-4.
 
 ## References
 
@@ -177,9 +177,9 @@ ADR 0051; ADR 0052; ADR 0079 (`CodeQueryResult` and the OQ-17 combination); ADR 
 
 ## Owner decisions 2026-12-14
 
-Owner answers, recorded verbatim. Numbered OD-1 to OD-6 here so they do not collide with Q1 to Q4 used earlier in this ADR. The question sheet they answer is outside the repo (`docs/research/adr0053-owner-questions-2026-12-11.md`, sha256 `9832e0c2cadb864d39a14758b1bbac1f3113f80a7d9cc17b64b5ea38001b6bfd`); the answers below are the authority.
+Owner answers, recorded verbatim. Numbered OD-1 to OD-6 here so they do not collide with Q1 to Q4 used earlier in this ADR. The question sheet they answer is kept at `docs/research/adr0053-owner-questions-2026-12-11.md` (sha256 `9832e0c2cadb864d39a14758b1bbac1f3113f80a7d9cc17b64b5ea38001b6bfd`); the answers below are the authority.
 
-- **OD-1 Accept ADR 0053 itself.** Owner answer: `accept`. Recorded status: **not accepted.** The owner ruled on 2026-12-14 to revert to proposed until an EGM readiness review is recorded (required by OD-4 before acceptance of an ADR with owner questions). The review was recorded on 2026-12-14 ("Readiness review record", below); with it and the council decisions applied, the owner's `accept` takes effect with the conditions in "Implementation gate".
+- **OD-1 Accept ADR 0053 itself.** Owner answer: `accept`. Recorded status at the time: **not accepted.** The owner ruled on 2026-12-14 to revert to proposed until an EGM readiness review is recorded (required by OD-4 before acceptance of an ADR with owner questions). The review was recorded on 2026-12-14 ("Readiness review record", below); with it and the council decisions applied, the owner's `accept` takes effect with the conditions in "Implementation gate".
 - **OD-2 Who may declare `accept_on_claim` (D16 / 0053-G5).** Owner answer: `project-approved`: the project file may declare it, honored only for a definition digest the operator approved.
 - **OD-3 Does an `independent: false` Accept count as accepted.** Owner answer: `counts-recorded`: it counts and is recorded; a phase may opt in to `require_independent`, which turns it into a rejection.
 - **OD-4 Is the AGENTS.md "when installed" rule required evidence.** Owner answer: `required`: required before an ADR that contains owner questions is accepted, with the stop-and-ask fallback.
@@ -228,7 +228,7 @@ Decided by the council (EGM) under the owner ruling of 2026-12-14. Evidence and 
     - **`NeedsHuman`:** until a Run state exists, a judge's `NeedsHuman` settles exactly as `Reject(feedback)`. An Advisor `blocker` is recorded and surfaced and never changes an outcome.
     - **Migration:** the O1 migration item is closed (O1 ratified shipped behaviour). It is replaced by an OD-2 migration: once OD-2 is enforced, unapproved `accept_on_claim = true` workflows reject, with an operator-visible diagnostic and approval path.
     - **Tests:** the acceptance tests above.
-  - Gated by "Implementation gate": the `Verdict` types, wire form and parse rule (built on `omp_review::ReviewVerdict`, `crates/review/src/lib.rs:78-98`, adding decision, criteria, the C-1 record, and optional probability and confidence); the acceptance TOML (criteria, criterion ids, required gates, `require_independent`, `accept_on_claim` approval); the OD-2 approval store (outside project-writable paths, naming the approver); the verified-input dependency; the context and evidence digests; the artifact-collection contract; the `NeedsHuman` Run state; and freezing the definition digest before the first phase.
+  - Gated by "Implementation gate": the `Verdict` types, wire form and parse rule (built on `omp_review::ReviewVerdict`, `crates/review/src/lib.rs:101-110`, adding decision, criteria, the C-1 record, and optional probability and confidence); the acceptance TOML (criteria, criterion ids, required gates, `require_independent`, `accept_on_claim` approval); the OD-2 approval store (outside project-writable paths, naming the approver); the verified-input dependency; the context and evidence digests; the artifact-collection contract; the `NeedsHuman` Run state; and freezing the definition digest before the first phase.
 
 ## Implementation gate
 
