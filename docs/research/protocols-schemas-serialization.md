@@ -371,7 +371,7 @@ Facts from the handshakes (OBSERVED):
 
 - `omp_proto::SCHEMA_REV = 27` is one global counter for all 14 packages (`crates/proto/src/lib.rs:51`). Its doc comment says it is bumped for every wire-visible change. Nothing checks that.
 - envd Hello accepts `MIN_SCHEMA_REV = 4 ..= SCHEMA_REV` (`envd/server.rs:186,4052`). Beyond Hello and `Retire`, every operation requires `wire_revision == SCHEMA_REV`, so non-Hello env traffic fails closed across revisions.
-- Gateway Hello: the server accepts `MIN_SCHEMA_REV = 1`, and the client must abort if `server.schema_rev < client` (`rpc/src/hello.rs:12,101-118`; `gateway.proto:9-13`: "the gateway must never be older than its client … prost does not retain those unknown fields"). `chat --gateway` does not run Hello (`app/chat_cmd.rs:541-543`).
+- Gateway Hello: the server accepts `MIN_SCHEMA_REV = 1`, and the client must abort if `server.schema_rev < client` (`rpc/src/hello.rs:12,101-118`; `gateway.proto:9-13`: "the gateway must never be older than its client … prost does not retain those unknown fields"). `chat --gateway` ran no Hello before `ba375f0e73`; it now runs `connect_inference_gateway` (`app/src/endpoint.rs`) before any inference call.
 - The document protocol negotiates `PROTOCOL_MAJOR=2`/`MINOR=2` separately, against a deliberately build-stable docserver.
 - `processes/meta.json` stores `env.v1` protobuf bytes that a successor envd decodes (`exec.rs:1543,1637,3305-3311`).
 - The written evolution rules are in `env.proto:17-23` and `toolhost.proto:17-23`:
@@ -576,7 +576,7 @@ These are separate implementation items. None of them changes a format, and each
   - `processes.md` naming `WorkerProcess::spawn`;
   - the `build.rs:38-41` rerun comment;
   - missing `WorkerHello` validation, recorded as an issue;
-  - `chat --gateway` not running the gateway Hello, recorded as an issue.
+  - `chat --gateway` not running the gateway Hello: fixed in `ba375f0e73` (ADR 0048 B9).
 
 ## 13. Security
 

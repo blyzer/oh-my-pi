@@ -392,7 +392,7 @@ jobs:
         run: scripts/check-tla-models.sh
 
   # ADR 0049 D5: wave-1 first-party extensions against frozen omp.* (stdlib + stubs).
-  # Informational — not listed in .github/rulesets/omp2-protected.json required checks.
+  # Informational — not a required check in .github/rulesets/omp2-history.json.
   extensions_conformance:
     name: First-party extension conformance
     needs: changes

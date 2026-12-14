@@ -84,7 +84,7 @@ Update 2026-12-12: the owner answered the questions (see "Owner decisions 2026-1
 
 ## Status in omp
 
-Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 landed in `136895ba87`. S2 to S9 stay not started; B1 to B9 are answered (2026-12-12) and the follow-ups they name remain. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
+Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 landed in `136895ba87`. S2 landed on 2026-12-14 in `7f354911df` (on `omp2` at `6b91b09186`); its open defaults O1 (disposition values `Undecided | Decided(accept|revise|publish)`) and O3 (`baseline` and `candidate` kept as fields checked against `target`) were accepted by the owner on 2026-12-14. S3 to S9 stay not started; B1 to B9 are answered (2026-12-12) and the follow-ups they name remain. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
 - No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `98b29b390b` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
 - Existing and unconsumed: `crates/tools/src/review.rs` (finding, priority and verdict types). Existing and producing findings: `extensions/pr-review`.
 - Unverified: whether `pr-review` can persist typed state, and the rest of `device.py`.
@@ -181,7 +181,7 @@ The implementation-readiness review found nine gaps. Answered 2026-12-12 (owner)
 
 Added planned tests (none written): the B1 replay, invalid-transition and duplicate-event tests; the three B6 authorization tests; and a B8 table test of every legal and illegal lifecycle transition.
 
-Slices S2 to S9 (types; journal kinds; fold and persistence; compatibility; coverage producer; review-approval type; lifecycle operations; non-ADW store) stay not started. Their open items are now the follow-ups the answers name: the S3 kind names and payload fields (B1), the B6 entry points and wire contract, the B8 transition table, and standalone storage (B2, S9). S1 landed in `136895ba87` (`omp-review` added; `omp_tools::review` re-exports the moved items).
+S2 (types) landed in `7f354911df`. Slices S3 to S9 (journal kinds; fold and persistence; compatibility; coverage producer; review-approval type; lifecycle operations; non-ADW store) stay not started. Their open items are now the follow-ups the answers name: the S3 kind names and payload fields (B1), the B6 entry points and wire contract, the B8 transition table, and standalone storage (B2, S9). S1 landed in `136895ba87` (`omp-review` added; `omp_tools::review` re-exports the moved items).
 
 ## References
 

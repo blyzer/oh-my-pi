@@ -2133,10 +2133,10 @@ Crash windows:
 
 | # | Crash point | Journal after restart | Backend contacted again | Test |
 |---|---|---|---|---|
-| 1 | Before `requested` commits | No node | No | None by name. Proposed in section 5, step 2. |
+| 1 | Before `requested` commits | No node | No | `execution_no_node_no_start_on_restart` (`tests/jobs.rs:2793`; reopen, poll, and `test_calls` (0, 0) asserted). |
 | 2 | After `requested`, before the marker | `NotSubmitted` | No | `execution_t5_restart_distinguishes_submitting_from_never_submitted` (`tests/jobs.rs:1396`; name only). |
 | 3 | After the marker, before `start` returns | `SubmissionUnknown`, no handle | No | `execution_t5_crash_after_the_marker_is_submission_unknown_without_retry` (`tests/jobs.rs:1929`; body read). It reopens, asserts `reattach_handle` is `None`, and asserts `test_calls` (`tests/jobs.rs:1761`), which fails on any start before its marker. |
-| 4 | After the backend accepts, before `poll` journals `Accepted` | `SubmissionUnknown`, no handle | No | None. Proposed in section 5, step 2. This is the residual (D3). |
+| 4 | After the backend accepts, before `poll` journals `Accepted` | `SubmissionUnknown`, no handle | No | `execution_t13_crash_between_acceptance_and_commit_is_submission_unknown_without_start` (`tests/jobs.rs:2825`; `test_calls` (1, 0) asserted). This is the residual (D3). |
 | 5 | After `Accepted` commits, before settlement | `EffectsUnknown` with the handle; resumable | No | `execution_t4_restart_after_acceptance_settles_effects_unknown_once` (`tests/jobs.rs:1341`; reopen read, assertions by name); `execution_produced_restart_after_acceptance_never_starts_again` (`tests/jobs.rs:2262`; body read: two reopen cycles, `test_calls` asserted). |
 | 6 | After settlement commits | Terminal | No | `execution_t7_produced_results_and_failures_survive_reopen` (`tests/jobs.rs:2201`; name only). |
 
