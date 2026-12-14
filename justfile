@@ -192,6 +192,15 @@ remote-plain-test pkg:
 remote-plain-test-features pkg features:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --features {{ features }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
+# ADR 0078 S2 full benchmark: `sv_task_shared_auth_stack` on versus off through the real kernel and
+# subagent path (registry::shared_auth_full_bench). `cargo test`, not nextest: the orchestrator runs
+# for hours and nextest's default slow-timeout would terminate it. Args: reps, children, profile.
+[group('remote')]
+remote-bench-shared-auth-full reps="9" children="1,4,16" profile="release":
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
+    echo "bench git sha: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    OMP_BENCH_REPS={{ reps }} OMP_BENCH_CHILDREN={{ children }} OMP_BENCH_PROFILE={{ profile }} OMP_BENCH_GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown) cargo test {{ if profile == "release" { "--release" } else { "" } }} -p omp-driver --lib --locked registry::shared_auth_full_bench::bench_orchestrator -- --ignored --exact --nocapture 2>&1 | cat
+
 # Run only the live REAPI gRPC tests (#[ignore]d) with --run-ignored only.
 # This recipe is called only by `remote-live-reapi`, which sets LIVE_REAPI_TESTS=1
 # so the runner preserves BUILDBUDDY_API_KEY for authentication.

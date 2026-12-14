@@ -2098,6 +2098,9 @@ mod open_probe {
 mod shared_auth_open_tests;
 
 #[cfg(test)]
+mod shared_auth_full_bench;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
