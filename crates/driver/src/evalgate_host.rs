@@ -35,8 +35,9 @@ use omp_tools::ask::{OptionItem, Question, Selection};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use crate::evalgate_store::{
-	self as store, FileListing, Stage, StageFiles, StoredFlow, StoredPrice,
+use crate::{
+	evalgate_store::{self as store, FileListing, Stage, StageFiles, StoredFlow, StoredPrice},
+	headless::{AnswerOrigin, Answered},
 };
 
 /// Largest `results.jsonl` or `errors.jsonl` body one gate request may carry.
@@ -138,7 +139,7 @@ pub enum HostError {
 pub trait AnswerSource: Send + Sync {
 	/// The latest delivered answer to the question with `id`, with the question
 	/// as it was asked.
-	fn answered(&self, id: &str) -> Option<(Question, Selection)>;
+	fn answered(&self, id: &str) -> Option<Answered>;
 }
 
 /// Reads answers from the ask route of the live session handle named `name`.
@@ -156,14 +157,13 @@ impl RegistryAnswers {
 }
 
 impl AnswerSource for RegistryAnswers {
-	fn answered(&self, id: &str) -> Option<(Question, Selection)> {
+	fn answered(&self, id: &str) -> Option<Answered> {
 		let handle = self
 			.live
 			.list()
 			.into_iter()
 			.find(|handle| handle.name == self.name)?;
-		let answered = handle.ask?.answered(id)?;
-		Some((answered.question, answered.selection))
+		handle.ask?.answered(id)
 	}
 }
 
@@ -387,8 +387,8 @@ struct Flow {
 }
 
 impl Flow {
-	fn save(&self) -> Result<(), HostError> {
-		Ok(store::save(&self.dir, &self.stored)?)
+	fn save(&mut self) -> Result<(), HostError> {
+		Ok(store::save(&self.dir, &mut self.stored)?)
 	}
 }
 
@@ -753,8 +753,14 @@ impl EvalgateEnv {
 		let answered = self
 			.answers
 			.answered(question.id.as_str())
-			.filter(|(asked, _)| asked == &question);
-		if let Some((_, selection)) = answered {
+			.filter(|answered| answered.question == question);
+		// Only a terminal answer is a person's approval (M2). One over the owner socket
+		// counts as no answer, and the reply says why.
+		let over_socket = answered
+			.as_ref()
+			.is_some_and(|answered| answered.origin != AnswerOrigin::OwnerTerminal);
+		let answered = answered.filter(|answered| answered.origin == AnswerOrigin::OwnerTerminal);
+		if let Some(Answered { selection, .. }) = answered {
 			let chose_approve = !selection.timed_out
 				&& selection.custom_input.is_none()
 				&& selection.selected.len() == 1
@@ -779,8 +785,13 @@ impl EvalgateEnv {
 			return Ok(json!({ "status": "declined", "stage": name, "reason": reason }));
 		}
 		let question = serde_json::to_value(&question)?;
+		let note = over_socket.then_some(
+			"that answer came over the owner socket; a ratchet approval is recorded only from the \
+			 owner's terminal dialog",
+		);
 		Ok(json!({
 			"status": "needs_user",
+			"note": note,
 			"stage": name,
 			"digest": digest.to_string(),
 			"question": question,
@@ -1222,10 +1233,10 @@ mod tests {
 
 	/// Answers the test delivers, keyed by question id.
 	#[derive(Clone, Default)]
-	struct Answers(Arc<Mutex<BTreeMap<String, (Question, Selection)>>>);
+	struct Answers(Arc<Mutex<BTreeMap<String, Answered>>>);
 
 	impl AnswerSource for Answers {
-		fn answered(&self, id: &str) -> Option<(Question, Selection)> {
+		fn answered(&self, id: &str) -> Option<Answered> {
 			self.0.lock().get(id).cloned()
 		}
 	}
@@ -1311,7 +1322,11 @@ mod tests {
 				.answers
 				.0
 				.lock()
-				.insert(question.id.as_str().to_owned(), (question, selection));
+				.insert(question.id.as_str().to_owned(), Answered {
+					question,
+					selection,
+					origin: AnswerOrigin::OwnerTerminal,
+				});
 			let done =
 				send(&fixture.env, json!({ "method": "approve", "flow": flow, "stage": stage }));
 			assert_eq!(done["status"], "approved", "{done}");
@@ -1457,10 +1472,11 @@ mod tests {
 			note: None,
 			timed_out,
 		};
-		f.answers
-			.0
-			.lock()
-			.insert(key.to_owned(), (question, selection));
+		f.answers.0.lock().insert(key.to_owned(), Answered {
+			question,
+			selection,
+			origin: AnswerOrigin::OwnerTerminal,
+		});
 	}
 
 	fn approve_once(f: &Fixture, flow: &str, stage: &str) -> Json {
@@ -1614,6 +1630,102 @@ mod tests {
 
 		fs::write(f.project.path().join("cases.json"), "[]").expect("restore cases");
 		assert_eq!(approve_once(&f, "f", "inputs")["already"], true);
+	}
+
+	/// A live session whose ask route the test answers through.
+	fn live_registry(route: &AskRoute) -> Arc<crate::sessions::SessionRegistry> {
+		let sessions = Arc::new(crate::sessions::SessionRegistry::new());
+		let (up, _mailbox) = flume::unbounded();
+		sessions.register(Str::new_static("live"), crate::sessions::KernelHandle {
+			id: crate::sessions::SessionId::new("live"),
+			name: Str::new_static("live"),
+			up,
+			snapshot: Arc::new(parking_lot::RwLock::new(omp_dom::Dom::new().snapshot())),
+			topology: omp_agent::SessionTopology::main(Str::new_static("live")),
+			relay: crate::sessions::IrcRelayPolicy::default(),
+			autoreply: None,
+			idle_subscribe: None,
+			ask: Some(route.clone()),
+			turn_activity: Arc::default(),
+			project_root: Arc::from(std::path::Path::new("/work/omp")),
+		});
+		sessions
+	}
+
+	/// Presents `question` on `route` as the model's ask call would, then
+	/// delivers the user's Approve from `origin`.
+	async fn answer_through(
+		route: &AskRoute,
+		question: &Question,
+		call: &'static str,
+		origin: AnswerOrigin,
+	) {
+		use omp_tools::ask::AskPresenter as _;
+		let waiting = {
+			let route = route.clone();
+			let question = question.clone();
+			tokio::spawn(async move {
+				route
+					.present(std::slice::from_ref(&question), Some(call))
+					.await
+			})
+		};
+		while route.pending().is_empty() {
+			tokio::task::yield_now().await;
+		}
+		let selection = Selection {
+			id:           question.id.clone(),
+			selected:     vec![Str::new_static(APPROVE)],
+			custom_input: None,
+			note:         None,
+			timed_out:    false,
+		};
+		assert!(route.answer(call, origin, AskReply::Answers(vec![selection])));
+		waiting.await.expect("task").expect("answered");
+	}
+
+	#[tokio::test]
+	async fn an_approval_round_trips_through_the_live_session_and_its_terminal_origin() {
+		let f = fixture(true, true);
+		let route = AskRoute::new();
+		let sessions = live_registry(&route);
+		let env = EvalgateEnv {
+			project_root: f.env.project_root.clone(),
+			data_root:    f.env.data_root.clone(),
+			ctx:          ctx(true),
+			interactive:  true,
+			answers:      Arc::new(RegistryAnswers::new(
+				Arc::clone(&sessions),
+				Str::new_static("live"),
+			)),
+		};
+		init_with_goal(&env, "f", "score");
+		let asked = send(&env, json!({ "method": "approve", "flow": "f", "stage": "inputs" }));
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+
+		// Answered over the owner socket: not a person at the terminal, so no approval.
+		answer_through(&route, &question, "call-socket", AnswerOrigin::OwnerSocket).await;
+		let refused = send(&env, json!({ "method": "approve", "flow": "f", "stage": "inputs" }));
+		assert_eq!(refused["status"], "needs_user", "{refused}");
+		assert!(
+			refused["note"]
+				.as_str()
+				.is_some_and(|note| note.contains("owner socket")),
+			"{refused}"
+		);
+		assert!(stored_approvals(&f, "f").is_empty(), "a socket answer stores nothing");
+
+		// The same question answered at the owner's terminal is the approval.
+		answer_through(&route, &question, "call-terminal", AnswerOrigin::OwnerTerminal).await;
+		let approved = send(&env, json!({ "method": "approve", "flow": "f", "stage": "inputs" }));
+		assert_eq!(approved["status"], "approved", "{approved}");
+
+		// A session name no live handle carries reads as no answer at all.
+		assert!(
+			RegistryAnswers::new(sessions, Str::new_static("ghost"))
+				.answered(question.id.as_str())
+				.is_none()
+		);
 	}
 
 	fn preview_of(question: &Question) -> String {

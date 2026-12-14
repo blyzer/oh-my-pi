@@ -28,19 +28,34 @@ pub enum AskReply {
 	Cancelled,
 }
 
+/// Where a delivered answer came from. A reply at the owner's terminal is a
+/// person at the keyboard; one over the owner socket is whatever process
+/// reaches that socket, so the host does not take it as a person's approval
+/// (ADR 0061 M2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnswerOrigin {
+	/// The owner's own terminal dialog.
+	OwnerTerminal,
+	/// The owner socket's `answer_ui` request.
+	OwnerSocket,
+}
+
+/// A reply and where it came from, as the waiting call receives it.
+type Delivery = (AnswerOrigin, AskReply);
+
 /// Cloneable route between the environment's `ask` tool and the host.
 #[derive(Clone, Default)]
 pub struct AskRoute {
 	answered: Arc<Mutex<BTreeMap<Str, Answered>>>,
-	pending:  Arc<Mutex<BTreeMap<Str, Arc<flume::Sender<AskReply>>>>>,
+	pending:  Arc<Mutex<BTreeMap<Str, Arc<flume::Sender<Delivery>>>>>,
 }
 
 /// Removes one presenter registration when its future completes or is
 /// dropped, without disturbing a newer presenter that reused the call id.
 struct PendingRegistration {
-	pending: Arc<Mutex<BTreeMap<Str, Arc<flume::Sender<AskReply>>>>>,
+	pending: Arc<Mutex<BTreeMap<Str, Arc<flume::Sender<Delivery>>>>>,
 	id:      Str,
-	sender:  Weak<flume::Sender<AskReply>>,
+	sender:  Weak<flume::Sender<Delivery>>,
 }
 
 impl Drop for PendingRegistration {
@@ -68,11 +83,11 @@ impl AskRoute {
 	/// Delivers the host's reply for the waiting call `id`. Returns `false`
 	/// when no dialog with that identity is waiting (already answered, or
 	/// the turn was interrupted).
-	pub fn answer(&self, id: &str, reply: AskReply) -> bool {
+	pub fn answer(&self, id: &str, origin: AnswerOrigin, reply: AskReply) -> bool {
 		let Some(sender) = self.pending.lock().remove(id) else {
 			return false;
 		};
-		sender.try_send(reply).is_ok()
+		sender.try_send((origin, reply)).is_ok()
 	}
 
 	/// Call identities currently waiting on the host, in filing order.
@@ -83,12 +98,13 @@ impl AskRoute {
 
 	/// Records each delivered answer under its question id, with the question as
 	/// asked.
-	fn journal(&self, questions: &[Question], selections: &[Selection]) {
+	fn journal(&self, questions: &[Question], selections: &[Selection], origin: AnswerOrigin) {
 		let mut answered = self.answered.lock();
 		for (question, selection) in questions.iter().zip(selections) {
 			answered.insert(question.id.clone(), Answered {
-				question:  question.clone(),
+				question: question.clone(),
 				selection: selection.clone(),
+				origin,
 			});
 		}
 	}
@@ -125,12 +141,12 @@ impl AskPresenter for AskRoute {
 			drop(sender);
 			let outcome = response.recv_async().await;
 			match outcome {
-				Ok(AskReply::Answers(selections)) => {
+				Ok((origin, AskReply::Answers(selections))) => {
 					let selections = align(questions, selections);
-					self.journal(questions, &selections);
+					self.journal(questions, &selections, origin);
 					Ok(Presentation { selections })
 				},
-				Ok(AskReply::Cancelled) => Err(Fault::cancelled()),
+				Ok((_, AskReply::Cancelled)) => Err(Fault::cancelled()),
 				Err(_) => Err(Fault::Presenter {
 					message: Str::new_static("ask host went away before answering"),
 				}),
@@ -168,6 +184,8 @@ fn align(questions: &[Question], mut selections: Vec<Selection>) -> Vec<Selectio
 pub struct Answered {
 	pub question:  Question,
 	pub selection: Selection,
+	/// Where the answer was delivered from.
+	pub origin:    AnswerOrigin,
 }
 
 #[cfg(test)]
@@ -203,9 +221,13 @@ mod tests {
 		while route.pending().is_empty() {
 			tokio::task::yield_now().await;
 		}
-		assert!(!route.answer("call-9", AskReply::Cancelled), "unknown identity is ignored");
+		assert!(
+			!route.answer("call-9", AnswerOrigin::OwnerTerminal, AskReply::Cancelled),
+			"unknown identity is ignored"
+		);
 		assert!(route.answer(
 			"call-1",
+			AnswerOrigin::OwnerTerminal,
 			AskReply::Answers(vec![Selection {
 				id:           Str::new_static("second"),
 				selected:     vec![Str::new_static("A")],
@@ -237,6 +259,7 @@ mod tests {
 		assert!(futures::poll!(replacement.as_mut()).is_pending());
 		assert!(route.answer(
 			"call-reused",
+			AnswerOrigin::OwnerTerminal,
 			AskReply::Answers(vec![Selection {
 				id:           Str::new_static("only"),
 				selected:     vec![Str::new_static("A")],
@@ -256,14 +279,22 @@ mod tests {
 		let questions = [question("only")];
 		let mut first = route.present(&questions, Some("call-race"));
 		assert!(futures::poll!(first.as_mut()).is_pending());
-		assert!(route.answer("call-race", AskReply::Answers(Vec::new())));
+		assert!(route.answer(
+			"call-race",
+			AnswerOrigin::OwnerTerminal,
+			AskReply::Answers(Vec::new())
+		));
 
 		let mut second = route.present(&questions, Some("call-race"));
 		assert!(futures::poll!(second.as_mut()).is_pending());
 		first.await.expect("first answered");
 		assert_eq!(route.pending(), [Str::new_static("call-race")]);
 
-		assert!(route.answer("call-race", AskReply::Answers(Vec::new())));
+		assert!(route.answer(
+			"call-race",
+			AnswerOrigin::OwnerTerminal,
+			AskReply::Answers(Vec::new())
+		));
 		second.await.expect("second answered");
 		assert!(route.pending().is_empty());
 	}
@@ -280,7 +311,7 @@ mod tests {
 		while route.pending().is_empty() {
 			tokio::task::yield_now().await;
 		}
-		assert!(route.answer("call-2", AskReply::Cancelled));
+		assert!(route.answer("call-2", AnswerOrigin::OwnerTerminal, AskReply::Cancelled));
 		let fault = waiting.await.expect("task").expect_err("cancelled");
 		assert_eq!(fault, Fault::cancelled());
 	}
@@ -309,6 +340,7 @@ mod tests {
 		assert!(route.answered("pick").is_none(), "nothing is journaled before the user answers");
 		assert!(route.answer(
 			"call-journal",
+			AnswerOrigin::OwnerTerminal,
 			AskReply::Answers(vec![Selection {
 				id:           Str::new_static("pick"),
 				selected:     vec![Str::new_static("A")],
@@ -323,5 +355,33 @@ mod tests {
 			.expect("the delivered answer is journaled");
 		assert_eq!(delivered.question, questions[0]);
 		assert_eq!(delivered.selection.selected, [Str::new_static("A")]);
+		assert_eq!(delivered.origin, AnswerOrigin::OwnerTerminal);
+	}
+
+	#[tokio::test]
+	async fn an_answer_over_the_owner_socket_is_journaled_as_such() {
+		let route = AskRoute::new();
+		let questions = [question("socket")];
+		let waiting = {
+			let route = route.clone();
+			let questions = questions.clone();
+			tokio::spawn(async move { route.present(&questions, Some("call-socket")).await })
+		};
+		while route.pending().is_empty() {
+			tokio::task::yield_now().await;
+		}
+		assert!(route.answer(
+			"call-socket",
+			AnswerOrigin::OwnerSocket,
+			AskReply::Answers(vec![Selection {
+				id:           Str::new_static("socket"),
+				selected:     vec![Str::new_static("A")],
+				custom_input: None,
+				note:         None,
+				timed_out:    false,
+			}]),
+		));
+		waiting.await.expect("task").expect("answered");
+		assert_eq!(route.answered("socket").expect("journaled").origin, AnswerOrigin::OwnerSocket);
 	}
 }
