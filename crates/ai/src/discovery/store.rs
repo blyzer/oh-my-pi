@@ -413,7 +413,11 @@ pub enum DiscoveryStoreError {
 
 #[cfg(test)]
 mod tests {
-	use std::str;
+	use std::{
+		str,
+		sync::atomic::{AtomicBool, Ordering},
+		time::Instant,
+	};
 
 	use omp_catalog::{
 		ModelAvailability, ModelLimits, OperationBits, Price, PriceUnit, RouteId, WireModelId,
@@ -445,6 +449,73 @@ mod tests {
 			updated_at_ms:         None,
 			deprecated:            None,
 		}
+	}
+
+	/// Set by the busy handler of the contended connection: its write lock
+	/// request found the lock held and it is now waiting.
+	static WRITER_WAITING: AtomicBool = AtomicBool::new(false);
+
+	fn note_waiting(attempts: i32) -> bool {
+		WRITER_WAITING.store(true, Ordering::SeqCst);
+		std::thread::sleep(Duration::from_millis(1));
+		attempts < 10_000
+	}
+
+	/// Runs `operation` on a store whose write has to queue behind a second
+	/// connection that holds the database write lock, and releases that lock
+	/// only once the operation either waits for it or has already failed.
+	fn under_write_lock<T: Send + 'static>(
+		operation: impl FnOnce(DiscoveryStore) -> Result<T, DiscoveryStoreError> + Send + 'static,
+	) -> Result<T, DiscoveryStoreError> {
+		let directory = tempfile::tempdir().expect("directory");
+		let path = directory.path().join("models.db");
+		let store = DiscoveryStore::open(&path).expect("open");
+		store
+			.connection
+			.lock()
+			.busy_handler(Some(note_waiting))
+			.expect("busy handler");
+		let holder = Connection::open(&path).expect("holder");
+		holder
+			.execute_batch("BEGIN IMMEDIATE")
+			.expect("hold the write lock");
+		WRITER_WAITING.store(false, Ordering::SeqCst);
+		let running = std::thread::spawn(move || operation(store));
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while !WRITER_WAITING.load(Ordering::SeqCst) && !running.is_finished() {
+			assert!(Instant::now() < deadline, "the operation neither waited nor finished");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		holder
+			.execute_batch("COMMIT")
+			.expect("release the write lock");
+		running.join().expect("operation thread")
+	}
+
+	/// Regression: a transaction that reads before it writes must start as
+	/// IMMEDIATE. A DEFERRED one that has read cannot upgrade while another
+	/// connection holds the write lock; SQLite then returns SQLITE_BUSY at once
+	/// without running the busy handler, so no `busy_timeout` can save it.
+	#[test]
+	fn read_then_write_transactions_queue_behind_a_competing_writer() {
+		let provider = ProviderId::from("local");
+		let key = DiscoveryCacheKey::provider(provider.clone());
+		let published = under_write_lock({
+			let (provider, key) = (provider.clone(), key.clone());
+			move |store| {
+				let generation =
+					store.publish(&key, &[row(&provider)], 100, Duration::from_secs(60))?;
+				assert!(store.load_fresh(&key, 101)?.is_some());
+				Ok(generation)
+			}
+		})
+		.expect("publish queued behind the writer instead of failing SQLITE_BUSY");
+		assert_eq!(published, 1);
+		assert_eq!(
+			under_write_lock(|store| store.prune_expired(100))
+				.expect("prune queued behind the writer instead of failing SQLITE_BUSY"),
+			0
+		);
 	}
 
 	#[test]

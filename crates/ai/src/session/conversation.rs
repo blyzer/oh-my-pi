@@ -50,9 +50,11 @@ pub enum ConversationError {
 	/// Stored history is corrupt or cannot be decoded.
 	#[error("conversation store is corrupt")]
 	CorruptStore,
-	/// SQLite persistence failed without exposing statement or credential text.
-	#[error("conversation persistence failed")]
-	Persistence,
+	/// SQLite persistence failed. The payload names the SQLite result code only
+	/// (for example `sqlite DatabaseBusy (extended code 5)`), never statement
+	/// or credential text.
+	#[error("conversation persistence failed: {0}")]
+	Persistence(Str),
 	/// The database was written by a newer omp: its `conversation_meta` schema
 	/// version is above the one this build reads. The file is left untouched.
 	#[error("conversation database schema version {found} is newer than the supported {supported}")]
