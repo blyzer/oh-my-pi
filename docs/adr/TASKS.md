@@ -570,6 +570,8 @@ The record is Proposed; the owner approved O1 on 2026-12-03 and answered O2 on 2
 
 ## ADR 0082 — review session and findings (proposed 2026-12-03)
 
+- **DONE** S3 review kinds in the ADW run journal (`ec76198fa8` on `feat/adr0082-s3-journal-kinds`; not merged). Six `review.*@1` kinds, `RunRecord::Review(ReviewEvent)`, replay and resume pinned. Open: clippy `large_enum_variant` on `ReviewEvent` (440 bytes, the S2 `Finding` is the fat field); the fix needs an owner or tech-lead decision.
+
 - **DONE** S2 finding, session and coverage types (`7f354911df`; on `omp2` at `6b91b09186`, attested under `ab94878853`). Owner accepted the S2 defaults O1 and O3 on 2026-12-14. Follow-ups: ids are not ULID-validated by the type; `ReviewDecision` overlaps the S7 review-approval type, so S7 reuses or renames it.
 
 Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md` (ADR 0079 O1): `ReviewIR` is a real type in its own record. Nothing is decided and no code exists. Slices are not defined, because none is grounded in code yet.

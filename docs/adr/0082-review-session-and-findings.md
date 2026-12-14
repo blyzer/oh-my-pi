@@ -89,6 +89,8 @@ Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 l
 - Existing and unconsumed: `crates/tools/src/review.rs` (finding, priority and verdict types). Existing and producing findings: `extensions/pr-review`.
 - Unverified: whether `pr-review` can persist typed state, and the rest of `device.py`.
 
+S3 landed in code on 2026-12-14 in `ec76198fa8` (branch `feat/adr0082-s3-journal-kinds`, not merged). It adds the six `review.*@1` kinds to the run journal vocabulary and one `RunRecord::Review(ReviewEvent)` variant. `ReviewEvent` and its payloads live in `omp-review`; the kind names and encoding live in `omp-journal`. No producer or fold yet (S4 to S6). `RunRecord` no longer derives `Eq`, because the S2 `Finding` holds an `f64`. Open: `ReviewEvent` trips clippy `large_enum_variant` (at least 440 bytes; the S2 `Finding` is the fat field), and the fix needs an owner or tech-lead decision.
+
 ## Owner questions
 
 Each answer is marked "Answered 2026-12-12 (owner)". Recommendations are kept for reference; the answer governs.
