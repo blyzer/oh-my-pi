@@ -53,7 +53,9 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
 
 ### How work lands now
 
-1. Branch from `omp2`, finish the work, and commit. Keep the commit small.
+1. Branch from `omp2` into its own worktree under `/private/tmp`, finish the work, and commit.
+   Keep the commit small. Independent pieces proceed in parallel, each on its own branch in its
+   own worktree; each is attested and integrated on its own.
 2. Check out the exact commit and run `just attest-local`. It runs
    `remote-heavy`, `ci-runtime-spec`, `fmt-check-rust`, `clippy`, `lint-locked-maps`,
    `ci-lintx-ratchet`, `lint-editing-discipline`, `check-e2e-wiring` and `adr-seals`
