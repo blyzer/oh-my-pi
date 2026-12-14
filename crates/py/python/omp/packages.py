@@ -97,8 +97,8 @@ def _normalize(name: str) -> str:
 class SettingSchema:
     """Validated schema for one user-editable manifest setting."""
 
-    type: Literal["string", "number", "boolean", "enum"]
-    default: str | float | bool | None = None
+    type: Literal["string", "number", "boolean", "enum", "array"]
+    default: str | float | bool | list | None = None
     description: str | None = None
     values: tuple[str, ...] | None = None
     min: float | None = None
@@ -112,7 +112,7 @@ class SettingSchema:
 
     def validate(self) -> None:
         """Raise ``ManifestError`` when this setting schema is inconsistent."""
-        if self.type not in {"string", "number", "boolean", "enum"}:
+        if self.type not in {"string", "number", "boolean", "enum", "array"}:
             raise ManifestError(
                 "omp.toml", "settings.type", f"unknown setting type {self.type!r}"
             )
@@ -150,6 +150,16 @@ class SettingSchema:
                 "omp.toml",
                 "settings.values",
                 "is valid only for enum settings",
+            )
+        if self.type == "array" and self.default is not None and not isinstance(
+            self.default, list
+        ):
+            raise ManifestError(
+                "omp.toml", "settings.default", "array default must be a list"
+            )
+        if self.type != "array" and isinstance(self.default, list):
+            raise ManifestError(
+                "omp.toml", "settings.default", "a list default needs type array"
             )
         for name in ("min", "max", "step"):
             value = getattr(self, name)
