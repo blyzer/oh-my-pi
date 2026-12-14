@@ -734,6 +734,12 @@ impl EvalgateEnv {
 		self.require_interactive()?;
 		let mut flow_state = self.open(flow)?;
 		let (digest, files) = self.stage_view(&flow_state.stored, stage)?;
+		// Once the baseline is gated the cases are frozen (M1): a changed input is a
+		// different experiment, so the person must start a new flow rather than
+		// re-approve.
+		if stage == Stage::Inputs && flow_state.stored.changed_inputs_need_new_flow(digest) {
+			return Err(HostError::Frozen { flow: flow.to_owned() });
+		}
 		let name = stage_name(stage);
 		if flow_state.stored.approval_is_current(stage, digest) {
 			return Ok(json!({
@@ -1575,6 +1581,39 @@ mod tests {
 		let question: Question =
 			serde_json::from_value(edited["question"].clone()).expect("question");
 		assert_eq!(question.id.as_str(), format!("evalgate:inputs:{digest}"));
+	}
+
+	#[test]
+	fn changed_cases_are_refused_once_the_baseline_is_gated() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		approve_all(&f, "f");
+		let check = send(&f.env, json!({ "method": "check", "flow": "f", "variant": "baseline" }));
+		assert_eq!(check["expected_rows"], 4, "{check}");
+		let rows: Vec<String> = (1..=4)
+			.map(|i| {
+				json!({ "prompt_id": format!("c{i}"), "rep": 0, "status": "ok", "grade": 1.0 })
+					.to_string()
+			})
+			.collect();
+		let gated = send(
+			&f.env,
+			json!({
+				"method": "gate", "flow": "f", "variant": "baseline", "change": "baseline",
+				"results": rows.join("\n"), "errors": "", "traces": [],
+			}),
+		);
+		assert_eq!(gated["decision"], "baseline", "{gated}");
+
+		fs::write(f.project.path().join("cases.json"), "[1]").expect("edit cases");
+		let refused = f
+			.env
+			.call(json!({ "method": "approve", "flow": "f", "stage": "inputs" }))
+			.expect_err("frozen inputs cannot be re-approved");
+		assert!(refused.contains("cannot change"), "{refused}");
+
+		fs::write(f.project.path().join("cases.json"), "[]").expect("restore cases");
+		assert_eq!(approve_once(&f, "f", "inputs")["already"], true);
 	}
 
 	fn preview_of(question: &Question) -> String {
