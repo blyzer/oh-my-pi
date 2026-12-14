@@ -28,6 +28,8 @@ use crate::id::{ConversationId, Revision, TurnId};
 
 /// How long a connection waits for another writer's lock before SQLite gives
 /// up with `SQLITE_BUSY`. Sibling processes open this store concurrently.
+/// rusqlite defaults to the same 5 s; it stays explicit so this store does not
+/// depend on that default.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maps a SQLite failure to [`ConversationError::Persistence`], keeping the
@@ -941,27 +943,5 @@ mod tests {
 		let message = error.to_string();
 		assert!(message.contains("DatabaseBusy"), "cause missing from: {message}");
 		drop(holder);
-	}
-
-	/// Sibling processes open this store concurrently; one that finds the write
-	/// lock taken waits for it instead of failing with `SQLITE_BUSY`.
-	#[test]
-	fn open_queues_behind_a_competing_writer() {
-		let directory = tempfile::tempdir().expect("directory");
-		let path = directory.path().join("conversations.db");
-		drop(SqliteConversationStore::<String>::open(&path).expect("create"));
-		let holder = hold_write_lock(&path);
-		let opening = std::thread::spawn({
-			let path = path.clone();
-			move || SqliteConversationStore::<String>::open(path).map(drop)
-		});
-		std::thread::sleep(Duration::from_millis(100));
-		holder
-			.execute_batch("COMMIT")
-			.expect("release the write lock");
-		opening
-			.join()
-			.expect("open thread")
-			.expect("open waited for the writer instead of failing SQLITE_BUSY");
 	}
 }

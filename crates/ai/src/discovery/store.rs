@@ -17,7 +17,9 @@ const SCHEMA_VERSION: i64 = 5;
 
 // Opens race on the write lock taken by the unconditional schema-version write
 // in `DiscoveryStore::open`; a waiter queues instead of failing with
-// SQLITE_BUSY.
+// SQLITE_BUSY. rusqlite defaults to the same 5 s; it stays explicit here. The
+// timeout does not cover a DEFERRED transaction that read and then writes:
+// those must start IMMEDIATE.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Secret-free identity of one provider discovery cache namespace.
