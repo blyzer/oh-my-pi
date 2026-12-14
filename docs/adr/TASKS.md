@@ -477,7 +477,7 @@ Docs `docs/adr/0076-extension-permission-middle-level.md`. Not accepted as a who
 
 - **DONE** S0 docs: dated 2026-12-03 notes on the 2026-08-19 no-sandbox rulings in `docs/py/00-overview.md`, `06-policy.md` and `11-env.md`, saying they are superseded for extension workers by ADR 0075 D12 and the kernel profile, and what still holds. Old text kept. O9 recorded: keep both `env.net.fetch` and `env.net`.
 - **OPEN** S0 remainder: align the other document names with the code's; the three manifests that do not parse (`green-loop`, `pr-review`, `welcome-chrome`); the effect half of the `remote-approve` network grant; the `approvals.decide` capability.
-- **DONE** S1 data model on `feat/adr0076-s1-data-model` (code commit `ba84e7999f`; not merged): optional `[scopes]` for `env.exec`, `env.net`, `env.fs.*`, `env.doc.*`; scopes covered by the capability and graph digests; a scoped capability granted only by its exact scope; `--yes` refused for a scoped manifest; signed index releases carry scopes; `pr-review` and `buildbuddy` migrated, the others unscoped. Proofs on BuildBuddy as recorded in the ADR's Status.
+- **DONE** S1 data model, landed on omp2 as `c3983c327f` (code `ba84e7999f`, records `6a6cbad72e`; merged 2026-12-14): optional `[scopes]` for `env.exec`, `env.net`, `env.fs.*`, `env.doc.*`; scopes covered by the capability and graph digests; a scoped capability granted only by its exact scope; `--yes` refused for a scoped manifest; signed index releases carry scopes; `pr-review` and `buildbuddy` migrated, the others unscoped. Proofs on BuildBuddy as recorded in the ADR's Status.
 - **OPEN** `pr-review` does not parse yet (`settings.areas`), so its scope is inert; `env.net.fetch` consent wording (O9) before S2.
 - **OPEN** S2 Environment-side enforcement (`net` first), S3 operator narrowing, S4 kernel side (`env.fs` scope), S5 loose ends.
 
@@ -579,6 +579,18 @@ Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md
 - **BLOCKED** Slices: blocked on owner questions 1 to 3 and an EGM implementation-readiness review. Do not write slices before them.
 - **OPEN** Verify whether `extensions/pr-review` can persist typed state (its README is silent; `extensions/green-loop/README.md:17-20` says typed entry kinds and `omp.state` were removed) and read the rest of `device.py`.
 - **OPEN** The OQ-17 comparison's omp2 column and ADR 0053's context do not name `crates/tools/src/review.rs`, which already holds the ompv1 finding and verdict shapes with no user. Correct both notes when the owner has read ADR 0082.
+
+## Landed 2026-12-14 batch (coordinator ledger)
+
+- **DONE** ADR 0055 S4 SEC EDGAR and Semantic Scholar extractors landed on omp2 as `831bdb7851` (feature `152f149a05`, fixes `23c1958a09`, `38b2b0e3ca`, `09e6064401`, fmt `831bdb7851`'s parent); attested 9/9.
+- **DONE** ADR 0076 S1 scoped grant digests, consent display and `--yes` e2e landed as `c3983c327f`; attested 9/9. S2 is not on omp2; draft PR #1011 is open against the no-PR rule and awaits an owner decision.
+- **DONE** ADR 0078 default flip: `sv_task_shared_auth_stack` now defaults to on, landed as `30c267b7f8` (owner decision flip-on, 2026-12-14, based on `bench-shared-auth-full.md`). `false` still turns it off. OPEN: S3 terminal disable writes `enabled = 0` into the shared `credentials.db`, which an older omp reads as disabled (mixed-version claim 3 FALSE; evidence on `test/adr0078-mixed-version` at `9a22d5df62`). Owner decides: accept, ADR note, or guard.
+- **DONE** ADR 0081 array setting kind landed as `68f203308c` (records `f2b76f5763`): `pr-review` and `welcome-chrome` now parse; `green-loop` remains on the allowlist, needing an object kind or restructured setting. Verified: omp-py 32/32, omp-envd 1609/1609 (2 skipped), attested 9/9.
+- **DONE** ADR 0071 OVNFS S1 vendor-name guard test landed (`b642c8e474` inside batch `085ae0cbda`). S2 not started.
+- **DONE (NO-GO 2026-12-14)** ADR 0061 E1 spike, landed in batch `085ae0cbda`; prompt fix verified on omp2.
+- **DONE** ADR 0057 A2/A3 anonymised export landed via PR #905 (squash `da7619b131`); the branch `feat/adr0057-a2-a3-anon-export` is obsolete.
+- **DONE** ADR 0082 S5 council decision recorded at `/private/tmp/adr-scoping/adr0082-s5-egm-decision.md` (COUNCIL-DECIDED 2026-12-14; owner may override): `review@1` fixture via making `pr-review` loadable and recording one real run; `Recorded<T>` on `title`, `confidence`, `line_end`. Slices still need the owner's go-ahead.
+- **OPEN** ADR 0082 S3 review kinds: `ec76198fa8` (branch `feat/adr0082-s3-journal-kinds` at `90abcd384b`) passes omp-review, omp-journal, omp-adw, omp-driver and omp-envd on BuildBuddy; blocked by two `large_enum_variant` clippy warnings (`Finding` size), an envd `struct Finding` name collision, and the lost `Eq` derive.
 
 ## Validation rule for future sessions
 
