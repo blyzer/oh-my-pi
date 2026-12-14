@@ -8,8 +8,9 @@
 //! Approval is evidenced by the user's answer to a question this host issued.
 //! The [`AskRoute`](crate::headless::AskRoute) journals each delivered answer
 //! with the question it answered. A model can call the `ask` tool but cannot
-//! deliver a reply, and an answer counts only for the question id, text and
-//! option labels the host issued.
+//! deliver a reply. An answer counts only when the question it answers is
+//! exactly the one the host issued, every field included: a reworded,
+//! re-previewed, relabelled or extended dialog is a different dialog.
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -714,10 +715,12 @@ impl EvalgateEnv {
 		}
 		let preview = Self::stage_preview(&flow_state.stored, stage, digest);
 		let question = issue_question(stage, digest, preview);
+		// Only the question exactly as issued counts (H1): the model cannot supply the
+		// dialog the person answers, because any changed field is a different dialog.
 		let answered = self
 			.answers
 			.answered(question.id.as_str())
-			.filter(|(asked, _)| same_question(asked, &question));
+			.filter(|(asked, _)| asked == &question);
 		if let Some((_, selection)) = answered {
 			let chose_approve = !selection.timed_out
 				&& selection.custom_input.is_none()
@@ -732,8 +735,13 @@ impl EvalgateEnv {
 			}
 			let reason = if selection.timed_out {
 				"the question timed out"
-			} else {
+			} else if selection.custom_input.is_none()
+				&& selection.selected.len() == 1
+				&& selection.selected[0].as_str() == REVISE
+			{
 				"the user chose to revise"
+			} else {
+				"the answer was not a single Approve"
 			};
 			return Ok(json!({ "status": "declined", "stage": name, "reason": reason }));
 		}
@@ -1007,39 +1015,29 @@ fn overlaps(a: &str, b: &str) -> bool {
 /// of the content the user is approving.
 fn issue_question(stage: Stage, digest: Hash32, preview: String) -> Question {
 	let name = stage_name(stage);
-	let short = digest.to_string();
+	// The whole digest: a prefix would let two contents share one question id.
 	Question {
-		id:          Str::new(format!("evalgate:{name}:{}", &short[..16])),
+		id:          Str::new(format!("evalgate:{name}:{digest}")),
 		question:    Str::new(format!("Approve the {name} of this ratchet flow?")),
 		header:      Some(Str::new(format!("ratchet {name}"))),
+		// Revise comes first so the dialog's cursor starts on the decline, and the
+		// preview sits on both choices: whichever the cursor shows, the user sees
+		// the content the answer binds.
 		options:     vec![
+			OptionItem {
+				label:       Str::new(REVISE),
+				description: Some(Str::new("Decline; the flow changes before it is asked again")),
+				preview:     Some(Str::new(preview.clone())),
+			},
 			OptionItem {
 				label:       Str::new(APPROVE),
 				description: Some(Str::new("Record this approval for the content shown")),
 				preview:     Some(Str::new(preview)),
 			},
-			OptionItem {
-				label:       Str::new(REVISE),
-				description: Some(Str::new("Decline; the flow changes before it is asked again")),
-				preview:     None,
-			},
 		],
 		multi:       false,
 		recommended: None,
 	}
-}
-
-/// Whether `asked` is the question the host issued: same id, text and the
-/// issued option labels in order. Descriptions and previews are display only.
-fn same_question(asked: &Question, issued: &Question) -> bool {
-	asked.id == issued.id
-		&& asked.question == issued.question
-		&& asked.options.len() >= issued.options.len()
-		&& asked
-			.options
-			.iter()
-			.zip(&issued.options)
-			.all(|(asked, issued)| asked.label == issued.label)
 }
 
 /// Parses `text` as JSON lines, pricing each row on the host. A cost the
@@ -1355,5 +1353,154 @@ mod tests {
 			.expect_err("an unpriced model cannot gate a cost goal");
 		assert!(refused.contains("unpriced_model"), "{refused}");
 		assert!(refused.contains("no-such/model"), "{refused}");
+	}
+
+	/// Asks for `stage` and returns the question the host issued for it.
+	fn ask_for(f: &Fixture, flow: &str, stage: &str) -> Question {
+		let asked = send(&f.env, json!({ "method": "approve", "flow": flow, "stage": stage }));
+		assert_eq!(asked["status"], "needs_user", "{asked}");
+		serde_json::from_value(asked["question"].clone()).expect("question")
+	}
+
+	/// Records one user answer under `key`, the id the host looks it up by.
+	fn deliver_under(
+		f: &Fixture,
+		key: &str,
+		question: Question,
+		selected: &[&str],
+		timed_out: bool,
+		custom_input: Option<&str>,
+	) {
+		let selection = Selection {
+			id: question.id.clone(),
+			selected: selected.iter().map(|label| Str::new(*label)).collect(),
+			custom_input: custom_input.map(Str::new),
+			note: None,
+			timed_out,
+		};
+		f.answers
+			.0
+			.lock()
+			.insert(key.to_owned(), (question, selection));
+	}
+
+	fn approve_once(f: &Fixture, flow: &str, stage: &str) -> Json {
+		send(&f.env, json!({ "method": "approve", "flow": flow, "stage": stage }))
+	}
+
+	fn stored_approvals(f: &Fixture, flow: &str) -> BTreeMap<Stage, Hash32> {
+		store::load(&f.env.flow_dir(flow).expect("flow dir"))
+			.expect("stored flow")
+			.approvals
+	}
+
+	/// A copy of `issued` with one field changed.
+	fn altered(issued: &Question, edit: impl FnOnce(&mut Question)) -> Question {
+		let mut question = issued.clone();
+		edit(&mut question);
+		question
+	}
+
+	#[test]
+	fn only_the_question_as_issued_is_evidence() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let issued = ask_for(&f, "f", "plan");
+		let key = issued.id.as_str().to_owned();
+		let variants: Vec<(&str, Question)> = vec![
+			("question text", altered(&issued, |q| q.question = Str::new("Ship it?"))),
+			("header", altered(&issued, |q| q.header = Some(Str::new("Cancel")))),
+			("header removed", altered(&issued, |q| q.header = None)),
+			(
+				"approve description",
+				altered(&issued, |q| {
+					q.options[1].description = Some(Str::new("Ship it"));
+				}),
+			),
+			(
+				"approve preview",
+				altered(&issued, |q| {
+					q.options[1].preview = Some(Str::new("a smaller plan"));
+				}),
+			),
+			("revise preview removed", altered(&issued, |q| q.options[0].preview = None)),
+			("multi select", altered(&issued, |q| q.multi = true)),
+			("recommended", altered(&issued, |q| q.recommended = Some(1))),
+			(
+				"extra option",
+				altered(&issued, |q| {
+					q.options.push(OptionItem {
+						label:       Str::new("Skip"),
+						description: None,
+						preview:     None,
+					});
+				}),
+			),
+			("reversed options", altered(&issued, |q| q.options.reverse())),
+			("approve relabelled", altered(&issued, |q| q.options[1].label = Str::new("Cancel this"))),
+			("issued id changed", altered(&issued, |q| q.id = Str::new("evalgate:plan:other"))),
+		];
+		for (name, question) in variants {
+			deliver_under(&f, &key, question, &[APPROVE], false, None);
+			let refused = approve_once(&f, "f", "plan");
+			assert_eq!(refused["status"], "needs_user", "{name}: {refused}");
+		}
+		assert!(stored_approvals(&f, "f").is_empty(), "no altered dialog was recorded");
+		deliver_under(&f, &key, issued, &[APPROVE], false, None);
+		assert_eq!(approve_once(&f, "f", "plan")["status"], "approved");
+	}
+
+	#[test]
+	fn every_decline_records_nothing_and_says_why() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let issued = ask_for(&f, "f", "plan");
+		let key = issued.id.as_str().to_owned();
+		let cases: Vec<(&str, Vec<&str>, bool, Option<&str>, &str)> = vec![
+			("revise", vec![REVISE], false, None, "the user chose to revise"),
+			("timed out", vec![APPROVE], true, None, "the question timed out"),
+			("typed answer", vec![APPROVE], false, Some("ok"), "the answer was not a single Approve"),
+			("nothing chosen", Vec::new(), false, None, "the answer was not a single Approve"),
+			("two choices", vec![APPROVE, REVISE], false, None, "the answer was not a single Approve"),
+		];
+		for (name, selected, timed_out, custom, reason) in cases {
+			deliver_under(&f, &key, issued.clone(), &selected, timed_out, custom);
+			let declined = approve_once(&f, "f", "plan");
+			assert_eq!(declined["status"], "declined", "{name}: {declined}");
+			assert_eq!(declined["reason"], reason, "{name}: {declined}");
+		}
+		assert!(stored_approvals(&f, "f").is_empty(), "a decline stores nothing");
+	}
+
+	#[test]
+	fn the_question_id_names_the_whole_digest_and_revise_comes_first() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let asked = approve_once(&f, "f", "inputs");
+		let digest = asked["digest"].as_str().expect("digest");
+		assert_eq!(digest.len(), 64, "{asked}");
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+		assert_eq!(question.id.as_str(), format!("evalgate:inputs:{digest}"));
+		let labels: Vec<&str> = question
+			.options
+			.iter()
+			.map(|option| option.label.as_str())
+			.collect();
+		assert_eq!(labels, ["Revise", "Approve"]);
+		assert!(question.recommended.is_none() && !question.multi);
+	}
+
+	#[test]
+	fn an_edited_input_is_asked_again_under_a_new_id() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		approve_all(&f, "f");
+		fs::write(f.project.path().join("cases.json"), "[1]").expect("edit cases");
+		let edited = approve_once(&f, "f", "inputs");
+		assert_eq!(edited["status"], "needs_user", "{edited}");
+		let digest = edited["digest"].as_str().expect("digest");
+		let question: Question =
+			serde_json::from_value(edited["question"].clone()).expect("question");
+		assert_eq!(question.id.as_str(), format!("evalgate:inputs:{digest}"));
 	}
 }
