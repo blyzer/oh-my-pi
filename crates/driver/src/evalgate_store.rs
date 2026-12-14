@@ -342,13 +342,34 @@ fn collect(
 	Ok(())
 }
 
-/// Digest of an `inputs` or `grader` stage: the configured paths' bytes, read
-/// now from `project_root`.
+/// One configured file as the host read it, for the approval preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileListing {
+	/// POSIX path relative to the project root.
+	pub rel:        String,
+	/// Byte length, or `None` when the configured path does not exist.
+	pub size:       Option<u64>,
+	/// The first 12 hex digits of the file's SHA-256, or `None` when missing.
+	pub short_hash: Option<String>,
+}
+
+/// The digest of a file stage and the files it covers, from one read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageFiles {
+	/// The digest an approval binds.
+	pub digest:  Hash32,
+	/// Every file the digest saw, sorted by path.
+	pub listing: Vec<FileListing>,
+}
+
+/// Reads the configured paths of an `inputs` or `grader` stage once: the digest
+/// the approval binds and the listing the preview shows come from the same
+/// bytes.
 ///
 /// # Errors
 ///
 /// Fails on an unsafe configured path or an unreadable file.
-pub fn files_stage_digest(project_root: &Path, paths: &[String]) -> Result<Hash32, StoreError> {
+pub fn files_stage_read(project_root: &Path, paths: &[String]) -> Result<StageFiles, StoreError> {
 	let mut owned = Vec::new();
 	for rel in paths {
 		ensure_relative(rel)?;
@@ -358,7 +379,31 @@ pub fn files_stage_digest(project_root: &Path, paths: &[String]) -> Result<Hash3
 		.iter()
 		.map(|(rel, bytes)| FileEntry { rel: rel.as_str(), bytes: bytes.as_deref() })
 		.collect();
-	Ok(files_digest(&entries))
+	let digest = files_digest(&entries);
+	let mut listing: Vec<FileListing> = owned
+		.iter()
+		.map(|(rel, bytes)| FileListing {
+			rel:        rel.clone(),
+			size:       bytes
+				.as_ref()
+				.map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+			short_hash: bytes
+				.as_deref()
+				.map(|bytes| Hash32::sum(bytes).to_string()[..12].to_owned()),
+		})
+		.collect();
+	listing.sort_by(|left, right| left.rel.cmp(&right.rel));
+	Ok(StageFiles { digest, listing })
+}
+
+/// Digest of an `inputs` or `grader` stage: the configured paths' bytes, read
+/// now from `project_root`.
+///
+/// # Errors
+///
+/// Fails on an unsafe configured path or an unreadable file.
+pub fn files_stage_digest(project_root: &Path, paths: &[String]) -> Result<Hash32, StoreError> {
+	Ok(files_stage_read(project_root, paths)?.digest)
 }
 
 /// Digest of the `plan` stage.

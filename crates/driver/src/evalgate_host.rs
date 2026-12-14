@@ -35,7 +35,9 @@ use omp_tools::ask::{OptionItem, Question, Selection};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use crate::evalgate_store::{self as store, Stage, StoredFlow, StoredPrice};
+use crate::evalgate_store::{
+	self as store, FileListing, Stage, StageFiles, StoredFlow, StoredPrice,
+};
 
 /// Largest `results.jsonl` or `errors.jsonl` body one gate request may carry.
 const MAX_ROWS_BYTES: usize = 16 * 1024 * 1024;
@@ -43,6 +45,9 @@ const MAX_ROWS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 1024;
 /// Largest single string one request may carry.
 const MAX_TEXT: usize = 64 * 1024;
+/// Longest list the approval preview shows whole. A longer one is refused, not
+/// cut: a preview that hides entries would approve content the user never saw.
+const MAX_PREVIEW_ITEMS: usize = 512;
 /// Option label the user picks to approve a stage.
 const APPROVE: &str = "Approve";
 /// Option label the user picks to decline and revise a stage.
@@ -85,6 +90,8 @@ pub enum HostError {
 	TooLong { label: &'static str, limit: usize },
 	#[error("{label} lists more than {limit} paths")]
 	TooManyPaths { label: &'static str, limit: usize },
+	#[error("{label} lists more than {limit} entries; an approval must show every one")]
+	PreviewTooLarge { label: &'static str, limit: usize },
 	#[error("change path {edit:?} overlaps {label} path {other:?}")]
 	Overlap { edit: String, label: &'static str, other: String },
 	#[error(
@@ -612,21 +619,41 @@ impl EvalgateEnv {
 		Ok(json!({ "flow": flow, "train": train, "test": test, "seed": seed, "next": "approve" }))
 	}
 
+	/// The digest of one stage and, for a file stage, the files it covers as
+	/// they are now. Both come from one read, so the preview shows what the
+	/// digest binds.
+	fn stage_view(
+		&self,
+		stored: &StoredFlow,
+		stage: Stage,
+	) -> Result<(Hash32, Vec<FileListing>), HostError> {
+		match stage {
+			Stage::Inputs | Stage::Grader => {
+				let files = self.stage_files(stored, stage)?;
+				Ok((files.digest, files.listing))
+			},
+			Stage::Plan => Ok((self.stage_digest(stored, stage)?, Vec::new())),
+		}
+	}
+
+	/// Reads the configured paths of one file stage.
+	fn stage_files(&self, stored: &StoredFlow, stage: Stage) -> Result<StageFiles, HostError> {
+		let (label, paths) = if stage == Stage::Inputs {
+			("cases", &stored.config.cases)
+		} else {
+			("harness", &stored.config.harness)
+		};
+		if paths.is_empty() {
+			return Err(HostError::NoPaths { label });
+		}
+		Ok(store::files_stage_read(&self.project_root, paths)?)
+	}
+
 	/// Digest of the current content of one stage.
 	fn stage_digest(&self, stored: &StoredFlow, stage: Stage) -> Result<Hash32, HostError> {
 		let config = &stored.config;
 		match stage {
-			Stage::Inputs | Stage::Grader => {
-				let (label, paths) = if stage == Stage::Inputs {
-					("cases", &config.cases)
-				} else {
-					("harness", &config.harness)
-				};
-				if paths.is_empty() {
-					return Err(HostError::NoPaths { label });
-				}
-				Ok(store::files_stage_digest(&self.project_root, paths)?)
-			},
+			Stage::Inputs | Stage::Grader => Ok(self.stage_files(stored, stage)?.digest),
 			Stage::Plan => {
 				let goal = stored.state.goal().ok_or(HostError::NoGoal)?;
 				let reps = stored.state.reps().ok_or(HostError::NoReps)?;
@@ -658,47 +685,47 @@ impl EvalgateEnv {
 		}
 	}
 
-	fn stage_preview(stored: &StoredFlow, stage: Stage, digest: Hash32) -> String {
+	fn stage_preview(
+		stored: &StoredFlow,
+		stage: Stage,
+		digest: Hash32,
+		files: &[FileListing],
+	) -> Result<String, HostError> {
 		let config = &stored.config;
 		let full = digest.to_string();
-		let short = &full[..16];
-		let listed = |paths: &[String]| {
-			let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
-			format!("{} path(s): {}", paths.len(), shown.join(", "))
-		};
 		match stage {
-			Stage::Inputs => format!("Cases: {}\ncontent digest {short}", listed(&config.cases)),
-			Stage::Grader => {
-				format!("Grader and runner: {}\ncontent digest {short}", listed(&config.harness))
+			Stage::Inputs => {
+				Ok(format!("{}\ncontent digest {full}", file_lines("Cases", &config.cases, files)?))
 			},
+			Stage::Grader => Ok(format!(
+				"{}\ncontent digest {full}",
+				file_lines("Grader and runner", &config.harness, files)?
+			)),
 			Stage::Plan => {
-				let goal = stored.state.goal();
+				let goal = stored.state.goal().ok_or(HostError::NoGoal)?;
+				let reps = stored.state.reps().ok_or(HostError::NoReps)?;
 				let stop = stored.state.stop();
-				format!(
-					"Goal: {} (hold: {})\nReps: {}\nStop: plateau {} / rounds {}\nCommand: {}\nChange: \
-					 {}\nOff limits: {}\nTrain cases: {}, test cases: {}\nPrice overrides: {}\ncontent \
-					 digest {short}",
-					goal.map_or("(none)", Goal::target),
-					goal.map_or_else(String::new, |goal| {
-						goal
-							.hold()
-							.iter()
-							.map(Str::as_str)
-							.collect::<Vec<_>>()
-							.join(", ")
-					}),
-					stored.state.reps().unwrap_or(0),
-					stop.plateau(),
-					stop
-						.rounds()
-						.map_or_else(|| "none".to_owned(), |rounds| rounds.to_string()),
-					config.command.as_deref().unwrap_or("(none)"),
-					listed(&config.change),
-					listed(&config.off_limits),
-					stored.state.train_ids().len(),
-					stored.state.test_ids().len(),
-					config.prices.len(),
-				)
+				let split = stored.state.split().ok_or(HostError::NotSplit)?;
+				let command = config.command.as_deref().ok_or(HostError::NoCommand)?;
+				let rounds = stop
+					.rounds()
+					.map_or_else(|| "none".to_owned(), |rounds| rounds.to_string());
+				let lines = [
+					// The goal serializes whole: target, direction, hold and every guardrail
+					// direction, so an override the digest binds is visible here.
+					format!("Goal: {}", serde_json::to_string(goal)?),
+					format!("Reps: {reps}"),
+					format!("Stop: plateau {} / rounds {rounds}", stop.plateau()),
+					format!("Command: {command:?}"),
+					listed("Change", &config.change)?,
+					listed("Off limits", &config.off_limits)?,
+					format!("Split seed: {}", split.seed()),
+					listed("Train cases", &ids(stored.state.train_ids()))?,
+					listed("Test cases", &ids(stored.state.test_ids()))?,
+					price_lines(&config.prices)?,
+					format!("content digest {full}"),
+				];
+				Ok(lines.join("\n"))
 			},
 		}
 	}
@@ -706,14 +733,14 @@ impl EvalgateEnv {
 	fn approve(&self, flow: &str, stage: Stage) -> Result<Json, HostError> {
 		self.require_interactive()?;
 		let mut flow_state = self.open(flow)?;
-		let digest = self.stage_digest(&flow_state.stored, stage)?;
+		let (digest, files) = self.stage_view(&flow_state.stored, stage)?;
 		let name = stage_name(stage);
 		if flow_state.stored.approval_is_current(stage, digest) {
 			return Ok(json!({
 				"status": "approved", "stage": name, "digest": digest.to_string(), "already": true,
 			}));
 		}
-		let preview = Self::stage_preview(&flow_state.stored, stage, digest);
+		let preview = Self::stage_preview(&flow_state.stored, stage, digest, &files)?;
 		let question = issue_question(stage, digest, preview);
 		// Only the question exactly as issued counts (H1): the model cannot supply the
 		// dialog the person answers, because any changed field is a different dialog.
@@ -984,6 +1011,52 @@ const fn stage_name(stage: Stage) -> &'static str {
 
 fn ids(list: &[Str]) -> Vec<String> {
 	list.iter().map(|id| id.as_str().to_owned()).collect()
+}
+
+/// Refuses a list the preview could not show whole.
+fn ensure_listable(label: &'static str, count: usize) -> Result<(), HostError> {
+	if count > MAX_PREVIEW_ITEMS {
+		Err(HostError::PreviewTooLarge { label, limit: MAX_PREVIEW_ITEMS })
+	} else {
+		Ok(())
+	}
+}
+
+/// One labelled list with every entry quoted, so a newline in a model-written
+/// path or id cannot start a line of its own.
+fn listed(label: &'static str, items: &[String]) -> Result<String, HostError> {
+	ensure_listable(label, items.len())?;
+	let quoted: Vec<String> = items.iter().map(|item| format!("{item:?}")).collect();
+	Ok(format!("{label} ({}): {}", items.len(), quoted.join(", ")))
+}
+
+/// The configured paths of a file stage, then each file's size and short hash.
+fn file_lines(
+	label: &'static str,
+	paths: &[String],
+	files: &[FileListing],
+) -> Result<String, HostError> {
+	ensure_listable("files", files.len())?;
+	let mut lines = vec![listed(label, paths)?];
+	lines.extend(
+		files
+			.iter()
+			.map(|file| match (file.size, file.short_hash.as_deref()) {
+				(Some(size), Some(hash)) => format!("  {:?}  {size} bytes  sha256 {hash}", file.rel),
+				_ => format!("  {:?}  missing", file.rel),
+			}),
+	);
+	Ok(lines.join("\n"))
+}
+
+/// Every price override, with its model quoted.
+fn price_lines(prices: &BTreeMap<String, StoredPrice>) -> Result<String, HostError> {
+	ensure_listable("prices", prices.len())?;
+	let mut lines = vec![format!("Price overrides ({}):", prices.len())];
+	lines.extend(prices.iter().map(|(model, price)| {
+		format!("  {model:?} input {} output {} USD per million tokens", price.input, price.output)
+	}));
+	Ok(lines.join("\n"))
 }
 
 fn bound_text(label: &'static str, text: &str) -> Result<(), HostError> {
@@ -1502,5 +1575,110 @@ mod tests {
 		let question: Question =
 			serde_json::from_value(edited["question"].clone()).expect("question");
 		assert_eq!(question.id.as_str(), format!("evalgate:inputs:{digest}"));
+	}
+
+	fn preview_of(question: &Question) -> String {
+		question.options[1]
+			.preview
+			.as_ref()
+			.expect("the Approve choice carries the preview")
+			.as_str()
+			.to_owned()
+	}
+
+	#[test]
+	fn the_plan_preview_shows_every_bound_field() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		send(
+			&f.env,
+			json!({
+				"method": "plan", "flow": "f",
+				"goal": {
+					"target": "score", "direction": "lower", "hold": ["cost_usd"],
+					"directions": { "latency_s": "higher" },
+				},
+				"reps": 2, "stop": { "plateau": 3, "rounds": 5 },
+				"prices": { "priced/model": { "input": 1.5, "output": 2.0 } },
+			}),
+		);
+		let asked = approve_once(&f, "f", "plan");
+		let digest = asked["digest"].as_str().expect("digest");
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+		let text = preview_of(&question);
+		for needle in [
+			r#""direction":"lower""#,
+			r#""latency_s":"higher""#,
+			"Reps: 2",
+			"Stop: plateau 3 / rounds 5",
+			"Split seed: 7",
+			"\"priced/model\" input 1.5 output 2 USD per million tokens",
+			"\"c1\"",
+			"\"c2\"",
+			"\"c3\"",
+			"\"c4\"",
+		] {
+			assert!(text.contains(needle), "missing {needle}: {text}");
+		}
+		assert!(text.ends_with(&format!("content digest {digest}")), "{text}");
+	}
+
+	#[test]
+	fn the_inputs_preview_lists_each_file_with_size_and_hash() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let before = preview_of(&ask_for(&f, "f", "inputs"));
+		// cases.json holds "[]", two bytes.
+		let short = Hash32::sum(&b"[]"[..]).to_string()[..12].to_owned();
+		assert!(before.contains(&format!("\"cases.json\"  2 bytes  sha256 {short}")), "{before}");
+		fs::write(f.project.path().join("cases.json"), "[1]").expect("edit cases");
+		let after = preview_of(&ask_for(&f, "f", "inputs"));
+		assert_ne!(before, after, "a one-byte edit changes the preview");
+		assert!(!after.contains(&short), "{after}");
+		send(
+			&f.env,
+			json!({
+				"method": "init", "flow": "g",
+				"cases": ["cases.json", "absent.json"], "harness": ["harness.py"], "change": ["change.md"],
+			}),
+		);
+		let missing = preview_of(&ask_for(&f, "g", "inputs"));
+		assert!(missing.contains("\"absent.json\"  missing"), "{missing}");
+	}
+
+	#[test]
+	fn a_preview_refuses_a_list_it_cannot_show_whole() {
+		let f = fixture(true, true);
+		let cases = vec!["cases.json".to_owned(); 513];
+		send(
+			&f.env,
+			json!({
+				"method": "init", "flow": "f",
+				"cases": cases, "harness": ["harness.py"], "change": ["change.md"],
+			}),
+		);
+		let refused = f
+			.env
+			.call(json!({ "method": "approve", "flow": "f", "stage": "inputs" }))
+			.expect_err("a preview must not hide entries");
+		assert!(refused.contains("files lists more than 512 entries"), "{refused}");
+	}
+
+	#[test]
+	fn a_model_written_command_cannot_start_a_preview_line() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		send(
+			&f.env,
+			json!({
+				"method": "plan", "flow": "f", "goal": { "target": "score" },
+				"command": "run\nGrade: approved",
+			}),
+		);
+		let asked = approve_once(&f, "f", "plan");
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+		let text = preview_of(&question);
+		assert!(text.contains(r#"Command: "run\nGrade: approved""#), "{text}");
+		assert!(text.lines().all(|line| !line.starts_with("Grade:")), "{text}");
 	}
 }
