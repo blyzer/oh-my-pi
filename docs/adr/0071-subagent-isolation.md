@@ -1,6 +1,6 @@
 # 0071. `/wt` does not clone ignored cache directories; subagent isolation is unchanged; ovnfs is not adopted
 
-Status: Withdrawn 2026-11-19 (class b, owner ruling on O1); proposed 2026-11-14, machine-reviewed (EGM, 3 rounds)
+Status: Withdrawn 2026-11-19 (class b, owner ruling on O1); proposed 2026-11-14, machine-reviewed (EGM, 3 rounds). Amended 2026-12-14 (owner): ovnfs adopted as opt-in, which supersedes D6 and its "not adopted" row; see "Amendment 2026-12-14"
 Date: 2026-11-13 (revised 2026-11-14 after three EGM rounds)
 Area: runtime
 
@@ -77,7 +77,7 @@ Contract: like the rest of `/wt` today, the step is synchronous, not cancellable
 `/// Carry ignored dependency and build-cache directories into new /wt worktrees by APFS clone; does not affect forge checkout or subagents.`
 `sv_worktree_clone: bool`, default `false`, `flags: archive`, meta `ui.tab: "tasks"`, `ui.group: "Isolation"`, `ui.label: "Carry Caches into New Worktrees"`. Not `PROJECT`, so a repository's own cfg cannot turn on a copy of the user's caches (`crates/con/src/spec.rs:30-36`). No `legacy.path`: v1 `worktree.clone` covered more (whole-checkout clone including `.env`, PR checkout, bash) and defaulted on, so it stays reported as "no v2 equivalent", as ADR 0007 did for `isolation.backend` (`docs/adr/0007-subagent-filesystem-isolation.md:94`). `create_worktree` reads it from `state.con`, as `worktree_base` reads its neighbour (`crates/app/src/chat_services/workspace.rs:111-118`).
 
-**D6. ovnfs is not adopted.** ovnfs sorts paths into rule classes: `source` paths are captured at open; `cache` and `local` paths show the live folder until the checkout writes them; only `hidden` paths are absent (`ovnfs@c43f05a:docs/configuration.md:47-52`). It keeps its own copy-on-write layer behind an NFSv3 (macOS) or FUSE (Linux) mount and uses host cloning only to capture files over 1 MiB (`ovnfs@c43f05a:README.md:12-14`, `ovnfs@c43f05a:docs/internals.md:143-146`), so it is not tied to a filesystem users lack. It is class b on two grounds:
+**D6. ovnfs is not adopted.** *(Superseded 2026-12-14: see "Amendment 2026-12-14 (owner): OVNFS adopted as opt-in".)* ovnfs sorts paths into rule classes: `source` paths are captured at open; `cache` and `local` paths show the live folder until the checkout writes them; only `hidden` paths are absent (`ovnfs@c43f05a:docs/configuration.md:47-52`). It keeps its own copy-on-write layer behind an NFSv3 (macOS) or FUSE (Linux) mount and uses host cloning only to capture files over 1 MiB (`ovnfs@c43f05a:README.md:12-14`, `ovnfs@c43f05a:docs/internals.md:143-146`), so it is not tied to a filesystem users lack. It is class b on two grounds:
 - Its built-in rules class credential names as `local` and ignored paths as `cache` or `local` (`ovnfs@c43f05a:docs/configuration.md:75-81`, `:103`), so a subagent in a default checkout reads every ignored file and secret live, which ADR 0007 forbids.
 - It needs a second daemon and a mount with documented edge cases: an undocumented `mount_nfs` socket form on macOS, `fusermount3` and mount-location limits on Linux, forced stops failing in some containers, client-local NFSv3 locks and up to 60 s of stale cache (`ovnfs@c43f05a:docs/platforms.md:15-20`, `:52-54`; `ovnfs@c43f05a:docs/configuration.md:10-11`; `ovnfs@c43f05a:docs/limitations.md:28-30`, `:40-43`). It is not a sandbox (`ovnfs@c43f05a:docs/limitations.md:3`) and core has no seam for it (`crates/proto/proto/omp/env/v1/env.proto:1154-1160`).
 
@@ -99,7 +99,7 @@ If part (a) is withdrawn (S0 fails or O1 is "yes"), it becomes class b and the u
 | A Linux `FICLONE` tree walk | No CI job can prove it (D4). |
 | Check `sv_sandbox_read_deny` in the carry step (round-2 design) | It guarded only allowlisted caches while the untracked copy beside it ignores read denials (`crates/app/src/chat_services/workspace.rs:80-90`); decided once for `/wt` in O13. |
 | Port all of `pi-iso` | 5,094 lines, trait objects, four untested backends, ADR 0007 conflicts (`upstream:crates/pi-iso/Cargo.toml:13-26`; D1). |
-| ovnfs as a Python extension over a new isolation seam | About 1,000 lines of Python and a macOS spike first (estimate), for an unmeasured gain (D6). |
+| ovnfs as a Python extension over a new isolation seam *(superseded 2026-12-14: adopted as opt-in, see the Amendment)* | About 1,000 lines of Python and a macOS spike first (estimate), for an unmeasured gain (D6). |
 | An `omp-*` virtual-filesystem crate for ovnfs | The brief's shape if adopted, but it reimplements a daemon or embeds Go. |
 
 ## Slices
@@ -141,7 +141,7 @@ No upstream code is drawn on. The behaviour comes from `upstream:packages/coding
 - Forge checkout, subagents and Linux are unchanged. Subagent isolation keeps its cost; no speedup is promised there.
 - `omp-core` gains a small `unsafe` FFI module and is the one owner of the clone primitives omp2 shares; the sandbox's separate copy remains until O16.
 - Only the macOS job proves a successful clone; the selection, prune, listing, notice and "cannot clone" paths are proved on Linux too.
-- ovnfs stays opt-in through its CLI and skill; nothing in core mentions it.
+- ovnfs stays opt-in through its CLI and skill; nothing in core mentions it. *(Superseded 2026-12-14: the seam is a neutral extension adapter in core, with no vendor name; see the Amendment.)*
 - On acceptance, ADR 0007's "future targets" sentence (`docs/adr/0007-subagent-filesystem-isolation.md:33-36`) and its OVNFS proposal (`:82-84`) are marked superseded by D1 and D6. This record does not edit ADR 0007.
 
 ## Open questions for the owner
@@ -151,7 +151,7 @@ No upstream code is drawn on. The behaviour comes from `upstream:packages/coding
 - **O4.** The isolated view omits symlinks and empty directories (`crates/envd/src/workspace/operations.rs:709-727`, `:1053`), read, not exercised. Recommendation: file it against ADR 0007 with a failing test; a fix changes the manifest (`MANIFEST_MAGIC`, `:52`).
 - **O6.** Who owns `scheme://` paths inside shell commands (`upstream:packages/coding-agent/src/internal-urls/url-filesystem.ts:1-14`)? ADR 0054 declined `pi-vfs` (`docs/adr/0054-shell-builtins.md:51`) without naming one.
 - **O7.** Windows: deferred until a Windows CI job exists.
-- **O9.** ovnfs: no spike until a D6 trigger fires; a spike checks a Seatbelt-sandboxed (macOS kernel sandbox) child on the NFS mount, `hidden` rules via `ovnfs explain`, and admin protocol drift (`upstream:packages/coding-agent/src/ovnfs/client.ts:21`).
+- **O9.** *(Superseded 2026-12-14 by the Amendment: no spike gate.)* ovnfs: no spike until a D6 trigger fires; a spike checks a Seatbelt-sandboxed (macOS kernel sandbox) child on the NFS mount, `hidden` rules via `ovnfs explain`, and admin protocol drift (`upstream:packages/coding-agent/src/ovnfs/client.ts:21`).
 - **O11.** Carry into forge checkout. Recommendation: not until a rule says which of the user's ignored files may sit beside change-request code.
 - **O13.** Should `/wt` honour `sv_sandbox_read_deny` (`crates/envd/src/exec_settings/sandbox.rs:297-302`)? Today its untracked copy does not (`crates/app/src/chat_services/workspace.rs:80-90`). Recommendation: decide in a separate record, for the untracked copy and the cache carry together.
 - **O14.** A user-configurable carry list (a list convar defaulting to `CACHE_DIR_NAMES`). Recommendation: not before S1 has shipped.
@@ -230,6 +230,21 @@ Rejected in round 3: part of S-05 (above). No blocker was raised. Machine-review
 ## Status in omp
 
 **Status: Not started.** Reusable today: the clone FFI and errno set (`crates/envd/src/workspace/operations.rs:2051-2108`), the `/wt` flow and its test (`crates/app/src/chat_services/workspace.rs:35-92`, `:159-183`), the `sv_worktree_base` convar (`crates/envd/src/host_settings.rs:138-148`). Unverified: nothing was built or timed; `clonefile` on a directory holding sockets or fifos, Cargo's signed `CACHEDIR.TAG` in `target/`, and `cp -c` behaviour were not observed.
+
+## Amendment 2026-12-14 (owner): OVNFS adopted as opt-in
+
+Source, verbatim, from the owner's prompt of 2026-12-14 (session `01a20def-a570-769a-90ab-c0a070a65de6`, entry `e8f8207a`):
+
+> the OVNFS is for been adopt as opt-in if the user installed the OMP has to be capable of, so ADR 0071 needs to rewrite  with that changes as also the TASKS a prepare what ever changes of code needs for.
+
+This is an amendment, not a reversal of the withdrawal. The 2026-11-19 withdrawal of S0 and S1 and the answer to O1 stand; this record is not un-withdrawn as a decision record on `/wt` cache carry. The amendment supersedes only D6 ("ovnfs is not adopted") and the "ovnfs as a Python extension over a new isolation seam" row of "Rejected options" (the "not adopted" row). It rules:
+
+1. **Opt-in only.** ovnfs is off by default. It is enabled only when the user has installed `ovnfs` and selected it. With ovnfs absent or unselected, subagent isolation is the clone-based view of ADR 0007, unchanged.
+2. **OMP must be able to use it as an extension isolation backend.** OMP gains the capability to drive ovnfs (`new`, `diff`, `apply`, `rm`, `prune` per phase) as an isolation backend supplied by an extension.
+3. **The seam is an extension adapter.** The backend is an extension adapter behind a neutral isolation-provider seam. No vendor name (ovnfs, stencil-hq) appears in core; core knows only the neutral seam. D6's statement that core has no such seam is met by adding it, not by naming ovnfs in core.
+4. **Superseded text.** The macOS Seatbelt spike of O9 and D6's re-entry triggers ("a recorded subagent creation or merge time over a budget", "subagents may see ignored caches read-only", "cross-machine isolation on the roadmap") are superseded by this ruling: adoption no longer waits for a trigger or a spike. The checks the spike named (a Seatbelt-sandboxed child on the NFS mount, `hidden` rules via `ovnfs explain`, admin protocol drift) and the open items in D6 (license, NFS and FUSE under `omp-sandbox`, `apply` conflicts surfacing as routable data, `.git` and gitignored paths, Windows) become acceptance checks of the code slices in TASKS, not a gate before them.
+
+Unchanged: D1 to D5, the withdrawal of S0 and S1, and the closed answer to O1. ovnfs does not replace the built-in clone-based view and is not a sandbox (`ovnfs@c43f05a:docs/limitations.md:3`). The "On acceptance" consequence that marks ADR 0007's "future targets" sentence and OVNFS proposal superseded is carried out by this amendment (ADR 0007 now cites it). Code slices are listed in `docs/adr/TASKS.md`; the code-prep scout output is `/private/tmp/adr-scoping/ovnfs-code-prep.md`.
 
 ## References
 
