@@ -161,7 +161,7 @@ C2 before C3. C5 and C6 before B2. D1 before 0040-G6. 0036-G1 before G2 and G3. 
 | Repo-admin setting (`tla_model` required check, `.github/workflows/ci.yml:294`) | 0034-G3 |
 | Vendor sandbox service (E2B or Vibemon) | 0052-G7 |
 | Upstream source (`vmon.ts` in can1357/oh-my-pi) | 0052-G8 |
-| Owner-supplied repository (OVNFS, `TASKS.md:238`) | 0007-G1 |
+| Owner-supplied repository (OVNFS, `TASKS.md` OVNFS entry (ADOPTED opt-in, ADR 0071 amendment 2026-12-14)) | 0007-G1 |
 | Remote, container or VM target | 0006-G4 |
 
 ## 7. Gap register
@@ -180,7 +180,7 @@ Class, grade, state at the pin, evidence, then slice or gate. IDs are `ADR-Gn`; 
 - 0006-G4 EXT S: minimized remote stub deferred to 0039 (ADR 0006:150,174).
 
 ### 0007
-- 0007-G1 EXT S: only clonefile and FICLONE with copy fallback (`crates/envd/src/workspace/operations.rs`); OVNFS evaluation not started (`TASKS.md:238`).
+- 0007-G1 EXT S: only clonefile and FICLONE with copy fallback (`crates/envd/src/workspace/operations.rs`); OVNFS adopted as opt-in (ADR 0071 amendment 2026-12-14); slices OV1-OV4 in `TASKS.md` not started.
 - 0007-G2 DESIGN S: P3 parallel isolated ADW workspaces and conflict detection not started (`TASKS.md:235`); needs ADR 0051 (accepted 2026-12-02). D18.
 
 ### 0014
