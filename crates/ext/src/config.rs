@@ -14,6 +14,7 @@ use strum::{Display, EnumString};
 use super::{ExtensionCode, ExtensionError, Layer};
 use crate::{
 	scheme::SchemeDeclarations,
+	scope::{DeclaredCapabilities, ScopeError},
 	workspace_trust::inventory::{EXTENSIONS_DIR, PROJECT_DIR},
 };
 
@@ -1172,6 +1173,9 @@ pub struct FeatureManifest {
 	/// Capabilities contributed only while the feature is selected.
 	#[serde(default)]
 	pub capabilities: Vec<Str>,
+	/// Scopes for scopable capabilities this feature declares (ADR 0076 S1).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub scopes:       BTreeMap<Str, Vec<Str>>,
 }
 
 /// One lock-materialized executable declared by logical name.
@@ -1386,6 +1390,10 @@ pub struct DeploymentManifest {
 	/// binds them. Omitted from serialization when the manifest claims none.
 	#[serde(default, skip_serializing_if = "SchemeDeclarations::is_empty")]
 	pub schemes:      SchemeDeclarations,
+	/// Scopes for scopable base capabilities (ADR 0076 S1): each name maps to
+	/// the entries it is narrowed to. Omitted when no capability is scoped.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub scopes:       BTreeMap<Str, Vec<Str>>,
 }
 
 /// Canonical selected manifest projection persisted by lock v2.
@@ -1405,6 +1413,8 @@ pub struct ManifestProjection {
 	pub capability_digest:          Str,
 	/// Digest of the complete feature capability graph.
 	pub manifest_capability_digest: Str,
+	/// Base plus selected capabilities with their scopes (ADR 0076 S1).
+	pub declared:                   DeclaredCapabilities,
 }
 
 /// One source `[[tools]]` manifest entry.
@@ -1742,6 +1752,14 @@ impl DeploymentManifest {
 		) {
 			validate_capability_name(&self.id, capability)?;
 		}
+		DeclaredCapabilities::default()
+			.declare(&self.capabilities, &self.scopes)
+			.map_err(|error| scope_error(&self.id, error))?;
+		for feature in self.features.values() {
+			DeclaredCapabilities::default()
+				.declare(&feature.capabilities, &feature.scopes)
+				.map_err(|error| scope_error(&self.id, error))?;
+		}
 		let feature_entries = self
 			.features
 			.iter()
@@ -1804,10 +1822,17 @@ impl DeploymentManifest {
 		let selected_set = features.iter().collect::<BTreeSet<_>>();
 		let mut requires = self.requires.clone();
 		let mut capabilities = self.capabilities.clone();
+		let mut declared = DeclaredCapabilities::default();
+		declared
+			.declare(&self.capabilities, &self.scopes)
+			.map_err(|error| scope_error(&self.id, error))?;
 		for feature in &features {
 			let manifest = &self.features[feature];
 			requires.extend(manifest.requires.iter().cloned());
 			capabilities.extend(manifest.capabilities.iter().cloned());
+			declared
+				.declare(&manifest.capabilities, &manifest.scopes)
+				.map_err(|error| scope_error(&self.id, error))?;
 		}
 		requires.sort();
 		requires.dedup();
@@ -1826,11 +1851,12 @@ impl DeploymentManifest {
 		Ok(ManifestProjection {
 			features,
 			requires,
-			capability_digest: crate::trust::capability_digest(capabilities.iter().cloned(), []),
+			capability_digest: crate::trust::capability_digest(declared.atoms(), []),
 			declaration_digest: declaration_digest(&declarations)?,
 			manifest_capability_digest: manifest_capability_digest(self)?,
 			capabilities,
 			declarations,
+			declared,
 		})
 	}
 
@@ -1888,6 +1914,15 @@ pub fn manifest_capability_digest(manifest: &DeploymentManifest) -> Result<Str, 
 	struct Graph<'a> {
 		base:     Vec<&'a Str>,
 		features: BTreeMap<&'a Str, Vec<&'a Str>>,
+		/// Present only when a scope is declared, so an unscoped graph keeps the
+		/// digest it has always had.
+		#[serde(skip_serializing_if = "Option::is_none")]
+		scopes:   Option<Scopes<'a>>,
+	}
+	#[derive(Serialize)]
+	struct Scopes<'a> {
+		base:     BTreeMap<&'a Str, BTreeSet<&'a Str>>,
+		features: BTreeMap<&'a Str, BTreeMap<&'a Str, BTreeSet<&'a Str>>>,
 	}
 	let mut base = manifest.capabilities.iter().collect::<Vec<_>>();
 	base.sort();
@@ -1902,7 +1937,40 @@ pub fn manifest_capability_digest(manifest: &DeploymentManifest) -> Result<Str, 
 			(name, capabilities)
 		})
 		.collect();
-	canonical_digest(&Graph { base, features })
+	let scoped = !manifest.scopes.is_empty()
+		|| manifest
+			.features
+			.values()
+			.any(|feature| !feature.scopes.is_empty());
+	let scopes = scoped.then(|| Scopes {
+		base:     manifest
+			.scopes
+			.iter()
+			.map(|(name, entries)| (name, entries.iter().collect::<BTreeSet<_>>()))
+			.collect::<BTreeMap<_, _>>(),
+		features: manifest
+			.features
+			.iter()
+			.filter(|(_, feature)| !feature.scopes.is_empty())
+			.map(|(name, feature)| {
+				let entries = feature
+					.scopes
+					.iter()
+					.map(|(capability, entries)| (capability, entries.iter().collect::<BTreeSet<_>>()))
+					.collect::<BTreeMap<_, _>>();
+				(name, entries)
+			})
+			.collect::<BTreeMap<_, _>>(),
+	});
+	canonical_digest(&Graph { base, features, scopes })
+}
+
+/// The refusal for an invalid scope declaration (ADR 0076 S1).
+fn scope_error(extension: &str, error: ScopeError) -> ExtensionError {
+	ExtensionError::new(
+		ExtensionCode::EManifestParse,
+		format!("{extension} declares an invalid scope: {error}"),
+	)
 }
 
 fn canonical_digest(value: &impl Serialize) -> Result<Str, ExtensionError> {
