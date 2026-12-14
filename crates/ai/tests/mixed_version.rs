@@ -153,11 +153,12 @@ fn spawn_child(dir: &Path, now_ms: Option<u64>) -> String {
 		"child failed:\n{stdout}{}",
 		String::from_utf8_lossy(&output.stderr)
 	);
+	// libtest prints "test mixed_child ... " without a newline before the test's own
+	// output, so the child's line can begin mid-line.
 	stdout
 		.lines()
-		.find(|line| line.starts_with("NEW child "))
+		.find_map(|line| line.find("NEW child ").map(|at| line[at..].to_owned()))
 		.expect("the child reports its outcome")
-		.to_owned()
 }
 
 /// Claim 1, half one: the new code opens a pre-S1 file with the flag off and
