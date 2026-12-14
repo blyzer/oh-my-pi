@@ -161,7 +161,7 @@ async fn declared_scheme_write_refuses_fetch_and_credentials_before_dispatch() {
 			"{url}: {}",
 			refused.as_str()
 		);
-		assert_eq!(HostResources::write_effects(&generation, url), Effects::unknown(), "{url}");
+		assert_eq!(HostResources::write_effects(&generation, url), None, "{url}");
 	}
 	assert_eq!(writer.calls(), 0, "a refused write never reaches the handler");
 }
@@ -176,10 +176,10 @@ fn declared_write_effects_are_empty_only_for_plain_writable_schemes() {
 			SchemeClaim { writable: true, fetch: true, ..claim("fetcher") },
 		])
 		.expect("fold");
-	assert_eq!(HostResources::write_effects(&generation, "plain://id"), Effects::empty());
-	assert_eq!(HostResources::write_effects(&generation, "reader://id"), Effects::unknown());
-	assert_eq!(HostResources::write_effects(&generation, "fetcher://id"), Effects::unknown());
-	assert_eq!(HostResources::write_effects(&generation, "nowhere://id"), Effects::unknown());
+	assert_eq!(HostResources::write_effects(&generation, "plain://id"), Some(Effects::empty()));
+	assert_eq!(HostResources::write_effects(&generation, "reader://id"), None);
+	assert_eq!(HostResources::write_effects(&generation, "fetcher://id"), None);
+	assert_eq!(HostResources::write_effects(&generation, "nowhere://id"), None);
 }
 
 #[test]

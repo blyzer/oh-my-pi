@@ -480,15 +480,18 @@ pub trait HostResources: Send + Sync + 'static {
 		false
 	}
 
-	/// The effects a write to `url` would perform (ADR 0050 WC1).
+	/// The effects a write to `url` is judged to have under its owner's
+	/// declaration (ADR 0050, write-contract amendment). `Some` only when the
+	/// declaration narrows the write below the write tool's maximum: a live,
+	/// writable declaration that holds neither fetch nor credentials, judged
+	/// [`omp_tool::Effects::empty`]. `None` keeps the maximum for an undeclared,
+	/// unwritable or fetching target, which the write then refuses before its
+	/// handler runs.
 	///
-	/// Default: [`omp_tool::Effects::unknown`], so a broker that knows no
-	/// declaration for the URL claims nothing about the write. A broker returns
-	/// [`omp_tool::Effects::empty`] only for a live, writable declaration that
-	/// holds neither fetch nor credentials.
-	fn write_effects(&self, url: &str) -> omp_tool::Effects {
+	/// Default: `None`.
+	fn write_effects(&self, url: &str) -> Option<omp_tool::Effects> {
 		let _ = url;
-		omp_tool::Effects::unknown()
+		None
 	}
 }
 

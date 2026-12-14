@@ -5,8 +5,8 @@ use std::{future, future::Future, sync::Arc, time::Duration};
 use futures::{StreamExt, executor::block_on};
 use omp_core::{Str, sf};
 use omp_tool::{
-	Abort, CapsBase, Diag, DiagKind, Ev, IncomingParams, Interrupt, ModelClass, Part, PromptCaps,
-	Severity, Tool, ToolTerminal,
+	Abort, CapsBase, Diag, DiagKind, Effects, Ev, IncomingParams, Interrupt, ModelClass, Part,
+	PromptCaps, Severity, Tool, ToolTerminal,
 };
 use omp_tools::{
 	read::selector::LiteralPathProbe,
@@ -21,19 +21,36 @@ use tokio::time;
 
 #[derive(Clone)]
 struct FakeDocuments {
-	probe:    LiteralPathProbe,
-	result:   Result<PlainWriteResult, WriteCommitError>,
-	probed:   Arc<Mutex<Vec<Str>>>,
-	requests: Arc<Mutex<Vec<PlainWriteRequest>>>,
+	probe:        LiteralPathProbe,
+	result:       Result<PlainWriteResult, WriteCommitError>,
+	probed:       Arc<Mutex<Vec<Str>>>,
+	requests:     Arc<Mutex<Vec<PlainWriteRequest>>>,
+	/// What the owner's declaration judges a host write to be; `None` keeps the
+	/// declared maximum.
+	host_effects: Option<Effects>,
+	/// Every host URI the write tool asked the documents to judge.
+	judged:       Arc<Mutex<Vec<Str>>>,
 }
 
 impl FakeDocuments {
 	fn success(probe: LiteralPathProbe, result: PlainWriteResult) -> Self {
-		Self { probe, result: Ok(result), probed: Arc::default(), requests: Arc::default() }
+		Self {
+			probe,
+			result: Ok(result),
+			probed: Arc::default(),
+			requests: Arc::default(),
+			host_effects: None,
+			judged: Arc::default(),
+		}
 	}
 }
 
 impl WriteDocuments for FakeDocuments {
+	fn host_write_effects(&self, uri: &str) -> Option<Effects> {
+		self.judged.lock().push(Str::new(uri));
+		self.host_effects.clone()
+	}
+
 	fn probe_literal(
 		&self,
 		path: Str,
@@ -602,4 +619,28 @@ async fn an_interrupt_after_the_commit_settles_ok_with_editor_sync_pending() {
 	};
 	assert_eq!(pending.native_kind(), Some(DiagKind::EditorSyncPending));
 	assert!(pending.text.contains("/workspace/out.txt"), "{}", pending.text);
+}
+
+/// ADR 0050 write contract: the write tool asks its documents to judge a host
+/// write by the owner's declaration and keeps the declared maximum for every
+/// other target, which never reaches the documents' judgment.
+#[test]
+fn write_judges_only_host_targets_through_the_documents() {
+	let documents = FakeDocuments {
+		host_effects: Some(Effects::empty()),
+		..FakeDocuments::success(
+			LiteralPathProbe::Missing,
+			committed(WriteDisposition::Created, 1, false, None),
+		)
+	};
+	let judged = Arc::clone(&documents.judged);
+	let tool = write::tool(documents);
+	let judge = |path: &str| {
+		tool.invocation_effects(&write::Params { path: Str::new(path), content: Str::new("x") })
+	};
+	assert_eq!(judge("notes/out.txt"), None, "a local path keeps the declared maximum");
+	assert_eq!(judge("vault://notes/out.md"), None, "a vault write is not a host write");
+	assert!(judged.lock().is_empty(), "only host targets reach the documents");
+	assert_eq!(judge("plain://item"), Some(Effects::empty()));
+	assert_eq!(judged.lock().iter().map(Str::as_str).collect::<Vec<_>>(), ["plain://item"]);
 }

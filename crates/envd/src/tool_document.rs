@@ -1685,6 +1685,10 @@ impl DocumentHost {
 }
 
 impl WriteDocuments for DocumentHost {
+	fn host_write_effects(&self, uri: &str) -> Option<omp_tool::Effects> {
+		super::tool_url::host::write_effects(uri)
+	}
+
 	async fn write_resource(
 		&self,
 		request: ResourceMutationRequest,

@@ -8,6 +8,7 @@ mod declared_scheme_fold;
 mod declared_scheme_s3;
 mod declared_scheme_s4;
 mod declared_scheme_s5;
+mod declared_scheme_write_approval;
 mod device_hook_authority;
 mod docserver_authority_client;
 mod docserver_lsp_supervisor;

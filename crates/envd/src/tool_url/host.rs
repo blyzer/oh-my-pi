@@ -152,6 +152,14 @@ fn live_read_target(
 	Ok((url, effective))
 }
 
+/// The effects a host write to `uri` is judged to have under the live
+/// authority (ADR 0050, write-contract amendment); `None` keeps the write
+/// tool's declared maximum, as it does when no authority is bound.
+pub(crate) fn write_effects(uri: &str) -> Option<omp_tool::Effects> {
+	let broker = BROKER.read().as_ref().and_then(Weak::upgrade)?;
+	broker.write_effects(uri)
+}
+
 /// Why a whole-resource host write was not admitted. It stays typed until
 /// the write-fault boundary renders it once (ADR 0035).
 #[derive(Debug, thiserror::Error)]

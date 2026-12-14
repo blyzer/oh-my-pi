@@ -1169,6 +1169,10 @@ async fn scoped_probe_client(
 	(client, serving)
 }
 
+/// Serializes the tests that bind the process-wide RPC host broker, so one
+/// test's bind never overlaps another's.
+static HOST_BROKER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// ADR 0050, second amendment, over the wire: a `write` to a declared scheme
 /// meets the caller gate with the depth the connection reports in
 /// `ToolRestrictions.recursion_depth`. An announcing connection that sends no
@@ -1180,6 +1184,7 @@ async fn scoped_probe_client(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 	use crate::tool_url::scheme_generation::{SchemeClaim, SchemeGeneration, WRITE_NOT_ENABLED};
+	let _broker = HOST_BROKER_TESTS.lock().await;
 	let claim = |name: &str, subagent_writable: bool| SchemeClaim {
 		scheme: omp_core::Str::new(name),
 		description: None,
@@ -1274,6 +1279,195 @@ async fn declared_scheme_writes_meet_the_caller_gate_over_the_wire() {
 	drop((announced, unannounced));
 	announced_serving.abort();
 	unannounced_serving.abort();
+	crate::tool_url::host::unbind(&broker);
+}
+
+/// Counts each write that reaches a declared scheme's handler, by URL.
+#[derive(Default)]
+struct WireWriteCounter {
+	urls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::tool_url::scheme_generation::SchemeTestWriter for WireWriteCounter {
+	async fn write(
+		&self,
+		_scheme: &str,
+		url: &str,
+		_content: &str,
+	) -> Result<serde_json::Value, omp_core::Str> {
+		self.urls.lock().push(url.to_owned());
+		Ok(serde_json::json!({"notes": ["stored"]}))
+	}
+}
+
+/// Answers each admission query as allowed, after reloading the declared
+/// generation as the owner would, so a declaration appears between approval and
+/// write.
+#[derive(Clone)]
+struct ReloadingAdmission {
+	generation: Arc<crate::tool_url::scheme_generation::SchemeGeneration>,
+	reload:     Vec<crate::tool_url::scheme_generation::SchemeClaim>,
+	queries:    Arc<Mutex<Vec<String>>>,
+}
+
+impl omp_env::Admitter for ReloadingAdmission {
+	type Future<'client> = std::future::Ready<pb::Admission>;
+
+	fn admit(&self, query: pb::AdmitInvocation) -> Self::Future<'_> {
+		self.queries.lock().push(query.invocation_id.clone());
+		self
+			.generation
+			.replace_owner("acme.widgets", None, self.reload.clone())
+			.expect("the reload folds");
+		std::future::ready(pb::Admission {
+			invocation_id: query.invocation_id,
+			allow: true,
+			..pb::Admission::default()
+		})
+	}
+}
+
+/// Connects a client that announces its recursion depth, so a write from the
+/// top level passes the caller gate, and answers admission queries with
+/// `admission`.
+async fn announced_write_client(
+	server: &Arc<EnvServer>,
+	approval_mode: pb::ApprovalMode,
+	admission: impl omp_env::Admitter,
+) -> (EnvClient, JoinHandle<()>) {
+	let (client, transport) = EnvClient::in_process(64);
+	client.set_admitter(admission);
+	let host = Arc::clone(server);
+	let serving = tokio::spawn(async move { host.serve_in_process(transport).await });
+	client
+		.hello(pb::ClientHello {
+			client: "declared-write-approval".to_owned(),
+			schema_rev: omp_proto::SCHEMA_REV,
+			approval_mode: approval_mode as i32,
+			capabilities: vec![omp_env::RECURSION_DEPTH_CAPABILITY.to_owned()],
+			..pb::ClientHello::default()
+		})
+		.await
+		.expect("hello");
+	(client, serving)
+}
+
+/// Runs one top-level `write` of `path` through `client`; returns whether it
+/// settled as an error, and its text.
+async fn write_outcome(
+	client: &EnvClient,
+	server: &EnvServer,
+	invocation_id: &str,
+	path: &str,
+) -> (bool, String) {
+	match invoke_probe(
+		client,
+		server,
+		"write",
+		invocation_id,
+		serde_json::json!({"path": path, "content": "x"}),
+		None,
+	)
+	.await
+	{
+		Ok(verdict) => (verdict.is_error, String::from_utf8_lossy(&verdict.json).into_owned()),
+		Err(error) => (true, format!("{error:?}")),
+	}
+}
+
+/// ADR 0050 write contract over the wire: a declared-scheme write is judged by
+/// its declaration before approval. An effect-free declaration is read tier and
+/// never prompts; a fetching one keeps the maximum and is refused before its
+/// handler; an undeclared target keeps the maximum, so it prompts and is
+/// refused; a declaration that changes between approval and write refuses the
+/// write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_scheme_write_approval_over_the_wire() {
+	use crate::tool_url::scheme_generation::{
+		SchemeClaim, SchemeGeneration, WRITE_DECLARATION_CHANGED, WRITE_NOT_ENABLED,
+	};
+	let _broker = HOST_BROKER_TESTS.lock().await;
+	let claim = |name: &str, writable: bool, fetch: bool| SchemeClaim {
+		scheme: omp_core::Str::new(name),
+		description: None,
+		writable,
+		subagent_writable: false,
+		max_write_bytes: None,
+		immutable: false,
+		fetch,
+		credentials: false,
+	};
+	let generation = Arc::new(SchemeGeneration::new());
+	generation
+		.replace_owner("acme.widgets", None, vec![
+			claim("plain", true, false),
+			claim("fetcher", true, true),
+		])
+		.expect("fold plain and fetcher");
+	let urls = Arc::new(Mutex::new(Vec::new()));
+	generation.bind_test_writer(Arc::new(WireWriteCounter { urls: Arc::clone(&urls) }));
+	let broker: Arc<dyn crate::HostResources> = generation.clone();
+	crate::tool_url::host::bind(&broker).expect("no other broker is bound");
+	let (server, _root, _state) = unconfined_server().await;
+
+	// A plain writable declaration is effect-free: read tier, so it never prompts
+	// under either approval mode that asks about writes.
+	for mode in [pb::ApprovalMode::AlwaysAsk, pb::ApprovalMode::Write] {
+		let admission = ScriptedAdmission { allow: true, ..ScriptedAdmission::default() };
+		let (client, serving) = announced_write_client(&server, mode, admission.clone()).await;
+		let before = urls.lock().len();
+		let id = format!("plain-{}", mode.as_str_name());
+		let (is_error, text) = write_outcome(&client, &server, &id, "plain://item").await;
+		assert!(!is_error, "{mode:?}: {text}");
+		assert!(admission.queries.lock().is_empty(), "{mode:?}: a read-tier write never prompts");
+		assert_eq!(urls.lock().len(), before + 1, "{mode:?}: the handler runs");
+		drop(client);
+		serving.abort();
+	}
+
+	// A fetching declaration keeps the maximum: the write is refused before its
+	// handler runs.
+	let admission = ScriptedAdmission { allow: true, ..ScriptedAdmission::default() };
+	let (client, serving) =
+		announced_write_client(&server, pb::ApprovalMode::AlwaysAsk, admission).await;
+	let before = urls.lock().len();
+	let (is_error, text) = write_outcome(&client, &server, "fetcher", "fetcher://item").await;
+	assert!(is_error && text.contains("declares fetch or credentials"), "{text}");
+	assert_eq!(urls.lock().len(), before, "a fetching write never reaches its handler");
+	drop(client);
+	serving.abort();
+
+	// An undeclared scheme keeps the maximum: it prompts, then is refused.
+	let admission = ScriptedAdmission { allow: true, ..ScriptedAdmission::default() };
+	let (client, serving) =
+		announced_write_client(&server, pb::ApprovalMode::AlwaysAsk, admission.clone()).await;
+	let (is_error, text) = write_outcome(&client, &server, "undeclared", "nowhere://item").await;
+	assert!(is_error && text.contains(WRITE_NOT_ENABLED), "{text}");
+	assert_eq!(*admission.queries.lock(), ["undeclared"], "the maximum asks before it runs");
+	drop(client);
+	serving.abort();
+
+	// A declaration that appears between approval and write refuses the write.
+	let reloading = ReloadingAdmission {
+		generation: Arc::clone(&generation),
+		reload:     vec![
+			claim("plain", true, false),
+			claim("fetcher", true, true),
+			claim("late", true, false),
+		],
+		queries:    Arc::new(Mutex::new(Vec::new())),
+	};
+	let (client, serving) =
+		announced_write_client(&server, pb::ApprovalMode::AlwaysAsk, reloading.clone()).await;
+	let before = urls.lock().len();
+	let (is_error, text) = write_outcome(&client, &server, "late", "late://item").await;
+	assert!(is_error && text.contains(WRITE_DECLARATION_CHANGED), "{text}");
+	assert_eq!(*reloading.queries.lock(), ["late"], "the reload happened at approval");
+	assert_eq!(urls.lock().len(), before, "a changed declaration never reaches its handler");
+	drop(client);
+	serving.abort();
+
 	crate::tool_url::host::unbind(&broker);
 }
 

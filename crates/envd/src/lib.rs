@@ -123,7 +123,7 @@ pub mod tool_shell;
 pub mod tool_url;
 pub use tool_url::scheme_generation::{
 	CallerDepth, LiveScheme, SchemeClaim, SchemeFoldError, SchemeGeneration, SubagentWriteRefused,
-	WRITE_NOT_ENABLED, admit_write_caller,
+	WRITE_DECLARATION_CHANGED, WRITE_NOT_ENABLED, admit_write_caller,
 };
 mod tools;
 mod vault;

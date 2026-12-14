@@ -32,7 +32,10 @@ use crate::{
 			ConflictRegistry, ConflictReplacement, RegisteredConflict, parse_bulk_directives,
 			parse_conflict_address, parse_replacement,
 		},
-		mutation::{ResourceMutationReceipt, ResourceMutationRequest, route_resource_mutation},
+		mutation::{
+			MutationCapability, ResourceMutationReceipt, ResourceMutationRequest,
+			route_resource_mutation,
+		},
 		resolver::Scheme,
 		selector,
 		selector::{LiteralPathProbe, parse_uri},
@@ -434,6 +437,23 @@ pub trait WriteDocuments: Send + Sync + 'static {
 		future::ready(Ok(None))
 	}
 
+	/// The effects a host-owned write to `uri` has when its owner's declaration
+	/// narrows them below the tool's declared maximum (ADR 0050, write-contract
+	/// amendment).
+	///
+	/// Consulted only for a URI that routes to [`MutationCapability::Host`]; the
+	/// registry holds the call to the returned envelope for approval and for the
+	/// environment's write boundary. `None` keeps the declared maximum, as for
+	/// every write whose owner declares nothing about it. The judgment may pin
+	/// the declaration it read ([`omp_tool::InvocationPins`]) so the write
+	/// reaches only what was approved.
+	///
+	/// Default: `None`.
+	fn host_write_effects(&self, uri: &str) -> Option<Effects> {
+		let _ = uri;
+		None
+	}
+
 	/// Probe the exact literal spelling without following a trailing read
 	/// selector. Ambiguous errors return [`LiteralPathProbe::Unknown`].
 	fn probe_literal(
@@ -567,12 +587,20 @@ impl<D: WriteDocuments> Tool for WriteTool<D> {
 	type Payload = Payload;
 	type Update = Update;
 
+	/// A host-owned write is judged by its owner's declaration (ADR 0050,
+	/// write-contract amendment); every other write keeps the declared maximum.
+	const ARGUMENT_SCOPED_EFFECTS: bool = true;
 	/// Stream rules match this tool's authored text at `call_ready`
 	/// ([`Tool::stream_match_text`]), so its argument fragments do not stream.
 	const PROJECTS_STREAM_MATCH_TEXT: bool = true;
 
 	fn spec(&self) -> &ToolSpec {
 		&self.spec
+	}
+
+	fn invocation_effects(&self, params: &Params) -> Option<Effects> {
+		let uri = host_write_uri(params.path.as_str())?;
+		self.documents.host_write_effects(&uri)
 	}
 
 	fn stream_match_text(&self, arguments: &serde_json::Value) -> Option<Vec<StreamMatchText>> {
@@ -1296,6 +1324,18 @@ fn device_guidance(tool_path: Option<&str>) -> String {
 		None => " `dyn` runs in the bash tool: `dyn` lists devices, `dyn <device> --help` shows \
 		         usage, `dyn <device> [args…]` invokes."
 			.to_owned(),
+	}
+}
+
+/// The RPC host URI a write to `path` addresses, when it routes to host
+/// authority. A path that routes elsewhere, or does not route, is not judged:
+/// its call keeps the declared maximum, and the call refuses itself if it is
+/// invalid.
+fn host_write_uri(path: &str) -> Option<Str> {
+	let normalized = normalize_target(unwrap_hashline_header_path(path), None, HostPaths::current());
+	match route_resource_mutation(&normalized.canonical, Str::new("")) {
+		Ok(Some(request)) if request.capability == MutationCapability::Host => Some(request.uri),
+		_ => None,
 	}
 }
 
