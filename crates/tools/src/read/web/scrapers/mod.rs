@@ -169,8 +169,8 @@ pub async fn render<C: HttpClient + Sync>(
 /// Like render, but with `site_extractors` on, offers the URL to them first.
 ///
 /// The extractors cover CISA KEV, pub.dev, Firefox add-ons, the `JetBrains`
-/// Marketplace, SEC EDGAR and Semantic Scholar. A URL those extractors own never
-/// reaches the catalog, even when they decline it.
+/// Marketplace, SEC EDGAR and Semantic Scholar. A URL those extractors own
+/// never reaches the catalog, even when they decline it.
 pub async fn render_with<C: HttpClient + Sync>(
 	client: &C,
 	url: &Url,
