@@ -69,6 +69,8 @@ pub enum HostError {
 	Line { line: usize, source: serde_json::Error },
 	#[error("line {line}: {source}")]
 	Row { line: usize, source: RowError },
+	#[error(transparent)]
+	RowShape(#[from] RowError),
 	#[error("evalgate is disabled: engage /ratchet or set sv_evalgate_enabled for this session")]
 	Disabled,
 	#[error(
