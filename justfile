@@ -699,9 +699,3 @@ measure-test-build label focus +pkgs:
 [group('remote')]
 measure-feature-builds *labels:
     scripts/measure-feature-builds.sh {{ labels }}
-
-# TEMPORARY ADR 0078 mixed-version run: every test in the binary, with its output.
-[group('remote')]
-remote-probe-test pkg test:
-    OMP_MIXED_EMIT=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --locked --test {{ test }} --no-fail-fast --no-capture --status-level all --final-status-level all 2>&1 | cat
-
