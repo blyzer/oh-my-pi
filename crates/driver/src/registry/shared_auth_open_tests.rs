@@ -163,7 +163,7 @@ async fn sixteen_children_share_one_credential_store_and_one_discovery_refresh()
 /// asserted.
 ///
 /// Run with:
-/// cargo nextest run --cargo-profile ci -p omp-driver --lib --run-ignored
+/// cargo nextest run --profile ci -p omp-driver --lib --run-ignored
 /// ignored-only \     --no-capture
 /// shared_auth_open_tests::bench_sixteen_children
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
