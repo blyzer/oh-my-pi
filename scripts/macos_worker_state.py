@@ -2,7 +2,8 @@
 """Prepare native state inside the worker's scrubbed, locked process group.
 
 Unlike a composite action, this process can be supervised together with native
-commands. Its cache namespace never evicts another workflow's build state.
+commands. Its cache namespace never touches another host's or workflow's state; it
+only evicts superseded `target-*`/`python-*` keys inside this host's own directory.
 """
 
 import hashlib
@@ -105,6 +106,52 @@ def key(paths):
     return digest.hexdigest()
 
 
+STALE_PREFIXES = ("target-", "python-")
+
+
+def warn(message):
+    print("warning: " + message, file=sys.stderr)
+
+
+def tree_bytes(path):
+    total = 0
+    for root, _, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def evict_stale(state, keep):
+    """Delete this host's superseded keyed caches; failures are warnings.
+
+    Runs inside the guard's physical-host lock. Only direct, non-symlink children
+    of `state` named target-* or python-* whose name is not in `keep` are
+    candidates. Each is renamed to a .trash-* name before deletion, so a crash
+    never leaves a half-deleted directory under a live name.
+    """
+    try:
+        entries = sorted(state.iterdir())
+    except OSError as error:
+        warn(f"cannot list worker cache for eviction: {error}")
+        return
+    for entry in entries:
+        if entry.name in keep or not entry.name.startswith(STALE_PREFIXES):
+            continue
+        try:
+            if not stat.S_ISDIR(entry.lstat().st_mode):
+                continue
+            size = tree_bytes(entry)
+            trash = state / f".trash-{os.getpid()}-{entry.name}"
+            os.rename(entry, trash)
+            shutil.rmtree(trash)
+            print(f"evicted stale worker cache {entry.name} ({size} bytes)", file=sys.stderr)
+        except OSError as error:
+            warn(f"could not evict stale worker cache {entry.name}: {error}")
+
+
 def prepare(env=None, run=subprocess.run):
     env = dict(os.environ if env is None else env)
     if (platform.system() != "Darwin" or platform.machine().lower() not in ("arm64", "aarch64")
@@ -138,6 +185,7 @@ def prepare(env=None, run=subprocess.run):
         python_state = directory(state / ("python-" + python_key))
         target = directory(state / ("target-" + target_key))
         env["CARGO_TARGET_DIR"] = str(target)
+        evict_stale(state, {python_state.name, target.name})
         vendor = Path("vendor")
         if vendor.is_symlink():
             raise VerificationError("worker vendor directory cannot be a symlink")

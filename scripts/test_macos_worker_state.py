@@ -1,5 +1,7 @@
 """Guarded setup tests; no live tool installation or native Mac claim."""
 
+import contextlib
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -190,6 +192,119 @@ class StateTests(unittest.TestCase):
                 self.assertTrue(Path("vendor/python").is_symlink())
             finally:
                 os.chdir(previous)
+
+    def _with_worker_home(self, body):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            source = home / "source"
+            source.mkdir()
+            previous = Path.cwd()
+            try:
+                os.chdir(source)
+                for name in ("crates/py/scripts/fetch-python.sh", "crates/py/scripts/pack-pymodules.py",
+                             "crates/py/scripts/gen-py-notices.py", "crates/py/requirements.txt",
+                             "rust-toolchain.toml", "Cargo.lock"):
+                    path = Path(name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture")
+                body(home)
+            finally:
+                os.chdir(previous)
+
+    def _self_hosted_prepare(self, home):
+        def run(command, **kwargs):
+            if command[:2] == ["bash", "crates/py/scripts/fetch-python.sh"]:
+                config = Path(command[2]) / "python/pyo3-config.txt"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text("fixture")
+            class Result:
+                stdout = "LLD 22.1.2"
+            return Result()
+        env = {"MACOS_WORKER": "true", "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "test-mac"}
+        with patch.object(state.platform, "system", return_value="Darwin"), patch.object(state.platform, "machine", return_value="arm64"), patch.object(state.Path, "home", return_value=home), patch.object(state.shutil, "disk_usage") as disk:
+            disk.return_value.free = 100 * 1024**3
+            return state.prepare(env, run)
+
+    def _stale_dir(self, path):
+        (path / "payload").mkdir(parents=True)
+        (path / "payload" / "blob").write_bytes(b"x" * 10)
+        return path
+
+    def test_self_hosted_eviction_keeps_current_key_and_removes_stale_keys(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            first = self._self_hosted_prepare(home)
+            current_target = Path(first["CARGO_TARGET_DIR"])
+            # The python key hashes different inputs than the target key: take the one it created.
+            (current_python,) = list(state_dir.glob("python-*"))
+            self.assertTrue(current_python.is_dir())
+            stale_target = self._stale_dir(state_dir / ("target-" + "0" * 64))
+            stale_python = self._stale_dir(state_dir / ("python-" + "1" * 64))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self._self_hosted_prepare(home)
+            self.assertTrue(current_target.is_dir())
+            self.assertTrue(current_python.is_dir())
+            self.assertFalse(stale_target.exists())
+            self.assertFalse(stale_python.exists())
+            self.assertFalse(any(state_dir.glob(".trash-*")))
+            self.assertIn("evicted stale worker cache target-" + "0" * 64, stderr.getvalue())
+            self.assertIn("evicted stale worker cache python-" + "1" * 64, stderr.getvalue())
+            self.assertIn("bytes", stderr.getvalue())
+        self._with_worker_home(body)
+
+    def test_self_hosted_eviction_leaves_other_hosts_and_lock_untouched(self):
+        def body(home):
+            caches = home / "Library/Caches/omp-macos-worker"
+            self._self_hosted_prepare(home)
+            other_host = self._stale_dir(caches / "other-host" / ("target-" + "0" * 64))
+            other_python = self._stale_dir(caches / "other-host" / ("python-" + "1" * 64))
+            lock = caches / "physical-host.lock"
+            lock.write_text("")
+            self._self_hosted_prepare(home)
+            self.assertTrue(other_host.is_dir())
+            self.assertTrue(other_python.is_dir())
+            self.assertTrue(lock.is_file())
+        self._with_worker_home(body)
+
+    def test_self_hosted_eviction_leaves_non_matching_names_and_symlinks_untouched(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            kept = [
+                self._stale_dir(state_dir / "targets-notes"),
+                self._stale_dir(state_dir / "python"),
+                self._stale_dir(state_dir / "cache-target-0"),
+            ]
+            notes = state_dir / "notes.txt"
+            notes.write_text("keep")
+            regular_file = state_dir / "target-file"
+            regular_file.write_text("keep")
+            outside = self._stale_dir(home / "elsewhere" / "target-linked")
+            link = state_dir / ("target-" + "2" * 64)
+            link.symlink_to(outside, target_is_directory=True)
+            self._self_hosted_prepare(home)
+            for path in kept:
+                self.assertTrue(path.is_dir(), path)
+            self.assertEqual(notes.read_text(), "keep")
+            self.assertEqual(regular_file.read_text(), "keep")
+            self.assertTrue(link.is_symlink())
+            self.assertTrue((outside / "payload" / "blob").is_file())
+        self._with_worker_home(body)
+
+    def test_self_hosted_eviction_deletion_error_is_only_a_warning(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            stale = self._stale_dir(state_dir / ("target-" + "3" * 64))
+            stderr = io.StringIO()
+            with patch.object(state.shutil, "rmtree", side_effect=OSError("device busy")), contextlib.redirect_stderr(stderr):
+                env = self._self_hosted_prepare(home)
+            self.assertIn("CARGO_TARGET_DIR", env)
+            self.assertFalse(stale.exists())
+            self.assertIn("could not evict stale worker cache target-" + "3" * 64, stderr.getvalue())
+            self.assertIn("device busy", stderr.getvalue())
+        self._with_worker_home(body)
 
     def test_directory_refuses_shared_permissions(self):
         with tempfile.TemporaryDirectory() as temporary:
