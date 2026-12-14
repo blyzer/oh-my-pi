@@ -35,6 +35,7 @@ pub(crate) struct ConnectionPolicy {
 	/// connection (ADR 0075 D3). Empty for every connection that is not an
 	/// extension host's own DATA listener.
 	pub(in crate::server) credential_grants: CredentialGrants,
+	pub(in crate::server) scopes:            omp_ext::scope::ScopeGrants,
 }
 
 impl ConnectionPolicy {
@@ -44,6 +45,7 @@ impl ConnectionPolicy {
 			grants:            Grants::all(),
 			host:              None,
 			credential_grants: CredentialGrants::default(),
+			scopes:            omp_ext::scope::ScopeGrants::default(),
 		}
 	}
 
@@ -54,6 +56,7 @@ impl ConnectionPolicy {
 			grants: Grants::all(),
 			host: None,
 			credential_grants: CredentialGrants::default(),
+			scopes: omp_ext::scope::ScopeGrants::default(),
 		}
 	}
 
@@ -69,7 +72,16 @@ impl ConnectionPolicy {
 			grants:            Grants::supported(grants),
 			host:              Some(host),
 			credential_grants: CredentialGrants::default(),
+			scopes:            omp_ext::scope::ScopeGrants::default(),
 		}
+	}
+
+	/// Attaches the manifest-declared scopes that narrow this connection's
+	/// grants (ADR 0076 S2).
+	#[must_use]
+	pub(crate) fn with_scopes(mut self, scopes: omp_ext::scope::ScopeGrants) -> Self {
+		self.scopes = scopes;
+		self
 	}
 
 	/// Attaches the extension's host-held credential grants. They place
@@ -105,6 +117,7 @@ pub struct ExtensionDataBinding {
 	pub(in crate::server) path:              PathBuf,
 	pub(in crate::server) grants:            Grants,
 	pub(in crate::server) credential_grants: CredentialGrants,
+	pub(in crate::server) scopes:            omp_ext::scope::ScopeGrants,
 	#[cfg(unix)]
 	pub(in crate::server) prepared:          Option<PreparedEndpoint>,
 }
@@ -190,6 +203,7 @@ impl ExtensionDataBinding {
 			path,
 			grants,
 			credential_grants: CredentialGrants::default(),
+			scopes: omp_ext::scope::ScopeGrants::default(),
 			#[cfg(unix)]
 			prepared: None,
 		}
@@ -200,6 +214,14 @@ impl ExtensionDataBinding {
 	#[must_use]
 	pub fn with_credential_grants(mut self, credential_grants: CredentialGrants) -> Self {
 		self.credential_grants = credential_grants;
+		self
+	}
+
+	/// Attaches the manifest-declared scopes that narrow this listener's grants
+	/// (ADR 0076 S2). The default is unscoped.
+	#[must_use]
+	pub fn with_scopes(mut self, scopes: omp_ext::scope::ScopeGrants) -> Self {
+		self.scopes = scopes;
 		self
 	}
 
@@ -242,6 +264,7 @@ impl ExtensionDataBinding {
 	pub(crate) fn policy(&self) -> ConnectionPolicy {
 		ConnectionPolicy::extension(self.key.clone(), self.grants.iter())
 			.with_credential_grants(self.credential_grants.clone())
+			.with_scopes(self.scopes.clone())
 	}
 }
 

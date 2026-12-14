@@ -263,7 +263,10 @@ impl Fixture {
 		request: pb::HttpRequest,
 	) -> Result<pb::HttpResponse, HttpEgressError> {
 		let context = PlacementRequest { grants, owner: OWNER, request_id: 7 };
-		self.host.request(request, Some(context)).await
+		self
+			.host
+			.request(request, Some(context), &omp_ext::scope::ScopeGrants::default())
+			.await
 	}
 }
 
@@ -590,7 +593,9 @@ async fn plaintext_absent_from_logs_errors_and_traces() {
 		let host = host.clone();
 		async move {
 			let context = PlacementRequest { grants: &grants, owner: OWNER, request_id: 9 };
-			host.request(request, Some(context)).await
+			host
+				.request(request, Some(context), &omp_ext::scope::ScopeGrants::default())
+				.await
 		}
 	};
 

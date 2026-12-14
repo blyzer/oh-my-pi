@@ -129,7 +129,10 @@ fn unscoped_and_scoped_capabilities_render_distinctly() {
 		.iter()
 		.find(|line| line.capability == "env.exec")
 		.expect("exec line");
-	assert_eq!(exec.text, "run any program");
+	assert_eq!(
+		exec.text,
+		"run any program (unscoped: deprecated, scope it in [scopes]; ADR 0076 O2)"
+	);
 	assert_eq!(exec.tier, ConsentTier::Unscoped);
 }
 

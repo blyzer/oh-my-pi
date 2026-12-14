@@ -912,6 +912,29 @@ impl EnvServer {
 					.await;
 			},
 			client_frame::Body::OpenSession(request) => {
+				// ADR 0076 S2: under a scoped env.exec grant a session opens with its default
+				// environment and shell profile only. PATH and the profile decide which program
+				// a bare name runs, so either would defeat the program scope.
+				if connection.scopes.is_scoped("env.exec")
+					&& (request
+						.env_delta
+						.as_ref()
+						.is_some_and(|delta| *delta != Default::default())
+						|| request
+							.shell_profile
+							.as_ref()
+							.is_some_and(|profile| *profile != Default::default()))
+				{
+					send_error(
+						responses,
+						frame.request_id,
+						pb::ProtocolErrorCode::PermissionDenied,
+						"a session environment or shell profile is not allowed under a scoped env.exec \
+						 grant",
+					)
+					.await;
+					return;
+				}
 				if reject_duplicate_open(connection, frame.request_id, responses).await {
 					return;
 				}
@@ -949,6 +972,22 @@ impl EnvServer {
 				}
 			},
 			client_frame::Body::Exec(request) => {
+				// ADR 0076 S2: an env.exec scope admits only one direct invocation of a
+				// granted program. Authorization by name, not containment.
+				let script = request
+					.source
+					.as_ref()
+					.map_or("", |source| source.text.as_str());
+				if let Err(refusal) = connection.scopes.check_script(script) {
+					send_error(
+						responses,
+						frame.request_id,
+						pb::ProtocolErrorCode::PermissionDenied,
+						&refusal.to_string(),
+					)
+					.await;
+					return;
+				}
 				if reject_duplicate_open(connection, frame.request_id, responses).await {
 					return;
 				}
@@ -1076,7 +1115,11 @@ impl EnvServer {
 					owner:      connection.owner.as_str(),
 					request_id: frame.request_id,
 				});
-				match self.http_egress.request(request, placement).await {
+				match self
+					.http_egress
+					.request(request, placement, &connection.scopes)
+					.await
+				{
 					Ok(response) => {
 						send_body(
 							responses,

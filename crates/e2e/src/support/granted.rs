@@ -284,7 +284,8 @@ pub(super) fn install_admitted(
 		generation,
 		spec.data_grants.clone(),
 	)
-	.with_credential_grants(spec.credential_grants.clone());
+	.with_credential_grants(spec.credential_grants.clone())
+	.with_scopes(spec.scopes.clone());
 	binding
 		.prepare_endpoint()
 		.context("prepare scoped extension DATA socket")?;

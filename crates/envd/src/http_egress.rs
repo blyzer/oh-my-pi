@@ -124,6 +124,7 @@ impl HttpEgressHost {
 		&self,
 		request: pb::HttpRequest,
 		placement: Option<PlacementRequest<'_>>,
+		scopes: &omp_ext::scope::ScopeGrants,
 	) -> Result<pb::HttpResponse, HttpEgressError> {
 		if let Ok(url) = Url::parse(&request.url)
 			&& let Some(host) = url.host_str()
@@ -131,7 +132,7 @@ impl HttpEgressHost {
 			tracing::Span::current().record("host", host);
 		}
 		let timeout_ms = request.timeout_ms;
-		let request = self.request_once(request, placement);
+		let request = self.request_once(request, placement, scopes);
 		if timeout_ms == 0 {
 			request.await
 		} else {
@@ -172,6 +173,7 @@ impl HttpEgressHost {
 		&self,
 		request: pb::HttpRequest,
 		placement: Option<PlacementRequest<'_>>,
+		scopes: &omp_ext::scope::ScopeGrants,
 	) -> Result<pb::HttpResponse, HttpEgressError> {
 		if request.redirects > MAX_REDIRECTS {
 			return Err(HttpEgressError::InvalidArgument(format!(
@@ -180,6 +182,9 @@ impl HttpEgressHost {
 		}
 		let mut method = parse_method(&request.method)?;
 		let mut url = parse_url(&request.url)?;
+		scopes
+			.check_url(&url)
+			.map_err(HttpEgressError::OutOfScope)?;
 		let mut headers = parse_headers(&request.headers)?;
 		let mut body = request.body;
 		let mut followed = 0;
@@ -221,6 +226,9 @@ impl HttpEgressHost {
 				&& let Some(location) = redirect_location(status_code, response.headers())
 			{
 				let next_url = parse_redirect_url(&url, &location)?;
+				scopes
+					.check_url(&next_url)
+					.map_err(HttpEgressError::OutOfScope)?;
 				if !same_origin(&url, &next_url) {
 					headers.remove(AUTHORIZATION);
 					headers.remove(COOKIE);
@@ -283,6 +291,10 @@ pub enum HttpEgressError {
 	TimedOut,
 	#[error("HTTP egress response exceeds the bounded frame limit")]
 	ResponseTooLarge,
+	/// The request's endpoint is outside the extension's granted scope (ADR 0076
+	/// S2).
+	#[error("{0}")]
+	OutOfScope(omp_ext::scope::ScopeRefusal),
 	#[error(transparent)]
 	Placement(#[from] PlacementRefusal),
 	#[error(
@@ -569,6 +581,93 @@ mod tests {
 		}
 	}
 
+	/// An `env.net` scope naming exactly `entries`, as native admission builds
+	/// it.
+	fn net_scope(entries: &[String]) -> omp_ext::scope::ScopeGrants {
+		let mut declared = omp_ext::scope::DeclaredCapabilities::default();
+		let capabilities = [omp_core::Str::new("env.net")];
+		let table = std::collections::BTreeMap::from([(
+			omp_core::Str::new("env.net"),
+			entries
+				.iter()
+				.map(|entry| omp_core::Str::new(entry))
+				.collect::<Vec<_>>(),
+		)]);
+		declared
+			.declare(&capabilities, &table)
+			.expect("the scope is a valid env.net declaration");
+		omp_ext::scope::ScopeGrants::from_declared(&declared)
+	}
+
+	/// Asserts that nothing connects to `listener` within a short window.
+	async fn never_connects(listener: &TcpListener) {
+		assert!(
+			time::timeout(Duration::from_millis(200), listener.accept())
+				.await
+				.is_err(),
+			"an out-of-scope endpoint received a connection"
+		);
+	}
+
+	/// ADR 0076 S2 proof, `net`: a declared endpoint is reached and an
+	/// undeclared one is refused before any connection to it is made.
+	#[tokio::test]
+	async fn a_scoped_endpoint_is_reached_and_an_undeclared_one_is_refused_before_connecting() {
+		let declared = TcpListener::bind(("127.0.0.1", 0))
+			.await
+			.expect("bind declared");
+		let undeclared = TcpListener::bind(("127.0.0.1", 0))
+			.await
+			.expect("bind undeclared");
+		let declared_port = declared.local_addr().expect("addr").port();
+		let undeclared_port = undeclared.local_addr().expect("addr").port();
+		let scopes = net_scope(&[format!("127.0.0.1:{declared_port}")]);
+		let _served = serve(declared, vec![OK.to_owned()]);
+
+		let response = HttpEgressHost::new()
+			.request(request_to(format!("http://127.0.0.1:{declared_port}/x")), None, &scopes)
+			.await
+			.expect("a declared endpoint is reached");
+		assert_eq!(response.status, 200);
+
+		let refused = HttpEgressHost::new()
+			.request(request_to(format!("http://127.0.0.1:{undeclared_port}/x")), None, &scopes)
+			.await
+			.expect_err("an undeclared endpoint is refused");
+		assert!(matches!(refused, HttpEgressError::OutOfScope(_)), "{refused:?}");
+		assert!(
+			refused
+				.to_string()
+				.contains(&format!("127.0.0.1:{undeclared_port}"))
+		);
+		never_connects(&undeclared).await;
+	}
+
+	/// ADR 0076 S2 proof, `net` on redirects: a redirect from a declared
+	/// endpoint into an undeclared one is refused at that hop, before it is
+	/// followed.
+	#[tokio::test]
+	async fn a_redirect_into_an_undeclared_endpoint_is_refused_at_that_hop() {
+		let declared = TcpListener::bind(("127.0.0.1", 0))
+			.await
+			.expect("bind declared");
+		let undeclared = TcpListener::bind(("127.0.0.1", 0))
+			.await
+			.expect("bind undeclared");
+		let declared_port = declared.local_addr().expect("addr").port();
+		let undeclared_port = undeclared.local_addr().expect("addr").port();
+		let scopes = net_scope(&[format!("127.0.0.1:{declared_port}")]);
+		let _first =
+			serve(declared, vec![redirect_to(&format!("http://127.0.0.1:{undeclared_port}/x"))]);
+
+		let refused = HttpEgressHost::new()
+			.request(request_to(format!("http://127.0.0.1:{declared_port}/start")), None, &scopes)
+			.await
+			.expect_err("the redirect hop is refused");
+		assert!(matches!(refused, HttpEgressError::OutOfScope(_)), "{refused:?}");
+		never_connects(&undeclared).await;
+	}
+
 	#[tokio::test]
 	async fn a_cross_origin_redirect_drops_credential_named_headers() {
 		let first = TcpListener::bind(("127.0.0.1", 0))
@@ -583,7 +682,11 @@ mod tests {
 		let heads = serve(second, vec![OK.to_owned()]);
 
 		let response = HttpEgressHost::new()
-			.request(request_to(format!("http://127.0.0.1:{first_port}/start")), None)
+			.request(
+				request_to(format!("http://127.0.0.1:{first_port}/start")),
+				None,
+				&omp_ext::scope::ScopeGrants::default(),
+			)
 			.await
 			.expect("redirected request");
 		assert_eq!(response.status, 200);
@@ -607,7 +710,11 @@ mod tests {
 		]);
 
 		let response = HttpEgressHost::new()
-			.request(request_to(format!("http://127.0.0.1:{port}/start")), None)
+			.request(
+				request_to(format!("http://127.0.0.1:{port}/start")),
+				None,
+				&omp_ext::scope::ScopeGrants::default(),
+			)
 			.await
 			.expect("redirected request");
 		assert_eq!(response.status, 200);

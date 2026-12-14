@@ -564,6 +564,9 @@ struct ConnectionState {
 	/// Host-held credential placement grants of the extension on this
 	/// connection; empty unless the connection is an extension host's own.
 	credential_grants: omp_ext::credential_grant::CredentialGrants,
+	/// Manifest-declared scopes narrowing this connection's grants (ADR 0076
+	/// S2).
+	scopes:            omp_ext::scope::ScopeGrants,
 	authority:         Arc<AuthorityTable>,
 	connection_owner:  u64,
 	quotas:            QuotaAccount,

@@ -38,10 +38,22 @@
 //! | `env.fs.read`, `env.doc.read` | workspace-relative globs naming what may be read |
 //! | `env.fs.write`, `env.doc.write` | workspace-relative globs naming what may be modified |
 //!
-//! Every other name stays a plain name and refuses a scope. This module only
-//! describes and validates scopes. Nothing here enforces one: an `exec` scope
-//! is authorization by program name and a `net` scope is a host list, and
-//! the environment side that checks them is a later slice.
+//! Every other name stays a plain name and refuses a scope.
+//!
+//! # Enforcement (ADR 0076 S2)
+//!
+//! [`ScopeGrants`] is what the environment holds for a host: the entries each
+//! scoped capability was narrowed to. It rides beside the plain-name grants and
+//! answers two questions for the DATA gate. [`ScopeGrants::check_url`] asks
+//! whether a request may reach a host and port; it is asked for the first URL
+//! and again for every redirect hop. [`ScopeGrants::check_script`] asks whether
+//! a script is one direct invocation of a program the scope names. An `exec`
+//! scope is authorization by program name and nothing stronger: it does not
+//! confine what the named program runs on its own (ADR 0076 item 8).
+//!
+//! A capability with no entry list in a [`ScopeGrants`] is unscoped, which is
+//! what every plain-name grant always meant, so a host that holds no scopes
+//! behaves exactly as before.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -151,8 +163,10 @@ impl ScopeKind {
 
 	const fn unscoped_text(self) -> &'static str {
 		match self {
-			Self::Program => "run any program",
-			Self::Host => "reach any host",
+			Self::Program => {
+				"run any program (unscoped: deprecated, scope it in [scopes]; ADR 0076 O2)"
+			},
+			Self::Host => "reach any host (unscoped: deprecated, scope it in [scopes]; ADR 0076 O2)",
 			Self::ReadGlob => "read any file in the workspace",
 			Self::WriteGlob => "modify any file in the workspace",
 		}
@@ -434,6 +448,168 @@ impl DeclaredCapabilities {
 	}
 }
 
+/// The entry lists a host's grants narrow capabilities to (ADR 0076 S2).
+///
+/// Built from the manifest ceiling. A capability absent here is unscoped and
+/// grants what its name always granted, so a host that holds no scopes behaves
+/// as it did before S2.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScopeGrants(BTreeMap<Str, BTreeSet<Str>>);
+
+/// A request the scope refuses. Its text says what was refused and never
+/// carries the URL's path or credentials.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ScopeRefusal {
+	/// The request's host and port are outside the `env.net` scope.
+	#[error("network endpoint {endpoint} is outside the granted env.net scope")]
+	Endpoint {
+		/// `host` or `host:port`, as the request names it.
+		endpoint: String,
+	},
+	/// The script is not one direct invocation of a granted program.
+	#[error("script is not a direct invocation of a program in the granted env.exec scope")]
+	Program,
+}
+
+const NET: &str = "env.net";
+const EXEC: &str = "env.exec";
+
+impl ScopeGrants {
+	/// The scopes a manifest declares: one entry list per scoped capability.
+	pub fn from_declared(declared: &DeclaredCapabilities) -> Self {
+		Self(
+			declared
+				.0
+				.iter()
+				.filter_map(|(capability, scope)| match scope {
+					CapabilityScope::Scoped(entries) => Some((capability.clone(), entries.clone())),
+					CapabilityScope::Unscoped => None,
+				})
+				.collect(),
+		)
+	}
+
+	/// Whether `capability` is narrowed to entries here.
+	pub fn is_scoped(&self, capability: &str) -> bool {
+		self.0.contains_key(capability)
+	}
+
+	/// Checks that a request to `url` may reach its host and port.
+	///
+	/// Without an `env.net` scope every endpoint is reachable, as before. With
+	/// one, a `host` entry covers that host on any port and a `host:port` entry
+	/// covers that port only. A URL whose port is unknown is refused, and so is
+	/// an IPv6 literal, which no entry can name.
+	///
+	/// # Errors
+	///
+	/// Returns [`ScopeRefusal::Endpoint`] when no entry covers the URL.
+	pub fn check_url(&self, url: &url::Url) -> Result<(), ScopeRefusal> {
+		let Some(entries) = self.0.get(NET) else {
+			return Ok(());
+		};
+		let host = url.host_str().unwrap_or_default();
+		let port = url.port_or_known_default();
+		let allowed = entries.iter().any(|entry| match entry.split_once(':') {
+			Some((entry_host, entry_port)) => {
+				entry_host == host
+					&& port.is_some_and(|port| entry_port.parse::<u16>().ok() == Some(port))
+			},
+			None => entry.as_str() == host && port.is_some(),
+		});
+		if allowed {
+			Ok(())
+		} else {
+			let endpoint = match port {
+				Some(port) => format!("{host}:{port}"),
+				None => host.to_owned(),
+			};
+			Err(ScopeRefusal::Endpoint { endpoint })
+		}
+	}
+
+	/// Checks that `script` is one direct invocation of a granted program.
+	///
+	/// This is authorization by program name and nothing stronger: the named
+	/// program may run whatever it likes (ADR 0076 item 8).
+	///
+	/// # Errors
+	///
+	/// Returns [`ScopeRefusal::Program`] when the script is not a direct
+	/// invocation or its program is not granted.
+	pub fn check_script(&self, script: &str) -> Result<(), ScopeRefusal> {
+		let Some(entries) = self.0.get(EXEC) else {
+			return Ok(());
+		};
+		match direct_program(script) {
+			Some(program)
+				if entries
+					.iter()
+					.any(|entry| entry.as_str() == program.as_str()) =>
+			{
+				Ok(())
+			},
+			_ => Err(ScopeRefusal::Program),
+		}
+	}
+}
+
+/// The program a script invokes, when the script is exactly one direct
+/// invocation.
+///
+/// A direct invocation is blank-separated words, each a run of bare-safe
+/// characters, single-quoted text, or double-quoted text with no expansion.
+/// Operators, redirections, substitutions, globs, comments, backslashes and
+/// newlines outside quotes make it something else, so it returns `None`.
+/// Single-quoted text may contain newlines, which the shell takes literally.
+pub fn direct_program(script: &str) -> Option<Str> {
+	let mut words = Vec::new();
+	let mut word: Option<String> = None;
+	let mut chars = script.chars();
+	while let Some(next) = chars.next() {
+		match next {
+			' ' | '\t' => {
+				if let Some(done) = word.take() {
+					words.push(done);
+				}
+			},
+			'\'' => {
+				let mut quoted = String::new();
+				loop {
+					match chars.next()? {
+						'\'' => break,
+						other => quoted.push(other),
+					}
+				}
+				word.get_or_insert_with(String::new).push_str(&quoted);
+			},
+			'"' => {
+				let mut quoted = String::new();
+				loop {
+					match chars.next()? {
+						'"' => break,
+						'$' | '`' | '\\' | '!' => return None,
+						other => quoted.push(other),
+					}
+				}
+				word.get_or_insert_with(String::new).push_str(&quoted);
+			},
+			c if is_bare(c) => word.get_or_insert_with(String::new).push(c),
+			_ => return None,
+		}
+	}
+	if let Some(done) = word.take() {
+		words.push(done);
+	}
+	words.into_iter().next().map(Str::from)
+}
+
+/// Characters a shell passes through unchanged outside quotes.
+const fn is_bare(c: char) -> bool {
+	c.is_ascii_alphanumeric()
+		|| matches!(c, '.' | '_' | '/' | '-' | '+' | ',' | ':' | '@' | '%' | '=')
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -679,7 +855,11 @@ mod tests {
 				ConsentTier::Scoped,
 				"modify files matching: `docs/**`".to_owned()
 			),
-			("env.net".to_owned(), ConsentTier::Unscoped, "reach any host".to_owned()),
+			(
+				"env.net".to_owned(),
+				ConsentTier::Unscoped,
+				"reach any host (unscoped: deprecated, scope it in [scopes]; ADR 0076 O2)".to_owned()
+			),
 		]);
 	}
 
@@ -689,6 +869,119 @@ mod tests {
 		let scoped = declared(&["env.exec"], &[("env.exec", &["git"])]).consent_lines();
 		assert_ne!(unscoped[0].tier, scoped[0].tier);
 		assert_ne!(unscoped[0].text, scoped[0].text);
-		assert_eq!(unscoped[0].text, "run any program");
+		assert_eq!(
+			unscoped[0].text,
+			"run any program (unscoped: deprecated, scope it in [scopes]; ADR 0076 O2)"
+		);
+	}
+
+	fn url(text: &str) -> url::Url {
+		url::Url::parse(text).expect("a valid URL")
+	}
+
+	#[test]
+	fn an_unscoped_net_grant_reaches_every_endpoint() {
+		let grants = ScopeGrants::from_declared(&declared(&["env.net"], &[]));
+		assert!(!grants.is_scoped("env.net"));
+		assert!(grants.check_url(&url("https://evil.example/")).is_ok());
+	}
+
+	#[test]
+	fn a_host_entry_covers_any_port_and_a_host_port_entry_covers_that_port_only() {
+		let grants = ScopeGrants::from_declared(&declared(&["env.net"], &[("env.net", &[
+			"api.github.com",
+			"127.0.0.1:8443",
+		])]));
+		assert!(grants.is_scoped("env.net"));
+		assert!(
+			grants
+				.check_url(&url("https://api.github.com/repos"))
+				.is_ok()
+		);
+		assert!(
+			grants
+				.check_url(&url("http://api.github.com:8080/"))
+				.is_ok()
+		);
+		assert!(grants.check_url(&url("https://127.0.0.1:8443/x")).is_ok());
+		assert_eq!(
+			grants.check_url(&url("https://127.0.0.1:9443/x")),
+			Err(ScopeRefusal::Endpoint { endpoint: "127.0.0.1:9443".to_owned() })
+		);
+		for refused in [
+			"https://evil.example/",
+			"https://api.github.com.evil.example/",
+			"https://[::1]:8443/",
+			"mailto:someone@api.github.com",
+		] {
+			assert!(grants.check_url(&url(refused)).is_err(), "{refused}");
+		}
+	}
+
+	#[test]
+	fn a_net_refusal_names_the_endpoint_and_nothing_of_the_path_or_credentials() {
+		let grants = ScopeGrants::from_declared(&declared(&["env.net"], &[("env.net", &[
+			"api.github.com:443",
+		])]));
+		let refusal = grants
+			.check_url(&url("https://user:pw@evil.example/secret/path?token=x"))
+			.expect_err("the host is not granted");
+		let text = refusal.to_string();
+		assert!(text.contains("evil.example:443"), "{text}");
+		for leaked in ["secret", "token", "pw", "user"] {
+			assert!(!text.contains(leaked), "{text}");
+		}
+	}
+
+	#[test]
+	fn a_scoped_exec_grant_allows_only_direct_invocations_of_its_programs() {
+		let grants =
+			ScopeGrants::from_declared(&declared(&["env.exec"], &[("env.exec", &["git", "gh"])]));
+		for script in [
+			"git diff --no-ext-diff --unified=80 'main'...'head' --",
+			"git status",
+			"'git' status",
+			"gh pr comment 'pr' --body 'line one\nline two'",
+			"gh pr comment 'pr' --body 'it'\"'\"'s'",
+			"git log --format=%H",
+		] {
+			assert!(grants.check_script(script).is_ok(), "{script}");
+		}
+		for script in [
+			"",
+			"   ",
+			"npm install",
+			"gitx status",
+			"/usr/bin/git status",
+			"git status; rm -rf x",
+			"git status && rm x",
+			"git status | sh",
+			"git status > out",
+			"git $(id)",
+			"git `id`",
+			"git \"$HOME\"",
+			"git *",
+			"git status # x",
+			"git status\nrm x",
+			"FOO=1 git status",
+			"git 'unterminated",
+			"git \"unterminated",
+			"git \\x",
+			"git ~",
+			"git status ! x",
+		] {
+			assert_eq!(grants.check_script(script), Err(ScopeRefusal::Program), "{script:?}");
+		}
+	}
+
+	#[test]
+	fn an_unscoped_exec_grant_runs_any_script_and_the_program_is_the_first_word() {
+		let unscoped = ScopeGrants::from_declared(&declared(&["env.exec"], &[]));
+		assert!(unscoped.check_script("npm install && rm -rf x").is_ok());
+		assert_eq!(
+			direct_program("gh pr 'x y'").map(|program| program.to_string()),
+			Some("gh".to_owned())
+		);
+		assert_eq!(direct_program("npm install; x"), None);
 	}
 }

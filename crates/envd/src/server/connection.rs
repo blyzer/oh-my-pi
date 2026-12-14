@@ -345,6 +345,7 @@ impl ConnectionState {
 			reflection: None,
 			host: policy.host.clone(),
 			credential_grants: policy.credential_grants.clone(),
+			scopes: policy.scopes.clone(),
 			authority,
 			connection_owner,
 			quotas,

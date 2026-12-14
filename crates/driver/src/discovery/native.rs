@@ -154,6 +154,7 @@ pub(crate) fn withhold_control_grants(specs: &mut [ExtHostSpec]) {
 	for spec in specs {
 		spec.control_grants.clear();
 		spec.credential_grants = CredentialGrants::default();
+		spec.scopes = omp_ext::scope::ScopeGrants::default();
 	}
 }
 
@@ -840,6 +841,9 @@ fn lower_manifest(
 	spec.data_grants = data_grants;
 	spec.control_grants = control_grants;
 	spec.credential_grants = credential_grants;
+	// ADR 0076 S2: the manifest is the ceiling, so its scopes narrow the grants
+	// above.
+	spec.scopes = omp_ext::scope::ScopeGrants::from_declared(&projection.declared);
 	spec.python_site = Some(python_site);
 	spec.entry_path = Some(entry_path);
 	spec.settings = settings;

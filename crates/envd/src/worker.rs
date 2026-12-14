@@ -187,6 +187,10 @@ pub struct ExtHostSpec {
 	/// admission from the operator grant record and never from the manifest.
 	/// They reach the DATA connection only; they place nothing by themselves.
 	pub credential_grants: omp_ext::credential_grant::CredentialGrants,
+	/// Manifest-declared scopes narrowing `data_grants` (ADR 0076 S2). Native
+	/// admission sets them from the manifest; a spec the caller supplies carries
+	/// none, so the default is unscoped, as before S2.
+	pub scopes:            omp_ext::scope::ScopeGrants,
 	/// Optional site-packages directory passed through as `OMP_PY_SITE`.
 	pub python_site:       Option<PathBuf>,
 	/// Exact entry file preloaded under the manifest module name.
@@ -213,6 +217,7 @@ impl ExtHostSpec {
 			data_grants: Grants::default(),
 			control_grants: BTreeSet::new(),
 			credential_grants: omp_ext::credential_grant::CredentialGrants::default(),
+			scopes: omp_ext::scope::ScopeGrants::default(),
 			python_site: None,
 			entry_path: None,
 			data_socket: None,
