@@ -32,6 +32,7 @@ Per D13 and O6 ("if the spike fails, drop the Director engagement; the gate is c
 - **No Director engagement.** R4 and its tests (`continues_while_not_done`, `stops_at_plateau`, `stops_at_round_cap`, `yields_to_queued_user_input`) are not built.
 - **D13 fallback, which ships.** The `__evalgate__` op returns `done` in its result, the `evalgate` prompt mode tells the model to stop when `done` is true, and ratchet works without any continuation loop.
 - **Reopen condition.** R4 can be reconsidered only after a host-side bridge-to-session write seam exists and a new spike shows the Director reads that entry.
+- **What NO-GO does not rule out.** It rules out one design: a bridge handler writing into the session journal. It does not rule out a future host sidecar seam, a host-owned side channel that records typed gate results and that the Director reads without a write into the session. The write-side trace covers only the paths that exist today and does not cost a sidecar. Any such design needs its own ADR amendment and spike.
 
 ## Gate results
 
@@ -50,6 +51,7 @@ Remote run: BuildBuddy, `just remote remote-plain-spike omp-agent` (nextest `bin
 
 ## Method and limits
 
-- The Director under test (`GateLoop`) is local to the test file and is not registered in the standard set. It mirrors `autoresearch` (same `pending_user_input` check, same `observe_turn`/`evaluate` shape, same DOM-read helpers).
+- The Director under test (`GateLoop`) is local to the test file and is not registered in the standard set. It mirrors `autoresearch`'s `evaluate` and its `pending_user_input` check, and uses the same DOM-read helpers. It has no `observe_turn`: it reads the latest entry inside `evaluate` and carries its counters in `state()`.
 - The entry is read from a settled `eval` call's `result`, as `force_tool` reads its `yield` outcome. The harness builds that DOM shape. The spike does not run a real eval cell or a real `__evalgate__` round.
+- **The entry shape is synthetic.** The spike's `gate()` helper returns `{"value":{"evalgate":{"flow","round","decision","done"}}}`. The real `__evalgate__` gate result (`crates/driver/src/evalgate_host.rs:928-937`) is `{variant, decision, reason, plateau, done, outcome}`: it has no `flow` or `round` field and no `evalgate` wrapper. The read-side passes show the reader works on this synthetic shape, not on the real result. A reopened R4 must re-derive the reader against the real result or against a new host-written entry.
 - Harness bug found and fixed in the spike (not a Director defect): the round-cap test read `rounds` after `Done` had popped the Director. The check now runs before the cap turn (commit `74ac1b9c03`).
