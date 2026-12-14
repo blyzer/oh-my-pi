@@ -274,3 +274,48 @@ const fn looseness(scope: ApprovalScope) -> u8 {
 		ApprovalScope::Yolo => 2,
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use omp_core::Str;
+	use omp_journal::runlog::{PhaseDispatch, RunRecord};
+	use omp_review::{
+		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
+	};
+
+	use super::{CancelledAt, classify_cancel};
+
+	/// An attempt with no posture, so it may have written.
+	fn dispatch() -> RunRecord {
+		RunRecord::Dispatch(PhaseDispatch {
+			phase:    Str::new_static("build"),
+			attempt:  1,
+			inputs:   Vec::new(),
+			executor: Str::new_static("native"),
+			posture:  Str::new_static(""),
+			effects:  Vec::new(),
+		})
+	}
+
+	fn review() -> RunRecord {
+		let revision = Revision::parse(&"c".repeat(40)).expect("revision");
+		RunRecord::Review(ReviewEvent::DispositionDecided(DispositionDecided {
+			session:  ReviewSessionId::from("S-1"),
+			binding:  ReviewBinding { baseline: revision.clone(), candidate: revision },
+			decision: ReviewDecision::Revise,
+		}))
+	}
+
+	/// A review record a resume appends is not a settle: the attempt it followed
+	/// stays interrupted, and a review record alone leaves no phase dispatched
+	/// (ADR 0082 S3).
+	#[test]
+	fn a_review_record_appended_by_a_resume_is_not_a_settle() {
+		assert_eq!(classify_cancel(&[dispatch(), review()]), CancelledAt::Interrupted {
+			phase:            Str::new_static("build"),
+			attempt:          1,
+			may_have_effects: true,
+		});
+		assert_eq!(classify_cancel(&[review()]), CancelledAt::BeforeAnyPhase);
+	}
+}

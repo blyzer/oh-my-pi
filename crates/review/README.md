@@ -1,7 +1,7 @@
 # omp-review
 
-Shared contract for review findings, review sessions and review coverage
-(ADR 0082 S1 and S2).
+Shared contract for review findings, review sessions, review coverage and
+the review events a run journal records (ADR 0082 S1 to S3).
 
 ## What is in it
 
@@ -23,6 +23,11 @@ Shared contract for review findings, review sessions and review coverage
   reason is required), `Waived`, `Obsolete` or `VerifiedResolved`.
   `FindingState::set_by` says who sets each one. The table of legal moves
   between states is not here; it belongs to the lifecycle-operations slice.
+- **Events.** `ReviewEvent` is one fact a session writes to a run journal:
+  `SessionOpened`, `FindingRecorded`, `FindingTransitioned`, `CoverageRecorded`,
+  `DispositionDecided` or `SessionClosed`. Each payload names its session and,
+  after `SessionOpened`, the `ReviewBinding` of the two revisions it was recorded
+  against. The payload shapes are frozen at revision 1.
 - **Unknown.** `Recorded<T>` is `Known` or `Unknown` and has no default. A field
   that a historical `review@1` record lacks stays `Unknown` on read; it is never
   filled with `Open`, an empty coverage or an agent source.
@@ -34,8 +39,9 @@ reads no clock, and it holds no credentials. It names no vendor and no
 provider. Each type has one owned definition that serializes both ways, so a
 child agent, a tool, a journal record and a judge read the same shape.
 
-It records no journal kinds, folds no events and changes no device wire; those
-are later slices. Severity names (critical, high, medium, low) live in the
+It names no journal kind and folds no events, and it changes no device wire.
+The kind names and the encoding of each event live in `omp-journal`; the fold
+and the device payload are later slices. Severity names (critical, high, medium, low) live in the
 adapter that maps them to P0 to P3, not here. The `ReviewDecision` value is
 unrelated to the permission `ApprovalDecision` and does not convert to it.
 

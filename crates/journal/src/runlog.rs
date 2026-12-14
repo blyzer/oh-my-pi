@@ -1,4 +1,5 @@
-//! The record vocabulary and writer of an ADW run journal (ADR 0051 S1 to S3).
+//! The record vocabulary and writer of an ADW run journal (ADR 0051 S1 to S3,
+//! and the review records of ADR 0082 S3).
 //!
 //! A run journal is a normal journal file whose vocabulary is widened with the
 //! [`vocabulary`] kinds. The first record is always [`RunStart`]; every later
@@ -8,6 +9,7 @@
 use std::path::Path;
 
 use omp_core::{Str, hash32::Hasher};
+use omp_review::ReviewEvent;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -29,6 +31,18 @@ pub const PHASE_UNCERTAIN: &str = "adw.phase.uncertain";
 pub const RUN_HALT: &str = "adw.run.halt";
 /// `adw.run.done@1`: the run reached a terminal outcome.
 pub const RUN_DONE: &str = "adw.run.done";
+/// `review.session.opened@1`: a review session began (ADR 0082 S3).
+pub const REVIEW_SESSION_OPENED: &str = "review.session.opened";
+/// `review.finding.recorded@1`: a reviewer raised a finding.
+pub const REVIEW_FINDING_RECORDED: &str = "review.finding.recorded";
+/// `review.finding.transitioned@1`: a finding changed lifecycle state.
+pub const REVIEW_FINDING_TRANSITIONED: &str = "review.finding.transitioned";
+/// `review.coverage.recorded@1`: one file's review coverage was recorded.
+pub const REVIEW_COVERAGE_RECORDED: &str = "review.coverage.recorded";
+/// `review.disposition.decided@1`: a review decision was recorded.
+pub const REVIEW_DISPOSITION_DECIDED: &str = "review.disposition.decided";
+/// `review.session.closed@1`: a review session ended.
+pub const REVIEW_SESSION_CLOSED: &str = "review.session.closed";
 
 /// The kinds a run journal registers.
 ///
@@ -38,13 +52,26 @@ pub const RUN_DONE: &str = "adw.run.done";
 /// set.
 #[must_use]
 pub fn vocabulary() -> Vocabulary {
-	[RUN_START, PHASE_DISPATCH, PHASE_SETTLE, PHASE_UNCERTAIN, RUN_HALT, RUN_DONE]
-		.into_iter()
-		.fold(Vocabulary::builtin(), |vocabulary, name| {
-			vocabulary
-				.with(Kind::new(name, 1).expect("constant run kind names are valid"))
-				.expect("run kinds are outside the closed set")
-		})
+	[
+		RUN_START,
+		PHASE_DISPATCH,
+		PHASE_SETTLE,
+		PHASE_UNCERTAIN,
+		RUN_HALT,
+		RUN_DONE,
+		REVIEW_SESSION_OPENED,
+		REVIEW_FINDING_RECORDED,
+		REVIEW_FINDING_TRANSITIONED,
+		REVIEW_COVERAGE_RECORDED,
+		REVIEW_DISPOSITION_DECIDED,
+		REVIEW_SESSION_CLOSED,
+	]
+	.into_iter()
+	.fold(Vocabulary::builtin(), |vocabulary, name| {
+		vocabulary
+			.with(Kind::new(name, 1).expect("constant run kind names are valid"))
+			.expect("run kinds are outside the closed set")
+	})
 }
 
 /// Payload of `adw.run.start@1`.
@@ -203,7 +230,9 @@ pub struct RunDone {
 }
 
 /// One record of a run journal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Not `Eq`: [`ReviewEvent`] holds a finding whose confidence is a float.
+#[derive(Clone, Debug, PartialEq)]
 pub enum RunRecord {
 	/// The run began.
 	Start(RunStart),
@@ -217,6 +246,8 @@ pub enum RunRecord {
 	Halt(RunHalt),
 	/// The run reached a terminal outcome.
 	Done(RunDone),
+	/// A review session recorded a fact (ADR 0082 S3). It never ends the run.
+	Review(ReviewEvent),
 }
 
 impl RunRecord {
@@ -233,6 +264,7 @@ impl RunRecord {
 			Self::Uncertain(payload) => (PHASE_UNCERTAIN, serde_json::to_string(payload)?),
 			Self::Halt(payload) => (RUN_HALT, serde_json::to_string(payload)?),
 			Self::Done(payload) => (RUN_DONE, serde_json::to_string(payload)?),
+			Self::Review(event) => encode_review(event)?,
 		};
 		Ok((Kind::new(name, 1)?, Str::new(json)))
 	}
@@ -252,6 +284,24 @@ impl RunRecord {
 			PHASE_UNCERTAIN => Self::Uncertain(serde_json::from_str(data)?),
 			RUN_HALT => Self::Halt(serde_json::from_str(data)?),
 			RUN_DONE => Self::Done(serde_json::from_str(data)?),
+			REVIEW_SESSION_OPENED => {
+				Self::Review(ReviewEvent::SessionOpened(serde_json::from_str(data)?))
+			},
+			REVIEW_FINDING_RECORDED => {
+				Self::Review(ReviewEvent::FindingRecorded(serde_json::from_str(data)?))
+			},
+			REVIEW_FINDING_TRANSITIONED => {
+				Self::Review(ReviewEvent::FindingTransitioned(serde_json::from_str(data)?))
+			},
+			REVIEW_COVERAGE_RECORDED => {
+				Self::Review(ReviewEvent::CoverageRecorded(serde_json::from_str(data)?))
+			},
+			REVIEW_DISPOSITION_DECIDED => {
+				Self::Review(ReviewEvent::DispositionDecided(serde_json::from_str(data)?))
+			},
+			REVIEW_SESSION_CLOSED => {
+				Self::Review(ReviewEvent::SessionClosed(serde_json::from_str(data)?))
+			},
 			_ => return Err(RunLogError::UnexpectedKind { kind: entry.kind.clone() }),
 		})
 	}
@@ -264,6 +314,30 @@ impl RunRecord {
 	pub const fn is_terminal(&self) -> bool {
 		matches!(self, Self::Done(_))
 	}
+}
+
+/// The kind name and JSON payload of one review event.
+fn encode_review(event: &ReviewEvent) -> Result<(&'static str, String), serde_json::Error> {
+	Ok(match event {
+		ReviewEvent::SessionOpened(payload) => {
+			(REVIEW_SESSION_OPENED, serde_json::to_string(payload)?)
+		},
+		ReviewEvent::FindingRecorded(payload) => {
+			(REVIEW_FINDING_RECORDED, serde_json::to_string(payload)?)
+		},
+		ReviewEvent::FindingTransitioned(payload) => {
+			(REVIEW_FINDING_TRANSITIONED, serde_json::to_string(payload)?)
+		},
+		ReviewEvent::CoverageRecorded(payload) => {
+			(REVIEW_COVERAGE_RECORDED, serde_json::to_string(payload)?)
+		},
+		ReviewEvent::DispositionDecided(payload) => {
+			(REVIEW_DISPOSITION_DECIDED, serde_json::to_string(payload)?)
+		},
+		ReviewEvent::SessionClosed(payload) => {
+			(REVIEW_SESSION_CLOSED, serde_json::to_string(payload)?)
+		},
+	})
 }
 
 /// Why a run journal could not be created, read or extended.

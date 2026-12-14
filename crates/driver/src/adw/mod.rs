@@ -309,7 +309,8 @@ pub fn records_to_replay_events(records: &[RunRecord]) -> Vec<ReplayEvent> {
 			RunRecord::Start(_)
 			| RunRecord::Uncertain(_)
 			| RunRecord::Halt(_)
-			| RunRecord::Done(_) => {},
+			| RunRecord::Done(_)
+			| RunRecord::Review(_) => {},
 		}
 	}
 	events
@@ -643,6 +644,9 @@ mod tests {
 
 	use omp_adw::{ApprovalScope, NetworkScope, WriteScope};
 	use omp_ext::workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR};
+	use omp_review::{
+		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
+	};
 
 	use super::*;
 
@@ -963,6 +967,7 @@ mod tests {
 				RunRecord::Uncertain(_) => "uncertain",
 				RunRecord::Halt(_) => "halt",
 				RunRecord::Done(_) => "done",
+				RunRecord::Review(_) => "review",
 			})
 			.collect();
 		assert_eq!(kinds, ["start", "dispatch", "settle", "dispatch", "settle", "done"]);
@@ -1512,8 +1517,30 @@ depends_on = ["build"]
 				RunRecord::Uncertain(_) => "uncertain",
 				RunRecord::Halt(_) => "halt",
 				RunRecord::Done(_) => "done",
+				RunRecord::Review(_) => "review",
 			})
 			.collect()
+	}
+
+	/// A review record between a dispatch and its settle is not a phase
+	/// transition, so the replay events are the same with or without it (ADR
+	/// 0082 S3).
+	#[test]
+	fn review_records_do_not_disturb_phase_replay() {
+		let binding = ReviewBinding {
+			baseline:  Revision::parse(&"a".repeat(40)).expect("revision"),
+			candidate: Revision::parse(&"b".repeat(40)).expect("revision"),
+		};
+		let review = RunRecord::Review(ReviewEvent::DispositionDecided(DispositionDecided {
+			session: ReviewSessionId::from("S-1"),
+			binding,
+			decision: ReviewDecision::Revise,
+		}));
+		let plain = [dispatch("build", UNCONFINED), settle("build")];
+		let with_review = [dispatch("build", UNCONFINED), review, settle("build")];
+		let events = records_to_replay_events(&plain);
+		assert_eq!(events.len(), 2);
+		assert_eq!(records_to_replay_events(&with_review), events);
 	}
 
 	#[tokio::test]
