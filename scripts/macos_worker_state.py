@@ -107,6 +107,8 @@ def key(paths):
 
 
 STALE_PREFIXES = ("target-", "python-")
+# Keys kept per kind: the current key plus the most recently used other key.
+WORKER_CACHE_KEEP = 2
 
 
 def warn(message):
@@ -124,32 +126,62 @@ def tree_bytes(path):
     return total
 
 
-def evict_stale(state, keep):
-    """Delete this host's superseded keyed caches; failures are warnings.
+def sweep_trash(state):
+    """Delete `.trash-*` directories a crashed eviction left behind; failures are warnings."""
+    try:
+        entries = sorted(state.iterdir())
+    except OSError as error:
+        warn(f"cannot list worker cache for trash sweep: {error}")
+        return
+    for entry in entries:
+        if not entry.name.startswith(".trash-"):
+            continue
+        try:
+            if stat.S_ISDIR(entry.lstat().st_mode):
+                shutil.rmtree(entry)
+        except OSError as error:
+            warn(f"could not sweep worker cache trash {entry.name}: {error}")
 
-    Runs inside the guard's physical-host lock. Only direct, non-symlink children
-    of `state` named target-* or python-* whose name is not in `keep` are
-    candidates. Each is renamed to a .trash-* name before deletion, so a crash
-    never leaves a half-deleted directory under a live name.
+
+def evict_stale(state, current):
+    """Delete this host's older keyed caches; failures are warnings.
+
+    Runs inside the guard's physical-host lock. First sweeps leftover .trash-*
+    directories. Then, separately for target-* and python-* keys, keeps the
+    names in `current` and, with them, the most recently used other keys, so that
+    WORKER_CACHE_KEEP keys of that kind survive; others are ranked by directory
+    mtime. Only direct, non-symlink children of `state` are candidates. Each is
+    renamed to a .trash-* name before deletion, so a crash never leaves a
+    half-deleted directory under a live name.
     """
+    sweep_trash(state)
     try:
         entries = sorted(state.iterdir())
     except OSError as error:
         warn(f"cannot list worker cache for eviction: {error}")
         return
-    for entry in entries:
-        if entry.name in keep or not entry.name.startswith(STALE_PREFIXES):
-            continue
-        try:
-            if not stat.S_ISDIR(entry.lstat().st_mode):
+    for prefix in STALE_PREFIXES:
+        others = []
+        for entry in entries:
+            if entry.name in current or not entry.name.startswith(prefix):
                 continue
-            size = tree_bytes(entry)
-            trash = state / f".trash-{os.getpid()}-{entry.name}"
-            os.rename(entry, trash)
-            shutil.rmtree(trash)
-            print(f"evicted stale worker cache {entry.name} ({size} bytes)", file=sys.stderr)
-        except OSError as error:
-            warn(f"could not evict stale worker cache {entry.name}: {error}")
+            try:
+                info = entry.lstat()
+            except OSError as error:
+                warn(f"could not inspect worker cache {entry.name}: {error}")
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                others.append((info.st_mtime_ns, entry.name, entry))
+        others.sort(reverse=True)
+        for _, _, entry in others[WORKER_CACHE_KEEP - 1:]:
+            try:
+                size = tree_bytes(entry)
+                trash = state / f".trash-{os.getpid()}-{entry.name}"
+                os.rename(entry, trash)
+                shutil.rmtree(trash)
+                print(f"evicted stale worker cache {entry.name} ({size} bytes)", file=sys.stderr)
+            except OSError as error:
+                warn(f"could not evict stale worker cache {entry.name}: {error}")
 
 
 def prepare(env=None, run=subprocess.run):
@@ -185,6 +217,9 @@ def prepare(env=None, run=subprocess.run):
         python_state = directory(state / ("python-" + python_key))
         target = directory(state / ("target-" + target_key))
         env["CARGO_TARGET_DIR"] = str(target)
+        # Make recency real: the keys this run uses rank newest for the next eviction.
+        for current in (python_state, target):
+            os.utime(current)
         evict_stale(state, {python_state.name, target.name})
         vendor = Path("vendor")
         if vendor.is_symlink():

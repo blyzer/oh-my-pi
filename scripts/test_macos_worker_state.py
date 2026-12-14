@@ -225,12 +225,14 @@ class StateTests(unittest.TestCase):
             disk.return_value.free = 100 * 1024**3
             return state.prepare(env, run)
 
-    def _stale_dir(self, path):
+    def _stale_dir(self, path, mtime=None):
         (path / "payload").mkdir(parents=True)
         (path / "payload" / "blob").write_bytes(b"x" * 10)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
         return path
 
-    def test_self_hosted_eviction_keeps_current_key_and_removes_stale_keys(self):
+    def test_self_hosted_eviction_keeps_current_key_and_newest_other_key_per_kind(self):
         def body(home):
             state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
             first = self._self_hosted_prepare(home)
@@ -238,19 +240,70 @@ class StateTests(unittest.TestCase):
             # The python key hashes different inputs than the target key: take the one it created.
             (current_python,) = list(state_dir.glob("python-*"))
             self.assertTrue(current_python.is_dir())
-            stale_target = self._stale_dir(state_dir / ("target-" + "0" * 64))
-            stale_python = self._stale_dir(state_dir / ("python-" + "1" * 64))
+            stale_targets = [self._stale_dir(state_dir / ("target-" + digit * 64), mtime=mtime)
+                             for digit, mtime in (("0", 3000), ("1", 2000), ("2", 1000))]
+            stale_pythons = [self._stale_dir(state_dir / ("python-" + digit * 64), mtime=mtime)
+                             for digit, mtime in (("3", 3000), ("4", 2000), ("5", 1000))]
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 self._self_hosted_prepare(home)
+            self.assertEqual(state.WORKER_CACHE_KEEP, 2)
             self.assertTrue(current_target.is_dir())
             self.assertTrue(current_python.is_dir())
-            self.assertFalse(stale_target.exists())
-            self.assertFalse(stale_python.exists())
+            # Two per kind: the current key plus the newest other key of that kind.
+            self.assertTrue(stale_targets[0].is_dir())
+            self.assertTrue(stale_pythons[0].is_dir())
+            self.assertFalse(stale_targets[1].exists())
+            self.assertFalse(stale_targets[2].exists())
+            self.assertFalse(stale_pythons[1].exists())
+            self.assertFalse(stale_pythons[2].exists())
             self.assertFalse(any(state_dir.glob(".trash-*")))
-            self.assertIn("evicted stale worker cache target-" + "0" * 64, stderr.getvalue())
-            self.assertIn("evicted stale worker cache python-" + "1" * 64, stderr.getvalue())
+            self.assertIn("evicted stale worker cache target-" + "2" * 64, stderr.getvalue())
+            self.assertIn("evicted stale worker cache python-" + "5" * 64, stderr.getvalue())
+            self.assertNotIn("target-" + "0" * 64, stderr.getvalue())
+            self.assertNotIn("python-" + "3" * 64, stderr.getvalue())
             self.assertIn("bytes", stderr.getvalue())
+        self._with_worker_home(body)
+
+    def test_self_hosted_eviction_ranks_other_keys_by_mtime_not_name(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            # Name order is the reverse of mtime order: the lexically largest key is the oldest.
+            newest = self._stale_dir(state_dir / ("target-" + "0" * 64), mtime=2000)
+            middle = self._stale_dir(state_dir / ("target-" + "7" * 64), mtime=1500)
+            oldest = self._stale_dir(state_dir / ("target-" + "f" * 64), mtime=1000)
+            self._self_hosted_prepare(home)
+            self.assertTrue(newest.is_dir())
+            self.assertFalse(middle.exists())
+            self.assertFalse(oldest.exists())
+        self._with_worker_home(body)
+
+    def test_self_hosted_eviction_sweeps_leftover_trash_dirs(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            leftover = self._stale_dir(state_dir / (".trash-4242-target-" + "9" * 64))
+            notes = state_dir / "notes.txt"
+            notes.write_text("keep")
+            self._self_hosted_prepare(home)
+            self.assertFalse(leftover.exists())
+            self.assertFalse(any(state_dir.glob(".trash-*")))
+            self.assertEqual(notes.read_text(), "keep")
+        self._with_worker_home(body)
+
+    def test_trash_sweep_failure_is_only_a_warning(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            leftover = self._stale_dir(state_dir / (".trash-4242-python-" + "8" * 64))
+            stderr = io.StringIO()
+            with patch.object(state.shutil, "rmtree", side_effect=OSError("device busy")), contextlib.redirect_stderr(stderr):
+                env = self._self_hosted_prepare(home)
+            self.assertIn("CARGO_TARGET_DIR", env)
+            self.assertTrue(leftover.is_dir())
+            self.assertIn("could not sweep worker cache trash .trash-4242-python-" + "8" * 64, stderr.getvalue())
+            self.assertIn("device busy", stderr.getvalue())
         self._with_worker_home(body)
 
     def test_self_hosted_eviction_leaves_other_hosts_and_lock_untouched(self):
@@ -296,7 +349,8 @@ class StateTests(unittest.TestCase):
         def body(home):
             state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
             self._self_hosted_prepare(home)
-            stale = self._stale_dir(state_dir / ("target-" + "3" * 64))
+            stale = self._stale_dir(state_dir / ("target-" + "3" * 64), mtime=1000)
+            self._stale_dir(state_dir / ("target-" + "4" * 64), mtime=2000)
             stderr = io.StringIO()
             with patch.object(state.shutil, "rmtree", side_effect=OSError("device busy")), contextlib.redirect_stderr(stderr):
                 env = self._self_hosted_prepare(home)
@@ -304,6 +358,10 @@ class StateTests(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertIn("could not evict stale worker cache target-" + "3" * 64, stderr.getvalue())
             self.assertIn("device busy", stderr.getvalue())
+            # The failed deletion left its .trash-* behind; the next eviction sweeps it.
+            self.assertEqual(len(list(state_dir.glob(".trash-*"))), 1)
+            self._self_hosted_prepare(home)
+            self.assertFalse(any(state_dir.glob(".trash-*")))
         self._with_worker_home(body)
 
     def test_directory_refuses_shared_permissions(self):
