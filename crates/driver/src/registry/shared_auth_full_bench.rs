@@ -102,6 +102,8 @@ struct Mock {
 	/// written.
 	first_byte:      Mutex<BTreeMap<usize, Instant>>,
 	last_request:    Mutex<Option<Instant>>,
+	/// Method and path of requests the mock did not route, first few only.
+	unmatched:       Mutex<Vec<String>>,
 }
 
 impl Mock {
@@ -119,6 +121,7 @@ impl Mock {
 			spawn_at: Mutex::new(None),
 			first_byte: Mutex::new(BTreeMap::new()),
 			last_request: Mutex::new(None),
+			unmatched: Mutex::new(Vec::new()),
 		}
 	}
 
@@ -133,6 +136,7 @@ impl Mock {
 			"unauthorized_requests": self.unauthorized.load(Ordering::SeqCst),
 			"parent_chat_requests": self.parent_requests.load(Ordering::SeqCst),
 			"children_first_bytes": self.first_byte.lock().len(),
+			"unmatched": *self.unmatched.lock(),
 		})
 	}
 }
@@ -393,6 +397,11 @@ async fn respond(stream: &mut TcpStream, mock: &Mock, request: &Request) -> bool
 		mock.chat.fetch_add(1, Ordering::SeqCst);
 		chat(stream, mock, request).await
 	} else {
+		let mut unmatched = mock.unmatched.lock();
+		if unmatched.len() < 8 {
+			unmatched.push(format!("{} {}", request.method, request.path));
+		}
+		drop(unmatched);
 		write_plain(stream, "404 Not Found", "{}").await
 	};
 	result.is_ok() && keep_alive
@@ -609,7 +618,7 @@ async fn measure(shared_on: bool, children: usize, scratch: &Path) -> Json {
 		agent.join("models.yml"),
 		format!(
 			"providers:\n  easycliproxy:\n    baseUrl: http://127.0.0.1:{port}/v1\n    apiKey: \
-			 {API_KEY}\n    discovery:\n      type: openai-models-list\n"
+			 {API_KEY}\n    api: openai-completions\n    discovery:\n      type: openai-models-list\n"
 		),
 	)
 	.expect("v1 models.yml");
