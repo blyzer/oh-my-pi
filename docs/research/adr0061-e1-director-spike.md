@@ -1,20 +1,37 @@
-# ADR 0061 E1: Director spike result and verdict
+# ADR 0061 E1: Director spike result, verdict and R4 design
 
 Date: 2026-12-14. Branch `spike/adr0061-e1-director` from `omp2` at `ca74191936`.
-Decision record: [ADR 0061](../adr/0061-ratchet-policy.md), D13 and O6. Test file: `crates/agent/tests/directors/evalgate_spike.rs` (test-only, no product code).
+Decision record: [ADR 0061](../adr/0061-ratchet-policy.md), E1 (acceptance), D13 and O6. Test file: `crates/agent/tests/directors/evalgate_spike.rs` (test-only, no product code).
 
-## Verdict: NO-GO for R4 as D13 specifies it. R4 is NOT unblocked.
+## Verdict: NO-GO for R4. R4 is dropped. Ratchet ships without it.
 
-D13 asks whether a Director can continue a flow from a **typed journal entry written by a bridge handler**. The spike splits that question in two:
+E1 asks for a typed journal entry **written by a host-side bridge handler** that the Director can read. Its acceptance is "a passing throwaway test **or** a written reason it cannot work, and the R4 design chosen from it." The spike has both halves:
 
 | Half | Question | Result |
 |---|---|---|
 | Read side | Can a Director continue while the latest typed outcome is not done, stop on done, and survive a DOM rebuild? | **Yes.** 12 of 12 spike tests pass. |
-| Write side | Does a bridge handler write a typed entry into the session journal today? | **No.** `crates/driver/src/evalgate_host.rs` contains no session or DOM write. The gate result reaches the Director only as the `eval` cell's return value, which the model's code produces. |
+| Write side | Does a host-side bridge handler write a typed entry into the session today? | **No.** Traced below. |
 
-The Director can read the entry. Nothing host-authored exists for it to read. A model that returns the right shape can imitate the host result, which the test `g3_a_cell_that_returns_the_same_shape_is_indistinguishable_from_the_op` demonstrates. Forging `done=true` ends the loop early. Forging `done=false` only spends rounds up to the cap. The gate's keep/revert record stays host-owned in either case, so the damage is an early stop, not a recorded improvement.
+The Director can read a typed entry. No host-side bridge handler writes one. The only entry the Director could see is the `eval` cell's return value, which the model's code produces. A model that returns the right shape can imitate the host result (test `g3_a_cell_that_returns_the_same_shape_is_indistinguishable_from_the_op`). Forging `done=true` ends the loop early; forging `done=false` only spends rounds up to the cap. The keep/revert record stays host-owned in either case.
 
-Under O6 ("if the spike fails, drop the Director engagement; the gate is complete without it") and D13 ("if it cannot, the continuation is dropped"), the call is to drop R4. Reopening R4 needs a new bridge-to-session write seam, which is separate work and is not costed here.
+## Write-side trace (why "no")
+
+Every path a bridge handler could use to reach the session was checked:
+
+- `ParentSessionHost` (`crates/contract/src/eval_bridge.rs:100`) has no method that writes the journal. Its methods return values to the eval child.
+- `evalgate` handler, `crates/driver/src/evalgate_host.rs:286`: no `patch`, `Txn`, `mutate` or `dom` write. It returns a `Json` value to the bridge.
+- Progress sink (`BridgeProgressSink`): `crates/envd/src/eval/process.rs:522` sends `BridgeTaskEvent::Progress`, which is written as `ParentFrame::BridgeProgress` to the eval child's stdin (`process.rs:827`). Nothing reaches the session.
+- `WorkpoolParentHost` (`crates/driver/src/subagent/workpool_scheduler.rs:964`) holds a `SessionMutator` and does patch the session, but only for workpool job bookkeeping (`jobs::insert`, `jobs::set_estimate`, the job `Op::Set` near line 1136). It does not override `evalgate`, and nothing in the gate path calls it.
+
+So the only session write a bridge call causes is the eval cell's own tool `result`, which the model's code produces. A host-written entry does not exist, and adding one is new seam work (a bridge-to-session write with its own typing and tests). That work is not costed here.
+
+## R4 design chosen
+
+Per D13 and O6 ("if the spike fails, drop the Director engagement; the gate is complete without it"):
+
+- **No Director engagement.** R4 and its tests (`continues_while_not_done`, `stops_at_plateau`, `stops_at_round_cap`, `yields_to_queued_user_input`) are not built.
+- **D13 fallback, which ships.** The `__evalgate__` op returns `done` in its result, the `evalgate` prompt mode tells the model to stop when `done` is true, and ratchet works without any continuation loop.
+- **Reopen condition.** R4 can be reconsidered only after a host-side bridge-to-session write seam exists and a new spike shows the Director reads that entry.
 
 ## Gate results
 
@@ -29,17 +46,10 @@ Remote run: BuildBuddy, `just remote remote-plain-spike omp-agent` (nextest `bin
 | G4 counters survive a DOM rebuild | `g4_*` | pass |
 | G5 queues behind Goal for the Loop slot; holds while a user question is pending | `g5_*` (2) | pass |
 | Authenticated settled-call shape check | `the_harness_settled_eval_call...` | pass |
-| G6 host-written entry | not testable from this crate | **not tested**, see below |
+| G6 host-written entry | not satisfiable: no writer exists (see trace) | **no writer to test** |
 
 ## Method and limits
 
-- The Director under test (`GateLoop`) is local to the test file and is not registered in the standard set. It mirrors `autoresearch`: the same `pending_user_input` check, the same `observe_turn` and `evaluate` shape, and the same DOM-read helpers.
-- The entry is read from the settled `eval` call's `result` as `force_tool` reads its `yield` outcome. The harness builds that DOM shape; the test does not run a real eval cell.
-- A real `__evalgate__` round through the bridge was not run. The bridge and host code were read, not executed in this spike.
-- G6 is unmeasured. The write-side claim above rests on a grep of `evalgate_host.rs` and a read of `eval_bridge.rs` (`BridgeProgressSink` only). I did not trace every bridge path to confirm no write happens elsewhere.
+- The Director under test (`GateLoop`) is local to the test file and is not registered in the standard set. It mirrors `autoresearch` (same `pending_user_input` check, same `observe_turn`/`evaluate` shape, same DOM-read helpers).
+- The entry is read from a settled `eval` call's `result`, as `force_tool` reads its `yield` outcome. The harness builds that DOM shape. The spike does not run a real eval cell or a real `__evalgate__` round.
 - Harness bug found and fixed in the spike (not a Director defect): the round-cap test read `rounds` after `Done` had popped the Director. The check now runs before the cap turn (commit `74ac1b9c03`).
-
-## What the spike does not decide
-
-- Whether a bridge-to-session write seam is cheap. It has to be costed before anyone reopens R4.
-- Whether the forgery limit matters to the owner. It only costs an early stop, but it means the Director cannot be a trusted source of "done".
