@@ -81,7 +81,7 @@ fn recognize(url: &Url) -> Option<Site> {
 		"pub.dev" => Some(Site::PubDev),
 		"addons.mozilla.org" => Some(Site::FirefoxAddon),
 		"plugins.jetbrains.com" => Some(Site::JetBrains),
-		"sec.gov" | "data.sec.gov" => Some(Site::SecEdgar),
+		_ if host == "sec.gov" || host.ends_with(".sec.gov") => Some(Site::SecEdgar),
 		"semanticscholar.org" | "api.semanticscholar.org" => Some(Site::SemanticScholar),
 		_ if host.ends_with("cisa.gov")
 			&& url
@@ -1278,7 +1278,7 @@ clients can be composed from small pieces without losing type safety.</p>
 	}
 
 	#[test]
-	fn recognizes_only_the_four_owned_hosts() {
+	fn recognizes_only_the_owned_hosts() {
 		assert!(recognizes(&parse(
 			"https://www.cisa.gov/known-exploited-vulnerabilities/CVE-2021-44228"
 		)));
@@ -1424,6 +1424,7 @@ clients can be composed from small pieces without losing type safety.</p>
 		assert!(recognizes(&parse(
 			"https://www.semanticscholar.org/paper/x/204e3073870fae3d05bcbc2f6a8e263d9b72e776"
 		)));
+		assert!(recognizes(&parse("https://efts.sec.gov/LATEST/search-index?q=x")));
 		assert!(!recognizes(&parse("https://notsec.gov/cik/320193")));
 		assert!(!recognizes(&parse("https://semanticscholar.com/paper/x")));
 	}
