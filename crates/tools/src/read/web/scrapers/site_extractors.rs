@@ -1,12 +1,13 @@
 //! Deterministic per-site extractors for CISA KEV, pub.dev, Firefox add-ons and
-//! the JetBrains Marketplace (ADR 0055, decision D3, slice S3).
+//! the `JetBrains` Marketplace (ADR 0055, decision D3, slice S3), plus SEC
+//! EDGAR and Semantic Scholar (slice S4).
 //!
 //! Each extractor derives its API endpoint from the authored URL and renders
 //! the response. No model is involved. A recognized URL that yields no entry
 //! (no CVE id, a failed request, an unparsable body, an absent CVE) returns
 //! Ok(None). The caller then runs the generic fetch pipeline and never
 //! the catalog, because the catalog answers these hosts with the wrong content.
-//! The registry enables this module only while sv_read_site_extractors is on.
+//! The registry enables this module only while `sv_read_site_extractors` is on.
 
 use std::fmt::Write as _;
 
@@ -26,6 +27,12 @@ const MAX_DEPENDENCIES: usize = 20;
 const MAX_PERMISSIONS: usize = 40;
 /// A README shorter than this is a stub or page chrome, not worth a section.
 const README_MIN_CHARS: usize = 100;
+/// Filings listed for a company. The submissions feed carries about a thousand.
+const MAX_FILINGS: usize = 20;
+/// Fields requested from the Semantic Scholar graph API.
+const SCHOLAR_FIELDS: &str = "title,abstract,authors,year,venue,publicationDate,citationCount,\
+                              referenceCount,influentialCitationCount,fieldsOfStudy,tldr,\
+                              externalIds,openAccessPdf";
 
 /// A site this module renders itself. Recognition is by host and path only;
 /// whether the URL names an entry is decided afterwards by identify.
@@ -35,6 +42,8 @@ enum Site {
 	PubDev,
 	FirefoxAddon,
 	JetBrains,
+	SecEdgar,
+	SemanticScholar,
 }
 
 /// Returns whether this module owns the URL, whether or not it can extract an
@@ -60,6 +69,8 @@ pub(super) async fn render<C: HttpClient + Sync>(
 		Site::PubDev => pub_dev(client, url, &id).await,
 		Site::FirefoxAddon => firefox_addon(client, url, &id).await,
 		Site::JetBrains => jetbrains(client, url, &id).await,
+		Site::SecEdgar => sec_edgar(client, url, &id).await,
+		Site::SemanticScholar => semantic_scholar(client, url, &id).await,
 	}
 }
 
@@ -70,6 +81,8 @@ fn recognize(url: &Url) -> Option<Site> {
 		"pub.dev" => Some(Site::PubDev),
 		"addons.mozilla.org" => Some(Site::FirefoxAddon),
 		"plugins.jetbrains.com" => Some(Site::JetBrains),
+		_ if host == "sec.gov" || host.ends_with(".sec.gov") => Some(Site::SecEdgar),
+		"semanticscholar.org" | "api.semanticscholar.org" => Some(Site::SemanticScholar),
 		_ if host.ends_with("cisa.gov")
 			&& url
 				.path()
@@ -87,6 +100,9 @@ fn recognize(url: &Url) -> Option<Site> {
 fn identify(site: Site, url: &Url) -> Option<String> {
 	if site == Site::CisaKev {
 		return find_cve_id(url.path()).or_else(|| find_cve_id(url.query().unwrap_or("")));
+	}
+	if site == Site::SecEdgar {
+		return edgar_cik(url);
 	}
 	let mut parts = url.path_segments()?.filter(|part| !part.is_empty());
 	match site {
@@ -110,7 +126,13 @@ fn identify(site: Site, url: &Url) -> Option<String> {
 			(!plugin_id.is_empty() && (rest.is_empty() || rest.starts_with('-')))
 				.then(|| plugin_id.to_owned())
 		},
-		Site::CisaKev => None,
+		Site::SemanticScholar => {
+			parts.find(|part| *part == "paper")?;
+			parts
+				.find(|part| is_paper_id(part))
+				.map(str::to_ascii_lowercase)
+		},
+		Site::CisaKev | Site::SecEdgar => None,
 	}
 }
 
@@ -599,6 +621,273 @@ fn plugin_rating(plugin: &Value) -> (Option<f64>, Option<u64>) {
 	}
 }
 
+/// The ten-digit zero-padded CIK an EDGAR URL names. The recognized shapes are
+/// the company browse page (the CIK query parameter), /cik/<n>,
+/// /submissions/CIK<n>.json and /Archives/edgar/data/<n>/. A ticker or a
+/// company name in the query is not a CIK and names no entry.
+fn edgar_cik(url: &Url) -> Option<String> {
+	let mut parts = url.path_segments()?.filter(|part| !part.is_empty());
+	let first = parts.next()?;
+	let raw = if first.eq_ignore_ascii_case("cgi-bin") {
+		if !parts.next()?.eq_ignore_ascii_case("browse-edgar") {
+			return None;
+		}
+		url.query_pairs()
+			.find(|(key, _)| key.eq_ignore_ascii_case("CIK"))?
+			.1
+			.into_owned()
+	} else if first.eq_ignore_ascii_case("cik") {
+		parts.next()?.to_owned()
+	} else if first.eq_ignore_ascii_case("submissions") {
+		let file = parts.next()?.to_ascii_lowercase();
+		file.strip_prefix("cik")?.strip_suffix(".json")?.to_owned()
+	} else if first.eq_ignore_ascii_case("archives") {
+		if !parts.next()?.eq_ignore_ascii_case("edgar") || !parts.next()?.eq_ignore_ascii_case("data")
+		{
+			return None;
+		}
+		parts.next()?.to_owned()
+	} else {
+		return None;
+	};
+	normalize_cik(&raw)
+}
+
+/// Zero-pads one to ten digits to the ten-digit form the submissions API takes.
+/// Zero, a longer number and anything that is not all digits are not a CIK.
+fn normalize_cik(raw: &str) -> Option<String> {
+	let raw = raw.trim();
+	if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+		return None;
+	}
+	let number: u64 = raw.parse().ok()?;
+	(number != 0).then(|| format!("{number:010}"))
+}
+
+/// A column of a table the SEC publishes as parallel arrays. A missing or
+/// non-string cell reads as blank so the columns stay aligned by index.
+fn string_column<'a>(value: &'a Value, key: &str) -> Vec<&'a str> {
+	value
+		.get(key)
+		.and_then(Value::as_array)
+		.map(|cells| {
+			cells
+				.iter()
+				.map(|cell| cell.as_str().unwrap_or("").trim())
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
+async fn sec_edgar<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	cik: &str,
+) -> Result<Option<RenderResult>, WebError> {
+	let api = format!("https://data.sec.gov/submissions/CIK{cik}.json");
+	let Some(company) = get_json(client, &api).await else {
+		return Ok(None);
+	};
+	let Some(name) = text(&company, "name") else {
+		return Ok(None);
+	};
+
+	let mut markdown = format!("# {name}\n\n**CIK:** {cik}\n");
+	for (label, key) in [
+		("Entity Type", "entityType"),
+		("State of Incorporation", "stateOfIncorporation"),
+		("Fiscal Year End", "fiscalYearEnd"),
+	] {
+		if let Some(value) = text(&company, key) {
+			writeln!(markdown, "**{label}:** {value}").expect("writing to String cannot fail");
+		}
+	}
+	let sic = match (text(&company, "sic"), text(&company, "sicDescription")) {
+		(Some(code), Some(description)) => Some(format!("{code} {description}")),
+		(Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
+		(None, None) => None,
+	};
+	if let Some(sic) = sic {
+		writeln!(markdown, "**SIC:** {sic}").expect("writing to String cannot fail");
+	}
+	let tickers = string_column(&company, "tickers");
+	let exchanges = string_column(&company, "exchanges");
+	let listed: Vec<String> = tickers
+		.iter()
+		.enumerate()
+		.filter(|(_, ticker)| !ticker.is_empty())
+		.map(|(index, ticker)| match exchanges.get(index).filter(|exchange| !exchange.is_empty()) {
+			Some(exchange) => format!("{ticker} ({exchange})"),
+			None => (*ticker).to_owned(),
+		})
+		.collect();
+	if !listed.is_empty() {
+		writeln!(markdown, "**Tickers:** {}", listed.join(", "))
+			.expect("writing to String cannot fail");
+	}
+	let former: Vec<&str> = company
+		.get("formerNames")
+		.and_then(Value::as_array)
+		.map(|names| {
+			names
+				.iter()
+				.filter_map(|entry| text(entry, "name"))
+				.collect()
+		})
+		.unwrap_or_default();
+	if !former.is_empty() {
+		writeln!(markdown, "**Former Names:** {}", former.join(", "))
+			.expect("writing to String cannot fail");
+	}
+
+	if let Some(recent) = company
+		.get("filings")
+		.and_then(|filings| filings.get("recent"))
+	{
+		let forms = string_column(recent, "form");
+		if !forms.is_empty() {
+			let dates = string_column(recent, "filingDate");
+			let reports = string_column(recent, "reportDate");
+			let accessions = string_column(recent, "accessionNumber");
+			let documents = string_column(recent, "primaryDocument");
+			let descriptions = string_column(recent, "primaryDocDescription");
+			let cell = |column: &[&str], index: usize| {
+				column.get(index).copied().unwrap_or("").replace('|', "/")
+			};
+			let archive_root =
+				format!("https://www.sec.gov/Archives/edgar/data/{}", cik.trim_start_matches('0'));
+			markdown.push_str(
+				"\n## Recent Filings\n\n| Form | Filed | Report Date | Description | Document \
+				 |\n|---|---|---|---|---|\n",
+			);
+			for (index, form) in forms.iter().enumerate().take(MAX_FILINGS) {
+				let document = documents.get(index).copied().unwrap_or("");
+				let accession = accessions.get(index).copied().unwrap_or("");
+				let link = if document.is_empty() || accession.is_empty() {
+					cell(&documents, index)
+				} else {
+					format!("[{document}]({archive_root}/{}/{document})", accession.replace('-', ""))
+				};
+				writeln!(
+					markdown,
+					"| {} | {} | {} | {} | {link} |",
+					form.replace('|', "/"),
+					cell(&dates, index),
+					cell(&reports, index),
+					cell(&descriptions, index),
+				)
+				.expect("writing to String cannot fail");
+			}
+			if forms.len() > MAX_FILINGS {
+				write!(markdown, "\n{} more recent filings omitted.\n", forms.len() - MAX_FILINGS)
+					.expect("writing to String cannot fail");
+			}
+		}
+	}
+	write!(markdown, "\n**Source:** {url}\n").expect("writing to String cannot fail");
+	Ok(Some(RenderResult::markdown(&markdown, "sec-edgar")))
+}
+
+/// A Semantic Scholar paper id: 40 hexadecimal digits.
+fn is_paper_id(segment: &str) -> bool {
+	segment.len() == 40 && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn semantic_scholar<C: HttpClient + Sync>(
+	client: &C,
+	url: &Url,
+	paper_id: &str,
+) -> Result<Option<RenderResult>, WebError> {
+	let api =
+		format!("https://api.semanticscholar.org/graph/v1/paper/{paper_id}?fields={SCHOLAR_FIELDS}");
+	let Some(paper) = get_json(client, &api).await else {
+		return Ok(None);
+	};
+	let Some(title) = text(&paper, "title") else {
+		return Ok(None);
+	};
+
+	let mut markdown = format!("# {title}\n\n");
+	let authors: Vec<&str> = paper
+		.get("authors")
+		.and_then(Value::as_array)
+		.map(|authors| {
+			authors
+				.iter()
+				.filter_map(|author| text(author, "name"))
+				.collect()
+		})
+		.unwrap_or_default();
+	if !authors.is_empty() {
+		writeln!(markdown, "**Authors:** {}", authors.join(", "))
+			.expect("writing to String cannot fail");
+	}
+	if let Some(venue) = text(&paper, "venue") {
+		writeln!(markdown, "**Venue:** {venue}").expect("writing to String cannot fail");
+	}
+	if let Some(year) = paper.get("year").and_then(Value::as_u64) {
+		writeln!(markdown, "**Year:** {year}").expect("writing to String cannot fail");
+	}
+	if let Some(published) = text(&paper, "publicationDate") {
+		writeln!(markdown, "**Published:** {published}").expect("writing to String cannot fail");
+	}
+	let counts: Vec<String> = [
+		("Citations", "citationCount"),
+		("Influential Citations", "influentialCitationCount"),
+		("References", "referenceCount"),
+	]
+	.into_iter()
+	.filter_map(|(label, key)| {
+		let count = paper.get(key).and_then(Value::as_u64)?;
+		Some(format!("**{label}:** {}", format_number(count)))
+	})
+	.collect();
+	if !counts.is_empty() {
+		writeln!(markdown, "{}", counts.join(" · ")).expect("writing to String cannot fail");
+	}
+	let fields: Vec<&str> = paper
+		.get("fieldsOfStudy")
+		.and_then(Value::as_array)
+		.map(|fields| fields.iter().filter_map(Value::as_str).collect())
+		.unwrap_or_default();
+	if !fields.is_empty() {
+		writeln!(markdown, "**Fields:** {}", fields.join(", "))
+			.expect("writing to String cannot fail");
+	}
+	markdown.push('\n');
+
+	if let Some(tldr) = paper.get("tldr").and_then(|tldr| text(tldr, "text")) {
+		write!(markdown, "## TLDR\n\n{tldr}\n\n").expect("writing to String cannot fail");
+	}
+	if let Some(summary) = text(&paper, "abstract") {
+		write!(markdown, "## Abstract\n\n{summary}\n\n").expect("writing to String cannot fail");
+	}
+	let identifiers: Vec<String> = paper
+		.get("externalIds")
+		.and_then(Value::as_object)
+		.map(|ids| {
+			ids.iter()
+				.filter_map(|(key, value)| match value {
+					Value::String(id) if !id.trim().is_empty() => {
+						Some(format!("- **{key}:** {}", id.trim()))
+					},
+					Value::Number(id) => Some(format!("- **{key}:** {id}")),
+					_ => None,
+				})
+				.collect()
+		})
+		.unwrap_or_default();
+	if !identifiers.is_empty() {
+		write!(markdown, "## Identifiers\n\n{}\n\n", identifiers.join("\n"))
+			.expect("writing to String cannot fail");
+	}
+	if let Some(pdf) = paper.get("openAccessPdf").and_then(|pdf| text(pdf, "url")) {
+		writeln!(markdown, "**Open-access PDF:** {pdf}").expect("writing to String cannot fail");
+	}
+	writeln!(markdown, "**Source:** {url}").expect("writing to String cannot fail");
+	Ok(Some(RenderResult::markdown(&markdown, "semantic-scholar")))
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{
@@ -665,6 +954,46 @@ clients can be composed from small pieces without losing type safety.</p>
       "host_permissions": ["<all_urls>"]
     }
   }
+}"#;
+
+	const EDGAR_SUBMISSIONS: &str = r#"{
+  "cik": "320193",
+  "name": "Apple Inc.",
+  "entityType": "operating",
+  "sic": "3571",
+  "sicDescription": "Electronic Computers",
+  "stateOfIncorporation": "CA",
+  "fiscalYearEnd": "0926",
+  "tickers": ["AAPL", "AAPL-PQ"],
+  "exchanges": ["Nasdaq", ""],
+  "formerNames": [{"name": "Apple Computer, Inc."}],
+  "filings": {
+	"recent": {
+	  "form": ["10-K", "8-K", "10-Q"],
+	  "filingDate": ["2024-11-01", "2024-10-31", "2024-08-02"],
+	  "reportDate": ["2024-09-28", "", "2024-06-29"],
+	  "accessionNumber": ["0000320193-24-000123", "0000320193-24-000120", "0000320193-24-000100"],
+	  "primaryDocument": ["aapl-20240928.htm", "a8k.htm", "aapl-20240629.htm"],
+	  "primaryDocDescription": ["10-K", "8-K | Results", "10-Q"]
+	}
+  }
+}"#;
+
+	const SCHOLAR_PAPER: &str = r#"{
+  "paperId": "204e3073870fae3d05bcbc2f6a8e263d9b72e776",
+  "title": "Attention is All you Need",
+  "abstract": "The dominant sequence transduction models are based on complex recurrent networks.",
+  "authors": [{"authorId": "1", "name": "Ashish Vaswani"}, {"authorId": "2", "name": "Noam Shazeer"}],
+  "venue": "Neural Information Processing Systems",
+  "year": 2017,
+  "publicationDate": "2017-12-06",
+  "citationCount": 150000,
+  "influentialCitationCount": 9000,
+  "referenceCount": 41,
+  "fieldsOfStudy": ["Computer Science"],
+  "tldr": {"model": "tldr@v2.0.0", "text": "A new network architecture based only on attention."},
+  "externalIds": {"ArXiv": "1706.03762", "DOI": "10.48550/arXiv.1706.03762", "CorpusId": 13756489},
+  "openAccessPdf": {"url": "https://arxiv.org/pdf/1706.03762", "status": "GREEN"}
 }"#;
 
 	const PLUGIN: &str = r#"{
@@ -949,7 +1278,7 @@ clients can be composed from small pieces without losing type safety.</p>
 	}
 
 	#[test]
-	fn recognizes_only_the_four_owned_hosts() {
+	fn recognizes_only_the_owned_hosts() {
 		assert!(recognizes(&parse(
 			"https://www.cisa.gov/known-exploited-vulnerabilities/CVE-2021-44228"
 		)));
@@ -967,5 +1296,145 @@ clients can be composed from small pieces without losing type safety.</p>
 		assert_eq!(find_cve_id("CVE-2024-1234567").as_deref(), Some("CVE-2024-1234567"));
 		assert_eq!(find_cve_id("CVE-2024-123"), None);
 		assert_eq!(find_cve_id("no id here"), None);
+	}
+
+	#[tokio::test]
+	async fn sec_edgar_renders_every_cik_url_shape_from_one_submissions_fetch() {
+		for url_text in [
+			"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193&type=10-K",
+			"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=320193",
+			"https://www.sec.gov/cik/320193",
+			"https://data.sec.gov/submissions/CIK0000320193.json",
+			"https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/",
+		] {
+			let client = FakeClient::new([Ok(response(200, "application/json", EDGAR_SUBMISSIONS))]);
+			let result = render(&client, &parse(url_text))
+				.await
+				.unwrap_or_else(|error| panic!("{url_text}: {error:?}"))
+				.unwrap_or_else(|| panic!("{url_text} declined"));
+
+			assert_eq!(
+				client.urls(),
+				["https://data.sec.gov/submissions/CIK0000320193.json"],
+				"{url_text}"
+			);
+			assert_eq!(result.method.as_str(), "sec-edgar", "{url_text}");
+		}
+	}
+
+	#[tokio::test]
+	async fn sec_edgar_renders_the_company_and_its_recent_filings() {
+		let client = FakeClient::new([Ok(response(200, "application/json", EDGAR_SUBMISSIONS))]);
+		let result = render(&client, &parse("https://www.sec.gov/cik/320193"))
+			.await
+			.unwrap()
+			.unwrap();
+		let content = result.content.as_str();
+
+		assert!(content.starts_with("# Apple Inc.\n"), "{content}");
+		assert!(content.contains("**CIK:** 0000320193"), "{content}");
+		assert!(content.contains("**SIC:** 3571 Electronic Computers"), "{content}");
+		assert!(content.contains("**Tickers:** AAPL (Nasdaq), AAPL-PQ"), "{content}");
+		assert!(content.contains("**Former Names:** Apple Computer, Inc."), "{content}");
+		assert!(content.contains("| 10-K | 2024-11-01 | 2024-09-28 | 10-K | [aapl-20240928.htm](https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm) |"), "{content}");
+		assert!(content.contains("8-K / Results"), "{content}");
+		assert!(content.contains("| 8-K | 2024-10-31 |  |"), "{content}");
+	}
+
+	#[tokio::test]
+	async fn sec_edgar_declines_without_a_cik_or_with_an_unparsable_body() {
+		for url_text in [
+			"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&company=apple",
+			"https://www.sec.gov/cik/0",
+			"https://www.sec.gov/cik/12345678901",
+			"https://www.sec.gov/cik/AAPL",
+			"https://www.sec.gov/edgar/search/",
+		] {
+			let client = FakeClient::new([]);
+			assert!(render(&client, &parse(url_text)).await.unwrap().is_none(), "{url_text}");
+			assert!(client.urls().is_empty(), "{url_text}");
+		}
+
+		let client =
+			FakeClient::new([Ok(response(200, "application/json", "<html>not json</html>"))]);
+		assert!(
+			render(&client, &parse("https://www.sec.gov/cik/320193"))
+				.await
+				.unwrap()
+				.is_none()
+		);
+		let client = FakeClient::new([Err(WebError::Request("boom".into()))]);
+		assert!(
+			render(&client, &parse("https://www.sec.gov/cik/320193"))
+				.await
+				.unwrap()
+				.is_none()
+		);
+	}
+
+	#[tokio::test]
+	async fn semantic_scholar_renders_the_paper_from_a_paper_url() {
+		let client = FakeClient::new([Ok(response(200, "application/json", SCHOLAR_PAPER))]);
+		let result = render(
+			&client,
+			&parse("https://www.semanticscholar.org/paper/Attention-is-All-you-Need/204e3073870fae3d05bcbc2f6a8e263d9b72e776"),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+
+		assert_eq!(client.urls(), [
+			"https://api.semanticscholar.org/graph/v1/paper/204e3073870fae3d05bcbc2f6a8e263d9b72e776?fields=title,abstract,authors,year,venue,publicationDate,citationCount,referenceCount,influentialCitationCount,fieldsOfStudy,tldr,externalIds,openAccessPdf"
+		]);
+		let content = result.content.as_str();
+		assert!(content.starts_with("# Attention is All you Need\n"), "{content}");
+		assert!(content.contains("**Authors:** Ashish Vaswani, Noam Shazeer"), "{content}");
+		assert!(content.contains("**Year:** 2017"), "{content}");
+		assert!(content.contains("**Citations:** 150,000"), "{content}");
+		assert!(
+			content.contains("## TLDR\n\nA new network architecture based only on attention."),
+			"{content}"
+		);
+		assert!(content.contains("- **ArXiv:** 1706.03762"), "{content}");
+		assert!(content.contains("- **CorpusId:** 13756489"), "{content}");
+		assert!(
+			content.contains("**Open-access PDF:** https://arxiv.org/pdf/1706.03762"),
+			"{content}"
+		);
+		assert_eq!(result.method.as_str(), "semantic-scholar");
+	}
+
+	#[tokio::test]
+	async fn semantic_scholar_declines_a_url_without_a_paper_id() {
+		for url_text in [
+			"https://www.semanticscholar.org/",
+			"https://www.semanticscholar.org/author/Vaswani/1234",
+			"https://www.semanticscholar.org/paper/Attention-is-All-you-Need/204e3073870",
+		] {
+			let client = FakeClient::new([]);
+			assert!(render(&client, &parse(url_text)).await.unwrap().is_none(), "{url_text}");
+			assert!(client.urls().is_empty(), "{url_text}");
+		}
+	}
+
+	#[test]
+	fn recognizes_edgar_and_scholar_hosts() {
+		assert!(recognizes(&parse("https://www.sec.gov/cik/320193")));
+		assert!(recognizes(&parse("https://data.sec.gov/submissions/CIK0000320193.json")));
+		assert!(recognizes(&parse(
+			"https://www.semanticscholar.org/paper/x/204e3073870fae3d05bcbc2f6a8e263d9b72e776"
+		)));
+		assert!(recognizes(&parse("https://efts.sec.gov/LATEST/search-index?q=x")));
+		assert!(!recognizes(&parse("https://notsec.gov/cik/320193")));
+		assert!(!recognizes(&parse("https://semanticscholar.com/paper/x")));
+	}
+
+	#[test]
+	fn normalizes_cik_to_ten_digits() {
+		assert_eq!(normalize_cik("320193").as_deref(), Some("0000320193"));
+		assert_eq!(normalize_cik("0000320193").as_deref(), Some("0000320193"));
+		assert_eq!(normalize_cik("0"), None);
+		assert_eq!(normalize_cik("12345678901"), None);
+		assert_eq!(normalize_cik("32a193"), None);
 	}
 }

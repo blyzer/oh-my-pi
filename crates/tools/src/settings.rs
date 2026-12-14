@@ -369,7 +369,7 @@ omp_con::var! {
 omp_con::var! {
 	/// Allow the read tool to fetch and process URLs.
 	/// Let read offer web URLs to the deterministic site extractors (CISA KEV, pub.dev, Firefox
-	/// add-ons, JetBrains Marketplace) before the generic fetch. Off keeps the catalog path.
+	/// add-ons, JetBrains Marketplace, SEC EDGAR, Semantic Scholar) before the generic fetch. Off keeps the catalog path.
 	pub static SV_READ_SITE_EXTRACTORS = sv_read_site_extractors: bool {
 		default: false,
 		flags: archive,
