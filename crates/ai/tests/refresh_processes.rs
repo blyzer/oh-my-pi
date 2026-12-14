@@ -7,7 +7,9 @@
 //! token it accepts and its grant and replay counts, guarded by an exclusive
 //! lock file. `stored.txt` is the refresh token the credential side keeps for
 //! the next refresh. The SQLite store carries the lease, the published result
-//! and the generation, as in production.
+//! and the generation, as in production. The refresh operation carries
+//! production's generation guard (`refresh_persisted_with` in `auth/oauth.rs`):
+//! a refresh whose rejected generation is already superseded presents nothing.
 //!
 //! Each child is this test binary run with `--exact s1_child`; that test does
 //! nothing unless `OMP_S1_ROLE` is set.
@@ -18,20 +20,22 @@ use std::{
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	sync::Arc,
-	time::{Duration, SystemTime},
+	thread,
+	time::{Duration, Instant, SystemTime},
 };
 
 use omp_ai::{
 	AccountId, PrincipalId,
 	account::{
-		CredentialFreshness, RefreshCoordinator, RefreshPolicy, RefreshRequest, RefreshedCredential,
+		CredentialFreshness, RefreshCoordinator, RefreshOperationError, RefreshPolicy,
+		RefreshRequest, RefreshedCredential,
 	},
 	auth::{
 		key::{HeadlessKeySource, KeyId},
 		store::{CredentialOrigin, CredentialStore, OAuthCredentialImport},
 	},
 };
-use omp_core::{SecretString, Ulid};
+use omp_core::{SecretString, Str, Ulid};
 
 const KEY: [u8; 32] = [7; 32];
 const ROLE: &str = "OMP_S1_ROLE";
@@ -41,11 +45,14 @@ const CRASH_STATUS: i32 = 77;
 const ACCOUNT: &str = "anthropic:s1-multiprocess";
 const PRINCIPAL: &str = "s1-user";
 const ONE_HOUR: Duration = Duration::from_secs(3_600);
+const WAIT: Duration = Duration::from_secs(60);
 
+/// A lease long enough that a peer started after a crashed leader still finds
+/// the lease held, rather than acquiring it at once.
 fn policy() -> RefreshPolicy {
 	RefreshPolicy {
-		lease_ttl:         Duration::from_millis(300),
-		renew_interval:    Duration::from_millis(100),
+		lease_ttl:         Duration::from_millis(1_500),
+		renew_interval:    Duration::from_millis(500),
 		max_peer_handoffs: 4,
 	}
 }
@@ -129,7 +136,7 @@ impl ProviderLock {
 			{
 				Ok(_) => return Self(path),
 				Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-					std::thread::sleep(Duration::from_millis(1));
+					thread::sleep(Duration::from_millis(1));
 				},
 				Err(error) => panic!("provider lock: {error}"),
 			}
@@ -159,10 +166,41 @@ fn grant(dir: &Path, presented: &str) -> String {
 	ledger.accepted.clone()
 }
 
+/// Marks this child ready, then waits for the parent's go signal. A go signal
+/// already present releases the child at once.
+fn await_go(dir: &Path) {
+	fs::write(dir.join(format!("ready-{}.txt", std::process::id())), "").expect("ready marker");
+	let deadline = Instant::now() + WAIT;
+	while !dir.join("go").exists() {
+		assert!(Instant::now() < deadline, "the parent never released this child");
+		thread::sleep(Duration::from_millis(1));
+	}
+}
+
+fn ready_count(dir: &Path) -> usize {
+	fs::read_dir(dir)
+		.expect("scenario directory")
+		.filter_map(Result::ok)
+		.filter(|entry| entry.file_name().to_string_lossy().starts_with("ready-"))
+		.count()
+}
+
+/// Waits until `children` have marked themselves ready, then releases them
+/// together, so that their refreshes contend for the lease.
+fn release(dir: &Path, children: usize) {
+	let deadline = Instant::now() + WAIT;
+	while ready_count(dir) < children {
+		assert!(Instant::now() < deadline, "the children never became ready");
+		thread::sleep(Duration::from_millis(1));
+	}
+	fs::write(dir.join("go"), "").expect("go marker");
+}
+
 /// Refreshes the account once through the production coordinator, from this
 /// process. The crash role exits while it holds the lease, before any grant.
 async fn refresh(dir: &Path, crash: bool) {
 	let store = open_store(dir);
+	await_go(dir);
 	let now = SystemTime::now();
 	let owner = format!("{}-{}", std::process::id(), Ulid::generate());
 	let coordinator = RefreshCoordinator::new(owner, policy()).expect("coordinator");
@@ -182,6 +220,18 @@ async fn refresh(dir: &Path, crash: bool) {
 		.refresh(Arc::clone(&store), request, move |_lease| async move {
 			if crash {
 				std::process::exit(CRASH_STATUS);
+			}
+			let stored = operation_store
+				.metadata(&AccountId::new(ACCOUNT))
+				.expect("account metadata")
+				.expect("the account is stored")
+				.generation;
+			if stored != 1 {
+				return Err(RefreshOperationError {
+					code:     Str::new_static("generation-changed"),
+					summary:  Str::new_static("credential generation changed before refresh"),
+					terminal: None,
+				});
 			}
 			let presented = fs::read_to_string(dir_owned.join("stored.txt")).expect("stored token");
 			let next = grant(&dir_owned, presented.trim());
@@ -208,16 +258,15 @@ async fn refresh(dir: &Path, crash: bool) {
 				},
 			})
 		})
-		.await
-		.expect("refresh");
-	fs::write(
-		dir.join(format!("outcome-{}.txt", std::process::id())),
-		format!(
+		.await;
+	let report = match outcome {
+		Ok(outcome) => format!(
 			"generation={}\n{:?}",
 			outcome.result.freshness.generation, outcome.result.receipt.steps
 		),
-	)
-	.expect("outcome");
+		Err(error) => format!("refused\n{error:?}"),
+	};
+	fs::write(dir.join(format!("outcome-{}.txt", std::process::id())), report).expect("outcome");
 }
 
 /// Child entry point. It does nothing unless the parent set the role.
@@ -255,7 +304,7 @@ fn generation(dir: &Path) -> u64 {
 		.generation
 }
 
-/// The secret-free outcome each child that finished a refresh wrote.
+/// The secret-free report each child that reached the refresh wrote.
 fn outcomes(dir: &Path) -> Vec<String> {
 	fs::read_dir(dir)
 		.expect("scenario directory")
@@ -270,6 +319,7 @@ fn two_processes_one_expiring_account_make_one_provider_refresh() {
 	let dir = fresh_dir("two-processes");
 	seed(&dir);
 	let children = [spawn_child(&dir, "refresh"), spawn_child(&dir, "refresh")];
+	release(&dir, children.len());
 	for child in children {
 		let output = child.wait_with_output().expect("child output");
 		assert!(
@@ -285,11 +335,18 @@ fn two_processes_one_expiring_account_make_one_provider_refresh() {
 	assert_eq!(generation(&dir), 2, "the store holds the one rotated generation");
 	let outcomes = outcomes(&dir);
 	assert_eq!(outcomes.len(), 2, "both processes finished");
-	for outcome in outcomes {
-		assert!(
-			outcome.starts_with("generation=2\n"),
-			"every process ends on generation 2: {outcome}"
-		);
+	assert!(
+		outcomes
+			.iter()
+			.any(|outcome| outcome.starts_with("generation=2\n")),
+		"the grant holder published generation 2: {outcomes:?}"
+	);
+	for outcome in &outcomes {
+		// A process that reaches the store after the grant either waits for the
+		// published generation, or finds its rejected generation superseded and
+		// presents nothing. Both end on generation 2 without a second grant.
+		let superseded = outcome.starts_with("refused\n") && outcome.contains("generation-changed");
+		assert!(outcome.starts_with("generation=2\n") || superseded, "{outcome}");
 	}
 	let _ = fs::remove_dir_all(&dir);
 }
@@ -298,9 +355,9 @@ fn two_processes_one_expiring_account_make_one_provider_refresh() {
 fn a_leader_killed_holding_the_lease_hands_off_without_replaying_the_token() {
 	let dir = fresh_dir("leader-killed");
 	seed(&dir);
-	let crashed = spawn_child(&dir, "crash")
-		.wait_with_output()
-		.expect("crashed child output");
+	let leader = spawn_child(&dir, "crash");
+	release(&dir, 1);
+	let crashed = leader.wait_with_output().expect("crashed child output");
 	assert_eq!(
 		crashed.status.code(),
 		Some(CRASH_STATUS),
@@ -309,8 +366,9 @@ fn a_leader_killed_holding_the_lease_hands_off_without_replaying_the_token() {
 	);
 	assert_eq!(Ledger::read(&dir).grants, 0, "the leader died before its grant");
 
-	// The dead leader's lease stands until it expires; a peer waits it out and
-	// refreshes once with the token the provider still accepts.
+	// The dead leader's lease stands until it expires. The peer starts after the
+	// go signal already exists, waits out the lease, and refreshes once with the
+	// token the provider still accepts.
 	let survivor = spawn_child(&dir, "refresh")
 		.wait_with_output()
 		.expect("survivor output");
@@ -326,7 +384,8 @@ fn a_leader_killed_holding_the_lease_hands_off_without_replaying_the_token() {
 	let outcomes = outcomes(&dir);
 	assert_eq!(outcomes.len(), 1, "only the peer finished");
 	assert!(
-		outcomes[0].contains("PersistentLeaseObserved")
+		outcomes[0].starts_with("generation=2\n")
+			&& outcomes[0].contains("PersistentLeaseObserved")
 			&& outcomes[0].contains("PersistentLeaseExpired"),
 		"the peer waited out the dead leader's lease: {}",
 		outcomes[0]
