@@ -1,17 +1,17 @@
 # 0053. Acceptance is decided from evidence by an independent verdict
 
-Status: proposed
+Status: accepted by the owner on 2026-12-14 (OD-1), with conditions: effective once the EGM readiness review below was recorded (OD-4); council decisions C-1 to C-5 apply; implementation is limited to "Implementation gate".
 Date: 2026-11-12
 Area: runtime
 
 ## Context
 
-- OMP1 has independent review (owner, 2026-11-12). In upstream can1357/oh-my-pi it is a bundled `/review` command (`packages/coding-agent/src/extensibility/custom-commands/bundled/review/`: it resolves a PR, MR or local diff into a review target and builds the prompt) that runs the reviewer agent, whose structured result is the shape OMP2's `reviewer` agent already returns: `overall_correctness`, `explanation`, `confidence` and a list of findings with priority, confidence, file path and lines. OMP1's advisor is a separate module (`packages/coding-agent/src/advisor/`) of which OMP2's Director is the port. Only the file listing and the command entry point were read, not the review prompts. OMP2 has two pieces and no joined path: the Advisor Director and ADW's `Review` phase kind.
+- OMP1 has independent review (owner, 2026-11-12). In upstream can1357/oh-my-pi it is a bundled `/review` command (`packages/coding-agent/src/extensibility/custom-commands/bundled/review/`: it resolves a PR, MR or local diff into a review target and builds the prompt) that runs the reviewer agent, whose structured result is the shape OMP2's `reviewer` agent already returns: `overall_correctness`, `explanation`, `confidence` and a list of findings with priority, confidence, file path and lines. OMP1's advisor is a separate module (`packages/coding-agent/src/advisor/`) of which OMP2's Director is the port. Only the file listing and the command entry point were read, not the review prompts. OMP2 has two pieces and no joined path: the Advisor Director and ADW's `Review` phase kind. (Checked 2026-12-14 against `docs/research/adr0053-o8-omp-v1-research.md:60`: in OMP1 that shape has no consumer except UI rows, and the bundled reviewer does not request structured output.)
 - The Advisor Director (`crates/agent/src/directors/advisor.rs`) pairs the session with the `@advisor` role model, reads the primary transcript as incremental session updates and speaks only through the `advise` tool, at candidate yields and optionally mid-turn. Its notes are advice (`nit`, `concern`, `blocker`); it accepts or rejects nothing. It exists inside one session, not inside an ADW run.
 - ADW's `Review` phase is "a model turn that judges another phase's output" (`crates/adw/src/workflow.rs`, `PhaseKind`). Its verdict is the first word of the answer: `ACCEPT`, else a rejection carrying the text (`crates/driver/src/adw/production.rs`, `judge`).
-- That review is not independent. Every model phase, including review, uses one selector (`model_phase_selector`: explicit `--model`, then `ai_model`, then `@smol`), so the reviewer is the producer's model. There is no judge role in the catalog's role selectors, and the reviewer is not required to see less than the producer saw.
-- A producing model phase (`Agent`) is accepted on any answer: `judge` returns `accepted: true` for every model phase except `Review`. `Code` phases are decided by exit status. So a completion claim is the acceptance condition for every `Agent` phase, and a failed required check cannot override it unless a `Code` phase happens to run that check.
-- The Elephant-Goldfish Model (EGM, github.com/google/elephant-goldfish-model) is a published pattern for this: an Elephant holds context and drafts; Goldfish reviewers run in a fresh context with no conversation history, each with one persona, and a synthesizer merges their reports. EGM's own rule is that "a review in the same context is not a Goldfish review". Its personas (zoom-out, comprehension, design critic, implementation readiness) are prompt files; running them took one reviewer subagent each in this session. Evidence of use is in the session that wrote this record (Open questions, below).
+- That review is not independent. Every model phase, including review, uses one selector (`model_phase_selector`: explicit `--model`, then `ai_model`, then `@smol`), so the reviewer is the producer's model. There is no judge role in the catalog's role selectors, and the reviewer is not required to see less than the producer saw. Since then (checked at 3f490154ea): the catalog has a `judge` role (`crates/catalog/src/selection.rs:177`) that falls back to `@slow` when unset (`:465`, test `:1228-1243`), and a `Review` phase runs on `@judge` unless an explicit `--model` is given (`crates/driver/src/adw/production.rs:341-353`). Nothing compares the judge's route with the producer's.
+- A producing model phase (`Agent`) is accepted on any answer: `judge` returns `accepted: true` for every model phase except `Review`. `Code` phases are decided by exit status. So a completion claim is the acceptance condition for every `Agent` phase, and a failed required check cannot override it unless a `Code` phase happens to run that check. Since then: producing Prompt phases settle through `judge_with_verification` (`production.rs:735-757`, `983-1062`), which rejects a phase with no passing gate unless it declares `accept_on_claim` (O1, shipped). The `judge` branch that accepts every non-`Review` phase (`:904-912`) is not reached by a production path; `judge_delegated` (`:936-947`) is called only from tests.
+- The Elephant-Goldfish Model (EGM, github.com/google/elephant-goldfish-model) is a published pattern for this: an Elephant holds context and drafts; Goldfish reviewers run in a fresh context with no conversation history, each with one persona, and a synthesizer merges their reports. EGM's own rule is that "a review in the same context is not a Goldfish review". Its personas (zoom-out, comprehension, design critic, implementation readiness) are prompt files; running them took one reviewer subagent each in this session. Evidence of use is in "Evidence from using EGM on the owner questions", below.
 
 ## Decision
 
@@ -20,9 +20,9 @@ Area: runtime
 - **Judge** (independent model verdict): reads the evidence and decides `Accept`, `Reject(feedback)` or `NeedsHuman`. Its `Accept` counts only when every gate passed.
 - **Advisor** (existing): advice only. It never accepts, rejects or blocks a phase. A `blocker` note may raise a `NeedsHuman` request but is not a verdict.
 
-**D2. Independence is a property OMP checks.** A judge runs in a fresh context that contains the assignment, the acceptance criteria, the artifacts (diff, test and check output, CI run ids) and nothing of the producer's conversation. It runs on a model route different from the producer's when one is configured, and with read-only authority (it can read the workspace and run the declared checks; it cannot write). When the configuration cannot supply a different route, the verdict is recorded as `independent: false` rather than hidden. (Not yet implemented: no `independent` field exists on `origin/omp2`.)
+**D2. Independence is a property OMP checks.** A judge runs in a fresh context that contains the assignment, the acceptance criteria, the artifacts (diff, test and check output, CI run ids) and nothing of the producer's conversation. It runs on a model route different from the producer's when one is configured, and with read-only authority (it can read the workspace and the results of the declared gates, which the host runs; it runs no process and cannot write; C-5). When the configuration cannot supply a different route, the verdict is recorded as `independent: false` rather than hidden. (Partly implemented: an `independent: Option<bool>` field exists in the journal settle entry and the ADW phase result (`crates/journal/src/runlog.rs:174-177`, `crates/driver/src/adw/mod.rs:46-48`); every path sets it to `None` and nothing computes it. C-1 defines the computation.)
 
-**D3. A new `@judge` role.** The catalog gains a `judge` role selector beside `advisor`, `smol`, `slow` and the rest. An unset `@judge` falls back to the `@slow` role. Independence is to be computed, not assumed: the verdict records `independent: true` only when the resolved route differs from the producer's route and the identity rule in O2a is met, otherwise `independent: false`. Not yet computed on `origin/omp2` (see O2c).
+**D3. A new `@judge` role.** The catalog gains a `judge` role selector beside `advisor`, `smol`, `slow` and the rest. An unset `@judge` falls back to the `@slow` role. Independence is to be computed, not assumed: the verdict records `independent: true` only when the resolved route differs from the producer's route and the identity rule in O2a, as defined by council decision C-1, is met, otherwise `independent: false`. Not yet computed on `origin/omp2` (see O2c). `@judge` here selects the acceptance judge; it is not OMP1's `judge` role, which selects a calibrated decision model for typed answers (`docs/research/adr0053-o8-omp-v1-research.md:64`).
 
 **D4. A structured verdict replaces the first-word parse.** The judge returns `Verdict { decision, feedback, criteria: [{id, met, evidence}] }`. An unparseable answer stays a rejection ("a reviewer that did not say ACCEPT has not accepted", kept from `judge`). The criteria list ties each acceptance criterion to the evidence for it.
 
@@ -32,7 +32,7 @@ Area: runtime
 
 **D7. The EGM pattern is a first-party review recipe, not core.** A review-loop recipe ships as a workflow extension: parallel fresh-context reviewers (zoom-out, comprehension, critic, readiness), a synthesizer, and the gate-first rule above. Core owns the role, the verdict contract and the independence checks; the personas and the loop are data an extension supplies, and a user may replace them.
 
-**D8. Judges do not judge themselves.** The executor or model route that produced a phase is excluded from judging it, and a judge cannot be the assigned executor of a dependency of the work it judges.
+**D8. Judges do not judge themselves.** The executor or model route that produced a phase is excluded from judging it, and a judge cannot be the assigned executor of a dependency of the work it judges. The producing executor never judges its own phase. A judge on the producer's model route is allowed where D2 records it (no different route available); owner answer OD-3 governs that case: its verdict is never `independent`, it counts and is recorded, and a phase that declares `require_independent` rejects it.
 
 ## Consequences
 
@@ -42,7 +42,7 @@ Area: runtime
 
 ## Open questions for the owner
 
-O1 to O3 were answered by the owner on 2026-12-10. The questions are kept as asked; each answer follows it. The sources are [`docs/research/adr0053-o8-omp-v1-research.md`](../research/adr0053-o8-omp-v1-research.md) (O1 to O3) and [`docs/research/adr0053-verification-ir-comparison.md`](../research/adr0053-verification-ir-comparison.md) (VerificationIR Q1, Q2). This record stays `proposed`; recording these answers does not accept it, and acceptance is the owner's alone.
+O1 to O3 were answered by the owner on 2026-12-10. The questions are kept as asked; each answer follows it. The sources are [`docs/research/adr0053-o8-omp-v1-research.md`](../research/adr0053-o8-omp-v1-research.md) (O1 to O3) and [`docs/research/adr0053-verification-ir-comparison.md`](../research/adr0053-verification-ir-comparison.md) (VerificationIR Q1, Q2). This record stayed `proposed` until owner answer OD-1 and the readiness review recorded below. Under the owner ruling of 2026-12-14 (`docs/adr/TASKS.md`, decision matrix), the council (EGM) decides owner-gated items; its decisions are in "Council decisions 2026-12-14".
 
 - **O1.** D5 default: unverified-by-default (recommended) or keep claim-acceptance by default and opt in to verification? The recommended default changes today's behavior.
   - **Owner decision 2026-12-10: ratify unverified-by-default as shipped** (option A of section 1 of the O8 research note). A phase with no acceptance criteria is rejected unless the gate passes or the workflow says `accept_on_claim`. The research note records that ADW prompt phases already behave this way and that `accept_on_claim` defaults to false, so this ratifies the runtime and changes no code. The Context and Status in omp lines of this record that say producing Agent phases are accepted on their completion claim predate that behaviour; correcting them is a separate follow-up and is not part of this decision.
@@ -60,7 +60,7 @@ O1 to O3 were answered by the owner on 2026-12-10. The questions are kept as ask
 
 ## Provisional answers
 
-These answers are PROVISIONAL. The owner decided them on 2026-12-12 after a structured review, and the owner can overturn them.
+These answers were provisional when recorded on 2026-12-12. Owner answer OD-4 (2026-12-14) confirmed them, so they are no longer provisional. The `AGENTS.md` wording still takes effect only when the owner applies it: at `omp2` `32fbe1ee84`, `AGENTS.md:850-852` still reads "when installed".
 
 - **O3b, review requirement.** The fresh-context review pass is required, and the Elephant-Goldfish Model is an example of a reviewer, not a requirement. The multi-viewpoint pass is unchanged. Reason: the current `AGENTS.md` wording ("when installed") lets the pass be skipped silently.
 - **Reconciliation wording for `AGENTS.md`.** Replace "(for example the Elephant-Goldfish Model, when installed)" with "(for example the Elephant-Goldfish Model; any reviewer that meets the provenance rule below satisfies it)", and add "Record for each pass: reviewer identity, the source revision reviewed, findings, and disposition. A repeated pass by the same model is not labelled independent." It takes effect in `AGENTS.md` only after the owner applies the edit in their own checkout. Until then no review-requirement code exists and the current `AGENTS.md` text stands.
@@ -80,7 +80,7 @@ On 2026-11-12 four owner decisions (the `agent_settled` hook revision, the `omp-
 - Q1: the critic found the premise "no wire change" is false: Python subscribers already put revision 2 on the wire and envd refuses a mismatched event revision (`crates/envd/src/tools/hooks.rs:942-950`, checked by the author). It further claims a Python `agent_settled` hook can never `Continue` today because the mismatch fails open (the author confirmed `gate_domain` starts from `DomainReturn::fail_open()`, `crates/contract/src/hooks.rs:1554-1560`; the rest of the chain was not traced).
 - Q2: the critic showed that `.cargo/config.toml` sets `feature-unification = "workspace"` (checked by the author), so 363 is what the repository builds, and called the narrower 273 a goalpost move. The author's A plus C became C only.
 - Q3: all three reviewers moved from "accept" to "defer"; the critic listed concrete attacks a profile can mount through argv, environment and unverifiable sandbox claims.
-- Q4: the critic found that the two tests ADR 0040 D1 requires before acceptance do not exist (`grep` finds neither; checked by the author), and that a crash after the Accepted commit can yield a duplicate remote run.
+- Q4: the critic found that the two tests ADR 0040 D1 requires before acceptance do not exist (`grep` finds neither; checked by the author), and that a crash after the Accepted commit can yield a duplicate remote run. (Dated 2026-11-12. Both tests now exist: `crates/agent/tests/jobs.rs:2793` and `:2814`; whether they pass is the OD-6 verification step for ADR 0040.)
 - The comprehension reviewer found Q2, Q3 and Q4 not decidable from the text alone.
 - A fourth reviewer (implementation readiness) ran on these ADRs and found factual errors in the first drafts of 0051 and 0052, now corrected: the journal is raw SSE framing and not JSON Lines, and its kind set is closed on encode and open; the delegated `Feature` variants are not the names first used; `omp adw list` already exists for workflow definitions; one citation of ADR 0039 was wrong. That is the case for running a readiness review before a record is circulated.
 
@@ -88,7 +88,7 @@ So the author's recommendation was revised in every one of the four. That is the
 
 ## Not yet specified (readiness review, 2026-11-12)
 
-Undefined: the field types, wire form and parse rule of `Verdict` (a starting point is the `reviewer` agent's result: `overall_correctness`, `explanation`, `confidence`, findings with priority, confidence, file and line range, which OMP2 already produces and OMP1's `/review` command consumes); a `Run` state for `NeedsHuman`; the TOML schema for acceptance criteria, required gates, criterion ids and `accept_on_claim`; how a dependent phase declares it requires verified input (`Run` has no such concept); the mechanism that makes a judge read-only; the definition of "context digest"; the contract for collecting artifacts (diff, check output, CI run ids); a migration for existing workflows if the recommended default (O1) is adopted; and tests for D8 and for "the advisor never accepts". This record is a proposal, not implementation-ready.
+Undefined: the field types, wire form and parse rule of `Verdict` (a starting point is the `reviewer` agent's result: `overall_correctness`, `explanation`, `confidence`, findings with priority, confidence, file and line range, which OMP2 already produces (now `crates/review/src/lib.rs:78-98`); OMP1's `/review` does not consume it (`docs/research/adr0053-o8-omp-v1-research.md:60`)); a `Run` state for `NeedsHuman`; the TOML schema for acceptance criteria, required gates, criterion ids and `accept_on_claim`; how a dependent phase declares it requires verified input (`Run` has no such concept); the mechanism that makes a judge read-only; the definition of "context digest"; the contract for collecting artifacts (diff, check output, CI run ids); a migration for existing workflows if the recommended default (O1) is adopted; and tests for D8 and for "the advisor never accepts". Council decision C-5 (2026-12-14) settles the judge's authority, the interim `NeedsHuman` rule, the migration item and the acceptance tests; the remaining items are gated by "Implementation gate". The decision is accepted; the record is not implementation-ready beyond that gate.
 
 ## VerificationIR (owner answer 2026-12-03, OQ-17)
 
@@ -111,12 +111,17 @@ Slices are not defined yet. The S1 to S4 under Status in omp are the native-chec
 
 ## Acceptance tests
 
-1. A failed required gate rejects a phase even when the judge says `Accept`.
+1. A failed, inconclusive or unevaluable required gate rejects a phase of every kind, including `Review`, even when the judge says `Accept`.
 2. A judge never receives the producer transcript (assert on the judge's input).
-3. With no `@judge` configured, the verdict carries `independent: false`.
+3. When the producer and judge resolve to the same canonical identity (C-1), for example one model configured for every role, the verdict records `independent: false` with reason `same-model`; when either identity is unresolved it records `unknown` with reason `unresolved-identity`; neither is displayed as independent.
 4. An unparseable judge answer rejects.
-5. The `settle` entry names judge route, context digest and evidence digest.
-6. A claim-only producing phase is `Unverified` under the recommended default and does not satisfy a verified-input dependency.
+5. Once the digests are defined (Implementation gate), the `settle` entry names the judge route, the context digest and the evidence digest.
+6. A producing phase with no passing gate and no honored `accept_on_claim` is rejected (O1, shipped) and does not satisfy a dependency that requires verified input.
+7. `accept_on_claim` is honored only when the operator approved the definition digest (OD-2); any change to the definition voids it; it never accepts a phase whose mandatory gate failed, was inconclusive or could not be evaluated.
+8. With `require_independent`, an Accept whose independence is `false` or `unknown` rejects (OD-3); without it, the Accept counts and the record carries the independence value and reason.
+9. `omp adw run --model` fails before the first phase when any phase declares `require_independent` (C-2).
+10. The producing executor never judges its own phase, and a judge is never the assigned executor of a dependency of the phase it judges (D8).
+11. The Advisor never accepts or rejects: an Advisor `blocker` note is recorded and never changes a phase outcome (D1, C-5).
 
 ## Status in omp
 
@@ -126,8 +131,12 @@ Status: Partially implemented.
   `crates/driver/src/adw/production.rs` already selects `@judge` for an implicit
   review model; an explicit operator model remains authoritative. This existing
   selector does not prove route diversity or context independence.
-- The Advisor Director and `Review` phase's first-word verdict are implemented.
-  Producing native Agent phases are still accepted on their completion claim.
+- The Advisor Director and the `Review` phase's first-word verdict are implemented. Producing native Prompt phases settle through `judge_with_verification` (`crates/driver/src/adw/production.rs:735-757`, `983-1062`): a passing policy accepts, a failing or inconclusive one rejects, `accept_on_claim` accepts on the claim, and otherwise the phase is rejected as unverified (O1, shipped).
+- Gaps against this record:
+  - **D1, gates first:** a `Review` phase returns its first-word verdict without consulting the verification policy (`production.rs:990-993`; the doc comment at `:981-982` says otherwise).
+  - **O1 option B:** a `VerificationPolicy::evaluate` error (`crates/driver/src/verification/policy.rs:135-150`) falls through to claim acceptance (`production.rs:997-998`, `1044-1052`).
+  - **C-1:** the `independent` field (`crates/journal/src/runlog.rs:174-177`, `crates/driver/src/adw/mod.rs:46-48`) is always `None`.
+  - **D4:** the `Verdict` struct at `production.rs:962-973` is dead code. The reviewer result types live in `omp-review` (`crates/review/src/lib.rs:78-98`, ADR 0082 S1).
 - `crates/driver/src/verification/policy.rs` now provides the S1 pure native
   required-check inventory and PASS/FAIL/INCONCLUSIVE reducer. It checks supplied
   scope/evidence identities and retains every declared result. Its public contract
@@ -165,3 +174,78 @@ Status: Partially implemented.
 ## References
 
 ADR 0051; ADR 0052; ADR 0079 (`CodeQueryResult` and the OQ-17 combination); ADR 0082 (`ReviewIR`, proposed); ADR 0039 (advisor transcript redaction notes); `crates/agent/src/directors/advisor.rs`; `crates/driver/src/adw/production.rs`; EGM, github.com/google/elephant-goldfish-model.
+
+## Owner decisions 2026-12-14
+
+Owner answers, recorded verbatim. Numbered OD-1 to OD-6 here so they do not collide with Q1 to Q4 used earlier in this ADR. The question sheet they answer is outside the repo (`docs/research/adr0053-owner-questions-2026-12-11.md`, sha256 `9832e0c2cadb864d39a14758b1bbac1f3113f80a7d9cc17b64b5ea38001b6bfd`); the answers below are the authority.
+
+- **OD-1 Accept ADR 0053 itself.** Owner answer: `accept`. Recorded status: **not accepted.** The owner ruled on 2026-12-14 to revert to proposed until an EGM readiness review is recorded (required by OD-4 before acceptance of an ADR with owner questions). The review was recorded on 2026-12-14 ("Readiness review record", below); with it and the council decisions applied, the owner's `accept` takes effect with the conditions in "Implementation gate".
+- **OD-2 Who may declare `accept_on_claim` (D16 / 0053-G5).** Owner answer: `project-approved`: the project file may declare it, honored only for a definition digest the operator approved.
+- **OD-3 Does an `independent: false` Accept count as accepted.** Owner answer: `counts-recorded`: it counts and is recorded; a phase may opt in to `require_independent`, which turns it into a rejection.
+- **OD-4 Is the AGENTS.md "when installed" rule required evidence.** Owner answer: `required`: required before an ADR that contains owner questions is accepted, with the stop-and-ask fallback.
+- **OD-5 ACP Q18: may extension data replace the operator table for launch arguments.** Owner answer: `defer`: until the five prerequisites in TASKS exist.
+- **OD-6 ADR 0040 D1, Gaps 1, 3, 4.** Owner answer: `verify-then-accept`. ADR 0040 is not accepted by this record; the two Gap 3 tests are verified first.
+
+Sheet numbering, used only in this section: sheet Q1, Q2, Q4, Q7, Q10 and Q11 are OD-1 to OD-6 above; sheet Q3, Q5, Q6, Q8 and Q9 went to the council and are decided as C-1 to C-5 in "Council decisions 2026-12-14". Q1 to Q4 in "Evidence from using EGM" and Q1 and Q2 under `VerificationIR` keep their own meanings.
+
+Standing of the earlier answers. The answers marked "Answered 2026-12-12 (owner)" above and the "Provisional answers" section entered the repository in commit `dbd9264b6a` (PR #994, an auth change). The council treats them as owner answers that OD-2 to OD-4 refine or supersede:
+- OD-2 implements O1 option B. The operator is the named approver, and the approved definition digest binds the workflow revision and scope. Claim-acceptance never waives a mandatory verification or security gate that did not pass.
+- OD-3 supersedes O2b's default and its "keep the current rejection" clause. O2b's rule that a non-independent Accept never satisfies a requirement for an independent verdict survives as `require_independent`. Treating `unknown` independence as not independent follows from O2a and O2b.
+- OD-4 confirms O3b and the three six-thinking-hats changes.
+- O2a, O2c and O3a stand; C-1, C-2 and C-3 apply them.
+
+## Council decisions 2026-12-14
+
+Decided by the council (EGM) under the owner ruling of 2026-12-14. Evidence and the options considered: the readiness review named in "Readiness review record".
+
+- **C-1 Identity rule for "different" (sheet Q3).**
+  - The canonical identity of a route is (class, family, revision) from `Taxonomy::classify_id` (`crates/catalog/src/taxonomy.rs:818`), applied after `Taxonomy::identity_override` (`:601`) and `Taxonomy::collapse` (`:675`).
+  - A gateway prefix is normalized only where the taxonomy declares the alias; no other prefix is stripped.
+  - Producer and judge are different models when both identities resolve with a family and the triples differ, and the same model when the triples are equal.
+  - Independence is `unknown` when classification fails or is ambiguous, when a family is missing, when an id carries an undeclared gateway prefix, or when a provider-reported served model disagrees with the dispatched one.
+  - `independent: true` additionally requires a verified fresh judge context (D2: the context digest is defined and acceptance test 2 passes). Until then a different-model result records `unknown` with reason `context-unverified`.
+  - Each verdict records both routes and both triples, `family_differs`, `provider_differs`, the rule id `0053-C1/1` and the digest of the taxonomy in use.
+  - `unknown` acts as `false` in every policy decision and is never displayed as independent. A legacy `None` means not computed.
+- **C-2 Explicit `--model` (sheet Q5).**
+  - `--model` stays authoritative for every model phase (`crates/driver/src/adw/production.rs:341-353`) and never establishes independence (O2c).
+  - Independence is computed by C-1, and its reason comes from the comparison: a shared route records `false` with reason `same-model` and cause `explicit-model`; an unreported delegated producer records `unknown`.
+  - `omp adw run --model` fails before the first phase when any phase declares `require_independent`.
+  - A separate judge-route flag may be added later.
+- **C-3 Personas (sheet Q6).**
+  - The D7 recipe ships original OMP code-acceptance personas built around criteria and evidence, with no verbatim copy or close paraphrase of EGM text (O3a).
+  - EGM stays a development aid, and the existing notices are unchanged.
+  - Persona and recipe files load only from the extension or the operator layer, never from a producer-writable project path. A project override needs a later decision that extends OD-2's digest approval to a recipe digest.
+  - The persona digest is part of the judge context digest.
+- **C-4 `VerificationIR` (sheet Q8).**
+  - Five slices, in the order of `docs/research/adr0053-verification-ir-comparison.md:92-98`.
+  - Slice 1 is doc-only and lands in this record: the field list, wire form, mapping table from `CiStatus` and `CheckState` to a reported status and from there to `CheckObservation`, and the admission rule.
+  - Baseline admission: every reported item maps to `Inconclusive`, the `green-loop` cache always maps to `Inconclusive`, and reported results shown to the judge are labelled unestablished. A path that lets a reported result count toward a required PASS reverses VerificationIR Q2 and needs an owner decision recorded here.
+  - Slices 2 to 5 wait for slice 1's fresh-context readiness review. Slice 5 (`green-loop`) is deferred, not removed.
+  - `VerificationIR` does not gate D1 to D8.
+- **C-5 Remaining "Not yet specified" items (sheet Q9).**
+  - Settled now:
+    - **Judge authority:** read-only is a tool allowlist enforced by the tool grant. The judge runs no process: gates run on the host or EnvD gate path and the judge reads their results. Workspace content is untrusted data, and fresh context means no producer conversation, not a producer-free workspace.
+    - **`NeedsHuman`:** until a Run state exists, a judge's `NeedsHuman` settles exactly as `Reject(feedback)`. An Advisor `blocker` is recorded and surfaced and never changes an outcome.
+    - **Migration:** the O1 migration item is closed (O1 ratified shipped behaviour). It is replaced by an OD-2 migration: once OD-2 is enforced, unapproved `accept_on_claim = true` workflows reject, with an operator-visible diagnostic and approval path.
+    - **Tests:** the acceptance tests above.
+  - Gated by "Implementation gate": the `Verdict` types, wire form and parse rule (built on `omp_review::ReviewVerdict`, `crates/review/src/lib.rs:78-98`, adding decision, criteria, the C-1 record, and optional probability and confidence); the acceptance TOML (criteria, criterion ids, required gates, `require_independent`, `accept_on_claim` approval); the OD-2 approval store (outside project-writable paths, naming the approver); the verified-input dependency; the context and evidence digests; the artifact-collection contract; the `NeedsHuman` Run state; and freezing the definition digest before the first phase.
+
+## Implementation gate
+
+Accepted with conditions. Without a further decision, only these slices may start:
+
+- **Slice A, gates first.** A `Review` phase consults the verification policy before its first-word verdict. A failed, inconclusive or unevaluable required gate rejects every phase kind. A `VerificationPolicy::evaluate` error never falls through to claim acceptance. Correct the doc comment at `production.rs:981-982`. Pin with acceptance test 1 and an error-path test.
+- **Slice B, independence record.** Compute and record independence per C-1 and C-2, emitting only `false` or `unknown` (never `true`) until the context digest is defined and acceptance test 2 passes. Pin with acceptance test 3.
+
+Everything else waits for one doc-only, fresh-context readiness review that settles the C-5 gated list and `VerificationIR` slice 1 in this record: D4 `Verdict`, D5 acceptance TOML and its OD-2, OD-3 and C-2 enforcement, the D6 digests, the D7 recipe, and `VerificationIR` slices 2 to 5. Reversing `VerificationIR` Q2 needs an owner decision.
+
+## Readiness review record (OD-4), 2026-12-14
+
+- **Reviewed:** this record at `3f490154ea` (sha256 `36e766867faea916d4df839f2ccd0b797d0a5f685c9d94042a082a8c12192a22`), with its ledger rows at `omp2` `32fbe1ee84`, the owner question sheet (sha256 `9832e0c2cadb864d39a14758b1bbac1f3113f80a7d9cc17b64b5ea38001b6bfd`) and the owning source.
+- **Fresh-context pass:** three reviewers with no conversation history, using original OMP persona text: newcomer reader (requested route `@free`, roster `kilo-free/nvidia/nemotron-3-ultra-550b-a55b:free`), adversarial critic and implementation readiness (requested tier `slow`, roster `anthropic/claude-fable-5-2`).
+- **Multi-viewpoint pass:** one reviewer giving six labelled viewpoints (route `@free`).
+- **Drafter and synthesizer:** a Claude model in a session without the authoring conversation.
+- **Independence (O2a, O3b):** served identities were not observed by the host, so no pass is labelled independent.
+- **Findings:** 8 blocking gaps (B1 to B8, all text) and 7 non-blocking items, all applied or recorded as follow-ups by this change. Every reviewer finding is dispositioned in the review report. Two reviewers returned not-ready and two returned ready-after-fixes; none found the record acceptable as written.
+- **Report:** `docs/research/adr0053-readiness-review-2026-12-14.md`.
+- **Condition:** this change applies the report's section 3 verbatim. Any departure needs a new fresh-context pass over the diff.
