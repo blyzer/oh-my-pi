@@ -374,6 +374,7 @@ pub fn open_credential_store_with_key_source_and_options(
 	key_source: Arc<dyn KeySource>,
 	options: StoreOptions,
 ) -> Result<Arc<CredentialStore>, RegistryError> {
+	open_probe::record(open_probe::Kind::CredentialStore, database.as_ref());
 	Ok(Arc::new(CredentialStore::open_with(database.as_ref(), key_source, options)?))
 }
 
@@ -1446,6 +1447,7 @@ async fn production_assembly_with_catalog(
 	let discovery_credentials = Arc::clone(&credential_store);
 	let stored = Arc::new(auth_backend::combined_authority(credential_store.clone()));
 	let database = data_dir.join("credentials.db");
+	open_probe::record(open_probe::Kind::AccountState, data_dir);
 	let accounts = AccountPool::with_store(Arc::new(AccountStateStore::open(&database)?))?;
 	let oauth_http = Arc::new(SystemOAuthHttpClient::new());
 	// Resolve the Antigravity client version concurrently with the remaining
@@ -1600,6 +1602,7 @@ async fn production_assembly_with_catalog(
 	// Before any request or discovery refresh leases a stored row.
 	repair_stored_secret_kinds(&auth_manager.control_handle());
 	let catalog = if refresh_discovery {
+		open_probe::record(open_probe::Kind::Discovery, data_dir);
 		refresh_model_discovery_cache(data_dir, catalog, &discovery_credentials, None)
 			.await?
 			.catalog
@@ -2052,6 +2055,51 @@ fn production_azure_endpoint() -> Result<Option<AzureEndpointConfig>, RegistryEr
 		RegistryError::CatalogComposition(Box::new(io::Error::new(io::ErrorKind::InvalidInput, code)))
 	})
 }
+
+/// Records the credential-store opens, account-state opens and discovery
+/// refreshes a production stack performs, keyed by the data directory each one
+/// touches. Test builds keep the record; other builds compile it away (ADR 0078
+/// S2).
+mod open_probe {
+	use std::path::Path;
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(crate) enum Kind {
+		CredentialStore,
+		AccountState,
+		Discovery,
+	}
+
+	#[cfg(test)]
+	static EVENTS: std::sync::Mutex<Vec<(Kind, std::path::PathBuf)>> =
+		std::sync::Mutex::new(Vec::new());
+
+	#[cfg(test)]
+	pub(crate) fn record(kind: Kind, under: &Path) {
+		EVENTS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.push((kind, under.to_path_buf()));
+	}
+
+	#[cfg(not(test))]
+	#[inline(always)]
+	pub(crate) fn record(_kind: Kind, _under: &Path) {}
+
+	/// Counts the events of `kind` that touched paths under `data`.
+	#[cfg(test)]
+	pub(crate) fn count(kind: Kind, data: &Path) -> usize {
+		EVENTS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.iter()
+			.filter(|(recorded, path)| *recorded == kind && path.starts_with(data))
+			.count()
+	}
+}
+
+#[cfg(test)]
+mod shared_auth_open_tests;
 
 #[cfg(test)]
 mod tests {
