@@ -31,7 +31,8 @@ pub enum AskReply {
 /// Cloneable route between the environment's `ask` tool and the host.
 #[derive(Clone, Default)]
 pub struct AskRoute {
-	pending: Arc<Mutex<BTreeMap<Str, Arc<flume::Sender<AskReply>>>>>,
+	answered: Arc<Mutex<BTreeMap<Str, Answered>>>,
+	pending:  Arc<Mutex<BTreeMap<Str, Arc<flume::Sender<AskReply>>>>>,
 }
 
 /// Removes one presenter registration when its future completes or is
@@ -76,6 +77,23 @@ impl AskRoute {
 
 	/// Call identities currently waiting on the host, in filing order.
 	#[must_use]
+	pub fn answered(&self, id: &str) -> Option<Answered> {
+		self.answered.lock().get(&Str::new(id)).cloned()
+	}
+
+	/// Records each delivered answer under its question id, with the question as
+	/// asked.
+	fn journal(&self, questions: &[Question], selections: &[Selection]) {
+		let mut answered = self.answered.lock();
+		for (question, selection) in questions.iter().zip(selections) {
+			answered.insert(question.id.clone(), Answered {
+				question:  question.clone(),
+				selection: selection.clone(),
+			});
+		}
+	}
+
+	#[must_use]
 	pub fn pending(&self) -> Vec<Str> {
 		self.pending.lock().keys().cloned().collect()
 	}
@@ -108,7 +126,9 @@ impl AskPresenter for AskRoute {
 			let outcome = response.recv_async().await;
 			match outcome {
 				Ok(AskReply::Answers(selections)) => {
-					Ok(Presentation { selections: align(questions, selections) })
+					let selections = align(questions, selections);
+					self.journal(questions, &selections);
+					Ok(Presentation { selections })
 				},
 				Ok(AskReply::Cancelled) => Err(Fault::cancelled()),
 				Err(_) => Err(Fault::Presenter {
@@ -140,6 +160,14 @@ fn align(questions: &[Question], mut selections: Vec<Selection>) -> Vec<Selectio
 				)
 		})
 		.collect()
+}
+
+/// A question the route delivered an answer to, with the question as it was
+/// asked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Answered {
+	pub question:  Question,
+	pub selection: Selection,
 }
 
 #[cfg(test)]
@@ -265,5 +293,35 @@ mod tests {
 			.await
 			.expect_err("no identity");
 		assert!(matches!(fault, Fault::Presenter { .. }));
+	}
+	#[tokio::test]
+	async fn delivered_answer_is_journaled_with_the_question_as_asked() {
+		let route = AskRoute::new();
+		let questions = [question("pick")];
+		let waiting = {
+			let route = route.clone();
+			let questions = questions.clone();
+			tokio::spawn(async move { route.present(&questions, Some("call-journal")).await })
+		};
+		while route.pending().is_empty() {
+			tokio::task::yield_now().await;
+		}
+		assert!(route.answered("pick").is_none(), "nothing is journaled before the user answers");
+		assert!(route.answer(
+			"call-journal",
+			AskReply::Answers(vec![Selection {
+				id:           Str::new_static("pick"),
+				selected:     vec![Str::new_static("A")],
+				custom_input: None,
+				note:         None,
+				timed_out:    false,
+			}]),
+		));
+		waiting.await.expect("task").expect("answered");
+		let delivered = route
+			.answered("pick")
+			.expect("the delivered answer is journaled");
+		assert_eq!(delivered.question, questions[0]);
+		assert_eq!(delivered.selection.selected, [Str::new_static("A")]);
 	}
 }

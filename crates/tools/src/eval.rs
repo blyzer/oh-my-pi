@@ -80,6 +80,7 @@ tool.<name>(args) → unknown
 completion(prompt, model?="default"|"smol"|"slow", system=None, schema=None) → str | dict
     Oneshot, stateless (no history/tools). `model`: "smol" fast | "default" session | "slow" most capable. `schema` (JSON-Schema) → parsed object.
 __OMP_EVAL_AGENT_HELPER__
+__OMP_EVAL_EVALGATE_HELPER__
 parallel(thunks) → list     pipeline(items, ...stages) → list
 log(message) → None         phase(title) → None
 budget → `budget.total` (ceiling or None), `budget.spent()`, `budget.remaining()`; ceiling `+Nk` advisory, `+Nk!` hard.
@@ -94,6 +95,9 @@ __OMP_EVAL_DEFINED_TOOLS__"#;
 const EVAL_AGENT_ISOLATION: &str = "Eval `agent()` children use independent kernels.";
 const EVAL_AGENT_HELPER: &str = r#"agent(prompt, agent?="task", name=None, outputSchema=None, schemaMode?="permissive", isolated=None, apply=None, merge=None, handle=False) → str | dict
     Run a subagent → final output. `agent` selects a discovered agent; omit it to use `task`. `outputSchema` overrides agent/session schemas; `schemaMode`/`schemaMode`: "permissive" | "strict". Effective schemas return parsed data. `isolated` requests a worktree; `apply`/`merge` control its changes. Background via `local://` files named in the prompt. `handle` → { text, output, handle: "agent://<id>", id, agent }, parsed `data` when structured."#;
+const EVAL_EVALGATE_HELPER: &str = r#"evalgate(flow) → Gate
+    Held-out evaluation gate for `/ratchet` (ADR 0061). `await` its methods: init, plan, split, approve(stage), check(variant), gate(variant, change=…), train(variant), status(). Runner output lives under .omp/ratchet/<flow>/<variant>/. The host records an approval only after the user answers its `ask` question.
+"#;
 const EVAL_AGENT_DAG: &str = r#"<dag>
 Acyclic waves via `agent(…, handle=true)` + `pipeline`/`parallel`:
 - **Name nodes.** Capture agent result → `handle` (`agent://<id>`) + `output`.
@@ -155,6 +159,8 @@ pub struct TaskDescriptionSnapshot<'a> {
 	pub effort:          bool,
 	/// Effective maximum fan-out (`0` is unlimited).
 	pub max_concurrency: usize,
+	/// Whether the held-out evaluation gate (`evalgate`, ADR 0061) is offered.
+	pub evalgate:        bool,
 }
 
 /// Builds the task portion of the eval description from one session snapshot.
@@ -173,6 +179,14 @@ pub fn task_description(snapshot: TaskDescriptionSnapshot<'_>) -> Str {
 			"__OMP_EVAL_AGENT_HELPER__",
 			if subagents_available {
 				EVAL_AGENT_HELPER
+			} else {
+				""
+			},
+		)
+		.replace(
+			"__OMP_EVAL_EVALGATE_HELPER__\n",
+			if snapshot.evalgate {
+				EVAL_EVALGATE_HELPER
 			} else {
 				""
 			},
@@ -317,6 +331,7 @@ impl TaskDescriptionSnapshot<'static> {
 			irc:             true,
 			effort:          true,
 			max_concurrency: 32,
+			evalgate:        false,
 		}
 	}
 }
@@ -2373,6 +2388,17 @@ mod tests {
 		assert!(!unavailable.contains("agent()"));
 		assert!(!unavailable.contains("<dag>"));
 		assert!(!unavailable.contains("<task-runtime>"));
+	}
+
+	#[test]
+	fn evalgate_helper_is_described_only_when_enabled() {
+		let off = task_description(TaskDescriptionSnapshot::standard());
+		assert!(!off.contains("evalgate(flow)"));
+		let on = task_description(TaskDescriptionSnapshot {
+			evalgate: true,
+			..TaskDescriptionSnapshot::standard()
+		});
+		assert!(on.contains("evalgate(flow)"));
 	}
 
 	#[test]

@@ -165,6 +165,20 @@ pub trait ParentSessionHost: Send + Sync {
 	/// Reads or updates parent-session budget state using extension-supplied
 	/// arguments.
 	async fn budget(&self, args: Value) -> Result<Value, BridgeHostError>;
+
+	/// Whether this parent owns the held-out evaluation gate behind `/ratchet`
+	/// (ADR 0061). The `__evalgate__` operation is advertised only when this
+	/// returns true, and the reserved name is withheld otherwise.
+	fn evalgate_available(&self) -> bool {
+		false
+	}
+
+	/// Runs one `__evalgate__` request. The stub supplies only the typed
+	/// request; the host decides every verdict, approval and stored state.
+	async fn evalgate(&self, args: Value) -> Result<Value, BridgeHostError> {
+		let _ = args;
+		Err(BridgeHostError::message("eval evalgate is unavailable for this parent session"))
+	}
 }
 
 /// Filesystem authority projected by a live parent session into one eval run.

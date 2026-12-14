@@ -10,6 +10,7 @@ use super::{CommandAction, GoalOp, LoopLimit, PaletteEntry, post, rest};
 /// Palette icons for this module's commands.
 pub const PALETTE: &[PaletteEntry] = &[
 	PaletteEntry { name: "vibe", icon: Icon::Sparkle },
+	PaletteEntry { name: "ratchet", icon: Icon::Chart },
 	PaletteEntry { name: "goal", icon: Icon::Goal },
 	PaletteEntry { name: "guided-goal", icon: Icon::Goal },
 	PaletteEntry { name: "loop", icon: Icon::Loop },
@@ -175,6 +176,8 @@ fn usage(message: &'static str) -> ConError {
 omp_con::cmd! {
 	/// Toggles vibe mode: you direct worker sessions; a prompt is submitted once on.
 	vibe(?prompt: Str) = |ctx, args| post(ctx, CommandAction::Vibe { prompt: rest(args, 0) });
+	/// Toggles evalgate mode (ADR 0061): a held-out eval, then one change per round.
+	ratchet() = |ctx, _args| post(ctx, CommandAction::Ratchet);
 
 	/// Manages the goal: `set <objective>`, `show`, `pause`, `resume`, `drop`, `budget <N|off>`.
 	goal(?op: Str, ?args: Str) = |ctx, args| {

@@ -106,6 +106,33 @@ pub struct StoredFlow {
 	/// name.
 	#[serde(default)]
 	pub round_rows: BTreeMap<String, Hash32>,
+	/// Host-owned configuration (ADR 0061 R2); absent in older state files.
+	#[serde(default)]
+	pub config:     FlowConfig,
+}
+
+/// A price the operator set for one model, in USD per million tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredPrice {
+	pub input:  f64,
+	pub output: f64,
+}
+
+/// Host-owned configuration of one flow, set by init and plan (ADR 0061 R2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FlowConfig {
+	#[serde(default)]
+	pub cases:      Vec<String>,
+	#[serde(default)]
+	pub harness:    Vec<String>,
+	#[serde(default)]
+	pub change:     Vec<String>,
+	#[serde(default)]
+	pub off_limits: Vec<String>,
+	#[serde(default)]
+	pub command:    Option<String>,
+	#[serde(default)]
+	pub prices:     BTreeMap<String, StoredPrice>,
 }
 
 impl StoredFlow {
@@ -273,7 +300,7 @@ pub fn load_round_snapshot(
 
 /// Rejects configured paths that are empty, absolute, or climb out of the
 /// project.
-fn ensure_relative(rel: &str) -> Result<(), StoreError> {
+pub(crate) fn ensure_relative(rel: &str) -> Result<(), StoreError> {
 	let inside = Path::new(rel)
 		.components()
 		.all(|part| matches!(part, Component::Normal(_)));
