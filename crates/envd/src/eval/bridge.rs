@@ -2163,6 +2163,22 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn op_withheld_unless_grant_names_it() {
+		let without = BridgeCapabilities::from_allowed_names([sf!(DYN)]);
+		assert!(!without.allows(EVALGATE), "a grant that does not name the op withholds it");
+		let with = BridgeCapabilities::from_allowed_names([sf!(EVALGATE)]);
+		assert!(with.allows(EVALGATE), "a grant that names the op admits it");
+	}
+
+	#[test]
+	fn extension_cannot_shadow_evalgate() {
+		assert!(
+			PRELUDE_RESERVED_NAMES.contains(&"evalgate"),
+			"the reserved list refuses an extension helper named evalgate"
+		);
+	}
+
 	#[tokio::test]
 	async fn registry_bridge_collects_diags_and_streams_ordered_updates_before_its_response() {
 		let mut registry = Registry::new();

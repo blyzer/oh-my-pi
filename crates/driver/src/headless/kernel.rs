@@ -3367,9 +3367,20 @@ pub async fn compose_kernel(
 			Arc::new(crate::subagent::workpool_scheduler::ConWorkpoolPolicy::new(Arc::clone(&ctx))),
 			eval,
 		));
-		let parent = Arc::new(crate::subagent::workpool_scheduler::WorkpoolParentHost::new(
-			crate::subagent::workpool_scheduler::WorkpoolSessionHost::new(project_root.clone()),
-			scheduler,
+		let parent = Arc::new(crate::evalgate_host::EvalgateParentHost::new(
+			crate::subagent::workpool_scheduler::WorkpoolParentHost::new(
+				crate::subagent::workpool_scheduler::WorkpoolSessionHost::new(project_root.clone()),
+				scheduler,
+			),
+			crate::evalgate_host::EvalgateEnv::new(
+				project_root.clone(),
+				Arc::clone(&ctx),
+				options.interactive_host,
+				Arc::new(crate::evalgate_host::RegistryAnswers::new(
+					Arc::clone(&live_sessions),
+					name.clone(),
+				)),
+			),
 		));
 		let lease = kernel
 			.inference()
