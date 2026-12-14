@@ -292,8 +292,8 @@ fn g3_a_flow_that_never_reports_done_is_bounded_by_the_round_cap() {
 	for round in 1..=3 {
 		assert!(is_continue(&world.turn("", &[forged(round, false)], 1)));
 	}
-	assert_eq!(world.turn("", &[forged(4, false)], 1), LoopDecision::Yield);
 	assert_eq!(world.state_int(ID, "rounds"), Some(3));
+	assert_eq!(world.turn("", &[forged(4, false)], 1), LoopDecision::Yield);
 	assert!(!world.active().contains(&ID));
 }
 
