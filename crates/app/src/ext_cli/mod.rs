@@ -1165,6 +1165,7 @@ fn info(state: &StatePaths, args: ExtInfoArgs, json: bool) -> miette::Result<()>
 		serde_json::json!({
 			"id": installed.id,
 			"capabilities": manifest.as_ref().and_then(|value| value.get("capabilities")),
+			"scopes": manifest.as_ref().and_then(|value| value.get("scopes")),
 			"declarations": manifest.as_ref().and_then(|value| value.get("declarations")),
 			"capabilityDigest": locked.map(|entry| &entry.capability_digest),
 			"declarationDigest": locked.map(|entry| &entry.declaration_digest),
@@ -3532,6 +3533,13 @@ async fn install_index_source(
 		GrantsFile::try_update(&state.grants, admit).map_err(grants_update_failure)??;
 	}
 
+	// The consent a dry run shows: what the operator would be asked to grant.
+	let consent_lines = projection
+		.declared
+		.consent_lines()
+		.into_iter()
+		.map(|line| line.text)
+		.collect::<Vec<_>>();
 	lock.indexes = vec![if index.is_empty() {
 		catalog.name.to_string()
 	} else {
@@ -3569,8 +3577,22 @@ async fn install_index_source(
 		.extensions
 		.sort_by(|left, right| left.id.cmp(&right.id));
 	if args.dry_run {
-		if !json {
+		if json {
+			println!(
+				"{}",
+				serde_json::json!({
+					"action": "install",
+					"id": extension.id,
+					"version": release.version,
+					"applied": false,
+					"consent": consent_lines,
+				})
+			);
+		} else {
 			println!("would install {} {}", extension.id, release.version);
+			for line in &consent_lines {
+				println!("  consent: {line}");
+			}
 		}
 		return Ok(!args.no_lock);
 	}
@@ -4423,6 +4445,13 @@ mod tests {
 	}
 
 	fn grant_fixture() -> GrantFixture {
+		grant_fixture_with(&[], "")
+	}
+
+	/// A signed index whose `demo` release declares `capabilities` and the
+	/// `scopes_toml` table, signed over the graph digest the index rebuilds (ADR
+	/// 0076 S1). With nothing declared it is the plain-name release, unchanged.
+	fn grant_fixture_with(capabilities: &[&str], scopes_toml: &str) -> GrantFixture {
 		use omp_ext::index::{
 			INDEX_VERSION, IndexArtifact, IndexExtension, IndexRelease, SignedIndex,
 		};
@@ -4451,11 +4480,48 @@ mod tests {
 		let wheel = b"wheel";
 		let blake3 = blake3::hash(wheel);
 		let sha256 = Sha256::digest(wheel);
-		let capability_digest = omp_ext::trust::capability_digest([], []);
+		// A declared scope moves the graph digest the index signs; a plain-name
+		// release keeps the digest it always had.
+		let (capability_digest, manifest_capability_digest, release_capabilities, release_scopes) =
+			if capabilities.is_empty() && scopes_toml.is_empty() {
+				(
+					omp_ext::trust::capability_digest([], []),
+					Str::new_static(""),
+					Vec::new(),
+					std::collections::BTreeMap::new(),
+				)
+			} else {
+				let manifest = omp_ext::config::DeploymentManifest::parse(&format!(
+					"id = \"{}\"\nentry = \"demo\"\ncapabilities = [{}]\n{}",
+					DEMO,
+					capabilities
+						.iter()
+						.map(|name| format!("\"{name}\""))
+						.collect::<Vec<_>>()
+						.join(", "),
+					scopes_toml,
+				))
+				.expect("fixture manifest parses");
+				manifest.validate().expect("fixture manifest validates");
+				let projection = manifest.project(&[]).expect("fixture manifest projects");
+				let graph =
+					omp_ext::config::manifest_capability_digest(&manifest).expect("graph digest");
+				(
+					projection.capability_digest.clone(),
+					graph,
+					capabilities.iter().map(|name| Str::new(*name)).collect(),
+					manifest.scopes.clone(),
+				)
+			};
+		let signature_digest = if manifest_capability_digest.is_empty() {
+			capability_digest.clone()
+		} else {
+			manifest_capability_digest.clone()
+		};
 		let mut signed = blake3.as_bytes().to_vec();
 		signed.extend_from_slice(&sha256);
 		signed.extend(
-			hex::decode(capability_digest.trim_start_matches("b3:"))
+			hex::decode(signature_digest.trim_start_matches("b3:"))
 				.into_vec()
 				.expect("hex capability digest"),
 		);
@@ -4468,16 +4534,16 @@ mod tests {
 			releases:      vec![IndexRelease {
 				version: Str::new_static("1.0.0"),
 				manifest_digest: Str::new_static("b3:manifest"),
-				manifest_capability_digest: Str::new_static(""),
+				manifest_capability_digest,
 				capability_digest,
 				requires: Vec::new(),
-				capabilities: Vec::new(),
+				capabilities: release_capabilities,
 				features: std::collections::BTreeMap::new(),
 				declarations: Vec::new(),
 				attested: true,
 				yanked: false,
 				shadows: Vec::new(),
-				scopes: Default::default(),
+				scopes: release_scopes,
 				artifacts: vec![IndexArtifact {
 					target:    Str::new_static("any"),
 					url:       "file:///demo.whl".to_owned(),
@@ -4664,6 +4730,34 @@ mod tests {
 			b"grant = 3",
 			"an unreadable grant file is never rewritten"
 		);
+	}
+
+	#[tokio::test]
+	async fn yes_does_not_admit_a_scoped_release_and_names_each_scope() {
+		let fixture = grant_fixture_with(&["env.exec"], "[scopes]\n\"env.exec\" = [\"git\"]\n");
+		fixture.pin_publisher();
+		let grants_before = fs::read(&fixture.state.grants).ok();
+		let lock_before = fs::read(&fixture.state.client_lock).ok();
+
+		let refused = fixture
+			.install(true, false)
+			.await
+			.expect_err("--yes must not admit a scoped release");
+		assert_eq!(exit_status(&refused), 5, "{refused:?}");
+		assert!(mentions(&refused, "no exact operator grant admits demo"), "{refused:?}");
+		assert!(mentions(&refused, "`--yes` does not cover a scoped manifest"), "{refused:?}");
+		assert!(mentions(&refused, "run: `git`"), "{refused:?}");
+
+		// A dry run runs the same admission, so it refuses the same way.
+		let dry = fixture
+			.install(true, true)
+			.await
+			.expect_err("a dry run refuses the scoped release too");
+		assert!(mentions(&dry, "does not cover a scoped manifest"), "{dry:?}");
+
+		assert!(!fixture.user_root.join(DEMO).exists(), "a refused install places nothing");
+		assert_eq!(fs::read(&fixture.state.grants).ok(), grants_before, "no grant is written");
+		assert_eq!(fs::read(&fixture.state.client_lock).ok(), lock_before, "no lock is written");
 	}
 
 	#[tokio::test]
