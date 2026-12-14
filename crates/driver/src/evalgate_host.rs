@@ -6,12 +6,10 @@
 //! rows are priced here, and the store lives under the owner's data directory.
 //!
 //! Approval is evidenced by the user's answer to a question this host issued.
-//! The host cannot read the session DOM from a bridge call, so it reads the
-//! answer where the host delivers it: the
-//! [`AskRoute`](crate::headless::AskRoute) records each reply together with the
-//! question it answered. A model can call the `ask` tool but cannot deliver a
-//! reply, and an answer counts only for the question text and content digest
-//! the host issued.
+//! The [`AskRoute`](crate::headless::AskRoute) journals each delivered answer
+//! with the question it answered. A model can call the `ask` tool but cannot
+//! deliver a reply, and an answer counts only for the question id, text and
+//! option labels the host issued.
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -29,8 +27,8 @@ use omp_contract::eval_bridge::{
 use omp_core::{Hash32, Str};
 use omp_envd::eval::SV_EVALGATE_ENABLED;
 use omp_evalgate::{
-	CaseMeans, DEFAULT_PLATEAU, DEFAULT_TEST_FRACTION, Direction, Goal, PlanInput, PriceOverride,
-	Row, Stop, Variant, VariantData,
+	CaseMeans, DEFAULT_PLATEAU, DEFAULT_TEST_FRACTION, Direction, GateError, Goal, PlanError,
+	PlanInput, PriceOverride, Row, RowError, SplitError, Stop, Variant, VariantData, VariantError,
 };
 use omp_tools::ask::{OptionItem, Question, Selection};
 use serde::Deserialize;
@@ -48,11 +46,83 @@ const MAX_TEXT: usize = 64 * 1024;
 const APPROVE: &str = "Approve";
 /// Option label the user picks to decline and revise a stage.
 const REVISE: &str = "Revise";
-/// Refusal for the methods that build or approve a flow without a user.
-const NEEDS_INTERACTIVE: &str = "evalgate needs an interactive session: init, plan, split and \
-                                 approve are refused without a user to answer";
 
-type Out = Result<Json, String>;
+/// Why the host refused a request. Typed here and rendered once, at the
+/// bridge boundary in [`EvalgateEnv::call`].
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+	#[error(transparent)]
+	Store(#[from] store::StoreError),
+	#[error(transparent)]
+	Gate(#[from] GateError),
+	#[error(transparent)]
+	Plan(#[from] PlanError),
+	#[error(transparent)]
+	Split(#[from] SplitError),
+	#[error(transparent)]
+	BadVariant(#[from] VariantError),
+	#[error(transparent)]
+	Encode(#[from] serde_json::Error),
+	#[error("evalgate: invalid request: {source}")]
+	Request { source: serde_json::Error },
+	#[error("line {line} is not JSON: {source}")]
+	Line { line: usize, source: serde_json::Error },
+	#[error("line {line}: {source}")]
+	Row { line: usize, source: RowError },
+	#[error("evalgate is disabled: engage /ratchet or set sv_evalgate_enabled for this session")]
+	Disabled,
+	#[error(
+		"evalgate needs an interactive session: init, plan, split and approve are refused without a \
+		 user to answer"
+	)]
+	Headless,
+	#[error("init needs at least one cases path, one harness path and one change path")]
+	InitIncomplete,
+	#[error("{label} is longer than {limit} bytes")]
+	TooLong { label: &'static str, limit: usize },
+	#[error("{label} lists more than {limit} paths")]
+	TooManyPaths { label: &'static str, limit: usize },
+	#[error("change path {edit:?} overlaps {label} path {other:?}")]
+	Overlap { edit: String, label: &'static str, other: String },
+	#[error(
+		"flow {flow} already has a gated baseline, so its inputs cannot change; start a new flow \
+		 name"
+	)]
+	Frozen { flow: String },
+	#[error("no {label} paths are configured; call init first")]
+	NoPaths { label: &'static str },
+	#[error("no goal is set; call plan first")]
+	NoGoal,
+	#[error("no reps are set; call plan first")]
+	NoReps,
+	#[error("no runner command is set; call plan with a command first")]
+	NoCommand,
+	#[error("the cases are not split; call split first")]
+	NotSplit,
+	#[error("goal lists are too long")]
+	GoalTooLong,
+	#[error("prices has too many models")]
+	PricesTooMany,
+	#[error("price for {model:?} must be finite and not negative")]
+	BadPrice { model: String },
+	#[error("split has too many cases")]
+	SplitTooMany,
+	#[error("results or errors exceed the size the host accepts")]
+	RowsTooLarge,
+	#[error("too many trace names")]
+	TooManyTraces,
+	#[error(
+		"unpriced_model: cost_usd is part of the goal but these models have no price: {models}; add \
+		 prices in plan or use priced models"
+	)]
+	Unpriced { models: String },
+	#[error("approvals are not current ({missing}); call approve for each stage")]
+	NotCurrent { missing: String },
+	#[error("next variant is {expected}; got {got}")]
+	OutOfSequence { expected: Variant, got: Variant },
+	#[error("round snapshot is not UTF-8")]
+	NotUtf8,
+}
 
 /// Where the host reads the answer a user gave to a question it issued.
 pub trait AnswerSource: Send + Sync {
@@ -307,8 +377,8 @@ struct Flow {
 }
 
 impl Flow {
-	fn save(&self) -> Result<(), String> {
-		store::save(&self.dir, &self.stored).map_err(|error| error.to_string())
+	fn save(&self) -> Result<(), HostError> {
+		Ok(store::save(&self.dir, &self.stored)?)
 	}
 }
 
@@ -321,21 +391,25 @@ struct Scored {
 }
 
 impl EvalgateEnv {
-	/// Serves one request. Refusals are model-facing messages.
+	/// Serves one request. Returns model-facing text for a refusal.
 	///
 	/// # Errors
 	///
 	/// Returns the refusal text when the gate is off, the request is malformed,
 	/// or the host rejects it.
-	pub fn call(&self, args: Json) -> Out {
+	pub fn call(&self, args: Json) -> Result<Json, String> {
+		self
+			.dispatch(args)
+			// lintx-allow: error-format the one render-once boundary: the bridge hands the model text
+			.map_err(|error| error.to_string())
+	}
+
+	fn dispatch(&self, args: Json) -> Result<Json, HostError> {
 		if !self.enabled() {
-			return Err(
-				"evalgate is disabled: engage /ratchet or set sv_evalgate_enabled for this session"
-					.to_owned(),
-			);
+			return Err(HostError::Disabled);
 		}
-		let request: Request = serde_json::from_value(args)
-			.map_err(|error| format!("evalgate: invalid request: {error}"))?;
+		let request: Request =
+			serde_json::from_value(args).map_err(|source| HostError::Request { source })?;
 		match request {
 			Request::Init { flow, cases, harness, change, off_limits, command } => {
 				self.init(&flow, cases, harness, change, off_limits, command)
@@ -356,11 +430,11 @@ impl EvalgateEnv {
 		}
 	}
 
-	fn require_interactive(&self) -> Result<(), String> {
+	fn require_interactive(&self) -> Result<(), HostError> {
 		if self.interactive {
 			Ok(())
 		} else {
-			Err(NEEDS_INTERACTIVE.to_owned())
+			Err(HostError::Headless)
 		}
 	}
 
@@ -377,9 +451,9 @@ impl EvalgateEnv {
 		}
 	}
 
-	fn open(&self, flow: &str) -> Result<Flow, String> {
-		let dir = self.flow_dir(flow).map_err(|error| error.to_string())?;
-		let stored = store::load(&dir).map_err(|error| error.to_string())?;
+	fn open(&self, flow: &str) -> Result<Flow, HostError> {
+		let dir = self.flow_dir(flow)?;
+		let stored = store::load(&dir)?;
 		Ok(Flow { name: flow.to_owned(), dir, stored })
 	}
 
@@ -391,20 +465,14 @@ impl EvalgateEnv {
 		change: Vec<String>,
 		off_limits: Vec<String>,
 		command: Option<String>,
-	) -> Out {
+	) -> Result<Json, HostError> {
 		self.require_interactive()?;
-		for (label, list) in [
-			("cases", &cases),
-			("harness", &harness),
-			("change", &change),
-			("off_limits", &off_limits),
-		] {
-			bound_paths(label, list)?;
-		}
+		bound_paths("cases", &cases)?;
+		bound_paths("harness", &harness)?;
+		bound_paths("change", &change)?;
+		bound_paths("off_limits", &off_limits)?;
 		if cases.is_empty() || harness.is_empty() || change.is_empty() {
-			return Err(
-				"init needs at least one cases path, one harness path and one change path".to_owned(),
-			);
+			return Err(HostError::InitIncomplete);
 		}
 		if let Some(command) = &command {
 			bound_text("command", command)?;
@@ -414,16 +482,13 @@ impl EvalgateEnv {
 				[("cases", &cases), ("harness", &harness), ("off_limits", &off_limits)]
 			{
 				if let Some(other) = list.iter().find(|other| overlaps(edit, other)) {
-					return Err(format!("change path {edit:?} overlaps {label} path {other:?}"));
+					return Err(HostError::Overlap { edit: edit.clone(), label, other: other.clone() });
 				}
 			}
 		}
 		let mut flow_state = self.open(flow)?;
 		if flow_state.stored.state.baseline_gated() {
-			return Err(format!(
-				"flow {flow} already has a gated baseline, so its inputs cannot change; start a new \
-				 flow name"
-			));
+			return Err(HostError::Frozen { flow: flow.to_owned() });
 		}
 		let config = &mut flow_state.stored.config;
 		config.cases = cases;
@@ -451,17 +516,17 @@ impl EvalgateEnv {
 		stop: Option<StopArgs>,
 		command: Option<String>,
 		prices: Option<BTreeMap<String, PriceArgs>>,
-	) -> Out {
+	) -> Result<Json, HostError> {
 		self.require_interactive()?;
 		bound_text("goal.target", &goal.target)?;
 		if goal.hold.len() > MAX_ITEMS || goal.directions.len() > MAX_ITEMS {
-			return Err("goal lists are too long".to_owned());
+			return Err(HostError::GoalTooLong);
 		}
 		if let Some(command) = &command {
 			bound_text("command", command)?;
 		}
 		let mut flow_state = self.open(flow)?;
-		let goal = Goal::new(
+		let goal_value = Goal::new(
 			Str::new(&goal.target),
 			goal.direction,
 			goal.hold.iter().map(Str::new).collect(),
@@ -470,19 +535,13 @@ impl EvalgateEnv {
 				.iter()
 				.map(|(metric, direction)| (Str::new(metric), *direction))
 				.collect(),
-		)
-		.map_err(|error| error.to_string())?;
-		flow_state.stored.state.set_goal(goal);
+		)?;
+		flow_state.stored.state.set_goal(goal_value);
 		if let Some(reps) = reps {
-			flow_state
-				.stored
-				.state
-				.set_reps(reps)
-				.map_err(|error| error.to_string())?;
+			flow_state.stored.state.set_reps(reps)?;
 		}
 		if let Some(stop) = stop {
-			let stop = Stop::new(stop.plateau.unwrap_or(DEFAULT_PLATEAU), stop.rounds)
-				.map_err(|error| error.to_string())?;
+			let stop = Stop::new(stop.plateau.unwrap_or(DEFAULT_PLATEAU), stop.rounds)?;
 			flow_state.stored.state.set_stop(stop);
 		}
 		if let Some(command) = command {
@@ -490,7 +549,7 @@ impl EvalgateEnv {
 		}
 		if let Some(prices) = prices {
 			if prices.len() > MAX_ITEMS {
-				return Err("prices has too many models".to_owned());
+				return Err(HostError::PricesTooMany);
 			}
 			let mut stored = BTreeMap::new();
 			for (model, price) in prices {
@@ -498,7 +557,7 @@ impl EvalgateEnv {
 					|| price.input < 0.0
 					|| price.output < 0.0
 				{
-					return Err(format!("price for {model:?} must be finite and not negative"));
+					return Err(HostError::BadPrice { model });
 				}
 				stored.insert(model, StoredPrice { input: price.input, output: price.output });
 			}
@@ -522,19 +581,19 @@ impl EvalgateEnv {
 		cases: &BTreeMap<String, String>,
 		test_fraction: Option<f64>,
 		seed: Option<u32>,
-	) -> Out {
+	) -> Result<Json, HostError> {
 		self.require_interactive()?;
 		if cases.len() > 10 * MAX_ITEMS {
-			return Err("split has too many cases".to_owned());
+			return Err(HostError::SplitTooMany);
 		}
 		let mut flow_state = self.open(flow)?;
 		let seed = seed.unwrap_or_else(rand::random::<u32>);
 		let fraction = test_fraction.unwrap_or(DEFAULT_TEST_FRACTION);
-		let split = flow_state
-			.stored
-			.state
-			.split_cases(cases.iter().map(|(id, tag)| (id.as_str(), tag.as_str())), fraction, seed)
-			.map_err(|error| error.to_string())?;
+		let split = flow_state.stored.state.split_cases(
+			cases.iter().map(|(id, tag)| (id.as_str(), tag.as_str())),
+			fraction,
+			seed,
+		)?;
 		let train: Vec<String> = split
 			.train()
 			.iter()
@@ -551,7 +610,7 @@ impl EvalgateEnv {
 	}
 
 	/// Digest of the current content of one stage.
-	fn stage_digest(&self, stored: &StoredFlow, stage: Stage) -> Result<Hash32, String> {
+	fn stage_digest(&self, stored: &StoredFlow, stage: Stage) -> Result<Hash32, HostError> {
 		let config = &stored.config;
 		match stage {
 			Stage::Inputs | Stage::Grader => {
@@ -561,25 +620,16 @@ impl EvalgateEnv {
 					("harness", &config.harness)
 				};
 				if paths.is_empty() {
-					return Err(format!("no {label} paths are configured; call init first"));
+					return Err(HostError::NoPaths { label });
 				}
-				store::files_stage_digest(&self.project_root, paths).map_err(|error| error.to_string())
+				Ok(store::files_stage_digest(&self.project_root, paths)?)
 			},
 			Stage::Plan => {
-				let goal = stored
-					.state
-					.goal()
-					.ok_or("no goal is set; call plan first")?;
-				let reps = stored
-					.state
-					.reps()
-					.ok_or("no reps are set; call plan first")?;
-				let command = config
-					.command
-					.as_deref()
-					.ok_or("no runner command is set")?;
+				let goal = stored.state.goal().ok_or(HostError::NoGoal)?;
+				let reps = stored.state.reps().ok_or(HostError::NoReps)?;
+				let command = config.command.as_deref().ok_or(HostError::NoCommand)?;
 				if stored.state.split().is_none() {
-					return Err("the cases are not split; call split first".to_owned());
+					return Err(HostError::NotSplit);
 				}
 				let train = ids(stored.state.train_ids());
 				let test = ids(stored.state.test_ids());
@@ -590,7 +640,7 @@ impl EvalgateEnv {
 						(model.clone(), PriceOverride { input: price.input, output: price.output })
 					})
 					.collect();
-				store::plan_stage_digest(PlanInput {
+				Ok(store::plan_stage_digest(PlanInput {
 					goal,
 					reps,
 					stop: stored.state.stop(),
@@ -600,8 +650,7 @@ impl EvalgateEnv {
 					train_ids: &train,
 					test_ids: &test,
 					prices: &prices,
-				})
-				.map_err(|error| error.to_string())
+				})?)
 			},
 		}
 	}
@@ -651,7 +700,7 @@ impl EvalgateEnv {
 		}
 	}
 
-	fn approve(&self, flow: &str, stage: Stage) -> Out {
+	fn approve(&self, flow: &str, stage: Stage) -> Result<Json, HostError> {
 		self.require_interactive()?;
 		let mut flow_state = self.open(flow)?;
 		let digest = self.stage_digest(&flow_state.stored, stage)?;
@@ -663,11 +712,11 @@ impl EvalgateEnv {
 		}
 		let preview = Self::stage_preview(&flow_state.stored, stage, digest);
 		let question = issue_question(stage, digest, preview);
-		if let Some((_, selection)) = self
+		let answered = self
 			.answers
 			.answered(question.id.as_str())
-			.filter(|(asked, _)| same_question(asked, &question))
-		{
+			.filter(|(asked, _)| same_question(asked, &question));
+		if let Some((_, selection)) = answered {
 			let chose_approve = !selection.timed_out
 				&& selection.custom_input.is_none()
 				&& selection.selected.len() == 1
@@ -679,13 +728,14 @@ impl EvalgateEnv {
 					"status": "approved", "stage": name, "digest": digest.to_string(),
 				}));
 			}
-			return Ok(json!({
-				"status": "declined",
-				"stage": name,
-				"reason": if selection.timed_out { "the question timed out" } else { "the user chose to revise" },
-			}));
+			let reason = if selection.timed_out {
+				"the question timed out"
+			} else {
+				"the user chose to revise"
+			};
+			return Ok(json!({ "status": "declined", "stage": name, "reason": reason }));
 		}
-		let question = serde_json::to_value(&question).map_err(|error| error.to_string())?;
+		let question = serde_json::to_value(&question)?;
 		Ok(json!({
 			"status": "needs_user",
 			"stage": name,
@@ -697,21 +747,18 @@ impl EvalgateEnv {
 	}
 
 	/// Refuses unless all three stage approvals match the current content.
-	fn require_current(&self, flow_state: &Flow) -> Result<(), String> {
-		let mut not_current = Vec::new();
+	fn require_current(&self, flow_state: &Flow) -> Result<(), HostError> {
+		let mut missing = Vec::new();
 		for stage in [Stage::Inputs, Stage::Grader, Stage::Plan] {
 			let state = self.approval_state(&flow_state.stored, stage);
 			if state != "current" {
-				not_current.push(format!("{} is {state}", stage_name(stage)));
+				missing.push(format!("{} is {state}", stage_name(stage)));
 			}
 		}
-		if not_current.is_empty() {
+		if missing.is_empty() {
 			Ok(())
 		} else {
-			Err(format!(
-				"approvals are not current ({}); call approve for each stage",
-				not_current.join(", ")
-			))
+			Err(HostError::NotCurrent { missing: missing.join(", ") })
 		}
 	}
 
@@ -725,15 +772,15 @@ impl EvalgateEnv {
 		}
 	}
 
-	fn check(&self, flow: &str, variant: &str) -> Out {
+	fn check(&self, flow: &str, variant: &str) -> Result<Json, HostError> {
 		let flow_state = self.open(flow)?;
 		self.require_current(&flow_state)?;
-		let variant = parse_variant(variant)?;
+		let variant = variant.parse::<Variant>()?;
 		let expected = flow_state.stored.state.expected_variant();
 		if variant != expected {
-			return Err(format!("next variant is {expected}; got {variant}"));
+			return Err(HostError::OutOfSequence { expected, got: variant });
 		}
-		let reps = flow_state.stored.state.reps().ok_or("no reps are set")?;
+		let reps = flow_state.stored.state.reps().ok_or(HostError::NoReps)?;
 		let cases =
 			flow_state.stored.state.train_ids().len() + flow_state.stored.state.test_ids().len();
 		let flow_dir = format!(".omp/ratchet/{}", flow_state.name);
@@ -761,77 +808,70 @@ impl EvalgateEnv {
 		results: &str,
 		errors: &str,
 		traces: &[String],
-	) -> Out {
+	) -> Result<Json, HostError> {
 		bound_text("change", change)?;
 		if results.len() > MAX_ROWS_BYTES || errors.len() > MAX_ROWS_BYTES {
-			return Err("results or errors exceed the size the host accepts".to_owned());
+			return Err(HostError::RowsTooLarge);
 		}
 		if traces.len() > 10 * MAX_ITEMS {
-			return Err("too many trace names".to_owned());
+			return Err(HostError::TooManyTraces);
 		}
 		let mut flow_state = self.open(flow)?;
 		self.require_current(&flow_state)?;
-		let variant = parse_variant(variant)?;
+		let variant = variant.parse::<Variant>()?;
 		let goal = flow_state
 			.stored
 			.state
 			.goal()
-			.ok_or("no goal is set")?
+			.ok_or(HostError::NoGoal)?
 			.clone();
-		let prices = flow_state.stored.config.prices.clone();
-		let scored = score_lines(results, &prices)?;
+		let scored = score_lines(results, &flow_state.stored.config.prices)?;
 		let cost_goal = goal.target() == "cost_usd"
 			|| goal
 				.hold()
 				.iter()
 				.any(|metric| metric.as_str() == "cost_usd");
 		if cost_goal && !scored.unpriced.is_empty() {
-			return Err(format!(
-				"unpriced_model: cost_usd is part of the goal but these models have no price: {}; add \
-				 prices in plan or use priced models",
-				scored
-					.unpriced
-					.iter()
-					.cloned()
-					.collect::<Vec<_>>()
-					.join(", ")
-			));
+			let models = scored
+				.unpriced
+				.iter()
+				.cloned()
+				.collect::<Vec<_>>()
+				.join(", ");
+			return Err(HostError::Unpriced { models });
 		}
 		let error_rows = score_lines(errors, &BTreeMap::new())?.rows;
 		let candidate = VariantData {
-			rows:   scored.rows,
+			rows:   scored.rows.clone(),
 			errors: error_rows,
 			traces: traces.iter().map(Str::new).collect(),
 		};
 		let reference = match flow_state.stored.state.best() {
 			Some(best) if !variant.is_baseline() => {
 				let bytes =
-					store::load_round_snapshot(&flow_state.dir, &flow_state.stored, best.variant)
-						.map_err(|error| error.to_string())?;
-				Ok::<_, String>(Some(VariantData {
+					store::load_round_snapshot(&flow_state.dir, &flow_state.stored, best.variant)?;
+				Some(VariantData {
 					rows:   parse_snapshot(&bytes)?,
 					errors: Vec::new(),
 					traces: Vec::new(),
-				}))
+				})
 			},
-			_ => Ok(None),
-		}?;
-		let outcome = flow_state
-			.stored
-			.state
-			.gate(variant, change, &candidate, reference.as_ref())
-			.map_err(|error| error.to_string())?;
+			_ => None,
+		};
+		let outcome =
+			flow_state
+				.stored
+				.state
+				.gate(variant, change, &candidate, reference.as_ref())?;
 		let mut snapshot = String::new();
 		for line in &scored.lines {
 			snapshot.push_str(&line.to_string());
 			snapshot.push('\n');
 		}
-		store::snapshot_round(&flow_state.dir, &mut flow_state.stored, variant, snapshot.as_bytes())
-			.map_err(|error| error.to_string())?;
+		store::snapshot_round(&flow_state.dir, &mut flow_state.stored, variant, snapshot.as_bytes())?;
 		let decision = outcome.round.decision;
 		let reason = outcome.round.reason;
 		let progress = outcome.progress;
-		let outcome = serde_json::to_value(&outcome).map_err(|error| error.to_string())?;
 		Ok(json!({
 			"variant": variant,
 			"decision": decision,
@@ -842,10 +882,10 @@ impl EvalgateEnv {
 		}))
 	}
 
-	fn train(&self, flow: &str, variant: &str) -> Out {
+	fn train(&self, flow: &str, variant: &str) -> Result<Json, HostError> {
 		let flow_state = self.open(flow)?;
-		let variant = parse_variant(variant)?;
-		let goal = flow_state.stored.state.goal().ok_or("no goal is set")?;
+		let variant = variant.parse::<Variant>()?;
+		let goal = flow_state.stored.state.goal().ok_or(HostError::NoGoal)?;
 		let train_ids: BTreeSet<&str> = flow_state
 			.stored
 			.state
@@ -853,8 +893,7 @@ impl EvalgateEnv {
 			.iter()
 			.map(Str::as_str)
 			.collect();
-		let bytes = store::load_round_snapshot(&flow_state.dir, &flow_state.stored, variant)
-			.map_err(|error| error.to_string())?;
+		let bytes = store::load_round_snapshot(&flow_state.dir, &flow_state.stored, variant)?;
 		let rows: Vec<Row> = parse_snapshot(&bytes)?
 			.into_iter()
 			.filter(|row| train_ids.contains(row.prompt_id()))
@@ -899,7 +938,7 @@ impl EvalgateEnv {
 		}))
 	}
 
-	fn status(&self, flow: &str) -> Out {
+	fn status(&self, flow: &str) -> Result<Json, HostError> {
 		let flow_state = self.open(flow)?;
 		let state = &flow_state.stored.state;
 		let approvals: BTreeMap<&'static str, &'static str> =
@@ -937,25 +976,21 @@ fn ids(list: &[Str]) -> Vec<String> {
 	list.iter().map(|id| id.as_str().to_owned()).collect()
 }
 
-fn parse_variant(text: &str) -> Result<Variant, String> {
-	text.parse::<Variant>().map_err(|error| error.to_string())
-}
-
-fn bound_text(label: &str, text: &str) -> Result<(), String> {
+fn bound_text(label: &'static str, text: &str) -> Result<(), HostError> {
 	if text.len() > MAX_TEXT {
-		Err(format!("{label} is longer than {MAX_TEXT} bytes"))
+		Err(HostError::TooLong { label, limit: MAX_TEXT })
 	} else {
 		Ok(())
 	}
 }
 
-fn bound_paths(label: &str, paths: &[String]) -> Result<(), String> {
+fn bound_paths(label: &'static str, paths: &[String]) -> Result<(), HostError> {
 	if paths.len() > MAX_ITEMS {
-		return Err(format!("{label} lists more than {MAX_ITEMS} paths"));
+		return Err(HostError::TooManyPaths { label, limit: MAX_ITEMS });
 	}
 	for path in paths {
 		bound_text(label, path)?;
-		store::ensure_relative(path).map_err(|error| error.to_string())?;
+		store::ensure_relative(path)?;
 	}
 	Ok(())
 }
@@ -970,8 +1005,9 @@ fn overlaps(a: &str, b: &str) -> bool {
 /// of the content the user is approving.
 fn issue_question(stage: Stage, digest: Hash32, preview: String) -> Question {
 	let name = stage_name(stage);
+	let short = digest.to_string();
 	Question {
-		id:          Str::new(format!("evalgate:{name}:{}", &digest.to_string()[..16])),
+		id:          Str::new(format!("evalgate:{name}:{}", &short[..16])),
 		question:    Str::new(format!("Approve the {name} of this ratchet flow?")),
 		header:      Some(Str::new(format!("ratchet {name}"))),
 		options:     vec![
@@ -1006,7 +1042,7 @@ fn same_question(asked: &Question, issued: &Question) -> bool {
 
 /// Parses `text` as JSON lines, pricing each row on the host. A cost the
 /// runner wrote is replaced: the host's price is the only one the gate sees.
-fn score_lines(text: &str, prices: &BTreeMap<String, StoredPrice>) -> Result<Scored, String> {
+fn score_lines(text: &str, prices: &BTreeMap<String, StoredPrice>) -> Result<Scored, HostError> {
 	let catalog = Catalog::embedded();
 	let mut out = Scored::default();
 	for (index, line) in text.lines().enumerate() {
@@ -1014,8 +1050,8 @@ fn score_lines(text: &str, prices: &BTreeMap<String, StoredPrice>) -> Result<Sco
 			continue;
 		}
 		let number = index + 1;
-		let mut value: Json = serde_json::from_str(line)
-			.map_err(|error| format!("line {number} is not JSON: {error}"))?;
+		let mut value: Json =
+			serde_json::from_str(line).map_err(|source| HostError::Line { line: number, source })?;
 		let cost = row_cost(&value, prices, catalog);
 		if let Json::Object(map) = &mut value {
 			match cost {
@@ -1035,21 +1071,21 @@ fn score_lines(text: &str, prices: &BTreeMap<String, StoredPrice>) -> Result<Sco
 			out.unpriced.insert(model.to_owned());
 		}
 		out.rows
-			.push(Row::parse(&value, cost).map_err(|error| format!("line {number}: {error}"))?);
+			.push(Row::parse(&value, cost).map_err(|source| HostError::Row { line: number, source })?);
 		out.lines.push(value);
 	}
 	Ok(out)
 }
 
-fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Row>, String> {
-	let text = std::str::from_utf8(bytes).map_err(|_| "round snapshot is not UTF-8".to_owned())?;
+fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Row>, HostError> {
+	let text = std::str::from_utf8(bytes).map_err(|_| HostError::NotUtf8)?;
 	text
 		.lines()
 		.filter(|line| !line.trim().is_empty())
 		.map(|line| {
-			let value: Json = serde_json::from_str(line).map_err(|error| error.to_string())?;
+			let value: Json = serde_json::from_str(line)?;
 			let cost = value.get("cost_usd").and_then(Json::as_f64);
-			Row::parse(&value, cost).map_err(|error| error.to_string())
+			Ok(Row::parse(&value, cost)?)
 		})
 		.collect()
 }
@@ -1100,19 +1136,18 @@ fn usage_cost(
 
 #[cfg(test)]
 mod tests {
-	use std::sync::Mutex as StdMutex;
-
+	use parking_lot::Mutex;
 	use tempfile::TempDir;
 
 	use super::*;
 
 	/// Answers the test delivers, keyed by question id.
 	#[derive(Clone, Default)]
-	struct Answers(Arc<StdMutex<BTreeMap<String, (Question, Selection)>>>);
+	struct Answers(Arc<Mutex<BTreeMap<String, (Question, Selection)>>>);
 
 	impl AnswerSource for Answers {
 		fn answered(&self, id: &str) -> Option<(Question, Selection)> {
-			self.0.lock().expect("answers").get(id).cloned()
+			self.0.lock().get(id).cloned()
 		}
 	}
 
@@ -1197,7 +1232,6 @@ mod tests {
 				.answers
 				.0
 				.lock()
-				.expect("answers")
 				.insert(question.id.as_str().to_owned(), (question, selection));
 			let done =
 				send(&fixture.env, json!({ "method": "approve", "flow": flow, "stage": stage }));
