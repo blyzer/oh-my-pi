@@ -1,13 +1,13 @@
 //! Deterministic per-site extractors for CISA KEV, pub.dev, Firefox add-ons and
-//! the JetBrains Marketplace (ADR 0055, decision D3, slice S3), plus SEC EDGAR
-//! and Semantic Scholar (slice S4).
+//! the `JetBrains` Marketplace (ADR 0055, decision D3, slice S3), plus SEC
+//! EDGAR and Semantic Scholar (slice S4).
 //!
 //! Each extractor derives its API endpoint from the authored URL and renders
 //! the response. No model is involved. A recognized URL that yields no entry
 //! (no CVE id, a failed request, an unparsable body, an absent CVE) returns
 //! Ok(None). The caller then runs the generic fetch pipeline and never
 //! the catalog, because the catalog answers these hosts with the wrong content.
-//! The registry enables this module only while sv_read_site_extractors is on.
+//! The registry enables this module only while `sv_read_site_extractors` is on.
 
 use std::fmt::Write as _;
 
