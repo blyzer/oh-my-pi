@@ -462,10 +462,10 @@ Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-o
 - **DONE** P0 owner prerequisites: O2 answered 2026-12-03; the ADR 0006 amendment adding `__evalgate__` is written (2026-12-11, not implemented); the host-owned evidence layout (D7) is accepted with the ADR. R0 did not need them.
 - **OPEN** E1 Director spike (D13, O6). Gates R4 only.
 - **DONE** R1 host storage under data_dir (O3), keyed by project and flow, and approval digests. No new omp_core::dirs function was needed. Pure digests in omp-evalgate (files_digest, plan_digest); host store in crates/driver/src/evalgate_store.rs. Round snapshots (snapshot_round, load_round_snapshot) keep the result rows each round was judged on and refuse a snapshot that no longer matches its digest. Commits 45878a6bce (store and digests), 8de8c9f9bb and 37bea9828a (ledgers), 19fc878407 (round snapshots, R1 checks, test renames). BuildBuddy at 19fc878407: omp-driver check passes; omp-driver evalgate_store 17 of 17 pass; full omp-driver 961 of 962, the failure being adw::production::tests::a_workspace_write_phase_cannot_write_outside_the_workspace (a sandbox refusal of an in-workspace write on the runner; not verified on the base). omp-evalgate 33 of 33 passed at 45878a6bce. Every R1 name in the ADR list has a same-named test. Not run: workspace clippy. No production call site yet: R2 wires snapshot_round, load_round_snapshot, changed_inputs_need_new_flow and flow_dir_for_project.
-- **OPEN** R2 `__evalgate__` op, helper, approvals and pricing, behind `sv_evalgate_enabled` (D8, D10, O4, O5). Needs the 0006 amendment.
-- **OPEN** R3 `/ratchet` and the `evalgate` prompt mode.
+- **DONE** R2 `__evalgate__` op, helper, approvals and pricing, behind `sv_evalgate_enabled` (D8, D10, O4, O5). Commits `16d21a1db2`, `90945bb605`, `23524d9d06`; attested under `23524d9d06` (18 recipes); on `omp2` at `5ff8ccc813`. The approval design (host accepts only a matching `ask` record) was decided by the implementer under the owner ruling of 2026-12-14; its forgery limit is under review.
+- **DONE** R3 `/ratchet` and the `evalgate` prompt mode. Commit `a3d4b54b6e`; attested under `23524d9d06`.
 - **OPEN** R4 Director engagement, only if E1 passes.
-- **OPEN** R5 stall categorisation, after ADR 0060 slice L5.
+- **PARKED** 2026-12-14: R5 stall categorisation. It depends on ADR 0060 slice L5, and the ADR 0060 S0 spike was NO-GO on 2026-12-03.
 - **OPEN** S1 publish-time credential scan and S2 `omp ext new --skills` stub entry (O8). Independent of the ratchet.
 
 ## ADR 0076 — extension permission middle level (proposed 2026-11-27; owner answered O1 to O9 on 2026-12-03)
@@ -563,6 +563,8 @@ The record is Proposed; the owner approved O1 on 2026-12-03 and answered O2 on 2
 - **OPEN** Mixed-version behaviour: not verified, reading only.
 
 ## ADR 0082 — review session and findings (proposed 2026-12-03)
+
+- **DONE** S2 finding, session and coverage types (`7f354911df`; on `omp2` at `6b91b09186`, attested under `ab94878853`). Owner accepted the S2 defaults O1 and O3 on 2026-12-14. Follow-ups: ids are not ULID-validated by the type; `ReviewDecision` overlaps the S7 review-approval type, so S7 reuses or renames it.
 
 Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md` (ADR 0079 O1): `ReviewIR` is a real type in its own record. Nothing is decided and no code exists. Slices are not defined, because none is grounded in code yet.
 
