@@ -644,7 +644,9 @@ mod tests {
 			SV_TASK_SHARED_AUTH_STACK.get(&ctx),
 			"in-process children share the parent's auth stack by default (ADR 0078 S2)"
 		);
-		SV_TASK_SHARED_AUTH_STACK.set(&ctx, false).expect("kill switch");
+		SV_TASK_SHARED_AUTH_STACK
+			.set(&ctx, false)
+			.expect("kill switch");
 		assert!(!SV_TASK_SHARED_AUTH_STACK.get(&ctx), "an explicit false turns the feature off");
 	}
 }
