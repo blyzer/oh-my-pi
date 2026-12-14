@@ -2071,15 +2071,12 @@ mod open_probe {
 	}
 
 	#[cfg(test)]
-	static EVENTS: std::sync::Mutex<Vec<(Kind, std::path::PathBuf)>> =
-		std::sync::Mutex::new(Vec::new());
+	static EVENTS: parking_lot::Mutex<Vec<(Kind, std::path::PathBuf)>> =
+		parking_lot::Mutex::new(Vec::new());
 
 	#[cfg(test)]
 	pub(crate) fn record(kind: Kind, under: &Path) {
-		EVENTS
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.push((kind, under.to_path_buf()));
+		EVENTS.lock().push((kind, under.to_path_buf()));
 	}
 
 	#[cfg(not(test))]
@@ -2091,7 +2088,6 @@ mod open_probe {
 	pub(crate) fn count(kind: Kind, data: &Path) -> usize {
 		EVENTS
 			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.iter()
 			.filter(|(recorded, path)| *recorded == kind && path.starts_with(data))
 			.count()
