@@ -213,7 +213,7 @@ pub fn register_extension_setting_convars(
 	Ok(())
 }
 
-fn convar_type(schema: &SettingSchema) -> Option<&'static TypeSpec> {
+const fn convar_type(schema: &SettingSchema) -> Option<&'static TypeSpec> {
 	match schema.kind {
 		SettingType::Boolean => Some(TypeSpec::BOOL),
 		SettingType::Number => Some(TypeSpec::FLOAT),

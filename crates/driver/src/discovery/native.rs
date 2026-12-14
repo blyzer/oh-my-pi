@@ -2954,8 +2954,8 @@ default = false
 			)
 			.expect("array settings register without a convar");
 		}
-		assert!(con.get("ext::omp.pr-review::areas").is_err(), "array settings are not convars");
-		assert!(con.get("ext::omp.welcome-chrome::tips").is_err());
+		assert!(con.get("ext::omp.pr-review::areas").is_none(), "array settings are not convars");
+		assert!(con.get("ext::omp.welcome-chrome::tips").is_none());
 	}
 
 	#[test]
