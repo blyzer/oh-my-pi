@@ -60,6 +60,10 @@ class UnclaimedSchemeError(SchemeError):
 MAX_SCHEME_BYTES: _Final = 64
 MAX_SCHEMES: _Final = 32
 MAX_DESCRIPTION_BYTES: _Final = 4 * 1024
+# Core ceiling on one write body (ADR 0050 write-contract amendment). Core applies
+# the smaller of a declared `max_write_bytes` and this value; absent applies it.
+MAX_DECLARED_WRITE_BYTES: _Final = 64 * 1024
+_U64_LIMIT: _Final = 2**64
 
 _GRAMMAR: _Final = _re.compile(r"[a-z][a-z0-9+.-]*")
 _ASCII_LOWER: _Final = str.maketrans(_string.ascii_uppercase, _string.ascii_lowercase)
@@ -102,6 +106,7 @@ class Declaration:
     description: str | None = None
     immutable: bool = False
     writable: bool = False
+    max_write_bytes: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _canonical(self.name))
@@ -119,6 +124,18 @@ class Declaration:
         for key in ("immutable", "writable"):
             if not isinstance(getattr(self, key), bool):
                 raise TypeError(f"scheme {key} must be bool")
+        bound = self.max_write_bytes
+        if bound is not None:
+            if isinstance(bound, bool) or not isinstance(bound, int):
+                raise TypeError("scheme max_write_bytes must be int or None")
+            if not 0 <= bound < _U64_LIMIT:
+                raise SchemeLimitError(
+                    f"scheme max_write_bytes is {bound}; it must fit an unsigned 64-bit count"
+                )
+            if not self.writable:
+                raise SchemeError(
+                    f"URL scheme {self.name!r} sets max_write_bytes but is not writable"
+                )
 
 
 @_dataclass(frozen=True, slots=True)
@@ -308,6 +325,7 @@ def _publication_rows(
             "description": declaration.description,
             "immutable": declaration.immutable,
             "writable": declaration.writable,
+            "max_write_bytes": declaration.max_write_bytes,
         }
         for declaration in rows
     ]
@@ -412,6 +430,7 @@ __all__ = (
     "Declaration",
     "DuplicateSchemeError",
     "LiveDeclaration",
+    "MAX_DECLARED_WRITE_BYTES",
     "MAX_DESCRIPTION_BYTES",
     "MAX_SCHEMES",
     "MAX_SCHEME_BYTES",

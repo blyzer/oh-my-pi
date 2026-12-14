@@ -253,3 +253,57 @@ assert dict(urls.schemes()) == table_before
 		})
 		.expect("omp.schemes contract");
 }
+
+#[test]
+fn declared_write_bound_is_carried_to_freeze_and_refused_unless_writable() {
+	let engine = Engine::builder().init().expect("embedded Python boots");
+	engine
+		.attach(|py| {
+			py.run(
+				c_str!(
+					r#"
+import omp.schemes as schemes
+
+
+def expect_raises(error_type, call):
+    try:
+        call()
+    except error_type as error:
+        return error
+    raise AssertionError(f"expected {error_type.__name__}")
+
+
+# Absent: the field is None and the publication row carries None, so core applies
+# its 64 KiB ceiling (ADR 0050 write-contract amendment).
+absent = schemes.Declaration("bndabsent", writable=True)
+assert absent.max_write_bytes is None
+assert schemes.MAX_DECLARED_WRITE_BYTES == 64 * 1024
+
+# Present: the bound is carried into the FREEZE row unchanged.
+present = schemes.Declaration("bndpresent", writable=True, max_write_bytes=8192)
+assert present.max_write_bytes == 8192
+rows = {row["name"]: row for row in schemes._publication_rows((absent, present))}
+assert rows["bndpresent"]["max_write_bytes"] == 8192
+assert rows["bndabsent"]["max_write_bytes"] is None
+
+# Refusal on a non-writable scheme: mirrors the manifest parse refusal.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.Declaration("bndreadonly", max_write_bytes=8),
+)
+
+# Type discipline: bool and non-int bounds are refused.
+expect_raises(TypeError, lambda: schemes.Declaration("bndbool", writable=True, max_write_bytes=True))
+expect_raises(TypeError, lambda: schemes.Declaration("bndstr", writable=True, max_write_bytes="8"))
+
+# Negative and beyond-u64 bounds are refused.
+expect_raises(schemes.SchemeLimitError, lambda: schemes.Declaration("bndneg", writable=True, max_write_bytes=-1))
+expect_raises(schemes.SchemeLimitError, lambda: schemes.Declaration("bndhuge", writable=True, max_write_bytes=2**64))
+"#
+				),
+				None,
+				None,
+			)
+		})
+		.expect("omp.schemes write bound contract");
+}
