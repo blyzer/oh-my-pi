@@ -50,11 +50,10 @@ pub enum ConversationError {
 	/// Stored history is corrupt or cannot be decoded.
 	#[error("conversation store is corrupt")]
 	CorruptStore,
-	/// SQLite persistence failed. The payload names the SQLite result code only
-	/// (for example `sqlite DatabaseBusy (extended code 5)`), never statement
-	/// or credential text.
+	/// SQLite persistence failed; the payload is the cause, never statement or
+	/// credential text.
 	#[error("conversation persistence failed: {0}")]
-	Persistence(Str),
+	Persistence(PersistenceCause),
 	/// The database was written by a newer omp: its `conversation_meta` schema
 	/// version is above the one this build reads. The file is left untouched.
 	#[error("conversation database schema version {found} is newer than the supported {supported}")]
@@ -64,6 +63,22 @@ pub enum ConversationError {
 		/// Newest version this build reads and writes.
 		supported: u32,
 	},
+}
+
+/// The SQLite result code behind a [`ConversationError::Persistence`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PersistenceCause {
+	/// The SQLite engine refused an operation.
+	#[error("sqlite {code:?} (extended code {extended_code})")]
+	Sqlite {
+		/// Primary result code, such as `DatabaseBusy`.
+		code:          rusqlite::ErrorCode,
+		/// Extended result code.
+		extended_code: i32,
+	},
+	/// The failure arose in the rusqlite client, not the SQLite engine.
+	#[error("sqlite client error")]
+	Client,
 }
 
 /// Why a canonical message cannot be durably committed without implicit

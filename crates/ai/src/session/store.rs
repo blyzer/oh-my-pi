@@ -11,7 +11,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use omp_core::Str;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -19,8 +18,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
 	binding::{PendingServerStateBinding, ServerStateBinding},
 	conversation::{
-		ConversationError, ConversationState, RevisionNode, SharedState, TurnDraft, delta,
-		is_ancestor, revision,
+		ConversationError, ConversationState, PersistenceCause, RevisionNode, SharedState, TurnDraft,
+		delta, is_ancestor, revision,
 	},
 	revision::{CommittedRevision, HistoryDelta},
 };
@@ -35,11 +34,12 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maps a SQLite failure to [`ConversationError::Persistence`], keeping the
 /// result code (the cause) and dropping statement and message text.
 fn persistence(error: rusqlite::Error) -> ConversationError {
-	let cause = match &error {
-		rusqlite::Error::SqliteFailure(failure, _) => {
-			Str::from(format!("sqlite {:?} (extended code {})", failure.code, failure.extended_code))
+	let cause = match error {
+		rusqlite::Error::SqliteFailure(failure, _) => PersistenceCause::Sqlite {
+			code:          failure.code,
+			extended_code: failure.extended_code,
 		},
-		_ => Str::new_static("sqlite client error"),
+		_ => PersistenceCause::Client,
 	};
 	ConversationError::Persistence(cause)
 }
