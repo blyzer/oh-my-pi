@@ -1,16 +1,17 @@
-//! ADR 0078 mixed-version evidence, run on the new tree (test/adr0078-mixed-version).
+//! ADR 0078 mixed-version evidence, run on the new tree
+//! (test/adr0078-mixed-version).
 //!
 //! The fixtures under tests/fixtures/mixed are files written by the PRE-S1 tree
-//! (commit 98b29b390b, schema 4, production refresh owner "omp-auth-refresh"). The
-//! pre-S1 binary reads back files this tree writes; that half runs on the
+//! (commit 98b29b390b, schema 4, production refresh owner "omp-auth-refresh").
+//! The pre-S1 binary reads back files this tree writes; that half runs on the
 //! test/adr0078-mixed-oldtree branch.
 //!
 //! Production keeps one file per data directory, credentials.db
 //! (crates/driver/src/registry.rs). The credential store and the account-state
 //! tables share it, so each test here uses that name.
 //!
-//! Lease handoffs run across OS processes: each child is this test binary run with
-//! --exact mixed_child.
+//! Lease handoffs run across OS processes: each child is this test binary run
+//! with --exact mixed_child.
 //!
 //! Setting OMP_MIXED_EMIT prints the bytes of the files a run writes, as HEXN4,
 //! HEX5 and HEXS3 lines, so the fixtures can be rebuilt from a BuildBuddy log.
@@ -29,7 +30,10 @@ use omp_ai::{
 	account::{AccountPool, AccountRecord, AccountStateStore},
 	auth::{
 		key::{HeadlessKeySource, KeyId},
-		store::{CredentialOrigin, CredentialStore, LeaseOutcome, OAuthCredentialImport, StoreError, StoreOptions},
+		store::{
+			CredentialOrigin, CredentialStore, LeaseOutcome, OAuthCredentialImport, StoreError,
+			StoreOptions,
+		},
 	},
 };
 use omp_catalog::ProviderId;
@@ -54,7 +58,9 @@ fn keys() -> Arc<HeadlessKeySource> {
 }
 
 fn fixture(name: &str) -> PathBuf {
-	Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mixed").join(name)
+	Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("tests/fixtures/mixed")
+		.join(name)
 }
 
 fn copy_fixture(dir: &Path, name: &str) -> PathBuf {
@@ -132,7 +138,7 @@ fn mixed_child() {
 	let dir = PathBuf::from(env::var_os(DIR).expect("scenario directory"));
 	let path = dir.join(DATABASE);
 	let store = CredentialStore::open(&path, keys()).expect("new code opens the file, flag off");
-	let (kind, _, _, _) = lease_row(&path);
+	let (kind, ..) = lease_row(&path);
 	// The owner has the shape production gives it (process_refresh_owner in
 	// crates/driver/src/registry.rs): the pid, a dash, and a ULID.
 	let owner = format!("{}-{}", std::process::id(), Ulid::generate());
@@ -145,13 +151,15 @@ fn mixed_child() {
 		.expect("lease call")
 	{
 		LeaseOutcome::Held { owner: holder, epoch, expires_at_ms } => println!(
-			"NEW child owner={owner} outcome=Held holder={holder} epoch={epoch} expires_at_ms={expires_at_ms}"
+			"NEW child owner={owner} outcome=Held holder={holder} epoch={epoch} \
+			 expires_at_ms={expires_at_ms}"
 		),
 		LeaseOutcome::Acquired(_) => println!("NEW child owner={owner} outcome=Acquired"),
 	}
 }
 
-/// Runs one child process against the scenario directory and returns its outcome line.
+/// Runs one child process against the scenario directory and returns its
+/// outcome line.
 fn spawn_child(dir: &Path, now_ms: Option<u64>) -> String {
 	let mut command = Command::new(env::current_exe().expect("test binary"));
 	command
@@ -170,8 +178,8 @@ fn spawn_child(dir: &Path, now_ms: Option<u64>) -> String {
 		"child failed:\n{stdout}{}",
 		String::from_utf8_lossy(&output.stderr)
 	);
-	// libtest prints "test mixed_child ... " without a newline before the test's own
-	// output, so the child's line can begin mid-line.
+	// libtest prints "test mixed_child ... " without a newline before the test's
+	// own output, so the child's line can begin mid-line.
 	stdout
 		.lines()
 		.find_map(|line| line.find("NEW child ").map(|at| line[at..].to_owned()))
@@ -208,8 +216,9 @@ fn flag_on_migrates_pre_s1_file_to_schema_five_and_keeps_its_lease() {
 	let path = copy_fixture(dir.path(), "old-schema4.sqlite");
 	let before = lease_row(&path);
 	{
-		let store = CredentialStore::open_with(&path, keys(), StoreOptions { refresh_send_marker: true })
-			.expect("the flag-on open migrates");
+		let store =
+			CredentialStore::open_with(&path, keys(), StoreOptions { refresh_send_marker: true })
+				.expect("the flag-on open migrates");
 		assert_eq!(store.list_metadata().expect("list").len(), 1);
 	}
 	assert_eq!(user_version(&path), 5);
@@ -219,9 +228,10 @@ fn flag_on_migrates_pre_s1_file_to_schema_five_and_keeps_its_lease() {
 	emit(&path, "HEX5");
 }
 
-/// Claim 2, real processes: a fresh process sees the pre-S1 lease as held by its
-/// owner string, and takes it over only after expiry, in a second process. The file
-/// it leaves (flag off, schema 4) is the fixture the pre-S1 binary reads back.
+/// Claim 2, real processes: a fresh process sees the pre-S1 lease as held by
+/// its owner string, and takes it over only after expiry, in a second process.
+/// The file it leaves (flag off, schema 4) is the fixture the pre-S1 binary
+/// reads back.
 #[test]
 fn pre_s1_lease_is_held_for_a_new_process_then_handed_off_between_processes() {
 	let dir = tempfile::tempdir().expect("temporary directory");
@@ -248,13 +258,17 @@ fn pre_s1_lease_is_held_for_a_new_process_then_handed_off_between_processes() {
 	assert_eq!(owner, new_owner);
 	assert!(epoch > old_epoch, "the takeover must bump the epoch: {old_epoch} -> {epoch}");
 	assert_eq!(user_version(&path), 4);
-	println!("NEW handoff old_owner={old_owner} old_epoch={old_epoch} new_owner={owner} new_epoch={epoch} user_version=4");
+	println!(
+		"NEW handoff old_owner={old_owner} old_epoch={old_epoch} new_owner={owner} \
+		 new_epoch={epoch} user_version=4"
+	);
 	emit(&path, "HEXN4");
 }
 
 /// Claim 3, the one S3 writes to the shared file: a terminal refresh rejection
-/// disables the account through the pool (manager.rs, disable_after_terminal_refresh),
-/// and the pool stores that in account_state_accounts in the same file.
+/// disables the account through the pool (manager.rs,
+/// disable_after_terminal_refresh), and the pool stores that in
+/// account_state_accounts in the same file.
 #[test]
 fn terminal_disable_is_stored_in_the_file_a_pre_s1_binary_reads() {
 	let dir = tempfile::tempdir().expect("temporary directory");
@@ -266,28 +280,33 @@ fn terminal_disable_is_stored_in_the_file_a_pre_s1_binary_reads() {
 		let store = CredentialStore::open(&path, keys()).expect("open the store");
 		let metadata = store
 			.import_oauth_bundle(OAuthCredentialImport {
-				account_id: account.clone(),
-				principal_id: principal.clone(),
-				access_token: SecretString::from("access-rt-0"),
+				account_id:    account.clone(),
+				principal_id:  principal.clone(),
+				access_token:  SecretString::from("access-rt-0"),
 				refresh_token: SecretString::from("rt-0"),
-				expires_at: now,
-				imported_at: now,
-				origin: CredentialOrigin::Persistent,
+				expires_at:    now,
+				imported_at:   now,
+				origin:        CredentialOrigin::Persistent,
 			})
 			.expect("import the account");
 		let state = Arc::new(AccountStateStore::open(&path).expect("account state"));
 		let pool = AccountPool::with_store(state).expect("account pool");
-		pool.upsert(AccountRecord {
-			account: account.clone(),
-			principal: principal.clone(),
-			provider: ProviderId::from("provider"),
-			routes: BTreeSet::new(),
-			enabled: true,
-			credential_generation: metadata.generation,
-			routing: AccountRoutingContext::default(),
-		})
-		.expect("register the account");
-		assert!(pool.set_enabled(&account, false).expect("disable the account"));
+		pool
+			.upsert(AccountRecord {
+				account:               account.clone(),
+				principal:             principal.clone(),
+				provider:              ProviderId::from("provider"),
+				routes:                BTreeSet::new(),
+				enabled:               true,
+				credential_generation: metadata.generation,
+				routing:               AccountRoutingContext::default(),
+			})
+			.expect("register the account");
+		assert!(
+			pool
+				.set_enabled(&account, false)
+				.expect("disable the account")
+		);
 	}
 	let stored: i64 = raw(&path)
 		.query_row(
