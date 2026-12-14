@@ -17,7 +17,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use omp_core::{Str, sf};
 use omp_ext::scheme::MAX_DECLARED_WRITE_BYTES;
-use omp_tool::FetchEffects;
+use omp_tool::{FetchEffects, InvocationPins, ResolutionPin};
 use omp_tools::read::resolver::Scheme;
 use parking_lot::RwLock;
 
@@ -33,6 +33,15 @@ use crate::{
 /// Fixed refusal for a declared-scheme write whose scheme is not live and
 /// writable.
 pub const WRITE_NOT_ENABLED: &str = "declared scheme writes are not enabled";
+
+/// Fixed refusal for a declared-scheme write whose declaration changed after
+/// the write was judged for approval (ADR 0050, write-contract amendment).
+pub const WRITE_DECLARATION_CHANGED: &str =
+	"a declared scheme changed after its write was judged for approval; the write is refused";
+
+/// The resolver name under which a write's judgment pins the declaration it
+/// read.
+const WRITE_DECLARATION_PIN: &str = "scheme-write-declaration";
 
 /// The subagent recursion depth a write's connection reported (ADR 0050, second
 /// amendment).
@@ -324,6 +333,32 @@ impl SchemeGeneration {
 		live.writable.then(|| write_bound(live))
 	}
 
+	/// The declaration a write to `url` is judged under: every field of the live
+	/// scheme that the write's admission or effects depend on, or `undeclared`.
+	/// A write is refused when this differs from the declaration its judgment
+	/// pinned.
+	fn write_declaration(&self, url: &str) -> Str {
+		let Some(scheme) = scheme_of(url) else {
+			return Str::new_static("undeclared");
+		};
+		let schemes = self.schemes.read();
+		let Some(live) = schemes.get(scheme.as_str()) else {
+			return Str::new_static("undeclared");
+		};
+		Str::from(format!(
+			"owner={};writable={};subagent_writable={};max_write_bytes={:?};immutable={};fetch={};\
+			 credentials={};description={:?}",
+			live.owner,
+			live.writable,
+			live.subagent_writable,
+			live.max_write_bytes,
+			live.immutable,
+			live.fetch,
+			live.credentials,
+			live.description.as_ref().map(Str::as_str),
+		))
+	}
+
 	/// The live declaration of the URL's scheme, when it is writable.
 	fn writable_live(&self, url: &str) -> Option<LiveScheme> {
 		let scheme = scheme_of(url)?;
@@ -486,6 +521,12 @@ impl HostResources for SchemeGeneration {
 	}
 
 	async fn resolve_write(&self, url: &str, content: String) -> Result<HostResourceResult, Str> {
+		if let Some(judged) = InvocationPins::pinned(WRITE_DECLARATION_PIN, url) {
+			let current = self.write_declaration(url);
+			if judged.target.as_ref().map(Str::as_str) != Some(current.as_str()) {
+				return Err(Str::new_static(WRITE_DECLARATION_CHANGED));
+			}
+		}
 		let Some(live) = self.writable_live(url) else {
 			return Err(Str::new_static(WRITE_NOT_ENABLED));
 		};
@@ -544,10 +585,16 @@ impl HostResources for SchemeGeneration {
 		SchemeGeneration::subagent_writable(self, url)
 	}
 
-	fn write_effects(&self, url: &str) -> omp_tool::Effects {
+	fn write_effects(&self, url: &str) -> Option<omp_tool::Effects> {
+		// The first judgment of a call pins the declaration it read; a write that
+		// would run under another declaration is refused in `resolve_write`.
+		let _ = InvocationPins::pin(WRITE_DECLARATION_PIN, url, || ResolutionPin {
+			target: Some(self.write_declaration(url)),
+			fetch:  None,
+		});
 		match self.writable_live(url) {
-			Some(live) if !live.fetch && !live.credentials => omp_tool::Effects::empty(),
-			_ => omp_tool::Effects::unknown(),
+			Some(live) if !live.fetch && !live.credentials => Some(omp_tool::Effects::empty()),
+			_ => None,
 		}
 	}
 }

@@ -126,6 +126,13 @@ client and framing boundary; it does not contain an alternate host.
   connection without the recursion-depth capability, and every extension connection,
   is depth-unknown; an absent field on an announcing connection is 0. A refused write
   is SubagentWriteRefused, a write fault.
+- Declared-scheme write approval (ADR 0050, write-contract amendment, 2026-12-13): a
+  `write` to a declared scheme is judged by `HostResources::write_effects`, which
+  yields `Some(Effects::empty())` only for a live writable declaration with neither
+  fetch nor credentials. The first judgment of a call pins the declaration it read;
+  `resolve_write` refuses with `WRITE_DECLARATION_CHANGED` when the declaration the
+  write runs under differs. Undeclared and fetching targets keep the write tool's
+  declared maximum.
 - `approval_relay` carries a daemon command's sandbox amendment prompt to the
   session that issued the command, and answers it there. The
   daemon's host binds no approval route; an attached session advertises
