@@ -202,6 +202,7 @@ impl ChatUiOwner {
 					local_cancel.cancel();
 					let _ = self.ask.answer(
 						id.as_str(),
+						omp_driver::headless::AnswerOrigin::OwnerTerminal,
 						omp_driver::headless::AskReply::Cancelled,
 					);
 					Ok(answer.value.map(|value| vec![remote_selection(&questions[0], value)]))
@@ -217,6 +218,7 @@ impl ChatUiOwner {
 					local_cancel.cancel();
 					let _ = self.ask.answer(
 						id.as_str(),
+						omp_driver::headless::AnswerOrigin::OwnerTerminal,
 						omp_driver::headless::AskReply::Cancelled,
 					);
 					Ok(None)
@@ -1224,7 +1226,10 @@ mod tests {
 				panic!("dialog answers");
 			};
 			let reply = answers.map_or(AskReply::Cancelled, AskReply::Answers);
-			assert!(ask.answer(id.as_str(), reply), "the extension request was waiting");
+			assert!(
+				ask.answer(id.as_str(), omp_driver::headless::AnswerOrigin::OwnerTerminal, reply),
+				"the extension request was waiting"
+			);
 		})
 		.await
 		.expect("host thread");

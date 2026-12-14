@@ -3321,7 +3321,7 @@ fn answer_ask(
 		Some(answers) => omp_driver::headless::AskReply::Answers(answers),
 		None => omp_driver::headless::AskReply::Cancelled,
 	};
-	if !route.answer(id, reply) {
+	if !route.answer(id, omp_driver::headless::AnswerOrigin::OwnerTerminal, reply) {
 		tracing::debug!(id, "ask reply had no waiting call");
 	}
 }

@@ -57,7 +57,7 @@ use tonic::Status;
 
 use crate::{
 	control_visibility::ControlVisibility,
-	headless::AskReply,
+	headless::{AnswerOrigin, AskReply},
 	session_bridge::{BridgeLimits, Closure, Cursor, Delivery, Polled, SessionBridge, Subscriber},
 	sessions::{KernelHandle, SessionId, SessionRegistry},
 };
@@ -372,7 +372,9 @@ const OWNER_PRINCIPAL: &str = "owner";
 /// The client dials this path, so both sides read it from here.
 #[must_use]
 pub fn socket_path(data_dir: &Path) -> PathBuf {
-	data_dir.join("run").join("session.sock")
+	data_dir
+		.join(omp_envd::exec_settings::OWNER_RUN_DIR)
+		.join("session.sock")
 }
 
 /// An owner-only socket path this process has claimed.
@@ -927,7 +929,7 @@ impl SessionControlAuthority for SessionWire {
 			.ok_or_else(|| SessionControlError::NoUiRoute { session_id: handle.id.clone().into() })?;
 		// The route hands the reply to the waiting request and returns: it
 		// neither waits on the kernel nor touches the session.
-		if !route.answer(request_id.as_str(), reply) {
+		if !route.answer(request_id.as_str(), AnswerOrigin::OwnerSocket, reply) {
 			return Err(SessionControlError::UiRequestNotWaiting { request_id });
 		}
 		Ok(pb::CommandReceipt {

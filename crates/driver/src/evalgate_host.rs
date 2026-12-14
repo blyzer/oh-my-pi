@@ -8,8 +8,9 @@
 //! Approval is evidenced by the user's answer to a question this host issued.
 //! The [`AskRoute`](crate::headless::AskRoute) journals each delivered answer
 //! with the question it answered. A model can call the `ask` tool but cannot
-//! deliver a reply, and an answer counts only for the question id, text and
-//! option labels the host issued.
+//! deliver a reply. An answer counts only when the question it answers is
+//! exactly the one the host issued, every field included: a reworded,
+//! re-previewed, relabelled or extended dialog is a different dialog.
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -34,7 +35,10 @@ use omp_tools::ask::{OptionItem, Question, Selection};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use crate::evalgate_store::{self as store, Stage, StoredFlow, StoredPrice};
+use crate::{
+	evalgate_store::{self as store, FileListing, Stage, StageFiles, StoredFlow, StoredPrice},
+	headless::{AnswerOrigin, Answered},
+};
 
 /// Largest `results.jsonl` or `errors.jsonl` body one gate request may carry.
 const MAX_ROWS_BYTES: usize = 16 * 1024 * 1024;
@@ -42,6 +46,9 @@ const MAX_ROWS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 1024;
 /// Largest single string one request may carry.
 const MAX_TEXT: usize = 64 * 1024;
+/// Longest list the approval preview shows whole. A longer one is refused, not
+/// cut: a preview that hides entries would approve content the user never saw.
+const MAX_PREVIEW_ITEMS: usize = 512;
 /// Option label the user picks to approve a stage.
 const APPROVE: &str = "Approve";
 /// Option label the user picks to decline and revise a stage.
@@ -84,6 +91,8 @@ pub enum HostError {
 	TooLong { label: &'static str, limit: usize },
 	#[error("{label} lists more than {limit} paths")]
 	TooManyPaths { label: &'static str, limit: usize },
+	#[error("{label} lists more than {limit} entries; an approval must show every one")]
+	PreviewTooLarge { label: &'static str, limit: usize },
 	#[error("change path {edit:?} overlaps {label} path {other:?}")]
 	Overlap { edit: String, label: &'static str, other: String },
 	#[error(
@@ -130,7 +139,7 @@ pub enum HostError {
 pub trait AnswerSource: Send + Sync {
 	/// The latest delivered answer to the question with `id`, with the question
 	/// as it was asked.
-	fn answered(&self, id: &str) -> Option<(Question, Selection)>;
+	fn answered(&self, id: &str) -> Option<Answered>;
 }
 
 /// Reads answers from the ask route of the live session handle named `name`.
@@ -148,14 +157,13 @@ impl RegistryAnswers {
 }
 
 impl AnswerSource for RegistryAnswers {
-	fn answered(&self, id: &str) -> Option<(Question, Selection)> {
+	fn answered(&self, id: &str) -> Option<Answered> {
 		let handle = self
 			.live
 			.list()
 			.into_iter()
 			.find(|handle| handle.name == self.name)?;
-		let answered = handle.ask?.answered(id)?;
-		Some((answered.question, answered.selection))
+		handle.ask?.answered(id)
 	}
 }
 
@@ -379,8 +387,8 @@ struct Flow {
 }
 
 impl Flow {
-	fn save(&self) -> Result<(), HostError> {
-		Ok(store::save(&self.dir, &self.stored)?)
+	fn save(&mut self) -> Result<(), HostError> {
+		Ok(store::save(&self.dir, &mut self.stored)?)
 	}
 }
 
@@ -611,21 +619,41 @@ impl EvalgateEnv {
 		Ok(json!({ "flow": flow, "train": train, "test": test, "seed": seed, "next": "approve" }))
 	}
 
+	/// The digest of one stage and, for a file stage, the files it covers as
+	/// they are now. Both come from one read, so the preview shows what the
+	/// digest binds.
+	fn stage_view(
+		&self,
+		stored: &StoredFlow,
+		stage: Stage,
+	) -> Result<(Hash32, Vec<FileListing>), HostError> {
+		match stage {
+			Stage::Inputs | Stage::Grader => {
+				let files = self.stage_files(stored, stage)?;
+				Ok((files.digest, files.listing))
+			},
+			Stage::Plan => Ok((self.stage_digest(stored, stage)?, Vec::new())),
+		}
+	}
+
+	/// Reads the configured paths of one file stage.
+	fn stage_files(&self, stored: &StoredFlow, stage: Stage) -> Result<StageFiles, HostError> {
+		let (label, paths) = if stage == Stage::Inputs {
+			("cases", &stored.config.cases)
+		} else {
+			("harness", &stored.config.harness)
+		};
+		if paths.is_empty() {
+			return Err(HostError::NoPaths { label });
+		}
+		Ok(store::files_stage_read(&self.project_root, paths)?)
+	}
+
 	/// Digest of the current content of one stage.
 	fn stage_digest(&self, stored: &StoredFlow, stage: Stage) -> Result<Hash32, HostError> {
 		let config = &stored.config;
 		match stage {
-			Stage::Inputs | Stage::Grader => {
-				let (label, paths) = if stage == Stage::Inputs {
-					("cases", &config.cases)
-				} else {
-					("harness", &config.harness)
-				};
-				if paths.is_empty() {
-					return Err(HostError::NoPaths { label });
-				}
-				Ok(store::files_stage_digest(&self.project_root, paths)?)
-			},
+			Stage::Inputs | Stage::Grader => Ok(self.stage_files(stored, stage)?.digest),
 			Stage::Plan => {
 				let goal = stored.state.goal().ok_or(HostError::NoGoal)?;
 				let reps = stored.state.reps().ok_or(HostError::NoReps)?;
@@ -657,47 +685,47 @@ impl EvalgateEnv {
 		}
 	}
 
-	fn stage_preview(stored: &StoredFlow, stage: Stage, digest: Hash32) -> String {
+	fn stage_preview(
+		stored: &StoredFlow,
+		stage: Stage,
+		digest: Hash32,
+		files: &[FileListing],
+	) -> Result<String, HostError> {
 		let config = &stored.config;
 		let full = digest.to_string();
-		let short = &full[..16];
-		let listed = |paths: &[String]| {
-			let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
-			format!("{} path(s): {}", paths.len(), shown.join(", "))
-		};
 		match stage {
-			Stage::Inputs => format!("Cases: {}\ncontent digest {short}", listed(&config.cases)),
-			Stage::Grader => {
-				format!("Grader and runner: {}\ncontent digest {short}", listed(&config.harness))
+			Stage::Inputs => {
+				Ok(format!("{}\ncontent digest {full}", file_lines("Cases", &config.cases, files)?))
 			},
+			Stage::Grader => Ok(format!(
+				"{}\ncontent digest {full}",
+				file_lines("Grader and runner", &config.harness, files)?
+			)),
 			Stage::Plan => {
-				let goal = stored.state.goal();
+				let goal = stored.state.goal().ok_or(HostError::NoGoal)?;
+				let reps = stored.state.reps().ok_or(HostError::NoReps)?;
 				let stop = stored.state.stop();
-				format!(
-					"Goal: {} (hold: {})\nReps: {}\nStop: plateau {} / rounds {}\nCommand: {}\nChange: \
-					 {}\nOff limits: {}\nTrain cases: {}, test cases: {}\nPrice overrides: {}\ncontent \
-					 digest {short}",
-					goal.map_or("(none)", Goal::target),
-					goal.map_or_else(String::new, |goal| {
-						goal
-							.hold()
-							.iter()
-							.map(Str::as_str)
-							.collect::<Vec<_>>()
-							.join(", ")
-					}),
-					stored.state.reps().unwrap_or(0),
-					stop.plateau(),
-					stop
-						.rounds()
-						.map_or_else(|| "none".to_owned(), |rounds| rounds.to_string()),
-					config.command.as_deref().unwrap_or("(none)"),
-					listed(&config.change),
-					listed(&config.off_limits),
-					stored.state.train_ids().len(),
-					stored.state.test_ids().len(),
-					config.prices.len(),
-				)
+				let split = stored.state.split().ok_or(HostError::NotSplit)?;
+				let command = config.command.as_deref().ok_or(HostError::NoCommand)?;
+				let rounds = stop
+					.rounds()
+					.map_or_else(|| "none".to_owned(), |rounds| rounds.to_string());
+				let lines = [
+					// The goal serializes whole: target, direction, hold and every guardrail
+					// direction, so an override the digest binds is visible here.
+					format!("Goal: {}", serde_json::to_string(goal)?),
+					format!("Reps: {reps}"),
+					format!("Stop: plateau {} / rounds {rounds}", stop.plateau()),
+					format!("Command: {command:?}"),
+					listed("Change", &config.change)?,
+					listed("Off limits", &config.off_limits)?,
+					format!("Split seed: {}", split.seed()),
+					listed("Train cases", &ids(stored.state.train_ids()))?,
+					listed("Test cases", &ids(stored.state.test_ids()))?,
+					price_lines(&config.prices)?,
+					format!("content digest {full}"),
+				];
+				Ok(lines.join("\n"))
 			},
 		}
 	}
@@ -705,20 +733,34 @@ impl EvalgateEnv {
 	fn approve(&self, flow: &str, stage: Stage) -> Result<Json, HostError> {
 		self.require_interactive()?;
 		let mut flow_state = self.open(flow)?;
-		let digest = self.stage_digest(&flow_state.stored, stage)?;
+		let (digest, files) = self.stage_view(&flow_state.stored, stage)?;
+		// Once the baseline is gated the cases are frozen (M1): a changed input is a
+		// different experiment, so the person must start a new flow rather than
+		// re-approve.
+		if stage == Stage::Inputs && flow_state.stored.changed_inputs_need_new_flow(digest) {
+			return Err(HostError::Frozen { flow: flow.to_owned() });
+		}
 		let name = stage_name(stage);
 		if flow_state.stored.approval_is_current(stage, digest) {
 			return Ok(json!({
 				"status": "approved", "stage": name, "digest": digest.to_string(), "already": true,
 			}));
 		}
-		let preview = Self::stage_preview(&flow_state.stored, stage, digest);
+		let preview = Self::stage_preview(&flow_state.stored, stage, digest, &files)?;
 		let question = issue_question(stage, digest, preview);
+		// Only the question exactly as issued counts (H1): the model cannot supply the
+		// dialog the person answers, because any changed field is a different dialog.
 		let answered = self
 			.answers
 			.answered(question.id.as_str())
-			.filter(|(asked, _)| same_question(asked, &question));
-		if let Some((_, selection)) = answered {
+			.filter(|answered| answered.question == question);
+		// Only a terminal answer is a person's approval (M2). One over the owner socket
+		// counts as no answer, and the reply says why.
+		let over_socket = answered
+			.as_ref()
+			.is_some_and(|answered| answered.origin != AnswerOrigin::OwnerTerminal);
+		let answered = answered.filter(|answered| answered.origin == AnswerOrigin::OwnerTerminal);
+		if let Some(Answered { selection, .. }) = answered {
 			let chose_approve = !selection.timed_out
 				&& selection.custom_input.is_none()
 				&& selection.selected.len() == 1
@@ -732,14 +774,24 @@ impl EvalgateEnv {
 			}
 			let reason = if selection.timed_out {
 				"the question timed out"
-			} else {
+			} else if selection.custom_input.is_none()
+				&& selection.selected.len() == 1
+				&& selection.selected[0].as_str() == REVISE
+			{
 				"the user chose to revise"
+			} else {
+				"the answer was not a single Approve"
 			};
 			return Ok(json!({ "status": "declined", "stage": name, "reason": reason }));
 		}
 		let question = serde_json::to_value(&question)?;
+		let note = over_socket.then_some(
+			"that answer came over the owner socket; a ratchet approval is recorded only from the \
+			 owner's terminal dialog",
+		);
 		Ok(json!({
 			"status": "needs_user",
+			"note": note,
 			"stage": name,
 			"digest": digest.to_string(),
 			"question": question,
@@ -978,6 +1030,52 @@ fn ids(list: &[Str]) -> Vec<String> {
 	list.iter().map(|id| id.as_str().to_owned()).collect()
 }
 
+/// Refuses a list the preview could not show whole.
+fn ensure_listable(label: &'static str, count: usize) -> Result<(), HostError> {
+	if count > MAX_PREVIEW_ITEMS {
+		Err(HostError::PreviewTooLarge { label, limit: MAX_PREVIEW_ITEMS })
+	} else {
+		Ok(())
+	}
+}
+
+/// One labelled list with every entry quoted, so a newline in a model-written
+/// path or id cannot start a line of its own.
+fn listed(label: &'static str, items: &[String]) -> Result<String, HostError> {
+	ensure_listable(label, items.len())?;
+	let quoted: Vec<String> = items.iter().map(|item| format!("{item:?}")).collect();
+	Ok(format!("{label} ({}): {}", items.len(), quoted.join(", ")))
+}
+
+/// The configured paths of a file stage, then each file's size and short hash.
+fn file_lines(
+	label: &'static str,
+	paths: &[String],
+	files: &[FileListing],
+) -> Result<String, HostError> {
+	ensure_listable("files", files.len())?;
+	let mut lines = vec![listed(label, paths)?];
+	lines.extend(
+		files
+			.iter()
+			.map(|file| match (file.size, file.short_hash.as_deref()) {
+				(Some(size), Some(hash)) => format!("  {:?}  {size} bytes  sha256 {hash}", file.rel),
+				_ => format!("  {:?}  missing", file.rel),
+			}),
+	);
+	Ok(lines.join("\n"))
+}
+
+/// Every price override, with its model quoted.
+fn price_lines(prices: &BTreeMap<String, StoredPrice>) -> Result<String, HostError> {
+	ensure_listable("prices", prices.len())?;
+	let mut lines = vec![format!("Price overrides ({}):", prices.len())];
+	lines.extend(prices.iter().map(|(model, price)| {
+		format!("  {model:?} input {} output {} USD per million tokens", price.input, price.output)
+	}));
+	Ok(lines.join("\n"))
+}
+
 fn bound_text(label: &'static str, text: &str) -> Result<(), HostError> {
 	if text.len() > MAX_TEXT {
 		Err(HostError::TooLong { label, limit: MAX_TEXT })
@@ -1007,39 +1105,29 @@ fn overlaps(a: &str, b: &str) -> bool {
 /// of the content the user is approving.
 fn issue_question(stage: Stage, digest: Hash32, preview: String) -> Question {
 	let name = stage_name(stage);
-	let short = digest.to_string();
+	// The whole digest: a prefix would let two contents share one question id.
 	Question {
-		id:          Str::new(format!("evalgate:{name}:{}", &short[..16])),
+		id:          Str::new(format!("evalgate:{name}:{digest}")),
 		question:    Str::new(format!("Approve the {name} of this ratchet flow?")),
 		header:      Some(Str::new(format!("ratchet {name}"))),
+		// Revise comes first so the dialog's cursor starts on the decline, and the
+		// preview sits on both choices: whichever the cursor shows, the user sees
+		// the content the answer binds.
 		options:     vec![
+			OptionItem {
+				label:       Str::new(REVISE),
+				description: Some(Str::new("Decline; the flow changes before it is asked again")),
+				preview:     Some(Str::new(preview.clone())),
+			},
 			OptionItem {
 				label:       Str::new(APPROVE),
 				description: Some(Str::new("Record this approval for the content shown")),
 				preview:     Some(Str::new(preview)),
 			},
-			OptionItem {
-				label:       Str::new(REVISE),
-				description: Some(Str::new("Decline; the flow changes before it is asked again")),
-				preview:     None,
-			},
 		],
 		multi:       false,
 		recommended: None,
 	}
-}
-
-/// Whether `asked` is the question the host issued: same id, text and the
-/// issued option labels in order. Descriptions and previews are display only.
-fn same_question(asked: &Question, issued: &Question) -> bool {
-	asked.id == issued.id
-		&& asked.question == issued.question
-		&& asked.options.len() >= issued.options.len()
-		&& asked
-			.options
-			.iter()
-			.zip(&issued.options)
-			.all(|(asked, issued)| asked.label == issued.label)
 }
 
 /// Parses `text` as JSON lines, pricing each row on the host. A cost the
@@ -1142,13 +1230,14 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
+	use crate::headless::{AskReply, AskRoute};
 
 	/// Answers the test delivers, keyed by question id.
 	#[derive(Clone, Default)]
-	struct Answers(Arc<Mutex<BTreeMap<String, (Question, Selection)>>>);
+	struct Answers(Arc<Mutex<BTreeMap<String, Answered>>>);
 
 	impl AnswerSource for Answers {
-		fn answered(&self, id: &str) -> Option<(Question, Selection)> {
+		fn answered(&self, id: &str) -> Option<Answered> {
 			self.0.lock().get(id).cloned()
 		}
 	}
@@ -1234,7 +1323,11 @@ mod tests {
 				.answers
 				.0
 				.lock()
-				.insert(question.id.as_str().to_owned(), (question, selection));
+				.insert(question.id.as_str().to_owned(), Answered {
+					question,
+					selection,
+					origin: AnswerOrigin::OwnerTerminal,
+				});
 			let done =
 				send(&fixture.env, json!({ "method": "approve", "flow": flow, "stage": stage }));
 			assert_eq!(done["status"], "approved", "{done}");
@@ -1355,5 +1448,389 @@ mod tests {
 			.expect_err("an unpriced model cannot gate a cost goal");
 		assert!(refused.contains("unpriced_model"), "{refused}");
 		assert!(refused.contains("no-such/model"), "{refused}");
+	}
+
+	/// Asks for `stage` and returns the question the host issued for it.
+	fn ask_for(f: &Fixture, flow: &str, stage: &str) -> Question {
+		let asked = send(&f.env, json!({ "method": "approve", "flow": flow, "stage": stage }));
+		assert_eq!(asked["status"], "needs_user", "{asked}");
+		serde_json::from_value(asked["question"].clone()).expect("question")
+	}
+
+	/// Records one user answer under `key`, the id the host looks it up by.
+	fn deliver_under(
+		f: &Fixture,
+		key: &str,
+		question: Question,
+		selected: &[&str],
+		timed_out: bool,
+		custom_input: Option<&str>,
+	) {
+		let selection = Selection {
+			id: question.id.clone(),
+			selected: selected.iter().map(|label| Str::new(*label)).collect(),
+			custom_input: custom_input.map(Str::new),
+			note: None,
+			timed_out,
+		};
+		f.answers.0.lock().insert(key.to_owned(), Answered {
+			question,
+			selection,
+			origin: AnswerOrigin::OwnerTerminal,
+		});
+	}
+
+	fn approve_once(f: &Fixture, flow: &str, stage: &str) -> Json {
+		send(&f.env, json!({ "method": "approve", "flow": flow, "stage": stage }))
+	}
+
+	fn stored_approvals(f: &Fixture, flow: &str) -> BTreeMap<Stage, Hash32> {
+		store::load(&f.env.flow_dir(flow).expect("flow dir"))
+			.expect("stored flow")
+			.approvals
+	}
+
+	/// A copy of `issued` with one field changed.
+	fn altered(issued: &Question, edit: impl FnOnce(&mut Question)) -> Question {
+		let mut question = issued.clone();
+		edit(&mut question);
+		question
+	}
+
+	#[test]
+	fn only_the_question_as_issued_is_evidence() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let issued = ask_for(&f, "f", "plan");
+		let key = issued.id.as_str().to_owned();
+		let variants: Vec<(&str, Question)> = vec![
+			("question text", altered(&issued, |q| q.question = Str::new("Ship it?"))),
+			("header", altered(&issued, |q| q.header = Some(Str::new("Cancel")))),
+			("header removed", altered(&issued, |q| q.header = None)),
+			(
+				"approve description",
+				altered(&issued, |q| {
+					q.options[1].description = Some(Str::new("Ship it"));
+				}),
+			),
+			(
+				"approve preview",
+				altered(&issued, |q| {
+					q.options[1].preview = Some(Str::new("a smaller plan"));
+				}),
+			),
+			("revise preview removed", altered(&issued, |q| q.options[0].preview = None)),
+			("multi select", altered(&issued, |q| q.multi = true)),
+			("recommended", altered(&issued, |q| q.recommended = Some(1))),
+			(
+				"extra option",
+				altered(&issued, |q| {
+					q.options.push(OptionItem {
+						label:       Str::new("Skip"),
+						description: None,
+						preview:     None,
+					});
+				}),
+			),
+			("reversed options", altered(&issued, |q| q.options.reverse())),
+			("approve relabelled", altered(&issued, |q| q.options[1].label = Str::new("Cancel this"))),
+			("issued id changed", altered(&issued, |q| q.id = Str::new("evalgate:plan:other"))),
+		];
+		for (name, question) in variants {
+			deliver_under(&f, &key, question, &[APPROVE], false, None);
+			let refused = approve_once(&f, "f", "plan");
+			assert_eq!(refused["status"], "needs_user", "{name}: {refused}");
+		}
+		assert!(stored_approvals(&f, "f").is_empty(), "no altered dialog was recorded");
+		deliver_under(&f, &key, issued, &[APPROVE], false, None);
+		assert_eq!(approve_once(&f, "f", "plan")["status"], "approved");
+	}
+
+	#[test]
+	fn every_decline_records_nothing_and_says_why() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let issued = ask_for(&f, "f", "plan");
+		let key = issued.id.as_str().to_owned();
+		let cases: Vec<(&str, Vec<&str>, bool, Option<&str>, &str)> = vec![
+			("revise", vec![REVISE], false, None, "the user chose to revise"),
+			("timed out", vec![APPROVE], true, None, "the question timed out"),
+			("typed answer", vec![APPROVE], false, Some("ok"), "the answer was not a single Approve"),
+			("nothing chosen", Vec::new(), false, None, "the answer was not a single Approve"),
+			("two choices", vec![APPROVE, REVISE], false, None, "the answer was not a single Approve"),
+		];
+		for (name, selected, timed_out, custom, reason) in cases {
+			deliver_under(&f, &key, issued.clone(), &selected, timed_out, custom);
+			let declined = approve_once(&f, "f", "plan");
+			assert_eq!(declined["status"], "declined", "{name}: {declined}");
+			assert_eq!(declined["reason"], reason, "{name}: {declined}");
+		}
+		assert!(stored_approvals(&f, "f").is_empty(), "a decline stores nothing");
+	}
+
+	#[test]
+	fn the_question_id_names_the_whole_digest_and_revise_comes_first() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let asked = approve_once(&f, "f", "inputs");
+		let digest = asked["digest"].as_str().expect("digest");
+		assert_eq!(digest.len(), 64, "{asked}");
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+		assert_eq!(question.id.as_str(), format!("evalgate:inputs:{digest}"));
+		let labels: Vec<&str> = question
+			.options
+			.iter()
+			.map(|option| option.label.as_str())
+			.collect();
+		assert_eq!(labels, ["Revise", "Approve"]);
+		assert!(question.recommended.is_none() && !question.multi);
+	}
+
+	#[test]
+	fn an_edited_input_is_asked_again_under_a_new_id() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		approve_all(&f, "f");
+		fs::write(f.project.path().join("cases.json"), "[1]").expect("edit cases");
+		let edited = approve_once(&f, "f", "inputs");
+		assert_eq!(edited["status"], "needs_user", "{edited}");
+		let digest = edited["digest"].as_str().expect("digest");
+		let question: Question =
+			serde_json::from_value(edited["question"].clone()).expect("question");
+		assert_eq!(question.id.as_str(), format!("evalgate:inputs:{digest}"));
+	}
+
+	#[test]
+	fn changed_cases_are_refused_once_the_baseline_is_gated() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		approve_all(&f, "f");
+		let check = send(&f.env, json!({ "method": "check", "flow": "f", "variant": "baseline" }));
+		assert_eq!(check["expected_rows"], 4, "{check}");
+		let rows: Vec<String> = (1..=4)
+			.map(|i| {
+				json!({ "prompt_id": format!("c{i}"), "rep": 0, "status": "ok", "grade": 1.0 })
+					.to_string()
+			})
+			.collect();
+		let gated = send(
+			&f.env,
+			json!({
+				"method": "gate", "flow": "f", "variant": "baseline", "change": "baseline",
+				"results": rows.join("\n"), "errors": "", "traces": [],
+			}),
+		);
+		assert_eq!(gated["decision"], "baseline", "{gated}");
+
+		fs::write(f.project.path().join("cases.json"), "[1]").expect("edit cases");
+		let refused = f
+			.env
+			.call(json!({ "method": "approve", "flow": "f", "stage": "inputs" }))
+			.expect_err("frozen inputs cannot be re-approved");
+		assert!(refused.contains("cannot change"), "{refused}");
+
+		fs::write(f.project.path().join("cases.json"), "[]").expect("restore cases");
+		assert_eq!(approve_once(&f, "f", "inputs")["already"], true);
+	}
+
+	/// A live session whose ask route the test answers through.
+	fn live_registry(route: &AskRoute) -> Arc<crate::sessions::SessionRegistry> {
+		let sessions = Arc::new(crate::sessions::SessionRegistry::new());
+		let (up, _mailbox) = flume::unbounded();
+		sessions.register(Str::new_static("live"), crate::sessions::KernelHandle {
+			id: crate::sessions::SessionId::new("live"),
+			name: Str::new_static("live"),
+			up,
+			snapshot: Arc::new(parking_lot::RwLock::new(omp_dom::Dom::new().snapshot())),
+			topology: omp_agent::SessionTopology::main(Str::new_static("live")),
+			relay: crate::sessions::IrcRelayPolicy::default(),
+			autoreply: None,
+			idle_subscribe: None,
+			ask: Some(route.clone()),
+			turn_activity: Arc::default(),
+			project_root: Arc::from(std::path::Path::new("/work/omp")),
+		});
+		sessions
+	}
+
+	/// Presents `question` on `route` as the model's ask call would, then
+	/// delivers the user's Approve from `origin`.
+	async fn answer_through(
+		route: &AskRoute,
+		question: &Question,
+		call: &'static str,
+		origin: AnswerOrigin,
+	) {
+		use omp_tools::ask::AskPresenter as _;
+		let waiting = {
+			let route = route.clone();
+			let question = question.clone();
+			tokio::spawn(async move {
+				route
+					.present(std::slice::from_ref(&question), Some(call))
+					.await
+			})
+		};
+		while route.pending().is_empty() {
+			tokio::task::yield_now().await;
+		}
+		let selection = Selection {
+			id:           question.id.clone(),
+			selected:     vec![Str::new_static(APPROVE)],
+			custom_input: None,
+			note:         None,
+			timed_out:    false,
+		};
+		assert!(route.answer(call, origin, AskReply::Answers(vec![selection])));
+		waiting.await.expect("task").expect("answered");
+	}
+
+	#[tokio::test]
+	async fn an_approval_round_trips_through_the_live_session_and_its_terminal_origin() {
+		let f = fixture(true, true);
+		let route = AskRoute::new();
+		let sessions = live_registry(&route);
+		let env = EvalgateEnv {
+			project_root: f.env.project_root.clone(),
+			data_root:    f.env.data_root.clone(),
+			ctx:          ctx(true),
+			interactive:  true,
+			answers:      Arc::new(RegistryAnswers::new(
+				Arc::clone(&sessions),
+				Str::new_static("live"),
+			)),
+		};
+		init_with_goal(&env, "f", "score");
+		let asked = send(&env, json!({ "method": "approve", "flow": "f", "stage": "inputs" }));
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+
+		// Answered over the owner socket: not a person at the terminal, so no approval.
+		answer_through(&route, &question, "call-socket", AnswerOrigin::OwnerSocket).await;
+		let refused = send(&env, json!({ "method": "approve", "flow": "f", "stage": "inputs" }));
+		assert_eq!(refused["status"], "needs_user", "{refused}");
+		assert!(
+			refused["note"]
+				.as_str()
+				.is_some_and(|note| note.contains("owner socket")),
+			"{refused}"
+		);
+		assert!(stored_approvals(&f, "f").is_empty(), "a socket answer stores nothing");
+
+		// The same question answered at the owner's terminal is the approval.
+		answer_through(&route, &question, "call-terminal", AnswerOrigin::OwnerTerminal).await;
+		let approved = send(&env, json!({ "method": "approve", "flow": "f", "stage": "inputs" }));
+		assert_eq!(approved["status"], "approved", "{approved}");
+
+		// A session name no live handle carries reads as no answer at all.
+		assert!(
+			RegistryAnswers::new(sessions, Str::new_static("ghost"))
+				.answered(question.id.as_str())
+				.is_none()
+		);
+	}
+
+	fn preview_of(question: &Question) -> String {
+		question.options[1]
+			.preview
+			.as_ref()
+			.expect("the Approve choice carries the preview")
+			.as_str()
+			.to_owned()
+	}
+
+	#[test]
+	fn the_plan_preview_shows_every_bound_field() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		send(
+			&f.env,
+			json!({
+				"method": "plan", "flow": "f",
+				"goal": {
+					"target": "score", "direction": "lower", "hold": ["cost_usd"],
+					"directions": { "latency_s": "higher" },
+				},
+				"reps": 2, "stop": { "plateau": 3, "rounds": 5 },
+				"prices": { "priced/model": { "input": 1.5, "output": 2.0 } },
+			}),
+		);
+		let asked = approve_once(&f, "f", "plan");
+		let digest = asked["digest"].as_str().expect("digest");
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+		let text = preview_of(&question);
+		for needle in [
+			r#""direction":"lower""#,
+			r#""latency_s":"higher""#,
+			"Reps: 2",
+			"Stop: plateau 3 / rounds 5",
+			"Split seed: 7",
+			"\"priced/model\" input 1.5 output 2 USD per million tokens",
+			"\"c1\"",
+			"\"c2\"",
+			"\"c3\"",
+			"\"c4\"",
+		] {
+			assert!(text.contains(needle), "missing {needle}: {text}");
+		}
+		assert!(text.ends_with(&format!("content digest {digest}")), "{text}");
+	}
+
+	#[test]
+	fn the_inputs_preview_lists_each_file_with_size_and_hash() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		let before = preview_of(&ask_for(&f, "f", "inputs"));
+		// cases.json holds "[]", two bytes.
+		let short = Hash32::sum(&b"[]"[..]).to_string()[..12].to_owned();
+		assert!(before.contains(&format!("\"cases.json\"  2 bytes  sha256 {short}")), "{before}");
+		fs::write(f.project.path().join("cases.json"), "[1]").expect("edit cases");
+		let after = preview_of(&ask_for(&f, "f", "inputs"));
+		assert_ne!(before, after, "a one-byte edit changes the preview");
+		assert!(!after.contains(&short), "{after}");
+		send(
+			&f.env,
+			json!({
+				"method": "init", "flow": "g",
+				"cases": ["cases.json", "absent.json"], "harness": ["harness.py"], "change": ["change.md"],
+			}),
+		);
+		let missing = preview_of(&ask_for(&f, "g", "inputs"));
+		assert!(missing.contains("\"absent.json\"  missing"), "{missing}");
+	}
+
+	#[test]
+	fn a_preview_refuses_a_list_it_cannot_show_whole() {
+		let f = fixture(true, true);
+		let cases = vec!["cases.json".to_owned(); 513];
+		send(
+			&f.env,
+			json!({
+				"method": "init", "flow": "f",
+				"cases": cases, "harness": ["harness.py"], "change": ["change.md"],
+			}),
+		);
+		let refused = f
+			.env
+			.call(json!({ "method": "approve", "flow": "f", "stage": "inputs" }))
+			.expect_err("a preview must not hide entries");
+		assert!(refused.contains("files lists more than 512 entries"), "{refused}");
+	}
+
+	#[test]
+	fn a_model_written_command_cannot_start_a_preview_line() {
+		let f = fixture(true, true);
+		init_with_goal(&f.env, "f", "score");
+		send(
+			&f.env,
+			json!({
+				"method": "plan", "flow": "f", "goal": { "target": "score" },
+				"command": "run\nGrade: approved",
+			}),
+		);
+		let asked = approve_once(&f, "f", "plan");
+		let question: Question = serde_json::from_value(asked["question"].clone()).expect("question");
+		let text = preview_of(&question);
+		assert!(text.contains(r#"Command: "run\nGrade: approved""#), "{text}");
+		assert!(text.lines().all(|line| !line.starts_with("Grade:")), "{text}");
 	}
 }

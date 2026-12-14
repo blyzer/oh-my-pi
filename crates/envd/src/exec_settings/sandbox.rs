@@ -571,6 +571,15 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 		.is_some_and(|name| CREDENTIAL_STORE_FILES.contains(&name))
 }
 
+/// Directory under the data directory that holds the ratchet's host store
+/// (ADR 0061). A sandboxed write there could forge an approval, so it is
+/// protected.
+pub const EVALGATE_STORE_DIR: &str = "evalgate";
+/// Directory under the data directory that holds the owner socket. A sandboxed
+/// process that reaches the socket could answer a waiting question, so it is
+/// protected.
+pub const OWNER_RUN_DIR: &str = "run";
+
 /// Returns the same protected paths for both the launching process and its
 /// envd.
 ///
@@ -578,6 +587,7 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 /// files are also denied to sandboxed reads (see [`is_credential_store_path`]).
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
+	candidates.extend([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)]);
 	candidates.extend(credential_store_paths(data_dir));
 	// The config root holds `config.cfg`, the agent assets and the cfg scripts
 	// (`~/.o2`, or `OMP_CONFIG_DIR`). The active profile directory sits under
@@ -646,6 +656,7 @@ fn protected_paths_for_host(data_dir: Option<&Path>, home: Option<&Path>) -> Vec
 		(Some(data_dir), Some(home)) => protected_write_paths(data_dir, home),
 		(Some(data_dir), None) => {
 			let mut paths = std::iter::once(data_dir.join("ext"))
+				.chain([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)])
 				.chain(credential_store_paths(data_dir))
 				.map(protected_spelling)
 				.collect::<Vec<_>>();
@@ -1184,8 +1195,14 @@ mod tests {
 		let profile_dir = canonical_under_home(
 			omp_core::dirs::profile_config_dir(&home).expect("profile config root"),
 		);
-		let mut expected =
-			vec![real.join("data-real/ext"), canonical_extension_root, config_root, profile_dir];
+		let mut expected = vec![
+			real.join("data-real/ext"),
+			real.join("data-real").join(EVALGATE_STORE_DIR),
+			real.join("data-real").join(OWNER_RUN_DIR),
+			canonical_extension_root,
+			config_root,
+			profile_dir,
+		];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
 		expected.dedup();
@@ -1276,6 +1293,7 @@ mod tests {
 		// The config root contains the extension root, so it is one more entry.
 		let mut expected = vec![extension_root, omp_core::dirs::config_dir(&home)];
 		expected.extend(credential_store_paths(&data_dir));
+		expected.extend([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)]);
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
 	}
@@ -1294,7 +1312,11 @@ mod tests {
 		symlink(real.join("data-real"), real.join("data")).expect("data link");
 		let data_dir = real.join("data");
 
-		let mut expected = vec![real.join("data-real/ext")];
+		let mut expected = vec![
+			real.join("data-real/ext"),
+			real.join("data-real").join(EVALGATE_STORE_DIR),
+			real.join("data-real").join(OWNER_RUN_DIR),
+		];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
 		assert_eq!(protected_paths_for_host(Some(data_dir.as_path()), None), expected);

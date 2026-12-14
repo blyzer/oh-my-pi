@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Directory under the data root that holds every flow store.
-pub const STORE_DIR_NAME: &str = "evalgate";
+pub const STORE_DIR_NAME: &str = omp_envd::exec_settings::EVALGATE_STORE_DIR;
 /// File inside a flow directory that holds its state, approvals and digests.
 pub const STATE_FILE_NAME: &str = "state.json";
 /// Directory inside a flow directory that holds the round snapshots.
@@ -62,6 +62,13 @@ pub enum StoreError {
 		#[source]
 		source: serde_json::Error,
 	},
+	/// The state on disk moved on since this copy was loaded, so this save would
+	/// overwrite another save.
+	#[error(
+		"flow state at {path:?} changed on disk (loaded revision {expected}, found {found}); reopen \
+		 the flow"
+	)]
+	Stale { path: PathBuf, expected: u64, found: u64 },
 	/// The state could not be encoded.
 	#[error("flow state cannot be encoded")]
 	Encode(#[source] serde_json::Error),
@@ -109,6 +116,10 @@ pub struct StoredFlow {
 	/// Host-owned configuration (ADR 0061 R2); absent in older state files.
 	#[serde(default)]
 	pub config:     FlowConfig,
+	/// Saves this state has made; a save applies only to the revision it loaded
+	/// (L5).
+	#[serde(default)]
+	pub revision:   u64,
 }
 
 /// A price the operator set for one model, in USD per million tokens.
@@ -240,13 +251,30 @@ pub fn load(flow_dir: &Path) -> Result<StoredFlow, StoreError> {
 ///
 /// Returns an error when the directory cannot be created, the state cannot be
 /// encoded, or the commit fails.
-pub fn save(flow_dir: &Path, stored: &StoredFlow) -> Result<(), StoreError> {
+pub fn save(flow_dir: &Path, stored: &mut StoredFlow) -> Result<(), StoreError> {
 	fs::create_dir_all(flow_dir)
 		.map_err(|source| StoreError::Io { path: flow_dir.to_path_buf(), source })?;
-	let bytes = serde_json::to_vec_pretty(stored).map_err(StoreError::Encode)?;
-	omp_cache::atomic::commit(&flow_dir.join(STATE_FILE_NAME), &bytes, || true)?;
-	Ok(())
+	let path = flow_dir.join(STATE_FILE_NAME);
+	// The check and the commit run under one lock, so two saves in this process
+	// cannot both pass the check for the same revision.
+	let _guard = SAVE_LOCK.lock();
+	let found = load(flow_dir)?.revision;
+	if found != stored.revision {
+		return Err(StoreError::Stale { path, expected: stored.revision, found });
+	}
+	stored.revision += 1;
+	let committed = match serde_json::to_vec_pretty(stored) {
+		Ok(bytes) => omp_cache::atomic::commit(&path, &bytes, || true).map_err(StoreError::from),
+		Err(source) => Err(StoreError::Encode(source)),
+	};
+	if committed.is_err() {
+		stored.revision -= 1;
+	}
+	committed
 }
+
+/// Serializes every save in this process (see [`save`]).
+static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Snapshots the result rows a round was judged on and records their digest,
 /// then saves the state. The snapshot is the store's own copy: later edits to
@@ -342,13 +370,34 @@ fn collect(
 	Ok(())
 }
 
-/// Digest of an `inputs` or `grader` stage: the configured paths' bytes, read
-/// now from `project_root`.
+/// One configured file as the host read it, for the approval preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileListing {
+	/// POSIX path relative to the project root.
+	pub rel:        String,
+	/// Byte length, or `None` when the configured path does not exist.
+	pub size:       Option<u64>,
+	/// The first 12 hex digits of the file's SHA-256, or `None` when missing.
+	pub short_hash: Option<String>,
+}
+
+/// The digest of a file stage and the files it covers, from one read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageFiles {
+	/// The digest an approval binds.
+	pub digest:  Hash32,
+	/// Every file the digest saw, sorted by path.
+	pub listing: Vec<FileListing>,
+}
+
+/// Reads the configured paths of an `inputs` or `grader` stage once: the digest
+/// the approval binds and the listing the preview shows come from the same
+/// bytes.
 ///
 /// # Errors
 ///
 /// Fails on an unsafe configured path or an unreadable file.
-pub fn files_stage_digest(project_root: &Path, paths: &[String]) -> Result<Hash32, StoreError> {
+pub fn files_stage_read(project_root: &Path, paths: &[String]) -> Result<StageFiles, StoreError> {
 	let mut owned = Vec::new();
 	for rel in paths {
 		ensure_relative(rel)?;
@@ -358,7 +407,31 @@ pub fn files_stage_digest(project_root: &Path, paths: &[String]) -> Result<Hash3
 		.iter()
 		.map(|(rel, bytes)| FileEntry { rel: rel.as_str(), bytes: bytes.as_deref() })
 		.collect();
-	Ok(files_digest(&entries))
+	let digest = files_digest(&entries);
+	let mut listing: Vec<FileListing> = owned
+		.iter()
+		.map(|(rel, bytes)| FileListing {
+			rel:        rel.clone(),
+			size:       bytes
+				.as_ref()
+				.map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+			short_hash: bytes
+				.as_deref()
+				.map(|bytes| Hash32::sum(bytes).to_string()[..12].to_owned()),
+		})
+		.collect();
+	listing.sort_by(|left, right| left.rel.cmp(&right.rel));
+	Ok(StageFiles { digest, listing })
+}
+
+/// Digest of an `inputs` or `grader` stage: the configured paths' bytes, read
+/// now from `project_root`.
+///
+/// # Errors
+///
+/// Fails on an unsafe configured path or an unreadable file.
+pub fn files_stage_digest(project_root: &Path, paths: &[String]) -> Result<Hash32, StoreError> {
+	Ok(files_stage_read(project_root, paths)?.digest)
 }
 
 /// Digest of the `plan` stage.
@@ -583,8 +656,22 @@ mod tests {
 
 		let mut stored = StoredFlow::default();
 		stored.approve(Stage::Plan, Hash32::sum(b"plan"));
-		save(&dir, &stored).expect("save");
+		save(&dir, &mut stored).expect("save");
 		assert_eq!(load(&dir).expect("load saved flow"), stored);
+	}
+
+	#[test]
+	fn a_stale_copy_cannot_overwrite_a_newer_save() {
+		let data = TempDir::new().expect("data dir");
+		let repo = TempDir::new().expect("repo dir");
+		let dir = flow_dir(data.path(), &canonical(&repo), "inbox").expect("flow dir");
+		let mut first = load(&dir).expect("load");
+		let mut second = load(&dir).expect("load");
+		first.approve(Stage::Plan, Hash32::sum(b"first"));
+		save(&dir, &mut first).expect("first save");
+		second.approve(Stage::Plan, Hash32::sum(b"second"));
+		assert!(matches!(save(&dir, &mut second), Err(StoreError::Stale { .. })));
+		assert_eq!(load(&dir).expect("reload").approvals, first.approvals);
 	}
 
 	#[test]
@@ -602,7 +689,7 @@ mod tests {
 		let data = TempDir::new().expect("data dir");
 		let repo = TempDir::new().expect("repo dir");
 		let dir = flow_dir(data.path(), &canonical(&repo), "inbox").expect("flow dir");
-		save(&dir, &StoredFlow { state: gated_flow(), ..StoredFlow::default() }).expect("save");
+		save(&dir, &mut StoredFlow { state: gated_flow(), ..StoredFlow::default() }).expect("save");
 
 		let mut state = load(&dir).expect("reload").state;
 		assert!(state.baseline_gated());

@@ -8,7 +8,7 @@ pub mod kernel;
 pub mod reflection;
 mod todo;
 
-pub use ask::{Answered, AskReply, AskRoute};
+pub use ask::{AnswerOrigin, Answered, AskReply, AskRoute};
 pub use kernel::{KernelOptions, compose_kernel};
 use omp_core::Str;
 

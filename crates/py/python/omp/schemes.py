@@ -24,6 +24,7 @@ import threading as _threading
 from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass as _dataclass
+from dataclasses import replace as _replace
 from typing import Any as _Any
 from typing import Final as _Final
 
@@ -60,6 +61,10 @@ class UnclaimedSchemeError(SchemeError):
 MAX_SCHEME_BYTES: _Final = 64
 MAX_SCHEMES: _Final = 32
 MAX_DESCRIPTION_BYTES: _Final = 4 * 1024
+# Core ceiling on one write body (ADR 0050 write-contract amendment). Core applies
+# the smaller of a declared `max_write_bytes` and this value; absent applies it.
+MAX_DECLARED_WRITE_BYTES: _Final = 64 * 1024
+_U64_LIMIT: _Final = 2**64
 
 _GRAMMAR: _Final = _re.compile(r"[a-z][a-z0-9+.-]*")
 _ASCII_LOWER: _Final = str.maketrans(_string.ascii_uppercase, _string.ascii_lowercase)
@@ -72,6 +77,8 @@ _readers: dict[str, _Callable[[str], _Any]] = {}
 _writers: dict[str, _Callable[[str, str], _Any]] = {}
 _claimed: frozenset[str] | None = None
 _claims_configured: bool = False
+# Manifest-claimed `max_write_bytes` per spelling; the core fold enforces these (ADR 0050 WC1).
+_claimed_bounds: dict[str, int] = {}
 
 
 def _canonical(spelling: object) -> str:
@@ -102,6 +109,7 @@ class Declaration:
     description: str | None = None
     immutable: bool = False
     writable: bool = False
+    max_write_bytes: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _canonical(self.name))
@@ -119,6 +127,18 @@ class Declaration:
         for key in ("immutable", "writable"):
             if not isinstance(getattr(self, key), bool):
                 raise TypeError(f"scheme {key} must be bool")
+        bound = self.max_write_bytes
+        if bound is not None:
+            if isinstance(bound, bool) or not isinstance(bound, int):
+                raise TypeError("scheme max_write_bytes must be int or None")
+            if not 0 <= bound < _U64_LIMIT:
+                raise SchemeLimitError(
+                    f"scheme max_write_bytes is {bound}; it must fit an unsigned 64-bit count"
+                )
+            if not self.writable:
+                raise SchemeError(
+                    f"URL scheme {self.name!r} sets max_write_bytes but is not writable"
+                )
 
 
 @_dataclass(frozen=True, slots=True)
@@ -151,12 +171,14 @@ def configure_claims(claims: object | None) -> None:
     ``None`` clears claim gating (S1 inert contract). A sequence of spellings or
     declaration mappings enables gating: an unclaimed name is refused.
     """
-    global _claimed, _claims_configured
+    global _claimed, _claims_configured, _claimed_bounds
     if claims is None:
         _claimed = None
         _claims_configured = False
+        _claimed_bounds = {}
         return
     names: set[str] = set()
+    bounds: dict[str, int] = {}
     if isinstance(claims, (str, bytes)) or not isinstance(claims, (list, tuple)):
         raise TypeError("scheme claims must be a sequence of spellings or mappings")
     for index, row in enumerate(claims):
@@ -167,10 +189,17 @@ def configure_claims(claims: object | None) -> None:
             name = row.get("name")
             if not isinstance(name, str):
                 raise TypeError(f"schemes[{index}].name must be str")
-            names.add(_canonical(name))
+            canonical = _canonical(name)
+            names.add(canonical)
+            bound = row.get("max_write_bytes")
+            if bound is not None:
+                if isinstance(bound, bool) or not isinstance(bound, int):
+                    raise TypeError(f"schemes[{index}].max_write_bytes must be int or None")
+                bounds[canonical] = bound
             continue
         raise TypeError(f"schemes[{index}] must be str or mapping")
     _claimed = frozenset(names)
+    _claimed_bounds = bounds
     _claims_configured = True
 
 
@@ -182,6 +211,36 @@ def _require_claimed(name: str) -> None:
         raise UnclaimedSchemeError(
             f"URL scheme {name!r} is not claimed by the manifest"
         )
+
+
+def _adopt_manifest_bound(declaration: Declaration) -> Declaration:
+    """Mirror the manifest bound the core fold enforces (ADR 0050 WC1).
+
+    The core takes `max_write_bytes` from the manifest claim, never from
+    registration, and enforces the smaller of the claim and
+    :data:`MAX_DECLARED_WRITE_BYTES` (ADR 0050: the ceiling applies when the
+    field is "absent or larger", so a larger claim is valid, not an error). The
+    published bound is that effective value, so the row equals what the core
+    enforces. An unset declaration adopts it; a declaration may restate the raw
+    claim or the effective bound; any other bound (including one where the
+    manifest has none) is refused.
+    """
+    if not _claims_configured:
+        return declaration
+    claimed = _claimed_bounds.get(declaration.name)
+    effective = None if claimed is None else min(claimed, MAX_DECLARED_WRITE_BYTES)
+    if declaration.max_write_bytes is None:
+        if effective is None:
+            return declaration
+        return _replace(declaration, max_write_bytes=effective)
+    if declaration.max_write_bytes not in (claimed, effective) or effective is None:
+        raise SchemeError(
+            f"URL scheme {declaration.name!r} declares max_write_bytes "
+            f"{declaration.max_write_bytes}; the manifest claims {claimed!r}"
+        )
+    if declaration.max_write_bytes != effective:
+        return _replace(declaration, max_write_bytes=effective)
+    return declaration
 
 
 def register(
@@ -215,6 +274,7 @@ def register(
     )
     for declaration in batch:
         _require_claimed(declaration.name)
+    batch = tuple(_adopt_manifest_bound(declaration) for declaration in batch)
     if write is not None:
         for declaration in batch:
             if not declaration.writable:
@@ -308,6 +368,7 @@ def _publication_rows(
             "description": declaration.description,
             "immutable": declaration.immutable,
             "writable": declaration.writable,
+            "max_write_bytes": declaration.max_write_bytes,
         }
         for declaration in rows
     ]
@@ -412,6 +473,7 @@ __all__ = (
     "Declaration",
     "DuplicateSchemeError",
     "LiveDeclaration",
+    "MAX_DECLARED_WRITE_BYTES",
     "MAX_DESCRIPTION_BYTES",
     "MAX_SCHEMES",
     "MAX_SCHEME_BYTES",
