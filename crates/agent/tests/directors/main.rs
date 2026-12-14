@@ -1,6 +1,7 @@
 //! Director behavior and arbitration tests.
 
 mod evalgate;
+mod evalgate_spike;
 mod force;
 mod goal;
 mod harness;
