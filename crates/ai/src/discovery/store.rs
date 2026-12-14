@@ -15,6 +15,11 @@ use strum::{Display, EnumString, IntoStaticStr};
 // keys that omitted `cache_scope`.
 const SCHEMA_VERSION: i64 = 5;
 
+// Opens race on the write lock taken by the unconditional schema-version write
+// in `DiscoveryStore::open`; a waiter queues instead of failing with
+// SQLITE_BUSY.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Secret-free identity of one provider discovery cache namespace.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DiscoveryCacheKey {
@@ -115,6 +120,7 @@ impl DiscoveryStore {
 	/// Opens or creates a discovery cache and applies its versioned schema.
 	pub fn open(path: &Path) -> Result<Self, DiscoveryStoreError> {
 		let connection = Connection::open(path)?;
+		connection.busy_timeout(BUSY_TIMEOUT)?;
 		connection.pragma_update(None, "journal_mode", "WAL")?;
 		connection.execute_batch(
 			"CREATE TABLE IF NOT EXISTS discovery_meta (
