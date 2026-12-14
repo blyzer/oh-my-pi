@@ -142,18 +142,18 @@ Nothing from upstream is reused: it has no VM sandbox, and its Vibemon client is
 
 ## Open questions for the owner
 
-- **O1.** Apple's macOS licence for guests: how many macOS guests a Mac may run. Not read (UNVERIFIED). Read it before any macOS-guest work.
-- **O2.** Nested virtualization: whether Virtualization.framework or HVF runs inside GitHub-hosted macOS runners is unknown. Assume VM work is testable only on a self-hosted Mac and a Linux host with `/dev/kvm`.
-- **O3.** Signing and entitlements for a VM backend. `package-macos.yml` is manual, "publishes nothing" and has no signing step (`.github/workflows/package-macos.yml:3-14`), so omp has no signing story to reuse; Vibemon's own macOS binaries need an ad-hoc signature with `hvf.entitlements` (its README).
+- **O1. Answered 2026-12-12 (owner): deferred until the licence is read.** Apple's macOS licence for guests: how many macOS guests a Mac may run. Not read (UNVERIFIED). Read it before any macOS-guest work.
+- **O2. Answered 2026-12-12 (owner): self-hosted only, for now.** Nested virtualization: whether Virtualization.framework or HVF runs inside GitHub-hosted macOS runners is unknown. Assume VM work is testable only on a self-hosted Mac and a Linux host with `/dev/kvm`.
+- **O3. Answered 2026-12-12 (owner): owners assigned.** Signing and entitlements for a VM backend. `package-macos.yml` is manual, "publishes nothing" and has no signing step (`.github/workflows/package-macos.yml:3-14`), so omp has no signing story to reuse; Vibemon's own macOS binaries need an ad-hoc signature with `hvf.entitlements` (its README).
 - **O4. Answered 2026-12-03: the recommendation is accepted.** May a recipe name Tart, given its FSL licence? Recommendation: name Lima and Apple `container` first.
-- **O5.** Seatbelt's removal date. None found. D4 trigger S stands until Apple states one.
-- **O6.** Can general tools (write, shell), not only reads and build runs, target an SSH host? Only `ssh://` reads were found (`crates/ssh/README.md:5-8`); not exhaustively searched. It gates any guest-over-SSH recipe.
+- **O5. Answered 2026-12-12 (owner): agreed, with a broader trigger.** Seatbelt's removal date. None found. D4 trigger S stands until Apple states one.
+- **O6. Answered 2026-12-12 (owner): no, for this scope.** Can general tools (write, shell), not only reads and build runs, target an SSH host? Only `ssh://` reads were found (`crates/ssh/README.md:5-8`); not exhaustively searched. It gates any guest-over-SSH recipe.
 - **O7. Answered 2026-12-03: no Windows release for now; WIN1 and the `omp-py` Windows work stay unscheduled.** Does the owner want a Windows release? It decides WIN1 and the `omp-py` work.
-- **O8.** Hosted Windows minute rates and the cost of one run: not checked. NOT MEASURED.
-- **O9. Answered 2026-12-03: the recommendation is accepted.** Ratify or replace the D5 and D6 numbers, and rule on how a VM-backed view would be requested: `CreateWorktree` has no backend field and an additive field changes the schema revision (`crates/proto/proto/omp/env/v1/env.proto:1154-1160`, `crates/proto/src/lib.rs:51`). Recommendation: keep the view as is and put any VM beneath an environment target, so no schema change is needed.
+- **O8. Answered 2026-12-12 (owner): measure existing runs only.** Hosted Windows minute rates and the cost of one run: not checked. NOT MEASURED.
+- **O9. Answered 2026-12-03: the recommendation is accepted.** On 2026-12-12 the owner also ratified the D5 and D6 numbers (Amendment, 2026-12-12). Ratify or replace the D5 and D6 numbers, and rule on how a VM-backed view would be requested: `CreateWorktree` has no backend field and an additive field changes the schema revision (`crates/proto/proto/omp/env/v1/env.proto:1154-1160`, `crates/proto/src/lib.rs:51`). Recommendation: keep the view as is and put any VM beneath an environment target, so no schema change is needed.
 - **O10. Answered 2026-12-03: the recommendation is accepted.** Is "E2B API only" a requirement? The reference adapter uses Vibemon-specific calls. Recommendation: allow a Vibemon-specific call behind the adapter if X8 cannot pass otherwise, and record the adapter as Vibemon-specific.
-- **O11.** How can a vendor MicroVM backend be supplied? No extension API for `ExecutionBackend` exists and the `Delegated` execution adapter is not in code (Context). Options: a generic in-core adapter that drives a Python extension, or a Rust crate behind a feature. To be settled in ADR 0052's work before any MicroVM code.
-- **O12.** What should the exec sandbox and extension-host spawn do, and show the user, when `sandbox-exec` is gone? They have no fallback today (Context). Decide before trigger S1 or S2 fires, not after.
+- **O11. Answered 2026-12-11 by that day's amendment, item 4; reconciled 2026-12-12.** How can a vendor MicroVM backend be supplied? No extension API for `ExecutionBackend` exists and the `Delegated` execution adapter is not in code (Context). Options: a generic in-core adapter that drives a Python extension, or a Rust crate behind a feature. To be settled in ADR 0052's work before any MicroVM code.
+- **O12. Answered 2026-12-12 (owner): fail closed.** What should the exec sandbox and extension-host spawn do, and show the user, when `sandbox-exec` is gone? They have no fallback today (Context). Decide before trigger S1 or S2 fires, not after.
 
 ## What the review changed
 
@@ -235,6 +235,23 @@ Owner decisions of 2026-12-11. They amend D5 and item 2 ("Hosts") of the first a
 7. **Unchanged.** The Q7 rule (item 3 of the first amendment of 2026-12-10): a Linux VM is never macOS confinement, and Seatbelt stays. D1: no VM-backed macOS sandbox backend. D2: no production MicroVM backend ships until V0 passes, and this amendment authorizes no code. The ComputeSDK exception (second amendment of 2026-12-10), and items 4 and 5 of the first (repo source, Vibemon coupling). Every open question other than O11.
 
 This amendment changes no record's status.
+
+## Amendment (2026-12-12): owner answers to O1, O2, O3, O5, O6, O8, O11 and O12; D5 and D6 ratified; ComputeSDK Trial C2
+
+Owner decisions of 2026-12-12. Each answer below replaces the open question of the same number.
+
+1. **O1: macOS guests wait for the licence.** No macOS-guest work starts until Apple's applicable macOS Software Licence Agreement is read and cited: its version, the hardware it covers, the purposes it permits and its limit on guests. Technical feasibility is not authorization. Linux-guest research is not blocked.
+2. **O2: self-hosted VM testing is the first scope.** VM tests run on a compatible self-hosted Mac and on Linux with an accessible `/dev/kvm`. Nested virtualization on GitHub-hosted macOS runners is UNVERIFIED, not known to be impossible. A VM test detects its backend explicitly; when the backend is missing the test reports unsupported or skipped, never PASS.
+3. **O3: owners for signing.** The VM-backend slice owns implementation, and its acceptance criteria include entitlement and signing validation. The release maintainer owns distribution. The backend stays disabled in distributed builds until those criteria pass. Signing identities and credentials stay outside the repository.
+4. **O5: Seatbelt stays while it works; the trigger is broader.** Reassessment starts when `sandbox-exec` is absent, behaves incompatibly, or fails an enforcement probe, not only when Apple announces a removal date. Trigger S of D4 is read this way.
+5. **O6: no remote write or shell tools in this scope.** General write and shell tools do not target SSH hosts. Existing supported operations are kept, and an unsupported remote operation is reported as unsupported. General remote execution needs its own slice covering authorization, path ownership, cancellation, credentials and auditability.
+6. **O8: estimate from existing runs; no new spend.** Cost is estimated from published runner rates and the billable durations already recorded. Any further paid experiment needs a concrete proposal and a separate spend approval.
+7. **O9 extended: the D5 and D6 numbers are ratified.** This replaces "the numbers stay proposals" in item 3 of the amendment of 2026-12-11. The pass lines for the Apple `container` adapter proposed in the V0 note are not covered; they still need the owner.
+8. **O11: closed after reconciliation.** Item 4 of the amendment of 2026-12-11 answers the same question that O11 asks (how a vendor MicroVM backend is supplied: one generic core capability behind `ExecutionBackend`, every vendor or VM tool an extension adapter). The STATUS row now cites it.
+9. **O12: fail closed.** When the required sandbox enforcement is gone, the exec sandbox and the extension-host spawn refuse to run and tell the user which backend is unavailable and how to fix it. An alternative backend is allowed only when the owner approves it and it is validated against the same protections. Warning and continuing unsandboxed is never allowed.
+10. **ComputeSDK Trial C2 approved, with spend.** C2 is a `/dev/kvm` probe: one small sandbox per provider the router offers, pinned with `only`, checking whether `/dev/kvm` exists and can be opened, then destroyed with zero instances left. No repository content is sent. The owner approved the spend for these few sandboxes. Run on 2026-12-12 after the owner replaced the key. Result: `/dev/kvm` is present and opens (a real KVM API version query returns 12) on tensorlake (non-root, `tl-user`), cloudflare (root) and groundbox (root). Missing on the other providers that answered. Nine providers refused with no configured credentials (promigence, isorun, upstash, freestyle, agent37, boat, sandbox0, sprites, styne); miosa was still booting. All sandboxes were destroyed and `instances.list()` returned 0. The first run checked only file permissions; the second opened the device. The exception's 2027-01-09 deadline and the deletion confirmation (items 4 and 5 of the second amendment of 2026-12-10) are unchanged.
+
+This amendment changes no record's status and authorizes no code.
 
 ## Status in omp
 
