@@ -2,7 +2,10 @@
 """Prepare native state inside the worker's scrubbed, locked process group.
 
 Unlike a composite action, this process can be supervised together with native
-commands. Its cache namespace never evicts another workflow's build state.
+commands. Its cache namespace never touches another host's or workflow's state; it
+only evicts older `target-*`/`python-*` keys inside this host's own directory,
+keeping the current key and the newest other key of each kind, and sweeps leftover
+`.trash-*` directories.
 """
 
 import hashlib
@@ -105,6 +108,86 @@ def key(paths):
     return digest.hexdigest()
 
 
+STALE_PREFIXES = ("target-", "python-")
+# Keys kept per kind: the current key plus the most recently used other key.
+WORKER_CACHE_KEEP = 2
+# The eviction slice keeps WORKER_CACHE_KEEP - 1 other keys; a value below 1 would mis-slice the ranking.
+assert WORKER_CACHE_KEEP >= 1, "WORKER_CACHE_KEEP must keep at least one other key"
+
+
+def warn(message):
+    print("warning: " + message, file=sys.stderr)
+
+
+def tree_bytes(path):
+    total = 0
+    for root, _, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def sweep_trash(state):
+    """Delete `.trash-*` directories a crashed eviction left behind; failures are warnings."""
+    try:
+        entries = sorted(state.iterdir())
+    except OSError as error:
+        warn(f"cannot list worker cache for trash sweep: {error}")
+        return
+    for entry in entries:
+        if not entry.name.startswith(".trash-"):
+            continue
+        try:
+            if stat.S_ISDIR(entry.lstat().st_mode):
+                shutil.rmtree(entry)
+        except OSError as error:
+            warn(f"could not sweep worker cache trash {entry.name}: {error}")
+
+
+def evict_stale(state, current):
+    """Delete this host's older keyed caches; failures are warnings.
+
+    Runs inside the guard's physical-host lock. First sweeps leftover .trash-*
+    directories. Then, separately for target-* and python-* keys, keeps the
+    names in `current` and, with them, the most recently used other keys, so that
+    WORKER_CACHE_KEEP keys of that kind survive; others are ranked by directory
+    mtime. Only direct, non-symlink children of `state` are candidates. Each is
+    renamed to a .trash-* name before deletion, so a crash never leaves a
+    half-deleted directory under a live name.
+    """
+    sweep_trash(state)
+    try:
+        entries = sorted(state.iterdir())
+    except OSError as error:
+        warn(f"cannot list worker cache for eviction: {error}")
+        return
+    for prefix in STALE_PREFIXES:
+        others = []
+        for entry in entries:
+            if entry.name in current or not entry.name.startswith(prefix):
+                continue
+            try:
+                info = entry.lstat()
+            except OSError as error:
+                warn(f"could not inspect worker cache {entry.name}: {error}")
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                others.append((info.st_mtime_ns, entry.name, entry))
+        others.sort(reverse=True)
+        for _, _, entry in others[WORKER_CACHE_KEEP - 1:]:
+            try:
+                size = tree_bytes(entry)
+                trash = state / f".trash-{os.getpid()}-{entry.name}"
+                os.rename(entry, trash)
+                shutil.rmtree(trash)
+                print(f"evicted stale worker cache {entry.name} ({size} bytes)", file=sys.stderr)
+            except OSError as error:
+                warn(f"could not evict stale worker cache {entry.name}: {error}")
+
+
 def prepare(env=None, run=subprocess.run):
     env = dict(os.environ if env is None else env)
     if (platform.system() != "Darwin" or platform.machine().lower() not in ("arm64", "aarch64")
@@ -128,16 +211,25 @@ def prepare(env=None, run=subprocess.run):
             raise VerificationError("invalid minimum disk budget") from error
         if not 1 <= minimum <= 4096:
             raise VerificationError("invalid minimum disk budget")
-        if shutil.disk_usage(state).free < minimum * 1024**3:
-            raise VerificationError("worker disk budget unavailable; refusing cache deletion")
         python_key = key([
             "crates/py/scripts/fetch-python.sh", "crates/py/scripts/pack-pymodules.py",
             "crates/py/scripts/gen-py-notices.py", "crates/py/requirements.txt",
         ])
         target_key = key(["rust-toolchain.toml", "Cargo.lock"])
+        # Evict before the budget check so eviction can rescue a nearly full host;
+        # the check then refuses only further growth.
+        evict_stale(state, {"python-" + python_key, "target-" + target_key})
+        if shutil.disk_usage(state).free < minimum * 1024**3:
+            raise VerificationError("worker disk budget unavailable after eviction; refusing further cache growth")
         python_state = directory(state / ("python-" + python_key))
         target = directory(state / ("target-" + target_key))
         env["CARGO_TARGET_DIR"] = str(target)
+        # Make recency real: the keys this run uses rank newest for the next eviction.
+        for current in (python_state, target):
+            try:
+                os.utime(current)
+            except OSError as error:
+                warn(f"could not refresh worker cache recency {current.name}: {error}")
         vendor = Path("vendor")
         if vendor.is_symlink():
             raise VerificationError("worker vendor directory cannot be a symlink")
