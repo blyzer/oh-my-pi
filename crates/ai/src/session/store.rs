@@ -7,6 +7,7 @@ use std::{
 	marker,
 	path::Path,
 	sync::Arc,
+	time::Duration,
 };
 
 use bytes::Bytes;
@@ -17,12 +18,31 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
 	binding::{PendingServerStateBinding, ServerStateBinding},
 	conversation::{
-		ConversationError, ConversationState, RevisionNode, SharedState, TurnDraft, delta,
-		is_ancestor, revision,
+		ConversationError, ConversationState, PersistenceCause, RevisionNode, SharedState, TurnDraft,
+		delta, is_ancestor, revision,
 	},
 	revision::{CommittedRevision, HistoryDelta},
 };
 use crate::id::{ConversationId, Revision, TurnId};
+
+/// How long a connection waits for another writer's lock before SQLite gives
+/// up with `SQLITE_BUSY`. Sibling processes open this store concurrently.
+/// rusqlite defaults to the same 5 s; it stays explicit so this store does not
+/// depend on that default.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maps a SQLite failure to [`ConversationError::Persistence`], keeping the
+/// result code (the cause) and dropping statement and message text.
+fn persistence(error: rusqlite::Error) -> ConversationError {
+	let cause = match error {
+		rusqlite::Error::SqliteFailure(failure, _) => PersistenceCause::Sqlite {
+			code:          failure.code,
+			extended_code: failure.extended_code,
+		},
+		_ => PersistenceCause::Client,
+	};
+	ConversationError::Persistence(cause)
+}
 
 /// Exact terminal turn response retained for idempotent RPC replay.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -327,13 +347,15 @@ pub struct SqliteConversationStore<I> {
 impl<I> SqliteConversationStore<I> {
 	/// Opens or creates a SQLite conversation database and validates its schema.
 	pub fn open(path: impl AsRef<Path>) -> Result<Self, ConversationError> {
-		let connection = Connection::open(path).map_err(|_| ConversationError::Persistence)?;
+		let connection = Connection::open(path).map_err(persistence)?;
+		// Before the schema statements: they write, and a sibling may hold the lock.
+		connection.busy_timeout(BUSY_TIMEOUT).map_err(persistence)?;
 		Self::from_connection(connection)
 	}
 
 	/// Creates an isolated SQLite conversation store in memory.
 	pub fn open_in_memory() -> Result<Self, ConversationError> {
-		let connection = Connection::open_in_memory().map_err(|_| ConversationError::Persistence)?;
+		let connection = Connection::open_in_memory().map_err(persistence)?;
 		Self::from_connection(connection)
 	}
 
@@ -349,7 +371,7 @@ impl<I> SqliteConversationStore<I> {
 				|_| Ok(()),
 			)
 			.optional()
-			.map_err(|_| ConversationError::Persistence)?
+			.map_err(persistence)?
 			.is_some();
 		if has_meta {
 			let found: i64 = connection
@@ -386,13 +408,13 @@ impl<I> SqliteConversationStore<I> {
 				outcome BLOB NOT NULL
 			);",
 			)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		connection
 			.execute(
 				"INSERT OR IGNORE INTO conversation_meta(singleton, schema_version) VALUES (1, ?1)",
 				[SQLITE_SCHEMA_VERSION],
 			)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		Ok(Self { connection: Arc::new(Mutex::new(connection)), marker: marker::PhantomData })
 	}
 
@@ -412,7 +434,7 @@ impl<I> SqliteConversationStore<I> {
 				},
 			)
 			.optional()
-			.map_err(|_| ConversationError::Persistence)
+			.map_err(persistence)
 	}
 
 	/// Atomically retains one terminal response, rejecting turn-ID payload
@@ -426,7 +448,7 @@ impl<I> SqliteConversationStore<I> {
 		let mut connection = self.connection.lock();
 		let transaction = connection
 			.transaction_with_behavior(TransactionBehavior::Immediate)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		if let Some(existing) = transaction
 			.query_row(
 				"SELECT request,outcome FROM turn_replays WHERE turn=?1",
@@ -434,14 +456,12 @@ impl<I> SqliteConversationStore<I> {
 				|row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
 			)
 			.optional()
-			.map_err(|_| ConversationError::Persistence)?
+			.map_err(persistence)?
 		{
 			if existing.0.as_slice() != request.as_ref() || existing.1.as_slice() != outcome.as_ref() {
 				return Err(ConversationError::TurnConflict(turn));
 			}
-			transaction
-				.commit()
-				.map_err(|_| ConversationError::Persistence)?;
+			transaction.commit().map_err(persistence)?;
 			return Ok(());
 		}
 		transaction
@@ -450,10 +470,8 @@ impl<I> SqliteConversationStore<I> {
 				request.as_ref(),
 				outcome.as_ref()
 			])
-			.map_err(|_| ConversationError::Persistence)?;
-		transaction
-			.commit()
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
+		transaction.commit().map_err(persistence)?;
 		Ok(())
 	}
 }
@@ -538,7 +556,7 @@ impl<I: Serialize + DeserializeOwned> SqliteTurnDraft<I> {
 		let mut connection = self.connection.lock();
 		let transaction = connection
 			.transaction_with_behavior(TransactionBehavior::Immediate)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		if let Some(existing) = transaction
 			.query_row(
 				"SELECT id,parent,items FROM revisions WHERE conversation=?1 AND turn=?2",
@@ -552,7 +570,7 @@ impl<I: Serialize + DeserializeOwned> SqliteTurnDraft<I> {
 				},
 			)
 			.optional()
-			.map_err(|_| ConversationError::Persistence)?
+			.map_err(persistence)?
 		{
 			if existing.1.as_deref() != Some(self.base.as_str()) || existing.2 != encoded {
 				return Err(ConversationError::TurnConflict(self.turn));
@@ -560,9 +578,7 @@ impl<I: Serialize + DeserializeOwned> SqliteTurnDraft<I> {
 			let decoded: Arc<[I]> =
 				postcard::from_bytes(&existing.2).map_err(|_| ConversationError::CorruptStore)?;
 			sqlite_commit_turn_replay(&transaction, self.replay.take())?;
-			transaction
-				.commit()
-				.map_err(|_| ConversationError::Persistence)?;
+			transaction.commit().map_err(persistence)?;
 			return Ok(CommittedRevision::new(
 				self.conversation,
 				Revision::new(existing.0),
@@ -596,14 +612,14 @@ impl<I: Serialize + DeserializeOwned> SqliteTurnDraft<I> {
 					encoded
 				],
 			)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		transaction
 			.execute("UPDATE conversations SET head=?1 WHERE id=?2 AND head=?3", params![
 				revision.as_str(),
 				self.conversation.as_str(),
 				self.base.as_str()
 			])
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		if let Some(binding) = self.binding.take() {
 			let binding = binding.commit(revision.clone());
 			let encoded =
@@ -614,12 +630,10 @@ impl<I: Serialize + DeserializeOwned> SqliteTurnDraft<I> {
 					 CONFLICT(conversation) DO UPDATE SET binding=excluded.binding",
 					params![self.conversation.as_str(), encoded],
 				)
-				.map_err(|_| ConversationError::Persistence)?;
+				.map_err(persistence)?;
 		}
 		sqlite_commit_turn_replay(&transaction, self.replay.take())?;
-		transaction
-			.commit()
-			.map_err(|_| ConversationError::Persistence)?;
+		transaction.commit().map_err(persistence)?;
 		Ok(CommittedRevision::new(
 			self.conversation,
 			revision,
@@ -642,7 +656,7 @@ fn sqlite_commit_turn_replay(
 			Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
 		})
 		.optional()
-		.map_err(|_| ConversationError::Persistence)?
+		.map_err(persistence)?
 	{
 		if existing.0.as_slice() != request.as_ref() || existing.1.as_slice() != outcome.as_ref() {
 			return Err(ConversationError::TurnConflict(turn));
@@ -655,14 +669,14 @@ fn sqlite_commit_turn_replay(
 			request.as_ref(),
 			outcome.as_ref()
 		])
-		.map_err(|_| ConversationError::Persistence)?;
+		.map_err(persistence)?;
 	Ok(())
 }
 
 fn sqlite_next_conversation_id(connection: &Connection) -> Result<i64, ConversationError> {
 	connection
 		.query_row("SELECT COALESCE(MAX(rowid),0)+1 FROM conversations", [], |row| row.get(0))
-		.map_err(|_| ConversationError::Persistence)
+		.map_err(persistence)
 }
 
 fn sqlite_revision_id(
@@ -686,7 +700,7 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 		let mut connection = self.connection.lock();
 		let transaction = connection
 			.transaction_with_behavior(TransactionBehavior::Immediate)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		let conversation = ConversationId::new(format!(
 			"conversation-{}",
 			sqlite_next_conversation_id(&transaction)?
@@ -700,16 +714,14 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 				"INSERT INTO revisions(id,conversation,parent,turn,items) VALUES (?1,?2,NULL,NULL,?3)",
 				params![revision.as_str(), conversation.as_str(), items],
 			)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		transaction
 			.execute("INSERT INTO conversations(id,head) VALUES (?1,?2)", params![
 				conversation.as_str(),
 				revision.as_str()
 			])
-			.map_err(|_| ConversationError::Persistence)?;
-		transaction
-			.commit()
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
+		transaction.commit().map_err(persistence)?;
 		Ok(CommittedRevision::new(conversation, revision, None, None, empty))
 	}
 
@@ -736,7 +748,7 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 			.query_row("SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1)", [at.as_str()], |row| {
 				row.get(0)
 			})
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		if !exists {
 			return Err(ConversationError::UnknownRevision(Revision::from(at)));
 		}
@@ -747,7 +759,7 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 				conversation.as_str(),
 				at.as_str()
 			])
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		Ok(conversation)
 	}
 
@@ -770,7 +782,7 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 				params![conversation.as_str(), turn.as_str()],
 				|row| row.get(0),
 			)
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		if head != at.as_str() && !existing {
 			return Err(ConversationError::RevisionConflict {
 				expected: Revision::new(head),
@@ -802,7 +814,7 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 				|row| row.get::<_, String>(0),
 			)
 			.optional()
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		revision
 			.map(|revision| sqlite_revision(&connection, Revision::from_ref(&revision)))
 			.transpose()
@@ -864,7 +876,7 @@ impl<I: Serialize + DeserializeOwned + Send + Sync + 'static> ConversationStore<
 				|row| row.get(0),
 			)
 			.optional()
-			.map_err(|_| ConversationError::Persistence)?;
+			.map_err(persistence)?;
 		bytes
 			.map(|bytes| postcard::from_bytes(&bytes).map_err(|_| ConversationError::CorruptStore))
 			.transpose()
@@ -889,7 +901,7 @@ fn sqlite_revision<I: DeserializeOwned>(
 			},
 		)
 		.optional()
-		.map_err(|_| ConversationError::Persistence)?
+		.map_err(persistence)?
 		.ok_or_else(|| ConversationError::UnknownRevision(Revision::from(revision)))?;
 	let items = postcard::from_bytes(&row.3).map_err(|_| ConversationError::CorruptStore)?;
 	Ok(CommittedRevision::new(
@@ -899,4 +911,37 @@ fn sqlite_revision<I: DeserializeOwned>(
 		row.2.map(TurnId::new),
 		items,
 	))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn hold_write_lock(path: &Path) -> Connection {
+		let holder = Connection::open(path).expect("holder");
+		holder
+			.execute_batch("BEGIN IMMEDIATE")
+			.expect("hold the write lock");
+		holder
+	}
+
+	#[test]
+	fn a_busy_failure_names_the_sqlite_result_code() {
+		let directory = tempfile::tempdir().expect("directory");
+		let path = directory.path().join("conversations.db");
+		let store = SqliteConversationStore::<String>::open(&path).expect("open");
+		store
+			.connection
+			.lock()
+			.busy_timeout(Duration::ZERO)
+			.expect("fail fast");
+		let holder = hold_write_lock(&path);
+		let error = store
+			.create()
+			.expect_err("the other connection holds the write lock");
+		assert!(matches!(error, ConversationError::Persistence(_)));
+		let message = error.to_string();
+		assert!(message.contains("DatabaseBusy"), "cause missing from: {message}");
+		drop(holder);
+	}
 }

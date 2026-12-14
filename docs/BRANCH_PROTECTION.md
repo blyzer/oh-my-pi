@@ -32,10 +32,50 @@ replaces the whole label set and would drop a size label added beside it. A
 gh workflow run pr-labels.yml -f pr=<number>
 ```
 
-## Ruleset on `omp2`
+## Local integration on `omp2` (from 2026-12-14)
 
-The ruleset below is also kept as importable JSON in
-[`.github/rulesets/omp2-protected.json`](../.github/rulesets/omp2-protected.json).
+The owner is the only developer on this repository, so `omp2` no longer takes changes
+through pull request gates. The ruleset that enforces history is kept in
+[`.github/rulesets/omp2-history.json`](../.github/rulesets/omp2-history.json).
+
+| Rule on `omp2` | State | Why |
+|---|---|---|
+| Restrict deletions | on, nobody bypasses | No `git push origin :omp2`. |
+| Block force pushes | on, nobody bypasses | The shared history is never rewritten. |
+| Pull request review | **off** | Single maintainer; a pull request cannot approve its author's work. |
+| Required status checks | **off** | Verification happens locally on BuildBuddy; see below. |
+| Bypass actors | none | The owner pushes directly; the rules above still apply to the owner. |
+
+The previous gate (`omp2-protected`, 11 required checks, pull request before merge) was
+deleted on the same day. Its settings are recorded in
+[`docs/audits/branch-protection-before-2026-12-14.json`](audits/branch-protection-before-2026-12-14.json)
+so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --input <file>`.
+
+### How work lands now
+
+1. Branch from `omp2` into its own worktree under `/private/tmp`, finish the work, and commit.
+   Keep the commit small. Independent pieces proceed in parallel, each on its own branch in its
+   own worktree; each is attested and integrated on its own.
+2. Check out the exact commit and run `just attest-local`. It runs
+   `remote-heavy`, `ci-runtime-spec`, `fmt-check-rust`, `clippy`, `lint-locked-maps`,
+   `ci-lintx-ratchet`, `lint-editing-discipline`, `check-e2e-wiring` and `adr-seals`
+   through `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote`. CI's
+   required checks run these same recipes, so they stay the source of truth.
+3. `attest-local` appends one JSON record per run to
+   [`docs/attestations/omp2.jsonl`](attestations/omp2.jsonl): the commit, the recipe, the
+   BuildBuddy invocation URL, the verbatim `Summary [` lines, the exit code and the UTC time.
+   It exits non-zero if any recipe fails or has no record.
+4. Integrate into `omp2` only when every record for that commit passes. Fast-forward when
+   `omp2` has not moved; otherwise merge `omp2` into the branch first, then re-run step 2 on the
+   merged commit. Never rebase, force-push or amend a commit that has been attested.
+
+`attest-local` refuses to run on a dirty checkout, because `just remote` ships uncommitted
+changes to the runner. It does not push anything: the owner decides when a commit reaches `omp2`.
+
+## Previous gate on `omp2` (superseded 2026-12-14)
+
+The ruleset below describes the previous pull request gate. It is superseded by the
+local integration section above; the live rules are in `omp2-history.json`.
 To apply it: **Settings > Rules > Rulesets > New ruleset > Import a ruleset**, choose that file, review
 it and save. The JSON targets `refs/heads/omp2` only, lets the repository **Admin** role bypass it
 (`bypass_mode: always`, so the owner can still push to `omp2` directly and merge with failing or

@@ -175,6 +175,13 @@ remote-live-delegated-tests:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Print every nextest result so remote test evidence includes its Summary line. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first (the same line as `remote-live-bubblewrap`): without it the Bubblewrap probe fails the P9 proofs in `omp-e2e`.
+# Verify the exact HEAD commit on BuildBuddy and append one record per run to
+# docs/attestations/omp2.jsonl (scripts/attest-local.py). Replaces the PR gate for omp2:
+# run it on the commit you intend to land, then fast-forward or merge only when it passes.
+[group('remote')]
+attest-local commit="HEAD":
+    scripts/attest-local.py {{ commit }}
+
 [group('remote')]
 remote-plain-test pkg:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)

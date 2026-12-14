@@ -20,8 +20,8 @@ pub use binding::{
 };
 use bytes::Bytes;
 pub use conversation::{
-	ConversationError, MessagePersistenceError, StoredCacheRetention, StoredContent, StoredMedia,
-	StoredMessage, StoredProof, StoredRole, StoredToolResult, TurnDraft,
+	ConversationError, MessagePersistenceError, PersistenceCause, StoredCacheRetention,
+	StoredContent, StoredMedia, StoredMessage, StoredProof, StoredRole, StoredToolResult, TurnDraft,
 };
 use omp_core::{Str, sf};
 use parking_lot::Mutex;
