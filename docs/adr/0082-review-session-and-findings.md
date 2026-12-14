@@ -82,12 +82,15 @@ Nothing is authorized. This record needs the owner's answers below first, then a
 
 Update 2026-12-12: the owner answered the questions (see "Owner decisions 2026-12-12"). The gate is satisfied for S0, which is this record, only. Before any implementation, an `egm-implementation-readiness` review must run on the amended ADR. S1 and later are not started and no slice is authorized.
 
+Update 2026-12-14: an implementation-readiness review of this record for S3 to S9 ran with the `egm-implementation-readiness` agent against `origin/omp2` at `ca74191936`. An earlier review of S2 to S9 ran the same day against `b4e35a3004` and produced owner questions O1 to O10. The second review found the record not ready: no slice after S1 had a scope block, and the owner answers of 2026-12-14 were not in this record. This change drafts the scope blocks (see "Slices S3 to S9") and records the answers (see "Owner decisions 2026-12-14"). It authorizes nothing. Each slice still needs the owner's go-ahead, and S5 to S9 are blocked on the decisions each block lists.
+
 ## Status in omp
 
 Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 landed in `136895ba87`. S2 landed on 2026-12-14 in `7f354911df` (on `omp2` at `6b91b09186`); its open defaults O1 (disposition values `Undecided | Decided(accept|revise|publish)`) and O3 (`baseline` and `candidate` kept as fields checked against `target`) were accepted by the owner on 2026-12-14. S3 to S9 stay not started; B1 to B9 are answered (2026-12-12) and the follow-ups they name remain. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
 - No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `98b29b390b` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
 - Existing and unconsumed: `crates/tools/src/review.rs` (finding, priority and verdict types). Existing and producing findings: `extensions/pr-review`.
 - Unverified: whether `pr-review` can persist typed state, and the rest of `device.py`.
+- 2026-12-14: S3 to S9 are drafted, not started and not authorized (see "Slices S3 to S9"). The readiness review for them has run: S3 and S4 can go to the owner for a go-ahead; S5 to S9 are blocked on the decisions their blocks list. The statement above that the review "has not run" is superseded by this line.
 
 ## Owner questions
 
@@ -182,6 +185,216 @@ The implementation-readiness review found nine gaps. Answered 2026-12-12 (owner)
 Added planned tests (none written): the B1 replay, invalid-transition and duplicate-event tests; the three B6 authorization tests; and a B8 table test of every legal and illegal lifecycle transition.
 
 S2 (types) landed in `7f354911df`. Slices S3 to S9 (journal kinds; fold and persistence; compatibility; coverage producer; review-approval type; lifecycle operations; non-ADW store) stay not started. Their open items are now the follow-ups the answers name: the S3 kind names and payload fields (B1), the B6 entry points and wire contract, the B8 transition table, and standalone storage (B2, S9). S1 landed in `136895ba87` (`omp-review` added; `omp_tools::review` re-exports the moved items).
+
+## Owner decisions 2026-12-14 (O1 to O10)
+
+The 2026-12-14 readiness review of S2 to S9 asked ten questions, O1 to O10. The owner's answers are recorded in `docs/adr/STATUS.md` (row 0082) and were not in this record. The question text is not in the repository, so the second column restates each question in one line from that review. Where the last column is my reading of a short answer, it says so, and the owner confirms it before the slice that uses it is authorized.
+
+| # | Question (restated) | Recorded answer | Reading used by the slices below |
+| --- | --- | --- | --- |
+| O1 | Values of the per-session disposition | S2 default accepted | `ReviewDisposition::{Undecided, Decided(ReviewDecision)}` as built in S2 |
+| O2 | Is `Acknowledged` a lifecycle state? | "no" | Not a state; the six states of `FindingState` stand (reading) |
+| O3 | `baseline` and `candidate` against `target` | S2 default accepted | Kept as fields and checked against `target` (`ReviewSession::bindings_agree`) |
+| O4 | Who writes review records into the run journal | "ADW driver writes" | The ADW code in `omp-driver` is the only writer; a device or tool never appends. What turns a reviewer result into events is open (S6) |
+| O5 | The `review@1` fixture | "commit a recorded review@1 fixture" | A real recording is committed with its provenance. None exists in the repository (S5) |
+| O6 | Coverage when several areas review one file | no answer recorded | Open; S6 is blocked on it |
+| O7 | `publish` against the existing Core ticket, and who decides | "publish via Core ticket with owner" | `publish` is the recorded answer to the existing human Core ticket (`require_human`), decided by the owner (reading) |
+| O8 | What links one session to the next after a head change | "target range plus finding fingerprint" | Sessions link by `RefRange` (same base, different head) and findings by fingerprint; no stored link (reading) |
+| O9 | How a re-review matches a finding | "file/category/anchor" | `FindingFingerprint { file_path, category, anchor }` as built in S2 |
+| O10 | The store outside an ADW run (S9) | "journal only" | A journal, not an extension cache. Which journal, owner and lifetime are open (S9) |
+
+Owner question 7 above (are R4 and R10 to R12 out of this record) is still marked open. No slice below needs R4, R10 or R11. R12, an external review surface, matters to S8, which has no input surface for human transitions without it; S8 says so.
+
+## Slices S3 to S9: baseline and calls taken in this draft
+
+Drafted 2026-12-14 from the readiness review at `ca74191936`. **Nothing here is authorized.** Each slice is one PR, needs the owner's go-ahead and carries the conditions it lists. A blocked slice cannot start until the decisions it names are answered. Line references in S5 to S9 were read by the readiness review at `ca74191936`; re-read them in the slice's own PR.
+
+**What S2 built (the baseline for S3 and later).** `crates/review` holds `Finding` (wraps `FindingDetails`; `id`, `target`, `category`, `source`, `state`, `publication` and `anchor`, with `target`, `category`, `source`, `state` and `publication` each a `Recorded<T>`), `FindingState` with `set_by`, `FindingPublication` (`Local`, `Reviewed`, `ApprovedForPublication`, `Published`), `ReviewSession` (`open`, `bindings_agree`), `ReviewDecision` (`Accept`, `Revise`, `Publish`), `ReviewDisposition`, `ReviewCoverage` with `FileCoverage` and `IncompleteReason`, `ReviewSource`, `ReviewTarget::RefRange`, `Revision` and `Recorded<T>` (`Known` or `Unknown`, no default). It has no journal kind, fold, device change or I/O. There is one finding type and one session type; S3 and later reuse them.
+
+**Calls taken in this draft** (tech-lead calls; the owner may overrule any):
+
+1. **Placement.** The event type, the fold and the legal-transition table are pure and live in `omp-review`, which keeps G1 (no I/O). The kind names, the `RunRecord` arm, the payload encoding and the vocabulary registration live in `crates/journal/src/runlog.rs`. `omp-journal` gains a dependency on `omp-review`; there is no cycle, because `omp-review` depends on `omp-core`, serde and strum only. The glue between `RunRecord` and the events lives in `omp-driver` (`adw`), the way the pure engine in `crates/adw/src/replay.rs` pairs with the glue in `crates/driver/src/adw/mod.rs`.
+2. **Kinds.** Six, all revision 1: `review.session.opened`, `review.finding.recorded`, `review.finding.transitioned`, `review.coverage.recorded`, `review.disposition.decided`, `review.session.closed`. G8 names three; B1 adds disposition, lifecycle and coverage events.
+3. **One variant.** `RunRecord` gains one variant, `Review(ReviewEvent)`, so each exhaustive match grows by one arm, not six.
+4. **Older builds refuse.** A build without the review kinds refuses a run journal that holds them (`NewerRevision`, fail-closed, `crates/journal/src/lib.rs:315-325`). That cost is accepted: records are not skipped.
+5. **Default-deny lifecycle.** Only the transitions the table lists are legal. Widening it is a table edit plus a test.
+6. **The table moves ahead of S8.** B1 requires replay to reject invalid transitions, which is S4, and B8 requires the table before implementation. S4 therefore owns the table and its exhaustive test. S8 owns the operations that cause transitions. This deviates from the wording of B8 (the table belongs to the lifecycle slice) only in where the table lands; the owner confirms.
+
+### Slice S3: review kinds in the ADW run journal (drafted; not authorized)
+
+Register the review kinds in the ADW run journal and let `RunRecord` carry them. There is no producer and no fold: nothing writes these records until S6, so S3 is inert in a running system. Depends on S2. Complexity: medium.
+
+- **Crates:** `omp-review`, `omp-journal`, `omp-driver`, `omp-envd`.
+- **Files:**
+  - `crates/review/src/event.rs` (new): `ReviewEvent`, one variant per kind, each with its payload struct (below), and `SessionOutcome` (`Completed` or `Abandoned { reason }`). Serde both ways; pure.
+  - `crates/journal/src/runlog.rs`: six kind constants; `vocabulary()` registers them at revision 1; `RunRecord::Review(ReviewEvent)`; `encode` and `decode` map it to and from the kind name. `RunRecord::is_terminal` is unchanged.
+  - `crates/journal/Cargo.toml`: add `omp-review.workspace = true`. The root `[workspace.dependencies]` entry exists.
+  - `crates/driver/src/adw/mod.rs` (the replay-event match at `:289-312`) and `crates/driver/src/adw/resume.rs` (`:155-237`): a `Review(_)` record does not take part in phase replay.
+  - `crates/envd/src/tool_url/adw.rs` (`:397-408`): the `adw://` resolver lists a review record with its kind and session id.
+- **Payloads (revision 1).** Every payload carries `session: ReviewSessionId`. Every payload after `opened` also carries `binding { baseline: Revision, candidate: Revision }`, which S4 checks against the opened target.
+  - `opened`: `run`, `phase`, `attempt` (the ADW attempt that produced the session), `target: ReviewTarget`, `reviewers: Vec<ReviewSource>`.
+  - `finding.recorded`: `finding: Finding`, the S2 type whole, in state `Open`.
+  - `finding.transitioned`: `finding: FindingId`, `from: FindingState`, `to: FindingState`.
+  - `coverage.recorded`: `file: FileCoverage`.
+  - `disposition.decided`: `decision: ReviewDecision`.
+  - `closed`: `outcome: SessionOutcome`.
+  A re-dispatched attempt opens a new session. A session whose attempt never settled is left unclosed and folds as orphaned (S4).
+- **Acceptance** (named tests; run with `just test-pkg omp-review`, `omp-journal`, `omp-driver` and `omp-envd`):
+  - `review_event_round_trips_through_json_for_every_kind` (`crates/review`).
+  - `finding_recorded_carries_the_s2_finding_unchanged` (`crates/review`); `grep -rn "struct Finding " crates` still returns one hit, in `crates/review`.
+  - `review_records_round_trip_in_order_and_chain_through_by` (`crates/journal/tests/runlog.rs`).
+  - `a_finished_run_refuses_review_records`: an append after `adw.run.done` fails with `RunLogError::Finished`.
+  - `a_run_log_with_review_records_still_resumes`: `RunLog::open` returns the review records and the next append chains from the last.
+  - `a_vocabulary_without_the_review_kinds_refuses_a_journal_that_holds_them` (`crates/journal/tests/vocabulary.rs`): call 4.
+  - `a_review_kind_at_an_unknown_revision_is_refused`.
+  - `the_session_journal_vocabulary_is_unchanged`: the closed set stays 12 kinds (`crates/journal/src/kind.rs`), and a session reader still refuses a run journal.
+  - `review_records_do_not_disturb_phase_replay` (`crates/driver`): review records between a dispatch and its settle leave the replay events identical.
+  - `the_adw_resolver_lists_review_records` (`crates/envd`).
+  - The existing `records_round_trip_in_order_and_chain_through_by`, `a_finished_run_accepts_no_more_records`, `a_halted_run_can_be_resumed` and `a_version_1_run_log_still_reads_and_resumes` pass unchanged.
+- **Invariants that do not change:** the 12 session-journal kinds; the six `adw.*` kinds and their payloads; the `RunStart` digest refusal; the linear `by` chain; a finished run accepts nothing.
+- **Non-goals:** no producer, no fold or validation of events (S4), no device or Python change (S5), no approval (S7), no change to the session journal.
+- **Risks:** an exhaustive match elsewhere breaks the build (grep `RunRecord::` across `crates` before the PR); a crate-layering lint may need the new journal-to-review edge (`just lint`); payload fields are frozen at revision 1, and changing one means revision 2.
+- **Gate:** the owner's go-ahead, with calls 1 to 4 confirmed.
+
+### Slice S4: fold, transition table and persistence (drafted; not authorized)
+
+Turn the events into sessions and back. The fold is pure and lives in `omp-review`; the write and read sides live in `omp-driver`. Depends on S3. Complexity: medium to large.
+
+- **Crates:** `omp-review`, `omp-driver`.
+- **Files:**
+  - `crates/review/src/fold.rs` (new): `fold(events) -> Result<ReviewFold, FoldError>`; `ReviewFold { sessions: Vec<FoldedSession> }`; `FoldedSession { session: ReviewSession, outcome: Option<SessionOutcome>, duplicates: u32 }`.
+  - `crates/review/src/transition.rs` (new): `FindingState::can_become(&self, to: &FindingState) -> Result<StateSetter, TransitionError>` and the table below.
+  - `crates/driver/src/adw/review.rs` (new): `record(&mut RunLog, ReviewEvent)`, which folds the log's review records plus the new event and appends only if the fold accepts, and `sessions(&[RunRecord])`, the read side.
+- **Fold rules:**
+  - Deterministic: the same events give byte-equal sessions after serde. No clock and no randomness.
+  - Order: `opened` comes first for a session and `closed` last. An event for an unknown session, or after `closed`, is an error.
+  - Binding: an event whose `binding` differs from the opened target's endpoints is refused (`BindingMismatch`).
+  - Duplicate: an event identical to one already folded for the same key is ignored and counted. The key is the session for `opened` and `closed`, the finding id for `finding.recorded`, (finding id, `from`, `to`) for `finding.transitioned`, (session, file path) for `coverage.recorded`, and the whole payload for `disposition.decided`. The same key with a different payload is a `Conflict`, never a silent overwrite.
+  - Compare-and-set: a `finding.transitioned` whose `from` is not the folded state is refused (`StaleFrom`). A pair the table forbids is `IllegalTransition`.
+  - Disposition: the latest `disposition.decided` in journal order is the session's disposition, and none means `Undecided`. A decision is not a permission and never changes a finding's state.
+  - Empty means nothing: a session with no `coverage.recorded` has incomplete coverage (`ReviewCoverage::is_complete` is false), and no findings never reads as approved.
+- **Legal-transition table (default-deny; an unlisted pair is illegal).** Setters are `FindingState::set_by` from S2.
+
+| From | To | Setter | Status |
+| --- | --- | --- | --- |
+| (new finding) | Open | Reviewer | settled (G6) |
+| Open | Fixed | HumanOrApproval | settled (G6) |
+| Open | RejectedWithReason (non-blank reason) | HumanOrApproval | settled (G6) |
+| Open | Waived | HumanOrApproval | settled (G6) |
+| Open, Fixed, RejectedWithReason, Waived | Obsolete | HeadChange | the owner confirms which states a head change reaches |
+
+  Illegal in S4, and decided in S8: any move to `VerifiedResolved`, any reopen to `Open`, any move out of `Obsolete` or `VerifiedResolved`, and any move between `Fixed`, `RejectedWithReason` and `Waived`.
+- **Acceptance** (named tests):
+  - `transition_table_is_exhaustive_over_every_state_pair`: one declared matrix over the six states, checked against `can_become` for all 36 pairs (`RejectedWithReason` compared by kind). Adding a state fails it until the matrix is updated.
+  - `fold_is_deterministic_under_replay`; `a_duplicate_event_is_ignored_and_counted`; `a_conflicting_duplicate_is_refused`.
+  - `a_transition_with_a_stale_from_is_refused`; `an_illegal_transition_is_refused`.
+  - `an_event_bound_to_another_revision_is_refused`; `an_event_after_close_is_refused`.
+  - `a_session_with_no_coverage_is_not_complete_and_not_approved`.
+  - `a_session_whose_run_halted_before_close_folds_as_orphaned` (`crates/driver`).
+  - Persistence (`crates/driver`): `a_session_written_as_review_records_reads_back_equal_after_reopen`; `fold_after_resume_equals_fold_before_restart`; `an_invalid_event_never_reaches_the_journal` (the log's last entry id is unchanged after a refused `record`).
+- **Non-goals:** no producer (what turns a reviewer result into events is S6; S4's tests build events by hand); no lifecycle operations (S8); no device change; no list, reopen or comment operations (B7).
+- **Risks:** the cell marked "the owner confirms" is a decision. S4 ships the conservative reading, and widening is additive.
+- **Gate:** the owner's go-ahead, S3 landed, and the table confirmed.
+
+### Slice S5: `review@2` device payload and `review@1` compatibility (drafted; blocked)
+
+Move the `pr-review` device to `review@2` (G11) with a payload that is the `omp-review` serde shape, and read `review@1` records with unknown fields left unknown. Depends on S2. Complexity: large.
+
+- **Crates and files:** `extensions/pr-review` (`findings.py`, `device.py` at `rev=1`, `:326`), `crates/review` (a `review@1` reader and the shared JSON fixtures), `crates/ext` (the manifest test).
+- **Blocked on:**
+  1. **No recording.** O5 says to commit a recorded `review@1` fixture. None exists: `review@1` appears only in `extensions/pr-review/README.md:12`, and `pr-review` is in `NOT_YET_LOADABLE` (`crates/ext/tests/first_party_manifests.rs:25`; `settings.areas` defaults to a list of tables), so the extension cannot be loaded to record one. The owner supplies a recording from outside the repository, or the settings type is fixed first (separate work) and a recording is made. B5 allows synthetic fixtures only for edge cases, labelled synthetic.
+  2. **Unknown fields (decision).** `FindingDetails` requires `title`, `confidence` and `line_end`, which a `review@1` finding lacks (`findings.py` holds `area`, `severity`, `path`, `line`, `rationale`), and G11 forbids defaulting them. Options: make those three fields `Recorded<T>` in `FindingDetails` (one definition, but it changes the S1 type and the reviewer parser), or read `review@1` into a separate read-only legacy shape (no live second representation, but G1 says no duplicate). Recommendation: the first, scoped so `parse_finding_details` still returns known values for model output. The owner decides.
+- **Scope when unblocked:**
+  - The `review@2` result carries findings, the session id, target SHAs resolved by `git rev-parse` (`_capture_diff` validates names only, `device.py:150-151`), and a `storage` field, `Durable { run, session }` or `Unavailable { reason }` (B2). In S5 it is always `Unavailable { reason: "not_in_adw_run" }`.
+  - The G4 mapping (critical to P0, high to P1, medium to P2, low to P3) lives in `findings.py`, not in the type.
+  - `review@1` stays readable. The Rust reader yields findings with `Unknown` source, target, category, state and publication; never `Open`, never an agent source.
+- **Acceptance** (named tests):
+  - `review1_recording_replays_with_unknown_fields` (`crates/review/tests`): the committed recording reads, every field it lacks is `Unknown`, and none is `Open`, an empty coverage or an agent source.
+  - `review1_findings_equal_the_recorded_findings`: same findings, same order.
+  - `review2_payload_matches_the_shared_fixture` (`extensions/pr-review/tests`) and `review2_python_payload_deserializes_in_rust` (`crates/review/tests`): both read one committed JSON golden, so the serde shape is the Python-to-Rust wire contract.
+  - `severity_maps_to_priority_per_g4` (`extensions/pr-review/tests/test_findings.py`).
+  - `review2_result_reports_storage_unavailable_outside_an_adw_run`.
+  - `just check-extensions` passes.
+- **Non-goals:** no journal write (S6), no coverage (S6), no approval (S7).
+- **Gate:** the owner's go-ahead, the recording, and the unknown-field decision.
+
+### Slice S6: producer wiring and coverage (drafted; blocked)
+
+Make the ADW driver write review records from a review phase (O4), with per-file coverage (B3). Depends on S3, S4 and S5. Complexity: large.
+
+- **Crates and files:** `crates/driver/src/adw` (injects session, run and phase into the review call, then writes the records), `extensions/pr-review` (a per-file diff and a per-file verdict), `crates/review` (a pure aggregation function).
+- **The gap this slice closes.** Nothing carries findings from a reviewer to a journal append today. The ADW `review` phase is an agent turn judged by its first word (`crates/driver/src/adw/production.rs:890-932`). `pr-review` is a Python device whose output schema allows only `{findings}` (`device.py:265`, `findings.py:105-135`) and which has no handle to a run journal. The reviewer role prompt's shape (`crates/agent/prompts/roles/reviewer.md:112-123`) is parsed by nothing, and `omp-review` has no consumer beyond the `omp_tools::review` re-export. No run identity reaches a device.
+- **Blocked on:**
+  1. **O6 has no recorded answer.** Up to eight areas review the same diff (`device.py:287`, `findings.py:12`), and `ReviewCoverage` holds one status per file. Recommended default: `Reviewed` only if the file's whole diff was inside the preview and every area completed; otherwise `Incomplete` with a reason.
+  2. **No per-file channel.** The device slices one whole-diff string at 24,000 bytes (`device.py:27`, `:163-167`), and the children return no per-file verdict. B3 needs the diff split by file, each file's complete diff supplied, and a completed-successfully signal mapped to `IncompleteReason`. That changes the device's cost and behaviour, so the owner approves it.
+  3. **Baseline.** The diff is three-dot (`device.py:153-155`), so its baseline is the merge-base, while `ReviewSession::open` sets `baseline` to `target.base` and `bindings_agree` requires equality. Decide: record the merge-base SHA as `RefRange.base`, or switch the diff to two-dot.
+  4. **Observation point.** The driver injects session, run and phase into the call and reads the `review@2` result (S5) after the phase settles. Confirm that over making the phase itself structured.
+- **Scope when unblocked:** after a review phase settles and before the next dispatch, the driver writes `opened`, one `finding.recorded` per finding (source `Agent { area, reviewer, invocation, model }`, B9), one `coverage.recorded` per file, and `closed`, in that order.
+- **Acceptance** (named tests):
+  - `coverage_aggregation_truth_table` (`crates/review`): every combination of the file's diff (complete, truncated, omitted) and each area's outcome (ok, failed, cancelled) gives the file's status and reason per the owner's O6 answer.
+  - `a_file_cut_by_the_preview_is_incomplete_not_reviewed` (Python and Rust).
+  - `a_review_phase_writes_opened_findings_coverage_and_closed_in_order` (`crates/driver`).
+  - `empty_findings_with_incomplete_coverage_is_not_an_approval` (`crates/review`).
+  - `the_recorded_baseline_and_candidate_are_resolved_shas`.
+  - `a_cancelled_review_phase_never_closes_a_session_as_completed`.
+- **Non-goals:** no approval (S7), no lifecycle operations (S8), no standalone store (S9).
+- **Gate:** O6 answered, the per-file design and the baseline choice approved, and S3 to S5 landed.
+
+### Slice S7: review-approval binding and publish (drafted; conditional)
+
+Hold the rule that only `publish` authorizes publication, and bind an approval to the revision it was given for. Depends on S2, and on S6 for real sessions. Complexity: medium.
+
+- **Reuse, do not rename.** S2 already has `ReviewDecision` (`Accept`, `Revise`, `Publish`) and `ReviewDisposition`. S7 reuses them, which closes the S2 follow-up about the overlap with the S7 review-approval type. `ReviewDecision` never converts to or from the permission `ApprovalDecision` (`crates/contract/src/approvals.rs:193`).
+- **Crates and files:** `crates/review` (a pure `PublicationBinding`: session, candidate, decision and finding ids, with a digest), `extensions/pr-review` (`approve_publish` at `device.py:361-380` builds the binding into the ticket), and `crates/contract` and `crates/driver` only if the check cannot live in the extension.
+- **Authorization surface (B6).** Entry points as listed by the readiness review at `ca74191936`: `ApprovalSpec` (`crates/contract/src/approvals.rs:25`), `ApprovalScope` (`:70`), `ApprovalDecision` (`:193`), `ApprovalTicket` (`:249`), `ApprovalBook::decide` (`:397`), `ApprovalDesk` in `crates/contract/src/approvals.rs` (`:763`; `file_spec` `:814`, `decide` `:843`), `GateDecision::RequireApproval` (`crates/contract/src/hooks.rs:428`), the Python gate (`device.py:352-380`), external answers (`crates/driver/src/session_wire.rs:779` and `:2059`) and `crates/driver/src/headless/kernel.rs:4673`. I re-read `approvals.rs:25` and `:193` by hand. The rest of this list is unverified; re-read it in the PR.
+- **Decisions needed:**
+  1. **No revision binding exists.** `ApprovalSpec` has no revision field, the hook subject is the PR name only with scope once (`device.py:369-374`), and a ticket binds to an invocation id (`approvals.rs:249-261`). The "stale approval cannot authorize a different revision" test has no mechanism yet. Candidate: put the binding digest in `ApprovalSpec.subject` or `evidence`, and have `publish_review` recompute it and refuse a mismatch.
+  2. **O7 reading.** `publish` is the recorded answer to the existing human ticket (`require_human`, `device.py:377`), decided by the owner. `accept` and `revise` have no ticket. Confirm "with owner".
+  3. **Verification.** "Publication approval cannot bypass verification" needs a verification result to check against, and none exists because ADR 0053's `VerificationIR` is not built. Until it is, the test takes the verification outcome as a caller-supplied input. The owner confirms that or waits for 0053.
+- **Acceptance (B6)** (named tests):
+  - `accept_alone_cannot_publish`.
+  - `publish_approval_cannot_bypass_verification` (against the input in decision 3).
+  - `a_stale_approval_cannot_authorize_a_different_revision`.
+  - `review_decision_does_not_convert_to_or_from_approval_decision`: `omp-review` has no dependency on `omp-contract` and no `From` between the two types.
+  - `publishing_still_needs_the_human_ticket`: pins the existing `require_human` behaviour.
+- **Non-goals:** no change to the permission approval flow beyond the binding; no forge adapters (R10).
+- **Gate:** decisions 1 to 3 settled and the owner's go-ahead.
+
+### Slice S8: lifecycle operations (drafted; blocked)
+
+The operations that cause transitions beyond S4's table: a head change, a re-review, and the human transitions. Depends on S4 and S6. Complexity: large.
+
+- **Crates and files:** `crates/review` (pure operations over folds) and `crates/driver` (the callers that exist: head change and re-review).
+- **Rows S8 may add to the table** (the readiness review's ambiguities A1 to A7 and A12, each needing an owner answer):
+  - Which states a head change obsoletes. Default: not `VerifiedResolved` (A1).
+  - Whether `Open` or `Fixed` can reach `VerifiedResolved` by re-review, and where the result lives: on the old finding (`Obsolete` would be terminal) or on a carried-forward finding in the new session (A2, A3, A5).
+  - Whether `RejectedWithReason`, `Waived` or `VerifiedResolved` can return to `Open` (A6).
+  - Whether `RejectedWithReason` and `Waived` are terminal, and whether a reason can change (A7).
+  - What a head change does to the publication axis: whether `ApprovedForPublication` is demoted; `Published` is never undone (A12).
+- **Linkage (O8, O9).** A successor session has the same `RefRange.base` and a different head. Findings match by `FindingFingerprint`. Nothing is stored. A re-review may call a finding gone only for a file whose coverage in the successor session is `Reviewed`, because B3 says absence in an unreviewed file proves nothing.
+- **No caller for human transitions.** G9 builds no input surface, B7 defers list, reopen and comment, and R12 is out. Until the owner picks an entry point, S8 is fold-level only: pure functions with tests and no user surface. The B7 operations have no slice; proposed id `S10`, not drafted.
+- **Acceptance when unblocked** (named tests):
+  - `a_head_change_obsoletes_only_the_states_the_table_names`.
+  - `obsolete_never_reads_as_resolved_or_verified`.
+  - `a_finding_gone_in_an_unreviewed_file_is_not_verified`.
+  - `fingerprint_matching_uses_file_category_and_anchor_only`.
+  - `carry_forward_preserves_the_old_finding_and_revalidates_before_reuse`.
+  - The S4 table test is updated in the same PR.
+- **Gate:** A1 to A7 and A12 answered, and the entry point for human transitions chosen or scoped out.
+
+### Slice S9: review storage outside an ADW run (drafted; blocked)
+
+Persist a review that runs outside an ADW run. O10 says a journal, not an extension cache. Depends on S3, S4 and S5. Complexity: large.
+
+- **Not specifiable yet.** O10 does not say which journal, who creates it or how long it lives, and nothing tells a review call it is inside an ADW run, because no run identity reaches a device.
+- **Decisions needed:**
+  1. **Which journal.** Candidate: a review journal beside `RunLog`, with its own genesis, a linear `by` chain, the same six kinds and `review.session.opened` as its first record. Not the session journal (closed set, G8) and not an extension cache (B2).
+  2. **Location, owner and lifetime.** Who opens the file, where it lives and how long it is kept. The journal GC (`crates/journal/tests/gc.rs`) is the existing precedent.
+  3. **Detecting "outside".** The driver injects session, run and phase into the call (S6); their absence means outside.
+- **Behaviour already fixed (B2):** until S9 lands, the `review@2` `storage` field says `Unavailable` outside an ADW run, nothing substitutes a cache, and nothing claims persistence (an S5 test).
+- **Acceptance when unblocked** (named tests): `a_standalone_review_persists_and_replays_after_restart`; `storage_reports_durable_with_the_journal_id`; `a_standalone_log_refuses_adw_records` (the vocabularies do not mix); `the_review_journal_is_collected_per_policy`.
+- **Gate:** the three decisions answered.
+
 
 ## References
 
