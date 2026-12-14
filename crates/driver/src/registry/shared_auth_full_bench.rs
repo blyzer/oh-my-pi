@@ -958,7 +958,10 @@ fn run_worker(exe: &Path, arm: Arm, children: usize, limit: Duration) -> Result<
 	let output = fs::read_to_string(&stdout_path).unwrap_or_default();
 	let row = output
 		.lines()
-		.find_map(|line| line.strip_prefix("BENCH_RESULT "))
+		.find_map(|line| {
+			const TAG: &str = "BENCH_RESULT ";
+			line.find(TAG).map(|at| &line[at + TAG.len()..])
+		})
 		.and_then(|line| serde_json::from_str::<Json>(line).ok());
 	let Some(mut row) = row else {
 		return Err(format!(
