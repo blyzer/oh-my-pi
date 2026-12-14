@@ -343,12 +343,11 @@ fn child_index(body: &str) -> Option<usize> {
 async fn chat(stream: &mut TcpStream, mock: &Mock, request: &Request) -> std::io::Result<()> {
 	let body = String::from_utf8_lossy(&request.body);
 	let from_parent = body.contains(PARENT_MARKER);
-	// Only the parent's main turn offers the `task` tool; an auxiliary request that quotes the
-	// prompt does not, so it cannot consume the spawn answer.
+	// Only the parent's main turn offers the `task` tool; an auxiliary request that
+	// quotes the prompt does not, so it cannot consume the spawn answer.
 	let offers_task = body.contains("\"name\":\"task\"");
-	let first_parent_request = from_parent
-		&& offers_task
-		&& mock.parent_requests.fetch_add(1, Ordering::SeqCst) == 0;
+	let first_parent_request =
+		from_parent && offers_task && mock.parent_requests.fetch_add(1, Ordering::SeqCst) == 0;
 	let child = if from_parent {
 		None
 	} else {
@@ -722,11 +721,21 @@ async fn measure(shared_on: bool, children: usize, scratch: &Path) -> Json {
 	result
 }
 
+/// Stack reserved for the measurement thread and every runtime worker. A debug
+/// build overflowed libtest's 2 MiB test stack inside `compose_kernel`, so the
+/// worker runs on its own thread with this much address space. Stacks are
+/// reserved, not touched, so it does not move the measured resident set.
+const WORKER_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 /// One measurement of one cell inside a fresh process. Inert without
 /// `OMP_BENCH_ARM`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+///
+/// The runtime matches `omp`'s own `#[tokio::main]` (multi-thread, default
+/// worker count); only the stack size differs, as described at
+/// `WORKER_STACK_BYTES`.
+#[test]
 #[ignore = "worker of bench_orchestrator; one measurement per fresh process"]
-async fn bench_worker() {
+fn bench_worker() {
 	let Ok(arm) = std::env::var("OMP_BENCH_ARM") else {
 		println!("bench_worker is driven by bench_orchestrator; OMP_BENCH_ARM is unset, nothing run");
 		return;
@@ -736,9 +745,21 @@ async fn bench_worker() {
 		.parse()
 		.expect("a child count");
 	let scratch = PathBuf::from(std::env::var("OMP_BENCH_SCRATCH").expect("OMP_BENCH_SCRATCH"));
-	measure(arm == "on", children, &scratch).await;
-	// The measurement is printed; skip a slow runtime teardown of detached
-	// background work.
+	let shared_on = arm == "on";
+	let measured = std::thread::Builder::new()
+		.name("bench-measure".to_owned())
+		.stack_size(WORKER_STACK_BYTES)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.enable_all()
+				.thread_stack_size(WORKER_STACK_BYTES)
+				.build()
+				.expect("the benchmark runtime")
+				.block_on(measure(shared_on, children, &scratch))
+		})
+		.expect("the measurement thread");
+	measured.join().expect("the measurement completed");
+	// The result is printed; skip a slow teardown of detached background work.
 	std::process::exit(0);
 }
 
@@ -853,7 +874,8 @@ fn runner_environment() -> Json {
 		"cargo_profile": std::env::var("OMP_BENCH_PROFILE").ok(),
 		"debug_assertions": cfg!(debug_assertions),
 		"git_sha": std::env::var("OMP_BENCH_GIT_SHA").ok(),
-		"worker_runtime_threads": 4,
+		"tokio_worker_threads": std::thread::available_parallelism().map(usize::from).ok(),
+		"worker_stack_mib": WORKER_STACK_BYTES / (1024 * 1024),
 		"bwrap": capture("sh", &["-c", "command -v bwrap || true"]),
 	})
 }
