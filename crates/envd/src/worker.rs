@@ -1089,6 +1089,7 @@ fn control_manifest_snapshot(spec: &ExtHostSpec) -> Result<Str, ExtHostError> {
 				"description": claim.description.as_ref().map(Str::as_str),
 				"immutable": claim.immutable,
 				"writable": claim.writable,
+				"max_write_bytes": claim.max_write_bytes,
 			})
 		})
 		.collect::<Vec<_>>();

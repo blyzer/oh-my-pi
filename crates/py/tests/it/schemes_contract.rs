@@ -253,3 +253,141 @@ assert dict(urls.schemes()) == table_before
 		})
 		.expect("omp.schemes contract");
 }
+
+#[test]
+fn declared_write_bound_is_carried_to_freeze_and_refused_unless_writable() {
+	let engine = Engine::builder().init().expect("embedded Python boots");
+	engine
+		.attach(|py| {
+			py.run(
+				c_str!(
+					r#"
+import omp.schemes as schemes
+
+
+def expect_raises(error_type, call):
+    try:
+        call()
+    except error_type as error:
+        return error
+    raise AssertionError(f"expected {error_type.__name__}")
+
+
+# Absent: the field is None and the publication row carries None, so core applies
+# its 64 KiB ceiling (ADR 0050 write-contract amendment).
+absent = schemes.Declaration("bndabsent", writable=True)
+assert absent.max_write_bytes is None
+assert schemes.MAX_DECLARED_WRITE_BYTES == 64 * 1024
+
+# Present: the bound is carried into the FREEZE row unchanged.
+present = schemes.Declaration("bndpresent", writable=True, max_write_bytes=8192)
+assert present.max_write_bytes == 8192
+rows = {row["name"]: row for row in schemes._publication_rows((absent, present))}
+assert rows["bndpresent"]["max_write_bytes"] == 8192
+assert rows["bndabsent"]["max_write_bytes"] is None
+
+# Refusal on a non-writable scheme: mirrors the manifest parse refusal.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.Declaration("bndreadonly", max_write_bytes=8),
+)
+
+# Type discipline: bool and non-int bounds are refused.
+expect_raises(TypeError, lambda: schemes.Declaration("bndbool", writable=True, max_write_bytes=True))
+expect_raises(TypeError, lambda: schemes.Declaration("bndstr", writable=True, max_write_bytes="8"))
+
+# Negative and beyond-u64 bounds are refused.
+expect_raises(schemes.SchemeLimitError, lambda: schemes.Declaration("bndneg", writable=True, max_write_bytes=-1))
+expect_raises(schemes.SchemeLimitError, lambda: schemes.Declaration("bndhuge", writable=True, max_write_bytes=2**64))
+"#
+				),
+				None,
+				None,
+			)
+		})
+		.expect("omp.schemes write bound contract");
+}
+
+#[test]
+fn declared_write_bound_mirrors_the_manifest_claim() {
+	let engine = Engine::builder().init().expect("embedded Python boots");
+	engine
+		.attach(|py| {
+			py.run(
+				c_str!(
+					r#"
+import omp.schemes as schemes
+
+
+def expect_raises(error_type, call):
+    try:
+        call()
+    except error_type as error:
+        return error
+    raise AssertionError(f"expected {error_type.__name__}")
+
+
+# The manifest claims 4 KiB for mclaim: an unset declaration adopts it, so the
+# published row is the bound the core fold enforces (ADR 0050 WC1).
+schemes.configure_claims([
+    {"name": "mclaim", "writable": True, "max_write_bytes": 4096},
+    {"name": "mnone", "writable": True, "max_write_bytes": None},
+])
+adopted = schemes.register(schemes.Declaration("mclaim", writable=True))
+assert adopted[0].max_write_bytes == 4096
+rows = {row["name"]: row for row in schemes._publication_rows()}
+assert rows["mclaim"]["max_write_bytes"] == 4096
+
+# An explicit bound that differs from the claim is refused, not published.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.register(schemes.Declaration("mclaim", writable=True, max_write_bytes=8192)),
+)
+
+# The manifest sets no bound: a declared bound would be unenforced, so it is refused,
+# and an unset one stays absent so the 64 KiB core ceiling applies.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.register(schemes.Declaration("mnone", writable=True, max_write_bytes=8)),
+)
+kept = schemes.register(schemes.Declaration("mnone", writable=True))
+assert kept[0].max_write_bytes is None
+
+# A claim above the 64 KiB core ceiling is enforced at the ceiling, so the published
+# row must be the ceiling too (ADR 0050 WC1). An unset declaration adopts 65536; the
+# raw claim and the effective bound are both accepted and published as 65536; any
+# other bound is refused.
+schemes.configure_claims([
+    {"name": "mbig", "writable": True, "max_write_bytes": 1048576},
+    {"name": "mbigraw", "writable": True, "max_write_bytes": 1048576},
+    {"name": "mbigeff", "writable": True, "max_write_bytes": 1048576},
+])
+big = schemes.register(schemes.Declaration("mbig", writable=True))
+assert big[0].max_write_bytes == schemes.MAX_DECLARED_WRITE_BYTES == 65536
+raw = schemes.register(schemes.Declaration("mbigraw", writable=True, max_write_bytes=1048576))
+assert raw[0].max_write_bytes == 65536
+eff = schemes.register(schemes.Declaration("mbigeff", writable=True, max_write_bytes=65536))
+assert eff[0].max_write_bytes == 65536
+rows = {row["name"]: row for row in schemes._publication_rows()}
+assert rows["mbig"]["max_write_bytes"] == 65536
+assert rows["mbigraw"]["max_write_bytes"] == 65536
+# A mismatched bound on an already-declared name is refused before the duplicate check.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.register(schemes.Declaration("mbig", writable=True, max_write_bytes=4096)),
+)
+
+# A malformed manifest bound is refused at configure time.
+expect_raises(
+    TypeError,
+    lambda: schemes.configure_claims([{"name": "mbad", "writable": True, "max_write_bytes": True}]),
+)
+schemes.configure_claims(None)
+"#
+				),
+				None,
+				None,
+			)
+		})
+		.expect("omp.schemes manifest bound mirror");
+}
