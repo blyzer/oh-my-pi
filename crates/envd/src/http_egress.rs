@@ -590,7 +590,7 @@ mod tests {
 			omp_core::Str::new("env.net"),
 			entries
 				.iter()
-				.map(|entry| omp_core::Str::new(entry))
+				.map(|entry| omp_core::Str::new(entry.as_str()))
 				.collect::<Vec<_>>(),
 		)]);
 		declared
