@@ -307,3 +307,63 @@ expect_raises(schemes.SchemeLimitError, lambda: schemes.Declaration("bndhuge", w
 		})
 		.expect("omp.schemes write bound contract");
 }
+
+#[test]
+fn declared_write_bound_mirrors_the_manifest_claim() {
+	let engine = Engine::builder().init().expect("embedded Python boots");
+	engine
+		.attach(|py| {
+			py.run(
+				c_str!(
+					r#"
+import omp.schemes as schemes
+
+
+def expect_raises(error_type, call):
+    try:
+        call()
+    except error_type as error:
+        return error
+    raise AssertionError(f"expected {error_type.__name__}")
+
+
+# The manifest claims 4 KiB for mclaim: an unset declaration adopts it, so the
+# published row is the bound the core fold enforces (ADR 0050 WC1).
+schemes.configure_claims([
+    {"name": "mclaim", "writable": True, "max_write_bytes": 4096},
+    {"name": "mnone", "writable": True, "max_write_bytes": None},
+])
+adopted = schemes.register(schemes.Declaration("mclaim", writable=True))
+assert adopted[0].max_write_bytes == 4096
+rows = {row["name"]: row for row in schemes._publication_rows()}
+assert rows["mclaim"]["max_write_bytes"] == 4096
+
+# An explicit bound that differs from the claim is refused, not published.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.register(schemes.Declaration("mclaim", writable=True, max_write_bytes=8192)),
+)
+
+# The manifest sets no bound: a declared bound would be unenforced, so it is refused,
+# and an unset one stays absent so the 64 KiB core ceiling applies.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.register(schemes.Declaration("mnone", writable=True, max_write_bytes=8)),
+)
+kept = schemes.register(schemes.Declaration("mnone", writable=True))
+assert kept[0].max_write_bytes is None
+
+# A malformed manifest bound is refused at configure time.
+expect_raises(
+    TypeError,
+    lambda: schemes.configure_claims([{"name": "mbad", "writable": True, "max_write_bytes": True}]),
+)
+schemes.configure_claims(None)
+"#
+				),
+				None,
+				None,
+			)
+		})
+		.expect("omp.schemes manifest bound mirror");
+}
