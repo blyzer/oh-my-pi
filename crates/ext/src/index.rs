@@ -117,6 +117,10 @@ pub struct IndexRelease {
 	/// Complete signed declaration inventory.
 	#[serde(default)]
 	pub declarations:               Vec<StaticDeclaration>,
+	/// Scopes for scopable base capabilities (ADR 0076 S1), signed with the
+	/// capability graph.
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub scopes:                     std::collections::BTreeMap<Str, Vec<Str>>,
 	/// Whether index review/attestation completed.
 	#[serde(default)]
 	pub attested:                   bool,
@@ -149,6 +153,7 @@ impl IndexRelease {
 			requires:     self.requires.clone(),
 			capabilities: self.capabilities.clone(),
 			features:     self.features.clone(),
+			scopes:       self.scopes.clone(),
 			binaries:     Vec::new(),
 			declarations: self.declarations.clone(),
 			schemes:      Default::default(),
@@ -455,6 +460,7 @@ mod tests {
 			attested:                   true,
 			yanked:                     false,
 			shadows:                    Vec::new(),
+			scopes:                     Default::default(),
 			artifacts:                  Vec::new(),
 		}
 	}

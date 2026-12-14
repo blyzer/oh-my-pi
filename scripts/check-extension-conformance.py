@@ -15,7 +15,11 @@ A. Manifest effect checks (D4) for every ``extensions/*/omp.toml``:
    rescue packages without network use are not forced; every capability
    string must be a closed-vocab token (frozen ``omp.Capability`` values,
    envd DATA grants, plus the D4 first-cut fetch spelling
-   ``env.net.fetch``); refuse any ``extensions/**/Cargo.toml``; backends
+   ``env.net.fetch``); a ``[scopes]`` table (and each ``[features.*]``
+   ``scopes``) names only scopable capabilities the same table declares,
+   with unique, bounded entries in each capability's vocabulary (ADR 0076
+   S1, mirrored from ``crates/ext/src/scope.rs``); refuse any
+   ``extensions/**/Cargo.toml``; backends
    ``omp.github`` / ``omp.gitlab`` must not declare a soft ``forge`` or
    ``ci`` parent.
 
@@ -42,6 +46,7 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -313,6 +318,104 @@ def _check_no_cargo_members(errors: list[str]) -> None:
 		errors.append(f"{rel}: extensions must never be Cargo members (ADR 0049 D5)")
 
 
+# ADR 0076 S1: the capabilities that take a scope, and the vocabulary each
+# entry is written in. Mirrors `ScopeKind::of` in crates/ext/src/scope.rs.
+_SCOPE_KINDS = {
+	"env.exec": "program",
+	"env.net": "host",
+	"env.fs.read": "glob",
+	"env.doc.read": "glob",
+	"env.fs.write": "glob",
+	"env.doc.write": "glob",
+}
+_MAX_SCOPE_ENTRIES = 64
+_MAX_SCOPE_ENTRY_BYTES = 256
+
+
+def _scope_entry_reason(kind: str, entry: str) -> str | None:
+	"""The reason `entry` is refused in the `kind` vocabulary, or None."""
+	if not entry:
+		return "is empty"
+	if len(entry.encode("utf-8")) > _MAX_SCOPE_ENTRY_BYTES:
+		return "is too long"
+	if kind == "program":
+		if entry.startswith("-"):
+			return "must not start with `-`"
+		if set(entry) == {"."}:
+			return "is not a program name"
+		if not re.fullmatch(r"[A-Za-z0-9._+-]+", entry):
+			return "is not a program name; use only [A-Za-z0-9._+-], not a path or a shell string"
+		return None
+	if kind == "host":
+		host, separator, port = entry.partition(":")
+		if separator:
+			canonical = (
+				re.fullmatch(r"[1-9][0-9]*", port) is not None and int(port) <= 65535
+			)
+			if not canonical:
+				return "has a port that is not a plain number from 1 to 65535"
+		if len(host) > 253:
+			return "has a host name that is too long"
+		labels_ok = all(
+			label
+			and len(label) <= 63
+			and not label.startswith("-")
+			and not label.endswith("-")
+			and re.fullmatch(r"[a-z0-9-]+", label) is not None
+			for label in host.split(".")
+		)
+		if not labels_ok:
+			return "is not a host name; use lowercase dot-separated labels of [a-z0-9-], no wildcard"
+		return None
+	# kind == "glob": a workspace-relative glob that cannot leave the workspace.
+	if not re.fullmatch(r"[A-Za-z0-9._+/*?-]+", entry):
+		return "has a character outside [A-Za-z0-9._+-/*?]"
+	if any(segment in ("", ".", "..") for segment in entry.split("/")):
+		return "must be a workspace-relative path with no empty, `.` or `..` segment"
+	return None
+
+
+def _check_scope_table(table: dict, label: str, rel: Path, errors: list[str]) -> None:
+	"""Checks one table's `scopes` against its own `capabilities`."""
+	if "scopes" not in table:
+		return
+	scopes = table["scopes"]
+	if not isinstance(scopes, dict):
+		errors.append(f"{rel}: {label}`scopes` must be a table of capability = [entries]")
+		return
+	declared = table.get("capabilities")
+	declared = declared if isinstance(declared, list) else []
+	for name, entries in scopes.items():
+		if name not in declared:
+			errors.append(f"{rel}: {label}[scopes] `{name}` is not declared in `capabilities`")
+		kind = _SCOPE_KINDS.get(name)
+		if kind is None:
+			errors.append(
+				f"{rel}: {label}[scopes] `{name}` takes no scope (scopable: "
+				f"{', '.join(sorted(_SCOPE_KINDS))})"
+			)
+			continue
+		if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+			errors.append(f"{rel}: {label}[scopes] `{name}` must be a list of strings")
+			continue
+		if not entries:
+			errors.append(f"{rel}: {label}[scopes] `{name}` is empty")
+			continue
+		if len(entries) > _MAX_SCOPE_ENTRIES:
+			errors.append(
+				f"{rel}: {label}[scopes] `{name}` lists {len(entries)} entries; "
+				f"the limit is {_MAX_SCOPE_ENTRIES}"
+			)
+		seen: set[str] = set()
+		for entry in entries:
+			reason = _scope_entry_reason(kind, entry)
+			if reason is not None:
+				errors.append(f"{rel}: {label}[scopes] `{name}` entry `{entry}` {reason}")
+			if entry in seen:
+				errors.append(f"{rel}: {label}[scopes] `{name}` repeats `{entry}`")
+			seen.add(entry)
+
+
 def _check_manifest(pkg: Path, errors: list[str]) -> None:
 	manifest_path = pkg / "omp.toml"
 	rel = manifest_path.relative_to(_ROOT)
@@ -344,6 +447,14 @@ def _check_manifest(pkg: Path, errors: list[str]) -> None:
 		for cap in capabilities if isinstance(capabilities, list) else []:
 			if isinstance(cap, str) and cap and cap not in _KNOWN_CAPABILITIES:
 				errors.append(f"{rel}: unknown capability `{cap}` (not in closed vocab)")
+	_check_scope_table(data, "", rel, errors)
+	features = data.get("features")
+	if isinstance(features, dict):
+		for feature_name, feature in features.items():
+			if isinstance(feature, dict):
+				_check_scope_table(
+					feature, f"features.{feature_name}: ", rel, errors
+				)
 
 	ext_id = data.get("id")
 	if isinstance(ext_id, str) and ext_id in _BACKEND_IDS:
