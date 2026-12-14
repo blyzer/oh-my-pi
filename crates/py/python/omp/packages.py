@@ -152,12 +152,12 @@ class SettingSchema:
                 "is valid only for enum settings",
             )
         if self.type == "array" and self.default is not None and not isinstance(
-            self.default, list
+            self.default, _builtins.list
         ):
             raise ManifestError(
                 "omp.toml", "settings.default", "array default must be a list"
             )
-        if self.type != "array" and isinstance(self.default, list):
+        if self.type != "array" and isinstance(self.default, _builtins.list):
             raise ManifestError(
                 "omp.toml", "settings.default", "a list default needs type array"
             )
