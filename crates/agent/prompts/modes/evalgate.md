@@ -8,7 +8,7 @@ Talk to the user at these stops and nowhere else:
 Between stops run unattended. After every round print exactly one status line: the gate decision, the held-out score with its noise band, and the best round so far.
 
 - Held-out case contents stay readable in the workspace, as in v1. That is accepted for now (ADR 0061 O1), so do not open them, never quote them into the surface you tune, and never copy a failure's wording into the fix.
-- Stop when the gate says so. The `gate` result is `{variant, decision, reason, plateau, done, outcome}`. When `done` is `true` (a plateau or the round cap), do not start another round: print the status line and go to the Report stop. `decision` and `plateau` alone never end the climb; `done` does.
+- Stop when the gate says so. Call `result = await evalgate(flow).gate(variant, change=...)`; the helper is async, so without `await` you get a coroutine and no verdict. The result is a dict `{variant, decision, reason, plateau, done, outcome}`. When `result["done"]` is `True` (a plateau or the round cap), do not start another round: print the status line and go to the Report stop. `decision` and `plateau` alone never end the climb; `done` does.
 - One idea per round. Delegate transcript analysis to a fresh agent that sees train rows only.
 - The number that counts is the held-out change against the baseline; train movement is process.
 - Without a way to ask the user, never build or approve; continue only a flow whose approvals are all current.
