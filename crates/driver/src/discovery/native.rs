@@ -29,6 +29,7 @@ use omp_ext::{
 		CliSettingOverride, DeploymentManifest, StaticDeclarations, resolve_extension_settings,
 	},
 	credential_grant::CredentialGrants,
+	scope::split_atom,
 	trust::{GrantsFile, grant_covers, grants_path, native_path_publisher, path_grant_digest},
 	workspace_trust::inventory::{EXTENSIONS_DIR, InventoryBudget, tree_inventory},
 };
@@ -712,12 +713,15 @@ fn lower_manifest(
 		.project(&selected)
 		.map_err(|source| NativeExtensionError::Manifest { path: path.clone(), source })?;
 	let declared_capabilities = projection.capabilities.iter().cloned().collect::<Vec<_>>();
+	// Grant atoms (`name`, or `name=entry` per scope entry): a scope change moves
+	// the digest.
+	let declared_atoms = projection.declared.atoms().into_iter().collect::<Vec<_>>();
 	let control_grants = control.map_or_else(BTreeSet::new, |control| {
 		admitted_control_grants(
 			&manifest.id,
 			&root,
 			&text,
-			&declared_capabilities,
+			&declared_atoms,
 			origin,
 			project_root,
 			home,
@@ -729,7 +733,7 @@ fn lower_manifest(
 			&manifest.id,
 			&root,
 			&text,
-			&declared_capabilities,
+			&declared_atoms,
 			origin,
 			project_root,
 			home,
@@ -745,7 +749,7 @@ fn lower_manifest(
 				&manifest.id,
 				&root,
 				&text,
-				&declared_capabilities,
+				&declared_atoms,
 				project_root,
 				home,
 				control,
@@ -848,7 +852,7 @@ fn admitted_control_grants(
 	id: &Str,
 	canonical_root: &Path,
 	manifest_text: &str,
-	declared_capabilities: &[Str],
+	declared_atoms: &[Str],
 	origin: RootOrigin,
 	workspace_root: &Path,
 	home: &Path,
@@ -857,9 +861,9 @@ fn admitted_control_grants(
 	if !matches!(origin, RootOrigin::User) {
 		return BTreeSet::new();
 	}
-	let wanted = declared_capabilities
+	let wanted = declared_atoms
 		.iter()
-		.filter(|capability| CONTROL_CAPABILITIES.contains(&capability.as_str()))
+		.filter(|atom| CONTROL_CAPABILITIES.contains(&split_atom(atom.as_str()).0))
 		.cloned()
 		.collect::<BTreeSet<_>>();
 	if wanted.is_empty() {
@@ -917,14 +921,13 @@ fn admitted_control_grants(
 		return BTreeSet::new();
 	}
 
-	let identity =
-		match path_grant_identity(id, canonical_root, manifest_text, declared_capabilities) {
-			Ok(identity) => identity,
-			Err(error) => {
-				tracing::warn!(extension = %id, reason = %error, "withholding extension CONTROL grants");
-				return BTreeSet::new();
-			},
-		};
+	let identity = match path_grant_identity(id, canonical_root, manifest_text, declared_atoms) {
+		Ok(identity) => identity,
+		Err(error) => {
+			tracing::warn!(extension = %id, reason = %error, "withholding extension CONTROL grants");
+			return BTreeSet::new();
+		},
+	};
 	if grant_covers(
 		&grants,
 		id,
@@ -951,12 +954,12 @@ fn admitted_workspace_data_grants(
 	id: &Str,
 	canonical_root: &Path,
 	manifest_text: &str,
-	declared_capabilities: &[Str],
+	declared_atoms: &[Str],
 	workspace_root: &Path,
 	home: &Path,
 	options: &NativeControlGrantOptions<'_>,
 ) -> Grants {
-	let wanted = Grants::supported(declared_capabilities);
+	let wanted = Grants::supported(&declared_names(declared_atoms));
 	if wanted.iter().next().is_none() {
 		return wanted;
 	}
@@ -1002,14 +1005,13 @@ fn admitted_workspace_data_grants(
 			return Grants::default();
 		},
 	};
-	let identity =
-		match path_grant_identity(id, canonical_root, manifest_text, declared_capabilities) {
-			Ok(identity) => identity,
-			Err(error) => {
-				tracing::warn!(extension = %id, reason = %error, "withholding workspace extension DATA grants");
-				return Grants::default();
-			},
-		};
+	let identity = match path_grant_identity(id, canonical_root, manifest_text, declared_atoms) {
+		Ok(identity) => identity,
+		Err(error) => {
+			tracing::warn!(extension = %id, reason = %error, "withholding workspace extension DATA grants");
+			return Grants::default();
+		},
+	};
 	let workspace =
 		fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
 	let workspace = WorkspaceUri::for_directory(&workspace);
@@ -1042,7 +1044,7 @@ fn admitted_credential_grants(
 	id: &Str,
 	canonical_root: &Path,
 	manifest_text: &str,
-	declared_capabilities: &[Str],
+	declared_atoms: &[Str],
 	origin: RootOrigin,
 	workspace_root: &Path,
 	home: &Path,
@@ -1084,18 +1086,17 @@ fn admitted_credential_grants(
 			return CredentialGrants::default();
 		},
 	};
-	let identity =
-		match path_grant_identity(id, canonical_root, manifest_text, declared_capabilities) {
-			Ok(identity) => identity,
-			Err(error) => {
-				tracing::warn!(
-					extension = %id,
-					reason = %error,
-					"withholding extension credential grants"
-				);
-				return CredentialGrants::default();
-			},
-		};
+	let identity = match path_grant_identity(id, canonical_root, manifest_text, declared_atoms) {
+		Ok(identity) => identity,
+		Err(error) => {
+			tracing::warn!(
+				extension = %id,
+				reason = %error,
+				"withholding extension credential grants"
+			);
+			return CredentialGrants::default();
+		},
+	};
 	let held = grants.credential_grants_for(
 		id,
 		&identity.publisher,
@@ -1139,11 +1140,21 @@ pub struct PathGrantIdentity {
 	pub control:           BTreeSet<Str>,
 }
 
+/// The capability names behind grant atoms, each named once.
+fn declared_names(atoms: &[Str]) -> Vec<Str> {
+	atoms
+		.iter()
+		.map(|atom| Str::new(split_atom(atom.as_str()).0))
+		.collect::<BTreeSet<_>>()
+		.into_iter()
+		.collect()
+}
+
 fn path_grant_identity(
 	id: &Str,
 	canonical_root: &Path,
 	manifest_text: &str,
-	declared_capabilities: &[Str],
+	declared_atoms: &[Str],
 ) -> Result<PathGrantIdentity, NativeExtensionError> {
 	let tree = tree_inventory(canonical_root, &InventoryBudget::default()).map_err(|source| {
 		NativeExtensionError::CodeInventory { root: canonical_root.to_path_buf(), source }
@@ -1155,14 +1166,13 @@ fn path_grant_identity(
 		root:              canonical_root.to_path_buf(),
 		publisher:         native_path_publisher(canonical_root),
 		capability_digest: path_grant_digest(
-			declared_capabilities.iter().cloned(),
+			declared_atoms.iter().cloned(),
 			&manifest_digest,
 			code_digest,
 		),
-		control:           declared_capabilities
-			.iter()
-			.filter(|capability| CONTROL_CAPABILITIES.contains(&capability.as_str()))
-			.cloned()
+		control:           declared_names(declared_atoms)
+			.into_iter()
+			.filter(|name| CONTROL_CAPABILITIES.contains(&name.as_str()))
 			.collect(),
 	})
 }
@@ -1243,6 +1253,8 @@ pub fn user_extension_grant_identity(
 	errors.into_iter().next().map_or(Ok(None), Err)
 }
 
+/// The grant atoms a user-layer manifest declares for its default feature
+/// selection.
 fn default_declared_capabilities(
 	manifest: &DeploymentManifest,
 	path: &Path,
@@ -1255,7 +1267,7 @@ fn default_declared_capabilities(
 	let projection = manifest
 		.project(&selected)
 		.map_err(|source| NativeExtensionError::Manifest { path: path.to_path_buf(), source })?;
-	Ok(projection.capabilities.iter().cloned().collect())
+	Ok(projection.declared.atoms().into_iter().collect())
 }
 
 /// Protected path spellings used by the environment exec sandbox.
@@ -3075,5 +3087,66 @@ path = "demo/.omp-generated/skills/review/SKILL.md"
 		})
 		.expect_err("missing root");
 		assert!(matches!(error, NativeExtensionError::MissingExplicitRoot { .. }));
+	}
+}
+
+#[cfg(test)]
+mod scope_digest_tests {
+	use std::fs;
+
+	use super::*;
+
+	fn scoped_manifest(entries: &str) -> String {
+		format!(
+			r#"id = "scoped"
+entry = "demo"
+capabilities = ["env.exec"]
+
+[scopes]
+"env.exec" = [{entries}]
+
+[settings.enabled]
+type = "boolean"
+default = false
+"#
+		)
+	}
+
+	fn scoped_extension(entries: &str) -> (tempfile::TempDir, String) {
+		let dir = tempfile::tempdir().expect("extension root");
+		fs::create_dir_all(dir.path().join("src/demo")).expect("module directory");
+		fs::write(dir.path().join("src/demo/__init__.py"), "# inert test extension\n")
+			.expect("module");
+		let text = scoped_manifest(entries);
+		fs::write(dir.path().join("omp.toml"), &text).expect("manifest");
+		(dir, text)
+	}
+
+	fn capability_digest(root: &Path, text: &str, atoms: &[&str]) -> Str {
+		let atoms = atoms.iter().map(|atom| Str::new(*atom)).collect::<Vec<_>>();
+		path_grant_identity(&Str::new("scoped"), root, text, &atoms)
+			.expect("identity")
+			.capability_digest
+	}
+
+	#[test]
+	fn a_scope_change_moves_the_capability_digest_with_the_manifest_text_fixed() {
+		let (dir, text) = scoped_extension("\"git\"");
+		let root = fs::canonicalize(dir.path()).expect("canonical root");
+		let git = capability_digest(&root, &text, &["env.exec=git"]);
+		assert_eq!(git, capability_digest(&root, &text, &["env.exec=git"]));
+		assert_ne!(git, capability_digest(&root, &text, &["env.exec=git", "env.exec=gh"]));
+		assert_ne!(git, capability_digest(&root, &text, &["env.exec=gh"]));
+		assert_ne!(git, capability_digest(&root, &text, &["env.exec"]));
+	}
+
+	#[test]
+	fn a_scoped_manifest_declares_its_grant_atoms_not_bare_names() {
+		let (dir, _) = scoped_extension("\"git\", \"gh\"");
+		let loaded = load_manifest(dir.path())
+			.expect("load")
+			.expect("manifest present");
+		let atoms = default_declared_capabilities(&loaded.manifest, &loaded.path).expect("atoms");
+		assert_eq!(atoms, vec![Str::new("env.exec=gh"), Str::new("env.exec=git")]);
 	}
 }
