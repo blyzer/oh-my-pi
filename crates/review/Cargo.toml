@@ -1,6 +1,6 @@
 [package]
 name = "omp-review"
-description = "Shared review finding, verdict and priority contract: pure types and parsers, no I/O (ADR 0082 S1)"
+description = "Shared review contract: findings, verdicts, priority, sessions and coverage as pure serde types, no I/O (ADR 0082 S1, S2)"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -14,6 +14,7 @@ omp-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strum.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -714,8 +714,11 @@ impl<'a> EnvironmentHost<'a> {
 				summary:   helper.summary.as_str(),
 			})
 			.collect::<Vec<_>>();
-		let mut task_snapshot =
-			TaskDescriptionSnapshot { helpers: &helper_docs, ..TaskDescriptionSnapshot::standard() };
+		let mut task_snapshot = TaskDescriptionSnapshot {
+			helpers: &helper_docs,
+			evalgate: crate::eval::SV_EVALGATE_ENABLED.get(self.con),
+			..TaskDescriptionSnapshot::standard()
+		};
 		let task = omp_tools::roster::entry(omp_tools::roster::Family::Task)
 			.expect("task row")
 			.name;

@@ -40,8 +40,7 @@ Status meanings:
 
 ## Decision matrix for remaining ADR work
 
-The owner authorized the council to decide software-development questions. That authority does not
-override an ADR's explicit owner-acceptance gate. The council dispatch on 2026-10-28 failed before
+The owner authorized the council to decide software-development questions. Owner ruling 2026-12-14: the council (EGM) also decides owner-gated items, so the owner delegates these decisions to the council. Before 2026-12-14 this section said that the council's authority did not override an ADR's owner-acceptance gate; that sentence is superseded by the ruling above. The council dispatch on 2026-10-28 failed before
 producing a verdict because child startup rejected the requested tool set and hit an extension-load
 error. No council verdict is recorded.
 

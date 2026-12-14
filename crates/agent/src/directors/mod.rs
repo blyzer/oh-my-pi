@@ -3,6 +3,7 @@
 pub mod advisor;
 pub mod autoresearch;
 pub mod compaction;
+pub mod evalgate;
 pub mod force_tool;
 pub mod goal;
 pub mod loop_mode;
@@ -25,6 +26,7 @@ pub const MODE_PROMPTS: &[(&str, &str)] = &[
 	("plan", include_str!("../../prompts/modes/plan.md")),
 	("vibe", include_str!("../../prompts/modes/vibe.md")),
 	("autoresearch", include_str!("../../prompts/modes/autoresearch.md")),
+	("evalgate", include_str!("../../prompts/modes/evalgate.md")),
 ];
 
 /// The prompt text for one `ai_prompt_mode` value.
@@ -41,6 +43,7 @@ pub fn register_standard(registry: &mut DirectorRegistry) {
 	registry.register(advisor::FAMILY, |node| Box::new(advisor::Advisor::from_node(node)));
 	registry.register("autoresearch", |node| Box::new(autoresearch::Autoresearch::from_node(node)));
 	registry.register("compaction", |_| Box::new(compaction::CompactionDirector::new()));
+	registry.register("evalgate", |node| Box::new(evalgate::Evalgate::from_node(node)));
 	registry.register("force_tool", |node| Box::new(force_tool::ForceTool::from_node(node)));
 	registry.register("goal", |node| Box::new(goal::Goal::from_node(node)));
 	registry.register("loop_mode", |node| Box::new(loop_mode::LoopMode::from_node(node)));

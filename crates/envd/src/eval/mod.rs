@@ -12,7 +12,7 @@ pub use bridge::{
 };
 pub use bridge::{
 	BridgeHostError, BridgeProgressSink, EvalSessionConfig, NoopBridgeProgress, PRELUDE_PREFIX,
-	ParentBindingLease, ParentSessionHost, SessionBridgeHost,
+	ParentBindingLease, ParentSessionHost, SV_EVALGATE_ENABLED, SessionBridgeHost,
 };
 pub(crate) use bridge::{
 	PRELUDE_PYTHON_KEYWORDS, PRELUDE_RESERVED_NAMES, PreludeHelper, PreludeInvoker,

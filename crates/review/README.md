@@ -1,24 +1,47 @@
 # omp-review
 
-Shared contract for review findings, review verdicts and finding priority
-(ADR 0082 S1).
+Shared contract for review findings, review sessions and review coverage
+(ADR 0082 S1 and S2).
 
-A reviewer produces a `FindingDetails` for each defect and a `ReviewVerdict` for
-the whole change. `parse_finding_details`, `parse_review_verdict` and
-`normalize_finding_priority` validate untrusted JSON from a model and reject
-incomplete or out-of-range payloads. `verdict_summary` renders one deterministic
-line for logs and compact UI.
+## What is in it
+
+- **Findings.** A reviewer produces a `FindingDetails` for each defect and a
+  `ReviewVerdict` for the whole change. `parse_finding_details`,
+  `parse_review_verdict` and `normalize_finding_priority` validate untrusted
+  JSON from a model; `verdict_summary` renders one deterministic line. A
+  `Finding` wraps the `FindingDetails` with an id, the range it was recorded
+  against, a category, a source, a lifecycle state, a publication state and the
+  anchor text a re-review matches on (`Finding::fingerprint`).
+- **Sessions.** A `ReviewSession` holds the target (`ReviewTarget::RefRange`
+  with resolved `Revision`s), the baseline and candidate revisions, the
+  reviewers, the findings, the coverage and the disposition. Disposition is per
+  session and publication is per finding; neither is a permission.
+- **Coverage.** `ReviewCoverage` is one entry per file, `Reviewed` or
+  `Incomplete` with a reason. An empty coverage is never complete, and an empty
+  findings list never means approved.
+- **Lifecycle.** `FindingState` is `Open`, `Fixed`, `RejectedWithReason` (a
+  reason is required), `Waived`, `Obsolete` or `VerifiedResolved`.
+  `FindingState::set_by` says who sets each one. The table of legal moves
+  between states is not here; it belongs to the lifecycle-operations slice.
+- **Unknown.** `Recorded<T>` is `Known` or `Unknown` and has no default. A field
+  that a historical `review@1` record lacks stays `Unknown` on read; it is never
+  filled with `Open`, an empty coverage or an agent source.
 
 ## Structural philosophy
 
-The crate is pure. It performs no I/O, opens no connections, and holds no
-credentials. It names no vendor and no provider. Each type has one owned
-definition that serializes both ways, so a child agent, a tool, a journal
-record and a judge read the same shape.
+The crate is pure. It performs no I/O, opens no connections, mints no ids and
+reads no clock, and it holds no credentials. It names no vendor and no
+provider. Each type has one owned definition that serializes both ways, so a
+child agent, a tool, a journal record and a judge read the same shape.
+
+It records no journal kinds, folds no events and changes no device wire; those
+are later slices. Severity names (critical, high, medium, low) live in the
+adapter that maps them to P0 to P3, not here. The `ReviewDecision` value is
+unrelated to the permission `ApprovalDecision` and does not convert to it.
 
 Reviewer logic does not live here. Producing findings stays with the reviewer
-that runs them; this crate only defines what a finding and a verdict are and how
-an untrusted payload becomes one.
+that runs them; this crate only defines what a finding, a session and coverage
+are, and how an untrusted payload becomes a finding.
 
-`omp_tools::review` re-exports these items, so existing callers keep their
+`omp_tools::review` re-exports the S1 items, so existing callers keep their
 paths.

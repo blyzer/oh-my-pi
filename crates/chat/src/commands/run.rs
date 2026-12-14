@@ -34,6 +34,7 @@ use crate::{
 const EXIT_PLAN_FIRST: &str = "Exit plan mode first.";
 const EXIT_GOAL_FIRST: &str = "Exit goal mode first.";
 const EXIT_VIBE_FIRST: &str = "Exit vibe mode first.";
+const EXIT_EVALGATE_FIRST: &str = "Exit evalgate mode first.";
 /// Streaming guards.
 const WAIT_BEFORE_HANDOFF: &str =
 	"Wait for the current response to finish or abort it before handing off.";
@@ -63,6 +64,8 @@ pub const GOAL: &str = "goal";
 pub const LOOP: &str = "loop_mode";
 /// `/force` family.
 pub const FORCE: &str = "force_tool";
+/// `/ratchet` family (ADR 0061), journaled under `<meta><directors>`.
+pub const EVALGATE: &str = omp_agent::directors::evalgate::EVALGATE;
 
 /// Whether a Director family is engaged (status `active`) anywhere under
 /// `<meta><directors>` (frames nest, so the scan is recursive).
@@ -133,6 +136,7 @@ impl Presenter {
 				self.plan_approve(role, compact, keep)
 			},
 			CommandAction::Vibe { prompt } => self.vibe(prompt),
+			CommandAction::Ratchet => self.ratchet(),
 			CommandAction::Goal(op) => self.goal(op)?,
 			CommandAction::GuidedGoal { initial } => self.guided_goal(initial),
 			CommandAction::Loop { limit, prompt } => self.loop_mode(limit, prompt),
@@ -349,6 +353,9 @@ impl Presenter {
 	}
 
 	fn plan(&mut self, prompt: Option<Str>) -> Routed {
+		if director_active(&self.replica, EVALGATE) {
+			return self.notice(EXIT_EVALGATE_FIRST);
+		}
 		let dom = &self.replica;
 		if director_active(dom, GOAL) {
 			return self.notice(EXIT_GOAL_FIRST);
@@ -418,6 +425,9 @@ impl Presenter {
 	}
 
 	fn vibe(&mut self, prompt: Option<Str>) -> Routed {
+		if director_active(&self.replica, EVALGATE) {
+			return self.notice(EXIT_EVALGATE_FIRST);
+		}
 		if director_active(&self.replica, VIBE) {
 			let _ = self.commands.send(HostCommand::Director {
 				id:     Str::new_static(VIBE),
@@ -447,6 +457,42 @@ impl Presenter {
 		}
 	}
 
+	fn ratchet(&mut self) -> Routed {
+		use omp_agent::directors::evalgate::EVALGATE_TOOLS;
+		if director_active(&self.replica, EVALGATE) {
+			let _ = self.commands.send(HostCommand::Director {
+				id:     Str::new_static(EVALGATE),
+				engage: false,
+				args:   Vec::new(),
+			});
+			return self.notice("Evalgate mode disabled.");
+		}
+		if self.plan_engaged() {
+			return self.notice(EXIT_PLAN_FIRST);
+		}
+		if director_active(&self.replica, GOAL) {
+			return self.notice(EXIT_GOAL_FIRST);
+		}
+		if director_active(&self.replica, VIBE) {
+			return self.notice(EXIT_VIBE_FIRST);
+		}
+		let tools = self.services.tools().unwrap_or_default();
+		let missing = EVALGATE_TOOLS.iter().copied().find(|tool| {
+			!tools
+				.iter()
+				.any(|row| row.active && row.name.as_str() == *tool)
+		});
+		if let Some(missing) = missing {
+			return self.notice(format!("Evalgate needs the {missing} tool active in this session."));
+		}
+		let _ = self.commands.send(HostCommand::Director {
+			id:     Str::new_static(EVALGATE),
+			engage: true,
+			args:   Vec::new(),
+		});
+		self.notice("Evalgate mode enabled for this session; the evalgate(flow) helper is available.")
+	}
+
 	fn goal(&mut self, op: GoalOp) -> Result<Routed, HostError> {
 		let frame = director_frame(&self.replica, GOAL);
 		let engage =
@@ -457,6 +503,9 @@ impl Presenter {
 				None => self.notice("Usage: /goal <objective> — or /guided-goal for an interview"),
 			},
 			GoalOp::Set(objective) => {
+				if director_active(&self.replica, EVALGATE) {
+					return Ok(self.notice(EXIT_EVALGATE_FIRST));
+				}
 				if frame.is_some() && !director_active(&self.replica, GOAL) {
 					return Ok(self.notice(
 						"Resume the current goal first, or drop it before setting a new objective.",
@@ -569,6 +618,9 @@ impl Presenter {
 	}
 
 	fn guided_goal(&mut self, initial: Option<Str>) -> Routed {
+		if director_active(&self.replica, EVALGATE) {
+			return self.notice(EXIT_EVALGATE_FIRST);
+		}
 		if self.plan_engaged() {
 			return self.notice(EXIT_PLAN_FIRST);
 		}

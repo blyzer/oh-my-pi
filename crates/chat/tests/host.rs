@@ -683,6 +683,74 @@ fn host_with_services(
 	(host, session, directory)
 }
 
+/// A host whose session already has `director` engaged. The mode guards read
+/// that engagement from the replica the host starts from.
+fn host_with_director(
+	director: Box<dyn omp_agent::Director>,
+) -> (NativeHost, Session, tempfile::TempDir) {
+	let directory = tempdir().expect("temp directory");
+	let mut session =
+		Session::create(directory.path().join("director.oms"), ComponentRegistry::standard())
+			.expect("session");
+	let registry = omp_agent::DirectorRegistry::standard();
+	let mut stack = omp_agent::DirectorStack::from_dom(session.dom(), &registry);
+	stack
+		.engage(&mut session, director)
+		.expect("engage director");
+	let (snapshot, dom_events) = session.subscribe();
+	let (_, kernel_events) = flume::unbounded();
+	let (commands, _) = flume::unbounded();
+	let (up, _) = flume::unbounded();
+	let host = NativeHost::new(
+		HostOptions {
+			model: omp_chat::ModelBadge::from_identifier("test/model"),
+			snapshot,
+			dom_events,
+			kernel_events,
+			commands,
+			up,
+			con: Arc::new(omp_con::Ctx::new()),
+			models: Vec::new(),
+			cycle: Vec::new(),
+			project: std::path::PathBuf::new(),
+			welcome: omp_chat::welcome::WelcomeFacts::default(),
+			ui: UiContext::default(),
+			services: Arc::new(LocalArtifacts),
+			speech: None,
+			resuming: false,
+			initial_panel: None,
+		},
+		Size::new(100, 30),
+	);
+	(host, session, directory)
+}
+
+#[test]
+fn evalgate_refuses_the_modes_that_cannot_share_its_mode_slot() {
+	let (mut host, _session, _dir) =
+		host_with_director(Box::new(omp_agent::directors::evalgate::Evalgate::new()));
+	for line in ["plan", "vibe", "goal set ship it", "guided-goal"] {
+		assert_eq!(host.console(line).expect("console"), NativeEffect::Consumed, "{line}");
+		assert_eq!(host.notice(), Some("Exit evalgate mode first."), "{line}");
+	}
+}
+
+#[test]
+fn ratchet_toggles_off_an_engaged_evalgate() {
+	let (mut host, _session, _dir) =
+		host_with_director(Box::new(omp_agent::directors::evalgate::Evalgate::new()));
+	assert_eq!(host.console("ratchet").expect("console"), NativeEffect::Consumed);
+	assert_eq!(host.notice(), Some("Evalgate mode disabled."));
+}
+
+#[test]
+fn ratchet_refuses_while_plan_is_engaged() {
+	let plan = omp_agent::directors::plan::Plan::new("local://plans/current.md");
+	let (mut host, _session, _dir) = host_with_director(Box::new(plan));
+	assert_eq!(host.console("ratchet").expect("console"), NativeEffect::Consumed);
+	assert_eq!(host.notice(), Some("Exit plan mode first."));
+}
+
 fn type_text(host: &mut NativeHost, text: &str) {
 	for character in text.chars() {
 		host.key(Key::Char(character)).expect("type");
