@@ -3787,6 +3787,107 @@ mod tests {
 		assert_eq!(named, vec![Some("child-a".to_owned()), Some("child-b".to_owned())]);
 	}
 
+	/// A control handle over a fresh store holding two renewable accounts, with
+	/// `observer` bound as the manager's provider hooks.
+	fn control_with_observer(
+		name: &'static str,
+		observer: &Arc<RefreshHookAnswer>,
+	) -> (super::AuthControlHandle, AccountId, AccountId) {
+		let suffix = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		let store_path =
+			env::temp_dir().join(format!("omp-{name}-{}-{suffix}.sqlite", std::process::id()));
+		let store = Arc::new(
+			CredentialStore::open_with(
+				&store_path,
+				Arc::new(HeadlessKeySource::new(KeyId::new(name), [13; 32])),
+				crate::auth::StoreOptions::default(),
+			)
+			.expect("credential store"),
+		);
+		let control = super::AuthControlHandle::offline(
+			Arc::new(Catalog::embedded().clone()),
+			store,
+			AccountPool::new(),
+		)
+		.expect("control");
+		control
+			.manager
+			.bind_provider_hooks(ProviderResponseHooks::new(observer.clone()));
+		let import = |label: &str| {
+			let (_, record) = control
+				.import_oauth(super::OAuthControlImport {
+					provider:      ProviderId::from("kimi-code"),
+					principal:     PrincipalId::from(format!("kimi-user-{label}").as_str()),
+					identity:      Some(Str::from(format!("account:{name}:{label}").as_str())),
+					access_token:  Some(SecretString::from("old-access")),
+					refresh_token: SecretString::from("old-refresh"),
+					expires_at_ms: Some(60_000),
+					project:       None,
+					audit:         None,
+				})
+				.expect("imported account");
+			record.account
+		};
+		let first = import("a");
+		let second = import("b");
+		(control, first, second)
+	}
+
+	#[tokio::test]
+	async fn set_enabled_inside_a_child_scope_names_that_child() {
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		let (control, account, _) = control_with_observer("set-enabled-child", &observer);
+		let record = crate::auth::manager::with_child_session(Str::new("child-a"), async {
+			control.set_enabled(&account, false, Some("operator"))
+		})
+		.await
+		.expect("the account is disabled");
+		assert!(!record.enabled);
+		assert_eq!(observer.child_sessions(), vec![Some("child-a".to_owned())]);
+		assert_eq!(observer.causes(), vec!["operator".to_owned()]);
+
+		// Enabling emits no `credential_disabled`, whichever child does it.
+		crate::auth::manager::with_child_session(Str::new("child-b"), async {
+			control.set_enabled(&account, true, None)
+		})
+		.await
+		.expect("the account is enabled again");
+		assert_eq!(observer.child_sessions(), vec![Some("child-a".to_owned())]);
+	}
+
+	#[tokio::test]
+	async fn set_enabled_outside_a_child_scope_names_no_child() {
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		let (control, account, _) = control_with_observer("set-enabled-owner", &observer);
+		control
+			.set_enabled(&account, false, None)
+			.expect("the account is disabled");
+		assert_eq!(observer.child_sessions(), vec![None]);
+		assert_eq!(observer.causes(), vec!["disabled".to_owned()]);
+	}
+
+	#[tokio::test]
+	async fn concurrent_children_disabling_accounts_are_each_named() {
+		let observer = Arc::new(RefreshHookAnswer::new(false, ProviderHookError::Failed));
+		let (control, first, second) = control_with_observer("set-enabled-siblings", &observer);
+		let (a, b) = tokio::join!(
+			crate::auth::manager::with_child_session(Str::new("child-a"), async {
+				control.set_enabled(&first, false, None)
+			}),
+			crate::auth::manager::with_child_session(Str::new("child-b"), async {
+				control.set_enabled(&second, false, None)
+			}),
+		);
+		a.expect("the first account is disabled");
+		b.expect("the second account is disabled");
+		let mut named = observer.child_sessions();
+		named.sort();
+		assert_eq!(named, vec![Some("child-a".to_owned()), Some("child-b".to_owned())]);
+	}
+
 	#[tokio::test]
 	async fn builtin_refresh_keeps_the_account_enabled_on_transport_failure() {
 		let (accounts, account, engine) =

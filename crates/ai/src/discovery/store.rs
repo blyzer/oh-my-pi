@@ -6,7 +6,7 @@ use std::{path::Path, time::Duration};
 use omp_catalog::{DiscoveredModel, ProviderId};
 use omp_core::{Hash32, Str};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension as _, params, types};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, types};
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 
@@ -14,6 +14,13 @@ use strum::{Display, EnumString, IntoStaticStr};
 // represents an authoritative empty generation, and repairs the old primary
 // keys that omitted `cache_scope`.
 const SCHEMA_VERSION: i64 = 5;
+
+// Opens race on the write lock taken by the unconditional schema-version write
+// in `DiscoveryStore::open`; a waiter queues instead of failing with
+// SQLITE_BUSY. rusqlite defaults to the same 5 s; it stays explicit here. The
+// timeout does not cover a DEFERRED transaction that read and then writes:
+// those must start IMMEDIATE.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Secret-free identity of one provider discovery cache namespace.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -115,6 +122,7 @@ impl DiscoveryStore {
 	/// Opens or creates a discovery cache and applies its versioned schema.
 	pub fn open(path: &Path) -> Result<Self, DiscoveryStoreError> {
 		let connection = Connection::open(path)?;
+		connection.busy_timeout(BUSY_TIMEOUT)?;
 		connection.pragma_update(None, "journal_mode", "WAL")?;
 		connection.execute_batch(
 			"CREATE TABLE IF NOT EXISTS discovery_meta (
@@ -194,7 +202,10 @@ impl DiscoveryStore {
 		}
 		let expires_at_ms = now_ms.saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
 		let mut connection = self.connection.lock();
-		let transaction = connection.transaction()?;
+		// IMMEDIATE: this transaction reads before it writes. A deferred one upgrades
+		// read to write and SQLite fails that at once with SQLITE_BUSY instead of
+		// running the busy handler.
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 		let generation: u64 = transaction
 			.query_row(
 				"SELECT COALESCE(generation, 0) + 1 FROM discovery_generations
@@ -302,7 +313,8 @@ impl DiscoveryStore {
 	/// Removes expired generations and their model rows.
 	pub fn prune_expired(&self, now_ms: u64) -> Result<usize, DiscoveryStoreError> {
 		let mut connection = self.connection.lock();
-		let transaction = connection.transaction()?;
+		// IMMEDIATE for the same read-then-write reason as `publish`.
+		let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 		let stale = {
 			let mut statement = transaction.prepare(
 				"SELECT provider, cache_scope FROM discovery_generations WHERE expires_at_ms<=?1",
@@ -403,7 +415,11 @@ pub enum DiscoveryStoreError {
 
 #[cfg(test)]
 mod tests {
-	use std::str;
+	use std::{
+		str,
+		sync::atomic::{AtomicBool, Ordering},
+		time::Instant,
+	};
 
 	use omp_catalog::{
 		ModelAvailability, ModelLimits, OperationBits, Price, PriceUnit, RouteId, WireModelId,
@@ -435,6 +451,73 @@ mod tests {
 			updated_at_ms:         None,
 			deprecated:            None,
 		}
+	}
+
+	/// Set by the busy handler of the contended connection: its write lock
+	/// request found the lock held and it is now waiting.
+	static WRITER_WAITING: AtomicBool = AtomicBool::new(false);
+
+	fn note_waiting(attempts: i32) -> bool {
+		WRITER_WAITING.store(true, Ordering::SeqCst);
+		std::thread::sleep(Duration::from_millis(1));
+		attempts < 10_000
+	}
+
+	/// Runs `operation` on a store whose write has to queue behind a second
+	/// connection that holds the database write lock, and releases that lock
+	/// only once the operation either waits for it or has already failed.
+	fn under_write_lock<T: Send + 'static>(
+		operation: impl FnOnce(DiscoveryStore) -> Result<T, DiscoveryStoreError> + Send + 'static,
+	) -> Result<T, DiscoveryStoreError> {
+		let directory = tempfile::tempdir().expect("directory");
+		let path = directory.path().join("models.db");
+		let store = DiscoveryStore::open(&path).expect("open");
+		store
+			.connection
+			.lock()
+			.busy_handler(Some(note_waiting))
+			.expect("busy handler");
+		let holder = Connection::open(&path).expect("holder");
+		holder
+			.execute_batch("BEGIN IMMEDIATE")
+			.expect("hold the write lock");
+		WRITER_WAITING.store(false, Ordering::SeqCst);
+		let running = std::thread::spawn(move || operation(store));
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while !WRITER_WAITING.load(Ordering::SeqCst) && !running.is_finished() {
+			assert!(Instant::now() < deadline, "the operation neither waited nor finished");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		holder
+			.execute_batch("COMMIT")
+			.expect("release the write lock");
+		running.join().expect("operation thread")
+	}
+
+	/// Regression: a transaction that reads before it writes must start as
+	/// IMMEDIATE. A DEFERRED one that has read cannot upgrade while another
+	/// connection holds the write lock; SQLite then returns SQLITE_BUSY at once
+	/// without running the busy handler, so no `busy_timeout` can save it.
+	#[test]
+	fn read_then_write_transactions_queue_behind_a_competing_writer() {
+		let provider = ProviderId::from("local");
+		let key = DiscoveryCacheKey::provider(provider.clone());
+		let published = under_write_lock({
+			let (provider, key) = (provider.clone(), key.clone());
+			move |store| {
+				let generation =
+					store.publish(&key, &[row(&provider)], 100, Duration::from_secs(60))?;
+				assert!(store.load_fresh(&key, 101)?.is_some());
+				Ok(generation)
+			}
+		})
+		.expect("publish queued behind the writer instead of failing SQLITE_BUSY");
+		assert_eq!(published, 1);
+		assert_eq!(
+			under_write_lock(|store| store.prune_expired(100))
+				.expect("prune queued behind the writer instead of failing SQLITE_BUSY"),
+			0
+		);
 	}
 
 	#[test]
