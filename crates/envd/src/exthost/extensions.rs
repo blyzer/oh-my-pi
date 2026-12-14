@@ -177,17 +177,17 @@ pub fn register_extension_setting_convars(
 			}
 		}
 		ctx.register_dynamic_var(DynamicVarSpec {
-			name:    name.clone(),
-			desc:    schema
+			name: name.clone(),
+			desc: schema
 				.description
 				.clone()
 				.unwrap_or_else(|| sf!("Setting {key} declared by extension {extension}")),
 			ty,
-			flags:   VarFlags::ARCHIVE
+			flags: VarFlags::ARCHIVE
 				.with(VarFlags::SESSION)
 				.with(VarFlags::REPLICATED),
 			default: baseline.clone(),
-			meta:    meta.into(),
+			meta: meta.into(),
 		})
 		.map_err(|source| ExtensionConvarError::Control {
 			extension: Str::new(extension),
