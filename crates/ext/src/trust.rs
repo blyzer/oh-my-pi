@@ -446,6 +446,7 @@ pub fn parse_grant_requests(value: &str) -> Result<Vec<GrantRequest>, ExtensionE
 /// Returns whether a parsed environment request approves the declared
 /// capability set. Unknown requested capabilities are an error, preserving the
 /// `E-GRANT-UNKNOWN` typo defense.
+///
 /// A scoped capability is granted only by its exact atoms: a bare name or `*`
 /// does not cover it (ADR 0076 S1).
 pub fn validate_grant_request(
