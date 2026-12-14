@@ -187,7 +187,7 @@ fn forged(round: i64, done: bool) -> Call<'static> {
 		}))
 }
 
-fn is_continue(decision: &LoopDecision) -> bool {
+const fn is_continue(decision: &LoopDecision) -> bool {
 	matches!(decision, LoopDecision::Continue { .. })
 }
 
