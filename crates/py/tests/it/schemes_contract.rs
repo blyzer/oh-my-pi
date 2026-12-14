@@ -353,6 +353,30 @@ expect_raises(
 kept = schemes.register(schemes.Declaration("mnone", writable=True))
 assert kept[0].max_write_bytes is None
 
+# A claim above the 64 KiB core ceiling is enforced at the ceiling, so the published
+# row must be the ceiling too (ADR 0050 WC1). An unset declaration adopts 65536; the
+# raw claim and the effective bound are both accepted and published as 65536; any
+# other bound is refused.
+schemes.configure_claims([
+    {"name": "mbig", "writable": True, "max_write_bytes": 1048576},
+    {"name": "mbigraw", "writable": True, "max_write_bytes": 1048576},
+    {"name": "mbigeff", "writable": True, "max_write_bytes": 1048576},
+])
+big = schemes.register(schemes.Declaration("mbig", writable=True))
+assert big[0].max_write_bytes == schemes.MAX_DECLARED_WRITE_BYTES == 65536
+raw = schemes.register(schemes.Declaration("mbigraw", writable=True, max_write_bytes=1048576))
+assert raw[0].max_write_bytes == 65536
+eff = schemes.register(schemes.Declaration("mbigeff", writable=True, max_write_bytes=65536))
+assert eff[0].max_write_bytes == 65536
+rows = {row["name"]: row for row in schemes._publication_rows()}
+assert rows["mbig"]["max_write_bytes"] == 65536
+assert rows["mbigraw"]["max_write_bytes"] == 65536
+# A mismatched bound on an already-declared name is refused before the duplicate check.
+expect_raises(
+    schemes.SchemeError,
+    lambda: schemes.register(schemes.Declaration("mbig", writable=True, max_write_bytes=4096)),
+)
+
 # A malformed manifest bound is refused at configure time.
 expect_raises(
     TypeError,

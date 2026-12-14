@@ -217,22 +217,29 @@ def _adopt_manifest_bound(declaration: Declaration) -> Declaration:
     """Mirror the manifest bound the core fold enforces (ADR 0050 WC1).
 
     The core takes `max_write_bytes` from the manifest claim, never from
-    registration. An unset declaration adopts the claimed bound; a declaration
-    whose bound differs from the claim (including a bound where the manifest has
-    none) is refused, so the published row is what the core enforces.
+    registration, and enforces the smaller of the claim and
+    :data:`MAX_DECLARED_WRITE_BYTES` (ADR 0050: the ceiling applies when the
+    field is "absent or larger", so a larger claim is valid, not an error). The
+    published bound is that effective value, so the row equals what the core
+    enforces. An unset declaration adopts it; a declaration may restate the raw
+    claim or the effective bound; any other bound (including one where the
+    manifest has none) is refused.
     """
     if not _claims_configured:
         return declaration
     claimed = _claimed_bounds.get(declaration.name)
+    effective = None if claimed is None else min(claimed, MAX_DECLARED_WRITE_BYTES)
     if declaration.max_write_bytes is None:
-        if claimed is None:
+        if effective is None:
             return declaration
-        return _replace(declaration, max_write_bytes=claimed)
-    if declaration.max_write_bytes != claimed:
+        return _replace(declaration, max_write_bytes=effective)
+    if declaration.max_write_bytes not in (claimed, effective) or effective is None:
         raise SchemeError(
             f"URL scheme {declaration.name!r} declares max_write_bytes "
             f"{declaration.max_write_bytes}; the manifest claims {claimed!r}"
         )
+    if declaration.max_write_bytes != effective:
+        return _replace(declaration, max_write_bytes=effective)
     return declaration
 
 
