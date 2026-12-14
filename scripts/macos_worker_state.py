@@ -3,7 +3,9 @@
 
 Unlike a composite action, this process can be supervised together with native
 commands. Its cache namespace never touches another host's or workflow's state; it
-only evicts superseded `target-*`/`python-*` keys inside this host's own directory.
+only evicts older `target-*`/`python-*` keys inside this host's own directory,
+keeping the current key and the newest other key of each kind, and sweeps leftover
+`.trash-*` directories.
 """
 
 import hashlib
