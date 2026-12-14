@@ -1230,6 +1230,7 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
+	use crate::headless::{AskReply, AskRoute};
 
 	/// Answers the test delivers, keyed by question id.
 	#[derive(Clone, Default)]
