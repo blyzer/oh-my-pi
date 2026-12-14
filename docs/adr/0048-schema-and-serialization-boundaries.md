@@ -257,7 +257,7 @@ Benchmarks in the research document stay plans (UNVERIFIED) and do not gate CI.
 
 ## Status in omp
 
-**Status: Partially implemented.** The owner accepted the format-preservation decision, and the Buf check plus every hardening item except B9 is implemented. B9 Variant 1 is selected. Its daemon-context authority verification (§8) is run and closed, and gateway Hello validation is done (commit `ba375f0e73`, see the B9 bullets).
+**Status: Implemented.** The owner accepted the format-preservation decision, and the Buf check plus every hardening item, including B9, is implemented. Two limits are recorded as follow-ups, not open work: server-side Hello validation (a later slice that needs a client-compatibility decision), and TCP gateways, which now fail at Hello because `chat --gateway` sends no bearer token (fail-closed; the token wiring is a separate item). B9 Variant 1 is selected. Its daemon-context authority verification (§8) is run and closed, and gateway Hello validation is done (commit `ba375f0e73`, see the B9 bullets).
 
 - **Done:** Buf breaking configuration and CI, B1, B2, B3, B4, B5, B6, B7, and B8.
 - **Done:** B5 replay checks that the discovered fixture names equal the registered `corpus()` names, then folds each journal and compares it with its recorded snapshot (`crates/session/tests/golden_journals.rs:golden_journals_open_and_fold_to_their_recorded_snapshots`).
