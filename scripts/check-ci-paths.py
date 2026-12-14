@@ -10,8 +10,10 @@ merge-group trigger. Event diff and full fallback behavior is tested directly
 in test_ci_scope.py. The historical text path lists are not policy inputs.
 
 It also checks:
-* every required status check in .github/rulesets/omp2-protected.json is the
-  `name:` of a job in ci.yml, because a required check is matched by name;
+* every required status check in .github/rulesets/omp2-history.json is the
+  `name:` of a job in ci.yml, because a required check is matched by name.
+  Since 2026-12-14 that ruleset blocks only deletion and force pushes, so it
+  lists no required checks and this check passes with zero;
 * in every workflow a pull request can start, a job whose `runs-on` could name
   a self-hosted runner (anything but a plain GitHub-hosted label) sends a pull
   request from another repository to a hosted label first, with the established
@@ -34,7 +36,7 @@ SCOPED_JOBS = {
     "licenses", "rust", "lint_macos", "lint_linux", "p9_p10_linux", "p7_linux",
     "remote_linux", "affected",
 }
-RULESET = ROOT / ".github/rulesets/omp2-protected.json"
+RULESET = ROOT / ".github/rulesets/omp2-history.json"
 WORKFLOWS = ROOT / ".github/workflows"
 TRUST_ACTION = ROOT / ".github/actions/buildbuddy-remote/action.yml"
 

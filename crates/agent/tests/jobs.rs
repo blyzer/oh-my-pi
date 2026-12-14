@@ -2799,12 +2799,23 @@ async fn execution_no_node_no_start_on_restart() {
 	drop(session);
 
 	// Reopen after "restart".
-	let session = Session::open(&path, ComponentRegistry::standard()).expect("reopen session");
+	let mut session = Session::open(&path, ComponentRegistry::standard()).expect("reopen session");
 	let board = JobBoard::new();
 	board.rebuild(&session);
-	// No execution jobs exist, so nothing to settle.
+	// No execution jobs exist, so nothing to settle: no job, no finished unit,
+	// no journal write, and no backend contact.
 	assert!(board.list().is_empty());
 	assert!(!board.has_finished_units());
+	let (backend, _events) = execution_test_backend(false);
+	let head = session.head();
+	assert!(
+		board
+			.poll(&mut session)
+			.expect("poll with no jobs")
+			.is_empty()
+	);
+	assert_eq!(session.head(), head);
+	assert_eq!(test_calls(&backend), (0, 0));
 }
 
 /// Window 4: crash between backend acceptance and poll commit. The journal
