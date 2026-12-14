@@ -23,30 +23,39 @@ pub struct FileEntry<'a> {
 
 /// SHA-256 over the configured files in sorted relative-path order.
 ///
-/// A missing path contributes `missing:<rel>` followed by a NUL byte. A present
-/// file contributes its relative path, a NUL byte, its bytes, and a NUL byte.
-/// The result does not depend on the order of `files`.
+/// Each file is framed: a tag byte (0 missing, 1 present), then the length of
+/// its relative path and the path, and for a present file the length of its
+/// bytes and the bytes. Lengths are 8-byte big-endian, so no two file lists can
+/// share one byte stream (L2: a NUL-delimited form let `a = "1\0b\0 2"` equal
+/// `a = "1"`, `b = " 2"`). The result does not depend on the order of `files`.
 #[must_use]
 pub fn files_digest(files: &[FileEntry<'_>]) -> Hash32 {
 	let mut sorted: Vec<&FileEntry<'_>> = files.iter().collect();
 	sorted.sort_by(|left, right| left.rel.cmp(right.rel));
 	let mut hasher = Hash32::hasher();
 	for file in sorted {
+		let rel = file.rel.as_bytes();
 		match file.bytes {
 			None => {
-				hasher.update(b"missing:");
-				hasher.update(file.rel);
 				hasher.update([0_u8]);
+				hasher.update(length_prefix(rel.len()));
+				hasher.update(rel);
 			},
 			Some(bytes) => {
-				hasher.update(file.rel);
-				hasher.update([0_u8]);
+				hasher.update([1_u8]);
+				hasher.update(length_prefix(rel.len()));
+				hasher.update(rel);
+				hasher.update(length_prefix(bytes.len()));
 				hasher.update(bytes);
-				hasher.update([0_u8]);
 			},
 		}
 	}
 	hasher.finalize()
+}
+
+/// The 8-byte big-endian length that frames one variable-length part.
+fn length_prefix(len: usize) -> [u8; 8] {
+	u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes()
 }
 
 /// A price override for one model, in USD per million tokens.
@@ -138,6 +147,16 @@ mod tests {
 		}];
 		let reversed = [forward[1], forward[0]];
 		assert_eq!(files_digest(&forward), files_digest(&reversed));
+	}
+
+	#[test]
+	fn a_nul_byte_cannot_move_a_file_boundary() {
+		let one = [FileEntry { rel: "a", bytes: Some(&b"1\0b\0 2"[..]) }];
+		let two = [FileEntry { rel: "a", bytes: Some(&b"1"[..]) }, FileEntry {
+			rel:   "b",
+			bytes: Some(&b" 2"[..]),
+		}];
+		assert_ne!(files_digest(&one), files_digest(&two));
 	}
 
 	#[test]
