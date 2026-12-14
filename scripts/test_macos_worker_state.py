@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -211,7 +212,9 @@ class StateTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def _self_hosted_prepare(self, home):
+    def _self_hosted_prepare(self, home, free=None):
+        # `free` is a callable returning free bytes for disk_usage; default ample space.
+        free = free or (lambda: 100 * 1024**3)
         def run(command, **kwargs):
             if command[:2] == ["bash", "crates/py/scripts/fetch-python.sh"]:
                 config = Path(command[2]) / "python/pyo3-config.txt"
@@ -221,8 +224,7 @@ class StateTests(unittest.TestCase):
                 stdout = "LLD 22.1.2"
             return Result()
         env = {"MACOS_WORKER": "true", "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "test-mac"}
-        with patch.object(state.platform, "system", return_value="Darwin"), patch.object(state.platform, "machine", return_value="arm64"), patch.object(state.Path, "home", return_value=home), patch.object(state.shutil, "disk_usage") as disk:
-            disk.return_value.free = 100 * 1024**3
+        with patch.object(state.platform, "system", return_value="Darwin"), patch.object(state.platform, "machine", return_value="arm64"), patch.object(state.Path, "home", return_value=home), patch.object(state.shutil, "disk_usage", side_effect=lambda path: SimpleNamespace(free=free())):
             return state.prepare(env, run)
 
     def _stale_dir(self, path, mtime=None):
@@ -277,6 +279,77 @@ class StateTests(unittest.TestCase):
             self.assertTrue(newest.is_dir())
             self.assertFalse(middle.exists())
             self.assertFalse(oldest.exists())
+        self._with_worker_home(body)
+
+    def test_self_hosted_eviction_ranks_python_keys_by_mtime_not_name(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            newest = self._stale_dir(state_dir / ("python-" + "0" * 64), mtime=2000)
+            middle = self._stale_dir(state_dir / ("python-" + "7" * 64), mtime=1500)
+            oldest = self._stale_dir(state_dir / ("python-" + "f" * 64), mtime=1000)
+            self._self_hosted_prepare(home)
+            self.assertTrue(newest.is_dir())
+            self.assertFalse(middle.exists())
+            self.assertFalse(oldest.exists())
+        self._with_worker_home(body)
+
+    def test_recency_refresh_keeps_last_used_key_when_it_becomes_an_other(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            first = self._self_hosted_prepare(home)
+            used_key = Path(first["CARGO_TARGET_DIR"])
+            # Age the key so only the recency refresh can make it newest later.
+            os.utime(used_key, (1, 1))
+            older_stale = self._stale_dir(state_dir / ("target-" + "1" * 64), mtime=3000)
+            newer_stale = self._stale_dir(state_dir / ("target-" + "2" * 64), mtime=2000)
+            # Same lock: used_key is current and is refreshed; the newest other (mtime 3000) is kept.
+            self._self_hosted_prepare(home)
+            self.assertGreater(used_key.stat().st_mtime, 1000)
+            self.assertTrue(older_stale.is_dir())
+            self.assertFalse(newer_stale.exists())
+            # New lock: used_key becomes an other. Its refreshed mtime keeps it over older_stale.
+            Path("Cargo.lock").write_text("fixture-next")
+            self._self_hosted_prepare(home)
+            self.assertTrue(used_key.is_dir())
+            self.assertFalse(older_stale.exists())
+        self._with_worker_home(body)
+
+    def test_eviction_runs_before_disk_budget_check_so_it_can_rescue_a_full_host(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            kept_other = self._stale_dir(state_dir / ("target-" + "4" * 64), mtime=2000)
+            stale = self._stale_dir(state_dir / ("target-" + "3" * 64), mtime=1000)
+            # Free space reads low until the stale key is gone: the check must run after eviction.
+            free = lambda: 10 * 1024**3 if stale.exists() else 100 * 1024**3
+            env = self._self_hosted_prepare(home, free=free)
+            self.assertIn("CARGO_TARGET_DIR", env)
+            self.assertFalse(stale.exists())
+            self.assertTrue(kept_other.is_dir())
+        self._with_worker_home(body)
+
+    def test_disk_budget_still_refuses_growth_after_eviction(self):
+        def body(home):
+            state_dir = home / "Library/Caches/omp-macos-worker/test-mac"
+            self._self_hosted_prepare(home)
+            stale = self._stale_dir(state_dir / ("target-" + "3" * 64), mtime=1000)
+            self._stale_dir(state_dir / ("target-" + "4" * 64), mtime=2000)
+            with self.assertRaisesRegex(state.VerificationError, "after eviction; refusing further cache growth"):
+                self._self_hosted_prepare(home, free=lambda: 10 * 1024**3)
+            # Eviction ran before the refusal.
+            self.assertFalse(stale.exists())
+        self._with_worker_home(body)
+
+    def test_recency_refresh_failure_is_only_a_warning(self):
+        def body(home):
+            self._self_hosted_prepare(home)
+            stderr = io.StringIO()
+            with patch.object(state.os, "utime", side_effect=OSError("read-only")), contextlib.redirect_stderr(stderr):
+                env = self._self_hosted_prepare(home)
+            self.assertIn("CARGO_TARGET_DIR", env)
+            self.assertIn("could not refresh worker cache recency", stderr.getvalue())
+            self.assertIn("read-only", stderr.getvalue())
         self._with_worker_home(body)
 
     def test_self_hosted_eviction_sweeps_leftover_trash_dirs(self):

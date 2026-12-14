@@ -111,6 +111,8 @@ def key(paths):
 STALE_PREFIXES = ("target-", "python-")
 # Keys kept per kind: the current key plus the most recently used other key.
 WORKER_CACHE_KEEP = 2
+# The eviction slice keeps WORKER_CACHE_KEEP - 1 other keys; a value below 1 would mis-slice the ranking.
+assert WORKER_CACHE_KEEP >= 1, "WORKER_CACHE_KEEP must keep at least one other key"
 
 
 def warn(message):
@@ -209,20 +211,25 @@ def prepare(env=None, run=subprocess.run):
             raise VerificationError("invalid minimum disk budget") from error
         if not 1 <= minimum <= 4096:
             raise VerificationError("invalid minimum disk budget")
-        if shutil.disk_usage(state).free < minimum * 1024**3:
-            raise VerificationError("worker disk budget unavailable; refusing cache deletion")
         python_key = key([
             "crates/py/scripts/fetch-python.sh", "crates/py/scripts/pack-pymodules.py",
             "crates/py/scripts/gen-py-notices.py", "crates/py/requirements.txt",
         ])
         target_key = key(["rust-toolchain.toml", "Cargo.lock"])
+        # Evict before the budget check so eviction can rescue a nearly full host;
+        # the check then refuses only further growth.
+        evict_stale(state, {"python-" + python_key, "target-" + target_key})
+        if shutil.disk_usage(state).free < minimum * 1024**3:
+            raise VerificationError("worker disk budget unavailable after eviction; refusing further cache growth")
         python_state = directory(state / ("python-" + python_key))
         target = directory(state / ("target-" + target_key))
         env["CARGO_TARGET_DIR"] = str(target)
         # Make recency real: the keys this run uses rank newest for the next eviction.
         for current in (python_state, target):
-            os.utime(current)
-        evict_stale(state, {python_state.name, target.name})
+            try:
+                os.utime(current)
+            except OSError as error:
+                warn(f"could not refresh worker cache recency {current.name}: {error}")
         vendor = Path("vendor")
         if vendor.is_symlink():
             raise VerificationError("worker vendor directory cannot be a symlink")
