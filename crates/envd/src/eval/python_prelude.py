@@ -1160,3 +1160,56 @@ if "__omp_prelude_loaded__" not in globals():
                 return _bridge_call("__dyn__", {"op": "help", "name": str(name)})
 
         dyn = _Dyn()
+
+    if "__evalgate__" in globals().get("__omp_bridge_capabilities__", ()):
+
+        class _Evalgate:
+            """Held-out evaluation gate for one flow (ADR 0061). The host decides every verdict, approval and stored state."""
+
+            __slots__ = ("flow",)
+
+            def __init__(self, flow):
+                self.flow = str(flow)
+
+            def _call(self, method, **fields):
+                return _bridge_call("__evalgate__", {"method": method, "flow": self.flow, **fields})
+
+            async def init(self, *, cases, harness, change, off_limits=(), command=None):
+                """Records the cases, harness, change paths and runner command of this flow."""
+                return self._call("init", cases=list(cases), harness=list(harness), change=list(change), off_limits=list(off_limits), command=command)
+
+            async def plan(self, *, goal, reps=None, stop=None, command=None, prices=None):
+                """Sets the goal, repetitions, stop rule, command and optional per-model prices (USD per MTok)."""
+                return self._call("plan", goal=goal, reps=reps, stop=stop, command=command, prices=prices)
+
+            async def split(self, cases, *, test_fraction=None, seed=None):
+                """Freezes a stratified train/test split from {case_id: tag}."""
+                return self._call("split", cases=dict(cases), test_fraction=test_fraction, seed=seed)
+
+            async def approve(self, stage):
+                """Asks the user to approve one stage (inputs, grader or plan). Returns the question to ask; the host records the approval only after the user answers it."""
+                return self._call("approve", stage=str(stage))
+
+            async def check(self, variant):
+                """Confirms approvals are current and returns the command, expected rows and output directory for one variant."""
+                return self._call("check", variant=str(variant))
+
+            async def gate(self, variant, *, change):
+                """Gates one variant. Reads .omp/ratchet/<flow>/<variant>/results.jsonl and errors.jsonl and sends them; the host snapshots and judges them."""
+                base = f".omp/ratchet/{self.flow}/{variant}"
+                results = open(f"{base}/results.jsonl", encoding="utf-8").read() if os.path.exists(f"{base}/results.jsonl") else ""
+                errors = open(f"{base}/errors.jsonl", encoding="utf-8").read() if os.path.exists(f"{base}/errors.jsonl") else ""
+                traces = sorted(os.listdir(f"{base}/traces")) if os.path.isdir(f"{base}/traces") else []
+                return self._call("gate", variant=str(variant), change=str(change), results=results, errors=errors, traces=traces)
+
+            async def train(self, variant):
+                """Train-split rows, per-case target history and train trace names for one variant. Held-out transcripts are never returned."""
+                return self._call("train", variant=str(variant))
+
+            async def status(self):
+                """Approval state, the round table, the best round and the climb progress."""
+                return self._call("status")
+
+        def evalgate(flow):
+            """Opens the held-out evaluation gate for one named flow."""
+            return _Evalgate(flow)

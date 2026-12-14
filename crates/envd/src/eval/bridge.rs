@@ -47,6 +47,16 @@ const WORKPOOL: &str = "__workpool__";
 const CONCURRENCY: &str = "__concurrency__";
 const BUDGET: &str = "__budget__";
 const DYN: &str = "__dyn__";
+const EVALGATE: &str = "__evalgate__";
+
+omp_con::var! {
+	/// Enables the held-out evaluation gate behind `/ratchet` (ADR 0061). Default
+	/// off: the `evalgate` helper and `__evalgate__` operation are absent.
+	pub static SV_EVALGATE_ENABLED = sv_evalgate_enabled: bool {
+		default: false,
+		flags: archive,
+	};
+}
 /// Wire prefix reserved for extension-provided eval prelude helpers.
 pub const PRELUDE_PREFIX: &str = "__prelude__:";
 
@@ -69,6 +79,7 @@ pub const PRELUDE_RESERVED_NAMES: &[&str] = &[
 	"phase",
 	"budget",
 	"dyn",
+	"evalgate",
 	"Path",
 	"os",
 	"json",
@@ -277,6 +288,7 @@ pub struct BridgeCapabilities {
 	concurrency: bool,
 	budget:      bool,
 	dynamic:     bool,
+	evalgate:    bool,
 }
 
 impl BridgeCapabilities {
@@ -314,6 +326,11 @@ impl BridgeCapabilities {
 		self
 	}
 
+	pub(crate) const fn with_evalgate(mut self) -> Self {
+		self.evalgate = true;
+		self
+	}
+
 	pub(crate) fn with_prelude(mut self, helpers: impl IntoIterator<Item = Str>) -> Self {
 		self.prelude.extend(helpers);
 		self
@@ -333,6 +350,7 @@ impl BridgeCapabilities {
 			CONCURRENCY => self.concurrency,
 			BUDGET => self.budget,
 			DYN => self.dynamic,
+			EVALGATE => self.evalgate,
 			_ => self.tools.iter().any(|tool| tool.as_str() == name),
 		}
 	}
@@ -363,6 +381,9 @@ impl BridgeCapabilities {
 		if self.dynamic {
 			names.push(sf!(DYN));
 		}
+		if self.evalgate {
+			names.push(sf!(EVALGATE));
+		}
 		names
 	}
 
@@ -380,6 +401,7 @@ impl BridgeCapabilities {
 				CONCURRENCY => capabilities.concurrency = true,
 				BUDGET => capabilities.budget = true,
 				DYN => capabilities.dynamic = true,
+				EVALGATE => capabilities.evalgate = true,
 				_ => {
 					capabilities.tools.insert(name);
 				},
@@ -1124,6 +1146,11 @@ impl SessionBridgeHost {
 		} else {
 			capabilities
 		};
+		let capabilities = if self.parents.all(|parent| parent.evalgate_available()) {
+			capabilities.with_evalgate()
+		} else {
+			capabilities
+		};
 		Ok(if has_workpool {
 			capabilities.with_workpool()
 		} else {
@@ -1171,7 +1198,7 @@ impl SessionBridgeHost {
 			// Bare in-process sessions carry no parent lease: registry-backed
 			// native tools stay available while parent-scoped helpers fail with
 			// their typed absence below.
-			if matches!(name, COMPLETION | AGENT | WORKPOOL | CONCURRENCY | BUDGET) {
+			if matches!(name, COMPLETION | AGENT | WORKPOOL | CONCURRENCY | BUDGET | EVALGATE) {
 				return Err(BridgeHostError::message(
 					"eval bridge parent session is not bound for this owner",
 				));
@@ -1203,6 +1230,7 @@ impl SessionBridgeHost {
 			WORKPOOL => parent.workpool(args, progress).await,
 			CONCURRENCY => parent.concurrency(args).await,
 			BUDGET => parent.budget(args).await,
+			EVALGATE => parent.evalgate(args).await,
 			DYN => self.call_dyn(args),
 			_ => self.call_native(name, args, restrictions, progress).await,
 		}
@@ -2109,6 +2137,7 @@ mod tests {
 		let capabilities = host.capabilities().expect("bound capabilities");
 		assert!(!capabilities.allows(WORKPOOL));
 		assert!(capabilities.allows(DYN), "dyn is session-served, so it needs no parent");
+		assert!(!capabilities.allows(EVALGATE), "evalgate needs a parent that offers it");
 		let registration = dispatcher()
 			.register(sf!("owner"), sf!("cell"), capabilities, host, TimeoutHandle::new(None))
 			.expect("register owner");

@@ -1324,8 +1324,11 @@ pub(crate) fn build_environment_declaration_inputs(
 			summary:   helper.summary.as_str(),
 		})
 		.collect::<Vec<_>>();
-	let mut task_snapshot =
-		TaskDescriptionSnapshot { helpers: &helper_docs, ..TaskDescriptionSnapshot::standard() };
+	let mut task_snapshot = TaskDescriptionSnapshot {
+		helpers: &helper_docs,
+		evalgate: crate::eval::SV_EVALGATE_ENABLED.get(con),
+		..TaskDescriptionSnapshot::standard()
+	};
 	if !tool_settings.enabled(tool_name(omp_tools::roster::Family::Task)) {
 		task_snapshot.agents = &[];
 	}

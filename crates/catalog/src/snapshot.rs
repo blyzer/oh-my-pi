@@ -722,6 +722,42 @@ impl Catalog {
 		self.model(&self.compiled.aliases[index].target)
 	}
 
+	/// Resolves a served model id, as a runner records it, to its price
+	/// schedule.
+	///
+	/// Tries the id as a catalog key, then as an alias, then as a route's wire
+	/// model id. A trailing `@<upstream>` route pin and a trailing `:<level>`
+	/// effort suffix are dropped only after the id as written finds nothing, so
+	/// an id that legitimately ends in `:free` still matches. An id the catalog
+	/// does not know returns `None`: callers refuse to price it rather than
+	/// guess.
+	pub fn pricing_for_model(&self, served: &str) -> Option<&crate::pricing::Pricing> {
+		let without_upstream = served.split_once('@').map_or(served, |(id, _)| id);
+		let without_level = without_upstream
+			.rsplit_once(':')
+			.map_or(without_upstream, |(id, _)| id);
+		[served, without_upstream, without_level]
+			.into_iter()
+			.find_map(|candidate| self.model_by_served_id(candidate))
+			.map(|model| &model.pricing)
+	}
+
+	fn model_by_served_id(&self, id: &str) -> Option<&ModelSpec> {
+		if id.is_empty() {
+			return None;
+		}
+		self
+			.model(ModelKey::from_ref(id))
+			.or_else(|| self.resolve_alias(id))
+			.or_else(|| {
+				self
+					.compiled
+					.models
+					.iter()
+					.find(|model| model.wire_ids.iter().any(|(_, wire)| wire.as_str() == id))
+			})
+	}
+
 	/// Looks up an interned authentication specification.
 	pub fn auth_spec(&self, id: &AuthSpecId<str>) -> Option<&AuthSpec> {
 		self
@@ -1046,6 +1082,26 @@ mod tests {
 		for model in catalog.models() {
 			assert_eq!(catalog.model(&model.key), Some(model));
 		}
+	}
+
+	#[test]
+	fn served_model_ids_price_through_keys_aliases_wire_ids_and_suffixes() {
+		let catalog = Catalog::embedded();
+		let model = catalog.models().first().expect("the snapshot has models");
+		let expected = &model.pricing;
+		assert_eq!(catalog.pricing_for_model(model.key.as_str()), Some(expected));
+		let (_, wire) = model.wire_ids.first().expect("a model has a wire id");
+		assert_eq!(catalog.pricing_for_model(wire.as_str()), Some(expected));
+		assert_eq!(
+			catalog.pricing_for_model(&format!("{}@upstream", model.key.as_str())),
+			Some(expected),
+		);
+		assert_eq!(
+			catalog.pricing_for_model(&format!("{}:high", model.key.as_str())),
+			Some(expected),
+		);
+		assert_eq!(catalog.pricing_for_model("no-such-model-anywhere"), None);
+		assert_eq!(catalog.pricing_for_model(""), None);
 	}
 
 	#[test]
