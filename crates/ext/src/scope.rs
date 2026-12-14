@@ -53,6 +53,9 @@ pub const MAX_SCOPE_ENTRIES: usize = 64;
 /// Longest accepted scope entry, in bytes.
 pub const MAX_SCOPE_ENTRY_BYTES: usize = 256;
 
+/// The network capability that has no scope vocabulary yet (ADR 0076 S0, O9).
+const NET_FETCH: &str = "env.net.fetch";
+
 /// A refused scope declaration.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ScopeError {
@@ -406,6 +409,12 @@ impl DeclaredCapabilities {
 			.iter()
 			.map(|(capability, scope)| {
 				let (tier, text) = match (ScopeKind::of(capability), scope) {
+					// `env.net.fetch` has no scope vocabulary yet, but it reaches the network,
+					// so it sits in the highlighted tier and never reads as "no scope applies".
+					(None, _) if capability.as_str() == NET_FETCH => (
+						ConsentTier::Unscoped,
+						format!("`{capability}`: reaches the network on any host"),
+					),
 					(None, _) => (ConsentTier::Plain, format!("`{capability}`: no scope applies")),
 					(Some(kind), CapabilityScope::Unscoped) => {
 						(ConsentTier::Unscoped, kind.unscoped_text().to_owned())
@@ -454,6 +463,15 @@ mod tests {
 			.iter()
 			.map(|atom| atom.as_str().to_owned())
 			.collect()
+	}
+
+	#[test]
+	fn net_fetch_is_shown_as_reaching_the_network_not_as_no_scope() {
+		let lines = declared(&["env.net.fetch"], &[]).consent_lines();
+		assert_eq!(lines.len(), 1);
+		assert_eq!(lines[0].tier, ConsentTier::Unscoped);
+		assert!(lines[0].text.contains("reaches the network"), "{}", lines[0].text);
+		assert!(!lines[0].text.contains("no scope applies"), "{}", lines[0].text);
 	}
 
 	#[test]
