@@ -303,6 +303,8 @@ async fn extension_scoped_mount_projects_lists_invokes_and_removes() {
 /// ADR 0076 C2.3: a stdio MCP server is a host-side child, so only a trusted
 /// host may declare one. A sandboxed host holding both `env.exec` and
 /// `env.process` is refused; the same declaration from a trusted host mounts.
+/// A trusted host holding only `env.process` is refused too: the stdio door
+/// also needs `env.exec` (ADR 0076 C1.4, declaration half).
 #[tokio::test]
 async fn stdio_mount_needs_a_trusted_host() {
 	let nonce = SystemTime::now()
@@ -351,6 +353,21 @@ async fn stdio_mount_needs_a_trusted_host() {
 	);
 	assert!(matches!(
 		refused.dispatch("omp.mcp.mount", stdio.clone()).await,
+		Err(McpControlError::DeclarationRejected)
+	));
+
+	let process_only = identity_at_tier("trusted.extension", "trusted", &["env.process"]);
+	let without_exec = McpControl::new(
+		Arc::clone(&manager),
+		Arc::new(ManagerControlMountResolver::new(
+			Arc::clone(&manager),
+			Arc::clone(&process_only),
+			cancellation.clone(),
+		)),
+		process_only,
+	);
+	assert!(matches!(
+		without_exec.dispatch("omp.mcp.mount", stdio.clone()).await,
 		Err(McpControlError::DeclarationRejected)
 	));
 

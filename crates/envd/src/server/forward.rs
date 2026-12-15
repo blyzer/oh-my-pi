@@ -2590,10 +2590,11 @@ pub(in crate::server) fn worker_process_operation_allowed(operation: &str, host:
 }
 
 /// The capability an operation needs beside its own on an extension host (ADR
-/// 0076 C1). `StartProcess` runs a script, so it needs `env.exec` as well as
-/// `env.process`; `env.process` alone starts nothing.
+/// 0076 C1). `StartProcess` and `RestartProcess` both run a process script, so
+/// they need `env.exec` as well as `env.process`; `env.process` alone starts
+/// nothing.
 pub(in crate::server) fn companion_capability(operation: &str) -> Option<&'static str> {
-	(operation == "omp.env.proc.start").then_some("env.exec")
+	matches!(operation, "omp.env.proc.start" | "omp.env.Process.restart").then_some("env.exec")
 }
 
 pub(in crate::server) async fn send_blob_error(

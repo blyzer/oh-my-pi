@@ -587,6 +587,12 @@ fn scope_gates_cover_every_env_exec_and_env_net_frame() {
 		("StopProcess", client_frame::Body::StopProcess(Default::default())),
 		("GetProcess", client_frame::Body::GetProcess(Default::default())),
 	];
+	for (name, body) in &frames {
+		let companion = crate::server::forward::frame_data_operation(body)
+			.and_then(|(operation, _)| crate::server::forward::companion_capability(operation));
+		let expected = matches!(*name, "StartProcess" | "RestartProcess").then_some("env.exec");
+		assert_eq!(companion, expected, "{name}: the env.exec companion of a script-running frame");
+	}
 	let mut gated = Vec::new();
 	for (name, body) in &frames {
 		let treatment = scope_treatment(body);
@@ -674,16 +680,21 @@ async fn start_process_with_unscoped_env_exec_runs_a_chained_script_during_the_o
 	};
 }
 
-/// ADR 0076 C1.2: `StartProcess` names its own capability and the `env.exec`
-/// companion, so the gate cannot drop either.
+/// ADR 0076 C1.2: `StartProcess` and `RestartProcess` each re-run a process
+/// script, so each names its own capability and the `env.exec` companion.
 #[test]
-fn start_process_declares_env_exec_beside_env_process() {
+fn program_frames_declare_env_exec_beside_env_process() {
 	let body = client_frame::Body::StartProcess(Default::default());
 	let (operation, capability) =
 		crate::server::forward::frame_data_operation(&body).expect("StartProcess is a DATA frame");
 	assert_eq!((operation, capability), ("omp.env.proc.start", "env.process"));
 	assert_eq!(crate::server::forward::companion_capability(operation), Some("env.exec"));
 	assert_eq!(crate::server::forward::companion_capability("omp.env.proc.list"), None);
+	let restart = client_frame::Body::RestartProcess(Default::default());
+	let (operation, capability) = crate::server::forward::frame_data_operation(&restart)
+		.expect("RestartProcess is a DATA frame");
+	assert_eq!((operation, capability), ("omp.env.Process.restart", "env.process"));
+	assert_eq!(crate::server::forward::companion_capability(operation), Some("env.exec"));
 }
 
 /// ADR 0076 C2.2: a process operation is open to a trusted host only. Every
@@ -700,9 +711,14 @@ fn worker_process_operation_allowed_admits_only_a_trusted_host() {
 	}
 	assert!(!operations.is_empty(), "the process surface is missing from the symbols");
 	for operation in operations {
-		for (tier, expected) in
-			[("trusted", true), ("sandboxed", false), ("", false), ("quarantined", false)]
-		{
+		for (tier, expected) in [
+			("trusted", true),
+			("Trusted", true),
+			("TRUSTED", true),
+			("sandboxed", false),
+			("", false),
+			("quarantined", false),
+		] {
 			let host = HostKey::new("workspace", tier, "probe");
 			assert_eq!(
 				crate::server::forward::worker_process_operation_allowed(operation, &host),
