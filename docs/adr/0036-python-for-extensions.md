@@ -90,6 +90,22 @@ Under [ADR 0049](0049-tiered-integration-architecture.md):
 - **URL schemes.** The manifest gains a `schemes` field, and the frozen Python surface gains an additive `omp.schemes` registration API ([ADR 0050](0050-extension-declared-url-schemes.md)). No ABI break. Declared schemes are served through the existing unknown-scheme fallback. ADR 0050 was accepted by the owner on 2026-11-11 with conditions.
 - Decision items 1 and 2 are unchanged. Python stays the only extension language.
 
+## Amendment evidence (2026-12-15): vendor-name grep
+
+Command, run from the repository root (`docs/adr/0036` amendment, check L13):
+
+```
+grep -rniE --include='*.rs' '(github|gitlab|gitea|bitbucket|buildbuddy|jenkins)' crates/*/src \
+  | grep -v '/tests/' | grep -v '^crates/ai/' | grep -v 'scrapers/' | grep -v 'forge_adapter' | grep -v 'forge_url'
+```
+
+Result at `omp2` `b4cd1ca7d6`: 635 matching lines in 40 files. The largest are `crates/app/src/update_cmd.rs` (96),
+`crates/ext/src/credential_grant.rs` (37) and `crates/driver/src/secrets/mod.rs` (21).
+
+This is evidence of candidates, not a pass or fail. The amendment's rule (vendor code never enters T0 or T1, ADR 0049)
+needs each matched file classified as core, generic capability, or vendor integration. That classification is not done.
+Until it is, the amendment is UNVERIFIED by grep.
+
 ## Status in omp
 
 **Status: Partially implemented.** Embedded free-threaded CPython hosts extensions, Eval and Directors in killable children; `@remote` placement is declared but not proved end to end. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
