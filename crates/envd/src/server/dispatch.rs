@@ -983,6 +983,7 @@ impl EnvServer {
 						responses,
 						frame.request_id,
 						pb::ProtocolErrorCode::PermissionDenied,
+						// lintx-allow: error-format render-once refusal in the protocol error
 						&refusal.to_string(),
 					)
 					.await;
@@ -1079,6 +1080,7 @@ impl EnvServer {
 						responses,
 						frame.request_id,
 						pb::ProtocolErrorCode::PermissionDenied,
+						// lintx-allow: error-format render-once refusal in the protocol error
 						&refusal.to_string(),
 					)
 					.await;
