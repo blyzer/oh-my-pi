@@ -24,8 +24,7 @@ use super::{
 	prelude::*,
 	unknown_tool_message,
 };
-use crate::exec::ProcessViewer;
-use crate::http_egress::PlacementRequest;
+use crate::{exec::ProcessViewer, http_egress::PlacementRequest};
 
 /// The process-table view of a connection: the trusted host connection sees
 /// every named process, an extension host connection only its own.
@@ -1129,12 +1128,14 @@ impl EnvServer {
 					Err(error) => send_exec_error(responses, frame.request_id, &error).await,
 				}
 			},
-			client_frame::Body::GetProcess(request) => match self.exec.get_process(&request, process_viewer(connection)) {
-				Ok(response) => {
-					send_body(responses, frame.request_id, server_frame::Body::ProcessInfo(response))
-						.await;
-				},
-				Err(error) => send_exec_error(responses, frame.request_id, &error).await,
+			client_frame::Body::GetProcess(request) => {
+				match self.exec.get_process(&request, process_viewer(connection)) {
+					Ok(response) => {
+						send_body(responses, frame.request_id, server_frame::Body::ProcessInfo(response))
+							.await;
+					},
+					Err(error) => send_exec_error(responses, frame.request_id, &error).await,
+				}
 			},
 			client_frame::Body::RestartProcess(request) => {
 				// ADR 0076 S2b: a restart re-runs the process script. The process table is
@@ -1154,7 +1155,11 @@ impl EnvServer {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
 				}
-				match self.exec.restart_process(request, process_viewer(connection)).await {
+				match self
+					.exec
+					.restart_process(request, process_viewer(connection))
+					.await
+				{
 					Ok(response) => {
 						send_body(
 							responses,
@@ -1200,7 +1205,9 @@ impl EnvServer {
 				send_body(
 					responses,
 					frame.request_id,
-					server_frame::Body::ProcessList(self.exec.list_processes(process_viewer(connection))),
+					server_frame::Body::ProcessList(
+						self.exec.list_processes(process_viewer(connection)),
+					),
 				)
 				.await;
 			},
@@ -1212,7 +1219,10 @@ impl EnvServer {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
 				}
-				match self.exec.attach_output(&request, process_viewer(connection)) {
+				match self
+					.exec
+					.attach_output(&request, process_viewer(connection))
+				{
 					Ok(attachment) => {
 						let cancel = CancellationToken::new();
 						let process_name = Str::from(request.name);
@@ -1287,10 +1297,12 @@ impl EnvServer {
 						return;
 					},
 				};
-				match self
-					.exec
-					.send_process_input(&request.name, request.generation, data.as_deref(), process_viewer(connection))
-				{
+				match self.exec.send_process_input(
+					&request.name,
+					request.generation,
+					data.as_deref(),
+					process_viewer(connection),
+				) {
 					Ok(response) => {
 						send_body(
 							responses,
@@ -1303,10 +1315,12 @@ impl EnvServer {
 				}
 			},
 			client_frame::Body::SignalProcess(request) => {
-				match self
-					.exec
-					.signal_process(&request.name, request.generation, &request.signal, process_viewer(connection))
-				{
+				match self.exec.signal_process(
+					&request.name,
+					request.generation,
+					&request.signal,
+					process_viewer(connection),
+				) {
 					Ok(response) => {
 						send_body(
 							responses,
@@ -1826,7 +1840,11 @@ impl EnvServer {
 				{
 					return;
 				}
-				match self.exec.detach_exec(&request.exec, &request.name, connection.host.is_some().then(|| connection.owner.clone())) {
+				match self.exec.detach_exec(
+					&request.exec,
+					&request.name,
+					connection.host.is_some().then(|| connection.owner.clone()),
+				) {
 					Ok(response) => {
 						send_data_response(
 							responses,
