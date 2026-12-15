@@ -191,6 +191,29 @@ The owner decided to amend this record and then accept it with conditions. The a
 
 **Follow-up (IMPLEMENTED 2026-11-26, not an owner condition): enforce the gates in code.** Implemented in marker form by `636e78312c` (PR #737, merge commit `05ada30f8d`); `docs/adr/TASKS.md:88` marks it IMPLEMENTED. Remote composition refuses unless the operator marker `sv_exec_accepted` is set, with tests in `crates/driver/src/exec_composer.rs` (`c1_defaults_to_unaccepted_and_the_snapshot_fixes_the_answer`, `the_refusal_names_the_unmet_gate`, `resume_refuses_every_handle_until_c1_is_accepted`). The marker is not a C1 record. A0 and G3 themselves remain owner decisions that code cannot check; G8 is a measurement, not a gate.
 
+## Acceptance criteria status
+
+Reassessed 2026-12-15 at `db57922759` from the records cited in each row, plus a code read. No builds or tests were run. This table closes the "remaining acceptance criteria were not reassessed" note in the STATUS.md 0047 row; that row is not edited here.
+
+- **DONE:** an observed outcome is recorded (a live run, an owner ruling, or a code default read at the commit above).
+- **OPEN:** known unmet. The blocker is named.
+- **UNVERIFIED:** merged or present in code, but not observed working at the commit above, or a sub-claim has conflicting records.
+
+| Criterion | Status | Evidence | Blocker or gap |
+| --- | --- | --- | --- |
+| A0 owner acceptance | DONE | Granted 2026-11-11 with C1-C4 (Decision record 2026-11-11). | None. |
+| G2 remote invocation | DONE | 2026-10-19, PR #339: invocation `03d524aa-71d2-40ed-b92f-f1da843c63af`, 54/54 tests (Status in omp). | None. |
+| G3 credential containment | OPEN | No G3 record exists; ADR 0075's credential record does not count (References). | A credential record decided on its own, per C1. |
+| G4 local parity, F11 closed | UNVERIFIED | Audit 2026-10-21 (`pr-deferred-adr-audit-2026-10-21.md` §9) found F11e open for `cleanse`. `trust-mcp-cache-backlog.md:69` (resynced 2026-12-03) records it fixed by #267. Read here: `crates/driver/src/cleanse/production.rs:117` sets `include_workspace: false`, test at `:569`. | F11a-d and F11f rest on an earlier code read that was not repeated. `just test-pkg omp-envd` through the local backend is not recorded as run. |
+| G5 capture correctness | UNVERIFIED | `capture_inputs` merged in #293; present at `crates/envd/src/workspace/operations.rs:1034`, test at `crates/env/tests/client.rs:1287`. | Presence only. The test result was not observed. |
+| G6 structured results | UNVERIFIED | `BuildReport` and `BuildStatus` present in `crates/exec/src/report.rs`; merge commit `6dc2ef9318` (ADR 0047 S2-S3). | Presence only. No run recorded for a report built from cargo JSON and nextest JUnit. |
+| G7 observability correlation chain | UNVERIFIED | `omp.exec.*` span names in `crates/observability/src/semconv.rs:408-412`; call sites in `crates/driver/src/exec_composer.rs` and `crates/exec-reapi/src/execute.rs`; PRs #318, #329, #351 per the audit. | Span names exist; the correlation chain across them was not observed. |
+| G8 measured relief | OPEN | Unmeasured. Client CPU and memory numbers in #353 are not the explicit-remote relief measurement (ADR 0040 owns the threshold). | A relief measurement from jobs the user explicitly sent to run remotely. It gates no default (C3). |
+| C1 credential containment before any remote backend | OPEN | Owner accepted the condition 2026-12-07. The `sv_exec_accepted` marker is operator self-attestation, not a C1 record (Gate enforcement). | The G3 record. |
+| C2 ADR 0040 Gap 1 before stage-2 `RemoteExecution` | OPEN | Producer, reattach and orphan settlement exist in code but are off by default and unaccepted (C2 as-built note). | Acceptance of Gap 1. No live kill-and-resume run exists, and the mock-backend tests in `crates/agent/tests/jobs.rs` were not observed here. |
+| C3 acceptance creates no remote default | DONE | `SV_EXEC_POLICY` defaults to `AdwExecPolicy::LocalOnly` (`crates/driver/src/adw/remote.rs:71`); `SV_EXEC_ACCEPTED` defaults false (`exec_composer.rs:99`). Owner ruling 2026-12-06. | None. |
+| C4 vendor removal and `ExecHost` move verified on their own | UNVERIFIED | Closure measured 2026-11-09: `omp-envd` is not in the `omp-exec-local` graph; `crates/envd/tests/exec_local_backend.rs` is the in-process proof. `crates/exec-buildbuddy` is absent from the workspace. | No recorded `just test-pkg` run for `omp-exec` or `omp-envd` on either change; macOS not run. |
+
 ## References
 
 - ADRs 0003, 0006, 0009, 0010, 0011, 0028, 0039, 0040 (and its 2026-10-10 amendment).
