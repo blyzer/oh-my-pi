@@ -324,140 +324,74 @@ async fn listed_names(frames: &Frames, request_id: u64, scoped: bool) -> Vec<Str
 		.collect()
 }
 
-/// ADR 0076 S2b: an extension connection lists only the processes its owner
-/// started. The processes start at the exec level under their owners, because
-/// an extension connection is refused `StartProcess` by the `env.process`
-/// grant.
+/// ADR 0076 S2b: every named-process frame from an extension connection is
+/// refused by the `env.process` grant before the owner view applies. An
+/// invocation effect envelope carries no process grant, so no extension reaches
+/// the process table on the wire; the owner view is reached through the exec
+/// host and trusted connections (`exec::tests`). This pins the fail-closed
+/// gate: when `env.process` becomes grantable to an extension, this test
+/// changes with it.
 #[tokio::test]
-async fn process_list_shows_an_extension_only_its_own_processes() {
+async fn extension_named_process_frames_are_refused_without_an_env_process_grant() {
 	let owned = owned_server().await;
-	owned
-		.exec
-		.start_process(
-			named_start("alpha-proc", "sleep 30", &owned.cwd_uri),
-			Some(omp_core::Str::from("extension:workspace:trusted:alpha")),
-		)
-		.await
-		.expect("alpha's process");
-	owned
-		.exec
-		.start_process(
-			named_start("beta-proc", "sleep 30", &owned.cwd_uri),
-			Some(omp_core::Str::from("extension:workspace:trusted:beta")),
-		)
-		.await
-		.expect("beta's process");
-	assert_eq!(listed_names(&owned.alpha, 1, true).await, ["alpha-proc"]);
-	assert_eq!(listed_names(&owned.beta, 1, true).await, ["beta-proc"]);
-	let trusted = listed_names(&owned.trusted, 1, false).await;
-	assert!(trusted.iter().any(|name| name == "alpha-proc"), "{trusted:?}");
-	assert!(trusted.iter().any(|name| name == "beta-proc"), "{trusted:?}");
-}
-
-/// ADR 0076 S2b: a foreign process is not found by attach, signal or stop, and
-/// the owner still attaches to its own process.
-#[tokio::test]
-async fn process_get_attach_signal_stop_refuse_another_owner_as_not_found() {
-	let owned = owned_server().await;
-	let started = owned
-		.exec
-		.start_process(
-			named_start("guarded", "sleep 30", &owned.cwd_uri),
-			Some(omp_core::Str::from("extension:workspace:trusted:alpha")),
-		)
-		.await
-		.expect("alpha's process");
-	let generation = started.generation;
-	let refused = [
-		(
-			2,
-			"attach",
-			client_frame::Body::AttachOutput(env_pb::AttachOutput {
-				name: "guarded".to_owned(),
-				generation,
-				max_bytes: 1024,
-				..Default::default()
-			}),
-		),
+	let name = "gated".to_owned();
+	let frames = [
+		(1, "start", named_start_frame("gated", "sleep 30", &owned.cwd_uri)),
+		(2, "list", client_frame::Body::ListProcesses(env_pb::ListProcesses::default())),
 		(
 			3,
-			"signal",
-			client_frame::Body::SignalProcess(env_pb::SignalProcess {
-				name: "guarded".to_owned(),
-				signal: "TERM".to_owned(),
-				generation,
+			"get",
+			client_frame::Body::GetProcess(env_pb::GetProcess {
+				name: name.clone(),
+				generation: 1,
+				wire_revision: omp_proto::SCHEMA_REV,
 				..Default::default()
 			}),
 		),
 		(
 			4,
+			"attach",
+			client_frame::Body::AttachOutput(env_pb::AttachOutput {
+				name: name.clone(),
+				generation: 1,
+				max_bytes: 1024,
+				..Default::default()
+			}),
+		),
+		(
+			5,
+			"signal",
+			client_frame::Body::SignalProcess(env_pb::SignalProcess {
+				name: name.clone(),
+				signal: "TERM".to_owned(),
+				generation: 1,
+				..Default::default()
+			}),
+		),
+		(
+			6,
 			"stop",
 			client_frame::Body::StopProcess(env_pb::StopProcess {
-				name: "guarded".to_owned(),
-				generation,
-				..Default::default()
-			}),
-		),
-	];
-	for (request_id, what, body) in refused {
-		let (reply, _) = call_owned(&owned.beta, request_id, body).await;
-		expect_refused(&reply, pb::ProtocolErrorCode::NotFound, what);
-	}
-	let (reply, _) = call_owned(
-		&owned.alpha,
-		2,
-		client_frame::Body::AttachOutput(env_pb::AttachOutput {
-			name: "guarded".to_owned(),
-			generation,
-			max_bytes: 1024,
-			..Default::default()
-		}),
-	)
-	.await;
-	expect_served(&reply, "the owner's attach");
-}
-
-/// ADR 0076 S2b: an extension's get and restart are refused by the
-/// `env.process` grant before the owner view applies, so a foreign extension
-/// learns nothing about the process.
-#[tokio::test]
-async fn process_get_and_restart_need_the_env_process_grant_before_the_owner_view() {
-	let owned = owned_server().await;
-	let started = owned
-		.exec
-		.start_process(
-			named_start("gated", "sleep 30", &owned.cwd_uri),
-			Some(omp_core::Str::from("extension:workspace:trusted:alpha")),
-		)
-		.await
-		.expect("alpha's process");
-	let generation = started.generation;
-	let gated = [
-		(
-			2,
-			"get",
-			client_frame::Body::GetProcess(env_pb::GetProcess {
-				name: "gated".to_owned(),
-				generation,
-				wire_revision: omp_proto::SCHEMA_REV,
+				name: name.clone(),
+				generation: 1,
 				..Default::default()
 			}),
 		),
 		(
-			3,
+			7,
 			"restart",
 			client_frame::Body::RestartProcess(env_pb::RestartProcess {
-				name: "gated".to_owned(),
-				generation,
+				name,
+				generation: 1,
 				wire_revision: omp_proto::SCHEMA_REV,
 				..Default::default()
 			}),
 		),
 	];
-	for (request_id, what, body) in gated {
-		let (reply, _) = call_owned(&owned.beta, request_id, body).await;
+	for (request_id, what, body) in frames {
+		let (reply, _) = call_owned(&owned.alpha, request_id, body).await;
 		let Some(server_frame::Body::Error(error)) = &reply.body else {
-			panic!("the foreign {what} was not refused: {reply:?}");
+			panic!("the extension {what} was not refused: {reply:?}");
 		};
 		assert_eq!(
 			error.code,
@@ -467,40 +401,6 @@ async fn process_get_and_restart_need_the_env_process_grant_before_the_owner_vie
 		);
 		assert!(error.message.contains("env.process"), "{what}: {}", error.message);
 	}
-}
-
-/// ADR 0076 S2b: a process's output reaches only the attachment its owner made.
-#[tokio::test]
-async fn attach_events_are_not_delivered_to_another_owner() {
-	let owned = owned_server().await;
-	let started = owned
-		.exec
-		.start_process(
-			named_start("events-owned", "printf owned-output; sleep 30", &owned.cwd_uri),
-			Some(omp_core::Str::from("extension:workspace:trusted:alpha")),
-		)
-		.await
-		.expect("alpha's process");
-	let (reply, _) = call_owned(
-		&owned.alpha,
-		1,
-		client_frame::Body::AttachOutput(env_pb::AttachOutput {
-			name: "events-owned".to_owned(),
-			generation: started.generation,
-			max_bytes: 1024,
-			..Default::default()
-		}),
-	)
-	.await;
-	expect_served(&reply, "the owner's attach");
-	let (reply, strays) = call_owned(
-		&owned.beta,
-		1,
-		client_frame::Body::ListProcesses(env_pb::ListProcesses::default()),
-	)
-	.await;
-	expect_served(&reply, "the foreign list");
-	assert!(strays.is_empty(), "another owner received process frames: {strays:?}");
 }
 
 /// ADR 0076 S2b: a trusted start under a name an extension owner holds is
