@@ -229,6 +229,11 @@ pub struct RunDone {
 	pub accepted: bool,
 }
 
+// ADR 0082 S3 decision 3(a). Measured on BuildBuddy at 6271a9f259: 288 bytes,
+// the Review variant. The second-largest is RunStart at 232, a gap of 56, under
+// clippy's threshold of 200.
+const _: () = assert!(std::mem::size_of::<RunRecord>() <= 288, "RunRecord must stay compact");
+
 /// One record of a run journal.
 ///
 /// Not `Eq`: [`ReviewEvent`] holds a finding whose confidence is a float.

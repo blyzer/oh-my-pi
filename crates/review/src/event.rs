@@ -148,6 +148,12 @@ pub enum ReviewEvent {
 	SessionClosed(SessionClosed),
 }
 
+// ADR 0082 S3 decision 3(a). Measured on BuildBuddy at 6271a9f259: 288 bytes,
+// the largest variant FindingRecorded. The second-largest is
+// FindingTransitioned at 160, a gap of 128, under clippy's large_enum_variant
+// threshold of 200.
+const _: () = assert!(std::mem::size_of::<ReviewEvent>() <= 288, "ReviewEvent must stay compact");
+
 #[cfg(test)]
 mod tests {
 	use serde_json::{Value, json};

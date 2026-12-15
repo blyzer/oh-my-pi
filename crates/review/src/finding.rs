@@ -264,6 +264,11 @@ impl Finding {
 	}
 }
 
+// ADR 0082 S3 decision 3(a). Measured on BuildBuddy at 6271a9f259: 216 bytes.
+// Source and target are Arc handles (8 bytes each), so a clone is a pointer
+// copy.
+const _: () = assert!(std::mem::size_of::<Finding>() <= 216, "Finding must stay compact");
+
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
