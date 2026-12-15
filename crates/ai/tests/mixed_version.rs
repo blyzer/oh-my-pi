@@ -299,13 +299,13 @@ fn terminal_disable_is_stored_in_the_file_a_pre_s1_binary_reads() {
 		let pool = AccountPool::with_store(state).expect("account pool");
 		pool
 			.upsert(AccountRecord {
-				account:               account.clone(),
+				account: account.clone(),
 				principal,
-				provider:              ProviderId::from("provider"),
-				routes:                BTreeSet::new(),
-				enabled:               true,
+				provider: ProviderId::from("provider"),
+				routes: BTreeSet::new(),
+				enabled: true,
 				credential_generation: metadata.generation,
-				routing:               AccountRoutingContext::default(),
+				routing: AccountRoutingContext::default(),
 			})
 			.expect("register the account");
 		assert!(
