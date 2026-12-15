@@ -16,7 +16,7 @@ use omp_envd::{
 		Environment, ServerConfig,
 		connection::{ConnectionConfig, serve_connection},
 	},
-	exec::{ExecHost, ProcessEvent},
+	exec::{ExecHost, ProcessEvent, ProcessViewer},
 	workspace::{WorkspaceHost, WorkspaceOperationError, WorkspaceOperations, WorktreeMerge},
 };
 use omp_exec::ExecEvent;
@@ -551,17 +551,16 @@ async fn detach_reparents_the_exact_foreground_process_without_cancelling_it() {
 		.expect("foreground execution");
 	assert!(matches!(within(run.next_event()).await, Some(ExecEvent::Started { .. })));
 	let started = host
-		.detach_exec(run.id(), "retained-job")
+		.detach_exec(run.id(), "retained-job", None)
 		.expect("detach in place");
 	assert_eq!(started.generation, 1);
 	drop(run);
 
 	let attachment = host
-		.attach_output(&AttachOutput {
-			name: "retained-job".to_owned(),
-			generation: 1,
-			..Default::default()
-		})
+		.attach_output(
+			&AttachOutput { name: "retained-job".to_owned(), generation: 1, ..Default::default() },
+			ProcessViewer::Host,
+		)
 		.expect("attachment");
 	let mut terminal = attachment.state.status.is_some();
 	let mut output = Vec::new();

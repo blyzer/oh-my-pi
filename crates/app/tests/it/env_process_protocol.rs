@@ -3,7 +3,7 @@
 
 use std::{net::TcpListener, time::Duration};
 
-use omp_envd::exec::ExecHost;
+use omp_envd::exec::{ExecHost, ProcessViewer};
 use omp_exec::ExecError;
 use omp_proto::env::v1::{
 	CurrentWorktree, CurrentWorktreeResult, GetProcess, ProcessSpec, ReadyProbe, ReadyTcp,
@@ -49,39 +49,45 @@ async fn process_info_and_restart_are_revision_and_generation_fenced() {
 	let port = u32::from(listener.local_addr().expect("listener address").port());
 	let host = ExecHost::new();
 	let started = host
-		.start_process(StartProcess {
-			name: String::from("revision-fenced"),
-			spec: Some(ProcessSpec {
-				source: Some(Script {
-					text: String::from("while :; do sleep 1; done"),
+		.start_process(
+			StartProcess {
+				name: String::from("revision-fenced"),
+				spec: Some(ProcessSpec {
+					source: Some(Script {
+						text: String::from("while :; do sleep 1; done"),
+						..Default::default()
+					}),
+					cwd_uri,
 					..Default::default()
 				}),
-				cwd_uri,
-				..Default::default()
-			}),
-			ready: vec![ReadyProbe {
-				probe: Some(ready_probe::Probe::Tcp(ReadyTcp {
-					host: String::from("127.0.0.1"),
-					port,
+				ready: vec![ReadyProbe {
+					probe: Some(ready_probe::Probe::Tcp(ReadyTcp {
+						host: String::from("127.0.0.1"),
+						port,
+						..Default::default()
+					})),
+					timeout_ms: 1_000,
 					..Default::default()
-				})),
-				timeout_ms: 1_000,
+				}],
 				..Default::default()
-			}],
-			..Default::default()
-		})
+			},
+			None,
+		)
 		.await
 		.expect("start process");
 	let expected_endpoint = format!("tcp://127.0.0.1:{port}");
 	assert_eq!(started.endpoint.as_deref(), Some(expected_endpoint.as_str()));
 
 	let info = host
-		.get_process(&GetProcess {
-			name: started.name.clone(),
-			generation: started.generation,
-			wire_revision: omp_proto::SCHEMA_REV,
-			..Default::default()
-		})
+		.get_process(
+			&GetProcess {
+				name: started.name.clone(),
+				generation: started.generation,
+				wire_revision: omp_proto::SCHEMA_REV,
+				..Default::default()
+			},
+			ProcessViewer::Host,
+		)
 		.expect("exact generation info");
 	assert_eq!(info.endpoint, started.endpoint);
 	assert_eq!(
@@ -95,35 +101,49 @@ async fn process_info_and_restart_are_revision_and_generation_fenced() {
 	assert_eq!(info.ready.len(), 1);
 
 	assert!(matches!(
-		host.get_process(&GetProcess {
-			name: started.name.clone(),
-			generation: started.generation,
-			wire_revision: 0,
-			..Default::default()
-		}),
+		host.get_process(
+			&GetProcess {
+				name: started.name.clone(),
+				generation: started.generation,
+				wire_revision: 0,
+				..Default::default()
+			},
+			ProcessViewer::Host
+		),
 		Err(ExecError::WireRevision)
 	));
 
 	let restarted = host
-		.restart_process(RestartProcess {
-			name: started.name.clone(),
-			generation: started.generation,
-			wire_revision: omp_proto::SCHEMA_REV,
-			..Default::default()
-		})
+		.restart_process(
+			RestartProcess {
+				name: started.name.clone(),
+				generation: started.generation,
+				wire_revision: omp_proto::SCHEMA_REV,
+				..Default::default()
+			},
+			ProcessViewer::Host,
+		)
 		.await
 		.expect("restart exact generation");
 	assert_eq!(restarted.generation, started.generation + 1);
 	assert!(matches!(
-		host.get_process(&GetProcess {
-			name: started.name,
-			generation: started.generation,
-			wire_revision: omp_proto::SCHEMA_REV,
-			..Default::default()
-		}),
+		host.get_process(
+			&GetProcess {
+				name: started.name,
+				generation: started.generation,
+				wire_revision: omp_proto::SCHEMA_REV,
+				..Default::default()
+			},
+			ProcessViewer::Host
+		),
 		Err(ExecError::StaleProcessGeneration { .. })
 	));
 	host
-		.stop_process(&restarted.name, restarted.generation, Duration::from_millis(10))
+		.stop_process(
+			&restarted.name,
+			restarted.generation,
+			Duration::from_millis(10),
+			ProcessViewer::Host,
+		)
 		.expect("stop replacement");
 }
