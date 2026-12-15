@@ -615,6 +615,11 @@ Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md
 
 - **DONE** Misplaced children are compile errors today. `dom!` (`crates/macros/src/dom.rs`) rejects a parent-owned data tag under the wrong owner and any element inside `<text>`. Added two `compile_fail` doctests and one positive doctest on `omp_tui::dom` (`crates/tui/src/lib.rs`). No new dependency; the repo already uses rustdoc `compile_fail` (`omp-core` `semver!`, `string_id!`). On BuildBuddy at `a4bea458b1`: `cargo test -p omp-tui --doc` exit 0 and `cargo clippy -p omp-tui --all-targets` exit 0. The compiler error text is not captured, so the compile_fail cases are not proven to fail for the intended reason; the positive case in the same doc block shares the preamble. Runtime `{#if}`/`{#each}`/`{@render}` and the web projection remain open in ADR 0031.
 
+## ADR 0021 — grammar dialects end to end (2026-12-15)
+
+- **DONE** (2026-12-15, branch `test/adr0021-grammar-dialects-e2e`): offline end-to-end proof that Lark, Regex and Ebnf each reach every embedded codec with its documented outcome. `crates/tool/tests/grammar_dialects_e2e.rs` adds 3 tests. `just remote remote-plain-test omp-tool` passed 115 of 115 on BuildBuddy; `just remote clippy` exited 0.
+- **OPEN**: a key-gated live-provider smoke for the OpenAI Responses grammar wire and the Anthropic fallback (ADR 0021 "Still not checked"). It needs a provider key and is not started.
+
 ## Validation rule for future sessions
 
 Before starting an ADR task, verify the current branch, merged PR state, the
