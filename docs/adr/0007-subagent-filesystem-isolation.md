@@ -27,7 +27,7 @@ the parent receives a diff.
   only. The implemented view is every tracked file plus every untracked file that is not
   gitignored (hidden files included, `.git` excluded), captured as a content-addressed manifest
   of the live workspace generation. Gitignored paths (build output, dependency directories) are
-  not copied; carrying them is an open gap, so a child that needs them must restore them itself.
+  not copied. The gitignore allowlist stays empty by decision (2026-11-01), so this is the rule, not an open gap; a child that needs them must restore them itself.
 - The view is created per file. Each file is cloned copy-on-write where the filesystem supports
   it (APFS `clonefile` on macOS, `FICLONE` reflink on Linux) and copied otherwise. The copy
   fallback never shares a writable inode with the parent. This is the only implemented isolation

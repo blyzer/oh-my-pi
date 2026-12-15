@@ -65,7 +65,7 @@ express.
 - Language: `bind`, `toggle` (bool flip, enum cycle, explicit value cycle), `alias`, `exec`, `dumpcfg`/`writecfg` in `crates/con/src/builtins.rs`; `+name`/`-name` press and release dispatch in `crates/con/src/ctx.rs`.
 - Default bindings are cfg `bind` lines: `crates/driver/src/keybindings/default.cfg`, `default-macos.cfg`, `default-windows.cfg`.
 - Journal replay re-executes variable changes through `crates/driver/src/headless/con_journal.rs`.
-- Gap (unverified): the decision says a remote client sends the same lines a local console would. In `crates/app/src/rpc_mode.rs` the only con entry I found is `set_con`, which runs `"{name} {value}"`; I found no console-line verb in `rpc_mode.rs`, `crates/rpc` or `crates/proto`.
+- Gap closed 2026-12-11 (owner; see STATUS.md row 0014): no remote channel for raw console lines is intended. `crates/app/src/rpc_mode.rs` routes typed verbs through `set_con`, which runs `"{name} {value}"`; no console-line verb exists in `rpc_mode.rs`, `crates/rpc` or `crates/proto`.
 
 ## References
 

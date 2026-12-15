@@ -73,9 +73,9 @@ surface.** Neither MUST change the permanent roster after discovery.
 
 ## Status in omp
 
-**Status: Partially implemented.** `dyn` and the Browser and Computer code surfaces carry the long tail; the Eval binding is discovery-only (list, search, help). Bash consumes kitty image passthrough; the shell passthrough is kitty-only (amended 2026-12-06). (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** `dyn` and the Browser and Computer code surfaces carry the long tail; the Eval binding is discovery-only (list, search, help). The binding has no call operation; non-list devices remain callable from Eval through the ordinary native call path (owner ruling A, 2026-12-11). Bash consumes kitty image passthrough; the shell passthrough is kitty-only (amended 2026-12-06). (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
-- `dyn`: `crates/shell-builtins/src/dyn.rs` (list, `--q` search, schema-synthesized `--help`, literal/`@file`/`-` inputs); live catalog from `crates/envd/src/mcp/discovery.rs` and `crates/envd/src/mcp/manager.rs`.
+- `dyn`: `crates/shell-builtins/src/dyn.rs` (list, `--q` search, schema-synthesized `--help`, literal/`@file`/`-` inputs); live catalog from `crates/envd/src/mcp/config/discovery.rs` (foreign declarations) and `crates/envd/src/mcp/config/mod.rs` (precedence) and `crates/envd/src/mcp/manager.rs`.
 - Devices behind it: `image_gen@4`, `tts@4` (`crates/envd/src/{media_devices,media_tts}.rs`), `security_scan@2`, `report_issue@1`; code surfaces `browser@3` (`crates/tools/src/browser.rs`, `crates/envd/src/browser_daemon.rs`) and `computer` (`crates/tools/src/computer.rs`).
 - Eval `dyn` is bound as discovery only: `dyn.list()`, `dyn.search(query)` and `dyn.help(name)` in the Eval prelude (`crates/envd/src/eval/python_prelude.py`), served by the reserved `__dyn__` bridge from the bound session registry (`crates/envd/src/eval/bridge.rs`, `SessionBridgeHost::call_dyn`). The binding has no call operation. List-only devices (the config device, ADR 0058 C1 P1-5) are listed and described, and the Eval bridge refuses to invoke them. The `dyn` capability is advertised only with a bound registry. `crates/py/python/omp/` is the declarative extension API with no bridge access, so the binding lives in the Eval prelude.
 - Eval call scope (owner ruling, option A, 2026-12-11): only list-only devices are refused from Eval. Every other device (`image_gen@4`, `tts@4`, `security_scan@2`, `browser@3`, `report_issue@1`) stays callable from Eval through the ordinary native call path, exactly as before this binding. The binding adds discovery and changes no call permission.
@@ -85,7 +85,7 @@ surface.** Neither MUST change the permanent roster after discovery.
 ### Implementation notes (carried over)
 
 Primary implementation: `crates/shell-builtins/src/dyn.rs`. `dyn` lists, documents,
-validates, and calls long-tail devices. `crates/envd/src/mcp/discovery.rs` composes native,
+validates, and calls long-tail devices. `crates/envd/src/mcp/config/discovery.rs` and `config/mod.rs` compose native,
 Claude, Agent Plugins, Codex, Gemini, OpenCode, Cursor, Windsurf, VS Code, and standalone MCP
 sources with deterministic provider/scope precedence; reload re-runs discovery without changing
 the permanent model-facing roster. The `image_gen@4` device in
