@@ -613,7 +613,7 @@ Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md
 
 ## ADR 0031 — compile-time misplaced-children check (DONE 2026-12-15)
 
-- **DONE** Misplaced children are compile errors today. `dom!` (`crates/macros/src/dom.rs`) rejects a parent-owned data tag under the wrong owner and any element inside `<text>`. Added `compile_fail` doctests, each with a positive sibling, on `omp_tui::dom` (`crates/tui/src/lib.rs`). No new dependency; the repo already uses rustdoc `compile_fail` (`omp-core` `semver!`, `string_id!`). On BuildBuddy at `a4bea458b1`: `cargo test -p omp-tui --doc` exit 0 and `cargo clippy -p omp-tui --all-targets` exit 0. The compiler error text is not captured; the cases fail as expected, not for a different reason, by construction. Runtime `{#if}`/`{#each}`/`{@render}` and the web projection remain open in ADR 0031.
+- **DONE** Misplaced children are compile errors today. `dom!` (`crates/macros/src/dom.rs`) rejects a parent-owned data tag under the wrong owner and any element inside `<text>`. Added two `compile_fail` doctests and one positive doctest on `omp_tui::dom` (`crates/tui/src/lib.rs`). No new dependency; the repo already uses rustdoc `compile_fail` (`omp-core` `semver!`, `string_id!`). On BuildBuddy at `a4bea458b1`: `cargo test -p omp-tui --doc` exit 0 and `cargo clippy -p omp-tui --all-targets` exit 0. The compiler error text is not captured, so the compile_fail cases are not proven to fail for the intended reason; the positive case in the same doc block shares the preamble. Runtime `{#if}`/`{#each}`/`{@render}` and the web projection remain open in ADR 0031.
 
 ## Validation rule for future sessions
 
