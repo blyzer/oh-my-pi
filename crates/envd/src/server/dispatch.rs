@@ -1122,6 +1122,19 @@ impl EnvServer {
 				Err(error) => send_exec_error(responses, frame.request_id, &error).await,
 			},
 			client_frame::Body::RestartProcess(request) => {
+				// ADR 0076 S2b: a restart re-runs the process script. The process table is
+				// shared across connections, so the scope cannot see the script a named
+				// process runs.
+				if connection.scopes.is_scoped("env.exec") {
+					send_error(
+						responses,
+						frame.request_id,
+						pb::ProtocolErrorCode::PermissionDenied,
+						"a named process cannot be restarted under a scoped env.exec grant",
+					)
+					.await;
+					return;
+				}
 				if let Err(error) = connection.quotas.charge_process_start() {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
@@ -1232,6 +1245,19 @@ impl EnvServer {
 				}
 			},
 			client_frame::Body::SendInput(request) => {
+				// ADR 0076 S2b: input reaches the program a named process runs. The process
+				// table is shared across connections, so the scope cannot see the script a
+				// named process runs.
+				if connection.scopes.is_scoped("env.exec") {
+					send_error(
+						responses,
+						frame.request_id,
+						pb::ProtocolErrorCode::PermissionDenied,
+						"a named process cannot take input under a scoped env.exec grant",
+					)
+					.await;
+					return;
+				}
 				let data = match request.input {
 					Some(send_input::Input::Data(data)) => Some(data),
 					Some(send_input::Input::Eof(true)) => None,
