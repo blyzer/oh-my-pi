@@ -193,12 +193,21 @@ fn check_program(entry: &str) -> Result<(), &'static str> {
 	let name_bytes = entry
 		.bytes()
 		.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'));
-	if name_bytes {
-		Ok(())
-	} else {
-		Err("is not a program name; use only [A-Za-z0-9._+-], not a path or a shell string")
+	if !name_bytes {
+		return Err("is not a program name; use only [A-Za-z0-9._+-], not a path or a shell string");
 	}
+	if INTERPRETERS.contains(&entry) {
+		return Err(
+			"is an interpreter or shell builtin, which runs any text; scope the program it runs",
+		);
+	}
+	Ok(())
 }
+
+/// Names no `env.exec` scope may grant: an interpreter or shell builtin runs
+/// any text, so naming one defeats the program check (ADR 0076 C1.5). The list
+/// is the council's; `python` and `node` are not on it (ADR 0076 residuals).
+const INTERPRETERS: &[&str] = &["eval", "sh", "bash", "env", "xargs", "exec", "command"];
 
 /// `host` or `host:port`: lowercase dot-separated labels, a canonical port.
 fn check_host(entry: &str) -> Result<(), &'static str> {
@@ -429,6 +438,14 @@ impl DeclaredCapabilities {
 						ConsentTier::Unscoped,
 						format!("`{capability}`: reaches the network on any host"),
 					),
+					// `env.process` has no scope vocabulary, but the processes it starts run the
+					// scripts `env.exec` governs, so the line names that dependency (ADR 0076 C1.3).
+					(None, _) if capability.as_str() == PROCESS => (
+						ConsentTier::Unscoped,
+						format!(
+							"`{capability}`: starts named processes; needs `env.exec` and obeys its scope"
+						),
+					),
 					(None, _) => (ConsentTier::Plain, format!("`{capability}`: no scope applies")),
 					(Some(kind), CapabilityScope::Unscoped) => {
 						(ConsentTier::Unscoped, kind.unscoped_text().to_owned())
@@ -473,6 +490,7 @@ pub enum ScopeRefusal {
 
 const NET: &str = "env.net";
 const EXEC: &str = "env.exec";
+const PROCESS: &str = "env.process";
 
 impl ScopeGrants {
 	/// The scopes a manifest declares: one entry list per scoped capability.
@@ -873,6 +891,27 @@ mod tests {
 			unscoped[0].text,
 			"run any program (unscoped: deprecated, scope it in [scopes]; ADR 0076 O2)"
 		);
+	}
+
+	#[test]
+	fn env_process_consent_line_names_the_exec_dependency() {
+		let lines = declared(&["env.process"], &[]).consent_lines();
+		assert_eq!(lines[0].tier, ConsentTier::Unscoped);
+		assert!(lines[0].text.contains("`env.exec`"), "{}", lines[0].text);
+		assert!(!lines[0].text.contains("no scope applies"), "{}", lines[0].text);
+	}
+
+	#[test]
+	fn a_program_scope_refuses_an_interpreter_or_builtin_name() {
+		for name in ["eval", "sh", "bash", "env", "xargs", "exec", "command"] {
+			let mut declared = DeclaredCapabilities::default();
+			let result = declared.declare(&names(&["env.exec"]), &scopes(&[("env.exec", &[name])]));
+			assert!(matches!(result, Err(ScopeError::Entry { .. })), "{name}: {result:?}");
+		}
+		let mut declared = DeclaredCapabilities::default();
+		declared
+			.declare(&names(&["env.exec"]), &scopes(&[("env.exec", &["git"])]))
+			.expect("git is a program");
 	}
 
 	fn url(text: &str) -> url::Url {

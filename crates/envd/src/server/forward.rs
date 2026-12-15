@@ -2586,7 +2586,14 @@ pub(in crate::server) fn worker_operation_allowed(operation: &str) -> bool {
 /// only through the owner that started it (ADR 0076 S2b).
 pub(in crate::server) fn worker_process_operation_allowed(operation: &str, host: &HostKey) -> bool {
 	(operation.starts_with("omp.env.proc.") || operation.starts_with("omp.env.Process."))
-		&& matches!(host.tier().parse::<omp_ext::TrustTier>(), Ok(omp_ext::TrustTier::Trusted))
+		&& omp_ext::is_trusted_tier(host.tier())
+}
+
+/// The capability an operation needs beside its own on an extension host (ADR
+/// 0076 C1). `StartProcess` runs a script, so it needs `env.exec` as well as
+/// `env.process`; `env.process` alone starts nothing.
+pub(in crate::server) fn companion_capability(operation: &str) -> Option<&'static str> {
+	(operation == "omp.env.proc.start").then_some("env.exec")
 }
 
 pub(in crate::server) async fn send_blob_error(
@@ -2768,6 +2775,13 @@ pub(in crate::server) async fn authorize_data_operation(
 	}
 	if !connection.grants(capability) {
 		send_policy_error(responses, request_id, PolicyError::Denied { capability }).await;
+		return false;
+	}
+	if let Some(companion) = companion_capability(operation)
+		&& connection.host.is_some()
+		&& !connection.grants(companion)
+	{
+		send_policy_error(responses, request_id, PolicyError::Denied { capability: companion }).await;
 		return false;
 	}
 	if scope.is_none() {
