@@ -116,7 +116,7 @@ just_args_env=$(scripts/remote-verify-env.sh "$@")
 args=(
     --os=linux
     --arch=amd64
-    --container_image=docker://ghcr.io/blyzer/omp-reapi@sha256:594261301b292693d05d8eff36bd03a27cd3463acb85bacd4433aee2b616796f
+    --container_image=docker://ghcr.io/blyzer/omp-reapi@sha256:375faaa9dc58b46bf367c593fb2c4be3c5ff7b36d5230cc5b00b8c991ac588bf
     --runner_exec_properties=EstimatedCPU=8
     --runner_exec_properties=EstimatedMemory=16GB
     --runner_exec_properties=EstimatedFreeDiskBytes=60GB

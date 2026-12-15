@@ -98,12 +98,43 @@ RUN curl --fail --location --silent --show-error \
     && install -m 0755 /tmp/buf /usr/local/bin/buf \
     && rm /tmp/buf
 
+# ── Runner user ──────────────────────────────────────────────────────────────
+# bb remote runs scripts/remote-verify-runner.sh as the non-root `buildbuddy` user.
+# BuildBuddy fails with "unknown user buildbuddy" when the image has none.
+# The script checks $HOME/.cargo/bin/rustup and sources $HOME/.cargo/env, so the
+# image's toolchain is linked into that home. The toolchain stays root-owned under
+# /usr/local/cargo and /usr/local/rustup; only the cargo home is writable.
+# sudo is limited to apt-get: remote-plain-test and the runner install bubblewrap
+# and build tools at run time when missing. bwrap and cargo-deny are NOT baked in.
+# uv was installed under /root, which buildbuddy cannot enter, so it is copied out.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends sudo \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm /usr/local/bin/uv \
+    && cp -L /root/.local/bin/uv /usr/local/bin/uv \
+    && chmod 0755 /usr/local/bin/uv \
+    && groupadd --gid 1000 buildbuddy \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/buildbuddy --shell /bin/bash buildbuddy \
+    && echo 'buildbuddy ALL=(root) NOPASSWD: /usr/bin/apt-get' > /etc/sudoers.d/buildbuddy \
+    && chmod 0440 /etc/sudoers.d/buildbuddy \
+    && mkdir -p /home/buildbuddy/.cargo/bin \
+    && ln -s /usr/local/cargo/bin/rustup /home/buildbuddy/.cargo/bin/rustup \
+    && echo 'case ":$PATH:" in' > /home/buildbuddy/.cargo/env \
+    && echo '    *:"$HOME/.cargo/bin":*) ;;' >> /home/buildbuddy/.cargo/env \
+    && echo '    *) export PATH="$HOME/.cargo/bin:$PATH" ;;' >> /home/buildbuddy/.cargo/env \
+    && echo 'esac' >> /home/buildbuddy/.cargo/env \
+    && install -d -o buildbuddy -g buildbuddy /workspace \
+    && chown -R buildbuddy:buildbuddy /home/buildbuddy
+
 # ── Action environment ────────────────────────────────────────────────────────
 # PATH makes just/cargo/rustup findable by REAPI without shell sourcing.
 # PYO3_CONFIG_FILE overrides the workspace [env] relative value; the absolute
 # path survives rsync into any working directory.
 ENV PATH=/usr/local/cargo/bin:/usr/local/rustup/bin:/usr/local/bin:/usr/bin:/bin
 ENV PYO3_CONFIG_FILE=/opt/omp-python/python/pyo3-config.txt
+ENV HOME=/home/buildbuddy
+ENV CARGO_HOME=/home/buildbuddy/.cargo
+USER buildbuddy
 
 WORKDIR /workspace
 CMD ["just", "--version"]

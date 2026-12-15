@@ -99,12 +99,14 @@ Record wall time, client CPU and peak memory (`scripts/measure-recipe.py`) in
   `/usr/local/rustup/toolchains/nightly-2026-08-08-x86_64-unknown-linux-gnu`, so it was built some
   other way and that recipe is not in the repository.
 
-## Verified 2026-12-15 (buf 1.73.0 pin)
+## Verified 2026-12-15 (buf 1.73.0 pin, buildbuddy runner user)
 
 - `buf` 1.73.0 (`buf-Linux-x86_64`) is baked in. The build fails on a checksum mismatch against the sha256 that `.github/workflows/ci.yml` pins.
-- Built with Apple `container` 1.4.1 (`container build --arch amd64 -f scripts/exec-image/Dockerfile -t ghcr.io/blyzer/omp-reapi:buf-1.73.0-20261215 .`) from a copy of the worktree under `$HOME`. Pushed; the digest was read back from `ghcr.io/v2/blyzer/omp-reapi/manifests/buf-1.73.0-20261215`:
-  `ghcr.io/blyzer/omp-reapi@sha256:594261301b292693d05d8eff36bd03a27cd3463acb85bacd4433aee2b616796f`
-  The index holds one `linux/amd64` manifest (`sha256:4fc68aceaf1b…`). `scripts/remote-verify.sh` pins this digest.
-- Inside the image (`container run --rm --arch amd64`): `buf 1.73.0`, `just 1.59.0`, `cargo-nextest 0.9.146`, `python3` 3.11.2, `git` 2.39.5, `uv`, `cmake`, `ninja`, `rsync`, `zstd`, `curl`. The pinned `nightly-2026-08-08` has `rustfmt`, `clippy`, `rust-analyzer` and `rustc-codegen-cranelift`, auto-selected from `rust-toolchain.toml` with no network. `PYO3_CONFIG_FILE` points at an existing file.
-- Not in the image: `cargo-deny` and `bwrap`. `remote-license-check` (justfile) and `remote-live-bubblewrap` install them when missing, which needs network.
-- Not verified: a `remote-verify.sh` run on this image. The BuildBuddy runner script assumes the non-root `buildbuddy` user and `$HOME/.cargo`; the image has no `USER` directive and installs under `/usr/local/cargo` and `/usr/local/rustup`. A new image also changes BuildBuddy's snapshot key, so the next run is cold until a snapshot is seeded with `--seed`.
+- The image has the `buildbuddy` user (uid 1000, home `/home/buildbuddy`). `bb remote` needs it: without it the run fails with `user lookup failed: user: unknown user buildbuddy`. `$HOME/.cargo/bin/rustup` links to the image rustup, and `CARGO_HOME` is writable by that user. The toolchain stays root-owned under `/usr/local/cargo` and `/usr/local/rustup`.
+- `sudo` is installed, and `buildbuddy` may run `/usr/bin/apt-get` without a password. `remote-plain-test` uses it to install `bubblewrap` when missing. `uv` is copied out of `/root`, which `buildbuddy` cannot enter.
+- Built with Apple `container` 1.4.1 from a copy of the worktree under `$HOME`: `container build --arch amd64 -f scripts/exec-image/Dockerfile -t ghcr.io/blyzer/omp-reapi:buf-1.73.0-bbuser-20261215 .`. Pushed with `container image push`. The digest was read back from `ghcr.io/v2/blyzer/omp-reapi/manifests/buf-1.73.0-bbuser-20261215`:
+  `ghcr.io/blyzer/omp-reapi@sha256:375faaa9dc58b46bf367c593fb2c4be3c5ff7b36d5230cc5b00b8c991ac588bf`
+  The index holds one `linux/amd64` manifest (`sha256:cd55449c…`). `scripts/remote-verify.sh` pins this digest.
+- Inside the image as `buildbuddy` (`container run --rm --arch amd64`, repository mounted read-only): `buf 1.73.0`, `just 1.59.0`, `cargo-nextest 0.9.146`, `uv 0.13.15`, `python3` 3.11.2. `cargo`, `rustfmt` and `clippy` resolve to the pinned `nightly-2026-08-08` from `rust-toolchain.toml`. `CARGO_HOME` is writable. `cargo metadata --offline` fails in a fresh container because its registry is empty; the remote runs resolve crates.
+- Not in the image: `cargo-deny` and `bwrap`. The recipes that need them install them at run time when missing (`remote-plain-test`, `remote-license-check`, `remote-live-bubblewrap`).
+- The image change also changes the BuildBuddy snapshot key, so the next remote run is cold until a snapshot is seeded with `--seed`.
