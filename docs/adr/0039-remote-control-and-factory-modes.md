@@ -54,7 +54,10 @@ of scope: named-pipe endpoints, AppContainer placement and Windows workers are n
    `omp_agent::{remote_principal_interrupt, InterruptClass, MailboxSender}`, which do not exist.
 2. `Dom::subscribe` hands every actor an **unbounded** `flume` channel (`crates/dom/src/txn.rs:476–481`).
    That is correct for in-process actors but unsafe for a network consumer.
-3. The TCP gateway runs bearer authentication over plaintext.
+3. The TCP gateway has no TLS listener. Checked 2026-12-15 on `origin/omp2`: a non-loopback bind
+   is refused at startup, not served in plaintext (`DaemonError::NonLoopbackTcp`,
+   `crates/app/src/daemon.rs:432`; `AuthGatewayError::NonLoopbackBind`,
+   `crates/app/src/auth_gateway_cmd.rs:45`). `crates/rpc/src/tls.rs` has no caller.
 4. External approvals are unattributed (`decided_by: None`).
 
 `PLAN.md`, named by `AGENTS.md`, is local-only (gitignored), so this record cannot cite a
@@ -213,8 +216,8 @@ service SessionControl {
 - **DOM payloads.** They travel as canonical `omp_dom` serde bytes inside typed envelopes; the
   receiver decodes them with `Snapshot::from_bytes` and the typed `Event`/`Patch`. There is no
   `Value` traversal. A full protobuf `Op` vocabulary is open question 5.
-- **Dead vocabulary.** The unused `omp.control.v1` session snapshot/delta/ingest messages are
-  deleted and their field numbers reserved, in the same change that lands `omp.session.v1`.
+- **Control vocabulary.** The `omp.control.v1` session snapshot/delta/ingest messages stay
+  (2026-10-26 amendment; open question 11). They are not deleted when `omp.session.v1` lands.
 
 **A3. Authentication.**
 
@@ -751,7 +754,7 @@ parallel. F2 needs R1. F3 needs R3b.
   - `omp.session.v1` (`ListSessions`, `Attach`); in-process `SessionHost`; bridge, ring, cursor and
     resync; redaction; the local registry.
   - `omp attach --observe <session>` renders with the existing chat actor from snapshot + events.
-  - Delete the `omp.control.v1` session snapshot/delta/ingest messages.
+  - Keep the `omp.control.v1` session snapshot/delta/ingest messages (2026-10-26 amendment).
 - **R2 — Steering and approvals over the UDS**
   - Crates: `crates/agent`, `crates/session`, `crates/journal`, `crates/driver`, `crates/serve`,
     `crates/core`, `crates/app`.
@@ -918,8 +921,30 @@ parallel. F2 needs R1. F3 needs R3b.
 10. Integration: coordinator-only merge into its canonical tree (proposed). Are git push and PR
     creation a gated phase kind, and who holds the forge credentials?
 11. Confirm deleting the unused `omp.control.v1` session snapshot/delta/ingest messages.
-12. Confirm making TLS mandatory for every non-loopback listener, including today's plaintext
-    `auth-gateway`. This is a breaking change for anyone using it.
+12. Confirm making TLS mandatory for every non-loopback listener, including the `auth-gateway`.
+    The breaking refusal of non-loopback plaintext has already landed (Context item 3); what
+    remains is adding a TLS listener.
+
+**Owner answers (2026-12-15).** Relayed by the agent from an owner form, not quoted. Evidence and
+dissent reports: an EGM pass over all twelve questions against `origin/omp2` `fdcd9e8c18`.
+
+- **10. Signed off.** Coordinator-only integration into the canonical tree. Git push and PR
+  creation are a separate gated phase kind with an idempotency key and a reconciler (2026-11-12
+  D5). Forge credentials exist only on the coordinator side behind `omp-forge`; every recipe
+  follows this rule, not only Issue-to-PR. Dissent accepted as open work, not as a reason to
+  reverse: the "gate holds the credential" rule needs a single-use grant mechanism, push and PR
+  need their own journal states with an intended-SHA record, and the D4 compensation policy is
+  undecided. None of this is built; no push or PR code exists in `crates/adw`,
+  `crates/driver/src/adw` or `crates/app/src/adw_cmd.rs`.
+- **12. Signed off.** TLS is mandatory for every non-loopback TCP listener (session control,
+  gateway, worker), with no plaintext opt-out. The refusal half is already in code (Context item 3);
+  the TLS listener is not built. Dissent accepted as open work: the loopback check is a bare
+  `is_loopback()` with thin tests, and the exporter-bound device challenge has no story behind a
+  TLS-terminating proxy.
+- **11.** Already answered by the 2026-10-26 amendment (the messages stay); A2 and the R1 bullet now
+  say so.
+- **6** stays open for the owner. The other questions keep their recorded answers or proposed
+  defaults.
 
 ## References
 

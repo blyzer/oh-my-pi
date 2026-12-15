@@ -633,3 +633,15 @@ update the affected ADR's `Status in omp`, `STATUS.md`, and this ledger in the
 same change. Do not copy completed items into another task list.
 
 - **BLOCKED** ADR 0059 S7 (Factory Droid, 2026-12-09): the four provider wires and the WorkOS and org flows are not on the client. Desktop and `droid exec` chat run over a JSON-RPC relay (`relay.factory.ai`); the Python SDK wraps a local `droid` subprocess. No synthetic fixtures. Owner decision needed: a capture point on Factory's side, or owner-provided recorded fixtures.
+
+## ADR 0039 — owner sign-off on questions 10 and 12 (2026-12-15)
+
+- **DONE** Owner signed off question 10 (coordinator-only integration; push and PR as a gated
+  phase kind; forge credentials only on the coordinator behind `omp-forge`) and question 12 (TLS
+  mandatory on every non-loopback TCP listener, no plaintext opt-out). Recorded in ADR 0039
+  "Owner answers (2026-12-15)". Stale R1 "Delete" bullet and the Context plaintext premise fixed.
+- **OPEN** 0039-Q10a: single-use forge-credential grant for the push/PR gate (not built).
+- **OPEN** 0039-Q10b: journal states and intended-SHA record for push and PR; D4 compensation policy.
+- **OPEN** 0039-Q12a: a TLS listener for non-loopback binds (`crates/rpc/src/tls.rs` has no caller);
+  tighten the `is_loopback()` check and its tests; device-challenge story behind a TLS proxy.
+- **OPEN** 0039-Q6: kernel placement K2 versus a finished auth-broker (owner).
