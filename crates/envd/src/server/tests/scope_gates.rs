@@ -194,29 +194,26 @@ async fn owned_server() -> OwnedServer {
 	let (server, exec, root, state) =
 		test_server_with_scopes(&capabilities, false, HostKey::new("workspace", "trusted", "setup"))
 			.await;
-	for name in ["alpha"] {
-		let host = HostKey::new("workspace", "trusted", name);
-		server.authority.register_host(host.clone(), grants.clone());
-		server.authority.open(host.clone(), sf!("test-invocation"));
-		server
-			.authority
-			.authorize(
-				&host,
-				"test-invocation",
-				Bytes::from_static(b"test-effect-token"),
-				grants.clone(),
-				100,
-				1,
-				1,
-			)
-			.expect("authorize test invocation");
-	}
+	let host = HostKey::new("workspace", "trusted", "alpha");
+	server.authority.register_host(host.clone(), grants.clone());
+	server.authority.open(host.clone(), sf!("test-invocation"));
+	server
+		.authority
+		.authorize(
+			&host,
+			"test-invocation",
+			Bytes::from_static(b"test-effect-token"),
+			grants.clone(),
+			100,
+			1,
+			1,
+		)
+		.expect("authorize test invocation");
 	let owner = |name: &str| {
 		ConnectionPolicy::extension(HostKey::new("workspace", "trusted", name), grants.iter())
 			.with_scopes(omp_ext::scope::ScopeGrants::default())
 	};
 	let alpha = connect_test_frames(Arc::clone(&server), &capabilities, owner("alpha")).await;
-	let beta = connect_test_frames(Arc::clone(&server), &capabilities, owner("beta")).await;
 	let trusted = connect_test_frames(
 		server,
 		&capabilities,
