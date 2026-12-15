@@ -504,6 +504,18 @@ mod tests {
 	}
 
 	#[test]
+	fn by_reference_refusal_is_not_counted() {
+		let source = r#"
+			fn f() {
+				if let Err(refusal) = scopes.check_script(script) {
+					send_error(responses, frame.request_id, code, &refusal).await;
+				}
+			}
+		"#;
+		assert_eq!(count(&ErrorFormat, source), 0);
+	}
+
+	#[test]
 	fn err_arms_and_if_let_bind_errors() {
 		let source = r#"
 			fn f() {
