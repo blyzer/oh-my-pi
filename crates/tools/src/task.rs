@@ -63,8 +63,9 @@ pub struct ChildRequest {
 	/// Validation behavior for a caller-provided or inherited output schema.
 	#[serde(rename = "schemaMode")]
 	pub schema_mode:   Option<SchemaMode>,
-	/// Run this child in an isolated whole-workspace view; omitted selects the
-	/// configured default (`sv_task_isolation_mode`).
+	/// Run this child in an isolated whole-workspace view. The driver isolates
+	/// every child regardless of this value; ADR 0007 records that no setting
+	/// selects an isolation mode.
 	pub isolated:      Option<bool>,
 }
 
