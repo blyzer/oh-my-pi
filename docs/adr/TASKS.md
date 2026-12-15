@@ -481,6 +481,8 @@ Docs `docs/adr/0076-extension-permission-middle-level.md`. Not accepted as a who
 - **OPEN** `pr-review` does not parse yet (`settings.areas`), so its scope is inert; `env.net.fetch` consent wording (O9) before S2.
 - **OPEN** S2 Environment-side enforcement (`net` first), S3 operator narrowing, S4 kernel side (`env.fs` scope), S5 loose ends.
 
+- **OPEN S2b** (opened 2026-12-14, branch `feat/adr0076-s2-tests`, not merged): `StartProcess` gated under `env.exec`; `omp.env.sh.*` pinned closed to workers; the `SV_EXEC_REMOTE_ENDPOINT` manifest-copy remedy in `extensions/buildbuddy/README.md`; drift test `scope_gates_cover_every_env_exec_and_env_net_frame`; D4 deviation recorded in ADR 0076. The other `env.process` operations stay ungated for now.
+
 ## ADR 0075 — extension credential host placement (accepted 2026-11-25, with conditions)
 
 Accepted by the owner on 2026-11-25 with the answers to O1 to O5 (see the ADR). All slices are present in code: S-amend, S0, S1 and S3 landed in PR #734, S2 in PR #738, S4 in PR #741, and S5 after it (re-read 2026-12-02 at `omp2` `31ceada225`). The credentials CONTROL domain is not bound in production; S4 placement uses its own `PlacementAuthority`, bound in the headless kernel. The owner chose option A: the host places the credential header and the key never reaches the extension. Slices are one PR each, in this order.

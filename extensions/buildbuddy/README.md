@@ -71,6 +71,24 @@ families never share a root, so they load together without a name clash.
   `DelegatedBackend` adapter (ADR 0040 Dimension 3) is not yet built, so these
   operations are not wired to production.
 
+## Changing the endpoint
+
+The client reads its endpoint from `SV_EXEC_REMOTE_ENDPOINT` and refuses any endpoint
+that is not https. The default is the `env.net` entry in this manifest,
+`app.buildbuddy.io:443` (ADR 0076 S1). The environment's net scope refuses every host and
+port that entry does not name, so setting the variable alone is refused with a scope error.
+
+To use another endpoint, change the manifest that a copy carries, not the repository copy:
+
+1. Copy `extensions/buildbuddy/` to a directory of your own.
+2. In the copy's `omp.toml`, set the `env.net` entry to that endpoint's `host:port`.
+3. Install the copy with `omp ext install <copy>` and answer its consent prompt, which shows
+   the new scope. `--yes` is refused for a scoped manifest.
+4. Set `SV_EXEC_REMOTE_ENDPOINT` to the same endpoint.
+
+The repository's `omp.toml` is the reviewed scope for every checkout, so widen it only through
+review.
+
 ## Testing
 
 See `docs/audits/test-reapi-native-prompt.md` for the interactive test prompt

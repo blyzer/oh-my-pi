@@ -2560,6 +2560,11 @@ pub(in crate::server) async fn send_exec_error(
 	send_error(responses, request_id, code, &error.to_string()).await;
 }
 
+/// Whether a worker profile may reach this DATA operation. The `omp.env.sh.*`
+/// session surface is deliberately absent: a worker opens no session and runs
+/// no script through the environment, whatever its `env.exec` scope. ADR 0076
+/// S2b keeps it that way, and
+/// `worker_profile_keeps_every_env_sh_operation_closed` pins it.
 pub(in crate::server) fn worker_operation_allowed(operation: &str) -> bool {
 	operation.starts_with("omp.env.docs.")
 		|| operation.starts_with("omp.env.fs.")

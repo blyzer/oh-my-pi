@@ -1066,6 +1066,38 @@ impl EnvServer {
 				}
 			},
 			client_frame::Body::StartProcess(request) => {
+				// ADR 0076 S2: `StartProcess` runs a script exactly as `Exec` does, so a scoped
+				// `env.exec` grant covers it. The script must be one direct invocation of a
+				// granted program, and the process carries no environment of its own, because
+				// PATH decides which program a bare name runs.
+				let process = request.spec.as_ref();
+				let script = process
+					.and_then(|process| process.source.as_ref())
+					.map_or("", |source| source.text.as_str());
+				if let Err(refusal) = connection.scopes.check_script(script) {
+					send_error(
+						responses,
+						frame.request_id,
+						pb::ProtocolErrorCode::PermissionDenied,
+						&refusal.to_string(),
+					)
+					.await;
+					return;
+				}
+				if connection.scopes.is_scoped("env.exec")
+					&& process
+						.and_then(|process| process.env_delta.as_ref())
+						.is_some_and(|delta| *delta != Default::default())
+				{
+					send_error(
+						responses,
+						frame.request_id,
+						pb::ProtocolErrorCode::PermissionDenied,
+						"a process environment is not allowed under a scoped env.exec grant",
+					)
+					.await;
+					return;
+				}
 				if let Err(error) = connection.quotas.charge_process_start() {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
