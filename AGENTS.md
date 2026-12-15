@@ -92,6 +92,11 @@ all recipes.
   open branch up to date the same way (`docs/STACKED_PRS.md` for stacks). Do not fast-forward or stash a shared
   checkout that has someone else's uncommitted changes: git refuses the fast-forward when they overlap, so
   leave that checkout alone and work in a worktree.
+- Worktree cleanup: when the branch in a worktree you created is merged into `origin/omp2` (or you abandon it),
+  remove the worktree in the same session with `git worktree remove <path>`, then `git worktree prune`. Check
+  `git status --porcelain` first: a worktree that has only `docs/attestations/omp2.jsonl` changed after its records
+  landed can be reset with `git checkout -- docs/attestations/omp2.jsonl`; any other change stays and is reported.
+  Removing a worktree keeps its branch; delete branches only through `scripts/delete-merged-branch.sh`.
 - Dependent changes: when change B needs an open change A, open them as a stack with `gh stack`, never as
   branches rebased by hand (`docs/STACKED_PRS.md`: commands, the rules that follow from the hooks, and what is
   still unverified).
