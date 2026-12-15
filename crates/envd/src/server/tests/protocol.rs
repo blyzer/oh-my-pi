@@ -987,16 +987,13 @@ async fn test_connection_scoped_with(
 	.await
 }
 
-async fn test_connection_with_scopes(
+/// One server for a test, with its workspace and state directories. Connections
+/// made with `connect_test_frames` on the same server share its process table.
+async fn test_server_with_scopes(
 	capabilities: &[&str],
 	with_dap: bool,
-	policy_host: HostKey,
 	authority_host: HostKey,
-	extension_policy: bool,
-	credential_grants: omp_ext::credential_grant::CredentialGrants,
-	scopes: omp_ext::scope::ScopeGrants,
-) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
-{
+) -> (Arc<EnvServer>, tempfile::TempDir, tempfile::TempDir) {
 	let root = tempfile::tempdir().expect("workspace");
 	let state = tempfile::tempdir().expect("state");
 	let workspace = WorkspaceHost::open(root.path()).expect("workspace host");
@@ -1124,13 +1121,15 @@ async fn test_connection_with_scopes(
 			1,
 		)
 		.expect("authorize test invocation");
-	let policy = if extension_policy {
-		ConnectionPolicy::extension(policy_host, grants.iter())
-	} else {
-		ConnectionPolicy::external(None)
-	}
-	.with_credential_grants(credential_grants)
-	.with_scopes(scopes);
+	(server, root, state)
+}
+
+/// Connects one client to `server` under `policy` and completes the hello.
+async fn connect_test_frames(
+	server: Arc<EnvServer>,
+	capabilities: &[&str],
+	policy: ConnectionPolicy,
+) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>) {
 	let (requests, request_rx) = flume::bounded(16);
 	let (responses, response_rx) = flume::bounded(16);
 	tokio::spawn(async move {
@@ -1159,7 +1158,31 @@ async fn test_connection_with_scopes(
 		response_rx.recv_async().await.expect("server hello").body,
 		Some(server_frame::Body::Hello(_))
 	));
-	(requests, response_rx, root, state)
+	(requests, response_rx)
+}
+
+async fn test_connection_with_scopes(
+	capabilities: &[&str],
+	with_dap: bool,
+	policy_host: HostKey,
+	authority_host: HostKey,
+	extension_policy: bool,
+	credential_grants: omp_ext::credential_grant::CredentialGrants,
+	scopes: omp_ext::scope::ScopeGrants,
+) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
+{
+	let (server, root, state) =
+		test_server_with_scopes(capabilities, with_dap, authority_host).await;
+	let grants = Grants::supported(capabilities.iter().copied());
+	let policy = if extension_policy {
+		ConnectionPolicy::extension(policy_host, grants.iter())
+	} else {
+		ConnectionPolicy::external(None)
+	}
+	.with_credential_grants(credential_grants)
+	.with_scopes(scopes);
+	let (requests, responses) = connect_test_frames(server, capabilities, policy).await;
+	(requests, responses, root, state)
 }
 
 async fn install_test_dap(environment: &Environment) {
@@ -2875,21 +2898,24 @@ async fn idle_wait_stays_open_while_a_persistent_process_lives() {
 	let window = Duration::from_millis(30);
 	let processes = ExecHost::new();
 	processes
-		.start_process(env_pb::StartProcess {
-			name: String::from("persistent-idle"),
-			spec: Some(env_pb::ProcessSpec {
-				source: Some(env_pb::Script {
-					text: format!("while [ ! -e '{}' ]; do sleep 0.02; done", release.display()),
+		.start_process(
+			env_pb::StartProcess {
+				name: String::from("persistent-idle"),
+				spec: Some(env_pb::ProcessSpec {
+					source: Some(env_pb::Script {
+						text: format!("while [ ! -e '{}' ]; do sleep 0.02; done", release.display()),
+						..Default::default()
+					}),
+					cwd_uri: Url::from_directory_path(state.path())
+						.expect("state directory URI")
+						.to_string(),
+					persist: true,
 					..Default::default()
 				}),
-				cwd_uri: Url::from_directory_path(state.path())
-					.expect("state directory URI")
-					.to_string(),
-				persist: true,
 				..Default::default()
-			}),
-			..Default::default()
-		}, None)
+			},
+			None,
+		)
 		.await
 		.expect("start persistent process");
 	let (_env_tx, env_rx) = watch::channel(0);
@@ -4116,17 +4142,15 @@ async fn a_stale_owner_that_never_drains_fails_closed_at_the_handoff_bound() {
 		"unexpected refusal: {refused}"
 	);
 	assert!(waited >= bound, "refused before the handoff bound: {waited:?}");
-	assert!(
-		waited < bound + Duration::from_secs(5),
-		"handoff wait overran the bound: {waited:?}"
-	);
+	assert!(waited < bound + Duration::from_secs(5), "handoff wait overran the bound: {waited:?}");
 }
 
 // ADR 0048 DA5 (T1, T2): protocol-version negotiation on the document wire.
 
 async fn fake_document_authority(stream: DuplexStream, major: u32, minor: u32) {
-	use crate::docserver::wire::{self, FrameConfig};
 	use omp_proto::document::v1 as doc_pb;
+
+	use crate::docserver::wire::{self, FrameConfig};
 	let config = FrameConfig::default();
 	let (mut reader, mut writer) = split(stream);
 	let mut read_scratch = BytesMut::new();
@@ -4170,16 +4194,21 @@ async fn document_client_refuses_another_major_or_a_higher_minor() {
 
 #[tokio::test]
 async fn docserver_refuses_another_major_and_answers_a_lower_minor() {
-	use crate::docserver::connection::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
-	use crate::docserver::wire::{self, FrameConfig};
 	use omp_proto::document::v1 as doc_pb;
+
+	use crate::docserver::{
+		connection::{PROTOCOL_MAJOR, PROTOCOL_MINOR},
+		wire::{self, FrameConfig},
+	};
 	let root = tempfile::tempdir().expect("document root");
 	let config = ServerConfig::new(root.path())
 		.expect("document config")
 		.with_server_build("envd-test");
 	let environment = Environment::new(config).expect("document environment");
 	let second = Environment::new(
-		ServerConfig::new(root.path()).expect("document config").with_server_build("envd-test"),
+		ServerConfig::new(root.path())
+			.expect("document config")
+			.with_server_build("envd-test"),
 	)
 	.expect("second document environment");
 	let frame = FrameConfig::default();

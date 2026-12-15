@@ -81,7 +81,7 @@ pub struct ShutdownAcknowledgement {
 pub struct ProcessRecord {
 	/// Owner that started this generation; `None` for a trusted-host process.
 	#[serde(default)]
-	pub owner: Option<Str>,
+	pub owner:       Option<Str>,
 	/// User-visible unique process name.
 	pub name:        Str,
 	/// Protobuf-encoded process specification used for restart and recovery.

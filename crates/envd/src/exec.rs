@@ -248,7 +248,7 @@ struct HostInner {
 	runs:                   Mutex<HashMap<Bytes, Weak<RunControl>>>,
 	final_cwds:             Mutex<HashMap<Bytes, ExecFinalCwd>>,
 	processes:              Mutex<HashMap<Str, Arc<NamedProcess>>>,
-	starting:               Mutex<HashSet<Str>>,
+	starting:               Mutex<HashMap<Str, Option<Str>>>,
 	environment:            Mutex<WorkspaceEnvironment>,
 	forge_cache:            Mutex<Option<Arc<ForgeCache>>>,
 	devices:                Mutex<Option<Arc<crate::devices_host::DynHost>>>,
@@ -295,7 +295,7 @@ struct SessionHandle {
 
 struct NamedProcess {
 	/// Owner that started this generation; `None` for a trusted-host process.
-	owner: Option<Str>,
+	owner:           Option<Str>,
 	host:            Weak<HostInner>,
 	name:            Str,
 	generation:      u64,
@@ -492,7 +492,7 @@ impl ExecHost {
 				runs:                   Mutex::new(HashMap::new()),
 				final_cwds:             Mutex::new(HashMap::new()),
 				processes:              Mutex::new(HashMap::new()),
-				starting:               Mutex::new(HashSet::new()),
+				starting:               Mutex::new(HashMap::new()),
 				environment:            Mutex::new(read_workspace_environment()),
 				forge_cache:            Mutex::new(None),
 				devices:                Mutex::new(None),
@@ -1956,7 +1956,7 @@ impl ExecHost {
 			.last()
 			.map_or(0, |restart| restart.at_ms.saturating_add(restart.delay_ms));
 		let delay = Duration::from_millis(due_ms.saturating_sub(unix_time_ms()));
-		if !self.inner.starting.lock().insert(record.name.clone()) {
+		if !self.claim_starting(&record.name, record.owner.clone()) {
 			let _ = self.mark_recovered_terminal(&record, ProcessPhase::Failed);
 			return;
 		}
@@ -1974,11 +1974,29 @@ impl ExecHost {
 			let generation = record.generation.saturating_add(1);
 			let launched = if record.detached {
 				host
-					.launch_detached(name, spec, ready, generation, record.owner.clone(), Some(&record), timeout, None)
+					.launch_detached(
+						name,
+						spec,
+						ready,
+						generation,
+						record.owner.clone(),
+						Some(&record),
+						timeout,
+						None,
+					)
 					.await
 			} else {
 				host
-					.launch_attached(name, spec, ready, generation, record.owner.clone(), Some(&record), timeout, None)
+					.launch_attached(
+						name,
+						spec,
+						ready,
+						generation,
+						record.owner.clone(),
+						Some(&record),
+						timeout,
+						None,
+					)
 					.await
 			};
 			if launched.is_err() {
@@ -2425,6 +2443,17 @@ impl ExecHost {
 			.ok_or(ExecError::RunNotFound)
 	}
 
+	/// Reserves `name` for a start or restart by `owner`. Returns `false` when
+	/// another reservation already holds it.
+	fn claim_starting(&self, name: &Str, owner: Option<Str>) -> bool {
+		let mut starting = self.inner.starting.lock();
+		if starting.contains_key(name) {
+			return false;
+		}
+		starting.insert(name.clone(), owner);
+		true
+	}
+
 	fn reserve_process(
 		&self,
 		name: Str,
@@ -2439,14 +2468,16 @@ impl ExecHost {
 		{
 			return Err(ExecError::InvalidProcessName);
 		}
-		if !self.inner.starting.lock().insert(name.clone()) {
+		if !self.claim_starting(&name, owner.clone()) {
 			return Err(ExecError::ProcessExists { name });
 		}
 		let retained = self.persisted_record(&name);
 		let live = self.inner.processes.lock().get(&name).cloned();
 		let held_by_other = match live.as_ref() {
 			Some(process) => process.owner != owner,
-			None => retained.as_ref().is_some_and(|record| record.owner != owner),
+			None => retained
+				.as_ref()
+				.is_some_and(|record| record.owner != owner),
 		};
 		if held_by_other {
 			self.inner.starting.lock().remove(&name);
@@ -2475,27 +2506,25 @@ impl ExecHost {
 		viewer: ProcessViewer<'_>,
 	) -> Result<(ProcessReservation, Arc<NamedProcess>), ExecError> {
 		let name = Str::from(name);
-		let visible = self
-			.inner
-			.processes
-			.lock()
-			.get(&name)
-			.is_none_or(|process| viewer.sees(process.owner.as_deref()));
-		if !visible {
-			return Err(ExecError::ProcessNotFound { name });
-		}
-		if !self.inner.starting.lock().insert(name.clone()) {
+		let published = self.inner.processes.lock().get(&name).cloned();
+		let process = match published {
+			Some(process) if viewer.sees(process.owner.as_deref()) => process,
+			Some(_) => return Err(ExecError::ProcessNotFound { name }),
+			None => {
+				// A start may hold the name before publishing its process. That is a
+				// conflict only for a viewer that may see the reservation's owner.
+				let pending = self.inner.starting.lock().get(&name).cloned();
+				return Err(match pending {
+					Some(owner) if viewer.sees(owner.as_deref()) => ExecError::ProcessExists { name },
+					_ => ExecError::ProcessNotFound { name },
+				});
+			},
+		};
+		if !self.claim_starting(&name, process.owner.clone()) {
 			return Err(ExecError::ProcessExists { name });
 		}
 		let reservation =
 			ProcessReservation { host: Arc::downgrade(&self.inner), name: name.clone() };
-		let process = self
-			.inner
-			.processes
-			.lock()
-			.get(&name)
-			.cloned()
-			.ok_or_else(|| ExecError::ProcessNotFound { name: name.clone() })?;
 		if process.generation != generation {
 			return Err(ExecError::StaleProcessGeneration {
 				name,
@@ -3839,7 +3868,8 @@ fn settle_named_process(
 			host.clear_restart_pending(&process);
 			return;
 		}
-		let Ok((_reservation, current)) = host.reserve_process_generation(&name, process.generation, ProcessViewer::Host)
+		let Ok((_reservation, current)) =
+			host.reserve_process_generation(&name, process.generation, ProcessViewer::Host)
 		else {
 			host.clear_restart_pending(&process);
 			return;
@@ -3850,11 +3880,29 @@ fn settle_named_process(
 		}
 		let launched = if detached {
 			host
-				.launch_detached(name, spec, ready, generation, owner.clone(), record.as_ref(), timeout, None)
+				.launch_detached(
+					name,
+					spec,
+					ready,
+					generation,
+					owner.clone(),
+					record.as_ref(),
+					timeout,
+					None,
+				)
 				.await
 		} else {
 			host
-				.launch_attached(name, spec, ready, generation, owner.clone(), record.as_ref(), timeout, None)
+				.launch_attached(
+					name,
+					spec,
+					ready,
+					generation,
+					owner.clone(),
+					record.as_ref(),
+					timeout,
+					None,
+				)
 				.await
 		};
 		if launched.is_err() {
@@ -6925,12 +6973,15 @@ mod tests {
 		time::timeout(Duration::from_secs(5), async {
 			loop {
 				let info = host
-					.get_process(&GetProcess {
-						name: name.to_owned(),
-						generation,
-						wire_revision: omp_proto::SCHEMA_REV,
-						props: Default::default(),
-					}, ProcessViewer::Host)
+					.get_process(
+						&GetProcess {
+							name: name.to_owned(),
+							generation,
+							wire_revision: omp_proto::SCHEMA_REV,
+							props: Default::default(),
+						},
+						ProcessViewer::Host,
+					)
 					.unwrap();
 				if process_state_is_terminal(info.state) {
 					return info;
@@ -6957,10 +7008,10 @@ mod tests {
 			.await
 			.expect("alpha starts its process");
 		let get = GetProcess {
-			name: started.name.clone(),
-			generation: started.generation,
+			name:          started.name.clone(),
+			generation:    started.generation,
 			wire_revision: omp_proto::SCHEMA_REV,
-			props: Default::default(),
+			props:         Default::default(),
 		};
 		assert!(matches!(host.get_process(&get, beta), Err(ExecError::ProcessNotFound { .. })));
 		assert!(host.get_process(&get, owner).is_ok());
@@ -6985,10 +7036,10 @@ mod tests {
 		};
 		assert!(matches!(host.attach_output(&attach, beta), Err(ExecError::ProcessNotFound { .. })));
 		let restart = RestartProcess {
-			name: started.name.clone(),
-			generation: started.generation,
+			name:          started.name.clone(),
+			generation:    started.generation,
 			wire_revision: omp_proto::SCHEMA_REV,
-			props: Default::default(),
+			props:         Default::default(),
 		};
 		assert!(matches!(
 			host.restart_process(restart, beta).await,
@@ -7013,10 +7064,122 @@ mod tests {
 				.await,
 			Err(ExecError::ProcessExists { .. })
 		));
-		assert!(host.get_process(&get, owner).is_ok(), "a refused start leaves the owner's generation");
+		assert!(
+			host.get_process(&get, owner).is_ok(),
+			"a refused start leaves the owner's generation"
+		);
 		host
 			.stop_process(&started.name, started.generation, Duration::ZERO, owner)
 			.expect("owner stops its process");
+	}
+
+	#[tokio::test]
+	async fn owner_survives_process_store_reopen() {
+		let root = tempfile::tempdir().expect("workspace");
+		let meta = root.path().join("processes").join("meta.json");
+		let host = ExecHost::new()
+			.with_process_store(ProcessStore::new(meta.clone()))
+			.unwrap();
+		let mut request = process_request("reopened", root.path(), "printf kept");
+		request.spec.as_mut().expect("spec").persist = true;
+		let started = host
+			.start_process(request, Some(Str::from("extension:alpha")))
+			.await
+			.expect("alpha starts a persisted process");
+		wait_for_terminal(&host, &started.name, started.generation).await;
+		drop(host);
+		let reopened = ExecHost::new()
+			.with_process_store(ProcessStore::new(meta))
+			.unwrap();
+		let listed = |viewer| {
+			reopened
+				.list_processes(viewer)
+				.processes
+				.iter()
+				.any(|info| info.name == "reopened")
+		};
+		assert!(listed(ProcessViewer::Owner("extension:alpha")));
+		assert!(!listed(ProcessViewer::Owner("extension:beta")));
+		assert!(listed(ProcessViewer::Host));
+	}
+
+	#[tokio::test]
+	async fn record_without_owner_is_visible_only_to_trusted_viewer() {
+		let root = tempfile::tempdir().unwrap();
+		let store = ProcessStore::new(root.path().join("processes").join("meta.json"));
+		let identity = ProcessIdentity::current().unwrap();
+		let mut snapshot = ProcessStoreSnapshot::new(identity.clone());
+		snapshot.processes.push(ProcessRecord {
+			owner: None,
+			name: Str::new_static("legacy"),
+			spec_wire: Vec::new(),
+			ready_wire: Vec::new(),
+			status_wire: Vec::new(),
+			process_dir: root.path().join("processes").join("legacy"),
+			generation: 41,
+			identity,
+			detached: false,
+			persist: false,
+			phase: ProcessPhase::Running,
+			log_start_offset: 0,
+			log_end_offset: 0,
+			log_rotations: 0,
+			restart_pending: false,
+			restart_count: 0,
+			consecutive_failures: 0,
+			restart_history: Vec::new(),
+			started_order: 1,
+			recent_order: 0,
+		});
+		store.save(&snapshot).unwrap();
+		let host = ExecHost::new().with_process_store(store).unwrap();
+		let alpha = ProcessViewer::Owner("extension:alpha");
+		assert!(
+			host
+				.list_processes(ProcessViewer::Host)
+				.processes
+				.iter()
+				.any(|info| info.name == "legacy")
+		);
+		assert!(
+			!host
+				.list_processes(alpha)
+				.processes
+				.iter()
+				.any(|info| info.name == "legacy")
+		);
+		assert!(matches!(
+			host.get_process(
+				&GetProcess {
+					name:          "legacy".to_owned(),
+					generation:    41,
+					wire_revision: omp_proto::SCHEMA_REV,
+					props:         Default::default(),
+				},
+				alpha,
+			),
+			Err(ExecError::ProcessNotFound { .. })
+		));
+	}
+
+	#[test]
+	fn foreign_restart_during_unpublished_start_is_not_found() {
+		let host = ExecHost::new();
+		let (_reservation, _) = host
+			.reserve_process(Str::from("pending"), Some(Str::from("extension:alpha")))
+			.expect("reserve unpublished name");
+		assert!(matches!(
+			host.reserve_process_generation("pending", 1, ProcessViewer::Owner("extension:beta")),
+			Err(ExecError::ProcessNotFound { .. })
+		));
+		assert!(matches!(
+			host.reserve_process_generation("pending", 1, ProcessViewer::Owner("extension:alpha")),
+			Err(ExecError::ProcessExists { .. })
+		));
+		assert!(matches!(
+			host.reserve_process_generation("pending", 1, ProcessViewer::Host),
+			Err(ExecError::ProcessExists { .. })
+		));
 	}
 
 	#[tokio::test]
@@ -7036,10 +7199,10 @@ mod tests {
 		let restarted = host
 			.restart_process(
 				RestartProcess {
-					name: started.name.clone(),
-					generation: started.generation,
+					name:          started.name.clone(),
+					generation:    started.generation,
 					wire_revision: omp_proto::SCHEMA_REV,
-					props: Default::default(),
+					props:         Default::default(),
 				},
 				alpha,
 			)
@@ -7047,10 +7210,10 @@ mod tests {
 			.expect("alpha restarts its process");
 		assert!(restarted.generation > started.generation);
 		let get = GetProcess {
-			name: restarted.name.clone(),
-			generation: restarted.generation,
+			name:          restarted.name.clone(),
+			generation:    restarted.generation,
 			wire_revision: omp_proto::SCHEMA_REV,
-			props: Default::default(),
+			props:         Default::default(),
 		};
 		assert!(host.get_process(&get, alpha).is_ok());
 		assert!(matches!(host.get_process(&get, beta), Err(ExecError::ProcessNotFound { .. })));
@@ -7215,16 +7378,21 @@ mod tests {
 				None => panic!("foreground event stream closed before detachment"),
 			}
 		}
-		let detached = host.detach_exec(&started.exec, "detach-output", None).unwrap();
+		let detached = host
+			.detach_exec(&started.exec, "detach-output", None)
+			.unwrap();
 		drop(run);
 		wait_for_terminal(&host, &detached.name, detached.generation).await;
 		let attachment = host
-			.attach_output(&AttachOutput {
-				name: detached.name,
-				generation: detached.generation,
-				max_bytes: 1024,
-				..Default::default()
-			}, ProcessViewer::Host)
+			.attach_output(
+				&AttachOutput {
+					name: detached.name,
+					generation: detached.generation,
+					max_bytes: 1024,
+					..Default::default()
+				},
+				ProcessViewer::Host,
+			)
 			.unwrap();
 		let output = attachment
 			.backlog
@@ -7357,18 +7525,24 @@ mod sandbox_setup_failure_tests {
 		let host = ExecHost::new();
 		host.configure_sandbox(&crate::exec_settings::SandboxSettings::default(), root.path());
 		let started = host
-			.start_process(StartProcess {
-				name: "detached-refused".to_owned(),
-				spec: Some(ProcessSpec {
-					source: Some(v1::Script { text: "printf refused".to_owned(), ..Default::default() }),
-					cwd_uri: Url::from_directory_path(root.path())
-						.expect("cwd uri")
-						.to_string(),
-					detached: true,
+			.start_process(
+				StartProcess {
+					name: "detached-refused".to_owned(),
+					spec: Some(ProcessSpec {
+						source: Some(v1::Script {
+							text: "printf refused".to_owned(),
+							..Default::default()
+						}),
+						cwd_uri: Url::from_directory_path(root.path())
+							.expect("cwd uri")
+							.to_string(),
+						detached: true,
+						..Default::default()
+					}),
 					..Default::default()
-				}),
-				..Default::default()
-			}, None)
+				},
+				None,
+			)
 			.await;
 		if omp_sandbox::scoped_relay_loopback().is_ok() {
 			assert!(started.is_ok(), "a host that relays starts the detached process");

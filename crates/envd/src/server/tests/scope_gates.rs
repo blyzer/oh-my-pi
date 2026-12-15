@@ -160,6 +160,312 @@ async fn named_process_restart_and_input_are_refused_under_a_scoped_exec_grant()
 	}
 }
 
+/// Request and reply channels of one connection on a shared test server.
+type Frames = (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>);
+
+/// Two extension connections under distinct owners and one trusted connection
+/// on one server, so they share one process table as the daemon's connections
+/// do.
+struct OwnedServer {
+	alpha:   Frames,
+	beta:    Frames,
+	trusted: Frames,
+	cwd_uri: String,
+	_root:   tempfile::TempDir,
+	_state:  tempfile::TempDir,
+}
+
+async fn owned_server() -> OwnedServer {
+	let capabilities = ["env.exec", "env.process"];
+	let (server, root, state) =
+		test_server_with_scopes(&capabilities, false, HostKey::new("workspace", "trusted", "alpha"))
+			.await;
+	let owner = |name: &str| {
+		let grants = Grants::supported(capabilities.iter().copied());
+		ConnectionPolicy::extension(HostKey::new("workspace", "trusted", name), grants.iter())
+			.with_scopes(omp_ext::scope::ScopeGrants::default())
+	};
+	let alpha = connect_test_frames(Arc::clone(&server), &capabilities, owner("alpha")).await;
+	let beta = connect_test_frames(Arc::clone(&server), &capabilities, owner("beta")).await;
+	let trusted = connect_test_frames(
+		server,
+		&capabilities,
+		ConnectionPolicy::external(None).with_scopes(omp_ext::scope::ScopeGrants::default()),
+	)
+	.await;
+	let cwd_uri = Url::from_directory_path(root.path())
+		.expect("workspace URI")
+		.to_string();
+	OwnedServer { alpha, beta, trusted, cwd_uri, _root: root, _state: state }
+}
+
+/// A `StartProcess` frame for a named process running `text` in `cwd_uri`.
+fn named_start_frame(name: &str, text: &str, cwd_uri: &str) -> client_frame::Body {
+	client_frame::Body::StartProcess(env_pb::StartProcess {
+		name: name.to_owned(),
+		spec: Some(env_pb::ProcessSpec {
+			source: Some(env_pb::Script { text: text.to_owned(), ..Default::default() }),
+			cwd_uri: cwd_uri.to_owned(),
+			..Default::default()
+		}),
+		..Default::default()
+	})
+}
+
+/// Sends `body` and returns the reply with `request_id`, and any other frame
+/// that arrived before it.
+async fn call(
+	frames: &Frames,
+	request_id: u64,
+	body: client_frame::Body,
+) -> (pb::ServerFrame, Vec<pb::ServerFrame>) {
+	frames
+		.0
+		.send_async(ordinary_frame(request_id, body))
+		.await
+		.expect("send request");
+	let mut strays = Vec::new();
+	loop {
+		let frame = tokio::time::timeout(std::time::Duration::from_secs(20), frames.1.recv_async())
+			.await
+			.expect("server reply within 20s")
+			.expect("server reply");
+		if frame.request_id == request_id {
+			return (frame, strays);
+		}
+		strays.push(frame);
+	}
+}
+
+fn started_generation(frame: &pb::ServerFrame) -> u64 {
+	let Some(server_frame::Body::ProcessStarted(started)) = &frame.body else {
+		panic!("the process was not started: {frame:?}");
+	};
+	started.generation
+}
+
+fn expect_refused(frame: &pb::ServerFrame, code: pb::ProtocolErrorCode, what: &str) {
+	let Some(server_frame::Body::Error(error)) = &frame.body else {
+		panic!("{what} was not refused: {frame:?}");
+	};
+	assert_eq!(error.code, code as i32, "{what}: {}", error.message);
+}
+
+fn expect_served(frame: &pb::ServerFrame, what: &str) {
+	assert!(
+		!matches!(frame.body, Some(server_frame::Body::Error(_))),
+		"{what} was refused: {frame:?}"
+	);
+}
+
+async fn listed_names(frames: &Frames, request_id: u64) -> Vec<String> {
+	let (reply, _) =
+		call(frames, request_id, client_frame::Body::ListProcesses(env_pb::ListProcesses::default()))
+			.await;
+	let Some(server_frame::Body::ProcessList(list)) = &reply.body else {
+		panic!("the list was not served: {reply:?}");
+	};
+	list
+		.processes
+		.iter()
+		.map(|info| info.name.clone())
+		.collect()
+}
+
+/// ADR 0076 S2b: an extension connection lists only the processes it owns.
+#[tokio::test]
+async fn process_list_shows_an_extension_only_its_own_processes() {
+	let owned = owned_server().await;
+	let started = call(&owned.alpha, 1, named_start_frame("alpha-proc", "sleep 30", &owned.cwd_uri))
+		.await
+		.0;
+	started_generation(&started);
+	let started = call(&owned.beta, 1, named_start_frame("beta-proc", "sleep 30", &owned.cwd_uri))
+		.await
+		.0;
+	started_generation(&started);
+	assert_eq!(listed_names(&owned.alpha, 2).await, ["alpha-proc"]);
+	assert_eq!(listed_names(&owned.beta, 2).await, ["beta-proc"]);
+}
+
+/// ADR 0076 S2b: a foreign process is not found by get, attach, signal or stop.
+#[tokio::test]
+async fn process_get_attach_signal_stop_refuse_another_owner_as_not_found() {
+	let owned = owned_server().await;
+	let started = call(&owned.alpha, 1, named_start_frame("guarded", "sleep 30", &owned.cwd_uri))
+		.await
+		.0;
+	let generation = started_generation(&started);
+	let name = "guarded".to_owned();
+	let refused = [
+		(
+			2,
+			"get",
+			client_frame::Body::GetProcess(env_pb::GetProcess {
+				name: name.clone(),
+				generation,
+				wire_revision: omp_proto::SCHEMA_REV,
+				..Default::default()
+			}),
+		),
+		(
+			3,
+			"attach",
+			client_frame::Body::AttachOutput(env_pb::AttachOutput {
+				name: name.clone(),
+				generation,
+				max_bytes: 1024,
+				..Default::default()
+			}),
+		),
+		(
+			4,
+			"signal",
+			client_frame::Body::SignalProcess(env_pb::SignalProcess {
+				name: name.clone(),
+				signal: "TERM".to_owned(),
+				generation,
+				..Default::default()
+			}),
+		),
+		(
+			5,
+			"stop",
+			client_frame::Body::StopProcess(env_pb::StopProcess {
+				name: name.clone(),
+				generation,
+				..Default::default()
+			}),
+		),
+	];
+	for (request_id, what, body) in refused {
+		let (reply, _) = call(&owned.beta, request_id, body).await;
+		expect_refused(&reply, pb::ProtocolErrorCode::NotFound, what);
+	}
+	let (reply, _) = call(
+		&owned.alpha,
+		2,
+		client_frame::Body::GetProcess(env_pb::GetProcess {
+			name,
+			generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			..Default::default()
+		}),
+	)
+	.await;
+	expect_served(&reply, "the owner's get");
+}
+
+/// ADR 0076 S2b: a foreign restart is not found.
+#[tokio::test]
+async fn process_restart_refuses_another_owner_as_not_found() {
+	let owned = owned_server().await;
+	let started =
+		call(&owned.alpha, 1, named_start_frame("restart-guarded", "sleep 30", &owned.cwd_uri))
+			.await
+			.0;
+	let generation = started_generation(&started);
+	let (reply, _) = call(
+		&owned.beta,
+		2,
+		client_frame::Body::RestartProcess(env_pb::RestartProcess {
+			name: "restart-guarded".to_owned(),
+			generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			..Default::default()
+		}),
+	)
+	.await;
+	expect_refused(&reply, pb::ProtocolErrorCode::NotFound, "the foreign restart");
+}
+
+/// ADR 0076 S2b: a process's output reaches only the attachment its owner made.
+#[tokio::test]
+async fn attach_events_are_not_delivered_to_another_owner() {
+	let owned = owned_server().await;
+	let started = call(
+		&owned.alpha,
+		1,
+		named_start_frame("events-owned", "printf owned-output; sleep 30", &owned.cwd_uri),
+	)
+	.await
+	.0;
+	let generation = started_generation(&started);
+	let (reply, _) = call(
+		&owned.alpha,
+		2,
+		client_frame::Body::AttachOutput(env_pb::AttachOutput {
+			name: "events-owned".to_owned(),
+			generation,
+			max_bytes: 1024,
+			..Default::default()
+		}),
+	)
+	.await;
+	expect_served(&reply, "the owner's attach");
+	let (reply, strays) =
+		call(&owned.beta, 2, client_frame::Body::ListProcesses(env_pb::ListProcesses::default()))
+			.await;
+	expect_served(&reply, "the foreign list");
+	assert!(strays.is_empty(), "another owner received process frames: {strays:?}");
+}
+
+/// ADR 0076 S2b: a start under a name another owner holds is refused, and the
+/// holder keeps its process at the same generation.
+#[tokio::test]
+async fn start_process_refuses_a_name_held_by_another_owner_without_takeover() {
+	let owned = owned_server().await;
+	let started = call(&owned.alpha, 1, named_start_frame("held", "sleep 30", &owned.cwd_uri))
+		.await
+		.0;
+	let generation = started_generation(&started);
+	let (reply, _) =
+		call(&owned.beta, 2, named_start_frame("held", "printf takeover", &owned.cwd_uri)).await;
+	expect_refused(&reply, pb::ProtocolErrorCode::AlreadyExists, "the foreign start");
+	let (reply, _) = call(
+		&owned.alpha,
+		2,
+		client_frame::Body::GetProcess(env_pb::GetProcess {
+			name: "held".to_owned(),
+			generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			..Default::default()
+		}),
+	)
+	.await;
+	expect_served(&reply, "the holder's get at its generation");
+}
+
+/// ADR 0076 S2b regression: a trusted connection still sees and controls every
+/// process on the server.
+#[tokio::test]
+async fn trusted_connection_keeps_the_table_wide_view() {
+	let owned = owned_server().await;
+	let alpha = call(&owned.alpha, 1, named_start_frame("trusted-a", "sleep 30", &owned.cwd_uri))
+		.await
+		.0;
+	let generation = started_generation(&alpha);
+	let beta = call(&owned.beta, 1, named_start_frame("trusted-b", "sleep 30", &owned.cwd_uri))
+		.await
+		.0;
+	started_generation(&beta);
+	let names = listed_names(&owned.trusted, 1).await;
+	assert!(names.iter().any(|name| name == "trusted-a"), "{names:?}");
+	assert!(names.iter().any(|name| name == "trusted-b"), "{names:?}");
+	let (reply, _) = call(
+		&owned.trusted,
+		2,
+		client_frame::Body::GetProcess(env_pb::GetProcess {
+			name: "trusted-a".to_owned(),
+			generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			..Default::default()
+		}),
+	)
+	.await;
+	expect_served(&reply, "the trusted get");
+}
+
 /// ADR 0076 S2b: no `omp.env.sh.*` operation is open to a worker profile. The
 /// session surface stays host-side, so a worker opens no session and runs no
 /// script through it, whatever its scope.
