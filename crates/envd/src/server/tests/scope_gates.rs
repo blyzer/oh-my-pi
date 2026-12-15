@@ -168,7 +168,6 @@ type Frames = (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>);
 /// do.
 struct OwnedServer {
 	alpha:   Frames,
-	beta:    Frames,
 	trusted: Frames,
 	exec:    ExecHost,
 	cwd_uri: String,
@@ -195,7 +194,7 @@ async fn owned_server() -> OwnedServer {
 	let (server, exec, root, state) =
 		test_server_with_scopes(&capabilities, false, HostKey::new("workspace", "trusted", "setup"))
 			.await;
-	for name in ["alpha", "beta"] {
+	for name in ["alpha"] {
 		let host = HostKey::new("workspace", "trusted", name);
 		server.authority.register_host(host.clone(), grants.clone());
 		server.authority.open(host.clone(), sf!("test-invocation"));
@@ -227,7 +226,7 @@ async fn owned_server() -> OwnedServer {
 	let cwd_uri = Url::from_directory_path(root.path())
 		.expect("workspace URI")
 		.to_string();
-	OwnedServer { alpha, beta, trusted, exec, cwd_uri, _root: root, _state: state }
+	OwnedServer { alpha, trusted, exec, cwd_uri, _root: root, _state: state }
 }
 
 /// A `StartProcess` request for a named process running `text` in `cwd_uri`.

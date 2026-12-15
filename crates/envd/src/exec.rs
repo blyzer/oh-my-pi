@@ -213,10 +213,11 @@ pub struct ProcessAttachment {
 	pub events:   Receiver<ProcessEvent>,
 }
 
-/// Which named processes a caller may see and control. The trusted host
-/// connection sees the whole table; an extension host connection sees only
-/// the processes recorded under its own owner. A foreign process is reported
-/// as not found, so its existence stays hidden.
+/// Which named processes a caller may see and control.
+///
+/// The trusted host connection sees the whole table; an extension host
+/// connection sees only the processes recorded under its own owner. A foreign
+/// process is reported as not found, so its existence stays hidden.
 #[derive(Clone, Copy, Debug)]
 pub enum ProcessViewer<'a> {
 	/// The trusted host: every named process.
@@ -2421,7 +2422,7 @@ impl ExecHost {
 			.cloned()
 			.ok_or_else(|| ExecError::ProcessNotFound { name: key.clone() })?;
 		if !viewer.sees(process.owner.as_deref()) {
-			return Err(ExecError::ProcessNotFound { name: key.clone() });
+			return Err(ExecError::ProcessNotFound { name: key });
 		}
 		if process.generation != generation {
 			return Err(ExecError::StaleProcessGeneration {
