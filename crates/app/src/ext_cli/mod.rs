@@ -2,6 +2,7 @@
 pub(crate) mod config;
 mod credential;
 pub(crate) mod service;
+mod workspace;
 
 use std::{
 	collections::BTreeMap,
@@ -129,6 +130,13 @@ enum GrantRefusal {
 		id:   Str,
 		/// The root the operator confirmed.
 		root: PathBuf,
+	},
+	/// The workspace extension is no longer installed under the workspace
+	/// extension root.
+	#[error("extension `{id}` is no longer installed under the workspace extension root")]
+	WorkspaceGone {
+		/// The extension id the operator confirmed.
+		id: Str,
 	},
 }
 
@@ -613,6 +621,12 @@ pub struct ExtGrantArgs {
 	/// Consent without an interactive prompt.
 	#[arg(long)]
 	pub yes:        bool,
+	/// Grant (or with `--revoke`, withdraw) the DATA capabilities of the
+	/// workspace-layer extension `<project>/.omp/extensions/<id>` for this
+	/// workspace (ADR 0049). The record binds the workspace, the manifest and
+	/// the code tree; an edit voids it.
+	#[arg(long, conflicts_with = "credential")]
+	pub workspace:  bool,
 	/// Grant (or with `--revoke`, withdraw) the host-placed credential of this
 	/// provider instead of a control grant (ADR 0075). The extension never sees
 	/// the key; the host adds it at egress.
@@ -2206,6 +2220,8 @@ fn ext_grant(state: &StatePaths, data_dir: &Path, args: ExtGrantArgs) -> miette:
 	};
 	if args.credential.is_some() {
 		credential::grant_with(state, data_dir, &home, &writable_roots, &args, consent)
+	} else if args.workspace {
+		workspace::grant_with(state, data_dir, &home, &writable_roots, &args, consent)
 	} else {
 		grant_with(state, data_dir, &home, &writable_roots, &args, consent)
 	}
@@ -5007,6 +5023,7 @@ mod grant_tests {
 			id: Str::new(id),
 			revoke,
 			yes: true,
+			workspace: false,
 			credential: None,
 			origins: Vec::new(),
 			operations: Vec::new(),
@@ -5454,6 +5471,165 @@ mod grant_tests {
 		let error = run(&f, &args("test.user", false), true).expect_err("refused");
 		assert!(error.to_string().contains("user-layer only"), "{error}");
 		assert_eq!(stored(&f), 0);
+	}
+
+	/// A workspace-layer extension `id` under `<project>/.omp/extensions` whose
+	/// manifest declares `capabilities`, a TOML list body such as
+	/// `"\"env.net\""`.
+	fn workspace_extension(project: &Path, id: &str, capabilities: &str) -> PathBuf {
+		let root = project.join(".omp/extensions").join(id);
+		std::fs::create_dir_all(root.join("src/demo")).expect("workspace extension");
+		std::fs::write(root.join("src/demo/__init__.py"), "# inert\n").expect("entry");
+		std::fs::write(
+			root.join("omp.toml"),
+			format!("id = \"{id}\"\nentry = \"demo\"\ncapabilities = [{capabilities}]\n"),
+		)
+		.expect("manifest");
+		root
+	}
+
+	const DATA_CAPABILITIES: &str = "\"env.net\"";
+
+	fn workspace_args(id: &str, revoke: bool) -> ExtGrantArgs {
+		ExtGrantArgs { workspace: true, ..args(id, revoke) }
+	}
+
+	fn run_workspace(
+		f: &Fixture,
+		project: &Path,
+		grant: &ExtGrantArgs,
+		consent: bool,
+	) -> miette::Result<()> {
+		let state = StatePaths::new(&f.data, project);
+		super::workspace::grant_with(&state, &f.data, &f.home, &[], grant, |_| Ok(consent))
+	}
+
+	/// Admission at `project`, which loads its workspace-layer extensions.
+	fn workspace_admission(
+		f: &Fixture,
+		project: &Path,
+	) -> omp_driver::discovery::native::NativeAdmissionReport {
+		use omp_driver::discovery::native::{
+			NativeAdmissionOptions, NativeControlGrantOptions, NativeLoadMode, SandboxProbe,
+			admit_native_extensions_contained_with_control,
+		};
+		admit_native_extensions_contained_with_control(
+			project,
+			&f.home,
+			NativeAdmissionOptions {
+				explicit_roots:    &[],
+				mode:              NativeLoadMode::Merge,
+				include_workspace: true,
+				setting_overrides: &[],
+				disabled:          &[],
+			},
+			&NativeControlGrantOptions {
+				data_dir:          &f.data,
+				sandbox_mode:      omp_envd::exec_settings::ExecSandboxMode::WorkspaceWrite,
+				writable_roots:    &[],
+				sandbox_available: SandboxProbe::known(true),
+			},
+		)
+	}
+
+	/// The DATA names workspace extension `id` holds at `project`: `None` when
+	/// it is not admitted at all, `Some` of an empty list when it is admitted
+	/// without DATA.
+	fn admitted_workspace_data(f: &Fixture, project: &Path, id: &str) -> Option<Vec<String>> {
+		workspace_admission(f, project)
+			.extensions
+			.into_iter()
+			.find(|extension| extension.spec.key.extension().as_str() == id)
+			.map(|extension| {
+				extension
+					.spec
+					.data_grants
+					.iter()
+					.map(str::to_owned)
+					.collect()
+			})
+	}
+
+	fn env_net() -> Option<Vec<String>> {
+		Some(vec!["env.net".to_owned()])
+	}
+
+	#[test]
+	fn workspace_grant_writes_a_record_admission_accepts() {
+		let f = fixture("test.user");
+		let project = f.project.clone();
+		workspace_extension(&project, "test.data", DATA_CAPABILITIES);
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), Some(Vec::new()));
+		run_workspace(&f, &project, &workspace_args("test.data", false), true).expect("grant");
+		assert_eq!(stored(&f), 1);
+		let record = stored_grants(&f);
+		assert!(record[0].layer == omp_ext::Layer::Workspace, "a workspace-layer record");
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), env_net());
+	}
+
+	/// The record binds the code tree: an edit voids it until the operator
+	/// grants again over the edited tree.
+	#[test]
+	fn an_edit_to_the_workspace_extension_voids_its_grant() {
+		let f = fixture("test.user");
+		let project = f.project.clone();
+		let root = workspace_extension(&project, "test.data", DATA_CAPABILITIES);
+		run_workspace(&f, &project, &workspace_args("test.data", false), true).expect("grant");
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), env_net());
+		std::fs::write(root.join("src/demo/__init__.py"), "# edited\n").expect("edit the code");
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), Some(Vec::new()));
+		run_workspace(&f, &project, &workspace_args("test.data", false), true).expect("regrant");
+		assert_eq!(stored(&f), 1, "the regrant replaces the voided record");
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), env_net());
+	}
+
+	#[test]
+	fn workspace_grant_refuses_a_manifest_without_data() {
+		let f = fixture("test.user");
+		let project = f.project.clone();
+		workspace_extension(&project, "test.data", "\"agents.continuation\"");
+		let error = run_workspace(&f, &project, &workspace_args("test.data", false), true)
+			.expect_err("refused");
+		assert!(error.to_string().contains("declares no DATA capabilities"), "{error}");
+		assert_eq!(stored(&f), 0);
+	}
+
+	#[test]
+	fn workspace_grant_without_consent_writes_nothing() {
+		let f = fixture("test.user");
+		let project = f.project.clone();
+		workspace_extension(&project, "test.data", DATA_CAPABILITIES);
+		let error = run_workspace(&f, &project, &workspace_args("test.data", false), false)
+			.expect_err("no consent");
+		assert!(error.to_string().contains("needs consent"), "{error}");
+		assert_eq!(stored(&f), 0);
+	}
+
+	#[test]
+	fn workspace_grant_refuses_an_extension_installed_only_in_the_user_layer() {
+		let f = fixture("test.user");
+		let project = f.project.clone();
+		let error = run_workspace(&f, &project, &workspace_args("test.user", false), true)
+			.expect_err("refused");
+		assert!(error.to_string().contains("workspace-layer only"), "{error}");
+		assert_eq!(stored(&f), 0);
+	}
+
+	/// A record binds one workspace: an identical extension in another workspace
+	/// is not granted, and revoke withdraws the record it names.
+	#[test]
+	fn workspace_grant_is_bound_to_its_workspace_and_revoke_withdraws_it() {
+		let f = fixture("test.user");
+		let project = f.project.clone();
+		workspace_extension(&project, "test.data", DATA_CAPABILITIES);
+		let other = f.data.parent().expect("tree").join("other-workspace");
+		workspace_extension(&other, "test.data", DATA_CAPABILITIES);
+		run_workspace(&f, &project, &workspace_args("test.data", false), true).expect("grant");
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), env_net());
+		assert_eq!(admitted_workspace_data(&f, &other, "test.data"), Some(Vec::new()));
+		run_workspace(&f, &project, &workspace_args("test.data", true), true).expect("revoke");
+		assert_eq!(stored(&f), 0);
+		assert_eq!(admitted_workspace_data(&f, &project, "test.data"), Some(Vec::new()));
 	}
 
 	/// A grant record the CLI must neither replace nor remove.
