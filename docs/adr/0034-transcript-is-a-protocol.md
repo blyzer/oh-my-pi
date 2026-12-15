@@ -113,7 +113,7 @@ the spec and model-checked first; a counterexample trace is the review artifact.
 
 - Streaming and resize become policy choices with names instead of folklore; a report that "the
   transcript is broken" is answered by pointing at which invariant the request would violate.
-- Rewind cannot erase retired rows; it emits a finalized rewind marker and continues.
+- Rewind cannot erase retired rows; it journals a finalized rewind marker and continues.
 - Committed rows do not reflow on resize; only active and pending content re-renders.
 - A stalled head block delays later finalized output; the fix is timeout/cancellation, never
   premature commit.
@@ -143,7 +143,7 @@ recommendation. The text above already reflects Q1 to Q4; Q5 and Q6 change no AD
 - Q3 (resize): Preserve is the one resize behaviour, hardwired; `cl_resize_policy` stays registered but inert for one release, is removed from prefs, then deleted (code change is a separate task, not this one).
 - Q4 (TSP amendment): the amendment in "Live TSP surfaces" is accepted, scoped to the cell-paint path, and written in both this ADR and ADR 0041.
 - Q5 (`tla_model` as required check): yes, after S0 (PR #908) lands and one week stays green. Record only; the repository setting is changed by the parent, not in this change.
-- Q6 (rewind marker): implement a one-row journaled rewind marker, as a separate PR (plan S8). Built on `feat/adr0034-rewind-marker` (2026-12-15): `transcript.rs` journals one finalized `BlockKind::Rewind` row where a same-session rewind removed turns; a session reset stays silent except a new session, which clears the markers, and a resume into another session records none. Proof: `transcript::tests::rewind_emits_one_finalized_marker_after_the_retained_turns`. The numbered text of criterion 26 is not in this repository; the S8 plan that held it is gone, so the check above is against this ADR's own Q6 and Consequences wording. The TLA+ model does not cover the marker yet.
+- Q6 (rewind marker): implement a one-row journaled rewind marker, as a separate PR (plan S8). Built on `feat/adr0034-rewind-marker` (2026-12-15, head 9e7eceb944, not merged). The interactive in-place rewind (`crates/app/src/chat_control.rs`) calls `omp_chat::project::journal_rewind_marker`, which journals one `Notice` patch (kind `rewind`) at the end of the last retained turn. It is an ordinary session-journal patch, so it replays on reopen; the projection renders it as one finalized `BlockKind::Rewind` row. The earlier observer-local marker in `transcript.rs` was removed because it did not survive reopen. Fork/branch (`chat_control.rs`, `rpc_mode.rs`) and the agent's own checkpoint and tool-tail rewinds (`dispatch.rs`, `loop.rs`) write no marker. Proof: `omp-chat` host test `rewind_marker_is_a_journaled_row_that_replays_after_the_rewind` (`crates/chat/tests/host.rs`). The numbered text of criterion 26 is not in this repository; the S8 plan that held it is gone, so the check above is against this ADR's own Q6 and Consequences wording and is unverified against the original numbering. The TLA+ model does not cover the marker yet.
 
 ## References
 
