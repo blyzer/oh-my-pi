@@ -3,8 +3,8 @@
 //!
 //! S1 holds the finding, verdict and priority types with their parsers. S2 adds
 //! the pure serde types for a review session (ADR 0082): `ReviewSession`,
-//! `Finding`, `ReviewCoverage` and the values they carry. Nothing here does
-//! I/O.
+//! `Finding`, `ReviewCoverage` and the values they carry. S3 adds the
+//! `ReviewEvent` payloads a run journal records. Nothing here does I/O.
 
 use omp_core::{Str, sf};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use serde_json::Value;
 use strum::{Display, EnumString, IntoStaticStr};
 
 mod coverage;
+mod event;
 mod finding;
 mod git;
 mod provenance;
@@ -21,12 +22,16 @@ mod session;
 mod test_support;
 
 pub use coverage::{FileCoverage, FileCoverageStatus, IncompleteReason, ReviewCoverage};
+pub use event::{
+	CoverageRecorded, DispositionDecided, FindingRecorded, FindingTransitioned, ReviewBinding,
+	ReviewEvent, SessionClosed, SessionOpened, SessionOutcome,
+};
 pub use finding::{
 	Finding, FindingCategory, FindingFingerprint, FindingId, FindingPublication, FindingState,
 	RejectionReason, RejectionReasonError, StateSetter,
 };
-pub use git::{ReviewTarget, Revision, RevisionError};
-pub use provenance::ReviewSource;
+pub use git::{ReviewTarget, Revision, RevisionError, TargetRef};
+pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;
 pub use session::{ReviewDecision, ReviewDisposition, ReviewSession, ReviewSessionId};
 

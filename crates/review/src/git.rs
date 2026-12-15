@@ -1,5 +1,7 @@
 //! Resolved revisions and the git ref range a review targets.
 
+use std::sync::Arc;
+
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -97,6 +99,35 @@ impl ReviewTarget {
 		match self {
 			Self::RefRange { base, head } => (base, head),
 		}
+	}
+}
+
+/// A shared, immutable handle to a [`ReviewTarget`].
+///
+/// A finding records the range it was raised on and every journal record clones
+/// the finding, so the two-revision range is held once behind an `Arc`. The
+/// handle is one pointer wide, a clone is a reference-count bump, and equality
+/// and hashing forward to the target. It serializes as the target itself, so
+/// the wire form is the one `ReviewTarget` already has.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TargetRef(Arc<ReviewTarget>);
+
+impl TargetRef {
+	/// Holds `target` behind a shared handle.
+	pub fn new(target: ReviewTarget) -> Self {
+		Self(Arc::new(target))
+	}
+
+	/// Borrows the target the handle holds.
+	pub fn as_target(&self) -> &ReviewTarget {
+		&self.0
+	}
+}
+
+impl From<ReviewTarget> for TargetRef {
+	fn from(target: ReviewTarget) -> Self {
+		Self::new(target)
 	}
 }
 

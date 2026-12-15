@@ -405,7 +405,7 @@ fn phases_of(records: &[RunRecord]) -> Vec<PhaseView> {
 				attempt(&mut phases, &uncertain.phase, uncertain.attempt).uncertain =
 					Some(uncertain.clone());
 			},
-			RunRecord::Start(_) | RunRecord::Halt(_) | RunRecord::Done(_) => {},
+			RunRecord::Start(_) | RunRecord::Halt(_) | RunRecord::Done(_) | RunRecord::Review(_) => {},
 		}
 	}
 	phases
@@ -543,6 +543,9 @@ impl Resolve for AdwResolver {
 #[cfg(test)]
 mod tests {
 	use omp_journal::runlog::{EffectKey, InputVersion, RunDone, RunHalt};
+	use omp_review::{
+		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
+	};
 
 	use super::*;
 
@@ -584,6 +587,16 @@ mod tests {
 			verdict: None,
 			independent: None,
 		})
+	}
+
+	/// A review decision record, the kind a review session writes.
+	fn review_record() -> RunRecord {
+		let revision = Revision::parse(&"c".repeat(40)).expect("revision");
+		RunRecord::Review(ReviewEvent::DispositionDecided(DispositionDecided {
+			session:  ReviewSessionId::from("S-1"),
+			binding:  ReviewBinding { baseline: revision.clone(), candidate: revision },
+			decision: ReviewDecision::Accept,
+		}))
 	}
 
 	fn write_run(dir: &Path, run: &str, workflow: &str, created: &str, records: &[RunRecord]) {
@@ -654,6 +667,30 @@ mod tests {
 		assert_eq!(entries.entries.len(), 4);
 		let completions = resolver.complete("01BB", 5).await.unwrap();
 		assert_eq!(completions[0].value.as_str(), "adw://01BBBBBBBBBBBBBBBBBBBBBBBB");
+	}
+
+	/// A review record is listed with its run and takes no part in the phase
+	/// fold, so a run whose last record is one reads as in progress (ADR 0082
+	/// S3).
+	#[tokio::test]
+	async fn the_adw_resolver_lists_review_records() {
+		let temp = tempfile::tempdir().unwrap();
+		write_run(temp.path(), "01EEEEEEEEEEEEEEEEEEEEEEEE", "ship", "2026-01-04T00:00:00Z", &[
+			dispatch("build", 1),
+			review_record(),
+			settle("build", 1, SettleStatus::Accepted, ""),
+			review_record(),
+		]);
+		let resolver = AdwResolver::new(temp.path().to_path_buf());
+
+		let listing = read(&resolver, "runs").await.unwrap();
+		assert!(listing.contains("adw://01EEEEEEEEEEEEEEEEEEEEEEEE"), "{listing}");
+		assert!(listing.contains("outcome: in progress"), "{listing}");
+
+		let detail = read(&resolver, "01EEEEEEEEEEEEEEEEEEEEEEEE").await.unwrap();
+		assert!(detail.contains("### build"), "{detail}");
+		assert!(!detail.contains("### review"), "{detail}");
+		assert!(detail.contains("In progress: no halt or done record yet."), "{detail}");
 	}
 
 	#[tokio::test]
