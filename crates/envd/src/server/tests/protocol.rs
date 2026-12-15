@@ -975,6 +975,28 @@ async fn test_connection_scoped_with(
 	credential_grants: omp_ext::credential_grant::CredentialGrants,
 ) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
 {
+	test_connection_with_scopes(
+		capabilities,
+		with_dap,
+		policy_host,
+		authority_host,
+		extension_policy,
+		credential_grants,
+		omp_ext::scope::ScopeGrants::default(),
+	)
+	.await
+}
+
+async fn test_connection_with_scopes(
+	capabilities: &[&str],
+	with_dap: bool,
+	policy_host: HostKey,
+	authority_host: HostKey,
+	extension_policy: bool,
+	credential_grants: omp_ext::credential_grant::CredentialGrants,
+	scopes: omp_ext::scope::ScopeGrants,
+) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
+{
 	let root = tempfile::tempdir().expect("workspace");
 	let state = tempfile::tempdir().expect("state");
 	let workspace = WorkspaceHost::open(root.path()).expect("workspace host");
@@ -1107,7 +1129,8 @@ async fn test_connection_scoped_with(
 	} else {
 		ConnectionPolicy::external(None)
 	}
-	.with_credential_grants(credential_grants);
+	.with_credential_grants(credential_grants)
+	.with_scopes(scopes);
 	let (requests, request_rx) = flume::bounded(16);
 	let (responses, response_rx) = flume::bounded(16);
 	tokio::spawn(async move {
@@ -1478,6 +1501,167 @@ async fn extension_policy_rejects_unscoped_data() {
 		Some(server_frame::Body::Error(pb::ProtocolError { code, .. }))
 			if code == pb::ProtocolErrorCode::Uncommitted as i32
 	));
+}
+
+/// An `env.exec` scope naming exactly `programs`, as native admission builds
+/// it.
+fn exec_scope(programs: &[&str]) -> omp_ext::scope::ScopeGrants {
+	let mut declared = omp_ext::scope::DeclaredCapabilities::default();
+	let capabilities = [omp_core::Str::new("env.exec")];
+	let table = std::collections::BTreeMap::from([(
+		omp_core::Str::new("env.exec"),
+		programs
+			.iter()
+			.map(|program| omp_core::Str::new(*program))
+			.collect::<Vec<_>>(),
+	)]);
+	declared
+		.declare(&capabilities, &table)
+		.expect("the scope is a valid env.exec declaration");
+	omp_ext::scope::ScopeGrants::from_declared(&declared)
+}
+
+/// A connection whose manifest scopes `env.exec` to `programs`.
+async fn exec_scoped_connection(
+	programs: &[&str],
+) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
+{
+	let host = HostKey::new("workspace", "trusted", "extension-exec");
+	test_connection_with_scopes(
+		&["env.exec"],
+		false,
+		host.clone(),
+		host,
+		true,
+		omp_ext::credential_grant::CredentialGrants::default(),
+		exec_scope(programs),
+	)
+	.await
+}
+
+/// A frame carrying the invocation the test connection authorizes, so the
+/// environment gate sees an authorized `env.exec` request.
+fn invocation_frame(request_id: u64, body: client_frame::Body) -> pb::ClientFrame {
+	pb::ClientFrame {
+		request_id,
+		body: Some(body),
+		scope: Some(pb::InvocationScope {
+			invocation_id: "test-invocation".to_owned(),
+			effect_token: Bytes::from_static(b"test-effect-token"),
+			host_generation: 1,
+			session_generation: 1,
+			..Default::default()
+		}),
+		props: Default::default(),
+	}
+}
+
+/// ADR 0076 S2: a scoped `env.exec` host opens only a default session. A
+/// session environment or shell profile is refused at the dispatch gate, and
+/// the default open still succeeds, so the refusal is the only difference.
+#[tokio::test]
+async fn exec_scope_refuses_a_session_environment_or_profile_and_opens_the_default() {
+	let (requests, responses, root, _state) = exec_scoped_connection(&["echo"]).await;
+	let cwd_uri = Url::from_directory_path(root.path())
+		.expect("workspace URI")
+		.to_string();
+	let refused = [
+		pb::OpenSessionRequest {
+			cwd_uri: cwd_uri.clone(),
+			env_delta: Some(env_pb::EnvironmentDelta {
+				set: std::collections::BTreeMap::from([(
+					"PATH".to_owned(),
+					"/tmp/elsewhere".to_owned(),
+				)]),
+				..Default::default()
+			}),
+			..Default::default()
+		},
+		pb::OpenSessionRequest {
+			cwd_uri: cwd_uri.clone(),
+			shell_profile: Some(env_pb::ShellProfileInput {
+				profile: "bash".to_owned(),
+				..Default::default()
+			}),
+			..Default::default()
+		},
+	];
+	for (request_id, open) in (1..).zip(refused) {
+		requests
+			.send_async(invocation_frame(request_id, client_frame::Body::OpenSession(open)))
+			.await
+			.expect("send refused open");
+		let frame = responses.recv_async().await.expect("refusal");
+		assert_eq!(frame.request_id, request_id);
+		let Some(server_frame::Body::Error(error)) = &frame.body else {
+			panic!("refused open was not an error: {frame:?}");
+		};
+		assert_eq!(error.code, pb::ProtocolErrorCode::PermissionDenied as i32);
+		assert!(error.message.contains("under a scoped env.exec grant"), "{}", error.message);
+	}
+	requests
+		.send_async(invocation_frame(
+			3,
+			client_frame::Body::OpenSession(pb::OpenSessionRequest { cwd_uri, ..Default::default() }),
+		))
+		.await
+		.expect("send default open");
+	let frame = responses.recv_async().await.expect("default session");
+	let Some(server_frame::Body::SessionOpened(_)) = &frame.body else {
+		panic!("default open did not open a session: {frame:?}");
+	};
+}
+
+/// ADR 0076 S2: the `Exec` gate admits one direct invocation of a granted
+/// program. A chained or foreign script is refused, and a direct call of the
+/// granted program starts.
+#[tokio::test]
+async fn exec_scope_admits_only_a_direct_invocation_of_a_granted_program() {
+	let (requests, responses, root, _state) = exec_scoped_connection(&["echo"]).await;
+	let cwd_uri = Url::from_directory_path(root.path())
+		.expect("workspace URI")
+		.to_string();
+	requests
+		.send_async(invocation_frame(
+			1,
+			client_frame::Body::OpenSession(pb::OpenSessionRequest { cwd_uri, ..Default::default() }),
+		))
+		.await
+		.expect("send open");
+	let opened = responses.recv_async().await.expect("session frame");
+	let Some(server_frame::Body::SessionOpened(opened)) = &opened.body else {
+		panic!("session did not open: {opened:?}");
+	};
+	let session = opened.session.clone();
+	let exec = |text: &str| {
+		client_frame::Body::Exec(pb::ExecRequest {
+			session: session.clone(),
+			source: Some(pb::Script { text: text.to_owned(), ..Default::default() }),
+			..Default::default()
+		})
+	};
+	for (request_id, text) in [(2, "npm install"), (3, "echo granted; rm -f x")] {
+		requests
+			.send_async(invocation_frame(request_id, exec(text)))
+			.await
+			.expect("send refused exec");
+		let frame = responses.recv_async().await.expect("refusal");
+		assert_eq!(frame.request_id, request_id);
+		let Some(server_frame::Body::Error(error)) = &frame.body else {
+			panic!("{text:?} was not refused: {frame:?}");
+		};
+		assert_eq!(error.code, pb::ProtocolErrorCode::PermissionDenied as i32);
+		assert!(error.message.contains("not a direct invocation"), "{}", error.message);
+	}
+	requests
+		.send_async(invocation_frame(4, exec("echo granted")))
+		.await
+		.expect("send direct call");
+	let frame = responses.recv_async().await.expect("direct call");
+	assert_eq!(frame.request_id, 4);
+	let Some(server_frame::Body::ExecStarted(_)) = &frame.body else {
+		panic!("direct call did not start: {frame:?}");
+	};
 }
 
 #[tokio::test]
