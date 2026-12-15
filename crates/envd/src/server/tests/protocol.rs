@@ -2889,7 +2889,7 @@ async fn idle_wait_stays_open_while_a_persistent_process_lives() {
 				..Default::default()
 			}),
 			..Default::default()
-		})
+		}, None)
 		.await
 		.expect("start persistent process");
 	let (_env_tx, env_rx) = watch::channel(0);

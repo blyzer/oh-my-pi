@@ -79,6 +79,9 @@ pub struct ShutdownAcknowledgement {
 /// Durable metadata for one named process generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcessRecord {
+	/// Owner that started this generation; `None` for a trusted-host process.
+	#[serde(default)]
+	pub owner: Option<Str>,
 	/// User-visible unique process name.
 	pub name:        Str,
 	/// Protobuf-encoded process specification used for restart and recovery.
@@ -383,6 +386,7 @@ mod tests {
 	fn record(name: &str, phase: ProcessPhase, started: u64, recent: u64) -> ProcessRecord {
 		ProcessRecord {
 			name: Str::from(name),
+			owner: None,
 			spec_wire: Vec::new(),
 			ready_wire: Vec::new(),
 			status_wire: vec![0x08, 0x01],
@@ -407,6 +411,19 @@ mod tests {
 			started_order: started,
 			recent_order: recent,
 		}
+	}
+
+	#[test]
+	fn owner_round_trips_and_is_absent_from_older_records() {
+		let mut owned = record("owned", ProcessPhase::Running, 1, 0);
+		owned.owner = Some(Str::from("extension:workspace:trusted:alpha"));
+		let back: ProcessRecord =
+			serde_json::from_str(&serde_json::to_string(&owned).unwrap()).unwrap();
+		assert_eq!(back.owner, owned.owner);
+		let mut older = serde_json::to_value(&owned).unwrap();
+		older.as_object_mut().unwrap().remove("owner");
+		let older: ProcessRecord = serde_json::from_value(older).unwrap();
+		assert_eq!(older.owner, None);
 	}
 
 	#[test]

@@ -375,7 +375,7 @@ impl ShellRun for HostShellRun {
 		future::ready(
 			self
 				.host
-				.detach_exec(self.run.id(), &name)
+				.detach_exec(self.run.id(), &name, None)
 				.map(named_process)
 				.map_err(|error| resource_fault("detach_running", error)),
 		)
@@ -507,7 +507,7 @@ impl ShellExec for ShellExecHost {
 		};
 		let started = self
 			.host
-			.start_admitted_process(start, tools::invocation_builtins())
+			.start_admitted_process(start, tools::invocation_builtins(), None)
 			.await
 			.map_err(|error| resource_fault("detach", error))?;
 		Ok(named_process(started))

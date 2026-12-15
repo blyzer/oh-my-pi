@@ -213,6 +213,28 @@ pub struct ProcessAttachment {
 	pub events:   Receiver<ProcessEvent>,
 }
 
+/// Which named processes a caller may see and control. The trusted host
+/// connection sees the whole table; an extension host connection sees only
+/// the processes recorded under its own owner. A foreign process is reported
+/// as not found, so its existence stays hidden.
+#[derive(Clone, Copy, Debug)]
+pub enum ProcessViewer<'a> {
+	/// The trusted host: every named process.
+	Host,
+	/// An extension host: processes recorded under this owner only.
+	Owner(&'a str),
+}
+
+impl ProcessViewer<'_> {
+	/// Whether a process recorded under `owner` is visible to this viewer.
+	fn sees(self, owner: Option<&str>) -> bool {
+		match self {
+			Self::Host => true,
+			Self::Owner(viewer) => owner == Some(viewer),
+		}
+	}
+}
+
 /// Host for persistent shell sessions and named processes.
 #[derive(Clone)]
 pub struct ExecHost {
@@ -272,6 +294,8 @@ struct SessionHandle {
 }
 
 struct NamedProcess {
+	/// Owner that started this generation; `None` for a trusted-host process.
+	owner: Option<Str>,
 	host:            Weak<HostInner>,
 	name:            Str,
 	generation:      u64,
@@ -1273,8 +1297,12 @@ impl ExecHost {
 	}
 
 	/// Starts a persistent named process and waits for every readiness probe.
-	pub async fn start_process(&self, request: StartProcess) -> Result<ProcessStarted, ExecError> {
-		self.start_admitted_process(request, None).await
+	pub async fn start_process(
+		&self,
+		request: StartProcess,
+		owner: Option<Str>,
+	) -> Result<ProcessStarted, ExecError> {
+		self.start_admitted_process(request, None, owner).await
 	}
 
 	/// Starts a named process whose script admission analysed under
@@ -1283,6 +1311,7 @@ impl ExecHost {
 		&self,
 		request: StartProcess,
 		admitted_builtins: Option<Arc<[Str]>>,
+		owner: Option<Str>,
 	) -> Result<ProcessStarted, ExecError> {
 		let timeout = request
 			.spec
@@ -1291,7 +1320,7 @@ impl ExecHost {
 			.filter(|timeout| *timeout != 0)
 			.map(Duration::from_millis);
 		self
-			.start_process_with_timeout(request, timeout, admitted_builtins)
+			.start_process_with_timeout(request, timeout, admitted_builtins, owner)
 			.await
 	}
 
@@ -1300,9 +1329,10 @@ impl ExecHost {
 		request: StartProcess,
 		timeout: Option<Duration>,
 		admitted_builtins: Option<Arc<[Str]>>,
+		owner: Option<Str>,
 	) -> Result<ProcessStarted, ExecError> {
 		let name = Str::from(request.name);
-		let (_reservation, generation) = self.reserve_process(name.clone())?;
+		let (_reservation, generation) = self.reserve_process(name.clone(), owner.clone())?;
 		let ready = request.ready;
 		let spec = request
 			.spec
@@ -1318,11 +1348,11 @@ impl ExecHost {
 		}
 		if spec.detached {
 			self
-				.launch_detached(name, spec, ready, generation, None, timeout, admitted_builtins)
+				.launch_detached(name, spec, ready, generation, owner, None, timeout, admitted_builtins)
 				.await
 		} else {
 			self
-				.launch_attached(name, spec, ready, generation, None, timeout, admitted_builtins)
+				.launch_attached(name, spec, ready, generation, owner, None, timeout, admitted_builtins)
 				.await
 		}
 	}
@@ -1333,6 +1363,7 @@ impl ExecHost {
 		spec: ProcessSpec,
 		ready: Vec<ReadyProbe>,
 		generation: u64,
+		owner: Option<Str>,
 		recovered: Option<&ProcessRecord>,
 		timeout: Option<Duration>,
 		admitted_builtins: Option<Arc<[Str]>>,
@@ -1399,6 +1430,7 @@ impl ExecHost {
 			host: Arc::downgrade(&self.inner),
 			name: name.clone(),
 			generation,
+			owner,
 			control: run.control.clone(),
 			stream: Mutex::new(ProcessStreamState {
 				info:        ProcessInfo {
@@ -1495,6 +1527,7 @@ impl ExecHost {
 		mut spec: ProcessSpec,
 		ready: Vec<ReadyProbe>,
 		generation: u64,
+		owner: Option<Str>,
 		recovered: Option<&ProcessRecord>,
 		timeout: Option<Duration>,
 		admitted_builtins: Option<Arc<[Str]>>,
@@ -1604,6 +1637,7 @@ impl ExecHost {
 			host: Arc::downgrade(&self.inner),
 			name: name.clone(),
 			generation,
+			owner,
 			control,
 			stream: Mutex::new(ProcessStreamState {
 				info:        ProcessInfo {
@@ -1733,6 +1767,7 @@ impl ExecHost {
 		};
 		let record = ProcessRecord {
 			name: process.name.clone(),
+			owner: process.owner.clone(),
 			spec_wire: process.spec.encode_to_vec(),
 			ready_wire: process
 				.ready
@@ -1844,6 +1879,7 @@ impl ExecHost {
 			let process = Arc::new(NamedProcess {
 				host: Arc::downgrade(&self.inner),
 				name: record.name.clone(),
+				owner: record.owner.clone(),
 				generation: record.generation,
 				control,
 				stream: Mutex::new(ProcessStreamState {
@@ -1938,11 +1974,11 @@ impl ExecHost {
 			let generation = record.generation.saturating_add(1);
 			let launched = if record.detached {
 				host
-					.launch_detached(name, spec, ready, generation, Some(&record), timeout, None)
+					.launch_detached(name, spec, ready, generation, record.owner.clone(), Some(&record), timeout, None)
 					.await
 			} else {
 				host
-					.launch_attached(name, spec, ready, generation, Some(&record), timeout, None)
+					.launch_attached(name, spec, ready, generation, record.owner.clone(), Some(&record), timeout, None)
 					.await
 			};
 			if launched.is_err() {
@@ -1992,9 +2028,14 @@ impl ExecHost {
 	/// The existing process groups, input handles, execution identifier, and
 	/// output sequencer are preserved. Dropping the foreground [`ExecRun`] after
 	/// this succeeds no longer requests process-tree cancellation.
-	pub fn detach_exec(&self, exec: &[u8], name: &str) -> Result<ProcessStarted, ExecError> {
+	pub fn detach_exec(
+		&self,
+		exec: &[u8],
+		name: &str,
+		owner: Option<Str>,
+	) -> Result<ProcessStarted, ExecError> {
 		let name = Str::from(name);
-		let (_reservation, generation) = self.reserve_process(name.clone())?;
+		let (_reservation, generation) = self.reserve_process(name.clone(), owner.clone())?;
 		let control = self.run(exec)?;
 		let events = control.events.upgrade().ok_or(ExecError::RunNotFound)?;
 		let mut retained = control.retained.lock();
@@ -2017,6 +2058,7 @@ impl ExecHost {
 			host: Arc::downgrade(&self.inner),
 			name: name.clone(),
 			generation,
+			owner,
 			control: control.clone(),
 			stream: Mutex::new(ProcessStreamState {
 				info:        ProcessInfo {
@@ -2072,11 +2114,15 @@ impl ExecHost {
 	}
 
 	/// Returns one exact retained process generation.
-	pub fn get_process(&self, request: &GetProcess) -> Result<ProcessInfo, ExecError> {
+	pub fn get_process(
+		&self,
+		request: &GetProcess,
+		viewer: ProcessViewer<'_>,
+	) -> Result<ProcessInfo, ExecError> {
 		if request.wire_revision != omp_proto::SCHEMA_REV {
 			return Err(ExecError::WireRevision);
 		}
-		let process = self.named_process(&request.name, request.generation)?;
+		let process = self.named_process(&request.name, request.generation, viewer)?;
 		let info = process.stream.lock().info.clone();
 		Ok(info)
 	}
@@ -2086,12 +2132,13 @@ impl ExecHost {
 	pub async fn restart_process(
 		&self,
 		request: RestartProcess,
+		viewer: ProcessViewer<'_>,
 	) -> Result<ProcessStarted, ExecError> {
 		if request.wire_revision != omp_proto::SCHEMA_REV {
 			return Err(ExecError::WireRevision);
 		}
 		let (_reservation, process) =
-			self.reserve_process_generation(&request.name, request.generation)?;
+			self.reserve_process_generation(&request.name, request.generation, viewer)?;
 		process.stopping.store(true, Ordering::Release);
 		let record = self.persisted_record(&process.name);
 		let spec = process.spec.clone();
@@ -2110,6 +2157,7 @@ impl ExecHost {
 					spec,
 					ready,
 					generation,
+					process.owner.clone(),
 					record.as_ref(),
 					timeout,
 					None,
@@ -2122,6 +2170,7 @@ impl ExecHost {
 					spec,
 					ready,
 					generation,
+					process.owner.clone(),
 					record.as_ref(),
 					timeout,
 					None,
@@ -2154,7 +2203,7 @@ impl ExecHost {
 
 	/// Lists active processes oldest-to-newest followed by at most ten newest
 	/// terminal records.
-	pub fn list_processes(&self) -> ProcessList {
+	pub fn list_processes(&self, viewer: ProcessViewer<'_>) -> ProcessList {
 		let snapshot = self
 			.inner
 			.persistence
@@ -2166,6 +2215,12 @@ impl ExecHost {
 			snapshot
 				.ordered_records()
 				.into_iter()
+				.filter(|record| {
+					let owner = live
+						.get(&record.name)
+						.map_or(record.owner.as_deref(), |process| process.owner.as_deref());
+					viewer.sees(owner)
+				})
 				.map(|record| {
 					live.get(&record.name).map_or_else(
 						|| process_info_from_record(record),
@@ -2176,6 +2231,7 @@ impl ExecHost {
 		} else {
 			live
 				.values()
+				.filter(|process| viewer.sees(process.owner.as_deref()))
 				.map(|process| process.stream.lock().info.clone())
 				.collect()
 		};
@@ -2186,8 +2242,12 @@ impl ExecHost {
 	}
 
 	/// Attaches to buffered and future named-process output.
-	pub fn attach_output(&self, request: &AttachOutput) -> Result<ProcessAttachment, ExecError> {
-		let process = self.named_process(&request.name, request.generation)?;
+	pub fn attach_output(
+		&self,
+		request: &AttachOutput,
+		viewer: ProcessViewer<'_>,
+	) -> Result<ProcessAttachment, ExecError> {
+		let process = self.named_process(&request.name, request.generation, viewer)?;
 		let (tx, events) = flume::unbounded();
 		let mut stream = process.stream.lock();
 		let max_bytes = if request.max_bytes == 0 {
@@ -2241,8 +2301,9 @@ impl ExecHost {
 		name: &str,
 		generation: u64,
 		data: Option<&[u8]>,
+		viewer: ProcessViewer<'_>,
 	) -> Result<ProcessCommandAccepted, ExecError> {
-		let process = self.named_process(name, generation)?;
+		let process = self.named_process(name, generation, viewer)?;
 		write_input(&process.control, data)?;
 		Ok(ProcessCommandAccepted {
 			name: name.to_owned(),
@@ -2258,8 +2319,9 @@ impl ExecHost {
 		name: &str,
 		generation: u64,
 		signal: &str,
+		viewer: ProcessViewer<'_>,
 	) -> Result<ProcessCommandAccepted, ExecError> {
-		let process = self.named_process(name, generation)?;
+		let process = self.named_process(name, generation, viewer)?;
 		if process.control.finished.load(Ordering::Acquire) {
 			return Err(ExecError::RunNotFound);
 		}
@@ -2279,8 +2341,9 @@ impl ExecHost {
 		name: &str,
 		generation: u64,
 		grace: Duration,
+		viewer: ProcessViewer<'_>,
 	) -> Result<ProcessCommandAccepted, ExecError> {
-		let process = self.named_process(name, generation)?;
+		let process = self.named_process(name, generation, viewer)?;
 		process.stopping.store(true, Ordering::Release);
 		process.control.cancel(grace);
 		Ok(ProcessCommandAccepted {
@@ -2325,7 +2388,12 @@ impl ExecHost {
 		summary
 	}
 
-	fn named_process(&self, name: &str, generation: u64) -> Result<Arc<NamedProcess>, ExecError> {
+	fn named_process(
+		&self,
+		name: &str,
+		generation: u64,
+		viewer: ProcessViewer<'_>,
+	) -> Result<Arc<NamedProcess>, ExecError> {
 		let key = Str::from(name);
 		let process = self
 			.inner
@@ -2334,6 +2402,9 @@ impl ExecHost {
 			.get(&key)
 			.cloned()
 			.ok_or_else(|| ExecError::ProcessNotFound { name: key.clone() })?;
+		if !viewer.sees(process.owner.as_deref()) {
+			return Err(ExecError::ProcessNotFound { name: key.clone() });
+		}
 		if process.generation != generation {
 			return Err(ExecError::StaleProcessGeneration {
 				name:      key,
@@ -2354,7 +2425,11 @@ impl ExecHost {
 			.ok_or(ExecError::RunNotFound)
 	}
 
-	fn reserve_process(&self, name: Str) -> Result<(ProcessReservation, u64), ExecError> {
+	fn reserve_process(
+		&self,
+		name: Str,
+		owner: Option<Str>,
+	) -> Result<(ProcessReservation, u64), ExecError> {
 		if name.is_empty()
 			|| name.len() > 48
 			|| !name
@@ -2367,10 +2442,18 @@ impl ExecHost {
 		if !self.inner.starting.lock().insert(name.clone()) {
 			return Err(ExecError::ProcessExists { name });
 		}
-		let retained_generation = self
-			.persisted_record(&name)
-			.map_or(0, |record| record.generation);
-		let generation = if let Some(process) = self.inner.processes.lock().get(&name).cloned() {
+		let retained = self.persisted_record(&name);
+		let live = self.inner.processes.lock().get(&name).cloned();
+		let held_by_other = match live.as_ref() {
+			Some(process) => process.owner != owner,
+			None => retained.as_ref().is_some_and(|record| record.owner != owner),
+		};
+		if held_by_other {
+			self.inner.starting.lock().remove(&name);
+			return Err(ExecError::ProcessExists { name });
+		}
+		let retained_generation = retained.as_ref().map_or(0, |record| record.generation);
+		let generation = if let Some(process) = live {
 			if !process_state_is_terminal(process.stream.lock().info.state) {
 				self.inner.starting.lock().remove(&name);
 				return Err(ExecError::ProcessExists { name });
@@ -2389,8 +2472,18 @@ impl ExecHost {
 		&self,
 		name: &str,
 		generation: u64,
+		viewer: ProcessViewer<'_>,
 	) -> Result<(ProcessReservation, Arc<NamedProcess>), ExecError> {
 		let name = Str::from(name);
+		let visible = self
+			.inner
+			.processes
+			.lock()
+			.get(&name)
+			.is_none_or(|process| viewer.sees(process.owner.as_deref()));
+		if !visible {
+			return Err(ExecError::ProcessNotFound { name });
+		}
 		if !self.inner.starting.lock().insert(name.clone()) {
 			return Err(ExecError::ProcessExists { name });
 		}
@@ -3733,6 +3826,7 @@ fn settle_named_process(
 		return;
 	};
 	let record = host.persisted_record(&process.name);
+	let owner = process.owner.clone();
 	let spec = process.spec.clone();
 	let ready = process.ready.to_vec();
 	let name = process.name.clone();
@@ -3745,7 +3839,7 @@ fn settle_named_process(
 			host.clear_restart_pending(&process);
 			return;
 		}
-		let Ok((_reservation, current)) = host.reserve_process_generation(&name, process.generation)
+		let Ok((_reservation, current)) = host.reserve_process_generation(&name, process.generation, ProcessViewer::Host)
 		else {
 			host.clear_restart_pending(&process);
 			return;
@@ -3756,11 +3850,11 @@ fn settle_named_process(
 		}
 		let launched = if detached {
 			host
-				.launch_detached(name, spec, ready, generation, record.as_ref(), timeout, None)
+				.launch_detached(name, spec, ready, generation, owner.clone(), record.as_ref(), timeout, None)
 				.await
 		} else {
 			host
-				.launch_attached(name, spec, ready, generation, record.as_ref(), timeout, None)
+				.launch_attached(name, spec, ready, generation, owner.clone(), record.as_ref(), timeout, None)
 				.await
 		};
 		if launched.is_err() {
@@ -6122,7 +6216,7 @@ mod tests {
 		}
 		let host = host_with_chmod();
 		let _ = host
-			.start_admitted_process(request, Some(Arc::from([])))
+			.start_admitted_process(request, Some(Arc::from([])), None)
 			.await;
 		let built = DETACHED_BUILTINS
 			.lock()
@@ -6141,7 +6235,7 @@ mod tests {
 		let request = process_request("admitted-attached", root.path(), "true");
 		let host = host_with_chmod();
 		let error = host
-			.start_admitted_process(request, Some(Arc::from([])))
+			.start_admitted_process(request, Some(Arc::from([])), None)
 			.await
 			.expect_err("an attached process admitted without chmod ran in a chmod shell");
 		assert!(matches!(error, ExecError::StaleSessionBuiltins), "{error:?}");
@@ -6175,11 +6269,11 @@ mod tests {
 				panic!("a shell call ran under the host's set");
 			};
 			assert!(matches!(error, ExecError::InvocationBuiltinsMissing), "{error:?}");
-			let Err(error) = host.start_admitted_process(detached, None).await else {
+			let Err(error) = host.start_admitted_process(detached, None, None).await else {
 				panic!("a detached process ran under the host's set");
 			};
 			assert!(matches!(error, ExecError::InvocationBuiltinsMissing), "{error:?}");
-			let Err(error) = host.start_admitted_process(attached, None).await else {
+			let Err(error) = host.start_admitted_process(attached, None, None).await else {
 				panic!("an attached process ran under the host's set");
 			};
 			assert!(matches!(error, ExecError::InvocationBuiltinsMissing), "{error:?}");
@@ -6836,7 +6930,7 @@ mod tests {
 						generation,
 						wire_revision: omp_proto::SCHEMA_REV,
 						props: Default::default(),
-					})
+					}, ProcessViewer::Host)
 					.unwrap();
 				if process_state_is_terminal(info.state) {
 					return info;
@@ -6846,6 +6940,120 @@ mod tests {
 		})
 		.await
 		.expect("named process should settle")
+	}
+
+	#[tokio::test]
+	async fn foreign_owner_cannot_see_or_control_another_owners_process() {
+		let root = tempfile::tempdir().expect("workspace");
+		let host = ExecHost::new();
+		let alpha = "extension:alpha";
+		let beta = ProcessViewer::Owner("extension:beta");
+		let owner = ProcessViewer::Owner(alpha);
+		let started = host
+			.start_process(
+				process_request("owned-by-alpha", root.path(), "sleep 30"),
+				Some(Str::from(alpha)),
+			)
+			.await
+			.expect("alpha starts its process");
+		let get = GetProcess {
+			name: started.name.clone(),
+			generation: started.generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			props: Default::default(),
+		};
+		assert!(matches!(host.get_process(&get, beta), Err(ExecError::ProcessNotFound { .. })));
+		assert!(host.get_process(&get, owner).is_ok());
+		assert!(host.get_process(&get, ProcessViewer::Host).is_ok());
+		assert!(matches!(
+			host.signal_process(&started.name, started.generation, "TERM", beta),
+			Err(ExecError::ProcessNotFound { .. })
+		));
+		assert!(matches!(
+			host.stop_process(&started.name, started.generation, Duration::ZERO, beta),
+			Err(ExecError::ProcessNotFound { .. })
+		));
+		assert!(matches!(
+			host.send_process_input(&started.name, started.generation, Some(&b"x"[..]), beta),
+			Err(ExecError::ProcessNotFound { .. })
+		));
+		let attach = AttachOutput {
+			name: started.name.clone(),
+			generation: started.generation,
+			max_bytes: 1024,
+			..Default::default()
+		};
+		assert!(matches!(host.attach_output(&attach, beta), Err(ExecError::ProcessNotFound { .. })));
+		let restart = RestartProcess {
+			name: started.name.clone(),
+			generation: started.generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			props: Default::default(),
+		};
+		assert!(matches!(
+			host.restart_process(restart, beta).await,
+			Err(ExecError::ProcessNotFound { .. })
+		));
+		let listed = |viewer: ProcessViewer<'_>| {
+			host
+				.list_processes(viewer)
+				.processes
+				.iter()
+				.any(|info| info.name == started.name)
+		};
+		assert!(!listed(beta));
+		assert!(listed(owner));
+		assert!(listed(ProcessViewer::Host));
+		assert!(matches!(
+			host
+				.start_process(
+					process_request(&started.name, root.path(), "printf again"),
+					Some(Str::from("extension:beta")),
+				)
+				.await,
+			Err(ExecError::ProcessExists { .. })
+		));
+		assert!(host.get_process(&get, owner).is_ok(), "a refused start leaves the owner's generation");
+		host
+			.stop_process(&started.name, started.generation, Duration::ZERO, owner)
+			.expect("owner stops its process");
+	}
+
+	#[tokio::test]
+	async fn restart_carries_the_owner_forward() {
+		let root = tempfile::tempdir().expect("workspace");
+		let host = ExecHost::new();
+		let alpha = ProcessViewer::Owner("extension:alpha");
+		let beta = ProcessViewer::Owner("extension:beta");
+		let started = host
+			.start_process(
+				process_request("restart-owned", root.path(), "printf once"),
+				Some(Str::from("extension:alpha")),
+			)
+			.await
+			.expect("alpha starts its process");
+		wait_for_terminal(&host, &started.name, started.generation).await;
+		let restarted = host
+			.restart_process(
+				RestartProcess {
+					name: started.name.clone(),
+					generation: started.generation,
+					wire_revision: omp_proto::SCHEMA_REV,
+					props: Default::default(),
+				},
+				alpha,
+			)
+			.await
+			.expect("alpha restarts its process");
+		assert!(restarted.generation > started.generation);
+		let get = GetProcess {
+			name: restarted.name.clone(),
+			generation: restarted.generation,
+			wire_revision: omp_proto::SCHEMA_REV,
+			props: Default::default(),
+		};
+		assert!(host.get_process(&get, alpha).is_ok());
+		assert!(matches!(host.get_process(&get, beta), Err(ExecError::ProcessNotFound { .. })));
 	}
 
 	fn process_request(name: &str, root: &Path, source: &str) -> StartProcess {
@@ -6869,14 +7077,14 @@ mod tests {
 		let root = tempfile::tempdir().unwrap();
 		let host = ExecHost::new();
 		let first = host
-			.start_process(process_request("reuse-lifecycle", root.path(), "printf first"))
+			.start_process(process_request("reuse-lifecycle", root.path(), "printf first"), None)
 			.await
 			.unwrap();
 		wait_for_terminal(&host, &first.name, first.generation).await;
 		assert!(host.inner.sessions.lock().is_empty());
 
 		let second = host
-			.start_process(process_request("reuse-lifecycle", root.path(), "printf second"))
+			.start_process(process_request("reuse-lifecycle", root.path(), "printf second"), None)
 			.await
 			.unwrap();
 		assert_eq!(second.generation, first.generation + 1);
@@ -6898,7 +7106,7 @@ mod tests {
 			props:      None,
 		});
 		let started = host
-			.start_process(request)
+			.start_process(request, None)
 			.await
 			.expect("observed readiness must complete start");
 		let info = wait_for_terminal(&host, &started.name, started.generation).await;
@@ -6912,6 +7120,7 @@ mod tests {
 		let identity = ProcessIdentity::current().unwrap();
 		let mut snapshot = ProcessStoreSnapshot::new(identity.clone());
 		snapshot.processes.push(ProcessRecord {
+			owner: None,
 			name: Str::new_static("recovered-reuse"),
 			spec_wire: Vec::new(),
 			ready_wire: Vec::new(),
@@ -6936,7 +7145,7 @@ mod tests {
 
 		let host = ExecHost::new().with_process_store(store).unwrap();
 		let started = host
-			.start_process(process_request("recovered-reuse", root.path(), "printf replacement"))
+			.start_process(process_request("recovered-reuse", root.path(), "printf replacement"), None)
 			.await
 			.unwrap();
 		assert_eq!(started.generation, 42);
@@ -6951,6 +7160,7 @@ mod tests {
 			.start_process_with_timeout(
 				process_request("deadline-lifecycle", root.path(), "sleep 30"),
 				Some(Duration::from_millis(25)),
+				None,
 				None,
 			)
 			.await
@@ -7005,7 +7215,7 @@ mod tests {
 				None => panic!("foreground event stream closed before detachment"),
 			}
 		}
-		let detached = host.detach_exec(&started.exec, "detach-output").unwrap();
+		let detached = host.detach_exec(&started.exec, "detach-output", None).unwrap();
 		drop(run);
 		wait_for_terminal(&host, &detached.name, detached.generation).await;
 		let attachment = host
@@ -7014,7 +7224,7 @@ mod tests {
 				generation: detached.generation,
 				max_bytes: 1024,
 				..Default::default()
-			})
+			}, ProcessViewer::Host)
 			.unwrap();
 		let output = attachment
 			.backlog
@@ -7158,7 +7368,7 @@ mod sandbox_setup_failure_tests {
 					..Default::default()
 				}),
 				..Default::default()
-			})
+			}, None)
 			.await;
 		if omp_sandbox::scoped_relay_loopback().is_ok() {
 			assert!(started.is_ok(), "a host that relays starts the detached process");

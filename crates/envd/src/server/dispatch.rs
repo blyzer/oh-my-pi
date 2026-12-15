@@ -24,7 +24,18 @@ use super::{
 	prelude::*,
 	unknown_tool_message,
 };
+use crate::exec::ProcessViewer;
 use crate::http_egress::PlacementRequest;
+
+/// The process-table view of a connection: the trusted host connection sees
+/// every named process, an extension host connection only its own.
+fn process_viewer(connection: &ConnectionState) -> ProcessViewer<'_> {
+	if connection.host.is_some() {
+		ProcessViewer::Owner(connection.owner.as_str())
+	} else {
+		ProcessViewer::Host
+	}
+}
 
 #[derive(Debug, Error)]
 pub(in crate::server) enum PrivilegedDispatchError {
@@ -1102,7 +1113,11 @@ impl EnvServer {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
 				}
-				match self.exec.start_process(request).await {
+				match self
+					.exec
+					.start_process(request, connection.host.is_some().then(|| connection.owner.clone()))
+					.await
+				{
 					Ok(response) => {
 						send_body(
 							responses,
@@ -1114,7 +1129,7 @@ impl EnvServer {
 					Err(error) => send_exec_error(responses, frame.request_id, &error).await,
 				}
 			},
-			client_frame::Body::GetProcess(request) => match self.exec.get_process(&request) {
+			client_frame::Body::GetProcess(request) => match self.exec.get_process(&request, process_viewer(connection)) {
 				Ok(response) => {
 					send_body(responses, frame.request_id, server_frame::Body::ProcessInfo(response))
 						.await;
@@ -1139,7 +1154,7 @@ impl EnvServer {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
 				}
-				match self.exec.restart_process(request).await {
+				match self.exec.restart_process(request, process_viewer(connection)).await {
 					Ok(response) => {
 						send_body(
 							responses,
@@ -1185,7 +1200,7 @@ impl EnvServer {
 				send_body(
 					responses,
 					frame.request_id,
-					server_frame::Body::ProcessList(self.exec.list_processes()),
+					server_frame::Body::ProcessList(self.exec.list_processes(process_viewer(connection))),
 				)
 				.await;
 			},
@@ -1197,7 +1212,7 @@ impl EnvServer {
 					send_policy_error(responses, frame.request_id, error).await;
 					return;
 				}
-				match self.exec.attach_output(&request) {
+				match self.exec.attach_output(&request, process_viewer(connection)) {
 					Ok(attachment) => {
 						let cancel = CancellationToken::new();
 						let process_name = Str::from(request.name);
@@ -1274,7 +1289,7 @@ impl EnvServer {
 				};
 				match self
 					.exec
-					.send_process_input(&request.name, request.generation, data.as_deref())
+					.send_process_input(&request.name, request.generation, data.as_deref(), process_viewer(connection))
 				{
 					Ok(response) => {
 						send_body(
@@ -1290,7 +1305,7 @@ impl EnvServer {
 			client_frame::Body::SignalProcess(request) => {
 				match self
 					.exec
-					.signal_process(&request.name, request.generation, &request.signal)
+					.signal_process(&request.name, request.generation, &request.signal, process_viewer(connection))
 				{
 					Ok(response) => {
 						send_body(
@@ -1308,6 +1323,7 @@ impl EnvServer {
 					&request.name,
 					request.generation,
 					Duration::from_millis(request.grace_ms),
+					process_viewer(connection),
 				) {
 					Ok(response) => {
 						send_body(
@@ -1810,7 +1826,7 @@ impl EnvServer {
 				{
 					return;
 				}
-				match self.exec.detach_exec(&request.exec, &request.name) {
+				match self.exec.detach_exec(&request.exec, &request.name, connection.host.is_some().then(|| connection.owner.clone())) {
 					Ok(response) => {
 						send_data_response(
 							responses,
