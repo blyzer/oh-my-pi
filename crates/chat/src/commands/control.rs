@@ -162,6 +162,7 @@ pub fn transcript_text(dom: &omp_dom::Dom) -> Str {
 			BlockKind::Tool => "Tool",
 			BlockKind::Local => "Local",
 			BlockKind::Notice => "Notice",
+			BlockKind::Rewind => "Rewind",
 			BlockKind::Usage | BlockKind::Divider | BlockKind::Welcome => continue,
 		};
 		if !out.is_empty() {

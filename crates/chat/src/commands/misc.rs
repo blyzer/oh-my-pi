@@ -151,6 +151,7 @@ pub(crate) fn share_snapshot(dom: &omp_dom::Dom) -> serde_json::Value {
 				BlockKind::Notice => "notice",
 				BlockKind::Usage => "usage",
 				BlockKind::Divider => "divider",
+				BlockKind::Rewind => "rewind",
 				BlockKind::Welcome => "welcome",
 			};
 			serde_json::json!({ "role": role, "text": block.text.as_str() })

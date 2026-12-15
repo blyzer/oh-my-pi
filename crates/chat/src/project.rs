@@ -1264,6 +1264,9 @@ pub(crate) const fn block_key(handle: Handle, kind: BlockKind) -> u64 {
 		BlockKind::Notice => 4,
 		BlockKind::Usage => 5,
 		BlockKind::Divider => 6,
+		// Rewind rows are observer-local and keyed by their marker, never by a DOM
+		// handle, so they share the notice suffix instead of widening the 8-slot space.
+		BlockKind::Rewind => 4,
 	};
 	handle.get().saturating_mul(8).saturating_add(suffix)
 }
