@@ -107,6 +107,15 @@ class FetchEffects:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcessEffects:
+    """Declare a device's named-process supervision.
+
+    Presence permits starting, listing and controlling the environment's named
+    processes. A started process runs a script, so it is exec-tier authority.
+    """
+
+
+@dataclass(frozen=True, slots=True)
 class Effects:
     """Declare a device's maximum static effect envelope."""
 
@@ -115,6 +124,7 @@ class Effects:
     inference: InferenceEffects | None = None
     fetch: FetchEffects | None = None
     subagents: int = 0
+    process: ProcessEffects | None = None
 
 
 class ConstraintKind(StrEnum):
@@ -426,6 +436,7 @@ def _effects_from_wire(value: object) -> Effects | None:
     execution = value.get("exec")
     inference = value.get("inference")
     fetch = value.get("fetch")
+    process = value.get("process")
     if documents is not None and not isinstance(documents, Mapping):
         raise DeviceError("device catalog document effects must be a mapping")
     if execution is not None and not isinstance(execution, Mapping):
@@ -434,6 +445,8 @@ def _effects_from_wire(value: object) -> Effects | None:
         raise DeviceError("device catalog inference effects must be a mapping")
     if fetch is not None and not isinstance(fetch, Mapping):
         raise DeviceError("device catalog fetch effects must be a mapping")
+    if process is not None and not isinstance(process, Mapping):
+        raise DeviceError("device catalog process effects must be a mapping")
     return Effects(
         documents=DocEffects(
             read=bool(documents.get("read", False)),
@@ -451,6 +464,7 @@ def _effects_from_wire(value: object) -> Effects | None:
             credentials=bool(fetch.get("credentials", False)),
         ) if fetch is not None else None,
         subagents=int(value.get("subagents", 0)),
+        process=ProcessEffects() if process is not None else None,
     )
 
 
@@ -1138,6 +1152,7 @@ __all__ = (
     "PER_DEVICE_CAP",
     "Precedence",
     "PrecedenceConflict",
+    "ProcessEffects",
     "Router",
     "SchemaError",
     "ToolPath",

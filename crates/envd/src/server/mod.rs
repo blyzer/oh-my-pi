@@ -415,6 +415,7 @@ impl InvocationExecutionPolicy {
 				.exec
 				.as_ref()
 				.is_some_and(|exec| !exec.commands.is_empty())
+			|| effects.process.is_some()
 			|| effects.subagents != 0
 			|| (effects
 				.documents

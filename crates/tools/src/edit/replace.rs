@@ -197,6 +197,7 @@ fn replace_spec_for<P: JsonSchema>(revision: u16) -> ToolSpec {
 			inference: None,
 			desktop:   None,
 			fetch:     None,
+			process:   None,
 			subagents: 0,
 		},
 		confinement:     omp_tool::Confinement::DocumentAuthority,

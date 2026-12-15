@@ -142,6 +142,12 @@ impl Grants {
 		if envelope.fetch.is_some() {
 			grants.push("env.net");
 		}
+		// Named-process supervision. A started process runs a script, so the grant
+		// is exec-tier authority; the manifest must also request it, or the host
+		// grant refuses it (ADR 0076 S2b).
+		if envelope.process.is_some() {
+			grants.push("env.process");
+		}
 		if let Some(desktop) = &envelope.desktop {
 			if desktop.capture {
 				grants.extend(["env.desktop.capture", "env.blob"]);

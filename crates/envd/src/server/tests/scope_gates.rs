@@ -320,16 +320,14 @@ async fn listed_names(frames: &Frames, request_id: u64, scoped: bool) -> Vec<Str
 		.collect()
 }
 
-/// ADR 0076 S2b: every named-process frame from an extension connection is
-/// refused by the `env.process` grant before the owner view applies. An
-/// invocation effect envelope carries no process grant, so no extension reaches
-/// the process table on the wire; the owner view is reached through the exec
-/// host and trusted connections (`exec::tests`). This pins the fail-closed
-/// gate: when `env.process` becomes grantable to an extension, this test
-/// changes with it.
+/// ADR 0076 S2b: a sandboxed extension's named-process frames are refused by
+/// the env.process gate, whatever its envelope declares. The worker profile
+/// keeps the process surface closed to a sandboxed worker, because a started
+/// process runs on the host outside the worker's sandbox. A trusted-tier
+/// extension reaches the owner view; process_owners.rs pins that.
 #[tokio::test]
-async fn extension_named_process_frames_are_refused_without_an_env_process_grant() {
-	let owned = owned_server().await;
+async fn sandboxed_extension_named_process_frames_are_refused() {
+	let owned = process_pair_server("sandboxed").await;
 	let name = "gated".to_owned();
 	let frames = [
 		(1, "start", named_start_frame("gated", "sleep 30", &owned.cwd_uri)),

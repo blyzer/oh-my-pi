@@ -286,6 +286,7 @@ fn freeform_spec<P: JsonSchema>(kind: FreeformKind, revision: u16) -> ToolSpec {
 			inference: None,
 			desktop:   None,
 			fetch:     None,
+			process:   None,
 			subagents: 0,
 		},
 		confinement:     omp_tool::Confinement::DocumentAuthority,

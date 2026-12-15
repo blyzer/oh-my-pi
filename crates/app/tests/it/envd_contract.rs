@@ -88,6 +88,7 @@ fn file_write_effects() -> Effects {
 		inference: None,
 		desktop:   None,
 		fetch:     None,
+		process:   None,
 		subagents: 0,
 	}
 }

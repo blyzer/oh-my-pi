@@ -130,6 +130,7 @@ pub fn tool<H: ForgeHost>(
 				inference: None,
 				desktop:   None,
 				fetch:     None,
+				process:   None,
 				subagents: 0,
 			},
 			confinement:     omp_tool::Confinement::Host,

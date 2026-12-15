@@ -262,6 +262,7 @@ pub fn tool<B: SearchBackend>(backend: Arc<B>) -> WebSearch<B> {
 				}),
 				desktop:   None,
 				fetch:     None,
+				process:   None,
 				subagents: 0,
 			},
 			confinement:     omp_tool::Confinement::Host,

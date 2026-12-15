@@ -43,6 +43,7 @@ fn core_effect_envelope_maps_to_exact_worker_data_bounds() {
 		inference: None,
 		desktop:   None,
 		fetch:     None,
+		process:   None,
 		subagents: 0,
 		props:     Default::default(),
 	};
@@ -53,6 +54,19 @@ fn core_effect_envelope_maps_to_exact_worker_data_bounds() {
 	}
 	assert!(!grants.contains("env.process"));
 	assert!(!grants.contains("invocation"));
+}
+
+#[test]
+fn process_grant_is_mapped_only_when_the_envelope_declares_it() {
+	let declared = v1::EffectEnvelope {
+		process: Some(v1::ProcessEffects::default()),
+		..v1::EffectEnvelope::default()
+	};
+	assert!(Grants::from_effect_envelope(&declared).contains("env.process"));
+	let undeclared = v1::EffectEnvelope::from(&omp_tool::Effects::unknown());
+	assert!(undeclared.process.is_none());
+	assert!(!Grants::from_effect_envelope(&undeclared).contains("env.process"));
+	assert!(!Grants::from_effect_envelope(&v1::EffectEnvelope::default()).contains("env.process"));
 }
 
 #[test]

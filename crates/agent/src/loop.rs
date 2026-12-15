@@ -5149,6 +5149,7 @@ fn tool_cancellation(
 			.desktop
 			.as_ref()
 			.is_some_and(|effects| effects.input)
+		|| effects.process.is_some()
 		|| effects.subagents != 0;
 	Ok(if mutating {
 		ToolCancellation::Foreground(turn.foreground_mutation())
