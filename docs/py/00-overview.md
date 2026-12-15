@@ -464,7 +464,7 @@ wheels = ["ruff==0.14.*"]
 | `hooks` | `array of table` | no | The subscription set. Each entry: `event` (name from the catalogue in [05-hooks.md](05-hooks.md)), `phase` (one of `omp.HookPhase`, [05-hooks.md](05-hooks.md)), `order` (int, TRANSFORM only), and `module`. This table alone produces the subscription mask, so an extension that is never dispatched to is never imported. Split from `tools` so an extension contributing only policy never imports its device dependencies. |
 | `services` | `array of table` | no | Services this extension provides (`@omp.service`, *Extension services*): `name`, `rev`, `module`. Consumed services are declared under `[requires]`, never here. |
 | `workers` | `table[str, WorkerSpec]` | no | Named persistent workers this extension may address with `place="worker:<name>"`. Each entry is an `omp.WorkerSpec` ([04-placement.md](04-placement.md)). Declaring a worker does not start it; the first `place=` invocation does. |
-| `settings` | `table[str, SettingSchema]` | no | Typed, user-editable settings. `type` is `"string" \| "number" \| "boolean" \| "enum"`, with `default`, `description`, `values` (enum), `min`/`max`/`step` (number), `secret`, and `env`. Exposed as `ctx.settings`. Deliberately identical in shape to pi's `PluginSettingSchema` (`plugins/types.ts:58-93`) so ported extensions need no rewrite here. |
+| `settings` | `table[str, SettingSchema]` | no | Typed, user-editable settings. `type` is `"string" \| "number" \| "boolean" \| "enum" \| "array"` (`array`: a TOML array with no item schema; its `default` is a list), with `default`, `description`, `values` (enum), `min`/`max`/`step` (number), `secret`, and `env`. Exposed as `ctx.settings`. Deliberately identical in shape to pi's `PluginSettingSchema` (`plugins/types.ts:58-93`) so ported extensions need no rewrite here. |
 | `requires` | `table` | no | Dependency declaration: `python` (version specifier), `wheels` (PEP 508 requirements), and `services` (other extensions' services this one consumes, as `"id@rev"`). **Declaration only.** Resolution, lockfiles, pools, and installation are [14-deploy.md](14-deploy.md). |
 | `schemes` | `array of table` | no | URL schemes the extension claims ([ADR 0050](../adr/0050-extension-declared-url-schemes.md) D4). Each entry: `name` (one canonical spelling, no aliases: ASCII-lowercased, then `^[a-z][a-z0-9+.-]*$`, at most 64 bytes), optional `description` (at most 4 KiB), and `immutable` / `writable` / `subagent_writable` (bool, default `false`; subagent_writable is read from the manifest at fold, never from omp.schemes.register); unknown entry keys are refused. At most 32 entries, unique after lowercasing. The manifest parser refuses a grammar miss and answers which names are claimed; a built-in wire name of `crates/tools/url-vocab.json` (`https`, `pr`, …) is refused when the extension registers through `omp.schemes` ([09-journal.md](09-journal.md)). **Inert until ADR 0050 S2**: a claim is parsed and validated, never bound to a resolver. |
 
@@ -493,13 +493,13 @@ class Manifest:
 Frozen and hashable. Obtained with `omp.manifest()`. Five supporting types are also package-root:
 
 ```python
-type SettingType = Literal["string", "number", "boolean", "enum"]
+type SettingType = Literal["string", "number", "boolean", "enum", "array"]
 type ToolKind = Literal["soft", "hard"]   # intent, not surface — 01-devices.md owns the vocabulary
 
 @dataclass(frozen=True, slots=True)
 class SettingSchema:
     type: SettingType
-    default: str | float | bool | None = None
+    default: str | float | bool | list | None = None
     description: str | None = None
     values: tuple[str, ...] | None = None       # enum only
     min: float | None = None                    # number only

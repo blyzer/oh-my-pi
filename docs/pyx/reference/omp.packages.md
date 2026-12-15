@@ -117,8 +117,8 @@ Represents one manifest-declared content path or glob. Construction converts a c
 ```python
 @dataclass(frozen=True, slots=True)
 class SettingSchema:
-    type: Literal["string", "number", "boolean", "enum"]
-    default: str | float | bool | None = None
+    type: Literal["string", "number", "boolean", "enum", "array"]
+    default: str | float | bool | list | None = None
     description: str | None = None
     values: tuple[str, ...] | None = None
     min: float | None = None
@@ -134,8 +134,8 @@ Defines one user-editable manifest setting. Construction calls `validate()` imme
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `type` | `Literal["string", "number", "boolean", "enum"]` | required | Setting value category. |
-| `default` | `str | float | bool | None` | `None` | Default setting value. |
+| `type` | `Literal["string", "number", "boolean", "enum", "array"]` | required | Setting value category. `array` takes a list with no item schema. |
+| `default` | `str | float | bool | list | None` | `None` | Default setting value; a list for `array`. |
 | `description` | `str | None` | `None` | User-facing explanation. |
 | `values` | `tuple[str, ...] | None` | `None` | Allowed non-empty strings for an enum. |
 | `min` | `float | None` | `None` | Numeric minimum. |

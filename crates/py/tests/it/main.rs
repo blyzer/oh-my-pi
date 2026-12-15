@@ -14,6 +14,7 @@ mod env_data_contract;
 mod extension_registrar_contract;
 mod frozen_surface;
 mod hook_payload_vocabulary_contract;
+mod packages_array_setting_contract;
 mod policy_placement_contract;
 mod prelude_contract;
 mod provider_regime_contract;

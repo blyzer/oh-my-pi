@@ -1198,6 +1198,9 @@ pub enum SettingType {
 	Boolean,
 	/// One of the schema's declared string values.
 	Enum,
+	/// A TOML array whose items are unconstrained: the schema declares no item
+	/// shape.
+	Array,
 }
 
 /// Product settings tab available to an extension setting.
@@ -1531,6 +1534,19 @@ pub struct StaticDeclaration {
 	pub properties: BTreeMap<Str, serde_json::Value>,
 }
 
+/// Whether a TOML value is, or nests, a datetime, which has no JSON form.
+fn contains_datetime(value: &toml::Value) -> bool {
+	match value {
+		toml::Value::Datetime(_) => true,
+		toml::Value::Array(items) => items.iter().any(contains_datetime),
+		toml::Value::Table(table) => table.values().any(contains_datetime),
+		toml::Value::String(_)
+		| toml::Value::Integer(_)
+		| toml::Value::Float(_)
+		| toml::Value::Boolean(_) => false,
+	}
+}
+
 fn validate_setting_value(
 	extension: &str,
 	key: &str,
@@ -1544,6 +1560,9 @@ fn validate_setting_value(
 		SettingType::Enum => value
 			.as_str()
 			.is_some_and(|value| schema.values.iter().any(|allowed| allowed == value)),
+		SettingType::Array => value
+			.as_array()
+			.is_some_and(|items| !items.iter().any(contains_datetime)),
 	};
 	if !valid {
 		return Err(ExtensionError::new(
@@ -1612,6 +1631,20 @@ fn parse_override_value(
 					ExtensionCode::EManifestParse,
 					format!("extension {extension} setting {key} expects a number"),
 				));
+			}
+		},
+		SettingType::Array => {
+			let invalid = || {
+				ExtensionError::new(
+					ExtensionCode::EManifestParse,
+					format!("extension {extension} setting {key} expects a TOML array"),
+				)
+			};
+			let mut table = toml::from_str::<toml::Table>(&format!("value = {raw}"))
+				.map_err(|_source| invalid())?;
+			match table.remove("value") {
+				Some(value @ toml::Value::Array(_)) if table.is_empty() => value,
+				_ => return Err(invalid()),
 			}
 		},
 	};
@@ -1726,9 +1759,14 @@ impl DeploymentManifest {
 					format!("{}.{} enum setting declares no values", self.id, key),
 				));
 			}
-			for value in schema
+			// An array default is validated as a whole by `validate_setting_value`
+			// below; only scalar bounds and defaults take the scalar-shape check.
+			let scalar_default = schema
 				.default
-				.iter()
+				.as_ref()
+				.filter(|_| !matches!(schema.kind, SettingType::Array));
+			for value in scalar_default
+				.into_iter()
 				.chain(schema.min.iter())
 				.chain(schema.max.iter())
 				.chain(schema.step.iter())
@@ -2723,6 +2761,50 @@ skills = []
 			extension_setting_convar_name("dev.example.lint", "severity"),
 			"ext::dev.example.lint::severity",
 		);
+	}
+
+	#[test]
+	fn array_settings_take_array_defaults_and_overrides_and_reject_datetimes() {
+		let manifest = DeploymentManifest::parse(
+			r#"
+id = "demo"
+
+[settings.tags]
+type = "array"
+default = ["alpha", { name = "beta", weight = 2 }]
+"#,
+		)
+		.expect("array manifest");
+		manifest.validate().expect("array default validates");
+		let mut resolved =
+			resolve_extension_settings(&manifest, &BTreeMap::new(), &[]).expect("defaults");
+		assert_eq!(resolved["tags"], serde_json::json!(["alpha", {"name": "beta", "weight": 2}]));
+		apply_resolved_setting_overrides("demo", &manifest.settings, &mut resolved, &[
+			CliSettingOverride::parse("demo.tags=[1, 2]").expect("array override"),
+		])
+		.expect("array override applies");
+		assert_eq!(resolved["tags"], serde_json::json!([1, 2]));
+		for raw in ["demo.tags=3", "demo.tags=[1] extra"] {
+			assert!(
+				apply_resolved_setting_overrides("demo", &manifest.settings, &mut resolved, &[
+					CliSettingOverride::parse(raw).expect("envelope"),
+				])
+				.is_err(),
+				"{raw} is not an array"
+			);
+		}
+
+		let dated = DeploymentManifest::parse(
+			r#"
+id = "demo"
+
+[settings.dates]
+type = "array"
+default = [1979-05-27]
+"#,
+		)
+		.expect("dated manifest parses");
+		assert!(dated.validate().is_err(), "a datetime has no JSON form");
 	}
 
 	#[test]
