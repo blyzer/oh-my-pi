@@ -993,7 +993,7 @@ async fn test_server_with_scopes(
 	capabilities: &[&str],
 	with_dap: bool,
 	authority_host: HostKey,
-) -> (Arc<EnvServer>, tempfile::TempDir, tempfile::TempDir) {
+) -> (Arc<EnvServer>, ExecHost, tempfile::TempDir, tempfile::TempDir) {
 	let root = tempfile::tempdir().expect("workspace");
 	let state = tempfile::tempdir().expect("state");
 	let workspace = WorkspaceHost::open(root.path()).expect("workspace host");
@@ -1047,6 +1047,7 @@ async fn test_server_with_scopes(
 		state.path().join("mcp-local"),
 	);
 	mcp.bind_manager(&mcp_manager);
+	let shared_exec = exec.clone();
 	let server = Arc::new(EnvServer::new(
 		ServerIdentity {
 			workspace_id:    hello.workspace_id,
@@ -1121,7 +1122,7 @@ async fn test_server_with_scopes(
 			1,
 		)
 		.expect("authorize test invocation");
-	(server, root, state)
+	(server, shared_exec, root, state)
 }
 
 /// Connects one client to `server` under `policy` and completes the hello.
@@ -1171,7 +1172,7 @@ async fn test_connection_with_scopes(
 	scopes: omp_ext::scope::ScopeGrants,
 ) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
 {
-	let (server, root, state) =
+	let (server, _exec, root, state) =
 		test_server_with_scopes(capabilities, with_dap, authority_host).await;
 	let grants = Grants::supported(capabilities.iter().copied());
 	let policy = if extension_policy {
