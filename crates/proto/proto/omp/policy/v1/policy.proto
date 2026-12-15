@@ -131,6 +131,15 @@ message ExecEffects {
   omp.inference.v1.ValueMap props = 15;
 }
 
+// Named-process supervision: starting, listing, attaching to, signalling,
+// stopping, restarting and feeding input to the environment's named processes.
+// Presence permits it, and an extension host reaches only the processes it
+// started. A started process runs a script as ExecEffects commands do, so
+// presence is also exec-tier authority.
+message ProcessEffects {
+  omp.inference.v1.ValueMap props = 15;
+}
+
 message InferenceEffects {
   uint32 max_requests = 1;
   // Canonical decimal spelling; never an IEEE-754 approximation.
@@ -194,5 +203,6 @@ message EffectEnvelope {
   uint32 subagents = 4;
   optional DesktopEffects desktop = 5;
   optional FetchEffects fetch = 6;
+  optional ProcessEffects process = 7;
   omp.inference.v1.ValueMap props = 15;
 }

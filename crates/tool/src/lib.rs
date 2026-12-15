@@ -503,6 +503,16 @@ impl FetchEffects {
 	}
 }
 
+/// Maximum declared named-process authority for one tool revision.
+///
+/// Covers starting, listing, attaching to, signalling, stopping, restarting and
+/// feeding input to the environment's named processes. A started process runs a
+/// script, so this domain is exec-tier authority. Presence permits it; there is
+/// no narrower field, because a process is reached only through the owner that
+/// started it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProcessEffects {}
+
 /// Maximum declared effect envelope for one tool revision.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Effects {
@@ -517,6 +527,11 @@ pub struct Effects {
 	/// Read-only network egress, absent when the domain is denied. Present
 	/// means a fetch is permitted, so it is never empty.
 	pub fetch:     Option<FetchEffects>,
+	/// Named-process supervision, absent when the domain is denied. Absence
+	/// leaves the tool with no process authority. Skipped when absent, so an
+	/// envelope without it serializes exactly as before this field existed.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub process:   Option<ProcessEffects>,
 	/// Maximum spawned subagents.
 	pub subagents: u32,
 }
@@ -602,6 +617,7 @@ impl Effects {
 			inference: None,
 			desktop:   None,
 			fetch:     None,
+			process:   None,
 			subagents: 0,
 		}
 	}
@@ -635,6 +651,7 @@ impl Effects {
 				.is_none_or(InferenceEffects::is_empty)
 			&& self.desktop.as_ref().is_none_or(DesktopEffects::is_empty)
 			&& self.fetch.is_none()
+			&& self.process.is_none()
 			&& self.subagents == 0
 	}
 
@@ -645,6 +662,7 @@ impl Effects {
 			.as_ref()
 			.is_some_and(|documents| !documents.write_globs.is_empty())
 			|| self.exec.as_ref().is_some_and(|exec| !exec.is_empty())
+			|| self.process.is_some()
 			|| self.subagents != 0
 	}
 
@@ -699,7 +717,7 @@ impl Effects {
 			maximum.fetch.as_ref(),
 			|_| false,
 			|value, max| !value.credentials || max.credentials,
-		)
+		) && optional_subset(self.process.as_ref(), maximum.process.as_ref(), |_| false, |_, _| true)
 	}
 
 	/// Accepts an invocation envelope only when it narrows this declaration.
@@ -782,6 +800,7 @@ impl From<&Effects> for v1::EffectEnvelope {
 			fetch:     value
 				.fetch
 				.map(|fetch| v1::FetchEffects { credentials: fetch.credentials, props: None }),
+			process:   value.process.map(|_| v1::ProcessEffects { props: None }),
 			subagents: value.subagents,
 			props:     None,
 		}
@@ -833,6 +852,7 @@ impl TryFrom<&v1::EffectEnvelope> for Effects {
 				.fetch
 				.as_ref()
 				.map(|fetch| FetchEffects { credentials: fetch.credentials }),
+			process:   value.process.as_ref().map(|_| ProcessEffects {}),
 			subagents: value.subagents,
 		})
 	}

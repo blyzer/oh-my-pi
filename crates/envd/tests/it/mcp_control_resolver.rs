@@ -132,13 +132,21 @@ fn identity(
 	extension: &'static str,
 	capabilities: &[&'static str],
 ) -> Arc<ControlConnectionIdentity> {
+	identity_at_tier(extension, "trusted", capabilities)
+}
+
+fn identity_at_tier(
+	extension: &'static str,
+	tier: &'static str,
+	capabilities: &[&'static str],
+) -> Arc<ControlConnectionIdentity> {
 	Arc::new(ControlConnectionIdentity {
 		extension:          Str::new_static(extension),
 		principal:          Principal::new(Str::new_static("fixture"), Str::new_static("Fixture")),
 		artifact_digest:    Str::new_static("sha256:fixture"),
 		layer:              Str::new_static("workspace"),
-		tier:               Str::new_static("trusted"),
-		trust:              Str::new_static("trusted"),
+		tier:               Str::new_static(tier),
+		trust:              Str::new_static(tier),
 		host_generation:    7,
 		session_generation: 11,
 		capabilities:       Arc::new(
@@ -290,4 +298,92 @@ async fn extension_scoped_mount_projects_lists_invokes_and_removes() {
 	cancellation.cancel();
 	task::yield_now().await;
 	fs::remove_dir_all(directory).expect("remove temporary environment");
+}
+
+/// ADR 0076 C2.3: a stdio MCP server is a host-side child, so only a trusted
+/// host may declare one. A sandboxed host holding both `env.exec` and
+/// `env.process` is refused; the same declaration from a trusted host mounts.
+/// A trusted host holding only `env.process` is refused too: the stdio door
+/// also needs `env.exec` (ADR 0076 C1.4, declaration half).
+#[tokio::test]
+async fn stdio_mount_needs_a_trusted_host() {
+	let nonce = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.expect("wall clock")
+		.as_nanos();
+	let directory = env::temp_dir().join(format!("omp-mcp-stdio-{}-{nonce}", std::process::id()));
+	fs::create_dir_all(&directory).expect("temporary environment");
+	let service = McpService::open(directory.join("mcp.sqlite3")).expect("MCP service");
+	let connector = Arc::new(Connector {
+		transport: Arc::new(FixtureTransport),
+		seen_auth: Mutex::new(Vec::new()),
+	});
+	let manager = McpManager::new(
+		Arc::clone(&service),
+		connector.clone(),
+		Arc::from([Str::new_static("file:///workspace")]),
+		directory.clone(),
+	);
+	service.bind_manager(&manager);
+	let cancellation = CancellationToken::new();
+	let stdio = json!({"spec": {
+		"server": "local",
+		"transport": {"type":"stdio","command":"server","args":[],"env":{},"cwd":null},
+		"auth": {"kind":"none","scopes":[],"name":null},
+		"include": ["*"],
+		"exclude": [],
+		"rename": {},
+		"docs": {},
+		"precedence": 0,
+		"tier": "read",
+		"timeout": "5s",
+		"restart": "on-failure"
+	}});
+
+	let sandboxed =
+		identity_at_tier("sandboxed.extension", "sandboxed", &["env.exec", "env.process"]);
+	let refused = McpControl::new(
+		Arc::clone(&manager),
+		Arc::new(ManagerControlMountResolver::new(
+			Arc::clone(&manager),
+			Arc::clone(&sandboxed),
+			cancellation.clone(),
+		)),
+		sandboxed,
+	);
+	assert!(matches!(
+		refused.dispatch("omp.mcp.mount", stdio.clone()).await,
+		Err(McpControlError::DeclarationRejected)
+	));
+
+	let process_only = identity_at_tier("trusted.extension", "trusted", &["env.process"]);
+	let without_exec = McpControl::new(
+		Arc::clone(&manager),
+		Arc::new(ManagerControlMountResolver::new(
+			Arc::clone(&manager),
+			Arc::clone(&process_only),
+			cancellation.clone(),
+		)),
+		process_only,
+	);
+	assert!(matches!(
+		without_exec.dispatch("omp.mcp.mount", stdio.clone()).await,
+		Err(McpControlError::DeclarationRejected)
+	));
+
+	let trusted = identity_at_tier("trusted.extension", "trusted", &["env.exec", "env.process"]);
+	let admitted = McpControl::new(
+		Arc::clone(&manager),
+		Arc::new(ManagerControlMountResolver::new(
+			Arc::clone(&manager),
+			Arc::clone(&trusted),
+			cancellation.clone(),
+		)),
+		trusted,
+	);
+	admitted
+		.dispatch_with_cancel("omp.mcp.mount", stdio, cancellation.child_token())
+		.await
+		.expect("a trusted host with env.exec and env.process mounts its stdio server");
+	let _ = fs::remove_dir_all(&directory);
 }

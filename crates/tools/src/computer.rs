@@ -517,6 +517,7 @@ pub fn spec() -> ToolSpec {
 				input:         true,
 			}),
 			fetch:     None,
+			process:   None,
 			subagents: 0,
 		},
 		confinement:     omp_tool::Confinement::Host,

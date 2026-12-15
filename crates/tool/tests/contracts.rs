@@ -1893,6 +1893,7 @@ fn effects_are_exact_deny_safe_and_wire_stable() {
 			input:         false,
 		}),
 		fetch:     None,
+		process:   None,
 		subagents: 2,
 	};
 	let narrowed = Effects {
@@ -1915,6 +1916,7 @@ fn effects_are_exact_deny_safe_and_wire_stable() {
 			input:         false,
 		}),
 		fetch:     None,
+		process:   None,
 		subagents: 0,
 	};
 	assert!(narrowed.is_subset_of(&maximum));

@@ -1474,6 +1474,7 @@ fn eval_effects() -> Effects {
 		}),
 		desktop:   None,
 		fetch:     None,
+		process:   None,
 		subagents: u32::MAX,
 	}
 }

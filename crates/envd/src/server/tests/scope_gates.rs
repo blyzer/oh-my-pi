@@ -320,16 +320,14 @@ async fn listed_names(frames: &Frames, request_id: u64, scoped: bool) -> Vec<Str
 		.collect()
 }
 
-/// ADR 0076 S2b: every named-process frame from an extension connection is
-/// refused by the `env.process` grant before the owner view applies. An
-/// invocation effect envelope carries no process grant, so no extension reaches
-/// the process table on the wire; the owner view is reached through the exec
-/// host and trusted connections (`exec::tests`). This pins the fail-closed
-/// gate: when `env.process` becomes grantable to an extension, this test
-/// changes with it.
+/// ADR 0076 S2b: a sandboxed extension's named-process frames are refused by
+/// the env.process gate, whatever its envelope declares. The worker profile
+/// keeps the process surface closed to a sandboxed worker, because a started
+/// process runs on the host outside the worker's sandbox. A trusted-tier
+/// extension reaches the owner view; `process_owners.rs` pins that.
 #[tokio::test]
-async fn extension_named_process_frames_are_refused_without_an_env_process_grant() {
-	let owned = owned_server().await;
+async fn sandboxed_extension_named_process_frames_are_refused() {
+	let owned = process_pair_server("sandboxed").await;
 	let name = "gated".to_owned();
 	let frames = [
 		(1, "start", named_start_frame("gated", "sleep 30", &owned.cwd_uri)),
@@ -370,6 +368,14 @@ async fn extension_named_process_frames_are_refused_without_an_env_process_grant
 			client_frame::Body::StopProcess(env_pb::StopProcess {
 				name: name.clone(),
 				generation: 1,
+				..Default::default()
+			}),
+		),
+		(
+			8,
+			"sent input",
+			client_frame::Body::SendInput(env_pb::SendInput {
+				name: name.clone(),
 				..Default::default()
 			}),
 		),
@@ -581,6 +587,12 @@ fn scope_gates_cover_every_env_exec_and_env_net_frame() {
 		("StopProcess", client_frame::Body::StopProcess(Default::default())),
 		("GetProcess", client_frame::Body::GetProcess(Default::default())),
 	];
+	for (name, body) in &frames {
+		let companion = crate::server::forward::frame_data_operation(body)
+			.and_then(|(operation, _)| crate::server::forward::companion_capability(operation));
+		let expected = matches!(*name, "StartProcess" | "RestartProcess").then_some("env.exec");
+		assert_eq!(companion, expected, "{name}: the env.exec companion of a script-running frame");
+	}
 	let mut gated = Vec::new();
 	for (name, body) in &frames {
 		let treatment = scope_treatment(body);
@@ -602,4 +614,117 @@ fn scope_gates_cover_every_env_exec_and_env_net_frame() {
 		"RestartProcess",
 		"SendInput"
 	]);
+}
+
+/// ADR 0076 C1.1: `StartProcess` on an extension host needs `env.exec` as well
+/// as `env.process`. A host holding only `env.process` is refused at the gate.
+#[tokio::test]
+async fn start_process_without_env_exec_is_refused_at_the_gate() {
+	let host = HostKey::new("workspace", "trusted", "process-only");
+	let (requests, responses, root, _state) = test_connection_with_scopes(
+		&["env.process"],
+		false,
+		host.clone(),
+		host,
+		true,
+		omp_ext::credential_grant::CredentialGrants::default(),
+		exec_scope(&["echo"]),
+	)
+	.await;
+	let cwd_uri = Url::from_directory_path(root.path())
+		.expect("workspace URI")
+		.to_string();
+	requests
+		.send_async(ordinary_frame(2, start_process_frame("echo granted", &cwd_uri, None)))
+		.await
+		.expect("send start");
+	let frame = responses.recv_async().await.expect("refusal");
+	assert_eq!(frame.request_id, 2);
+	let Some(server_frame::Body::Error(error)) = &frame.body else {
+		panic!("a host without env.exec started a process: {frame:?}");
+	};
+	assert_eq!(error.code, pb::ProtocolErrorCode::PermissionDenied as i32);
+	assert!(error.message.contains("env.exec"), "{}", error.message);
+}
+
+/// ADR 0076 C1 window: with `env.exec` granted unscoped, `StartProcess` keeps
+/// its old behaviour and a chained script still starts. Delete with the O2
+/// window.
+#[tokio::test]
+async fn start_process_with_unscoped_env_exec_runs_a_chained_script_during_the_o2_window() {
+	let host = HostKey::new("workspace", "trusted", "unscoped-exec");
+	let (requests, responses, root, _state) = test_connection_with_scopes(
+		&["env.exec", "env.process"],
+		false,
+		host.clone(),
+		host,
+		false,
+		omp_ext::credential_grant::CredentialGrants::default(),
+		omp_ext::scope::ScopeGrants::default(),
+	)
+	.await;
+	let cwd_uri = Url::from_directory_path(root.path())
+		.expect("workspace URI")
+		.to_string();
+	requests
+		.send_async(ordinary_frame(
+			2,
+			start_process_frame("echo granted && echo chained", &cwd_uri, None),
+		))
+		.await
+		.expect("send chained start");
+	let frame = responses.recv_async().await.expect("started process");
+	assert_eq!(frame.request_id, 2);
+	let Some(server_frame::Body::ProcessStarted(_)) = &frame.body else {
+		panic!("an unscoped env.exec refused a chained script: {frame:?}");
+	};
+}
+
+/// ADR 0076 C1.2: `StartProcess` and `RestartProcess` each re-run a process
+/// script, so each names its own capability and the `env.exec` companion.
+#[test]
+fn program_frames_declare_env_exec_beside_env_process() {
+	let body = client_frame::Body::StartProcess(Default::default());
+	let (operation, capability) =
+		crate::server::forward::frame_data_operation(&body).expect("StartProcess is a DATA frame");
+	assert_eq!((operation, capability), ("omp.env.proc.start", "env.process"));
+	assert_eq!(crate::server::forward::companion_capability(operation), Some("env.exec"));
+	assert_eq!(crate::server::forward::companion_capability("omp.env.proc.list"), None);
+	let restart = client_frame::Body::RestartProcess(Default::default());
+	let (operation, capability) = crate::server::forward::frame_data_operation(&restart)
+		.expect("RestartProcess is a DATA frame");
+	assert_eq!((operation, capability), ("omp.env.Process.restart", "env.process"));
+	assert_eq!(crate::server::forward::companion_capability(operation), Some("env.exec"));
+}
+
+/// ADR 0076 C2.2: a process operation is open to a trusted host only. Every
+/// process symbol is checked, so a new one cannot slip past the tier rule.
+#[test]
+fn worker_process_operation_allowed_admits_only_a_trusted_host() {
+	let mut operations = Vec::new();
+	for symbol in omp_tool::runtime_symbols() {
+		if symbol.public_name.starts_with("omp.env.proc.")
+			|| symbol.public_name.starts_with("omp.env.Process.")
+		{
+			operations.push(symbol.public_name);
+		}
+	}
+	assert!(!operations.is_empty(), "the process surface is missing from the symbols");
+	for operation in operations {
+		for (tier, expected) in [
+			("trusted", true),
+			("Trusted", true),
+			("TRUSTED", true),
+			("sandboxed", false),
+			("", false),
+			("quarantined", false),
+		] {
+			let host = HostKey::new("workspace", tier, "probe");
+			assert_eq!(
+				crate::server::forward::worker_process_operation_allowed(operation, &host),
+				expected,
+				"{operation} on tier {tier:?}"
+			);
+		}
+	}
 }

@@ -823,6 +823,7 @@ class Effects:
     inference: InferenceEffects | None = None
     fetch: FetchEffects | None = None
     subagents: int = 0
+    process: ProcessEffects | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -846,11 +847,21 @@ class InferenceEffects:
 @dataclass(frozen=True, slots=True)
 class FetchEffects:
     credentials: bool = False   # may present the user's stored credentials
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessEffects:
+    """Presence permits the environment's named-process supervision."""
 ```
 
 A `fetch` is read-only network egress: it reads a remote resource and changes nothing locally.
 It resolves to the `fetch` approval tier, between `read` and `write`: `always-ask` prompts for
 it, while `write`, the default posture and `yolo` allow it.
+
+A `process` declaration permits starting, listing and controlling the environment's named
+processes. A started process runs a script, so it resolves to the `exec` approval tier. It is off
+unless the device declares it, and an extension's manifest must also list `env.process` in
+`capabilities`. An extension sees and controls only the processes it started.
 
 A device's maximum declared effect envelope: the static answer to "what can
 this call do to me", written where policy can read it before anything runs.

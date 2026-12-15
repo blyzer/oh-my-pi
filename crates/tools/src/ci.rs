@@ -118,6 +118,7 @@ pub fn tool<H: CiHost>(host: H) -> Ci<H> {
 				inference: None,
 				desktop:   None,
 				fetch:     None,
+				process:   None,
 				subagents: 0,
 			},
 			confinement:     omp_tool::Confinement::Host,

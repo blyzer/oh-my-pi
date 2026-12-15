@@ -365,6 +365,14 @@ impl ControlMountDeclaration {
 		let (auth, config_auth) = resolve_control_auth(self.auth)?;
 		let (transport, command, args, env, cwd, url, headers) = match self.transport {
 			ControlTransport::Stdio { command, args, env, cwd } => {
+				// ADR 0076 C2.3: a stdio server is a child the extension chooses and starts
+				// outside the worker sandbox, so only a trusted host declares one. It also
+				// needs `env.exec` beside `env.process` (C1.4). Obeying an `env.exec` scope
+				// is still OPEN: the control identity carries no scope.
+				if !omp_ext::is_trusted_tier(&identity.tier) {
+					return Err(McpControlError::DeclarationRejected);
+				}
+				require_capability(&identity, "env.exec")?;
 				require_capability(&identity, "env.process")?;
 				if !clean_nonempty(&command)
 					|| args.iter().any(|value| !clean_nonempty(value))

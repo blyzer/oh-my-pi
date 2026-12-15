@@ -1525,6 +1525,9 @@ fn host_tool_effects(
 		fetch: effects
 			.fetch
 			.map(|fetch| omp_tool::FetchEffects { credentials: fetch.credentials }),
+		// The host-tool RPC wire carries no named-process domain, so an RPC tool
+		// declares none.
+		process: None,
 		subagents: effects.subagents,
 	})
 }

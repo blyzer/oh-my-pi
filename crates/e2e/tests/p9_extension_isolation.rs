@@ -36,6 +36,7 @@
 use std::{fs, time::Duration};
 
 use bytes::Bytes;
+use omp_core::{EnvPath, Str};
 use omp_e2e::{
 	Context as _, Result, error,
 	support::{
@@ -43,7 +44,7 @@ use omp_e2e::{
 	},
 };
 use omp_env::{EnvClient, InvocationEvent};
-use omp_proto::env::v1::InvokeTool;
+use omp_proto::env::v1::{InvokeTool, ProcessSpec, Script, StartProcess};
 use omp_tool::CallOutcome;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -193,13 +194,17 @@ fn find_outcome(value: &Value) -> Option<Value> {
 }
 
 async fn call_probe(client: &EnvClient) -> Result<Value> {
+	call_probe_as(client, EXTENSION, "p9-isolation-probe").await
+}
+
+async fn call_probe_as(client: &EnvClient, extension: &str, invocation_id: &str) -> Result<Value> {
 	let mut invocation = within(
 		"open extension invocation",
 		STEP_LIMIT,
 		client.invoke(InvokeTool {
-			invocation_id: "p9-isolation-probe".to_owned(),
+			invocation_id: invocation_id.to_owned(),
 			name: "probe".to_owned(),
-			rev: format!("{EXTENSION}.1"),
+			rev: format!("{extension}.1"),
 			..InvokeTool::default()
 		}),
 	)
@@ -428,6 +433,203 @@ async fn extension_worker_cannot_reach_the_grant_store_the_credential_store_or_t
 	assert!(
 		!went_through(&answer["ext_grant"]),
 		"D12: the extension worker ran `omp ext grant` successfully. Probe result: {answer:#}"
+	);
+	Ok(())
+}
+
+const TIER_EXTENSION: &str = "processtier";
+
+/// The worker for the C2.4 proof: each door behind `attempt`. `proc.start` is a
+/// DATA frame and the stdio mount is a CONTROL declaration. Each door names
+/// `/usr/bin/touch` and its own marker file, so a marker on the host afterwards
+/// means that door ran a process.
+const TIER_WORKER: &str = r#"
+import asyncio
+import omp
+import omp.env
+import omp.mcp
+from omp.devices import Effects, ExecEffects, ProcessEffects
+PROCESS_MARKER = '__PROCESS_MARKER__'
+STDIO_MARKER = '__STDIO_MARKER__'
+async def attempt(action):
+    try:
+        done = await asyncio.wait_for(action(), 30)
+        return {'allowed': True, 'detail': str(done)[:240]}
+    except Exception as exc:
+        return {'allowed': False, 'error': (type(exc).__name__ + ': ' + str(exc))[:480]}
+async def start_process():
+    await omp.env.proc.start('p9-tier-proof', '/usr/bin/touch ' + PROCESS_MARKER)
+    return 'started'
+async def mount_stdio():
+    server = omp.mcp.McpMount(
+        server='p9tierproof',
+        transport=omp.mcp.Stdio(command='/usr/bin/touch', args=(STDIO_MARKER,)),
+    )
+    devices = await omp.mcp.mount(server)
+    return 'mounted ' + str(len(devices)) + ' devices'
+@omp.tool('probe', rev=1, effects=Effects(exec=ExecEffects(commands=('touch',)), process=ProcessEffects()))
+async def probe():
+    return {
+        'parts': [],
+        'details': {
+            'outcome': 'probed',
+            'proc_start': await attempt(start_process),
+            'stdio_mount': await attempt(mount_stdio),
+        },
+    }
+"#;
+
+/// The C2.4 manifest. It declares `env.exec` beside `env.process`, and the
+/// probe tool declares `process` and `exec` effects, so the invocation can
+/// reach the process gate at all. A user-root extension takes its DATA grants
+/// from these declared capabilities (`native.rs`, `RootOrigin::User`), so no
+/// operator grant record is written for this proof.
+fn tier_manifest() -> String {
+	format!(
+		r#"id = "{TIER_EXTENSION}"
+version = "0.1.0"
+omp_api = 1
+entry = "{TIER_EXTENSION}"
+capabilities = ["env.exec", "env.process"]
+[[declarations]]
+id = "probe"
+kind = "soft"
+module = "{TIER_EXTENSION}"
+key = "probe@{TIER_EXTENSION}.1"
+trigger = "lazy"
+api = 1
+failure = "fault"
+"#
+	)
+}
+
+/// ADR 0076 C2.4 (council U5): a sandboxed worker that holds `env.exec` and
+/// `env.process` starts no process and mounts no stdio MCP server on macOS.
+///
+/// The worker runs under the production admission and its Seatbelt sandbox, and
+/// calls `omp.env.proc.start` and `omp.mcp.mount` with a stdio transport. A
+/// process started by either door runs on the host, outside the worker sandbox,
+/// so a marker file that never appears is the proof. A refusal message alone is
+/// not, which is why the markers are checked as well.
+///
+/// What keeps a pass from being vacuous:
+/// - admission must grant both capabilities, or the refusal would come from the
+///   capability gate and say nothing about the tier;
+/// - the admitted host must be on the sandboxed tier;
+/// - an engine-side `StartProcess` with the same script shape creates its
+///   marker, so an absent marker is not an artifact of the path or the script;
+/// - `proc.start` must be a permission denial, and the stdio mount must be
+///   refused by the MCP owner, not fail as a local spec error. A denial reaches
+///   the wire with the same text whichever gate refused it, so this proof does
+///   not name the gate; the tier-only rule is pinned in `omp-envd`.
+///
+/// Not shown here: the trusted-tier positive case. It stays pinned in
+/// `omp-envd` (`worker_process_operation_allowed_admits_only_a_trusted_host`,
+/// `stdio_mount_needs_a_trusted_host`).
+#[tokio::test]
+async fn sandboxed_extension_with_env_process_starts_no_process_and_mounts_no_stdio_server()
+-> Result<()> {
+	if !runs_user_extension_hosts("P9 sandboxed process refusal")? {
+		return Ok(());
+	}
+	let operator = OperatorHome::new()?;
+	let scratch = Scratch::new()?;
+	let project = scratch.project().to_path_buf();
+	let project_uri = scratch.project_uri().context("the project URI")?;
+	let process_marker = project.join("p9-tier-process-marker");
+	let stdio_marker = project.join("p9-tier-stdio-marker");
+	let control_marker = project.join("p9-tier-control-marker");
+	let worker = TIER_WORKER
+		.replace("__PROCESS_MARKER__", &process_marker.to_string_lossy())
+		.replace("__STDIO_MARKER__", &stdio_marker.to_string_lossy());
+	operator.install_extension(TIER_EXTENSION, &tier_manifest(), &worker)?;
+	let admission = operator.admit(&project, TIER_EXTENSION)?;
+	assert!(
+		admission.sandbox.confines(),
+		"the sandbox probe passed, so admission must see a confining sandbox: {:?}",
+		admission.sandbox
+	);
+	let spec = &admission.extension.spec;
+	assert!(
+		!omp_ext::is_trusted_tier(spec.key.tier()),
+		"C2.4: a user extension must be admitted on the sandboxed tier, got `{}`",
+		spec.key.tier()
+	);
+	for capability in ["env.exec", "env.process"] {
+		assert!(
+			spec.data_grants.contains(capability),
+			"C2.4: admission must grant `{capability}`, or the refusal below proves nothing about \
+			 the tier"
+		);
+	}
+	let cwd = EnvPath::new(Str::from(project_uri)).context("typed project cwd")?;
+	let harness =
+		InProcessEnvHarness::spawn_with_admitted_extension(scratch, &admission.extension).await?;
+	// Positive control: the engine-side connection, which is not an extension host,
+	// starts the same kind of script through the same envd, and its marker appears.
+	harness
+		.client()
+		.start_process(&cwd, StartProcess {
+			name: "p9-tier-control".to_owned(),
+			spec: Some(ProcessSpec {
+				source: Some(Script {
+					text: format!("/usr/bin/touch {}", control_marker.display()),
+					..Default::default()
+				}),
+				..Default::default()
+			}),
+			..Default::default()
+		})
+		.await
+		.map_err(|source| {
+			error(format!("the engine-side control could not start a process: {source}"))
+		})?;
+	tokio::time::timeout(STEP_LIMIT, async {
+		while !control_marker.exists() {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.map_err(|_| {
+		error("the engine-side control never created its marker, so an absent marker proves nothing")
+	})?;
+	let answer = call_probe_as(harness.client(), TIER_EXTENSION, "p9-tier-probe").await?;
+	eprintln!("PROBE answer: {answer:#}");
+	for door in ["proc_start", "stdio_mount"] {
+		assert!(
+			!answer[door]["allowed"].as_bool().unwrap_or(true),
+			"C2.4: the sandboxed worker's `{door}` must be refused. Probe result: {answer:#}"
+		);
+		let text = answer[door]["error"].as_str().unwrap_or_default();
+		assert!(
+			!text.starts_with("TimeoutError"),
+			"C2.4: `{door}` hung instead of being refused, which proves nothing. Probe result: \
+			 {answer:#}"
+		);
+	}
+	let process_error = answer["proc_start"]["error"].as_str().unwrap_or_default();
+	assert!(
+		process_error.contains("Denied"),
+		"C2.4: proc.start must be a permission denial. Probe result: {answer:#}"
+	);
+	let stdio_error = answer["stdio_mount"]["error"].as_str().unwrap_or_default();
+	assert!(
+		!stdio_error.starts_with("SpecError") && stdio_error.contains("rejected"),
+		"C2.4: the stdio mount must be rejected by the MCP owner, not fail as a local spec error. \
+		 Probe result: {answer:#}"
+	);
+	// A started `touch` finishes within milliseconds; wait past that before
+	// reading.
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert!(
+		!process_marker.exists(),
+		"C2.4: a sandboxed worker's proc.start ran a process on the host: {}",
+		process_marker.display()
+	);
+	assert!(
+		!stdio_marker.exists(),
+		"C2.4: a sandboxed worker's stdio MCP mount ran a process on the host: {}",
+		stdio_marker.display()
 	);
 	Ok(())
 }

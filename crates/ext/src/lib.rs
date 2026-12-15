@@ -53,6 +53,15 @@ pub enum TrustTier {
 	Trusted,
 }
 
+/// Whether a host tier string is the trusted tier (ADR 0076 C2).
+///
+/// The DATA gate and the stdio MCP declaration both read the tier through this
+/// predicate, so the two cannot drift. An unparseable tier is not trusted.
+#[must_use]
+pub fn is_trusted_tier(tier: &str) -> bool {
+	matches!(tier.parse::<TrustTier>(), Ok(TrustTier::Trusted))
+}
+
 /// The closed extension diagnostic vocabulary from deployment §3.16.
 ///
 /// Every extension subsystem emits one of these values; callers should use

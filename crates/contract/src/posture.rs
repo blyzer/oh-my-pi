@@ -381,6 +381,7 @@ impl ApprovalTier {
 	/// judged by their arguments.
 	pub fn from_effects(effects: &Effects) -> Self {
 		if effects.subagents != 0
+			|| effects.process.is_some()
 			|| effects
 				.exec
 				.as_ref()

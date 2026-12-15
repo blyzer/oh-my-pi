@@ -1503,6 +1503,7 @@ mod tests {
 					input,
 				}),
 				fetch: None,
+				process: None,
 				subagents,
 			})
 	}

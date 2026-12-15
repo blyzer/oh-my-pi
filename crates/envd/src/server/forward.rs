@@ -2579,6 +2579,24 @@ pub(in crate::server) fn worker_operation_allowed(operation: &str) -> bool {
 		)
 }
 
+/// Whether a worker host reaches a named-process operation. A started process
+/// runs on the host, outside any worker sandbox, so only a trusted host reaches
+/// the process surface; a sandboxed worker's process frames stay refused, as
+/// its `env.exec` surface is. Within the trusted host, each process is reached
+/// only through the owner that started it (ADR 0076 S2b).
+pub(in crate::server) fn worker_process_operation_allowed(operation: &str, host: &HostKey) -> bool {
+	(operation.starts_with("omp.env.proc.") || operation.starts_with("omp.env.Process."))
+		&& omp_ext::is_trusted_tier(host.tier())
+}
+
+/// The capability an operation needs beside its own on an extension host (ADR
+/// 0076 C1). `StartProcess` and `RestartProcess` both run a process script, so
+/// they need `env.exec` as well as `env.process`; `env.process` alone starts
+/// nothing.
+pub(in crate::server) fn companion_capability(operation: &str) -> Option<&'static str> {
+	matches!(operation, "omp.env.proc.start" | "omp.env.Process.restart").then_some("env.exec")
+}
+
 pub(in crate::server) async fn send_blob_error(
 	responses: &flume::Sender<pb::ServerFrame>,
 	request_id: u64,
@@ -2760,6 +2778,13 @@ pub(in crate::server) async fn authorize_data_operation(
 		send_policy_error(responses, request_id, PolicyError::Denied { capability }).await;
 		return false;
 	}
+	if let Some(companion) = companion_capability(operation)
+		&& connection.host.is_some()
+		&& !connection.grants(companion)
+	{
+		send_policy_error(responses, request_id, PolicyError::Denied { capability: companion }).await;
+		return false;
+	}
 	if scope.is_none() {
 		if connection.host.is_some() {
 			send_policy_error(responses, request_id, PolicyError::EffectsNotAuthorized).await;
@@ -2810,7 +2835,10 @@ pub(in crate::server) async fn authorize_data_operation(
 		send_policy_error(responses, request_id, error).await;
 		return false;
 	}
-	if worker_scope && !worker_operation_allowed(operation) {
+	if worker_scope
+		&& !worker_operation_allowed(operation)
+		&& !worker_process_operation_allowed(operation, host)
+	{
 		send_policy_error(responses, request_id, PolicyError::Denied { capability }).await;
 		return false;
 	}
