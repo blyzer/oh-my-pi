@@ -1,6 +1,6 @@
 # 0052. One executor contract: native OMP2, delegated agents and external harnesses
 
-Status: proposed
+Status: proposed (decision); implementation partially implemented, see "Status in omp".
 Date: 2026-11-12
 Area: runtime
 

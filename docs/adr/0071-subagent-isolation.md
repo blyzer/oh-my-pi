@@ -1,6 +1,6 @@
 # 0071. `/wt` does not clone ignored cache directories; subagent isolation is unchanged; ovnfs is not adopted
 
-Status: Withdrawn 2026-11-19 (class b, owner ruling on O1); proposed 2026-11-14, machine-reviewed (EGM, 3 rounds). Amended 2026-12-14 (owner): ovnfs adopted as opt-in, which supersedes D6 and its "not adopted" row; see "Amendment 2026-12-14"
+Status: Withdrawn 2026-11-19 (class b, owner ruling on O1): the withdrawal of S0 and S1 stands. Proposed 2026-11-14, machine-reviewed (EGM, 3 rounds). Amended 2026-12-14 (owner): the OVNFS part is adopted as opt-in, which supersedes D6 and its "not adopted" row; see "Amendment 2026-12-14".
 Date: 2026-11-13 (revised 2026-11-14 after three EGM rounds)
 Area: runtime
 
