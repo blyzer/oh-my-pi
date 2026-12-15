@@ -611,6 +611,10 @@ Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md
 
 - **OPEN** Delete the `cl_resize_policy` convar and `resize_policy_tests` (`crates/chat/src/host.rs`, `mod resize_policy_tests`) in the release after the one that keeps them registered. The ADR 0034 status (resize Q3) names this removal; no release is set yet. Owner to schedule.
 
+## ADR 0031 — compile-time misplaced-children check (DONE 2026-12-15)
+
+- **DONE** Misplaced children are compile errors today. `dom!` (`crates/macros/src/dom.rs`) rejects a parent-owned data tag under the wrong owner and any element inside `<text>`. Added `compile_fail` doctests, each with a positive sibling, on `omp_tui::dom` (`crates/tui/src/lib.rs`). No new dependency; the repo already uses rustdoc `compile_fail` (`omp-core` `semver!`, `string_id!`). On BuildBuddy at `a4bea458b1`: `cargo test -p omp-tui --doc` exit 0 and `cargo clippy -p omp-tui --all-targets` exit 0. The compiler error text is not captured; the cases fail as expected, not for a different reason, by construction. Runtime `{#if}`/`{#each}`/`{@render}` and the web projection remain open in ADR 0031.
+
 ## Validation rule for future sessions
 
 Before starting an ADR task, verify the current branch, merged PR state, the
