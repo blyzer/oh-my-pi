@@ -254,12 +254,12 @@ omp_con::var! {
 		},
 	};
 	/// Let in-process subagents reuse their parent's authentication stack (ADR 0078 S2):
-	/// the credential store, account pool, refresh engine and model discovery. Off by default:
-	/// each child then composes its own stack, as before. A child with a provider or
-	/// invocation-key override keeps a private stack either way. The default flips in a
-	/// follow-up after the 16-child test and a benchmark.
+	/// the credential store, account pool, refresh engine and model discovery. On by default
+	/// since 2026-12-14, after the 16-child test and the release benchmark sweep. Set it to
+	/// false to turn the feature off: each child then composes its own stack, as before. A
+	/// child with a provider or invocation-key override keeps a private stack either way.
 	pub static SV_TASK_SHARED_AUTH_STACK = sv_task_shared_auth_stack: bool {
-		default: false,
+		default: true,
 		flags: archive,
 		meta: {
 			"ui.tab": "tasks",
@@ -635,5 +635,18 @@ mod tests {
 			.set(&ctx, -1)
 			.expect("unlimited");
 		assert!(!task_withheld(&ctx), "-1 is unlimited");
+	}
+
+	#[test]
+	fn shared_auth_stack_is_on_by_default_and_false_is_the_kill_switch() {
+		let ctx = Ctx::new();
+		assert!(
+			SV_TASK_SHARED_AUTH_STACK.get(&ctx),
+			"in-process children share the parent's auth stack by default (ADR 0078 S2)"
+		);
+		SV_TASK_SHARED_AUTH_STACK
+			.set(&ctx, false)
+			.expect("kill switch");
+		assert!(!SV_TASK_SHARED_AUTH_STACK.get(&ctx), "an explicit false turns the feature off");
 	}
 }

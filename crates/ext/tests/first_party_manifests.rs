@@ -11,20 +11,18 @@
 
 use std::{fs, path::Path};
 
-use omp_ext::config::DeploymentManifest;
+use omp_ext::config::{DeploymentManifest, SettingType};
 
 /// Manifests the parser still rejects, and why. The list can only shrink: a
 /// manifest that is not here must load, and one that is here and now loads must
 /// be removed.
 ///
-/// `SettingType` has `string`, `number`, `boolean` and `enum`, so a setting
-/// whose default is a table or a list cannot be written. Either the type grows
-/// an object and an array kind, or these extensions restructure their settings.
-const NOT_YET_LOADABLE: [(&str, &str); 3] = [
-	("green-loop", "`settings.affected` defaults to a table of tables"),
-	("pr-review", "`settings.areas` defaults to a list of tables"),
-	("welcome-chrome", "`settings.tips` defaults to a list of strings"),
-];
+/// `SettingType` has `string`, `number`, `boolean`, `enum` and `array`. An
+/// array has no item schema, so a setting whose default is a table of tables
+/// cannot be written yet: `green-loop` needs an object kind or a restructured
+/// setting.
+const NOT_YET_LOADABLE: [(&str, &str); 1] =
+	[("green-loop", "`settings.affected` defaults to a table of tables")];
 
 #[test]
 fn every_first_party_manifest_parses_and_validates() {
@@ -78,4 +76,30 @@ fn every_first_party_manifest_parses_and_validates() {
 		loads_now.is_empty(),
 		"these load now; remove them from NOT_YET_LOADABLE: {loads_now:?}"
 	);
+}
+
+/// The two first-party manifests the array kind unblocks, read from disk and
+/// admitted through the parser `omp ext link` uses. Each array keeps its three
+/// entries.
+#[test]
+fn pr_review_and_welcome_chrome_array_settings_load() {
+	let extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+	for (name, key) in [("pr-review", "areas"), ("welcome-chrome", "tips")] {
+		let text = fs::read_to_string(extensions.join(name).join("omp.toml"))
+			.unwrap_or_else(|error| panic!("{name}/omp.toml is readable: {error}"));
+		let manifest = DeploymentManifest::parse(&text)
+			.and_then(|manifest| {
+				manifest.validate()?;
+				Ok(manifest)
+			})
+			.unwrap_or_else(|error| panic!("{name} must load: {error:?}"));
+		let schema = manifest
+			.settings
+			.iter()
+			.find_map(|(setting, schema)| (setting.as_str() == key).then_some(schema))
+			.unwrap_or_else(|| panic!("{name} declares settings.{key}"));
+		assert_eq!(schema.kind, SettingType::Array, "{name}.{key}");
+		let items = schema.default.as_ref().and_then(toml::Value::as_array);
+		assert_eq!(items.map(Vec::len), Some(3), "{name}.{key} keeps its three entries");
+	}
 }
