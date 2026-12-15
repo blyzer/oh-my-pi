@@ -97,15 +97,11 @@ default_branch=${OMP_REMOTE_DEFAULT_BRANCH:-omp2}
 
 # bb resolves the default branch as a local branch (`git rev-parse <branch>`). A pull-request
 # checkout is a detached merge commit with no local branches, so fetch it shallowly when missing.
-# The ADR bookkeeping check (justfile `check-adr-bookkeeping`) runs `--base origin/$default_branch
-# --merge-base`, which needs the remote-tracking ref and enough history to reach the merge base with
-# HEAD: fetch both refs, 200 commits deep (ci.yml's bookkeeping job uses 100 for its own PR range).
-remote=${OMP_REMOTE_GIT_REMOTE:-origin}
-if ! git rev-parse --verify --quiet "refs/heads/$default_branch" >/dev/null \
-    || ! git rev-parse --verify --quiet "refs/remotes/$remote/$default_branch" >/dev/null; then
-    git fetch --quiet --no-tags --depth=200 "$remote" \
-        "+refs/heads/$default_branch:refs/heads/$default_branch" \
-        "+refs/heads/$default_branch:refs/remotes/$remote/$default_branch"
+# This is only for bb on this machine: the runner makes its own shallow clone, and
+# scripts/remote-verify-runner.sh fetches the base ref the ADR bookkeeping check needs there.
+if ! git rev-parse --verify --quiet "refs/heads/$default_branch" >/dev/null; then
+    git fetch --quiet --no-tags --depth=1 "${OMP_REMOTE_GIT_REMOTE:-origin}" \
+        "+refs/heads/$default_branch:refs/heads/$default_branch"
 fi
 
 # `bb remote` splits an --env value at commas, so the helper escapes them (see remote-verify-env.sh).
@@ -125,6 +121,7 @@ args=(
     --timeout=60m
     "$just_args_env"
     "--env=OMP_REMOTE_HEAD_COMMIT=$(git rev-parse HEAD)"
+    "--env=OMP_REMOTE_DEFAULT_BRANCH=$default_branch"
     "--env=OMP_REMOTE_HEAD_DIRTY=$(git status --porcelain | wc -l | tr -d ' ')"
 )
 if [ "$seed" = true ]; then
