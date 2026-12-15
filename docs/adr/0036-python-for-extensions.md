@@ -115,7 +115,7 @@ sidecar path enters the Python environment.
 contains package-local discovery/load errors, and projects manifest-sealed generated skills into
 the ordinary skill resolver. Portable Agent Plugins 1.0 packages are admitted only as contained,
 data-only skill/MCP resources by `crates/driver/src/discovery/skills.rs` and
-`crates/envd/src/mcp/discovery.rs`; their JavaScript/TypeScript hooks and tools are never executed.
+`crates/envd/src/mcp/config/discovery.rs`; their JavaScript/TypeScript hooks and tools are never executed.
 `crates/envd/src/exthost/{lifecycle.rs,extensions.rs}` and
 `crates/envd/src/worker.rs` own declaration freeze, activation, command/tool/hook/convar/
 Director/Component registration, and atomically retarget retained Python callbacks when a
