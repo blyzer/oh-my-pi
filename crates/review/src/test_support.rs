@@ -5,7 +5,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
 	Finding, FindingCategory, FindingDetails, FindingId, FindingPriority, FindingPublication,
-	FindingState, Recorded, ReviewSource, ReviewTarget, Revision,
+	FindingState, Recorded, ReviewSource, ReviewTarget, Revision, SourceRef, TargetRef,
 };
 
 /// Serializes then deserializes a value, so a test sees what a journal sees.
@@ -55,9 +55,9 @@ pub fn finding(id: &str) -> Finding {
 	Finding {
 		id:          FindingId::from(id),
 		details:     details(),
-		target:      Recorded::Known(range()),
+		target:      Recorded::Known(TargetRef::from(range())),
 		category:    Recorded::Known(FindingCategory::BlockingIssue),
-		source:      Recorded::Known(agent()),
+		source:      Recorded::Known(SourceRef::from(agent())),
 		state:       Recorded::Known(FindingState::Open),
 		publication: Recorded::Known(FindingPublication::Local),
 		anchor:      Some(Str::new("for i in 0..len - 1 {")),

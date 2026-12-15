@@ -1,5 +1,7 @@
 //! Who produced a finding.
 
+use std::sync::Arc;
+
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +33,35 @@ pub enum ReviewSource {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		model:      Option<Str>,
 	},
+}
+
+/// A shared, immutable handle to a [`ReviewSource`].
+///
+/// A finding names its source and every journal record clones the finding, so
+/// the four-string `Agent` form is held once behind an `Arc`. The handle is one
+/// pointer wide, a clone is a reference-count bump, and equality and hashing
+/// forward to the source. It serializes as the source itself, so the wire form
+/// is the one `ReviewSource` already has.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourceRef(Arc<ReviewSource>);
+
+impl SourceRef {
+	/// Holds `source` behind a shared handle.
+	pub fn new(source: ReviewSource) -> Self {
+		Self(Arc::new(source))
+	}
+
+	/// Borrows the source the handle holds.
+	pub fn as_source(&self) -> &ReviewSource {
+		&self.0
+	}
+}
+
+impl From<ReviewSource> for SourceRef {
+	fn from(source: ReviewSource) -> Self {
+		Self::new(source)
+	}
 }
 
 #[cfg(test)]

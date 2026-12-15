@@ -10,7 +10,50 @@ use omp_journal::{
 		RunRecord, RunStart, SettleStatus, vocabulary,
 	},
 };
+use omp_review::{
+	DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, ReviewSource,
+	ReviewTarget, Revision, SessionClosed, SessionOpened, SessionOutcome,
+};
 use tempfile::tempdir;
+
+fn review_session() -> ReviewSessionId {
+	ReviewSessionId::from("S-1")
+}
+
+fn review_binding() -> ReviewBinding {
+	ReviewBinding {
+		baseline:  Revision::parse(&"a".repeat(40)).expect("revision"),
+		candidate: Revision::parse(&"b".repeat(40)).expect("revision"),
+	}
+}
+
+fn review_opened() -> RunRecord {
+	let binding = review_binding();
+	RunRecord::Review(ReviewEvent::SessionOpened(SessionOpened {
+		session:   review_session(),
+		run:       Str::new_static("01RUN"),
+		phase:     Str::new_static("build"),
+		attempt:   1,
+		target:    ReviewTarget::RefRange { base: binding.baseline, head: binding.candidate },
+		reviewers: vec![ReviewSource::Human { handle: Str::new_static("alice") }],
+	}))
+}
+
+fn review_decided() -> RunRecord {
+	RunRecord::Review(ReviewEvent::DispositionDecided(DispositionDecided {
+		session:  review_session(),
+		binding:  review_binding(),
+		decision: ReviewDecision::Accept,
+	}))
+}
+
+fn review_closed() -> RunRecord {
+	RunRecord::Review(ReviewEvent::SessionClosed(SessionClosed {
+		session: review_session(),
+		binding: review_binding(),
+		outcome: SessionOutcome::Completed,
+	}))
+}
 
 fn start(digest: &str) -> RunStart {
 	RunStart {
@@ -270,4 +313,72 @@ fn a_new_run_log_declares_the_current_genesis_version() {
 	let genesis: omp_journal::data::Genesis =
 		serde_json::from_str(entries[0].data.as_str()).expect("genesis payload");
 	assert_eq!(genesis.version, omp_journal::data::GENESIS_VERSION);
+}
+
+/// Review records sit between a dispatch and its settle, chain through `by`
+/// like the adw kinds, and read back in order.
+#[test]
+fn review_records_round_trip_in_order_and_chain_through_by() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	{
+		let mut log = RunLog::create(&path, start("d1")).expect("create");
+		log.append(&dispatch(1)).expect("dispatch");
+		log.append(&review_opened()).expect("opened");
+		log.append(&review_decided()).expect("decided");
+		log.append(&review_closed()).expect("closed");
+		log.append(&settle(1, SettleStatus::Accepted))
+			.expect("settle");
+	}
+	let records = RunLog::read(&path).expect("read");
+	assert_eq!(records.len(), 6);
+	assert_eq!(records[1], dispatch(1));
+	assert_eq!(records[2], review_opened());
+	assert_eq!(records[3], review_decided());
+	assert_eq!(records[4], review_closed());
+	assert_eq!(records[5], settle(1, SettleStatus::Accepted));
+	let entries = Journal::scan_with(&path, &vocabulary()).expect("scan");
+	assert_eq!(entries.len(), 7);
+	for pair in entries.windows(2) {
+		assert_eq!(pair[1].by, Some(pair[0].id), "entries must chain through by");
+	}
+}
+
+/// A review record is not a terminal record: it appends to a finished run no
+/// more than any other record does.
+#[test]
+fn a_finished_run_refuses_review_records() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	let mut log = RunLog::create(&path, start("d1")).expect("create");
+	log.append(&RunRecord::Done(RunDone { accepted: true }))
+		.expect("done");
+	assert!(matches!(log.append(&review_opened()), Err(RunLogError::Finished)));
+	drop(log);
+	let (mut reopened, _) = RunLog::open(&path, "d1").expect("open");
+	assert!(matches!(reopened.append(&review_closed()), Err(RunLogError::Finished)));
+}
+
+#[test]
+fn a_run_log_with_review_records_still_resumes() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	{
+		let mut log = RunLog::create(&path, start("d1")).expect("create");
+		log.append(&dispatch(1)).expect("dispatch");
+		log.append(&review_opened()).expect("opened");
+	}
+	let (mut log, records) = RunLog::open(&path, "d1").expect("open");
+	assert_eq!(records.len(), 3);
+	assert_eq!(records[2], review_opened());
+	log.append(&settle(1, SettleStatus::Accepted))
+		.expect("append after a review record");
+	drop(log);
+	let entries = Journal::scan_with(&path, &vocabulary()).expect("scan");
+	assert_eq!(entries.len(), 5);
+	assert_eq!(
+		entries[4].by,
+		Some(entries[3].id),
+		"the next append chains from the last review record"
+	);
 }

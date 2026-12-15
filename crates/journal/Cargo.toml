@@ -14,6 +14,7 @@ cap-std.workspace = true
 memchr.workspace = true
 omp-ar.workspace = true
 omp-core.workspace = true
+omp-review.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strum.workspace = true
