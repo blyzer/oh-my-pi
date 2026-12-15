@@ -1673,6 +1673,8 @@ receive its control capabilities:
   symlinks, must be owned by the user running omp, and must not lie inside the workspace or an
   exec-writable root. `omp ext grant` runs the same checks before it grants or revokes.
 
+**Workspace DATA grants.** `omp ext grant <NAME> --workspace [--revoke] [--yes]` writes the DATA record of an extension under `<workspace>/.omp/extensions/<NAME>`. The record binds the workspace, the manifest and the code tree: an edit to any of them voids it, and admission grants that extension no DATA without a matching record. The command refuses an extension whose manifest declares no DATA capability, and asks for consent unless `--yes` is given. `--revoke` removes only this workspace's record. Admission applies the record only under a kernel-enforced exec sandbox.
+
 **Revoking a control grant does not reach running sessions.** `omp ext grant --revoke <id>` removes the extension's path-grant record from `grants.toml` and leaves every other record alone, then reports how many it removed. Admission reads the record when a session starts, so revoke affects new sessions only: a session that is already running keeps the capability until it restarts.
 
 #### 3.9.4 `RECORD`-based ownership

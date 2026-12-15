@@ -1257,6 +1257,61 @@ pub fn user_extension_grant_identity(
 	errors.into_iter().next().map_or(Ok(None), Err)
 }
 
+/// Exact operator DATA-grant identity that admission matches for one
+/// workspace-layer extension. `omp ext grant --workspace` writes a record built
+/// from it, so the issued grant and the admitted one cannot drift (ADR 0049).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceGrantIdentity {
+	/// The path-grant identity admission matches: extension id, canonical root,
+	/// publisher and the capability digest over the manifest and the code tree.
+	pub path:      PathGrantIdentity,
+	/// The canonical workspace the record binds to.
+	pub workspace: WorkspaceUri,
+	/// The DATA capabilities the manifest declares and an accepted record
+	/// grants. Empty when the manifest declares none.
+	pub data:      BTreeSet<Str>,
+}
+
+/// Finds the extension `id` under `<project_root>/.omp/extensions` and returns
+/// the DATA grant identity admission would match. `Ok(None)` means `id` is not
+/// a workspace-layer extension.
+///
+/// # Errors
+///
+/// A scan or manifest failure for the workspace root or the named package.
+pub fn workspace_extension_grant_identity(
+	project_root: &Path,
+	id: &str,
+) -> Result<Option<WorkspaceGrantIdentity>, NativeExtensionError> {
+	let mut found = Vec::new();
+	let mut errors = Vec::new();
+	collect_automatic_contained(
+		&project_root.join(EXTENSIONS_DIR),
+		RootOrigin::Workspace,
+		&mut found,
+		&mut errors,
+	);
+	for (loaded, _) in found {
+		if loaded.manifest.id.as_str() == id {
+			let declared = default_declared_capabilities(&loaded.manifest, &loaded.path)?;
+			let path =
+				path_grant_identity(&loaded.manifest.id, &loaded.root, &loaded.text, &declared)?;
+			let data: BTreeSet<Str> = Grants::supported(&declared_names(&declared))
+				.iter()
+				.map(Str::new)
+				.collect();
+			let workspace =
+				fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+			return Ok(Some(WorkspaceGrantIdentity {
+				path,
+				workspace: WorkspaceUri::for_directory(&workspace),
+				data,
+			}));
+		}
+	}
+	errors.into_iter().next().map_or(Ok(None), Err)
+}
+
 /// The grant atoms a user-layer manifest declares for its default feature
 /// selection.
 fn default_declared_capabilities(
