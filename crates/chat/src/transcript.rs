@@ -1545,7 +1545,7 @@ mod tests {
 			&retained,
 			&CardRegistry::standard(),
 			&UiContext::default(),
-			&Options::new(&local),
+			&crate::project::Options::new(&local),
 		);
 		let markers = blocks
 			.iter()
