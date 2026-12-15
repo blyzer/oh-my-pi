@@ -1663,6 +1663,43 @@ fn hook_message_is_a_journaled_notice_that_replays_rewinds_and_copies() {
 }
 
 #[test]
+fn rewind_marker_is_a_journaled_row_that_replays_after_the_rewind() {
+	let (mut host, _commands, _kernel, mut session) = kernel_host();
+	let before = session.head().expect("head");
+	append_named_notice(&mut session, "hook", "pre-commit", "Ran **3** checks");
+	assert_eq!(host.poll().expect("apply dom events"), NativeEffect::Consumed);
+	session.rewind(before).expect("rewind");
+	omp_chat::project::journal_rewind_marker(&mut session).expect("journal the marker");
+	host.poll().expect("apply the reset and the marker");
+	let markers = host
+		.blocks()
+		.into_iter()
+		.filter(|block| block.kind == BlockKind::Rewind)
+		.collect::<Vec<_>>();
+	assert_eq!(markers.len(), 1, "one row per rewind");
+	assert_eq!(markers[0].text.as_str(), omp_chat::project::REWIND_MARKER_TEXT);
+	assert!(
+		!host
+			.blocks()
+			.iter()
+			.any(|block| block.text.contains("Ran **3**")),
+		"the rewound notice is gone"
+	);
+	// The marker is a journal entry: a byte-for-byte copy replays it.
+	let replay_dir = tempfile::tempdir().expect("replay directory");
+	let replay_path = replay_dir.path().join("replay.oms");
+	std::fs::copy(session.journal_path(), &replay_path).expect("copy journal");
+	let replayed =
+		Session::open(replay_path, ComponentRegistry::standard()).expect("reopen copied journal");
+	let replayed_markers = block_views(replayed.dom(), true)
+		.into_iter()
+		.filter(|block| block.kind == BlockKind::Rewind)
+		.collect::<Vec<_>>();
+	assert_eq!(replayed_markers.len(), 1, "the marker survives a reopen");
+	assert_eq!(replayed_markers[0].text.as_str(), omp_chat::project::REWIND_MARKER_TEXT);
+}
+
+#[test]
 fn extension_message_folds_only_when_it_is_a_hook() {
 	let (mut host, _commands, _kernel, mut session) = kernel_host();
 	let body = "l1\nl2\nl3\nl4\nl5\nl6\nl7";

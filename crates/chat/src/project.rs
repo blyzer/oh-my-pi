@@ -39,6 +39,9 @@ pub enum BlockKind {
 	Notice,
 	/// Turn receipt.
 	Usage,
+	/// Rewind marker: one journaled row recording that a user rewind removed
+	/// turns (ADR 0034, owner answer Q6).
+	Rewind,
 	/// Maintenance divider: compaction, handoff, branch summary, or a
 	/// prompt-cache miss marker.
 	Divider,
@@ -337,6 +340,18 @@ pub(crate) fn project(
 						continue;
 					}
 					let kind = prop_text(node, PropId::Kind).unwrap_or_else(|| Str::new_static("info"));
+					if kind.as_str() == REWIND_MARKER_KIND {
+						let text = node.content.clone().unwrap_or_default();
+						blocks.push(rendered(
+							*handle,
+							BlockKind::Rewind,
+							text.clone(),
+							Mode::Mutable,
+							true,
+							rewind_row(text),
+						));
+						continue;
+					}
 					// Older journals stored custom messages as notices. They use
 					// the same visibility, replacement, and fallback projection.
 					if custom::message_kind(node).is_some() {
@@ -782,6 +797,48 @@ fn banner_block(banner: &Banner) -> RenderedBlock {
 	}
 }
 
+/// Journal notice kind of the rewind marker (ADR 0034, owner answer Q6).
+pub const REWIND_MARKER_KIND: &str = "rewind";
+
+/// Text of the rewind marker row.
+pub const REWIND_MARKER_TEXT: &str = "Rewound to this point — later messages were discarded.";
+
+/// Journals the rewind marker as one notice in the last retained turn.
+///
+/// Call it after `Session::rewind` and after reading the new head, so the
+/// marker is journaled as a child of the rewind target and replays on reopen. A
+/// rewind that leaves no turn journals nothing.
+pub fn journal_rewind_marker(
+	session: &mut omp_session::Session,
+) -> Result<(), omp_session::SessionError> {
+	let dom = session.dom();
+	let Some(turn) = dom.children(dom.body()).last().copied() else {
+		return Ok(());
+	};
+	let after = dom.children(turn).last().copied();
+	let cause = session
+		.head()
+		.ok_or(omp_session::SessionError::NoActiveTurn)?;
+	let node = omp_dom::NodeSpec::new(KnownTag::Notice)
+		.with_prop(PropId::Kind, Value::Str(Str::new_static(REWIND_MARKER_KIND)))
+		.with_prop(PropId::Name, Value::Str(Str::new_static("rewind")))
+		.with_content(Str::new_static(REWIND_MARKER_TEXT));
+	session.patch(omp_dom::Txn {
+		cause,
+		label: None,
+		ops: vec![omp_dom::Op::Ins { parent: turn, after, node }],
+	})?;
+	Ok(())
+}
+
+/// Rewind marker row: an info icon and the journaled text, one row.
+fn rewind_row(text: Str) -> impl IntoComponent {
+	dom! {
+		 <row gap=1 pad-x=1 fg=accent><icon name="info"/><text>{text}</text></row>
+	}
+	.into_component()
+}
+
 /// Observer-local typed update-availability card.
 fn update_block(update: &UpdateBanner, expanded: bool) -> RenderedBlock {
 	RenderedBlock {
@@ -1225,6 +1282,9 @@ pub(crate) const fn block_key(handle: Handle, kind: BlockKind) -> u64 {
 		BlockKind::Notice => 4,
 		BlockKind::Usage => 5,
 		BlockKind::Divider => 6,
+		// Rewind rows come from journal notices, never from a DOM handle alone, so
+		// they share the notice suffix instead of widening the 8-slot space.
+		BlockKind::Rewind => 4,
 	};
 	handle.get().saturating_mul(8).saturating_add(suffix)
 }

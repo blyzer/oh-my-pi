@@ -97,6 +97,8 @@ default_branch=${OMP_REMOTE_DEFAULT_BRANCH:-omp2}
 
 # bb resolves the default branch as a local branch (`git rev-parse <branch>`). A pull-request
 # checkout is a detached merge commit with no local branches, so fetch it shallowly when missing.
+# This is only for bb on this machine: the runner makes its own shallow clone, and
+# scripts/remote-verify-runner.sh fetches the base ref the ADR bookkeeping check needs there.
 if ! git rev-parse --verify --quiet "refs/heads/$default_branch" >/dev/null; then
     git fetch --quiet --no-tags --depth=1 "${OMP_REMOTE_GIT_REMOTE:-origin}" \
         "+refs/heads/$default_branch:refs/heads/$default_branch"
@@ -110,7 +112,7 @@ just_args_env=$(scripts/remote-verify-env.sh "$@")
 args=(
     --os=linux
     --arch=amd64
-    --container_image=docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:f7db0d4791247f032fdb4451b7c3ba90e567923a341cc6dc43abfc283436791a
+    --container_image=docker://ghcr.io/blyzer/omp-reapi@sha256:375faaa9dc58b46bf367c593fb2c4be3c5ff7b36d5230cc5b00b8c991ac588bf
     --runner_exec_properties=EstimatedCPU=8
     --runner_exec_properties=EstimatedMemory=16GB
     --runner_exec_properties=EstimatedFreeDiskBytes=60GB
@@ -119,6 +121,7 @@ args=(
     --timeout=60m
     "$just_args_env"
     "--env=OMP_REMOTE_HEAD_COMMIT=$(git rev-parse HEAD)"
+    "--env=OMP_REMOTE_DEFAULT_BRANCH=$default_branch"
     "--env=OMP_REMOTE_HEAD_DIRTY=$(git status --porcelain | wc -l | tr -d ' ')"
 )
 if [ "$seed" = true ]; then

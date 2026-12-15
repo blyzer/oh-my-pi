@@ -112,6 +112,32 @@ pub use notify::{
 	notify_desktop,
 };
 /// Builds a component tree from declarative markup.
+///
+/// Composition is checked where the markup is written. A parent-owned data tag
+/// compiles under its owner:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _select = dom! { <select><option>"a"</option></select> };
+/// let _text = dom! { <text>"plain"</text> };
+/// ```
+///
+/// The same data tag under the wrong parent is rejected at compile time:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><option>"a"</option></box> };
+/// ```
+///
+/// An element inside `<text>` is rejected at compile time:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <text><box/></text> };
+/// ```
 pub use omp_macros::dom;
 pub use overlay::{Layer, OverlayAnchor, OverlayBand, OverlayId, OverlayMargin, OverlayOptions};
 pub use paste::{Pasted, PastedImage};

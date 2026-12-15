@@ -201,7 +201,7 @@ remote-live-reapi-tests:
 # Save the BuildBuddy runner snapshot from the `omp2` base branch. The seed must not follow `origin/HEAD`.
 [group('remote')]
 remote-seed:
-    OMP_REMOTE_DEFAULT_BRANCH=omp2 scripts/remote-verify.sh --seed test-pkg omp-envd
+    OMP_REMOTE_DEFAULT_BRANCH=omp2 scripts/remote-verify.sh --seed remote-plain-test omp-envd
 
 ## Fast connectivity/auth probe; no Cargo work.
 [group('remote')]

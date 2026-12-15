@@ -90,9 +90,9 @@ and `{@render usage}` are semantic; the renderer resolves them (0032).
 
 **Status: Partially implemented.** Typed `dom!`/`view!` construction and HTML-style degradation exist; runtime-markup control flow and a web projection are not found. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
-- Construction: `crates/macros/src/{dom,view,markup}.rs` (`dom!`, `view!`); cards in `crates/chat/src/cards`; `AGENTS.md` records that there is no `layout!` macro.
+- Construction: `crates/macros/src/{dom,view,markup}.rs` (`dom!`, `view!`); cards in `crates/chat/src/cards`; `AGENTS.md` records that there is no `layout!` macro; the codebase does not have one (`crates/macros` provides `dom!` and `view!` only).
 - Degradation and inheritance: unknown tags become `CustomElement` (`crates/tui/src/components/custom.rs`); props inherit and are typed in `crates/tui/src/props.rs`; extension custom messages in `crates/session/src/custom_message.rs` and `crates/chat/src/notices/custom.rs`.
-- Gap: the ADR's example uses `{#if}`, `{#each}` and `{@render}` in runtime markup; searching `crates/tui`, `crates/chat` and `crates/macros` found none. No web or remote-inspector projection of the markup was found. Compile-time rejection of misplaced children is unverified.
+- Gap: the ADR's example uses `{#if}`, `{#each}` and `{@render}` in runtime markup; searching `crates/tui`, `crates/chat` and `crates/macros` found none. No web or remote-inspector projection of the markup was found. Compile-time rejection of misplaced children is verified for two cases: a parent-owned data tag under the wrong owner (`<box><option>`) and an element inside `<text>`. Both are proved by `compile_fail` doctests on `omp_tui::dom` (`crates/tui/src/lib.rs`), with a positive case in the same doc block that compiles.
 
 ### Implementation notes (carried over)
 
