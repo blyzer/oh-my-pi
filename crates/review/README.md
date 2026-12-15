@@ -11,7 +11,10 @@ the review events a run journal records (ADR 0082 S1 to S3).
   JSON from a model; `verdict_summary` renders one deterministic line. A
   `Finding` wraps the `FindingDetails` with an id, the range it was recorded
   against, a category, a source, a lifecycle state, a publication state and the
-  anchor text a re-review matches on (`Finding::fingerprint`).
+  anchor text a re-review matches on (`Finding::fingerprint`). The range and
+  the source are held as shared `TargetRef` and `SourceRef` handles, so cloning
+  a finding bumps two reference counts instead of copying the values; the wire
+  form is the same as the plain `ReviewTarget` and `ReviewSource`.
 - **Sessions.** A `ReviewSession` holds the target (`ReviewTarget::RefRange`
   with resolved `Revision`s), the baseline and candidate revisions, the
   reviewers, the findings, the coverage and the disposition. Disposition is per
