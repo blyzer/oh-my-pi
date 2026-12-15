@@ -209,7 +209,13 @@ pub trait ScheduleDeliveryBackend: Send + Sync + 'static {
 pub enum DurableScheduleError {
 	/// SQLite journal or replay failed.
 	#[error("schedule storage failed: {0}")]
-	Storage(Str),
+	Sqlite(#[from] rusqlite::Error),
+	/// Journal payload failed JSON encoding or decoding.
+	#[error("schedule storage failed: {0}")]
+	Json(#[from] serde_json::Error),
+	/// Journal directory could not be created.
+	#[error("schedule storage failed: {0}")]
+	Io(#[from] std::io::Error),
 	/// Declaration identity is absent.
 	#[error("schedule was not found")]
 	NotFound,
@@ -238,26 +244,6 @@ pub enum DurableScheduleError {
 	/// The durable owner task exited.
 	#[error("durable scheduler owner stopped")]
 	Closed,
-}
-
-impl DurableScheduleError {
-	/// Constructs a storage failure, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn storage(cause: impl std::fmt::Display) -> Self {
-		Self::Storage(sf!("{cause}"))
-	}
-}
-
-impl From<rusqlite::Error> for DurableScheduleError {
-	fn from(error: rusqlite::Error) -> Self {
-		Self::Storage(Str::from(error.to_string()))
-	}
-}
-
-impl From<serde_json::Error> for DurableScheduleError {
-	fn from(error: serde_json::Error) -> Self {
-		Self::Storage(Str::from(error.to_string()))
-	}
 }
 
 /// Cloneable generation-fenced handle to the environment-owned scheduler.
@@ -1326,7 +1312,7 @@ struct ScheduleJournal {
 impl ScheduleJournal {
 	fn open(path: &Path) -> Result<Self, DurableScheduleError> {
 		if let Some(parent) = path.parent() {
-			fs::create_dir_all(parent).map_err(DurableScheduleError::storage)?;
+			fs::create_dir_all(parent).map_err(DurableScheduleError::Io)?;
 		}
 		let connection = Connection::open(path)?;
 		connection.execute_batch(
