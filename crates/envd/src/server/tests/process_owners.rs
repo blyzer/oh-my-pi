@@ -173,7 +173,7 @@ async fn process_list_shows_an_extension_only_its_own_processes() {
 }
 
 /// ADR 0076 S2b: get, attach, signal, stop, restart and input against another
-/// owner's process are NotFound, and the owner still reaches its own process.
+/// owner's process are `NotFound`, and the owner still reaches its own process.
 #[tokio::test]
 async fn process_get_attach_signal_stop_restart_and_input_refuse_another_owner_as_not_found() {
 	let pair = process_pair_server("trusted").await;

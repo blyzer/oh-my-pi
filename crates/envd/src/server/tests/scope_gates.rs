@@ -324,7 +324,7 @@ async fn listed_names(frames: &Frames, request_id: u64, scoped: bool) -> Vec<Str
 /// the env.process gate, whatever its envelope declares. The worker profile
 /// keeps the process surface closed to a sandboxed worker, because a started
 /// process runs on the host outside the worker's sandbox. A trusted-tier
-/// extension reaches the owner view; process_owners.rs pins that.
+/// extension reaches the owner view; `process_owners.rs` pins that.
 #[tokio::test]
 async fn sandboxed_extension_named_process_frames_are_refused() {
 	let owned = process_pair_server("sandboxed").await;

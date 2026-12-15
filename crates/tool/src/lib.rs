@@ -503,11 +503,13 @@ impl FetchEffects {
 	}
 }
 
-/// Maximum declared named-process authority for one tool revision: starting,
-/// listing, attaching to, signalling, stopping, restarting and feeding input to
-/// the environment's named processes. A started process runs a script, so this
-/// domain is exec-tier authority. Presence permits it; there is no narrower
-/// field, because a process is reached only through the owner that started it.
+/// Maximum declared named-process authority for one tool revision.
+///
+/// Covers starting, listing, attaching to, signalling, stopping, restarting and
+/// feeding input to the environment's named processes. A started process runs a
+/// script, so this domain is exec-tier authority. Presence permits it; there is
+/// no narrower field, because a process is reached only through the owner that
+/// started it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProcessEffects {}
 
