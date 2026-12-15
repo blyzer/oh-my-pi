@@ -2941,6 +2941,36 @@ default = false
 	}
 
 	#[test]
+	fn first_party_array_settings_admit_and_skip_convar_registration() {
+		let tree = tempfile::tempdir().expect("tree");
+		let project = tree.path().join("project");
+		let extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+		let roots = [extensions.join("pr-review"), extensions.join("welcome-chrome")];
+		let admitted = admit_native_extensions(&project, tree.path(), NativeAdmissionOptions {
+			explicit_roots:    &roots,
+			mode:              NativeLoadMode::ExplicitOnly,
+			include_workspace: false,
+			setting_overrides: &[],
+			disabled:          &[],
+		})
+		.expect("first-party array settings admit");
+		assert_eq!(admitted.len(), 2);
+		let con = omp_con::Ctx::new();
+		for entry in &admitted {
+			let spec = &entry.spec;
+			omp_envd::exthost::register_extension_setting_convars(
+				&con,
+				spec.key.extension().as_str(),
+				&spec.manifest.setting_schemas,
+				&spec.settings,
+			)
+			.expect("array settings register without a convar");
+		}
+		assert!(con.get("ext::omp.pr-review::areas").is_none(), "array settings are not convars");
+		assert!(con.get("ext::omp.welcome-chrome::tips").is_none());
+	}
+
+	#[test]
 	fn pyproject_tool_omp_is_the_only_source_manifest_projection() {
 		let tree = tempfile::tempdir().expect("tree");
 		let project = tree.path().join("project");

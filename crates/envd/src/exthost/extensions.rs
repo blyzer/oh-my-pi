@@ -125,6 +125,11 @@ pub fn register_extension_setting_convars(
 	resolved: &serde_json::Map<String, JsonValue>,
 ) -> Result<(), ExtensionConvarError> {
 	for (key, schema) in settings {
+		// An array setting has no scalar control-plane value. The extension reads
+		// it from its resolved settings map, so it is not a convar.
+		let Some(ty) = convar_type(schema) else {
+			continue;
+		};
 		let effective = resolved.get(key.as_str());
 		let baseline = match schema.default.as_ref() {
 			Some(default) => serde_json::to_value(default)
@@ -172,17 +177,17 @@ pub fn register_extension_setting_convars(
 			}
 		}
 		ctx.register_dynamic_var(DynamicVarSpec {
-			name:    name.clone(),
-			desc:    schema
+			name: name.clone(),
+			desc: schema
 				.description
 				.clone()
 				.unwrap_or_else(|| sf!("Setting {key} declared by extension {extension}")),
-			ty:      convar_type(schema),
-			flags:   VarFlags::ARCHIVE
+			ty,
+			flags: VarFlags::ARCHIVE
 				.with(VarFlags::SESSION)
 				.with(VarFlags::REPLICATED),
 			default: baseline.clone(),
-			meta:    meta.into(),
+			meta: meta.into(),
 		})
 		.map_err(|source| ExtensionConvarError::Control {
 			extension: Str::new(extension),
@@ -208,11 +213,12 @@ pub fn register_extension_setting_convars(
 	Ok(())
 }
 
-fn convar_type(schema: &SettingSchema) -> &'static TypeSpec {
+const fn convar_type(schema: &SettingSchema) -> Option<&'static TypeSpec> {
 	match schema.kind {
-		SettingType::Boolean => TypeSpec::BOOL,
-		SettingType::Number => TypeSpec::FLOAT,
-		SettingType::String | SettingType::Enum => TypeSpec::STR,
+		SettingType::Boolean => Some(TypeSpec::BOOL),
+		SettingType::Number => Some(TypeSpec::FLOAT),
+		SettingType::String | SettingType::Enum => Some(TypeSpec::STR),
+		SettingType::Array => None,
 	}
 }
 
@@ -229,6 +235,7 @@ fn convar_value(schema: &SettingSchema, value: &JsonValue) -> Option<ConValue> {
 				.any(|allowed| allowed == value)
 				.then(|| ConValue::Str(Str::new(value)))
 		},
+		SettingType::Array => None,
 	}
 }
 

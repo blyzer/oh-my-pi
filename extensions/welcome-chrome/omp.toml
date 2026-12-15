@@ -30,8 +30,9 @@ phase = "observe"
 order = 40
 failure = "fail-open"
 
-[settings]
-tips = [
+[settings.tips]
+type = "array"
+default = [
   "Use /help to discover commands without leaving the composer.",
   "Resume a recent session to keep its durable journal and context.",
   "Named icons and theme tokens adapt to the active terminal.",
