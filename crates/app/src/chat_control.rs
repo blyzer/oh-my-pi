@@ -1736,6 +1736,12 @@ impl<C: omp_agent::Inference> Controller<C> {
 						self.home.register(&self.session);
 						self.kernel.resync_session_state(&self.session);
 						let new_head = self.head()?;
+						if let Err(error) = omp_chat::project::journal_rewind_marker(&mut self.session) {
+							self.reply(
+								Severity::Warn,
+								crate::fault_in("Rewound, but the rewind marker was not journaled", error),
+							);
+						}
 						let cancelled_jobs = work
 							.terminate
 							.iter()

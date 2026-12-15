@@ -81,8 +81,6 @@ pub struct Local {
 	banner:          Option<Banner>,
 	/// Observer-local validated startup update availability.
 	update:          Option<UpdateBanner>,
-	/// Rewind markers of this session, oldest first.
-	rewinds:         Vec<RewindMarker>,
 	/// Distinguishes successive observer rows so a new one mounts fresh.
 	banner_serial:   u64,
 }
@@ -106,19 +104,6 @@ pub struct Banner {
 	pub key:  u64,
 	/// Row text without the leading success icon.
 	pub text: Str,
-}
-
-/// A journaled rewind marker: one finalized row emitted where a rewind removed
-/// turns (ADR 0034, owner answer Q6). It stays in the transcript for the
-/// session.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RewindMarker {
-	/// Stable block key, unique among observer rows.
-	pub key:   u64,
-	/// Number of retained turns the marker follows.
-	pub after: usize,
-	/// Row text without the leading icon.
-	pub text:  Str,
 }
 
 /// Observer-local update card identity and typed payload.
@@ -172,12 +157,6 @@ impl Local {
 	#[must_use]
 	pub const fn stream_head(&self) -> Option<StreamHead> {
 		self.head
-	}
-
-	/// Rewind markers of this session, oldest first.
-	#[must_use]
-	pub fn rewinds(&self) -> &[RewindMarker] {
-		&self.rewinds
 	}
 
 	/// The observer-local banner row, if one is pending.
@@ -288,9 +267,6 @@ impl Local {
 	/// records the transcript row it leaves behind.
 	pub fn on_reset(&mut self, previous: &Dom, next: &Dom) -> ResetKind {
 		let kind = classify_reset(previous, next);
-		if kind == ResetKind::NewSession {
-			self.rewinds.clear();
-		}
 		let text = match kind {
 			ResetKind::NewSession => Str::new_static("New session started"),
 			ResetKind::ContextReset { dropped } => Str::new(format!(
@@ -299,14 +275,6 @@ impl Local {
 			)),
 			ResetKind::Rewind => {
 				self.banner = None;
-				if is_rewind(previous, next) {
-					self.banner_serial = self.banner_serial.wrapping_add(1);
-					self.rewinds.push(RewindMarker {
-						key:   Self::BANNER_KEY_BASE + self.banner_serial,
-						after: next.children(next.body()).len(),
-						text:  Str::new_static("Rewound to this point — later messages were discarded."),
-					});
-				}
 				return kind;
 			},
 		};
@@ -315,16 +283,6 @@ impl Local {
 		self.started.clear();
 		kind
 	}
-}
-
-/// A rewind drops turns from the session it started in: fewer turns than
-/// before, and no different title on either side. A resume into another
-/// session is not a rewind.
-fn is_rewind(previous: &Dom, next: &Dom) -> bool {
-	let turns = |dom: &Dom| dom.children(dom.body()).len();
-	let title = |dom: &Dom| StatusLine::from_dom(dom).name;
-	let other_session = matches!((title(previous), title(next)), (Some(a), Some(b)) if a != b);
-	turns(next) > 0 && turns(next) < turns(previous) && !other_session
 }
 
 /// An emptied body is a new session unless the snapshot still carries the
@@ -1515,8 +1473,7 @@ mod tests {
 		assert_eq!(local.on_reset(&before, &reset_dom(None, 0)), ResetKind::NewSession);
 		assert_eq!(local.banner().map(|banner| banner.text.as_str()), Some("New session started"));
 		assert_eq!(local.on_reset(&before, &reset_dom(None, 1)), ResetKind::Rewind);
-		assert!(local.banner().is_none(), "a rewind replaces the session banner");
-		assert_eq!(local.rewinds().len(), 1, "a rewind journals one marker");
+		assert!(local.banner().is_none(), "rewinds and resumes announce nothing");
 		let titled = reset_dom(Some("refactor"), 3);
 		assert_eq!(
 			local.on_reset(&titled, &reset_dom(Some("refactor"), 0)),
@@ -1531,45 +1488,6 @@ mod tests {
 			ResetKind::NewSession,
 			"a different title is a different session"
 		);
-	}
-
-	#[test]
-	fn rewind_emits_one_finalized_marker_after_the_retained_turns() {
-		let mut local = Local::default();
-		assert_eq!(local.on_reset(&reset_dom(None, 3), &reset_dom(None, 1)), ResetKind::Rewind);
-		assert_eq!(local.rewinds().len(), 1, "one marker per rewind");
-		let marker = local.rewinds()[0].clone();
-		assert_eq!(marker.after, 1, "the marker follows the one retained turn");
-		let retained = reset_dom(None, 1);
-		let blocks = project(
-			&retained,
-			&CardRegistry::standard(),
-			&UiContext::default(),
-			&crate::project::Options::new(&local),
-		);
-		let markers = blocks
-			.iter()
-			.filter(|block| block.view.kind == BlockKind::Rewind)
-			.collect::<Vec<_>>();
-		assert_eq!(markers.len(), 1, "one row is journaled for the rewind");
-		assert!(markers[0].view.finalized, "the marker is finalized");
-		assert_eq!(markers[0].view.text.as_str(), marker.text.as_str());
-		let at = blocks
-			.iter()
-			.position(|block| block.view.kind == BlockKind::Rewind)
-			.expect("marker block");
-		assert!(at > 0, "the marker comes after the retained turn");
-		assert!(
-			blocks[..at]
-				.iter()
-				.all(|block| block.view.kind != BlockKind::Rewind)
-		);
-		assert_eq!(local.on_reset(&reset_dom(None, 2), &reset_dom(None, 1)), ResetKind::Rewind);
-		assert_eq!(local.rewinds().len(), 2, "a second rewind adds a second marker");
-		assert_ne!(local.rewinds()[0].key, local.rewinds()[1].key);
-		let titled = reset_dom(Some("refactor"), 3);
-		assert_eq!(local.on_reset(&titled, &reset_dom(Some("other"), 1)), ResetKind::Rewind);
-		assert_eq!(local.rewinds().len(), 2, "a resume into another session is not a rewind");
 	}
 
 	#[test]
