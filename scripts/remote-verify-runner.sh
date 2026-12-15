@@ -23,6 +23,16 @@ stamp() { printf '\n=== %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 stamp "runner: $(uname -sm), $(nproc) cpus, $(free -g | awk '/Mem:/ {print $2 " GB"}')"
 git status --short | head -20 # the local changes bb mirrored, if any
 
+# bb clones the runner shallowly (`git fetch --depth=1 origin <HEAD>`) and checks HEAD out as a branch,
+# so origin/<base> and the history joining it to HEAD are absent. `just check-adr-bookkeeping` runs
+# `--base origin/omp2 --merge-base` and needs both: fetch the base and deepen HEAD, 200 commits
+# (ci.yml's bookkeeping job uses 100 for its own PR range). A failure only warns: most recipes do not
+# need the ref, and the bookkeeping check then reports the missing ref itself.
+base_branch=${OMP_REMOTE_DEFAULT_BRANCH:-omp2}
+git fetch --quiet --no-tags --depth=200 origin \
+	"+refs/heads/$base_branch:refs/remotes/origin/$base_branch" "$(git rev-parse HEAD)" ||
+	echo "warning: could not fetch origin/$base_branch; recipes that diff against it will fail" >&2
+
 # The Cargo caches grow without bound: every run, pull requests included, resumes the omp2 snapshot
 # (bb checks each one out as branch omp2), and every dependency graph a run builds leaves its
 # artifacts behind. The disk is mounted noatime and cargo has no target-dir GC, so live artifacts
