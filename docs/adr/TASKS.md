@@ -607,6 +607,10 @@ Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md
 - **DONE** ADR 0082 S5 council decision recorded at `/private/tmp/adr-scoping/adr0082-s5-egm-decision.md` (COUNCIL-DECIDED 2026-12-14; owner may override): `review@1` fixture via making `pr-review` loadable and recording one real run; `Recorded<T>` on `title`, `confidence`, `line_end`. Slices still need the owner's go-ahead.
 - **OPEN** ADR 0082 S3 review kinds: `ec76198fa8` (branch `feat/adr0082-s3-journal-kinds` at `90abcd384b`) passes omp-review, omp-journal, omp-adw, omp-driver and omp-envd on BuildBuddy; `large_enum_variant` is resolved by decision 3(a) (no finding on the changed lines, `892b452b`); the lost `Eq` derive is the recorded deviation 3(c). Still open: an envd `struct Finding` name collision, which the ADR does not address.
 
+## ADR 0034 — rewind marker (Q6, tracking)
+
+- **DONE 2026-12-15** on `feat/adr0034-rewind-marker` (commits 31b320400a, b7ac3d65c2, fb80b5a979): `transcript.rs` journals one finalized rewind marker per same-session rewind (`BlockKind::Rewind`). BuildBuddy: `cargo check -p omp-chat` exit 0; `nextest -p omp-chat` 828 passed, 0 skipped; `cargo clippy -p omp-chat --all-targets` exit 0, no new warnings in the touched files. OPEN: the PR, and the TLA+ model of the marker (ADR 0034 Specification requires spec-first changes to commit/finalization behavior).
+
 ## ADR 0034 — resize policy convar removal (tracking)
 
 - **OPEN** Delete the `cl_resize_policy` convar and `resize_policy_tests` (`crates/chat/src/host.rs`, `mod resize_policy_tests`) in the release after the one that keeps them registered. The ADR 0034 status (resize Q3) names this removal; no release is set yet. Owner to schedule.
