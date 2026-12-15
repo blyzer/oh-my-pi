@@ -5,7 +5,7 @@
 # nothing may be fetched at run time.
 #
 # Build and pin workflow (run when rust-toolchain.toml, fetch-python.sh TAG/VER,
-# or the nextest pin changes). The build context MUST be the repository root,
+# or the nextest or buf pin changes). The build context MUST be the repository root,
 # because the CPython layer copies crates/py:
 #
 #   docker build -f scripts/exec-image/Dockerfile -t omp-exec-remote:candidate .
@@ -82,6 +82,21 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
 COPY crates/py /build/crates/py
 RUN /build/crates/py/scripts/fetch-python.sh /opt/omp-python \
     && rm -rf /build
+
+# ── buf ───────────────────────────────────────────────────────────────────────
+# `just lint` and `just fmt-check` run buf over crates/proto, and the remote
+# action cannot fetch it at run time, so it is baked here. Same release asset and
+# sha256 as the "Install pinned buf" step of .github/workflows/ci.yml (the
+# Linux x86_64 entry of buf's sha256.txt): bump the two together. The asset is
+# x86_64-only, which is the only platform this image is built for.
+ARG BUF_VERSION=1.73.0
+ARG BUF_SHA256=8f2986298ad08f0cc1bf999b9797b7c383adf32d7edf0f73d6f1e1a701baeac1
+RUN curl --fail --location --silent --show-error \
+        "https://github.com/bufbuild/buf/releases/download/v${BUF_VERSION}/buf-Linux-x86_64" \
+        --output /tmp/buf \
+    && printf '%s  %s\n' "${BUF_SHA256}" /tmp/buf | sha256sum --check --status \
+    && install -m 0755 /tmp/buf /usr/local/bin/buf \
+    && rm /tmp/buf
 
 # ── Action environment ────────────────────────────────────────────────────────
 # PATH makes just/cargo/rustup findable by REAPI without shell sourcing.

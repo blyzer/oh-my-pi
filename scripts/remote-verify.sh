@@ -97,9 +97,15 @@ default_branch=${OMP_REMOTE_DEFAULT_BRANCH:-omp2}
 
 # bb resolves the default branch as a local branch (`git rev-parse <branch>`). A pull-request
 # checkout is a detached merge commit with no local branches, so fetch it shallowly when missing.
-if ! git rev-parse --verify --quiet "refs/heads/$default_branch" >/dev/null; then
-    git fetch --quiet --no-tags --depth=1 "${OMP_REMOTE_GIT_REMOTE:-origin}" \
-        "+refs/heads/$default_branch:refs/heads/$default_branch"
+# The ADR bookkeeping check (justfile `check-adr-bookkeeping`) runs `--base origin/$default_branch
+# --merge-base`, which needs the remote-tracking ref and enough history to reach the merge base with
+# HEAD: fetch both refs, 200 commits deep (ci.yml's bookkeeping job uses 100 for its own PR range).
+remote=${OMP_REMOTE_GIT_REMOTE:-origin}
+if ! git rev-parse --verify --quiet "refs/heads/$default_branch" >/dev/null \
+    || ! git rev-parse --verify --quiet "refs/remotes/$remote/$default_branch" >/dev/null; then
+    git fetch --quiet --no-tags --depth=200 "$remote" \
+        "+refs/heads/$default_branch:refs/heads/$default_branch" \
+        "+refs/heads/$default_branch:refs/remotes/$remote/$default_branch"
 fi
 
 # `bb remote` splits an --env value at commas, so the helper escapes them (see remote-verify-env.sh).
@@ -110,7 +116,7 @@ just_args_env=$(scripts/remote-verify-env.sh "$@")
 args=(
     --os=linux
     --arch=amd64
-    --container_image=docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:f7db0d4791247f032fdb4451b7c3ba90e567923a341cc6dc43abfc283436791a
+    --container_image=docker://ghcr.io/blyzer/omp-reapi@sha256:594261301b292693d05d8eff36bd03a27cd3463acb85bacd4433aee2b616796f
     --runner_exec_properties=EstimatedCPU=8
     --runner_exec_properties=EstimatedMemory=16GB
     --runner_exec_properties=EstimatedFreeDiskBytes=60GB
