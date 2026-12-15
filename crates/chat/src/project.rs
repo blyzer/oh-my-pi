@@ -803,7 +803,8 @@ pub const REWIND_MARKER_KIND: &str = "rewind";
 /// Text of the rewind marker row.
 pub const REWIND_MARKER_TEXT: &str = "Rewound to this point — later messages were discarded.";
 
-/// Journals the rewind marker: one notice at the end of the last retained turn.
+/// Journals the rewind marker as one notice in the last retained turn.
+///
 /// Call it after `Session::rewind` and after reading the new head, so the
 /// marker is journaled as a child of the rewind target and replays on reopen. A
 /// rewind that leaves no turn journals nothing.
