@@ -108,5 +108,6 @@ Record wall time, client CPU and peak memory (`scripts/measure-recipe.py`) in
   `ghcr.io/blyzer/omp-reapi@sha256:375faaa9dc58b46bf367c593fb2c4be3c5ff7b36d5230cc5b00b8c991ac588bf`
   The index holds one `linux/amd64` manifest (`sha256:cd55449c…`). `scripts/remote-verify.sh` pins this digest.
 - Inside the image as `buildbuddy` (`container run --rm --arch amd64`, repository mounted read-only): `buf 1.73.0`, `just 1.59.0`, `cargo-nextest 0.9.146`, `uv 0.13.15`, `python3` 3.11.2. `cargo`, `rustfmt` and `clippy` resolve to the pinned `nightly-2026-08-08` from `rust-toolchain.toml`. `CARGO_HOME` is writable. `cargo metadata --offline` fails in a fresh container because its registry is empty; the remote runs resolve crates.
+- `scripts/remote-verify-runner.sh` fetches `origin/omp2` (depth 200) and HEAD on the runner, so `check-adr-bookkeeping --merge-base` finds the base. The fetch in `remote-verify.sh` runs on the Mac only and never reaches the runner.
 - Not in the image: `cargo-deny` and `bwrap`. The recipes that need them install them at run time when missing (`remote-plain-test`, `remote-license-check`, `remote-live-bubblewrap`).
-- The image change also changes the BuildBuddy snapshot key, so the next remote run is cold until a snapshot is seeded with `--seed`.
+- The image change also changes the BuildBuddy snapshot key, so the next remote run is cold until a snapshot is seeded: `just remote-seed` runs `remote-plain-test omp-envd` on `omp2`, which installs bubblewrap.
