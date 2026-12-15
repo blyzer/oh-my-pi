@@ -189,6 +189,7 @@ Effects(
     exec: ExecEffects | None = None,
     inference: InferenceEffects | None = None,
     subagents: int = 0,
+    process: ProcessEffects | None = None,
 )
 ```
 
@@ -200,6 +201,7 @@ Combines the maximum static effect envelope for a device.
 | `exec` | `ExecEffects | None` | `None` | Command and network envelope. |
 | `inference` | `InferenceEffects | None` | `None` | Nested inference envelope. |
 | `subagents` | `int` | `0` | Maximum subagents. |
+| `process` | `ProcessEffects | None` | `None` | Named-process supervision. Exec-tier. |
 
 ```python
 limits = omp.Effects(
