@@ -17,7 +17,7 @@ use crate::{
 		usage,
 	},
 	reaction, thinking,
-	transcript::{Banner, Local, REVEAL_HORIZON, StreamHead, UpdateBanner},
+	transcript::{Banner, Local, REVEAL_HORIZON, RewindMarker, StreamHead, UpdateBanner},
 };
 
 /// Semantic transcript block class.
@@ -39,6 +39,9 @@ pub enum BlockKind {
 	Notice,
 	/// Turn receipt.
 	Usage,
+	/// Rewind marker: one finalized row recording that a rewind removed turns
+	/// (ADR 0034, owner answer Q6).
+	Rewind,
 	/// Maintenance divider: compaction, handoff, branch summary, or a
 	/// prompt-cache miss marker.
 	Divider,
@@ -165,6 +168,14 @@ pub(crate) fn project(
 	// past notices and tool cards but never past an earlier reply.
 	let mut reaction_target: Option<ReactionTarget> = None;
 	for (index, turn) in turns.iter().enumerate() {
+		blocks.extend(
+			options
+				.local
+				.rewinds()
+				.iter()
+				.filter(|marker| marker.after == index)
+				.map(rewind_block),
+		);
 		let Some(turn_node) = dom.get(*turn) else {
 			continue;
 		};
@@ -437,6 +448,14 @@ pub(crate) fn project(
 			));
 		}
 	}
+	blocks.extend(
+		options
+			.local
+			.rewinds()
+			.iter()
+			.filter(|marker| marker.after >= turns.len())
+			.map(rewind_block),
+	);
 	if let Some((handle, exit)) = omp_session::latest_session_exit(dom)
 		&& let (Some(text), Some(component)) = (session_exit::text(&exit), session_exit::block(&exit))
 	{
@@ -773,6 +792,26 @@ fn banner_block(banner: &Banner) -> RenderedBlock {
 			key:       banner.key,
 			kind:      BlockKind::Notice,
 			text:      banner.text.clone(),
+			mode:      Mode::Mutable,
+			finalized: true,
+		},
+		component:   component.into_component(),
+		description: None,
+		stream:      None,
+	}
+}
+
+/// One-row rewind marker, journaled once per rewind (ADR 0034, owner answer
+/// Q6).
+fn rewind_block(marker: &RewindMarker) -> RenderedBlock {
+	let component = dom! {
+		 <row gap=1 pad-x=1 fg=accent><icon name="info"/><text>{marker.text.clone()}</text></row>
+	};
+	RenderedBlock {
+		view:        BlockView {
+			key:       marker.key,
+			kind:      BlockKind::Rewind,
+			text:      marker.text.clone(),
 			mode:      Mode::Mutable,
 			finalized: true,
 		},
