@@ -30,8 +30,8 @@ pub use finding::{
 	Finding, FindingCategory, FindingFingerprint, FindingId, FindingPublication, FindingState,
 	RejectionReason, RejectionReasonError, StateSetter,
 };
-pub use git::{ReviewTarget, Revision, RevisionError};
-pub use provenance::ReviewSource;
+pub use git::{ReviewTarget, Revision, RevisionError, TargetRef};
+pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;
 pub use session::{ReviewDecision, ReviewDisposition, ReviewSession, ReviewSessionId};
 

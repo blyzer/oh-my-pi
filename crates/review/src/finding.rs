@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 use thiserror::Error;
 
-use crate::{FindingDetails, Recorded, ReviewSource, ReviewTarget};
+use crate::{FindingDetails, Recorded, SourceRef, TargetRef};
 
 string_id!(
 	/// Stable identity of one finding.
@@ -235,11 +235,11 @@ pub struct Finding {
 	pub details:     FindingDetails,
 	/// The range the finding was recorded against; a head change binds a
 	/// finding to the range it was raised on.
-	pub target:      Recorded<ReviewTarget>,
+	pub target:      Recorded<TargetRef>,
 	/// Kind of remark.
 	pub category:    Recorded<FindingCategory>,
 	/// Who produced it.
-	pub source:      Recorded<ReviewSource>,
+	pub source:      Recorded<SourceRef>,
 	/// Lifecycle state.
 	pub state:       Recorded<FindingState>,
 	/// Publication state, kept per finding.
@@ -419,6 +419,24 @@ mod tests {
 		let encoded = serde_json::to_value(&without_anchor).expect("serialize finding");
 		assert!(encoded.get("anchor").is_none());
 		assert_eq!(round_trip(&without_anchor), without_anchor);
+	}
+
+	#[test]
+	fn a_finding_keeps_the_wire_form_of_its_target_and_source() {
+		let value = serde_json::to_value(finding("F-6")).expect("serialize finding");
+		assert_eq!(
+			value["target"],
+			json!({"status": "known", "value": {
+				"kind": "ref_range", "base": "a".repeat(40), "head": "b".repeat(40)
+			}})
+		);
+		assert_eq!(
+			value["source"],
+			json!({"status": "known", "value": {
+				"kind": "agent", "area": "security", "reviewer": "reviewer-1",
+				"invocation": "run-7/agent-2", "model": "model-alpha"
+			}})
+		);
 	}
 
 	#[test]
