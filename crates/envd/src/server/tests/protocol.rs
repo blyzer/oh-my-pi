@@ -1521,7 +1521,9 @@ fn exec_scope(programs: &[&str]) -> omp_ext::scope::ScopeGrants {
 	omp_ext::scope::ScopeGrants::from_declared(&declared)
 }
 
-/// A connection whose manifest scopes `env.exec` to `programs`.
+/// A session connection carrying a manifest `env.exec` scope for `programs`.
+/// The scope rides the connection, so the dispatch gate is the check under
+/// test; no invocation is authorized here.
 async fn exec_scoped_connection(
 	programs: &[&str],
 ) -> (flume::Sender<pb::ClientFrame>, Receiver<pb::ServerFrame>, tempfile::TempDir, tempfile::TempDir)
@@ -1532,31 +1534,19 @@ async fn exec_scoped_connection(
 		false,
 		host.clone(),
 		host,
-		true,
+		false,
 		omp_ext::credential_grant::CredentialGrants::default(),
 		exec_scope(programs),
 	)
 	.await
 }
 
-/// A frame carrying the invocation the test connection authorizes, so the
-/// environment gate sees an authorized `env.exec` request.
-fn invocation_frame(request_id: u64, body: client_frame::Body) -> pb::ClientFrame {
-	pb::ClientFrame {
-		request_id,
-		body: Some(body),
-		scope: Some(pb::InvocationScope {
-			invocation_id: "test-invocation".to_owned(),
-			effect_token: Bytes::from_static(b"test-effect-token"),
-			host_generation: 1,
-			session_generation: 1,
-			..Default::default()
-		}),
-		props: Default::default(),
-	}
+/// A frame with no invocation scope, as a session connection sends.
+fn ordinary_frame(request_id: u64, body: client_frame::Body) -> pb::ClientFrame {
+	pb::ClientFrame { request_id, body: Some(body), scope: None, props: Default::default() }
 }
 
-/// ADR 0076 S2: a scoped `env.exec` host opens only a default session. A
+/// ADR 0076 S2: a scoped `env.exec` connection opens only a default session. A
 /// session environment or shell profile is refused at the dispatch gate, and
 /// the default open still succeeds, so the refusal is the only difference.
 #[tokio::test]
@@ -1588,7 +1578,7 @@ async fn exec_scope_refuses_a_session_environment_or_profile_and_opens_the_defau
 	];
 	for (request_id, open) in (1..).zip(refused) {
 		requests
-			.send_async(invocation_frame(request_id, client_frame::Body::OpenSession(open)))
+			.send_async(ordinary_frame(request_id, client_frame::Body::OpenSession(open)))
 			.await
 			.expect("send refused open");
 		let frame = responses.recv_async().await.expect("refusal");
@@ -1600,7 +1590,7 @@ async fn exec_scope_refuses_a_session_environment_or_profile_and_opens_the_defau
 		assert!(error.message.contains("under a scoped env.exec grant"), "{}", error.message);
 	}
 	requests
-		.send_async(invocation_frame(
+		.send_async(ordinary_frame(
 			3,
 			client_frame::Body::OpenSession(pb::OpenSessionRequest { cwd_uri, ..Default::default() }),
 		))
@@ -1622,7 +1612,7 @@ async fn exec_scope_admits_only_a_direct_invocation_of_a_granted_program() {
 		.expect("workspace URI")
 		.to_string();
 	requests
-		.send_async(invocation_frame(
+		.send_async(ordinary_frame(
 			1,
 			client_frame::Body::OpenSession(pb::OpenSessionRequest { cwd_uri, ..Default::default() }),
 		))
@@ -1642,7 +1632,7 @@ async fn exec_scope_admits_only_a_direct_invocation_of_a_granted_program() {
 	};
 	for (request_id, text) in [(2, "npm install"), (3, "echo granted; rm -f x")] {
 		requests
-			.send_async(invocation_frame(request_id, exec(text)))
+			.send_async(ordinary_frame(request_id, exec(text)))
 			.await
 			.expect("send refused exec");
 		let frame = responses.recv_async().await.expect("refusal");
@@ -1654,7 +1644,7 @@ async fn exec_scope_admits_only_a_direct_invocation_of_a_granted_program() {
 		assert!(error.message.contains("not a direct invocation"), "{}", error.message);
 	}
 	requests
-		.send_async(invocation_frame(4, exec("echo granted")))
+		.send_async(ordinary_frame(4, exec("echo granted")))
 		.await
 		.expect("send direct call");
 	let frame = responses.recv_async().await.expect("direct call");
