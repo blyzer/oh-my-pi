@@ -11,14 +11,17 @@
 //! tables share it, so each test here uses that name.
 //!
 //! Lease handoffs run across OS processes: each child is this test binary run
-//! with --exact mixed_child.
+//! with --exact `mixed_child`.
 //!
-//! Setting OMP_MIXED_EMIT prints the bytes of the files a run writes, as HEXN4,
-//! HEX5 and HEXS3 lines, so the fixtures can be rebuilt from a BuildBuddy log.
+//! Setting `OMP_MIXED_EMIT` prints the bytes of the files a run writes, as
+//! HEXN4, HEX5 and HEXS3 lines, so the fixtures can be rebuilt from a
+//! `BuildBuddy` log.
 
 use std::{
 	collections::BTreeSet,
-	env, fs,
+	env,
+	fmt::Write as _,
+	fs,
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
 	sync::Arc,
@@ -50,7 +53,7 @@ const ACCOUNT: &str = "anthropic:mixed-version";
 const PRINCIPAL: &str = "mixed-version-principal";
 const OLD_OWNER: &str = "omp-auth-refresh";
 /// Fifty years: a fixture lease must stay held whatever the wall clock reads.
-const LONG_TTL: Duration = Duration::from_secs(50 * 365 * 24 * 3_600);
+const LONG_TTL: Duration = Duration::from_hours(50 * 365 * 24);
 const DUMP_CHUNK: usize = 48;
 
 fn keys() -> Arc<HeadlessKeySource> {
@@ -90,7 +93,7 @@ fn table_exists(path: &Path, name: &str) -> bool {
 		== 1
 }
 
-/// (kind, owner, epoch, expires_at_ms) of the single lease row.
+/// (kind, owner, epoch, `expires_at_ms`) of the single lease row.
 fn lease_row(path: &Path) -> (String, String, u64, u64) {
 	raw(path)
 		.query_row("SELECT kind, owner, epoch, expires_at_ms FROM leases LIMIT 1", [], |row| {
@@ -112,10 +115,13 @@ fn fold(path: &Path) {
 }
 
 fn hex(bytes: &[u8]) -> String {
-	bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+	bytes.iter().fold(String::new(), |mut out, byte| {
+		write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+		out
+	})
 }
 
-/// Prints the file's bytes as hex lines, when OMP_MIXED_EMIT is set.
+/// Prints the file's bytes as hex lines, when `OMP_MIXED_EMIT` is set.
 fn emit(path: &Path, tag: &str) {
 	if env::var_os(EMIT).is_none() {
 		return;
@@ -267,8 +273,8 @@ fn pre_s1_lease_is_held_for_a_new_process_then_handed_off_between_processes() {
 
 /// Claim 3, the one S3 writes to the shared file: a terminal refresh rejection
 /// disables the account through the pool (manager.rs,
-/// disable_after_terminal_refresh), and the pool stores that in
-/// account_state_accounts in the same file.
+/// `disable_after_terminal_refresh`), and the pool stores that in
+/// `account_state_accounts` in the same file.
 #[test]
 fn terminal_disable_is_stored_in_the_file_a_pre_s1_binary_reads() {
 	let dir = tempfile::tempdir().expect("temporary directory");
@@ -294,7 +300,7 @@ fn terminal_disable_is_stored_in_the_file_a_pre_s1_binary_reads() {
 		pool
 			.upsert(AccountRecord {
 				account:               account.clone(),
-				principal:             principal.clone(),
+				principal,
 				provider:              ProviderId::from("provider"),
 				routes:                BTreeSet::new(),
 				enabled:               true,
