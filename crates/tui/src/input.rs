@@ -2676,6 +2676,66 @@ mod tests {
 		assert_eq!(events, [InputEvent::Paste("unterminated".into())]);
 	}
 
+	/// Property: bracketed-paste decoding is invariant under how the terminal
+	/// chunks the byte stream (ADR 0041, paste decoder).
+	mod paste_props {
+		use std::time::Instant;
+
+		use proptest::prelude::*;
+
+		use super::super::{InputDecoder, InputEvent, sanitize_paste};
+
+		fn decode_chunks(chunks: &[&[u8]], now: Instant) -> Vec<InputEvent> {
+			let mut decoder = InputDecoder::new();
+			let mut events = Vec::new();
+			for chunk in chunks {
+				decoder.feed(chunk, now, &mut events);
+			}
+			events
+		}
+
+		fn split_at_cuts<'a>(frame: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
+			let mut points: Vec<usize> = cuts.iter().map(|cut| cut % (frame.len() + 1)).collect();
+			points.push(0);
+			points.push(frame.len());
+			points.sort_unstable();
+			points.dedup();
+			points
+				.windows(2)
+				.map(|pair| &frame[pair[0]..pair[1]])
+				.collect()
+		}
+
+		proptest! {
+			#[test]
+			fn paste_decoding_is_invariant_under_arbitrary_chunking(
+				parts in prop::collection::vec(
+					prop_oneof![
+						"[^\\x1b]{0,24}",
+						Just("[201~".to_owned()),
+						Just("[200~".to_owned()),
+						Just("\r\n".to_owned()),
+						Just("\r".to_owned()),
+					],
+					0..12,
+				),
+				cuts in prop::collection::vec(any::<usize>(), 0..16),
+			) {
+				let payload = parts.concat();
+				let mut frame = b"\x1b[200~".to_vec();
+				frame.extend_from_slice(payload.as_bytes());
+				frame.extend_from_slice(b"\x1b[201~");
+				let now = Instant::now();
+
+				let whole = decode_chunks(&[frame.as_slice()], now);
+				prop_assert_eq!(&whole, &[InputEvent::Paste(sanitize_paste(&payload).into())]);
+
+				let chunks = split_at_cuts(&frame, &cuts);
+				prop_assert_eq!(decode_chunks(&chunks, now), whole);
+			}
+		}
+	}
+
 	#[test]
 	fn sgr_mouse_reports_hold_splits_and_preserve_raw_details() {
 		let start = Instant::now();
