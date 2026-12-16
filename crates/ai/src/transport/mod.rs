@@ -11,6 +11,7 @@ pub mod frame;
 pub mod http;
 pub mod ndjson;
 pub mod proxy;
+pub mod request_log;
 pub mod sse;
 pub mod websocket;
 pub mod websocket_transport;

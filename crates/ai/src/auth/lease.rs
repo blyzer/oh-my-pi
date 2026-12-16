@@ -542,7 +542,8 @@ impl fmt::Debug for CredentialLease {
 }
 
 /// Sanitized authentication scheme evidence safe for traces and receipts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 pub enum AuthScheme {
 	/// No credential mutation.
 	None,
@@ -551,10 +552,12 @@ pub enum AuthScheme {
 	/// RFC 7617 basic authentication.
 	Basic,
 	/// OAuth access token.
+	#[strum(serialize = "oauth")]
 	OAuth,
 	/// Application-default access token.
 	ApplicationDefault,
 	/// AWS Signature Version 4.
+	#[strum(serialize = "aws-sigv4")]
 	AwsSigV4,
 	/// Provider session token.
 	SessionToken,

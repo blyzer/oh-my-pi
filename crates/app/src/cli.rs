@@ -2153,10 +2153,27 @@ impl std::ops::Deref for AcpArgs {
 pub struct InferArgs {
 	/// Catalog model key.
 	#[arg(long)]
-	pub model:  Str,
+	pub model:              Str,
 	/// User prompt.
 	#[arg(long)]
-	pub prompt: Str,
+	pub prompt:             Str,
+	/// Attach the Anthropic server-side advisor tool, consulting this wire model
+	/// id on the same provider (for example `claude-opus-5-5`). Off by default;
+	/// an ADR 0074 S0 measurement switch.
+	#[arg(long, value_name = "MODEL")]
+	pub advisor_model:      Option<Str>,
+	/// Advisor calls allowed per turn; omitted leaves the provider default.
+	#[arg(long, value_name = "N", requires = "advisor_model")]
+	pub advisor_max_uses:   Option<u32>,
+	/// Advisor output cap per call, in tokens (provider minimum 1024); defaults
+	/// to 2048.
+	#[arg(long, value_name = "TOKENS", requires = "advisor_model")]
+	pub advisor_max_tokens: Option<u32>,
+	/// Append credential-redacted provider request and response records, as JSON
+	/// Lines, to this file. The authentication scheme stays visible; credential
+	/// values are removed.
+	#[arg(long, value_name = "FILE")]
+	pub log_requests:       Option<PathBuf>,
 }
 
 /// Authentication command options.
@@ -3991,6 +4008,11 @@ async fn serve(args: ServeArgs) -> miette::Result<()> {
 }
 
 async fn infer(args: InferArgs) -> miette::Result<()> {
+	if let Some(path) = &args.log_requests {
+		omp_ai::transport::request_log::enable(path).into_diagnostic()?;
+	}
+	let request = infer_request(&args);
+	let advisor = args.advisor_model.is_some();
 	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
 	let store = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
 	let registry = omp_driver::registry::production_registry(&data_dir, store)
@@ -4007,27 +4029,56 @@ async fn infer(args: InferArgs) -> miette::Result<()> {
 		response_hooks: Default::default(),
 	};
 	let mut client = Client::new(registry.service(), planner, meta);
-	let mut events = client
-		.execute(chat_request(args.prompt))
-		.await
-		.into_diagnostic()?;
-	let mut completed = false;
-	let mut stdout = stdout();
-	while let Some(event) = events.next().await {
-		match event.into_diagnostic()? {
-			ChatEvent::TextDelta { text, .. } => {
-				stdout.write_all(text.as_bytes()).await.into_diagnostic()?;
-			},
-			ChatEvent::Completed(_) => completed = true,
-			_ => {},
+	let outcome = async {
+		let mut events = client.execute(request).await.into_diagnostic()?;
+		let mut completed = false;
+		let mut stdout = stdout();
+		while let Some(event) = events.next().await {
+			match event.into_diagnostic()? {
+				ChatEvent::TextDelta { text, .. } => {
+					stdout.write_all(text.as_bytes()).await.into_diagnostic()?;
+				},
+				ChatEvent::Completed(_) => completed = true,
+				_ => {},
+			}
 		}
+		if !completed {
+			return Err(miette!("inference stream ended without completion"));
+		}
+		stdout.write_all(b"\n").await.into_diagnostic()?;
+		stdout.flush().await.into_diagnostic()?;
+		Ok::<(), miette::Report>(())
 	}
-	if !completed {
-		return Err(miette!("inference stream ended without completion"));
+	.await;
+	// The advisor measurement keeps its evidence even when the stream fails.
+	let report = if advisor {
+		let line = format!("{}\n", crate::infer_advisor::evidence_line());
+		tokio::io::stderr()
+			.write_all(line.as_bytes())
+			.await
+			.into_diagnostic()
+	} else {
+		Ok(())
+	};
+	outcome.and(report)
+}
+
+/// Advisor output cap per call when `--advisor-max-tokens` is omitted: the
+/// ADR 0074 O2 proposal.
+const INFER_ADVISOR_MAX_TOKENS: u32 = 2048;
+
+/// Builds the one request `omp infer` sends. The advisor tool is attached only
+/// when `--advisor-model` asks for it; the default request is unchanged.
+fn infer_request(args: &InferArgs) -> ChatRequest {
+	let mut request = chat_request(args.prompt.clone());
+	if let Some(model) = &args.advisor_model {
+		request.hosted_tools = Arc::from([omp_ai::call::HostedTool::Advisor {
+			model:      model.clone(),
+			max_uses:   args.advisor_max_uses,
+			max_tokens: args.advisor_max_tokens.unwrap_or(INFER_ADVISOR_MAX_TOKENS),
+		}]);
 	}
-	stdout.write_all(b"\n").await.into_diagnostic()?;
-	stdout.flush().await.into_diagnostic()?;
-	Ok(())
+	request
 }
 
 pub(crate) fn chat_request(prompt: Str) -> ChatRequest {
@@ -5914,6 +5965,98 @@ mod tests {
 				command: WorktreeCommand::Clear { all: true, dry_run: true, json: true },
 			}))
 		));
+	}
+
+	#[test]
+	fn infer_attaches_no_hosted_tool_and_no_request_log_by_default() {
+		let args = infer_args(&["omp", "infer", "--model", "provider/model", "--prompt", "hello"]);
+		assert!(args.advisor_model.is_none());
+		assert!(args.advisor_max_uses.is_none());
+		assert!(args.advisor_max_tokens.is_none());
+		assert!(args.log_requests.is_none());
+		assert!(infer_request(&args).hosted_tools.is_empty());
+	}
+
+	fn infer_args(arguments: &[&str]) -> InferArgs {
+		let Some(Command::Infer(args)) = parse(arguments).command else {
+			panic!("expected the infer command");
+		};
+		args
+	}
+
+	#[test]
+	fn infer_advisor_flags_attach_the_advisor_hosted_tool() {
+		let args = infer_args(&[
+			"omp",
+			"infer",
+			"--model",
+			"anthropic/claude-sonnet-5-5",
+			"--prompt",
+			"hello",
+			"--advisor-model",
+			"claude-opus-5-5",
+			"--advisor-max-uses",
+			"1",
+			"--advisor-max-tokens",
+			"4096",
+		]);
+		assert!(matches!(
+			&*infer_request(&args).hosted_tools,
+			[omp_ai::call::HostedTool::Advisor { model, max_uses: Some(1), max_tokens: 4096 }]
+				if model.as_str() == "claude-opus-5-5"
+		));
+	}
+
+	#[test]
+	fn infer_advisor_max_tokens_defaults_to_the_adr_proposal() {
+		let args = infer_args(&[
+			"omp",
+			"infer",
+			"--model",
+			"anthropic/claude-sonnet-5-5",
+			"--prompt",
+			"hello",
+			"--advisor-model",
+			"claude-opus-5-5",
+		]);
+		assert!(matches!(&*infer_request(&args).hosted_tools, [omp_ai::call::HostedTool::Advisor {
+			max_uses: None,
+			max_tokens: INFER_ADVISOR_MAX_TOKENS,
+			..
+		}]));
+	}
+
+	#[test]
+	fn infer_advisor_tuning_flags_require_an_advisor_model() {
+		for flag in ["--advisor-max-uses", "--advisor-max-tokens"] {
+			let error = OmpCli::try_parse_from([
+				"omp",
+				"infer",
+				"--model",
+				"provider/model",
+				"--prompt",
+				"hello",
+				flag,
+				"1",
+			])
+			.expect_err("tuning flags are rejected without an advisor model");
+			assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+		}
+	}
+
+	#[test]
+	fn infer_log_requests_takes_a_file_path() {
+		let args = infer_args(&[
+			"omp",
+			"infer",
+			"--model",
+			"provider/model",
+			"--prompt",
+			"hello",
+			"--log-requests",
+			"/tmp/s0-requests.jsonl",
+		]);
+		assert_eq!(args.log_requests.as_deref(), Some(Path::new("/tmp/s0-requests.jsonl")));
 	}
 
 	#[test]

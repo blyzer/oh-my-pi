@@ -371,6 +371,13 @@ pub enum ContentBlock {
 		/// Fallback model selected.
 		to:   Value,
 	},
+	/// Hosted advisor result retained in replay history.
+	AdvisorToolResult {
+		/// Tool use identifier.
+		tool_use_id: Str,
+		/// Result content, replayed verbatim.
+		content:     Value,
+	},
 }
 /// Tool-result wire content: nested blocks or a bare string.
 #[derive(Debug, Deserialize, Serialize)]
@@ -1681,6 +1688,7 @@ fn replay_history_block(proof: &ProviderProof) -> Result<ContentBlock, Error> {
 			| ContentBlock::BashCodeExecutionToolResult { .. }
 			| ContentBlock::TextEditorCodeExecutionToolResult { .. }
 			| ContentBlock::Fallback { .. }
+			| ContentBlock::AdvisorToolResult { .. }
 	) {
 		Ok(block)
 	} else {
@@ -3002,6 +3010,13 @@ impl AnthropicDecoder {
 							.push((index, ContentBlock::Fallback { from, to }));
 						self.blocks[index as usize] = Some(BlockState::Server);
 					},
+					IncomingBlock::AdvisorToolResult { tool_use_id, content } => {
+						self
+							.outcome
+							.server_blocks
+							.push((index, ContentBlock::AdvisorToolResult { tool_use_id, content }));
+						self.blocks[index as usize] = Some(BlockState::Server);
+					},
 				}
 			},
 			Incoming::ContentBlockDelta { index, delta } => match delta {
@@ -3221,6 +3236,10 @@ enum IncomingBlock {
 	Fallback {
 		from: Value,
 		to:   Value,
+	},
+	AdvisorToolResult {
+		tool_use_id: Str,
+		content:     Value,
 	},
 }
 
@@ -5740,6 +5759,43 @@ mod tests {
 				"model": "claude-opus-5-5",
 				"max_uses": 1,
 				"max_tokens": 2048,
+			})
+		);
+	}
+
+	#[test]
+	fn advisor_server_blocks_decode_as_replayable_history() {
+		// Block shapes follow the owner's S0 recording of 2026-12-16
+		// (fixtures/llm-oracle/anthropic/advisor/s0-direct-2026-12-16.http). That
+		// recording is a non-streaming response; how the stream delivers these
+		// blocks is what the OAuth S0 run observes.
+		let mut decoder = AnthropicDecoder::new();
+		for data in [
+			br#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_advisor","name":"advisor","input":{},"caller":{"type":"direct"}}}"#.as_slice(),
+			br#"{"type":"content_block_stop","index":0}"#.as_slice(),
+			br#"{"type":"content_block_start","index":1,"content_block":{"type":"advisor_tool_result","tool_use_id":"srvtoolu_advisor","content":{"type":"advisor_redacted_result","encrypted_content":"opaque","stop_reason":"end_turn"}}}"#.as_slice(),
+			br#"{"type":"content_block_stop","index":1}"#.as_slice(),
+		] {
+			decoder
+				.push_data(data)
+				.expect("advisor server blocks decode");
+		}
+		let blocks = &decoder.outcome().server_blocks;
+		assert_eq!(blocks.len(), 2);
+		assert!(matches!(
+			&blocks[0].1,
+			ContentBlock::ServerToolUse { name, .. } if name.as_str() == "advisor"
+		));
+		assert_eq!(
+			serde_json::to_value(&blocks[1].1).expect("block serializes"),
+			serde_json::json!({
+				"type": "advisor_tool_result",
+				"tool_use_id": "srvtoolu_advisor",
+				"content": {
+					"type": "advisor_redacted_result",
+					"encrypted_content": "opaque",
+					"stop_reason": "end_turn"
+				}
 			})
 		);
 	}

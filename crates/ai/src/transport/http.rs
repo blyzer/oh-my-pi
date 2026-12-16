@@ -821,6 +821,7 @@ async fn execute(
 		}
 		request
 	};
+	crate::transport::request_log::log_request(&transport, &request);
 	let response = tokio::select! {
 		result = client.oneshot(request) => result.map_err(|_| {
 			record_failure(connectivity(ErrorPhase::Connecting, false, "http-dispatch"), &attempt, &evidence, None, None, started, false)
@@ -844,6 +845,12 @@ async fn execute(
 		"provider response headers"
 	);
 	emit_provider_response(&transport, status, &parts.headers, provider_request_id.clone());
+	crate::transport::request_log::log_response(
+		&transport,
+		status,
+		header_str(&parts.headers, &header::CONTENT_TYPE),
+		provider_request_id.as_deref(),
+	);
 	let retry_hint = retry_after_hint(&parts.headers);
 	let headers = sanitize_headers(&parts.headers);
 	let concurrency_admission = concurrency_admission_rejection(&parts.headers);

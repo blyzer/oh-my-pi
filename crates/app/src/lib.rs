@@ -49,6 +49,7 @@ pub mod grievances_cmd;
 mod gui;
 pub mod help_extra;
 pub mod images_cmd;
+mod infer_advisor;
 pub mod jobs_cmd;
 pub mod kb_cmd;
 pub mod keybindings;
