@@ -20,7 +20,7 @@ use omp_ai::{
 	router::Router,
 	session::{ConversationError, ConversationSessionPlanner},
 };
-use omp_core::{ExposeSecret as _, SecretString, net::is_loopback_socket_addr, sf};
+use omp_core::{ExposeSecret as _, SecretString, sf};
 use omp_journal::blob::{self, BlobStore};
 use omp_proto::{
 	auth::v1::auth_server::AuthServer,
@@ -28,6 +28,7 @@ use omp_proto::{
 	gateway::v1::{forward_proxy_server::ForwardProxyServer, gateway_server::GatewayServer},
 	inference::v1::inference_server::InferenceServer,
 };
+use omp_rpc::{Acceptor, ListenerPolicy, PolicyError, TlsConfig};
 use omp_serve::{auth::AuthRpc, blob::BlobRpc, inference::InferenceRpc};
 use parking_lot::RwLock;
 use tokio::{
@@ -77,6 +78,7 @@ pub struct DaemonConfig {
 	data_dir:          Option<PathBuf>,
 	endpoint:          LocalEndpoint,
 	bearer_token_file: Option<PathBuf>,
+	tls:               Option<TlsConfig>,
 }
 
 impl DaemonConfig {
@@ -85,7 +87,7 @@ impl DaemonConfig {
 		let data_dir = env::var_os(DATA_DIR_ENV)
 			.map(PathBuf::from)
 			.or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/omp")));
-		Self { data_dir, endpoint: endpoint.into(), bearer_token_file: None }
+		Self { data_dir, endpoint: endpoint.into(), bearer_token_file: None, tls: None }
 	}
 
 	/// Creates a bearer-authenticated TCP daemon configuration.
@@ -101,22 +103,74 @@ impl DaemonConfig {
 		self.data_dir = Some(data_dir);
 		self
 	}
+
+	/// Serves TLS 1.3 on the TCP endpoint from the PEM files in `tls`. Required
+	/// for every non-loopback address; see [`ListenerPolicy`].
+	pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+		self.tls = Some(tls);
+		self
+	}
 }
 
 /// Refuses an endpoint the daemon must not start on. Runs before any state is
-/// created, so a refused start leaves no blob store, device key or bound port.
-/// The bearer-authenticated TCP gateway may listen only on loopback until TLS
-/// exists.
+/// created, so a refused start leaves no blob store, device key, certificate
+/// read or bound port. A TCP gateway needs a bearer token, and it needs TLS
+/// unless its address is loopback ([`ListenerPolicy`]).
 const fn check_endpoint_policy(config: &DaemonConfig) -> Result<(), DaemonError> {
-	if let LocalEndpoint::Tcp(address) = &config.endpoint {
-		if config.bearer_token_file.is_none() {
-			return Err(DaemonError::UnauthenticatedTcp);
-		}
-		if !is_loopback_socket_addr(*address) {
-			return Err(DaemonError::NonLoopbackTcp(*address));
-		}
+	match &config.endpoint {
+		LocalEndpoint::Local(_) => {
+			if config.tls.is_some() {
+				return Err(DaemonError::TlsOnLocalEndpoint);
+			}
+		},
+		LocalEndpoint::Tcp(address) => {
+			if config.bearer_token_file.is_none() {
+				return Err(DaemonError::UnauthenticatedTcp);
+			}
+			if let Err(error) = ListenerPolicy::for_bind(*address, config.tls.as_ref()) {
+				return Err(DaemonError::Listener(error));
+			}
+		},
 	}
 	Ok(())
+}
+
+/// Checks the endpoint policy and reads the TLS material before any state is
+/// created, so a missing, unreadable or mismatched certificate fails here.
+async fn prepare_listener(config: &DaemonConfig) -> Result<Option<Acceptor>, DaemonError> {
+	check_endpoint_policy(config)?;
+	match &config.tls {
+		Some(tls) => Acceptor::load(tls)
+			.await
+			.map(Some)
+			.map_err(DaemonError::Tls),
+		None => Ok(None),
+	}
+}
+
+/// Serves `router` on `incoming` until the shutdown signal fires.
+fn serve_tcp<I, IO, IE>(
+	router: transport::server::Router,
+	incoming: I,
+	mut shutdown: Receiver<bool>,
+) -> JoinHandle<Result<(), transport::Error>>
+where
+	I: tokio_stream::Stream<Item = Result<IO, IE>> + Send + 'static,
+	IO: tokio::io::AsyncRead
+		+ tokio::io::AsyncWrite
+		+ transport::server::Connected
+		+ Unpin
+		+ Send
+		+ 'static,
+	IE: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+	tokio::spawn(async move {
+		router
+			.serve_with_incoming_shutdown(incoming, async move {
+				while !*shutdown.borrow() && shutdown.changed().await.is_ok() {}
+			})
+			.await
+	})
 }
 
 /// Runtime facts available once registry construction succeeds.
@@ -191,13 +245,17 @@ pub enum DaemonError {
 	/// A TCP listener was configured without bearer authentication.
 	#[error("TCP gateway endpoints require bearer authentication")]
 	UnauthenticatedTcp,
-	/// A TCP gateway endpoint named a non-loopback address. Its bearer token
-	/// would cross the network in plaintext, and no TLS listener exists yet.
-	#[error(
-		"TCP gateway address {0} is not loopback: its bearer token would cross the network in \
-		 plaintext and no TLS listener exists; bind 127.0.0.1 or ::1 instead"
-	)]
-	NonLoopbackTcp(SocketAddr),
+	/// A TCP gateway endpoint the listener policy refuses: a non-loopback
+	/// address without TLS, whose bearer token would cross the network in
+	/// plaintext.
+	#[error(transparent)]
+	Listener(#[from] PolicyError),
+	/// TLS material for the TCP gateway endpoint could not be loaded.
+	#[error("could not load TLS material for the TCP gateway endpoint")]
+	Tls(#[source] omp_rpc::Error),
+	/// TLS was configured on a local socket endpoint, which has no TLS.
+	#[error("TLS applies only to TCP gateway endpoints")]
+	TlsOnLocalEndpoint,
 	/// The gateway bearer token could not be loaded.
 	#[error("could not load gateway bearer token")]
 	GatewayToken(#[source] io::Error),
@@ -331,7 +389,7 @@ impl DaemonHandle {
 		config: DaemonConfig,
 		tool_registry: Arc<omp_tool::Registry>,
 	) -> Result<Self, DaemonError> {
-		check_endpoint_policy(&config)?;
+		let acceptor = prepare_listener(&config).await?;
 		let data_dir = config
 			.data_dir
 			.clone()
@@ -342,7 +400,7 @@ impl DaemonHandle {
 		} = omp_driver::registry::production_inference(&data_dir, tool_registry, None).await?;
 		// The gateway serves the generation its RPC facade projects.
 		let registry = Registry::clone(&registry.load());
-		Self::start_rpc(config, data_dir, registry, inference, Some(auth_control)).await
+		Self::start_rpc(config, data_dir, registry, inference, Some(auth_control), acceptor).await
 	}
 
 	/// Starts the production RPC service set around a deterministic test
@@ -355,7 +413,7 @@ impl DaemonHandle {
 		tool_registry: Arc<omp_tool::Registry>,
 		live_responses: flume::Sender<omp_ai::event::WorkflowResponse>,
 	) -> Result<Self, DaemonError> {
-		check_endpoint_policy(&config)?;
+		let acceptor = prepare_listener(&config).await?;
 		let data_dir = config
 			.data_dir
 			.clone()
@@ -363,7 +421,7 @@ impl DaemonHandle {
 		fs::create_dir_all(&data_dir).map_err(DaemonError::PrepareState)?;
 		let inference =
 			InferenceRpc::new_for_test(registry.clone(), sessions, tool_registry, live_responses);
-		Self::start_rpc(config, data_dir, registry, inference, None).await
+		Self::start_rpc(config, data_dir, registry, inference, None, acceptor).await
 	}
 
 	async fn start_rpc(
@@ -372,6 +430,7 @@ impl DaemonHandle {
 		registry: Registry,
 		inference: InferenceRpc,
 		auth_control: Option<omp_ai::auth::AuthControlHandle>,
+		acceptor: Option<Acceptor>,
 	) -> Result<Self, DaemonError> {
 		let routes = registry
 			.catalog()
@@ -381,6 +440,7 @@ impl DaemonHandle {
 			.count();
 		let endpoint = config.endpoint;
 		let bearer_token_file = config.bearer_token_file;
+		let tls = config.tls;
 		let (shutdown, mut rpc_shutdown) = watch::channel(false);
 		let blobs = Arc::new(BlobStore::open(&data_dir)?);
 		{
@@ -440,19 +500,13 @@ impl DaemonHandle {
 			},
 			LocalEndpoint::Tcp(address) => {
 				let path = bearer_token_file.ok_or(DaemonError::UnauthenticatedTcp)?;
-				if !is_loopback_socket_addr(*address) {
-					return Err(DaemonError::NonLoopbackTcp(*address));
-				}
 				let listener = TcpListener::bind(address)
 					.await
 					.map_err(DaemonError::TcpListen)?;
 				// The address is a literal today, but a bound socket is what clients reach:
 				// check it too.
 				let bound = listener.local_addr().map_err(DaemonError::TcpListen)?;
-				if !is_loopback_socket_addr(bound) {
-					return Err(DaemonError::NonLoopbackTcp(bound));
-				}
-				let incoming = TcpListenerStream::new(listener);
+				ListenerPolicy::for_bind(bound, tls.as_ref())?;
 				{
 					let auth_state =
 						BearerAuth { token: Arc::new(RwLock::new(load_gateway_token(&path)?)) };
@@ -482,18 +536,16 @@ impl DaemonHandle {
 						limited!(BlobServer::new(BlobRpc::new(blobs.clone())), RPC_MESSAGE_MAX_BYTES),
 						bearer_interceptor(auth_state),
 					);
-					let task = tokio::spawn(async move {
-						Server::builder()
-							.add_service(gateway)
-							.add_service(forward)
-							.add_service(inference_service)
-							.add_service(blobs)
-							.add_service(auth)
-							.serve_with_incoming_shutdown(incoming, async move {
-								while !*rpc_shutdown.borrow() && rpc_shutdown.changed().await.is_ok() {}
-							})
-							.await
-					});
+					let router = Server::builder()
+						.add_service(gateway)
+						.add_service(forward)
+						.add_service(inference_service)
+						.add_service(blobs)
+						.add_service(auth);
+					let task = match acceptor {
+						Some(acceptor) => serve_tcp(router, acceptor.incoming(listener), rpc_shutdown),
+						None => serve_tcp(router, TcpListenerStream::new(listener), rpc_shutdown),
+					};
 					(task, Some(token_task))
 				}
 			},
@@ -618,12 +670,14 @@ mod message_limit_tests {
 mod gateway_policy_tests {
 	use std::net::TcpListener;
 
+	use omp_rpc::{PolicyError, TlsConfig};
+
 	use super::{DaemonConfig, DaemonError, DaemonHandle, LocalEndpoint};
 
 	/// A non-loopback TCP start is refused before any state is created: no blob
 	/// store, no device key, and the port is left unbound.
 	#[tokio::test]
-	async fn tcp_start_refuses_non_loopback_before_side_effects() {
+	async fn tcp_start_without_tls_refuses_non_loopback_before_side_effects() {
 		let directory = tempfile::tempdir().expect("temporary directory");
 		let data_dir = directory.path().join("gateway");
 		// Reserve a free port, release it, then prove the refused start never bound it.
@@ -637,11 +691,60 @@ mod gateway_policy_tests {
 			.err()
 			.expect("non-loopback TCP start is refused");
 		assert!(
-			matches!(error, DaemonError::NonLoopbackTcp(refused) if refused == address),
+			matches!(error, DaemonError::Listener(PolicyError::TlsRequired(refused)) if refused == address),
 			"{error}"
 		);
 		assert!(!data_dir.exists(), "a refused start creates no data directory");
 		TcpListener::bind(address).expect("refused start left the port unbound");
+	}
+
+	/// A non-loopback TCP start with certificate files that do not exist is
+	/// refused before any state is created: no data directory, and the port
+	/// stays unbound.
+	#[tokio::test]
+	async fn tcp_start_with_missing_tls_files_fails_before_side_effects() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let data_dir = directory.path().join("gateway");
+		let probe = TcpListener::bind("127.0.0.1:0").expect("probe port");
+		let address = probe.local_addr().expect("probe address");
+		drop(probe);
+		let tls = TlsConfig {
+			cert:      directory.path().join("missing.pem"),
+			key:       directory.path().join("missing.key"),
+			client_ca: None,
+		};
+		let config = DaemonConfig::tcp(address, directory.path().join("gateway.token"))
+			.with_data_dir(data_dir.clone())
+			.with_tls(tls);
+		let error = DaemonHandle::start(config)
+			.await
+			.err()
+			.expect("missing TLS files are refused");
+		assert!(matches!(error, DaemonError::Tls(_)), "{error}");
+		assert!(!data_dir.exists(), "a refused start creates no data directory");
+		TcpListener::bind(address).expect("refused start left the port unbound");
+	}
+
+	/// TLS configured on a local socket endpoint is refused: only TCP has a TLS
+	/// listener.
+	#[tokio::test]
+	async fn local_endpoint_with_tls_is_refused() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let data_dir = directory.path().join("gateway");
+		let tls = TlsConfig {
+			cert:      directory.path().join("server.pem"),
+			key:       directory.path().join("server.key"),
+			client_ca: None,
+		};
+		let config = DaemonConfig::local(LocalEndpoint::from(directory.path().join("gateway.sock")))
+			.with_data_dir(data_dir.clone())
+			.with_tls(tls);
+		let error = DaemonHandle::start(config)
+			.await
+			.err()
+			.expect("TLS on a local endpoint is refused");
+		assert!(matches!(error, DaemonError::TlsOnLocalEndpoint), "{error}");
+		assert!(!data_dir.exists(), "a refused start creates no data directory");
 	}
 
 	/// A TCP endpoint without a bearer token is refused as unauthenticated

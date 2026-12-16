@@ -2524,10 +2524,19 @@ pub struct AuthGatewayArgs {
 pub enum AuthGatewayCommand {
 	/// Start the bearer-authenticated TCP forward proxy.
 	Serve {
-		/// TCP bind address. Loopback only (127.0.0.0/8 or ::1): non-loopback
-		/// addresses are refused until a TLS listener exists.
+		/// TCP bind address. Loopback (127.0.0.0/8 or ::1) may stay plaintext;
+		/// any other address requires `--tls-cert` and `--tls-key`.
 		#[arg(long, default_value = "127.0.0.1:4000", value_name = "HOST:PORT")]
-		bind: SocketAddr,
+		bind:          SocketAddr,
+		/// PEM certificate chain for TLS 1.3. Required off loopback.
+		#[arg(long, value_name = "PATH", requires = "tls_key")]
+		tls_cert:      Option<PathBuf>,
+		/// PEM private key matching `--tls-cert`.
+		#[arg(long, value_name = "PATH", requires = "tls_cert")]
+		tls_key:       Option<PathBuf>,
+		/// PEM CA bundle that client certificates must chain to (mutual TLS).
+		#[arg(long, value_name = "PATH", requires = "tls_cert")]
+		tls_client_ca: Option<PathBuf>,
 	},
 	/// Print or rotate the gateway bearer token.
 	Token {
@@ -2540,6 +2549,8 @@ pub enum AuthGatewayCommand {
 	},
 	/// Query the versioned gateway health handshake.
 	Status {
+		#[command(flatten)]
+		tls:  GatewayClientTlsArgs,
 		/// TCP gateway address.
 		#[arg(long, default_value = "127.0.0.1:4000", value_name = "HOST:PORT")]
 		bind: SocketAddr,
@@ -2549,6 +2560,8 @@ pub enum AuthGatewayCommand {
 	},
 	/// Probe every configured credential through the upstream provider.
 	Check {
+		#[command(flatten)]
+		tls:    GatewayClientTlsArgs,
 		/// TCP gateway address.
 		#[arg(long, default_value = "127.0.0.1:4000", value_name = "HOST:PORT")]
 		bind:   SocketAddr,
@@ -2559,6 +2572,24 @@ pub enum AuthGatewayCommand {
 		#[arg(long)]
 		json:   bool,
 	},
+}
+
+/// TLS options for a gateway client. Plaintext is possible only on loopback;
+/// any other address needs `--tls-ca`.
+#[derive(Clone, Debug, Default, Args)]
+pub struct GatewayClientTlsArgs {
+	/// CA bundle that signed the gateway certificate. Enables TLS.
+	#[arg(long, value_name = "PATH")]
+	pub tls_ca:          Option<PathBuf>,
+	/// Name the server certificate must match. Defaults to the bind IP.
+	#[arg(long, value_name = "NAME", requires = "tls_ca")]
+	pub tls_domain:      Option<String>,
+	/// Client certificate for a gateway that requires mutual TLS.
+	#[arg(long, value_name = "PATH", requires = "tls_client_key")]
+	pub tls_client_cert: Option<PathBuf>,
+	/// Private key matching `--tls-client-cert`.
+	#[arg(long, value_name = "PATH", requires = "tls_client_cert")]
+	pub tls_client_key:  Option<PathBuf>,
 }
 
 /// Read-only attachment to a session this machine runs.
@@ -5741,6 +5772,78 @@ mod tests {
 			.expect_err("--no-auth must not remain accepted");
 		assert_eq!(error.kind(), ErrorKind::UnknownArgument);
 		assert_eq!(error.exit_code(), 2);
+	}
+
+	#[test]
+	fn auth_gateway_tls_flags_pair_and_parse() {
+		for arguments in [
+			&["omp", "auth-gateway", "serve", "--tls-cert", "server.pem"][..],
+			&["omp", "auth-gateway", "serve", "--tls-key", "server.key"][..],
+			&["omp", "auth-gateway", "serve", "--tls-client-ca", "ca.pem"][..],
+		] {
+			assert_eq!(
+				OmpCli::try_parse_from(arguments)
+					.expect_err("a TLS flag needs its pair")
+					.kind(),
+				ErrorKind::MissingRequiredArgument
+			);
+		}
+		assert!(matches!(
+			parse(&[
+				"omp",
+				"auth-gateway",
+				"serve",
+				"--bind",
+				"0.0.0.0:4000",
+				"--tls-cert",
+				"server.pem",
+				"--tls-key",
+				"server.key",
+				"--tls-client-ca",
+				"ca.pem",
+			])
+			.command,
+			Some(Command::AuthGateway(AuthGatewayArgs {
+				command: AuthGatewayCommand::Serve {
+					tls_cert: Some(_),
+					tls_key: Some(_),
+					tls_client_ca: Some(_),
+					..
+				},
+				..
+			}))
+		));
+		assert!(matches!(
+			parse(&["omp", "auth-gateway", "status", "--tls-ca", "ca.pem"]).command,
+			Some(Command::AuthGateway(AuthGatewayArgs {
+				command: AuthGatewayCommand::Status {
+					tls: GatewayClientTlsArgs { tls_ca: Some(_), .. },
+					..
+				},
+				..
+			}))
+		));
+		assert_eq!(
+			OmpCli::try_parse_from([
+				"omp",
+				"auth-gateway",
+				"status",
+				"--tls-domain",
+				"gateway.example"
+			])
+			.expect_err("a TLS domain needs a CA")
+			.kind(),
+			ErrorKind::MissingRequiredArgument
+		);
+	}
+
+	#[test]
+	fn auth_gateway_serve_help_names_the_tls_options() {
+		let help = OmpCli::try_parse_from(["omp", "auth-gateway", "serve", "--help"])
+			.expect_err("help exits through clap")
+			.to_string();
+		assert!(help.contains("--tls-cert"), "{help}");
+		assert!(!help.contains("until a TLS listener exists"), "{help}");
 	}
 
 	#[test]

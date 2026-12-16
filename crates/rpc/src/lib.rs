@@ -1,10 +1,12 @@
 //! Transport plumbing for the omp gRPC protocol.
 //!
 //! The daemon serves local clients over an owner-only Unix-domain socket; `omp
-//! gateway serve` exposes the same services over TCP with mutual TLS. Every
-//! connection starts with the gateway Hello handshake. A client rejects a
-//! server whose schema revision is older than its own, because protobuf's
-//! unknown-field behavior would otherwise silently discard newer client data.
+//! auth-gateway serve` exposes the same services over TCP. Loopback TCP may
+//! stay plaintext behind a bearer token; every other TCP address requires TLS
+//! 1.3 ([`policy::ListenerPolicy`]). Every connection starts with the gateway
+//! Hello handshake. A client rejects a server whose schema revision is older
+//! than its own, because protobuf's unknown-field behavior would otherwise
+//! silently discard newer client data.
 //!
 //! Liveness and per-service readiness use the standard `grpc.health.v1`
 //! protocol.
@@ -16,6 +18,7 @@ pub mod device_auth;
 pub mod framing;
 pub mod health;
 pub mod hello;
+pub mod policy;
 pub mod protocol;
 pub mod tls;
 pub mod uds;
@@ -29,6 +32,7 @@ use std::{
 pub use device_auth::{DeviceAuthError, DeviceKey, load_or_generate as device_load_or_generate};
 pub use health::{HealthReporter, health_service};
 pub use hello::{HelloService, MIN_SCHEMA_REV, Peer, handshake};
+pub use policy::{ListenerPolicy, ListenerSecurity, PolicyError};
 pub use tls::{Acceptor, TlsConfig, TlsConn, TlsIncoming, TlsInfo, client_tls};
 use tonic::transport;
 pub use uds::{Incoming, connect, listen};

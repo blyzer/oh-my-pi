@@ -809,7 +809,8 @@ jobs:
             --test p13_remote_exec \
             --test p14_session_attach \
             --test p15_session_list_over_ssh \
-            --test p16_observe_over_ssh
+            --test p16_observe_over_ssh \
+            --test p17_gateway_tls
 
       - name: Run tool source routing check
         run: cargo nextest run --profile ci -p omp-e2e --test tool_sources --locked

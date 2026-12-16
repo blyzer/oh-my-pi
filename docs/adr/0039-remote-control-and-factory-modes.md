@@ -21,7 +21,7 @@ of scope: named-pipe endpoints, AppContainer placement and Windows workers are n
 | `omp acp` | **existing, stdio only** | `crates/app/src/acp_mode.rs`; editor I/O is planned by 0037. |
 | Collaboration | **partial** | `omp-collab` (`crates/collab/*.rs`): revision-3 frames, AES-256-GCM rooms, read-only vs write-token tiers (`HostAdmission`, `host.rs:79–152`), host UI dispatch, a bounded reconnect queue (256 frames, 64/32 KiB watermarks, `relay.rs:28–37`), and payload shrinking to ≤ 1 MiB. `crates/driver/src/collab/{session,observer}.rs` own the relay session and project child agents as DOM snapshot plus events. It is wired only into the chat TUI (`crates/app/src/chat_cmd.rs:1247`, `chat_control.rs:637`). The relay is the hosted `wss://my.omp.sh` (`link.rs:15`); there is no relay server in the tree, and no test joins host → relay → guest. |
 | Remote mutation admission | **partial, app-owned** | `chat_control.rs:1165–1209` applies guest prompts, aborts and agent commands, and journals only a display-name `author`. |
-| `omp serve` / gateway daemon | **existing, inference only** | `crates/app/src/daemon.rs:315–421` registers `Gateway`, `ForwardProxy`, `Inference`, `Blob` and `Auth`. On a UDS it is owner-only. On TCP it uses a watched bearer-token file (`BearerAuth`, `:191–258`). There is **no TLS**: `omp_rpc::{server_tls, client_tls}` (`crates/rpc/src/tls.rs`) have no caller, and `auth-gateway serve` prints `http://{bind}` (`auth_gateway_cmd.rs:39`). |
+| `omp serve` / gateway daemon | **existing, inference only** | `crates/app/src/daemon.rs:315–421` registers `Gateway`, `ForwardProxy`, `Inference`, `Blob` and `Auth`. On a UDS it is owner-only. On TCP it uses a watched bearer-token file (`BearerAuth`, `:191–258`). TLS 1.3 is available since Q12a-S2/S3: `omp_rpc::Acceptor` (`crates/rpc/src/tls.rs`) feeds `serve_with_incoming`, and `omp auth-gateway serve --tls-cert/--tls-key` enables it; `ListenerPolicy` (`crates/rpc/src/policy.rs`) requires it for every non-loopback bind. Loopback stays plaintext behind the bearer token. |
 | Interceptor-owned identity | **existing pattern** | `AuthenticatedRevealContext` (`crates/serve/src/auth.rs:93–173`) is inserted only by the server; wire fields never construct it. |
 | envd | **existing, local only** | Owner UDS at mode 0600 (`crates/envd/src/server.rs:579–584`), speaking varint-framed `omp.env.v1`. `PartitionedEnvTransport` (`crates/env/src/partition.rs`) splits a client between the session-local host and the owner daemon; both are local. |
 | `auth-broker` | **placeholder** | `serve` starts the same `DaemonHandle` on a local endpoint (`auth_broker_cmd.rs:63–68`). `token` writes `auth-broker.token`, but no listener reads it; `status` only checks that the file exists (`:89–104`, `:498–508`). `login --via` tunnels over native SSH (`omp_envd::ssh`). v1 had a real HTTP credential vault with snapshot/refresh-by-id (`origin/main:docs/auth-broker-gateway.md`). |
@@ -54,10 +54,11 @@ of scope: named-pipe endpoints, AppContainer placement and Windows workers are n
    `omp_agent::{remote_principal_interrupt, InterruptClass, MailboxSender}`, which do not exist.
 2. `Dom::subscribe` hands every actor an **unbounded** `flume` channel (`crates/dom/src/txn.rs:476–481`).
    That is correct for in-process actors but unsafe for a network consumer.
-3. The TCP gateway has no TLS listener. Checked 2026-12-15 on `origin/omp2`: a non-loopback bind
-   is refused at startup, not served in plaintext (`DaemonError::NonLoopbackTcp`,
-   `crates/app/src/daemon.rs:432`; `AuthGatewayError::NonLoopbackBind`,
-   `crates/app/src/auth_gateway_cmd.rs:45`). `crates/rpc/src/tls.rs` has no caller.
+3. The TCP gateway has a TLS 1.3 listener (Q12a-S3). A non-loopback bind without TLS is refused
+   before any state is written (`ListenerPolicy::for_bind` → `DaemonError::Listener`,
+   `crates/rpc/src/policy.rs`; checked by `crates/app/src/auth_gateway_cmd.rs` tests and
+   `crates/e2e/tests/p17_gateway_tls.rs`). With `--tls-cert/--tls-key` the same address is served over
+   `https`; `status` and `check` dial it with `--tls-ca`. Hot reload of certificates is not built.
 4. External approvals are unattributed (`decided_by: None`).
 
 `PLAN.md`, named by `AGENTS.md`, is local-only (gitignored), so this record cannot cite a

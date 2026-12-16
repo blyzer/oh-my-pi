@@ -8,7 +8,10 @@ use std::{
 };
 
 use omp_core::Str;
-use tonic::{Code, transport, transport::Channel};
+use tonic::{
+	Code, transport,
+	transport::{Channel, ClientTlsConfig},
+};
 
 /// Capability a gateway must advertise in its Hello to serve chat inference.
 pub const GATEWAY_INFERENCE_CAPABILITY: &str = "inference.native";
@@ -51,6 +54,21 @@ impl LocalEndpoint {
 		match self {
 			Self::Local(_) => None,
 			Self::Tcp(address) => Some(*address),
+		}
+	}
+
+	/// Dials a TCP endpoint over TLS with the client configuration `tls`. Used
+	/// for a gateway on a non-loopback address, where plaintext is refused.
+	pub async fn connect_tls(&self, tls: ClientTlsConfig) -> Result<Channel, EndpointConnectError> {
+		match self {
+			Self::Local(_) => Err(EndpointConnectError::TlsOnLocal),
+			Self::Tcp(address) => transport::Endpoint::from_shared(format!("https://{address}"))
+				.map_err(EndpointConnectError::Uri)?
+				.tls_config(tls)
+				.map_err(EndpointConnectError::Tls)?
+				.connect()
+				.await
+				.map_err(EndpointConnectError::Tcp),
 		}
 	}
 
@@ -149,6 +167,12 @@ pub enum EndpointConnectError {
 	/// TCP transport connection failed.
 	#[error("could not connect to OMP TCP endpoint")]
 	Tcp(#[source] transport::Error),
+	/// TLS configuration for the TCP endpoint is invalid.
+	#[error("OMP TCP endpoint TLS configuration is invalid")]
+	Tls(#[source] transport::Error),
+	/// TLS was requested for a local socket endpoint, which has no TLS.
+	#[error("TLS applies only to TCP OMP endpoints")]
+	TlsOnLocal,
 }
 
 /// A `chat --gateway` connection was refused before any inference call.

@@ -1,6 +1,6 @@
 # omp-rpc
 
-`omp-rpc` provides transport and protocol-negotiation plumbing for omp's gRPC services and the framed `omp rpc` embedding protocol. It supports owner-only local Unix-domain sockets, TCP connections secured with mutual TLS, newline-delimited JSON stdio, and a typed child-process client.
+`omp-rpc` provides transport and protocol-negotiation plumbing for omp's gRPC services and the framed `omp rpc` embedding protocol. It supports owner-only local Unix-domain sockets, TCP connections secured with TLS 1.3 (optionally mutual TLS), newline-delimited JSON stdio, and a typed child-process client.
 
 ## Structure
 

@@ -62,7 +62,7 @@ Research: [docs/research/rpc-clients.md](../research/rpc-clients.md) (gap 18 of 
   - `SCHEMA_REV` is 29 (`crates/proto/src/lib.rs:51`); the gateway minimum is 1 (`crates/rpc/src/hello.rs:12`).
 - **Capabilities.** A client uses an optional surface only when both peers advertise its id. The listed ids are `inference.turn`, `inference.invoke`, `auth`, `blob.v1`, `search` and `media` (`gateway.proto:15-18`). The daemon advertises `auth`, `inference.native` and `gateway.forward` (`crates/app/src/daemon.rs:380-386`).
 - **Transport as served.**
-  - TCP exists only as plaintext with a bearer token, through `omp auth-gateway serve --bind` (`crates/app/src/auth_gateway_cmd.rs:33-40`); without a token it is refused (`crates/app/src/daemon.rs:417`).
+  - TCP is a bearer-token gateway, through `omp auth-gateway serve --bind`. Loopback may stay plaintext; any other address requires TLS 1.3 through `--tls-cert/--tls-key` (`crates/rpc/src/policy.rs`, `crates/app/src/auth_gateway_cmd.rs`); without a token it is refused (`crates/app/src/daemon.rs`).
   - `omp-rpc` has TLS helpers (`crates/rpc/src/tls.rs:9-18`) that no crate outside `crates/rpc` calls.
   - Each daemon message is capped at 64 MiB (`crates/app/src/daemon.rs:55-63`).
 - **Build and checks.**

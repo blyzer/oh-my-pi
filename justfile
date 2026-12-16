@@ -538,6 +538,11 @@ e2e-p15:
 e2e-p16:
     cargo nextest run -p omp-e2e --test p16_observe_over_ssh --locked
 
+# Run proof P17: `auth-gateway serve` speaks TLS 1.3 off plaintext, with optional mutual TLS, and refuses a non-loopback bind without TLS.
+[group('e2e')]
+e2e-p17:
+    cargo nextest run -p omp-e2e --test p17_gateway_tls --locked
+
 # Record a fresh P8 performance-baseline artifact.
 [group('e2e')]
 e2e-baseline:
@@ -568,7 +573,7 @@ e2e-tool-sources:
 
 # Run every P1-P16 proof plus the tool-sources check (CI runs P1-P8 and P12 on macOS, plus P7, P9-P14 and tool_sources on Linux).
 [group('e2e')]
-e2e: e2e-build e2e-core e2e-p7 e2e-p9 e2e-p10 e2e-p11 e2e-p12 e2e-p13 e2e-p14 e2e-p15 e2e-p16 e2e-tool-sources e2e-p8
+e2e: e2e-build e2e-core e2e-p7 e2e-p9 e2e-p10 e2e-p11 e2e-p12 e2e-p13 e2e-p14 e2e-p15 e2e-p16 e2e-p17 e2e-tool-sources e2e-p8
 
 # ---------------------------------------------------------------------------
 # LLM catalog & compat cascade (crates/catalog)
