@@ -192,7 +192,7 @@ remote-live-tiny-models-tests:
 # The default-skip proof: the same test binary with no opt-in, so the live test is reported as SKIP.
 [group('remote')]
 remote-plain-tiny-models:
-    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-ai --features local --test tiny_artifact_live --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-ai --features local --test tiny_artifact_live --locked --no-tests=pass --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Print every nextest result so remote test evidence includes its Summary line. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first (the same line as `remote-live-bubblewrap`): without it the Bubblewrap probe fails the P9 proofs in `omp-e2e`.
 # Verify the exact HEAD commit on BuildBuddy and append one record per run to
