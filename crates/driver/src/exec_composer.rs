@@ -581,6 +581,7 @@ impl ExecutionSettings {
 			return Err(RemoteError::MissingConfiguration);
 		}
 		let endpoint = Endpoint::parse(&endpoint_text).map_err(RemoteError::Endpoint)?;
+		omp_exec::ImageDigest::from_reference(image.as_str()).map_err(RemoteError::Image)?;
 		Ok(Self {
 			endpoint_text,
 			endpoint,
@@ -1140,6 +1141,15 @@ mod tests {
 			name:  Str::new_static("PATH"),
 			value: Str::new_static("/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"),
 		}]);
+	}
+
+	#[test]
+	fn a_remote_image_without_a_sha256_digest_is_refused_when_settings_are_built() {
+		let ctx = context("grpcs://example.com");
+		SV_EXEC_REMOTE_IMAGE
+			.set(&ctx, Str::new_static("image@sha256:abc"))
+			.unwrap();
+		assert!(matches!(ExecutionSettings::generic(&ctx), Err(RemoteError::Image(_))));
 	}
 
 	#[test]
