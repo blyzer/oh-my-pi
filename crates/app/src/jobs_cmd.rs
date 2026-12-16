@@ -3,8 +3,13 @@
 use std::{future::Future, path::Path, sync::Arc};
 
 use miette::{IntoDiagnostic as _, miette};
-use omp_agent::{JobBoard, JobRecord, jobs::ExecutionResume};
-use omp_driver::exec_composer::{ExecutionSettings, ResumeConnection};
+use omp_agent::{
+	JobBoard, JobRecord,
+	jobs::{ExecutionReattachError, ExecutionResume},
+};
+use omp_driver::exec_composer::{
+	ExecutionSettings, RecoveryPlacement, ResumeConnection, SV_EXEC_RECOVERY_OPERATION,
+};
 use omp_journal::JournalError;
 use omp_session::{ComponentRegistry, Session, SessionError};
 use tokio_util::sync::CancellationToken;
@@ -82,29 +87,41 @@ async fn attach(
 	let root = std::env::current_dir().into_diagnostic()?;
 	let ctx = Arc::new(crate::process_ctx_with(&root, omp_con::Ctx::builder())?);
 	let settings = ExecutionSettings::generic(&ctx).into_diagnostic()?;
-	let settings_ref = &settings;
-	let ctx_ref = &ctx;
-	let root_ref = &root;
-	let (resume, connection) =
-		connect_after_validation(session, board, id, &settings, |resume| async move {
-			let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
-			let connection = ResumeConnection::open(
-				settings_ref,
-				resume.handle(),
-				Arc::clone(ctx_ref),
-				root_ref,
-				&data_dir,
-				&CancellationToken::new(),
-			)
+	// A job no backend is known to have accepted may still hold a journaled
+	// recovery key (ADR 0040, window 4). Only that refusal falls through to
+	// recovery; every other one is the same refusal `connect_after_validation`
+	// gives below.
+	let unaccepted = board
+		.prepare_reattach(session, id, &settings.destination_identity())
+		.err()
+		.filter(|error| matches!(error, ExecutionReattachError::NotAccepted { .. }));
+	let record = if let Some(unaccepted) = unaccepted {
+		recover_unaccepted(session, board, id, &settings, &ctx, &root, unaccepted).await?
+	} else {
+		let settings_ref = &settings;
+		let ctx_ref = &ctx;
+		let root_ref = &root;
+		let (resume, connection) =
+			connect_after_validation(session, board, id, &settings, |resume| async move {
+				let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
+				let connection = ResumeConnection::open(
+					settings_ref,
+					resume.handle(),
+					Arc::clone(ctx_ref),
+					root_ref,
+					&data_dir,
+					&CancellationToken::new(),
+				)
+				.await
+				.into_diagnostic()?;
+				Ok((resume, connection))
+			})
+			.await?;
+		board
+			.reattach_execution(session, resume, connection.backend().clone())
 			.await
-			.into_diagnostic()?;
-			Ok((resume, connection))
-		})
-		.await?;
-	let record = board
-		.reattach_execution(session, resume, connection.backend().clone())
-		.await
-		.into_diagnostic()?;
+			.into_diagnostic()?
+	};
 	println!("watching execution job {id}; Ctrl-C detaches and leaves its backend work running");
 	let ids = [record.id.clone()];
 	let settled = tokio::select! {
@@ -132,6 +149,75 @@ async fn attach(
 		return Err(miette!("execution job {id} left the session before it settled"));
 	};
 	report(session, &settled)
+}
+
+/// Finds again the operation of a job whose submission outcome is unknown, from
+/// the recovery key its journal holds, and resumes watching it.
+///
+/// Read-only toward the destination: the backend's `recover` never starts work,
+/// and a lookup that is unconfigured, finds nothing, finds several, or fails
+/// leaves the journal unchanged and the job attachable. A job journaled without
+/// a key has nothing to look up and is refused as it always was: no key is
+/// never permission to start again.
+async fn recover_unaccepted(
+	session: &mut Session,
+	board: &JobBoard,
+	id: &str,
+	settings: &ExecutionSettings,
+	ctx: &Arc<omp_con::Ctx>,
+	root: &Path,
+	unaccepted: ExecutionReattachError,
+) -> miette::Result<JobRecord> {
+	let recovery = match board.prepare_recovery(session, id, &settings.destination_identity()) {
+		Ok(recovery) => recovery,
+		Err(ExecutionReattachError::NotRecoverable { .. }) => {
+			return Err(unaccepted).into_diagnostic();
+		},
+		Err(error) => return Err(error).into_diagnostic(),
+	};
+	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
+	let placement = recovery_placement(ctx, root, &data_dir).await?;
+	let connection = ResumeConnection::open_recovery(
+		settings,
+		recovery.key(),
+		Arc::clone(ctx),
+		root,
+		&data_dir,
+		&CancellationToken::new(),
+		placement.as_ref(),
+	)
+	.await
+	.into_diagnostic()?;
+	board
+		.recover_execution(session, recovery, connection.backend().clone())
+		.await
+		.map_err(|error| match error {
+			ExecutionReattachError::Recover(cause) => miette!(
+				"execution job {id} could not be recovered: {cause}; the job is unchanged and can be \
+				 attached again, and nothing was started"
+			),
+			other => miette!("{other}"),
+		})
+}
+
+/// The stored-key source a recovery lookup places the credential from.
+///
+/// Built only when the operator configured a recovery operation, so an
+/// unconfigured attach opens no credential store and starts no extension host.
+async fn recovery_placement(
+	ctx: &Arc<omp_con::Ctx>,
+	root: &Path,
+	data_dir: &Path,
+) -> miette::Result<Option<RecoveryPlacement>> {
+	if SV_EXEC_RECOVERY_OPERATION.get(ctx).is_empty() {
+		return Ok(None);
+	}
+	let store = crate::open_process_credential_store(data_dir.join("credentials.db"))?;
+	let (accounts, credentials) =
+		omp_driver::registry::production_placement_handles(data_dir, store, ctx, Some(root))
+			.await
+			.into_diagnostic()?;
+	Ok(Some(RecoveryPlacement::new(Arc::new(accounts), credentials)))
 }
 
 fn report_interrupted(

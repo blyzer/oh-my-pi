@@ -93,10 +93,24 @@ pub fn bind_placement(
 	accounts: Arc<dyn PlacementAccounts>,
 	credentials: Arc<dyn CredentialAuthority>,
 ) {
+	bind_placement_with_client(slot, data_dir, accounts, credentials, None);
+}
+
+/// [`bind_placement`] with an explicit transport for the placed requests.
+///
+/// `None` uses the host's own client. Only composition code, never an
+/// extension, chooses the client.
+pub fn bind_placement_with_client(
+	slot: &PlacementAuthority,
+	data_dir: &Path,
+	accounts: Arc<dyn PlacementAccounts>,
+	credentials: Arc<dyn CredentialAuthority>,
+	client: Option<omp_http::Client>,
+) {
 	let binding = PlacementBinding {
 		credentials: Arc::new(StoredPlacementCredentials::new(accounts, credentials)),
-		audit:       Arc::new(JsonlPlacementAudit::new(data_dir.join(PLACEMENT_AUDIT_FILE))),
-		client:      None,
+		audit: Arc::new(JsonlPlacementAudit::new(data_dir.join(PLACEMENT_AUDIT_FILE))),
+		client,
 	};
 	if slot.bind(binding).is_err() {
 		tracing::debug!("extension credential placement was already bound");

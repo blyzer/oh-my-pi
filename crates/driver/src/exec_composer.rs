@@ -42,6 +42,12 @@ use crate::{
 	workspace_trust::evaluate_workspace,
 };
 
+mod recovery;
+
+pub use recovery::{
+	DeviceLookupError, DeviceOperationLookup, RecoveryPlacement, SV_EXEC_RECOVERY_OPERATION,
+};
+
 omp_con::var! {
 	/// Remote REAPI address. Empty disables remote execution.
 	pub static SV_EXEC_REMOTE_ENDPOINT = sv_exec_remote_endpoint: Str {
@@ -198,6 +204,9 @@ pub enum RemoteError {
 	/// The project Environment could not be opened.
 	#[error("project Environment could not be opened")]
 	Environment(#[source] omp_envd::EnvdError),
+	/// `sv_exec_recovery_operation` is not `METHOD /path`.
+	#[error("sv_exec_recovery_operation must be an uppercase method and an absolute path")]
+	InvalidRecoveryOperation,
 }
 
 pub(crate) fn config_list(value: impl AsRef<str>) -> Vec<String> {
@@ -936,8 +945,8 @@ impl InputSource for ResumeInputs {
 ///
 /// A command credential retains its project Environment until the run ends.
 pub struct ResumeConnection {
-	backend:      ReapiBackend<ResumeInputs>,
-	_environment: Option<omp_envd::ProjectEnvironment>,
+	backend:     ReapiBackend<ResumeInputs>,
+	environment: Option<omp_envd::ProjectEnvironment>,
 }
 
 impl ResumeConnection {
@@ -965,48 +974,69 @@ impl ResumeConnection {
 		data_dir: &Path,
 		cancel: &CancellationToken,
 	) -> Result<Self, RemoteError> {
+		Self::connect_to(settings, &handle.backend, ctx, root, data_dir, cancel, Vec::new()).await
+	}
+
+	/// Connects the backend `named` at the configured destination, attaching
+	/// `extensions` to the project Environment when any are given. With none, an
+	/// environment credential starts no Environment.
+	async fn connect_to(
+		settings: &ExecutionSettings,
+		named: &BackendId,
+		ctx: Arc<Ctx>,
+		root: &Path,
+		data_dir: &Path,
+		cancel: &CancellationToken,
+		extensions: Vec<omp_envd::worker::ExtHostSpec>,
+	) -> Result<Self, RemoteError> {
 		settings.require_accepted()?;
-		if handle.backend.as_str() == DELEGATED_BACKEND_NAME {
-			return Err(RemoteError::DelegatedHandle { backend: handle.backend.clone() });
+		if named.as_str() == DELEGATED_BACKEND_NAME {
+			return Err(RemoteError::DelegatedHandle { backend: named.clone() });
 		}
-		if handle.backend.as_str() != BACKEND_NAME {
-			return Err(RemoteError::UnknownBackend { backend: handle.backend.clone() });
+		if named.as_str() != BACKEND_NAME {
+			return Err(RemoteError::UnknownBackend { backend: named.clone() });
 		}
 		let (profile, cache) = settings.resolved_profile()?;
-		let (credential, environment) = if let Some(credential) = settings.environment_credential()? {
-			(credential, None)
-		} else {
-			let state_dir = omp_env::project_state::directory(data_dir, root)
-				.map_err(RemoteError::StateDirectory)?;
-			fs::create_dir_all(&state_dir).map_err(RemoteError::StateDirectory)?;
-			// No kernel is composed here, so the workspace's own stored decision
-			// applies, failing closed when none was made.
-			let workspace_trust = evaluate_workspace(data_dir, root).trust();
-			let environment =
-				omp_envd::ProjectEnvironment::attach(root, &state_dir, omp_envd::AttachOptions {
-					py_eval:            false,
-					approval_mode:      None,
-					trusted_extensions: Vec::new(),
-					contributed_values: Vec::new(),
-					con:                ctx,
-					bridges:            omp_envd::RegistryBridges {
-						content: omp_envd::ActiveContentInputs {
-							workspace_trust,
-							..omp_envd::ActiveContentInputs::default()
+		let (credential, environment) = match settings.environment_credential()? {
+			Some(credential) if extensions.is_empty() => (credential, None),
+			held => {
+				let state_dir = omp_env::project_state::directory(data_dir, root)
+					.map_err(RemoteError::StateDirectory)?;
+				fs::create_dir_all(&state_dir).map_err(RemoteError::StateDirectory)?;
+				// No kernel is composed here, so the workspace's own stored decision
+				// applies, failing closed when none was made.
+				let workspace_trust = evaluate_workspace(data_dir, root).trust();
+				let environment =
+					omp_envd::ProjectEnvironment::attach(root, &state_dir, omp_envd::AttachOptions {
+						py_eval:            false,
+						approval_mode:      None,
+						trusted_extensions: extensions,
+						contributed_values: Vec::new(),
+						con:                ctx,
+						bridges:            omp_envd::RegistryBridges {
+							content: omp_envd::ActiveContentInputs {
+								workspace_trust,
+								..omp_envd::ActiveContentInputs::default()
+							},
+							..omp_envd::RegistryBridges::default()
 						},
-						..omp_envd::RegistryBridges::default()
+						spawn_idle_timeout: Some(2),
+						spawn_policy:       CfgFiles::new(Some(root))
+							.ok()
+							.and_then(|files| files.daemon_policy(workspace_trust).ok()),
+					})
+					.await
+					.map_err(RemoteError::Environment)?;
+				let credential = match held {
+					Some(credential) => credential,
+					None => {
+						settings
+							.credential(environment.client(), root, cancel)
+							.await?
 					},
-					spawn_idle_timeout: Some(2),
-					spawn_policy:       CfgFiles::new(Some(root))
-						.ok()
-						.and_then(|files| files.daemon_policy(workspace_trust).ok()),
-				})
-				.await
-				.map_err(RemoteError::Environment)?;
-			let credential = settings
-				.credential(environment.client(), root, cancel)
-				.await?;
-			(credential, Some(environment))
+				};
+				(credential, Some(environment))
+			},
 		};
 		let backend = ReapiBackend::connect(
 			settings.endpoint.clone(),
@@ -1015,7 +1045,7 @@ impl ResumeConnection {
 		)
 		.await
 		.map_err(RemoteError::Execute)?;
-		Ok(Self { backend, _environment: environment })
+		Ok(Self { backend, environment })
 	}
 
 	/// The connected backend.

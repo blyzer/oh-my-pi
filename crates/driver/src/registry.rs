@@ -1143,6 +1143,33 @@ pub async fn production_rpc_registry_from_con(
 	.map(|assembly| (Registry::clone(&assembly.registry.load()), assembly.auth_manager))
 }
 
+/// The stored-account and credential-authority handles extension HTTP placement
+/// leases a key through (ADR 0075), built over the same credential owner a
+/// session's placement uses.
+///
+/// For a process with no inference session, such as `omp jobs attach`, that
+/// still has to place the operator's stored key on one granted request.
+///
+/// # Errors
+///
+/// Returns the registry error when the credential owner cannot be assembled.
+pub async fn production_placement_handles(
+	data_dir: &Path,
+	credential_store: Arc<CredentialStore>,
+	ctx: &omp_con::Ctx,
+	project_root: Option<&Path>,
+) -> Result<(AuthControlHandle, Arc<dyn omp_envd::forge_url::CredentialAuthority>), RegistryError> {
+	production_assembly_for_session(
+		data_dir,
+		credential_store,
+		None,
+		UsageFetcherRegistry::default(),
+		inference_settings(ctx, project_root),
+	)
+	.await
+	.map(|assembly| (assembly.auth_manager.control_handle(), assembly.authority))
+}
+
 /// Invocation-owned inference values that must not enter agent or durable
 /// state.
 #[derive(Default)]
