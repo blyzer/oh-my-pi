@@ -2086,7 +2086,7 @@ class Signature:
     """Carry signer-produced headers and query parameters."""
 
     headers: Mapping[str, str]
-    query: Mapping[str, str] = _EMPTY_MAP
+    query: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 class Fallback(StrEnum):
@@ -2412,8 +2412,8 @@ class RequestDraft:
 class RequestMutation:
     """Describe a shallow request-body and header mutation."""
 
-    body: Mapping[str, object] = _EMPTY_MAP
-    headers: Mapping[str, str | None] = _EMPTY_MAP
+    body: Mapping[str, object] = field(default_factory=lambda: _EMPTY_MAP)
+    headers: Mapping[str, str | None] = field(default_factory=lambda: _EMPTY_MAP)
     timeout: Duration | None = None
 
 
@@ -2544,7 +2544,7 @@ class Credential:
     refresh_token: Secret | None = None
     expires_at_ms: int | None = None
     identity: str | None = None
-    props: Mapping[str, int | str | bool] = _EMPTY_MAP
+    props: Mapping[str, int | str | bool] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 def provider(
