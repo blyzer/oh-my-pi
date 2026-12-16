@@ -644,4 +644,7 @@ same change. Do not copy completed items into another task list.
 - **OPEN** 0039-Q10b: journal states and intended-SHA record for push and PR; D4 compensation policy.
 - **OPEN** 0039-Q12a: a TLS listener for non-loopback binds (`crates/rpc/src/tls.rs` has no caller);
   tighten the `is_loopback()` check and its tests; device-challenge story behind a TLS proxy.
-- **OPEN** 0039-Q6: kernel placement K2 versus a finished auth-broker (owner).
+- **DONE** 0039-Q6 (owner 2026-12-15): finish the auth-broker first; it is a prerequisite of F3.
+- **OPEN** 0039-Q6a: build the auth-broker beyond the placeholder (`crates/app/src/auth_broker_cmd.rs`
+  `serve`/`token`/`status`): an authenticated listener that serves credentials to workers, behind
+  the TLS listener of 0039-Q12a. Needs a scoping slice before code.
