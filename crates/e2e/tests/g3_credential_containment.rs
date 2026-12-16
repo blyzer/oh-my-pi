@@ -782,6 +782,7 @@ async fn attach_run(credential_var: &str) -> omp_e2e::Result<Attached> {
 			owner: Str::new_static("Main"),
 			identity: Str::new_static(r#"{"recipe":"test-pkg","package":"omp-exec"}"#),
 			request,
+			recovery: None,
 		})
 		.map_err(|source| error(format!("starting the execution job: {source:?}")))?;
 	tokio::time::timeout(Duration::from_secs(20), async {

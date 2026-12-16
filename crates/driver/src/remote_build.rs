@@ -269,6 +269,7 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 			owner: self.owner.clone(),
 			identity: Str::new(serde_json::to_string(&params)?),
 			request,
+			recovery: None,
 		};
 		match jobs.start_execution(session, authorized, backend, submission) {
 			Ok(record) => {
