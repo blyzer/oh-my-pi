@@ -249,6 +249,11 @@ Exit tests: `crates/envd/tests/it/declared_scheme_write_approval.rs` (judgment, 
 
 Write contract: the second amendment (2026-12-02) is in code for the caller gate and subagent_writable (crates/envd/src/tool_url/scheme_generation.rs, crates/envd/src/write_scope.rs, crates/envd/src/server/mod.rs). The fold carries `max_write_bytes` and the core checks it before dispatch (WC1a, `ec28191ab6`, PR #839). No code consumes a write-side approval judgment yet: `HostResources::write_effects` has no non-test caller on `omp2` `483d0ac272`. A write to a live writable declared scheme dispatches to CONTROL `omp.schemes.write` after the bound check (WC1, `543b81f092`, PR #839). A write to a non-writable or non-live scheme still returns `declared scheme writes are not enabled`, which `crates/envd/tests/declared_scheme_fold.rs` asserts. A scheme that declares fetch or credentials is refused before dispatch. With no broker, `host::write` returns `RPC host resource authority is unavailable.`
 
+## Amendment (2026-12-16): current callers and test paths
+
+- The sentence in "Status in omp" that `HostResources::write_effects` "has no non-test caller on `omp2` `483d0ac272`" is stale. On `origin/omp2` `8460d432b4` it has non-test callers: `crates/envd/src/tool_document.rs:1688` (`host_write_effects`) and `crates/envd/src/tool_url/host.rs:158` (`write_effects`). The exit tests named in the 2026-12-13 amendment are in `crates/envd/tests/it/declared_scheme_write_approval.rs`. They were not run for this amendment.
+- The declared-scheme test paths cited in "Status in omp" moved to `crates/envd/tests/it/`: `declared_scheme_fold.rs`, `declared_scheme_s3.rs`, `declared_scheme_s4.rs` and `declared_scheme_s5.rs`.
+
 ## References
 
 - ADRs 0009, 0024, 0027 (amendment 2026-11-09), 0036 (amendment 2026-11-09), 0049 D2.5 and Phase 2S, and [0058](0058-context-url-schemes.md) D1a (the source of the amendment of 2026-12-02).

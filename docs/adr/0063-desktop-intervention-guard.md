@@ -490,10 +490,14 @@ Each finding was verified against source. The confirmed blocker was closed only 
 
 ## Status in omp
 
-**Status: Not started.** The design was machine-reviewed (EGM, 3 rounds) and is not owner-approved.
+**Status: Partially implemented.** Part A and Part C accepted 2026-12-03 (header); C1 is implemented behind the default-off `sv_computer_release_on_abort`; Part B deferred. The design was machine-reviewed (EGM, 3 rounds).
 
 - Reusable today: `reis` (including `reis::eis` for the test peer), `xkeysym`, the Linux desktop actor and its runtime, the `sv_computer_*` convar path, `DesktopSessionOptions`, and the envd settings test.
 - Slices A1, A2 and C1 land behind the default-off convars `sv_computer_xkb_layout` (A1, A2) and `sv_computer_release_on_abort` (C1). There is no new Cargo feature.
+
+## Amendment (2026-12-16): owner acceptance wording
+
+- "Not owner-approved" in the review state describes the state before the owner decision recorded in the header (Part A and Part C, 2026-12-03). The label is now **Partially implemented** (see the Status in omp section). Part B and the intervention guard are not implemented.
 
 ## References
 

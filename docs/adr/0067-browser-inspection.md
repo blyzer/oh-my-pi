@@ -304,6 +304,10 @@ No blocker was raised in round 3, and none is open. Machine-reviewed (EGM, 3 rou
 
 **Status: Not started.** Reusable today: the run runtime and `dispatch_helper` (`crates/envd/src/browser_daemon.rs:899-1458`), `WebViewBuilder::init_script` (`crates/webview/src/lib.rs:303-310`), `ariaSnapshot` (`browser_daemon.rs:1168-1180`). Not yet implemented: D1 to D7. Unverified: React 19 compatibility; whether Chromium drops a detached session's scripts; the Chrome binary path on the CI image; React DevTools' behaviour when omp's hook is defined first.
 
+## Amendment (2026-12-16): owner acceptance wording
+
+- "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; owner answers to O1 and O2; recommended answers to O3, O5, O6 and O7; O4 resolved in round 2). The label stays **Not started**.
+
 ## References
 
 [docs/research/browser-inspection.md](../research/browser-inspection.md); [ADR 0009](0009-bound-output-once.md) (central output bound); [ADR 0024](0024-small-permanent-roster.md) (fixed roster); [ADR 0026](0026-intent-and-versioned-tools.md) (versioned tools); [ADR 0035](0035-rust-for-the-engine.md) (errors); [ADR 0036](0036-python-for-extensions.md) (Python-only extensions and eval); [ADR 0049](0049-tiered-integration-architecture.md) (vendors outside core); `https://github.com/stencil-hq/abkit` (`ReadMe.md`, `docs/protocol.md`, `docs/installing.md`); `https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md`.

@@ -283,6 +283,10 @@ Machine-reviewed (EGM, 3 rounds), not owner-approved.
 
 **Status: Not started.** Machine-reviewed (EGM, 3 rounds), not owner-approved; behind the default-off `ai_auto_effort`; S0a and S0b wait for O7. Reusable today: the Director trait and registry (`crates/contract/src/director.rs:630`), bind derivation (`crates/contract/src/director.rs:900-936`), `execute_on` (`crates/contract/src/director.rs:619`), the `@tiny` role (`crates/catalog/src/selection.rs:460-464`), `preprocess_tiny_message` (`crates/ai/src/local/message_preproc.rs:17`), `convar_reasoning` (`crates/driver/src/headless/kernel.rs:492`), `ModelWatch` (`crates/agent/src/model_watch.rs`). UNVERIFIED: how a remote gateway resolves an explicit effort (the Director is inert there); codec spelling of `off` on wires without "none".
 
+## Amendment (2026-12-16): owner acceptance wording
+
+- "Not owner-approved" in the Status line and the review paragraph describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1, O2, O3, O5, O6, O7 and O9; O4 and O8 open). The label stays **Not started**: no implementation slice has started, and any code is behind the default-off `ai_auto_effort` convar.
+
 ## References
 
 [docs/research/auto-reasoning-effort.md](../research/auto-reasoning-effort.md); ADR 0012, 0013, 0015, 0017, 0023, 0035. Checked for collision: ADR 0006, 0024, 0036 (no tool, sandbox or extension-runtime change); ADR 0049 (no vendor code); ADR 0053 (`@judge` not used).

@@ -147,6 +147,11 @@ Design critic and readiness findings, and what changed:
 
 Draws on `up:slash-commands/seance.ts`, `task/seance.ts`, `task/seance-policy.ts`, `prompts/agents/seance.md`, `task/completion-probe.ts`, `task/settings.ts`, `task/executor.ts`. License: MIT, "Copyright (c) 2025 Mario Zechner; (c) 2025-2026 Can Bölük; (c) 2026 Stencil Labs, Inc." (upstream `LICENSE`). omp2 re-implements the behaviour in Rust; no TypeScript is carried over. If the seance prompt text is copied, keep the notice and list it in `THIRD-PARTY-NOTICES.txt`.
 
+## Amendment (2026-12-16): acceptance date not recorded in this file
+
+- The header reads "Status: accepted" with no owner decision or date. `docs/adr/STATUS.md` records "Accepted 2026-12-09". This file has no acceptance record for that date, so the date is not set here. The owner should record it in the header.
+- The TASKS.md status line for this ADR said "proposed". It is corrected in the same change to match the header.
+
 ## References
 
 ADR 0006 (host owns policy; the child runs host-side with a bounded registry); ADR 0012 (convars); ADR 0024 (roster, schemas latched); ADR 0035 (error discipline); ADR 0036 (no second runtime); ADR 0049 (no vendor code in core); `crates/journal/src/lib.rs`; `crates/journal/src/gc.rs`; `crates/driver/src/headless/kernel.rs`; `crates/driver/src/sessions.rs`; `crates/app/src/chat_control.rs`; `crates/app/src/chat_services/session_ops.rs`; research note [subagent-tools](../research/subagent-tools.md).

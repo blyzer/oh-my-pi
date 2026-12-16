@@ -2213,6 +2213,12 @@ The other three bullets of the rule are unchanged. The first bullet keeps its or
 
 **Not changed.** Using `bb login` stays discouraged. The credential never crosses a remote Environment's wire (ADR 0075 D8). Project-scoped extensions never hold a grant (ADR 0075 D13).
 
+## Amendment (2026-12-16): status sentences superseded by the 2026-12-07 acceptance
+
+- The header records the owner's acceptance of 2026-12-07, without the measured remote-build relief tests. The two sentences in "Status in omp" that say the record "stays `proposed`" (the 2026-11-04 and 2026-12-02 re-reads) describe the state before that date. The header and "Owner answers (2026-12-07)" in the same section supersede them.
+- The status label stays **Partially implemented**, checked against `origin/omp2` `8460d432b4`. The producer and `reattach_execution` exist and are off by default. No live kill-and-resume run is recorded (ADR 0047 acceptance table, C2 row).
+- Not decided here: whether the 2026-12-07 acceptance covers Gaps 1 to 4 (open owner question D1), and whether it waives the live check of the 2026-11-04 production gate. Both stay with the owner.
+
 ## References
 
 - ADRs 0001, 0003, 0006, 0007, 0009, 0010, 0011, 0028, 0033, 0035, 0039.

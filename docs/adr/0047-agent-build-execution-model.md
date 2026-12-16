@@ -216,6 +216,12 @@ Reassessed 2026-12-15 at `db57922759` from the records cited in each row, plus a
 | C3 acceptance creates no remote default | DONE | `SV_EXEC_POLICY` defaults to `AdwExecPolicy::LocalOnly` (`crates/driver/src/adw/remote.rs:71`); `SV_EXEC_ACCEPTED` defaults false (`exec_composer.rs:99`). Owner ruling 2026-12-06. | None. |
 | C4 vendor removal and `ExecHost` move verified on their own | UNVERIFIED | Closure measured 2026-11-09: `omp-envd` is not in the `omp-exec-local` graph; `crates/envd/tests/it/exec_local_backend.rs` is the in-process proof. `crates/exec-buildbuddy` is absent from the workspace. | No recorded `just test-pkg` run for `omp-exec` or `omp-envd` on either change; macOS not run. |
 
+## Amendment (2026-12-16): G3 and C1 evidence in the acceptance table
+
+- The G3 row (reassessed 2026-12-15 at `db57922759`) says "E1 to E6 exist; N1 to N8 and LP1 to LP4 do not". That is stale. ADR 0085 O8 records E1 to E6 and N1, N2, N3 and N6 as observed passing at `78527d6410` (`d3eb60a6e3`; attestation `8972ce47ddf6`, 9 of 9, in `8460d432b4`). N4, N5, N7 and N8 have no test on `origin/omp2`. LP1 to LP4 are not done.
+- G3 stays **OPEN**, and so does C1. Neither row is marked DONE. That needs G3-S1 to S3 observed passing, G3-S4 recorded, and the owner's decision (ADR 0085 Implementation gate). LP4 was deferred by the owner on 2026-12-16.
+- `sv_exec_accepted` is false in user cfg. It is an operator override, not C1 evidence (ADR 0085 Implementation gate).
+
 ## References
 
 - ADRs 0003, 0006, 0009, 0010, 0011, 0028, 0039, 0040 (and its 2026-10-10 amendment).

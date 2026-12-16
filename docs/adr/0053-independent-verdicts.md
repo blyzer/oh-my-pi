@@ -171,6 +171,10 @@ Status: Partially implemented.
   implementation notes; source presence alone is not runtime proof.
 - `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). Field list, wire form, mapping table and admission rule remain undefined; the slice order is fixed by C-4.
 
+## Amendment (2026-12-16): cited test path moved
+
+- The public contract tests cited in "Status in omp" (`crates/driver/tests/verification_policy.rs`) are now `crates/driver/tests/it/verification_policy.rs` on `origin/omp2` `8460d432b4`. The status label is unchanged.
+
 ## References
 
 ADR 0051; ADR 0052; ADR 0079 (`CodeQueryResult` and the OQ-17 combination); ADR 0082 (`ReviewIR`, proposed); ADR 0039 (advisor transcript redaction notes); `crates/agent/src/directors/advisor.rs`; `crates/driver/src/adw/production.rs`; EGM, github.com/google/elephant-goldfish-model.

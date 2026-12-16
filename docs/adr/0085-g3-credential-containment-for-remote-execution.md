@@ -157,7 +157,7 @@ On S1 to S3 observed passing and S4 recorded, the owner marks 0047 G3 and C1 DON
 
 ## Status in omp
 
-Status: Not started. Accepted 2026-12-15; no slice has begun. This is the first G3 record. In code: E1 to E6 exist and were not run here; the marker gate is merged (PR #737). Not in code: N1 to N8 and LP1 to LP4. Open facts: the daemon environment, returned-log redaction, the Run API runner's key, live grant revocation, the live stored-account path, a remote Environment's authority. Gaps are marked UNVERIFIED where this draft read code and did not run it.
+Status: Partially implemented. Accepted 2026-12-15. As of `78527d6410` (2026-12-16): E1 to E6 observed passing; N1, N2, N3 and N6 observed passing (see O8). In code: the marker gate (PR #737) and those tests. Not in code: N4 and N5 (G3-S3), N7 and N8 (no test on `origin/omp2`), LP1 to LP4 (G3-S4; LP4 deferred by the owner on 2026-12-16). Open facts: the daemon environment, returned-log redaction, the Run API runner's key, live grant revocation, the live stored-account path, a remote Environment's authority. Gaps are marked UNVERIFIED where this draft read code and did not run it.
 
 ## References
 
@@ -175,6 +175,8 @@ Status: Not started. Accepted 2026-12-15; no slice has begun. This is the first 
 O8 and L16 were blocked on 0047's G3 record, which this ADR decides. Acceptance is necessary for each and sufficient for neither. Neither changes the default (owner ruling 2026-12-06).
 
 ### O8: live kill-and-resume
+
+**Status as of commit `78527d6410` (2026-12-16).** E1 to E6 observed passing. N1, N2, N3 and N6 observed passing (N1 and N3 on the `omp jobs attach` path; N6 is the composition drift guard in `crates/driver/tests/it/adr0085_composition_drift.rs`; attestation `8972ce47ddf6`, 9 of 9, recorded in `8460d432b4`). N4, N5, N7 and N8 have no test on `origin/omp2` and are not recorded as run. LP1 to LP4 not done. LP4 (the revoke drill) was deferred by the owner on 2026-12-16. O8 not run. `sv_exec_accepted` is false in user cfg (`~/.o2/config.cfg`); this status does not set it.
 
 Needed once its S1 to S3 tests pass (0085 is accepted):
 

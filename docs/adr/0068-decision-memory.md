@@ -308,6 +308,10 @@ No blocker remains open. Machine-reviewed (EGM, 3 rounds), not owner-approved.
 
 **Status: Not started.** Reusable: `omp_vcs::detect` and `worktrees()`, the `before_agent_start` native seam, auxiliary inference and `@memory`, the `omp-secrets` rule engine and `SecretSessionSnapshot::build`, `prompt-facts` and the Dynamic band. Not yet implemented: D1-D12. Mnemopi injection stays inactive.
 
+## Amendment (2026-12-16): owner acceptance wording
+
+- "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1 to O24). The label stays **Not started**.
+
 ## References
 
 [docs/research/memory-backends.md](../research/memory-backends.md); [ADR 0012](0012-convars.md); [ADR 0015](0015-directors.md); [ADR 0019](0019-forced-tool-call-escalation.md); [ADR 0024](0024-small-permanent-roster.md); [ADR 0035](0035-rust-for-the-engine.md); [ADR 0036](0036-python-for-extensions.md); [ADR 0049](0049-tiered-integration-architecture.md).

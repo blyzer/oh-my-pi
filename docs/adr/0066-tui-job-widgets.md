@@ -320,6 +320,10 @@ No blocker remains open. Machine-reviewed (EGM, three rounds); not owner-approve
 
 **Status: Not started.** Reusable today: `EnvClient::attach_output` and `ProcessAttachment::cancel`, the `Services` feed pattern, the `/hub` inspector and the `AgentView` tick pattern, `omp_tui::decompose`, the P7 PTY harness.
 
+## Amendment (2026-12-16): owner acceptance wording
+
+- "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1 to O7). The label stays **Not started**. Implementation is gated by `cl_hub_job_output`, default off.
+
 ## References
 
 [docs/research/tui-job-widgets.md](../research/tui-job-widgets.md); [ADR 0005](0005-controller-actor-separation.md) (views are projections; `/hub` reads the DOM); [ADR 0008](0008-tool-execution-is-a-state-stream.md) and [ADR 0009](0009-bound-output-once.md) (tool output streaming and bounds); [ADR 0012](0012-convars.md) (convars); [ADR 0035](0035-rust-for-the-engine.md) (typed errors); [ADR 0041](0041-native-surfaces-over-tsp.md) (surfaces over TSP); [ADR 0053](0053-independent-verdicts.md) (EGM review, D7).

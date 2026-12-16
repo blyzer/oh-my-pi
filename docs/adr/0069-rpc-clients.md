@@ -263,6 +263,10 @@ No blocker remains open. Machine-reviewed (EGM, 3 rounds), not owner-approved.
 - `DaemonHandle::start_for_test`;
 - the Deferred list.
 
+## Amendment (2026-12-16): owner acceptance wording
+
+- "Not owner-approved" in the review paragraph describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O2 to O5; O1 answered differently and stays open for ADR 0048 Decision 2). The label stays **Not started**, by decision.
+
 ## References
 
 - [docs/research/rpc-clients.md](../research/rpc-clients.md), with the "Generating from the schema" command; `docs/research/protocols-schemas-serialization.md`.
