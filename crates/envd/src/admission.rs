@@ -881,9 +881,10 @@ pub(crate) fn bash_ir(
 
 /// The protected write locations of this host.
 ///
-/// They are the sandbox's protected set ([`host_protected_write_paths`]) for
-/// the host's data directory and home, none when either is unknown. A call that
-/// touches one asks in every approval mode ([`protected_touch`]).
+/// They are the sandbox's protected set ([`host_protected_write_paths`]).
+/// Without a home it still protects the data store; without a data directory
+/// the set is empty. A call that touches one asks in every approval mode
+/// ([`protected_touch`]).
 pub fn host_protected_paths() -> Arc<[PathBuf]> {
 	host_protected_write_paths().into()
 }
