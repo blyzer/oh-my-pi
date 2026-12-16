@@ -140,6 +140,13 @@ Settled by the code, not open: `auto` thinking survives presets through role sel
 4. `/dump` with no argument behaves as today, and `create_bundle` is not called by the anonymizer.
 5. With each convar off the command is absent and no existing command, tool, schema or convar flag changes.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Accepted:** the 12-03 D3 amendment. It matches the merged A1 code and is stricter.
+- Next slice: P2 (`/modelpreset`).
+
 ## Status in omp
 
 **L1, P1 and A1 are merged (#838, #861, #860); P3 is built locally on `feat/adr0057-p3-preset-import` (not merged; mapping rules and the fixture test are in the P3 commit); P2, A2 and A3 are not started (checked against `omp2` on 2026-12-07).** The L1 `/local` slice is built and its acceptance tests pass on BuildBuddy (see the TASKS.md line). A1 merged in PR #860 with D3 as amended 2026-12-03. Historical evidence at head `0032d5b2bd`, before the numeric-status repair below: `remote-plain-test omp-session` gives 102 run, 102 passed, 1 skipped (BuildBuddy `6d13ad84-8fca-4c2e-98be-8b7565779458`); clippy on the same tree exits 0 with no warning in `anonymize.rs` or `tests/anonymize.rs` (BuildBuddy `2884a026-b500-41c3-819d-40da04070920`). Both runs applied the working-tree patch on top of `033c7fbeca`; the committed tree is identical. The label and tag scan reads 16 label sites and 16 tag sites (`SITE_COUNTS`); its red run with two injected sites failed as intended (BuildBuddy `6dc44f63-1e2e-47a8-b648-e4e290d96cb1`). P1 merged in PR #861. R1 to R3 are not started. The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O4: recording (R1 to R3) is deferred and an external recorder is documented, the export covers the main journal only, apply follows `ai_model_role_storage` in the PR that adds a consumer, and there are no project presets. Reusable: `local://` and its containment code, `launch_editor`, `ai_model_roles`, the picker's `write_role` write path, `Journal::scan`, the existing `/dump` command. Unverified: the frame source for recording (the TUI's frame buffer was not examined); how an entry maps to its subagent journals (O2).

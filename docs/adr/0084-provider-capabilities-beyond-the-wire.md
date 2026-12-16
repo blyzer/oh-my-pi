@@ -75,3 +75,10 @@ Before acceptance: confirm each *unverified* item against the live pages; run an
 ## Consequences
 
 Accepting placements 1 to 3 adds state to the core loop. Accepting 4 keeps hosted environments out of core and makes them extension-owned, with the core providing only the job ledger contract.
+
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** Q2 (Gemini programmatic tool calling), Q3 (which unverified items to confirm) and placement 5. The verification plan comes first.
+- Next slice: Run the verification plan. Q3 blocks it.

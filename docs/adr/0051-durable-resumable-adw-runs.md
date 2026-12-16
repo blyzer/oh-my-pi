@@ -126,6 +126,13 @@ A reviewer running the EGM implementation-readiness persona judged that an imple
 
 A second workflow engine; distributed scheduling (ADR 0039 Part B owns it); exactly-once delivery to systems without reconcilers.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** the Mnemopi schema and cross-host leases.
+- Next slice: Resume-time reconciliation.
+
 ## Status in omp
 
 **Status: Implementing.** `omp_adw::replay` and `Run::snapshot` (`crates/adw/src/replay.rs, run.rs`) rebuild a `Run` from recorded dispatch and settle events and stop at the first event that diverges from what the engine would do; `Run::interrupt` allows recovery to return an in-flight attempt to pending without spending attempts. `omp-journal` defines the typed `RunRecord` kinds and `RunLog` reader/writer. `omp_driver::adw::run_with_log` logs `Dispatch`, `Settle`, `Halt`, and `Done` events, and `omp_driver::adw::resume_from_log` re-plays recorded events to continue workflow execution (`omp adw resume`). The owner accepted this ADR on 2026-12-02 with the recommended answers to O1 to O3: the run journal registers an `adw.*` kind vocabulary (built in Slice 1), the default store is the journal file, and `NeedsHuman` blocks only the dependent subgraph. Still not built (re-read 2026-12-02 at `omp2` `31ceada225`): D7 (`RunStore`), declared effects with idempotency keys and a reconciler (D5), lease generations (D6), the executor capability digest (D8) and recorded independence in settle (D9). The shipped `workflow_digest` is the SHA-256 of the raw definition file text (`crates/driver/src/adw/definition.rs`, `load`), not the canonical `adw-def/1` encoding of S2 and R2, which is not built. Building it changes every recorded digest, so a run journaled before it would refuse to resume; until it is built and versioned, a pinned test fixes the shipped value and a resume test pins that a changed definition refuses (acceptance test 3).

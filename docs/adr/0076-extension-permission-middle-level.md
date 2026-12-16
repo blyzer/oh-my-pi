@@ -189,6 +189,13 @@ A fourth update came with PRs #758 and #759: `buildbuddy` can now declare effect
 - Which approvals and which sandbox apply to a command an extension runs through `env.exec` (ADR 0028).
 - Whether the `"*"` request path and `--yes` are reachable in the shipped CLI for a sandboxed install. I read the function, not a run.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Accepted:** council decisions C1 and C2. The owner may still override them. The ADR says C1 and C2 wait for owner review, and the O9 consent wording must be fixed first.
+- Next slice: S2b.
+
 ## Status in omp
 
 Updated 2026-12-14 (S1, code; S0 docs on 2026-12-03; no decision above changes).

@@ -253,6 +253,13 @@ Owner decisions of 2026-12-12. Each answer below replaces the open question of t
 
 This amendment changes no record's status and authorizes no code.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Accepted:** the V0 pass lines for the Apple `container` adapter, before any V0 numbers are claimed.
+- Next slice: B0 (baselines).
+
 ## Status in omp
 
 **Status: Not started; research only.** V0 reopened 2026-12-10 (Amendment above, trigger P); no VM backend or spike code exists. V0's first adapter is Apple `container` on this Mac (Amendment of 2026-12-11); it is not installed or run, and no Apple `container` gate number is claimed. A temporary ComputeSDK content exception (second amendment of 2026-12-10) runs to 2027-01-09 and takes effect only for an owner-approved trial. ComputeSDK Trial C1 was approved by name and run on 2026-12-11; its numbers are in `docs/research/computesdk-trial-c1.md`. The exception closes when the owner confirms deletion. Reusable today: the Docker backend as a Linux fallback for `Runner::run` admission, the SSH execution backend for build and test commands, `seatbelt::probe()` and proof P12 as a partial `sandbox-exec` removal detector, `ExecutionBackend` and `ExecutionRun` as the MicroVM contract, the CI variable pattern (`vars.MACOS_RUNNER`, `vars.CI_LINUX_MODE`).

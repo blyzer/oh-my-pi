@@ -1,10 +1,10 @@
 # 0079. A shared code index is keyed by workspace identity and revision, and queries return one typed result
 
-Status: proposed (draft written by the gateway-capabilities research); the owner answered O1 on 2026-12-03 (combination accepted) and Decision 2 was rewritten to match that answer the same day; O2 is open
+Status: accepted in part 2026-12-16 (council, EGM, under the 2026-12-14 owner delegation): Decisions 2 and 3 accepted (D3 limited to the origins `scip` and `syntactic`); Decisions 1 and 4 stay proposed, gated on O2; the owner answered O1 on 2026-12-03 (combination accepted) and Decision 2 was rewritten to match that answer the same day; O2 is open; not started
 Date: 2026-11-28
 Area: tools
 
-Read against `omp2` at `85d219ae7f`. Number 0079 is provisional: it is the next free number on that commit and may be taken by another record; the owner may renumber.
+Read against `omp2` at `85d219ae7f`. Number 0079 is final: STATUS.md lists it (council, 2026-12-16).
 
 **Review status.** Draft. One agent read the code and wrote this from the capability cards named below in [`docs/research/gateway-capabilities/`](../research/gateway-capabilities/README.md). No machine review, no owner review, nothing measured. It changes no existing ADR; where it would amend one, that is a proposal for the owner to apply.
 
@@ -25,6 +25,16 @@ Read against `omp2` at `85d219ae7f`. Number 0079 is provisional: it is the next 
    - `ReviewIR`: a real type in its own record, `docs/adr/0082-review-session-and-findings.md` (proposed).
 3. **Provenance is a contract on every relation**: authoritative (from a SCIP producer), syntactic (tree-sitter) or associative (advisory), and semantic or associative results never carry authority (CIX-05, CIX-10).
 4. A read-only query surface for agents is added only on top of (1) and (2) (CIX-02).
+
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Verdict: accepted narrowed. Decisions 2 and 3 are taken now (D3 limited to two origins); Decisions 1 and 4 stay proposed. Nothing here is built.
+
+Why narrowed: only `omp kb` (`crates/app/src/kb_cmd.rs`, `crates/kb/src/main.rs`) uses `omp-kb` today, and ADR 0060 D9 keeps it out of retrieval, so D1 would add an `omp-kb` to envd dependency for a user that does not exist. The third origin, 'associative', has no producer (ADR 0060's S0 spike was NO-GO), so defining it now adds a contract nobody uses. D2 and D3 are small and fix real gaps: `Query<'a>` derives only `Serialize` and borrows from the index (`crates/kb/src/graph.rs:114-123`), and call and implementation edges found by the tree-sitter walk can be reported as indexed.
+
+Decision text:
+
+> Accepted in part 2026-12-16. Decisions 2 and 3 are accepted. `omp-kb`'s `Query<'a>` becomes an owned `CodeQueryResult` that derives `Serialize` and `Deserialize`. It carries the revision, the fingerprint, the `stale` flag, and an origin on every relation: `scip` or `syntactic`. Call and implementation edges found by the tree-sitter walk are marked `syntactic` even in files resolved by SCIP. No other origin is defined until something produces it. Decisions 1 and 4 stay proposed. Nothing outside `omp kb` uses `omp-kb` today, and ADR 0060 D9 keeps it out of retrieval, so sharing the index across views waits for O2 or for a Director that needs it. O1 stands as answered: CodeIR, DecisionIR and ChangeIR are existing types; VerificationIR is defined in ADR 0053 and ReviewIR in ADR 0082. Acceptance: no borrowed lifetime; a golden test reads the CLI's JSON back into `CodeQueryResult`; a test shows a tree-sitter-derived call edge marked `syntactic` in a SCIP-resolved file.
 
 ## Consequences
 

@@ -279,6 +279,13 @@ Machine-reviewed (EGM, 3 rounds), not owner-approved.
 5. (S3) The judge is `@tiny` with an explicit `off` (lowest effort on an effort-required model); every failure falls back to F without failing the turn; at most one call per turn; replay makes no call.
 6. (S4) The driver joined test, the P6 cases and the golden family pass.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope.
+- Next slice: S0a (a dropped call no longer leaves the wrong model selected).
+
 ## Status in omp
 
 **Status: Not started.** Machine-reviewed (EGM, 3 rounds), not owner-approved; behind the default-off `ai_auto_effort`; S0a and S0b wait for O7. Reusable today: the Director trait and registry (`crates/contract/src/director.rs:630`), bind derivation (`crates/contract/src/director.rs:900-936`), `execute_on` (`crates/contract/src/director.rs:619`), the `@tiny` role (`crates/catalog/src/selection.rs:460-464`), `preprocess_tiny_message` (`crates/ai/src/local/message_preproc.rs:17`), `convar_reasoning` (`crates/driver/src/headless/kernel.rs:492`), `ModelWatch` (`crates/agent/src/model_watch.rs`). UNVERIFIED: how a remote gateway resolves an explicit effort (the Director is inert there); codec spelling of `off` on wires without "none".

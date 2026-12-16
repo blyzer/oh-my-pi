@@ -488,6 +488,13 @@ Each finding was verified against source. The confirmed blocker was closed only 
 - **O12. Answered 2026-12-03: accepted in part.** Is the guard (Part B) still wanted as its own record? Recommendation: yes, after the owner rules on the `UserIntervened` code. The owner accepts that Part B is wanted as its own record. The ruling on the `UserIntervened` code is NOT given yet and stays open; Part B's record waits for it.
 - **O13. Answered 2026-12-03: the recommendation is accepted.** How should libei release on abort be done (D10): validate every path point before pressing, as upstream does, or let cancellation reach the Linux desktop actor? Recommendation: validate first. It fixes the failure that actually strands a button and needs no cross-thread state.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** Part B, the macOS intervention guard (O2 to O7, O9 and part of O12). CI cannot prove it and `UserIntervened` is unruled.
+- Next slice: A1 (layout-aware XKB typing).
+
 ## Status in omp
 
 **Status: Not started.** The design was machine-reviewed (EGM, 3 rounds) and is not owner-approved.

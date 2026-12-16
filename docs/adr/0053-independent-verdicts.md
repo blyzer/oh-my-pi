@@ -123,6 +123,13 @@ The slice order is fixed by council decision C-4. The S1 to S4 under Status in o
 10. The producing executor never judges its own phase, and a judge is never the assigned executor of a dependency of the phase it judges (D8).
 11. The Advisor never accepts or rejects: an Advisor `blocker` note is recorded and never changes a phase outcome (D1, C-5).
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** the C-5 gated list (D4 to D7 and VerificationIR 2 to 5). The gate allows only slices A and B for now.
+- Next slice: Slice A (review checks required gates first).
+
 ## Status in omp
 
 Status: Partially implemented.
