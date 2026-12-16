@@ -1,6 +1,6 @@
 # 0062. Mnemopi retains main-session turns and extracts facts without a model: journal-keyed retention, English and Spanish rules, expiring facts
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved as a whole (the owner accepted O3 on 2026-12-16; the other open questions are unanswered); a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
+Status: Accepted 2026-12-16 (owner; proposed 2026-11-14), scope S4 and English-only S2; S3 and O10 deferred; O1 still open; the owner also accepted O3 on 2026-12-16; machine-reviewed (EGM, 3 rounds); a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
 Date: 2026-11-13
 Area: state
 
@@ -432,6 +432,16 @@ Passes: (1) viewpoint pass, six-thinking-hats applied by one scout agent (the sk
 O8, O12 and O13 were split. They are recorded as splits; the choices are reversible while the gate is default-off, and the answers above are the ones that survive the other side too. Single-voice findings the owner may want to read: O6 (design critic: pasted prose can become a persistent `instruction` fact; drop that predicate or add a recency tie-break) and O7 (rewind: content from an abandoned branch stays retained, which matters when a user rewinds to retract a secret). O11 is missing from the open-questions list; it exists only in `docs/research/mnemopi-fact-extraction.md:201` (constants).
 
 **Needs the owner: O1, O8, O9, O12, O13.** O3 is closed (owner ruling 2026-12-16).
+
+## Owner ruling 2026-12-16
+
+The owner accepted this record on 2026-12-16 with the scope below. Where this section conflicts with the draft text above or with any provisional answer recorded in this file, this section governs. It builds nothing; the implementation state is in 'Status in omp'.
+
+- **Accepted scope: S4 and English-only S2.** S2 (model-free fact rules in `none` mode) is limited to the English identity, preference and instruction rows of D5. S4 (fact expiry) is accepted as scoped. S2 still depends on S1 (journal-keyed retention) as written; the ruling does not remove that dependency.
+- **Deferred: S3 and O10.** S3 (the Spanish rows, and the version, dependency and decision rows of D5 in both languages) and O10 (which languages) wait. They are deferred, not rejected. S4's scope also lists a Spanish deadline row; this is read as English-only while S3 is deferred. That reading is not stated in the ruling, and the owner may correct it.
+- **v1 limits: O5 and O7.** Numeric and relative dates (O5) and the behavior after a rewind (O7) are accepted as v1 limits, as recommended.
+- **Still open: O1.** Whether 'no memory model is set' means only `llm_mode = none` (D1) remains an owner question. Under the current reading, default `smol` users get episodes but no facts in v1.
+- **Not ruled here.** The other open questions (O8, O9, O12, O13) are not covered by this entry; their provisional answers stay provisional. O3 was closed by the owner's earlier ruling of 2026-12-16 (see 'Provisional answers').
 
 ## What the review changed
 

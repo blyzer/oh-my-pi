@@ -3,7 +3,7 @@
 
 > Line numbers in this ADR's `rules.rs:` references are stale (re-checked 2026-12-16: the earlier claim that they match `crates/driver/src/discovery/rules.rs` as of PR #985 does not hold). The item name in backticks is authoritative. Current anchors: `ContextDepth` `:170`, `PROJECT_CONTEXT_SOURCES` `:216`, the depth-0 `ProjectRoot` branch `:277`, `resolver` `:628`, `RuleHeader` `:714`, `load_rule` `:864`, `RULE_SOURCES` `:1009`, `rules_in_dir` `:1238`.
 
-Status: Proposed 2026-11-14; review findings resolved; an EGM review of the owner questions ran 2026-12-16 (not owner-approved), see 'Provisional answers'
+Status: Accepted 2026-12-16 (owner; proposed 2026-11-14), Copilot-only scope; the `~/.ssh/config` import is cut to a future ADR; implementation in progress on `feat/adr0065-copilot`, nothing merged; review findings resolved; an EGM review of the owner questions ran 2026-12-16, see 'Provisional answers'
 Date: 2026-11-13 (revised 2026-11-14)
 Area: runtime
 
@@ -202,6 +202,19 @@ O1, O2, O4 and O7 were split 2 to 1. They are recorded as provisional majorities
 
 **Scope, one voice, needs the owner:** zoom-out would keep one small ADR for Copilot instructions (table rows in `PROJECT_CONTEXT_SOURCES` and `RULE_SOURCES`), drop the `sv_discover_copilot` convar and the `DiscoverySources` signature change across about 20 callers, and split the `~/.ssh/config` import into its own ADR or drop it, because it is a bulk writer of SSH authority into `hosts.toml` and not discovery. The design critic did not propose a split.
 
+## Owner ruling 2026-12-16
+
+The owner accepted this record on 2026-12-16 with a narrower scope: Copilot only. Where this section conflicts with the draft text above or with any provisional answer recorded in this file, this section governs.
+
+- **Accepted scope.**
+  - `.github/copilot-instructions.md` discovery (D2). O1 answered: the file shadows `AGENTS.md` at depth 0, as upstream does.
+  - `.github/instructions` rules (D3). O2 answered: the omp2 `globset` dialect.
+  - Plain-file format. O6 answered: ADR 0049 does not apply to a Copilot file; it is a plain context file, like `.cursorrules`.
+- **Dropped.** `sv_discover_copilot` and the `DiscoverySources` signature change (all of D1). The ruling does not say what replaces the gate. Until the implementation shows it, read D2 and D3 without their `copilot: true` and `copilot: false` conditions.
+- **Cut to a future ADR.** The OpenSSH config import: D4 to D7, S3 and S4, and with them O3, O4, O5 and O8.
+- **Moved.** O7 (`enabled: false` frontmatter) becomes a separate change for every rule source. It is not part of this record.
+- **Implementation.** In progress on branch `feat/adr0065-copilot`. When checked on 2026-12-16 the branch pointed at `a9aaacbcba`, the same commit as `origin/omp2`, so it carried no commit of its own. Nothing here is built or merged; check the branch before relying on any of it.
+
 ## What the review changed
 
 Gap 7 is exempt from EGM review (brief, "Design review": "Skip it ... for gaps that are data or small mechanical additions (6, 7, 8, 15)"). No Goldfish round ran in this revision. The findings below are round 1's, as recorded in `docs/adr/STATUS.md` row 0065 on 2026-11-13; each was checked against source by the author.
@@ -243,10 +256,10 @@ Review findings resolved by the author against source; not owner-approved.
 
 ## Status in omp
 
-**Status: Not started.** Nothing in this record is implemented. Re-verified 2026-12-16: no hit in `crates` for `sv_discover_copilot`, `DiscoverySources`, `openssh_config`, `import-openssh` or a Copilot rule source.
+**Status: Not merged; implementation in progress on `feat/adr0065-copilot` (see 'Owner ruling 2026-12-16').** Nothing in this record is implemented on `omp2`. Re-verified 2026-12-16: no hit in `crates` for `sv_discover_copilot`, `DiscoverySources`, `openssh_config`, `import-openssh` or a Copilot rule source.
 
 - Reusable today: the provider tables and reader (`crates/driver/src/discovery/rules.rs:150-230 (in `ContextFiles`)`), `load_rule` and the collision admitter (`:378-392`, `:939-1010`), the stream-rule path gate (`crates/agent/src/directors/stream_rules.rs:447-468 (in `discover`)`), `omp_walker`, `HostStore`, `known_host_fingerprint`, `validate_configured_host` (`crates/ssh/src/lib.rs`), and the v1 `ssh.json` importer as a model (`crates/driver/src/v1_import/assets/ssh.rs`).
-- Not yet implemented: `sv_discover_copilot`, `DiscoverySources`, the Copilot table rows, the `github` rule provider, `openssh_config.rs`, `sv_ssh_import_openssh`, `omp ssh import-openssh`.
+- Not yet implemented: `sv_discover_copilot`, `DiscoverySources`, the Copilot table rows, the `github` rule provider, `openssh_config.rs`, `sv_ssh_import_openssh`, `omp ssh import-openssh`. The owner ruling of 2026-12-16 drops `sv_discover_copilot` and `DiscoverySources` and cuts the three SSH items to a future ADR.
 
 ## References
 
