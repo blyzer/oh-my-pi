@@ -450,3 +450,7 @@ still owed. Native editing does not change the transcript protocol, so it needs 
 - That a bracketed paste can never surface as a TSP response in omp2's decoder.
 - How many v1 components still fall back to `rows` at runtime.
 - How Tern's `md` treats omp's Markdown extensions (mermaid, graphviz).
+
+## Amendment (2026-12-16)
+
+One commit id in "Status in omp" is wrong. Phase 3's settings-panel `el` form is `dc9b310a76` ("feat(chat): project settings overlays as native forms", an ancestor of `omp2`), not `dc9b310a7e`, which names no object in the repository. The surface-scoped form is `Panel::tsp_node` for `SettingsPanel` at `crates/chat/src/overlays/settings.rs:2401`. The other cited commits (`fe1b29c476`, `d9684b4de9`, `5790db5f4e`, `f44c83c249`, `ee8b23083f`, `34e45e064e`) are ancestors of `omp2`, and the cited paths and symbols all exist. Still true at `aa9c8a65d4`: `Surface::set_stylesheet` (`crates/chat/src/tsp.rs:452`) has no caller outside its tests (`crates/chat/src/tsp.rs:2442`-`2454`); no `aside` docking exists in `crates/chat/src/tsp.rs`, `crates/chat/src/host.rs` or `crates/tui/src/tsp/`; the P7 suite (`crates/e2e/tests/p7_tsp.rs`) has no `effort` proof. Status stays Partially implemented.

@@ -1,6 +1,6 @@
 # 0056. Consult a saved session read-only; subagent progress is opt-in and measured
 
-Status: accepted
+Status: accepted 2026-12-09 (c47aa357b4, PR #941)
 Date: 2026-11-13
 Area: tools
 
@@ -147,10 +147,10 @@ Design critic and readiness findings, and what changed:
 
 Draws on `up:slash-commands/seance.ts`, `task/seance.ts`, `task/seance-policy.ts`, `prompts/agents/seance.md`, `task/completion-probe.ts`, `task/settings.ts`, `task/executor.ts`. License: MIT, "Copyright (c) 2025 Mario Zechner; (c) 2025-2026 Can Bölük; (c) 2026 Stencil Labs, Inc." (upstream `LICENSE`). omp2 re-implements the behaviour in Rust; no TypeScript is carried over. If the seance prompt text is copied, keep the notice and list it in `THIRD-PARTY-NOTICES.txt`.
 
-## Amendment (2026-12-16): acceptance date not recorded in this file
+## Amendment (2026-12-16): acceptance date recovered from git
 
-- The header reads "Status: accepted" with no owner decision or date. `docs/adr/STATUS.md` records "Accepted 2026-12-09". This file has no acceptance record for that date, so the date is not set here. The owner should record it in the header.
-- The TASKS.md status line for this ADR said "proposed". It is corrected in the same change to match the header.
+- The header read "Status: accepted" with no date. The date is recovered from git: commit `c47aa357b4` (2026-12-09, "docs(adr): accept ADR 0056, record P1 mid-turn result (#941)") changed `Status: proposed` to `Status: accepted`. The header now records `Status: accepted 2026-12-09 (c47aa357b4, PR #941)`. `docs/adr/STATUS.md` already records "Accepted 2026-12-09", which matches the commit.
+- The TASKS.md status line for this ADR said "proposed". It is not corrected in this change; the header is the authority until TASKS.md is updated.
 
 ## References
 

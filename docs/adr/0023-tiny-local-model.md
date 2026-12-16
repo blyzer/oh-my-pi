@@ -79,3 +79,7 @@ separate chore role is unchanged and is met by the role itself.
 - 0001, 0018
 - `crates/ai/src/local/`, `crates/ai/Cargo.toml`, `AGENTS.md` (Runtime),
   `docs/py/13-inference.md`
+
+## Amendment (2026-12-16)
+
+Re-checked against `omp2` at `aa9c8a65d4`. The role-fallback lines cited in "Status in omp" have moved: the unassigned-role fallback to `commit`, then `smol` is at `crates/catalog/src/selection.rs:460`, and the retry when an assigned selector does not resolve is at `crates/catalog/src/selection.rs:492` (the ADR says "around lines 448 and 480"). The behavior is unchanged: `tiny` and `memory` both fall back this way, and `tiny_and_memory_follow_commit_before_smol_without_mutation` (`crates/catalog/src/selection.rs:1514`) pins it. The rest of the section still matches the code: speech rewriting is the only production caller of `@tiny` (`crates/driver/src/headless/kernel.rs:2303`, `crates/driver/src/headless/kernel.rs:2044`), `crates/ai/src/difficulty.rs` and `crates/ai/src/local/title.rs` are gone, and `crates/ai/tests/adr0023_wiring_drift.rs` guards the caller-less `message_preproc` claim. Status stays Partially implemented: no in-process tiny text generator exists.

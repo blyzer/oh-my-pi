@@ -1,6 +1,6 @@
 # 0062. Mnemopi retains main-session turns and extracts facts without a model: journal-keyed retention, English and Spanish rules, expiring facts
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved; a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
+Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved as a whole (the owner accepted O3 on 2026-12-16; the other open questions are unanswered); a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
 Date: 2026-11-13
 Area: state
 
@@ -12,9 +12,9 @@ Research: [docs/research/mnemopi-fact-extraction.md](../research/mnemopi-fact-ex
 - the sixth `FACT` field;
 - retaining assistant text.
 
-> **Divergence note (2026-12-16).** Commit `daeab746b9` (author date 2026-11-13, on `omp2` first-parent history) landed part of S4 ahead of this record's revision and in a different shape than D2, D3, D12, O3, O9 and S4 describe: the nullable `facts.valid_until` column is added unconditionally on every open with `SCHEMA_VERSION` unchanged, recall always filters on it, and the sixth optional FACT field is already parsed (`crates/memory/src/store.rs`, `add_column_if_missing` and `search_facts`; `crates/memory/src/extract.rs`, `parse_facts`). Neither `sv_memory_fact_expiry` nor `BankOptions` exists. Read D2, D3, D12, O3, O9 and S4 together with 'Provisional answers'. Line citations into `store.rs`, `kernel.rs`, `hooks.rs` and `extract.rs` have drifted (code audit: `migrate` is at `store.rs:1233`, `search_facts` at `:831`, the shutdown budget at `hooks.rs:626`); the item names are authoritative.
+> **Divergence note (2026-12-16; reconciled after the O3 ruling).** Commit `daeab746b9` (author date 2026-11-13, on `omp2` first-parent history) landed part of S4 ahead of this record's revision. The owner accepted that shape on 2026-12-16 (O3), and D2, D3 and S4 now describe it: the nullable `facts.valid_until` column is added unconditionally on every open with `SCHEMA_VERSION` unchanged (`crates/memory/src/store.rs:1244,1398-1399`), recall always filters on it (`store.rs:831-857`), and the optional sixth `FACT` field is already parsed (`crates/memory/src/extract.rs:108-197`). The earlier `BankOptions`, `open_with`, dual INSERT and state matrix are dropped. `sv_memory_fact_expiry` does not exist yet; when S4 creates it, it gates only the producer (the deadline rule rows), never the column or the read filter. D12, O9 and the scope list still name the sixth `FACT` field and model-written `valid_until` as deferred: they are stale on that point, and O9 stays open. Line citations into `kernel.rs`, `hooks.rs` and the other `store.rs` and `extract.rs` sections have drifted (code audit: the shutdown budget is at `hooks.rs:626`); the item names are authoritative.
 
-**Implementation gate.** Every slice is behind the default-off convar `sv_memory_session_retention`. Expiry is additionally behind `sv_memory_fact_expiry`, also default-off. The rules run only when `sv_memory_llm_mode` is set to `none`; its default, `smol`, is today's value. No `cap-*` feature is added (D7).
+**Implementation gate.** Every slice is behind the default-off convar `sv_memory_session_retention`. The deadline rule rows, the only rule-side producer of `valid_until`, are additionally behind `sv_memory_fact_expiry`, also default-off; the column and the recall filter are not gated (D3). The rules run only when `sv_memory_llm_mode` is set to `none`; its default, `smol`, is today's value. No `cap-*` feature is added (D7).
 
 ## Glossary
 
@@ -92,25 +92,22 @@ Research: [docs/research/mnemopi-fact-extraction.md](../research/mnemopi-fact-ex
 - The rules MUST NOT call any model; this rule is this record's own.
 - In `smol`, retention stores episodes and enqueues no extraction job (D9). Default users therefore get episodes but no facts until the follow-up ADR adds lanes (D12; O1).
 
-**D2. Facts may expire.** `facts.valid_until INTEGER NULL` holds the exclusive end of validity in UTC epoch milliseconds.
-- *Producer.* In this record the only producer is the deadline row (D5).
-- *Gate on.* With `sv_memory_fact_expiry` on, `search_facts` excludes facts with `valid_until <= now` in its `WHERE` clause, ahead of `LIMIT`, so expired rows never use up result slots. Read-by-id (`store.rs:955-963`) still returns them. A deadline already past when it is stored is hidden at once.
-- *Gate off.* No producer writes the column, and `search_facts` runs today's query.
-- *Unchanged.* `parse_facts` does not change.
+**D2. Facts may expire.** `facts.valid_until INTEGER NULL` holds the exclusive end of validity in UTC epoch milliseconds (`NewFact.valid_until`, `store.rs:1420-1422`; `ExtractedFact.valid_until`, `extract.rs:50-52`). Owner ruling 2026-12-16 (O3): this is the shape shipped in `daeab746b9`.
+- *Producers.* The optional sixth `FACT` field, parsed by `parse_facts` (`extract.rs:108-152`), is an RFC 3339 timestamp or a `YYYY-MM-DD` date that stays valid through that UTC day (the exclusive end is the next UTC midnight; the last representable day never expires). `-`, `none`, `null`, `never`, `n/a` and an empty field mean no expiry (`extract.rs:174-197`). Five-field lines stay valid and never expire; any other sixth value rejects the line, as a malformed confidence does. The rule-side producer will be the deadline row (D5, S4), which is not written yet.
+- *Recall.* `search_facts` (`store.rs:831-833`) delegates to `search_facts_at(query, limit, now_ms)` (`store.rs:840-857`), whose `WHERE` clause keeps rows with `valid_until IS NULL OR valid_until > now_ms`, ahead of `LIMIT`, so expired rows never use up result slots and `valid_until == now` counts as expired. `now_ms` comes from `now_millis()` (`store.rs:1585`). The filter is unconditional: no convar and no store option controls it. `search_facts` is called at `crates/memory/src/recall.rs:205`.
+- *Read-by-id.* `BankStore::get` (`store.rs:955`) still returns expired facts.
+- *Producer gate.* Only the deadline rule rows are behind `sv_memory_fact_expiry` (D7), default off. With it off, no rule writes a non-null `valid_until`. The parser is not gated, but no lane calls it yet (D12).
+- *Risks accepted with the ruling.* A model-emitted past date hides a fact from recall at once, though it stays readable by id. A malformed sixth field rejects the whole line. The fact id (`extract.rs:140-143`) excludes `valid_until`, so `INSERT OR IGNORE` ignores a later re-extraction of the same line with a changed expiry.
 
-**D3. The column is additive and is added only while the gate is on. `SCHEMA_VERSION` stays 3.**
-- *Opening.* `BankStore` gains `BankOptions { fact_expiry: bool }` and `open_with(path, bank, root, options)`, and stores the option. `open` (`store.rs:193`) keeps its signature and means `BankOptions::default()`. The two production open sites pass `MnemopiSettings.fact_expiry` (`runtime.rs:285,310`). `clear()`, the v1 importer and tests keep calling `open`.
-- *Migration.* With `fact_expiry`, `migrate` runs `add_column_if_missing(facts, valid_until, INTEGER)` (`store.rs:1360-1371`) inside its existing exclusive transaction (`store.rs:1215`), after `SCHEMA` (`:1224`), whatever the version. Concurrent first opens therefore add the column only once. Without `fact_expiry`, the schema text, the migration and the bank file are today's.
-- *Writes.* `NewFact` gains `valid_until: Option<i64>`. `persist_extracted_facts` (`store.rs:724-760`) uses a nine-column INSERT when the store's option is on. When it is off, it uses today's eight-column INSERT and ignores the new field.
-- *Reads.* `search_facts_at(query, limit, now_ms)` is the filtered query. `search_facts`, called at `crates/memory/src/recall.rs:205`, keeps its signature. When the option is on it delegates to `search_facts_at` with `jiff::Timestamp::now()`; otherwise it runs today's query.
-- *State matrix:*
-  - Column absent, gate off: today's behaviour.
-  - Column present, gate on: recall filters expired facts.
-  - Column present, gate off (it was on earlier): new rows get NULL and nothing reads the column, so expired facts are recalled again.
-  - Older binary on a bank that has the column: unaffected, and it does not filter.
+**D3. The column is additive and unconditional; `SCHEMA_VERSION` stays 3.** Owner ruling 2026-12-16 (O3), as shipped in `daeab746b9`.
+- *Schema.* A new bank gets the column from the `facts` table definition (`store.rs:1777-1787`). An existing bank gets it from `add_missing_fact_columns` (`store.rs:1398-1399`), which calls `add_column_if_missing(facts, valid_until, INTEGER)` (`store.rs:1380-1391`). `migrate` (`store.rs:1233`) runs it on every open, inside its exclusive transaction, after `SCHEMA` (`store.rs:1243-1244`), whatever the version, so concurrent first opens add the column once. There is no `BankOptions`, no `open_with` and no store-level option; `BankStore::open` is unchanged.
+- *Version.* `SCHEMA_VERSION = 3` (`store.rs:32`). A bump would make `migrate` reset every bank's derived indexes (`RESET_REBUILDABLE_INDEXES`, `store.rs:1239-1242`) and would lock out older binaries (`store.rs:1236-1238`); an added nullable column needs neither.
+- *Writes.* `persist_extracted_facts` (`store.rs:724-750`) always runs one nine-column `INSERT OR IGNORE` that includes `valid_until`. There is no second INSERT and no state matrix.
+- *Reads.* As D2: `search_facts_at` filters, `get` does not.
+- *Compatibility.* Every bank opened by a binary with `daeab746b9` has the column, so the change cannot be reverted for it. An older binary on such a bank is unaffected, because it neither writes nor reads the column; it also does not filter, so it recalls expired facts.
 - *Accepted lag.* Cached recall can lag expiry by one index generation.
-- *Why no bump.* A bump resets every bank's derived indexes and locks out older binaries (`store.rs:1217-1233,1642-1658`). Rule for later changes: a nullable column nothing else touches MAY be added this way; a change to meaning, a derived index or a constraint MUST bump.
-- *Owner ruling.* This changes an existing schema, so the mechanism waits for the owner (O3), and slice S4 does not merge until O3 is answered.
+- *Rule for later changes.* A nullable column nothing else touches MAY be added this way; a change to meaning, a derived index or a constraint MUST bump.
+- *Not byte-identical.* With every gate at its default the bank file still differs from before, by this column.
 
 **D4. Rule output is typed, closed and bounded.**
 - *Predicates.* A closed set of 12: `name`, `is`, `works_at`, `lives_in`, `uses`, `prefers`, `dislikes`, `instruction`, `version`, `depends_on`, `decided`, `rejected`, plus `deadline` from S4. No other predicate is emitted.
@@ -185,9 +182,9 @@ Research: [docs/research/mnemopi-fact-extraction.md](../research/mnemopi-fact-ex
   - It is needed because `ai_memory_backend = mnemopi` with `auto_retain` (default true, `config.rs:193-195`) already promises retention, which nothing performs. Enabling it for existing users before the tests pass would change that setting's effect.
   - *Sunset:* once S1-S3 pass and the owner approves (O8), it is removed.
 - `sv_memory_llm_mode` (new con enum `MemoryLlmModeSetting { Smol, None }`, default `Smol`). `from_con` maps it to `MnemopiSettings.llm_mode`, like `ai_memory_backend` (`host_settings.rs:211-214`). The host reads the result from `MemoryRuntime::mnemopi_settings()` (`runtime.rs:992`). Only those two values are offered, because no lane consumes `remote` or `local-memory-model` yet.
-- `sv_memory_fact_expiry` (bool, off) flows to `MnemopiSettings.fact_expiry` (`#[serde(default)]`, pattern `config.rs:196-198`) and then to `BankOptions.fact_expiry`.
+- `sv_memory_fact_expiry` (bool, off) flows to `MnemopiSettings.fact_expiry` (`#[serde(default)]`, pattern `config.rs:196-198`) and gates only the deadline rule rows (S4). The store, the migration and the recall filter do not read it (D3).
 
-The `sv_` prefix marks omp2-native host policy. New dependencies: only `regex` in `omp-memory`. With every gate at its default, behaviour and the bank file are byte-identical to today.
+The `sv_` prefix marks omp2-native host policy. New dependencies: only `regex` in `omp-memory`. With every gate at its default, behaviour is today's, except that every opened bank carries the nullable `facts.valid_until` column and recall filters on it (D3, owner ruling O3); the bank file is not byte-identical.
 
 **D8. Retention is keyed by the journal file name.**
 - *Key.* The key is `omp_contract::hooks::journal_name(&session)` (`hooks.rs:751-758`). It is computed in `compose_kernel` from the composed session, and later read from the `SessionSwitched` and `SessionShutdown` payloads, which use the same function. It is the file name, `.oms` included.
@@ -261,7 +258,8 @@ The `sv_` prefix marks omp2-native host policy. New dependencies: only `regex` i
 | Trigger on `turn_end` | It fires per inference turn, not per user turn (`crates/agent/src/loop.rs:1844-1858`); `agent_end` matches the retention unit. |
 | Call `shutdown_flush` at session end | It starts its own 30 s thread under the hook's 1.5 s budget (`session.rs:181-209`). |
 | Redact with `credential_rules()` only | Misses the user's configured and environment secrets; `/share` uses the whole snapshot. |
-| Unconditional column, or bump to 4 | Kept as alternatives in O3. |
+| Add the column only while a gate is on, with `BankOptions` and a second INSERT | Rejected by the owner ruling on O3 (2026-12-16): the dual INSERT and the three-state matrix cost more than the shipped additive column, and the gate belongs on the producer. |
+| Bump `SCHEMA_VERSION` to 4 for the column | Rejected by the owner ruling on O3: a bump resets derived indexes and locks out older binaries, which a nullable column does not need. |
 | Defer expiry until a model producer exists | The brief requires `valid_until` now; deadlines are a real producer. |
 | Drop Spanish or technical rules | The brief requires both (Context). |
 | A Unicode folding dependency | Banned outside `xutf`, which has no folding. |
@@ -350,21 +348,19 @@ No slice adds a journal kind or payload (no golden journal) or changes model-fac
 - *Accents:* accented and unaccented spellings both match.
 
 **S4. Fact expiry.**
-- *Gate:* `sv_memory_fact_expiry`. Depends on S2. Merges only after O3 is answered.
-- *Scope:* D2 and D3 (`BankOptions`, `open_with` at `runtime.rs:285,310`, the gated migration step, `NewFact.valid_until`, the nine-column INSERT, `search_facts_at`) and the deadline row in both languages.
-- *Tests, gate off:*
-  - after open, the `facts` columns and `user_version` equal today's;
-  - recall does not filter;
-  - the deadline row stores its fact with no `valid_until`.
-- *Tests, gate on:*
-  - `SCHEMA_VERSION` stays 3 and `memory_embeddings` rows survive the open;
+- *Status:* partly implemented ahead of this record by `daeab746b9` (see 'Status in omp'). The owner accepted the shipped shape on 2026-12-16 (O3), so S4 no longer waits on an owner answer. The remainder depends on S2.
+- *Done (`daeab746b9`):* D2 and D3 as shipped: the unconditional column (`store.rs:1244,1398-1399,1786`), `NewFact.valid_until` and the single nine-column INSERT (`store.rs:724-750,1420-1422`), `search_facts_at` (`store.rs:840-857`) and the sixth `FACT` field (`extract.rs:108-197`).
+- *Remaining scope:* the deadline rule rows in both languages (D5), the `sv_memory_fact_expiry` convar and `MnemopiSettings.fact_expiry` (D7), which gate only those rows.
+- *Tests, done:*
+  - in `store.rs`: `recall_hides_expired_facts_and_keeps_the_rest` (`:2185`; `valid_until == now` is expired), `expired_facts_do_not_use_up_the_result_limit` (`:2207`), `reading_by_id_still_returns_expired_facts` (`:2225`), `an_existing_facts_table_gains_valid_until_without_resetting_indexes` (`:2245`; `memory_embeddings` rows survive the open) and `a_legacy_facts_table_accepts_new_expiring_facts` (`:2293`);
+  - in `extract.rs`, the sixth-field parser tests (`:216-290`).
+- *Tests, remaining:*
   - two stores opening a pre-column bank at once leave one column;
-  - the old eight-column INSERT succeeds on a migrated table;
-  - "The deadline is 2027-03-15" and "La fecha límite es el 15 de marzo de 2027" store `(project, deadline, 2027-03-15)` with `valid_until` at 2027-03-16T00:00Z, a constant computed independently in the test;
-  - `valid_until == now` counts as expired, and expired rows are hidden ahead of `LIMIT`;
-  - read-by-id returns expired rows;
+  - an older eight-column INSERT succeeds on a migrated table;
+  - with `sv_memory_fact_expiry` off, the deadline row stores its fact with no `valid_until`;
+  - with it on, "The deadline is 2027-03-15" and "La fecha límite es el 15 de marzo de 2027" store `(project, deadline, 2027-03-15)` with `valid_until` at 2027-03-16T00:00Z, a constant computed independently in the test;
   - `2027-02-30` produces nothing.
-- *Tests, gate on then off:* expired facts are recalled again.
+- *Dropped with the ruling:* the gate-off schema tests and the gate-on-then-off test, because the column and the filter no longer depend on a gate.
 
 ## Consequences
 
@@ -381,7 +377,7 @@ No slice adds a journal kind or payload (no golden journal) or changes model-fac
 - Costs accepted:
   - episodes hold only the user's side of the conversation;
   - one journal decode per `retain_every_n_turns` submissions, which is measured in S1;
-  - the D3 schema precedent; older binaries ignore expiry; turning expiry off re-surfaces expired facts; recall-cache lag;
+  - the D3 schema precedent (every opened bank now has the column, and that cannot be reverted); older binaries ignore expiry; a model-emitted past date hides a fact from recall at once; recall-cache lag;
   - stale and duplicate facts; poor recall for question-shaped queries; `project` is ambiguous in a `Global` bank;
   - pasted quoted prose can yield facts;
   - secrets outside every rule are stored;
@@ -398,7 +394,7 @@ No slice adds a journal kind or payload (no golden journal) or changes model-fac
 - **O3. Additive `valid_until` column without a `SCHEMA_VERSION` bump (D3).** This changes an existing schema. Recommendation: confirm D3 (the column exists only while `sv_memory_fact_expiry` is on; no bump). Alternatives:
   - add the column unconditionally in the exclusive migrate step. This removes `BankOptions` and the dual INSERT, but changes every bank.
   - bump to 4: an index reset and older binaries locked out.
-  S4 waits for the answer; S1-S3 do not depend on it.
+  Owner ruling 2026-12-16: accepted the unconditional alternative as shipped in `daeab746b9`: no `SCHEMA_VERSION` bump and an unconditional additive nullable `valid_until` column, with `BankOptions` and the dual INSERT dropped. D2, D3 and S4 are rewritten to match. The ruling cannot be reverted for banks already opened. S4 no longer waits on this question.
 - **O4. Date-only bounds are UTC.** "The deadline is D" means valid through D and ends at the next UTC midnight. Alternative: local time.
 - **O5. Numeric and relative dates are out of v1.** Revisit when retained messages carry timestamps.
 - **O6. Fact quality.** Four limits are accepted for v1:
@@ -420,14 +416,14 @@ No slice adds a journal kind or payload (no golden journal) or changes model-fac
 
 ## Provisional answers (2026-12-16)
 
-Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn any of them. This record stays `Proposed` and its STATUS.md row stays 'not owner-reviewed'. Nothing here authorizes implementation beyond what the Implementation gate says.
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions, except O3, which the owner accepted on 2026-12-16; the owner may overturn any of the others. This record stays `Proposed` and its STATUS.md row stays 'not owner-reviewed'. Nothing here authorizes implementation beyond what the Implementation gate says.
 
 Passes: (1) viewpoint pass, six-thinking-hats applied by one scout agent (the skill body did not load into the agent, only a 188-character fragment surfaced, so the hats were applied from the method's names); (2) fresh-context pass, three EGM personas that read the draft and the source without this conversation: `egm-codebase-details`, `egm-design`, `egm-zoom-out`. Four agents, about $2 on the agents' own meters. Questions: O1, O3, O8, O9, O12, O13 (the six the STATUS.md row lists as open).
 
 | Q | Provisional answer | Voices | Dissent and risks |
 |---|---|---|---|
 | O1 | Keep D1: rules run only when `llm_mode = none`. State plainly that default `smol` users get episodes and no facts, and no job is enqueued, until the follow-up ADR; D12 must deliver a lane or revisit the reading. | 4 of 4 | None. The design critic notes that 'no memory model is set' is vacuous under the `@memory` to `@smol` fallback, so say 'only `none`'. |
-| O3 | Ratify the shipped design: no `SCHEMA_VERSION` bump and an unconditional additive nullable `valid_until` column, as landed in `daeab746b9`. Rewrite D2, D3 and S4 to match; drop `BankOptions`, the dual INSERT and the state matrix; gate the producer (the deadline rule rows), not the read filter; drop the claim that banks are byte-identical with all gates at default. | 4 of 4 | None on the answer. Risks: a model-emitted past date silently hides a fact from recall (still readable by id); a malformed sixth field rejects the whole line; the fact id excludes `valid_until`, so `INSERT OR IGNORE` ignores a later re-extraction with a changed expiry; older binaries ignore expiry. Reversible: false, because every opened bank already has the column. |
+| O3 | **Accepted by the owner 2026-12-16.** Ratify the shipped design: no `SCHEMA_VERSION` bump and an unconditional additive nullable `valid_until` column, as landed in `daeab746b9`. Rewrite D2, D3 and S4 to match; drop `BankOptions`, the dual INSERT and the state matrix; gate the producer (the deadline rule rows), not the read filter; drop the claim that banks are byte-identical with all gates at default. | 4 of 4 | None on the answer. Risks: a model-emitted past date silently hides a fact from recall (still readable by id); a malformed sixth field rejects the whole line; the fact id excludes `valid_until`, so `INSERT OR IGNORE` ignores a later re-extraction with a changed expiry; older binaries ignore expiry. Reversible: false, because every opened bank already has the column. |
 | O8 | Keep the default-off gate `sv_memory_session_retention` (S1 creates it; it does not exist yet). Removal is a separate decision after S1 to S3 pass plus a soak with the gate as an off switch and the O12 and O13 measurements; it is not automatic when S1 to S3 pass. | 3 of 4 (design critic, code audit, hats) | Zoom-out: do not create the gate; retention follows `ai_memory_backend = mnemopi` and `auto_retain`. |
 | O9 | Confirm the split (tool observations, model lanes, lane faults and assistant text move to the follow-up ADR). Strike 'the sixth FACT field' and model-written `valid_until` from D12, O9, 'Not delivered' and the STATUS row: they exist. Reserve a number or STATUS row for the follow-up. | 4 of 4 | None. |
 | O12 | Accept and measure in S1 (retention plus drain time on a one-shot print run). The fallback is no longer a shared-contract change: `NativeHookHost::shutdown_budget()` is a per-host override (`crates/contract/src/hooks.rs:835`, landed in `e1fa1a2ccb`, 2026-12-10; read by the coordinator), so D11 and O12 option 3 are stale. Zoom-out adds: Close does retention and rules only, without the bank-wide `MemoryRuntime::enqueue`. | 3 of 4 | Design critic: reject 'measure, then decide'; set a bounded per-host budget (for example 5 s) now. |
@@ -435,7 +431,7 @@ Passes: (1) viewpoint pass, six-thinking-hats applied by one scout agent (the sk
 
 O8, O12 and O13 were split. They are recorded as splits; the choices are reversible while the gate is default-off, and the answers above are the ones that survive the other side too. Single-voice findings the owner may want to read: O6 (design critic: pasted prose can become a persistent `instruction` fact; drop that predicate or add a recency tie-break) and O7 (rewind: content from an abandoned branch stays retained, which matters when a user rewinds to retract a secret). O11 is missing from the open-questions list; it exists only in `docs/research/mnemopi-fact-extraction.md:201` (constants).
 
-**Needs the owner: O3.** The unconditional column already shipped, so a revert cannot restore 'column absent' on banks already opened.
+**Needs the owner: O1, O8, O9, O12, O13.** O3 is closed (owner ruling 2026-12-16).
 
 ## What the review changed
 
@@ -565,19 +561,15 @@ Machine-reviewed (EGM, 3 rounds), not owner-approved.
    - other keys' jobs are untouched;
    - adversarial inputs stay within 32 facts.
 4. S3. The paired English and Spanish vectors give exact triples, the negatives give none, and the ported version guard and clause rule pass upstream's regression texts.
-5. S4. Gate off: the bank's schema and `user_version` are unchanged and recall does not filter. Gate on:
-   - no version bump;
+5. S4. The mechanism shipped in `daeab746b9` is covered (see S4): expiry is exclusive at `now` and applied ahead of `LIMIT`, read-by-id still returns expired facts, and embeddings survive the open. Still required:
    - one column under concurrent opens;
-   - embeddings survive;
-   - older statements work;
-   - expiry is exclusive at `now` and is applied ahead of `LIMIT`;
-   - read-by-id still returns expired facts;
-   - the dated vectors store the independently computed instant.
+   - the older eight-column statement works on a migrated table;
+   - with `sv_memory_fact_expiry` off the deadline row stores no `valid_until`; with it on, the dated vectors store the independently computed instant.
 6. All slices. No `pi` product name, every new convar is `sv_memory_*`, no string-payload errors, no prompt text built in code, and no Unicode utility crate.
 
 ## Status in omp
 
-**Status: Partially implemented** (reconciled 2026-12-16). Landed ahead of this record by `daeab746b9`: the nullable `facts.valid_until` column (unconditional, no `SCHEMA_VERSION` bump), the optional sixth FACT field (RFC 3339 or `YYYY-MM-DD`, valid through that UTC day), recall filtering ahead of `LIMIT`, and tests. Not started: S1 (journal-keyed retention and its gate), S2 and S3 (English and Spanish rules), the deadline rule rows (nothing writes a non-null `valid_until` today) and every convar. The bullets below describe the seam as audited and still hold except where this paragraph says otherwise.
+**Status: Partially implemented** (reconciled 2026-12-16). Landed ahead of this record by `daeab746b9`: the nullable `facts.valid_until` column (unconditional, no `SCHEMA_VERSION` bump), the optional sixth FACT field (RFC 3339 or `YYYY-MM-DD`, valid through that UTC day), recall filtering ahead of `LIMIT`, and tests. The owner accepted this shape on 2026-12-16 (O3). Not started: S1 (journal-keyed retention and its gate), S2 and S3 (English and Spanish rules), the deadline rule rows (nothing writes a non-null `valid_until` today) and every convar. The bullets below describe the seam as audited and still hold except where this paragraph says otherwise.
 
 - The seam exists unwired: `ExtractionRequest`, `ExtractionLane`, `parse_facts` and `extract_and_store` (`extract.rs:19-136`); the queue (`store.rs:571-605,712-760`); the retention gate `llm_mode != None` (`session.rs:151,227`).
 - Nothing calls retention, drains the queue, implements a lane, or controls `llm_mode` (research note 2.2-2.4; re-verified 2026-12-16). S1 to S3 are not implemented; S4 is partly implemented as described above.

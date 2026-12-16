@@ -105,3 +105,7 @@ amount of safety for free.
   "Allocation Discipline"
 - Prior art named by the post: Swift/macOS design consistency, EffectJS, Go and the WASM GC
   proposal, `thiserror`, `serde`
+
+## Amendment (2026-12-16)
+
+The `error-str-payload` ceilings quoted in "Status in omp" (59 on 2026-11-30: `envd` 46, `tools` 6, `grep` 3, `exec` 2, `core` 1, `tool` 1) are superseded. `tools/lintx/baselines/error-formatting.toml:6-8` now holds `envd = 35` and `grep = 1` (36 in total); `tools`, `exec`, `core` and `tool` have no entry, so their ceiling is zero. `error-format` still has no section (ceiling 0). Reductions after 2026-11-30: PR #954 (`1aae3801e9`, `exec` to 0, `grep` to 1, and the seven boundary sites below); PR #962 (`9a031f909f`) and PR #976 (`7d8f20b83b`), which lowered `envd`. The seven owner-allowed boundary sites each carry `// lintx-allow: error-str-payload boundary`: `crates/tools/src/write/backends.rs:31`, `crates/tools/src/read/web/types.rs:193`, `:197`, `:215`, `:219`, `crates/tools/src/edit/observer.rs:91` and `crates/core/src/slopjson/error.rs:56`. The 2026-12-10 owner decision text above is otherwise accurate. Status stays Partially implemented: 36 counted sites remain, 35 of them in `envd`.
