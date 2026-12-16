@@ -178,6 +178,8 @@ O8 and L16 were blocked on 0047's G3 record, which this ADR decides. Acceptance 
 
 **Status as of commit `78527d6410` (2026-12-16).** E1 to E6 observed passing. N1, N2, N3 and N6 observed passing (N1 and N3 on the `omp jobs attach` path; N6 is the composition drift guard in `crates/driver/tests/it/adr0085_composition_drift.rs`; attestation `8972ce47ddf6`, 9 of 9, recorded in `8460d432b4`). N4, N5, N7 and N8 have no test on `origin/omp2` and are not recorded as run. LP1 to LP4 not done. LP4 (the revoke drill) was deferred by the owner on 2026-12-16. O8 not run. `sv_exec_accepted` is false in user cfg (`~/.o2/config.cfg`); this status does not set it.
 
+Note (2026-12-16): until the commit `fix(app): route the jobs subcommand through the command registry` on branch `fix/jobs-command-routing`, the `omp` binary rejected `omp jobs attach <id>` (`jobs` was missing from `COMMAND_REGISTRY` in `crates/app/src/cli.rs`), so a pass above that names the `omp jobs attach` path was not a run of the binary command unless it was repeated after that commit.
+
 Needed once its S1 to S3 tests pass (0085 is accepted):
 
 1. The owner sets `sv_exec_accepted = true` in user cfg, after E1 to E6 and N1 to N3 and N6 are observed passing, and records it in 0047's Decision record. This ADR sets nothing.

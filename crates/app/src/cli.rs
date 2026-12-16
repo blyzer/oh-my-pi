@@ -1561,6 +1561,8 @@ pub const COMMAND_REGISTRY: &[CommandSpec] = &[
 	CommandSpec { name: "completions", aliases: &[] },
 	CommandSpec { name: "__complete", aliases: &[] },
 	CommandSpec { name: "compress", aliases: &[] },
+	CommandSpec { name: "kb", aliases: &[] },
+	CommandSpec { name: "jobs", aliases: &[] },
 ];
 
 /// Returns whether a root command shares the launch option surface.
@@ -4161,6 +4163,56 @@ mod tests {
 
 	fn parse(arguments: &[&str]) -> OmpCli {
 		OmpCli::try_parse_from(arguments).expect("valid command")
+	}
+
+	#[test]
+	fn every_clap_subcommand_and_alias_is_in_the_command_registry() {
+		// `is_command` reads COMMAND_REGISTRY. A clap subcommand missing from it is
+		// rejected as a mistyped command, or routed to chat as a prompt.
+		let root = OmpCli::command();
+		let unregistered: Vec<&str> = root
+			.get_subcommands()
+			.filter(|subcommand| subcommand.get_name() != "help")
+			.flat_map(|subcommand| {
+				std::iter::once(subcommand.get_name()).chain(subcommand.get_all_aliases())
+			})
+			.filter(|name| !is_command(&OsString::from(*name)))
+			.collect();
+		assert!(
+			unregistered.is_empty(),
+			"clap subcommands missing from COMMAND_REGISTRY: {unregistered:?}"
+		);
+	}
+
+	#[test]
+	fn jobs_attach_routes_to_the_jobs_command() {
+		let cli = parse_from_os(["omp", "jobs", "attach", "job-7"].map(OsString::from))
+			.expect("`omp jobs attach <id>` is a registered command");
+		assert_eq!(dispatch_target(cli.command.as_ref()), DispatchTarget::Jobs);
+		let Some(Command::Jobs(args)) = cli.command.as_ref() else {
+			panic!("jobs command");
+		};
+		let Some(JobsCommand::Attach { id }) = args.command.as_ref() else {
+			panic!("jobs attach");
+		};
+		assert_eq!(id.as_str(), "job-7");
+	}
+
+	#[tokio::test]
+	async fn jobs_attach_dispatch_reaches_the_jobs_handler() {
+		let cli = parse_from_os(["omp", "jobs", "attach", "job-7"].map(OsString::from))
+			.expect("`omp jobs attach <id>` is a registered command");
+		// Without `--journal` the jobs handler refuses with its own message, which
+		// no other handler produces.
+		let error = dispatch(cli)
+			.await
+			.expect_err("jobs attach without a journal fails");
+		assert!(
+			error
+				.to_string()
+				.contains("a session journal path is required"),
+			"jobs handler not reached: {error}"
+		);
 	}
 
 	#[test]
