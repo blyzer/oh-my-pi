@@ -15,11 +15,13 @@ hyper-util.workspace = true
 omp-core.workspace = true
 omp-proto = { workspace = true, features = ["tonic"] }
 ring.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
+tokio-stream = { workspace = true, features = ["sync"] }
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
 tonic-health.workspace = true
@@ -27,6 +29,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 
 [lints]
