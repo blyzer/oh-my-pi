@@ -119,7 +119,12 @@ fn settings(endpoint: &str, source: &str) -> omp_e2e::Result<ExecutionSettings> 
 		.set(&ctx, Str::new(endpoint))
 		.expect("sv_exec_remote_endpoint");
 	SV_EXEC_REMOTE_IMAGE
-		.set(&ctx, Str::new_static("image@sha256:abc"))
+		.set(
+			&ctx,
+			Str::new_static(
+				"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			),
+		)
 		.expect("sv_exec_remote_image");
 	SV_EXEC_REMOTE_CREDENTIAL
 		.set(&ctx, Str::new(source))
