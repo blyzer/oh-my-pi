@@ -169,7 +169,7 @@ C2 before C3. C5 and C6 before B2. D1 before 0040-G6. 0036-G1 before G2 and G3. 
 Class, grade, state at the pin, evidence, then slice or gate. IDs are `ADR-Gn`; duplicates point to the owning row.
 
 ### 0001
-- 0001-G1 OWNER S: network (TLS) session attach is unwired; `omp attach` is local or over an SSH forward (`--via`, `crates/app/src/attach_cmd.rs:28-62`), `server_tls` has no caller (`crates/rpc/src/tls.rs:23`). Same as 0039-G2. O-1.
+- 0001-G1 OWNER S: network (TLS) session attach is unwired; `omp attach` is local or over an SSH forward (`--via`, `crates/app/src/attach_cmd.rs:28-62`), the TLS acceptor `Acceptor` (`crates/rpc/src/tls.rs`) has no caller outside `crates/rpc`. Same as 0039-G2. O-1.
 - 0001-G2 OWNER S: no `crates/fleet`; `docs/adr/TASKS.md:237`. Same as 0039-G5. O-1.
 - 0001-G3 CLOSED C: ADW appends `RunRecord::Uncertain` and `Halt` (`crates/driver/src/adw/mod.rs:265,271`) and resumes (`adw/resume.rs:153-186`); session proto (`crates/proto/proto/omp/session/v1/session.proto:16-37`) and `omp attach` exist. A1.
 
