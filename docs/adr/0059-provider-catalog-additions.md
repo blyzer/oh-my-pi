@@ -1,6 +1,6 @@
 # 0059. Provider catalog additions and sign-in flows
 
-Status: Proposed 2026-11-13; implementation partially implemented (S1 to S6 landed, S7 blocked), see "Status in omp"; not owner-accepted
+Status: Accepted 2026-12-16 (Owner ruling), scope S1 to S6; S7 (Factory Droid) deferred until public docs and fixtures exist; D5 and O3 (judgment operation) moved to a separate ADR. Earlier: Proposed 2026-11-13. Implementation partially implemented (S1 to S6 landed, S7 blocked), see "Status in omp"
 Date: 2026-11-13
 Area: ai
 
@@ -137,7 +137,15 @@ No structured review pass was run for this record, so no provisional answer is r
 - **O2 (Factory Droid non-public endpoints): stays open, blocked externally.** The ADR's own recommendation (ship only after the S7 fixtures prove the flow) is neither adopted nor rejected here. It is consistent with the owner's 2026-12-09 decision to keep S7 blocked on the 402 (no paid plan started), which the ADR records. Named blocker: a capture point at the model-serving side, or owner-provided Factory fixtures (see 'Status in omp').
 - **O3 (judgment operation): stays open and needs its own ADR**, checked against ADR 0024 (latched roster) before any `OperationKind` variant is added. No answer is recorded here.
 - **O4:** answered 2026-12-07 by the owner and built (#913).
-- Header reconciled: S1 to S6 landed and S7 is blocked, so the implementation label is Partially implemented. The decision remains Proposed; no owner acceptance is recorded.
+- Header reconciled: S1 to S6 landed and S7 is blocked, so the implementation label is Partially implemented. The decision remained Proposed here; the Owner ruling 2026-12-16 above accepts S1 to S6 and defers S7.
+
+## Owner ruling 2026-12-16
+
+The owner accepted this record on 2026-12-16 with scope **S1 to S6**: D1 (five data providers), D2 (account-scoped base URL), D4 (the eight sign-in flows), D6 (the Devin CLI credential is not adopted) and D7 (the on-device route keeps `apple-intelligence`).
+
+- **S7 (Factory Droid hook and sign-in, D3, O1, O2) is deferred** until public Factory documentation and fixtures exist. It stays blocked as recorded in "Status in omp"; nothing in this acceptance authorizes it.
+- **D5 and O3 (the judgment operation and the four judgment providers) move to a separate ADR.** D5 already named its own ADR; this ruling confirms it. The `OperationKind` question is not decided here and still has to be checked against ADR 0024 (latched roster).
+- O4 stays answered (2026-12-07) and built (#913).
 
 ## Acceptance tests
 

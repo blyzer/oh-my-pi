@@ -1,6 +1,6 @@
 # 0039. Remote control is a session-control projection; the factory is a leased fleet over the one job primitive
 
-Status: accepted in part by the owner on 2026-12-15. The owner answered questions 1 to 6 and 10 to 12 (questions 1 to 5 and 11 by the 2026-10-26 amendment; 6a, 10a, 10b and 12a as recommended; 10 and 12 signed off). Questions 7 to 9 have no recorded answer. The ADR 0039 A3 text sign-off (0039-Q12a-S5) is open with the owner. Partially implemented; see Amendment (2026-12-16). Earlier status: proposed.
+Status: accepted in part by the owner on 2026-12-15. The owner answered questions 1 to 6 and 10 to 12 (questions 1 to 5 and 11 by the 2026-10-26 amendment; 6a, 10a, 10b and 12a as recommended; 10 and 12 signed off). Questions 7 to 9 are deferred until F2 and F3 need them (Council ruling 2026-12-16). The owner ruled on A3 on 2026-12-16 (Owner ruling 2026-12-16): `binding = none` only on a loopback listener, no cross-host re-encrypting proxy in v1, and four enrolment and challenge gaps closed; the A3 text below carries the ruling and closes 0039-Q12a-S5. Partially implemented; see Amendment (2026-12-16). Earlier status: proposed.
 Date: 2026-09-29
 Area: runtime
 
@@ -139,7 +139,7 @@ Remote control: authentication
 - **A2: Ed25519 device keys, enrolled by a one-time pairing code, with a per-connection
   challenge** bound to the TLS session. Scoped and revocable, with no new crypto dependency (`ring`
   already verifies Ed25519 in `crates/ext/src/trust.rs`). **Chosen for direct network listeners.**
-- **A3: mTLS client certificates.** `omp_rpc::TlsConfig.client_ca` supports it, but it needs a CA
+- **AM: mTLS client certificates** (renamed from A3 on 2026-12-16 so it does not collide with Decision A3). `omp_rpc::TlsConfig.client_ca` supports it, but it needs a CA
   workflow. It is an allowed alternative authenticator, not the default.
 - **A4: WebAuthn passkeys.** Only meaningful for a browser client, which does not exist yet.
   Deferred.
@@ -229,18 +229,24 @@ service SessionControl {
 - **Enrolment** is local-only (`admin` scope):
   1. `omp control pair --scopes … [--project <root> | --session <id>] [--expires 30d]` prints a
      one-time 128-bit pairing code (5-minute TTL) and the listener's host-key fingerprint. The listener owns an Ed25519 host key (the `DeviceKey` machinery, stored owner-only) and the device pins that key at enrolment, not the TLS certificate, so certificates may rotate (amended 2026-12-15, 0039-Q12a §4.2).
-  2. `omp control enroll <host> <code>` on the device generates an Ed25519 key (`ring`) and sends
-     the public key with an HMAC of the code over TLS.
+  2. `omp control enroll <host> <code> --host-fingerprint <fingerprint>` on the device generates an Ed25519 key (`ring`) and sends
+     the public key with an HMAC of the code over TLS. The device compares the host key the listener presents with `--host-fingerprint` and refuses to enrol on a mismatch. The host's reply proves that it knows the pairing code, and the device refuses a reply without that proof (amended 2026-12-16, Owner ruling).
   3. The host appends a grant to `<data>/control/devices.toml` through the atomic owner-only writer
      already used by `omp-ext` grants.
-- **Per connection:** a server nonce → the device signs `"omp-device-auth-v1" ‖ binding_mode ‖ nonce ‖ host_key_id ‖ binding` (the binding mode is inside the signed bytes: `tls-exporter` binds the TLS exporter; `none` is for a co-located terminating proxy on a loopback listener only; amended 2026-12-15, 0039-Q12a §4.2)
+- **Per connection:** a server nonce → the device signs `"omp-device-auth-v1" ‖ binding_mode ‖ nonce ‖ host_key_id ‖ binding` (the binding mode is inside the signed bytes: `tls-exporter` binds the TLS exporter; `none` is for a co-located terminating proxy on a loopback listener only; amended 2026-12-15, 0039-Q12a §4.2; see "Binding modes and topologies" below)
   → the server mints an in-memory control token (default TTL 15 minutes, renewed by re-signing)
   bound to (device key id, scopes, session set).
+- The device records the binding mode at enrolment and refuses a server that offers a weaker one. The server picks the mode from its own configuration, never from the client. The challenge nonce is one-shot: a nonce that has been answered, or has expired, is never accepted again (amended 2026-12-16, Owner ruling).
+- **Binding modes and topologies** (0039-Q12a §4.2, as narrowed by the Owner ruling 2026-12-16):
+  - **T1 direct** (omp terminates TLS): `tls-exporter`. Supported; the default.
+  - **T2 L4 or SNI passthrough** (a TCP forward with no TLS termination; omp terminates the client's TLS session): `tls-exporter`. Supported, on the same code path as T1.
+  - **T3 terminating proxy co-located with omp**: `none`, and only when the omp listener is a loopback listener. This is not a plaintext opt-out, because the loopback listener is already allowed and the proxy provides the network-facing TLS. The proxy is a trusted component the operator chose: it can relay a live challenge within the nonce's life, and replay is limited by the one-shot nonce and the 15-minute token TTL. The device protocol defends against a network attacker behind the proxy, not against a malicious proxy.
+  - **A cross-host re-encrypting proxy** (the proxy and omp on different hosts, with the proxy re-encrypting to a non-loopback omp listener) is unsupported in v1 and fails closed. `binding = none` is never accepted on a non-loopback listener.
 - An interceptor verifies the token (`omp_core::ct_eq`) and the revocation list on **every** call,
   then inserts a `ControlContext{principal, scopes, sessions}` into request extensions. Handlers read
   identity only from there; request fields never construct it.
 - `omp control devices|revoke` manage grants. Revocation closes live streams within one heartbeat.
-- mTLS (A3 in the options) MAY replace the device challenge when configured. The bearer-file (A1)
+- mTLS (option AM in the options list) MAY replace the device challenge when configured. The bearer-file (A1)
   remains for inference-gateway clients only.
 
 **A4. Authorization.** `ControlScope` is a strum-derived closed enum:
@@ -635,18 +641,35 @@ An ADW run is never itself a workstream. A workstream owns several runs, some co
 
 ## Amendment (2026-12-10): no pause for leased workers in v1
 
-The owner decided (Q9 of `docs/research/e2b-microvm-vibemon-eval.md` section 6) that pause is not used for leased workers in v1. The lease rules above are unchanged. A result, renewal or artifact claim with a stale `lease_gen` is refused (Fencing), and an expired lease requeues the item at the same attempt with a new `lease_gen` (Expiry). No rule makes a lease TTL longer than a pause, so a worker that is paused past its TTL and resumes after requeue has its result refused. A pause-tolerant lease is a future record, if a need is shown. This sets no MicroVM design; see ADR 0052 Amendment (2026-12-10).
+The owner decided (question 9 of `docs/research/e2b-microvm-vibemon-eval.md` section 6, which is that note's own question 9 and not this ADR's open question 9 on worker version skew) that pause is not used for leased workers in v1. The lease rules above are unchanged. A result, renewal or artifact claim with a stale `lease_gen` is refused (Fencing), and an expired lease requeues the item at the same attempt with a new `lease_gen` (Expiry). No rule makes a lease TTL longer than a pause, so a worker that is paused past its TTL and resumes after requeue has its result refused. A pause-tolerant lease is a future record, if a need is shown. This sets no MicroVM design; see ADR 0052 Amendment (2026-12-10).
 
 ## Amendment (2026-12-16): status reconciled; TLS statements corrected
 
 The header status is reconciled to the accepted-in-part record above. The sheet row (`STATUS.md`) already reads Partially implemented.
 
 - **TLS listener is built (Q12a-S3, `omp2` `0f4ccc14c3`).** The Context table row that says "There is no TLS: `omp_rpc::{server_tls, client_tls}` have no caller", and the R3b text that calls the listener unwired, describe the superseded state. In code: `crates/rpc/src/tls.rs:74` (`Acceptor`), loaded by `crates/app/src/daemon.rs:143` and `crates/app/src/auth_gateway_cmd.rs:89`; a non-loopback bind without TLS is refused by `ListenerPolicy::for_bind` (`crates/rpc/src/policy.rs:50`); proof `crates/e2e/tests/p17_gateway_tls.rs`.
-- **R3b is not complete.** Pairing, enrolment, the device challenge and token and lease work remain OPEN in `TASKS.md` (0039-Q6a-S2 to S10; 0039-Q10a-S1 to S6; 0039-Q10b-S1 to S4). 0039-Q12a-S5 (ADR A3 text) is OPEN.
+- **R3b is not complete.** Pairing, enrolment, the device challenge and token and lease work remain OPEN in `TASKS.md` (0039-Q6a-S2 to S10; 0039-Q10a-S1 to S6; 0039-Q10b-S1 to S4). 0039-Q12a-S5 (ADR A3 text) was OPEN here; the Owner ruling 2026-12-16 below closes it.
 - **Resume and fork are still UNIMPLEMENTED** in `SessionControlRpc::open` (`crates/serve/src/session.rs`; the test at its line 897 pins the refusal).
-- **Not decided:** questions 7 (fleet ledger shape), 8 (crate for `omp-fleet`) and 9 (worker version skew) have no recorded answer. They are not decided here.
+- **Not decided:** questions 7 (fleet ledger shape), 8 (crate for `omp-fleet`) and 9 (worker version skew) had no recorded answer. They were not decided here; the Council ruling 2026-12-16 below defers them until F2 and F3 need them.
 
 No decision text in this ADR changed.
+
+## Owner ruling 2026-12-16: A3 binding, topologies and enrolment
+
+The owner ruled on Decision A3 (authentication) on 2026-12-16, which closes 0039-Q12a-S5. The A3 text above is amended to match. Nothing in this ruling is built; pairing, enrolment and the device challenge stay OPEN in `TASKS.md` (0039-Q6a-S2 to S10).
+
+- **Binding `none` only on loopback.** `binding = none` is allowed only on a loopback listener. A cross-host re-encrypting proxy is unsupported in v1 and fails closed. This replaces the research note's suggestion (`docs/research/adr-0039-q12a-tls-listener-and-device-challenge.md` section 4.2 item 4) that a re-encrypting proxy on another host use `binding = none` with a mandatory proxy-to-omp TLS leg.
+- **Enrolment takes the host fingerprint.** `omp control enroll <host> <code> --host-fingerprint <fingerprint>` refuses a mismatch with the host key the listener presents.
+- **The host proves it knows the pairing code.** The host's reply to enrolment proves knowledge of the pairing code; the device refuses a reply without that proof.
+- **The binding mode is pinned at enrolment.** The device records the mode when it enrols and refuses a weaker one later.
+- **The challenge nonce is one-shot.**
+- **Naming.** The options-list mTLS item, formerly labelled A3, is now AM, so it no longer collides with Decision A3.
+
+The 2026-12-15 owner answer to question 12 recorded that the exporter-bound device challenge had no story behind a TLS-terminating proxy. This ruling is that story: T3 on loopback only.
+
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation): questions 7 to 9 deferred
+
+The council deferred questions 7 (where the fleet ledger lives), 8 (the `omp-fleet` crate) and 9 (worker version skew). Only F2 and F3 need them. R3a (attach over SSH forwarding), the next slice, does not wait for them. They stay open questions, to be decided when F2 or F3 is scheduled. The "Q9" in the 2026-12-10 amendment is a question of the e2b-microvm research note, not this ADR's question 9; the amendment now says so.
 
 ## Status in omp
 

@@ -1,6 +1,6 @@
 # 0054. Port the missing upstream utility builtins onto the host seam, opt-in per name
 
-Status: Proposed 2026-11-13; EGM-reviewed; owner go-ahead for slices 7 to 10 recorded 2026-12-07; implementation partially implemented (slices 1 to 6 landed, 7 in part), see "Status in omp"
+Status: Accepted 2026-12-16 (Owner ruling), scope slices 1 to 7: `lsof` dropped, `du`, `df`, `id`, `env` and `uptime` deferred to a follow-up ADR, O1 waived, O3 moved to its own ADR. Earlier: Proposed 2026-11-13; EGM-reviewed; owner go-ahead for slices 7 to 10 recorded 2026-12-07. Implementation partially implemented (slices 1 to 6 landed, 7 in part), see "Status in omp"
 Date: 2026-11-13
 Area: tools
 
@@ -72,9 +72,9 @@ Each slice is one PR. Every slice after 1 is gated by the convar (default empty)
 | 5 | dd; `support/openfile.rs` | The slice-2 device test passes. `of=` under a write-deny root fails; `if=` goes through `open_read_nonblocking`, not `open_read` (see the slice 5 paragraph); cancellation stops the copy. |
 | 6 | tar (`cap-shell-archive`, forwarded through omp-envd and omp-app); `analysis.rs` arm, enabled-only | Members `../x`, absolute names and symlink-then-file chains are refused through the slice-2 seam. Round-trip create, list and extract for gz, bz2, xz, zst. `cargo deny` passes with the new crates. Naming `tar` without the feature fails validation. Evidence: `tar_tests.rs` (dot-dot, absolute, symlink-then-file, mid-extract swap, escaping and absolute hard links, setuid, setgid, device and FIFO, the write-deny test, plain, gzip, bzip2, xz and zstd round trips, existing symlink replaced, hard link inside the root); `tests/factory.rs` `tar_is_offered_only_with_the_cap_shell_archive_feature`; `analysis.rs` `tar_arm_records_archive_and_directory_paths_only_when_enabled`; envd `tar_is_admitted_only_with_the_cap_shell_archive_feature`. |
 | 7 | Evidence-gated: nl, fold, od, strings, shasum, md5; `support/{bre,locale}.rs` | Golden tests per option group. One read-deny case per command in the `sed_r_files_honour_the_read_policy` style. `sed` tests unchanged. |
-| 8 | Evidence-gated: id (unix), env, uptime; `support/{time_zone,quoting_style}.rs` | `env cmd` launches through the spawn wrapper (`set_test_spawn_wrapper`, `host.rs:1641`). uptime with utmp unreadable by policy still prints. |
-| 9 | Evidence-gated: du, df; `support/block_size.rs` | du refuses or skips a read-denied root. df lists no mount outside the policy's readable view. |
-| 10 | Evidence-gated: lsof | Pids rejected by `may_observe` are never listed. A Linux `/proc` fixture test. |
+| 8 | Deferred to a follow-up ADR (Owner ruling 2026-12-16): id (unix), env, uptime; `support/{time_zone,quoting_style}.rs` | `env cmd` launches through the spawn wrapper (`set_test_spawn_wrapper`, `host.rs:1641`). uptime with utmp unreadable by policy still prints. |
+| 9 | Deferred to a follow-up ADR (Owner ruling 2026-12-16): du, df; `support/block_size.rs` | du refuses or skips a read-denied root. df lists no mount outside the policy's readable view. |
+| 10 | Dropped (Owner ruling 2026-12-16): lsof | Pids rejected by `may_observe` are never listed. A Linux `/proc` fixture test. |
 
 ## Consequences
 
@@ -96,13 +96,13 @@ Each slice is one PR. Every slice after 1 is gated by the convar (default empty)
 
 ## Open questions for the owner
 
-- **O1. What is the usage evidence that opens slices 7-10, and where does it come from?** Neither the code nor the existing ADRs name a source or a threshold; whether session journals record shell command names is not established. Recommendation: count external invocations of each name in recorded Bash tool calls across the owner's sessions, and open a slice for a name once it appears in a stated number of distinct sessions the owner picks.
+- **O1. What is the usage evidence that opens slices 7-10, and where does it come from?** (Waived: the 2026-12-07 go-ahead already did; see the Owner ruling 2026-12-16.) Neither the code nor the existing ADRs name a source or a threshold; whether session journals record shell command names is not established. Recommendation: count external invocations of each name in recorded Bash tool calls across the owner's sessions, and open a slice for a name once it appears in a stated number of distinct sessions the owner picks.
 - **O2. Who owns Windows verification?** (Provisional answer recorded 2026-12-16: closed by reference to ADR 0070; see 'Provisional answers'.) No workflow mentions Windows (`.github/workflows/`: `ci.yml`, `codeql.yml`, `p8-baseline.yml`, `package-macos.yml`, `pr-labels.yml`, `semantic-index-eval.yml`). Recommendation: register the extras on unix only (`cfg(unix)`) until the owner adds a Windows job and names who maintains it; `chmod` and `id` are unix-only upstream already.
-- **O3. Migrate the existing writers to `Host::open_write`?** (Provisional answer recorded 2026-12-16; see 'Provisional answers'.) It hardens `mv`, `ln`, `mkdir`, `mktemp` and `find` against the same race but touches shipped commands. Recommendation: yes, as a separate ADR or PR after slice 2, one command per PR, each with the race test.
+- **O3. Migrate the existing writers to `Host::open_write`?** (Moved to its own ADR by the Owner ruling 2026-12-16.) (Provisional answer recorded 2026-12-16; see 'Provisional answers'.) It hardens `mv`, `ln`, `mkdir`, `mktemp` and `find` against the same race but touches shipped commands. Recommendation: yes, as a separate ADR or PR after slice 2, one command per PR, each with the race test.
 
 ## Provisional answers (2026-12-16)
 
-Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn them. The STATUS.md row stays 'not owner-reviewed' for these answers. The owner's go-ahead of 2026-12-07 for slices 7 to 10 stands as given and is not changed here.
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn them. The STATUS.md row stayed 'not owner-reviewed' for these answers; the Owner ruling 2026-12-16 accepts the record's scope but does not rule on the O2 answer here, which stays provisional, and moves O3 to its own ADR. The owner's go-ahead of 2026-12-07 for slices 7 to 10 stands as given and is not changed here.
 
 Passes: viewpoint pass (six-thinking-hats, one scout agent shared with ADR 0052; the skill body did not load, so the hats were applied from the method's names) and fresh-context pass (`egm-zoom-out` and `egm-codebase-details`, which read the draft and the source without this conversation). About $0.9 on the agents' own meters.
 
@@ -133,13 +133,24 @@ Three fresh-context reviewers (readiness, zoom-out, design critic) read the firs
 8. `env cmd` runs through the installed spawn wrapper; `lsof` never lists a pid `may_observe` rejects.
 9. No identifier, message or convar in the ported code uses `pi` as a product name (grep check).
 
+## Owner ruling 2026-12-16
+
+The owner accepted this record on 2026-12-16, with these changes to its scope:
+
+- **Accepted scope: slices 1 to 7.** The gate, the write seam, `rmdir`, `chmod`, `sd`, `cp`, `dd`, `tar`, and the text utilities of slice 7 (`nl`, `fold`, `od`, `strings`, `shasum`, `md5`). `rsync` stays unported (D9).
+- **`lsof` is dropped.** Slice 10 is removed and `lsof` is not ported.
+- **`du`, `df`, `id`, `env` and `uptime` are deferred to a follow-up ADR.** Slices 8 and 9 are not authorized by this record. D3's list and D1's "18 of the 19" count are narrowed accordingly; the follow-up ADR decides those five.
+- **O1 is waived.** The owner's 2026-12-07 go-ahead for slices 7 to 10 already waived it as a gate for starting (see "Status in omp"); no usage-evidence threshold is set.
+- **O3 (migrate the existing writers to `Host::open_write`) moves to its own ADR.** It is not part of this record's scope. The existing writers (`mv`, `ln`, `mkdir`, `mktemp`, `find`) are unchanged by this acceptance.
+- **O2 (Windows verification owner) is still the provisional answer** in "Provisional answers"; the owner did not rule on it.
+
 ## Status in omp
 
 **Reconciled 2026-12-16 (code audit, read in the tree; no builds or tests run): Partially implemented.** The section below is accurate on what exists and what is offered. Corrections: (1) 10 of the 19 utilities exist as modules (`cp`, `chmod`, `tar`, `dd`, `sd`, `strings`, `od`, `nl`, `fold`, `rmdir`) and 9 do not (`rsync`, `du`, `df`, `env`, `id`, `shasum`, `lsof`, `uptime`, `md5`); `rsync` is never ported (D9), so 8 remain planned; `tar` compiles only with `cap-shell-archive`. (2) `ALL_EXTRAS` is the single keyword 'all' (`crates/shell-builtins/src/factory.rs:99`), not a list. (3) The `analyze_with` arms also cover `tar` (`crates/shell/src/analysis.rs:611`, `tar_operands`), which the STATUS.md row omits; `dd` and `rmdir` keep older unconditional arms. (4) Line cites drifted: `bash_ir` is at `admission.rs:827` and the `analyze_with` call at `:840`; use function names. (5) D10's '(O2 answered)' refers to the former O2 (cp, dd, tar), not the current O2. (6) ADR 0070 already answers the Windows question (see Provisional answers). Unverified: test counts, BuildBuddy runs and the `cargo deny` result.
 
 **Status: Slices 1-4 landed (the gate, the write seam, `rmdir`, `chmod` and `sd`, and `cp`; all four unix only); slice 3a landed (`admission.rs` analyses a call under dispatch's per-call snapshot of the enabled set, and a session or bash-tool named process built with another set is refused; a detached script is built with the snapshot); slice 5 landed (`dd`, opt-in, unix only), slice 6 landed (`tar`, behind `cap-shell-archive`), slice 7 partly landed (`nl`, `fold`, `od`, `strings`; unix only; `shasum` and `md5` not started), slices 8-10 not started.**
 
-The owner has said to go ahead with slices 7 to 10 on 2026-12-07, which waives the ADR's open question O1 (usage-evidence source) as a gate for starting.
+The owner has said to go ahead with slices 7 to 10 on 2026-12-07, which waives the ADR's open question O1 (usage-evidence source) as a gate for starting. The Owner ruling 2026-12-16 above then narrowed the scope to slices 1 to 7: slices 8 and 9 are deferred to a follow-up ADR and slice 10 (`lsof`) is dropped.
 
 - Convar `SV_SHELL_BUILTINS_EXTRA` (`sv_shell_builtins_extra: Vec<Str>`, default empty, `archive` only, no `PROJECT`) in `crates/envd/src/exec_settings/shell.rs`, validated by `omp_shell_builtins::validate_extra_names`; `ShellSettings::builtins_extra` and `ShellSettings::extra_builtins()` (empty when `sv_shell_embedded_builtins` is false).
 - Factory: `extra_builtins(enabled)`, `validate_extra_names`, `ExtraBuiltinError`, `ALL_EXTRAS`, `OFFERED_EXTRAS` (`chmod`, `cp`, `dd`, `rmdir`, `sd`; plus `tar` under `cap-shell-archive`; unix only, empty elsewhere) in `crates/shell-builtins/src/factory.rs`. `utility_builtins()` is untouched and pinned by name by `crates/shell-builtins/tests/factory.rs` against `tests/utility_builtins.txt`.
