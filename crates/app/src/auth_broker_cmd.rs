@@ -503,7 +503,7 @@ fn status(data_dir: &Path) -> miette::Result<()> {
 	let accounts = store.list_metadata().into_diagnostic()?.len();
 	let token = data_dir.join("auth-broker.token").is_file();
 	println!(
-		"healthy: {accounts} credential(s), bearer token {}",
+		"store readable: {accounts} credential(s), bearer token {}; no listener probed",
 		if token { "ready" } else { "not generated" }
 	);
 	Ok(())
