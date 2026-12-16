@@ -3,9 +3,10 @@
 //! The traits are never used as `dyn`: the composing crate holds one enum over
 //! its concrete backends and matches on it.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::ready, sync::Arc, time::Duration};
 
 use omp_adw::Posture;
+use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
 	handle::{ReattachHandle, ResumeSupport},
 	ids::BackendId,
 	platform::{NeedSet, Platform},
+	recovery::{RecoverError, Recovered, RecoveryKey},
 	request::ExecutionRequest,
 	result::ExecutionEvent,
 };
@@ -84,6 +86,8 @@ pub enum FallbackPolicy {
 /// Action-cache use: the operator's `sv_exec_remote_cache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "kebab-case", ascii_case_insensitive)]
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CachePolicy {
 	/// Never read or write the action cache.
 	#[default]
@@ -158,6 +162,32 @@ pub trait ExecutionBackend: Clone + Send + Sync + 'static {
 		handle: ReattachHandle,
 		context: ReattachContext,
 	) -> impl Future<Output = Result<Self::Run, ExecutionError>> + Send + '_;
+
+	/// The key that lets a later process find `request`'s accepted operation
+	/// again, or `None` when this backend cannot look one up.
+	///
+	/// Computed before [`ExecutionBackend::start`], from `request` alone: it
+	/// uploads nothing and never contacts the backend. The caller journals the
+	/// key before it starts the run. Backends without lookup keep this default.
+	fn recovery_key(
+		&self,
+		_request: &ExecutionRequest,
+	) -> impl Future<Output = Result<Option<RecoveryKey>, ExecutionError>> + Send + '_ {
+		ready(Ok(None))
+	}
+
+	/// Finds the operation a journaled `key` was submitted as and resumes
+	/// watching it.
+	///
+	/// Read-only: it never starts work. Backends without lookup keep this
+	/// default, which refuses with [`RecoverError::Unavailable`].
+	fn recover(
+		&self,
+		_key: RecoveryKey,
+		_context: ReattachContext,
+	) -> impl Future<Output = Result<Recovered<Self::Run>, RecoverError>> + Send + '_ {
+		ready(Err(RecoverError::Unavailable))
+	}
 }
 
 /// One run in progress.

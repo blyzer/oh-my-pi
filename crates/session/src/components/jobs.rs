@@ -79,6 +79,10 @@ pub const EXECUTION_APPROVAL: &str = "approval";
 pub const EXECUTION_RESULT: &str = "execution_result";
 /// Typed failure class property for an execution job.
 pub const EXECUTION_FAILURE: &str = "execution_failure";
+/// Serialized recovery key property for an execution job, journaled on the
+/// requested node before the submission marker. Distinct from
+/// [`EXECUTION_HANDLE`]: a key is never an accepted handle.
+pub const EXECUTION_RECOVERY_KEY: &str = "recovery_key";
 /// Completion estimate (0 to 100) the probe wrote on a running subagent job
 /// (ADR 0056 P3).
 pub const ESTIMATE_PCT: &str = "estimate_pct";
@@ -149,23 +153,25 @@ pub fn insert(dom: &Dom, cause: EntryId, spec: JobSpec) -> Option<Txn> {
 #[derive(Clone, Debug)]
 pub struct ExecutionSpec {
 	/// Stable execution identity.
-	pub id:          Str,
+	pub id:           Str,
 	/// Runtime owner identity.
-	pub owner:       Str,
+	pub owner:        Str,
 	/// Start timestamp represented by the caller.
-	pub started:     Str,
+	pub started:      Str,
 	/// Backend identity selected by placement.
-	pub backend:     Str,
+	pub backend:      Str,
 	/// Serialized request identity.
-	pub request:     Str,
+	pub request:      Str,
 	/// The serialized [`omp_exec::OutputSpec`] the request asked for.
-	pub output_mode: Str,
+	pub output_mode:  Str,
 	/// Non-secret destination identity the approval covered.
-	pub destination: Str,
+	pub destination:  Str,
 	/// Deadline timestamp represented by the caller.
-	pub deadline:    Str,
+	pub deadline:     Str,
 	/// Approval ticket that authorized the request.
-	pub approval:    Str,
+	pub approval:     Str,
+	/// Serialized [`omp_exec::RecoveryKey`], when the backend issued one.
+	pub recovery_key: Option<Str>,
 }
 
 /// Builds the journalled insertion for one execution job.
@@ -195,6 +201,12 @@ pub fn insert_execution(dom: &Dom, cause: EntryId, spec: ExecutionSpec) -> Optio
 		.with_prop(PropKey::Custom(Str::new_static(EXECUTION_APPROVAL)), Value::Str(spec.approval))
 		.with_prop(PropId::Name, Value::Str(Str::new_static("execution")))
 		.with_prop(PropId::Label, Value::Str(spec.id));
+	let node = match spec.recovery_key {
+		Some(key) => {
+			node.with_prop(PropKey::Custom(Str::new_static(EXECUTION_RECOVERY_KEY)), Value::Str(key))
+		},
+		None => node,
+	};
 	Some(Txn {
 		cause,
 		label: Some(Str::new_static("jobs.insert")),

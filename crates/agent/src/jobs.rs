@@ -1062,6 +1062,7 @@ impl JobBoard {
 			destination: authorized.destination,
 			deadline: Str::new(started.saturating_add(timeout).to_string()),
 			approval: authorized.ticket,
+			recovery_key: None,
 		})
 		.ok_or(ExecutionStartError::NoJobs)?;
 		let inserted = session.patch(insert)?;
@@ -2797,15 +2798,16 @@ mod tests {
 			Session::create(&path, ComponentRegistry::standard()).expect("create session");
 		let before = session.head().expect("genesis head");
 		let txn = jobs::insert_execution(session.dom(), before, ExecutionSpec {
-			id:          Str::new_static("execution"),
-			owner:       Str::new_static("Main"),
-			started:     Str::new_static("1"),
-			backend:     Str::new_static("test"),
-			request:     Str::new_static("cargo test"),
-			output_mode: Str::new_static(r#""logs""#),
-			destination: Str::new_static("test"),
-			deadline:    Str::new_static("2"),
-			approval:    Str::new_static("approval-1"),
+			id:           Str::new_static("execution"),
+			owner:        Str::new_static("Main"),
+			started:      Str::new_static("1"),
+			backend:      Str::new_static("test"),
+			request:      Str::new_static("cargo test"),
+			output_mode:  Str::new_static(r#""logs""#),
+			destination:  Str::new_static("test"),
+			deadline:     Str::new_static("2"),
+			approval:     Str::new_static("approval-1"),
+			recovery_key: None,
 		})
 		.expect("jobs root");
 		session.patch(txn).expect("insert execution");

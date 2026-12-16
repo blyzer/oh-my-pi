@@ -52,6 +52,7 @@ mod host;
 mod ids;
 mod place;
 mod platform;
+mod recovery;
 mod report;
 mod request;
 mod result;
@@ -81,6 +82,7 @@ pub use place::{Placement, admit, place};
 pub use platform::{
 	Arch, Need, NeedIndexError, NeedSet, Os, Platform, PlatformRequirement, ResourceRequirements,
 };
+pub use recovery::{RecoverError, Recovered, RecoveryKey, RecoverySchema};
 pub use report::{BuildReport, BuildStatus};
 pub use request::{
 	BuildCommand, CacheDecl, Eligibility, EnvEntry, Exclusion, ExclusionCounts, ExecutionPlan,

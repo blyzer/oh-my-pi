@@ -517,6 +517,7 @@ impl Fixture {
 											destination: Str::new_static("{}"),
 											deadline: Str::new_static("9999999999999"),
 											approval,
+											recovery_key: None,
 										})
 										.expect("jobs subtree");
 									let cause = session.patch(insert).expect("insert prior job");

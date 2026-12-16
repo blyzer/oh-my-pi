@@ -814,15 +814,16 @@ fn insert_test_execution(session: &mut Session) -> omp_dom::Handle {
 fn insert_requested_test_execution(session: &mut Session) -> omp_dom::Handle {
 	let head = session.head().expect("genesis head");
 	let txn = jobs::insert_execution(session.dom(), head, jobs::ExecutionSpec {
-		id:          Str::new_static("exec-42"),
-		owner:       Str::new_static("Main"),
-		started:     Str::new_static("1"),
-		backend:     Str::new_static("fake@build.example:443/test"),
-		request:     Str::new_static(r#"{"recipe":"cargo test"}"#),
-		output_mode: Str::new_static(r#""logs""#),
-		destination: Str::new_static(TEST_DESTINATION),
-		deadline:    Str::new_static("60001"),
-		approval:    Str::new_static("approval-1"),
+		id:           Str::new_static("exec-42"),
+		owner:        Str::new_static("Main"),
+		started:      Str::new_static("1"),
+		backend:      Str::new_static("fake@build.example:443/test"),
+		request:      Str::new_static(r#"{"recipe":"cargo test"}"#),
+		output_mode:  Str::new_static(r#""logs""#),
+		destination:  Str::new_static(TEST_DESTINATION),
+		deadline:     Str::new_static("60001"),
+		approval:     Str::new_static("approval-1"),
+		recovery_key: None,
 	})
 	.expect("jobs root");
 	session.patch(txn).expect("insert execution");

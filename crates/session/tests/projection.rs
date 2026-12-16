@@ -1584,6 +1584,106 @@ fn execution_job(session: &Session) -> omp_dom::Handle {
 		.expect("execution job")
 }
 
+fn recovery_key() -> omp_exec::RecoveryKey {
+	omp_exec::RecoveryKey::new(
+		BackendId::new_static("fake@build.example:443/test"),
+		ExecutionId::new_static("exec-1"),
+		omp_exec::Digest::new(omp_core::Hash32::new([9; 32]), 128),
+		Str::new_static("main"),
+		omp_exec::CachePolicy::Off,
+	)
+}
+
+fn execution_spec(recovery_key: Option<Str>) -> ExecutionSpec {
+	ExecutionSpec {
+		id: Str::new_static("exec-1"),
+		owner: Str::new_static("Main"),
+		started: Str::new_static("1"),
+		backend: Str::new_static("fake@build.example:443/test"),
+		request: Str::new_static(r#"{"recipe":"cargo test"}"#),
+		output_mode: Str::new_static(r#""logs""#),
+		destination: Str::new_static(r#"{"endpoint":"grpcs://build.example:443"}"#),
+		deadline: Str::new_static("60001"),
+		approval: Str::new_static("approval-1"),
+		recovery_key,
+	}
+}
+
+#[test]
+fn execution_recovery_key_is_journaled_on_the_requested_node_and_survives_reopen() {
+	let directory = tempfile::tempdir().expect("temporary session directory");
+	let path = directory.path().join("execution-key.oms");
+	let mut session =
+		Session::create(&path, ComponentRegistry::standard()).expect("session creates");
+	let head = session.head().expect("genesis head");
+	let key = recovery_key();
+	let key_json = serde_json::to_string(&key).expect("recovery key encodes");
+	let insert =
+		jobs::insert_execution(session.dom(), head, execution_spec(Some(Str::new(key_json.clone()))))
+			.expect("jobs root");
+	session.patch(insert).expect("insert execution");
+
+	// Journaled with the requested node: before any marker and before any handle.
+	let handle = execution_job(&session);
+	assert_eq!(
+		execution_prop(&session, handle, jobs::EXECUTION_STATE).and_then(Value::as_str),
+		Some("requested")
+	);
+	assert_eq!(
+		execution_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY).and_then(Value::as_str),
+		Some(key_json.as_str())
+	);
+	assert!(execution_prop(&session, handle, jobs::EXECUTION_SUBMISSION_STARTED).is_none());
+	assert!(execution_prop(&session, handle, jobs::EXECUTION_HANDLE).is_none());
+
+	let head = session.head().expect("insert head");
+	session
+		.patch(jobs::mark_execution_submitting(head, handle))
+		.expect("mark submitting");
+	drop(session);
+
+	let session = Session::open(&path, ComponentRegistry::standard()).expect("session reopens");
+	let handle = execution_job(&session);
+	let stored = execution_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY)
+		.and_then(Value::as_str)
+		.expect("stored recovery key");
+	assert_eq!(stored, key_json);
+	assert_eq!(
+		serde_json::from_str::<omp_exec::RecoveryKey>(stored).expect("recovery key decodes"),
+		key
+	);
+	assert!(matches!(
+		execution_prop(&session, handle, jobs::EXECUTION_SUBMISSION_STARTED),
+		Some(Value::Bool(true))
+	));
+	// A key is not an accepted handle: it never fills the handle property.
+	assert!(execution_prop(&session, handle, jobs::EXECUTION_HANDLE).is_none());
+	assert!(execution_prop(&session, handle, jobs::EXECUTION_SCHEMA).is_none());
+}
+
+#[test]
+fn execution_recovery_key_property_is_absent_without_a_key() {
+	let directory = tempfile::tempdir().expect("temporary session directory");
+	let path = directory.path().join("execution-no-key.oms");
+	let mut session =
+		Session::create(&path, ComponentRegistry::standard()).expect("session creates");
+	let head = session.head().expect("genesis head");
+	let insert =
+		jobs::insert_execution(session.dom(), head, execution_spec(None)).expect("jobs root");
+	session.patch(insert).expect("insert execution");
+	let handle = execution_job(&session);
+	assert!(execution_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY).is_none());
+	drop(session);
+
+	let session = Session::open(&path, ComponentRegistry::standard()).expect("session reopens");
+	let handle = execution_job(&session);
+	assert!(execution_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY).is_none());
+	assert_eq!(
+		execution_prop(&session, handle, jobs::EXECUTION_STATE).and_then(Value::as_str),
+		Some("requested")
+	);
+}
+
 #[test]
 fn execution_submission_marker_and_reattach_handle_survive_reopen() {
 	let directory = tempfile::tempdir().expect("temporary session directory");
@@ -1592,15 +1692,16 @@ fn execution_submission_marker_and_reattach_handle_survive_reopen() {
 		Session::create(&path, ComponentRegistry::standard()).expect("session creates");
 	let head = session.head().expect("genesis head");
 	let insert = jobs::insert_execution(session.dom(), head, ExecutionSpec {
-		id:          Str::new_static("exec-1"),
-		owner:       Str::new_static("Main"),
-		started:     Str::new_static("1"),
-		backend:     Str::new_static("fake@build.example:443/test"),
-		request:     Str::new_static(r#"{"recipe":"cargo test"}"#),
-		output_mode: Str::new_static(r#""logs""#),
-		destination: Str::new_static(r#"{"endpoint":"grpcs://build.example:443"}"#),
-		deadline:    Str::new_static("60001"),
-		approval:    Str::new_static("approval-1"),
+		id:           Str::new_static("exec-1"),
+		owner:        Str::new_static("Main"),
+		started:      Str::new_static("1"),
+		backend:      Str::new_static("fake@build.example:443/test"),
+		request:      Str::new_static(r#"{"recipe":"cargo test"}"#),
+		output_mode:  Str::new_static(r#""logs""#),
+		destination:  Str::new_static(r#"{"endpoint":"grpcs://build.example:443"}"#),
+		deadline:     Str::new_static("60001"),
+		approval:     Str::new_static("approval-1"),
+		recovery_key: None,
 	})
 	.expect("jobs root");
 	session.patch(insert).expect("insert execution");
