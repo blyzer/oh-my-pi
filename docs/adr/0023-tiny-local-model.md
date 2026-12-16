@@ -79,3 +79,9 @@ separate chore role is unchanged and is met by the role itself.
 - 0001, 0018
 - `crates/ai/src/local/`, `crates/ai/Cargo.toml`, `AGENTS.md` (Runtime),
   `docs/py/13-inference.md`
+
+## Amendment (2026-12-16): production callers on the `tiny` and `memory` roles
+
+- Speech rewriting is the only chore with a caller on the `tiny` role itself; `crates/ai/tests/adr0023_wiring_drift.rs` guards that claim.
+- Memory reflection is a production caller on a sibling role. `reflect` synthesizes on `REFLECTION_SELECTOR = "@memory"` (`crates/driver/src/headless/reflection.rs:24`, added 2026-10-07). `memory` is its own built-in role (`BUILTIN_ROLE_IDS`, `crates/catalog/src/selection.rs:175`) and takes the same unassigned fallback, `commit` then `smol`. It does not run on `tiny`.
+- Remaining gap: the `LocalMemoryModel` variant (`crates/memory/src/config.rs:122`) has no backing generator, and the Decision text names `tiny` for memory extraction; that is a design call for the owner.

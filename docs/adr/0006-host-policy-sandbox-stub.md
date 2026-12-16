@@ -195,3 +195,10 @@ remote/container/VM targets still use the full envd binary rather than a separat
 - `docs/architecture/processes.md`, `docs/architecture/crates.md`
 - `crates/envd/src/{server/,admission.rs,exec_sandbox.rs,sandbox_proxy.rs,worker.rs}`,
   `crates/env/src/client.rs`
+
+## Amendment (2026-12-16): eval bridge citations, production grant, and `__evalgate__` status
+
+- `ParentSessionHost` is defined at `crates/contract/src/eval_bridge.rs:100`; earlier citations to `crates/envd/src/eval/bridge.rs:831` are stale. Per-session binding is `bind_eval_sdk_parent` (`crates/envd/src/lib.rs:1539`, `crates/envd/src/server/session.rs:1399`), called from `crates/driver/src/headless/kernel.rs:3388`. `eval_effects` is at `crates/tools/src/eval.rs:1464`.
+- Production grant: `compose_kernel` wraps the workpool host in `EvalgateParentHost` (`crates/driver/src/headless/kernel.rs:3370`; host in `crates/driver/src/evalgate_host.rs`). The grant therefore carries `__evalgate__` alongside `__workpool__` when `sv_evalgate_enabled` is on. The default is off (`crates/contract/src/eval_bridge.rs:170-180`).
+- `__evalgate__` is no longer "not implemented". ADR 0061 slice R2 (2026-12-14) added the operation: `EVALGATE` and `with_evalgate` in `crates/envd/src/eval/bridge.rs` (`:50`, `:329`), with the capability advertised at `:1150`.
+- Remaining gap: the minimized remote stub is still deferred to 0039.

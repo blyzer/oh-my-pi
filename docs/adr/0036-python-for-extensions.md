@@ -96,7 +96,7 @@ Under [ADR 0049](0049-tiered-integration-architecture.md):
 
 - Runtime: `crates/py` (static CPython 3.14t, frozen stdlib, `$OMP_PY_SITE`); extension host and workers in `crates/envd/src/{exthost,worker,eval}`; signed-index extension management in `crates/ext` and `crates/app/src/ext_cli`.
 - `@remote`: `crates/py/python/omp_remote.py` (content-addressed code shipping with out-of-band buffers) and `crates/py/python/omp/placement.py` (`Place.worker(name)`, host/env/worker).
-- Gap (rechecked 2026-12-16): placement is declared and partly routed, but the named worker is not reached. `extensions/fuzzy-index/src/omp_fuzzy_index/device.py` declares `place="worker:fuzzy-index"`, and `crates/envd/src/devices_host.rs` sends `ToolRoute::Worker { site, name }` to the device invoker. The invoker does not carry the placement: `ExtHostToolCall` has no site or worker field (`crates/envd/src/worker.rs:565`), and `WorkerDeviceInvoker::invoke` (`crates/envd/src/server/devices.rs:35`) reads neither `request.site` nor `request.worker`; it opens the extension host by name and revision. This path does not reach the named worker pool (`crates/envd/src/worker_pool.rs`). Route metadata is covered by `crates/tool/tests/contracts.rs` and dispatch by `crates/agent/tests/dispatch.rs`, with an injected executor. Extension rows still default to `place: "host"` (`crates/envd/src/exthost/extensions.rs`). Scoped env handles and spill diversion remain unproved.
+- Gap: extension rows record `place: "host"` by default (`crates/envd/src/exthost/extensions.rs`); I did not find proof that device bodies placed on `env` or `worker:<name>` run there. The prior note also lists scoped env handles and spill diversion as unproved.
 - No JavaScript/TypeScript plugin runtime or multi-language Eval found; Agent Plugins skill/MCP resources are admitted as data only (`crates/driver/src/discovery/skills.rs`).
 
 ### Implementation notes (carried over)
@@ -143,3 +143,10 @@ scoped env handles, and spill diversion remain unproved.
 - Prior art named by the post: Modal's Python SDK (`@remote`-style functions), Lua as the
   no-ecosystem alternative, ECMA-402 `Intl`/Locale as the JS runtime footprint problem
 - python-build-standalone (astral-sh) as the vendored interpreter source
+
+## Amendment (2026-12-16): named-worker placement gap
+
+- Placement is declared and partly routed. `extensions/fuzzy-index/src/omp_fuzzy_index/device.py` declares `place="worker:fuzzy-index"` (lines 184 and 192), and `crates/envd/src/devices_host.rs:616` maps `ToolRoute::Worker { site, name }` to the device invoker.
+- The placement is dropped at the invoke boundary. `ExtHostToolCall` (`crates/envd/src/worker.rs`) has no site or worker field, and `WorkerDeviceInvoker::invoke` (`crates/envd/src/server/devices.rs`) reads neither `request.site` nor `request.worker`. It opens the extension host by name and revision, so the named worker pool is not reached.
+- Extension rows still default to `place: "host"` (`crates/envd/src/exthost/extensions.rs:869`).
+- Remaining gap: no end-to-end test of worker placement; scoped env handles and spill diversion are unproved; fixing the invoke boundary is a code change under this ADR's gate.

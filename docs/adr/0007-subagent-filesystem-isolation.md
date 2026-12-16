@@ -103,3 +103,10 @@ Owner direction, 2026-11-12 (roadmap P3): independent ADW phases run concurrentl
   `crates/envd/src/lib.rs` (`isolated`), `crates/driver/src/subagent/spawn.rs`
   (child-kernel spawn; the retained-run-state file `crates/agent/src/subagent.rs`
   was removed by `d98ed242f5`), `crates/e2e/tests/p9_isolation.rs`
+
+## Amendment (2026-12-16): isolation call sites, gitignore walk, and OVNFS status
+
+- Isolation: `run_child` creates an isolated root for every composed child unconditionally. The call is `create_isolation` (`crates/driver/src/subagent/spawn.rs:1078`), invoked at `spawn.rs:987`. The comment at `spawn.rs:542` says the payload reports the view that will exist. The convar `sv_task_isolation_mode` is gone, and the `ChildRequest::isolated` doc comment in `crates/tools/src/task.rs` no longer names it.
+- Gitignored files: the snapshot walk is `snapshot_at` (`crates/envd/src/workspace/operations.rs:1150`) with `.gitignore(true)` and `.skip_git(true)` at lines 1179-1180, so the 2026-11-01 decision stands.
+- OVNFS: ADR 0071's 2026-12-14 amendment rules OVNFS an opt-in extension adapter. It is not implemented. No isolation-provider seam or adapter exists under `crates/`; the only code naming it is `crates/core/tests/no_vendor_name_in_core.rs`. TASKS.md OV1 to OV4 remain open.
+- Remaining gap: other isolation backends are future targets; per-file reflink with a copy fallback is the only one.
