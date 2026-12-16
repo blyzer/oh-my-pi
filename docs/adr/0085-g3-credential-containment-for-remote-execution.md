@@ -71,7 +71,7 @@ The words "remote backend" mean the remote service, anything that runs on it for
 - **D8. Revocation, in order of reach.**
   1. At the provider: delete or disable the key. This is authoritative and the only layer that stops a holder outside the host. Its latency is UNVERIFIED (LP4 measures it).
   2. In the host store: disable or remove the stored account. The next placed request is refused with zero requests sent (lease is per request).
-  3. In the grant record: `omp ext grant <id> --credential <provider> --revoke`. The grant is read at extension admission (`discovery/native.rs:732`), so it should take effect at the next admission (INFERENCE, not run). Live-session effect is UNVERIFIED (N8 decides and this record is amended to match).
+  3. In the grant record: `omp ext grant <id> --credential <provider> --revoke`. The grant is read at extension admission (`discovery/native.rs:732`), so it takes effect at the next admission. **Amended 2026-12-15 (D8.3, owner decision B):** a grant revoke does NOT stop a session that is already open. Each connection copies its grants when it is created and every request reads that copy (`crates/envd/src/server/dispatch.rs:1160`), so a revoke reaches the next admission only. An immediate cut-off of a live session needs layer 1 (delete or disable the key at the provider) or layer 2 (disable or remove the stored account, which refuses the next placed request, N7).
   4. The marker: `sv_exec_accepted = false` stops new composition and every `omp jobs attach`. It does not stop a composed backend (Context gap 5).
   5. The policy: `sv_exec_policy = local-only` and no `--exec-policy`.
 
@@ -106,7 +106,7 @@ The words "remote backend" mean the remote service, anything that runs on it for
   - serving T2, T3 or T5 code through a runner-exposed path.
 - **Costs accepted:**
   - On the Run API path the key may be readable by the code it runs (D7). The mitigations narrow the blast radius; they do not close it.
-  - Revoking a grant may not reach a live session (D8.3, UNVERIFIED).
+  - A grant revoke reaches the next admission, not a live session (D8.3, amended 2026-12-15). Immediate cut-off uses layer 1 or 2.
   - The marker stays self-attestation, so this record is evidence for the owner's acceptance and not a machine check.
 
 ## Evidence for C1
@@ -128,7 +128,7 @@ C1 counts as satisfied only when every row below is observed passing, on one rec
 | N5 | The envd daemon does not inherit the driver's environment (D10) | `envd_daemon_does_not_inherit_the_drivers_environment`, same pattern as `spawn.rs:1357` | to write |
 | N6 | No composition site outside `exec_composer.rs`, each behind `require_accepted` (D4) | `composition_sites_stay_in_exec_composer_behind_require_accepted`, a source drift guard; precedent `crates/ai/tests/adr0023_wiring_drift.rs`. Scans for `ReapiBackend::connect(`, `DelegatedBackend::new(`, `SshBackend`, `ExecuteConfig {`. | to write |
 | N7 | Disabling the stored account refuses the next request (D8.2) | `disabled_stored_account_refuses_the_next_placed_request` (one host, two requests, zero sent for the second) | to write |
-| N8 | What revoking a grant does in a live session (D8.3) | `revoked_grant_stops_placement_in_a_live_session`, or a test that pins "next admission" and an amendment that says so | to write |
+| N8 | What revoking a grant does in a live session (D8.3) | N8a `revoked_grant_takes_effect_at_next_admission` pins next-admission behaviour; N8b `revoked_grant_stops_placement_in_a_live_session` is ignored as documented behaviour, not a defect (D8.3 amended 2026-12-15). Production change to read grants per request is a later slice, not part of G3. | N8a and N8b written (test branch 8b84e9163e) |
 | LP1 | Whether the runner holds the caller's key (Context gap 3) | One Run API job prints a SHA-256 of `$BUILDBUDDY_API_KEY`; the host compares it to the SHA-256 of its own key. The value is never printed. | authorised by Q5 (spend cap USD 5), not run |
 | LP2 | The stored-account path works end to end | One passing job with the key from a stored `buildbuddy` account, no host stand-in; placement audit rows; the key absent from the log | authorised by Q5 (spend cap USD 5), not run |
 | LP3 | The data directory holds the key only in the encrypted store | Before deleting the key: scan `<data>/` and the session journal for the key's bytes; only `credentials.db` may differ, and it holds no plaintext | authorised by Q5 (spend cap USD 5), not run |
@@ -149,7 +149,7 @@ Relayed by the agent from an owner form, not quoted. The owner accepted this ADR
 This record is accepted (2026-12-15). The slices run in this order:
 
 - **G3-S1, tests only.** N1, N2, N6. No production change. Independent.
-- **G3-S2, tests only.** N3, N7, N8. N8 may amend D8.3.
+- **G3-S2, tests only.** N3, N7, N8. N8 amended D8.3 (2026-12-15, option B).
 - **G3-S3, production changes the tests may demand.** N4 (log redaction) and N5 (daemon spawn). Q3 closes the daemon spawn now, so N5 needs no further scheduling decision.
 - **G3-S4, live.** LP1 to LP4 as one run under Q5 (spend cap USD 5; a key created for the run and deleted after).
 
