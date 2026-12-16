@@ -347,8 +347,17 @@ impl CredentialGrants {
 	/// The rows that already cover `operation`, each limited to exactly it.
 	#[must_use]
 	pub fn narrowed_to(&self, operation: &CredentialOperation) -> Self {
-		let _ = operation;
-		self.clone()
+		Self::new(
+			self
+				.0
+				.iter()
+				.filter(|row| {
+					row.operations.iter().any(|held| {
+						held.covers(operation.method.as_str(), operation.path_prefix.as_str())
+					})
+				})
+				.map(|row| CredentialGrant { operations: vec![operation.clone()], ..row.clone() }),
+		)
 	}
 
 	/// Decides whether `provider`'s credential may be placed on a request.
