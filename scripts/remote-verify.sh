@@ -137,4 +137,5 @@ fi
 GIT_REPO_DEFAULT_BRANCH=$default_branch bb remote "${args[@]}" \
 	"--env=LIVE_REAPI_TESTS=${LIVE_REAPI_TESTS-}" \
 	"--env=LIVE_DELEGATED_TESTS=${LIVE_DELEGATED_TESTS-}" \
+	"--env=LIVE_TINY_MODEL_TESTS=${LIVE_TINY_MODEL_TESTS-}" \
 	--script="$(<scripts/remote-verify-runner.sh)"

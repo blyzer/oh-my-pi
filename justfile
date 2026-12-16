@@ -174,6 +174,26 @@ remote-live-delegated-tests:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --test p9_delegated_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
+# Run the live tiny-model artifact proof (crates/ai/tests/tiny_artifact_live.rs) on a BuildBuddy
+# Linux runner. It downloads the smallest curated GGUF (~229 MB) from its pinned Hugging Face source
+# and checks length and SHA-256; no credential is needed. It is #[ignore]d and refuses to run without
+# LIVE_TINY_MODEL_TESTS=1, which this recipe sets.
+[group('remote')]
+remote-live-tiny-models:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    LIVE_TINY_MODEL_TESTS=1 scripts/remote-verify.sh remote-live-tiny-models-tests
+
+# The body of `remote-live-tiny-models`: the #[ignore]d live test, with its output shown.
+[group('remote')]
+remote-live-tiny-models-tests:
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-ai --features local --test tiny_artifact_live --locked --run-ignored only --no-capture --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
+# The default-skip proof: the same test binary with no opt-in, so the live test is reported as SKIP.
+[group('remote')]
+remote-plain-tiny-models:
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-ai --features local --test tiny_artifact_live --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
 # Print every nextest result so remote test evidence includes its Summary line. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first (the same line as `remote-live-bubblewrap`): without it the Bubblewrap probe fails the P9 proofs in `omp-e2e`.
 # Verify the exact HEAD commit on BuildBuddy and append one record per run to
 # docs/attestations/omp2.jsonl (scripts/attest-local.py). Replaces the PR gate for omp2:

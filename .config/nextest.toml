@@ -88,3 +88,13 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 [[profile.ci.overrides]]
 filter = 'test(workspace_host_matches_direct_walker_and_cancels_an_active_walk)'
 slow-timeout = { period = "60s", terminate-after = 8 }
+
+# The live tiny-model download (crates/ai/tests/tiny_artifact_live.rs) fetches ~229 MB over the
+# network on a runner, which can take longer than the default kill. Allow one generous download.
+[[profile.default.overrides]]
+filter = 'binary(tiny_artifact_live)'
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+filter = 'binary(tiny_artifact_live)'
+slow-timeout = { period = "120s", terminate-after = 10 }
