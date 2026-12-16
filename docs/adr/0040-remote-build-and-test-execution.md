@@ -2219,6 +2219,28 @@ The other three bullets of the rule are unchanged. The first bullet keeps its or
 - The status label stays **Partially implemented**, checked against `origin/omp2` `8460d432b4`. The producer and `reattach_execution` exist and are off by default. No live kill-and-resume run is recorded (ADR 0047 acceptance table, C2 row).
 - Not decided here: whether the 2026-12-07 acceptance covers Gaps 1 to 4 (open owner question D1), and whether it waives the live check of the 2026-11-04 production gate. Both stay with the owner.
 
+## Amendment (2026-12-16): owner acceptance of Gaps 1, 3 and 4 (D1)
+
+The owner answers D1 on 2026-12-16. Gap 1 is accepted with the conditions G1-C1 to G1-C4 below, and D5 is re-decided as recommended. Gap 4 is accepted. Gap 3 is not marked accepted: the owner chose condition 2, and the window 4 residual awaits owner confirmation (below). The heading follows the D1 question; this entry does not accept Gap 3. Gap 2 (live reattach, Step 3) stays open until the ADR 0085 O8 live run (live kill-and-resume) passes. The status label stays **Partially implemented**. Facts were checked at `origin/omp2` `a9aaacbcba`; line numbers refer to that commit.
+
+Evidence. `just remote remote-plain-test omp-agent` on a clean checkout of `a9aaacbcba` (BuildBuddy invocation `05e87e89-14dc-4a36-acb5-96cb8407656b`, no patch applied): 404 tests run, 404 passed, 0 skipped, exit 0. The run includes `execution_no_node_no_start_on_restart`, `execution_t13_crash_between_acceptance_and_commit_is_submission_unknown_without_start`, `execution_t4_restart_after_acceptance_settles_effects_unknown_once`, `execution_produced_restart_after_acceptance_never_starts_again`, `execution_t7_produced_results_and_failures_survive_reopen` and `execution_t9_spilled_typed_result_resolves_after_reopen`. Mock backends only; no REAPI run.
+
+**Gap 1, accepted with conditions.**
+- G1-C1. The producer is `RemoteBuildTool::run`. It is the only product caller of `JobBoard::start_execution` (`crates/driver/src/remote_build.rs:273`). `start_execution` journals the request (`crates/agent/src/jobs.rs:1067`), then the marker (:1073), then spawns the run (:1083). Any new producer needs a new owner decision.
+- G1-C2. Remote runs stay off by default. The tool is composed only when `sv_exec_agent_runs` is set (`remote_build.rs:47–48`; `crates/driver/src/headless/kernel.rs:2850–2852`, :3392–3393). Each run is refused before capture or approval while `sv_exec_accepted` (ADR 0047 C1, `crates/driver/src/exec_composer.rs:99`) is false (`remote_build.rs:213`).
+- G1-C3. ADW remote runs stay non-durable (D2 answered: no). `run_remote` (`crates/driver/src/adw/remote.rs:122`) drops the accepted handle (:165) and uses no job board. ADW opens sessions only for delegated prompts and verification journals (`crates/driver/src/adw/production.rs:315`, :686). This supersedes the claim in section 0.1 that ADW names no `Session`.
+- G1-C4. The premise of D5 is superseded. The agent tool composes `ComposedBackend` (`remote_build.rs:131`), whose `Delegated` variant reports `ResumeSupport::Unsupported` (`crates/driver/src/delegated_backend.rs:173`) and never emits `Accepted`. D5 is re-decided as recommended (owner, 2026-12-16): a delegated run interrupted after start settles `SubmissionUnknown` with no handle, and `omp jobs attach` refuses it (`NotAccepted`, `jobs.rs:2074`). This is a recorded residual. No second start happens; the remote work is not recoverable. A typed refusal at submit time is required when a second backend without resume support is composed for agent runs. It is a follow-up slice in `TASKS.md` and is not started.
+
+**Gap 3, not accepted.**
+- G3-C1. The Step 2 tests exist (`crates/agent/tests/jobs.rs:2793`, :2825; added `1d13504b56`, window 1 strengthened in `72dae41ea5`) and pass (evidence above). Section 5 Step 2's "neither name exists today" describes base `5b0cd838c9` only.
+- Window 4 residual (D3): awaiting owner confirmation. Window 4 settles `SubmissionUnknown` with no handle and no second start. This amendment does not accept it as a residual.
+- Owner chose condition 2 (2026-12-16): the window 1 test limit is recorded. The window 1 test proves only that an empty journal yields no job, no journal write and no start. The order within the process (marker before start) rests on `start_execution` (G1-C1) and on the `unmarked_starts` check in `test_calls`, asserted by every producer test.
+- G3-C4. `EffectsUnknown` on restart applies only to backends that emit `Accepted` with a handle (REAPI). For the delegated backend, every crash after start falls in windows 3–4.
+
+**Gap 4, accepted.** `execution_t7_produced_results_and_failures_survive_reopen` (`tests/jobs.rs:2201`) round-trips a typed result through the producer. `execution_t9_spilled_typed_result_resolves_after_reopen` (:1584, bound 128 bytes, :1613) covers the spill through the board's attach seam, not the producer. Both settle through `commit_settlement` (`jobs.rs:2381`) and `bounded_output` (:2325) [INFERENCE from source; not shown by a producer-driven spill test].
+
+Still open: Gap 2 and Step 3 (D6; until the ADR 0085 O8 live run passes), Gap 3 (window 4 residual awaiting owner confirmation), D4 (owner type), D7 (ADR 0047 C2 reading). Per D1's recommendation, the `JobOwner::RemoteExecution` stage-2 work waits for D4.
+
 ## References
 
 - ADRs 0001, 0003, 0006, 0007, 0009, 0010, 0011, 0028, 0033, 0035, 0039.
