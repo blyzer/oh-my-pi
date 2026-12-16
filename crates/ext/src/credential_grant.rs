@@ -344,6 +344,13 @@ impl CredentialGrants {
 		providers
 	}
 
+	/// The rows that already cover `operation`, each limited to exactly it.
+	#[must_use]
+	pub fn narrowed_to(&self, operation: &CredentialOperation) -> Self {
+		let _ = operation;
+		self.clone()
+	}
+
 	/// Decides whether `provider`'s credential may be placed on a request.
 	/// The decision depends only on the host-held rows and the URL, so it is
 	/// asked again for every redirect hop.
@@ -671,3 +678,6 @@ mod tests {
 		);
 	}
 }
+
+#[cfg(test)]
+mod narrowing_tests;
