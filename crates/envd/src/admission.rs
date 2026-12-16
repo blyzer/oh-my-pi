@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	approval_relay::OwnedApprovals,
-	exec_settings::protected_write_paths,
+	exec_settings::host_protected_write_paths,
 	fetch_host::{NETWORK_APPROVAL_KIND, NamedFetches},
 };
 
@@ -881,14 +881,11 @@ pub(crate) fn bash_ir(
 
 /// The protected write locations of this host.
 ///
-/// They are the sandbox's protected set ([`protected_write_paths`]) for the
-/// host's data directory and home, none when either is unknown. A call that
+/// They are the sandbox's protected set ([`host_protected_write_paths`]) for
+/// the host's data directory and home, none when either is unknown. A call that
 /// touches one asks in every approval mode ([`protected_touch`]).
 pub fn host_protected_paths() -> Arc<[PathBuf]> {
-	match (omp_core::dirs::data_dir(None), omp_core::dirs::home_dir()) {
-		(Ok(data_dir), Some(home)) => protected_write_paths(&data_dir, &home).into(),
-		_ => Arc::from([]),
-	}
+	host_protected_write_paths().into()
 }
 
 /// What a call's arguments touch that only the user may change (ADR 0072 Q2).
@@ -2331,6 +2328,34 @@ mod tests {
 		));
 		assert!(!asks("bash", shell(String::from("echo x > notes.md")), &none));
 		assert!(!asks("read", serde_json::json!({ "path": config }), &none));
+	}
+
+	#[test]
+	fn host_protected_paths_match_the_sandbox_fallback() {
+		assert_eq!(host_protected_paths().as_ref(), host_protected_write_paths().as_slice());
+		let args = serde_json::json!({"command": "omp config set sv_sandbox_mode off"});
+		assert_eq!(
+			protected_touch("bash", &args, &Effects::empty(), Path::new("/work"), &[]),
+			Some(ProtectedTouch::ConfigCommand)
+		);
+	}
+
+	/// On a case-insensitive volume, a differently cased existing prefix
+	/// resolves to the same protected location before comparison.
+	#[test]
+	fn protected_touch_resolves_case_aliases_on_case_insensitive_volumes() {
+		let tree = tempfile::tempdir().expect("tree");
+		let protected = tree.path().join("Config");
+		std::fs::create_dir(&protected).expect("protected directory");
+		let alias = tree.path().join("config");
+		if !alias.exists() {
+			eprintln!("case-sensitive filesystem; case alias cannot be exercised");
+			return;
+		}
+		let protected = protected
+			.canonicalize()
+			.expect("canonical protected directory");
+		assert!(is_protected(&alias.join("new.yml"), &[protected]));
 	}
 
 	#[tokio::test]

@@ -4854,8 +4854,8 @@ mod tests {
 	fn settings_admission_asks_for_omp_config_writes_in_every_mode() {
 		use omp_agent::{ToolAdmission, ToolAdmissionVerdict};
 		use omp_contract::posture::{ApprovalMode, SandboxState};
-		use omp_envd::tool_settings::ToolSettings;
 		use omp_tool::{Confinement, Effects};
+		use omp_tool_settings::ToolSettings;
 
 		let raw = |command: &str| {
 			serde_json::value::RawValue::from_string(
@@ -4907,6 +4907,51 @@ mod tests {
 				&[],
 			),
 			ToolAdmissionVerdict::Allow
+		);
+	}
+
+	/// A native file write beneath a protected path asks even in explicit yolo.
+	#[test]
+	fn settings_admission_asks_for_a_native_protected_path() {
+		use omp_agent::{ToolAdmission, ToolAdmissionVerdict};
+		use omp_contract::posture::{ApprovalMode, SandboxState};
+		use omp_tool::{Confinement, DocEffects, Effects};
+		use omp_tool_settings::ToolSettings;
+
+		let root = tempfile::tempdir().expect("workspace");
+		let protected = root.path().join("config");
+		std::fs::create_dir(&protected).expect("protected directory");
+		let admission = super::SettingsAdmission {
+			settings:       ToolSettings::default()
+				.with_approval_mode_override(Some(ApprovalMode::Yolo)),
+			sandbox:        SandboxState::Off,
+			posture:        super::PostureNotice::default(),
+			fetch_hosts:    None,
+			workspace_root: root.path().to_path_buf(),
+			protected:      std::sync::Arc::from([protected]),
+		}
+		.with_workspace_trust(WorkspaceTrust::Trusted);
+		let effects = Effects {
+			documents: Some(DocEffects {
+				read:        true,
+				write_globs: std::sync::Arc::from([sf!("**")]),
+			}),
+			..Effects::empty()
+		};
+		let args = serde_json::value::RawValue::from_string(String::from(
+			r#"{"path":"config/settings.yml"}"#,
+		))
+		.expect("args");
+		let ToolAdmissionVerdict::Prompt(specs) =
+			admission.admit("write", &effects, Confinement::Host, &args, &[])
+		else {
+			panic!("protected native write must ask");
+		};
+		assert!(
+			specs
+				.iter()
+				.flat_map(|spec| &spec.evidence)
+				.any(|line| line.contains("every approval mode"))
 		);
 	}
 
