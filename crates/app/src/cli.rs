@@ -2549,6 +2549,7 @@ pub enum AuthGatewayCommand {
 	},
 	/// Query the versioned gateway health handshake.
 	Status {
+		/// TLS options: `--tls-ca` enables TLS, required off loopback.
 		#[command(flatten)]
 		tls:  GatewayClientTlsArgs,
 		/// TCP gateway address.
@@ -2560,6 +2561,7 @@ pub enum AuthGatewayCommand {
 	},
 	/// Probe every configured credential through the upstream provider.
 	Check {
+		/// TLS options: `--tls-ca` enables TLS, required off loopback.
 		#[command(flatten)]
 		tls:    GatewayClientTlsArgs,
 		/// TCP gateway address.
