@@ -497,6 +497,7 @@ e2e-p9:
         --test p9_extension_isolation \
         --test p9_hot_reload_devices \
         --test p9_credential_placement \
+        --test g3_credential_containment \
         --test p9_delegated_route \
         --test p9_exec_profile_routing \
         --test p9_delegated_live \

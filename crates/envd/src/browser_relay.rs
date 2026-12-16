@@ -344,12 +344,14 @@ pub(crate) fn parse_relay_endpoint(endpoint: &str) -> Option<RelayEndpoint> {
 				.eq_ignore_ascii_case("localhost")
 				.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
 		),
-		url::Host::Ipv4(address) => {
-			(address.to_string(), omp_core::net::is_loopback_ip(IpAddr::V4(address)).then_some(IpAddr::V4(address)))
-		},
-		url::Host::Ipv6(address) => {
-			(address.to_string(), omp_core::net::is_loopback_ip(IpAddr::V6(address)).then_some(IpAddr::V6(address)))
-		},
+		url::Host::Ipv4(address) => (
+			address.to_string(),
+			omp_core::net::is_loopback_ip(IpAddr::V4(address)).then_some(IpAddr::V4(address)),
+		),
+		url::Host::Ipv6(address) => (
+			address.to_string(),
+			omp_core::net::is_loopback_ip(IpAddr::V6(address)).then_some(IpAddr::V6(address)),
+		),
 	};
 	let addresses = url.socket_addrs(|| None).ok()?;
 	if addresses.is_empty() {

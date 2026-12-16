@@ -333,10 +333,11 @@ async fn full_run(credential_var: &str) -> omp_e2e::Result<Observed> {
 	let port = serve(recorder.clone()).await?;
 	let settings = settings(&format!("grpc://127.0.0.1:{port}"), &format!("env:{credential_var}"))?;
 	let harness = InProcessEnvHarness::spawn(scratch).await?;
-	let PreparedExecution { request, pins } = settings
-		.prepare(harness.client(), &root, &command())
-		.await
-		.map_err(|source| error(format!("planning the request: {source:?}")))?;
+	let PreparedExecution { request, pins } =
+		settings
+			.prepare(harness.client(), &command())
+			.await
+			.map_err(|source| error(format!("planning the request: {source:?}")))?;
 	let env_names = request
 		.env
 		.iter()
