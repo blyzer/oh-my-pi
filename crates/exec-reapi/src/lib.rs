@@ -12,6 +12,7 @@ pub mod cas;
 pub mod digest;
 pub mod endpoint;
 mod execute;
+pub mod lookup;
 pub mod profile;
 pub mod status;
 pub mod tree;

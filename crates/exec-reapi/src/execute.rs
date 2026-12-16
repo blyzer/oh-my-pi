@@ -4,7 +4,12 @@
 //! a path or keeps a second blob store: capture and reads are delegated to
 //! [`crate::cas::InputSource`].
 
-use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+use std::{
+	collections::BTreeMap,
+	io,
+	sync::{Arc, OnceLock},
+	time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
 use omp_adw::Posture;
@@ -12,8 +17,8 @@ use omp_core::{Hash32, Str};
 use omp_exec::{
 	Artifact, BackendCapabilities, BackendId, CachePolicy, CancelOutcome, EnvEntry,
 	ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionRequest, ExecutionResult,
-	ExecutionRun, InputSet, Logs, Outcome, OutputSpec, Platform, ReattachHandle, ResumeSupport,
-	Timing, TransferCounts,
+	ExecutionRun, InputSet, Logs, Outcome, OutputSpec, Platform, ReattachHandle, RecoverError,
+	Recovered, RecoveryKey, ResumeSupport, Timing, TransferCounts,
 };
 use omp_observability::attrs::omp_exec as exec_attrs;
 use parking_lot::Mutex;
@@ -27,6 +32,7 @@ use crate::{
 	cas::{self, InputSource},
 	digest::{self, DigestError},
 	endpoint::Endpoint,
+	lookup::{self, LookupAlreadySet, LookupQuery, OperationLookup},
 	profile::{Credential, Profile},
 	proto::{
 		build::bazel::remote::execution::v2 as wire,
@@ -86,6 +92,8 @@ struct BackendInner<S> {
 	platform_properties: BTreeMap<Str, Str>,
 	toolchains:          BTreeMap<Str, Toolchain>,
 	id:                  BackendId,
+	lookup:              OnceLock<Arc<dyn OperationLookup>>,
+	issued:              Mutex<BTreeMap<omp_exec::ExecutionId, omp_exec::Digest>>,
 }
 
 #[derive(Clone)]
@@ -120,6 +128,20 @@ enum DecodeError {
 	/// Metadata could not be encoded as a gRPC value.
 	#[error("REAPI credential metadata is invalid")]
 	Metadata(#[source] tonic::metadata::errors::InvalidMetadataValue),
+}
+
+/// The inputs of a request no longer produce the action its recovery key names.
+#[derive(Debug, thiserror::Error)]
+#[error("request inputs changed after its recovery key was issued")]
+struct InputsChanged {
+	/// Digest of the action the issued key names.
+	issued:  omp_exec::Digest,
+	/// Digest of the action the inputs produce now.
+	rebuilt: omp_exec::Digest,
+}
+
+fn inputs_changed(issued: omp_exec::Digest, rebuilt: omp_exec::Digest) -> ExecutionError {
+	ExecutionError::InputCapture { source: Arc::new(InputsChanged { issued, rebuilt }) }
 }
 
 fn foreign<E: std::error::Error + Send + Sync + 'static>(
@@ -200,6 +222,8 @@ where
 				platform_properties: config.platform_properties,
 				toolchains: config.toolchains,
 				id: config.id,
+				lookup: OnceLock::new(),
+				issued: Mutex::new(BTreeMap::new()),
 			}),
 		})
 	}
@@ -243,8 +267,27 @@ where
 				platform_properties: config.platform_properties,
 				toolchains: config.toolchains,
 				id: config.id,
+				lookup: OnceLock::new(),
+				issued: Mutex::new(BTreeMap::new()),
 			}),
 		}
+	}
+
+	/// Installs the lookup [`ExecutionBackend::recover`] asks to find an
+	/// accepted operation again.
+	///
+	/// Set once, and visible to every clone of this backend: the lookup is
+	/// part of the backend's identity, not of one handle to it. Without one,
+	/// `recover` fails with [`RecoverError::Unavailable`]. The recovery key is
+	/// issued either way: it does not depend on a lookup, so a process that only
+	/// starts work can still journal it for a later process that recovers.
+	///
+	/// # Errors
+	///
+	/// [`LookupAlreadySet`] when a lookup is already installed; the existing
+	/// one is kept.
+	pub fn with_lookup(&self, lookup: Arc<dyn OperationLookup>) -> Result<(), LookupAlreadySet> {
+		self.inner.lookup.set(lookup).map_err(|_| LookupAlreadySet)
 	}
 
 	/// Returns the server capabilities loaded at connection time.
@@ -338,6 +381,24 @@ where
 		let this = self.clone();
 		async move { this.reattach_request(handle, context).await }
 	}
+
+	fn recovery_key(
+		&self,
+		request: &ExecutionRequest,
+	) -> impl Future<Output = Result<Option<RecoveryKey>, ExecutionError>> + Send + '_ {
+		let this = self.clone();
+		let request = request.clone();
+		async move { this.issue_recovery_key(request).await }
+	}
+
+	fn recover(
+		&self,
+		key: RecoveryKey,
+		context: omp_exec::ReattachContext,
+	) -> impl Future<Output = Result<Recovered<Self::Run>, RecoverError>> + Send + '_ {
+		let this = self.clone();
+		async move { this.recover_request(key, context).await }
+	}
 }
 
 impl<S> ReapiBackend<S>
@@ -411,15 +472,111 @@ where
 		Ok(bytes)
 	}
 
+	/// Issues the recovery key for `request`: the action digest it will run as,
+	/// computed without contacting the backend.
+	///
+	/// The key does not depend on whether a lookup is installed: the digest is
+	/// a function of the request and this backend's configuration alone, and the
+	/// caller journals the key before it can know which process will recover.
+	/// The digest is remembered per execution id so that
+	/// [`Self::start_request`] can refuse inputs that changed since.
+	async fn issue_recovery_key(
+		&self,
+		request: ExecutionRequest,
+	) -> Result<Option<RecoveryKey>, ExecutionError> {
+		let action = self.build_action(&request).await?;
+		self.remember_issued(&request.id, action.digest)?;
+		Ok(Some(RecoveryKey::new(
+			self.inner.id.clone(),
+			request.id,
+			action.digest,
+			self.inner.instance.clone(),
+			self.inner.cache,
+		)))
+	}
+
+	/// Remembers the digest issued for `id`; a different digest for an id that
+	/// already has one is refused, since the journal may hold the first key.
+	fn remember_issued(
+		&self,
+		id: &omp_exec::ExecutionId,
+		digest: omp_exec::Digest,
+	) -> Result<(), ExecutionError> {
+		let mut issued = self.inner.issued.lock();
+		match issued.get(id).copied() {
+			Some(first) if first != digest => Err(inputs_changed(first, digest)),
+			Some(_) => Ok(()),
+			None => {
+				issued.insert(id.clone(), digest);
+				Ok(())
+			},
+		}
+	}
+
+	/// Refuses a start whose rebuilt action differs from the one a recovery
+	/// key was issued for; a request without an issued key is not compared.
+	fn check_issued(
+		&self,
+		id: &omp_exec::ExecutionId,
+		rebuilt: omp_exec::Digest,
+	) -> Result<(), ExecutionError> {
+		let issued = self.inner.issued.lock().get(id).copied();
+		match issued {
+			Some(issued) if issued != rebuilt => Err(inputs_changed(issued, rebuilt)),
+			_ => Ok(()),
+		}
+	}
+
+	/// Finds the operation `key` was submitted as and watches it. Read-only:
+	/// it never calls `Execute`, never reads the action cache and uploads
+	/// nothing.
+	///
+	/// An instance mismatch is reported as [`RecoverError::KeyMismatch`], whose
+	/// fields name backends only, so both ids are this backend's.
+	async fn recover_request(
+		&self,
+		key: RecoveryKey,
+		context: omp_exec::ReattachContext,
+	) -> Result<Recovered<ReapiRun<S>>, RecoverError> {
+		if key.backend != self.inner.id || key.instance != self.inner.instance {
+			return Err(RecoverError::KeyMismatch {
+				expected: self.inner.id.clone(),
+				found:    key.backend,
+			});
+		}
+		let Some(lookup) = self.inner.lookup.get() else {
+			return Err(RecoverError::Unavailable);
+		};
+		let query = LookupQuery {
+			instance:      key.instance.clone(),
+			invocation_id: key.id.clone(),
+			action:        key.action,
+		};
+		let candidates = lookup
+			.candidates(&query)
+			.await
+			.map_err(|error| RecoverError::Lookup(Arc::new(error)))?;
+		let operation = lookup::select_operation(&key, &candidates)?;
+		let handle = ReattachHandle::new(self.inner.id.clone(), operation, key.id);
+		let run = self
+			.open_wait(handle.clone(), context)
+			.await
+			.map_err(RecoverError::Watch)?;
+		Ok(Recovered { run, handle })
+	}
+
 	async fn start_request(&self, request: ExecutionRequest) -> Result<ReapiRun<S>, ExecutionError> {
-		let action = self.prepare_action(&request).await?;
+		let prepared = self.build_action(&request).await?;
+		let action_digest = prepared.digest;
+		self.check_issued(&request.id, action_digest)?;
+		self.upload_action(prepared).await?;
 		let action_timeout = request.timeout;
 		let outputs = request.outputs.clone();
 		let request_id = request.id.clone();
 		let request_wire = wire::ExecuteRequest {
 			instance_name: self.inner.instance.to_string(),
 			skip_cache_lookup: self.inner.cache == CachePolicy::Off,
-			action_digest: Some(digest::to_wire(action.digest)),
+			action_digest: Some(digest::to_wire(action_digest)),
 			..Default::default()
 		};
 		let request = with_metadata(
@@ -437,9 +594,10 @@ where
 				Phase::Execute,
 				&self.inner.id,
 				action_timeout,
-				Some(action.digest),
+				Some(action_digest),
 			)
 		})?;
+		self.inner.issued.lock().remove(&request_id);
 		Ok(ReapiRun::new(
 			self.clone(),
 			stream.into_inner(),
@@ -455,22 +613,36 @@ where
 		handle: ReattachHandle,
 		context: omp_exec::ReattachContext,
 	) -> Result<ReapiRun<S>, ExecutionError> {
+		let unknown = ExecutionError::EffectsUnknown { handle: handle.clone() };
+		self.open_wait(handle, context).await.map_err(|_| unknown)
+	}
+
+	/// Opens `WaitExecution` for the operation `handle` names and returns a run
+	/// watching it. The error is the classified cause; the caller decides what
+	/// it means for the work.
+	async fn open_wait(
+		&self,
+		handle: ReattachHandle,
+		context: omp_exec::ReattachContext,
+	) -> Result<ReapiRun<S>, ExecutionError> {
 		let started = tokio::time::Instant::now();
-		let unknown = || ExecutionError::EffectsUnknown { handle: handle.clone() };
 		let request_wire = wire::WaitExecutionRequest { name: handle.operation.to_string() };
 		let request = with_metadata(
 			Request::new(request_wire),
 			&self.inner.profile,
 			self.inner.credential.as_ref(),
-		)
-		.map_err(|_| unknown())?;
+		)?;
 		let mut execution = self.inner.clients.execution.clone();
-		let remaining = context.remaining_deadline.saturating_sub(started.elapsed());
-		let stream =
-			tokio::time::timeout(remaining.max(REATTACH_RPC_FLOOR), execution.wait_execution(request))
-				.await
-				.map_err(|_| unknown())?
-				.map_err(|_| unknown())?;
+		let remaining = context
+			.remaining_deadline
+			.saturating_sub(started.elapsed())
+			.max(REATTACH_RPC_FLOOR);
+		let stream = tokio::time::timeout(remaining, execution.wait_execution(request))
+			.await
+			.map_err(|_| ExecutionError::TimedOut { limit: remaining })?
+			.map_err(|error| {
+				status::classify(error, Phase::Execute, &self.inner.id, remaining, None)
+			})?;
 		let mut run = ReapiRun::new(
 			self.clone(),
 			stream.into_inner(),
@@ -484,10 +656,15 @@ where
 		Ok(run)
 	}
 
-	async fn prepare_action(
+	/// Builds the action `request` runs as, without contacting the backend.
+	///
+	/// Only the input source is read; nothing is uploaded and no REAPI call is
+	/// made, so the digest returned is the digest [`Self::upload_action`] and
+	/// `Execute` use for the same request and inputs.
+	async fn build_action(
 		&self,
 		request: &ExecutionRequest,
-	) -> Result<ActionData, ExecutionError> {
+	) -> Result<PreparedAction, ExecutionError> {
 		let InputSet { manifest, .. } = request
 			.inputs
 			.as_ref()
@@ -552,6 +729,12 @@ where
 		}
 		blobs.push((command_digest, Bytes::from(command_bytes)));
 		blobs.push((action_digest, Bytes::from(action_bytes)));
+		Ok(PreparedAction { digest: action_digest, files, blobs })
+	}
+
+	/// Uploads the blobs of a built action that the CAS is missing.
+	async fn upload_action(&self, prepared: PreparedAction) -> Result<(), ExecutionError> {
+		let PreparedAction { files, blobs, .. } = prepared;
 		let stats = self
 			.upload(&files, blobs)
 			.instrument(tracing::info_span!("omp.exec.upload"))
@@ -563,7 +746,7 @@ where
 			{ exec_attrs::UPLOAD_BYTES } = stats.bytes,
 			"upload complete"
 		);
-		Ok(ActionData { digest: action_digest })
+		Ok(())
 	}
 
 	async fn upload(
@@ -727,8 +910,18 @@ where
 	}
 }
 
-struct ActionData {
+/// An action built from a request, not yet uploaded.
+///
+/// Holds everything [`ReapiBackend::upload_action`] needs, so the digest is
+/// known, and can be compared with an issued recovery key, before anything
+/// leaves the process.
+struct PreparedAction {
+	/// Digest of the REAPI action the request runs as.
 	digest: omp_exec::Digest,
+	/// The input files the action's tree names.
+	files:  Vec<InputFile>,
+	/// Every generated blob the action needs: directories, command, action.
+	blobs:  Vec<(omp_exec::Digest, Bytes)>,
 }
 
 /// Statistics produced by a single [`ReapiBackend::upload`] call.
@@ -1170,7 +1363,7 @@ fn wire_status(
 #[cfg(test)]
 mod tests {
 	use std::{
-		collections::{BTreeMap, HashMap},
+		collections::{BTreeMap, HashMap, VecDeque},
 		sync::{
 			Arc,
 			atomic::{AtomicUsize, Ordering},
@@ -1183,7 +1376,7 @@ mod tests {
 	use omp_core::{Hash32, SecretString, Str};
 	use omp_exec::{
 		CacheSupport, ExclusionCounts, ExecutionId, InputSet, NeedSet, OutputSpec,
-		PlatformRequirement, ResourceRequirements,
+		PlatformRequirement, RecoverError, Recovered, RecoveryKey, ResourceRequirements,
 	};
 	use tokio::sync::Mutex as AsyncMutex;
 	use tokio_stream::wrappers::TcpListenerStream;
@@ -1191,14 +1384,19 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		capabilities::Capabilities, cas::BlobSource,
+		cas::BlobSource,
+		lookup::{ExecutionCandidate, LookupError, LookupFuture, LookupQuery},
 		proto::build::bazel::remote::execution::v2 as wire,
 	};
 
 	#[derive(Clone)]
 	struct Source {
-		files: Arc<Vec<InputFile>>,
-		blobs: Arc<HashMap<omp_exec::Digest, Bytes>>,
+		files:      Arc<Vec<InputFile>>,
+		blobs:      Arc<HashMap<omp_exec::Digest, Bytes>>,
+		/// Served instead of `files` from the second `files` call on, to model
+		/// a working tree that changed between two captures.
+		drift:      Option<Arc<Vec<InputFile>>>,
+		file_calls: Arc<AtomicUsize>,
 	}
 
 	impl BlobSource for Source {
@@ -1229,21 +1427,35 @@ mod tests {
 
 	impl InputSource for Source {
 		async fn files(&self, _manifest: omp_exec::Digest) -> std::io::Result<Vec<InputFile>> {
-			Ok(self.files.as_ref().clone())
+			let call = self.file_calls.fetch_add(1, Ordering::SeqCst);
+			match &self.drift {
+				Some(drift) if call > 0 => Ok(drift.as_ref().clone()),
+				_ => Ok(self.files.as_ref().clone()),
+			}
 		}
 	}
 
 	#[derive(Clone, Default)]
 	struct Fake {
-		uploaded:      Arc<AsyncMutex<Vec<omp_exec::Digest>>>,
-		cancelled:     Arc<AsyncMutex<bool>>,
-		reconnect:     bool,
-		nonzero:       bool,
-		fault:         Option<Code>,
-		hold_execute:  bool,
-		execute_tail:  Option<Tail>,
-		wait_behavior: WaitBehavior,
-		wait_calls:    Arc<AtomicUsize>,
+		uploaded:           Arc<AsyncMutex<Vec<omp_exec::Digest>>>,
+		cancelled:          Arc<AsyncMutex<bool>>,
+		reconnect:          bool,
+		nonzero:            bool,
+		fault:              Option<Code>,
+		hold_execute:       bool,
+		execute_tail:       Option<Tail>,
+		wait_behavior:      WaitBehavior,
+		wait_calls:         Arc<AtomicUsize>,
+		/// `Execute` calls received, including ones that were then faulted.
+		execute_calls:      Arc<AtomicUsize>,
+		/// `FindMissingBlobs` calls received: the first step of every upload.
+		find_missing_calls: Arc<AtomicUsize>,
+		/// Action digest of every `Execute` request.
+		executed:           Arc<AsyncMutex<Vec<wire::Digest>>>,
+		/// Operation name of every `WaitExecution` request.
+		waited:             Arc<AsyncMutex<Vec<String>>>,
+		/// `Execute` accepts the action, then ends its stream with no operation.
+		execute_empty:      bool,
 	}
 
 	#[derive(Clone, Copy, Default)]
@@ -1256,6 +1468,8 @@ mod tests {
 		Malformed,
 		BackendFailure,
 		StreamError(Code),
+		/// The `WaitExecution` call itself fails; no stream opens.
+		OpenError(Code),
 	}
 
 	/// What the fake `Execute` stream yields after its first operation.
@@ -1273,10 +1487,17 @@ mod tests {
 	impl wire::execution_server::Execution for Fake {
 		async fn execute(
 			&self,
-			_request: Request<wire::ExecuteRequest>,
+			request: Request<wire::ExecuteRequest>,
 		) -> Result<Response<ExecStream>, Status> {
+			self.execute_calls.fetch_add(1, Ordering::SeqCst);
+			if let Some(digest) = request.into_inner().action_digest {
+				self.executed.lock().await.push(digest);
+			}
 			if let Some(code) = self.fault {
 				return Err(Status::new(code, "injected REAPI fault"));
+			}
+			if self.execute_empty {
+				return Ok(Response::new(Box::pin(futures::stream::empty())));
 			}
 			let first =
 				futures::stream::iter([Ok(operation(self.reconnect.then_some(false), self.nonzero))]);
@@ -1314,10 +1535,12 @@ mod tests {
 
 		async fn wait_execution(
 			&self,
-			_request: Request<wire::WaitExecutionRequest>,
+			request: Request<wire::WaitExecutionRequest>,
 		) -> Result<Response<ExecStream>, Status> {
 			self.wait_calls.fetch_add(1, Ordering::SeqCst);
+			self.waited.lock().await.push(request.into_inner().name);
 			match self.wait_behavior {
+				WaitBehavior::OpenError(code) => Err(Status::new(code, "injected open fault")),
 				WaitBehavior::Empty => Ok(Response::new(Box::pin(futures::stream::empty()))),
 				WaitBehavior::Pending => Ok(Response::new(Box::pin(futures::stream::pending()))),
 				WaitBehavior::RpcPending => std::future::pending().await,
@@ -1367,6 +1590,7 @@ mod tests {
 			&self,
 			request: Request<wire::FindMissingBlobsRequest>,
 		) -> Result<Response<wire::FindMissingBlobsResponse>, Status> {
+			self.find_missing_calls.fetch_add(1, Ordering::SeqCst);
 			let missing = request.into_inner().blob_digests;
 			Ok(Response::new(wire::FindMissingBlobsResponse { missing_blob_digests: missing }))
 		}
@@ -1477,6 +1701,15 @@ mod tests {
 	}
 
 	async fn backend(fake: Fake, source: Source) -> ReapiBackend<Source> {
+		backend_with(fake, source, CachePolicy::Off, "").await
+	}
+
+	async fn backend_with(
+		fake: Fake,
+		source: Source,
+		cache: CachePolicy,
+		instance: &'static str,
+	) -> ReapiBackend<Source> {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
 		tokio::spawn(
@@ -1498,19 +1731,19 @@ mod tests {
 			.await
 			.unwrap();
 		let config = Config {
-			id:                  BackendId::new_static("reapi"),
-			instance:            Str::empty(),
-			profile:             Profile::reapi(),
-			credential:          None,
-			platform:            Platform::LINUX_X86_64,
-			enforced:            Posture {
+			id: BackendId::new_static("reapi"),
+			instance: Str::new_static(instance),
+			profile: Profile::reapi(),
+			credential: None,
+			platform: Platform::LINUX_X86_64,
+			enforced: Posture {
 				write:    WriteScope::ReadOnly,
 				network:  NetworkScope::Unrestricted,
 				approval: ApprovalScope::Yolo,
 			},
-			cache:               CachePolicy::Off,
+			cache,
 			platform_properties: BTreeMap::new(),
-			toolchains:          BTreeMap::new(),
+			toolchains: BTreeMap::new(),
 		};
 		ReapiBackend::from_channel(
 			channel,
@@ -1554,8 +1787,13 @@ mod tests {
 		let file = InputFile { path: "file.txt".to_owned(), digest, executable: false };
 		(
 			Source {
-				files: Arc::new(vec![file.clone()]),
-				blobs: Arc::new(HashMap::from([(digest, Bytes::from_static(b"file"))])),
+				files:      Arc::new(vec![file.clone()]),
+				blobs:      Arc::new(HashMap::from([
+					(digest, Bytes::from_static(b"file")),
+					(blob_digest(b"other-file"), Bytes::from_static(b"other-file")),
+				])),
+				drift:      None,
+				file_calls: Arc::default(),
 			},
 			file,
 		)
@@ -1899,6 +2137,509 @@ mod tests {
 		assert!(matches!(run.next_event().await, Some(ExecutionEvent::Accepted { .. })));
 		assert_eq!(run.cancel().await, CancelOutcome::Requested);
 		assert!(*cancelled.lock().await);
+	}
+
+	/// A lookup that answers from a queue and records every query it is asked.
+	#[derive(Clone, Default)]
+	struct FakeLookup {
+		answers: Arc<Mutex<VecDeque<LookupAnswer>>>,
+		queries: Arc<Mutex<Vec<LookupQuery>>>,
+	}
+
+	/// One queued answer of a [`FakeLookup`].
+	type LookupAnswer = Result<Vec<ExecutionCandidate>, LookupError>;
+
+	impl FakeLookup {
+		fn answering(candidates: Vec<ExecutionCandidate>) -> Self {
+			let lookup = Self::default();
+			lookup.push(Ok(candidates));
+			lookup
+		}
+
+		fn push(&self, answer: Result<Vec<ExecutionCandidate>, LookupError>) {
+			self.answers.lock().push_back(answer);
+		}
+
+		fn queries(&self) -> Vec<LookupQuery> {
+			self.queries.lock().clone()
+		}
+
+		fn calls(&self) -> usize {
+			self.queries.lock().len()
+		}
+	}
+
+	impl OperationLookup for FakeLookup {
+		fn candidates<'a>(&'a self, query: &'a LookupQuery) -> LookupFuture<'a> {
+			self.queries.lock().push(query.clone());
+			let answer = self
+				.answers
+				.lock()
+				.pop_front()
+				.unwrap_or_else(|| Ok(Vec::new()));
+			Box::pin(std::future::ready(answer))
+		}
+	}
+
+	fn action() -> omp_exec::Digest {
+		blob_digest(b"action")
+	}
+
+	fn key(id: &'static str, action: omp_exec::Digest) -> RecoveryKey {
+		RecoveryKey::new(
+			BackendId::new_static("reapi"),
+			ExecutionId::new_static(id),
+			action,
+			Str::empty(),
+			CachePolicy::Off,
+		)
+	}
+
+	fn candidate(operation: &str, id: &str, action: omp_exec::Digest) -> ExecutionCandidate {
+		ExecutionCandidate {
+			operation:     operation.to_owned(),
+			invocation_id: Some(id.to_owned()),
+			action_hash:   Some(action.hash.to_hex().as_str().to_owned()),
+		}
+	}
+
+	fn recover_context() -> omp_exec::ReattachContext {
+		omp_exec::ReattachContext {
+			outputs:            OutputSpec::Metadata,
+			remaining_deadline: Duration::from_secs(30),
+		}
+	}
+
+	fn changed_file() -> InputFile {
+		InputFile {
+			path:       "other.txt".to_owned(),
+			digest:     blob_digest(b"other-file"),
+			executable: false,
+		}
+	}
+
+	/// A backend with `lookup` installed, over its own server that shares
+	/// `fake`'s counters.
+	async fn recovering(fake: &Fake, source: &Source, lookup: &FakeLookup) -> ReapiBackend<Source> {
+		let backend = backend(fake.clone(), source.clone()).await;
+		backend
+			.with_lookup(Arc::new(lookup.clone()))
+			.expect("a fresh backend has no lookup yet");
+		backend
+	}
+
+	async fn expect_recovered(
+		backend: &ReapiBackend<Source>,
+		key: RecoveryKey,
+	) -> Recovered<ReapiRun<Source>> {
+		match backend.recover(key, recover_context()).await {
+			Ok(recovered) => recovered,
+			Err(error) => panic!("recovery failed: {error:?}"),
+		}
+	}
+
+	async fn expect_refused(backend: &ReapiBackend<Source>, key: RecoveryKey) -> RecoverError {
+		match backend.recover(key, recover_context()).await {
+			Ok(recovered) => panic!("recovery must be refused, got {:?}", recovered.handle),
+			Err(error) => error,
+		}
+	}
+
+	/// No `Execute`, `FindMissingBlobs`, upload or `WaitExecution` reached the
+	/// fake.
+	async fn assert_quiet(fake: &Fake) {
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 0, "Execute");
+		assert_eq!(fake.find_missing_calls.load(Ordering::SeqCst), 0, "FindMissingBlobs");
+		assert_eq!(fake.wait_calls.load(Ordering::SeqCst), 0, "WaitExecution");
+		assert!(fake.uploaded.lock().await.is_empty(), "uploads");
+	}
+
+	fn inputs_changed(error: &ExecutionError) -> &InputsChanged {
+		let ExecutionError::InputCapture { source } = error else {
+			panic!("expected an input capture failure, got {error:?}");
+		};
+		source
+			.downcast_ref::<InputsChanged>()
+			.expect("the cause is the typed guard error")
+	}
+
+	#[tokio::test]
+	async fn a_lookup_is_set_once_and_every_clone_sees_it() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let lookup = FakeLookup::answering(vec![candidate("operations/test", "set-once", action())]);
+		let original = backend(fake, source).await;
+		original
+			.with_lookup(Arc::new(lookup.clone()))
+			.expect("the first lookup installs");
+		let clone = original.clone();
+		let second = FakeLookup::default();
+		assert_eq!(clone.with_lookup(Arc::new(second.clone())), Err(LookupAlreadySet));
+		let recovered = expect_recovered(&clone, key("set-once", action())).await;
+		assert_eq!(recovered.handle, test_handle("set-once"));
+		assert_eq!((lookup.calls(), second.calls()), (1, 0));
+	}
+
+	#[tokio::test]
+	async fn recovery_key_binds_the_request_and_touches_no_service() {
+		let (source, file) = source();
+		let fake = Fake::default();
+		let lookup = FakeLookup::default();
+		let backend =
+			backend_with(fake.clone(), source, CachePolicy::ReadWrite, "projects/p/instances/i").await;
+		backend.with_lookup(Arc::new(lookup.clone())).unwrap();
+		let request = request(file, "key-binds");
+		let key = backend
+			.recovery_key(&request)
+			.await
+			.unwrap()
+			.expect("a backend with a lookup issues a key");
+		assert_eq!(key.backend, BackendId::new_static("reapi"));
+		assert_eq!(key.id, request.id);
+		assert_eq!(key.instance, Str::new_static("projects/p/instances/i"));
+		assert_eq!(key.cache, CachePolicy::ReadWrite);
+		assert_eq!(backend.recovery_key(&request).await.unwrap(), Some(key));
+		assert_quiet(&fake).await;
+		assert_eq!(lookup.calls(), 0);
+	}
+
+	#[tokio::test]
+	async fn the_issued_key_names_the_digest_start_sends_to_execute() {
+		let (source, file) = source();
+		let fake = Fake::default();
+		let backend = recovering(&fake, &source, &FakeLookup::default()).await;
+		let request = request(file, "key-digest");
+		let key = backend
+			.recovery_key(&request)
+			.await
+			.unwrap()
+			.expect("a key");
+		backend.start(request).await.unwrap();
+		assert_eq!(*fake.executed.lock().await, vec![digest::to_wire(key.action)]);
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn a_backend_without_a_lookup_still_issues_a_key() {
+		let (source, file) = source();
+		let fake = Fake::default();
+		let backend = backend(fake.clone(), source).await;
+		let request = request(file, "no-lookup");
+		let key = backend
+			.recovery_key(&request)
+			.await
+			.unwrap()
+			.expect("the key is issued without a lookup");
+		assert_eq!(key.id, request.id);
+		// Installing the lookup afterwards changes nothing the key binds.
+		backend
+			.with_lookup(Arc::new(FakeLookup::default()))
+			.unwrap();
+		assert_eq!(backend.recovery_key(&request).await.unwrap(), Some(key));
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn start_refuses_inputs_that_changed_after_the_key() {
+		let (mut source, file) = source();
+		source.drift = Some(Arc::new(vec![file.clone(), changed_file()]));
+		let fake = Fake::default();
+		let backend = recovering(&fake, &source, &FakeLookup::default()).await;
+		let request = request(file, "drift");
+		let key = backend
+			.recovery_key(&request)
+			.await
+			.unwrap()
+			.expect("a key");
+		let Err(error) = backend.start(request).await else {
+			panic!("changed inputs must be refused");
+		};
+		let mismatch = inputs_changed(&error);
+		assert_eq!(mismatch.issued, key.action);
+		assert_ne!(mismatch.rebuilt, key.action);
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn a_request_without_an_issued_key_starts_unguarded() {
+		let (mut source, file) = source();
+		source.drift = Some(Arc::new(vec![file.clone(), changed_file()]));
+		let fake = Fake::default();
+		let backend = recovering(&fake, &source, &FakeLookup::default()).await;
+		backend
+			.recovery_key(&request(file.clone(), "keyed"))
+			.await
+			.unwrap()
+			.expect("a key");
+		// `files` drifts from here on; another execution id has no key, so
+		// nothing is compared and the request starts as it always did.
+		backend.start(request(file, "unkeyed")).await.unwrap();
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn a_second_key_for_changed_inputs_is_refused() {
+		let (mut source, file) = source();
+		source.drift = Some(Arc::new(vec![file.clone(), changed_file()]));
+		let fake = Fake::default();
+		let backend = recovering(&fake, &source, &FakeLookup::default()).await;
+		let request = request(file, "reissue");
+		backend
+			.recovery_key(&request)
+			.await
+			.unwrap()
+			.expect("the first key");
+		let Err(error) = backend.recovery_key(&request).await else {
+			panic!("a second key for different inputs must be refused");
+		};
+		inputs_changed(&error);
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn the_guard_is_released_once_execute_is_accepted() {
+		let (source, file) = source();
+		let fake = Fake::default();
+		let backend = recovering(&fake, &source, &FakeLookup::default()).await;
+		let request = request(file, "release");
+		backend
+			.recovery_key(&request)
+			.await
+			.unwrap()
+			.expect("a key");
+		assert_eq!(backend.inner.issued.lock().len(), 1);
+		backend.start(request).await.unwrap();
+		assert!(backend.inner.issued.lock().is_empty());
+	}
+
+	#[tokio::test]
+	async fn recover_watches_the_operation_a_lookup_names() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let lookup = FakeLookup::answering(vec![candidate("operations/test", "rec-c", action)]);
+		let backend = recovering(&fake, &source, &lookup).await;
+		let recovered = expect_recovered(&backend, key("rec-c", action)).await;
+		assert_eq!(recovered.handle, test_handle("rec-c"));
+		assert_eq!(*fake.waited.lock().await, vec!["operations/test".to_owned()]);
+		assert_eq!(fake.wait_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 0);
+		assert_eq!(fake.find_missing_calls.load(Ordering::SeqCst), 0);
+		assert!(fake.uploaded.lock().await.is_empty());
+		assert_eq!(lookup.queries(), vec![LookupQuery {
+			instance: Str::empty(),
+			invocation_id: ExecutionId::new_static("rec-c"),
+			action,
+		}]);
+		let result = settle(recovered.run).await;
+		assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+	}
+
+	#[tokio::test]
+	async fn a_start_that_lost_its_stream_recovers_without_a_second_execute() {
+		let (source, file) = source();
+		let fake = Fake { execute_empty: true, ..Default::default() };
+		let lookup = FakeLookup::default();
+		let first = recovering(&fake, &source, &lookup).await;
+		let request = request(file, "w4");
+		let key = first.recovery_key(&request).await.unwrap().expect("a key");
+		let mut run = first.start(request).await.unwrap();
+		assert!(matches!(
+			run.next_event().await,
+			Some(ExecutionEvent::Settled(Err(ExecutionError::Transport { .. })))
+		));
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(fake.wait_calls.load(Ordering::SeqCst), 0);
+		drop(run);
+		drop(first);
+
+		lookup.push(Ok(vec![candidate("operations/test", "w4", key.action)]));
+		let second = recovering(&fake, &source, &lookup).await;
+		let recovered = expect_recovered(&second, key).await;
+		assert_eq!(recovered.handle, test_handle("w4"));
+		assert_eq!(*fake.waited.lock().await, vec!["operations/test".to_owned()]);
+		let result = settle(recovered.run).await;
+		assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 1, "recovery submitted again");
+		assert_eq!(fake.wait_calls.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn recover_is_unavailable_without_a_lookup() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let backend = backend(fake.clone(), source).await;
+		let error = expect_refused(&backend, key("no-lookup", action())).await;
+		assert!(matches!(error, RecoverError::Unavailable), "{error:?}");
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn a_failing_lookup_is_a_retryable_error_with_no_watch_and_no_execute() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let lookup = FakeLookup::default();
+		lookup.push(Err(LookupError::new(io::Error::other("lookup unreachable"))));
+		let backend = recovering(&fake, &source, &lookup).await;
+		let error = expect_refused(&backend, key("lookup-down", action())).await;
+		assert!(matches!(error, RecoverError::Lookup(_)), "{error:?}");
+		assert_eq!(lookup.calls(), 1);
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn two_distinct_matching_operations_are_ambiguous() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let lookup = FakeLookup::answering(vec![
+			candidate("operations/a", "ambiguous", action),
+			candidate("operations/b", "ambiguous", action),
+		]);
+		let backend = recovering(&fake, &source, &lookup).await;
+		let error = expect_refused(&backend, key("ambiguous", action)).await;
+		assert!(matches!(error, RecoverError::Ambiguous { candidates: 2 }), "{error:?}");
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn the_same_operation_listed_twice_is_one_operation() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let lookup = FakeLookup::answering(vec![
+			candidate("operations/a", "twice", action),
+			candidate("operations/a", "twice", action),
+		]);
+		let backend = recovering(&fake, &source, &lookup).await;
+		let recovered = expect_recovered(&backend, key("twice", action)).await;
+		assert_eq!(recovered.handle.operation.as_str(), "operations/a");
+		assert_eq!(*fake.waited.lock().await, vec!["operations/a".to_owned()]);
+	}
+
+	#[tokio::test]
+	async fn candidates_for_other_work_are_ignored() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let lookup = FakeLookup::answering(vec![
+			candidate("operations/other-invocation", "someone-else", action),
+			candidate("operations/other-action", "mine", blob_digest(b"another-action")),
+			candidate("operations/mine", "mine", action),
+		]);
+		let backend = recovering(&fake, &source, &lookup).await;
+		let recovered = expect_recovered(&backend, key("mine", action)).await;
+		assert_eq!(recovered.handle.operation.as_str(), "operations/mine");
+		assert_eq!(*fake.waited.lock().await, vec!["operations/mine".to_owned()]);
+	}
+
+	#[tokio::test]
+	async fn a_candidate_missing_an_identity_field_never_matches() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let whole = candidate("operations/test", "partial", action);
+		let cases = [
+			ExecutionCandidate { invocation_id: None, ..whole.clone() },
+			ExecutionCandidate { action_hash: None, ..whole.clone() },
+			ExecutionCandidate { invocation_id: None, action_hash: None, ..whole.clone() },
+			ExecutionCandidate {
+				action_hash: Some(action.hash.to_hex().as_str().to_uppercase()),
+				..whole.clone()
+			},
+		];
+		let lookup = FakeLookup::default();
+		let backend = recovering(&fake, &source, &lookup).await;
+		for case in cases {
+			lookup.push(Ok(vec![case.clone()]));
+			let error = expect_refused(&backend, key("partial", action)).await;
+			assert!(matches!(error, RecoverError::NotFound), "{case:?} -> {error:?}");
+		}
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn hostile_operation_names_never_match() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let lookup = FakeLookup::default();
+		let backend = recovering(&fake, &source, &lookup).await;
+		let too_long = "a".repeat(1025);
+		for name in [
+			"",
+			too_long.as_str(),
+			"operations/a\nb",
+			"operations/a\tb",
+			"operations/a\0b",
+			"operations/a\u{7f}b",
+			"operations/a\u{85}b",
+		] {
+			lookup.push(Ok(vec![candidate(name, "hostile", action)]));
+			let error = expect_refused(&backend, key("hostile", action)).await;
+			assert!(matches!(error, RecoverError::NotFound), "{name:?} -> {error:?}");
+		}
+		assert_quiet(&fake).await;
+
+		// A refused name is not a second operation: it cannot make a valid
+		// candidate ambiguous.
+		lookup.push(Ok(vec![
+			candidate("operations/test", "hostile", action),
+			candidate("operations/bad\nname", "hostile", action),
+		]));
+		let recovered = expect_recovered(&backend, key("hostile", action)).await;
+		assert_eq!(recovered.handle.operation.as_str(), "operations/test");
+
+		// The longest permitted name is 1024 bytes.
+		let longest = format!("operations/{}", "a".repeat(1024 - "operations/".len()));
+		assert_eq!(longest.len(), 1024);
+		lookup.push(Ok(vec![candidate(&longest, "hostile", action)]));
+		let recovered = expect_recovered(&backend, key("hostile", action)).await;
+		assert_eq!(recovered.handle.operation.as_str(), longest);
+		assert_eq!(fake.wait_calls.load(Ordering::SeqCst), 2);
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
+	async fn a_key_for_another_backend_or_instance_is_refused_before_any_lookup() {
+		let (source, _) = source();
+		let fake = Fake::default();
+		let action = action();
+		let lookup = FakeLookup::answering(vec![candidate("operations/test", "foreign", action)]);
+		let backend = recovering(&fake, &source, &lookup).await;
+
+		let other_backend =
+			RecoveryKey { backend: BackendId::new_static("other"), ..key("foreign", action) };
+		match expect_refused(&backend, other_backend).await {
+			RecoverError::KeyMismatch { expected, found } => {
+				assert_eq!(expected, BackendId::new_static("reapi"));
+				assert_eq!(found, BackendId::new_static("other"));
+			},
+			error => panic!("expected a key mismatch, got {error:?}"),
+		}
+
+		let other_instance =
+			RecoveryKey { instance: Str::new_static("elsewhere"), ..key("foreign", action) };
+		let error = expect_refused(&backend, other_instance).await;
+		assert!(matches!(error, RecoverError::KeyMismatch { .. }), "{error:?}");
+
+		assert_eq!(lookup.calls(), 0);
+		assert_quiet(&fake).await;
+	}
+
+	#[tokio::test]
+	async fn a_failed_watch_open_is_a_watch_error_not_effects_unknown() {
+		let (source, _) = source();
+		let fake =
+			Fake { wait_behavior: WaitBehavior::OpenError(Code::Unavailable), ..Default::default() };
+		let action = action();
+		let lookup = FakeLookup::answering(vec![candidate("operations/test", "watch", action)]);
+		let backend = recovering(&fake, &source, &lookup).await;
+		let error = expect_refused(&backend, key("watch", action)).await;
+		assert!(matches!(error, RecoverError::Watch(ExecutionError::Transport { .. })), "{error:?}");
+		assert_eq!(fake.wait_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 0);
+		assert_eq!(fake.find_missing_calls.load(Ordering::SeqCst), 0);
 	}
 
 	#[test]

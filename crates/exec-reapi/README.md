@@ -17,3 +17,17 @@ Generic REAPI is the portable, cold-capable backend. Nothing that names one
 service lives in the client: the key header, platform property names and
 isolation properties are profile data given by the composing crate. Cancel uses
 the standard `Operations.CancelOperation` RPC.
+
+## Recovery
+
+`ReapiBackend::with_lookup` installs a vendor-neutral `OperationLookup` once.
+`recovery_key` returns a key (backend, invocation id, action digest, instance,
+cache policy) computed without any RPC or upload, whether or not a lookup is
+installed, so a process that only starts work can journal it for a later one.
+`recover` lists candidates through the lookup and selects the one operation
+whose invocation id and lowercase action hash both match, then opens
+`WaitExecution` on it. Zero matches is `NotFound` and more than one distinct
+match is `Ambiguous`; neither guesses. `recover` never calls `Execute`, never
+reads the action cache and never uploads. A `start` whose inputs no longer
+produce the issued key's action digest is refused before any upload or
+`Execute`. Without a lookup, `recover` is unavailable.
