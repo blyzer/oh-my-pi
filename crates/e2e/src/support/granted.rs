@@ -176,6 +176,14 @@ impl OperatorHome {
 		self.run_ext_grant(project, id, &extra).await
 	}
 
+	/// Revokes the credential grant [`Self::grant_credential`] wrote, through
+	/// the shipped `omp ext grant <id> --credential <provider> --revoke`. The
+	/// revoke is scoped by extension id and provider only.
+	pub async fn revoke_credential(&self, project: &Path, id: &str, provider: &str) -> Result<()> {
+		let extra = vec!["--credential".to_owned(), provider.to_owned(), "--revoke".to_owned()];
+		self.run_ext_grant(project, id, &extra).await
+	}
+
 	async fn run_ext_grant(&self, project: &Path, id: &str, extra: &[String]) -> Result<()> {
 		let mut command = Command::new(omp_binary().context("resolving the omp executable")?);
 		command

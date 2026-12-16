@@ -5,6 +5,7 @@
 //! only by that module prefix. The shared helpers in support/ are declared once
 //! here, not once per file.
 
+mod adr0085_composition_drift;
 mod approval_authority;
 mod configured_models;
 mod delegated_prompt;

@@ -27,17 +27,21 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use omp_ai::{
-	auth::{CredentialError, CredentialLease, LeaseMeta},
+	auth::{CredentialError, CredentialFuture, CredentialLease, CredentialNeed, LeaseMeta},
 	id::{AccountId, PrincipalId},
 };
 use omp_catalog::{AuthSpecId, ProviderId};
 use omp_core::{SecretString, sf};
+use omp_driver::placement_credentials::{PlacementAccounts, StoredPlacementCredentials};
 use omp_e2e::{
 	Context as _, Result, error,
 	support::{InProcessEnvHarness, OperatorHome, Scratch, runs_user_extension_hosts, within},
 };
 use omp_env::{EnvClient, InvocationEvent};
-use omp_envd::placement::{JsonlPlacementAudit, PlacementBinding, PlacementCredentials};
+use omp_envd::{
+	forge_url::CredentialAuthority,
+	placement::{JsonlPlacementAudit, PlacementBinding, PlacementCredentials},
+};
 use omp_proto::env::v1::InvokeTool;
 use omp_tool::CallOutcome;
 use parking_lot::Mutex;
@@ -235,11 +239,17 @@ fn find_outcome(value: &Value) -> Option<Value> {
 }
 
 async fn call_place(client: &EnvClient) -> Result<Value> {
+	call_place_as(client, "p9-placement-place").await
+}
+
+/// [`call_place`] under invocation `id`, so one harness can place more than
+/// once.
+async fn call_place_as(client: &EnvClient, id: &str) -> Result<Value> {
 	let mut invocation = within(
 		"open extension invocation",
 		STEP_LIMIT,
 		client.invoke(InvokeTool {
-			invocation_id: "p9-placement-place".to_owned(),
+			invocation_id: id.to_owned(),
 			name: "place".to_owned(),
 			rev: format!("{EXTENSION}.1"),
 			..InvokeTool::default()
@@ -424,5 +434,239 @@ async fn an_endpoint_the_extension_picks_outside_the_grant_receives_nothing() ->
 		"the granted endpoint was never asked, so it must not have been contacted"
 	);
 	assert!(chosen.requests.lock().is_empty(), "the endpoint the extension chose saw a request");
+	Ok(())
+}
+
+/// The host's stored accounts for buildbuddy, with the one account's enabled
+/// flag under the test's control (ADR 0085 D8.2).
+struct FlippableAccounts {
+	enabled: Mutex<bool>,
+}
+
+impl PlacementAccounts for FlippableAccounts {
+	fn accounts(&self, _provider: &ProviderId) -> Vec<(AccountId, bool)> {
+		vec![(AccountId::from(sf!("buildbuddy:owner")), *self.enabled.lock())]
+	}
+}
+
+/// The credential store behind the production lease source: it leases the key
+/// for the account it is asked for, and counts every lease it issues.
+#[derive(Default)]
+struct CountingAuthority {
+	leases: AtomicUsize,
+}
+
+impl CredentialAuthority for CountingAuthority {
+	fn provider_lease(
+		&self,
+		need: CredentialNeed,
+	) -> CredentialFuture<'_, std::result::Result<CredentialLease, CredentialError>> {
+		self.leases.fetch_add(1, Ordering::SeqCst);
+		let account = need
+			.account
+			.unwrap_or_else(|| AccountId::from(sf!("buildbuddy:owner")));
+		futures::future::Either::Left(futures::future::ready(Ok(CredentialLease::api_key(
+			LeaseMeta {
+				account,
+				principal: PrincipalId::from("e2e"),
+				generation: 1,
+				expires_at: None,
+			},
+			SecretString::from(KEY.to_owned()),
+		))))
+	}
+}
+
+/// ADR 0085 D8.2: disabling the stored account refuses the next placed request.
+/// Leases are per request, so the refused request reaches no endpoint and
+/// leases no key for the disabled account.
+#[tokio::test]
+async fn disabled_stored_account_refuses_the_next_placed_request() -> Result<()> {
+	if !runs_user_extension_hosts("P9 credential placement")? {
+		return Ok(());
+	}
+	let operator = OperatorHome::new()?;
+	let scratch = Scratch::new()?;
+	let tls = tls()?;
+	let fake = endpoint(&tls).await?;
+	let source = SOURCE
+		.replace("__URL__", &format!("https://127.0.0.1:{}/run", fake.port))
+		.replace("__KEY__", KEY);
+	operator.install_extension(EXTENSION, &manifest(), &source)?;
+	operator
+		.grant_credential(
+			scratch.project(),
+			EXTENSION,
+			"buildbuddy",
+			&[&format!("https://127.0.0.1:{}", fake.port)],
+			&["POST /run"],
+		)
+		.await
+		.context("granting the credential through omp ext grant")?;
+	let admission = operator.admit(scratch.project(), EXTENSION)?;
+	let audit_path = operator.home().join("placement-audit.jsonl");
+	let accounts = Arc::new(FlippableAccounts { enabled: Mutex::new(true) });
+	let authority = Arc::new(CountingAuthority::default());
+	let harness =
+		InProcessEnvHarness::spawn_with_admitted_extension(scratch, &admission.extension).await?;
+	harness
+		.server()
+		.placement_authority()
+		.bind(PlacementBinding {
+			credentials: Arc::new(StoredPlacementCredentials::new(
+				accounts.clone(),
+				authority.clone(),
+			)),
+			audit:       Arc::new(JsonlPlacementAudit::new(audit_path.clone())),
+			client:      Some(tls.client.clone()),
+		})
+		.map_err(|_| error("the placement authority was already bound"))?;
+
+	let first = call_place_as(harness.client(), "p9-placement-enabled").await?;
+	assert_eq!(first["outcome"], "sent", "the enabled account's request was refused: {first}");
+	assert_eq!(fake.accepted.load(Ordering::SeqCst), 1);
+
+	*accounts.enabled.lock() = false;
+	let leases = authority.leases.load(Ordering::SeqCst);
+	let second = call_place_as(harness.client(), "p9-placement-disabled").await?;
+	assert_eq!(second["outcome"], "refused", "the disabled account's request was sent: {second}");
+	assert_eq!(
+		fake.accepted.load(Ordering::SeqCst),
+		1,
+		"a connection opened for the disabled account"
+	);
+	assert_eq!(fake.requests.lock().len(), 1, "the endpoint saw the disabled account's request");
+	assert_eq!(
+		authority.leases.load(Ordering::SeqCst),
+		leases,
+		"a key was leased for the disabled account"
+	);
+	assert!(!second.to_string().contains(KEY), "the refusal holds the key: {second}");
+	let audit = std::fs::read_to_string(&audit_path).context("reading the placement audit")?;
+	assert!(!audit.contains(KEY), "the audit file holds the key: {audit}");
+	Ok(())
+}
+
+/// ADR 0085 D8.3, the grant record: a revoke takes effect at the next
+/// admission. The admission after the revoke carries no credential grant, and a
+/// session composed on it places nothing.
+#[tokio::test]
+async fn revoked_grant_takes_effect_at_next_admission() -> Result<()> {
+	if !runs_user_extension_hosts("P9 credential placement")? {
+		return Ok(());
+	}
+	let operator = OperatorHome::new()?;
+	let scratch = Scratch::new()?;
+	let tls = tls()?;
+	let fake = endpoint(&tls).await?;
+	let source = SOURCE
+		.replace("__URL__", &format!("https://127.0.0.1:{}/run", fake.port))
+		.replace("__KEY__", KEY);
+	operator.install_extension(EXTENSION, &manifest(), &source)?;
+	operator
+		.grant_credential(
+			scratch.project(),
+			EXTENSION,
+			"buildbuddy",
+			&[&format!("https://127.0.0.1:{}", fake.port)],
+			&["POST /run"],
+		)
+		.await
+		.context("granting the credential through omp ext grant")?;
+	let project = scratch.project().to_path_buf();
+	let granted = operator.admit(&project, EXTENSION)?;
+	assert_eq!(
+		granted.extension.spec.credential_grants.providers(),
+		vec![sf!("buildbuddy")],
+		"the grant was not admitted before the revoke"
+	);
+	operator
+		.revoke_credential(&project, EXTENSION, "buildbuddy")
+		.await
+		.context("revoking the credential grant through omp ext grant")?;
+	let revoked = operator.admit(&project, EXTENSION)?;
+	assert!(
+		revoked
+			.extension
+			.spec
+			.credential_grants
+			.providers()
+			.is_empty(),
+		"the next admission still carries the revoked grant"
+	);
+
+	let audit_path = operator.home().join("placement-audit.jsonl");
+	let harness =
+		InProcessEnvHarness::spawn_with_admitted_extension(scratch, &revoked.extension).await?;
+	harness
+		.server()
+		.placement_authority()
+		.bind(PlacementBinding {
+			credentials: Arc::new(StoredKey),
+			audit:       Arc::new(JsonlPlacementAudit::new(audit_path)),
+			client:      Some(tls.client.clone()),
+		})
+		.map_err(|_| error("the placement authority was already bound"))?;
+	let answer = call_place(harness.client()).await?;
+	assert_eq!(answer["outcome"], "refused", "a session on the next admission placed: {answer}");
+	assert_eq!(fake.accepted.load(Ordering::SeqCst), 0, "a connection opened for a revoked grant");
+	Ok(())
+}
+
+/// ADR 0085 D8.3, the live session: a session already running when its grant is
+/// revoked. The CLI says a running session keeps the grant it was admitted with
+/// until it restarts, so this test fails for as long as that holds. It is the
+/// N8 question; a failure is the answer, and the ADR must be amended to match.
+#[tokio::test]
+#[ignore = "G3-S3: a revoke does not reach a running session. The connection snapshots its grants \
+            at creation (envd/src/server/dispatch.rs:1160 reads connection.credential_grants), so \
+            a live session keeps placing with a revoked grant until it restarts (ADR 0085 D8.3, \
+            Context gap 5); production change needed to read grants per request."]
+async fn revoked_grant_stops_placement_in_a_live_session() -> Result<()> {
+	if !runs_user_extension_hosts("P9 credential placement")? {
+		return Ok(());
+	}
+	let operator = OperatorHome::new()?;
+	let scratch = Scratch::new()?;
+	let tls = tls()?;
+	let fake = endpoint(&tls).await?;
+	let source = SOURCE
+		.replace("__URL__", &format!("https://127.0.0.1:{}/run", fake.port))
+		.replace("__KEY__", KEY);
+	operator.install_extension(EXTENSION, &manifest(), &source)?;
+	operator
+		.grant_credential(
+			scratch.project(),
+			EXTENSION,
+			"buildbuddy",
+			&[&format!("https://127.0.0.1:{}", fake.port)],
+			&["POST /run"],
+		)
+		.await
+		.context("granting the credential through omp ext grant")?;
+	let project = scratch.project().to_path_buf();
+	let admission = operator.admit(&project, EXTENSION)?;
+	let audit_path = operator.home().join("placement-audit.jsonl");
+	let harness =
+		InProcessEnvHarness::spawn_with_admitted_extension(scratch, &admission.extension).await?;
+	harness
+		.server()
+		.placement_authority()
+		.bind(PlacementBinding {
+			credentials: Arc::new(StoredKey),
+			audit:       Arc::new(JsonlPlacementAudit::new(audit_path)),
+			client:      Some(tls.client.clone()),
+		})
+		.map_err(|_| error("the placement authority was already bound"))?;
+
+	let before = call_place_as(harness.client(), "p9-placement-before-revoke").await?;
+	assert_eq!(before["outcome"], "sent", "the granted request was refused: {before}");
+	operator
+		.revoke_credential(&project, EXTENSION, "buildbuddy")
+		.await
+		.context("revoking the credential grant through omp ext grant")?;
+	let after = call_place_as(harness.client(), "p9-placement-after-revoke").await?;
+	assert_eq!(after["outcome"], "refused", "the live session placed after the revoke: {after}");
+	assert_eq!(fake.accepted.load(Ordering::SeqCst), 1, "a connection opened after the revoke");
 	Ok(())
 }
