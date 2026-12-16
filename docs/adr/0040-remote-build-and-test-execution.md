@@ -2241,6 +2241,83 @@ Evidence. `just remote remote-plain-test omp-agent` on a clean checkout of `a9aa
 
 Still open: Gap 2 and Step 3 (D6; until the ADR 0085 O8 live run passes), Gap 3 (window 4 residual awaiting owner confirmation), D4 (owner type), D7 (ADR 0047 C2 reading). Per D1's recommendation, the `JobOwner::RemoteExecution` stage-2 work waits for D4.
 
+## Amendment (2026-12-16): window-4 recovery — owner ruling, design as built, council decision and evidence
+
+The owner rejected accepting the window 4 residual, and window 4 now recovers. A job whose submission outcome is unknown, after a crash between the submission marker and the accepted handle, can be looked up again and re-attached without a second `Execute`. This supersedes D3's recommendation, the D5 residual for the REAPI path, and the earlier statement that the window 4 residual awaits owner confirmation. The delegated backend still reports `ResumeSupport::Unsupported` (G1-C4) and is not covered. The status label stays **Partially implemented**: no live kill-and-resume has run (Gap 2, below).
+
+**Owner ruling (2026-12-16).** `SubmissionUnknown` with no handle is not accepted as the window 4 outcome. Recovery must not submit a second execution.
+
+### Design as built
+
+1. **Recovery key.** `RecoveryKey` (`crates/exec/src/recovery.rs`, schema `V1`) binds the backend, the execution id sent as the invocation id on `Execute`, the full action digest (hash and size), the instance and the cache policy in force at submission. It holds no credential and is a separate journal property from `ReattachHandle`: a key is never a handle. `start_execution` journals it on the `requested` node, before the submission marker and before `Execute` (`crates/agent/src/jobs.rs:1107`); if key persistence fails, nothing is started. The REAPI backend checks the digest it issued the key for against the action it submits (`check_issued`, `crates/exec-reapi/src/execute.rs:571`). A journal without a key means no lookup and never permission to resubmit. An unknown schema, an unknown field or a missing field fails closed.
+2. **Recovery never calls `Execute`.** `ExecutionBackend::recover` defaults to unavailable. The REAPI implementation (`recover_request`, `execute.rs:536`) checks backend and instance, asks an injected `OperationLookup` for candidates, selects exactly one operation (`lookup::select_operation`), and opens `WaitExecution` on it. It never reads the action cache and uploads nothing. Zero candidates, several candidates, an unsupported lookup, a lookup error or a failed watch leave the job `SubmissionUnknown` and attachable for a later retry. Only a validated operation is journaled as accepted (`recover_txn`, `jobs.rs:2418`), and a failed attach detaches without cancelling.
+3. **Vendor-neutral lookup.** Core names no vendor. `DeviceOperationLookup` (`crates/driver/src/exec_composer/recovery.rs`) calls only `exec_<family>/lookup` through `InvokeDevice`, with no approval route bound, so a leaf the host pins to a prompt (`start`) is refused rather than asked. The BuildBuddy leaf is in the extension (`extensions/buildbuddy`): `POST /rpc/BuildBuddyService/GetExecution` by invocation id and digest hash, returning every matching execution. No `omp-exec-buildbuddy` crate was created. The earlier provisional answer that placed the adapter in a core crate is withdrawn, as the 2026-11-05 amendment requires.
+4. **Narrowed resume composition (A′).** `ResumeConnection::open_recovery` composes the admitted delegate extension for the lookup only, and only when the operator has set the recovery operation (below), the workspace is trusted and a placement is given. The extension comes from the operator's user layer only. It is selected by grant coverage: exactly one user-layer extension that declares one `exec_<family>` delegate and holds a credential grant covering the operation. Zero or several leave recovery unavailable. Its credential grants are intersected to that one operation (`CredentialGrants::narrowed_to`, `crates/ext/src/credential_grant.rs`), so the credential can be placed on that request and on no other, and the narrowing leaves another session's full grants untouched.
+5. **Nothing on this path can start work.** `recover` never calls `Execute`. The lookup leaf cannot reach the Run API, `exec_<family>/start` is refused for lack of an approval route, and egress refuses the Run API for lack of a grant.
+
+### Operator setting
+
+`sv_exec_recovery_operation` (`crates/driver/src/exec_composer/recovery.rs:63`) is a string written `METHOD /path`, for example `POST /rpc/BuildBuddyService/GetExecution`. It is operator-only: a repository's `.omp` overlay cannot set it. Empty composes no extension, and `recover` reports `Unavailable` (the job stays `SubmissionUnknown` and attachable). A malformed value is refused, not ignored.
+
+### Council decision
+
+EGM, 2026-12-16, under the owner's delegation (notes: `/tmp/round3/w4-step3-egm.md`; not a repository file). Four options were weighed: A, a new leaf allow-list in envd set at attach time; B, waiting for the ADR 0076 scoped grant; C, a read-only `GetExecution` client in core; D, leaving production lookup `Unavailable`. The decision is none of them as written: use A′, a narrowed resume composition in the driver with no envd or wire change, and keep D as the behavior when the setting is empty. A duplicates the method and path rules ADR 0075 already enforces on credentialed requests and would create an authority parallel to ADR 0076. B is blocked on unbuilt ADR 0076 work. C contradicts the 2026-11-05 amendment and duplicates `9e2db88e55`. D cannot stand, because the owner refused the residual. A′ composes the extension, not `DelegatedBackend`, so ADR 0081's decision stands.
+
+### Review record
+
+Pass 1 (coordinator self-review) and pass 2 (written independent-check fallback; two fresh-context reviewer attempts failed without a diagnostic, so no independent verdict is claimed) preceded the implementation. Their outcomes:
+
+- The digest is computed once, before journaling, and checked at submission. A changed input fails instead of submitting an action the key does not name.
+- A cache result is keyed by action, not invocation, and proves nothing about this attempt. **The cache-read branch of the draft was not built.** Recovery uses the vendor lookup under either cache policy. A job whose only evidence is a cached result stays `SubmissionUnknown`.
+- BuildBuddy wire, at pinned commit `e9231ee84c2d`: `ExecutionLookup` carries invocation id (tag 1) and digest hash (tag 2), `GetExecutionRequest.execution_lookup` is tag 2, the response is a repeated execution list, and `Execution.execution_id` is tag 14. Zero or several distinct operations stay unknown; the lookup is never resolved by picking one.
+- The key is recorded before the marker. A crash between those two records is `NotSubmitted` and not attachable.
+
+### Evidence
+
+All runs are BuildBuddy remote runs (`just remote-test-pkg <pkg>`, `just remote …`). No cargo ran locally.
+
+| Gate | Result | Invocation |
+|---|---|---|
+| `remote-p9-linux-gates`, before the fixture fix | `p9_recovery_lookup` 1 of 9 (30 run, 17 passed, 13 failed, 1 skipped) | [94e11d40](https://app.buildbuddy.io/invocation/94e11d40-aacc-45d3-b03a-95b783be350f) |
+| `remote-p9-linux-gates`, `8debd898df` | `p9_recovery_lookup` 9 of 9; 5 other tests fail | [0ea3e99f](https://app.buildbuddy.io/invocation/0ea3e99f-69ab-46cb-994a-fd988f498963) |
+| the same 5 other tests at the merge base | the same 5 fail | [ad2ebd9c](https://app.buildbuddy.io/invocation/ad2ebd9c-4b41-43f5-bb56-e0642b3a8428) |
+| `omp-exec` at the final head | 44 of 44 | [d472fef7](https://app.buildbuddy.io/invocation/d472fef7-85e9-4fd0-80df-db11df246ef1) |
+| `omp-session` | 119 of 119, 1 skipped | [22197357](https://app.buildbuddy.io/invocation/22197357-6ec1-4f49-8b51-3cc9e94c3375) |
+| `omp-agent` | 423 of 423 | [30b848f2](https://app.buildbuddy.io/invocation/30b848f2-6e81-47b9-aafe-39ad38d7e754) |
+| `omp-exec-reapi` | 82 of 82, 5 skipped | [36c9f468](https://app.buildbuddy.io/invocation/36c9f468-30ad-441c-a7ff-bd13942d5c2b) |
+| `omp-ext` | 197 of 197 | [fbf4ad6d](https://app.buildbuddy.io/invocation/fbf4ad6d-3f69-40d1-a53a-3099b204102c) |
+| `omp-envd` | 1658 of 1658, 2 skipped | [6c5fc5b2](https://app.buildbuddy.io/invocation/6c5fc5b2-bb78-4636-88b9-8b44c7f507c7) |
+| `omp-driver` | 1068 of 1068, 1 skipped | [09a03685](https://app.buildbuddy.io/invocation/09a03685-84a0-4893-b377-7974cac21dc5) |
+| `omp-app` | 572 of 572 | [57803679](https://app.buildbuddy.io/invocation/57803679-37e8-4767-b60d-d2c9e8348934) |
+| `fmt-check-rust` | exit 0 | [f4f680a5](https://app.buildbuddy.io/invocation/f4f680a5-279f-45c8-b323-4ad9a8d8a908) |
+| `clippy` | exit 0 (the recipe does not deny warnings; the log holds many pre-existing warnings, not compared with the base) | [a381b766](https://app.buildbuddy.io/invocation/a381b766-37be-45cb-b9bc-e8189cc142cb) |
+
+The final-head runs used the code tree of `8debd898df`, rebased onto `origin/omp2` `cb1454a1e4` (already an ancestor, so the rebase changed nothing). The commit that records this amendment changes only `docs/adr/`. `pytest extensions/buildbuddy/tests`: 66 passed (local, no cargo). Earlier runs on earlier heads: `omp-driver` 1066 of 1066 ([d5820c30](https://app.buildbuddy.io/invocation/d5820c30-cf15-4a39-b903-5af2a80f1d6b)), `omp-envd` 1658 of 1658 ([48c4f702](https://app.buildbuddy.io/invocation/48c4f702-7400-43fb-ac3a-6d834828bda8)), `omp-ext` 197 of 197 ([ccf67af8](https://app.buildbuddy.io/invocation/ccf67af8-dc7e-4d05-9a88-e82a460e1218)), `omp-exec-reapi` 82 of 82 ([b151375b](https://app.buildbuddy.io/invocation/b151375b-451c-4f33-a1e9-ce11ce8c3d11)), `omp-agent` 423 of 423 ([8461ab5b](https://app.buildbuddy.io/invocation/8461ab5b-85b9-4892-851d-3c995e14c136)). The five other `remote-p9-linux-gates` failures are not caused by this work (they fail at the merge base), and no fix for them is in scope here.
+
+### Proven by tests, and what is not proven live
+
+Proven by tests, against fake servers and mock backends only:
+
+- `crates/agent/tests/jobs.rs`: a crash with a journaled key and no handle restarts as `SubmissionUnknown`; recovery starts nothing; an unavailable or failing lookup leaves the job attachable; the key is journaled before the marker and before `Execute`.
+- `crates/exec-reapi` and `crates/exec`: one match is selected; none or several are refused; `recover` makes no `Execute` call; an unknown or malformed key fails closed.
+- `crates/e2e/tests/p9_recovery_lookup.rs`, 9 tests, with the real Python lookup leaf over TLS against a fake BuildBuddy and a fake REAPI server: one matching execution is found without executing; no match, two matches and a server error leave the job attachable; an empty setting composes nothing; an untrusted workspace composes nothing; a recovery composition refuses `start` and admits only the lookup; an operator-allowed `start` runs but egress refuses the Run API; narrowing leaves a full-grant session untouched.
+
+Not proven live: that a real BuildBuddy accepts the `GetExecution` request with the key placed as the host places it, that it accepts the execution id (a ULID) as the invocation id, that the lookup retains an execution long enough, and that a real killed `omp` resumes through `omp jobs attach`. The live kill-and-resume run (live test 7) is owner-gated and needs a spend cap; it has not run.
+
+### Residual risks
+
+- **Server-side duplicate execution** is outside the client's no-resubmission guarantee. A recovered job re-attaches to an operation the server already holds; nothing prevents the server from having run the action twice for other reasons.
+- **Attribution** rests on server-side filtering by invocation id and digest. A candidate list is weighed for ambiguity, and several distinct operations leave the job unknown, but the client cannot prove which execution belongs to this attempt beyond what the API returns.
+- **Unverified wire facts:** the placement of the credential on the `/rpc/` route, ULID acceptance as an invocation id and the lookup's retention window. A failure here leaves the job `SubmissionUnknown`, never started a second time.
+- **Run API authentication is assumed.** The Run API is refused at egress for lack of a grant, and the key is the operator's; It is not verified that BuildBuddy's Run API refuses a request without the key.
+- **Cache-served results** are not recovered (see the review record).
+- **Live test 7** is owner-gated with a spend cap and has not run.
+- **Five other `remote-p9-linux-gates` tests fail**, and also fail at the merge base.
+
+### Gap 3 status
+
+Gap 3 is accepted on this amendment's evidence, with the limits above. The window 4 outcome is no longer a residual on the REAPI path: the job recovers when the operator has set the operation and the lookup finds exactly one execution, and otherwise stays `SubmissionUnknown` and attachable, with no second start. What the tests prove and what is not proven live are stated above. Acceptance of Gap 3 does not accept Gap 2: live reattach and the live kill-and-resume check stay open until the ADR 0085 O8 live run passes.
+
 ## References
 
 - ADRs 0001, 0003, 0006, 0007, 0009, 0010, 0011, 0028, 0033, 0035, 0039.
