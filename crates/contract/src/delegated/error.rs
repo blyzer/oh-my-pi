@@ -25,16 +25,32 @@ pub enum ExitFact {
 }
 
 /// Why a launch program may not run, decided before anything is spawned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum LaunchRefusal {
 	/// The program is an interpreter or shell; it runs whatever it is handed.
+	#[error("the program is an interpreter or shell")]
 	Interpreter,
 	/// The file's digest differs from the one taken at approval.
+	#[error("the program changed after it was approved")]
 	DigestChanged,
 	/// The file could not be read to check it.
+	#[error("the program could not be read to check it")]
 	Unreadable,
 	/// No operator approval was attached, so the launch gate refuses to spawn.
+	#[error("no operator approval was attached")]
 	Unapproved,
+	/// The file's sha256 is not the one the operator pinned.
+	#[error(
+		"the program's sha256 starts {}, not the pinned {}",
+		.actual.to_hex().as_str().get(..12).unwrap_or_default(),
+		.expected.to_hex().as_str().get(..12).unwrap_or_default()
+	)]
+	DigestMismatch {
+		/// The sha256 the operator pinned.
+		expected: Hash32,
+		/// The sha256 of the file that was found.
+		actual:   Hash32,
+	},
 }
 
 /// Why one frame of the CLI's output could not be decoded.
@@ -280,7 +296,7 @@ pub enum ExecutorError {
 		forwarded: Hash32,
 	},
 	/// The launch program was refused before it was spawned.
-	#[error("`{executor}` launch refused: {reason:?}")]
+	#[error("`{executor}` launch refused: {reason}")]
 	LaunchRefused {
 		/// The executor.
 		executor: ExecutorId,

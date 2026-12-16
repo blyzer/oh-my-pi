@@ -12,13 +12,18 @@
 //!    absolute path. The child is spawned from that path and never from the
 //!    name, so a later `$PATH` change cannot redirect it.
 //! 3. The file is hashed with [`Hash32`] at approval and hashed again just
-//!    before every spawn. A different digest refuses the launch.
+//!    before every spawn. A different digest refuses the launch. `approve`
+//!    adopts the digest it computes (the ACP profiles); `approve_pinned` never
+//!    does: it compares the first hash with the operator's digest, and Codex
+//!    takes only that form (ADR 0043 Q18).
 //!
 //! What this does not cover, so it is not mistaken for more:
 //! - The digest and the exec are two steps. A file swapped between them is not
 //!   caught.
 //! - Only the named file is pinned. The interpreter a `#!` line names and any
 //!   library or data file the agent loads are not.
+//! - The interpreter refusal is by file name, so a renamed copy of an
+//!   interpreter is not recognised.
 
 use std::{
 	ffi::OsStr,
@@ -91,6 +96,40 @@ impl ApprovedProgram {
 	/// [`LaunchFault::Missing`] when nothing executable matches.
 	pub fn approve(program: &OsStr) -> Result<Self, LaunchFault> {
 		Self::approve_in(program, std::env::var_os("PATH").as_deref())
+	}
+
+	/// Approves `program` only when the file it resolves to has the sha256
+	/// `expected`, which the operator supplied. Nothing the host computes is
+	/// adopted as the pin: a file with any other digest, such as a program
+	/// placed earlier on `$PATH`, is refused with
+	/// [`LaunchRefusal::DigestMismatch`] before anything is spawned.
+	///
+	/// # Errors
+	/// As [`Self::approve`], plus [`LaunchFault::Refused`] with
+	/// [`LaunchRefusal::DigestMismatch`] when the digest differs.
+	pub fn approve_pinned(program: &OsStr, expected: Hash32) -> Result<Self, LaunchFault> {
+		Self::approve_pinned_in(program, expected, std::env::var_os("PATH").as_deref())
+	}
+
+	/// [`Self::approve_pinned`] against an explicit search path instead of
+	/// `$PATH`.
+	///
+	/// # Errors
+	/// As [`Self::approve_pinned`].
+	pub fn approve_pinned_in(
+		program: &OsStr,
+		expected: Hash32,
+		search_path: Option<&OsStr>,
+	) -> Result<Self, LaunchFault> {
+		let approved = Self::approve_in(program, search_path)?;
+		if approved.digest == expected {
+			Ok(approved)
+		} else {
+			Err(LaunchFault::Refused(LaunchRefusal::DigestMismatch {
+				expected,
+				actual: approved.digest,
+			}))
+		}
 	}
 
 	/// Hashes the file again and compares it with the digest taken at approval.

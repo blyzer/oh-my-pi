@@ -10,9 +10,9 @@
 //!   Codex configuration or credential path, and the contract gives it no way
 //!   to receive one (the CLI finds its own login through `HOME`);
 //! - the program is spawned only from an approved file: the launch gate shared
-//!   with the ACP executor (`crate::acp_client::launch`) pins its digest and
-//!   refuses an unapproved program, an interpreter, or a changed file before
-//!   anything is spawned;
+//!   with the ACP executor (`crate::acp_client::launch`) refuses an unapproved
+//!   program, an interpreter, a file that is not the one the operator pinned by
+//!   digest, or a changed file before anything is spawned;
 //! - the transport is stdio only: OMP owns the process, never attaches to a
 //!   shared daemon or socket;
 //! - process isolation and teardown come from [`ChildTree`].
@@ -82,7 +82,8 @@ impl CodexExecutor {
 	}
 
 	/// Gates the launch on an operator approval, normally
-	/// `ApprovedProgram::approve(&program)`. A program refused or missing at
+	/// `ApprovedProgram::approve_pinned(&program, digest)` with the operator's
+	/// digest. A program refused or missing at
 	/// approval fails `probe` and `open` with the matching error and is never
 	/// spawned.
 	#[must_use]
@@ -128,7 +129,10 @@ impl CodexExecutor {
 		}
 	}
 
-	const fn launch_error(fault: LaunchFault) -> ExecutorError {
+	/// The typed error a launch fault becomes; the driver uses it to report why
+	/// Codex is not registered.
+	#[must_use]
+	pub const fn launch_error(fault: LaunchFault) -> ExecutorError {
 		match fault {
 			LaunchFault::Missing => Self::missing(),
 			LaunchFault::Refused(reason) => {

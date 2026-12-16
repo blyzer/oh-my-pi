@@ -9,6 +9,11 @@
 //! [`omp_con::ConError::ProjectVarDenied`], the same enforcement that protects
 //! every `sv_exec_remote_*` variable in `exec_composer.rs`.
 //!
+//! Codex also has an operator digest convar, `sv_delegated_codex_digest`: the
+//! sha256 of the Codex program file as 64 lowercase hex characters. It has the
+//! same archive-only protection and no project override. The operator supplies
+//! it; the host never derives it from the file it finds.
+//!
 //! There is deliberately no operator-supplied argument list: each executor
 //! passes exactly the arguments its protocol needs, so an operator cannot add a
 //! flag that weakens the agent's own sandbox or approval settings.
@@ -20,6 +25,12 @@
 //! without boxing on the hot path. The registry owns the `CodexExecutor` and
 //! every ACP executor the operator enabled (see [`crate::delegated_acp`]),
 //! built once from the profile table.
+//!
+//! Codex is registered only when the operator's digest is 64 lowercase hex and
+//! equals the sha256 of the resolved program. Otherwise it is withheld, and a
+//! request for it is refused with a typed error that names the setting (empty
+//! or malformed digest) or both digest prefixes (a mismatch), never as an
+//! unknown executor.
 //!
 //! # Host function
 //!
@@ -47,7 +58,7 @@
 //! own error.
 
 use std::{
-	ffi::OsString,
+	ffi::{OsStr, OsString},
 	path::Path,
 	time::{Duration, Instant},
 };
@@ -60,10 +71,10 @@ use omp_agent::delegated::{
 	TurnReport, UnknownAuth, VersionRange, start_session,
 };
 use omp_con::Ctx;
-use omp_core::{Hash32, Str};
+use omp_core::{Hash32, Hash32ParseError, Str};
 use omp_dom::{Handle, KnownTag, PropId, Sid, Tag};
 use omp_envd::{
-	acp_client::{AcpExecutor, ApprovedProgram},
+	acp_client::{AcpExecutor, ApprovedProgram, LaunchFault},
 	codex_app_server::CodexExecutor,
 };
 use omp_journal::data::TurnReceipt;
@@ -80,6 +91,19 @@ omp_con::var! {
 	/// Always operator-controlled; a project cfg cannot override it.
 	pub static SV_DELEGATED_CODEX_PROGRAM = sv_delegated_codex_program: Str {
 		default: Str::new_static("codex"),
+		flags: archive,
+	};
+}
+
+omp_con::var! {
+	/// SHA-256 of the Codex program file: 64 lowercase hex characters, the first
+	/// field of `shasum -a 256 "$(command -v codex)"`. The operator supplies it and
+	/// the host never derives it from the file it finds, so Codex is registered
+	/// only when this equals the digest of the resolved program. Empty (the
+	/// default) leaves Codex unavailable. Operator-controlled like the program; a
+	/// project cfg cannot set it.
+	pub static SV_DELEGATED_CODEX_DIGEST = sv_delegated_codex_digest: Str {
+		default: Str::new_static(""),
 		flags: archive,
 	};
 }
@@ -103,8 +127,8 @@ pub fn codex_profile(ctx: &Ctx) -> ExecutorProfile {
 
 /// A resolved executor, usable without heap allocation on the turn hot path.
 ///
-/// Variants are ordered: `Native` first (ADR 0052 D5), then `Codex`, then the
-/// operator-enabled ACP CLIs.
+/// Variants are ordered: `Native` first (ADR 0052 D5), then `Codex` when pinned
+/// (see [`SV_DELEGATED_CODEX_DIGEST`]), then the operator-enabled ACP CLIs.
 pub enum ExecutorKind {
 	/// Native OMP2 child-kernel path (ADR 0052 D5).
 	Native,
@@ -154,34 +178,93 @@ impl ExecutorKind {
 	}
 }
 
+/// Why Codex is not registered. Kept so a caller that names Codex gets a typed
+/// refusal instead of an unknown-executor error.
+#[derive(Clone, Copy, Debug)]
+enum CodexWithheld {
+	/// `sv_delegated_codex_digest` is empty.
+	DigestUnset,
+	/// `sv_delegated_codex_digest` is not 64 lowercase hex characters.
+	DigestMalformed(Hash32ParseError),
+	/// The program did not resolve, or its sha256 differs from the digest.
+	Launch(LaunchFault),
+}
+
+impl CodexWithheld {
+	fn into_error(self) -> DelegatedHostError {
+		let id = CodexExecutor::executor_id();
+		match self {
+			Self::DigestUnset => DelegatedHostError::CodexDigestUnset { id },
+			Self::DigestMalformed(source) => DelegatedHostError::CodexDigestMalformed { id, source },
+			Self::Launch(fault) => DelegatedHostError::Executor(CodexExecutor::launch_error(fault)),
+		}
+	}
+}
+
+/// Approves the Codex program against the digest the operator set. The pin is
+/// never taken from the file: an empty or malformed digest withholds Codex, and
+/// so does a file whose sha256 differs.
+fn approve_codex(ctx: &Ctx, search_path: Option<&OsStr>) -> Result<ApprovedProgram, CodexWithheld> {
+	let pin = SV_DELEGATED_CODEX_DIGEST.get(ctx);
+	if pin.as_str().is_empty() {
+		return Err(CodexWithheld::DigestUnset);
+	}
+	let expected = pin
+		.as_str()
+		.parse::<Hash32>()
+		.map_err(CodexWithheld::DigestMalformed)?;
+	let profile = codex_profile(ctx);
+	ApprovedProgram::approve_pinned_in(&profile.program, expected, search_path)
+		.map_err(CodexWithheld::Launch)
+}
+
 /// Resolves executor ids to concrete executors, built once from the profile
 /// table.
 ///
 /// Start with [`ExecutorRegistry::from_ctx`] and pass the registry into
 /// [`run_delegated_turn`] by reference.
 pub struct ExecutorRegistry {
-	executors: Vec<ExecutorKind>,
+	executors:      Vec<ExecutorKind>,
+	/// Why Codex is not in `executors`, when it is not.
+	codex_withheld: Option<CodexWithheld>,
 }
 
 impl ExecutorRegistry {
 	/// Builds a registry from `ctx`, constructing each executor from the
 	/// operator-controlled profile convars. Native OMP2 is always registered
-	/// first (ADR 0052 D5).
+	/// first (ADR 0052 D5). Codex is registered only when
+	/// [`SV_DELEGATED_CODEX_DIGEST`] is 64 lowercase hex and equals the sha256
+	/// of the program resolved from `$PATH`; otherwise it is withheld and a
+	/// request for it is refused with a typed error by [`run_delegated_turn`].
 	#[must_use]
 	pub fn from_ctx(ctx: &Ctx) -> Self {
-		let profile = codex_profile(ctx);
-		let mut executors = vec![
-			ExecutorKind::Native,
-			ExecutorKind::Codex(
-				CodexExecutor::new().with_launch(ApprovedProgram::approve(&profile.program)),
-			),
-		];
+		Self::from_ctx_in(ctx, std::env::var_os("PATH").as_deref())
+	}
+
+	/// [`Self::from_ctx`] against an explicit search path instead of `$PATH`.
+	fn from_ctx_in(ctx: &Ctx, search_path: Option<&OsStr>) -> Self {
+		let mut executors = vec![ExecutorKind::Native];
+		let mut codex_withheld = None;
+		match approve_codex(ctx, search_path) {
+			Ok(approved) => {
+				executors.push(ExecutorKind::Codex(CodexExecutor::new().with_launch(Ok(approved))));
+			},
+			Err(withheld) => codex_withheld = Some(withheld),
+		}
 		executors.extend(
 			crate::delegated_acp::enabled_executors(ctx)
 				.into_iter()
 				.map(ExecutorKind::Acp),
 		);
-		Self { executors }
+		Self { executors, codex_withheld }
+	}
+
+	/// The typed refusal for `id` when it is Codex and Codex was withheld.
+	fn withheld(&self, id: &ExecutorId) -> Option<DelegatedHostError> {
+		if *id != CodexExecutor::executor_id() {
+			return None;
+		}
+		self.codex_withheld.map(CodexWithheld::into_error)
 	}
 
 	/// Looks up an executor by its declared id.
@@ -224,6 +307,28 @@ pub enum DelegatedHostError {
 	PolicyNotEnforced {
 		/// The executor that was refused.
 		id: ExecutorId,
+	},
+	/// Codex is unavailable because the operator has not set its digest.
+	#[error(
+		"executor `{id}` is unavailable: `sv_delegated_codex_digest` is empty; set it to the sha256 \
+		 of the Codex program"
+	)]
+	CodexDigestUnset {
+		/// The Codex executor id.
+		id: ExecutorId,
+	},
+	/// Codex is unavailable because the operator's digest is not a sha256 in
+	/// lowercase hex.
+	#[error(
+		"executor `{id}` is unavailable: `sv_delegated_codex_digest` must be 64 lowercase hex \
+		 characters, the sha256 of the Codex program"
+	)]
+	CodexDigestMalformed {
+		/// The Codex executor id.
+		id:     ExecutorId,
+		/// Why the digest did not parse.
+		#[source]
+		source: Hash32ParseError,
 	},
 }
 
@@ -377,8 +482,13 @@ fn current_assistant_node(dom: &omp_dom::Dom) -> Result<Handle, SessionError> {
 /// # Errors
 ///
 /// [`DelegatedHostError::UnknownExecutor`] when `executor_id` is not in the
-/// registry. [`DelegatedHostError::Executor`] on executor/session failure.
-/// [`DelegatedHostError::Session`] on journal failure.
+/// registry. Asking for Codex when it is not registered returns the typed
+/// refusal instead: [`DelegatedHostError::CodexDigestUnset`],
+/// [`DelegatedHostError::CodexDigestMalformed`], or
+/// [`DelegatedHostError::Executor`] wrapping the launch refusal (for example
+/// `LaunchRefused { reason: DigestMismatch }` or `ExecutableMissing`), never
+/// `UnknownExecutor`. [`DelegatedHostError::Executor`] on executor/session
+/// failure. [`DelegatedHostError::Session`] on journal failure.
 pub async fn run_delegated_turn<R: PermissionResolver>(
 	registry: &ExecutorRegistry,
 	executor_id: &ExecutorId,
@@ -404,7 +514,11 @@ pub async fn run_delegated_turn<R: PermissionResolver>(
 		Some(ExecutorKind::Acp(_)) => {
 			Err(DelegatedHostError::PolicyNotEnforced { id: executor_id.clone() })
 		},
-		None => Err(DelegatedHostError::UnknownExecutor { id: executor_id.clone() }),
+		None => Err(
+			registry
+				.withheld(executor_id)
+				.unwrap_or_else(|| DelegatedHostError::UnknownExecutor { id: executor_id.clone() }),
+		),
 	}
 }
 
@@ -670,10 +784,11 @@ mod tests {
 	use std::{path::PathBuf, time::Duration};
 
 	use omp_agent::delegated::{
-		ApprovalPosture, Capabilities, CliVersion, DelegatedEvent, DelegatedPolicy, DelegatedPrompt,
-		DenyAll, ExecutionMode, ExecutorError, ExecutorId, Feature, FeatureSet, LaunchRefusal,
-		LifecycleEvent, NetworkPosture, PromptRole, PromptSection, SandboxPosture, SessionRequest,
-		TurnEnd, TurnId, TurnInput, TurnLimits, UnknownAuth, VersionRange,
+		ApprovalPosture, Capabilities, CliVersion, DelegatedEvent, DelegatedExecutor,
+		DelegatedPolicy, DelegatedPrompt, DenyAll, ExecutionMode, ExecutorError, ExecutorId, Feature,
+		FeatureSet, LaunchRefusal, LifecycleEvent, NetworkPosture, PromptRole, PromptSection,
+		SandboxPosture, SessionRequest, TurnEnd, TurnId, TurnInput, TurnLimits, UnknownAuth,
+		VersionRange,
 		mock::{MockExecutor, Step},
 	};
 	use omp_con::{ConError, Ctx, Source};
@@ -783,16 +898,38 @@ mod tests {
 		assert_eq!(SV_DELEGATED_CODEX_PROGRAM.get(&ctx).as_str(), "my-codex");
 	}
 
+	#[test]
+	fn project_overlay_cannot_change_codex_digest() {
+		let ctx = Ctx::new();
+		let digest = "a".repeat(64);
+		ctx.exec(&format!("sv_delegated_codex_digest {digest}"), Source::Console)
+			.unwrap();
+		assert_eq!(SV_DELEGATED_CODEX_DIGEST.get(&ctx).as_str(), digest);
+
+		let evil = "b".repeat(64);
+		let err = ctx
+			.exec(
+				&format!("sv_delegated_codex_digest {evil}"),
+				Source::Project(Str::new_static("config.cfg")),
+			)
+			.unwrap_err();
+		assert!(
+			matches!(err, ConError::ProjectVarDenied { .. }),
+			"expected ProjectVarDenied, got {err:?}"
+		);
+		assert_eq!(SV_DELEGATED_CODEX_DIGEST.get(&ctx).as_str(), digest);
+	}
+
 	// -----------------------------------------------------------------------
 	// Registry
 	// -----------------------------------------------------------------------
 
 	#[test]
-	fn registry_registers_codex() {
+	fn registry_does_not_register_codex_by_default() {
 		let ctx = Ctx::new();
 		let registry = ExecutorRegistry::from_ctx(&ctx);
 		let codex_id = CodexExecutor::executor_id();
-		assert!(registry.get(&codex_id).is_some(), "codex not found in registry");
+		assert!(registry.get(&codex_id).is_none(), "codex must not register without a digest");
 	}
 
 	#[test]
@@ -1051,7 +1188,10 @@ mod tests {
 	#[tokio::test]
 	async fn a_codex_program_that_is_an_interpreter_is_refused_before_any_spawn() {
 		let ctx = Ctx::new();
+		let dummy_digest = "0".repeat(64);
 		ctx.exec("sv_delegated_codex_program /bin/sh", Source::Console)
+			.unwrap();
+		ctx.exec(&format!("sv_delegated_codex_digest {dummy_digest}"), Source::Console)
 			.unwrap();
 		let registry = ExecutorRegistry::from_ctx(&ctx);
 		let dir = tempdir().unwrap();
@@ -1081,7 +1221,10 @@ mod tests {
 	#[tokio::test]
 	async fn a_codex_program_that_is_not_on_the_path_fails_closed_as_missing() {
 		let ctx = Ctx::new();
+		let dummy_digest = "0".repeat(64);
 		ctx.exec("sv_delegated_codex_program omp-no-such-codex-binary", Source::Console)
+			.unwrap();
+		ctx.exec(&format!("sv_delegated_codex_digest {dummy_digest}"), Source::Console)
 			.unwrap();
 		let registry = ExecutorRegistry::from_ctx(&ctx);
 		let dir = tempdir().unwrap();
@@ -1103,6 +1246,231 @@ mod tests {
 			),
 			"{result:?}"
 		);
+	}
+
+	#[cfg(unix)]
+	mod codex_digest_pin_tests {
+		use std::{env, fs, os::unix::fs::PermissionsExt};
+
+		use super::*;
+
+		fn write_fake_codex(dir: &Path, tag: &str) -> (PathBuf, Hash32) {
+			let path = dir.join("codex");
+			let script = format!(
+				"#!/bin/sh\necho {tag} >> '{}'\necho 'codex-cli 0.160.0'\n",
+				dir.join("ran").display()
+			);
+			fs::write(&path, &script).expect("write fake codex");
+			fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake codex");
+			let digest = Hash32::sum(script.as_bytes());
+			(path, digest)
+		}
+
+		#[tokio::test]
+		async fn unset_digest_leaves_codex_unregistered_and_spawns_nothing() {
+			let dir = tempdir().unwrap();
+			let (path, _) = write_fake_codex(dir.path(), "unset");
+			let ctx = Ctx::new();
+			ctx.exec(&format!("sv_delegated_codex_program {}", path.display()), Source::Console)
+				.unwrap();
+
+			let registry = ExecutorRegistry::from_ctx(&ctx);
+			assert!(registry.get(&CodexExecutor::executor_id()).is_none());
+
+			let session_dir = tempdir().unwrap();
+			let mut session = session_in(&session_dir);
+			let err = run_delegated_prompt(
+				&registry,
+				&CodexExecutor::executor_id(),
+				&workdir(),
+				&Str::new_static("x"),
+				DenyAll,
+				&CancellationToken::new(),
+				&mut session,
+			)
+			.await
+			.expect_err("unset digest must refuse");
+			assert!(
+				matches!(err, DelegatedHostError::CodexDigestUnset { .. }),
+				"expected CodexDigestUnset, got {err:?}"
+			);
+			assert!(
+				err.to_string().contains("sv_delegated_codex_digest"),
+				"refusal must name sv_delegated_codex_digest: {err}"
+			);
+			assert!(!dir.path().join("ran").exists(), "unset digest must not spawn");
+		}
+
+		#[tokio::test]
+		async fn malformed_digest_is_refused_and_spawns_nothing() {
+			let dir = tempdir().unwrap();
+			let (path, _) = write_fake_codex(dir.path(), "malformed");
+			let uppercase = "a".repeat(63) + "A";
+			let prefixed = format!("sha256:{}", "a".repeat(64));
+
+			for bad in ["not-hex", "0123456789abcdef", uppercase.as_str(), prefixed.as_str()] {
+				let ctx = Ctx::new();
+				ctx.exec(&format!("sv_delegated_codex_program {}", path.display()), Source::Console)
+					.unwrap();
+				ctx.exec(&format!("sv_delegated_codex_digest {bad}"), Source::Console)
+					.unwrap();
+
+				let registry = ExecutorRegistry::from_ctx(&ctx);
+				assert!(registry.get(&CodexExecutor::executor_id()).is_none(), "{bad}");
+
+				let session_dir = tempdir().unwrap();
+				let mut session = session_in(&session_dir);
+				let err = run_delegated_prompt(
+					&registry,
+					&CodexExecutor::executor_id(),
+					&workdir(),
+					&Str::new_static("x"),
+					DenyAll,
+					&CancellationToken::new(),
+					&mut session,
+				)
+				.await
+				.expect_err("malformed digest must refuse");
+				assert!(
+					matches!(err, DelegatedHostError::CodexDigestMalformed { .. }),
+					"{bad}: expected CodexDigestMalformed, got {err:?}"
+				);
+				assert!(
+					err.to_string().contains("sv_delegated_codex_digest"),
+					"{bad}: refusal must name sv_delegated_codex_digest: {err}"
+				);
+				assert!(!dir.path().join("ran").exists(), "{bad}: must not spawn");
+			}
+		}
+
+		#[tokio::test]
+		async fn wrong_digest_is_refused_before_spawn() {
+			let dir = tempdir().unwrap();
+			let (path, actual_digest) = write_fake_codex(dir.path(), "wrong");
+			let wrong_digest = Hash32::new([0x11u8; 32]);
+			let ctx = Ctx::new();
+			ctx.exec(&format!("sv_delegated_codex_program {}", path.display()), Source::Console)
+				.unwrap();
+			ctx.exec(&format!("sv_delegated_codex_digest {wrong_digest}"), Source::Console)
+				.unwrap();
+
+			let registry = ExecutorRegistry::from_ctx(&ctx);
+			assert!(registry.get(&CodexExecutor::executor_id()).is_none());
+
+			let session_dir = tempdir().unwrap();
+			let mut session = session_in(&session_dir);
+			let err = run_delegated_prompt(
+				&registry,
+				&CodexExecutor::executor_id(),
+				&workdir(),
+				&Str::new_static("x"),
+				DenyAll,
+				&CancellationToken::new(),
+				&mut session,
+			)
+			.await
+			.expect_err("wrong digest must refuse");
+			assert!(
+				matches!(
+					err,
+					DelegatedHostError::Executor(ExecutorError::LaunchRefused {
+						reason: LaunchRefusal::DigestMismatch { expected, actual },
+						..
+					}) if expected == wrong_digest && actual == actual_digest
+				),
+				"expected DigestMismatch, got {err:?}"
+			);
+			let DelegatedHostError::Executor(inner) = &err else {
+				unreachable!("checked above");
+			};
+			let message = inner.to_string();
+			assert!(
+				message.contains(&wrong_digest.to_string()[..12]),
+				"missing expected 12 hex chars: {message}"
+			);
+			assert!(
+				message.contains(&actual_digest.to_string()[..12]),
+				"missing actual 12 hex chars: {message}"
+			);
+			assert!(!dir.path().join("ran").exists(), "wrong digest must not spawn");
+		}
+
+		#[tokio::test]
+		async fn matching_digest_registers_and_probes_codex() {
+			let dir = tempdir().unwrap();
+			let (path, digest) = write_fake_codex(dir.path(), "ok");
+			let ctx = Ctx::new();
+			ctx.exec(&format!("sv_delegated_codex_program {}", path.display()), Source::Console)
+				.unwrap();
+			ctx.exec(&format!("sv_delegated_codex_digest {digest}"), Source::Console)
+				.unwrap();
+
+			let registry = ExecutorRegistry::from_ctx(&ctx);
+			let Some(ExecutorKind::Codex(exec)) = registry.get(&CodexExecutor::executor_id()) else {
+				panic!("matching digest must register codex");
+			};
+			let report = exec.probe().await.expect("matching digest probes");
+			assert_eq!(report.version, CliVersion::new(0, 160, 0));
+			assert!(dir.path().join("ran").exists(), "approved codex must run during probe");
+		}
+
+		#[tokio::test]
+		async fn path_shadowing_with_original_digest_is_refused_before_spawn() {
+			let shadow_dir = tempdir().unwrap();
+			let real_dir = tempdir().unwrap();
+			let (_, shadow_digest) = write_fake_codex(shadow_dir.path(), "shadow");
+			let (_, real_digest) = write_fake_codex(real_dir.path(), "real");
+			assert_ne!(shadow_digest, real_digest);
+
+			let ctx = Ctx::new();
+			ctx.exec("sv_delegated_codex_program codex", Source::Console)
+				.unwrap();
+			ctx.exec(&format!("sv_delegated_codex_digest {real_digest}"), Source::Console)
+				.unwrap();
+
+			let search_path =
+				env::join_paths([shadow_dir.path(), real_dir.path()]).expect("join search path");
+			let registry = ExecutorRegistry::from_ctx_in(&ctx, Some(search_path.as_os_str()));
+			assert!(registry.get(&CodexExecutor::executor_id()).is_none());
+
+			let session_dir = tempdir().unwrap();
+			let mut session = session_in(&session_dir);
+			let err = run_delegated_prompt(
+				&registry,
+				&CodexExecutor::executor_id(),
+				&workdir(),
+				&Str::new_static("x"),
+				DenyAll,
+				&CancellationToken::new(),
+				&mut session,
+			)
+			.await
+			.expect_err("shadowed codex must refuse");
+			assert!(
+				matches!(
+					err,
+					DelegatedHostError::Executor(ExecutorError::LaunchRefused {
+						reason: LaunchRefusal::DigestMismatch { expected, actual },
+						..
+					}) if expected == real_digest && actual == shadow_digest
+				),
+				"expected DigestMismatch, got {err:?}"
+			);
+			let DelegatedHostError::Executor(inner) = &err else {
+				unreachable!("checked above");
+			};
+			let message = inner.to_string();
+			assert!(
+				message.contains(&real_digest.to_string()[..12]),
+				"missing expected 12 hex chars: {message}"
+			);
+			assert!(
+				message.contains(&shadow_digest.to_string()[..12]),
+				"missing actual 12 hex chars: {message}"
+			);
+			assert!(!shadow_dir.path().join("ran").exists(), "shadowed binary must not spawn");
+			assert!(!real_dir.path().join("ran").exists(), "real binary must not spawn");
+		}
 	}
 
 	#[tokio::test]
