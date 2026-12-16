@@ -23,7 +23,7 @@ impl ImageDigest {
 	///
 	/// # Errors
 	///
-	/// Returns an ImageDigestError for any other spelling.
+	/// Returns an `ImageDigestError` for any other spelling.
 	pub fn parse(text: &str) -> Result<Self, ImageDigestError> {
 		let hex = text
 			.strip_prefix(Self::PREFIX)
@@ -45,8 +45,8 @@ impl ImageDigest {
 	///
 	/// # Errors
 	///
-	/// Returns NotPinned when the reference has no "@", and the parse errors for
-	/// a bad digest.
+	/// Returns `NotPinned` when the reference has no "@", and the parse errors
+	/// for a bad digest.
 	pub fn from_reference(reference: &str) -> Result<Self, ImageDigestError> {
 		let (_, digest) = reference
 			.rsplit_once('@')
@@ -67,7 +67,7 @@ impl std::fmt::Display for ImageDigest {
 	}
 }
 
-/// Why text is not an ImageDigest.
+/// Why text is not an `ImageDigest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ImageDigestError {
 	/// The image reference has no "@<digest>" part.
