@@ -20,5 +20,8 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, unix))]
+mod launch_tests;
+
 pub use executor::{CODEX_VERSIONS, CodexExecutor, MAX_FRAME_BYTES};
 pub use session::CodexSession;

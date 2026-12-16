@@ -62,7 +62,10 @@ use omp_agent::delegated::{
 use omp_con::Ctx;
 use omp_core::{Hash32, Str};
 use omp_dom::{Handle, KnownTag, PropId, Sid, Tag};
-use omp_envd::{acp_client::AcpExecutor, codex_app_server::CodexExecutor};
+use omp_envd::{
+	acp_client::{AcpExecutor, ApprovedProgram},
+	codex_app_server::CodexExecutor,
+};
 use omp_journal::data::TurnReceipt;
 use omp_session::{Session, SessionError};
 use thiserror::Error;
@@ -167,8 +170,12 @@ impl ExecutorRegistry {
 	#[must_use]
 	pub fn from_ctx(ctx: &Ctx) -> Self {
 		let profile = codex_profile(ctx);
-		let mut executors =
-			vec![ExecutorKind::Native, ExecutorKind::Codex(CodexExecutor::new(profile.program))];
+		let mut executors = vec![
+			ExecutorKind::Native,
+			ExecutorKind::Codex(
+				CodexExecutor::new().with_launch(ApprovedProgram::approve(&profile.program)),
+			),
+		];
 		executors.extend(
 			crate::delegated_acp::enabled_executors(ctx)
 				.into_iter()
@@ -664,9 +671,9 @@ mod tests {
 
 	use omp_agent::delegated::{
 		ApprovalPosture, Capabilities, CliVersion, DelegatedEvent, DelegatedPolicy, DelegatedPrompt,
-		DenyAll, ExecutionMode, ExecutorError, ExecutorId, Feature, FeatureSet, LifecycleEvent,
-		NetworkPosture, PromptRole, PromptSection, SandboxPosture, SessionRequest, TurnEnd, TurnId,
-		TurnInput, TurnLimits, UnknownAuth, VersionRange,
+		DenyAll, ExecutionMode, ExecutorError, ExecutorId, Feature, FeatureSet, LaunchRefusal,
+		LifecycleEvent, NetworkPosture, PromptRole, PromptSection, SandboxPosture, SessionRequest,
+		TurnEnd, TurnId, TurnInput, TurnLimits, UnknownAuth, VersionRange,
 		mock::{MockExecutor, Step},
 	};
 	use omp_con::{ConError, Ctx, Source};
@@ -1039,6 +1046,63 @@ mod tests {
 		)
 		.await;
 		assert!(matches!(result, Err(DelegatedHostError::PolicyNotEnforced { .. })), "{result:?}");
+	}
+
+	#[tokio::test]
+	async fn a_codex_program_that_is_an_interpreter_is_refused_before_any_spawn() {
+		let ctx = Ctx::new();
+		ctx.exec("sv_delegated_codex_program /bin/sh", Source::Console)
+			.unwrap();
+		let registry = ExecutorRegistry::from_ctx(&ctx);
+		let dir = tempdir().unwrap();
+		let mut session = session_in(&dir);
+		let result = run_delegated_prompt(
+			&registry,
+			&CodexExecutor::executor_id(),
+			&workdir(),
+			&Str::new_static("x"),
+			DenyAll,
+			&CancellationToken::new(),
+			&mut session,
+		)
+		.await;
+		assert!(
+			matches!(
+				result,
+				Err(DelegatedHostError::Executor(ExecutorError::LaunchRefused {
+					reason: LaunchRefusal::Interpreter,
+					..
+				}))
+			),
+			"{result:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_codex_program_that_is_not_on_the_path_fails_closed_as_missing() {
+		let ctx = Ctx::new();
+		ctx.exec("sv_delegated_codex_program omp-no-such-codex-binary", Source::Console)
+			.unwrap();
+		let registry = ExecutorRegistry::from_ctx(&ctx);
+		let dir = tempdir().unwrap();
+		let mut session = session_in(&dir);
+		let result = run_delegated_prompt(
+			&registry,
+			&CodexExecutor::executor_id(),
+			&workdir(),
+			&Str::new_static("x"),
+			DenyAll,
+			&CancellationToken::new(),
+			&mut session,
+		)
+		.await;
+		assert!(
+			matches!(
+				result,
+				Err(DelegatedHostError::Executor(ExecutorError::ExecutableMissing { .. }))
+			),
+			"{result:?}"
+		);
 	}
 
 	#[tokio::test]

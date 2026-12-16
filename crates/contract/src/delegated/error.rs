@@ -33,6 +33,8 @@ pub enum LaunchRefusal {
 	DigestChanged,
 	/// The file could not be read to check it.
 	Unreadable,
+	/// No operator approval was attached, so the launch gate refuses to spawn.
+	Unapproved,
 }
 
 /// Why one frame of the CLI's output could not be decoded.

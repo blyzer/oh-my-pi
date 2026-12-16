@@ -1,5 +1,6 @@
-//! Launch-program controls for an ACP agent (ADR 0043; owner decisions Q10 and
-//! Q15, 2026-11-16).
+//! Launch-program controls for a delegated CLI (ADR 0043; owner decisions Q10
+//! and Q15, 2026-11-16). The ACP executor and the Codex executor both take this
+//! approval before they spawn.
 //!
 //! The operator names a program once, in an archive-only convar. This module
 //! turns that name into one approved file:

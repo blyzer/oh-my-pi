@@ -9,15 +9,19 @@
 //!   whatever the operator names; this module never reads, copies or names any
 //!   Codex configuration or credential path, and the contract gives it no way
 //!   to receive one (the CLI finds its own login through `HOME`);
+//! - the program is spawned only from an approved file: the launch gate shared
+//!   with the ACP executor (`crate::acp_client::launch`) pins its digest and
+//!   refuses an unapproved program, an interpreter, or a changed file before
+//!   anything is spawned;
 //! - the transport is stdio only: OMP owns the process, never attaches to a
 //!   shared daemon or socket;
 //! - process isolation and teardown come from [`ChildTree`].
 
-use std::{ffi::OsString, process::Stdio, time::Duration};
+use std::{ffi::OsStr, process::Stdio, time::Duration};
 
 use omp_contract::delegated::{
 	AuthStatus, Capabilities, CliVersion, DelegatedExecutor, ExecutorError, ExecutorId, Feature,
-	FeatureSet, ProbeReport, SessionInfo, SessionRequest, VersionRange,
+	FeatureSet, LaunchRefusal, ProbeReport, SessionInfo, SessionRequest, VersionRange,
 };
 use tokio::{process::Command, time::timeout};
 
@@ -25,7 +29,11 @@ use super::{
 	policy::supported_policies,
 	session::{CodexSession, SessionConfig, Transport, parse_version},
 };
-use crate::{child_env::ChildEnv, child_tree::ChildTree};
+use crate::{
+	acp_client::{ApprovedProgram, LaunchFault},
+	child_env::ChildEnv,
+	child_tree::ChildTree,
+};
 
 /// Largest inbound line accepted. Item payloads with command output can be
 /// large; this bounds memory, not usefulness.
@@ -44,28 +52,43 @@ pub const CODEX_VERSIONS: VersionRange = VersionRange {
 };
 
 /// Executor for the Codex CLI.
+///
+/// The CLI runs only from an operator approval (see [`ApprovedProgram`]), the
+/// same gate the ACP executor takes. Until one is attached, every probe and
+/// open refuses with [`LaunchRefusal::Unapproved`] and spawns nothing.
 pub struct CodexExecutor {
-	caps:    Capabilities,
-	program: OsString,
-	cfg:     SessionConfig,
-	env:     ChildEnv,
+	caps:   Capabilities,
+	cfg:    SessionConfig,
+	env:    ChildEnv,
+	launch: Result<ApprovedProgram, LaunchFault>,
 }
 
 impl CodexExecutor {
-	/// An executor that runs `program` (normally `codex`).
+	/// An executor with no launch approval. It refuses every probe and open
+	/// until [`Self::with_launch`] attaches one.
 	#[must_use]
-	pub fn new(program: impl Into<OsString>) -> Self {
+	pub fn new() -> Self {
 		Self {
-			caps:    capabilities(),
-			program: program.into(),
-			cfg:     SessionConfig {
+			caps:   capabilities(),
+			cfg:    SessionConfig {
 				max_frame_bytes:   MAX_FRAME_BYTES,
 				terminate_grace:   TERMINATE_GRACE,
 				handshake_timeout: HANDSHAKE_TIMEOUT,
 				versions:          CODEX_VERSIONS,
 			},
-			env:     ChildEnv::ambient(),
+			env:    ChildEnv::ambient(),
+			launch: Err(LaunchFault::Refused(LaunchRefusal::Unapproved)),
 		}
+	}
+
+	/// Gates the launch on an operator approval, normally
+	/// `ApprovedProgram::approve(&program)`. A program refused or missing at
+	/// approval fails `probe` and `open` with the matching error and is never
+	/// spawned.
+	#[must_use]
+	pub fn with_launch(mut self, launch: Result<ApprovedProgram, LaunchFault>) -> Self {
+		self.launch = launch;
+		self
 	}
 
 	/// Overrides how long the opening exchange may take.
@@ -92,11 +115,41 @@ impl CodexExecutor {
 		ExecutorError::ExecutableMissing { executor: Self::executor_id() }
 	}
 
-	fn command(&self) -> Command {
-		let mut command = Command::new(&self.program);
+	/// The program to spawn, after the launch gate. The approved file is hashed
+	/// again first; a changed or removed file is refused before anything spawns.
+	async fn launch_program(&self) -> Result<&OsStr, ExecutorError> {
+		let approved = self
+			.launch
+			.as_ref()
+			.map_err(|fault| Self::launch_error(*fault))?;
+		match approved.verify().await {
+			Ok(()) => Ok(approved.path().as_os_str()),
+			Err(fault) => Err(Self::launch_error(fault)),
+		}
+	}
+
+	const fn launch_error(fault: LaunchFault) -> ExecutorError {
+		match fault {
+			LaunchFault::Missing => Self::missing(),
+			LaunchFault::Refused(reason) => {
+				ExecutorError::LaunchRefused { executor: Self::executor_id(), reason }
+			},
+		}
+	}
+
+	fn command(&self, program: &OsStr) -> Command {
+		let mut command = Command::new(program);
 		command.stdin(Stdio::piped());
 		self.env.apply_tokio(&mut command);
 		command
+	}
+}
+
+/// An unapproved executor: the same fail-closed value as
+/// [`CodexExecutor::new`].
+impl Default for CodexExecutor {
+	fn default() -> Self {
+		Self::new()
 	}
 }
 
@@ -122,7 +175,8 @@ impl DelegatedExecutor for CodexExecutor {
 	}
 
 	async fn probe(&self) -> Result<ProbeReport, ExecutorError> {
-		let mut command = self.command();
+		let program = self.launch_program().await?;
+		let mut command = self.command(program);
 		command
 			.arg("--version")
 			.stdin(Stdio::null())
@@ -148,7 +202,8 @@ impl DelegatedExecutor for CodexExecutor {
 		&'a self,
 		request: &'a SessionRequest,
 	) -> Result<(Self::Session, SessionInfo), ExecutorError> {
-		let mut command = self.command();
+		let program = self.launch_program().await?;
+		let mut command = self.command(program);
 		command
 			.args(["app-server", "--listen", "stdio://"])
 			.current_dir(&request.workdir);

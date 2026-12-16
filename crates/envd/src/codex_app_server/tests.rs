@@ -517,7 +517,9 @@ fn versions_parse_strictly() {
 
 #[tokio::test]
 async fn a_missing_executable_is_typed() {
-	let exec = CodexExecutor::new("/nonexistent/omp-codex-adapter-test");
+	let exec = CodexExecutor::new().with_launch(crate::acp_client::ApprovedProgram::approve(
+		std::ffi::OsStr::new("/nonexistent/omp-codex-adapter-test"),
+	));
 	assert!(matches!(
 		fail(exec.probe().await),
 		ExecutorError::ExecutableMissing { ref executor } if executor.as_str() == "codex-app-server"
