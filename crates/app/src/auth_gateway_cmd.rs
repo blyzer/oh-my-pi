@@ -38,8 +38,12 @@ pub enum AuthGatewayError {
 	#[error(transparent)]
 	Listener(#[from] PolicyError),
 	/// A TLS file named by a flag cannot be read. The path is not echoed.
-	#[error("--{0} file is unreadable")]
-	TlsFileUnreadable(&'static str),
+	#[error("--{flag} file is unreadable")]
+	TlsFileUnreadable {
+		flag:   &'static str,
+		#[source]
+		source: std::io::Error,
+	},
 }
 
 /// TLS material for `serve`, or `None` for plaintext on loopback.
@@ -70,7 +74,8 @@ fn check_tls_files(tls: Option<&TlsConfig>) -> Result<(), AuthGatewayError> {
 	];
 	for (flag, path) in files {
 		if let Some(path) = path {
-			fs::File::open(path).map_err(|_| AuthGatewayError::TlsFileUnreadable(flag))?;
+			fs::File::open(path)
+				.map_err(|source| AuthGatewayError::TlsFileUnreadable { flag, source })?;
 		}
 	}
 	Ok(())
