@@ -80,9 +80,10 @@ static LOOKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// egress. The extension never holds it.
 #[derive(Clone)]
 pub struct RecoveryPlacement {
-	accounts:    Arc<dyn PlacementAccounts>,
-	credentials: Arc<dyn omp_envd::forge_url::CredentialAuthority>,
-	client:      Option<omp_http::Client>,
+	accounts:        Arc<dyn PlacementAccounts>,
+	credentials:     Arc<dyn omp_envd::forge_url::CredentialAuthority>,
+	client:          Option<omp_http::Client>,
+	host_executable: Option<PathBuf>,
 }
 
 impl RecoveryPlacement {
@@ -92,13 +93,24 @@ impl RecoveryPlacement {
 		accounts: Arc<dyn PlacementAccounts>,
 		credentials: Arc<dyn omp_envd::forge_url::CredentialAuthority>,
 	) -> Self {
-		Self { accounts, credentials, client: None }
+		Self { accounts, credentials, client: None, host_executable: None }
 	}
 
 	/// Sends placed requests through `client` instead of the host's own.
 	#[must_use]
 	pub fn with_client(mut self, client: omp_http::Client) -> Self {
 		self.client = Some(client);
+		self
+	}
+
+	/// Runs the composed extension's host from `executable` instead of the
+	/// current executable.
+	///
+	/// A test process is not the `omp` binary that hosts extension workers, so
+	/// it names one. Production leaves this unset.
+	#[must_use]
+	pub fn with_host_executable(mut self, executable: PathBuf) -> Self {
+		self.host_executable = Some(executable);
 		self
 	}
 
@@ -366,9 +378,14 @@ impl ResumeConnection {
 	) -> Result<Self, RemoteError> {
 		settings.require_accepted()?;
 		let composed = match (recovery_operation(&ctx)?, placement) {
-			(Some(operation), Some(placement)) => {
-				compose_lookup(&ctx, root, data_dir, &operation).map(|composed| (composed, placement))
-			},
+			(Some(operation), Some(placement)) => compose_lookup(&ctx, root, data_dir, &operation)
+				.map(|mut composed| {
+					composed
+						.spec
+						.host_executable
+						.clone_from(&placement.host_executable);
+					(composed, placement)
+				}),
 			_ => None,
 		};
 		let extensions: Vec<ExtHostSpec> = composed
@@ -387,6 +404,16 @@ impl ResumeConnection {
 			}
 		}
 		Ok(connection)
+	}
+
+	/// The project Environment composed for a recovery lookup, if any.
+	///
+	/// `None` when nothing was composed: the setting is empty, the workspace is
+	/// untrusted, or no single extension holds a covering grant. Acceptance
+	/// tests use it to prove that no extension host was started.
+	#[must_use]
+	pub const fn environment(&self) -> Option<&omp_envd::ProjectEnvironment> {
+		self.environment.as_ref()
 	}
 }
 
