@@ -1,0 +1,200 @@
+# 0085. G3 credential containment: what a remote execution backend may see, and how its credential is scoped, placed and revoked
+
+Status: accepted by the owner 2026-12-15 (relayed by the agent from an owner form, not quoted), with all five recommended answers to Q1 to Q5 (see Owner answers). Written to satisfy ADR 0047 condition C1, which the owner accepted on 2026-12-07 and which asks for exactly this record. Acceptance decides G3; it does not satisfy C1, which stays OPEN until G3-S1 to S3 are observed passing and G3-S4 is recorded (Implementation gate). It authorises the slices named there and no other code change. Read at `7282c4f638` (branch `docs/adr-ledger-1215`); nothing was built or run for this draft.
+Date: 2026-12-15
+Area: runtime
+
+## Context
+
+ADR 0047 gate G3 is "credential containment". Condition C1 says it "is decided in its own record before any remote backend is composed". The owner accepted C1 on 2026-12-07 (relayed by the agent, not quoted; 0047 Owner answer 2026-12-07) and ruled that the delegated backend and the extensions routes are to be built. The 0047 Acceptance table still reads `G3 OPEN: No G3 record exists` and `C1 OPEN: The G3 record`. ADR 0075's credential record does not count toward C1 (0047 References; 0075 Context, last bullet), because it covers extension HTTP egress only.
+
+### What the code does today (read at `7282c4f638`, not run)
+
+Two composition paths exist. Both are built inside `crates/driver/src/exec_composer.rs`.
+
+- **Path A, generic REAPI.** `ExecutionSettings::credential` (`exec_composer.rs:711`) resolves an operator source: `env:NAME` read from the driver process (`:733-739`), or a `!command` run through `CommandCredentials` in the project Environment (`:725`). The value is wrapped in `Credential` (`crates/exec-reapi/src/profile.rs:15-38`): wiped on drop, redacted in `Debug`, no `Display` or serde. It is written only to the profile's metadata header, marked sensitive (`crates/exec-reapi/src/execute.rs:297-305`). Server error text has the value replaced by `[REDACTED]` (`execute.rs:1159-1164`). The endpoint must be `grpcs://`; plaintext is accepted only to a loopback address (`crates/exec-reapi/src/endpoint.rs:74-75,136`).
+- **Path B, delegated extension.** For a profile that names an admitted `exec_<family>` delegate, `needs_operator_credential` is false (`exec_composer.rs:663`) and `connect` composes `DelegatedBackend` with no credential (`:843-852`). `start` sends `steps` and `env` only (`crates/driver/src/delegated_backend.rs:267-300`). The extension asks for placement by provider id (`extensions/buildbuddy/src/omp_buildbuddy/client.py:84-90`). The host places the header at egress under a grant, one enabled stored account per provider, with an audit row written before the send (`crates/envd/src/placement.rs:33-105`, `crates/envd/src/http_egress.rs:151`, `crates/driver/src/placement_credentials.rs`). ADR 0075 D1 to D13 govern that hop.
+- **The barrier.** `sv_exec_accepted` (`exec_composer.rs:99`, default false, user scope) is checked by `require_accepted` (`:632`) at `credential` (`:717`), `connect` (`:843`), `connect_config` (`:866`), `ResumeConnection::open` (`:953`), `adw/remote.rs:131` and `crates/driver/src/remote_build.rs:213`. It is operator self-attestation. Code cannot check A0 or this record (0047, Gate enforcement and Slice B).
+- **The action.** The `CargoJust` plan has an empty env (`crates/exec/src/cargo_just.rs:168`). Capture applies `DEFAULT_UPLOAD_DENY` (`crates/exec/src/deny.rs:16`) and refuses a tracked file that matches (ADR 0040 Part D.2). `.git` is never uploaded, so a `bb login` key in `.git/config` stays local.
+- **Resume.** `DelegatedBackend` declares `ResumeSupport::Unsupported` and `CancelSupport::None` (`delegated_backend.rs:166-178`). `ResumeConnection::open` refuses a `remote-delegated` handle (`exec_composer.rs:954-956`). Only the REAPI path resumes, and `omp jobs attach` re-resolves the operator credential (`crates/app/src/jobs_cmd.rs:84-105`).
+
+### Gaps this record must decide, not assume
+
+1. **The envd daemon inherits the driver's environment.** The Slice C fix scrubbed extension workers only (0047, Fixed 2026-12-07). The daemon spawn is a plain `Command::new` that sets or removes `OMP_PROFILE` and clears nothing (`crates/envd/src/lib.rs:2496-2527`). A `!command` credential source runs through that daemon's Environment.
+2. **Returned logs are not redacted by the producer.** `run_remote` pushes remote stdout and stderr into the phase feedback verbatim (`crates/driver/src/adw/remote.rs`, the `Settled(Ok(..))` arm). No redaction call appears in `adw/remote.rs`, `remote_build.rs`, `delegated_backend.rs` or `crates/agent/src/jobs.rs` (grep). ADR 0040 Part H.3 says redaction happens at presentation. Whether anything redacts text that goes back to the model is UNVERIFIED.
+3. **The BuildBuddy Run API runner holds a key.** ADR 0040 (`:363-370`, source-read, not run) records that the hosted runner receives `BUILDBUDDY_API_KEY=<key>` and a GitHub App token as environment overrides, passed to every step, with `external` networking. Whether that key is the caller's own key or one BuildBuddy derives is UNVERIFIED. If it is the caller's, no host-side rule can contain it on this path.
+4. **Grants are read at admission.** `credential_grants` reach a host through native discovery (`crates/driver/src/discovery/native.rs:732-843`). `omp ext grant <id> --credential <provider> --revoke` rewrites `grants.toml` (`crates/app/src/ext_cli/credential.rs:117-121`). Whether a live session stops placing before the host restarts is UNVERIFIED.
+5. **The marker is read once.** `accepted` is a field of the settings snapshot (`exec_composer.rs:395,621`). Setting it false does not stop a backend that is already composed.
+6. **Trust classes are a table, not code.** ADR 0047 D7 names T1 to T5. No code reads a class.
+7. **No remote Environment has a credential authority** (ADR 0075 D8; `PlacementRefusal::NoAuthority`, `placement.rs:33-75`). The stored-account path has not been run live: the 2026-12-09 and 2026-12-10 runs bound `BUILDBUDDY_API_KEY` into a host-side stand-in (ADR 0081, S3 live run result).
+8. **The SSH backend is not composed.** No code outside `crates/exec-ssh` names `SshBackend` (grep).
+
+### What the provider's key is
+
+BuildBuddy org keys carry permission checkboxes ("Read-only key", "Executor key"). A personal key is capped by its owner's role. Snapshot reuse needs action-cache write (ADR 0040 `:281-286`; its line 341 cites `docs/remote-bazel.md:461-468` of the external BuildBuddy repository (not this repo) for snapshot reuse). omp does not mint these keys; the operator creates one in the provider's console. Whether a read-only key can complete a remote execution that uploads input blobs is UNVERIFIED and is decided by the live probe below, not by this text.
+
+## Decision
+
+The words "remote backend" mean the remote service, anything that runs on it for omp, and any extension that fronts it.
+
+- **D1. Scope.** This record covers path A and path B above, as composed by `exec_composer.rs`. It does not cover the SSH backend, hosted agent environments (ADR 0084 placement 4), or a network Environment (D9). Anything outside D1 is refused until an amendment names it.
+- **D2. A closed allow list.** A remote backend MAY receive exactly three things:
+  1. its one service credential, on the connection to its validated endpoint only;
+  2. the action: argv, an allowlisted env, and captured inputs after the deny rules and content scan (ADR 0040 Part D.2);
+  3. the non-secret destination identity (backend id, endpoint host, instance).
+
+  Anything not listed is refused.
+- **D3. What never leaves the host.** The following MUST NEVER be in an argument, env var, input file, return value, log, span, journal entry, handle, approval record or audit row of a remote backend or its extension:
+  - the plaintext of any credential other than the one in D2.1, and that credential's plaintext anywhere other than the one hop D4 names;
+  - inference-provider credentials, forge credentials (ADR 0039 D5: the gate holds them), and registry credentials (a private image needs its own record; ADR 0040 open question 3);
+  - the operator's shell environment, `credentials.db`, `<data>/ext/grants.toml`, the output of `omp token`, SSH keys and agent sockets, and mTLS key material (ADR 0040 Part F: "later");
+  - files the deny rules match, and any tracked file that matches (refused, not skipped).
+
+  A `!command` credential source resolves in an Environment on the operator's own machine. Against a network or SSH Environment it is refused (D9).
+- **D4. One hop per path.**
+  - Path A: the host resolves the credential, holds it as `Credential`, and writes it only to gRPC metadata over TLS. Plaintext transport is loopback-only and exists for fake-server tests.
+  - Path B: the host NEVER resolves the operator credential for a delegated profile. The extension names the provider. The host's egress attaches the header under a grant, per ADR 0075 D1 to D6 and D10. A refusal is typed and sends nothing.
+  - A third path is refused. Every composition site MUST live in `exec_composer.rs` and MUST call `require_accepted` first.
+- **D5. The action env is an allowlist.** The env of a remote action, and the `env` map a delegate receives, is built by the adapter and the toolchain profile. It is NEVER built by inheriting the driver's environment (ADR 0040 Part H.2; audit F11). Today it is `PATH` and `CARGO_TARGET_DIR` at most.
+- **D6. Scope, minting, storage.**
+  1. The key is dedicated to omp: its own organization or key, never the key CI uses and never a personal Admin key.
+  2. It carries the least privilege that completes the recipe. Default: no action-cache write, with `sv_exec_remote_cache = off`. An action-cache-write key needs a warm-state backend and its own owner decision. An executor key is NEVER held by the omp client.
+  3. omp does not mint the key. The operator creates it at the provider and enters it through the credential store's existing write path. It is NEVER written to cfg, argv, a project file or an extension manifest.
+  4. Path B reads a stored account only. With zero or several enabled accounts nothing is chosen on the extension's behalf (`placement_credentials.rs`; owner ratified 2026-12-02).
+  5. Path A accepts `!command` and a stored account. `env:NAME` stays accepted as the operator's explicit form and is the weaker source: it is read from the driver's own process environment (`exec_composer.rs:735`), which the envd daemon also inherits (Context gap 1).
+  6. The lease is taken per request. No extension caches it.
+- **D7. A runner-exposed path is recorded, not hidden.** A path is runner-exposed when remote code can read the key it used. The BuildBuddy Run API is treated as runner-exposed until probe LP1 shows otherwise (Context gap 3). On a runner-exposed path:
+  1. the key MUST satisfy D6.1 and D6.2, and MUST be revoked and re-created after any trial run;
+  2. the exact key value MUST be redacted by the host from every log frame returned to the model (test N4), as defense in depth, not as containment;
+  3. the approval text for an agent-started run MUST say that the key is readable by the code that runs;
+  4. it serves only code the operator would hand the key to. ADR 0047 trust classes T2, T3 and T5 are not served. No code enforces classes today, so this is an operator attestation made by setting `sv_exec_accepted`. A class source is a later record.
+- **D8. Revocation, in order of reach.**
+  1. At the provider: delete or disable the key. This is authoritative and the only layer that stops a holder outside the host. Its latency is UNVERIFIED (LP4 measures it).
+  2. In the host store: disable or remove the stored account. The next placed request is refused with zero requests sent (lease is per request).
+  3. In the grant record: `omp ext grant <id> --credential <provider> --revoke`. The grant is read at extension admission (`discovery/native.rs:732`), so it should take effect at the next admission (INFERENCE, not run). Live-session effect is UNVERIFIED (N8 decides and this record is amended to match).
+  4. The marker: `sv_exec_accepted = false` stops new composition and every `omp jobs attach`. It does not stop a composed backend (Context gap 5).
+  5. The policy: `sv_exec_policy = local-only` and no `--exec-policy`.
+
+  Work already accepted by the provider keeps running until it settles or `sv_exec_remote_timeout_ms` (default 30 minutes) passes. Handles and the journal hold no credential, so no journal rewrite is needed.
+- **D9. Remote Environments and other backends.** A network, SSH or otherwise remote Environment gets no credential authority and no credential. A placed request there fails closed (ADR 0075 D8). The key MUST NEVER cross an Environment wire. A relay design (ADR 0075 S0 note) needs its own amendment before a delegated backend is composed against such an Environment.
+- **D10. What acceptance does.** Accepting this record, with the evidence below observed, marks 0047 G3 and C1 DONE. Nothing else changes:
+  - `sv_exec_accepted` stays operator self-attestation, default false. This record sets it nowhere.
+  - Remote placement stays opt-in (C3, owner ruling 2026-12-06).
+  - C2 (ADR 0040 Gaps 1 to 4), A0 and G8 are not touched.
+  - **Condition for path A with `!command`:** the envd daemon spawn MUST NOT inherit the driver's environment, using the extension-worker allowlist (test N5); the owner answered Q3 by closing it now, so no residual is accepted. `!command` runs through that daemon's Environment (`exec_composer.rs:725`).
+
+## Alternatives considered
+
+| Alternative | Why not |
+| --- | --- |
+| Pass the key to the extension as an argument (PR #720). | Rejected by ADR 0075. The extension is untrusted code; plaintext in Python leaks through args, logs and tracebacks. |
+| Extend ADR 0075 to cover G3. | 0047 C1 asks for its own record, and 0075 covers HTTP egress placement only. |
+| Mint a short-lived scoped token per run. | Preferred if the provider offers one. None is used by omp today (`omp.creds` `mint_scoped` is inference-side). Recorded as the better future path; it would replace D6.3 and D8.1. |
+| Make `sv_exec_accepted` a code-checked record, for example a hash of this ADR. | Code cannot verify an owner act. A file the operator writes is the same attestation with more machinery. |
+| Refuse the Run API entirely until the runner holds a scoped token. | Safest, and a real option; the owner chose D7 instead (Q1). It leaves path B with nothing to run against today. |
+| Certificate or mTLS auth instead of an API key (ADR 0040 Part F, BuildBuddy `rbe-setup.md:178`). | A key file on the host is a different containment problem. Later, by amendment. |
+| Forward the operator's environment or use `bb remote` (ADR 0040 Slice 0). | `bb remote` puts the key in the environment of every process the runner starts. It is the case D7 records, not a model to copy. |
+
+## Consequences
+
+- **Easier:** one list says what a remote backend may see, so a reviewer checks a diff against D2 and D3 rather than reading the whole flow. Every new composition site has a named place to live and a named check. Revocation has an order that an operator can run.
+- **Prohibited:**
+  - a credential reaching a remote backend by any hop D4 does not name;
+  - composing a remote backend outside `exec_composer.rs`, or without `require_accepted`;
+  - an inherited environment as an action env;
+  - the SSH backend and any network Environment, until amended;
+  - serving T2, T3 or T5 code through a runner-exposed path.
+- **Costs accepted:**
+  - On the Run API path the key may be readable by the code it runs (D7). The mitigations narrow the blast radius; they do not close it.
+  - Revoking a grant may not reach a live session (D8.3, UNVERIFIED).
+  - The marker stays self-attestation, so this record is evidence for the owner's acceptance and not a machine check.
+
+## Evidence for C1
+
+C1 counts as satisfied only when every row below is observed passing, on one recorded head, in a run (BuildBuddy Linux, `just remote-test-pkg` for `omp-driver`, `omp-envd`, `omp-exec-reapi`, `omp-ext`, plus `just check-extensions`; invocation ids recorded), and the owner has accepted this record. Reading a test is not a result. No row below was run for this draft.
+
+| Id | What it proves | Test or probe | State at `7282c4f638` |
+| --- | --- | --- | --- |
+| E1 | No remote composition, resume or tool call without the marker | `c1_defaults_to_unaccepted_and_the_snapshot_fixes_the_answer`, `the_refusal_names_the_unmet_gate`, `resume_refuses_every_handle_until_c1_is_accepted` (`crates/driver/src/exec_composer.rs:1327,1344,1353`) | exists |
+| E2 | A delegated handle and a foreign handle never resume through REAPI | `resume_refuses_a_delegated_handle_with_a_typed_error`, `resume_refuses_a_handle_for_another_backend_before_opening_anything` (`crates/driver/src/exec_composer.rs:1193,1217`); `delegated_backend_declares_no_resume` (`delegated_backend.rs:549`) | exists |
+| E3 | Path A keeps the value out of `Debug`, errors and plaintext transport | `a_credential_never_appears_in_debug_output`, `a_profile_holds_no_credential_so_debug_cannot_leak_one` (`crates/exec-reapi/src/profile.rs:201,209`); `credential_redaction_survives_server_error_conversion` (`execute.rs:1905`); `plaintext_is_allowed_only_to_loopback`, `paths_credentials_and_bad_ports_are_refused` (`crates/exec-reapi/src/endpoint.rs:159,190`) | exists |
+| E4 | Path B places only on a granted origin and operation, and fails closed | `crates/envd/src/placement_tests.rs`: `no_grant_means_no_send`, `placed_header_reaches_only_the_granted_host`, `same_host_other_port_receives_zero_requests`, `ungranted_redirect_hop_receives_zero_requests`, `caller_host_header_refused`, `placed_header_set_by_request_refused`, `non_https_refused`, `ungranted_operation_refused`, `remote_environment_refuses_placement`, `audit_failure_blocks_send`, `no_stored_credential_means_no_send`, `response_containing_placed_value_is_not_returned`, `plaintext_absent_from_logs_errors_and_traces`; `placement_credentials.rs`: `one_enabled_account_is_leased`, `no_enabled_account_means_no_stored_credential`, `several_enabled_accounts_are_not_guessed`; e2e `granted_extension_request_carries_the_host_placed_key`, `an_endpoint_the_extension_picks_outside_the_grant_receives_nothing` (`crates/e2e/tests/p9_credential_placement.rs:283,365`) | exists |
+| E5 | The extension holds no key and ignores one in its arguments | `extensions/buildbuddy/tests/test_devices.py`: `test_the_credential_is_placed_by_the_host_not_set_here`, `test_no_api_key_plumbing_remains`, `test_the_key_is_never_sent_to_a_refused_endpoint`, `test_the_request_names_the_provider_and_carries_no_key`, `test_start_run_succeeds_and_ignores_a_key_in_its_arguments` | exists |
+| E6 | Extension workers do not inherit the driver's environment | `trusted_host_does_not_inherit_the_drivers_environment`, `live_bubblewrap_host_does_not_inherit_the_drivers_environment` (`crates/envd/src/exthost/spawn.rs:1357,1374`) | exists |
+| N1 | Neither path puts a canary credential in the action or in delegate `start` args | `remote_action_and_start_args_carry_no_canary_credential` (driver; `env:` source with a canary; fake REAPI server and fake delegate) | to write |
+| N2 | The action env is an allowlist | `action_env_is_an_allowlist_not_the_drivers_environment` (driver, `prepare`, with `*_TOKEN=canary` in the process env) | to write |
+| N3 | The canary is in no sink over a full run (D3) | `canary_credential_is_absent_from_every_sink_over_a_full_run` (journal bytes, handle JSON, tracing capture, `placement-audit.jsonl`, returned feedback) | to write |
+| N4 | Returned logs are redacted of the exact value (D7.2) | `remote_logs_containing_the_credential_are_redacted_before_feedback` (`run_remote` and delegated `get_log`). If it fails, a production change is needed. | to write |
+| N5 | The envd daemon does not inherit the driver's environment (D10) | `envd_daemon_does_not_inherit_the_drivers_environment`, same pattern as `spawn.rs:1357` | to write |
+| N6 | No composition site outside `exec_composer.rs`, each behind `require_accepted` (D4) | `composition_sites_stay_in_exec_composer_behind_require_accepted`, a source drift guard; precedent `crates/ai/tests/adr0023_wiring_drift.rs`. Scans for `ReapiBackend::connect(`, `DelegatedBackend::new(`, `SshBackend`, `ExecuteConfig {`. | to write |
+| N7 | Disabling the stored account refuses the next request (D8.2) | `disabled_stored_account_refuses_the_next_placed_request` (one host, two requests, zero sent for the second) | to write |
+| N8 | What revoking a grant does in a live session (D8.3) | `revoked_grant_stops_placement_in_a_live_session`, or a test that pins "next admission" and an amendment that says so | to write |
+| LP1 | Whether the runner holds the caller's key (Context gap 3) | One Run API job prints a SHA-256 of `$BUILDBUDDY_API_KEY`; the host compares it to the SHA-256 of its own key. The value is never printed. | authorised by Q5 (spend cap USD 5), not run |
+| LP2 | The stored-account path works end to end | One passing job with the key from a stored `buildbuddy` account, no host stand-in; placement audit rows; the key absent from the log | authorised by Q5 (spend cap USD 5), not run |
+| LP3 | The data directory holds the key only in the encrypted store | Before deleting the key: scan `<data>/` and the session journal for the key's bytes; only `credentials.db` may differ, and it holds no plaintext | authorised by Q5 (spend cap USD 5), not run |
+| LP4 | The revoke drill works | Delete the key at the provider; the next job fails with a typed auth error and no value; then remove the account and the grant; record each step and its latency | authorised by Q5 (spend cap USD 5), not run |
+
+## Owner answers (2026-12-15)
+
+Relayed by the agent from an owner form, not quoted. The owner accepted this ADR and took all five recommendations exactly as written.
+
+1. **Q1. The Run API.** Accepted under D7 (dedicated key, redaction, approval text, operator attestation). LP1 still decides whether D7 is needed at all.
+2. **Q2. `env:NAME`.** Kept as a source for path A, as the weaker source (D6.5).
+3. **Q3. The envd daemon spawn** (`crates/envd/src/lib.rs:2496`). Closed now as a G3 condition, with the extension-worker allowlist (N5). It is not an accepted residual. 0047's "Fixed 2026-12-07" bullet still records the spawn as open until N5 lands.
+4. **Q4. Rotation.** An operator rule: a key lives at most 90 days, and is rotated after any trial or exposure. Code enforces none of it.
+5. **Q5. Live probes.** LP1 to LP4 are authorised as one run, with the other pending live proofs, under the 2026-12-07 authorisation, with a spend cap of USD 5 and a key created for the run and deleted after.
+
+## Implementation gate
+
+This record is accepted (2026-12-15). The slices run in this order:
+
+- **G3-S1, tests only.** N1, N2, N6. No production change. Independent.
+- **G3-S2, tests only.** N3, N7, N8. N8 may amend D8.3.
+- **G3-S3, production changes the tests may demand.** N4 (log redaction) and N5 (daemon spawn). Q3 closes the daemon spawn now, so N5 needs no further scheduling decision.
+- **G3-S4, live.** LP1 to LP4 as one run under Q5 (spend cap USD 5; a key created for the run and deleted after).
+
+On S1 to S3 observed passing and S4 recorded, the owner marks 0047 G3 and C1 DONE in the Acceptance table. Until then `sv_exec_accepted` stays a local developer override and nothing in code or docs may call it evidence of C1 (0047, Local developer override).
+
+## Status in omp
+
+Status: Not started. Accepted 2026-12-15; no slice has begun. This is the first G3 record. In code: E1 to E6 exist and were not run here; the marker gate is merged (PR #737). Not in code: N1 to N8 and LP1 to LP4. Open facts: the daemon environment, returned-log redaction, the Run API runner's key, live grant revocation, the live stored-account path, a remote Environment's authority. Gaps are marked UNVERIFIED where this draft read code and did not run it.
+
+## References
+
+- ADR 0047 (G3, C1, Gate enforcement, `sv_exec_accepted`, Slice B local developer override, Slice C environment finding and its 2026-12-07 fix).
+- ADR 0040 Part D.2, F, H and I; amendments 2026-11-05, 2026-11-11 (Gaps 1 to 4, D6) and 2026-11-25.
+- ADR 0075 D1 to D13 and S0 to S6; `docs/research/adr-0075-s0-remote-env-placement-transports.md`.
+- ADR 0078 (the per-process refresh owner; a stored account's lease comes from this stack).
+- ADR 0081 (the delegated route, S3 live runs 2026-12-09 and 2026-12-10, `ResumeSupport::Unsupported` decision).
+- ADR 0039 open question 10 (line 919: who holds the forge credentials), ADR 0084 placement 4 (hosted environments).
+- Code: `crates/driver/src/{exec_composer,delegated_backend,placement_credentials}.rs`, `crates/driver/src/adw/remote.rs`, `crates/driver/src/remote_build.rs`, `crates/exec-reapi/src/{profile,execute,endpoint}.rs`, `crates/exec/src/{cargo_just,deny}.rs`, `crates/envd/src/{placement,http_egress,lib}.rs`, `crates/envd/src/exthost/spawn.rs`, `crates/app/src/{jobs_cmd,ext_cli/credential}.rs`, `extensions/buildbuddy/`.
+- `docs/audits/remote-verification-trial.md`.
+
+## Follow-on work
+
+O8 and L16 were blocked on 0047's G3 record, which this ADR decides. Acceptance is necessary for each and sufficient for neither. Neither changes the default (owner ruling 2026-12-06).
+
+### O8: live kill-and-resume
+
+Needed once its S1 to S3 tests pass (0085 is accepted):
+
+1. The owner sets `sv_exec_accepted = true` in user cfg, after E1 to E6 and N1 to N3 and N6 are observed passing, and records it in 0047's Decision record. This ADR sets nothing.
+2. Use the REAPI path. Delegated resume is `Unsupported` (0081, 2026-12-07), so kill-and-resume runs only through `ResumeConnection::open` via `omp jobs attach` (`crates/app/src/jobs_cmd.rs:84-105`), which re-resolves the credential. N1 and N3 must cover that attach path.
+3. The owner settles ADR 0040 open questions 2 (uploading omp2 source to BuildBuddy Cloud) and 3 (image hosting). G3 does not settle them.
+4. A fresh owner authorisation names a spend cap, one runner, and a key created for the run in a dedicated organization. The 2026-12-07 authorisation covered the ADR 0081 S3 runs (2026-12-09, 2026-12-10); 0081 says a re-run needs a new one.
+5. The revoke drill runs after the run (LP4). The invocation id goes to `docs/audits/remote-verification-trial.md`.
+
+G3 does not give C2 (ADR 0040 Gaps 1 to 4 still need owner acceptance), a remote default, or `sv_exec_agent_runs` on by default.
+
+### L16: 0047 Phase 4 DelegatedBackend remainder
+
+The 0047 Phase 4 line in `docs/adr/TASKS.md` was stale and was rewritten to the list below on 2026-12-15. `DelegatedBackend` exists and is composed (`crates/driver/src/exec_composer.rs:847`), and two live runs passed through it (ADR 0081, 2026-12-09 and 2026-12-10). The remaining work follows 0085's rules:
+
+- **Delegated cancel fallback (steps 4 and 5).** It must not make the host resolve the operator credential (D4). A REAPI-side cancel needs an amendment naming a second credential hop. BuildBuddy's REST API has no cancel endpoint, so `exec_buildbuddy/cancel` returns unsupported (0081, 2026-12-10).
+- **`repo_pins` rewrite (step 6).** Pins carry image digests and ids only (D3). No G3 dependency.
+- **Stored-account live proof.** LP2. No `buildbuddy` account existed on 2026-12-07; the 2026-12-09 and 2026-12-10 runs used a host stand-in.
+- **Delegated resume.** Stays `Unsupported`. Changing it needs its own decision.
+- **Delegated backend against a remote Environment** (wanted now, owner 2026-12-07). D9 requires a relay amendment first. Until then `PlacementRefusal::NoAuthority` is the correct result.
+- **Agent-started delegate runs.** D7.3: the approval text names runner exposure.
+
+Ledger edits made with the acceptance (2026-12-15): the `TASKS.md` 0047 Phase 4 BLOCKED line is rewritten to the list above, and "a remote credential model" is dropped from 0047's "Still blocked" line. 0047's G3 and C1 stay OPEN in its Acceptance table and move to DONE only once S1 to S3 are observed and S4 is recorded.

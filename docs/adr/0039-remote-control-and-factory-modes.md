@@ -227,12 +227,12 @@ service SessionControl {
   - **TCP** → an enrolled device.
 - **Enrolment** is local-only (`admin` scope):
   1. `omp control pair --scopes … [--project <root> | --session <id>] [--expires 30d]` prints a
-     one-time 128-bit pairing code (5-minute TTL) and the listener's TLS certificate fingerprint.
+     one-time 128-bit pairing code (5-minute TTL) and the listener's host-key fingerprint. The listener owns an Ed25519 host key (the `DeviceKey` machinery, stored owner-only) and the device pins that key at enrolment, not the TLS certificate, so certificates may rotate (amended 2026-12-15, 0039-Q12a §4.2).
   2. `omp control enroll <host> <code>` on the device generates an Ed25519 key (`ring`) and sends
      the public key with an HMAC of the code over TLS.
   3. The host appends a grant to `<data>/control/devices.toml` through the atomic owner-only writer
      already used by `omp-ext` grants.
-- **Per connection:** a server nonce → the device signs `nonce ‖ TLS exporter ‖ host fingerprint`
+- **Per connection:** a server nonce → the device signs `"omp-device-auth-v1" ‖ binding_mode ‖ nonce ‖ host_key_id ‖ binding` (the binding mode is inside the signed bytes: `tls-exporter` binds the TLS exporter; `none` is for a co-located terminating proxy on a loopback listener only; amended 2026-12-15, 0039-Q12a §4.2)
   → the server mints an in-memory control token (default TTL 15 minutes, renewed by re-signing)
   bound to (device key id, scopes, session set).
 - An interceptor verifies the token (`omp_core::ct_eq`) and the revocation list on **every** call,
@@ -950,6 +950,31 @@ dissent reports: an EGM pass over all twelve questions against `origin/omp2` `fd
   a broker that serves credentials over an authenticated, TLS-protected listener (question 12). The
   K2 building block (`crates/driver/src/headless/kernel.rs` `gateway`) stays as is. The other
   questions keep their recorded answers or proposed defaults.
+- **6a. Answered: all six scoping decisions as recommended** (D1 to D6; evidence
+  `docs/research/adr-0039-q6a-auth-broker-scope.md`). Proxy-first handout, and v1's snapshot lease is not
+  ported. The operator plane is SSH-only, with no remote admin listener. `auth-broker.token` goes and
+  `auth-broker serve` becomes a deprecated alias of `omp serve` when R3b lands. K2 workers accept
+  `PLACEMENT_UNAVAILABLE` for now. The token table is digest-only with hot reload, a default lease TTL and
+  provider/model allow-lists. The legacy token keeps the full surface on loopback and is refused the operator
+  class off loopback. Slices: TASKS.md `0039-Q6a-S2` to `S10`; its S1 is `0039-Q12a-S4`. Nothing is built.
+- **10a. Answered: all four decisions as recommended** (evidence
+  `docs/research/adr-0039-q10a-forge-credential-grant.md`). A grant is bound to the head SHA, one grant per
+  effect. The ambient credential fallback is denied for gated phases. The gate auto-issues only for a push to
+  the run's own work branch and for PR create, after gates pass. The TTL is 5 minutes and a stale grant is
+  re-gated. Slices: TASKS.md `0039-Q10a-S1` to `S6`.
+- **10b. Answered: all five decisions as recommended** (evidence
+  `docs/research/adr-0039-q10b-push-pr-journal-and-compensation.md`). The gate holds the forge credentials and
+  the executor never does, including a delegated harness. One effect per phase (ADR 0051 R1 stands). Typed
+  intended-SHA and compensation records replace a free-text `Uncertain`. Compensation v1 is manual-only,
+  single repository, no auto-apply. Find-change-request-by-head stays an adapter query, not a `ForgeOp`.
+  Slices: TASKS.md `0039-Q10b-S1` to `S4`.
+- **12a. Answered: all recommendations as recommended** (evidence
+  `docs/research/adr-0039-q12a-tls-listener-and-device-challenge.md`). The TLS listener is an own
+  `tokio-rustls` acceptor in `omp-rpc` feeding `serve_with_incoming`, not tonic's `tls_config`, so the exporter
+  stays readable. The loopback check is hardened first, in a no-behaviour-change slice, and IPv4-mapped IPv6
+  loopback stays refused. Host identity in the device challenge is a pinned host key, not the TLS certificate
+  (§4.2); this amends A3 step 1 and the signed transcript above. The T1/T2/T3 topology text is not yet in A3.
+  Slices: TASKS.md `0039-Q12a-S1` to `S5`.
 
 ## References
 
