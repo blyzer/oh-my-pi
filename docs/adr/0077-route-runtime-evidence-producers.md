@@ -1,6 +1,6 @@
 # 0077. Route runtime evidence gets production producers; a circuit breaker is a health state
 
-Status: proposed (draft written by the gateway-capabilities research; owner answers of 2026-12-03 recorded below; not fully accepted, because the breaker (Decision 3) waits on its benchmark)
+Status: accepted in part 2026-12-16 on the owner's answers O1 and O2 (2026-12-03). Accepted: Decisions 1, 2 and 4 (O1 approves the evidence feed and the response observer; Decision 4 is a constraint the answers do not contradict). Proposed: Decision 3, the circuit breaker, until its benchmark (O2) shows the failure rate that justifies it.
 Date: 2026-11-28
 Area: inference
 
@@ -38,6 +38,10 @@ After N classified failures inside a window the next plan ranks the route below 
 **O1 (research OQ-02). Answered 2026-12-03: yes, wire the evidence feed.** Approve wiring the evidence feed (research open question OQ-02).
 
 **O2 (research OQ-11). Answered 2026-12-03: run the benchmark first.** Set the failure rate and window that justify a breaker (OQ-11). The breaker is implemented only if that benchmark shows repeated failures above the agreed rate, so this record is not fully accepted until then.
+
+## Status in omp
+
+**Status: Not started.** No commit on this branch that cites the record implements it (checked with `git log --grep` for 0077 and PRV-0). Decisions 1, 2 and 4 are accepted and unbuilt. Decision 3 waits on the benchmark in O2.
 
 ## References
 

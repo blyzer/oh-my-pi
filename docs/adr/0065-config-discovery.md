@@ -1,9 +1,9 @@
 # 0065. Discovery of Copilot instructions, `.github/instructions` rules, and an explicit import of `~/.ssh/config`
 
 
-> Line numbers in this ADR's `rules.rs:` references match `crates/driver/src/discovery/rules.rs` as of PR #985 (2026-12-12); the item name in backticks is authoritative if lines move.
+> Line numbers in this ADR's `rules.rs:` references are stale (re-checked 2026-12-16: the earlier claim that they match `crates/driver/src/discovery/rules.rs` as of PR #985 does not hold). The item name in backticks is authoritative. Current anchors: `ContextDepth` `:170`, `PROJECT_CONTEXT_SOURCES` `:216`, the depth-0 `ProjectRoot` branch `:277`, `resolver` `:628`, `RuleHeader` `:714`, `load_rule` `:864`, `RULE_SOURCES` `:1009`, `rules_in_dir` `:1238`.
 
-Status: Proposed 2026-11-14; review findings resolved (EGM not required for gap 7)
+Status: Proposed 2026-11-14; review findings resolved; an EGM review of the owner questions ran 2026-12-16 (not owner-approved), see 'Provisional answers'
 Date: 2026-11-13 (revised 2026-11-14)
 Area: runtime
 
@@ -181,6 +181,27 @@ A port draws from `upstream:packages/coding-agent/src/discovery/github.ts` (340 
 - **O7. `enabled: false` frontmatter.** Upstream drops such rules (`upstream:packages/coding-agent/src/discovery/helpers.ts:279`); no omp2 rule source does. Recommendation: decide for all sources in a separate change, not for GitHub alone.
 - **O8. `/etc/ssh/ssh_config` and `Match`.** Not read and not evaluated (D5, D6). Recommendation: keep; reconsider when the native client gains `ProxyJump`.
 
+## Provisional answers (2026-12-16)
+
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn any of them. This record stays `Proposed`, its STATUS.md row stays 'not owner-reviewed', and nothing here authorizes implementation. The earlier exemption of gap 7 from EGM review applied to the design; the owner questions were reviewed now.
+
+Passes: (1) viewpoint pass, six-thinking-hats by one scout agent (the skill body did not load, so the hats were applied from the method's names); (2) fresh-context pass, `egm-design` and `egm-zoom-out`, reading the draft and the source without this conversation. Three agents, about $1.5 on the agents' own meters.
+
+| Q | Provisional answer | Voices | Dissent |
+|---|---|---|---|
+| O1 | Keep D2: the Copilot file shadows `AGENTS.md` and `CLAUDE.md` at depth 0 (upstream parity), and add one typed `Warning` naming both paths when the winner shadows a lower-ranked file whose content differs. | 2 of 3 (design critic, hats) | Zoom-out: rank it last, so `AGENTS.md` and `CLAUDE.md` win and the Copilot file loads only when no other project context file exists at that depth. |
+| O2 | Accept the omp2 dialect for now. It is now known that `globset` defaults let `*` cross `/` (`globset::Glob::new`, `crates/agent/src/directors/stream_rules.rs:251-253`, second site `:396`) where Bun.Glob does not, so omp2 over-fires for a single-star `applyTo` on a rule that also has a `condition`. Replace UNVERIFIED with a pinning unit test in S2. | 2 of 3 (zoom-out, hats) | Design critic: land a prerequisite slice S0 compiling stream-rule globs with `literal_separator(true)`, which other repo code does deliberately (`crates/envd/src/mcp/device.rs:85-86`). Risk of S0: existing rules written with `*.ts` that match nested paths today would stop matching. |
+| O3 | No chat `/ssh`. CLI only. | 3 of 3 | Zoom-out goes further: do not ship `omp ssh import-openssh` in this ADR; make `--host-key` optional on `omp ssh add` and look the pin up with `known_host_fingerprint` (`crates/ssh/src/lib.rs:408`, `crates/app/src/ssh_cmd.rs:56-57,108-122`). |
+| O4 | Refuse every token beyond D6's list until a user asks. | 2 of 3 (zoom-out, hats) | Design critic: accept `%n` and `%p` (deterministic), refuse the rest, and refuse `%u` unless taken from the passwd database. |
+| O5 | Keep the hand-written parser. Record the `deny.toml` evaluation before S3 (not done) and add hard bounds and fuzz tests. | 3 of 3 | None. The design critic names `ssh2-config` 0.10.0 as the candidate it evaluated; not checked by the coordinator. |
+| O6 | ADR 0049 does not block this record; a Copilot file is a plain context file like `.cursorrules`. Cite `0049-tiered-integration-architecture.md` by filename: three records are numbered 0049 (`0049-ci-dyn-device-schema.md`, `0049-forge-dyn-device-schema.md`, `0049-tiered-integration-architecture.md`), so 'ADR 0049' is ambiguous. | 3 of 3 | None. |
+| O7 | Do not honour `enabled: false` in this change; decide it for all sources in a separate change. | 2 of 3 (zoom-out, hats) | Design critic: honour it for the github provider now (it fails closed and only removes text). |
+| O8 | Keep `/etc/ssh/ssh_config` and `Match` out. | 3 of 3 | Design critic adds that reporting `Match` as ignored is unsound: refuse any host a `Match` block could change. |
+
+O1, O2, O4 and O7 were split 2 to 1. They are recorded as provisional majorities and are reversible while nothing is built.
+
+**Scope, one voice, needs the owner:** zoom-out would keep one small ADR for Copilot instructions (table rows in `PROJECT_CONTEXT_SOURCES` and `RULE_SOURCES`), drop the `sv_discover_copilot` convar and the `DiscoverySources` signature change across about 20 callers, and split the `~/.ssh/config` import into its own ADR or drop it, because it is a bulk writer of SSH authority into `hosts.toml` and not discovery. The design critic did not propose a split.
+
 ## What the review changed
 
 Gap 7 is exempt from EGM review (brief, "Design review": "Skip it ... for gaps that are data or small mechanical additions (6, 7, 8, 15)"). No Goldfish round ran in this revision. The findings below are round 1's, as recorded in `docs/adr/STATUS.md` row 0065 on 2026-11-13; each was checked against source by the author.
@@ -200,6 +221,14 @@ Gap 7 is exempt from EGM review (brief, "Design review": "Skip it ... for gaps t
 
 Review findings resolved by the author against source; not owner-approved.
 
+### Round 2 (2026-12-16; design critic read the source; findings checked by the coordinator where marked)
+
+- **Header cites stale. Confirmed by the coordinator.** The PR #985 claim does not hold: `RuleHeader` is at `rules.rs:714` (not `:789-803`), `load_rule` at `:864`, `rules_in_dir` at `:1238`, `ContextDepth` at `:170`. The `enabled: false` evidence cited to `:789-803` is `AgentEntryVisitor::expecting`; the real evidence is `RuleHeader` (`:714-728`), which has no `enabled` field. Changed: the note at the top.
+- **'ADR 0049' is ambiguous. Confirmed by the coordinator** (three files). Changed: O6 in Provisional answers.
+- **Glob dialect.** `stream_rules.rs:252` uses `globset::Glob::new` with defaults, where `*` crosses `/`. The design critic measured `*.ts` matching `src/a.ts` in a scratch crate; the coordinator did not re-run it. See O2.
+- **Stream-rule path gate sees the raw model-written path** (design critic; not re-read): `has_path` matches the strings from `collect_paths` (`stream_rules.rs:447-468`, `:770-790`) as written, without normalisation. Not resolved: D3 must say what the gate matches.
+- **SSH import safety gaps** (design critic; not resolved by this record; settle before S3): `Include` of any path lexically under `~/.ssh` can pull in a private key (`~/.ssh/id_*`), so refusal text could echo key material: make `Refusal.keyword` a closed enum and escape every echoed alias and path. `known_host_fingerprint` takes a path and has no bound or ownership check of its own (`crates/ssh/src/lib.rs:408-424`, read by the coordinator): give it an opened, bounded reader. `omp_core::dirs::home_dir()` is `env::var_os('HOME')` (`crates/core/src/dirs.rs:63-67`, read by the coordinator), so the `~/.ssh` trust root follows a caller-set `$HOME`. `--write` should need a TTY and per-run confirmation, or the convar should be session-scoped, because an agent's shell tool could run it once the convar is on. 'First value wins' is wrong for `IdentityFile` and `CertificateFile`, which accumulate.
+
 ## Acceptance tests
 
 1. With `sv_discover_copilot` off, the existing discovery, kernel and rules-command tests pass unchanged and no Copilot path is opened (S1, S2).
@@ -214,7 +243,7 @@ Review findings resolved by the author against source; not owner-approved.
 
 ## Status in omp
 
-**Status: Not started.** Nothing in this record is implemented.
+**Status: Not started.** Nothing in this record is implemented. Re-verified 2026-12-16: no hit in `crates` for `sv_discover_copilot`, `DiscoverySources`, `openssh_config`, `import-openssh` or a Copilot rule source.
 
 - Reusable today: the provider tables and reader (`crates/driver/src/discovery/rules.rs:150-230 (in `ContextFiles`)`), `load_rule` and the collision admitter (`:378-392`, `:939-1010`), the stream-rule path gate (`crates/agent/src/directors/stream_rules.rs:447-468 (in `discover`)`), `omp_walker`, `HostStore`, `known_host_fingerprint`, `validate_configured_host` (`crates/ssh/src/lib.rs`), and the v1 `ssh.json` importer as a model (`crates/driver/src/v1_import/assets/ssh.rs`).
 - Not yet implemented: `sv_discover_copilot`, `DiscoverySources`, the Copilot table rows, the `github` rule provider, `openssh_config.rs`, `sv_ssh_import_openssh`, `omp ssh import-openssh`.

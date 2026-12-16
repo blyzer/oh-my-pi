@@ -1,6 +1,6 @@
 # 0043. Native provider CLIs are delegated agent executors, not direct model transports
 
-Status: proposed
+Status: proposed (decision); implementation partially implemented, see "Status in omp".
 Date: 2026-10-10
 Area: inference/agents
 
@@ -34,6 +34,19 @@ Initial candidate: OpenAI Codex app-server over local stdio or Unix socket. Code
 - No credential migration or extraction.
 
 ## Status in omp
+
+**Status: Partially implemented.** Decision status: proposed, not accepted. The owner ruling of 2026-11-09 decided placement only, and the ratification box for design Q18 is unticked (see Amendment 2026-11-12). Reconciled 2026-12-16 against the tree and the `docs/adr/STATUS.md` row 0043; the dated snapshot below this block is kept as written.
+
+- Landed (read in the tree 2026-12-16): the Codex app-server adapter `crates/envd/src/codex_app_server/`; the ACP client `crates/envd/src/acp_client/` (`executor.rs`, `launch.rs`, `policy.rs`, `session.rs`, `delegated_session.rs`, `wire.rs`); the delegated contract, now in `crates/contract/src/delegated/` (the snapshot's `omp_agent::delegated` moved there); `crates/driver/src/delegated_acp.rs`, which registers dsh, Devin and Grok only when the operator sets `sv_delegated_<cli>_program` (empty by default; Codex is the exception, see below); recorded handshake transcripts under `docs/research/acp-handshakes/`. The audit confirmed transcripts for dsh (gate met), Devin and Grok, which have profiles. agy has transcripts but no profile, and its gate outcome was not checked. junie has transcripts but reached no gate step and has no profile. claude and codex have help-only notes. Grok's enforcement is its argv alone (no `with_profile`, `crates/driver/src/delegated_acp.rs:138-139`).
+- The snapshot's 'Not landed' list is therefore stale for the ACP client, the dsh, Devin and Grok profiles, and the driver executor registration.
+- Landed but not used by production (code audit of 2026-12-16): `RoutePermissionResolver` (`crates/driver/src/delegated_resolver.rs:55`; production passes `DenyAll`, `crates/driver/src/adw/production.rs:317-325`); `to_delegated_policy` (`crates/driver/src/delegated_policy.rs:111`; production pins `DelegatedPolicy::STRICTEST`, `crates/driver/src/delegated_host.rs:433-434`); `build_delegated_prompt` (`crates/driver/src/delegated_prompt.rs:60`; its callers are tests only). `ExecutorRegistry::from_ctx` (`crates/driver/src/delegated_host.rs:168-172`) is used at `crates/driver/src/adw/production.rs:296`.
+- Codex is registered by default (`crates/driver/src/delegated_host.rs:78-80`, convar default `codex`), and its spawn does not pass the ACP launch gate: no `ApprovedProgram` or `LaunchRefusal` appears in `crates/envd/src/codex_app_server/`. So Q18 checks (c) and (d) do not cover Codex. Its environment is the ambient `ChildEnv` allowlist (`crates/envd/src/codex_app_server/executor.rs:7,51`).
+- Still not landed: a profile for Antigravity (agy) or Claude Code in `delegated_acp.rs` (a handshake transcript exists for agy; the profile does not); an extension-declared profile manifest loader (`docs/design/acp-extension-profiles.md` section 4); opt-in real-CLI tests (CLI-7) and user documentation (CLI-8); network-isolation proof for dsh, Devin and Grok; a Codex ACP profile (Phase 4 exits 1 and 2 unmet).
+- Design Q18 controls (the five checks the 2026-11-12 amendment requires before Q18 can be accepted): refusal of an interpreter as the program and a digest of the launched program file exist in `crates/envd/src/acp_client/launch.rs` (`LaunchRefusal::Interpreter`, `DigestChanged`); the digest pins the named program file only. Not found in this pass: an enforcement canary at first open, a digest of every file the launch names plus the `[evidence]` block, and sanitized approval text. An ambient environment allowlist exists (`crates/envd/src/child_env.rs:25-62`, `AMBIENT_NAMES`; the ACP executor's default is `ChildEnv::ambient()`, `crates/envd/src/acp_client/executor.rs:77`), but extension-supplied environment names are not checked against a floor, so check (b) is partial.
+- Audit status: a read-only code audit of this section returned on 2026-12-16 (report only, no edits). Its four errors in the earlier draft are corrected above. Not checked by anyone: the test results named in `launch.rs` (no tests were run), the contents of the agy and junie transcripts beyond their outcome fields, and whether Grok's sandbox fails open on macOS.
+- The header may say 'proposed (decision); implementation partially implemented', the wording ADR 0052 uses.
+
+### Snapshot of 2026-10-13 (historical, kept as written)
 
 Date: 2026-10-13. Branch `feat/native-cli-codex-adapter`.
 
@@ -206,3 +219,10 @@ Owner request, 2026-11-12: a generic ACP client and server with specific profile
 **Ratification status (2026-11-16):** Q18 was one of the unanimous council recommendations. The owner ratification checkbox was left unticked, so this remains a council recommendation and an open gate, not an owner decision.
 
 Where executors are chosen and wired into real work: ADR 0052. Where a delegated agent's work is judged: ADR 0053.
+
+## Provisional answers (2026-12-16)
+
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions. This record stays `proposed` and its STATUS.md row stays 'not owner-reviewed'.
+
+- **Q18 (extension data supplying the ACP argument vector): defer.** Basis: two passes on 2026-12-16, both run on claude-haiku-5-5 at low effort: (1) a six-thinking-hats viewpoint pass (scout) and (2) a fresh-context hostile critique (egm-design). Both answered defer with the same control inventory: (a) enforcement canary absent; (b) environment allowlist partial; (c) digest partial (named program file only, no `[evidence]` digest); (d) interpreter refusal present for the program path, and name-based: `INTERPRETERS` (`crates/envd/src/acp_client/launch.rs:36`) includes `node`, `bun` and `python`, but a copy of an interpreter under another name appears not to be refused (`launch.rs:133`, `:138-139`; no test covers a copy); (e) sanitized approval text absent. Caveats: neither pass read `child_env.rs`, and the second pass ran about one minute on a small budget, so its evidence is thinner than a full review. Both cite the 2026-11-12 amendment and the 2026-11-16 council, which already advised deferral. The ratification box stays unticked; only the owner can tick it.
+- **Nothing else was decided here.** Acceptance of this record, the Antigravity and Claude Code profiles (O-3) and the Claude bridge licence question stay with the owner.

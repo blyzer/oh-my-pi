@@ -1,6 +1,6 @@
 # 0054. Port the missing upstream utility builtins onto the host seam, opt-in per name
 
-Status: Proposed 2026-11-13
+Status: Proposed 2026-11-13; EGM-reviewed; owner go-ahead for slices 7 to 10 recorded 2026-12-07; implementation partially implemented (slices 1 to 6 landed, 7 in part), see "Status in omp"
 Date: 2026-11-13
 Area: tools
 
@@ -97,8 +97,17 @@ Each slice is one PR. Every slice after 1 is gated by the convar (default empty)
 ## Open questions for the owner
 
 - **O1. What is the usage evidence that opens slices 7-10, and where does it come from?** Neither the code nor the existing ADRs name a source or a threshold; whether session journals record shell command names is not established. Recommendation: count external invocations of each name in recorded Bash tool calls across the owner's sessions, and open a slice for a name once it appears in a stated number of distinct sessions the owner picks.
-- **O2. Who owns Windows verification?** No workflow mentions Windows (`.github/workflows/`: `ci.yml`, `codeql.yml`, `p8-baseline.yml`, `package-macos.yml`, `pr-labels.yml`, `semantic-index-eval.yml`). Recommendation: register the extras on unix only (`cfg(unix)`) until the owner adds a Windows job and names who maintains it; `chmod` and `id` are unix-only upstream already.
-- **O3. Migrate the existing writers to `Host::open_write`?** It hardens `mv`, `ln`, `mkdir`, `mktemp` and `find` against the same race but touches shipped commands. Recommendation: yes, as a separate ADR or PR after slice 2, one command per PR, each with the race test.
+- **O2. Who owns Windows verification?** (Provisional answer recorded 2026-12-16: closed by reference to ADR 0070; see 'Provisional answers'.) No workflow mentions Windows (`.github/workflows/`: `ci.yml`, `codeql.yml`, `p8-baseline.yml`, `package-macos.yml`, `pr-labels.yml`, `semantic-index-eval.yml`). Recommendation: register the extras on unix only (`cfg(unix)`) until the owner adds a Windows job and names who maintains it; `chmod` and `id` are unix-only upstream already.
+- **O3. Migrate the existing writers to `Host::open_write`?** (Provisional answer recorded 2026-12-16; see 'Provisional answers'.) It hardens `mv`, `ln`, `mkdir`, `mktemp` and `find` against the same race but touches shipped commands. Recommendation: yes, as a separate ADR or PR after slice 2, one command per PR, each with the race test.
+
+## Provisional answers (2026-12-16)
+
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn them. The STATUS.md row stays 'not owner-reviewed' for these answers. The owner's go-ahead of 2026-12-07 for slices 7 to 10 stands as given and is not changed here.
+
+Passes: viewpoint pass (six-thinking-hats, one scout agent shared with ADR 0052; the skill body did not load, so the hats were applied from the method's names) and fresh-context pass (`egm-zoom-out` and `egm-codebase-details`, which read the draft and the source without this conversation). About $0.9 on the agents' own meters.
+
+- **O2 (Windows verification owner): nobody owns it now; register the extras under `cfg(unix)` only and make no Windows claim until a Windows CI job and a named maintainer exist.** Unanimous. The owner already answered the underlying question in ADR 0070: O7 answered 2026-12-03 'no Windows release for now', D7 lists the events (WIN1 to WIN4) that reopen it, and 'Windows code stays unchecked in CI' (`docs/adr/0070-platform-sandbox-ci.md` lines 103 to 105, 140, 151, read by the coordinator). Close O2 as: unix-only until an ADR 0070 D7 event; on reopen, the first check is a compile of `omp-shell-builtins` and `omp-shell` for `x86_64-pc-windows-msvc`. Unix-only registration contains the risk; it is not verification. `omp-envd` cannot be built for Windows today because it depends on `omp-py`.
+- **O3 (migrate the existing writers): yes, as a follow-up, one command per PR, each with a symlink-swap race test, ordered by risk.** Unanimous on yes and on the PR shape. Scope corrected by the code audit: `Host::open_write` fits only the places that open a file's contents (`find`'s output-file helper, `mv`'s cross-device copy fallback); `mkdir`, `ln`, `mv` renames and `mktemp` need `Host::open_write_site` plus `DirFd::{mkdir_at, symlink_at, link_at, rename_at}`. Each migrated path keeps a `cfg(unix)` seam and the existing `ensure_writable` path elsewhere. Order proposed by the audit: the `find` helper and the `mv` copy fallback, then `mktemp`, then `mkdir`, `ln` and the `mv` renames (the other reviewers would put `mv` and `ln` first; slicing decides). The race exists today: each of the five calls `ensure_writable` and then acts by name (`mv.rs:1075`, `ln.rs:479`, `mkdir.rs:329`, `mktemp.rs:536`, `find.rs:4068`).
 
 ## Review (EGM, 2026-11-13)
 
@@ -125,6 +134,8 @@ Three fresh-context reviewers (readiness, zoom-out, design critic) read the firs
 9. No identifier, message or convar in the ported code uses `pi` as a product name (grep check).
 
 ## Status in omp
+
+**Reconciled 2026-12-16 (code audit, read in the tree; no builds or tests run): Partially implemented.** The section below is accurate on what exists and what is offered. Corrections: (1) 10 of the 19 utilities exist as modules (`cp`, `chmod`, `tar`, `dd`, `sd`, `strings`, `od`, `nl`, `fold`, `rmdir`) and 9 do not (`rsync`, `du`, `df`, `env`, `id`, `shasum`, `lsof`, `uptime`, `md5`); `rsync` is never ported (D9), so 8 remain planned; `tar` compiles only with `cap-shell-archive`. (2) `ALL_EXTRAS` is the single keyword 'all' (`crates/shell-builtins/src/factory.rs:99`), not a list. (3) The `analyze_with` arms also cover `tar` (`crates/shell/src/analysis.rs:611`, `tar_operands`), which the STATUS.md row omits; `dd` and `rmdir` keep older unconditional arms. (4) Line cites drifted: `bash_ir` is at `admission.rs:827` and the `analyze_with` call at `:840`; use function names. (5) D10's '(O2 answered)' refers to the former O2 (cp, dd, tar), not the current O2. (6) ADR 0070 already answers the Windows question (see Provisional answers). Unverified: test counts, BuildBuddy runs and the `cargo deny` result.
 
 **Status: Slices 1-4 landed (the gate, the write seam, `rmdir`, `chmod` and `sd`, and `cp`; all four unix only); slice 3a landed (`admission.rs` analyses a call under dispatch's per-call snapshot of the enabled set, and a session or bash-tool named process built with another set is refused; a detached script is built with the snapshot); slice 5 landed (`dd`, opt-in, unix only), slice 6 landed (`tar`, behind `cap-shell-archive`), slice 7 partly landed (`nl`, `fold`, `od`, `strings`; unix only; `shasum` and `md5` not started), slices 8-10 not started.**
 

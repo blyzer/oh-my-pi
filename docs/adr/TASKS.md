@@ -476,9 +476,9 @@ Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-o
 - **PARKED** 2026-12-14: R5 stall categorisation. It depends on ADR 0060 slice L5, and the ADR 0060 S0 spike was NO-GO on 2026-12-03.
 - **OPEN** S1 publish-time credential scan and S2 `omp ext new --skills` stub entry (O8). Independent of the ratchet.
 
-## ADR 0076 — extension permission middle level (proposed 2026-11-27; owner answered O1 to O9 on 2026-12-03)
+## ADR 0076 — extension permission middle level (accepted 2026-12-16; owner answered O1 to O9 on 2026-12-03)
 
-Docs `docs/adr/0076-extension-permission-middle-level.md`. Not accepted as a whole yet.
+Docs `docs/adr/0076-extension-permission-middle-level.md`. Accepted 2026-12-16 on the owner's answers O1 to O9; the Amendment in the ADR applies them.
 
 - **DONE** S0 docs: dated 2026-12-03 notes on the 2026-08-19 no-sandbox rulings in `docs/py/00-overview.md`, `06-policy.md` and `11-env.md`, saying they are superseded for extension workers by ADR 0075 D12 and the kernel profile, and what still holds. Old text kept. O9 recorded: keep both `env.net.fetch` and `env.net`.
 - **OPEN** S0 remainder: align the other document names with the code's; the three manifests that do not parse (`green-loop`, `pr-review`, `welcome-chrome`); the effect half of the `remote-approve` network grant; the `approvals.decide` capability.
@@ -572,9 +572,9 @@ Accepted by the owner on 2026-12-02 with the ADR's recommended answers to O1 to 
 - **PARTIAL** P1 `ai_model_presets` store, validator and pure save/apply built on `feat/adr0057-p1-presets` at head `fc0cd87f68` (not merged; BuildBuddy `remote-plain-test omp-catalog` 219 passed, 0 failed, including the five `presets::tests`); P2 `/modelpreset` verbs and picker rows (`cl_modelpreset_enabled`); P3 the v1 importer maps `modelPresets`; A1 the pure anonymizer in `omp-session` (PARTIAL: built on `feat/adr0057-a1-anonymizer`, Codex review findings 1 to 5 and 7 fixed, second review fixed in `26991a702f`, route names kept in `0032d5b2bd` (owner decision 2026-12-03), finding 6 (label and tag scan) fixed in `2cb1977666`; ADR 0057 D3 amended 2026-12-03; remote `check-pkg omp-session` green on the `26991a702f` tree (run on `6dc9a25f0d` plus that patch; BuildBuddy `7f2b5c82-3b5d-475b-86a5-7ec191aed387`); remote `remote-plain-test omp-session` green at `0032d5b2bd`, 102 run / 102 passed, 1 skipped (the ignored `regenerate_golden_journals`; run on `033c7fbeca` plus the same tree; BuildBuddy `6d13ad84-8fca-4c2e-98be-8b7565779458`); workspace clippy exits 0 with no warning in `anonymize.rs` or `tests/anonymize.rs` (BuildBuddy `2884a026-b500-41c3-819d-40da04070920`); not merged, PR #860 draft; the export covers the main journal only, O2); A2 `omp anonymize` (its manifest entry count uses the A1 size classes, review finding 7, not an exact count); A3 `/dump anon` (`cl_anonymize_enabled`).
 - **DECIDED** (O1) recording R1 to R3 is deferred and an external recorder is documented; (O2) the export covers the main journal only, a later slice adds subagents under the same token table; (O3) `/modelpreset` apply follows `ai_model_role_storage` in the PR that adds a consumer; (O4) no project-defined presets.
 
-## ADR 0078 — credential refresh owner and shared auth stack (proposed; O1 approved 2026-12-03, O2 answered 2026-12-12; S1 to S4 merged)
+## ADR 0078 — credential refresh owner and shared auth stack (accepted 2026-12-16; O1 approved 2026-12-03, O2 answered 2026-12-12; S1 to S4 merged)
 
-The record is Proposed; the owner approved O1 on 2026-12-03 and answered O2 on 2026-12-12 (see the ADR's Implementation gate). Four slices were defined on 2026-12-03 from the owner's O1 answer, one PR each; the ADR holds the acceptance tests, flags, dependencies and the ADR 0018 amendment each needs. S1 to S4 are merged (#988, #1005, #994, #997); the S4 convar defaults off; the S2 convar was off at merge and defaults on since 2026-12-14.
+The record is accepted (2026-12-16) on the owner's answers; the owner approved O1 on 2026-12-03 and answered O2 on 2026-12-12 (see the ADR's Implementation gate). Four slices were defined on 2026-12-03 from the owner's O1 answer, one PR each; the ADR holds the acceptance tests, flags, dependencies and the ADR 0018 amendment each needs. S1 to S4 are merged (#988, #1005, #994, #997); the S4 convar defaults off; the S2 convar was off at merge and defaults on since 2026-12-14.
 
 - **DONE** O1 answered 2026-12-03 (approved; the implications are written under "What a user will notice").
 - **DONE** Slices S1 to S4 defined in the ADR.

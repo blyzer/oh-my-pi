@@ -1,6 +1,6 @@
 # 0062. Mnemopi retains main-session turns and extracts facts without a model: journal-keyed retention, English and Spanish rules, expiring facts
 
-Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved
+Status: Proposed 2026-11-14; machine-reviewed (EGM, 3 rounds), not owner-approved; a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
 Date: 2026-11-13
 Area: state
 
@@ -11,6 +11,8 @@ Research: [docs/research/mnemopi-fact-extraction.md](../research/mnemopi-fact-ex
 - model lanes: a lane over the `@memory` role and the Apple Foundation Models lane, with typed lane faults, a bounded worker and the fallback to the rules;
 - the sixth `FACT` field;
 - retaining assistant text.
+
+> **Divergence note (2026-12-16).** Commit `daeab746b9` (author date 2026-11-13, on `omp2` first-parent history) landed part of S4 ahead of this record's revision and in a different shape than D2, D3, D12, O3, O9 and S4 describe: the nullable `facts.valid_until` column is added unconditionally on every open with `SCHEMA_VERSION` unchanged, recall always filters on it, and the sixth optional FACT field is already parsed (`crates/memory/src/store.rs`, `add_column_if_missing` and `search_facts`; `crates/memory/src/extract.rs`, `parse_facts`). Neither `sv_memory_fact_expiry` nor `BankOptions` exists. Read D2, D3, D12, O3, O9 and S4 together with 'Provisional answers'. Line citations into `store.rs`, `kernel.rs`, `hooks.rs` and `extract.rs` have drifted (code audit: `migrate` is at `store.rs:1233`, `search_facts` at `:831`, the shutdown budget at `hooks.rs:626`); the item names are authoritative.
 
 **Implementation gate.** Every slice is behind the default-off convar `sv_memory_session_retention`. Expiry is additionally behind `sv_memory_fact_expiry`, also default-off. The rules run only when `sv_memory_llm_mode` is set to `none`; its default, `smol`, is today's value. No `cap-*` feature is added (D7).
 
@@ -416,6 +418,25 @@ No slice adds a journal kind or payload (no golden journal) or changes model-fac
   Recommendation: accept, measure, then decide.
 - **O13. Residual secret exposure.** Episodes are redacted with the session's secret rules and built-in credential patterns. Secrets that match no rule, such as an unconfigured password typed in prose, are stored. Recommendation: accept with the existing rule set; add rules if needed.
 
+## Provisional answers (2026-12-16)
+
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn any of them. This record stays `Proposed` and its STATUS.md row stays 'not owner-reviewed'. Nothing here authorizes implementation beyond what the Implementation gate says.
+
+Passes: (1) viewpoint pass, six-thinking-hats applied by one scout agent (the skill body did not load into the agent, only a 188-character fragment surfaced, so the hats were applied from the method's names); (2) fresh-context pass, three EGM personas that read the draft and the source without this conversation: `egm-codebase-details`, `egm-design`, `egm-zoom-out`. Four agents, about $2 on the agents' own meters. Questions: O1, O3, O8, O9, O12, O13 (the six the STATUS.md row lists as open).
+
+| Q | Provisional answer | Voices | Dissent and risks |
+|---|---|---|---|
+| O1 | Keep D1: rules run only when `llm_mode = none`. State plainly that default `smol` users get episodes and no facts, and no job is enqueued, until the follow-up ADR; D12 must deliver a lane or revisit the reading. | 4 of 4 | None. The design critic notes that 'no memory model is set' is vacuous under the `@memory` to `@smol` fallback, so say 'only `none`'. |
+| O3 | Ratify the shipped design: no `SCHEMA_VERSION` bump and an unconditional additive nullable `valid_until` column, as landed in `daeab746b9`. Rewrite D2, D3 and S4 to match; drop `BankOptions`, the dual INSERT and the state matrix; gate the producer (the deadline rule rows), not the read filter; drop the claim that banks are byte-identical with all gates at default. | 4 of 4 | None on the answer. Risks: a model-emitted past date silently hides a fact from recall (still readable by id); a malformed sixth field rejects the whole line; the fact id excludes `valid_until`, so `INSERT OR IGNORE` ignores a later re-extraction with a changed expiry; older binaries ignore expiry. Reversible: false, because every opened bank already has the column. |
+| O8 | Keep the default-off gate `sv_memory_session_retention` (S1 creates it; it does not exist yet). Removal is a separate decision after S1 to S3 pass plus a soak with the gate as an off switch and the O12 and O13 measurements; it is not automatic when S1 to S3 pass. | 3 of 4 (design critic, code audit, hats) | Zoom-out: do not create the gate; retention follows `ai_memory_backend = mnemopi` and `auto_retain`. |
+| O9 | Confirm the split (tool observations, model lanes, lane faults and assistant text move to the follow-up ADR). Strike 'the sixth FACT field' and model-written `valid_until` from D12, O9, 'Not delivered' and the STATUS row: they exist. Reserve a number or STATUS row for the follow-up. | 4 of 4 | None. |
+| O12 | Accept and measure in S1 (retention plus drain time on a one-shot print run). The fallback is no longer a shared-contract change: `NativeHookHost::shutdown_budget()` is a per-host override (`crates/contract/src/hooks.rs:835`, landed in `e1fa1a2ccb`, 2026-12-10; read by the coordinator), so D11 and O12 option 3 are stale. Zoom-out adds: Close does retention and rules only, without the bank-wide `MemoryRuntime::enqueue`. | 3 of 4 | Design critic: reject 'measure, then decide'; set a bounded per-host budget (for example 5 s) now. |
+| O13 | Accept for v1 with the existing rule set, reusing `SecretSessionSnapshot::build` and `SecretRedactor` as `/share` does and failing closed if they cannot be built; name the unmatched-secret limit and a review trigger. | 3 of 4 | Design critic: also require a conservative prose-secret scrub before the gate defaults on or is sunset, because stored text is re-injected by `auto_recall`. |
+
+O8, O12 and O13 were split. They are recorded as splits; the choices are reversible while the gate is default-off, and the answers above are the ones that survive the other side too. Single-voice findings the owner may want to read: O6 (design critic: pasted prose can become a persistent `instruction` fact; drop that predicate or add a recency tie-break) and O7 (rewind: content from an abandoned branch stays retained, which matters when a user rewinds to retract a secret). O11 is missing from the open-questions list; it exists only in `docs/research/mnemopi-fact-extraction.md:201` (constants).
+
+**Needs the owner: O3.** The unconditional column already shipped, so a revert cannot restore 'column absent' on banks already opened.
+
 ## What the review changed
 
 ### Round 1 (findings recorded in `docs/adr/STATUS.md` row 0062; verified and resolved 2026-11-14)
@@ -517,6 +538,14 @@ Minors:
 
 Machine-reviewed (EGM, 3 rounds), not owner-approved.
 
+### Round 4 (2026-12-16; code audit by a fresh-context reviewer; findings read in the tree)
+
+- **Status in omp was wrong. Confirmed.** 'Nothing in this record is implemented' is false: `daeab746b9` landed the column, the sixth FACT field and the recall filter, with tests (`store.rs:735-748, 1398, 840-855`; `extract.rs:117`). Changed: Status in omp.
+- **No convar exists under any spelling. Confirmed.** `memory_session_retention` is a tracing span name on `SessionMemory::retain_settled` (`session.rs:127,131`), not a convar; `sv_memory_llm_mode` and `sv_memory_fact_expiry` do not exist; `HostSettings::from_con` never sets `llm_mode`, `auto_retain` or `retain_every_n_turns` (`host_settings.rs:204-234`).
+- **Retention and drain are unwired. Confirmed.** `retain_settled` has only in-crate test callers; `shutdown_flush` and `recall_first_turn` have no callers; `extract_and_store` has one caller, a test (`extract.rs:315`); the registered memory runtime is held as `_memory_runtime` (`crates/envd/src/server/mod.rs:462`). S1 to S3 are not started.
+- **Type name.** The type is `SessionMemory`, not `MemorySession` (`session.rs:26`).
+- **Prototype note stale.** The prototype commit `daab333d13` (round 1) now resolves to a commit whose `crates/memory` tree equals `daeab746b9`.
+
 ## Acceptance tests
 
 1. S1, gate off. With `sv_memory_session_retention` off, a composed session attaches no memory host and writes no row, cursor or job. Every existing `omp-driver` and `omp-memory` test passes unchanged.
@@ -548,10 +577,10 @@ Machine-reviewed (EGM, 3 rounds), not owner-approved.
 
 ## Status in omp
 
-**Status: Not started.**
+**Status: Partially implemented** (reconciled 2026-12-16). Landed ahead of this record by `daeab746b9`: the nullable `facts.valid_until` column (unconditional, no `SCHEMA_VERSION` bump), the optional sixth FACT field (RFC 3339 or `YYYY-MM-DD`, valid through that UTC day), recall filtering ahead of `LIMIT`, and tests. Not started: S1 (journal-keyed retention and its gate), S2 and S3 (English and Spanish rules), the deadline rule rows (nothing writes a non-null `valid_until` today) and every convar. The bullets below describe the seam as audited and still hold except where this paragraph says otherwise.
 
 - The seam exists unwired: `ExtractionRequest`, `ExtractionLane`, `parse_facts` and `extract_and_store` (`extract.rs:19-136`); the queue (`store.rs:571-605,712-760`); the retention gate `llm_mode != None` (`session.rs:151,227`).
-- Nothing calls retention, drains the queue, implements a lane, or controls `llm_mode` (research note 2.2-2.4). No slice is implemented.
+- Nothing calls retention, drains the queue, implements a lane, or controls `llm_mode` (research note 2.2-2.4; re-verified 2026-12-16). S1 to S3 are not implemented; S4 is partly implemented as described above.
 
 ## Upstream origin and license
 

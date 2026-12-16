@@ -1,6 +1,6 @@
 # 0042. Apple PCC extends the existing Apple Foundation Models boundary
 
-Status: proposed — blocked on Apple PCC entitlement and signed-host proof
+Status: proposed — blocked on Apple PCC entitlement and signed-host proof; implementation not started, see "Status in omp"
 Date: 2026-10-10
 Area: inference/provider
 
@@ -57,3 +57,15 @@ PCC access request
 ```
 
 PCC implementation has not started.
+
+## Owner questions
+
+None open. The only gate is external: Apple must confirm that an independently distributed OMP host can obtain and use the managed PCC entitlement (Hard blocker; Required gates 1 and 2).
+
+## Status in omp
+
+**Status: Not started.** Blocked on two named prerequisites, neither cleared: (B1) the Apple PCC managed entitlement, including whether a directly distributed CLI is eligible for it; (B2) a signed macOS proof host.
+
+- Re-checked 2026-12-16 against the tree: `crates/ai/src/local/applefm.rs` and `crates/ai/src/local/applefm/` hold the on-device boundary only. A case-insensitive search of `crates`, `extensions` and `fixtures` for `PrivateCloudCompute` finds nothing. No PCC backend, catalog route or test exists.
+- Research record: `docs/research/apple-pcc-integration.md`.
+- Implementation gate: none of the five Required gates is met, so no production change is authorized. This record stays `proposed`; it needs no owner decision until B1 and B2 clear.
