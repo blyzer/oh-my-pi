@@ -9,7 +9,7 @@
 //!
 //! It downloads about 229 MB, so it is `#[ignore]`d and also refuses to run
 //! unless `LIVE_TINY_MODEL_TESTS=1`. `just remote-live-tiny-models` runs it on
-//! a BuildBuddy Linux runner. It needs no credential: the runner keeps
+//! a `BuildBuddy` Linux runner. It needs no credential: the runner keeps
 //! `BUILDBUDDY_API_KEY` unset for this recipe.
 
 #![cfg(feature = "local")]
