@@ -1,6 +1,6 @@
 # 0074. Anthropic server-side advisor tool as an opt-in hosted tool
 
-Status: proposed
+Status: accepted 2026-12-16 (owner directive to implement); proposed 2026-11-20. O1 to O4 stay open.
 Date: 2026-11-20
 Area: ai
 
@@ -100,4 +100,42 @@ The codebase reviewer's report is missing. Findings 1 to 18 are the evidence for
 
 ## Status in omp
 
-Not started. S0 is the first slice.
+Partially implemented. The owner directed on 2026-12-16 that this ADR be implemented, so its Status is Accepted; O1 to O4 stay open.
+S0 ran over OAuth on 2026-12-16 (below). The advisor code (`3c2d1f65de`, `2391be6dfb`) merged to `omp2` with this record.
+
+### 2026-12-16: S0 run over OAuth
+
+Facts below were verified by the coordinator on 2026-12-16.
+
+- **Binary.** Built locally, owner-authorized, at `49109ac5cd` (branch `feat/adr0074-advisor`), sha256
+  `dda35fd091d0023e73816959d82a093fe019683943c3cf909dc50c6391ca4b42`.
+- **Command.** `env -u ANTHROPIC_API_KEY -u OMP_ANTHROPIC_API_KEY omp infer --model anthropic/claude-sonnet-5-5 --prompt "Plan a migration of a
+  3-service system to a new message broker. Consult your advisor before finalizing the plan." --advisor-model claude-opus-5-5 --advisor-max-uses 1
+  --log-requests ...`. Exit 0, 33 s wall, 7550 bytes of output.
+- **Request.** `auth_scheme` oauth; `authorization: Bearer [redacted]`; no `x-api-key`; `anthropic-version: 2023-06-01`; `anthropic-beta` includes
+  `oauth-2025-04-20` and `advisor-tool-2026-03-01`; `POST https://api.anthropic.com/v1/messages`.
+- **Response.** 200, `text/event-stream`, request id `req_011Ci61fbQoqzsjUqzKNCmLL`.
+- **Advisor evidence.** Verdict `ran`; 512 SSE frames, 0 unreadable; 1 `server_tool_use`; result type `advisor_redacted_result`; no error codes;
+  1 advisor iteration, model `claude-opus-5-5`.
+- **Build proof on `49109ac5cd`** (BuildBuddy): `omp-ai` 1398/1398 (`f476d964-66f1-4124-9d6b-d6737bc0f18d`), `omp-app` 572/572
+  (`64e43ff5-2cb5-430c-86a9-4906040b249c`), `fmt-check-rust` pass (`a3dc37f9-3a65-4887-8f7b-94fda0c75e79`), clippy pass
+  (`6b80574e-122d-44ac-8ba9-b5b23e8831be`). The earlier codec commit `ece30cbd80` ran `omp-ai` 1387/1387 (`067c683b-fea6-4551-b98b-5e28b8358e67`).
+- **Cost.** The run was billed to the owner's Claude subscription over OAuth, not to the API key. Token counts and cost were not captured: the
+  request log redacts token keys.
+- **Earlier S0 artifacts.** The direct-API recording is `fixtures/llm-oracle/anthropic/advisor/` (on `feat/adr0074-advisor`, not on `omp2`). A
+  12-task measurement is on the unmerged branch `docs/adr0074-s0-measurement` (`ca5750d3d8`, US$2.59).
+
+**What landed (merged to `omp2` with this record; branch ids `ece30cbd80` and `49109ac5cd` before the rebase):**
+
+- `ece30cbd80`: `HostedTool::Advisor`, its Anthropic lowering and beta insertion, and fail-closed arms in the Gemini and OpenAI codecs.
+- `49109ac5cd`: opt-in `omp infer --advisor-model`, `--advisor-max-uses` and `--advisor-max-tokens`; the redacted `--log-requests` request log; and
+  `advisor_tool_result` blocks decoded as replayable server history. The auth scheme stays visible in the log and credential values are removed.
+
+**Not done:**
+
+- S1 beyond `omp infer`: no catalog config and no production caller sets the tool, so default requests are unchanged.
+- S2 in full: result content is replayed verbatim, not interpreted. `max_uses_exceeded` handling and advisor token usage in cost accounting are
+  not done.
+- S3: no catalog `server_advisor` table or validation.
+- Token and cost measurement of an advisor run (the O2 and O4 inputs).
+- Merge of the branch into `omp2`.
