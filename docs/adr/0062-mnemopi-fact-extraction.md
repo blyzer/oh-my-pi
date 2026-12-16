@@ -1,6 +1,6 @@
 # 0062. Mnemopi retains main-session turns and extracts facts without a model: journal-keyed retention, English and Spanish rules, expiring facts
 
-Status: Accepted 2026-12-16 (owner; proposed 2026-11-14), scope S4 and English-only S2; S3 and O10 deferred; O1 still open; the owner also accepted O3 on 2026-12-16; machine-reviewed (EGM, 3 rounds); a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
+Status: Accepted 2026-12-16 (owner; proposed 2026-11-14), scope S4 and English-only S2; S3 and O10 deferred; the owner answered O1 (D1, narrow reading) and accepted O3 on 2026-12-16; machine-reviewed (EGM, 3 rounds); a fourth review of the open owner questions ran 2026-12-16 (see 'Provisional answers'); partially implemented (part of S4 landed ahead of this record), see 'Status in omp'
 Date: 2026-11-13
 Area: state
 
@@ -90,7 +90,7 @@ Research: [docs/research/mnemopi-fact-extraction.md](../research/mnemopi-fact-ex
 **D1. The rules run only when the user chose no memory model.** The rule extractor runs for a main session when `sv_memory_session_retention` is on and `llm_mode` is `none`. It MUST NOT run in any other mode.
 - This is the narrow reading of owner decision 1. In `smol` the `@memory` role normally resolves to a model, so a memory model is set.
 - The rules MUST NOT call any model; this rule is this record's own.
-- In `smol`, retention stores episodes and enqueues no extraction job (D9). Default users therefore get episodes but no facts until the follow-up ADR adds lanes (D12; O1).
+- In `smol`, retention stores episodes and enqueues no extraction job (D9). Default users therefore get episodes but no facts until the follow-up ADR adds lanes (D12; O1, answered by the owner 2026-12-16).
 
 **D2. Facts may expire.** `facts.valid_until INTEGER NULL` holds the exclusive end of validity in UTC epoch milliseconds (`NewFact.valid_until`, `store.rs:1420-1422`; `ExtractedFact.valid_until`, `extract.rs:50-52`). Owner ruling 2026-12-16 (O3): this is the shape shipped in `daeab746b9`.
 - *Producers.* The optional sixth `FACT` field, parsed by `parse_facts` (`extract.rs:108-152`), is an RFC 3339 timestamp or a `YYYY-MM-DD` date that stays valid through that UTC day (the exclusive end is the next UTC midnight; the last representable day never expires). `-`, `none`, `null`, `never`, `n/a` and an empty field mean no expiry (`extract.rs:174-197`). Five-field lines stay valid and never expire; any other sixth value rejects the line, as a malformed confidence does. The rule-side producer will be the deadline row (D5, S4), which is not written yet.
@@ -389,7 +389,7 @@ No slice adds a journal kind or payload (no golden journal) or changes model-fac
 
 ## Open questions for the owner
 
-- **O1. Narrow reading of "no memory model is set".** D1 runs rules only in `none`, so default `smol` users get episodes but no facts until the follow-up ADR. Alternative: the broad reading. Recommendation: D1.
+- **O1. Narrow reading of "no memory model is set". Answered 2026-12-16 (owner): D1 accepted.** D1 runs rules only in `none`, so default `smol` users get episodes but no facts until the follow-up ADR. Alternative: the broad reading, not adopted.
 - **O2. Project-daemon retention.** No wire message carries memory to a daemon; D11 retains from the session's own process. Recommendation: revisit with the follow-up ADR.
 - **O3. Additive `valid_until` column without a `SCHEMA_VERSION` bump (D3).** This changes an existing schema. Recommendation: confirm D3 (the column exists only while `sv_memory_fact_expiry` is on; no bump). Alternatives:
   - add the column unconditionally in the exclusive migrate step. This removes `BankOptions` and the dual INSERT, but changes every bank.
@@ -422,7 +422,7 @@ Passes: (1) viewpoint pass, six-thinking-hats applied by one scout agent (the sk
 
 | Q | Provisional answer | Voices | Dissent and risks |
 |---|---|---|---|
-| O1 | Keep D1: rules run only when `llm_mode = none`. State plainly that default `smol` users get episodes and no facts, and no job is enqueued, until the follow-up ADR; D12 must deliver a lane or revisit the reading. | 4 of 4 | None. The design critic notes that 'no memory model is set' is vacuous under the `@memory` to `@smol` fallback, so say 'only `none`'. |
+| O1 | **Accepted by the owner 2026-12-16 (D1, the narrow reading).** Keep D1: rules run only when `llm_mode = none`. State plainly that default `smol` users get episodes and no facts, and no job is enqueued, until the follow-up ADR; D12 must deliver a lane or revisit the reading. | 4 of 4 | None. The design critic notes that 'no memory model is set' is vacuous under the `@memory` to `@smol` fallback, so say 'only `none`'. |
 | O3 | **Accepted by the owner 2026-12-16.** Ratify the shipped design: no `SCHEMA_VERSION` bump and an unconditional additive nullable `valid_until` column, as landed in `daeab746b9`. Rewrite D2, D3 and S4 to match; drop `BankOptions`, the dual INSERT and the state matrix; gate the producer (the deadline rule rows), not the read filter; drop the claim that banks are byte-identical with all gates at default. | 4 of 4 | None on the answer. Risks: a model-emitted past date silently hides a fact from recall (still readable by id); a malformed sixth field rejects the whole line; the fact id excludes `valid_until`, so `INSERT OR IGNORE` ignores a later re-extraction with a changed expiry; older binaries ignore expiry. Reversible: false, because every opened bank already has the column. |
 | O8 | Keep the default-off gate `sv_memory_session_retention` (S1 creates it; it does not exist yet). Removal is a separate decision after S1 to S3 pass plus a soak with the gate as an off switch and the O12 and O13 measurements; it is not automatic when S1 to S3 pass. | 3 of 4 (design critic, code audit, hats) | Zoom-out: do not create the gate; retention follows `ai_memory_backend = mnemopi` and `auto_retain`. |
 | O9 | Confirm the split (tool observations, model lanes, lane faults and assistant text move to the follow-up ADR). Strike 'the sixth FACT field' and model-written `valid_until` from D12, O9, 'Not delivered' and the STATUS row: they exist. Reserve a number or STATUS row for the follow-up. | 4 of 4 | None. |
@@ -431,7 +431,7 @@ Passes: (1) viewpoint pass, six-thinking-hats applied by one scout agent (the sk
 
 O8, O12 and O13 were split. They are recorded as splits; the choices are reversible while the gate is default-off, and the answers above are the ones that survive the other side too. Single-voice findings the owner may want to read: O6 (design critic: pasted prose can become a persistent `instruction` fact; drop that predicate or add a recency tie-break) and O7 (rewind: content from an abandoned branch stays retained, which matters when a user rewinds to retract a secret). O11 is missing from the open-questions list; it exists only in `docs/research/mnemopi-fact-extraction.md:201` (constants).
 
-**Needs the owner: O1, O8, O9, O12, O13.** O3 is closed (owner ruling 2026-12-16).
+**Needs the owner: O8, O9, O12, O13.** O1 and O3 are closed (owner answers 2026-12-16).
 
 ## Owner ruling 2026-12-16
 
@@ -440,7 +440,7 @@ The owner accepted this record on 2026-12-16 with the scope below. Where this se
 - **Accepted scope: S4 and English-only S2.** S2 (model-free fact rules in `none` mode) is limited to the English identity, preference and instruction rows of D5. S4 (fact expiry) is accepted as scoped. S2 still depends on S1 (journal-keyed retention) as written; the ruling does not remove that dependency.
 - **Deferred: S3 and O10.** S3 (the Spanish rows, and the version, dependency and decision rows of D5 in both languages) and O10 (which languages) wait. They are deferred, not rejected. S4's scope also lists a Spanish deadline row; this is read as English-only while S3 is deferred. That reading is not stated in the ruling, and the owner may correct it.
 - **v1 limits: O5 and O7.** Numeric and relative dates (O5) and the behavior after a rewind (O7) are accepted as v1 limits, as recommended.
-- **Still open: O1.** Whether 'no memory model is set' means only `llm_mode = none` (D1) remains an owner question. Under the current reading, default `smol` users get episodes but no facts in v1.
+- **O1 answered (owner, 2026-12-16).** The owner accepted the narrow reading (D1): the rules run only when no memory model is set (`llm_mode = none`). Default `smol` users get episodes but no facts in v1, until the follow-up ADR. O1 is no longer open.
 - **Not ruled here.** The other open questions (O8, O9, O12, O13) are not covered by this entry; their provisional answers stay provisional. O3 was closed by the owner's earlier ruling of 2026-12-16 (see 'Provisional answers').
 
 ## What the review changed
