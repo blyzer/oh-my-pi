@@ -4,7 +4,8 @@
 //! capture stays local; callers authorize the destination before connecting.
 
 use std::{
-	collections::BTreeMap, env, future::Future, io, str::FromStr, sync::Arc, time::Duration,
+	collections::BTreeMap, env, fs, future::Future, io, path::Path, str::FromStr, sync::Arc,
+	time::Duration,
 };
 
 use bytes::Bytes;
