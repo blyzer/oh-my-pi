@@ -99,7 +99,7 @@ grep -rniE --include='*.rs' '(github|gitlab|gitea|bitbucket|buildbuddy|jenkins)'
   | grep -v '/tests/' | grep -v '^crates/ai/' | grep -v 'scrapers/' | grep -v 'forge_adapter' | grep -v 'forge_url'
 ```
 
-Result at `omp2` `b4cd1ca7d6`: 635 matching lines in 40 files. The largest are `crates/app/src/update_cmd.rs` (96),
+Result at `omp2` `b4cd1ca7d6`: 635 matching lines in 129 files. Corrected 2026-12-16: an earlier version of this record said 40 files. Re-running the command above on `b4cd1ca7d6` gives 635 lines in 129 files, so the line count was right and the file count was wrong. The largest are `crates/app/src/update_cmd.rs` (96),
 `crates/ext/src/credential_grant.rs` (37) and `crates/driver/src/secrets/mod.rs` (21).
 
 This is evidence of candidates, not a pass or fail. The amendment's rule (vendor code never enters T0 or T1, ADR 0049)
