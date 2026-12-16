@@ -7,6 +7,7 @@ use std::{
 };
 
 use miette::{IntoDiagnostic as _, WrapErr as _, miette};
+use omp_core::net::is_loopback_socket_addr;
 use omp_proto::{
 	auth::v1::{ProbeCredentialsRequest, auth_client::AuthClient},
 	gateway::v1::{HelloRequest, gateway_client::GatewayClient},
@@ -19,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::{
 	auth_broker_cmd,
 	cli::{AuthGatewayArgs, AuthGatewayCommand},
-	daemon::{DaemonConfig, DaemonHandle, is_loopback_gateway_address},
+	daemon::{DaemonConfig, DaemonHandle},
 	endpoint::LocalEndpoint,
 };
 
@@ -39,7 +40,7 @@ pub enum AuthGatewayError {
 
 /// Accepts only loopback bind addresses (127.0.0.0/8 and `::1`) for `serve`.
 const fn ensure_loopback_bind(bind: SocketAddr) -> Result<(), AuthGatewayError> {
-	if is_loopback_gateway_address(bind) {
+	if is_loopback_socket_addr(bind) {
 		Ok(())
 	} else {
 		Err(AuthGatewayError::NonLoopbackBind(bind))

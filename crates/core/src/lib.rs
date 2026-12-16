@@ -27,6 +27,7 @@ pub mod fs;
 pub mod hash32;
 pub mod location;
 pub mod logging;
+pub mod net;
 #[cfg(feature = "open")]
 pub mod open;
 pub mod path;

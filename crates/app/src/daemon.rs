@@ -20,7 +20,7 @@ use omp_ai::{
 	router::Router,
 	session::{ConversationError, ConversationSessionPlanner},
 };
-use omp_core::{ExposeSecret as _, SecretString, sf};
+use omp_core::{ExposeSecret as _, SecretString, net::is_loopback_socket_addr, sf};
 use omp_journal::blob::{self, BlobStore};
 use omp_proto::{
 	auth::v1::auth_server::AuthServer,
@@ -103,10 +103,20 @@ impl DaemonConfig {
 	}
 }
 
-/// Whether a TCP gateway address is loopback (127.0.0.0/8 or `::1`). The
-/// bearer-authenticated gateway may listen only there until TLS exists.
-pub const fn is_loopback_gateway_address(address: SocketAddr) -> bool {
-	address.ip().is_loopback()
+/// Refuses an endpoint the daemon must not start on. Runs before any state is
+/// created, so a refused start leaves no blob store, device key or bound port.
+/// The bearer-authenticated TCP gateway may listen only on loopback until TLS
+/// exists.
+fn check_endpoint_policy(config: &DaemonConfig) -> Result<(), DaemonError> {
+	if let LocalEndpoint::Tcp(address) = &config.endpoint {
+		if config.bearer_token_file.is_none() {
+			return Err(DaemonError::UnauthenticatedTcp);
+		}
+		if !is_loopback_socket_addr(*address) {
+			return Err(DaemonError::NonLoopbackTcp(*address));
+		}
+	}
+	Ok(())
 }
 
 /// Runtime facts available once registry construction succeeds.
@@ -321,6 +331,7 @@ impl DaemonHandle {
 		config: DaemonConfig,
 		tool_registry: Arc<omp_tool::Registry>,
 	) -> Result<Self, DaemonError> {
+		check_endpoint_policy(&config)?;
 		let data_dir = config
 			.data_dir
 			.clone()
@@ -344,6 +355,7 @@ impl DaemonHandle {
 		tool_registry: Arc<omp_tool::Registry>,
 		live_responses: flume::Sender<omp_ai::event::WorkflowResponse>,
 	) -> Result<Self, DaemonError> {
+		check_endpoint_policy(&config)?;
 		let data_dir = config
 			.data_dir
 			.clone()
@@ -428,12 +440,18 @@ impl DaemonHandle {
 			},
 			LocalEndpoint::Tcp(address) => {
 				let path = bearer_token_file.ok_or(DaemonError::UnauthenticatedTcp)?;
-				if !is_loopback_gateway_address(*address) {
+				if !is_loopback_socket_addr(*address) {
 					return Err(DaemonError::NonLoopbackTcp(*address));
 				}
 				let listener = TcpListener::bind(address)
 					.await
 					.map_err(DaemonError::TcpListen)?;
+				// The address is a literal today, but a bound socket is what clients reach:
+				// check it too.
+				let bound = listener.local_addr().map_err(DaemonError::TcpListen)?;
+				if !is_loopback_socket_addr(bound) {
+					return Err(DaemonError::NonLoopbackTcp(bound));
+				}
 				let incoming = TcpListenerStream::new(listener);
 				{
 					let auth_state =
@@ -597,21 +615,46 @@ mod message_limit_tests {
 }
 
 #[cfg(test)]
-mod gateway_address_tests {
-	use std::net::SocketAddr;
+mod gateway_policy_tests {
+	use super::{DaemonConfig, DaemonError, DaemonHandle, LocalEndpoint};
 
-	use super::is_loopback_gateway_address;
+	/// A non-loopback TCP start is refused before any state is created: no blob
+	/// store, no device key, and the port is left unbound.
+	#[tokio::test]
+	async fn tcp_start_refuses_non_loopback_before_side_effects() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let data_dir = directory.path().join("gateway");
+		// Reserve a free port, release it, then prove the refused start never bound it.
+		let probe = std::net::TcpListener::bind("0.0.0.0:0").expect("probe port");
+		let address = probe.local_addr().expect("probe address");
+		drop(probe);
+		let config = DaemonConfig::tcp(address, directory.path().join("gateway.token"))
+			.with_data_dir(data_dir.clone());
+		let error = DaemonHandle::start(config)
+			.await
+			.err()
+			.expect("non-loopback TCP start is refused");
+		assert!(
+			matches!(error, DaemonError::NonLoopbackTcp(refused) if refused == address),
+			"{error}"
+		);
+		assert!(!data_dir.exists(), "a refused start creates no data directory");
+		std::net::TcpListener::bind(address).expect("refused start left the port unbound");
+	}
 
-	#[test]
-	fn gateway_listens_only_on_loopback_addresses() {
-		for address in ["127.0.0.1:4000", "127.0.0.2:4000", "[::1]:4000"] {
-			let address: SocketAddr = address.parse().expect("socket address");
-			assert!(is_loopback_gateway_address(address), "{address} is loopback");
-		}
-		for address in ["0.0.0.0:4000", "192.168.1.10:4000", "[::]:4000"] {
-			let address: SocketAddr = address.parse().expect("socket address");
-			assert!(!is_loopback_gateway_address(address), "{address} is not loopback");
-		}
+	/// A TCP endpoint without a bearer token is refused as unauthenticated
+	/// before the loopback check runs.
+	#[tokio::test]
+	async fn tcp_start_without_token_is_unauthenticated_error() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let address = "0.0.0.0:4000".parse().expect("socket address");
+		let config = DaemonConfig::local(LocalEndpoint::tcp(address))
+			.with_data_dir(directory.path().join("gateway"));
+		let error = DaemonHandle::start(config)
+			.await
+			.err()
+			.expect("tokenless TCP start is refused");
+		assert!(matches!(error, DaemonError::UnauthenticatedTcp), "{error}");
 	}
 }
 

@@ -167,7 +167,7 @@ pub struct RelayServer {
 impl RelayServer {
 	/// Binds and starts a native relay service on the loopback interface.
 	pub fn start(options: RelayOptions) -> Result<Self, RelayError> {
-		if !options.bind.is_loopback() {
+		if !omp_core::net::is_loopback_ip(options.bind) {
 			return Err(RelayError::NonLoopbackBind { address: options.bind });
 		}
 		let address = SocketAddr::new(options.bind, options.port);
