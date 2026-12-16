@@ -140,6 +140,13 @@ Settled by the code, not open: `auto` thinking survives presets through role sel
 4. `/dump` with no argument behaves as today, and `create_bundle` is not called by the anonymizer.
 5. With each convar off the command is absent and no existing command, tool, schema or convar flag changes.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Accepted:** the 12-03 D3 amendment. It matches the merged A1 code and is stricter.
+- Next slice: P2 (`/modelpreset`).
+
 ## Status in omp
 
 **Status: Partially implemented.**

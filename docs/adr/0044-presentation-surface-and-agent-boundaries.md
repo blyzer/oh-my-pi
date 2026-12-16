@@ -38,3 +38,10 @@ OMP² already has a journal-first session model, typed DOM and cards, a retained
 This ADR does not authorize production refactoring. Implementation may begin only after owner review accepts the minimal direction and each proposed change has a benchmark or concrete compatibility requirement.
 
 The owner accepted the minimal direction (items 1 to 4) on 2026-12-02. Items 5 and 6 stay deferred. The evidence listed under "Required evidence before acceptance" was not produced before that acceptance. Each proposed change still needs a benchmark or a concrete compatibility requirement.
+
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** items 5 and 6. There is no evidence yet, and the required evidence list was never produced.
+- Next slice: None defined; produce the benchmarks first.

@@ -671,6 +671,13 @@ The 2026-12-15 owner answer to question 12 recorded that the exporter-bound devi
 
 The council deferred questions 7 (where the fleet ledger lives), 8 (the `omp-fleet` crate) and 9 (worker version skew). Only F2 and F3 need them. R3a (attach over SSH forwarding), the next slice, does not wait for them. They stay open questions, to be decided when F2 or F3 is scheduled. The "Q9" in the 2026-12-10 amendment is a question of the e2b-microvm research note, not this ADR's question 9; the amendment now says so.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** Q7 (where the fleet ledger lives), Q8 (the `omp-fleet` crate) and Q9 (worker version skew) wait until F2 and F3 need them. The Q9 quoted in the 12-10 amendment is Q9 of `docs/research/e2b-microvm-vibemon-eval.md`, not this ADR's Q9.
+- Next slice: R3a (attach over SSH forwarding); R3b needs Q2 and Q12.
+
 ## Status in omp
 
 Amendment 2026-12-10 (no pause for leased workers in v1) records a decision and changes no code.

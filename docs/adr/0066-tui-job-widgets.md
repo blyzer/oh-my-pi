@@ -316,6 +316,13 @@ No blocker remains open. Machine-reviewed (EGM, three rounds); not owner-approve
 5. S1: malformed `data`, `agent_loop`, subagent, `process` and completed jobs open no feed.
 6. S1: the inspector's scroll arithmetic stays exact with the Output rows present.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** the deferred widgets, charts and specs. They are not designed.
+- Next slice: S1 (newest shell-job output line in /hub); O5 needs a P3 case before merge.
+
 ## Status in omp
 
 **Status: Not started.** Reusable today: `EnvClient::attach_output` and `ProcessAttachment::cancel`, the `Services` feed pattern, the `/hub` inspector and the `AgentView` tick pattern, `omp_tui::decompose`, the P7 PTY harness.

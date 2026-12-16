@@ -39,6 +39,13 @@ After N classified failures inside a window the next plan ranks the route below 
 
 **O2 (research OQ-11). Answered 2026-12-03: run the benchmark first.** Set the failure rate and window that justify a breaker (OQ-11). The breaker is implemented only if that benchmark shows repeated failures above the agreed rate, so this record is not fully accepted until then.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window.
+- Next slice: PRV-01 (feed runtime evidence to the router).
+
 ## Status in omp
 
 **Status: Not started.** No commit on this branch that cites the record implements it (checked with `git log --grep` for 0077 and PRV-0). Decisions 1, 2 and 4 are accepted and unbuilt. Decision 3 waits on the benchmark in O2.

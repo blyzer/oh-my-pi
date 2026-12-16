@@ -609,6 +609,30 @@ Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md
 - **OPEN** Verify whether `extensions/pr-review` can persist typed state (its README is silent; `extensions/green-loop/README.md:17-20` says typed entry kinds and `omp.state` were removed) and read the rest of `device.py`.
 - **OPEN** The OQ-17 comparison's omp2 column and ADR 0053's context do not name `crates/tools/src/review.rs`, which already holds the ompv1 finding and verdict shapes with no user. Correct both notes when the owner has read ADR 0082.
 
+## Council rulings 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Council ruling 2026-12-16' section. The conditional-decisions review read the docs only, not the code. Nothing below is built.
+
+- **OPEN** ADR 0079 (accepted in part): D2 and D3 only, D3 with the two origins `scip` and `syntactic`. D1 and D4 stay proposed, gated on O2.
+- **OPEN** ADR 0080 (accepted in part): D1 accepted; D2 is direction only, gated on B1, B2 and a production embedding user; D3 is discarded and `TinyDevice` is to be deleted. The deletion of `crates/ai/src/local/embedding.rs` and the `AGENTS.md` pointer are not made.
+- **OPEN** ADR 0081: nothing ruled.
+- **OPEN** ADR 0053: **Deferred:** the C-5 gated list (D4 to D7 and VerificationIR 2 to 5). The gate allows only slices A and B for now. Next: Slice A (review checks required gates first).
+- **OPEN** ADR 0058: **Deferred:** X2 (O3), set and reset at the exec tier, and the P0-1 daemon-shell gate. Nothing needs them yet. Next: X1 (the `out` extension).
+- **OPEN** ADR 0039: **Deferred:** Q7 (where the fleet ledger lives), Q8 (the `omp-fleet` crate) and Q9 (worker version skew) wait until F2 and F3 need them. The Q9 quoted in the 12-10 amendment is Q9 of `docs/research/e2b-microvm-vibemon-eval.md`, not this ADR's Q9. Next: R3a (attach over SSH forwarding); R3b needs Q2 and Q12.
+- **OPEN** ADR 0063: **Deferred:** Part B, the macOS intervention guard (O2 to O7, O9 and part of O12). CI cannot prove it and `UserIntervened` is unruled. Next: A1 (layout-aware XKB typing).
+- **OPEN** ADR 0077: **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window. Next: PRV-01 (feed runtime evidence to the router).
+- **OPEN** ADR 0044: **Deferred:** items 5 and 6. There is no evidence yet, and the required evidence list was never produced. Next: None defined; produce the benchmarks first.
+- **OPEN** ADR 0064: **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope. Next: S0a (a dropped call no longer leaves the wrong model selected).
+- **OPEN** ADR 0066: **Deferred:** the deferred widgets, charts and specs. They are not designed. Next: S1 (newest shell-job output line in /hub); O5 needs a P3 case before merge.
+- **OPEN** ADR 0057: **Accepted:** the 12-03 D3 amendment. It matches the merged A1 code and is stricter. Next: P2 (`/modelpreset`).
+- **OPEN** ADR 0060: **Discarded:** L1 to L8. The S0 spike came back NO-GO (cost $0.60 to $1.70 against a $0.10 limit; p95 387 s against 20 s). Close as not needed (class b). Next: None.
+- **OPEN** ADR 0061: **Deferred:** R2, the approval design. Its forgery limit is still under review. Next: S1 (credential scan at publish time).
+- **OPEN** ADR 0070: **Accepted:** the V0 pass lines for the Apple `container` adapter, before any V0 numbers are claimed. Next: B0 (baselines).
+- **OPEN** ADR 0076: **Accepted:** council decisions C1 and C2. The owner may still override them. The ADR says C1 and C2 wait for owner review, and the O9 consent wording must be fixed first. Next: S2b.
+- **OPEN** ADR 0082: **Accepted:** Q7, as the ADR recommends: R4, R10, R11 and R12 are out of this record. O6 is not ruled here. Next: S4 (fold, transition table, persistence). It needs a go-ahead and confirmation of the transition table (call 6).
+- **OPEN** ADR 0084: **Deferred:** Q2 (Gemini programmatic tool calling), Q3 (which unverified items to confirm) and placement 5. The verification plan comes first. Next: Run the verification plan. Q3 blocks it.
+- **OPEN** ADR 0051: **Deferred:** the Mnemopi schema and cross-host leases. Next: Resume-time reconciliation.
+
 ## Landed 2026-12-14 batch (coordinator ledger)
 
 - **DONE** ADR 0055 S4 SEC EDGAR and Semantic Scholar extractors landed on omp2 as `831bdb7851` (feature `152f149a05`, fixes `23c1958a09`, `38b2b0e3ca`, `09e6064401`, fmt `831bdb7851`'s parent); attested 9/9.

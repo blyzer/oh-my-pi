@@ -84,6 +84,13 @@ Update 2026-12-12: the owner answered the questions (see "Owner decisions 2026-1
 
 Update 2026-12-14: an implementation-readiness review of this record for S3 to S9 ran with the `egm-implementation-readiness` agent against `origin/omp2` at `ca74191936`. An earlier review of S2 to S9 ran the same day against `b4e35a3004` and produced owner questions O1 to O10. The second review found the record not ready: no slice after S1 had a scope block, and the owner answers of 2026-12-14 were not in this record. This change drafts the scope blocks (see "Slices S3 to S9") and records the answers (see "Owner decisions 2026-12-14"). It authorizes nothing. Each slice still needs the owner's go-ahead, and S5 to S9 are blocked on the decisions each block lists.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Accepted:** Q7, as the ADR recommends: R4, R10, R11 and R12 are out of this record. O6 is not ruled here.
+- Next slice: S4 (fold, transition table, persistence). It needs a go-ahead and confirmation of the transition table (call 6).
+
 ## Status in omp
 
 Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 landed as `2d8a6d3d14` (#992) on `origin/omp2` (branch commit `136895ba87`). S2 landed on 2026-12-14 in `7f354911df` (on `omp2` at `6b91b09186`); its open defaults O1 (disposition values `Undecided | Decided(accept|revise|publish)`) and O3 (`baseline` and `candidate` kept as fields checked against `target`) were accepted by the owner on 2026-12-14. S3 landed (below); S4 to S9 stay not started; B1 to B9 are answered (2026-12-12) and the follow-ups they name remain. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.

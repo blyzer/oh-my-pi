@@ -199,6 +199,13 @@ Accepting the record applies the owner's answers to the text above. Nothing else
 - **O9 (D2).** Both `env.net.fetch` and `env.net` stay in manifests. There is no alias in `Grants::supported`.
 - **Provisional, not owner answers.** Council decisions C1 and C2 (2026-12-15) stay recorded as COUNCIL-DECIDED. The owner may override them, and their implementation is not authorized until the owner reviews them.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Accepted:** council decisions C1 and C2. The owner may still override them. The ADR says C1 and C2 wait for owner review, and the O9 consent wording must be fixed first.
+- Next slice: S2b.
+
 ## Status in omp
 
 Updated 2026-12-15 (S2b follow-up, the process grant; S1 code on 2026-12-14; S0 docs on 2026-12-03; no decision above changes).

@@ -129,6 +129,13 @@ Settled by the code, not open: the `hub jobs` output cap (64 KiB); `xd://` is co
 6. No existing convar's flags differ after this record's slices land.
 7. `out://` text reaches the user without ending the turn; a body over the bound is refused before dispatch; a write from a subagent is refused by core.
 
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
+
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+
+- **Deferred:** X2 (O3), set and reset at the exec tier, and the P0-1 daemon-shell gate. Nothing needs them yet.
+- Next slice: X1 (the `out` extension).
+
 ## Status in omp
 
 **Status: Partially implemented.**
