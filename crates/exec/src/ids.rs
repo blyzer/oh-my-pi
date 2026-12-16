@@ -14,9 +14,9 @@ string_id!(
 );
 
 string_id!(
-	/// A toolchain derived by an adapter from the repository pins, for example
-	/// `rust:nightly-2026-08-08+nextest-0.9.146+cpython-3.14.7-20260807`. A
-	/// backend profile maps it to an image; an adapter never names one.
+	/// A toolchain derived from a pinned image digest, for example
+	/// `image:sha256:<hex>`. A backend profile maps it to an image; an
+	/// adapter never names one.
 	ToolchainId
 );
 
