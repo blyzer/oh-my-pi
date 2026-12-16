@@ -4204,7 +4204,7 @@ mod tests {
 			.expect("`omp jobs attach <id>` is a registered command");
 		// Without `--journal` the jobs handler refuses with its own message, which
 		// no other handler produces.
-		let error = dispatch(cli)
+		let error = Box::pin(dispatch(cli))
 			.await
 			.expect_err("jobs attach without a journal fails");
 		assert!(
