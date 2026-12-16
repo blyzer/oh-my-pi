@@ -1,6 +1,7 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: Proposed (draft 2026-12-09). Research only; no code changes. The owner has not accepted any placement below.
+- Status: accepted by the owner on 2026-12-09, placements 1 to 3 as core and placement 4 as extension (commit `4c643fa167`, #942). Not decided: placement 5 (capability declaration), question 2 (Gemini programmatic tool calling) and question 3 (which *unverified* items to confirm). No verification or EGM review is recorded, so the *unverified* claims below stay unconfirmed. Research only; no code changes.
+- Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
 ## Context
@@ -55,6 +56,8 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 - Cost counters for budgets (ACUs, container hours, cache writes).
 
 ## Proposed placement (for review, not accepted)
+
+Accepted on 2026-12-09 for placements 1 to 4 (see Status); placement 5 was not named in the acceptance.
 
 1. **Core, request builder:** cache breakpoints, TTLs and the cache-key policy. These change request shape and cost on every turn.
 2. **Core, tool loop:** programmatic tool calling, including `allowed_callers` enforcement and routing each call back to the harness's own executor. The model-side code runs remotely, but the harness still owns every tool invocation.

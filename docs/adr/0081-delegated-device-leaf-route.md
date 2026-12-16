@@ -1,6 +1,6 @@
 # 0081. How the delegated execution backend reaches a mounted device leaf
 
-Status: option B chosen. Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 are replaced by the owner answers of 2026-12-07 (see "Owner answers (2026-12-07)": the grant is folded into ADR 0076, remote envd support is wanted now, the S3 live run is authorised). S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec_buildbuddy/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. The live BuildBuddy run is not done.
+Status: accepted with conditions on 2026-12-16: option B (the route), as the owner chose it on 2026-12-03 (in conversation). The S3 live run passed on 2026-12-09 and again on 2026-12-10; open items are in Amendment (2026-12-16). Owner said to proceed on 2026-12-03, in conversation; provisional answers 2 and 3 are replaced by the owner answers of 2026-12-07 (see "Owner answers (2026-12-07)": the grant is folded into ADR 0076, remote envd support is wanted now, the S3 live run is authorised). S0, S1, S1b and S2 merged (#770, #772, #773, #779). S3 pre-work merged (#854, `fc0fcd6c91`, 2026-12-04): `exec_buildbuddy/start` prompts, `InvokeDevice` no longer blocks its connection, and the frame is run for all four driver operations in the embedded Environment. (Superseded 2026-12-16: the S3 live run passed on 2026-12-09 and again on 2026-12-10; see the S3 sections below.)
 Date: 2026-11-28
 Area: extensions, env protocol, remote execution
 
@@ -216,6 +216,18 @@ Owner decision, option 1, relayed by the controller agent on 2026-12-10 (in conv
 **Reading the older sections.** Where this record says `exec/<leaf>` or `exec@buildbuddy.1`, read the root as `exec_buildbuddy`. That covers the Activation and Decision text and the 2026-12-09 and 2026-12-10 live-run records. Those runs used the retired root `exec`, and their records stay as they were observed.
 
 This record stays Proposed. The verification of this change is in PR #965 and is not claimed here.
+
+## Amendment (2026-12-16): accepted with conditions
+
+- **Accepted:** option B (`InvokeDevice`) as the route. The owner chose it on 2026-12-03 (in conversation; the date in this file). `STATUS.md` dates the choice 2026-11-29, a date this file does not show.
+- **Recorded answers now in force:** owner answers of 2026-12-07 (the grant is folded into ADR 0076; remote envd support is wanted now; the S3 live run is authorized). Per-family device roots (2026-12-10, option 1): `crates/envd/src/device_root.rs:11,13` (prefix `exec_`). The retired shared root `exec` is refused: `crates/e2e/tests/p9_exec_profile_routing.rs:308` asserts the refusal "the device root is not invocable by a client".
+- **Stale claims corrected:** the header "Review status: Draft ... no owner review" and the "Decision (recommendation, not decided)" heading describe 2026-11-28. The claim that the live run is not done is superseded: the S3 live run passed on 2026-12-09 and again on 2026-12-10 after the `get_log` fix.
+- **Still open, not decided here:**
+  - the ADR 0076 grant (capability name, scope; 0076 S2 not started);
+  - remote envd support, which the owner wants now: S2 is proven only for the embedded Environment;
+  - live cancel: `exec_buildbuddy/cancel` returns unsupported, and BuildBuddy's REST API has no cancel endpoint;
+  - question 4 (`green-loop`, `pr-review`, `welcome-chrome` as a separate card): unchanged.
+- **Owner-only (STOP):** a spend cap for any further live run; a stored `buildbuddy` account key (a credential); the credential authority on a remote Environment (ADR 0075 D8, ADR 0047 C1).
 
 ## References
 

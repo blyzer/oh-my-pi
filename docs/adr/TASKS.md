@@ -586,7 +586,7 @@ The record is Proposed; the owner approved O1 on 2026-12-03 and answered O2 on 2
 - **PARTIAL** ADR 0018 amendments, one per slice, in the slice's PR: applied in #994 (S3), #997 (S4) and #1005 (S2); #988 (S1) did not touch ADR 0018.
 - **PARTIAL** Mixed-version behaviour, landed as `4af78809e4` (records `32dca2e4bb`), BuildBuddy 2026-12-14 (branches `test/adr0078-mixed-version`, `test/adr0078-mixed-oldtree`). VERIFIED: a pre-S1 omp refuses schema 5 with `credential store schema 5 is newer than supported schema 4 (https://app.buildbuddy.io/invocation/002d150e-bb56-43ad-b736-0cb9ae405fcf); the flag-off new code keeps schema 4 (https://app.buildbuddy.io/invocation/3e2e6ae0-48a6-4b05-bf0c-32102ab62d92); lease peers across versions, file-mediated (https://app.buildbuddy.io/invocation/836c8dcf-7c58-44c3-a2da-b18c49709ee7). FOUND: S3's stored disable is read as disabled by the pre-S1 pool (https://app.buildbuddy.io/invocation/1acd048b-3f91-44bf-81b3-15e6b001053b). COUNCIL-DECIDED 2026-12-14 (owner may override): accept the S3 terminal disable reaching pre-S1 binaries through the shared `credentials.db` (`enabled = 0`); no guard, recorded in ADR 0078 under "What a user will notice" and Gaps. NOT COVERED: live contention between versions; the pre-S1 CLI's output on refusal.
 
-## ADR 0082 — review session and findings (proposed 2026-12-03)
+## ADR 0082 — review session and findings (accepted with conditions 2026-12-16; draft 2026-12-03)
 
 - **DONE** S3 review kinds in the ADW run journal (`ec76198fa8`, on `omp2`; from `feat/adr0082-s3-journal-kinds`). Six `review.*@1` kinds, `RunRecord::Review(ReviewEvent)`, replay and resume pinned. Clippy `large_enum_variant` fixed by decision 3(a) (`Finding` holds Arc handles; `ReviewEvent` and `RunRecord` at 288 B; `just remote clippy` clean on the changed lines, `892b452b`). Eq deviation: `PartialEq` only, see the ADR.
 
@@ -595,8 +595,8 @@ The record is Proposed; the owner approved O1 on 2026-12-03 and answered O2 on 2
 Draft after the owner accepted option C of `docs/research/oq-17-ir-comparison.md` (ADR 0079 O1): `ReviewIR` is a real type in its own record. Nothing is decided and no code exists. Slices are not defined, because none is grounded in code yet.
 
 - **DONE** Draft written 2026-12-03: owner intent from the parked P14 notes, what ompv1 and omp2 have, the gap (disposition, coverage and finding source recorded by neither), three options (extension types, Rust type, journal kind) and a recommendation.
-- **OPEN** Owner questions 1 to 7 in the ADR (home of the type, storage, severity scale, human source, lifecycle and disposition values, coverage unit, scope of R4 and R10 to R12).
-- **BLOCKED** Slices: blocked on owner questions 1 to 3 and an EGM implementation-readiness review. Do not write slices before them.
+- **DONE** Owner questions 1 to 6 answered 2026-12-12 (home of the type, storage, severity scale, human source, lifecycle and disposition values, coverage unit). Question 7 (scope of R4 and R10 to R12) had no recorded answer; the 2026-12-16 ADR amendment records the recommendation, an agent decision the owner may overturn.
+- **BLOCKED** Slices S4 to S9 each need the owner's go-ahead and their own readiness review before code. S6 is blocked on O6 (coverage when several areas review one file); S9 on O10 (the store outside an ADW run). The implementation-readiness review ran 2026-12-14 (`ca74191936`).
 - **OPEN** Verify whether `extensions/pr-review` can persist typed state (its README is silent; `extensions/green-loop/README.md:17-20` says typed entry kinds and `omp.state` were removed) and read the rest of `device.py`.
 - **OPEN** The OQ-17 comparison's omp2 column and ADR 0053's context do not name `crates/tools/src/review.rs`, which already holds the ompv1 finding and verdict shapes with no user. Correct both notes when the owner has read ADR 0082.
 

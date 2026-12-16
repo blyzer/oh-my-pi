@@ -1,6 +1,6 @@
 # 0049. Tiered integration architecture: lean authority core, generic capability crates, neutral provider contracts, vendors as extensions
 
-Status: accepted 2026-11-09. Phase 0 is recorded. Phases 1–3 landed. Phase 4 has started (PR1: pure `omp-forge` contract, PR2: pure `omp-ci` contract, PR3: `omp-forge-delegated` host router, PR4: `omp-ci-delegated` host router, PR5: `forge@1` and `ci@1` replace `github@3` through those routers). The contract is not stable until GitLab T2 (D2.8).
+Status: accepted 2026-11-09; partially implemented as of 2026-12-16 (see Amendment (2026-12-16)). Phases 0 to 3, the `cap-forge` and `cap-ci` parts of Phase 4, and Phase 5 are landed. The Phase 4 execution remainder (D6 class A) is open. The recorded exceptions stay: `codex_app_server` (2026-11-09) and `forge_url.rs` (2026-12-16). The earlier status line (Phase 4 started, contract not stable until GitLab T2) is superseded.
 Date: 2026-11-09
 Area: runtime/extensions/integrations
 
@@ -294,6 +294,17 @@ On the convention of record the Phase 1 exit holds at `49ae1f1dd5`: both `exec-*
 1. **Count convention (decided, owner, 2026-12-10).** The root crate is not counted: the count is the distinct packages below the crate's own node, as the 2026-12-07 method text says. The root-included figures (363, 357, 293) are one higher than the convention of record (362, 356, 292, 291 on the same commits). The exit does not change: both readings are at most 300 for the landed set.
 
 The `local` (candle) default (D3.7) is not open: the owner accepted "keep heavy local features opt-in" on 2026-12-10 (item 7 under D3).
+
+## Amendment (2026-12-16)
+
+Status reconciled to the code in this checkout (worktree at `8460d432b4`). The sheet row in `STATUS.md` reads Partially implemented, which matches.
+
+- **Phase 4 PR5 text is stale.** `GithubService`, `GithubForgeAdapter` and `GithubCiAdapter` no longer exist in `crates/` (zero `GithubService` hits). The forge and CI adapters are now under `crates/envd/src/forge_adapter/` (`DynCiAdapter`, `dyn_ci.rs:179`). The statements that `run_watch`'s poll loop stays inside `GithubService` and that `GithubForgeAdapter::view_change_request` serves `pr://` reads describe the removed types. Where the poll loop lives now is not re-verified here.
+- **Phase 1 exit is met** at 292 distinct packages under the count convention of record (2026-12-10 amendment; 293 root-included, under the 300 budget). The 2026-12-07 sentence "Phase 1 exit is not met" describes the superseded measurement.
+- **Recorded exception `forge_url.rs` (2026-12-16) confirmed.** `crates/envd/src/forge_url.rs:129` still builds `https://api.github.com{path}`, so the exception row stays as written.
+- **Still open:** the Phase 4 execution remainder (`TASKS.md`: "OPEN Phase 4 (D6 class A, execution remainder)"), and the ENVD-02 residue: the driver still reaches `omp_envd::` (for example `crates/driver/src/cleanse/production.rs:201` calls `probe_sandbox`).
+
+No decision in this ADR changed.
 
 ## References
 - ADRs 0024, 0025, 0027, 0028, 0036, 0040 (2026-11-05 amendment), 0045, 0046, 0047 (2026-11-05 amendment), 0050 (accepted 2026-11-11; Phase 2S).

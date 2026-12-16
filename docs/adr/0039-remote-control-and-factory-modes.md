@@ -1,6 +1,6 @@
 # 0039. Remote control is a session-control projection; the factory is a leased fleet over the one job primitive
 
-Status: proposed
+Status: accepted in part by the owner on 2026-12-15. The owner answered questions 1 to 6 and 10 to 12 (questions 1 to 5 and 11 by the 2026-10-26 amendment; 6a, 10a, 10b and 12a as recommended; 10 and 12 signed off). Questions 7 to 9 have no recorded answer. The ADR 0039 A3 text sign-off (0039-Q12a-S5) is open with the owner. Partially implemented; see Amendment (2026-12-16). Earlier status: proposed.
 Date: 2026-09-29
 Area: runtime
 
@@ -636,6 +636,17 @@ An ADW run is never itself a workstream. A workstream owns several runs, some co
 ## Amendment (2026-12-10): no pause for leased workers in v1
 
 The owner decided (Q9 of `docs/research/e2b-microvm-vibemon-eval.md` section 6) that pause is not used for leased workers in v1. The lease rules above are unchanged. A result, renewal or artifact claim with a stale `lease_gen` is refused (Fencing), and an expired lease requeues the item at the same attempt with a new `lease_gen` (Expiry). No rule makes a lease TTL longer than a pause, so a worker that is paused past its TTL and resumes after requeue has its result refused. A pause-tolerant lease is a future record, if a need is shown. This sets no MicroVM design; see ADR 0052 Amendment (2026-12-10).
+
+## Amendment (2026-12-16): status reconciled; TLS statements corrected
+
+The header status is reconciled to the accepted-in-part record above. The sheet row (`STATUS.md`) already reads Partially implemented.
+
+- **TLS listener is built (Q12a-S3, `omp2` `0f4ccc14c3`).** The Context table row that says "There is no TLS: `omp_rpc::{server_tls, client_tls}` have no caller", and the R3b text that calls the listener unwired, describe the superseded state. In code: `crates/rpc/src/tls.rs:74` (`Acceptor`), loaded by `crates/app/src/daemon.rs:143` and `crates/app/src/auth_gateway_cmd.rs:89`; a non-loopback bind without TLS is refused by `ListenerPolicy::for_bind` (`crates/rpc/src/policy.rs:50`); proof `crates/e2e/tests/p17_gateway_tls.rs`.
+- **R3b is not complete.** Pairing, enrolment, the device challenge and token and lease work remain OPEN in `TASKS.md` (0039-Q6a-S2 to S10; 0039-Q10a-S1 to S6; 0039-Q10b-S1 to S4). 0039-Q12a-S5 (ADR A3 text) is OPEN.
+- **Resume and fork are still UNIMPLEMENTED** in `SessionControlRpc::open` (`crates/serve/src/session.rs`; the test at its line 897 pins the refusal).
+- **Not decided:** questions 7 (fleet ledger shape), 8 (crate for `omp-fleet`) and 9 (worker version skew) have no recorded answer. They are not decided here.
+
+No decision text in this ADR changed.
 
 ## Status in omp
 

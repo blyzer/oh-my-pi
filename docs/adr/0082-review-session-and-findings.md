@@ -1,6 +1,6 @@
 # 0082. A review session is a recorded object, kept apart from verification
 
-Status: proposed (three options compared; the owner answered the questions on 2026-12-12 and the answers are recorded below; S0 recorded; S1 and S2 landed on `omp2`; S3 landed on `omp2` as `ec76198fa8`; S4 and later not started)
+Status: accepted by the owner on 2026-12-16, with conditions. The owner's answers of 2026-12-12 (questions 1 to 6, B1 to B9) and 2026-12-14 (O1 to O10) are recorded below. Question 7 had no recorded answer and is decided here per the recommendation (see Amendment (2026-12-16)). S0 to S3 landed on `omp2` (S1 `2d8a6d3d14`, S2 `7f354911df`, S3 `ec76198fa8`). S4 to S9 are not authorized: each needs the owner's go-ahead, and S6 and S9 are blocked on O6 and O10. Earlier status: proposed, three options compared.
 Date: 2026-12-03
 Area: runtime
 
@@ -397,6 +397,14 @@ Persist a review that runs outside an ADW run. O10 says a journal, not an extens
 - **Acceptance when unblocked** (named tests): `a_standalone_review_persists_and_replays_after_restart`; `storage_reports_durable_with_the_journal_id`; `a_standalone_log_refuses_adw_records` (the vocabularies do not mix); `the_review_journal_is_collected_per_policy`.
 - **Gate:** the three decisions answered.
 
+
+## Amendment (2026-12-16): accepted with conditions
+
+- **Question 7 (are R4 and R10 to R12 out of this record?) decided here, not by the owner.** The 2026-12-12 answers left it open with the recommendation standing. Recorded as the recommendation: R4, R10, R11 and R12 are separate records if wanted, and none is in this record. No slice S1 to S3 needs them; R12 matters to S8, which is blocked anyway. The owner may overturn this.
+- **Stale baseline superseded.** The "Status in omp" statement that no `ReviewSession`, disposition, coverage or finding-source type exists under `crates/` is out of date. Now: `crates/review/src/session.rs:55` (`ReviewDisposition`) and `:70` (`ReviewSession`); `crates/review/src/finding.rs:80` (`FindingPublication`), `:149` (`FindingState`), `:215` (`FindingFingerprint`), `:231` (`Finding`).
+- **S1 to S3 are in the tree.** S1 is `2d8a6d3d14` (the `omp-review` crate; #992). S2 is `7f354911df`. S3 is `ec76198fa8`: the `review.*` run-journal kinds at `crates/journal/src/runlog.rs:34` and `RunRecord::Review(ReviewEvent)` at `runlog.rs:255`.
+- **Open follow-up (TASKS.md, ADR 0082 S3 entry).** An envd `struct Finding` (`crates/envd/src/security_scan/model.rs:79`) shares its name with the review `Finding` (`crates/review/src/finding.rs:231`). The ADR does not address this; it stays open until decided.
+- **Authorization.** This amendment authorizes none of S4 to S9. Each slice needs the owner's go-ahead and its own readiness review before code. S6 is blocked on O6 (coverage when several areas review one file). S9 is blocked on O10 (the store outside an ADW run is open).
 
 ## References
 
