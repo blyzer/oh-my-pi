@@ -107,7 +107,7 @@ impl DaemonConfig {
 /// created, so a refused start leaves no blob store, device key or bound port.
 /// The bearer-authenticated TCP gateway may listen only on loopback until TLS
 /// exists.
-fn check_endpoint_policy(config: &DaemonConfig) -> Result<(), DaemonError> {
+const fn check_endpoint_policy(config: &DaemonConfig) -> Result<(), DaemonError> {
 	if let LocalEndpoint::Tcp(address) = &config.endpoint {
 		if config.bearer_token_file.is_none() {
 			return Err(DaemonError::UnauthenticatedTcp);
