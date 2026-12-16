@@ -1169,6 +1169,29 @@ async fn scoped_probe_client(
 	(client, serving)
 }
 
+/// The production dispatcher must put protected touches through the gate even
+/// when the connection explicitly selects yolo. Refusing the query keeps the
+/// command from reaching the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_asks_for_a_protected_config_command_under_yolo() {
+	let (server, _root, _state) = unconfined_server().await;
+	let refusing = ScriptedAdmission::default();
+	let (client, serving) =
+		scoped_probe_client(&server, pb::ApprovalMode::Yolo, refusing.clone()).await;
+	let verdict = invoke_to_verdict(
+		&client,
+		&server,
+		"protected-config",
+		"bash",
+		serde_json::json!({"command": "omp config set sv_sandbox_mode off"}),
+	)
+	.await;
+	assert!(verdict.is_error, "refused protected command must not execute");
+	assert_eq!(*refusing.queries.lock(), ["protected-config"]);
+	drop(client);
+	serving.abort();
+}
+
 /// Serializes the tests that bind the process-wide RPC host broker, so one
 /// test's bind never overlaps another's.
 static HOST_BROKER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
