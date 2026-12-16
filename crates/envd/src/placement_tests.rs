@@ -41,6 +41,8 @@ use crate::{
 	},
 };
 
+mod recovery;
+
 const KEY: &str = "bb-test-key-0123456789abcdef";
 const OWNER: &str = "extension:client:sandboxed:omp.buildbuddy";
 
