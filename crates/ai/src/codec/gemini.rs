@@ -1183,6 +1183,9 @@ impl GeminiCodec {
 					"hosted_tools.retrieval",
 					"Gemini GenerateContent has no portable named-store retrieval projection",
 				)),
+				HostedTool::Advisor { .. } => {
+					return Err(GoogleCodecError::capability("hosted_tools.advisor"));
+				},
 			}
 		}
 		if options.google_search {

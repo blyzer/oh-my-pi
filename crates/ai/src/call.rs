@@ -863,6 +863,16 @@ pub enum HostedTool {
 		/// Named provider stores.
 		stores: Arc<[Str]>,
 	},
+	/// Provider-hosted advisor: the executor model consults `model` inside one
+	/// request. Lowered only by the direct Anthropic codec (ADR 0074).
+	Advisor {
+		/// Advisor model selector on the same provider.
+		model:      Str,
+		/// Advisor calls allowed per turn; `None` leaves the provider default.
+		max_uses:   Option<u32>,
+		/// Advisor output cap per call, in tokens (minimum 1024).
+		max_tokens: u32,
+	},
 }
 
 /// Caller intent for model tool selection.

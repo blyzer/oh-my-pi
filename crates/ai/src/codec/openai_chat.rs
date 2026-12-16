@@ -1567,24 +1567,25 @@ fn lower_hosted_tools(
 	if profile.hosted_tools == HostedToolWireFormat::Unsupported {
 		return Err(capability_error());
 	}
-	Ok(tools
+	tools
 		.iter()
 		.map(|tool| match tool {
 			HostedTool::WebSearch { allowed_domains, blocked_domains, recency_days } => {
-				WireTool::WebSearch {
+				Ok(WireTool::WebSearch {
 					web_search: Some(WebSearchOptions {
 						allowed_domains: allowed_domains.to_vec(),
 						blocked_domains: blocked_domains.to_vec(),
 						recency_days:    *recency_days,
 					}),
-				}
+				})
 			},
-			HostedTool::CodeExecution => WireTool::CodeInterpreter,
-			HostedTool::Retrieval { stores } => WireTool::FileSearch {
+			HostedTool::CodeExecution => Ok(WireTool::CodeInterpreter),
+			HostedTool::Retrieval { stores } => Ok(WireTool::FileSearch {
 				file_search: FileSearchOptions { vector_store_ids: stores.to_vec() },
-			},
+			}),
+			HostedTool::Advisor { .. } => Err(capability_error()),
 		})
-		.collect())
+		.collect()
 }
 
 fn lower_tool_choice(

@@ -853,6 +853,9 @@ pub enum ResponsesEncodeError {
 	UnsupportedComputerUse,
 	/// Route policy explicitly rejects the supplied computer-use configuration.
 	UnsupportedComputerUseConfig,
+	/// The provider-hosted advisor tool is only lowered by the direct Anthropic
+	/// codec.
+	UnsupportedAdvisor,
 	/// Compatible session binding contained malformed or contradictory provider
 	/// state.
 	MalformedServerState,
@@ -2966,6 +2969,7 @@ impl OpenAiResponsesCodec {
 					vector_store_ids:    stores.to_vec(),
 					container:           None,
 				},
+				HostedTool::Advisor { .. } => return Err(ResponsesEncodeError::UnsupportedAdvisor),
 			});
 		}
 		let tool_choice = match &request.tool_choice {
@@ -4152,6 +4156,9 @@ impl Codec for OpenAiResponsesCodec {
 				},
 				ResponsesEncodeError::UnsupportedComputerUseConfig => {
 					encoding_error("unsupported_responses_computer_use_config")
+				},
+				ResponsesEncodeError::UnsupportedAdvisor => {
+					encoding_error("unsupported_responses_advisor")
 				},
 				ResponsesEncodeError::MalformedServerState => {
 					encoding_error("malformed_responses_server_state")

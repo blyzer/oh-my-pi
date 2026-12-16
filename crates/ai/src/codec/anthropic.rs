@@ -74,6 +74,10 @@ const CLAUDE_CODE_UTILITY_BETAS: &[&str] = &[
 ];
 /// Beta required for native context-management edits.
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+/// Beta header required by the server-side advisor tool (ADR 0074).
+const ADVISOR_BETA: &str = "advisor-tool-2026-03-01";
+/// Smallest advisor output cap the provider accepts (ADR 0074).
+const ADVISOR_MIN_MAX_TOKENS: u32 = 1024;
 /// OAuth beta required for native effort controls.
 const CLAUDE_CODE_EFFORT_BETA: &str = "effort-2025-11-24";
 /// Subscription fallback-credit beta emitted after optional effort.
@@ -429,6 +433,12 @@ pub struct HostedToolDefinition {
 	/// Domains excluded from results.
 	#[serde(skip_serializing_if = "Vec::is_empty", default)]
 	pub blocked_domains: Vec<Str>,
+	/// Advisor model selector (advisor tool only).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub model:           Option<Str>,
+	/// Advisor output cap per call (advisor tool only).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_tokens:      Option<u32>,
 	/// Server-tool cache breakpoint.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cache_control:   Option<CacheControl>,
@@ -1431,6 +1441,8 @@ pub fn lower_chat(
 					citations:       None,
 					allowed_domains: allowed_domains.iter().cloned().collect(),
 					blocked_domains: blocked_domains.iter().cloned().collect(),
+					model:           None,
+					max_tokens:      None,
 					cache_control:   None,
 				}));
 			},
@@ -1441,10 +1453,28 @@ pub fn lower_chat(
 				citations:       None,
 				allowed_domains: Vec::new(),
 				blocked_domains: Vec::new(),
+				model:           None,
+				max_tokens:      None,
 				cache_control:   None,
 			})),
 			HostedTool::Retrieval { .. } => {
 				return Err(capability_error("anthropic.hosted_retrieval.unsupported"));
+			},
+			HostedTool::Advisor { model, max_uses, max_tokens } => {
+				if *max_tokens < ADVISOR_MIN_MAX_TOKENS {
+					return Err(capability_error("anthropic.advisor.max_tokens_below_minimum"));
+				}
+				body.tools.push(Tool::Hosted(HostedToolDefinition {
+					kind:            sf!("advisor_20260301"),
+					name:            sf!("advisor"),
+					max_uses:        *max_uses,
+					citations:       None,
+					allowed_domains: Vec::new(),
+					blocked_domains: Vec::new(),
+					model:           Some(model.clone()),
+					max_tokens:      Some(*max_tokens),
+					cache_control:   None,
+				}));
 			},
 		}
 	}
@@ -2262,6 +2292,18 @@ impl Codec for AnthropicCodec {
 		} else {
 			self.betas.clone()
 		};
+		if request
+			.hosted_tools
+			.iter()
+			.any(|tool| matches!(tool, HostedTool::Advisor { .. }))
+		{
+			if self.adapter != AnthropicAdapter::Direct
+				|| context.route.provider.as_str() != "anthropic"
+			{
+				return Err(capability_error("anthropic.advisor.route_unsupported"));
+			}
+			betas.insert(sf!(ADVISOR_BETA));
+		}
 		if has_context_management {
 			betas.insert(sf!(CONTEXT_MANAGEMENT_BETA));
 		}
@@ -5611,6 +5653,132 @@ mod tests {
 		assert_eq!(
 			provider_error(sf!("authentication_error"), sf!("expired"), true).action,
 			RetryAction::Never,
+		);
+	}
+
+	/// Encodes one chat that carries the advisor hosted tool on the first
+	/// catalog route for `provider` that uses the `anthropic` codec.
+	fn encode_advisor(
+		provider: &str,
+		codec: AnthropicCodec,
+		max_tokens: u32,
+	) -> Result<EncodedRequest, Error> {
+		let catalog = Catalog::embedded();
+		let model = catalog
+			.models()
+			.iter()
+			.find(|model| {
+				model.routes.iter().any(|id| {
+					catalog.route(id).is_some_and(|route| {
+						route.provider.as_str() == provider && route.codec.as_str() == "anthropic"
+					})
+				})
+			})
+			.expect("embedded model on an Anthropic-codec route");
+		let route = model
+			.routes
+			.iter()
+			.filter_map(|id| catalog.route(id))
+			.find(|route| route.provider.as_str() == provider && route.codec.as_str() == "anthropic")
+			.expect("embedded Anthropic-codec route");
+		let wire_model = model
+			.wire_ids
+			.iter()
+			.find(|(id, _)| id == &route.id)
+			.expect("Anthropic-codec wire model")
+			.1
+			.clone();
+		let target = WireTarget {
+			route: route.id.clone(),
+			codec: route.codec.clone(),
+			endpoint: route.endpoint.clone(),
+			wire_model,
+		};
+		let policy = catalog
+			.wire_policy(&model.wire_policy)
+			.expect("Anthropic wire policy");
+		let request_id = RequestId::new("anthropic-advisor");
+		let context = EncodeContext {
+			request_id: &request_id,
+			auth_scheme: Some(AuthAuthScheme::ApiKey),
+			route,
+			target: Some(&target),
+			policy,
+			..EncodeContext::default()
+		};
+		let mut chat = canonical_chat(&["caller system"]);
+		chat.hosted_tools = Arc::from([HostedTool::Advisor {
+			model: sf!("claude-opus-5-5"),
+			max_uses: Some(1),
+			max_tokens,
+		}]);
+		codec.encode(&context, &OperationCall::Chat(Arc::new(chat)))
+	}
+
+	#[test]
+	fn advisor_tool_lowers_to_one_entry_and_one_beta_on_direct_anthropic() {
+		// The beta is already present, so insertion must not duplicate it.
+		let codec = AnthropicCodec::direct().with_betas([sf!("advisor-tool-2026-03-01")]);
+		let encoded = encode_advisor("anthropic", codec, 2048).expect("advisor request encodes");
+		let request = finalize_auth(&encoded, CredentialKind::ApiKey);
+		let beta = request.headers()["anthropic-beta"]
+			.to_str()
+			.expect("beta header");
+		assert_eq!(beta.matches("advisor-tool-2026-03-01").count(), 1, "{beta}");
+		let body: serde_json::Value = serde_json::from_slice(request.body()).expect("body json");
+		let advisor = body["tools"]
+			.as_array()
+			.expect("tools array")
+			.iter()
+			.find(|tool| tool["type"] == "advisor_20260301")
+			.expect("advisor tool entry");
+		assert_eq!(
+			advisor,
+			&serde_json::json!({
+				"type": "advisor_20260301",
+				"name": "advisor",
+				"model": "claude-opus-5-5",
+				"max_uses": 1,
+				"max_tokens": 2048,
+			})
+		);
+	}
+
+	#[test]
+	fn advisor_tool_rejects_max_tokens_below_the_minimum_before_sending() {
+		let Err(error) = encode_advisor("anthropic", AnthropicCodec::direct(), 1023) else {
+			panic!("1023 is below the advisor minimum");
+		};
+		assert_eq!(error.kind, ErrorKind::CapabilityMismatch);
+		assert!(
+			matches!(error.detail_ref(), Some(ErrorDetail::Capability { feature, .. }) if feature == "anthropic.advisor.max_tokens_below_minimum"),
+			"{error:?}"
+		);
+	}
+
+	#[test]
+	fn advisor_tool_is_refused_on_cloud_adapters() {
+		let Err(error) = encode_advisor("anthropic", AnthropicCodec::vertex(), 2048) else {
+			panic!("the Vertex adapter does not carry the advisor tool");
+		};
+		assert_eq!(error.kind, ErrorKind::CapabilityMismatch);
+		assert!(
+			matches!(error.detail_ref(), Some(ErrorDetail::Capability { feature, .. }) if feature == "anthropic.advisor.route_unsupported"),
+			"{error:?}"
+		);
+	}
+
+	#[test]
+	fn advisor_tool_is_refused_on_other_anthropic_compatible_providers() {
+		// Direct adapter, but a third-party provider that speaks the Anthropic
+		// Messages codec must not receive the Anthropic-only advisor tool.
+		let Err(error) = encode_advisor("zai", AnthropicCodec::direct(), 2048) else {
+			panic!("zai does not carry the advisor tool");
+		};
+		assert_eq!(error.kind, ErrorKind::CapabilityMismatch);
+		assert!(
+			matches!(error.detail_ref(), Some(ErrorDetail::Capability { feature, .. }) if feature == "anthropic.advisor.route_unsupported"),
+			"{error:?}"
 		);
 	}
 }

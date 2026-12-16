@@ -1,0 +1,32 @@
+# S0 recording, direct API, 2026-12-16
+# request: fixtures/llm-oracle/anthropic/advisor/s0-request.json
+## response headers (api-key header omitted)
+HTTP/2 200 
+date: Wed, 16 Dec 2026 11:00:35 GMT
+content-type: application/json
+anthropic-ratelimit-input-tokens-limit: 2000000
+anthropic-ratelimit-input-tokens-remaining: 1961000
+anthropic-ratelimit-input-tokens-reset: 2026-12-16T11:00:36Z
+anthropic-ratelimit-output-tokens-limit: 400000
+anthropic-ratelimit-output-tokens-remaining: 400000
+anthropic-ratelimit-output-tokens-reset: 2026-12-16T11:00:35Z
+anthropic-ratelimit-requests-limit: 4000
+anthropic-ratelimit-requests-remaining: 3999
+anthropic-ratelimit-requests-reset: 2026-12-16T11:00:28Z
+anthropic-ratelimit-tokens-limit: 2400000
+anthropic-ratelimit-tokens-remaining: 2361000
+anthropic-ratelimit-tokens-reset: 2026-12-16T11:00:35Z
+accept-encoding: gzip, identity
+strict-transport-security: max-age=31536000; includeSubDomains; preload
+traceresponse: 00-9c10621d4fece04325dcf20aea5b802d-f2fc94f202f6c6e4-01
+anthropic-organization-id: 7a94ecb1-3603-49ce-af5e-9ae87c8a58b2
+anthropic-workspace-id: wrkspc_016NMSuEjpJKVVFtUZkUqQjW
+vary: Accept-Encoding
+content-security-policy: default-src 'none'; frame-ancestors 'none'
+server-timing: x-originResponse;dur=7318
+server: cloudflare
+cf-cache-status: DYNAMIC
+x-robots-tag: none
+
+## response body
+{"model":"claude-sonnet-5-5","id":"msg_011Ci5HisJE5UTd4xGYqNHis","type":"message","role":"assistant","content":[{"type":"server_tool_use","id":"srvtoolu_011731nFNSaA59CbaH8L3ZZ9","name":"advisor","input":{},"caller":{"type":"direct"}},{"type":"advisor_tool_result","tool_use_id":"srvtoolu_011731nFNSaA59CbaH8L3ZZ9","content":{"type":"advisor_redacted_result","encrypted_content":"ErcJCjYIFhgCIiQ3YTk0ZWNiMS0zNjAzLTQ5Y2UtYWY1ZS05YWU4N2M4YTU4YjIqCmFkdmlzb3JfdjESDJdvVOwr44uD0SemWRoMnNh6EkkzJmN7hEg2IjCWWnWjeg/f/Brsx9ky5DFvRT6AepSqFVuLDCAsDtIWAo9CzvWVq7edVTDu8JaS2ZsqrghKC39aOsl8rcDuFOi/pkMWOMQLvOzYdeXDyAG4LcQJ0O6MzoY1UyQTi7vJ6Ns2iWD9IVN9Qet+0AiUOmJxlkmGsfyhMp1c3qRAX2DCsZZCTPg6L7ketDYiYVWjcpxjmkIOWR6aBSrJhy+A0ftkyn5Br54WyGUXZduo3tewWDn80bvysTCEYxSXMJSwrAzvj2YAa01TAKEgUberUPfu4nkif6CwdtHSCune9e3jA51c5j1dHb7Sbjab5DgU+PurJH4hXsYRyHTygyrdSunXVOdzCgY8Ge7OzT20syM5yVc5orKnqX2ilWMpyNLMtVDlhKZuO2bdNl0SWutZgY6I4CQbkSx1tepK/cNWsuR7Q8jbHy5E7+3YSJ3PIyTVzYZ5U3x0CNqwrY+UxM1+P/c7oD8VxxkOC6Eg+/pEPhOiTzybWWw2lefiibaFcNKrTiBik0qEi8d+VVuwrholg+m4dJpMHtECMoIGJkOLFPbSP8LniADdeXBFVG802jAOh8+L/lG2oJW2tUVvIaf0oDEGFffgH76phultoi2rGZkKAXII4H1hsOuXpOBtkrFfhdGDXlqJtoqgLu/UGHxYGuz1NvrKG2lkAmsJzokudP/OJrWCVEbVb9Hz3KO6WBvqFOMtFU82KV07o942gI+FMp3HoL67EeorZOYSwj57WihTk+LwVlkZ3EBv1pwT1Mp3IfY1UZ6DTqXCK8LMOprdBgrW1LCMZN4S59o5gac0UZ7CZk3QPF+7fj9Wg4Gecohf/Ns81Jp2T9CcShSsrLSED7e3Xn5aGAYkdPpbTy+R/ESeDcOj11Q8fDi0s/XVABOiFcUupd3NQq59B5Aq0dIRAhXRrbsU2J+kjUWW+kKFVqr8vXRHl1a037ryeHnlBixc5nqiRYINXYfU8cQY20N10DzMlvEyxmWcAvhmxwe4SAVn8rL1tljLbpGp36g7mwgFuLdrKlS+X70QKShzHm21fEVUvL9IEq849n6s6BdJ35+cI0aLYrX55dQc6TU3QCDjz2ECEuSJiAj1mB+y0qGkd8Nwtjv5uoo3qljQXwbvV8UqBEEM5NXwshzFdtnztqIOYoti7kXgqm0xOnXwmOcv3TDYyD6ROcFY1+A0zaiscopxqhLUgbLZUqbGUuTZWyz1uTSzMLsBIspm75fUpssk7WPcDxY201/jMBWs3j33tY7y8sILS+2Ve6Nt7e7wFhTsCX6kjHFk2TQRADfocBMlwB5E928l9cKQWsyxLobVQe3BEudJc+A8NLZ0DVRK9BbJmCEih0NEnaAtPbwTocAsuD5WmnGdS5y7LSy3BK/0Y7wDsMa7FVxPAbeLrvQSBKagcMONeWf9NEL7A0K/6CeKpnlXc6E/MT9Mmgz8640sa3zNs8WSsEstCNNRBzkmwFuRmo0OpC89Z3xmgDC4+WS/n4ZDTBgJ","stop_reason":"end_turn"}},{"type":"text","text":"It's generally not safe, because any script on the page (for example, one injected through XSS) can read localStorage, so use an HttpOnly, Secure, SameSite cookie instead, or, if you have to use localStorage, keep tokens short-lived and enforce a strict CSP."}],"container":null,"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2480,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"iterations":[{"input_tokens":1031,"output_tokens":26,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"message"},{"input_tokens":2636,"output_tokens":406,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"advisor_message","model":"claude-opus-5-5"},{"input_tokens":1449,"output_tokens":91,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"message"}],"output_tokens":117,"output_tokens_details":{"thinking_tokens":0},"service_tier":"standard","inference_geo":"global","speed":"standard","server_tool_use":{"web_search_requests":0,"web_fetch_requests":0}},"diagnostics":null}
