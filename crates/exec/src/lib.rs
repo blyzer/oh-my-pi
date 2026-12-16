@@ -20,9 +20,10 @@
 //! 	ImageDigest, Intent, Placement, Platform, RepoPins, place,
 //! };
 //!
-//! let pins = RepoPins::for_image(ImageDigest::parse(
-//! 	"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-//! )?);
+//! let pins = RepoPins::for_image(
+//! 	ImageDigest::parse("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+//! 		.expect("a well-formed image digest"),
+//! );
 //! let command = BuildCommand {
 //! 	id:          ExecutionId::new_static("run-1"),
 //! 	argv:        [Str::new_static("just"), Str::new_static("fmt")].into(),
