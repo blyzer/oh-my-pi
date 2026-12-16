@@ -486,7 +486,8 @@ Docs `docs/adr/0076-extension-permission-middle-level.md`. Accepted 2026-12-16 o
 - **OPEN** S0 remainder: align the other document names with the code's; the three manifests that do not parse (`green-loop`, `pr-review`, `welcome-chrome`); the effect half of the `remote-approve` network grant; the `approvals.decide` capability.
 - **DONE** S1 data model, landed on omp2 as `c3983c327f` (code `ba84e7999f`, records `6a6cbad72e`; merged 2026-12-14): optional `[scopes]` for `env.exec`, `env.net`, `env.fs.*`, `env.doc.*`; scopes covered by the capability and graph digests; a scoped capability granted only by its exact scope; `--yes` refused for a scoped manifest; signed index releases carry scopes; `pr-review` and `buildbuddy` migrated, the others unscoped. Proofs on BuildBuddy as recorded in the ADR's Status.
 - **OPEN** `pr-review` does not parse yet (`settings.areas`), so its scope is inert; `env.net.fetch` consent wording (O9) before S2.
-- **OPEN** S2 Environment-side enforcement (`net` first), S3 operator narrowing, S4 kernel side (`env.fs` scope), S5 loose ends.
+- **DONE** S2 Environment-side enforcement for `env.net` and `env.exec` scopes: code commit `27f0f48e5e` (2026-12-14) is on `omp2`; draft PR #1011 was closed without merge.
+- **OPEN** S3 operator narrowing, S4 kernel side (`env.fs` scope), S5 loose ends.
 
 - **IMPLEMENTED S2b** (opened 2026-12-14; decisions 1 and 2 of the 2026-12-15 council implemented in `7b28108b14`, `e81a86046c` and `6ea71aa44d`, tests in `07c2e2173f`; branch `feat/adr0076-s2-tests`, not merged): `StartProcess` gated under `env.exec`; `omp.env.sh.*` pinned closed to workers; the `SV_EXEC_REMOTE_ENDPOINT` manifest-copy remedy in `extensions/buildbuddy/README.md`; drift test `scope_gates_cover_every_env_exec_and_env_net_frame`; D4 deviation recorded in ADR 0076. Restart and input to a named process are refused under the scope. Named processes are owner-scoped in the exec host (decision 1); extension named-process frames on the wire are refused by the `env.process` grant (no invocation envelope carries it); a `detach` from a shell run is host-owned and fail-closed (residual).
 
@@ -631,12 +632,13 @@ The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Co
 - **OPEN** ADR 0076: **Accepted:** council decisions C1 and C2. The owner may still override them. The ADR says C1 and C2 wait for owner review, and the O9 consent wording must be fixed first. Next: S2b.
 - **OPEN** ADR 0082: **Accepted:** Q7, as the ADR recommends: R4, R10, R11 and R12 are out of this record. O6 is not ruled here. Next: S4 (fold, transition table, persistence). It needs a go-ahead and confirmation of the transition table (call 6).
 - **OPEN** ADR 0084: **Deferred:** Q2 (Gemini programmatic tool calling), Q3 (which unverified items to confirm) and placement 5. The verification plan comes first. Next: Run the verification plan. Q3 blocks it.
+- **DONE** Doc fixes (council 2026-12-16): 0068 D6 now says 32,768 (O24); 0084 has its Status line, matching STATUS.md; 0050 WC1 row and write-contract paragraph; 0076 S2 state in this file.
 - **OPEN** ADR 0051: **Deferred:** the Mnemopi schema and cross-host leases. Next: Resume-time reconciliation.
 
 ## Landed 2026-12-14 batch (coordinator ledger)
 
 - **DONE** ADR 0055 S4 SEC EDGAR and Semantic Scholar extractors landed on omp2 as `831bdb7851` (feature `152f149a05`, fixes `23c1958a09`, `38b2b0e3ca`, `09e6064401`, fmt `831bdb7851`'s parent); attested 9/9.
-- **DONE** ADR 0076 S1 scoped grant digests, consent display and `--yes` e2e landed as `c3983c327f`; attested 9/9. S2 is not on omp2; draft PR #1011 is open against the no-PR rule and awaits an owner decision.
+- **DONE** ADR 0076 S1 scoped grant digests, consent display and `--yes` e2e landed as `c3983c327f`; attested 9/9. S2 is on `omp2` as `27f0f48e5e`; draft PR #1011 was closed without merge.
 - **DONE** ADR 0078 default flip: `sv_task_shared_auth_stack` now defaults to on, landed as `30c267b7f8` (owner decision flip-on, 2026-12-14, based on `bench-shared-auth-full.md`). `false` still turns it off. S3 terminal disable writes `enabled = 0` into the shared `credentials.db`, which an older omp reads as disabled (mixed-version claim 3 FALSE; evidence on `test/adr0078-mixed-version` at `9a22d5df62`). DECIDED 2026-12-14 (council decision 1; owner may override): accept, with no guard. Recorded in ADR 0078 ("What a user will notice", Gaps), STATUS.md and the mixed-version row above.
 - **DONE** ADR 0081 array setting kind landed as `68f203308c` (records `f2b76f5763`): `pr-review` and `welcome-chrome` now parse; `green-loop` remains on the allowlist, needing an object kind or restructured setting. Verified: omp-py 32/32, omp-envd 1609/1609 (2 skipped), attested 9/9.
 - **DONE** ADR 0071 OVNFS S1 vendor-name guard test landed (`b642c8e474` inside batch `085ae0cbda`). S2 not started.
