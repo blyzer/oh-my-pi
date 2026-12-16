@@ -2332,10 +2332,13 @@ mod tests {
 
 	#[test]
 	fn host_protected_paths_match_the_sandbox_fallback() {
-		assert_eq!(host_protected_paths().as_ref(), host_protected_write_paths().as_slice());
+		assert_eq!(
+			super::host_protected_paths().as_ref(),
+			super::host_protected_write_paths().as_slice()
+		);
 		let args = serde_json::json!({"command": "omp config set sv_sandbox_mode off"});
 		assert_eq!(
-			protected_touch("bash", &args, &Effects::empty(), Path::new("/work"), &[]),
+			super::protected_touch("bash", &args, &Effects::empty(), Path::new("/work"), &[]),
 			Some(ProtectedTouch::ConfigCommand)
 		);
 	}
@@ -2355,7 +2358,7 @@ mod tests {
 		let protected = protected
 			.canonicalize()
 			.expect("canonical protected directory");
-		assert!(is_protected(&alias.join("new.yml"), &[protected]));
+		assert!(super::is_protected(&alias.join("new.yml"), &[protected]));
 	}
 
 	#[tokio::test]
