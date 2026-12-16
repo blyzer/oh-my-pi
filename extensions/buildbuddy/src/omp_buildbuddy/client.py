@@ -14,6 +14,10 @@ Run API endpoints (from BuildBuddy Enterprise API docs):
 
 Cancel is gRPC-only (`BuildBuddyService.CancelExecutions`); the REST API has
 no cancel endpoint. The extension reports `CancelSupport::None`.
+
+`lookup_executions` is not a Run API call: it posts JSON to the BuildBuddyService
+protolet route `POST /rpc/BuildBuddyService/GetExecution` (wire facts verified at
+BuildBuddy e9231ee84c2d in /tmp/round3/w4-bb-wire-facts.md).
 """
 
 from __future__ import annotations
@@ -61,17 +65,29 @@ def _headers() -> dict[str, str]:
 async def _request(
     endpoint: str, *, payload: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Execute one BuildBuddy REST API call through the sandbox egress broker.
+    """Execute one BuildBuddy Run API call (`POST /api/v1/<endpoint>`).
 
-    All BuildBuddy REST endpoints are POST-based JSON calls. The request carries
-    `credential="buildbuddy"`: the host places the API key at egress, so this
-    module never holds it. If the host does not place it (no grant, or a remote
-    Environment) the request is refused before anything is sent and
-    `BuildBuddyNotGranted` is raised. Raises `BuildBuddyUnavailable` on HTTP
-    errors or network failures.
+    The request carries `credential="buildbuddy"`: the host places the API key
+    at egress, so this module never holds it. If the host does not place it (no
+    grant, or a remote Environment) the request is refused before anything is
+    sent and `BuildBuddyNotGranted` is raised. Raises `BuildBuddyUnavailable` on
+    HTTP errors or network failures.
+    """
+    body = await _post(endpoint, f"/api/v1/{endpoint}", payload)
+    if not body:
+        return {}
+    return json.loads(body.decode("utf-8", errors="replace"))
+
+
+async def _post(op: str, path: str, payload: dict[str, Any] | None) -> bytes:
+    """POST one JSON call through the sandbox egress broker; return the raw body.
+
+    Shared by the Run API calls and the BuildBuddyService call. Redirects are
+    refused, plain-http endpoints are refused, and the credential is only named
+    (`credential=_PROVIDER`), never set here.
     """
     base = _base_url()
-    url = base.rstrip("/") + f"/api/v1/{endpoint}"
+    url = base.rstrip("/") + path
     headers = _headers()
 
     body_bytes = b""
@@ -90,25 +106,20 @@ async def _request(
             credential=_PROVIDER,
         )
     except omp.env.PlacementUnavailable as exc:
-        raise errors.BuildBuddyNotGranted(endpoint) from exc
+        raise errors.BuildBuddyNotGranted(op) from exc
     except Exception as exc:
         raise errors.BuildBuddyUnavailable(
-            endpoint, f"BuildBuddy host unreachable: {exc}"
+            op, f"BuildBuddy host unreachable: {exc}"
         ) from exc
 
     if 300 <= response.status < 400:
         raise errors.BuildBuddyUnavailable(
-            endpoint, f"BuildBuddy HTTP {response.status} redirect refused"
+            op, f"BuildBuddy HTTP {response.status} redirect refused"
         )
     if response.status >= 400:
-        raise errors.BuildBuddyUnavailable(
-            endpoint, f"BuildBuddy HTTP {response.status}"
-        )
+        raise errors.BuildBuddyUnavailable(op, f"BuildBuddy HTTP {response.status}")
 
-    body = response.body
-    if not body:
-        return {}
-    return json.loads(body.decode("utf-8", errors="replace"))
+    return response.body or b""
 
 
 def describe_capabilities() -> dict[str, Any]:
@@ -282,3 +293,99 @@ async def cancel_run(operation: str) -> dict[str, Any]:
         "outcome": "unsupported",
         "reason": "BuildBuddy REST API has no cancel endpoint; gRPC required",
     }
+
+
+# --- lookup ---------------------------------------------------------------
+
+# Defensive ceilings: an oversized reply is refused, never truncated (a truncated
+# list could hide the one execution core needs to choose).
+_MAX_LOOKUP_BYTES = 4 * 1024 * 1024
+_MAX_LOOKUP_EXECUTIONS = 1000
+_LOOKUP_PATH = "/rpc/BuildBuddyService/GetExecution"
+_HEX = frozenset("0123456789abcdef")
+
+
+def _malformed(reason: str) -> errors.BuildBuddyUnavailable:
+    return errors.BuildBuddyUnavailable("lookup", f"malformed BuildBuddy reply: {reason}")
+
+
+def _digest_hash(item: dict[str, Any], execution_id: str) -> str:
+    """The action digest hash of one execution.
+
+    `Execution.action_digest.hash` when present; otherwise the second-to-last
+    path segment of the execution id, which is how the server itself matches the
+    hash (`.../<hash>/<size>`).
+    """
+    digest = item.get("actionDigest")
+    if isinstance(digest, dict) and isinstance(digest.get("hash"), str) and digest["hash"]:
+        return digest["hash"]
+    parts = execution_id.split("/")
+    if len(parts) >= 2 and parts[-2]:
+        return parts[-2]
+    raise _malformed("an execution carries no action digest hash")
+
+
+def _executions_from_reply(body: bytes, invocation_id: str) -> list[dict[str, str]]:
+    """Map a GetExecutionResponse body to the lookup reply items.
+
+    protojson omits an empty repeated field, so `{}` is a genuine zero-match
+    reply. Anything else that is not the documented shape is an error, never an
+    empty success.
+    """
+    if not body:
+        raise _malformed("empty body")
+    if len(body) > _MAX_LOOKUP_BYTES:
+        raise _malformed(f"reply larger than {_MAX_LOOKUP_BYTES} bytes")
+    try:
+        reply = json.loads(body.decode("utf-8"))
+    except ValueError as exc:
+        raise _malformed(f"not JSON ({exc})") from exc
+    if not isinstance(reply, dict):
+        raise _malformed("reply is not a JSON object")
+    unexpected = set(reply) - {"execution", "responseContext", "response_context"}
+    if unexpected:
+        raise _malformed(f"unexpected fields {sorted(unexpected)}")
+    raw = reply.get("execution", [])
+    if not isinstance(raw, list):
+        raise _malformed("`execution` is not a list")
+    if len(raw) > _MAX_LOOKUP_EXECUTIONS:
+        raise _malformed(f"more than {_MAX_LOOKUP_EXECUTIONS} executions")
+    items: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise _malformed("an execution is not an object")
+        execution_id = item.get("executionId")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise _malformed("an execution has no executionId")
+        items.append(
+            {
+                "execution_id": execution_id,
+                # The wire has no invocation id on Execution; the server filtered
+                # on the requested one, so it is echoed.
+                "invocation_id": invocation_id,
+                "action_digest_hash": _digest_hash(item, execution_id),
+            }
+        )
+    return items
+
+
+async def lookup_executions(args: dict[str, Any]) -> dict[str, Any]:
+    """Call `lookup` — `BuildBuddyService.GetExecution` by invocation and digest.
+
+    Sends `{"executionLookup": {"invocationId", "actionDigestHash"}}`; the lookup
+    message has no size or instance field, so `action_digest_size` and `instance`
+    are accepted but not sent. Returns EVERY matching execution as
+    `{"executions": [{execution_id, invocation_id, action_digest_hash}]}`; core
+    selects among them, this function never does.
+    """
+    invocation_id = args.get("invocation_id")
+    if not isinstance(invocation_id, str) or not invocation_id:
+        raise errors.BuildBuddyUnavailable("lookup", "args.invocation_id is required")
+    digest = args.get("action_digest_hash")
+    if not isinstance(digest, str) or len(digest) != 64 or not set(digest) <= _HEX:
+        raise errors.BuildBuddyUnavailable(
+            "lookup", "args.action_digest_hash must be 64 lowercase hex characters"
+        )
+    payload = {"executionLookup": {"invocationId": invocation_id, "actionDigestHash": digest}}
+    body = await _post("lookup", _LOOKUP_PATH, payload)
+    return {"executions": _executions_from_reply(body, invocation_id)}

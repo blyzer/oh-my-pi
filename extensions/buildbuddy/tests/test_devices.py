@@ -90,9 +90,9 @@ class DeviceSourceTests(unittest.TestCase):
         """Verify cancel device calls client.cancel_run()."""
         self.assertIn("client.cancel_run", self.devices_source)
 
-    def test_all_five_operations_exist(self) -> None:
-        """Verify all five delegate operations are defined."""
-        for name in ("describe", "start", "poll", "get_log", "cancel"):
+    def test_all_six_operations_exist(self) -> None:
+        """Verify all six delegate operations are defined."""
+        for name in ("describe", "start", "poll", "get_log", "cancel", "lookup"):
             self.assertIsNotNone(
                 self._find_async_func(name),
                 f"Operation {name} should be defined",
@@ -105,10 +105,14 @@ class DeviceSourceTests(unittest.TestCase):
             "mount_exec_leaves hook should be defined",
         )
 
-    def test_leaves_tuple_has_five_entries(self) -> None:
-        """Verify _LEAVES contains exactly five MountSpec entries."""
+    def test_lookup_calls_client(self) -> None:
+        """Verify lookup device calls client.lookup_executions()."""
+        self.assertIn("client.lookup_executions", self.devices_source)
+
+    def test_leaves_tuple_has_six_entries(self) -> None:
+        """Verify _LEAVES contains exactly six MountSpec entries."""
         count = self.devices_source.count("MountSpec(")
-        self.assertEqual(count, 5, "_LEAVES should have exactly 5 MountSpec entries")
+        self.assertEqual(count, 6, "_LEAVES should have exactly 6 MountSpec entries")
 
 
 class ClientSourceTests(unittest.TestCase):

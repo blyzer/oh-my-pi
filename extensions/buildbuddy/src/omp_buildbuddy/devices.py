@@ -1,7 +1,7 @@
 """Dyn ``exec_buildbuddy/*`` device mounts for BuildBuddy remote execution.
 
-Declares one dynamic parent with ``omp.devices.parent`` and mounts five
-delegate operations (describe, start, poll, get_log, cancel) at
+Declares one dynamic parent with ``omp.devices.parent`` and mounts six
+delegate operations (describe, start, poll, get_log, cancel, lookup) at
 ``extension_activate``.
 
 These operations follow the delegate contract from
@@ -14,9 +14,11 @@ These operations follow the delegate contract from
 | poll(operation, cursor) | State, output page, next cursor | Yes |
 | get_log(operation, cursor) | Log output, next cursor | Yes |
 | cancel(operation) | CancelOutcome | Yes |
+| lookup(invocation_id, action_digest_hash, ...) | Every matching execution | Yes |
 
 Each device calls the corresponding function in ``client.py``, which uses
-``omp.env.http_post`` to call BuildBuddy's Run API REST endpoints. All
+``omp.env.http_post`` to call BuildBuddy's Run API REST endpoints (``lookup``
+calls the BuildBuddyService route ``/rpc/BuildBuddyService/GetExecution``). All
 endpoints are POST-based JSON calls routed through the sandbox's HTTP egress
 broker, so the extension respects ``sv_sandbox_allow_domains``. The API key
 never reaches the extension: each request names ``credential="buildbuddy"`` and
@@ -132,6 +134,21 @@ async def cancel(args: dict[str, Any]) -> dict[str, Any]:
         raise errors.BuildBuddyUnavailable("cancel", str(exc)) from exc
 
 
+async def lookup(args: dict[str, Any]) -> dict[str, Any]:
+    """Find the executions BuildBuddy linked to an invocation and action digest.
+
+    Returns every match as ``{"executions": [...]}``; selecting among them is
+    core's job. Zero matches is ``{"executions": []}``; a malformed or oversized
+    vendor reply is an error, never an empty success.
+    """
+    try:
+        return await client.lookup_executions(args)
+    except errors.BuildBuddyUnavailable:
+        raise
+    except Exception as exc:
+        raise errors.BuildBuddyUnavailable("lookup", str(exc)) from exc
+
+
 def _as_keywords(operation):
     """Adapt an ``operation(args)`` function to the host's calling convention.
 
@@ -180,10 +197,16 @@ _LEAVES: tuple[MountSpec, ...] = (
         schema=_ARGS_SCHEMA,
         summary="Cancel a BuildBuddy execution (REST returns Unsupported)",
     ),
+    MountSpec(
+        subpath="lookup",
+        body=_as_keywords(lookup),
+        schema=_ARGS_SCHEMA,
+        summary="Find BuildBuddy executions by invocation id and action digest",
+    ),
 )
 
 
 @omp.hook("extension_activate")
 async def mount_exec_leaves(_event: omp.ExtensionActivateEvent, _ctx: omp.Context) -> None:
-    """Mount the five delegate operations into the host dynamic device catalog."""
+    """Mount the six delegate operations into the host dynamic device catalog."""
     await EXEC_PARENT.mount_many(*_LEAVES)

@@ -2,14 +2,14 @@
 
 Vendor integration for BuildBuddy that provides:
 - REAPI profile data (credential header, arch spelling, fixed properties)
-- Run API delegate operations (describe, start, poll, cancel)
+- Delegate operations (describe, start, poll, get_log, cancel, lookup)
 
 The native REAPI gRPC client (`crates/exec-reapi/`) uses the profile data
 via operator convars. The `DelegatedBackend` adapter calls the Run API
 operations through this extension.
 
 This extension follows Shape C1 from `docs/research/exec-out-of-core.md`:
-a Python extension carrying four short operations behind one adapter.
+a Python extension carrying six short operations behind one adapter.
 """
 
 from __future__ import annotations

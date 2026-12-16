@@ -10,14 +10,14 @@ A Python extension that provides:
    profile name. The native REAPI gRPC client (`crates/exec-reapi/`) reads these
    from operator convars in `~/.o2/config.cfg`.
 
-2. **Run API delegate operations** — four short operations (describe, start,
-   poll, cancel) that the future `DelegatedBackend` adapter will call through
+2. **Delegate operations** — six short operations (describe, start, poll,
+   get_log, cancel, lookup) that the `DelegatedBackend` adapter calls through
    the extension host.
 
 ## Architecture
 
 This extension follows **Shape C1** from `docs/research/exec-out-of-core.md`:
-a Python extension carrying four short operations behind one adapter.
+a Python extension carrying six short operations behind one adapter.
 
 ```
 omp chat → remote_build tool (native)
@@ -61,15 +61,25 @@ families never share a root, so they load together without a name clash.
 | `describe` | BackendCapabilities | Yes |
 | `start(request, inputs)` | Opaque operation identity | No |
 | `poll(operation, cursor)` | State, output page, next cursor | Yes |
+| `get_log(operation, cursor)` | Log output, next cursor | Yes |
 | `cancel(operation)` | CancelOutcome | Yes |
+| `lookup(invocation_id, action_digest_hash, action_digest_size, instance)` | `{"executions": [{execution_id, invocation_id, action_digest_hash}]}` (every match; zero matches is `[]`) | Yes |
+
+`lookup` calls `BuildBuddyService.GetExecution` over HTTP/JSON (`POST /rpc/BuildBuddyService/GetExecution`,
+body `{"executionLookup": {"invocationId", "actionDigestHash"}}`) through the same credential
+placement as the Run API calls. The lookup message has no size or instance field, so those two
+args are not sent. The extension returns every execution and never selects among them. A malformed
+or oversized vendor reply is a typed transient error (`BuildBuddyUnavailable`), never an empty success.
+Wire facts and what is still unconfirmed: `/tmp/round3/w4-bb-wire-facts.md` (BuildBuddy `e9231ee84c2d`).
 
 ## Status
 
 - **Profile data:** Complete — available via `omp_buildbuddy.profile`
 - **Delegate operations:** Implemented — Run API HTTP client (`client.py`) calls
-  BuildBuddy's REST endpoints (`describe`, `start`, `poll`, `cancel`). The
-  `DelegatedBackend` adapter (ADR 0040 Dimension 3) is not yet built, so these
-  operations are not wired to production.
+  BuildBuddy's REST endpoints (`describe`, `start`, `poll`, `get_log`, `cancel`).
+- **`lookup`:** Implemented and unit-tested against a stand-in host; not exercised against
+  a live BuildBuddy. Whether the API-key header placement reaches the `/rpc/` route is
+  UNVERIFIED (see the wire facts file).
 
 ## Changing the endpoint
 
