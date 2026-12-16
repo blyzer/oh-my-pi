@@ -616,6 +616,8 @@ mod message_limit_tests {
 
 #[cfg(test)]
 mod gateway_policy_tests {
+	use std::net::TcpListener;
+
 	use super::{DaemonConfig, DaemonError, DaemonHandle, LocalEndpoint};
 
 	/// A non-loopback TCP start is refused before any state is created: no blob
@@ -625,7 +627,7 @@ mod gateway_policy_tests {
 		let directory = tempfile::tempdir().expect("temporary directory");
 		let data_dir = directory.path().join("gateway");
 		// Reserve a free port, release it, then prove the refused start never bound it.
-		let probe = std::net::TcpListener::bind("0.0.0.0:0").expect("probe port");
+		let probe = TcpListener::bind("0.0.0.0:0").expect("probe port");
 		let address = probe.local_addr().expect("probe address");
 		drop(probe);
 		let config = DaemonConfig::tcp(address, directory.path().join("gateway.token"))
@@ -639,7 +641,7 @@ mod gateway_policy_tests {
 			"{error}"
 		);
 		assert!(!data_dir.exists(), "a refused start creates no data directory");
-		std::net::TcpListener::bind(address).expect("refused start left the port unbound");
+		TcpListener::bind(address).expect("refused start left the port unbound");
 	}
 
 	/// A TCP endpoint without a bearer token is refused as unauthenticated
