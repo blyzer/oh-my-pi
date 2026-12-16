@@ -548,6 +548,13 @@ Accepted by the owner 2026-12-07 (in conversation). O1 answered 2026-12-07: the 
 - **DONE** S4 wheel (2026-12-09, `feat/adr0083-s4`): `scripts/build-python-wheel.py`, `scripts/test_build_python_wheel.py` (9 tests, including `wheel_version_equals_omp_version` and `wheel_schema_rev_equals_omp_proto`), `.github/workflows/python-wheel.yml`, and the wheel tests in the `protobuf` job and `just python-client-tests`. Green on BuildBuddy at `e7b6cbed86` (https://app.buildbuddy.io/invocation/a46de872-6dcc-45c4-835b-ae9e0a71564f). Not verified: the owner-only `attach` job against a real draft release; `pip install` of the wheel. No public registry (needs a new record).
 - **DECIDED 2026-12-11 (owner):** ADR 0083 is implemented in code and not released. The wheel ships with the next omp release the owner cuts.
 
+## ADR 0062 and ADR 0065 — owner rulings (2026-12-16)
+
+Owner ruling 2026-12-16. The ADRs carry the dated 'Owner ruling 2026-12-16' sections. Nothing below is built.
+
+- **OPEN** ADR 0062 (accepted): scope S4 and English-only S2. S2 depends on S1 (journal-keyed retention, gate `sv_memory_session_retention`), which is not started. Part of S4 landed ahead of the record in `daeab746b9` (the `valid_until` column and the sixth FACT field); the deadline rule row has not. S3 (Spanish and technical rules) and O10 are **deferred**. O5 and O7 are v1 limits. **O1 stays open with the owner:** under the current reading, default `smol` users get episodes but no facts in v1.
+- **OPEN** ADR 0065 (accepted, Copilot-only): `.github/copilot-instructions.md` discovery (O1: shadows `AGENTS.md` at depth 0) and `.github/instructions` rules (O2: `globset` dialect), as a plain-file format (O6). Implementation is in progress on `feat/adr0065-copilot`; at the check on 2026-12-16 that branch had no commit of its own. Dropped: `sv_discover_copilot` and the `DiscoverySources` signature change. The ADR's S1 text still describes the gate; the ruling removes it. Cut to a future ADR: the SSH config import (S3, S4). O7 (`enabled: false`) is a separate change for all rule sources.
+
 ## Superseded task snapshots
 
 - `adr-task-list` is **HISTORICAL**. It is a session snapshot, predates ADR
