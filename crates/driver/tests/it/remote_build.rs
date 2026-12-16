@@ -26,7 +26,7 @@ use omp_ai::{
 	FinishReason, RequestId, ResponseMeta, ToolCall, ToolCallId, ToolResultContent, Usage,
 };
 use omp_catalog::{ProviderId, RouteId};
-use omp_core::Str;
+use omp_core::{Hash32, Str};
 use omp_dom::{PropKey, Value};
 use omp_driver::{
 	exec_composer::{
@@ -37,9 +37,10 @@ use omp_driver::{
 	remote_build::{RemoteBuildHost, RemoteBuildTool, SV_EXEC_AGENT_RUNS, enabled},
 };
 use omp_exec::{
-	BackendCapabilities, BackendId, BuildCommand, BuildSystemAdapter as _, CancelOutcome, CargoJust,
-	ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId, ExecutionRequest, ExecutionRun,
-	ReattachContext, ReattachHandle, RepoPins,
+	BackendCapabilities, BackendId, BuildCommand, BuildSystemAdapter as _, CachePolicy,
+	CancelOutcome, CargoJust, Digest, ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId,
+	ExecutionRequest, ExecutionRun, ExecutionState, ReattachContext, ReattachHandle, RecoverError,
+	Recovered, RecoveryKey, RepoPins,
 };
 use omp_session::{ComponentRegistry, Session, components::jobs};
 use parking_lot::Mutex;
@@ -186,6 +187,14 @@ struct HostCalls {
 	connected: Mutex<Vec<String>>,
 	/// Backend starts: a REAPI upload happens in `start`.
 	started:   AtomicUsize,
+	/// What `recovery_key` answers.
+	key:       Mutex<Key>,
+	/// What `recover` answers.
+	lookup:    Mutex<Lookup>,
+	/// How `start` ends.
+	start_as:  Mutex<StartAs>,
+	/// Lookups: `recover` calls.
+	recovered: AtomicUsize,
 }
 
 impl FakeHost {
@@ -271,7 +280,11 @@ impl ExecutionBackend for FakeBackend {
 
 	async fn start(&self, _request: ExecutionRequest) -> Result<FakeRun, ExecutionError> {
 		self.calls.started.fetch_add(1, Ordering::SeqCst);
-		Ok(FakeRun { settled: false })
+		let end = *self.calls.start_as.lock();
+		match end {
+			StartAs::Settles => Ok(FakeRun { settled: false }),
+			StartAs::Fails => Err(ExecutionError::SubmissionUnknown),
+		}
 	}
 
 	async fn reattach(
@@ -280,6 +293,43 @@ impl ExecutionBackend for FakeBackend {
 		_context: ReattachContext,
 	) -> Result<FakeRun, ExecutionError> {
 		Err(ExecutionError::ResumeUnsupported { backend: self.id.clone() })
+	}
+
+	fn recovery_key(
+		&self,
+		request: &ExecutionRequest,
+	) -> impl Future<Output = Result<Option<RecoveryKey>, ExecutionError>> + Send + '_ {
+		let mode = *self.calls.key.lock();
+		ready(match mode {
+			Key::Withheld => Ok(None),
+			Key::Issued => Ok(Some(self.key_for(&request.id))),
+			Key::Refused => Err(ExecutionError::InputRefused {
+				path: Str::new_static("secret.env"),
+				rule: Str::new_static("*.env"),
+			}),
+		})
+	}
+
+	fn recover(
+		&self,
+		key: RecoveryKey,
+		_context: ReattachContext,
+	) -> impl Future<Output = Result<Recovered<FakeRun>, RecoverError>> + Send + '_ {
+		self.calls.recovered.fetch_add(1, Ordering::SeqCst);
+		let answer = *self.calls.lookup.lock();
+		ready(match answer {
+			Lookup::Unavailable => Err(RecoverError::Unavailable),
+			Lookup::NotFound => Err(RecoverError::NotFound),
+			Lookup::Ambiguous(candidates) => Err(RecoverError::Ambiguous { candidates }),
+			Lookup::Found => Ok(Recovered {
+				run:    FakeRun { settled: false },
+				handle: ReattachHandle::new(
+					self.id.clone(),
+					Str::new_static("operations/recovered"),
+					key.id,
+				),
+			}),
+		})
 	}
 }
 
@@ -321,6 +371,56 @@ fn capabilities() -> BackendCapabilities {
 		max_blob_bytes: None,
 		warm_caches:    false,
 		enforced:       REMOTE_POSTURE,
+	}
+}
+
+/// What the fake backend's `recovery_key` answers.
+#[derive(Clone, Copy, Default)]
+enum Key {
+	/// A backend with no lookup issues no key, as before recovery existed.
+	#[default]
+	Withheld,
+	/// A key naming the request's own id and this backend.
+	Issued,
+	/// A tracked file matches an upload deny rule, so the action cannot be
+	/// built.
+	Refused,
+}
+
+/// What the fake backend's `recover` answers.
+#[derive(Clone, Copy, Default)]
+enum Lookup {
+	/// The trait default: this backend cannot look an operation up.
+	#[default]
+	Unavailable,
+	/// The lookup found no operation for the key.
+	NotFound,
+	/// This many distinct operations matched the key.
+	Ambiguous(usize),
+	/// The lookup found the operation the original `start` submitted.
+	Found,
+}
+
+/// How the fake backend's `start` ends.
+#[derive(Clone, Copy, Default)]
+enum StartAs {
+	/// A run that settles at once.
+	#[default]
+	Settles,
+	/// The submission failed after the request may have reached the backend.
+	Fails,
+}
+
+impl FakeBackend {
+	/// The key a backend with a lookup issues for the request `id`.
+	fn key_for(&self, id: &ExecutionId) -> RecoveryKey {
+		RecoveryKey::new(
+			self.id.clone(),
+			id.clone(),
+			Digest::new(Hash32::new([7; 32]), 42),
+			Str::new_static("test"),
+			CachePolicy::Off,
+		)
 	}
 }
 
@@ -1022,4 +1122,209 @@ async fn only_remote_eligible_cargo_just_recipes_run() {
 	assert_eq!(fixture.asked.load(Ordering::SeqCst), 0);
 	assert_eq!(fixture.host.calls(), (0, 0, 0), "refused before planning, asking or connecting");
 	assert!(fixture.jobs().is_empty());
+}
+
+/// The recovery key the producer journaled for `job`, if it wrote one.
+fn journaled_key(fixture: &Fixture, job: &JobRecord) -> Option<String> {
+	fixture
+		.session
+		.dom()
+		.get(job.handle)?
+		.prop(&PropKey::Custom(Str::new_static(jobs::EXECUTION_RECOVERY_KEY)))
+		.and_then(Value::as_str)
+		.map(str::to_owned)
+}
+
+#[tokio::test]
+async fn remote_build_journals_the_recovery_key_its_backend_issues() {
+	let mut fixture = Fixture::compose(
+		agent_runs("grpcs://build-a.example"),
+		vec![("call-1", test_pkg())],
+		|_, _| Reply::Answer(true),
+	);
+	*fixture.host.0.key.lock() = Key::Issued;
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(!is_error, "{result}");
+	fixture.host.started(1).await;
+	let recorded = fixture.jobs();
+	assert_eq!(recorded.len(), 1);
+	let stored = journaled_key(&fixture, &recorded[0]).expect("the job journals the backend's key");
+	let key: RecoveryKey = serde_json::from_str(&stored).expect("the journaled key decodes");
+	assert_eq!(key.id.as_inner(), &recorded[0].id);
+	assert_eq!(key.backend.as_str(), "remote");
+	assert_eq!(fixture.host.calls(), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn a_backend_that_issues_no_key_journals_none_and_still_starts() {
+	let mut fixture = Fixture::compose(
+		agent_runs("grpcs://build-a.example"),
+		vec![("call-1", test_pkg())],
+		|_, _| Reply::Answer(true),
+	);
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(!is_error, "{result}");
+	fixture.host.started(1).await;
+	let recorded = fixture.jobs();
+	assert_eq!(recorded.len(), 1);
+	assert_eq!(journaled_key(&fixture, &recorded[0]), None);
+}
+
+#[tokio::test]
+async fn a_backend_that_cannot_issue_a_key_starts_and_journals_nothing() {
+	let mut fixture = Fixture::compose(
+		agent_runs("grpcs://build-a.example"),
+		vec![("call-1", test_pkg())],
+		|_, _| Reply::Answer(true),
+	);
+	*fixture.host.0.key.lock() = Key::Refused;
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(is_error, "{result}");
+	assert!(result.contains(r#""kind":"capture""#), "{result}");
+	assert_eq!(fixture.host.calls(), (1, 1, 0), "connected, but nothing started");
+	assert!(fixture.jobs().is_empty(), "no key to journal means no job to lose");
+}
+
+/// The job is still `submission-unknown` with no handle, so `omp jobs attach`
+/// can try again.
+fn assert_attachable(fixture: &Fixture, job: &Str) {
+	let record = fixture
+		.jobs()
+		.into_iter()
+		.find(|record| &record.id == job)
+		.expect("the job is journaled");
+	assert_eq!(record.execution_state, Some(ExecutionState::SubmissionUnknown), "{record:?}");
+	assert_eq!(record.reattach_handle, None, "{record:?}");
+}
+
+/// ADR 0040 window 4 on a real kernel turn: a keyed `remote_build` job whose
+/// start failed after the request may have reached the backend, then a fresh
+/// board over the journal, as a restarted process opens it. Returns the
+/// fixture, that board, the job id, and the operator's settings.
+async fn window_four() -> (Fixture, JobBoard, Str, ExecutionSettings) {
+	let ctx = agent_runs("grpcs://build-a.example");
+	let settings = ExecutionSettings::generic(&ctx).expect("operator settings");
+	let mut fixture =
+		Fixture::compose(ctx, vec![("call-1", test_pkg())], |_, _| Reply::Answer(true));
+	*fixture.host.0.key.lock() = Key::Issued;
+	*fixture.host.0.start_as.lock() = StartAs::Fails;
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(!is_error, "{result}");
+	fixture.host.started(1).await;
+	let board = JobBoard::new();
+	board.rebuild(&fixture.session);
+	board
+		.poll(&mut fixture.session)
+		.expect("the orphaned job settles");
+	let job = fixture
+		.jobs()
+		.pop()
+		.expect("the producer journaled its job")
+		.id;
+	assert_attachable(&fixture, &job);
+	assert_eq!(fixture.host.calls().2, 1, "the producer started the action once");
+	(fixture, board, job, settings)
+}
+
+/// Recovers `job` as `omp jobs attach` does: the journal validates it, a
+/// backend connects, and its read-only `recover` runs.
+async fn recover(
+	fixture: &mut Fixture,
+	board: &JobBoard,
+	job: &Str,
+	settings: &ExecutionSettings,
+) -> Result<JobRecord, omp_agent::jobs::ExecutionReattachError> {
+	let recovery =
+		board.prepare_recovery(&fixture.session, job.as_str(), &settings.destination_identity())?;
+	let backend = fixture
+		.host
+		.connect(settings, &pins(), &CancellationToken::new())
+		.await
+		.expect("the fake host connects");
+	board
+		.recover_execution(&mut fixture.session, recovery, backend)
+		.await
+}
+
+#[tokio::test]
+async fn a_found_operation_resumes_a_window_four_job_with_no_new_start() {
+	let (mut fixture, board, job, settings) = window_four().await;
+	*fixture.host.0.lookup.lock() = Lookup::Found;
+	let record = recover(&mut fixture, &board, &job, &settings)
+		.await
+		.expect("the lookup finds the operation");
+	assert_eq!(record.execution_state, Some(ExecutionState::Accepted));
+	assert!(
+		record
+			.reattach_handle
+			.as_deref()
+			.is_some_and(|handle| handle.contains("operations/recovered")),
+		"{record:?}"
+	);
+	let ids = [job.clone()];
+	tokio::time::timeout(
+		Duration::from_secs(5),
+		board.wait(&mut fixture.session, Some(ids.as_slice())),
+	)
+	.await
+	.expect("the recovered run settles")
+	.expect("the journal takes the settlement")
+	.expect("the job is still listed");
+	assert_eq!(fixture.host.calls().2, 1, "recovery never starts the action again");
+	assert_eq!(fixture.host.0.recovered.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_unavailable_or_empty_lookup_leaves_a_window_four_job_attachable() {
+	let (mut fixture, board, job, settings) = window_four().await;
+	*fixture.host.0.lookup.lock() = Lookup::Unavailable;
+	let error = recover(&mut fixture, &board, &job, &settings)
+		.await
+		.expect_err("an unavailable lookup recovers nothing");
+	assert!(
+		matches!(error, omp_agent::jobs::ExecutionReattachError::Recover(RecoverError::Unavailable)),
+		"{error:?}"
+	);
+	assert_attachable(&fixture, &job);
+	*fixture.host.0.lookup.lock() = Lookup::NotFound;
+	let error = recover(&mut fixture, &board, &job, &settings)
+		.await
+		.expect_err("an empty lookup recovers nothing");
+	assert!(
+		matches!(error, omp_agent::jobs::ExecutionReattachError::Recover(RecoverError::NotFound)),
+		"{error:?}"
+	);
+	assert_attachable(&fixture, &job);
+	// Retryable: the same job recovers once the operation becomes visible.
+	*fixture.host.0.lookup.lock() = Lookup::Found;
+	let record = recover(&mut fixture, &board, &job, &settings)
+		.await
+		.expect("a later attach finds the operation");
+	assert_eq!(record.execution_state, Some(ExecutionState::Accepted));
+	assert_eq!(fixture.host.calls().2, 1, "no attempt started the action again");
+	assert_eq!(fixture.host.0.recovered.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn an_ambiguous_lookup_never_picks_an_operation() {
+	let (mut fixture, board, job, settings) = window_four().await;
+	*fixture.host.0.lookup.lock() = Lookup::Ambiguous(2);
+	let error = recover(&mut fixture, &board, &job, &settings)
+		.await
+		.expect_err("two matches recover nothing");
+	assert!(
+		matches!(
+			error,
+			omp_agent::jobs::ExecutionReattachError::Recover(RecoverError::Ambiguous {
+				candidates: 2,
+			})
+		),
+		"{error:?}"
+	);
+	assert_attachable(&fixture, &job);
+	assert_eq!(fixture.host.calls().2, 1, "an ambiguous lookup never starts the action again");
 }

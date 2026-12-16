@@ -265,11 +265,23 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 				return Ok(Err(Fault::Connect { host }));
 			},
 		};
+		// The key is journaled with the request, before the submission marker and
+		// before `start`, so a restart that finds no handle can still look the
+		// operation up. Issuing it reads the inputs and contacts nothing; a backend
+		// that cannot issue one starts nothing, because a lost submission could
+		// then never be recovered.
+		let recovery = match backend.recovery_key(&request).await {
+			Ok(recovery) => recovery,
+			Err(error) => {
+				tracing::warn!(%error, %host, "remote build recovery key could not be issued");
+				return Ok(Err(Fault::Capture));
+			},
+		};
 		let submission = ExecutionSubmission {
 			owner: self.owner.clone(),
 			identity: Str::new(serde_json::to_string(&params)?),
 			request,
-			recovery: None,
+			recovery,
 		};
 		match jobs.start_execution(session, authorized, backend, submission) {
 			Ok(record) => {

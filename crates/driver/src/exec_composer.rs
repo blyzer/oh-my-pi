@@ -17,7 +17,8 @@ use omp_env::{BlobDownloadEvent, EnvClient};
 use omp_envd::CommandCredentialExecutorFactory as _;
 use omp_exec::{
 	BackendId, BuildCommand, BuildSystemAdapter, CachePolicy, CargoJust, Digest, EnvEntry,
-	ExecutionError, ExecutionRequest, InputSet, Platform, ReattachHandle, RepoPins, capture_entries,
+	ExecutionError, ExecutionRequest, InputSet, Platform, ReattachHandle, RecoverError, Recovered,
+	RecoveryKey, RepoPins, capture_entries,
 };
 use omp_exec_reapi::{
 	ExecuteConfig, ReapiBackend, Toolchain,
@@ -477,6 +478,42 @@ impl omp_exec::ExecutionBackend for ComposedBackend {
 					.reattach(handle, context)
 					.await
 					.map(ComposedRun::Delegated),
+			}
+		}
+	}
+
+	fn recovery_key(
+		&self,
+		request: &ExecutionRequest,
+	) -> impl Future<Output = Result<Option<RecoveryKey>, ExecutionError>> + Send + '_ {
+		let backend = self.clone();
+		let request = request.clone();
+		async move {
+			match backend {
+				Self::Reapi(b) => b.recovery_key(&request).await,
+				// A delegated backend has no lookup and keeps the trait default: no key.
+				Self::Delegated(b) => b.recovery_key(&request).await,
+			}
+		}
+	}
+
+	fn recover(
+		&self,
+		key: RecoveryKey,
+		context: omp_exec::ReattachContext,
+	) -> impl Future<Output = Result<Recovered<Self::Run>, RecoverError>> + Send + '_ {
+		let backend = self.clone();
+		async move {
+			match backend {
+				Self::Reapi(b) => {
+					let Recovered { run, handle } = b.recover(key, context).await?;
+					Ok(Recovered { run: ComposedRun::Reapi(run), handle })
+				},
+				// The delegated default refuses with `RecoverError::Unavailable`.
+				Self::Delegated(b) => {
+					let Recovered { run, handle } = b.recover(key, context).await?;
+					Ok(Recovered { run: ComposedRun::Delegated(run), handle })
+				},
 			}
 		}
 	}
