@@ -356,7 +356,7 @@ mod tests {
 		assert_eq!(request.cwd, "");
 		assert_eq!(
 			request.toolchain.as_str(),
-			"rust:nightly-2026-08-08+nextest-0.9.146+cpython-3.14.7-20260807"
+			"image:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		);
 		assert_eq!(request.caches[0].name.as_str(), CARGO_TARGET_CACHE);
 		assert_eq!(request.timeout, DEFAULT_TIMEOUT);
