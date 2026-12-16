@@ -102,7 +102,7 @@ Deltas are not redacted again: they are built from redacted text. Redaction does
 - Triggers. `Sync` (from `/decisions sync`) runs a pass now, ignoring interval and backoff. An automatic pass runs at worker start and on `Switched` when the queue is non-empty and `now ≥ max(last_ok + 5 min, last_error + backoff)`, with `backoff = 5 min × 2^(failures-1)`, at most 6 h. Nothing runs on `session_shutdown`. A long single session does not consolidate automatically (O23).
 - A pass records `attempt_started_ms` under the lock first. At the next open, an attempt newer than `last_ok_ms` with no completion counts as a failure, so abandoned passes also back off.
 - Input. The base is the latest generation's files (R4). Queued deltas are grouped per session, oldest session first, up to 64 KiB; the rest waits. Only in a trusted workspace, the context files already in `prompt-facts` are added, cut to 8 KiB and labelled as already documented, to exclude. The templates are scribe ports of `sharpshooter-consolidate-system.md` and `sharpshooter-consolidate-input.md`, with slots for the three files, the docs digest and the session groups.
-- Request. A `replace_memory_files` schema, required as in D5, medium reasoning, output tokens `min(model maximum, 8,192)`. Upstream allows 32,768 (O24).
+- Request. A `replace_memory_files` schema, required as in D5, medium reasoning, output tokens `min(model maximum, 32,768, free context)`: upstream's 32,768 clamped to the free context, as the owner accepted in O24 (answered 2026-12-03).
 - Validation. Exactly one entry per file (stricter than upstream); R3; at most 120 lines per file; an all-empty reply is rejected when any current file is non-empty. A failure records `failures` and `last_error_ms` only.
 
 **D7. Acceptance before injection.** A pass sets `latest`; injection uses `accepted`.
@@ -257,7 +257,7 @@ Four findings, all confirmed, none rejected. Later rounds revised some resolutio
 | M7 Mailbox kinds | Yes | D5: `WorkerMsg` mailbox, watch for cancellation, sync and switch never dropped. |
 | M8 Cut before redaction | Yes: `crates/secrets/src/builtins.rs:7-14` | D4 and D5: redact the full text, then cut. |
 | M9 Evidence target | Yes: `upstream:…/extract.ts:103-110`, `:137`, `:288` | D5: full redacted current prompt; fences stripped only from the previous prompt; Context corrected. |
-| M10 8,192 against 32,768 | Yes: `upstream:…/consolidate.ts:35-45` | Kept 8,192; O24. |
+| M10 8,192 against 32,768 | Yes: `upstream:…/consolidate.ts:35-45` | Kept 8,192 at review; superseded by O24 (answered 2026-12-03): 32,768 clamped to the free context. |
 | M11 Lock scope | Yes | D3: every bank writer holds the lock. |
 | M12 Interval without a scheduler | Yes | Interval and backoff made constants, plus a long-session consequence; dropping them is O23. |
 | M13 Identity algorithm and divergence | Yes: `crates/vcs/src/git/read.rs:443-485`; IR-M11's "no worktree API" rejected by the same lines | D2 names `worktrees()` and Jujutsu; the Mnemopi divergence is O20. |
