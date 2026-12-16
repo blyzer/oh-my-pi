@@ -65,3 +65,7 @@ The consent-fenced delivery worker is `crates/driver/src/telemetry_upload.rs`. A
 - `crates/envd/src/report_issue.rs`
 - `crates/cache/src/telemetry_cache.rs`
 - `crates/driver/src/telemetry_upload.rs`
+
+## Amendment (2026-12-16)
+
+`crates/envd/src/tools.rs` no longer exists; `crates/envd/src/tools/` is a directory. The `report_issue` device is built in the roster host: `report_issue::tool(...)` at `crates/envd/src/tools/roster_host.rs:254`, imported at `:62`. Read both mentions of `crates/envd/src/tools.rs` above as that file. The rest of `Status in omp` is unchanged, including the default-on `sv_autoqa_enabled` gate (`crates/tools/src/settings.rs:345`).

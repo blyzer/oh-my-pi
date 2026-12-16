@@ -75,3 +75,7 @@ express.
 - `crates/app/src/keybindings/config.rs`, `crates/app/src/keybindings/mod.rs`,
   `crates/chat/src/commands/mod.rs` (the slash-command registry; the former
   `crates/app/src/chat_ui/commands/` was removed by `d3d7c61fc4`)
+
+## Amendment (2026-12-16)
+
+The last `Status in omp` bullet misdescribes `set_con`. It does not run `"{name} {value}"`. Since `795aab9de1` (2026-11-15, "set convars without the statement parser") it calls `Con::set` with a typed `omp_con::Value` and `Origin::Session` (`crates/app/src/rpc_mode.rs:952-959`). No RPC verb runs a console line: `crates/app/src/rpc_mode.rs` has no `exec` or line-runner call on the control plane. The closed gap and its owner decision stand, on a stronger footing.

@@ -664,3 +664,11 @@ The owner resolved every question as this record proposed:
   `packages/coding-agent/src/capability/{rule.ts,rule-buckets.ts}`,
   `packages/coding-agent/src/prompts/system/ttsr-{interrupt,tool-reminder,warning}.md`
 - `regex-automata` 0.4 `hybrid::dfa` (lazy DFA, incremental `next_state`)
+
+## Amendment (2026-12-16)
+
+Three statements above are stale.
+
+- The 2026-12-06 tool-argument paragraph says `feat/adr0038-c2-c3` at `a4a9158460` is "not yet on `omp2`". `a4a9158460` is on `omp2`; it is an ancestor of `9698bb4e85`.
+- "Still unproven: the JSON-string decoder (no code to test)" is out of date. The decoder is `StreamingJsonStrings` (`crates/agent/src/directors/stream_rules.rs:490`), scanned by `Watch::tool_fragment` (`:1077`). Its split-invariance test is `json_string_decoder_is_invariant_under_fragment_splits` (`:1440`). `collect_json_strings` is at `:757`, and `tool_scope_and_path_gate_use_decoded_json_string_values` at `:1529`.
+- `DirectorStack::on_yield` is `crates/contract/src/director.rs:1220`. `crates/agent/src/director.rs` does not exist; the stream-rules Director is `crates/agent/src/directors/stream_rules.rs` (`StreamRules::evaluate`, `:834`).

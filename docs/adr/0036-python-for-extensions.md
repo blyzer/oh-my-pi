@@ -159,3 +159,7 @@ scoped env handles, and spill diversion remain unproved.
 - Prior art named by the post: Modal's Python SDK (`@remote`-style functions), Lua as the
   no-ecosystem alternative, ECMA-402 `Intl`/Locale as the JS runtime footprint problem
 - python-build-standalone (astral-sh) as the vendored interpreter source
+
+## Amendment (2026-12-16)
+
+The 2026-11-09 amendment says first-party extensions live in a repository outside `omp2`, run by an `omp2` CI job at a pinned revision. That is stale. They live in the monorepo `extensions/` tree, outside the Cargo workspace (ADR 0049 D5, `docs/adr/0049-tiered-integration-architecture.md:113`). The `extensions_conformance` job runs `python3 scripts/check-extension-conformance.py` on that tree (`.github/workflows/ci.yml:398-409`). It is informational, not a required check. No pinned external revision is involved.

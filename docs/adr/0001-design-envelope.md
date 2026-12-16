@@ -64,3 +64,9 @@ Five consequences follow and bind the rest of the records:
 - The Harness Playbook, "The design envelope"
 - `AGENTS.md` — Architecture, Locked Deviations from pi
 - 0002 for the complexity-ownership rule that these constraints enforce
+
+## Amendment (2026-12-16)
+
+The Remote driver bullet in `Status in omp` is stale on TLS. `omp_rpc::server_tls` no longer exists. The TLS 1.3 acceptor is `omp_rpc::Acceptor` (`crates/rpc/src/tls.rs:74`). The daemon loads it (`crates/app/src/daemon.rs:143`) and `omp auth-gateway serve --tls-cert --tls-key` serves it (`crates/app/src/auth_gateway_cmd.rs:154-165`). A non-loopback bind without TLS is refused (`crates/app/src/daemon.rs:130`, `ListenerPolicy::for_bind`).
+
+That listener routes only the gateway, forward-proxy, inference, blob and auth services (`crates/app/src/daemon.rs:539-548`). It does not serve `omp.session.v1`. `omp attach` still reaches the owner socket locally or over an SSH forward (`crates/app/src/attach_cmd.rs`). The remote-driver mode therefore stays unmet for lack of a network session-control listener (0039 R3b), not for lack of any TLS listener. The Factory bullet is unchanged: there is still no `crates/fleet`. ADR 0039 carries the matching amendment of 2026-12-16.

@@ -103,3 +103,10 @@ Owner direction, 2026-11-12 (roadmap P3): independent ADW phases run concurrentl
   `crates/envd/src/lib.rs` (`isolated`), `crates/driver/src/subagent/spawn.rs`
   (child-kernel spawn; the retained-run-state file `crates/agent/src/subagent.rs`
   was removed by `d98ed242f5`), `crates/e2e/tests/p9_isolation.rs`
+
+## Amendment (2026-12-16)
+
+Two citations in `Status in omp` point at the wrong lines. The rules they support are unchanged.
+
+- The comment that `run_child` isolates every composed child unconditionally is at `crates/driver/src/subagent/spawn.rs:542` (`run_child` itself is at `:983`), not `:874`.
+- The snapshot walk's `.gitignore(true)` and `.skip_git(true)` are at `crates/envd/src/workspace/operations.rs:1179-1180`, inside `snapshot_at` (`:1150`), not around line 779.

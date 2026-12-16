@@ -195,3 +195,12 @@ remote/container/VM targets still use the full envd binary rather than a separat
 - `docs/architecture/processes.md`, `docs/architecture/crates.md`
 - `crates/envd/src/{server/,admission.rs,exec_sandbox.rs,sandbox_proxy.rs,worker.rs}`,
   `crates/env/src/client.rs`
+
+## Amendment (2026-12-16)
+
+Corrections to `Status in omp`, read against `omp2` at `9698bb4e85`:
+
+- `__evalgate__` is implemented. The bullet above that calls it not implemented predates ADR 0061 slice R2 (landed 2026-12-14 per the 0061 row of `STATUS.md`). `EvalgateParentHost` (`crates/driver/src/evalgate_host.rs:203`) decorates an inner `ParentSessionHost`, forwards every other operation, and answers `__evalgate__`. `evalgate_available` (`crates/driver/src/evalgate_host.rs:282`) reads `SV_EVALGATE_ENABLED`, default off (`crates/envd/src/eval/bridge.rs:55`). The bridge advertises the capability only when every bound parent reports it (`crates/envd/src/eval/bridge.rs:1149`).
+- Production composition is no longer only `WorkpoolSessionHost` and `WorkpoolParentHost`. `compose_kernel` binds `EvalgateParentHost` wrapping `WorkpoolParentHost` (`crates/driver/src/headless/kernel.rs:3370`) through `bind_eval_sdk_parent` (`crates/driver/src/headless/kernel.rs:3388`). The production grant carries `__workpool__`, and `__evalgate__` while the convar is on. `__completion__`, `__agent__`, `__concurrency__` and `__budget__` still have only test hosts.
+- Citations moved. The `ParentSessionHost` trait is `crates/contract/src/eval_bridge.rs:100`, not `crates/envd/src/eval/bridge.rs` line 831. `ProjectEnvironment::bind_eval_sdk_parent` is `crates/envd/src/lib.rs:1539`. `eval_effects()` is `crates/tools/src/eval.rs:1464`.
+- Not re-verified: the 2026-11-04 finding that a composed kernel binds the parent under the journal stem while the dispatcher's principal is the path digest. The code still derives the two ids that way (`crates/driver/src/headless/kernel.rs:3265-3268`, `crates/agent/src/dispatch.rs:2312-2317`). No eval cell was run to see whether the bridge is now found.
