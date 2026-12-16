@@ -256,10 +256,11 @@ Review findings resolved by the author against source; not owner-approved.
 
 ## Status in omp
 
-**Status: Not merged; implementation in progress on `feat/adr0065-copilot` (see 'Owner ruling 2026-12-16').** Nothing in this record is implemented on `omp2`. Re-verified 2026-12-16: no hit in `crates` for `sv_discover_copilot`, `DiscoverySources`, `openssh_config`, `import-openssh` or a Copilot rule source.
+**Status: Copilot slice implemented on `feat/adr0065-copilot`, not yet merged to `omp2`.** The owner accepted the Copilot-only scope; SSH import is deferred to a future ADR, and `sv_discover_copilot` and `DiscoverySources` were dropped.
 
-- Reusable today: the provider tables and reader (`crates/driver/src/discovery/rules.rs:150-230 (in `ContextFiles`)`), `load_rule` and the collision admitter (`:378-392`, `:939-1010`), the stream-rule path gate (`crates/agent/src/directors/stream_rules.rs:447-468 (in `discover`)`), `omp_walker`, `HostStore`, `known_host_fingerprint`, `validate_configured_host` (`crates/ssh/src/lib.rs`), and the v1 `ssh.json` importer as a model (`crates/driver/src/v1_import/assets/ssh.rs`).
-- Not yet implemented: `sv_discover_copilot`, `DiscoverySources`, the Copilot table rows, the `github` rule provider, `openssh_config.rs`, `sv_ssh_import_openssh`, `omp ssh import-openssh`. The owner ruling of 2026-12-16 drops `sv_discover_copilot` and `DiscoverySources` and cuts the three SSH items to a future ADR.
+- Project-root `.github/copilot-instructions.md` participates in context precedence (`crates/driver/src/discovery/rules.rs:223`); `.github/instructions` is a rule source (`rules.rs:1047`). The bounded recursive provider, `applyTo` parsing and outcomes live in `crates/driver/src/discovery/rules/github.rs:54`, `:75`, and `:244`.
+- Tests in `crates/driver/src/discovery/rules/copilot_tests.rs` cover precedence and containment (`copilot_file_alone_is_injected_at_depth_zero`, `copilot_file_symlinked_out_of_the_repository_is_refused`), rule outcomes and path gating (`always_apply_spellings_inject_whole`, `condition_rule_stays_a_stream_rule_with_apply_to_as_path_gate`), limits (`files_beyond_the_file_limit_are_skipped_with_a_warning`), and the kernel discovery seam (`the_kernel_discovery_seam_carries_both_copilot_sources`).
+- Pre-rebase verification of the uncommitted slice: [remote plain omp-driver tests](https://app.buildbuddy.io/invocation/3448182a-ba49-495a-80b7-6aab810b0d84) 1048/1048 passed; [format](https://app.buildbuddy.io/invocation/e6adb1df-5b24-4c66-893f-1ee69acff528) and [clippy](https://app.buildbuddy.io/invocation/cc7d62b4-bd52-4c05-88ca-d7c0f11691c5) passed. An earlier [test run](https://app.buildbuddy.io/invocation/de1a1d7d-eccc-4d9b-843d-6f5178f08fa0) had 18 failures.
 
 ## References
 
