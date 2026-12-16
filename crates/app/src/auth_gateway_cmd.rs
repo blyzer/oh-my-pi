@@ -11,7 +11,7 @@ use omp_proto::{
 	auth::v1::{ProbeCredentialsRequest, auth_client::AuthClient},
 	gateway::v1::{HelloRequest, gateway_client::GatewayClient},
 };
-use omp_rpc::{ListenerPolicy, PolicyError, TlsConfig};
+use omp_rpc::{Acceptor, ListenerPolicy, PolicyError, TlsConfig};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::Serialize;
 use tonic::{
@@ -44,6 +44,10 @@ pub enum AuthGatewayError {
 		#[source]
 		source: std::io::Error,
 	},
+	/// A TLS file is readable but is not usable PEM: malformed, a certificate
+	/// and key that do not match, or a client CA bundle with no certificate.
+	#[error("TLS material is invalid: {0}")]
+	TlsInvalid(omp_rpc::Error),
 }
 
 /// TLS material for `serve`, or `None` for plaintext on loopback.
@@ -61,9 +65,11 @@ fn serve_tls(
 	}
 }
 
-/// Reads the PEM files named by `serve` before any state is written, so an
-/// unreadable file is named by its flag instead of a later generic TLS error.
-fn check_tls_files(tls: Option<&TlsConfig>) -> Result<(), AuthGatewayError> {
+/// Reads and parses the PEM files named by `serve` before any state is
+/// written: an unreadable file is named by its flag, and a malformed
+/// certificate, key or client CA is refused here instead of after the bearer
+/// token exists.
+async fn check_tls_files(tls: Option<&TlsConfig>) -> Result<(), AuthGatewayError> {
 	let Some(tls) = tls else {
 		return Ok(());
 	};
@@ -78,6 +84,11 @@ fn check_tls_files(tls: Option<&TlsConfig>) -> Result<(), AuthGatewayError> {
 				.map_err(|source| AuthGatewayError::TlsFileUnreadable { flag, source })?;
 		}
 	}
+	// Parsing binds no socket, so this refuses a malformed certificate, key or CA
+	// bundle while the data directory is still untouched.
+	Acceptor::load(tls)
+		.await
+		.map_err(AuthGatewayError::TlsInvalid)?;
 	Ok(())
 }
 
@@ -142,7 +153,7 @@ pub async fn run(args: AuthGatewayArgs) -> miette::Result<()> {
 		AuthGatewayCommand::Serve { bind, tls_cert, tls_key, tls_client_ca } => {
 			let tls = serve_tls(tls_cert, tls_key, tls_client_ca)?;
 			ListenerPolicy::for_bind(bind, tls.as_ref()).into_diagnostic()?;
-			check_tls_files(tls.as_ref()).into_diagnostic()?;
+			check_tls_files(tls.as_ref()).await.into_diagnostic()?;
 			ensure_token(&data_dir, false)?;
 			let secure = tls.is_some();
 			let config = DaemonConfig::tcp(bind, token_path(&data_dir));
@@ -391,6 +402,32 @@ mod tests {
 			.expect_err("a missing certificate is refused");
 		let message = error.to_string();
 		assert!(message.contains("--tls-cert file is unreadable"), "{message}");
+		assert!(!token_path(&data_dir).exists(), "a refused serve writes no bearer token");
+	}
+
+	#[tokio::test]
+	async fn serve_refuses_malformed_tls_pem_before_any_token() {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let data_dir = directory.path().join("gateway");
+		// Both files are readable, so only the PEM parse can refuse them.
+		let cert = directory.path().join("cert.pem");
+		let key = directory.path().join("key.pem");
+		fs::write(&cert, "this is not a certificate\n").expect("write certificate");
+		fs::write(&key, "this is not a key\n").expect("write key");
+		let args = AuthGatewayArgs {
+			data_dir: Some(data_dir.clone()),
+			command:  AuthGatewayCommand::Serve {
+				bind:          "127.0.0.1:0".parse().expect("socket address"),
+				tls_cert:      Some(cert),
+				tls_key:       Some(key),
+				tls_client_ca: None,
+			},
+		};
+		let error = run(args)
+			.await
+			.expect_err("a malformed certificate is refused");
+		let message = error.to_string();
+		assert!(message.contains("TLS material is invalid"), "{message}");
 		assert!(!token_path(&data_dir).exists(), "a refused serve writes no bearer token");
 	}
 
