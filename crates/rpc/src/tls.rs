@@ -25,10 +25,10 @@ use rustls::{
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadBuf},
 	net::{TcpListener, TcpStream},
-	sync::{Semaphore, mpsc},
+	sync::{Semaphore, oneshot},
 	time,
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::Stream;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, server::Connected};
 
 use crate::Error;
@@ -146,19 +146,26 @@ impl Acceptor {
 	/// each on its own task.
 	///
 	/// A stalled or failed handshake is logged at warn level and dropped; it
-	/// never ends the stream and never delays another connection. The stream
-	/// feeds `serve_with_incoming_shutdown`, and dropping it stops accepting.
+	/// never ends the stream and never delays another connection. Dropping the
+	/// returned stream stops accepting and releases the listener.
 	pub fn incoming(&self, listener: TcpListener) -> TlsIncoming {
-		let (ready, stream) = mpsc::channel(READY_BACKLOG);
+		let (ready, connections) = flume::bounded(READY_BACKLOG);
+		let (stop, mut stopped) = oneshot::channel::<()>();
 		let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
 		let acceptor = self.inner.clone();
 		tokio::spawn(async move {
 			loop {
-				let Ok(permit) = Arc::clone(&pending).acquire_owned().await else {
-					break;
+				// A handshake slot is taken before accepting, so a flood of
+				// half-open clients cannot queue an unbounded number of tasks.
+				let permit = tokio::select! {
+					_ = &mut stopped => break,
+					permit = Arc::clone(&pending).acquire_owned() => match permit {
+						Ok(permit) => permit,
+						Err(_) => break,
+					},
 				};
 				let accepted = tokio::select! {
-					() = ready.closed() => break,
+					_ = &mut stopped => break,
 					accepted = listener.accept() => accepted,
 				};
 				let tcp = match accepted {
@@ -176,8 +183,8 @@ impl Acceptor {
 					let _permit = permit;
 					match time::timeout(HANDSHAKE_TIMEOUT, handshake(&acceptor, tcp)).await {
 						Ok(Ok(connection)) => {
-							// The receiver is gone only when the server stopped.
-							let _ = ready.send(Ok(connection)).await;
+							// The stream is gone only when the server stopped.
+							let _ = ready.send_async(Ok(connection)).await;
 						},
 						Ok(Err(error)) => {
 							tracing::warn!(kind = ?error.kind(), "TLS handshake failed");
@@ -187,12 +194,24 @@ impl Acceptor {
 				});
 			}
 		});
-		ReceiverStream::new(stream)
+		TlsIncoming { connections: connections.into_stream(), _stop: stop }
 	}
 }
 
-/// Stream of connections that completed the TLS handshake.
-pub type TlsIncoming = ReceiverStream<Result<TlsConn, io::Error>>;
+/// Stream of connections that completed the TLS handshake. Dropping it stops
+/// the accept loop that feeds it.
+pub struct TlsIncoming {
+	connections: flume::r#async::RecvStream<'static, Result<TlsConn, io::Error>>,
+	_stop:       oneshot::Sender<()>,
+}
+
+impl Stream for TlsIncoming {
+	type Item = Result<TlsConn, io::Error>;
+
+	fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		Pin::new(&mut self.connections).poll_next(context)
+	}
+}
 
 async fn handshake(acceptor: &tokio_rustls::TlsAcceptor, tcp: TcpStream) -> io::Result<TlsConn> {
 	let stream = acceptor.accept(tcp).await?;
