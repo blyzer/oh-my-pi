@@ -4919,7 +4919,8 @@ mod tests {
 		use omp_tool_settings::ToolSettings;
 
 		let root = tempfile::tempdir().expect("workspace");
-		let protected = root.path().join("config");
+		let workspace = root.path().canonicalize().expect("canonical workspace");
+		let protected = workspace.join("config");
 		std::fs::create_dir(&protected).expect("protected directory");
 		let admission = super::SettingsAdmission {
 			settings:       ToolSettings::default()
@@ -4927,7 +4928,7 @@ mod tests {
 			sandbox:        SandboxState::Off,
 			posture:        super::PostureNotice::default(),
 			fetch_hosts:    None,
-			workspace_root: root.path().to_path_buf(),
+			workspace_root: workspace,
 			protected:      std::sync::Arc::from([protected]),
 		}
 		.with_workspace_trust(WorkspaceTrust::Trusted);
