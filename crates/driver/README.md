@@ -45,8 +45,8 @@ presentation adapter.
 - `discovery` retains credential-blind model configuration and role selection,
   plus the prompt material the kernel journals as `prompt-facts`: `skills`
   (`SKILL.md`, `skill://`), `rules` (context files such as `AGENTS.md` /
-  `CLAUDE.md` walked up from the project, and `.omp/rules` / `RULES.md` /
-  `.cursor/rules` / `.clinerules` rule documents served as `rule://`), and
+  `CLAUDE.md` walked up from the project, project-root `.github/copilot-instructions.md`, and `.omp/rules` / `RULES.md` /
+  `.cursor/rules` / `.clinerules` / `.github/instructions/**/*.instructions.md` rule documents served as `rule://`), and
   `prompts` (Markdown prompt templates that become `/name` slash commands with
   `$1` / `$ARGUMENTS` substitution). `--no-context-files`, `--no-rules`,
   `--no-prompt-templates`, and `--prompt-template <path>` are their seams.

@@ -6,17 +6,19 @@
 //!
 //! * **Context files**: `AGENTS.md`, `CLAUDE.md` and friends walked up from the
 //!   project root — one file per directory depth, the highest-priority provider
-//!   winning a tie (`.omp/AGENTS.md`, Claude, Gemini, then standalone
-//!   `AGENTS.md` / `CLAUDE.md`) — plus one user-level winner from native,
-//!   Claude, Codex, Gemini, and OpenCode. Injected whole, farthest first so the
-//!   closest file reads last.
+//!   winning a tie (`.omp/AGENTS.md`, Claude, Gemini, project-root
+//!   `.github/copilot-instructions.md`, then standalone `AGENTS.md` /
+//!   `CLAUDE.md`) — plus one user-level winner from native, Claude, Codex,
+//!   Gemini, and OpenCode. Injected whole, farthest first so the closest file
+//!   reads last.
 //! * **Rules**: Markdown documents with optional frontmatter (`description`,
 //!   `globs`, `alwaysApply`, `condition`, `scope`, `agents`) from `.omp/rules`,
 //!   `<config root>/agent/rules`, the sticky `RULES.md`, `.agent[s]/rules`,
-//!   `.cursor/rules`, `.windsurf/rules`, `.clinerules`, and the legacy
-//!   `.cursorrules` / `.windsurfrules` files. Name conflicts resolve
-//!   first-source-wins in that order. `alwaysApply` rules are injected in full;
-//!   described rules are listed by name and globs for the model to read through
+//!   `.cursor/rules`, `.windsurf/rules`, `.clinerules`, project-root
+//!   `.github/instructions/**/*.instructions.md`, and the legacy `.cursorrules`
+//!   / `.windsurfrules` files. Name conflicts resolve first-source-wins in
+//!   provider order. `alwaysApply` rules are injected in full; described rules
+//!   are listed by name and globs for the model to read through
 //!   `rule://<name>`.
 //!
 //! A rule's `agents:` frontmatter (a list or comma-separated string of globs)
@@ -70,6 +72,11 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 
 use crate::subagent::{AgentName, session_agent};
+
+mod github;
+
+#[cfg(test)]
+mod copilot_tests;
 
 /// Where a discovered document sits in the precedence ladder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
@@ -213,7 +220,7 @@ const USER_CONTEXT_SOURCES: [UserContextSource; 5] = [
 /// Project context candidates in provider-priority order. Native context is
 /// admitted from the nearest `.omp` root, Claude/Gemini only from the active
 /// project root, and the standalone files walk every project depth.
-const PROJECT_CONTEXT_SOURCES: [ProjectContextSource; 5] = [
+const PROJECT_CONTEXT_SOURCES: [ProjectContextSource; 6] = [
 	ProjectContextSource {
 		provider: "native",
 		relative: ".omp/AGENTS.md",
@@ -227,6 +234,11 @@ const PROJECT_CONTEXT_SOURCES: [ProjectContextSource; 5] = [
 	ProjectContextSource {
 		provider: "gemini",
 		relative: ".gemini/GEMINI.md",
+		depth:    ContextDepth::ProjectRoot,
+	},
+	ProjectContextSource {
+		provider: "github",
+		relative: ".github/copilot-instructions.md",
 		depth:    ContextDepth::ProjectRoot,
 	},
 	ProjectContextSource {
@@ -869,6 +881,18 @@ fn load_rule(
 	level: Level,
 	warnings: &mut Vec<Warning>,
 ) -> Option<Rule> {
+	let (canonical, text) = read_rule_text(path, containment, warnings)?;
+	rule_from_text(canonical, &text, name, provider, level, warnings)
+}
+
+/// Reads a rule document: its canonical path and its text, refused when it
+/// resolves outside `containment`, is not a regular file, or exceeds the size
+/// bound.
+fn read_rule_text(
+	path: &Path,
+	containment: Containment<'_>,
+	warnings: &mut Vec<Warning>,
+) -> Option<(PathBuf, String)> {
 	let canonical = match fs::canonicalize(path) {
 		Ok(canonical) => canonical,
 		Err(error) => {
@@ -879,15 +903,26 @@ fn load_rule(
 			return None;
 		},
 	};
-	let text = match project_file::read_text(&canonical, containment, CONTEXT_FILE_LIMIT) {
-		Ok(Some(text)) => text,
-		Ok(None) => return None,
+	match project_file::read_text(&canonical, containment, CONTEXT_FILE_LIMIT) {
+		Ok(Some(text)) => Some((canonical, text)),
+		Ok(None) => None,
 		Err(error) => {
 			warnings.push(error.into());
-			return None;
+			None
 		},
-	};
-	let (header, body) = split_frontmatter(&text);
+	}
+}
+
+/// Builds a rule from the text of the Markdown document at `canonical`.
+fn rule_from_text(
+	canonical: PathBuf,
+	text: &str,
+	name: Str,
+	provider: &'static str,
+	level: Level,
+	warnings: &mut Vec<Warning>,
+) -> Option<Rule> {
+	let (header, body) = split_frontmatter(text);
 	let header = match header.map(serde_yaml::from_str::<RuleHeader>) {
 		None => RuleHeader::default(),
 		Some(Ok(header)) => header,
@@ -986,6 +1021,9 @@ enum RuleShape {
 		name:        &'static str,
 		containment: FileContainment,
 	},
+	/// Every `*.instructions.md` below the directory, recursively and bounded:
+	/// GitHub Copilot's path-scoped instructions (the `github` module).
+	Instructions,
 }
 
 /// One provider's rule source: where it anchors, which paths, and what it
@@ -1006,7 +1044,7 @@ const CURSOR_RULES: &[&str] = &["mdc", "md"];
 
 /// Rule providers in precedence order (ADR 0046 item 5). The table order is
 /// the discovery order; a name collision keeps the earlier row.
-const RULE_SOURCES: [RuleSource; 14] = [
+const RULE_SOURCES: [RuleSource; 15] = [
 	RuleSource {
 		provider: "native",
 		anchor:   Anchor::NearestOmp,
@@ -1121,6 +1159,13 @@ const RULE_SOURCES: [RuleSource; 14] = [
 			containment: FileContainment::RepositoryOrOwnDir,
 		},
 	},
+	RuleSource {
+		provider: "github",
+		anchor:   Anchor::Project,
+		paths:    &[".github/instructions"],
+		level:    Level::Project,
+		shape:    RuleShape::Instructions,
+	},
 ];
 
 /// The directories a rule source may anchor to, resolved once per discovery.
@@ -1229,6 +1274,9 @@ fn admit_target(
 				.into_iter()
 				.collect()
 			}
+		},
+		RuleShape::Instructions => {
+			github::instruction_rules(target, repo_root, provider, level, warnings)
 		},
 	}
 }
