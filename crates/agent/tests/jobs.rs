@@ -623,6 +623,28 @@ struct ExecutionTestBackend {
 	reattach_error: Option<omp_exec::ExecutionError>,
 	/// Journal whose submission marker every `start` must already find.
 	journal:        Option<std::path::PathBuf>,
+	/// Whether every `start` must also find the request's recovery key
+	/// journaled.
+	expect_key:     bool,
+	/// What the fake `recover` does after counting the call.
+	recover:        TestRecover,
+}
+
+/// What the fake `recover` does after counting the call.
+#[derive(Clone)]
+enum TestRecover {
+	/// The backend keeps the default `recover`: it cannot look an operation up.
+	Unavailable,
+	/// The lookup finds the operation and returns a run watching it.
+	Found(omp_exec::ReattachHandle),
+	/// The key matches more than one operation.
+	Ambiguous(usize),
+	/// The lookup finds no operation.
+	NotFound,
+	/// The lookup itself fails.
+	Lookup,
+	/// An operation was found, but watching it fails.
+	Watch(omp_exec::ExecutionError),
 }
 
 /// What the fake `start` does after counting the call.
@@ -632,6 +654,8 @@ enum TestStart {
 	Run,
 	/// Never returns, as if the process died while `start` ran.
 	Stall,
+	/// Blocks until the gate is released, then returns a run.
+	Gate(flume::Receiver<()>),
 	/// Fails before the backend returned a handle.
 	Fail(omp_exec::ExecutionError),
 	/// Panics, as if the backend crashed its starting owner.
@@ -648,6 +672,12 @@ struct ExecutionTestCounts {
 	reattached:      parking_lot::Mutex<Vec<(omp_exec::ReattachHandle, omp_exec::ReattachContext)>>,
 	/// Starts that ran before their submission marker was journaled.
 	unmarked_starts: AtomicUsize,
+	/// Starts that ran before their recovery key was journaled.
+	unkeyed_starts:  AtomicUsize,
+	/// Every `recover` call.
+	recovers:        AtomicUsize,
+	/// Every `recover` call's key and context, in order.
+	recovered:       parking_lot::Mutex<Vec<(omp_exec::RecoveryKey, omp_exec::ReattachContext)>>,
 }
 
 struct ExecutionTestRun {
@@ -693,6 +723,8 @@ fn execution_test_backend(
 			start: TestStart::Run,
 			reattach_error: None,
 			journal: None,
+			expect_key: false,
+			recover: TestRecover::Unavailable,
 		},
 		sender,
 	)
@@ -714,12 +746,14 @@ impl omp_exec::ExecutionBackend for ExecutionTestBackend {
 		request: omp_exec::ExecutionRequest,
 	) -> Result<Self::Run, omp_exec::ExecutionError> {
 		self.counts.starts.fetch_add(1, Ordering::SeqCst);
-		if let Some(journal) = &self.journal
-			&& !std::fs::read_to_string(journal)
-				.expect("read journal")
-				.contains(jobs::EXECUTION_SUBMISSION_STARTED)
-		{
-			self.counts.unmarked_starts.fetch_add(1, Ordering::SeqCst);
+		if let Some(journal) = &self.journal {
+			let journaled = std::fs::read_to_string(journal).expect("read journal");
+			if !journaled.contains(jobs::EXECUTION_SUBMISSION_STARTED) {
+				self.counts.unmarked_starts.fetch_add(1, Ordering::SeqCst);
+			}
+			if self.expect_key && !journaled.contains(jobs::EXECUTION_RECOVERY_KEY) {
+				self.counts.unkeyed_starts.fetch_add(1, Ordering::SeqCst);
+			}
 		}
 		assert_eq!(request.id, omp_exec::ExecutionId::new_static("exec-42"));
 		assert_eq!(request.outputs, omp_exec::OutputSpec::Logs);
@@ -731,6 +765,15 @@ impl omp_exec::ExecutionBackend for ExecutionTestBackend {
 				stall_cancel: self.stall_cancel,
 			}),
 			TestStart::Stall => std::future::pending().await,
+			TestStart::Gate(gate) => {
+				let _ = gate.recv_async().await;
+				Ok(ExecutionTestRun {
+					handle:       execution_test_handle(),
+					events:       self.events.clone(),
+					counts:       Arc::clone(&self.counts),
+					stall_cancel: self.stall_cancel,
+				})
+			},
 			TestStart::Fail(error) => Err(error.clone()),
 			TestStart::Panic => panic!("backend start crashed"),
 		}
@@ -756,6 +799,37 @@ impl omp_exec::ExecutionBackend for ExecutionTestBackend {
 			counts: Arc::clone(&self.counts),
 			stall_cancel: self.stall_cancel,
 		})
+	}
+
+	async fn recover(
+		&self,
+		key: omp_exec::RecoveryKey,
+		context: omp_exec::ReattachContext,
+	) -> Result<omp_exec::Recovered<Self::Run>, omp_exec::RecoverError> {
+		self.counts.recovers.fetch_add(1, Ordering::SeqCst);
+		self.counts.recovered.lock().push((key, context));
+		match &self.recover {
+			TestRecover::Unavailable => Err(omp_exec::RecoverError::Unavailable),
+			TestRecover::Ambiguous(candidates) => {
+				Err(omp_exec::RecoverError::Ambiguous { candidates: *candidates })
+			},
+			TestRecover::NotFound => Err(omp_exec::RecoverError::NotFound),
+			TestRecover::Lookup => {
+				let source: Arc<dyn std::error::Error + Send + Sync> =
+					Arc::new(std::io::Error::other("lookup failed"));
+				Err(omp_exec::RecoverError::Lookup(source))
+			},
+			TestRecover::Watch(error) => Err(omp_exec::RecoverError::Watch(error.clone())),
+			TestRecover::Found(handle) => Ok(omp_exec::Recovered {
+				run:    ExecutionTestRun {
+					handle:       handle.clone(),
+					events:       self.events.clone(),
+					counts:       Arc::clone(&self.counts),
+					stall_cancel: self.stall_cancel,
+				},
+				handle: handle.clone(),
+			}),
+		}
 	}
 }
 
@@ -812,18 +886,27 @@ fn insert_test_execution(session: &mut Session) -> omp_dom::Handle {
 
 /// Inserts the execution job as `requested`, before any submission marker.
 fn insert_requested_test_execution(session: &mut Session) -> omp_dom::Handle {
+	insert_keyed_test_execution(session, None)
+}
+
+/// Inserts the execution job as `requested` with `recovery_key` journaled on
+/// it, before any submission marker.
+fn insert_keyed_test_execution(
+	session: &mut Session,
+	recovery_key: Option<Str>,
+) -> omp_dom::Handle {
 	let head = session.head().expect("genesis head");
 	let txn = jobs::insert_execution(session.dom(), head, jobs::ExecutionSpec {
-		id:           Str::new_static("exec-42"),
-		owner:        Str::new_static("Main"),
-		started:      Str::new_static("1"),
-		backend:      Str::new_static("fake@build.example:443/test"),
-		request:      Str::new_static(r#"{"recipe":"cargo test"}"#),
-		output_mode:  Str::new_static(r#""logs""#),
-		destination:  Str::new_static(TEST_DESTINATION),
-		deadline:     Str::new_static("60001"),
-		approval:     Str::new_static("approval-1"),
-		recovery_key: None,
+		id: Str::new_static("exec-42"),
+		owner: Str::new_static("Main"),
+		started: Str::new_static("1"),
+		backend: Str::new_static("fake@build.example:443/test"),
+		request: Str::new_static(r#"{"recipe":"cargo test"}"#),
+		output_mode: Str::new_static(r#""logs""#),
+		destination: Str::new_static(TEST_DESTINATION),
+		deadline: Str::new_static("60001"),
+		approval: Str::new_static("approval-1"),
+		recovery_key,
 	})
 	.expect("jobs root");
 	session.patch(txn).expect("insert execution");
@@ -1713,6 +1796,7 @@ fn test_submission() -> omp_agent::ExecutionSubmission {
 		owner:    Str::new_static("Main"),
 		identity: Str::new_static(r#"{"recipe":"cargo test"}"#),
 		request:  execution_test_request(),
+		recovery: None,
 	}
 }
 
@@ -1734,6 +1818,7 @@ fn produce_test_execution(
 ) -> Result<omp_agent::JobRecord, omp_agent::ExecutionStartError> {
 	let mut backend = backend.clone();
 	backend.journal = Some(session.journal_path().to_path_buf());
+	backend.expect_key = submission.recovery.is_some();
 	board.start_execution(session, authorized, backend, submission)
 }
 
@@ -1764,6 +1849,11 @@ fn test_calls(backend: &ExecutionTestBackend) -> (usize, usize) {
 		backend.counts.unmarked_starts.load(Ordering::SeqCst),
 		0,
 		"start ran before its submission marker was journaled"
+	);
+	assert_eq!(
+		backend.counts.unkeyed_starts.load(Ordering::SeqCst),
+		0,
+		"start ran before its recovery key was journaled"
 	);
 	(backend.counts.starts.load(Ordering::SeqCst), backend.counts.reattaches.load(Ordering::SeqCst))
 }
@@ -2379,10 +2469,26 @@ fn mark_test_delivered(session: &mut Session, handle: omp_dom::Handle) {
 /// the orphan failure delivered: the state a reattach resumes. Returns the
 /// producer's backend.
 async fn effects_unknown_test_job(path: &std::path::Path) -> ExecutionTestBackend {
+	keyed_effects_unknown_test_job(path, None).await
+}
+
+/// [`effects_unknown_test_job`] with `recovery` journaled on the request.
+async fn keyed_effects_unknown_test_job(
+	path: &std::path::Path,
+	recovery: Option<omp_exec::RecoveryKey>,
+) -> ExecutionTestBackend {
 	let mut session = Session::create(path, ComponentRegistry::standard()).expect("create session");
 	let board = JobBoard::new();
 	let (backend, events) = execution_test_backend(false);
-	start_test_execution(&mut session, &board, &backend);
+	let authorized = authorized_test_execution(&mut session);
+	produce_test_execution(
+		&mut session,
+		&board,
+		&backend,
+		authorized,
+		omp_agent::ExecutionSubmission { recovery, ..test_submission() },
+	)
+	.expect("start execution");
 	wait_for_test_acceptance(&board, &events).await;
 	board.poll(&mut session).expect("commit acceptance");
 	drop(board);
@@ -2914,4 +3020,799 @@ async fn execution_failed_resume_patch_detaches_returned_run() {
 	assert_eq!(backend.counts.detaches.load(Ordering::SeqCst), 1);
 	assert_eq!(backend.counts.cancels.load(Ordering::SeqCst), 0);
 	assert_eq!(test_calls(&backend), (1, 1));
+}
+
+// ---------------------------------------------------------------------------
+// Window 4 recovery (ADR 0040): a journaled recovery key lets a restart find
+// the operation a crashed `start` may have submitted, without starting again.
+// ---------------------------------------------------------------------------
+
+/// The key the fake backend issues for the test request.
+fn test_recovery_key() -> omp_exec::RecoveryKey {
+	omp_exec::RecoveryKey::new(
+		omp_exec::BackendId::new_static("fake@build.example:443/test"),
+		omp_exec::ExecutionId::new_static("exec-42"),
+		omp_exec::Digest::new(omp_core::Hash32::new([7; 32]), 42),
+		Str::new_static("test"),
+		omp_exec::CachePolicy::Off,
+	)
+}
+
+fn keyed_test_submission() -> omp_agent::ExecutionSubmission {
+	omp_agent::ExecutionSubmission { recovery: Some(test_recovery_key()), ..test_submission() }
+}
+
+/// The handle the backend's lookup discovers: not the one `start` returns.
+fn discovered_test_handle() -> omp_exec::ReattachHandle {
+	omp_exec::ReattachHandle::new(
+		omp_exec::BackendId::new_static("fake@build.example:443/test"),
+		Str::new_static("operations/recovered-7"),
+		omp_exec::ExecutionId::new_static("exec-42"),
+	)
+}
+
+fn test_job_handle(session: &Session) -> omp_dom::Handle {
+	session
+		.dom()
+		.select("jobs job[id=exec-42]")
+		.expect("selector")
+		.into_iter()
+		.next()
+		.expect("execution handle")
+}
+
+fn test_job_prop<'a>(
+	session: &'a Session,
+	handle: omp_dom::Handle,
+	key: &'static str,
+) -> Option<&'a str> {
+	session
+		.dom()
+		.get(handle)
+		.and_then(|node| node.prop(&PropKey::Custom(Str::new_static(key))))
+		.and_then(Value::as_str)
+}
+
+fn test_job_marked(session: &Session, handle: omp_dom::Handle) -> bool {
+	matches!(
+		session.dom().get(handle).and_then(
+			|node| node.prop(&PropKey::Custom(Str::new_static(jobs::EXECUTION_SUBMISSION_STARTED)))
+		),
+		Some(Value::Bool(true))
+	)
+}
+
+fn set_test_custom(session: &mut Session, handle: omp_dom::Handle, key: &'static str, value: &str) {
+	let cause = session.head().expect("journal head");
+	session
+		.patch(Txn {
+			cause,
+			label: Some(Str::new_static("test.prop")),
+			ops: vec![Op::Set {
+				h:     handle,
+				prop:  PropKey::Custom(Str::new_static(key)),
+				value: Value::Str(Str::new(value)),
+			}],
+		})
+		.expect("rewrite job property");
+}
+
+fn test_labels(session: &Session) -> Vec<String> {
+	session
+		.entries()
+		.filter_map(|entry| entry.label.as_deref().map(str::to_owned))
+		.collect()
+}
+
+/// What a session or its reopened journal must show once `start` was entered:
+/// the `requested` node carries the key and the submission marker, and no
+/// handle.
+fn assert_keyed_request_journaled(session: &Session, key_json: &str) {
+	let handle = test_job_handle(session);
+	assert_eq!(test_job_prop(session, handle, jobs::EXECUTION_STATE), Some("requested"));
+	assert_eq!(
+		test_job_prop(session, handle, jobs::EXECUTION_RECOVERY_KEY),
+		Some(key_json),
+		"the requested node carries the key"
+	);
+	assert!(test_job_marked(session, handle), "the submission marker is journaled with the key");
+	assert_eq!(test_job_prop(session, handle, jobs::EXECUTION_HANDLE), None, "no handle yet");
+	assert_eq!(test_job_prop(session, handle, jobs::EXECUTION_SCHEMA), None, "no handle yet");
+}
+
+/// Produces exec-42 under `recovery`, lets `start` enter and stall, then drops
+/// the board and the session: the crash after `Execute` was sent and before a
+/// handle was journaled. Returns the producer's backend, whose counts the test
+/// keeps.
+async fn window4_crash_test_job(
+	path: &std::path::Path,
+	recovery: Option<omp_exec::RecoveryKey>,
+) -> ExecutionTestBackend {
+	let mut session = Session::create(path, ComponentRegistry::standard()).expect("create session");
+	let board = JobBoard::new();
+	let (mut backend, _events) = execution_test_backend(false);
+	backend.start = TestStart::Stall;
+	let authorized = authorized_test_execution(&mut session);
+	produce_test_execution(
+		&mut session,
+		&board,
+		&backend,
+		authorized,
+		omp_agent::ExecutionSubmission { recovery, ..test_submission() },
+	)
+	.expect("start execution");
+	wait_for_test_start(&backend).await;
+	drop(board);
+	drop(session);
+	backend
+}
+
+/// The refusal `prepare_recovery` gives for exec-42.
+fn recovery_refusal(board: &JobBoard, session: &Session) -> omp_agent::ExecutionReattachError {
+	board
+		.prepare_recovery(session, "exec-42", &test_destination())
+		.expect_err("the job is not recoverable")
+}
+
+/// The key and the submission marker are journaled before `start` is called,
+/// and they survive a reopen of the journal from disk while `start` is still
+/// blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_key_and_marker_are_journaled_before_start_returns() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("keyed.oms");
+	let mut session = Session::create(&path, ComponentRegistry::standard()).expect("create session");
+	let board = JobBoard::new();
+	let (mut backend, events) = execution_test_backend(false);
+	let (release, gate) = flume::bounded(1);
+	backend.start = TestStart::Gate(gate);
+	let key_json = serde_json::to_string(&test_recovery_key()).expect("encode key");
+	let authorized = authorized_test_execution(&mut session);
+	let record =
+		produce_test_execution(&mut session, &board, &backend, authorized, keyed_test_submission())
+			.expect("start execution");
+	assert_eq!(record.id, "exec-42");
+
+	// `start` was entered and is blocked, so nothing after it can be journaled yet.
+	wait_for_test_start(&backend).await;
+	assert_keyed_request_journaled(&session, &key_json);
+	let labels = test_labels(&session);
+	let insert = labels
+		.iter()
+		.position(|label| label == "jobs.insert")
+		.expect("insert entry");
+	let marker = labels
+		.iter()
+		.position(|label| label == "jobs.submitting")
+		.expect("marker entry");
+	assert!(insert < marker, "the key lands with the requested node, before the marker: {labels:?}");
+	let copy = temp.path().join("keyed-copy.oms");
+	std::fs::copy(&path, &copy).expect("copy the journal as it is on disk");
+	let reopened = Session::open(&copy, ComponentRegistry::standard()).expect("reopen journal");
+	assert_keyed_request_journaled(&reopened, &key_json);
+	drop(reopened);
+	assert_eq!(test_calls(&backend), (1, 0), "start ran once and found the key and the marker");
+
+	// Releasing `start` accepts the work; the key stays beside the new handle.
+	release.send(()).expect("release start");
+	wait_for_test_acceptance(&board, &events).await;
+	board.poll(&mut session).expect("commit acceptance");
+	let handle = test_job_handle(&session);
+	assert_eq!(
+		test_job_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY),
+		Some(key_json.as_str()),
+		"acceptance keeps the key"
+	);
+	assert!(test_job_prop(&session, handle, jobs::EXECUTION_HANDLE).is_some());
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// Window 4: the crash after `Execute` was accepted and before the handle was
+/// journaled. The restart finds the operation by its key, journals the
+/// discovered handle in one patch, and watches it to a result: `start` ran
+/// once in total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_window4_crash_is_recovered_by_key_without_a_second_start() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("window4-recovered.oms");
+	let key = test_recovery_key();
+	let backend = window4_crash_test_job(&path, Some(key.clone())).await;
+	assert_eq!(test_calls(&backend), (1, 0), "start ran once before the crash");
+
+	let (mut session, board) = open_for_reattach(&path);
+	let orphan = board.list().remove(0);
+	assert_eq!(orphan.status, "failed");
+	assert_eq!(orphan.execution_state, Some(omp_exec::ExecutionState::SubmissionUnknown));
+	assert_eq!(orphan.reattach_handle, None);
+	let handle = orphan.handle;
+	assert_eq!(test_job_prop(&session, handle, jobs::EXECUTION_HANDLE), None);
+	assert!(test_job_marked(&session, handle));
+
+	let recovery = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("a key and a marker make the job recoverable");
+	assert_eq!(recovery.key(), &key);
+	assert_eq!(recovery.context().outputs, omp_exec::OutputSpec::Logs);
+	assert!(recovery.context().remaining_deadline <= std::time::Duration::from_secs(60));
+	assert!(recovery.context().remaining_deadline > std::time::Duration::ZERO);
+	let discovered = discovered_test_handle();
+	let (mut finder, events) = resume_test_backend(&backend);
+	finder.recover = TestRecover::Found(discovered.clone());
+	let entries_before = session.entries().count();
+	let record = board
+		.recover_execution(&mut session, recovery, finder)
+		.await
+		.expect("recover");
+
+	// One patch journals the discovered handle and re-arms the job.
+	assert_eq!(record.status, "running");
+	assert_eq!(record.execution_state, Some(omp_exec::ExecutionState::Accepted));
+	assert_eq!(record.error, None);
+	assert_eq!(record.execution_failure, None);
+	assert_eq!(session.entries().count(), entries_before + 1, "one atomic patch");
+	assert_eq!(test_labels(&session).last().map(String::as_str), Some("jobs.recover"));
+	let stored = record
+		.reattach_handle
+		.as_deref()
+		.expect("the discovered handle is journaled");
+	assert_eq!(stored, serde_json::to_string(&discovered).expect("encode handle"));
+	assert_ne!(discovered, execution_test_handle(), "the journal holds the discovered handle");
+	assert!(test_job_prop(&session, handle, jobs::EXECUTION_SCHEMA).is_some());
+	assert_eq!(
+		test_job_prop(&session, handle, jobs::EXECUTION_BACKEND),
+		Some("fake@build.example:443/test")
+	);
+	assert_eq!(
+		test_job_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY),
+		Some(serde_json::to_string(&key).expect("encode key").as_str()),
+		"the key stays beside the handle"
+	);
+	assert_eq!(test_calls(&backend), (1, 0), "recovery never starts or reattaches");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 1);
+	{
+		let recovered = backend.counts.recovered.lock();
+		assert_eq!(recovered.len(), 1);
+		assert_eq!(recovered[0].0, key);
+		assert_eq!(recovered[0].1.outputs, omp_exec::OutputSpec::Logs);
+	}
+	let head = session.head();
+	board.poll(&mut session).expect("poll recovered run");
+	assert_eq!(session.head(), head, "the recovery already journaled the acceptance");
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::Watched { .. }), "{error:?}");
+
+	let settled = settle_resumed_test_run(&mut session, &board, &events).await;
+	assert_eq!(settled.status, "completed");
+	assert_eq!(settled.execution_state, Some(omp_exec::ExecutionState::Settled));
+	assert_eq!(settled.error, None);
+	assert_eq!(settled.execution_failure, None);
+	assert_eq!(
+		serde_json::from_str::<omp_exec::ReattachHandle>(
+			settled
+				.reattach_handle
+				.as_deref()
+				.expect("result carries the handle")
+		)
+		.expect("decode handle"),
+		discovered
+	);
+	let raw = settled.execution_result.as_deref().expect("durable result");
+	assert_eq!(
+		omp_agent::resolve_execution_result(&session, raw).expect("decode result"),
+		Some(execution_test_result(0))
+	);
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+	assert_eq!(test_calls(&backend), (1, 0));
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 1);
+	assert_eq!(backend.counts.cancels.load(Ordering::SeqCst), 0);
+	drop(board);
+	drop(session);
+
+	let (session, board) = open_for_reattach(&path);
+	let record = board.list().remove(0);
+	assert_eq!(record.status, "completed");
+	assert_eq!(record.execution_state, Some(omp_exec::ExecutionState::Settled));
+	assert_eq!(
+		serde_json::from_str::<omp_exec::ReattachHandle>(
+			record.reattach_handle.as_deref().expect("reopened handle")
+		)
+		.expect("decode handle"),
+		discovered
+	);
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// A recovery the backend refuses leaves the journal byte for byte as it was,
+/// the job stays attachable, and nothing starts; a later lookup that finds the
+/// operation then recovers it.
+async fn assert_refused_recovery_stays_retryable(
+	name: &str,
+	recover: TestRecover,
+	refused: impl FnOnce(&omp_agent::ExecutionReattachError) -> bool,
+) {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join(format!("{name}.oms"));
+	let backend = window4_crash_test_job(&path, Some(test_recovery_key())).await;
+	let (mut session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	let recovery = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("the job is recoverable");
+	let before = std::fs::read(&path).expect("read journal");
+	let head = session.head();
+
+	let (mut refuser, _events) = resume_test_backend(&backend);
+	refuser.recover = recover;
+	let error = board
+		.recover_execution(&mut session, recovery, refuser)
+		.await
+		.expect_err("the lookup refuses");
+	assert!(refused(&error), "{name}: {error:?}");
+	assert_eq!(
+		std::fs::read(&path).expect("read journal"),
+		before,
+		"a refused recovery writes nothing"
+	);
+	assert_eq!(session.head(), head);
+	let record = board.list().remove(0);
+	assert_eq!(record.status, "failed");
+	assert_eq!(record.execution_state, Some(omp_exec::ExecutionState::SubmissionUnknown));
+	assert_eq!(record.execution_failure, Some(omp_exec::ExecutionErrorKind::SubmissionUnknown));
+	assert_eq!(record.reattach_handle, None);
+	assert_eq!(test_job_prop(&session, handle, jobs::EXECUTION_HANDLE), None);
+	assert_eq!(test_calls(&backend), (1, 0), "a refused recovery never starts");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 1);
+
+	let retry = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("the job is still attachable");
+	let (mut finder, _events) = resume_test_backend(&backend);
+	finder.recover = TestRecover::Found(discovered_test_handle());
+	let record = board
+		.recover_execution(&mut session, retry, finder)
+		.await
+		.expect("a later lookup recovers the operation");
+	assert_eq!(record.status, "running");
+	assert_eq!(record.execution_state, Some(omp_exec::ExecutionState::Accepted));
+	assert_eq!(test_calls(&backend), (1, 0));
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_with_an_unavailable_lookup_leaves_the_job_unknown_and_retryable() {
+	assert_refused_recovery_stays_retryable("unavailable", TestRecover::Unavailable, |error| {
+		matches!(
+			error,
+			omp_agent::ExecutionReattachError::Recover(omp_exec::RecoverError::Unavailable)
+		)
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_with_an_ambiguous_match_leaves_the_job_unknown_and_retryable() {
+	assert_refused_recovery_stays_retryable("ambiguous", TestRecover::Ambiguous(2), |error| {
+		matches!(
+			error,
+			omp_agent::ExecutionReattachError::Recover(omp_exec::RecoverError::Ambiguous {
+				candidates: 2,
+			})
+		)
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_with_no_matching_operation_leaves_the_job_unknown_and_retryable() {
+	assert_refused_recovery_stays_retryable("not-found", TestRecover::NotFound, |error| {
+		matches!(error, omp_agent::ExecutionReattachError::Recover(omp_exec::RecoverError::NotFound))
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_with_a_failed_lookup_leaves_the_job_unknown_and_retryable() {
+	assert_refused_recovery_stays_retryable("lookup-error", TestRecover::Lookup, |error| {
+		matches!(error, omp_agent::ExecutionReattachError::Recover(omp_exec::RecoverError::Lookup(_)))
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_with_an_unwatchable_operation_leaves_the_job_unknown_and_retryable() {
+	let backend_id = omp_exec::BackendId::new_static("fake@build.example:443/test");
+	assert_refused_recovery_stays_retryable(
+		"watch-error",
+		TestRecover::Watch(omp_exec::ExecutionError::Capacity { backend: backend_id }),
+		|error| {
+			matches!(
+				error,
+				omp_agent::ExecutionReattachError::Recover(omp_exec::RecoverError::Watch(
+					omp_exec::ExecutionError::Capacity { .. }
+				))
+			)
+		},
+	)
+	.await;
+}
+
+/// An execution journaled without a key (a journal written before recovery
+/// existed) has nothing to look up: it stays `SubmissionUnknown`, and the
+/// absence is never permission to submit again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_without_a_journaled_key_is_not_recoverable() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("no-key.oms");
+	let backend = window4_crash_test_job(&path, None).await;
+	let (session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	let record = board.list().remove(0);
+	assert_eq!(record.execution_state, Some(omp_exec::ExecutionState::SubmissionUnknown));
+	assert_eq!(test_job_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY), None);
+	assert!(test_job_marked(&session, handle));
+
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0);
+	assert_eq!(test_calls(&backend), (1, 0));
+
+	// Control: the missing key was the only obstacle.
+	let mut session = session;
+	let key_json = serde_json::to_string(&test_recovery_key()).expect("encode key");
+	set_test_custom(&mut session, handle, jobs::EXECUTION_RECOVERY_KEY, &key_json);
+	board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("the same job is recoverable once a key is journaled");
+}
+
+/// A key that cannot be decoded fails closed: the job is refused with the
+/// decode failure before any backend is composed or contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_with_an_unreadable_key_fails_closed_and_contacts_nothing() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("bad-key.oms");
+	let key = test_recovery_key();
+	let backend = window4_crash_test_job(&path, Some(key.clone())).await;
+	let (mut session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	let good = serde_json::to_value(&key).expect("encode key");
+	let mut unknown_schema = good.clone();
+	unknown_schema["schema"] = serde_json::json!("v2");
+	let mut extra_field = good.clone();
+	extra_field["extra"] = serde_json::json!(1);
+	let mut missing_field = good;
+	missing_field
+		.as_object_mut()
+		.expect("key object")
+		.remove("action");
+	for (case, stored) in [
+		("an unknown schema", unknown_schema.to_string()),
+		("an extra field", extra_field.to_string()),
+		("a missing field", missing_field.to_string()),
+		("text that is no key", "not-a-key".to_owned()),
+	] {
+		set_test_custom(&mut session, handle, jobs::EXECUTION_RECOVERY_KEY, &stored);
+		let error = recovery_refusal(&board, &session);
+		assert!(
+			matches!(error, omp_agent::ExecutionReattachError::InvalidRecoveryKey { .. }),
+			"{case}: {error:?}"
+		);
+	}
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0, "nothing was contacted");
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// A decodable key that names another execution or another backend than its
+/// own job is not this job's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_key_naming_another_job_or_backend_is_not_recoverable() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("foreign-key.oms");
+	let key = test_recovery_key();
+	let backend = window4_crash_test_job(&path, Some(key.clone())).await;
+	let (mut session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	for (case, foreign) in [
+		("another execution id", omp_exec::RecoveryKey {
+			id: omp_exec::ExecutionId::new_static("exec-other"),
+			..key.clone()
+		}),
+		("another backend", omp_exec::RecoveryKey {
+			backend: omp_exec::BackendId::new_static("other@build.example:443/test"),
+			..key.clone()
+		}),
+	] {
+		let stored = serde_json::to_string(&foreign).expect("encode key");
+		set_test_custom(&mut session, handle, jobs::EXECUTION_RECOVERY_KEY, &stored);
+		let error = recovery_refusal(&board, &session);
+		assert!(
+			matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }),
+			"{case}: {error:?}"
+		);
+	}
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0);
+
+	// Control: the job's own key makes the same job recoverable.
+	let own = serde_json::to_string(&key).expect("encode key");
+	set_test_custom(&mut session, handle, jobs::EXECUTION_RECOVERY_KEY, &own);
+	board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("the same job is recoverable with its own key");
+}
+
+/// A key without the submission marker means `start` never ran: the restart
+/// settles it `NotSubmitted`, and nothing attaches to work that never started.
+#[tokio::test]
+async fn execution_recovery_key_without_the_submission_marker_is_not_submitted_and_not_recoverable()
+{
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("unmarked.oms");
+	let key_json = serde_json::to_string(&test_recovery_key()).expect("encode key");
+	let mut session = Session::create(&path, ComponentRegistry::standard()).expect("create session");
+	insert_keyed_test_execution(&mut session, Some(Str::new(key_json.clone())));
+	drop(session);
+
+	let (session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	let record = board.list().remove(0);
+	assert_eq!(record.status, "failed");
+	assert_eq!(record.execution_state, Some(omp_exec::ExecutionState::NotSubmitted));
+	assert_eq!(record.execution_failure, Some(omp_exec::ExecutionErrorKind::NotSubmitted));
+	assert!(!test_job_marked(&session, handle));
+	assert_eq!(
+		test_job_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY),
+		Some(key_json.as_str()),
+		"the key is journaled but never honoured without the marker"
+	);
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+}
+
+/// A job that settled is done: its key is history, not an invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_settled_job_is_not_recoverable() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("settled.oms");
+	let mut session = Session::create(&path, ComponentRegistry::standard()).expect("create session");
+	let board = JobBoard::new();
+	let (backend, events) = execution_test_backend(false);
+	let authorized = authorized_test_execution(&mut session);
+	produce_test_execution(&mut session, &board, &backend, authorized, keyed_test_submission())
+		.expect("start execution");
+	wait_for_test_acceptance(&board, &events).await;
+	board.poll(&mut session).expect("commit acceptance");
+	let settled = settle_resumed_test_run(&mut session, &board, &events).await;
+	assert_eq!(settled.status, "completed");
+	assert_eq!(settled.execution_state, Some(omp_exec::ExecutionState::Settled));
+	let handle = test_job_handle(&session);
+	assert!(test_job_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY).is_some());
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+	drop(board);
+	drop(session);
+
+	let (session, board) = open_for_reattach(&path);
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0);
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// A job that stores an accepted handle has a handle to reattach to; its key is
+/// not used, and the reattach path is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_job_with_an_accepted_handle_is_reattached_not_recovered() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("accepted.oms");
+	let backend = keyed_effects_unknown_test_job(&path, Some(test_recovery_key())).await;
+	let (session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	assert!(test_job_prop(&session, handle, jobs::EXECUTION_RECOVERY_KEY).is_some());
+	assert!(test_job_prop(&session, handle, jobs::EXECUTION_HANDLE).is_some());
+	assert_eq!(
+		board.list().remove(0).execution_state,
+		Some(omp_exec::ExecutionState::EffectsUnknown)
+	);
+
+	let error = recovery_refusal(&board, &session);
+	assert!(matches!(error, omp_agent::ExecutionReattachError::NotRecoverable { .. }), "{error:?}");
+	board
+		.prepare_reattach(&session, "exec-42", &test_destination())
+		.expect("the stored handle resumes through reattach");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0);
+}
+
+/// Two tokens minted while the job was idle cannot both recover it: the
+/// second finds the job watched and never reaches the backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_second_recovery_of_a_recovered_job_is_refused() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("twice.oms");
+	let backend = window4_crash_test_job(&path, Some(test_recovery_key())).await;
+	let (mut session, board) = open_for_reattach(&path);
+	let first = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("first token");
+	let second = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("second token");
+	let (mut finder, _events) = resume_test_backend(&backend);
+	finder.recover = TestRecover::Found(discovered_test_handle());
+	board
+		.recover_execution(&mut session, first, finder)
+		.await
+		.expect("first recovery");
+
+	let (mut again, _events) = resume_test_backend(&backend);
+	again.recover = TestRecover::Found(discovered_test_handle());
+	let head = session.head();
+	let error = board
+		.recover_execution(&mut session, second, again)
+		.await
+		.expect_err("the job is already recovered");
+	assert!(matches!(error, omp_agent::ExecutionReattachError::Watched { .. }), "{error:?}");
+	assert_eq!(session.head(), head);
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 1);
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// A token whose job changed after it was minted is refused, and the backend is
+/// not contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recovery_refuses_a_job_whose_key_changed_after_preparation() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("changed.oms");
+	let key = test_recovery_key();
+	let backend = window4_crash_test_job(&path, Some(key.clone())).await;
+	let (mut session, board) = open_for_reattach(&path);
+	let handle = test_job_handle(&session);
+	let recovery = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("the job is recoverable");
+	let other = omp_exec::RecoveryKey {
+		action: omp_exec::Digest::new(omp_core::Hash32::new([8; 32]), 43),
+		..key
+	};
+	set_test_custom(
+		&mut session,
+		handle,
+		jobs::EXECUTION_RECOVERY_KEY,
+		&serde_json::to_string(&other).expect("encode key"),
+	);
+	let (mut finder, _events) = resume_test_backend(&backend);
+	finder.recover = TestRecover::Found(discovered_test_handle());
+	let error = board
+		.recover_execution(&mut session, recovery, finder)
+		.await
+		.expect_err("the key changed");
+	assert!(matches!(error, omp_agent::ExecutionReattachError::Changed { .. }), "{error:?}");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0);
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// `start_execution` refuses a key for another execution id or backend before
+/// it journals anything, spends the approval, or calls `start`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_start_refuses_a_recovery_key_for_another_execution_or_backend() {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join("mismatch.oms");
+	let mut session = Session::create(&path, ComponentRegistry::standard()).expect("create session");
+	let board = JobBoard::new();
+	let (backend, _events) = execution_test_backend(false);
+	let ticket = journal_test_ticket(
+		&mut session,
+		test_requirement(),
+		test_decision(true, omp_agent::ApprovalSource::User),
+	);
+	let key = test_recovery_key();
+	let before = std::fs::read(&path).expect("read journal");
+	for (case, wrong) in [
+		("another execution id", omp_exec::RecoveryKey {
+			id: omp_exec::ExecutionId::new_static("exec-other"),
+			..key.clone()
+		}),
+		("another backend", omp_exec::RecoveryKey {
+			backend: omp_exec::BackendId::new_static("other@build.example:443/test"),
+			..key.clone()
+		}),
+	] {
+		let authorized = authorize_test_ticket(&session, ticket.as_str());
+		let refused = produce_test_execution(
+			&mut session,
+			&board,
+			&backend,
+			authorized,
+			omp_agent::ExecutionSubmission { recovery: Some(wrong), ..test_submission() },
+		)
+		.expect_err("a key for another run is refused");
+		assert!(
+			matches!(
+				&refused,
+				omp_agent::ExecutionStartError::RecoveryKeyMismatch { id } if id.as_str() == "exec-42"
+			),
+			"{case}: {refused:?}"
+		);
+		assert_eq!(
+			std::fs::read(&path).expect("read journal"),
+			before,
+			"{case}: nothing is journaled"
+		);
+		assert!(board.list().is_empty(), "{case}");
+	}
+	tokio::task::yield_now().await;
+	assert_eq!(test_calls(&backend), (0, 0), "start is never called");
+
+	// The refusals spent nothing: the same approval starts a matching key.
+	let authorized = authorize_test_ticket(&session, ticket.as_str());
+	produce_test_execution(&mut session, &board, &backend, authorized, keyed_test_submission())
+		.expect("a matching key starts");
+	wait_for_test_start(&backend).await;
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+/// A recovery the composed backend cannot honour is refused before `recover`,
+/// leaving the journal byte for byte as it was.
+async fn assert_recover_refused_before_lookup(
+	name: &str,
+	tweak: impl FnOnce(&mut ExecutionTestBackend),
+	refused: impl FnOnce(&omp_agent::ExecutionReattachError) -> bool,
+) {
+	let temp = tempdir().expect("temporary session directory");
+	let path = temp.path().join(format!("{name}.oms"));
+	let backend = window4_crash_test_job(&path, Some(test_recovery_key())).await;
+	let (mut session, board) = open_for_reattach(&path);
+	let recovery = board
+		.prepare_recovery(&session, "exec-42", &test_destination())
+		.expect("the job is recoverable");
+	let before = std::fs::read(&path).expect("read journal");
+	let (mut other, _events) = resume_test_backend(&backend);
+	other.recover = TestRecover::Found(discovered_test_handle());
+	tweak(&mut other);
+	let error = board
+		.recover_execution(&mut session, recovery, other)
+		.await
+		.expect_err("the backend cannot honour the key");
+	assert!(refused(&error), "{name}: {error:?}");
+	assert_eq!(std::fs::read(&path).expect("read journal"), before, "{name}: nothing is journaled");
+	assert_eq!(backend.counts.recovers.load(Ordering::SeqCst), 0, "{name}: recover never ran");
+	assert_eq!(test_calls(&backend), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recover_refuses_a_backend_with_another_id_before_looking_up() {
+	assert_recover_refused_before_lookup(
+		"other-backend",
+		|backend| backend.id = omp_exec::BackendId::new_static("other@build.example:443/test"),
+		|error| {
+			matches!(
+				error,
+				omp_agent::ExecutionReattachError::BackendMismatch { expected, .. }
+					if *expected == test_recovery_key().backend
+			)
+		},
+	)
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recover_refuses_a_backend_that_cannot_resume_before_looking_up() {
+	assert_recover_refused_before_lookup(
+		"unsupported",
+		|backend| backend.capabilities.resume = omp_exec::ResumeSupport::Unsupported,
+		|error| matches!(error, omp_agent::ExecutionReattachError::Unsupported { .. }),
+	)
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_recover_refuses_a_snapshot_only_backend_before_looking_up() {
+	assert_recover_refused_before_lookup(
+		"snapshot-only",
+		|backend| backend.capabilities.resume = omp_exec::ResumeSupport::Snapshot,
+		|error| matches!(error, omp_agent::ExecutionReattachError::SnapshotOnly { .. }),
+	)
+	.await;
 }

@@ -20,8 +20,8 @@ use omp_dom::{Dom, Handle, KnownTag, Op, PropId, PropKey, Tag, Txn, Value};
 use omp_exec::{
 	Artifact, BackendId, Digest, ExecutionBackend, ExecutionError, ExecutionErrorKind,
 	ExecutionEvent, ExecutionRequest, ExecutionResult, ExecutionRun, ExecutionState, FallbackCause,
-	Logs, Outcome, OutputSpec, ReattachContext, ReattachHandle, ResumeSupport, Timing,
-	TransferCounts,
+	Logs, Outcome, OutputSpec, ReattachContext, ReattachHandle, RecoverError, Recovered,
+	RecoveryKey, ResumeSupport, Timing, TransferCounts,
 };
 use omp_journal::{
 	EntryId,
@@ -255,6 +255,15 @@ pub struct ExecutionSubmission {
 	pub identity: Str,
 	/// The request `start` receives. Its id becomes the job id.
 	pub request:  ExecutionRequest,
+	/// The key [`ExecutionBackend::recovery_key`] issued for `request`, if the
+	/// backend can look an accepted operation up again.
+	///
+	/// It is journaled on the `requested` node, before the submission marker
+	/// and before `start`, so a restart that finds no handle can still recover
+	/// the operation. It names the request's own id and the starting backend,
+	/// or [`JobBoard::start_execution`] refuses it. `None` journals no key and
+	/// leaves a restart with nothing to look up.
+	pub recovery: Option<RecoveryKey>,
 }
 
 /// Why [`JobBoard::start_execution`] started nothing.
@@ -272,6 +281,13 @@ pub enum ExecutionStartError {
 		/// The spent approval ticket.
 		ticket: Str,
 	},
+	/// The recovery key names another execution id or another backend than the
+	/// request and backend being started.
+	#[error("recovery key does not name execution {id} on the starting backend")]
+	RecoveryKeyMismatch {
+		/// The request's execution id.
+		id: Str,
+	},
 	/// The session has no jobs subtree to journal the request in.
 	#[error("session has no jobs subtree")]
 	NoJobs,
@@ -280,11 +296,13 @@ pub enum ExecutionStartError {
 	Session(#[from] omp_session::SessionError),
 }
 
-/// Why [`JobBoard::prepare_reattach`] or [`JobBoard::reattach_execution`]
-/// resumed nothing.
+/// Why [`JobBoard::prepare_reattach`], [`JobBoard::reattach_execution`],
+/// [`JobBoard::prepare_recovery`] or [`JobBoard::recover_execution`] resumed
+/// nothing.
 ///
-/// Every refusal comes before the backend's `reattach` and leaves the journal
-/// unchanged.
+/// Every refusal comes before the backend's `reattach` or `recover` and leaves
+/// the journal unchanged, except [`Self::Recover`] and [`Self::Backend`], which
+/// report that backend call's own failure and also leave it unchanged.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionReattachError {
 	/// The session holds no job with this id.
@@ -384,6 +402,27 @@ pub enum ExecutionReattachError {
 	/// The backend's `reattach` failed; the job keeps its journaled state.
 	#[error("backend reattach failed")]
 	Backend(#[source] ExecutionError),
+	/// The job cannot be recovered from a key: it holds no journaled key, was
+	/// never submitted, already holds an accepted handle, or is settled. It
+	/// stays as journaled; a handle, if any, resumes through reattach.
+	#[error("execution job {id} cannot be recovered from a key")]
+	NotRecoverable {
+		/// The job id.
+		id: Str,
+	},
+	/// The stored recovery key cannot be decoded, or names an unknown schema.
+	#[error("execution job {id} has an unreadable recovery key")]
+	InvalidRecoveryKey {
+		/// The job id.
+		id:     Str,
+		/// The decode failure.
+		#[source]
+		source: serde_json::Error,
+	},
+	/// The backend's `recover` found no watchable operation; the job keeps its
+	/// journaled `SubmissionUnknown` state and stays recoverable.
+	#[error("backend could not recover the execution")]
+	Recover(#[source] RecoverError),
 	/// Journaling the resumed watch failed.
 	#[error(transparent)]
 	Session(#[from] omp_session::SessionError),
@@ -407,6 +446,34 @@ impl ExecutionResume {
 	#[must_use]
 	pub const fn handle(&self) -> &ReattachHandle {
 		&self.handle
+	}
+
+	/// The journaled outputs and the deadline time that remains.
+	#[must_use]
+	pub const fn context(&self) -> &ReattachContext {
+		&self.context
+	}
+}
+
+/// One execution job [`JobBoard::prepare_recovery`] validated for a recovery.
+///
+/// Only `prepare_recovery` mints it, after every journal-only check passed, and
+/// [`JobBoard::recover_execution`] consumes it, so the backend is composed and
+/// contacted only for a job whose submission outcome a journaled key can still
+/// resolve.
+#[derive(Debug)]
+pub struct ExecutionRecovery {
+	node:    Handle,
+	id:      Str,
+	key:     RecoveryKey,
+	context: ReattachContext,
+}
+
+impl ExecutionRecovery {
+	/// The journaled key; its backend id names the backend to compose.
+	#[must_use]
+	pub const fn key(&self) -> &RecoveryKey {
+		&self.key
 	}
 
 	/// The journaled outputs and the deadline time that remains.
@@ -1008,19 +1075,22 @@ impl JobBoard {
 	/// Journals one approved execution and starts it on `backend`: the producer
 	/// for agent-initiated runs.
 	///
-	/// The `requested` node and then its submission marker are committed before
-	/// anything reaches the backend. A spawned starting owner then calls `start`
+	/// The `requested` node, carrying the submission's recovery key when it has
+	/// one, and then its submission marker are committed before anything reaches
+	/// the backend. A spawned starting owner then calls `start`
 	/// exactly once and supervises the run, so acceptance and settlement reach
 	/// the journal through [`Self::poll`]. Nothing is retried, and nothing falls
 	/// back to another backend.
 	///
 	/// # Errors
 	///
-	/// Refuses a duplicate execution id, a ticket an earlier execution already
-	/// submitted under, or a session without a jobs subtree, and returns the
-	/// journal failure when either commit fails. `start` never runs in any of
-	/// these cases. When only the marker fails to commit, the `requested` node
-	/// stays indexed, so the next [`Self::poll`] settles it `NotSubmitted`.
+	/// Refuses a recovery key that names another execution id or backend than
+	/// the request and `backend`, a duplicate execution id, a ticket an earlier
+	/// execution already submitted under, or a session without a jobs subtree,
+	/// and returns the journal failure when either commit fails. `start` never
+	/// runs in any of these cases. When only the marker fails to commit, the
+	/// `requested` node stays indexed, so the next [`Self::poll`] settles it
+	/// `NotSubmitted`.
 	pub fn start_execution<B: ExecutionBackend>(
 		&self,
 		session: &mut Session,
@@ -1032,8 +1102,17 @@ impl JobBoard {
 			ExecutionSpec, insert_execution, mark_execution_submitting,
 		};
 
-		let ExecutionSubmission { owner, identity, request } = submission;
+		let ExecutionSubmission { owner, identity, request, recovery } = submission;
 		let id = request.id.as_inner().clone();
+		let recovery_key = match recovery {
+			Some(key) if key.id != request.id || key.backend != *backend.id() => {
+				return Err(ExecutionStartError::RecoveryKeyMismatch { id });
+			},
+			Some(key) => {
+				Some(Str::new(serde_json::to_string(&key).map_err(omp_session::SessionError::from)?))
+			},
+			None => None,
+		};
 		let existing = records(session.dom());
 		if existing.iter().any(|record| record.id == id) {
 			return Err(ExecutionStartError::Duplicate { id });
@@ -1062,7 +1141,7 @@ impl JobBoard {
 			destination: authorized.destination,
 			deadline: Str::new(started.saturating_add(timeout).to_string()),
 			approval: authorized.ticket,
-			recovery_key: None,
+			recovery_key,
 		})
 		.ok_or(ExecutionStartError::NoJobs)?;
 		let inserted = session.patch(insert)?;
@@ -1723,6 +1802,130 @@ impl JobBoard {
 		Ok(record)
 	}
 
+	/// Validates that job `id` can recover the backend operation its journaled
+	/// recovery key names.
+	///
+	/// Every check reads only the journal, so a refusal contacts no backend. The
+	/// job must be an execution job no run watches whose submission outcome is
+	/// unknown: its submission marker and a decodable recovery key are
+	/// journaled, no accepted handle is, and the key names this job and the
+	/// backend that was asked to run it. The stored non-secret destination
+	/// identity, decoded as `D`, must equal the operator's current one. The
+	/// recovery carries the key, the journaled [`OutputSpec`], and the time left
+	/// before the stored deadline, zero once it passed.
+	///
+	/// A job journaled without a key, as before recovery existed, has nothing to
+	/// look up and is refused: no key is never permission to start again. A job
+	/// that holds a handle resumes through [`Self::prepare_reattach`] instead.
+	///
+	/// # Errors
+	///
+	/// Returns the typed refusal. Nothing is journaled.
+	pub fn prepare_recovery<D>(
+		&self,
+		session: &Session,
+		id: &str,
+		destination: &D,
+	) -> Result<ExecutionRecovery, ExecutionReattachError>
+	where
+		D: DeserializeOwned + PartialEq,
+	{
+		let dom = session.dom();
+		let record = records(dom)
+			.into_iter()
+			.find(|record| record.id == id)
+			.ok_or_else(|| ExecutionReattachError::NotFound { id: Str::new(id) })?;
+		let key = recoverable(dom, &record)?;
+		if self
+			.jobs
+			.lock()
+			.get(&record.handle)
+			.is_some_and(|job| job.task.is_some())
+		{
+			return Err(ExecutionReattachError::Watched { id: record.id });
+		}
+		let context = journaled_context(dom, &record, destination)?;
+		Ok(ExecutionRecovery { node: record.handle, id: record.id, key, context })
+	}
+
+	/// Finds the operation the key `recovery` validated names on `backend` and
+	/// resumes watching it, then supervises the recovered run until it settles
+	/// or detaches.
+	///
+	/// The job is checked against the journal again. `backend` must be the one
+	/// the key names, and it must resume by reattaching. Its read-only `recover`
+	/// runs exactly once, and neither `start` nor `reattach` ever runs. Only a
+	/// returned run commits the `jobs.recover` patch: in one entry it journals
+	/// the discovered handle and marks the job `running` and `accepted` again,
+	/// clearing the presentation of its earlier settlement. The supervisor is
+	/// seeded with the discovered handle, and the run's settlement reaches the
+	/// journal through [`Self::poll`] like any execution job's.
+	///
+	/// # Errors
+	///
+	/// Returns a typed refusal, or the backend's [`RecoverError`] as
+	/// [`ExecutionReattachError::Recover`], with the journal unchanged: the job
+	/// stays `SubmissionUnknown` and recoverable. When the recover patch fails,
+	/// the run is detached, not cancelled, and the journal failure is returned.
+	pub async fn recover_execution<B: ExecutionBackend>(
+		&self,
+		session: &mut Session,
+		recovery: ExecutionRecovery,
+		backend: B,
+	) -> Result<JobRecord, ExecutionReattachError> {
+		let ExecutionRecovery { node, id, key, context } = recovery;
+		let Some(current) = record(session.dom(), node).filter(|current| current.id == id) else {
+			return Err(ExecutionReattachError::Changed { id });
+		};
+		if recoverable(session.dom(), &current)? != key
+			|| self
+				.jobs
+				.lock()
+				.get(&node)
+				.is_some_and(|job| job.task.is_some())
+		{
+			return Err(ExecutionReattachError::Changed { id });
+		}
+		if key.backend != *backend.id() {
+			return Err(ExecutionReattachError::BackendMismatch { id, expected: key.backend });
+		}
+		match backend.capabilities().resume {
+			ResumeSupport::Reattach => {},
+			ResumeSupport::Unsupported => {
+				return Err(ExecutionReattachError::Unsupported { backend: key.backend });
+			},
+			ResumeSupport::Snapshot => {
+				return Err(ExecutionReattachError::SnapshotOnly { backend: key.backend });
+			},
+		}
+		let cause = session
+			.head()
+			.ok_or(omp_session::SessionError::NoActiveTurn)?;
+		let Recovered { run, handle } = backend
+			.recover(key, context)
+			.await
+			.map_err(ExecutionReattachError::Recover)?;
+		let patch = recover_txn(cause, node, &handle)
+			.map_err(omp_session::SessionError::from)
+			.and_then(|txn| session.patch(txn).map(drop));
+		if let Err(error) = patch {
+			let _ = run.detach();
+			return Err(error.into());
+		}
+		let cancel = CancellationToken::new();
+		let detach = CancellationToken::new();
+		let task = tokio::spawn(supervise_execution(
+			run,
+			cancel.clone(),
+			detach.clone(),
+			None,
+			Some(handle.clone()),
+		));
+		let record = record(session.dom(), node).unwrap_or(current);
+		self.install_execution(record.clone(), cancel, task, None, Some(detach), Some(handle));
+		Ok(record)
+	}
+
 	/// Stops watching a supervised execution run without cancelling its work.
 	///
 	/// The supervisor detaches its run instead of cancelling it, so work the
@@ -2138,6 +2341,91 @@ fn resume_txn(cause: EntryId, node: Handle) -> Txn {
 			},
 		],
 	}
+}
+
+/// Journal-only eligibility for a recovery: an execution job no run watches
+/// whose submission outcome is unknown, with its submission marker and a
+/// readable recovery key that names this job and its backend, and no accepted
+/// handle. A job with a handle resumes through reattach; a settled job is done.
+fn recoverable(dom: &Dom, record: &JobRecord) -> Result<RecoveryKey, ExecutionReattachError> {
+	use omp_session::components::jobs::{
+		EXECUTION_HANDLE, EXECUTION_RECOVERY_KEY, EXECUTION_SUBMISSION_STARTED,
+	};
+
+	let id = || record.id.clone();
+	if record.kind != JobKind::Execution {
+		return Err(ExecutionReattachError::NotExecution { id: id(), kind: record.kind });
+	}
+	if is_live_status(record.status.as_str()) {
+		return Err(ExecutionReattachError::Watched { id: id() });
+	}
+	let not_recoverable = || ExecutionReattachError::NotRecoverable { id: id() };
+	let node = dom.get(record.handle).ok_or_else(not_recoverable)?;
+	let prop = |key: &'static str| node.prop(&PropKey::Custom(Str::new_static(key)));
+	if prop(EXECUTION_HANDLE).is_some()
+		|| record.execution_state != Some(ExecutionState::SubmissionUnknown)
+		|| prop(EXECUTION_SUBMISSION_STARTED).is_none()
+	{
+		return Err(not_recoverable());
+	}
+	let stored = custom(node, EXECUTION_RECOVERY_KEY).ok_or_else(not_recoverable)?;
+	let key: RecoveryKey = serde_json::from_str(stored)
+		.map_err(|source| ExecutionReattachError::InvalidRecoveryKey { id: id(), source })?;
+	if key.id.as_inner() != &record.id || record.backend.as_deref() != Some(key.backend.as_str()) {
+		return Err(not_recoverable());
+	}
+	Ok(key)
+}
+
+/// The journaled outputs and the time left before the stored deadline, once the
+/// stored destination identity equals `destination`.
+fn journaled_context<D>(
+	dom: &Dom,
+	record: &JobRecord,
+	destination: &D,
+) -> Result<ReattachContext, ExecutionReattachError>
+where
+	D: DeserializeOwned + PartialEq,
+{
+	use omp_session::components::jobs::{EXECUTION_DEADLINE, EXECUTION_DESTINATION};
+
+	let node = dom.get(record.handle);
+	let stored = node
+		.and_then(|node| custom(node, EXECUTION_DESTINATION))
+		.unwrap_or_default();
+	if serde_json::from_str::<D>(stored).ok().as_ref() != Some(destination) {
+		return Err(ExecutionReattachError::DestinationMismatch {
+			id:     record.id.clone(),
+			stored: Str::new(stored),
+		});
+	}
+	let outputs = journaled_outputs(record.output_mode.as_deref().unwrap_or_default())
+		.map_err(|source| ExecutionReattachError::InvalidOutputs { id: record.id.clone(), source })?;
+	let deadline = node
+		.and_then(|node| custom(node, EXECUTION_DEADLINE))
+		.and_then(|deadline| deadline.parse::<u64>().ok())
+		.ok_or_else(|| ExecutionReattachError::InvalidDeadline { id: record.id.clone() })?;
+	Ok(ReattachContext {
+		outputs,
+		remaining_deadline: Duration::from_millis(deadline.saturating_sub(now_ms())),
+	})
+}
+
+/// Re-arms an execution job for a recovered watch in one patch with the handle
+/// the lookup discovered: the re-arm of [`resume_txn`] with the handle
+/// properties written first, so the journal never holds a re-armed job
+/// without its handle.
+fn recover_txn(
+	cause: EntryId,
+	node: Handle,
+	discovered: &ReattachHandle,
+) -> Result<Txn, serde_json::Error> {
+	let mut ops = Vec::from(omp_session::components::jobs::execution_handle_ops(node, discovered)?);
+	let mut txn = resume_txn(cause, node);
+	ops.append(&mut txn.ops);
+	txn.ops = ops;
+	txn.label = Some(Str::new_static("jobs.recover"));
+	Ok(txn)
 }
 
 fn recovered_settlement(dom: &Dom, record: &JobRecord) -> Option<RecoveredSettlement> {
