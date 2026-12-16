@@ -345,10 +345,10 @@ pub(crate) fn parse_relay_endpoint(endpoint: &str) -> Option<RelayEndpoint> {
 				.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
 		),
 		url::Host::Ipv4(address) => {
-			(address.to_string(), address.is_loopback().then_some(IpAddr::V4(address)))
+			(address.to_string(), omp_core::net::is_loopback_ip(IpAddr::V4(address)).then_some(IpAddr::V4(address)))
 		},
 		url::Host::Ipv6(address) => {
-			(address.to_string(), address.is_loopback().then_some(IpAddr::V6(address)))
+			(address.to_string(), omp_core::net::is_loopback_ip(IpAddr::V6(address)).then_some(IpAddr::V6(address)))
 		},
 	};
 	let addresses = url.socket_addrs(|| None).ok()?;
@@ -553,7 +553,7 @@ async fn serve(
 							Arc::clone(&bridge),
 							Arc::clone(&leases),
 							shutdown.clone(),
-							peer.ip().is_loopback(),
+							omp_core::net::is_loopback_ip(peer.ip()),
 						)
 					});
 					let _ = http1::Builder::new()
