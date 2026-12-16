@@ -135,7 +135,7 @@ impl RemoteBuildHost for EnvironmentHost {
 		settings: &'a ExecutionSettings,
 		command: &'a BuildCommand,
 	) -> impl Future<Output = Result<PreparedExecution, RemoteError>> + Send + 'a {
-		settings.prepare(&self.environment, &self.root, command)
+		settings.prepare(&self.environment, command)
 	}
 
 	fn connect<'a>(

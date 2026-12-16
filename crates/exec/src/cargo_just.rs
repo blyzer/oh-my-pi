@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use omp_core::{Str, fmts_mut};
+use omp_core::Str;
 
 use crate::{
 	adapter::{BuildSystemAdapter, PlanError, RepoPins},
@@ -102,19 +102,9 @@ impl Default for CargoJust {
 }
 
 impl CargoJust {
-	/// The toolchain id for `pins`:
-	/// `rust:<channel>+nextest-<version>+cpython-<version>-<tag>`.
+	/// The toolchain id carried by `pins`.
 	pub fn toolchain(pins: &RepoPins) -> ToolchainId {
-		ToolchainId::new(
-			fmts_mut!(
-				"rust:{}+nextest-{}+cpython-{}-{}",
-				pins.rust_toolchain,
-				pins.nextest,
-				pins.cpython,
-				pins.cpython_tag
-			)
-			.freeze(),
-		)
+		pins.toolchain.clone()
 	}
 }
 
@@ -207,12 +197,12 @@ mod tests {
 	const JUSTFILE: &str = include_str!("../../../justfile");
 
 	fn pins() -> RepoPins {
-		RepoPins {
-			rust_toolchain: Str::new_static("nightly-2026-08-08"),
-			nextest:        Str::new_static("0.9.146"),
-			cpython_tag:    Str::new_static("20260807"),
-			cpython:        Str::new_static("3.14.7"),
-		}
+		RepoPins::for_image(
+			crate::adapter::ImageDigest::parse(
+				"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			)
+			.expect("digest"),
+		)
 	}
 
 	fn command(args: &[&'static str], target: Platform) -> BuildCommand {

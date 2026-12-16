@@ -325,12 +325,12 @@ fn capabilities() -> BackendCapabilities {
 }
 
 fn pins() -> RepoPins {
-	RepoPins {
-		rust_toolchain: Str::new_static("nightly-2026-08-08"),
-		nextest:        Str::new_static("0.9.146"),
-		cpython_tag:    Str::new_static("20260807"),
-		cpython:        Str::new_static("3.14.7"),
-	}
+	RepoPins::for_image(
+		omp_exec::ImageDigest::parse(
+			"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		)
+		.expect("digest"),
+	)
 }
 
 /// The operator's console: a digest-pinned image and `endpoint`, with agent
@@ -341,7 +341,12 @@ fn operator(endpoint: &'static str) -> Arc<omp_con::Ctx> {
 		.set(&ctx, Str::new_static(endpoint))
 		.expect("endpoint");
 	SV_EXEC_REMOTE_IMAGE
-		.set(&ctx, Str::new_static("image@sha256:abc"))
+		.set(
+			&ctx,
+			Str::new_static(
+				"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			),
+		)
 		.expect("image");
 	Arc::new(ctx)
 }

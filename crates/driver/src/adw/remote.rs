@@ -143,8 +143,7 @@ impl ProductionAdwHost {
 			host:        host_platform(),
 		};
 		tracing::Span::current().record("exec_id", command.id.as_str());
-		let PreparedExecution { request, pins } =
-			settings.prepare(&environment, &self.root, &command).await?;
+		let PreparedExecution { request, pins } = settings.prepare(&environment, &command).await?;
 		let (profile, cache) = settings.resolved_profile()?;
 		let config = settings.config(&pins, profile, cache, credential);
 		let materialize_client = environment.clone();
@@ -305,7 +304,12 @@ mod tests {
 			.set(&ctx, Str::new_static("grpcs://example.com"))
 			.unwrap();
 		SV_EXEC_REMOTE_IMAGE
-			.set(&ctx, Str::new_static("image@sha256:abc"))
+			.set(
+				&ctx,
+				Str::new_static(
+					"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				),
+			)
 			.unwrap();
 		SV_EXEC_REMOTE_PROFILE
 			.set(&ctx, Str::new_static("operator"))
@@ -332,7 +336,12 @@ mod tests {
 			.set(&ctx, Str::new_static("grpcs://example.com"))
 			.unwrap();
 		SV_EXEC_REMOTE_IMAGE
-			.set(&ctx, Str::new_static("image@sha256:abc"))
+			.set(
+				&ctx,
+				Str::new_static(
+					"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				),
+			)
 			.unwrap();
 		SV_EXEC_REMOTE_PROFILE
 			.set(&ctx, Str::new_static("reapi"))

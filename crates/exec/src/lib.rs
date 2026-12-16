@@ -17,15 +17,12 @@
 //! use omp_core::Str;
 //! use omp_exec::{
 //! 	BuildCommand, BuildSystemAdapter, CargoJust, Eligibility, ExecutionId, ExecutionPolicy,
-//! 	Intent, Placement, Platform, RepoPins, place,
+//! 	ImageDigest, Intent, Placement, Platform, RepoPins, place,
 //! };
 //!
-//! let pins = RepoPins {
-//! 	rust_toolchain: Str::new_static("nightly-2026-08-08"),
-//! 	nextest:        Str::new_static("0.9.146"),
-//! 	cpython_tag:    Str::new_static("20260807"),
-//! 	cpython:        Str::new_static("3.14.7"),
-//! };
+//! let pins = RepoPins::for_image(ImageDigest::parse(
+//! 	"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+//! )?);
 //! let command = BuildCommand {
 //! 	id:          ExecutionId::new_static("run-1"),
 //! 	argv:        [Str::new_static("just"), Str::new_static("fmt")].into(),
@@ -58,7 +55,7 @@ mod report;
 mod request;
 mod result;
 
-pub use adapter::{BuildSystemAdapter, PlanError, RepoPins};
+pub use adapter::{BuildSystemAdapter, ImageDigest, ImageDigestError, PlanError, RepoPins};
 pub use backend::{
 	BackendCapabilities, CachePolicy, CacheSupport, CancelOutcome, CancelSupport, ExecutionBackend,
 	ExecutionPolicy, ExecutionRun, FallbackPolicy, ReattachContext,

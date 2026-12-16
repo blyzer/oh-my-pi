@@ -112,7 +112,12 @@ fn selected_delegate(
 		.set(&ctx, Str::new_static("grpcs://example.com"))
 		.map_err(|source| error(format!("setting the endpoint: {source:?}")))?;
 	SV_EXEC_REMOTE_IMAGE
-		.set(&ctx, Str::new_static("image@sha256:abc"))
+		.set(
+			&ctx,
+			Str::new_static(
+				"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			),
+		)
 		.map_err(|source| error(format!("setting the image: {source:?}")))?;
 	if let Some(profile) = profile {
 		SV_EXEC_REMOTE_PROFILE

@@ -250,7 +250,12 @@ mod tests {
 			.set(&ctx, Str::new_static("grpcs://example.com"))
 			.unwrap();
 		SV_EXEC_REMOTE_IMAGE
-			.set(&ctx, Str::new_static("image@sha256:abc"))
+			.set(
+				&ctx,
+				Str::new_static(
+					"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				),
+			)
 			.unwrap();
 		let settings = ExecutionSettings::generic(&ctx).unwrap();
 		let calls = AtomicUsize::new(0);

@@ -4,8 +4,7 @@
 //! capture stays local; callers authorize the destination before connecting.
 
 use std::{
-	collections::BTreeMap, env, fs, future::Future, io, path::Path, str::FromStr, sync::Arc,
-	time::Duration,
+	collections::BTreeMap, env, future::Future, io, str::FromStr, sync::Arc, time::Duration,
 };
 
 use bytes::Bytes;
@@ -133,9 +132,9 @@ pub enum RemoteError {
 	/// The credential command failed.
 	#[error("operator remote credential command failed")]
 	Credential(#[source] omp_ai::auth::command::CommandCredentialError),
-	/// The repository toolchain pins could not be read.
-	#[error("repository toolchain pins could not be read")]
-	Pins(#[source] io::Error),
+	/// The operator's remote image is not a digest-pinned reference.
+	#[error("remote image is not a digest-pinned reference")]
+	Image(#[source] omp_exec::ImageDigestError),
 	/// The build command could not be planned.
 	#[error("CargoJust could not plan this command")]
 	Plan(#[source] omp_exec::PlanError),
@@ -207,30 +206,6 @@ pub(crate) fn config_list(value: impl AsRef<str>) -> Vec<String> {
 		.filter(|part| !part.is_empty())
 		.map(|part| part.to_string())
 		.collect()
-}
-fn repo_pins(root: &Path) -> Result<RepoPins, io::Error> {
-	let rust = fs::read_to_string(root.join("rust-toolchain.toml"))?;
-	let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
-	let python = fs::read_to_string(root.join("crates/py/scripts/fetch-python.sh"))?;
-	let channel = rust
-		.lines()
-		.find_map(|line| line.trim().strip_prefix("channel = "))
-		.map(|value| value.trim_matches('"'));
-	let nextest = ci
-		.lines()
-		.find_map(|line| line.trim().strip_prefix("tool: nextest@"));
-	let tag = python.lines().find_map(|line| line.strip_prefix("TAG="));
-	let version = python.lines().find_map(|line| line.strip_prefix("VER="));
-	let (Some(channel), Some(nextest), Some(tag), Some(version)) = (channel, nextest, tag, version)
-	else {
-		return Err(io::Error::new(io::ErrorKind::InvalidData, "toolchain pins missing"));
-	};
-	Ok(RepoPins {
-		rust_toolchain: Str::new(channel),
-		nextest:        Str::new(nextest.trim()),
-		cpython_tag:    Str::new(tag.trim()),
-		cpython:        Str::new(version.trim()),
-	})
 }
 
 /// Reads captured inputs from the project environment.
@@ -753,10 +728,11 @@ impl ExecutionSettings {
 	pub async fn prepare(
 		&self,
 		environment: &EnvClient,
-		root: &Path,
 		command: &BuildCommand,
 	) -> Result<PreparedExecution, RemoteError> {
-		let pins = repo_pins(root).map_err(RemoteError::Pins)?;
+		let image =
+			omp_exec::ImageDigest::from_reference(self.image.as_str()).map_err(RemoteError::Image)?;
+		let pins = RepoPins::for_image(image);
 		let plan = CargoJust::default()
 			.plan(command, &pins)
 			.map_err(RemoteError::Plan)?;
@@ -1022,7 +998,12 @@ mod tests {
 			.set(&ctx, Str::new(endpoint))
 			.unwrap();
 		SV_EXEC_REMOTE_IMAGE
-			.set(&ctx, Str::new_static("image@sha256:abc"))
+			.set(
+				&ctx,
+				Str::new_static(
+					"image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				),
+			)
 			.unwrap();
 		ctx
 	}
@@ -1041,12 +1022,12 @@ mod tests {
 	}
 
 	fn pins() -> RepoPins {
-		RepoPins {
-			rust_toolchain: Str::new_static("1.90.0"),
-			nextest:        Str::new_static("0.9.100"),
-			cpython_tag:    Str::new_static("20250101"),
-			cpython:        Str::new_static("3.13.1"),
-		}
+		RepoPins::for_image(
+			omp_exec::ImageDigest::parse(
+				"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			)
+			.expect("digest"),
+		)
 	}
 
 	#[test]
@@ -1150,7 +1131,10 @@ mod tests {
 		assert!(config.platform_properties.is_empty());
 		assert_eq!(config.toolchains.len(), 1);
 		let toolchain = &config.toolchains[CargoJust::toolchain(&pins).to_string().as_str()];
-		assert_eq!(toolchain.image.as_deref(), Some("image@sha256:abc"));
+		assert_eq!(
+			toolchain.image.as_deref(),
+			Some("image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		);
 		assert_eq!(&*toolchain.env, [EnvEntry {
 			name:  Str::new_static("PATH"),
 			value: Str::new_static("/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"),
