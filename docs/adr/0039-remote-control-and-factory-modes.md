@@ -945,7 +945,8 @@ dissent reports: an EGM pass over all twelve questions against `origin/omp2` `fd
   say so.
 - **6. Answered: finish the auth-broker first.** The broker is a prerequisite of F3; workers do not
   start on K2 alone. Today `auth-broker` is a placeholder (Context table: `serve` starts the local
-  `DaemonHandle`, `token` writes `auth-broker.token`, `status` only checks that file). F3 waits for
+  `DaemonHandle`, `token` writes `auth-broker.token`, `status` prints the stored credential count
+  and whether that token file exists). F3 waits for
   a broker that serves credentials over an authenticated, TLS-protected listener (question 12). The
   K2 building block (`crates/driver/src/headless/kernel.rs` `gateway`) stays as is. The other
   questions keep their recorded answers or proposed defaults.
