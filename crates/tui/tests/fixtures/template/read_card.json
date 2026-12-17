@@ -1,0 +1,19 @@
+{
+  "input": {
+    "path": "crates/tui/src/lib.rs",
+    "label": "crates/tui/src/lib.rs:1-3"
+  },
+  "status": "error",
+  "code": 101,
+  "result": {
+    "head": "pub fn lt(a: u8, b: u8) -> bool {\n    a < b\n}\n",
+    "lang": "rust",
+    "start": 1,
+    "blob": "blob:sha256:9f2c",
+    "src": "/work/omp/crates/tui/src/lib.rs"
+  },
+  "diag": [
+    { "severity": "warning", "msg": "unused import: `std::fmt`" },
+    { "severity": "error", "msg": "expected `;` & found `}`" }
+  ]
+}
