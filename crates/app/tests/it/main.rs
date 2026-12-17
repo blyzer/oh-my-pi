@@ -23,6 +23,7 @@ mod envd_windows;
 #[cfg(unix)]
 mod envd_workspace;
 mod export_cwd;
+mod ext_publish_scan;
 mod keybindings;
 mod process_smoke;
 mod rpc_spine;
