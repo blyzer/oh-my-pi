@@ -220,6 +220,10 @@ pub enum Fault {
 	/// Caller cancelled the action.
 	#[error("LSP action was cancelled")]
 	Cancelled,
+	/// The invocation's write scope (plan mode, or a read-only subagent of a
+	/// plan-mode session) refused the action before anything changed.
+	#[error(transparent)]
+	WriteScope(#[from] omp_tool::WriteScopeDenied),
 }
 
 impl Fault {
@@ -1045,6 +1049,26 @@ mod tests {
 		assert!(message.contains("all language servers failed"));
 		assert!(message.contains("first: first server exited"));
 		assert!(message.contains("second: second server exited"));
+	}
+
+	/// A write-scope refusal is a typed fault: it keeps its wire shape through
+	/// the journal and renders the environment's refusal text.
+	#[test]
+	fn write_scope_refusals_are_durable_typed_faults() {
+		let denied = omp_tool::WriteScopeDenied::ReadOnly { target: sf!("fake.fix") };
+		let fault = Fault::WriteScope(denied.clone());
+		let json = serde_json::to_value(&fault).expect("serialize");
+		assert_eq!(
+			json,
+			serde_json::json!({"kind": "write_scope", "scope": "read_only", "target": "fake.fix"})
+		);
+		let Fault::WriteScope(round_trip) =
+			serde_json::from_value::<Fault>(json).expect("deserialize")
+		else {
+			panic!("the write_scope kind keeps its variant");
+		};
+		assert_eq!(round_trip, denied);
+		assert_eq!(fault.to_string(), denied.to_string());
 	}
 }
 

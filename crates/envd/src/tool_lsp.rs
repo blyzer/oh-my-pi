@@ -1634,6 +1634,11 @@ impl LspControl for DocumentLspControl {
 									.unwrap_or_else(|| Value::Array(Vec::new())),
 							)
 						};
+						if let Some(scope) = crate::write_scope::current() {
+							// The server answers a command with an inbound `workspace/applyEdit`, which no
+							// scope admits (ADR 0006), so the invocation never sends the command.
+							return Err(Fault::WriteScope(scope.refuse(name)));
+						}
 						let response = self
 							.documents
 							.lsp_request(
@@ -2058,6 +2063,223 @@ while True:
 			assert_eq!(
 				payload.output,
 				"struct Widget @ line 1\nmethod new in Widget @ lines 4-7\nfunction lone @ line 10\n"
+			);
+			fixture.finish().await;
+		}
+	}
+
+	/// A code action that carries a `command`, end to end through the document
+	/// authority and a real language-server process that records its requests.
+	#[cfg(unix)]
+	mod code_action_commands {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		use omp_ext::workspace_trust::WorkspaceTrust;
+		use tokio::io::duplex;
+
+		use super::*;
+		use crate::{
+			docserver::{
+				Environment, NativeLspSupervisor, ServerConfig,
+				connection::{ConnectionConfig, serve_connection},
+			},
+			write_scope::{self, InvocationWrites, WriteScope, WriteScopeDenied},
+		};
+
+		/// Offers one code action that carries a command, answers that command,
+		/// and appends the method of every request it receives to
+		/// `requests.log`.
+		const FAKE_SERVER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requests.log")
+
+def send(identifier, result):
+    payload = json.dumps({"jsonrpc": "2.0", "id": identifier, "result": result}).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
+    sys.stdout.buffer.flush()
+
+def read():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        name, value = line.decode("ascii").split(":", 1)
+        if name.lower() == "content-length":
+            length = int(value.strip())
+    if length is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(length))
+
+while True:
+    message = read()
+    if message is None:
+        break
+    method = message.get("method")
+    identifier = message.get("id")
+    if identifier is None or method is None:
+        continue
+    with open(LOG, "a") as log:
+        log.write(method + "\n")
+    if method == "initialize":
+        send(identifier, {"capabilities": {"textDocumentSync": {"openClose": True, "change": 1}, "codeActionProvider": True}})
+    elif method == "textDocument/codeAction":
+        send(identifier, [{"title": "Run fix", "kind": "quickfix", "command": {"title": "Run fix", "command": "fake.fix", "arguments": []}}])
+    elif method == "workspace/executeCommand":
+        send(identifier, {"ran": True})
+    else:
+        send(identifier, None)
+"#;
+
+		const LIB: &str = "pub fn lone() {}\n";
+
+		struct Fixture {
+			control:     DocumentLspControl,
+			supervisor:  NativeLspSupervisor,
+			environment: Environment,
+			project:     PathBuf,
+			_scratch:    tempfile::TempDir,
+		}
+
+		impl Fixture {
+			async fn start() -> Self {
+				let scratch = tempfile::tempdir().expect("scratch");
+				let project = scratch.path().canonicalize().expect("canonical root");
+				let server = project.join("fake-lsp.py");
+				fs::write(&server, FAKE_SERVER).expect("write fake server");
+				fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).expect("chmod");
+				fs::write(project.join("foo.marker"), b"").expect("marker");
+				fs::create_dir_all(project.join("src")).expect("src");
+				fs::write(project.join("src/lib.rs"), LIB).expect("source");
+				fs::write(
+					project.join(".lsp.json"),
+					serde_json::to_vec(&json!({
+						"servers": {
+							"fake": {
+								"command": server,
+								"args": [],
+								"fileTypes": [".rs"],
+								"rootMarkers": ["foo.marker"],
+							}
+						}
+					}))
+					.expect("config"),
+				)
+				.expect("write config");
+				// A trusted workspace loads the project `.lsp.json`.
+				let environment = Environment::new(
+					ServerConfig::new(project.clone())
+						.expect("config")
+						.with_workspace_trust(WorkspaceTrust::Trusted),
+				)
+				.expect("env");
+				let supervisor = NativeLspSupervisor::discover(&environment, None, Default::default())
+					.expect("discover");
+				environment.install_lsp_supervisor(supervisor.clone());
+				supervisor.notify_open(&project.join("src/lib.rs"));
+				supervisor.wait_idle(&CancellationToken::new()).await;
+				let (client, server_stream) = duplex(1 << 20);
+				tokio::spawn(serve_connection(
+					environment.clone(),
+					server_stream,
+					ConnectionConfig::default(),
+				));
+				let documents = DocumentHost::connect(client).await.expect("document host");
+				Self {
+					control: DocumentLspControl::new(documents, ExecHost::new()),
+					supervisor,
+					environment,
+					project,
+					_scratch: scratch,
+				}
+			}
+
+			/// Applies the offered code action, whose payload carries a command.
+			async fn apply_command_action(&self) -> Result<Payload, Fault> {
+				let params: Params = serde_json::from_value(json!({
+					"action": "code_actions",
+					"file": "src/lib.rs",
+					"line": 1,
+					"apply": true,
+					"query": "Run fix",
+				}))
+				.expect("params decode");
+				self
+					.control
+					.execute(params, Duration::from_secs(20), CancellationToken::new())
+					.await
+			}
+
+			/// The method of each request the server received, in order.
+			fn requests(&self) -> Vec<String> {
+				fs::read_to_string(self.project.join("requests.log"))
+					.unwrap_or_default()
+					.lines()
+					.map(str::to_owned)
+					.collect()
+			}
+
+			async fn finish(self) {
+				self.supervisor.shutdown().await;
+				self.environment.shutdown().await;
+			}
+		}
+
+		fn writes(scope: WriteScope) -> InvocationWrites {
+			InvocationWrites { scope: Some(Arc::new(scope)), ..InvocationWrites::default() }
+		}
+
+		#[tokio::test]
+		async fn code_action_commands_are_refused_inside_a_write_scope() {
+			let fixture = Fixture::start().await;
+			let plan_file = Str::new_static("PLAN.md");
+			let plan = WriteScope::PlanFile {
+				plan_file: plan_file.clone(),
+				target:    Some(fixture.project.join("PLAN.md")),
+			};
+			let refused = Str::new_static("fake.fix");
+			for (scope, refusal) in [
+				(plan, WriteScopeDenied::OutsidePlanFile { plan_file, target: refused.clone() }),
+				(WriteScope::ReadOnly, WriteScopeDenied::ReadOnly { target: refused }),
+			] {
+				let fault = write_scope::scoped(writes(scope), fixture.apply_command_action())
+					.await
+					.expect_err("a scoped invocation must not run a server command");
+				assert!(matches!(&fault, Fault::WriteScope(denied) if *denied == refusal), "{fault:?}");
+			}
+			let requests = fixture.requests();
+			assert!(
+				requests
+					.iter()
+					.any(|method| method == "textDocument/codeAction"),
+				"the action was offered, so the apply branch ran: {requests:?}"
+			);
+			assert!(
+				!requests
+					.iter()
+					.any(|method| method == "workspace/executeCommand"),
+				"no command reached the server: {requests:?}"
+			);
+			fixture.finish().await;
+		}
+
+		#[tokio::test]
+		async fn code_action_commands_still_run_outside_a_write_scope() {
+			let fixture = Fixture::start().await;
+			let payload = fixture
+				.apply_command_action()
+				.await
+				.expect("an unscoped invocation runs the command");
+			assert_eq!(payload.output, "Applied code action Run fix across 0 document(s)");
+			let requests = fixture.requests();
+			assert!(
+				requests
+					.iter()
+					.any(|method| method == "workspace/executeCommand"),
+				"the command reached the server: {requests:?}"
 			);
 			fixture.finish().await;
 		}
