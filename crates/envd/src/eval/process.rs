@@ -346,7 +346,15 @@ impl ProcessEvalExec {
 		};
 		let blobs = self.inner.blobs.clone();
 		let interrupt_grace = self.inner.interrupt_grace;
-		tokio::spawn(async move {
+		// The cell runs on a task of its own, which starts with none of the
+		// invoking call's task-locals. The connection's relays are read here, on
+		// the invoking task, and entered again around the cell so `run_cell` can
+		// hand them to its bridge tasks. The body is boxed once so the scope
+		// wrappers move a pointer, not the cell loop.
+		let invocation_writes = crate::write_scope::current_invocation();
+		let invocation_approvals = crate::tools::invocation_approvals();
+		let invocation_reflection = crate::tools::invocation_reflection();
+		let cell = async move {
 			let _gate = gate;
 			if task_cancelled.is_cancelled() {
 				if forced_reset {
@@ -458,7 +466,14 @@ impl ProcessEvalExec {
 					},
 				}
 			}
-		});
+		};
+		tokio::spawn(crate::write_scope::scoped(
+			invocation_writes,
+			crate::tools::with_invocation_approvals(
+				invocation_approvals,
+				crate::tools::with_invocation_reflection(invocation_reflection, Box::pin(cell)),
+			),
+		));
 		Ok(ProcessEvalRun { events, cancelled, terminal: false, effective_reset })
 	}
 }
@@ -744,6 +759,11 @@ impl EvalChild {
 		// otherwise not inherit.
 		let restrictions = request.runtime.restrictions.clone();
 		let write_scope = crate::write_scope::current_invocation();
+		// The invoking connection's relays travel the same way: a sandbox
+		// amendment or `dyn reflect` that a nested `bash` raises reaches that
+		// connection, not the host's own route.
+		let approvals = crate::tools::invocation_approvals();
+		let reflection = crate::tools::invocation_reflection();
 		if let Err(error) = write_frame(&mut self.stdin, &ParentFrame::Run {
 			run_id,
 			cell_id: cell_id.clone(),
@@ -997,18 +1017,26 @@ impl EvalChild {
 					let task_events = bridge_events_tx.clone();
 					let task_restrictions = restrictions.clone();
 					let task_scope = write_scope.clone();
+					let task_approvals = approvals.clone();
+					let task_reflection = reflection.clone();
 					bridge_tasks.spawn(async move {
 						let progress = ProgressChannel { request_id, events: task_events.clone() };
 						let response = crate::write_scope::scoped(
 							task_scope,
-							task_timeout.host_wait(task_host.call_for(
-								task_owner.as_str(),
-								&task_session,
-								name.as_str(),
-								args,
-								task_restrictions.as_deref(),
-								&progress,
-							)),
+							crate::tools::with_invocation_approvals(
+								task_approvals,
+								crate::tools::with_invocation_reflection(
+									task_reflection,
+									task_timeout.host_wait(task_host.call_for(
+										task_owner.as_str(),
+										&task_session,
+										name.as_str(),
+										args,
+										task_restrictions.as_deref(),
+										&progress,
+									)),
+								),
+							),
 						)
 						.await;
 						let (value, error) = match response {
@@ -2786,6 +2814,373 @@ mod tests {
 			.find(|line| line.starts_with("PLAN:"))
 			.unwrap_or_default();
 		assert!(plan_line.contains("written"), "{stdout}");
+		child.terminate().await;
+	}
+
+	/// What a bridged call saw of its invocation's task-locals.
+	#[derive(Default)]
+	struct Observed {
+		relay:      bool,
+		reflection: bool,
+		builtins:   bool,
+		approved:   Option<bool>,
+	}
+
+	/// A stand-in for the `bash` tool that raises a sandbox amendment the way
+	/// `ExecHost::amendment_approver` routes one: through the relay of the
+	/// connection whose invocation the call belongs to, else through the route
+	/// bound on the host. It also notes which sibling task-locals reach it.
+	struct AmendmentProbe {
+		spec:     omp_tool::ToolSpec,
+		route:    omp_contract::ApprovalRoute,
+		observed: Arc<Mutex<Observed>>,
+	}
+
+	impl omp_tool::Tool for AmendmentProbe {
+		type Fault = Value;
+		type Params = Value;
+		type Payload = Value;
+		type Update = Value;
+
+		fn spec(&self) -> &omp_tool::ToolSpec {
+			&self.spec
+		}
+
+		fn call<'c>(
+			&'c self,
+			mut params: omp_tool::IncomingParams<'c>,
+		) -> impl futures::Stream<Item = omp_tool::Ev<Value, Value, Value>> + Send + 'c {
+			async_stream::stream! {
+				params.whole::<Value>().await.expect("probe arguments");
+				params.committed().await.expect("probe commitment");
+				let relay = crate::tools::invocation_approvals();
+				let mut observed = Observed {
+					relay: relay.is_some(),
+					reflection: crate::tools::invocation_reflection().is_some(),
+					builtins: crate::tools::invocation_builtins().is_some(),
+					approved: None,
+				};
+				let approver = match relay {
+					Some(relay) => crate::approval_relay::EnvApprover::Relay(relay),
+					None => crate::approval_relay::EnvApprover::Route(
+						crate::approval_relay::RouteBinding::new(self.route.clone()),
+					),
+				};
+				let ticket = approver
+					.request(
+						None,
+						vec![omp_contract::ApprovalSpec {
+							title:         sf!("Approve scoped sandbox amendment"),
+							body:          sf!("The sandbox denied network blocked.example:443."),
+							subject:       sf!("network blocked.example:443"),
+							kind:          sf!("sandbox_amendment"),
+							scopes:        vec![sf!("once")],
+							default:       Some(false),
+							route:         sf!("local"),
+							approver:      None,
+							timeout_ms:    120_000,
+							unreachable:   sf!("fail_closed"),
+							require_human: true,
+							pattern:       Some(sf!("curl https://blocked.example")),
+							evidence:      vec![sf!("network blocked.example:443")],
+						}],
+						0,
+					)
+					.await;
+				observed.approved =
+					Some(ticket.decision.as_ref().is_some_and(|decision| decision.approved));
+				*self.observed.lock() = observed;
+				yield omp_tool::Ev::Done(omp_tool::ToolTerminal::Done {
+					result: Ok(serde_json::json!({"text": "ran"})),
+					useless: false,
+				});
+			}
+		}
+
+		fn prompt(
+			&self,
+			_view: Result<&Value, &Value>,
+			_caps: &omp_tool::PromptCaps,
+		) -> Vec<omp_tool::Part> {
+			vec![omp_tool::Part::Text { text: sf!("ran") }]
+		}
+	}
+
+	/// The request id the invoking connection's relays are bound to.
+	const INVOKING_REQUEST: u64 = 7;
+
+	/// A bridge host whose `bash` is the amendment probe.
+	fn amendment_probe_host(
+		route: omp_contract::ApprovalRoute,
+		observed: Arc<Mutex<Observed>>,
+	) -> Arc<SessionBridgeHost> {
+		use omp_tool::{
+			Claims, Constraint, Effects, Precedence, Presentation, Registry, Rev, ToolSpec,
+		};
+
+		let mut registry = Registry::new();
+		registry
+			.register(
+				AmendmentProbe {
+					spec: ToolSpec {
+						name:            sf!("bash"),
+						rev:             Rev { family: Str::default(), n: 1 },
+						description:     sf!("sandbox amendment probe"),
+						schema:          Bytes::from_static(br#"{"type":"object"}"#),
+						constraint:      Constraint::None,
+						effects:         Effects::empty(),
+						confinement:     omp_tool::Confinement::Host,
+						projection_code: [0; 32],
+					},
+					route,
+					observed,
+				},
+				Presentation::Slot,
+				Claims { precedence: Precedence::CORE, claimant: sf!("omp/core"), replaces: None },
+			)
+			.expect("register probe");
+		let host = Arc::new(SessionBridgeHost::new());
+		host
+			.bind_registry(Arc::new(registry))
+			.expect("bind bridge registry");
+		host
+	}
+
+	/// Answers the one prompt the invoking connection's relay carries. A
+	/// prompt that went to the host's route instead never arrives here.
+	async fn answer_relayed_prompt(
+		approvals: &crate::approval_relay::ConnectionApprovals,
+		frames: &Receiver<omp_proto::env::v1::ServerFrame>,
+	) {
+		use omp_proto::env::v1::{self as pb, server_frame};
+
+		let frame = time::timeout(Duration::from_secs(30), frames.recv_async())
+			.await
+			.expect("the prompt never reached the invoking connection's relay")
+			.expect("the relay stays open");
+		assert_eq!(frame.request_id, INVOKING_REQUEST);
+		let Some(server_frame::Body::ApprovalQuery(query)) = frame.body else {
+			panic!("expected an approval query on the relay, got {:?}", frame.body);
+		};
+		approvals.answer(INVOKING_REQUEST, pb::ApprovalAnswer {
+			query_id: query.query_id,
+			decision: Some(pb::ApprovalDecision {
+				approved: true,
+				scope: "once".to_owned(),
+				source: "user".to_owned(),
+				..pb::ApprovalDecision::default()
+			}),
+		});
+	}
+
+	/// What a bridged `bash` must have seen: the invoking connection's relays
+	/// and no builtin set. A bridged call has no admission of its own (per-call
+	/// admission stays deferred, ADR 0006 O-11), so there is no analysed set to
+	/// carry: `ExecHost::admitted_or_host_builtins` applies the host's current
+	/// set, as for a client frame no admission analysed. Carrying the
+	/// invocation's snapshot would claim an analysis the nested command never
+	/// had, and could refuse it as a stale session set if the host's set moved
+	/// while the cell ran.
+	fn assert_bridged_call_saw_the_invoking_connection(observed: &Observed) {
+		assert!(observed.relay, "the bridged call carried no relay of the invoking connection");
+		assert_eq!(observed.approved, Some(true), "the relayed prompt was not answered");
+		assert!(observed.reflection, "the bridged call carried no reflection relay");
+		assert!(!observed.builtins, "a bridged call must not inherit the invocation's builtin set");
+	}
+
+	/// Nested `tool.<name>()` calls run on bridge tasks of their own, yet a
+	/// sandbox amendment a bridged `bash` raises prompts the connection that
+	/// issued the `eval`, not the route bound on the host.
+	#[tokio::test]
+	async fn cell_nested_calls_prompt_the_invoking_connections_relay() {
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let (route, route_inbox) =
+			omp_contract::ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+		let observed = Arc::new(Mutex::new(Observed::default()));
+		let host = amendment_probe_host(route, Arc::clone(&observed));
+		let session = Bytes::from_static(b"external-runner-relays");
+		let mut child = EvalChild::spawn(
+			Path::new("unused-for-external-python"),
+			&interpreter,
+			&session,
+			&cwd,
+			Arc::clone(&host),
+			"1s".parse().expect("interrupt grace"),
+			None,
+		)
+		.await
+		.expect("launch selected interpreter");
+		let (frames_tx, frames) = flume::unbounded();
+		let approvals = crate::approval_relay::ConnectionApprovals::new(frames_tx.clone());
+		let reflection = crate::reflection_relay::ConnectionReflection::new(frames_tx);
+		let builtins: Arc<[Str]> = Arc::from([sf!("chmod")]);
+		let (events, _received) = flume::unbounded();
+		let reset = AtomicBool::new(false);
+		let cell = crate::tools::with_invocation_approvals(
+			Some(approvals.owned(INVOKING_REQUEST)),
+			crate::tools::with_invocation_reflection(
+				Some(reflection.owned(INVOKING_REQUEST)),
+				crate::tools::with_invocation_builtins(
+					builtins,
+					child.run_cell(
+						Bytes::from_static(b"external-runner-relays:cell-1"),
+						RunRequest {
+							code:    sf!("print(tool.bash(command='curl https://blocked.example'))"),
+							timeout: Some(Duration::from_secs(30)),
+							reset:   false,
+							runtime: runtime_snapshot(cwd.clone()),
+						},
+						CancellationToken::new(),
+						&events,
+						"owner",
+						&session,
+						host,
+						&reset,
+						None,
+						true,
+					),
+				),
+			),
+		);
+		let (disposition, ()) = tokio::join!(cell, answer_relayed_prompt(&approvals, &frames));
+		assert!(matches!(disposition, RunCellDisposition::Keep));
+		assert_bridged_call_saw_the_invoking_connection(&observed.lock());
+		assert!(route_inbox.try_recv().is_err(), "the host route was asked as well");
+		child.terminate().await;
+	}
+
+	/// The same through the production executor, whose cell runs on a task
+	/// spawned by `start`: that task starts with none of the invoking call's
+	/// task-locals, so the executor has to enter them again for the cell to
+	/// capture them and hand them to its bridge tasks.
+	#[tokio::test]
+	async fn executor_cells_prompt_the_invoking_connections_relay() {
+		use futures::StreamExt as _;
+		use omp_tool::{Ev, IncomingParams, Tool as _, ToolTerminal};
+
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let (route, route_inbox) =
+			omp_contract::ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+		let observed = Arc::new(Mutex::new(Observed::default()));
+		let host = amendment_probe_host(route, Arc::clone(&observed));
+		let _parent = host
+			.bind_sdk_parent(sf!("session"), Arc::new(ForwardingParent { cwd }))
+			.expect("bind parent");
+		let (eval, _control) = omp_tools::eval::eval_controlled(ProcessEvalExec::new_inner(
+			PathBuf::from("unused-for-external-python"),
+			interpreter,
+			ExecHost::new(),
+			&host,
+			"1s".parse().expect("interrupt grace"),
+			None,
+		));
+		let (frames_tx, frames) = flume::unbounded();
+		let approvals = crate::approval_relay::ConnectionApprovals::new(frames_tx.clone());
+		let reflection = crate::reflection_relay::ConnectionReflection::new(frames_tx);
+		let builtins: Arc<[Str]> = Arc::from([sf!("chmod")]);
+		let (feed, params) = IncomingParams::owned_channel(Str::new_static(r#"["session","agent"]"#));
+		feed
+			.args_committed(Str::new(
+				serde_json::json!({
+					"language": "py",
+					"code": "print(tool.bash(command='curl https://blocked.example'))",
+				})
+				.to_string(),
+			))
+			.expect("eval invocation stays live");
+		let invocation = crate::tools::with_invocation_approvals(
+			Some(approvals.owned(INVOKING_REQUEST)),
+			crate::tools::with_invocation_reflection(
+				Some(reflection.owned(INVOKING_REQUEST)),
+				crate::tools::with_invocation_builtins(builtins, async {
+					let mut run = Box::pin(eval.call(params));
+					let mut settled = None;
+					while let Some(event) = run.next().await {
+						if let Ev::Done(ToolTerminal::Done { result, .. }) = event {
+							settled = Some(result.is_ok());
+						}
+					}
+					settled
+				}),
+			),
+		);
+		let (settled, ()) = time::timeout(Duration::from_secs(60), async {
+			tokio::join!(invocation, answer_relayed_prompt(&approvals, &frames))
+		})
+		.await
+		.expect("the cell settles");
+		assert_eq!(settled, Some(true), "the cell did not finish");
+		assert_bridged_call_saw_the_invoking_connection(&observed.lock());
+		assert!(route_inbox.try_recv().is_err(), "the host route was asked as well");
+	}
+
+	/// With no relay on the invocation the existing order applies: a bridged
+	/// `bash` prompts the route bound on the host. This also shows the probe
+	/// reaches that route when it is the right one, so an empty route inbox in
+	/// the tests above means the relay took the prompt.
+	#[tokio::test]
+	async fn cell_nested_calls_without_a_relay_prompt_the_host_route() {
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let (route, route_inbox) =
+			omp_contract::ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+		let observed = Arc::new(Mutex::new(Observed::default()));
+		let host = amendment_probe_host(route, Arc::clone(&observed));
+		let session = Bytes::from_static(b"external-runner-no-relay");
+		let mut child = EvalChild::spawn(
+			Path::new("unused-for-external-python"),
+			&interpreter,
+			&session,
+			&cwd,
+			Arc::clone(&host),
+			"1s".parse().expect("interrupt grace"),
+			None,
+		)
+		.await
+		.expect("launch selected interpreter");
+		let (events, _received) = flume::unbounded();
+		let reset = AtomicBool::new(false);
+		let cell = child.run_cell(
+			Bytes::from_static(b"external-runner-no-relay:cell-1"),
+			RunRequest {
+				code:    sf!("print(tool.bash(command='curl https://blocked.example'))"),
+				timeout: Some(Duration::from_secs(30)),
+				reset:   false,
+				runtime: runtime_snapshot(cwd.clone()),
+			},
+			CancellationToken::new(),
+			&events,
+			"owner",
+			&session,
+			host,
+			&reset,
+			None,
+			true,
+		);
+		let answer = async {
+			let request = time::timeout(Duration::from_secs(30), route_inbox.recv())
+				.await
+				.expect("the prompt never reached the host route")
+				.expect("the route stays open");
+			request
+				.respond(omp_contract::ApprovalDecision {
+					approved:   true,
+					scope:      omp_contract::ApprovalScope::Once,
+					source:     omp_contract::ApprovalSource::User,
+					decided_by: None,
+					reason:     None,
+					audited:    false,
+				})
+				.expect("the prompt is still waiting");
+		};
+		let (disposition, ()) = tokio::join!(cell, answer);
+		assert!(matches!(disposition, RunCellDisposition::Keep));
+		let seen = observed.lock();
+		assert!(!seen.relay, "no relay was bound, yet the bridged call saw one");
+		assert_eq!(seen.approved, Some(true), "the host route's answer did not arrive");
+		drop(seen);
 		child.terminate().await;
 	}
 
