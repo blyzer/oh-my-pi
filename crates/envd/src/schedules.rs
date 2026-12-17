@@ -240,10 +240,27 @@ pub enum DurableScheduleError {
 	},
 	/// The host delivery owner is absent or refused routing.
 	#[error("schedule delivery owner is unavailable: {0}")]
-	Delivery(Str),
+	Delivery(#[source] ScheduleDeliveryError),
 	/// The durable owner task exited.
 	#[error("durable scheduler owner stopped")]
 	Closed,
+}
+
+/// Why the host delivery owner was unavailable or refused routing.
+#[derive(Debug, Error)]
+pub enum ScheduleDeliveryError {
+	/// No delivery backend was bound when one was required.
+	#[error("delivery owner is absent")]
+	Absent,
+	/// The bound delivery backend rejected the operation.
+	#[error("{fault}")]
+	Reported {
+		/// Backend-reported failure rendered at the boundary.
+		fault: Str,
+	},
+	/// The delivery owner was never bound.
+	#[error("delivery owner has not been bound")]
+	NotBound,
 }
 
 /// Cloneable generation-fenced handle to the environment-owned scheduler.
@@ -814,14 +831,14 @@ impl Owner {
 			.ok_or(DurableScheduleError::NotFound)?;
 		let trigger = parse_trigger(&row.trigger)?;
 		if let Trigger::AfterIdle { idle } = &trigger {
-			let backend =
-				self.backend.as_ref().map(Arc::clone).ok_or_else(|| {
-					DurableScheduleError::Delivery(Str::from("delivery owner is absent"))
-				})?;
-			let settled_since = backend
-				.settled_since_ms(&row)
-				.await
-				.map_err(DurableScheduleError::Delivery)?;
+			let backend = self
+				.backend
+				.as_ref()
+				.map(Arc::clone)
+				.ok_or_else(|| DurableScheduleError::Delivery(ScheduleDeliveryError::Absent))?;
+			let settled_since = backend.settled_since_ms(&row).await.map_err(|fault| {
+				DurableScheduleError::Delivery(ScheduleDeliveryError::Reported { fault })
+			})?;
 			let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
 			let target = settled_since.and_then(|since| since.checked_add(idle_ms));
 			if target.is_none()
@@ -1059,9 +1076,7 @@ impl Owner {
 			schedule_generation:  row.generation,
 		};
 		let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
-			return Err(DurableScheduleError::Delivery(Str::from(
-				"delivery owner has not been bound",
-			)));
+			return Err(DurableScheduleError::Delivery(ScheduleDeliveryError::NotBound));
 		};
 		let reservation = match backend.estimate(&request).await {
 			Ok(reservation) => reservation,

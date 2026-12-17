@@ -507,14 +507,32 @@ pub enum DocumentEventStreamError {
 		skipped: u64,
 	},
 	/// An event could not be synchronized to every selected LSP binding.
-	#[error("document event synchronization failed: {message}")]
+	#[error("document event synchronization failed: {fault}")]
 	Synchronization {
-		/// Registry or LSP failure.
-		message: Str,
+		/// Why synchronization failed.
+		fault: DocumentEventSyncError,
 	},
 	/// The document actor stopped while the lease remained open.
 	#[error("document event stream closed unexpectedly")]
 	Closed,
+}
+
+/// Why a committed-document event could not be synchronized to its LSP
+/// bindings.
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum DocumentEventSyncError {
+	/// Publishing the committed head to the selected bindings failed.
+	#[error("{fault}")]
+	Publish {
+		/// Registry or LSP failure rendered at the fault boundary.
+		fault: Str,
+	},
+	/// Translating the committed event to its wire form failed.
+	#[error("{fault}")]
+	Translate {
+		/// Translation failure rendered at the fault boundary.
+		fault: Str,
+	},
 }
 
 /// An active document lease owned by the registry and its initial committed
@@ -1271,7 +1289,9 @@ impl LspRegistry {
 							{
 								let _ = client_events_sender
 									.send_async(Err(DocumentEventStreamError::Synchronization {
-										message: Str::new(error.to_string()),
+										fault: DocumentEventSyncError::Publish {
+											fault: Str::new(error.to_string()),
+										},
 									}))
 									.await;
 								break;

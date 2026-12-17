@@ -22,8 +22,7 @@ use omp_core::{Str, sf};
 
 use super::{
 	ISOLATION_OWNER_FILE, MAX_MANIFEST_BYTES, WorkspaceGenerationError, WorkspaceOperationError,
-	invalid_manifest,
-	normalize_relative, read_string, read_u32, write_bytes, write_u32,
+	invalid_manifest, normalize_relative, read_string, read_u32, write_bytes, write_u32,
 };
 
 /// Magic of a snapshot manifest. A binary that writes it refuses every other
@@ -84,7 +83,9 @@ impl<W: Write> Writer<W> {
 	fn put(&mut self, bytes: &[u8]) -> Result<(), WorkspaceOperationError> {
 		self.written = self.written.saturating_add(bytes.len() as u64);
 		if self.written > self.bound {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestTooLarge));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::ManifestTooLarge,
+			));
 		}
 		self.out.write_all(bytes)?;
 		Ok(())
@@ -236,34 +237,46 @@ pub(super) fn parse_tree(bytes: &[u8]) -> Result<Tree, WorkspaceOperationError> 
 
 fn parse_tree_within(bytes: &[u8], bound: u64) -> Result<Tree, WorkspaceOperationError> {
 	if bytes.len() as u64 > bound {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestTooLarge));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::ManifestTooLarge,
+		));
 	}
 	let mut input = Cursor::new(bytes);
 	let mut magic = [0_u8; SNAPSHOT_MAGIC.len()];
 	input.read_exact(&mut magic).map_err(invalid_manifest)?;
 	if &magic != SNAPSHOT_MAGIC {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestMagicMismatch));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::ManifestMagicMismatch,
+		));
 	}
 	let prefix_count = read_u32(&mut input)?;
 	if u64::from(prefix_count) > (bytes.len() as u64).saturating_sub(input.position()) / 4 {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPrefixCountOverflow));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::ManifestPrefixCountOverflow,
+		));
 	}
 	let mut prefixes = Vec::with_capacity(prefix_count as usize);
 	for _ in 0..prefix_count {
 		let prefix = Str::from(read_string(&mut input)?);
 		if normalize_relative(prefix.as_str())? != prefix {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPrefixNotCanonical));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::ManifestPrefixNotCanonical,
+			));
 		}
 		prefixes.push(prefix);
 	}
 	if !prefixes.windows(2).all(|pair| pair[0] < pair[1]) {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPrefixesUnsorted));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::ManifestPrefixesUnsorted,
+		));
 	}
 	let mut entries = Vec::new();
 	while input.position() < bytes.len() as u64 {
 		let path = Str::from(read_string(&mut input)?);
 		if normalize_relative(path.as_str())? != path {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPathNotCanonical));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::ManifestPathNotCanonical,
+			));
 		}
 		let mut kind = [0_u8; 1];
 		input.read_exact(&mut kind).map_err(invalid_manifest)?;
@@ -271,7 +284,9 @@ fn parse_tree_within(bytes: &[u8], bound: u64) -> Result<Tree, WorkspaceOperatio
 			FILE_KIND => {
 				let mode = read_u32(&mut input)?;
 				if mode & !0o7777 != 0 {
-					return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestModeInvalid));
+					return Err(WorkspaceOperationError::InvalidGeneration(
+						WorkspaceGenerationError::ManifestModeInvalid,
+					));
 				}
 				let mut hash = [0_u8; 32];
 				input.read_exact(&mut hash).map_err(invalid_manifest)?;
@@ -281,20 +296,28 @@ fn parse_tree_within(bytes: &[u8], bound: u64) -> Result<Tree, WorkspaceOperatio
 			SYMLINK_KIND => {
 				let target = read_field(&mut input)?;
 				if target.is_empty() {
-					return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestLinkTargetEmpty));
+					return Err(WorkspaceOperationError::InvalidGeneration(
+						WorkspaceGenerationError::ManifestLinkTargetEmpty,
+					));
 				}
 				if target.contains(&0) {
-					return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestLinkTargetNul));
+					return Err(WorkspaceOperationError::InvalidGeneration(
+						WorkspaceGenerationError::ManifestLinkTargetNul,
+					));
 				}
 				Kind::Symlink { target }
 			},
 			_ => {
-				return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestEntryKindUnknown));
+				return Err(WorkspaceOperationError::InvalidGeneration(
+					WorkspaceGenerationError::ManifestEntryKindUnknown,
+				));
 			},
 		};
 		entries.push(Entry { path, kind });
 		if input.position() > bound {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestTooLarge));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::ManifestTooLarge,
+			));
 		}
 	}
 	check_tree(&entries)?;
@@ -306,7 +329,9 @@ fn parse_tree_within(bytes: &[u8], bound: u64) -> Result<Tree, WorkspaceOperatio
 fn check_tree(entries: &[Entry]) -> Result<(), WorkspaceOperationError> {
 	let paths: BTreeSet<String> = entries.iter().map(|entry| entry.path.to_string()).collect();
 	if paths.len() != entries.len() {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::DuplicateManifestPath));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::DuplicateManifestPath,
+		));
 	}
 	for entry in entries {
 		if matches!(entry.kind, Kind::Directory) {
@@ -318,7 +343,9 @@ fn check_tree(entries: &[Entry]) -> Result<(), WorkspaceOperationError> {
 			.next()
 			.is_some_and(|other| other.starts_with(&beneath))
 		{
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestEntryBeneath));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::ManifestEntryBeneath,
+			));
 		}
 	}
 	Ok(())
@@ -328,7 +355,9 @@ fn check_tree(entries: &[Entry]) -> Result<(), WorkspaceOperationError> {
 fn read_field(input: &mut impl Read) -> Result<Vec<u8>, WorkspaceOperationError> {
 	let length = read_u32(input)? as usize;
 	if length > MAX_MANIFEST_BYTES as usize {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestFieldTooLarge));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::ManifestFieldTooLarge,
+		));
 	}
 	let mut bytes = vec![0_u8; length];
 	input.read_exact(&mut bytes).map_err(invalid_manifest)?;

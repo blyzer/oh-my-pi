@@ -101,9 +101,8 @@ impl PythonWorkerProcesses {
 			.env("OMP_WORKER_SOCKET", &socket_path)
 			.env("OMP_WORKER_HOST_GENERATION", route.generation.to_string())
 			.env("OMP_WORKER_SESSION_GENERATION", "1");
-		let spawned = ChildTree::spawn(command).map_err(|_| {
-			WorkerControlFailure::Process(WorkerProcessError::SpawnFailed)
-		})?;
+		let spawned = ChildTree::spawn(command)
+			.map_err(|_| WorkerControlFailure::Process(WorkerProcessError::SpawnFailed))?;
 		let mut stdout = spawned.stdout;
 		let hello = time::timeout(WORKER_START_TIMEOUT, read_worker_frame(&mut stdout))
 			.await

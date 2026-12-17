@@ -704,10 +704,10 @@ impl EvalChild {
 		}
 		let result = match ready {
 			Ok(Ok(Some(ChildFrame::Ready))) => Ok(process),
-			Ok(Ok(Some(ChildFrame::Fatal { message }))) => Err(ProcessError::Protocol(EvalChildProtocolError::ChildFatal { fault: message })),
-			Ok(Ok(Some(_))) => {
-				Err(ProcessError::Protocol(EvalChildProtocolError::MissingReady))
+			Ok(Ok(Some(ChildFrame::Fatal { message }))) => {
+				Err(ProcessError::Protocol(EvalChildProtocolError::ChildFatal { fault: message }))
 			},
+			Ok(Ok(Some(_))) => Err(ProcessError::Protocol(EvalChildProtocolError::MissingReady)),
 			Ok(Ok(None)) => Err(ProcessError::Exited),
 			Ok(Err(error)) => Err(error),
 			Err(_) => Err(ProcessError::Protocol(EvalChildProtocolError::StartupTimedOut)),

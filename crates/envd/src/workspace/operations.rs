@@ -255,7 +255,7 @@ pub enum WorkspaceGenerationError {
 		/// Generation the caller expected.
 		expected_generation: u64,
 		/// Generation the workspace actually holds.
-		current_generation: u64,
+		current_generation:  u64,
 	},
 	/// Manifest bytes could not be read.
 	#[error(transparent)]
@@ -276,8 +276,7 @@ pub enum WorkspaceSnapshotRecordError {
 	IdentityInvalid,
 }
 
-impl WorkspaceOperationError {
-}
+impl WorkspaceOperationError {}
 
 /// Result of merging an isolated worktree without invoking a VCS subprocess.
 #[derive(Clone, Debug)]
@@ -790,7 +789,9 @@ impl WorkspaceOperations {
 		};
 		restored.to_generation = reserved.generation;
 		let Some(workspace_lease) = workspace_lease else {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::MissingWorkspaceLease));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::MissingWorkspaceLease,
+			));
 		};
 		if cancel.is_cancelled() {
 			return Err(WorkspaceError::Cancelled.into());
@@ -855,7 +856,9 @@ impl WorkspaceOperations {
 			.as_deref()
 			.is_some_and(|base| base != snapshot.snapshot_id)
 		{
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::CopyOnWriteRequiresGeneration));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::CopyOnWriteRequiresGeneration,
+			));
 		}
 		let id = Str::from(format!("{}-{}", request.name, Ulid::generate()));
 		let root = self.inner.worktree_root.join(id.as_str());
@@ -941,7 +944,9 @@ impl WorkspaceOperations {
 			let current = self.load_manifest(&current.snapshot_id)?;
 			let base = self.load_manifest(record.base.as_str())?;
 			if !current.same_tree(&base) {
-				return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::WorktreeUnmergedChanges));
+				return Err(WorkspaceOperationError::InvalidGeneration(
+					WorkspaceGenerationError::WorktreeUnmergedChanges,
+				));
 			}
 		}
 		fs::remove_dir_all(&record.root)?;
@@ -1095,7 +1100,9 @@ impl WorkspaceOperations {
 			return Ok((conflicts, Vec::new()));
 		}
 		let Some(workspace_lease) = workspace_lease else {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::MissingWorkspaceLease));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::MissingWorkspaceLease,
+			));
 		};
 		before_apply();
 		let applied = self.apply_plan(plan, parent, &mut leases, cancel).await?;
@@ -1351,7 +1358,9 @@ impl WorkspaceOperations {
 		}) {
 			Ok(())
 		} else {
-			Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::SnapshotForeignRoot))
+			Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::SnapshotForeignRoot,
+			))
 		}
 	}
 
@@ -1369,10 +1378,12 @@ impl WorkspaceOperations {
 			.find(|candidate| candidate.root_uri == snapshot.root_uri);
 		let current_generation = previous.map_or(0, |candidate| candidate.generation);
 		if expected_generation != 0 && expected_generation != current_generation {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::GenerationMismatch {
-				expected_generation,
-				current_generation,
-			}));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::GenerationMismatch {
+					expected_generation,
+					current_generation,
+				},
+			));
 		}
 		snapshot.generation = if previous.is_none() {
 			1
@@ -1400,10 +1411,8 @@ impl WorkspaceOperations {
 		snapshot: &pb::WorkspaceSnapshot,
 	) -> Result<(), WorkspaceOperationError> {
 		let durable = DurableSnapshotRecord::from_snapshot(snapshot);
-		let bytes =
-			serde_json::to_vec(&durable).map_err(|error| {
-				WorkspaceOperationError::InvalidSnapshotRecord(error.into())
-			})?;
+		let bytes = serde_json::to_vec(&durable)
+			.map_err(|error| WorkspaceOperationError::InvalidSnapshotRecord(error.into()))?;
 		let path = self
 			.inner
 			.worktree_root
@@ -1465,12 +1474,14 @@ impl WorkspaceOperations {
 	}
 
 	fn load_tree(&self, snapshot_id: &str) -> Result<Tree, WorkspaceOperationError> {
-		let hash = hex::decode(snapshot_id)
-			.into_array::<32>()
-			.map_err(|_| WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::InvalidManifestHash))?;
+		let hash = hex::decode(snapshot_id).into_array::<32>().map_err(|_| {
+			WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::InvalidManifestHash)
+		})?;
 		let stat = self.inner.blobs.stat(&hash)?;
 		if !stat.present || stat.size > MAX_MANIFEST_BYTES {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestMissingOrTooLarge));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::ManifestMissingOrTooLarge,
+			));
 		}
 		let bytes = self.inner.blobs.get(BlobId { hash, size: stat.size })?;
 		parse_tree(&bytes)
@@ -1634,7 +1645,9 @@ impl WorkspaceOperations {
 	fn read_entry_blob(&self, entry: &ManifestEntry) -> Result<Bytes, WorkspaceOperationError> {
 		let stat = self.inner.blobs.stat(&entry.hash)?;
 		if !stat.present {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::FileBlobMissing));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::FileBlobMissing,
+			));
 		}
 		Ok(self
 			.inner
@@ -1995,9 +2008,7 @@ fn load_snapshot_records(
 		}
 		let bytes = fs::read(entry.path())?;
 		let durable: DurableSnapshotRecord = serde_json::from_slice(&bytes)
-			.map_err(|error| {
-				WorkspaceOperationError::InvalidSnapshotRecord(error.into())
-			})?;
+			.map_err(|error| WorkspaceOperationError::InvalidSnapshotRecord(error.into()))?;
 		snapshots.push((entry.file_name(), durable.into_snapshot()?));
 	}
 	snapshots.sort_by(|(left_name, left), (right_name, right)| {
@@ -2080,7 +2091,9 @@ fn restrict_manifest(
 		prefixes.sort_unstable();
 		prefixes.dedup();
 		if prefixes.is_empty() {
-			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::RestoreOutsideScope));
+			return Err(WorkspaceOperationError::InvalidGeneration(
+				WorkspaceGenerationError::RestoreOutsideScope,
+			));
 		}
 	}
 	manifest
@@ -2172,12 +2185,15 @@ fn read_u32(reader: &mut impl Read) -> Result<u32, WorkspaceOperationError> {
 fn read_string(reader: &mut impl Read) -> Result<String, WorkspaceOperationError> {
 	let length = read_u32(reader)? as usize;
 	if length > MAX_MANIFEST_BYTES as usize {
-		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPathTooLong));
+		return Err(WorkspaceOperationError::InvalidGeneration(
+			WorkspaceGenerationError::ManifestPathTooLong,
+		));
 	}
 	let mut bytes = vec![0_u8; length];
 	reader.read_exact(&mut bytes).map_err(invalid_manifest)?;
-	String::from_utf8(bytes)
-		.map_err(|_| WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPathNotUtf8))
+	String::from_utf8(bytes).map_err(|_| {
+		WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPathNotUtf8)
+	})
 }
 
 fn invalid_manifest(error: io::Error) -> WorkspaceOperationError {
