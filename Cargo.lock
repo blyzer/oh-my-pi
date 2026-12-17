@@ -7924,6 +7924,7 @@ dependencies = [
  "omp-sandbox",
  "omp-scribe",
  "omp-sdk",
+ "omp-secrets",
  "omp-serve",
  "omp-session",
  "omp-shell",

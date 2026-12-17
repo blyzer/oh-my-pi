@@ -109,6 +109,7 @@ omp-py.workspace = true
 omp-rpc.workspace = true
 omp-sandbox.workspace = true
 omp-sdk.workspace = true
+omp-secrets.workspace = true
 omp-scribe.workspace = true
 omp-cache.workspace = true
 omp-observability.workspace = true
