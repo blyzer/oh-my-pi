@@ -14,9 +14,9 @@ use std::{
 
 use bytes::Bytes;
 use flume::Receiver;
-use omp_core::{Hash32, Str, sf};
+use omp_core::{Hash32, Str};
 use omp_proto::lsp::{Diagnostic, PositionEncoding};
-use omp_walker::glob::{CompiledPattern, PatternBuilder};
+use omp_walker::glob::{CompiledPattern, GlobError, PatternBuilder};
 use parking_lot::Mutex;
 use serde_json::Value;
 use strum::IntoStaticStr;
@@ -129,7 +129,7 @@ impl LspSelector {
 			let matcher = PatternBuilder::new(pattern.as_str())
 				.literal_separator(false)
 				.build()
-				.map_err(LspRegistryError::invalid_selector)?;
+				.map_err(LspRegistryError::InvalidSelector)?;
 			path_matchers.push(matcher);
 		}
 		Ok(Self { languages, schemes, path_patterns, path_matchers })
@@ -1604,7 +1604,7 @@ impl LspRegistry {
 		let binding_id = binding.id;
 		let method = method.as_ref();
 		let value: Value =
-			serde_json::from_slice(&params_json).map_err(LspRegistryError::invalid_inbound_json)?;
+			serde_json::from_slice(&params_json).map_err(LspRegistryError::InvalidInboundJson)?;
 		let uri = value
 			.get("uri")
 			.or_else(|| value.pointer("/textDocument/uri"))
@@ -2531,7 +2531,7 @@ impl LspRegistry {
 								str::from_utf8(&content).unwrap_or_default(),
 								None,
 							))
-							.map_err(LspRegistryError::invalid_inbound_json)?,
+							.map_err(LspRegistryError::InvalidInboundJson)?,
 						),
 						cancel.child_token(),
 					)
@@ -2934,11 +2934,8 @@ pub enum LspRegistryError {
 		name: Str,
 	},
 	/// A selector glob could not be compiled.
-	#[error("invalid LSP selector: {reason}")]
-	InvalidSelector {
-		/// Selector diagnostic.
-		reason: Str,
-	},
+	#[error("invalid LSP selector: {0}")]
+	InvalidSelector(#[source] GlobError),
 	/// No installed binding has this identity.
 	#[error("unknown LSP binding {}", binding_id.get())]
 	UnknownBinding {
@@ -3003,11 +3000,8 @@ pub enum LspRegistryError {
 		binding_id: LspBindingId,
 	},
 	/// Inbound parameters were not exact valid JSON.
-	#[error("invalid inbound LSP JSON: {reason}")]
-	InvalidInboundJson {
-		/// JSON diagnostic.
-		reason: Str,
-	},
+	#[error("invalid inbound LSP JSON: {0}")]
+	InvalidInboundJson(#[source] serde_json::Error),
 	/// No selected server advertised an operation capable of formatting bytes.
 	#[error("no selected LSP binding provides formatting")]
 	FormattingUnavailable,
@@ -3029,20 +3023,6 @@ pub enum LspRegistryError {
 	Lsp(#[from] LspError),
 }
 
-impl LspRegistryError {
-	/// Builds a selector failure, rendering the cause once at this fault
-	/// boundary.
-	fn invalid_selector(cause: impl std::fmt::Display) -> Self {
-		Self::InvalidSelector { reason: sf!("{cause}") }
-	}
-
-	/// Builds an inbound-JSON failure, rendering the cause once at this fault
-	/// boundary.
-	fn invalid_inbound_json(cause: impl std::fmt::Display) -> Self {
-		Self::InvalidInboundJson { reason: sf!("{cause}") }
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use std::{
@@ -3057,7 +3037,7 @@ mod tests {
 	use super::*;
 	use crate::docserver::{
 		DocumentPresence, ServerConfig, TransactionId,
-		lsp::{LspTransport, LspTransportError},
+		lsp::{LspClosedReason, LspTransport, LspTransportError},
 	};
 	struct NullTransport;
 
@@ -3328,7 +3308,7 @@ mod tests {
 			_: Bytes,
 			_: CancellationToken,
 		) -> Result<(), LspTransportError> {
-			Err(LspTransportError::Closed { message: sf!("injected failure") })
+			Err(LspTransportError::Closed(LspClosedReason::TransportClosed))
 		}
 	}
 
@@ -3372,7 +3352,7 @@ mod tests {
 		) -> Result<(), LspTransportError> {
 			self.params.lock().push(params);
 			if self.fail.load(Ordering::Relaxed) {
-				Err(LspTransportError::Closed { message: sf!("injected failure") })
+				Err(LspTransportError::Closed(LspClosedReason::TransportClosed))
 			} else {
 				Ok(())
 			}
@@ -3417,7 +3397,7 @@ mod tests {
 			_: CancellationToken,
 		) -> Result<(), LspTransportError> {
 			if self.notifications.fetch_add(1, Ordering::Relaxed) == 1 {
-				Err(LspTransportError::Closed { message: sf!("injected second notification failure") })
+				Err(LspTransportError::Closed(LspClosedReason::TransportClosed))
 			} else {
 				Ok(())
 			}

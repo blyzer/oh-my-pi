@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use omp_core::{Str, sf};
 use omp_proto::lsp::{PositionEncoding, Range};
-use omp_walker::glob::{CompiledPattern, PatternBuilder};
+use omp_walker::glob::{CompiledPattern, GlobError, PatternBuilder};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -49,11 +49,8 @@ pub enum LspTransportError {
 		data:    Option<Bytes>,
 	},
 	/// The underlying process or multiplexed connection closed.
-	#[error("LSP transport closed: {message}")]
-	Closed {
-		/// Transport-specific diagnostic.
-		message: Str,
-	},
+	#[error("LSP transport closed: {0}")]
+	Closed(#[source] LspClosedReason),
 	/// Reading or writing the process transport failed.
 	#[error("{operation}: {source}")]
 	Io {
@@ -79,11 +76,75 @@ pub enum LspTransportError {
 	},
 	/// The peer returned an invalid response that was not a JSON decoding
 	/// failure.
-	#[error("invalid LSP response JSON: {message}")]
-	InvalidResponse {
-		/// Parsing diagnostic.
-		message: Str,
-	},
+	#[error("invalid LSP response JSON: {0}")]
+	InvalidResponse(#[source] LspResponseError),
+}
+
+/// Why a transport reported itself closed.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum LspClosedReason {
+	/// The inbound dispatcher stopped before startup finished.
+	#[error("inbound dispatcher stopped during startup")]
+	DispatcherStoppedDuringStartup,
+	/// The inbound dispatcher stopped.
+	#[error("LSP inbound dispatcher stopped")]
+	InboundDispatcherStopped,
+	/// Startup failed after the transport was created.
+	#[error("LSP startup failed")]
+	StartupFailed,
+	/// The process was stopped.
+	#[error("LSP process stopped")]
+	ProcessStopped,
+	/// The process handle was dropped.
+	#[error("LSP process handle dropped")]
+	ProcessHandleDropped,
+	/// A message carried neither a method nor a response identifier.
+	#[error("JSON-RPC message has neither method nor response id")]
+	MessageWithoutMethodOrId,
+	/// The pre-initialize notification queue reached its capacity.
+	#[error("pre-initialize notification queue is full")]
+	PreInitializeQueueFull,
+	/// The writer task stopped.
+	#[error("LSP writer stopped")]
+	WriterStopped,
+	/// The transport was already closed.
+	#[error("LSP transport closed")]
+	TransportClosed,
+	/// The response channel closed before a response arrived.
+	#[error("LSP response channel closed")]
+	ResponseChannelClosed,
+	/// Every request identifier was used.
+	#[error("LSP request identifier space exhausted")]
+	RequestIdsExhausted,
+	/// The server's standard output ended.
+	#[error("LSP standard output reached EOF")]
+	StdoutEof,
+}
+
+/// Why a JSON-RPC message or result was rejected as an invalid response.
+#[derive(Clone, Debug, Error)]
+pub enum LspResponseError {
+	/// An outbound message exceeded the configured size limit.
+	#[error("outbound JSON-RPC message exceeds configured limit")]
+	OutboundTooLarge,
+	/// A message did not declare JSON-RPC version 2.0.
+	#[error("JSON-RPC message must declare version 2.0")]
+	MissingVersion,
+	/// A response carried both or neither of `result` and `error`.
+	#[error("response must contain exactly one of result or error")]
+	AmbiguousOutcome,
+	/// A JSON-RPC error object had no `code`.
+	#[error("JSON-RPC error is missing code")]
+	ErrorMissingCode,
+	/// A JSON-RPC error object had no `message`.
+	#[error("JSON-RPC error is missing message")]
+	ErrorMissingMessage,
+	/// An initialize result had no `capabilities`.
+	#[error("initialize result is missing capabilities")]
+	MissingCapabilities,
+	/// A result was not valid JSON.
+	#[error(transparent)]
+	Json(#[from] Arc<serde_json::Error>),
 }
 
 /// Raw, cancellable JSON transport used by [`LspServer`].
@@ -187,9 +248,7 @@ impl LspCapabilities {
 		let value: Value = serde_json::from_slice(&raw).map_err(invalid_json)?;
 		let object = value
 			.as_object()
-			.ok_or_else(|| LspError::InvalidCapabilities {
-				reason: sf!("server capabilities must be a JSON object"),
-			})?;
+			.ok_or(LspError::InvalidCapabilities(LspCapabilitiesError::NotObject))?;
 		let mut base = SyncPolicy::default();
 		if let Some(sync) = object.get("textDocumentSync") {
 			if sync.is_number() {
@@ -229,9 +288,9 @@ impl LspCapabilities {
 			Some("utf-8") => PositionEncoding::Utf8,
 			Some("utf-32") => PositionEncoding::Utf32,
 			Some(encoding) => {
-				return Err(LspError::InvalidCapabilities {
-					reason: sf!("unsupported position encoding {encoding}"),
-				});
+				return Err(LspError::InvalidCapabilities(
+					LspCapabilitiesError::UnsupportedPositionEncoding { encoding: Str::new(encoding) },
+				));
 			},
 		};
 		let formatting = capability_enabled(object.get("documentFormattingProvider"));
@@ -280,9 +339,7 @@ impl LspCapabilities {
 		let registrations = value
 			.get("registrations")
 			.and_then(Value::as_array)
-			.ok_or_else(|| LspError::InvalidRegistration {
-				reason: sf!("registerCapability requires a registrations array"),
-			})?;
+			.ok_or(LspError::InvalidRegistration(LspRegistrationError::MissingRegistrations))?;
 		let mut compiled = Vec::with_capacity(registrations.len());
 		for registration in registrations {
 			let id = required_string(registration, "id")?;
@@ -291,9 +348,7 @@ impl LspCapabilities {
 					.iter()
 					.any(|existing: &DynamicRegistration| existing.id == id)
 			{
-				return Err(LspError::InvalidRegistration {
-					reason: Str::new("duplicate registration id"),
-				});
+				return Err(LspError::InvalidRegistration(LspRegistrationError::DuplicateId));
 			}
 			let method = required_string(registration, "method")?;
 			let options = registration.get("registerOptions").unwrap_or(&Value::Null);
@@ -318,9 +373,7 @@ impl LspCapabilities {
 			.get("unregistrations")
 			.or_else(|| value.get("unregisterations"))
 			.and_then(Value::as_array)
-			.ok_or_else(|| LspError::InvalidRegistration {
-				reason: sf!("unregisterCapability requires an unregistrations array"),
-			})?;
+			.ok_or(LspError::InvalidRegistration(LspRegistrationError::MissingUnregistrations))?;
 		let removals = entries
 			.iter()
 			.map(|entry| Ok((required_string(entry, "id")?, required_string(entry, "method")?)))
@@ -330,9 +383,7 @@ impl LspCapabilities {
 				registration.id.as_str() == id.as_str()
 					&& registration.method.as_str() == method.as_str()
 			}) {
-				return Err(LspError::InvalidRegistration {
-					reason: Str::new("unknown registration id and method"),
-				});
+				return Err(LspError::InvalidRegistration(LspRegistrationError::UnknownRegistration));
 			}
 		}
 		self.registrations.retain(|registration| {
@@ -354,9 +405,7 @@ fn required_string(value: &Value, field: &'static str) -> Result<Str, LspError> 
 		.get(field)
 		.and_then(Value::as_str)
 		.map(Str::new)
-		.ok_or_else(|| LspError::InvalidRegistration {
-			reason: sf!("registration field {field} must be a string"),
-		})
+		.ok_or(LspError::InvalidRegistration(LspRegistrationError::FieldNotString { field }))
 }
 
 #[derive(Debug)]
@@ -384,16 +433,12 @@ impl DocumentSelector {
 		}
 		let entries = value
 			.as_array()
-			.ok_or_else(|| LspError::InvalidRegistration {
-				reason: sf!("documentSelector must be an array or null"),
-			})?;
+			.ok_or(LspError::InvalidRegistration(LspRegistrationError::SelectorNotArray))?;
 		let mut filters = Vec::with_capacity(entries.len());
 		for entry in entries {
 			let object = entry
 				.as_object()
-				.ok_or_else(|| LspError::InvalidRegistration {
-					reason: sf!("document selector entries must be objects"),
-				})?;
+				.ok_or(LspError::InvalidRegistration(LspRegistrationError::SelectorEntryNotObject))?;
 			let language = object.get("language").and_then(Value::as_str).map(Str::new);
 			let scheme = object.get("scheme").and_then(Value::as_str).map(Str::new);
 			let pattern = object
@@ -448,30 +493,25 @@ impl SelectorPattern {
 		let (pattern, base_uri) = match value {
 			Value::String(pattern) => (pattern.as_str(), None),
 			Value::Object(relative) => {
-				let pattern = relative
-					.get("pattern")
-					.and_then(Value::as_str)
-					.ok_or_else(|| LspError::InvalidRegistration {
-						reason: sf!("relative pattern requires a string pattern"),
-					})?;
+				let pattern = relative.get("pattern").and_then(Value::as_str).ok_or(
+					LspError::InvalidRegistration(LspRegistrationError::RelativePatternWithoutPattern),
+				)?;
 				let base = relative
 					.get("baseUri")
-					.ok_or_else(|| LspError::InvalidRegistration {
-						reason: sf!("relative pattern requires baseUri"),
-					})?;
+					.ok_or(LspError::InvalidRegistration(
+						LspRegistrationError::RelativePatternWithoutBase,
+					))?;
 				let base = base
 					.as_str()
 					.or_else(|| base.get("uri").and_then(Value::as_str))
-					.ok_or_else(|| LspError::InvalidRegistration {
-						reason: sf!("relative pattern baseUri must contain a URI"),
-					})?;
+					.ok_or(LspError::InvalidRegistration(
+						LspRegistrationError::RelativePatternBaseNotUri,
+					))?;
 				let base = Url::parse(base).map_err(invalid_registration)?;
 				(pattern, Some(base))
 			},
 			_ => {
-				return Err(LspError::InvalidRegistration {
-					reason: sf!("selector pattern must be a string or relative pattern"),
-				});
+				return Err(LspError::InvalidRegistration(LspRegistrationError::PatternShape));
 			},
 		};
 		let matcher = PatternBuilder::new(pattern)
@@ -941,7 +981,7 @@ impl LspServer {
 	) -> Result<Bytes, LspError> {
 		let options: Value = serde_json::from_slice(&options_json).map_err(invalid_json)?;
 		if !options.is_object() {
-			return Err(LspError::InvalidJson { reason: sf!("formatting options must be an object") });
+			return Err(LspError::InvalidJson(LspJsonError::FormattingOptionsNotObject));
 		}
 		let _lane = self.enter_lane(&cancel).await?;
 		self
@@ -1029,9 +1069,9 @@ impl LspServer {
 		{
 			Ok(result_json) => {
 				ensure_json(&result_json).map_err(|error| match error {
-					LspError::InvalidJson { reason } => {
-						LspError::Transport(LspTransportError::InvalidResponse { message: reason })
-					},
+					LspError::InvalidJson(LspJsonError::Decode(source)) => LspError::Transport(
+						LspTransportError::InvalidResponse(LspResponseError::Json(Arc::new(source))),
+					),
 					other => other,
 				})?;
 				LspResponseOutcome::Result(result_json)
@@ -1577,13 +1617,12 @@ fn ensure_json(bytes: &[u8]) -> Result<(), LspError> {
 }
 
 fn invalid_json(error: serde_json::Error) -> LspError {
-	LspError::InvalidJson { reason: Str::new(error.to_string()) }
+	LspError::InvalidJson(LspJsonError::Decode(error))
 }
 
-/// Builds a dynamic-registration failure, rendering the cause once at this
-/// fault boundary.
-fn invalid_registration(cause: impl std::fmt::Display) -> LspError {
-	LspError::InvalidRegistration { reason: sf!("{cause}") }
+/// Wraps a typed dynamic-registration failure.
+fn invalid_registration(cause: impl Into<LspRegistrationError>) -> LspError {
+	LspError::InvalidRegistration(cause.into())
 }
 
 fn is_lifecycle_method(method: &str) -> bool {
@@ -1602,6 +1641,78 @@ fn is_lifecycle_method(method: &str) -> bool {
 	)
 }
 
+/// Why initialize capabilities were rejected.
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum LspCapabilitiesError {
+	/// The capabilities value was not a JSON object.
+	#[error("server capabilities must be a JSON object")]
+	NotObject,
+	/// The server advertised a position encoding this client cannot use.
+	#[error("unsupported position encoding {encoding}")]
+	UnsupportedPositionEncoding {
+		/// The advertised encoding name.
+		encoding: Str,
+	},
+}
+
+/// Why a dynamic registration or unregistration was rejected.
+#[derive(Debug, Error)]
+pub enum LspRegistrationError {
+	/// `client/registerCapability` carried no `registrations` array.
+	#[error("registerCapability requires a registrations array")]
+	MissingRegistrations,
+	/// A registration reused an installed or batched identifier.
+	#[error("duplicate registration id")]
+	DuplicateId,
+	/// `client/unregisterCapability` carried no `unregistrations` array.
+	#[error("unregisterCapability requires an unregistrations array")]
+	MissingUnregistrations,
+	/// An unregistration named no installed identifier and method pair.
+	#[error("unknown registration id and method")]
+	UnknownRegistration,
+	/// A required registration field was absent or not a string.
+	#[error("registration field {field} must be a string")]
+	FieldNotString {
+		/// The offending field name.
+		field: &'static str,
+	},
+	/// The document selector was neither an array nor null.
+	#[error("documentSelector must be an array or null")]
+	SelectorNotArray,
+	/// A document selector entry was not an object.
+	#[error("document selector entries must be objects")]
+	SelectorEntryNotObject,
+	/// A relative pattern had no string `pattern`.
+	#[error("relative pattern requires a string pattern")]
+	RelativePatternWithoutPattern,
+	/// A relative pattern had no `baseUri`.
+	#[error("relative pattern requires baseUri")]
+	RelativePatternWithoutBase,
+	/// A relative pattern `baseUri` held no URI string.
+	#[error("relative pattern baseUri must contain a URI")]
+	RelativePatternBaseNotUri,
+	/// A selector pattern was neither a string nor a relative pattern.
+	#[error("selector pattern must be a string or relative pattern")]
+	PatternShape,
+	/// A relative pattern base URI did not parse.
+	#[error(transparent)]
+	BaseUri(#[from] url::ParseError),
+	/// A selector glob did not compile.
+	#[error(transparent)]
+	Pattern(#[from] GlobError),
+}
+
+/// Why raw JSON was rejected.
+#[derive(Debug, Error)]
+pub enum LspJsonError {
+	/// The bytes did not decode as JSON of the expected shape.
+	#[error(transparent)]
+	Decode(#[from] serde_json::Error),
+	/// The formatting options value was not a JSON object.
+	#[error("formatting options must be an object")]
+	FormattingOptionsNotObject,
+}
+
 /// A synchronization, capability, or LSP operation failure.
 #[derive(Debug, Error)]
 pub enum LspError {
@@ -1609,23 +1720,14 @@ pub enum LspError {
 	#[error(transparent)]
 	Transport(#[from] LspTransportError),
 	/// Initialize capabilities were not a usable object.
-	#[error("invalid LSP capabilities: {reason}")]
-	InvalidCapabilities {
-		/// Validation diagnostic.
-		reason: Str,
-	},
+	#[error("invalid LSP capabilities: {0}")]
+	InvalidCapabilities(#[source] LspCapabilitiesError),
 	/// A dynamic registration was malformed or inconsistent.
-	#[error("invalid LSP dynamic registration: {reason}")]
-	InvalidRegistration {
-		/// Validation diagnostic.
-		reason: Str,
-	},
+	#[error("invalid LSP dynamic registration: {0}")]
+	InvalidRegistration(#[source] LspRegistrationError),
 	/// Raw JSON could not be parsed or encoded.
-	#[error("invalid LSP JSON: {reason}")]
-	InvalidJson {
-		/// JSON diagnostic.
-		reason: Str,
-	},
+	#[error("invalid LSP JSON: {0}")]
+	InvalidJson(#[source] LspJsonError),
 	/// Position conversion or edit application failed.
 	#[error(transparent)]
 	Position(#[from] PositionError),

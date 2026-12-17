@@ -15,7 +15,7 @@ use std::{
 	time::Duration,
 };
 
-use omp_core::{Str, sf};
+use omp_core::Str;
 use serde_json::json;
 use tokio::{
 	io::{AsyncRead, AsyncWrite},
@@ -58,6 +58,20 @@ pub enum DapInbound {
 	},
 }
 
+/// Why a DAP message or connection was rejected as an invalid frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DapFrameError {
+	/// Every request sequence number was used.
+	#[error("sequence space exhausted")]
+	SequenceExhausted,
+	/// A reverse adapter connected from an address the owner does not control.
+	#[error("reverse DAP adapter connected from a non-owner-local address")]
+	ReverseConnectionNotLocal,
+	/// An outgoing message exceeded the size bound.
+	#[error("message exceeds size bound")]
+	MessageTooLarge,
+}
+
 /// Framing, transport, or adapter response failure.
 #[derive(Debug, thiserror::Error)]
 pub enum DapProtocolError {
@@ -69,7 +83,7 @@ pub enum DapProtocolError {
 	Timeout,
 	/// A message violated DAP framing.
 	#[error("invalid DAP frame: {0}")]
-	InvalidFrame(Str),
+	InvalidFrame(#[source] DapFrameError),
 	/// Decoding a Content-Length-framed message failed.
 	#[error("invalid DAP frame")]
 	Frame {
@@ -236,7 +250,7 @@ impl DapProtocol {
 		}
 		let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
 		if seq <= 0 {
-			return Err(DapProtocolError::InvalidFrame(sf!("sequence space exhausted")));
+			return Err(DapProtocolError::InvalidFrame(DapFrameError::SequenceExhausted));
 		}
 		let (response, receiver) = oneshot::channel();
 		self
@@ -427,9 +441,7 @@ impl DapProtocol {
 			},
 			Ok(Ok((_stream, _))) => {
 				kill_child(&child).await;
-				Err(DapProtocolError::InvalidFrame(sf!(
-					"reverse DAP adapter connected from a non-owner-local address",
-				)))
+				Err(DapProtocolError::InvalidFrame(DapFrameError::ReverseConnectionNotLocal))
 			},
 			Ok(Err(error)) => {
 				kill_child(&child).await;
@@ -668,7 +680,7 @@ async fn write_message<W: AsyncWrite + Unpin>(
 ) -> Result<(), DapProtocolError> {
 	let body = serde_json::to_vec(message)?;
 	if body.len() > MAX_DAP_MESSAGE_BYTES {
-		return Err(DapProtocolError::InvalidFrame(sf!("message exceeds size bound")));
+		return Err(DapProtocolError::InvalidFrame(DapFrameError::MessageTooLarge));
 	}
 	let write = lsp_process::write_frame(writer, &body);
 	time::timeout(WRITE_TIMEOUT, write)
