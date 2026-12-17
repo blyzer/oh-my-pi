@@ -280,6 +280,13 @@ struct Repair {
 	cursor:     usize,
 	reset_sent: bool,
 }
+/// A finalized block caught mid-delivery by a width change: the rows already
+/// in native history, and the rows still owed, both at the old width.
+struct PartialBlock {
+	index:     usize,
+	written:   Vec<RenderedRow>,
+	unwritten: Vec<RenderedRow>,
+}
 
 /// Elastic transcript state: retained blocks, logical history, and viewport.
 pub struct Slots {
@@ -459,19 +466,24 @@ impl Slots {
 		let width = width.max(1);
 		let viewport_rows = viewport_rows.max(1);
 		let width_changed = width != self.width;
+		// Rows already in native history keep the wrap they were written with
+		// (ADR 0034, Preserve). `render_all` re-wraps every retained block and
+		// clamps each delivery cursor, so a partly delivered block is taken
+		// first and resumed at the new width afterwards. No width change writes
+		// a history reset.
+		let partial = if width_changed {
+			self.partly_delivered()
+		} else {
+			Vec::new()
+		};
 		self.width = width;
 		self.viewport_rows = viewport_rows;
 		self.render_all();
 		if !width_changed {
 			return;
 		}
-		if let Some(index) = self
-			.blocks
-			.iter()
-			.position(|block| block.state == BlockState::Finalized && block.emitted > 0)
-		{
-			self.begin_repair(Self::id(index));
-			return;
+		for block in partial {
+			self.resume_at_new_width(block);
 		}
 		if self.policy == ResizePolicy::Preserve {
 			return;
@@ -987,6 +999,97 @@ impl Slots {
 		self.advance_frontier();
 	}
 
+	/// Finalized blocks whose rows were only partly delivered, split into the
+	/// rows already written and the rows still owed.
+	fn partly_delivered(&self) -> Vec<PartialBlock> {
+		self
+			.blocks
+			.iter()
+			.enumerate()
+			.filter(|(_, block)| {
+				block.state == BlockState::Finalized
+					&& block.emitted > 0
+					&& block.emitted < block.commit_rows.len()
+			})
+			.map(|(index, block)| PartialBlock {
+				index,
+				written: block.commit_rows[..block.emitted].to_vec(),
+				unwritten: block.commit_rows[block.emitted..].to_vec(),
+			})
+			.collect()
+	}
+
+	/// Resumes a partly delivered block at the current width.
+	///
+	/// The written rows stay exactly as they are: native history is never
+	/// rewritten. The rows still owed are re-flowed to the new width and
+	/// continue on a fresh physical row, so a logical row split by the resize
+	/// shows a seam but loses and repeats nothing.
+	fn resume_at_new_width(&mut self, partial: PartialBlock) {
+		let PartialBlock { index, mut written, unwritten } = partial;
+		let emitted = written.len();
+		written.extend(Self::rewrap_rows(self.width, &unwritten));
+		let block = &mut self.blocks[index];
+		block.commit_rows = written;
+		block.emitted = emitted;
+	}
+
+	/// Re-flows rows to `width`. Rows chained by soft wraps are one logical
+	/// row: their runs rejoin and wrap again, as in [`Slots::replay_rows`].
+	fn rewrap_rows(width: u16, rows: &[RenderedRow]) -> Vec<RenderedRow> {
+		let mut lines = Vec::new();
+		let mut cursor = 0;
+		while cursor < rows.len() {
+			let mut source = RichText::default();
+			let mut prompt_start = false;
+			let mut prompt_end = false;
+			loop {
+				let row = &rows[cursor];
+				row.rich.replay_row(0, &mut source);
+				prompt_start |= row.prompt_start;
+				prompt_end |= row.prompt_end;
+				cursor += 1;
+				if !row.soft_wrap || cursor == rows.len() {
+					break;
+				}
+			}
+			let mut wrapped = RichText::default();
+			{
+				let mut sink = (&mut wrapped).wrap_chars(width);
+				source.replay_row(0, &mut sink);
+			}
+			lines.push((wrapped, prompt_start, prompt_end));
+		}
+		// One frame for the whole tail: a soft-wrap flag needs a following row.
+		let total = lines
+			.iter()
+			.map(|(wrapped, ..)| usize::from(RichText::rows(wrapped).max(1)))
+			.sum::<usize>();
+		let height = u16::try_from(total).expect("re-flowed rows fit one frame");
+		let mut frame = Frame::new(Size::new(width, height));
+		let mut y = 0_u16;
+		for (wrapped, prompt_start, prompt_end) in &lines {
+			let count = RichText::rows(wrapped).max(1);
+			for physical in 0..count {
+				let mut x = 0;
+				for (style, text) in wrapped.row_runs(physical) {
+					x = frame.put_clipped(x, y, width.saturating_sub(x), text, style);
+				}
+				if wrapped.row_soft_wrap(physical) {
+					frame.set_soft_wrap(y);
+				}
+				if *prompt_start && physical == 0 {
+					frame.mark_row(y, RowMark::PromptStart);
+				}
+				if *prompt_end && physical + 1 == count {
+					frame.mark_row(y, RowMark::PromptEnd);
+				}
+				y += 1;
+			}
+		}
+		Self::rows_from_frame(width, &frame)
+	}
+
 	fn id(index: usize) -> BlockId {
 		let number = u32::try_from(index + 1).expect("slot block identity overflow");
 		BlockId(NonZeroU32::new(number).expect("block identities start at one"))
@@ -1104,6 +1207,112 @@ mod tests {
 		let mut one = Frame::new(Size::new(width, 1));
 		one.blit(frame, row, 1, 0, 0);
 		one
+	}
+	const PARAGRAPH: &str = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn \
+	                         oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz\n";
+	/// A finalized append-only block with some rows delivered and some owed.
+	fn partly_delivered_stream(policy: ResizePolicy) -> (Slots, BlockId) {
+		let mut slots = Slots::new(16, 2, policy);
+		let id = slots.open(Mode::AppendOnly);
+		slots.append(id, PARAGRAPH);
+		let mut now = Duration::ZERO;
+		while slots.emitted(id) == 0 {
+			now += anim::FRAME + Duration::from_millis(1);
+			assert!(now < Duration::from_secs(5), "rows never left the viewport");
+			slots.tick(now);
+			let plan = slots.plan();
+			slots.commit(plan, Delivered::All);
+		}
+		slots.finalize(id);
+		assert_eq!(slots.state(id), BlockState::Finalized, "rows are still owed");
+		(slots, id)
+	}
+	/// Row text without whitespace, in order: width changes may move breaks but
+	/// never add, drop or reorder content.
+	fn squeezed(rows: &[(u32, String)]) -> String {
+		rows
+			.iter()
+			.flat_map(|(_, text)| text.chars())
+			.filter(|ch| !ch.is_whitespace())
+			.collect()
+	}
+	fn source() -> String {
+		PARAGRAPH.chars().filter(|ch| !ch.is_whitespace()).collect()
+	}
+	#[test]
+	fn width_change_resumes_a_partly_delivered_block_without_replaying_history() {
+		let (mut slots, id) = partly_delivered_stream(ResizePolicy::Preserve);
+		let written = history(&slots);
+		let emitted = slots.emitted(id);
+		slots.resize(24, 2);
+		assert_eq!(slots.emitted(id), emitted, "the delivery cursor survives the re-wrap");
+		let plan = slots.plan();
+		assert!(!plan.rebuild(), "a width change never resets native history");
+		assert!(!plan.rows().is_empty());
+		for (offset, row) in plan.rows().iter().enumerate() {
+			assert!(row.logical().block() == id, "no earlier block is replayed");
+			assert_eq!(
+				row.logical().ordinal() as usize,
+				emitted + offset,
+				"only rows not yet written are staged",
+			);
+			assert_eq!(row.frame().size().width, 24, "the continuation wraps at the new width");
+		}
+		slots.commit(plan, Delivered::All);
+		assert_eq!(slots.state(id), BlockState::Committed);
+		let all = history(&slots);
+		assert_eq!(&all[..written.len()], written.as_slice(), "written rows keep their old wrap");
+		assert_eq!(squeezed(&all), source(), "nothing is lost or repeated across the seam");
+	}
+	#[test]
+	fn repeated_width_changes_keep_the_written_rows_and_lose_nothing() {
+		let (mut slots, id) = partly_delivered_stream(ResizePolicy::Preserve);
+		let written = history(&slots);
+		slots.resize(24, 2);
+		slots.resize(10, 2);
+		let plan = slots.plan();
+		assert!(!plan.rebuild());
+		assert!(plan.rows().iter().all(|row| row.frame().size().width == 10));
+		slots.commit(plan, Delivered::All);
+		assert_eq!(slots.state(id), BlockState::Committed);
+		let all = history(&slots);
+		assert_eq!(&all[..written.len()], written.as_slice());
+		assert_eq!(squeezed(&all), source());
+	}
+	#[test]
+	fn a_resize_between_partial_deliveries_keeps_every_generation_of_written_rows() {
+		let (mut slots, id) = partly_delivered_stream(ResizePolicy::Preserve);
+		slots.resize(24, 2);
+		let plan = slots.plan();
+		assert!(plan.rows().len() > 1, "the continuation spans several rows");
+		slots.commit(plan, Delivered::Partial(1));
+		assert_eq!(slots.state(id), BlockState::Finalized);
+		let written = history(&slots);
+		slots.resize(10, 2);
+		let plan = slots.plan();
+		assert!(!plan.rebuild());
+		assert!(plan.rows().iter().all(|row| row.frame().size().width == 10));
+		slots.commit(plan, Delivered::All);
+		assert_eq!(slots.state(id), BlockState::Committed);
+		let all = history(&slots);
+		assert_eq!(&all[..written.len()], written.as_slice());
+		assert_eq!(squeezed(&all), source());
+	}
+	#[test]
+	fn append_and_rebuild_policies_still_complete_a_partly_delivered_block() {
+		for policy in [ResizePolicy::Append, ResizePolicy::Rebuild] {
+			let (mut slots, id) = partly_delivered_stream(policy);
+			let written = history(&slots);
+			slots.resize(24, 2);
+			while slots.has_undelivered_rows() {
+				let plan = slots.plan();
+				slots.commit(plan, Delivered::All);
+			}
+			assert_eq!(slots.state(id), BlockState::Committed, "{policy}");
+			let all = history(&slots);
+			assert_eq!(&all[..written.len()], written.as_slice(), "{policy}");
+			assert_eq!(squeezed(&all), source(), "{policy}");
+		}
 	}
 
 	#[test]
