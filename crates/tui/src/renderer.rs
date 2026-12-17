@@ -2528,7 +2528,12 @@ mod tests {
 		let mut slots = Slots::new(16, 2, ResizePolicy::Preserve);
 		let mut renderer = Renderer::new(Vec::new());
 		let mut terminal = TerminalModel::new(16, 2);
-		let id = slots.open(Mode::AppendOnly);
+		let id = slots.open_with(
+			Mode::AppendOnly,
+			crate::components::Markdown::new()
+				.with(Prop::Id, crate::slots::STREAM_ID)
+				.with(Prop::Reveal, "264ms"),
+		);
 		slots.append(id, PARAGRAPH);
 		let mut now = std::time::Duration::ZERO;
 		while slots.emitted(id) == 0 {
@@ -2541,6 +2546,7 @@ mod tests {
 		let written = terminal.history.clone();
 		assert!(!written.is_empty(), "some rows reached native history before the resize");
 		slots.finalize(id);
+		assert_eq!(slots.state(id), crate::slots::BlockState::Finalized, "rows are still owed");
 		slots.resize(24, 2);
 		terminal.resize(24, 2);
 		renderer.present_slots(&mut slots, &[]).unwrap();
