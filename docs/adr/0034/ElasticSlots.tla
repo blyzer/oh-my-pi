@@ -8,13 +8,19 @@
 \*   1. semantic block state   (phase/mode/want/final/emitted per block)
 \*   2. logical history ledger (`history`: width-independent, exactly-once)
 \*   3. physical native rows   (`native`: width-rendered, source-tagged)
+\*
+\* A fourth layer, separate from those three, models a live Tern surface that
+\* holds the transcript instead of cell paint (ADR 0034 "Live TSP surfaces",
+\* ADR 0041): add, settle and replay. It reads layer 1, never writes layers 2
+\* and 3, and is off unless MaxSurfaceEpochs > 0. See "Live-surface layer".
 \* =========================================================================
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* Naturals: arithmetic; Sequences: <<>>/Len/SubSeq/\o; FiniteSets:
 \* Cardinality/IsFiniteSet; TLC: model-checking utilities.
 
 CONSTANTS N, H, MaxResizes, MaxLive, RowValues, SnapshotValues,
-          NoFinal, Placeholder, Blank, OverflowMarker, EagerHide
+          NoFinal, Placeholder, Blank, OverflowMarker, EagerHide,
+          MaxSurfaceEpochs
 \* N            : number of block identities (blocks are 1..N, in commit order)
 \* H            : maximum viewport (live transcript) height, in rows
 \* MaxResizes   : bound on resize events (keeps the state space finite)
@@ -29,6 +35,9 @@ CONSTANTS N, H, MaxResizes, MaxLive, RowValues, SnapshotValues,
 \*                pulse -> hidden). FALSE (default) = today's behaviour: a finalized
 \*                block keeps its one pulse row until it retires. TRUE: it paints one
 \*                pulse frame, then drains to hidden (zero rows) while it waits to retire.
+\* MaxSurfaceEpochs: live-surface layer (ADR 0034 "Live TSP surfaces"): bound on fresh
+\*                surface mounts (surface incarnations). 0 switches the layer off: the
+\*                surface never opens and the model is exactly layers 1-3.
 \* DRIFT, NOT RESOLVED HERE: the Rust code (crates/tui/src/slots.rs, crates/chat/src/
 \*   transcript.rs) has no overflow summary row ("N older blocks hidden") and no
 \*   "Queued" phase (the only "queued" in slots.rs, line ~507, is a comment about
@@ -55,6 +64,7 @@ ASSUME
     ∧ Placeholder ≠ OverflowMarker                     \* distinct from
     ∧ Blank ≠ OverflowMarker                           \* each other.
     ∧ EagerHide ∈ BOOLEAN                          \* Q1 switch (default FALSE, see above)
+    ∧ MaxSurfaceEpochs ∈ Nat                       \* zero switches the live-surface layer off
 
 Blocks ≜ 1‥N                                          \* the block identities
 ModelRows ≜ {"row-a", "row-b"}                         \* tiny concrete row alphabet for TLC
@@ -90,6 +100,12 @@ MaxFailureRows ≜ 2 * N * MaxSnapshotLength             \* K_max: upper bound o
 BlankCell ≜ [owner ↦ 0, row ↦ Blank]               \* the unused-screen-space cell
 OverflowCell ≜ [owner ↦ 0, row ↦ OverflowMarker]   \* the "N older blocks hidden" summary cell
 
+\* Live-surface layer constants (see "Live-surface layer" below).
+SfModes ≜ {"Cell", "Live", "Held"}                     \* cell paint, an open surface, a surface closed keep:true
+SfPhases ≜ {"None", "Added", "Settled"}                \* a node: absent, open, settled (a hint)
+SfNone ≜ [i ∈ Blocks ↦ "None"]                       \* no node for any block
+SfNoText ≜ [i ∈ Blocks ↦ ⟨⟩]                         \* no text for any block
+
 \* -------------------------------------------------------------------------
 \* State variables (one tuple entry per column of Table 1 in the paper).
 \* -------------------------------------------------------------------------
@@ -97,7 +113,9 @@ VARIABLES c, phase, mode, want, final, emitted, alloc, target,
           history, native, width, height, resizes, epoch,
           replayMode, replayCursor, replayEnd, replayPartial,
           replayPrepared, replayCut,
-          flush, shutdown, running, stopReason
+          flush, shutdown, running, stopReason,
+          sfMode, sfMounts, sfPainted, sfSent, sfSentText,
+          sfNode, sfNodeText, sfGone, sfFault
 \* c              : commit frontier -- blocks 1..c are committed (retired)
 \* phase          : lifecycle phase per block
 \* mode           : Mutable / AppendOnly contract per block
@@ -121,12 +139,26 @@ VARIABLES c, phase, mode, want, final, emitted, alloc, target,
 \* shutdown       : graceful shutdown initiated
 \* running        : host still alive; every action requires it
 \* stopReason     : why we stopped (Running while alive)
+\* The live-surface layer's variables (see "Live-surface layer"):
+\* sfMode         : who holds the transcript: Cell paint, a Live surface, or a surface
+\*                  Held (closed keep:true, waiting to be adopted)
+\* sfMounts       : fresh surfaces mounted so far (bounded by MaxSurfaceEpochs)
+\* sfPainted      : cell paint owns the viewport
+\* sfSent, sfSentText : what omp believes it has sent (the code's `blocks` map)
+\* sfNode, sfNodeText : what Tern's document holds (the reference applier's tree)
+\* sfGone         : Tern lost the surface and omp has not read the `gone` event yet
+\* sfFault        : omp sent a frame the protocol rejects (must stay FALSE)
 
-vars ≜ ⟨c, phase, mode, want, final, emitted, alloc, target,
+cellVars ≜ ⟨c, phase, mode, want, final, emitted, alloc, target,
           history, native, width, height, resizes, epoch,
           replayMode, replayCursor, replayEnd, replayPartial,
           replayPrepared, replayCut,
           flush, shutdown, running, stopReason⟩
+\* layers 1-3: every variable of the cell-paint model
+sfVars ≜ ⟨sfMode, sfMounts, sfPainted, sfSent, sfSentText,
+          sfNode, sfNodeText, sfGone, sfFault⟩
+\* the live-surface layer's variables
+vars ≜ ⟨cellVars, sfVars⟩
 \* the full variable tuple, used for stuttering ([Next]_vars) and UNCHANGED
 
 Maximum(left, right) ≜ IF left ≥ right THEN left ELSE right  \* max of two naturals
@@ -428,6 +460,15 @@ Init ≜
     ∧ shutdown = FALSE                                 \* not shutting down
     ∧ running = TRUE                                   \* host alive
     ∧ stopReason = "Running"                           \* ... and not stopped
+    ∧ sfMode = "Cell"                                  \* cell paint holds the transcript
+    ∧ sfMounts = 0                                     \* no surface mounted yet
+    ∧ sfPainted = TRUE                                 \* cell paint owns the viewport
+    ∧ sfSent = SfNone                                  \* nothing sent to a surface
+    ∧ sfSentText = SfNoText
+    ∧ sfNode = SfNone                                  \* Tern holds no document
+    ∧ sfNodeText = SfNoText
+    ∧ sfGone = FALSE                                   \* no loss pending
+    ∧ sfFault = FALSE                                  \* no rejected frame
 
 \* =========================================================================
 \* Actions. Every guard conjoins `running`; most also require ~shutdown.
@@ -824,6 +865,198 @@ DetachExit(push) ≜                                     \* abandon ship: exit N
                    replayMode, replayCursor, replayEnd, replayPartial, replayPrepared, replayCut, flush, shutdown⟩
     \* ECH guarantees `history` holds exactly the committed content at detach
 
+\* =========================================================================
+\* Live-surface layer (ADR 0034 "Live TSP surfaces"; ADR 0041).
+\*
+\* On a live Tern surface the transcript is a set of NODES, not painted rows.
+\* The amendment's five rules and where each is checked:
+\*   1. Scope         cell paint keeps layers 1-3 unchanged. At MaxSurfaceEpochs = 0
+\*                    this layer is off and the model is exactly layers 1-3.
+\*   2. Exactly-once  a block is ADDED once and SETTLED once per surface
+\*                    (NoWireFault, SettledMeansFinal, SettleIsFinal) and is
+\*                    REPLAYED rather than re-written: adopt keeps Tern's own
+\*                    snapshot (SentMirrorsNode), a fresh surface is refilled from
+\*                    layer 1 (SurfaceCatchUp). omp owns no physical rows on a
+\*                    live surface (NoPhysicalRowsOnSurface).
+\*   3. No resize     Tern reflows nodes and no ResizePolicy runs
+\*                    (NoResizePolicyOnSurface). A reflow is invisible to omp, so
+\*                    this layer has no reflow action.
+\*   4. Switching     cell paint -> surface erases the painted viewport first
+\*                    (SwitchErasesViewport).
+\*   5. Spec first    this layer, model-checked by ElasticSlotsLive.cfg.
+\*
+\* Mapping to the code (crates/chat/src/tsp.rs, crates/tui/src/tsp/doc.rs):
+\*   sfSent, sfSentText   the presenter's `blocks` map: what omp believes it sent
+\*   sfNode, sfNodeText   Tern's document, strict like the reference applier. A
+\*                        duplicate `add`, an op on an unknown id, an op under a
+\*                        settled node (it revokes the hint) and a second `settle`
+\*                        all set sfFault. omp must never cause one.
+\*   SfAdd                `add` a node; a block already final also gets `settle`
+\*   SfStream             `text append` / `set` for a block still producing
+\*   SfSettle             the rest of the text, then `settle`
+\*   SfOpen               cell paint -> a fresh surface
+\*   SfLeave, SfAdopt     close keep:true (suspend, editor), then `adopt`: Tern
+\*                        keeps its nodes, omp keeps its ledger, nothing is re-sent
+\*   SfRemount            re-entry without `adopt`: a fresh surface
+\*   SfRevoke             close keep:false: back to cell paint
+\*   SfTernDrops          Tern loses the surface; SfHandleGone is omp reading the
+\*                        `gone` event: it clears its ledger and mounts afresh.
+\*                        Frames sent in between reach no surface and are dropped.
+\* Layer 1 is the projection: a created block is presented with text `want`, and is
+\* final iff it is Finalized or Committed. While a surface is up, commit, append,
+\* resize, replay and exit stay frozen (ADR 0041: the Renderer and the Slots
+\* ledger are idle); only block lifecycle steps (SemanticNext) go on.
+\*
+\* NOT MODELED, deliberately:
+\*   * `del`. The code deletes the node of a block that leaves the projection
+\*     (retry-superseded elements, Presenter::blocks). Layer 1 has no such step.
+\*     NodesLeaveOnlyWithTheirSurface states the assumption instead.
+\*   * Process exit while a surface is up (cell-paint exit needs sfMode = "Cell"),
+\*     frames in flight, credits and acks.
+\*   * Scrollback. OPEN QUESTION the ADR does not answer: a surface presents EVERY
+\*     created block (Presenter::blocks), including blocks cell paint already
+\*     committed to scrollback, so after a switch such a block is both in scrollback
+\*     and on the surface. This layer proves the surface's own exactly-once and
+\*     makes no claim of non-duplication across the two media.
+\* =========================================================================
+IsCreated(i) ≜ phase[i] ≠ "Absent"                     \* the block exists in layer 1
+IsFinal(i) ≜ phase[i] ∈ {"Finalized", "Committed"}   \* ... and is done
+
+\* One frame for block i. omp decides from its ledger (sfSent); Tern applies it to
+\* its document (sfNode) unless the surface is already lost (sfGone).
+SfAdd(i) ≜                                             \* first sight of a block in this surface
+    ∧ running
+    ∧ sfMode = "Live"
+    ∧ IsCreated(i)
+    ∧ sfSent[i] = "None"                               \* never added to this surface
+    ∧ LET landed ≜ IF IsFinal(i) THEN "Settled" ELSE "Added"  \* final at first sight: `settle` in the same frame
+       IN ∧ sfSent' = [sfSent EXCEPT ![i] = landed]
+          ∧ sfSentText' = [sfSentText EXCEPT ![i] = want[i]]
+          ∧ IF sfGone
+             THEN UNCHANGED ⟨sfNode, sfNodeText, sfFault⟩        \* frame lost with the surface
+             ELSE IF sfNode[i] = "None"
+                  THEN ∧ sfNode' = [sfNode EXCEPT ![i] = landed]
+                       ∧ sfNodeText' = [sfNodeText EXCEPT ![i] = want[i]]
+                       ∧ UNCHANGED sfFault
+                  ELSE ∧ sfFault' = TRUE                          \* DuplicateId: the add is rejected
+                       ∧ UNCHANGED ⟨sfNode, sfNodeText⟩
+    ∧ UNCHANGED ⟨cellVars, sfMode, sfMounts, sfPainted, sfGone⟩
+
+SfStream(i) ≜                                          \* the projection moved on: `text append` or `set`
+    ∧ running
+    ∧ sfMode = "Live"
+    ∧ sfSent[i] = "Added"                              \* omp believes the node is open
+    ∧ ¬IsFinal(i)                                      \* a final block goes through SfSettle
+    ∧ sfSentText[i] ≠ want[i]                          \* something to send
+    ∧ sfSentText' = [sfSentText EXCEPT ![i] = want[i]]
+    ∧ IF sfGone
+       THEN UNCHANGED ⟨sfNode, sfNodeText, sfFault⟩            \* frame lost with the surface
+       ELSE IF sfNode[i] = "Added"
+            THEN ∧ sfNodeText' = [sfNodeText EXCEPT ![i] = want[i]]
+                 ∧ UNCHANGED ⟨sfNode, sfFault⟩
+            ELSE ∧ sfFault' = TRUE                             \* UnknownId, or an op under a settled node
+                 ∧ UNCHANGED ⟨sfNode, sfNodeText⟩
+    ∧ UNCHANGED ⟨cellVars, sfMode, sfMounts, sfPainted, sfGone, sfSent⟩
+
+SfSettle(i) ≜                                          \* the block is final: last text, then `settle`
+    ∧ running
+    ∧ sfMode = "Live"
+    ∧ sfSent[i] = "Added"                              \* omp believes the node is open
+    ∧ IsFinal(i)
+    ∧ sfSent' = [sfSent EXCEPT ![i] = "Settled"]
+    ∧ sfSentText' = [sfSentText EXCEPT ![i] = want[i]]  \* want = final here (SnapshotDiscipline)
+    ∧ IF sfGone
+       THEN UNCHANGED ⟨sfNode, sfNodeText, sfFault⟩            \* frame lost with the surface
+       ELSE IF sfNode[i] = "Added"
+            THEN ∧ sfNode' = [sfNode EXCEPT ![i] = "Settled"]
+                 ∧ sfNodeText' = [sfNodeText EXCEPT ![i] = want[i]]
+                 ∧ UNCHANGED sfFault
+            ELSE ∧ sfFault' = TRUE                             \* UnknownId, or a second settle
+                 ∧ UNCHANGED ⟨sfNode, sfNodeText⟩
+    ∧ UNCHANGED ⟨cellVars, sfMode, sfMounts, sfPainted, sfGone⟩
+
+SfPresent(i) ≜ SfAdd(i) ∨ SfStream(i) ∨ SfSettle(i)   \* omp brings block i's node up to layer 1
+
+\* Surface lifecycle.
+SfOpen ≜                                               \* cell paint -> a fresh surface
+    ∧ running
+    ∧ sfMode = "Cell"
+    ∧ ¬replayPrepared                                  \* never inside a synchronous replay write
+    ∧ sfMounts < MaxSurfaceEpochs                      \* bounded; zero switches the layer off
+    ∧ sfMode' = "Live"
+    ∧ sfMounts' = sfMounts + 1
+    ∧ sfPainted' = FALSE                               \* rule 4: the painted viewport is erased first
+    ∧ UNCHANGED ⟨cellVars, sfSent, sfSentText, sfNode, sfNodeText, sfGone, sfFault⟩
+
+SfLeave ≜                                              \* close keep:true: Tern keeps `main`
+    ∧ running
+    ∧ sfMode = "Live"
+    ∧ sfMode' = "Held"
+    ∧ UNCHANGED ⟨cellVars, sfMounts, sfPainted, sfSent, sfSentText, sfNode, sfNodeText,
+                 sfGone, sfFault⟩
+
+SfAdopt ≜                                              \* re-entry with `adopt`: nothing is re-sent
+    ∧ running
+    ∧ sfMode = "Held"
+    ∧ sfMode' = "Live"
+    ∧ UNCHANGED ⟨cellVars, sfMounts, sfPainted, sfSent, sfSentText, sfNode, sfNodeText,
+                 sfGone, sfFault⟩
+
+SfRemount ≜                                            \* re-entry without `adopt`: a fresh surface
+    ∧ running
+    ∧ sfMode = "Held"
+    ∧ sfMounts < MaxSurfaceEpochs
+    ∧ sfMode' = "Live"
+    ∧ sfMounts' = sfMounts + 1
+    ∧ sfSent' = SfNone                                 \* omp starts a new ledger ...
+    ∧ sfSentText' = SfNoText
+    ∧ sfNode' = SfNone                                 \* ... and Tern a new document
+    ∧ sfNodeText' = SfNoText
+    ∧ sfGone' = FALSE
+    ∧ UNCHANGED ⟨cellVars, sfPainted, sfFault⟩
+
+SfRevoke ≜                                             \* close keep:false: back to cell paint
+    ∧ running
+    ∧ sfMode ∈ {"Live", "Held"}
+    ∧ sfMode' = "Cell"
+    ∧ sfPainted' = TRUE                                \* cell paint takes the viewport back
+    ∧ sfSent' = SfNone
+    ∧ sfSentText' = SfNoText
+    ∧ sfNode' = SfNone
+    ∧ sfNodeText' = SfNoText
+    ∧ sfGone' = FALSE
+    ∧ UNCHANGED ⟨cellVars, sfMounts, sfFault⟩
+
+SfTernDrops ≜                                          \* Tern loses the surface (`gone`)
+    ∧ running
+    ∧ sfMode ∈ {"Live", "Held"}
+    ∧ ¬sfGone
+    ∧ sfMounts < MaxSurfaceEpochs                      \* omp must be able to mount a replacement
+    ∧ sfGone' = TRUE
+    ∧ sfNode' = SfNone
+    ∧ sfNodeText' = SfNoText
+    ∧ UNCHANGED ⟨cellVars, sfMode, sfMounts, sfPainted, sfSent, sfSentText, sfFault⟩
+
+SfHandleGone ≜                                         \* omp reads the `gone` event
+    ∧ running
+    ∧ sfMode = "Live"
+    ∧ sfGone
+    ∧ sfSent' = SfNone                                 \* its ledger is cleared ...
+    ∧ sfSentText' = SfNoText
+    ∧ sfGone' = FALSE
+    ∧ sfMounts' = sfMounts + 1                         \* ... and the next frames mount a fresh surface
+    ∧ UNCHANGED ⟨cellVars, sfMode, sfPainted, sfNode, sfNodeText, sfFault⟩
+
+SurfaceNext ≜
+    ∨ SfOpen
+    ∨ SfLeave
+    ∨ SfAdopt
+    ∨ SfRemount
+    ∨ SfRevoke
+    ∨ SfTernDrops
+    ∨ SfHandleGone
+    ∨ ∃ i ∈ Blocks : SfPresent(i)
+
 \* -------------------------------------------------------------------------
 \* Existentially closed action wrappers (for fairness and Next).
 \* -------------------------------------------------------------------------
@@ -840,7 +1073,7 @@ ReplaySynchronousFailureAction ≜                       \* replay write fails a
 \* "synchronous" means, and it is what keeps replayCut = RequiredReplayCut
 \* stable (nothing may repaint in between).
 \* -------------------------------------------------------------------------
-Next ≜
+CellNext ≜                                             \* layers 1-3: every cell-paint step
     IF replayPrepared
     THEN ReplaySynchronousSuccess ∨ ReplaySynchronousFailureAction  \* gate closed: write or die
     ELSE ∨ ∃ declaration ∈ {"Mutable", "AppendOnly"} : Create(declaration)  \* gate open:
@@ -863,14 +1096,40 @@ Next ≜
          ∨ ∃ push ∈ 0‥1 : GracefulExit(push)
          ∨ ∃ push ∈ 0‥1 : DetachExit(push)
 
+\* While a surface holds the transcript only block lifecycle steps go on (the agent
+\* keeps producing and finalizing); commit, append, resize, replay and exit are cell
+\* paint and stay frozen (ADR 0034 amendment rules 2 and 3; ADR 0041 decision 4).
+SemanticNext ≜
+    ∨ ∃ declaration ∈ {"Mutable", "AppendOnly"} : Create(declaration)
+    ∨ ∃ i ∈ Blocks, snapshot ∈ SnapshotValues : Update(i, snapshot)
+    ∨ ∃ i ∈ Blocks, snapshot ∈ SnapshotValues : FinalizeActive(i, snapshot)
+    ∨ ∃ i ∈ Blocks, snapshot ∈ SnapshotValues : FinalizeQueued(i, snapshot)
+    ∨ BeginGracefulShutdown
+
+Next ≜
+    ∨ ∧ IF sfMode = "Cell" THEN CellNext ELSE SemanticNext   \* cell paint, or block lifecycle only
+      ∧ UNCHANGED sfVars                                      \* ... and the surface does not move
+    ∨ SurfaceNext                                             \* a surface step; cell state does not move
+
+\* A cell-paint action as Next permits it: cell paint holds the transcript and the surface
+\* does not move. Fairness is stated on this, not on the bare action: a bare retirement is
+\* "enabled" on a live surface where Next forbids it, and demanding it there would rule the
+\* behaviors that stay on a surface forever out of Spec (a machine-closure error).
+InCell(action) ≜
+    ∧ sfMode = "Cell"
+    ∧ action
+    ∧ UNCHANGED sfVars
+
 Spec ≜
     ∧ Init                                             \* start in the initial state,
     ∧ □[Next]_vars                                    \* take Next steps (or stutter),
-    ∧ WF_vars(RetireSuccessAction)                     \* and don't ignore forever:
-    ∧ WF_vars(PrepareReplay)                           \* retirement, replay preparation,
-    ∧ WF_vars(ReplaySynchronousSuccess)                \* the replay write,
-    ∧ WF_vars(AppendStable)                            \* head streaming,
-    ∧ WF_vars(CompleteAppendOnly)                      \* and head commitment.
+    ∧ WF_vars(InCell(RetireSuccessAction))             \* and don't ignore forever:
+    ∧ WF_vars(InCell(PrepareReplay))                   \* retirement, replay preparation,
+    ∧ WF_vars(InCell(ReplaySynchronousSuccess))        \* the replay write,
+    ∧ WF_vars(InCell(AppendStable))                    \* head streaming,
+    ∧ WF_vars(InCell(CompleteAppendOnly))              \* and head commitment,
+    ∧ ∀ i ∈ Blocks : WF_vars(SfPresent(i))             \* the surface catching up with layer 1,
+    ∧ WF_vars(SfHandleGone)                            \* and omp reading a `gone` it was sent.
     \* Weak fairness: an action enabled forever is eventually taken. Failures
     \* and exits are NOT fair -- they may happen, but are never forced.
 
@@ -1002,6 +1261,59 @@ NativeSourceSafety ≜                                   \* NSS: provenance neve
         ∧ (native[j].source = "FailedWrite" ⇒ stopReason = "WriteFailure")  \* failure rows only after failing
         ∧ (native[j].source = "Exit" ⇒ ¬running)      \* exit rows only after exiting
 
+\* Live-surface layer invariants (see "Live-surface layer"). All hold trivially
+\* while MaxSurfaceEpochs = 0.
+SurfaceTypeOK ≜
+    ∧ sfMode ∈ SfModes
+    ∧ sfMounts ∈ 0‥MaxSurfaceEpochs                  \* the bound is never overrun
+    ∧ sfPainted ∈ BOOLEAN
+    ∧ sfSent ∈ [Blocks → SfPhases]
+    ∧ sfSentText ∈ [Blocks → SnapshotValues]
+    ∧ sfNode ∈ [Blocks → SfPhases]
+    ∧ sfNodeText ∈ [Blocks → SnapshotValues]
+    ∧ sfGone ∈ BOOLEAN
+    ∧ sfFault ∈ BOOLEAN
+    ∧ ∀ i ∈ Blocks :                                   \* no node, no text
+           ∧ (sfSent[i] = "None" ⇒ sfSentText[i] = ⟨⟩)
+           ∧ (sfNode[i] = "None" ⇒ sfNodeText[i] = ⟨⟩)
+
+SurfaceShape ≜                                         \* SS: the modes mean what they say
+    ∧ (sfMode = "Cell" ⇒                               \* cell paint: no surface, nothing sent,
+           ∧ sfSent = SfNone                             \* no document, no loss pending
+           ∧ sfNode = SfNone
+           ∧ ¬sfGone)
+    ∧ (sfMode ≠ "Cell" ⇒ ¬replayPrepared)             \* a surface never sits inside a replay write
+    ∧ (sfGone ⇒ (sfMode ≠ "Cell" ∧ sfNode = SfNone))   \* a lost surface holds no node
+    ∧ (MaxSurfaceEpochs = 0 ⇒ sfMode = "Cell")        \* layer off: the surface never opens
+
+SwitchErasesViewport ≜ sfPainted ⇔ sfMode = "Cell"    \* rule 4: painted rows and a surface never coexist
+\* STRUCTURAL: it holds because SfOpen clears sfPainted and SfRevoke restores it. It
+\* fails the moment a later edit adds a way into or out of a surface that skips the erase.
+
+NoWireFault ≜ ¬sfFault                                 \* rule 2: nothing omp sends is rejected -- no
+\* duplicate `add`, no op on an unknown node, no op under a settled node, no second `settle`
+
+SentMirrorsNode ≜                                      \* omp's ledger is Tern's document whenever Tern
+    (sfMode ≠ "Cell" ∧ ¬sfGone) ⇒                     \* still holds the surface: adopt re-sends
+        (sfSent = sfNode ∧ sfSentText = sfNodeText)     \* nothing, a fresh surface starts both empty
+
+SettledMeansFinal ≜                                    \* a settled node shows exactly the block's final
+    ∀ i ∈ Blocks :
+        (sfNode[i] = "Settled" ⇒ ∧ IsFinal(i)
+                                 ∧ sfNodeText[i] = final[i])
+SentSettledMeansFinal ≜                                \* ... and omp only ever records `settle` for one
+    ∀ i ∈ Blocks :
+        (sfSent[i] = "Settled" ⇒ ∧ IsFinal(i)
+                                 ∧ sfSentText[i] = final[i])
+
+SurfaceNodesAreCreated ≜                               \* no node for a block layer 1 has not created
+    ∀ i ∈ Blocks : (sfNode[i] ≠ "None" ∨ sfSent[i] ≠ "None") ⇒ IsCreated(i)
+
+SurfaceAppendOnly ≜                                    \* an append-only block's node is always a prefix
+    ∀ i ∈ Blocks :                                   \* of layer 1's text: never ahead, never rewritten
+        (mode[i] = "AppendOnly" ⇒ (∧ Prefix(sfNodeText[i], want[i])
+                                   ∧ Prefix(sfSentText[i], want[i])))
+
 \* =========================================================================
 \* Temporal (action and liveness) properties.
 \* =========================================================================
@@ -1088,5 +1400,52 @@ QueuedPressureRetirement ≜                             \* pressure + queued de
     \* NB: this needs MaxLive small enough that queued demand implies
     \* PERSISTENT count pressure; pure row pressure alone can evaporate
     \* (see the paper's sharpness remark)
+
+\* =========================================================================
+\* Live-surface layer properties (see "Live-surface layer").
+\* =========================================================================
+
+\* Rule 2, exactly-once: a settled node is final. It is never revoked, never
+\* rewritten, and leaves only with its whole surface.
+SettleIsFinal ≜ □[∀ i ∈ Blocks :
+                       (sfNode[i] = "Settled" ∧ sfNode'[i] ≠ "None") ⇒
+                           (sfNode'[i] = "Settled" ∧ sfNodeText'[i] = sfNodeText[i])]_vars
+
+\* The deletion assumption: a node never disappears on its own. It goes only when its
+\* surface does (lost, remounted or closed keep:false). The code's `del` for
+\* retry-superseded blocks is outside this model, and this is the line that says so.
+NodesLeaveOnlyWithTheirSurface ≜
+    □[∀ i ∈ Blocks :
+          (sfNode[i] ≠ "None" ∧ sfNode'[i] = "None") ⇒
+              (sfGone' ∨ sfMounts' > sfMounts ∨ sfMode' = "Cell")]_vars
+
+\* An append-only block's node text only ever grows within one surface.
+NodeTextOnlyExtends ≜
+    □[∀ i ∈ Blocks :
+          (mode[i] = "AppendOnly" ∧ sfNode[i] ≠ "None" ∧ sfNode'[i] ≠ "None") ⇒
+              Prefix(sfNodeText[i], sfNodeText'[i])]_vars
+
+\* Rule 2, no physical rows: while a surface is up omp writes no native row, no
+\* history row, and does not advance the commit frontier or the streamed head.
+NoPhysicalRowsOnSurface ≜
+    □[sfMode ≠ "Cell" ⇒ UNCHANGED ⟨c, emitted, history, native⟩]_vars
+
+\* Rule 3, no resize policy: a surface step never touches the cell-paint geometry or
+\* its replay machinery (Tern reflows its own nodes).
+NoResizePolicyOnSurface ≜
+    □[sfMode ≠ "Cell" ⇒
+          UNCHANGED ⟨width, height, resizes, epoch, replayMode, replayCursor,
+                     replayEnd, replayPartial, replayPrepared, replayCut⟩]_vars
+
+\* Replay, as a liveness claim: Tern's document catches up with layer 1. After a
+\* loss, a remount or a block's creation or finalization, omp re-sends until each
+\* block is present, current, and settled iff final -- or the surface goes away.
+ContentCurrent(i) ≜
+    IsCreated(i) ⇒ (∧ sfNode[i] ≠ "None"
+                    ∧ sfNodeText[i] = want[i]
+                    ∧ (IsFinal(i) ⇒ sfNode[i] = "Settled"))
+SurfaceCatchUp ≜
+    ∀ i ∈ Blocks :
+        (sfMode = "Live" ∧ ¬ContentCurrent(i)) ↝ (sfMode ≠ "Live" ∨ ContentCurrent(i))
 
 ====
