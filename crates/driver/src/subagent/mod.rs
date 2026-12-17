@@ -1,6 +1,7 @@
 //! Journal-first subagent composition and session-owned tools.
 
 pub mod autoreply;
+mod description;
 pub mod hub;
 pub mod probe;
 pub mod revive;

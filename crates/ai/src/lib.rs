@@ -13,6 +13,7 @@ pub mod answer;
 pub mod auth;
 pub mod body;
 pub mod call;
+pub mod chores;
 pub mod client;
 pub mod codec;
 pub mod debug_wire;

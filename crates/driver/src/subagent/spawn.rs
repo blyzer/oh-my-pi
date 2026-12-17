@@ -773,6 +773,8 @@ struct PreparedChild {
 	paused:          bool,
 	/// The parent's workspace trust decision, inherited by the child.
 	workspace_trust: TrustDecision,
+	/// How long the `@tiny` description label may outlive the child turn.
+	label_grace:     Duration,
 }
 
 impl PreparedChild {
@@ -949,6 +951,7 @@ fn prepare_child(
 		paused,
 		workspace_trust: request.workspace_trust.clone(),
 		shared_auth: request.shared_auth.cloned(),
+		label_grace: super::description::DEFAULT_GRACE,
 	})
 }
 
@@ -998,6 +1001,13 @@ async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError
 			options,
 		)
 		.await?;
+		// The label runs beside the turn; it resolves `@tiny` through the same route
+		// speech rewriting uses and never gates the child.
+		let label = super::description::begin(
+			kernel.inference().speech_rewriter(),
+			prepared.cancel.token(),
+			prepared.child.task.clone(),
+		);
 		engage_yield_ladder(&prepared.child, &mut child_session)?;
 		if prepared.paused {
 			omp_agent::set_paused(&mut child_session, true)?;
@@ -1019,7 +1029,7 @@ async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError
 					.with_request_budget_notice(prepared.settings.soft_request_budget_notice),
 			)
 			.await?;
-		Ok::<_, SpawnError>((turn, child_session))
+		Ok::<_, SpawnError>((turn, child_session, label))
 	}
 	.await;
 	schedule_idle_park(
@@ -1027,7 +1037,7 @@ async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError
 		crate::sessions::SessionId::new(prepared.id.clone()),
 		prepared.settings.agent_idle_ttl_ms,
 	);
-	let (turn, child_session) = match run {
+	let (turn, child_session, label) = match run {
 		Ok(run) => run,
 		Err(source) => {
 			if let Some(isolation) = &isolation {
@@ -1036,6 +1046,8 @@ async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError
 			return Err(source);
 		},
 	};
+	// The child has settled: the label gets only the grace period.
+	let description = super::description::settle(label, prepared.label_grace).await;
 	let (output, schema_error) =
 		structured_output(&prepared.child, &child_session, turn.assistant_text.as_str());
 	let cancelled =
@@ -1057,7 +1069,7 @@ async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError
 			id: prepared.id,
 			agent: prepared.agent,
 			text: turn.assistant_text,
-			description: None,
+			description,
 			assignment: Some(prepared.child.task.clone()),
 			stats: None,
 			session_path: Str::new(prepared.session_path.to_string_lossy()),
@@ -2134,6 +2146,7 @@ mod tests {
 			handle:          session.dom().meta(),
 			paused:          false,
 			workspace_trust: TrustDecision::Untrusted,
+			label_grace:     crate::subagent::description::DEFAULT_GRACE,
 		}
 	}
 
