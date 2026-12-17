@@ -98,6 +98,87 @@ pub const fn geometry_for(rows: usize) -> Geometry {
 	}
 }
 
+/// One block's claim on the live rows, read by [`allocate_geometry`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Claim {
+	/// Rows the block paints at its settled (full) height.
+	pub rows:      usize,
+	/// Whether the block changes in place and so may contract (ADR 0034 owner
+	/// decision Q2). Append-only text, user input and notices never do.
+	pub contracts: bool,
+}
+
+/// What one block is painted as: the rows it holds and their [`Geometry`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Painted {
+	/// [`geometry_for`] of [`Painted::rows`].
+	pub geometry: Geometry,
+	/// Rows the block holds in the live viewport.
+	pub rows:     usize,
+}
+
+/// Divides `budget` live rows among `claims` (oldest first) for the host's
+/// cell-paint path (ADR 0034 D9a). It is the budget-aware counterpart of
+/// [`Slots::geometry`]: the same newest-first ladder, but it is fed the rows
+/// the host really has and each card's settled height, and it reads every
+/// height through [`geometry_for`].
+///
+/// Blocks that do not contract keep their rows. Every contracting block starts
+/// as a pulse (one row). The spare rows then go newest-first: a block that fits
+/// whole is painted at its settled height; the first one that does not takes
+/// the compact form when a row is left and it is at least three rows tall, and
+/// every older contracting block stays a pulse. Stopping there keeps the
+/// allocation monotone: a smaller budget, or a newer block, never makes an
+/// older block more detailed. A block is never painted taller than its claim,
+/// and an empty one holds nothing.
+///
+/// When the fixed rows and one pulse per block already exceed `budget`, every
+/// contracting block stays a pulse and the caller retires or clips; the result
+/// then sums to more than `budget`.
+#[must_use]
+pub fn allocate_geometry(budget: usize, claims: &[Claim]) -> Vec<Painted> {
+	let fixed: usize = claims
+		.iter()
+		.filter(|claim| !claim.contracts)
+		.map(|claim| claim.rows)
+		.sum();
+	let floor: usize = claims
+		.iter()
+		.filter(|claim| claim.contracts)
+		.map(|claim| claim.rows.min(1))
+		.sum();
+	let mut room = budget.saturating_sub(fixed.saturating_add(floor));
+	let mut rows = claims
+		.iter()
+		.map(|claim| {
+			if claim.contracts {
+				claim.rows.min(1)
+			} else {
+				claim.rows
+			}
+		})
+		.collect::<Vec<_>>();
+	for (index, claim) in claims.iter().enumerate().rev() {
+		if !claim.contracts || claim.rows <= 1 {
+			continue;
+		}
+		let extra = claim.rows - 1;
+		if extra <= room {
+			rows[index] = claim.rows;
+			room -= extra;
+			continue;
+		}
+		if claim.rows >= 3 && room >= 1 {
+			rows[index] = 2;
+		}
+		break;
+	}
+	rows
+		.into_iter()
+		.map(|rows| Painted { geometry: geometry_for(rows), rows })
+		.collect()
+}
+
 /// One width-independent logical-history row.
 ///
 /// The plain text and its coalesced semantic styles are retained together.
