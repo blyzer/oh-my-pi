@@ -20,6 +20,8 @@ pub mod redact;
 pub mod replacement;
 /// Closed secret declaration contract and regex validation.
 pub mod rule;
+/// Boundary-checked credential scanning for publish-time checks.
+pub mod scan;
 /// Placeholder-boundary buffering for streamed provider output.
 pub mod stream;
 /// Origin-aware fixed-point text transforms.

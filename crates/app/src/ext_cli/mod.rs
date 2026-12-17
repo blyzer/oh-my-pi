@@ -51,6 +51,14 @@ use sha2::{Digest as _, Sha256};
 use toml::map;
 const MAX_WHEEL_BYTES: usize = 256 * 1024 * 1024;
 
+omp_con::var! {
+	/// Scan extension wheels for credential-shaped values before publishing.
+	pub static SV_EXT_PUBLISH_SCAN = sv_ext_publish_scan: bool {
+		default: false,
+		flags: archive,
+	};
+}
+
 /// Typed application-boundary wrapper preserving the extension diagnostic and
 /// its command-specific process status.
 #[derive(Debug, thiserror::Error, Diagnostic)]
@@ -729,15 +737,21 @@ pub struct ExtBundleArgs {
 /// Options for `omp ext publish`.
 #[derive(Clone, Debug, Args)]
 pub struct ExtPublishArgs {
+	/// Scan the wheel for credential-shaped values before publishing.
+	#[arg(long)]
+	pub scan_secrets:  bool,
+	/// Allow publishing even if the scan finds credential-shaped values.
+	#[arg(long)]
+	pub allow_secrets: bool,
 	/// Distribution wheel to publish.
 	#[arg(value_name = "WHEEL")]
-	pub wheel:   Option<PathBuf>,
+	pub wheel:         Option<PathBuf>,
 	/// Request index attestation review.
 	#[arg(long)]
-	pub attest:  bool,
+	pub attest:        bool,
 	/// Validate locally without uploading.
 	#[arg(long)]
-	pub dry_run: bool,
+	pub dry_run:       bool,
 }
 
 /// Options for `omp ext search`.
@@ -932,7 +946,7 @@ pub async fn run(args: ExtArgs) -> miette::Result<()> {
 			}
 		},
 		ExtCommand::Bundle(args) => bundle(&state, args).await,
-		ExtCommand::Publish(args) => publish(args),
+		ExtCommand::Publish(args) => publish(&project, args),
 		ExtCommand::Search(args) => search(&state, args),
 		ExtCommand::Index(args) => index(&state, args),
 		ExtCommand::Where(args) => where_paths(&state, args, json),
@@ -2918,7 +2932,7 @@ fn verify_revocations(state: &StatePaths, extensions: &[&LockedExtension]) -> mi
 	}
 	Ok(())
 }
-fn publish(args: ExtPublishArgs) -> miette::Result<()> {
+fn publish(project: &Path, args: ExtPublishArgs) -> miette::Result<()> {
 	let wheel = args
 		.wheel
 		.ok_or_else(|| miette!("publish validation requires a wheel path"))?;
@@ -2929,6 +2943,33 @@ fn publish(args: ExtPublishArgs) -> miette::Result<()> {
 		return Err(miette!("publish input must be a wheel"));
 	}
 	println!("validated {} ({} bytes)", wheel.display(), metadata.len());
+	if args.scan_secrets || SV_EXT_PUBLISH_SCAN.get(&crate::process_ctx(project)?) {
+		let patterns = omp_secrets::builtins::publish_scan_patterns().into_diagnostic()?;
+		let mut archive =
+			omp_ar::Archive::open_with_format(&wheel, omp_ar::Format::Zip).into_diagnostic()?;
+		let paths: Vec<String> = archive
+			.entries()
+			.filter(|entry| !entry.is_directory())
+			.map(|entry| entry.path().to_owned())
+			.collect();
+		let mut findings = Vec::new();
+		for path in &paths {
+			let bytes = archive.read(path).into_diagnostic()?;
+			let text = String::from_utf8_lossy(&bytes);
+			for finding in omp_secrets::scan::scan_text(&patterns, &text) {
+				findings.push((path, finding));
+			}
+		}
+		println!("files scanned: {}, findings: {}", paths.len(), findings.len());
+		for (path, finding) in &findings {
+			println!("{}:{}: {}", path, finding.line, finding.pattern);
+		}
+		if !findings.is_empty() && !args.allow_secrets {
+			return Err(miette!(
+				"credential-shaped values found; use --allow-secrets to publish anyway"
+			));
+		}
+	}
 	if !args.dry_run {
 		return Err(miette!("publishing requires a configured signed index upload authority"));
 	}
