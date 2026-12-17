@@ -267,8 +267,8 @@ async fn second_child_touching_an_integrated_path_is_refused_not_overwritten() {
 }
 
 /// The unit of refusal is the path, not the hunk: two children that edit
-/// different lines of one file still conflict, because the merge compares a file
-/// by hash and never splices content.
+/// different lines of one file still conflict, because the merge compares a
+/// file by hash and never splices content.
 #[tokio::test]
 async fn second_child_editing_another_hunk_of_an_integrated_file_is_refused() {
 	let root = TempDir::new().expect("workspace");
@@ -298,10 +298,7 @@ async fn second_child_editing_another_hunk_of_an_integrated_file_is_refused() {
 
 	assert_eq!(refused.conflicts.len(), 1, "{:?}", refused.conflicts);
 	assert_eq!(refused.conflicts[0].reason, ConflictReason::PathOverlap as i32);
-	assert_eq!(
-		fs::read(root.path().join("lines.txt")).expect("lines"),
-		b"ONE\ntwo\nthree\n"
-	);
+	assert_eq!(fs::read(root.path().join("lines.txt")).expect("lines"), b"ONE\ntwo\nthree\n");
 }
 
 /// Control: children that touch different paths both integrate. The refusal is
