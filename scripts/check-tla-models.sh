@@ -2,8 +2,11 @@
 # Model-check the ADR 0034 elastic-slots TLA+ specs with TLC built from a pinned
 # upstream commit.
 #
-# TLC runs the `ElasticSlots.cfg`, `ElasticSlotsBridges.cfg` and `ElasticSlotsGeometry.cfg` configurations
-# of docs/adr/0034/ElasticSlots.tla. The jar is built once from the pinned
+# TLC runs the `ElasticSlots.cfg`, `ElasticSlotsBridges.cfg`, `ElasticSlotsGeometry.cfg`,
+# `ElasticSlotsLive.cfg` and `ElasticSlotsLiveResize.cfg` configurations of
+# docs/adr/0034/ElasticSlots.tla. The last two check the live-surface layer (add, settle,
+# replay; ADR 0034 "Live TSP surfaces"); the first three set MaxSurfaceEpochs = 0, which
+# switches that layer off. The jar is built once from the pinned
 # tlaplus/tlaplus commit and cached under target/tla. Any fetch, build, parse,
 # semantic, invariant or property failure exits non-zero, and a run that reports
 # no completed check also fails. Needs a JDK, git and Apache Ant on PATH (all
@@ -88,4 +91,6 @@ run_cfg() {
 run_cfg ElasticSlots.cfg main
 run_cfg ElasticSlotsBridges.cfg bridges
 run_cfg ElasticSlotsGeometry.cfg geometry
+run_cfg ElasticSlotsLive.cfg live
+run_cfg ElasticSlotsLiveResize.cfg liveresize
 echo "check-tla-models: all configurations passed"
