@@ -39,7 +39,7 @@ use url::Url;
 
 use crate::docserver::{
 	Environment, LanguageId,
-	lsp::{LspError, LspServer, LspTransport, LspTransportError},
+	lsp::{LspClosedReason, LspError, LspResponseError, LspServer, LspTransport, LspTransportError},
 	lsp_apply_edit,
 	lsp_binary::{BinaryPlatform, LspBinaryError, resolve_lsp_binary},
 	lsp_registry::{
@@ -202,14 +202,10 @@ pub struct LspProcessConfig {
 impl LspProcessConfig {
 	fn binding_spec(&self) -> Result<LspBindingSpec, LspProcessError> {
 		if self.name.is_empty() {
-			return Err(LspProcessError::InvalidConfig {
-				reason: sf!("binding name must not be empty"),
-			});
+			return Err(LspProcessError::InvalidConfig(LspProcessConfigError::EmptyBindingName));
 		}
 		if self.executable.as_os_str().is_empty() {
-			return Err(LspProcessError::InvalidConfig {
-				reason: sf!("executable must not be empty"),
-			});
+			return Err(LspProcessError::InvalidConfig(LspProcessConfigError::EmptyExecutable));
 		}
 		self.transport.validate()?;
 		let languages = self
@@ -246,6 +242,31 @@ const fn default_readiness_timeout_ms() -> u64 {
 	5_000
 }
 
+/// Why a process binding configuration or spawned child was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum LspProcessConfigError {
+	/// The binding name was empty.
+	#[error("binding name must not be empty")]
+	EmptyBindingName,
+	/// The executable path was empty.
+	#[error("executable must not be empty")]
+	EmptyExecutable,
+	/// The spawned child exposed no standard input pipe.
+	#[error("spawned child has no standard input")]
+	NoStandardInput,
+	/// The spawned child exposed no standard output pipe.
+	#[error("spawned child has no standard output")]
+	NoStandardOutput,
+	/// A configured limit was zero or above its ceiling.
+	#[error("{name} must be between 1 and {maximum}")]
+	LimitOutOfRange {
+		/// The limit's configuration name.
+		name:    &'static str,
+		/// The inclusive ceiling.
+		maximum: usize,
+	},
+}
+
 /// Failure while loading, starting, operating, or stopping a process binding.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -269,11 +290,8 @@ pub enum LspProcessError {
 		source: serde_json::Error,
 	},
 	/// A configured value violates a strict transport or binding invariant.
-	#[error("invalid LSP process configuration: {reason}")]
-	InvalidConfig {
-		/// Validation diagnostic.
-		reason: Str,
-	},
+	#[error("invalid LSP process configuration: {0}")]
+	InvalidConfig(#[source] LspProcessConfigError),
 	/// A configured language identifier was invalid.
 	#[error("invalid LSP language identifier {language}")]
 	InvalidLanguage {
@@ -398,15 +416,11 @@ impl LspProcess {
 		let stdin = child
 			.stdin
 			.take()
-			.ok_or_else(|| LspProcessError::InvalidConfig {
-				reason: sf!("spawned child has no standard input"),
-			})?;
+			.ok_or(LspProcessError::InvalidConfig(LspProcessConfigError::NoStandardInput))?;
 		let stdout = child
 			.stdout
 			.take()
-			.ok_or_else(|| LspProcessError::InvalidConfig {
-				reason: sf!("spawned child has no standard output"),
-			})?;
+			.ok_or(LspProcessError::InvalidConfig(LspProcessConfigError::NoStandardOutput))?;
 		let (binding_tx, binding_rx) = watch::channel(None);
 		let (transport, inbound, reader_task, writer_task) =
 			ProcessTransport::start(stdout, stdin, &config.transport);
@@ -458,9 +472,9 @@ impl LspProcess {
 					.lsp()
 					.remove_binding(binding_id, CancellationToken::new())
 					.await;
-				return Err(LspProcessError::Transport(LspTransportError::Closed {
-					message: sf!("inbound dispatcher stopped during startup"),
-				}));
+				return Err(LspProcessError::Transport(LspTransportError::Closed(
+					LspClosedReason::DispatcherStoppedDuringStartup,
+				)));
 			}
 			if let Err(error) = transport
 				.notify("initialized", Bytes::from_static(b"{}"), cancel.child_token())
@@ -500,7 +514,7 @@ impl LspProcess {
 				shutdown_timeout: Duration::from_millis(config.transport.shutdown_timeout_ms),
 			}),
 			Err(error) => {
-				transport.close("LSP startup failed");
+				transport.close(LspClosedReason::StartupFailed);
 				reader_task.abort();
 				writer_task.abort();
 				inbound_task.abort();
@@ -575,7 +589,7 @@ impl LspProcess {
 		} else {
 			Ok(())
 		};
-		self.transport.close("LSP process stopped");
+		self.transport.close(LspClosedReason::ProcessStopped);
 		self.reader_task.abort();
 		self.writer_task.abort();
 		self.inbound_task.abort();
@@ -586,7 +600,7 @@ impl LspProcess {
 
 impl Drop for LspProcess {
 	fn drop(&mut self) {
-		self.transport.close("LSP process handle dropped");
+		self.transport.close(LspClosedReason::ProcessHandleDropped);
 		self.reader_task.abort();
 		self.writer_task.abort();
 		self.inbound_task.abort();
@@ -702,8 +716,8 @@ impl ProcessTransport {
 		(transport, ChannelReceiver::new(inbound_rx), reader_task, writer_task)
 	}
 
-	fn close(&self, message: &str) {
-		self.fail_all(LspTransportError::Closed { message: Str::new(message) });
+	fn close(&self, reason: LspClosedReason) {
+		self.fail_all(LspTransportError::Closed(reason));
 	}
 
 	fn fail_all(&self, error: LspTransportError) {
@@ -758,9 +772,7 @@ impl ProcessTransport {
 		cancel: CancellationToken,
 	) -> Result<(), LspTransportError> {
 		if payload.len() > self.max_message_bytes {
-			return Err(LspTransportError::InvalidResponse {
-				message: Str::new("outbound JSON-RPC message exceeds configured limit"),
-			});
+			return Err(LspTransportError::InvalidResponse(LspResponseError::OutboundTooLarge));
 		}
 		let closed = self.state.lock().closed.clone();
 		if let Some(error) = closed {
@@ -773,24 +785,24 @@ impl ProcessTransport {
 			() = cancel.cancelled() => return Err(LspTransportError::Cancelled),
 			result = self.writer.send_async(command) => {
 				if result.is_err() {
-					return Err(self.closed_error("LSP writer stopped"));
+					return Err(self.closed_error(LspClosedReason::WriterStopped));
 				}
 			},
 		}
 		tokio::select! {
 			biased;
 			() = cancel.cancelled() => Err(LspTransportError::Cancelled),
-			result = written_rx => result.unwrap_or_else(|_| Err(self.closed_error("LSP writer stopped"))),
+			result = written_rx => result.unwrap_or_else(|_| Err(self.closed_error(LspClosedReason::WriterStopped))),
 		}
 	}
 
-	fn closed_error(&self, fallback: &'static str) -> LspTransportError {
+	fn closed_error(&self, fallback: LspClosedReason) -> LspTransportError {
 		self
 			.state
 			.lock()
 			.closed
 			.clone()
-			.unwrap_or_else(|| LspTransportError::Closed { message: sf!(fallback) })
+			.unwrap_or(LspTransportError::Closed(fallback))
 	}
 
 	fn serialize_bounded(&self, value: &impl Serialize) -> Result<Bytes, LspTransportError> {
@@ -801,9 +813,7 @@ impl ProcessTransport {
 		};
 		if let Err(error) = serde_json::to_writer(&mut output, value) {
 			return Err(if output.exceeded {
-				LspTransportError::InvalidResponse {
-					message: sf!("outbound JSON-RPC message exceeds configured limit"),
-				}
+				LspTransportError::InvalidResponse(LspResponseError::OutboundTooLarge)
 			} else {
 				invalid_response(error)
 			});
@@ -844,14 +854,12 @@ impl LspTransport for ProcessTransport {
 		let permit = tokio::select! {
 			biased;
 			() = cancel.cancelled() => return Err(LspTransportError::Cancelled),
-			permit = self.pending_slots.clone().acquire_owned() => permit.map_err(|_| self.closed_error("LSP transport closed"))?,
+			permit = self.pending_slots.clone().acquire_owned() => permit.map_err(|_| self.closed_error(LspClosedReason::TransportClosed))?,
 		};
 		let id = self
 			.next_id
 			.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-			.map_err(|_| LspTransportError::Closed {
-				message: sf!("LSP request identifier space exhausted"),
-			})?;
+			.map_err(|_| LspTransportError::Closed(LspClosedReason::RequestIdsExhausted))?;
 		let payload = self.serialize_bounded(&RequestEnvelope {
 			jsonrpc: JSON_RPC_VERSION,
 			id,
@@ -877,7 +885,7 @@ impl LspTransport for ProcessTransport {
 		}
 		tokio::select! {
 			biased;
-			response = response_rx => response.unwrap_or_else(|_| Err(self.closed_error("LSP response channel closed"))),
+			response = response_rx => response.unwrap_or_else(|_| Err(self.closed_error(LspClosedReason::ResponseChannelClosed))),
 			() = cancel.cancelled() => {
 				let pending = self.state.lock().pending.remove(&id);
 				self.send_cancel(id, pending.map(|pending| pending._permit));
@@ -1021,9 +1029,7 @@ async fn reader_loop<R>(
 			Ok(payload) => payload,
 			Err(source) => {
 				transport.fail_all(match source {
-					LspFrameError::Eof => {
-						LspTransportError::Closed { message: sf!("LSP standard output reached EOF") }
-					},
+					LspFrameError::Eof => LspTransportError::Closed(LspClosedReason::StdoutEof),
 					source => LspTransportError::Frame { source: Arc::new(source) },
 				});
 				break;
@@ -1040,9 +1046,7 @@ async fn reader_loop<R>(
 			.get("jsonrpc")
 			.and_then(|version| serde_json::from_str::<String>(version.get()).ok());
 		if version.as_deref() != Some(JSON_RPC_VERSION) {
-			transport.fail_all(LspTransportError::InvalidResponse {
-				message: sf!("JSON-RPC message must declare version 2.0"),
-			});
+			transport.fail_all(LspTransportError::InvalidResponse(LspResponseError::MissingVersion));
 			break;
 		}
 		if let Some(method) = fields.get("method") {
@@ -1085,13 +1089,13 @@ async fn reader_loop<R>(
 				.await
 				.is_err()
 			{
-				transport.close("LSP inbound dispatcher stopped");
+				transport.close(LspClosedReason::InboundDispatcherStopped);
 				break;
 			}
 			continue;
 		}
 		let Some(id) = fields.get("id") else {
-			transport.close("JSON-RPC message has neither method nor response id");
+			transport.close(LspClosedReason::MessageWithoutMethodOrId);
 			break;
 		};
 		let id = match serde_json::from_str::<u64>(id.get()) {
@@ -1111,9 +1115,8 @@ async fn reader_loop<R>(
 				},
 			},
 			_ => {
-				transport.fail_all(LspTransportError::InvalidResponse {
-					message: sf!("response must contain exactly one of result or error"),
-				});
+				transport
+					.fail_all(LspTransportError::InvalidResponse(LspResponseError::AmbiguousOutcome));
 				break;
 			},
 		};
@@ -1276,15 +1279,11 @@ fn parse_rpc_error(error: &RawValue) -> Result<LspTransportError, LspTransportEr
 	let fields = parse_fields(error.get().as_bytes())?;
 	let code = fields
 		.get("code")
-		.ok_or_else(|| LspTransportError::InvalidResponse {
-			message: sf!("JSON-RPC error is missing code"),
-		})
+		.ok_or(LspTransportError::InvalidResponse(LspResponseError::ErrorMissingCode))
 		.and_then(|code| serde_json::from_str::<i32>(code.get()).map_err(invalid_response))?;
 	let message = fields
 		.get("message")
-		.ok_or_else(|| LspTransportError::InvalidResponse {
-			message: sf!("JSON-RPC error is missing message"),
-		})
+		.ok_or(LspTransportError::InvalidResponse(LspResponseError::ErrorMissingMessage))
 		.and_then(|message| {
 			serde_json::from_str::<String>(message.get()).map_err(invalid_response)
 		})?;
@@ -1302,11 +1301,12 @@ fn invalid_response(source: serde_json::Error) -> LspTransportError {
 	LspTransportError::InvalidJson { source: Arc::new(source) }
 }
 
-fn validate_limit(name: &str, value: usize, maximum: usize) -> Result<(), LspProcessError> {
+fn validate_limit(name: &'static str, value: usize, maximum: usize) -> Result<(), LspProcessError> {
 	if value == 0 || value > maximum {
-		return Err(LspProcessError::InvalidConfig {
-			reason: sf!("{name} must be between 1 and {maximum}"),
-		});
+		return Err(LspProcessError::InvalidConfig(LspProcessConfigError::LimitOutOfRange {
+			name,
+			maximum,
+		}));
 	}
 	Ok(())
 }
@@ -1366,11 +1366,11 @@ fn initialize_params(
 
 fn extract_capabilities(result: &[u8]) -> Result<Bytes, LspProcessError> {
 	let fields = parse_fields(result)?;
-	let capabilities = fields.get("capabilities").ok_or_else(|| {
-		LspProcessError::Transport(LspTransportError::InvalidResponse {
-			message: sf!("initialize result is missing capabilities"),
-		})
-	})?;
+	let capabilities = fields
+		.get("capabilities")
+		.ok_or(LspProcessError::Transport(LspTransportError::InvalidResponse(
+			LspResponseError::MissingCapabilities,
+		)))?;
 	Ok(Bytes::copy_from_slice(capabilities.get().as_bytes()))
 }
 
@@ -1433,7 +1433,7 @@ fn spawn_inbound_dispatch(
 					break message;
 				}
 				if deferred.len() == deferred_limit {
-					transport.close("pre-initialize notification queue is full");
+					transport.close(LspClosedReason::PreInitializeQueueFull);
 					return;
 				}
 				let next = if deferred.is_empty() {
@@ -1675,7 +1675,7 @@ mod tests {
 			request.await.expect("request task"),
 			Bytes::from_static(b"{ \"answer\" : [1, 2] }")
 		);
-		transport.close("test complete");
+		transport.close(LspClosedReason::ProcessStopped);
 		reader.abort();
 		writer.abort();
 	}
@@ -1710,7 +1710,7 @@ mod tests {
 		let params = parse_fields(fields.get("params").expect("params").get().as_bytes())
 			.expect("cancel params");
 		assert_eq!(params.get("id").expect("cancel id").get(), id);
-		transport.close("test complete");
+		transport.close(LspClosedReason::ProcessStopped);
 		reader.abort();
 		writer.abort();
 	}
@@ -1767,7 +1767,7 @@ mod tests {
 			second.await.expect("second request task"),
 			Err(LspTransportError::Closed { .. })
 		));
-		transport.close("test complete");
+		transport.close(LspClosedReason::ProcessStopped);
 		reader.abort();
 		writer.abort();
 	}

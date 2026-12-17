@@ -7,7 +7,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_core::{Str, sf};
+use omp_core::Str;
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -68,9 +68,7 @@ impl DapAdapterSpec {
 		let name = name.as_ref();
 		let command = command.as_ref();
 		if name.is_empty() || command.is_empty() {
-			return Err(DapAdapterError::InvalidSpec(sf!(
-				"adapter name and command must be non-empty",
-			)));
+			return Err(DapAdapterError::InvalidSpec(DapAdapterSpecError::EmptyNameOrCommand));
 		}
 		Ok(Self {
 			name: Str::new(name),
@@ -178,12 +176,20 @@ pub enum LaunchAdapterSelection {
 	NoMatch,
 }
 
+/// Why an adapter declaration was rejected.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum DapAdapterSpecError {
+	/// The adapter name or launch command was empty.
+	#[error("adapter name and command must be non-empty")]
+	EmptyNameOrCommand,
+}
+
 /// Registry mutation or selection failure.
 #[derive(Clone, Debug, Error)]
 pub enum DapAdapterError {
 	/// A declaration is incomplete or inconsistent.
 	#[error("invalid DAP adapter: {0}")]
-	InvalidSpec(Str),
+	InvalidSpec(#[source] DapAdapterSpecError),
 	/// Another declaration already owns the name.
 	#[error("DAP adapter {name:?} is already installed")]
 	Duplicate {

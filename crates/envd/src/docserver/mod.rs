@@ -70,10 +70,10 @@ pub use actor::{
 	ReadBody, ReadResult, ReadSelection,
 };
 pub use dap_adapter::{
-	DapAdapterError, DapAdapterId, DapAdapterInfo, DapAdapterRegistry, DapAdapterSpec, DapTransport,
-	LaunchAdapterSelection,
+	DapAdapterError, DapAdapterId, DapAdapterInfo, DapAdapterRegistry, DapAdapterSpec,
+	DapAdapterSpecError, DapTransport, LaunchAdapterSelection,
 };
-pub use dap_protocol::{DapInbound, DapProtocol, DapProtocolError, SpawnedDap};
+pub use dap_protocol::{DapFrameError, DapInbound, DapProtocol, DapProtocolError, SpawnedDap};
 pub use dap_session::{
 	DapAction, DapApprovalTier, DapReverseRequestHandler, DapSession, DapSessionError,
 	DapSessionRegistry, DapSessionState, DapStopSnapshot,
@@ -92,8 +92,8 @@ pub use fs::{
 };
 pub use lsp_apply_edit::ApplyWorkspaceEditError;
 pub use lsp_process::{
-	InboundDispatch, LspPostResponse, LspProcess, LspProcessConfig, LspProcessError,
-	LspProcessSelectorConfig, LspTransportSettings, load_lsp_process_configs,
+	InboundDispatch, LspPostResponse, LspProcess, LspProcessConfig, LspProcessConfigError,
+	LspProcessError, LspProcessSelectorConfig, LspTransportSettings, load_lsp_process_configs,
 };
 pub use lsp_supervisor::{
 	LspServerState, LspServerStatusView, NativeLspOptions, NativeLspSupervisor,
