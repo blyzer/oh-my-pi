@@ -66,6 +66,16 @@ pub enum Error {
 	/// A configured embedding model is not supported by the worker.
 	#[error("embedding model is unsupported")]
 	UnsupportedEmbeddingModel,
+	/// `llm_mode = local-memory-model` names an on-device generator that does
+	/// not exist.
+	///
+	/// Refused at settings normalization; it is never resolved to a hosted model
+	/// (ADR 0023 rule 4).
+	#[error(
+		"memory llm_mode `local-memory-model` is unavailable: no on-device memory generator exists \
+		 and it is not routed to a hosted model"
+	)]
+	LocalMemoryModelUnavailable,
 	/// Recall projection exceeded its explicit byte or token bound.
 	#[error("memory projection exceeds its bounded output limit")]
 	ProjectionTooLarge,

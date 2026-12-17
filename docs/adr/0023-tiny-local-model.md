@@ -97,3 +97,9 @@ Slice D5-1 of the council's 0023-D5 decision (option A: subagent description) ad
 - Not proven end to end: the unit tests drive `describe_assignment` and the driver's `begin`/`settle` seam with fake backends. No test runs `run_child` itself, which needs a composed kernel and an isolated worktree, or shows the label on a rendered card.
 
 Verified 2026-12-17 on BuildBuddy with `remote-plain-test`: `omp-ai` 1430 passed and 1 skipped at `18747ac5a0`; `omp-driver` 1086 passed and 1 skipped at `0c162661b0`. The commit between them changes only `omp-ai` test code.
+||||||| parent of 07dba3a03f (feat(memory): refuse the local-memory-model llm mode (ADR 0023))
+
+
+## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation): memory chores use the `memory` role
+
+Memory extraction and memory reflection run on the dedicated `memory` role, a sibling chore role under rules 2 to 4 with the same `commit` → `smol` fallback. They do not run on `tiny`. In the Decision's list of `tiny` chores, "memory extraction" now reads "memory extraction (on the `memory` role)". `MemoryLlmMode::LocalMemoryModel` names an on-device generator that does not exist. Until ADR 0023's future in-process generator lands, a config that selects it is refused with a typed error at settings normalization, never resolved to a hosted model (rule 4). Finding recorded: extraction jobs are enqueued but no production `ExtractionLane` drains them.
