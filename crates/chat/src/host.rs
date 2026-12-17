@@ -1660,6 +1660,7 @@ impl Presenter {
 			component:   Box::new(welcome),
 			description: None,
 			stream:      None,
+			forms:       None,
 		}
 	}
 
@@ -6551,6 +6552,7 @@ pub fn render_surface(
 		)),
 		description: None,
 		stream:      None,
+		forms:       None,
 	};
 	let cards = CardRegistry::standard();
 	let transcript = crate::transcript::Local::default();
@@ -6559,7 +6561,10 @@ pub fn render_surface(
 	blocks.extend(project(&replica, &cards, ui, &options));
 	let mut mirror = vec![welcome()];
 	mirror.extend(project(&replica, &cards, ui, &options));
-	let projection = Projection::new(size, RESIZE_POLICY, ui, blocks, mirror, Duration::ZERO);
+	let mut projection = Projection::new(size, RESIZE_POLICY, ui, blocks, mirror, Duration::ZERO);
+	// Row pressure contracts the cards (ADR 0034 D9a) but never retires: the
+	// headless surface has no scrollback to retire into, so every block stays.
+	projection.contract(composer.frame().size().height, size.height);
 	projection.document(composer.frame(), size)
 }
 

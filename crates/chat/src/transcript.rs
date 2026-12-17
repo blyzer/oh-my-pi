@@ -22,12 +22,15 @@ use omp_tui::{
 	Frame, Size, Ui, UiContext,
 	anim::FRAME,
 	components::{Col, Spacer, SpeedGauge},
-	slots::{BlockId, Mode, ResizePolicy, STREAM_ID, Slots},
+	slots::{
+		BlockId, Claim, Geometry, Mode, Painted, ResizePolicy, STREAM_ID, Slots, allocate_geometry,
+	},
 };
+use smallvec::SmallVec;
 
 use crate::{
 	notices::update::UpdateAvailable,
-	project::{BlockKind, BlockView, RenderedBlock},
+	project::{BlockKind, BlockView, Forms, RenderedBlock},
 	status_line::StatusLine,
 };
 
@@ -316,30 +319,185 @@ pub(crate) struct Projection {
 	pub(crate) blocks: Vec<Mounted>,
 	ctx:               UiContext,
 	width:             u16,
+	/// Presentation clock of the latest open or tick: where a contracted tree
+	/// mounted by [`Self::contract`] starts.
+	now:               Duration,
 }
 
+/// How much of a block that changes in place the live document paints (ADR
+/// 0034 D9a). The slot ledger always holds the full card; the form only picks
+/// which mirror tree the document blits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Form {
+	/// The settled card, spacer row included.
+	Full,
+	/// Two rows: a title/status line and the newest output line.
+	Compact,
+	/// One row: a quiet status line.
+	Pulse,
+}
+
+/// The mirror trees of a block's compact and pulse forms. They are mounted at
+/// the first contraction. A [`Ui`] is large and most blocks never contract, so
+/// [`Mounted`] holds the pair behind one pointer instead of inline.
+struct Contracted {
+	compact: Ui,
+	pulse:   Ui,
+}
+
+/// One block of the live document: its slot, the mirror tree of the settled
+/// card and, for a block that changes in place, the contracted forms row
+/// pressure may paint instead.
 pub(crate) struct Mounted {
 	pub(crate) view:    BlockView,
 	pub(crate) id:      BlockId,
 	ui:                 Ui,
+	/// Compact and pulse components awaiting the first contraction. `None` once
+	/// mounted, and for a block that keeps its rows.
+	forms:              Option<Forms>,
+	/// The compact and pulse trees, mounted from `forms`.
+	contracted:         Option<Box<Contracted>>,
+	/// What the document paints: [`Form::Full`] unless pressure contracted the
+	/// block.
+	form:               Form,
 	pub(crate) retired: bool,
 	/// Streamed text bound to the component's [`Slots::STREAM_ID`] child.
 	stream:             Option<Str>,
 }
 
 impl Mounted {
-	/// Rows the block still paints in the live document: an append-only head
-	/// hides the stable prefix already streamed into native scrollback.
-	fn live_rows(&self, slots: &Slots) -> u16 {
+	/// The form the live document paints this block in.
+	#[cfg(test)]
+	pub(crate) const fn form(&self) -> Form {
+		self.form
+	}
+
+	/// Whether the block gives rows back under pressure: only a block that
+	/// changes in place carries contracted forms (owner decision Q2).
+	const fn contracts(&self) -> bool {
+		self.forms.is_some() || self.contracted.is_some()
+	}
+
+	/// The mirror tree of the current form.
+	fn shown(&self) -> &Ui {
+		match (self.form, self.contracted.as_deref()) {
+			(Form::Compact, Some(contracted)) => &contracted.compact,
+			(Form::Pulse, Some(contracted)) => &contracted.pulse,
+			_ => &self.ui,
+		}
+	}
+
+	/// The frame the document blits for the current form.
+	fn frame(&self) -> &Frame {
+		self.shown().frame()
+	}
+
+	/// Rows of the settled card still live: an append-only head hides the
+	/// stable prefix already streamed into native scrollback.
+	fn full_rows(&self, slots: &Slots) -> u16 {
 		let rows = self.ui.frame().size().height;
 		let emitted = u16::try_from(slots.emitted(self.id)).unwrap_or(u16::MAX);
 		rows.saturating_sub(emitted)
+	}
+
+	/// Rows the block paints in the live document now. A contracted form has
+	/// no hidden prefix: only a block that changes in place contracts.
+	fn live_rows(&self, slots: &Slots) -> u16 {
+		match self.form {
+			Form::Full => self.full_rows(slots),
+			Form::Compact | Form::Pulse => self.frame().size().height,
+		}
+	}
+
+	/// This block's claim on the live rows: its settled height.
+	fn claim(&self, slots: &Slots) -> Claim {
+		Claim { rows: usize::from(self.full_rows(slots)), contracts: self.contracts() }
+	}
+
+	/// Paints `form` from now on, mounting the contracted trees on first use.
+	fn set_form(&mut self, form: Form, width: u16, ctx: &UiContext, now: Duration) {
+		if form != Form::Full {
+			self.mount(width, ctx, now);
+		}
+		self.form = form;
+	}
+
+	/// Mounts the compact and pulse trees from the pending forms; a no-op once
+	/// mounted or for a block without forms.
+	fn mount(&mut self, width: u16, ctx: &UiContext, now: Duration) {
+		let Some(forms) = self.forms.take() else {
+			return;
+		};
+		let mut compact = Ui::from_root(forms.compact, width, ctx.clone());
+		compact.tick(now);
+		let mut pulse = Ui::from_root(forms.pulse, width, ctx.clone());
+		pulse.tick(now);
+		self.contracted = Some(Box::new(Contracted { compact, pulse }));
+	}
+
+	/// Replaces the contracted forms after the full tree changed. A block
+	/// painted contracted re-mounts at once, so no frame shows rows of the old
+	/// content; one that no longer has forms goes back to the full card.
+	fn reform(&mut self, forms: Option<Forms>, width: u16, ctx: &UiContext, now: Duration) {
+		self.contracted = None;
+		if forms.is_none() {
+			self.form = Form::Full;
+		}
+		self.forms = forms;
+		if self.form != Form::Full {
+			self.mount(width, ctx, now);
+		}
+	}
+
+	fn resize(&mut self, width: u16) {
+		self.ui.resize(width);
+		if let Some(contracted) = self.contracted.as_deref_mut() {
+			contracted.compact.resize(width);
+			contracted.pulse.resize(width);
+		}
+	}
+
+	fn set_context(&mut self, ctx: &UiContext) {
+		self.ui.set_context(ctx.clone());
+		if let Some(contracted) = self.contracted.as_deref_mut() {
+			contracted.compact.set_context(ctx.clone());
+			contracted.pulse.set_context(ctx.clone());
+		}
+	}
+
+	/// Advances every mounted tree to `now`; reports a repaint only of the tree
+	/// the document paints.
+	fn tick(&mut self, now: Duration) -> bool {
+		let full = self.ui.tick(now);
+		let Some(contracted) = self.contracted.as_deref_mut() else {
+			return full;
+		};
+		let compact = contracted.compact.tick(now);
+		let pulse = contracted.pulse.tick(now);
+		match self.form {
+			Form::Full => full,
+			Form::Compact => compact,
+			Form::Pulse => pulse,
+		}
 	}
 
 	fn shape_matches(&self, next: &BlockView) -> bool {
 		self.view.kind == next.kind
 			&& self.view.mode == next.mode
 			&& self.view.finalized == next.finalized
+	}
+}
+
+/// The form a block paints given its claim and what the allocation left it:
+/// the settled card when it fits whole, else the compact or pulse form the
+/// allocated rows read as.
+const fn form_for(claim: Claim, painted: Painted) -> Form {
+	if painted.rows >= claim.rows {
+		return Form::Full;
+	}
+	match painted.geometry {
+		Geometry::Compact => Form::Compact,
+		_ => Form::Pulse,
 	}
 }
 
@@ -365,6 +523,7 @@ impl Projection {
 			blocks: Vec::with_capacity(blocks.len()),
 			ctx: ctx.clone(),
 			width: size.width,
+			now,
 		};
 		for (block, twin) in blocks.into_iter().zip(mirror) {
 			let mounted = projection.open(block, twin, now);
@@ -374,6 +533,7 @@ impl Projection {
 	}
 
 	fn open(&mut self, block: RenderedBlock, twin: RenderedBlock, now: Duration) -> Mounted {
+		self.now = now;
 		let id = match (block.view.mode, &block.stream) {
 			(Mode::AppendOnly, Some(text)) => {
 				let id = self
@@ -390,7 +550,19 @@ impl Projection {
 		};
 		let mut ui = Ui::from_root(spaced(twin.component), self.width, self.ctx.clone());
 		ui.tick(now);
-		Mounted { view: block.view, id, ui, retired: false, stream: block.stream }
+		// Only a block that changes in place contracts. The ledger keeps the full
+		// card, so only the mirror's forms are retained.
+		let forms = twin.forms.filter(|_| block.view.mode == Mode::Mutable);
+		Mounted {
+			view: block.view,
+			id,
+			ui,
+			forms,
+			contracted: None,
+			form: Form::Full,
+			retired: false,
+			stream: block.stream,
+		}
 	}
 
 	/// Atomically restyles every retained live surface with a new ambient
@@ -404,7 +576,7 @@ impl Projection {
 		self.ctx = ctx.clone();
 		self.slots.set_context(ctx.clone());
 		for mounted in &mut self.blocks {
-			mounted.ui.set_context(ctx.clone());
+			mounted.set_context(ctx);
 		}
 		true
 	}
@@ -538,7 +710,9 @@ impl Projection {
 				}
 			},
 		}
+		let forms = twin.forms.filter(|_| next.view.mode == Mode::Mutable);
 		mounted.ui = Ui::from_root(spaced(twin.component), self.width, self.ctx.clone());
+		mounted.reform(forms, self.width, &self.ctx, now);
 		mounted.ui.tick(now);
 		mounted.stream = next.stream;
 		mounted.view = next.view;
@@ -571,7 +745,7 @@ impl Projection {
 		self.width = size.width;
 		self.slots.resize(size.width, size.height);
 		for mounted in &mut self.blocks {
-			mounted.ui.resize(size.width);
+			mounted.resize(size.width);
 		}
 	}
 
@@ -588,24 +762,58 @@ impl Projection {
 
 	/// Retires the oldest finished blocks into native scrollback until the
 	/// live document fits the terminal (the row-pressure rule of ADR 0034).
+	///
+	/// Rows are given up in this order. Blocks that change in place contract
+	/// first (full card, compact, pulse, oldest first), so a finished card keeps
+	/// its settled height while there is room and fixed rows (user, assistant,
+	/// notice) are never traded away. Only when the fixed rows plus one pulse
+	/// row per contracting block still overflow does the oldest finalized block
+	/// retire; fixed rows overflowing alone is the full-height rule this
+	/// subsumes. An unfinished block at the head stalls retirement. The ledger
+	/// keeps every card at full height, so history never receives a contracted
+	/// form.
 	pub(crate) fn retire_under_pressure(&mut self, chrome_rows: u16, height: u16) {
-		let budget = u32::from(height);
-		let mut live_rows = self.live_rows().saturating_add(u32::from(chrome_rows));
-		for index in 0..self.blocks.len() {
-			if live_rows <= budget {
+		let budget = usize::from(height.saturating_sub(chrome_rows));
+		while self.contract_to(budget) > budget {
+			let Some(head) = self.blocks.iter().position(|mounted| !mounted.retired) else {
+				break;
+			};
+			if !self.blocks[head].view.finalized {
 				break;
 			}
-			if self.blocks[index].retired {
-				continue;
-			}
-			if !self.blocks[index].view.finalized {
-				break;
-			}
-			let rows = self.blocks[index].live_rows(&self.slots);
-			self.slots.finalize(self.blocks[index].id);
-			self.blocks[index].retired = true;
-			live_rows = live_rows.saturating_sub(u32::from(rows));
+			self.slots.finalize(self.blocks[head].id);
+			self.blocks[head].retired = true;
 		}
+	}
+
+	/// Paints blocks that change in place at the form `height` rows leave them
+	/// below `chrome_rows` of chrome, retiring nothing: the contraction half of
+	/// [`Self::retire_under_pressure`], for the headless surface.
+	pub(crate) fn contract(&mut self, chrome_rows: u16, height: u16) {
+		self.contract_to(usize::from(height.saturating_sub(chrome_rows)));
+	}
+
+	/// Divides `budget` live rows among the live blocks ([`allocate_geometry`])
+	/// and sets each block's form. Returns the rows the blocks then hold, which
+	/// exceeds `budget` only when every contracting block is already a pulse.
+	fn contract_to(&mut self, budget: usize) -> usize {
+		let claims = self
+			.live()
+			.map(|mounted| mounted.claim(&self.slots))
+			.collect::<SmallVec<Claim, 16>>();
+		let painted = allocate_geometry(budget, &claims);
+		let mut held = 0;
+		for ((mounted, claim), painted) in self
+			.blocks
+			.iter_mut()
+			.filter(|mounted| !mounted.retired)
+			.zip(&claims)
+			.zip(painted)
+		{
+			held += painted.rows;
+			mounted.set_form(form_for(*claim, painted), self.width, &self.ctx, self.now);
+		}
+		held
 	}
 
 	/// First row of the composer inside the document [`Self::document`]
@@ -627,7 +835,7 @@ impl Projection {
 		if content_rows <= available {
 			let mut y = 0_u16;
 			for mounted in self.live() {
-				let frame = mounted.ui.frame();
+				let frame = mounted.frame();
 				let rows = mounted.live_rows(&self.slots);
 				let skip = frame.size().height - rows;
 				document.blit(frame, skip, rows, 0, y);
@@ -642,7 +850,7 @@ impl Projection {
 			if bottom == 0 {
 				break;
 			}
-			let frame = mounted.ui.frame();
+			let frame = mounted.frame();
 			let rows = mounted.live_rows(&self.slots);
 			let skip = frame.size().height - rows;
 			if rows <= bottom {
@@ -662,15 +870,16 @@ impl Projection {
 	pub(crate) fn next_wake(&self) -> Option<Duration> {
 		self
 			.live()
-			.filter_map(|mounted| mounted.ui.next_wake())
+			.filter_map(|mounted| mounted.shown().next_wake())
 			.min()
 	}
 
 	/// Advances every live tree and the ledger's streaming heads to `now`.
 	pub(crate) fn tick(&mut self, now: Duration) -> bool {
+		self.now = now;
 		let mut changed = false;
 		for mounted in self.blocks.iter_mut().filter(|mounted| !mounted.retired) {
-			changed |= mounted.ui.tick(now);
+			changed |= mounted.tick(now);
 		}
 		changed |= self.slots.tick(now);
 		changed
@@ -699,6 +908,7 @@ mod tests {
 			component:   text.into_component(),
 			description: None,
 			stream:      None,
+			forms:       None,
 		}
 	}
 
@@ -1062,6 +1272,7 @@ mod tests {
 					component:   Str::new(text.as_str()).into_component(),
 					description: None,
 					stream:      None,
+					forms:       None,
 				}));
 				out
 			};
@@ -1213,6 +1424,7 @@ mod tests {
 						.into_component(),
 					description: None,
 					stream:      None,
+					forms:       None,
 				})
 				.collect::<Vec<_>>()
 		};
@@ -1453,6 +1665,7 @@ mod tests {
 			component:   component.into_component(),
 			description: None,
 			stream:      Some(Str::new(text)),
+			forms:       None,
 		}
 	}
 
