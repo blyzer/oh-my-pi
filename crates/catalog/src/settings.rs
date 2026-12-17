@@ -18,6 +18,7 @@ use crate::{
 	capability::{ProviderFamily, ServiceTier, TierAudience},
 	id::WireModelId,
 	provider::TransportKind,
+	selection::selector_chain_valid,
 	thinking::{ThinkingEffort, ThinkingPolicy},
 };
 
@@ -1056,7 +1057,7 @@ const fn invalid(reason: &'static str) -> Result<(), Str> {
 fn validate_roles(_: &Ctx, value: &Kv) -> Result<(), Str> {
 	if roles_from_kv(value.clone())
 		.iter()
-		.all(|(role, selector)| !role.trim().is_empty() && !selector.trim().is_empty())
+		.all(|(role, selector)| !role.trim().is_empty() && selector_chain_valid(selector.as_str()))
 		&& value.iter().all(|(_, value)| value.as_str().is_some())
 	{
 		Ok(())
