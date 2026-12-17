@@ -619,9 +619,7 @@ impl EvalChild {
 				.await
 				.map_err(ProcessError::Io)?;
 			if !external_python_version_supported(&version.stdout, &version.stderr) {
-				return Err(ProcessError::Protocol(Str::new_static(
-					"external Python 3.10 or newer is required by the eval runner",
-				)));
+				return Err(ProcessError::Protocol(EvalChildProtocolError::ExternalPythonRequired));
 			}
 			let runner = stage_external_runner()?;
 			let mut command = command_for(interpreter);
@@ -667,11 +665,11 @@ impl EvalChild {
 		let stdin = child
 			.stdin
 			.take()
-			.ok_or_else(|| ProcessError::Protocol(sf!("eval child stdin unavailable")))?;
+			.ok_or_else(|| ProcessError::Protocol(EvalChildProtocolError::StdinUnavailable))?;
 		let stdout = child
 			.stdout
 			.take()
-			.ok_or_else(|| ProcessError::Protocol(sf!("eval child stdout unavailable")))?;
+			.ok_or_else(|| ProcessError::Protocol(EvalChildProtocolError::StdoutUnavailable))?;
 		let (stdin, stdout) =
 			(Box::new(stdin) as ProtocolOutput, BufReader::new(Box::new(stdout) as ProtocolInput));
 		let mut process = Self {
@@ -706,13 +704,13 @@ impl EvalChild {
 		}
 		let result = match ready {
 			Ok(Ok(Some(ChildFrame::Ready))) => Ok(process),
-			Ok(Ok(Some(ChildFrame::Fatal { message }))) => Err(ProcessError::Protocol(message)),
+			Ok(Ok(Some(ChildFrame::Fatal { message }))) => Err(ProcessError::Protocol(EvalChildProtocolError::ChildFatal { fault: message })),
 			Ok(Ok(Some(_))) => {
-				Err(ProcessError::Protocol(sf!("eval child did not send Ready as its first frame",)))
+				Err(ProcessError::Protocol(EvalChildProtocolError::MissingReady))
 			},
 			Ok(Ok(None)) => Err(ProcessError::Exited),
 			Ok(Err(error)) => Err(error),
-			Err(_) => Err(ProcessError::Protocol(sf!("eval child startup timed out"))),
+			Err(_) => Err(ProcessError::Protocol(EvalChildProtocolError::StartupTimedOut)),
 		};
 		if let Err(error) = &result {
 			tracing::warn!(%error, "eval child handshake failed");
@@ -1618,7 +1616,7 @@ pub async fn run_eval_child_entry() -> Result<(), ProcessError> {
 				interrupt_grace.parse::<OmpDuration>()?,
 			),
 			Some(_) => {
-				return Err(ProcessError::Protocol(sf!("Init must be the first eval child frame",)));
+				return Err(ProcessError::Protocol(EvalChildProtocolError::InitNotFirst));
 			},
 			None => return Ok(()),
 		};
@@ -1768,7 +1766,7 @@ pub async fn run_eval_child_entry() -> Result<(), ProcessError> {
 				child_host.cancelled_run.store(run_id, Ordering::Release);
 			},
 			Some(ParentFrame::Cancel { .. }) => {
-				return Err(ProcessError::Protocol(sf!("stale eval cell cancellation frame")));
+				return Err(ProcessError::Protocol(EvalChildProtocolError::StaleCellCancellation));
 			},
 			Some(ParentFrame::BridgeProgress { run_id, request_id, event })
 				if run_id == child_host.active_run.load(Ordering::Acquire) =>
@@ -1776,7 +1774,7 @@ pub async fn run_eval_child_entry() -> Result<(), ProcessError> {
 				child_host.progress(request_id, event);
 			},
 			Some(ParentFrame::BridgeProgress { .. }) => {
-				return Err(ProcessError::Protocol(sf!("stale eval bridge progress frame")));
+				return Err(ProcessError::Protocol(EvalChildProtocolError::StaleBridgeProgress));
 			},
 			Some(ParentFrame::BridgeResponse { request_id, value, error }) => {
 				let result = match (value, error) {
@@ -1787,7 +1785,7 @@ pub async fn run_eval_child_entry() -> Result<(), ProcessError> {
 				child_host.resolve(request_id, result);
 			},
 			Some(ParentFrame::Init { .. }) => {
-				return Err(ProcessError::Protocol(sf!("duplicate eval child Init frame")));
+				return Err(ProcessError::Protocol(EvalChildProtocolError::DuplicateInit));
 			},
 			Some(ParentFrame::Exit) => break,
 			None => {
@@ -1799,6 +1797,50 @@ pub async fn run_eval_child_entry() -> Result<(), ProcessError> {
 	writer.abort();
 	let _ = writer.await;
 	Ok(())
+}
+
+/// Why the eval child protocol sequence was violated.
+#[derive(Debug, thiserror::Error)]
+pub enum EvalChildProtocolError {
+	/// The runner interpreter was older than the required Python.
+	#[error("external Python 3.10 or newer is required by the eval runner")]
+	ExternalPythonRequired,
+	/// The child's stdin pipe was unavailable during startup.
+	#[error("eval child stdin unavailable")]
+	StdinUnavailable,
+	/// The child's stdout pipe was unavailable during startup.
+	#[error("eval child stdout unavailable")]
+	StdoutUnavailable,
+	/// The child reported a fatal startup error.
+	#[error("{fault}")]
+	ChildFatal {
+		/// Fatal text reported by the child.
+		fault: Str,
+	},
+	/// The child's first frame was not the expected Ready frame.
+	#[error("eval child did not send Ready as its first frame")]
+	MissingReady,
+	/// The child did not complete its startup handshake in time.
+	#[error("eval child startup timed out")]
+	StartupTimedOut,
+	/// A frame arrived before the child's Init frame.
+	#[error("Init must be the first eval child frame")]
+	InitNotFirst,
+	/// A second Init frame arrived after the first.
+	#[error("duplicate eval child Init frame")]
+	DuplicateInit,
+	/// A bridge progress frame arrived for a stale invocation.
+	#[error("stale eval bridge progress frame")]
+	StaleBridgeProgress,
+	/// A cell cancellation frame arrived for a stale invocation.
+	#[error("stale eval cell cancellation frame")]
+	StaleCellCancellation,
+	/// An NDJSON frame was not terminated before the stream ended.
+	#[error("unterminated NDJSON frame")]
+	UnterminatedNdjsonFrame,
+	/// An NDJSON frame carried no payload.
+	#[error("empty NDJSON frame")]
+	EmptyNdjsonFrame,
 }
 
 /// Eval child startup, framing, bridge, or embedded-runtime failure.
@@ -1815,7 +1857,7 @@ pub enum ProcessError {
 	Json(#[from] serde_json::Error),
 	/// Parent and child violated the expected protocol sequence.
 	#[error("eval child protocol violation: {0}")]
-	Protocol(Str),
+	Protocol(#[source] EvalChildProtocolError),
 	/// Init did not name the process that actually owns the child.
 	#[error("eval child parent identity is invalid")]
 	InvalidParentIdentity,
@@ -2007,7 +2049,7 @@ async fn read_frame<R: AsyncBufRead + Unpin + Send, T: DeserializeOwned>(
 			if encoded.is_empty() {
 				return Ok(None);
 			}
-			return Err(ProcessError::Protocol(sf!("unterminated NDJSON frame")));
+			return Err(ProcessError::Protocol(EvalChildProtocolError::UnterminatedNdjsonFrame));
 		}
 		let newline = available.iter().position(|byte| *byte == b'\n');
 		let take = newline.map_or(available.len(), |index| index + 1);
@@ -2026,7 +2068,7 @@ async fn read_frame<R: AsyncBufRead + Unpin + Send, T: DeserializeOwned>(
 		encoded.pop();
 	}
 	if encoded.is_empty() {
-		return Err(ProcessError::Protocol(sf!("empty NDJSON frame")));
+		return Err(ProcessError::Protocol(EvalChildProtocolError::EmptyNdjsonFrame));
 	}
 	serde_json::from_slice(&encoded)
 		.map(Some)

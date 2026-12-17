@@ -120,7 +120,7 @@ pub enum WorkspaceOperationError {
 	OutsideRoot,
 	/// A snapshot identifier or manifest was malformed.
 	#[error("invalid workspace generation: {0}")]
-	InvalidGeneration(Str),
+	InvalidGeneration(#[source] WorkspaceGenerationError),
 	/// The requested worktree does not exist.
 	#[error("worktree {name:?} was not found")]
 	WorktreeNotFound {
@@ -136,10 +136,10 @@ pub enum WorkspaceOperationError {
 
 	/// A worktree registry record was malformed.
 	#[error("invalid worktree registry record: {0}")]
-	InvalidWorktreeRecord(Str),
+	InvalidWorktreeRecord(#[source] serde_json::Error),
 	/// A durable workspace snapshot record was malformed.
 	#[error("invalid workspace snapshot record: {0}")]
-	InvalidSnapshotRecord(Str),
+	InvalidSnapshotRecord(#[source] WorkspaceSnapshotRecordError),
 	/// Isolation baseline sizing failed before snapshot capture.
 	#[error(transparent)]
 	IsolationPreflight(#[from] IsolationBaselinePreflightError),
@@ -173,18 +173,110 @@ pub enum WorkspaceOperationError {
 	CredentialRules(#[source] SecretRuleError),
 }
 
-impl WorkspaceOperationError {
-	/// Creates a worktree-record error, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn invalid_worktree_record(cause: impl std::fmt::Display) -> Self {
-		Self::InvalidWorktreeRecord(sf!("{cause}"))
-	}
+/// Why a workspace generation identifier, manifest, or snapshot record was
+/// malformed.
+#[derive(Debug, Error)]
+pub enum WorkspaceGenerationError {
+	/// The manifest exceeded its byte bound.
+	#[error("manifest exceeds size bound")]
+	ManifestTooLarge,
+	/// The manifest magic did not match the snapshot format.
+	#[error("manifest magic mismatch")]
+	ManifestMagicMismatch,
+	/// The declared prefix count exceeded the remaining manifest bytes.
+	#[error("manifest prefix count exceeds remaining bytes")]
+	ManifestPrefixCountOverflow,
+	/// A manifest prefix was not in canonical relative form.
+	#[error("manifest prefix is not canonical")]
+	ManifestPrefixNotCanonical,
+	/// Manifest prefixes were not strictly sorted.
+	#[error("manifest prefixes are not strictly sorted")]
+	ManifestPrefixesUnsorted,
+	/// A manifest entry path was not in canonical relative form.
+	#[error("manifest path is not canonical")]
+	ManifestPathNotCanonical,
+	/// A manifest file mode carried bits outside the permission mask.
+	#[error("manifest mode is invalid")]
+	ManifestModeInvalid,
+	/// A manifest symlink target was empty.
+	#[error("manifest link target is empty")]
+	ManifestLinkTargetEmpty,
+	/// A manifest symlink target contained a NUL byte.
+	#[error("manifest link target contains NUL")]
+	ManifestLinkTargetNul,
+	/// A manifest entry kind byte was unknown.
+	#[error("manifest entry kind is unknown")]
+	ManifestEntryKindUnknown,
+	/// A manifest entry had another entry beneath it.
+	#[error("manifest entry has another entry beneath it")]
+	ManifestEntryBeneath,
+	/// Two manifest entries named the same path.
+	#[error("duplicate manifest path")]
+	DuplicateManifestPath,
+	/// A manifest length field exceeded its bound.
+	#[error("manifest field exceeds bound")]
+	ManifestFieldTooLarge,
+	/// A manifest path field exceeded its bound.
+	#[error("manifest path exceeds bound")]
+	ManifestPathTooLong,
+	/// A manifest path field was not UTF-8.
+	#[error("manifest path is not UTF-8")]
+	ManifestPathNotUtf8,
+	/// A snapshot identifier was not a manifest hash.
+	#[error("invalid manifest hash")]
+	InvalidManifestHash,
+	/// The manifest blob was absent or exceeded the size bound.
+	#[error("manifest is missing or exceeds the size bound")]
+	ManifestMissingOrTooLarge,
+	/// A manifest referenced a file blob that was not stored.
+	#[error("file blob is missing")]
+	FileBlobMissing,
+	/// Another workspace transition was already in progress.
+	#[error("workspace transition is already in progress")]
+	TransitionInProgress,
+	/// Document authority did not report an uncontested workspace lease.
+	#[error("document authority omitted an uncontested workspace lease")]
+	MissingWorkspaceLease,
+	/// Copy-on-write creation ran without the live workspace generation.
+	#[error("copy-on-write creation requires the live workspace generation")]
+	CopyOnWriteRequiresGeneration,
+	/// Removal was refused while the worktree had unmerged changes.
+	#[error("worktree has unmerged changes")]
+	WorktreeUnmergedChanges,
+	/// A snapshot belonged to a different workspace root.
+	#[error("snapshot is not owned by the current workspace root")]
+	SnapshotForeignRoot,
+	/// Restore paths did not intersect the captured snapshot scope.
+	#[error("restore paths do not intersect the captured snapshot scope")]
+	RestoreOutsideScope,
+	/// The caller's expected generation did not match the current one.
+	#[error("expected generation {expected_generation}, current generation {current_generation}")]
+	GenerationMismatch {
+		/// Generation the caller expected.
+		expected_generation: u64,
+		/// Generation the workspace actually holds.
+		current_generation: u64,
+	},
+	/// Manifest bytes could not be read.
+	#[error(transparent)]
+	Io(#[from] io::Error),
+}
 
-	/// Creates a snapshot-record error, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn invalid_snapshot_record(cause: impl std::fmt::Display) -> Self {
-		Self::InvalidSnapshotRecord(sf!("{cause}"))
-	}
+/// Why a durable workspace snapshot record was malformed.
+#[derive(Debug, Error)]
+pub enum WorkspaceSnapshotRecordError {
+	/// The record was not valid JSON.
+	#[error(transparent)]
+	Json(#[from] serde_json::Error),
+	/// The snapshot id was not a content hash.
+	#[error("snapshot id is not a content hash")]
+	IdNotContentHash,
+	/// The snapshot identity or metadata fields were inconsistent.
+	#[error("snapshot identity or metadata is invalid")]
+	IdentityInvalid,
+}
+
+impl WorkspaceOperationError {
 }
 
 /// Result of merging an isolated worktree without invoking a VCS subprocess.
@@ -585,9 +677,7 @@ impl WorkspaceOperations {
 	) -> Result<pb::WorkspaceSnapshot, WorkspaceOperationError> {
 		self.ensure_wire_revision(request.wire_revision)?;
 		let _transition = self.inner.transition.try_lock().map_err(|_| {
-			WorkspaceOperationError::InvalidGeneration(sf!(
-				"workspace transition is already in progress",
-			))
+			WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::TransitionInProgress)
 		})?;
 		let snapshot = self.snapshot_at(self.inner.workspace.root(), &request.paths, cancel)?;
 		self.publish_snapshot(snapshot, request.label.clone(), request.expected_generation, false)
@@ -692,7 +782,7 @@ impl WorkspaceOperations {
 				restored.conflicts.push(workspace_conflict(
 					Str::from("."),
 					pb::ConflictReason::GenerationChanged,
-					Some(detail),
+					Some(Str::from(detail.to_string())),
 				));
 				return Ok(restored);
 			},
@@ -700,9 +790,7 @@ impl WorkspaceOperations {
 		};
 		restored.to_generation = reserved.generation;
 		let Some(workspace_lease) = workspace_lease else {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"document authority omitted an uncontested workspace lease",
-			)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::MissingWorkspaceLease));
 		};
 		if cancel.is_cancelled() {
 			return Err(WorkspaceError::Cancelled.into());
@@ -767,9 +855,7 @@ impl WorkspaceOperations {
 			.as_deref()
 			.is_some_and(|base| base != snapshot.snapshot_id)
 		{
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"copy-on-write creation requires the live workspace generation",
-			)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::CopyOnWriteRequiresGeneration));
 		}
 		let id = Str::from(format!("{}-{}", request.name, Ulid::generate()));
 		let root = self.inner.worktree_root.join(id.as_str());
@@ -784,7 +870,7 @@ impl WorkspaceOperations {
 			request.owner_pid
 		};
 		let owner = serde_json::to_vec(&IsolationOwner { pid: owner_pid, id: id.as_str() })
-			.map_err(WorkspaceOperationError::invalid_worktree_record)?;
+			.map_err(WorkspaceOperationError::InvalidWorktreeRecord)?;
 		fs::write(root.join(ISOLATION_OWNER_FILE), owner)?;
 		let view_root = view::open_root(&root)?;
 		let tree = self.load_tree(&snapshot.snapshot_id)?;
@@ -855,9 +941,7 @@ impl WorkspaceOperations {
 			let current = self.load_manifest(&current.snapshot_id)?;
 			let base = self.load_manifest(record.base.as_str())?;
 			if !current.same_tree(&base) {
-				return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-					"worktree has unmerged changes",
-				)));
+				return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::WorktreeUnmergedChanges));
 			}
 		}
 		fs::remove_dir_all(&record.root)?;
@@ -1011,9 +1095,7 @@ impl WorkspaceOperations {
 			return Ok((conflicts, Vec::new()));
 		}
 		let Some(workspace_lease) = workspace_lease else {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"document authority omitted an uncontested workspace lease",
-			)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::MissingWorkspaceLease));
 		};
 		before_apply();
 		let applied = self.apply_plan(plan, parent, &mut leases, cancel).await?;
@@ -1269,9 +1351,7 @@ impl WorkspaceOperations {
 		}) {
 			Ok(())
 		} else {
-			Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"snapshot is not owned by the current workspace root",
-			)))
+			Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::SnapshotForeignRoot))
 		}
 	}
 
@@ -1289,9 +1369,10 @@ impl WorkspaceOperations {
 			.find(|candidate| candidate.root_uri == snapshot.root_uri);
 		let current_generation = previous.map_or(0, |candidate| candidate.generation);
 		if expected_generation != 0 && expected_generation != current_generation {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"expected generation {expected_generation}, current generation {current_generation}",
-			)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::GenerationMismatch {
+				expected_generation,
+				current_generation,
+			}));
 		}
 		snapshot.generation = if previous.is_none() {
 			1
@@ -1320,7 +1401,9 @@ impl WorkspaceOperations {
 	) -> Result<(), WorkspaceOperationError> {
 		let durable = DurableSnapshotRecord::from_snapshot(snapshot);
 		let bytes =
-			serde_json::to_vec(&durable).map_err(WorkspaceOperationError::invalid_snapshot_record)?;
+			serde_json::to_vec(&durable).map_err(|error| {
+				WorkspaceOperationError::InvalidSnapshotRecord(error.into())
+			})?;
 		let path = self
 			.inner
 			.worktree_root
@@ -1384,12 +1467,10 @@ impl WorkspaceOperations {
 	fn load_tree(&self, snapshot_id: &str) -> Result<Tree, WorkspaceOperationError> {
 		let hash = hex::decode(snapshot_id)
 			.into_array::<32>()
-			.map_err(|_| WorkspaceOperationError::InvalidGeneration(sf!("invalid manifest hash")))?;
+			.map_err(|_| WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::InvalidManifestHash))?;
 		let stat = self.inner.blobs.stat(&hash)?;
 		if !stat.present || stat.size > MAX_MANIFEST_BYTES {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"manifest is missing or exceeds the size bound",
-			)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestMissingOrTooLarge));
 		}
 		let bytes = self.inner.blobs.get(BlobId { hash, size: stat.size })?;
 		parse_tree(&bytes)
@@ -1553,7 +1634,7 @@ impl WorkspaceOperations {
 	fn read_entry_blob(&self, entry: &ManifestEntry) -> Result<Bytes, WorkspaceOperationError> {
 		let stat = self.inner.blobs.stat(&entry.hash)?;
 		if !stat.present {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!("file blob is missing",)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::FileBlobMissing));
 		}
 		Ok(self
 			.inner
@@ -1612,7 +1693,7 @@ impl WorkspaceOperations {
 			source_root: self.inner.workspace.root().to_path_buf(),
 		};
 		let bytes =
-			serde_json::to_vec(&durable).map_err(WorkspaceOperationError::invalid_worktree_record)?;
+			serde_json::to_vec(&durable).map_err(WorkspaceOperationError::InvalidWorktreeRecord)?;
 		let path = self.record_path(record.id.as_str());
 		let temporary = path.with_extension(format!("json.{}.tmp", Ulid::generate()));
 		fs::write(&temporary, bytes)?;
@@ -1866,7 +1947,7 @@ impl DurableSnapshotRecord {
 			.into_array::<32>()
 			.map_err(|_| {
 				WorkspaceOperationError::InvalidSnapshotRecord(
-					sf!("snapshot id is not a content hash",),
+					WorkspaceSnapshotRecordError::IdNotContentHash,
 				)
 			})?;
 		if self.version != 1
@@ -1878,9 +1959,9 @@ impl DurableSnapshotRecord {
 			|| self.root_uri.is_empty()
 			|| self.generation == 0
 		{
-			return Err(WorkspaceOperationError::InvalidSnapshotRecord(sf!(
-				"snapshot identity or metadata is invalid",
-			)));
+			return Err(WorkspaceOperationError::InvalidSnapshotRecord(
+				WorkspaceSnapshotRecordError::IdentityInvalid,
+			));
 		}
 		Ok(pb::WorkspaceSnapshot {
 			snapshot_id:        self.snapshot_id,
@@ -1914,7 +1995,9 @@ fn load_snapshot_records(
 		}
 		let bytes = fs::read(entry.path())?;
 		let durable: DurableSnapshotRecord = serde_json::from_slice(&bytes)
-			.map_err(WorkspaceOperationError::invalid_snapshot_record)?;
+			.map_err(|error| {
+				WorkspaceOperationError::InvalidSnapshotRecord(error.into())
+			})?;
 		snapshots.push((entry.file_name(), durable.into_snapshot()?));
 	}
 	snapshots.sort_by(|(left_name, left), (right_name, right)| {
@@ -1997,9 +2080,7 @@ fn restrict_manifest(
 		prefixes.sort_unstable();
 		prefixes.dedup();
 		if prefixes.is_empty() {
-			return Err(WorkspaceOperationError::InvalidGeneration(sf!(
-				"restore paths do not intersect the captured snapshot scope",
-			)));
+			return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::RestoreOutsideScope));
 		}
 	}
 	manifest
@@ -2091,21 +2172,21 @@ fn read_u32(reader: &mut impl Read) -> Result<u32, WorkspaceOperationError> {
 fn read_string(reader: &mut impl Read) -> Result<String, WorkspaceOperationError> {
 	let length = read_u32(reader)? as usize;
 	if length > MAX_MANIFEST_BYTES as usize {
-		return Err(WorkspaceOperationError::InvalidGeneration(sf!("manifest path exceeds bound",)));
+		return Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPathTooLong));
 	}
 	let mut bytes = vec![0_u8; length];
 	reader.read_exact(&mut bytes).map_err(invalid_manifest)?;
 	String::from_utf8(bytes)
-		.map_err(|_| WorkspaceOperationError::InvalidGeneration(sf!("manifest path is not UTF-8")))
+		.map_err(|_| WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestPathNotUtf8))
 }
 
 fn invalid_manifest(error: io::Error) -> WorkspaceOperationError {
-	WorkspaceOperationError::InvalidGeneration(Str::from(error.to_string()))
+	WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::Io(error))
 }
 
 const fn check_manifest_bound(bytes: u64) -> Result<(), WorkspaceOperationError> {
 	if bytes > MAX_MANIFEST_BYTES {
-		Err(WorkspaceOperationError::InvalidGeneration(sf!("manifest exceeds size bound",)))
+		Err(WorkspaceOperationError::InvalidGeneration(WorkspaceGenerationError::ManifestTooLarge))
 	} else {
 		Ok(())
 	}
