@@ -506,3 +506,18 @@ fn read_card_compiles_once_and_instantiates_many_times() {
 			.as_str()
 	);
 }
+
+#[test]
+fn standalone_block_lines_vanish_and_their_bodies_keep_the_tag_column() {
+	let source = "<box>\n   {#if on}\n      <hr title=\"x\"/>\n   {/if}\n   <text>end</text>\n</box>";
+	let out = expand(source, &json!({ "on": true }));
+	assert_eq!(out, "<box>\n   <hr title=\"x\"/>\n   <text>end</text>\n</box>");
+	let off = expand(source, &json!({ "on": false }));
+	assert_eq!(off, "<box>\n   <text>end</text>\n</box>");
+}
+
+#[test]
+fn inline_blocks_keep_their_surrounding_whitespace() {
+	let out = expand("<text>a {#if on}b{/if} c</text>", &json!({ "on": true }));
+	assert_eq!(out, "<text>a b c</text>");
+}

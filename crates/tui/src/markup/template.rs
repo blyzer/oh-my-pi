@@ -362,24 +362,32 @@ enum Opener {
 }
 
 struct Frame {
-	opener:    Opener,
+	opener:     Opener,
 	/// Byte offset of the opening tag.
-	at:        usize,
+	at:         usize,
 	/// The body kind at the opening tag, which every branch must end in.
-	entry:     Body,
-	then:      Vec<Node>,
-	otherwise: Vec<Node>,
-	in_else:   bool,
+	entry:      Body,
+	then:       Vec<Node>,
+	otherwise:  Vec<Node>,
+	in_else:    bool,
+	/// Columns of indentation the block's tag line had, when the tag stood
+	/// alone on its line; `None` for an inline block, which is not dedented.
+	tag_indent: Option<usize>,
+	/// Extra indentation of the body over the tag, taken from the first body
+	/// line; removed from every body line so nesting does not deepen the TML.
+	extra:      Option<usize>,
 }
 
 struct Compiler<'s> {
-	src:    &'s str,
-	pos:    usize,
-	body:   Body,
+	src:        &'s str,
+	pos:        usize,
+	body:       Body,
 	/// Literal text not yet pushed as a node.
-	text:   String,
-	frames: Vec<Frame>,
-	root:   Vec<Node>,
+	text:       String,
+	/// Indentation of the block tag just trimmed as a standalone line.
+	standalone: Option<usize>,
+	frames:     Vec<Frame>,
+	root:       Vec<Node>,
 }
 
 impl<'s> Compiler<'s> {
@@ -389,6 +397,7 @@ impl<'s> Compiler<'s> {
 			pos: 0,
 			body: Body::Markup,
 			text: String::new(),
+			standalone: None,
 			frames: Vec::new(),
 			root: Vec::new(),
 		}
@@ -399,10 +408,10 @@ impl<'s> Compiler<'s> {
 		while self.pos < src.len() {
 			let rest = &src[self.pos..];
 			let Some(offset) = rest.find(['{', '<']) else {
-				self.text.push_str(rest);
+				self.push_literal(rest);
 				break;
 			};
-			self.text.push_str(&rest[..offset]);
+			self.push_literal(&rest[..offset]);
 			self.pos += offset;
 			if src[self.pos..].starts_with('{') {
 				self.brace()?;
@@ -433,6 +442,50 @@ impl<'s> Compiler<'s> {
 		}
 	}
 
+	/// Appends literal source text. In markup, a line inside standalone block
+	/// tags loses the indentation those blocks add, so a body line sits at the
+	/// column its tag line had: markup nested four columns deeper would
+	/// otherwise read as an indented code block. Raw and Markdown text, and
+	/// text outside a standalone block, are appended unchanged.
+	fn push_literal(&mut self, chunk: &str) {
+		if self.body != Body::Markup || !self.frames.iter().any(|frame| frame.tag_indent.is_some()) {
+			self.text.push_str(chunk);
+			return;
+		}
+		let at_line_start =
+			|text: &str, src_before: bool| text.is_empty() && src_before || text.ends_with('\n');
+		let before = self.src[..self.pos].ends_with('\n') || self.pos == 0;
+		let last = chunk.matches('\n').count();
+		for (index, line) in chunk.split('\n').enumerate() {
+			if index > 0 {
+				self.text.push('\n');
+			}
+			let line_start = if index == 0 {
+				at_line_start(&self.text, before)
+			} else {
+				true
+			};
+			// A whole blank line keeps its text; the last piece is the
+			// indentation before a tag and is dedented like any line.
+			if !line_start || (line.trim().is_empty() && index < last) {
+				self.text.push_str(line);
+				continue;
+			}
+			let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+			let mut remove = 0;
+			for frame in &mut self.frames {
+				let Some(tag) = frame.tag_indent else {
+					continue;
+				};
+				let extra = *frame
+					.extra
+					.get_or_insert_with(|| indent.saturating_sub(tag));
+				remove += extra;
+			}
+			self.text.push_str(&line[indent.min(remove)..]);
+		}
+	}
+
 	/// A `{` outside a tag: an escape, a block tag, a render, or an
 	/// interpolation.
 	fn brace(&mut self) -> Result<(), TemplateError> {
@@ -448,6 +501,10 @@ impl<'s> Compiler<'s> {
 		let end = brace_end(rest).ok_or(malformed)?;
 		let inner = &rest[1..end];
 		self.pos = at + end + 1;
+		self.standalone = None;
+		if is_block_tag(inner) {
+			self.trim_standalone_line(at);
+		}
 		match inner {
 			":else" => self.otherwise(at),
 			"/if" => self.close(at, false),
@@ -472,6 +529,40 @@ impl<'s> Compiler<'s> {
 				}
 			},
 		}
+	}
+
+	/// A block tag alone on its source line takes the whole line with it: the
+	/// indentation before it and the line break after it. Without this, every
+	/// `{#if}` / `{/if}` line leaves a blank line in the TML, and a blank line
+	/// followed by markup indented four columns reads as an indented code
+	/// block. Only markup bodies are trimmed; raw and Markdown text is kept.
+	fn trim_standalone_line(&mut self, at: usize) {
+		if self.body != Body::Markup {
+			return;
+		}
+		let line_start = self.src[..at].rfind('\n').map_or(0, |index| index + 1);
+		if !self.src[line_start..at]
+			.chars()
+			.all(|ch| ch == ' ' || ch == '\t')
+		{
+			return;
+		}
+		let after = &self.src[self.pos..];
+		let trailing = after.len() - after.trim_start_matches([' ', '\t']).len();
+		let rest = &after[trailing..];
+		let newline = if rest.starts_with("\r\n") {
+			2
+		} else if rest.starts_with('\n') {
+			1
+		} else if rest.is_empty() {
+			0
+		} else {
+			return;
+		};
+		let keep = self.text.trim_end_matches([' ', '\t']).len();
+		self.text.truncate(keep);
+		self.pos += trailing + newline;
+		self.standalone = Some(at - line_start);
 	}
 
 	fn interp(&mut self, at: usize, path: Path) -> Result<(), TemplateError> {
@@ -499,6 +590,8 @@ impl<'s> Compiler<'s> {
 			then: Vec::new(),
 			otherwise: Vec::new(),
 			in_else: false,
+			tag_indent: self.standalone,
+			extra: None,
 		});
 		Ok(())
 	}
@@ -955,6 +1048,14 @@ fn truthy(bound: Option<Bound<'_>>) -> bool {
 			Value::Object(_) => true,
 		},
 	}
+}
+
+/// Whether a brace tag is a block delimiter (`{#if}`, `{:else}`, `{/if}`,
+/// `{#each}`, `{/each}`).
+fn is_block_tag(inner: &str) -> bool {
+	matches!(inner, ":else" | "/if" | "/each")
+		|| keyword(inner, "#if").is_some()
+		|| keyword(inner, "#each").is_some()
 }
 
 /// A scalar's JSON text, for comparing with a literal.
