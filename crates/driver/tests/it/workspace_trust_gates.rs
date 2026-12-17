@@ -702,3 +702,6 @@ async fn consult_child_is_read_only_and_never_opens_the_source_for_write() {
 
 #[cfg(test)]
 mod probe_copy;
+
+#[cfg(test)]
+mod eval_bridge_owner;
