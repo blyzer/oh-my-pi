@@ -2,7 +2,11 @@
 
 use omp_tui::{
 	Size,
-	slots::{BlockId, BlockState, Delivered, Geometry, Mode, ResizePolicy, Slots},
+	components::Pre,
+	slots::{
+		BlockId, BlockState, Claim, Delivered, Geometry, Mode, ResizePolicy, Slots,
+		allocate_geometry, geometry_for,
+	},
 };
 use proptest::prelude::*;
 
@@ -101,6 +105,78 @@ const fn rank(geometry: Geometry) -> u8 {
 		Geometry::Pulse => 1,
 		Geometry::Hidden => 0,
 	}
+}
+
+fn claims_of(spec: &[(usize, bool)]) -> Vec<Claim> {
+	spec
+		.iter()
+		.map(|&(rows, contracts)| Claim { rows, contracts })
+		.collect()
+}
+
+proptest! {
+	 /// The host's allocation and the S2 query read one newest-first ladder: for blocks of at most
+	 /// three rows that fit the window, `allocate_geometry` equals `Slots::geometry`.
+	 #[test]
+	 fn allocation_agrees_with_the_slots_geometry_query(
+		  budget in 1_u16..12,
+		  rows in prop::collection::vec(1_usize..=3, 1..12),
+	 ) {
+		  prop_assume!(rows.len() <= usize::from(budget));
+		  let mut slots = Slots::new(20, budget, ResizePolicy::Rebuild);
+		  let ids = rows
+				.iter()
+				.map(|&count| {
+					 let id = slots.open(Mode::Mutable);
+					 slots.set(id, Pre::new().text(vec!["x"; count].join("\n")));
+					 id
+				})
+				.collect::<Vec<_>>();
+		  let spec = rows.iter().map(|&rows| (rows, true)).collect::<Vec<_>>();
+		  let painted = allocate_geometry(usize::from(budget), &claims_of(&spec));
+		  for (id, painted) in ids.iter().zip(&painted) {
+				prop_assert_eq!(slots.geometry(*id), painted.geometry);
+		  }
+	 }
+
+	 /// Mirrors `ContractionAtPressureRise`: tightening the budget or admitting a newer block never
+	 /// makes any block more detailed; painted heights respect their claims, never mismatch
+	 /// `geometry_for`, and fit the budget whenever all-pulse fits.
+	 #[test]
+	 fn allocation_only_contracts_as_pressure_rises(
+		  budget in 0_usize..40,
+		  spec in prop::collection::vec((0_usize..9, any::<bool>()), 0..10),
+		  newer in (0_usize..9, any::<bool>()),
+		  shrink in 1_usize..8,
+	 ) {
+		  let claims = claims_of(&spec);
+		  let base = allocate_geometry(budget, &claims);
+		  prop_assert_eq!(base.len(), claims.len());
+		  for (claim, painted) in claims.iter().zip(&base) {
+				prop_assert!(painted.rows <= claim.rows);
+				prop_assert_eq!(painted.geometry, geometry_for(painted.rows));
+				if claim.contracts {
+					 prop_assert!(painted.rows >= claim.rows.min(1));
+				} else {
+					 prop_assert_eq!(painted.rows, claim.rows);
+				}
+		  }
+		  let fixed: usize = claims.iter().filter(|c| !c.contracts).map(|c| c.rows).sum();
+		  let floor: usize = claims.iter().filter(|c| c.contracts).map(|c| c.rows.min(1)).sum();
+		  if fixed + floor <= budget {
+				prop_assert!(base.iter().map(|painted| painted.rows).sum::<usize>() <= budget);
+		  }
+		  let tighter = allocate_geometry(budget.saturating_sub(shrink), &claims);
+		  for (before, after) in base.iter().zip(&tighter) {
+				prop_assert!(after.rows <= before.rows, "a smaller budget made a block taller");
+		  }
+		  let mut more = spec.clone();
+		  more.push(newer);
+		  let grown = allocate_geometry(budget, &claims_of(&more));
+		  for (before, after) in base.iter().zip(&grown) {
+				prop_assert!(after.rows <= before.rows, "a newer block made an older one taller");
+		  }
+	 }
 }
 
 proptest! {
