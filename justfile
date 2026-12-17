@@ -279,6 +279,7 @@ ci-p9-p10-linux:
         --test p9_agent_settled \
         --test p9_hook_data_authority \
         --test p9_continuation_grants \
+        --test p9_eval_bridge_owner \
         --test p10_lift_idempotence \
         --test p11_collab_spectator \
         --test p14_session_attach
@@ -494,6 +495,7 @@ e2e-p9:
         --test p9_agent_settled \
         --test p9_hook_data_authority \
         --test p9_continuation_grants \
+        --test p9_eval_bridge_owner \
         --test p9_extension_isolation \
         --test p9_hot_reload_devices \
         --test p9_credential_placement \
