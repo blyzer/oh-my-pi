@@ -1,11 +1,12 @@
 //! Invocation-owned parameter cursors and audited direct-filesystem CONTROL.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, io, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use omp_core::{InvocationPhase, LifecyclePhase, Str, sf};
+use omp_core::{InvocationPhase, LifecyclePhase, Str};
 use omp_proto::toolhost::v1;
+use omp_tool::{CommitError, Interrupt, InterruptWaitError, ParamError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -119,7 +120,7 @@ pub struct ParameterPullRequest {
 pub struct ParameterPullResult(pub Value);
 
 /// Parameter cursor rejection.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Debug, Error)]
 pub enum ParameterAuthorityError {
 	/// Connection identity or generation changed.
 	#[error("parameter authority belongs to a stale connection generation")]
@@ -135,10 +136,74 @@ pub enum ParameterAuthorityError {
 	Backpressure,
 	/// Request arguments are malformed.
 	#[error("parameter cursor request is malformed: {0}")]
-	Invalid(Str),
+	Invalid(#[source] ParameterRequestError),
 	/// Invocation feed closed or refused the cursor request.
 	#[error("parameter cursor source failed: {0}")]
-	Source(Str),
+	Source(#[source] ParameterSourceError),
+}
+
+/// Why a parameter cursor request was rejected as malformed.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum ParameterRequestError {
+	/// The request omitted its invocation identity.
+	#[error("invocation_id is required")]
+	MissingInvocationId,
+	/// A string-array argument held a non-string element.
+	#[error("{name} must contain strings")]
+	NotStrings {
+		/// Argument that held the offending element.
+		name: &'static str,
+	},
+	/// A cursor path part was neither a string nor a non-negative integer.
+	#[error("path parts must be strings or non-negative integers")]
+	PathPart,
+	/// The cursor path exceeded the supported depth.
+	#[error("parameter path exceeds 128 levels")]
+	PathTooDeep,
+	/// The pull offset did not fit the platform index type.
+	#[error("parameter offset is too large")]
+	OffsetTooLarge,
+	/// The pull mode named no supported mode.
+	#[error("unknown parameter pull mode")]
+	UnknownPullMode,
+	/// An array step carried no index.
+	#[error("array_next requires index")]
+	ArrayIndexRequired,
+	/// An object step targeted a path that is not a complete object.
+	#[error("object_next path is not an object")]
+	NotAnObject,
+	/// An object step index did not fit the platform index type.
+	#[error("object index is too large")]
+	ObjectIndexTooLarge,
+}
+
+/// Why the invocation feed refused or failed one parameter cursor request.
+#[derive(Debug, Error)]
+pub enum ParameterSourceError {
+	/// A parameter cursor is already registered for the invocation.
+	#[error("invocation parameter cursor is already registered")]
+	AlreadyRegistered,
+	/// No live parameter cursor exists for the invocation.
+	#[error("live invocation argument cursor was not found")]
+	CursorMissing,
+	/// The caller cancelled the pull before it completed.
+	#[error("parameter pull cancelled")]
+	Cancelled,
+	/// An interrupt ended an interruptible pull.
+	#[error("parameter pull interrupted: {}: {}", .0.class, .0.reason)]
+	Interrupted(Interrupt),
+	/// The argument stream rejected or abandoned the pull.
+	#[error(transparent)]
+	Pull(#[from] ParamError),
+	/// The effect gate failed before committed arguments were available.
+	#[error(transparent)]
+	Commit(#[from] CommitError),
+	/// Waiting for the next interrupt failed.
+	#[error(transparent)]
+	Wait(#[from] InterruptWaitError),
+	/// A complete pulled value did not deserialize into JSON.
+	#[error(transparent)]
+	Value(#[from] serde::de::value::Error),
 }
 
 impl ParameterAuthorityError {
@@ -206,7 +271,7 @@ impl ParameterControlOwner {
 			.and_then(Value::as_str)
 			.filter(|value| !value.is_empty())
 			.ok_or_else(|| {
-				ParameterAuthorityError::Invalid(Str::new_static("invocation_id is required"))
+				ParameterAuthorityError::Invalid(ParameterRequestError::MissingInvocationId)
 			})?;
 		if requested != invocation.invocation {
 			return Err(ParameterAuthorityError::WrongInvocation);
@@ -232,9 +297,7 @@ impl ParameterControlOwner {
 				.flatten()
 				.map(|value| {
 					value.as_str().map(Str::from).ok_or_else(|| {
-						ParameterAuthorityError::Invalid(Str::from(format!(
-							"{name} must contain strings"
-						)))
+						ParameterAuthorityError::Invalid(ParameterRequestError::NotStrings { name })
 					})
 				})
 				.collect()
@@ -250,16 +313,12 @@ impl ParameterControlOwner {
 				} else if let Some(index) = part.as_u64() {
 					Ok(ParameterPathPart::Index(index))
 				} else {
-					Err(ParameterAuthorityError::Invalid(Str::new_static(
-						"path parts must be strings or non-negative integers",
-					)))
+					Err(ParameterAuthorityError::Invalid(ParameterRequestError::PathPart))
 				}
 			})
 			.collect::<Result<Vec<_>, _>>()?;
 		if path.len() > 128 {
-			return Err(ParameterAuthorityError::Invalid(Str::new_static(
-				"parameter path exceeds 128 levels",
-			)));
+			return Err(ParameterAuthorityError::Invalid(ParameterRequestError::PathTooDeep));
 		}
 		Ok(ParameterPullRequest {
 			invocation_id,
@@ -434,7 +493,7 @@ pub enum DirectFilesystemOutput {
 }
 
 /// Direct-filesystem execution or audit failure.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Debug, Error)]
 pub enum DirectFilesystemAuthorityError {
 	/// Connection identity or generation changed.
 	#[error("direct-filesystem authority belongs to a stale connection generation")]
@@ -450,22 +509,53 @@ pub enum DirectFilesystemAuthorityError {
 	Grant,
 	/// Request is malformed.
 	#[error("direct-filesystem request is malformed: {0}")]
-	Invalid(Str),
+	Invalid(#[source] DirectFilesystemRequestError),
 	/// Journal append failed before execution.
 	#[error("direct-filesystem audit append failed: {0}")]
-	Audit(Str),
+	Audit(#[source] io::Error),
 	/// The explicitly privileged filesystem executor failed.
 	#[error("direct-filesystem execution failed: {0}")]
-	Execute(Str),
+	Execute(#[source] DirectFilesystemExecuteError),
+}
+
+/// Why a direct-filesystem request was rejected as malformed.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum DirectFilesystemRequestError {
+	/// The data argument was not a bytes value.
+	#[error("data must be bytes")]
+	DataNotBytes,
+	/// The data argument was not valid base64.
+	#[error("data has invalid base64")]
+	DataBase64,
+	/// The operation is not a supported direct-filesystem operation.
+	#[error("unsupported operation")]
+	UnsupportedOperation,
+	/// The path was not absolute.
+	#[error("path must be absolute")]
+	RelativePath,
+	/// The write payload exceeded the request ceiling.
+	#[error("payload exceeds 1 MiB")]
+	PayloadTooLarge,
+}
+
+/// Why the privileged filesystem executor failed.
+#[derive(Debug, Error)]
+pub enum DirectFilesystemExecuteError {
+	/// The caller cancelled the request before it completed.
+	#[error("direct-filesystem request cancelled")]
+	Cancelled,
+	/// A file read exceeded the response ceiling.
+	#[error("file exceeds 1 MiB response ceiling")]
+	FileTooLarge,
+	/// A directory listing exceeded the response ceiling.
+	#[error("directory listing exceeds 1 MiB response ceiling")]
+	ListingTooLarge,
+	/// The filesystem operation itself failed.
+	#[error(transparent)]
+	Io(#[from] io::Error),
 }
 
 impl DirectFilesystemAuthorityError {
-	/// Constructs an audit failure, rendering the cause once at this
-	/// model-facing fault boundary.
-	pub(crate) fn audit(cause: impl std::fmt::Display) -> Self {
-		Self::Audit(sf!("{cause}"))
-	}
-
 	fn protocol(&self) -> ControlProtocolError {
 		let code = match self {
 			Self::StaleGeneration => "StaleGeneration",
@@ -624,16 +714,16 @@ impl DirectFilesystemControlOwner {
 			None | Some(Value::Null) => Bytes::new(),
 			Some(Value::Object(value)) => {
 				let encoded = value.get("$bytes").and_then(Value::as_str).ok_or_else(|| {
-					DirectFilesystemAuthorityError::Invalid(Str::new_static("data must be bytes"))
+					DirectFilesystemAuthorityError::Invalid(DirectFilesystemRequestError::DataNotBytes)
 				})?;
 				Bytes::from(omp_core::base64::decode(encoded).into_vec().map_err(|_| {
-					DirectFilesystemAuthorityError::Invalid(Str::new_static("data has invalid base64"))
+					DirectFilesystemAuthorityError::Invalid(DirectFilesystemRequestError::DataBase64)
 				})?)
 			},
 			Some(_) => {
-				return Err(DirectFilesystemAuthorityError::Invalid(Str::new_static(
-					"data must be bytes",
-				)));
+				return Err(DirectFilesystemAuthorityError::Invalid(
+					DirectFilesystemRequestError::DataNotBytes,
+				));
 			},
 		};
 		let wire = v1::DirectFilesystemRequest {
@@ -648,14 +738,14 @@ impl DirectFilesystemControlOwner {
 			DirectFilesystemError::Undeclared | DirectFilesystemError::Ungranted => {
 				DirectFilesystemAuthorityError::Grant
 			},
-			DirectFilesystemError::Operation => {
-				DirectFilesystemAuthorityError::Invalid(Str::new_static("unsupported operation"))
-			},
+			DirectFilesystemError::Operation => DirectFilesystemAuthorityError::Invalid(
+				DirectFilesystemRequestError::UnsupportedOperation,
+			),
 			DirectFilesystemError::RelativePath => {
-				DirectFilesystemAuthorityError::Invalid(Str::new_static("path must be absolute"))
+				DirectFilesystemAuthorityError::Invalid(DirectFilesystemRequestError::RelativePath)
 			},
 			DirectFilesystemError::PayloadTooLarge => {
-				DirectFilesystemAuthorityError::Invalid(Str::new_static("payload exceeds 1 MiB"))
+				DirectFilesystemAuthorityError::Invalid(DirectFilesystemRequestError::PayloadTooLarge)
 			},
 		})
 	}

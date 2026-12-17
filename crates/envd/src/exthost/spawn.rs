@@ -415,7 +415,7 @@ pub enum SpawnError {
 	Control(#[from] io::Error),
 	/// The embedded Python extension-host runtime failed to boot.
 	#[error("extension host Python runtime failed: {0}")]
-	Python(String),
+	Python(#[source] PythonRuntimeError),
 	/// Native sandbox installation failed for a sandboxed host.
 	#[error(transparent)]
 	Sandbox(#[from] SandboxError),
@@ -430,11 +430,24 @@ pub enum SpawnError {
 	Spawn(io::Error),
 }
 
+/// Typed cause of an embedded Python runtime failure.
+#[derive(Debug, Error)]
+pub enum PythonRuntimeError {
+	/// The declaration module list did not encode as JSON.
+	#[error(transparent)]
+	Declarations(#[from] serde_json::Error),
+	/// The embedded interpreter failed to initialize.
+	#[error(transparent)]
+	Init(#[from] omp_py::InitError),
+	/// The host bootstrap or package snapshot raised a Python error.
+	#[error(transparent)]
+	Python(#[from] PyErr),
+}
+
 impl SpawnError {
-	/// Constructs a Python runtime failure, rendering the cause once at this
-	/// fault boundary.
-	fn python(cause: impl std::fmt::Display) -> Self {
-		Self::Python(cause.to_string())
+	/// Wraps a typed embedded-runtime failure.
+	fn python(cause: impl Into<PythonRuntimeError>) -> Self {
+		Self::Python(cause.into())
 	}
 }
 
