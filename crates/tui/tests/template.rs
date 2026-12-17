@@ -509,7 +509,8 @@ fn read_card_compiles_once_and_instantiates_many_times() {
 
 #[test]
 fn standalone_block_lines_vanish_and_their_bodies_keep_the_tag_column() {
-	let source = "<box>\n   {#if on}\n      <hr title=\"x\"/>\n   {/if}\n   <text>end</text>\n</box>";
+	let source =
+		"<box>\n   {#if on}\n      <hr title=\"x\"/>\n   {/if}\n   <text>end</text>\n</box>";
 	let out = expand(source, &json!({ "on": true }));
 	assert_eq!(out, "<box>\n   <hr title=\"x\"/>\n   <text>end</text>\n</box>");
 	let off = expand(source, &json!({ "on": false }));
