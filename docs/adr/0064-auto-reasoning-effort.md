@@ -1,12 +1,12 @@
 # 0064. Automatic reasoning effort is a Director that chooses effort only and never switches models
 
-Status: accepted by the owner on 2026-12-03, with the recommended answers to O1, O2, O3, O5, O6, O7 and O9 below; O4 and O8 stay open (machine-reviewed by EGM, 3 rounds)
+Status: accepted by the owner on 2026-12-03, with the recommended answers to O1, O2, O3, O5, O6, O7 and O9 below; O4 closed in round 2; O8 discarded by council on 2026-12-16 (machine-reviewed by EGM, 3 rounds)
 Date: 2026-11-13 (revised 2026-11-14)
 Area: control-plane
 
 Research: [docs/research/auto-reasoning-effort.md](../research/auto-reasoning-effort.md) (Gap 5 of the upstream gap closure). Upstream pin `c308970263` (v18.20.0); omp2 base `origin/omp2 9cb6fd6389`. Citations: `upstream:` is the OMPv1 pin; bare paths are omp2. Source was read only; nothing was built or run for this record. This record states decisions; the note holds the evidence.
 
-**Review state.** The design was reviewed in three rounds by fresh-context machine reviewers (EGM: four reviewer personas and a synthesis per round, none seeing the author's context). It is machine-reviewed and **not owner-approved**. All behaviour ships behind the default-off convar `ai_auto_effort` (D2). Slices S0a and S0b change existing driver code without a gate and MUST NOT land until the owner rules on O7; S3 depends on them.
+**Review state.** The design was reviewed in three rounds by fresh-context machine reviewers (EGM: four reviewer personas and a synthesis per round, none seeing the author's context). The owner accepted the recommended answers on 2026-12-03, including O7. The auto-effort behaviour ships behind the default-off convar `ai_auto_effort` (D2); S0a and S0b are ungated prerequisites for S3 and landed in PR #866.
 
 ## Context
 
@@ -132,17 +132,17 @@ The judgment cache; the on-device three-bucket question; `solutionSpace` classif
 
 One PR each; tests written first and not edited to pass. Verify with `just test-pkg <crate>` for the named crates, then `just lint`.
 
-**S0a. Drop-safe `chat_on`** (`crates/driver`). Blocked on O7. `ProductionInference::chat_on` sets the judge metadata, plans the call with `Client::plan` (which copies the metadata synchronously, `crates/ai/src/client.rs:204-218`), restores the live metadata, and only then awaits `execute_plan`. No await falls between the two writes, so a drop cannot leave the client re-targeted, and the `&mut` borrow excludes any other user of this client meanwhile; the speech rewriter's production path never shares it (`crates/driver/src/headless/kernel.rs:1930-1941`). It also fixes the advisor's exposure and may land standalone.
+**S0a. Drop-safe `chat_on`** (`crates/driver`). Landed in PR #866 (squash `47c501faeb`). `ProductionInference::chat_on` sets the judge metadata, plans the call with `Client::plan` (which copies the metadata synchronously, `crates/ai/src/client.rs:204-218`), restores the live metadata, and only then awaits `execute_plan`. No await falls between the two writes, so a drop cannot leave the client re-targeted, and the `&mut` borrow excludes any other user of this client meanwhile; the speech rewriter's production path never shares it (`crates/driver/src/headless/kernel.rs:1930-1941`). It also fixes the advisor's exposure and may land standalone.
 - Tests (in `crates/driver/src/headless/kernel.rs` tests, with a never-answering local TCP provider as in `crates/driver/tests/provider_rejection_surfaces.rs`): `dropped_chat_on_restores_the_live_target`, `timed_out_chat_on_restores_the_live_target`, `completed_chat_on_still_restores`.
 - Acceptance: `crates/agent/tests/advisor.rs` passes unchanged. Gate: none (O7).
 
-**S0b. Explicit effort on `ProductionInference::chat_on`** (`crates/driver`). Blocked on O7. A request whose `reasoning` carries an effort is re-resolved for the target model by a new `isolated_reasoning(catalog, model, requested: &ReasoningRequest)`: no policy → `Unset`; the effort if `policy.supports` it; else, for `off`, the lowest listed effort; else `clamp_thinking_effort(policy, Some(effort), None)`; never `policy.default_level`; `Unset` if routing still cannot resolve it. Only the effort is rewritten; the `Setting` variant, visibility, `max_tokens` and `preserve_signatures` are kept. `Unset` requests keep `default_reasoning`.
+**S0b. Explicit effort on `ProductionInference::chat_on`** (`crates/driver`). Landed in PR #866 (squash `47c501faeb`). A request whose `reasoning` carries an effort is re-resolved for the target model by a new `isolated_reasoning(catalog, model, requested: &ReasoningRequest)`: no policy → `Unset`; the effort if `policy.supports` it; else, for `off`, the lowest listed effort; else `clamp_thinking_effort(policy, Some(effort), None)`; never `policy.default_level`; `Unset` if routing still cannot resolve it. Only the effort is rewritten; the `Setting` variant, visibility, `max_tokens` and `preserve_signatures` are kept. `Unset` requests keep `default_reasoning`.
 - Tests (beside `crates/driver/src/headless/kernel.rs:5049-5097`): `explicit_off_ignores_ai_thinking`, `explicit_effort_on_policyless_model_is_unset`, `explicit_off_on_effort_required_model_takes_lowest_listed`, `explicit_off_never_takes_default_level`, `explicit_effort_keeps_variant_visibility_and_budget`, `unset_isolated_call_still_inherits_ai_thinking`.
 - UNVERIFIED: how each codec spells `off` on a model whose wire has no "none" value; S0b's tests pin only the canonical request.
 - Gate: none; no existing caller sends an explicit effort.
 
 **S1. Settings** (`crates/agent`, `crates/catalog`, `crates/driver`). D2 and D10, with the gate's `ui.*` metadata; nothing reads them.
-- Tests: `ai_auto_effort_defaults_off` (`crates/agent/tests/directors/auto_effort.rs`); `auto_effort_ceiling_accepts_only_xhigh_and_max`, `auto_effort_ceiling_defaults_to_xhigh` (`crates/catalog/src/settings.rs` tests); `legacy_path_maps_providers_auto_thinking_max_effort` (`crates/driver/src/legacy_settings.rs` tests, beside `converters_reshape_legacy_values` at `:739`); `ai_auto_effort_is_refused_in_project_cfg` (`crates/driver/tests/project_cfg_authority.rs`).
+- Tests: `ai_auto_effort_defaults_off` (`crates/agent/tests/directors/auto_effort.rs`); `auto_effort_ceiling_accepts_only_xhigh_and_max`, `auto_effort_ceiling_defaults_to_xhigh` (`crates/catalog/src/settings.rs` tests); `legacy_path_maps_providers_auto_thinking_max_effort` (`crates/driver/src/legacy_settings.rs` tests, beside `converters_reshape_legacy_values` at `:739`); `ai_auto_effort_is_refused_in_project_cfg` (`crates/driver/tests/it/project_cfg_authority.rs`).
 - Gate: `ai_auto_effort` default off.
 
 **S2. Director without the judge** (`crates/agent`, `crates/contract`, `crates/driver`). D1-D6, D8, D9, D11 and the state schema; step 4 binds F. Adds `RouteFacts::thinking_efforts`, `bind_holders`, the kernel engage, the extra `apply_binds`, and the `seeded_child_ctx` write.
@@ -284,15 +284,15 @@ Machine-reviewed (EGM, 3 rounds), not owner-approved.
 Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
 
 - **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope.
-- Next slice: S0a (a dropped call no longer leaves the wrong model selected).
+- Next slice: S1 (settings). S0a and S0b landed in PR #866.
 
 ## Status in omp
 
-**Status: Not started.** Machine-reviewed (EGM, 3 rounds), not owner-approved; behind the default-off `ai_auto_effort`; S0a and S0b wait for O7. Reusable today: the Director trait and registry (`crates/contract/src/director.rs:630`), bind derivation (`crates/contract/src/director.rs:900-936`), `execute_on` (`crates/contract/src/director.rs:619`), the `@tiny` role (`crates/catalog/src/selection.rs:460-464`), `preprocess_tiny_message` (`crates/ai/src/local/message_preproc.rs:17`), `convar_reasoning` (`crates/driver/src/headless/kernel.rs:492`), `ModelWatch` (`crates/agent/src/model_watch.rs`). UNVERIFIED: how a remote gateway resolves an explicit effort (the Director is inert there); codec spelling of `off` on wires without "none".
+**Status: Partially implemented.** S0a and S0b landed in PR #866 (squash `47c501faeb`, 2026-12-04); S1 is next. O7 was answered on 2026-12-03. The auto-effort feature remains behind the default-off `ai_auto_effort`. Reusable today: the Director trait and registry (`crates/contract/src/director.rs:630`), bind derivation (`crates/contract/src/director.rs:900-936`), `execute_on` (`crates/contract/src/director.rs:619`), the `@tiny` role (`crates/catalog/src/selection.rs:460-464`), `preprocess_tiny_message` (`crates/ai/src/local/message_preproc.rs:17`), `convar_reasoning` (`crates/driver/src/headless/kernel.rs:492`), `ModelWatch` (`crates/agent/src/model_watch.rs`). UNVERIFIED: how a remote gateway resolves an explicit effort (the Director is inert there); codec spelling of `off` on wires without "none".
 
 ## Amendment (2026-12-16): owner acceptance wording
 
-- "Not owner-approved" in the Status line and the review paragraph describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1, O2, O3, O5, O6, O7 and O9; O4 and O8 open). The label stays **Not started**: no implementation slice has started, and any code is behind the default-off `ai_auto_effort` convar.
+- Earlier "not owner-approved" wording described the state before the owner decision recorded in the header. O4 was closed and O8 was subsequently discarded; S0a and S0b have since landed as recorded above.
 
 ## References
 
