@@ -52,10 +52,11 @@ pub use lifecycle::{
 pub(crate) use lifecycle::{notify_extension_load, notify_extension_unload, notify_host_reconnect};
 pub use params::{
 	DIRECT_FILESYSTEM_CAPABILITY, DirectFilesystemAuthorityError, DirectFilesystemControlOwner,
-	DirectFilesystemEntry, DirectFilesystemExecutor, DirectFilesystemJournal,
-	DirectFilesystemOutput, DirectFilesystemStat, MAX_PENDING_PARAMETER_PULLS,
-	ParameterAuthorityError, ParameterControlOwner, ParameterOperation, ParameterPathPart,
-	ParameterPullRequest, ParameterPullResult, ParameterSource,
+	DirectFilesystemEntry, DirectFilesystemExecuteError, DirectFilesystemExecutor,
+	DirectFilesystemJournal, DirectFilesystemOutput, DirectFilesystemRequestError,
+	DirectFilesystemStat, MAX_PENDING_PARAMETER_PULLS, ParameterAuthorityError,
+	ParameterControlOwner, ParameterOperation, ParameterPathPart, ParameterPullRequest,
+	ParameterPullResult, ParameterRequestError, ParameterSource, ParameterSourceError,
 };
 pub use presentation::{
 	JobsControlAuthority, JobsControlOwner, TelemetryControlAuthority, TelemetryControlRequest,
@@ -73,8 +74,8 @@ pub use services::{
 };
 pub use spawn::{
 	CONTROL_FD_ENV, ENV_SOCKET_ENV, EXT_HOST_ARG, HostChildLimit, HostLog, HostLogStream,
-	PY_SITE_ENV, RunningHost, RunningHostError, SpawnError, SpawnSpec, SpawnedHost,
-	run_ext_host_entry,
+	PY_SITE_ENV, PythonRuntimeError, RunningHost, RunningHostError, SpawnError, SpawnSpec,
+	SpawnedHost, run_ext_host_entry,
 };
 
 pub use crate::worker::{
