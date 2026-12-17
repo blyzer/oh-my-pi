@@ -444,6 +444,11 @@ async fn drive<H: AdwHost>(
 					append(&mut log, || RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
 					return Ok(halted(records, Some(reason)));
 				};
+				// The scheduler only resolves posture when a phase has requirements.
+				// A journal still needs the actual posture for safe crash recovery.
+				if log.is_some() && dispatched_posture.is_none() {
+					dispatched_posture = Some(host.phase_posture(&phase, spec).map_err(Error::Posture)?);
+				}
 				if let Err(source) = host.admit(&phase, spec) {
 					return host_failed(&mut log, records, &phase, attempt, source);
 				}
@@ -1636,7 +1641,7 @@ depends_on = ["build"]
 			Some(resume::CancelledAt::Interrupted {
 				phase:            Str::new_static("build"),
 				attempt:          1,
-				may_have_effects: true,
+				may_have_effects: false,
 			})
 		);
 		assert_eq!(

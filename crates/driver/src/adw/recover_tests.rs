@@ -396,6 +396,19 @@ async fn a_run_killed_at_any_failpoint_recovers_to_the_uninterrupted_state() {
 			let world = World::new(&["pr.create"]);
 			let host = world.host(Gate::Accepts);
 			world.run_until(&host, &CrashAt::new(point, nth)).await;
+			if matches!(point, Failpoint::AfterDispatchAppend) && nth == 2 {
+				let records = world.records();
+				let dispatch = records
+					.iter()
+					.find_map(|record| match record {
+						RunRecord::Dispatch(dispatch) if dispatch.phase.as_str() == "review" => {
+							Some(dispatch)
+						},
+						_ => None,
+					})
+					.expect("review dispatch");
+				assert_eq!(dispatch.posture, encode_posture(CONFINED));
+			}
 			let registry = world.registry();
 			let exit = world
 				.resume(&host, Some(&registry), None)
