@@ -476,7 +476,8 @@ Owner answers to O1 and O3 to O8 are recorded on the unmerged branch `docs/adr-o
 - **DONE** R3 `/ratchet` and the `evalgate` prompt mode. Commit `a3d4b54b6e`; attested under `23524d9d06`.
 - **CLOSED 2026-12-14** R4 Director engagement, not built: E1 is NO-GO. Ratchet ships with the D13 fallback (the op result carries done; the prompt mode tells the model to stop).
 - **PARKED** 2026-12-14: R5 stall categorisation. It depends on ADR 0060 slice L5, and the ADR 0060 S0 spike was NO-GO on 2026-12-03.
-- **OPEN** S1 publish-time credential scan and S2 `omp ext new --skills` stub entry (O8). Independent of the ratchet.
+- **DONE** S1 publish-time credential scan: `--scan-secrets`, `--allow-secrets`, and default-off `sv_ext_publish_scan`; additive `omp-secrets` patterns. Pre-rebase: 32/32 secrets tests and 578/578 app tests passed on BuildBuddy; workspace clippy and Rust format check passed.
+- **OPEN** S2 `omp ext new --skills` stub entry (O8), independent of the ratchet.
 
 ## ADR 0076 — extension permission middle level (accepted 2026-12-16; owner answered O1 to O9 on 2026-12-03)
 
@@ -636,7 +637,7 @@ The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Co
 - **OPEN** ADR 0066: **Deferred:** the deferred widgets, charts and specs. They are not designed. Next: S1 (newest shell-job output line in /hub); O5 needs a P3 case before merge.
 - **OPEN** ADR 0057: **Accepted:** the 12-03 D3 amendment. It matches the merged A1 code and is stricter. Next: P2 (`/modelpreset`).
 - **OPEN** ADR 0060: **Discarded:** L1 to L8. The S0 spike came back NO-GO (cost $0.60 to $1.70 against a $0.10 limit; p95 387 s against 20 s). Close as not needed (class b). Next: None.
-- **OPEN** ADR 0061: **Deferred:** R2, the approval design. Its forgery limit is still under review. Next: S1 (credential scan at publish time).
+- **OPEN** ADR 0061: **Deferred:** R2, the approval design. Its forgery limit is still under review. Next: S2 (skill-only package stub).
 - **OPEN** ADR 0070: **Accepted:** the V0 pass lines for the Apple `container` adapter, before any V0 numbers are claimed. Next: B0 (baselines).
 - **OPEN** ADR 0076: **Accepted:** council decisions C1 and C2. The owner may still override them. The ADR says C1 and C2 wait for owner review, and the O9 consent wording must be fixed first. Next: S2b.
 - **OPEN** ADR 0082: **Accepted:** Q7, as the ADR recommends: R4, R10, R11 and R12 are out of this record. O6 is not ruled here. Next: S4 (fold, transition table, persistence). It needs a go-ahead and confirmation of the transition table (call 6).
