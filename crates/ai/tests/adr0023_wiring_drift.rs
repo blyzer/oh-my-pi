@@ -1,9 +1,10 @@
 //! Drift guard for the wiring claims in ADR 0023 ("Status in omp").
 //!
-//! The ADR says speech rewriting is the only tiny-role chore with a production
-//! caller, and that `message_preproc` is kept deliberately caller-less. Both
-//! claims are checked against the source tree, so a caller gained or lost fails
-//! here and the ADR, STATUS.md and this list move together.
+//! The ADR says speech rewriting and subagent description are the tiny-role
+//! chores with a production caller, and that `message_preproc` is kept
+//! deliberately caller-less. Each claim is checked against the source tree, so
+//! a caller gained or lost fails here and the ADR, STATUS.md and this list move
+//! together.
 
 use std::{
 	fs,
@@ -84,5 +85,27 @@ fn speech_rewriting_keeps_its_production_caller() {
 		callers > 0,
 		"ADR 0023 says speech rewriting is the only tiny-role chore with a production caller, but \
 		 nothing calls .speech_rewriter() any more; update the ADR's Status in omp and STATUS.md"
+	);
+}
+
+#[test]
+fn subagent_description_keeps_its_production_caller() {
+	let mut callers = 0;
+	for path in workspace_sources() {
+		// The chore's own module defines `describe_assignment`; only a caller
+		// outside it, and outside test code, counts.
+		let defining_or_test = path
+			.components()
+			.any(|part| part.as_os_str() == "tests" || part.as_os_str() == "chores");
+		if defining_or_test {
+			continue;
+		}
+		let text = fs::read_to_string(&path).unwrap_or_default();
+		callers += text.matches("describe_assignment(").count();
+	}
+	assert!(
+		callers > 0,
+		"ADR 0023 says subagent description is a tiny-role chore with a production caller, but \
+		 nothing calls describe_assignment( any more; update the ADR's Status in omp and STATUS.md"
 	);
 }
