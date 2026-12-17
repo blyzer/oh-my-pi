@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 mod operations;
 
+#[cfg(test)]
+mod isolation_tests;
+
 use std::{fs, num, thread};
 
 pub use operations::{
