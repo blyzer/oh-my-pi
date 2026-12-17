@@ -90,6 +90,12 @@ use crate::{
 	props::{Prop, PropValue, Props},
 };
 
+mod template;
+pub use template::{
+	HostFlag, HostFlags, SlotRegistry, TEMPLATE_MAX_BYTES, TEMPLATE_MAX_DEPTH,
+	TEMPLATE_MAX_ITERATIONS, Template, TemplateError, TemplateErrorKind, parse_template_with_origin,
+};
+
 /// Border glyph set for framed containers (`<box>`, bordered `<row>`/`<col>`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "lowercase")]

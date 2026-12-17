@@ -105,7 +105,9 @@ pub use input::{
 	TerminalResponse, UiEvent, decode_keys,
 };
 pub use markup::{
-	Border, Dim, MarkupOrigin, ParseError, parse_component_with_origin, parse_with_origin,
+	Border, Dim, HostFlag, HostFlags, MarkupOrigin, ParseError, SlotRegistry, TEMPLATE_MAX_BYTES,
+	TEMPLATE_MAX_DEPTH, TEMPLATE_MAX_ITERATIONS, Template, TemplateError, TemplateErrorKind,
+	parse_component_with_origin, parse_template_with_origin, parse_with_origin,
 };
 pub use notify::{
 	Notification, NotificationAction, NotificationBuilder, NotificationSound, Urgency, notify,

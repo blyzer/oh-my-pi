@@ -422,9 +422,9 @@ fn output_is_capped_at_the_tml_byte_limit() {
 
 	let half = json!({ "big": "x".repeat(200_000) });
 	let out = expand("<pre>{big}{big}</pre>", &half);
+	// The first chunk fits; the second would pass the cap, so output stops whole.
 	assert!(out.len() <= TEMPLATE_MAX_BYTES);
-	assert!(out.ends_with(ELLIPSIS));
-	assert_eq!(out.matches('x').count(), 200_000);
+	assert_eq!(out, format!("<pre>{}{ELLIPSIS}", "x".repeat(200_000)));
 }
 
 const CARD: &str = include_str!("fixtures/template/read_card.tml");
