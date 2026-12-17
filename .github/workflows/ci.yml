@@ -277,8 +277,10 @@ jobs:
 
   # ADR 0035: lintx counts bare-string error variants and formatted error
   # values per crate and fails a crate whose count rose above
-  # tools/lintx/baselines/error-formatting.toml. lintx is its own Cargo
-  # workspace (not a member of the root one), so it is built and tested here.
+  # tools/lintx/baselines/error-formatting.toml, and does the same for
+  # hand-written enum<->string tables against enum-tables.toml. lintx is its
+  # own Cargo workspace (not a member of the root one), so it is built and
+  # tested here.
   lintx_ratchet:
     name: Error-formatting ratchet (lintx)
     needs: [changes, format]
@@ -305,6 +307,9 @@ jobs:
       - name: Check the error-formatting ratchet
         if: runner.environment == 'github-hosted'
         run: cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet tools/lintx/baselines/error-formatting.toml crates
+      - name: Check the enum-table ratchet
+        if: runner.environment == 'github-hosted'
+        run: cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet-set enum-tables --ratchet tools/lintx/baselines/enum-tables.toml crates
 
       # vars.CI_LINUX_MODE=remote, on the self-hosted Mac: the github-hosted steps above are
       # skipped and `just ci-lintx-ratchet` runs the same commands on BuildBuddy.

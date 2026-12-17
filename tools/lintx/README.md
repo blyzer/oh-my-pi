@@ -7,14 +7,15 @@ with `ra_ap_syntax` and runs syntax-level rules that clippy cannot express.
 ```sh
 just lintx [paths]          # default pass over `crates`: path/style/model-name rules
 just lintx-fix [paths]      # conservative autofix of path rules
-just lintx-ratchet          # error-formatting ratchet (below); also part of `just lint`
-just lintx-ratchet-update   # lower the ratchet baseline
+just lintx-ratchet          # error-formatting and enum-table ratchets (below); also part of `just lint`
+just lintx-ratchet-update   # lower the error-formatting baseline
+just lintx-enum-tables-update # lower the enum-table baseline
 just lintx-test             # lintx's own unit tests
 ```
 
 Structure: one module per rule family under `src/lints/`, each implementing
 `Lint` (typed findings, erased by the engine); `src/ratchet.rs` is the count
-ratchet; `src/main.rs` is the CLI.
+ratchet (one `RuleSet` per baseline); `src/main.rs` is the CLI.
 
 ## Error-formatting ratchet (ADR 0035)
 
@@ -81,3 +82,50 @@ a crate or rule not listed has a baseline of zero.
   file in the same change as the migration.
 - Raising a baseline by hand is a review-reject; fix the new site, or mark a
   true boundary with `lintx-allow` and a reason.
+
+## Enum-table ratchet (ADR 0035)
+
+ADR 0035 says enum/string tables derive from `strum` and are never
+hand-written `match` blocks. Two more counted rules, in their own rule set
+(`--ratchet-set enum-tables`) with their own baseline,
+`baselines/enum-tables.toml`, enforce it for new code. Same semantics as above:
+per-crate counts, a rise fails `just lintx-ratchet` (the same CI job), and
+`just lintx-enum-tables-update` can only lower the file. Neither rule is in the
+default pass.
+
+A *table* is a `match` with at least two non-wildcard arms where every arm is
+only a name mapping:
+
+- **enum → string**: arm patterns are enum-variant patterns (`Self::A`,
+  `Kind::B(..)`, `Kind::C { .. }`, `|` combinations; two or more path segments,
+  `UpperCamel` tail) and arm values are string literals: `"a"`, `{ "a" }`,
+  `Str::from("a")`, `"a".into()`, `f.write_str("a")`, `write!(f, "a")` with no
+  placeholder. A wildcard arm may return anything.
+- **string → enum**: arm patterns are string literals (or `|` of them) and arm
+  values are enum-variant paths or constructors, optionally in `Some(..)` or
+  `Ok(..)`.
+
+The rule is syntactic and has no type information: a variant imported with
+`use Kind::*` is not recognised, and a guarded arm disqualifies the `match`.
+
+| Rule | Counts |
+| --- | --- |
+| `enum-display-table` | an enum → string table inside `fn fmt` of an `impl Display` |
+| `enum-str-table` | every other table, either direction |
+
+### Allowed: glyph and SQL data keyed by an enum
+
+A table that is data keyed by an enum is allowed, not a `strum` migration. It
+never counts when an arm literal has a non-ASCII character or a `\u{…}`
+escape, when the enclosing function name has an `icon`, `glyph`, `symbol`,
+`emoji`, `sigil`, `gutter`, `bullet`, `chrome` or `sql` word, or when an arm
+literal is a whole SQL statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
+`CREATE`, `ALTER`, `DROP`, `PRAGMA` or `WITH`, then whitespace).
+
+### Escapes and scope
+
+Test code never counts (as for the error rules). A table that is not a `strum`
+candidate carries `// lintx-allow: enum-str-table <reason>` (or
+`enum-display-table`) on the `match` line or the line above. Migrate with
+`#[derive(strum::IntoStaticStr, strum::EnumString, strum::Display)]` and
+`#[strum(serialize = "…")]`, then lower the baseline in the same change.

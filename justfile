@@ -110,16 +110,23 @@ lintx *paths='crates':
 lintx-fix *paths='crates':
     cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --fix {{ paths }}
 
-# Error-formatting ratchet (ADR 0035): fail when a crate has more bare-`Str`/`String` error variants
-# (`error-str-payload`) or formatted error values (`error-format`) than tools/lintx/baselines/error-formatting.toml.
+# ADR 0035 ratchets, two baselines under tools/lintx/baselines/. Fail when a crate has more bare-`Str`/`String`
+# error variants (`error-str-payload`) or formatted error values (`error-format`) than error-formatting.toml, or
+# more hand-written enum<->string tables (`enum-str-table`, `enum-display-table`) than enum-tables.toml.
 [group('format & lint')]
 lintx-ratchet:
     cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet tools/lintx/baselines/error-formatting.toml crates
+    cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet-set enum-tables --ratchet tools/lintx/baselines/enum-tables.toml crates
 
 # Lower the error-formatting baseline after migrating sites. Refuses (writes nothing) if any count rose.
 [group('format & lint')]
 lintx-ratchet-update:
     cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet-update tools/lintx/baselines/error-formatting.toml crates
+
+# Lower the enum-table baseline after migrating tables to `strum`. Refuses (writes nothing) if any count rose.
+[group('format & lint')]
+lintx-enum-tables-update:
+    cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet-set enum-tables --ratchet-update tools/lintx/baselines/enum-tables.toml crates
 
 # Run on a quiet machine before opening a pull request; a red that passes when rerun alone is load, not a defect.
 # Local replica of the macOS CI gates in this checkout (scripts/local-ci.sh): `cheap`, `objectives`, `tail` or `all`.
@@ -252,7 +259,7 @@ remote-heavy:
 # ci.yml wires ci-lintx-ratchet and ci-runtime-spec (both proven on BuildBuddy). ci-lint-linux,
 # ci-p9-p10-linux and ci-p7-linux are not wired yet: their jobs stay on ubuntu-24.04 until proven.
 
-# `lintx_ratchet` in CI: lintx's own tests, then the error-formatting ratchet.
+# `lintx_ratchet` in CI: lintx's own tests, then the error-formatting and enum-table ratchets.
 [group('remote')]
 ci-lintx-ratchet: lintx-test lintx-ratchet
 
