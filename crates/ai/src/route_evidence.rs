@@ -432,7 +432,9 @@ mod tests {
 		for _ in 0..observer.policy().degrade_after {
 			fail(&observer, &a, base);
 		}
-		let just_before = (base + decay).checked_sub(Duration::from_nanos(1)).expect("decay deadline");
+		let just_before = (base + decay)
+			.checked_sub(Duration::from_nanos(1))
+			.expect("decay deadline");
 		assert_eq!(health(&observer, &a, just_before), Some(RouteHealth::Degraded));
 		assert_eq!(health(&observer, &a, base + decay), None);
 	}

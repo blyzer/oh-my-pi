@@ -1562,7 +1562,11 @@ mod tests {
 
 		assert_eq!(
 			router
-				.runtime_view((now + decay).checked_sub(Duration::from_nanos(1)).expect("decay deadline"))
+				.runtime_view(
+					(now + decay)
+						.checked_sub(Duration::from_nanos(1))
+						.expect("decay deadline"),
+				)
 				.len(),
 			1
 		);
