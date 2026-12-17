@@ -271,3 +271,61 @@ fn node_text(node: &Node) -> Option<&str> {
 		.filter(|text| !text.is_empty())
 		.or(node.content.as_deref())
 }
+
+#[cfg(test)]
+mod tests {
+	use omp_tui::{Ui, UiContext, frame_text};
+
+	use super::*;
+
+	fn run(kind: LocalKind, status: &str, output: &str) -> LocalExecution {
+		LocalExecution {
+			kind,
+			command: Str::new("cargo test\n--quiet"),
+			output: Str::new(output),
+			status: Str::new(status),
+			artifact: None,
+			clamped: 0,
+			excluded: false,
+		}
+	}
+
+	fn rows(component: Component, width: u16) -> Vec<String> {
+		let ui = Ui::from_root(component, width, UiContext::default());
+		frame_text(ui.frame())
+			.lines()
+			.map(|line| line.trim_end().to_owned())
+			.collect()
+	}
+
+	#[test]
+	fn the_pulse_is_one_row_with_the_first_command_line_even_when_clipped() {
+		let wide = rows(execution_pulse(&run(LocalKind::Bash, "ok", "a\nb")), 40);
+		assert_eq!(wide.len(), 1);
+		assert!(wide[0].contains("$ cargo test"), "{wide:?}");
+		assert!(!wide[0].contains("--quiet"), "only the first command line: {wide:?}");
+		for state in ["running", "ok", "error", "cancelled"] {
+			let narrow = rows(execution_pulse(&run(LocalKind::Bash, state, "a")), 8);
+			assert_eq!(narrow.len(), 1, "{state} clips instead of wrapping: {narrow:?}");
+		}
+	}
+
+	#[test]
+	fn the_compact_form_is_two_rows_ending_in_the_newest_output_line() {
+		let wide = rows(execution_compact(&run(LocalKind::Bash, "ok", "first\nsecond\n\n")), 40);
+		assert_eq!(wide.len(), 2);
+		assert!(wide[0].contains("$ cargo test"), "{wide:?}");
+		assert!(wide[1].contains("second") && !wide[1].contains("first"), "{wide:?}");
+		let silent = rows(execution_compact(&run(LocalKind::Bash, "running", "")), 40);
+		assert_eq!(silent.len(), 2, "no output yet still holds both rows: {silent:?}");
+		let long = "x".repeat(200);
+		let narrow = rows(execution_compact(&run(LocalKind::Bash, "ok", &long)), 10);
+		assert_eq!(narrow.len(), 2, "clipped, never wrapped: {narrow:?}");
+	}
+
+	#[test]
+	fn eval_runs_keep_their_prompt_in_the_contracted_forms() {
+		let pulse = rows(execution_pulse(&run(LocalKind::Eval, "ok", "")), 40);
+		assert!(pulse[0].contains(">>> cargo test"), "{pulse:?}");
+	}
+}

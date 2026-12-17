@@ -740,6 +740,144 @@ mod tests {
 		assert!(!projection.blocks[2].retired);
 	}
 
+	/// A block that changes in place: `body` full rows plus the separator, a
+	/// two-row compact form and a one-row pulse form.
+	fn card(key: u64, body: usize, finalized: bool) -> RenderedBlock {
+		let text = vec!["row"; body].join("\n");
+		RenderedBlock {
+			view:        BlockView {
+				key,
+				kind: BlockKind::Tool,
+				text: Str::from(text.clone()),
+				mode: Mode::Mutable,
+				finalized,
+			},
+			component:   omp_tui::components::Pre::new().text(text).into_component(),
+			description: None,
+			stream:      None,
+			forms:       Some(Forms {
+				compact: omp_tui::components::Pre::new()
+					.text("compact\ncompact")
+					.into_component(),
+				pulse:   "pulse".into_component(),
+			}),
+		}
+	}
+
+	fn cards(rows: u16, specs: &[(usize, bool)]) -> Projection {
+		let build = || {
+			specs
+				.iter()
+				.enumerate()
+				.map(|(index, &(body, done))| card(index as u64 + 1, body, done))
+				.collect::<Vec<_>>()
+		};
+		Projection::new(
+			Size::new(20, rows),
+			ResizePolicy::Rebuild,
+			&UiContext::default(),
+			build(),
+			build(),
+			Duration::ZERO,
+		)
+	}
+
+	fn forms_of(projection: &Projection) -> Vec<Form> {
+		projection.live().map(Mounted::form).collect()
+	}
+
+	#[test]
+	fn finished_blocks_keep_their_settled_height_while_there_is_room() {
+		// Q1: nothing is hidden on finalize. Three five-row cards plus a three-row
+		// chrome fit in 18.
+		let mut projection = cards(18, &[(4, true), (4, true), (4, true)]);
+		projection.retire_under_pressure(3, 18);
+		assert_eq!(forms_of(&projection), [Form::Full; 3]);
+		assert_eq!(projection.live().count(), 3);
+		assert!(projection.slots.plan().rows().is_empty());
+	}
+
+	#[test]
+	fn rising_pressure_contracts_the_oldest_first_and_retires_only_after_pulses() {
+		let mut projection = cards(20, &[(4, true), (4, true), (4, true)]);
+		let ladder = [
+			(20, [Form::Full, Form::Full, Form::Full]),
+			(16, [Form::Compact, Form::Full, Form::Full]),
+			(13, [Form::Pulse, Form::Compact, Form::Full]),
+			(9, [Form::Pulse, Form::Pulse, Form::Compact]),
+			(6, [Form::Pulse, Form::Pulse, Form::Pulse]),
+		];
+		for (height, expected) in ladder {
+			projection.retire_under_pressure(3, height);
+			assert_eq!(forms_of(&projection), expected, "height {height}");
+			assert_eq!(projection.live().count(), 3, "nothing retires while pulses fit ({height})");
+			assert!(projection.slots.plan().rows().is_empty());
+		}
+		// Two rows cannot hold three pulses: the oldest finished block retires.
+		projection.retire_under_pressure(3, 5);
+		assert!(projection.blocks[0].retired);
+		assert_eq!(forms_of(&projection), [Form::Pulse, Form::Pulse]);
+		// History receives the settled card, never a contracted form.
+		let plan = projection.slots.plan();
+		let rows = plan
+			.rows()
+			.iter()
+			.map(|row| row.logical().text().to_owned())
+			.collect::<Vec<_>>();
+		assert_eq!(rows, ["row", "row", "row", "row", ""]);
+		projection.slots.commit(plan, Delivered::All);
+		assert_eq!(projection.slots.logical_history().count(), 5, "retired exactly once");
+	}
+
+	#[test]
+	fn blocks_that_never_contract_keep_their_rows() {
+		// Q2: user, assistant and notice rows are fixed cost; only the card gives way.
+		let build = || vec![block(1, BlockKind::Assistant, "row", true), card(2, 4, true)];
+		let mut projection = Projection::new(
+			Size::new(20, 6),
+			ResizePolicy::Rebuild,
+			&UiContext::default(),
+			build(),
+			build(),
+			Duration::ZERO,
+		);
+		projection.retire_under_pressure(3, 6);
+		assert_eq!(forms_of(&projection), [Form::Full, Form::Pulse]);
+		assert_eq!(projection.live().count(), 2);
+	}
+
+	#[test]
+	fn contracted_blocks_expand_back_when_room_returns() {
+		let mut projection = cards(20, &[(4, true), (4, true), (4, true)]);
+		projection.retire_under_pressure(3, 9);
+		assert_eq!(forms_of(&projection), [Form::Pulse, Form::Pulse, Form::Compact]);
+		projection.retire_under_pressure(3, 20);
+		assert_eq!(forms_of(&projection), [Form::Full; 3]);
+	}
+
+	#[test]
+	fn an_unfinished_block_contracts_but_is_never_retired() {
+		let mut projection = cards(5, &[(4, false), (4, false), (4, false)]);
+		projection.retire_under_pressure(3, 5);
+		assert_eq!(projection.live().count(), 3, "an unfinished frontier stalls retirement");
+		assert_eq!(forms_of(&projection), [Form::Pulse; 3]);
+	}
+
+	#[test]
+	fn the_document_paints_the_contracted_forms_at_their_own_height() {
+		let mut projection = cards(9, &[(4, true), (4, true), (4, true)]);
+		projection.retire_under_pressure(3, 9);
+		let size = Size::new(20, 9);
+		let document = projection.document(&Frame::new(Size::new(20, 3)), size);
+		let text = omp_tui::frame_text(&document);
+		let rows = text.lines().map(str::trim_end).collect::<Vec<_>>();
+		assert_eq!(&rows[..4], ["pulse", "pulse", "compact", "compact"]);
+		assert!(
+			rows[4..].iter().all(|row| row.is_empty()),
+			"the contracted blocks leave the rest to the composer"
+		);
+	}
+
 	#[test]
 	fn retired_welcome_survives_height_and_width_resize_exactly_once() {
 		let build = || {
