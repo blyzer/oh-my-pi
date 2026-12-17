@@ -112,6 +112,8 @@ The library supports three ways to build the same retained component model.
 
 Runtime markup is parsed when `Ui` is constructed and returns `ParseError` on malformed input. It supports implicit Markdown text between tags, but it cannot execute Rust expressions or Rust control flow.
 
+Runtime markup never interprets braces. For data-driven cards, compile a `Template` once and call `Template::instantiate` for each render. It expands a closed grammar (`{path}`, `{#if}` / `{:else}`, `{#each x as item, i}` and `{@render slot}`) into ordinary TML, escaped for text, raw bodies and attribute values. `parse_template_with_origin` hands the result to the same parser, so existing `parse*` callers see no change. The grammar, escaping rules and limits are documented on `Template`.
+
 `dom!` is checked by the Rust compiler. It accepts arbitrary Rust expressions in braces and child-level `for`, `if`, and `match` constructs. Text in macro markup must be a string literal or a braced expression; unlike runtime markup, a bare word is not text.
 
 Builders are useful for reusable functions and custom `Component` implementations. Builder children implement `IntoChildren`, so a child can be one component, `Option<T>`, an array, a `SmallVec`, or a `Vec`.
