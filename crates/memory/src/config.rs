@@ -367,3 +367,73 @@ impl Default for AutolearnSettings {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		Error,
+		runtime::{MemoryRuntime, RuntimeStart},
+	};
+
+	fn settings(mode: MemoryLlmMode) -> MnemopiSettings {
+		MnemopiSettings { llm_mode: mode, ..MnemopiSettings::default() }
+	}
+
+	fn start_input(mnemopi: MnemopiSettings, backend: MemoryBackend) -> RuntimeStart {
+		let root = std::env::temp_dir().join(format!("omp-memory-{}", omp_core::Ulid::generate()));
+		RuntimeStart {
+			session_id: Str::new("session"),
+			data_dir: root.join("data"),
+			workspace_root: root.clone(),
+			canonical_primary_root: Some(root),
+			backend,
+			mnemopi,
+		}
+	}
+
+	#[test]
+	fn local_memory_model_is_refused_with_a_typed_error() {
+		let refused = settings(MemoryLlmMode::LocalMemoryModel).try_normalize();
+
+		assert!(matches!(refused, Err(Error::LocalMemoryModelUnavailable)), "{refused:?}");
+	}
+
+	#[test]
+	fn local_memory_model_from_persisted_config_is_refused_not_rewritten() {
+		let parsed: MnemopiSettings =
+			serde_json::from_str(r#"{"llm_mode":"local-memory-model"}"#).expect("settings json");
+
+		assert_eq!(parsed.llm_mode, MemoryLlmMode::LocalMemoryModel);
+		assert!(matches!(parsed.try_normalize(), Err(Error::LocalMemoryModelUnavailable)));
+	}
+
+	#[test]
+	fn other_llm_modes_normalize_exactly_as_before() {
+		for mode in [MemoryLlmMode::None, MemoryLlmMode::Smol, MemoryLlmMode::Remote] {
+			let input = MnemopiSettings { recall_limit: 10_000, ..settings(mode) };
+			let normalized = input.clone().try_normalize().expect("accepted mode");
+
+			assert_eq!(normalized.llm_mode, mode);
+			assert_eq!(normalized, input.normalize());
+		}
+	}
+
+	#[test]
+	fn runtime_start_refuses_local_memory_model_before_opening_any_bank() {
+		let input = start_input(settings(MemoryLlmMode::LocalMemoryModel), MemoryBackend::Mnemopi);
+		let data_dir = input.data_dir.clone();
+
+		let started = MemoryRuntime::start(input);
+
+		assert!(matches!(started, Err(Error::LocalMemoryModelUnavailable)));
+		assert!(!data_dir.exists(), "refusal must not open or create a bank");
+	}
+
+	#[test]
+	fn runtime_start_with_memory_off_ignores_the_llm_mode() {
+		let input = start_input(settings(MemoryLlmMode::LocalMemoryModel), MemoryBackend::Off);
+
+		assert!(MemoryRuntime::start(input).is_ok());
+	}
+}
