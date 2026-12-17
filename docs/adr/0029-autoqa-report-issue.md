@@ -39,7 +39,7 @@ needed data, and which repair belongs in the harness.
 
 ## Status in omp
 
-**Status: Partially implemented.** `report_issue@1` and the AutoQA prompt guidance exist and delivery is consent-fenced; the AutoQA enable gate exists (`sv_autoqa_enabled`, added 2026-12-11); the misattribution filter is partly built as advisory labels (R1 and R2; R3 to R5 deferred). (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** `report_issue@1` and the AutoQA prompt guidance exist and delivery is consent-fenced; the AutoQA enable gate exists (`sv_autoqa_enabled`, added 2026-12-11); the misattribution filter is partly built as advisory labels (R1 and R2; R3 to R5 deferred). (Re-read 2026-12-16 at `73f19cff4c`, not run: the `sv_autoqa_enabled` gate (`crates/tools/src/settings.rs:345`, applied in `crates/tool-settings/src/lib.rs:546`), the prompt-guidance switch (`crates/driver/src/headless/kernel.rs:3121`), the `OMP_AUTO_QA_PUSH_URL` override (`crates/driver/src/telemetry_upload.rs:70`), and labels R1 and R2 with their `omp grievances` display (`crates/cache/src/autoqa_labels.rs`, `crates/app/src/grievances_cmd.rs`). The gate and labels landed 2026-12-11. The device, card and delivery bullets were last verified 2026-10-04 against `omp2` at `083b38fe7d`; the mount site moved, see the Amendment below.)
 
 - Device: `crates/envd/src/report_issue.rs` (redacted local store, tool identity, session and structured verdict) mounted through `crates/envd/src/tools.rs` and reachable via `dyn`; card in `crates/chat/src/cards/report_issue.rs`.
 - Prompt: `AUTO_QA_PROMPT_GUIDANCE` in `crates/tools/src/device.rs` ('False positives are acceptable ...'), injected as `auto_qa_guidance` in `crates/driver/src/headless/kernel.rs`.

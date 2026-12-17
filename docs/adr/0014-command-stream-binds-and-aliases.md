@@ -60,12 +60,12 @@ express.
 
 ## Status in omp
 
-**Status: Partially implemented.** Binds, toggles, aliases, `exec` and cfg dump/write share one command language; a raw remote console channel was not found. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Implemented.** Binds, toggles, aliases, `exec` and cfg dump/write share one command language. RPC exposes typed verbs only; the owner ruled on 2026-12-11 that a raw remote console-line channel is not wanted, so its absence is the intended design, not a gap. The language, default cfg and journal-replay bullets below were re-read 2026-12-16 at `73f19cff4c` (not run). (Earlier reading: "Partially implemented", verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Language: `bind`, `toggle` (bool flip, enum cycle, explicit value cycle), `alias`, `exec`, `dumpcfg`/`writecfg` in `crates/con/src/builtins.rs`; `+name`/`-name` press and release dispatch in `crates/con/src/ctx.rs`.
 - Default bindings are cfg `bind` lines: `crates/driver/src/keybindings/default.cfg`, `default-macos.cfg`, `default-windows.cfg`.
 - Journal replay re-executes variable changes through `crates/driver/src/headless/con_journal.rs`.
-- Gap closed 2026-12-11 (owner; see STATUS.md row 0014): no remote channel for raw console lines is intended. `crates/app/src/rpc_mode.rs` routes typed verbs through `set_con`, which runs `"{name} {value}"`; no console-line verb exists in `rpc_mode.rs`, `crates/rpc` or `crates/proto`.
+- Gap closed 2026-12-11 (owner; see STATUS.md row 0014): no remote channel for raw console lines is intended. `crates/app/src/rpc_mode.rs` routes typed verbs through `set_con` (`:952-959`), which calls `Con::set` with a typed `omp_con::Value` and `Origin::Session`; it does not build or run a console line. The test `set_con_does_not_run_a_second_statement_from_the_value` (`:3861`) pins that. No console-line verb exists in `rpc_mode.rs`, `crates/rpc` or `crates/proto`.
 
 ## References
 
@@ -79,3 +79,12 @@ express.
 ## Amendment (2026-12-16)
 
 The last `Status in omp` bullet misdescribes `set_con`. It does not run `"{name} {value}"`. Since `795aab9de1` (2026-11-15, "set convars without the statement parser") it calls `Con::set` with a typed `omp_con::Value` and `Origin::Session` (`crates/app/src/rpc_mode.rs:952-959`). No RPC verb runs a console line: `crates/app/src/rpc_mode.rs` has no `exec` or line-runner call on the control plane. The closed gap and its owner decision stand, on a stronger footing.
+
+## Amendment (2026-12-16): remote administration is typed verbs, by owner decision
+
+Decision bullet 5 says remote administration MUST "parse and execute the same command stream" and that "a remote client sends the same lines a local console would". On 2026-12-11 the owner closed the one gap this left, a raw console-line RPC verb (closeout-plan item D4, `docs/research/adr-partials-closeout-plan.md:112`): no remote channel for raw console lines is intended, and RPC keeps typed verbs only. This amendment records that ruling; it adds no code.
+
+- Narrowed reading of bullet 5: console input, cfg files, aliases, binds and journal replay run the one command stream. A remote client reaches the same declared variables through typed verbs that call `Con::set` (`crates/app/src/rpc_mode.rs:952-959`). It does not send console lines.
+- The prohibition in Consequences still holds in its intended sense: no remote path mutates settings by a route other than the declared variables. Typed verbs write through the same `Con` registry and `Origin`, so they are not a second customization schema.
+- Nothing else remains open for this ADR. `bind`, `unbind`, `toggle` (bool flip, enum cycle, explicit value cycle), `alias`, `unalias`, `exec`, `dumpcfg` and `writecfg` are in `crates/con/src/builtins.rs` (`:113-241`); `+name` and `-name` press and release dispatch is in `crates/con/src/ctx.rs`; default bindings are the three cfg files in `crates/driver/src/keybindings/`; journal replay is `crates/driver/src/headless/con_journal.rs`. `crates/app/src/keybindings/config.rs` projects `Ctx::binds()` into a chord table and defines no second schema.
+- Reopen only if the owner asks for a console-line verb.
