@@ -3,7 +3,7 @@
 pub mod autoreply;
 mod description;
 pub mod hub;
-mod isolation_provider;
+pub mod isolation_provider;
 pub mod probe;
 pub mod revive;
 pub mod settings;
