@@ -22,6 +22,7 @@ use omp_walker::{
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+mod isolation;
 mod operations;
 
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod isolation_tests;
 
 use std::{fs, num, thread};
 
+pub use isolation::{BUILTIN_ISOLATION_PROVIDER, IsolationProvider, IsolationProviders};
 pub use operations::{
 	MergeOperation, MergePlan, WorkspaceOperationError, WorkspaceOperations, WorktreeMerge,
 };

@@ -3008,51 +3008,62 @@ impl EnvServer {
 		}
 		let cancel = CancellationToken::new();
 		let result = match operation {
-			Op::Create(request) => self
+			Op::Create(request) => match self
 				.environment_authorities()
 				.expect("workspace operation reached session-only host")
-				.workspace_ops
-				.create_worktree(&request, &cancel)
-				.map(|worktree| pb::WorktreeResult {
-					worktree:      Some(worktree),
-					conflicts:     Vec::new(),
-					artifact_hash: Bytes::new(),
-					artifact_size: 0,
-					branch:        None,
-					current:       None,
-					props:         Default::default(),
-				}),
-			Op::Destroy(request) => self
+				.isolation
+				.select(request.provider.as_deref())
+			{
+				Ok(provider) => provider.create(&request, &cancel).await,
+				Err(refused) => Err(refused),
+			}
+			.map(|worktree| pb::WorktreeResult {
+				worktree:      Some(worktree),
+				conflicts:     Vec::new(),
+				artifact_hash: Bytes::new(),
+				artifact_size: 0,
+				branch:        None,
+				current:       None,
+				props:         Default::default(),
+			}),
+			Op::Destroy(request) => match self
 				.environment_authorities()
 				.expect("workspace operation reached session-only host")
-				.workspace_ops
-				.destroy_worktree(&request, &cancel)
-				.map(|worktree| pb::WorktreeResult {
-					worktree:      Some(worktree),
-					conflicts:     Vec::new(),
-					artifact_hash: Bytes::new(),
-					artifact_size: 0,
-					branch:        None,
-					current:       None,
-					props:         Default::default(),
-				}),
-			Op::Merge(request) => self
+				.isolation
+				.owner_of(&request.id)
+			{
+				Ok(owner) => owner.destroy(&request, &cancel).await,
+				Err(missing) => Err(missing),
+			}
+			.map(|worktree| pb::WorktreeResult {
+				worktree:      Some(worktree),
+				conflicts:     Vec::new(),
+				artifact_hash: Bytes::new(),
+				artifact_size: 0,
+				branch:        None,
+				current:       None,
+				props:         Default::default(),
+			}),
+			Op::Merge(request) => match self
 				.environment_authorities()
 				.expect("workspace operation reached session-only host")
-				.workspace_ops
-				.merge_worktree(&request, &cancel)
-				.await
-				.map(|merge| pb::WorktreeResult {
-					worktree:      Some(merge.worktree),
-					conflicts:     merge.conflicts,
-					artifact_hash: merge
-						.artifact
-						.map_or_else(Bytes::new, |artifact| Bytes::copy_from_slice(&artifact.hash)),
-					artifact_size: merge.artifact.map_or(0, |artifact| artifact.size),
-					branch:        merge.branch.map(|branch| branch.to_string()),
-					current:       None,
-					props:         Default::default(),
-				}),
+				.isolation
+				.owner_of(&request.id)
+			{
+				Ok(owner) => owner.merge(&request, &cancel).await,
+				Err(missing) => Err(missing),
+			}
+			.map(|merge| pb::WorktreeResult {
+				worktree:      Some(merge.worktree),
+				conflicts:     merge.conflicts,
+				artifact_hash: merge
+					.artifact
+					.map_or_else(Bytes::new, |artifact| Bytes::copy_from_slice(&artifact.hash)),
+				artifact_size: merge.artifact.map_or(0, |artifact| artifact.size),
+				branch:        merge.branch.map(|branch| branch.to_string()),
+				current:       None,
+				props:         Default::default(),
+			}),
 			Op::Current(_request) => self
 				.environment_authorities()
 				.expect("workspace operation reached session-only host")

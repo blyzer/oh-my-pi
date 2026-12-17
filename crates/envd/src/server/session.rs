@@ -449,6 +449,7 @@ impl EnvServer {
 			Some(EnvironmentAuthorities {
 				documents,
 				_document_authority: None,
+				isolation: IsolationProviders::builtin(workspace_ops.clone()),
 				workspace_ops,
 				lsp_settings,
 				process_store: ProcessStore::new(state_dir.join("processes").join("meta.json")),
@@ -803,6 +804,7 @@ impl EnvServer {
 			Some(EnvironmentAuthorities {
 				documents,
 				_document_authority: document_authority,
+				isolation: IsolationProviders::builtin(workspace_ops.clone()),
 				workspace_ops,
 				lsp_settings,
 				process_store: ProcessStore::new(state_dir.join("processes").join("meta.json")),

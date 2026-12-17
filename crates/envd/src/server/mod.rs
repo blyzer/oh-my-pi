@@ -192,8 +192,8 @@ mod prelude {
 			WorkerSupervisor, WorkerUnavailable,
 		},
 		workspace::{
-			WorkspaceError, WorkspaceHost, WorkspaceOperationError, WorkspaceOperations,
-			WorkspaceSearchCase, WorkspaceSearchOptions,
+			IsolationProviders, WorkspaceError, WorkspaceHost, WorkspaceOperationError,
+			WorkspaceOperations, WorkspaceSearchCase, WorkspaceSearchOptions,
 		},
 		workspace_roots::WorkspaceRootHost,
 		write_scope::{self, WriteScope},
@@ -442,6 +442,8 @@ struct EnvironmentAuthorities {
 	documents:           DocumentHost,
 	_document_authority: Option<DocumentAuthority>,
 	workspace_ops:       WorkspaceOperations,
+	/// The isolation providers `env.worktree` routes to by id (ADR 0007 OV1).
+	isolation:           IsolationProviders,
 	lsp_settings:        LspSettings,
 	process_store:       ProcessStore,
 }

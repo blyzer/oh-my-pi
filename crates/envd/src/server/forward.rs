@@ -2372,6 +2372,10 @@ pub(in crate::server) async fn send_workspace_operation_error(
 		WorkspaceOperationError::Blob(error) => {
 			send_blob_error(responses, request_id, error).await;
 		},
+		WorkspaceOperationError::UnknownIsolationProvider { id: _ } => {
+			send_error(responses, request_id, pb::ProtocolErrorCode::Unsupported, &error.to_string())
+				.await;
+		},
 		WorkspaceOperationError::WorktreeNotFound { name: _ } => {
 			send_error(responses, request_id, pb::ProtocolErrorCode::NotFound, &error.to_string())
 				.await;
@@ -2398,6 +2402,7 @@ pub(in crate::server) async fn send_workspace_operation_error(
 		| WorkspaceOperationError::InputPaths { .. }
 		| WorkspaceOperationError::DenyGlobSet(_)
 		| WorkspaceOperationError::CredentialRules(_)
+		| WorkspaceOperationError::DuplicateIsolationProvider { .. }
 		| WorkspaceOperationError::InvalidWorktreeRecord(_) => {
 			send_error(responses, request_id, pb::ProtocolErrorCode::Internal, &error.to_string())
 				.await;

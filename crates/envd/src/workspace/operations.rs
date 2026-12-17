@@ -171,6 +171,19 @@ pub enum WorkspaceOperationError {
 	/// The built-in credential content rules failed to build.
 	#[error("credential content rules are invalid")]
 	CredentialRules(#[source] SecretRuleError),
+	/// A worktree named an isolation provider nothing registered (ADR 0007
+	/// OV1). The built-in view never answers for it.
+	#[error("isolation provider {id:?} is not available")]
+	UnknownIsolationProvider {
+		/// The requested provider id, verbatim.
+		id: Str,
+	},
+	/// An isolation provider id is already registered, or is the built-in id.
+	#[error("isolation provider {id:?} is already registered")]
+	DuplicateIsolationProvider {
+		/// The contested provider id.
+		id: Str,
+	},
 }
 
 /// Why a workspace generation identifier, manifest, or snapshot record was
@@ -921,6 +934,17 @@ impl WorkspaceOperations {
 			.lock()
 			.insert(id, record.clone());
 		worktree_info(&record)
+	}
+
+	/// Whether the built-in registry holds a worktree named `id`.
+	#[must_use]
+	pub fn has_worktree(&self, id: &str) -> bool {
+		self
+			.inner
+			.parking
+			.worktrees
+			.lock()
+			.contains_key(&Str::from(id))
 	}
 
 	/// Destroys an isolated root, refusing dirty content unless `force` is set.

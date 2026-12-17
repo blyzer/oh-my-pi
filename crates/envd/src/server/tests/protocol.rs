@@ -1061,6 +1061,7 @@ async fn test_server_with_scopes(
 		Some(EnvironmentAuthorities {
 			documents,
 			_document_authority: None,
+			isolation: IsolationProviders::builtin(workspace_ops.clone()),
 			workspace_ops,
 			lsp_settings: LspSettings::default(),
 			process_store: ProcessStore::new(state.path().join("processes/meta.json")),
