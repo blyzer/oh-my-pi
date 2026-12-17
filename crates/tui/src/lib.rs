@@ -138,6 +138,183 @@ pub use notify::{
 ///
 /// let _ = dom! { <text><box/></text> };
 /// ```
+///
+/// Each placement rule below has a compiling case and a `compile_fail` case per
+/// misplaced child it forbids. A `compile_fail` doctest passes on any compile
+/// error, so each owned tag is also shown compiling under its owner; the
+/// rejected cases reuse those tags with the parent changed.
+///
+/// `<segmented>` owns `<option>` as well as `<select>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <segmented><option>"a"</option></segmented> };
+/// ```
+///
+/// `<status>` owns `<segment>`, whose content is text:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <status><segment>"a"</segment></status> };
+/// ```
+///
+/// `<tabs>` owns `<tab>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <tabs><tab title="a"><text>"x"</text></tab></tabs> };
+/// ```
+///
+/// `<tree>` owns `<node>`, and a `<node>` nests `<node>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <tree><node>"root"<node>"leaf"</node></node></tree> };
+/// ```
+///
+/// `<todo>` owns `<task>`, and a `<task>` nests `<task>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <todo><task>"a"<task>"b"</task></task></todo> };
+/// ```
+///
+/// `<form>` owns `<field>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <form><field>"a"</field></form> };
+/// ```
+///
+/// `<wizard>` owns `<step>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <wizard><step title="a"><text>"x"</text></step></wizard> };
+/// ```
+///
+/// `<table>` owns `<tr>`, and a `<tr>` owns `<td>`:
+///
+/// ```
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <table><tr><td><text>"x"</text></td></tr></table> };
+/// ```
+///
+/// Everything above compiles; the cases below are each rejected at compile
+/// time.
+///
+/// A text-family tag other than `<text>` takes no element either:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <pre><box/></pre> };
+/// ```
+///
+/// An element inside `<segment>` is rejected:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <status><segment><box/></segment></status> };
+/// ```
+///
+/// A data tag at the root has no owner:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <option>"a"</option> };
+/// ```
+///
+/// `<segment>` outside `<status>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><segment>"a"</segment></box> };
+/// ```
+///
+/// `<tab>` outside `<tabs>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><tab title="a"/></box> };
+/// ```
+///
+/// `<node>` outside `<tree>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><node>"a"</node></box> };
+/// ```
+///
+/// `<task>` outside `<todo>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><task>"a"</task></box> };
+/// ```
+///
+/// `<field>` outside `<form>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><field>"a"</field></box> };
+/// ```
+///
+/// `<step>` outside `<wizard>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><step title="a"/></box> };
+/// ```
+///
+/// `<tr>` outside `<table>`:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><tr><td>"a"</td></tr></box> };
+/// ```
+///
+/// `<td>` outside `<tr>`, under another parent:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <box><td>"a"</td></box> };
+/// ```
+///
+/// `<td>` directly under `<table>`, outside a row:
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <table><td>"a"</td></table> };
+/// ```
+///
+/// A data tag under another owner's data tag (`<option>` is not a `<tab>`
+/// child):
+///
+/// ```compile_fail
+/// use omp_tui::dom;
+///
+/// let _ = dom! { <tabs><option>"a"</option></tabs> };
+/// ```
 pub use omp_macros::dom;
 pub use overlay::{Layer, OverlayAnchor, OverlayBand, OverlayId, OverlayMargin, OverlayOptions};
 pub use paste::{Pasted, PastedImage};
