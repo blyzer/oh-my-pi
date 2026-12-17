@@ -25,6 +25,11 @@ Status meanings:
   complete.
 - **HISTORICAL**: retained for traceability; not an active queue.
 
+## ADR 0006 — bridged-call relay (R6) and deferred admission (G1)
+
+- **PARTIAL** 0006-R6: carry invocation approvals and reflection across the executor cell spawn and each bridge task; preserve the write scope. Remote `remote-plain-test omp-envd` passed: 1661 passed, 2 skipped ([BuildBuddy](https://app.buildbuddy.io/invocation/9b2a3f3b-d574-47fa-91c3-0f1d56cdcd8d)). Both relay tests and the no-relay fallback passed; their bridged bash stand-in emits an amendment request, not an OS sandbox denial. The admitted builtin snapshot does not travel: it belongs to a particular admission analysis, which a nested command has not received. See the ADR's 2026-12-16 council ruling and sibling-task-local decision. Acceptance gap from independent review: the probe duplicates route selection rather than invoking production ShellExecHost::run; a real bridged bash denial reaching the invoking connection while the actual ExecHost route stays silent remains unverified.
+- **CLOSED (deferred by decision)** 0006-G1 / O-11: the 2026-10-04 deferral of per-call admission (`sv_eval_nested_approval`) and nested-call hooks stands. Session-scoped approvals exist, but reopening also requires a named extension/hook consumer or a reported nested call needing its own prompt. No slice follows (council 2026-12-16 under the 2026-12-14 owner delegation).
+
 ## Coordinator monitoring record
 
 - 2026-10-28: Native GitHub `run_watch` monitored PR #449 through all terminal
