@@ -1,10 +1,11 @@
 //! Property checks mirroring the safety invariants in `ElasticSlots.tla`.
 
 use omp_tui::{
-	Size,
-	components::Pre,
+	Prop, Size,
+	anim,
+	components::{Markdown, Pre},
 	slots::{
-		BlockId, BlockState, Claim, Delivered, Geometry, Mode, ResizePolicy, Slots,
+		BlockId, BlockState, Claim, Delivered, Geometry, Mode, ResizePolicy, STREAM_ID, Slots,
 		allocate_geometry, geometry_for,
 	},
 };
@@ -303,4 +304,100 @@ fn partial_delivery_restages_exact_undelivered_suffix() {
 	slots.commit(retry, Delivered::All);
 	assert_eq!(slots.logical_history().count(), 3);
 	assert_eq!(slots.state(id), BlockState::Committed);
+}
+
+/// ADR 0034 D9b production path: the host retires the maximal contiguous
+/// finalized prefix into history in creation order. A block finalized behind
+/// an active one waits for its turn; an append-only head contributes only
+/// the rows it has not already streamed; every committed row lands exactly
+/// once.
+#[test]
+fn retirement_commits_the_contiguous_finalized_prefix_in_creation_order() {
+	let width = 24;
+	let mut slots = Slots::new(width, 2, ResizePolicy::Rebuild);
+
+	// The user prompt seals as soon as it is written (finalize writes nothing).
+	let user = slots.open(Mode::Mutable);
+	slots.set(user, Pre::new().text("run the suite"));
+	slots.finalize(user);
+
+	// The assistant answer is the append-only head: under row pressure its
+	// stable prefix streams into history while the block stays live.
+	let answer = slots.open_with(
+		Mode::AppendOnly,
+		Markdown::new()
+			.with(Prop::Id, STREAM_ID)
+			.with(Prop::Reveal, "264ms"),
+	);
+	let source = "alpha one\nalpha two\nalpha three\nalpha four\nalpha five\n";
+	slots.append(answer, source);
+	let mut now = std::time::Duration::ZERO;
+	for _ in 0..400 {
+		now += anim::FRAME + std::time::Duration::from_millis(1);
+		slots.tick(now);
+		let plan = slots.plan();
+		slots.commit(plan, Delivered::All);
+		if slots.emitted(answer) > 0 {
+			break;
+		}
+	}
+	let streamed = slots.emitted(answer);
+	assert!(streamed > 0, "the append-only head streamed stable rows mid-answer");
+	slots.finalize(answer);
+
+	// A tool card is still running when the next answer part finalizes: the
+	// finalized block behind the active one cannot cross it into history.
+	let tool = slots.open(Mode::Mutable);
+	slots.set(tool, Pre::new().text("running tool"));
+	let later = slots.open_with(
+		Mode::AppendOnly,
+		Markdown::new()
+			.with(Prop::Id, STREAM_ID)
+			.with(Prop::Reveal, "264ms"),
+	);
+	slots.append(later, "omega tail\n");
+	slots.finalize(later);
+	assert_eq!(slots.state(later), BlockState::Finalized);
+
+	// Deliver everything the ledger will stage while the tool runs.
+	loop {
+		let plan = slots.plan();
+		let rows = plan.rows().len();
+		slots.commit(plan, Delivered::All);
+		if rows == 0 {
+			break;
+		}
+	}
+	let prefix = history(&slots);
+	assert!(
+		prefix.iter().all(|(owner, _, _)| *owner == user.get() || *owner == answer.get()),
+		"only the contiguous finalized prefix may commit: {prefix:?}"
+	);
+	let answer_rows = prefix.iter().filter(|(owner, _, _)| *owner == answer.get()).count();
+	assert!(answer_rows >= streamed, "the streamed prefix is retained, got {answer_rows}");
+
+	// The tool settles: the rest of the finalized prefix retires in creation
+	// order — tool rows, then the waiting answer tail — exactly once.
+	slots.finalize(tool);
+	loop {
+		let plan = slots.plan();
+		let rows = plan.rows().len();
+		slots.commit(plan, Delivered::All);
+		if rows == 0 {
+			break;
+		}
+	}
+	let full = history(&slots);
+	assert_eq!(full.len(), prefix.len() + slots.stream_rows(tool).max(1) + 1);
+	let mut last = (0_u32, 0_u32);
+	for &(owner, ordinal, _) in &full {
+		assert!(owner > last.0 || (owner == last.0 && ordinal == last.1 + 1));
+		last = (owner, ordinal);
+	}
+	assert_eq!(full.last().map(|(_, _, text)| text.as_str()), Some("omega tail"));
+	assert!(slots.plan().rows().is_empty(), "committed rows are never re-emitted");
+	assert_eq!(slots.state(user), BlockState::Committed);
+	assert_eq!(slots.state(answer), BlockState::Committed);
+	assert_eq!(slots.state(tool), BlockState::Committed);
+	assert_eq!(slots.state(later), BlockState::Committed);
 }

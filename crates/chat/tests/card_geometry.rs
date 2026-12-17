@@ -258,3 +258,126 @@ fn the_live_surface_contracts_older_cards_first_and_never_drops_a_call() {
 	}
 	assert!(contracted, "no card ever contracted between 80 and 36 rows");
 }
+
+/// The commands of the text-and-cards fixture, oldest first.
+const TEXT_CARDS: [&str; 4] = ["echo one", "echo two", "echo three", "echo four"];
+
+/// A settled session with an assistant answer ahead of four `bash` cards:
+/// the answer is append-only streamed text (owner decision Q2), the cards
+/// change in place.
+fn text_and_cards_session() -> test_support::ScratchSession {
+	let mut session = test_support::ScratchSession::create("geometry-text.oms");
+	session.begin_turn().expect("turn");
+	session.user("run them", Vec::new()).expect("user");
+	session
+		.assistant_start("test/model", "test", "test/model")
+		.expect("assistant");
+	let turn = *session
+		.dom()
+		.children(session.dom().body())
+		.last()
+		.expect("turn");
+	let assistant = *session
+		.dom()
+		.children(turn)
+		.iter()
+		.find(|handle| {
+			session
+				.dom()
+				.get(**handle)
+				.is_some_and(|node| node.tag == Tag::Known(KnownTag::Assistant))
+		})
+		.expect("assistant");
+	let text = session
+		.stream_open(assistant, PropId::Text.into())
+		.expect("text stream");
+	session
+		.stream_append(
+			text,
+			"alpha answer first\nalpha answer second\nalpha answer third",
+		)
+		.expect("text");
+	session.stream_close(text).expect("text close");
+	for (ordinal, command) in (1..).zip(TEXT_CARDS) {
+		let arguments =
+			serde_json::value::RawValue::from_string(json!({ "command": command }).to_string())
+				.expect("arguments");
+		let call = session
+			.call("bash", ordinal, &format!("call-{ordinal}"), None, Some(arguments), None)
+			.expect("call");
+		let outcome = serde_json::value::RawValue::from_string(
+			json!({ "content": [{ "type": "text", "text": format!("out {ordinal}") }] }).to_string(),
+		)
+		.expect("outcome");
+		session.settle(call, outcome).expect("settle");
+	}
+	session.assistant_end("stop").expect("assistant end");
+	session
+}
+
+const ANSWER: [&str; 3] = [
+	"alpha answer first",
+	"alpha answer second",
+	"alpha answer third",
+];
+
+
+/// Production path (ADR 0034 D9b, owner answers Q1 and Q2): finished blocks
+/// are not hidden on finalize, and append-only assistant text never takes a
+/// contracted form. With room the whole document shows; as the terminal
+/// shrinks the in-place cards give rows up oldest-first, and the answer only
+/// ever leaves as top-clipped whole lines — a suffix of itself, never a
+/// compact or pulse form.
+#[test]
+fn finished_blocks_are_not_hidden_and_answer_text_never_contracts() {
+	let mut session = text_and_cards_session();
+
+	// Q1: every finished block is on screen while the document fits.
+	let rows = surface_rows(&mut session, 80, 80);
+	let dump = rows.join("\n");
+	assert!(rows.iter().any(|row| row.contains("run them")), "user prompt:\n{dump}");
+	for line in ANSWER {
+		assert!(rows.iter().any(|row| row.contains(line)), "answer line `{line}`:\n{dump}");
+	}
+	for command in TEXT_CARDS {
+		assert!(
+			rows.iter().any(|row| row.contains(&format!("$ {command}"))),
+			"card `{command}`:\n{dump}"
+		);
+	}
+
+	// Q2 under pressure: cards contract oldest-first (D9a); the answer's
+	// visible lines are always a suffix of the answer — top-clipped whole
+	// lines — never a contracted form of it.
+	let mut saw_contract = false;
+	let mut previous: Option<Vec<bool>> = None;
+	for height in (30..=79_u16).rev() {
+		let rows = surface_rows(&mut session, 80, height);
+		let dump = rows.join("\n");
+		let mut mask = 0_u8;
+		for (index, line) in ANSWER.iter().enumerate() {
+			if rows.iter().any(|row| row.contains(line)) {
+				mask |= 1 << index;
+			}
+		}
+		assert!(
+			matches!(mask, 0b111 | 0b011 | 0b001 | 0b000),
+			"the answer showed a non-suffix at height {height} (mask {mask:#07b}):\n{dump}"
+		);
+		let full = TEXT_CARDS
+			.iter()
+			.map(|command| {
+				rows.iter()
+					.any(|row| row.contains(&format!("│ $ {command}")))
+			})
+			.collect::<Vec<_>>();
+		if let Some(previous) = &previous {
+			for (now, before) in full.iter().zip(previous) {
+				assert!(now <= before, "a card regained detail at {height}:\n{dump}");
+			}
+		}
+		saw_contract |= full.iter().any(|full| !full);
+		previous = Some(full);
+	}
+	assert!(saw_contract, "the cards contracted over the sweep");
+}
