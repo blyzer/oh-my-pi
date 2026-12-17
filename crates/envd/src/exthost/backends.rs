@@ -2,7 +2,6 @@
 
 use std::{
 	collections::BTreeMap,
-	fmt::Display,
 	fs, io,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -30,9 +29,11 @@ use super::{
 	},
 	params::{
 		DirectFilesystemAuthorityError, DirectFilesystemControlOwner, DirectFilesystemEntry,
-		DirectFilesystemExecutor, DirectFilesystemJournal, DirectFilesystemOutput,
-		DirectFilesystemStat, ParameterAuthorityError, ParameterControlOwner, ParameterOperation,
-		ParameterPathPart, ParameterPullRequest, ParameterPullResult, ParameterSource,
+		DirectFilesystemExecuteError, DirectFilesystemExecutor, DirectFilesystemJournal,
+		DirectFilesystemOutput, DirectFilesystemRequestError, DirectFilesystemStat,
+		ParameterAuthorityError, ParameterControlOwner, ParameterOperation, ParameterPathPart,
+		ParameterPullRequest, ParameterPullResult, ParameterRequestError, ParameterSource,
+		ParameterSourceError,
 	},
 };
 use crate::{
@@ -415,9 +416,7 @@ impl LiveParameterSource {
 	) -> Result<(), ParameterAuthorityError> {
 		let mut invocations = self.invocations.lock();
 		if invocations.contains_key(&invocation_id) {
-			return Err(ParameterAuthorityError::Source(Str::new_static(
-				"invocation parameter cursor is already registered",
-			)));
+			return Err(ParameterAuthorityError::Source(ParameterSourceError::AlreadyRegistered));
 		}
 		invocations.insert(
 			invocation_id,
@@ -440,11 +439,7 @@ impl LiveParameterSource {
 			.lock()
 			.get(invocation_id)
 			.cloned()
-			.ok_or_else(|| {
-				ParameterAuthorityError::Source(Str::new_static(
-					"live invocation argument cursor was not found",
-				))
-			})
+			.ok_or_else(|| ParameterAuthorityError::Source(ParameterSourceError::CursorMissing))
 	}
 }
 
@@ -459,18 +454,15 @@ fn parameter_path(path: &[ParameterPathPart]) -> Vec<ArgPath> {
 }
 
 fn pull_mode(request: &ParameterPullRequest) -> Result<PullMode, ParameterAuthorityError> {
-	let offset = usize::try_from(request.offset.unwrap_or(0)).map_err(|_| {
-		ParameterAuthorityError::Invalid(Str::new_static("parameter offset is too large"))
-	})?;
+	let offset = usize::try_from(request.offset.unwrap_or(0))
+		.map_err(|_| ParameterAuthorityError::Invalid(ParameterRequestError::OffsetTooLarge))?;
 	Ok(match request.mode.as_deref().unwrap_or("value") {
 		"value" | "complete" => PullMode::Complete,
 		"started" => PullMode::Started,
 		"text" | "chunk" => PullMode::Chunk(offset),
 		"line" => PullMode::Line(offset),
 		_ => {
-			return Err(ParameterAuthorityError::Invalid(Str::new_static(
-				"unknown parameter pull mode",
-			)));
+			return Err(ParameterAuthorityError::Invalid(ParameterRequestError::UnknownPullMode));
 		},
 	})
 }
@@ -538,7 +530,7 @@ async fn run_parameter_pull(
 			let mut path = parameter_path(&request.path);
 			if request.operation == ParameterOperation::ArrayNext {
 				path.push(ArgPath::Index(request.index.ok_or_else(|| {
-					ParameterAuthorityError::Invalid(Str::new_static("array_next requires index"))
+					ParameterAuthorityError::Invalid(ParameterRequestError::ArrayIndexRequired)
 				})?));
 			}
 			let pulled = {
@@ -555,10 +547,7 @@ async fn run_parameter_pull(
 						},
 						interrupt = live.params.next_interrupt() => {
 							let interrupt = interrupt.map_err(parameter_source_error)?;
-							return Err(ParameterAuthorityError::Source(Str::from(format!(
-								"parameter pull interrupted: {}: {}",
-								interrupt.class, interrupt.reason
-							))));
+							return Err(ParameterAuthorityError::Source(ParameterSourceError::Interrupted(interrupt)));
 						},
 					}
 				} else {
@@ -572,17 +561,13 @@ async fn run_parameter_pull(
 				return pulled_json(pulled);
 			}
 			let PulledKind::Complete(value) = pulled.kind else {
-				return Err(ParameterAuthorityError::Invalid(Str::new_static(
-					"object_next path is not an object",
-				)));
+				return Err(ParameterAuthorityError::Invalid(ParameterRequestError::NotAnObject));
 			};
 			let Some(object) = value.as_object() else {
-				return Err(ParameterAuthorityError::Invalid(Str::new_static(
-					"object_next path is not an object",
-				)));
+				return Err(ParameterAuthorityError::Invalid(ParameterRequestError::NotAnObject));
 			};
 			let index = usize::try_from(request.index.unwrap_or(0)).map_err(|_| {
-				ParameterAuthorityError::Invalid(Str::new_static("object index is too large"))
+				ParameterAuthorityError::Invalid(ParameterRequestError::ObjectIndexTooLarge)
 			})?;
 			Ok(match object.iter().nth(index) {
 				Some((key, value)) => json!({
@@ -597,8 +582,8 @@ async fn run_parameter_pull(
 	}
 }
 
-fn parameter_source_error(error: impl Display) -> ParameterAuthorityError {
-	ParameterAuthorityError::Source(Str::from(error.to_string()))
+fn parameter_source_error(error: impl Into<ParameterSourceError>) -> ParameterAuthorityError {
+	ParameterAuthorityError::Source(error.into())
 }
 
 #[async_trait]
@@ -610,11 +595,11 @@ impl ParameterSource for LiveParameterSource {
 	) -> Result<ParameterPullResult, ParameterAuthorityError> {
 		let invocation = self.invocation(request.invocation_id.as_str())?;
 		let mut live = tokio::select! {
-			_ = cancel.cancelled() => return Err(ParameterAuthorityError::Source(Str::new_static("parameter pull cancelled"))),
+			_ = cancel.cancelled() => return Err(ParameterAuthorityError::Source(ParameterSourceError::Cancelled)),
 			live = invocation.lock() => live,
 		};
 		let value = tokio::select! {
-			_ = cancel.cancelled() => return Err(ParameterAuthorityError::Source(Str::new_static("parameter pull cancelled"))),
+			_ = cancel.cancelled() => return Err(ParameterAuthorityError::Source(ParameterSourceError::Cancelled)),
 			result = run_parameter_pull(&mut live, &request) => result?,
 		};
 		Ok(ParameterPullResult(value))
@@ -746,7 +731,7 @@ impl DirectFilesystemJournal for DurableDirectFilesystemJournal {
 		};
 		append_json_line(&self.path, &self.append, &record)
 			.await
-			.map_err(DirectFilesystemAuthorityError::audit)?;
+			.map_err(DirectFilesystemAuthorityError::Audit)?;
 		Ok(Str::from(receipt))
 	}
 }
@@ -784,7 +769,7 @@ impl DirectFilesystemExecutor for HostDirectFilesystemExecutor {
 	) -> Result<DirectFilesystemOutput, DirectFilesystemAuthorityError> {
 		let operation = execute_filesystem(request);
 		tokio::select! {
-			_ = cancel.cancelled() => Err(DirectFilesystemAuthorityError::Execute(Str::new_static("direct-filesystem request cancelled"))),
+			_ = cancel.cancelled() => Err(DirectFilesystemAuthorityError::Execute(DirectFilesystemExecuteError::Cancelled)),
 			result = operation => result,
 		}
 	}
@@ -793,8 +778,9 @@ impl DirectFilesystemExecutor for HostDirectFilesystemExecutor {
 async fn execute_filesystem(
 	request: AuditedDirectFilesystemRequest,
 ) -> Result<DirectFilesystemOutput, DirectFilesystemAuthorityError> {
-	let failure =
-		|error: io::Error| DirectFilesystemAuthorityError::Execute(Str::from(error.to_string()));
+	let failure = |error: io::Error| {
+		DirectFilesystemAuthorityError::Execute(DirectFilesystemExecuteError::Io(error))
+	};
 	match request.operation.as_str() {
 		"read" => {
 			let file = tokio::fs::File::open(&request.path)
@@ -802,9 +788,9 @@ async fn execute_filesystem(
 				.map_err(failure)?;
 			let size = file.metadata().await.map_err(failure)?.len();
 			if size > MAX_DIRECT_FILESYSTEM_BYTES as u64 {
-				return Err(DirectFilesystemAuthorityError::Execute(Str::new_static(
-					"file exceeds 1 MiB response ceiling",
-				)));
+				return Err(DirectFilesystemAuthorityError::Execute(
+					DirectFilesystemExecuteError::FileTooLarge,
+				));
 			}
 			let mut bytes = Vec::with_capacity(size as usize);
 			file
@@ -813,17 +799,17 @@ async fn execute_filesystem(
 				.await
 				.map_err(failure)?;
 			if bytes.len() > MAX_DIRECT_FILESYSTEM_BYTES {
-				return Err(DirectFilesystemAuthorityError::Execute(Str::new_static(
-					"file exceeds 1 MiB response ceiling",
-				)));
+				return Err(DirectFilesystemAuthorityError::Execute(
+					DirectFilesystemExecuteError::FileTooLarge,
+				));
 			}
 			Ok(DirectFilesystemOutput::Bytes(Bytes::from(bytes)))
 		},
 		"write" => {
 			if request.data.len() > MAX_DIRECT_FILESYSTEM_BYTES {
-				return Err(DirectFilesystemAuthorityError::Invalid(Str::new_static(
-					"payload exceeds 1 MiB",
-				)));
+				return Err(DirectFilesystemAuthorityError::Invalid(
+					DirectFilesystemRequestError::PayloadTooLarge,
+				));
 			}
 			let mut file = tokio::fs::File::create(&request.path)
 				.await
@@ -848,9 +834,9 @@ async fn execute_filesystem(
 				response_bytes =
 					response_bytes.saturating_add(path.len().saturating_mul(6).saturating_add(64));
 				if response_bytes > MAX_DIRECT_FILESYSTEM_BYTES {
-					return Err(DirectFilesystemAuthorityError::Execute(Str::new_static(
-						"directory listing exceeds 1 MiB response ceiling",
-					)));
+					return Err(DirectFilesystemAuthorityError::Execute(
+						DirectFilesystemExecuteError::ListingTooLarge,
+					));
 				}
 				entries.push(DirectFilesystemEntry {
 					path: Str::from(path),
@@ -881,7 +867,9 @@ async fn execute_filesystem(
 			}
 			Ok(DirectFilesystemOutput::Applied)
 		},
-		_ => Err(DirectFilesystemAuthorityError::Invalid(Str::new_static("unsupported operation"))),
+		_ => Err(DirectFilesystemAuthorityError::Invalid(
+			DirectFilesystemRequestError::UnsupportedOperation,
+		)),
 	}
 }
 
