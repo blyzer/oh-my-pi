@@ -55,6 +55,7 @@ async fn bare_vendor_env_var_leases_for_brokered_anthropic_route() {
 			account:     None,
 			principal:   None,
 			valid_after: SystemTime::now(),
+			credential: Default::default(),
 		})
 		.await
 		.expect("vendor environment name leases without a stored account");

@@ -17,7 +17,8 @@ pub use pin::{
 pub use pool::{
 	AccountPin, AccountPool, AccountPoolError, AccountPoolEvent, AccountRecord,
 	AccountRegistrationError, AccountSelection, AccountSelectionRequest, CandidateEvidence,
-	CooldownReason, Eligibility, QuotaReservePolicy, RotationPolicy, SelectionReceipt,
+	CooldownReason, CredentialKindProbe, Eligibility, FnCredentialKindProbe, QuotaReservePolicy,
+	RotationPolicy, SelectionReceipt, StoredCredentialKind,
 };
 pub use quota::{
 	QuotaAvailability, QuotaObservation, QuotaProvenance, QuotaState, QuotaWindow, QuotaWindowId,

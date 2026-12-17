@@ -1386,6 +1386,8 @@ mod tests {
 				capabilities:     Arc::from([]),
 			},
 			wire_target:         None,
+			credential:          omp_catalog::CredentialSelection::Auto,
+			explicit_chain:      false,
 		};
 		let mut call = Call::new(
 			CallMeta {
@@ -1404,6 +1406,7 @@ mod tests {
 				}),
 				debug_session: None,
 				response_hooks: Default::default(),
+				chain: std::sync::Arc::from([]),
 			},
 			OperationCall::Chat(Arc::new(ChatRequest {
 				messages:          Arc::from([]),

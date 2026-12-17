@@ -292,6 +292,7 @@ impl ConsoleUsageManager {
 							account:     Some(account.clone()),
 							principal:   Some(principal.clone()),
 							valid_after: SystemTime::now(),
+							credential:  Default::default(),
 						})
 						.await
 						.ok(),

@@ -209,6 +209,7 @@ impl CommitGenerator {
 			session:        None,
 			debug_session:  None,
 			response_hooks: Default::default(),
+			chain:          std::sync::Arc::from([]),
 		};
 		let answer = omp_ai::router::execute_registry_call(
 			self.registry.clone(),

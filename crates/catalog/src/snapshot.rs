@@ -758,6 +758,42 @@ impl Catalog {
 			})
 	}
 
+	/// Whether the provider has an authentication specification able to serve a
+	/// credential-pinned selector entry (ADR 0077 PRV-04).
+	///
+	/// `OAuth` requires an OAuth flow specification; `ApiKey` accepts the
+	/// static key/bearer/session-token specifications. `Auto` and unknown
+	/// providers are always supported — kind eligibility is a runtime
+	/// concern, not a catalog one.
+	pub fn credential_kind_supported(
+		&self,
+		provider: &ProviderId<str>,
+		credential: crate::CredentialSelection,
+	) -> bool {
+		use crate::CredentialSelection as Pin;
+		let (Pin::OAuth | Pin::ApiKey) = credential else {
+			return true;
+		};
+		let Some(definition) = self.provider(provider) else {
+			return true;
+		};
+		definition
+			.auth
+			.iter()
+			.filter_map(|id| self.auth_spec(id))
+			.any(|spec| match credential {
+				Pin::OAuth => spec.kind == crate::AuthSpecKind::Oauth,
+				Pin::ApiKey => matches!(
+					spec.kind,
+					crate::AuthSpecKind::ApiKey
+						| crate::AuthSpecKind::Bearer
+						| crate::AuthSpecKind::OptionalBearer
+						| crate::AuthSpecKind::OmpSession
+				),
+				Pin::Auto => true,
+			})
+	}
+
 	/// Looks up an interned authentication specification.
 	pub fn auth_spec(&self, id: &AuthSpecId<str>) -> Option<&AuthSpec> {
 		self

@@ -27,8 +27,8 @@ use url::Url;
 use crate::{
 	ProviderId,
 	account::{
-		AccountPool, AccountSelection, AccountSelectionRequest, PinFailure, RateAvailability,
-		RotationPolicy,
+		AccountPool, AccountSelection, AccountSelectionRequest, Eligibility, PinFailure,
+		RateAvailability, RotationPolicy,
 	},
 	auth::{
 		AuthManager, AuthScheme, AwsCredentialError, AwsRegistryAvailability, CredentialApplyError,
@@ -2380,6 +2380,15 @@ struct RouteAccountSelector {
 	invocation:    bool,
 }
 
+/// The credential-kind constraint of the chain entry the call's current
+/// plan serves; `Auto` when the call carries no explicit chain.
+fn active_credential(call: &Call) -> omp_catalog::CredentialSelection {
+	call
+		.execution
+		.as_ref()
+		.map_or(omp_catalog::CredentialSelection::Auto, |plan| plan.credential)
+}
+
 impl AccountSelector<Call> for RouteAccountSelector {
 	type Account = RouteAccount;
 
@@ -2411,6 +2420,7 @@ impl AccountSelector<Call> for RouteAccountSelector {
 			.account_pins
 			.for_provider(&self.provider)
 			.cloned();
+		let credential = active_credential(call);
 		// A pinned account may belong to another principal than the bound
 		// provider state: selection must reach it, and the session layer then
 		// reseeds the account-bound state instead of this selector refusing it.
@@ -2439,6 +2449,7 @@ impl AccountSelector<Call> for RouteAccountSelector {
 			now: SystemTime::now(),
 			quota_scope,
 			pin: pin.clone(),
+			credential,
 		};
 		let failure = match self.pool.select(&request) {
 			Ok(selection) => return Ok(RouteAccount::Authenticated(Box::new(selection))),
@@ -2459,6 +2470,20 @@ impl AccountSelector<Call> for RouteAccountSelector {
 				.code(Str::new_static(reason.into()))
 				.detail(ErrorDetail::AccountPin { provider: self.provider.clone(), reason }),
 			);
+		}
+		if credential != omp_catalog::CredentialSelection::Auto
+			&& !failure.receipt.candidates.is_empty()
+			&& failure
+				.receipt
+				.candidates
+				.iter()
+				.all(|candidate| candidate.eligibility == Eligibility::Disabled)
+		{
+			return Err(credential_failure(
+				context,
+				&self.provider,
+				CredentialFailure::DisabledCredential,
+			));
 		}
 		if failure.receipt.candidates.is_empty() && allow_brokered {
 			return Ok(RouteAccount::Brokered {
@@ -2548,6 +2573,7 @@ impl LeaseProvider<Call, RouteAccount> for RouteLeaseProvider {
 					account:     account.clone(),
 					principal:   principal.clone(),
 					valid_after: SystemTime::now(),
+					credential:  active_credential(call),
 				};
 				match if refreshing {
 					self.source.refresh_account(need).await
@@ -2603,6 +2629,20 @@ impl LeaseProvider<Call, RouteAccount> for RouteLeaseProvider {
 							context,
 							&self.provider,
 							CredentialFailure::RefreshOutcomeUnknown,
+						));
+					},
+					Err(CredentialError::RefreshUnavailable) => {
+						return Err(credential_failure(
+							context,
+							&self.provider,
+							CredentialFailure::RefreshUnavailable,
+						));
+					},
+					Err(CredentialError::InvocationConflict) => {
+						return Err(credential_failure(
+							context,
+							&self.provider,
+							CredentialFailure::InvocationConflict,
 						));
 					},
 					Err(CredentialError::RefreshFailed) => {
@@ -2694,7 +2734,9 @@ fn keep_significant(kept: &mut Option<CredentialFailure>, reason: CredentialFail
 			| CredentialFailure::NotRenewable
 			| CredentialFailure::RefreshFailed
 			| CredentialFailure::RefreshOutcomeUnknown
-			| CredentialFailure::SourceFailed => 0,
+			| CredentialFailure::SourceFailed
+			| CredentialFailure::RefreshUnavailable => 0,
+			CredentialFailure::DisabledCredential | CredentialFailure::InvocationConflict => 2,
 		}
 	}
 	if kept.is_none_or(|kept| significance(reason) > significance(kept)) {
@@ -3655,6 +3697,7 @@ mod tests {
 				account:     Some(account),
 				principal:   Some(principal),
 				valid_after: SystemTime::UNIX_EPOCH,
+				credential:  Default::default(),
 			})
 			.await
 			.expect("stored OAuth grant leases")
@@ -4452,10 +4495,13 @@ mod tests {
 				capabilities:     Arc::from([]),
 			},
 			wire_target:         None,
+			credential:          omp_catalog::CredentialSelection::Auto,
+			explicit_chain:      false,
 		};
 		let call = Call {
 			id: RequestId::new("credential-shaping-discovery"),
 			target: Target::RouteService(route.id.clone()),
+			chain: std::sync::Arc::from([]),
 			deadline: None,
 			budget,
 			session: None,
@@ -5742,7 +5788,7 @@ mod tests {
 		.await
 		.expect_err("the token endpoint is down");
 		assert_eq!(failed.kind, ErrorKind::Authentication);
-		assert_eq!(credential_reason(&failed), Some(CredentialFailure::RefreshFailed));
+		assert_eq!(credential_reason(&failed), Some(CredentialFailure::RefreshUnavailable));
 	}
 
 	/// A stored static key past its expiry is reported as expired: the
@@ -5768,8 +5814,8 @@ mod tests {
 		)
 		.await
 		.expect_err("the renewal failed");
-		assert_eq!(failed.code.as_deref(), Some("refresh_failed"));
-		assert_eq!(credential_reason(&failed), Some(CredentialFailure::RefreshFailed));
+		assert_eq!(failed.code.as_deref(), Some("refresh_unavailable"));
+		assert_eq!(credential_reason(&failed), Some(CredentialFailure::RefreshUnavailable));
 	}
 
 	/// A selected stored account whose row no authentication can lease (OAuth

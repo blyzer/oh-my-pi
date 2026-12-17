@@ -1104,6 +1104,7 @@ fn quota_exhaustion_rotates_accounts_without_confusing_identity_or_rate_state() 
 			now,
 			quota_scope: None,
 			pin: None,
+			credential: Default::default(),
 		})
 		.unwrap();
 	assert_eq!(selected.record.account, AccountId::new("fixture-account-beta"));
@@ -1208,6 +1209,7 @@ async fn client_plans_without_service_effects_executes_the_exact_route_and_rejec
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	};
 	let request = chat_request(Vec::new());
 	let mut client = Client::new(registry.service(), router.clone(), meta.clone());
@@ -1246,6 +1248,7 @@ async fn client_plans_without_service_effects_executes_the_exact_route_and_rejec
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	};
 	let unsupported_error = Client::new(registry.service(), router.clone(), unsupported_meta)
 		.plan(&unsupported_request)
@@ -1261,6 +1264,7 @@ async fn client_plans_without_service_effects_executes_the_exact_route_and_rejec
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	};
 	let unknown_error = Client::new(registry.service(), router.clone(), unknown_meta)
 		.plan(&request)

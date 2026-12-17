@@ -334,6 +334,7 @@ async fn sample(
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	};
 	let mut request = cli::chat_request(challenge.prompt);
 	request.max_output_tokens = Some(challenge.max_tokens);

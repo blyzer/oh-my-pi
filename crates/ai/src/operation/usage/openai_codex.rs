@@ -642,6 +642,7 @@ impl CodexRedemption {
 				account:     Some(account.to_owned()),
 				principal:   Some(principal),
 				valid_after: SystemTime::now(),
+				credential:  Default::default(),
 			})
 			.await
 		else {

@@ -80,6 +80,7 @@ impl PlacementCredentials for StoredPlacementCredentials {
 				account:     Some(account),
 				principal:   None,
 				valid_after: SystemTime::now(),
+				credential: Default::default(),
 			})
 			.await
 	}

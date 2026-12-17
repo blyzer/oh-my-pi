@@ -412,6 +412,7 @@ async fn lease_on(
 			account: Some(omp_ai::AccountId::from(account)),
 			principal: None,
 			valid_after: SystemTime::now(),
+			credential: Default::default(),
 		})
 		.await
 }
@@ -885,6 +886,7 @@ async fn a_configured_auth_leaves_no_lasting_kind_change() {
 			account:     Some(account.clone()),
 			principal:   None,
 			valid_after: SystemTime::now(),
+			credential: Default::default(),
 		});
 		async move { lease.await.ok().map(|lease| lease.kind()) }
 	};

@@ -108,6 +108,7 @@ fn meta(model: &ModelKey) -> CallMeta {
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	}
 }
 

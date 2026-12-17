@@ -24,7 +24,9 @@ use omp_core::Str;
 
 use crate::{
 	answer::{Answer, AnswerBody, ResponseMeta},
-	call::{Call, CallAffinity, InferenceAttribution, OperationCall, SessionRequest, Target},
+	call::{
+		Call, CallAffinity, CallEntry, InferenceAttribution, OperationCall, SessionRequest, Target,
+	},
 	catalog::{ModelKey, OperationKind, ProviderId, RouteId},
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	id::RequestId,
@@ -65,6 +67,8 @@ pub struct OperationRequest<T> {
 	pub id:             RequestId,
 	/// Resolved model and route constraint.
 	pub target:         Target,
+	/// Ordered explicit chain entries; empty keeps configured retry chains.
+	pub chain:          Arc<[CallEntry]>,
 	/// Absolute execution deadline.
 	pub deadline:       Option<Instant>,
 	/// Cross-attempt budget.
@@ -92,6 +96,7 @@ impl<T> OperationRequest<T> {
 		Self {
 			id: call.id.clone(),
 			target: call.target.clone(),
+			chain: call.chain.clone(),
 			deadline: call.deadline,
 			budget: call.budget.clone(),
 			session: call.session.clone(),
@@ -110,6 +115,7 @@ impl<T> OperationRequest<T> {
 		Call {
 			id:             self.id,
 			target:         self.target,
+			chain:          self.chain,
 			deadline:       self.deadline,
 			budget:         self.budget,
 			session:        self.session,

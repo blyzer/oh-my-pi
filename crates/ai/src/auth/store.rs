@@ -1573,6 +1573,59 @@ impl StoredCredentialSource {
 	/// so the answer is known before any future is returned.
 	fn lease_now(&self, need: CredentialNeed) -> Result<CredentialLease, CredentialError> {
 		let account = need.account.ok_or(CredentialError::Unavailable)?;
+		// A credential-pinned entry filters by stored kind metadata before any
+		// decrypt-and-try: OAuth pins take only renewable OAuth rows, API-key
+		// pins only static key material, and unknown kinds are ineligible.
+		match need.credential {
+			omp_catalog::CredentialSelection::Auto => {},
+			omp_catalog::CredentialSelection::OAuth => {
+				let metadata = self.store.metadata(&account).map_err(|error| match error {
+					StoreError::Key(KeyError::Unavailable) => {
+						CredentialError::StorageLocked {
+							cause: CredentialStorageLock::NoKeySource,
+						}
+					},
+					StoreError::Key(KeyError::OsCredential) => {
+						CredentialError::StorageLocked {
+							cause: CredentialStorageLock::KeychainRefused,
+						}
+					},
+					_ => CredentialError::SourceFailure,
+				})?;
+				if !metadata.is_some_and(|metadata| metadata.kind == OAUTH_RENEWABLE_KIND) {
+					return Err(CredentialError::Unavailable);
+				}
+			},
+			omp_catalog::CredentialSelection::ApiKey => {
+				let metadata = self.store.metadata(&account).map_err(|error| match error {
+					StoreError::Key(KeyError::Unavailable) => {
+						CredentialError::StorageLocked {
+							cause: CredentialStorageLock::NoKeySource,
+						}
+					},
+					StoreError::Key(KeyError::OsCredential) => {
+						CredentialError::StorageLocked {
+							cause: CredentialStorageLock::KeychainRefused,
+						}
+					},
+					_ => CredentialError::SourceFailure,
+				})?;
+				let api_key_material = metadata.is_some_and(|metadata| {
+					metadata.kind != OAUTH_RENEWABLE_KIND
+						&& matches!(
+							metadata.kind.parse::<CredentialKind>(),
+							Ok(
+								CredentialKind::ApiKey
+									| CredentialKind::Bearer
+									| CredentialKind::SessionToken
+							)
+						)
+				});
+				if !api_key_material {
+					return Err(CredentialError::Unavailable);
+				}
+			},
+		}
 		if let Ok(stored) = self.store.load_oauth_bundle(&account) {
 			let lease = oauth::lease_stored_bundle(stored, need.valid_after)?;
 			if need
@@ -2384,6 +2437,7 @@ mod tests {
 				account:     Some(account),
 				principal:   Some(PrincipalId::new("principal")),
 				valid_after: UNIX_EPOCH + Duration::from_millis(101),
+				credential: Default::default(),
 			})
 			.await
 			.expect("opaque lease");
@@ -2429,6 +2483,7 @@ mod tests {
 					account:     Some(account.clone()),
 					principal:   Some(PrincipalId::new("principal")),
 					valid_after: UNIX_EPOCH + Duration::from_millis(101),
+					credential: Default::default(),
 				})
 				.await
 				.expect_err("no key decrypts the stored account");

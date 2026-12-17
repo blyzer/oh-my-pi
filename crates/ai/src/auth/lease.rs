@@ -802,6 +802,9 @@ pub struct CredentialNeed {
 	pub principal:   Option<PrincipalId>,
 	/// Earliest acceptable expiry to avoid leasing nearly-expired credentials.
 	pub valid_after: SystemTime,
+	/// Credential-kind constraint from an explicit chain entry; `Auto` keeps
+	/// ordinary source order.
+	pub credential: omp_catalog::CredentialSelection,
 }
 
 /// Failure to acquire or reject a credential without retaining source text.
@@ -833,6 +836,13 @@ pub enum CredentialError {
 	/// is never sent again (ADR 0078 S4).
 	#[error("credential refresh outcome is unknown")]
 	RefreshOutcomeUnknown,
+	/// A renewable credential's refresh failed transiently; the account is
+	/// not disabled and the entry may be skipped.
+	#[error("credential refresh is temporarily unavailable")]
+	RefreshUnavailable,
+	/// An invocation API key conflicts with an OAuth-pinned entry.
+	#[error("invocation credential conflicts with the pinned credential kind")]
+	InvocationConflict,
 	/// A source produced a credential of another kind than the catalog
 	/// authentication it was leased for.
 	#[error("credential is {actual} but the authentication requires {expected}")]

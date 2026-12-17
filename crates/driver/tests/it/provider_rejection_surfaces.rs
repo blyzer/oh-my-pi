@@ -171,6 +171,7 @@ async fn rejected_chat(status: &'static str) -> (omp_ai::Error, usize) {
 			session:        None,
 			debug_session:  None,
 			response_hooks: Default::default(),
+			chain:          std::sync::Arc::from([]),
 		},
 		CallAffinity::none(),
 	);

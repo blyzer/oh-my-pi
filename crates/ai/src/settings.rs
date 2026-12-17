@@ -1342,6 +1342,7 @@ mod tests {
 				session:        None,
 				debug_session:  None,
 				response_hooks: Default::default(),
+				chain:          std::sync::Arc::from([]),
 			},
 			OperationCall::Auth(sync::Arc::new(crate::call::AuthRequest::ListAccounts {
 				provider: None,

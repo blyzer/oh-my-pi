@@ -1043,6 +1043,7 @@ impl AuthLoginEngine for CredentialAcquisitionLoginEngine {
 							account: Some(account.clone()),
 							principal: Some(principal.clone()),
 							valid_after: SystemTime::now(),
+							credential: Default::default(),
 						})
 						.await
 						.map_err(|error| credential_error(&provider_id, error))?;
@@ -1398,6 +1399,14 @@ fn refresh_failure(error: &Error, unrenewable: CredentialError) -> CredentialErr
 			Some(ErrorDetail::Credential { reason: CredentialFailure::RefreshOutcomeUnknown, .. }),
 		) => CredentialError::RefreshOutcomeUnknown,
 		(ErrorKind::Cancelled, _) => CredentialError::Cancelled,
+		(
+			ErrorKind::Connectivity
+			| ErrorKind::Dns
+			| ErrorKind::Tls
+			| ErrorKind::DeadlineExceeded
+			| ErrorKind::RateLimited,
+			_,
+		) => CredentialError::RefreshUnavailable,
 		_ => CredentialError::RefreshFailed,
 	}
 }
@@ -1833,6 +1842,28 @@ impl AuthManager {
 				return Err(AuthManagerBuildError::MissingLoginEngine(method.into()));
 			}
 		}
+		// Non-secret stored-kind probe for credential-pinned chain entries:
+		// pool selection filters by kind before any decrypt-and-try
+		// (ADR 0077 PRV-04).
+		{
+			let store = Arc::clone(&store);
+			accounts.set_credential_kind_probe(Arc::new(crate::account::FnCredentialKindProbe(
+				move |account: &AccountId<str>| {
+					let metadata = store.metadata(account).ok()??;
+					Some(match metadata.kind.as_str() {
+						OAUTH_RENEWABLE_KIND => crate::account::StoredCredentialKind::OAuth,
+						kind => match kind.parse::<CredentialKind>() {
+							Ok(
+								CredentialKind::ApiKey
+								| CredentialKind::Bearer
+								| CredentialKind::SessionToken,
+							) => crate::account::StoredCredentialKind::ApiKey,
+							_ => crate::account::StoredCredentialKind::Unknown,
+						},
+					})
+				},
+			)));
+		}
 		Ok(Self {
 			catalog,
 			store,
@@ -2036,6 +2067,7 @@ impl AuthManager {
 			account: Some(account.account),
 			principal: Some(account.principal),
 			valid_after: SystemTime::now() + time::Duration::from_secs(30),
+			credential: Default::default(),
 		};
 		let lease = if let Some(rejected) = rejected {
 			self.broker.refresh_lease(rejected, need).await?
@@ -2562,6 +2594,18 @@ fn credential_error(provider: &ProviderId, error: CredentialError) -> Error {
 			ErrorKind::CredentialStorageUnavailable,
 			ErrorPhase::Authentication,
 			RetryAction::Never,
+			ExecutionReceipt::default(),
+		),
+		CredentialError::RefreshUnavailable => Error::credential(
+			provider.clone(),
+			CredentialFailure::RefreshUnavailable,
+			RetryAction::ReselectRoute,
+			ExecutionReceipt::default(),
+		),
+		CredentialError::InvocationConflict => Error::credential(
+			provider.clone(),
+			CredentialFailure::InvocationConflict,
+			RetryAction::ReselectRoute,
 			ExecutionReceipt::default(),
 		),
 		CredentialError::Unavailable
@@ -3183,6 +3227,7 @@ mod tests {
 				account: Some(hf.account_id.clone()),
 				principal: None,
 				valid_after: SystemTime::now(),
+				credential: Default::default(),
 			})
 			.await
 			.expect("bearer lease");
@@ -3465,6 +3510,7 @@ mod tests {
 			account:     Some(key.account_id.clone()),
 			principal:   None,
 			valid_after: SystemTime::now(),
+			credential:  Default::default(),
 		};
 		assert_eq!(
 			source.refresh_lease(need()).await.expect_err("no renewal"),
@@ -3510,9 +3556,10 @@ mod tests {
 			account:     Some(account.clone()),
 			principal:   None,
 			valid_after: SystemTime::now(),
+			credential:  Default::default(),
 		};
 		for (kind, expected) in [
-			(ErrorKind::Connectivity, CredentialError::RefreshFailed),
+			(ErrorKind::Connectivity, CredentialError::RefreshUnavailable),
 			(ErrorKind::Cancelled, CredentialError::Cancelled),
 		] {
 			let source = RefreshingCredentialSource::new(
@@ -4214,6 +4261,7 @@ mod tests {
 				account:     Some(AccountId::from("account")),
 				principal:   Some(PrincipalId::from("principal")),
 				valid_after: SystemTime::now(),
+				credential:  Default::default(),
 			})
 			.await
 			.expect("forced refreshed lease");
@@ -4234,6 +4282,7 @@ mod tests {
 				account:     Some(AccountId::from("account")),
 				principal:   Some(PrincipalId::from("principal")),
 				valid_after: SystemTime::now(),
+				credential:  Default::default(),
 			})
 			.await
 			.expect("refreshed lease");

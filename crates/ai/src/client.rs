@@ -502,6 +502,7 @@ mod tests {
 			session:        None,
 			debug_session:  None,
 			response_hooks: Default::default(),
+			chain:          std::sync::Arc::from([]),
 		};
 		let mut client = Client::new(service, RejectingPlanner, call_meta.clone());
 		let request = CountTokensRequest {
@@ -529,6 +530,7 @@ mod tests {
 			session:        None,
 			debug_session:  None,
 			response_hooks: Default::default(),
+			chain:          std::sync::Arc::from([]),
 		};
 		let client = Client::new(service, RejectingPlanner, call_meta);
 		let request = CountTokensRequest {

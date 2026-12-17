@@ -127,6 +127,9 @@ pub enum Eligibility {
 	PreviousAccount,
 	/// The session is exclusively pinned to a different account.
 	NotPinned,
+	/// The account's stored credential kind does not satisfy the entry's
+	/// credential constraint.
+	CredentialKindMismatch,
 }
 
 /// Usage-aware reserve behavior applied before credential or network work.
@@ -260,6 +263,9 @@ pub struct AccountSelectionRequest {
 	pub quota_scope:        Option<Str>,
 	/// Exclusive session pin for this provider, if any.
 	pub pin:                Option<AccountPin>,
+	/// Credential-kind constraint of the explicit chain entry; `Auto` keeps
+	/// every stored kind eligible.
+	pub credential:         omp_catalog::CredentialSelection,
 }
 
 /// Failure selecting an eligible account; always carries partial decision
@@ -337,6 +343,7 @@ struct Rejection {
 #[derive(Default)]
 struct PoolState {
 	accounts:        BTreeMap<AccountId, AccountRecord>,
+	kind_probe:      Option<Arc<dyn CredentialKindProbe>>,
 	cooldowns:       BTreeMap<AccountId, Cooldown>,
 	/// Route-scoped cooldowns; process-local because model-entitlement denials
 	/// are re-observed cheaply and must not outlive the credential set that
@@ -366,6 +373,39 @@ pub enum AccountPoolEvent {
 	Upserted(AccountRecord),
 	/// Account metadata was removed.
 	Deleted(AccountId),
+}
+
+/// Non-secret projection of what kind of stored credential an account holds.
+///
+/// The probe reads credential-store metadata only — never secret bytes — so
+/// kind filtering can run before account selection (ADR 0077 PRV-04).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoredCredentialKind {
+	/// Renewable OAuth material.
+	OAuth,
+	/// Static key material (API key, bearer, or session token).
+	ApiKey,
+	/// The stored kind is absent or outside both vocabularies.
+	Unknown,
+}
+
+/// Answers the stored credential kind of one account without decrypting.
+pub trait CredentialKindProbe: Send + Sync {
+	/// Returns the account's stored credential kind, or `None` when the
+	/// account has no stored credential row.
+	fn stored_kind(&self, account: &AccountId<str>) -> Option<StoredCredentialKind>;
+}
+
+/// Closure adapter for [`CredentialKindProbe`].
+pub struct FnCredentialKindProbe<F>(pub F);
+
+impl<F> CredentialKindProbe for FnCredentialKindProbe<F>
+where
+	F: Fn(&AccountId<str>) -> Option<StoredCredentialKind> + Send + Sync,
+{
+	fn stored_kind(&self, account: &AccountId<str>) -> Option<StoredCredentialKind> {
+		(self.0)(account)
+	}
 }
 
 impl Default for AccountPool {
@@ -398,6 +438,13 @@ impl AccountPool {
 	/// Returns the durable account-state dependency, when configured.
 	pub const fn state_store(&self) -> Option<&Arc<AccountStateStore>> {
 		self.store.as_ref()
+	}
+
+	/// Installs the non-secret stored-credential-kind probe used to filter
+	/// accounts for credential-pinned chain entries. Without a probe, kind
+	/// filtering is skipped (unpinned behavior is unaffected either way).
+	pub fn set_credential_kind_probe(&self, probe: Arc<dyn CredentialKindProbe>) {
+		self.state.write().kind_probe = Some(probe);
 	}
 
 	/// Replaces the account-pool quota reserve used by the attempt spine.
@@ -1071,6 +1118,27 @@ fn eligibility(
 	}
 	if !record.routes.contains(&request.route) {
 		return Eligibility::RouteIneligible;
+	}
+	// Credential-pinned entries filter by stored kind before selection; a
+	// missing probe fails open so unpinned paths are unaffected.
+	if request.credential != omp_catalog::CredentialSelection::Auto
+		&& let Some(probe) = &state.kind_probe
+	{
+		let satisfied = probe.stored_kind(&record.account).is_some_and(|kind| {
+			matches!(
+				(request.credential, kind),
+				(
+					omp_catalog::CredentialSelection::OAuth,
+					StoredCredentialKind::OAuth
+				) | (
+					omp_catalog::CredentialSelection::ApiKey,
+					StoredCredentialKind::ApiKey
+				)
+			)
+		});
+		if !satisfied {
+			return Eligibility::CredentialKindMismatch;
+		}
 	}
 	if request.rotate && previous_match {
 		return Eligibility::PreviousAccount;

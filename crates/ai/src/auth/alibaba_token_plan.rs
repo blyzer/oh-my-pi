@@ -765,6 +765,7 @@ mod tests {
 			account:     Some(AccountId::from(format!("{PROVIDER}:{PROVIDER}"))),
 			principal:   None,
 			valid_after: SystemTime::UNIX_EPOCH,
+			credential: Default::default(),
 		})
 		.await
 		.expect("stored credential lease");
