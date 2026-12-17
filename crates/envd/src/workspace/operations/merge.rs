@@ -296,7 +296,7 @@ impl<'a> Merge<'a> {
 		if now != old && now != new {
 			return Err(conflict(
 				path,
-				pb::ConflictReason::PathChanged,
+				pb::ConflictReason::PathOverlap,
 				Some(sf!("parent and isolated workspace both changed relative to baseline")),
 			));
 		}

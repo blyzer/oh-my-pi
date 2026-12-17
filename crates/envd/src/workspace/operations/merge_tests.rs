@@ -213,3 +213,125 @@ async fn restore_applies_links_and_empty_directories_by_kind() {
 		"the link made after the snapshot is removed"
 	);
 }
+
+/// Two isolated children start from one base. The parent integrates the first
+/// child's patch; the second child's patch then touches the integrated path
+/// with a different result. The parent integrates patches one at a time, and a
+/// second patch that touches an integrated path is a reported conflict, never
+/// last-writer-wins (ADR 0007, 2026-11-12 amendment; D18).
+#[tokio::test]
+async fn second_child_touching_an_integrated_path_is_refused_not_overwritten() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("shared.txt"), b"base\n").expect("shared");
+	fs::write(root.path().join("other.txt"), b"base-other\n").expect("other");
+	let operations = operations(root.path(), state.path()).await;
+	let cancel = CancellationToken::new();
+	let create = |name: &str| {
+		operations
+			.create_worktree(&CreateWorktree { name: name.to_owned(), ..Default::default() }, &cancel)
+			.expect("create worktree")
+	};
+	let first = create("first");
+	let second = create("second");
+	fs::write(view_path(&first.root_uri).join("shared.txt"), b"first\n").expect("first edit");
+	fs::write(view_path(&second.root_uri).join("shared.txt"), b"second\n").expect("second edit");
+	fs::write(view_path(&second.root_uri).join("other.txt"), b"second-other\n")
+		.expect("second other edit");
+
+	let integrated = operations
+		.merge_worktree(&patch(&first.id), &cancel)
+		.await
+		.expect("first merge");
+	assert!(integrated.conflicts.is_empty(), "{:?}", integrated.conflicts);
+
+	let refused = operations
+		.merge_worktree(&patch(&second.id), &cancel)
+		.await
+		.expect("second merge");
+
+	assert_eq!(refused.conflicts.len(), 1, "{:?}", refused.conflicts);
+	assert_eq!(refused.conflicts[0].path, "shared.txt");
+	assert_eq!(refused.conflicts[0].reason, ConflictReason::PathOverlap as i32);
+	assert!(refused.committed_plans.is_empty(), "a conflict blocks the whole apply (D8)");
+	assert_eq!(
+		fs::read(root.path().join("shared.txt")).expect("shared"),
+		b"first\n",
+		"the second child must not overwrite the integrated path"
+	);
+	assert_eq!(
+		fs::read(root.path().join("other.txt")).expect("other"),
+		b"base-other\n",
+		"no part of the refused patch applies"
+	);
+}
+
+/// The unit of refusal is the path, not the hunk: two children that edit
+/// different lines of one file still conflict, because the merge compares a file
+/// by hash and never splices content.
+#[tokio::test]
+async fn second_child_editing_another_hunk_of_an_integrated_file_is_refused() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("lines.txt"), b"one\ntwo\nthree\n").expect("lines");
+	let operations = operations(root.path(), state.path()).await;
+	let cancel = CancellationToken::new();
+	let create = |name: &str| {
+		operations
+			.create_worktree(&CreateWorktree { name: name.to_owned(), ..Default::default() }, &cancel)
+			.expect("create worktree")
+	};
+	let first = create("head");
+	let second = create("tail");
+	fs::write(view_path(&first.root_uri).join("lines.txt"), b"ONE\ntwo\nthree\n").expect("head");
+	fs::write(view_path(&second.root_uri).join("lines.txt"), b"one\ntwo\nTHREE\n").expect("tail");
+
+	let integrated = operations
+		.merge_worktree(&patch(&first.id), &cancel)
+		.await
+		.expect("first merge");
+	assert!(integrated.conflicts.is_empty(), "{:?}", integrated.conflicts);
+	let refused = operations
+		.merge_worktree(&patch(&second.id), &cancel)
+		.await
+		.expect("second merge");
+
+	assert_eq!(refused.conflicts.len(), 1, "{:?}", refused.conflicts);
+	assert_eq!(refused.conflicts[0].reason, ConflictReason::PathOverlap as i32);
+	assert_eq!(
+		fs::read(root.path().join("lines.txt")).expect("lines"),
+		b"ONE\ntwo\nthree\n"
+	);
+}
+
+/// Control: children that touch different paths both integrate. The refusal is
+/// for overlap, not for a second patch.
+#[tokio::test]
+async fn second_child_touching_a_different_path_integrates() {
+	let root = TempDir::new().expect("workspace");
+	let state = TempDir::new().expect("state");
+	fs::write(root.path().join("a.txt"), b"base-a\n").expect("a");
+	fs::write(root.path().join("b.txt"), b"base-b\n").expect("b");
+	let operations = operations(root.path(), state.path()).await;
+	let cancel = CancellationToken::new();
+	let create = |name: &str| {
+		operations
+			.create_worktree(&CreateWorktree { name: name.to_owned(), ..Default::default() }, &cancel)
+			.expect("create worktree")
+	};
+	let first = create("left");
+	let second = create("right");
+	fs::write(view_path(&first.root_uri).join("a.txt"), b"first-a\n").expect("a edit");
+	fs::write(view_path(&second.root_uri).join("b.txt"), b"second-b\n").expect("b edit");
+
+	for id in [&first.id, &second.id] {
+		let merged = operations
+			.merge_worktree(&patch(id), &cancel)
+			.await
+			.expect("merge");
+		assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+	}
+
+	assert_eq!(fs::read(root.path().join("a.txt")).expect("a"), b"first-a\n");
+	assert_eq!(fs::read(root.path().join("b.txt")).expect("b"), b"second-b\n");
+}
