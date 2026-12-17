@@ -264,6 +264,10 @@ pub trait WorkpoolLauncher: Send + Sync {
 pub struct WorkerSpawn {
 	/// Owning session id.
 	pub owner:      Str,
+	/// The name the eval bridge knows the owning session by (its principal),
+	/// which keys the eval-defined tools forwarded to this worker. It is not
+	/// `owner`: that is the live session's identity.
+	pub eval_owner: Str,
 	/// Pool name.
 	pub pool:       Str,
 	/// Stable requested worker id.
@@ -619,15 +623,18 @@ impl Workpool {
 
 /// Owner-scoped scheduler registry used by the authenticated eval bridge.
 pub struct SchedulerRegistry {
-	owner:     Str,
-	parent:    SessionMutator,
-	jobs:      Arc<JobBoard>,
-	spill:     BlobStore,
-	producers: Arc<WorkpoolRegistry>,
-	launcher:  Arc<dyn WorkpoolLauncher>,
-	policy:    Arc<dyn WorkpoolPolicy>,
-	eval:      EvalSessionControl,
-	pools:     Mutex<FastHashMap<Str, Arc<Workpool>>>,
+	owner:      Str,
+	/// The eval bridge's name for `owner`'s session; see
+	/// [`WorkerSpawn::eval_owner`].
+	eval_owner: Str,
+	parent:     SessionMutator,
+	jobs:       Arc<JobBoard>,
+	spill:      BlobStore,
+	producers:  Arc<WorkpoolRegistry>,
+	launcher:   Arc<dyn WorkpoolLauncher>,
+	policy:     Arc<dyn WorkpoolPolicy>,
+	eval:       EvalSessionControl,
+	pools:      Mutex<FastHashMap<Str, Arc<Workpool>>>,
 }
 
 impl SchedulerRegistry {
@@ -635,6 +642,7 @@ impl SchedulerRegistry {
 	#[must_use]
 	pub fn new(
 		owner: Str,
+		eval_owner: Str,
 		parent: SessionMutator,
 		jobs: Arc<JobBoard>,
 		spill: BlobStore,
@@ -645,6 +653,7 @@ impl SchedulerRegistry {
 	) -> Self {
 		Self {
 			owner,
+			eval_owner,
 			parent,
 			jobs,
 			spill,
@@ -684,6 +693,7 @@ impl SchedulerRegistry {
 		let cancel = CancellationToken::new();
 		let actor = PoolActor {
 			owner: self.owner.clone(),
+			eval_owner: self.eval_owner.clone(),
 			name: name.clone(),
 			agent: request.agent.clone(),
 			context: request.context,
@@ -1037,6 +1047,7 @@ where
 
 struct PoolActor {
 	owner:        Str,
+	eval_owner:   Str,
 	name:         Str,
 	agent:        Str,
 	context:      Option<Str>,
@@ -1329,6 +1340,7 @@ impl PoolActor {
 		let spawn = self.launcher.spawn(
 			WorkerSpawn {
 				owner:      self.owner.clone(),
+				eval_owner: self.eval_owner.clone(),
 				pool:       self.name.clone(),
 				id:         requested,
 				agent:      self.agent.clone(),

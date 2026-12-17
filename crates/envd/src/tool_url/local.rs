@@ -76,16 +76,15 @@ pub fn principal_journal(
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
 		Err(error) => return Err(error),
 	};
-	let principal_of =
-		|path: &Path| omp_core::Hash32::sum(path.as_os_str().as_encoded_bytes()).to_hex();
+
 	for entry in entries {
 		let path = entry?.path();
 		if path.extension().and_then(ffi::OsStr::to_str) != Some(omp_journal::FILE_EXTENSION) {
 			continue;
 		}
-		if principal_of(&path).as_str() == principal
+		if omp_journal::session_principal(&path).as_str() == principal
 			|| fs::canonicalize(&path)
-				.is_ok_and(|canonical| principal_of(&canonical).as_str() == principal)
+				.is_ok_and(|canonical| omp_journal::session_principal(&canonical).as_str() == principal)
 		{
 			return Ok(Some(path));
 		}

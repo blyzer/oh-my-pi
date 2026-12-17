@@ -20,6 +20,25 @@ fn kind(name: &'static str) -> Kind {
 	Kind { name: Str::new_static(name), rev: 1 }
 }
 
+/// The principal is the one name every consumer of a session derives from its
+/// journal path: the lowercase hex SHA-256 of the path as spelled, never the
+/// file stem and never a canonicalized path (ADR 0006 R3).
+#[test]
+fn a_session_principal_is_the_hex_sha256_of_the_journal_path_as_spelled() {
+	let journal = Path::new("/sessions/01JPRINCIPAL.oms");
+	let principal = omp_journal::session_principal(journal);
+	assert_eq!(
+		principal.as_str(),
+		"f5e31d2d201a12562b5f19b6c6219e211d7b59d27b0b71cae5381af3b9565ca1"
+	);
+	assert_ne!(principal.as_str(), "01JPRINCIPAL", "the file stem is not the principal");
+	assert_ne!(
+		omp_journal::session_principal(Path::new("/sessions/../sessions/01JPRINCIPAL.oms")),
+		principal,
+		"the path is digested as spelled, so a spelling that differs is a different principal"
+	);
+}
+
 fn genesis() -> EntryDraft {
 	EntryDraft {
 		kind:  kind(JOURNAL),
