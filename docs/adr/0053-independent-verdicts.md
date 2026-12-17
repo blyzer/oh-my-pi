@@ -125,10 +125,10 @@ The slice order is fixed by council decision C-4. The S1 to S4 under Status in o
 
 ## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation)
 
-Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
+Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. At the time of that review, nothing here was built.
 
 - **Deferred:** the C-5 gated list (D4 to D7 and VerificationIR 2 to 5). The gate allows only slices A and B for now.
-- Next slice: Slice A (review checks required gates first).
+- Next slice: Slice B (independence record).
 
 ## Status in omp
 
@@ -139,11 +139,9 @@ Status: Partially implemented.
   review model; an explicit operator model remains authoritative. This existing
   selector does not prove route diversity or context independence.
 - The Advisor Director and the `Review` phase's first-word verdict are implemented. Producing native Prompt phases settle through `judge_with_verification` (`crates/driver/src/adw/production.rs:735-757`, `983-1062`): a passing policy accepts, a failing or inconclusive one rejects, `accept_on_claim` accepts on the claim, and otherwise the phase is rejected as unverified (O1, shipped).
-- Gaps against this record:
-  - **D1, gates first:** a `Review` phase returns its first-word verdict without consulting the verification policy (`production.rs:990-993`; the doc comment at `:981-982` says otherwise).
-  - **O1 option B:** a `VerificationPolicy::evaluate` error (`crates/driver/src/verification/policy.rs:135-150`) falls through to claim acceptance (`production.rs:997-998`, `1044-1052`).
-  - **C-1:** the `independent` field (`crates/journal/src/runlog.rs:174-177`, `crates/driver/src/adw/mod.rs:46-48`) is always `None`.
-  - **D4:** the `Verdict` struct at `production.rs:962-973` is dead code. The reviewer result types live in `omp-review` (`crates/review/src/lib.rs:82-110`, ADR 0082 S1).
+- Slice A landed in `0de158c04a`: `judge_with_verification` evaluates a policy before every phase verdict (`crates/driver/src/adw/production.rs:975-999`); failed, inconclusive, missing or unevaluable required gates reject, including on policy evaluation errors without falling through to `accept_on_claim` (`production.rs:1000-1055`). A passing gate still leaves Review to its first-word verdict; without a policy Review retains that verdict (`production.rs:1001-1003`, `1059-1063`). Typed error reasons are mapped at `production.rs:1095`.
+- Slice A tests (`crates/driver/src/adw/production.rs`): `a_failed_required_gate_rejects_every_phase_kind_even_when_the_judge_accepts` (:1366), `an_inconclusive_required_gate_rejects_every_phase_kind_even_when_the_judge_accepts` (:1381), `an_unevaluable_gate_rejects_every_phase_kind_and_never_falls_through_to_claim_acceptance` (:1403), and `a_passing_gate_leaves_a_review_to_its_first_word_verdict` (:1449). Reported verification: omp-driver 1072/1072, invocation `d33395dd-857d-484f-8b34-e2cef71e5f78`; lintx-ratchet `a4ef6f28-5d76-4ec3-92db-5b7a668bff2d`.
+- Remaining gaps: **C-1:** the `independent` field (`crates/journal/src/runlog.rs:174-177`, `crates/driver/src/adw/mod.rs:46-48`) is always `None`. **D4:** the `Verdict` struct at `production.rs:962-973` is dead code. The reviewer result types live in `omp-review` (`crates/review/src/lib.rs:82-110`, ADR 0082 S1).
 - `crates/driver/src/verification/policy.rs` now provides the S1 pure native
   required-check inventory and PASS/FAIL/INCONCLUSIVE reducer. It checks supplied
   scope/evidence identities and retains every declared result. Its public contract
