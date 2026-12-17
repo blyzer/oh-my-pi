@@ -237,6 +237,7 @@ async fn settle_from_evidence<H: AdwHost>(
 			 (evidence: {listed}) but no gate settled them",
 			phase.as_str()
 		))),
+		// lintx-allow: error-format human-facing halt reason; rendered once at this boundary
 		Err(error) => Decision::NeedsHuman(Str::from(format!(
 			"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
 			 (evidence: {listed}) but the host could not settle them: {error}",
