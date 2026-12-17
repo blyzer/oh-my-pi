@@ -52,7 +52,7 @@ administration all use one parser and one registry.
   format. `dumpcfg` (`Ctx::dump`) includes only `ARCHIVE` diffs plus aliases and binds.
 
 The built-in names use subsystem prefixes (`ai_*`, `cl_*`, `sv_*`), including
-`sv_cheats`, `ai_model`, `ai_fastmode`, and the deprecated, inert `cl_resize_policy`.
+`sv_cheats`, `ai_model`, and `ai_fastmode`.
 
 ## Layout
 

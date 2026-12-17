@@ -663,7 +663,7 @@ The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Co
 
 ## ADR 0034 — resize policy convar removal (tracking)
 
-- **OPEN** Delete the `cl_resize_policy` convar and `resize_policy_tests` (`crates/chat/src/host.rs`, `mod resize_policy_tests`) in the release after the one that keeps them registered. The ADR 0034 status (resize Q3) names this removal; no release is set yet. Owner to schedule.
+- **DONE 2026-12-17** Delete the `cl_resize_policy` convar and `resize_policy_tests` (`crates/chat/src/host.rs`, `mod resize_policy_tests`) in the release after the one that keeps them registered. The ADR 0034 status (resize Q3) names this removal; no release is set yet. Owner to schedule.
 
 ## ADR 0031 — compile-time misplaced-children check (DONE 2026-12-15)
 
