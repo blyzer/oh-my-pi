@@ -46,6 +46,64 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 - **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window.
 - Next slice at the time of this ruling: PRV-01 (feed runtime evidence to the router).
 
+## Council ruling 2026-12-17 (EGM, under the 2026-12-14 owner delegation)
+
+**Draft ruling: own credential-pinned ordered entries here, as PRV-04.** This
+changes which permitted request route/credential entry can run next. It is
+routing and recovery policy, not refresh leadership. ADR 0078 remains the
+owner of refresh and shared-stack invariants; reference it, do not duplicate
+or alter its protocol. PRV-01 remains landed; this amendment neither reopens
+it nor authorizes PRV-03's deferred circuit breaker. This is amendment draft
+text from the 2026-12-17 design review, not a claim of formal EGM
+ratification.
+
+### Grammar and validation
+
+The new form is an exact, provider-qualified entry:
+
+```text
+<provider>/<model>@oauth[:<effort>]
+<provider>/<model>@api-key[:<effort>]
+anthropic/claude-opus-5-5@oauth:high
+```
+
+Parsed in `crates/catalog/src/selection.rs` before legacy `@upstream`
+splitting; the reserved `oauth`/`api-key` tail owns its `:<effort>`, and a
+malformed reserved effort is an error, never an upstream name. Mixed
+upstream+credential annotations, repeated pins, pins on role references, and
+route-id/credential combinations are rejected rather than silently
+discarded. Unpinned `model:high@upstream`, `@upstream/model`, leading
+`@role`, literal model handling and nonreserved upstream names keep their
+existing meaning; `@oauth` as a leading role reference remains a role, and a
+legacy upstream named `oauth` stays expressible as `@oauth/model`. A
+catalog-owned typed `CredentialSelection { Auto, OAuth, ApiKey }` rides
+parsed and selected entries; `Auto` is the compatibility default, and
+same-model entries with different constraints survive candidate
+deduplication. Preset leaves stay strings; a shared syntax-only chain
+validator covers role and preset selector leaves without credential lookup
+at load time.
+
+### Scope
+
+PRV-04 implements **only the two kinds** — `Auto`, `OAuth`, `ApiKey` — not
+`@<arbitrary-name>`; that spelling collides with upstream routing and is
+deferred. OpenAI OAuth is the existing `openai-codex` provider/codec, so the
+minimal OpenAI chain is `openai-codex/<model>@oauth,openai/<model>@api-key`;
+there is no implicit `openai/M@oauth` lowering. Unpinned calls keep existing
+behavior; `ai_retry_model_fallback=false` prevents entry advancement.
+
+### Slice
+
+**PRV-04 — credential-kind-pinned explicit fallback**, one end-to-end PR
+owned by this ADR. It depends on landed PRV-01 and the existing ADR 0078
+auth stack; not PRV-02/03. Opt-in syntax, no new flag, crate, store schema,
+account naming feature, implicit provider alias or sticky state. Same-model
+OAuth→API-key advancement happens inside one live session on typed safe
+quota/pre-send failures only; overload remains a route fault, generic 429
+keeps bounded same-entry retry, and an unknown refresh outcome never
+advances or resends. Diagnostics carry static reason enums and entry
+ordinals, never selectors, account names, principals or credential material.
+
 ## Status in omp
 
 **Status: PRV-01 landed** in `2922da098e` (original `39dd9ba9ae`; commit-level WIP; not a claim that the whole ADR is complete). The registry owns a generation-scoped observer (`crates/ai/src/registry.rs:168`, `:225`); `dispatch_preplanned` records each attempt through `observed_attempt` (`crates/ai/src/registry.rs:825`, `:937`), and `Router::runtime_view` overlays observed evidence with explicit evidence taking precedence for model ranking (`crates/ai/src/router.rs:173`, `:304`). The observer and its policy are in `crates/ai/src/route_evidence.rs`.
