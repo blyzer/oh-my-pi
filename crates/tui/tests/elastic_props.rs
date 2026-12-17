@@ -1,8 +1,7 @@
 //! Property checks mirroring the safety invariants in `ElasticSlots.tla`.
 
 use omp_tui::{
-	Prop, Size,
-	anim,
+	Prop, Size, anim,
 	components::{Markdown, Pre},
 	slots::{
 		BlockId, BlockState, Claim, Delivered, Geometry, Mode, ResizePolicy, STREAM_ID, Slots,
@@ -370,10 +369,15 @@ fn retirement_commits_the_contiguous_finalized_prefix_in_creation_order() {
 	}
 	let prefix = history(&slots);
 	assert!(
-		prefix.iter().all(|(owner, _, _)| *owner == user.get() || *owner == answer.get()),
+		prefix
+			.iter()
+			.all(|(owner, ..)| *owner == user.get() || *owner == answer.get()),
 		"only the contiguous finalized prefix may commit: {prefix:?}"
 	);
-	let answer_rows = prefix.iter().filter(|(owner, _, _)| *owner == answer.get()).count();
+	let answer_rows = prefix
+		.iter()
+		.filter(|(owner, ..)| *owner == answer.get())
+		.count();
 	assert!(answer_rows >= streamed, "the streamed prefix is retained, got {answer_rows}");
 
 	// The tool settles: the rest of the finalized prefix retires in creation

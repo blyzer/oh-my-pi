@@ -292,10 +292,7 @@ fn text_and_cards_session() -> test_support::ScratchSession {
 		.stream_open(assistant, PropId::Text.into())
 		.expect("text stream");
 	session
-		.stream_append(
-			text,
-			"alpha answer first\nalpha answer second\nalpha answer third",
-		)
+		.stream_append(text, "alpha answer first\nalpha answer second\nalpha answer third")
 		.expect("text");
 	session.stream_close(text).expect("text close");
 	for (ordinal, command) in (1..).zip(TEXT_CARDS) {
@@ -315,12 +312,7 @@ fn text_and_cards_session() -> test_support::ScratchSession {
 	session
 }
 
-const ANSWER: [&str; 3] = [
-	"alpha answer first",
-	"alpha answer second",
-	"alpha answer third",
-];
-
+const ANSWER: [&str; 3] = ["alpha answer first", "alpha answer second", "alpha answer third"];
 
 /// Production path (ADR 0034 D9b, owner answers Q1 and Q2): finished blocks
 /// are not hidden on finalize, and append-only assistant text never takes a
@@ -367,7 +359,8 @@ fn finished_blocks_are_not_hidden_and_answer_text_never_contracts() {
 		let full = TEXT_CARDS
 			.iter()
 			.map(|command| {
-				rows.iter()
+				rows
+					.iter()
 					.any(|row| row.contains(&format!("│ $ {command}")))
 			})
 			.collect::<Vec<_>>();
