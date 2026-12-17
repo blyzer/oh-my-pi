@@ -2517,10 +2517,61 @@ mod tests {
 	fn destructive_reset_emits_display_erase_before_scrollback_erase() {
 		let mut renderer = Renderer::new(Vec::new());
 		renderer.reset_history().unwrap();
-
 		let output = String::from_utf8(mem::take(renderer.writer_mut())).unwrap();
 		assert!(output.ends_with("\x1b[H\x1b[2J\x1b[3J"), "{output:?}");
 		assert!(!output.contains("\x1b[3J\x1b[2J"), "{output:?}");
+	}
+	#[test]
+	fn width_change_resumes_a_partly_delivered_block_without_erasing_scrollback() {
+		const PARAGRAPH: &str = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm \
+		                         nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz\n";
+		let mut slots = Slots::new(16, 2, ResizePolicy::Preserve);
+		let mut renderer = Renderer::new(Vec::new());
+		let mut terminal = TerminalModel::new(16, 2);
+		let id = slots.open(Mode::AppendOnly);
+		slots.append(id, PARAGRAPH);
+		let mut now = std::time::Duration::ZERO;
+		while slots.emitted(id) == 0 {
+			now += crate::anim::FRAME + std::time::Duration::from_millis(1);
+			assert!(now < std::time::Duration::from_secs(5), "rows never left the viewport");
+			slots.tick(now);
+			renderer.present_slots(&mut slots, &[]).unwrap();
+			apply(&mut renderer, &mut terminal);
+		}
+		let written = terminal.history.clone();
+		assert!(!written.is_empty(), "some rows reached native history before the resize");
+		slots.finalize(id);
+		slots.resize(24, 2);
+		terminal.resize(24, 2);
+		renderer.present_slots(&mut slots, &[]).unwrap();
+		let raw = String::from_utf8(renderer.writer_mut().clone()).expect("terminal UTF-8");
+		apply(&mut renderer, &mut terminal);
+		assert!(!raw.contains("\x1b[3J"), "a width change never erases scrollback: {raw:?}");
+		assert!(
+			terminal.history.starts_with(&written),
+			"rows already in scrollback are neither erased nor replayed: {:?}",
+			terminal.history,
+		);
+		assert_eq!(slots.state(id), crate::slots::BlockState::Committed);
+		assert!(!slots.has_undelivered_rows());
+		let squeezed = terminal
+			.history
+			.iter()
+			.flat_map(|row| row.chars())
+			.filter(|ch| !ch.is_whitespace())
+			.collect::<String>();
+		let source = PARAGRAPH
+			.chars()
+			.filter(|ch| !ch.is_whitespace())
+			.collect::<String>();
+		assert_eq!(squeezed, source, "the block continues without loss or repeats");
+		assert!(
+			terminal.history[written.len()..]
+				.iter()
+				.any(|row| row.chars().count() > 16),
+			"the continuation wraps at the new, wider width: {:?}",
+			terminal.history,
+		);
 	}
 
 	#[test]
