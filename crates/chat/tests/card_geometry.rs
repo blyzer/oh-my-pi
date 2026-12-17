@@ -3,12 +3,16 @@
 //! pin their shape so the host can adopt them without a visual change.
 
 use omp_chat::{
-	BlockKind,
+	BlockKind, LocalFacts, ModelBadge,
 	cards::{CardRegistry, CardStatus, CardView},
+	render_surface,
 };
+
+#[path = "../src/test_support.rs"]
+mod test_support;
 use omp_core::Str;
 use omp_dom::{KnownTag, Node, PropId, Tag, Value as DomValue};
-use omp_tui::{Ui, UiContext, frame_text};
+use omp_tui::{Charset, Size, Ui, UiContext, frame_text};
 use serde_json::{Value, json};
 use smallvec::SmallVec;
 
@@ -163,4 +167,93 @@ fn only_blocks_that_change_in_place_take_the_compact_forms() {
 	assert!(BlockKind::Local.takes_geometry_forms());
 	assert!(!BlockKind::Assistant.takes_geometry_forms());
 	assert!(!BlockKind::User.takes_geometry_forms());
+}
+
+/// A finished session with one settled `bash` call per command.
+fn bash_session(commands: &[&str]) -> test_support::ScratchSession {
+	let mut session = test_support::ScratchSession::create("geometry.oms");
+	session.begin_turn().expect("turn");
+	session.user("run them", Vec::new()).expect("user");
+	session
+		.assistant_start("test/model", "test", "test/model")
+		.expect("assistant");
+	for (ordinal, command) in (1..).zip(commands) {
+		let arguments =
+			serde_json::value::RawValue::from_string(json!({ "command": command }).to_string())
+				.expect("arguments");
+		let call = session
+			.call("bash", ordinal, &format!("call-{ordinal}"), None, Some(arguments), None)
+			.expect("call");
+		let outcome = serde_json::value::RawValue::from_string(
+			json!({ "content": [{ "type": "text", "text": format!("out {ordinal}") }] }).to_string(),
+		)
+		.expect("outcome");
+		session.settle(call, outcome).expect("settle");
+	}
+	session.assistant_end("stop").expect("assistant end");
+	session
+}
+
+/// The headless surface the host would paint at `width` x `height`, one string
+/// per row.
+fn surface_rows(session: &mut omp_session::Session, width: u16, height: u16) -> Vec<String> {
+	let (snapshot, _events) = session.subscribe();
+	let badge = ModelBadge {
+		identifier:     Str::new_static("anthropic/claude-fable-5"),
+		name:           Str::new_static("Claude Fable 5"),
+		provider:       Str::new_static("anthropic"),
+		context_window: Some(1_000_000),
+		reasoning:      true,
+	};
+	let ui = UiContext { charset: Charset::Unicode, ..UiContext::default() };
+	let frame =
+		render_surface(&snapshot, &badge, &LocalFacts::default(), Size::new(width, height), &ui);
+	frame_text(&frame)
+		.lines()
+		.map(|line| line.trim_end().to_owned())
+		.collect()
+}
+
+/// Production path (ADR 0034 D9a): the surface the host paints contracts the
+/// older finished cards first as rows run out, never regains detail while
+/// shrinking, and never drops a call.
+#[test]
+fn the_live_surface_contracts_older_cards_first_and_never_drops_a_call() {
+	let commands = ["echo one", "echo two", "echo three", "echo four"];
+	let mut session = bash_session(&commands);
+	let mut previous: Option<Vec<bool>> = None;
+	let mut contracted = false;
+	for height in (36..=80_u16).rev() {
+		let rows = surface_rows(&mut session, 80, height);
+		let dump = rows.join("\n");
+		let mut full = Vec::new();
+		for command in commands {
+			assert!(
+				rows.iter().any(|row| row.contains(&format!("$ {command}"))),
+				"`{command}` vanished at height {height}:\n{dump}"
+			);
+			full.push(
+				rows
+					.iter()
+					.any(|row| row.contains(&format!("│ $ {command}"))),
+			);
+		}
+		if previous.is_none() {
+			assert!(full.iter().all(|full| *full), "every card is full with room to spare:\n{dump}");
+		}
+		for pair in full.windows(2) {
+			assert!(
+				pair[0] <= pair[1],
+				"a newer card contracted before an older one at {height}:\n{dump}"
+			);
+		}
+		if let Some(previous) = &previous {
+			for (now, before) in full.iter().zip(previous) {
+				assert!(now <= before, "a card regained detail while shrinking to {height}:\n{dump}");
+			}
+		}
+		contracted |= full.iter().any(|full| !full);
+		previous = Some(full);
+	}
+	assert!(contracted, "no card ever contracted between 80 and 36 rows");
 }
