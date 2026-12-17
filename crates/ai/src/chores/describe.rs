@@ -167,24 +167,20 @@ mod tests {
 		parse_label(reply).map(|label| label.as_str().to_owned())
 	}
 
-	fn label(text: &str) -> Option<String> {
-		Some(text.to_owned())
-	}
-
 	#[test]
 	fn parser_ladder_takes_the_earliest_usable_line() {
 		// A quoted label loses its quotes.
-		assert_eq!(parsed("\"Fix the lexer\""), label("Fix the lexer"));
-		assert_eq!(parsed("\u{201c}Fix the lexer\u{201d}"), label("Fix the lexer"));
+		assert_eq!(parsed("\"Fix the lexer\"").as_deref(), Some("Fix the lexer"));
+		assert_eq!(parsed("\u{201c}Fix the lexer\u{201d}").as_deref(), Some("Fix the lexer"));
 		// Markdown scaffolding is stripped.
-		assert_eq!(parsed("**Fix** the `lexer`"), label("Fix the lexer"));
-		assert_eq!(parsed("## Fix the lexer"), label("Fix the lexer"));
-		assert_eq!(parsed("- Fix the lexer"), label("Fix the lexer"));
-		assert_eq!(parsed("2. Fix the lexer"), label("Fix the lexer"));
+		assert_eq!(parsed("**Fix** the `lexer`").as_deref(), Some("Fix the lexer"));
+		assert_eq!(parsed("## Fix the lexer").as_deref(), Some("Fix the lexer"));
+		assert_eq!(parsed("- Fix the lexer").as_deref(), Some("Fix the lexer"));
+		assert_eq!(parsed("2. Fix the lexer").as_deref(), Some("Fix the lexer"));
 		// Multi-line text: only the first non-blank line counts.
 		assert_eq!(
-			parsed("\n\n  Fix the lexer  \nBecause it is broken.\nFix everything"),
-			label("Fix the lexer")
+			parsed("\n\n  Fix the lexer  \nBecause it is broken.\nFix everything").as_deref(),
+			Some("Fix the lexer")
 		);
 		// Empty text, and a first line that is only scaffolding, are refused
 		// rather than skipped over.
