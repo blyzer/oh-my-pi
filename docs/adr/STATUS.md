@@ -39,7 +39,7 @@ investigations are historical evidence and do not override that ledger.
 | [0011](0011-cancellation-needs-a-kill-boundary.md) | Cancellation is a runtime guarantee, not cooperative etiquette | Implemented | None found. | - |
 | [0012](0012-convars.md) | Settings are convars: policy declared with the variable | Implemented | Scope and client-up replication are not per-variable flags. | - |
 | [0013](0013-inheritance-by-seeding-and-cfg.md) | Children seed from the parent; cfg files, not per-setting inherit flags | Implemented | None found. | - |
-| [0014](0014-command-stream-binds-and-aliases.md) | Binds, toggles, aliases, and profiles ride the command stream | Partially implemented | CLOSED 2026-12-11 (owner): no remote channel for raw console lines is intended; RPC keeps typed verbs only (single assignments). | - |
+| [0014](0014-command-stream-binds-and-aliases.md) | Binds, toggles, aliases, and profiles ride the command stream | Implemented | RPC exposes typed verbs that call `Con::set` (`crates/app/src/rpc_mode.rs:952-959`); no raw console-line channel, by decision (2026-12-11). | 2026-12-11 (owner): raw console lines over RPC closed as intended; RPC stays typed verbs only. The missing channel is not a gap. ADR 0014 carries a dated amendment (2026-12-16) narrowing Decision bullet 5 to match. |
 | [0015](0015-directors.md) | Directors own candidate yields | Implemented | None found. | - |
 | [0016](0016-semantic-requests-cross-layers.md) | Directors state intent; inference chooses how to satisfy it | Implemented | None found. | - |
 | [0017](0017-compatibility-as-structured-knowledge.md) | Model compatibility is compiled knowledge with explicit precedence | Implemented | None found. | - |
@@ -139,7 +139,7 @@ The current base also retains the disabled-network review follow-up recorded in 
 
 ## Status changes against the previous notes
 
-- Downgraded from Implemented: 0001 (remote-driver and factory modes only partly built), 0007 (isolation backends not wired), 0014 (no remote console-line channel), 0034 (viewport cutover not done, resize convar remains).
+- Downgraded from Implemented: 0001 (remote-driver and factory modes only partly built), 0007 (isolation backends not wired), 0014 (no remote console-line channel), 0034 (viewport cutover not done, resize convar remains).; 0014 re-flipped to Implemented 2026-12-11 by owner ruling.
 - Upgraded from Partial: 0024 (2026-10-05, roster latched), 0027 and 0030 (the prior notes named no reproducible gap; the unverified item is stated in each).
 - 0037: the note said the terminal cutover (step 4) was open; it landed in PR #126 and is verified in the tree.
 - 0039: the note said 'not yet implemented'; phase S0 is done (PR #129).
