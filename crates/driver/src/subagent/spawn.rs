@@ -17,7 +17,7 @@ use omp_dom::{PropId, PropKey, Value};
 use omp_env::EnvClient;
 use omp_ext::workspace_trust::TrustDecision;
 use omp_proto::{
-	env::v1::{CreateWorktree, DestroyWorktree, MergeMode, MergeWorktree},
+	env::v1::{DestroyWorktree, MergeMode, MergeWorktree},
 	toolhost::v1::HookEventId,
 };
 use omp_session::{
@@ -430,6 +430,15 @@ pub enum SpawnError {
 	/// Environment isolation or merge failed.
 	#[error("subagent workspace operation failed")]
 	Environment(#[from] omp_env::ClientError),
+	/// The opted-in isolation provider is not registered with the environment
+	/// (ADR 0007 OV2). The built-in view is never substituted.
+	#[error("isolation provider {provider:?} is not available: {reason}")]
+	IsolationProviderUnavailable {
+		/// The provider id the setting selected.
+		provider: Str,
+		/// The environment's refusal text.
+		reason:   Str,
+	},
 	/// Environment returned an invalid isolated workspace or settlement.
 	#[error("subagent workspace response was invalid: {defect}")]
 	Workspace {
@@ -987,7 +996,7 @@ async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError
 	let selected_model = omp_agent::AI_MODEL.get(&prepared.ctx);
 	// Every composed child receives mutation-capable tools, so ADR 0007
 	// requires isolation even when a caller attempts to opt out.
-	let isolation = Some(create_isolation(&prepared.env, &prepared.id).await?);
+	let isolation = Some(create_isolation(&prepared.env, &prepared.id, &prepared.settings).await?);
 	let run_root = isolation
 		.as_ref()
 		.map_or_else(|| prepared.project_root.clone(), |isolation| isolation.root.clone());
@@ -1090,16 +1099,13 @@ pub(crate) struct IsolationRun {
 pub(crate) async fn create_isolation(
 	env: &EnvClient,
 	id: &Str,
+	settings: &TaskSettings,
 ) -> Result<IsolationRun, SpawnError> {
+	let provider = settings.isolation.provider.as_ref().map(Str::as_str);
 	let result = env
-		.create_worktree(CreateWorktree {
-			name:      format!("subagent-{id}"),
-			base:      None,
-			paths:     Vec::new(),
-			owner_pid: std::process::id(),
-			props:     None,
-		})
-		.await?;
+		.create_worktree(super::isolation_provider::create_request(id, provider))
+		.await
+		.map_err(|error| super::isolation_provider::classify_create_failure(provider, error))?;
 	let worktree = result
 		.worktree
 		.ok_or(SpawnError::Workspace { defect: "create omitted worktree metadata" })?;

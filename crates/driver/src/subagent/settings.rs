@@ -338,6 +338,19 @@ omp_con::var! {
 			"legacy.path": "task.isolation.merge",
 		},
 	};
+	/// Opt-in isolation provider id a subagent view is requested from (ADR 0007 OV2). Empty, the
+	/// default, keeps the built-in clone view. A non-empty id is honored only when the environment
+	/// registered that provider; an id it did not register refuses the spawn instead of falling
+	/// back to the built-in view.
+	pub static SV_TASK_ISOLATION_PROVIDER = sv_task_isolation_provider: Str {
+		default: Str::new_static(""),
+		flags: archive,
+		meta: {
+			"ui.tab": "tasks",
+			"ui.group": "Isolation",
+			"ui.label": "Isolation Provider",
+		},
+	};
 	/// Shows the selected agent-definition badge in task output.
 	pub static CL_TASK_SHOW_AGENT_BADGE = cl_task_show_agent_badge: bool {
 		default: true,
@@ -408,15 +421,23 @@ omp_con::var! {
 #[serde(default)]
 pub struct TaskIsolationSettings {
 	/// Apply successful changes automatically.
-	pub apply: bool,
+	pub apply:    bool,
 	/// Merge strategy.
-	pub merge: TaskIsolationMerge,
+	pub merge:    TaskIsolationMerge,
+	/// Opt-in isolation provider id; `None` selects the built-in clone view.
+	pub provider: Option<Str>,
 }
 
 impl Default for TaskIsolationSettings {
 	fn default() -> Self {
-		Self { apply: true, merge: TaskIsolationMerge::Patch }
+		Self { apply: true, merge: TaskIsolationMerge::Patch, provider: None }
 	}
+}
+
+/// The provider a convar value opts into: blank is off.
+fn isolation_provider(value: &Str) -> Option<Str> {
+	let id = value.as_str().trim();
+	(!id.is_empty()).then(|| Str::from(id))
 }
 
 /// Complete typed projection consumed by subagent admission and new spawns.
@@ -500,8 +521,9 @@ impl TaskSettings {
 			agent_prewalk: string_map(SV_TASK_AGENT_PREWALK.get(ctx)),
 			agent_advisor: string_map(SV_TASK_AGENT_ADVISOR.get(ctx)),
 			isolation: TaskIsolationSettings {
-				apply: SV_TASK_ISOLATION_APPLY.get(ctx),
-				merge: SV_TASK_ISOLATION_MERGE.get(ctx),
+				apply:    SV_TASK_ISOLATION_APPLY.get(ctx),
+				merge:    SV_TASK_ISOLATION_MERGE.get(ctx),
+				provider: isolation_provider(&SV_TASK_ISOLATION_PROVIDER.get(ctx)),
 			},
 			show_agent_badge: CL_TASK_SHOW_AGENT_BADGE.get(ctx),
 			show_resolved_model_badge: CL_TASK_SHOW_RESOLVED_MODEL_BADGE.get(ctx),
@@ -635,6 +657,30 @@ mod tests {
 			.set(&ctx, -1)
 			.expect("unlimited");
 		assert!(!task_withheld(&ctx), "-1 is unlimited");
+	}
+
+	#[test]
+	fn isolation_provider_is_off_by_default_and_blank_is_off() {
+		let ctx = Ctx::new();
+		assert_eq!(
+			TaskSettings::from_con(&ctx).isolation.provider,
+			None,
+			"default selects the built-in view"
+		);
+		SV_TASK_ISOLATION_PROVIDER
+			.set(&ctx, Str::from("  "))
+			.expect("blank provider");
+		assert_eq!(TaskSettings::from_con(&ctx).isolation.provider, None, "a blank id is off");
+	}
+
+	#[test]
+	fn opting_in_names_the_provider_verbatim_apart_from_surrounding_space() {
+		let ctx = Ctx::new();
+		SV_TASK_ISOLATION_PROVIDER
+			.set(&ctx, Str::from(" alt-view "))
+			.expect("provider");
+		let provider = TaskSettings::from_con(&ctx).isolation.provider;
+		assert_eq!(provider.as_ref().map(Str::as_str), Some("alt-view"));
 	}
 
 	#[test]

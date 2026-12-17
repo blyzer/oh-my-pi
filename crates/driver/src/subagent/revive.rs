@@ -263,7 +263,7 @@ async fn run_live(
 	cancel: CancellationToken,
 ) -> Result<(LiveRun, Option<omp_tools::task::WorkspaceOutcome>), SpawnError> {
 	// Every composed child receives mutation-capable tools (ADR 0007).
-	let isolation = create_isolation(&child.env, &child.id).await?;
+	let isolation = create_isolation(&child.env, &child.id, &child.settings).await?;
 	let run = drive(&child, &isolation.root, first, cancel).await;
 	child.sessions.remove(&SessionId::new(child.id.clone()));
 	let run = match run {

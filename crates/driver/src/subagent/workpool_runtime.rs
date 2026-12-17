@@ -337,7 +337,7 @@ async fn run_kernel_worker_inner(
 	if omp_agent::AI_MODEL.get(&ctx).is_empty() {
 		omp_agent::AI_MODEL.set(&ctx, run.model.clone())?;
 	}
-	let isolation = create_isolation(&run.env, &run.request.id).await?;
+	let isolation = create_isolation(&run.env, &run.request.id, &settings).await?;
 	let path = child_session_path(&run.sessions_dir, &run.request.id);
 	let options = crate::headless::kernel::KernelOptions {
 		session: Some(path),
