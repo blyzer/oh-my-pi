@@ -52,7 +52,7 @@ use crate::{
 	headless::{HeadlessError, KernelOptions, compose_kernel, kernel::LaunchExtensionPolicy},
 	verification::{
 		CheckDisposition, CheckObservation, GateVerdict, NativeVerificationError,
-		NativeVerificationSpec, VerificationPolicy, native_verification_posture,
+		NativeVerificationSpec, PolicyError, VerificationPolicy, native_verification_posture,
 		run_native_verification,
 	},
 	workspace_trust::WorkspaceTrustSource,
@@ -973,13 +973,18 @@ struct Verdict {
 }
 
 /// Judge a phase using verification evidence and the unverified-by-default
-/// rule.
+/// rule (ADR 0053 D1, O1).
 ///
-/// For phases with verification evidence, evaluates through the verification
-/// policy. For phases without verification evidence, applies the
-/// unverified-by-default rule: reject unless `accept_on_claim` is declared (ADR
-/// 0053 O1). For Review phases, preserves the first-word parse but also
-/// consults verification evidence if present.
+/// A verification policy gates every phase kind first. A failed, inconclusive
+/// or unevaluable required gate rejects the phase, even when a reviewer says
+/// ACCEPT or the phase declares `accept_on_claim`. A
+/// `VerificationPolicy::evaluate` error is such a rejection and never falls
+/// through to claim acceptance. When the gate passes, a producing phase is
+/// accepted and a Review phase still needs its first-word ACCEPT.
+///
+/// With no policy there is no gate: a Review keeps its first-word verdict, and
+/// a producing phase is accepted only when it declares `accept_on_claim`;
+/// otherwise it is rejected as unverified.
 fn judge_with_verification(
 	kind: PhaseKind,
 	answer: Str,
@@ -987,16 +992,14 @@ fn judge_with_verification(
 	observations: &[CheckObservation],
 	policy: Option<&VerificationPolicy>,
 ) -> PhaseResult {
-	// Review phases still use first-word parse.
-	if kind == PhaseKind::Review {
-		return judge(kind, answer);
-	}
-
-	// If verification policy and evidence are available, evaluate
-	// deterministically.
+	// A verification policy gates every phase kind before any verdict is read. An
+	// evaluation error is a failed gate, never a fall-through to claim acceptance
+	// (ADR 0053 D1, O1 option B).
 	if let Some(policy) = policy {
-		if let Ok(assessment) = policy.evaluate(observations) {
-			return match assessment.verdict {
+		return match policy.evaluate(observations) {
+			Ok(assessment) => match assessment.verdict {
+				// A passing gate does not accept a Review on the reviewer's behalf.
+				GateVerdict::Pass if kind == PhaseKind::Review => judge(kind, answer),
 				GateVerdict::Pass => PhaseResult {
 					accepted:    true,
 					feedback:    Str::empty(),
@@ -1034,8 +1037,29 @@ fn judge_with_verification(
 						independent: None,
 					}
 				},
-			};
-		}
+			},
+			Err(error) => {
+				// The reason is derived from the typed error before formatting, so the
+				// error itself never passes through a formatter (ADR 0035).
+				let reason = unevaluable_reason(&error);
+				PhaseResult {
+					accepted:    false,
+					feedback:    sf!(
+						"Verification could not be evaluated: {}. A required gate that cannot be \
+						 evaluated rejects the phase (ADR 0053 D1).",
+						reason.as_str()
+					),
+					verdict:     Some(Str::new_static("reject")),
+					independent: None,
+				}
+			},
+		};
+	}
+
+	// Without a policy there is no gate to consult: a Review keeps its first-word
+	// verdict.
+	if kind == PhaseKind::Review {
+		return judge(kind, answer);
 	}
 
 	// For producing Agent phases, apply unverified-by-default rule.
@@ -1060,6 +1084,27 @@ fn judge_with_verification(
 		),
 		verdict:     Some(Str::new_static("reject")),
 		independent: None,
+	}
+}
+
+/// Names why a policy could not be evaluated, for the rejection feedback.
+///
+/// The match is exhaustive so a new `PolicyError` variant must be given a
+/// reason here, and it carries the identifying fields without formatting the
+/// error itself into the text (ADR 0035).
+fn unevaluable_reason(error: &PolicyError) -> Str {
+	match error {
+		PolicyError::NoRequiredChecks => Str::new_static("the policy declares no required check"),
+		PolicyError::EmptyCheckId { index } => sf!("check {index} has an empty identity"),
+		PolicyError::DuplicateRequirement { id } => {
+			sf!("check `{}` is declared more than once", id.as_str())
+		},
+		PolicyError::UnknownObservation { id } => {
+			sf!("an observation names undeclared check `{}`", id.as_str())
+		},
+		PolicyError::DuplicateObservation { id } => {
+			sf!("check `{}` has more than one observation", id.as_str())
+		},
 	}
 }
 
@@ -1276,6 +1321,156 @@ requires = { network = "disabled" }
 			!judge_with_verification(PhaseKind::Review, sf!("REJECT"), false, &[], None).accepted
 		);
 		assert!(!judge_with_verification(PhaseKind::Review, Str::empty(), false, &[], None).accepted);
+	}
+
+	/// Every phase kind. The match is exhaustive, so adding a kind forces this
+	/// list to be revisited.
+	fn every_kind() -> [PhaseKind; 3] {
+		let kinds = [PhaseKind::Agent, PhaseKind::Code, PhaseKind::Review];
+		for kind in kinds {
+			match kind {
+				PhaseKind::Agent | PhaseKind::Code | PhaseKind::Review => {},
+			}
+		}
+		kinds
+	}
+
+	/// A policy of one required check, `gate`, with `outcome` observed for it.
+	fn gated(
+		outcome: crate::verification::CheckOutcome,
+	) -> (VerificationPolicy, Vec<CheckObservation>) {
+		use crate::verification::{CheckRequirement, VerificationScope};
+		let scope = VerificationScope {
+			inputs: Hash32::sum(b"gate inputs"),
+			policy: Hash32::sum(b"gate policy"),
+		};
+		let policy = VerificationPolicy::new(scope, vec![CheckRequirement {
+			id:       Str::new_static("gate"),
+			required: true,
+		}])
+		.unwrap();
+		let observations = vec![CheckObservation {
+			id: Str::new_static("gate"),
+			scope,
+			evidence: Some(Hash32::sum(b"gate evidence")),
+			outcome,
+		}];
+		(policy, observations)
+	}
+
+	fn is_rejection(result: &PhaseResult) -> bool {
+		!result.accepted && result.verdict == Some(Str::new_static("reject"))
+	}
+
+	#[test]
+	fn a_failed_required_gate_rejects_every_phase_kind_even_when_the_judge_accepts() {
+		// ADR 0053 acceptance test 1: the judge says ACCEPT and the phase claims
+		// completion, and the failed gate still decides.
+		use crate::verification::CheckOutcome;
+		let (policy, observations) = gated(CheckOutcome::Failed);
+		for kind in every_kind() {
+			let result =
+				judge_with_verification(kind, sf!("ACCEPT"), true, &observations, Some(&policy));
+			assert!(is_rejection(&result), "{kind} must be rejected by a failed required gate");
+			assert!(result.feedback.contains("Verification failed"), "{kind}: {:?}", result.feedback);
+			assert!(result.feedback.contains("gate"), "{kind}: {:?}", result.feedback);
+		}
+	}
+
+	#[test]
+	fn an_inconclusive_required_gate_rejects_every_phase_kind_even_when_the_judge_accepts() {
+		// ADR 0053 acceptance test 1: an inconclusive result and a missing result
+		// both leave the required gate unsatisfied.
+		use crate::verification::{CheckOutcome, InconclusiveReason};
+		let (policy, observations) = gated(CheckOutcome::Inconclusive(InconclusiveReason::Untrusted));
+		for kind in every_kind() {
+			let result =
+				judge_with_verification(kind, sf!("ACCEPT"), true, &observations, Some(&policy));
+			assert!(is_rejection(&result), "{kind} must be rejected by an inconclusive gate");
+			assert!(
+				result.feedback.contains("Verification inconclusive"),
+				"{kind}: {:?}",
+				result.feedback
+			);
+			assert!(result.feedback.contains("gate"), "{kind}: {:?}", result.feedback);
+
+			let missing = judge_with_verification(kind, sf!("ACCEPT"), true, &[], Some(&policy));
+			assert!(is_rejection(&missing), "{kind} must be rejected when the gate has no result");
+		}
+	}
+
+	#[test]
+	fn an_unevaluable_gate_rejects_every_phase_kind_and_never_falls_through_to_claim_acceptance() {
+		// ADR 0053 acceptance test 1 and the O1 option B error path: a policy that
+		// cannot be evaluated is a failed gate, so neither a reviewer's ACCEPT nor
+		// `accept_on_claim` can accept the phase.
+		use crate::verification::CheckOutcome;
+		let (policy, passing) = gated(CheckOutcome::Passed);
+
+		// A result for a check the policy never declared.
+		let stray = CheckObservation { id: Str::new_static("undeclared"), ..passing[0].clone() };
+		let undeclared = vec![passing[0].clone(), stray];
+		assert!(matches!(policy.evaluate(&undeclared), Err(PolicyError::UnknownObservation { .. })));
+
+		// Two results for one check.
+		let duplicated = vec![passing[0].clone(), passing[0].clone()];
+		assert!(matches!(
+			policy.evaluate(&duplicated),
+			Err(PolicyError::DuplicateObservation { .. })
+		));
+
+		for (observations, named) in [(&undeclared, "undeclared"), (&duplicated, "gate")] {
+			for kind in every_kind() {
+				for accept_on_claim in [true, false] {
+					let result = judge_with_verification(
+						kind,
+						sf!("ACCEPT"),
+						accept_on_claim,
+						observations,
+						Some(&policy),
+					);
+					assert!(
+						is_rejection(&result),
+						"{kind} (accept_on_claim = {accept_on_claim}) must be rejected when the gate \
+						 cannot be evaluated"
+					);
+					assert!(
+						result.feedback.contains("could not be evaluated"),
+						"{kind}: {:?}",
+						result.feedback
+					);
+					assert!(result.feedback.contains(named), "{kind}: {:?}", result.feedback);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_passing_gate_leaves_a_review_to_its_first_word_verdict() {
+		// A passing gate does not accept a Review on the reviewer's behalf, and a
+		// producing phase is accepted by the passing gate alone.
+		use crate::verification::CheckOutcome;
+		let (policy, observations) = gated(CheckOutcome::Passed);
+		let review = |answer: &str| {
+			judge_with_verification(
+				PhaseKind::Review,
+				sf!("{}", answer),
+				false,
+				&observations,
+				Some(&policy),
+			)
+		};
+		assert!(review("ACCEPT").accepted);
+		assert!(!review("REJECT").accepted, "a passing gate must not override a reviewer's REJECT");
+		assert!(!review("").accepted, "an unparseable answer rejects even with a passing gate");
+
+		for kind in every_kind() {
+			if kind != PhaseKind::Review {
+				let result =
+					judge_with_verification(kind, sf!("done"), false, &observations, Some(&policy));
+				assert!(result.accepted, "{kind} should be accepted by a passing gate");
+			}
+		}
 	}
 
 	#[test]
