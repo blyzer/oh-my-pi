@@ -697,7 +697,19 @@ struct PtyChild {
 
 impl PtyChild {
 	fn spawn(binary: &Path, args: &[String], project: &Path, debug: &Path) -> Self {
-		let window = Winsize { ws_row: 48, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
+		Self::spawn_sized(binary, args, project, debug, 48, 120)
+	}
+
+	/// Spawns `omp chat` on a PTY of `rows` x `cols`.
+	fn spawn_sized(
+		binary: &Path,
+		args: &[String],
+		project: &Path,
+		debug: &Path,
+		rows: u16,
+		cols: u16,
+	) -> Self {
+		let window = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
 		let pty = openpty(Some(&window), None).expect("open PTY");
 		let device = ttyname(&pty.slave).expect("PTY slave path");
 		let before = tcgetattr(&pty.slave).expect("initial PTY termios");
@@ -1548,6 +1560,341 @@ async fn chat_tui_renders_a_stream_rule_redirect_through_resize_and_clean_quit()
 fn write_fixture(path: &Path, body: &str) {
 	fs::create_dir_all(path.parent().expect("fixture has a parent")).expect("fixture directory");
 	fs::write(path, body).expect("write fixture");
+}
+
+/// The commands of the geometry proof, oldest first. Each carries one distinct
+/// word, so a card's rows are recognisable in every form.
+const LEDGER: [&str; 4] = ["echo ledger-a", "echo ledger-b", "echo ledger-c", "echo ledger-d"];
+
+/// How far row pressure has taken one card (ADR 0034 D9a). A later stage is a
+/// more contracted one, so the order is the order a card gives its rows up in.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Stage {
+	/// The settled card in its box.
+	Full,
+	/// A title row over the newest output line.
+	Compact,
+	/// A single title row.
+	Pulse,
+	/// In native scrollback, off the screen.
+	Retired,
+}
+
+/// The PTY byte stream replayed through `TerminalModel`. The model is resized
+/// with the PTY and starts blank at each size, because the host repaints the
+/// whole viewport after a height change; its native scrollback survives.
+struct Replay {
+	model:    omp_tui::test_support::TerminalModel,
+	consumed: usize,
+	pending:  Vec<u8>,
+}
+
+impl Replay {
+	fn new(cols: u16, rows: u16) -> Self {
+		Self {
+			model:    omp_tui::test_support::TerminalModel::new(usize::from(cols), usize::from(rows)),
+			consumed: 0,
+			pending:  Vec::new(),
+		}
+	}
+
+	fn resize(&mut self, cols: u16, rows: u16) {
+		self.model.resize(usize::from(cols), usize::from(rows));
+	}
+
+	/// Applies the bytes captured since the last call. A UTF-8 sequence or an
+	/// escape the host has not finished writing waits for the next call, so the
+	/// model never sees half of one.
+	fn drain(&mut self, raw: &Arc<Mutex<Vec<u8>>>) {
+		{
+			let raw = raw.lock();
+			self.pending.extend_from_slice(&raw[self.consumed..]);
+			self.consumed = raw.len();
+		}
+		let valid = match std::str::from_utf8(&self.pending) {
+			Ok(text) => text.len(),
+			Err(error) => error.valid_up_to(),
+		};
+		let text = std::str::from_utf8(&self.pending[..valid]).expect("validated UTF-8 prefix");
+		let end = complete_escapes(text);
+		self.model.apply(&text[..end]);
+		self.pending.drain(..end);
+	}
+}
+
+/// The length of the longest prefix of `text` that does not end inside an
+/// escape sequence.
+fn complete_escapes(text: &str) -> usize {
+	let Some(start) = text.rfind('\x1b') else {
+		return text.len();
+	};
+	let tail = &text[start..];
+	let finished = if let Some(body) = tail.strip_prefix("\x1b[") {
+		body.chars().any(|ch| ('@'..='~').contains(&ch))
+	} else if let Some(body) = tail.strip_prefix("\x1b]") {
+		body.contains('\x07') || body.contains("\x1b\\")
+	} else {
+		tail.len() > 1
+	};
+	if finished { text.len() } else { start }
+}
+
+/// Waits until the host has stopped writing: the capture has not grown for a
+/// quiet interval, so everything painted for the current geometry is in.
+fn wait_quiet(raw: &Arc<Mutex<Vec<u8>>>, label: &str) {
+	const QUIET: Duration = Duration::from_millis(250);
+	let deadline = Instant::now() + CHECKPOINT_TIMEOUT;
+	let mut seen = raw.lock().len();
+	let mut since = Instant::now();
+	loop {
+		thread::sleep(Duration::from_millis(25));
+		let now = raw.lock().len();
+		if now != seen {
+			seen = now;
+			since = Instant::now();
+		} else if since.elapsed() >= QUIET {
+			return;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"{label}: the host kept painting for {CHECKPOINT_TIMEOUT:?}"
+		);
+	}
+}
+
+/// Resizes the PTY and lets the replay follow: the bytes painted for the old
+/// size are applied first, then the model is resized and the host's repaint at
+/// the new size is applied to it.
+fn resize_and_replay(
+	process: &PtyChild,
+	debug: &mut DebugClient,
+	replay: &mut Replay,
+	cols: u16,
+	rows: u16,
+) {
+	let raw = process.raw.clone();
+	wait_quiet(&raw, "before a resize");
+	replay.drain(&raw);
+	process.resize(rows, cols);
+	debug
+		.op("resize")
+		.unwrap_or_else(|error| panic!("resize injection failed: {error}"));
+	replay.resize(cols, rows);
+	wait_info(debug, "settled resize", |info| {
+		info.get("rows").and_then(Value::as_u64) == Some(u64::from(rows))
+			&& info.get("cols").and_then(Value::as_u64) == Some(u64::from(cols))
+	});
+	wait_quiet(&raw, "after a resize");
+	replay.drain(&raw);
+}
+
+/// Where `command`'s card stands on the replayed terminal. The card must exist
+/// exactly once, on screen in some form or in native scrollback: a copy in
+/// both is a duplicate, none a drop.
+fn card_stage(model: &omp_tui::test_support::TerminalModel, command: &str) -> Stage {
+	let prompt = format!("$ {command}");
+	let screen = model.visible_rows();
+	let on_screen = screen
+		.iter()
+		.enumerate()
+		.filter(|(_, row)| row.contains(&prompt))
+		.map(|(index, _)| index)
+		.collect::<Vec<_>>();
+	let scrolled = model
+		.history
+		.iter()
+		.filter(|row| row.contains(&prompt))
+		.count();
+	assert_eq!(
+		on_screen.len() + scrolled,
+		1,
+		"`{command}` must exist exactly once, on screen {on_screen:?} or in scrollback \
+		 ({scrolled}):\nscreen:\n{}\nscrollback:\n{}",
+		screen.join("\n"),
+		model.history.join("\n"),
+	);
+	let Some(&row) = on_screen.first() else {
+		return Stage::Retired;
+	};
+	if screen[row].contains(&format!("│ {prompt}")) {
+		Stage::Full
+	} else if screen.get(row + 1).is_some_and(|next| next.contains("└─")) {
+		Stage::Compact
+	} else {
+		Stage::Pulse
+	}
+}
+
+fn stages(model: &omp_tui::test_support::TerminalModel) -> [Stage; 4] {
+	LEDGER.map(|command| card_stage(model, command))
+}
+
+/// ADR 0034 D9a on a real PTY. The chat starts on a 14-row terminal, grows to
+/// 44 rows, runs four `bash` cards, then shrinks one row at a time. The raw
+/// bytes the host writes are replayed through the terminal model at every size:
+/// the oldest card must pass full, compact, pulse and retired in that order, a
+/// newer card is never more contracted than an older one, no card regains
+/// detail, and every card exists exactly once, on screen or in native
+/// scrollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_tui_contracts_then_retires_cards_exactly_once_as_the_terminal_shrinks() {
+	use std::os::unix::fs::PermissionsExt;
+	const COLS: u16 = 120;
+	const START_ROWS: u16 = 14;
+	const GROWN_ROWS: u16 = 44;
+	// Headroom if the welcome banner and four boxed cards need more than 44 rows.
+	const MAX_ROWS: u16 = 100;
+	const FLOOR_ROWS: u16 = 6;
+	omp_e2e::support::install_omp_binary_env().expect("install Cargo-built omp binary");
+	let scratch = tempfile::tempdir().expect("scratch root");
+	fs::set_permissions(scratch.path(), <fs::Permissions>::from_mode(0o700))
+		.expect("secure scratch root");
+	let project = scratch.path().join("project");
+	fs::create_dir(&project).expect("project directory");
+	let project = fs::canonicalize(&project).expect("canonical project root");
+	let metadata_dir = project.join(".omp");
+	fs::create_dir(&metadata_dir).expect("project metadata directory");
+	fs::set_permissions(&metadata_dir, <fs::Permissions>::from_mode(0o755))
+		.expect("use standard project metadata permissions");
+	// The explicit-yolo clamp requires the same persisted workspace grant a user
+	// creates.
+	trust_workspace(&project, &project.parent().expect("project parent").join("home"));
+
+	let gateway_socket = scratch.path().join("gateway.sock");
+	let debug_socket = scratch.path().join("tui-debug.sock");
+	let batch = ["call-a", "call-b", "call-c", "call-d"]
+		.into_iter()
+		.zip(LEDGER)
+		.map(|(id, command)| (id, "bash", json!({ "command": command })))
+		.collect::<Vec<_>>();
+	let gateway = ScriptedGateway::start_with_scripts(scratch.path(), &gateway_socket, vec![
+		tool_script(&batch),
+		text_script("All four cards ran."),
+	])
+	.await;
+	gateway.release(0);
+	gateway.release(1);
+	let session_path = scratch.path().join("p7-geometry.oms");
+	seed_session(&session_path);
+
+	let binary = omp_e2e::support::omp_binary().expect("locate omp binary");
+	let args = vec![
+		"chat".to_owned(),
+		"--model".to_owned(),
+		gateway.model.clone(),
+		"--project".to_owned(),
+		project.display().to_string(),
+		"--gateway".to_owned(),
+		gateway_socket.display().to_string(),
+		"--session".to_owned(),
+		session_path.display().to_string(),
+		"--envd-idle-timeout".to_owned(),
+		"2".to_owned(),
+		// Scripted `bash` calls must run on every host, with or without an OS
+		// sandbox; an explicit `yolo` is respected unconfined.
+		"--approval-mode".to_owned(),
+		"yolo".to_owned(),
+	];
+	let mut process =
+		PtyChild::spawn_sized(&binary, &args, &project, &debug_socket, START_ROWS, COLS);
+	let raw_capture = process.raw.clone();
+	let mut debug =
+		DebugClient::connect(&debug_socket, Instant::now() + READY_TIMEOUT, &mut process);
+	let ready = wait_snapshot(&mut debug, &raw_capture, "chat shell ready on 14 rows", |snapshot| {
+		snapshot.combined().contains(COMPOSER_PROMPT)
+	});
+	assert_surface(&ready, "ready");
+	let mut replay = Replay::new(COLS, START_ROWS);
+	wait_quiet(&raw_capture, "first paint");
+	replay.drain(&raw_capture);
+	let after_ready = raw_capture.lock().len();
+
+	resize_and_replay(&process, &mut debug, &mut replay, COLS, GROWN_ROWS);
+	debug.keys("'run the ledger' enter");
+	let settled = wait_snapshot(&mut debug, &raw_capture, "four cards settled", |snapshot| {
+		let surface = snapshot.combined();
+		LEDGER
+			.iter()
+			.all(|command| surface.contains(&format!("$ {command}")))
+			&& surface.contains("All four cards ran.")
+	});
+	assert_surface(&settled, "four cards settled");
+	wait_quiet(&raw_capture, "cards settled");
+	replay.drain(&raw_capture);
+
+	let mut tallest = GROWN_ROWS;
+	while stages(&replay.model) != [Stage::Full; 4] && tallest < MAX_ROWS {
+		tallest += 4;
+		resize_and_replay(&process, &mut debug, &mut replay, COLS, tallest);
+	}
+	// Each entry records the native scrollback length beside the stages: a
+	// retirement is the only event that frees live rows during the shrink, and
+	// freed rows may let a contracted card expand back (`allocate_geometry`
+	// fills spare rows newest-first). The no-regain check below therefore
+	// applies only across steps where nothing retired.
+	let mut trace = vec![(tallest, stages(&replay.model), replay.model.history.len())];
+	assert_eq!(
+		trace[0].1,
+		[Stage::Full; 4],
+		"every card is full with room to spare at {tallest} rows"
+	);
+
+	for rows in (FLOOR_ROWS..tallest).rev() {
+		resize_and_replay(&process, &mut debug, &mut replay, COLS, rows);
+		trace.push((rows, stages(&replay.model), replay.model.history.len()));
+	}
+	assert_no_history_reset_after(&raw_capture, after_ready, "growing and shrinking");
+
+	let dump = || {
+		trace
+			.iter()
+			.map(|(rows, stages, _)| format!("{rows:>3} rows: {stages:?}"))
+			.collect::<Vec<_>>()
+			.join("\n")
+	};
+	for pair in trace.windows(2) {
+		if pair[1].2 > pair[0].2 {
+			continue;
+		}
+		for (card, (now, before)) in pair[1].1.iter().zip(&pair[0].1).enumerate() {
+			assert!(
+				now >= before,
+				"card {card} regained detail between {} and {} rows:\n{}",
+				pair[0].0,
+				pair[1].0,
+				dump()
+			);
+		}
+	}
+	for (rows, stages, _) in &trace {
+		assert!(
+			stages.windows(2).all(|pair| pair[0] >= pair[1]),
+			"a newer card is more contracted than an older one at {rows} rows:\n{}",
+			dump()
+		);
+	}
+	let mut oldest = Vec::new();
+	for (_, stages, _) in &trace {
+		if oldest.last() != Some(&stages[0]) {
+			oldest.push(stages[0]);
+		}
+	}
+	assert_eq!(
+		oldest,
+		[Stage::Full, Stage::Compact, Stage::Pulse, Stage::Retired],
+		"the oldest card passes through every form, in order:\n{}",
+		dump()
+	);
+	mark("cards contracted and retired exactly once");
+
+	debug.keys("ctrl+c ctrl+c");
+	drop(debug);
+	let before = process.before.clone();
+	let (status, raw, stdout, stderr, after) = process.wait(READY_TIMEOUT);
+	let diagnostics =
+		format!("status={status}\nstdout={stdout}\nstderr={stderr}\nraw={}", visible(&raw));
+	assert!(status.success(), "omp chat did not exit cleanly\n{diagnostics}");
+	assert_restored(&raw, &before, &after, &diagnostics);
 }
 
 /// Installs each `(id, root)` marketplace plugin, enabled at user scope, in

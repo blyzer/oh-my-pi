@@ -221,6 +221,86 @@ fn output_tail(output: &Str, expanded: bool) -> (usize, Str) {
 	(hidden, output.slice(start..trimmed.len()))
 }
 
+/// The one-row contracted form (ADR 0034 D9a): the state glyph, then the first
+/// line of the command behind its prompt. The command is clipped, never
+/// wrapped, so the form is one row at any width.
+#[must_use]
+pub(crate) fn execution_pulse(run: &LocalExecution) -> Component {
+	let command_fg = if run.excluded { "muted" } else { "accent" };
+	let running = matches!(run.status.as_str(), "arguments" | "running");
+	let cancelled = matches!(run.status.as_str(), "cancelled" | "aborted");
+	let failed = run.status.as_str() == "error";
+	let command = command_title(run);
+	dom! {
+		<row pad-x=1 gap=1>
+			if running {
+				<spinner kind=status fg=accent/>
+			} else if cancelled {
+				<i:cancelled fg=warn/>
+			} else if failed {
+				<i:error fg=err/>
+			} else {
+				<i:done fg=ok/>
+			}
+			<text fg={command_fg} truncate>{command}</text>
+		</row>
+	}
+	.into_component()
+}
+
+/// The two-row contracted form: the pulse row over the newest output line.
+/// A run with no output yet keeps both rows, so its height never changes when
+/// the first line arrives.
+#[must_use]
+pub(crate) fn execution_compact(run: &LocalExecution) -> Component {
+	let line = run
+		.output
+		.as_str()
+		.lines()
+		.rev()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.map_or_else(Str::default, single_line);
+	dom! {
+		<col>
+			{execution_pulse(run)}
+			<row pad-x=2 gap=1>
+				<text fg=muted>{"└─"}</text><text fg=muted truncate>{line}</text>
+			</row>
+		</col>
+	}
+	.into_component()
+}
+
+/// The first command line behind its prompt: the pulse title.
+fn command_title(run: &LocalExecution) -> Str {
+	let prompt = match run.kind {
+		LocalKind::Bash => "$ ",
+		LocalKind::Eval => ">>> ",
+	};
+	let first = run
+		.command
+		.as_str()
+		.lines()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.map_or_else(Str::default, single_line);
+	let mut title = StrMut::new(prompt);
+	title.push_str(first.as_str());
+	title.freeze()
+}
+
+/// `line` without control characters, so a one-row form never carries a tab
+/// or an escape into the cell grid.
+fn single_line(line: &str) -> Str {
+	Str::from(
+		line
+			.chars()
+			.filter(|ch| !ch.is_control())
+			.collect::<String>(),
+	)
+}
+
 fn eval_header(code: &str) -> Str {
 	let mut out = StrMut::new("");
 	for (index, line) in code.lines().enumerate() {

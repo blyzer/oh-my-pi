@@ -640,7 +640,9 @@ pub trait Card: Send + Sync {
 	///
 	/// Only blocks that change in place take this form (owner decision Q2):
 	/// tool cards, thinking and local commands. Assistant text never does; see
-	/// `BlockKind::takes_geometry_forms`. Nothing calls it yet.
+	/// `BlockKind::takes_geometry_forms`. The projection calls it for every
+	/// tool card and mounts it as the card's compact mirror tree when row
+	/// pressure contracts the card (ADR 0034 D9a).
 	fn render_compact(&self, el: &CardView<'_>, _ui: &UiContext) -> Component {
 		compact_named(self.tool(), el)
 	}

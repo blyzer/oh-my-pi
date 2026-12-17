@@ -1584,6 +1584,7 @@ fn print_block(text: &str) -> RenderedBlock {
 		component:   TextLeaf::new().text(text).into_component(),
 		description: None,
 		stream:      None,
+		forms:       None,
 	}
 }
 
@@ -1626,6 +1627,7 @@ mod tests {
 			component:   TextLeaf::new().text(text).into_component(),
 			description: None,
 			stream:      Some(Str::new(text)),
+			forms:       None,
 		}
 	}
 
@@ -1938,6 +1940,7 @@ mod tests {
 			component:   TextLeaf::new().text("read logo.png").into_component(),
 			description: Some(card),
 			stream:      None,
+			forms:       None,
 		}
 	}
 
