@@ -261,7 +261,8 @@ struct MnemopiRuntime {
 
 impl MemoryRuntime {
 	/// Constructs the selected backend. Off opens no files and performs no
-	/// effects.
+	/// effects. Fails with [`Error::LocalMemoryModelUnavailable`] when the
+	/// settings select the unbacked `local-memory-model` mode.
 	pub fn start(input: RuntimeStart) -> Result<Arc<Self>> {
 		let (extraction_tx, extraction_rx) = flume::bounded(1);
 		if input.backend == MemoryBackend::Off {
@@ -272,7 +273,7 @@ impl MemoryRuntime {
 				extraction_rx,
 			}));
 		}
-		let settings = input.mnemopi.normalize();
+		let settings = input.mnemopi.try_normalize()?;
 		let mut scope = BankScope::resolve(BankScopeInput {
 			canonical_primary_root: input.canonical_primary_root.as_deref(),
 			workspace_root:         &input.workspace_root,

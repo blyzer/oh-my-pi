@@ -6,6 +6,8 @@ use omp_core::Str;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 
+use crate::{Error, Result};
+
 /// Selected memory implementation. Memory is globally inactive by default.
 #[derive(
 	Clone,
@@ -118,7 +120,9 @@ pub enum MemoryLlmMode {
 	Smol,
 	/// Use an Environment-owned OpenAI-compatible completion endpoint.
 	Remote,
-	/// Use the configured on-device memory model through the auxiliary lane.
+	/// Names an on-device memory generator that does not exist yet. Refused by
+	/// [`MnemopiSettings::try_normalize`] until ADR 0023's in-process generator
+	/// lands.
 	LocalMemoryModel,
 }
 
@@ -330,6 +334,18 @@ impl MnemopiSettings {
 		}
 		self
 	}
+
+	/// Refuses unbacked settings, then applies [`Self::normalize`].
+	///
+	/// `llm_mode = local-memory-model` has no generator behind it. It fails with
+	/// [`Error::LocalMemoryModelUnavailable`] and is never rewritten to a hosted
+	/// mode (ADR 0023 rule 4).
+	pub fn try_normalize(self) -> Result<Self> {
+		if self.llm_mode == MemoryLlmMode::LocalMemoryModel {
+			return Err(Error::LocalMemoryModelUnavailable);
+		}
+		Ok(self.normalize())
+	}
 }
 
 /// Persisted memory selector and backend settings.
@@ -371,10 +387,7 @@ impl Default for AutolearnSettings {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{
-		Error,
-		runtime::{MemoryRuntime, RuntimeStart},
-	};
+	use crate::runtime::{MemoryRuntime, RuntimeStart};
 
 	fn settings(mode: MemoryLlmMode) -> MnemopiSettings {
 		MnemopiSettings { llm_mode: mode, ..MnemopiSettings::default() }
