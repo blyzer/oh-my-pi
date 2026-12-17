@@ -4,23 +4,6 @@ use omp_core::Str;
 
 use crate::status_band::{WallClockFormatSetting, WallClockSecondsSetting};
 
-/// Archived values of the deprecated, inert `cl_resize_policy` convar. Nothing
-/// reads them; the enum only keeps old configs parseable.
-#[derive(
-	Clone, Copy, Debug, Eq, PartialEq, strum::EnumString, strum::IntoStaticStr, strum::VariantNames,
-)]
-#[strum(serialize_all = "lowercase")]
-pub enum ResizePolicy {
-	/// Preserve the current physical presentation.
-	Preserve,
-	/// Append a fresh physical presentation.
-	Append,
-	/// Rebuild the physical presentation from logical history.
-	Rebuild,
-}
-
-omp_con::con_enum!(ResizePolicy);
-
 /// How the TSP presenter releases streamed text into a native surface.
 #[derive(
 	Clone, Copy, Debug, Eq, PartialEq, strum::EnumString, strum::IntoStaticStr, strum::VariantNames,
@@ -74,16 +57,6 @@ omp_con::var! {
 			"ui.group": "Display",
 			"ui.label": "IME-Safe Prompt Layout",
 			"legacy.path": "tui.imeSafeCursor",
-		},
-	};
-	/// Deprecated and inert. A width change always preserves terminal
-	/// scrollback (ADR 0034); the name stays registered for one release so
-	/// archived configs load without stale-name noise, then it is deleted.
-	pub static CL_RESIZE_POLICY = cl_resize_policy: ResizePolicy {
-		default: ResizePolicy::Preserve,
-		flags: archive | session,
-		meta: {
-			"legacy.path": "tui.resizeScrollback",
 		},
 	};
 	/// How native TSP surfaces release streamed text.
