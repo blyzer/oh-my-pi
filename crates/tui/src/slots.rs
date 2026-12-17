@@ -1028,10 +1028,89 @@ impl Slots {
 	fn resume_at_new_width(&mut self, partial: PartialBlock) {
 		let PartialBlock { index, mut written, unwritten } = partial;
 		let emitted = written.len();
-		written.extend(Self::rewrap_rows(self.width, &unwritten));
+		let width = self.width;
 		let block = &mut self.blocks[index];
+		let tail = Self::continue_rows(width, &written, &unwritten, &block.commit_rows);
+		written.extend(tail);
 		block.commit_rows = written;
 		block.emitted = emitted;
+	}
+
+	/// Rows that continue `written` at `width`, given `fresh`: the whole block
+	/// rendered at the new width.
+	///
+	/// The logical commit cursor is the content already written, counted in
+	/// non-blank characters, which a width change never adds or drops. The owed
+	/// rows are `fresh` from that point on, so they are laid out for the new
+	/// width. A row the cursor falls inside continues on a fresh physical row.
+	/// When `fresh` holds different content (borders or prefixes that depend on
+	/// width) the cursor means nothing, and the owed rows are re-flowed as they
+	/// stand instead.
+	fn continue_rows(
+		width: u16,
+		written: &[RenderedRow],
+		unwritten: &[RenderedRow],
+		fresh: &[RenderedRow],
+	) -> Vec<RenderedRow> {
+		let content = |row: &RenderedRow| {
+			row.text
+				.as_str()
+				.chars()
+				.filter(|ch| !ch.is_whitespace())
+				.count()
+		};
+		let skip = written.iter().map(content).sum::<usize>();
+		let owed = unwritten.iter().map(content).sum::<usize>();
+		if skip + owed != fresh.iter().map(content).sum::<usize>() {
+			return Self::rewrap_rows(width, unwritten);
+		}
+		let mut seen = 0;
+		let mut next = 0;
+		while let Some(row) = fresh.get(next) {
+			let size = content(row);
+			if seen + size > skip {
+				break;
+			}
+			seen += size;
+			next += 1;
+		}
+		if seen == skip {
+			// On a row boundary. Blank rows just past the cursor were skipped above;
+			// those the written rows did not include are still owed.
+			let blanks = written
+				.iter()
+				.rev()
+				.take_while(|row| content(row) == 0)
+				.count();
+			let gap = fresh[..next]
+				.iter()
+				.rev()
+				.take_while(|row| content(row) == 0)
+				.count();
+			return fresh[next - gap.saturating_sub(blanks)..].to_vec();
+		}
+		// The cursor splits `fresh[next]`; what it has not written starts a new row.
+		let split = &fresh[next];
+		let mut remaining = skip - seen;
+		let mut started = false;
+		let mut source = RichText::default();
+		for (style, text) in split.rich.row_runs(0) {
+			let mut kept = String::new();
+			for ch in text.chars() {
+				if remaining > 0 {
+					remaining -= usize::from(!ch.is_whitespace());
+				} else if started || !ch.is_whitespace() {
+					started = true;
+					kept.push(ch);
+				}
+			}
+			if !kept.is_empty() {
+				source.run(style, &kept);
+			}
+		}
+		let mut rows = Self::flow(width, vec![(source, false, split.prompt_end)]);
+		rows.extend(fresh[next + 1..].iter().cloned());
+		rows
 	}
 
 	/// Re-flows rows to `width`. Rows chained by soft wraps are one logical
@@ -1053,14 +1132,26 @@ impl Slots {
 					break;
 				}
 			}
-			let mut wrapped = RichText::default();
-			{
-				let mut sink = (&mut wrapped).wrap_chars(width);
-				source.replay_row(0, &mut sink);
-			}
-			lines.push((wrapped, prompt_start, prompt_end));
+			lines.push((source, prompt_start, prompt_end));
 		}
-		// One frame for the whole tail: a soft-wrap flag needs a following row.
+		Self::flow(width, lines)
+	}
+
+	/// Wraps each `(source, prompt_start, prompt_end)` logical row to `width`;
+	/// the first of the resulting rows starts on a fresh physical row.
+	fn flow(width: u16, lines: Vec<(RichText, bool, bool)>) -> Vec<RenderedRow> {
+		let lines = lines
+			.into_iter()
+			.map(|(source, prompt_start, prompt_end)| {
+				let mut wrapped = RichText::default();
+				{
+					let mut sink = (&mut wrapped).wrap_chars(width);
+					source.replay_row(0, &mut sink);
+				}
+				(wrapped, prompt_start, prompt_end)
+			})
+			.collect::<Vec<_>>();
+		// One frame for the whole run: a soft-wrap flag needs a following row.
 		let total = lines
 			.iter()
 			.map(|(wrapped, ..)| usize::from(RichText::rows(wrapped).max(1)))
@@ -1213,7 +1304,12 @@ mod tests {
 	/// A finalized append-only block with some rows delivered and some owed.
 	fn partly_delivered_stream(policy: ResizePolicy) -> (Slots, BlockId) {
 		let mut slots = Slots::new(16, 2, policy);
-		let id = slots.open(Mode::AppendOnly);
+		let id = slots.open_with(
+			Mode::AppendOnly,
+			Markdown::new()
+				.with(Prop::Id, STREAM_ID)
+				.with(Prop::Reveal, "264ms"),
+		);
 		slots.append(id, PARAGRAPH);
 		let mut now = Duration::ZERO;
 		while slots.emitted(id) == 0 {
@@ -1238,6 +1334,51 @@ mod tests {
 	}
 	fn source() -> String {
 		PARAGRAPH.chars().filter(|ch| !ch.is_whitespace()).collect()
+	}
+	/// One logical row per entry, each wrapped to `width`.
+	fn flowed(width: u16, lines: &[&str]) -> Vec<RenderedRow> {
+		let lines = lines
+			.iter()
+			.map(|line| {
+				let mut source = RichText::default();
+				if !line.is_empty() {
+					source.run(Style::default(), line);
+				}
+				(source, false, false)
+			})
+			.collect();
+		Slots::flow(width, lines)
+	}
+	fn texts_of(rows: &[RenderedRow]) -> Vec<String> {
+		rows
+			.iter()
+			.map(|row| row.text.as_str().trim_end().to_owned())
+			.collect()
+	}
+	#[test]
+	fn a_cursor_inside_a_row_continues_on_a_fresh_row_at_the_new_width() {
+		let narrow = flowed(8, &["aaaabbbbccccddddeeeeffff"]);
+		let wide = flowed(12, &["aaaabbbbccccddddeeeeffff"]);
+		assert_eq!(texts_of(&narrow), ["aaaabbbb", "ccccdddd", "eeeeffff"]);
+		let tail = Slots::continue_rows(12, &narrow[..1], &narrow[1..], &wide);
+		assert_eq!(texts_of(&tail), ["cccc", "ddddeeeeffff"]);
+	}
+	#[test]
+	fn a_cursor_on_a_row_boundary_keeps_the_blank_rows_still_owed() {
+		let rows = flowed(16, &["one", "", "two"]);
+		assert_eq!(texts_of(&rows), ["one", "", "two"]);
+		let tail = Slots::continue_rows(16, &rows[..1], &rows[1..], &rows);
+		assert_eq!(texts_of(&tail), ["", "two"], "the blank row was not written yet");
+		let tail = Slots::continue_rows(16, &rows[..2], &rows[2..], &rows);
+		assert_eq!(texts_of(&tail), ["two"], "the blank row was already written");
+	}
+	#[test]
+	fn content_that_changed_with_the_width_falls_back_to_the_owed_rows() {
+		let written = flowed(8, &["head"]);
+		let owed = flowed(8, &["tailtail"]);
+		let fresh = flowed(12, &["| head | tailtail"]);
+		let tail = Slots::continue_rows(4, &written, &owed, &fresh);
+		assert_eq!(texts_of(&tail), ["tail", "tail"]);
 	}
 	#[test]
 	fn width_change_resumes_a_partly_delivered_block_without_replaying_history() {
