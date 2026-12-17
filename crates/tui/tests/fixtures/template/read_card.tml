@@ -1,0 +1,21 @@
+<box bc=muted>
+   <row kind=title gap=1>
+      <text>•</text>
+      <text bold>Read</text>
+      <a href={input.path}>{input.label}</a>
+      {#if status=error}<badge tone=error>exit {code}</badge>{/if}
+   </row>
+   {#if result.head}<pre lang={result.lang} wrap=word start={result.start}>{result.head}</pre>{/if}
+   {#if @expanded}
+      {#if result.blob}<pre lang={result.lang} numbers start={result.start} blob={result.blob}></pre>{/if}
+   {/if}
+   {#each diag as d}<callout tone={d.severity}>{d.msg}</callout>{/each}
+   {#if result.src}
+      <hr title="Output"/>
+      <row gap=1 fg=muted>
+         <text>⟨Resolved path:</text>
+         <text>{result.src}⟩</text>
+      </row>
+   {/if}
+   {@render usage}
+</box>
