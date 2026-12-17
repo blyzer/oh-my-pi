@@ -3372,6 +3372,10 @@ pub async fn compose_kernel(
 			Arc::new(crate::cfg::CfgFiles::new(Some(&project_root))?);
 		let jobs = Arc::clone(kernel.jobs());
 		let eval = kernel.inference().environment().eval_control();
+		// The one name the eval bridge knows this session by: the principal the
+		// dispatcher sends with every cell, never the journal stem `id`, which
+		// stays the live session's identity for the job board and the authority.
+		let eval_owner = omp_journal::session_principal(session.journal_path());
 		let authority: Arc<dyn omp_agent::SessionAuthority> = live_sessions.clone();
 		let producers = Arc::new(crate::subagent::workpool::WorkpoolRegistry::new(authority));
 		let launcher = Arc::new(
@@ -3393,6 +3397,7 @@ pub async fn compose_kernel(
 		);
 		let scheduler = Arc::new(crate::subagent::workpool_scheduler::SchedulerRegistry::new(
 			id.clone(),
+			eval_owner.clone(),
 			session_mutator,
 			jobs,
 			session.blobs().clone(),
@@ -3419,7 +3424,7 @@ pub async fn compose_kernel(
 		let lease = kernel
 			.inference()
 			.environment()
-			.bind_eval_sdk_parent(id, parent)?;
+			.bind_eval_sdk_parent(eval_owner, parent)?;
 		kernel.inference_mut().retain_eval_parent(lease);
 
 		kernel = kernel.with_session_tool(Arc::new(super::goal::GoalSessionTool::new()));

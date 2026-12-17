@@ -40,6 +40,23 @@ const READ_BUFFER: usize = 64 << 10;
 /// Conventional journal file extension.
 pub const FILE_EXTENSION: &str = "oms";
 
+/// The invocation principal a session is named by: the lowercase hex SHA-256
+/// of its journal path as spelled.
+///
+/// This is the one derivation of that name. The kernel's dispatcher sends it
+/// as the `session_id` of every external call, a composed kernel binds its eval
+/// bridge parent under it, and the environment finds a journal from it. The
+/// path is digested as the session holds it, never canonicalized, so the
+/// dispatcher and the bind agree on one spelling.
+#[must_use]
+pub fn session_principal(journal: &Path) -> Str {
+	Str::new(
+		omp_core::Hash32::sum(journal.as_os_str().as_encoded_bytes())
+			.to_hex()
+			.as_str(),
+	)
+}
+
 /// The single writer for one session journal.
 ///
 /// A live `Journal` holds an exclusive advisory lock on a stable sidecar for
