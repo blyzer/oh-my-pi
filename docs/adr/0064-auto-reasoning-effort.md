@@ -141,7 +141,7 @@ One PR each; tests written first and not edited to pass. Verify with `just test-
 - UNVERIFIED: how each codec spells `off` on a model whose wire has no "none" value; S0b's tests pin only the canonical request.
 - Gate: none; no existing caller sends an explicit effort.
 
-**S1. Settings** (`crates/agent`, `crates/catalog`, `crates/driver`). D2 and D10, with the gate's `ui.*` metadata; nothing reads them.
+**S1. Settings** (`crates/agent`, `crates/catalog`, `crates/driver`). Implemented in this slice. D2 and D10, with the gate's `ui.*` metadata; nothing reads them.
 - Tests: `ai_auto_effort_defaults_off` (`crates/agent/tests/directors/auto_effort.rs`); `auto_effort_ceiling_accepts_only_xhigh_and_max`, `auto_effort_ceiling_defaults_to_xhigh` (`crates/catalog/src/settings.rs` tests); `legacy_path_maps_providers_auto_thinking_max_effort` (`crates/driver/src/legacy_settings.rs` tests, beside `converters_reshape_legacy_values` at `:739`); `ai_auto_effort_is_refused_in_project_cfg` (`crates/driver/tests/it/project_cfg_authority.rs`).
 - Gate: `ai_auto_effort` default off.
 
@@ -284,11 +284,11 @@ Machine-reviewed (EGM, 3 rounds), not owner-approved.
 Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
 
 - **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope.
-- Next slice: S1 (settings). S0a and S0b landed in PR #866.
+- S0a and S0b landed in PR #866. S1 settings are implemented; next is S2.
 
 ## Status in omp
 
-**Status: Partially implemented.** S0a and S0b landed in PR #866 (squash `47c501faeb`, 2026-12-04); S1 is next. O7 was answered on 2026-12-03. The auto-effort feature remains behind the default-off `ai_auto_effort`. Reusable today: the Director trait and registry (`crates/contract/src/director.rs:630`), bind derivation (`crates/contract/src/director.rs:900-936`), `execute_on` (`crates/contract/src/director.rs:619`), the `@tiny` role (`crates/catalog/src/selection.rs:460-464`), `preprocess_tiny_message` (`crates/ai/src/local/message_preproc.rs:17`), `convar_reasoning` (`crates/driver/src/headless/kernel.rs:492`), `ModelWatch` (`crates/agent/src/model_watch.rs`). UNVERIFIED: how a remote gateway resolves an explicit effort (the Director is inert there); codec spelling of `off` on wires without "none".
+**Status: Partially implemented.** S0a and S0b landed in PR #866 (squash `47c501faeb`, 2026-12-04); S1 settings are implemented; S2 is next. O7 was answered on 2026-12-03. The auto-effort feature remains behind the default-off `ai_auto_effort`. Reusable today: the Director trait and registry (`crates/contract/src/director.rs:630`), bind derivation (`crates/contract/src/director.rs:900-936`), `execute_on` (`crates/contract/src/director.rs:619`), the `@tiny` role (`crates/catalog/src/selection.rs:460-464`), `preprocess_tiny_message` (`crates/ai/src/local/message_preproc.rs:17`), `convar_reasoning` (`crates/driver/src/headless/kernel.rs:492`), `ModelWatch` (`crates/agent/src/model_watch.rs`). UNVERIFIED: how a remote gateway resolves an explicit effort (the Director is inert there); codec spelling of `off` on wires without "none".
 
 ## Amendment (2026-12-16): owner acceptance wording
 

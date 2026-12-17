@@ -1078,6 +1078,14 @@ fn validate_tags(_: &Ctx, value: &Kv) -> Result<(), Str> {
 	}
 }
 
+fn validate_auto_effort_ceiling(_: &Ctx, value: &ThinkingEffort) -> Result<(), Str> {
+	if matches!(value, ThinkingEffort::XHigh | ThinkingEffort::Max) {
+		Ok(())
+	} else {
+		invalid("auto effort ceiling must be xhigh or max")
+	}
+}
+
 fn validate_budgets(_: &Ctx, value: &Kv) -> Result<(), Str> {
 	let budgets = thinking_budgets_from_kv(value.clone());
 	let ordered =
@@ -1203,6 +1211,15 @@ omp_con::var! {
 	pub static AI_THINKING_CEILING = ai_thinking_ceiling: ThinkingEffort {
 		default: ThinkingEffort::Max,
 		flags: archive,
+	};
+	/// Ceiling for automatic reasoning effort.
+	pub static AI_AUTO_EFFORT_CEILING = ai_auto_effort_ceiling: ThinkingEffort {
+		default: ThinkingEffort::XHigh,
+		validate: validate_auto_effort_ceiling,
+		flags: archive,
+		meta: {
+			"legacy.path": "providers.autoThinkingMaxEffort",
+		},
 	};
 	/// Per-effort reasoning token budgets.
 	pub static AI_THINKING_BUDGETS = ai_thinking_budgets: Kv {
@@ -1374,6 +1391,28 @@ pub type FallbackChains = BTreeMap<Str, Vec<Str>>;
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn auto_effort_ceiling_defaults_to_xhigh() {
+		let ctx = Ctx::new();
+		assert_eq!(ctx.get("ai_auto_effort_ceiling"), Some(Value::Enum(Str::new_static("xhigh"))));
+	}
+
+	#[test]
+	fn auto_effort_ceiling_accepts_only_xhigh_and_max() {
+		let ctx = Ctx::new();
+		for value in ["xhigh", "max"] {
+			ctx.run(&format!("ai_auto_effort_ceiling {value}"))
+				.expect("accepted ceiling");
+			assert_eq!(ctx.get("ai_auto_effort_ceiling"), Some(Value::Enum(Str::from(value))));
+		}
+		for value in ["off", "minimal", "low", "medium", "high"] {
+			assert!(
+				ctx.run(&format!("ai_auto_effort_ceiling {value}")).is_err(),
+				"{value} must be rejected"
+			);
+		}
+	}
 
 	#[test]
 	fn role_metadata_and_canonical_paths_round_trip() {

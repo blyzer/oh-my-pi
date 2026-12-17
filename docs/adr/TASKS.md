@@ -632,7 +632,7 @@ The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Co
 - **OPEN** ADR 0063: **Deferred:** Part B, the macOS intervention guard (O2 to O7, O9 and part of O12). CI cannot prove it and `UserIntervened` is unruled. Next: A1 (layout-aware XKB typing).
 - **OPEN** ADR 0077: **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window. Next: PRV-01 (feed runtime evidence to the router).
 - **OPEN** ADR 0044: **Deferred:** items 5 and 6. There is no evidence yet, and the required evidence list was never produced. Next: None defined; produce the benchmarks first.
-- **OPEN** ADR 0064: **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope. S0a and S0b landed in PR #866 (`47c501faeb`). Next: S1 (settings).
+- **OPEN** ADR 0064: **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope. S0a and S0b landed in PR #866 (`47c501faeb`). S1 settings implemented. Next: S2 (Director without the judge).
 - **OPEN** ADR 0066: **Deferred:** the deferred widgets, charts and specs. They are not designed. Next: S1 (newest shell-job output line in /hub); O5 needs a P3 case before merge.
 - **OPEN** ADR 0057: **Accepted:** the 12-03 D3 amendment. It matches the merged A1 code and is stricter. Next: P2 (`/modelpreset`).
 - **OPEN** ADR 0060: **Discarded:** L1 to L8. The S0 spike came back NO-GO (cost $0.60 to $1.70 against a $0.10 limit; p95 387 s against 20 s). Close as not needed (class b). Next: None.

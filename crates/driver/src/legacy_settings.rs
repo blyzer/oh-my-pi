@@ -736,6 +736,18 @@ mod tests {
 	}
 
 	#[test]
+	fn legacy_path_maps_providers_auto_thinking_max_effort() {
+		let ctx = Ctx::new();
+		for effort in ["xhigh", "max"] {
+			let document = yaml(&format!("providers:\n  autoThinkingMaxEffort: {effort}\n"));
+			assert_eq!(
+				fold(&ctx, &document, "ai_auto_effort_ceiling"),
+				Some(Value::Enum(Str::from(effort)))
+			);
+		}
+	}
+
+	#[test]
 	fn converters_reshape_legacy_values() {
 		let ctx = Ctx::new();
 		let document = yaml(concat!(

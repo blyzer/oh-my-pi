@@ -147,6 +147,17 @@ omp_con::var! {
 		suggest: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
 		flags: archive | session | project,
 	};
+	/// Automatically select reasoning effort for each prompt.
+	pub static AI_AUTO_EFFORT = ai_auto_effort: bool {
+		default: false,
+		flags: archive | session,
+		meta: {
+			"ui.tab": "model",
+			"ui.group": "Thinking",
+			"ui.label": "Automatic Reasoning Effort",
+			"ui.description": "Each prompt's text goes to the @tiny route for effort classification.",
+		},
+	};
 	/// Enables the low-latency model path.
 	pub static AI_FASTMODE = ai_fastmode: bool {
 		default: false,

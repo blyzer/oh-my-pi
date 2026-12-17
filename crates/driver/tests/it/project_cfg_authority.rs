@@ -245,3 +245,13 @@ fn project_class_cfgs_may_not_reset_user_class_values_of_other_convars() {
 	let child = child_ctx(&parent, &fx.files, "task").expect("child context");
 	assert_eq!(child.get("sv_sandbox_mode"), enum_value("read-only"));
 }
+
+#[test]
+fn ai_auto_effort_is_refused_in_project_cfg() {
+	let fx = fixture(&[], &[("config.cfg", "ai_auto_effort true\n")]);
+	let ctx = Ctx::new();
+	assert_eq!(ctx.get("ai_auto_effort"), Some(Value::Bool(false)));
+	let outcome = ctx.exec_configs(&fx.files, None).expect("lenient load");
+	assert_eq!(outcome.denied, 1, "{outcome:?}");
+	assert_eq!(ctx.get("ai_auto_effort"), Some(Value::Bool(false)));
+}
