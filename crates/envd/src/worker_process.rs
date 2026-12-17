@@ -23,7 +23,7 @@ use super::{
 	worker_child::PY_WORKER_ARG,
 	worker_pool::{
 		SupervisedWorkerProcess, WorkerControlFailure, WorkerObservation, WorkerProcessAuthority,
-		WorkerRoute, WorkerSessionEndpoint, WorkerSupervisor,
+		WorkerProcessError, WorkerRoute, WorkerSessionEndpoint, WorkerSupervisor,
 	},
 };
 
@@ -102,32 +102,26 @@ impl PythonWorkerProcesses {
 			.env("OMP_WORKER_HOST_GENERATION", route.generation.to_string())
 			.env("OMP_WORKER_SESSION_GENERATION", "1");
 		let spawned = ChildTree::spawn(command).map_err(|_| {
-			WorkerControlFailure::Process(Str::new_static("worker process spawn failed"))
+			WorkerControlFailure::Process(WorkerProcessError::SpawnFailed)
 		})?;
 		let mut stdout = spawned.stdout;
 		let hello = time::timeout(WORKER_START_TIMEOUT, read_worker_frame(&mut stdout))
 			.await
-			.map_err(|_| WorkerControlFailure::Process(Str::new_static("worker hello timed out")))?
-			.map_err(|_| WorkerControlFailure::Process(Str::new_static("worker hello failed")))?;
+			.map_err(|_| WorkerControlFailure::Process(WorkerProcessError::HelloTimedOut))?
+			.map_err(|_| WorkerControlFailure::Process(WorkerProcessError::HelloFailed))?;
 		let Some(worker_frame::Body::Hello(hello)) = hello.body else {
-			return Err(WorkerControlFailure::Process(Str::new_static(
-				"worker did not send WorkerHello",
-			)));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::MissingHello));
 		};
 		if hello.schema_rev != omp_proto::SCHEMA_REV
 			|| hello.api_level != WORKER_API_LEVEL
 			|| hello.worker_id.as_ref() != route.key.name.as_bytes()
 		{
-			return Err(WorkerControlFailure::Process(Str::new_static(
-				"worker hello identity mismatch",
-			)));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::HelloIdentityMismatch));
 		}
 		let started = Instant::now();
 		while !socket_path.exists() {
 			if started.elapsed() >= WORKER_START_TIMEOUT {
-				return Err(WorkerControlFailure::Process(Str::new_static(
-					"worker session socket timed out",
-				)));
+				return Err(WorkerControlFailure::Process(WorkerProcessError::SessionSocketTimedOut));
 			}
 			time::sleep(Duration::from_millis(10)).await;
 		}
@@ -228,7 +222,7 @@ impl WorkerProcessAuthority for PythonWorkerProcesses {
 		cancel: CancellationToken,
 	) -> Result<WorkerObservation, WorkerControlFailure> {
 		if cancel.is_cancelled() {
-			return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled")));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 		}
 		self.ensure_started(route).await
 	}
@@ -262,14 +256,14 @@ impl WorkerProcessAuthority for PythonWorkerProcesses {
 		cancel: CancellationToken,
 	) -> Result<(), WorkerControlFailure> {
 		if cancel.is_cancelled() {
-			return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled")));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 		}
 		let runtime = self
 			.runtime(route)
 			.await
 			.ok_or(WorkerControlFailure::Evicted)?;
 		runtime.cancel.cancel();
-		tokio::select! { _ = runtime.terminated.cancelled() => {}, _ = time::sleep(grace) => {}, _ = cancel.cancelled() => return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled"))), }
+		tokio::select! { _ = runtime.terminated.cancelled() => {}, _ = time::sleep(grace) => {}, _ = cancel.cancelled() => return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled)), }
 		self.remove_runtime(route).await;
 		Ok(())
 	}
@@ -280,7 +274,7 @@ impl WorkerProcessAuthority for PythonWorkerProcesses {
 		cancel: CancellationToken,
 	) -> Result<WorkerSessionEndpoint, WorkerControlFailure> {
 		if cancel.is_cancelled() {
-			return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled")));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 		}
 		self
 			.runtime(route)
@@ -288,7 +282,7 @@ impl WorkerProcessAuthority for PythonWorkerProcesses {
 			.ok_or(WorkerControlFailure::Evicted)?
 			.endpoint
 			.ok_or_else(|| {
-				WorkerControlFailure::Process(Str::new_static("worker session endpoint is unavailable"))
+				WorkerControlFailure::Process(WorkerProcessError::SessionEndpointUnavailable)
 			})
 	}
 }

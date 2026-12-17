@@ -678,7 +678,7 @@ impl BridgeClient {
 	}
 }
 
-#[derive(Debug, Error, Eq, PartialEq)]
+#[derive(Debug, Error)]
 pub enum BridgeCallError {
 	#[error("eval bridge registration requires non-empty session and run ids")]
 	InvalidRegistration,
@@ -694,15 +694,24 @@ pub enum BridgeCallError {
 	CellCancelled,
 	#[error("bridge capability denied: {name}")]
 	CapabilityDenied { name: Str },
-	#[error("{message}")]
-	Host { message: Str },
+	#[error("{0}")]
+	Host(#[source] BridgeHostError),
 }
 
+// `BridgeHostError` is not `Eq`; rendered text is the stable comparison the
+// bridge tests assert on.
+impl PartialEq for BridgeCallError {
+	fn eq(&self, other: &Self) -> bool {
+		self.to_string() == other.to_string()
+	}
+}
+
+impl Eq for BridgeCallError {}
+
 impl BridgeCallError {
-	/// Constructs a host-call failure, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn host(cause: impl fmt::Display) -> Self {
-		Self::Host { message: sf!("{cause}") }
+	/// Constructs a host-call failure from the typed host error.
+	fn host(cause: BridgeHostError) -> Self {
+		Self::Host(cause)
 	}
 }
 
@@ -1974,7 +1983,7 @@ mod tests {
 				.client()
 				.call_with_progress("read", json!({}), &NoopBridgeProgress)
 				.await,
-			Err(BridgeCallError::Host { message: sf!("host exploded") })
+			Err(BridgeCallError::Host(BridgeHostError::message("host exploded")))
 		);
 	}
 

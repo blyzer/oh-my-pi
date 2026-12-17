@@ -1262,21 +1262,20 @@ struct GlobTargetOutcome {
 	timed_out: bool,
 }
 
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 enum WalkStop {
 	#[error("cancelled")]
 	Cancelled,
 	#[error("timed out")]
 	TimedOut,
 	#[error("{0}")]
-	Workspace(Str),
+	Workspace(#[source] io::Error),
 }
 
 impl WalkStop {
-	/// Creates a workspace-walk failure, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn workspace(cause: impl Display) -> Self {
-		Self::Workspace(sf!("{cause}"))
+	/// Creates a workspace-walk failure from the typed I/O error.
+	fn workspace(cause: io::Error) -> Self {
+		Self::Workspace(cause)
 	}
 }
 
@@ -1326,8 +1325,8 @@ fn walk_glob_target(
 		Ok(_) => Instant::now() >= deadline,
 		Err(WalkError::Interrupted(WalkStop::TimedOut)) => true,
 		Err(WalkError::Interrupted(WalkStop::Cancelled)) => return Err(cancelled_glob()),
-		Err(WalkError::Interrupted(WalkStop::Workspace(message))) => {
-			return Err(glob::Fault::Workspace { message });
+		Err(WalkError::Interrupted(WalkStop::Workspace(source))) => {
+			return Err(glob_workspace_message(source));
 		},
 		Err(error) => {
 			return Err(glob_workspace_message(error));

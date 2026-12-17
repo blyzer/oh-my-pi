@@ -733,10 +733,62 @@ pub enum WorkerControlFailure {
 	Capacity,
 	/// Worker process failed.
 	#[error("worker process failed: {0}")]
-	Process(Str),
+	Process(#[source] WorkerProcessError),
 	/// Request arguments are malformed.
 	#[error("worker request is malformed: {0}")]
-	Invalid(Str),
+	Invalid(#[source] WorkerRequestError),
+}
+
+/// Why a supervised worker process failed.
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum WorkerProcessError {
+	/// The caller cancelled before the worker answered.
+	#[error("worker request cancelled")]
+	Cancelled,
+	/// Spawning the worker process failed.
+	#[error("worker process spawn failed")]
+	SpawnFailed,
+	/// The worker hello frame did not arrive in time.
+	#[error("worker hello timed out")]
+	HelloTimedOut,
+	/// The worker hello frame could not be read.
+	#[error("worker hello failed")]
+	HelloFailed,
+	/// The worker's first frame was not WorkerHello.
+	#[error("worker did not send WorkerHello")]
+	MissingHello,
+	/// The worker hello identity did not match the requested route.
+	#[error("worker hello identity mismatch")]
+	HelloIdentityMismatch,
+	/// The worker session socket did not appear in time.
+	#[error("worker session socket timed out")]
+	SessionSocketTimedOut,
+	/// The worker does not expose an authenticated session endpoint.
+	#[error("worker session endpoint is unavailable")]
+	SessionEndpointUnavailable,
+	/// The worker process exposes no authenticated session endpoint.
+	#[error("worker does not expose an authenticated session endpoint")]
+	NoSessionEndpoint,
+	/// The supervised process reported a fault string.
+	#[error("{fault}")]
+	Reported {
+		/// Fault text reported by the worker runtime.
+		fault: Str,
+	},
+}
+
+/// Why worker control request arguments were rejected.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum WorkerRequestError {
+	/// The worker name was empty or contained unsupported characters.
+	#[error("invalid worker name")]
+	InvalidName,
+	/// The request omitted a nonzero worker generation.
+	#[error("generation is required")]
+	MissingGeneration,
+	/// The requested grace period was negative.
+	#[error("grace must be non-negative")]
+	NegativeGrace,
 }
 
 impl WorkerControlFailure {
@@ -796,7 +848,7 @@ impl WorkerProcessAuthority for WorkerSupervisor {
 		cancel: CancellationToken,
 	) -> Result<WorkerObservation, WorkerControlFailure> {
 		if cancel.is_cancelled() {
-			return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled")));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 		}
 		self
 			.process(route)
@@ -823,14 +875,12 @@ impl WorkerProcessAuthority for WorkerSupervisor {
 				return Ok(observation);
 			}
 			if let Some(fault) = observation.fault {
-				return Err(WorkerControlFailure::Process(fault));
+				return Err(WorkerControlFailure::Process(WorkerProcessError::Reported { fault }));
 			}
 			tokio::select! {
 				() = changed => {},
 				() = cancel.cancelled() => {
-					return Err(WorkerControlFailure::Process(Str::new_static(
-						"worker request cancelled",
-					)));
+					return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 				},
 			}
 		}
@@ -843,7 +893,7 @@ impl WorkerProcessAuthority for WorkerSupervisor {
 		cancel: CancellationToken,
 	) -> Result<(), WorkerControlFailure> {
 		if cancel.is_cancelled() {
-			return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled")));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 		}
 		let process = self.process(route).ok_or(WorkerControlFailure::Evicted)?;
 		process.cancel.cancel();
@@ -851,9 +901,7 @@ impl WorkerProcessAuthority for WorkerSupervisor {
 			() = process.terminated.cancelled() => {},
 			() = tokio::time::sleep(grace) => {},
 			() = cancel.cancelled() => {
-				return Err(WorkerControlFailure::Process(Str::new_static(
-					"worker request cancelled",
-				)));
+				return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 			},
 		}
 		if self.retire_process(route) {
@@ -869,16 +917,14 @@ impl WorkerProcessAuthority for WorkerSupervisor {
 		cancel: CancellationToken,
 	) -> Result<WorkerSessionEndpoint, WorkerControlFailure> {
 		if cancel.is_cancelled() {
-			return Err(WorkerControlFailure::Process(Str::new_static("worker request cancelled")));
+			return Err(WorkerControlFailure::Process(WorkerProcessError::Cancelled));
 		}
 		self
 			.process(route)
 			.ok_or(WorkerControlFailure::Evicted)?
 			.endpoint
 			.ok_or_else(|| {
-				WorkerControlFailure::Process(Str::new_static(
-					"worker does not expose an authenticated session endpoint",
-				))
+				WorkerControlFailure::Process(WorkerProcessError::NoSessionEndpoint)
 			})
 	}
 }
@@ -1216,7 +1262,7 @@ fn worker_name(
 					.all(|character| character.is_alphanumeric() || "._-".contains(character))
 		})
 		.ok_or_else(|| {
-			WorkerControlFailure::Invalid(Str::new_static("invalid worker name")).protocol()
+			WorkerControlFailure::Invalid(WorkerRequestError::InvalidName).protocol()
 		})
 }
 
@@ -1228,7 +1274,7 @@ fn worker_generation(
 		.and_then(|value| value.as_u64())
 		.filter(|generation| *generation != 0)
 		.ok_or_else(|| {
-			WorkerControlFailure::Invalid(Str::new_static("generation is required")).protocol()
+			WorkerControlFailure::Invalid(WorkerRequestError::MissingGeneration).protocol()
 		})
 }
 
@@ -1241,7 +1287,7 @@ fn worker_grace(
 		.unwrap_or(5.0);
 	if !seconds.is_finite() || seconds < 0.0 {
 		return Err(
-			WorkerControlFailure::Invalid(Str::new_static("grace must be non-negative")).protocol(),
+			WorkerControlFailure::Invalid(WorkerRequestError::NegativeGrace).protocol(),
 		);
 	}
 	Ok(Duration::from_secs_f64(seconds))

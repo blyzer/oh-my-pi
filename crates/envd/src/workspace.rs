@@ -107,7 +107,7 @@ pub enum WorkspaceError {
 	EmptyPattern,
 	/// Workspace traversal failed.
 	#[error("workspace walk failed: {0}")]
-	Walk(Str),
+	Walk(WalkError<String>),
 	/// Regex compilation or matching failed.
 	#[error("workspace grep failed: {0}")]
 	Grep(#[source] omp_grep::GrepError),
@@ -292,7 +292,12 @@ fn map_walk_error<E: Display>(error: WalkError<E>) -> WorkspaceError {
 		WalkError::Interrupted(message) if message.to_string() == CANCELLED => {
 			WorkspaceError::Cancelled
 		},
-		other => WorkspaceError::Walk(Str::from(other.to_string())),
+		WalkError::Interrupted(message) => {
+			WorkspaceError::Walk(WalkError::Interrupted(message.to_string()))
+		},
+		WalkError::InvalidData { path, step, source } => {
+			WorkspaceError::Walk(WalkError::InvalidData { path, step, source })
+		},
 	}
 }
 
