@@ -663,7 +663,8 @@ The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Co
 
 ## ADR 0034 — resize policy convar removal (tracking)
 
-- **OPEN** Delete the `cl_resize_policy` convar and `resize_policy_tests` (`crates/chat/src/host.rs`, `mod resize_policy_tests`) in the release after the one that keeps them registered. The ADR 0034 status (resize Q3) names this removal; no release is set yet. Owner to schedule.
+- **DECIDED 2026-12-16 (council, EGM):** the "one release" that keeps `cl_resize_policy` registered is the first published omp2 release whose commit contains `68bc49bf4f` (#915, the hard-wired Preserve). That is the release published 2026-12-16 (tag `omp-macos-a9aaacbcbabd18761707c7a766edccd4d7bfbcda`; its commit contains `68bc49bf4f`, checked with `git merge-base --is-ancestor`). The deletion PR may merge on `omp2` now and ships in the next release. No further owner scheduling is needed.
+- **OPEN** Delete the `cl_resize_policy` convar and its `ResizePolicy` value enum (`crates/chat/src/settings.rs`), and replace `resize_policy_tests` with `resize_tests` (`crates/chat/src/host.rs`). The gate above is met. In review on `feat/adr0034-delete-resize-policy-b`.
 
 ## ADR 0031 — compile-time misplaced-children check (DONE 2026-12-15)
 

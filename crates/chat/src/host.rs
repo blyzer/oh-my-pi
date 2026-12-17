@@ -111,8 +111,8 @@ use crate::{
 const URL_COMPLETION_ROWS: usize = 25;
 /// The one resize behaviour (ADR 0034, owner decision Q3): a width change
 /// repaints the viewport only and never erases terminal scrollback, so rows
-/// already in scrollback keep the wrap they were written with. The inert
-/// `cl_resize_policy` convar is not consulted.
+/// already in scrollback keep the wrap they were written with. No setting
+/// selects another behaviour.
 const RESIZE_POLICY: ResizePolicy = ResizePolicy::Preserve;
 
 /// The objective-bearing `/goal` forms submitted as a prompt
@@ -6674,11 +6674,10 @@ mod terminal_title_tests {
 }
 
 #[cfg(test)]
-mod resize_policy_tests {
+mod resize_tests {
 	use omp_tui::slots::Delivered;
 
 	use super::*;
-	use crate::settings::CL_RESIZE_POLICY;
 
 	pub(super) fn host(con: Arc<Ctx>) -> Host {
 		let mut dom = Dom::new();
@@ -6716,28 +6715,23 @@ mod resize_policy_tests {
 		projection.slots.plan().rebuild()
 	}
 
+	/// The host projection is built with the one hard-wired policy, so a width
+	/// change after a retired row never starts a new physical history epoch.
 	#[test]
-	fn an_archived_resize_policy_is_ignored_and_scrollback_survives_a_width_change() {
-		for value in ["preserve", "append", "rebuild"] {
-			let con = Arc::new(
-				crate::HostMailbox::new()
-					.attach(omp_con::Ctx::builder())
-					.build(),
-			);
-			con.run(&format!("cl_resize_policy {value}"))
-				.expect("the deprecated convar stays registered");
-			assert_eq!(<&str>::from(CL_RESIZE_POLICY.get(&con)), value);
-			let mut host = host(con);
-			host.rebuild_projection(Size::new(20, 4));
-			assert!(
-				!width_change_erases_scrollback(host.projection_mut()),
-				"`cl_resize_policy {value}` must not change the single Preserve behaviour"
-			);
-		}
+	fn a_width_change_preserves_scrollback_in_the_host_projection() {
+		let mut host = host(Arc::new(omp_con::Ctx::new()));
+		host.rebuild_projection(Size::new(20, 4));
+		assert!(!width_change_erases_scrollback(host.projection_mut()));
+	}
+
+	/// Pins the constant the host passes to every projection it builds.
+	#[test]
+	fn the_host_resize_policy_is_preserve() {
+		assert_eq!(RESIZE_POLICY, ResizePolicy::Preserve);
 	}
 
 	/// Control: the helper does see an epoch reset when the policy is
-	/// `Rebuild`, so the assertion above is not vacuous.
+	/// `Rebuild`, so the assertions above are not vacuous.
 	#[test]
 	fn the_rebuild_policy_would_have_erased_scrollback() {
 		let host = host(Arc::new(omp_con::Ctx::new()));
@@ -6757,7 +6751,7 @@ mod resize_policy_tests {
 mod session_projection_tests {
 	use omp_con::{SetSource, Value};
 
-	use super::{resize_policy_tests::host, *};
+	use super::{resize_tests::host, *};
 	use crate::actions::CL_TOOLS_EXPANDED;
 
 	/// A session-layer write to `cl_tools_expanded` made after the host has

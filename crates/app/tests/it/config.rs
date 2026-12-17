@@ -226,6 +226,21 @@ fn a_cfg_naming_the_removed_approval_mode_still_loads() {
 }
 
 #[test]
+fn a_cfg_naming_the_removed_resize_policy_still_loads() {
+	let config = tempfile::tempdir().expect("config directory");
+	// SAFETY: see above.
+	unsafe { std::env::set_var("OMP_CONFIG_DIR", config.path()) };
+	// A config.cfg written while the inert `cl_resize_policy` convar existed:
+	// the loader skips the unknown statement and the rest runs.
+	fs::write(config.path().join("config.cfg"), "cl_resize_policy rebuild\ncl_showthinking false\n")
+		.expect("user config");
+	let project = tempfile::tempdir().expect("project directory");
+	let ctx = omp_app::process_ctx(project.path()).expect("a stale name must not stop startup");
+	assert!(!ctx.get_typed::<bool>("cl_showthinking").expect("convar"));
+	assert!(ctx.get_typed::<omp_core::Str>("cl_resize_policy").is_err());
+}
+
+#[test]
 fn chat_services_address_user_configuration_under_the_config_root() {
 	let config = tempfile::tempdir().expect("config directory");
 	let data = tempfile::tempdir().expect("data directory");
