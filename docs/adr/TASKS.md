@@ -630,7 +630,7 @@ The council ruled on the items below on 2026-12-16. Each ADR carries a dated 'Co
 - **OPEN** ADR 0058: **Deferred:** X2 (O3), set and reset at the exec tier, and the P0-1 daemon-shell gate. Nothing needs them yet. Next: X1 (the `out` extension).
 - **OPEN** ADR 0039: **Deferred:** Q7 (where the fleet ledger lives), Q8 (the `omp-fleet` crate) and Q9 (worker version skew) wait until F2 and F3 need them. The Q9 quoted in the 12-10 amendment is Q9 of `docs/research/e2b-microvm-vibemon-eval.md`, not this ADR's Q9. Next: R3a (attach over SSH forwarding); R3b needs Q2 and Q12.
 - **OPEN** ADR 0063: **Deferred:** Part B, the macOS intervention guard (O2 to O7, O9 and part of O12). CI cannot prove it and `UserIntervened` is unruled. Next: A1 (layout-aware XKB typing).
-- **OPEN** ADR 0077: **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window. Next: PRV-01 (feed runtime evidence to the router).
+- **OPEN** ADR 0077: **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window. PRV-01 done (runtime evidence feed, commit `39dd9ba9ae`); next: PRV-02 (response observer).
 - **OPEN** ADR 0044: **Deferred:** items 5 and 6. There is no evidence yet, and the required evidence list was never produced. Next: None defined; produce the benchmarks first.
 - **OPEN** ADR 0064: **Discarded from this ADR:** O8 (ultrathink and chillax). It is out of scope. S0a and S0b landed in PR #866 (`47c501faeb`). S1 settings implemented. Next: S2 (Director without the judge).
 - **OPEN** ADR 0066: **Deferred:** the deferred widgets, charts and specs. They are not designed. Next: S1 (newest shell-job output line in /hub); O5 needs a P3 case before merge.

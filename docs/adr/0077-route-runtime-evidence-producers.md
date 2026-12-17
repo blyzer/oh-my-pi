@@ -44,11 +44,17 @@ After N classified failures inside a window the next plan ranks the route below 
 Source: the council's conditional-decisions review of 2026-12-16, read against the docs only; the code was not re-checked. Nothing here is built.
 
 - **Deferred:** Decision 3, the circuit breaker (PRV-03), until the O2/OQ-11 benchmark sets the failure rate and window.
-- Next slice: PRV-01 (feed runtime evidence to the router).
+- Next slice at the time of this ruling: PRV-01 (feed runtime evidence to the router).
 
 ## Status in omp
 
-**Status: Not started.** No commit on this branch that cites the record implements it (checked with `git log --grep` for 0077 and PRV-0). Decisions 1, 2 and 4 are accepted and unbuilt. Decision 3 waits on the benchmark in O2.
+**Status: PRV-01 landed** in `39dd9ba9ae` (commit-level WIP; not a claim that the whole ADR is complete). The registry owns a generation-scoped observer (`crates/ai/src/registry.rs:168`, `:225`); `dispatch_preplanned` records each attempt through `observed_attempt` (`crates/ai/src/registry.rs:825`, `:937`), and `Router::runtime_view` overlays observed evidence with explicit evidence taking precedence for model ranking (`crates/ai/src/router.rs:173`, `:304`). The observer and its policy are in `crates/ai/src/route_evidence.rs`.
+
+Tests cover route faults, non-route failures, timing, fallback attempts and explicit precedence (`crates/ai/tests/route_evidence.rs:150`); observer unit tests, router overlay/decay tests (`crates/ai/src/router.rs:1520`) and registry generation tests (`crates/ai/src/registry.rs:1235`) cover the remaining wiring. Remote `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote-test-pkg omp-ai` passed 1425/1425 on the implementation commit: [invocation 37031ac6-2e65-47d3-ba1f-3b4709d97b7a](https://app.buildbuddy.io/invocation/37031ac6-2e65-47d3-ba1f-3b4709d97b7a). No red run was recorded: tests and wiring were committed together.
+
+**Known limitations and follow-up:** `plan_management` sorts health backwards using `health_rank(right).cmp(&health_rank(left))` (`crates/ai/src/router.rs:432`); the overlay is applied only to model ranking. Fix management ranking and its evidence feed in a follow-up. Production observations currently set `first_chunk` to `None` (`crates/ai/src/registry.rs:954`), and failures after the stream is returned are not observed. Evidence is keyed by route only, not account or credential.
+
+Next: PRV-02, the response observer. Decision 3 (PRV-03) waits on the O2 benchmark.
 
 ## References
 
