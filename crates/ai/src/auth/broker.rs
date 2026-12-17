@@ -1279,6 +1279,82 @@ mod tests {
 		assert!(!format!("{broker:?} {lease:?}").contains("secret"));
 	}
 
+	fn ordered_broker(environment: Arc<OrderedEnvironment>) -> (CredentialBroker, AuthSpecId) {
+		let spec = AuthSpecId::new("ordered");
+		let broker = CredentialBroker {
+			plans: Arc::new(BTreeMap::from([(spec.clone(), BrokerPlan {
+				kind:    CredentialKind::ApiKey,
+				sources: vec![
+					BrokerSource::Environment(
+						vec![sf!("OMP_ANTHROPIC_API_KEY"), sf!("ANTHROPIC_API_KEY")].into_boxed_slice(),
+					),
+					BrokerSource::Engine(EngineKind::OAuth),
+				]
+				.into_boxed_slice(),
+			})])),
+			environment,
+			engines: CredentialBrokerEngines::default(),
+			invocation: None,
+		};
+		(broker, spec)
+	}
+
+	fn pinned_need(
+		spec: AuthSpecId,
+		credential: omp_catalog::CredentialSelection,
+	) -> CredentialNeed {
+		CredentialNeed {
+			spec,
+			account: None,
+			principal: None,
+			valid_after: SystemTime::UNIX_EPOCH,
+			credential,
+		}
+	}
+
+	/// PRV-04: an `@oauth` pin never leases an environment API key, even when
+	/// one is set and precedes OAuth in the plan.
+	#[tokio::test]
+	async fn oauth_pin_ignores_environment_key() {
+		let environment = Arc::new(OrderedEnvironment { calls: Mutex::new(Vec::new()) });
+		let (broker, spec) = ordered_broker(environment.clone());
+		let result = broker
+			.lease(pinned_need(spec, omp_catalog::CredentialSelection::OAuth))
+			.await;
+		assert!(result.is_err(), "no OAuth engine is configured, so the pin finds nothing");
+		assert!(
+			environment.calls.lock().is_empty(),
+			"an @oauth pin must not read the API-key environment"
+		);
+	}
+
+	/// PRV-04: an `@api-key` pin leases the environment key.
+	#[tokio::test]
+	async fn api_key_pin_leases_the_environment_key() {
+		let environment = Arc::new(OrderedEnvironment { calls: Mutex::new(Vec::new()) });
+		let (broker, spec) = ordered_broker(environment.clone());
+		let lease = broker
+			.lease(pinned_need(spec, omp_catalog::CredentialSelection::ApiKey))
+			.await
+			.expect("environment key");
+		assert_eq!(lease.kind(), CredentialKind::ApiKey);
+		assert_eq!(lease.source_tag(), Some(ENVIRONMENT_TAG));
+		assert!(!format!("{broker:?} {lease:?}").contains("secret"));
+	}
+
+	#[test]
+	fn pins_filter_sources_by_kind() {
+		use omp_catalog::CredentialSelection as Pin;
+		let env = BrokerSource::Environment(vec![sf!("K")].into_boxed_slice());
+		let oauth = BrokerSource::Engine(EngineKind::OAuth);
+		assert!(source_satisfies_pin(&env, Pin::Auto));
+		assert!(source_satisfies_pin(&oauth, Pin::Auto));
+		assert!(!source_satisfies_pin(&env, Pin::OAuth));
+		assert!(source_satisfies_pin(&oauth, Pin::OAuth));
+		assert!(source_satisfies_pin(&env, Pin::ApiKey));
+		assert!(!source_satisfies_pin(&oauth, Pin::ApiKey));
+	}
+
 	/// Route execution with no durable account selects a brokered identity
 	/// (`account: None`); a vendor environment name must still yield a lease.
 	#[tokio::test]
