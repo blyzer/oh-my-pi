@@ -8,7 +8,6 @@
 use std::{fs, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use omp_core::Str;
 use omp_proto::env::v1::{CreateWorktree, DestroyWorktree, MergeMode, MergeWorktree, WorktreeInfo};
 use parking_lot::Mutex;
 use tempfile::TempDir;
@@ -103,7 +102,9 @@ impl IsolationProvider for Recording {
 		_cancel: &CancellationToken,
 	) -> Result<WorktreeMerge, WorkspaceOperationError> {
 		self.calls.lock().push("merge");
-		Err(WorkspaceOperationError::InvalidGeneration(Str::from("recorded")))
+		Err(WorkspaceOperationError::InvalidGeneration(
+			super::operations::WorkspaceGenerationError::TransitionInProgress,
+		))
 	}
 }
 
