@@ -124,6 +124,7 @@ struct Gateway {
 	channel:    Channel,
 	model:      Str,
 	fake:       FakeProvider,
+	tools:      Arc<omp_tool::Registry>,
 	_responses: flume::Receiver<WorkflowResponse>,
 	_serving:   JoinHandle<()>,
 }
@@ -139,6 +140,7 @@ impl Gateway {
 		let mut registry = omp_tool::Registry::new();
 		for spec in [
 			omp_tools::eval::py_eval_spec(),
+			omp_tools::eval::spec(Str::new_static("Run a Python cell")),
 			omp_tools::read::spec(omp_tools::read::ReadPolicy::default()),
 		] {
 			registry
@@ -225,7 +227,7 @@ impl Gateway {
 		let rpc = InferenceRpc::new_for_test(
 			builder.build().map_err(at("building the route registry"))?,
 			sessions,
-			tools,
+			Arc::clone(&tools),
 			responses,
 		);
 		let socket = scratch.join("gateway.sock");
@@ -241,15 +243,29 @@ impl Gateway {
 		let channel = omp_rpc::uds::connect(&socket)
 			.await
 			.map_err(at("connecting to the gateway"))?;
-		Ok(Self { channel, model: model_key, fake, _responses: incoming, _serving: serving })
+		Ok(Self { channel, model: model_key, fake, tools, _responses: incoming, _serving: serving })
 	}
 
 	/// Scripts one model turn that calls `py_eval` with `code`.
 	fn call_py_eval(&self, call_id: &'static str, code: &str) -> Result<()> {
-		let args = serde_json::json!({ "code": code });
+		self.call_tool(call_id, "py_eval", serde_json::json!({ "code": code }))
+	}
+
+	/// Scripts a persistent Python cell with the SDK prelude and `@tool`
+	/// support.
+	fn call_eval(&self, call_id: &'static str, code: &str) -> Result<()> {
+		self.call_tool(call_id, "eval", serde_json::json!({ "language": "py", "code": code }))
+	}
+
+	fn call_tool(
+		&self,
+		call_id: &'static str,
+		name: &'static str,
+		args: serde_json::Value,
+	) -> Result<()> {
 		let call = ToolCall {
 			id:        ToolCallId::from(call_id),
-			name:      Str::new_static("py_eval"),
+			name:      Str::new_static(name),
 			arguments: omp_ai::OpaqueJson::new(args.clone()),
 		};
 		self.fake.push(FakeScript::chat(vec![
@@ -305,7 +321,15 @@ async fn compose_eval_kernel(
 		session: Some(workspace.session.clone()),
 		sessions_dir: workspace.session.parent().map(std::path::Path::to_path_buf),
 		py_eval: true,
-		tools: Some(vec![Str::new_static("py_eval"), Str::new_static("read")]),
+		tools: Some(vec![
+			Str::new_static("py_eval"),
+			Str::new_static("eval"),
+			Str::new_static("read"),
+		]),
+		// An allowlist does not promote LongTail devices into wire slots. Use
+		// the gateway's explicit remote Slot declarations for this test session
+		// too; execution still goes through the production environment.
+		tool_registry: Some(Arc::clone(&gateway.tools)),
 		gateway: Some(gateway.channel.clone()),
 		prompt: PromptOverrides { custom_prompt, append_prompt, ..PromptOverrides::default() },
 		workspace_trust: WorkspaceTrustSource::Fixed(decision),
@@ -390,8 +414,10 @@ fn assert_no_unbound_owner(journal: &[String]) {
 fn holds_result(value: &serde_json::Value, expected: i64) -> bool {
 	match value {
 		serde_json::Value::Object(map) => {
-			map.get("result").and_then(serde_json::Value::as_i64) == Some(expected)
-				|| map.values().any(|child| holds_result(child, expected))
+			map.get("result").is_some_and(|result| {
+				result.as_i64() == Some(expected)
+					|| result.get("json").and_then(serde_json::Value::as_i64) == Some(expected)
+			}) || map.values().any(|child| holds_result(child, expected))
 		},
 		serde_json::Value::Array(items) => items.iter().any(|child| holds_result(child, expected)),
 		_ => false,
@@ -440,7 +466,7 @@ async fn an_eval_cell_of_a_composed_kernel_calls_a_bridged_native_tool() -> Resu
 	let (mut kernel, mut session) = compose_eval_kernel(&workspace, &gateway).await?;
 	let approver = approve_everything(&mut kernel);
 
-	gateway.call_py_eval(
+	gateway.call_eval(
 		"eval-cell-2",
 		"7 if 'bridged-native-marker' in str(tool.read(path='bridged.txt')) else 0",
 	)?;
@@ -471,10 +497,8 @@ async fn an_eval_defined_tool_of_a_composed_kernel_is_forwarded_under_its_eval_o
 	let (mut kernel, mut session) = compose_eval_kernel(&workspace, &gateway).await?;
 	let approver = approve_everything(&mut kernel);
 
-	gateway.call_py_eval(
-		"eval-cell-3",
-		"@tool\ndef echo(text: str):\n    return 'forwarded:' + text\n",
-	)?;
+	gateway
+		.call_eval("eval-cell-3", "@tool\ndef echo(text: str):\n    return 'forwarded:' + text\n")?;
 	gateway.answer("Done.");
 	run_turn(&mut kernel, &mut session, "define a tool in a cell").await?;
 	approver.abort();
