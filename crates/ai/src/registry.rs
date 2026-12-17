@@ -34,6 +34,7 @@ use crate::{
 	operation::{discovery::CatalogDiscoveryProjectorError, usage::ConsoleUsageManager},
 	provider::ProviderService,
 	receipt::{AttemptOutcome, ExecutionReceipt, ReasonId},
+	route_evidence::{AttemptClass, AttemptObservation, RouteEvidenceObserver, RouteEvidencePolicy},
 	settings,
 };
 
@@ -164,6 +165,7 @@ struct RegistryInner {
 	inference_ledger: InferenceLedger,
 	generation:       u64,
 	settings:         settings::InferenceSettings,
+	route_evidence:   RouteEvidenceObserver,
 }
 
 impl Registry {
@@ -177,6 +179,7 @@ impl Registry {
 			inference_ledger: InferenceLedger::default(),
 			generation: 1,
 			settings: settings::InferenceSettings::default(),
+			route_evidence_policy: RouteEvidencePolicy::default(),
 		}
 	}
 
@@ -211,6 +214,16 @@ impl Registry {
 	/// execution.
 	pub fn settings(&self) -> &settings::InferenceSettings {
 		&self.inner.settings
+	}
+
+	/// Borrows the in-process route evidence observer of this registry
+	/// generation.
+	///
+	/// Route dispatch folds every finished attempt into it, and the
+	/// [`Router`](crate::router::Router) overlays what it has observed on its
+	/// planning evidence. A rebuilt registry starts with an empty observer.
+	pub fn route_evidence(&self) -> &RouteEvidenceObserver {
+		&self.inner.route_evidence
 	}
 
 	/// Reports whether direct route-independent authentication operations are
@@ -367,13 +380,14 @@ impl Registry {
 /// Construction-time builder; mutation ends permanently at
 /// [`RegistryBuilder::build`].
 pub struct RegistryBuilder {
-	catalog:          Arc<Catalog>,
-	bindings:         HashMap<RouteId, RouteBinding>,
-	auth_manager:     Option<AuthManager>,
-	usage_manager:    Option<ConsoleUsageManager>,
-	inference_ledger: InferenceLedger,
-	generation:       u64,
-	settings:         settings::InferenceSettings,
+	catalog:               Arc<Catalog>,
+	bindings:              HashMap<RouteId, RouteBinding>,
+	auth_manager:          Option<AuthManager>,
+	usage_manager:         Option<ConsoleUsageManager>,
+	inference_ledger:      InferenceLedger,
+	generation:            u64,
+	settings:              settings::InferenceSettings,
+	route_evidence_policy: RouteEvidencePolicy,
 }
 
 impl RegistryBuilder {
@@ -382,6 +396,16 @@ impl RegistryBuilder {
 	/// overlay generation is preserved exactly.
 	pub const fn with_generation(mut self, generation: u64) -> Self {
 		self.generation = generation;
+		self
+	}
+
+	/// Sets the constants the registry's route evidence observer folds with.
+	///
+	/// The observer is created at [`Self::build`], so like
+	/// [`Self::with_generation`] this applies to the registry built from this
+	/// builder.
+	pub const fn with_route_evidence_policy(mut self, policy: RouteEvidencePolicy) -> Self {
+		self.route_evidence_policy = policy;
 		self
 	}
 
@@ -559,6 +583,10 @@ impl RegistryBuilder {
 				inference_ledger: self.inference_ledger,
 				generation:       self.generation,
 				settings:         self.settings,
+				route_evidence:   RouteEvidenceObserver::new(
+					self.generation,
+					self.route_evidence_policy,
+				),
 			}),
 		})
 	}
@@ -578,6 +606,10 @@ impl RegistryBuilder {
 				inference_ledger: self.inference_ledger,
 				generation:       self.generation,
 				settings:         self.settings,
+				route_evidence:   RouteEvidenceObserver::new(
+					self.generation,
+					self.route_evidence_policy,
+				),
 			}),
 		}
 	}
@@ -790,10 +822,12 @@ async fn dispatch_preplanned(
 			operation = %layered.payload.operation.kind(),
 			attempt = index.saturating_add(1),
 		);
-		match service
-			.oneshot(layered.clone())
-			.instrument(provider_span)
-			.await
+		match observed_attempt(
+			&registry,
+			&plan.route,
+			service.oneshot(layered.clone()).instrument(provider_span),
+		)
+		.await
 		{
 			Ok(mut answer) => {
 				layered.context.merge_receipt(&answer.receipt);
@@ -891,6 +925,37 @@ fn hide_attempts_since(context: &ExecutionContext, start: usize) {
 			attempt.hidden = true;
 		}
 	});
+}
+
+/// Runs one route attempt and folds how it ended and how long it took into the
+/// registry's route evidence observer (ADR 0077 Decision 1).
+///
+/// A route service resolves after the transport handshake and the first codec
+/// output, so the measured time already covers the time to first output.
+/// Mid-stream failures reach the caller through the answer's stream, after this
+/// attempt was already observed as served.
+async fn observed_attempt(
+	registry: &Registry,
+	route: &RouteId<str>,
+	attempt: impl Future<Output = Result<Answer, Error>>,
+) -> Result<Answer, Error> {
+	let started = Instant::now();
+	let outcome = attempt.await;
+	let finished = Instant::now();
+	let class = match &outcome {
+		Ok(_) => AttemptClass::Succeeded,
+		Err(error) => AttemptClass::from_error_kind(error.kind),
+	};
+	registry.inner.route_evidence.record(
+		&AttemptObservation {
+			route: route.to_owned(),
+			class,
+			handshake: finished.saturating_duration_since(started),
+			first_chunk: None,
+		},
+		finished,
+	);
+	outcome
 }
 
 /// Projects construction evidence into the planning error returned to callers.
@@ -1131,6 +1196,7 @@ mod tests {
 				inference_ledger: InferenceLedger::default(),
 				generation:       7,
 				settings:         settings::InferenceSettings::default(),
+				route_evidence:   RouteEvidenceObserver::new(7, RouteEvidencePolicy::default()),
 			}),
 		};
 		let handle = registry.into_handle();
@@ -1144,6 +1210,7 @@ mod tests {
 				inference_ledger: InferenceLedger::default(),
 				generation: 8,
 				settings: settings::InferenceSettings::default(),
+				route_evidence: RouteEvidenceObserver::new(8, RouteEvidencePolicy::default()),
 			}),
 		});
 		assert_eq!(previous.generation(), 7);
@@ -1162,6 +1229,43 @@ mod tests {
 				.any(|route| projection.contains_service(&route.id))
 		);
 		assert!(!projection.contains_auth_manager());
+	}
+
+	#[test]
+	fn builder_gives_the_registry_a_route_evidence_observer_for_its_generation_and_policy() {
+		let catalog = Arc::new(Catalog::embedded().clone());
+		let policy = RouteEvidencePolicy { degrade_after: 9, ..RouteEvidencePolicy::default() };
+		let configured = Registry::builder(catalog.clone())
+			.with_route_evidence_policy(policy)
+			.with_generation(4)
+			.build_catalog_projection();
+		assert_eq!(configured.route_evidence().generation(), 4);
+		assert_eq!(configured.route_evidence().policy(), policy);
+
+		let default = Registry::builder(catalog).build_catalog_projection();
+		assert_eq!(default.route_evidence().generation(), 1);
+		assert_eq!(default.route_evidence().policy(), RouteEvidencePolicy::default());
+	}
+
+	#[test]
+	fn a_rebuilt_registry_starts_without_the_previous_registrys_route_evidence() {
+		let catalog = Arc::new(Catalog::embedded().clone());
+		let first = Registry::builder(catalog.clone()).build_catalog_projection();
+		first.route_evidence().record(
+			&crate::route_evidence::AttemptObservation {
+				route:       RouteId::from("served"),
+				class:       crate::route_evidence::AttemptClass::Succeeded,
+				handshake:   Duration::from_millis(3),
+				first_chunk: None,
+			},
+			Instant::now(),
+		);
+		assert!(!first.route_evidence().evidence(Instant::now()).is_empty());
+
+		let rebuilt = Registry::builder(catalog)
+			.with_generation(2)
+			.build_catalog_projection();
+		assert!(rebuilt.route_evidence().evidence(Instant::now()).is_empty());
 	}
 
 	#[test]
@@ -1230,6 +1334,7 @@ mod tests {
 				inference_ledger: InferenceLedger::default(),
 				generation:       1,
 				settings:         settings::InferenceSettings::default(),
+				route_evidence:   RouteEvidenceObserver::new(1, RouteEvidencePolicy::default()),
 			}),
 		};
 		let budget = ExecutionBudget::default();

@@ -1,6 +1,7 @@
 //! Capability-first, exact-selector routing and deterministic route ranking.
 
 use std::{
+	borrow::Cow,
 	cmp::Ordering,
 	collections::HashMap,
 	sync::Arc,
@@ -168,6 +169,21 @@ impl Router {
 		self
 	}
 
+	/// Returns the route evidence planning ranks on at `now`.
+	fn runtime_view(&self, now: Instant) -> Cow<'_, HashMap<RouteId, RuntimeRouteEvidence>> {
+		let mut view = self.registry.route_evidence().evidence(now);
+		if view.is_empty() {
+			return Cow::Borrowed(self.runtime.as_ref());
+		}
+		view.extend(
+			self
+				.runtime
+				.iter()
+				.map(|(route, evidence)| (route.clone(), evidence.clone())),
+		);
+		Cow::Owned(view)
+	}
+
 	/// Resolves catalog candidates and operation intent directly from a
 	/// canonical call.
 	pub fn plan_call(&self, call: &mut Call, now: Instant) -> Result<ExecutionPlan, Error> {
@@ -285,7 +301,7 @@ impl Router {
 					affinity_route:   None,
 					thinking_ceiling: Some(self.settings.model.thinking_ceiling),
 				};
-				self.plan(&request, &self.runtime, now)
+				self.plan(&request, &self.runtime_view(now), now)
 			},
 		}
 	}
@@ -1422,7 +1438,10 @@ fn route_contract_error(route: &RouteId<str>, reason: &'static str) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::catalog::OperationBits as CatalogOperationBits;
+	use crate::{
+		catalog::OperationBits as CatalogOperationBits,
+		route_evidence::{AttemptClass, AttemptObservation},
+	};
 
 	const OPERATIONS: [OperationKind; 16] = [
 		OperationKind::Chat,
@@ -1461,6 +1480,93 @@ mod tests {
 		assert_eq!(configured_model_rank(&settings, "preferred", "model-a"), Some(0));
 		assert_eq!(configured_model_rank(&settings, "secondary", "shared-model"), Some(1),);
 		assert_eq!(configured_model_rank(&settings, "disabled", "shared-model"), None);
+	}
+
+	fn projection_router() -> (Router, Registry) {
+		let catalog = Arc::new(crate::catalog::snapshot::Catalog::embedded().clone());
+		let registry = Registry::builder(catalog).build_catalog_projection();
+		(Router::new(registry.clone(), Duration::from_secs(30)), registry)
+	}
+
+	/// Records the failures that degrade `route` under the registry's policy.
+	fn degrade(registry: &Registry, route: &RouteId, now: Instant) {
+		for _ in 0..registry.route_evidence().policy().degrade_after {
+			registry.route_evidence().record(
+				&AttemptObservation {
+					route:       route.clone(),
+					class:       AttemptClass::RouteFault,
+					handshake:   Duration::from_millis(1),
+					first_chunk: None,
+				},
+				now,
+			);
+		}
+	}
+
+	fn pinned(route: &RouteId, generation: u64) -> RuntimeRouteEvidence {
+		RuntimeRouteEvidence {
+			route: route.clone(),
+			generation,
+			health: RouteHealth::Healthy,
+			quota_millionths: 500_000,
+			latency: Duration::from_millis(7),
+			affinity: false,
+			operation: CapabilityAvailability::Native,
+			capabilities: Arc::from([]),
+		}
+	}
+
+	#[test]
+	fn runtime_view_is_empty_until_a_route_is_observed() {
+		let (router, _registry) = projection_router();
+		assert!(router.runtime_view(Instant::now()).is_empty());
+	}
+
+	#[test]
+	fn runtime_view_overlays_observed_evidence_and_explicit_evidence_wins_per_route() {
+		let (router, registry) = projection_router();
+		let generation = registry.generation();
+		let now = Instant::now();
+		let (observed, shared, explicit) =
+			(RouteId::from("observed"), RouteId::from("shared"), RouteId::from("explicit"));
+		degrade(&registry, &observed, now);
+		degrade(&registry, &shared, now);
+		let pinned_shared = pinned(&shared, generation);
+		let pinned_explicit = pinned(&explicit, generation);
+		let router = router.with_runtime_evidence(HashMap::from([
+			(shared.clone(), pinned_shared.clone()),
+			(explicit.clone(), pinned_explicit.clone()),
+		]));
+
+		let view = router.runtime_view(now);
+		assert_eq!(view.len(), 3);
+		assert_eq!(
+			view[&observed].health,
+			RouteHealth::Degraded,
+			"a route with no explicit evidence ranks on what was observed"
+		);
+		assert_eq!(
+			view[&shared], pinned_shared,
+			"explicit evidence replaces the observation of its route"
+		);
+		assert_eq!(view[&explicit], pinned_explicit);
+	}
+
+	#[test]
+	fn runtime_view_forgets_observations_after_the_decay_interval() {
+		let (router, registry) = projection_router();
+		let route = RouteId::from("decaying");
+		let now = Instant::now();
+		degrade(&registry, &route, now);
+		let decay = registry.route_evidence().policy().decay;
+
+		assert_eq!(
+			router
+				.runtime_view(now + decay - Duration::from_nanos(1))
+				.len(),
+			1
+		);
+		assert!(router.runtime_view(now + decay).is_empty());
 	}
 
 	#[test]

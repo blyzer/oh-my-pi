@@ -1,17 +1,18 @@
 use std::{
-	future::{Ready, ready},
+	collections::HashMap,
 	sync::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
 	},
 	task::{Context, Poll},
-	time::SystemTime,
+	time::{Duration, SystemTime},
 };
 
+use futures::future::BoxFuture;
 use omp_ai::{
 	answer::{Answer, AnswerBody, ChatStream, ResponseMeta},
 	call::{Call, OperationCall},
-	error::Error,
+	error::{Error, ErrorKind, ErrorPhase, RetryAction},
 	layer::{
 		LayerCall,
 		stack::{RouteComposer, RouteProviderService, RouteStackFactory},
@@ -28,6 +29,29 @@ pub struct RouteProbe {
 	pub readiness_polls: Arc<AtomicUsize>,
 	pub calls:           Arc<AtomicUsize>,
 	pub called_routes:   Arc<Mutex<Vec<omp_catalog::RouteId>>>,
+	/// Routes that answer every call with a failure of the stored kind. The flag
+	/// lets the dispatcher fall back to another planned route.
+	failing:             Arc<Mutex<HashMap<omp_catalog::RouteId, (ErrorKind, bool)>>>,
+	/// Routes that hold every call for the stored time before answering.
+	delays:              Arc<Mutex<HashMap<omp_catalog::RouteId, Duration>>>,
+}
+
+impl RouteProbe {
+	/// Makes `route` fail every later call with `kind`, committing no output.
+	pub fn fail_route(&self, route: &omp_catalog::RouteId, kind: ErrorKind) {
+		self.failing.lock().insert(route.clone(), (kind, false));
+	}
+
+	/// Makes `route` reject every later call with `kind` before sending
+	/// anything, so the dispatcher may fall back to another planned route.
+	pub fn reject_route(&self, route: &omp_catalog::RouteId, kind: ErrorKind) {
+		self.failing.lock().insert(route.clone(), (kind, true));
+	}
+
+	/// Makes `route` take `delay` before every later answer or failure.
+	pub fn delay_route(&self, route: &omp_catalog::RouteId, delay: Duration) {
+		self.delays.lock().insert(route.clone(), delay);
+	}
 }
 
 impl RouteComposer for RouteProbe {
@@ -63,7 +87,7 @@ struct CountingRoute {
 
 impl Service<LayerCall<Call>> for CountingRoute {
 	type Error = Error;
-	type Future = Ready<Result<Answer, Error>>;
+	type Future = BoxFuture<'static, Result<Answer, Error>>;
 	type Response = Answer;
 
 	fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -78,16 +102,33 @@ impl Service<LayerCall<Call>> for CountingRoute {
 		if !matches!(&call.operation, OperationCall::Chat(_)) {
 			unreachable!("route probe is constructed only for the chat planning test");
 		}
-		let meta = ResponseMeta {
-			request_id:          call.id,
-			provider:            self.provider.clone(),
-			route:               self.route.clone(),
-			model:               call.execution.as_ref().and_then(|plan| plan.model.clone()),
-			provider_request_id: Some(sf!("route-probe")),
-			created_at:          SystemTime::UNIX_EPOCH,
-		};
-		let body = AnswerBody::Chat(ChatStream::ordinary(Box::pin(futures::stream::empty())));
-		ready(Ok(Answer { meta, receipt: context.receipt(), body }))
+		let delay = self.probe.delays.lock().get(&self.route).copied();
+		let failure = self.probe.failing.lock().get(&self.route).copied();
+		let provider = self.provider.clone();
+		let route = self.route.clone();
+		Box::pin(async move {
+			if let Some(delay) = delay {
+				tokio::time::sleep(delay).await;
+			}
+			if let Some((kind, reselect)) = failure {
+				let (phase, action) = if reselect {
+					(ErrorPhase::Admission, RetryAction::ReselectRoute)
+				} else {
+					(ErrorPhase::Connecting, RetryAction::Never)
+				};
+				return Err(Error::new(kind, phase, action, context.receipt()));
+			}
+			let meta = ResponseMeta {
+				request_id: call.id,
+				provider,
+				route,
+				model: call.execution.as_ref().and_then(|plan| plan.model.clone()),
+				provider_request_id: Some(sf!("route-probe")),
+				created_at: SystemTime::UNIX_EPOCH,
+			};
+			let body = AnswerBody::Chat(ChatStream::ordinary(Box::pin(futures::stream::empty())));
+			Ok(Answer { meta, receipt: context.receipt(), body })
+		})
 	}
 }
 

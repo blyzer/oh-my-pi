@@ -31,6 +31,7 @@ pub mod realtime;
 pub mod receipt;
 pub mod recovery;
 pub mod registry;
+pub mod route_evidence;
 pub mod router;
 pub mod search_settings;
 pub mod session;
