@@ -1,0 +1,513 @@
+#![cfg(unix)]
+
+//! P9: a composed kernel's eval bridge parent is bound under the owner its
+//! dispatcher later sends (ADR 0006 R3).
+//!
+//! `compose_kernel` binds the parent under the journal file stem; the
+//! dispatcher names the session by a digest of the journal path. Every eval
+//! cell asks the bridge for its runtime snapshot under the dispatcher's name,
+//! so a cell of a composed kernel fails before it runs a line, with "eval
+//! bridge parent session is not bound for this owner". The environment tests
+//! bind and look up one invented name, which is how this stayed unseen.
+//!
+//! Real here: `compose_kernel`, the production dispatcher and project
+//! environment, and the eval worker, which is the worker-capable `omp` host
+//! Cargo builds for this crate (`install_omp_binary_env` exposes it to the
+//! environment's same-binary resolver). Scripted: the inference upstream, a
+//! fake provider behind an in-process gateway. The proof lives here and not in
+//! `omp-driver`'s tests because no `omp` binary exists beside that test
+//! binary.
+//!
+//! Each test sets process environment (`HOME`, `OMP_*_DIR`); nextest runs
+//! every test in its own process, which this relies on.
+
+use std::{env, fmt::Display, fs, path::PathBuf, sync::Arc, time::Duration};
+
+use futures::StreamExt as _;
+use omp_agent::{
+	ApprovalDecision, ApprovalScope, ApprovalSource, Kernel, KernelEvent, RunControl, TurnInput, Up,
+};
+use omp_ai::{
+	BlockKind, ChatEvent, Completion, ExecutionReceipt, FinishReason, Registry, ToolCall,
+	ToolCallId, Usage,
+	event::WorkflowResponse,
+	layer::{LayerCall, stack::RouteProviderService},
+	provider::fake::{FakeProvider, FakeScript},
+	receipt::ReasonId,
+	registry::RouteUnavailable,
+	session::ConversationSessionPlanner,
+};
+use omp_catalog::{
+	ManagementCapabilities, OperationBits, OperationKind,
+	snapshot::{Catalog, SnapshotProvenance},
+};
+use omp_core::{Str, sf};
+use omp_driver::{
+	headless::kernel::{ComposedInference, KernelOptions, PromptOverrides, compose_kernel},
+	prompt_input::resolve_system_inputs,
+	workspace_trust::{WorkspaceTrustSource, evaluate_workspace},
+};
+use omp_e2e::{
+	Context as _, Error, Result, error,
+	support::{Scratch, install_omp_binary_env, within},
+};
+use omp_envd::exec_settings::{ExecSandboxMode, SV_SANDBOX_MODE};
+use omp_proto::inference::v1::inference_server::InferenceServer;
+use omp_serve::inference::InferenceRpc;
+use omp_session::Session;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tonic::transport::{Channel, Server};
+
+const NOT_BOUND: &str = "eval bridge parent session is not bound for this owner";
+
+/// Bound on one scripted turn, which includes starting the eval worker.
+const TURN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Labels an error whose type does not satisfy `Context`'s bounds.
+fn at<E: Display>(what: &'static str) -> impl FnOnce(E) -> Error {
+	move |source| error(format!("{what}: {source}"))
+}
+
+/// One hermetic workspace: an operator home, data directory, and an empty
+/// project, with the process environment pointed at them.
+struct Workspace {
+	_scratch: Scratch,
+	root:     PathBuf,
+	home:     PathBuf,
+	data:     PathBuf,
+	project:  PathBuf,
+	session:  PathBuf,
+	con:      Arc<omp_con::Ctx>,
+}
+
+impl Workspace {
+	fn new() -> Result<Self> {
+		install_omp_binary_env().context("exposing the worker-capable host")?;
+		let scratch = Scratch::new()?;
+		let root = scratch
+			.root()
+			.canonicalize()
+			.context("canonical scratch root")?;
+		let home = root.join("home");
+		let data = root.join("data");
+		let project = scratch
+			.project()
+			.canonicalize()
+			.context("canonical project")?;
+		fs::create_dir_all(&home).context("home")?;
+		fs::create_dir_all(&data).context("data")?;
+		// SAFETY: nextest runs each test in its own process, and nothing else in
+		// this one reads the environment concurrently.
+		unsafe {
+			env::set_var("HOME", &home);
+			env::set_var("OMP_CONFIG_DIR", home.join(omp_core::dirs::CONFIG_DIR_NAME));
+			env::set_var("OMP_DATA_DIR", &data);
+			env::set_var("OMP_STATE_DIR", root.join("state"));
+			env::set_var("OMP_CACHE_DIR", root.join("cache"));
+			for name in ["OMP_PROFILE", "PI_PROFILE", "OMP_CONFIG_FILES"] {
+				env::remove_var(name);
+			}
+		}
+		let con = omp_con::Ctx::new();
+		SV_SANDBOX_MODE
+			.set(&con, ExecSandboxMode::Off)
+			.map_err(at("turning the exec sandbox off"))?;
+		let session = root.join("sessions/eval-owner.oms");
+		Ok(Self { _scratch: scratch, root, home, data, project, session, con: Arc::new(con) })
+	}
+}
+
+/// An inference gateway served in this process whose one chat route answers
+/// from `fake`'s scripts.
+struct Gateway {
+	channel:    Channel,
+	model:      Str,
+	fake:       FakeProvider,
+	_responses: flume::Receiver<WorkflowResponse>,
+	_serving:   JoinHandle<()>,
+}
+
+impl Gateway {
+	/// Starts a gateway whose registry declares `py_eval`, so the model may call
+	/// it.
+	///
+	/// It declares `read` too: a cell's nested `tool.read` call is held to the
+	/// roster the kernel advertises, so the kernel and the gateway must both
+	/// know the tool.
+	async fn start_with_py_eval(scratch: &std::path::Path) -> Result<Self> {
+		let mut registry = omp_tool::Registry::new();
+		for spec in [
+			omp_tools::eval::py_eval_spec(),
+			omp_tools::read::spec(omp_tools::read::ReadPolicy::default()),
+		] {
+			registry
+				.declare_remote(
+					spec,
+					omp_tool::Presentation::Slot,
+					omp_tool::Claims {
+						precedence: omp_tool::Precedence::CORE,
+						claimant:   Str::new_static("omp/core"),
+						replaces:   None,
+					},
+					omp_tool::ExecutionMode::Parallel,
+				)
+				.map_err(at("declaring a tool for gateway projection"))?;
+		}
+		Self::start(scratch, Arc::new(registry)).await
+	}
+
+	async fn start(scratch: &std::path::Path, tools: Arc<omp_tool::Registry>) -> Result<Self> {
+		let mut compiled = Catalog::embedded().compiled().clone();
+		for provider in &mut compiled.providers {
+			provider.management = ManagementCapabilities {
+				operations:        OperationBits::empty(),
+				multiple_accounts: false,
+				refresh:           false,
+				principal_quota:   false,
+			};
+		}
+		let artifacts = Catalog::encode(compiled, SnapshotProvenance { source_digest: [0; 32] })
+			.map_err(at("encoding the catalog snapshot"))?;
+		let catalog = Arc::new(
+			Catalog::decode(&artifacts.postcard).map_err(at("decoding the catalog snapshot"))?,
+		);
+		let model = catalog
+			.models()
+			.iter()
+			.find(|model| {
+				model.routes.len() == 1
+					&& model
+						.capabilities
+						.operations
+						.contains_kind(OperationKind::Chat)
+					&& model.capabilities.chat.as_ref().is_some_and(|chat| {
+						chat
+							.tools
+							.constraints()
+							.is_some_and(|tools| tools.maximum_tools.is_none_or(|maximum| maximum >= 3))
+					})
+			})
+			.context("no single-route chat model supports three tools")?;
+		let route_id = model
+			.routes
+			.first()
+			.context("the chat model has a route")?
+			.clone();
+		let model_key = Str::new(model.key.as_str());
+		let route = catalog.route(&route_id).context("the chat route")?;
+		let fake = FakeProvider::new(route.provider.clone(), route_id.clone());
+		let service = {
+			let fake = fake.clone();
+			RouteProviderService::new(tower::service_fn(move |call: LayerCall<omp_ai::Call>| {
+				tower::ServiceExt::oneshot(fake.clone(), call.payload)
+			}))
+		};
+		let mut builder = Registry::builder(Arc::clone(&catalog));
+		for candidate in catalog.routes() {
+			builder = if candidate.id == route_id {
+				builder.register_route(candidate.id.clone(), service.clone())
+			} else {
+				builder.register_unavailable(RouteUnavailable::new(
+					candidate.id.clone(),
+					ReasonId(sf!("eval-bridge-owner-scripted-route-only")),
+					None,
+				))
+			}
+			.map_err(at("registering a route"))?;
+		}
+		let sessions = ConversationSessionPlanner::open(
+			scratch.join("gateway-sessions.db"),
+			Arc::clone(&catalog),
+		)
+		.map_err(at("opening the conversation store"))?;
+		let (responses, incoming) = flume::bounded(32);
+		let rpc = InferenceRpc::new_for_test(
+			builder.build().map_err(at("building the route registry"))?,
+			sessions,
+			tools,
+			responses,
+		);
+		let socket = scratch.join("gateway.sock");
+		let listener = omp_rpc::uds::listen(&socket)
+			.await
+			.map_err(at("listening on the gateway socket"))?;
+		let serving = tokio::spawn(async move {
+			let _ = Server::builder()
+				.add_service(InferenceServer::new(rpc))
+				.serve_with_incoming(listener)
+				.await;
+		});
+		let channel = omp_rpc::uds::connect(&socket)
+			.await
+			.map_err(at("connecting to the gateway"))?;
+		Ok(Self { channel, model: model_key, fake, _responses: incoming, _serving: serving })
+	}
+
+	/// Scripts one model turn that calls `py_eval` with `code`.
+	fn call_py_eval(&self, call_id: &'static str, code: &str) -> Result<()> {
+		let args = serde_json::json!({ "code": code });
+		let call = ToolCall {
+			id:        ToolCallId::from(call_id),
+			name:      Str::new_static("py_eval"),
+			arguments: omp_ai::OpaqueJson::new(args.clone()),
+		};
+		self.fake.push(FakeScript::chat(vec![
+			Ok(ChatEvent::ToolCallStarted {
+				index: 0,
+				id:    call.id.clone(),
+				name:  call.name.clone(),
+			}),
+			Ok(ChatEvent::ToolArgumentsDelta {
+				index: 0,
+				bytes: bytes::Bytes::from(
+					serde_json::to_vec(&args).context("encoding the py_eval arguments")?,
+				),
+			}),
+			Ok(ChatEvent::ToolCallReady { index: 0, call }),
+			Ok(ChatEvent::Completed(Completion {
+				reason:  FinishReason::ToolCalls,
+				blocks:  1,
+				usage:   Usage::default(),
+				receipt: ExecutionReceipt::default().into(),
+			})),
+		]));
+		Ok(())
+	}
+
+	/// Scripts one plain text answer.
+	fn answer(&self, text: &'static str) {
+		self.fake.push(FakeScript::chat(vec![
+			Ok(ChatEvent::BlockStarted { index: 0, kind: BlockKind::Text }),
+			Ok(ChatEvent::TextDelta { index: 0, text: Str::new_static(text) }),
+			Ok(ChatEvent::Completed(Completion {
+				reason:  FinishReason::Stop,
+				blocks:  1,
+				usage:   Usage::default(),
+				receipt: ExecutionReceipt::default().into(),
+			})),
+		]));
+	}
+}
+
+/// Composes a kernel whose model may call `py_eval`, over the production
+/// dispatcher and eval environment. `read` is allowed too, for a cell's nested
+/// calls. Only the inference upstream is a fake.
+async fn compose_eval_kernel(
+	workspace: &Workspace,
+	gateway: &Gateway,
+) -> Result<(Kernel<ComposedInference>, Session)> {
+	let decision = evaluate_workspace(&workspace.data, &workspace.project);
+	let (custom_prompt, append_prompt) =
+		resolve_system_inputs(&workspace.project, &workspace.home, None, None, decision.trust())
+			.map_err(at("resolving the system prompt inputs"))?;
+	let options = KernelOptions {
+		session: Some(workspace.session.clone()),
+		sessions_dir: workspace.session.parent().map(std::path::Path::to_path_buf),
+		py_eval: true,
+		tools: Some(vec![Str::new_static("py_eval"), Str::new_static("read")]),
+		gateway: Some(gateway.channel.clone()),
+		prompt: PromptOverrides { custom_prompt, append_prompt, ..PromptOverrides::default() },
+		workspace_trust: WorkspaceTrustSource::Fixed(decision),
+		..KernelOptions::default()
+	};
+	let (kernel, session, _) = Box::pin(compose_kernel(
+		&workspace.data,
+		&workspace.project,
+		gateway.model.as_str(),
+		Arc::clone(&workspace.con),
+		options,
+	))
+	.await
+	.map_err(at("composing the kernel"))?;
+	kernel
+		.tool_registry()
+		.live_spec("py_eval")
+		.map_err(at("py_eval is registered"))?;
+	Ok((kernel, session))
+}
+
+/// Answers every approval the kernel journals, as a host would.
+fn approve_everything(kernel: &mut Kernel<ComposedInference>) -> JoinHandle<()> {
+	let events = kernel.subscribe();
+	let mailbox = kernel.mailbox();
+	tokio::spawn(async move {
+		while let Ok(event) = events.recv_async().await {
+			if let KernelEvent::ApprovalRequested(ticket) = event {
+				let _ = mailbox.send(Up::approve_local(ticket.ticket_id, ApprovalDecision {
+					approved:   true,
+					scope:      ApprovalScope::Once,
+					source:     ApprovalSource::User,
+					decided_by: None,
+					reason:     None,
+					audited:    false,
+				}));
+			}
+		}
+	})
+}
+
+/// Runs one turn, which the scripted model answers.
+async fn run_turn(
+	kernel: &mut Kernel<ComposedInference>,
+	session: &mut Session,
+	text: &'static str,
+) -> Result<()> {
+	within(
+		"a scripted turn",
+		TURN_TIMEOUT,
+		kernel.run_turn(
+			session,
+			TurnInput { text: Str::new_static(text), attachments: Vec::new() },
+			RunControl::new(CancellationToken::new(), None),
+		),
+	)
+	.await?
+	.map_err(at("the turn"))?;
+	Ok(())
+}
+
+/// What the session journaled, entry by entry.
+fn journal_text(session: &Session) -> Vec<String> {
+	session
+		.entries()
+		.map(|entry| entry.data.as_str().to_owned())
+		.collect()
+}
+
+/// The composed kernel's eval bridge parent must be bound under the owner its
+/// dispatcher sends, so no cell may fail with the bridge's unbound-owner text.
+fn assert_no_unbound_owner(journal: &[String]) {
+	assert!(
+		!journal.iter().any(|data| data.contains(NOT_BOUND)),
+		"the composed kernel's eval bridge parent is not bound under the owner its dispatcher \
+		 sends:\n{}",
+		journal.join("\n")
+	);
+}
+
+/// Whether `value` holds `"result": expected` at any depth.
+fn holds_result(value: &serde_json::Value, expected: i64) -> bool {
+	match value {
+		serde_json::Value::Object(map) => {
+			map.get("result").and_then(serde_json::Value::as_i64) == Some(expected)
+				|| map.values().any(|child| holds_result(child, expected))
+		},
+		serde_json::Value::Array(items) => items.iter().any(|child| holds_result(child, expected)),
+		_ => false,
+	}
+}
+
+/// Whether some journal entry holds the cell result `expected`.
+fn journal_holds_result(journal: &[String], expected: i64) -> bool {
+	journal.iter().any(|data| {
+		serde_json::from_str::<serde_json::Value>(data)
+			.is_ok_and(|value| holds_result(&value, expected))
+	})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_composed_kernel_runs_an_eval_cell_under_its_own_dispatcher_owner() -> Result<()> {
+	let workspace = Workspace::new()?;
+	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
+	let (mut kernel, mut session) = compose_eval_kernel(&workspace, &gateway).await?;
+	let approver = approve_everything(&mut kernel);
+
+	gateway.call_py_eval("eval-cell-1", "1 + 1")?;
+	gateway.answer("Done.");
+	run_turn(&mut kernel, &mut session, "evaluate one plus one").await?;
+	approver.abort();
+
+	let journal = journal_text(&session);
+	assert_no_unbound_owner(&journal);
+	assert!(
+		journal_holds_result(&journal, 2),
+		"the cell's result reached the journal:\n{}",
+		journal.join("\n")
+	);
+	Ok(())
+}
+
+/// A cell's nested `tool.read` is a bridged native call: the bridge freezes the
+/// cell's runtime under its owner, then serves the call from the kernel's own
+/// registry. The marker reaches the cell only if both steps ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eval_cell_of_a_composed_kernel_calls_a_bridged_native_tool() -> Result<()> {
+	let workspace = Workspace::new()?;
+	fs::write(workspace.project.join("bridged.txt"), "bridged-native-marker\n")
+		.context("writing the bridged fixture")?;
+	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
+	let (mut kernel, mut session) = compose_eval_kernel(&workspace, &gateway).await?;
+	let approver = approve_everything(&mut kernel);
+
+	gateway.call_py_eval(
+		"eval-cell-2",
+		"7 if 'bridged-native-marker' in str(tool.read(path='bridged.txt')) else 0",
+	)?;
+	gateway.answer("Done.");
+	run_turn(&mut kernel, &mut session, "read a file from a cell").await?;
+	approver.abort();
+
+	let journal = journal_text(&session);
+	assert_no_unbound_owner(&journal);
+	assert!(
+		journal_holds_result(&journal, 7),
+		"the nested native call ran and its content reached the cell:\n{}",
+		journal.join("\n")
+	);
+	Ok(())
+}
+
+/// A tool a cell defines is forwarded to a workpool worker under the eval owner
+/// the scheduler holds: the session's principal, the name the dispatcher sent
+/// with the defining cell. A worker's own kernel would call real inference, so
+/// this drives the seam a worker's registry forwards through: describe the
+/// handler, host it, and call it from a registry that is not the cell's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eval_defined_tool_of_a_composed_kernel_is_forwarded_under_its_eval_owner() -> Result<()>
+{
+	let workspace = Workspace::new()?;
+	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
+	let (mut kernel, mut session) = compose_eval_kernel(&workspace, &gateway).await?;
+	let approver = approve_everything(&mut kernel);
+
+	gateway.call_py_eval(
+		"eval-cell-3",
+		"@tool\ndef echo(text: str):\n    return 'forwarded:' + text\n",
+	)?;
+	gateway.answer("Done.");
+	run_turn(&mut kernel, &mut session, "define a tool in a cell").await?;
+	approver.abort();
+	assert_no_unbound_owner(&journal_text(&session));
+
+	let eval = kernel.inference().environment().eval_control();
+	let owner = omp_journal::session_principal(session.journal_path());
+	let roster = eval
+		.describe_tools(owner.as_str(), &[Str::new_static("echo")], CancellationToken::new())
+		.await
+		.map_err(at("describing the defined tool under the eval owner"))?;
+	let worker = omp_tool::Registry::new();
+	eval
+		.host_tools(&worker, &owner, &roster)
+		.map_err(at("hosting the forwarded tool"))?;
+	let (feed, params) = omp_tool::IncomingParams::channel();
+	feed
+		.args_committed(Str::new_static(r#"{"text":"hi"}"#))
+		.map_err(at("committing the forwarded arguments"))?;
+	let mut forwarded = worker
+		.invoke("echo", params)
+		.map_err(at("resolving the forwarded tool"))?;
+	let mut verdict = None;
+	while let Some(event) = forwarded.next().await {
+		if let omp_tool::ErasedEv::Done(omp_tool::ErasedOutcome::Done { verdict: json, .. }) =
+			event.map_err(at("the forwarded call event"))?
+		{
+			verdict =
+				Some(serde_json::from_slice::<serde_json::Value>(&json).context("verdict JSON")?);
+		}
+	}
+	let verdict = verdict.context("the forwarded call settles")?.to_string();
+	assert!(!verdict.contains(NOT_BOUND), "{verdict}");
+	assert!(verdict.contains("forwarded:hi"), "the handler ran in the cell's kernel: {verdict}");
+	Ok(())
+}
