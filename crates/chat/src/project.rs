@@ -84,6 +84,22 @@ pub(crate) struct RenderedBlock {
 	/// child. A later projection whose stream extends this one is applied in
 	/// place, keeping the reveal cursor and animation phase.
 	pub stream:      Option<Str>,
+	/// The contracted forms of a block that changes in place (ADR 0034 D9a).
+	/// `None` for blocks that keep their rows under pressure. Only a
+	/// [`Mode::Mutable`] block contracts; the projection ignores the forms of
+	/// any other.
+	pub forms:       Option<Forms>,
+}
+
+/// What a block that changes in place paints when row pressure takes its rows
+/// away (ADR 0034, "Viewport geometry"). They replace the card's mirror tree
+/// only; the slot ledger keeps the full card, so history never receives a
+/// contracted form.
+pub(crate) struct Forms {
+	/// Two rows: a title/status row and one line of the latest output.
+	pub compact: Component,
+	/// One row: a quiet status line.
+	pub pulse:   Component,
 }
 
 /// Session settings [`Options`] reads. A session write to one of them changes
@@ -794,6 +810,7 @@ fn banner_block(banner: &Banner) -> RenderedBlock {
 		component:   component.into_component(),
 		description: None,
 		stream:      None,
+		forms:       None,
 	}
 }
 
@@ -852,6 +869,7 @@ fn update_block(update: &UpdateBanner, expanded: bool) -> RenderedBlock {
 		component:   update::card(&update.notice, expanded),
 		description: None,
 		stream:      None,
+		forms:       None,
 	}
 }
 
@@ -993,6 +1011,7 @@ fn group_reads(
 			component: group,
 			description: None,
 			stream: None,
+			forms: None,
 		}]);
 		index += 1;
 	}
@@ -1267,6 +1286,7 @@ fn rendered(
 		component:   component.into_component(),
 		description: None,
 		stream:      None,
+		forms:       None,
 	}
 }
 
@@ -1299,14 +1319,19 @@ fn local_block(
 	options: &Options<'_>,
 ) -> Option<RenderedBlock> {
 	let run = local::execution(dom, handle, node)?;
-	Some(rendered(
+	let mut block = rendered(
 		handle,
 		BlockKind::Local,
 		run.transcript_text(),
 		Mode::Mutable,
 		run.finalized(),
 		local::execution_block(&run, options.expanded),
-	))
+	);
+	block.forms = Some(Forms {
+		compact: local::execution_compact(&run),
+		pulse:   local::execution_pulse(&run),
+	});
+	Some(block)
 }
 
 fn tool_block(
@@ -1349,6 +1374,10 @@ fn tool_block(
 	let mut block =
 		rendered(handle, BlockKind::Tool, text.freeze(), Mode::Mutable, finalized, component);
 	block.description = description;
+	block.forms = Some(Forms {
+		compact: cards.render_compact(tool.as_str(), &view, ui),
+		pulse:   cards.render_pulse(tool.as_str(), &view, ui),
+	});
 	Some(block)
 }
 

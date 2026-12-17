@@ -1,6 +1,7 @@
 //! Compact and pulse card forms at three widths (ADR 0034, "Viewport
-//! geometry"). The live viewport does not call these forms yet; the snapshots
-//! pin their shape so the host can adopt them without a visual change.
+//! geometry"), and the live surface that paints them. The snapshots pin each
+//! form's shape; the surface test pins that older finished cards contract to
+//! them under row pressure and never drop a call (D9a).
 
 use omp_chat::{
 	BlockKind, LocalFacts, ModelBadge,
