@@ -50,6 +50,8 @@ impl WorkpoolPolicy for Policy {
 
 struct Launcher {
 	sessions:  Arc<SessionRegistry>,
+	/// The `(owner, eval_owner)` of the latest admitted worker.
+	owners:    Arc<RwLock<Option<(Str, Str)>>>,
 	snapshot:  Arc<RwLock<omp_dom::Snapshot>>,
 	main:      Str,
 	spawned:   AtomicUsize,
@@ -68,6 +70,7 @@ impl WorkpoolLauncher for Launcher {
 	) -> Result<WorkerHandle, WorkpoolSchedulerError> {
 		self.spawned.fetch_add(1, Ordering::Relaxed);
 		*self.forwarded.write() = request.eval_tools.clone();
+		*self.owners.write() = Some((request.owner.clone(), request.eval_owner.clone()));
 		let (batches, batch_rx) = flume::unbounded::<WorkerBatch>();
 		let cancel = CancellationToken::new();
 		let (mailbox, mailbox_rx) = flume::unbounded::<Up>();
@@ -207,6 +210,7 @@ fn harness(limit: usize, fresh: bool, die_once: bool) -> Harness {
 	let producers = Arc::new(WorkpoolRegistry::new(authority));
 	let launcher = Arc::new(Launcher {
 		sessions,
+		owners: Arc::new(RwLock::new(None)),
 		snapshot,
 		main: sf!("owner"),
 		spawned: AtomicUsize::new(0),
@@ -227,6 +231,7 @@ fn harness(limit: usize, fresh: bool, die_once: bool) -> Harness {
 	let jobs = Arc::new(JobBoard::new());
 	let registry = Arc::new(SchedulerRegistry::new(
 		sf!("owner"),
+		sf!("owner-principal"),
 		SessionMutator::new(mailbox),
 		Arc::clone(&jobs),
 		spill,
@@ -351,6 +356,31 @@ async fn authenticated_eval_registrations_reach_each_child_with_exact_identity()
 			.await,
 		Err(WorkpoolSchedulerError::EvalToolRegistrationMismatch)
 	));
+}
+
+#[tokio::test]
+/// A worker is admitted under the live session's id, and the eval-defined tools
+/// forwarded to it under the eval owner, the name the bridge knows that session
+/// by (ADR 0006 R3). They are two names for one session, and the forwarded
+/// tools resolve the session through the bridge's name, so neither may stand
+/// in for the other.
+async fn a_worker_is_admitted_under_the_session_id_and_the_eval_owner() {
+	let harness = harness(1, false, false);
+	harness
+		.registry
+		.bridge_call(json!({"op": "create", "name": "owners", "agent": "task"}))
+		.await
+		.expect("create pool");
+	let pool = harness.registry.get("owners").expect("created pool");
+	pool.push(vec![sf!("item")]).await.expect("queue item");
+	wait_pending(&pool, 0).await;
+
+	assert_eq!(
+		*harness.launcher.owners.read(),
+		Some((sf!("owner"), sf!("owner-principal"))),
+		"the worker carries the session id and, apart from it, the eval owner"
+	);
+	pool.close().await.expect("close pool");
 }
 
 #[tokio::test]

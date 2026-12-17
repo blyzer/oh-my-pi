@@ -98,7 +98,7 @@ impl KernelWorkpoolLauncher {
 		let child = base.restrict(names.iter().map(Str::as_str));
 		self
 			.eval
-			.host_tools(&child, &request.owner, roster)
+			.host_tools(&child, &request.eval_owner, roster)
 			.map_err(|source| WorkpoolSchedulerError::EvalRegistry {
 				id: request.id.clone(),
 				source,
