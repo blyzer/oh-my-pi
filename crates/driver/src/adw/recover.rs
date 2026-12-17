@@ -1,0 +1,307 @@
+//! Resume-time reconciliation (ADR 0051 D5, R1).
+//!
+//! A phase with a `dispatch` and no `settle` is uncertain: the process died
+//! somewhere between the two appends, so the effects the attempt declared may
+//! or may not have happened. [`resume_with`] asks the system that owns each
+//! effect, through the reconciler registered under the effect's name, and acts
+//! on what all of them say together (R1's all-or-none rule):
+//!
+//! - none happened: the attempt is dispatched again with the same ordinal and
+//!   spends no budget, so a retried effect reuses its idempotency key;
+//! - all happened: the host's gates settle the attempt from the evidence
+//!   ([`AdwHost::settle_recovered`]); an effect that happened is never accepted
+//!   because it happened (D9);
+//! - anything else, or a host with no gate: a human decides, and the run halts
+//!   in a resumable state.
+use std::error::Error as StdError;
+
+use omp_adw::{Outcome, PhaseName, Run, replay};
+use omp_core::Str;
+use omp_journal::runlog::{
+	EffectKey, PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog, RunRecord, SettleStatus,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+	AdwHost, Error, PhaseRecord, PhaseResult, PhaseStatus, RunExit, RunStatus, WorkflowDefinition,
+	describe, drive,
+	failpoint::{self, Failpoint, Failpoints},
+	had_no_effect, halted, open_dispatch,
+	reconcile::{
+		EffectContext, EffectSettlement, ReconcilerRegistry, Reconciliation, settle_effects,
+	},
+	recorded_uncertain, records_to_replay_events,
+};
+
+/// What resume may use to decide an attempt that was dispatched and never
+/// settled. The default registers no reconciler and no failpoint.
+#[derive(Clone, Copy, Default)]
+pub struct Recovery<'a> {
+	/// Reconcilers by effect name. `None` registers none, so an attempt that
+	/// declared an effect needs a human.
+	pub reconcilers: Option<&'a ReconcilerRegistry>,
+	/// Crash points for the resumed run, so a test can kill recovery itself
+	/// (ADR 0051 R6). Production passes `None`.
+	pub failpoints:  Option<&'a dyn Failpoints>,
+}
+
+/// What resume does with the attempt that was dispatched and never settled.
+enum Decision {
+	/// Dispatch the same attempt again; it spends no budget.
+	Redispatch,
+	/// The host's gate settled the attempt from the evidence.
+	Settle(PhaseResult),
+	/// A human decides; the reason is recorded and the run halts.
+	NeedsHuman(Str),
+}
+
+/// What recovery settled, so the resumed run reports it with its own phases.
+struct Recovered {
+	record: PhaseRecord,
+	halted: bool,
+}
+
+/// Resumes a run from its journal, reconciling the attempt that was dispatched
+/// and never settled (ADR 0051 D5, R1).
+///
+/// The recorded dispatches and settles are replayed into a fresh engine, which
+/// then continues. An attempt dispatched and never settled is decided by
+/// [`Recovery`]:
+///
+/// - it could not have had an effect (a read-only posture with networking
+///   disabled, and no declared effect): dispatched again, same ordinal;
+/// - it declared effects: each is reconciled through its registered reconciler,
+///   and the results settle together (all happened, none happened, or a human
+///   decides);
+/// - it declared none but could have written: uncertain, never retried.
+///
+/// A human decision records `adw.phase.uncertain` and `adw.run.halt`,
+/// dispatches nothing, and leaves the run resumable.
+///
+/// # Errors
+///
+/// [`Error::Replay`] when the journal disagrees with the workflow,
+/// [`Error::Crashed`] when a failpoint stops the process, and the errors of
+/// [`super::run_with_log`].
+pub async fn resume_with<H: AdwHost>(
+	definition: &WorkflowDefinition,
+	max_attempts: u32,
+	host: &H,
+	cancel: &CancellationToken,
+	mut log: RunLog,
+	records: &[RunRecord],
+	recovery: Recovery<'_>,
+) -> Result<RunExit<H::Error>, Error<H::Error>> {
+	// A journal that already ended in `Done` is final: report its outcome
+	// without dispatching, since the log refuses any further append.
+	if let Some(RunRecord::Done(done)) = records.last() {
+		return Ok(if done.accepted {
+			RunExit { code: 0, status: RunStatus::Accepted, records: Vec::new(), reason: None }
+		} else {
+			halted(Vec::new(), Some(Str::new_static("the recorded run already ended rejected")))
+		});
+	}
+	let posture = host.posture().map_err(Error::Posture)?;
+	let mut run = Run::new(definition.workflow().clone())
+		.with_max_attempts(max_attempts)
+		.with_posture(posture);
+	let replayed = replay(&mut run, &records_to_replay_events(records))?;
+	let mut recovered = None;
+	if let Some((phase, attempt)) = replayed.in_flight {
+		let dispatch = open_dispatch(records, &phase, attempt);
+		match decide(host, definition, &recovery, log.run_id(), &phase, attempt, dispatch).await {
+			Decision::Redispatch => run.interrupt(&phase)?,
+			Decision::Settle(result) => {
+				recovered = Some(settle_attempt(
+					&mut log,
+					&mut run,
+					&phase,
+					attempt,
+					result,
+					recovery.failpoints,
+				)?);
+			},
+			Decision::NeedsHuman(reason) => {
+				if !recorded_uncertain(records, &phase, attempt) {
+					log.append(&RunRecord::Uncertain(PhaseUncertain {
+						phase: Str::new(phase.as_str()),
+						attempt,
+						reason: reason.clone(),
+					}))?;
+				}
+				log.append(&RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
+				return Ok(halted(Vec::new(), Some(reason)));
+			},
+		}
+	}
+	let mut exit =
+		drive(definition, max_attempts, host, cancel, Some(&mut log), run, recovery.failpoints)
+			.await?;
+	if let Some(recovered) = recovered {
+		if recovered.halted && exit.reason.is_none() {
+			exit.reason = Some(Str::from(format!(
+				"recovered phase `{}` attempt {} was rejected and halts the run",
+				recovered.record.phase.as_str(),
+				recovered.record.attempt
+			)));
+		}
+		exit.records.insert(0, recovered.record);
+	}
+	Ok(exit)
+}
+
+/// Decides one attempt that was dispatched and never settled.
+async fn decide<H: AdwHost>(
+	host: &H,
+	definition: &WorkflowDefinition,
+	recovery: &Recovery<'_>,
+	run_id: &str,
+	phase: &PhaseName,
+	attempt: u32,
+	dispatch: Option<&PhaseDispatch>,
+) -> Decision {
+	let unknown = |detail: &str| {
+		Decision::NeedsHuman(Str::from(format!(
+			"phase `{}` attempt {attempt} was dispatched and never settled; its effects are \
+			 unknown{detail}",
+			phase.as_str()
+		)))
+	};
+	let Some(dispatch) = dispatch else {
+		return unknown("");
+	};
+	if had_no_effect(dispatch) {
+		return Decision::Redispatch;
+	}
+	if dispatch.effects.is_empty() {
+		return unknown("");
+	}
+	let mut results = Vec::with_capacity(dispatch.effects.len());
+	for effect in &dispatch.effects {
+		let context = EffectContext {
+			run: Str::new(run_id),
+			phase: Str::new(phase.as_str()),
+			attempt,
+			effect: effect.effect.clone(),
+		};
+		results.push(
+			match recovery
+				.reconcilers
+				.and_then(|registry| registry.get(effect.effect.as_str()))
+			{
+				Some(reconciler) => reconciler.reconcile(&effect.key, &context).await,
+				// A recorded effect nobody can reconcile is unknown, never
+				// assumed absent: retrying it could repeat the effect.
+				None => Reconciliation::Unknown,
+			},
+		);
+	}
+	match settle_effects(&results) {
+		EffectSettlement::NotHappened => Decision::Redispatch,
+		EffectSettlement::Happened(evidence) => {
+			settle_from_evidence(host, definition, phase, attempt, &evidence).await
+		},
+		EffectSettlement::NoEffects | EffectSettlement::NeedsHuman => {
+			unknown(&format!(" ({})", summarize(&dispatch.effects, &results)))
+		},
+	}
+}
+
+/// Asks the host's gates to settle an attempt whose every effect happened.
+async fn settle_from_evidence<H: AdwHost>(
+	host: &H,
+	definition: &WorkflowDefinition,
+	phase: &PhaseName,
+	attempt: u32,
+	evidence: &[Str],
+) -> Decision {
+	let listed = evidence
+		.iter()
+		.map(Str::as_str)
+		.collect::<Vec<_>>()
+		.join(", ");
+	let Some(spec) = definition.spec(phase) else {
+		return Decision::NeedsHuman(Str::from(format!(
+			"phase `{}` attempt {attempt} carries no execution detail to settle from its evidence \
+			 ({listed})",
+			phase.as_str()
+		)));
+	};
+	match host
+		.settle_recovered(phase.as_str(), spec, attempt, evidence)
+		.await
+	{
+		Ok(Some(result)) => Decision::Settle(result),
+		Ok(None) => Decision::NeedsHuman(Str::from(format!(
+			"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
+			 (evidence: {listed}) but no gate settled them",
+			phase.as_str()
+		))),
+		Err(error) => Decision::NeedsHuman(Str::from(format!(
+			"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
+			 (evidence: {listed}) but the host could not settle them: {error}",
+			phase.as_str()
+		))),
+	}
+}
+
+/// Journals the settle the host's gate decided, then applies it to the run
+/// exactly as the driver loop does for an attempt it ran itself.
+fn settle_attempt<E: StdError + 'static>(
+	log: &mut RunLog,
+	run: &mut Run,
+	phase: &PhaseName,
+	attempt: u32,
+	result: PhaseResult,
+	failpoints: Option<&dyn Failpoints>,
+) -> Result<Recovered, Error<E>> {
+	log.append(&RunRecord::Settle(PhaseSettle {
+		phase: Str::new(phase.as_str()),
+		attempt,
+		status: if result.accepted {
+			SettleStatus::Accepted
+		} else {
+			SettleStatus::Rejected
+		},
+		feedback: result.feedback.clone(),
+		verdict: result.verdict.clone(),
+		independent: result.independent,
+	}))?;
+	failpoint::crash(failpoints, Failpoint::AfterSettleAppend)?;
+	let outcome = if result.accepted {
+		run.accept(phase)?
+	} else {
+		run.reject(phase, result.feedback.clone())?
+	};
+	Ok(Recovered {
+		halted: matches!(outcome, Outcome::Halted { .. }),
+		record: PhaseRecord {
+			phase: Str::new(phase.as_str()),
+			attempt,
+			status: if result.accepted {
+				PhaseStatus::Accepted
+			} else {
+				PhaseStatus::Rejected
+			},
+			decision: describe(&outcome),
+			feedback: result.feedback,
+		},
+	})
+}
+
+/// One line naming what each effect's reconciler found, for the operator.
+fn summarize(effects: &[EffectKey], results: &[Reconciliation]) -> String {
+	effects
+		.iter()
+		.zip(results)
+		.map(|(effect, result)| {
+			let found = match result {
+				Reconciliation::Happened(_) => "happened",
+				Reconciliation::NotHappened => "not happened",
+				Reconciliation::Unknown => "unknown",
+			};
+			format!("{}: {found}", effect.effect.as_str())
+		})
+		.collect::<Vec<_>>()
+		.join(", ")
+}

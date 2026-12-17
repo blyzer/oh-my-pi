@@ -12,23 +12,29 @@
 //! reaching out for them.
 
 pub mod definition;
+pub mod failpoint;
 pub mod production;
 pub mod reconcile;
+mod recover;
+#[cfg(test)]
+mod recover_tests;
 pub mod remote;
 pub mod resume;
 
 use std::{error::Error as StdError, future::Future, path::Path};
 
 pub use definition::{DefinitionError, PhaseSpec, WorkflowDefinition};
+pub use failpoint::{Failpoint, Failpoints};
 use omp_adw::{
 	NetworkScope, OnReject, Outcome, Phase, PhaseName, Posture, ReplayError, ReplayEvent, Run,
-	RunError, SelectedInput, Step, WriteScope, replay,
+	RunError, SelectedInput, Step, WriteScope,
 };
 use omp_core::Str;
 use omp_journal::runlog::{
-	EffectKey, InputVersion, PhaseDispatch, PhaseSettle, PhaseUncertain, RunDone, RunHalt, RunLog,
-	RunLogError, RunRecord, SettleStatus,
+	EffectKey, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError,
+	RunRecord, SettleStatus,
 };
+pub use recover::{Recovery, resume_with};
 use tokio_util::sync::CancellationToken;
 
 /// What a dispatched phase reported.
@@ -149,6 +155,28 @@ pub trait AdwHost: Sync {
 	fn admit(&self, _phase: &Phase, _spec: &PhaseSpec) -> Result<(), Self::Error> {
 		Ok(())
 	}
+	/// Settles an attempt that was dispatched and never settled, after every
+	/// effect it declared was found to have happened (ADR 0051 R1, D9).
+	///
+	/// `evidence` is what the systems that own the effects reported. It is
+	/// evidence only: the host decides from it and from its own gates whether
+	/// the phase met its acceptance condition, and answers `None` when it has no
+	/// gate that can decide without running the phase again. The default answers
+	/// `None`, so an attempt whose effects happened is never accepted merely
+	/// because they happened: resume stops and a human decides.
+	///
+	/// # Errors
+	///
+	/// The host's own failure; resume treats it as needing a human.
+	fn settle_recovered<'a>(
+		&'a self,
+		_phase: &'a str,
+		_spec: &'a PhaseSpec,
+		_attempt: u32,
+		_evidence: &'a [Str],
+	) -> impl Future<Output = Result<Option<PhaseResult>, Self::Error>> + Send + 'a {
+		std::future::ready(Ok(None))
+	}
 
 	/// Runs one phase and reports what it produced.
 	fn dispatch<'a>(
@@ -180,6 +208,10 @@ pub enum Error<E: StdError + 'static> {
 	/// Replay of recorded journal events failed.
 	#[error("workflow run log replay failed")]
 	Replay(#[from] ReplayError),
+	/// A test failpoint stopped the process here (ADR 0051 R6). Returned only
+	/// when the caller passed [`Failpoints`].
+	#[error("the process stopped at failpoint {0:?}")]
+	Crashed(Failpoint),
 }
 
 /// Drives one workflow to acceptance, halt, block, failure, or cancellation.
@@ -211,11 +243,28 @@ pub async fn run_with_log<H: AdwHost>(
 	cancel: &CancellationToken,
 	log: Option<&mut RunLog>,
 ) -> Result<RunExit<H::Error>, Error<H::Error>> {
+	run_with(definition, max_attempts, host, cancel, log, None).await
+}
+/// Drives one workflow as [`run_with_log`] does, stopping where `failpoints`
+/// says the process dies (ADR 0051 R6). Production passes `None`.
+///
+/// # Errors
+///
+/// As [`run_with_log`], plus [`Error::Crashed`] when a failpoint stops the
+/// process.
+pub async fn run_with<H: AdwHost>(
+	definition: &WorkflowDefinition,
+	max_attempts: u32,
+	host: &H,
+	cancel: &CancellationToken,
+	log: Option<&mut RunLog>,
+	failpoints: Option<&dyn Failpoints>,
+) -> Result<RunExit<H::Error>, Error<H::Error>> {
 	let posture = host.posture().map_err(Error::Posture)?;
 	let run = Run::new(definition.workflow().clone())
 		.with_max_attempts(max_attempts)
 		.with_posture(posture);
-	drive(definition, max_attempts, host, cancel, log, run).await
+	drive(definition, max_attempts, host, cancel, log, run, failpoints).await
 }
 
 /// Resumes a run from its journal (ADR 0051 D5, D6).
@@ -236,44 +285,10 @@ pub async fn resume_from_log<H: AdwHost>(
 	max_attempts: u32,
 	host: &H,
 	cancel: &CancellationToken,
-	mut log: RunLog,
+	log: RunLog,
 	records: &[RunRecord],
 ) -> Result<RunExit<H::Error>, Error<H::Error>> {
-	// A journal that already ended in `Done` is final: report its outcome
-	// without dispatching, since the log refuses any further append.
-	if let Some(RunRecord::Done(done)) = records.last() {
-		return Ok(if done.accepted {
-			RunExit { code: 0, status: RunStatus::Accepted, records: Vec::new(), reason: None }
-		} else {
-			halted(Vec::new(), Some(Str::new_static("the recorded run already ended rejected")))
-		});
-	}
-	let posture = host.posture().map_err(Error::Posture)?;
-	let mut run = Run::new(definition.workflow().clone())
-		.with_max_attempts(max_attempts)
-		.with_posture(posture);
-	let replayed = replay(&mut run, &records_to_replay_events(records))?;
-	if let Some((phase, attempt)) = replayed.in_flight {
-		if open_dispatch(records, &phase, attempt).is_some_and(had_no_effect) {
-			run.interrupt(&phase)?;
-		} else {
-			let reason = Str::from(format!(
-				"phase `{}` attempt {attempt} was dispatched and never settled; its effects are \
-				 unknown",
-				phase.as_str()
-			));
-			if !recorded_uncertain(records, &phase, attempt) {
-				log.append(&RunRecord::Uncertain(PhaseUncertain {
-					phase: Str::new(phase.as_str()),
-					attempt,
-					reason: reason.clone(),
-				}))?;
-			}
-			log.append(&RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
-			return Ok(halted(Vec::new(), Some(reason)));
-		}
-	}
-	drive(definition, max_attempts, host, cancel, Some(&mut log), run).await
+	resume_with(definition, max_attempts, host, cancel, log, records, Recovery::default()).await
 }
 
 /// Converts recorded [`RunRecord`]s into the [`ReplayEvent`]s the engine
@@ -387,6 +402,7 @@ async fn drive<H: AdwHost>(
 	cancel: &CancellationToken,
 	mut log: Option<&mut RunLog>,
 	mut run: Run,
+	failpoints: Option<&dyn Failpoints>,
 ) -> Result<RunExit<H::Error>, Error<H::Error>> {
 	let mut records = Vec::new();
 	// The domain reports *that* a run halted; only the phase's declared
@@ -431,6 +447,7 @@ async fn drive<H: AdwHost>(
 				if let Err(source) = host.admit(&phase, spec) {
 					return host_failed(&mut log, records, &phase, attempt, source);
 				}
+				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeDispatchAppend)?;
 				let effects = effect_keys(log.as_deref(), definition, &phase.name, attempt);
 				append(&mut log, || {
 					RunRecord::Dispatch(PhaseDispatch {
@@ -452,6 +469,7 @@ async fn drive<H: AdwHost>(
 						effects,
 					})
 				})?;
+				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterDispatchAppend)?;
 				let result = match host
 					.dispatch(&phase, spec, attempt, correction.as_ref(), &inputs, cancel)
 					.await
@@ -474,6 +492,7 @@ async fn drive<H: AdwHost>(
 					})?;
 					return Ok(cancelled(records));
 				}
+				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeSettleAppend)?;
 				append(&mut log, || {
 					RunRecord::Settle(PhaseSettle {
 						phase: Str::new(phase.name.as_str()),
@@ -488,6 +507,7 @@ async fn drive<H: AdwHost>(
 						independent: result.independent,
 					})
 				})?;
+				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
 				let feedback = result.feedback.clone();
 				let outcome = if result.accepted {
 					run.accept(&phase.name)?
@@ -642,7 +662,7 @@ fn join<'a>(names: impl Iterator<Item = &'a str>) -> String {
 mod tests {
 	use std::{convert::Infallible, fs, future::ready, path::PathBuf};
 
-	use omp_adw::{ApprovalScope, NetworkScope, WriteScope};
+	use omp_adw::{ApprovalScope, NetworkScope, WriteScope, replay};
 	use omp_ext::workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR};
 	use omp_review::{
 		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,

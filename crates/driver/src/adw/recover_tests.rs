@@ -1,0 +1,592 @@
+//! Crash-point and reconciliation tests for resume (ADR 0051 D5, R1, R6).
+//!
+//! Each test kills a run at a named failpoint, drops the journal handle and
+//! resumes what the journal recorded. The fake forge counts every pull request
+//! a host creates, so a repeated effect shows as a second creation.
+use std::{
+	convert::Infallible,
+	fs,
+	future::{Future, ready},
+	path::{Path, PathBuf},
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+};
+
+use omp_adw::{
+	ApprovalScope, NetworkScope, Phase, Posture, Run, SelectedInput, WriteScope, replay,
+};
+use omp_core::Str;
+use omp_ext::workspace_trust::inventory::WORKFLOWS_DIR;
+use omp_journal::{
+	idempotency::IdempotencyKey,
+	runlog::{EffectKey, PhaseDispatch, RunLog, RunRecord, RunStart, SettleStatus},
+};
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+	AdwHost, Error, Failpoint, Failpoints, PhaseResult, PhaseSpec, Recovery, RunExit, RunStatus,
+	WorkflowDefinition, definition, encode_posture,
+	reconcile::{EffectContext, Reconciler, ReconcilerRegistry, Reconciliation, Reconciling},
+	records_to_replay_events, resume_with, run_with,
+};
+
+const RUN: &str = "01JADWTEST0000000000000000";
+/// One attempt per phase: a recovery that wrongly spent budget would halt.
+const MAX_ATTEMPTS: u32 = 1;
+const CONFINED: Posture = Posture {
+	write:    WriteScope::ReadOnly,
+	network:  NetworkScope::Disabled,
+	approval: ApprovalScope::AlwaysAsk,
+};
+const UNCONFINED: Posture = Posture {
+	write:    WriteScope::Unconfined,
+	network:  NetworkScope::Unrestricted,
+	approval: ApprovalScope::Write,
+};
+const EVERY_FAILPOINT: [Failpoint; 4] = [
+	Failpoint::BeforeDispatchAppend,
+	Failpoint::AfterDispatchAppend,
+	Failpoint::BeforeSettleAppend,
+	Failpoint::AfterSettleAppend,
+];
+
+/// The system that owns the `pr.create` effect.
+#[derive(Default)]
+struct Forge {
+	/// The key of every pull request a host created, one entry per creation.
+	created: Mutex<Vec<String>>,
+	/// The key of every lookup a reconciler served.
+	asked:   Mutex<Vec<String>>,
+}
+
+/// How the host's gate settles an attempt whose effects happened.
+#[derive(Clone, Copy)]
+enum Gate {
+	/// No gate: the host cannot settle without running the phase again.
+	None,
+	/// Accepts when every piece of evidence is a pull-request reference.
+	Accepts,
+	/// Rejects whatever the evidence says.
+	Rejects,
+}
+
+/// Ships a pull request in `build` and accepts `review`.
+struct Shipper {
+	root:  PathBuf,
+	forge: Arc<Forge>,
+	seen:  Mutex<Vec<(String, u32)>>,
+	gate:  Gate,
+}
+
+impl AdwHost for Shipper {
+	type Error = Infallible;
+
+	fn project_root(&self) -> &Path {
+		&self.root
+	}
+
+	fn posture(&self) -> Result<Posture, Infallible> {
+		Ok(UNCONFINED)
+	}
+
+	fn phase_posture(&self, phase: &Phase, _spec: &PhaseSpec) -> Result<Posture, Infallible> {
+		Ok(if phase.name.as_str() == "build" {
+			UNCONFINED
+		} else {
+			CONFINED
+		})
+	}
+
+	fn dispatch<'a>(
+		&'a self,
+		phase: &'a Phase,
+		_spec: &'a PhaseSpec,
+		attempt: u32,
+		_correction: Option<&'a Str>,
+		_inputs: &'a [SelectedInput],
+		_cancel: &'a CancellationToken,
+	) -> impl Future<Output = Result<PhaseResult, Infallible>> + Send + 'a {
+		self
+			.seen
+			.lock()
+			.push((phase.name.as_str().to_owned(), attempt));
+		if phase.name.as_str() == "build" {
+			let key = EffectKey::derive(RUN, "build", attempt, "pr.create").key;
+			self.forge.created.lock().push(key.as_str().to_owned());
+		}
+		ready(Ok(PhaseResult {
+			accepted:    true,
+			feedback:    Str::default(),
+			verdict:     None,
+			independent: None,
+		}))
+	}
+
+	fn settle_recovered<'a>(
+		&'a self,
+		_phase: &'a str,
+		_spec: &'a PhaseSpec,
+		_attempt: u32,
+		evidence: &'a [Str],
+	) -> impl Future<Output = Result<Option<PhaseResult>, Infallible>> + Send + 'a {
+		ready(Ok(match self.gate {
+			Gate::None => None,
+			Gate::Accepts => Some(PhaseResult {
+				accepted:    evidence
+					.iter()
+					.all(|found| found.as_str().starts_with("pr/")),
+				feedback:    Str::default(),
+				verdict:     None,
+				independent: None,
+			}),
+			Gate::Rejects => Some(PhaseResult {
+				accepted:    false,
+				feedback:    Str::new_static("the pull request has no tests"),
+				verdict:     None,
+				independent: None,
+			}),
+		}))
+	}
+}
+
+/// Asks the fake forge whether the pull request for a key exists.
+struct ForgeReconciler {
+	forge: Arc<Forge>,
+}
+
+impl Reconciler for ForgeReconciler {
+	fn reconcile<'a>(
+		&'a self,
+		key: &'a IdempotencyKey,
+		_context: &'a EffectContext,
+	) -> Reconciling<'a> {
+		self.forge.asked.lock().push(key.as_str().to_owned());
+		let found = self
+			.forge
+			.created
+			.lock()
+			.iter()
+			.any(|created| created == key.as_str());
+		Box::pin(ready(if found {
+			Reconciliation::Happened(Str::from(format!("pr/{}", key.as_str())))
+		} else {
+			Reconciliation::NotHappened
+		}))
+	}
+}
+
+/// Answers every lookup the same way.
+struct Fixed(Reconciliation);
+
+impl Reconciler for Fixed {
+	fn reconcile<'a>(
+		&'a self,
+		_key: &'a IdempotencyKey,
+		_context: &'a EffectContext,
+	) -> Reconciling<'a> {
+		Box::pin(ready(self.0.clone()))
+	}
+}
+
+/// Kills the process on the `nth` time `point` is reached.
+struct CrashAt {
+	point: Failpoint,
+	nth:   usize,
+	hits:  AtomicUsize,
+}
+
+impl CrashAt {
+	const fn new(point: Failpoint, nth: usize) -> Self {
+		Self { point, nth, hits: AtomicUsize::new(0) }
+	}
+}
+
+impl Failpoints for CrashAt {
+	fn crash_at(&self, point: Failpoint) -> bool {
+		point == self.point && self.hits.fetch_add(1, Ordering::SeqCst) + 1 == self.nth
+	}
+}
+
+/// One project, journal and forge.
+struct World {
+	project:    tempfile::TempDir,
+	definition: WorkflowDefinition,
+	journal:    PathBuf,
+	forge:      Arc<Forge>,
+}
+
+impl World {
+	/// A two-phase workflow whose `build` phase declares `effects`.
+	fn new(effects: &[&str]) -> Self {
+		let project = tempfile::tempdir().expect("project");
+		let directory = project.path().join(WORKFLOWS_DIR);
+		fs::create_dir_all(&directory).expect("workflow directory");
+		let declared = effects
+			.iter()
+			.map(|effect| format!("\"{effect}\""))
+			.collect::<Vec<_>>()
+			.join(", ");
+		fs::write(
+			directory.join("ship.toml"),
+			format!(
+				"name = \"ship\"\n\n[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \
+				 \"b\"\neffects = [{declared}]\n\n[[phase]]\nname = \"review\"\nkind = \
+				 \"agent\"\nprompt = \"r\"\ndepends_on = [\"build\"]\n"
+			),
+		)
+		.expect("workflow file");
+		let definition = definition::load(project.path(), "ship").expect("definition");
+		let journal = project.path().join("run.oms");
+		Self { project, definition, journal, forge: Arc::new(Forge::default()) }
+	}
+
+	fn host(&self, gate: Gate) -> Shipper {
+		Shipper {
+			root: self.project.path().to_path_buf(),
+			forge: Arc::clone(&self.forge),
+			seen: Mutex::new(Vec::new()),
+			gate,
+		}
+	}
+
+	fn create(&self) -> RunLog {
+		RunLog::create(&self.journal, self.start()).expect("create")
+	}
+
+	fn start(&self) -> RunStart {
+		RunStart {
+			run:                 Str::new_static(RUN),
+			workflow:            Str::new_static("ship"),
+			workflow_digest:     Str::from(self.definition.digest()),
+			input_digest:        Str::default(),
+			max_attempts:        MAX_ATTEMPTS,
+			model:               Str::new_static("default"),
+			model_explicit:      false,
+			exec_policy:         Str::new_static("local-only"),
+			exec_fallback_local: false,
+			workspace_trusted:   true,
+			workspace_root:      Str::new_static("/project"),
+			workspace_head:      None,
+			created:             Str::new_static("2026-12-16T00:00:00Z"),
+		}
+	}
+
+	fn records(&self) -> Vec<RunRecord> {
+		RunLog::read(&self.journal).expect("read")
+	}
+
+	/// The engine state a journal replays to.
+	fn snapshot(&self) -> omp_adw::RunSnapshot {
+		let mut run = Run::new(self.definition.workflow().clone())
+			.with_max_attempts(MAX_ATTEMPTS)
+			.with_posture(UNCONFINED);
+		replay(&mut run, &records_to_replay_events(&self.records()))
+			.expect("the journal replays cleanly");
+		run.snapshot()
+	}
+
+	/// Runs from the start and stops where `crash` says the process dies.
+	async fn run_until(&self, host: &Shipper, crash: &CrashAt) {
+		let mut log = self.create();
+		let result = run_with(
+			&self.definition,
+			MAX_ATTEMPTS,
+			host,
+			&CancellationToken::new(),
+			Some(&mut log),
+			Some(crash),
+		)
+		.await;
+		assert!(
+			matches!(&result, Err(Error::Crashed(at)) if *at == crash.point),
+			"the run stops at {:?}: {result:?}",
+			crash.point
+		);
+	}
+
+	/// Reopens the journal the way `omp adw resume` does and resumes it.
+	async fn resume(
+		&self,
+		host: &Shipper,
+		reconcilers: Option<&ReconcilerRegistry>,
+		failpoints: Option<&dyn Failpoints>,
+	) -> Result<RunExit<Infallible>, Error<Infallible>> {
+		let (log, records) = RunLog::open(&self.journal, self.definition.digest()).expect("open");
+		resume_with(
+			&self.definition,
+			MAX_ATTEMPTS,
+			host,
+			&CancellationToken::new(),
+			log,
+			&records,
+			Recovery { reconcilers, failpoints },
+		)
+		.await
+	}
+
+	fn registry(&self) -> ReconcilerRegistry {
+		let mut registry = ReconcilerRegistry::default();
+		registry.register("pr.create", Arc::new(ForgeReconciler { forge: Arc::clone(&self.forge) }));
+		registry
+	}
+}
+
+fn dispatches(records: &[RunRecord]) -> Vec<(String, u32)> {
+	records
+		.iter()
+		.filter_map(|record| match record {
+			RunRecord::Dispatch(dispatch) => Some((dispatch.phase.to_string(), dispatch.attempt)),
+			_ => None,
+		})
+		.collect()
+}
+
+fn settles(records: &[RunRecord], phase: &str) -> Vec<SettleStatus> {
+	records
+		.iter()
+		.filter_map(|record| match record {
+			RunRecord::Settle(settle) if settle.phase.as_str() == phase => Some(settle.status),
+			_ => None,
+		})
+		.collect()
+}
+
+/// A journal whose `build` attempt declared `effects` and never settled.
+fn open_attempt(world: &World, effects: &[&str]) {
+	let mut log = world.create();
+	log.append(&RunRecord::Dispatch(PhaseDispatch {
+		phase:    Str::new_static("build"),
+		attempt:  1,
+		inputs:   Vec::new(),
+		executor: Str::new_static("native"),
+		posture:  encode_posture(UNCONFINED),
+		effects:  effects
+			.iter()
+			.map(|effect| EffectKey::derive(RUN, "build", 1, effect))
+			.collect(),
+	}))
+	.expect("open dispatch");
+}
+
+/// Acceptance test 1: the same terminal state as an uninterrupted run, with the
+/// process killed at every dispatch and settle boundary of both phases.
+#[tokio::test]
+async fn a_run_killed_at_any_failpoint_recovers_to_the_uninterrupted_state() {
+	let reference = World::new(&["pr.create"]);
+	let mut log = reference.create();
+	let exit = run_with(
+		&reference.definition,
+		MAX_ATTEMPTS,
+		&reference.host(Gate::Accepts),
+		&CancellationToken::new(),
+		Some(&mut log),
+		None,
+	)
+	.await
+	.expect("uninterrupted run");
+	assert_eq!(exit.status, RunStatus::Accepted);
+	drop(log);
+	let expected = reference.snapshot();
+	for point in EVERY_FAILPOINT {
+		// `build` is the first hit of each point, `review` the second.
+		for nth in 1..=2 {
+			let world = World::new(&["pr.create"]);
+			let host = world.host(Gate::Accepts);
+			world.run_until(&host, &CrashAt::new(point, nth)).await;
+			let registry = world.registry();
+			let exit = world
+				.resume(&host, Some(&registry), None)
+				.await
+				.expect("resume");
+			assert_eq!(exit.status, RunStatus::Accepted, "{point:?} hit {nth}");
+			assert_eq!(world.snapshot(), expected, "{point:?} hit {nth}");
+			assert_eq!(world.forge.created.lock().len(), 1, "{point:?} hit {nth}: one pull request");
+		}
+	}
+}
+
+/// Acceptance test 2: the pull request exists but `settle` was never written.
+#[tokio::test]
+async fn a_pull_request_that_exists_is_reconciled_and_not_created_again() {
+	let world = World::new(&["pr.create"]);
+	let host = world.host(Gate::Accepts);
+	world
+		.run_until(&host, &CrashAt::new(Failpoint::BeforeSettleAppend, 1))
+		.await;
+	let key = EffectKey::derive(RUN, "build", 1, "pr.create").key;
+	let registry = world.registry();
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	assert_eq!(exit.status, RunStatus::Accepted);
+	assert_eq!(
+		*world.forge.asked.lock(),
+		[key.as_str().to_owned()],
+		"recovery asked about the key the dispatch recorded"
+	);
+	assert_eq!(world.forge.created.lock().len(), 1, "no second pull request");
+	assert_eq!(settles(&world.records(), "build"), [SettleStatus::Accepted]);
+	assert_eq!(
+		exit
+			.records
+			.first()
+			.map(|record| (record.phase.to_string(), record.attempt)),
+		Some((String::from("build"), 1)),
+		"the recovered attempt is reported with the resumed run's phases"
+	);
+}
+
+#[tokio::test]
+async fn an_effect_that_did_not_happen_is_dispatched_again_as_the_same_attempt() {
+	let world = World::new(&["pr.create"]);
+	let host = world.host(Gate::Accepts);
+	world
+		.run_until(&host, &CrashAt::new(Failpoint::AfterDispatchAppend, 1))
+		.await;
+	assert!(world.forge.created.lock().is_empty(), "the host never ran");
+	let registry = world.registry();
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	assert_eq!(exit.status, RunStatus::Accepted, "a budget of one survives the recovery");
+	let records = world.records();
+	assert_eq!(dispatches(&records), [
+		(String::from("build"), 1),
+		(String::from("build"), 1),
+		(String::from("review"), 1)
+	]);
+	assert!(
+		!records
+			.iter()
+			.any(|record| matches!(record, RunRecord::Uncertain(_))),
+		"an effect that did not happen is not uncertain"
+	);
+	assert_eq!(world.forge.created.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn an_effect_that_happened_is_settled_by_the_hosts_gate_not_by_the_effect() {
+	let world = World::new(&["pr.create"]);
+	let host = world.host(Gate::Rejects);
+	world
+		.run_until(&host, &CrashAt::new(Failpoint::BeforeSettleAppend, 1))
+		.await;
+	let registry = world.registry();
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	let records = world.records();
+	assert_eq!(settles(&records, "build"), [SettleStatus::Rejected], "the gate decided");
+	assert!(
+		records.iter().any(|record| matches!(record,
+			RunRecord::Settle(settle) if settle.feedback.as_str() == "the pull request has no tests")),
+		"the gate's feedback is recorded verbatim"
+	);
+	assert_eq!(exit.status, RunStatus::Halted);
+	assert!(exit.reason.is_some(), "the operator is told why");
+	assert_eq!(world.forge.created.lock().len(), 1, "the effect is not repeated");
+}
+
+#[tokio::test]
+async fn a_host_with_no_gate_leaves_an_effect_that_happened_to_a_human() {
+	let world = World::new(&["pr.create"]);
+	let host = world.host(Gate::None);
+	world
+		.run_until(&host, &CrashAt::new(Failpoint::BeforeSettleAppend, 1))
+		.await;
+	let registry = world.registry();
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	assert_eq!(exit.status, RunStatus::Halted);
+	let records = world.records();
+	assert!(settles(&records, "build").is_empty(), "nothing settles an unsettled effect");
+	let Some(RunRecord::Uncertain(uncertain)) = records.get(records.len() - 2) else {
+		panic!("the attempt is recorded uncertain: {records:?}");
+	};
+	assert!(uncertain.reason.as_str().contains("evidence: pr/"), "{}", uncertain.reason);
+	assert!(matches!(records.last(), Some(RunRecord::Halt(_))));
+	assert_eq!(host.seen.lock().len(), 1, "build is not dispatched again");
+	assert_eq!(world.forge.created.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn a_mix_of_happened_and_not_happened_needs_a_human() {
+	let world = World::new(&["git.push", "pr.create"]);
+	open_attempt(&world, &["git.push", "pr.create"]);
+	let mut registry = ReconcilerRegistry::default();
+	registry
+		.register("git.push", Arc::new(Fixed(Reconciliation::Happened(Str::new_static("push/ok")))));
+	registry.register("pr.create", Arc::new(Fixed(Reconciliation::NotHappened)));
+	let host = world.host(Gate::Accepts);
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	assert_eq!(exit.status, RunStatus::Halted);
+	assert!(host.seen.lock().is_empty(), "nothing is dispatched");
+	let reason = exit.reason.expect("the operator is told why");
+	assert!(reason.as_str().contains("git.push: happened"), "{reason}");
+	assert!(reason.as_str().contains("pr.create: not happened"), "{reason}");
+	let records = world.records();
+	assert!(matches!(&records[records.len() - 2], RunRecord::Uncertain(_)));
+}
+
+#[tokio::test]
+async fn an_unknown_result_needs_a_human() {
+	let world = World::new(&["pr.create"]);
+	open_attempt(&world, &["pr.create"]);
+	let mut registry = ReconcilerRegistry::default();
+	registry.register("pr.create", Arc::new(Fixed(Reconciliation::Unknown)));
+	let host = world.host(Gate::Accepts);
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	assert_eq!(exit.status, RunStatus::Halted);
+	assert!(host.seen.lock().is_empty(), "an unknown effect is never retried");
+	assert!(matches!(world.records().last(), Some(RunRecord::Halt(_))));
+}
+
+#[tokio::test]
+async fn a_recorded_effect_with_no_reconciler_needs_a_human() {
+	let world = World::new(&["pr.create"]);
+	open_attempt(&world, &["pr.create"]);
+	let host = world.host(Gate::Accepts);
+	let exit = world.resume(&host, None, None).await.expect("resume");
+	assert_eq!(exit.status, RunStatus::Halted);
+	assert!(host.seen.lock().is_empty(), "an effect nobody can reconcile is never retried");
+	let reason = exit.reason.expect("the operator is told why");
+	assert!(reason.as_str().contains("pr.create: unknown"), "{reason}");
+}
+
+#[tokio::test]
+async fn recovery_that_is_killed_again_still_converges() {
+	let world = World::new(&["pr.create"]);
+	let host = world.host(Gate::Accepts);
+	world
+		.run_until(&host, &CrashAt::new(Failpoint::BeforeSettleAppend, 1))
+		.await;
+	let registry = world.registry();
+	let crash = CrashAt::new(Failpoint::AfterSettleAppend, 1);
+	let first = world.resume(&host, Some(&registry), Some(&crash)).await;
+	assert!(
+		matches!(&first, Err(Error::Crashed(Failpoint::AfterSettleAppend))),
+		"the first resume dies after journaling the recovered settle: {first:?}"
+	);
+	let exit = world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("the second resume");
+	assert_eq!(exit.status, RunStatus::Accepted);
+	assert_eq!(settles(&world.records(), "build"), [SettleStatus::Accepted], "settled once");
+	assert_eq!(world.forge.asked.lock().len(), 1, "the second resume had nothing to reconcile");
+	assert_eq!(world.forge.created.lock().len(), 1);
+}
