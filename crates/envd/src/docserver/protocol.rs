@@ -40,8 +40,8 @@ use crate::docserver::{
 	environment::{WorkspaceLeaseId, WorkspaceMutationGuard},
 	lsp::{LspError, LspResponseOutcome, LspTransportError, TextDocumentSyncKind},
 	lsp_registry::{
-		DocumentEventStreamError, LspBindingEventKind, LspBindingId, LspLeaseBinding,
-		LspRegistryError, LspRegistryEvent, StaleResponsePolicy,
+		DocumentEventStreamError, DocumentEventSyncError, LspBindingEventKind, LspBindingId,
+		LspLeaseBinding, LspRegistryError, LspRegistryEvent, StaleResponsePolicy,
 	},
 	lsp_supervisor::LspServerState,
 	path_ops::PathMutationResult,
@@ -415,10 +415,10 @@ fn document_event_stream_error_frame(
 			format!("document event stream lagged by {skipped} events; reopen the document"),
 			proto::ProtocolErrorCode::ContentModified,
 		),
-		DocumentEventStreamError::Synchronization { message } => (
+		DocumentEventStreamError::Synchronization { fault } => (
 			proto::EventStreamFailure::Synchronization,
 			0,
-			format!("document event synchronization failed: {message}; reopen the document"),
+			format!("document event synchronization failed: {fault}; reopen the document"),
 			proto::ProtocolErrorCode::Internal,
 		),
 		DocumentEventStreamError::Closed => (
@@ -1304,7 +1304,9 @@ async fn open_document(
 					let frame = document_event_stream_error_frame(
 						protocol_minor,
 						lease_id,
-						DocumentEventStreamError::Synchronization { message: Str::new(error.message) },
+						DocumentEventStreamError::Synchronization {
+							fault: DocumentEventSyncError::Translate { fault: Str::new(error.message) },
+						},
 					);
 					close_owned_lease(&event_session, lease_id).await;
 					let _ = events_sender.send_async(frame).await;

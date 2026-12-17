@@ -954,6 +954,22 @@ fn render_dispatch_error(cause: impl std::fmt::Display) -> Str {
 	sf!("{cause}")
 }
 
+/// A lifecycle host failure rendered once at this fault boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LifecycleHostFault(Str);
+
+impl From<Str> for LifecycleHostFault {
+	fn from(fault: Str) -> Self {
+		Self(fault)
+	}
+}
+
+impl std::fmt::Display for LifecycleHostFault {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(formatter)
+	}
+}
+
 /// Failure of a declaration or activation sequence.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum LifecycleError {
@@ -985,7 +1001,7 @@ pub enum LifecycleError {
 	},
 	/// The child could not seal its declaration registry.
 	#[error("declaration freeze failed: {0}")]
-	Freeze(Str),
+	Freeze(LifecycleHostFault),
 	/// The frozen runtime registry differed from the manifest.
 	#[error("frozen declarations differ from the manifest")]
 	Drift(DeclarationDrift),
@@ -994,7 +1010,7 @@ pub enum LifecycleError {
 	UiRegistration(#[from] UiRegistrationError),
 	/// An activation handler failed.
 	#[error("extension activation failed: {0}")]
-	Activation(Str),
+	Activation(LifecycleHostFault),
 }
 
 /// Authoritative admitted manifest data required to start one extension.
@@ -1417,7 +1433,7 @@ impl LifecycleMachine {
 			}
 		}
 		if let Err(message) = host.freeze().await {
-			return Err(self.quarantine(LifecycleError::Freeze(message)));
+			return Err(self.quarantine(LifecycleError::Freeze(message.into())));
 		}
 		self.phase = LifecyclePhase::Frozen;
 		self.phase = LifecyclePhase::Verified;
@@ -1431,7 +1447,7 @@ impl LifecycleMachine {
 			trigger,
 		};
 		if let Err(message) = host.activate(&event, principal).await {
-			return Err(self.quarantine(LifecycleError::Activation(message)));
+			return Err(self.quarantine(LifecycleError::Activation(message.into())));
 		}
 		self.phase = LifecyclePhase::Active;
 		self.last_event = Some(event.clone());

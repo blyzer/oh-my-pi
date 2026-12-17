@@ -268,11 +268,17 @@ const _: () = assert!(std::mem::size_of::<ServiceError>() <= 128, "ServiceError 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum ServiceCallError {
 	/// The provider returned an application error.
-	#[error("service method failed: {0}")]
-	Provider(Str),
+	#[error("service method failed: {fault}")]
+	Provider {
+		/// Provider failure rendered at the fault boundary.
+		fault: Str,
+	},
 	/// The provider disconnected or was replaced before responding.
-	#[error("service provider became unavailable: {0}")]
-	Unavailable(Str),
+	#[error("service provider became unavailable: {fault}")]
+	Unavailable {
+		/// Unavailability reason rendered at the fault boundary.
+		fault: Str,
+	},
 }
 
 struct PendingRecord {
@@ -303,9 +309,15 @@ impl PendingServiceCall {
 		self.armed = false;
 		match response {
 			Ok(ServiceResponse::Success(payload)) => Ok(payload),
-			Ok(ServiceResponse::Failure(message)) => Err(ServiceCallError::Provider(message)),
-			Ok(ServiceResponse::Unavailable(message)) => Err(ServiceCallError::Unavailable(message)),
-			Err(_) => Err(ServiceCallError::Unavailable(sf!("provider response channel closed"))),
+			Ok(ServiceResponse::Failure(message)) => {
+				Err(ServiceCallError::Provider { fault: message })
+			},
+			Ok(ServiceResponse::Unavailable(message)) => {
+				Err(ServiceCallError::Unavailable { fault: message })
+			},
+			Err(_) => {
+				Err(ServiceCallError::Unavailable { fault: sf!("provider response channel closed") })
+			},
 		}
 	}
 }
@@ -1020,11 +1032,11 @@ impl ControlAuthority for ServiceControlAuthority {
 			.complete(&provider, provider_generation, id, response)
 			.map_err(Self::service_error)?;
 		let encoded = pending.response().await.map_err(|error| match error {
-			ServiceCallError::Provider(message) => {
-				ControlProtocolError::new("ServiceCallFailed", message)
+			ServiceCallError::Provider { fault } => {
+				ControlProtocolError::new("ServiceCallFailed", fault)
 			},
-			ServiceCallError::Unavailable(message) => {
-				ControlProtocolError::new("ResourceUnavailable", message).retryable(true)
+			ServiceCallError::Unavailable { fault } => {
+				ControlProtocolError::new("ResourceUnavailable", fault).retryable(true)
 			},
 		})?;
 		let result = serde_json::from_slice(encoded.as_ref()).map_err(|error| {

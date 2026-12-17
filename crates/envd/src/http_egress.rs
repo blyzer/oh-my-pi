@@ -10,6 +10,7 @@ use http::{
 		AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, LOCATION, PROXY_AUTHORIZATION,
 	},
 };
+use omp_core::sf;
 use omp_proto::env::v1 as pb;
 use strum::Display;
 use thiserror::Error;
@@ -176,9 +177,7 @@ impl HttpEgressHost {
 		scopes: &omp_ext::scope::ScopeGrants,
 	) -> Result<pb::HttpResponse, HttpEgressError> {
 		if request.redirects > MAX_REDIRECTS {
-			return Err(HttpEgressError::InvalidArgument(format!(
-				"HTTP egress redirects must be between 0 and {MAX_REDIRECTS}"
-			)));
+			return Err(HttpEgressError::InvalidArgument(HttpEgressInvalidArgument::Redirects));
 		}
 		let mut method = parse_method(&request.method)?;
 		let mut url = parse_url(&request.url)?;
@@ -286,7 +285,7 @@ fn echoes_placed_value(headers: &[pb::HttpHeader], body: &[u8], value: &[u8]) ->
 #[derive(Debug, Error)]
 pub enum HttpEgressError {
 	#[error("invalid HTTP egress request: {0}")]
-	InvalidArgument(String),
+	InvalidArgument(#[source] HttpEgressInvalidArgument),
 	#[error("HTTP egress request timed out")]
 	TimedOut,
 	#[error("HTTP egress response exceeds the bounded frame limit")]
@@ -309,20 +308,57 @@ pub enum HttpEgressError {
 		source:   reqwest::Error,
 	},
 	#[error("HTTP egress transport failed: {0}")]
-	Transport(String),
+	Transport(#[source] reqwest::Error),
+}
+
+/// Why an HTTP egress request was rejected before transport.
+#[derive(Debug, Error)]
+pub enum HttpEgressInvalidArgument {
+	/// The redirect count exceeded the bound.
+	#[error("HTTP egress redirects must be between 0 and 10")]
+	Redirects,
+	/// The HTTP method is not supported.
+	#[error("unsupported HTTP egress method {method:?}")]
+	Method {
+		/// Method as supplied by the caller.
+		method: String,
+	},
+	/// The request URL was not a plain http(s) URL with a host.
+	#[error("HTTP egress URL must use http or https and include a host")]
+	Url,
+	/// A redirect target was not a plain http(s) URL with a host.
+	#[error("HTTP redirect URL must use http or https and include a host")]
+	RedirectUrl,
+	/// A URL or header failed to parse or validate.
+	#[error("{context}: {fault}")]
+	Contextual {
+		/// What was being parsed.
+		context: String,
+		/// Parse failure rendered at the boundary.
+		fault:   omp_core::Str,
+	},
+	/// A request value was rejected with a rendered diagnostic.
+	#[error("{fault}")]
+	Reported {
+		/// Rendered rejection reason.
+		fault: omp_core::Str,
+	},
 }
 
 impl HttpEgressError {
 	/// Creates an invalid-argument error, rendering the cause once at this
 	/// model-facing fault boundary.
 	fn invalid_argument(cause: impl std::fmt::Display) -> Self {
-		Self::InvalidArgument(cause.to_string())
+		Self::InvalidArgument(HttpEgressInvalidArgument::Reported { fault: sf!("{cause}") })
 	}
 
 	/// Creates a contextualized invalid-argument error, rendering the cause
 	/// once at this model-facing fault boundary.
 	fn invalid_argument_in(context: impl std::fmt::Display, cause: impl std::fmt::Display) -> Self {
-		Self::InvalidArgument(format!("{context}: {cause}"))
+		Self::InvalidArgument(HttpEgressInvalidArgument::Contextual {
+			context: context.to_string(),
+			fault:   sf!("{cause}"),
+		})
 	}
 
 	fn transport(error: reqwest::Error) -> Self {
@@ -334,7 +370,7 @@ impl HttpEgressError {
 		if proxy_failure && let Some(variable) = configured_socks_proxy() {
 			return Self::UnsupportedSocksProxy { variable, source: error };
 		}
-		Self::Transport(diagnostic)
+		Self::Transport(error)
 	}
 }
 /// Proxy environment variables in the same precedence order used by HTTP
@@ -393,18 +429,16 @@ fn parse_method(method: &str) -> Result<Method, HttpEgressError> {
 		"GET" => Ok(Method::GET),
 		"POST" => Ok(Method::POST),
 		"PUT" => Ok(Method::PUT),
-		_ => {
-			Err(HttpEgressError::InvalidArgument(format!("unsupported HTTP egress method {method:?}")))
-		},
+		_ => Err(HttpEgressError::InvalidArgument(HttpEgressInvalidArgument::Method {
+			method: method.to_owned(),
+		})),
 	}
 }
 
 fn parse_url(value: &str) -> Result<Url, HttpEgressError> {
 	let url = Url::parse(value).map_err(HttpEgressError::invalid_argument)?;
 	if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-		return Err(HttpEgressError::InvalidArgument(
-			"HTTP egress URL must use http or https and include a host".to_owned(),
-		));
+		return Err(HttpEgressError::InvalidArgument(HttpEgressInvalidArgument::Url));
 	}
 	Ok(url)
 }
@@ -431,9 +465,7 @@ fn parse_redirect_url(base: &Url, location: &str) -> Result<Url, HttpEgressError
 		.join(location)
 		.map_err(|error| HttpEgressError::invalid_argument_in("invalid redirect URL", error))?;
 	if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-		return Err(HttpEgressError::InvalidArgument(
-			"HTTP redirect URL must use http or https and include a host".to_owned(),
-		));
+		return Err(HttpEgressError::InvalidArgument(HttpEgressInvalidArgument::RedirectUrl));
 	}
 	Ok(url)
 }

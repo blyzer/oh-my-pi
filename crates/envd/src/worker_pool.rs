@@ -923,9 +923,7 @@ impl WorkerProcessAuthority for WorkerSupervisor {
 			.process(route)
 			.ok_or(WorkerControlFailure::Evicted)?
 			.endpoint
-			.ok_or_else(|| {
-				WorkerControlFailure::Process(WorkerProcessError::NoSessionEndpoint)
-			})
+			.ok_or_else(|| WorkerControlFailure::Process(WorkerProcessError::NoSessionEndpoint))
 	}
 }
 
@@ -1261,9 +1259,7 @@ fn worker_name(
 					.chars()
 					.all(|character| character.is_alphanumeric() || "._-".contains(character))
 		})
-		.ok_or_else(|| {
-			WorkerControlFailure::Invalid(WorkerRequestError::InvalidName).protocol()
-		})
+		.ok_or_else(|| WorkerControlFailure::Invalid(WorkerRequestError::InvalidName).protocol())
 }
 
 fn worker_generation(
@@ -1286,9 +1282,7 @@ fn worker_grace(
 		.and_then(|value| value.as_f64())
 		.unwrap_or(5.0);
 	if !seconds.is_finite() || seconds < 0.0 {
-		return Err(
-			WorkerControlFailure::Invalid(WorkerRequestError::NegativeGrace).protocol(),
-		);
+		return Err(WorkerControlFailure::Invalid(WorkerRequestError::NegativeGrace).protocol());
 	}
 	Ok(Duration::from_secs_f64(seconds))
 }

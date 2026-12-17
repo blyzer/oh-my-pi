@@ -182,10 +182,10 @@ pub enum GrepError {
 		cause: Box<dyn std::error::Error + Send + Sync>,
 	},
 	/// Workspace traversal failed.
-	#[error("filesystem traversal failed: {message}")]
+	#[error("filesystem traversal failed: {fault}")]
 	Walk {
-		/// Walker diagnostic.
-		message: Str,
+		/// Walker diagnostic rendered at the fault boundary.
+		fault: Str,
 	},
 	/// A readable input could not be searched.
 	#[error("search failed: {cause}")]
@@ -214,7 +214,7 @@ impl GrepError {
 	/// Creates a traversal error, rendering the cause once at this
 	/// model-facing fault boundary.
 	fn walk(cause: impl std::fmt::Display) -> Self {
-		Self::Walk { message: sf!("{cause}") }
+		Self::Walk { fault: sf!("{cause}") }
 	}
 
 	/// Creates a search error, rendering the cause once at this model-facing
