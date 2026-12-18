@@ -73,6 +73,65 @@ macro_rules! limited {
 	};
 }
 
+use omp_serve::session::{ControlContext, ControlScope, ScopeSet, SessionControlAuthority, SessionControlError};
+use omp_proto::session::v1 as pb;
+use omp_core::Str;
+use omp_journal::idempotency::IdempotencyKey;
+use omp_agent::ApprovalScope;
+
+/// Minimal session control authority for the daemon.
+/// TODO(R3b): Replace with real session management when daemon owns sessions.
+#[derive(Clone, Default)]
+struct DaemonSessionAuthority;
+
+#[tonic::async_trait]
+impl SessionControlAuthority for DaemonSessionAuthority {
+    async fn list(
+        &self,
+        _context: ControlContext,
+        _request: pb::ListSessionsRequest,
+    ) -> Result<pb::SessionList, SessionControlError> {
+        Ok(pb::SessionList { sessions: vec![] })
+    }
+    async fn attach(
+        &self,
+        _context: ControlContext,
+        _request: pb::AttachRequest,
+    ) -> Result<omp_serve::inference::RpcStream<pb::AttachFrame>, SessionControlError> {
+        Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
+    }
+    async fn approve(
+        &self,
+        _context: ControlContext,
+        _request: pb::ApproveRequest,
+        _lifetime: ApprovalScope,
+        _key: IdempotencyKey,
+    ) -> Result<pb::CommandReceipt, SessionControlError> {
+        Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
+    }
+    async fn answer_ui(
+        &self,
+        _context: ControlContext,
+        _request: pb::UiAnswer,
+    ) -> Result<pb::CommandReceipt, SessionControlError> {
+        Err(SessionControlError::UiRequestNotWaiting {})
+    }
+    async fn open_session(
+        &self,
+        _context: ControlContext,
+        _request: pb::OpenSessionRequest,
+    ) -> Result<pb::SessionRef, SessionControlError> {
+        Err(SessionControlError::HostUnavailable)
+    }
+    async fn submit(
+        &self,
+        _context: ControlContext,
+        _request: pb::ControlCommand,
+    ) -> Result<pb::CommandReceipt, SessionControlError> {
+        Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
+    }
+}
+
 /// Production daemon construction options.
 pub struct DaemonConfig {
 	data_dir:          Option<PathBuf>,
@@ -484,6 +543,7 @@ impl DaemonHandle {
 				let auth = limited!(AuthServer::new(auth_rpc.clone()), RPC_MESSAGE_MAX_BYTES);
 				let blobs =
 					limited!(BlobServer::new(BlobRpc::new(blobs.clone())), RPC_MESSAGE_MAX_BYTES);
+				let session_control = limited!(SessionControlServer::new(SessionControlRpc::new(Arc::new(DaemonSessionAuthority))), RPC_MESSAGE_MAX_BYTES);
 				let task = tokio::spawn(async move {
 					Server::builder()
 						.add_service(gateway)
@@ -491,6 +551,7 @@ impl DaemonHandle {
 						.add_service(inference_service)
 						.add_service(blobs)
 						.add_service(auth)
+						.add_service(session_control)
 						.serve_with_incoming_shutdown(incoming, async move {
 							while !*rpc_shutdown.borrow() && rpc_shutdown.changed().await.is_ok() {}
 						})
@@ -536,12 +597,14 @@ impl DaemonHandle {
 						limited!(BlobServer::new(BlobRpc::new(blobs.clone())), RPC_MESSAGE_MAX_BYTES),
 						bearer_interceptor(auth_state),
 					);
+					let session_control = limited!(SessionControlServer::new(SessionControlRpc::new(Arc::new(DaemonSessionAuthority))), RPC_MESSAGE_MAX_BYTES);
 					let router = Server::builder()
 						.add_service(gateway)
 						.add_service(forward)
 						.add_service(inference_service)
 						.add_service(blobs)
-						.add_service(auth);
+						.add_service(auth)
+						.add_service(session_control);
 					let task = match acceptor {
 						Some(acceptor) => serve_tcp(router, acceptor.incoming(listener), rpc_shutdown),
 						None => serve_tcp(router, TcpListenerStream::new(listener), rpc_shutdown),

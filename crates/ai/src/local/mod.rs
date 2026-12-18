@@ -17,6 +17,10 @@ pub mod message_preproc;
 pub mod parakeet;
 /// Shared admission, memory, cancellation, and idle-unload lifecycle.
 pub mod runtime;
+/// Candle GGUF runtime for native local inference.
+pub mod gguf;
+/// Backend for `@tiny`-role chores using Candle GGUF runtime.
+pub mod tiny_backend;
 /// Backend-neutral speech catalog and artifact-backed cache snapshots.
 pub mod speech_catalog;
 /// Candle Whisper speech recognition.
@@ -39,6 +43,10 @@ pub use runtime::{
 	AdmissionControl, AvailabilityEvidence, LocalCancellation, LocalError, LocalErrorKind,
 	LocalExecutionReceipt, LocalResult, LocalRuntime, MemoryPool, MemoryReservation, RuntimeLease,
 };
+pub use gguf::{
+	GGUFAdapter, GGUFConfig, availability as gguf_availability, load_engine,
+};
+pub use tiny_backend::TinyChoreBackend;
 pub use speech_catalog::{
 	ArtifactDownloadCapabilities, DEFAULT_KOKORO_VOICE, DEFAULT_LIVE_VOICE, DEFAULT_STT_PRESET,
 	DEFAULT_TTS_MODEL, DEFAULT_TTS_PROVIDER, DEFAULT_XAI_VOICE, KOKORO_VOICES, KokoroVoice,
@@ -52,5 +60,5 @@ pub use speech_catalog::{
 pub use tiny_catalog::{
 	CLASSIFIER_MODELS, DEFAULT_MEMORY_LOCAL_MODEL, DEFAULT_TITLE_LOCAL_MODEL, MEMORY_MODEL_SETTING,
 	MEMORY_MODELS, ONLINE_TINY_MODEL, TINY_MODEL_SETTING, TITLE_MODELS, TinyArtifact,
-	TinyBlockedEvidence, TinyModelSpec, TinyWorkload, model as tiny_model, models as tiny_models,
+	TinyBlockedEvidence, TinyModelSpec, TinyWorkload, model, models as tiny_models,
 };
