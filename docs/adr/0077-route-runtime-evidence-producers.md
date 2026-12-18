@@ -114,6 +114,10 @@ Tests cover route faults, non-route failures, timing, fallback attempts and expl
 
 Next: PRV-02, the response observer. Decision 3 (PRV-03) waits on the O2 benchmark.
 
+## Status in omp
+
+**Status: Not started.** No commit on this branch that cites the record implements it (checked with `git log --grep` for 0077 and PRV-0). Decisions 1, 2 and 4 are accepted and unbuilt. Decision 3 waits on the benchmark in O2.
+
 ## References
 
 Cards PRV-01, PRV-02, PRV-03 in [deliverable 5](../research/gateway-capabilities/05-provider-integration-recommendations.md); ADR 0018; ADR 0022.

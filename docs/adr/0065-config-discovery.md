@@ -215,6 +215,27 @@ The owner accepted this record on 2026-12-16 with a narrower scope: Copilot only
 - **Moved.** O7 (`enabled: false` frontmatter) becomes a separate change for every rule source. It is not part of this record.
 - **Implementation.** In progress on branch `feat/adr0065-copilot`. When checked on 2026-12-16 the branch pointed at `a9aaacbcba`, the same commit as `origin/omp2`, so it carried no commit of its own. Nothing here is built or merged; check the branch before relying on any of it.
 
+## Provisional answers (2026-12-16)
+
+Recorded by the coordinating agent under the delegation in AGENTS.md ('Autonomous runs'). These are not owner decisions; the owner may overturn any of them. This record stays `Proposed`, its STATUS.md row stays 'not owner-reviewed', and nothing here authorizes implementation. The earlier exemption of gap 7 from EGM review applied to the design; the owner questions were reviewed now.
+
+Passes: (1) viewpoint pass, six-thinking-hats by one scout agent (the skill body did not load, so the hats were applied from the method's names); (2) fresh-context pass, `egm-design` and `egm-zoom-out`, reading the draft and the source without this conversation. Three agents, about $1.5 on the agents' own meters.
+
+| Q | Provisional answer | Voices | Dissent |
+|---|---|---|---|
+| O1 | Keep D2: the Copilot file shadows `AGENTS.md` and `CLAUDE.md` at depth 0 (upstream parity), and add one typed `Warning` naming both paths when the winner shadows a lower-ranked file whose content differs. | 2 of 3 (design critic, hats) | Zoom-out: rank it last, so `AGENTS.md` and `CLAUDE.md` win and the Copilot file loads only when no other project context file exists at that depth. |
+| O2 | Accept the omp2 dialect for now. It is now known that `globset` defaults let `*` cross `/` (`globset::Glob::new`, `crates/agent/src/directors/stream_rules.rs:251-253`, second site `:396`) where Bun.Glob does not, so omp2 over-fires for a single-star `applyTo` on a rule that also has a `condition`. Replace UNVERIFIED with a pinning unit test in S2. | 2 of 3 (zoom-out, hats) | Design critic: land a prerequisite slice S0 compiling stream-rule globs with `literal_separator(true)`, which other repo code does deliberately (`crates/envd/src/mcp/device.rs:85-86`). Risk of S0: existing rules written with `*.ts` that match nested paths today would stop matching. |
+| O3 | No chat `/ssh`. CLI only. | 3 of 3 | Zoom-out goes further: do not ship `omp ssh import-openssh` in this ADR; make `--host-key` optional on `omp ssh add` and look the pin up with `known_host_fingerprint` (`crates/ssh/src/lib.rs:408`, `crates/app/src/ssh_cmd.rs:56-57,108-122`). |
+| O4 | Refuse every token beyond D6's list until a user asks. | 2 of 3 (zoom-out, hats) | Design critic: accept `%n` and `%p` (deterministic), refuse the rest, and refuse `%u` unless taken from the passwd database. |
+| O5 | Keep the hand-written parser. Record the `deny.toml` evaluation before S3 (not done) and add hard bounds and fuzz tests. | 3 of 3 | None. The design critic names `ssh2-config` 0.10.0 as the candidate it evaluated; not checked by the coordinator. |
+| O6 | ADR 0049 does not block this record; a Copilot file is a plain context file like `.cursorrules`. Cite `0049-tiered-integration-architecture.md` by filename: three records are numbered 0049 (`0049-ci-dyn-device-schema.md`, `0049-forge-dyn-device-schema.md`, `0049-tiered-integration-architecture.md`), so 'ADR 0049' is ambiguous. | 3 of 3 | None. |
+| O7 | Do not honour `enabled: false` in this change; decide it for all sources in a separate change. | 2 of 3 (zoom-out, hats) | Design critic: honour it for the github provider now (it fails closed and only removes text). |
+| O8 | Keep `/etc/ssh/ssh_config` and `Match` out. | 3 of 3 | Design critic adds that reporting `Match` as ignored is unsound: refuse any host a `Match` block could change. |
+
+O1, O2, O4 and O7 were split 2 to 1. They are recorded as provisional majorities and are reversible while nothing is built.
+
+**Scope, one voice, needs the owner:** zoom-out would keep one small ADR for Copilot instructions (table rows in `PROJECT_CONTEXT_SOURCES` and `RULE_SOURCES`), drop the `sv_discover_copilot` convar and the `DiscoverySources` signature change across about 20 callers, and split the `~/.ssh/config` import into its own ADR or drop it, because it is a bulk writer of SSH authority into `hosts.toml` and not discovery. The design critic did not propose a split.
+
 ## What the review changed
 
 Gap 7 is exempt from EGM review (brief, "Design review": "Skip it ... for gaps that are data or small mechanical additions (6, 7, 8, 15)"). No Goldfish round ran in this revision. The findings below are round 1's, as recorded in `docs/adr/STATUS.md` row 0065 on 2026-11-13; each was checked against source by the author.
