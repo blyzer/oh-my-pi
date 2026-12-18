@@ -498,6 +498,7 @@ e2e-p8:
 e2e-p9:
     cargo nextest run -p omp-e2e --locked \
         --test p9_isolation \
+        --test p9_isolation_provider \
         --test p9_extension_control \
         --test p9_agent_settled \
         --test p9_hook_data_authority \
