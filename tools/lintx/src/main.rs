@@ -11,10 +11,12 @@
 //! - `model-gate`: model-name literals gating behavior in `crates/inference`.
 //! - `model-table`: hardcoded model-id arrays in `crates/inference`.
 //!
-//! Two further rules, `error-str-payload` and `error-format`, are not part of
-//! the default pass: they are counted per crate against a committed baseline
-//! (`--ratchet <baseline>`, `--ratchet-update <baseline>`; see `ratchet.rs`
-//! and the README).
+//! Four further rules are not part of the default pass: they are counted per
+//! crate against a committed baseline (`--ratchet <baseline>`,
+//! `--ratchet-update <baseline>`, `--ratchet-set <name>`; see `ratchet.rs` and
+//! the README). `error-str-payload` and `error-format` form the
+//! `error-formatting` set; `enum-str-table` and `enum-display-table`
+//! (hand-written enum↔string tables) form the `enum-tables` set.
 //!
 //! `--fix` rewrites paths according to explicit bare/qualified-name policy and
 //! inserts a `use` into the nearest enclosing module scope, iterating each file
@@ -40,6 +42,7 @@ struct Options {
 	only:         Vec<String>,
 	paths:        Vec<PathBuf>,
 	ratchet:      Option<(ratchet::Mode, PathBuf)>,
+	ratchet_set:  Option<String>,
 }
 
 fn main() {
@@ -63,6 +66,9 @@ fn main() {
 				let file = args.next().expect("--ratchet-update <baseline>");
 				opts.ratchet = Some((ratchet::Mode::Update, PathBuf::from(file)));
 			},
+			"--ratchet-set" => {
+				opts.ratchet_set = Some(args.next().expect("--ratchet-set <name>"));
+			},
 			_ => opts.paths.push(PathBuf::from(arg)),
 		}
 	}
@@ -72,8 +78,14 @@ fn main() {
 
 	if let Some((mode, baseline)) = &opts.ratchet {
 		assert!(!opts.fix && opts.only.is_empty(), "--ratchet takes only a baseline and paths");
-		std::process::exit(ratchet::run(*mode, baseline, &opts.paths));
+		let name = opts
+			.ratchet_set
+			.as_deref()
+			.unwrap_or(ratchet::ERROR_FORMATTING.name);
+		let set = ratchet::rule_set(name).unwrap_or_else(|| panic!("unknown ratchet set `{name}`"));
+		std::process::exit(ratchet::run(set, *mode, baseline, &opts.paths));
 	}
+	assert!(opts.ratchet_set.is_none(), "--ratchet-set needs --ratchet or --ratchet-update");
 
 	let mut rules = lints::all(opts.max_segments);
 	for requested in &opts.only {

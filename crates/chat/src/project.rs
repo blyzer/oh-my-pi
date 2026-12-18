@@ -21,7 +21,8 @@ use crate::{
 };
 
 /// Semantic transcript block class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum BlockKind {
 	/// Host-owned welcome banner shown before the first turn.
 	Welcome,

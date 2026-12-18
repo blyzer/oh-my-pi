@@ -142,18 +142,7 @@ pub(crate) fn share_snapshot(dom: &omp_dom::Dom) -> serde_json::Value {
 		.into_iter()
 		.filter(|block| block.kind != BlockKind::Welcome)
 		.map(|block| {
-			let role = match block.kind {
-				BlockKind::User => "user",
-				BlockKind::Assistant => "assistant",
-				BlockKind::Thinking => "thinking",
-				BlockKind::Tool => "tool",
-				BlockKind::Local => "local",
-				BlockKind::Notice => "notice",
-				BlockKind::Usage => "usage",
-				BlockKind::Divider => "divider",
-				BlockKind::Rewind => "rewind",
-				BlockKind::Welcome => "welcome",
-			};
+			let role: &'static str = block.kind.into();
 			serde_json::json!({ "role": role, "text": block.text.as_str() })
 		})
 		.collect::<Vec<_>>();
@@ -726,6 +715,25 @@ mod tests {
 		assert_eq!(switch(Some(&Str::new_static("on")), "u").unwrap(), Some(true));
 		assert_eq!(switch(Some(&Str::new_static("OFF")), "u").unwrap(), Some(false));
 		assert!(switch(Some(&Str::new_static("maybe")), "u").is_err());
+	}
+
+	#[test]
+	fn share_snapshot_role_names_are_stable() {
+		for (kind, expected) in [
+			(BlockKind::User, "user"),
+			(BlockKind::Assistant, "assistant"),
+			(BlockKind::Thinking, "thinking"),
+			(BlockKind::Tool, "tool"),
+			(BlockKind::Local, "local"),
+			(BlockKind::Notice, "notice"),
+			(BlockKind::Usage, "usage"),
+			(BlockKind::Divider, "divider"),
+			(BlockKind::Rewind, "rewind"),
+			(BlockKind::Welcome, "welcome"),
+		] {
+			let role: &'static str = kind.into();
+			assert_eq!(role, expected);
+		}
 	}
 
 	#[test]

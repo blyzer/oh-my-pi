@@ -370,14 +370,14 @@ fn inline_capture(literal: &str, name: &str) -> bool {
 }
 
 /// `// lintx-allow: <rule>` on the finding's first line or the line above.
-fn allowed(ctx: &FileContext<'_>, span: &Range<usize>, rule: &str) -> bool {
+pub(super) fn allowed(ctx: &FileContext<'_>, span: &Range<usize>, rule: &str) -> bool {
 	let (line, _) = ctx.position(span.start);
 	let marker = format!("lintx-allow: {rule}");
 	ctx.line(line).contains(&marker) || (line > 1 && ctx.line(line - 1).contains(&marker))
 }
 
 /// Whether `node` sits in a `#[test]` function or an item gated by `cfg(test)`.
-fn in_test_code(node: &SyntaxNode) -> bool {
+pub(super) fn in_test_code(node: &SyntaxNode) -> bool {
 	node
 		.ancestors()
 		.filter_map(ast::AnyHasAttrs::cast)

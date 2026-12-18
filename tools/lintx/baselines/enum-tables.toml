@@ -1,0 +1,53 @@
+# Enum-table ratchet baseline (ADR 0035). Per-crate counts of the `enum-str-table` and
+# `enum-display-table` lintx rules (hand-written enum<->string tables); see tools/lintx/README.md
+# for the exact patterns and the glyph/SQL allowance. A crate may never exceed its count; absent
+# crates have a baseline of zero. Lower this file with `just lintx-enum-tables-update` after
+# migrating tables to `strum`; it refuses to raise any count.
+
+[enum-display-table]
+core = 1
+edit = 2
+envd = 2
+sandbox = 1
+shell = 14
+shell-builtins = 3
+tools = 1
+
+[enum-str-table]
+agent = 1
+ai = 46
+app = 21
+ar = 1
+cache = 1
+catalog = 4
+chat = 37
+collab = 1
+con = 1
+contract = 1
+core = 3
+desktop = 4
+dom = 1
+driver = 15
+e2e = 2
+edit = 9
+env = 2
+envd = 44
+exec-reapi = 1
+ext = 6
+memory = 1
+minimizer = 1
+observability = 1
+proto = 1
+py = 2
+rpc = 1
+sandbox = 2
+serve = 1
+session = 1
+shell = 8
+shell-builtins = 30
+snapcompact = 1
+tool = 3
+tools = 22
+tui = 12
+vcs = 3
+webview = 2

@@ -2,6 +2,7 @@
 //! runs.
 
 mod arc_struct;
+mod enum_table;
 mod error_format;
 mod import_alias;
 mod inline_path;
@@ -29,4 +30,11 @@ pub fn all(max_segments: usize) -> Vec<Box<dyn AnyLint>> {
 /// Kept out of [`all`]: hundreds of legacy sites would drown a normal run.
 pub fn ratchet() -> Vec<Box<dyn AnyLint>> {
 	vec![Box::new(error_format::ErrorStrPayload), Box::new(error_format::ErrorFormat)]
+}
+
+/// The rules counted by the enum-table ratchet ([`crate::ratchet`]):
+/// hand-written enum↔string tables that ADR 0035 says derive from `strum`. Kept
+/// out of [`all`] for the same reason as [`ratchet`].
+pub fn enum_tables() -> Vec<Box<dyn AnyLint>> {
+	vec![Box::new(enum_table::EnumStrTable), Box::new(enum_table::EnumDisplayTable)]
 }
