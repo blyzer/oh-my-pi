@@ -155,3 +155,9 @@ recommendation. The text above already reflects Q1 to Q4; Q5 and Q6 change no AD
   `crates/chat/src/blocks.rs` and `crates/chat/src/scene.rs` no longer exist.
 - 0003 (the journal is the canonical record the transcript projects), 0005 (views are
   projections), 0033 (how the protocol is exercised on a real PTY), 0030
+
+## Amendment (2026-12-16): spec configurations, geometry, and call sites
+
+- Specification: `ElasticSlots.tla`, with `ElasticSlotsPlusCal.tla` and the `ElasticSlots.cfg`, `ElasticSlotsBridges.cfg` and `ElasticSlotsGeometry.cfg` configurations. Since 2026-12-07 the spec models viewport geometry (S1, #909): `GeoOf` (`docs/adr/0034/ElasticSlots.tla:137`) reads a painted height as hidden (0), pulse (1), compact (2) or full (3 and up).
+- Built, not cut over: `crates/tui/src/slots.rs` has `Geometry`, `geometry_for` (line 92) and `Slots::geometry` (S2, #916). No production code calls them. `Slots::geometry` is called only from `crates/tui/tests/elastic_props.rs`, and `render_compact` (`crates/chat/src/cards/mod.rs`) only from `crates/chat/tests/card_geometry.rs:62`.
+- Remaining gap: viewport-geometry cutover not done; no live-surface layer in `ElasticSlots.tla`; rewind marker (Q6) not built.
