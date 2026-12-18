@@ -111,6 +111,7 @@ pub async fn run(database: PathBuf, command: AuthCommand) -> miette::Result<()> 
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	};
 	let planner = router::Router::new(registry.clone(), time::Duration::from_secs(30));
 	let mut client = Client::new(registry.service(), planner, meta);

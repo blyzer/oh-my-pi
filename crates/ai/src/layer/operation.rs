@@ -525,6 +525,8 @@ mod tests {
 				capabilities: Arc::from([]),
 			},
 			wire_target: None,
+			credential: omp_catalog::CredentialSelection::Auto,
+			explicit_chain: false,
 		};
 		let mut call = Call::new(
 			CallMeta {
@@ -538,6 +540,7 @@ mod tests {
 				session:        None,
 				debug_session:  None,
 				response_hooks: Default::default(),
+				chain:          std::sync::Arc::from([]),
 			},
 			OperationCall::CountTokens(Arc::new(CountTokensRequest {
 				messages: Arc::new([]),

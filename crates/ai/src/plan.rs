@@ -13,8 +13,8 @@ use parking_lot::Mutex;
 use crate::{
 	call::{Call, ChatRequest, ContentPart, Message, Role, Setting, ToolChoice},
 	catalog::{
-		CatalogRevision, CodecId, Emulation, ModelKey, OperationKind, PolicyModel, ProviderId,
-		RouteId, ThinkingPolicy, ThinkingSelection, WirePolicy, WireTarget,
+		CatalogRevision, CodecId, CredentialSelection, Emulation, ModelKey, OperationKind,
+		PolicyModel, ProviderId, RouteId, ThinkingPolicy, ThinkingSelection, WirePolicy, WireTarget,
 	},
 	error::{Error, ErrorDetail, ErrorKind},
 	receipt::{
@@ -462,6 +462,9 @@ pub struct PlannedFallback {
 	pub wire_target:        Option<WireTarget>,
 	/// Route-scoped runtime evidence.
 	pub runtime_evidence:   RuntimeRouteEvidence,
+	/// Credential-kind constraint of the explicit chain entry this fallback
+	/// serves; `Auto` keeps ordinary credential source order.
+	pub credential:         CredentialSelection,
 }
 
 /// Immutable, credential-free execution plan.
@@ -507,6 +510,13 @@ pub struct ExecutionPlan {
 	pub budget:              ExecutionBudget,
 	/// Route-scoped runtime facts used during planning.
 	pub runtime_evidence:    RuntimeRouteEvidence,
+	/// Credential-kind constraint of the entry this plan currently serves
+	/// (the primary entry, or the fallback last selected by the dispatch
+	/// walk). `Auto` keeps ordinary credential source order.
+	pub credential:          CredentialSelection,
+	/// Whether `fallbacks` are explicit ordered chain entries rather than
+	/// configured retry-chain candidates.
+	pub explicit_chain:      bool,
 	pub(crate) wire_target:  Option<WireTarget>,
 }
 

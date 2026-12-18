@@ -294,6 +294,7 @@ impl ForgeCredentialBridge {
 				)),
 				principal:   Some(PrincipalId::from("environment")),
 				valid_after: SystemTime::now(),
+				credential: Default::default(),
 			})
 			.await
 		{

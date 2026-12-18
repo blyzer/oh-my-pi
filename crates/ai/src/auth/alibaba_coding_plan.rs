@@ -721,6 +721,7 @@ mod tests {
 			account:     Some(AccountId::from(format!("{PROVIDER}:{PRINCIPAL}"))),
 			principal:   None,
 			valid_after: SystemTime::UNIX_EPOCH,
+			credential: Default::default(),
 		})
 		.await
 		.ok()?;

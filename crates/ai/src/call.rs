@@ -116,6 +116,29 @@ pub enum Target {
 	RouteService(RouteId),
 }
 
+/// One ordered, credential-constrained model entry in an explicit call
+/// chain (ADR 0077 PRV-04).
+///
+/// Entries come from credential-pinned selector chains such as
+/// `anthropic/claude-opus-5-5@oauth,anthropic/claude-opus-5-5@api-key`. The
+/// first entry is the primary target; later entries are the only authorized
+/// fallbacks, tried in order. An empty `Call::chain` preserves the legacy
+/// configured retry-chain behavior.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallEntry {
+	/// Provider domain the entry is restricted to.
+	pub provider:   ProviderId,
+	/// Normalized model within that provider.
+	pub model:      ModelKey,
+	/// Requested upstream routing annotation, retained for parity with the
+	/// catalog selection.
+	pub upstream:   Option<Str>,
+	/// Requested thinking level annotation.
+	pub thinking:   Option<Str>,
+	/// Credential-kind constraint; `Auto` entries keep ordinary source order.
+	pub credential: omp_catalog::CredentialSelection,
+}
+
 /// Session context attached to an operation call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionRequest {
@@ -248,6 +271,8 @@ pub struct CallMeta {
 	pub debug_session:  Option<Str>,
 	/// Bitmap-gated provider request/response hook sink.
 	pub response_hooks: crate::codec::ProviderResponseHooks,
+	/// Ordered explicit chain entries; empty keeps configured retry chains.
+	pub chain:         Arc<[CallEntry]>,
 }
 
 /// Clone-cheap envelope accepted by every provider service.
@@ -257,6 +282,8 @@ pub struct Call {
 	pub id:             RequestId,
 	/// Catalog target and routing constraint.
 	pub target:         Target,
+	/// Ordered explicit chain entries; empty keeps configured retry chains.
+	pub chain:          Arc<[CallEntry]>,
 	/// Absolute wall-clock deadline.
 	pub deadline:       Option<Instant>,
 	/// Cross-attempt resource limits.
@@ -296,6 +323,7 @@ impl Call {
 		Self {
 			id: meta.id,
 			target: meta.target,
+			chain: meta.chain,
 			deadline: meta.deadline,
 			budget: meta.budget,
 			session: meta.session,

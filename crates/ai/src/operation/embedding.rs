@@ -130,6 +130,7 @@ where
 				self.inner.call(OperationRequest {
 					id:             template.id.clone(),
 					target:         template.target.clone(),
+					chain:          template.chain.clone(),
 					deadline:       template.deadline,
 					budget:         template.budget.clone(),
 					session:        template.session.clone(),
@@ -162,6 +163,7 @@ where
 				let request = OperationRequest {
 					id:             template.id.clone(),
 					target:         template.target.clone(),
+					chain:          template.chain.clone(),
 					deadline:       template.deadline,
 					budget:         template.budget.clone(),
 					session:        template.session.clone(),

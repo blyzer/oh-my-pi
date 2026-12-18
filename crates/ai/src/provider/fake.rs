@@ -879,6 +879,7 @@ mod tests {
 		Call {
 			id: RequestId::from("fake-request"),
 			target: Target::ProviderService(ProviderId::from("fake-provider")),
+			chain: std::sync::Arc::from([]),
 			deadline: None,
 			budget: ExecutionBudget::default(),
 			session: None,

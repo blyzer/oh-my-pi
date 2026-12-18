@@ -142,6 +142,99 @@ pub fn resolve_role_selector(
 	select_model(&models, catalog.routes(), catalog.aliases(), &roles, &Default::default(), selector)
 }
 
+/// Resolves the complete ordered selector chain behind `selector` into
+/// catalog selections, preserving order, effort, and credential pins
+/// (ADR 0077 PRV-04).
+///
+/// A configured role reference expands its selector list in order; every
+/// other selector is a single-entry chain. Entries that do not resolve are
+/// skipped, matching role expansion's first-match-wins tolerance. An empty
+/// result means the selector resolved to nothing usable.
+///
+/// Pinned entries the provider's catalog authentications cannot serve are
+/// dropped as typed resolution failures; a pinned primary that is unsupported
+/// fails the whole resolution rather than silently launching unpinned.
+pub fn resolve_selector_chain(
+	catalog: &Catalog,
+	settings: &ModelSettings,
+	selector: &str,
+) -> Result<Vec<SelectedModel>, SelectionError> {
+	let roles = configured_roles(settings)?;
+	let models = eligible_models(catalog, settings);
+	let mru = Default::default();
+	let mut selectors: Vec<Str> = Vec::new();
+	let role = selector.strip_prefix('@').map(|rest| {
+		rest.split_once(':').map_or(rest, |(role, _)| role)
+	});
+	if let Some(chain) = role.and_then(|role| settings.role_selector(role)) {
+		selectors.extend(
+			chain
+				.as_str()
+				.split(',')
+				.map(str::trim)
+				.filter(|selector| !selector.is_empty())
+				.map(Str::new),
+		);
+	}
+	if selectors.is_empty() {
+		selectors.push(Str::new(selector));
+	}
+	let mut entries: Vec<SelectedModel> = Vec::new();
+	for selector in &selectors {
+		if let Ok(selected) = select_model(
+			&models,
+			catalog.routes(),
+			catalog.aliases(),
+			&roles,
+			&mru,
+			selector.as_str(),
+		) && !entries.contains(&selected)
+		{
+			entries.push(selected);
+		}
+	}
+	let supported = |entry: &SelectedModel| {
+		entry.credential == omp_catalog::CredentialSelection::Auto
+			|| catalog.credential_kind_supported(&entry.provider, entry.credential)
+	};
+	if let Some(primary) = entries.first()
+		&& primary.credential != omp_catalog::CredentialSelection::Auto
+		&& !supported(primary)
+	{
+		return Err(SelectionError::NotFound { model: Str::new(selector) });
+	}
+	Ok(entries
+		.into_iter()
+		.filter(|entry| {
+			entry.credential == omp_catalog::CredentialSelection::Auto || supported(entry)
+		})
+		.collect())
+}
+
+/// Whether resolved entries form an explicit runtime chain: at least one
+/// entry carries a credential constraint. Unpinned chains keep the legacy
+/// first-match behavior and produce no call chain.
+pub fn chain_is_explicit(entries: &[SelectedModel]) -> bool {
+	entries
+		.iter()
+		.any(|entry| entry.credential != omp_catalog::CredentialSelection::Auto)
+}
+
+/// Projects resolved catalog selections into ordered AI call entries,
+/// preserving credential constraints and effort annotations.
+pub fn call_entries(entries: &[SelectedModel]) -> Vec<omp_ai::CallEntry> {
+	entries
+		.iter()
+		.map(|selected| omp_ai::CallEntry {
+			provider:   selected.provider.clone(),
+			model:      selected.model.clone(),
+			upstream:   selected.upstream.clone(),
+			thinking:   selected.thinking.clone(),
+			credential: selected.credential,
+		})
+		.collect()
+}
+
 fn configured_roles(settings: &ModelSettings) -> Result<Vec<ModelRole>, SelectionError> {
 	let mut roles = settings
 		.roles

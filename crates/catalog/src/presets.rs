@@ -22,6 +22,7 @@ use omp_core::Str;
 
 use crate::{
 	ThinkingEffort,
+	selection::selector_chain_valid,
 	settings::{AI_DEFAULT_THINKING, AI_MODEL_ROLES},
 };
 
@@ -321,7 +322,10 @@ fn check_preset(preset: &Value) -> Result<(), PresetFault> {
 		if role.trim().is_empty() || roles.iter().take(index).any(|(other, _)| other == role) {
 			return Err(PresetFault::Role);
 		}
-		if !selector.as_str().is_some_and(stays_a_string) {
+		if !selector
+			.as_str()
+			.is_some_and(|text| stays_a_string(text) && selector_chain_valid(text))
+		{
 			return Err(PresetFault::Selector);
 		}
 	}
@@ -338,7 +342,7 @@ fn check_preset(preset: &Value) -> Result<(), PresetFault> {
 /// Whether `text` is non-empty and stays a string through the console's
 /// kv-leaf inference, which reads `true`, `false`, integers and floats as
 /// non-strings.
-fn stays_a_string(text: &str) -> bool {
+pub(crate) fn stays_a_string(text: &str) -> bool {
 	!text.trim().is_empty()
 		&& text != "true"
 		&& text != "false"

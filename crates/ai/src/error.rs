@@ -434,6 +434,19 @@ pub enum CredentialFailure {
 	/// names the login that replaces it (ADR 0078 S4, Decision 3).
 	#[error("the credential refresh outcome is unknown")]
 	RefreshOutcomeUnknown,
+	/// Every stored credential of the kind an explicit chain entry requires is
+	/// administratively disabled.
+	#[error("every credential of the required kind is disabled")]
+	DisabledCredential,
+	/// An invocation `--api-key` conflicts with an OAuth-pinned chain entry;
+	/// the pin is never overridden by the invocation credential.
+	#[error("the invocation API key cannot serve an OAuth-pinned entry")]
+	InvocationConflict,
+	/// A renewable credential's refresh failed transiently (token endpoint,
+	/// network, or coordination), so the entry may be skipped without
+	/// disabling the account.
+	#[error("the credential refresh is temporarily unavailable")]
+	RefreshUnavailable,
 	/// The credential source failed without a more specific reason (a stored
 	/// row that cannot be decrypted or read, or an external source error).
 	#[error("the credential source failed")]
@@ -456,6 +469,9 @@ impl CredentialFailure {
 			| Self::NotRenewable
 			| Self::RefreshFailed
 			| Self::RefreshOutcomeUnknown
+			| Self::RefreshUnavailable
+			| Self::DisabledCredential
+			| Self::InvocationConflict
 			| Self::SourceFailed => ErrorKind::Authentication,
 		}
 	}
@@ -471,6 +487,68 @@ fn credential_message(reason: &CredentialFailure, provider: &impl Display) -> St
 			 {provider}"
 		),
 		other => other.to_string(),
+	}
+}
+
+/// Why an explicit credential-pinned chain entry could not be served and may
+/// be skipped to the next entry (ADR 0077 PRV-04).
+///
+/// The snake-case variant name is the stable diagnostic code. These reasons
+/// are entry-local: they never imply account rotation within an entry, a
+/// grant resend, or a config rewrite.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum EntrySkipReason {
+	/// No credential of the required kind exists for the entry.
+	Missing,
+	/// Every credential of the required kind is disabled.
+	Disabled,
+	/// The credential expired and cannot be renewed.
+	Expired,
+	/// The provider/kind combination is unsupported by the catalog.
+	UnsupportedKind,
+	/// A session account pin conflicts with this entry.
+	PinConflict,
+	/// An invocation API key conflicts with an OAuth-pinned entry.
+	InvocationConflict,
+	/// Rate limiting survived the bounded same-entry retry policy.
+	RateLimited,
+	/// Hard quota exhaustion (e.g. `insufficient_quota`).
+	QuotaExhausted,
+	/// A transient refresh failure; the account is not disabled.
+	RefreshUnavailable,
+	/// The credential was terminally rejected (e.g. `invalid_grant`).
+	TerminalCredentialRejected,
+}
+
+/// Classifies a dispatch error as an explicit-entry skip reason, or `None`
+/// when the error must end the walk (committed output, unknown refresh
+/// outcome, storage failure, cancellation, and every untyped failure).
+pub fn entry_skip_reason(error: &Error) -> Option<EntrySkipReason> {
+	use EntrySkipReason as Skip;
+	match error.kind {
+		ErrorKind::QuotaExhausted => Some(Skip::QuotaExhausted),
+		ErrorKind::RateLimited => Some(Skip::RateLimited),
+		ErrorKind::AccountDisabled => match error.detail_ref() {
+			Some(ErrorDetail::AccountPin { .. }) => Some(Skip::PinConflict),
+			_ => Some(Skip::Disabled),
+		},
+		ErrorKind::Authentication => match error.detail_ref() {
+			Some(ErrorDetail::Credential { reason, .. }) => match reason {
+				CredentialFailure::NoSource | CredentialFailure::NoRotationCandidate => {
+					Some(Skip::Missing)
+				},
+				CredentialFailure::DisabledCredential => Some(Skip::Disabled),
+				CredentialFailure::Expired | CredentialFailure::NotRenewable => {
+					Some(Skip::Expired)
+				},
+				CredentialFailure::InvocationConflict => Some(Skip::InvocationConflict),
+				CredentialFailure::RefreshUnavailable => Some(Skip::RefreshUnavailable),
+				_ => None,
+			},
+			_ => None,
+		},
+		_ => None,
 	}
 }
 

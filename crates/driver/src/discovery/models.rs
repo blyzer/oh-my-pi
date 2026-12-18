@@ -1330,6 +1330,7 @@ pub async fn authenticate_probes_from_store(
 				account:     Some(account.account_id.clone()),
 				principal:   None,
 				valid_after: now,
+				credential: Default::default(),
 			};
 			let Ok(lease) = source.lease(need).await else {
 				continue;

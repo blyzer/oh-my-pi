@@ -801,6 +801,7 @@ async fn dispatch_preplanned(
 			plan.thinking_selection = fallback.thinking_selection.clone();
 			plan.decisions = fallback.decisions.clone();
 			plan.runtime_evidence = fallback.runtime_evidence.clone();
+			plan.credential = fallback.credential;
 			plan.wire_target = fallback.wire_target.clone();
 			plan.fallbacks = candidates[index..].into();
 			layered.payload.execution = Some(Arc::new(plan.clone()));
@@ -844,9 +845,9 @@ async fn dispatch_preplanned(
 			Err(mut error) => {
 				attribute_error(&mut error, &plan.provider, &plan.route, &layered.payload.id);
 				let has_next = index < candidates.len();
-				let credential_distinct = candidates
-					.get(index)
-					.is_some_and(|candidate| candidate.provider != plan.provider);
+				let credential_distinct = candidates.get(index).is_some_and(|candidate| {
+					candidate.provider != plan.provider || candidate.credential != plan.credential
+				});
 				let context_promotion = !error.committed
 					&& error.kind == ErrorKind::ContextOverflow
 					&& plan.model.as_ref().is_some_and(|model| {
@@ -861,7 +862,14 @@ async fn dispatch_preplanned(
 							)
 							.is_some_and(|(target, next)| target == next)
 					});
-				if context_promotion || fallback_is_safe(&error, has_next, credential_distinct) {
+				let entry_skip = plan.explicit_chain
+					&& crate::error::entry_skip_reason(&error).is_some()
+					&& !error.committed
+					&& entry_receipt_safe(&error, credential_distinct);
+				if context_promotion
+					|| fallback_is_safe(&error, has_next, credential_distinct)
+					|| entry_skip
+				{
 					layered.context.merge_receipt(error.receipt());
 					hide_attempts_since(&layered.context, attempt_start);
 					let next = candidates.get(index);
@@ -909,6 +917,19 @@ fn fallback_is_safe(error: &Error, has_next: bool, credential_distinct: bool) ->
 	if !has_next || error.committed || error.action != RetryAction::ReselectRoute {
 		return false;
 	}
+	if error.receipt().attempts.is_empty() {
+		return error.phase == ErrorPhase::Admission
+			|| (error.phase == ErrorPhase::Authentication && credential_distinct);
+	}
+	error.receipt().attempts.last().is_some_and(|attempt| {
+		attempt.outcome != AttemptOutcome::FailedCommitted
+			&& attempt.body.retry_decision == RetryDecision::Allow
+	})
+}
+
+/// Receipt-level safety gate for explicit-entry skips: identical to the
+/// fallback safety tail, but reached only for typed [`EntrySkipReason`]s.
+fn entry_receipt_safe(error: &Error, credential_distinct: bool) -> bool {
 	if error.receipt().attempts.is_empty() {
 		return error.phase == ErrorPhase::Admission
 			|| (error.phase == ErrorPhase::Authentication && credential_distinct);
@@ -1369,10 +1390,13 @@ mod tests {
 				capabilities:     Arc::from([]),
 			},
 			wire_target: None,
+			credential: omp_catalog::CredentialSelection::Auto,
+			explicit_chain: false,
 		};
 		let call = Call {
 			id:             RequestId::from("auth-bypass"),
 			target:         Target::ProviderService(provider.id),
+			chain:          std::sync::Arc::from([]),
 			deadline:       None,
 			budget:         budget.clone(),
 			session:        None,

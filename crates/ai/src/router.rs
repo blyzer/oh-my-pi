@@ -16,8 +16,8 @@ use crate::{
 	answer::Answer,
 	body::Replayability,
 	call::{
-		Call, ContentPart, MediaInput, NativePayload, OperationCall, Role, Setting, Target,
-		ToolResultContent,
+		Call, CallEntry, ContentPart, MediaInput, NativePayload, OperationCall, Role, Setting,
+		Target, ToolResultContent,
 	},
 	catalog::{
 		Availability, CodecId, ModelKey, OperationBits, OperationKind, PolicyModel, PriceUnit,
@@ -99,6 +99,9 @@ pub struct RouteSelection {
 	/// Ordered normalized models the caller explicitly permits after the primary
 	/// fails planning.
 	pub fallback_models: Arc<[ModelKey]>,
+	/// Ordered explicit chain entries, including credential constraints. Empty
+	/// keeps configured retry-chain fallback behavior.
+	pub entries:         Arc<[CallEntry]>,
 }
 
 impl RouteSelection {
@@ -142,6 +145,9 @@ pub struct PlanRequest {
 	/// Final configured thinking ceiling applied equally to primary and fallback
 	/// candidates.
 	pub thinking_ceiling: Option<ThinkingEffort>,
+	/// Ordered explicit chain entries; when non-empty they replace the
+	/// configured retry-chain fallback walk and carry credential constraints.
+	pub entries:          Arc<[CallEntry]>,
 }
 
 /// Immutable capability-first router over one immutable registry.
@@ -246,48 +252,102 @@ impl Router {
 				self.plan_management(call, &definition.provider, Some(route), now)
 			},
 			Target::Model(model) | Target::Provider { model, .. } | Target::Route { model, .. } => {
-				let spec = self
-					.registry
-					.catalog()
-					.model(model)
-					.ok_or_else(|| target_not_found(&call.target))?;
-				let mut candidates = self.model_candidates(spec, Some(&call.target));
-				let primary_provider = candidates
-					.first()
-					.map(|candidate| candidate.provider.clone());
-				let max_fallbacks =
-					usize::try_from(call.budget.max_attempts.saturating_sub(1)).unwrap_or(usize::MAX);
-				let fallback_models = if self.settings.retry.model_fallback {
-					self.settings.retry.fallback_walk(
-						model,
-						primary_provider.as_deref(),
-						max_fallbacks,
-						|candidate| {
-							self.registry.catalog().model(candidate).and_then(|spec| {
-								spec.routes.iter().find_map(|route_id| {
-									let route = self.registry.catalog().route(route_id)?;
-									model_identity_allowed(
-										&self.settings.model,
-										route.provider.as_str(),
-										spec.key.as_str(),
-									)
-									.then(|| route.provider.clone())
-								})
-							})
-						},
-					)
+				// An explicit credential-pinned chain replaces the configured
+				// retry-chain walk; `ai_retry_model_fallback=false` keeps only
+				// the primary entry so no entry advancement can occur.
+				let entries: Arc<[CallEntry]> = if call.chain.is_empty() {
+					Arc::from([])
+				} else if self.settings.retry.model_fallback {
+					call.chain.clone()
 				} else {
-					Vec::new()
+					Arc::from(&call.chain[..1])
 				};
-				for fallback in &fallback_models {
-					if let Some(spec) = self.registry.catalog().model(fallback) {
-						candidates.extend(self.model_candidates(spec, None));
+				let mut candidates = Vec::new();
+				let mut fallback_models: Vec<ModelKey> = Vec::new();
+				if entries.is_empty() {
+					let spec = self
+						.registry
+						.catalog()
+						.model(model)
+						.ok_or_else(|| target_not_found(&call.target))?;
+					candidates = self.model_candidates(spec, Some(&call.target));
+					let primary_provider =
+						candidates.first().map(|candidate| candidate.provider.clone());
+					let max_fallbacks = usize::try_from(
+						call.budget.max_attempts.saturating_sub(1),
+					)
+					.unwrap_or(usize::MAX);
+					if self.settings.retry.model_fallback {
+						fallback_models = self.settings.retry.fallback_walk(
+							model,
+							primary_provider.as_deref(),
+							max_fallbacks,
+							|candidate| {
+								self.registry.catalog().model(candidate).and_then(|spec| {
+									spec.routes.iter().find_map(|route_id| {
+										let route = self.registry.catalog().route(route_id)?;
+										model_identity_allowed(
+											&self.settings.model,
+											route.provider.as_str(),
+											spec.key.as_str(),
+										)
+										.then(|| route.provider.clone())
+									})
+								})
+							},
+						);
+					}
+					for fallback in &fallback_models {
+						if let Some(spec) = self.registry.catalog().model(fallback) {
+							candidates.extend(self.model_candidates(spec, None));
+						}
+					}
+				} else {
+					// Route-pinned targets cannot express an ordered chain;
+					// reject rather than silently drop the constraint.
+					if matches!(call.target, Target::Route { .. }) {
+						return Err(Error::planning(
+							ErrorKind::InvalidRequest,
+							ErrorDetail::target(sf!(
+								"credential-chain-target-route-pin-unsupported"
+							)),
+							Default::default(),
+						));
+					}
+					let primary = &entries[0];
+					let consistent = match &call.target {
+						Target::Model(target) => &primary.model == target,
+						Target::Provider { provider, model: target } => {
+							&primary.model == target && &primary.provider == provider
+						},
+						_ => false,
+					};
+					if !consistent {
+						return Err(Error::planning(
+							ErrorKind::InvalidRequest,
+							ErrorDetail::target(sf!("credential-chain-primary-target-mismatch")),
+							Default::default(),
+						));
+					}
+					for (index, entry) in entries.iter().enumerate() {
+						let Some(spec) = self.registry.catalog().model(&entry.model) else {
+							continue;
+						};
+						let entry_target = Target::Provider {
+							provider: entry.provider.clone(),
+							model:    entry.model.clone(),
+						};
+						candidates.extend(self.model_candidates(spec, Some(&entry_target)));
+						if index > 0 && !fallback_models.contains(&entry.model) {
+							fallback_models.push(entry.model.clone());
+						}
 					}
 				}
 				let request = PlanRequest {
 					selection:        RouteSelection {
 						target:          call.target.clone(),
 						fallback_models: fallback_models.into(),
+						entries:         entries.clone(),
 					},
 					operation:        call.operation.kind(),
 					candidates:       candidates.into(),
@@ -300,6 +360,7 @@ impl Router {
 					declared_models:  Arc::from([]),
 					affinity_route:   None,
 					thinking_ceiling: Some(self.settings.model.thinking_ceiling),
+					entries:          entries,
 				};
 				self.plan(&request, &self.runtime_view(now), now)
 			},
@@ -466,6 +527,7 @@ impl Router {
 				policy_model:       None,
 				wire_target:        None,
 				runtime_evidence:   runtime,
+				credential:         omp_catalog::CredentialSelection::Auto,
 			})
 			.collect::<Vec<_>>();
 		Ok(ExecutionPlan {
@@ -491,6 +553,8 @@ impl Router {
 			)?,
 			budget: call.budget.clone(),
 			runtime_evidence: runtime,
+			credential: omp_catalog::CredentialSelection::Auto,
+			explicit_chain: false,
 			wire_target: None,
 		})
 	}
@@ -507,6 +571,9 @@ impl Router {
 		runtime: &HashMap<RouteId, RuntimeRouteEvidence>,
 		now: Instant,
 	) -> Result<ExecutionPlan, Error> {
+		if !request.entries.is_empty() {
+			return self.plan_entries(request, runtime, now);
+		}
 		let Some(primary) = request.selection.primary_model() else {
 			return Err(Error::planning(
 				ErrorKind::InvalidRequest,
@@ -629,10 +696,10 @@ impl Router {
 			}
 			return Err(last_error.unwrap_or_else(|| target_not_found(&request.selection.target)));
 		}
-		let selected = self.resolved_candidate(request, &eligible[0])?;
+		let selected = self.resolved_candidate(request, &eligible[0], None)?;
 		let fallbacks = eligible[1..]
 			.iter()
-			.map(|candidate| self.resolved_candidate(request, candidate))
+			.map(|candidate| self.resolved_candidate(request, candidate, None))
 			.collect::<Result<Vec<_>, _>>()?;
 		let replay = plan_replay(&request.replay, &request.budget)?;
 		Ok(ExecutionPlan {
@@ -655,7 +722,125 @@ impl Router {
 			replay,
 			budget: request.budget.clone(),
 			runtime_evidence: selected.runtime_evidence,
+			credential: omp_catalog::CredentialSelection::Auto,
+			explicit_chain: false,
 			wire_target: selected.wire_target,
+		})
+	}
+
+	/// Plans an explicit ordered chain (ADR 0077 PRV-04).
+	///
+	/// Entries are evaluated in chain order and each entry's route candidates
+	/// are ranked only within that entry, so explicit order — including
+	/// same-model entries that differ only in credential constraint — is
+	/// preserved. The configured retry-chain walk, context promotion, and
+	/// revert policy do not apply: the chain itself is the authorization.
+	fn plan_entries(
+		&self,
+		request: &PlanRequest,
+		runtime: &HashMap<RouteId, RuntimeRouteEvidence>,
+		now: Instant,
+	) -> Result<ExecutionPlan, Error> {
+		let entries = &request.entries;
+		let primary_entry = &entries[0];
+		let explicit: Vec<ModelKey> =
+			entries[1..].iter().map(|entry| entry.model.clone()).collect();
+		let authorized_scope = FallbackScope {
+			primary:  Some(primary_entry.model.clone()),
+			explicit: explicit.into(),
+		};
+		let mut last_error = None;
+		let mut eligible: Vec<(usize, EvaluatedCandidate)> = Vec::new();
+		for (index, entry) in entries.iter().enumerate() {
+			let mut group = Vec::new();
+			for candidate in request.candidates.iter().filter(|candidate| {
+				candidate.provider == entry.provider && candidate.model == entry.model
+			}) {
+				if entry.model != primary_entry.model
+					&& anthropic_thinking_binds_model(
+						request.operation_call.as_ref(),
+						&candidate.provider,
+						&candidate.wire_target.codec,
+					)
+				{
+					continue;
+				}
+				match self.evaluate_candidate(request, candidate, runtime) {
+					Ok(evaluated) => group.push(evaluated),
+					Err(error) => last_error = Some(prefer_error(last_error, error)),
+				}
+			}
+			group.sort_by(|left, right| compare_evaluated(left, right, &self.settings.model));
+			let inside_reserve = index == 0
+				&& self.settings.retry.usage_aware_fallback
+				&& !group.is_empty()
+				&& group.iter().all(|candidate| {
+					candidate.runtime.quota_millionths > 0
+						&& candidate.runtime.quota_millionths
+							<= u32::from(self.settings.retry.usage_reserve_pct) * 10_000
+				});
+			if inside_reserve {
+				match self.settings.retry.usage_reserve_policy {
+					UsageReservePolicy::Confirm => {},
+					UsageReservePolicy::Auto => continue,
+					UsageReservePolicy::FailClosed => {
+						return Err(capability_error(
+							ErrorKind::QuotaExhausted,
+							request.operation,
+							"configured-usage-reserve-reached",
+						));
+					},
+				}
+			}
+			eligible.extend(group.into_iter().map(|evaluated| (index, evaluated)));
+		}
+		if eligible.is_empty() {
+			if request
+				.declared_models
+				.iter()
+				.any(|model| model == &primary_entry.model)
+			{
+				return Err(Error::planning(
+					ErrorKind::RouteUnavailable,
+					ErrorDetail::target(sf!("configured-model-route-unavailable")),
+					ExecutionReceipt::default(),
+				));
+			}
+			return Err(last_error.unwrap_or_else(|| target_not_found(&request.selection.target)));
+		}
+		let mut iter = eligible.into_iter();
+		let (primary_index, selected_candidate) = iter.next().expect("eligible is non-empty");
+		let selected =
+			self.resolved_candidate(request, &selected_candidate, Some(&entries[primary_index]))?;
+		let fallbacks = iter
+			.map(|(index, candidate)| {
+				self.resolved_candidate(request, &candidate, Some(&entries[index]))
+			})
+			.collect::<Result<Vec<_>, _>>()?;
+		let replay = plan_replay(&request.replay, &request.budget)?;
+		Ok(ExecutionPlan {
+			planned_at: time::SystemTime::now(),
+			catalog_revision: self.registry.catalog_revision().to_owned(),
+			registry_generation: self.registry.generation(),
+			expires_at: now.checked_add(self.plan_ttl).unwrap_or(now),
+			operation: request.operation,
+			model: selected.model.clone(),
+			provider: selected.provider.clone(),
+			route: selected.route.clone(),
+			codec: selected.codec,
+			policy_model: selected.policy_model.clone(),
+			wire_policy: selected.wire_policy.clone(),
+			thinking_policy: selected.thinking_policy.clone(),
+			thinking_selection: selected.thinking_selection.clone(),
+			decisions: selected.decisions.clone(),
+			fallback_scope: authorized_scope,
+			fallbacks: fallbacks.into(),
+			replay,
+			budget: request.budget.clone(),
+			runtime_evidence: selected.runtime_evidence.clone(),
+			credential: entries[primary_index].credential,
+			explicit_chain: true,
+			wire_target: selected.wire_target.clone(),
 		})
 	}
 
@@ -663,6 +848,7 @@ impl Router {
 		&self,
 		request: &PlanRequest,
 		candidate: &EvaluatedCandidate,
+		entry: Option<&CallEntry>,
 	) -> Result<PlannedFallback, Error> {
 		let wire_policy = self
 			.registry
@@ -695,9 +881,17 @@ impl Router {
 		if let Some(policy) = &mut thinking_policy {
 			self.settings.model.apply_thinking_policy(policy);
 		}
-		let requested_effort =
-			chat_thinking_effort(request.operation_call.as_ref(), thinking_policy.as_ref())?
-				.or(Some(self.settings.model.default_thinking));
+		// An explicit chain entry's own effort annotation outranks the call's
+		// negotiated effort; entries without one share the call's effort.
+		let entry_effort = entry.and_then(|entry| {
+			entry
+				.thinking
+				.as_ref()
+				.and_then(|thinking| thinking.as_str().parse::<ThinkingEffort>().ok())
+		});
+		let requested_effort = entry_effort
+			.or(chat_thinking_effort(request.operation_call.as_ref(), thinking_policy.as_ref())?)
+			.or(Some(self.settings.model.default_thinking));
 		let requested_effort = thinking_policy.as_ref().and_then(|policy| {
 			clamp_thinking_effort(policy, requested_effort, request.thinking_ceiling)
 		});
@@ -737,6 +931,8 @@ impl Router {
 			policy_model: Some(candidate.candidate.policy_model.clone()),
 			wire_target: Some(wire_target),
 			runtime_evidence: candidate.runtime.clone(),
+			credential: entry
+				.map_or(omp_catalog::CredentialSelection::Auto, |entry| entry.credential),
 		})
 	}
 

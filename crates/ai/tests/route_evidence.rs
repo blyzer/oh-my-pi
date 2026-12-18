@@ -91,6 +91,7 @@ impl Harness {
 				session:        None,
 				debug_session:  None,
 				response_hooks: Default::default(),
+				chain:          std::sync::Arc::from([]),
 			};
 			let Ok(planned) =
 				Client::new(registry.service(), router.clone(), meta.clone()).plan(&request)

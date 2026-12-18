@@ -887,6 +887,7 @@ async fn lease_stored(
 		account: Some(AccountId::from(account)),
 		principal: None,
 		valid_after: std::time::SystemTime::now(),
+		credential: Default::default(),
 	})
 	.await
 }

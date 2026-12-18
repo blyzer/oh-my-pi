@@ -19,6 +19,30 @@ use crate::{
 	RouteId, settings::FallbackChains,
 };
 
+/// Credential-kind constraint carried by a reserved `@oauth`/`@api-key`
+/// selector suffix. `Auto` is the compatibility default: no constraint.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CredentialSelection {
+	/// No credential constraint; the lease's ordinary source order applies.
+	#[default]
+	Auto,
+	/// Only stored renewable OAuth credentials may serve the entry.
+	OAuth,
+	/// Only API-key material (invocation, environment, stored key) may serve it.
+	ApiKey,
+}
+
+impl CredentialSelection {
+	/// The reserved selector suffix spelling, when constrained.
+	pub fn suffix(self) -> Option<&'static str> {
+		match self {
+			Self::Auto => None,
+			Self::OAuth => Some("oauth"),
+			Self::ApiKey => Some("api-key"),
+		}
+	}
+}
+
 /// A configured or built-in role that expands to an ordered selector chain.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelRole {
@@ -106,20 +130,31 @@ pub fn role_assignment_selector(
 	if !is_thinking_level(thinking) || parsed.route.is_some() {
 		return Err(SelectionError::Invalid { selector: Str::new(selector) });
 	}
-	let mut formatted = String::with_capacity(
-		parsed.model.len()
-			+ thinking.len()
-			+ parsed
-				.upstream
-				.as_ref()
-				.map_or(1, |upstream| upstream.len().saturating_add(2)),
-	);
-	formatted.push_str(&parsed.model);
-	formatted.push(':');
-	formatted.push_str(thinking);
-	if let Some(upstream) = parsed.upstream {
+	let mut formatted = String::new();
+	if let Some(credential) = parsed.credential.suffix() {
+		// Canonical pinned form puts the effort after the credential suffix:
+		// `provider/model@oauth:high`.
+		formatted.push_str(&parsed.model);
 		formatted.push('@');
-		formatted.push_str(&upstream);
+		formatted.push_str(credential);
+		formatted.push(':');
+		formatted.push_str(thinking);
+	} else {
+		formatted.reserve(
+			parsed.model.len()
+				+ thinking.len()
+				+ parsed
+					.upstream
+					.as_ref()
+					.map_or(1, |upstream| upstream.len().saturating_add(2)),
+		);
+		formatted.push_str(&parsed.model);
+		formatted.push(':');
+		formatted.push_str(thinking);
+		if let Some(upstream) = parsed.upstream {
+			formatted.push('@');
+			formatted.push_str(&upstream);
+		}
 	}
 	Ok(formatted.into())
 }
@@ -181,28 +216,32 @@ pub const BUILTIN_ROLE_IDS: &[&str] = &[
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedSelector {
 	/// Model spelling before annotations.
-	pub model:    Str,
+	pub model:      Str,
 	/// Optional upstream provider/routing target.
-	pub upstream: Option<Str>,
+	pub upstream:   Option<Str>,
 	/// Optional thinking level.
-	pub thinking: Option<Str>,
+	pub thinking:   Option<Str>,
 	/// Optional explicit route identifier.
-	pub route:    Option<RouteId>,
+	pub route:      Option<RouteId>,
+	/// Credential-kind constraint from a reserved `@oauth`/`@api-key` suffix.
+	pub credential: CredentialSelection,
 }
 
 /// Exact catalog identity with annotations retained for the request planner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectedModel {
 	/// Provider owning the selected route.
-	pub provider: ProviderId,
+	pub provider:   ProviderId,
 	/// Canonical normalized model key.
-	pub model:    ModelKey,
+	pub model:      ModelKey,
 	/// Requested upstream routing annotation.
-	pub upstream: Option<Str>,
+	pub upstream:   Option<Str>,
 	/// Requested thinking level.
-	pub thinking: Option<Str>,
+	pub thinking:   Option<Str>,
 	/// Route requested by the selector, if any.
-	pub route:    Option<RouteId>,
+	pub route:      Option<RouteId>,
+	/// Credential-kind constraint carried by the selector, if any.
+	pub credential: CredentialSelection,
 }
 
 /// Why an ordered selector candidate exists.
@@ -372,7 +411,8 @@ pub fn parse_selector(input: &str) -> Result<ParsedSelector, SelectionError> {
 	if input.is_empty() {
 		return Err(SelectionError::Empty);
 	}
-	let (before_upstream, upstream) = split_upstream(input)?;
+	let (body, credential, pinned_effort) = split_credential(input)?;
+	let (before_upstream, upstream) = split_upstream(body)?;
 	let (model, suffix) = before_upstream
 		.rsplit_once(':')
 		.unwrap_or((before_upstream, ""));
@@ -380,14 +420,23 @@ pub fn parse_selector(input: &str) -> Result<ParsedSelector, SelectionError> {
 		return Err(SelectionError::Invalid { selector: Str::new(input) });
 	}
 	let mut parsed =
-		ParsedSelector { model: Str::new(model), upstream, thinking: None, route: None };
+		ParsedSelector { model: Str::new(model), upstream, thinking: None, route: None, credential };
 	if !suffix.is_empty() {
 		if is_thinking_level(suffix) {
+			// A pinned entry carries its effort after the credential suffix;
+			// a second effort annotation is a malformed form, not a merge.
+			if credential != CredentialSelection::Auto && pinned_effort.is_some() {
+				return Err(SelectionError::Invalid { selector: Str::new(input) });
+			}
 			parsed.thinking = Some(Str::new(suffix));
 		} else if suffix
 			.chars()
 			.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 		{
+			// Route identifiers and credential pins are mutually exclusive.
+			if credential != CredentialSelection::Auto {
+				return Err(SelectionError::Invalid { selector: Str::new(input) });
+			}
 			parsed.route = Some(RouteId::new(suffix));
 		} else {
 			return Err(SelectionError::Invalid { selector: Str::new(input) });
@@ -395,7 +444,77 @@ pub fn parse_selector(input: &str) -> Result<ParsedSelector, SelectionError> {
 	} else if before_upstream.ends_with(':') {
 		return Err(SelectionError::Invalid { selector: Str::new(input) });
 	}
+	if let Some(effort) = pinned_effort {
+		parsed.thinking = Some(Str::new(effort));
+	}
 	Ok(parsed)
+}
+
+/// Splits a reserved trailing `@oauth`/`@api-key` credential suffix before
+/// legacy upstream parsing. The reserved tail owns an optional `:<effort>`;
+/// a malformed reserved effort is an error, never an upstream name. Leading
+/// `@upstream/model` and `@role` forms are untouched, so a legacy upstream
+/// literally named `oauth` remains expressible as `@oauth/model`.
+fn split_credential(
+	input: &str,
+) -> Result<(&str, CredentialSelection, Option<&str>), SelectionError> {
+	if input.starts_with('@') {
+		return Ok((input, CredentialSelection::Auto, None));
+	}
+	let Some((before, tail)) = input.rsplit_once('@') else {
+		return Ok((input, CredentialSelection::Auto, None));
+	};
+	let (credential, effort) = if tail == "oauth" || tail == "api-key" {
+		(
+			if tail == "oauth" {
+				CredentialSelection::OAuth
+			} else {
+				CredentialSelection::ApiKey
+			},
+			None,
+		)
+	} else if let Some(effort) = tail.strip_prefix("oauth:") {
+		if !is_thinking_level(effort) {
+			return Err(SelectionError::Invalid { selector: Str::new(input) });
+		}
+		(CredentialSelection::OAuth, Some(effort))
+	} else if let Some(effort) = tail.strip_prefix("api-key:") {
+		if !is_thinking_level(effort) {
+			return Err(SelectionError::Invalid { selector: Str::new(input) });
+		}
+		(CredentialSelection::ApiKey, Some(effort))
+	} else {
+		return Ok((input, CredentialSelection::Auto, None));
+	};
+	// A second `@` means a repeated pin or a mixed upstream+credential form;
+	// both are rejected rather than silently discarding an annotation.
+	if before.is_empty() || before.contains('@') {
+		return Err(SelectionError::Invalid { selector: Str::new(input) });
+	}
+	Ok((before, credential, effort))
+}
+
+/// Syntax-only validation for one comma-separated selector chain: every
+/// element is `*`, a role reference, or a parseable concrete selector. Role
+/// and preset validation share this; it never resolves accounts, catalog
+/// entries, or credential availability.
+pub fn selector_chain_valid(selector: &str) -> bool {
+	let elements = selector
+		.split(',')
+		.map(str::trim)
+		.filter(|element| !element.is_empty())
+		.collect::<Vec<_>>();
+	!elements.is_empty()
+		&& elements.iter().all(|element| {
+			if *element == "*" {
+				return true;
+			}
+			match role_reference(element) {
+				Ok(Some(_)) => true,
+				Ok(None) => parse_selector(element).is_ok(),
+				Err(_) => false,
+			}
+		})
 }
 
 fn split_upstream(input: &str) -> Result<(&str, Option<Str>), SelectionError> {
@@ -595,6 +714,7 @@ fn with_annotations(mut selected: SelectedModel, parsed: ParsedSelector) -> Sele
 	selected.thinking = parsed.thinking;
 	selected.upstream = parsed.upstream;
 	selected.route = parsed.route;
+	selected.credential = parsed.credential;
 	selected
 }
 
@@ -654,6 +774,7 @@ fn choose(
 			upstream,
 			thinking: None,
 			route: route.map(ToOwned::to_owned),
+			credential: CredentialSelection::Auto,
 		},
 		original,
 	)
@@ -709,6 +830,7 @@ fn choose_candidates(
 		upstream: parsed.upstream,
 		thinking: parsed.thinking,
 		route: parsed.route,
+		credential: parsed.credential,
 	})
 }
 
@@ -790,7 +912,13 @@ pub fn pick_default(
 		candidates,
 		routes,
 		mru,
-		ParsedSelector { model: Str::default(), upstream: None, thinking: None, route: None },
+		ParsedSelector {
+			model:      Str::default(),
+			upstream:   None,
+			thinking:   None,
+			route:      None,
+			credential: CredentialSelection::Auto,
+		},
 		"default",
 	)
 	.ok()
@@ -828,7 +956,13 @@ pub fn find_smol(
 		candidates,
 		routes,
 		mru,
-		ParsedSelector { model: Str::default(), upstream: None, thinking: None, route: None },
+		ParsedSelector {
+			model:      Str::default(),
+			upstream:   None,
+			thinking:   None,
+			route:      None,
+			credential: CredentialSelection::Auto,
+		},
 		"smol",
 	)
 	.ok()
@@ -858,7 +992,13 @@ pub fn find_slow(
 		candidates,
 		routes,
 		mru,
-		ParsedSelector { model: Str::default(), upstream: None, thinking: None, route: None },
+		ParsedSelector {
+			model:      Str::default(),
+			upstream:   None,
+			thinking:   None,
+			route:      None,
+			credential: CredentialSelection::Auto,
+		},
 		"slow",
 	)
 	.ok()
@@ -895,7 +1035,13 @@ pub fn find_designer(
 		candidates,
 		routes,
 		mru,
-		ParsedSelector { model: Str::default(), upstream: None, thinking: None, route: None },
+		ParsedSelector {
+			model:      Str::default(),
+			upstream:   None,
+			thinking:   None,
+			route:      None,
+			credential: CredentialSelection::Auto,
+		},
 		"designer",
 	)
 	.ok()
@@ -1542,5 +1688,122 @@ mod tests {
 			assert_eq!(selected.model, selected_model.key);
 		}
 		assert_eq!(roles.iter().find(|role| role.id == "tiny"), Some(&unavailable_tiny));
+	}
+	#[test]
+	fn credential_suffix_precedes_effort_parsing() {
+		let parsed = parse_selector("anthropic/claude-opus-5-5@oauth:high").expect("pinned");
+		assert_eq!(parsed.model.as_str(), "anthropic/claude-opus-5-5");
+		assert_eq!(parsed.credential, CredentialSelection::OAuth);
+		assert_eq!(parsed.thinking.as_deref(), Some("high"));
+		assert_eq!(parsed.upstream, None);
+		assert_eq!(parsed.route, None);
+
+		let parsed = parse_selector("openai/gpt-5@api-key").expect("api-key pin");
+		assert_eq!(parsed.credential, CredentialSelection::ApiKey);
+		assert_eq!(parsed.thinking, None);
+
+		// Effort in the legacy pre-`@` position still parses and normalizes
+		// to the canonical pinned form.
+		let role = ModelRole::assignment("default", "anthropic/m@oauth:low", Some("high"))
+			.expect("role assignment");
+		assert_eq!(role.selectors[0].as_str(), "anthropic/m@oauth:high");
+	}
+
+	#[test]
+	fn legacy_upstream_and_role_syntax_is_unchanged() {
+		for (input, upstream, credential) in [
+			("gpt@openrouter", Some("openrouter"), CredentialSelection::Auto),
+			("gpt:high@openrouter", Some("openrouter"), CredentialSelection::Auto),
+			("@openrouter/gpt:low", Some("openrouter"), CredentialSelection::Auto),
+			("gpt@oauthx", Some("oauthx"), CredentialSelection::Auto),
+			("gpt@api-keyx", Some("api-keyx"), CredentialSelection::Auto),
+			// A legacy upstream literally named `oauth` keeps the leading form.
+			("@oauth/gpt", Some("oauth"), CredentialSelection::Auto),
+		] {
+			let parsed = parse_selector(input).expect(input);
+			assert_eq!(parsed.upstream.as_deref(), upstream, "{input}");
+			assert_eq!(parsed.credential, credential, "{input}");
+		}
+		// `@oauth` alone remains a role reference, not a credential pin.
+		assert!(matches!(role_reference("@oauth"), Ok(Some(_))));
+		assert!(selector_chain_valid("@default,@smol:high"));
+	}
+
+	#[test]
+	fn malformed_reserved_suffix_never_becomes_an_upstream() {
+		for invalid in [
+			"gpt@oauth:not-an-effort",
+			"gpt@api-key:bogus",
+			"gpt@oauth:",
+			"gpt@api-key:",
+			// Mixed upstream+credential and repeated pins are rejected.
+			"gpt@openrouter@oauth",
+			"gpt@oauth@api-key",
+			// Route identifiers and credential pins are mutually exclusive.
+			"gpt:west@oauth",
+			"gpt@oauth:high@api-key",
+			// Double effort annotations are malformed.
+			"gpt:low@oauth:high",
+		] {
+			assert!(parse_selector(invalid).is_err(), "{invalid}");
+			assert!(!selector_chain_valid(invalid), "{invalid}");
+		}
+	}
+
+	#[test]
+	fn same_model_different_credentials_survive_candidate_deduplication() {
+		let catalog = Catalog::embedded();
+		let selectors =
+			[Str::new_static("anthropic/claude-opus-5-5@oauth,anthropic/claude-opus-5-5@api-key")];
+		let plan = candidate_plan(
+			catalog.models(),
+			catalog.routes(),
+			catalog.aliases(),
+			&[],
+			&Default::default(),
+			&selectors,
+			None,
+		)
+		.expect("plan");
+		let credentials = plan
+			.iter()
+			.filter_map(|candidate| candidate.selected.as_ref())
+			.map(|selected| selected.credential)
+			.collect::<Vec<_>>();
+		assert!(
+			credentials.contains(&CredentialSelection::OAuth)
+				&& credentials.contains(&CredentialSelection::ApiKey),
+			"{credentials:?}"
+		);
+	}
+
+	#[test]
+	fn roles_and_presets_roundtrip_pinned_comma_chains() {
+		let role = ModelRole::assignment(
+			"default",
+			"anthropic/claude-opus-5-5@oauth:high, anthropic/claude-opus-5-5@api-key:high",
+			None,
+		)
+		.expect("pinned chain");
+		assert_eq!(role.selectors.as_ref(), [
+			Str::new_static("anthropic/claude-opus-5-5@oauth:high"),
+			Str::new_static("anthropic/claude-opus-5-5@api-key:high"),
+		]);
+		assert!(selector_chain_valid(role.selectors[0].as_str()));
+		// Thinking supplied separately lands after the credential suffix.
+		let role = ModelRole::assignment("task", "openai/gpt-5@api-key", Some("auto")).expect("task");
+		assert_eq!(role.selectors[0].as_str(), "openai/gpt-5@api-key:auto");
+	}
+
+	#[test]
+	fn preset_nonstring_leaf_guards_are_unchanged() {
+		// stays_a_string still rejects console-inferred non-strings; the chain
+		// validator only narrows syntax, not leaf typing.
+		for text in ["true", "false", "42", "3.14", "  "] {
+			assert!(!crate::presets::stays_a_string(text), "{text}");
+		}
+		assert!(!selector_chain_valid(""));
+		assert!(!selector_chain_valid(" , ,"));
+		assert!(selector_chain_valid("openai/gpt-5@api-key:high,@smol"));
 	}
 }

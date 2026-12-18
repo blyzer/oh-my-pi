@@ -99,6 +99,7 @@ async fn refresh() -> miette::Result<()> {
 				session:        None,
 				debug_session:  None,
 				response_hooks: Default::default(),
+				chain:          std::sync::Arc::from([]),
 			};
 			let mut cursor = None;
 			loop {

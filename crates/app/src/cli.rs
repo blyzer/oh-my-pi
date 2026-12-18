@@ -4027,6 +4027,7 @@ async fn infer(args: InferArgs) -> miette::Result<()> {
 		session:        None,
 		debug_session:  None,
 		response_hooks: Default::default(),
+		chain:          std::sync::Arc::from([]),
 	};
 	let mut client = Client::new(registry.service(), planner, meta);
 	let outcome = async {

@@ -455,6 +455,7 @@ impl InferenceRpc {
 				session: None,
 				debug_session: None,
 				response_hooks: self.response_hooks.clone(),
+				chain:          std::sync::Arc::from([]),
 			},
 		)
 	}
@@ -478,6 +479,7 @@ impl InferenceRpc {
 					.map(|session| Str::new(session.conversation.as_str())),
 				session,
 				response_hooks: self.response_hooks.clone(),
+				chain:          std::sync::Arc::from([]),
 			},
 		)
 		// The invocation key rides on the call so it reaches the wire whether

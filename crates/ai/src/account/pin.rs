@@ -153,7 +153,8 @@ impl PinFailure {
 			Eligibility::Eligible
 			| Eligibility::RotationForbidden
 			| Eligibility::PrincipalMismatch
-			| Eligibility::NotPinned => Self::Unselectable,
+			| Eligibility::NotPinned
+			| Eligibility::CredentialKindMismatch => Self::Unselectable,
 		}
 	}
 }

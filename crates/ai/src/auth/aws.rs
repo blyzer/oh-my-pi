@@ -2109,6 +2109,7 @@ mod tests {
 			account:     None,
 			principal:   None,
 			valid_after: SystemTime::UNIX_EPOCH,
+			credential: Default::default(),
 		}
 	}
 

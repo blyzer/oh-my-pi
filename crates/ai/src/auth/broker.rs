@@ -284,16 +284,20 @@ impl CredentialBroker {
 		let Some(plan) = self.plans.get(&need.spec) else {
 			return credential_ready(Err(CredentialError::InvalidSource));
 		};
-		let Some(selected) = [EngineKind::Stored, EngineKind::OAuth, EngineKind::Aws]
-			.into_iter()
-			.find(|kind| {
-				self.engine(*kind).is_some()
-					&& plan
-						.sources
-						.iter()
-						.any(|source| source == &BrokerSource::Engine(*kind))
-			})
-		else {
+		let engines: &[EngineKind] = match need.credential {
+			omp_catalog::CredentialSelection::OAuth => &[EngineKind::Stored, EngineKind::OAuth],
+			omp_catalog::CredentialSelection::ApiKey => &[EngineKind::Stored],
+			omp_catalog::CredentialSelection::Auto => {
+				&[EngineKind::Stored, EngineKind::OAuth, EngineKind::Aws]
+			},
+		};
+		let Some(selected) = engines.iter().copied().find(|kind| {
+			self.engine(*kind).is_some()
+				&& plan
+					.sources
+					.iter()
+					.any(|source| source == &BrokerSource::Engine(*kind))
+		}) else {
 			return credential_ready(Err(CredentialError::Unavailable));
 		};
 		let kind = plan.kind;
@@ -531,13 +535,24 @@ impl CredentialSource for CredentialBroker {
 		&self,
 		need: CredentialNeed,
 	) -> CredentialFuture<'_, Result<CredentialLease, CredentialError>> {
+		// An invocation `--api-key` satisfies `ApiKey`/`Auto` but conflicts
+		// with an OAuth pin rather than overriding it.
+		if need.credential == omp_catalog::CredentialSelection::OAuth
+			&& self.invocation_overrides(&need.spec)
+		{
+			return credential_ready(Err(CredentialError::InvocationConflict));
+		}
 		if let Some(lease) = self.invocation_lease(&need) {
 			return credential_ready(lease);
 		}
 		let Some(plan) = self.plans.get(&need.spec) else {
 			return credential_ready(Err(CredentialError::InvalidSource));
 		};
-		let mut sources = plan.sources.iter();
+		let credential = need.credential;
+		let mut sources = plan
+			.sources
+			.iter()
+			.filter(move |source| source_satisfies_pin(source, credential));
 		while let Some(source) = sources.next() {
 			let pending = match self.source_lease(source, &need, plan.kind) {
 				Either::Left(ready) => {
@@ -603,6 +618,30 @@ fn map_credential<'a, T: Send + 'a, U: Send + 'a>(
 	match future {
 		Either::Left(ready) => credential_ready(map(ready.into_inner())),
 		Either::Right(pending) => Either::Right(pending.map(map).boxed()),
+	}
+}
+
+/// Whether a compiled plan source may serve a credential-pinned need.
+///
+/// `OAuth` accepts only stored renewable OAuth material and the OAuth engine;
+/// environment keys, invocation keys, static bearer/session sources, ADC,
+/// AWS, and basic credentials are excluded. `ApiKey` accepts invocation,
+/// environment, ADC, and stored static secrets — never OAuth material. `Auto`
+/// keeps catalog source order unchanged.
+fn source_satisfies_pin(
+	source: &BrokerSource,
+	credential: omp_catalog::CredentialSelection,
+) -> bool {
+	use omp_catalog::CredentialSelection as Pin;
+	match credential {
+		Pin::Auto => true,
+		Pin::OAuth => matches!(source, BrokerSource::Engine(EngineKind::Stored | EngineKind::OAuth)),
+		Pin::ApiKey => match source {
+			BrokerSource::Environment(_) => true,
+			BrokerSource::BasicEnvironment { .. } => false,
+			BrokerSource::Engine(EngineKind::Stored | EngineKind::ApplicationDefault) => true,
+			BrokerSource::Engine(_) => false,
+		},
 	}
 }
 
@@ -1057,6 +1096,7 @@ mod tests {
 			account: Some(AccountId::from("selected-account")),
 			principal: Some(PrincipalId::from("selected-principal")),
 			valid_after: SystemTime::UNIX_EPOCH,
+			credential: Default::default(),
 		};
 
 		let lease = broker
@@ -1139,6 +1179,7 @@ mod tests {
 				account:     None,
 				principal:   None,
 				valid_after: SystemTime::UNIX_EPOCH,
+				credential:  Default::default(),
 			})
 			.await
 			.expect("explicit bearer lease");
@@ -1226,6 +1267,7 @@ mod tests {
 				account: Some(AccountId::from("account")),
 				principal: Some(PrincipalId::from("principal")),
 				valid_after: SystemTime::UNIX_EPOCH,
+				credential: Default::default(),
 			})
 			.await
 			.expect("second source");
@@ -1235,6 +1277,82 @@ mod tests {
 			sf!("ANTHROPIC_API_KEY")
 		]);
 		assert!(!format!("{broker:?} {lease:?}").contains("secret"));
+	}
+
+	fn ordered_broker(environment: Arc<OrderedEnvironment>) -> (CredentialBroker, AuthSpecId) {
+		let spec = AuthSpecId::new("ordered");
+		let broker = CredentialBroker {
+			plans: Arc::new(BTreeMap::from([(spec.clone(), BrokerPlan {
+				kind:    CredentialKind::ApiKey,
+				sources: vec![
+					BrokerSource::Environment(
+						vec![sf!("OMP_ANTHROPIC_API_KEY"), sf!("ANTHROPIC_API_KEY")].into_boxed_slice(),
+					),
+					BrokerSource::Engine(EngineKind::OAuth),
+				]
+				.into_boxed_slice(),
+			})])),
+			environment,
+			engines: CredentialBrokerEngines::default(),
+			invocation: None,
+		};
+		(broker, spec)
+	}
+
+	fn pinned_need(
+		spec: AuthSpecId,
+		credential: omp_catalog::CredentialSelection,
+	) -> CredentialNeed {
+		CredentialNeed {
+			spec,
+			account: None,
+			principal: None,
+			valid_after: SystemTime::UNIX_EPOCH,
+			credential,
+		}
+	}
+
+	/// PRV-04: an `@oauth` pin never leases an environment API key, even when
+	/// one is set and precedes OAuth in the plan.
+	#[tokio::test]
+	async fn oauth_pin_ignores_environment_key() {
+		let environment = Arc::new(OrderedEnvironment { calls: Mutex::new(Vec::new()) });
+		let (broker, spec) = ordered_broker(environment.clone());
+		let result = broker
+			.lease(pinned_need(spec, omp_catalog::CredentialSelection::OAuth))
+			.await;
+		assert!(result.is_err(), "no OAuth engine is configured, so the pin finds nothing");
+		assert!(
+			environment.calls.lock().is_empty(),
+			"an @oauth pin must not read the API-key environment"
+		);
+	}
+
+	/// PRV-04: an `@api-key` pin leases the environment key.
+	#[tokio::test]
+	async fn api_key_pin_leases_the_environment_key() {
+		let environment = Arc::new(OrderedEnvironment { calls: Mutex::new(Vec::new()) });
+		let (broker, spec) = ordered_broker(environment.clone());
+		let lease = broker
+			.lease(pinned_need(spec, omp_catalog::CredentialSelection::ApiKey))
+			.await
+			.expect("environment key");
+		assert_eq!(lease.kind(), CredentialKind::ApiKey);
+		assert_eq!(lease.source_tag(), Some(ENVIRONMENT_TAG));
+		assert!(!format!("{broker:?} {lease:?}").contains("secret"));
+	}
+
+	#[test]
+	fn pins_filter_sources_by_kind() {
+		use omp_catalog::CredentialSelection as Pin;
+		let env = BrokerSource::Environment(vec![sf!("K")].into_boxed_slice());
+		let oauth = BrokerSource::Engine(EngineKind::OAuth);
+		assert!(source_satisfies_pin(&env, Pin::Auto));
+		assert!(source_satisfies_pin(&oauth, Pin::Auto));
+		assert!(!source_satisfies_pin(&env, Pin::OAuth));
+		assert!(source_satisfies_pin(&oauth, Pin::OAuth));
+		assert!(source_satisfies_pin(&env, Pin::ApiKey));
+		assert!(!source_satisfies_pin(&oauth, Pin::ApiKey));
 	}
 
 	/// Route execution with no durable account selects a brokered identity
@@ -1261,6 +1379,7 @@ mod tests {
 				account: None,
 				principal: None,
 				valid_after: SystemTime::UNIX_EPOCH,
+				credential: Default::default(),
 			})
 			.await
 			.expect("brokered environment lease");
@@ -1328,6 +1447,7 @@ mod tests {
 				account: Some(AccountId::from("huggingface:agent-db")),
 				principal: None,
 				valid_after: SystemTime::UNIX_EPOCH,
+				credential: Default::default(),
 			})
 			.await
 			.expect_err("an API key cannot satisfy a bearer authentication");
@@ -1673,6 +1793,7 @@ mod tests {
 			account: None,
 			principal: None,
 			valid_after: SystemTime::UNIX_EPOCH,
+			credential: Default::default(),
 		};
 		let Either::Left(ready) = broker.lease(need.clone()) else {
 			panic!("stored miss followed by environment hit must resolve inline");
@@ -1739,6 +1860,7 @@ mod tests {
 				account:     None,
 				principal:   None,
 				valid_after: SystemTime::UNIX_EPOCH,
+				credential:  Default::default(),
 			})
 			.await
 			.expect("buildbuddy need resolves");

@@ -2054,6 +2054,7 @@ impl SpeechRewriteClient {
 					session:        None,
 					debug_session:  None,
 					response_hooks: Default::default(),
+					chain:          std::sync::Arc::from([]),
 				};
 				let execute = omp_ai::router::execute_registry_call(
 					omp_ai::Registry::clone(&registry.load()),
@@ -2172,6 +2173,7 @@ impl AuxiliaryProduction {
 			session:        None,
 			debug_session:  None,
 			response_hooks: Default::default(),
+			chain:          std::sync::Arc::from([]),
 		};
 		let mut routes = PinnedRoutes::new(self.registry.clone(), meta, affinity);
 		let key = if let Some(selector) = selector {
@@ -3039,6 +3041,7 @@ pub async fn compose_kernel(
 				session: None,
 				debug_session: None,
 				response_hooks: Default::default(),
+				chain: std::sync::Arc::from([]),
 			};
 			let routes =
 				PinnedRoutes::new(stack.registry.clone(), meta.clone(), omp_ai::CallAffinity {
@@ -6359,6 +6362,7 @@ mod tests {
 			session:        None,
 			debug_session:  None,
 			response_hooks: Default::default(),
+			chain:          std::sync::Arc::from([]),
 		};
 		let judge_meta = CallMeta {
 			id: RequestId::from("isolated-judge"),
