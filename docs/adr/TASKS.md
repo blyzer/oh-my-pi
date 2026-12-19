@@ -726,5 +726,6 @@ same change. Do not copy completed items into another task list.
 - **CODE LANDED, NOT ATTESTED** 0039-Q6a-S6: `chat_control` and `kernel` pass `shared_gateway` into child revive and spawn. Not sealed.
 - **CODE LANDED, NOT ATTESTED** 0039-Q6a-S7: `GatewayTokens` issues, revokes, meters, and refuses a new turn before planning. An open turn polls `lease_cancelled`. Not sealed; no live fleet Join issuer.
 - **OPEN** 0039-Q6a-S8: non-loopback enablement behind TLS: `auth-gateway serve --tls-cert/--tls-key[/--client-ca]` replaces the loopback-only guard (depends on 0039-Q12a-S1 to S3 and on S2, S3, S7).
+- **CODE LANDED, NOT ATTESTED** 0039-Q6a-S8: `ListenerPolicy::for_bind` refuses non-loopback plaintext and accepts it with TLS. `auth-gateway serve` has `--tls-cert` and `--tls-key`. Not a live non-loopback run.
 - **OPEN** 0039-Q6a-S9 (optional): operator plane over SSH: `omp auth-broker list|status|logout|import --via <alias>`.
 - **OPEN** 0039-Q6a-S10 (optional): usage and health parity: `GetClientUsage` keyed by `client_id`, and a decision on `GetUsageHistory` (depends on S7).
