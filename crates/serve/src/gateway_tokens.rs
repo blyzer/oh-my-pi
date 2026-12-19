@@ -316,6 +316,24 @@ impl GatewayTokens {
 	}
 }
 
+
+/// Admit one new turn for a leased client before any provider call.
+///
+/// No lease id means the caller is not on a gateway lease (owner socket or
+/// legacy token) and is not charged. A present lease must admit the model and
+/// still have budget. A missing or revoked lease is a refusal.
+pub fn admit_turn(tokens: &GatewayTokens, lease_id: Option<&str>, model: &str) -> Result<(), &'static str> {
+	let Some(lease_id) = lease_id.filter(|id| !id.is_empty()) else {
+		return Ok(());
+	};
+	if !tokens.admit_model(lease_id, model) {
+		return Err("model is not admitted by this lease");
+	}
+	if !tokens.charge_and_meter(lease_id) {
+		return Err("lease budget is exhausted");
+	}
+	Ok(())
+}
 impl Default for GatewayTokens {
 	fn default() -> Self {
 		Self::new()
@@ -457,6 +475,20 @@ mod tests {
 		assert_eq!(tokens.meter("lease-open", "turns"), 1);
 	}
 
+
+	#[test]
+	fn admit_turn_refuses_before_a_provider_call() {
+		let tokens = GatewayTokens::new();
+		assert!(admit_turn(&tokens, None, "claude").is_ok());
+		tokens
+			.issue("lease-1", "worker-9", vec![], vec!["claude".into()], Some(1), Duration::from_secs(60))
+			.unwrap();
+		assert_eq!(admit_turn(&tokens, Some("lease-1"), "gpt").unwrap_err(), "model is not admitted by this lease");
+		assert_eq!(tokens.meter("lease-1", "turns"), 0);
+		assert!(admit_turn(&tokens, Some("lease-1"), "claude").is_ok());
+		assert_eq!(admit_turn(&tokens, Some("lease-1"), "claude").unwrap_err(), "lease budget is exhausted");
+		assert_eq!(tokens.metadata("lease-1").unwrap().client_id.as_str(), "worker-9");
+	}
 	#[test]
 	fn meter_is_keyed_by_client_id() {
 		let tokens = GatewayTokens::new();

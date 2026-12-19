@@ -179,6 +179,7 @@ pub struct InferenceRpc {
 	prompt_cache_affinity: Option<Str>,
 	provider_authority:    Option<Arc<dyn ProviderGatewayAuthority>>,
 	response_hooks:        ProviderResponseHooks,
+	leases:                std::sync::Arc<crate::gateway_tokens::GatewayTokens>,
 }
 
 #[derive(Clone, Default)]
@@ -289,6 +290,7 @@ impl InferenceRpc {
 			prompt_cache_affinity: None,
 			provider_authority: None,
 			response_hooks: ProviderResponseHooks::default(),
+			leases: std::sync::Arc::new(crate::gateway_tokens::GatewayTokens::new()),
 		}
 	}
 
@@ -722,6 +724,9 @@ impl pb::inference_server::Inference for InferenceRpc {
 		&self,
 		request: Request<tonic::Streaming<pb::TurnFrame>>,
 	) -> Result<Response<Self::TurnStream>, Status> {
+		let lease_id = crate::identity::client_context(&request)
+			.ok()
+			.and_then(|context| context.lease_id().map(|id| id.to_string()));
 		let mut incoming = request.into_inner();
 		let first = incoming
 			.message()
@@ -768,6 +773,9 @@ impl pb::inference_server::Inference for InferenceRpc {
 		let request_id = RequestId::from(open.turn_id.as_str());
 		let chat =
 			chat_request(mem::take(&mut resolved.request_messages), params, &self.tool_registry)?;
+		if let Err(reason) = crate::gateway_tokens::admit_turn(&self.leases, lease_id.as_deref(), &params.model) {
+			return Err(Status::permission_denied(reason));
+		}
 		let target = self.target(&params.model, OperationKind::Chat)?;
 		let mut client =
 			self.turn_client(target, request_id.clone(), resolved.provider_session.clone());
