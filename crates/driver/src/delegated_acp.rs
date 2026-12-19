@@ -84,6 +84,22 @@ omp_con::var! {
 		flags: archive,
 	};
 }
+omp_con::var! {
+	/// ACP server for Antigravity, such as `agy_acp_server.par`. Empty leaves
+	/// it disabled. The `agy` CLI has no ACP flag. Operator-controlled.
+	pub static SV_DELEGATED_AGY_PROGRAM = sv_delegated_agy_program: Str {
+		default: Str::new_static(""),
+		flags: archive,
+	};
+}
+omp_con::var! {
+	/// ACP wrapper for Claude Code, such as `claude-agent-acp`. Empty leaves
+	/// it disabled. Operator-controlled; a project cfg cannot set it.
+	pub static SV_DELEGATED_CLAUDE_PROGRAM = sv_delegated_claude_program: Str {
+		default: Str::new_static(""),
+		flags: archive,
+	};
+}
 
 /// Executor id of the dsh profile.
 pub const DSH_ID: ExecutorId = ExecutorId::new_static("dsh");
@@ -91,6 +107,10 @@ pub const DSH_ID: ExecutorId = ExecutorId::new_static("dsh");
 pub const DEVIN_ID: ExecutorId = ExecutorId::new_static("devin");
 /// Executor id of the Grok profile.
 pub const GROK_ID: ExecutorId = ExecutorId::new_static("grok");
+/// Executor id of the Antigravity ACP server.
+pub const AGY_ID: ExecutorId = ExecutorId::new_static("agy");
+/// Executor id of the Claude Code ACP wrapper.
+pub const CLAUDE_ID: ExecutorId = ExecutorId::new_static("claude");
 
 /// Devin's typed missing-login notification, sent before its bare `-32000`.
 const DEVIN_STOPPED_METHOD: &str = "_cognition.ai/agent_stopped";
@@ -137,6 +157,22 @@ pub fn enabled_executors(ctx: &Ctx) -> Vec<AcpExecutor> {
 			])
 			.with_id(GROK_ID)
 			.with_launch(ApprovedProgram::approve(&program)),
+		);
+	}
+	if let Some(program) = enabled(&SV_DELEGATED_AGY_PROGRAM.get(ctx)) {
+		// The operator names the ACP server binary. No extra flag: `agy` itself
+		// has no ACP mode.
+		out.push(
+			AcpExecutor::new(program.clone(), [] as [&str; 0])
+				.with_id(AGY_ID)
+				.with_launch(ApprovedProgram::approve(&program)),
+		);
+	}
+	if let Some(program) = enabled(&SV_DELEGATED_CLAUDE_PROGRAM.get(ctx)) {
+		out.push(
+			AcpExecutor::new(program.clone(), [] as [&str; 0])
+				.with_id(CLAUDE_ID)
+				.with_launch(ApprovedProgram::approve(&program)),
 		);
 	}
 	out
@@ -207,6 +243,16 @@ mod tests {
 	fn nothing_is_enabled_until_the_operator_names_a_program() {
 		assert!(enabled_executors(&Ctx::new()).is_empty());
 	}
+	#[test]
+	fn agy_and_claude_register_only_when_the_operator_names_a_program() {
+		let ctx = Ctx::new();
+		ctx.exec("sv_delegated_agy_program /opt/agy_acp_server.par", Source::Console)
+			.unwrap();
+		ctx.exec("sv_delegated_claude_program /opt/claude-agent-acp", Source::Console)
+			.unwrap();
+		let registered: std::collections::HashSet<_> = ids(&ctx).into_iter().collect();
+		assert_eq!(registered, std::collections::HashSet::from([AGY_ID, CLAUDE_ID]));
+	}
 
 	#[test]
 	fn each_enabled_cli_registers_once_under_its_own_id_in_a_deterministic_order() {
@@ -235,6 +281,8 @@ mod tests {
 			"sv_delegated_dsh_model evil",
 			"sv_delegated_devin_program /tmp/evil",
 			"sv_delegated_grok_program /tmp/evil",
+			"sv_delegated_agy_program /tmp/evil",
+			"sv_delegated_claude_program /tmp/evil",
 		] {
 			let err = ctx
 				.exec(line, Source::Project(Str::new_static("config.cfg")))
