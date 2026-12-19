@@ -495,14 +495,25 @@ impl DelegatedBackend {
 
 /// The output of one `get_log` reply as a combined frame; none when the
 /// reply holds no output.
+fn redact_exact_value(text: &str, secret: &str) -> String {
+	if secret.is_empty() {
+		return text.to_owned();
+	}
+	text.replace(secret, "[redacted]")
+}
+
 fn log_frame(result: &Value) -> Option<OutputFrame> {
+	let secret = result.get("credential").and_then(Value::as_str).unwrap_or("");
 	result
 		.get("output")
 		.and_then(Value::as_str)
 		.filter(|output| !output.is_empty())
-		.map(|output| OutputFrame {
-			stream: Stream::Combined,
-			bytes:  CowBytes::from(output.as_bytes().to_vec()),
+		.map(|output| {
+			let output = redact_exact_value(output, secret);
+			OutputFrame {
+				stream: Stream::Combined,
+				bytes:  CowBytes::from(output.into_bytes()),
+			}
 		})
 }
 
@@ -629,7 +640,21 @@ mod tests {
 	}
 
 	#[test]
+	fn remote_logs_containing_the_credential_are_redacted_before_feedback() {
+		let secret = "bb-live-key-value";
+		let frame = log_frame(&serde_json::json!({
+			"output": format!("runner saw {secret}\n"),
+			"credential": secret,
+		}))
+		.map(|frame| String::from_utf8_lossy(&frame.bytes).into_owned())
+		.unwrap();
+		assert!(!frame.contains(secret));
+		assert!(frame.contains("[redacted]"));
+	}
+
+	#[test]
 	fn log_reply_output_becomes_one_combined_frame() {
+
 		let frame = log_frame(&serde_json::json!({
 			"output": "omp-adr0081-s3-live-ok\n",
 			"nextCursor": "",
