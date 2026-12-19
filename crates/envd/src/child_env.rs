@@ -143,6 +143,21 @@ impl ChildEnv {
 		self.vars.contains_key(name)
 	}
 
+	/// Environment for a project envd daemon: ambient allowlist, plus the
+	/// active profile when one is selected. Secret-looking parent variables
+	/// are not copied.
+	#[must_use]
+	pub(crate) fn project_daemon_env_from(
+		source: impl IntoIterator<Item = (OsString, OsString)>,
+		profile: Option<&str>,
+	) -> Self {
+		let env = Self::ambient_from(source);
+		match profile {
+			Some(profile) => env.with_set("OMP_PROFILE", profile),
+			None => env,
+		}
+	}
+
 	/// Clears `command`'s environment and sets exactly this one.
 	pub fn apply(&self, command: &mut Command) {
 		command.env_clear().envs(self.iter());
@@ -166,7 +181,21 @@ mod tests {
 	}
 
 	#[test]
+	#[test]
+	fn project_daemon_env_drops_a_parent_api_key_and_keeps_the_profile() {
+		let source = source(&[
+			("PATH", "/usr/bin"),
+			("OPENAI_API_KEY", "sk-live"),
+			("OMP_PROFILE", "parent-should-not-leak"),
+		]);
+		let env = ChildEnv::project_daemon_env_from(source, Some("agent"));
+		assert!(env.contains(OsStr::new("PATH")));
+		assert!(!env.contains(OsStr::new("OPENAI_API_KEY")));
+		assert!(env.contains(OsStr::new("OMP_PROFILE")));
+	}
+
 	fn ambient_keeps_allowlisted_names_and_drops_everything_else() {
+
 		let env = ChildEnv::ambient_from(source(&[
 			("PATH", "/usr/bin"),
 			("HOME", "/home/u"),

@@ -2517,17 +2517,15 @@ async fn spawn_project_daemon_with(
 	if let Some(idle_timeout) = spawn_idle_timeout {
 		command.arg("--idle-timeout").arg(idle_timeout.to_string());
 	}
-	// The daemon resolves its configuration from the same profile as this
-	// process, so a `--profile` session can spawn a daemon it may join.
-	match omp_core::dirs::active_profile() {
-		Ok(Some(profile)) => {
-			command.env("OMP_PROFILE", profile.as_str());
-		},
-		Ok(None) => {
-			command.env_remove("OMP_PROFILE");
-		},
-		Err(_) => {},
-	}
+	// The daemon must not inherit this process's environment (ADR 0085 N5).
+	// It gets the extension-worker allowlist, plus the active profile so a
+	// `--profile` session can join the daemon it spawned.
+	let profile = omp_core::dirs::active_profile().ok().flatten();
+	crate::child_env::ChildEnv::project_daemon_env_from(
+		std::env::vars_os(),
+		profile.as_deref(),
+	)
+	.apply_tokio(&mut command);
 	command
 		.stdin(Stdio::null())
 		.stdout(log)
