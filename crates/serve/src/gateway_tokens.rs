@@ -63,16 +63,19 @@ impl LeaseMetadata {
 			|| self.models.iter().any(|m| m.as_str() == model)
 	}
 
-	/// Consume one credit from the budget if available.
-	/// Returns true if a credit was consumed.
+	/// Consume one credit when a ceiling is set.
+	///
+	/// `None` is unlimited and succeeds without a decrement. A ceiling of zero
+	/// refuses and does not meter.
 	pub fn charge(&mut self) -> bool {
-		if let Some(budget) = self.budget.as_mut() {
-			if *budget > 0 {
+		match self.budget.as_mut() {
+			None => true,
+			Some(budget) if *budget > 0 => {
 				*budget -= 1;
-				return true;
+				true
 			}
+			Some(_) => false,
 		}
-		false
 	}
 
 	/// Meter one unit for a specific client_id.
@@ -230,8 +233,10 @@ impl GatewayTokens {
 	/// Record that a client has made a turn.
 	pub fn meter_turn(&self, client_id: &str) {
 		let mut leases = self.leases.write();
-		if let Some((_, metadata)) = leases.get_mut(client_id) {
-			metadata.meter("turns");
+		for (_, metadata) in leases.values_mut() {
+			if metadata.client_id.as_str() == client_id {
+				metadata.meter("turns");
+			}
 		}
 	}
 
@@ -422,6 +427,34 @@ mod tests {
 		assert!(!tokens.admit_model("missing", "claude"));
 		assert_eq!(tokens.remaining_budget("lease-1"), Some(10));
 		assert_eq!(tokens.meter("lease-1", "turns"), 0);
+	}
+
+	#[test]
+
+	#[test]
+	fn budget_exhaustion_refuses_new_turns_and_names_the_client() {
+		let tokens = GatewayTokens::new();
+		let secret = tokens
+			.issue("lease-budget", "worker-9", vec![], vec![], Some(1), Duration::from_secs(60))
+			.unwrap();
+		assert!(tokens.charge_and_meter("lease-budget"));
+		assert!(!tokens.charge_and_meter("lease-budget"));
+		assert!(tokens.budget_exhausted("lease-budget"));
+		let named = tokens.metadata("lease-budget").unwrap();
+		assert_eq!(named.client_id.as_str(), "worker-9");
+		assert_eq!(named.meter_for("turns"), 1);
+		let _ = secret;
+	}
+
+	#[test]
+	fn unlimited_budget_still_charges_a_turn() {
+		let tokens = GatewayTokens::new();
+		tokens
+			.issue("lease-open", "worker-1", vec![], vec![], None, Duration::from_secs(60))
+			.unwrap();
+		assert!(tokens.charge_and_meter("lease-open"));
+		assert!(!tokens.budget_exhausted("lease-open"));
+		assert_eq!(tokens.meter("lease-open", "turns"), 1);
 	}
 
 	#[test]
