@@ -138,14 +138,14 @@ impl GatewayTokens {
 		ttl: Duration,
 	) -> Result<SecretString, TokenError> {
 		if lease_id.is_empty() {
-			return Err(TokenError::InvalidParameter("lease_id is required".to_owned()));
+			return Err(TokenError::InvalidParameter { detail: ParameterFault::LeaseId });
 		}
 		if client_id.is_empty() {
-			return Err(TokenError::InvalidParameter("client_id is required".to_owned()));
+			return Err(TokenError::InvalidParameter { detail: ParameterFault::ClientId });
 		}
 		if ttl.is_zero() || ttl.as_secs() < 60 {
 			// Minimum TTL is 60 seconds
-			return Err(TokenError::InvalidParameter("ttl must be at least 60 seconds".to_owned()));
+			return Err(TokenError::InvalidParameter { detail: ParameterFault::Ttl });
 		}
 
 		let expires_at_ms = chrono::Utc::now().timestamp_millis() as u64 + ttl.as_millis() as u64;
@@ -382,16 +382,22 @@ impl Default for GatewayTokens {
 }
 
 /// Errors that can occur when managing gateway tokens.
+#[derive(Debug, Clone, Copy)]
+pub enum ParameterFault {
+	LeaseId,
+	ClientId,
+	Ttl,
+}
 #[derive(Debug, thiserror::Error)]
 pub enum TokenError {
-	#[error("invalid parameter: {0}")]
-	InvalidParameter(String),
-	#[error("no such lease: {0}")]
-	NotFound(String),
-	#[error("lease is not active: {0}")]
-	NotActive(String),
-	#[error("lease is expired: {0}")]
-	Expired(String),
+	#[error("invalid parameter: {detail:?}")]
+	InvalidParameter { detail: ParameterFault },
+	#[error("no such lease")]
+	NotFound,
+	#[error("lease is not active")]
+	NotActive,
+	#[error("lease is expired")]
+	Expired,
 }
 
 #[cfg(test)]

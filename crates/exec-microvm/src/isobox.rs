@@ -100,7 +100,7 @@ pub fn run(plan: &IsoBoxPlan, path_env: Option<&str>) -> Result<(i32, String), S
     let output = Command::new(binary)
         .args(&plan.argv)
         .output()
-        .map_err(|error| format!("isobox failed to start: {error}"))?;
+        .map_err(|_| "isobox failed to start".to_string())?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.stderr.is_empty() {
         if !text.is_empty() {

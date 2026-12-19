@@ -273,9 +273,7 @@ impl PrincipalTable {
 			.filter(|(_, entry)| entry.client_id.as_str() == "owner-legacy")
 		{
 			if next.insert(*digest, entry.clone()).is_some() {
-				return Err(TableError::InvalidRecord(Str::new_static(
-					"client token duplicates the legacy token",
-				)));
+				return Err(TableError::InvalidRecord { reason: RecordFault::LegacyDuplicate});
 			}
 		}
 		current.by_digest = next;
@@ -301,14 +299,24 @@ impl PrincipalTable {
 	}
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum RecordFault {
+	LegacyDuplicate,
+	UnknownClass,
+	OperatorInTable,
+	DuplicateDigest,
+	EmptyClientId,
+	TokenSha256,
+	NonHex,
+}
 #[derive(Debug, thiserror::Error)]
 pub enum TableError {
 	#[error("could not read clients file {path}")]
 	Io { path: PathBuf, source: std::io::Error },
 	#[error("clients file is malformed")]
 	Malformed(#[source] serde_json::Error),
-	#[error("clients file record is invalid: {0}")]
-	InvalidRecord(Str),
+	#[error("clients file record is invalid: {reason:?}")]
+	InvalidRecord { reason: RecordFault },
 }
 
 #[derive(Deserialize)]
@@ -341,11 +349,9 @@ fn parse_clients(bytes: &[u8]) -> Result<TableState, TableError> {
 	for record in file.clients {
 		let digest = validate_and_key(&record)?;
 		let class = ClientClass::parse(&record.class)
-			.ok_or_else(|| TableError::InvalidRecord(Str::new_static("unknown client class")))?;
+			.ok_or_else(|| TableError::InvalidRecord { reason: RecordFault::UnknownClass })?;
 		if class != ClientClass::Inference {
-			return Err(TableError::InvalidRecord(Str::new_static(
-				"operator clients cannot be configured in the token table",
-			)));
+			return Err(TableError::InvalidRecord { reason: RecordFault::OperatorInTable});
 		}
 		let entry = ClientEntry {
 			client_id: Str::from(record.client_id.as_str()),
@@ -359,7 +365,7 @@ fn parse_clients(bytes: &[u8]) -> Result<TableState, TableError> {
 			},
 		};
 		if by_digest.insert(digest, entry).is_some() {
-			return Err(TableError::InvalidRecord(Str::new_static("duplicate token digest")));
+			return Err(TableError::InvalidRecord { reason: RecordFault::DuplicateDigest });
 		}
 	}
 	Ok(TableState { by_digest })
@@ -367,13 +373,11 @@ fn parse_clients(bytes: &[u8]) -> Result<TableState, TableError> {
 
 fn validate_and_key(record: &ClientRecord) -> Result<[u8; 32], TableError> {
 	if record.client_id.is_empty() {
-		return Err(TableError::InvalidRecord(Str::new_static("client_id is empty")));
+		return Err(TableError::InvalidRecord { reason: RecordFault::EmptyClientId });
 	}
 	if record.token_sha256.len() != 64 || !record.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
 	{
-		return Err(TableError::InvalidRecord(Str::new_static(
-			"token_sha256 must be 64 hex characters",
-		)));
+		return Err(TableError::InvalidRecord { reason: RecordFault::TokenSha256});
 	}
 	parse_digest(&record.token_sha256)
 }
@@ -393,7 +397,7 @@ fn hex_val(byte: u8) -> Result<u8, TableError> {
 		b'0'..=b'9' => Ok(byte - b'0'),
 		b'a'..=b'f' => Ok(byte - b'a' + 10),
 		b'A'..=b'F' => Ok(byte - b'A' + 10),
-		_ => Err(TableError::InvalidRecord(Str::new_static("non-hex digit"))),
+		_ => Err(TableError::InvalidRecord { reason: RecordFault::NonHex }),
 	}
 }
 
