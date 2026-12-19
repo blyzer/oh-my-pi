@@ -171,7 +171,7 @@ path = "demo/.omp-generated/skills/review/SKILL.md"
 			sessions_dir: self.session.parent().map(Path::to_path_buf),
 			no_tools: !tools_enabled,
 			tools: tools_enabled.then(|| vec![Str::new_static("remote_build")]),
-			gateway: Some(gateway.channel.clone()),
+			gateway: Some(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None)),
 			prompt: PromptOverrides { custom_prompt, append_prompt, ..PromptOverrides::default() },
 			workspace_trust: WorkspaceTrustSource::Fixed(decision),
 			..KernelOptions::default()
@@ -596,7 +596,7 @@ async fn consult_child_is_read_only_and_never_opens_the_source_for_write() {
 	})
 	.expect("private root");
 	let mut options = child_options(&root);
-	options.gateway = Some(gateway.channel.clone());
+	options.gateway = Some(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None));
 	let (mut kernel, mut session, _) = compose_kernel(
 		&workspace.data,
 		&workspace.project,
@@ -642,7 +642,7 @@ async fn consult_child_is_read_only_and_never_opens_the_source_for_write() {
 	// A deliberately invalid model response tries to call a tool not in the wire
 	// roster.
 	let mut options = child_options(&root);
-	options.gateway = Some(gateway.channel.clone());
+	options.gateway = Some(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None));
 	let (mut kernel, mut session, _) = compose_kernel(
 		&workspace.data,
 		&workspace.project,

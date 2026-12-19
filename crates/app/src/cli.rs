@@ -1876,6 +1876,9 @@ pub struct ChatArgs {
 	/// Existing inference gateway endpoint. Omit to run inference in process.
 	#[arg(long, value_name = "LOCAL_ENDPOINT")]
 	pub gateway:             Option<LocalEndpoint>,
+	/// File containing the bearer token for a TCP inference gateway.
+	#[arg(long = "gateway-token-file", value_name = "PATH", requires = "gateway")]
+	pub gateway_token_file:  Option<PathBuf>,
 	/// Existing ULID session to reopen strictly.
 	#[arg(long, short = 'r', visible_alias = "session", value_name = "ULID")]
 	pub resume:              Option<Str>,
@@ -2035,6 +2038,7 @@ impl ChatArgs {
 			provider_session:    None,
 			project:             ".".into(),
 			gateway:             None,
+			gateway_token_file:  None,
 			resume:              None,
 			continue_session:    false,
 			fork:                None,
@@ -5727,6 +5731,32 @@ mod tests {
 			Some(Command::Chat(ChatArgs { no_session: true, .. }))
 		));
 	}
+
+	#[test]
+	fn parses_gateway_bearer_file_and_requires_a_gateway() {
+		let Some(Command::Chat(args)) = parse(&[
+			"omp",
+			"chat",
+			"--gateway",
+			"tcp://127.0.0.1:4000",
+			"--gateway-token-file",
+			"gateway.token",
+		])
+		.command
+		else {
+			panic!("chat command");
+		};
+		assert_eq!(args.gateway_token_file, Some(PathBuf::from("gateway.token")));
+		assert_eq!(
+			args.gateway.as_ref().map(ToString::to_string).as_deref(),
+			Some("tcp://127.0.0.1:4000")
+		);
+
+		let error = OmpCli::try_parse_from(["omp", "chat", "--gateway-token-file", "gateway.token"])
+			.expect_err("a token file without a gateway is invalid");
+		assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+	}
+
 	#[test]
 	fn validates_launch_levels_tiers_and_durations() {
 		let Some(Command::Print(args)) = parse(&[

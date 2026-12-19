@@ -15,6 +15,7 @@ workspace = true
 linkme.workspace = true
 omp-contract.workspace = true
 omp-core.workspace = true
+omp-rpc.workspace = true
 omp-catalog.workspace = true
 omp-journal.workspace = true
 omp-con.workspace = true

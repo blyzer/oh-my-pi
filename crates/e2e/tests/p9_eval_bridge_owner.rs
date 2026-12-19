@@ -330,7 +330,7 @@ async fn compose_eval_kernel(
 		// the gateway's explicit remote Slot declarations for this test session
 		// too; execution still goes through the production environment.
 		tool_registry: Some(Arc::clone(&gateway.tools)),
-		gateway: Some(gateway.channel.clone()),
+		gateway: Some(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None)),
 		prompt: PromptOverrides { custom_prompt, append_prompt, ..PromptOverrides::default() },
 		workspace_trust: WorkspaceTrustSource::Fixed(decision),
 		..KernelOptions::default()

@@ -27,10 +27,13 @@ use omp_proto::{
 	blob::v1::blob_server::BlobServer,
 	gateway::v1::{forward_proxy_server::ForwardProxyServer, gateway_server::GatewayServer},
 	inference::v1::inference_server::InferenceServer,
+	session::v1::session_control_server::SessionControlServer,
 };
-use omp_rpc::{Acceptor, ListenerPolicy, PolicyError, TlsConfig};
-use omp_serve::{auth::AuthRpc, blob::BlobRpc, inference::InferenceRpc};
-use parking_lot::RwLock;
+use omp_rpc::{Acceptor, ListenerPolicy, PolicyError, TlsConfig, policy::Transport};
+use omp_serve::{
+	SessionControlRpc, auth::AuthRpc, blob::BlobRpc, identity::PrincipalTable,
+	inference::InferenceRpc, policy_layer::GatewayPolicyLayer,
+};
 use tokio::{
 	net::TcpListener,
 	sync::watch::{self, Receiver},
@@ -38,9 +41,7 @@ use tokio::{
 	time,
 };
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{
-	Request, Status, service::interceptor::InterceptedService, transport, transport::Server,
-};
+use tonic::{transport, transport::Server};
 use zeroize::Zeroizing;
 
 use crate::{endpoint::LocalEndpoint, gateway_rpc::GatewayRpc};
@@ -73,11 +74,13 @@ macro_rules! limited {
 	};
 }
 
-use omp_serve::session::{ControlContext, ControlScope, ScopeSet, SessionControlAuthority, SessionControlError};
-use omp_proto::session::v1 as pb;
+use omp_agent::ApprovalScope;
 use omp_core::Str;
 use omp_journal::idempotency::IdempotencyKey;
-use omp_agent::ApprovalScope;
+use omp_proto::session::v1 as pb;
+use omp_serve::session::{
+	ControlContext, ControlScope, ScopeSet, SessionControlAuthority, SessionControlError,
+};
 
 /// Minimal session control authority for the daemon.
 /// TODO(R3b): Replace with real session management when daemon owns sessions.
@@ -86,50 +89,55 @@ struct DaemonSessionAuthority;
 
 #[tonic::async_trait]
 impl SessionControlAuthority for DaemonSessionAuthority {
-    async fn list(
-        &self,
-        _context: ControlContext,
-        _request: pb::ListSessionsRequest,
-    ) -> Result<pb::SessionList, SessionControlError> {
-        Ok(pb::SessionList { sessions: vec![] })
-    }
-    async fn attach(
-        &self,
-        _context: ControlContext,
-        _request: pb::AttachRequest,
-    ) -> Result<omp_serve::inference::RpcStream<pb::AttachFrame>, SessionControlError> {
-        Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
-    }
-    async fn approve(
-        &self,
-        _context: ControlContext,
-        _request: pb::ApproveRequest,
-        _lifetime: ApprovalScope,
-        _key: IdempotencyKey,
-    ) -> Result<pb::CommandReceipt, SessionControlError> {
-        Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
-    }
-    async fn answer_ui(
-        &self,
-        _context: ControlContext,
-        _request: pb::UiAnswer,
-    ) -> Result<pb::CommandReceipt, SessionControlError> {
-        Err(SessionControlError::UiRequestNotWaiting {})
-    }
-    async fn open_session(
-        &self,
-        _context: ControlContext,
-        _request: pb::OpenSessionRequest,
-    ) -> Result<pb::SessionRef, SessionControlError> {
-        Err(SessionControlError::HostUnavailable)
-    }
-    async fn submit(
-        &self,
-        _context: ControlContext,
-        _request: pb::ControlCommand,
-    ) -> Result<pb::CommandReceipt, SessionControlError> {
-        Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
-    }
+	async fn list(
+		&self,
+		_context: ControlContext,
+		_request: pb::ListSessionsRequest,
+	) -> Result<pb::SessionList, SessionControlError> {
+		Ok(pb::SessionList { sessions: vec![] })
+	}
+
+	async fn attach(
+		&self,
+		_context: ControlContext,
+		_request: pb::AttachRequest,
+	) -> Result<omp_serve::inference::RpcStream<pb::AttachFrame>, SessionControlError> {
+		Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
+	}
+
+	async fn approve(
+		&self,
+		_context: ControlContext,
+		_request: pb::ApproveRequest,
+		_lifetime: ApprovalScope,
+		_key: IdempotencyKey,
+	) -> Result<pb::CommandReceipt, SessionControlError> {
+		Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
+	}
+
+	async fn answer_ui(
+		&self,
+		_context: ControlContext,
+		_request: pb::UiAnswer,
+	) -> Result<pb::CommandReceipt, SessionControlError> {
+		Err(SessionControlError::UiRequestNotWaiting { request_id: Str::new("not implemented") })
+	}
+
+	async fn open_session(
+		&self,
+		_context: ControlContext,
+		_request: pb::OpenSessionRequest,
+	) -> Result<pb::SessionRef, SessionControlError> {
+		Err(SessionControlError::HostUnavailable)
+	}
+
+	async fn submit(
+		&self,
+		_context: ControlContext,
+		_request: pb::ControlCommand,
+	) -> Result<pb::CommandReceipt, SessionControlError> {
+		Err(SessionControlError::UnknownSession { session_id: Str::new("not implemented") })
+	}
 }
 
 /// Production daemon construction options.
@@ -208,8 +216,12 @@ async fn prepare_listener(config: &DaemonConfig) -> Result<Option<Acceptor>, Dae
 }
 
 /// Serves `router` on `incoming` until the shutdown signal fires.
+type GatewayRouter = transport::server::Router<
+	tower::layer::util::Stack<GatewayPolicyLayer, tower::layer::util::Identity>,
+>;
+
 fn serve_tcp<I, IO, IE>(
-	router: transport::server::Router,
+	router: GatewayRouter,
 	incoming: I,
 	mut shutdown: Receiver<bool>,
 ) -> JoinHandle<Result<(), transport::Error>>
@@ -357,37 +369,6 @@ impl Observer for TracingObservation {
 	}
 }
 
-#[derive(Clone)]
-struct BearerAuth {
-	token: Arc<RwLock<SecretString>>,
-}
-
-impl BearerAuth {
-	fn authorize(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
-		let supplied = request
-			.metadata()
-			.get("authorization")
-			.and_then(|value| value.to_str().ok())
-			.and_then(|value| value.strip_prefix("Bearer "));
-		let token = self.token.read();
-		let valid = supplied.is_some_and(|supplied| {
-			omp_core::ct_eq(supplied.as_bytes(), token.expose_secret().as_bytes())
-		});
-		if valid {
-			Ok(request)
-		} else {
-			tracing::warn!("gateway authentication denied");
-			Err(Status::unauthenticated("valid gateway bearer token required"))
-		}
-	}
-}
-
-fn bearer_interceptor(
-	mut auth: BearerAuth,
-) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone {
-	move |request| auth.authorize(request)
-}
-
 fn load_gateway_token(path: &Path) -> Result<SecretString, DaemonError> {
 	let bytes = Zeroizing::new(fs::read(path).map_err(DaemonError::GatewayToken)?);
 	parse_gateway_token(&bytes).ok_or(DaemonError::EmptyGatewayToken)
@@ -398,23 +379,24 @@ fn parse_gateway_token(bytes: &[u8]) -> Option<SecretString> {
 	(!value.is_empty()).then(|| SecretString::from(value.to_owned()))
 }
 
-async fn watch_gateway_token(
-	path: PathBuf,
-	token: Arc<RwLock<SecretString>>,
+async fn watch_gateway_credentials(
+	token_path: PathBuf,
+	clients_path: PathBuf,
+	principals: Arc<PrincipalTable>,
 	mut shutdown: Receiver<bool>,
 ) {
 	let mut interval = time::interval(Duration::from_millis(250));
 	loop {
 		tokio::select! {
 			_ = interval.tick() => {
-				if let Ok(bytes) = tokio::fs::read(&path).await {
+				if let Ok(bytes) = tokio::fs::read(&token_path).await {
 					let bytes = Zeroizing::new(bytes);
-					if let Some(next) = parse_gateway_token(&bytes)
-						&& next.expose_secret() != token.read().expose_secret()
-					{
-						*token.write() = next;
-						tracing::debug!("gateway bearer token reloaded");
+					if let Some(next) = parse_gateway_token(&bytes) {
+						principals.set_legacy(&next);
 					}
+				}
+				if let Err(error) = principals.load_file(&clients_path) {
+					tracing::warn!(%error, "gateway client table reload failed; retaining previous principals");
 				}
 			},
 			changed = shutdown.changed() => {
@@ -526,6 +508,7 @@ impl DaemonHandle {
 				sf!("auth"),
 				sf!("inference.native"),
 				sf!("gateway.forward"),
+				sf!("gateway.client-identity.v1"),
 			])
 		};
 		let (rpc_task, token_task) = match &endpoint {
@@ -543,9 +526,13 @@ impl DaemonHandle {
 				let auth = limited!(AuthServer::new(auth_rpc.clone()), RPC_MESSAGE_MAX_BYTES);
 				let blobs =
 					limited!(BlobServer::new(BlobRpc::new(blobs.clone())), RPC_MESSAGE_MAX_BYTES);
-				let session_control = limited!(SessionControlServer::new(SessionControlRpc::new(Arc::new(DaemonSessionAuthority))), RPC_MESSAGE_MAX_BYTES);
+				let session_control = limited!(
+					SessionControlServer::new(SessionControlRpc::new(Arc::new(DaemonSessionAuthority))),
+					RPC_MESSAGE_MAX_BYTES
+				);
 				let task = tokio::spawn(async move {
 					Server::builder()
+						.layer(GatewayPolicyLayer::new(Transport::OwnerUds, None))
 						.add_service(gateway)
 						.add_service(forward)
 						.add_service(inference_service)
@@ -561,6 +548,12 @@ impl DaemonHandle {
 			},
 			LocalEndpoint::Tcp(address) => {
 				let path = bearer_token_file.ok_or(DaemonError::UnauthenticatedTcp)?;
+				let clients_path = data_dir.join("auth-gateway.clients.json");
+				let legacy_token = load_gateway_token(&path)?;
+				let principals = Arc::new(PrincipalTable::legacy(&legacy_token));
+				if let Err(error) = principals.load_file(&clients_path) {
+					tracing::warn!(%error, "gateway client table unavailable; retaining legacy principal");
+				}
 				let listener = TcpListener::bind(address)
 					.await
 					.map_err(DaemonError::TcpListen)?;
@@ -569,36 +562,36 @@ impl DaemonHandle {
 				let bound = listener.local_addr().map_err(DaemonError::TcpListen)?;
 				ListenerPolicy::for_bind(bound, tls.as_ref())?;
 				{
-					let auth_state =
-						BearerAuth { token: Arc::new(RwLock::new(load_gateway_token(&path)?)) };
+					let transport = if bound.ip().is_loopback() {
+						Transport::LoopbackTcp
+					} else {
+						Transport::TlsTcp
+					};
 					let token_shutdown = rpc_shutdown.clone();
-					let token_task =
-						tokio::spawn(watch_gateway_token(path, auth_state.token.clone(), token_shutdown));
-					let inference_service = InterceptedService::new(
-						limited!(InferenceServer::new(inference.clone()), RPC_MESSAGE_MAX_BYTES),
-						bearer_interceptor(auth_state.clone()),
+					let token_task = tokio::spawn(watch_gateway_credentials(
+						path,
+						clients_path,
+						principals.clone(),
+						token_shutdown,
+					));
+					let inference_service =
+						limited!(InferenceServer::new(inference.clone()), RPC_MESSAGE_MAX_BYTES);
+					let gateway = limited!(GatewayServer::new(hello()), RPC_MESSAGE_MAX_BYTES);
+					let forward = limited!(
+						ForwardProxyServer::new(GatewayRpc::new(inference.clone())),
+						RPC_MESSAGE_MAX_BYTES
 					);
-					let gateway = InterceptedService::new(
-						limited!(GatewayServer::new(hello()), RPC_MESSAGE_MAX_BYTES),
-						bearer_interceptor(auth_state.clone()),
+					let auth = limited!(AuthServer::new(auth_rpc.clone()), RPC_MESSAGE_MAX_BYTES);
+					let blobs =
+						limited!(BlobServer::new(BlobRpc::new(blobs.clone())), RPC_MESSAGE_MAX_BYTES);
+					let session_control = limited!(
+						SessionControlServer::new(SessionControlRpc::new(Arc::new(
+							DaemonSessionAuthority
+						))),
+						RPC_MESSAGE_MAX_BYTES
 					);
-					let forward = InterceptedService::new(
-						limited!(
-							ForwardProxyServer::new(GatewayRpc::new(inference.clone())),
-							RPC_MESSAGE_MAX_BYTES
-						),
-						bearer_interceptor(auth_state.clone()),
-					);
-					let auth = InterceptedService::new(
-						limited!(AuthServer::new(auth_rpc.clone()), RPC_MESSAGE_MAX_BYTES),
-						bearer_interceptor(auth_state.clone()),
-					);
-					let blobs = InterceptedService::new(
-						limited!(BlobServer::new(BlobRpc::new(blobs.clone())), RPC_MESSAGE_MAX_BYTES),
-						bearer_interceptor(auth_state),
-					);
-					let session_control = limited!(SessionControlServer::new(SessionControlRpc::new(Arc::new(DaemonSessionAuthority))), RPC_MESSAGE_MAX_BYTES);
 					let router = Server::builder()
+						.layer(GatewayPolicyLayer::new(transport, Some(principals)))
 						.add_service(gateway)
 						.add_service(forward)
 						.add_service(inference_service)
@@ -826,45 +819,6 @@ mod gateway_policy_tests {
 	}
 }
 
-#[cfg(test)]
-mod gateway_bearer_tests {
-	use std::sync::Arc;
-
-	use omp_core::SecretString;
-	use tonic::{Code, Request, metadata::MetadataValue};
-
-	use super::{BearerAuth, RwLock};
-
-	fn request(token: &str) -> Request<()> {
-		let mut request = Request::new(());
-		request
-			.metadata_mut()
-			.insert("authorization", MetadataValue::try_from(token).expect("metadata"));
-		request
-	}
-
-	#[test]
-	fn bearer_auth_rejects_bad_tokens_and_observes_rotation() {
-		let token = Arc::new(RwLock::new(SecretString::from("first-token")));
-		let mut auth = BearerAuth { token: token.clone() };
-		let error = auth
-			.authorize(request("Bearer wrong-token"))
-			.expect_err("bad bearer must fail");
-		assert_eq!(error.code(), Code::Unauthenticated);
-		auth
-			.authorize(request("Bearer first-token"))
-			.expect("current bearer");
-
-		*token.write() = SecretString::from("rotated-token");
-		assert!(
-			auth.authorize(request("Bearer first-token")).is_err(),
-			"rotated-out bearer must stop authorizing",
-		);
-		auth
-			.authorize(request("Bearer rotated-token"))
-			.expect("rotated bearer");
-	}
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShutdownSignal {
 	Interrupt,

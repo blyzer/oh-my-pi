@@ -74,7 +74,7 @@ impl ChoreBackend for TinyChoreBackend {
 		let result = adapter
 			.generate(text.as_str(), 64, &cancel)
 			.map_err(|e| {
-				LocalError::new(LocalErrorKind::Backend, format!("GGUF generation failed: {}", e))
+				LocalError::caused(LocalErrorKind::Backend, "GGUF generation failed", e)
 			})?;
 		
 		Ok(Str::from(result))

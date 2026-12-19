@@ -23,20 +23,27 @@ use omp_proto::{
 	},
 	thread::v1::{self as thread, item, part},
 };
-use tonic::transport::Channel;
-
+use omp_rpc::GatewayConnection;
 /// Raw inference client carried by the application's `--gateway` connection.
 #[derive(Clone, Debug)]
 pub struct GatewayInference {
-	channel: Channel,
-	model:   Str,
+	connection: GatewayConnection,
+	model:      Str,
 }
 
 impl GatewayInference {
 	/// Creates a gateway inference adapter for one selected model.
 	#[must_use]
-	pub fn new(channel: Channel, model: impl Into<Str>) -> Self {
-		Self { channel, model: model.into() }
+	pub fn new(connection: GatewayConnection, model: impl Into<Str>) -> Self {
+		Self { connection, model: model.into() }
+	}
+
+	/// The gateway transport and bearer identity this adapter dials, so an
+	/// in-process child can inherit both instead of composing locally (0039-Q6a
+	/// S6).
+	#[must_use]
+	pub fn connection(&self) -> GatewayConnection {
+		self.connection.clone()
 	}
 }
 
@@ -45,7 +52,10 @@ impl omp_agent::Inference for GatewayInference {
 		&mut self,
 		request: ChatRequest,
 	) -> impl Future<Output = Result<ChatStream, Error>> + Send {
-		let mut client = InferenceClient::new(self.channel.clone());
+		let mut client = InferenceClient::with_interceptor(
+			self.connection.channel(),
+			self.connection.interceptor(),
+		);
 		let model = self.model.clone();
 		async move {
 			let open = request_frame(&request, model.as_str())?;
@@ -144,6 +154,11 @@ impl omp_agent::Inference for GatewayInference {
 			};
 			Ok(ChatStream::ordinary(Box::pin(events)))
 		}
+	}
+
+	/// Returns the authenticated gateway connection (ADR 0039 Q6a/S6).
+	fn gateway_connection(&self) -> Option<GatewayConnection> {
+		Some(self.connection.clone())
 	}
 }
 

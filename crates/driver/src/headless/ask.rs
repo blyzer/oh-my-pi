@@ -109,6 +109,7 @@ impl AskRoute {
 		}
 	}
 
+	/// Call identities currently waiting for a host answer, in filing order.
 	#[must_use]
 	pub fn pending(&self) -> Vec<Str> {
 		self.pending.lock().keys().cloned().collect()
@@ -182,7 +183,9 @@ fn align(questions: &[Question], mut selections: Vec<Selection>) -> Vec<Selectio
 /// asked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answered {
+	/// Question as it was presented to the user.
 	pub question:  Question,
+	/// Selection delivered for that question.
 	pub selection: Selection,
 	/// Where the answer was delivered from.
 	pub origin:    AnswerOrigin,

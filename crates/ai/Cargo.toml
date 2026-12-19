@@ -61,8 +61,8 @@ arc-swap.workspace = true
 async-stream.workspace = true
 brotli.workspace = true
 bytes.workspace = true
-candle-core = { workspace = true, optional = true }
-candle-nn = { workspace = true, optional = true }
+candle-core.workspace = true
+candle-nn.workspace = true
 candle-transformers = { workspace = true, optional = true }
 crc32fast.workspace = true
 fastembed = { workspace = true, optional = true }

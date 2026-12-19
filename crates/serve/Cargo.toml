@@ -10,6 +10,8 @@ description = "gRPC transport projections serving OMP inference, auth, and blob 
 readme = "README.md"
 
 [dependencies]
+tempfile.workspace = true
+zeroize.workspace = true
 async-stream.workspace = true
 bytes.workspace = true
 flume.workspace = true
@@ -22,6 +24,7 @@ omp-catalog.workspace = true
 omp-ai.workspace = true
 omp-journal.workspace = true
 omp-proto = { workspace = true, features = ["tonic"] }
+omp-rpc.workspace = true
 omp-tool.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -29,9 +32,14 @@ serde_json.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+getrandom = "0.2"
 tokio-util.workspace = true
 tonic.workspace = true
+http.workspace = true
+chrono = "0.4"
 tracing.workspace = true
+tower.workspace = true
+pin-project-lite.workspace = true
 
 [lints]
 workspace = true

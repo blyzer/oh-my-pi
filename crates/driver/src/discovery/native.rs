@@ -14,7 +14,7 @@ use std::{
 };
 
 use omp_agent::HookPhase;
-use omp_core::{ArtifactDigest, Hash32, Provenance, Str, sf};
+use omp_core::{ArtifactDigest, Hash32, Provenance, Str};
 use omp_envd::{
 	exec_settings::ExecSandboxMode,
 	exthost::{
@@ -1359,6 +1359,7 @@ mod tests {
 	use std::fs;
 
 	use omp_con::Value as ConValue;
+	use omp_core::sf;
 
 	use super::*;
 

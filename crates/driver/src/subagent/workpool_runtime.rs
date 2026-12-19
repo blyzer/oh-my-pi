@@ -44,6 +44,8 @@ pub struct KernelWorkpoolLauncher {
 	workspace_trust: omp_ext::workspace_trust::TrustDecision,
 	/// The parent's shared authentication stack (ADR 0078 S2), when offered.
 	shared_auth:     Option<crate::registry::SharedAuth>,
+	/// The parent's connected inference gateway for workers (0039-Q6a S6).
+	shared_gateway:  Option<omp_rpc::GatewayConnection>,
 }
 
 impl KernelWorkpoolLauncher {
@@ -77,6 +79,7 @@ impl KernelWorkpoolLauncher {
 			registry,
 			workspace_trust,
 			shared_auth: None,
+			shared_gateway: None,
 		}
 	}
 
@@ -85,6 +88,14 @@ impl KernelWorkpoolLauncher {
 	#[must_use]
 	pub fn with_shared_auth(mut self, shared: Option<crate::registry::SharedAuth>) -> Self {
 		self.shared_auth = shared;
+		self
+	}
+
+	/// Gives every worker the parent's connected inference gateway
+	/// (0039-Q6a S6).
+	#[must_use]
+	pub fn with_shared_gateway(mut self, gateway: Option<omp_rpc::GatewayConnection>) -> Self {
+		self.shared_gateway = gateway;
 		self
 	}
 
@@ -170,6 +181,7 @@ impl WorkpoolLauncher for KernelWorkpoolLauncher {
 			forwarded_registry,
 			workspace_trust: self.workspace_trust.clone(),
 			shared_auth: self.shared_auth.clone(),
+			shared_gateway: self.shared_gateway.clone(),
 			request: request.clone(),
 			batches: batch_rx,
 			events,
@@ -267,6 +279,7 @@ struct KernelWorkerRun {
 	forwarded_registry: Option<Arc<Registry>>,
 	workspace_trust:    omp_ext::workspace_trust::TrustDecision,
 	shared_auth:        Option<crate::registry::SharedAuth>,
+	shared_gateway:     Option<omp_rpc::GatewayConnection>,
 	request:            WorkerSpawn,
 	batches:            flume::Receiver<WorkerBatch>,
 	events:             flume::Sender<WorkerEvent>,
@@ -350,6 +363,7 @@ async fn run_kernel_worker_inner(
 		agent: Some(AgentName::new(run.request.agent.clone())),
 		workspace_trust: WorkspaceTrustSource::Fixed(run.workspace_trust.clone()),
 		shared_auth: run.shared_auth.clone(),
+		shared_gateway: run.shared_gateway.clone(),
 		..crate::headless::kernel::KernelOptions::default()
 	};
 	let composed = crate::headless::kernel::compose_kernel(

@@ -145,6 +145,13 @@ pub trait Inference: Send {
 		let _ = session;
 	}
 
+	/// Returns the authenticated gateway connection if this inference stack
+	/// dials a remote gateway (ADR 0039 Q6a S6). Returns None for local
+	/// production stacks.
+	fn gateway_connection(&self) -> Option<omp_rpc::GatewayConnection> {
+		None
+	}
+
 	/// Re-derives disposable host-side indexes from the selected session DOM.
 	/// Inference stacks without environment-owned session tools keep the
 	/// default no-op.

@@ -114,6 +114,9 @@ pub struct DriverSubagentSpawner {
 	/// The parent's shared authentication stack for children (ADR 0078 S2);
 	/// `None` composes each child's own.
 	pub shared_auth:     Option<crate::registry::SharedAuth>,
+	/// The parent's connected inference gateway for children (0039-Q6a S6);
+	/// `None` composes each child's inference locally.
+	pub shared_gateway:  Option<omp_rpc::GatewayConnection>,
 }
 
 impl SubagentSpawner for DriverSubagentSpawner {
@@ -157,6 +160,7 @@ impl SubagentSpawner for DriverSubagentSpawner {
 				child,
 				workspace_trust: &self.workspace_trust,
 				shared_auth: self.shared_auth.as_ref(),
+				shared_gateway: self.shared_gateway.as_ref(),
 			})
 			.map_err(|source| TaskFault { message: crate::fault(source) })?;
 			let handle = prepared.handle;
@@ -237,6 +241,7 @@ pub struct TaskSessionTool {
 	model:           Str,
 	workspace_trust: TrustDecision,
 	shared_auth:     Option<crate::registry::SharedAuth>,
+	shared_gateway:  Option<omp_rpc::GatewayConnection>,
 	spec:            ToolSpec,
 	/// Parent mutator for the completion probe (ADR 0056 P3); `None` unless an
 	/// interactive host composed this session.
@@ -270,6 +275,7 @@ impl TaskSessionTool {
 			model,
 			workspace_trust,
 			shared_auth: None,
+			shared_gateway: None,
 			spec: omp_tools::task::spec(),
 			probe: None,
 		}
@@ -282,6 +288,14 @@ impl TaskSessionTool {
 	#[must_use]
 	pub fn with_shared_auth(mut self, shared: Option<crate::registry::SharedAuth>) -> Self {
 		self.shared_auth = shared;
+		self
+	}
+
+	/// Gives this session's children the parent's connected inference
+	/// gateway (0039-Q6a S6).
+	#[must_use]
+	pub fn with_shared_gateway(mut self, gateway: Option<omp_rpc::GatewayConnection>) -> Self {
+		self.shared_gateway = gateway;
 		self
 	}
 
@@ -355,6 +369,7 @@ impl SessionTool for TaskSessionTool {
 					child,
 					workspace_trust: &self.workspace_trust,
 					shared_auth: self.shared_auth.as_ref(),
+					shared_gateway: self.shared_gateway.as_ref(),
 				}) {
 					Ok(prepared) => prepared,
 					Err(source) => {
@@ -714,6 +729,9 @@ pub struct SpawnRequest<'a> {
 	/// The parent's shared authentication stack; the child reuses it unless it
 	/// carries an invocation key (ADR 0078 S2).
 	pub shared_auth:     Option<&'a crate::registry::SharedAuth>,
+	/// The parent's connected inference gateway for this child
+	/// (0039-Q6a S6); the child dials it instead of composing locally.
+	pub shared_gateway:  Option<&'a omp_rpc::GatewayConnection>,
 	/// Typed child request.
 	pub child:           ChildRequest,
 }
@@ -763,6 +781,7 @@ pub async fn spawn_child(
 #[derive(Clone)]
 struct PreparedChild {
 	shared_auth:     Option<crate::registry::SharedAuth>,
+	shared_gateway:  Option<omp_rpc::GatewayConnection>,
 	data_dir:        PathBuf,
 	project_root:    PathBuf,
 	sessions_dir:    PathBuf,
@@ -802,6 +821,7 @@ impl PreparedChild {
 			agent: Some(AgentName::new(self.agent.clone())),
 			workspace_trust: WorkspaceTrustSource::Fixed(self.workspace_trust.clone()),
 			shared_auth: self.shared_auth.clone(),
+			shared_gateway: self.shared_gateway.clone(),
 			..KernelOptions::default()
 		}
 	}
@@ -960,6 +980,7 @@ fn prepare_child(
 		paused,
 		workspace_trust: request.workspace_trust.clone(),
 		shared_auth: request.shared_auth.cloned(),
+		shared_gateway: request.shared_gateway.cloned(),
 		label_grace: super::description::DEFAULT_GRACE,
 	})
 }
@@ -2135,6 +2156,7 @@ mod tests {
 		let (_, incoming) = flume::unbounded();
 		PreparedChild {
 			shared_auth:     None,
+			shared_gateway:  None,
 			data_dir:        root.join("data"),
 			project_root:    root.join("proj"),
 			sessions_dir:    root.join("sessions"),

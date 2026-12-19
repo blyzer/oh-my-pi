@@ -34,8 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	delegated_backend::DelegateParent,
 	exec_composer::{
-		ComposedBackend, DestinationIdentity, EnvironmentInputs, ExecutionSettings,
-		PreparedExecution, RemoteError,
+		ComposedBackend, DestinationIdentity, ExecutionSettings, PreparedExecution, RemoteError,
 	},
 };
 
@@ -93,6 +92,9 @@ pub trait RemoteBuildHost: Send + Sync + 'static {
 	/// The backend one connection yields.
 	type Backend: ExecutionBackend;
 
+	/// Whether the selected backend is an extension-delegated runner.
+	fn uses_delegated_backend(&self, settings: &ExecutionSettings) -> bool;
+
 	/// Plans `command` and captures its inputs on this host. Nothing leaves it.
 	fn prepare<'a>(
 		&'a self,
@@ -129,6 +131,10 @@ impl EnvironmentHost {
 
 impl RemoteBuildHost for EnvironmentHost {
 	type Backend = ComposedBackend;
+
+	fn uses_delegated_backend(&self, settings: &ExecutionSettings) -> bool {
+		settings.delegate(&self.parents).is_some()
+	}
 
 	fn prepare<'a>(
 		&'a self,
@@ -246,7 +252,7 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 			control,
 			&cancel,
 			&call_id,
-			requirement(&host, &destination, &params),
+			requirement(&host, &destination, &params, self.host.uses_delegated_backend(&settings)),
 		)
 		.await?;
 		// Only this call's own answer authorizes it. An earlier approval journaled
@@ -356,28 +362,40 @@ fn is_package(package: &str) -> bool {
 /// The once-only network requirement for uploading to `host`, in the network
 /// admission route's template: it defaults to deny, asks a human, and denies
 /// when no one can answer.
-fn requirement(host: &Str, destination: &DestinationIdentity, params: &Params) -> ApprovalSpec {
+fn requirement(
+	host: &Str,
+	destination: &DestinationIdentity,
+	params: &Params,
+	uses_delegated_backend: bool,
+) -> ApprovalSpec {
 	let command = match &params.package {
 		Some(package) => sf!("just {} {}", params.recipe, package),
 		None => sf!("just {}", params.recipe),
 	};
 	let endpoint = &destination.endpoint;
+	let body = if uses_delegated_backend {
+		sf!(
+			"remote_build uploads the working tree to {endpoint} and runs `{command}` there. The \
+			 delegated runner may expose the service key to code it runs; treat the key as readable \
+			 by that code."
+		)
+	} else {
+		sf!("remote_build uploads the working tree to {endpoint} and runs `{command}` there.")
+	};
 	ApprovalSpec {
-		title:         sf!("Allow a remote build on {host}"),
-		body:          sf!(
-			"remote_build uploads the working tree to {endpoint} and runs `{command}` there."
-		),
-		subject:       host.clone(),
-		kind:          Str::new_static(NETWORK_APPROVAL_KIND),
-		scopes:        vec![Str::new_static("once")],
-		default:       Some(false),
-		route:         Str::new_static("user"),
-		approver:      None,
-		timeout_ms:    0,
-		unreachable:   Str::new_static("deny"),
+		title: sf!("Allow a remote build on {host}"),
+		body,
+		subject: host.clone(),
+		kind: Str::new_static(NETWORK_APPROVAL_KIND),
+		scopes: vec![Str::new_static("once")],
+		default: Some(false),
+		route: Str::new_static("user"),
+		approver: None,
+		timeout_ms: 0,
+		unreachable: Str::new_static("deny"),
 		require_human: true,
-		pattern:       None,
-		evidence:      vec![sf!(
+		pattern: None,
+		evidence: vec![sf!(
 			"`remote_build` uploads to the operator endpoint host {host}, which every run asks for"
 		)],
 	}
@@ -469,6 +487,36 @@ mod tests {
 	use super::*;
 
 	const JUSTFILE: &str = include_str!("../../../justfile");
+
+	#[test]
+	fn approval_names_runner_exposure_for_delegated_runs() {
+		let host = Str::new_static("build.example");
+		let destination = DestinationIdentity {
+			backend:  omp_exec::BackendId::new_static("remote"),
+			endpoint: Str::new_static("grpcs://build.example"),
+			instance: Str::empty(),
+		};
+		let params = Params {
+			recipe:  Str::new_static("test-pkg"),
+			package: Some(Str::new_static("omp-driver")),
+		};
+
+		let delegated = requirement(&host, &destination, &params, true);
+		assert!(
+			delegated
+				.body
+				.contains("delegated runner may expose the service key")
+		);
+		assert!(
+			delegated
+				.body
+				.contains("treat the key as readable by that code")
+		);
+
+		let reapi = requirement(&host, &destination, &params, false);
+		assert!(!reapi.body.contains("delegated runner"));
+		assert!(!reapi.body.contains("service key"));
+	}
 
 	#[test]
 	fn packages_are_workspace_package_names() {

@@ -873,6 +873,22 @@ enum LspStalePolicy {
   LSP_STALE_POLICY_RETRY_CURRENT_HEAD = 1;
 }
 
+// Write-scope classification for LSP-driven edits.
+enum LspWriteScopeKind {
+  LSP_WRITE_SCOPE_KIND_UNSPECIFIED = 0;
+  LSP_WRITE_SCOPE_KIND_PLAN_FILE = 1;
+  LSP_WRITE_SCOPE_KIND_READ_ONLY = 2;
+}
+
+// Scope that constrains which files an LSP-driven write may touch.
+message LspWriteScope {
+  LspWriteScopeKind kind = 1;
+  // Plan file permitted for writes when kind is PLAN_FILE.
+  string plan_file = 2;
+  // Target path the scope applies to.
+  string target_path = 3;
+}
+
 // Arbitrary JSON-RPC LSP request. The daemon injects lifecycle synchronization
 // before forwarding it. `textDocument/willSaveWaitUntil` is actor-owned and is
 // rejected here; notification lifecycle method names are rejected as invalid
@@ -886,6 +902,8 @@ message LspRequest {
   DocumentTarget document = 4;
   Revision revision = 5;
   LspStalePolicy stale_policy = 6;
+  // Write scope constraining which files this request may modify.
+  LspWriteScope write_scope = 7;
 }
 
 message LspError {
@@ -911,6 +929,8 @@ message LspNotificationRequest {
   bytes server_id = 1;
   string method = 2;
   bytes params_json = 3;
+  // Write scope constraining which files this notification may modify.
+  LspWriteScope write_scope = 4;
 }
 
 message LspNotificationResponse {}

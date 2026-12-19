@@ -2,7 +2,10 @@
 //! control services.
 
 pub mod auth;
+pub mod gateway_tokens;
+pub mod identity;
 pub mod blob;
+mod util;
 pub mod inference;
 pub mod session;
 
@@ -13,3 +16,4 @@ pub use session::{
 	ControlContext, ControlScope, ScopeSet, SessionControlAuthority, SessionControlError,
 	SessionControlRpc,
 };
+pub mod policy_layer;

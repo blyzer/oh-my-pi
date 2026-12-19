@@ -54,6 +54,7 @@ pub mod path_ops;
 pub mod position;
 mod protocol;
 mod rebase;
+mod write_scope;
 /// Compact structural summaries of document content.
 pub mod summary;
 /// Revision-aware document transaction planning and application.

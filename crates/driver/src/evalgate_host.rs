@@ -31,7 +31,7 @@ use omp_evalgate::{
 	CaseMeans, DEFAULT_PLATEAU, DEFAULT_TEST_FRACTION, Direction, GateError, Goal, PlanError,
 	PlanInput, PriceOverride, Row, RowError, SplitError, Stop, Variant, VariantData, VariantError,
 };
-use omp_tools::ask::{OptionItem, Question, Selection};
+use omp_tools::ask::{OptionItem, Question};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -58,79 +58,167 @@ const REVISE: &str = "Revise";
 /// bridge boundary in [`EvalgateEnv::call`].
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
+	/// A flow-store operation failed.
 	#[error(transparent)]
 	Store(#[from] store::StoreError),
+	/// The eval-gate rejected the flow state or supplied data.
 	#[error(transparent)]
 	Gate(#[from] GateError),
+	/// The requested plan is invalid.
 	#[error(transparent)]
 	Plan(#[from] PlanError),
+	/// The requested split is invalid.
 	#[error(transparent)]
 	Split(#[from] SplitError),
+	/// A variant name or definition is invalid.
 	#[error(transparent)]
 	BadVariant(#[from] VariantError),
+	/// A host response could not be encoded.
 	#[error(transparent)]
 	Encode(#[from] serde_json::Error),
+	/// The request body is not a valid JSON object.
 	#[error("evalgate: invalid request: {source}")]
-	Request { source: serde_json::Error },
+	Request {
+		/// The JSON decoding failure.
+		source: serde_json::Error,
+	},
+	/// An input line is not valid JSON.
 	#[error("line {line} is not JSON: {source}")]
-	Line { line: usize, source: serde_json::Error },
+	Line {
+		/// The one-based input line number.
+		line:   usize,
+		/// The JSON decoding failure.
+		source: serde_json::Error,
+	},
+	/// A JSON line does not describe a valid result row.
 	#[error("line {line}: {source}")]
-	Row { line: usize, source: RowError },
+	Row {
+		/// The one-based input line number.
+		line:   usize,
+		/// Why the result row is invalid.
+		source: RowError,
+	},
+	/// A result row does not match the requested shape.
 	#[error(transparent)]
 	RowShape(#[from] RowError),
+	/// The operator has not enabled eval-gate for this session.
 	#[error("evalgate is disabled: engage /ratchet or set sv_evalgate_enabled for this session")]
 	Disabled,
+	/// The request needs a user-present interactive session.
 	#[error(
 		"evalgate needs an interactive session: init, plan, split and approve are refused without a \
 		 user to answer"
 	)]
 	Headless,
+	/// Initialization did not include cases, harness, and change paths.
 	#[error("init needs at least one cases path, one harness path and one change path")]
 	InitIncomplete,
+	/// A request value exceeds its byte limit.
 	#[error("{label} is longer than {limit} bytes")]
-	TooLong { label: &'static str, limit: usize },
+	TooLong {
+		/// Name of the request value that exceeded its limit.
+		label: &'static str,
+		/// Maximum accepted byte length.
+		limit: usize,
+	},
+	/// A request contains too many paths in one group.
 	#[error("{label} lists more than {limit} paths")]
-	TooManyPaths { label: &'static str, limit: usize },
+	TooManyPaths {
+		/// Name of the path list that exceeded its limit.
+		label: &'static str,
+		/// Maximum accepted path count.
+		limit: usize,
+	},
+	/// An approval preview contains too many entries to show in full.
 	#[error("{label} lists more than {limit} entries; an approval must show every one")]
-	PreviewTooLarge { label: &'static str, limit: usize },
+	PreviewTooLarge {
+		/// Name of the preview list that exceeded its limit.
+		label: &'static str,
+		/// Maximum number of entries shown in full.
+		limit: usize,
+	},
+	/// A change path overlaps a protected input path.
 	#[error("change path {edit:?} overlaps {label} path {other:?}")]
-	Overlap { edit: String, label: &'static str, other: String },
+	Overlap {
+		/// Change path that overlaps a protected input path.
+		edit:  String,
+		/// Name of the protected path group.
+		label: &'static str,
+		/// Protected input path that overlaps the change.
+		other: String,
+	},
+	/// The flow's inputs are frozen by an already-gated baseline.
 	#[error(
 		"flow {flow} already has a gated baseline, so its inputs cannot change; start a new flow \
 		 name"
 	)]
-	Frozen { flow: String },
+	Frozen {
+		/// Flow whose baseline already fixes its input data.
+		flow: String,
+	},
+	/// A required path group has not been configured.
 	#[error("no {label} paths are configured; call init first")]
-	NoPaths { label: &'static str },
+	NoPaths {
+		/// Name of the missing path group.
+		label: &'static str,
+	},
+	/// No goal has been configured for the flow.
 	#[error("no goal is set; call plan first")]
 	NoGoal,
+	/// No repetition count has been configured for the flow.
 	#[error("no reps are set; call plan first")]
 	NoReps,
+	/// No runner command has been configured for the flow.
 	#[error("no runner command is set; call plan with a command first")]
 	NoCommand,
+	/// The flow has not been split into variants.
 	#[error("the cases are not split; call split first")]
 	NotSplit,
+	/// The configured goal exceeds the accepted size.
 	#[error("goal lists are too long")]
 	GoalTooLong,
+	/// The flow has more price entries than the host accepts.
 	#[error("prices has too many models")]
 	PricesTooMany,
+	/// The configured price for a model is invalid.
 	#[error("price for {model:?} must be finite and not negative")]
-	BadPrice { model: String },
+	BadPrice {
+		/// Model with an invalid price.
+		model: String,
+	},
+	/// The requested split contains too many cases.
 	#[error("split has too many cases")]
 	SplitTooMany,
+	/// Result and error data exceed the host's accepted size.
 	#[error("results or errors exceed the size the host accepts")]
 	RowsTooLarge,
+	/// The request contains more trace names than the host accepts.
 	#[error("too many trace names")]
 	TooManyTraces,
+	/// One or more models used by the results have no configured price.
 	#[error(
 		"unpriced_model: cost_usd is part of the goal but these models have no price: {models}; add \
 		 prices in plan or use priced models"
 	)]
-	Unpriced { models: String },
+	Unpriced {
+		/// Models used by the results that have no configured price.
+		models: String,
+	},
+	/// One or more approval stages no longer match their current inputs.
 	#[error("approvals are not current ({missing}); call approve for each stage")]
-	NotCurrent { missing: String },
+	NotCurrent {
+		/// Approval stages that need a fresh user decision.
+		missing: String,
+	},
+	/// The request supplied a variant other than the one expected by the flow.
 	#[error("next variant is {expected}; got {got}")]
-	OutOfSequence { expected: Variant, got: Variant },
+	OutOfSequence {
+		/// Variant expected by the flow state machine.
+		expected: Variant,
+		/// Variant supplied by the request.
+		got:      Variant,
+	},
+	/// A saved round snapshot is not valid UTF-8.
 	#[error("round snapshot is not UTF-8")]
 	NotUtf8,
 }
@@ -1226,6 +1314,7 @@ fn usage_cost(
 
 #[cfg(test)]
 mod tests {
+	use omp_tools::ask::Selection;
 	use parking_lot::Mutex;
 	use tempfile::TempDir;
 

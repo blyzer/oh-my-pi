@@ -16,6 +16,7 @@ use omp_core::Str;
 pub mod client;
 pub mod device_auth;
 pub mod framing;
+pub mod gateway_auth;
 pub mod health;
 pub mod hello;
 pub mod policy;
@@ -30,8 +31,9 @@ use std::{
 };
 
 pub use device_auth::{DeviceAuthError, DeviceKey, load_or_generate as device_load_or_generate};
+pub use gateway_auth::{GatewayBearerInterceptor, GatewayConnection};
 pub use health::{HealthReporter, health_service};
-pub use hello::{HelloService, MIN_SCHEMA_REV, Peer, handshake};
+pub use hello::{HelloService, MIN_SCHEMA_REV, Peer, handshake, handshake_with_interceptor};
 pub use policy::{ListenerPolicy, ListenerSecurity, PolicyError};
 pub use tls::{Acceptor, TlsConfig, TlsConn, TlsIncoming, TlsInfo, client_tls};
 use tonic::transport;

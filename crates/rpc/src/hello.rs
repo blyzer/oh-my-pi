@@ -4,7 +4,7 @@ use omp_core::{Str, str::IntoStr};
 use omp_proto::gateway::v1::{
 	HelloRequest, HelloResponse, gateway_client::GatewayClient, gateway_server::Gateway,
 };
-use tonic::{Request, Response, Status, transport::Channel};
+use tonic::{Request, Response, Status, service::Interceptor, transport::Channel};
 
 use crate::Error;
 
@@ -88,16 +88,45 @@ async fn handshake_at(
 	capabilities: &[&str],
 	client_rev: u32,
 ) -> Result<Peer, Error> {
-	let request = HelloRequest {
-		client:       client.to_owned(),
-		schema_rev:   client_rev,
-		capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
-	};
+	let request = hello_request(client, capabilities, client_rev);
 	let response = GatewayClient::new(channel)
 		.hello(request)
 		.await?
 		.into_inner();
+	peer_from_response(response, client_rev)
+}
 
+/// Performs the mandatory Hello handshake through a gateway auth interceptor.
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(rpc.service = "gateway", rpc.method = "hello", client = %client, capability_count = capabilities.len())
+)]
+pub async fn handshake_with_interceptor<I>(
+	channel: Channel,
+	client: &str,
+	capabilities: &[&str],
+	interceptor: I,
+) -> Result<Peer, Error>
+where
+	I: Interceptor + Clone + Send + Sync + 'static,
+{
+	let response = GatewayClient::with_interceptor(channel, interceptor)
+		.hello(hello_request(client, capabilities, omp_proto::SCHEMA_REV))
+		.await?
+		.into_inner();
+	peer_from_response(response, omp_proto::SCHEMA_REV)
+}
+
+fn hello_request(client: &str, capabilities: &[&str], client_rev: u32) -> HelloRequest {
+	HelloRequest {
+		client:       client.to_owned(),
+		schema_rev:   client_rev,
+		capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+	}
+}
+
+fn peer_from_response(response: HelloResponse, client_rev: u32) -> Result<Peer, Error> {
 	if response.schema_rev < client_rev {
 		tracing::warn!(
 			server_schema_rev = response.schema_rev,
@@ -138,8 +167,8 @@ async fn handshake_at(
 mod tests {
 	use std::path::{Path, PathBuf};
 
-	use omp_core::IntoStr;
-	use omp_proto::gateway::v1::gateway_server::GatewayServer;
+	use omp_core::{IntoStr, SecretString};
+	use omp_proto::gateway::v1::gateway_server::{Gateway, GatewayServer};
 	use tempfile::TempDir;
 	use tonic::transport::Server;
 	use tonic_health::pb::{
@@ -147,7 +176,7 @@ mod tests {
 	};
 
 	use super::*;
-	use crate::{health_service, uds};
+	use crate::{GatewayBearerInterceptor, health_service, uds};
 
 	async fn serve(path: &Path) {
 		let incoming = uds::listen(path).await.expect("test UDS should bind");
@@ -163,6 +192,43 @@ mod tests {
 				.await
 				.expect("test server should run");
 		});
+	}
+
+	async fn serve_authenticated(path: &Path) {
+		let incoming = uds::listen(path).await.expect("test UDS should bind");
+		tokio::spawn(async move {
+			Server::builder()
+				.add_service(GatewayServer::new(AuthenticatedHello))
+				.serve_with_incoming(incoming)
+				.await
+				.expect("test server should run");
+		});
+	}
+
+	#[derive(Clone)]
+	struct AuthenticatedHello;
+
+	#[tonic::async_trait]
+	impl Gateway for AuthenticatedHello {
+		async fn hello(
+			&self,
+			request: Request<HelloRequest>,
+		) -> Result<Response<HelloResponse>, Status> {
+			if request
+				.metadata()
+				.get("authorization")
+				.and_then(|value| value.to_str().ok())
+				!= Some("Bearer gateway-test-token")
+			{
+				return Err(Status::unauthenticated("valid bearer required"));
+			}
+			Ok(Response::new(HelloResponse {
+				schema_rev:     omp_proto::SCHEMA_REV,
+				min_schema_rev: MIN_SCHEMA_REV,
+				capabilities:   vec!["inference.native".to_owned()],
+				server_version: "test-server".to_owned(),
+			}))
+		}
 	}
 
 	fn socket(tempdir: &TempDir) -> PathBuf {
@@ -184,6 +250,33 @@ mod tests {
 		assert!(peer.has("inference.turn"));
 		assert!(peer.has("blob.v1"));
 		assert!(!peer.has("search"));
+	}
+
+	#[tokio::test]
+	async fn authenticated_handshake_sends_bearer_metadata() {
+		let tempdir = tempfile::tempdir().expect("temporary directory should be created");
+		let socket = socket(&tempdir);
+		serve_authenticated(&socket).await;
+		let channel = uds::connect(&socket).await.expect("client should connect");
+		let peer = handshake_with_interceptor(
+			channel.clone(),
+			"test-client",
+			&["inference.native"],
+			GatewayBearerInterceptor::new(Some(SecretString::from("gateway-test-token"))),
+		)
+		.await
+		.expect("the configured bearer reaches the Hello service");
+		assert!(peer.has("inference.native"));
+
+		let error = handshake_with_interceptor(
+			channel,
+			"test-client",
+			&[],
+			GatewayBearerInterceptor::default(),
+		)
+		.await
+		.expect_err("missing bearer is rejected");
+		assert!(matches!(error, Error::Rpc(status) if status.code() == tonic::Code::Unauthenticated));
 	}
 
 	#[tokio::test]

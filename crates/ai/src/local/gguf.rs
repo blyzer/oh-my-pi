@@ -8,7 +8,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "local-stt")]
 use candle_core::{Device, Result, Tensor};
+#[cfg(feature = "local-stt")]
 use candle_nn::VarBuilder;
 use omp_core::Str;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +22,7 @@ use super::{
 	},
 	tiny_catalog::model,
 };
+use crate::local::artifact::ArtifactError;
 
 /// Configuration for a Candle GGUF runtime.
 #[derive(Clone, Debug)]
@@ -71,14 +74,20 @@ pub fn availability() -> AvailabilityEvidence {
 
 /// Lazy, serialized Candle GGUF engine.
 struct GGUFEngine {
+	#[cfg(feature = "local-stt")]
 	device: Device,
+	#[cfg(not(feature = "local-stt"))]
+	_device: (),
 	context: Option<GgufContext>,
 }
 
 impl GGUFEngine {
 	/// Loads the GGUF model and prepares the context.
 	pub fn load(config: &GGUFConfig) -> LocalResult<Self> {
-		let device = Device::cpu();
+		#[cfg(feature = "local-stt")]
+        let device = Device::Cpu;
+    #[cfg(not(feature = "local-stt"))]
+        let _device = ();
 		
 		// Note: In a real implementation, we would use candle-gguf to load
 		// the model and prepare the context. This is a stub for now.
@@ -88,7 +97,13 @@ impl GGUFEngine {
 		
 		let context = None; // Placeholder
 		
-		Ok(Self { device, context })
+		Ok(Self {
+        #[cfg(feature = "local-stt")]
+        device,
+        #[cfg(not(feature = "local-stt"))]
+        _device: (),
+        context,
+    })
 	}
 	
 	/// Generates tokens from the provided prompt.
@@ -129,8 +144,9 @@ impl GGUFAdapter {
 	) -> LocalResult<Self> {
 		let config = GGUFConfig::from_spec(spec, &ArtifactStore::open("/tmp")?, &LocalCancellation::new())?;
 		
+		let loader_config = config.clone();
 		let runtime = LocalRuntime::new(
-			|| load_engine(&config),
+			move || load_engine(&loader_config),
 			memory,
 			config.resident_bytes,
 			config.max_concurrency,

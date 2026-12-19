@@ -70,6 +70,9 @@ pub enum AttemptClass {
 	Succeeded,
 	/// The route or its provider endpoint failed.
 	RouteFault,
+	/// The provider refused the attempt because the account reached a usage or
+	/// billing limit, so the failure is account-scoped rather than route-scoped.
+	UsageLimited,
 	/// The failure belongs to the account, the request, the caller or the model
 	/// output, so it says nothing about the route.
 	Unattributed,
@@ -78,11 +81,13 @@ pub enum AttemptClass {
 impl AttemptClass {
 	/// Classifies a failed attempt from its structured failure category.
 	///
-	/// Rate, quota and credential failures are account-scoped and belong to the
-	/// account pool (PRV-02); counting them here would route around a provider's
-	/// usage limits (ADR 0077 Decision 4). `ResourceExhausted` is what HTTP 5xx
-	/// and provider overload responses map to. A deadline is not attributed
-	/// because the caller's budget, not the route, may have run out.
+	/// Rate, quota and payment failures are account-scoped usage limits and
+	/// belong to the account pool (PRV-02); counting them here would route
+	/// around a provider's usage limits (ADR 0077 Decision 4). Credential and
+	/// other request, caller and model-output failures say nothing about the
+	/// route either. `ResourceExhausted` is what HTTP 5xx and provider overload
+	/// responses map to. A deadline is not attributed because the caller's
+	/// budget, not the route, may have run out.
 	pub const fn from_error_kind(kind: ErrorKind) -> Self {
 		match kind {
 			ErrorKind::Dns
@@ -92,6 +97,9 @@ impl AttemptClass {
 			| ErrorKind::StreamCorruption
 			| ErrorKind::ProviderContractMismatch
 			| ErrorKind::ResourceExhausted => Self::RouteFault,
+			ErrorKind::RateLimited | ErrorKind::QuotaExhausted | ErrorKind::PaymentRequired => {
+				Self::UsageLimited
+			},
 			ErrorKind::Cancelled
 			| ErrorKind::DeadlineExceeded
 			| ErrorKind::BudgetExhausted
@@ -100,9 +108,6 @@ impl AttemptClass {
 			| ErrorKind::CredentialStorageUnavailable
 			| ErrorKind::Authorization
 			| ErrorKind::AccountDisabled
-			| ErrorKind::RateLimited
-			| ErrorKind::QuotaExhausted
-			| ErrorKind::PaymentRequired
 			| ErrorKind::InvalidRequest
 			| ErrorKind::TargetNotFound
 			| ErrorKind::CapabilityUnknown
@@ -192,9 +197,9 @@ impl RouteEvidenceObserver {
 
 	/// Folds one finished attempt observed at `now`.
 	///
-	/// Unattributed failures leave no trace.
+	/// Usage-limited and unattributed failures leave no route trace.
 	pub fn record(&self, observation: &AttemptObservation, now: Instant) {
-		if observation.class == AttemptClass::Unattributed {
+		if matches!(observation.class, AttemptClass::UsageLimited | AttemptClass::Unattributed) {
 			return;
 		}
 		self
@@ -270,7 +275,7 @@ impl RouteState {
 					self.failures.clear();
 				}
 			},
-			AttemptClass::Unattributed => {},
+			AttemptClass::UsageLimited | AttemptClass::Unattributed => {},
 		}
 	}
 
@@ -531,6 +536,17 @@ mod tests {
 	}
 
 	#[test]
+	fn usage_limited_failures_leave_no_trace() {
+		let observer = observer();
+		let a = route("a");
+		let base = Instant::now();
+		for _ in 0..10 * observer.policy().degrade_after {
+			observer.record(&observation(&a, AttemptClass::UsageLimited, 1), base);
+		}
+		assert!(observer.evidence(base).is_empty());
+	}
+
+	#[test]
 	fn unattributed_failures_leave_no_trace() {
 		let observer = observer();
 		let a = route("a");
@@ -554,10 +570,10 @@ mod tests {
 		] {
 			assert_eq!(AttemptClass::from_error_kind(kind), AttemptClass::RouteFault, "{kind:?}");
 		}
+		for kind in [ErrorKind::RateLimited, ErrorKind::QuotaExhausted, ErrorKind::PaymentRequired] {
+			assert_eq!(AttemptClass::from_error_kind(kind), AttemptClass::UsageLimited, "{kind:?}");
+		}
 		for kind in [
-			ErrorKind::RateLimited,
-			ErrorKind::QuotaExhausted,
-			ErrorKind::PaymentRequired,
 			ErrorKind::Authentication,
 			ErrorKind::Authorization,
 			ErrorKind::AccountDisabled,

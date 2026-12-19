@@ -6664,6 +6664,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "microvm"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7776,6 +7783,7 @@ dependencies = [
  "omp-exec",
  "omp-journal",
  "omp-proto",
+ "omp-rpc",
  "omp-scribe",
  "omp-session",
  "omp-snapcompact",
@@ -8665,6 +8673,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-exec-microvm"
+version = "2.0.0"
+dependencies = [
+ "omp-core",
+]
+
+[[package]]
 name = "omp-exec-reapi"
 version = "2.0.0"
 dependencies = [
@@ -9120,8 +9135,11 @@ version = "2.0.0"
 dependencies = [
  "async-stream",
  "bytes",
+ "chrono",
  "flume",
  "futures",
+ "getrandom 0.2.17",
+ "http",
  "im",
  "omp-agent",
  "omp-ai",
@@ -9129,17 +9147,22 @@ dependencies = [
  "omp-core",
  "omp-journal",
  "omp-proto",
+ "omp-rpc",
  "omp-session",
  "omp-tool",
  "parking_lot",
+ "pin-project-lite",
  "serde",
  "serde_json",
  "strum",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tonic",
+ "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

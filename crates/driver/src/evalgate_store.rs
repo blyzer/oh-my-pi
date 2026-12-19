@@ -34,31 +34,43 @@ pub enum StoreError {
 		"flow name {name:?} must be 1 to 64 ASCII letters, digits, '-' or '_', starting with a \
 		 letter or digit"
 	)]
-	InvalidFlowName { name: String },
+	InvalidFlowName {
+		/// Flow name that failed validation.
+		name: String,
+	},
 	/// A configured path is absolute, empty, or climbs out of the project.
 	#[error("configured path {rel:?} must be relative and stay inside the project")]
-	PathOutsideProject { rel: String },
+	PathOutsideProject {
+		/// Configured path that failed validation.
+		rel: String,
+	},
 	/// The owner's data directory could not be resolved.
 	#[error(transparent)]
 	DataDir(#[from] DataDirError),
 	/// The project root could not be canonicalized.
 	#[error("project root {path:?} cannot be resolved")]
 	Project {
+		/// Project root that could not be resolved.
 		path:   PathBuf,
+		/// Underlying canonicalization error.
 		#[source]
 		source: io::Error,
 	},
 	/// A stored or configured file could not be read or written.
 	#[error("I/O failed at {path:?}")]
 	Io {
+		/// File or directory involved in the failed operation.
 		path:   PathBuf,
+		/// Underlying filesystem error.
 		#[source]
 		source: io::Error,
 	},
 	/// The stored state does not parse in this format.
 	#[error("flow state at {path:?} is corrupt")]
 	Corrupt {
+		/// State file that could not be decoded.
 		path:   PathBuf,
+		/// Underlying JSON decoding error.
 		#[source]
 		source: serde_json::Error,
 	},
@@ -68,7 +80,14 @@ pub enum StoreError {
 		"flow state at {path:?} changed on disk (loaded revision {expected}, found {found}); reopen \
 		 the flow"
 	)]
-	Stale { path: PathBuf, expected: u64, found: u64 },
+	Stale {
+		/// State file whose revision changed.
+		path:     PathBuf,
+		/// Revision observed when the flow was loaded.
+		expected: u64,
+		/// Revision currently stored on disk.
+		found:    u64,
+	},
 	/// The state could not be encoded.
 	#[error("flow state cannot be encoded")]
 	Encode(#[source] serde_json::Error),
@@ -77,10 +96,16 @@ pub enum StoreError {
 	PlanEncoding(#[source] serde_json::Error),
 	/// The round has no recorded snapshot to load.
 	#[error("round {variant} has no recorded snapshot")]
-	RoundNotRecorded { variant: String },
+	RoundNotRecorded {
+		/// Variant whose result snapshot is missing.
+		variant: String,
+	},
 	/// A round snapshot no longer matches the digest recorded for it.
 	#[error("round snapshot at {path:?} no longer matches its recorded digest")]
-	SnapshotTampered { path: PathBuf },
+	SnapshotTampered {
+		/// Snapshot whose contents do not match the recorded digest.
+		path: PathBuf,
+	},
 	/// The atomic commit failed or was refused.
 	#[error(transparent)]
 	Commit(#[from] omp_cache::atomic::Error),
@@ -125,23 +150,31 @@ pub struct StoredFlow {
 /// A price the operator set for one model, in USD per million tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredPrice {
+	/// Input-token price in USD per million tokens.
 	pub input:  f64,
+	/// Output-token price in USD per million tokens.
 	pub output: f64,
 }
 
 /// Host-owned configuration of one flow, set by init and plan (ADR 0061 R2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FlowConfig {
+	/// Case and training-input paths, relative to the project root.
 	#[serde(default)]
 	pub cases:      Vec<String>,
+	/// Harness and grader paths, relative to the project root.
 	#[serde(default)]
 	pub harness:    Vec<String>,
+	/// Paths changed by the experiment, relative to the project root.
 	#[serde(default)]
 	pub change:     Vec<String>,
+	/// Paths the experiment must not modify, relative to the project root.
 	#[serde(default)]
 	pub off_limits: Vec<String>,
+	/// Command template used to run a variant.
 	#[serde(default)]
 	pub command:    Option<String>,
+	/// Operator-set prices keyed by model identifier.
 	#[serde(default)]
 	pub prices:     BTreeMap<String, StoredPrice>,
 }

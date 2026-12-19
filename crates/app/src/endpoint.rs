@@ -7,7 +7,8 @@ use std::{
 	time::Duration,
 };
 
-use omp_core::Str;
+use omp_core::{SecretString, Str};
+use omp_rpc::GatewayConnection;
 use tonic::{
 	Code, transport,
 	transport::{Channel, ClientTlsConfig},
@@ -96,19 +97,28 @@ impl LocalEndpoint {
 	/// inference call. Fails closed when the Hello is missing, the schema
 	/// revisions are incompatible, or the gateway does not advertise
 	/// [`GATEWAY_INFERENCE_CAPABILITY`].
-	pub async fn connect_inference_gateway(&self) -> Result<Channel, GatewayHelloError> {
+	pub async fn connect_inference_gateway(
+		&self,
+		bearer: Option<SecretString>,
+	) -> Result<GatewayConnection, GatewayHelloError> {
 		self
-			.connect_inference_gateway_within(GATEWAY_HELLO_TIMEOUT)
+			.connect_inference_gateway_within(GATEWAY_HELLO_TIMEOUT, bearer)
 			.await
 	}
 
 	async fn connect_inference_gateway_within(
 		&self,
 		timeout: Duration,
-	) -> Result<Channel, GatewayHelloError> {
+		bearer: Option<SecretString>,
+	) -> Result<GatewayConnection, GatewayHelloError> {
 		let channel = self.connect().await.map_err(GatewayHelloError::Connect)?;
-		let hello =
-			omp_rpc::handshake(channel.clone(), CHAT_CLIENT_NAME, &[GATEWAY_INFERENCE_CAPABILITY]);
+		let connection = GatewayConnection::new(channel, bearer);
+		let hello = omp_rpc::handshake_with_interceptor(
+			connection.channel(),
+			CHAT_CLIENT_NAME,
+			&[GATEWAY_INFERENCE_CAPABILITY],
+			connection.interceptor(),
+		);
 		let peer = match tokio::time::timeout(timeout, hello).await {
 			Err(_) => {
 				return Err(GatewayHelloError::HelloTimeout { endpoint: self.to_string(), timeout });
@@ -125,7 +135,7 @@ impl LocalEndpoint {
 				server_version: peer.server_version.to_string(),
 			});
 		}
-		Ok(channel)
+		Ok(connection)
 	}
 }
 
@@ -249,7 +259,7 @@ impl From<Str> for LocalEndpoint {
 mod tests {
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-	use omp_core::Str;
+	use omp_core::{SecretString, Str};
 	use omp_proto::gateway::v1::{
 		HelloRequest, HelloResponse,
 		gateway_server::{Gateway, GatewayServer},
@@ -332,16 +342,71 @@ mod tests {
 		let router = tonic::transport::Server::builder().add_service(GatewayServer::new(hello));
 		let endpoint = serve(router).await;
 		endpoint
-			.connect_inference_gateway()
+			.connect_inference_gateway(None)
 			.await
 			.expect("a gateway advertising inference is accepted");
+	}
+
+	#[tokio::test]
+	async fn authenticated_gateway_hello_is_rejected_without_a_bearer() {
+		let endpoint = serve(
+			tonic::transport::Server::builder()
+				.add_service(GatewayServer::new(AuthenticatedStubGateway)),
+		)
+		.await;
+		let error = endpoint
+			.connect_inference_gateway(None)
+			.await
+			.expect_err("an authenticated gateway must reject a missing bearer");
+		assert!(
+			matches!(error, GatewayHelloError::Handshake(omp_rpc::Error::Rpc(status)) if status.code() == tonic::Code::Unauthenticated)
+		);
+	}
+
+	#[tokio::test]
+	async fn authenticated_gateway_hello_accepts_the_configured_bearer() {
+		let endpoint = serve(
+			tonic::transport::Server::builder()
+				.add_service(GatewayServer::new(AuthenticatedStubGateway)),
+		)
+		.await;
+		endpoint
+			.connect_inference_gateway(Some(SecretString::from("gateway-test-token")))
+			.await
+			.expect("a matching bearer authenticates the gateway Hello");
+	}
+
+	#[derive(Clone)]
+	struct AuthenticatedStubGateway;
+
+	#[tonic::async_trait]
+	impl Gateway for AuthenticatedStubGateway {
+		async fn hello(
+			&self,
+			request: Request<HelloRequest>,
+		) -> Result<Response<HelloResponse>, Status> {
+			if request
+				.metadata()
+				.get("authorization")
+				.map(|value| value.as_bytes())
+				!= Some(b"Bearer gateway-test-token".as_slice())
+			{
+				return Err(Status::unauthenticated("valid bearer required"));
+			}
+			Ok(Response::new(HelloResponse {
+				schema_rev:     omp_proto::SCHEMA_REV,
+				min_schema_rev: 1,
+				capabilities:   vec![super::GATEWAY_INFERENCE_CAPABILITY.to_owned()],
+				server_version: "stub".to_owned(),
+			}))
+		}
 	}
 
 	#[tokio::test]
 	async fn gateway_with_older_schema_revision_is_refused() {
 		let endpoint = serve(stub(0, 0, &[super::GATEWAY_INFERENCE_CAPABILITY])).await;
 		let error = endpoint
-			.connect_inference_gateway()
+			.connect_inference_gateway(None)
 			.await
 			.expect_err("an older schema revision is refused");
 		assert!(matches!(error, GatewayHelloError::Handshake(omp_rpc::Error::SchemaTooOld { .. })));
@@ -354,7 +419,7 @@ mod tests {
 		]))
 		.await;
 		let error = endpoint
-			.connect_inference_gateway()
+			.connect_inference_gateway(None)
 			.await
 			.expect_err("a gateway minimum above this client is refused");
 		assert!(matches!(
@@ -367,7 +432,7 @@ mod tests {
 	async fn gateway_with_wrong_identity_is_refused() {
 		let endpoint = serve(stub(omp_proto::SCHEMA_REV, 1, &["auth", "gateway.forward"])).await;
 		let error = endpoint
-			.connect_inference_gateway()
+			.connect_inference_gateway(None)
 			.await
 			.expect_err("a gateway without the inference capability is refused");
 		assert!(matches!(
@@ -382,7 +447,7 @@ mod tests {
 		let (_reporter, health) = tonic_health::server::health_reporter();
 		let endpoint = serve(tonic::transport::Server::builder().add_service(health)).await;
 		let error = endpoint
-			.connect_inference_gateway()
+			.connect_inference_gateway(None)
 			.await
 			.expect_err("an endpoint without a Hello service is refused");
 		assert!(matches!(error, GatewayHelloError::HelloMissing { .. }));
@@ -394,7 +459,7 @@ mod tests {
 			serve(tonic::transport::Server::builder().add_service(GatewayServer::new(SilentGateway)))
 				.await;
 		let error = endpoint
-			.connect_inference_gateway_within(std::time::Duration::from_millis(200))
+			.connect_inference_gateway_within(std::time::Duration::from_millis(200), None)
 			.await
 			.expect_err("a silent gateway is refused at the deadline");
 		assert!(matches!(error, GatewayHelloError::HelloTimeout { .. }));

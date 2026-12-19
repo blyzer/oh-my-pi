@@ -1482,9 +1482,14 @@ impl DocumentHost {
 	/// Forwards an arbitrary non-lifecycle LSP request through the authority.
 	pub async fn lsp_request(
 		&self,
-		request: pb::LspRequest,
+		mut request: pb::LspRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::LspResponse, DocumentError> {
+		// The daemon scopes the request by this field; an explicit scope wins,
+		// otherwise the invocation's own write scope rides along.
+		if request.write_scope.is_none() {
+			request.write_scope = write_scope::current().map(|scope| scope.to_proto());
+		}
 		let body = self
 			.request(client_frame::Body::LspRequest(request), cancel)
 			.await?;
@@ -1497,9 +1502,14 @@ impl DocumentHost {
 	/// Enqueues a non-lifecycle LSP notification on the selected server lane.
 	pub async fn lsp_notification(
 		&self,
-		request: pb::LspNotificationRequest,
+		mut request: pb::LspNotificationRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::LspNotificationResponse, DocumentError> {
+		// The daemon scopes the notification by this field; an explicit scope
+		// wins, otherwise the invocation's own write scope rides along.
+		if request.write_scope.is_none() {
+			request.write_scope = write_scope::current().map(|scope| scope.to_proto());
+		}
 		let body = self
 			.request(client_frame::Body::LspNotification(request), cancel)
 			.await?;

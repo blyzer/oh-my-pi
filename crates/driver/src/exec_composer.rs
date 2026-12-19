@@ -354,8 +354,6 @@ pub struct DestinationIdentity {
 
 /// A snapshot of operator-controlled execution configuration.
 pub struct ExecutionSettings {
-	/// The raw endpoint URL text from the operator setting.
-	endpoint_text:       Str,
 	/// The parsed endpoint.
 	endpoint:            Endpoint,
 	/// The container image reference.
@@ -413,7 +411,9 @@ pub enum ComposedBackend {
 
 /// A run produced by ComposedBackend.
 pub enum ComposedRun {
+	/// A run using the REAPI backend.
 	Reapi(omp_exec_reapi::ReapiRun<EnvironmentInputs>),
+	/// A run using an extension-delegated backend.
 	Delegated(DelegatedRun),
 }
 
@@ -444,7 +444,6 @@ impl omp_exec::ExecutionBackend for ComposedBackend {
 	type Run = ComposedRun;
 
 	fn id(&self) -> &BackendId<str> {
-		use omp_exec::ExecutionBackend as _;
 		match self {
 			Self::Reapi(b) => b.id(),
 			Self::Delegated(b) => b.id(),
@@ -452,7 +451,6 @@ impl omp_exec::ExecutionBackend for ComposedBackend {
 	}
 
 	fn capabilities(&self) -> &omp_exec::BackendCapabilities {
-		use omp_exec::ExecutionBackend as _;
 		match self {
 			Self::Reapi(b) => b.capabilities(),
 			Self::Delegated(b) => b.capabilities(),
@@ -463,7 +461,6 @@ impl omp_exec::ExecutionBackend for ComposedBackend {
 		&self,
 		request: ExecutionRequest,
 	) -> impl Future<Output = Result<Self::Run, ExecutionError>> + Send + '_ {
-		use omp_exec::ExecutionBackend as _;
 		let backend = self.clone();
 		async move {
 			match backend {
@@ -478,7 +475,6 @@ impl omp_exec::ExecutionBackend for ComposedBackend {
 		handle: ReattachHandle,
 		context: omp_exec::ReattachContext,
 	) -> impl Future<Output = Result<Self::Run, ExecutionError>> + Send + '_ {
-		use omp_exec::ExecutionBackend as _;
 		let backend = self.clone();
 		async move {
 			match backend {
@@ -528,27 +524,26 @@ impl omp_exec::ExecutionBackend for ComposedBackend {
 	}
 }
 
-type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
 impl omp_exec::ExecutionRun for ComposedRun {
-	fn next_event(&mut self) -> BoxFut<'_, Option<omp_exec::ExecutionEvent>> {
-		use omp_exec::ExecutionRun as _;
-		match self {
-			Self::Reapi(r) => Box::pin(async move { r.next_event().await }),
-			Self::Delegated(r) => Box::pin(async move { r.next_event().await }),
+	fn next_event(&mut self) -> impl Future<Output = Option<omp_exec::ExecutionEvent>> + Send + '_ {
+		async move {
+			match self {
+				Self::Reapi(run) => run.next_event().await,
+				Self::Delegated(run) => run.next_event().await,
+			}
 		}
 	}
 
-	fn cancel(&self) -> BoxFut<'_, omp_exec::CancelOutcome> {
-		use omp_exec::ExecutionRun as _;
-		match self {
-			Self::Reapi(r) => Box::pin(async move { r.cancel().await }),
-			Self::Delegated(r) => Box::pin(async move { r.cancel().await }),
+	fn cancel(&self) -> impl Future<Output = omp_exec::CancelOutcome> + Send + '_ {
+		async move {
+			match self {
+				Self::Reapi(run) => run.cancel().await,
+				Self::Delegated(run) => run.cancel().await,
+			}
 		}
 	}
 
 	fn detach(self) -> ReattachHandle {
-		use omp_exec::ExecutionRun as _;
 		match self {
 			Self::Reapi(r) => r.detach(),
 			Self::Delegated(r) => r.detach(),
@@ -629,7 +624,6 @@ impl ExecutionSettings {
 		let endpoint = Endpoint::parse(&endpoint_text).map_err(RemoteError::Endpoint)?;
 		omp_exec::ImageDigest::from_reference(image.as_str()).map_err(RemoteError::Image)?;
 		Ok(Self {
-			endpoint_text,
 			endpoint,
 			image,
 			credential_source: SV_EXEC_REMOTE_CREDENTIAL.get(ctx),
@@ -697,18 +691,10 @@ impl ExecutionSettings {
 			.find(|parent| parent.family() == self.profile_name())
 	}
 
-	#[allow(dead_code)]
-	pub(crate) fn cache_name(&self) -> &str {
-		&self.cache
-	}
-
+	/// Whether this profile refuses action-cache use.
+	#[cfg(test)]
 	pub(crate) fn refuse_action_cache(&self) -> bool {
 		self.refuse_action_cache
-	}
-
-	#[allow(dead_code)]
-	pub(crate) fn endpoint_text(&self) -> &str {
-		&self.endpoint_text
 	}
 
 	/// Returns the destination identity without credentials or action inputs.

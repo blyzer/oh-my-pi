@@ -12,6 +12,8 @@ use std::{
 
 use omp_core::{IntoStr, Str, sf};
 use parking_lot::Mutex;
+
+use super::artifact::ArtifactError;
 use tokio_util::sync::CancellationToken;
 
 /// Stable local-runtime failure category.
@@ -61,6 +63,12 @@ impl LocalError {
 	/// Constructs a cancellation failure.
 	pub fn cancelled() -> Self {
 		Self::new(LocalErrorKind::Cancelled, "local inference was cancelled")
+	}
+}
+
+impl From<ArtifactError> for LocalError {
+	fn from(error: ArtifactError) -> Self {
+		Self::caused(LocalErrorKind::Artifact, "model artifact failed", error)
 	}
 }
 

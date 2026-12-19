@@ -2,6 +2,10 @@
 
 Agent kernel: the turn loop, central tool dispatch, cancellation tree, and Directors, all folding into `omp-session`.
 
+Gateway-backed inference retains its authenticated `GatewayConnection` as a
+typed capability, so in-process child agents inherit the bearer identity rather
+than downgrading to an unauthenticated transport channel.
+
 Environment `DoneProjected` terminals carry source-line `ProjectionSpan`
 candidates alongside their bounded model parts. Central byte and line bounds
 produce the final sorted, deduplicated `VisibilityReceipt`; only completely

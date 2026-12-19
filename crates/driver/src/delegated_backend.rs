@@ -27,7 +27,6 @@ use omp_exec::{
 	OutputFrame, Platform, ReattachHandle, ResumeSupport, Stream,
 };
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 
 use crate::exec_composer::REMOTE_POSTURE;
 
@@ -38,6 +37,7 @@ static INVOCATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// root, `exec_<family>` (ADR 0081, owner decision 2026-12-10), so the device
 /// path of `START` for the BuildBuddy delegate is `exec_buildbuddy/start`.
 mod device {
+	#[cfg(test)]
 	pub const DESCRIBE: &str = "describe";
 	pub const START: &str = "start";
 	pub const POLL: &str = "poll";
@@ -318,13 +318,10 @@ impl DelegatedBackend {
 			backend:       self.clone(),
 			operation:     Str::from(operation),
 			id:            request.id,
-			outputs:       request.outputs,
-			timeout:       request.timeout,
 			poll_cursor:   None,
 			log_cursor:    None,
 			pending_event: None,
 			settled:       false,
-			cancel:        CancellationToken::new(),
 		})
 	}
 
@@ -338,13 +335,10 @@ impl DelegatedBackend {
 			backend:       self.clone(),
 			operation:     handle.operation,
 			id:            handle.id,
-			outputs:       omp_exec::OutputSpec::Logs,
-			timeout:       Duration::from_secs(60 * 30),
 			poll_cursor:   None,
 			log_cursor:    None,
 			pending_event: None,
 			settled:       false,
-			cancel:        CancellationToken::new(),
 		})
 	}
 }
@@ -354,13 +348,10 @@ pub struct DelegatedRun {
 	backend:       DelegatedBackend,
 	operation:     Str,
 	id:            omp_exec::ExecutionId,
-	outputs:       omp_exec::OutputSpec,
-	timeout:       Duration,
 	poll_cursor:   Option<Str>,
 	log_cursor:    Option<Str>,
 	pending_event: Option<ExecutionEvent>,
 	settled:       bool,
-	cancel:        CancellationToken,
 }
 
 impl ExecutionRun for DelegatedRun {
@@ -430,7 +421,6 @@ impl DelegatedBackend {
 		poll_cursor: Option<Str>,
 		log_cursor: Option<Str>,
 	) -> DelegatedNext {
-		let inner = &self.inner;
 		let mut poll_args = serde_json::json!({
 			"operation": operation.as_str(),
 		});

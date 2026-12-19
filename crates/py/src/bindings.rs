@@ -3267,6 +3267,7 @@ macro_rules! backend_methods {
 				let op = if operation.ends_with("notify") {
 					document_op::Op::LspNotification(document_pb::LspNotificationRequest {
 						server_id: server_id.into(),
+				write_scope: Some(document_pb::LspWriteScope::default()),
 						method,
 						params_json,
 					})
@@ -3304,6 +3305,7 @@ macro_rules! backend_methods {
 						.unwrap_or_else(|| "retry_head".to_owned());
 					document_op::Op::LspRequest(document_pb::LspRequest {
 						server_id: server_id.into(),
+					write_scope: Some(document_pb::LspWriteScope::default()),
 						method,
 						params_json,
 						document,

@@ -581,11 +581,42 @@ impl LspDocumentLease {
 }
 
 #[derive(Clone)]
-struct Binding {
-	id:         LspBindingId,
-	spec:       LspBindingSpec,
-	server:     LspServer,
-	generation: u64,
+pub(crate) struct Binding {
+	id:           LspBindingId,
+	spec:         LspBindingSpec,
+	server:       LspServer,
+	generation:   u64,
+	write_scopes: Vec<Arc<crate::write_scope::WriteScope>>,
+}
+
+impl Binding {
+	/// Records a write scope edits through this binding must satisfy.
+	pub(crate) fn push_write_scope(&mut self, scope: Arc<crate::write_scope::WriteScope>) {
+		self.write_scopes.push(scope);
+	}
+
+	/// Drops one held write scope, if present.
+	pub(crate) fn release_write_scope(&mut self, scope: &Arc<crate::write_scope::WriteScope>) {
+		if let Some(index) = self
+			.write_scopes
+			.iter()
+			.position(|held| Arc::ptr_eq(held, scope))
+		{
+			self.write_scopes.remove(index);
+		}
+	}
+
+	/// The scope edits through this binding must satisfy: `None` while no
+	/// scope is held, the shared scope when every held scope agrees, and
+	/// [`crate::write_scope::WriteScope::ReadOnly`] when a read-only ceiling
+	/// or conflicting plan files leave nothing admitted in common.
+	pub(crate) fn effective_write_scope(&self) -> Option<Arc<crate::write_scope::WriteScope>> {
+		let first = self.write_scopes.first()?;
+		if self.write_scopes.iter().all(|scope| scope == first) {
+			return Some(Arc::clone(first));
+		}
+		Some(Arc::new(crate::write_scope::WriteScope::ReadOnly))
+	}
 }
 
 struct FormatBindingLease {
@@ -687,6 +718,25 @@ impl Drop for LspPublicationBarrier {
 		if let Some(gate) = gate {
 			gate.cancel();
 		}
+	}
+}
+
+/// Holds the calling invocation's write scope on a binding for the duration
+/// of one in-flight request or notification, so a server-initiated
+/// `workspace/applyEdit` answered during that exchange is checked against
+/// the scope the exchange runs under.
+#[must_use]
+pub(crate) struct WriteScopeHold {
+	registry:   LspRegistry,
+	binding_id: LspBindingId,
+	scope:      Arc<crate::write_scope::WriteScope>,
+}
+
+impl Drop for WriteScopeHold {
+	fn drop(&mut self) {
+		self
+			.registry
+			.release_write_scope(self.binding_id, &self.scope);
 	}
 }
 
@@ -1007,9 +1057,13 @@ impl LspRegistry {
 				.checked_add(1)
 				.ok_or(LspRegistryError::BindingIdOverflow)?;
 			state.binding_names.insert(spec.name.clone(), id);
-			state
-				.bindings
-				.insert(id, Binding { id, spec, server: server.clone(), generation: 0 });
+			state.bindings.insert(id, Binding {
+				id,
+				spec,
+				server: server.clone(),
+				generation: 0,
+				write_scopes: Vec::new(),
+			});
 			for (lease_id, record) in &lease_records {
 				if documents.contains_key(&record.document_id) {
 					state
@@ -1121,6 +1175,52 @@ impl LspRegistry {
 	) -> Result<LspBindingHandle, LspRegistryError> {
 		let binding = self.binding(binding_id)?;
 		Ok(LspBindingHandle { binding_id, generation: binding.generation })
+	}
+
+	/// Test hook: records the write scope edits through `binding_id` must
+	/// satisfy, standing in for the scope a scoped invocation's request holds
+	/// while the server answers with `workspace/applyEdit`.
+	#[cfg(test)]
+	pub(crate) fn push_binding_write_scope(
+		&self,
+		binding_id: LspBindingId,
+		scope: Arc<crate::write_scope::WriteScope>,
+	) -> Result<(), LspRegistryError> {
+		let mut state = self.inner.state.lock();
+		state
+			.bindings
+			.get_mut(&binding_id)
+			.ok_or(LspRegistryError::UnknownBinding { binding_id })?
+			.push_write_scope(scope);
+		Ok(())
+	}
+
+	/// Holds the calling invocation's write scope on `binding_id` until the
+	/// returned guard drops; `None` when the invocation is unscoped or the
+	/// binding is gone.
+	fn hold_write_scope(&self, binding_id: LspBindingId) -> Option<WriteScopeHold> {
+		let scope = crate::write_scope::current()?;
+		{
+			let mut state = self.inner.state.lock();
+			state
+				.bindings
+				.get_mut(&binding_id)?
+				.push_write_scope(Arc::clone(&scope));
+		}
+		Some(WriteScopeHold { registry: self.clone(), binding_id, scope })
+	}
+
+	/// Drops the write scope `hold_write_scope` recorded, if the binding
+	/// still exists.
+	fn release_write_scope(
+		&self,
+		binding_id: LspBindingId,
+		scope: &Arc<crate::write_scope::WriteScope>,
+	) {
+		let mut state = self.inner.state.lock();
+		if let Some(binding) = state.bindings.get_mut(&binding_id) {
+			binding.release_write_scope(scope);
+		}
 	}
 
 	/// Resolves synchronization policy for the concrete server generation that
@@ -1529,6 +1629,7 @@ impl LspRegistry {
 		cancel: CancellationToken,
 	) -> Result<LspResponse, LspRegistryError> {
 		let binding = self.binding(binding_id)?;
+		let _scope_hold = self.hold_write_scope(binding_id);
 		let response = binding
 			.server
 			.request(method, params_json, None, cancel)
@@ -1547,6 +1648,7 @@ impl LspRegistry {
 		cancel: CancellationToken,
 	) -> Result<(), LspRegistryError> {
 		let binding = self.binding(binding_id)?;
+		let _scope_hold = self.hold_write_scope(binding_id);
 		binding
 			.server
 			.notification(method, params_json, cancel)
@@ -1568,6 +1670,7 @@ impl LspRegistry {
 		cancel: CancellationToken,
 	) -> Result<LspResponse, LspRegistryError> {
 		let binding = self.binding(binding_id)?;
+		let _scope_hold = self.hold_write_scope(binding_id);
 		let record = self.lease_record(lease_id)?;
 		if !record.binding_ids.contains(&binding_id) {
 			return Err(LspRegistryError::BindingNotSelected {
@@ -2166,7 +2269,7 @@ impl LspRegistry {
 			.ok_or(LspRegistryError::UnknownBinding { binding_id })
 	}
 
-	fn binding_for_handle(&self, handle: LspBindingHandle) -> Result<Binding, LspRegistryError> {
+	pub(crate) fn binding_for_handle(&self, handle: LspBindingHandle) -> Result<Binding, LspRegistryError> {
 		let binding = self.binding(handle.binding_id)?;
 		if binding.generation != handle.generation {
 			return Err(LspRegistryError::BindingRestarted { binding_id: handle.binding_id });
@@ -3434,10 +3537,11 @@ mod tests {
 
 	fn binding(id: u64, name: &str, priority: i32) -> Binding {
 		Binding {
-			id:         LspBindingId(id),
-			spec:       LspBindingSpec::new(name, priority, LspSelector::all()).unwrap(),
-			server:     server(),
-			generation: 0,
+			id:           LspBindingId(id),
+			spec:         LspBindingSpec::new(name, priority, LspSelector::all()).unwrap(),
+			server:       server(),
+			generation:   0,
+			write_scopes: Vec::new(),
 		}
 	}
 	#[tokio::test]
@@ -3969,12 +4073,14 @@ mod tests {
 		{
 			let mut state = registry.inner.state.lock();
 			state.bindings.insert(LspBindingId(2), Binding {
+			write_scopes: Vec::new(),
 				id:         LspBindingId(2),
 				spec:       LspBindingSpec::new("successful", 10, LspSelector::all()).unwrap(),
 				server:     successful.clone(),
 				generation: 0,
 			});
 			state.bindings.insert(LspBindingId(3), Binding {
+			write_scopes: Vec::new(),
 				id:         LspBindingId(3),
 				spec:       LspBindingSpec::new("failing", 5, LspSelector::all()).unwrap(),
 				server:     failing,

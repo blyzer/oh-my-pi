@@ -48,7 +48,7 @@ fn probe_source(workspace: &Workspace, gateway: &Gateway) -> ProbeSource {
 		project_root: workspace.project.clone(),
 		ctx:          Arc::clone(&workspace.con),
 		options:      KernelOptions {
-			gateway: Some(gateway.channel.clone()),
+			gateway: Some(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None)),
 			tools: Some(vec![Str::new_static("write"), Str::new_static("bash")]),
 			..KernelOptions::default()
 		},

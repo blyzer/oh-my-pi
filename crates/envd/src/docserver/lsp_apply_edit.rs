@@ -1,6 +1,6 @@
 //! Transactional lowering for server-initiated `workspace/applyEdit` requests.
 
-use std::{collections::BTreeMap, num, str};
+use std::{collections::BTreeMap, num, str, sync::Arc};
 
 use bytes::Bytes;
 use omp_core::Str;
@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::write_scope::{WriteScope, WriteScopeDenied};
 use crate::docserver::{
 	ByteEdit, ByteRange, DocumentHead, DocumentKind, DocumentLocator, DocumentPresence, Environment,
 	Error as DocserverError, ReadBody, ReadSelection, Revision, TransactionId,
@@ -22,6 +23,7 @@ use crate::docserver::{
 		TextMutation, TextProposal, TransactionOutcome, TransactionRequest,
 	},
 	validate_edits,
+
 };
 /// Failures that can occur when lowering server-initiated `workspace/applyEdit`
 /// requests.
@@ -162,6 +164,10 @@ pub enum ApplyWorkspaceEditError {
 	#[error(transparent)]
 	LspRegistry(#[from] LspRegistryError),
 
+	/// Write scope denied for a target.
+	#[error("write scope denied: {0}")]
+	WriteScopeDenied(WriteScopeDenied),
+
 	/// Position conversion error.
 	#[error(transparent)]
 	Position(#[from] PositionError),
@@ -250,9 +256,16 @@ async fn lower_workspace_edit(
 		return Err(ApplyWorkspaceEditError::InteractiveConfirmationRequired);
 	}
 
+	// Get write scope from binding; if present, all target URIs must be admitted.
+	let write_scope = environment
+		.lsp()
+		.binding_for_handle(handle)?
+		.effective_write_scope();
+
 	let mut operations = Vec::new();
 	if let Some(changes) = params.edit.changes {
 		for (uri, edits) in changes {
+			validate_uri(&write_scope, &uri)?;
 			operations
 				.push(lower_text_edit(environment, handle, uri, None, edits, cancellation).await?);
 		}
@@ -262,6 +275,7 @@ async fn lower_workspace_edit(
 			if change.get("textDocument").is_some() {
 				let edit: TextDocumentEdit = serde_json::from_value(change)
 					.map_err(ApplyWorkspaceEditError::InvalidTextDocumentEdit)?;
+				validate_uri(&write_scope, &edit.text_document.uri)?;
 				operations.push(
 					lower_text_edit(
 						environment,
@@ -280,9 +294,31 @@ async fn lower_workspace_edit(
 				.and_then(Value::as_str)
 				.ok_or(ApplyWorkspaceEditError::MissingDocumentChangesKind)?;
 			match kind {
-				"create" => lower_create(environment, &change, cancellation, &mut operations).await?,
-				"rename" => lower_rename(environment, &change, cancellation, &mut operations).await?,
-				"delete" => lower_delete(environment, &change, cancellation, &mut operations).await?,
+				"create" => {
+					let uri = change.get("uri").and_then(Value::as_str).ok_or(
+						ApplyWorkspaceEditError::MissingResourceField { field: Str::new("uri") },
+					)?;
+					validate_uri(&write_scope, uri)?;
+					lower_create(environment, &change, cancellation, &mut operations).await?;
+				},
+				"rename" => {
+					let old_uri = change.get("oldUri").and_then(Value::as_str).ok_or(
+						ApplyWorkspaceEditError::MissingResourceField { field: Str::new("oldUri") },
+					)?;
+					let new_uri = change.get("newUri").and_then(Value::as_str).ok_or(
+						ApplyWorkspaceEditError::MissingResourceField { field: Str::new("newUri") },
+					)?;
+					validate_uri(&write_scope, old_uri)?;
+					validate_uri(&write_scope, new_uri)?;
+					lower_rename(environment, &change, cancellation, &mut operations).await?;
+				},
+				"delete" => {
+					let uri = change.get("uri").and_then(Value::as_str).ok_or(
+						ApplyWorkspaceEditError::MissingResourceField { field: Str::new("uri") },
+					)?;
+					validate_uri(&write_scope, uri)?;
+					lower_delete(environment, &change, cancellation, &mut operations).await?;
+				},
 				_ => {
 					return Err(ApplyWorkspaceEditError::UnsupportedResourceOperation {
 						kind: Str::new(kind),
@@ -292,6 +328,19 @@ async fn lower_workspace_edit(
 		}
 	}
 	Ok(TransactionRequest::new(TransactionId::from_bytes(rand::random()), operations))
+}
+
+/// Validates that the write scope (if any) admits a change to `uri`.
+fn validate_uri(
+	scope: &Option<Arc<crate::write_scope::WriteScope>>,
+	uri: &str,
+) -> Result<(), ApplyWorkspaceEditError> {
+	if let Some(scope) = scope {
+		scope
+			.admit_uri(uri)
+			.map_err(ApplyWorkspaceEditError::WriteScopeDenied)?;
+	}
+	Ok(())
 }
 
 async fn lower_text_edit(
@@ -560,5 +609,68 @@ mod tests {
 		let json: Value = serde_json::from_slice(&response_bytes).unwrap();
 		assert_eq!(json["applied"], false);
 		assert_eq!(json["failureReason"], "workspace edit requires interactive confirmation");
+	}
+
+	fn plan_scope(plan: &std::path::Path) -> Option<Arc<WriteScope>> {
+		Some(Arc::new(WriteScope::PlanFile {
+			plan_file: Str::new(plan.to_string_lossy()),
+			target:    Some(plan.to_path_buf()),
+		}))
+	}
+
+	#[test]
+	fn validate_uri_admits_everything_without_a_scope() {
+		assert!(validate_uri(&None, "file:///tmp/any.rs").is_ok());
+	}
+
+	#[test]
+	fn validate_uri_refuses_a_server_edit_outside_the_plan_file() {
+		let dir = tempfile::tempdir().expect("scratch");
+		let plan = dir.path().join("plan.md");
+		let scope = plan_scope(&plan);
+		let other = dir.path().join("src/lib.rs");
+		let uri = Url::from_file_path(&other).expect("file URI").to_string();
+		assert!(matches!(
+			validate_uri(&scope, &uri),
+			Err(ApplyWorkspaceEditError::WriteScopeDenied(WriteScopeDenied::OutsidePlanFile { .. }))
+		));
+	}
+
+	#[test]
+	fn validate_uri_admits_the_plan_file_itself() {
+		let dir = tempfile::tempdir().expect("scratch");
+		let plan = dir.path().join("plan.md");
+		let scope = plan_scope(&plan);
+		let uri = Url::from_file_path(&plan).expect("file URI").to_string();
+		assert!(validate_uri(&scope, &uri).is_ok());
+	}
+
+	#[test]
+	fn validate_uri_refuses_every_file_under_a_read_only_ceiling() {
+		let dir = tempfile::tempdir().expect("scratch");
+		let scope = Some(Arc::new(WriteScope::ReadOnly));
+		let uri = Url::from_file_path(dir.path().join("plan.md"))
+			.expect("file URI")
+			.to_string();
+		assert!(matches!(
+			validate_uri(&scope, &uri),
+			Err(ApplyWorkspaceEditError::WriteScopeDenied(WriteScopeDenied::ReadOnly { .. }))
+		));
+	}
+
+	#[test]
+	fn a_refused_server_edit_reports_applied_false_with_the_scope_reason() {
+		let err = ApplyWorkspaceEditError::WriteScopeDenied(WriteScopeDenied::ReadOnly {
+			target: Str::new("file:///repo/src/lib.rs"),
+		});
+		let bytes = apply_response(false, Some(&err.to_string()), None);
+		let json: Value = serde_json::from_slice(&bytes).unwrap();
+		assert_eq!(json["applied"], false);
+		assert!(
+			json["failureReason"]
+				.as_str()
+				.unwrap()
+				.contains("write scope denied")
+		);
 	}
 }

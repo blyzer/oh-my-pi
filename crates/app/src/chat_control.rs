@@ -2083,6 +2083,7 @@ impl<C: omp_agent::Inference> Controller<C> {
 	fn revive(&mut self, id: &str, prompt: Option<Str>) -> Result<(), ServiceError> {
 		let cfg = omp_driver::cfg::CfgFiles::new(Some(&self.home.project_root))
 			.map_err(ServiceError::failed)?;
+		let shared_gateway = self.kernel.inference().gateway_connection();
 		omp_driver::subagent::revive::revive_child(
 			&mut self.session,
 			omp_driver::subagent::revive::ReviveRequest {
@@ -2104,6 +2105,7 @@ impl<C: omp_agent::Inference> Controller<C> {
 					.workspace_trust
 					.as_ref()
 					.unwrap_or(&TrustDecision::Untrusted),
+				shared_gateway: shared_gateway.as_ref(),
 			},
 		)
 		.map_err(ServiceError::failed)?;

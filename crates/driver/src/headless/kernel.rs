@@ -183,11 +183,15 @@ pub struct KernelOptions {
 	/// Optional provider routing constraint.
 	pub provider:           Option<omp_catalog::ProviderId>,
 	/// Connected inference gateway used instead of local provider composition.
-	pub gateway:            Option<tonic::transport::Channel>,
+	pub gateway:            Option<omp_rpc::GatewayConnection>,
 	/// The parent's shared authentication stack for an in-process child (ADR
 	/// 0078 S2). Ignored when `api_key` is set: that invocation-key override
 	/// keeps a private stack.
 	pub shared_auth:        Option<crate::registry::SharedAuth>,
+	/// The parent's connected inference gateway for an in-process child
+	/// (0039-Q6a S6): the child dials the same credentialed channel and never
+	/// composes a local production stack. An explicit `gateway` wins.
+	pub shared_gateway:     Option<omp_rpc::GatewayConnection>,
 	/// Process-local live-session routing authority.
 	pub sessions:           Option<Arc<crate::sessions::SessionRegistry>>,
 	/// Human-readable routing name for this kernel.
@@ -2381,6 +2385,17 @@ impl ComposedInference {
 		})
 	}
 
+	/// The connected gateway channel this composition dials, for
+	/// in-process children that must inherit it (0039-Q6a S6); `None` on a
+	/// production stack.
+	#[must_use]
+	pub fn gateway_connection(&self) -> Option<omp_rpc::GatewayConnection> {
+		match self {
+			Self::Gateway { inference, .. } => Some(inference.connection()),
+			Self::Production(_) => None,
+		}
+	}
+
 	/// Borrows the production authentication and usage stack; `None` behind
 	/// a remote gateway, whose credentials live on the gateway host.
 	#[must_use]
@@ -2936,8 +2951,14 @@ pub async fn compose_kernel(
 	let share_convar = crate::subagent::settings::SV_TASK_SHARED_AUTH_STACK.get(&ctx);
 	let inherited_auth =
 		gate_inherited_auth(options.shared_auth.clone(), share_convar, invocation_key_set);
-	let backend = match options.gateway {
-		Some(channel) => Err(channel),
+	// A gateway-mode child inherits its parent's credentialed channel and
+	// never composes a local production stack (0039-Q6a S6).
+	let gateway_connection = options
+		.gateway
+		.clone()
+		.or_else(|| options.shared_gateway.clone());
+	let backend = match gateway_connection {
+		Some(connection) => Err(connection),
 		None => Ok(match inherited_auth.as_ref() {
 			Some(shared) => production_inference_for_child(
 				shared,
@@ -3001,12 +3022,12 @@ pub async fn compose_kernel(
 	};
 
 	let mut inference = match backend {
-		Err(channel) => {
+		Err(connection) => {
 			if let Some(bridge) = &inference_bridge {
-				bridge.bind_remote(channel.clone())?;
+				bridge.bind_remote(connection.clone())?;
 			}
 			ComposedInference::Gateway {
-				inference: GatewayInference::new(channel, model.as_str()),
+				inference: GatewayInference::new(connection, model.as_str()),
 				launch,
 				_environment: environment,
 				_agent_control: Mutex::new(None),
@@ -3066,6 +3087,9 @@ pub async fn compose_kernel(
 			})
 		},
 	};
+	// The channel this composition's own children inherit when it runs
+	// behind a gateway (0039-Q6a S6).
+	let child_gateway = inference.gateway_connection();
 	// A `reflect` this process hosts synthesizes through the session's own
 	// inference capability, one auxiliary request per call; an attached
 	// session's runs on the project daemon, which this binding cannot reach.
@@ -3396,7 +3420,8 @@ pub async fn compose_kernel(
 				eval.clone(),
 				workspace_trust.clone(),
 			)
-			.with_shared_auth(published_auth.clone()),
+			.with_shared_auth(published_auth.clone())
+			.with_shared_gateway(child_gateway.clone()),
 		);
 		let scheduler = Arc::new(crate::subagent::workpool_scheduler::SchedulerRegistry::new(
 			id.clone(),
@@ -3467,7 +3492,8 @@ pub async fn compose_kernel(
 			model,
 			workspace_trust.clone(),
 		)
-		.with_shared_auth(published_auth.clone());
+		.with_shared_auth(published_auth.clone())
+		.with_shared_gateway(child_gateway.clone());
 		if let Some(mutator) = probe_mutator {
 			task_tool = task_tool.with_completion_probe(mutator);
 		}

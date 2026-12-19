@@ -226,6 +226,10 @@ impl FakeHost {
 impl RemoteBuildHost for FakeHost {
 	type Backend = FakeBackend;
 
+	fn uses_delegated_backend(&self, _settings: &ExecutionSettings) -> bool {
+		false
+	}
+
 	fn prepare<'a>(
 		&'a self,
 		_settings: &'a ExecutionSettings,

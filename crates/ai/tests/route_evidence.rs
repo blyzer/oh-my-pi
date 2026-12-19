@@ -185,6 +185,7 @@ async fn failures_that_say_nothing_about_the_route_leave_ranking_and_evidence_al
 	for kind in [
 		ErrorKind::RateLimited,
 		ErrorKind::QuotaExhausted,
+		ErrorKind::PaymentRequired,
 		ErrorKind::Authentication,
 		ErrorKind::InvalidRequest,
 	] {

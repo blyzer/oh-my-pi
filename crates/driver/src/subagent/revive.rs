@@ -108,6 +108,9 @@ pub struct ReviveRequest<'a> {
 	pub prompt:          Option<Str>,
 	/// The parent's workspace trust decision; the revived child inherits it.
 	pub workspace_trust: &'a omp_ext::workspace_trust::TrustDecision,
+	/// The parent's connected inference gateway for the revived child
+	/// (0039-Q6a S6); `None` composes inference locally.
+	pub shared_gateway:  Option<&'a omp_rpc::GatewayConnection>,
 }
 
 /// Journals `<subagent status=running>` and attaches a live loop over the
@@ -150,6 +153,7 @@ pub fn revive_child(parent: &mut Session, request: ReviveRequest<'_>) -> Result<
 		parent: parent_id,
 		id,
 		agent,
+		shared_gateway: request.shared_gateway.cloned(),
 		session_path,
 		workspace_trust: request.workspace_trust.clone(),
 	};
@@ -198,6 +202,7 @@ struct Revived {
 	parent:          Str,
 	id:              Str,
 	agent:           Str,
+	shared_gateway:  Option<omp_rpc::GatewayConnection>,
 	session_path:    PathBuf,
 	workspace_trust: omp_ext::workspace_trust::TrustDecision,
 }
@@ -297,6 +302,7 @@ async fn drive(
 		model_override: true,
 		agent: Some(AgentName::new(child.agent.clone())),
 		workspace_trust: WorkspaceTrustSource::Fixed(child.workspace_trust.clone()),
+		shared_gateway: child.shared_gateway.clone(),
 		..KernelOptions::default()
 	};
 	let (mut kernel, mut session, _) =

@@ -29,6 +29,7 @@ use std::{
 };
 
 use omp_core::Str;
+use omp_proto::document::v1::{LspWriteScope, LspWriteScopeKind};
 use omp_tool::{ToolRestrictions, plan_target_matches};
 use omp_tools::path::local_resource;
 use url::Url;
@@ -69,6 +70,16 @@ pub(crate) enum WriteScope {
 /// A write the invocation's scope does not admit (the contract lives in
 /// `omp-tool`, so a write tool can journal it as its typed fault).
 pub use omp_tool::WriteScopeDenied;
+
+/// A write-scope kind the daemon does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnknownWriteScopeKind(pub i32);
+
+impl std::fmt::Display for UnknownWriteScopeKind {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "unknown LSP write scope kind {}", self.0)
+	}
+}
 
 impl WriteScope {
 	/// The scope an invocation with `restrictions` runs in, if any. A
@@ -124,6 +135,48 @@ impl WriteScope {
 				WriteScopeDenied::OutsidePlanFile { plan_file: plan_file.clone(), target }
 			},
 			Self::ReadOnly => WriteScopeDenied::ReadOnly { target },
+		}
+	}
+
+	/// The wire LSP write scope from a client request.
+	///
+	/// An absent or unspecified scope leaves the request unscoped; an unknown
+	/// kind is refused because the daemon cannot honor it.
+	pub(crate) fn from_proto(
+		scope: Option<LspWriteScope>,
+	) -> Result<Option<Arc<Self>>, UnknownWriteScopeKind> {
+		let Some(scope) = scope else {
+			return Ok(None);
+		};
+		let kind =
+			LspWriteScopeKind::try_from(scope.kind).map_err(|_| UnknownWriteScopeKind(scope.kind))?;
+		match kind {
+			LspWriteScopeKind::Unspecified => Ok(None),
+			LspWriteScopeKind::PlanFile => {
+				let plan_file = Str::from(scope.plan_file);
+				let target = (!scope.target_path.is_empty()).then(|| PathBuf::from(scope.target_path));
+				Ok(Some(Arc::new(Self::PlanFile { plan_file, target })))
+			},
+			LspWriteScopeKind::ReadOnly => Ok(Some(Arc::new(Self::ReadOnly))),
+		}
+	}
+
+	/// The wire LSP write scope this scope stands for; empty fields stay empty.
+	pub(crate) fn to_proto(&self) -> LspWriteScope {
+		match self {
+			Self::PlanFile { plan_file, target } => LspWriteScope {
+				kind:        LspWriteScopeKind::PlanFile as i32,
+				plan_file:   plan_file.as_str().to_owned(),
+				target_path: target
+					.as_ref()
+					.map(|path| path.to_string_lossy().into_owned())
+					.unwrap_or_default(),
+			},
+			Self::ReadOnly => LspWriteScope {
+				kind:        LspWriteScopeKind::ReadOnly as i32,
+				plan_file:   String::new(),
+				target_path: String::new(),
+			},
 		}
 	}
 }

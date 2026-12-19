@@ -9,7 +9,7 @@ use std::{
 
 use miette::{IntoDiagnostic as _, miette};
 use omp_catalog::{settings::ModelSettings, snapshot::Catalog};
-use omp_core::Str;
+use omp_core::{SecretString, Str};
 use omp_driver::{
 	discovery::{prompts::PromptTemplates, roles},
 	headless::kernel::KernelOptions,
@@ -19,6 +19,7 @@ use omp_ext::{
 	trust::GrantDuration,
 	workspace_trust::{TrustDecision, WorkspaceTrust},
 };
+use zeroize::Zeroize;
 
 use crate::cli::{ChatArgs, InvocationExtensionMode, LaunchExtensions, PromptArgs};
 
@@ -284,6 +285,18 @@ pub(crate) struct Launch {
 	pub options:                 KernelOptions,
 }
 
+fn read_gateway_bearer(path: &Path) -> miette::Result<SecretString> {
+	let mut contents = fs::read_to_string(path).map_err(|error| {
+		miette!("could not read gateway bearer token file {}: {error}", path.display())
+	})?;
+	let token = contents.trim().to_owned();
+	contents.zeroize();
+	if token.is_empty() {
+		return Err(miette!("gateway bearer token file {} is empty", path.display()));
+	}
+	Ok(SecretString::from(token))
+}
+
 impl Launch {
 	/// Lowers every parsed launch argument onto its seam. Foreign-session
 	/// imports (`--from-claude`/`--from-codex`) must already have rewritten the
@@ -324,6 +337,7 @@ impl Launch {
 			provider_session,
 			project,
 			gateway,
+			gateway_token_file,
 			resume,
 			continue_session,
 			fork,
@@ -585,13 +599,22 @@ impl Launch {
 			None
 		};
 
+		let gateway_bearer = gateway_token_file
+			.as_deref()
+			.map(read_gateway_bearer)
+			.transpose()?;
 		let gateway = match gateway.as_ref() {
-			Some(endpoint) => Some(
-				endpoint
-					.connect_inference_gateway()
-					.await
-					.into_diagnostic()?,
-			),
+			Some(endpoint) => {
+				if endpoint.as_tcp_addr().is_some() && gateway_bearer.is_none() {
+					return Err(miette!("--gateway-token-file is required for a TCP inference gateway"));
+				}
+				Some(
+					endpoint
+						.connect_inference_gateway(gateway_bearer)
+						.await
+						.into_diagnostic()?,
+				)
+			},
 			None => None,
 		};
 		let live_sessions = Arc::new(omp_driver::sessions::SessionRegistry::new());
@@ -633,6 +656,7 @@ impl Launch {
 					})
 				}),
 			gateway,
+			shared_gateway: None,
 			sessions: Some(Arc::clone(&live_sessions)),
 			session_name: None,
 			parent_session: None,
@@ -1535,12 +1559,26 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
 	use omp_catalog::settings::TierSetting;
+	use omp_core::ExposeSecret;
 
 	use super::*;
 	use crate::cli::{SelectorList, ThinkingLevel};
 
 	fn embedded() -> Arc<Catalog> {
 		Arc::new(Catalog::embedded().clone())
+	}
+
+	#[test]
+	fn gateway_bearer_file_trims_newlines_and_rejects_empty_content() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("gateway.token");
+		fs::write(&path, "gateway-test-token\n").unwrap();
+		let bearer = read_gateway_bearer(&path).expect("token file is read");
+		assert_eq!(bearer.expose_secret(), "gateway-test-token");
+		assert!(!format!("{bearer:?}").contains("gateway-test-token"));
+
+		fs::write(&path, " \n\t").unwrap();
+		assert!(read_gateway_bearer(&path).is_err());
 	}
 
 	fn test_env(root: &Path) -> LaunchEnv {
@@ -1566,6 +1604,12 @@ mod tests {
 			std::env::remove_var("OMP_PROFILE");
 			std::env::remove_var("OMP_CONFIG_FILES");
 		}
+	}
+
+	fn test_gateway_token_file(root: &Path) -> PathBuf {
+		let path = root.join("gateway.token");
+		fs::write(&path, "gateway-test-token").unwrap();
+		path
 	}
 
 	#[cfg(any(unix, windows))]
@@ -1692,6 +1736,7 @@ mod tests {
 			fake_gateway(dir.path(), false).await;
 		let mut args = ChatArgs::default_interactive();
 		args.gateway = Some(endpoint);
+		args.gateway_token_file = Some(test_gateway_token_file(dir.path()));
 		args.model = Some(model);
 		args.no_tools = true;
 		let sessions = Arc::new(omp_driver::sessions::SessionRegistry::new());
@@ -1769,6 +1814,7 @@ mod tests {
 			fake_gateway(dir.path(), true).await;
 		let mut args = ChatArgs::default_interactive();
 		args.gateway = Some(endpoint);
+		args.gateway_token_file = Some(test_gateway_token_file(dir.path()));
 		args.model = Some(model);
 		args.no_tools = true;
 		let sessions = Arc::new(omp_driver::sessions::SessionRegistry::new());

@@ -32,7 +32,14 @@ pub struct InferenceBridge {
 
 enum InferenceFacade {
 	Local(InferenceRpc),
-	Remote(InferenceClient<tonic::transport::Channel>),
+	Remote(
+		InferenceClient<
+			tonic::service::interceptor::InterceptedService<
+				tonic::transport::Channel,
+				omp_rpc::GatewayBearerInterceptor,
+			>,
+		>,
+	),
 }
 
 /// Failure to bind the session's inference owner to its environment tools.
@@ -55,11 +62,14 @@ impl InferenceBridge {
 	/// Installs an already-running inference gateway exactly once.
 	pub fn bind_remote(
 		&self,
-		channel: tonic::transport::Channel,
+		connection: omp_rpc::GatewayConnection,
 	) -> Result<(), InferenceBridgeError> {
 		self
 			.facade
-			.set(InferenceFacade::Remote(InferenceClient::new(channel)))
+			.set(InferenceFacade::Remote(InferenceClient::with_interceptor(
+				connection.channel(),
+				connection.interceptor(),
+			)))
 			.map_err(|_| InferenceBridgeError::AlreadyBound)
 	}
 
