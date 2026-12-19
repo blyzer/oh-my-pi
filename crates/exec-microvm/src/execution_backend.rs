@@ -96,9 +96,10 @@ impl GateX4 {
         actual: Duration,
         baseline: Duration,
     ) -> Result<(), (Duration, Duration)> {
-        const MAX_RATIO: u64 = 2;
-        let ratio = actual.as_secs() / baseline.as_secs();
-        if ratio <= MAX_RATIO {
+        if baseline.is_zero() {
+            return Err((actual, baseline));
+        }
+        if actual.as_millis() <= baseline.as_millis().saturating_mul(2) {
             Ok(())
         } else {
             Err((actual, baseline))
@@ -138,27 +139,24 @@ impl GateX6 {
     pub fn check_reattach(
         results: &[Option<MicroVMExecutionResult>],
     ) -> Result<(), Vec<usize>> {
-        let lost: Vec<_> = results
+        let lost: Vec<usize> = results
             .iter()
             .enumerate()
-            .filter(|(i, r)| r.is_none())
-            .map(|(i, _)| i)
+            .filter(|(_, result)| result.is_none())
+            .map(|(index, _)| index)
             .collect();
-        
-        let seen: Vec<MicroVMExecutionResult> = Vec::new();
-        let duplicated: Vec<usize> = results
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| {
-                r.is_some() && {
-                    let r1 = r.as_ref().unwrap();
-                    seen.iter().any(|r2| *r1 == *r2)
-                }
-            })
-            .map(|(i, _)| i)
-            .collect();
-        
-        let all = [lost, duplicated].concat();
+        let mut seen = Vec::new();
+        let mut duplicated = Vec::new();
+        for (index, result) in results.iter().enumerate() {
+            let Some(result) = result else { continue };
+            if seen.iter().any(|prior| prior == result) {
+                duplicated.push(index);
+            } else {
+                seen.push(result.clone());
+            }
+        }
+        let mut all = lost;
+        all.extend(duplicated);
         if all.is_empty() {
             Ok(())
         } else {
@@ -444,5 +442,35 @@ pub trait ExecutionBackend {
 impl Default for MicroVMBackend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn start_gate_refuses_over_two_seconds() {
+        assert!(GateX2::check_start_time(Duration::from_secs(2)).is_ok());
+        assert!(GateX2::check_start_time(Duration::from_millis(2001)).is_err());
+    }
+
+    #[test]
+    fn workspace_gate_uses_two_times_baseline_even_under_one_second() {
+        let baseline = Duration::from_millis(400);
+        assert!(GateX4::check_workspace_in(Duration::from_millis(800), baseline).is_ok());
+        assert!(GateX4::check_workspace_in(Duration::from_millis(801), baseline).is_err());
+        assert!(GateX4::check_workspace_in(Duration::from_millis(1), Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn reattach_gate_reports_a_lost_or_duplicated_result() {
+        let done = MicroVMExecutionResult::Completed { output: "ok".into(), exit_code: 0 };
+        assert!(GateX6::check_reattach(&[Some(done.clone())]).is_ok());
+        assert_eq!(GateX6::check_reattach(&[None]).unwrap_err(), vec![0]);
+        assert_eq!(
+            GateX6::check_reattach(&[Some(done.clone()), Some(done)]).unwrap_err(),
+            vec![1]
+        );
     }
 }
