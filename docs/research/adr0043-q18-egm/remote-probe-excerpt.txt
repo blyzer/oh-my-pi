@@ -1,0 +1,38 @@
+# BuildBuddy probe, HEAD 1d6fa157e2e8d6d65f92a2da5f01e083f9415247 + temporary uncommitted probe (reverted)
+Streaming remote runner logs to: https://app.buildbuddy.io/invocation/0aaa602f-ee31-4ee2-8b18-d56138b161b2
+Applied patch crates/envd/src/acp_client/launch.rs cleanly.
+Applied patch justfile cleanly.
+warning: function `ambient_keeps_allowlisted_names_and_drops_everything_else` is never used
+197 |     fn ambient_keeps_allowlisted_names_and_drops_everything_else() {
+
+=== 22:29:59 disk: 50 of 62 GB free
+omp-envd acp_client::launch::q18_probe_tmp::q18_probe_renamed_interpreter_copy
+omp-envd child_env::tests::project_daemon_env_drops_a_parent_api_key_and_keeps_the_profile
+warning: function `ambient_keeps_allowlisted_names_and_drops_everything_else` is never used
+   --> crates/envd/src/child_env.rs:197:5
+    |
+197 |     fn ambient_keeps_allowlisted_names_and_drops_everything_else() {
+        FAIL [   0.026s] omp-envd acp_client::launch::q18_probe_tmp::q18_probe_renamed_interpreter_copy
+────────────
+     Summary [   0.048s] 1 test run: 0 passed, 1 failed, 1685 skipped
+        FAIL [   0.026s] omp-envd acp_client::launch::q18_probe_tmp::q18_probe_renamed_interpreter_copy
+  stdout ───
+
+    running 1 test
+    test acp_client::launch::q18_probe_tmp::q18_probe_renamed_interpreter_copy ... FAILED
+
+    failures:
+
+    failures:
+        acp_client::launch::q18_probe_tmp::q18_probe_renamed_interpreter_copy
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'acp_client::launch::q18_probe_tmp::q18_probe_renamed_interpreter_copy' (25296) panicked at crates/envd/src/acp_client/launch.rs:430:9:
+    Q18PROBE renamed copy of sh was APPROVED: report claim confirmed
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+error: test run failed
+error: recipe `remote-q18-probe` failed on line 741 with exit code 100
