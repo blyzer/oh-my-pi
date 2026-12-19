@@ -174,6 +174,18 @@ pub fn client_context<T>(request: &Request<T>) -> Result<ClientContext, Status> 
 		})
 }
 
+/// Principal a `MintScopedToken` grant must name.
+///
+/// When the gateway interceptor inserted a [`ClientContext`], that client id
+/// is the principal. A caller-supplied session id is not. The owner Unix
+/// socket has no interceptor, so that path still falls back to `session_id`.
+pub fn mint_caller_principal<T>(request: &Request<T>, session_id: &str) -> String {
+	match client_context(request) {
+		Ok(context) => context.client_id().to_string(),
+		Err(_) => session_id.to_string(),
+	}
+}
+
 /// One validated client entry keyed by token digest.
 #[derive(Clone, Debug)]
 struct ClientEntry {
@@ -435,7 +447,26 @@ mod tests {
 	}
 
 	#[test]
+	#[test]
+	fn mint_principal_comes_from_the_authenticated_client() {
+		let mut request = Request::new(());
+		request.extensions_mut().insert(ClientContext::new_for_test(
+			"worker-1",
+			ClientClass::Inference,
+			ClientGrants::default(),
+		));
+		assert_eq!(mint_caller_principal(&request, "client-supplied"), "worker-1");
+	}
+
+	#[test]
+	fn mint_principal_falls_back_only_without_a_context() {
+		let request = Request::new(());
+		assert_eq!(mint_caller_principal(&request, "owner-session"), "owner-session");
+	}
+
+	#[test]
 	fn table_stores_only_token_digests() {
+
 		let dir = TempDir::new().unwrap();
 		let path = dir.path().join("clients.json");
 		let raw = "s3cr3t-token";

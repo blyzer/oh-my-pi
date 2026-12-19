@@ -126,10 +126,10 @@ Implemented RPC policy system with:
 `cargo test -p omp-serve --lib identity:: --locked` passed 8/8 locally. That is not an attestation, and `docs/adr/TASKS.md` still marks 0039-Q6a-S2 OPEN.
 **Still open on this list:** S4, S5 (partial), S6, S7, S8.
 
-### ⏳ 0039-Q6a-S4: server-derived principal for MintScopedToken
-**Status:** NOT STARTED
+### 🔄 0039-Q6a-S4: server-derived principal for MintScopedToken
+**Status:** PARTIAL
 
-Server should derive principal from MintScopedToken request.
+`mint_caller_principal` uses the interceptor client id when a `ClientContext` is present and ignores the caller-supplied session id in that case. The owner Unix socket still falls back to `session_id`. Not attested.
 
 ---
 

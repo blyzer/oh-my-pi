@@ -1015,7 +1015,13 @@ impl pb::auth_server::Auth for AuthRpc {
 		&self,
 		request: Request<pb::MintScopedTokenRequest>,
 	) -> Result<Response<pb::ScopedToken>, Status> {
+		let caller_principal = crate::identity::mint_caller_principal(&request, "");
 		let request = request.into_inner();
+		let caller_principal = if caller_principal.is_empty() {
+			request.session_id.clone()
+		} else {
+			caller_principal
+		};
 		if request.provider.is_empty() {
 			return Err(Status::invalid_argument("provider is required"));
 		}
@@ -1057,7 +1063,7 @@ impl pb::auth_server::Auth for AuthRpc {
 			.control()?
 			.mint_scoped_token_replay(&account.account, &ScopedCredentialGrant {
 				extension: "auth-rpc".into(),
-				caller_principal: request.session_id.as_str().into(),
+				caller_principal: caller_principal.as_str().into(),
 				provider: request.provider.into(),
 				facet: request.facet.into(),
 				host_generation: 0,
