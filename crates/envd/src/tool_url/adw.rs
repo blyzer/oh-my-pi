@@ -586,6 +586,7 @@ mod tests {
 			feedback: Str::new(feedback),
 			verdict: None,
 			independent: None,
+			independence: None,
 		})
 	}
 

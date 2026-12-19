@@ -13,6 +13,7 @@
 
 pub mod definition;
 pub mod failpoint;
+pub mod independence;
 pub mod production;
 pub mod reconcile;
 mod recover;
@@ -31,8 +32,8 @@ use omp_adw::{
 };
 use omp_core::Str;
 use omp_journal::runlog::{
-	EffectKey, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError,
-	RunRecord, SettleStatus,
+	EffectKey, IndependenceRecord, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt,
+	RunLog, RunLogError, RunRecord, SettleStatus,
 };
 pub use recover::{Recovery, resume_with};
 use tokio_util::sync::CancellationToken;
@@ -52,6 +53,9 @@ pub struct PhaseResult {
 	/// Whether the judge route differs from the producer route (independent
 	/// review). Absent when not applicable.
 	pub independent: Option<bool>,
+	/// The independence finding for a judged phase (ADR 0053 Slice B). Absent
+	/// when none was computed.
+	pub independence: Option<IndependenceRecord>,
 }
 
 /// The disposition of one settled phase attempt.
@@ -510,6 +514,7 @@ async fn drive<H: AdwHost>(
 						feedback: result.feedback.clone(),
 						verdict: result.verdict.clone(),
 						independent: result.independent,
+						independence: result.independence,
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
@@ -711,6 +716,7 @@ mod tests {
 				feedback:    Str::new_static("killed"),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			}))
 		}
 	}
@@ -955,6 +961,7 @@ mod tests {
 				feedback:    Str::default(),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			}))
 		}
 	}
@@ -1151,6 +1158,7 @@ mod tests {
 				feedback:    Str::default(),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			}))
 		}
 	}
@@ -1207,6 +1215,7 @@ mod tests {
 			feedback:    Str::default(),
 			verdict:     None,
 			independent: None,
+			independence: None,
 		})
 	}
 
@@ -1526,6 +1535,7 @@ depends_on = ["build"]
 				feedback:    Str::new_static("killed"),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			}))
 		}
 	}

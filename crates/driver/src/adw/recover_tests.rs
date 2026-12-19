@@ -122,6 +122,7 @@ impl AdwHost for Shipper {
 			feedback:    Str::default(),
 			verdict:     None,
 			independent: None,
+			independence: None,
 		}))
 	}
 
@@ -141,12 +142,14 @@ impl AdwHost for Shipper {
 				feedback:    Str::default(),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
 				accepted:    false,
 				feedback:    Str::new_static("the pull request has no tests"),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			}),
 		}))
 	}

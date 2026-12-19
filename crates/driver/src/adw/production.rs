@@ -447,6 +447,7 @@ impl ProductionAdwHost {
 					feedback:    Str::from(text),
 					verdict:     None,
 					independent: None,
+					independence: None,
 				});
 			},
 			Err(error) => return Err(ProductionError::Execution(error)),
@@ -473,6 +474,7 @@ impl ProductionAdwHost {
 								feedback: sf!("cancelled"),
 								verdict: None,
 								independent: None,
+								independence: None,
 							});
 					 },
 				 };
@@ -489,6 +491,7 @@ impl ProductionAdwHost {
 						feedback:    Str::empty(),
 						verdict:     None,
 						independent: None,
+						independence: None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) => {
@@ -501,6 +504,7 @@ impl ProductionAdwHost {
 						feedback:    feedback.freeze(),
 						verdict:     None,
 						independent: None,
+						independence: None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {
@@ -713,6 +717,7 @@ impl AdwHost for ProductionAdwHost {
 								GateVerdict::Inconclusive => Str::new_static("reject"),
 							}),
 							independent: None,
+							independence: None,
 						})
 					},
 					Err(_) => Ok(PhaseResult {
@@ -724,6 +729,7 @@ impl AdwHost for ProductionAdwHost {
 						),
 						verdict:     Some(Str::new_static("reject")),
 						independent: None,
+						independence: None,
 					}),
 				}
 			},
@@ -824,6 +830,7 @@ fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 			feedback:    Str::empty(),
 			verdict:     None,
 			independent: None,
+			independence: None,
 		};
 	}
 	if answer
@@ -837,6 +844,7 @@ fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 			feedback:    Str::empty(),
 			verdict:     Some(Str::new_static("accept")),
 			independent: None,
+			independence: None,
 		}
 	} else {
 		PhaseResult {
@@ -844,6 +852,7 @@ fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 			feedback:    answer,
 			verdict:     Some(Str::new_static("reject")),
 			independent: None,
+			independence: None,
 		}
 	}
 }
@@ -858,6 +867,7 @@ fn judge_delegated(kind: PhaseKind, answer: Str) -> PhaseResult {
 			),
 			verdict:     None,
 			independent: None,
+			independence: None,
 		};
 	}
 	judge(kind, answer)
@@ -921,6 +931,7 @@ fn judge_with_verification(
 					feedback:    Str::empty(),
 					verdict:     Some(Str::new_static("accept")),
 					independent: None,
+					independence: None,
 				},
 				GateVerdict::Fail => {
 					let failed: Vec<&str> = assessment
@@ -934,6 +945,7 @@ fn judge_with_verification(
 						feedback:    sf!("Verification failed. Failed checks: {}", failed.join(", ")),
 						verdict:     Some(Str::new_static("reject")),
 						independent: None,
+						independence: None,
 					}
 				},
 				GateVerdict::Inconclusive => {
@@ -951,6 +963,7 @@ fn judge_with_verification(
 						),
 						verdict:     Some(Str::new_static("reject")),
 						independent: None,
+						independence: None,
 					}
 				},
 			},
@@ -967,6 +980,7 @@ fn judge_with_verification(
 					),
 					verdict:     Some(Str::new_static("reject")),
 					independent: None,
+					independence: None,
 				}
 			},
 		};
@@ -988,6 +1002,7 @@ fn judge_with_verification(
 			feedback:    Str::empty(),
 			verdict:     Some(Str::new_static("accept")),
 			independent: None,
+			independence: None,
 		};
 	}
 
@@ -1000,6 +1015,7 @@ fn judge_with_verification(
 		),
 		verdict:     Some(Str::new_static("reject")),
 		independent: None,
+		independence: None,
 	}
 }
 
@@ -1494,6 +1510,7 @@ requires = { network = "disabled" }
 				feedback:    Str::new_static("the command's backend failed"),
 				verdict:     None,
 				independent: None,
+				independence: None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),
 		}

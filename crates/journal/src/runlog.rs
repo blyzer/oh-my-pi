@@ -182,6 +182,52 @@ pub enum SettleStatus {
 	Failed,
 }
 
+/// What a judge's independence from its producer was found to be (ADR 0053
+/// C-1, Slice B).
+///
+/// There is no `Independent` variant. Slice B may only say a verdict is not
+/// independent or that independence is unknown, so a verdict cannot be
+/// recorded as independent until the context digest exists and a variant is
+/// added on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceValue {
+	/// The producer and judge resolve to the same model.
+	NotIndependent,
+	/// Independence could not be established.
+	Unknown,
+}
+/// Why an [`IndependenceRecord`] has its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceReason {
+	/// Both routes resolve to the same classified model.
+	SameModel,
+	/// A route could not be resolved to one classified identity.
+	UnresolvedIdentity,
+	/// The models differ, but the judge's context is not shown to be fresh.
+	ContextUnverified,
+}
+/// What forced a route (ADR 0053 C-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceCause {
+	/// An explicit `--model` selected the route for every phase.
+	ExplicitModel,
+}
+/// The independence of one judged phase, with the rule that decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndependenceRecord {
+	/// The finding.
+	pub value:  IndependenceValue,
+	/// Why.
+	pub reason: IndependenceReason,
+	/// What forced the routes, when something did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause:  Option<IndependenceCause>,
+}
+/// The rule id recorded with every independence finding (ADR 0053 C-1).
+pub const INDEPENDENCE_RULE: &str = "0053-C1/1";
 /// Payload of `adw.phase.settle@1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseSettle {
@@ -202,6 +248,11 @@ pub struct PhaseSettle {
 	/// review). Absent when not applicable.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub independent: Option<bool>,
+	/// The independence finding for a judged phase (ADR 0053 Slice B).
+	/// Absent when none was computed, including every settle written before
+	/// this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub independence: Option<IndependenceRecord>,
 }
 
 /// Payload of `adw.phase.uncertain@1`.

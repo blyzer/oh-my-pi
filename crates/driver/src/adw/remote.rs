@@ -211,6 +211,7 @@ impl ProductionAdwHost {
 						feedback:    feedback.freeze(),
 						verdict:     None,
 						independent: None,
+						independence: None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {

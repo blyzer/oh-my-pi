@@ -267,6 +267,7 @@ fn settle_attempt<E: StdError + 'static>(
 		feedback: result.feedback.clone(),
 		verdict: result.verdict.clone(),
 		independent: result.independent,
+		independence: result.independence,
 	}))?;
 	failpoint::crash(failpoints, Failpoint::AfterSettleAppend)?;
 	let outcome = if result.accepted {

@@ -6,8 +6,9 @@ use omp_journal::{
 	Journal, JournalError,
 	idempotency::IdempotencyKey,
 	runlog::{
-		EffectKey, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError,
-		RunRecord, RunStart, SettleStatus, vocabulary,
+		EffectKey, INDEPENDENCE_RULE, IndependenceCause, IndependenceReason, IndependenceRecord,
+		IndependenceValue, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog,
+		RunLogError, RunRecord, RunStart, SettleStatus, vocabulary,
 	},
 };
 use omp_review::{
@@ -95,6 +96,7 @@ fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
 		feedback: Str::empty(),
 		verdict: None,
 		independent: None,
+		independence: None,
 	})
 }
 
@@ -381,4 +383,59 @@ fn a_run_log_with_review_records_still_resumes() {
 		Some(entries[3].id),
 		"the next append chains from the last review record"
 	);
+}
+/// ADR 0053 Slice B (G6): the field is additive on `adw.phase.settle@1`. A
+/// settle written before the field existed still parses, and it records no
+/// independence.
+#[test]
+fn a_settle_written_before_independence_existed_still_parses() {
+	let old = r#"{"phase":"build","attempt":1,"status":"accepted","feedback":""}"#;
+	let parsed: PhaseSettle = serde_json::from_str(old).expect("an old settle parses");
+	assert_eq!(parsed.independence, None);
+	assert_eq!(parsed.independent, None);
+}
+/// An absent record is not serialized, so a phase with nothing to say adds no
+/// bytes to the journal.
+#[test]
+fn an_absent_independence_record_is_not_serialized() {
+	let RunRecord::Settle(settle) = settle(1, SettleStatus::Accepted) else {
+		unreachable!("settle() builds a Settle");
+	};
+	let json = serde_json::to_string(&settle).expect("serialize");
+	assert!(!json.contains("independence"), "unexpected field in {json}");
+}
+/// The record round-trips, and the rule id is the one C-1 names.
+#[test]
+fn an_independence_record_round_trips() {
+	let record = IndependenceRecord {
+		value:  IndependenceValue::NotIndependent,
+		reason: IndependenceReason::SameModel,
+		cause:  Some(IndependenceCause::ExplicitModel),
+	};
+	let RunRecord::Settle(mut settle) = settle(1, SettleStatus::Rejected) else {
+		unreachable!("settle() builds a Settle");
+	};
+	settle.independence = Some(record);
+	let json = serde_json::to_string(&settle).expect("serialize");
+	assert!(json.contains("\"not_independent\""), "{json}");
+	assert!(json.contains("\"same_model\""), "{json}");
+	assert!(json.contains("\"explicit_model\""), "{json}");
+	let back: PhaseSettle = serde_json::from_str(&json).expect("parse");
+	assert_eq!(back.independence, Some(record));
+	assert_eq!(INDEPENDENCE_RULE, "0053-C1/1");
+}
+/// Slice B must never record a verdict as independent (ADR 0053 Implementation
+/// gate). The type has no such variant, so a journal that claims one does not
+/// parse; this pins the guarantee at the wire.
+#[test]
+fn a_journal_cannot_claim_a_verdict_is_independent() {
+	for claimed in ["independent", "true", "different_model"] {
+		let json = format!(
+			r#"{{"phase":"r","attempt":1,"status":"accepted","feedback":"","independence":{{"value":"{claimed}","reason":"same_model"}}}}"#
+		);
+		assert!(
+			serde_json::from_str::<PhaseSettle>(&json).is_err(),
+			"a settle claiming `{claimed}` must not parse"
+		);
+	}
 }
