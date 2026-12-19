@@ -252,6 +252,18 @@ impl GatewayTokens {
 		}
 	}
 
+	/// Whether an active lease admits `model` before any credential is leased.
+	///
+	/// A missing, revoked, or expired lease is a refusal. An empty model list
+	/// admits every model. This does not charge the budget.
+	pub fn admit_model(&self, lease_id: &str, model: &str) -> bool {
+		let leases = self.leases.read();
+		let Some((_, metadata)) = leases.get(lease_id) else {
+			return false;
+		};
+		metadata.is_active() && metadata.admits_model(model)
+	}
+
 	/// Check if a client has exhausted its budget.
 	pub fn budget_exhausted(&self, lease_id: &str) -> bool {
 		self.leases.read().get(lease_id).map_or(true, |m| m.1.budget.map_or(false, |b| b == 0))
@@ -390,6 +402,26 @@ mod tests {
 		let digest = [0u8; 32];
 		let metadata = tokens.verify("lease-1", &digest);
 		assert!(metadata.is_none(), "expired lease should not verify");
+	}
+
+	#[test]
+	fn model_outside_the_allow_list_is_refused_before_any_credential_lease() {
+		let tokens = GatewayTokens::new();
+		tokens
+			.issue(
+				"lease-1",
+				"client-1",
+				vec!["anthropic".to_owned()],
+				vec!["claude".to_owned()],
+				Some(10),
+				Duration::from_secs(300),
+			)
+			.unwrap();
+		assert!(tokens.admit_model("lease-1", "claude"));
+		assert!(!tokens.admit_model("lease-1", "gpt"));
+		assert!(!tokens.admit_model("missing", "claude"));
+		assert_eq!(tokens.remaining_budget("lease-1"), Some(10));
+		assert_eq!(tokens.meter("lease-1", "turns"), 0);
 	}
 
 	#[test]

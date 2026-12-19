@@ -149,9 +149,9 @@ Created `GatewayChannel` and `GatewayCredentials`.
 ---
 
 ### 🔄 0039-Q6a-S7: per-lease gateway tokens
-**Status:** TABLE FIELDS ONLY
+**Status:** IN-PROCESS TABLE, NOT WIRED TO THE DAEMON
 
-The ledger names this slice per-lease tokens with TTL, provider/model allow-lists, a budget ceiling, and a meter. `PrincipalTable` already loads `lease_id`, `expires_at_ms`, and provider/model/facet lists, and `resolve` rejects an expired token. No budget ceiling or meter is enforced. TLS non-loopback is S8, and 0039-Q12a-S1 to S3 are already DONE in the ledger.
+`GatewayTokens` issues a secret once, stores only the digest, revokes by lease, meters by lease, and refuses a model outside the allow-list before charging. It is not consulted by the daemon, and revocation does not cancel an open inference stream. Not attested.
 
 ---
 
