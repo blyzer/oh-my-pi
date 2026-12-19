@@ -834,6 +834,7 @@ impl pb::inference_server::Inference for InferenceRpc {
 			projection,
 			Arc::clone(&self.tool_registry),
 			self.test_live_responses.clone(),
+			lease_id.map(|id| (std::sync::Arc::clone(&self.leases), id)),
 		);
 		Ok(Response::new(Box::pin(output)))
 	}
@@ -2767,6 +2768,7 @@ enum TurnMux {
 	Event(Option<Result<ChatEvent, Error>>),
 	Frame(Result<Option<pb::TurnFrame>, Status>),
 	Timeout(String),
+	LeaseHeartbeat,
 }
 async fn route_live_turn_frame(
 	frame: pb::TurnFrame,
@@ -2964,6 +2966,7 @@ fn turn_events(
 	projection: Arc<Mutex<TurnProjection>>,
 	tool_registry: Arc<ToolRegistry>,
 	test_live_responses: Option<flume::Sender<WorkflowResponse>>,
+	lease: Option<(std::sync::Arc<crate::gateway_tokens::GatewayTokens>, String)>,
 ) -> impl Stream<Item = Result<pb::TurnEvent, Status>> + Send + 'static {
 	let control = events.control();
 	async_stream::try_stream! {
@@ -2994,6 +2997,7 @@ fn turn_events(
 							None => std::future::pending().await,
 						}
 					} => TurnMux::Timeout(invocation_id),
+					_ = tokio::time::sleep(std::time::Duration::from_secs(1)), if lease.is_some() => TurnMux::LeaseHeartbeat,
 				};
 				match mux {
 					TurnMux::Event(event) => break event,
@@ -3023,6 +3027,13 @@ fn turn_events(
 					TurnMux::Timeout(invocation_id) => {
 						yield invoke_timeout(&invocation_id);
 						return;
+					},
+					TurnMux::LeaseHeartbeat => {
+						let cancelled = lease.as_ref().is_some_and(|(tokens, id)| tokens.lease_cancelled(id));
+						if cancelled {
+							Err(Status::cancelled("gateway lease was revoked"))?;
+						}
+						continue;
 					},
 				}
 			};

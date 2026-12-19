@@ -100,6 +100,8 @@ pub type TokenDigest = [u8; 32];
 /// once and never again.
 pub struct GatewayTokens {
 	leases: RwLock<BTreeMap<String, (TokenDigest, LeaseMetadata)>>,
+	/// Set to true when the lease is revoked, so an open turn can stop.
+	cancels: RwLock<BTreeMap<String, tokio::sync::watch::Sender<bool>>>,
 }
 
 impl GatewayTokens {
@@ -107,6 +109,7 @@ impl GatewayTokens {
 	pub fn new() -> Self {
 		Self {
 			leases: RwLock::new(BTreeMap::new()),
+			cancels: RwLock::new(BTreeMap::new()),
 		}
 	}
 
@@ -181,6 +184,23 @@ impl GatewayTokens {
 		if let Some((_, metadata)) = leases.get_mut(lease_id) {
 			metadata.active = false;
 		}
+		drop(leases);
+		self.signal_cancel(lease_id);
+	}
+
+	/// Receiver that becomes true when `lease_id` is revoked.
+	pub fn subscribe_cancel(&self, lease_id: &str) -> tokio::sync::watch::Receiver<bool> {
+		let mut cancels = self.cancels.write();
+		cancels
+			.entry(lease_id.to_owned())
+			.or_insert_with(|| tokio::sync::watch::channel(false).0)
+			.subscribe()
+	}
+
+	fn signal_cancel(&self, lease_id: &str) {
+		if let Some(sender) = self.cancels.read().get(lease_id) {
+			let _ = sender.send(true);
+		}
 	}
 
 	/// Revoke all leases for a specific client.
@@ -192,7 +212,16 @@ impl GatewayTokens {
 	/// * client_id - Client identifier whose leases to revoke
 	pub fn revoke_client(&self, client_id: &str) {
 		let mut leases = self.leases.write();
+		let doomed: Vec<String> = leases
+			.iter()
+			.filter(|(_, (_, metadata))| metadata.client_id.as_str() == client_id)
+			.map(|(id, _)| id.clone())
+			.collect();
 		leases.retain(|_, (_, metadata)| metadata.client_id.as_str() != client_id);
+		drop(leases);
+		for lease_id in doomed {
+			self.signal_cancel(&lease_id);
+		}
 	}
 
 	/// Check if a token digest is valid and active.
@@ -254,6 +283,18 @@ impl GatewayTokens {
 			true
 		} else {
 			false
+		}
+	}
+
+	/// Whether a lease that was admitted must now stop an open stream.
+	///
+	/// Missing, revoked, and expired leases are cancelled. The stream polls
+	/// this once per heartbeat.
+	pub fn lease_cancelled(&self, lease_id: &str) -> bool {
+		let leases = self.leases.read();
+		match leases.get(lease_id) {
+			Some((_, metadata)) => !metadata.is_active(),
+			None => true,
 		}
 	}
 
@@ -476,6 +517,31 @@ mod tests {
 	}
 
 
+	#[test]
+	fn revoked_lease_cancels_on_the_next_heartbeat_check() {
+		let tokens = GatewayTokens::new();
+		tokens
+			.issue("lease-1", "worker-9", vec![], vec!["claude".into()], Some(2), Duration::from_secs(60))
+			.unwrap();
+		assert!(!tokens.lease_cancelled("lease-1"));
+		tokens.revoke("lease-1");
+		assert!(tokens.lease_cancelled("lease-1"));
+		assert!(tokens.lease_cancelled("missing"));
+	}
+
+
+	#[test]
+	fn revoke_signals_an_open_stream() {
+		let tokens = GatewayTokens::new();
+		tokens
+			.issue("lease-live", "worker-9", vec![], vec![], None, Duration::from_secs(60))
+			.unwrap();
+		let mut flag = tokens.subscribe_cancel("lease-live");
+		assert!(!*flag.borrow());
+		tokens.revoke("lease-live");
+		assert!(*flag.borrow());
+		assert!(flag.has_changed().unwrap());
+	}
 	#[test]
 	fn admit_turn_refuses_before_a_provider_call() {
 		let tokens = GatewayTokens::new();

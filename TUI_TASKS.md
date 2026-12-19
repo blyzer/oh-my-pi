@@ -150,7 +150,7 @@ Non-loopback plaintext, including IPv4-mapped loopback, is refused before connec
 ### 🔄 0039-Q6a-S7: per-lease gateway tokens
 **Status:** IN-PROCESS TABLE, NOT WIRED TO THE DAEMON
 
-`GatewayTokens` issues a secret once, stores only the digest, revokes by lease, meters by lease, and refuses a model outside the allow-list before charging. It is not consulted by the daemon, and revocation does not cancel an open inference stream. Not attested.
+`GatewayTokens` issues a secret once, stores only the digest, revokes by lease, meters by lease, and refuses a model outside the allow-list before charging. A running turn polls `lease_cancelled` once a second and ends the stream when the lease is revoked. The daemon still does not share this table with issued client-file leases. Not attested.
 
 ---
 
