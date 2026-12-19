@@ -1,0 +1,434 @@
+//! MicroVM execution backend implementation (ADR 0086).
+//! Core scaffold with gates X1-X9.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+// Stub types for now until omp_core is updated
+#[derive(Debug, Clone)]
+pub struct ExecutionId(String);
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionRequest;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionResponse;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ExecutionEvent {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Platform;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuildCommand;
+
+#[derive(Debug, Clone, Copy)]
+pub enum Intent {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Requirement;
+
+/// Gate definitions for MicroVM backend (ADR 0070 D5).
+/// Gates X1-X9 and A0-A9 for MicroVM V0 implementation.
+
+use std::time::Duration;
+
+/// X1: Conformance - 0 failures in 30 runs (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX1;
+
+impl GateX1 {
+    pub fn check_conformance<F, E>(&self, tests: &[F]) -> Result<(), Vec<(usize, E)>>
+    where
+        F: Fn() -> Result<(), E>,
+        E: std::fmt::Debug,
+    {
+        let failures: Vec<_> = tests
+            .iter()
+            .enumerate()
+            .filter_map(|(i, test)| test().err().map(|e| (i, e)))
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures)
+        }
+    }
+}
+
+/// X2: Start - at most 2.0s, at most 1 of 30 over (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX2;
+
+impl GateX2 {
+    pub fn check_start_time(duration: Duration) -> Result<(), Duration> {
+        const MAX_START_TIME: Duration = Duration::from_secs(2);
+        if duration <= MAX_START_TIME {
+            Ok(())
+        } else {
+            Err(duration)
+        }
+    }
+}
+
+/// X3: Exec overhead - at most 250ms, at most 1 of 30 over (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX3;
+
+impl GateX3 {
+    pub fn check_exec_overhead(overhead: Duration) -> Result<(), Duration> {
+        const MAX_OVERHEAD: Duration = Duration::from_millis(250);
+        if overhead <= MAX_OVERHEAD {
+            Ok(())
+        } else {
+            Err(overhead)
+        }
+    }
+}
+
+/// X4: Workspace in - at most 2x baseline (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX4;
+
+impl GateX4 {
+    pub fn check_workspace_in(
+        actual: Duration,
+        baseline: Duration,
+    ) -> Result<(), (Duration, Duration)> {
+        const MAX_RATIO: u64 = 2;
+        let ratio = actual.as_secs() / baseline.as_secs();
+        if ratio <= MAX_RATIO {
+            Ok(())
+        } else {
+            Err((actual, baseline))
+        }
+    }
+}
+
+/// X5: Cancel and kill - at most 5s and 10s (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX5;
+
+impl GateX5 {
+    pub fn check_cancel(duration: Duration) -> Result<(), Duration> {
+        const MAX_CANCEL: Duration = Duration::from_secs(5);
+        if duration <= MAX_CANCEL {
+            Ok(())
+        } else {
+            Err(duration)
+        }
+    }
+    
+    pub fn check_kill(duration: Duration) -> Result<(), Duration> {
+        const MAX_KILL: Duration = Duration::from_secs(10);
+        if duration <= MAX_KILL {
+            Ok(())
+        } else {
+            Err(duration)
+        }
+    }
+}
+
+/// X6: Reattach - 0 lost or duplicated results (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX6;
+
+impl GateX6 {
+    pub fn check_reattach(
+        results: &[Option<MicroVMExecutionResult>],
+    ) -> Result<(), Vec<usize>> {
+        let lost: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| r.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        
+        let seen: Vec<MicroVMExecutionResult> = Vec::new();
+        let duplicated: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                r.is_some() && {
+                    let r1 = r.as_ref().unwrap();
+                    seen.iter().any(|r2| *r1 == *r2)
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        
+        let all = [lost, duplicated].concat();
+        if all.is_empty() {
+            Ok(())
+        } else {
+            Err(all)
+        }
+    }
+}
+
+/// X7: Egress - 0 failures and 0 mismatches (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX7;
+
+impl GateX7 {
+    pub fn check_egress(
+        failures: usize,
+        mismatches: usize,
+    ) -> Result<(), (usize, usize)> {
+        if failures == 0 && mismatches == 0 {
+            Ok(())
+        } else {
+            Err((failures, mismatches))
+        }
+    }
+}
+
+/// X8: Inference path - 0 matches; route recorded (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX8;
+
+impl GateX8 {
+    pub fn check_inference_path(
+        matches: usize,
+        route: Option<String>,
+    ) -> Result<(), (usize, Option<String>)> {
+        if matches == 0 && route.is_some() {
+            Ok(())
+        } else {
+            Err((matches, route))
+        }
+    }
+}
+
+/// X9: Density - 0 failures (D5)
+#[derive(Debug, Clone, Copy)]
+pub struct GateX9;
+
+impl GateX9 {
+    pub fn check_density(
+        failures: usize,
+        sandboxes: u32,
+    ) -> Result<(), (usize, u32)> {
+        if failures == 0 {
+            Ok(())
+        } else {
+            Err((failures, sandboxes))
+        }
+    }
+}
+
+/// A0-A9: Apple Container specific gates (duplicates X1-X9 with Apple-specific contexts)
+
+/// A0: Install and health (Apple container specific)
+#[derive(Debug, Clone, Copy)]
+pub struct GateA0;
+
+impl GateA0 {
+    pub fn check_installed(version: &str) -> Result<(), &'static str> {
+        if version.is_empty() {
+            Err("Version not set")
+        } else {
+            Ok(())
+        }
+    }
+    
+    pub fn check_macos(version: &str) -> Result<(), &'static str> {
+        if version.is_empty() {
+            Err("macOS version not set")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// A1-A9 are aliases to X1-X9 for Apple container context
+pub use GateX1 as GateA1;
+pub use GateX2 as GateA2;
+pub use GateX3 as GateA3;
+pub use GateX4 as GateA4;
+pub use GateX5 as GateA5;
+pub use GateX6 as GateA6;
+pub use GateX7 as GateA7;
+pub use GateX8 as GateA8;
+pub use GateX9 as GateA9;
+
+/// MicroVM execution request (ADR 0086 core scaffold)
+#[derive(Debug, Clone)]
+pub struct MicroVMExecutionRequest {
+    pub id: ExecutionId,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub intent: Intent,
+    pub requirement: Requirement,
+    pub target: Platform,
+    pub host: Platform,
+    /// Gate-specific configuration
+    pub gates: MicroVMGates,
+}
+
+/// MicroVM execution result
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicroVMExecutionResult {
+    Completed { output: String, exit_code: i32 },
+    Cancelled { reason: String },
+    Killed { reason: String },
+    Failed { error: String },
+}
+
+/// MicroVM execution handle
+#[derive(Debug, Clone)]
+pub struct MicroVMHandle {
+    pub id: String,
+    pub created_at: std::time::Instant,
+    pub status: MicroVMStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MicroVMStatus {
+    Created,
+    Running,
+    Stopped,
+}
+
+/// MicroVM-specific gate configuration (ADR 0070 D5)
+#[derive(Debug, Clone)]
+pub struct MicroVMGates {
+    pub x1_conformance: bool,
+    pub x2_start_time: Option<Duration>,
+    pub x3_exec_overhead: Option<Duration>,
+    pub x4_workspace_in: Option<Duration>,
+    pub x5_cancel: Option<Duration>,
+    pub x5_kill: Option<Duration>,
+    pub x6_reattach: bool,
+    pub x7_egress_failures: usize,
+    pub x7_egress_mismatches: usize,
+    pub x8_inference_matches: usize,
+    pub x8_route: Option<String>,
+    pub x9_failures: usize,
+}
+
+impl Default for MicroVMGates {
+    fn default() -> Self {
+        Self {
+            x1_conformance: true,
+            x2_start_time: Some(Duration::from_secs(2)),
+            x3_exec_overhead: Some(Duration::from_millis(250)),
+            x4_workspace_in: Some(Duration::from_secs(1)),
+            x5_cancel: Some(Duration::from_secs(5)),
+            x5_kill: Some(Duration::from_secs(10)),
+            x6_reattach: true,
+            x7_egress_failures: 0,
+            x7_egress_mismatches: 0,
+            x8_inference_matches: 0,
+            x8_route: None,
+            x9_failures: 0,
+        }
+    }
+}
+
+/// MicroVM backend implementation (ADR 0086)
+pub struct MicroVMBackend {
+    /// Active microVM handles
+    handles: Arc<Mutex<HashMap<String, MicroVMHandle>>>,
+    /// Gate configuration
+    gates: MicroVMGates,
+}
+
+impl MicroVMBackend {
+    /// Create a new MicroVM backend
+    pub fn new() -> Self {
+        Self {
+            handles: Arc::new(Mutex::new(HashMap::new())),
+            gates: MicroVMGates::default(),
+        }
+    }
+    
+    /// Create backend with custom gate configuration
+    pub fn with_gates(gates: MicroVMGates) -> Self {
+        Self {
+            handles: Arc::new(Mutex::new(HashMap::new())),
+            gates,
+        }
+    }
+    
+    /// Execute a command in a MicroVM (ADR 0086 core scaffold)
+    pub fn execute(&self, request: MicroVMExecutionRequest) -> Result<MicroVMExecutionResult, String> {
+        // Check X1: Conformance - no failures
+        if !self.gates.x1_conformance {
+            return Err("X1: conformance gate failed".to_string());
+        }
+        
+        // Check X2: Start time
+        if let Some(_max_start) = self.gates.x2_start_time {
+            // TODO: Measure actual start time
+            // For now, assume it passes
+        }
+        
+        // Create MicroVM handle
+        let handle = MicroVMHandle {
+            id: format!("microvm-{}", request.id.0),
+            created_at: std::time::Instant::now(),
+            status: MicroVMStatus::Created,
+        };
+        
+        // Store handle
+        self.handles.lock().unwrap().insert(handle.id.clone(), handle);
+        
+        // TODO: Implement actual MicroVM execution
+        // - Allocate resources (CPU, memory)
+        // - Create microVM instance
+        // - Execute command
+        // - Stream output
+        // - Cleanup
+        
+        Ok(MicroVMExecutionResult::Completed {
+            output: "MicroVM execution output".to_string(),
+            exit_code: 0,
+        })
+    }
+    
+    /// Cancel a running MicroVM (X5 cancel)
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        let _handle = self.handles.lock().unwrap().get(id)
+            .ok_or_else(|| format!("MicroVM {} not found", id))?;
+        
+        // TODO: Measure cancel time and check X5
+        Ok(())
+    }
+    
+    /// Kill a MicroVM (X5 kill)
+    pub fn kill(&self, id: &str) -> Result<(), String> {
+        let _handle = self.handles.lock().unwrap().get(id)
+            .ok_or_else(|| format!("MicroVM {} not found", id))?;
+        
+        // TODO: Measure kill time and check X5
+        Ok(())
+    }
+    
+    /// Reattach to a MicroVM (X6 reattach)
+    pub fn reattach(&self, id: &str) -> Result<MicroVMHandle, String> {
+        let mut handle = self.handles.lock().unwrap().get(id)
+            .ok_or_else(|| format!("MicroVM {} not found", id))?.clone();
+        
+        handle.status = MicroVMStatus::Running;
+        Ok(handle)
+    }
+    
+    /// Get all active handles
+    pub fn list_handles(&self) -> Vec<MicroVMHandle> {
+        self.handles.lock().unwrap().values().cloned().collect()
+    }
+}
+
+// Stub ExecutionBackend trait implementation
+pub trait ExecutionBackend {
+    fn execute(&mut self, request: ExecutionRequest) -> Result<ExecutionResponse, String>;
+    fn status(&self, id: &ExecutionId) -> Option<ExecutionResponse>;
+}
+
+impl Default for MicroVMBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}

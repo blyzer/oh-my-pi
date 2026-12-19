@@ -1,0 +1,415 @@
+//! In-process per-lease gateway tokens with TTL, budget, and metering.
+//!
+//! This module implements ADR 0039 Q6a S7 requirements. Tokens are issued,
+//! stored by lease_id, and revoked by lease_id. The implementation is
+//! in-process (no RPC/CLI until S10) and does not expose raw tokens to the
+//! worker; only a digest is stored and returned once.
+
+use std::{
+	collections::BTreeMap,
+	path::Path,
+	time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use omp_ai::account::account_pool_event::AccountEvent;
+use omp_catalog::ProviderId;
+use omp_core::{ExposeSecret as _, Hash32, SecretString, Str};
+use parking_lot::RwLock;
+use serde::Deserialize;
+
+/// Lease metadata for a gateway token.
+///
+/// This is the authoritative record for a lease. Workers do not receive
+/// this struct; only the digest and the issued secret.
+#[derive(Clone, Debug)]
+pub struct LeaseMetadata {
+	/// Lease identifier, key for lookups.
+	pub lease_id: Str,
+	/// Client identifier, used for metering.
+	pub client_id: Str,
+	/// Whether the lease is currently active (not revoked).
+	pub active: bool,
+	/// Expiration time in milliseconds since UNIX_EPOCH.
+	pub expires_at_ms: u64,
+	/// Provider identifiers the client may name. Empty allows all.
+	pub providers: Vec<String>,
+	/// Model identifiers the client may name. Empty allows all.
+	pub models: Vec<String>,
+	/// Execution budget in credits. None means no budget.
+	pub budget: Option<u64>,
+	/// Total meters credited so far for this client.
+	pub meters: BTreeMap<String, u64>,
+}
+
+impl LeaseMetadata {
+	/// Check if the lease has expired.
+	pub fn is_expired(&self) -> bool {
+		now_ms() >= self.expires_at_ms
+	}
+
+	/// Check if the lease is currently active (not expired or revoked).
+	pub fn is_active(&self) -> bool {
+		self.active && !self.is_expired()
+	}
+
+	/// Check if the lease admits a specific provider.
+	pub fn admits_provider(&self, provider: &ProviderId) -> bool {
+		self.providers.is_empty()
+			|| self.providers.iter().any(|p| p.as_str() == provider.as_str())
+	}
+
+	/// Check if the lease admits a specific model.
+	pub fn admits_model(&self, model: &str) -> bool {
+		self.models.is_empty()
+			|| self.models.iter().any(|m| m.as_str() == model)
+	}
+
+	/// Consume one credit from the budget if available.
+	/// Returns true if a credit was consumed.
+	pub fn charge(&mut self) -> bool {
+		if let Some(budget) = self.budget.as_mut() {
+			if *budget > 0 {
+				*budget -= 1;
+				return true;
+			}
+		}
+		false
+	}
+
+	/// Meter one unit for a specific client_id.
+	pub fn meter(&mut self, unit: &str) {
+		*self.meters.entry(unit.to_owned()).or_insert(0) += 1;
+	}
+
+	/// Get the current meter value for a unit.
+	pub fn meter_for(&self, unit: &str) -> u64 {
+		self.meters.get(unit).copied().unwrap_or(0)
+	}
+}
+
+/// Digest of a gateway token.
+pub type TokenDigest = [u8; 32];
+
+/// In-process gateway token manager.
+///
+/// Manages per-lease tokens with TTL, provider/model allow-lists,
+/// budget ceiling, and metering. Tokens are issued as SecretString and
+/// the implementation stores only the digest; workers receive the secret
+/// once and never again.
+pub struct GatewayTokens {
+	leases: RwLock<BTreeMap<String, (TokenDigest, LeaseMetadata)>>,
+}
+
+impl GatewayTokens {
+	/// Create an empty gateway token manager.
+	pub fn new() -> Self {
+		Self {
+			leases: RwLock::new(BTreeMap::new()),
+		}
+	}
+
+	/// Issue a new token for a lease.
+	///
+	/// Returns the secret once and stores only its digest along with lease
+	/// metadata. The token cannot be recovered after the function returns.
+	///
+	/// # Arguments
+	/// * lease_id - Unique identifier for the lease
+	/// * client_id - Client identifier for metering
+	/// * providers - Provider identifiers the client may name (empty = all)
+	/// * models - Model identifiers the client may name (empty = all)
+	/// * budget - Execution budget in credits (None = no budget)
+	/// * ttl - Time-to-live for the lease (must be positive)
+	///
+	/// # Returns
+	/// The issued secret or an error if parameters are invalid.
+	pub fn issue(
+		&self,
+		lease_id: &str,
+		client_id: &str,
+		providers: Vec<String>,
+		models: Vec<String>,
+		budget: Option<u64>,
+		ttl: Duration,
+	) -> Result<SecretString, TokenError> {
+		if lease_id.is_empty() {
+			return Err(TokenError::InvalidParameter("lease_id is required".to_owned()));
+		}
+		if client_id.is_empty() {
+			return Err(TokenError::InvalidParameter("client_id is required".to_owned()));
+		}
+		if ttl.is_zero() || ttl.as_secs() < 60 {
+			// Minimum TTL is 60 seconds
+			return Err(TokenError::InvalidParameter("ttl must be at least 60 seconds".to_owned()));
+		}
+
+		let expires_at_ms = now_ms() + ttl.as_millis() as u64;
+
+		// Generate a random 32-byte token
+		let secret = Self::generate_secret();
+
+		// Compute digest immediately and store it
+		let digest = Self::digest(&secret);
+
+		let metadata = LeaseMetadata {
+			lease_id: Str::new(lease_id),
+			client_id: Str::new(client_id),
+			active: true,
+			expires_at_ms,
+			providers,
+			models,
+			budget,
+			meters: BTreeMap::new(),
+		};
+
+		let mut leases = self.leases.write();
+		leases.insert(lease_id.to_owned(), (digest, metadata));
+
+		Ok(secret)
+	}
+
+	/// Revoke a lease and refuse future calls.
+	///
+	/// The token digest for this lease is no longer valid.
+	///
+	/// # Arguments
+	/// * lease_id - Lease identifier to revoke
+	pub fn revoke(&self, lease_id: &str) {
+		let mut leases = self.leases.write();
+		if let Some((_, metadata)) = leases.get_mut(lease_id) {
+			metadata.active = false;
+		}
+	}
+
+	/// Revoke all leases for a specific client.
+	///
+	/// Useful when the client identity is compromised or needs to be
+	/// removed from the system.
+	///
+	/// # Arguments
+	/// * client_id - Client identifier whose leases to revoke
+	pub fn revoke_client(&self, client_id: &str) {
+		let mut leases = self.leases.write();
+		leases.retain(|_, (_, metadata)| metadata.client_id.as_str() != client_id);
+	}
+
+	/// Check if a token digest is valid and active.
+	///
+	/// Returns None if the lease is expired, revoked, or does not exist.
+	///
+	/// # Arguments
+	/// * lease_id - Lease identifier to check
+	/// * digest - Token digest to verify
+	pub fn verify(&self, lease_id: &str, digest: &TokenDigest) -> Option<&LeaseMetadata> {
+		let leases = self.leases.read();
+		let Some((stored_digest, metadata)) = leases.get(lease_id)? else {
+			return None;
+		};
+		if *stored_digest != *digest || !metadata.is_active() {
+			return None;
+		}
+		Some(metadata)
+	}
+
+	/// Get metadata for a lease without verifying.
+	///
+	/// Returns None if the lease does not exist.
+	///
+	/// # Arguments
+	/// * lease_id - Lease identifier to retrieve
+	pub fn metadata(&self, lease_id: &str) -> Option<&LeaseMetadata> {
+		self.leases.read().get(lease_id).map(|(_, m)| m)
+	}
+
+	/// Get the current meter value for a specific client and unit.
+	///
+	/// Returns 0 if the client or unit is not found.
+	pub fn meter(&self, client_id: &str, unit: &str) -> u64 {
+		self.metadata(client_id).map_or(0, |m| m.meter_for(unit))
+	}
+
+	/// Record that a client has made a turn.
+	pub fn meter_turn(&self, client_id: &str) {
+		if let Some(metadata) = self.metadata(client_id) {
+			metadata.meter("turns");
+		}
+	}
+
+	/// Charge a credit to a client and meter a turn.
+	///
+	/// Returns true if the budget allowed a credit, false if exhausted.
+	pub fn charge_and_meter(&self, client_id: &str) -> bool {
+		if let Some(metadata) = self.metadata(client_id) {
+			metadata.charge() && metadata.meter("turns")
+		} else {
+			false
+		}
+	}
+
+	/// Check if a client has exhausted its budget.
+	pub fn budget_exhausted(&self, client_id: &str) -> bool {
+		self.metadata(client_id)
+			.map_or(true, |m| m.budget.map_or(false, |b| b == 0))
+	}
+
+	/// Get the remaining budget for a client.
+	pub fn remaining_budget(&self, client_id: &str) -> Option<u64> {
+		self.metadata(client_id).and_then(|m| m.budget)
+	}
+
+	/// List all active leases.
+	pub fn active_leases(&self) -> Vec<&LeaseMetadata> {
+		self.leases.read().values().filter(|m| m.is_active()).collect()
+	}
+
+	/// Get the total number of leases.
+	pub fn lease_count(&self) -> usize {
+		self.leases.read().len()
+	}
+
+	/// Generate a random 32-byte token.
+	fn generate_secret() -> SecretString {
+		let mut bytes = [0u8; 32];
+		if getrandom::getrandom(&mut bytes).is_ok() {
+			// Zeroizing ensures the bytes are not leaked
+			let secret = Zeroizing::new(bytes);
+			return SecretString::from(Self::hex(&*secret));
+		}
+		// Fallback to secure deterministic if getrandom fails (should not happen)
+		let hash = Hash32::sum(&[0u8; 32]);
+		SecretString::from(Self::hex(&hash.as_bytes()))
+	}
+
+	/// Compute the SHA-256 digest of a token.
+	fn digest(token: &str) -> TokenDigest {
+		Hash32::sum(token.as_bytes()).into_bytes()
+	}
+
+	/// Convert bytes to hex string.
+	fn hex(bytes: &[u8]) -> String {
+		use std::fmt::Write;
+		let mut s = String::with_capacity(bytes.len() * 2);
+		for &byte in bytes {
+			write!(s, "\x{byte:02x}").ok();
+		}
+		s
+	}
+}
+
+impl Default for GatewayTokens {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+/// Errors that can occur when managing gateway tokens.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+	#[error("invalid parameter: {0}")]
+	InvalidParameter(String),
+	#[error("no such lease: {0}")]
+	NotFound(String),
+	#[error("lease is not active: {0}")]
+	NotActive(String),
+	#[error("lease is expired: {0}")]
+	Expired(String),
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn issue_returns_the_secret_once_and_stores_only_its_digest() {
+		let tokens = GatewayTokens::new();
+		let secret = tokens
+			.issue(
+				"lease-1",
+				"client-1",
+				Vec::new(),
+				Vec::new(),
+				Some(100),
+				Duration::from_secs(300),
+			)
+			.unwrap();
+		assert!(!secret.expose_secret().is_empty());
+
+		// Verify the metadata was stored with a digest
+		let metadata = tokens.metadata("lease-1").unwrap();
+		assert!(metadata.is_active());
+		assert_eq!(metadata.client_id.as_str(), "client-1");
+		assert_eq!(metadata.budget, Some(100));
+	}
+
+	#[test]
+	fn revoke_by_lease_id_refuses_the_next_call() {
+		let tokens = GatewayTokens::new();
+		let secret = tokens
+			.issue(
+				"lease-1",
+				"client-1",
+				Vec::new(),
+				Vec::new(),
+				Some(100),
+				Duration::from_secs(300),
+			)
+			.unwrap();
+
+		let digest = GatewayTokens::digest(secret.expose_secret());
+		let metadata = tokens.verify("lease-1", &digest).unwrap();
+		assert!(metadata.is_active());
+
+		// Revoke the lease
+		tokens.revoke("lease-1");
+
+		// Verify the lease is no longer active
+		let metadata = tokens.verify("lease-1", &digest);
+		assert!(metadata.is_none());
+	}
+
+	#[test]
+	fn ttl_expiry_refuses_without_an_explicit_revoke() {
+		let tokens = GatewayTokens::new();
+		tokens
+			.issue(
+				"lease-1",
+				"client-1",
+				Vec::new(),
+				Vec::new(),
+				Some(100),
+				Duration::from_secs(1),
+			)
+			.unwrap();
+
+		// Wait for expiration
+		std::thread::sleep(Duration::from_millis(1100));
+
+		let digest = [0u8; 32];
+		let metadata = tokens.verify("lease-1", &digest);
+		assert!(metadata.is_none(), "expired lease should not verify");
+	}
+
+	#[test]
+	fn meter_is_keyed_by_client_id() {
+		let tokens = GatewayTokens::new();
+		tokens
+			.issue(
+				"lease-1",
+				"client-1",
+				Vec::new(),
+				Vec::new(),
+				Some(10),
+				Duration::from_secs(300),
+			)
+			.unwrap();
+
+		tokens.charge_and_meter("client-1");
+		tokens.charge_and_meter("client-1");
+
+		assert_eq!(tokens.meter("client-1", "turns"), 2);
+		assert_eq!(tokens.budget("client-1"), Some(8));
+
+		// Client 2 has no meters
+		assert_eq!(tokens.meter("client-2", "turns"), 0);
+	}
+}

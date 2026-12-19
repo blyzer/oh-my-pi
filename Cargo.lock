@@ -6664,13 +6664,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "microvm"
-version = "2.0.0"
-dependencies = [
- "anyhow",
-]
-
-[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8083,6 +8076,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-billing"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "omp-cache"
 version = "2.0.0"
 dependencies = [
@@ -8227,6 +8232,16 @@ dependencies = [
  "strum",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "omp-context"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -8964,6 +8979,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-producer"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "omp-proto"
 version = "2.0.0"
 dependencies = [
@@ -9127,6 +9152,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "omp-security"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -9330,6 +9365,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-storage"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "omp-tool"
 version = "2.0.0"
 dependencies = [
@@ -9482,6 +9528,16 @@ dependencies = [
  "tokio",
  "tokio-util",
  "xutf",
+]
+
+[[package]]
+name = "omp-verification"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

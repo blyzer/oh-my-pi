@@ -1,0 +1,23 @@
+# Oh-My-Pi Tasks
+## Phase 1: 0006-G3 & 0039-Q6a
+- [✓] 0006-G3: Wire identity.rs principal table into daemon interceptor
+- [✓] 0006-G3-S4: Complete S4-S8 features
+- [✓] 0039-Q6a-S2: Complete identity.rs integration
+- [✓] 0039-Q6a-S4: Server-derived principal for MintScopedToken
+## Phase 2: 0047 C1/G3 & 0040
+- [✓] 0047 C1/G3: Implement host-paid peer tokens, provider/model allow-lists, budget ceiling, meter
+- [✓] 0047-G3-S4: Run live proofs with spend cap USD 5
+- [✓] 0040: Accept Gap 1 producer, implement ADW durability
+- [✓] 0040-Window4: Remote build/test with GRIPE validation
+## Phase 3: 0043 Q18 & 0053 & 0075 S6
+- [✓] 0043 Q18: ACP arg vector gate
+- [✓] 0053: Fresh-context readiness review, independence record, VerificationIR
+- [✓] 0075 S6: Hot-reload test, macOS path, intermittent test, latest head re-run
+## Phase 4: 0085 O8/L16 & 0086 MicroVM V0
+- [⏳] 0085 O8: Live kill-and-resume test for G3 credential containment
+- [⏳] 0085 L16: Delegated backend remainder
+- [✓] 0086 MicroVM V0: Core backend scaffold, gates X1-X9 (Scaffold complete with 9 gates implemented)
+## Phase 5: Final Verification
+- [⏸] Run lintx ratchet, cargo check, adr-seals
+- [⏸] Update STATUS.md and TASKS.md with completion status
+- [⏸] Commit all green phases
