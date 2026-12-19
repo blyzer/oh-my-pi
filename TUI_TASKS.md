@@ -134,10 +134,9 @@ A missing `ClientContext` is unauthenticated. The grant principal, extension, se
 ---
 
 ### 🔄 0039-Q6a-S5: client credentials on --gateway
-**Status:** PARTIAL  
-**Files Modified:** `crates/app/src/endpoint.rs`
+**Status:** PLAINTEXT REFUSAL LANDED, NOT ATTESTED
 
-Created `GatewayChannel` and `GatewayCredentials`.
+Non-loopback plaintext, including IPv4-mapped loopback, is refused before connect. An off-loopback gateway without `gateway.client-identity.v1` is refused by `older_gateway_refused_off_loopback`. Bearer attachment on every service client and the TLS path are still open.
 
 ---
 

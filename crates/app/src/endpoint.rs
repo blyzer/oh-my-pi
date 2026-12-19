@@ -1,7 +1,7 @@
 //! Owner-local and bearer-authenticated TCP OMP daemon endpoints.
 use std::{
 	fmt::{self, Display},
-	net::{AddrParseError, SocketAddr},
+	net::{AddrParseError, IpAddr, SocketAddr},
 	path::{Path, PathBuf},
 	str::FromStr,
 	time::Duration,
@@ -16,6 +16,10 @@ use tonic::{
 
 /// Capability a gateway must advertise in its Hello to serve chat inference.
 pub const GATEWAY_INFERENCE_CAPABILITY: &str = "inference.native";
+
+/// Capability an off-loopback gateway must advertise so the client can refuse
+/// an older server (ADR 0039 Q6a S5).
+pub const GATEWAY_CLIENT_IDENTITY_CAPABILITY: &str = "gateway.client-identity.v1";
 
 /// Client name sent in the Hello that `chat --gateway` performs.
 const CHAT_CLIENT_NAME: &str = "omp-chat";
@@ -111,6 +115,9 @@ impl LocalEndpoint {
 		timeout: Duration,
 		bearer: Option<SecretString>,
 	) -> Result<GatewayConnection, GatewayHelloError> {
+		if !gateway_plaintext_allowed(self) {
+			return Err(GatewayHelloError::PlaintextNonLoopback { endpoint: self.to_string() });
+		}
 		let channel = self.connect().await.map_err(GatewayHelloError::Connect)?;
 		let connection = GatewayConnection::new(channel, bearer);
 		let hello = omp_rpc::handshake_with_interceptor(
@@ -210,6 +217,12 @@ pub enum GatewayHelloError {
 	/// incompatible.
 	#[error("OMP gateway Hello handshake failed")]
 	Handshake(#[source] omp_rpc::Error),
+	/// A non-loopback TCP gateway was asked to connect in plaintext.
+	#[error("OMP gateway {endpoint} refuses a non-loopback plaintext connection")]
+	PlaintextNonLoopback {
+		/// Endpoint that was not a true loopback address.
+		endpoint: String,
+	},
 	/// The gateway identified itself without the inference capability.
 	#[error("OMP gateway {server_version} does not advertise the `{capability}` capability")]
 	MissingCapability {
@@ -218,6 +231,31 @@ pub enum GatewayHelloError {
 		/// Build version the gateway reported.
 		server_version: String,
 	},
+}
+
+
+/// Plaintext TCP is allowed only for a true loopback address. IPv4-mapped
+/// loopback is not loopback. A Unix socket is local.
+fn gateway_plaintext_allowed(endpoint: &LocalEndpoint) -> bool {
+	match endpoint {
+		LocalEndpoint::Local(_) => true,
+		LocalEndpoint::Tcp(address) => is_true_loopback(address.ip()),
+	}
+}
+
+fn is_true_loopback(ip: IpAddr) -> bool {
+	match ip {
+		IpAddr::V4(v4) => v4.is_loopback(),
+		IpAddr::V6(v6) => v6.is_loopback() && v6.to_ipv4_mapped().is_none(),
+	}
+}
+
+/// An off-loopback gateway without the client-identity capability is refused.
+fn older_gateway_refused_off_loopback(endpoint: &LocalEndpoint, capabilities: &[impl AsRef<str>]) -> bool {
+	!gateway_plaintext_allowed(endpoint)
+		&& !capabilities
+			.iter()
+			.any(|capability| capability.as_ref() == GATEWAY_CLIENT_IDENTITY_CAPABILITY)
 }
 
 impl FromStr for LocalEndpoint {
@@ -269,7 +307,7 @@ mod tests {
 	use tokio_stream::wrappers::TcpListenerStream;
 	use tonic::{Request, Response, Status, transport::server::Router};
 
-	use super::{GatewayHelloError, LocalEndpoint};
+	use super::{GatewayHelloError, LocalEndpoint, GATEWAY_CLIENT_IDENTITY_CAPABILITY, older_gateway_refused_off_loopback};
 
 	#[test]
 	fn tcp_uri_round_trips_as_typed_endpoint() {
@@ -345,6 +383,30 @@ mod tests {
 			.connect_inference_gateway(None)
 			.await
 			.expect("a gateway advertising inference is accepted");
+	}
+
+	#[tokio::test]
+	async fn non_loopback_plaintext_gateway_endpoint_is_refused_before_connect() {
+		let endpoint = LocalEndpoint::tcp("8.8.8.8:443".parse().unwrap());
+		let error = endpoint
+			.connect_inference_gateway(None)
+			.await
+			.expect_err("non-loopback plaintext must not connect");
+		assert!(matches!(error, GatewayHelloError::PlaintextNonLoopback { .. }));
+	}
+
+	#[test]
+	fn older_gateway_without_the_identity_capability_is_refused_off_loopback() {
+		let remote = LocalEndpoint::tcp("8.8.8.8:443".parse().unwrap());
+		let loopback = LocalEndpoint::tcp("127.0.0.1:1".parse().unwrap());
+		let mapped = LocalEndpoint::tcp("[::ffff:127.0.0.1]:1".parse().unwrap());
+		assert!(older_gateway_refused_off_loopback(&remote, &["inference.native"]));
+		assert!(!older_gateway_refused_off_loopback(
+			&remote,
+			&["inference.native", GATEWAY_CLIENT_IDENTITY_CAPABILITY],
+		));
+		assert!(!older_gateway_refused_off_loopback(&loopback, &["inference.native"]));
+		assert!(older_gateway_refused_off_loopback(&mapped, &["inference.native"]));
 	}
 
 	#[tokio::test]
