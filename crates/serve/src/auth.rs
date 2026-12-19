@@ -1015,13 +1015,8 @@ impl pb::auth_server::Auth for AuthRpc {
 		&self,
 		request: Request<pb::MintScopedTokenRequest>,
 	) -> Result<Response<pb::ScopedToken>, Status> {
-		let caller_principal = crate::identity::mint_caller_principal(&request, "");
+		let client = crate::identity::client_context(&request)?;
 		let request = request.into_inner();
-		let caller_principal = if caller_principal.is_empty() {
-			request.session_id.clone()
-		} else {
-			caller_principal
-		};
 		if request.provider.is_empty() {
 			return Err(Status::invalid_argument("provider is required"));
 		}
@@ -1048,29 +1043,22 @@ impl pb::auth_server::Auth for AuthRpc {
 			.as_millis()
 			.try_into()
 			.map_err(|_| Status::internal("system clock is outside the supported range"))?;
-		let requested_expiry = now_ms.saturating_add(300_000);
-		let expires_at_ms = self
+		let credential_expiry = self
 			.control()?
 			.metadata(&account.account)
 			.map_err(store_status)?
-			.and_then(|metadata| metadata.expires_at_ms)
-			.map_or(requested_expiry, |credential_expiry| requested_expiry.min(credential_expiry));
-		if expires_at_ms <= now_ms {
-			return Err(Status::failed_precondition("credential is already expired"));
-		}
-		let request_key = format!("{}\0{}\0{}", request.provider, request.facet, request.session_id);
+			.and_then(|metadata| metadata.expires_at_ms);
+		let grant = scoped_grant_for_client(
+			&client,
+			request.provider.as_str(),
+			request.facet.as_str(),
+			request.session_id.as_str(),
+			now_ms,
+			credential_expiry,
+		)?;
 		let scoped = self
 			.control()?
-			.mint_scoped_token_replay(&account.account, &ScopedCredentialGrant {
-				extension: "auth-rpc".into(),
-				caller_principal: caller_principal.as_str().into(),
-				provider: request.provider.into(),
-				facet: request.facet.into(),
-				host_generation: 0,
-				session_generation: digest_u64(request.session_id.as_bytes()),
-				request_id: digest_u64(request_key.as_bytes()),
-				expires_at_ms,
-			})
+			.mint_scoped_token_replay(&account.account, &grant)
 			.map_err(store_status)?;
 		Ok(Response::new(pb::ScopedToken {
 			token:         scoped.token.expose_secret().to_owned(),
@@ -1078,7 +1066,6 @@ impl pb::auth_server::Auth for AuthRpc {
 		}))
 	}
 }
-
 async fn await_account(
 	events: Receiver<Result<AuthEvent, omp_ai::Error>>,
 ) -> Result<AccountSummary, Status> {
@@ -1182,6 +1169,59 @@ fn wire_account_id(account: &AccountId<str>) -> u64 {
 		hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
 	}
 	hash
+}
+
+use crate::identity::ClientContext;
+
+const SCOPED_TOKEN_TTL_MS: u64 = 300_000;
+
+/// Builds a scoped grant from the interceptor-inserted client, never from the
+/// claimed session id (ADR 0039 Q6a S4 / F4).
+fn scoped_grant_for_client(
+	client: &ClientContext,
+	provider: &str,
+	facet: &str,
+	session_id: &str,
+	now_ms: u64,
+	credential_expiry: Option<u64>,
+) -> Result<ScopedCredentialGrant, Status> {
+	let provider_id = ProviderId::from(provider);
+	if !client.grants().admits_provider(&provider_id) || !client.grants().admits_facet(facet) {
+		tracing::warn!(
+			rpc.service = "auth",
+			rpc.method = "mint_scoped_token",
+			"scoped token grant refused"
+		);
+		return Err(Status::permission_denied("facet or provider is outside the client grant"));
+	}
+	let expires_at_ms = scoped_expiry(now_ms, credential_expiry, client.expires_at_ms());
+	if expires_at_ms <= now_ms {
+		return Err(Status::failed_precondition("credential is already expired"));
+	}
+	let principal = client.client_id().as_str();
+	let binding = format!("{principal}\0{provider}\0{facet}\0{session_id}");
+	let session_binding = format!("{principal}\0{session_id}");
+	Ok(ScopedCredentialGrant {
+		extension: format!("gateway.{}", client.class().as_str()).into(),
+		caller_principal: principal.into(),
+		provider: provider.into(),
+		facet: facet.into(),
+		host_generation: 0,
+		session_generation: digest_u64(session_binding.as_bytes()),
+		request_id: digest_u64(binding.as_bytes()),
+		expires_at_ms,
+	})
+}
+
+fn scoped_expiry(now_ms: u64, credential_expiry: Option<u64>, client_expiry: Option<u64>) -> u64 {
+	let mut expiry = now_ms.saturating_add(SCOPED_TOKEN_TTL_MS);
+	if let Some(credential_expiry) = credential_expiry {
+		expiry = expiry.min(credential_expiry);
+	}
+	if let Some(client_expiry) = client_expiry {
+		expiry = expiry.min(client_expiry);
+	}
+	expiry
 }
 
 fn digest_u64(value: &[u8]) -> u64 {
@@ -1446,8 +1486,118 @@ mod tests {
 
 	use super::{
 		AuthFlow, AuthenticatedRevealContext, authenticated_reveal_context, credential_health,
-		error_class, pb, reap_expired_flow,
+		error_class, pb, reap_expired_flow, scoped_expiry, scoped_grant_for_client,
 	};
+	use crate::identity::{ClientClass, ClientContext, ClientGrants};
+
+	fn inference_client(id: &str, facets: &[&str]) -> ClientContext {
+		ClientContext::new_for_test(id, ClientClass::Inference, ClientGrants {
+			providers: vec!["anthropic".to_owned()],
+			facets: facets.iter().copied().map(str::to_owned).collect(),
+			..ClientGrants::default()
+		})
+	}
+
+	#[test]
+	fn minted_token_is_bound_to_the_authenticated_client_not_the_claimed_session() {
+		let client = inference_client("worker-a", &["realtime"]);
+		let bare = tonic::Request::new(pb::MintScopedTokenRequest::default());
+		assert_eq!(
+			crate::identity::client_context(&bare)
+				.expect_err("a claimed session cannot authenticate a mint")
+				.code(),
+			tonic::Code::Unauthenticated,
+		);
+		let grant = scoped_grant_for_client(
+			&client,
+			"anthropic",
+			"realtime",
+			"claimed-session",
+			1_000_000,
+			None,
+		)
+		.expect("admitted facet");
+		assert_eq!(grant.caller_principal.as_str(), "worker-a");
+		assert_ne!(grant.caller_principal.as_str(), "claimed-session");
+		assert_eq!(grant.extension.as_str(), "gateway.inference");
+		assert_ne!(grant.session_generation, super::digest_u64(b"claimed-session"));
+	}
+
+	#[test]
+	fn two_clients_claiming_one_session_id_get_distinct_grants() {
+		let left = scoped_grant_for_client(
+			&inference_client("worker-a", &["realtime"]),
+			"anthropic",
+			"realtime",
+			"same-session",
+			1_000_000,
+			None,
+		)
+		.unwrap();
+		let right = scoped_grant_for_client(
+			&inference_client("worker-b", &["realtime"]),
+			"anthropic",
+			"realtime",
+			"same-session",
+			1_000_000,
+			None,
+		)
+		.unwrap();
+		assert_ne!(left.caller_principal, right.caller_principal);
+		assert_ne!(left.request_id, right.request_id);
+		assert_ne!(left.session_generation, right.session_generation);
+	}
+
+	#[test]
+	fn facet_outside_the_clients_grant_is_refused() {
+		let client = inference_client("worker-a", &["realtime"]);
+		assert_eq!(
+			scoped_grant_for_client(&client, "anthropic", "admin", "session", 1_000_000, None)
+				.expect_err("facet outside the grant")
+				.code(),
+			tonic::Code::PermissionDenied,
+		);
+		assert_eq!(
+			scoped_grant_for_client(&client, "openai", "realtime", "session", 1_000_000, None)
+				.expect_err("provider outside the grant")
+				.code(),
+			tonic::Code::PermissionDenied,
+		);
+	}
+
+	#[test]
+	fn expiry_is_the_minimum_of_300s_credential_expiry_and_client_expiry() {
+		let now = 1_000_000_u64;
+		assert_eq!(scoped_expiry(now, None, None), now + 300_000);
+		assert_eq!(scoped_expiry(now, Some(now + 100_000), None), now + 100_000);
+		assert_eq!(scoped_expiry(now, Some(now + 400_000), Some(now + 50_000)), now + 50_000);
+		let client = inference_client("worker-a", &["realtime"]).with_expiry(now + 50_000);
+		let grant = scoped_grant_for_client(
+			&client,
+			"anthropic",
+			"realtime",
+			"session",
+			now,
+			Some(now + 100_000),
+		)
+		.unwrap();
+		assert_eq!(grant.expires_at_ms, now + 50_000);
+	}
+
+	#[test]
+	fn replay_is_idempotent_per_client_provider_facet_session() {
+		let client = inference_client("worker-a", &["realtime"]);
+		let first =
+			scoped_grant_for_client(&client, "anthropic", "realtime", "session", 1_000_000, None)
+				.unwrap();
+		let second =
+			scoped_grant_for_client(&client, "anthropic", "realtime", "session", 1_000_000, None)
+				.unwrap();
+		assert_eq!(first.request_id, second.request_id);
+		assert_eq!(first.caller_principal, second.caller_principal);
+		assert_eq!(first.extension, second.extension);
+		assert_eq!(first.session_generation, second.session_generation);
+	}
 
 	#[test]
 	fn reveal_rpc_rejects_requests_without_server_authenticated_context() {

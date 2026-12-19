@@ -127,9 +127,9 @@ Implemented RPC policy system with:
 **Still open on this list:** S4, S5 (partial), S6, S7, S8.
 
 ### 🔄 0039-Q6a-S4: server-derived principal for MintScopedToken
-**Status:** PARTIAL
+**Status:** CODE LANDED, LEDGER STILL OPEN
 
-`mint_caller_principal` uses the interceptor client id when a `ClientContext` is present and ignores the caller-supplied session id in that case. The owner Unix socket still falls back to `session_id`. Not attested.
+A missing `ClientContext` is unauthenticated. The grant principal, extension, session binding, and replay key come from that context, not the claimed session id. A facet or provider outside the grant is refused. Expiry is the minimum of 300s, credential expiry, and client expiry. Local unit tests passed. Not attested in `docs/adr/TASKS.md`.
 
 ---
 
