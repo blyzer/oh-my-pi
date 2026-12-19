@@ -121,14 +121,10 @@ Implemented RPC policy system with:
 ---
 
 ### 🔄 0039-Q6a-S2: principal table
-**Status:** PARTIAL  
-**Tests:** 6/6 created (not wired into daemon)
-
-Created `ClientClass`, `ClientGrants`, `ClientContext`, `PrincipalTable` with 6 tests.
-
-**Next Step:** Wire into daemon interceptor.
-
----
+**Status:** WIRED IN CODE, LEDGER STILL OPEN
+**Evidence:** `crates/app/src/daemon.rs` TCP path builds `PrincipalTable::legacy`, loads `auth-gateway.clients.json`, and layers `GatewayPolicyLayer::new(transport, Some(principals))`. Owner UDS still uses `GatewayPolicyLayer::new(Transport::OwnerUds, None)`.
+`cargo test -p omp-serve --lib identity:: --locked` passed 8/8 locally. That is not an attestation, and `docs/adr/TASKS.md` still marks 0039-Q6a-S2 OPEN.
+**Still open on this list:** S4, S5 (partial), S6, S7, S8.
 
 ### ⏳ 0039-Q6a-S4: server-derived principal for MintScopedToken
 **Status:** NOT STARTED
@@ -174,7 +170,7 @@ Depends on Q12a (TLS mandatory for every non-loopback listener).
 | **0053** | verdicts readiness | NOT STARTED |
 | **0075** | S6 hot-reload | NOT STARTED |
 | **0085** | O8/L16 | NOT STARTED |
-| **0086** | MicroVM V0 | NOT STARTED |
+| **0086** | MicroVM V0 | ISOBOX OPT-IN ADDED; GATES X1-X9 NOT ATTESTED |
 
 ---
 
@@ -237,9 +233,9 @@ All critical path blockers have been resolved:
 ## Next Steps (Priority Order)
 
 1. **Run LSP scope tests** → verify WriteScope integration works correctly
-2. **Wire identity.rs principal table** into daemon interceptor (0039-Q6a-S2 remainder)
+2. **0039-Q6a-S2 is wired in code but not attested**; remaining identity work is S4-S8
 3. **Complete S4-S8** (MintScopedToken principal, gateway credentials, gateway inheritance, per-lease tokens, TLS non-loopback)
-4. **Phase 4-6:** 0040 gaps, 0047 C1/G3, 0043 Q18, 0053 readiness, 0075 S6, 0085 O8/L16, 0086 MicroVM V0
+4. **Still open, not finished:** 0039-Q6a S4/S6/S7/S8, 0040, 0047, 0043, 0053, 0075, 0085, and 0086 gates X1-X9. IsoBox is opt-in on `omp-exec-microvm` (`OMP_MICROVM_ADAPTER=isobox`); it is not a Firecracker guest and does not close those rows.
 
 ---
 

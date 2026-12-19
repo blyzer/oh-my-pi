@@ -333,22 +333,35 @@ pub struct MicroVMBackend {
     handles: Arc<Mutex<HashMap<String, MicroVMHandle>>>,
     /// Gate configuration
     gates: MicroVMGates,
+    /// Sandbox adapter. Scaffold unless the operator opts into IsoBox.
+    adapter: crate::isobox::SandboxAdapter,
 }
 
 impl MicroVMBackend {
-    /// Create a new MicroVM backend
+    /// Create a new MicroVM backend. Does not launch IsoBox.
     pub fn new() -> Self {
         Self {
             handles: Arc::new(Mutex::new(HashMap::new())),
             gates: MicroVMGates::default(),
+            adapter: crate::isobox::SandboxAdapter::Scaffold,
+        }
+    }
+
+    /// Select the operator-installed IsoBox CLI. A missing binary fails closed.
+    pub fn with_isobox(profile: crate::isobox::IsoBoxProfile) -> Self {
+        Self {
+            handles: Arc::new(Mutex::new(HashMap::new())),
+            gates: MicroVMGates::default(),
+            adapter: crate::isobox::SandboxAdapter::IsoBox { profile },
         }
     }
     
-    /// Create backend with custom gate configuration
+    /// Create backend with custom gate configuration. Stays on the scaffold.
     pub fn with_gates(gates: MicroVMGates) -> Self {
         Self {
             handles: Arc::new(Mutex::new(HashMap::new())),
             gates,
+            adapter: crate::isobox::SandboxAdapter::Scaffold,
         }
     }
     
@@ -375,17 +388,18 @@ impl MicroVMBackend {
         // Store handle
         self.handles.lock().unwrap().insert(handle.id.clone(), handle);
         
-        // TODO: Implement actual MicroVM execution
-        // - Allocate resources (CPU, memory)
-        // - Create microVM instance
-        // - Execute command
-        // - Stream output
-        // - Cleanup
-        
-        Ok(MicroVMExecutionResult::Completed {
-            output: "MicroVM execution output".to_string(),
-            exit_code: 0,
-        })
+        match self.adapter {
+            crate::isobox::SandboxAdapter::Scaffold => Ok(MicroVMExecutionResult::Completed {
+                output: "MicroVM scaffold; no guest launched".to_string(),
+                exit_code: 0,
+            }),
+            crate::isobox::SandboxAdapter::IsoBox { profile } => {
+                let plan = crate::isobox::IsoBoxPlan::new(profile, &request.argv)?;
+                let path = std::env::var("PATH").unwrap_or_default();
+                let (code, output) = crate::isobox::run(&plan, Some(&path))?;
+                Ok(MicroVMExecutionResult::Completed { output, exit_code: code })
+            }
+        }
     }
     
     /// Cancel a running MicroVM (X5 cancel)
