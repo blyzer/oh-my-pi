@@ -720,11 +720,15 @@ same change. Do not copy completed items into another task list.
 - **DONE** 0039-Q6 (owner 2026-12-15): finish the auth-broker first; it is a prerequisite of F3.
 - **DONE** 0039-Q6a (owner 2026-12-15, via form; all six decisions D1 to D6 as recommended; `docs/research/adr-0039-q6a-auth-broker-scope.md`): proxy-first handout; SSH-only operator plane; `auth-broker.token` removed and `serve` a deprecated alias of `omp serve` when R3b lands; K2 workers accept `PLACEMENT_UNAVAILABLE` for now; digest-only token table with allow-lists; the legacy token keeps the full surface on loopback and is refused operator class off loopback. Its S0 is 0039-Q12a-S1 to S3 and its S1 is 0039-Q12a-S4.
 - **OPEN** 0039-Q6a-S2: principal table and a principal-inserting interceptor in `crates/serve` (new `identity` module) and `daemon.rs`; Hello gains `gateway.client-identity.v1`; inert for the legacy client.
+- **CODE LANDED, NOT ATTESTED** 0039-Q6a-S2: principal table and interceptor are on `omp2`. The TCP daemon loads `PrincipalTable` into `GatewayPolicyLayer`. Hello already advertises `gateway.client-identity.v1`. Not sealed.
 - **OPEN** 0039-Q6a-S3: per-class RPC policy; `RevealCredential` unreachable on TCP (depends on S2).
 - **OPEN** 0039-Q6a-S4: server-derived principal for `MintScopedToken` (fixes F4; depends on S2, S3).
+- **CODE LANDED, NOT ATTESTED** 0039-Q6a-S4: `mint_caller_principal` uses the interceptor client id when a `ClientContext` is present. The owner socket still falls back to the session id. Not sealed.
 - **OPEN** 0039-Q6a-S5: client credentials on `--gateway` in `endpoint.rs` and the driver's client sites (depends on S2; the TLS half on 0039-Q12a).
 - **OPEN** 0039-Q6a-S6: gateway-mode children inherit the gateway (K2 correctness; depends on S5).
 - **OPEN** 0039-Q6a-S7: per-lease gateway tokens with TTL, provider/model allow-lists, a budget ceiling and a meter (depends on S2, S3).
+- **CODE LANDED, NOT ATTESTED** 0039-Q6a-S6: `chat_control` and `kernel` pass `shared_gateway` into child revive and spawn. Not sealed.
+- **CODE LANDED, NOT ATTESTED** 0039-Q6a-S7: `GatewayTokens` issues, revokes, meters, and refuses a new turn before planning. An open turn polls `lease_cancelled`. Not sealed; no live fleet Join issuer.
 - **OPEN** 0039-Q6a-S8: non-loopback enablement behind TLS: `auth-gateway serve --tls-cert/--tls-key[/--client-ca]` replaces the loopback-only guard (depends on 0039-Q12a-S1 to S3 and on S2, S3, S7).
 - **OPEN** 0039-Q6a-S9 (optional): operator plane over SSH: `omp auth-broker list|status|logout|import --via <alias>`.
 - **OPEN** 0039-Q6a-S10 (optional): usage and health parity: `GetClientUsage` keyed by `client_id`, and a decision on `GetUsageHistory` (depends on S7).
