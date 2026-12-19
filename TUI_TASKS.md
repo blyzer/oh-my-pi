@@ -141,17 +141,17 @@ Created `GatewayChannel` and `GatewayCredentials`.
 
 ---
 
-### ⏳ 0039-Q6a-S6: per-lease tokens
-**Status:** NOT STARTED
+### 🔄 0039-Q6a-S6: gateway children inherit the gateway
+**Status:** WIRED, NOT ATTESTED
 
-Per-lease revocable tokens.
+`docs/adr/TASKS.md` names this slice gateway inheritance, not per-lease tokens. `chat_control.rs` passes `gateway_connection()` into `revive_child`. `kernel.rs` calls `with_shared_gateway` for a spawned child. Top-level `chat_cmd.rs` leaves `shared_gateway` unset because that process is the parent.
 
 ---
 
-### ⏳ 0039-Q6a-S7: TLS non-loopback listener
-**Status:** NOT STARTED
+### 🔄 0039-Q6a-S7: per-lease gateway tokens
+**Status:** TABLE FIELDS ONLY
 
-Depends on Q12a (TLS mandatory for every non-loopback listener).
+The ledger names this slice per-lease tokens with TTL, provider/model allow-lists, a budget ceiling, and a meter. `PrincipalTable` already loads `lease_id`, `expires_at_ms`, and provider/model/facet lists, and `resolve` rejects an expired token. No budget ceiling or meter is enforced. TLS non-loopback is S8, and 0039-Q12a-S1 to S3 are already DONE in the ledger.
 
 ---
 
