@@ -1,6 +1,6 @@
 # ADR 0086 MicroVM launcher: design draft
 
-Status: DRAFT for owner review (2026-12-20). It decides nothing and authorizes no code. Written at the owner's request to settle step 1 of ADR 0086's order of work: how a VM's lifecycle maps onto `start` and `reattach`.
+Status: DRAFT (2026-12-20). **Owner decisions of 2026-12-20, relayed by the agent from the owner's instruction, not quoted:** option A (one VM per execution) is chosen; `crates/exec-microvm` is deleted now; a spike measures X2 and X3 only. Everything else here is still a proposal. This draft authorizes the spike and nothing beyond it. Written at the owner's request to settle step 1 of ADR 0086's order of work: how a VM's lifecycle maps onto `start` and `reattach`.
 
 Marks: **READ** = read in this tree today. **RAN** = a command was run today and its output seen. **UNKNOWN** = not checked, or not checkable here. Nothing in this draft is measured against a VM, because no VM has been started.
 
@@ -13,7 +13,8 @@ Marks: **READ** = read in this tree today. **RAN** = a command was run today and
    - On the default `Scaffold` adapter the run returns `"MicroVM scaffold; no guest launched"` with `exit_code: 0`: a successful result for work that never ran.
 3. **Its "gates" are threshold checks, not measurements. (READ)** `GateX2::check_start_time(duration)` and the others take a duration someone else measured and compare it with a constant. Nothing starts a VM, so X1 to X9 have not run (`docs/research/microvm-v0.md` agrees: NOT RUN).
 4. **`isobox.rs` starts a host process, not a VM. (READ)** It runs the `isobox` CLI through `Command::new` (`isobox.rs:97`). IsoBox is a Seatbelt / gVisor / AppContainer sandbox that the file itself calls "not a Firecracker MicroVM". It is opt-in and is not what ADR 0086 asks for.
-5. **ADR 0086's own text is already corrected (2026-12-20)** and calls the crate a prototype outside the production stack. The earlier `docs/STATUS.md` claim of "Complete" was false and is corrected (`8995a71b1e`).
+5. **The earlier commit's test claim is also false. (READ)** The message of `d9a9d5105b` says "6 G3 containment tests (all pass)" and `FINAL_COMPLETION_SUMMARY.md` names `crates/exec-microvm/tests/g3_containment.rs`. That directory and file do not exist. The one e2e file the commit did add, `crates/e2e/tests/g3_missing_containment.rs`, is five `#[ignore]`d empty bodies whose own ignore messages say the body "checked nothing".
+6. **ADR 0086's own text is already corrected (2026-12-20)** and calls the crate a prototype outside the production stack. The earlier `docs/STATUS.md` claim of "Complete" was false and is corrected (`8995a71b1e`).
 
 Consequence: slice (2) of the ADR's order of work, "a mock MicroVM backend in `omp-exec` tests", has not been done. The prototype is not a head start, and parts of it are unsafe to build on: a `reattach` that returns `Running` for a dead VM, and a scaffold run that exits 0, would both pass a naive test. A real backend is new code against `omp-exec`. The prototype's stand-in types, lookalike trait and fake lifecycle should be deleted when that starts, not extended.
 
@@ -41,7 +42,7 @@ Proposed mapping, for the owner to choose between:
 | `reattach` meaning | the VM and its process are still alive | the VM is alive, the process may not be |
 | Needs a lease concept the contract lacks | no | yes: the contract has none |
 
-Recommendation: **A**. It needs nothing the contract lacks, and the contract's "fresh state per execution" assumption stays true. B is where `TrialVm` points, but B needs a lease and a reset story that no ADR specifies, and slice (5) of the ADR says isolation comes before any write access to a real tree. If boot time fails the X2 gate, a warm pool of **pre-booted, never-used** VMs is a speed-up that keeps A's isolation. That is a measurement-driven follow-up and not part of this draft.
+Recommendation: **A**. **Decided by the owner, 2026-12-20.** It needs nothing the contract lacks, and the contract's "fresh state per execution" assumption stays true. B is where `TrialVm` points, but B needs a lease and a reset story that no ADR specifies, and slice (5) of the ADR says isolation comes before any write access to a real tree. If boot time fails the X2 gate, a warm pool of **pre-booted, never-used** VMs is a speed-up that keeps A's isolation. That is a measurement-driven follow-up and not part of this draft.
 
 ## 4. Recovery: what is journaled, and what `reattach` can promise
 
@@ -87,12 +88,12 @@ This section is the most speculative. It is a sketch to be proven by a spike, no
 
 ## 8. What this draft does not decide (needs the owner)
 
-1. **A or B** (section 3). Recommendation A.
+1. ~~A or B~~ **Decided: A** (owner, 2026-12-20).
 2. **Guest image:** who builds the minimal Linux guest, and what goes in it. Blocks every gate.
 3. **Capability flags** for optional checkpoint, fork and pause: ADR 0086's own open item. A launcher that only boots and runs does not need them.
-4. **Whether to start with a spike** that boots `vfkit` with a stock kernel and measures only X2 (start) and X3 (exec overhead) through a hand-written guest agent, before any `ExecutionBackend` code. That is the cheapest way to learn whether 2.0 s is reachable, and it is the order the ADR already implies. A spike is not authorized by this draft.
+4. ~~Whether to start with a spike~~ **Decided: yes, X2 and X3 only** (owner, 2026-12-20; results in `docs/research/microvm-spike-x2-x3.md`). The spike is not a backend: that boots `vfkit` with a stock kernel and measures only X2 (start) and X3 (exec overhead) through a hand-written guest agent, before any `ExecutionBackend` code. That is the cheapest way to learn whether 2.0 s is reachable, and it is the order the ADR already implies. A spike is not authorized by this draft.
 5. **Host requirement:** macOS arm64 and `vfkit` only for now, with Linux/KVM deferred. ADR 0086 X0 currently FAILS on the Linux/KVM suite (`docs/research/microvm-v0.md:21`).
-6. **The prototype crate:** delete `crates/exec-microvm` now, or when a real backend starts. Its stand-in types, lookalike `ExecutionBackend` trait, success-without-work `reattach`, `cancel`, `kill` and scaffold run, and its threshold checks are not evidence for any gate, and some would mislead a test. Nothing depends on it.
+6. ~~The prototype crate~~ **Decided: deleted now** (owner, 2026-12-20). Reason it was deleted: Its stand-in types, lookalike `ExecutionBackend` trait, success-without-work `reattach`, `cancel`, `kill` and scaffold run, and its threshold checks are not evidence for any gate, and some would mislead a test. Nothing depends on it.
 
 ## 9. Limits of this draft
 
