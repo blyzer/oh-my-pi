@@ -492,3 +492,31 @@ The three `omp-envd` failures are `tool_shell::tests::shell_commands_run_in_proc
 Two earlier attempts are not evidence and are recorded so they are not reused. `test-pkg omp-e2e` failed 31 tests because it does not install bubblewrap (`os error 2`, `NotFound`). The `g3_missing_containment` tests are empty `#[ignore]` stubs and prove nothing.
 
 Not done: LP1, LP2, LP3 and LP4. LP2 needs a stored `buildbuddy` account, and none exists in `~/.omp/agent`. G3-S4 stays OPEN. The owner marks 0047 G3 and C1 DONE; this entry does not.
+
+## 2026-12-20: ADR 0039 Q6a (`omp-serve` part) and ADR 0040 window 4 attestation on BuildBuddy (no live job)
+
+Code under test: `omp2` `a181bf04b7` (docs-only commits above `c2ebfb06ed`). Both runs used `remote-plain-test` through `scripts/remote-verify.sh`, which hands `BUILDBUDDY_API_KEY` to the runner. No live REAPI job was submitted.
+
+| Slice | Result | Invocation |
+|---|---|---|
+| 0039 Q6a, `omp-serve` crate only (covers S7 `GatewayTokens` and the identity and policy parts of S2 and S4): | 83 run, 83 passed. `gateway_tokens::tests::meter_is_keyed_by_client_id`, `budget_exhaustion_refuses_new_turns_and_names_the_client` and `model_outside_the_allow_list_is_refused_before_any_credential_lease` PASS | `6b000300-7a31-4053-9785-6b128fb70d3e` |
+| 0040 window 4: `omp-agent` | 424 run, 424 passed. `jobs::execution_no_node_no_start_on_restart` and `jobs::execution_t13_crash_between_acceptance_and_commit_is_submission_unknown_without_start` PASS | `0d97c62f-7d83-4679-a974-81800b6ead2c` |
+| 0040 window 4: `omp-e2e p9_recovery_lookup` | 9 of 9 PASS, from the `c2ebfb06ed` run above (`02dd33d1-f4cc-4668-932e-8495fc0025ff`), including `recovery_finds_the_one_matching_execution_without_executing` and `recovery_with_two_matches_leaves_the_job_attachable` | `02dd33d1-f4cc-4668-932e-8495fc0025ff` |
+
+Not proven: a real REAPI server finding exactly one execution after a real crash. That is the ADR 0085 O8 live run. These tests use fakes. Q6a S3, S5, S6 and S8 live in `omp-app`, `omp-rpc` and `omp-driver`, which were not run; S5 and S8 also need a TLS client path and a live handshake. S9 and S10 are not built.
+
+## 2026-12-20: ADR 0075 S6 approved items (owner answers of 2026-12-07)
+
+Head: `omp2` `a181bf04b7`. Items 2 and 3 ran on this Mac (macOS, Apple silicon), item 4 on BuildBuddy. The Mac's load was 10 to 23 during the runs, above the 8 that ADR 0070 asks for A-gates; these are not latency measurements, so that limit does not decide them, but it can affect timing-sensitive tests.
+
+| Item | Result |
+|---|---|
+| 1. Hot-reload test with dynamic devices | The test already exists (`crates/e2e/tests/p9_hot_reload_devices.rs`, `a_hot_reload_keeps_the_dynamic_device_and_the_data_grant`). It FAILS on the BuildBuddy runner for the loopback reason below. It was not run on macOS. |
+| 2. macOS path of `p9_extension_isolation`, once | PASS, 2 of 2, 0 skipped (`sandboxed_extension_with_env_process_starts_no_process_and_mounts_no_stdio_server`, `extension_worker_cannot_reach_the_grant_store_the_credential_store_or_the_reveal_command`). |
+| 3. Loop `a_client_with_a_devices_denied_grant_cannot_invoke_a_device` | 40 of 40 PASS on macOS, 0 failures. This does not prove stability: at a 5 percent failure rate, 40 clean runs happen about 13 percent of the time. The original failure was on Linux with Bubblewrap, a path this run does not exercise. |
+| 4. `just remote remote-p9-linux-gates` on the latest head | FAIL. Without bwrap: 0 of 30 passed, as required (`OMP_GATES_WITHOUT_BWRAP_EXIT=100`). With bwrap: 25 passed, 5 failed (`OMP_GATES_WITH_BWRAP_EXIT=100`). Invocation `11d46811-670b-4d4b-8d56-ef89051ed451`. |
+
+The 5 failures with bwrap are `p9_extension_isolation::sandboxed_extension_with_env_process_starts_no_process_and_mounts_no_stdio_server`, `p9_delegated_route::{the_shipped_extension_mounts_its_exec_leaves, a_shell_dyn_call_runs_the_mounted_exec_leaf, the_ci_and_forge_extensions_mount_and_run_their_leaves}` and `p9_hot_reload_devices::a_hot_reload_keeps_the_dynamic_device_and_the_data_grant`. Every one stops at `sandbox backend bubblewrap cannot start the scoped egress relay: loopback cannot be raised in a new network namespace on this host`. The runner has `bwrap` but will not let it raise loopback in a new network namespace.
+
+Open question, not answered: the ADR recorded 13 of 13 passing on BuildBuddy at `14673f0d19` on 2026-12-07 (invocation `797d4056-2515-462c-9aab-11888f45b9ab`). Either the runner image changed since, or those gates did not use the scoped egress relay then. Commit `6916d9f9d9` (2026-12-13, #1001) made a loopback refusal report as `ScopedRelayUnavailable` instead of an unknown sandbox denial, which changes how it is reported but was not shown to cause it. S6 stays partially implemented.
+

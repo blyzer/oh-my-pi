@@ -1,6 +1,6 @@
 # ADR 0053 VerificationIR, slice 1 (doc-only): scope draft
 
-Status: DRAFT. Owner answers O1 to O3 recorded 2026-12-20 (section 7). Still not an acceptance: the fresh-context readiness review has not run. This note does not amend ADR 0053 and changes no code.
+Status: DRAFT. Owner answers O1 to O3 and provisional answers for O4, O7, O8 and the crate name recorded 2026-12-20 (section 7); STATUS stays "not owner-reviewed". Still not an acceptance: the fresh-context readiness review has not run. This note does not amend ADR 0053 and changes no code.
 Source of the scope: ADR 0053 section "VerificationIR (owner answer 2026-12-03, OQ-17)", owner decisions Q1 and Q2 (2026-12-10), council decision C-4, TASKS.md line 280.
 Read on the working tree at the time of writing; no build or test was run.
 
@@ -83,21 +83,26 @@ Why `Untrusted` for a reported success or failure: the reducer contract says an 
 
 Proposed, to be settled in readiness review rather than here: a serde struct with snake_case field and variant names, matching how `CiStatus` and `CheckState` already serialise (`serde(rename_all = "snake_case")`). Unknown `state` values reject the single item, not the batch: one provider adding a new enum variant must not discard every other reported check. The rejected item is surfaced to the judge as an adapter error, never mapped to a default state. Absent optional fields are omitted. No version field in slice 1; whether one is needed is open question O4.
 
-## 7. Owner answers and remaining questions
+## 7. Owner answers and provisional answers
 
 Decided by the owner on 2026-12-20 (answers to this draft's O1 to O3):
-- **O1 (placement): a new small crate** that `omp-ci`, `omp-forge` and `omp-driver` all depend on. `ci` and `forge` stay free of a driver dependency, and the neutral type sits below the driver types, as Q1 requires. The crate name is not yet chosen. It must not be `omp-verification`: that name is taken by an unrelated in-memory `VerificationIR` stub (`crates/verification/src/lib.rs`), which slice 2 must rename or retire.
-- **O2 (reported failure): stays `Inconclusive` and non-blocking.** This is Q2 applied literally. Section 4's `reported_failure` row stands.
-- **O3 (omp-ci rows): one row per `Job` only.** A `Pipeline` is not emitted as its own row. Each `Job` row carries the pipeline `id`, `provider` and `revision` it came from.
+- **O1 (placement): a new small crate** that `omp-ci`, `omp-forge` and `omp-driver` all depend on. `ci` and `forge` stay free of a driver dependency, and the neutral type sits below the driver types, as Q1 requires.
+- **O2 (reported failure): stays `Inconclusive` and non-blocking.** Q2 applied literally. Section 4's `reported_failure` row stands.
+- **O3 (omp-ci rows): one row per `Job` only.** Each `Job` row carries the pipeline `id`, `provider` and `revision`.
 
-Still open (O4, O5 and O6 are the original questions; O7 to O10 came from review):
-- **O4. Version field** on the wire form.
-- **O5. `required`** is only reported by `forge`. Whether the judge is shown a reported `required` flag, or only the policy's own `CheckRequirement.required` counts.
-- **O7. Scope for a reported item.** `CheckObservation.scope` is `{inputs, policy}` digests (`policy.rs:15-20`). A reported item carries only an optional `revision`, so it has no source for `inputs`. Under the baseline every matched item is `Inconclusive`, so the scope is not consulted for the verdict, but the field is still required to construct the struct. Which scope an admission step stamps on a reported item is undecided. (Raised by the implementation-readiness review.)
-- **O8. Join key.** The admission step matches a reported item to a declared check by exact id. A `forge::Check` has only `name`, and `CheckRequirement.id` is a policy-chosen string. Whether `name` is matched to `id` directly, through a policy-declared mapping, or never, is undecided, as is behaviour on duplicate names. (Implementation-readiness review.)
-- **O9. green-loop in the type.** Whether the cache appears in `ReportedCheck` at all, given it is never admitted. (Adversarial review.)
-- **O10. Cancelled mapping.** Section 4 maps `cancelled` to `Cancelled`. The adversarial review argues `EffectsUnknown` may be more accurate for a cancelled CI job whose side effects are unknown. Non-blocking.
-- **O6. A pipeline with no jobs.** With job-only rows, a pipeline that reports zero jobs yields no row. Whether that is acceptable, or the pipeline then emits one row, is not decided.
+**Provisional answers, 2026-12-20.** The owner delegated O4, O7, O8 and the crate name to a structured review. Three reviewers read this draft and the source (`egm-implementation-readiness`, `egm-zoom-out`, `egm-design`); the `egm-design` report was cut off in transit and is NOT counted below. All three run on the same model family, so their blind spots are likely correlated. The owner may overturn any of these; build so the work survives a different answer.
+- **Crate name: `omp-reported-checks`** (`crates/reported-checks`). It matches the `ReportedCheck` type and does not claim authority, which `verification`, `verify` and `verdict` would. The implementation-readiness reviewer preferred `omp-check` and noted it fits the short-noun style; the zoom-out reviewer argued it is easily confused with `forge::Check`. Chosen: `omp-reported-checks`. The unrelated stub `crates/verification` (`omp-verification`, 140 lines, no dependents found) is deleted in slice 2, not renamed.
+- **O8 (join): do not build one in slice 2.** A missing observation is already `Inconclusive(MissingResult)` (`crates/driver/src/verification/policy.rs:256-258`), and every admitted reported item is `Inconclusive` too, so admission never changes a `GateVerdict`. The join is the only place a reported item can do harm: a wrong name-to-id match yields `UnknownObservation` or `DuplicateObservation`, and either aborts the whole evaluation (`policy.rs:225-230`). Judge-only display needs no join. If admission is ever built, it belongs in `omp-driver`, not in the new crate, which sits below the driver types and cannot name `CheckObservation`. If a later slice does build one, the default is exact id match only.
+- **O7 (scope): do not put `scope` on `ReportedCheck`.** `scope` exists only to construct a `CheckObservation`, so it follows O8. Keep `revision` as the provider reported it.
+- **O4 (version): no in-struct version field.** If the type is ever journaled, version it by payload name like `adw.phase.settle@1` (`crates/journal/src/runlog.rs`). Slice 2 keeps the type in memory, so nothing is durable yet. Unknown `state` values reject the one item (section 6), which covers additive growth.
+
+Dissent worth keeping: the 2026-12-19 zoom-out report recommends deleting `VerificationIR` slices 1 to 5 and C-4 from ADR 0053, because every reported item is `Inconclusive` and its only consumer, the D4 judge, is unbuilt. The owner's O1 answer chose a crate anyway, so this draft proceeds, but that argument has not been answered, only overruled.
+
+Still open:
+- **O5. `required`** is only reported by `forge`. Whether the judge is shown it, or only the policy's own `CheckRequirement.required` counts.
+- **O6. A pipeline with no jobs** yields no row under job-only rows. Acceptable, or emit one row?
+- **O9. green-loop in the type.** It is never admitted; whether it appears in `ReportedCheck` at all.
+- **O10. `cancelled` mapping.** `Cancelled` versus `EffectsUnknown` for a cancelled CI job. Non-blocking.
 
 ## 8. Verification plan for slice 1 (doc-only)
 

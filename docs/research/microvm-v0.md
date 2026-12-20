@@ -161,6 +161,19 @@ Host: this M1 Pro Mac (macOS 27.2, arm64), no `/dev/kvm`. Apple `container` CLI 
 
 Limits of this run: one sample per measurement, no repeated runs, no network-control check (A7), no inference route (A8), and RSS measures touched pages, not the 1 GB guest allocation. Cleanup: all four test containers removed; `container system stop` run; the service is not running.
 
+## Apple `container` A2: why the earlier "2 of 30 over 2000 ms" is not a gate result (2026-12-20)
+
+An earlier session sampled the start of `ubuntu:24.04` through the `container` CLI and saw 2 of 30 over 2000 ms, one at 2125 ms. That is not an A2 result, for three reasons that can be checked in this note:
+1. A2 is defined against a warm image, and the warm image is not defined (the A2 row above, and "What V0 still needs", item 1). The sample used the plain `ubuntu:24.04` image.
+2. The run conditions were not met. D5 requires load below 8 and no runner job. On 2026-12-20 the load average was 36 at the start, then 10 to 23 over the next hours, driven mainly by the Sophos endpoint scan extension (230 percent CPU at its peak). Both GitHub Actions runner services were idle. A start-time bound measured under that load will intermittently exceed 2 s for reasons unrelated to the backend.
+3. The pass line is a proposal the owner has not ratified (O9).
+
+So A2 is NOT RUN, not failed. A2 was not re-run on 2026-12-20, because the load never held below 8.
+
+**Proposed warm image for A2 (a proposal; not decided).** The guest that the Linux CI job uses is `ubuntu-24.04` (`.github/workflows/ci.yml`), and D5 names that as the basis. Proposal: build one local image `omp-v0-warm:ubuntu-24.04` `FROM ubuntu:24.04` that already contains `/bin/true` and `bash` (so the timed command needs no install and no network), pull it once, then run `container run` against it for every sample so image pull and layer unpack are out of the timed region. Time from the `container run -d` call to the first `container exec ... true` that exits 0, per the A2 row. Run 30 times. Pass is at most 1 of 30 over 2.0 s. Record the load average before and after each batch.
+
+What this proposal does not settle: whether "warm" should also mean the container service is already started (the earlier run counted `container system start` at 3 s separately), and whether each sample uses a fresh container or restarts one. Both change the number. They are for the owner under O9.
+
 ## What V0 still needs
 
 1. For Apple `container`: the owner ratifies or changes the pass lines above (O9); the owner approves installing Apple `container` (a user-installed tool) and the version to pin; the warm image and the A8 route are defined.

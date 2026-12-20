@@ -132,7 +132,7 @@ This record stays proposed. Its other open items are unchanged.
 
 ## Status in omp
 
-**Status: Partially implemented.** Carried from the 'Status in omp' of ADR 0052 as reconciled 2026-12-16 (code audit, read in the tree); not re-verified by the move. No MicroVM backend exists in core (no `microvm` hit in `crates`; `ExecutionBackend` and `BackendCapabilities` exist in `crates/exec/src/backend.rs`). `extensions/e2b/` holds the E2B-API adapter, proven only against a loopback fake (the audit's `pytest -q` run reported 49 passed; the 2026-12-10 note says 48); there is no live run. `docs/research/microvm-v0.md` is a partial record (X0 and a host probe ran; X1 to X9 not run). The 2026-12-11 amendment authorizes no code.
+**Status: Partially implemented.** Carried from the 'Status in omp' of ADR 0052 as reconciled 2026-12-16 (code audit, read in the tree); not re-verified by the move. Correction 2026-12-20: `crates/exec-microvm` exists as a prototype (`execution_backend.rs`, `gates.rs`, `isobox.rs`, 858 lines) with the X2, X3 and X4 gates as unit-tested functions; it is not part of the production execution stack, and IsoBox is an opt-in adapter. The earlier text read: No MicroVM backend exists in core (no `microvm` hit in `crates`; `ExecutionBackend` and `BackendCapabilities` exist in `crates/exec/src/backend.rs`). `extensions/e2b/` holds the E2B-API adapter, proven only against a loopback fake (the audit's `pytest -q` run reported 49 passed; the 2026-12-10 note says 48); there is no live run. `docs/research/microvm-v0.md` is a partial record (X0 and a host probe ran; X1 to X9 not run). The 2026-12-11 amendment authorizes no code.
 
 ## References
 
