@@ -163,6 +163,10 @@ pub struct ProductionAdwHost {
 	/// `Review` can compare itself to the producers it consumes (ADR 0053 Slice
 	/// B amendment, item 3). A delegated phase records nothing.
 	dispatched_models:         parking_lot::Mutex<BTreeMap<Str, Str>>,
+	/// An inference gateway every model phase's child kernel dials instead of
+	/// composing a production stack. `None` in production; set by tests that
+	/// script the provider.
+	gateway:                   Option<omp_rpc::GatewayConnection>,
 }
 
 impl ProductionAdwHost {
@@ -193,7 +197,22 @@ impl ProductionAdwHost {
 			verification_observations: parking_lot::Mutex::new(Vec::new()),
 			verification_policy: parking_lot::Mutex::new(None),
 			dispatched_models: parking_lot::Mutex::new(BTreeMap::new()),
+			gateway: None,
 		})
+	}
+
+	/// Runs every model phase's child kernel against `gateway` instead of a
+	/// production stack, so a test can script the provider.
+	///
+	/// The children are composed with no tools: the gateway's tool registry is
+	/// the test's, and a roster it did not declare fails the request before it
+	/// reaches the provider. A kernel behind a gateway also reports no
+	/// dispatched model, so a Review run this way records its independence as
+	/// `unknown`.
+	#[must_use]
+	pub fn with_gateway(mut self, gateway: omp_rpc::GatewayConnection) -> Self {
+		self.gateway = Some(gateway);
+		self
 	}
 
 	/// Overrides the operator's execution policy for this process only.
@@ -269,14 +288,13 @@ impl ProductionAdwHost {
 		let (model, model_override) = self.model_phase_selector_for(kind);
 		let _restore =
 			(model_override && !self.model_override).then(|| RestoreModel::capture(&self.ctx));
-		let (mut kernel, mut session, _) = compose_kernel(
-			&self.data_dir,
-			&self.root,
-			model,
-			Arc::clone(&self.ctx),
-			child_kernel_options(&self.workspace_trust, model_override),
-		)
-		.await?;
+		let (mut kernel, mut session, _) =
+			compose_kernel(&self.data_dir, &self.root, model, Arc::clone(&self.ctx), KernelOptions {
+				gateway: self.gateway.clone(),
+				no_tools: self.gateway.is_some(),
+				..child_kernel_options(&self.workspace_trust, model_override)
+			})
+			.await?;
 		// Read while `_restore` still holds this phase's selector in `AI_MODEL`:
 		// this is the model dispatch targets, not a separate resolution
 		// (ADR 0053 Slice B amendment, item 4).
