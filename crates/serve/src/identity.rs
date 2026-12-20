@@ -23,6 +23,7 @@ use omp_catalog::ProviderId;
 use omp_core::{ExposeSecret as _, Hash32, SecretString, Str};
 use parking_lot::RwLock;
 use serde::Deserialize;
+use strum::{EnumString, IntoStaticStr};
 use tempfile::TempDir;
 use tonic::{Request, Status};
 
@@ -32,7 +33,12 @@ use tonic::{Request, Status};
 /// `Operator` is reserved for the owner and is never granted to a network
 /// client; the legacy loopback token maps to a synthetic operator-class
 /// record, and the per-class RPC policy decides its reach.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+///
+/// The file spelling is the lowercase variant name and is matched exactly:
+/// this parser decides who may hold operator class, so `Operator` or
+/// `OPERATOR` is an unknown class, not an alias.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub enum ClientClass {
 	/// Inference-plane client: `Gateway.Hello`, `Inference.*`,
 	/// `ForwardProxy.Forward`, `Blob.*`, plus the metadata-only auth
@@ -48,19 +54,12 @@ pub enum ClientClass {
 impl ClientClass {
 	/// Parses the file spelling.
 	pub fn parse(value: &str) -> Option<Self> {
-		match value {
-			"inference" => Some(Self::Inference),
-			"operator" => Some(Self::Operator),
-			_ => None,
-		}
+		value.parse().ok()
 	}
 
 	/// Returns the stable file spelling.
-	pub const fn as_str(self) -> &'static str {
-		match self {
-			Self::Inference => "inference",
-			Self::Operator => "operator",
-		}
+	pub fn as_str(self) -> &'static str {
+		self.into()
 	}
 }
 
@@ -560,6 +559,19 @@ mod tests {
 		assert_eq!(table.resolve("legacy-token").unwrap().class(), ClientClass::Operator);
 	}
 
+	/// The class spelling is an exact match: a derive must not make the parser
+	/// case-insensitive or accept a variant name in another case.
+	#[test]
+	fn client_class_spelling_is_exact_and_round_trips() {
+		for class in [ClientClass::Inference, ClientClass::Operator] {
+			assert_eq!(ClientClass::parse(class.as_str()), Some(class));
+		}
+		assert_eq!(ClientClass::Inference.as_str(), "inference");
+		assert_eq!(ClientClass::Operator.as_str(), "operator");
+		for spelling in ["Inference", "OPERATOR", "Operator", " operator", "operator ", "", "admin"] {
+			assert_eq!(ClientClass::parse(spelling), None, "{spelling:?}");
+		}
+	}
 	#[test]
 	fn client_table_cannot_assign_operator_class() {
 		let table = PrincipalTable::empty();

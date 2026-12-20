@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use strum::IntoStaticStr;
+
 /// Which sandbox, if any, the MicroVM crate may launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxAdapter {
@@ -19,7 +21,10 @@ pub enum SandboxAdapter {
 }
 
 /// IsoBox profiles. Flags on the plan always beat the profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// The lowercase variant name is the profile name the `isobox` CLI accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub enum IsoBoxProfile {
     /// Outbound-only network, credential paths denied, secret-like env scrubbed.
     #[default]
@@ -28,14 +33,6 @@ pub enum IsoBoxProfile {
     Tight,
 }
 
-impl IsoBoxProfile {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Agent => "agent",
-            Self::Tight => "tight",
-        }
-    }
-}
 
 impl SandboxAdapter {
     /// `OMP_MICROVM_ADAPTER` unset or empty stays on the scaffold.
@@ -74,7 +71,7 @@ impl IsoBoxPlan {
         }
         let mut argv = vec![
             "--profile".to_string(),
-            profile.as_str().to_string(),
+            <&'static str>::from(profile).to_string(),
             "--".to_string(),
         ];
         argv.extend(command.iter().cloned());
@@ -141,6 +138,15 @@ mod tests {
         assert_eq!(plan.argv, ["--profile", "tight", "--", "echo", "hi"]);
     }
 
+    /// The profile names are passed to the external `isobox` CLI as flags, so a
+    /// derive must not change them.
+    #[test]
+    fn profile_names_are_the_strings_the_isobox_cli_accepts() {
+        assert_eq!(<&'static str>::from(IsoBoxProfile::Agent), "agent");
+        assert_eq!(<&'static str>::from(IsoBoxProfile::Tight), "tight");
+        let plan = IsoBoxPlan::new(IsoBoxProfile::Agent, &["true".into()]).unwrap();
+        assert_eq!(plan.argv[..2], ["--profile", "agent"]);
+    }
     #[test]
     fn missing_binary_is_a_refusal() {
         let error = resolve_isobox(Some("/tmp/does-not-exist")).unwrap_err();

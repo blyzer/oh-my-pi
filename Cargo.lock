@@ -8692,6 +8692,7 @@ name = "omp-exec-microvm"
 version = "2.0.0"
 dependencies = [
  "omp-core",
+ "strum",
 ]
 
 [[package]]
