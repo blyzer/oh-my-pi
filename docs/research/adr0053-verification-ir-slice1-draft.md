@@ -16,22 +16,22 @@ Already decided, and not reopened here:
 
 ## 2. Field list (proposed)
 
-One `ReportedCheck` per reported item. Every field is taken from a field one of the three sources already carries, except two authored here: `source` (a constant per adapter) and the `ReportedState` values in section 3.
+One `ReportedCheck` per reported item. Every field is taken from a field one of the three sources already carries, except two authored here: `source` (a constant per adapter, `ci` or `forge` only: the `green-loop` cache is not in the slice 2 type, see O9 below) and the `ReportedState` values in section 3.
 
-| Field | Meaning | `omp-ci` source | `omp_forge::Check` source | `green-loop` source |
-|---|---|---|---|---|
-| `source` | which adapter reported it (`ci`, `forge`, `green_loop`) | constant | constant | constant |
-| `provider` | provider that owns the item | `Pipeline.provider` | absent | absent |
-| `id` | opaque provider id of this item | `Job.id` | absent (name only) | absent |
-| `pipeline_id` | the pipeline a job belongs to; with `provider` and `id` it rebuilds a `RunRef` (`crates/ci/src/run.rs:24-30`) | `Pipeline.id` | absent | absent |
-| `name` | name as reported; never normalised | `Job.name` (may be empty) | `Check.name` | test command or path set |
-| `state` | reported state, see section 3 | `CiStatus` | `CheckState` | cache entry |
-| `required` | whether the reporter marks it a gate | absent | `Check.required` | absent |
-| `revision` | revision the item ran against | `Pipeline.revision` | absent | absent |
-| `web_url` | browser URL | `web_url` (empty means none) | `Check.web_url` | absent |
+| Field | Meaning | `omp-ci` source | `omp_forge::Check` source |
+|---|---|---|---|
+| `source` | which adapter reported it: `ci` or `forge` | constant | constant |
+| `provider` | provider that owns the item | `Pipeline.provider` | absent |
+| `id` | opaque provider id of this item | `Job.id` | absent (name only) |
+| `pipeline_id` | the pipeline a job belongs to; with `provider` and `id` it rebuilds a `RunRef` (`crates/ci/src/run.rs:24-30`) | `Pipeline.id` | absent |
+| `name` | name as reported; never normalised | `Job.name` (may be empty) | `Check.name` |
+| `state` | reported state, see section 3 | `CiStatus` | `CheckState` |
+| `required` | whether the reporter marks it a gate | absent | `Check.required` |
+| `revision` | revision the item ran against | `Pipeline.revision` | absent |
+| `web_url` | browser URL | `Job.web_url` (empty means none) | `Check.web_url` |
 
 Two source facts the table makes visible and the draft keeps honest:
-- `forge::Check` has no id and no revision, so it cannot be tied to a revision by itself. That is the reason it can never become established without a host step (section 5).
+- `forge::Check` has no id and no revision, so it cannot be tied to a revision by itself. That is one reason a reported item cannot be treated as established (section 5): nothing ties it to the host's input closure.
 - `omp-ci` reports `Pipeline` and `Job` as two levels. Decided (O3): one `ReportedCheck` per `Job`, carrying `pipeline_id`, `provider` and `revision`. Two jobs with an empty `name` in one pipeline are told apart by `id`, never by `name`. No pipeline row. A pipeline with zero jobs is open question O6.
 
 `ReportedCheck` carries no `evidence`, no `scope` and no outcome. Those belong to `CheckObservation`; a reported item has none of them, which is the point of the layer. A `ReportedCheck` for a `Job` whose pipeline has failed but whose own status is `Skipped` still reports `skipped_or_neutral`; the pipeline status is not shown on the row (open question O6 covers whether it should be).
@@ -52,7 +52,7 @@ Two source facts the table makes visible and the draft keeps honest:
 Notes on the choices, each checkable against source:
 - `Manual` is non-terminal in `CiStatus::is_terminal` (it waits for `PlayManual`), so it folds into `pending`.
 - `reported_success` and `reported_failure` carry the word *reported* on purpose. `CheckOutcome::Passed` is defined as host-established; a reported success is not.
-- `Neutral` maps to `skipped_or_neutral` and still blocks when required, matching `CheckState::satisfies_required` (only `Success` satisfies).
+- `Neutral` maps to `skipped_or_neutral` and does not satisfy a required check, matching `CheckState::satisfies_required` (only `Success` satisfies).
 - `CiStatus` has no error state and `CheckState` has no cancelled state. The empty cells are real, not omissions.
 
 ## 4. Reported state and `CheckObservation`: no mapping in slice 2
@@ -75,10 +75,22 @@ If a later slice builds admission, it belongs in `omp-driver` (the new crate sit
 3. A reported item never sets `evidence` from provider bytes. An evidence digest identifies bytes, not producer trust (`policy.rs:65-70`), so a digest over provider output would let a reported success reach `Passed` through the reducer's own rules (`policy.rs:262-270`).
 4. Items shown to the judge carry the label *unestablished*. The judge may weigh them; the gate may not.
 5. A path that lets a reported result count toward a required PASS reverses Q2. It needs an owner decision recorded in ADR 0053 and a defined admission path first. This draft defines none.
-6. The `green-loop` cache is never admitted. Its truth is a rebuildable cache that session rewind does not restore (`extensions/green-loop/README.md`); slice 5 is deferred, not removed. It is a `source`, not a `ReportedState`, so section 3 has no row for it (open question O9 asks whether it appears in the type at all).
-## 6. Wire form
+6. The `green-loop` cache is never admitted. Its truth is a rebuildable cache that session rewind does not restore (`extensions/green-loop/README.md`); slice 5 is deferred, not removed. It is not in the slice 2 type at all (provisional answer to O9, section 7), so section 3 has no row for it.
+## 6. Slice 2 type shape and wire form
 
-Proposed, to be settled in readiness review rather than here: a serde struct with snake_case field and variant names, matching how `CiStatus` and `CheckState` already serialise (`serde(rename_all = "snake_case")`). Unknown `state` values reject the single item, not the batch: one provider adding a new enum variant must not discard every other reported check. The rejected item is surfaced to the judge as an adapter error, never mapped to a default state. Absent optional fields are omitted. No version field in slice 1; whether one is needed is open question O4.
+Provisional design defaults for the slice 2 author, taken from the source types the fields come from. They are proposals the owner may overturn.
+
+**Rust shape.**
+- `ReportedCheck { source: ReportedSource, provider: Option<Str>, id: Option<Str>, pipeline_id: Option<Str>, name: Str, state: ReportedState, required: Option<bool>, revision: Option<Str>, web_url: Option<Str> }`.
+- `provider` is `Option<Str>`, not `Option<CiProvider>`: `CiProvider` is defined in `omp-ci` (`crates/ci/src/provider.rs:19`), and the slice 2 crate must not depend on `omp-ci` yet. The slice 3 `omp-ci` adapter converts `CiProvider` to its string form. (A first version of this section named `CiProvider` and would not have compiled against a crate depending on `omp-core` and `omp-forge` only; round 3 follow-up caught it.)
+- Optionality follows the source: `omp_forge::Check` has no `provider`, `id`, `pipeline_id` or `revision`, so those are `Option`; `omp-ci` has no `required`, so `required` is `Option<bool>`. `web_url`: `omp-ci` uses an empty `Str` for none and `forge` uses `Option<Str>`; the type normalises both to `Option<Str>` and treats an empty string as `None`.
+- `ReportedSource` is `ci` or `forge`. No `green_loop` variant (O9).
+- `ReportedState` is the six states of section 3. The `forge::Check` adapter is a total `match` over `CheckState`, which is an exhaustive enum (`crates/forge/src/check.rs:31`), so an unknown state cannot occur in slice 2.
+- The slice 2 crate depends on `omp-core` and `omp-forge` only. `omp-ci` arrives with its adapter in slice 3 and `omp-driver` with judge wiring in slice 4; nothing in the driver would use the crate before then. This refines owner answer O1 (a crate all three depend on) in timing, not in direction.
+
+**Wire form.** Slice 2 keeps the type in memory, so no wire form is exercised yet. When a slice first serialises it: serde, snake_case field and variant names (matching `CiStatus` and `CheckState`, `serde(rename_all = "snake_case")`), absent optional fields omitted, and **`deny_unknown_fields`**, the convention of the neighbouring verification records (`crates/driver/src/verification/evidence.rs:52`). Unknown-field rejection means adding a field is a breaking change, which is acceptable because version is carried by payload name (O4).
+
+**Unknown `state` on decode.** The rule that one provider adding a variant must reject the single item and not the batch belongs to the first slice that decodes the wire form, because only a decoder can meet an unknown state. That slice must define the batch decoder and its error type. It is not part of slice 2.
 
 ## 7. Owner answers and provisional answers
 
@@ -93,15 +105,18 @@ Decided by the owner on 2026-12-20 (answers to this draft's O1 to O3):
 - **Crate name (provisional, superseded by the owner decision above): `omp-reported-checks`** (`crates/reported-checks`). It matched the `ReportedCheck` type and does not claim authority, which `verification`, `verify` and `verdict` would. The implementation-readiness reviewer preferred `omp-check` and noted it fits the short-noun style; the zoom-out reviewer argued it is easily confused with `forge::Check`. Chosen: `omp-reported-checks`. The stub `crates/verification` (`omp-verification`, 140 lines, no dependents found) is a conflicting definition, not an unrelated one: it declares `pub struct VerificationIR` and its `finalize` sets `verified` from `checks.values().all(..)`, which is `true` for zero checks (`crates/verification/src/lib.rs:13-18,34-36`). It is deleted first in slice 2, not renamed. `Cargo.lock` lists `omp-verification`, so the lockfile changes with it.
 - **O8 (join): do not build one in slice 2.** A missing observation is already `Inconclusive(MissingResult)` (`crates/driver/src/verification/policy.rs:256-258`), and every admitted reported item is `Inconclusive` too, so admission never changes a `GateVerdict`. The join is the only place a reported item can do harm: a wrong name-to-id match yields `UnknownObservation` or `DuplicateObservation`, and either aborts the whole evaluation (`policy.rs:225-230`). Judge-only display needs no join. If admission is ever built, it belongs in `omp-driver`, not in the new crate, which sits below the driver types and cannot name `CheckObservation`. If a later slice does build one, the default is exact id match only.
 - **O7 (scope): do not put `scope` on `ReportedCheck`, and build no admission in slice 2.** `scope` exists only to construct a `CheckObservation`. The round 2 adversarial review showed an admission step cannot be built without inventing a scope (section 4). Keep `revision` as the provider reported it.
-- **O4 (version): no in-struct version field.** If the type is ever journaled, version it by payload name like `adw.phase.settle@1` (`crates/journal/src/runlog.rs`). Slice 2 keeps the type in memory, so nothing is durable yet. Unknown `state` values reject the one item (section 6), which covers additive growth. Unknown *fields* are also undecided: neighbouring records use `deny_unknown_fields` (`crates/driver/src/verification/evidence.rs:52`), which would reject every item when a field is added, while not using it drops the field silently. The slice 2 type must pick one and test it.
+- **O4 (version): no in-struct version field.** If the type is ever journaled, version it by payload name like `adw.phase.settle@1` (`crates/journal/src/runlog.rs`). Slice 2 keeps the type in memory, so nothing is durable yet. Unknown *fields* follow the neighbouring records and use `deny_unknown_fields` (`crates/driver/src/verification/evidence.rs:52`), so adding a field is a breaking change carried by the payload name (section 6). Unknown `state` values are a decoder concern for the first slice that decodes the wire form (section 6).
 
 Dissent worth keeping: the 2026-12-19 zoom-out report recommends deleting `VerificationIR` slices 1 to 5 and C-4 from ADR 0053, because every reported item is `Inconclusive` and its only consumer, the D4 judge, is unbuilt. The owner's O1 answer chose a crate anyway, so this draft proceeds, but that argument has not been answered, only overruled.
 
+Further provisional answers, from the round 3 reviews (2026-12-20), same standing as the others above:
+- **O9 (green-loop in the type): not in slice 2.** Slice 5 is deferred, and the cache is never admitted. Leave the `green_loop` source variant out and add it with slice 5 if the owner wants it.
+- **O5 (`required`): the type carries `required: Option<bool>` as the provider reported it, and nothing in slice 2 reads it.** Only the policy's own `CheckRequirement.required` ever counts toward a verdict. Whether the judge is shown the reported flag is a slice 4 question.
+- **Unknown-field rule: `deny_unknown_fields`** (section 6).
+
 Still open:
-- **O5. `required`** is only reported by `forge`. Whether the judge is shown it, or only the policy's own `CheckRequirement.required` counts.
-- **O6. A pipeline with no jobs** yields no row under job-only rows. Acceptable, or emit one row?
-- **O9. green-loop in the type.** It is never admitted; whether it appears in `ReportedCheck` at all.
-- **O10. `cancelled` mapping.** `Cancelled` versus `EffectsUnknown` for a cancelled CI job. Non-blocking.
+- **O6. A pipeline with no jobs** yields no row under job-only rows. Does not block slice 2 (CI rows arrive in slice 3). Acceptable, or emit one row? It also covers whether the pipeline's own status is shown on a job row.
+- **O10. `cancelled` mapping.** `Cancelled` versus `EffectsUnknown` for a cancelled CI job. Concerns admission, which slice 2 does not build, so it does not block slice 2.
 
 ## 8. Verification plan for slice 1 (doc-only)
 
