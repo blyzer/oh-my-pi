@@ -175,7 +175,7 @@ Status: Partially implemented.
   independence, and the interaction of `ai_advisor_*` settings with judge routing.
   Slice build/test observations are recorded in the verification research's
   implementation notes; source presence alone is not runtime proof.
-- `VerificationIR` (owner answer 2026-12-03, section above): not started. No type exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). Field list, wire form, mapping table and admission rule remain undefined; the slice order is fixed by C-4.
+- `VerificationIR` (owner answer 2026-12-03, section above): slice 2 landed (see above); slices 3 to 5 not started. Of the types, only the slice 2 `ReportedCheck` set exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). Field list, wire form, mapping table and admission rule remain undefined; the slice order is fixed by C-4.
 
 ## Amendment (2026-12-16): cited test path moved
 

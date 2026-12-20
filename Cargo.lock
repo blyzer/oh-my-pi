@@ -8998,7 +8998,6 @@ dependencies = [
  "omp-forge",
  "serde",
  "serde_json",
- "strum",
 ]
 
 [[package]]

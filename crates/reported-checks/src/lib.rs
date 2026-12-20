@@ -6,7 +6,8 @@
 //! a `CheckObservation` and cannot change a gate verdict.
 //!
 //! The type is in memory only in slice 2. Version it by payload name if it is
-//! ever journaled (ADR 0053 O4).
+//! ever journaled (slice 1 draft O4, `docs/research/adr0053-verification-ir-slice1-draft.md`;
+//! ADR 0053 itself has O1 to O3 only).
 
 use omp_core::Str;
 use omp_forge::{Check, CheckState};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Which adapter reported an item.
 ///
 /// There is no `green_loop` variant: that cache is never admitted and is not in
-/// the slice 2 type (ADR 0053 O9).
+/// the slice 2 type (slice 1 draft O9, `docs/research/adr0053-verification-ir-slice1-draft.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportedSource {
@@ -89,11 +90,19 @@ pub struct ReportedCheck {
 	/// Revision the item ran against. `None` when the source has none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub revision:    Option<Str>,
-	/// Browser URL. An empty string from the source is `None`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// Browser URL. An empty string is `None`, from the adapter and when
+	/// decoded from the wire.
+	#[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_empty")]
 	pub web_url:     Option<Str>,
 }
 
+/// Decode an optional string, mapping `""` to `None`.
+fn non_empty<'de, D>(deserializer: D) -> Result<Option<Str>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	Ok(Option::<Str>::deserialize(deserializer)?.filter(|value| !value.is_empty()))
+}
 impl From<&Check> for ReportedCheck {
 	fn from(check: &Check) -> Self {
 		Self {
@@ -158,6 +167,26 @@ mod tests {
 		assert!(got.pipeline_id.is_none() && got.revision.is_none());
 	}
 
+	#[test]
+	fn required_is_copied_in_both_directions() {
+		for required in [true, false] {
+			let check = Check::new("t", CheckState::Pending, required);
+			assert_eq!(ReportedCheck::from(&check).required, Some(required));
+		}
+	}
+	#[test]
+	fn an_empty_web_url_on_the_wire_is_none() {
+		let json = r#"{"source":"forge","name":"t","state":"pending","web_url":""}"#;
+		let got: ReportedCheck = serde_json::from_str(json).expect("decode");
+		assert_eq!(got.web_url, None);
+	}
+	#[test]
+	fn an_unknown_state_or_source_is_refused() {
+		let state = r#"{"source":"forge","name":"t","state":"bogus"}"#;
+		let source = r#"{"source":"bogus","name":"t","state":"pending"}"#;
+		assert!(serde_json::from_str::<ReportedCheck>(state).is_err());
+		assert!(serde_json::from_str::<ReportedCheck>(source).is_err());
+	}
 	#[test]
 	fn an_empty_web_url_is_none() {
 		let check = Check::new("lint", CheckState::Success, false).with_web_url("");
