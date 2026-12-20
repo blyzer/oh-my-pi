@@ -472,3 +472,23 @@ time cannot be judged, because the product path has no warm-state backend to com
 remote repetition is cold. FindMissing time has no span. The remote runner's actual freshness and
 the probe overhead remain unverified.
 
+## 2026-12-20: ADR 0085 G3-S1 to S3 observation on BuildBuddy (no live job)
+
+Code under test: `omp2` `c2ebfb06ed`. The checkout also held uncommitted documentation edits only; no source file differed. Run through `scripts/remote-verify.sh`; each run hands `BUILDBUDDY_API_KEY` to the runner (the script's own warning, ADR 0040 Part H.2). No live REAPI job was submitted, so LP1 to LP4 were not run.
+
+| Row | Test | Result | Invocation |
+|---|---|---|---|
+| N5 | `omp-envd child_env::tests::project_daemon_env_drops_a_parent_api_key_and_keeps_the_profile` | PASS (crate: 1683 run, 1680 passed, 3 failed, 2 skipped) | `c306a6c2-e2a9-42c1-9343-138d563beed7` |
+| N4 | `omp-driver delegated_backend::tests::remote_logs_containing_the_credential_are_redacted_before_feedback` | PASS (crate: 1119 run, 1119 passed, 1 skipped) | `3d95290a-e2a1-4fd3-b85b-735b82a6d81c` |
+| N7 | `omp-e2e p9_credential_placement::disabled_stored_account_refuses_the_next_placed_request` | PASS | `02dd33d1-f4cc-4668-932e-8495fc0025ff` |
+| N8a | `omp-e2e p9_credential_placement::revoked_grant_takes_effect_at_next_admission` | PASS | `02dd33d1-f4cc-4668-932e-8495fc0025ff` |
+
+N8b (`revoked_grant_stops_placement_in_a_live_session`) is skipped by design: documented behaviour, not a defect (ADR 0085 D8.3).
+
+The three `omp-envd` failures are `tool_shell::tests::shell_commands_run_in_process_under_an_acp_editor_scope`, `tool_shell::tests::authenticated_pty_denial_is_invocation_local_and_plain_exec_still_runs` and `exec::sandbox_setup_failure_tests::a_refusing_host_refuses_a_named_process`. None names a credential, environment or placement path. They were not compared with the earlier lifecycle failures in the ledger, so they are not claimed to be the same ones.
+
+`omp-e2e` on `remote-plain-test` (which installs bubblewrap first): 139 run, 131 passed, 8 failed, 8 skipped. Four failures (`p9_delegated_route` x3, `p9_hot_reload_devices`, `p9_extension_isolation`, `p8_baselines`) stop at `loopback cannot be raised in a new network namespace on this host`: the runner cannot raise loopback in a new network namespace, so those tests never reach their assertions. The other failures are `p6_crash_resume` and `p7_tui`. None of the eight was investigated further.
+
+Two earlier attempts are not evidence and are recorded so they are not reused. `test-pkg omp-e2e` failed 31 tests because it does not install bubblewrap (`os error 2`, `NotFound`). The `g3_missing_containment` tests are empty `#[ignore]` stubs and prove nothing.
+
+Not done: LP1, LP2, LP3 and LP4. LP2 needs a stored `buildbuddy` account, and none exists in `~/.omp/agent`. G3-S4 stays OPEN. The owner marks 0047 G3 and C1 DONE; this entry does not.
