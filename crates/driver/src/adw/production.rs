@@ -11,6 +11,7 @@
 //! run under the run's own decision.
 
 use std::{
+	collections::BTreeMap,
 	fs, io,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -34,6 +35,9 @@ use omp_exec::{
 	ResourceRequirements, ToolchainId,
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
+use omp_journal::runlog::{
+	IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue,
+};
 use omp_ext::workspace_trust::{TrustDecision, WorkspaceTrust};
 use omp_session::{ComponentRegistry, Session, SessionError};
 use omp_tool_settings::ToolSettings;
@@ -41,7 +45,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	AdwHost, PhaseResult, PhaseSpec,
+	AdwHost, PhaseResult, PhaseSpec, independence,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
 };
 use crate::{
@@ -155,6 +159,10 @@ pub struct ProductionAdwHost {
 	/// Verification policy from a prior verification phase, retained so
 	/// downstream judges can evaluate observations against gates.
 	verification_policy:       parking_lot::Mutex<Option<VerificationPolicy>>,
+	/// The model each native phase dispatched, by phase name, so a later
+	/// `Review` can compare itself to the producers it consumes (ADR 0053 Slice
+	/// B amendment, item 3). A delegated phase records nothing.
+	dispatched_models:         parking_lot::Mutex<BTreeMap<Str, Str>>,
 }
 
 impl ProductionAdwHost {
@@ -184,6 +192,7 @@ impl ProductionAdwHost {
 			exec_policy_override: None,
 			verification_observations: parking_lot::Mutex::new(Vec::new()),
 			verification_policy: parking_lot::Mutex::new(None),
+			dispatched_models: parking_lot::Mutex::new(BTreeMap::new()),
 		})
 	}
 
@@ -256,7 +265,7 @@ impl ProductionAdwHost {
 		prompt: Str,
 		kind: PhaseKind,
 		cancel: &CancellationToken,
-	) -> Result<Str, ProductionError> {
+	) -> Result<(Str, Option<Str>), ProductionError> {
 		let (model, model_override) = self.model_phase_selector_for(kind);
 		let _restore =
 			(model_override && !self.model_override).then(|| RestoreModel::capture(&self.ctx));
@@ -268,6 +277,10 @@ impl ProductionAdwHost {
 			child_kernel_options(&self.workspace_trust, model_override),
 		)
 		.await?;
+		// Read while `_restore` still holds this phase's selector in `AI_MODEL`:
+		// this is the model dispatch targets, not a separate resolution
+		// (ADR 0053 Slice B amendment, item 4).
+		let dispatched = kernel.inference().dispatched_model();
 		let outcome = kernel
 			.run_turn(
 				&mut session,
@@ -275,7 +288,7 @@ impl ProductionAdwHost {
 				omp_agent::RunControl::new(cancel.clone(), None),
 			)
 			.await?;
-		Ok(outcome.assistant_text)
+		Ok((outcome.assistant_text, dispatched))
 	}
 
 	/// Runs one model phase's turn on a delegated executor (ADR 0052 D6) and
@@ -338,6 +351,52 @@ impl ProductionAdwHost {
 		(self.model.as_str(), self.model_override)
 	}
 
+	/// The independence of the judge that just ran from the producers it
+	/// consumed (ADR 0053 C-1 and C-2, Slice B).
+	///
+	/// `None` when the review consumed nothing, so there is no producer to
+	/// compare. Several producers are combined by their worst finding: one
+	/// shared model makes the verdict not independent, and a producer with no
+	/// recorded model (a delegated phase, or one that never ran natively) makes
+	/// it unknown. A judge with no reported model is unknown.
+	fn review_independence(
+		&self,
+		inputs: &[SelectedInput],
+		judge_model: Option<&str>,
+	) -> Option<IndependenceRecord> {
+		if inputs.is_empty() {
+			return None;
+		}
+		let cause = self
+			.model_override
+			.then_some(IndependenceCause::ExplicitModel);
+		let recorded = self.dispatched_models.lock();
+		let mut worst: Option<IndependenceRecord> = None;
+		for input in inputs {
+			// A recorded key that does not split into provider and model is as
+			// unresolved as a missing one.
+			let producer = recorded
+				.get(input.phase.as_str())
+				.and_then(|key| independence::split_catalog_key(key.as_str()))
+				.map_or(independence::Producer::Unreported, independence::Producer::Route);
+			let record = match judge_model.and_then(independence::split_catalog_key) {
+				Some(judge) => independence::assess(producer, judge, cause),
+				None => IndependenceRecord {
+					value: IndependenceValue::Unknown,
+					reason: IndependenceReason::UnresolvedIdentity,
+					cause,
+				},
+			};
+			worst = Some(match worst {
+				Some(held) if held.value == IndependenceValue::NotIndependent => held,
+				_ => match record.value {
+					IndependenceValue::NotIndependent => record,
+					IndependenceValue::Unknown => worst.unwrap_or(record),
+				},
+			});
+		}
+		worst
+	}
 	/// Chooses the selector for one phase of `kind`.
 	///
 	/// A `Review` phase judges another phase's output, so it runs on the
@@ -740,27 +799,49 @@ impl AdwHost for ProductionAdwHost {
 			},
 			PhaseSpec::Prompt { text, executor, accept_on_claim, .. } => {
 				let prompt = phase_prompt(phase, text, attempt, correction, inputs);
-				let answer = match executor {
+				let (answer, dispatched) = match executor {
 					Some(id) if id.as_str() == "native" => {
 						// Native executor routes through run_child (ADR 0052 D5).
 						self.run_child(prompt, phase.kind, cancel).await?
 					},
 					Some(id) => {
-						self
+						// A delegated executor's route is not a model, so none is recorded.
+						let answer = self
 							.run_delegated(id.as_str(), &prompt, phase, attempt, cancel)
-							.await?
+							.await?;
+						(answer, None)
 					},
 					None => self.run_child(prompt, phase.kind, cancel).await?,
 				};
+				let judge_model = dispatched.clone();
+				match dispatched {
+					Some(model) => {
+						self
+							.dispatched_models
+							.lock()
+							.insert(Str::new(phase.name.as_str()), model);
+					},
+					// A retry that no longer reports a model must not leave the
+					// previous attempt's model behind.
+					None => {
+						self.dispatched_models.lock().remove(phase.name.as_str());
+					},
+				}
 				let observations = self.verification_observations.lock().clone();
 				let policy = self.verification_policy.lock().clone();
-				Ok(judge_with_verification(
+				let independence = (phase.kind == PhaseKind::Review
+					&& review_reaches_own_verdict(&observations, policy.as_ref()))
+				.then(|| self.review_independence(inputs, judge_model.as_deref()))
+				.flatten();
+				let mut result = judge_with_verification(
 					phase.kind,
 					answer,
 					*accept_on_claim,
 					&observations,
 					policy.as_ref(),
-				))
+				);
+				result.independence = independence;
+				Ok(result)
 			},
 		}
 	}
@@ -898,6 +979,25 @@ struct Verdict {
 	independent: bool,
 }
 
+/// Whether a `Review` reaches its own first-word verdict: no policy gates it,
+/// or the policy evaluates to a pass. A failed, inconclusive or unevaluable
+/// gate rejects before the reviewer is read, so that rejection says nothing
+/// about the reviewer's independence (ADR 0053 Slice B amendment, item 2).
+///
+/// [`judge_with_verification`] uses this for its Review path, so the rule
+/// cannot drift between the verdict and the record.
+fn review_reaches_own_verdict(
+	observations: &[CheckObservation],
+	policy: Option<&VerificationPolicy>,
+) -> bool {
+	match policy {
+		None => true,
+		Some(policy) => matches!(
+			policy.evaluate(observations),
+			Ok(assessment) if assessment.verdict == GateVerdict::Pass
+		),
+	}
+}
 /// Judge a phase using verification evidence and the unverified-by-default
 /// rule (ADR 0053 D1, O1).
 ///
@@ -1869,5 +1969,172 @@ requires = { network = "disabled" }
 		assert!(options.ephemeral);
 		assert!(!options.model_override);
 		assert_eq!(options.workspace_trust, WorkspaceTrustSource::Fixed(TrustDecision::Denied));
+	}
+	/// A host with `models` recorded as the dispatched model of each named
+	/// phase.
+	fn host_with_models(
+		project: &Path,
+		model_override: bool,
+		models: &[(&str, &str)],
+	) -> ProductionAdwHost {
+		let host = ProductionAdwHost::open(
+			project.to_path_buf(),
+			project.join("data"),
+			sf!("unused-model"),
+			model_override,
+			Arc::new(omp_con::Ctx::new()),
+			TRUSTED,
+		)
+		.expect("workflow host");
+		for (phase, model) in models {
+			host
+				.dispatched_models
+				.lock()
+				.insert(Str::new(*phase), Str::new(*model));
+		}
+		host
+	}
+	fn consuming(phases: &[&'static str]) -> Vec<SelectedInput> {
+		phases
+			.iter()
+			.map(|name| SelectedInput { phase: PhaseName::new_static(name), version: 1 })
+			.collect()
+	}
+	/// The predicate that decides whether a Review gets an independence record
+	/// must agree with what `judge_with_verification` does. A Review reaches its
+	/// own verdict exactly when the result is the reviewer's first word and not
+	/// a fixed gate-rejection message.
+	#[test]
+	fn review_reaches_own_verdict_agrees_with_the_verdict_judge_with_verification_reads() {
+		use crate::verification::{CheckOutcome, InconclusiveReason};
+		assert!(review_reaches_own_verdict(&[], None), "no policy: the reviewer's word stands");
+		let cases = [
+			(CheckOutcome::Passed, true),
+			(CheckOutcome::Failed, false),
+			(CheckOutcome::Inconclusive(InconclusiveReason::NotRun), false),
+		];
+		for (outcome, reaches) in cases {
+			let (policy, observations) = gated(outcome);
+			assert_eq!(
+				review_reaches_own_verdict(&observations, Some(&policy)),
+				reaches,
+				"{outcome:?}"
+			);
+			// A reviewer who says REJECT is read only when the gate passes, so the
+			// feedback is the reviewer's own words exactly then.
+			let result = judge_with_verification(
+				PhaseKind::Review,
+				sf!("REJECT because of the tests"),
+				false,
+				&observations,
+				Some(&policy),
+			);
+			assert_eq!(
+				result.feedback.as_str() == "REJECT because of the tests",
+				reaches,
+				"{outcome:?}: {:?}",
+				result.feedback
+			);
+		}
+		// A gate that cannot be evaluated rejects before the reviewer is read.
+		let (policy, passing) = gated(CheckOutcome::Passed);
+		let duplicated = vec![passing[0].clone(), passing[0].clone()];
+		assert!(!review_reaches_own_verdict(&duplicated, Some(&policy)));
+		let result = judge_with_verification(
+			PhaseKind::Review,
+			sf!("REJECT because of the tests"),
+			false,
+			&duplicated,
+			Some(&policy),
+		);
+		assert_ne!(result.feedback.as_str(), "REJECT because of the tests");
+	}
+	#[test]
+	fn a_review_on_the_producers_model_is_not_independent() {
+		let project = tempfile::tempdir().expect("project");
+		let host =
+			host_with_models(project.path(), false, &[("implement", "anthropic/claude-opus-4-5")]);
+		let record = host
+			.review_independence(&consuming(&["implement"]), Some("anthropic/claude-opus-4-5"))
+			.expect("a review that consumed a producer has a record");
+		assert_eq!(record.value, IndependenceValue::NotIndependent);
+		assert_eq!(record.reason, IndependenceReason::SameModel);
+		assert_eq!(record.cause, None);
+	}
+	#[test]
+	fn a_review_on_another_model_is_unknown_and_never_independent() {
+		let project = tempfile::tempdir().expect("project");
+		let host =
+			host_with_models(project.path(), false, &[("implement", "anthropic/claude-opus-4-5")]);
+		let record = host
+			.review_independence(&consuming(&["implement"]), Some("openai/gpt-5"))
+			.expect("record");
+		assert_eq!(record.value, IndependenceValue::Unknown);
+		assert_eq!(record.reason, IndependenceReason::ContextUnverified);
+	}
+	/// ADR 0053 C-2: an unreported delegated producer is unknown.
+	#[test]
+	fn a_producer_with_no_recorded_model_is_unknown() {
+		let project = tempfile::tempdir().expect("project");
+		let host = host_with_models(project.path(), false, &[]);
+		let record = host
+			.review_independence(&consuming(&["implement"]), Some("anthropic/claude-opus-4-5"))
+			.expect("record");
+		assert_eq!(record.value, IndependenceValue::Unknown);
+		assert_eq!(record.reason, IndependenceReason::UnresolvedIdentity);
+	}
+	/// A review that consumed nothing has no producer to compare.
+	#[test]
+	fn a_review_that_consumed_nothing_has_no_record() {
+		let project = tempfile::tempdir().expect("project");
+		let host = host_with_models(project.path(), false, &[]);
+		assert_eq!(host.review_independence(&[], Some("anthropic/claude-opus-4-5")), None);
+	}
+	/// A judge behind a gateway reports no model, so nothing can be compared.
+	#[test]
+	fn a_judge_with_no_reported_model_is_unknown() {
+		let project = tempfile::tempdir().expect("project");
+		let host =
+			host_with_models(project.path(), false, &[("implement", "anthropic/claude-opus-4-5")]);
+		let record = host
+			.review_independence(&consuming(&["implement"]), None)
+			.expect("record");
+		assert_eq!(record.value, IndependenceValue::Unknown);
+		assert_eq!(record.reason, IndependenceReason::UnresolvedIdentity);
+	}
+	/// Several producers combine by their worst finding: one shared model makes
+	/// the verdict not independent, wherever it sits in the list.
+	#[test]
+	fn several_producers_combine_by_the_worst_finding() {
+		let project = tempfile::tempdir().expect("project");
+		let host = host_with_models(project.path(), false, &[
+			("plan", "google/gemini-2.5-pro"),
+			("implement", "anthropic/claude-opus-4-5"),
+		]);
+		for order in [["plan", "implement"], ["implement", "plan"]] {
+			let record = host
+				.review_independence(&consuming(&order), Some("anthropic/claude-opus-4-5"))
+				.expect("record");
+			assert_eq!(record.value, IndependenceValue::NotIndependent, "{order:?}");
+			assert_eq!(record.reason, IndependenceReason::SameModel, "{order:?}");
+		}
+		// With no shared model, the unreported producer keeps it unknown.
+		let record = host
+			.review_independence(&consuming(&["plan", "missing"]), Some("openai/gpt-5"))
+			.expect("record");
+		assert_eq!(record.value, IndependenceValue::Unknown);
+	}
+	/// ADR 0053 C-2: an explicit `--model` forces one route for every phase, and
+	/// the record says so.
+	#[test]
+	fn an_explicit_model_is_recorded_as_the_cause() {
+		let project = tempfile::tempdir().expect("project");
+		let host =
+			host_with_models(project.path(), true, &[("implement", "anthropic/claude-opus-4-5")]);
+		let record = host
+			.review_independence(&consuming(&["implement"]), Some("anthropic/claude-opus-4-5"))
+			.expect("record");
+		assert_eq!(record.value, IndependenceValue::NotIndependent);
+		assert_eq!(record.cause, Some(IndependenceCause::ExplicitModel));
 	}
 }

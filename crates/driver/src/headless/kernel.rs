@@ -2418,6 +2418,18 @@ impl ComposedInference {
 		}
 	}
 
+	/// The catalog model the next request targets: what dispatch reads, not a
+	/// separate resolution. Role selectors such as `@judge` are already
+	/// resolved, and an unresolvable selector is already the launch model.
+	/// `None` behind a remote gateway, where the route is the gateway's.
+	///
+	/// The provider is not part of this value: a `Target::Model` request may be
+	/// served by any eligible deployment, so the provider is chosen per request.
+	#[must_use]
+	pub fn dispatched_model(&self) -> Option<Str> {
+		omp_agent::Inference::selected_model(self)
+	}
+
 	/// How composition settled the launch model.
 	#[must_use]
 	pub const fn launch_model(&self) -> &LaunchModel {
