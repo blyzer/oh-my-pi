@@ -8999,6 +8999,17 @@ name = "omp-py-link"
 version = "2.0.0"
 
 [[package]]
+name = "omp-reported-checks"
+version = "2.0.0"
+dependencies = [
+ "omp-core",
+ "omp-forge",
+ "serde",
+ "serde_json",
+ "strum",
+]
+
+[[package]]
 name = "omp-review"
 version = "2.0.0"
 dependencies = [
@@ -9497,16 +9508,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "xutf",
-]
-
-[[package]]
-name = "omp-verification"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

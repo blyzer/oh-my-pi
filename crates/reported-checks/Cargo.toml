@@ -1,0 +1,22 @@
+[package]
+name = "omp-reported-checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Provider-reported check status: what a CI provider or forge says about an item, never what the host established (ADR 0053 VerificationIR slice 2)"
+readme = "README.md"
+
+[dependencies]
+omp-core.workspace = true
+omp-forge.workspace = true
+serde.workspace = true
+strum.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
