@@ -60,19 +60,25 @@ The OS reports macOS 27.2.1 (build 26B131); `softwareupdate --history` lists onl
 
 The owner reported running `container system stop` and asked for a `vfkit` retry, then a `buildkit` restart.
 
-- **The stop did not take effect.** Afterwards `container system status` still read `running`, `container ls` still showed `buildkit` running since 2026-12-16, and no `container system stop` process was in flight. The launchd jobs `com.apple.container.container-runtime-linux.*` and `container-network-vmnet.default` were still loaded. Why the stop had no effect is UNKNOWN.
-- **So the retry was not a test of "buildkit stopped".** `vfkit` (EFI, 1 CPU, 256 MiB) still failed with `VZErrorDomain Code=1`. That result is the same as before and does not bear on the buildkit hypothesis in either direction.
+- **At the time of the check the stop appeared not to have taken effect** (superseded: it had not finished; see 3b). Afterwards `container system status` still read `running`, `container ls` still showed `buildkit` running since 2026-12-16, and no `container system stop` process was visible to `pgrep -fl 'container system'`. The launchd jobs `com.apple.container.container-runtime-linux.*` and `container-network-vmnet.default` were still loaded. The owner's later log shows the command was in progress, not absent.
+- **So that retry was not a test of "buildkit stopped"** (the stop was still running; the later successful start is in 3b). `vfkit` (EFI, 1 CPU, 256 MiB) still failed with `VZErrorDomain Code=1`. That result is the same as before and does not bear on the buildkit hypothesis in either direction.
 - **`buildkit` was not touched** and is in the state the owner left it, so no restart was needed.
 
 New measurements from the same check (RAN): there are **128** `container-runtime-linux` processes and **128** `com.apple.Virtualization.VirtualMachine` XPC helper processes resident, some for 4 days. `container ls -a` reports **742 stopped** containers and 1 running. The user's process count (644 of 2666) is not near its limit. So the framework is holding a helper per VM ever created, including stopped ones.
 
 **New hypothesis, untested:** the 128 resident VM helpers, not `buildkit` alone, exhaust something in Virtualization.framework, and that is why every new start fails the same way regardless of kernel or configuration. I know of no documented cap and did not establish one. Nothing was killed or unloaded: the processes may hold state for containers the owner uses, and 128 is too many to guess about.
 
-## 3b. The host started working again (RAN)
+## 3b. The host started working again, and why (RAN; cause now established)
 
-At a later check, with **no reboot** (uptime unchanged at 12 days) and `container system status` still reading `running`, `vfkit` started a VM (`virtual machine is running`, `VM is stopped`, exit 0) and then booted the Alpine guest with a working serial console. The count of resident `com.apple.Virtualization.VirtualMachine` helper processes had dropped from **128 to 0** between two checks. `container-runtime-linux` processes were still 128 and `buildkit` was still running.
+At a later check, with **no reboot** (uptime unchanged at 12 days), `vfkit` started a VM (`virtual machine is running`, `VM is stopped`, exit 0) and then booted the Alpine guest with a working serial console. The count of resident `com.apple.Virtualization.VirtualMachine` helpers had dropped from **128 to 0** between two checks.
 
-**Cause: UNKNOWN.** What was observed: the helper count fell to 0 and VM starts began to succeed. That is consistent with the stale-helper hypothesis in 3a but does not prove it. The owner's earlier `container system stop` may have completed late, or the framework may have reaped them on its own, and nothing established which. `buildkit` running was **not** the cause, since it was running before and after. The agent did not kill, unload or stop anything.
+**Cause: the owner's `container system stop`, which was still running when the agent first checked.** The owner pasted its log afterwards: it began at 19:02:43, tried to stop every container (many failed with `VZErrorDomain Code=1 "The virtual machine stopped unexpectedly"`, including `buildkit`), then unloaded the launchd services from 19:03:18 to 19:03:20. The first successful `vfkit` start in this session was logged at **19:03:18**. After it, `container system status` reads "apiserver is not running and not registered with launchd", and `container-runtime-linux` and VZ helper counts are both 0.
+
+This corrects two earlier statements in this note: (1) 3a said the stop "did not take effect"; it had not finished when checked, and it did take effect. (2) 3a and the first version of 3b gave the cause as UNKNOWN; the owner's log establishes it for the stop, not for **why** 128 stale helpers blocked new VMs. That second question is still a hypothesis: the framework refusing starts while many VM helpers are resident is consistent with the before-and-after, but it was not tested by, for example, starting VMs with the helpers still present at a controlled count.
+
+`buildkit` running was **not** the cause in the sense of being the only thing: it was stopped by the same command that cleared the rest, so this run cannot separate "buildkit" from "the other 127".
+
+The agent did not kill, unload or stop anything.
 
 ## 4. What was not done, and why
 
@@ -91,7 +97,8 @@ Load average (1, 5, 15 minute) at the time of the runs: 106 / 116 / 61, then 87 
 2. A real-time boot channel (the pty already works) so X2 measures time to the first `true`, not process exit.
 3. A defined warm image. Without it X2 has no subject.
 4. An adapter and an `omp-exec-local` run, or an agreed substitute, so X3 compares like with like.
-5. A decision on whether the 128-helper behaviour matters for the design: if starting VMs can fail after many have been created and left stopped, a backend needs to reap its own VMs, and that belongs in the contract.
+5. A decision on whether the 128-helper behaviour matters for the design: if starting VMs can fail while many VM helpers are resident, a backend needs to reap its own VMs, and that belongs in the contract. The stop-and-recover sequence (3b) is evidence for it, not a test of it.
+6. **Conditions already written down that this spike did not meet** (`docs/research/microvm-v0.md` "Apple `container` A2" and ADR 0070 D5): a warm image of the proposed shape, a pinned toolchain, 30 runs with at most 1 over, load below 8 recorded before and after each batch, no runner job active, and the open question of whether "warm" includes the service already started and whether each sample uses a fresh VM. The spike used none of that image and did not follow the timed-region definition (`container run -d` to the first `exec true` exiting 0).
 
 ## 7. Limits of this note
 
@@ -102,3 +109,10 @@ Load average (1, 5, 15 minute) at the time of the runs: 106 / 116 / 61, then 87 
 - X2 and X3 each ran once as a batch of 30. No repeat, no confidence interval, and one session at one host load.
 - The guest kernel is Alpine's unmodified `7.3.9-0-virt` with a stock initramfs' busybox. Alpine publishes no per-file hash, so these files are not verified against a published one.
 - Scratch files live in `/tmp/mvm-spike` and are not preserved. Hashes of what ran: `Image` `9704c527...`, `mini.initramfs` `c42a180c...`, `agent.initramfs` `11083f3a...`, `agent_pid.initramfs` `87b55b2e...`. `vfkit` v0.6.4, macOS 27.2.1, arm64, M1 Pro.
+
+## 5. Owner rerun of X2 and the container service (2026-12-20)
+
+- The owner ran `container system start` (apiserver came up), then `cd /tmp/mvm-spike && python3 x2.py 30`:
+  attempted 30, ok 30, failed 0; marker_ms min 296, median 387, p95 433, max 474; 0 over 2000 ms.
+- Not a gate result. The ADR's A2 gate uses a warm image `omp-v0-warm:ubuntu-24.04`, which the spike did not build, and the
+  spike guest is a 1.4 MB busybox initramfs, not Ubuntu. Load was not recorded before and after the batch.
