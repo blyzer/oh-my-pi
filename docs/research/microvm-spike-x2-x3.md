@@ -1,19 +1,31 @@
 # ADR 0086 spike: X2 (start) and X3 (exec overhead), 2026-12-20
 
-Status: **BLOCKED. No X2 or X3 number exists.** No VM could be started on this host. This note records what was built, what was measured instead, exactly how the start failed, and what is still unknown. It authorizes nothing.
+Status: **MEASURED, with limits that matter more than the numbers.** The host first refused to start any VM (section 3), then started working again without a reboot (section 3b). X2 and X3 were then run against a minimal guest. **Neither is a gate result**: the ADR defines X2 against a "warm image" it does not define, and X3 against an adapter and `omp-exec-local` that do not exist. What the runs support is a set of floors, stated in section 1. This note authorizes nothing.
 
-Owner instruction (2026-12-20, relayed by the agent, not quoted): "option A, delete exec-microvm now, and do the spike for X2 and X3". The spike is the third part.
+Owner instruction (2026-12-20, relayed by the agent, not quoted): "option A, delete exec-microvm now, and do the spike for X2 and X3".
 
 Marks: **RAN** = a command was run and its output seen. **UNKNOWN** = not established.
 
-## 1. Result
+## 1. Results
 
-| Gate | Definition (ADR 0070 `:86-87`, `docs/research/microvm-v0.md:133-134`) | Result |
-|---|---|---|
-| X2 start | create from the warm image to the first `true` exit 0; at most 2.0 s, at most 1 of 30 over | **NOT MEASURED.** No VM started. |
-| X3 exec overhead | `true` through the adapter minus the same `true` run locally on the same host; at most 250 ms, at most 1 of 30 over | **NOT MEASURED.** The local half exists (below); the in-VM half does not. |
+| Gate | ADR definition (ADR 0070 `:86-87`, `docs/research/microvm-v0.md:133-134`) | What was measured | Gate result |
+|---|---|---|---|
+| X2 start | create from the warm image to the first `true` exit 0; at most 2.0 s, at most 1 of 30 over | **30 of 30 boots ok.** `vfkit` launch to `vfkit` exit, minimal Alpine guest, 2 vCPU / 512 MiB: min 314, **median 420**, p95 458, max 545 ms. **0 of 30 over 2000 ms.** | **NOT a gate result** (see below) |
+| X3 exec overhead | `true` through the adapter minus the same `true` through `omp-exec-local`; at most 250 ms, at most 1 of 30 over | **30 of 30 round trips ok.** A guest forking a real process for `true`, driven over a virtio-console pty: min 0.36, **median 0.53**, p95 0.59, max 0.66 ms. A local `true` from Python on this Mac, same session: median 3.97 ms. | **NOT a gate result** (see below) |
 
-Even if a VM had started, three things would have limited what the number meant: the host was not quiet (load 20 to 106 against the ADR's threshold of 8, see section 5), the "warm image" is not defined by ADR 0086, and no guest agent exists to run `true` in the guest. The spike could have shown at most whether 2.0 s is reachable for a minimal Alpine guest under load. It could not have passed or failed the gate.
+**Why X2 is not a gate result.**
+1. The 420 ms is **launch to process exit**, which includes `vfkit` start-up and VM teardown, not "to the first `true` exit 0". It is an **upper bound** on time-to-first-`true`. The serial log is only flushed in one burst near the end of a run (probe: file exists at 46 ms, becomes non-empty at 365 ms, `vfkit` exits at 369 ms), so the moment the guest ran `true` cannot be read from it. A real-time channel (the pty used for X3) would tighten it. That was not done.
+2. The ADR's "warm image" is **undefined** (ADR 0086 says so). This is a 1.4 MB busybox initramfs built for the spike, booted with a stock Alpine kernel. It says nothing about a production image, a root filesystem, the workspace share or the exec agent a real backend needs.
+3. **Host load.** The ADR wants load under 8. X2 ran with load 13.7 / 28.0 / 36.0 (1, 5, 15 min). X3 ran at 7.6 / 19.3 / 30.9: the first time under 8, but only briefly and with a high 15-minute figure. So the X2 numbers were taken on a busy host and would likely be lower on a quiet one, and no run met the gate's condition.
+4. About 300 ms of the 420 is not the guest. Separate runs: `vfkit --version` (process only) median 37 ms; `vfkit` with the EFI bootloader and no kernel (VM create, start and stop, no guest work) median 304 ms, n=15. These are **separate runs, not a decomposition of one run**, and the EFI and Linux paths may not tear down at the same cost.
+
+**Why X3 is not a gate result.**
+1. There is **no adapter and no `omp-exec-local` run**. The "in-VM" number is one round trip over a pty to a shell loop. The "local" number is `subprocess.run` of `/usr/bin/true` from Python. They are not the two quantities the ADR subtracts.
+2. **The overhead came out negative** (-3.4 ms against the local median) because a fork and exec in a bare Linux guest is much cheaper than one from Python on macOS under endpoint security. A VM cannot be faster than a process spawn in the same OS; this shows the two sides are not comparable, not that the VM is fast. It is not reported as an overhead.
+3. The guest was confirmed to fork a **new process per request** (it reported PIDs 374, 379, 384 and 389 for four successive requests), so the 0.53 ms is not a shell builtin returning. My first probe, which printed `$$`, reported PID 1 four times because `$$` is the parent shell's PID, so it proved nothing and was discarded.
+4. What the number does support: the **transport floor**. A console round trip plus a guest fork and exec costs about half a millisecond, so the 250 ms budget is not threatened by the VM path. Whatever a real adapter adds (argument marshalling, input transfer, result framing, streaming) will dominate, and none of it exists to measure.
+
+**Not run at all:** X1 (conformance), X4 (workspace in), X5 (cancel and kill), X6 (reattach), X7 (egress), X8 (inference path), X9 (density).
 
 ## 2. What was built and measured (RAN)
 
@@ -21,7 +33,7 @@ Even if a VM had started, three things would have limited what the number meant:
 - **`vmlinuz-virt` is an EFI zboot image** (`MZ`, `zimg`, `gzip` header). `vfkit` refused it: "kernel must be uncompressed, ./vmlinuz-virt is a compressed file". The raw arm64 `Image` was extracted using the offset (51,976) and size (11,016,929) in the file's own header: 38,207,488 bytes, arm64 magic `ARMd` at offset 56 confirmed. SHA-256 `9704c527...779a`. `vfkit` then accepted it past its own validation.
 - **X3 local baseline:** `/usr/bin/true` via fork, exec and wait, 30 samples after 5 discarded warm-ups: min 4.50, median 4.72, p95 7.79, max 17.34 ms. **Taken at load 106**, so it is an upper bound for a quiet host. It is the subtrahend X3 needs and is not itself a gate result.
 
-## 3. How the start failed (RAN)
+## 3. How the start failed (RAN, earlier in the session; resolved, see 3b)
 
 Every attempt to start a VM failed with the same error, from Apple's Virtualization.framework:
 
@@ -56,6 +68,12 @@ New measurements from the same check (RAN): there are **128** `container-runtime
 
 **New hypothesis, untested:** the 128 resident VM helpers, not `buildkit` alone, exhaust something in Virtualization.framework, and that is why every new start fails the same way regardless of kernel or configuration. I know of no documented cap and did not establish one. Nothing was killed or unloaded: the processes may hold state for containers the owner uses, and 128 is too many to guess about.
 
+## 3b. The host started working again (RAN)
+
+At a later check, with **no reboot** (uptime unchanged at 12 days) and `container system status` still reading `running`, `vfkit` started a VM (`virtual machine is running`, `VM is stopped`, exit 0) and then booted the Alpine guest with a working serial console. The count of resident `com.apple.Virtualization.VirtualMachine` helper processes had dropped from **128 to 0** between two checks. `container-runtime-linux` processes were still 128 and `buildkit` was still running.
+
+**Cause: UNKNOWN.** What was observed: the helper count fell to 0 and VM starts began to succeed. That is consistent with the stale-helper hypothesis in 3a but does not prove it. The owner's earlier `container system stop` may have completed late, or the framework may have reaped them on its own, and nothing established which. `buildkit` running was **not** the cause, since it was running before and after. The agent did not kill, unload or stop anything.
+
 ## 4. What was not done, and why
 
 - **Not stopped:** the running `buildkit` VM. It is the owner's, it is in use by `container build`, and stopping it is a change to the owner's environment that nobody asked for. It is the first thing to test: stop it, retry, restart it.
@@ -67,12 +85,13 @@ New measurements from the same check (RAN): there are **128** `container-runtime
 
 Load average (1, 5, 15 minute) at the time of the runs: 106 / 116 / 61, then 87 / 111 / 61, then 21 / 69 / 53. The ADR's gate wants load under 8. The consumers were not this session's builds (no cargo or rustc was running): `WindowServer`, Spotlight's `knowledged.updater`, a `BackgroundShortcut` helper, `omp`, `tern` and Sophos. Any boot time taken at this load would be inflated and not comparable with the gate.
 
-## 6. To unblock (owner)
+## 6. What would make these gate results (owner)
 
-1. **`container system stop` did not take effect** (section 3a), so stopping `buildkit` is still untested. The test that now has a number behind it is clearing the stale VM helpers: `container system stop` completing properly, or `container rm` of the 742 stopped containers, then a retry. Both change the owner's environment and are the owner's call. Do not delete containers whose state matters.
-2. A reboot clears all 128 helpers at once and is the cheapest complete test of both hypotheses. This is the owner's call.
-3. A quiet host (load under 8) before any timing is recorded.
-4. Then the spike resumes from section 2: the kernel and initramfs are in `/tmp/mvm-spike` (not committed; re-fetch with the hashes above). The remaining work is the guest agent and the timing harness.
+1. A quiet host (load under 8 on the 5- and 15-minute figures too), then rerun X2.
+2. A real-time boot channel (the pty already works) so X2 measures time to the first `true`, not process exit.
+3. A defined warm image. Without it X2 has no subject.
+4. An adapter and an `omp-exec-local` run, or an agreed substitute, so X3 compares like with like.
+5. A decision on whether the 128-helper behaviour matters for the design: if starting VMs can fail after many have been created and left stopped, a backend needs to reap its own VMs, and that belongs in the contract.
 
 ## 7. Limits of this note
 
@@ -80,3 +99,6 @@ Load average (1, 5, 15 minute) at the time of the runs: 106 / 116 / 61, then 87 
 - The 30-sample baseline is one run at one load.
 - "Four independent launchers" are four invocations of the same underlying framework; they show the framework refusing, not four separate failures.
 - The concurrent-VM hypothesis is a guess. It is stated so it can be tested and is not evidence.
+- X2 and X3 each ran once as a batch of 30. No repeat, no confidence interval, and one session at one host load.
+- The guest kernel is Alpine's unmodified `7.3.9-0-virt` with a stock initramfs' busybox. Alpine publishes no per-file hash, so these files are not verified against a published one.
+- Scratch files live in `/tmp/mvm-spike` and are not preserved. Hashes of what ran: `Image` `9704c527...`, `mini.initramfs` `c42a180c...`, `agent.initramfs` `11083f3a...`, `agent_pid.initramfs` `87b55b2e...`. `vfkit` v0.6.4, macOS 27.2.1, arm64, M1 Pro.
