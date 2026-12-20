@@ -93,6 +93,8 @@ Phases 0–4 are partially landed. Phase 3 (native editor events, autocomplete, 
 
 ## 4. ADR 0042 — Apple PCC integration
 
+> 2026-12-20: ADR 0042 was discarded by the owner. The rows below are historical and no longer open.
+
 Source: `docs/adr/0042-apple-pcc-integration.md`, `docs/parked/2026-10-10-apple-pcc-next-steps.md`.
 
 Status: **proposed; requires owner review. No implementation authorized.** Gates 1–4 are owner/external-gated.

@@ -28,7 +28,7 @@ flowchart TB
   end
   subgraph REMOTE["remote inference"]
     FRONT["frontier providers via omp-ai router [existing]"]
-    PCC["Apple PCC [existing ADR 0042, blocked]"]
+    PCC["Apple PCC [ADR 0042, discarded 2026-12-20]"]
   end
   TOOLS --> MEM
   MEM -.query vector, not passed today.-> SUP
@@ -59,7 +59,7 @@ flowchart TB
           v                          v
  local subprocess (weights once)   local server (no Docker)       remote
  EmbeddingSupervisor [existing]    llama-server [external]        providers via router [existing]
-   -> embedding worker, NDJSON     mlx_lm.server [optional]       Apple PCC [blocked, ADR 0042]
+   -> embedding worker, NDJSON     mlx_lm.server [optional]       Apple PCC [discarded, ADR 0042]
    -> ONNX Runtime inside worker
  Weights: shared per machine.  KV / generation state: per slot or per sequence, never shared.
 ```

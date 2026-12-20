@@ -1,6 +1,6 @@
 # Apple PCC next steps
 
-Status: parked 2026-12-16 pending owner action; blocked on external Apple entitlement/access proof. PCC implementation is not started.
+Status: closed. Discarded by the owner 2026-12-20 (context window far below 100K; a replacement connects as an OpenAI-compatible provider). Nothing here is pending. The text below is kept as history.
 Source report: `docs/research/apple-pcc-integration.md` (see its "2026-12-16 research update")
 Proposed ADR: `docs/adr/0042-apple-pcc-integration.md`
 

@@ -1,6 +1,6 @@
 # Apple PCC Integration Research — OMP v1.x and OMP²
 
-Status: research complete enough for a proposed architecture; PCC implementation **not started**.
+Status: superseded. Discarded by the owner 2026-12-20 (context window far below 100K; a replacement connects as an OpenAI-compatible provider). The research below is kept as history.
 Date: 2026-10-10
 
 ## Executive conclusion

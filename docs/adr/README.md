@@ -99,7 +99,7 @@ Update the section, `STATUS.md`, and `TASKS.md` in the same change that moves th
 ### Stack
 - [0035](0035-rust-for-the-engine.md) — Language choice is architecture; Rust for the engine
 - [0036](0036-python-for-extensions.md) — Embedded Python for extensions, `@remote`, and `Eval`
-- [0042](0042-apple-pcc-integration.md) — Apple PCC extends the existing Apple Foundation Models boundary
+- [0042](0042-apple-pcc-integration.md) — Apple PCC extends the existing Apple Foundation Models boundary (discarded 2026-12-20)
 - [0043](0043-native-cli-integration.md) — Native provider CLIs are delegated agent executors, not direct model transports
 - [0044](0044-presentation-surface-and-agent-boundaries.md) — Presentation, surface, and inter-agent boundaries
 - [0045](0045-envd-responsibility-boundaries.md) — Proposed envd responsibility boundaries

@@ -273,7 +273,7 @@ Owner decisions live in [docs/adr/](adr/). Status table: [adr/STATUS.md](adr/STA
 | [0036](adr/0036-python-for-extensions.md) | Python for extensions | Partial |
 | [0037](adr/0037-acp-editor-io.md) | ACP editor I/O | Implemented |
 | [0041](adr/0041-native-surfaces-over-tsp.md) | Native surfaces over TSP | Partial |
-| [0042](adr/0042-apple-pcc-integration.md) | Apple PCC integration | Not started |
+| [0042](adr/0042-apple-pcc-integration.md) | Apple PCC integration | Discarded 2026-12-20 |
 | [0043](adr/0043-native-cli-integration.md) | Native CLI integration | Partial |
 | [0044](adr/0044-presentation-surface-and-agent-boundaries.md) | Presentation / surface / agent boundaries | Not started |
 | [0046](adr/0046-recover-v1-extensibility-without-centralization.md) | Recover v1 extensibility without centralization | Not started |
@@ -282,7 +282,7 @@ Owner decisions live in [docs/adr/](adr/). Status table: [adr/STATUS.md](adr/STA
 ### Active gaps worth knowing
 
 - **0001 / 0039** — remote-driver and factory modes incomplete
-- **0042** — Apple PCC blocked on entitlement
+- **0042** — Apple PCC discarded by the owner 2026-12-20 (no entitlement needed now)
 - **0044** — accepted 2026-12-02 for items 1–4 (items 5–6 deferred); production changes gated on owner review and benchmarks
 - **0046** — proposed; production changes gated on owner review
 - **0035** — error-formatting lintx ratchet still migrating legacy sites

@@ -44,7 +44,7 @@ The load average of about 24 on 10 cores means any timing taken now is contamina
 | In-process inference | Model runs in the OMP process | Candle speech; Apple FM through the ABI seam; `fastembed` in `EmbeddingAdapter` (no caller) | `crates/ai/src/local/runtime.rs:246` |
 | Local subprocess inference | OMP starts and owns a child | Memory embedding worker, NDJSON over stdio | `crates/memory/src/embedding/supervisor.rs:50` |
 | Local server inference | A long-lived server on loopback that OMP talks to over HTTP | llama.cpp, Ollama, LM Studio discovery | `crates/ai/src/discovery/endpoints.rs:113` |
-| Remote inference | A hosted model answers | All frontier providers; Apple PCC (blocked) | `docs/adr/0042-apple-pcc-integration.md:7` |
+| Remote inference | A hosted model answers | All frontier providers; Apple PCC (discarded 2026-12-20) | `docs/adr/0042-apple-pcc-integration.md:7` |
 | Remote agent execution | A remote host runs the agent's tools or loop | ADW remote driver files exist (`crates/driver/src/adw/remote.rs`); not part of this area | deliverable 2, section 8 |
 
 **Weights versus state.** Shared weights are read-only and can be held once per machine. KV caches and generation state belong to one sequence. llama.cpp keeps one model and a `server_slot` per concurrent sequence (`ggml-org/llama.cpp@8e23278:tools/server/server-context.cpp`); mlx-lm keeps an `LRUPromptCache` of per-sequence caches (`ml-explore/mlx-lm@6fe0ce4:mlx_lm/server.py`). The design below shares weights across agents and never shares KV or generation state between agents. `LocalRuntime` already enforces one request at a time per engine (`crates/ai/src/local/runtime.rs:258`).

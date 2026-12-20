@@ -1,6 +1,8 @@
 # 0042. Apple PCC extends the existing Apple Foundation Models boundary
 
-Status: proposed — blocked on Apple PCC entitlement and signed-host proof; implementation not started, see "Status in omp"
+Status: discarded by the owner on 2026-12-20; implementation was never started. The text below is kept as history.
+
+> **Owner decision 2026-12-20: Apple PCC is discarded.** Its context window cannot get close to 100K tokens, which is not usable for agent work. A replacement model is connected as an ordinary OpenAI-compatible provider, through the existing `omp-ai` OpenAI-compatible path (`crates/ai/src/codec/openai.rs`, `crates/ai/src/call.rs`, `crates/ai/src/discovery/endpoints.rs`). This reverses the "Do not introduce an OpenAI-compatible gateway" line in the decision below, which was written for PCC. The on-device Apple Foundation Models route (`omp-ai::local::applefm`) is not part of this decision and is unchanged. The B1 entitlement and B2 signed-host blockers no longer apply.
 Date: 2026-10-10
 Area: inference/provider
 
