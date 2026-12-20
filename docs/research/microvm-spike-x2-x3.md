@@ -44,6 +44,18 @@ Every attempt fails identically, across three launcher programs (`vfkit`, `podma
 
 The OS reports macOS 27.2.1 (build 26B131); `softwareupdate --history` lists only 26.2. Whether the OS version is relevant is UNKNOWN.
 
+## 3a. Retry after the owner's `container system stop` (RAN, 2026-12-20, later)
+
+The owner reported running `container system stop` and asked for a `vfkit` retry, then a `buildkit` restart.
+
+- **The stop did not take effect.** Afterwards `container system status` still read `running`, `container ls` still showed `buildkit` running since 2026-12-16, and no `container system stop` process was in flight. The launchd jobs `com.apple.container.container-runtime-linux.*` and `container-network-vmnet.default` were still loaded. Why the stop had no effect is UNKNOWN.
+- **So the retry was not a test of "buildkit stopped".** `vfkit` (EFI, 1 CPU, 256 MiB) still failed with `VZErrorDomain Code=1`. That result is the same as before and does not bear on the buildkit hypothesis in either direction.
+- **`buildkit` was not touched** and is in the state the owner left it, so no restart was needed.
+
+New measurements from the same check (RAN): there are **128** `container-runtime-linux` processes and **128** `com.apple.Virtualization.VirtualMachine` XPC helper processes resident, some for 4 days. `container ls -a` reports **742 stopped** containers and 1 running. The user's process count (644 of 2666) is not near its limit. So the framework is holding a helper per VM ever created, including stopped ones.
+
+**New hypothesis, untested:** the 128 resident VM helpers, not `buildkit` alone, exhaust something in Virtualization.framework, and that is why every new start fails the same way regardless of kernel or configuration. I know of no documented cap and did not establish one. Nothing was killed or unloaded: the processes may hold state for containers the owner uses, and 128 is too many to guess about.
+
 ## 4. What was not done, and why
 
 - **Not stopped:** the running `buildkit` VM. It is the owner's, it is in use by `container build`, and stopping it is a change to the owner's environment that nobody asked for. It is the first thing to test: stop it, retry, restart it.
@@ -57,8 +69,8 @@ Load average (1, 5, 15 minute) at the time of the runs: 106 / 116 / 61, then 87 
 
 ## 6. To unblock (owner)
 
-1. Try stopping the `buildkit` VM (`container system stop`, or stop that one container) and retry `vfkit`. If that works, concurrent VMs are the cause, and the design needs a stated limit.
-2. If not, a reboot is the cheapest test of a stuck framework state. This is the owner's call.
+1. **`container system stop` did not take effect** (section 3a), so stopping `buildkit` is still untested. The test that now has a number behind it is clearing the stale VM helpers: `container system stop` completing properly, or `container rm` of the 742 stopped containers, then a retry. Both change the owner's environment and are the owner's call. Do not delete containers whose state matters.
+2. A reboot clears all 128 helpers at once and is the cheapest complete test of both hypotheses. This is the owner's call.
 3. A quiet host (load under 8) before any timing is recorded.
 4. Then the spike resumes from section 2: the kernel and initramfs are in `/tmp/mvm-spike` (not committed; re-fetch with the hashes above). The remaining work is the guest agent and the timing harness.
 
