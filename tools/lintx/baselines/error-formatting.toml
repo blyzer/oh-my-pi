@@ -2,6 +2,3 @@
 # and `error-format` lintx rules; see tools/lintx/README.md for the exact patterns.
 # A crate may never exceed its count; absent crates have a baseline of zero. Lower this file
 # with `just lintx-ratchet-update` after migrating sites; it refuses to raise any count.
-
-[error-str-payload]
-envd = 1

@@ -94,7 +94,7 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 						Err(error) => {
 							yield Err(RegistryError::VerdictShape {
 								name:   request.name.clone(),
-								source: Box::new(ExtHostError::Protocol(error)),
+								source: Box::new(ExtHostError::Completion { reason: error }),
 							});
 							return;
 						},
@@ -102,16 +102,14 @@ impl DeviceInvoker for WorkerDeviceInvoker {
 					ExtHostEvent::Aborted(abort) => {
 						yield Err(RegistryError::VerdictShape {
 							name:   request.name.clone(),
-							source: Box::new(ExtHostError::Protocol(abort.reason)),
+							source: Box::new(ExtHostError::Aborted { kind: abort.kind, reason: abort.reason }),
 						});
 						return;
 					},
 					ExtHostEvent::ProtocolError(_) => {
 						yield Err(RegistryError::VerdictShape {
 							name:   request.name.clone(),
-							source: Box::new(ExtHostError::Protocol(sf!(
-								"extension-host device protocol rejected final invocation"
-							))),
+							source: Box::new(ExtHostError::DeviceProtocolRejected),
 						});
 						return;
 					},

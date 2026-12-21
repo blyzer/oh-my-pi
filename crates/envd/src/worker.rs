@@ -727,7 +727,7 @@ impl ExtHostInvocation {
 	/// speculative fragments are unsupported.
 	pub fn arg_text(&self, frame: ArgText) -> Result<(), ExtHostError> {
 		self.validate_environment_id(frame.invocation_id.as_str())?;
-		Err(ExtHostError::Protocol(sf!("CONTROL extension tools accept committed arguments only",)))
+		Err(ExtHostError::Protocol(ArgsCommittedViolation::CommittedArgumentsOnly.into()))
 	}
 
 	/// Forwards the assistant-item/effect-authorization receipt verbatim.
@@ -741,19 +741,17 @@ impl ExtHostInvocation {
 	pub fn args_committed(&mut self, frame: ArgsCommitted) -> Result<(), ExtHostError> {
 		self.validate_environment_id(frame.invocation_id.as_str())?;
 		if self.committed {
-			return Err(ExtHostError::Protocol(sf!("ArgsCommitted was already forwarded")));
+			return Err(ExtHostError::Protocol(ArgsCommittedViolation::AlreadyForwarded.into()));
 		}
 		let narrowed = frame
 			.effects
 			.as_ref()
 			.map(omp_tool::Effects::try_from)
 			.transpose()
-			.map_err(|_| ExtHostError::Protocol(sf!("ArgsCommitted effects are invalid")))?
+			.map_err(|_| ExtHostError::Protocol(ArgsCommittedViolation::EffectsInvalid.into()))?
 			.unwrap_or_default();
 		if !narrowed.is_subset_of(&self.maximum_effects) {
-			return Err(ExtHostError::Protocol(sf!(
-				"ArgsCommitted effects exceed the registered tool maximum",
-			)));
+			return Err(ExtHostError::Protocol(ArgsCommittedViolation::EffectsExceedMaximum.into()));
 		}
 		if let Some(authority) = &self.data_authority {
 			authority
@@ -769,7 +767,7 @@ impl ExtHostInvocation {
 					self.host_generation,
 					self.session_generation,
 				)
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::Policy)?;
 		}
 		self
 			.commands
@@ -787,7 +785,7 @@ impl ExtHostInvocation {
 	pub fn interrupt(&self, frame: Interrupt) -> Result<(), ExtHostError> {
 		self.validate_environment_id(frame.invocation_id.as_str())?;
 		if self.terminal || self.cancel_requested {
-			return Err(ExtHostError::Protocol(sf!("invocation is already terminal")));
+			return Err(ExtHostError::Protocol(InvocationViolation::AlreadyTerminal.into()));
 		}
 		self
 			.commands
@@ -799,9 +797,7 @@ impl ExtHostInvocation {
 		if invocation_id == self.invocation_id.as_str() {
 			Ok(())
 		} else {
-			Err(ExtHostError::Protocol(sf!(
-				"stale invocation id does not match extension-host handle"
-			)))
+			Err(ExtHostError::Protocol(InvocationViolation::StaleInvocationId.into()))
 		}
 	}
 
@@ -1119,7 +1115,7 @@ fn control_manifest_snapshot(spec: &ExtHostSpec) -> Result<Str, ExtHostError> {
 	}
 	serde_json::to_string(&snapshot)
 		.map(Str::from)
-		.map_err(ExtHostError::protocol)
+		.map_err(ExtHostError::Json)
 }
 
 fn control_connection_identity(
@@ -1450,26 +1446,26 @@ fn normalize_control_availability(
 		.as_object_mut()
 		.and_then(|publication| publication.get_mut("availability"))
 		.and_then(serde_json::Value::as_array_mut)
-		.ok_or_else(|| ExtHostError::Protocol(sf!("CONTROL freeze omitted availability")))?;
+		.ok_or_else(|| {
+			ExtHostError::Protocol(AvailabilityViolation::FreezeOmittedAvailability.into())
+		})?;
 	for row in rows {
 		let row = row
 			.as_object_mut()
-			.ok_or_else(|| ExtHostError::Protocol(sf!("CONTROL availability row is malformed")))?;
+			.ok_or_else(|| ExtHostError::Protocol(AvailabilityViolation::RowMalformed.into()))?;
 		let name = row
 			.get("name")
 			.and_then(serde_json::Value::as_str)
-			.ok_or_else(|| ExtHostError::Protocol(sf!("CONTROL availability name is malformed")))?;
+			.ok_or_else(|| ExtHostError::Protocol(AvailabilityViolation::NameMalformed.into()))?;
 		let revision = row
 			.get("rev")
 			.and_then(serde_json::Value::as_u64)
 			.and_then(|revision| u16::try_from(revision).ok())
-			.ok_or_else(|| {
-				ExtHostError::Protocol(sf!("CONTROL availability revision is malformed"))
-			})?;
+			.ok_or_else(|| ExtHostError::Protocol(AvailabilityViolation::RevisionMalformed.into()))?;
 		let family = row
 			.get("family")
 			.and_then(serde_json::Value::as_str)
-			.ok_or_else(|| ExtHostError::Protocol(sf!("CONTROL availability family is malformed")))?;
+			.ok_or_else(|| ExtHostError::Protocol(AvailabilityViolation::FamilyMalformed.into()))?;
 		let Some(declared) = manifest
 			.declarations
 			.tools()
@@ -1511,7 +1507,7 @@ async fn freeze_control_registry(
 			deadline: EventDeadline { at: std::time::Instant::now() + timeout },
 		})
 		.await
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::ControlRuntime)?;
 	normalize_control_availability(manifest, &mut payload)?;
 	if let Some(generation) = scheme_generation {
 		let fetch = scheme_fetch_capability(identity.capabilities.as_ref());
@@ -1531,7 +1527,7 @@ async fn freeze_control_registry(
 		)?;
 	}
 	let evidence = seal_registry_evidence(identity, session, manifest, payload)
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::SealedEvidenceInvalid)?;
 	ensure_committed_argument_tools(&evidence.tools)?;
 	Ok(Arc::new(evidence))
 }
@@ -1570,15 +1566,13 @@ fn fold_declared_schemes(
 	};
 	let rows = rows
 		.as_array()
-		.ok_or_else(|| ExtHostError::protocol(Str::new_static("FREEZE schemes must be an array")))?;
+		.ok_or_else(|| ExtHostError::Protocol(FreezeViolation::SchemesNotArray.into()))?;
 	let mut claims = Vec::with_capacity(rows.len());
 	for row in rows {
 		let name = row
 			.get("name")
 			.and_then(serde_json::Value::as_str)
-			.ok_or_else(|| {
-				ExtHostError::protocol(Str::new_static("FREEZE schemes[].name must be a string"))
-			})?;
+			.ok_or_else(|| ExtHostError::Protocol(FreezeViolation::SchemeNameNotString.into()))?;
 		claims.push(SchemeClaim {
 			scheme: Str::new(name),
 			subagent_writable: declarations
@@ -1606,7 +1600,7 @@ fn fold_declared_schemes(
 	}
 	generation
 		.replace_owner(identity.extension.clone(), Some(Arc::clone(identity)), claims)
-		.map_err(ExtHostError::protocol)
+		.map_err(ExtHostError::SchemeFold)
 }
 
 fn evidence_availability(evidence: &SealedRegistryEvidence) -> AvailabilityBatch {
@@ -1756,10 +1750,9 @@ fn ensure_committed_argument_tools(tools: &[ToolDecl]) -> Result<(), ExtHostErro
 			.definition
 			.as_ref()
 			.map_or("<unnamed>", |definition| definition.name.as_str());
-		return Err(ExtHostError::Protocol(sf!(
-			"extension tool {name} declares streams_args, but CONTROL extension hosts accept \
-			 committed arguments only",
-		)));
+		return Err(ExtHostError::Protocol(ProtocolViolation::ToolStreamsArgs {
+			tool: Str::from(name),
+		}));
 	}
 	Ok(())
 }
@@ -1835,10 +1828,10 @@ impl ExtHostSupervisor {
 					extension.key.clone(),
 					extension.manifest.resource_limits.iter().cloned(),
 				)
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::Quota)?;
 			service_broker
 				.publish_manifest(extension.key.clone(), extension.manifest.services.clone())
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::Service)?;
 		}
 		let service_router = Arc::new(ServiceRouter {
 			broker: Arc::new(Mutex::new(service_broker)),
@@ -1859,9 +1852,9 @@ impl ExtHostSupervisor {
 
 		'extension: for extension in &config.extensions {
 			if !identities.insert(extension.key.clone()) {
-				return Err(ExtHostError::Protocol(sf!(
-					"extension host identity is configured more than once",
-				)));
+				return Err(ExtHostError::Protocol(
+					HostCompositionViolation::IdentityConfiguredTwice.into(),
+				));
 			}
 			if let Some(authority) = &data_authority {
 				authority.register_host(extension.key.clone(), extension.data_grants.clone());
@@ -1876,32 +1869,28 @@ impl ExtHostSupervisor {
 				continue;
 			};
 			let python_site = extension.python_site.as_ref().ok_or_else(|| {
-				ExtHostError::Protocol(sf!(
-					"extension {} has no authenticated Python site",
-					extension.key.extension()
-				))
+				ExtHostError::Protocol(ProtocolViolation::NoPythonSite {
+					extension: extension.key.extension().clone(),
+				})
 			})?;
 			let env_socket = extension.data_socket.as_ref().ok_or_else(|| {
-				ExtHostError::Protocol(sf!(
-					"extension {} has no scoped DATA socket",
-					extension.key.extension()
-				))
+				ExtHostError::Protocol(ProtocolViolation::NoDataSocket {
+					extension: extension.key.extension().clone(),
+				})
 			})?;
 			let factory = control_authorities.as_ref().ok_or_else(|| {
-				ExtHostError::Protocol(sf!(
-					"production extension host omitted CONTROL authority composition"
-				))
+				ExtHostError::Protocol(HostCompositionViolation::OmittedAuthorityComposition.into())
 			})?;
 			let registry = registry_control.as_ref().ok_or_else(|| {
-				ExtHostError::Protocol(sf!(
-					"production extension host omitted registry CONTROL composition"
-				))
+				ExtHostError::Protocol(HostCompositionViolation::OmittedRegistryComposition.into())
 			})?;
 			let identity = control_connection_identity(&config, extension, 1);
-			let agents = agents_control.factory().map_err(ExtHostError::protocol)?;
+			let agents = agents_control
+				.factory()
+				.map_err(ExtHostError::ControlComposition)?;
 			let authority = factory
 				.bind_with_agents(Arc::clone(&identity), Arc::clone(&agents))
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::ControlComposition)?;
 			let mut modules = Vec::with_capacity(extension.manifest.declaration_modules.len() + 1);
 			modules.push(extension.manifest.entry.clone());
 			modules.extend(extension.manifest.declaration_modules.iter().cloned());
@@ -1942,21 +1931,21 @@ impl ExtHostSupervisor {
 					continue;
 				},
 				Err(error) => {
-					return Err(ExtHostError::protocol(error));
+					return Err(ExtHostError::Spawn(error));
 				},
 			};
 			let running = spawned
 				.start_control((*identity).clone(), authority, &authority_snapshot)
 				.await
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::Restart)?;
 			let receipt = quota_runtime
 				.receipt(config.session_id.as_str(), &extension.key)
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::Quota)?;
 			running
 				.control()
 				.install_resource_receipt(&receipt)
 				.await
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::ControlRuntime)?;
 			let evidence = match time::timeout(
 				config.spawn_timeout,
 				freeze_control_registry(
@@ -1998,7 +1987,7 @@ impl ExtHostSupervisor {
 			};
 			let evidence = registry
 				.install_evidence(evidence)
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::ControlProtocol)?;
 			let python_route = PyCallbackRoute::new(
 				running.control(),
 				python_registration_authority(
@@ -2054,14 +2043,15 @@ impl ExtHostSupervisor {
 			let (commands, mailbox) = flume::unbounded();
 			let host_generation = Arc::new(AtomicU64::new(1));
 			for declaration in evidence.tools.iter() {
-				let definition = declaration
-					.definition
-					.as_ref()
-					.ok_or_else(|| ExtHostError::Protocol(sf!("registered tool has no definition")))?;
+				let definition = declaration.definition.as_ref().ok_or_else(|| {
+					ExtHostError::Protocol(RegisteredToolViolation::NoDefinition.into())
+				})?;
 				let maximum_effects = extension
 					.key
 					.declared_or_undeclared_effects(declaration.effects.as_ref())
-					.map_err(|_| ExtHostError::Protocol(sf!("registered tool effects are invalid")))?;
+					.map_err(|_| {
+						ExtHostError::Protocol(RegisteredToolViolation::EffectsInvalid.into())
+					})?;
 				let route = (Str::from(definition.name.as_str()), Str::from(declaration.rev.as_str()));
 				if routes
 					.insert(route, HostRoute {
@@ -2074,9 +2064,9 @@ impl ExtHostSupervisor {
 								CallbackConcurrency::Threadsafe
 							},
 							Err(_) => {
-								return Err(ExtHostError::Protocol(sf!(
-									"registered tool execution mode is invalid"
-								)));
+								return Err(ExtHostError::Protocol(
+									RegisteredToolViolation::ExecutionModeInvalid.into(),
+								));
 							},
 						},
 						host_generation: Arc::clone(&host_generation),
@@ -2084,9 +2074,9 @@ impl ExtHostSupervisor {
 					})
 					.is_some()
 				{
-					return Err(ExtHostError::Protocol(sf!(
-						"two extension hosts registered the same tool name and revision",
-					)));
+					return Err(ExtHostError::Protocol(
+						HostCompositionViolation::DuplicateToolRevision.into(),
+					));
 				}
 				registrations.push(OwnedToolDecl {
 					owner:        extension.key.clone(),
@@ -2096,9 +2086,9 @@ impl ExtHostSupervisor {
 			}
 			for binding in evidence.prompts.iter() {
 				if binding.owner != *extension.key.extension() {
-					return Err(ExtHostError::Protocol(sf!(
-						"prompt declaration owner differs from its authenticated CONTROL host"
-					)));
+					return Err(ExtHostError::Protocol(
+						HostCompositionViolation::PromptOwnerMismatch.into(),
+					));
 				}
 				prompt_registrations.push(binding.clone());
 				prompt_routes.insert(binding.owner.clone(), PromptRoute { commands: commands.clone() });
@@ -2107,7 +2097,7 @@ impl ExtHostSupervisor {
 				.broker
 				.lock()
 				.activate_provider_declarations(&extension.key, 1, evidence.services.iter().cloned())
-				.map_err(ExtHostError::protocol)?;
+				.map_err(ExtHostError::Service)?;
 			service_router
 				.routes
 				.lock()
@@ -2241,9 +2231,7 @@ impl ExtHostSupervisor {
 						))
 						.cloned()
 						.ok_or_else(|| {
-							ExtHostError::Protocol(sf!(
-								"CONTROL child omitted sealed hook registry evidence"
-							))
+							ExtHostError::Protocol(SealedEvidenceViolation::OmittedHookEvidence.into())
 						})?;
 					if let Err(error) = install_control_hooks(activation, &evidence) {
 						tracing::warn!(
@@ -3277,12 +3265,285 @@ pub enum ExtensionCallbackError {
 	Runtime(#[from] ControlRuntimeError),
 }
 
+/// Which authenticated extension-host contract a protocol violation broke.
+///
+/// Every variant is a fixed fact with no free-text payload (ADR 0035 rule 2);
+/// the rendered text is the one the call site produced before the typing.
+#[derive(Debug, Error)]
+pub enum ProtocolViolation {
+	/// A CONTROL extension tool call broke the committed-arguments contract.
+	#[error(transparent)]
+	ArgsCommitted(#[from] ArgsCommittedViolation),
+	/// An invocation handle or lifecycle step was invalid.
+	#[error(transparent)]
+	Invocation(#[from] InvocationViolation),
+	/// A CONTROL availability row was missing or malformed.
+	#[error(transparent)]
+	Availability(#[from] AvailabilityViolation),
+	/// Extension-host identity, authority or composition was misconfigured.
+	#[error(transparent)]
+	HostComposition(#[from] HostCompositionViolation),
+	/// A registered tool's definition, effects or execution mode was invalid.
+	#[error(transparent)]
+	RegisteredTool(#[from] RegisteredToolViolation),
+	/// The host omitted, or changed, sealed registry evidence.
+	#[error(transparent)]
+	SealedEvidence(#[from] SealedEvidenceViolation),
+	/// A CONTROL completion carried a field of the wrong type.
+	#[error(transparent)]
+	Completion(#[from] CompletionViolation),
+	/// A service payload, deadline or callback broke its contract.
+	#[error(transparent)]
+	Service(#[from] ServiceViolation),
+	/// A host resource was exhausted or unavailable.
+	#[error(transparent)]
+	Resource(#[from] ResourceViolation),
+	/// A FREEZE document was shaped incorrectly.
+	#[error(transparent)]
+	Freeze(#[from] FreezeViolation),
+	/// A tool declares streamed arguments, which CONTROL hosts do not accept.
+	#[error(
+		"extension tool {tool} declares streams_args, but CONTROL extension hosts accept committed \
+		 arguments only"
+	)]
+	ToolStreamsArgs {
+		/// Tool whose declaration is refused.
+		tool: Str,
+	},
+	/// An extension has no authenticated Python site.
+	#[error("extension {extension} has no authenticated Python site")]
+	NoPythonSite {
+		/// Extension that lacks the site.
+		extension: Str,
+	},
+	/// An extension has no scoped DATA socket.
+	#[error("extension {extension} has no scoped DATA socket")]
+	NoDataSocket {
+		/// Extension that lacks the socket.
+		extension: Str,
+	},
+}
+/// A CONTROL extension tool call broke the committed-arguments contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum ArgsCommittedViolation {
+	/// CONTROL extension tools accept committed arguments only.
+	#[error("CONTROL extension tools accept committed arguments only")]
+	CommittedArgumentsOnly,
+	/// ArgsCommitted was already forwarded.
+	#[error("ArgsCommitted was already forwarded")]
+	AlreadyForwarded,
+	/// ArgsCommitted effects are invalid.
+	#[error("ArgsCommitted effects are invalid")]
+	EffectsInvalid,
+	/// ArgsCommitted effects exceed the registered tool maximum.
+	#[error("ArgsCommitted effects exceed the registered tool maximum")]
+	EffectsExceedMaximum,
+}
+/// An invocation handle or lifecycle step was invalid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum InvocationViolation {
+	/// Invocation is already terminal.
+	#[error("invocation is already terminal")]
+	AlreadyTerminal,
+	/// Stale invocation id does not match extension-host handle.
+	#[error("stale invocation id does not match extension-host handle")]
+	StaleInvocationId,
+}
+/// A CONTROL availability row was missing or malformed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum AvailabilityViolation {
+	/// CONTROL freeze omitted availability.
+	#[error("CONTROL freeze omitted availability")]
+	FreezeOmittedAvailability,
+	/// CONTROL availability row is malformed.
+	#[error("CONTROL availability row is malformed")]
+	RowMalformed,
+	/// CONTROL availability name is malformed.
+	#[error("CONTROL availability name is malformed")]
+	NameMalformed,
+	/// CONTROL availability revision is malformed.
+	#[error("CONTROL availability revision is malformed")]
+	RevisionMalformed,
+	/// CONTROL availability family is malformed.
+	#[error("CONTROL availability family is malformed")]
+	FamilyMalformed,
+}
+/// Extension-host identity, authority or composition was misconfigured.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum HostCompositionViolation {
+	/// Extension host identity is configured more than once.
+	#[error("extension host identity is configured more than once")]
+	IdentityConfiguredTwice,
+	/// Production extension host omitted CONTROL authority composition.
+	#[error("production extension host omitted CONTROL authority composition")]
+	OmittedAuthorityComposition,
+	/// Production extension host omitted registry CONTROL composition.
+	#[error("production extension host omitted registry CONTROL composition")]
+	OmittedRegistryComposition,
+	/// Two extension hosts registered the same tool name and revision.
+	#[error("two extension hosts registered the same tool name and revision")]
+	DuplicateToolRevision,
+	/// Prompt declaration owner differs from its authenticated CONTROL host.
+	#[error("prompt declaration owner differs from its authenticated CONTROL host")]
+	PromptOwnerMismatch,
+	/// Extension host identity and manifest entry must be nonempty.
+	#[error("extension host identity and manifest entry must be nonempty")]
+	IdentityEmpty,
+	/// Extension manifest provenance does not match its authenticated host key.
+	#[error("extension manifest provenance does not match its authenticated host key")]
+	ProvenanceMismatch,
+}
+/// A registered tool's definition, effects or execution mode was invalid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum RegisteredToolViolation {
+	/// Registered tool has no definition.
+	#[error("registered tool has no definition")]
+	NoDefinition,
+	/// Registered tool effects are invalid.
+	#[error("registered tool effects are invalid")]
+	EffectsInvalid,
+	/// Registered tool execution mode is invalid.
+	#[error("registered tool execution mode is invalid")]
+	ExecutionModeInvalid,
+}
+/// The host omitted, or changed, sealed registry evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum SealedEvidenceViolation {
+	/// CONTROL child omitted sealed hook registry evidence.
+	#[error("CONTROL child omitted sealed hook registry evidence")]
+	OmittedHookEvidence,
+	/// Extension host omitted sealed UI registry evidence.
+	#[error("extension host omitted sealed UI registry evidence")]
+	OmittedUiEvidence,
+	/// Replacement extension host changed the sealed declaration set.
+	#[error("replacement extension host changed the sealed declaration set")]
+	DeclarationSetChanged,
+	/// CONTROL child omitted sealed registry evidence.
+	#[error("CONTROL child omitted sealed registry evidence")]
+	OmittedRegistryEvidence,
+}
+/// A CONTROL completion carried a field of the wrong type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum CompletionViolation {
+	/// CONTROL completion parts must contain only strings.
+	#[error("CONTROL completion parts must contain only strings")]
+	PartsNotStrings,
+	/// CONTROL completion parts must be an array.
+	#[error("CONTROL completion parts must be an array")]
+	PartsNotArray,
+	/// CONTROL completion is_error must be boolean.
+	#[error("CONTROL completion is_error must be boolean")]
+	IsErrorNotBoolean,
+	/// CONTROL completion terminate must be boolean.
+	#[error("CONTROL completion terminate must be boolean")]
+	TerminateNotBoolean,
+}
+/// A service payload, deadline or callback broke its contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum ServiceViolation {
+	/// Service payload is not a JSON object.
+	#[error("service payload is not a JSON object")]
+	PayloadNotObject,
+	/// Service payload omitted args.
+	#[error("service payload omitted args")]
+	PayloadOmittedArgs,
+	/// Service payload omitted kwargs.
+	#[error("service payload omitted kwargs")]
+	PayloadOmittedKwargs,
+	/// Service deadline exceeds host duration.
+	#[error("service deadline exceeds host duration")]
+	DeadlineExceedsHost,
+	/// Service callback returned an invalid result.
+	#[error("service callback returned an invalid result")]
+	CallbackInvalidResult,
+	/// Service callback returned a stale correlation.
+	#[error("service callback returned a stale correlation")]
+	CallbackStaleCorrelation,
+}
+/// A FREEZE document was shaped incorrectly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum FreezeViolation {
+	/// FREEZE schemes must be an array.
+	#[error("FREEZE schemes must be an array")]
+	SchemesNotArray,
+	/// FREEZE schemes[].name must be a string.
+	#[error("FREEZE schemes[].name must be a string")]
+	SchemeNameNotString,
+}
+/// A host resource was exhausted or unavailable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum ResourceViolation {
+	/// Extension host generation is exhausted.
+	#[error("extension host generation is exhausted")]
+	GenerationExhausted,
+	/// Oversized CONTROL result has no environment result store.
+	#[error("oversized CONTROL result has no environment result store")]
+	NoResultStore,
+}
 /// Extension-host startup, routing, and lifecycle failure.
 #[derive(Debug, Error)]
 pub enum ExtHostError {
 	/// An authenticated extension-host contract was violated.
 	#[error("Python extension host protocol violation: {0}")]
-	Protocol(Str),
+	Protocol(#[from] ProtocolViolation),
+	/// The extension-host child could not be spawned.
+	#[error("Python extension host could not be spawned")]
+	Spawn(#[source] crate::exthost::SpawnError),
+	/// The extension-host child could not be restarted.
+	#[error("Python extension host could not be restarted")]
+	Restart(#[source] crate::exthost::RunningHostError),
+	/// The worker returned a completion the host could not materialize.
+	// lintx-allow: error-str-payload boundary: diagnostic rendered by the worker process
+	#[error("extension host completion could not be materialized: {reason}")]
+	Completion {
+		/// Worker-rendered diagnostic for the unusable completion.
+		reason: Str,
+	},
+	/// The supervisor aborted the call and reported why.
+	// lintx-allow: error-str-payload boundary: owner diagnostic rendered by the supervisor
+	#[error("extension host aborted the call ({kind:?}): {reason}")]
+	Aborted {
+		/// Typed abort classification.
+		kind:   ExtHostAbortKind,
+		/// Owner diagnostic rendered by the supervisor.
+		reason: Str,
+	},
+	/// The extension-host device protocol rejected the final invocation.
+	#[error("extension-host device protocol rejected the final invocation")]
+	DeviceProtocolRejected,
+	/// The live CONTROL runtime rejected or failed a host operation.
+	#[error("CONTROL runtime failed")]
+	ControlRuntime(#[source] ControlRuntimeError),
+	/// A CONTROL connection broke the wire protocol.
+	#[error("CONTROL connection protocol failed")]
+	ControlProtocol(#[source] ControlProtocolError),
+	/// CONTROL authority composition failed.
+	#[error("CONTROL authority composition failed")]
+	ControlComposition(#[source] ControlCompositionError),
+	/// A quota rule refused the host.
+	#[error("extension host quota refused")]
+	Quota(#[source] crate::exthost::quota::QuotaError),
+	/// The service broker failed.
+	#[error("extension host service failed")]
+	Service(#[source] crate::exthost::services::ServiceError),
+	/// Host authority policy refused the operation.
+	#[error("extension host policy refused")]
+	Policy(#[source] crate::policy::PolicyError),
+	/// Sealed registry evidence was invalid.
+	#[error("sealed registry evidence is invalid")]
+	SealedEvidenceInvalid(#[source] crate::exthost::extensions::SealedRegistryEvidenceError),
+	/// Scheme claims could not be folded into a generation.
+	#[error("scheme claims could not be folded")]
+	SchemeFold(#[source] crate::tool_url::scheme_generation::SchemeFoldError),
+	/// A lifecycle transition was refused.
+	#[error("extension lifecycle transition refused")]
+	Lifecycle(#[source] crate::exthost::lifecycle::LifecycleError),
+	/// A blob read or write failed.
+	#[error("extension host blob operation failed")]
+	Blob(#[source] crate::blobs::BlobError),
+	/// A payload was not valid JSON.
+	#[error("extension host payload is not valid JSON")]
+	Json(#[source] serde_json::Error),
 	/// No configured extension registered the requested exact tool identity.
 	#[error("no extension host registered tool {name} at revision {rev}")]
 	NotRegistered {
@@ -3309,14 +3570,6 @@ pub enum ExtHostError {
 	/// Canonical CONTROL result JSON could not be encoded.
 	#[error("Python extension result JSON could not be encoded")]
 	ResultEncoding(#[source] serde_json::Error),
-}
-
-impl ExtHostError {
-	/// Creates a protocol-violation error, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn protocol(cause: impl std::fmt::Display) -> Self {
-		Self::Protocol(sf!("{cause}"))
-	}
 }
 
 enum ControlHostCommand {
@@ -3367,17 +3620,13 @@ fn validate_extension_spec(spec: &ExtHostSpec) -> Result<(), ExtHostError> {
 		|| spec.key.extension().is_empty()
 		|| spec.manifest.entry.is_empty()
 	{
-		return Err(ExtHostError::Protocol(sf!(
-			"extension host identity and manifest entry must be nonempty",
-		)));
+		return Err(ExtHostError::Protocol(HostCompositionViolation::IdentityEmpty.into()));
 	}
 	if spec.manifest.provenance.extension_id() != spec.key.extension().as_str()
 		|| spec.manifest.provenance.layer() != spec.key.layer().as_str()
 		|| spec.manifest.provenance.tier() != spec.key.tier().as_str()
 	{
-		return Err(ExtHostError::Protocol(sf!(
-			"extension manifest provenance does not match its authenticated host key",
-		)));
+		return Err(ExtHostError::Protocol(HostCompositionViolation::ProvenanceMismatch.into()));
 	}
 	Ok(())
 }
@@ -3460,7 +3709,7 @@ async fn activate_control_generation(
 			.is_empty()
 	{
 		let mut registration = activation.registered_ui.read().clone().ok_or_else(|| {
-			ExtHostError::Protocol(sf!("extension host omitted sealed UI registry evidence"))
+			ExtHostError::Protocol(SealedEvidenceViolation::OmittedUiEvidence.into())
 		})?;
 		registration.generation = host_generation;
 		lifecycle
@@ -3468,7 +3717,7 @@ async fn activate_control_generation(
 				host:    host_generation,
 				session: activation.session_generation,
 			})
-			.map_err(ExtHostError::protocol)?;
+			.map_err(ExtHostError::Lifecycle)?;
 	}
 	let mut host = FrozenControlLifecycleHost::new(
 		control,
@@ -3524,13 +3773,13 @@ fn next_control_authority(
 	let generation = running
 		.generation()
 		.checked_add(1)
-		.ok_or_else(|| ExtHostError::Protocol(sf!("extension host generation is exhausted")))?;
+		.ok_or_else(|| ExtHostError::Protocol(ResourceViolation::GenerationExhausted.into()))?;
 	let mut identity = (*activation.identity).clone();
 	identity.host_generation = generation;
 	activation
 		.host_factory
 		.bind_with_agents(Arc::new(identity), Arc::clone(&activation.agents_factory))
-		.map_err(ExtHostError::protocol)
+		.map_err(ExtHostError::ControlComposition)
 }
 fn text_part(text: String) -> Part {
 	Part { kind: Some(part::Kind::Text(text)) }
@@ -3548,13 +3797,12 @@ fn control_result_storage(
 	if details.len() <= CONTROL_RESULT_INLINE_BYTES {
 		return Ok((Some(details), None));
 	}
-	let store = store.ok_or_else(|| {
-		ExtHostError::Protocol(sf!("oversized CONTROL result has no environment result store"))
-	})?;
+	let store =
+		store.ok_or_else(|| ExtHostError::Protocol(ResourceViolation::NoResultStore.into()))?;
 	let details = worker_verdict_json(details, is_error).map_err(ExtHostError::ResultEncoding)?;
 	let blob = store
 		.put_verdict_bytes(Some(session), call_id, &details)
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::Blob)?;
 	Ok((None, Some(blob)))
 }
 
@@ -3617,13 +3865,11 @@ fn control_completion(
 				.into_iter()
 				.map(|part| match part {
 					serde_json::Value::String(text) => Ok(text_part(text)),
-					_ => Err(ExtHostError::Protocol(sf!(
-						"CONTROL completion parts must contain only strings"
-					))),
+					_ => Err(ExtHostError::Protocol(CompletionViolation::PartsNotStrings.into())),
 				})
 				.collect::<Result<Vec<_>, _>>()?,
 			Some(_) => {
-				return Err(ExtHostError::Protocol(sf!("CONTROL completion parts must be an array")));
+				return Err(ExtHostError::Protocol(CompletionViolation::PartsNotArray.into()));
 			},
 			None => Vec::new(),
 		};
@@ -3633,16 +3879,14 @@ fn control_completion(
 		let is_error = match completion.remove("is_error") {
 			Some(serde_json::Value::Bool(is_error)) => is_error,
 			Some(_) => {
-				return Err(ExtHostError::Protocol(sf!("CONTROL completion is_error must be boolean")));
+				return Err(ExtHostError::Protocol(CompletionViolation::IsErrorNotBoolean.into()));
 			},
 			None => false,
 		};
 		let terminate = match completion.remove("terminate") {
 			Some(serde_json::Value::Bool(terminate)) => terminate,
 			Some(_) => {
-				return Err(ExtHostError::Protocol(sf!(
-					"CONTROL completion terminate must be boolean"
-				)));
+				return Err(ExtHostError::Protocol(CompletionViolation::TerminateNotBoolean.into()));
 			},
 			None => false,
 		};
@@ -3742,7 +3986,7 @@ fn install_hook_evidence(
 					composition: hook.composition.clone(),
 				},
 			})
-			.map_err(ExtHostError::protocol)?;
+			.map_err(ExtHostError::ControlProtocol)?;
 	}
 	Ok(())
 }
@@ -3932,7 +4176,7 @@ async fn run_control_supervisor(
 							)
 							.await
 						},
-						Err(error) => Err(ExtHostError::protocol(error)),
+						Err(error) => Err(ExtHostError::Restart(error)),
 					};
 					match restored {
 						Ok(()) => {
@@ -4132,7 +4376,7 @@ async fn run_control_supervisor(
 									running
 										.restart_with_authority(authority)
 										.await
-										.map_err(|error| ExtHostError::protocol(error))?;
+										.map_err(ExtHostError::Restart)?;
 									refresh_control_generation(
 										&mut activation,
 										&running,
@@ -4200,7 +4444,7 @@ async fn run_control_supervisor(
 					running
 						.restart_with_authority(authority)
 						.await
-						.map_err(ExtHostError::protocol)?;
+						.map_err(ExtHostError::Restart)?;
 					refresh_control_generation(
 						&mut activation,
 						&running,
@@ -4263,12 +4507,12 @@ async fn refresh_control_generation(
 	let receipt = activation
 		.quota_runtime
 		.receipt(activation.session_id.as_str(), &activation.key)
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::Quota)?;
 	running
 		.control()
 		.install_resource_receipt(&receipt)
 		.await
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::ControlRuntime)?;
 	let evidence = freeze_control_registry(
 		running.control(),
 		Arc::clone(&activation.identity),
@@ -4285,14 +4529,12 @@ async fn refresh_control_generation(
 		activation.identity.extension.clone(),
 	)) && !previous.same_declarations(&evidence)
 	{
-		return Err(ExtHostError::Protocol(sf!(
-			"replacement extension host changed the sealed declaration set"
-		)));
+		return Err(ExtHostError::Protocol(SealedEvidenceViolation::DeclarationSetChanged.into()));
 	}
 	let evidence = activation
 		.registry_control
 		.install_evidence(evidence)
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::ControlProtocol)?;
 	*activation.registered_ui.write() = Some(evidence.ui_registration.clone());
 	activate_control_generation(
 		activation,
@@ -4311,7 +4553,7 @@ async fn refresh_control_generation(
 		))
 		.cloned()
 		.ok_or_else(|| {
-			ExtHostError::Protocol(sf!("CONTROL child omitted sealed registry evidence"))
+			ExtHostError::Protocol(SealedEvidenceViolation::OmittedRegistryEvidence.into())
 		})?;
 	install_control_hooks(activation, &evidence)?;
 	publish_host_availability(activation, &evidence);
@@ -4328,7 +4570,7 @@ async fn refresh_control_generation(
 				running.generation(),
 				evidence.services.iter().cloned(),
 			)
-			.map_err(ExtHostError::protocol)?;
+			.map_err(ExtHostError::Service)?;
 	}
 	if let Some(gate) = activation.lifecycle_gate.as_deref() {
 		notify_extension_load(gate, &activation.manifest.provenance, hot_reload);
@@ -4412,26 +4654,26 @@ async fn dispatch_control_service(
 	dispatch: ServiceDispatch,
 ) -> Result<ServiceResponse, ExtHostError> {
 	let payload: serde_json::Value =
-		serde_json::from_slice(dispatch.payload.as_ref()).map_err(ExtHostError::protocol)?;
+		serde_json::from_slice(dispatch.payload.as_ref()).map_err(ExtHostError::Json)?;
 	let payload = payload
 		.as_object()
-		.ok_or_else(|| ExtHostError::Protocol(sf!("service payload is not a JSON object")))?;
+		.ok_or_else(|| ExtHostError::Protocol(ServiceViolation::PayloadNotObject.into()))?;
 	let args = payload
 		.get("args")
 		.and_then(serde_json::Value::as_array)
 		.cloned()
-		.ok_or_else(|| ExtHostError::Protocol(sf!("service payload omitted args")))?;
+		.ok_or_else(|| ExtHostError::Protocol(ServiceViolation::PayloadOmittedArgs.into()))?;
 	let kwargs = payload
 		.get("kwargs")
 		.and_then(serde_json::Value::as_object)
 		.cloned()
-		.ok_or_else(|| ExtHostError::Protocol(sf!("service payload omitted kwargs")))?;
+		.ok_or_else(|| ExtHostError::Protocol(ServiceViolation::PayloadOmittedKwargs.into()))?;
 	let request_id = dispatch.id.0;
 	let deadline = dispatch
 		.meta
 		.deadline
 		.to_std()
-		.map_err(|_| ExtHostError::Protocol(sf!("service deadline exceeds host duration")))?;
+		.map_err(|_| ExtHostError::Protocol(ServiceViolation::DeadlineExceedsHost.into()))?;
 	let mut authority = activation.python_route.authority();
 	authority.invocation = sf!(
 		"service:{}:{}:{request_id}",
@@ -4457,13 +4699,13 @@ async fn dispatch_control_service(
 			deadline: EventDeadline { at: std::time::Instant::now() + deadline },
 		})
 		.await
-		.map_err(ExtHostError::protocol)?;
+		.map_err(ExtHostError::ControlRuntime)?;
 	let values = result
 		.as_array()
 		.filter(|values| values.len() == 2)
-		.ok_or_else(|| ExtHostError::Protocol(sf!("service callback returned an invalid result")))?;
+		.ok_or_else(|| ExtHostError::Protocol(ServiceViolation::CallbackInvalidResult.into()))?;
 	if values[0].as_u64() != Some(request_id) {
-		return Err(ExtHostError::Protocol(sf!("service callback returned a stale correlation")));
+		return Err(ExtHostError::Protocol(ServiceViolation::CallbackStaleCorrelation.into()));
 	}
 	Ok(ServiceResponse::Success(CowBytes::from(
 		serde_json::to_vec(&values[1]).expect("serializing an existing JSON value cannot fail"),
@@ -4584,6 +4826,58 @@ mod tests {
 		);
 	}
 
+	/// The typing keeps every protocol-violation message the call sites rendered
+	/// before it (callers and logs may match on this text).
+	#[test]
+	fn protocol_violations_render_their_original_text() {
+		let cases: Vec<(ExtHostError, &str)> = vec![
+		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::CommittedArgumentsOnly)), "CONTROL extension tools accept committed arguments only"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::AlreadyForwarded)), "ArgsCommitted was already forwarded"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::EffectsInvalid)), "ArgsCommitted effects are invalid"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::EffectsExceedMaximum)), "ArgsCommitted effects exceed the registered tool maximum"),
+		(ExtHostError::Protocol(ProtocolViolation::from(InvocationViolation::AlreadyTerminal)), "invocation is already terminal"),
+		(ExtHostError::Protocol(ProtocolViolation::from(InvocationViolation::StaleInvocationId)), "stale invocation id does not match extension-host handle"),
+		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::FreezeOmittedAvailability)), "CONTROL freeze omitted availability"),
+		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::RowMalformed)), "CONTROL availability row is malformed"),
+		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::NameMalformed)), "CONTROL availability name is malformed"),
+		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::RevisionMalformed)), "CONTROL availability revision is malformed"),
+		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::FamilyMalformed)), "CONTROL availability family is malformed"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::IdentityConfiguredTwice)), "extension host identity is configured more than once"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::OmittedAuthorityComposition)), "production extension host omitted CONTROL authority composition"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::OmittedRegistryComposition)), "production extension host omitted registry CONTROL composition"),
+		(ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::NoDefinition)), "registered tool has no definition"),
+		(ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::EffectsInvalid)), "registered tool effects are invalid"),
+		(ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::ExecutionModeInvalid)), "registered tool execution mode is invalid"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::DuplicateToolRevision)), "two extension hosts registered the same tool name and revision"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::PromptOwnerMismatch)), "prompt declaration owner differs from its authenticated CONTROL host"),
+		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::OmittedHookEvidence)), "CONTROL child omitted sealed hook registry evidence"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::IdentityEmpty)), "extension host identity and manifest entry must be nonempty"),
+		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::ProvenanceMismatch)), "extension manifest provenance does not match its authenticated host key"),
+		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::OmittedUiEvidence)), "extension host omitted sealed UI registry evidence"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ResourceViolation::GenerationExhausted)), "extension host generation is exhausted"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ResourceViolation::NoResultStore)), "oversized CONTROL result has no environment result store"),
+		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::PartsNotStrings)), "CONTROL completion parts must contain only strings"),
+		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::PartsNotArray)), "CONTROL completion parts must be an array"),
+		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::IsErrorNotBoolean)), "CONTROL completion is_error must be boolean"),
+		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::TerminateNotBoolean)), "CONTROL completion terminate must be boolean"),
+		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::DeclarationSetChanged)), "replacement extension host changed the sealed declaration set"),
+		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::OmittedRegistryEvidence)), "CONTROL child omitted sealed registry evidence"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadNotObject)), "service payload is not a JSON object"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadOmittedArgs)), "service payload omitted args"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadOmittedKwargs)), "service payload omitted kwargs"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::DeadlineExceedsHost)), "service deadline exceeds host duration"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::CallbackInvalidResult)), "service callback returned an invalid result"),
+		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::CallbackStaleCorrelation)), "service callback returned a stale correlation"),
+		(ExtHostError::Protocol(ProtocolViolation::from(FreezeViolation::SchemesNotArray)), "FREEZE schemes must be an array"),
+		(ExtHostError::Protocol(ProtocolViolation::from(FreezeViolation::SchemeNameNotString)), "FREEZE schemes[].name must be a string"),
+		(ExtHostError::Protocol(ProtocolViolation::ToolStreamsArgs { tool: Str::from("t") }), "extension tool t declares streams_args, but CONTROL extension hosts accept committed arguments only"),
+		(ExtHostError::Protocol(ProtocolViolation::NoPythonSite { extension: Str::from("e") }), "extension e has no authenticated Python site"),
+		(ExtHostError::Protocol(ProtocolViolation::NoDataSocket { extension: Str::from("e") }), "extension e has no scoped DATA socket"),
+		];
+		for (error, text) in cases {
+			assert_eq!(error.to_string(), format!("Python extension host protocol violation: {text}"));
+		}
+	}
 	#[test]
 	fn control_tools_reject_streamed_argument_declarations() {
 		let committed = ToolDecl::default();
@@ -4599,7 +4893,13 @@ mod tests {
 		};
 		let error = ensure_committed_argument_tools(&[streamed])
 			.expect_err("CONTROL registration must reject streamed arguments");
-		assert!(matches!(error, ExtHostError::Protocol(_)));
+		assert!(
+			matches!(
+				&error,
+				ExtHostError::Protocol(ProtocolViolation::ToolStreamsArgs { tool }) if tool.as_str() == "streaming"
+			),
+			"{error:?}"
+		);
 	}
 
 	#[test]
@@ -4790,7 +5090,16 @@ mod tests {
 			None,
 			"session",
 		);
-		assert!(matches!(result, Err(ExtHostError::Protocol(_))));
+		assert!(
+			matches!(
+				&result,
+				Err(ExtHostError::Protocol(ProtocolViolation::Resource(
+					ResourceViolation::NoResultStore
+				)))
+			),
+			"{:?}",
+			result.as_ref().err()
+		);
 	}
 
 	#[test]
@@ -4816,7 +5125,15 @@ mod tests {
 		let error = invocation
 			.arg_text(ArgText { invocation_id: "call".to_owned(), ..Default::default() })
 			.expect_err("CONTROL invocation must reject argument fragments");
-		assert!(matches!(error, ExtHostError::Protocol(_)));
+		assert!(
+			matches!(
+				&error,
+				ExtHostError::Protocol(ProtocolViolation::ArgsCommitted(
+					ArgsCommittedViolation::CommittedArgumentsOnly
+				))
+			),
+			"{error:?}"
+		);
 	}
 
 	struct SilentControlAuthority;
@@ -4991,8 +5308,14 @@ mod tests {
 		.await
 		.expect("freeze outlived its configured budget by a hidden deadline");
 		assert!(
-			matches!(frozen, Err(ExtHostError::Protocol(_))),
-			"a registry that never arrived was not rejected as a protocol failure"
+			matches!(
+				&frozen,
+				Err(ExtHostError::ControlRuntime(ControlRuntimeError::Dispatch(
+					DispatchError::Deadline
+				)))
+			),
+			"a registry that never arrived was not rejected as a typed deadline: {:?}",
+			frozen.as_ref().err()
 		);
 		assert!(started.elapsed() >= budget, "freeze gave up before its configured budget");
 	}
