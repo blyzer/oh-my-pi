@@ -453,6 +453,16 @@ test-pkg pkg:
     cargo nextest run -p {{ pkg }} --locked
     cargo test --doc -p {{ pkg }} --locked
 
+# Same steps as remote-heavy, run on this machine. No bwrap install: that is Linux-only.
+# Used by scripts/attest-local.py --local.
+[group('test')]
+remote-heavy-local:
+    cargo nextest run --workspace --exclude omp-e2e --locked
+    cargo test --doc --workspace --exclude omp-e2e --locked
+    CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
+    cargo nextest run -p omp-ai --features realtime-media --locked --no-fail-fast
+    CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy -p omp-ai --all-targets --features realtime-media --locked
+
 # Run the macOS SSH backend loopback fixture with an ephemeral sshd and agent.
 [group('test')]
 test-ssh:

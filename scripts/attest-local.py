@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Verify one commit on BuildBuddy and record the result.
 
-Usage: scripts/attest-local.py [COMMIT]   (default HEAD)
+Usage: scripts/attest-local.py [--local] [COMMIT]   (default HEAD)
+--local runs each recipe with plain `just` on this machine instead of `just remote`.
+Its records carry "runner": "local" and "invocation": null; a pass needs only exit 0.
 
 The checkout must be at COMMIT with no tracked changes, because
 `just remote` ships the checkout's uncommitted diff to the runner.
@@ -60,6 +62,9 @@ def git(*args: str) -> str:
     ).stdout.strip()
 
 
+LOCAL = False
+
+
 def required_recipes() -> list[list[str]]:
     crates = os.environ.get("ATTEST_PLAIN_CRATES", "").split()
     return [["remote-heavy"], *(["remote-plain-test", c] for c in crates), *([r] for r in LINT_SET)]
@@ -69,10 +74,12 @@ def run_once(recipe: list[str], logdir: Path) -> dict:
     name = " ".join(recipe)
     log = logdir / (re.sub(r"[^\w.-]+", "_", name) + f"-{uuid.uuid4().hex[:6]}.log")
     env = {**os.environ, "OMP_REMOTE_KEYCHAIN_SERVICE": KEYCHAIN_SERVICE}
+    if LOCAL and recipe == ["remote-heavy"]:
+        cmd = ["just", "remote-heavy-local"]
+    else:
+        cmd = ["just", *recipe] if LOCAL else ["just", "remote", *recipe]
     with log.open("w") as out:
-        code = subprocess.run(
-            ["just", "remote", *recipe], stdout=out, stderr=subprocess.STDOUT, env=env
-        ).returncode
+        code = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, env=env).returncode
     lines = [ANSI.sub("", line) for line in log.read_text(errors="replace").splitlines()]
     urls = [m.group(0) for line in lines for m in INVOCATION.finditer(line)]
     summary = [line.strip() for line in lines if SUMMARY.match(line)]
@@ -88,14 +95,17 @@ def run_once(recipe: list[str], logdir: Path) -> dict:
 
 def run(recipe: list[str], logdir: Path) -> list[dict]:
     first = run_once(recipe, logdir)
-    if first["exit"] != 0 and first["invocation"] is None:
+    if not LOCAL and first["exit"] != 0 and first["invocation"] is None:
         return [first, run_once(recipe, logdir)]
     return [first]
 
 
 def main() -> int:
+    global LOCAL
+    LOCAL = "--local" in sys.argv[1:]
     os.chdir(git("rev-parse", "--show-toplevel"))
-    commit = git("rev-parse", "--verify", (sys.argv[1] if len(sys.argv) > 1 else "HEAD") + "^{commit}")
+    args = [a for a in sys.argv[1:] if a != "--local"]
+    commit = git("rev-parse", "--verify", (args[0] if args else "HEAD") + "^{commit}")
     head = git("rev-parse", "HEAD")
     if head != commit:
         print(f"attest-local: HEAD is {head[:10]}, not {commit[:10]}; check out the commit first", file=sys.stderr)
@@ -117,11 +127,12 @@ def main() -> int:
     with LEDGER.open("a") as ledger:
         for r in results:
             record = {"commit": commit, "recipe": r["recipe"], "invocation": r["invocation"],
+                      "runner": "local" if LOCAL else "buildbuddy",
                       "summary": r["summary"], "exit": r["exit"], "utc": r["utc"],
                       "attestation": attestation}
             ledger.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    passed = {r["recipe"] for r in results if r["exit"] == 0 and r["invocation"]}
+    passed = {r["recipe"] for r in results if r["exit"] == 0 and (LOCAL or r["invocation"])}
     failed = False
     for rc in recipes:
         name = " ".join(rc)
