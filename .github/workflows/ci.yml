@@ -30,12 +30,12 @@ env:
   CI_MACOS_CONTROL_POLICY: source-bound
 
 jobs:
-  # Native jobs default to hosted; the two macOS checks use their version-pinned
-  # hosted-first workers for eligible requests. CI_LINUX_MODE/CI_LINUX_RUNNER/MACOS_RUNNER retain their
-  # existing behavior only for the BuildBuddy-capable lintx_ratchet, runtime_spec,
-  # remote_linux and remote_seed jobs; their trust and remote execution stay
-  # unchanged. Each remaining self-hosted-capable runs-on routes fork pull
-  # requests to hosted first, checked by `just check-ci-paths`.
+  # Every job runs on a GitHub-hosted runner; the two macOS checks use their
+  # version-pinned hosted workers. The self-hosted Macs are not used: the macOS
+  # queue fallback is off (CI_MACOS_FALLBACK_ENABLED defaults to false) and
+  # lintx_ratchet, runtime_spec, remote_linux and remote_seed no longer route by
+  # CI_LINUX_MODE. Verification is attested locally (scripts/attest-local.py).
+  # `just check-ci-paths` still guards any self-hosted-capable runs-on.
   #
   # Required contexts stay declared; unrelated jobs skip instead of staying
   # pending. PRs and valid pushes use per-job dependencies. Missing outputs
@@ -285,7 +285,7 @@ jobs:
     name: Error-formatting ratchet (lintx)
     needs: [changes, format]
     if: ${{ !cancelled() && needs.changes.outputs.lintx_ratchet != 'false' }}
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && '"ubuntu-24.04"' || vars.CI_LINUX_MODE == 'remote' && (vars.CI_LINUX_RUNNER || vars.MACOS_RUNNER) || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -311,8 +311,9 @@ jobs:
         if: runner.environment == 'github-hosted'
         run: cargo run --quiet --release --locked --manifest-path tools/lintx/Cargo.toml -- --ratchet-set enum-tables --ratchet tools/lintx/baselines/enum-tables.toml crates
 
-      # vars.CI_LINUX_MODE=remote, on the self-hosted Mac: the github-hosted steps above are
-      # skipped and `just ci-lintx-ratchet` runs the same commands on BuildBuddy.
+      # Self-hosted runners are no longer used, so the github-hosted steps above always run and
+      # the steps below are skipped. They only apply on a non-hosted runner, where
+      # `just ci-lintx-ratchet` runs the same commands on BuildBuddy.
       - name: Decide whether this run may use the BuildBuddy key
         id: trust
         if: runner.environment != 'github-hosted'
@@ -329,7 +330,7 @@ jobs:
     name: Runtime symbol and dependency contracts
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.runtime_spec != 'false' }}
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && '"ubuntu-24.04"' || vars.CI_LINUX_MODE == 'remote' && (vars.CI_LINUX_RUNNER || vars.MACOS_RUNNER) || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -340,8 +341,9 @@ jobs:
         if: runner.environment == 'github-hosted'
         run: cargo -Zscript scripts/check-spec.rs -- target/runtime-symbol-spec.json
 
-      # vars.CI_LINUX_MODE=remote, on the self-hosted Mac: the github-hosted steps above are
-      # skipped and `just ci-runtime-spec` runs the same commands on BuildBuddy.
+      # Self-hosted runners are no longer used, so the github-hosted steps above always run and
+      # the steps below are skipped. They only apply on a non-hosted runner, where
+      # `just ci-runtime-spec` runs the same commands on BuildBuddy.
       - name: Decide whether this run may use the BuildBuddy key
         id: trust
         if: runner.environment != 'github-hosted'
@@ -561,7 +563,7 @@ jobs:
         if: env.MACOS_CONTROLLER == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}
+          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}
           CI_MACOS_FALLBACK_TRUST: ${{ vars.CI_MACOS_FALLBACK_TRUST || 'repository-writers' }}
           CI_MACOS_FALLBACK_LABELS: ${{ vars.CI_MACOS_FALLBACK_LABELS || '["self-hosted","macOS","ARM64"]' }}
         run: python3 .ci-control/scripts/macos_fallback_controller.py --objective rust
@@ -608,7 +610,7 @@ jobs:
         if: env.MACOS_CONTROLLER == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}
+          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}
           CI_MACOS_FALLBACK_TRUST: ${{ vars.CI_MACOS_FALLBACK_TRUST || 'repository-writers' }}
           CI_MACOS_FALLBACK_LABELS: ${{ vars.CI_MACOS_FALLBACK_LABELS || '["self-hosted","macOS","ARM64"]' }}
         run: python3 .ci-control/scripts/macos_fallback_controller.py --objective lint_macos
@@ -929,7 +931,7 @@ jobs:
     name: Remote Linux verification (BuildBuddy)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.remote_linux != 'false' }}
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && '"ubuntu-24.04"' || vars.CI_LINUX_MODE == 'remote' && (vars.CI_LINUX_RUNNER || vars.MACOS_RUNNER) || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -983,7 +985,7 @@ jobs:
   remote_seed:
     name: Seed BuildBuddy omp2 runner cache
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/omp2'
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && '"ubuntu-24.04"' || vars.CI_LINUX_MODE == 'remote' && (vars.CI_LINUX_RUNNER || vars.MACOS_RUNNER) || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read

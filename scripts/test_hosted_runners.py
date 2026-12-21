@@ -60,17 +60,25 @@ class HostedRunnerPolicy(unittest.TestCase):
         failures = native_runner_failures(redirected)
         self.assertEqual([failure[0] for failure in failures], ["rust"])
 
-    def test_buildbuddy_routing_remains_separate_and_fork_guarded(self):
+    def test_buildbuddy_jobs_run_hosted_and_keep_their_remote_bodies(self):
         declared = dict(CI_PATHS.runs_on(self.ci.splitlines()))
         for job in BUILDBUDDY_JOBS:
             with self.subTest(job=job):
                 runner = declared[job]
-                self.assertIsNotNone(CI_PATHS.GUARDED.fullmatch(runner))
-                self.assertIn("vars.CI_LINUX_MODE == 'remote'", runner)
-                self.assertIn("vars.CI_LINUX_RUNNER || vars.MACOS_RUNNER", runner)
+                self.assertEqual(runner, "ubuntu-24.04")
+                for var in ("CI_LINUX_MODE", "CI_LINUX_RUNNER", "MACOS_RUNNER"):
+                    self.assertNotIn(var, runner)
                 body = "\n".join(CI_PATHS.block(self.ci.splitlines(), job, 2))
                 self.assertIn("scripts/remote-verify.sh", body)
                 self.assertIn("secrets.BUILDBUDDY_ORG_API_KEY", body)
+
+    def test_no_workflow_routes_to_a_self_hosted_runner(self):
+        for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            code = "\n".join(l for l in wf.read_text().splitlines() if not l.lstrip().startswith("#"))
+            with self.subTest(workflow=wf.name):
+                for needle in ("vars.MACOS_RUNNER", "vars.CI_LINUX_MODE", "vars.CI_LINUX_RUNNER",
+                               "inputs.pool == 'self-hosted'", "CI_MACOS_FALLBACK_ENABLED || 'true'"):
+                    self.assertNotIn(needle, code)
 
     def test_manual_package_uses_the_hosted_mac_and_keeps_its_buildbuddy_cache(self):
         package = (ROOT / ".github/workflows/package-macos.yml").read_text()
