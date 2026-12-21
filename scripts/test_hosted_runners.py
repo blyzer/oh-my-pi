@@ -98,11 +98,12 @@ class HostedRunnerPolicy(unittest.TestCase):
         self.assertEqual([failure[0] for failure in native_runner_failures(redirected)], ['rust'])
 
     @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
-    def test_fallback_default_runner_labels_match_admission_and_hosted_stays_first(self):
+    def test_macos_worker_runs_hosted_with_the_fallback_off_by_default(self):
         worker = yaml.load((ROOT / '.github/workflows/macos-verification.yml').read_text(), Loader=yaml.BaseLoader)
         job = worker['jobs']['native']
         labels = '\'["self-hosted","macOS","ARM64"]\''
-        self.assertEqual(job['runs-on'], "${{ inputs.pool == 'self-hosted' && fromJSON(vars.CI_MACOS_FALLBACK_LABELS || " + labels + ") || 'macos-15' }}")
+        self.assertEqual(job['runs-on'], 'macos-15')
+        self.assertEqual(job['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}")
         self.assertEqual(job['env']['CI_MACOS_FALLBACK_LABELS'], '${{ vars.CI_MACOS_FALLBACK_LABELS || ' + labels + ' }}')
 
     @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
@@ -136,7 +137,7 @@ class HostedRunnerPolicy(unittest.TestCase):
             control = next(step for step in job['steps'] if step.get('name') == 'Check out reviewed macOS controller')
             self.assertEqual(control['with']['ref'], '${{ env.CI_MACOS_WORKER_SHA }}')
             coordinate = next(step for step in job['steps'] if step.get('name') == 'Coordinate macOS objective')
-            self.assertEqual(coordinate['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}")
+            self.assertEqual(coordinate['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}")
             self.assertNotIn('CI_MACOS_WORKER_SHA', coordinate['env'])
 
     @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
