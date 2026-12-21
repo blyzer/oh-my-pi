@@ -51,6 +51,7 @@ LINT_SET = [
     "lint-editing-discipline",
     "check-e2e-wiring",
     "adr-seals",
+    "ci-format-steps",  # the python steps of the `Rust format` job
 ]
 KEYCHAIN_SERVICE = "buildbuddy-omp2-trial"
 LEDGER = Path("docs/attestations/omp2.jsonl")

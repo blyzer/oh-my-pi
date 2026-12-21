@@ -330,6 +330,27 @@ check-adr-bookkeeping:
 [group('format & lint')]
 adr-seals:
     python3 scripts/check-adr-seals.py
+# The python checks and tests of CI's `Rust format` job, in CI's order and with the system python3
+# (CI installs no PyYAML, so the yaml-gated tests skip there too). `attest-local` runs this so a
+# push cannot go red on them. scripts/test_ci_format_steps.py keeps it equal to ci.yml.
+[group('format & lint')]
+ci-format-steps:
+    python3 scripts/check-ci-paths.py
+    python3 scripts/test_check_ci_paths.py
+    python3 scripts/test_hosted_runners.py
+    python3 scripts/test_ci_scope.py
+    python3 scripts/test_githooks.py
+    cd scripts && python3 -m unittest test_macos_worker_guard
+    cd scripts && python3 -m unittest test_macos_worker_state
+    python3 scripts/test_ci_optional_workflows.py
+    python3 scripts/test_affected_crates.py
+    python3 scripts/check-editing-discipline.py
+    python3 scripts/check-e2e-wiring.py
+    python3 scripts/test_check_e2e_wiring.py
+    python3 scripts/test_ff_merge.py
+    python3 scripts/test_check_adr_bookkeeping.py
+    python3 scripts/test_check_adr_seals.py
+    python3 scripts/check-adr-seals.py
 # Run every formatter-check and linter this repo defines.
 [group('format & lint')]
 lint: fmt-check clippy proto-lint lint-locked-maps lintx-ratchet lint-editing-discipline check-e2e-wiring check-adr-bookkeeping adr-seals
