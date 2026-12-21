@@ -13,13 +13,11 @@ code; apply them once in the GitHub UI.
 | `PR labels` (`pr-labels.yml`) | `area/*`, `kind/*`, `risk/*` labels from `.github/labeler.yml`, then `size/xs` .. `size/xl` labels and one comment on `size/xl` | Informational |
 
 `Package macOS` runs only by manual dispatch. P8's macOS recording uses hosted `macos-15`.
-A manual package run can still occupy the self-hosted Mac and delay required
-pull request checks.
-
-With the repository variable `CI_LINUX_MODE` set to `remote`, the Linux jobs of
-a trusted run use the self-hosted Mac and BuildBuddy instead of hosted runners,
-under the same check names; fork pull requests stay on hosted runners. See
-[Operating CI without hosted minutes](research/ci-macos-runner-fallback.md#operating-ci-without-hosted-minutes).
+Every CI job runs on a GitHub-hosted runner. The self-hosted Macs are not used:
+`CI_LINUX_MODE`, `CI_LINUX_RUNNER` and `MACOS_RUNNER` no longer route any job, and the
+macOS queue fallback is off by default (`CI_MACOS_FALLBACK_ENABLED` is `false`).
+`scripts/test_hosted_runners.py` fails if a workflow routes to a self-hosted runner again.
+Verification is attested locally; see below.
 
 The label workflow runs on `pull_request_target`, so it can label pull
 requests from forks. It checks out nothing and runs no code from the pull
@@ -56,15 +54,18 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
 1. Branch from `omp2` into its own worktree under `/private/tmp`, finish the work, and commit.
    Keep the commit small. Independent pieces proceed in parallel, each on its own branch in its
    own worktree; each is attested and integrated on its own.
-2. Check out the exact commit and run `just attest-local`. It runs
-   `remote-heavy`, `ci-runtime-spec`, `fmt-check-rust`, `clippy`, `lint-locked-maps`,
-   `ci-lintx-ratchet`, `lint-editing-discipline`, `check-e2e-wiring` and `adr-seals`
-   through `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote`. CI's
-   required checks run these same recipes, so they stay the source of truth.
+2. Check out the exact commit and run `scripts/attest-local.py --local` (or `just attest-local`
+   with a BuildBuddy key). It runs `remote-heavy`, `ci-runtime-spec`, `fmt-check-rust`,
+   `clippy`, `lint-locked-maps`, `ci-lintx-ratchet`, `lint-editing-discipline`,
+   `check-e2e-wiring` and `adr-seals`. `--local` runs them on this machine and needs no runner
+   key; without it they go through `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote`.
+   Set `ATTEST_JOBS=1` on a small machine: the default runs several recipes at once, and the
+   workspace test run then fails tests that pass alone.
 3. `attest-local` appends one JSON record per run to
    [`docs/attestations/omp2.jsonl`](attestations/omp2.jsonl): the commit, the recipe, the
-   BuildBuddy invocation URL, the verbatim `Summary [` lines, the exit code and the UTC time.
-   It exits non-zero if any recipe fails or has no record.
+   runner (`local` or `buildbuddy`), the verbatim `Summary [` lines, the exit code and the UTC
+   time. A `buildbuddy` record also carries the invocation URL; a `local` record has none and
+   does not need one. It exits non-zero if any recipe fails or has no record.
 4. Integrate into `omp2` only when every record for that commit passes. Fast-forward when
    `omp2` has not moved; otherwise merge `omp2` into the branch first, then re-run step 2 on the
    merged commit. Never rebase, force-push or amend a commit that has been attested.
@@ -199,14 +200,10 @@ Things that keep this honest:
 `Package macOS`, `PR labels` and the P8 recorder are not required and are not
 gated by `changes`.
 
-`Rust workspace and acceptance proofs` is the only required job that uses the
-self-hosted Mac registered on this repository (`vars.MACOS_RUNNER`). It keeps
-the persistent compile cache. Every other required job, including
-`Lint workspace (macOS)`, runs on a GitHub-hosted runner so that Mac is not
-occupied by work that does not reuse the cache. A pull request from another
-repository is forced to hosted `macos-15`. If the Mac is offline, this one
-job waits; the escape hatch is the ruleset's admin bypass, or unsetting
-`MACOS_RUNNER`. See `docs/research/ci-macos-runner-fallback.md`.
+`Rust workspace and acceptance proofs` and every other job run on a GitHub-hosted runner.
+It used to run on a self-hosted Mac (`vars.MACOS_RUNNER`) for the persistent compile cache;
+that routing was removed, so a cold hosted run is slower. The research note
+`docs/research/ci-macos-runner-fallback.md` describes the old setup.
 
 Measured on the hosted runner (run 37329841934, `macos-15-arm64`): the job builds and
 links the whole workspace in about 52 minutes (against about 15 on a warm self-hosted
