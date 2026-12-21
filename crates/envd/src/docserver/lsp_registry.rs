@@ -2269,7 +2269,10 @@ impl LspRegistry {
 			.ok_or(LspRegistryError::UnknownBinding { binding_id })
 	}
 
-	pub(crate) fn binding_for_handle(&self, handle: LspBindingHandle) -> Result<Binding, LspRegistryError> {
+	pub(crate) fn binding_for_handle(
+		&self,
+		handle: LspBindingHandle,
+	) -> Result<Binding, LspRegistryError> {
 		let binding = self.binding(handle.binding_id)?;
 		if binding.generation != handle.generation {
 			return Err(LspRegistryError::BindingRestarted { binding_id: handle.binding_id });
@@ -4073,18 +4076,18 @@ mod tests {
 		{
 			let mut state = registry.inner.state.lock();
 			state.bindings.insert(LspBindingId(2), Binding {
-			write_scopes: Vec::new(),
-				id:         LspBindingId(2),
-				spec:       LspBindingSpec::new("successful", 10, LspSelector::all()).unwrap(),
-				server:     successful.clone(),
-				generation: 0,
+				write_scopes: Vec::new(),
+				id:           LspBindingId(2),
+				spec:         LspBindingSpec::new("successful", 10, LspSelector::all()).unwrap(),
+				server:       successful.clone(),
+				generation:   0,
 			});
 			state.bindings.insert(LspBindingId(3), Binding {
-			write_scopes: Vec::new(),
-				id:         LspBindingId(3),
-				spec:       LspBindingSpec::new("failing", 5, LspSelector::all()).unwrap(),
-				server:     failing,
-				generation: 0,
+				write_scopes: Vec::new(),
+				id:           LspBindingId(3),
+				spec:         LspBindingSpec::new("failing", 5, LspSelector::all()).unwrap(),
+				server:       failing,
+				generation:   0,
 			});
 		}
 		assert!(

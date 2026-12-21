@@ -470,7 +470,7 @@ fn durable_account_state_survives_reopen_and_account_removal() {
 			now:                at(180),
 			quota_scope:        None,
 			pin:                None,
-			credential: Default::default(),
+			credential:         Default::default(),
 		})
 		.unwrap();
 	assert_eq!(selected_b.record.account, AccountId::new("durable-b"));
@@ -573,7 +573,7 @@ fn durable_account_state_survives_reopen_and_account_removal() {
 				now:                at(181),
 				quota_scope:        None,
 				pin:                None,
-				credential: Default::default(),
+				credential:         Default::default(),
 			})
 			.is_err()
 	);

@@ -503,17 +503,17 @@ fn redact_exact_value(text: &str, secret: &str) -> String {
 }
 
 fn log_frame(result: &Value) -> Option<OutputFrame> {
-	let secret = result.get("credential").and_then(Value::as_str).unwrap_or("");
+	let secret = result
+		.get("credential")
+		.and_then(Value::as_str)
+		.unwrap_or("");
 	result
 		.get("output")
 		.and_then(Value::as_str)
 		.filter(|output| !output.is_empty())
 		.map(|output| {
 			let output = redact_exact_value(output, secret);
-			OutputFrame {
-				stream: Stream::Combined,
-				bytes:  CowBytes::from(output.into_bytes()),
-			}
+			OutputFrame { stream: Stream::Combined, bytes: CowBytes::from(output.into_bytes()) }
 		})
 }
 
@@ -654,7 +654,6 @@ mod tests {
 
 	#[test]
 	fn log_reply_output_becomes_one_combined_frame() {
-
 		let frame = log_frame(&serde_json::json!({
 			"output": "omp-adr0081-s3-live-ok\n",
 			"nextCursor": "",

@@ -272,7 +272,7 @@ pub struct CallMeta {
 	/// Bitmap-gated provider request/response hook sink.
 	pub response_hooks: crate::codec::ProviderResponseHooks,
 	/// Ordered explicit chain entries; empty keeps configured retry chains.
-	pub chain:         Arc<[CallEntry]>,
+	pub chain:          Arc<[CallEntry]>,
 }
 
 /// Clone-cheap envelope accepted by every provider service.

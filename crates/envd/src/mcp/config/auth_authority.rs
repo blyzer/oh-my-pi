@@ -441,7 +441,7 @@ mod tests {
 				account:     Some(affinity.account.clone()),
 				principal:   Some(affinity.principal.clone()),
 				valid_after: SystemTime::UNIX_EPOCH,
-				credential: Default::default(),
+				credential:  Default::default(),
 			})
 			.await
 			.expect("provider lease");

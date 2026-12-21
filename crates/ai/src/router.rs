@@ -271,12 +271,11 @@ impl Router {
 						.model(model)
 						.ok_or_else(|| target_not_found(&call.target))?;
 					candidates = self.model_candidates(spec, Some(&call.target));
-					let primary_provider =
-						candidates.first().map(|candidate| candidate.provider.clone());
-					let max_fallbacks = usize::try_from(
-						call.budget.max_attempts.saturating_sub(1),
-					)
-					.unwrap_or(usize::MAX);
+					let primary_provider = candidates
+						.first()
+						.map(|candidate| candidate.provider.clone());
+					let max_fallbacks =
+						usize::try_from(call.budget.max_attempts.saturating_sub(1)).unwrap_or(usize::MAX);
 					if self.settings.retry.model_fallback {
 						fallback_models = self.settings.retry.fallback_walk(
 							model,
@@ -308,9 +307,7 @@ impl Router {
 					if matches!(call.target, Target::Route { .. }) {
 						return Err(Error::planning(
 							ErrorKind::InvalidRequest,
-							ErrorDetail::target(sf!(
-								"credential-chain-target-route-pin-unsupported"
-							)),
+							ErrorDetail::target(sf!("credential-chain-target-route-pin-unsupported")),
 							Default::default(),
 						));
 					}
@@ -344,23 +341,23 @@ impl Router {
 					}
 				}
 				let request = PlanRequest {
-					selection:        RouteSelection {
+					selection: RouteSelection {
 						target:          call.target.clone(),
 						fallback_models: fallback_models.into(),
 						entries:         entries.clone(),
 					},
-					operation:        call.operation.kind(),
-					candidates:       candidates.into(),
-					requirements:     extract_requirements(&call.operation).into(),
-					operation_call:   Some(call.operation.clone()),
-					native_option:    None,
-					policy:           operation_policy(&call.operation),
-					replay:           operation_replay(&call.operation, call.staging.as_ref()),
-					budget:           call.budget.clone(),
-					declared_models:  Arc::from([]),
-					affinity_route:   None,
+					operation: call.operation.kind(),
+					candidates: candidates.into(),
+					requirements: extract_requirements(&call.operation).into(),
+					operation_call: Some(call.operation.clone()),
+					native_option: None,
+					policy: operation_policy(&call.operation),
+					replay: operation_replay(&call.operation, call.staging.as_ref()),
+					budget: call.budget.clone(),
+					declared_models: Arc::from([]),
+					affinity_route: None,
 					thinking_ceiling: Some(self.settings.model.thinking_ceiling),
-					entries:          entries,
+					entries,
 				};
 				self.plan(&request, &self.runtime_view(now), now)
 			},
@@ -743,12 +740,12 @@ impl Router {
 	) -> Result<ExecutionPlan, Error> {
 		let entries = &request.entries;
 		let primary_entry = &entries[0];
-		let explicit: Vec<ModelKey> =
-			entries[1..].iter().map(|entry| entry.model.clone()).collect();
-		let authorized_scope = FallbackScope {
-			primary:  Some(primary_entry.model.clone()),
-			explicit: explicit.into(),
-		};
+		let explicit: Vec<ModelKey> = entries[1..]
+			.iter()
+			.map(|entry| entry.model.clone())
+			.collect();
+		let authorized_scope =
+			FallbackScope { primary: Some(primary_entry.model.clone()), explicit: explicit.into() };
 		let mut last_error = None;
 		let mut eligible: Vec<(usize, EvaluatedCandidate)> = Vec::new();
 		for (index, entry) in entries.iter().enumerate() {
@@ -761,8 +758,7 @@ impl Router {
 						request.operation_call.as_ref(),
 						&candidate.provider,
 						&candidate.wire_target.codec,
-					)
-				{
+					) {
 					continue;
 				}
 				match self.evaluate_candidate(request, candidate, runtime) {
@@ -931,8 +927,7 @@ impl Router {
 			policy_model: Some(candidate.candidate.policy_model.clone()),
 			wire_target: Some(wire_target),
 			runtime_evidence: candidate.runtime.clone(),
-			credential: entry
-				.map_or(omp_catalog::CredentialSelection::Auto, |entry| entry.credential),
+			credential: entry.map_or(omp_catalog::CredentialSelection::Auto, |entry| entry.credential),
 		})
 	}
 

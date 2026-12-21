@@ -54,7 +54,6 @@ pub mod path_ops;
 pub mod position;
 mod protocol;
 mod rebase;
-mod write_scope;
 /// Compact structural summaries of document content.
 pub mod summary;
 /// Revision-aware document transaction planning and application.
@@ -66,6 +65,7 @@ mod watch;
 pub mod windows;
 /// Bounded length-delimited protobuf transport framing.
 pub mod wire;
+mod write_scope;
 pub use actor::{
 	ContentSlice, DocumentEvent, DocumentEventKind, DocumentLocator, DocumentStore, OpenedDocument,
 	ReadBody, ReadResult, ReadSelection,

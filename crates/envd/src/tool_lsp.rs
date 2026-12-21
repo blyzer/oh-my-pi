@@ -340,7 +340,7 @@ fn enumerate_directory_rename_pairs(
 }
 fn reload_notification(binding: &pb::LspServerBinding) -> pb::LspNotificationRequest {
 	pb::LspNotificationRequest {
-	    write_scope: None,
+		write_scope: None,
 		server_id:   binding.server_id.clone(),
 		method:      "workspace/didChangeConfiguration".into(),
 		params_json: binding.settings_json.clone(),
@@ -520,7 +520,7 @@ impl DocumentLspControl {
 					.documents
 					.lsp_request(
 						pb::LspRequest {
-						    write_scope: None,
+							write_scope:  None,
 							server_id:    binding.server_id.clone(),
 							method:       "textDocument/diagnostic".into(),
 							params_json:  Bytes::from(
@@ -632,7 +632,7 @@ impl DocumentLspControl {
 				.documents
 				.lsp_request(
 					pb::LspRequest {
-					    write_scope: None,
+						write_scope:  None,
 						server_id:    binding.server_id.clone(),
 						method:       "workspace/willRenameFiles".into(),
 						params_json:  Bytes::from(
@@ -730,7 +730,7 @@ impl DocumentLspControl {
 				.documents
 				.lsp_notification(
 					pb::LspNotificationRequest {
-					    write_scope: None,
+						write_scope: None,
 						server_id:   binding.server_id.clone(),
 						method:      "workspace/didRenameFiles".into(),
 						params_json: Bytes::from(
@@ -786,7 +786,7 @@ impl DocumentLspControl {
 					.documents
 					.lsp_request(
 						pb::LspRequest {
-						    write_scope: None,
+							write_scope:  None,
 							server_id:    status.server_id,
 							method:       "workspace/symbol".into(),
 							params_json:  params_json.clone(),
@@ -839,7 +839,7 @@ impl DocumentLspControl {
 			.documents
 			.lsp_request(
 				pb::LspRequest {
-				    write_scope: None,
+					write_scope:  None,
 					server_id:    server.server_id,
 					method:       method.into(),
 					params_json:  Bytes::from(
@@ -1113,7 +1113,7 @@ impl LspControl for DocumentLspControl {
 							.documents
 							.lsp_request(
 								pb::LspRequest {
-								    write_scope: None,
+									write_scope:  None,
 									server_id:    binding.server_id.clone(),
 									method:       "rust-analyzer/reloadWorkspace".into(),
 									params_json:  Bytes::from_static(b"{}"),
@@ -1146,7 +1146,7 @@ impl LspControl for DocumentLspControl {
 						.documents
 						.lsp_request(
 							pb::LspRequest {
-							    write_scope: None,
+								write_scope:  None,
 								server_id:    binding.server_id.clone(),
 								method:       "workspace/willRenameFiles".into(),
 								params_json:  Bytes::from(
@@ -1241,7 +1241,7 @@ impl LspControl for DocumentLspControl {
 						.documents
 						.lsp_notification(
 							pb::LspNotificationRequest {
-							    write_scope: None,
+								write_scope: None,
 								server_id:   binding.server_id.clone(),
 								method:      "workspace/didRenameFiles".into(),
 								params_json: Bytes::from(
@@ -1403,7 +1403,7 @@ impl LspControl for DocumentLspControl {
 					.documents
 					.lsp_request(
 						pb::LspRequest {
-						    write_scope: None,
+							write_scope:  None,
 							server_id:    binding.server_id.clone(),
 							method:       method.into(),
 							params_json:  Bytes::from(
@@ -1526,7 +1526,7 @@ impl LspControl for DocumentLspControl {
 					.documents
 					.lsp_request(
 						pb::LspRequest {
-						    write_scope: None,
+							write_scope:  None,
 							server_id:    binding.server_id.clone(),
 							method:       method.into(),
 							params_json:  Bytes::from(
@@ -1603,7 +1603,7 @@ impl LspControl for DocumentLspControl {
 							.documents
 							.lsp_request(
 								pb::LspRequest {
-								    write_scope: None,
+									write_scope:  None,
 									server_id:    binding.server_id.clone(),
 									method:       "codeAction/resolve".into(),
 									params_json:  Bytes::from(
@@ -1655,7 +1655,7 @@ impl LspControl for DocumentLspControl {
 							.documents
 							.lsp_request(
 								pb::LspRequest {
-								    write_scope: None,
+									write_scope:  None,
 									server_id:    binding.server_id.clone(),
 									method:       "workspace/executeCommand".into(),
 									params_json:  Bytes::from(

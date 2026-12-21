@@ -1581,14 +1581,10 @@ impl StoredCredentialSource {
 			omp_catalog::CredentialSelection::OAuth => {
 				let metadata = self.store.metadata(&account).map_err(|error| match error {
 					StoreError::Key(KeyError::Unavailable) => {
-						CredentialError::StorageLocked {
-							cause: CredentialStorageLock::NoKeySource,
-						}
+						CredentialError::StorageLocked { cause: CredentialStorageLock::NoKeySource }
 					},
 					StoreError::Key(KeyError::OsCredential) => {
-						CredentialError::StorageLocked {
-							cause: CredentialStorageLock::KeychainRefused,
-						}
+						CredentialError::StorageLocked { cause: CredentialStorageLock::KeychainRefused }
 					},
 					_ => CredentialError::SourceFailure,
 				})?;
@@ -1599,14 +1595,10 @@ impl StoredCredentialSource {
 			omp_catalog::CredentialSelection::ApiKey => {
 				let metadata = self.store.metadata(&account).map_err(|error| match error {
 					StoreError::Key(KeyError::Unavailable) => {
-						CredentialError::StorageLocked {
-							cause: CredentialStorageLock::NoKeySource,
-						}
+						CredentialError::StorageLocked { cause: CredentialStorageLock::NoKeySource }
 					},
 					StoreError::Key(KeyError::OsCredential) => {
-						CredentialError::StorageLocked {
-							cause: CredentialStorageLock::KeychainRefused,
-						}
+						CredentialError::StorageLocked { cause: CredentialStorageLock::KeychainRefused }
 					},
 					_ => CredentialError::SourceFailure,
 				})?;
@@ -1614,11 +1606,9 @@ impl StoredCredentialSource {
 					metadata.kind != OAUTH_RENEWABLE_KIND
 						&& matches!(
 							metadata.kind.parse::<CredentialKind>(),
-							Ok(
-								CredentialKind::ApiKey
-									| CredentialKind::Bearer
-									| CredentialKind::SessionToken
-							)
+							Ok(CredentialKind::ApiKey
+								| CredentialKind::Bearer
+								| CredentialKind::SessionToken)
 						)
 				});
 				if !api_key_material {
@@ -2437,7 +2427,7 @@ mod tests {
 				account:     Some(account),
 				principal:   Some(PrincipalId::new("principal")),
 				valid_after: UNIX_EPOCH + Duration::from_millis(101),
-				credential: Default::default(),
+				credential:  Default::default(),
 			})
 			.await
 			.expect("opaque lease");
@@ -2483,7 +2473,7 @@ mod tests {
 					account:     Some(account.clone()),
 					principal:   Some(PrincipalId::new("principal")),
 					valid_after: UNIX_EPOCH + Duration::from_millis(101),
-					credential: Default::default(),
+					credential:  Default::default(),
 				})
 				.await
 				.expect_err("no key decrypts the stored account");

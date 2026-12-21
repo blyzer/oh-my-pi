@@ -539,9 +539,7 @@ pub fn entry_skip_reason(error: &Error) -> Option<EntrySkipReason> {
 					Some(Skip::Missing)
 				},
 				CredentialFailure::DisabledCredential => Some(Skip::Disabled),
-				CredentialFailure::Expired | CredentialFailure::NotRenewable => {
-					Some(Skip::Expired)
-				},
+				CredentialFailure::Expired | CredentialFailure::NotRenewable => Some(Skip::Expired),
 				CredentialFailure::InvocationConflict => Some(Skip::InvocationConflict),
 				CredentialFailure::RefreshUnavailable => Some(Skip::RefreshUnavailable),
 				_ => None,

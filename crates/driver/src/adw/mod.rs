@@ -42,17 +42,17 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhaseResult {
 	/// Whether the phase met its acceptance condition.
-	pub accepted:    bool,
+	pub accepted:     bool,
 	/// Why the phase was rejected, forwarded verbatim as the next attempt's
 	/// correction. Legacy providers leave this empty when accepted; native
 	/// verification retains its evidence journal reference on acceptance too.
-	pub feedback:    Str,
+	pub feedback:     Str,
 	/// Verdict decision recorded by the judge (e.g. "accept", "reject",
 	/// "needs-human"). Absent when the phase was judged without a verdict.
-	pub verdict:     Option<Str>,
+	pub verdict:      Option<Str>,
 	/// Whether the judge route differs from the producer route (independent
 	/// review). Absent when not applicable.
-	pub independent: Option<bool>,
+	pub independent:  Option<bool>,
 	/// The independence finding for a judged phase (ADR 0053 Slice B). Absent
 	/// when none was computed.
 	pub independence: Option<IndependenceRecord>,
@@ -712,10 +712,10 @@ mod tests {
 		) -> impl Future<Output = Result<PhaseResult, Infallible>> + Send + 'a {
 			cancel.cancel();
 			ready(Ok(PhaseResult {
-				accepted:    false,
-				feedback:    Str::new_static("killed"),
-				verdict:     None,
-				independent: None,
+				accepted:     false,
+				feedback:     Str::new_static("killed"),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			}))
 		}
@@ -957,10 +957,10 @@ mod tests {
 				});
 			assert!(durable, "the host ran before its dispatch was journaled");
 			ready(Ok(PhaseResult {
-				accepted:    true,
-				feedback:    Str::default(),
-				verdict:     None,
-				independent: None,
+				accepted:     true,
+				feedback:     Str::default(),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			}))
 		}
@@ -1154,10 +1154,10 @@ mod tests {
 				.lock()
 				.push((phase.name.as_str().to_owned(), attempt));
 			ready(Ok(PhaseResult {
-				accepted:    true,
-				feedback:    Str::default(),
-				verdict:     None,
-				independent: None,
+				accepted:     true,
+				feedback:     Str::default(),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			}))
 		}
@@ -1209,12 +1209,12 @@ mod tests {
 
 	fn settle(phase: &'static str) -> RunRecord {
 		RunRecord::Settle(PhaseSettle {
-			phase:       Str::new_static(phase),
-			attempt:     1,
-			status:      SettleStatus::Accepted,
-			feedback:    Str::default(),
-			verdict:     None,
-			independent: None,
+			phase:        Str::new_static(phase),
+			attempt:      1,
+			status:       SettleStatus::Accepted,
+			feedback:     Str::default(),
+			verdict:      None,
+			independent:  None,
 			independence: None,
 		})
 	}
@@ -1531,10 +1531,10 @@ depends_on = ["build"]
 		) -> impl Future<Output = Result<PhaseResult, Infallible>> + Send + 'a {
 			cancel.cancel();
 			ready(Ok(PhaseResult {
-				accepted:    false,
-				feedback:    Str::new_static("killed"),
-				verdict:     None,
-				independent: None,
+				accepted:     false,
+				feedback:     Str::new_static("killed"),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			}))
 		}

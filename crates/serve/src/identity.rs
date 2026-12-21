@@ -272,7 +272,7 @@ impl PrincipalTable {
 			.filter(|(_, entry)| entry.client_id.as_str() == "owner-legacy")
 		{
 			if next.insert(*digest, entry.clone()).is_some() {
-				return Err(TableError::InvalidRecord { reason: RecordFault::LegacyDuplicate});
+				return Err(TableError::InvalidRecord { reason: RecordFault::LegacyDuplicate });
 			}
 		}
 		current.by_digest = next;
@@ -350,7 +350,7 @@ fn parse_clients(bytes: &[u8]) -> Result<TableState, TableError> {
 		let class = ClientClass::parse(&record.class)
 			.ok_or_else(|| TableError::InvalidRecord { reason: RecordFault::UnknownClass })?;
 		if class != ClientClass::Inference {
-			return Err(TableError::InvalidRecord { reason: RecordFault::OperatorInTable});
+			return Err(TableError::InvalidRecord { reason: RecordFault::OperatorInTable });
 		}
 		let entry = ClientEntry {
 			client_id: Str::from(record.client_id.as_str()),
@@ -376,7 +376,7 @@ fn validate_and_key(record: &ClientRecord) -> Result<[u8; 32], TableError> {
 	}
 	if record.token_sha256.len() != 64 || !record.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
 	{
-		return Err(TableError::InvalidRecord { reason: RecordFault::TokenSha256});
+		return Err(TableError::InvalidRecord { reason: RecordFault::TokenSha256 });
 	}
 	parse_digest(&record.token_sha256)
 }

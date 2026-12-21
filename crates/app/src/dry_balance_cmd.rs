@@ -69,7 +69,7 @@ pub async fn run(args: DryBalanceArgs) -> miette::Result<()> {
 				now:                SystemTime::now(),
 				quota_scope:        None,
 				pin:                None,
-				credential: Default::default(),
+				credential:         Default::default(),
 			})
 			.map_err(|error| miette!(error.to_string()))?;
 		*counts

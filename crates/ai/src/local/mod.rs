@@ -10,6 +10,8 @@ pub mod device;
 /// `FastEmbed` local embeddings.
 #[cfg(feature = "local-embedding")]
 pub mod embedding;
+/// Candle GGUF runtime for native local inference.
+pub mod gguf;
 /// Bounded tiny-message preprocessing and structural chat formatting.
 pub mod message_preproc;
 /// Candle Parakeet speech recognition.
@@ -17,15 +19,13 @@ pub mod message_preproc;
 pub mod parakeet;
 /// Shared admission, memory, cancellation, and idle-unload lifecycle.
 pub mod runtime;
-/// Candle GGUF runtime for native local inference.
-pub mod gguf;
-/// Backend for `@tiny`-role chores using Candle GGUF runtime.
-pub mod tiny_backend;
 /// Backend-neutral speech catalog and artifact-backed cache snapshots.
 pub mod speech_catalog;
 /// Candle Whisper speech recognition.
 #[cfg(feature = "local-stt")]
 pub mod stt;
+/// Backend for `@tiny`-role chores using Candle GGUF runtime.
+pub mod tiny_backend;
 /// Curated GGUF title, memory, and classifier artifacts.
 pub mod tiny_catalog;
 /// Kokoro-82M speech synthesis.
@@ -39,14 +39,11 @@ pub use artifact::{
 	ArtifactSpec, ArtifactStore, SystemArtifactBody, SystemArtifactFetcher, VerifiedArtifact,
 	sha256_digest,
 };
+pub use gguf::{GGUFAdapter, GGUFConfig, availability as gguf_availability, load_engine};
 pub use runtime::{
 	AdmissionControl, AvailabilityEvidence, LocalCancellation, LocalError, LocalErrorKind,
 	LocalExecutionReceipt, LocalResult, LocalRuntime, MemoryPool, MemoryReservation, RuntimeLease,
 };
-pub use gguf::{
-	GGUFAdapter, GGUFConfig, availability as gguf_availability, load_engine,
-};
-pub use tiny_backend::TinyChoreBackend;
 pub use speech_catalog::{
 	ArtifactDownloadCapabilities, DEFAULT_KOKORO_VOICE, DEFAULT_LIVE_VOICE, DEFAULT_STT_PRESET,
 	DEFAULT_TTS_MODEL, DEFAULT_TTS_PROVIDER, DEFAULT_XAI_VOICE, KOKORO_VOICES, KokoroVoice,
@@ -57,6 +54,7 @@ pub use speech_catalog::{
 	TTS_VOICE_SETTING, TextToSpeechCatalog, TextToSpeechModelOption, XAI_VOICES, XaiSpeechCatalog,
 	XaiVoice,
 };
+pub use tiny_backend::TinyChoreBackend;
 pub use tiny_catalog::{
 	CLASSIFIER_MODELS, DEFAULT_MEMORY_LOCAL_MODEL, DEFAULT_TITLE_LOCAL_MODEL, MEMORY_MODEL_SETTING,
 	MEMORY_MODELS, ONLINE_TINY_MODEL, TINY_MODEL_SETTING, TITLE_MODELS, TinyArtifact,

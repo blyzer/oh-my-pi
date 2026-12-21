@@ -233,7 +233,6 @@ pub enum GatewayHelloError {
 	},
 }
 
-
 /// Plaintext TCP is allowed only for a true loopback address. IPv4-mapped
 /// loopback is not loopback. A Unix socket is local.
 fn gateway_plaintext_allowed(endpoint: &LocalEndpoint) -> bool {
@@ -251,7 +250,10 @@ fn is_true_loopback(ip: IpAddr) -> bool {
 }
 
 /// An off-loopback gateway without the client-identity capability is refused.
-fn older_gateway_refused_off_loopback(endpoint: &LocalEndpoint, capabilities: &[impl AsRef<str>]) -> bool {
+fn older_gateway_refused_off_loopback(
+	endpoint: &LocalEndpoint,
+	capabilities: &[impl AsRef<str>],
+) -> bool {
 	!gateway_plaintext_allowed(endpoint)
 		&& !capabilities
 			.iter()
@@ -307,7 +309,10 @@ mod tests {
 	use tokio_stream::wrappers::TcpListenerStream;
 	use tonic::{Request, Response, Status, transport::server::Router};
 
-	use super::{GatewayHelloError, LocalEndpoint, GATEWAY_CLIENT_IDENTITY_CAPABILITY, older_gateway_refused_off_loopback};
+	use super::{
+		GATEWAY_CLIENT_IDENTITY_CAPABILITY, GatewayHelloError, LocalEndpoint,
+		older_gateway_refused_off_loopback,
+	};
 
 	#[test]
 	fn tcp_uri_round_trips_as_typed_endpoint() {
@@ -401,10 +406,10 @@ mod tests {
 		let loopback = LocalEndpoint::tcp("127.0.0.1:1".parse().unwrap());
 		let mapped = LocalEndpoint::tcp("[::ffff:127.0.0.1]:1".parse().unwrap());
 		assert!(older_gateway_refused_off_loopback(&remote, &["inference.native"]));
-		assert!(!older_gateway_refused_off_loopback(
-			&remote,
-			&["inference.native", GATEWAY_CLIENT_IDENTITY_CAPABILITY],
-		));
+		assert!(!older_gateway_refused_off_loopback(&remote, &[
+			"inference.native",
+			GATEWAY_CLIENT_IDENTITY_CAPABILITY
+		],));
 		assert!(!older_gateway_refused_off_loopback(&loopback, &["inference.native"]));
 		assert!(older_gateway_refused_off_loopback(&mapped, &["inference.native"]));
 	}

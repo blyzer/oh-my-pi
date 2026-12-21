@@ -886,7 +886,7 @@ async fn a_configured_auth_leaves_no_lasting_kind_change() {
 			account:     Some(account.clone()),
 			principal:   None,
 			valid_after: SystemTime::now(),
-			credential: Default::default(),
+			credential:  Default::default(),
 		});
 		async move { lease.await.ok().map(|lease| lease.kind()) }
 	};

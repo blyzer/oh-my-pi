@@ -5,8 +5,7 @@
 //! simple completion interface. It provides a pure-Rust alternative to
 //! external runtimes like llama.cpp or Ollama for tiny-model workloads.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[cfg(feature = "local-stt")]
 use candle_core::{Device, Result, Tensor};
@@ -28,17 +27,17 @@ use crate::local::artifact::ArtifactError;
 #[derive(Clone, Debug)]
 pub struct GGUFConfig {
 	/// Path to the verified GGUF model file.
-	pub model_path: std::path::PathBuf,
+	pub model_path:      std::path::PathBuf,
 	/// Context window size in tokens.
-	pub context_tokens: usize,
+	pub context_tokens:  usize,
 	/// Thread count for inference.
-	pub threads: usize,
+	pub threads:         usize,
 	/// Estimated resident bytes charged before loading.
-	pub resident_bytes: usize,
+	pub resident_bytes:  usize,
 	/// Admission limit.
 	pub max_concurrency: usize,
 	/// Idle-unload interval.
-	pub idle_timeout: Duration,
+	pub idle_timeout:    Duration,
 }
 
 impl GGUFConfig {
@@ -53,9 +52,9 @@ impl GGUFConfig {
 			LocalError::new(LocalErrorKind::Artifact, "GGUF model manifest missing shard")
 		})?;
 		let path = shard.spec.path.clone();
-		
+
 		let resident_bytes = shard.spec.bytes as usize;
-		
+
 		Ok(Self {
 			model_path: path,
 			context_tokens: spec.context_tokens as usize,
@@ -75,7 +74,7 @@ pub fn availability() -> AvailabilityEvidence {
 /// Lazy, serialized Candle GGUF engine.
 struct GGUFEngine {
 	#[cfg(feature = "local-stt")]
-	device: Device,
+	device:  Device,
 	#[cfg(not(feature = "local-stt"))]
 	_device: (),
 	context: Option<GgufContext>,
@@ -85,27 +84,27 @@ impl GGUFEngine {
 	/// Loads the GGUF model and prepares the context.
 	pub fn load(config: &GGUFConfig) -> LocalResult<Self> {
 		#[cfg(feature = "local-stt")]
-        let device = Device::Cpu;
-    #[cfg(not(feature = "local-stt"))]
-        let _device = ();
-		
+		let device = Device::Cpu;
+		#[cfg(not(feature = "local-stt"))]
+		let _device = ();
+
 		// Note: In a real implementation, we would use candle-gguf to load
 		// the model and prepare the context. This is a stub for now.
 		// The actual implementation would use:
 		//   let model = candle_gguf::load(&config.model_path, device)?;
 		//   let context = GgufContext::new(model, config.context_tokens)?;
-		
+
 		let context = None; // Placeholder
-		
+
 		Ok(Self {
-        #[cfg(feature = "local-stt")]
-        device,
-        #[cfg(not(feature = "local-stt"))]
-        _device: (),
-        context,
-    })
+			#[cfg(feature = "local-stt")]
+			device,
+			#[cfg(not(feature = "local-stt"))]
+			_device: (),
+			context,
+		})
 	}
-	
+
 	/// Generates tokens from the provided prompt.
 	pub fn generate(
 		&mut self,
@@ -118,11 +117,11 @@ impl GGUFEngine {
 		// 2. Execute inference to generate tokens
 		// 3. Detokenize and return the completion
 		// 4. Return errors if cancelled
-		
+
 		if cancel.is_cancelled() {
 			return Err(LocalError::cancelled());
 		}
-		
+
 		Ok(format!("<generated: {} tokens for prompt: \"{}\">", max_tokens, prompt))
 	}
 }
@@ -142,8 +141,9 @@ impl GGUFAdapter {
 		spec: &'static super::tiny_catalog::TinyModelSpec,
 		memory: Arc<MemoryPool>,
 	) -> LocalResult<Self> {
-		let config = GGUFConfig::from_spec(spec, &ArtifactStore::open("/tmp")?, &LocalCancellation::new())?;
-		
+		let config =
+			GGUFConfig::from_spec(spec, &ArtifactStore::open("/tmp")?, &LocalCancellation::new())?;
+
 		let loader_config = config.clone();
 		let runtime = LocalRuntime::new(
 			move || load_engine(&loader_config),
@@ -152,10 +152,10 @@ impl GGUFAdapter {
 			config.max_concurrency,
 			config.idle_timeout,
 		)?;
-		
+
 		Ok(Self { runtime })
 	}
-	
+
 	/// Generates tokens from the provided prompt.
 	pub fn generate(
 		&self,
@@ -165,11 +165,9 @@ impl GGUFAdapter {
 	) -> LocalResult<String> {
 		let lease = self.runtime.acquire(cancel)?;
 		let receipt = lease.receipt();
-		
-		let result = lease.with_engine(|engine| {
-			engine.generate(prompt, max_tokens, cancel)
-		})?;
-		
+
+		let result = lease.with_engine(|engine| engine.generate(prompt, max_tokens, cancel))?;
+
 		Ok(result)
 	}
 }
@@ -180,7 +178,6 @@ pub fn load_engine(config: &GGUFConfig) -> LocalResult<GGUFEngine> {
 }
 
 // We need this import for ArtifactStore
-use std::path::PathBuf;
-use std::fs;
-use std::io;
+use std::{fs, io, path::PathBuf};
+
 use crate::local::artifact::ArtifactStore;

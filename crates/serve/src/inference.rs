@@ -457,7 +457,7 @@ impl InferenceRpc {
 				session: None,
 				debug_session: None,
 				response_hooks: self.response_hooks.clone(),
-				chain:          std::sync::Arc::from([]),
+				chain: std::sync::Arc::from([]),
 			},
 		)
 	}
@@ -481,7 +481,7 @@ impl InferenceRpc {
 					.map(|session| Str::new(session.conversation.as_str())),
 				session,
 				response_hooks: self.response_hooks.clone(),
-				chain:          std::sync::Arc::from([]),
+				chain: std::sync::Arc::from([]),
 			},
 		)
 		// The invocation key rides on the call so it reaches the wire whether
@@ -773,7 +773,9 @@ impl pb::inference_server::Inference for InferenceRpc {
 		let request_id = RequestId::from(open.turn_id.as_str());
 		let chat =
 			chat_request(mem::take(&mut resolved.request_messages), params, &self.tool_registry)?;
-		if let Err(reason) = crate::gateway_tokens::admit_turn(&self.leases, lease_id.as_deref(), &params.model) {
+		if let Err(reason) =
+			crate::gateway_tokens::admit_turn(&self.leases, lease_id.as_deref(), &params.model)
+		{
 			return Err(Status::permission_denied(reason));
 		}
 		let target = self.target(&params.model, OperationKind::Chat)?;

@@ -195,7 +195,6 @@ mod tests {
 	}
 
 	fn ambient_keeps_allowlisted_names_and_drops_everything_else() {
-
 		let env = ChildEnv::ambient_from(source(&[
 			("PATH", "/usr/bin"),
 			("HOME", "/home/u"),

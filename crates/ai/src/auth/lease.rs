@@ -804,7 +804,7 @@ pub struct CredentialNeed {
 	pub valid_after: SystemTime,
 	/// Credential-kind constraint from an explicit chain entry; `Auto` keeps
 	/// ordinary source order.
-	pub credential: omp_catalog::CredentialSelection,
+	pub credential:  omp_catalog::CredentialSelection,
 }
 
 /// Failure to acquire or reject a credential without retaining source text.

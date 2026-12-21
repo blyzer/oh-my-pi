@@ -12,9 +12,9 @@ use std::{
 
 use omp_core::{IntoStr, Str, sf};
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use super::artifact::ArtifactError;
-use tokio_util::sync::CancellationToken;
 
 /// Stable local-runtime failure category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

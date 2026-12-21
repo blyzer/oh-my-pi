@@ -163,9 +163,9 @@ pub fn resolve_selector_chain(
 	let models = eligible_models(catalog, settings);
 	let mru = Default::default();
 	let mut selectors: Vec<Str> = Vec::new();
-	let role = selector.strip_prefix('@').map(|rest| {
-		rest.split_once(':').map_or(rest, |(role, _)| role)
-	});
+	let role = selector
+		.strip_prefix('@')
+		.map(|rest| rest.split_once(':').map_or(rest, |(role, _)| role));
 	if let Some(chain) = role.and_then(|role| settings.role_selector(role)) {
 		selectors.extend(
 			chain
@@ -181,14 +181,9 @@ pub fn resolve_selector_chain(
 	}
 	let mut entries: Vec<SelectedModel> = Vec::new();
 	for selector in &selectors {
-		if let Ok(selected) = select_model(
-			&models,
-			catalog.routes(),
-			catalog.aliases(),
-			&roles,
-			&mru,
-			selector.as_str(),
-		) && !entries.contains(&selected)
+		if let Ok(selected) =
+			select_model(&models, catalog.routes(), catalog.aliases(), &roles, &mru, selector.as_str())
+			&& !entries.contains(&selected)
 		{
 			entries.push(selected);
 		}

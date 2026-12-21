@@ -10,20 +10,21 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::write_scope::{WriteScope, WriteScopeDenied};
-use crate::docserver::{
-	ByteEdit, ByteRange, DocumentHead, DocumentKind, DocumentLocator, DocumentPresence, Environment,
-	Error as DocserverError, ReadBody, ReadSelection, Revision, TransactionId,
-	lsp_process::InboundDispatch,
-	lsp_registry::{LspBindingHandle, LspRegistryError},
-	position::{PositionError, TextEdit, range_to_offsets},
-	transaction::{
-		CreateMutation, DeleteMutation, DocumentMutation, DocumentTarget, ExistingDocumentPolicy,
-		FormatPolicy, MoveDestinationPrecondition, MoveMutation, MutationOperation, StalePolicy,
-		TextMutation, TextProposal, TransactionOutcome, TransactionRequest,
+use crate::{
+	docserver::{
+		ByteEdit, ByteRange, DocumentHead, DocumentKind, DocumentLocator, DocumentPresence,
+		Environment, Error as DocserverError, ReadBody, ReadSelection, Revision, TransactionId,
+		lsp_process::InboundDispatch,
+		lsp_registry::{LspBindingHandle, LspRegistryError},
+		position::{PositionError, TextEdit, range_to_offsets},
+		transaction::{
+			CreateMutation, DeleteMutation, DocumentMutation, DocumentTarget, ExistingDocumentPolicy,
+			FormatPolicy, MoveDestinationPrecondition, MoveMutation, MutationOperation, StalePolicy,
+			TextMutation, TextProposal, TransactionOutcome, TransactionRequest,
+		},
+		validate_edits,
 	},
-	validate_edits,
-
+	write_scope::{WriteScope, WriteScopeDenied},
 };
 /// Failures that can occur when lowering server-initiated `workspace/applyEdit`
 /// requests.

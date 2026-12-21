@@ -118,10 +118,10 @@ impl AdwHost for Shipper {
 			self.forge.created.lock().push(key.as_str().to_owned());
 		}
 		ready(Ok(PhaseResult {
-			accepted:    true,
-			feedback:    Str::default(),
-			verdict:     None,
-			independent: None,
+			accepted:     true,
+			feedback:     Str::default(),
+			verdict:      None,
+			independent:  None,
 			independence: None,
 		}))
 	}
@@ -136,19 +136,19 @@ impl AdwHost for Shipper {
 		ready(Ok(match self.gate {
 			Gate::None => None,
 			Gate::Accepts => Some(PhaseResult {
-				accepted:    evidence
+				accepted:     evidence
 					.iter()
 					.all(|found| found.as_str().starts_with("pr/")),
-				feedback:    Str::default(),
-				verdict:     None,
-				independent: None,
+				feedback:     Str::default(),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
-				accepted:    false,
-				feedback:    Str::new_static("the pull request has no tests"),
-				verdict:     None,
-				independent: None,
+				accepted:     false,
+				feedback:     Str::new_static("the pull request has no tests"),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			}),
 		}))

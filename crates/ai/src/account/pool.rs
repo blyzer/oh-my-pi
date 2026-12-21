@@ -1127,13 +1127,8 @@ fn eligibility(
 		let satisfied = probe.stored_kind(&record.account).is_some_and(|kind| {
 			matches!(
 				(request.credential, kind),
-				(
-					omp_catalog::CredentialSelection::OAuth,
-					StoredCredentialKind::OAuth
-				) | (
-					omp_catalog::CredentialSelection::ApiKey,
-					StoredCredentialKind::ApiKey
-				)
+				(omp_catalog::CredentialSelection::OAuth, StoredCredentialKind::OAuth)
+					| (omp_catalog::CredentialSelection::ApiKey, StoredCredentialKind::ApiKey)
 			)
 		});
 		if !satisfied {

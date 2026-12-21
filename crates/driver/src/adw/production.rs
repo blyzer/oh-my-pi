@@ -35,10 +35,10 @@ use omp_exec::{
 	ResourceRequirements, ToolchainId,
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
+use omp_ext::workspace_trust::{TrustDecision, WorkspaceTrust};
 use omp_journal::runlog::{
 	IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue,
 };
-use omp_ext::workspace_trust::{TrustDecision, WorkspaceTrust};
 use omp_session::{ComponentRegistry, Session, SessionError};
 use omp_tool_settings::ToolSettings;
 use tokio::sync::OnceCell;
@@ -415,6 +415,7 @@ impl ProductionAdwHost {
 		}
 		worst
 	}
+
 	/// Chooses the selector for one phase of `kind`.
 	///
 	/// A `Review` phase judges another phase's output, so it runs on the
@@ -520,10 +521,10 @@ impl ProductionAdwHost {
 					cause = next.source();
 				}
 				return Ok(PhaseResult {
-					accepted:    false,
-					feedback:    Str::from(text),
-					verdict:     None,
-					independent: None,
+					accepted:     false,
+					feedback:     Str::from(text),
+					verdict:      None,
+					independent:  None,
 					independence: None,
 				});
 			},
@@ -564,10 +565,10 @@ impl ProductionAdwHost {
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) if result.outcome.is_success() => {
 					return Ok(PhaseResult {
-						accepted:    true,
-						feedback:    Str::empty(),
-						verdict:     None,
-						independent: None,
+						accepted:     true,
+						feedback:     Str::empty(),
+						verdict:      None,
+						independent:  None,
 						independence: None,
 					});
 				},
@@ -577,10 +578,10 @@ impl ProductionAdwHost {
 					feedback.push_str(&String::from_utf8_lossy(&stdout));
 					feedback.push_str(&String::from_utf8_lossy(&stderr));
 					return Ok(PhaseResult {
-						accepted:    false,
-						feedback:    feedback.freeze(),
-						verdict:     None,
-						independent: None,
+						accepted:     false,
+						feedback:     feedback.freeze(),
+						verdict:      None,
+						independent:  None,
 						independence: None,
 					});
 				},
@@ -782,30 +783,30 @@ impl AdwHost for ProductionAdwHost {
 						*self.verification_observations.lock() = report.observations;
 						*self.verification_policy.lock() = report.policy;
 						Ok(PhaseResult {
-							accepted:    report.verdict == GateVerdict::Pass,
-							feedback:    sf!(
+							accepted:     report.verdict == GateVerdict::Pass,
+							feedback:     sf!(
 								"{}\nVerification journal: {}",
 								report.feedback,
 								path.display()
 							),
-							verdict:     Some(match report.verdict {
+							verdict:      Some(match report.verdict {
 								GateVerdict::Pass => Str::new_static("accept"),
 								GateVerdict::Fail => Str::new_static("reject"),
 								GateVerdict::Inconclusive => Str::new_static("reject"),
 							}),
-							independent: None,
+							independent:  None,
 							independence: None,
 						})
 					},
 					Err(_) => Ok(PhaseResult {
-						accepted:    false,
-						feedback:    sf!(
+						accepted:     false,
+						feedback:     sf!(
 							"INCONCLUSIVE: native verification did not complete; inspect the retained \
 							 session.\nVerification journal: {}",
 							path.display()
 						),
-						verdict:     Some(Str::new_static("reject")),
-						independent: None,
+						verdict:      Some(Str::new_static("reject")),
+						independent:  None,
 						independence: None,
 					}),
 				}
@@ -925,10 +926,10 @@ fn phase_prompt(
 fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 	if kind != PhaseKind::Review {
 		return PhaseResult {
-			accepted:    true,
-			feedback:    Str::empty(),
-			verdict:     None,
-			independent: None,
+			accepted:     true,
+			feedback:     Str::empty(),
+			verdict:      None,
+			independent:  None,
 			independence: None,
 		};
 	}
@@ -939,18 +940,18 @@ fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 		.is_some_and(|word| word.eq_ignore_ascii_case("accept"))
 	{
 		PhaseResult {
-			accepted:    true,
-			feedback:    Str::empty(),
-			verdict:     Some(Str::new_static("accept")),
-			independent: None,
+			accepted:     true,
+			feedback:     Str::empty(),
+			verdict:      Some(Str::new_static("accept")),
+			independent:  None,
 			independence: None,
 		}
 	} else {
 		PhaseResult {
-			accepted:    false,
-			feedback:    answer,
-			verdict:     Some(Str::new_static("reject")),
-			independent: None,
+			accepted:     false,
+			feedback:     answer,
+			verdict:      Some(Str::new_static("reject")),
+			independent:  None,
 			independence: None,
 		}
 	}
@@ -960,12 +961,12 @@ fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 fn judge_delegated(kind: PhaseKind, answer: Str) -> PhaseResult {
 	if kind != PhaseKind::Review && answer.trim().is_empty() {
 		return PhaseResult {
-			accepted:    false,
-			feedback:    Str::new_static(
+			accepted:     false,
+			feedback:     Str::new_static(
 				"The delegated executor returned no text, so the phase has no result.",
 			),
-			verdict:     None,
-			independent: None,
+			verdict:      None,
+			independent:  None,
 			independence: None,
 		};
 	}
@@ -1045,10 +1046,10 @@ fn judge_with_verification(
 				// A passing gate does not accept a Review on the reviewer's behalf.
 				GateVerdict::Pass if kind == PhaseKind::Review => judge(kind, answer),
 				GateVerdict::Pass => PhaseResult {
-					accepted:    true,
-					feedback:    Str::empty(),
-					verdict:     Some(Str::new_static("accept")),
-					independent: None,
+					accepted:     true,
+					feedback:     Str::empty(),
+					verdict:      Some(Str::new_static("accept")),
+					independent:  None,
 					independence: None,
 				},
 				GateVerdict::Fail => {
@@ -1059,10 +1060,10 @@ fn judge_with_verification(
 						.map(|c| c.id.as_str())
 						.collect();
 					PhaseResult {
-						accepted:    false,
-						feedback:    sf!("Verification failed. Failed checks: {}", failed.join(", ")),
-						verdict:     Some(Str::new_static("reject")),
-						independent: None,
+						accepted:     false,
+						feedback:     sf!("Verification failed. Failed checks: {}", failed.join(", ")),
+						verdict:      Some(Str::new_static("reject")),
+						independent:  None,
 						independence: None,
 					}
 				},
@@ -1074,13 +1075,13 @@ fn judge_with_verification(
 						.map(|c| c.id.as_str())
 						.collect();
 					PhaseResult {
-						accepted:    false,
-						feedback:    sf!(
+						accepted:     false,
+						feedback:     sf!(
 							"Verification inconclusive. Checks: {}",
 							inconclusive.join(", ")
 						),
-						verdict:     Some(Str::new_static("reject")),
-						independent: None,
+						verdict:      Some(Str::new_static("reject")),
+						independent:  None,
 						independence: None,
 					}
 				},
@@ -1090,14 +1091,14 @@ fn judge_with_verification(
 				// error itself never passes through a formatter (ADR 0035).
 				let reason = unevaluable_reason(&error);
 				PhaseResult {
-					accepted:    false,
-					feedback:    sf!(
+					accepted:     false,
+					feedback:     sf!(
 						"Verification could not be evaluated: {}. A required gate that cannot be \
 						 evaluated rejects the phase (ADR 0053 D1).",
 						reason.as_str()
 					),
-					verdict:     Some(Str::new_static("reject")),
-					independent: None,
+					verdict:      Some(Str::new_static("reject")),
+					independent:  None,
 					independence: None,
 				}
 			},
@@ -1116,23 +1117,23 @@ fn judge_with_verification(
 	if accept_on_claim {
 		// Accept on completion claim — the phase explicitly opted out of verification.
 		return PhaseResult {
-			accepted:    true,
-			feedback:    Str::empty(),
-			verdict:     Some(Str::new_static("accept")),
-			independent: None,
+			accepted:     true,
+			feedback:     Str::empty(),
+			verdict:      Some(Str::new_static("accept")),
+			independent:  None,
 			independence: None,
 		};
 	}
 
 	// Unverified-by-default: reject phases without verification evidence.
 	PhaseResult {
-		accepted:    false,
-		feedback:    Str::new_static(
+		accepted:     false,
+		feedback:     Str::new_static(
 			"Phase has no verification evidence and does not declare accept_on_claim. Unverified \
 			 phases are rejected by default (ADR 0053 O1).",
 		),
-		verdict:     Some(Str::new_static("reject")),
-		independent: None,
+		verdict:      Some(Str::new_static("reject")),
+		independent:  None,
 		independence: None,
 	}
 }
@@ -1624,10 +1625,10 @@ requires = { network = "disabled" }
 		{
 			Ok(result) => result,
 			Err(ProductionError::Execution(ExecutionError::Infrastructure { .. })) => PhaseResult {
-				accepted:    false,
-				feedback:    Str::new_static("the command's backend failed"),
-				verdict:     None,
-				independent: None,
+				accepted:     false,
+				feedback:     Str::new_static("the command's backend failed"),
+				verdict:      None,
+				independent:  None,
 				independence: None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),

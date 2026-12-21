@@ -1,4 +1,3 @@
-
 //! Utility functions for the serve crate.
 use std::time::{SystemTime, UNIX_EPOCH};
 

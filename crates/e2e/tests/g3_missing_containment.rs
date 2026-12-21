@@ -1,6 +1,7 @@
 //! G3 rows that are not proved by this file.
 //!
-//! N5 is proved in `omp-envd` (`project_daemon_env_drops_a_parent_api_key_and_keeps_the_profile`).
+//! N5 is proved in `omp-envd`
+//! (`project_daemon_env_drops_a_parent_api_key_and_keeps_the_profile`).
 //! N4's delegated reply path is proved in `omp-driver`
 //! (`remote_logs_containing_the_credential_are_redacted_before_feedback`).
 //! N7 and N8 have real tests in `p9_credential_placement.rs`.
