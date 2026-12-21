@@ -6,8 +6,9 @@
 //! a `CheckObservation` and cannot change a gate verdict.
 //!
 //! The type is in memory only in slice 2. Version it by payload name if it is
-//! ever journaled (slice 1 draft O4, `docs/research/adr0053-verification-ir-slice1-draft.md`;
-//! ADR 0053 itself has O1 to O3 only).
+//! ever journaled (slice 1 draft O4,
+//! `docs/research/adr0053-verification-ir-slice1-draft.md`; ADR 0053 itself has
+//! O1 to O3 only).
 
 use omp_core::Str;
 use omp_forge::{Check, CheckState};
@@ -16,7 +17,8 @@ use serde::{Deserialize, Serialize};
 /// Which adapter reported an item.
 ///
 /// There is no `green_loop` variant: that cache is never admitted and is not in
-/// the slice 2 type (slice 1 draft O9, `docs/research/adr0053-verification-ir-slice1-draft.md`).
+/// the slice 2 type (slice 1 draft O9,
+/// `docs/research/adr0053-verification-ir-slice1-draft.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportedSource {

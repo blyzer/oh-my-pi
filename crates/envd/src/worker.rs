@@ -4831,48 +4831,217 @@ mod tests {
 	#[test]
 	fn protocol_violations_render_their_original_text() {
 		let cases: Vec<(ExtHostError, &str)> = vec![
-		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::CommittedArgumentsOnly)), "CONTROL extension tools accept committed arguments only"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::AlreadyForwarded)), "ArgsCommitted was already forwarded"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::EffectsInvalid)), "ArgsCommitted effects are invalid"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::EffectsExceedMaximum)), "ArgsCommitted effects exceed the registered tool maximum"),
-		(ExtHostError::Protocol(ProtocolViolation::from(InvocationViolation::AlreadyTerminal)), "invocation is already terminal"),
-		(ExtHostError::Protocol(ProtocolViolation::from(InvocationViolation::StaleInvocationId)), "stale invocation id does not match extension-host handle"),
-		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::FreezeOmittedAvailability)), "CONTROL freeze omitted availability"),
-		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::RowMalformed)), "CONTROL availability row is malformed"),
-		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::NameMalformed)), "CONTROL availability name is malformed"),
-		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::RevisionMalformed)), "CONTROL availability revision is malformed"),
-		(ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::FamilyMalformed)), "CONTROL availability family is malformed"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::IdentityConfiguredTwice)), "extension host identity is configured more than once"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::OmittedAuthorityComposition)), "production extension host omitted CONTROL authority composition"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::OmittedRegistryComposition)), "production extension host omitted registry CONTROL composition"),
-		(ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::NoDefinition)), "registered tool has no definition"),
-		(ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::EffectsInvalid)), "registered tool effects are invalid"),
-		(ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::ExecutionModeInvalid)), "registered tool execution mode is invalid"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::DuplicateToolRevision)), "two extension hosts registered the same tool name and revision"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::PromptOwnerMismatch)), "prompt declaration owner differs from its authenticated CONTROL host"),
-		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::OmittedHookEvidence)), "CONTROL child omitted sealed hook registry evidence"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::IdentityEmpty)), "extension host identity and manifest entry must be nonempty"),
-		(ExtHostError::Protocol(ProtocolViolation::from(HostCompositionViolation::ProvenanceMismatch)), "extension manifest provenance does not match its authenticated host key"),
-		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::OmittedUiEvidence)), "extension host omitted sealed UI registry evidence"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ResourceViolation::GenerationExhausted)), "extension host generation is exhausted"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ResourceViolation::NoResultStore)), "oversized CONTROL result has no environment result store"),
-		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::PartsNotStrings)), "CONTROL completion parts must contain only strings"),
-		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::PartsNotArray)), "CONTROL completion parts must be an array"),
-		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::IsErrorNotBoolean)), "CONTROL completion is_error must be boolean"),
-		(ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::TerminateNotBoolean)), "CONTROL completion terminate must be boolean"),
-		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::DeclarationSetChanged)), "replacement extension host changed the sealed declaration set"),
-		(ExtHostError::Protocol(ProtocolViolation::from(SealedEvidenceViolation::OmittedRegistryEvidence)), "CONTROL child omitted sealed registry evidence"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadNotObject)), "service payload is not a JSON object"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadOmittedArgs)), "service payload omitted args"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadOmittedKwargs)), "service payload omitted kwargs"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::DeadlineExceedsHost)), "service deadline exceeds host duration"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::CallbackInvalidResult)), "service callback returned an invalid result"),
-		(ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::CallbackStaleCorrelation)), "service callback returned a stale correlation"),
-		(ExtHostError::Protocol(ProtocolViolation::from(FreezeViolation::SchemesNotArray)), "FREEZE schemes must be an array"),
-		(ExtHostError::Protocol(ProtocolViolation::from(FreezeViolation::SchemeNameNotString)), "FREEZE schemes[].name must be a string"),
-		(ExtHostError::Protocol(ProtocolViolation::ToolStreamsArgs { tool: Str::from("t") }), "extension tool t declares streams_args, but CONTROL extension hosts accept committed arguments only"),
-		(ExtHostError::Protocol(ProtocolViolation::NoPythonSite { extension: Str::from("e") }), "extension e has no authenticated Python site"),
-		(ExtHostError::Protocol(ProtocolViolation::NoDataSocket { extension: Str::from("e") }), "extension e has no scoped DATA socket"),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					ArgsCommittedViolation::CommittedArgumentsOnly,
+				)),
+				"CONTROL extension tools accept committed arguments only",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					ArgsCommittedViolation::AlreadyForwarded,
+				)),
+				"ArgsCommitted was already forwarded",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ArgsCommittedViolation::EffectsInvalid)),
+				"ArgsCommitted effects are invalid",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					ArgsCommittedViolation::EffectsExceedMaximum,
+				)),
+				"ArgsCommitted effects exceed the registered tool maximum",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(InvocationViolation::AlreadyTerminal)),
+				"invocation is already terminal",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(InvocationViolation::StaleInvocationId)),
+				"stale invocation id does not match extension-host handle",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					AvailabilityViolation::FreezeOmittedAvailability,
+				)),
+				"CONTROL freeze omitted availability",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::RowMalformed)),
+				"CONTROL availability row is malformed",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::NameMalformed)),
+				"CONTROL availability name is malformed",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					AvailabilityViolation::RevisionMalformed,
+				)),
+				"CONTROL availability revision is malformed",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(AvailabilityViolation::FamilyMalformed)),
+				"CONTROL availability family is malformed",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::IdentityConfiguredTwice,
+				)),
+				"extension host identity is configured more than once",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::OmittedAuthorityComposition,
+				)),
+				"production extension host omitted CONTROL authority composition",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::OmittedRegistryComposition,
+				)),
+				"production extension host omitted registry CONTROL composition",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(RegisteredToolViolation::NoDefinition)),
+				"registered tool has no definition",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					RegisteredToolViolation::EffectsInvalid,
+				)),
+				"registered tool effects are invalid",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					RegisteredToolViolation::ExecutionModeInvalid,
+				)),
+				"registered tool execution mode is invalid",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::DuplicateToolRevision,
+				)),
+				"two extension hosts registered the same tool name and revision",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::PromptOwnerMismatch,
+				)),
+				"prompt declaration owner differs from its authenticated CONTROL host",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					SealedEvidenceViolation::OmittedHookEvidence,
+				)),
+				"CONTROL child omitted sealed hook registry evidence",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::IdentityEmpty,
+				)),
+				"extension host identity and manifest entry must be nonempty",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					HostCompositionViolation::ProvenanceMismatch,
+				)),
+				"extension manifest provenance does not match its authenticated host key",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					SealedEvidenceViolation::OmittedUiEvidence,
+				)),
+				"extension host omitted sealed UI registry evidence",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ResourceViolation::GenerationExhausted)),
+				"extension host generation is exhausted",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ResourceViolation::NoResultStore)),
+				"oversized CONTROL result has no environment result store",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::PartsNotStrings)),
+				"CONTROL completion parts must contain only strings",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::PartsNotArray)),
+				"CONTROL completion parts must be an array",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(CompletionViolation::IsErrorNotBoolean)),
+				"CONTROL completion is_error must be boolean",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					CompletionViolation::TerminateNotBoolean,
+				)),
+				"CONTROL completion terminate must be boolean",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					SealedEvidenceViolation::DeclarationSetChanged,
+				)),
+				"replacement extension host changed the sealed declaration set",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					SealedEvidenceViolation::OmittedRegistryEvidence,
+				)),
+				"CONTROL child omitted sealed registry evidence",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadNotObject)),
+				"service payload is not a JSON object",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadOmittedArgs)),
+				"service payload omitted args",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::PayloadOmittedKwargs)),
+				"service payload omitted kwargs",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(ServiceViolation::DeadlineExceedsHost)),
+				"service deadline exceeds host duration",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					ServiceViolation::CallbackInvalidResult,
+				)),
+				"service callback returned an invalid result",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(
+					ServiceViolation::CallbackStaleCorrelation,
+				)),
+				"service callback returned a stale correlation",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(FreezeViolation::SchemesNotArray)),
+				"FREEZE schemes must be an array",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::from(FreezeViolation::SchemeNameNotString)),
+				"FREEZE schemes[].name must be a string",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::ToolStreamsArgs { tool: Str::from("t") }),
+				"extension tool t declares streams_args, but CONTROL extension hosts accept committed \
+				 arguments only",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::NoPythonSite { extension: Str::from("e") }),
+				"extension e has no authenticated Python site",
+			),
+			(
+				ExtHostError::Protocol(ProtocolViolation::NoDataSocket { extension: Str::from("e") }),
+				"extension e has no scoped DATA socket",
+			),
 		];
 		for (error, text) in cases {
 			assert_eq!(error.to_string(), format!("Python extension host protocol violation: {text}"));
