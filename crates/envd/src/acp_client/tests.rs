@@ -1552,7 +1552,10 @@ mod child_env_tests {
 	fn spy(dir: &std::path::Path) -> AcpExecutor {
 		let file = dir.join("seen.env");
 		AcpExecutor::new("sh", ["-c".to_owned(), format!("env > '{}'", file.display())])
-			.with_handshake_timeout(std::time::Duration::from_millis(500))
+			// The child exits as soon as `env` is written, so `open` returns on EOF well
+			// before this. The limit only has to outlast a stalled machine: a short one
+			// kills the child before it writes and leaves the file empty.
+			.with_handshake_timeout(std::time::Duration::from_secs(20))
 	}
 
 	#[tokio::test]
