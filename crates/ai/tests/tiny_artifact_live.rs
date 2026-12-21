@@ -25,7 +25,7 @@ use std::{
 
 use omp_ai::local::{
 	ArtifactCacheStatus, ArtifactFetchRequest, ArtifactFetcher, ArtifactStore, LocalCancellation,
-	SystemArtifactFetcher, tiny_model,
+	SystemArtifactFetcher, model,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -61,7 +61,7 @@ async fn lfm2_350m_downloads_and_verifies_against_the_catalog() {
 		"set LIVE_TINY_MODEL_TESTS=1: this test downloads ~229 MB from Hugging Face",
 	);
 
-	let spec = tiny_model(MODEL_ID).expect("lfm2-350m is in the curated catalog");
+	let spec = model(MODEL_ID).expect("lfm2-350m is in the curated catalog");
 	let manifest = spec.manifest().expect("valid curated manifest");
 	let root = tempfile::tempdir().expect("temporary artifact root");
 	let store = ArtifactStore::open(root.path()).expect("artifact store");
