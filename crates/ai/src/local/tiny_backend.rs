@@ -85,11 +85,13 @@ impl ChoreBackend for TinyChoreBackend {
 mod tests {
 	use super::*;
 	
+	/// `tiny_model_from_settings` is still a placeholder that resolves no
+	/// spec, so no GGUF adapter is built and the backend reports itself
+	/// unavailable. When the `providers.tinyModel` setting is wired (Step 2 in
+	/// the module docs), replace this with a test that configures a model.
 	#[test]
-	fn tiny_chore_backend_is_available_when_configured() {
-		// This test would verify that the backend is available when configured
-		// For now, we just check the structure
+	fn tiny_chore_backend_is_unavailable_until_a_model_is_configured() {
 		let backend = TinyChoreBackend::new();
-		assert!(backend.is_available());
+		assert!(!backend.is_available());
 	}
 }
