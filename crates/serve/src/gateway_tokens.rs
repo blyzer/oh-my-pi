@@ -43,7 +43,7 @@ pub struct LeaseMetadata {
 impl LeaseMetadata {
 	/// Check if the lease has expired.
 	pub fn is_expired(&self) -> bool {
-		(chrono::Utc::now().timestamp_millis() as u64) >= self.expires_at_ms
+		(jiff::Timestamp::now().as_millisecond() as u64) >= self.expires_at_ms
 	}
 
 	/// Check if the lease is currently active (not expired or revoked).
@@ -148,7 +148,7 @@ impl GatewayTokens {
 			return Err(TokenError::InvalidParameter { detail: ParameterFault::Ttl });
 		}
 
-		let expires_at_ms = chrono::Utc::now().timestamp_millis() as u64 + ttl.as_millis() as u64;
+		let expires_at_ms = jiff::Timestamp::now().as_millisecond() as u64 + ttl.as_millis() as u64;
 
 		// Generate a random 32-byte token
 		let secret = Self::generate_secret();
@@ -452,6 +452,41 @@ mod tests {
 		assert!(metadata.is_none());
 	}
 
+	fn lease_expiring_at(expires_at_ms: u64) -> LeaseMetadata {
+		LeaseMetadata {
+			lease_id: Str::new("lease"),
+			client_id: Str::new("client"),
+			active: true,
+			expires_at_ms,
+			providers: Vec::new(),
+			models: Vec::new(),
+			budget: None,
+			meters: BTreeMap::new(),
+		}
+	}
+	fn now_ms() -> u64 {
+		jiff::Timestamp::now().as_millisecond() as u64
+	}
+	/// A lease is expired once its deadline is at or before now, and live
+	/// before it. The one-minute margins keep the test independent of the clock
+	/// advancing between the two reads.
+	#[test]
+	fn a_lease_expires_exactly_when_its_deadline_passes() {
+		let past = lease_expiring_at(now_ms() - 60_000);
+		assert!(past.is_expired(), "a lease whose deadline passed is expired");
+		assert!(!past.is_active(), "an expired lease is not active even if never revoked");
+		let future = lease_expiring_at(now_ms() + 60_000);
+		assert!(!future.is_expired(), "a lease whose deadline is ahead is not expired");
+		assert!(future.is_active(), "an unexpired, unrevoked lease is active");
+	}
+	/// Revocation and expiry are independent reasons to refuse.
+	#[test]
+	fn a_revoked_lease_is_inactive_before_its_deadline() {
+		let mut lease = lease_expiring_at(now_ms() + 60_000);
+		lease.active = false;
+		assert!(!lease.is_expired());
+		assert!(!lease.is_active(), "a revoked lease is inactive though unexpired");
+	}
 	#[test]
 	fn ttl_expiry_refuses_without_an_explicit_revoke() {
 		let tokens = GatewayTokens::new();
