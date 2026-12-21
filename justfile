@@ -234,6 +234,16 @@ remote-seed:
 [group('remote')]
 remote-probe:
     printf 'buildbuddy remote probe ok\\n'
+# ADR 0085 LP1: does the runner hold the caller's BuildBuddy key? Prints only a SHA-256 prefix of
+# $BUILDBUDDY_API_KEY as the runner sees it, never the value. Compare it to the host's own prefix.
+# Take the host prefix with `printf '%s' "$BUILDBUDDY_API_KEY" | shasum -a 256 | cut -c1-8`, which
+# reads the variable and puts no key value in a command line (see AGENTS.md, Verification policy).
+[group('remote')]
+remote-key-probe:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "${BUILDBUDDY_API_KEY-}" ]; then echo "lp1: runner key ABSENT"; exit 0; fi
+    printf 'lp1: runner key present, length %s, sha256 prefix %s\\n' "${#BUILDBUDDY_API_KEY}" "$(printf '%s' "$BUILDBUDDY_API_KEY" | sha256sum | cut -c1-8)"
 
 # Run the Linux-valid Cargo verification set in one remote runner so the
 # runner-home Cargo target and Python cache are reused between phases. Protobuf
