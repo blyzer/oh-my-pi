@@ -875,6 +875,11 @@ waits, todos); nothing in this repository depends on a particular plugin.
 - Start only the earliest unblocked todo item.
 - Mark blockers with the exact missing prerequisite.
 - Do not claim completion from compilation alone.
+- Never put a credential's value in a command line, a `test`/`grep` argument, an
+  assignment, or any tool call: the value lands in `ps`, shell parse records and
+  the session journal. Check a key by SHA-256 prefix, or in a program that
+  reads it from its own environment, and print only the prefix, a length, or a
+  file path.
 
 ### Final report
 
