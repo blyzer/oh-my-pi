@@ -59,13 +59,20 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
    `clippy`, `lint-locked-maps`, `ci-lintx-ratchet`, `lint-editing-discipline`,
    `check-e2e-wiring` and `adr-seals`. `--local` runs them on this machine and needs no runner
    key; without it they go through `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote`.
+   `--local --remote-recipes remote-heavy` splits the run: the named recipes go to BuildBuddy and
+   the rest stay on this machine. Use it when the full workspace test run fails tests that pass
+   alone on this host (endpoint-security agents slow process-spawn tests). The runner is a
+   different environment, Linux with bubblewrap, so say which one a record came from. An unknown
+   recipe name, a missing value, or the flag without `--local` is refused before anything runs.
    Set `ATTEST_JOBS=1` on a small machine: the default runs several recipes at once, and the
    workspace test run then fails tests that pass alone.
 3. `attest-local` appends one JSON record per run to
    [`docs/attestations/omp2.jsonl`](attestations/omp2.jsonl): the commit, the recipe, the
    runner (`local` or `buildbuddy`), the verbatim `Summary [` lines, the exit code and the UTC
    time. A `buildbuddy` record also carries the invocation URL; a `local` record has none and
-   does not need one. It exits non-zero if any recipe fails or has no record.
+   does not need one. In a split run each record names its own runner, and a pass needs exit 0
+   on every recipe plus an invocation URL on the ones that ran remotely. It exits non-zero if any
+   recipe fails or has no record.
 4. Integrate into `omp2` only when every record for that commit passes. Fast-forward when
    `omp2` has not moved; otherwise merge `omp2` into the branch first, then re-run step 2 on the
    merged commit. Never rebase, force-push or amend a commit that has been attested.
