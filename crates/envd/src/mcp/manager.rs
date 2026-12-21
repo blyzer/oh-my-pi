@@ -4816,4 +4816,87 @@ mod tests {
 		assert!(!cross_origin.contains_key("x-team"), "{cross_origin:?}");
 		assert!(!cross_origin.contains_key("authorization"), "{cross_origin:?}");
 	}
+
+	fn control_identity(tier: &str, capabilities: &[&str]) -> Arc<ControlConnectionIdentity> {
+		Arc::new(ControlConnectionIdentity {
+			extension:          Str::new("acme.widgets"),
+			principal:          omp_core::Principal::new(
+				omp_core::Str::new("tester"),
+				omp_core::Str::new("Tester"),
+			),
+			artifact_digest:    Str::new("digest"),
+			layer:              Str::new("project"),
+			tier:               Str::new(tier),
+			trust:              Str::new(tier),
+			host_generation:    1,
+			session_generation: 1,
+			capabilities:       Arc::new(capabilities.iter().map(|name| Str::new(name)).collect()),
+		})
+	}
+
+	/// Resolves one declaration the way `ManagerControlMountResolver` does.
+	fn resolve_declaration(
+		declaration: Value,
+		identity: Arc<ControlConnectionIdentity>,
+	) -> Result<MountSpec, McpControlError> {
+		let config_json = Bytes::from(serde_json::to_vec(&declaration).expect("declaration json"));
+		let declaration: ControlMountDeclaration =
+			serde_json::from_value(declaration).expect("declaration shape");
+		declaration.resolve(identity, config_json)
+	}
+
+	/// ADR 0076 C2.3: a stdio server is a child the extension chooses and starts
+	/// outside the worker sandbox, so only a trusted host declares one, and it
+	/// needs `env.exec` beside `env.process` (C1.4). Remote transports keep
+	/// their own `env.net` rule.
+	#[test]
+	fn only_a_trusted_host_with_exec_and_process_declares_a_stdio_server() {
+		let stdio = json!({
+			"server": "local",
+			"transport": {"type": "stdio", "command": "node", "args": ["server.js"]},
+		});
+		let both = ["env.process", "env.exec"];
+		assert!(
+			matches!(
+				resolve_declaration(stdio.clone(), control_identity("sandboxed", &both)),
+				Err(McpControlError::DeclarationRejected)
+			),
+			"a sandboxed host must not declare a stdio server"
+		);
+		for tier in ["", "quarantined"] {
+			assert!(
+				matches!(
+					resolve_declaration(stdio.clone(), control_identity(tier, &both)),
+					Err(McpControlError::DeclarationRejected)
+				),
+				"an unparseable tier {tier:?} must fail closed"
+			);
+		}
+		assert!(
+			resolve_declaration(stdio.clone(), control_identity("trusted", &both)).is_ok(),
+			"a trusted host with both grants declares a stdio server"
+		);
+		assert!(
+			matches!(
+				resolve_declaration(stdio.clone(), control_identity("trusted", &["env.process"])),
+				Err(McpControlError::DeclarationRejected)
+			),
+			"env.process alone starts nothing: env.exec is required too"
+		);
+		assert!(
+			matches!(
+				resolve_declaration(stdio, control_identity("trusted", &["env.exec"])),
+				Err(McpControlError::DeclarationRejected)
+			),
+			"env.exec alone is not the process grant"
+		);
+		let http = json!({
+			"server": "remote",
+			"transport": {"type": "http", "url": "https://mcp.example.test/mcp"},
+		});
+		assert!(
+			resolve_declaration(http, control_identity("sandboxed", &["env.net"])).is_ok(),
+			"the tier rule is stdio-specific: a sandboxed host keeps its env.net remote"
+		);
+	}
 }
