@@ -4830,7 +4830,7 @@ mod tests {
 			trust:              Str::new(tier),
 			host_generation:    1,
 			session_generation: 1,
-			capabilities:       Arc::new(capabilities.iter().map(|name| Str::new(name)).collect()),
+			capabilities:       Arc::new(capabilities.iter().copied().map(Str::new).collect()),
 		})
 	}
 
