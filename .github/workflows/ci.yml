@@ -30,11 +30,11 @@ env:
   CI_MACOS_CONTROL_POLICY: source-bound
 
 jobs:
-  # Every job runs on a GitHub-hosted runner; the two macOS checks use their
-  # version-pinned hosted workers. The self-hosted Macs are not used: the macOS
-  # queue fallback is off (CI_MACOS_FALLBACK_ENABLED defaults to false) and
-  # lintx_ratchet, runtime_spec, remote_linux and remote_seed no longer route by
-  # CI_LINUX_MODE. Verification is attested locally (scripts/attest-local.py).
+  # Every Linux job runs on a GitHub-hosted runner: lintx_ratchet, runtime_spec,
+  # remote_linux and remote_seed no longer route by CI_LINUX_MODE. The two macOS
+  # checks use their version-pinned hosted workers and fall back to the self-hosted
+  # Macs when GitHub's macOS pool has no capacity (CI_MACOS_FALLBACK_ENABLED, on by
+  # default). Verification is also attested locally (scripts/attest-local.py).
   # `just check-ci-paths` still guards any self-hosted-capable runs-on.
   #
   # Required contexts stay declared; unrelated jobs skip instead of staying
@@ -563,7 +563,7 @@ jobs:
         if: env.MACOS_CONTROLLER == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}
+          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}
           CI_MACOS_FALLBACK_TRUST: ${{ vars.CI_MACOS_FALLBACK_TRUST || 'repository-writers' }}
           CI_MACOS_FALLBACK_LABELS: ${{ vars.CI_MACOS_FALLBACK_LABELS || '["self-hosted","macOS","ARM64"]' }}
         run: python3 .ci-control/scripts/macos_fallback_controller.py --objective rust
@@ -610,7 +610,7 @@ jobs:
         if: env.MACOS_CONTROLLER == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}
+          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}
           CI_MACOS_FALLBACK_TRUST: ${{ vars.CI_MACOS_FALLBACK_TRUST || 'repository-writers' }}
           CI_MACOS_FALLBACK_LABELS: ${{ vars.CI_MACOS_FALLBACK_LABELS || '["self-hosted","macOS","ARM64"]' }}
         run: python3 .ci-control/scripts/macos_fallback_controller.py --objective lint_macos

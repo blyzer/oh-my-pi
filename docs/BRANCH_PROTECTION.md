@@ -13,11 +13,13 @@ code; apply them once in the GitHub UI.
 | `PR labels` (`pr-labels.yml`) | `area/*`, `kind/*`, `risk/*` labels from `.github/labeler.yml`, then `size/xs` .. `size/xl` labels and one comment on `size/xl` | Informational |
 
 `Package macOS` runs only by manual dispatch. P8's macOS recording uses hosted `macos-15`.
-Every CI job runs on a GitHub-hosted runner. The self-hosted Macs are not used:
-`CI_LINUX_MODE`, `CI_LINUX_RUNNER` and `MACOS_RUNNER` no longer route any job, and the
-macOS queue fallback is off by default (`CI_MACOS_FALLBACK_ENABLED` is `false`).
-`scripts/test_hosted_runners.py` fails if a workflow routes to a self-hosted runner again.
-Verification is attested locally; see below.
+Every Linux job runs on a GitHub-hosted runner: `CI_LINUX_MODE`, `CI_LINUX_RUNNER` and
+`MACOS_RUNNER` no longer route any job, and `scripts/test_hosted_runners.py` fails if a workflow
+uses them again. The two macOS jobs run on GitHub's `macos-15` pool and fall back to the
+self-hosted Macs when that pool has no capacity (`CI_MACOS_FALLBACK_ENABLED`, on by default).
+On 2026-12-21 the worker waited 15 minutes with no hosted runner assigned (GitHub: "not
+acquired by Runner of type hosted ... capacity constraints"), which is why the two Macs stay
+registered. Verification is also attested locally; see below.
 
 The label workflow runs on `pull_request_target`, so it can label pull
 requests from forks. It checks out nothing and runs no code from the pull
@@ -207,10 +209,11 @@ Things that keep this honest:
 `Package macOS`, `PR labels` and the P8 recorder are not required and are not
 gated by `changes`.
 
-`Rust workspace and acceptance proofs` and every other job run on a GitHub-hosted runner.
-It used to run on a self-hosted Mac (`vars.MACOS_RUNNER`) for the persistent compile cache;
-that routing was removed, so a cold hosted run is slower. The research note
-`docs/research/ci-macos-runner-fallback.md` describes the old setup.
+`Rust workspace and acceptance proofs` runs on a hosted `macos-15` runner and falls back to the
+self-hosted Mac through the macOS queue fallback. It used to run on that Mac directly
+(`vars.MACOS_RUNNER`) for the persistent compile cache; that direct routing was removed, so a cold
+hosted run is slower. The research note `docs/research/ci-macos-runner-fallback.md` describes the
+fallback.
 
 Measured on the hosted runner (run 37329841934, `macos-15-arm64`): the job builds and
 links the whole workspace in about 52 minutes (against about 15 on a warm self-hosted
