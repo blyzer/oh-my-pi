@@ -1,3 +1,4 @@
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -40,7 +41,14 @@ class CheckE2eWiring(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         (self.tmp / "scripts").mkdir()
-        shutil.copy(ROOT / "scripts/check-e2e-wiring.py", self.tmp / "scripts/check-e2e-wiring.py")
+        copied = self.tmp / "scripts/check-e2e-wiring.py"
+        shutil.copy(ROOT / "scripts/check-e2e-wiring.py", copied)
+        # The fixture tree has only alpha, beta and gamma, so the repo's own EXEMPT entries
+        # would be dangling here. Start from none; the exemption rules have their own tests.
+        source = copied.read_text()
+        start = source.index("EXEMPT: dict[str, str] = {")
+        end = source.index("\n}\n", start) + 3
+        copied.write_text(source[:start] + "EXEMPT: dict[str, str] = {}" + source[end:])
         tests = self.tmp / "crates/e2e/tests"
         tests.mkdir(parents=True)
         for name in ("alpha", "beta", "gamma"):
@@ -65,6 +73,37 @@ class CheckE2eWiring(unittest.TestCase):
         text = path.read_text()
         self.assertEqual(text.count(old), 1, old)
         path.write_text(text.replace(old, new))
+
+    def check_with_exempt(self, exempt):
+        spec = importlib.util.spec_from_file_location("e2e_wiring_under_test", ROOT / "scripts/check-e2e-wiring.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.EXEMPT = exempt
+        return module.check(self.tmp)
+
+    def test_an_exempt_proof_need_not_be_wired(self):
+        self.edit("justfile", "        --test gamma\n", "")
+        self.edit("scripts/ci-macos-objective.sh", "--test gamma", "")
+        self.assertEqual(self.check_with_exempt({"gamma": "placeholder, no runnable proof"}), [])
+
+    def test_the_same_unwired_proof_is_refused_without_the_exemption(self):
+        self.edit("justfile", "        --test gamma\n", "")
+        self.edit("scripts/ci-macos-objective.sh", "--test gamma", "")
+        self.assertTrue(any("gamma" in p for p in self.check_with_exempt({})))
+
+    def test_an_exemption_with_no_reason_is_refused(self):
+        problems = self.check_with_exempt({"alpha": "   "})
+        self.assertTrue(any("needs a reason" in p for p in problems), problems)
+
+    def test_an_exemption_naming_no_test_target_is_refused(self):
+        problems = self.check_with_exempt({"no_such_proof": "stale entry"})
+        self.assertTrue(any("names no test target" in p for p in problems), problems)
+
+    def test_the_repos_own_exemptions_name_real_targets_with_reasons(self):
+        spec = importlib.util.spec_from_file_location("e2e_wiring_real", ROOT / "scripts/check-e2e-wiring.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.check(ROOT), [])
 
     def test_a_fully_wired_tree_passes(self):
         code, out = self.run_check()
