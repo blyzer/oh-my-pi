@@ -1537,6 +1537,15 @@ mod child_env_tests {
 	async fn child_environment(executor: AcpExecutor, dir: &std::path::Path) -> String {
 		let file = dir.join("seen.env");
 		let _ = executor.open(&request(dir)).await;
+		// `open` returns when the handshake times out, which can be before the
+		// child's `env > file` has landed on a busy machine. Wait for the file
+		// to hold output instead of reading it once.
+		for _ in 0..200 {
+			match fs::read_to_string(&file) {
+				Ok(seen) if !seen.is_empty() => return seen,
+				_ => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+			}
+		}
 		fs::read_to_string(&file).unwrap_or_default()
 	}
 
