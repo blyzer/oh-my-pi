@@ -23,21 +23,21 @@ use serde::Deserialize;
 #[derive(Clone, Debug)]
 pub struct LeaseMetadata {
 	/// Lease identifier, key for lookups.
-	pub lease_id: Str,
+	pub lease_id:      Str,
 	/// Client identifier, used for metering.
-	pub client_id: Str,
+	pub client_id:     Str,
 	/// Whether the lease is currently active (not revoked).
-	pub active: bool,
+	pub active:        bool,
 	/// Expiration time in milliseconds since UNIX_EPOCH.
 	pub expires_at_ms: u64,
 	/// Provider identifiers the client may name. Empty allows all.
-	pub providers: Vec<String>,
+	pub providers:     Vec<String>,
 	/// Model identifiers the client may name. Empty allows all.
-	pub models: Vec<String>,
+	pub models:        Vec<String>,
 	/// Execution budget in credits. None means no budget.
-	pub budget: Option<u64>,
+	pub budget:        Option<u64>,
 	/// Total meters credited so far for this client.
-	pub meters: BTreeMap<String, u64>,
+	pub meters:        BTreeMap<String, u64>,
 }
 
 impl LeaseMetadata {
@@ -54,13 +54,15 @@ impl LeaseMetadata {
 	/// Check if the lease admits a specific provider.
 	pub fn admits_provider(&self, provider: &ProviderId) -> bool {
 		self.providers.is_empty()
-			|| self.providers.iter().any(|p| p.as_str() == provider.as_str())
+			|| self
+				.providers
+				.iter()
+				.any(|p| p.as_str() == provider.as_str())
 	}
 
 	/// Check if the lease admits a specific model.
 	pub fn admits_model(&self, model: &str) -> bool {
-		self.models.is_empty()
-			|| self.models.iter().any(|m| m.as_str() == model)
+		self.models.is_empty() || self.models.iter().any(|m| m.as_str() == model)
 	}
 
 	/// Consume one credit when a ceiling is set.
@@ -73,7 +75,7 @@ impl LeaseMetadata {
 			Some(budget) if *budget > 0 => {
 				*budget -= 1;
 				true
-			}
+			},
 			Some(_) => false,
 		}
 	}
@@ -99,7 +101,7 @@ pub type TokenDigest = [u8; 32];
 /// the implementation stores only the digest; workers receive the secret
 /// once and never again.
 pub struct GatewayTokens {
-	leases: RwLock<BTreeMap<String, (TokenDigest, LeaseMetadata)>>,
+	leases:  RwLock<BTreeMap<String, (TokenDigest, LeaseMetadata)>>,
 	/// Set to true when the lease is revoked, so an open turn can stop.
 	cancels: RwLock<BTreeMap<String, tokio::sync::watch::Sender<bool>>>,
 }
@@ -107,10 +109,7 @@ pub struct GatewayTokens {
 impl GatewayTokens {
 	/// Create an empty gateway token manager.
 	pub fn new() -> Self {
-		Self {
-			leases: RwLock::new(BTreeMap::new()),
-			cancels: RwLock::new(BTreeMap::new()),
-		}
+		Self { leases: RwLock::new(BTreeMap::new()), cancels: RwLock::new(BTreeMap::new()) }
 	}
 
 	/// Issue a new token for a lease.
@@ -256,7 +255,11 @@ impl GatewayTokens {
 	///
 	/// Returns 0 if the client or unit is not found.
 	pub fn meter(&self, lease_id: &str, unit: &str) -> u64 {
-		self.leases.read().get(lease_id).map_or(0, |m| m.1.meter_for(unit))
+		self
+			.leases
+			.read()
+			.get(lease_id)
+			.map_or(0, |m| m.1.meter_for(unit))
 	}
 
 	/// Record that a client has made a turn.
@@ -312,7 +315,11 @@ impl GatewayTokens {
 
 	/// Check if a client has exhausted its budget.
 	pub fn budget_exhausted(&self, lease_id: &str) -> bool {
-		self.leases.read().get(lease_id).map_or(true, |m| m.1.budget.map_or(false, |b| b == 0))
+		self
+			.leases
+			.read()
+			.get(lease_id)
+			.map_or(true, |m| m.1.budget.map_or(false, |b| b == 0))
 	}
 
 	/// Get the remaining budget for a client.
@@ -322,7 +329,13 @@ impl GatewayTokens {
 
 	/// List all active leases.
 	pub fn active_leases(&self) -> Vec<LeaseMetadata> {
-		self.leases.read().values().filter(|(_, m)| m.is_active()).map(|(_, m)| m.clone()).collect()
+		self
+			.leases
+			.read()
+			.values()
+			.filter(|(_, m)| m.is_active())
+			.map(|(_, m)| m.clone())
+			.collect()
 	}
 
 	/// Get the total number of leases.
@@ -357,13 +370,16 @@ impl GatewayTokens {
 	}
 }
 
-
 /// Admit one new turn for a leased client before any provider call.
 ///
 /// No lease id means the caller is not on a gateway lease (owner socket or
 /// legacy token) and is not charged. A present lease must admit the model and
 /// still have budget. A missing or revoked lease is a refusal.
-pub fn admit_turn(tokens: &GatewayTokens, lease_id: Option<&str>, model: &str) -> Result<(), &'static str> {
+pub fn admit_turn(
+	tokens: &GatewayTokens,
+	lease_id: Option<&str>,
+	model: &str,
+) -> Result<(), &'static str> {
 	let Some(lease_id) = lease_id.filter(|id| !id.is_empty()) else {
 		return Ok(());
 	};
@@ -408,14 +424,7 @@ mod tests {
 	fn issue_returns_the_secret_once_and_stores_only_its_digest() {
 		let tokens = GatewayTokens::new();
 		let secret = tokens
-			.issue(
-				"lease-1",
-				"client-1",
-				Vec::new(),
-				Vec::new(),
-				Some(100),
-				Duration::from_secs(300),
-			)
+			.issue("lease-1", "client-1", Vec::new(), Vec::new(), Some(100), Duration::from_secs(300))
 			.unwrap();
 		assert!(!secret.expose_secret().is_empty());
 
@@ -430,14 +439,7 @@ mod tests {
 	fn revoke_by_lease_id_refuses_the_next_call() {
 		let tokens = GatewayTokens::new();
 		let secret = tokens
-			.issue(
-				"lease-1",
-				"client-1",
-				Vec::new(),
-				Vec::new(),
-				Some(100),
-				Duration::from_secs(300),
-			)
+			.issue("lease-1", "client-1", Vec::new(), Vec::new(), Some(100), Duration::from_secs(300))
 			.unwrap();
 
 		let digest = GatewayTokens::digest(secret.expose_secret());
@@ -491,14 +493,7 @@ mod tests {
 	fn ttl_expiry_refuses_without_an_explicit_revoke() {
 		let tokens = GatewayTokens::new();
 		tokens
-			.issue(
-				"lease-1",
-				"client-1",
-				Vec::new(),
-				Vec::new(),
-				Some(100),
-				Duration::from_secs(70),
-			)
+			.issue("lease-1", "client-1", Vec::new(), Vec::new(), Some(100), Duration::from_secs(70))
 			.unwrap();
 
 		// Wait for expiration
@@ -530,7 +525,6 @@ mod tests {
 	}
 
 	#[test]
-
 	#[test]
 	fn budget_exhaustion_refuses_new_turns_and_names_the_client() {
 		let tokens = GatewayTokens::new();
@@ -557,19 +551,24 @@ mod tests {
 		assert_eq!(tokens.meter("lease-open", "turns"), 1);
 	}
 
-
 	#[test]
 	fn revoked_lease_cancels_on_the_next_heartbeat_check() {
 		let tokens = GatewayTokens::new();
 		tokens
-			.issue("lease-1", "worker-9", vec![], vec!["claude".into()], Some(2), Duration::from_secs(60))
+			.issue(
+				"lease-1",
+				"worker-9",
+				vec![],
+				vec!["claude".into()],
+				Some(2),
+				Duration::from_secs(60),
+			)
 			.unwrap();
 		assert!(!tokens.lease_cancelled("lease-1"));
 		tokens.revoke("lease-1");
 		assert!(tokens.lease_cancelled("lease-1"));
 		assert!(tokens.lease_cancelled("missing"));
 	}
-
 
 	#[test]
 	fn revoke_signals_an_open_stream() {
@@ -588,26 +587,32 @@ mod tests {
 		let tokens = GatewayTokens::new();
 		assert!(admit_turn(&tokens, None, "claude").is_ok());
 		tokens
-			.issue("lease-1", "worker-9", vec![], vec!["claude".into()], Some(1), Duration::from_secs(60))
+			.issue(
+				"lease-1",
+				"worker-9",
+				vec![],
+				vec!["claude".into()],
+				Some(1),
+				Duration::from_secs(60),
+			)
 			.unwrap();
-		assert_eq!(admit_turn(&tokens, Some("lease-1"), "gpt").unwrap_err(), "model is not admitted by this lease");
+		assert_eq!(
+			admit_turn(&tokens, Some("lease-1"), "gpt").unwrap_err(),
+			"model is not admitted by this lease"
+		);
 		assert_eq!(tokens.meter("lease-1", "turns"), 0);
 		assert!(admit_turn(&tokens, Some("lease-1"), "claude").is_ok());
-		assert_eq!(admit_turn(&tokens, Some("lease-1"), "claude").unwrap_err(), "lease budget is exhausted");
+		assert_eq!(
+			admit_turn(&tokens, Some("lease-1"), "claude").unwrap_err(),
+			"lease budget is exhausted"
+		);
 		assert_eq!(tokens.metadata("lease-1").unwrap().client_id.as_str(), "worker-9");
 	}
 	#[test]
 	fn meter_is_keyed_by_client_id() {
 		let tokens = GatewayTokens::new();
 		tokens
-			.issue(
-				"lease-1",
-				"client-1",
-				Vec::new(),
-				Vec::new(),
-				Some(10),
-				Duration::from_secs(300),
-			)
+			.issue("lease-1", "client-1", Vec::new(), Vec::new(), Some(10), Duration::from_secs(300))
 			.unwrap();
 
 		tokens.charge_and_meter("lease-1");
