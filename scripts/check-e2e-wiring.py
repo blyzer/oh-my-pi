@@ -34,7 +34,12 @@ CI_SOURCES = (Path(".github/workflows/ci.yml"), Path("scripts/ci-macos-objective
 ENTRY_RECIPE = "e2e"
 
 # Proof name -> why it is not required in `just e2e` and CI.
-EXEMPT: dict[str, str] = {}
+EXEMPT: dict[str, str] = {
+    "g3_missing_containment": (
+        "placeholder: one empty #[ignore]d test; LP1 to LP4 need a BuildBuddy runner key. "
+        "Remove this entry when those rows gain a runnable proof."
+    ),
+}
 
 TEST_ARG = re.compile(r"--test[ =]+([A-Za-z0-9_]+)")
 RECIPE_HEADER = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_-]*)(?:\s+[^:=#]*?)?\s*:(?!=)\s*(.*)$")
