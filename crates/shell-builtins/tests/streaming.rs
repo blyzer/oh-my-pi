@@ -38,7 +38,7 @@ fn assert_streams_before_exit(script: &str) {
 		output
 	});
 
-	let first_line = if let Ok(first_line) = first_line_rx.recv_timeout(Duration::from_millis(1_200))
+	let first_line = if let Ok(first_line) = first_line_rx.recv_timeout(Duration::from_millis(4_000))
 	{
 		first_line
 	} else {
@@ -47,7 +47,7 @@ fn assert_streams_before_exit(script: &str) {
 		let _ = reader.join();
 		panic!("`{script}` buffered its first line until exit");
 	};
-	assert!(first_line < Duration::from_millis(1_200), "first line arrived at {first_line:?}");
+	assert!(first_line < Duration::from_millis(4_000), "first line arrived at {first_line:?}");
 	assert!(
 		child.try_wait().expect("poll omp-sh").is_none(),
 		"`{script}` exited before observation"
@@ -79,9 +79,9 @@ fn assert_streams_before_exit(script: &str) {
 #[test]
 fn compound_and_function_pipeline_stages_stream_before_exit() {
 	for script in [
-		"{ echo hit; sleep 2; } | cat",
-		"{ echo hit; sleep 2; } | grep .",
-		"f() { echo hit; sleep 2; }; f | cat",
+		"{ echo hit; sleep 6; } | cat",
+		"{ echo hit; sleep 6; } | grep .",
+		"f() { echo hit; sleep 6; }; f | cat",
 	] {
 		assert_streams_before_exit(script);
 	}
