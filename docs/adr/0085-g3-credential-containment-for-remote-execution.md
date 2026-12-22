@@ -143,6 +143,7 @@ Relayed by the agent from an owner form, not quoted. The owner accepted this ADR
 3. **Q3. The envd daemon spawn** (`crates/envd/src/lib.rs:2496`). Closed now as a G3 condition, with the extension-worker allowlist (N5). It is not an accepted residual. 0047's "Fixed 2026-12-07" bullet still records the spawn as open until N5 lands.
 4. **Q4. Rotation.** An operator rule: a key lives at most 90 days, and is rotated after any trial or exposure. Code enforces none of it.
 5. **Q5. Live probes.** LP1 to LP4 are authorised as one run, with the other pending live proofs, under the 2026-12-07 authorisation, with a spend cap of USD 5 and a key created for the run and deleted after.
+   - **Amended 2026-12-22 (owner, relayed in chat, not quoted):** LP1 and LP3 may use the existing BuildBuddy key. It is a free OSS key and the owner states it holds no private data on the BuildBuddy servers. No new key is created for LP1 or LP3. LP4 deletes the key at the provider, so it still needs its own decision and stays deferred (owner, 2026-12-16). Q4 still applies: the 2026-12-21 LP3 run found this key in 55 nested subagent journals, which Q4 counts as an exposure, so rotating it is the owner's call and is not done here.
 
 ## Implementation gate
 
