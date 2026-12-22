@@ -3225,6 +3225,112 @@ mod tests {
 		drop(seen);
 		child.terminate().await;
 	}
+	/// The production `bash` tool, over a real `ShellExecHost`, in place of the
+	/// amendment probe: a real Seatbelt denial raised by a bridged `bash` must
+	/// prompt the invoking connection's relay, and the route bound on the host
+	/// must stay silent. The probe tests above check the task-locals a bridged
+	/// call carries; this one checks that the production shell honours them.
+	#[cfg(target_os = "macos")]
+	#[tokio::test]
+	async fn cell_nested_bash_denial_prompts_the_invoking_connections_relay() {
+		use omp_tool::{Claims, Precedence, Presentation, Registry};
+		use omp_tools::shell::ShellPromptSnapshot;
+		if !omp_sandbox::backend_status(omp_sandbox::Backend::Seatbelt).is_available() {
+			return;
+		}
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let root = tempfile::tempdir().expect("workspace");
+		let upstream = crate::loopback_upstream::LoopbackUpstream::serve();
+		let exec = crate::exec::ExecHost::new();
+		let (route, route_inbox) =
+			omp_contract::ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+		exec.bind_sandbox_approval_route(Some(route));
+		let root_uri = url::Url::from_directory_path(root.path())
+			.expect("workspace URI")
+			.to_string();
+		let shell_host = crate::tool_shell::ShellExecHost::new(
+			exec,
+			crate::blobs::BlobHost::open(root.path().join(".omp-test-blobs")).expect("blob host"),
+			Str::from(root_uri),
+			Arc::new(omp_tools::read::resolver::ResolverTable::default()),
+			crate::exec_settings::ShellSettings::default(),
+			&crate::exec_settings::SandboxSettings {
+				mode: crate::exec_settings::ExecSandboxMode::WorkspaceWrite,
+				allow_localhost: true,
+				..crate::exec_settings::SandboxSettings::default()
+			},
+		);
+		let snapshot = ShellPromptSnapshot {
+			sibling_tools:       Arc::from([]),
+			platform:            sf!("macos"),
+			command_prefix:      false,
+			embedded_builtins:   false,
+			devices:             false,
+			interceptor_enabled: false,
+			interceptor_rules:   Arc::from([]),
+		};
+		let mut registry = Registry::new();
+		registry
+			.register(
+				omp_tools::shell::shell_with_snapshot_and_timeout_bounds(
+					shell_host,
+					omp_tools::shell::TimeoutBounds::default(),
+					&snapshot,
+				),
+				Presentation::Slot,
+				Claims { precedence: Precedence::CORE, claimant: sf!("omp/core"), replaces: None },
+			)
+			.expect("register the production bash tool");
+		let host = Arc::new(SessionBridgeHost::new());
+		host
+			.bind_registry(Arc::new(registry))
+			.expect("bind bridge registry");
+		let session = Bytes::from_static(b"external-runner-real-bash");
+		let mut child = EvalChild::spawn(
+			Path::new("unused-for-external-python"),
+			&interpreter,
+			&session,
+			&cwd,
+			Arc::clone(&host),
+			"1s".parse().expect("interrupt grace"),
+			None,
+		)
+		.await
+		.expect("launch selected interpreter");
+		let (frames_tx, frames) = flume::unbounded();
+		let approvals = crate::approval_relay::ConnectionApprovals::new(frames_tx);
+		let (events, _received) = flume::unbounded();
+		let reset = AtomicBool::new(false);
+		let code = format!("print(tool.bash(command={:?}))", upstream.fetch());
+		let cell = crate::tools::with_invocation_approvals(
+			Some(approvals.owned(INVOKING_REQUEST)),
+			child.run_cell(
+				Bytes::from_static(b"external-runner-real-bash:cell-1"),
+				RunRequest {
+					code:    Str::from(code),
+					timeout: Some(Duration::from_secs(60)),
+					reset:   false,
+					runtime: runtime_snapshot(cwd.clone()),
+				},
+				CancellationToken::new(),
+				&events,
+				"owner",
+				&session,
+				host,
+				&reset,
+				None,
+				true,
+			),
+		);
+		let (disposition, ()) = tokio::join!(cell, answer_relayed_prompt(&approvals, &frames));
+		assert!(matches!(disposition, RunCellDisposition::Keep));
+		assert!(
+			route_inbox.try_recv().is_err(),
+			"the host route was asked about a denial the invoking connection owns"
+		);
+		child.terminate().await;
+	}
 
 	struct OverlapParent {
 		cwd:       PathBuf,
