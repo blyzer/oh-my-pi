@@ -2521,8 +2521,12 @@ async fn spawn_project_daemon_with(
 	// It gets the extension-worker allowlist, plus the active profile so a
 	// `--profile` session can join the daemon it spawned.
 	let profile = omp_core::dirs::active_profile().ok().flatten();
-	crate::child_env::ChildEnv::project_daemon_env_from(std::env::vars_os(), profile.as_deref())
-		.apply_tokio(&mut command);
+	crate::child_env::ChildEnv::project_daemon_env_from(
+		std::env::vars_os(),
+		profile.as_deref(),
+		crate::child_env::ProjectDaemonDirectories::resolve().as_ref(),
+	)
+	.apply_tokio(&mut command);
 	command
 		.stdin(Stdio::null())
 		.stdout(log)

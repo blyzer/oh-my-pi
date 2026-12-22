@@ -13,6 +13,7 @@ use std::{
 	collections::BTreeMap,
 	env,
 	ffi::{OsStr, OsString},
+	path::PathBuf,
 	process::Command,
 };
 
@@ -43,6 +44,34 @@ const AMBIENT_NAMES: &[&str] = &[
 	"APPDATA",
 	"LOCALAPPDATA",
 ];
+/// Directory roots a project daemon inherits from its spawning session.
+///
+/// They are paths, not secrets: the daemon derives its protected write paths
+/// from them, and its sandbox policy digest covers those paths, so a daemon
+/// that resolved other directories than its session could never be joined.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProjectDaemonDirectories {
+	pub(crate) config: PathBuf,
+	pub(crate) data:   PathBuf,
+	pub(crate) state:  PathBuf,
+	pub(crate) cache:  PathBuf,
+}
+impl ProjectDaemonDirectories {
+	/// The roots this process resolves, which a daemon it spawns must share.
+	///
+	/// `None` without a home directory: the process then cannot name the
+	/// defaults, and the daemon is left to resolve its own.
+	pub(crate) fn resolve() -> Option<Self> {
+		let home = omp_core::dirs::home_dir()?;
+		let native = omp_core::dirs::native_directories(&home);
+		Some(Self {
+			config: omp_core::dirs::config_dir(&home),
+			data:   native.data,
+			state:  native.state,
+			cache:  native.cache,
+		})
+	}
+}
 
 /// Whether `name` looks like a secret by its name alone.
 #[must_use]
@@ -150,8 +179,23 @@ impl ChildEnv {
 	pub(crate) fn project_daemon_env_from(
 		source: impl IntoIterator<Item = (OsString, OsString)>,
 		profile: Option<&str>,
+		directories: Option<&ProjectDaemonDirectories>,
 	) -> Self {
 		let env = Self::ambient_from(source);
+		// The daemon derives the protected write paths its sandbox policy digests
+		// from these roots. They are set to the session's own resolved roots, not
+		// copied from whichever variables the session happened to use (`OMP_*` or
+		// `XDG_*`), so the daemon and the session agree however the session got
+		// there and no `XDG_*` name reaches the daemon. Without them the daemon
+		// resolves its own, as it always did.
+		let env = match directories {
+			Some(directories) => env
+				.with_set("OMP_CONFIG_DIR", &directories.config)
+				.with_set("OMP_DATA_DIR", &directories.data)
+				.with_set("OMP_STATE_DIR", &directories.state)
+				.with_set("OMP_CACHE_DIR", &directories.cache),
+			None => env,
+		};
 		match profile {
 			Some(profile) => env.with_set("OMP_PROFILE", profile),
 			None => env,
@@ -188,12 +232,95 @@ mod tests {
 			("OPENAI_API_KEY", "sk-live"),
 			("OMP_PROFILE", "parent-should-not-leak"),
 		]);
-		let env = ChildEnv::project_daemon_env_from(source, Some("agent"));
+		let env = ChildEnv::project_daemon_env_from(source, Some("agent"), None);
 		assert!(env.contains(OsStr::new("PATH")));
 		assert!(!env.contains(OsStr::new("OPENAI_API_KEY")));
 		assert!(env.contains(OsStr::new("OMP_PROFILE")));
 	}
+	/// The daemon digests protected write paths derived from these roots into
+	/// its sandbox policy, so a session that relocated them can only join a
+	/// daemon that resolves the same ones.
+	#[test]
+	fn project_daemon_env_sets_the_resolved_directory_roots_with_their_exact_values() {
+		let directories = ProjectDaemonDirectories {
+			config: PathBuf::from("/work/config"),
+			data:   PathBuf::from("/work/data"),
+			state:  PathBuf::from("/work/state"),
+			cache:  PathBuf::from("/work/cache"),
+		};
+		let env = ChildEnv::project_daemon_env_from(
+			source(&[("PATH", "/usr/bin")]),
+			None,
+			Some(&directories),
+		);
+		let value = |name: &str| {
+			env.iter()
+				.find(|(key, _)| *key == OsStr::new(name))
+				.map(|(_, value)| value.to_owned())
+		};
+		assert_eq!(value("OMP_CONFIG_DIR"), Some(OsString::from("/work/config")));
+		assert_eq!(value("OMP_DATA_DIR"), Some(OsString::from("/work/data")));
+		assert_eq!(value("OMP_STATE_DIR"), Some(OsString::from("/work/state")));
+		assert_eq!(value("OMP_CACHE_DIR"), Some(OsString::from("/work/cache")));
+	}
+	/// Forwarding directories must not widen the daemon's environment beyond
+	/// them: every other OMP variable and every secret-looking name stays out.
+	#[test]
+	fn project_daemon_env_adds_only_the_four_directory_roots_and_no_secret_or_xdg_name() {
+		let directories = ProjectDaemonDirectories {
+			config: PathBuf::from("/work/config"),
+			data:   PathBuf::from("/work/data"),
+			state:  PathBuf::from("/work/state"),
+			cache:  PathBuf::from("/work/cache"),
+		};
+		let env = ChildEnv::project_daemon_env_from(
+			source(&[
+				("PATH", "/usr/bin"),
+				("XDG_DATA_HOME", "/xdg/data"),
+				("XDG_STATE_HOME", "/xdg/state"),
+				("XDG_CACHE_HOME", "/xdg/cache"),
+				("OMP_TUI_DEBUG", "/tmp/debug.sock"),
+				("OMP_LOG", "trace"),
+				("OMP_DATA_DIR_TOKEN", "leak"),
+				("OPENAI_API_KEY", "sk-live"),
+				("GITHUB_TOKEN", "ghp"),
+			]),
+			None,
+			Some(&directories),
+		);
+		for kept in ["PATH", "OMP_CONFIG_DIR", "OMP_DATA_DIR", "OMP_STATE_DIR", "OMP_CACHE_DIR"] {
+			assert!(env.contains(OsStr::new(kept)), "{kept} is dropped");
+		}
+		for dropped in [
+			"XDG_DATA_HOME",
+			"XDG_STATE_HOME",
+			"XDG_CACHE_HOME",
+			"OMP_TUI_DEBUG",
+			"OMP_LOG",
+			"OMP_DATA_DIR_TOKEN",
+			"OPENAI_API_KEY",
+			"GITHUB_TOKEN",
+		] {
+			assert!(!env.contains(OsStr::new(dropped)), "{dropped} reaches the daemon");
+		}
+	}
+	/// An unset directory root stays unset, so the daemon keeps resolving its
+	/// own default exactly as before.
+	#[test]
+	fn project_daemon_env_pins_no_directory_root_when_the_session_has_none_to_name() {
+		// A parent's own relocated roots are not copied either: without resolved
+		// roots the daemon resolves its defaults exactly as it did before.
+		let env = ChildEnv::project_daemon_env_from(
+			source(&[("PATH", "/usr/bin"), ("OMP_DATA_DIR", "/work/data")]),
+			None,
+			None,
+		);
+		for name in ["OMP_CONFIG_DIR", "OMP_DATA_DIR", "OMP_STATE_DIR", "OMP_CACHE_DIR"] {
+			assert!(!env.contains(OsStr::new(name)), "{name} appeared from nowhere");
+		}
+	}
 
+	#[test]
 	fn ambient_keeps_allowlisted_names_and_drops_everything_else() {
 		let env = ChildEnv::ambient_from(source(&[
 			("PATH", "/usr/bin"),
