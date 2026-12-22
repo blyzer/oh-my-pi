@@ -244,7 +244,7 @@ remote-key-probe:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -z "${BUILDBUDDY_API_KEY-}" ]; then echo "lp1: runner key ABSENT"; exit 0; fi
-    printf 'lp1: runner key present, length %s, sha256 prefix %s\\n' "${#BUILDBUDDY_API_KEY}" "$(printf '%s' "$BUILDBUDDY_API_KEY" | sha256sum | cut -c1-8)"
+    printf 'lp1: runner key present, length %s, sha256 prefix %s\n' "${#BUILDBUDDY_API_KEY}" "$(printf '%s' "$BUILDBUDDY_API_KEY" | sha256sum | cut -c1-8)"
 
 # Run the Linux-valid Cargo verification set in one remote runner so the
 # runner-home Cargo target and Python cache are reused between phases. Protobuf
