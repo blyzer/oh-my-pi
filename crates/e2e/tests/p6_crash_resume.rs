@@ -427,7 +427,12 @@ async fn project_daemon(
 			},
 			owners => problem = format!("owner sockets for this project: {owners:?}"),
 		}
-		assert!(Instant::now() < deadline, "the chat's project daemon never listened: {problem}");
+		assert!(
+			Instant::now() < deadline,
+			"the chat's project daemon never listened: {problem}\nchat's own account of why it did \
+			 not join one:\n{}",
+			fallback_reason(home)
+		);
 		time::sleep(Duration::from_millis(20)).await;
 	};
 	let pid = u32::try_from(pid).expect("positive daemon PID");
@@ -461,6 +466,35 @@ async fn wait_for_daemon_exit(daemons: &[ProcessIdentity]) {
 			 {remaining:?}"
 		);
 		time::sleep(Duration::from_millis(50)).await;
+	}
+}
+/// Why the chat did not join a project daemon, in the chat's own words.
+///
+/// A chat that cannot spawn or attach to its project daemon runs an embedded
+/// environment and records `project daemon unavailable (<cause>)` in its log
+/// under `<home>/state/logs`; nothing is painted. Without this, a failed
+/// owner-socket wait names no cause. Says so when no such line exists, so
+/// "no line" is never read as "no fallback".
+fn fallback_reason(home: &Path) -> String {
+	const FALLBACK: &str = "project daemon unavailable";
+	let directory = home.join("state").join("logs");
+	let Ok(entries) = fs::read_dir(&directory) else {
+		return format!("(no chat log directory at {})", directory.display());
+	};
+	let lines = entries
+		.filter_map(|entry| fs::read_to_string(entry.ok()?.path()).ok())
+		.flat_map(|text| {
+			text
+				.lines()
+				.filter(|line| line.contains(FALLBACK))
+				.map(str::to_owned)
+				.collect::<Vec<_>>()
+		})
+		.collect::<Vec<_>>();
+	if lines.is_empty() {
+		format!("(no `{FALLBACK}` line in the chat logs under {})", directory.display())
+	} else {
+		lines.join("\n")
 	}
 }
 
