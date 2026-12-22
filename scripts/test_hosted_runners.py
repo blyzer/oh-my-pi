@@ -103,7 +103,7 @@ class HostedRunnerPolicy(unittest.TestCase):
         job = worker['jobs']['native']
         labels = '\'["self-hosted","macOS","ARM64"]\''
         self.assertEqual(job['runs-on'], "${{ inputs.pool == 'self-hosted' && fromJSON(vars.CI_MACOS_FALLBACK_LABELS || " + labels + ") || 'macos-15' }}")
-        self.assertEqual(job['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}")
+        self.assertEqual(job['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}")
         self.assertEqual(job['env']['CI_MACOS_FALLBACK_LABELS'], '${{ vars.CI_MACOS_FALLBACK_LABELS || ' + labels + ' }}')
 
     @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
@@ -137,8 +137,17 @@ class HostedRunnerPolicy(unittest.TestCase):
             control = next(step for step in job['steps'] if step.get('name') == 'Check out reviewed macOS controller')
             self.assertEqual(control['with']['ref'], '${{ env.CI_MACOS_WORKER_SHA }}')
             coordinate = next(step for step in job['steps'] if step.get('name') == 'Coordinate macOS objective')
-            self.assertEqual(coordinate['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}")
+            self.assertEqual(coordinate['env']['CI_MACOS_FALLBACK_ENABLED'], "${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}")
             self.assertNotIn('CI_MACOS_WORKER_SHA', coordinate['env'])
+            self.assertIn("!(github.event_name == 'push' && github.ref == 'refs/heads/omp2')", job['if'])
+
+    @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
+    def test_omp2_push_skips_the_macos_jobs_and_their_tree_reuse_check(self):
+        ci = yaml.load(self.ci, Loader=yaml.BaseLoader)
+        skip = "!(github.event_name == 'push' && github.ref == 'refs/heads/omp2')"
+        self.assertIn(skip, ci['jobs']['rust']['if'])
+        self.assertIn(skip, ci['jobs']['lint_macos']['if'])
+        self.assertIn("github.ref != 'refs/heads/omp2'", ci['jobs']['push_verified']['if'])
 
     @unittest.skipIf(yaml is None, 'PyYAML is unavailable')
     def test_worker_and_shared_action_parse_as_real_yaml(self):

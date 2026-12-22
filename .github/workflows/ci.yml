@@ -31,10 +31,12 @@ env:
 
 jobs:
   # Every Linux job runs on a GitHub-hosted runner: lintx_ratchet, runtime_spec,
-  # remote_linux and remote_seed no longer route by CI_LINUX_MODE. The two macOS
-  # checks use their version-pinned hosted workers and fall back to the self-hosted
-  # Macs when GitHub's macOS pool has no capacity (CI_MACOS_FALLBACK_ENABLED, on by
-  # default). Verification is also attested locally (scripts/attest-local.py).
+  # remote_linux and remote_seed no longer route by CI_LINUX_MODE. A push to omp2
+  # skips the two macOS jobs: that proof is the local attestation
+  # (scripts/attest-local.py), including macos-lint and macos-rust on Darwin.
+  # Pull requests, merge groups and manual runs still use hosted-first Ubuntu
+  # controllers. Mac fallback stays off unless CI_MACOS_FALLBACK_ENABLED is
+  # exactly true, so a missing hosted runner does not take the development Mac.
   # `just check-ci-paths` still guards any self-hosted-capable runs-on.
   #
   # Required contexts stay declared; unrelated jobs skip instead of staying
@@ -457,7 +459,7 @@ jobs:
   push_verified:
     name: Pushed tree already verified
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.lint_macos != 'false') }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref != 'refs/heads/omp2' && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.lint_macos != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -501,7 +503,7 @@ jobs:
   rust:
     name: Rust workspace and acceptance proofs
     needs: [changes, push_verified, affected]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.push_verified.outputs.verified != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.push_verified.outputs.verified != 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/omp2') }}
     runs-on: ${{ (github.repository == 'blyzer/oh-my-pi' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'omp2') || (github.event_name == 'push' && github.ref == 'refs/heads/omp2') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/omp2'))) && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: ${{ (github.repository == 'blyzer/oh-my-pi' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'omp2') || (github.event_name == 'push' && github.ref == 'refs/heads/omp2') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/omp2'))) && 330 || 120 }}
     permissions:
@@ -540,7 +542,7 @@ jobs:
         if: env.MACOS_CONTROLLER == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}
+          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}
           CI_MACOS_FALLBACK_TRUST: ${{ vars.CI_MACOS_FALLBACK_TRUST || 'repository-writers' }}
           CI_MACOS_FALLBACK_LABELS: ${{ vars.CI_MACOS_FALLBACK_LABELS || '["self-hosted","macOS","ARM64"]' }}
         run: python3 .ci-control/scripts/macos_fallback_controller.py --objective rust
@@ -548,7 +550,7 @@ jobs:
   lint_macos:
     name: Lint workspace (macOS)
     needs: [changes, push_verified]
-    if: ${{ !cancelled() && needs.changes.outputs.lint_macos != 'false' && needs.push_verified.outputs.verified != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.lint_macos != 'false' && needs.push_verified.outputs.verified != 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/omp2') }}
     runs-on: ${{ (github.repository == 'blyzer/oh-my-pi' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'omp2') || (github.event_name == 'push' && github.ref == 'refs/heads/omp2') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/omp2'))) && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: ${{ (github.repository == 'blyzer/oh-my-pi' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'omp2') || (github.event_name == 'push' && github.ref == 'refs/heads/omp2') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/omp2'))) && 330 || 45 }}
     permissions:
@@ -587,7 +589,7 @@ jobs:
         if: env.MACOS_CONTROLLER == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'true' }}
+          CI_MACOS_FALLBACK_ENABLED: ${{ vars.CI_MACOS_FALLBACK_ENABLED || 'false' }}
           CI_MACOS_FALLBACK_TRUST: ${{ vars.CI_MACOS_FALLBACK_TRUST || 'repository-writers' }}
           CI_MACOS_FALLBACK_LABELS: ${{ vars.CI_MACOS_FALLBACK_LABELS || '["self-hosted","macOS","ARM64"]' }}
         run: python3 .ci-control/scripts/macos_fallback_controller.py --objective lint_macos

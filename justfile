@@ -202,9 +202,10 @@ remote-plain-tiny-models:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-ai --features local --test tiny_artifact_live --locked --no-tests=pass --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
 # Print every nextest result so remote test evidence includes its Summary line. The remote image does not ship bubblewrap and its user has passwordless sudo, so install it first (the same line as `remote-live-bubblewrap`): without it the Bubblewrap probe fails the P9 proofs in `omp-e2e`.
-# Verify the exact HEAD commit on BuildBuddy and append one record per run to
+# Verify the exact HEAD commit and append one record per run to
 # docs/attestations/omp2.jsonl (scripts/attest-local.py). Replaces the PR gate for omp2:
 # run it on the commit you intend to land, then fast-forward or merge only when it passes.
+# On Darwin this also runs macos-lint and macos-rust, the macOS CI objectives.
 [group('remote')]
 attest-local commit="HEAD":
     scripts/attest-local.py {{ commit }}
@@ -473,6 +474,17 @@ test-all:
 test-pkg pkg:
     cargo nextest run -p {{ pkg }} --locked
     cargo test --doc -p {{ pkg }} --locked
+
+# Same commands as CI `Lint workspace (macOS)`. attest-local runs this on Darwin.
+[group('test')]
+macos-lint:
+    bash scripts/ci-macos-objective.sh lint_macos
+
+# Same commands as CI `Rust workspace and acceptance proofs`, including P12/Seatbelt.
+# attest-local runs this on Darwin after the other recipes.
+[group('test')]
+macos-rust:
+    bash scripts/ci-macos-objective.sh rust
 
 # Same steps as remote-heavy, run on this machine. No bwrap install: that is Linux-only.
 # Used by scripts/attest-local.py --local.

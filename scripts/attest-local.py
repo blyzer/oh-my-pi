@@ -7,6 +7,11 @@ Its records carry "runner": "local" and "invocation": null; a pass needs only ex
 --remote-recipes (with --local) sends the named recipes to BuildBuddy through
 `just remote` and keeps the rest local. Each record names its own runner; a pass needs
 exit 0 on every recipe and an invocation URL on the ones that ran remotely.
+On Darwin the required set also includes `macos-lint` and `macos-rust`, the same
+scripts the macOS CI jobs run. Those two recipes always stay on this machine:
+BuildBuddy is Linux-only, and P12/Seatbelt cannot be attested remotely. They run
+one after another after the other recipes, so a timing-sensitive proof is not
+sharing the machine with the workspace test run.
 
 The checkout must be at COMMIT with no tracked changes, because
 `just remote` ships the checkout's uncommitted diff to the runner.
@@ -53,6 +58,7 @@ LINT_SET = [
     "adr-seals",
     "ci-format-steps",  # the python steps of the `Rust format` job
 ]
+MACOS_RECIPES = ("macos-lint", "macos-rust")
 KEYCHAIN_SERVICE = "buildbuddy-omp2-trial"
 LEDGER = Path("docs/attestations/omp2.jsonl")
 INVOCATION = re.compile(r"https://app\.buildbuddy\.io/invocation/[0-9a-f-]{36}")
@@ -70,14 +76,24 @@ LOCAL = False
 REMOTE_RECIPES: set[str] = set()
 
 
+def macos_host() -> bool:
+    """True on the Darwin host that can run Seatbelt and the macOS CI objectives."""
+    return sys.platform == "darwin"
+
+
 def is_local(recipe: list[str]) -> bool:
     """True when this recipe runs on this machine in the current mode."""
+    if recipe[0] in MACOS_RECIPES:
+        return True
     return LOCAL and recipe[0] not in REMOTE_RECIPES
 
 
 def required_recipes() -> list[list[str]]:
     crates = os.environ.get("ATTEST_PLAIN_CRATES", "").split()
-    return [["remote-heavy"], *(["remote-plain-test", c] for c in crates), *([r] for r in LINT_SET)]
+    recipes = [["remote-heavy"], *(["remote-plain-test", c] for c in crates), *([r] for r in LINT_SET)]
+    if macos_host():
+        recipes.extend([[name] for name in MACOS_RECIPES])
+    return recipes
 
 
 def run_once(recipe: list[str], logdir: Path) -> dict:
@@ -135,6 +151,13 @@ def main() -> int:
     if unknown:
         print(f"attest-local: --remote-recipes names no required recipe: {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
+    remote_macos = REMOTE_RECIPES & set(MACOS_RECIPES)
+    if remote_macos:
+        print(
+            "attest-local: macOS recipes stay on this machine: " + ", ".join(sorted(remote_macos)),
+            file=sys.stderr,
+        )
+        return 2
     if REMOTE_RECIPES and not LOCAL:
         print("attest-local: --remote-recipes only applies with --local", file=sys.stderr)
         return 2
@@ -152,9 +175,13 @@ def main() -> int:
     attestation = uuid.uuid4().hex[:12]
     logdir = Path(tempfile.mkdtemp(prefix=f"attest-{commit[:10]}-"))
     print(f"attest-local: {commit} attestation {attestation}, {len(recipes)} recipes, logs in {logdir}")
+    parallel = [rc for rc in recipes if rc[0] not in MACOS_RECIPES]
+    serial = [rc for rc in recipes if rc[0] in MACOS_RECIPES]
     jobs = max(1, int(os.environ.get("ATTEST_JOBS", "4")))
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = [r for rs in pool.map(lambda rc: run(rc, logdir), recipes) for r in rs]
+        results = [r for rs in pool.map(lambda rc: run(rc, logdir), parallel) for r in rs]
+    for rc in serial:
+        results.extend(run(rc, logdir))
 
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
     with LEDGER.open("a") as ledger:

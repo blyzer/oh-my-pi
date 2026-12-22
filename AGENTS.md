@@ -122,7 +122,9 @@ workspace tests and the e2e acceptance proofs on arm64 macOS and Linux (P7 also
 on a Linux PTY). Every proof in `crates/e2e/tests` is gated in CI: P1-P14 and
 `tool_sources` (`ci.yml` says which job runs which; keep it and `just e2e` in
 step). P12 needs Seatbelt, so it gates on the macOS job: it skips off macOS,
-and on macOS a failed Seatbelt probe fails it.
+and on macOS a failed Seatbelt probe fails it. A push to `omp2` skips the two
+macOS jobs; Darwin attestation runs the same objectives locally
+(`macos-lint`, `macos-rust`).
 CI job selection uses `.github/ci-job-paths.json` and `scripts/ci_scope.py`:
 complete PR files and safe push endpoint diffs select declared consumers;
 unknown/incomplete inputs stay conservative. Required contexts remain declared.
@@ -136,8 +138,9 @@ never in a PR. Native CI defaults to standard GitHub-hosted `ubuntu-24.04` or
 `macos-15`. The two required macOS jobs use hosted-first Ubuntu controllers for
 eligible same-repository omp2 requests, including CI changes. Admission/transport
 is pinned by workflow `CI_MACOS_WORKER_REF`/`CI_MACOS_WORKER_SHA`; native actions
-and commands come from the exact admitted source. Owner-only fallback defaults
-to the existing Mac's labels/trust; `CI_MACOS_FALLBACK_ENABLED=false` disables it.
+and commands come from the exact admitted source. Owner-only fallback stays off
+unless `CI_MACOS_FALLBACK_ENABLED=true`; a missing hosted runner then fails the
+macOS job and leaves the development Mac free.
 External PRs stay direct-hosted. See
 `docs/research/ci-macos-queue-fallback/source-bound.md`; never repurpose
 `MACOS_RUNNER` to enable it. Manual packaging remains

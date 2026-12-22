@@ -120,6 +120,43 @@ class Split(unittest.TestCase):
         code, _ = self.go(["--local", "--remote-recipes"], FakeRun())
         self.assertEqual(code, 2)
 
+    def test_linux_attestation_does_not_run_the_macos_objectives(self):
+        fake = FakeRun()
+        with mock.patch.object(attest, "macos_host", return_value=False):
+            code, recs = self.go(["--local"], fake)
+        self.assertEqual(code, 0)
+        self.assertNotIn("macos-lint", {r["recipe"] for r in recs})
+        self.assertNotIn(["just", "macos-rust"], fake.cmds)
+
+    def test_darwin_attestation_runs_the_macos_objectives_locally_and_serially(self):
+        fake = FakeRun()
+        with mock.patch.object(attest, "macos_host", return_value=True):
+            code, recs = self.go(["--local", "--remote-recipes", "remote-heavy"], fake)
+        by = {r["recipe"]: r for r in recs}
+        self.assertEqual(code, 0)
+        self.assertEqual(by["macos-lint"]["runner"], "local")
+        self.assertEqual(by["macos-rust"]["runner"], "local")
+        self.assertIsNone(by["macos-rust"]["invocation"])
+        self.assertIn(["just", "macos-lint"], fake.cmds)
+        self.assertIn(["just", "macos-rust"], fake.cmds)
+        self.assertNotIn(["just", "remote", "macos-rust"], fake.cmds)
+        self.assertLess(fake.cmds.index(["just", "macos-lint"]), fake.cmds.index(["just", "macos-rust"]))
+        self.assertEqual(fake.cmds[-2:], [["just", "macos-lint"], ["just", "macos-rust"]])
+
+    def test_a_failing_macos_objective_fails_the_attestation(self):
+        with mock.patch.object(attest, "macos_host", return_value=True):
+            code, recs = self.go(["--local"], FakeRun(exits={"macos-rust": 1}))
+        self.assertEqual(code, 1)
+        self.assertEqual([r["exit"] for r in recs if r["recipe"] == "macos-rust"], [1])
+
+    def test_macos_recipes_cannot_be_sent_to_buildbuddy(self):
+        fake = FakeRun()
+        with mock.patch.object(attest, "macos_host", return_value=True):
+            code, recs = self.go(["--local", "--remote-recipes", "macos-rust"], fake)
+        self.assertEqual(code, 2)
+        self.assertEqual(fake.cmds, [])
+        self.assertEqual(recs, [])
+
 
 if __name__ == "__main__":
     unittest.main()

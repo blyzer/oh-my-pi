@@ -15,11 +15,13 @@ code; apply them once in the GitHub UI.
 `Package macOS` runs only by manual dispatch. P8's macOS recording uses hosted `macos-15`.
 Every Linux job runs on a GitHub-hosted runner: `CI_LINUX_MODE`, `CI_LINUX_RUNNER` and
 `MACOS_RUNNER` no longer route any job, and `scripts/test_hosted_runners.py` fails if a workflow
-uses them again. The two macOS jobs run on GitHub's `macos-15` pool and fall back to the
-self-hosted Macs when that pool has no capacity (`CI_MACOS_FALLBACK_ENABLED`, on by default).
-On 2026-12-21 the worker waited 15 minutes with no hosted runner assigned (GitHub: "not
-acquired by Runner of type hosted ... capacity constraints"), which is why the two Macs stay
-registered. Verification is also attested locally; see below.
+uses them again. A push to `omp2` skips `Rust workspace and acceptance proofs` and
+`Lint workspace (macOS)`; those proofs are the local attestation. Pull requests,
+merge groups and manual runs still use GitHub's `macos-15` pool. Mac fallback stays
+off unless `CI_MACOS_FALLBACK_ENABLED` is exactly `true`, so a missing hosted runner
+does not take the development Mac. If that variable is currently `true` in the
+repository settings, set it to `false` or delete it. The Macs can stay registered
+for a later re-enable. Verification is also attested locally; see below.
 
 The label workflow runs on `pull_request_target`, so it can label pull
 requests from forks. It checks out nothing and runs no code from the pull
@@ -59,8 +61,12 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
 2. Check out the exact commit and run `scripts/attest-local.py --local` (or `just attest-local`
    with a BuildBuddy key). It runs `remote-heavy`, `ci-runtime-spec`, `fmt-check-rust`,
    `clippy`, `lint-locked-maps`, `ci-lintx-ratchet`, `lint-editing-discipline`,
-   `check-e2e-wiring` and `adr-seals`. `--local` runs them on this machine and needs no runner
-   key; without it they go through `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote`.
+   `check-e2e-wiring`, `adr-seals` and `ci-format-steps`. On Darwin it then runs
+   `macos-lint` and `macos-rust`, the same scripts as the macOS CI jobs, one after
+   the other and always on this machine. `--local` runs the other recipes on this machine and
+   needs no runner key; without it those recipes go through
+   `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote`. The macOS recipes never go
+   to BuildBuddy.
    `--local --remote-recipes remote-heavy` splits the run: the named recipes go to BuildBuddy and
    the rest stay on this machine. Use it when the full workspace test run fails tests that pass
    alone on this host (endpoint-security agents slow process-spawn tests). The runner is a
