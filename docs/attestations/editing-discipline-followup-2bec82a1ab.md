@@ -1,5 +1,6 @@
 # Editing-discipline follow-up for 2bec82a1ab
 
+<!-- editing-discipline-allow: historical record that quotes a past violation; it is not an instruction -->
 Commit 2bec82a1ab was partly produced with Python heredocs and sed -i, which AGENTS.md
 prohibits for tracked files. This note records the byte-level verification of that change.
 
@@ -13,7 +14,7 @@ Every file ends with a newline (0a).
 | justfile | dc2daf725bf2 | Python heredoc (one line inserted) |
 | scripts/ci-macos-objective.sh | 03a108cdfbab | Python heredoc (one line changed) |
 | docs/adr/TASKS.md | f05c75dd5c9f | Python heredoc (one line changed) |
-| crates/e2e/tests/p9_stored_account_live.rs | 12ec724f2342 | Python script (new file), then sed -i (Secret fix) |
+| crates/e2e/tests/p9_stored_account_live.rs | 12ec724f2342 | Python script (new file), then sed -i (Secret fix) | <!-- editing-discipline-allow: historical record that quotes a past violation; it is not an instruction -->
 | docs/adr/0085-g3-credential-containment-for-remote-execution.md | b63e33abd80a | Python heredoc (LP2 row), later edited with edit |
 
 ## Outcome

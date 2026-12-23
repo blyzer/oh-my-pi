@@ -566,6 +566,7 @@ e2e-p9:
         --test p9_exec_profile_routing \
         --test p9_delegated_live \
         --test p9_stored_account_live \
+        --test p9_kill_resume_live \
         --test p9_session_shell_isolation
 
 # Run proof P10: idempotent historical tool lift through live dispatch.

@@ -207,6 +207,7 @@ The 0047 Phase 4 line in `docs/adr/TASKS.md` was stale and was rewritten to the 
 
 ## Process note (2026-12-22)
 
+<!-- editing-discipline-allow: historical record that quotes a past violation; it is not an instruction -->
 The LP2 change (commit `2bec82a1ab`, attested and pushed as `f9361e935b` on `omp2`) was partly produced with Python heredocs and `sed -i`, which AGENTS.md prohibits for tracked files. The affected files are `justfile`, `scripts/ci-macos-objective.sh`, `docs/adr/TASKS.md`, this ADR, and the new test `crates/e2e/tests/p9_stored_account_live.rs`. The content was verified by the attestation (`docs/attestations/omp2.jsonl`, invocation 9e8638de-153d-4076-b3ce-03812ce13bbe), but the change was not made through the editing tools. History was not rewritten. Later edits use the editing tools only.
 
 Ledger edits made with the acceptance (2026-12-15): the `TASKS.md` 0047 Phase 4 BLOCKED line is rewritten to the list above, and "a remote credential model" is dropped from 0047's "Still blocked" line. 0047's G3 and C1 stay OPEN in its Acceptance table and move to DONE only once S1 to S3 are observed and S4 is recorded.
