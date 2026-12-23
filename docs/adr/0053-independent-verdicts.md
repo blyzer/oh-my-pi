@@ -110,7 +110,7 @@ The slice order is fixed by council decision C-4. The S1 to S4 under Status in o
 **Provisional, not decided by the owner:** the field list, the wire form, the mapping table from `CiStatus` and `CheckState`, the admission rule, and the slice 1 text (closeout item D16; the slice order is fixed by C-4) are written in "VerificationIR slice 1 text" below after review rounds 4 to 6. The Implementation gate is not claimed satisfied; slices 3 to 5 stay blocked.
 
 ## VerificationIR slice 1 text (2026-12-23, provisional)
-**Status.** Provisional text. The owner decided only Q1, Q2, the C-4 baseline, the draft's VIR-O1 to VIR-O3 and the crate name (2026-12-20). The draft, `docs/research/adr0053-verification-ir-slice1-draft.md`, holds the reasoning and every open question. It was reviewed in rounds 4 to 6 on 2026-12-23 (`docs/research/adr0053-egm-2026-12-20/ROUND4.md`, `ROUND5.md`, `ROUND6.md`): each returned READY-AFTER-FIXES, every blocking finding was applied, the round 6 fixes were not re-read, and no pass is labelled independent (O2a, O3b). **The Implementation gate is not claimed satisfied. Slices 3 to 5 stay blocked until the owner accepts rounds 4 to 6 or asks for another pass.**
+**Status.** Provisional text. The owner decided only Q1, Q2, the C-4 baseline, the draft's VIR-O1 to VIR-O3 and the crate name (2026-12-20). The draft, `docs/research/adr0053-verification-ir-slice1-draft.md`, holds the reasoning and every open question. It was reviewed in rounds 4 to 6 on 2026-12-23 (`docs/research/adr0053-egm-2026-12-20/ROUND4.md`, `ROUND5.md`, `ROUND6.md`): each returned READY-AFTER-FIXES, every blocking finding was applied, the round 6 fixes were not re-read, and no pass is labelled independent (O2a, O3b). **The owner accepted rounds 4 to 6 as the Implementation gate on 2026-12-23, and slices 3 to 5 are released ("Owner acceptance of the slice 1 review, 2026-12-23"). The text stays provisional.**
 **Field list.** One `ReportedCheck` per reported item, in `crates/reported-checks` (slice 2): `source` (`ci` or `forge`), `provider: Option<Str>`, `id: Option<Str>`, `pipeline_id: Option<Str>`, `name: Str`, `state: ReportedState`, `required: Option<bool>`, `revision: Option<Str>`, `web_url: Option<Str>`. `omp-ci` supplies one item per `Job`, with `provider`, `pipeline_id` and `revision` taken from its `Pipeline`. `forge::Check` supplies `name`, `state`, `required` and `web_url` only. The type carries no `evidence`, no `scope` and no outcome. `required` is the host-set flag as `forge::Check` carries it, and nothing reads it.
 **Mapping table, to a reported state.**
 | `ReportedState` | `CiStatus` | `CheckState` |
@@ -256,7 +256,7 @@ Decided by the council (EGM) under the owner ruling of 2026-12-14. Evidence and 
   - Five slices, in the order of `docs/research/adr0053-verification-ir-comparison.md:92-98`.
   - Slice 1 is doc-only and lands in this record: the field list, wire form, mapping table from `CiStatus` and `CheckState` to a reported status and from there to `CheckObservation`, and the admission rule.
   - Baseline admission: every reported item maps to `Inconclusive`, the `green-loop` cache always maps to `Inconclusive`, and reported results shown to the judge are labelled unestablished. A path that lets a reported result count toward a required PASS reverses VerificationIR Q2 and needs an owner decision recorded here.
-  - Slices 2 to 5 wait for slice 1's fresh-context readiness review. Slice 5 (`green-loop`) is deferred, not removed. (Slice 2 was built under the owner waiver of 2026-12-20; the review then ran as rounds 4 to 6 on 2026-12-23. See "VerificationIR slice 1 text".)
+  - Slices 2 to 5 wait for slice 1's fresh-context readiness review. Slice 5 (`green-loop`) is deferred, not removed. (Slice 2 was built under the owner waiver of 2026-12-20; the review then ran as rounds 4 to 6 on 2026-12-23. See "VerificationIR slice 1 text". The owner accepted it on 2026-12-23: see "Owner acceptance of the slice 1 review, 2026-12-23".)
   - `VerificationIR` does not gate D1 to D8.
 - **C-5 Remaining "Not yet specified" items (sheet Q9).**
   - Settled now:
@@ -306,3 +306,14 @@ Everything else waits for one doc-only, fresh-context readiness review that sett
   - Slices 3 to 5, D4, D5, D6 and D7 stay behind the gate. Only slice 2 is released.
 - **Slice 2 scope, exactly as the draft decides it:** the crate `omp-reported-checks` at `crates/reported-checks` with `ReportedCheck`, `ReportedSource` (`ci`, `forge`) and `ReportedState`; the `omp_forge::Check` adapter; deletion of `crates/verification`. It depends on `omp-core` and `omp-forge` only. It builds no admission step (C-4 narrowing, owner-accepted 2026-12-20) and does not touch `CheckObservation`, the policy, or any `GateVerdict`.
 - **Residual risk the waiver accepts.** The provisional answers (`deny_unknown_fields`, the unknown-state rule moved to the first decoding slice, `green_loop` out of the type, `provider` as `Option<Str>`) are the author's, not reviewed. A slice 2 reviewer should check them against the code in the PR.
+
+## Owner acceptance of the slice 1 review, 2026-12-23
+
+- **Decision (owner, 2026-12-23, given as "accept" in the owner's message):** accept rounds 4 to 6 as the Implementation gate for VerificationIR slice 1. The owner did not ask for another pass.
+- **What the acceptance covers.** The slice 1 text in "VerificationIR slice 1 text" as it stands after the round 6 fixes (draft sha256 `0e765ac487303760f77c3cc7f7ff87e6d92c574810e8aa62cda815299a28a08b`). No reviewer re-read the round 6 fixes.
+- **What it does not change.**
+  - No review is labelled independent. All rounds were Claude models, served identities were not observed by the host, and O2a and O3b still hold (`ROUND4.md`, `ROUND5.md`, `ROUND6.md`).
+  - The provisional answers in "VerificationIR slice 1 text" (VIR-O6, VIR-O10, VIR-O11, VIR-O12) remain provisional. A slice 3 reviewer checks them against the code.
+- **Released by this decision.** VerificationIR slices 3 to 5. D4, D5, D6 and D7 stay behind their own gates in this record.
+- **Verification.** The earlier landing of the slice 1 text (`19953fae26`) was attested locally as `be5009e9f9bb`, 12 of 12 recipes passed. The envd budget change (`9a09680c96`) was attested locally as `9b21c740f1cf`, 12 of 12 recipes passed. The commit that records this section is attested the same way before it is pushed, and its record is appended to `docs/attestations/omp2.jsonl`.
+
