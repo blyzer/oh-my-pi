@@ -583,9 +583,9 @@ struct JobRoute {
 	fake:       FakeProvider,
 	job:        Sender<String>,
 	/// Set once the call carrying the job id has been answered; the call after
-	/// it is the held one.
+	/// it is the final one, which is answered with a turn-ending reply.
 	seen:       Arc<AtomicBool>,
-	/// Fires when the held call arrives: the loop has gone round once more.
+	/// Fires when the final call arrives: the loop has gone round once more.
 	final_call: Sender<()>,
 }
 
@@ -611,8 +611,8 @@ impl Service<LayerCall<Call>> for JobRoute {
 			let already_seen = seen.load(Ordering::Acquire);
 			if already_seen {
 				// Any later call (the job id stays in the history). The job board is polled
-				// only between inference calls (loop.rs:2137, 2198, 3739), never during
-				// one, so this call is answered with a turn-ending reply rather than held:
+				// only between inference calls (the poll sites in loop.rs), never during
+				// one, so this call is answered with a turn-ending reply:
 				// the loop then idles in `await_settlement`, and the late acceptance wakes it
 				// to journal the handle before the test kills the chat.
 				final_call
@@ -633,8 +633,8 @@ impl Service<LayerCall<Call>> for JobRoute {
 	}
 }
 
-/// The first turn asks for one remote build. The reply to its tool result is
-/// held by `JobRoute` and never reaches the chat.
+/// The first turn asks for one remote build. Its tool result is answered by the
+/// next call, which `read_script` answers normally.
 fn remote_build_script() -> FakeScript {
 	let arguments = json!({ "recipe": RECIPE, "package": PACKAGE });
 	let call = ToolCall {
@@ -743,7 +743,7 @@ fn read_script() -> FakeScript {
 	])
 }
 
-/// The turn that answers the held call: a text-only reply that ends the turn,
+/// The turn that answers the final call: a text-only reply that ends the turn,
 /// so the loop idles in `await_settlement` and the acceptance can wake it to
 /// journal.
 fn finishing_script() -> FakeScript {
@@ -796,7 +796,7 @@ async fn start_gateway(
 	let route = catalog.route(&route_id).expect("selected route");
 	let fake = FakeProvider::new(route.provider.clone(), route_id.clone());
 	// One script per call: call 1 starts the build, call 2 carries the job id and
-	// makes a further request, call 3 is the held call that signals `final_call`.
+	// makes a further request, call 3 is the final call that signals `final_call`.
 	// The finishing reply answers call 3 so the turn ends after the signal.
 	fake.extend([remote_build_script(), read_script(), finishing_script()]);
 	let (job_tx, jobs) = flume::bounded(4);

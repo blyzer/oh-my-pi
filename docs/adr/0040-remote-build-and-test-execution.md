@@ -1125,7 +1125,7 @@ top of it in PR 1d.
 
 ## Status in omp
 
-**Update 2026-12-23:** D4 is decided: the execution-job owner is a typed agent-side enum, with no `JobOwner::RemoteExecution` variant. The enum is implemented (`ExecutionOwner`, 2026-12-23). The status below is unchanged.
+**Update 2026-12-23:** D4 is decided: the execution-job owner is a typed agent-side enum, with no `JobOwner::RemoteExecution` variant. The enum is implemented (`ExecutionOwner`, 2026-12-23). Gap 3 is accepted by the owner (D1; amendment 2026-12-23). The status below is unchanged.
 
 **Status: Partially implemented.** Re-verified 2026-11-04 against `omp2` at `1578b1204c` by reading
 code, tests and `docs/audits/remote-verification-trial.md`. No build, test, remote run or

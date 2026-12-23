@@ -225,7 +225,6 @@ mod tests {
 	}
 
 	#[test]
-	#[test]
 	fn project_daemon_env_drops_a_parent_api_key_and_keeps_the_profile() {
 		let source = source(&[
 			("PATH", "/usr/bin"),
