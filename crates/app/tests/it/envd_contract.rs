@@ -344,6 +344,11 @@ impl Tool for CooperativeInterruptTool {
 	}
 }
 
+/// Budget for a cancel to reach its terminal verdict. Measured at about 0.33 s
+/// idle, and 4 to 17 s at load near 150 on a 10-core host, so the 3 s start
+/// budget was too tight.
+const CANCEL_VERDICT_BUDGET: Duration = Duration::from_secs(30);
+
 const PRELUDE_HELPER_EXTENSION_MODULE: &str = "envd_prelude_helper";
 
 const PRELUDE_HELPER_EXTENSION: &str = r#"
@@ -2695,7 +2700,7 @@ async fn worker_cancel_forwards_effects_unknown_once_and_respawn_serves_next_req
 	.expect("worker invocation did not enter native sleep");
 
 	blocked.guard().cancel();
-	let terminal = time::timeout(Duration::from_secs(3), blocked.next_event())
+	let terminal = time::timeout(CANCEL_VERDICT_BUDGET, blocked.next_event())
 		.await
 		.expect("worker cancellation terminal timeout")
 		.expect("worker cancellation event")
@@ -2932,7 +2937,7 @@ async fn same_worker_invocation_id_on_two_connections_cancels_only_its_owner() {
 	);
 
 	invocation_a.guard().cancel();
-	let terminal_a = time::timeout(Duration::from_secs(3), invocation_a.next_event())
+	let terminal_a = time::timeout(CANCEL_VERDICT_BUDGET, invocation_a.next_event())
 		.await
 		.expect("worker A cancellation timeout")
 		.expect("worker A cancellation event")
