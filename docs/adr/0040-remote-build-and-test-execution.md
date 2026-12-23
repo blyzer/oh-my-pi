@@ -1860,6 +1860,12 @@ None touches a backend.
    credentials), and who rebuilds it?
 4. **Scope of Linux remote verification.** Should it become a CI gate (closing the `AGENTS.md:86`
    discrepancy), or stay a developer tool?
+
+**Owner answers, 2026-12-22 (relayed in chat, not quoted; recorded here by the agent):**
+
+- Q2 (disclosure): acceptable for the ADR 0085 O8 run. The repository is public (`blyzer/oh-my-pi`, `isPrivate: false`), so the source uploaded is already public; the owner asked that the record say so rather than claim private source. The tracked-file scan found no real credential values. One tracked file, `.remember/remember.md`, names a local home-directory path; it discloses nothing beyond that path.
+- Q3 (image hosting): keep the pinned image `ghcr.io/blyzer/omp-reapi` (digest in `sv_exec_remote_image`); the owner rebuilds it.
+- Q1 and Q4 are unanswered.
 5. **Budget.** Is Personal-tier capacity (80 cores, 100 GB transfer, snapshots included) enough,
    or Team? Should BuildBuddy be asked about managed Mac cores (R4b) for the macOS proofs?
 6. **`.gitignore`.** Change `/vendor/` to `/vendor`, so the worktrees' `vendor` symlink stops
