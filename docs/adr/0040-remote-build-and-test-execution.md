@@ -2352,6 +2352,20 @@ Mismatch with ADR 0047. ADR 0047 (accepted 2026-11-11) lists a `JobOwner::Remote
 
 D7 (ADR 0047 C2 reading) stays open.
 
+## Amendment (2026-12-23): Gap 3 accepted (D1)
+The owner said on 2026-12-23, in chat, to accept the recommendations for Gap 3 (relayed by the agent, not quoted). D1 recommended accepting Gap 3 once the two Step 2 tests exist and pass. They do: `execution_no_node_no_start_on_restart` and `execution_t13_crash_between_acceptance_and_commit_is_submission_unknown_without_start` (`crates/agent/tests/jobs.rs`) pass under `cargo nextest run -p omp-agent --test jobs --locked` on 2026-12-23 (57 of 57).
+
+What is recorded.
+- Gap 3 is accepted. The window 1 test limit stays recorded (owner condition 2, 2026-12-16): the window 1 test proves only that an empty journal yields no job, no journal write and no start.
+- D3's recommendation, to accept window 4 as a residual, is not re-adopted. The owner's 2026-12-16 ruling rejected that residual, and window 4 recovers on the REAPI path (amendment 2026-12-16, "window-4 recovery"). That recovery has an in-process proof (`crates/e2e/tests/p9_recovery_lookup.rs`, 9 of 9 under nextest on 2026-12-23) and no live proof.
+- The delegated backend still settles `SubmissionUnknown` after a crash and cannot be re-attached (`ResumeSupport::Unsupported`, G1-C4). That stays a recorded residual under D5.
+
+This supersedes the 2026-12-16 sentences that say Gap 3 is not accepted and that the window 4 residual awaits owner confirmation.
+
+Correction. The "D4 decided" amendment of 2026-12-23 says ADR 0047 is not amended here and the owner has not asked for it. The owner then asked, and ADR 0047 was amended in `8324ab167b`.
+
+Still open: D7 (ADR 0047 C2 reading). The status label stays **Partially implemented**.
+
 ## References
 
 - ADRs 0001, 0003, 0006, 0007, 0009, 0010, 0011, 0028, 0033, 0035, 0039.
