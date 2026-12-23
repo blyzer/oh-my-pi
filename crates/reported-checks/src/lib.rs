@@ -6,7 +6,7 @@
 //! a `CheckObservation` and cannot change a gate verdict.
 //!
 //! The type is in memory only in slice 2. Version it by payload name if it is
-//! ever journaled (slice 1 draft O4,
+//! ever journaled (slice 1 draft VIR-O4,
 //! `docs/research/adr0053-verification-ir-slice1-draft.md`; ADR 0053 itself has
 //! O1 to O3 only).
 
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// Which adapter reported an item.
 ///
 /// There is no `green_loop` variant: that cache is never admitted and is not in
-/// the slice 2 type (slice 1 draft O9,
+/// the slice 2 type (slice 1 draft VIR-O9,
 /// `docs/research/adr0053-verification-ir-slice1-draft.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,8 +85,9 @@ pub struct ReportedCheck {
 	pub name:        Str,
 	/// Reported state.
 	pub state:       ReportedState,
-	/// Whether the reporter marks it a gate. Read by nothing in slice 2: only
-	/// the policy's own required flag ever counts toward a verdict.
+	/// The flag as `forge::Check` carries it; the host decides which checks are
+	/// required. Read by nothing in slice 2: only the policy's own required
+	/// flag ever counts toward a verdict.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub required:    Option<bool>,
 	/// Revision the item ran against. `None` when the source has none.
