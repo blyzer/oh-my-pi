@@ -142,7 +142,7 @@ Relayed by the agent from an owner form, not quoted. The owner accepted this ADR
 2. **Q2. `env:NAME`.** Kept as a source for path A, as the weaker source (D6.5).
 3. **Q3. The envd daemon spawn** (`crates/envd/src/lib.rs:2496`). Closed now as a G3 condition, with the extension-worker allowlist (N5). It is not an accepted residual. 0047's "Fixed 2026-12-07" bullet still records the spawn as open until N5 lands.
 4. **Q4. Rotation.** An operator rule: a key lives at most 90 days, and is rotated after any trial or exposure. Code enforces none of it.
-5. **Q5. Live probes.** LP1 to LP4 are authorised as one run, with the other pending live proofs, under the 2026-12-07 authorisation, with a spend cap of USD 5 and a key created for the run and deleted after.
+5. **Q5. Live probes.** LP1 to LP3 are authorised as one run (LP4 was later dropped by the owner, not run), with the other pending live proofs, under the 2026-12-07 authorisation, with a spend cap of USD 5 and a key created for the run and deleted after.
    - **Amended 2026-12-22 (owner, relayed in chat, not quoted):** LP1 and LP3 may use the existing BuildBuddy key. It is a free OSS key and the owner states it holds no private data on the BuildBuddy servers. No new key is created for LP1 or LP3. LP4 deletes the key at the provider, so it still needs its own decision and stays deferred (owner, 2026-12-16). Q4 still applies: the 2026-12-21 LP3 run found this key in 55 nested subagent journals, which Q4 counts as an exposure, so rotating it is the owner's call and is not done here.
    - **D7 item 4 satisfied 2026-12-22 (owner, relayed in chat, not quoted):** a spend cap of USD 5 and one runner are authorised for LP1 and LP3. The runner is the one `scripts/remote-verify.sh` fixes: a BuildBuddy remote runner, Linux x86_64 (`--arch=amd64`), container image `ghcr.io/blyzer/omp-reapi@sha256:375faaa9dc58b46bf367c593fb2c4be3c5ff7b36d5230cc5b00b8c991ac588bf`. The key is the existing free OSS key, not one created for the run in a dedicated organization as item 4 words it; the owner stated that key holds no private data on BuildBuddy's servers. The cap covers LP1 and LP3 only; LP2 and LP4 are not authorised by this answer.
 
@@ -153,7 +153,7 @@ This record is accepted (2026-12-15). The slices run in this order:
 - **G3-S1, tests only.** N1, N2, N6. No production change. Independent.
 - **G3-S2, tests only.** N3, N7, N8. N8 amended D8.3 (2026-12-15, option B).
 - **G3-S3, production changes the tests may demand.** N4 (log redaction) and N5 (daemon spawn). Q3 closes the daemon spawn now, so N5 needs no further scheduling decision.
-- **G3-S4, live.** LP1 to LP4 as one run under Q5 (spend cap USD 5; a key created for the run and deleted after).
+- **G3-S4, live.** LP1 to LP3 as one run under Q5 (spend cap USD 5). LP4 was dropped by the owner on 2026-12-22 and was not run.
 
 On S1 to S3 observed passing and S4 recorded, the owner marks 0047 G3 and C1 DONE in the Acceptance table. Until then `sv_exec_accepted` stays a local developer override and nothing in code or docs may call it evidence of C1 (0047, Local developer override).
 
@@ -190,7 +190,7 @@ Needed once its S1 to S3 tests pass (0085 is accepted):
    Step 1 is met once the C1 run passes: E1 to E4 and E6 on `remote-heavy` (`cdebdd68-4e1f-46ce-841e-0765a0312664`), E5 by `check-extensions` on the C1 head, N6 on `remote-test-pkg omp-driver` (`dde0d7d2-d67b-4f08-9fd2-403330cc5f62`). `sv_exec_accepted` and `sv_exec_agent_runs` are `false` in user cfg; the O8 script sets them for the run only and resets them in a finally block.
 3. The owner settles ADR 0040 open questions 2 (uploading omp2 source to BuildBuddy Cloud) and 3 (image hosting). G3 does not settle them.
 4. A fresh owner authorisation names a spend cap, one runner, and a key created for the run in a dedicated organization. The 2026-12-07 authorisation covered the ADR 0081 S3 runs (2026-12-09, 2026-12-10); 0081 says a re-run needs a new one.
-5. The revoke drill runs after the run (LP4). The invocation id goes to `docs/audits/remote-verification-trial.md`.
+5. The revoke drill (LP4) was dropped by the owner and is not run. The invocation id goes to `docs/audits/remote-verification-trial.md`.
 
 G3 does not give C2 (ADR 0040 Gaps 1 to 4 still need owner acceptance), a remote default, or `sv_exec_agent_runs` on by default.
 
