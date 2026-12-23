@@ -520,3 +520,20 @@ The 5 failures with bwrap are `p9_extension_isolation::sandboxed_extension_with_
 
 Open question, not answered: the ADR recorded 13 of 13 passing on BuildBuddy at `14673f0d19` on 2026-12-07 (invocation `797d4056-2515-462c-9aab-11888f45b9ab`). Either the runner image changed since, or those gates did not use the scoped egress relay then. Commit `6916d9f9d9` (2026-12-13, #1001) made a loopback refusal report as `ScopedRelayUnavailable` instead of an unknown sandbox denial, which changes how it is reported but was not shown to cause it. S6 stays partially implemented.
 
+## 2026-12-23: ADR 0085 O8 live kill-and-resume on BuildBuddy
+
+Owner authorisation of 2026-12-22: USD 5 cap, one runner, the existing key. The run reads the key from `BUILDBUDDY_API_KEY` and passes it to the children as `OMP_O8_REAPI_KEY`; it never reaches disk. The test sets `sv_exec_accepted` and `sv_exec_agent_runs` in a scratch config only, and never reads or writes `~/.o2/config.cfg`.
+
+| Item | Result |
+|---|---|
+| Test | `crates/e2e/tests/p9_kill_resume_live.rs`, commit `c3eb880eac`, `#[ignore]`d, needs `LIVE_DELEGATED_TESTS=1` and `BUILDBUDDY_API_KEY` |
+| Attestation | `e69de1cdb0a2`, 12 of 12 recipes passing, local (`scripts/attest-local.py --local`) |
+| Run that failed | 2026-12-23, 24.46 s, job `01MAGG9PNM78ZS7SKDW27T1C8E`: the job was journaled as accepted, the chat was killed and `omp jobs attach` settled it, but the job itself exited 1. The scratch tree had no `justfile`, so `just check-pkg` had nothing to run. Fixture fault, fixed in the test. |
+| Run that passed | 2026-12-23, 45.13 s, job `01MAGGF30MHE6AZVDHYMM742SD`: journaled accepted, SIGKILL of the process group, `omp jobs attach` exit 0, same job settled |
+| Run that passed, from the committed code | 2026-12-23T03:56:45Z to 03:57:32Z, 40.63 s, job `01MAGGQ1KEE147PSWHKFFS7BG6`, backend operation `/uploads/d222942c-2b42-46c6-bb64-52ffcfc8aa77/blobs/6f0f02fc63d9d361926032ea22c5c546103ad40fc8d8a879b485810a48f782c9/343` |
+| BuildBuddy invocation URL | None. The test calls REAPI directly, not `just remote`, so no invocation exists to cite. |
+| Key in the log | Not found (checked with a fixed-string search of each live log); the test's own leak check also passed |
+| Spend | Not read back from BuildBuddy. Bounded by run count: at least seven live submissions across 2026-12-22 and 2026-12-23 (four earlier runs that never journaled acceptance, the failed run above, two passes), each a few seconds to under a minute of one runner. |
+
+Before the passing runs, four live attempts and a local one stayed at `execution_state` `requested` and timed out at the 120 s journal gate. The cause was the test, not the backend: the job board is polled only between inference calls, and the gateway held a call open, so the loop never polled. A malformed finishing reply (a text delta with no block start, `gateway_part_delta_without_start`) then aborted a turn in one variant. Neither is a product defect found by this run; the first is an observed limit recorded in ADR 0085 O8.
+
