@@ -321,9 +321,10 @@ Everything else waits for one doc-only, fresh-context readiness review that sett
 
 - **Decision (owner, 2026-12-20, as instructed in this session, not quoted):** reverse VerificationIR Q2. Provider-reported CI and forge results may count toward a required PASS, through a defined admission path. This reverses the 2026-12-10 answer above and satisfies its rule 5.
 - **Status of this section.** A draft. It has not had a fresh-context review, no reviewer has seen it, and no code implements it. The 2026-12-10 rule stays in force in the code until this path is reviewed and accepted: no reported result can count toward a PASS.
+- **Amendment to the admission rules (review finding 2).** Rules 1, 2 and 6 are amended for items admitted under A1 to A8, and no other item may map. Rules 1 and 2 otherwise stand.
 - **Why a path is needed.** Today the reducer does not inspect result bytes, and no adapter can establish provenance. A reported result can therefore count toward a PASS only after the host has admitted it under the rules below.
 
-### 1. Accepted states
+### A1. Accepted states
 
 Only a reported **success** may support a PASS. The host maps each state as follows; the mapping table in "VerificationIR slice 1 text" still applies for the `CiStatus` and `CheckState` sources.
 
@@ -335,44 +336,70 @@ Only a reported **success** may support a PASS. The host maps each state as foll
 | `skipped_or_neutral`, `cancelled` | Inconclusive; never a PASS |
 | unknown state | Inconclusive |
 
-### 2. Trusted sources
+### A2. Trusted sources
 
+- `ReportedCheck` has private fields and is constructible only by the `omp-ci` fetch adapter. Admission accepts no other construction path, and an item without that construction is Inconclusive (review finding 1).
+- Results submitted through `EvidenceSubmission` (`crates/driver/src/verification/runner.rs:570,694`) are never admitted.
 - Only results that the host fetched itself, through an operator-configured provider integration, can be admitted. The provider identity comes from host configuration, never from the report.
 - The `provider` string inside a report is data. It never grants trust.
 - Agent-supplied result files and the `EvidenceSubmission` path (`crates/driver/src/verification/runner.rs`) are never a trusted source.
 - For forge checks, the `required` flag is host-set as `forge::Check` carries it. The admission path must still match required checks by the acceptance definition (rule 3), not by that flag alone.
 
-### 3. Required-check matching
+### A3. Required-check matching
 
 - The acceptance definition names each required check by `source`, `provider` and exact `name`. Matching is exact string equality. There is no prefix, substring, glob or case folding.
+- The required-check list comes only from operator configuration. A diff that touches CI definitions makes the check Inconclusive (review finding 3).
+- Every required check names a pipeline. The judged revision is host-resolved. Compare full-length lowercase ids; an abbreviated id never matches (review finding 5).
 - Exactly one reported item must match each required check. Zero matches is Inconclusive (missing). Two or more is Inconclusive (duplicate; rule 4).
 - Where the definition names a pipeline, the item's `pipeline_id` must equal it. Otherwise the match is Inconclusive.
 
-### 4. Pending, unknown and duplicate results
+### A4. Pending, unknown and duplicate results
 
 - Pending, queued, running and manual items are Inconclusive. The gate evaluates once and never waits for a later state.
 - A duplicate match is Inconclusive for that check, whatever the states. It is never resolved by first-wins, last-wins or by taking the best state.
-- A re-run may replace an earlier attempt only when the host can order the attempts by the provider's own attempt number. If it cannot, the check is Inconclusive.
+- A re-run never replaces an attempt until VIR-O14 is decided. Until then, two attempts of one check are a duplicate (Inconclusive).
 - Today a duplicate declared id aborts the whole evaluation (`crates/driver/src/verification/policy.rs:228-230`). The admission path must turn a duplicate into Inconclusive for that one check only. This is a behaviour change, and it must be reviewed before it is built.
 
-### 5. Binding to the judged revision
+### A5. Binding to the judged revision
 
 - A reported item's `revision` must equal the judged revision exactly, as a full commit id. A missing, empty or different revision is Inconclusive.
 - A pipeline-level revision counts only if it equals the judged revision by the same rule.
 - An admitted PASS records the source, provider, item id, revision and fetch time. The verdict labels it host-reported, so a reader can tell it apart from a driver-run check.
 
-### 6. What the path does not establish
+### A6. What the path does not establish
 
 - A provider PASS shows that the provider ran the named check on the judged revision. It does not show that the check covers the claim being judged. Coverage is still unverified, and the verdict must say so.
+- A required PASS, whatever its source, says only that the named check passed on the judged revision. Coverage is unverified, and the verdict must say so (review finding 4). A pipeline that failed overall can reach the judge as all `reported_success`, because its status is dropped (VIR-O6); the verdict must state this.
 - The path does not set `evidence` from provider bytes (slice 1 rule 3). The unestablished label on items shown to the judge (slice 1 rule 4) stays.
 
-### 7. Open questions for the review
+### A7. Open questions for the review
 
 - VIR-O13: who writes the acceptance definition's required-check list, and whether a change to it needs its own owner decision.
 - VIR-O14: whether a re-run is ever admissible, and how the provider's attempt number is trusted.
 - VIR-O15: whether forge `required` may ever be the only basis for a required check.
 
-### 8. Next step
+### A8. Next step
 
 A fresh-context review of this section, in the same form as the slice 1 rounds, with served models recorded and no pass labelled independent unless it is. No slice implements this path until that review is recorded here and the owner accepts the result.
+
+## C-5 readiness review of D4 to D7, 2026-12-23
+
+- **Reviewers.** Four fresh-context reviews, each run as `egm-implementation-readiness` on `anthropic/claude-sonnet-5-5`, one per item. The served model identity was not observed by the host. No review is labelled independent (O2a, O3b).
+- **Scope.** Each reviewer read only this ADR. No code was changed. Code facts were not checked by the reviewers (they reported that from the ADR text), so their line numbers come from grep output and may be off by a few lines.
+
+| Item | Verdict | Buildable from text alone? |
+|---|---|---|
+| D4 `Verdict` | NOT-READY | No |
+| D5 acceptance TOML, OD-2, OD-3, C-2 enforcement | NOT-READY (OD-3 and C-2 close to buildable) | No |
+| D6 digests | NOT-READY | No |
+| D7 recipe | NOT-READY | No |
+
+- **Blocking gaps, as reported.**
+  - D4: the field types, wire form and parse rule are undefined (line 91); "unparseable" has no rule list; the shape differs between the D4 text and the C-5 bullet; two code citations disagree (`lib.rs:82-110` against `101-110`); the dead `Verdict` at `production.rs:880-889` is not dispositioned.
+  - D5: no acceptance TOML schema or key names; no declaration form for the verified-input dependency; no location, format or writer for the OD-2 approval store; the definition digest is not defined; approver identity is not specified; the level at which `accept_on_claim` is declared is ambiguous. OD-3 means no `require_independent` Accept can pass until `true` is representable, which the text does not say.
+  - D6: no bytes, order or algorithm for the evidence and context digests; no field list or wire form for `EvidenceBundle`; the context digest is undefined; no rule for a digest that cannot be computed; D6 and ADR 0051 D3 disagree on the `adw.phase.settle` fields.
+  - D7: the "gate-first rule above" is not stated above D7 (its only text is Slice A, below); the loop has no round bound, stop rule or failure rule; there is no synthesizer merge rule or independence requirement; the extension and persona format is undefined; "a user may replace them" conflicts with C-3's operator-layer-only rule.
+- **Q2 admission-path review.** A review of the draft section above was launched on the same model. Its verdict was NEEDS-FIXES, with two blocking findings and three non-blocking ones (A forged result could reach a PASS through the EvidenceSubmission path; the draft contradicted rules 1 and 2 without amending them; an agent-editable CI definition; the PASS wording; re-run identity; abbreviated ids). The findings were applied to the Q2 draft in the working tree (sections A1 to A8). The draft is not re-reviewed after these fixes, so it stays pending a fresh-context review.
+- **Effect.** D4, D5, D6 and D7 remain behind the Implementation gate. The C-5 gated list is not released by this review. Slices 3 to 5 remain released under the 2026-12-23 owner acceptance, as recorded above.
+
 
