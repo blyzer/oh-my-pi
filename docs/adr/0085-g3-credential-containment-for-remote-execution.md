@@ -64,7 +64,7 @@ The words "remote backend" mean the remote service, anything that runs on it for
   5. Path A accepts `!command` and a stored account. `env:NAME` stays accepted as the operator's explicit form and is the weaker source: it is read from the driver's own process environment (`exec_composer.rs:735`), which the envd daemon also inherits (Context gap 1).
   6. The lease is taken per request. No extension caches it.
 - **D7. A runner-exposed path is recorded, not hidden.** A path is runner-exposed when remote code can read the key it used. The BuildBuddy Run API is treated as runner-exposed until probe LP1 shows otherwise (Context gap 3). On a runner-exposed path:
-  1. the key MUST satisfy D6.1 and D6.2, and MUST be revoked and re-created after any trial run;
+  1. the key MUST satisfy D6.1 and D6.2. **Amended 2026-12-23 (owner):** the key is NOT revoked and re-created after each run. It stays in use for the rest of the omp2 development, and the rotation question is reopened when that development finishes. Until then every run through the key is runner-exposed and is recorded as such under this item;
   2. the exact key value MUST be redacted by the host from every log frame returned to the model (test N4), as defense in depth, not as containment;
   3. the approval text for an agent-started run MUST say that the key is readable by the code that runs;
   4. it serves only code the operator would hand the key to. ADR 0047 trust classes T2, T3 and T5 are not served. No code enforces classes today, so this is an operator attestation made by setting `sv_exec_accepted`. A class source is a later record.
@@ -177,6 +177,8 @@ What this means for the gate. The host-held form of N4 names `run_remote`, but `
 S4 as recorded: LP1 done (`8d54f399af`); LP2 done (`crates/e2e/tests/p9_stored_account_live.rs`); LP3 failed and accepted by the owner as a documented exception (2026-12-22, `636b68374c` on `omp2`); LP4 not run, and the S4 gate text does not require it. D8.1 provider-side revocation latency stays UNVERIFIED.
 
 On the owner's instruction of 2026-12-23 (relayed in chat, not quoted), G3 and C1 are marked DONE in ADR 0047, after the references above were corrected.
+
+**Backup deleted 2026-12-23 (owner):** `sessions-lp3-backup-20261222/` (62 files, the undo for the LP3 redaction) is deleted. Its copies of the key are gone. The 25 blob files that still hold the key are kept, because they are referenced by session journals. The key is not rotated.
 
 **Kill-and-attach proofs, local (2026-12-23, no BuildBuddy runner, no spend).** The three O8-adjacent checks the ADR 0040 amendment listed as unrun are covered by `crates/e2e/tests/p9_kill_resume_loopback.rs`. Run as `cargo nextest run -p omp-e2e --test p9_kill_resume_loopback --locked`: 8 of 8 passed (log `/tmp/local-loopback.log`). (A) A real `omp chat` process group is killed after acceptance is journaled; `omp jobs attach` exits 0 and the loopback REAPI saw exactly one `Execute`. (B) A kill before acceptance: attach exits 1 with the typed refusal, the journal is byte-identical, and there is no second `Execute`. The refusal comes from the recovery setting being unset, so B shows that nothing restarts; it does not show recovery. (C) A kill during a held inference call gives the same result as B. Recovery by lookup is covered only in-process by `p9_recovery_lookup`. None of this changes G3-S1 to S4 or C1.
 
