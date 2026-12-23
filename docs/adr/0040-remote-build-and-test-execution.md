@@ -1125,6 +1125,8 @@ top of it in PR 1d.
 
 ## Status in omp
 
+**Update 2026-12-23:** D4 is decided: the execution-job owner is a typed agent-side enum, with no `JobOwner::RemoteExecution` variant. The enum is not implemented yet. The status below is unchanged.
+
 **Status: Partially implemented.** Re-verified 2026-11-04 against `omp2` at `1578b1204c` by reading
 code, tests and `docs/audits/remote-verification-trial.md`. No build, test, remote run or
 measurement was repeated for this re-verification. The record stays `proposed`. The production
@@ -2337,6 +2339,18 @@ What the run does not show, against the wording of Step 3:
 - A kill while a single inference call is in flight. The job board is polled only between calls, so an acceptance that arrives during one is journaled at the next poll. `omp jobs attach` on a journal with no accepted handle was not run. See ADR 0085 O8.
 
 The owner's instruction stands on this evidence. D4 (owner type) and D7 (ADR 0047 C2 reading) stay open, and the `JobOwner::RemoteExecution` stage-2 work still waits for D4. The status of this ADR stays Partially implemented.
+
+## Amendment (2026-12-23): D4 decided, agent-side owner type
+
+The owner decided D4 on 2026-12-23, in chat, by choosing the recommendation: the owner of an execution job is a typed enum on the agent side. `omp_tool::JobOwner::RemoteExecution` is not added. This supersedes the 2026-12-23 sentence above that D4 stays open, and the 2026-12-16 sentence that the `JobOwner::RemoteExecution` stage-2 work waits for D4: that work is not started, and the owner type it waited on is now settled.
+
+What this fixes. `ExecutionSubmission.owner` is a free string today (`crates/agent/src/jobs.rs:251`). The decision is to replace it with a typed agent-side enum on the execution job. Execution jobs stay out of the `omp_tool` roster (`JobMetadata`, `crates/tool/src/lib.rs:2164`), and `omp_tool` still does not name exec types. If a `JobOwner` variant is added later, the exhaustive match at `crates/driver/src/headless/kernel.rs:1640–1643` must change with it.
+
+What is not done. The enum is not implemented: the field is still a string at HEAD. That work is an open item in `TASKS.md`.
+
+Mismatch with ADR 0047. ADR 0047 (accepted 2026-11-11) lists a `JobOwner::RemoteExecution` variant in stage 2 (line 96) and states C2 (line 171) as a prerequisite of that work. This decision does not add the variant, so that text no longer matches the plan. ADR 0047 is not amended here; the owner has not asked for it.
+
+D7 (ADR 0047 C2 reading) stays open.
 
 ## References
 
