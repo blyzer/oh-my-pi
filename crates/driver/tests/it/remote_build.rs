@@ -193,6 +193,10 @@ struct HostCalls {
 	lookup:    Mutex<Lookup>,
 	/// How `start` ends.
 	start_as:  Mutex<StartAs>,
+	/// Whether the connected backend declares `ResumeSupport::Unsupported`.
+	no_resume: Mutex<bool>,
+	/// Whether the host reports the composed backend as the delegated residual.
+	delegated: Mutex<bool>,
 	/// Lookups: `recover` calls.
 	recovered: AtomicUsize,
 }
@@ -227,7 +231,7 @@ impl RemoteBuildHost for FakeHost {
 	type Backend = FakeBackend;
 
 	fn uses_delegated_backend(&self, _settings: &ExecutionSettings) -> bool {
-		false
+		*self.0.delegated.lock()
 	}
 
 	fn prepare<'a>(
@@ -256,10 +260,14 @@ impl RemoteBuildHost for FakeHost {
 			.connected
 			.lock()
 			.push(settings.destination_identity().endpoint.to_string());
+		let mut capabilities = capabilities();
+		if *self.0.no_resume.lock() {
+			capabilities.resume = omp_exec::ResumeSupport::Unsupported;
+		}
 		ready(Ok(FakeBackend {
-			id:           BackendId::new_static("remote"),
-			capabilities: capabilities(),
-			calls:        Arc::clone(&self.0),
+			id: BackendId::new_static("remote"),
+			capabilities,
+			calls: Arc::clone(&self.0),
 		}))
 	}
 }
@@ -1176,6 +1184,36 @@ async fn a_backend_that_issues_no_key_journals_none_and_still_starts() {
 	assert_eq!(journaled_key(&fixture, &recorded[0]), None);
 }
 
+#[tokio::test]
+async fn a_backend_that_cannot_resume_is_refused_before_any_key_or_job() {
+	let mut fixture = Fixture::compose(
+		agent_runs("grpcs://build-a.example"),
+		vec![("call-1", test_pkg())],
+		|_, _| Reply::Answer(true),
+	);
+	*fixture.host.0.no_resume.lock() = true;
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(is_error, "{result}");
+	assert!(result.contains(r#""kind":"not_resumable""#), "{result}");
+	assert_eq!(fixture.host.calls(), (1, 1, 0), "connected, but nothing started");
+	assert!(fixture.jobs().is_empty(), "a refused backend journals no job");
+}
+#[tokio::test]
+async fn the_accepted_delegated_residual_still_starts_without_resume() {
+	let mut fixture = Fixture::compose(
+		agent_runs("grpcs://build-a.example"),
+		vec![("call-1", test_pkg())],
+		|_, _| Reply::Answer(true),
+	);
+	*fixture.host.0.no_resume.lock() = true;
+	*fixture.host.0.delegated.lock() = true;
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(!is_error, "{result}");
+	fixture.host.started(1).await;
+	assert_eq!(fixture.jobs().len(), 1);
+}
 #[tokio::test]
 async fn a_backend_that_cannot_issue_a_key_starts_and_journals_nothing() {
 	let mut fixture = Fixture::compose(

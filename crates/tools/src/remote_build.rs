@@ -116,6 +116,13 @@ pub enum Fault {
 		/// The endpoint host.
 		host: Str,
 	},
+	/// The backend cannot resume a run. Only the accepted delegated residual may
+	/// start without resume (ADR 0040 D5, G1-C4).
+	#[error("backend {backend} cannot resume a remote run, so it was refused before it started")]
+	NotResumable {
+		/// The refused backend.
+		backend: Str,
+	},
 	/// The execution job could not be recorded.
 	#[error("the remote build job could not be recorded")]
 	Journal,

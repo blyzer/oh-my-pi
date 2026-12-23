@@ -24,7 +24,9 @@ use omp_core::{Str, Ulid, sf};
 use omp_dom::{Handle, PropId, PropKey, Value};
 use omp_env::EnvClient;
 use omp_envd::fetch_host::NETWORK_APPROVAL_KIND;
-use omp_exec::{BuildCommand, ExecutionBackend, ExecutionId, Intent, JUST, Platform, RepoPins};
+use omp_exec::{
+	BuildCommand, ExecutionBackend, ExecutionId, Intent, JUST, Platform, RepoPins, ResumeSupport,
+};
 use omp_session::Session;
 use omp_tool::{CallOutcome, Claims, Precedence, Presentation, Registry, RegistryError, ToolSpec};
 use omp_tools::remote_build::{Fault, NAME, Params, Payload};
@@ -246,13 +248,14 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 		let call_id = call_id(session, call).ok_or(SessionToolError::Rejected {
 			message: Str::new_static("the remote build call has no id"),
 		})?;
+		let delegated = self.host.uses_delegated_backend(&settings);
 		let approved = ask(
 			&self.approvals,
 			session,
 			control,
 			&cancel,
 			&call_id,
-			requirement(&host, &destination, &params, self.host.uses_delegated_backend(&settings)),
+			requirement(&host, &destination, &params, delegated),
 		)
 		.await?;
 		// Only this call's own answer authorizes it. An earlier approval journaled
@@ -271,6 +274,13 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 				return Ok(Err(Fault::Connect { host }));
 			},
 		};
+		// ADR 0040 D5 (G1-C4): refuse a backend that cannot resume before any key is
+		// issued or job journaled. The delegated backend is the accepted residual:
+		// an interrupted run settles SubmissionUnknown with no handle, and is recorded.
+		if matches!(backend.capabilities().resume, ResumeSupport::Unsupported) && !delegated {
+			tracing::warn!(%host, "remote build refused: backend cannot resume");
+			return Ok(Err(Fault::NotResumable { backend: Str::new(backend.id().as_str()) }));
+		}
 		// The key is journaled with the request, before the submission marker and
 		// before `start`, so a restart that finds no handle can still look the
 		// operation up. Issuing it reads the inputs and contacts nothing; a backend
