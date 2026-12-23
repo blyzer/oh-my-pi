@@ -65,8 +65,8 @@ impl From<CheckState> for ReportedState {
 }
 
 /// One item as a provider reported it. Fields are as reported, except that an
-/// empty `web_url` is `None` (adapters and decoder); none is checked against
-/// the host.
+/// empty `web_url` is `None` (adapters and decoder). The decoder normalises no
+/// other field, and none is checked against the host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportedCheck {
