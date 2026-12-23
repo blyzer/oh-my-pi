@@ -53,7 +53,7 @@ impl From<CheckState> for ReportedState {
 	fn from(state: CheckState) -> Self {
 		// A total match: `CheckState` is an exhaustive enum, so an unknown
 		// state cannot occur here. The rule for an unknown state on decode
-		// belongs to the first slice that decodes a wire form.
+		// belongs to the first slice that decodes a batch.
 		match state {
 			CheckState::Pending => Self::Pending,
 			CheckState::Success => Self::ReportedSuccess,
@@ -64,8 +64,9 @@ impl From<CheckState> for ReportedState {
 	}
 }
 
-/// One item as a provider reported it. Every field is as reported; none is
-/// normalised or checked against the host.
+/// One item as a provider reported it. Fields are as reported, except that an
+/// empty `web_url` is `None` (adapters and decoder); none is checked against
+/// the host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportedCheck {
