@@ -48,6 +48,19 @@ through pull request gates. The ruleset that enforces history is kept in
 | Required status checks | **off** | Verification happens locally on BuildBuddy; see below. |
 | Bypass actors | none | The owner pushes directly; the rules above still apply to the owner. |
 
+### Overriding the rules on `omp2` (owner only)
+
+The ruleset has no bypass actor, so a force push or a deletion of `omp2` is refused for everyone, the owner included. There is no standing override. To make one rewrite on purpose (for example, removing a commit that holds a secret):
+
+1. Record why in `docs/adr/TASKS.md` before you start, with the commit ids involved.
+2. Settings > Rules > Rulesets > `omp2-history` > set Enforcement to **Disabled**, or add the repository **Admin** role as a bypass actor (`bypass_mode: always`). Either is a change to the live ruleset, so it is yours to make; an agent does not make it.
+3. Do the one operation. Do not leave the ruleset off between steps.
+4. Set Enforcement back to **Active** (or remove the bypass actor), then check it with `gh api repos/blyzer/oh-my-pi/rulesets --jq '.[] | {name,enforcement,bypass:(.bypass_actors|length)}'`: it must read `omp2-history`, `active`, `0`.
+
+[`.github/rulesets/omp2-history.json`](../.github/rulesets/omp2-history.json) keeps `bypass_actors` empty. Do not commit a bypass actor there; the override above is temporary.
+
+A pass in `docs/attestations/omp2.jsonl` still needs exit 0 on every recipe, and an invocation URL only on a `buildbuddy` record; a `local` record has none and does not need one.
+
 The previous gate (`omp2-protected`, 11 required checks, pull request before merge) was
 deleted on the same day. Its settings are recorded in
 [`docs/audits/branch-protection-before-2026-12-14.json`](audits/branch-protection-before-2026-12-14.json)
