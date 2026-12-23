@@ -349,6 +349,12 @@ impl Tool for CooperativeInterruptTool {
 /// budget was too tight.
 const CANCEL_VERDICT_BUDGET: Duration = Duration::from_secs(30);
 
+/// Budget for an extension DATA invocation to reach its verdict. Raised from
+/// 10 s after the local attestation failed on it twice under parallel load
+/// (passes alone in 4.8 s). Chosen by the EGM council (2026-12-23): option B,
+/// 30 s, matching the cancel budget.
+const DATA_INVOCATION_BUDGET: Duration = Duration::from_secs(30);
+
 const PRELUDE_HELPER_EXTENSION_MODULE: &str = "envd_prelude_helper";
 
 const PRELUDE_HELPER_EXTENSION: &str = r#"
@@ -2617,7 +2623,7 @@ async fn python_extension_data_reads_and_writes_live_workspace_only_during_invoc
 		)
 		.await
 		.expect("authorize extension DATA invocation");
-	let terminal = time::timeout(Duration::from_secs(10), async {
+	let terminal = time::timeout(DATA_INVOCATION_BUDGET, async {
 		loop {
 			match invocation
 				.next_event()
