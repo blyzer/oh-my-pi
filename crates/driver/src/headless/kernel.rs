@@ -3478,7 +3478,7 @@ pub async fn compose_kernel(
 					project_root.clone(),
 					exec_parents,
 				),
-				name.clone(),
+				omp_agent::ExecutionOwner::Session(name.clone()),
 			)));
 		}
 		// `todo` is a session reducer: every invocation starts from the

@@ -581,7 +581,7 @@ impl Fixture {
 				ctx,
 				approvals,
 				host.clone(),
-				Str::new_static("Main"),
+				omp_agent::ExecutionOwner::Session(Str::new_static("Main")),
 			)));
 		}
 		let events = kernel.subscribe();

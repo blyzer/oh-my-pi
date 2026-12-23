@@ -1793,7 +1793,7 @@ fn authorized_test_execution(session: &mut Session) -> omp_agent::AuthorizedExec
 
 fn test_submission() -> omp_agent::ExecutionSubmission {
 	omp_agent::ExecutionSubmission {
-		owner:    Str::new_static("Main"),
+		owner:    omp_agent::ExecutionOwner::Session(Str::new_static("Main")),
 		identity: Str::new_static(r#"{"recipe":"cargo test"}"#),
 		request:  execution_test_request(),
 		recovery: None,

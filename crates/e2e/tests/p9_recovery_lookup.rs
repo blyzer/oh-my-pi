@@ -1005,7 +1005,7 @@ impl Rig {
 			.context("the REAPI backend issued no recovery key")?;
 		board
 			.start_execution(&mut session, authorized, composed, ExecutionSubmission {
-				owner: Str::new_static("Main"),
+				owner: omp_agent::ExecutionOwner::Session(Str::new_static("Main")),
 				identity: Str::new_static(r#"{"recipe":"test-pkg","package":"omp-exec"}"#),
 				request,
 				recovery: Some(key.clone()),

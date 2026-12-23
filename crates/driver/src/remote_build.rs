@@ -16,8 +16,8 @@ use std::{
 
 use omp_agent::{
 	ApprovalBook, ApprovalRoute, ApprovalSource, ApprovalSpec, ApprovalTicket, AuthorizedExecution,
-	BackgroundToolCancellation, CallControl, ExecutionStartError, ExecutionSubmission, Received,
-	SessionTool, SessionToolCx, SessionToolError, SessionToolFuture,
+	BackgroundToolCancellation, CallControl, ExecutionOwner, ExecutionStartError,
+	ExecutionSubmission, Received, SessionTool, SessionToolCx, SessionToolError, SessionToolFuture,
 };
 use omp_con::Ctx;
 use omp_core::{Str, Ulid, sf};
@@ -175,7 +175,7 @@ pub struct RemoteBuildTool<H> {
 	ctx:       Arc<Ctx>,
 	approvals: ApprovalRoute,
 	host:      H,
-	owner:     Str,
+	owner:     ExecutionOwner,
 }
 
 impl<H: RemoteBuildHost> RemoteBuildTool<H> {
@@ -192,7 +192,7 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 		ctx: Arc<Ctx>,
 		approvals: ApprovalRoute,
 		host: H,
-		owner: Str,
+		owner: ExecutionOwner,
 	) -> Self {
 		Self { spec: omp_tools::remote_build::spec(), ctx, approvals, host, owner }
 	}

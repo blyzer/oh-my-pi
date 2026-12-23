@@ -779,7 +779,7 @@ async fn attach_run(credential_var: &str) -> omp_e2e::Result<Attached> {
 		.map_err(|source| error(format!("connecting the REAPI backend: {source:?}")))?;
 	let started = board
 		.start_execution(&mut session, authorized, composed, ExecutionSubmission {
-			owner: Str::new_static("Main"),
+			owner: omp_agent::ExecutionOwner::Session(Str::new_static("Main")),
 			identity: Str::new_static(r#"{"recipe":"test-pkg","package":"omp-exec"}"#),
 			request,
 			recovery: None,

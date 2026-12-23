@@ -246,11 +246,34 @@ pub enum ExecutionApprovalError {
 	},
 }
 
+/// The owner an execution job is journaled under (ADR 0040 D4, decided
+/// 2026-12-23).
+///
+/// Agent-side only: `omp_tool`'s [`JobOwner`] does not name it. The journal
+/// still stores the plain name, so a job written before this type reads back
+/// the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionOwner {
+	/// A session principal, by the stable name the journal records (`Main` for
+	/// the main agent).
+	Session(Str),
+}
+
+impl ExecutionOwner {
+	/// The name journaled on the job.
+	#[must_use]
+	pub fn as_str(&self) -> &str {
+		match self {
+			Self::Session(name) => name.as_str(),
+		}
+	}
+}
+
 /// One approved request for [`JobBoard::start_execution`].
 #[derive(Debug)]
 pub struct ExecutionSubmission {
 	/// Runtime owner journaled on the job.
-	pub owner:    Str,
+	pub owner:    ExecutionOwner,
 	/// Serialized non-secret request identity journaled on the job.
 	pub identity: Str,
 	/// The request `start` receives. Its id becomes the job id.
@@ -1133,7 +1156,7 @@ impl JobBoard {
 			.ok_or(omp_session::SessionError::NoActiveTurn)?;
 		let insert = insert_execution(session.dom(), cause, ExecutionSpec {
 			id: id.clone(),
-			owner,
+			owner: Str::new(owner.as_str()),
 			started: Str::new(started.to_string()),
 			backend: Str::new(backend.id().as_str()),
 			request: identity,
