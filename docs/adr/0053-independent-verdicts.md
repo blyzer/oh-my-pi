@@ -105,7 +105,7 @@ The slice order is fixed by council decision C-4. The S1 to S4 under Status in o
 
 **Owner decision 2026-12-10 (VerificationIR Q1): beneath the driver types.** `VerificationIR` is the provider-neutral shape of a *reported* check result: the shape that feeds driver admission (option B of the comparison note). `omp-ci`, `forge::Check` and the `green-loop` cache are its adapters. A host admission step maps a reported item to a `CheckObservation`, or to `Inconclusive` unless admitted. `CheckOutcome`, `CheckDisposition`, `GateVerdict` and `EvidenceRecord` stay the *established* half and the only gate input. The type is additive: it changes none of the S1 to S4 types or tests. It is not above the driver types and does not replace them.
 
-**Owner decision 2026-12-10 (VerificationIR Q2): no, keep today's behaviour.** A provider-reported CI or forge result informs the judge and never counts toward a required PASS in the driver, because the reducer does not inspect result bytes or verify a tool's coverage (the `CheckObservation` contract, `crates/driver/src/verification/policy.rs:65-70`: an adapter that cannot establish provenance must emit `Inconclusive`; no code in `crates/driver/src/verification/` names a provider, CI or forge source, so the rule is a contract, not a check). This is revisitable. A change needs a defined admission path first; without one, a reported result cannot become a host-established PASS.
+**Owner decision 2026-12-10 (VerificationIR Q2): no, keep today's behaviour.** A provider-reported CI or forge result informs the judge and never counts toward a required PASS in the driver, because the reducer does not inspect result bytes or verify a tool's coverage (the `CheckObservation` contract, `crates/driver/src/verification/policy.rs:65-70`: an adapter that cannot establish provenance must emit `Inconclusive`; no code in `crates/driver/src/verification/` names a provider, CI or forge source, so the rule is a contract, not a check). This is revisitable. A change needs a defined admission path first; without one, a reported result cannot become a host-established PASS. **Reversed by the owner on 2026-12-20** (as instructed in this session, not quoted): provider-reported CI and forge results may count toward a required PASS. The admission path that the reversal requires is drafted in "VerificationIR Q2 reversal and admission path (draft)"; it is not reviewed and is not in force.
 
 **Provisional, not decided by the owner:** the field list, the wire form, the mapping table from `CiStatus` and `CheckState`, the admission rule, and the slice 1 text (closeout item D16; the slice order is fixed by C-4) are written in "VerificationIR slice 1 text" below after review rounds 4 to 6. The Implementation gate is not claimed satisfied; slices 3 to 5 stay blocked.
 
@@ -316,4 +316,63 @@ Everything else waits for one doc-only, fresh-context readiness review that sett
   - The provisional answers in "VerificationIR slice 1 text" (VIR-O6, VIR-O10, VIR-O11, VIR-O12) remain provisional. A slice 3 reviewer checks them against the code.
 - **Released by this decision.** VerificationIR slices 3 to 5. D4, D5, D6 and D7 stay behind their own gates in this record.
 - **Verification.** The earlier landing of the slice 1 text (`19953fae26`) was attested locally as `be5009e9f9bb`, 12 of 12 recipes passed. The envd budget change (`9a09680c96`) was attested locally as `9b21c740f1cf`, 12 of 12 recipes passed. The commit that records this section is attested the same way before it is pushed, and its record is appended to `docs/attestations/omp2.jsonl`.
+
+## VerificationIR Q2 reversal and admission path (draft, pending fresh-context review)
+
+- **Decision (owner, 2026-12-20, as instructed in this session, not quoted):** reverse VerificationIR Q2. Provider-reported CI and forge results may count toward a required PASS, through a defined admission path. This reverses the 2026-12-10 answer above and satisfies its rule 5.
+- **Status of this section.** A draft. It has not had a fresh-context review, no reviewer has seen it, and no code implements it. The 2026-12-10 rule stays in force in the code until this path is reviewed and accepted: no reported result can count toward a PASS.
+- **Why a path is needed.** Today the reducer does not inspect result bytes, and no adapter can establish provenance. A reported result can therefore count toward a PASS only after the host has admitted it under the rules below.
+
+### 1. Accepted states
+
+Only a reported **success** may support a PASS. The host maps each state as follows; the mapping table in "VerificationIR slice 1 text" still applies for the `CiStatus` and `CheckState` sources.
+
+| Reported state | Effect on a required check |
+|---|---|
+| `success` | Supports PASS, if rules 2 to 5 hold |
+| `failure`, `error` | Blocks the gate (FAIL) |
+| `pending`, `queued`, `running`, `manual` | Inconclusive; the gate does not wait |
+| `skipped_or_neutral`, `cancelled` | Inconclusive; never a PASS |
+| unknown state | Inconclusive |
+
+### 2. Trusted sources
+
+- Only results that the host fetched itself, through an operator-configured provider integration, can be admitted. The provider identity comes from host configuration, never from the report.
+- The `provider` string inside a report is data. It never grants trust.
+- Agent-supplied result files and the `EvidenceSubmission` path (`crates/driver/src/verification/runner.rs`) are never a trusted source.
+- For forge checks, the `required` flag is host-set as `forge::Check` carries it. The admission path must still match required checks by the acceptance definition (rule 3), not by that flag alone.
+
+### 3. Required-check matching
+
+- The acceptance definition names each required check by `source`, `provider` and exact `name`. Matching is exact string equality. There is no prefix, substring, glob or case folding.
+- Exactly one reported item must match each required check. Zero matches is Inconclusive (missing). Two or more is Inconclusive (duplicate; rule 4).
+- Where the definition names a pipeline, the item's `pipeline_id` must equal it. Otherwise the match is Inconclusive.
+
+### 4. Pending, unknown and duplicate results
+
+- Pending, queued, running and manual items are Inconclusive. The gate evaluates once and never waits for a later state.
+- A duplicate match is Inconclusive for that check, whatever the states. It is never resolved by first-wins, last-wins or by taking the best state.
+- A re-run may replace an earlier attempt only when the host can order the attempts by the provider's own attempt number. If it cannot, the check is Inconclusive.
+- Today a duplicate declared id aborts the whole evaluation (`crates/driver/src/verification/policy.rs:228-230`). The admission path must turn a duplicate into Inconclusive for that one check only. This is a behaviour change, and it must be reviewed before it is built.
+
+### 5. Binding to the judged revision
+
+- A reported item's `revision` must equal the judged revision exactly, as a full commit id. A missing, empty or different revision is Inconclusive.
+- A pipeline-level revision counts only if it equals the judged revision by the same rule.
+- An admitted PASS records the source, provider, item id, revision and fetch time. The verdict labels it host-reported, so a reader can tell it apart from a driver-run check.
+
+### 6. What the path does not establish
+
+- A provider PASS shows that the provider ran the named check on the judged revision. It does not show that the check covers the claim being judged. Coverage is still unverified, and the verdict must say so.
+- The path does not set `evidence` from provider bytes (slice 1 rule 3). The unestablished label on items shown to the judge (slice 1 rule 4) stays.
+
+### 7. Open questions for the review
+
+- VIR-O13: who writes the acceptance definition's required-check list, and whether a change to it needs its own owner decision.
+- VIR-O14: whether a re-run is ever admissible, and how the provider's attempt number is trusted.
+- VIR-O15: whether forge `required` may ever be the only basis for a required check.
+
+### 8. Next step
+
+A fresh-context review of this section, in the same form as the slice 1 rounds, with served models recorded and no pass labelled independent unless it is. No slice implements this path until that review is recorded here and the owner accepts the result.
 
