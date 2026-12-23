@@ -9,7 +9,7 @@
 //! REAPI server that counts every `Execute` and delivers its first operation,
 //! the acceptance, only once a gate is open:
 //!
-//! - (A) The gate is open. The chat is SIGKILLed after the journal holds the
+//! - (A) The gate is open. The chat is killed with `SIGKILL` after the journal holds the
 //!   accepted handle (ADR 0040 window 5). `omp jobs attach` exits 0, and the
 //!   server saw exactly one `Execute` across the kill and the attach.
 //! - (B) The gate stays shut, so `Execute` reached the backend and its outcome
@@ -1221,8 +1221,8 @@ async fn launch(deliver: bool, hold: bool) -> Result<Run> {
 }
 
 /// The sentence `omp jobs attach` ends with when the backend has no lookup:
-/// `recover_unaccepted`'s report (crates/app/src/jobs_cmd.rs) around
-/// `RecoverError::Unavailable` (crates/exec/src/recovery.rs).
+/// `recover_unaccepted`'s report (`crates/app/src/jobs_cmd.rs`) around
+/// `RecoverError::Unavailable` (`crates/exec/src/recovery.rs`).
 fn refusal(job: &str) -> String {
 	format!(
 		"execution job {job} could not be recovered: backend cannot look up an accepted execution; \
