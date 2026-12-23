@@ -581,7 +581,7 @@ The ADR carries the dated 'Amendment (2026-12-16): owner acceptance of Gaps 1, 3
 - **DONE** Gap 1 accepted with conditions G1-C1 to G1-C4; Gap 4 accepted. D5 re-decided as recommended: the delegated backend's `SubmissionUnknown` after a crash is a recorded residual.
 - **OPEN** D5 follow-up slice, typed refusal: when a second backend without resume support is composed for agent runs, `RemoteBuildTool::run` (`crates/driver/src/remote_build.rs`) refuses at submit time with a typed error instead of starting the run. Today only the delegated backend lacks resume (`ResumeSupport::Unsupported`, `crates/driver/src/delegated_backend.rs:173`). Not started; required before any other non-resumable backend is composed for agent runs.
 - **OPEN** Gap 3: not accepted. The window 1 test limit is recorded (owner chose condition 2); the window 4 residual is awaiting owner confirmation.
-- **OPEN** Gap 2 and Step 3 (live reattach): the ADR 0085 O8 live run they waited on passed on 2026-12-23 (job `01MAGGQ1KEE147PSWHKFFS7BG6`); they stay open until the owner marks them DONE. D4 (owner type) and D7 (ADR 0047 C2 reading) are still open; the `JobOwner::RemoteExecution` stage-2 work waits for D4.
+- **DONE** Gap 2 and Step 3 (live reattach): the ADR 0085 O8 live run they waited on passed on 2026-12-23 (job `01MAGGQ1KEE147PSWHKFFS7BG6`), and both were marked DONE on 2026-12-23 on the owner's instruction. The ADR 0040 amendment of 2026-12-23 lists what the run does not show (a backend start count, a BuildBuddy invocation id, the kill-before-accept window). D4 (owner type) and D7 (ADR 0047 C2 reading) are still open; the `JobOwner::RemoteExecution` stage-2 work waits for D4.
 
 ## Superseded task snapshots
 

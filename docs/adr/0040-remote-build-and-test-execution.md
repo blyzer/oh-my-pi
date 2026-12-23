@@ -2324,6 +2324,20 @@ Not proven live: that a real BuildBuddy accepts the `GetExecution` request with 
 
 Gap 3 is accepted on this amendment's evidence, with the limits above. The window 4 outcome is no longer a residual on the REAPI path: the job recovers when the operator has set the operation and the lookup finds exactly one execution, and otherwise stays `SubmissionUnknown` and attachable, with no second start. What the tests prove and what is not proven live are stated above. Acceptance of Gap 3 does not accept Gap 2: live reattach and the live kill-and-resume check stay open until the ADR 0085 O8 live run passes.
 
+## Amendment (2026-12-23): Gap 2 and Step 3 marked done after the ADR 0085 O8 live run
+
+The ADR 0085 O8 live kill-and-resume run passed on 2026-12-23: job `01MAGGQ1KEE147PSWHKFFS7BG6`, test `crates/e2e/tests/p9_kill_resume_live.rs` at `c3eb880eac`, attestation `e69de1cdb0a2`. Gap 2 and Step 3 were marked DONE on 2026-12-23 on the owner's instruction. This answers D6, the owner gate on Step 3.
+
+What the run shows. With `sv_exec_agent_runs` and `sv_exec_accepted` set in a scratch config and one REAPI endpoint (BuildBuddy, `grpcs://app.buildbuddy.io`), a real `omp chat` ran one `remote_build` call. The journal recorded `execution_state` `accepted` with a `reattach_handle`. The process group was SIGKILLed after that commit (window 5). `omp jobs attach <id>` then exited 0 and named the same job id. An earlier run (job `01MAGGF30MHE6AZVDHYMM742SD`) did the same.
+
+What the run does not show, against the wording of Step 3:
+- One backend start. The test does not count backend starts. It relies on the journal holding the handle, so attach resumes and does not submit again.
+- A recorded invocation id. The recorded handle is the REAPI operation name. The test calls REAPI directly, so no BuildBuddy invocation id or URL exists for these runs.
+- Window 4. The kill came after acceptance. A kill before acceptance, which takes `recover_unaccepted`, was not run live.
+- A kill while a single inference call is in flight. The job board is polled only between calls, so an acceptance that arrives during one is journaled at the next poll. `omp jobs attach` on a journal with no accepted handle was not run. See ADR 0085 O8.
+
+The owner's instruction stands on this evidence. D4 (owner type) and D7 (ADR 0047 C2 reading) stay open, and the `JobOwner::RemoteExecution` stage-2 work still waits for D4. The status of this ADR stays Partially implemented.
+
 ## References
 
 - ADRs 0001, 0003, 0006, 0007, 0009, 0010, 0011, 0028, 0033, 0035, 0039.
