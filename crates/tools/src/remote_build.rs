@@ -116,8 +116,9 @@ pub enum Fault {
 		/// The endpoint host.
 		host: Str,
 	},
-	/// The backend cannot resume a run. Only the accepted delegated residual may
-	/// start without resume (ADR 0040 D5, G1-C4).
+	/// The backend does not resume by reattach (`Unsupported` or `Snapshot`).
+	/// Only the accepted delegated residual may start without it (ADR 0040 D5,
+	/// G1-C4).
 	#[error("backend {backend} cannot resume a remote run, so it was refused before it started")]
 	NotResumable {
 		/// The refused backend.

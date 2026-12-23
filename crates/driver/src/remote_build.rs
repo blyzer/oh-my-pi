@@ -274,10 +274,12 @@ impl<H: RemoteBuildHost> RemoteBuildTool<H> {
 				return Ok(Err(Fault::Connect { host }));
 			},
 		};
-		// ADR 0040 D5 (G1-C4): refuse a backend that cannot resume before any key is
-		// issued or job journaled. The delegated backend is the accepted residual:
+		// ADR 0040 D5 (G1-C4): refuse a backend that does not resume by reattach before
+		// any key is issued or job journaled. `Unsupported` and `Snapshot` both fail:
+		// `omp jobs attach` refuses each (`jobs.rs` reattach and recover). The
+		// delegated backend is the accepted residual:
 		// an interrupted run settles SubmissionUnknown with no handle, and is recorded.
-		if matches!(backend.capabilities().resume, ResumeSupport::Unsupported) && !delegated {
+		if !matches!(backend.capabilities().resume, ResumeSupport::Reattach) && !delegated {
 			tracing::warn!(%host, "remote build refused: backend cannot resume");
 			return Ok(Err(Fault::NotResumable { backend: Str::new(backend.id().as_str()) }));
 		}

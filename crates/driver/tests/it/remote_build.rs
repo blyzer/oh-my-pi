@@ -193,8 +193,8 @@ struct HostCalls {
 	lookup:    Mutex<Lookup>,
 	/// How `start` ends.
 	start_as:  Mutex<StartAs>,
-	/// Whether the connected backend declares `ResumeSupport::Unsupported`.
-	no_resume: Mutex<bool>,
+	/// A resume declaration that replaces the connected backend's `Reattach`.
+	resume:    Mutex<Option<omp_exec::ResumeSupport>>,
 	/// Whether the host reports the composed backend as the delegated residual.
 	delegated: Mutex<bool>,
 	/// Lookups: `recover` calls.
@@ -261,8 +261,9 @@ impl RemoteBuildHost for FakeHost {
 			.lock()
 			.push(settings.destination_identity().endpoint.to_string());
 		let mut capabilities = capabilities();
-		if *self.0.no_resume.lock() {
-			capabilities.resume = omp_exec::ResumeSupport::Unsupported;
+		let resume = *self.0.resume.lock();
+		if let Some(resume) = resume {
+			capabilities.resume = resume;
 		}
 		ready(Ok(FakeBackend {
 			id: BackendId::new_static("remote"),
@@ -1191,7 +1192,22 @@ async fn a_backend_that_cannot_resume_is_refused_before_any_key_or_job() {
 		vec![("call-1", test_pkg())],
 		|_, _| Reply::Answer(true),
 	);
-	*fixture.host.0.no_resume.lock() = true;
+	*fixture.host.0.resume.lock() = Some(omp_exec::ResumeSupport::Unsupported);
+	fixture.turn().await;
+	let (result, is_error) = fixture.last_result();
+	assert!(is_error, "{result}");
+	assert!(result.contains(r#""kind":"not_resumable""#), "{result}");
+	assert_eq!(fixture.host.calls(), (1, 1, 0), "connected, but nothing started");
+	assert!(fixture.jobs().is_empty(), "a refused backend journals no job");
+}
+#[tokio::test]
+async fn a_snapshot_only_backend_is_refused_because_attach_cannot_read_snapshots() {
+	let mut fixture = Fixture::compose(
+		agent_runs("grpcs://build-a.example"),
+		vec![("call-1", test_pkg())],
+		|_, _| Reply::Answer(true),
+	);
+	*fixture.host.0.resume.lock() = Some(omp_exec::ResumeSupport::Snapshot);
 	fixture.turn().await;
 	let (result, is_error) = fixture.last_result();
 	assert!(is_error, "{result}");
@@ -1206,7 +1222,7 @@ async fn the_accepted_delegated_residual_still_starts_without_resume() {
 		vec![("call-1", test_pkg())],
 		|_, _| Reply::Answer(true),
 	);
-	*fixture.host.0.no_resume.lock() = true;
+	*fixture.host.0.resume.lock() = Some(omp_exec::ResumeSupport::Unsupported);
 	*fixture.host.0.delegated.lock() = true;
 	fixture.turn().await;
 	let (result, is_error) = fixture.last_result();
