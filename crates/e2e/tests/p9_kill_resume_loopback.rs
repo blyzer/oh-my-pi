@@ -9,9 +9,9 @@
 //! REAPI server that counts every `Execute` and delivers its first operation,
 //! the acceptance, only once a gate is open:
 //!
-//! - (A) The gate is open. The chat is killed with `SIGKILL` after the journal holds the
-//!   accepted handle (ADR 0040 window 5). `omp jobs attach` exits 0, and the
-//!   server saw exactly one `Execute` across the kill and the attach.
+//! - (A) The gate is open. The chat is killed with `SIGKILL` after the journal
+//!   holds the accepted handle (ADR 0040 window 5). `omp jobs attach` exits 0,
+//!   and the server saw exactly one `Execute` across the kill and the attach.
 //! - (B) The gate stays shut, so `Execute` reached the backend and its outcome
 //!   never came back (ADR 0040 window 4). The chat is killed with the
 //!   submission marker and the recovery key journaled and no handle.
