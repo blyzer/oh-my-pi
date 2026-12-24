@@ -189,14 +189,25 @@ pub(crate) mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
+	use std::time::Duration;
+
 	use log::debug;
 	use napi::{Error, Result};
 	use parking_lot::Mutex;
-	use zbus::{blocking::Connection, zvariant::OwnedFd};
+	use zbus::{Connection, connection::Builder, zvariant::OwnedFd};
+
+	use crate::dbus_rt::run;
 
 	/// Message prefix marking "no platform backend present". Mirrored by
 	/// `POWER_BACKEND_UNAVAILABLE_CODE` in `packages/coding-agent`.
 	const POWER_BACKEND_UNAVAILABLE_CODE: &str = "PowerBackendUnavailable";
+	/// Message prefix marking "login1 did not answer in time". Mirrored by
+	/// `POWER_BACKEND_UNRESPONSIVE_CODE` in `packages/coding-agent`.
+	const POWER_BACKEND_UNRESPONSIVE_CODE: &str = "PowerBackendUnresponsive";
+	/// Upper bound on every D-Bus call. Acquisition runs synchronously on the
+	/// JavaScript thread, so a hung service (e.g. a `systemd-logind` stuck in
+	/// uninterruptible sleep) would otherwise freeze prompt dispatch forever.
+	const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 	const LOGIN1_DESTINATION: &str = "org.freedesktop.login1";
 	const LOGIN1_PATH: &str = "/org/freedesktop/login1";
 	const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
@@ -256,35 +267,22 @@ mod platform {
 			// drop a fresh connection on every acquisition.
 			let connection = match &mut *system_bus {
 				Some(connection) => connection,
-				slot => slot.insert(Connection::system().map_err(|error| {
-					// An absent bus socket means this host has no D-Bus at all
-					// (headless container). Tag it with a stable code so callers
-					// can tell "no backend" apart from a bus that exists but
-					// refuses or rejects us, which stays a plain failure.
-					let absent = matches!(
-						&error,
-						zbus::Error::Connection(source, _) | zbus::Error::InputOutput(source)
-							if source.kind() == std::io::ErrorKind::NotFound
-					);
-					let code = if absent {
-						format!("{POWER_BACKEND_UNAVAILABLE_CODE}: ")
-					} else {
-						String::new()
-					};
-					Error::from_reason(format!("{code}Unable to connect to the system bus: {error}"))
-				})?),
+				slot => slot.insert(
+					connect(Builder::system())
+						.map_err(|error| failure("Unable to connect to the system bus", &error))?,
+				),
 			};
-			let reply = match connection.call_method(
+			let reply = match run(connection.call_method(
 				Some(LOGIN1_DESTINATION),
 				LOGIN1_PATH,
 				Some(LOGIN1_MANAGER),
 				"Inhibit",
 				&(what, INHIBIT_WHO, reason, INHIBIT_MODE),
-			) {
+			)) {
 				Ok(reply) => reply,
 				Err(error) => {
 					*system_bus = None;
-					return Err(Error::from_reason(format!("login1 Inhibit failed: {error}")));
+					return Err(failure("login1 Inhibit failed", &error));
 				},
 			};
 			reply.body().deserialize::<OwnedFd>().map_err(|error| {
@@ -296,17 +294,18 @@ mod platform {
 			let mut session_bus = SESSION_BUS.lock();
 			let connection = match &mut *session_bus {
 				Some(connection) => connection,
-				slot => slot.insert(Connection::session().map_err(|error| {
-					Error::from_reason(format!("Unable to connect to the session bus: {error}"))
-				})?),
+				slot => slot.insert(
+					connect(Builder::session())
+						.map_err(|error| failure("Unable to connect to the session bus", &error))?,
+				),
 			};
-			let reply = match connection.call_method(
+			let reply = match run(connection.call_method(
 				Some(SCREENSAVER_DESTINATION),
 				SCREENSAVER_PATH,
 				Some(SCREENSAVER_INTERFACE),
 				"Inhibit",
 				&(INHIBIT_WHO, reason),
-			) {
+			)) {
 				Ok(reply) => reply,
 				Err(error) => {
 					// A method error does not invalidate the shared transport,
@@ -334,19 +333,151 @@ mod platform {
 			};
 			// Best-effort release: ignore errors so a failed UnInhibit never
 			// drops the shared transport out from under other sessions' cookies.
-			let _ = connection.call_method(
+			let _ = run(connection.call_method(
 				Some(SCREENSAVER_DESTINATION),
 				SCREENSAVER_PATH,
 				Some(SCREENSAVER_INTERFACE),
 				"UnInhibit",
 				&(cookie,),
-			);
+			));
 		}
 	}
 
 	impl Drop for AssertionInner {
 		fn drop(&mut self) {
 			self.stop();
+		}
+	}
+
+	/// Open a bus connection whose method calls fail after
+	/// [`DBUS_CALL_TIMEOUT`].
+	fn connect(builder: zbus::Result<Builder<'_>>) -> zbus::Result<Connection> {
+		run(builder?.method_timeout(DBUS_CALL_TIMEOUT).build())
+	}
+
+	/// Map a zbus failure to a napi error, prefixed with a stable code where
+	/// the coding agent treats the failure class specially: an absent bus
+	/// socket means this host has no D-Bus at all (headless container), and a
+	/// timeout means the service is hung. A bus that exists but refuses or
+	/// rejects us stays a plain failure.
+	fn failure(context: &str, error: &zbus::Error) -> Error {
+		let kind = match error {
+			zbus::Error::Connection(source, _) | zbus::Error::InputOutput(source) => source.kind(),
+			_ => return Error::from_reason(format!("{context}: {error}")),
+		};
+		let code = match kind {
+			std::io::ErrorKind::NotFound => POWER_BACKEND_UNAVAILABLE_CODE,
+			std::io::ErrorKind::TimedOut => POWER_BACKEND_UNRESPONSIVE_CODE,
+			_ => return Error::from_reason(format!("{context}: {error}")),
+		};
+		Error::from_reason(format!("{code}: {context}: {error}"))
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::{
+			fs::File,
+			os::{
+				fd,
+				linux::net::SocketAddrExt,
+				unix::net::{SocketAddr, UnixListener},
+			},
+			sync::{
+				atomic::{AtomicUsize, Ordering},
+				mpsc,
+			},
+			thread,
+		};
+
+		use futures::StreamExt;
+		use zbus::{Guid, Message, MessageStream, zvariant::Fd};
+
+		use super::*;
+		use crate::power::PowerAssertion;
+
+		/// Held by each test that installs a fake [`SYSTEM_BUS`]: libtest runs
+		/// tests on parallel threads that share the static.
+		static FAKE_SYSTEM_BUS: Mutex<()> = Mutex::new(());
+
+		/// Serve a bus that answers `Hello` and hands every other call to
+		/// `respond`, replying with the descriptor it returns; `None` swallows
+		/// the call, like a `systemd-logind` stuck in uninterruptible sleep.
+		/// Returns its D-Bus address.
+		fn fake_bus(respond: impl Fn(&Message) -> Option<fd::OwnedFd> + Send + 'static) -> String {
+			static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+			let name = format!(
+				"omp-power-fake-bus-{}-{}",
+				std::process::id(),
+				NEXT_ID.fetch_add(1, Ordering::Relaxed)
+			);
+			let listener =
+				UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+			thread::spawn(move || {
+				let (stream, _) = listener.accept().unwrap();
+				stream.set_nonblocking(true).unwrap();
+				let rt = tokio::runtime::Builder::new_current_thread()
+					.enable_all()
+					.build()
+					.unwrap();
+				rt.block_on(async move {
+					let stream = tokio::net::UnixStream::from_std(stream).unwrap();
+					let server = Builder::unix_stream(stream)
+						.server(Guid::generate())
+						.unwrap()
+						.p2p()
+						.build()
+						.await
+						.unwrap();
+					let mut messages = MessageStream::from(&server);
+					while let Some(Ok(message)) = messages.next().await {
+						let header = message.header();
+						if header.member().is_some_and(|member| member == "Hello") {
+							server.reply(&header, &":1.1").await.unwrap();
+						} else if let Some(inhibitor) = respond(&message) {
+							server.reply(&header, &Fd::from(inhibitor)).await.unwrap();
+						}
+					}
+				});
+			});
+			format!("unix:abstract={name}")
+		}
+
+		#[test]
+		fn an_unanswered_login1_inhibit_fails_as_unresponsive_and_drops_the_bus() {
+			let _guard = FAKE_SYSTEM_BUS.lock();
+			*SYSTEM_BUS.lock() = Some(connect(Builder::address(fake_bus(|_| None).as_str())).unwrap());
+			let (sender, receiver) = mpsc::channel();
+			thread::spawn(move || {
+				let result = AssertionInner::start(Some("sleep"), false, "test");
+				sender
+					.send(result.map(drop).map_err(|error| error.reason))
+					.unwrap();
+			});
+			let result = receiver
+				.recv_timeout(DBUS_CALL_TIMEOUT * 5)
+				.expect("login1 Inhibit blocked past the call timeout");
+			let reason = result.expect_err("a swallowed Inhibit cannot yield an inhibitor");
+			assert!(reason.starts_with("PowerBackendUnresponsive: login1 Inhibit failed"), "{reason}");
+			assert!(SYSTEM_BUS.lock().is_none(), "the hung system bus stays cached");
+		}
+
+		/// A login1 `idle` inhibitor makes desktops (KDE's power daemon, among
+		/// others) suppress screen dimming, DPMS and auto-lock, so the default
+		/// assertion must inhibit only `sleep`.
+		#[test]
+		fn the_default_assertion_inhibits_only_sleep() {
+			let _guard = FAKE_SYSTEM_BUS.lock();
+			let (sender, receiver) = mpsc::channel();
+			let address = fake_bus(move |message| {
+				let (what, ..): (String, String, String, String) =
+					message.body().deserialize().unwrap();
+				sender.send(what).unwrap();
+				Some(File::open("/dev/null").unwrap().into())
+			});
+			*SYSTEM_BUS.lock() = Some(connect(Builder::address(address.as_str())).unwrap());
+			let assertion = PowerAssertion::start(None).unwrap();
+			assert_eq!(receiver.try_recv().as_deref(), Ok("sleep"));
+			drop(assertion);
 		}
 	}
 }
@@ -478,12 +609,10 @@ impl PowerAssertion {
 		#[cfg(target_os = "linux")]
 		{
 			let _ = user;
-			let what = match (effective_idle, system) {
-				(true, true) => Some("idle:sleep"),
-				(true, false) => Some("idle"),
-				(false, true) => Some("sleep"),
-				(false, false) => None,
-			};
+			// login1 `idle` is a screen inhibitor to desktops (KDE maps it to
+			// dimming, DPMS and auto-lock), not a sleep one: only `sleep` keeps
+			// the system awake. Display inhibition stays with `display`.
+			let what = (effective_idle || system).then_some("sleep");
 			Ok(Self { inners: vec![platform::AssertionInner::start(what, display, reason)?] })
 		}
 		#[cfg(target_os = "windows")]

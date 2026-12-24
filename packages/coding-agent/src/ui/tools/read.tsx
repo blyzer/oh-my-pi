@@ -11,12 +11,11 @@
  *
  * Terminal look: `read` (`src/ui/styles/tools/read.ts`), fed by {@link ReadTerm}.
  */
-import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { formatBytes, sanitizeText, splitPathAndSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
+import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { splitUrlScheme } from "../../internal-urls/url-scheme";
-import { type ReadToolDetails, readSelectorRangeStart, splitPathAndSel } from "../../tools/details/read";
+import { type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
 import {
 	formatArtifactErrorNotice,
 	formatFullOutputReference,
@@ -27,6 +26,8 @@ import { shortenPath } from "../../utils/render-utils";
 import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import { fileHref, pendingLinkPath } from "./file-common";
+import { READ_IMAGE_ROLE } from "../transcript/image-links";
+import { InlineMedia, inlineImageTerm } from "../transcript/messages/image";
 import { imageSize } from "../transcript/tool-block";
 import { isReadableUrlPath, readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
@@ -36,10 +37,22 @@ import { StatsFoot } from "./search-common";
 export interface ReadArgs {
 	readonly path?: unknown;
 	readonly file_path?: unknown;
-	/** Legacy range args. */
-	readonly offset?: number;
-	readonly limit?: number;
-	readonly raw?: boolean;
+	/** Legacy/foreign range args translated by {@link ReadTool}. */
+	readonly offset?: number | string;
+	readonly limit?: number | string;
+	readonly start_line?: number | string;
+	readonly end_line?: number | string;
+	readonly startLine?: number | string;
+	readonly endLine?: number | string;
+	readonly from?: number | string;
+	readonly to?: number | string;
+	readonly view_range?: readonly unknown[];
+	readonly viewRange?: readonly unknown[];
+	readonly line_range?: unknown;
+	readonly lineRange?: unknown;
+	readonly range?: unknown;
+	readonly lines?: unknown;
+	readonly raw?: boolean | string;
 }
 
 /** A read of an internal scheme with its own card (process table, settings tree). */
@@ -112,11 +125,59 @@ export function firstSelectorLine(sel: string | undefined): number | undefined {
 	return range ? readSelectorRangeStart(range) : undefined;
 }
 
-/** `:start-end` of legacy offset/limit args ("" without them). */
-function legacyRange(args: ReadArgs | undefined): string {
-	if (args?.offset === undefined && args?.limit === undefined) return "";
-	const start = args.offset ?? 1;
-	const end = args.limit !== undefined ? start + args.limit - 1 : "";
+/** Parse a finite integer from a number or numeric string for display formatting. */
+function displayInt(value: unknown): number | undefined {
+	const n = typeof value === "string" && /^\s*-?\d+\s*$/.test(value) ? Number(value) : value;
+	return typeof n === "number" && Number.isInteger(n) ? n : undefined;
+}
+
+/** `:start-end` of legacy/foreign range args ("" without them or when `path` already has a range). */
+function legacyRange(args: ReadArgs | undefined, existingSel?: string): string {
+	if (!args) return "";
+	if (existingSel && firstSelectorLine(existingSel) !== undefined) return "";
+	const rawRange = args.view_range ?? args.viewRange ?? args.line_range ?? args.lineRange ?? args.range ?? args.lines;
+	if (typeof rawRange === "string" && rawRange.trim()) {
+		return `:${rawRange.trim().replace(/^:/, "")}`;
+	}
+	if (Array.isArray(rawRange) && rawRange.length >= 1) {
+		const start = displayInt(rawRange[0]);
+		const end = rawRange.length >= 2 ? displayInt(rawRange[1]) : start;
+		if (start !== undefined && start > 0) {
+			return `:${start}${end !== undefined && end > 0 ? `-${end}` : "-"}`;
+		}
+	}
+	if (typeof rawRange === "object" && rawRange !== null && !Array.isArray(rawRange)) {
+		const obj = rawRange as Record<string, unknown>;
+		const start = displayInt(obj.start ?? obj.start_line ?? obj.startLine ?? obj.from ?? obj.offset);
+		const end = displayInt(obj.end ?? obj.end_line ?? obj.endLine ?? obj.to);
+		const limit = end === undefined ? displayInt(obj.limit) : undefined;
+		if (start !== undefined || end !== undefined || limit !== undefined) {
+			const s = start ?? 1;
+			const e = end !== undefined ? (end === -1 ? "" : end) : limit !== undefined && limit > 0 ? s + limit - 1 : "";
+			return `:${s}${e !== "" ? `-${e}` : "-"}`;
+		}
+	}
+	const startBound = displayInt(args.start_line ?? args.startLine ?? args.from);
+	const endBound = displayInt(args.end_line ?? args.endLine ?? args.to);
+	if (startBound !== undefined || endBound !== undefined) {
+		const start = startBound ?? 1;
+		const limit = endBound === undefined ? displayInt(args.limit) : undefined;
+		const end =
+			endBound !== undefined
+				? endBound === -1
+					? ""
+					: endBound
+				: limit !== undefined && limit > 0
+					? start + limit - 1
+					: "";
+		return `:${start}${end !== "" ? `-${end}` : "-"}`;
+	}
+	const offset = displayInt(args.offset);
+	const limit = displayInt(args.limit);
+	if (offset === undefined && limit === undefined) return "";
+	if (offset !== undefined && offset < 0 && limit === undefined) return `:${offset}`;
+	const start = offset ?? 1;
+	const end = limit !== undefined && limit > 0 ? start + limit - 1 : "";
 	return `:${start}${end ? `-${end}` : ""}`;
 }
 
@@ -133,7 +194,7 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 	const suffix = details?.suffixResolution;
 	let target = suffix ? shortenPath(suffix.to) : shortenPath(split.path || rawPath);
 	if (split.sel) target += `:${split.sel}`;
-	target += legacyRange(args);
+	target += legacyRange(args, split.sel);
 	const meta: string[] = [];
 	if (suffix) meta.push(`corrected from ${shortenPath(suffix.from)}`);
 	const summary = (details as { summary?: { elidedSpans: number } } | undefined)?.summary;
@@ -162,7 +223,7 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 /** `src/a.ts:40-50` as the terminal head shows it (suffix correction applied). */
 function displayPath(rawPath: string, args: ReadArgs | undefined, details?: ReadToolDetails, fallback = "…"): string {
 	const split = splitTarget(rawPath);
-	return `${shownPath(rawPath, details, fallback)}${split.sel ? `:${split.sel}` : ""}${legacyRange(args)}`;
+	return `${shownPath(rawPath, details, fallback)}${split.sel ? `:${split.sel}` : ""}${legacyRange(args, split.sel)}`;
 }
 
 /** The path part of {@link displayPath}. */
@@ -187,7 +248,12 @@ function readTermLink(
 	const base = split.path || rawPath;
 	const target = readLinkPath(details) ?? (base && !splitUrlScheme(base) ? pendingLinkPath(base) : undefined);
 	if (!target) return {};
-	const line = firstSelectorLine(split.sel) ?? args?.offset;
+	const line =
+		firstSelectorLine(split.sel) ??
+		(() => {
+			const sel = legacyRange(args, split.sel).slice(1);
+			return sel ? readSelectorRangeStart(sel) : undefined;
+		})();
 	return {
 		link: {
 			path: target,
@@ -241,7 +307,8 @@ export function ContentCode(props: {
 
 /** Whether a read shows as Markdown: tagged `text/markdown` and not asked for raw source. */
 export function isMarkdown(details: ReadToolDetails | undefined, args: ReadArgs | undefined): boolean {
-	if (details?.contentType !== "text/markdown" || args?.raw === true) return false;
+	const rawFlag = args?.raw === true || (typeof args?.raw === "string" && args.raw.trim().toLowerCase() === "true");
+	if (details?.contentType !== "text/markdown" || rawFlag) return false;
 	return (
 		splitTarget(rawPathOf(args))
 			.sel?.split(":")
@@ -254,7 +321,7 @@ function readWarnings(details: ReadToolDetails | undefined): { text: string; col
 	const warnings: { text: string; color: string }[] = [];
 	if (details?.resolvedPath)
 		warnings.push({
-			text: `⟦Resolved path: ${shortenPath(details.resolvedPath)}⟧`,
+			text: `Resolved path: ${shortenPath(details.resolvedPath)}`,
 			color: "dim",
 		});
 	const truncation = details?.meta?.truncation;
@@ -263,11 +330,11 @@ function readWarnings(details: ReadToolDetails | undefined): { text: string; col
 		if (fallback?.firstLineExceedsLimit) {
 			let warning = `First line exceeds ${formatBytes(fallback.outputBytes ?? fallback.totalBytes)} limit`;
 			if (truncation.artifactId) warning += `. ${formatFullOutputReference(truncation.artifactId)}`;
-			warnings.push({ text: `⟦${warning}⟧`, color: "warning" });
+			warnings.push({ text: warning, color: "warning" });
 		} else {
 			const parts = [formatTruncationMetaNotice(truncation, details?.meta?.source)];
 			if (details?.meta?.artifactError) parts.push(formatArtifactErrorNotice(details.meta.artifactError));
-			warnings.push({ text: `⟦${parts.join(". ")}⟧`, color: "warning" });
+			warnings.push({ text: parts.join(". "), color: "warning" });
 		}
 	}
 	return warnings;
@@ -284,15 +351,33 @@ function readActivity(args: ReadArgs): ToolActivity {
 	return { label: "Read", detail: sanitizeText(shortenPath(rawPath)) };
 }
 
+/** The `image` node of a read image (decoded only when no native media node shows it). */
+function readPicture(image: { readonly data: string; readonly mimeType: string }, alt: string): JSXNode {
+	const bytes = Buffer.from(image.data, "base64");
+	const size = imageSize(bytes);
+	return (
+		<image
+			blob={registerBlob(bytes, image.mimeType)}
+			alt={alt}
+			w={size?.w}
+			h={size?.h}
+			role={READ_IMAGE_ROLE}
+			term={inlineImageTerm()}
+		/>
+	);
+}
+
 function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, args?: ReadArgs): ToolView | undefined {
 	const details = result.details;
 	const rawPath = rawPathOf(args);
 	const routed = routedScheme(rawPath, details);
 	if (routed) return routed.scheme.presenter.result?.(result, state, args);
-	if (details?.kind === "url" || isReadableUrlPath(rawPath))
+	// The URL card reads URL details; a URL-shaped path whose result carries other details (a `;` list
+	// starting with a URL) draws as a plain read. Without details only the URL card names the URL.
+	if (details?.kind === "url" || (isReadableUrlPath(rawPath) && (result.isError || !details)))
 		return readUrlPresenter.result?.(result as ToolResult<never>, state, {
 			path: rawPath,
-			raw: args?.raw,
+			raw: args?.raw === true || (typeof args?.raw === "string" && args.raw.trim().toLowerCase() === "true"),
 		});
 	const head = readHead(rawPath, args, details);
 	if (result.isError) {
@@ -338,24 +423,19 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 	const content = details?.displayContent?.text ?? stripOutputNotice(resultText(result), details?.meta);
 	const split = splitTarget(rawPath);
 	const warnings = readWarnings(details);
+	const mediaPath = details?.mediaPath;
+	const media = mediaPath && nativeSupports("media") ? <InlineMedia nodeKey="media" path={mediaPath} /> : undefined;
 	const image = result.content.find(
 		block => block.type === "image" && typeof (block as { data?: unknown }).data === "string",
 	) as { data: string; mimeType: string } | undefined;
 	if (image) {
-		const size = imageSize(image.data);
 		const detail = content.trim();
 		return {
 			head,
 			...(suffix ? { tone: "warning" as const } : {}),
 			inline: true,
 			body: [
-				<image
-					blob={registerBlob(Buffer.from(image.data, "base64"), image.mimeType)}
-					alt={shortenPath(suffix?.to ?? split.path) || "image"}
-					w={size?.w}
-					h={size?.h}
-					role="omp.tool.read.image"
-				/>,
+				media ?? readPicture(image, shortenPath(suffix?.to ?? split.path) || "image"),
 				detail.length > 0 && <ansi text={detail} />,
 				foot,
 			],
@@ -377,12 +457,18 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 		head,
 		inline: true,
 		body: [
+			media,
 			markdown ? (
 				<md text={content} />
 			) : (
 				<ContentCode
 					content={content}
-					start={details?.displayContent?.startLine ?? firstSelectorLine(split.sel) ?? args?.offset ?? 1}
+					start={
+						details?.displayContent?.startLine ??
+						firstSelectorLine(split.sel) ??
+						displayInt(args?.offset ?? args?.start_line ?? args?.startLine ?? args?.from) ??
+						1
+					}
 					numbers={details?.displayContent?.lineNumbers}
 					path={split.path}
 				/>
@@ -413,7 +499,14 @@ export const readPresenter: ToolPresenter<ReadArgs, ReadToolDetails> = {
 		const rawPath = rawPathOf(args);
 		const routed = routedScheme(rawPath);
 		if (routed) return routed.scheme.presenter.call?.(args, state);
-		if (isReadableUrlPath(rawPath)) return readUrlPresenter.call?.({ path: rawPath, raw: args.raw }, state);
+		if (isReadableUrlPath(rawPath))
+			return readUrlPresenter.call?.(
+				{
+					path: rawPath,
+					raw: args.raw === true || (typeof args.raw === "string" && args.raw.trim().toLowerCase() === "true"),
+				},
+				state,
+			);
 		return {
 			head: readHead(rawPath, args),
 			inline: true,

@@ -3,18 +3,27 @@
  * native spans, icon and tone, plus its terminal look ({@link SegLook}) —
  * or nothing while it has nothing to show.
  */
-import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
-import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
-import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { pathToFileURL } from "node:url";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
+import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
+import { truncateToWidth } from "../../utils/text-width";
+import type { SessionSpend } from "../../session/session-entries";
+import { sessionSpend, spendSinceFork } from "../../session/session-spend";
+import type { ComposerDraftMode } from "../composer/composer";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
+	compactionMark,
 	contextColor,
 	contextLevel,
 	contextTone,
@@ -69,14 +78,10 @@ interface SegInput {
 	readonly compactThinking: boolean;
 	/** Seed of the session accent; undefined when it is off or the session is unnamed. */
 	readonly accent: string | undefined;
-	/** The active symbol preset is the Nerd Font one. */
-	readonly nerd: boolean;
+	readonly symbols: SymbolSet;
 }
 
-/** Glyphs native spans embed, from the active preset (a native terminal draws their Nerd Font runs as `icon` spans). */
-const UNICODE = presetSymbols("unicode");
-const NERD = presetSymbols("nerd");
-const glyph = (input: SegInput, key: string): string => (input.nerd ? NERD : UNICODE)[key] ?? "";
+const glyph = (input: SegInput, key: string): string => input.symbols.symbol(key);
 
 const span = (t: string, s?: string): TspSpan => (s ? { t, s } : { t });
 
@@ -106,15 +111,14 @@ export function thinkingWord(facts: StatusFacts): string | undefined {
 	return facts.thinkingLevel ?? "off";
 }
 
-/** Look pieces of the thinking display (`◒ high`, `⦸ off`, `⟳ auto`); empty when hidden. */
+/** Look pieces of the thinking display (`◒ high`, `⦸ off`, `⟳ auto`, `⟳ high`); empty when hidden. */
 function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...TextPiece[]] {
 	if (!facts.model?.thinking) return [];
 	if (facts.autoThinking) {
-		const resolved = facts.autoResolvedLevel;
-		if (resolved) return [{ icon: `thinking.${resolved}`, else: resolved, s, space: "none" }];
+		// Keep the auto indicator on a resolved level so it reads differently from a pinned one.
 		return [
 			{ icon: "thinking.autoPending", s },
-			{ t: "auto", s },
+			{ t: facts.autoResolvedLevel ?? "auto", s },
 		];
 	}
 	const level = facts.thinkingLevel ?? "off";
@@ -126,13 +130,55 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
 	return [{ icon: `thinking.${level}`, else: level, s, space: "none" }];
 }
 
-function modelName(facts: StatusFacts): string {
-	const name = facts.model?.name || facts.model?.id || "no-model";
-	return name.startsWith("Claude ") ? name.slice(7) : name;
+/**
+ * `id` and `full` keep the model and provider IDs; name mode uses friendly names.
+ * `showProvider` adds the prefix, and `maxLength` cuts the end with `…`.
+ */
+function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model"] = {}): string {
+	const model = facts.model;
+	const id = model?.id || "no-model";
+	const raw = model?.name || id;
+	const name = raw.startsWith("Claude ") ? raw.slice(7) : raw;
+	let label = name;
+	if (options.display === "id") label = id;
+	else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
+	if (options.showProvider && model?.provider) {
+		const provider =
+			options.display === "id" || options.display === "full" ? model.provider : providerDisplayName(model.provider);
+		label = `${provider}/${label}`;
+	}
+	// Ids and providers can come from custom configs; keep the bar on one row.
+	label = sanitizeStatusText(label);
+	return options.maxLength !== undefined ? truncateToWidth(label, options.maxLength) : label;
 }
 
 const ADVISOR_COLORS = { error: "error", quota_exhausted: "warning", running: "success", idle: "dim" } as const;
 
+/**
+ * The draft's mode in its color, in the brand's place: a shell's language icon (dimmed for a `!!` or
+ * `$$` run kept from the model), `btw`, a tangent's branch and id. Terminal-only: Tern buds the
+ * composer's mode chip instead.
+ */
+export function draftModeView(draft: ComposerDraftMode): SegView {
+	if (draft.kind === "tangent") {
+		return {
+			spans: [span(draft.id, "accent")],
+			look: {
+				pieces: [
+					{ icon: "branch", s: "accent" },
+					{ t: draft.id, s: "accent" },
+				],
+			},
+			icon: "branch",
+		};
+	}
+	if (draft.kind === "btw") return { spans: [span("btw", "btwMode")], look: { pieces: [{ t: "btw", s: "btwMode" }] } };
+	const s = draft.excluded ? `${draft.kind}Mode faint` : `${draft.kind}Mode`;
+	const icon = draft.kind === "python" ? "lang.python" : "lang.shell";
+	return { spans: [span(draft.kind, s)], look: { pieces: [{ icon, s, space: "none" }] }, icon };
+}
+
+/** The brand; a viewed subagent's ghost and id, else the draft's mode, take its place. */
 function piSeg(input: SegInput): SegView {
 	const { facts } = input;
 	if (facts.focusedAgentId) {
@@ -147,6 +193,8 @@ function piSeg(input: SegInput): SegView {
 			"warning",
 		);
 	}
+	if (facts.draft && !nativeRendering()) return draftModeView(facts.draft);
+	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
 	const working = facts.turnStartedAt !== undefined;
 	const piece: LookPiece = {
 		brand: working ? facts.turnStartedAt! : null,
@@ -155,9 +203,9 @@ function piSeg(input: SegInput): SegView {
 			? { fadeFrom: working ? "dim" : lookAccent(input, "accent"), fadeAt: facts.brandEdgeAt }
 			: {}),
 		...(facts.awaitingAnswer ? { awaiting: true } : {}),
-		...(facts.profile ? { profile: facts.profile } : {}),
+		...(profile ? { profile } : {}),
 	};
-	return view(input, facts.profile ? [span(facts.profile, "muted")] : [], [piece], "omp", "muted");
+	return view(input, profile ? [span(profile, "muted")] : [], [piece], "omp", "muted");
 }
 
 function statusSeg(input: SegInput): SegView | null {
@@ -175,16 +223,29 @@ function statusSeg(input: SegInput): SegView | null {
 
 function modelSeg(input: SegInput): SegView {
 	const { facts } = input;
-	const name = modelName(facts);
+	const name = modelLabel(facts, input.options.model);
 	const native = nativeAccent(input, "statusLineModel");
 	const look = lookAccent(input, "statusLineModel");
 	const showLevel = input.options.model?.showThinkingLevel !== false;
 	const thinking = showLevel ? thinkingPieces(facts, look) : [];
 	const compact = input.compactThinking && thinking.length > 0;
-	const pieces: LookPiece[] = [
-		thinking.length > 0 && compact ? { ...thinking[0], lead: true, space: "after" } : { icon: "model", s: look },
-		{ t: name, s: look },
-	];
+	const pieces: LookPiece[] = [];
+	if (thinking.length > 0 && compact) {
+		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
+		// `thinkingPieces` marks a pinned level `space: "none"` for the separate
+		// suffix; here the icon leads the model name, so it — and the auto marker
+		// beside it — keep the usual separator instead of touching.
+		pieces.push({ ...thinking[0], lead: true, space: "after" });
+		if (resolved) {
+			pieces.push({
+				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
+				else: `${resolved} `,
+				lead: true,
+				s: look,
+			});
+		}
+	} else pieces.push({ icon: "model", s: look });
+	pieces.push({ t: name, s: look });
 	const spans: TspSpan[] = [span(name, native)];
 	const advisor = facts.advisor;
 	if (advisor) {
@@ -193,9 +254,10 @@ function modelSeg(input: SegInput): SegView {
 		pieces.push({ icon, s: color, space: "before" });
 		spans.push(span(` ${glyph(input, `icon.${icon[0]}`) || glyph(input, "icon.advisor")}`, color));
 	}
-	if (facts.fastMode) {
-		pieces.push({ icon: "fast", s: look, space: "before" });
-		spans.push(span(` ${glyph(input, "icon.fast")}`, native));
+	if (facts.fastTier) {
+		const icon = facts.fastTier === "ultrafast" ? "rocket" : "fast";
+		pieces.push({ icon, s: look, space: "before" });
+		spans.push(span(` ${input.symbols.icon(icon)}`, native));
 	}
 	if (!compact && thinking.length > 0) pieces.push({ icon: "sep.dot", s: look, space: "none" }, ...thinking);
 	const level = showLevel ? thinkingWord(facts) : undefined;
@@ -209,8 +271,8 @@ function modelSeg(input: SegInput): SegView {
 
 /** Theme token of a thinking level's color. */
 function thinkingToken(level: string): string {
-	const known = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-	return known.includes(level) ? `thinking${level[0]!.toUpperCase()}${level.slice(1)}` : "muted";
+	const color = thinkingColor(level);
+	return color === "thinkingOff" && level !== "off" ? "muted" : color;
 }
 
 function loopLimit(limit: NonNullable<StatusFacts["loop"]>["limit"], now: number): string | undefined {
@@ -236,21 +298,7 @@ function loopCondition(condition: NonNullable<NonNullable<StatusFacts["loop"]>["
 function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
-	const plan = facts.plan;
-	if (plan && (plan.enabled || plan.paused)) {
-		if (plan.paused) {
-			return view(
-				input,
-				[span("Plan (paused)", "warning")],
-				[
-					{ icon: "plan", s: "warning" },
-					{ t: "Plan", s: "warning" },
-					{ icon: "pause", s: "warning", space: "before", else: " (paused)" },
-				],
-				"plan",
-				"warning",
-			);
-		}
+	if (facts.plan) {
 		return view(
 			input,
 			[span("Plan", nativeAccent(input, "accent"))],
@@ -310,6 +358,17 @@ function modeSeg(input: SegInput): SegView | null {
 			"agents",
 		);
 	}
+	if (facts.precise) {
+		return view(
+			input,
+			[span("Precise", nativeAccent(input, "accent"))],
+			[
+				{ icon: "precise", s: accent },
+				{ t: "Precise", s: accent },
+			],
+			"precise",
+		);
+	}
 	const loop = facts.loop;
 	if (loop) {
 		const paused = loop.state === "paused";
@@ -349,6 +408,9 @@ function pathSeg(input: SegInput): SegView {
 	const opts = input.options.path ?? {};
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
+	const truncate = opts.truncate === "end" ? "end" : "start";
+	// The head is cut in terminal cells, like every other width-bound label here.
+	const clamp = truncate === "end" ? (text: string, max: number) => truncateToWidth(text, max) : clampStart;
 	const href = pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
@@ -359,23 +421,23 @@ function pathSeg(input: SegInput): SegView {
 			pathSpans(label),
 			[
 				{ icon: "worktree", s },
-				{ t: clampStart(label, max), s, href },
+				{ t: clamp(label, max), s, href },
 			],
 			"worktree",
 		);
-		return { ...out, look: { ...out.look, truncate: "start" } };
+		return { ...out, look: { ...out.look, truncate } };
 	}
 	const shown = displayCwd(facts.cwd, { home: facts.home, strip, abbreviate: opts.abbreviate !== false });
 	const repo = facts.activeRepoRoot !== undefined ? ` ↳ ${facts.activeRepoRoot}` : "";
-	const spans = pathSpans(opts.maxLength !== undefined ? clampStart(shown.text, opts.maxLength) : shown.text);
+	const spans = pathSpans(opts.maxLength !== undefined ? clamp(shown.text, opts.maxLength) : shown.text);
 	if (repo) spans.push(span(repo, "statusLinePath dim"));
 	const pieces: LookPiece[] = [
 		{ icon: shown.scratch && strip ? "scratchFolder" : "folder", s },
-		{ t: clampStart(shown.text, max), s, href },
+		{ t: clamp(shown.text, max), s, href },
 	];
 	if (repo) pieces.push({ t: repo, s });
 	const out = view(input, spans, pieces, shown.scratch && strip ? "scratch-folder" : "folder");
-	return { ...out, look: { ...out.look, truncate: "start" } };
+	return { ...out, look: { ...out.look, truncate } };
 }
 
 function gitSeg(input: SegInput): SegView | null {
@@ -439,25 +501,45 @@ function statSeg(input: SegInput, value: number, icon: string, color: string): S
 	);
 }
 
+/** The session's own spend and its subagent tree's since it was forked, as the cost segment bills them. */
+function spend(facts: SegInput["facts"]): SessionSpend {
+	const { usage } = facts;
+	return spendSinceFork(
+		sessionSpend(usage.cost, usage.subagentCost ?? 0, facts.subagentTreeCost ?? 0, usage.aiu),
+		facts.forkBaseline,
+	);
+}
+
+/**
+ * Everything the session spent, split by billing: `paid` in dollars, `subscription` on a plan
+ * (the session and its subagents bill as the session does, an advisor as itself). Hosts with
+ * little room (Tern's phone) show one total from these rather than the cost segment's text.
+ */
+export function spendTotals(facts: SegInput["facts"]): { paid: number; subscription: number } {
+	const { own, subagents } = spend(facts);
+	const totals = { paid: 0, subscription: 0 };
+	totals[facts.usingSubscription ? "subscription" : "paid"] += own + subagents;
+	const advisor = facts.advisorCost;
+	if (advisor) totals[advisor.usingSubscription ? "subscription" : "paid"] += advisor.cost;
+	return totals;
+}
+
 function costSeg(input: SegInput): SegView | null {
-	const { facts, nerd } = input;
-	const own = Math.max(0, facts.usage.cost - (facts.usage.subagentCost ?? 0));
+	const { facts, symbols } = input;
+	const { own, subagents, aiu } = spend(facts);
 	const text = billingSummary(
 		{
 			cost: own,
-			subagentCost: Math.max(facts.subagentTreeCost ?? 0, facts.usage.subagentCost ?? 0),
+			subagentCost: subagents,
 			usingSubscription: facts.usingSubscription,
 			premiumRequests: facts.usage.premiumRequests,
 			digits: 2,
 			pricingPeriod: facts.pricingPeriod,
 			advisor: facts.advisorCost,
+			aiu,
+			forkBaseline: facts.forkBaseline,
 		},
-		// A Nerd Font draws the billing glyphs; otherwise their text forms.
-		{
-			nerd,
-			subscription: (nerd ? NERD : UNICODE)["icon.subscription"] ?? "",
-			advisor: (nerd ? NERD : UNICODE)["icon.advisor"] ?? "",
-		},
+		symbols,
 	);
 	if (!text) return null;
 	return view(input, [span(text, "statusLineCost")], [{ t: text, s: "statusLineCost" }]);
@@ -477,6 +559,12 @@ function contextSeg(input: SegInput): SegView {
 		pieces.push({ icon: "auto", s: lit ? lookAccent(input, "accent") : color, space: "before", bare: true });
 		const auto: TspSpan = { t: ` ${glyph(input, "icon.auto")}`, s: lit ? nativeAccent(input, "accent") : color };
 		spans.push(speculation === "running" ? { ...auto, fx: "pulse" } : auto);
+	}
+	if (facts.pendingCompaction) {
+		// A compaction is queued for the next send (the gauge marks its target instead when it carries the context).
+		const shrink = ` ${glyph(input, "context.shrink")}`;
+		spans.push(span(shrink, "accent"));
+		pieces.push({ t: shrink, s: "accent" });
 	}
 	return view(input, spans, pieces, "context", contextTone(level));
 }
@@ -511,7 +599,9 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !quota.resetCredits)) {
+	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	const limited = quota?.limitedAccounts;
+	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -528,8 +618,21 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m", false);
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
-	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
-	const resets = quota.resetCredits;
+	if (quota.monthly && input.facts.model?.provider === "google-ai-ultra") {
+		const percent = Math.round(quota.monthly.percent * 10) / 10;
+		const color = percent >= 95 ? "error" : percent >= 80 ? "warning" : "muted";
+		groups.push([span(`${percent}% used`, color)]);
+	} else if (quota.monthly) {
+		window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	}
+	if (limited) {
+		const spans = [
+			span("limited "),
+			span(`${limited.count}/${limited.total}`, limited.count < limited.total ? "warning" : "error"),
+		];
+		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
+		groups.push(spans);
+	}
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -623,29 +726,25 @@ function treeSeg(input: SegInput): SegView | null {
 		...view(
 			input,
 			[span(label, "accent")],
-			[{ icon: "cmd.tree", s: "accent" }, { t: label, s: "accent" }, { t: " " }, { t: "/tree", s: "dim" }],
+			[{ icon: "tree", s: "accent" }, { t: label, s: "accent" }, { t: " " }, { t: "/tree", s: "dim" }],
 			"tree",
 		),
 		title: `Session tree: ${facts.join(", ")}\nOpen /tree to move between branches`,
 	};
 }
 
-/**
- * The view of segment `id`, or null while it shows nothing. `nerd` says
- * whether the active symbol preset is the Nerd Font one (the glyphs native spans embed).
- */
+/** The view of segment `id` in the active theme, or null while it shows nothing. */
 export function segmentView(
 	id: StatusLineSegmentId,
 	facts: StatusFacts,
 	settings: EffectiveStatusSettings,
-	nerd = false,
 ): SegView | null {
 	const input: SegInput = {
 		facts,
 		options: settings.segmentOptions,
 		compactThinking: settings.compactThinkingLevel ?? false,
 		accent: settings.sessionAccent !== false ? facts.sessionName || undefined : undefined,
-		nerd,
+		symbols: currentTheme().symbols,
 	};
 	const usage = facts.usage;
 	switch (id) {
@@ -698,15 +797,17 @@ export function segmentView(
 			const window = facts.context.window;
 			if (!window) return null;
 			const text = formatNumber(window);
-			return view(
-				input,
-				[span(text, "statusLineContext")],
-				[
-					{ icon: "context", s: "statusLineContext" },
-					{ t: text, s: "statusLineContext" },
-				],
-				"context",
-			);
+			const spans = [span(text, "statusLineContext")];
+			const pieces: LookPiece[] = [
+				{ icon: "context", s: "statusLineContext" },
+				{ t: text, s: "statusLineContext" },
+			];
+			const mark = compactionMark(facts.context);
+			if (mark) {
+				spans.push(span(mark, "dim"));
+				pieces.push({ t: mark, s: "dim" });
+			}
+			return view(input, spans, pieces, "context");
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;
@@ -722,7 +823,7 @@ export function segmentView(
 			return view(input, [span(text)], [{ icon: "time" }, { t: text }], "time");
 		}
 		case "session": {
-			const text = facts.sessionId?.slice(0, 8) || "new";
+			const text = facts.sessionId?.slice(0, 13) || "new"; // full UUIDv7 timestamp; 8 chars collide for ~65s
 			return view(input, [span(text)], [{ icon: "session" }, { t: text }], "session");
 		}
 		case "hostname": {
@@ -743,8 +844,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],

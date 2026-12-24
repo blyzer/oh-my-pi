@@ -262,7 +262,8 @@ pub fn render(source: &impl VizSource, runtime: &Runtime<'_>, options: &Options)
 		p.root_units();
 		// What no drawn command stands for stays explicitly unlocated: a
 		// script whose command was not drawn, or one no command ran (a trap
-		// action). A callout's script is drawn by its calling command.
+		// action). A callout's script or an executed script file is drawn by
+		// its calling command.
 		let mut framed = HashSet::new();
 		for index in 0..source.unit_count() {
 			let Some(unit) = source.unit(index) else {
@@ -375,6 +376,29 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 	result
 }
 
+/// Each run of one setter binds anew (a command prefix per run, a function
+/// body per subshell): only the latest binding of each variable a setter
+/// assigns annotates it, in the place of its first. Watches are in setter
+/// order; an unlocated one names no setter and stays.
+fn latest_bindings(watches: &[Watch]) -> Vec<&Watch> {
+	let mut latest: Vec<&Watch> = Vec::with_capacity(watches.len());
+	let mut setters: HashMap<(NodeKey, &str, Option<&str>), usize> = HashMap::new();
+	for watch in watches {
+		let Some(node) = watch.node else {
+			latest.push(watch);
+			continue;
+		};
+		match setters.entry((node, watch.name.as_str(), watch.scope.as_deref())) {
+			Entry::Occupied(slot) => latest[*slot.get()] = watch,
+			Entry::Vacant(slot) => {
+				slot.insert(latest.len());
+				latest.push(watch);
+			},
+		}
+	}
+	latest
+}
+
 fn attach_annotations(
 	rows: &mut Vec<Row>,
 	watches: &[Watch],
@@ -382,7 +406,10 @@ fn attach_annotations(
 	analysis: &Analysis,
 ) {
 	let mut unlocated = Vec::new();
-	for watch in watches {
+	// Rows already noting a local without binding identity, by id: one note per
+	// row, however many of its locals lack one.
+	let mut noted: HashSet<String> = HashSet::new();
+	for watch in latest_bindings(watches) {
 		let Some(key) = watch.node else {
 			unlocated.push(watch.clone());
 			continue;
@@ -408,7 +435,9 @@ fn attach_annotations(
 					.scope_id
 					.as_deref()
 					.is_none_or(|s| s.contains("unknown"))
+				&& !noted.contains(&row.id)
 			{
+				noted.insert(row.id.clone());
 				row.detail
 					.get_or_insert_with(String::new)
 					.push_str("\nLocal binding identity unavailable; no function frame inferred.");
@@ -1086,7 +1115,7 @@ impl<S: VizSource> Printer<'_, S> {
 			})
 		});
 		if all_simple {
-			// One row per pipeline: `and`/`or` lead each continuation row, so a
+			// One row per pipeline: `&&`/`||` lead each continuation row, so a
 			// chain reads down the page and every command keeps its own status.
 			let mut lead = Vec::new();
 			if let Some(op) = after {
@@ -1146,7 +1175,7 @@ impl<S: VizSource> Printer<'_, S> {
 					prev_stderr = stage.pipe_stderr();
 					let mut prefix = link.to_owned();
 					if si == 0 && p.bang() {
-						prefix.push_str("not ");
+						prefix.push('!');
 					}
 					if si == 0 && p.time().is_some() {
 						prefix.push_str("timed ");
@@ -1165,7 +1194,7 @@ impl<S: VizSource> Printer<'_, S> {
 	fn pipeline(&self, p: Pipeline<'_>, c: &Context<'_>) -> Vec<Segment> {
 		let mut out = Vec::new();
 		if p.bang() {
-			out.push(self.segment(c, p.id(), p.span(), "not ", "kw", false));
+			out.push(self.segment(c, p.id(), p.span(), "!", "op", false));
 		}
 		if p.time().is_some() {
 			out.push(self.segment(c, p.id(), p.span(), "timed ", "badge", false));
@@ -1279,12 +1308,6 @@ impl<S: VizSource> Printer<'_, S> {
 				"chip env",
 				true,
 			));
-		}
-		if idioms && self.builtin(c.key(id)) && name == "cd" && words.len() == 2 {
-			let mut seg = self.segment(c, id, span, format!("cwd {}", values[1]), "badge", true);
-			seg.expanded = Some(c.text(span));
-			out.push(seg);
-			return out;
 		}
 		if idioms && self.builtin(c.key(id)) && name == "set" && words.len() == 2 {
 			let meaning = match values[1].as_str() {
@@ -1470,10 +1493,12 @@ impl<S: VizSource> Printer<'_, S> {
 			unit:     c.unit,
 			source:   c.source,
 		};
-		let text = if matches!(style, "cmd" | "arg") {
-			literal(w).unwrap_or_else(|| printer.word(w))
+		let (text, style) = if matches!(style, "cmd" | "arg") {
+			let value = literal(w);
+			let style = analysis::word_style(w, value.as_deref(), style);
+			(value.unwrap_or_else(|| printer.word(w)), style)
 		} else {
-			printer.word(w)
+			(printer.word(w), style)
 		};
 		let inline = text.contains('‹');
 		let mut seg =
@@ -1663,9 +1688,8 @@ impl<S: VizSource> Printer<'_, S> {
 			},
 			CommandKind::While(v) => {
 				let cond = v.cond();
-				let mut seg =
-					head(self, (if v.until() { "while not " } else { "while " }).into(), "kw");
-				let read = single_list(cond).and_then(|cmd| {
+				let mut seg = head(self, (if v.until() { "until " } else { "while " }).into(), "kw");
+				let read = single_list(cond).filter(|_| !v.until()).and_then(|cmd| {
 					if let CommandKind::Simple(s) = cmd.kind() {
 						(command_name(s).as_deref() == Some("read")).then_some((cmd, s))
 					} else {
@@ -2095,7 +2119,7 @@ impl<S: VizSource> Printer<'_, S> {
 					c,
 					and_or.id(),
 					and_or.span(),
-					if op == AndOrOp::And { " and " } else { " or " },
+					if op == AndOrOp::And { " && " } else { " || " },
 					"op",
 					false,
 				));
@@ -2611,11 +2635,11 @@ fn style_for(style: &str, color: bool) -> Option<String> {
 	};
 	(!text.is_empty()).then_some(text)
 }
-/// Pseudo word drawn for a chain operator.
+/// Operator leading a chain continuation row.
 const fn connector(op: AndOrOp) -> &'static str {
 	match op {
-		AndOrOp::And => "and ",
-		AndOrOp::Or => "or ",
+		AndOrOp::And => "&& ",
+		AndOrOp::Or => "|| ",
 	}
 }
 /// The operator opening `bytes` after blanks — `&&`/`||` (`Some`), which
@@ -3570,7 +3594,7 @@ fn test_words(words: Seq<'_, Word<'_>>, p: &WordPrinter<'_>) -> String {
 			return format!("{} {} \"\"", values[1], if op == "-n" { "!=" } else { "==" });
 		}
 		if op == "!" {
-			return format!("not {}", values[1]);
+			return format!("!{}", values[1]);
 		}
 	}
 	if words.len() == 3 {

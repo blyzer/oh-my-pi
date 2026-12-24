@@ -24,6 +24,15 @@ export function routedLinkSchemes(): readonly string[] {
 	return linkSchemes();
 }
 
+/**
+ * The routed link schemes an `md` node draws as claimed links (reactive): its own `links` (a thought's
+ * `links: []`) narrow the routed set, never widen it, so a click always lands on a scheme the host handles.
+ */
+export function nodeLinkSchemes(own: readonly string[] | undefined): readonly string[] {
+	const routed = linkSchemes();
+	return own === undefined ? routed : own.filter(scheme => routed.includes(scheme));
+}
+
 /** Set the link schemes the host routes (lowercase, without `:`); `md` blocks repaint on a change. */
 export function setLinkSchemes(schemes: Iterable<string>): void {
 	const next = [...new Set(schemes)].sort();
@@ -31,28 +40,18 @@ export function setLinkSchemes(schemes: Iterable<string>): void {
 	if (next.length !== current.length || next.some((scheme, i) => scheme !== current[i])) linkSchemes.set(next);
 }
 
-const look = signal<{ readonly colorful: boolean; readonly mermaid: boolean }>({ colorful: true, mermaid: true });
-
-/** The host's Markdown look settings (palette hues, mermaid diagrams); `md` blocks repaint on a change. */
-export function setMarkdownLook(next: { readonly colorful: boolean; readonly mermaid: boolean }): void {
-	const current = look();
-	if (current.colorful !== next.colorful || current.mermaid !== next.mermaid) look.set(next);
-}
-
 definePainter("md", (node, cx) => {
 	const props = node.props() as TspMarkdownProps;
 	const text = props.text ?? "";
 	if (!text.trim()) return EMPTY_BLOCK;
 	const stream = props.stream === true;
-	const schemes = linkSchemes();
+	const schemes = nodeLinkSchemes(props.links);
 	const frame = renderMarkdownFrame(text, cx.width, {
 		theme: cx.theme,
 		stream,
 		marks: props.marks,
 		hyperlinks: cx.hyperlinks,
 		textSizing: cx.textSizing,
-		colorful: look().colorful,
-		mermaid: look().mermaid,
 		linkSchemes: schemes.length > 0 ? schemes : undefined,
 	});
 	if (frame.rows.length === 0) return EMPTY_BLOCK;

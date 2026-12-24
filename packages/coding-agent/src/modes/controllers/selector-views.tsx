@@ -54,12 +54,23 @@ export function bottomSheetView(key: string, content: JSXNode): JSXNode {
 	);
 }
 
-/** Toned transcript lines (a login or logout outcome): `[color, text]` each. */
+/** Toned transcript lines (a login or logout outcome): `[color, text]` each; a run of `warning` lines is set apart. */
 export function outcomeLinesView(lines: readonly (readonly [color: string, text: string])[]): JSXNode {
+	// Runs of `warning` lines form their own paragraph, so they never read as part of the routine lines around them.
+	const groups: (readonly [color: string, text: string])[][] = [];
+	for (const line of lines) {
+		const group = groups.at(-1);
+		if (group && (group[0]![0] === "warning") === (line[0] === "warning")) group.push(line);
+		else groups.push([line]);
+	}
 	return (
-		<col>
-			{lines.map(([color, text], index) => (
-				<text key={String(index)} spans={[{ s: color, t: text }]} wrap="word" />
+		<col gap="sm">
+			{groups.map((group, at) => (
+				<col key={String(at)}>
+					{group.map(([color, text], index) => (
+						<text key={String(index)} spans={[{ s: color, t: text }]} wrap="word" />
+					))}
+				</col>
 			))}
 		</col>
 	);
@@ -81,7 +92,16 @@ export function firstOfKind(root: UiNode, ...kinds: string[]): UiNode {
 	return root;
 }
 
-/** Tern's rewind page: the replayed turns are its `main`, the bar (the last child) docks under them. */
+/**
+ * What an Agent Hub transcript viewer overlay focuses: its draft editor, else (read-only advisors
+ * render none) the card under the overlay root, whose `onKey` drives Esc, scrolling and hub keys.
+ */
+export function transcriptFocus(root: UiNode): UiNode {
+	const editor = firstOfKind(root, "editor");
+	return editor === root ? layerContent(root) : editor;
+}
+
+/** Tern's rewind page: the replayed turns are its `main`; the bar (the last child) docks under them. */
 export const REWIND_PAGE: PageProps = { role: "omp.rewind", dock: 1 };
 
 /** The bar a page layer docks (its last child), else the layer. */
@@ -92,15 +112,4 @@ export function layerDock(root: UiNode): UiNode {
 /** The screen an overlay layer holds (its first child), else the layer. */
 export function layerContent(root: UiNode): UiNode {
 	return root.children()[0] ?? root;
-}
-
-/** Whether `node` sits under `root` (a node inside a dialog's tree). */
-export function isWithin(node: UiNode, root: UiNode): boolean {
-	const stack = [...root.children()];
-	while (stack.length > 0) {
-		const next = stack.pop()!;
-		if (next === node) return true;
-		stack.push(...next.children());
-	}
-	return false;
 }

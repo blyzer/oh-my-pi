@@ -13,7 +13,16 @@
  *
  * Terminal look: `src/ui/styles/status/status-line.ts`.
  */
-import { type Accessor, computed, For, Index, type JSXNode, Show, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	computed,
+	For,
+	Index,
+	type JSXNode,
+	nativeRendering,
+	Show,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -26,8 +35,9 @@ import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../s
 import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
 import "../styles/status";
 import type { StatusFacts, StatusPlacement } from "./facts";
+import { keyedItems } from "./keyed-items";
 import type { LookPiece, SegLook } from "./look";
-import { effectiveStatusSettings, type SegMotion, segmentView } from "./segments";
+import { draftModeView, effectiveStatusSettings, type SegMotion, segmentView } from "./segments";
 
 /** One `seg` of the bar. */
 export interface StatusSeg {
@@ -59,13 +69,13 @@ export type StatusHookLook = {
 };
 
 /** The bar's segments, in order, for `settings` over `facts`. */
-export function statusSegs(settings: StatusLineSettings, facts: StatusFacts, nerd = false): StatusSeg[] {
+export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): StatusSeg[] {
 	const effective = effectiveStatusSettings(settings);
 	const badge = facts.subagents > 0;
 	const collect = (ids: readonly StatusLineSegmentId[]) =>
 		ids.flatMap(id => {
 			if (badge && id === "subagents") return [];
-			const segView = segmentView(id, facts, effective, nerd);
+			const segView = segmentView(id, facts, effective);
 			return segView ? [{ id, view: segView }] : [];
 		});
 	const left = collect(effective.leftSegments);
@@ -106,6 +116,15 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts, ner
 	}
 	const rightCount = badges.length + right.length;
 	const out: StatusSeg[] = [];
+	// The draft's mode takes the brand's place (`pi`); without the brand it leads the bar and drops last.
+	if (
+		facts.draft &&
+		!nativeRendering() &&
+		!effective.leftSegments.includes("pi") &&
+		!effective.rightSegments.includes("pi")
+	) {
+		out.push({ key: "draft", side: "left", priority: rightCount + left.length + 3, ...draftModeView(facts.draft) });
+	}
 	left.forEach(({ id, view }, index) => {
 		const elastic = id === "path";
 		out.push({
@@ -143,8 +162,6 @@ export interface StatusLineProps {
 	readonly settings: Accessor<StatusLineSettings>;
 	readonly facts: Accessor<StatusFacts>;
 	readonly placement: Accessor<StatusPlacement>;
-	/** The symbol preset is the Nerd Font one (billing units). */
-	readonly nerd?: Accessor<boolean>;
 }
 
 /** The status line's terminal chrome around a composer, drawn on demand. */
@@ -169,6 +186,11 @@ export type StatusTopLook = {
 	readonly context: StatusFacts["context"];
 	readonly autoCompact: boolean;
 	readonly compaction?: StatusFacts["compaction"];
+	/**
+	 * A compaction is queued for the next send: the gauge marks the tokens it cuts down to (at the
+	 * fill's end without a target) and dots the share it cuts.
+	 */
+	readonly shrink?: { readonly targetTokens?: number };
 	/** Dim it all (the view is proxied at a subagent). */
 	readonly faint: boolean;
 };
@@ -176,6 +198,8 @@ export type StatusTopLook = {
 /** Terminal look facts of a bar (`omp.status`). */
 export type StatusBarLook = {
 	readonly groups: "both" | "left";
+	/** The configured separator style, drawn as the plain glyph for it (`plainSeparator`). */
+	readonly separator: StatusLineSeparatorStyle;
 	/** Segments of another bar to draw (the chrome's bars borrow the panel's). */
 	readonly segs?: readonly UiNode[];
 };
@@ -212,16 +236,15 @@ export function createStatusLine(props: StatusLineProps): {
 	/** The bar as a shape shows it: in its top `attachment`, or the full standalone bar without one. */
 	preview(attachment: StatusAttachment | undefined): UiNode;
 } {
-	const segs = computed(() => statusSegs(props.settings(), props.facts(), props.nerd?.() ?? false));
-	const byKey = computed(() => new Map(segs().map(seg => [seg.key, seg])));
-	const keys = computed(() => segs().map(seg => seg.key), {
-		equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
-	});
+	const segs = computed(() => statusSegs(props.settings(), props.facts()));
+	const { byKey, keys } = keyedItems(segs);
 	const hooks = computed(() =>
 		(props.settings().showHookStatus ?? true) ? props.facts().hooks.filter(text => sanitizeStatusText(text)) : [],
 	);
 	let bar: UiNode | undefined;
 	const barSegs = () => bar?.children() ?? [];
+	const separator = (): StatusLineSeparatorStyle =>
+		effectiveStatusSettings(props.settings()).separator ?? "powerline-thin";
 	const top = (attachment: StatusAttachment): UiNode => {
 		const look = (): StatusTopLook => {
 			const settings = effectiveStatusSettings(props.settings());
@@ -229,13 +252,14 @@ export function createStatusLine(props: StatusLineProps): {
 			return {
 				attachment,
 				segs: barSegs(),
-				separator: settings.separator ?? "powerline-thin",
+				separator: separator(),
 				transparent: settings.transparent === true,
 				...(settings.contextLine ? { contextLine: settings.contextLine } : {}),
 				...(settings.sessionAccent !== false && facts.sessionName ? { accent: facts.sessionName } : {}),
 				context: facts.context,
 				autoCompact: facts.autoCompact,
 				...(facts.compaction ? { compaction: facts.compaction } : {}),
+				...(facts.pendingCompaction ? { shrink: facts.pendingCompaction } : {}),
 				faint: facts.focusedAgentId !== undefined,
 			};
 		};
@@ -247,7 +271,9 @@ export function createStatusLine(props: StatusLineProps): {
 		"top-rule-chip": top("top-rule-chip"),
 	};
 	const bottom = (groups: StatusBarLook["groups"]): UiNode =>
-		(<status role="omp.status" term={(): StatusBarLook => ({ groups, segs: barSegs() })} />) as UiNode;
+		(
+			<status role="omp.status" term={(): StatusBarLook => ({ groups, separator: separator(), segs: barSegs() })} />
+		) as UiNode;
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
 		composerStatus(cx, attachment, width) {
@@ -265,7 +291,10 @@ export function createStatusLine(props: StatusLineProps): {
 				}}
 				role="omp.status"
 				transparent={() => props.settings().transparent === true}
-				term={(): StatusBarLook => ({ groups: props.placement().bar === "left" ? "left" : "both" })}
+				term={(): StatusBarLook => ({
+					groups: props.placement().bar === "left" ? "left" : "both",
+					separator: separator(),
+				})}
 			>
 				<For each={keys}>
 					{key => {

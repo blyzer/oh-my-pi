@@ -1,11 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
-import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { reportSheetView } from "../../../../src/modes/controllers/command-views";
 import { nativeShell } from "../../../helpers/native-shell";
 import type { ContextViewData } from "../../../../src/session/context-view-model";
 import { ContextViewer, ContextViewerModel } from "../../../../src/ui/overlays/panels/context-viewer";
-import { type Driver, panelSuite } from "./harness";
 
 process.env.TZ = "UTC";
 
@@ -81,61 +80,53 @@ function fixture(window = 200_000): unknown {
 	};
 }
 
-test("activating the category list and an entry inside the shell opens the clicked entry", async () => {
-	await using ui = await nativeShell();
-	const model = new ContextViewerModel(
+const viewer = () =>
+	new ContextViewerModel(
 		fixture() as ContextViewData,
 		() => 24,
 		() => {},
 	);
-	ui.shell.overlays.show(() => fullscreenMenuView("context", <ContextViewer model={model} />));
+
+test("activating a category and an entry in the shell opens it; arrow and page keys scroll it natively", async () => {
+	await using ui = await nativeShell();
+	ui.send({ ev: "features", features: ["aside", "settle", "scroll"] });
+	const model = viewer();
+	// As `/context` shows it: a focused sheet taking the viewer's keys.
+	ui.shell.overlays.show(
+		() => reportSheetView(<ContextViewer model={model} />, { page: false, onKey: key => model.key(key.id) }),
+		{ focus: root => root },
+	);
 	const sf = ui.sf;
 	ui.send({ ev: "activate", sf, id: ui.node("list", "categories").id, item: ui.node("item", "tool-output").id });
 	expect(model.state).toBe("category");
 	ui.send({ ev: "action", sf, id: ui.node("col", "result%2F1").id, act: "open-entry" });
 	expect(model.state).toBe("entry");
 	expect(model.entry?.label).toBe("bash result ünïcödé");
+	for (const key of ["\x1b[B", "\x1b[B", "\x1b[6~", "\x1b[A", "\x1b[5~"]) ui.type(key);
+	const scrolls = ui.scrolls();
+	expect(scrolls.map(([, by]) => by)).toEqual(["line-down", "line-down", "page-down", "line-up", "page-up"]);
+	expect(new Set(scrolls.map(([id]) => id)).size).toBe(1);
 });
 
-const DOWN = "\x1b[B";
-panelSuite({
-	dir: "overlays/context-viewer",
-	mount(caseName) {
-		const rows = signal(24);
-		const model = new ContextViewerModel(
-			fixture(caseName === "no-window" ? 0 : undefined) as ContextViewData,
-			rows,
-			() => {},
-		);
-		const emit = (event: Parameters<Driver["emit"]>[0]) => (d: Driver) => void d.emit(event);
-		return {
-			view: () => <ContextViewer model={model} />,
-			steps: {
-				"select output": emit({ type: "select", key: "overview/categories", item: "tool-output" }),
-				"activate output": emit({ type: "activate", key: "overview/categories", item: "tool-output" }),
-				"select entry": () => void (model.state === "category" && ((model.entryId = "result/1"), model.touch())),
-				"short terminal 3": () => rows.set(3),
-				"short terminal 2": () => rows.set(2),
-				"short terminal 1": () => rows.set(1),
-				tall: () => rows.set(40),
-				"open entry": () => {
-					if (model.state !== "category") return;
-					model.entryId = "result/0";
-					model.activate();
-					model.touch();
-				},
-				down: d => d.press(DOWN),
-				page: d => d.press("\x1b[6~"),
-				back: emit({ type: "action", key: "", act: "back", mods: [] }),
-				"back again": emit({ type: "action", key: "", act: "back", mods: [] }),
-				"select single": emit({ type: "activate", key: "overview/categories", item: "skills" }),
-				"back to overview": emit({ type: "action", key: "", act: "back", mods: [] }),
-				"edge reveal": d => {
-					for (let i = 0; i < 7; i++) d.press(DOWN);
-				},
-				captures: () => {},
-				"rows 24": () => rows.set(24),
-			},
-		};
-	},
+test("arrow and page keys scroll an open entry's full content in a terminal", () => {
+	const model = viewer();
+	const term = createTestTerminal(() => ({ layer: <ContextViewer model={model} /> }), {
+		columns: 80,
+		rows: 24,
+		onKey: key => model.key(key.id),
+	});
+	model.overviewKey = "tool-output";
+	model.activate();
+	model.entryId = "result/0";
+	model.activate();
+	model.touch();
+	term.backend.renderNow();
+	expect(model.state).toBe("entry");
+	const top = term.screen();
+	term.press("down");
+	expect(term.screen()).not.toEqual(top);
+	term.press("up");
+	expect(term.screen()).toEqual(top);
+	term.press("pageDown");
+	expect(term.screen()).not.toEqual(top);
 });

@@ -1,11 +1,14 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import type { ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type CustomMessage,
 	type CustomMessageContent,
 	isCustomMessageContent,
 	isUserTurnInitiator,
+	LIVE_TRANSCRIPT_ENTRY_TYPE,
+	type LiveTranscriptMessage,
 	normalizeCustomMessagePayload,
 } from "./messages";
 import { titleTextFromSkillPrompt } from "./skill-title-input";
@@ -20,7 +23,7 @@ export interface SessionMessageEntryLike {
 }
 
 /** Persisted custom-message fields consumed by transcript rendering. */
-export interface CustomMessageEntryLike {
+export interface CustomMessageEntryLike extends Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	id: string;
 	parentId: string | null;
@@ -37,11 +40,13 @@ export interface CustomMessageEntryLike {
 export type TranscriptEntryLike = SessionMessageEntryLike | CustomMessageEntryLike;
 
 /** Restore a persisted custom message, rejecting unsendable content. */
-export function customMessageEntryMessage(entry: CustomMessageEntryLike): CustomMessage | undefined {
+export function customMessageEntryMessage(
+	entry: CustomMessageEntryLike,
+): (CustomMessage & Pick<Message, "shakeRewriteAt">) | undefined {
 	if (!isCustomMessageContent(entry.content)) return undefined;
 	const normalized = normalizeCustomMessagePayload(entry);
 	const attribution = entry.attribution === undefined ? undefined : normalized.attribution;
-	return createCustomMessage(
+	const message: CustomMessage & Pick<Message, "shakeRewriteAt"> = createCustomMessage(
 		normalized.customType,
 		normalized.content,
 		normalized.display,
@@ -50,6 +55,33 @@ export function customMessageEntryMessage(entry: CustomMessageEntryLike): Custom
 		attribution,
 		normalized.excludeFromContext,
 	);
+	if (entry.shakeRewriteAt !== undefined) message.shakeRewriteAt = entry.shakeRewriteAt;
+	return message;
+}
+
+/** Restore voice metadata for session replay without making it a selectable/replayable agent turn. */
+export function liveTranscriptEntryMessage(data: unknown, timestamp: string): LiveTranscriptMessage | undefined {
+	if (!isRecord(data)) return undefined;
+	const { role, text, delegationId } = data;
+	if (
+		(role !== "user" && role !== "assistant") ||
+		typeof text !== "string" ||
+		!text.trim() ||
+		(delegationId !== undefined && typeof delegationId !== "string")
+	) {
+		return undefined;
+	}
+	const at = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+	if (!Number.isFinite(at)) return undefined;
+	return {
+		role: "custom",
+		customType: LIVE_TRANSCRIPT_ENTRY_TYPE,
+		content: text,
+		details: role,
+		display: true,
+		excludeFromContext: true,
+		timestamp: at,
+	};
 }
 
 /** Restore the message represented by a transcript entry. */
@@ -73,17 +105,25 @@ export function isUserRequestEntry(entry: TranscriptEntryLike | { type: string }
 /** How many trailing entries a transcript selector replays at open; older history loads on demand. */
 const RECENT_ENTRIES = 600;
 
+/** Whether `entry` opens a selector turn: any message but a tool result, which folds into the call before it. */
+function opensTurn(entry: TranscriptEntryLike): boolean {
+	// A custom message is checked without restoring it: restored, it is a `custom` message whenever it is one.
+	return entry.type === "message" ? entry.message.role !== "toolResult" : isCustomMessageContent(entry.content);
+}
+
 /**
- * The tail of a long branch for replay, starting at a user request so calls and their results
- * stay together; the whole branch when it is short or holds no request to start at.
+ * The tail of a long branch for replay: at most {@link RECENT_ENTRIES} entries, from the first
+ * that opens a turn, so calls and their results stay together. Only when the whole window is
+ * tool results does it reach back to the call they belong to; the whole branch when it is short.
  */
-export function recentTranscriptEntries<T extends TranscriptEntryLike>(
-	entries: readonly T[],
-	limit = RECENT_ENTRIES,
-): readonly T[] {
-	if (entries.length <= limit) return entries;
-	for (let index = entries.length - limit; index > 0; index--) {
-		if (isUserRequestEntry(entries[index]!)) return entries.slice(index);
+export function recentTranscriptEntries<T extends TranscriptEntryLike>(entries: readonly T[]): readonly T[] {
+	if (entries.length <= RECENT_ENTRIES) return entries;
+	const cut = entries.length - RECENT_ENTRIES;
+	for (let index = cut; index < entries.length; index++) {
+		if (opensTurn(entries[index]!)) return entries.slice(index);
+	}
+	for (let index = cut - 1; index > 0; index--) {
+		if (opensTurn(entries[index]!)) return entries.slice(index);
 	}
 	return entries;
 }
@@ -131,7 +171,7 @@ export function textContent(content: string | ReadonlyArray<{ type: string; text
 }
 
 /** Well-formed image blocks in order: a `[Image #N]` marker in the text names the Nth. */
-export function imageContent(content: string | ReadonlyArray<TextContent | ImageContent>): ImageContent[] {
+export function imageContent(content: string | ReadonlyArray<UserContentBlock>): ImageContent[] {
 	if (typeof content === "string") return [];
 	return content.filter(
 		(block): block is ImageContent =>

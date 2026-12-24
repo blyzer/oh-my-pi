@@ -231,6 +231,30 @@ fn raw_is_exact_for_every_layer_combination() {
 	}
 }
 
+/// Pseudo colors each argument by its shape, as Raw does: flags, paths,
+/// quoted strings, bare numbers; a plain word stays `arg`.
+#[test]
+fn pseudo_arguments_carry_their_shape_styles() {
+	let f = Fixture::new("git log --oneline -n 5 src/main.rs 'two words' plain");
+	let p = f.present(&[], &Options::default());
+	let style = |text: &str| {
+		p.rows
+			.iter()
+			.flat_map(|r| &r.segments)
+			.find(|s| s.text == text)
+			.unwrap_or_else(|| panic!("no segment {text:?}"))
+			.style
+			.clone()
+	};
+	assert_eq!(style("git").as_deref(), Some("cmd"));
+	assert_eq!(style("--oneline").as_deref(), Some("flag"));
+	assert_eq!(style("-n").as_deref(), Some("flag"));
+	assert_eq!(style("5").as_deref(), Some("num"));
+	assert_eq!(style("src/main.rs").as_deref(), Some("path"));
+	assert_eq!(style("two words").as_deref(), Some("str"));
+	assert_eq!(style("plain").as_deref(), Some("arg"));
+}
+
 #[test]
 fn pseudo_preserves_control_fallback_and_function_parameters() {
 	let f = Fixture::new(
@@ -240,7 +264,7 @@ fn pseudo_preserves_control_fallback_and_function_parameters() {
 	);
 	let output = text(&f.present(&[], &Options::default()).rows);
 	for expected in
-		["def f(arg1):", "for x in", "is_file(", "else:", "match ", "\n  and false\n  or print"]
+		["def f(arg1):", "for x in", "is_file(", "else:", "match ", "\n  && false\n  || print"]
 	{
 		assert!(output.contains(expected), "missing {expected}: {output}");
 	}
@@ -299,13 +323,13 @@ fn setup_and_pipeline_idioms_restore_real_operands() {
 	);
 	let mut options = Options::default();
 	let folded = text(&f.present(&[], &options).rows);
-	for expected in ["cwd /tmp", "exports all", "⏱ 3s", "may fail", "⇣ last 2"] {
+	for expected in ["exports all", "⏱ 3s", "may fail", "⇣ last 2"] {
 		assert!(folded.contains(expected), "{folded}");
 	}
 	options.layers.idioms = false;
 	let plain = text(&f.present(&[], &options).rows);
 	for expected in
-		["cd /tmp", "set -a", "set +a", "timeout 3 curl", "2>&1", "tail -n 2", " or true"]
+		["cd /tmp", "set -a", "set +a", "timeout 3 curl", "2>&1", "tail -n 2", " || true"]
 	{
 		assert!(plain.contains(expected), "{plain}");
 	}

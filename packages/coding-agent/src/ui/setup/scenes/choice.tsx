@@ -7,7 +7,7 @@
  */
 import { batch, For, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatKey } from "../../keys/format";
+import { formatKey } from "@oh-my-pi/pi-tui/theme/keys";
 import type { SceneContext } from "../types";
 import { listKeyId } from "../../../config/keybindings/matchers";
 
@@ -18,9 +18,13 @@ export interface Choice<T extends string> {
 	readonly detail: string;
 }
 
-/** A key as the active glyph preset draws it (`enter` → `⏎`, or `Enter` in ASCII mode). */
+/**
+ * A key spelled out in words (`enter` → `Enter`, `escape` → `Esc`) whatever the
+ * glyph preset: setup runs before the user has picked glyphs their font can
+ * draw, so keycap glyphs could render as `?` exactly where the user needs them.
+ */
 export function keyLabel(key: string): string {
-	return formatKey(key, { preset: currentTheme().symbols.preset, platform: process.platform });
+	return formatKey(key, { preset: "ascii", platform: process.platform });
 }
 
 /** The list pointer of the glyphs in use now (a list keeps the one it was built with). */
@@ -37,7 +41,7 @@ export class ChoiceModel<T extends string> {
 	readonly #context: SceneContext;
 	readonly #preview?: (value: T) => void;
 	readonly #commit: (value: T) => void | Promise<void>;
-	readonly #skip?: () => void;
+	readonly #skip?: () => void | Promise<void>;
 
 	constructor(options: {
 		context: SceneContext;
@@ -45,7 +49,7 @@ export class ChoiceModel<T extends string> {
 		initial: T;
 		preview?: (value: T) => void;
 		commit: (value: T) => void | Promise<void>;
-		skip?: () => void;
+		skip?: () => void | Promise<void>;
 	}) {
 		this.choices = options.choices;
 		this.selected = signal<T>(options.initial);
@@ -80,10 +84,11 @@ export class ChoiceModel<T extends string> {
 		this.#context.finish("done");
 	}
 
-	skip(): void {
+	async skip(): Promise<void> {
 		if (this.#finished) return;
 		this.#finished = true;
-		batch(() => this.#skip?.());
+		const pending = batch(() => this.#skip?.());
+		if (pending) await pending;
 		this.#context.finish("skipped");
 	}
 
@@ -101,7 +106,7 @@ export class ChoiceModel<T extends string> {
 				void this.commit();
 				return true;
 			case "escape":
-				this.skip();
+				void this.skip();
 				return true;
 		}
 		const digit = /^[1-9]$/.test(key.id) ? Number(key.id) : 0;

@@ -3,10 +3,7 @@ import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
 /** Bytes off a stream's end a view reads: screens of text, not the megabyte a stream keeps. */
 const STREAM_TAIL_BYTES = 64 * 1024;
 
-/**
- * A place a run's command writes that is not its own output: a pipe between
- * two of its stages, or a file it redirects into.
- */
+/** A place a run's command writes besides its own output: a pipe between two stages, or a redirect target file. */
 export interface ShellStream {
 	/** Stable within the run (`pipe:1`, `file:2`, see {@link shellStreamId}). */
 	readonly id: string;
@@ -19,7 +16,6 @@ export interface ShellStream {
 	readonly node?: string;
 	/** Bytes written so far; a file's size. */
 	readonly bytes: number;
-	/** Whether more may arrive. */
 	readonly open: boolean;
 	/** Milliseconds since the UNIX epoch of its last write (a pipe's open time before any; 0 when unknown). */
 	readonly modified: number;
@@ -29,10 +25,9 @@ export interface ShellStream {
 
 /** A stream's id among its run's sources: `pipe:<n>`, or `file:<n>` for a redirected file. */
 export function shellStreamId(info: PipeStreamInfo): string {
-	return `${info.file ? "file" : "pipe"}:${info.id}`;
+	return `${info.kind}:${info.id}`;
 }
 
-/** The newest text of stream `id` from its first whole line on; undefined for binary data. */
 function streamTail(streams: PipeStreams, id: number, total: number): string | undefined {
 	const chunk = streams.read(id, Math.max(0, total - STREAM_TAIL_BYTES));
 	if (!chunk) return "";
@@ -44,49 +39,108 @@ function streamTail(streams: PipeStreams, id: number, total: number): string | u
 
 /** A run's tapped pipes and redirected files as {@link ShellStream}s, oldest first. */
 export function nativeShellStreams(streams: PipeStreams): ShellStream[] {
-	return streams.list().map(info => ({
-		id: shellStreamId(info),
-		kind: info.file ? "file" : "pipe",
-		producer: info.producer,
-		consumer: info.consumer,
-		...(info.node !== undefined ? { node: info.node } : {}),
-		bytes: info.total,
-		open: info.open,
-		modified: info.modified,
-		tail: () => streamTail(streams, info.id, info.total),
-	}));
+	return streams.list().flatMap(info =>
+		info.kind === "output"
+			? []
+			: [
+					{
+						id: shellStreamId(info),
+						kind: info.kind,
+						producer: info.producer,
+						consumer: info.consumer,
+						...(info.node !== undefined ? { node: info.node } : {}),
+						bytes: info.total,
+						open: info.open,
+						modified: info.modified,
+						tail: () => streamTail(streams, info.id, info.total),
+					},
+				],
+	);
 }
 
-/** One entry of a view's source menu: the run's own output, or one stream. */
-export interface ShellStepSource {
-	/** {@link OWN_OUTPUT} or a stream id. */
+/** The id of a run's own output among its {@link OutputSource}s. */
+export const OWN_OUTPUT = "out";
+/** A source written within this window reads as flowing. */
+export const FLOW_WINDOW_MS = 1_500;
+
+/** One output source of a run: its own output, or a stream it writes. */
+export interface OutputSource {
 	readonly id: string;
-	/** Short name: `Output`, a file's name (with its directory when names collide), a pipe's two programs. */
 	readonly label: string;
-	/** What it is on one line: a file's path or a pipe's two stages, and its size. */
 	readonly detail?: string;
+	/** Nothing written to it yet. */
+	readonly empty: boolean;
+	readonly open: boolean;
+	readonly modified?: number;
+	/** Execution node that writes it (a stream's producer). */
+	readonly node?: string;
+	/** Its newest text; undefined for binary data. Read for the shown source only. */
+	tail(): string | undefined;
 }
 
-/** The source a {@link ShellSteps} view shows now. */
-export interface ShellStepView {
-	/** {@link OWN_OUTPUT}, a stream id, or `step:<node>` for a step's slice of the own output. */
-	readonly id: string;
-	/** Its name: a source's {@link ShellStepSource.label}, or a step's command text. */
-	readonly label: string;
-	/** What it is: a stream's {@link ShellStepSource.detail}; for a step's slice, that it is the step's own output. */
-	readonly note?: string;
-	/** The shown stream. */
-	readonly stream?: ShellStream;
-	/** Its text; undefined for a stream of binary data. */
-	readonly text: string | undefined;
-	/** More may arrive. */
+/** A run's own output as {@link outputSources} takes it. */
+export interface OwnOutput {
+	/** Its tail while the run goes on; its final text once settled. */
+	readonly text: string;
+	/** Milliseconds since the UNIX epoch the command last wrote its own output; undefined while it wrote none. */
+	readonly modified?: number;
+	/** The run goes on. */
 	readonly open: boolean;
-	/** It was written within {@link FLOW_WINDOW_MS}. */
-	readonly flowing: boolean;
-	/** The user chose it (a step or a menu entry); otherwise the view follows the run. */
-	readonly pinned: boolean;
-	/** Execution nodes of the presentation that write it: the step the command highlights. */
+}
+
+/**
+ * A run's output sources: its own output first, then the streams it writes, oldest first. A settled
+ * run that never wrote its own output counts it empty: its `text` is only a result notice
+ * (`(no output, exit code 0)`), so a stream with text stands in for it ({@link liveSource}).
+ */
+export function outputSources(own: OwnOutput, streams: readonly ShellStream[]): OutputSource[] {
+	const sources: OutputSource[] = [
+		{
+			id: OWN_OUTPUT,
+			label: "Output",
+			empty: own.text === "" || (!own.open && own.modified === undefined),
+			open: own.open,
+			modified: own.modified,
+			tail: () => own.text,
+		},
+	];
+	for (const stream of streams) {
+		sources.push({
+			id: stream.id,
+			label: stream.kind === "file" ? stream.consumer : `${stream.producer} | ${stream.consumer}`,
+			detail: stream.kind === "file" ? `written by ${stream.producer}` : "pipe",
+			empty: stream.bytes === 0,
+			open: stream.open,
+			modified: stream.modified || undefined,
+			node: stream.node,
+			tail: () => stream.tail(),
+		});
+	}
+	return sources;
+}
+
+/**
+ * The source a view follows unless the user picked one, among {@link outputSources}: the run's own
+ * output while it flows, else the open stream written last when that is newer than the own output
+ * (`make > build.log`, or `cargo build 2>&1 | tail -3` until `tail` prints). With no own output at
+ * all, a finished stream with text stands in for it too. The jobs sheet's output pane and the wait
+ * card's console follow it.
+ */
+export function liveSource(sources: readonly OutputSource[], now: number): OutputSource {
+	const own = sources[0]!;
+	if (own.modified !== undefined && now - own.modified < FLOW_WINDOW_MS) return own;
+	let live: OutputSource | undefined;
+	for (let i = 1; i < sources.length; i++) {
+		const source = sources[i]!;
+		if (!source.open && (source.empty || !own.empty)) continue;
+		if (!live || (source.modified ?? 0) > (live.modified ?? 0)) live = source;
+	}
+	if (!live || (!own.empty && (live.modified ?? 0) <= (own.modified ?? 0))) return own;
+	return live;
+}
+
+/** The step a shell view highlights. */
+export interface ShellStepView {
+	/** Execution nodes of the presentation that write the shown source. */
 	readonly focus: readonly string[];
-	/** The run's own output, then each stream, labelled. */
-	readonly sources: readonly ShellStepSource[];
 }

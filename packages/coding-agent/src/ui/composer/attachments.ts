@@ -1,16 +1,6 @@
-/**
- * What a draft can hold besides typed text: collapsed pastes and attachment
- * chips. Both are atoms in the text: deleting into one deletes all of it.
- *
- * - A paste of more than 10 lines or 1000 characters collapses to
- *   `[Paste #N, +L lines]` / `[Paste #N, C chars]`; the content comes back on
- *   submit.
- * - A chip (`📄 #1`, `📷 #1`, `🎬 #2`: the symbol preset's `chip.*` glyph and
- *   a number) stands for a text attachment, an image or a video. In the
- *   terminal each chip takes its own color from a fixed palette.
- */
-
-export type ChipKind = "paste" | "image" | "video";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
+import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
 /** An image the draft carries (base64 bytes). */
 export interface DraftImage {
@@ -19,78 +9,80 @@ export interface DraftImage {
 	readonly mimeType: string;
 }
 
-/** One atom of the draft. */
-export interface Atom {
-	/** The text the atom occupies in the draft. */
-	readonly label: string;
-	/** A chip (attachment), a collapsed paste's marker, or a token chip (`/skill:name`) standing for its command. */
-	readonly kind: ChipKind | "marker" | "token";
-	/** Its number among its kind (`#N`). */
-	readonly n: number;
-	/** What the atom expands to on submit (pasted text, an image reference); the label itself when absent. */
-	readonly expansion?: string;
-	/** What a text chip shows when it differs from what it submits (a wrapped paste). */
-	readonly content?: string;
-	readonly image?: DraftImage;
-	/** A token chip's span style (a theme style token). */
-	readonly s?: string;
-	/** A token chip's file (a path) and the line it opens at, linked where the terminal draws links. */
-	readonly link?: { readonly path: string; readonly line?: number };
+/** A draft image's blob id, riding on the image so its bytes are hashed and registered once. */
+const kBlob = Symbol("composer.imageBlob");
+
+interface DraftImageWithBlob extends DraftImage {
+	[kBlob]?: string;
 }
 
-/** Lines over which a paste collapses into a marker. */
+/**
+ * The blob id of a draft image, its bytes registered so a terminal can be sent them: what the
+ * chip's token in the field and the picture on its card name.
+ */
+export function draftImageBlob(image: DraftImage): string {
+	const tagged = image as DraftImageWithBlob;
+	tagged[kBlob] ??= registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+	return tagged[kBlob];
+}
+
+export type PixelSize = RichTextPixelSize;
+
+/**
+ * An attachment whose chip is in the draft before its image is ready (`Composer.beginAttachment`):
+ * the chip's card shows how far along it is until it lands or fails.
+ */
+export interface AttachmentLoad {
+	/** How far along the image is: 0–1, `undefined` while unknown. */
+	progress(fraction: number | undefined): void;
+	/** The image is ready: the chip stands for `image` (`size` pixels, its file `link`) from now on. */
+	land(image: DraftImage, size: PixelSize | undefined, link: string | undefined): void;
+	/** There is no image after all: the chip leaves the draft. */
+	fail(): void;
+}
+
+/**
+ * An audio attachment whose chip is in the draft while probing/transcoding runs
+ * (`Composer.beginAudioAttachment`): the chip's card tracks progress until it lands or fails.
+ */
+export interface AudioAttachmentLoad {
+	/** How far along preparation is: 0–1, `undefined` while unknown. */
+	progress(fraction: number | undefined): void;
+	/** The audio is ready: the chip stands for `audio` (with optional duration, file `link`, and waveform peaks). */
+	land(
+		audio: AudioContent,
+		duration: number | undefined,
+		link: string | undefined,
+		waveform?: readonly number[],
+	): void;
+	/** Audio preparation failed: the chip leaves the draft. */
+	fail(): void;
+}
+
+/**
+ * The draft image and pixel size of a picture the terminal handed back (Tern's annotator, a
+ * `change` event's value), when `value` is one: a PNG or JPEG with base64 bytes, whole positive
+ * width and height.
+ */
+export function pictureDraftImage(
+	value: unknown,
+): { readonly image: DraftImage; readonly size: PixelSize } | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	if (!("mime" in value && "data" in value && "w" in value && "h" in value)) return undefined;
+	const { mime, data, w, h } = value;
+	if (mime !== "image/png" && mime !== "image/jpeg") return undefined;
+	if (typeof data !== "string" || data === "") return undefined;
+	if (typeof w !== "number" || typeof h !== "number") return undefined;
+	if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w < 1 || h < 1) return undefined;
+	return { image: { type: "image", data, mimeType: mime }, size: { w, h } };
+}
+
+/** Lines over which a paste collapses into a text chip. */
 export const PASTE_MAX_LINES = 10;
-/** Characters over which a paste collapses into a marker. */
+/** Characters over which a paste collapses into a text chip. */
 export const PASTE_MAX_CHARS = 1000;
 
-/** Whether pasted `text` collapses into a marker. */
+/** Whether pasted `text` collapses into a text chip. */
 export function collapsesPaste(text: string): boolean {
 	return text.split("\n").length > PASTE_MAX_LINES || text.length > PASTE_MAX_CHARS;
-}
-
-/** The marker of paste `n` holding `text`. */
-export function pasteMarker(n: number, text: string): string {
-	const lines = text.split("\n").length;
-	return lines > PASTE_MAX_LINES ? `[Paste #${n}, +${lines} lines]` : `[Paste #${n}, ${text.length} chars]`;
-}
-
-/** Default chip glyphs (the unicode symbol preset). */
-const CHIP_GLYPHS: Record<ChipKind, string> = { image: "📷", video: "🎬", paste: "📄" };
-
-/** A chip label: the kind's glyph from `symbol` (a symbol-key lookup) and its number. */
-export function chipLabel(kind: ChipKind, n: number, symbol?: (key: string) => string): string {
-	return `${symbol?.(`chip.${kind}`) || CHIP_GLYPHS[kind]} #${n}`;
-}
-
-const PALETTE: readonly string[] = ["#ffb366", "#7dcfff", "#bd93f9", "#69dc9e", "#ff8dbc", "#f0df78"];
-
-/** The color of chip `n` of `kind` (each kind starts at its own palette offset). */
-export function chipColor(kind: ChipKind, n: number): string {
-	const offset = kind === "image" ? -1 : kind === "video" ? 1 : 2;
-	return PALETTE[(((n + offset) % PALETTE.length) + PALETTE.length) % PALETTE.length]!;
-}
-
-/** Ranges of the atoms present in `text`, in text order. */
-export function atomRanges(text: string, atoms: readonly Atom[]): { from: number; to: number; atom: Atom }[] {
-	const out: { from: number; to: number; atom: Atom }[] = [];
-	for (const atom of atoms) {
-		let at = text.indexOf(atom.label);
-		while (at !== -1) {
-			out.push({ from: at, to: at + atom.label.length, atom });
-			at = text.indexOf(atom.label, at + atom.label.length);
-		}
-	}
-	return out.sort((a, b) => a.from - b.from);
-}
-
-/** `text` with every atom replaced by its expansion. */
-export function expandAtoms(text: string, atoms: readonly Atom[]): string {
-	let out = "";
-	let at = 0;
-	for (const range of atomRanges(text, atoms)) {
-		if (range.from < at) continue;
-		out += text.slice(at, range.from) + (range.atom.expansion ?? range.atom.label);
-		at = range.to;
-	}
-	return out + text.slice(at);
 }

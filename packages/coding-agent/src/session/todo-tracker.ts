@@ -45,7 +45,10 @@ const MARKDOWN_PROMPT_PREFIX_RE = /^(?:>\s*)?(?:(?:[-*+]|\d+[.)])\s+)*/;
 const PROMPT_LABEL_RE = /^(?:q(?:uestion)?|ask)\s*\d*\s*[:.)-]\s*/i;
 const INLINE_EMPHASIS_RE = /(\*\*|__)(.*?)\1/g;
 const OPTION_LINE_RE = /^(?:[-*+]|\d+[.)])\s+\S/;
-const RECOMMENDATION_RE = /^(?:i(?:'d| would)?\s+recommend|(?:my\s+)?recommendation)\b/i;
+// A recommendation hands the choice back rather than answering it: English/Chinese lead
+// words, or the `➡️` that leads each recommended answer in the grilling skill's rounds (#17253).
+const RECOMMENDATION_RE =
+	/^(?:\u27A1\uFE0F?|(?:i(?:'d| would)?\s+recommend|(?:my\s+)?recommendation)\b|recommended\s*[:：]|我?(?:推荐|建议))/iu;
 const CHOICE_CONFIRMATION_RE = /^(?:go|proceed|continue|stick)\s+with\b/i;
 const QUESTION_PROMPT_RE =
 	/^(?:what|which|when|where|why|how|who|whom|whose|do|does|did|can|could|would|will|should|is|are|am|may|shall)\b/i;
@@ -98,6 +101,8 @@ export interface TodoTrackerHost {
 	getEnabledToolNames(): string[];
 	toolRegistry(): Map<string, AgentTool>;
 	planModeEnabled(): boolean;
+	/** Whether the active goal's token budget is spent; the runtime has told the model to stop new work. */
+	goalBudgetLimited(): boolean;
 	/** Whether prewalk will hand off after its plan nudge owns todo creation. */
 	prewalkWillHandoff(): boolean;
 	consumeLastServedToolChoiceLabel(): string | undefined;
@@ -113,6 +118,7 @@ export class TodoTracker {
 	#reminderAwaitingProgress = false;
 	#mutationsSinceLastTouch = 0;
 	#midRunNudgeCount = 0;
+	#goalPaused = false;
 
 	constructor(host: TodoTrackerHost) {
 		this.#host = host;
@@ -149,6 +155,16 @@ export class TodoTracker {
 		this.#reminderAwaitingProgress = false;
 		this.#mutationsSinceLastTouch = 0;
 		this.#midRunNudgeCount = 0;
+		this.#goalPaused = false;
+	}
+
+	/**
+	 * Records the goal entering or leaving `paused`. A pause stops continuation while the agent is
+	 * blocked on the user, so stop-time reminders stay silent until a resume or the next prompt's
+	 * {@link resetCycle}; a goal left parked across prompts does not silence ordinary work.
+	 */
+	setGoalPaused(paused: boolean): void {
+		this.#goalPaused = paused;
 	}
 
 	/** Records a completed tool result before asynchronous event processing begins. */
@@ -192,22 +208,23 @@ export class TodoTracker {
 			const trimmedPromptText = promptText.trimEnd();
 			if (trimmedPromptText.endsWith("?") || trimmedPromptText.endsWith("!")) return undefined;
 		}
-		const activeToolNames = this.#host.getActiveToolNames();
-		if (!activeToolNames.includes("todo")) {
-			logger.warn("Eager todo enforcement skipped because todo is not active", { activeToolNames });
-			return undefined;
-		}
+		// Subagents run without `todo` by design (todos are parent-owned), so a
+		// missing tool is an expected state here, not a misconfiguration.
+		if (!this.#host.getActiveToolNames().includes("todo")) return undefined;
+		const model = mode === "always" ? this.#host.model() : undefined;
+		const toolChoice = model && buildNamedToolChoice("todo", model);
 		const message: AgentMessage = {
 			role: "custom",
 			customType: EAGER_TODO_PRELUDE_MESSAGE_TYPE,
-			content: prompt.render(eagerTodoPrompt, { ...this.#buildEagerPreludeContext(), forced: mode === "always" }),
+			content: prompt.render(eagerTodoPrompt, {
+				...this.#buildEagerPreludeContext(),
+				forced: toolChoice !== undefined,
+			}),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
 		if (promptText === undefined || mode === "preferred") return { message };
-		const model = this.#host.model();
-		const toolChoice = buildNamedToolChoice("todo", model);
 		if (!toolChoice) {
 			logger.warn(
 				"Eager todo proceeding with the reminder only because the current model does not support a forced todo tool_choice",
@@ -251,7 +268,7 @@ export class TodoTracker {
 	/** Checks a terminal assistant turn and schedules continuation for incomplete todos. */
 	async checkCompletion(message: AssistantMessage): Promise<boolean> {
 		if (this.#host.consumeLastServedToolChoiceLabel() === "user-force") return false;
-		if (this.#host.planModeEnabled()) return false;
+		if (this.#host.planModeEnabled() || this.#host.goalBudgetLimited() || this.#goalPaused) return false;
 		if (this.#reminderAwaitingProgress) {
 			logger.debug("Todo completion: prior reminder still awaiting agent action; staying silent", {
 				attempt: this.#reminderCount,
@@ -503,15 +520,14 @@ function isAwaitingUserAnswer(message: AssistantMessage): boolean {
 	if (closingAsk(lastParagraph) !== "none") return true;
 	// A one-line closing note ("Repository unchanged, no commits.") does not withdraw an
 	// instruction in the paragraph before it. A question there may be self-answered by
-	// that note ("Do you need…?\n\nNo, …"), so it does not count.
+	// that note ("Do you need…?\n\nNo, …"), but not by a recommendation, which leaves the
+	// choice open ("❓ Q1 - …?\n\n➡️ Recommended: accept.").
 	const previousParagraph = paragraphs.at(-2)?.trim();
-	if (
-		previousParagraph &&
-		!lastParagraph.includes("\n") &&
-		!OPTION_LINE_RE.test(lastParagraph) &&
-		closingAsk(previousParagraph) === "cue"
-	) {
-		return true;
+	if (previousParagraph && !OPTION_LINE_RE.test(lastParagraph)) {
+		const previousAsk = closingAsk(previousParagraph);
+		if (previousAsk === "cue" && !lastParagraph.includes("\n")) return true;
+		const openingLine = lastParagraph.split(/\r?\n/, 1)[0];
+		if (previousAsk !== "none" && RECOMMENDATION_RE.test(promptLine(openingLine).text)) return true;
 	}
 	const lines = text.split(/\r?\n/);
 

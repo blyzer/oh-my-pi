@@ -22,14 +22,19 @@
 //!   it, so `echo x | cmd arg` and `cmd arg` inside a `while read` loop leave
 //!   the input to its reader. Stdin it cannot pass on fails the command with
 //!   status 2.
+//! - An argument that is a job spec (`%1`, `%%`, `%name`) naming a job of the
+//!   invoking shell that runs a program stays as written in `argv`; the request
+//!   also carries that program's OS pid for it, so a command taking pids can
+//!   accept job specs as `kill` does.
 //! - The reply's stdout and stderr are written to the command's own fds 1 and
 //!   2; its exit code, clamped to `0..=255`, is the command's status. A failed
 //!   call reports `NAME: <reason>` on stderr with status 1.
 //! - A `TERM`, `INT`, `KILL`, `HUP` or `QUIT` cancels the command like an extra
 //!   (status 130), and the reply of the call it abandons is ignored.
-//! - The commands are scoped to one `Shell::run`: once it ends, calls in flight
-//!   end and later ones fail with status 1 without reaching the handler (a
-//!   background job that outlived its run), and the names no longer resolve.
+//! - The commands are scoped to one `Shell::run` and the background jobs it
+//!   leaves running: a job keeps them after its run returned. Once the run and
+//!   the last of those jobs ended, calls in flight end and fail with status 1;
+//!   other runs and their jobs never see them.
 
 use std::{
 	fmt,
@@ -85,6 +90,10 @@ pub struct SessionCommandRequest {
 	/// Stdin read to end of file when an argument is a bare `-`; empty
 	/// otherwise.
 	pub stdin: String,
+	/// Arguments that are job specs naming a job of the invoking shell that
+	/// runs a program, each with that program's OS pid (`jobs -x`'s
+	/// substitution); empty when none is.
+	pub jobs:  Vec<(String, u32)>,
 }
 
 /// What a session command writes and the status it ends with.
@@ -123,8 +132,21 @@ pub struct SessionCommands {
 	/// [`FIRST_REF`] plus its index.
 	names:   Arc<[BString]>,
 	handler: Arc<dyn SessionCommandHandler>,
-	/// Cancelled once the run these commands belong to ended ([`RunLease`]).
+	/// Cancelled once the run these commands belong to and its jobs ended
+	/// ([`RunLease`]).
 	ended:   CancellationToken,
+	/// A run's lease, held only to be dropped: the last clone holding it ends
+	/// the commands.
+	_lease:  Option<Arc<LeaseEnd>>,
+}
+
+/// Ends a run's commands when the last holder of its lease lets go.
+struct LeaseEnd(CancellationToken);
+
+impl Drop for LeaseEnd {
+	fn drop(&mut self) {
+		self.0.cancel();
+	}
 }
 
 impl fmt::Debug for SessionCommands {
@@ -144,7 +166,7 @@ impl SessionCommands {
 		let mut names: Vec<BString> = names.into_iter().map(BString::from).collect();
 		names.sort_unstable();
 		names.dedup();
-		Self { names: names.into(), handler, ended: CancellationToken::new() }
+		Self { names: names.into(), handler, ended: CancellationToken::new(), _lease: None }
 	}
 
 	/// The [`NativeRef`] of the command `name`, if it is one of these.
@@ -182,12 +204,18 @@ impl SessionCommands {
 			.skip(1)
 			.map(|arg| arg.to_str_lossy().into_owned())
 			.collect();
+		let jobs = inv
+			.jobs
+			.iter()
+			.map(|(spec, pid)| (spec.to_str_lossy().into_owned(), *pid))
+			.collect();
 		let [stdin, stdout, stderr] = inv.stdio;
 		let stdin = argv.iter().any(|arg| arg == "-").then_some(stdin);
 		let cancel = CancellationToken::new();
 		let call = Call {
 			name,
 			argv,
+			jobs,
 			cwd: inv.cwd.to_str_lossy().into_owned(),
 			stdin,
 			stdout,
@@ -257,28 +285,25 @@ fn command_index(cmd: NativeRef) -> Option<usize> {
 }
 
 /// The session commands of one [`Shell::run`](crate::Shell::run): the
-/// commands it hands out end when it is dropped.
+/// commands it hands out end once it and every clone of them (the host keeps
+/// one for each session run while the run or a job it left runs) are dropped.
 pub(crate) struct RunLease(SessionCommands);
 
 impl RunLease {
 	/// A lease on `commands` for one run.
 	pub(crate) fn new(commands: &SessionCommands) -> Self {
+		let ended = CancellationToken::new();
 		Self(SessionCommands {
-			names:   Arc::clone(&commands.names),
+			names: Arc::clone(&commands.names),
 			handler: Arc::clone(&commands.handler),
-			ended:   CancellationToken::new(),
+			_lease: Some(Arc::new(LeaseEnd(ended.clone()))),
+			ended,
 		})
 	}
 
 	/// The commands, for the session runs of this run.
 	pub(crate) fn commands(&self) -> SessionCommands {
 		self.0.clone()
-	}
-}
-
-impl Drop for RunLease {
-	fn drop(&mut self) {
-		self.0.ended.cancel();
 	}
 }
 
@@ -308,6 +333,7 @@ pub fn reserved_command_names() -> Vec<&'static str> {
 struct Call {
 	name:    String,
 	argv:    Vec<String>,
+	jobs:    Vec<(String, u32)>,
 	cwd:     String,
 	/// `None` when no argument is `-`: stdin is never read.
 	stdin:   Option<FdRef>,
@@ -327,7 +353,7 @@ struct Failure {
 impl Call {
 	/// The command, to its status.
 	async fn run(self) -> i32 {
-		let Self { name, argv, cwd, stdin, stdout, stderr, handler, ended, cancel } = self;
+		let Self { name, argv, jobs, cwd, stdin, stdout, stderr, handler, ended, cancel } = self;
 		let work = async {
 			let reply = tokio::select! {
 				biased;
@@ -335,7 +361,7 @@ impl Call {
 					status: FAILED,
 					reason: "the shell run that provided this command has ended".to_owned(),
 				}),
-				reply = serve(&name, argv, cwd, stdin, &*handler) => reply,
+				reply = serve(&name, argv, jobs, cwd, stdin, &*handler) => reply,
 			};
 			match reply {
 				Ok(SessionCommandResult { stdout: out, stderr: err, exit_code }) => {
@@ -362,6 +388,7 @@ impl Call {
 async fn serve(
 	name: &str,
 	argv: Vec<String>,
+	jobs: Vec<(String, u32)>,
 	cwd: String,
 	stdin: Option<FdRef>,
 	handler: &dyn SessionCommandHandler,
@@ -372,7 +399,7 @@ async fn serve(
 			.map_err(|reason| Failure { status: BAD_STDIN, reason })?,
 		None => String::new(),
 	};
-	let request = SessionCommandRequest { name: name.to_owned(), argv, cwd, stdin };
+	let request = SessionCommandRequest { name: name.to_owned(), argv, cwd, stdin, jobs };
 	handler
 		.call(request)
 		.await

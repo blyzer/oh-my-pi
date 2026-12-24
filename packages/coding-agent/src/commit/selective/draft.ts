@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
+import { parseGitBool } from "../../utils/git-config";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
 import {
 	type Attribution,
@@ -39,13 +40,28 @@ import {
 	toLines,
 	UNRECORDED,
 } from "./attribution";
-import type { ChangeJournal, ChangeRecord } from "./journal";
+import type { ChangeJournal, ChangeRecord, RecordedWrite } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** Files above this size are selected whole, without line attribution. */
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** Git mode of a symlink. */
 const SYMLINK_MODE = "120000";
+/** ASCII `\` and `/`; neither byte occurs inside a multi-byte UTF-8 sequence. */
+const BACKSLASH = 0x5c;
+const SLASH = 0x2f;
+
+/**
+ * A symlink target as git stores it. Windows reports targets with `\` separators; Git for
+ * Windows writes them with `/`, so a literal target would differ from HEAD's blob and break
+ * the link on every other platform.
+ */
+function linkTargetGitForm(target: Buffer): Buffer {
+	if (process.platform !== "win32") return target;
+	for (let i = 0; i < target.length; i++) if (target[i] === BACKSLASH) target[i] = SLASH;
+	return target;
+}
+
 /** Concurrent file reads while building a draft. */
 const READ_CONCURRENCY = 16;
 /** First-parent commits walked back from HEAD to find where it was when recording began. */
@@ -54,8 +70,8 @@ const RECENT_COMMIT_LIMIT = 256;
 const COMMIT_DATE_SLACK_MS = 1000;
 /** Display cap for one change line. */
 const LINE_DISPLAY_CHARS = 160;
-/** Unrecorded paths the summary names; the rest are counted. */
-const UNRECORDED_LIST_LIMIT = 12;
+/** Paths the summary names per unselected category; the rest are counted. */
+const UNSELECTED_LIST_LIMIT = 12;
 
 /** Scope selector: `undefined` → caller + subagents; `"self"`; `"*"`; agent id(s), each with its subagents. */
 export type ScopeSpec = string | readonly string[] | undefined;
@@ -263,14 +279,28 @@ interface PendingFile {
 }
 
 /**
+ * Refuse a Git checkout colocated with Jujutsu: advancing Git HEAD directly leaves jj's snapshotted
+ * working-copy change behind as a duplicate head.
+ */
+export async function assertNotColocatedJj(gitRoot: string): Promise<void> {
+	const jjRoot = vcs.jj(gitRoot)?.root();
+	if (jjRoot && (await fs.realpath(jjRoot)) === (await fs.realpath(gitRoot))) {
+		throw new Error(
+			"Selective commits would leave a duplicate of Jujutsu's working-copy change in this colocated workspace; commit with `jj` instead (`jj commit`, `jj split`).",
+		);
+	}
+}
+
+/**
  * Build a draft of the repository's current changes for the agents in scope.
- * @throws when `cwd` is not inside a git checkout or the scope names an unknown agent.
+ * @throws when `cwd` is not inside a git checkout, is a Jujutsu workspace, or the scope names an unknown agent.
  */
 export async function createDraft(source: DraftSource): Promise<Draft> {
 	if (vcs.isPureJj(source.cwd)) throw new Error("Selective commits need git; this is a Jujutsu workspace.");
 	const repo = vcs.git(source.cwd);
 	if (!repo) throw new Error(`Not inside a git repository: ${source.cwd}`);
 	const root = repo.info().repoRoot;
+	await assertNotColocatedJj(root);
 	const [headSha, branch] = await Promise.all([repo.headSha(source.signal), repo.currentBranch(source.signal)]);
 	const head = headSha ?? null;
 
@@ -287,7 +317,6 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const realDirs = new Map<string, string>();
 	const byPath = new Map<string, ChangeRecord[]>();
 	for (const record of records) {
-		if (record.type !== "change") continue;
 		let rel = path.relative(root, record.path);
 		if (rel.startsWith("..") || path.isAbsolute(rel)) {
 			const dir = path.dirname(record.path);
@@ -305,10 +334,17 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		else byPath.set(rel, [record]);
 	}
 
-	const [statusText, staged] = await Promise.all([
+	const [statusText, staged, fileModeValue, symlinksValue] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
 		repo.changedFiles({ cached: true }, source.signal),
+		repo.configGet("core.fileMode", source.signal),
+		repo.configGet("core.symlinks", source.signal),
 	]);
+	const worktree = {
+		root,
+		fileMode: parseGitBool(fileModeValue) ?? true,
+		symlinks: parseGitBool(symlinksValue) ?? true,
+	};
 	const dirty = parseDirtyPathsWithStatus(statusText);
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);
 	const headModes = new Map(
@@ -317,16 +353,18 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			: [],
 	);
 	const recent = head && byPath.size > 0 ? await recentCommits(repo, head, byPath, source.signal) : [];
+	const reachable = reachability(root);
 	const files: FileChange[] = [];
 	const skipped: string[] = [];
 	const load = (entry: { path: string }) =>
 		loadFile(
 			repo,
-			root,
+			worktree,
 			{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 			entry.path,
 			byPath.get(entry.path) ?? [],
 			source.journal,
+			reachable,
 			source.signal,
 		);
 	for (const chunk of await readChunks(root, dirty)) {
@@ -461,20 +499,85 @@ async function headMovedSince(
 }
 
 /**
+ * Memoized test that every directory above a repo-relative path is a real directory. Git does not
+ * follow a symlinked directory: a tracked path behind one is deleted, even though reading through
+ * the link may find a file there.
+ */
+function reachability(root: string): (file: string) => Promise<boolean> {
+	const dirs = new Map<string, Promise<boolean>>();
+	const isDir = (dir: string): Promise<boolean> => {
+		if (dir === ".") return Promise.resolve(true);
+		let result = dirs.get(dir);
+		if (result === undefined) {
+			result = isDir(path.posix.dirname(dir)).then(
+				async above =>
+					above &&
+					fs.lstat(path.join(root, dir)).then(
+						stat => stat.isDirectory(),
+						error => {
+							if (isEnoent(error)) return false;
+							throw error;
+						},
+					),
+			);
+			dirs.set(dir, result);
+		}
+		return result;
+	};
+	return file => isDir(path.posix.dirname(file));
+}
+
+/**
+ * The contents around `writes` to convert to git form, in order. A write mostly starts from what the
+ * previous one left, so a content equal to the one before it is listed once.
+ */
+function snapshotInputs(file: string, writes: readonly RecordedWrite[] = []): PendingFile["inputs"] {
+	const encoder = new TextEncoder();
+	const inputs: PendingFile["inputs"] = [];
+	let last: string | undefined;
+	for (const write of writes) {
+		for (const text of [write.before, write.after]) {
+			if (text === null || text === last) continue;
+			last = text;
+			inputs.push({ path: file, data: encoder.encode(text) });
+		}
+	}
+	return inputs;
+}
+
+/** `writes` as line snapshots, from `converted`: their {@link snapshotInputs} in git form. */
+function recordedEdits(writes: readonly RecordedWrite[], converted: readonly Uint8Array[]): RecordedEdit[] {
+	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+	let next = 0;
+	let last: string | undefined;
+	let lines: readonly string[] = [];
+	const linesOf = (text: string | null): readonly string[] => {
+		if (text === null) return toLines(null);
+		if (text !== last) {
+			last = text;
+			lines = toLines(decoder.decode(converted[next++]));
+		}
+		return lines;
+	};
+	return writes.map(write => ({ actor: write.agent, before: linesOf(write.before), after: linesOf(write.after) }));
+}
+
+/**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
  * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
- * for content compared in its git form.
+ * for content compared in its git form. A path `reachable` rejects is absent from the worktree.
  */
 async function loadFile(
 	repo: VcsGitRepo,
-	root: string,
+	worktree: { root: string; fileMode: boolean; symlinks: boolean },
 	head: { sha: string | null; mode: string | null; recent: readonly RecentCommit[] },
 	file: string,
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
+	reachable: (file: string) => Promise<boolean>,
 	signal?: AbortSignal,
 ): Promise<FileChange | PendingFile | "skip" | undefined> {
-	const absolute = path.join(root, file);
+	const absolute = path.join(worktree.root, file);
 	if (head.mode === "160000") {
 		const stat = await fs.lstat(absolute).catch(error => {
 			if (!isEnoent(error)) throw error;
@@ -501,18 +604,26 @@ async function loadFile(
 	}
 	let workBytes: Uint8Array | null = null;
 	let mode: string | null = null;
-	try {
-		const stat = await fs.lstat(absolute);
-		if (stat.isSymbolicLink()) {
-			mode = SYMLINK_MODE;
-			workBytes = await fs.readlink(absolute, { encoding: "buffer" });
-		} else if (!stat.isFile()) return "skip";
-		else {
-			mode = stat.mode & 0o111 ? "100755" : "100644";
-			workBytes = await fs.readFile(absolute);
+	let isLink = false;
+	if (await reachable(file)) {
+		try {
+			const stat = await fs.lstat(absolute);
+			if (stat.isSymbolicLink()) {
+				isLink = true;
+				mode = SYMLINK_MODE;
+				workBytes = linkTargetGitForm(await fs.readlink(absolute, { encoding: "buffer" }));
+			} else if (!stat.isFile()) return "skip";
+			else {
+				// Git keeps the indexed mode for plain-file symlinks and, with fileMode off, ignores
+				// executable-bit changes to regular files. The draft uses HEAD as its base index.
+				if (!worktree.symlinks && head.mode === SYMLINK_MODE) mode = SYMLINK_MODE;
+				else if (worktree.fileMode) mode = stat.mode & 0o111 ? "100755" : "100644";
+				else mode = head.mode === "100755" ? "100755" : "100644";
+				workBytes = await fs.readFile(absolute);
+			}
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
 		}
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
 	}
 	if (head.mode === null && mode === null) return undefined;
 	const base = {
@@ -543,10 +654,10 @@ async function loadFile(
 		return { ...base, head: null, work: null, whole: { reason, before, after } };
 	};
 	// Symlinks commit as their link target, whole; this also covers a file replaced by a link and back.
-	// The link target stays literal; a regular file that replaced a link is stored in its git form.
+	// A link's target stays literal; a regular file, even one standing in for a link, is stored in its git form.
 	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) {
 		const stored =
-			mode === SYMLINK_MODE || workBytes === null
+			isLink || workBytes === null
 				? workBytes
 				: (await repo.worktreeToGit([{ path: file, data: workBytes }], signal))[0];
 		return whole("symlink", stored);
@@ -554,36 +665,38 @@ async function loadFile(
 	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
 	const headBytes =
 		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
+	const headText = headBytes === null ? null : decodeText(headBytes);
+	// Recorded history matters only for the writes HEAD does not hold yet, and not at all when
+	// HEAD's side is not text: such a file is committed whole.
+	const history = journal && records.length > 0 && headText !== undefined ? journal : null;
 	const [snapshots, headMoved] = await Promise.all([
-		journal && records.length > 0 ? journal.snapshots(records) : undefined,
+		history?.snapshots(records, headText),
 		head.sha && head.mode && records.length > 0
 			? headMovedSince(repo, head.sha, file, records[0].at, head.recent)
 			: false,
 	]);
-	const encoder = new TextEncoder();
-	const recorded = (snapshots ?? []).flatMap(snapshot => [snapshot.before, snapshot.after]);
-	const inputs = [
-		...(workBytes === null ? [] : [workBytes]),
-		...recorded.flatMap(text => (text === null ? [] : [encoder.encode(text)])),
-	].map(data => ({ path: file, data }));
+	const inputs = snapshotInputs(file, snapshots);
+	if (workBytes !== null) inputs.unshift({ path: file, data: workBytes });
 	return {
 		inputs,
 		async finish(cleaned) {
-			let next = 0;
-			const gitForm = workBytes === null ? null : cleaned[next++];
-			const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-			const snapshotLines = (text: string | null) => toLines(text === null ? null : decoder.decode(cleaned[next++]));
-			const headText = headBytes === null ? null : decodeText(headBytes);
+			const gitForm = workBytes === null ? null : cleaned[0];
 			const workText = gitForm === null ? null : decodeText(gitForm);
 			if (headText === undefined || workText === undefined) return whole("content", gitForm);
 			if (headText === workText) return head.mode === mode ? undefined : whole("mode", gitForm);
+			let writes = snapshots;
+			let converted = workBytes === null ? cleaned : cleaned.slice(1);
+			// A replay that starts at HEAD's content opens with the write that left it, `converted[0]` in git
+			// form. That differs from HEAD when HEAD was committed before an attribute that cleans it (CRLF
+			// under `text eol=lf`), or when git keeps the CRLF the write put in: then replay every write.
+			if (history && writes?.[0]?.settled && headBytes !== null && Buffer.compare(converted[0], headBytes) !== 0) {
+				writes = await history.snapshots(records);
+				const entries = snapshotInputs(file, writes);
+				converted = entries.length > 0 ? await repo.worktreeToGit(entries, signal) : [];
+			}
 			const headLines = toLines(headText);
 			const workLines = toLines(workText);
-			const edits = snapshots?.map((snapshot): RecordedEdit => ({
-				actor: snapshot.agent,
-				before: snapshotLines(snapshot.before),
-				after: snapshotLines(snapshot.after),
-			}));
+			const edits = writes && recordedEdits(writes, converted);
 			const steps = historySteps(headLines, edits ?? [], workLines);
 			const attribution = attribute(headLines, steps, workLines, headMoved);
 			const change: TextFileChange = { ...base, head: headText, work: workText };
@@ -679,6 +792,8 @@ export class Draft {
 	readonly skipped: readonly string[];
 	/** Whether the session keeps a change journal; without one nothing is attributed. */
 	readonly journaled: boolean;
+	/** Characters of file text the draft holds (each changed file's HEAD and worktree content); the `commit` prelude budgets its kept drafts by it. */
+	readonly textChars: number;
 	#files: FileChange[];
 
 	constructor(init: DraftInit) {
@@ -692,6 +807,9 @@ export class Draft {
 		this.skipped = init.skipped;
 		this.journaled = init.journaled;
 		this.#files = init.files;
+		let chars = 0;
+		for (const file of init.files) chars += (file.head?.length ?? 0) + (file.work?.length ?? 0);
+		this.textChars = chars;
 	}
 
 	/** Changed paths in the draft. */
@@ -777,6 +895,24 @@ export class Draft {
 		const pattern = target.grep === undefined ? undefined : new RegExp(target.grep);
 		// Plan every file before changing any: a unit missing from one file rejects the whole request.
 		const plans = files.map(file => ({ file, ops: this.#targetOps(file, target.units, pattern) }));
+		// A bare path selects every unit of the file, so refuse when that adds lines of no agent in scope.
+		if (
+			take &&
+			target.path !== undefined &&
+			!target.units?.length &&
+			pattern === undefined &&
+			!this.#isGlob(target.path)
+		) {
+			for (const { file, ops } of plans) {
+				if (ops === "whole") continue;
+				const foreign = this.#foreignUnits(file);
+				if (foreign.length > 0) {
+					throw new Error(
+						`${file.path}: take() without units would add lines that are not yours: ${foreign.join(", ")}. Check them with show("${file.path}"), then name the units you mean to take.`,
+					);
+				}
+			}
+		}
 		let touched = 0;
 		for (const { file, ops } of plans) {
 			if (ops === "whole") {
@@ -795,6 +931,21 @@ export class Draft {
 			throw new Error(`No change line matches /${target.grep}/.`);
 		}
 		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).`;
+	}
+
+	/** Units of `file` that hold lines of no agent in scope (pre-existing or another agent's) and are not yet selected. */
+	#foreignUnits(file: FileChange): string[] {
+		const { hunks } = lineAttribution(file);
+		const names: string[] = [];
+		hunks.forEach((hunk, hunkIndex) => {
+			[...hunkUnits(hunk).values()].forEach((unitOps, unitIndex) => {
+				const actor = unitOps[0].by;
+				const foreign = actor === PRE || (!isPseudoActor(actor) && !this.scope.has(actor));
+				if (!foreign || unitOps.every(op => file.selected.has(op.id))) return;
+				names.push(`${hunkIndex + 1}${unitLetter(unitIndex)} (${actorName(actor)})`);
+			});
+		});
+		return names;
 	}
 
 	/** Ops a target covers in `file`; `"whole"` for files without line attribution. */
@@ -821,7 +972,7 @@ export class Draft {
 				known.add(id);
 				if (wanted && !wanted.includes(String(hunkIndex + 1)) && !wanted.includes(id)) return;
 				if (pattern && !unitOps.some(op => pattern.test(op.text))) return;
-				ops.push(...unitOps);
+				for (const op of unitOps) ops.push(op);
 			});
 		});
 		if (wanted) {
@@ -844,11 +995,16 @@ export class Draft {
 		return matched;
 	}
 
+	/** A path argument is a glob unless it names one changed file exactly. */
+	#isGlob(target: string): boolean {
+		return /[*?[{]/.test(target) && !this.#files.some(file => file.path === target);
+	}
+
 	/** Resolve an exact path, glob, or unique path suffix. Only ambiguous suffixes throw. */
 	#resolve(target: string): FileChange[] {
 		const exact = this.#files.find(file => file.path === target);
 		if (exact) return [exact];
-		if (/[*?[{]/.test(target)) {
+		if (this.#isGlob(target)) {
 			const glob = new Bun.Glob(target);
 			return this.#files.filter(file => glob.match(file.path));
 		}
@@ -874,20 +1030,41 @@ export class Draft {
 		}
 		const selected: string[] = [];
 		const review: string[] = [];
+		let firstReviewPath: string | undefined;
 		const otherAgents = new Map<string, number>();
-		/** Changed by nobody on record: nothing selected, nothing to review, no agent outside the scope. */
-		const unrecorded: FileChange[] = [];
+		type PathList = { count: number; rows: string[] };
+		const leftOut: PathList = { count: 0, rows: [] };
+		let mixedLeftOut = 0;
+		const unrecorded: PathList = { count: 0, rows: [] };
+		const addPath = (list: PathList, file: FileChange, details?: string) => {
+			list.count++;
+			if (list.rows.length >= UNSELECTED_LIST_LIMIT) return;
+			const size =
+				details ?? (file.whole ? `whole ${wholeLabel(file)}` : `${formatCounts(file.counts)}${modeChange(file)}`);
+			list.rows.push(`  · ${file.path}  ${size}`);
+		};
 		for (const file of this.#files) {
 			const counted = this.#describeFile(file);
 			if (counted.selected) selected.push(counted.selected);
 			review.push(...counted.review);
+			if (counted.review.length > 0) firstReviewPath ??= file.path;
 			for (const agent of counted.outOfScopeAgents) otherAgents.set(agent, (otherAgents.get(agent) ?? 0) + 1);
-			if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) {
-				unrecorded.push(file);
+			if (counted.leftOut) {
+				addPath(leftOut, file, counted.leftOut.details);
+				if (counted.leftOut.mixed) mixedLeftOut++;
+			} else if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) {
+				addPath(unrecorded, file);
 			}
 		}
 		lines.push(selected.length > 0 ? "Selected:" : "Selected: nothing", ...selected);
-		if (review.length > 0) lines.push("Review:", ...review);
+		if (firstReviewPath !== undefined) {
+			const target = JSON.stringify(firstReviewPath);
+			lines.push(
+				"Review:",
+				...review,
+				`  → show(${target}) lists unit ids; take(${target}, units) only the units your edits or commands (formatter, generator) produced.`,
+			);
+		}
 		if (otherAgents.size > 0) {
 			const parts = [...otherAgents].map(([agent, count]) => {
 				const running = this.agents.find(candidate => candidate.id === agent)?.running ? ", running" : "";
@@ -895,18 +1072,22 @@ export class Draft {
 			});
 			lines.push(`Other agents of this session, not in scope: ${parts.join(", ")}`);
 		}
-		if (unrecorded.length > 0) {
-			lines.push(
-				`Unrecorded: ${unrecorded.length} path(s) changed by other programs or by hand; take() the ones your commands produced.`,
-			);
-			for (const file of unrecorded.slice(0, UNRECORDED_LIST_LIMIT)) {
-				const size = file.whole ? `whole ${wholeLabel(file)}` : `${formatCounts(file.counts)}${modeChange(file)}`;
-				lines.push(`  · ${file.path}  ${size}`);
-			}
-			if (unrecorded.length > UNRECORDED_LIST_LIMIT) {
-				lines.push(`  … ${unrecorded.length - UNRECORDED_LIST_LIMIT} more`);
-			}
+		const appendPaths = (list: PathList, header: string) => {
+			if (list.count === 0) return;
+			lines.push(header, ...list.rows);
+			if (list.count > list.rows.length) lines.push(`  … ${list.count - list.rows.length} more`);
+		};
+		let leftOutHint = "take(path) to select";
+		if (mixedLeftOut > 0) {
+			const mixedHint = "for mixed paths, show(path) then take(path, units)";
+			leftOutHint =
+				mixedLeftOut === leftOut.count ? mixedHint : `take(path) for paths without other edits; ${mixedHint}`;
 		}
+		appendPaths(leftOut, `Left out: ${leftOut.count} path(s) with deselected agent edits; ${leftOutHint}.`);
+		appendPaths(
+			unrecorded,
+			`Unrecorded: ${unrecorded.count} path(s) changed by other programs or by hand; take(path) the ones your commands produced, or show(path) then take(path, units) for part of a file.`,
+		);
 		const tail: string[] = [];
 		if (this.staged.length > 0) tail.push(`Staged by others: ${this.staged.length} path(s), left staged.`);
 		if (this.skipped.length > 0) tail.push(`Skipped: ${this.skipped.join(", ")} (submodule or nested repository).`);
@@ -914,7 +1095,12 @@ export class Draft {
 		return lines.join("\n");
 	}
 
-	#describeFile(file: FileChange): { selected?: string; review: string[]; outOfScopeAgents: Set<string> } {
+	#describeFile(file: FileChange): {
+		selected?: string;
+		review: string[];
+		outOfScopeAgents: Set<string>;
+		leftOut?: { details: string; mixed: boolean };
+	} {
 		const outOfScopeAgents = new Set(file.editors.filter(agent => !this.scope.has(agent)));
 		if (file.whole) {
 			const label = wholeLabel(file);
@@ -923,13 +1109,11 @@ export class Draft {
 			return { review: reason ? [`  ? ${file.path}  whole ${label}; ${reason}`] : [], outOfScopeAgents };
 		}
 		// Unkept attribution has no review or out-of-scope lines (see createDraft): rebuild it only for a selection.
-		const attribution = file.attribution ?? (file.selected.size > 0 ? lineAttribution(file) : undefined);
-		const ops = attribution?.ops ?? [];
-		const hunks = attribution?.hunks ?? [];
+		const selected = file.selected.size > 0;
+		const attribution = file.attribution ?? (selected ? lineAttribution(file) : undefined);
 		const status = file.classification?.status ?? [];
-		const chosen = ops.filter(op => file.selected.has(op.id));
 		const review: string[] = [];
-		hunks.forEach((hunk, index) => {
+		attribution?.hunks.forEach((hunk, index) => {
 			const reviewOps = hunk.ops.filter(op => status[op.id] === "review" && !file.selected.has(op.id));
 			if (reviewOps.length === 0) return;
 			const reasons = new Set(
@@ -941,24 +1125,38 @@ export class Draft {
 			review.push(`  ? ${file.path}  hunk ${index + 1}: ${[...reasons].join("; ") || "needs review"}`);
 		});
 		// Edits the journal cannot replay leave every line unrecorded: the agent picks its own.
-		if (!file.attribution && chosen.length === 0 && file.editors.some(agent => this.scope.has(agent))) {
+		if (!file.attribution && !selected && file.editors.some(agent => this.scope.has(agent))) {
 			review.push(
 				`  ? ${file.path}  ${formatCounts(file.counts)}${modeChange(file)}; edited by ${file.editors.join(", ")}, but the edit record cannot be replayed`,
 			);
 		}
+		if (!attribution) return { review, outOfScopeAgents };
+		const { ops } = attribution;
+		// Use surviving owned edits: editors can include writes already committed or canceled out.
+		const inRow = (op: ChangeOp) =>
+			selected ? file.selected.has(op.id) : status[op.id] === "own" && !isPseudoActor(op.by);
+		let rowOps: ChangeOp[] | undefined;
 		for (const op of ops) {
 			if (status[op.id] === "other" && !isPseudoActor(op.by) && !this.scope.has(op.by)) outOfScopeAgents.add(op.by);
+			if (inRow(op)) (rowOps ??= []).push(op);
 		}
-		if (!attribution || chosen.length === 0) return { review, outOfScopeAgents };
-		const leftOut = ops.filter(op => !file.selected.has(op.id));
-		const owners = [...new Set(chosen.map(op => op.by))];
-		const mark = leftOut.length === 0 ? "✓" : "◐";
-		let line = `  ${mark} ${file.path}  ${formatCounts(countOps(file, attribution, chosen))}${modeChange(file)}`;
-		if (leftOut.length > 0) {
-			const others = [...new Set(leftOut.map(op => actorName(op.by)))];
-			line += ` of ${formatCounts(file.counts)}; left out: ${others.join(", ")}`;
+		if (!rowOps) return { review, outOfScopeAgents };
+		let details = `${formatCounts(countOps(file, attribution, rowOps))}${modeChange(file)}`;
+		const mixed = rowOps.length < ops.length;
+		if (mixed) {
+			const others = new Set<string>();
+			for (const op of ops) {
+				if (inRow(op)) continue;
+				const actor = actorName(op.by);
+				others.add(!selected && status[op.id] === "review" ? `${actor} (review)` : actor);
+			}
+			details += ` of ${formatCounts(file.counts)}; ${selected ? "left out" : "also"}: ${[...others].join(", ")}`;
 		}
-		return { selected: `${line}  [${owners.map(actorName).join(", ")}]`, review, outOfScopeAgents };
+		const owners = new Set<string>();
+		for (const op of rowOps) owners.add(op.by);
+		details += `  [${[...owners].map(actorName).join(", ")}]`;
+		if (!selected) return { review, outOfScopeAgents, leftOut: { details, mixed } };
+		return { selected: `  ${mixed ? "◐" : "✓"} ${file.path}  ${details}`, review, outOfScopeAgents };
 	}
 
 	/**

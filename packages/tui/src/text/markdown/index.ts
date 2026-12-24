@@ -1,5 +1,6 @@
 export { EXTENSION_LINK_ID, type ExtensionLinkSpan, takeExtensionLinks } from "./links";
-export { type MarkdownFrame, type MarkdownOptions, renderMarkdown, renderMarkdownFrame } from "./render";
+export * from "./look";
+export { type MarkdownFrame, type MarkdownOptions, renderMarkdown, renderMarkdownFrame, shieldLiteral } from "./render";
 export {
 	endsInsideOpenFence,
 	holdPartialTableRow,

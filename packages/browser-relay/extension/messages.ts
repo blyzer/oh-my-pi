@@ -8,11 +8,21 @@
  * this file only re-exports the shapes the extension shares with it.
  */
 import type { ImageContent } from "@oh-my-pi/pi-wire";
-import type { OverlayInput, PanelCollabHost, PanelInstall } from "../../coding-agent/src/tools/browser/relay/protocol";
+import type {
+	OverlayAppearance,
+	OverlayInput,
+	PanelCollabHost,
+	PanelInstall,
+	PanelPastSession,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 
-export { NATIVE_HOST, OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
+export {
+	MAIN_OVERLAY_APPEARANCE,
+	NATIVE_HOST,
+	OVERLAY_HOST_TAG,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 export type { FromNativeHost, ToNativeHost } from "../../coding-agent/src/tools/browser/relay/protocol";
-export type { OverlayInput, PanelCollabHost, PanelInstall };
+export type { OverlayAppearance, OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
 
 // ---- shared shapes -------------------------------------------------------------
 
@@ -73,7 +83,7 @@ export interface Capture {
 	caption?: string;
 }
 
-/** What a panel conversation is doing in a tab; drives the page overlay's edge, tag and favicon. */
+/** What a panel conversation is doing in a tab; drives the page overlay's edge and tag. */
 export type TabActivity =
 	| { state: "idle" }
 	/** `label` is the live verb shown in the tag (“Clicking”); `canStop` shows the Stop control. */
@@ -100,8 +110,10 @@ export interface RpcSessionInfo {
 	cwd: string;
 	title: string;
 	startedAt: number;
-	/** Tabs this conversation works in; the first is its main tab. */
+	/** Tabs this conversation works in; the first is its main tab. A tab belongs to one running session at a time. */
 	tabIds: number[];
+	/** omp's session id once the session reported it: the {@link PanelPastSession.id} this conversation is saved as. */
+	sessionId?: string;
 	/** Set once the native host process exited. */
 	exited?: { code: number | null; stderr: string };
 }
@@ -206,11 +218,14 @@ export interface PanelRequestMap {
 	focusTab: [{ tabId: number }, void];
 	/** Group tabs under `title`, reusing `groupId` when given. */
 	groupTabs: [{ tabIds: number[]; title: string; groupId?: number }, { groupId: number }];
-	rpcOpen: [{ cwd: string; title: string; tabIds: number[] }, RpcSessionInfo];
+	/** Starts a session that takes `tabIds` from any other; with `resume`, it continues that session file. */
+	rpcOpen: [{ cwd: string; title: string; tabIds: number[]; resume?: string }, RpcSessionInfo];
 	/** One rpc JSON command line for the session's `omp --mode rpc` stdin. */
 	rpcSend: [{ sessionKey: string; line: string }, void];
 	rpcClose: [{ sessionKey: string }, void];
 	rpcSessions: [{}, RpcSessionInfo[]];
+	/** Forwarded to the relay as the `pastSessions` call. */
+	pastSessions: [{ cwds: string[] }, PanelPastSession[]];
 	teachStart: [{ tabId: number }, void];
 	/** Stops recording and returns every step since `teachStart`. */
 	teachStop: [{}, TeachStep[]];
@@ -264,7 +279,7 @@ export type OverlayCommand =
 	| { omp: "overlay"; op: "mount" }
 	| { omp: "overlay"; op: "unmount" }
 	| { omp: "overlay"; op: "input"; input: OverlayInput }
-	/** `role: "main"` draws edge, tag and favicon; `"secondary"` draws the group pill. */
+	/** `role: "main"` draws edge and tag; `"secondary"` draws the group pill. */
 	| { omp: "overlay"; op: "activity"; activity: TabActivity; role: "main" | "secondary" }
 	| { omp: "overlay"; op: "hide" }
 	| { omp: "overlay"; op: "show" }

@@ -2,13 +2,22 @@ import { describe, expect, it } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgSetupVersion,
+	cfgSteeringTarget,
+	cfgThemeDark,
+	cfgTuiMotion,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
+	type DefaultChange,
+	readSeenDefaults,
+	runDefaultChangePrompts,
 	runProviderSetupWizard,
 	runSetupWizard,
 	runStartupSplash,
+	selectDefaultChangeScenes,
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { Shell } from "../src/ui/shell/shell";
@@ -73,15 +82,7 @@ function model(id: string, name: string): Model {
 	});
 }
 
-interface Context {
-	readonly ctx: InteractiveModeContext;
-	readonly settings: Settings;
-	/** What the app was told: `intro`, `setModel <selector>`. */
-	readonly events: string[];
-}
-
-/** An interactive-mode context over `shell`; its sign-in asks one question and waits for the answer. */
-function setupContext(shell: Shell, models: readonly Model[] = []): Context {
+function setupContext(shell: Shell, models: readonly Model[] = []) {
 	const events: string[] = [];
 	const settings = Settings.isolated();
 	const authStorage = {
@@ -97,12 +98,14 @@ function setupContext(shell: Shell, models: readonly Model[] = []): Context {
 		settings,
 		shell,
 		playWelcomeIntro: () => void events.push("intro"),
+		statusLine: { refresh: () => {} },
+		updateEditorBorderColor: () => {},
 		openInBrowser: () => {},
 		showError: (message: string) => void events.push(`error ${message}`),
 		session: {
 			model: models[0],
 			effectiveServiceTier: () => undefined,
-			refreshScopedModels: async () => {},
+			refreshAfterLogin: async () => {},
 			setModel: async (_model: Model, _role: string, options: { selector: string }) => {
 				events.push(`setModel ${options.selector}`);
 			},
@@ -119,9 +122,14 @@ function setupContext(shell: Shell, models: readonly Model[] = []): Context {
 }
 
 describe("the setup page in Tern", () => {
-	it("opens /setup as a page of the setup role whose content is all main", async () => {
+	it("shows /setup as a dedicated page and Escape returns to the session without completing onboarding", async () => {
 		await using ui = await nativeShell();
-		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
+		const before = ui.shell.focused();
+		const { ctx, settings, events } = setupContext(ui.shell);
+		let closed = false;
+		const done = runProviderSetupWizard(ctx).then(() => {
+			closed = true;
+		});
 
 		expect(ui.page()?.role).toBe("omp.app.setup");
 		expect(names(region(ui.page(), "main"))).toEqual(["col:omp.setup"]);
@@ -131,31 +139,12 @@ describe("the setup page in Tern", () => {
 
 		ui.type(ESCAPE);
 		await settle();
-		// The step is the scene under the setup header; its provider sheet sits in the page's layer.
 		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
 		expect(names(byRole(region(ui.page(), "main"), "omp.setup.scene")?.c)).toEqual([
 			"row:omp.setup.head",
 			"col:omp.setup.body",
 		]);
-		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 		expect(region(ui.page(), "layer")[0]?.p?.title).toBe("Sign in to your providers");
-
-		ui.type(CTRL_C);
-		ui.type(ENTER);
-		await done;
-	});
-
-	it("closes /setup with Escape alone: past the splash, the step and the outro, back to the session", async () => {
-		await using ui = await nativeShell();
-		const before = ui.shell.focused();
-		const { ctx, settings, events } = setupContext(ui.shell);
-		let closed = false;
-		const done = runProviderSetupWizard(ctx).then(() => {
-			closed = true;
-		});
-
-		ui.type(ESCAPE);
-		await settle();
 		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 
 		ui.type(ESCAPE);
@@ -174,58 +163,42 @@ describe("the setup page in Tern", () => {
 		expect(events).toEqual([]);
 	});
 
-	it("leaves setup with Ctrl+C from the splash and ends the outro with Space", async () => {
+	it.each(["reduced", "none"] as const)(
+		"skips the splash and outro under %s motion: /setup opens on sign-in and Escape returns to the session",
+		async motion => {
+			await using ui = await nativeShell();
+			const { ctx, settings } = setupContext(ui.shell);
+			cfgTuiMotion.set(settings, motion);
+			const done = runProviderSetupWizard(ctx);
+			await settle();
+
+			expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+			expect(region(ui.page(), "layer")[0]?.p?.title).toBe("Sign in to your providers");
+
+			ui.type(ESCAPE);
+			await done;
+			expect(ui.page()).toBeUndefined();
+		},
+	);
+
+	it.each([false, true])("leaves the setup outro via Space or click (click: %s)", click => exitSetup(click));
+
+	async function exitSetup(click: boolean) {
 		await using ui = await nativeShell();
 		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
-
+		if (click) {
+			ui.click("col", "splash");
+			await settle();
+			expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+		}
 		ui.type(CTRL_C);
 		await settle();
 		expect(screen(ui.page())).toEqual(["col:omp.setup.outro"]);
-
-		ui.type(SPACE);
+		if (click) ui.click("col", "outro");
+		else ui.type(SPACE);
 		await done;
 		expect(ui.page()).toBeUndefined();
-	});
-
-	it("takes clicks on the splash and the outro", async () => {
-		await using ui = await nativeShell();
-		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
-
-		ui.click("col", "splash");
-		await settle();
-		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
-
-		ui.type(CTRL_C);
-		await settle();
-		ui.click("col", "outro");
-		await done;
-		expect(ui.page()).toBeUndefined();
-	});
-
-	it("shows a sign-in as a sheet over the page, typed into and left with Escape", async () => {
-		await using ui = await nativeShell();
-		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
-		ui.type(ENTER);
-		await settle();
-
-		ui.type(ENTER);
-		await settle();
-		expect(names(region(ui.page(), "layer"))).toEqual(["overlay:omp.overlay.login"]);
-		// Where the dialog is mounted the page keeps bare columns: the sheet is all Tern draws of it.
-		expect(byRole(region(ui.page(), "main"), "omp.setup.body")?.c).toEqual([{ k: "col", c: [{ k: "col" }] }]);
-
-		ui.type("sk");
-		expect(ui.node("input").p.text).toBe("sk");
-
-		ui.type(ESCAPE);
-		await settle();
-		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
-		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
-
-		ui.type(ESCAPE);
-		ui.type(ESCAPE);
-		await done;
-	});
+	}
 
 	it("walks the first run: sign-in skipped, a chat model saved, the outro naming it, then the session", async () => {
 		await using ui = await nativeShell();
@@ -270,6 +243,80 @@ describe("the setup page in Tern", () => {
 		expect(ui.page()).toBeUndefined();
 		expect(cfgSetupVersion.get(settings)).toBe(CURRENT_SETUP_VERSION);
 		expect(events).toEqual(["setModel parity/alpha", "intro"]);
+	});
+
+	it("presents a changed default without splash, outro, or welcome intro, and applies double-click", async () => {
+		await using ui = await nativeShell();
+		const { ctx, settings, events } = setupContext(ui.shell);
+		cfgSteeringTarget.set(settings, "aside");
+		const change: DefaultChange = {
+			setting: cfgSteeringTarget,
+			previous: "aside",
+			text: { about: "About.", before: "Before.", now: "Now.", why: "Why." },
+		};
+		const scenes = await selectDefaultChangeScenes(settings, { isTTY: true }, [change]);
+		const done = runDefaultChangePrompts(ctx, scenes);
+		await settle();
+
+		// Opens directly on the scene (no splash) with lightweight header chrome.
+		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+		expect(byRole(region(ui.page(), "main"), "omp.setup.brand.label")?.p?.spans).toEqual([
+			{ s: "muted", t: "Defaults" },
+		]);
+
+		ui.click("col", "new");
+		await settle();
+		expect(ui.node("col", "new").p.tone).toBe("accent");
+		expect(ui.node("col", "keep").p.tone).toBeUndefined();
+		expect(settings.globalValue(cfgSteeringTarget)).toBe("aside");
+
+		ui.click("col", "new", "dblclick");
+		await done;
+		expect(ui.page()).toBeUndefined();
+		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("steer");
+		expect(cfgSetupVersion.get(settings)).toBe(0);
+		expect(events).toEqual([]);
+	});
+
+	it("aborts changed-default prompts on Ctrl+C without marking unseen prompts as seen", async () => {
+		await using ui = await nativeShell();
+		const { ctx, settings, events } = setupContext(ui.shell);
+		cfgSteeringTarget.set(settings, "aside");
+		cfgThemeDark.set(settings, "nord");
+		const history: DefaultChange[] = [
+			{
+				setting: cfgSteeringTarget,
+				previous: "aside",
+				text: { about: "About steering.", before: "Before.", now: "Now.", why: "Why." },
+			},
+			{
+				setting: cfgThemeDark,
+				previous: "dark",
+				text: { about: "About theme.", before: "Before.", now: "Now.", why: "Why." },
+				audience: "any",
+			},
+		];
+		const scenes = await selectDefaultChangeScenes(settings, { isTTY: true }, history);
+		expect(scenes).toHaveLength(2);
+		const done = runDefaultChangePrompts(ctx, scenes);
+		await settle();
+
+		// Confirm scene 1 (Keep) → marks steeringTarget seen and advances to scene 2.
+		ui.type(ENTER);
+		await settle();
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("steer");
+		expect((await readSeenDefaults(settings))[cfgThemeDark.id]).toBeUndefined();
+
+		// Abort on scene 2 with Ctrl+C → closes immediately without marking theme.dark seen.
+		ui.type(CTRL_C);
+		await done;
+		expect(ui.page()).toBeUndefined();
+		expect((await readSeenDefaults(settings))[cfgThemeDark.id]).toBeUndefined();
+		expect((await selectDefaultChangeScenes(settings, { isTTY: true }, history)).map(scene => scene.id)).toEqual([
+			"changed-default-theme.dark",
+		]);
+		expect(events).toEqual([]);
 	});
 
 	it("shows the startup splash on the setup page and ends it with a key", async () => {

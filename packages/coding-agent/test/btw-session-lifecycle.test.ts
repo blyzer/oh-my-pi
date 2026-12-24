@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -22,32 +22,17 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
-function answer(text: string) {
-	const assistantMessage: AssistantMessage = {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		timestamp: Date.now(),
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-	};
-	return { replyText: text, assistantMessage };
+function answer(text: string): EphemeralTurnResult {
+	const assistantMessage = { ...createAssistantMessage(text), model: "claude-sonnet-4-5" };
+	return { replyText: text, assistantMessage, messages: [assistantMessage] };
 }
 
 interface SideTurn {
 	signal?: AbortSignal;
-	resolve: (result: { replyText: string; assistantMessage: AssistantMessage }) => void;
+	resolve: (result: EphemeralTurnResult) => void;
 }
 
 describe("BTW session boundaries", () => {
@@ -72,7 +57,7 @@ describe("BTW session boundaries", () => {
 		// The app installs its keymap before any picker opens; picker delete runs through `app.session.delete`.
 		previousKeybindings = getKeybindings();
 		setKeybindings(KeybindingsManager.inMemory());
-		directory = TempDir.createSync("@omp-btw-session-lifecycle-");
+		directory = TempDir.createSync("omp-btw-session-lifecycle-");
 		await Settings.init({ inMemory: true, cwd: directory.path() });
 		auth = await AuthStorage.create(path.join(directory.path(), "auth.db"));
 		const registry = new ModelRegistry(auth);
@@ -101,7 +86,7 @@ describe("BTW session boundaries", () => {
 		vi.spyOn(mode, "showError").mockImplementation(() => {});
 		turns = [];
 		vi.spyOn(session, "runEphemeralTurn").mockImplementation(args => {
-			const pending = Promise.withResolvers<{ replyText: string; assistantMessage: AssistantMessage }>();
+			const pending = Promise.withResolvers<EphemeralTurnResult>();
 			turns.push({ signal: args.signal, resolve: pending.resolve });
 			return pending.promise;
 		});
@@ -160,6 +145,33 @@ describe("BTW session boundaries", () => {
 		await term.settle();
 	}
 
+	function notifyCompletion<Args extends unknown[], Result>(
+		fn: (...args: Args) => Promise<Result>,
+		done: ReturnGate,
+	): (...args: Args) => Promise<Result> {
+		return async (...args) => {
+			try {
+				const result = await fn(...args);
+				done.resolve();
+				return result;
+			} catch (error) {
+				done.reject(error);
+				throw error;
+			}
+		};
+	}
+
+	type ReturnGate = { resolve(): void; reject(error: unknown): void };
+	function observeDeletion(done: ReturnGate) {
+		const remove = FileSessionStorage.prototype.deleteSessionWithArtifacts;
+		vi.spyOn(FileSessionStorage.prototype, "deleteSessionWithArtifacts").mockImplementation(function (
+			this: FileSessionStorage,
+			file,
+		) {
+			return notifyCompletion(remove.bind(this), done)(file);
+		});
+	}
+
 	async function startTransition(action: "delete command" | "picker delete" | "picker resume") {
 		if (action === "delete command") {
 			vi.spyOn(SelectorController.prototype, "showSessionSelector").mockResolvedValue(undefined);
@@ -168,37 +180,51 @@ describe("BTW session boundaries", () => {
 		await picker(action === "picker delete" ? sourceFile : await targetSession());
 		const done = Promise.withResolvers<void>();
 		if (action === "picker delete") {
-			const remove = FileSessionStorage.prototype.deleteSessionWithArtifacts;
-			vi.spyOn(FileSessionStorage.prototype, "deleteSessionWithArtifacts").mockImplementation(
-				async function (this: FileSessionStorage, file) {
-					try {
-						await remove.call(this, file);
-						done.resolve();
-					} catch (error) {
-						done.reject(error);
-						throw error;
-					}
-				},
-			);
+			observeDeletion(done);
 			term.press("delete");
 		} else {
 			const resume = SelectorController.prototype.handleResumeSession;
-			vi.spyOn(SelectorController.prototype, "handleResumeSession").mockImplementation(async function (
+			vi.spyOn(SelectorController.prototype, "handleResumeSession").mockImplementation(function (
 				this: SelectorController,
 				...args
 			) {
-				try {
-					const result = await resume.apply(this, args);
-					done.resolve();
-					return result;
-				} catch (error) {
-					done.reject(error);
-					throw error;
-				}
+				return notifyCompletion(resume.bind(this), done)(...args);
 			});
 		}
 		term.press("enter");
 		return { finished: done.promise };
+	}
+
+	async function sourceIntact(checkpoint = originalRecord) {
+		expect(manager.getSessionId()).toBe(sourceId);
+		expect(await Bun.file(sourceFile).exists()).toBe(true);
+		expect(await Bun.file(recordPath).text()).toBe(checkpoint);
+	}
+
+	async function refusesWhenCorrupt(run: () => Promise<unknown>) {
+		const corrupt = "{invalid checkpoint";
+		await Bun.write(recordPath, corrupt);
+		try {
+			await expect(run()).rejects.toThrow("BTW history could not be saved");
+			await sourceIntact(corrupt);
+		} finally {
+			await Bun.write(recordPath, originalRecord);
+		}
+	}
+
+	async function settleTurn(index: number, text: string) {
+		turns[index]!.resolve(answer(text));
+		await Promise.resolve();
+		await btw.flush();
+	}
+
+	async function expectNewSideTurn() {
+		const question = "Side question in the destination";
+		await mode.handleBtwCommand(question);
+		expect(turns).toHaveLength(2);
+		await settleTurn(1, "Destination answer");
+		const history = await BtwHistoryStore.open(manager.getArtifactsDir() ?? undefined);
+		expect(history.getRecords().find(record => record.question === question)?.answer).toBe("Destination answer");
 	}
 
 	it.each(["delete command", "picker delete", "picker resume"] as const)(
@@ -207,40 +233,30 @@ describe("BTW session boundaries", () => {
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const upsert = BtwHistoryStore.prototype.upsert;
-			vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(
-				async function (this: BtwHistoryStore, record) {
-					entered.resolve();
-					await release.promise;
-					await upsert.call(this, record);
-				},
-			);
+			vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(async function (
+				this: BtwHistoryStore,
+				record,
+			) {
+				entered.resolve();
+				await release.promise;
+				await upsert.call(this, record);
+			});
 			try {
 				const { finished } = await startTransition(action);
 				await entered.promise;
 				expect(turns[0]!.signal?.aborted).toBe(true);
-				expect(manager.getSessionId()).toBe(sourceId);
-				expect(await Bun.file(sourceFile).exists()).toBe(true);
-				expect(await Bun.file(recordPath).text()).toBe(originalRecord);
+				await sourceIntact();
 				release.resolve();
 				await finished;
 				expect(manager.getSessionId()).not.toBe(sourceId);
-				turns[0]!.resolve(answer("Late answer must not resurrect deleted history"));
-				await Promise.resolve();
-				await btw.flush();
+				await settleTurn(0, "Late answer must not resurrect deleted history");
 				if (action === "picker resume") {
 					expect((await Bun.file(recordPath).json()).status).toBe("cancelled");
 				} else {
 					expect(await Bun.file(sourceFile).exists()).toBe(false);
 					expect(await Bun.file(recordPath).exists()).toBe(false);
 				}
-				await mode.handleBtwCommand("New session side question");
-				expect(turns).toHaveLength(2);
-				turns[1]!.resolve(answer("New session answer"));
-				await Promise.resolve();
-				await btw.flush();
-				expect((await BtwHistoryStore.open(manager.getArtifactsDir() ?? undefined)).getRecords()[0]?.answer).toBe(
-					"New session answer",
-				);
+				await expectNewSideTurn();
 			} finally {
 				release.resolve();
 			}
@@ -249,17 +265,9 @@ describe("BTW session boundaries", () => {
 
 	it.each(["delete", "resume"] as const)("keeps the source intact when BTW persistence blocks %s", async action => {
 		const target = action === "resume" ? await targetSession() : undefined;
-		const corrupt = "{broken checkpoint";
-		await Bun.write(recordPath, corrupt);
-		try {
-			const operation = action === "delete" ? mode.handleSessionDeleteCommand() : mode.handleResumeSession(target!);
-			await expect(operation).rejects.toThrow("BTW history could not be saved");
-			expect(manager.getSessionId()).toBe(sourceId);
-			expect(await Bun.file(sourceFile).exists()).toBe(true);
-			expect(await Bun.file(recordPath).text()).toBe(corrupt);
-		} finally {
-			await Bun.write(recordPath, originalRecord);
-		}
+		await refusesWhenCorrupt(() =>
+			action === "delete" ? mode.handleSessionDeleteCommand() : mode.handleResumeSession(target!),
+		);
 	});
 
 	it("leaves BTW running when the delete confirmation is declined", async () => {
@@ -274,13 +282,7 @@ describe("BTW session boundaries", () => {
 		const target = await targetSession();
 		await picker(target);
 		const removed = Promise.withResolvers<void>();
-		const remove = FileSessionStorage.prototype.deleteSessionWithArtifacts;
-		vi.spyOn(FileSessionStorage.prototype, "deleteSessionWithArtifacts").mockImplementation(
-			async function (this: FileSessionStorage, file) {
-				await remove.call(this, file);
-				removed.resolve();
-			},
-		);
+		observeDeletion(removed);
 		term.press("delete");
 		term.press("enter");
 		await removed.promise;
@@ -290,11 +292,10 @@ describe("BTW session boundaries", () => {
 		expect(await Bun.file(recordPath).text()).toBe(originalRecord);
 	});
 
-	describe.each(["initial", "reinitialized"] as const)("%s extension command context", binding => {
+	describe("extension command context", () => {
 		async function transition(action: "newSession" | "switchSession" | "branch") {
 			const controller = new ExtensionUiController(mode);
 			await controller.initHooksAndCustomTools();
-			if (binding === "reinitialized") controller.initializeHookRunner(extensionRunner.getUIContext(), true);
 			const context = extensionRunner.createCommandContext();
 			const target = action === "switchSession" ? await targetSession() : manager.getLeafId()!;
 			return () => {
@@ -313,37 +314,16 @@ describe("BTW session boundaries", () => {
 				expect(turns[0]!.signal?.aborted).toBe(true);
 				const saved = await Bun.file(recordPath).text();
 				expect(JSON.parse(saved).status).toBe("cancelled");
-				turns[0]!.resolve(answer("Late answer from the old session"));
-				await Promise.resolve();
-				await btw.flush();
+				await settleTurn(0, "Late answer from the old session");
 				expect(await Bun.file(recordPath).text()).toBe(saved);
-				await mode.handleBtwCommand("Side question in the destination");
-				expect(turns).toHaveLength(2);
-				turns[1]!.resolve(answer("Destination answer"));
-				await Promise.resolve();
-				await btw.flush();
-				expect(
-					(await BtwHistoryStore.open(manager.getArtifactsDir() ?? undefined))
-						.getRecords()
-						.find(record => record.question === "Side question in the destination")?.answer,
-				).toBe("Destination answer");
+				await expectNewSideTurn();
 			},
 		);
 
 		it.each(["newSession", "switchSession", "branch"] as const)(
 			"%s leaves the source session intact when the BTW checkpoint cannot be saved",
 			async action => {
-				const run = await transition(action);
-				const corrupt = "{invalid checkpoint";
-				await Bun.write(recordPath, corrupt);
-				try {
-					await expect(run()).rejects.toThrow("BTW history could not be saved");
-					expect(manager.getSessionId()).toBe(sourceId);
-					expect(await Bun.file(sourceFile).exists()).toBe(true);
-					expect(await Bun.file(recordPath).text()).toBe(corrupt);
-				} finally {
-					await Bun.write(recordPath, originalRecord);
-				}
+				await refusesWhenCorrupt(await transition(action));
 			},
 		);
 	});

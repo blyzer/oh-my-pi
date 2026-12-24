@@ -15,9 +15,11 @@ import {
 	formatTruncationMetaNotice,
 	type MinimizedMeta,
 	type OutputMeta,
+	RAW_SELECTOR,
 	stripTrailingNotice,
 } from "../../tools/output-meta-format";
 import { shortenPath } from "../../utils/render-utils";
+import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 
 /** Drawn lines of a run's input before its "N more lines" button. */
 export const RUN_INPUT_PREVIEW_LINES = 6;
@@ -137,6 +139,16 @@ export function RunBox(props: {
 	);
 }
 
+/** A job's output source (`JobRun.source`: a redirected file, or a pipe `producer | consumer`) on one line, home as `~`. */
+export function runSourceLabel(source: string): string {
+	return sanitizeDisplayLine(shortenPath(source));
+}
+
+/** Where the output under it comes from when not the run's own output: its {@link runSourceLabel}, muted. */
+export function RunSource(props: { readonly label: string; readonly role: string }): JSXNode {
+	return <text key="source" role={props.role} spans={[{ s: "muted", t: props.label }]} wrap="none" truncate="end" />;
+}
+
 /** Muted placeholder (`(no output)`), word-wrapped. */
 export function NoteText(props: { readonly text: string; readonly token?: string }): JSXNode {
 	return <text spans={[{ t: props.text, s: props.token ?? "muted" }]} wrap="word" />;
@@ -168,7 +180,9 @@ export function stripRawOutputNotice(text: string): { text: string; artifactId?:
 		if (!line.startsWith(RAW_OUTPUT_PREFIX) || !line.endsWith(RAW_OUTPUT_SUFFIX)) return false;
 		const url = line.slice(RAW_OUTPUT_PREFIX.length, line.length - RAW_OUTPUT_SUFFIX.length);
 		const id = parseSpillUrl(url);
-		if (id === undefined || spillUrl(id) !== url) return false;
+		if (id === undefined) return false;
+		const bare = spillUrl(id);
+		if (url !== bare && url !== `${bare}${RAW_SELECTOR}`) return false;
 		artifactId = String(id);
 		return true;
 	});

@@ -1,4 +1,4 @@
-import type { KeysApi, Model } from "@oh-my-pi/pi-ai";
+import type { CredentialsApi, KeysApi, Model } from "@oh-my-pi/pi-ai";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 
@@ -6,7 +6,8 @@ import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 export interface ModelHubSource extends ModelBrowserSource {
 	readonly disabledProviders: readonly string[];
 	readonly fallbackChains: Record<string, string[]>;
-	readonly modelRoleStorage: "global" | "project";
+	/** Where role edits go: `session` while the session is on a model preset, else the configured storage. */
+	readonly modelRoleStorage: "global" | "project" | "session";
 	readonly cycleOrder: readonly string[];
 	getProjectModelRole(role: string): string | undefined;
 	getGlobalModelRole(role: string): string | undefined;
@@ -17,7 +18,7 @@ export interface ModelHubSource extends ModelBrowserSource {
 
 /** Catalog capabilities the /models hub needs. */
 export interface ModelHubRegistry extends ModelBrowserRegistry {
-	readonly authStorage: { readonly keys: Pick<KeysApi, "source"> };
+	readonly authStorage: { readonly keys: Pick<KeysApi, "source">; readonly credentials: Pick<CredentialsApi, "list"> };
 	getDiscoverableProviders(): string[];
 	getProviderDiscoveryState(provider: string):
 		| {
@@ -28,7 +29,9 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 		  }
 		| undefined;
 	find(provider: string, id: string): Model | undefined;
-	refresh(strategy: "online"): Promise<void>;
+	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 	refreshProvider(
 		provider: string,
 		strategy: "online",
@@ -45,7 +48,7 @@ export interface ScopedModelItem {
 export type ModelRoleSelectionScope = "global" | "project";
 
 export interface ModelHubCallbacks {
-	/** Persist a role assignment. */
+	/** Assign a role in the active storage mode. Only project mode offers a choice of scopes. */
 	onAssign: (
 		model: Model,
 		role: string,
@@ -59,6 +62,10 @@ export interface ModelHubCallbacks {
 	onFallbackChainChange?: (role: string, chain: string[]) => void;
 	/** Locked provider activation: forward to the /login flow. */
 	onLoginRequest?: (providerId: string) => void;
+	/** Open a provider's `manage-url`, where the user turns its access on or off at the host. */
+	onManageAccess?: (url: string) => void;
+	/** Pick the mark a provider shows in Tern's pickers (`providerIcons.<id>` in models.yml). */
+	onPickProviderIcon?: (providerId: string) => void;
 	/** Returns the rebuilt `--models` scope for the hub to list; `undefined` keeps the current one. */
 	onCatalogRefreshed?: (
 		providerId?: string,
@@ -102,5 +109,5 @@ export interface ModelHubOptions {
 	/** Preselect this provider's sidebar entry (e.g. when reopening after /login). */
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
-	currentSelector?: string;
+	currentSelector?: () => string | undefined;
 }

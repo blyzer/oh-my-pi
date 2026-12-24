@@ -1,21 +1,23 @@
 export { truncate } from "@oh-my-pi/pi-utils";
 
 import * as fs from "node:fs/promises";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, pathExists } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd, resolveToCwd, specialFileKind } from "../tools/path-utils";
-import type {
-	CodeAction,
-	Command,
-	Diagnostic,
-	DiagnosticSeverity,
-	DocumentSymbol,
-	Location,
-	SymbolInformation,
-	SymbolKind,
-	TextEdit,
-	WorkspaceEdit,
+import {
+	type CodeAction,
+	type Command,
+	type Diagnostic,
+	type DiagnosticSeverity,
+	type DocumentSymbol,
+	type Location,
+	type Position,
+	type Range,
+	type SymbolInformation,
+	type SymbolKind,
+	type WorkspaceEdit,
 } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { comparePosition, isEmptyRange, positionsEqual } from "./edits";
 import { uriToFile } from "./uri";
 
 export { detectLanguageId } from "../utils/lang-from-path";
@@ -63,8 +65,65 @@ export function sortDiagnostics(diagnostics: Diagnostic[]): Diagnostic[] {
 	});
 }
 
+/** `diagnostics` with repeats of one range and message dropped (servers often agree), sorted for display. */
+export function uniqueSortedDiagnostics(diagnostics: readonly Diagnostic[]): Diagnostic[] {
+	const seen = new Set<string>();
+	const unique: Diagnostic[] = [];
+	for (const d of diagnostics) {
+		const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
+		if (!seen.has(key)) {
+			seen.add(key);
+			unique.push(d);
+		}
+	}
+	return sortDiagnostics(unique);
+}
+
 function diagnosticFingerprint(d: Diagnostic): string {
 	return `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.source ?? ""}:${d.message}`;
+}
+
+/**
+ * True when `position` falls inside `range`. Ranges end just before their `end`
+ * position, so a nonempty diagnostic ending where the position begins does not cover
+ * it; an empty range marks a point and covers exactly that position. Deliberately
+ * stricter than VS Code's intersection test, which keeps a diagnostic that only
+ * touches the position on its boundary: here a touching diagnostic's fix belongs to
+ * the neighbouring text, not to the symbol being requested.
+ */
+function positionInRange(position: Position, range: Range): boolean {
+	if (comparePosition(range.start, position) <= 0 && comparePosition(position, range.end) < 0) return true;
+	return isEmptyRange(range) && positionsEqual(range.start, position);
+}
+
+/** True when `range` has content on `line`; a range ending at column zero stops before it. */
+function rangeTouchesLine(range: Range, line: number): boolean {
+	if (range.start.line > line || range.end.line < line) return false;
+	// Ending at column zero means the range only holds the previous line's newline,
+	// unless the range also starts on the requested line (an empty diagnostic there).
+	return range.end.line > line || range.end.character > 0 || range.start.line === line;
+}
+
+/**
+ * Diagnostics a `code_actions` request should put in its `CodeActionContext`.
+ * Servers synthesize quick fixes for every diagnostic in the context, so the whole
+ * file's diagnostics make a same-titled fix on an earlier line win the caller's
+ * title query. A request naming neither a line nor a symbol has no target to
+ * narrow by, so it keeps the whole file's diagnostics, as before; a symbol pins
+ * the requested column, so only diagnostics covering that position apply; a
+ * line-only request has no column to narrow it, so every diagnostic with content
+ * on the requested line applies.
+ */
+export function codeActionDiagnostics(
+	diagnostics: readonly Diagnostic[],
+	target: { line: number; character?: number } | undefined,
+): Diagnostic[] {
+	if (!target) return [...diagnostics];
+	if (target.character === undefined) {
+		return diagnostics.filter(diagnostic => rangeTouchesLine(diagnostic.range, target.line));
+	}
+	const position: Position = { line: target.line, character: target.character };
+	return diagnostics.filter(diagnostic => positionInRange(position, diagnostic.range));
 }
 
 /**
@@ -90,23 +149,6 @@ export function mergeDiagnosticLists(primary: Diagnostic[], secondary: Diagnosti
 		}
 	}
 	return merged;
-}
-
-/**
- * Get icon for diagnostic severity.
- */
-export function severityToIcon(severity?: DiagnosticSeverity): string {
-	const symbols = currentTheme().symbols;
-	switch (severity ?? 1) {
-		case 2:
-			return symbols.symbol("status.warning");
-		case 3:
-			return symbols.symbol("status.info");
-		case 4:
-			return symbols.symbol("format.bullet");
-		default:
-			return symbols.symbol("status.error");
-	}
 }
 
 /**
@@ -198,13 +240,6 @@ export function formatLocation(location: Location, cwd: string): string {
 	return `${file}:${line}:${col}`;
 }
 
-/**
- * Format a position as line:col.
- */
-export function formatPosition(line: number, col: number): string {
-	return `${line}:${col}`;
-}
-
 // =============================================================================
 // WorkspaceEdit Formatting
 // =============================================================================
@@ -248,18 +283,6 @@ export function formatWorkspaceEdit(edit: WorkspaceEdit, cwd: string): string[] 
 	}
 
 	return results;
-}
-
-/**
- * Format a text edit as a preview.
- */
-export function formatTextEdit(edit: TextEdit, maxLength = 50): string {
-	const range = `${edit.range.start.line + 1}:${edit.range.start.character + 1}`;
-	const preview =
-		edit.newText.length > maxLength
-			? `${edit.newText.slice(0, maxLength).replace(/\n/g, "\\n")}…`
-			: edit.newText.replace(/\n/g, "\\n");
-	return `line ${range} ${navArrow()} "${preview}"`;
 }
 
 // =============================================================================
@@ -310,41 +333,6 @@ function getSymbolKindIcons(): Record<SymbolKind, string> {
  */
 export function symbolKindToIcon(kind: SymbolKind): string {
 	return getSymbolKindIcons()[kind] ?? currentTheme().symbols.symbol("format.bullet");
-}
-
-/**
- * Get name for symbol kind.
- */
-export function symbolKindToName(kind: SymbolKind): string {
-	const names: Record<number, string> = {
-		1: "File",
-		2: "Module",
-		3: "Namespace",
-		4: "Package",
-		5: "Class",
-		6: "Method",
-		7: "Property",
-		8: "Field",
-		9: "Constructor",
-		10: "Enum",
-		11: "Interface",
-		12: "Function",
-		13: "Variable",
-		14: "Constant",
-		15: "String",
-		16: "Number",
-		17: "Boolean",
-		18: "Array",
-		19: "Object",
-		20: "Key",
-		21: "Null",
-		22: "EnumMember",
-		23: "Struct",
-		24: "Event",
-		25: "Operator",
-		26: "TypeParameter",
-	};
-	return names[kind] ?? "Unknown";
 }
 
 /**
@@ -550,16 +538,6 @@ export async function resolveDiagnosticTargets(
 		return { matches: [...matches], truncated: false };
 	}
 	return resolveDiagnosticTarget(file, cwd, maxMatches);
-}
-
-async function pathExists(filePath: string): Promise<boolean> {
-	try {
-		await fs.stat(filePath);
-		return true;
-	} catch (error) {
-		if (isEnoent(error)) return false;
-		throw error;
-	}
 }
 
 async function resolveDiagnosticTarget(

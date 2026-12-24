@@ -33,13 +33,12 @@ import {
 	formatLocation,
 	mergeDiagnosticLists,
 	readLocationContext,
-	sortDiagnostics,
+	uniqueSortedDiagnostics,
 } from "./utils";
 import { fileToUri, uriToFile } from "./uri";
 
 const DIAGNOSTIC_MESSAGE_LIMIT = 50;
 export const SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS = 3000;
-export const BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS = 400;
 const DIAGNOSTICS_POLL_MS = 100;
 /** Build-status notifications for a document that did not change arrive ~10–90 ms apart. */
 const BUILD_STATUS_POLL_MS = 20;
@@ -306,12 +305,12 @@ function isProvisionalColdPublish(
 	now: number,
 ): boolean {
 	if (expectedDocumentVersion === undefined) return false;
+	if (published.version !== null && published.version < expectedDocumentVersion) return true;
 	// A document OMP closed and reopened can still receive publishes from before the
-	// close: the empty one that cleared it, or one versioned for its earlier life.
+	// close (such as the empty one that cleared it).
 	const reopenedAt = client.openFiles.get(uri)?.reopenedAt;
 	if (reopenedAt !== undefined && now - reopenedAt < DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS) {
 		if (published.diagnostics.length === 0) return true;
-		if (published.version !== null && published.version < expectedDocumentVersion) return true;
 	}
 	if (published.diagnostics.length > 0) return false;
 	return (
@@ -701,18 +700,7 @@ export async function getDiagnosticsForFile(
 		};
 	}
 
-	// Deduplicate diagnostics by range + message (different servers might report similar issues)
-	const seen = new Set<string>();
-	const uniqueDiagnostics: Diagnostic[] = [];
-	for (const d of allDiagnostics) {
-		const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
-		if (!seen.has(key)) {
-			seen.add(key);
-			uniqueDiagnostics.push(d);
-		}
-	}
-
-	sortDiagnostics(uniqueDiagnostics);
+	const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 	const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
 	const limited = limitDiagnosticMessages(formatted);
 	const summary = formatDiagnosticsSummary(uniqueDiagnostics);

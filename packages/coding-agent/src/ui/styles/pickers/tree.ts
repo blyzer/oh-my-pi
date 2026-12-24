@@ -19,12 +19,16 @@ import {
 	scrollWindow,
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
-import { padTo, truncate } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { caretField } from "./common";
 import { canonicalKeyId } from "../../../config/keybindings/key-id";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { bindingGlyph, keyGlyph } from "../panels/common";
+import { keyLabel } from "../../keys/hints";
+import { bindingGlyph, keyLabels } from "../panels/common";
+import type { SessionGraphCell } from "../../../modes/view-model/overlays/session-families";
+import { graphRow, termLaneWindow } from "./fork-graph";
 
 /** One visible entry. */
 export type TreeLookRow = {
@@ -39,6 +43,8 @@ export type TreeLookRow = {
 	readonly active: boolean;
 	readonly label?: string;
 	readonly parts: readonly { readonly t: string; readonly s?: string; readonly strong?: boolean }[];
+	/** A Branches-tab row: its lanes of the conversation's graph, drawn in place of the guides (a split hollow). */
+	readonly graph?: { readonly cells: readonly SessionGraphCell[]; readonly split: boolean };
 };
 
 /** The look's term facts. */
@@ -55,19 +61,31 @@ export type TreeLookTerm = PickerTerm & {
 	readonly total: number;
 };
 
+/** The graph/entry-list swap key's help, in the user's binding; none when unbound. */
+function graphKey(theme: Theme): string[] {
+	const key = getKeybindings().keysFor("app.tree.graph")[0];
+	return key === undefined ? [] : [`${keyLabel(theme, canonicalKeyId(key))}: graph/entries.`];
+}
+
 /** The key help line, in the user's bindings (branch keys only when bound). */
-function help(): string {
+function help(theme: Theme): string {
 	const branchKeys = (["app.tree.previousBranch", "app.tree.nextBranch"] as const)
 		.map(action => getKeybindings().keysFor(action)[0])
 		.filter(key => key !== undefined)
-		.map(key => keyGlyph(canonicalKeyId(key)))
+		.map(key => keyLabel(theme, canonicalKeyId(key)))
 		.join("/");
 	return [
-		`${bindingGlyph("tui.select.confirm", "enter")}: switch.`,
-		"⌥↑/⌥↓: previous/next turn.",
+		`${bindingGlyph("tui.select.confirm", "enter", theme)}: switch.`,
+		`${keyLabels(theme, ["alt+up", "alt+down"])}: previous/next turn.`,
 		...(branchKeys ? [`${branchKeys}: previous/next branch.`] : []),
-		`${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")} (←/→): page.`,
-		"Home/End: first/last item. ⇧⏎: summarize & switch. ⇧L: label. ⌃O: filter. ⌥D/⌥T/⌥U/⌥L/⌥A: filter. Type to search",
+		`${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)} (${keyLabels(theme, ["left", "right"])}): page.`,
+		`${keyLabels(theme, ["home", "end"])}: first/last item.`,
+		`${keyLabel(theme, "shift+enter")}: summarize & switch.`,
+		`${keyLabel(theme, "shift+l")}: label.`,
+		...graphKey(theme),
+		`${keyLabel(theme, "ctrl+o")}: filter.`,
+		`${keyLabels(theme, ["alt+d", "alt+t", "alt+u", "alt+l", "alt+a"])}: filter.`,
+		"Type to search",
 	].join(" ");
 }
 
@@ -75,11 +93,12 @@ function help(): string {
 const TREE_MIN_CONTENT = 24;
 
 /** A row's guide prefix: `│` under each fork still open above it, `├─`/`└─` at a branch head's own level. */
-function guide(row: TreeLookRow): string {
+function guide(theme: Theme, row: TreeLookRow): string {
+	const tree = theme.symbols;
 	let out = "";
 	for (let level = 0; level < row.depth; level++) {
-		if (row.guides[level]) out += "│  ";
-		else if (row.branch && level === row.depth - 1) out += row.last ? "└─ " : "├─ ";
+		if (row.guides[level]) out += `${tree.symbol("tree.vertical")}  `;
+		else if (row.branch && level === row.depth - 1) out += `${tree.symbol(row.last ? "tree.last" : "tree.branch")} `;
 		else out += "   ";
 	}
 	return out;
@@ -91,16 +110,20 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps & { term: TreeLookTerm };
 	const term = props.term;
 	const inner = Math.max(1, width - 4);
-	const head = ["", truncate(theme.style("muted", help()), inner, theme.symbols.ellipsis)];
+	const helpRows = wrap(theme.style("muted", help(theme)), inner);
+	const head = ["", ...helpRows];
 	head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
 	const body: string[] = [""];
 	const hits: Hit[] = [];
 	if (term.label) {
 		body.push(truncate(theme.style("muted", "Label (empty to remove):"), inner));
 		body.push(caretField(theme, "> ", term.label.text, term.label.cursor, inner));
-		const save = bindingGlyph("tui.input.submit", "enter");
+		const save = keyLabel(theme, "enter");
 		body.push(
-			truncate(theme.style("dim", `${save}: save  ${bindingGlyph("tui.select.cancel", "escape")}: cancel`), inner),
+			truncate(
+				theme.style("dim", `${save}: save  ${bindingGlyph("tui.select.cancel", "escape", theme)}: cancel`),
+				inner,
+			),
 		);
 	} else if (term.entries.length === 0) {
 		const muted = (text: string): string => truncate(theme.style("muted", text), inner, theme.symbols.ellipsis);
@@ -108,18 +131,20 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		else if (term.field.text.length > 0)
 			body.push(
 				muted(`No entries match search "${term.field.text}"`),
-				muted("Press ⌫ to clear the search"),
+				muted(`Press ${keyLabel(theme, "backspace")} to clear the search`),
 				muted(`(0/${term.total})${term.filterLabel}`),
 			);
 		else
 			body.push(
 				muted(`${term.total} entries hidden by the current filter ${term.filterLabel.trim() || "[default]"}`),
-				muted("Press ⌥A to show all, ⌥D for default"),
+				muted(`Press ${keyLabel(theme, "alt+a")} to show all, ${keyLabel(theme, "alt+d")} for default`),
 				muted(`(0/${term.total})${term.filterLabel}`),
 			);
 	} else {
 		const selectedIndex = term.entries.findIndex(row => row.id === props.selected);
-		const { start, end } = scrollWindow(term.entries.length, selectedIndex, term.maxRows);
+		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height.
+		const maxRows = Math.max(1, term.maxRows - (helpRows.length - 1));
+		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows);
 		const overflow = term.entries.length > end - start;
 		const rowWidth = overflow ? inner - 1 : inner;
 		const bar = overflow ? scrollbar(theme, term.entries.length, start, end - start) : undefined;
@@ -127,12 +152,24 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		// behind a leading `…`, one offset for the whole window so every row describes one shape.
 		const maxLevels = Math.max(1, Math.floor((inner - Math.max(TREE_MIN_CONTENT, Math.floor(inner / 2)) - 4) / 3));
 		let deepest = 0;
-		for (let i = start; i < end; i++) deepest = Math.max(deepest, term.entries[i]!.depth);
+		for (let i = start; i < end; i++)
+			if (!term.entries[i]!.graph) deepest = Math.max(deepest, term.entries[i]!.depth);
 		const windowOffset = Math.max(0, deepest - maxLevels);
+		// Branches rows keep the same content budget: past it, the graph shows the lanes around the selected row's
+		// node, those off either side behind a `…` column.
+		let lanes = 0;
+		for (let i = start; i < end; i++) lanes = Math.max(lanes, term.entries[i]!.graph?.cells.length ?? 0);
+		const focus = term.entries[selectedIndex]?.graph?.cells.indexOf("node") ?? 0;
+		const lanesWindow = termLaneWindow(
+			lanes,
+			Math.max(0, focus),
+			rowWidth - 2 - Math.max(TREE_MIN_CONTENT, Math.floor(inner / 2)),
+		);
 		for (let i = start; i < end; i++) {
 			const row = term.entries[i]!;
 			const selected = row.id === props.selected;
-			let marks = row.active ? theme.style("accent", "• ") : "";
+			// A Branches row marks the current branch on its node instead.
+			let marks = row.active && !row.graph ? theme.style("accent", `${theme.symbols.symbol("md.bullet")} `) : "";
 			if (row.label) marks += theme.style("warning", `[${row.label}] `);
 			let text = "";
 			for (const part of row.parts) {
@@ -142,13 +179,18 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			// A selected row is bold whole (after its marks); nested bold would close it early.
 			text = marks + (selected ? theme.style("strong", text) : text);
 			const lead = selected ? theme.style("accent", "› ") : "  ";
-			let prefix = guide(row);
-			const hidden = Math.min(windowOffset, row.depth) * 3;
-			if (hidden > 0) {
-				prefix = prefix.slice(hidden);
-				if (prefix.length > 0) prefix = `…${prefix.slice(1)}`;
+			let line: string;
+			if (row.graph)
+				line = `${lead}${graphRow(theme, row.graph.cells, row.active, row.graph.split, lanesWindow)}${text}`;
+			else {
+				let prefix = guide(theme, row);
+				const hidden = Math.min(windowOffset, row.depth) * 3;
+				if (hidden > 0) {
+					prefix = prefix.slice(hidden);
+					if (prefix.length > 0) prefix = `…${prefix.slice(1)}`;
+				}
+				line = `${lead}${theme.style("dim", prefix)}${text}`;
 			}
-			let line = `${lead}${theme.style("dim", prefix)}${text}`;
 			// The band goes on before the cut so the ellipsis keeps it.
 			if (selected) line = theme.style("selectedBg", line);
 			line = truncate(line, rowWidth, theme.symbols.ellipsis);

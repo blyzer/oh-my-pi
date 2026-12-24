@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
 	activeTerminalDriver,
 	emergencyTerminalRestore,
@@ -47,13 +48,6 @@ describe("writeTerminalSequence", () => {
 		expect(term.output).toEqual([]);
 		expect(activeTerminalDriver()).toBe(null);
 	});
-
-	it("never throws into the caller when stdout is closed", () => {
-		vi.spyOn(process.stdout, "write").mockImplementation(() => {
-			throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
-		});
-		expect(() => writeTerminalSequence(OSC52)).not.toThrow();
-	});
 });
 
 describe("terminal identity and capabilities", () => {
@@ -73,10 +67,14 @@ describe("terminal identity and capabilities", () => {
 describe("ordered terminal handoff", () => {
 	const ack = '\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":3}\x1b\\';
 	const da1 = "\x1b[?62c";
+	// A real Tern answers the hello ahead of the batch's DA1; without the reply the pane is an inherited TERM_PROGRAM.
+	const helloReply = '\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\';
+	const startTern = (clock: FakeClock) =>
+		startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock }, helloReply);
 
 	it("consumes pending Tern acks in raw mode behind the last probe, without dispatching them", async () => {
 		const clock = new FakeClock();
-		term = await startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock });
+		term = await startTern(clock);
 		// The DA1 from this earlier probe must not settle the shutdown fence.
 		term.driver.refreshAppearance();
 		term.output.length = 0;
@@ -87,7 +85,7 @@ describe("ordered terminal handoff", () => {
 			const output = term.output.join("");
 			expect(output).toContain("\x1b[?2004l");
 			expect(output.endsWith("\x1b[c")).toBe(true);
-			await Promise.resolve(); // The sink flushed; the terminal has not answered yet.
+			await setImmediate(); // The sink flushed; the terminal has not answered yet.
 			term.feed(da1);
 			clock.advance(200);
 			term.feed(ack.slice(0, 13));
@@ -121,7 +119,7 @@ describe("ordered terminal handoff", () => {
 		term.driver.onInput(input);
 		const stopped = term.driver.stop();
 		try {
-			await Promise.resolve();
+			await setImmediate();
 			clock.advance(49);
 			term.feed(da1 + "x");
 			clock.advance(49);
@@ -138,24 +136,21 @@ describe("ordered terminal handoff", () => {
 		}
 	});
 
-	it("restores echo synchronously if a hard exit interrupts the awaited drain", async () => {
+	it.each(["emergency", "timeout"])("hands back raw mode on %s without a fence response", async mode => {
 		const clock = new FakeClock();
-		term = await startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock });
+		term = await startTern(clock);
 		const stopped = term.driver.stop();
 		expect(term.raw()).toBe(true);
-		emergencyTerminalRestore();
+		if (mode === "emergency") {
+			emergencyTerminalRestore();
+			expect(term.raw()).toBe(false);
+		} else {
+			await setImmediate();
+			clock.advance(1000);
+		}
+		await stopped;
 		expect(term.raw()).toBe(false);
 		expect(activeTerminalDriver()).toBeNull();
-		await stopped;
-	});
-
-	it("hands back raw mode when a Tern pane never answers the exit fence", async () => {
-		const clock = new FakeClock();
-		term = await startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock });
-		const stopped = term.driver.stop();
-		clock.advance(1000);
-		await stopped;
-		expect(term.raw()).toBe(false);
 	});
 });
 

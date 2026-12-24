@@ -10,6 +10,10 @@
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { providerMarkdown } from "../transcript/provider-text";
 import { cleanText } from "./agent-common";
 
 export interface IrcMessage {
@@ -24,39 +28,47 @@ export interface IrcMessage {
 	readonly mode?: string;
 }
 
-/** `IRC ⟵ Anna`, `IRC ➤ Ben`, `Pool p ➤ Ben`, `IRC Anna ➤ Ben`. */
-function ircTitle(card: IrcMessage): string {
-	const from = card.from?.trim() || "?";
-	const to = card.to?.trim() || "?";
+/** An IRC heading with the given preset's directional glyph. */
+export function ircTitle(card: IrcMessage, theme: Theme): string {
+	const from = cleanText(card.from?.trim() || "?");
+	const to = cleanText(card.to?.trim() || "?");
 	switch (card.kind) {
 		case "incoming":
-			return `IRC ⟵ ${from}`;
+			return `IRC ${theme.symbols.symbol("nav.back")} ${from}`;
 		case "autoreply":
-			return `IRC ➤ ${to}`;
+			return `IRC ${theme.symbols.symbol("nav.selected")} ${to}`;
 		case "workpool":
-			return `Pool ${card.pool?.trim() || "?"} ➤ ${to}`;
+			return `Pool ${cleanText(card.pool?.trim() || "?")} ${theme.symbols.symbol("nav.selected")} ${to}`;
 		case "relay":
-			return `IRC ${from} ➤ ${to}`;
+			return `IRC ${from} ${theme.symbols.symbol("nav.selected")} ${to}`;
 	}
 }
 
-/** One IRC message as a card. `expanded` is the transcript's expand state. */
-export function IrcMessageCard(props: { readonly message: IrcMessage; readonly expanded?: () => boolean }): JSXNode {
+/**
+ * One IRC message as a card. `expanded` is the transcript's expand state. A note on the work around it:
+ * standing in Tern's transcript, it folds into the work run before it instead of splitting it.
+ */
+export function IrcMessageCard(props: {
+	readonly message: IrcMessage;
+	readonly expanded?: () => boolean;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
 	const card = props.message;
 	const body = card.body ?? "";
-	const head: TspSpan[] = [{ s: "toolTitle strong", t: cleanText(ircTitle(card)) }];
-	if (card.kind === "autoreply") head.push({ s: "muted", t: " auto" });
-	if (card.kind === "workpool" && card.mode) head.push({ s: "muted", t: ` ${card.mode}` });
-	if (card.replyTo) head.push({ s: "muted", t: " reply" });
+	const tail: TspSpan[] = [];
+	if (card.kind === "autoreply") tail.push({ s: "muted", t: " auto" });
+	if (card.kind === "workpool" && card.mode) tail.push({ s: "muted", t: ` ${cleanText(card.mode)}` });
+	if (card.replyTo) tail.push({ s: "muted", t: " reply" });
 	const expanded = props.expanded;
 	return (
 		<card
 			role={`omp.irc.${card.kind}`}
+			chatPart="note"
 			tone="info"
-			head={head}
+			head={() => [{ s: "toolTitle strong", t: ircTitle(card, currentTheme()) }, ...tail]}
 			collapsible={body.trim().length > 0}
 			preview={{ lines: 3 }}
-			term={() => ({ expanded: expanded?.() === true })}
+			term={() => ({ message: card, expanded: expanded?.() === true })}
 		>
 			{card.timestamp ? (
 				<row gap="xs">
@@ -64,7 +76,7 @@ export function IrcMessageCard(props: { readonly message: IrcMessage; readonly e
 					<text spans={[{ s: "dim", t: "ago" }]} />
 				</row>
 			) : undefined}
-			{body.trim() ? <md text={body} /> : undefined}
+			{body.trim() ? <md {...providerMarkdown(body, props.obfuscator?.())} /> : undefined}
 		</card>
 	);
 }

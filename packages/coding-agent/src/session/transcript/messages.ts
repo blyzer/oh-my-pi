@@ -1,6 +1,14 @@
-import type { AssistantMessage, ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	MessageAttribution,
+	TextContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { OutputMeta } from "../../tools/output-meta-format";
 
@@ -19,20 +27,84 @@ declare module "@oh-my-pi/pi-agent-core" {
 
 export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
 
+/**
+ * Custom message type of a request a /btw side answer passed to the main agent (`<inject>`): the user's words,
+ * delivered and attributed like their own steer, shown as `btw → main` rather than a user bubble.
+ */
+export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
+
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
+
+/** `customType` of both rows a finished `/tan` leaves in its owner's session; see {@link TanResultDetails}. */
+export const TAN_RESULT_MESSAGE_TYPE = "tan-result";
 
 export const PREWALK_PLAN_MESSAGE_TYPE = "prewalk-plan";
 
 /** Custom message type for the transient Vibe mode directive. */
 export const VIBE_MODE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
 
+/**
+ * Custom message type for the transient plan mode rules (read-only working
+ * tree). Injected per turn only while plan mode is on; never persisted, and
+ * dropped from live history when plan mode ends so later turns do not obey a
+ * lifted restriction (#20375).
+ */
+export const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
+
 /** Fallback type for extension-injected messages that omit a custom type. */
 export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
+
+/** One finished turn of a live voice conversation; `assistant` is what the voice model said aloud. */
+export interface LiveTurn {
+	role: "user" | "assistant";
+	text: string;
+}
+
+/** `details` of a `live-delegation` message; older persisted messages carry none. */
+export interface LiveDelegationDetails {
+	/** Server item id of the delegation. */
+	delegationId: string;
+	/** Voice turns since the previous delegation, oldest first, excluding the request itself. */
+	conversation: LiveTurn[];
+	/** Set when the request arrived while the coding agent was already running: it is steered into that run. */
+	whileBusy?: boolean;
+}
+
+/** Session custom entry (outside LLM context) recording one finished voice turn: `{ role, text, delegationId? }`. */
+export const LIVE_TRANSCRIPT_ENTRY_TYPE = "live-transcript";
+
+/** The UI-only projection of a finished voice turn, never a coding-agent user or assistant message. */
+export type LiveTranscriptMessage = CustomMessage<LiveTurn["role"]> & {
+	customType: typeof LIVE_TRANSCRIPT_ENTRY_TYPE;
+	content: string;
+	display: true;
+	excludeFromContext: true;
+};
+
+export function isLiveTranscriptMessage(message: AgentMessage): message is LiveTranscriptMessage {
+	return (
+		message.role === "custom" &&
+		message.customType === LIVE_TRANSCRIPT_ENTRY_TYPE &&
+		message.display === true &&
+		message.excludeFromContext === true &&
+		typeof message.content === "string" &&
+		(message.details === "user" || message.details === "assistant")
+	);
+}
+
+/** Session custom entry (outside LLM context) recording a live call's start or end: `{ event, voice, model, error? }`. */
+export const LIVE_CALL_ENTRY_TYPE = "live-call";
+
+/**
+ * Custom type of the notice telling the coding agent that the live voice session ended. LLM conversion
+ * places it before the first prompt the user writes after spoken requests; nothing saves it.
+ */
+export const LIVE_ENDED_MESSAGE_TYPE = "live-ended";
 
 /** Content shape accepted for extension-injected messages. */
 export type CustomMessageContent = string | (TextContent | ImageContent)[];
@@ -55,9 +127,33 @@ export type NormalizedCustomMessagePayload<T = unknown> = Pick<CustomMessage<T>,
 /** Details persisted on a `/tan` background-dispatch breadcrumb. */
 export interface BackgroundTanDispatchDetails {
 	jobId: string;
+	/** The clone's agent id: the name its rows, its tray card and its receipt show. */
+	agentId: string;
 	work: string;
 	/** Forked clone session file, named `<agentId>.jsonl`; the Agent Hub reads its transcript. */
 	sessionFile: string;
+}
+
+/**
+ * Details on the rows a finished `/tan` leaves in its owner's session: a
+ * breadcrumb the user sees (kept out of context) and a hidden record that
+ * links the clone's output for the model. A tangent's reply to a message the
+ * user sent it from Main leaves a breadcrumb alone.
+ */
+export interface TanResultDetails {
+	/** The `/tan` job; absent on the card of a reply to a message the user sent the tangent. */
+	jobId?: string;
+	/** The clone's agent id; `agent://` and `history://` resolve its output and transcript. */
+	agentId: string;
+	/** What it was asked: the `/tan` request, or the message the user sent it. */
+	work: string;
+	failed: boolean;
+	durationMs: number;
+	/** On the user's breadcrumb: its report (or reply) in full, or why it failed; empty when it said nothing. */
+	report?: string;
+	/** On the user's breadcrumb: what its run cost and the tokens it used, when known. */
+	cost?: number;
+	tokens?: number;
 }
 
 export interface SkillPromptDetails {
@@ -68,6 +164,14 @@ export interface SkillPromptDetails {
 	 *  token renders as a skill callout, a mid-prompt token as an inline chip in
 	 *  a plain user bubble. Absent on sessions recorded before chips existed. */
 	prompt?: string;
+	/** Submitted draft with its skill token and any other inline atoms. */
+	richText?: readonly RichTextPart[];
+	/** User arguments appended to the stored skill prefix at projection time. */
+	argsRichText?: readonly RichTextPart[];
+	/** Replaces the text prefix in `content` when the skill itself contains masked text. */
+	bodyRichText?: readonly RichTextPart[];
+	/** The skill actually entered the steering queue; delivery mode alone does not set this. */
+	steering?: true;
 	lineCount: number;
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted
@@ -284,6 +388,8 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
+		audio?: AudioContent;
+		video?: VideoReferenceContent;
 	}>;
 	timestamp: number;
 }
@@ -301,7 +407,8 @@ export function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
 export function isUserTurnInitiator(message: CustomMessage): boolean {
 	return (
 		isUserInvokedSkillPrompt(message) ||
-		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE && message.attribution === "user")
+		((message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
+			message.attribution === "user")
 	);
 }
 

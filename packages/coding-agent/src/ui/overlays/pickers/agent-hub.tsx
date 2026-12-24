@@ -28,6 +28,7 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatAge, formatNumber } from "@oh-my-pi/pi-utils";
 import type {
 	TspKvProps,
@@ -51,6 +52,7 @@ import {
 	hubFallbackStatsSession,
 	hubRowMetrics,
 } from "../../../modes/view-model/overlays/agent-hub-projection";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import {
 	type AgentHubRegistry,
 	type AgentRecordLike,
@@ -69,7 +71,6 @@ import type {
 	HubEntries,
 	HubEntry,
 	HubLookTerm,
-	HubRecentLine,
 } from "../../styles/pickers/agent-hub";
 import { contextLevel, contextTone } from "../../status/format";
 import {
@@ -84,13 +85,13 @@ import {
 	agentTask,
 	compareFrozenRanks,
 	type FrozenRank,
-	formatCost,
 	formatMetricDuration,
 	hubModel,
 	localDateTime,
 	metricsText,
 	NATIVE_CHILD_IDS,
 	projectAgentTree,
+	recentActivityLine,
 	roleBadge,
 	STATUS_DOT,
 	span,
@@ -447,7 +448,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		refs.sort((a, b) => compareFrozenRanks(frozenRank.get(a)!, frozenRank.get(b)!));
 		const query = filter.text.trim();
 		const matched = query
-			? refs.filter(ref => fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches)
+			? refs.filter(ref => {
+					if (fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches) return true;
+					const task = agentTask(ref, observedById.get(ref.id));
+					return !!task && fuzzyMatch(query, taskSummary(task)).matches;
+				})
 			: refs;
 		const status = STATUS_SCOPES.find(scope => scope.id === statusScope)?.status;
 		const scoped = status ? matched.filter(ref => ref.status === status) : matched;
@@ -537,8 +542,9 @@ export function AgentHub<T extends AgentRecordLike>(
 	const activate = (ref: T): void => {
 		notice = undefined;
 		const focusAgent = props.focusAgent;
-		// An advisor is a read-only transcript with nothing to revive.
-		if (ref.kind === "advisor" || props.remote || !focusAgent) {
+		// An advisor is a read-only transcript with nothing to revive; an agent an extension runs elsewhere has no
+		// local session to focus, running or not.
+		if (ref.kind === "advisor" || ref.runsElsewhere || props.remote || !focusAgent) {
 			openChat(ref.id);
 			touch();
 			return;
@@ -557,6 +563,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		const ref = rows[selectedRow];
 		if (!ref) return;
 		if (ref.kind === "advisor") notice = `"${ref.id}" is a read-only advisor transcript — nothing to revive.`;
+		else if (ref.runsElsewhere)
+			notice =
+				ref.status === "running" || ref.status === "idle"
+					? `"${ref.id}" runs outside this session and cannot be revived — message it instead.`
+					: `"${ref.id}" ran outside this session and cannot be revived — its extension can start a new one.`;
 		else if (ref.status !== "parked" && ref.status !== "aborted")
 			notice = `Agent "${ref.id}" is ${ref.status} — only parked or killed agents can be revived.`;
 		else {
@@ -715,6 +726,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "up":
 				moveActivity(-1);
 				return true;
+			case "home":
+				moveActivity(-activityRows.length);
+				return true;
+			case "end":
+				moveActivity(activityRows.length);
+				return true;
 			case "enter": {
 				const row = activityRows[selectedActivity];
 				if (row) openChat(row.agentId, row.entryId);
@@ -776,6 +793,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "k":
 			case "up":
 				moveRow(-1);
+				return true;
+			case "home":
+				moveRow(-rows.length);
+				return true;
+			case "end":
+				moveRow(rows.length);
 				return true;
 			case "enter": {
 				const ref = rows[selectedRow];
@@ -927,7 +950,16 @@ export function AgentHub<T extends AgentRecordLike>(
 			dot: STATUS_DOT[ref.status],
 			detail: task ? taskSummary(task) : undefined,
 			chips: model
-				? [{ text: model.fallback ? `fallback → ${model.text}` : model.text, dot: model.levelColor }]
+				? [
+						{
+							text: model.fallback
+								? `fallback → ${model.text}`
+								: model.was === undefined
+									? model.text
+									: `${model.text} (was ${model.was})`,
+							dot: model.levelColor,
+						},
+					]
 				: undefined,
 			badges: badges.length > 0 ? badges.slice(0, 3) : undefined,
 		};
@@ -1028,6 +1060,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			if (model.fallback) value.push(span("fallback → ", "warning"));
 			value.push(span(model.text, "mono"));
 			if (model.level && model.levelColor) value.push(span(SEP, "dim"), span(model.level, model.levelColor));
+			if (model.was !== undefined) value.push(span(` (was ${model.was})`, "dim"));
 			const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 			if (role && props.getRoleInfo) {
 				const badge = roleBadge(role, props.getRoleInfo(role));
@@ -1070,7 +1103,9 @@ export function AgentHub<T extends AgentRecordLike>(
 					title="Open in transcript"
 				>
 					<text spans={[span(activityClock(row.timestamp), "mono dim")]} />
-					<text spans={glyph ? [span(glyph.text ?? NATIVE_GLYPHS[glyph.symbol!] ?? "", glyph.color)] : []} />
+					<text
+						spans={glyph ? [span(glyph.text ?? currentTheme().symbols.symbol(glyph.symbol!), glyph.color)] : []}
+					/>
 					<text spans={[span(sanitizeDisplaySingleLine(activityTitle(row)), "mono muted")]} />
 					<text text={sanitizeDisplaySingleLine(activitySummary(row))} truncate="end" grow={1} />
 				</row>
@@ -1248,13 +1283,6 @@ export function AgentHub<T extends AgentRecordLike>(
 		};
 	};
 
-	const recentLine = (row: AgentActivityRow): HubRecentLine => ({
-		clock: activityClock(row.timestamp),
-		glyph: activityGlyph(row),
-		title: activityTitle(row),
-		summary: activitySummary(row),
-	});
-
 	const detailOf = (ref: T, at: number): HubDetail => {
 		const session = observed(ref.id);
 		const progress = session?.progress;
@@ -1285,7 +1313,7 @@ export function AgentHub<T extends AgentRecordLike>(
 				...(artifacts?.nestedPatchPaths ?? []).map(nested => `Nested patch ${shortenPath(nested)}`),
 				...(artifacts?.branchName ? [`Worktree branch ${artifacts.branchName}`] : []),
 			],
-			recent: props.activity.recent(ref.id, Math.max(1, props.rows())).map(recentLine),
+			recent: props.activity.recent(ref.id, Math.max(1, props.rows())).map(recentActivityLine),
 		};
 	};
 
@@ -1293,7 +1321,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const ref = registry.get(row.agentId);
 		const role = observedById.get(row.agentId)?.progress?.modelRole ?? ref?.history?.modelRole;
 		return {
-			...recentLine(row),
+			...recentActivityLine(row),
 			id: row.id,
 			agent: row.agentId,
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
@@ -1373,11 +1401,3 @@ export function AgentHub<T extends AgentRecordLike>(
 		</picker>
 	);
 }
-
-/** Status glyphs by symbol key for native spans (the unicode preset: native terminals draw their own icons). */
-const NATIVE_GLYPHS: Readonly<Record<string, string>> = {
-	"status.error": "✘",
-	"status.aborted": "⏹",
-	"status.running": "⟳",
-	"status.success": "✔",
-};

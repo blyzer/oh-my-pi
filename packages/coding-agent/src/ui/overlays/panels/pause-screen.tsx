@@ -1,14 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The pause screen: the session is held (every agent stops at its next
- * step) until the user resumes. Shows how long it has been paused, whether
- * outstanding work has settled, what pausing means, and a Resume button
- * (escape, enter or space in the terminal).
- *
- * The native tree is written once when the screen opens; the clock counts
- * on from there and the terminal redraws its own look from the live state.
+ * The pause screen: the session is held until the user resumes. Shows the pause clock, whether outstanding work
+ * settled, what pausing means, and Resume. Both the native tree and the terminal update settlement status from live
+ * state while the native clock counts on its own.
  */
-import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { PauseWorkStatus } from "../../../modes/view-model/overlays/pause-screen";
 import "../../styles/panels/pause-screen";
@@ -19,12 +15,7 @@ import { ActionButton } from "./common";
 import { rowsRole, type SheetAttributes } from "../sheet";
 
 /** Tern's sheet: a centered medium one titled Paused (the transcript stays visible, frozen, behind it). */
-export const PAUSE_SHEET: SheetAttributes = {
-	role: "omp.overlay.pause",
-	size: "md",
-	anchor: "center",
-	head: "Paused",
-};
+export const PAUSE_SHEET: SheetAttributes = { role: "omp.overlay.pause", size: "md", anchor: "center", head: "Paused" };
 
 export interface PauseScreenProps {
 	/** The session's name, if it has one. */
@@ -51,13 +42,11 @@ export function isSettled(work: PauseWorkStatus): boolean {
 /** Keys that resume; Ctrl+C resumes too, never aborts and stays paused. */
 const RESUME_KEYS: ReadonlySet<string> = new Set(["enter", "space", "ctrl+c"]);
 
+const SETTLED_SPANS: TspSpan[] = [{ s: "success", t: "Paused — ready to suspend" }];
+const UNSETTLED_SPANS: TspSpan[] = [{ s: "warning", t: "Pausing — waiting for work to settle" }];
+
 export function PauseScreen(props: PauseScreenProps): JSXNode {
-	const work = untrack(props.work);
-	const settled = isSettled(work);
 	const interruptKey = appInterruptKeys()[0] ?? "escape";
-	const settlement: TspSpan = settled
-		? { s: "success", t: "Paused — ready to suspend" }
-		: { s: "warning", t: "Pausing — waiting for work to settle" };
 	return (
 		<col
 			role={rowsRole("omp.pause")}
@@ -86,21 +75,23 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 				</col>
 			</row>
 			<col key="settlement-status" role="omp.pause.settlement-status" gap="sm">
-				<text key="settlement" role="omp.pause.settlement" spans={[settlement]} />
-				{!settled && (
+				<text
+					key="settlement"
+					role="omp.pause.settlement"
+					spans={() => (isSettled(props.work()) ? SETTLED_SPANS : UNSETTLED_SPANS)}
+				/>
+				<Show when={() => !isSettled(props.work())}>
 					<text
 						key="unsettled-turns"
 						role="omp.pause.unsettled-turn-count"
-						spans={[{ s: "muted", t: `Unsettled turns: ${work.unsettledTurns}` }]}
+						spans={() => [{ s: "muted", t: `Unsettled turns: ${props.work().unsettledTurns}` }]}
 					/>
-				)}
-				{!settled && (
 					<text
 						key="unfinished-jobs"
 						role="omp.pause.unfinished-job-count"
-						spans={[{ s: "muted", t: `Unfinished jobs: ${work.unfinishedJobs}` }]}
+						spans={() => [{ s: "muted", t: `Unfinished jobs: ${props.work().unfinishedJobs}` }]}
 					/>
-				)}
+				</Show>
 			</col>
 			<col key="facts" role="omp.pause.facts" gap="md">
 				{FACTS.map(([icon, head, body], index) => (
@@ -118,7 +109,7 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 				<ActionButton
 					id="resume"
 					label="Resume"
-					title={`Resume  ${keyTitle(interruptKey)} ·   ⏎ ·   ␣`}
+					title={`Resume  ${keyTitle(interruptKey)} ·   ${keyTitle("enter")} ·   ${keyTitle("space")}`}
 					tone="accent"
 					keys={kbdOf(interruptKey)}
 				/>

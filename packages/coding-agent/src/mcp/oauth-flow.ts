@@ -10,6 +10,7 @@ import { OAuthCallbackFlow } from "@oh-my-pi/pi-ai/oauth/callback-server";
 import type { OAuthController, OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
+import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import type { OAuthCredential } from "../session/auth-storage";
 import { buildWellKnownUrls } from "./oauth-discovery";
 
@@ -101,6 +102,13 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * credentials minted before it was kept.
 	 */
 	scope?: string;
+	/**
+	 * Whether the token response that minted the login named no `expires_in`:
+	 * `expires` is then a one-hour guess, so a login that cannot refresh is
+	 * still sent after it. Only `false` makes an expired, unrefreshable login
+	 * need a new one; credentials minted before it was kept are unset.
+	 */
+	expiresInferred?: boolean;
 }
 
 const DEFAULT_PORT = 3000;
@@ -372,6 +380,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	#resource?: string;
 	#requestedScope?: string;
 	#grantedScope?: string;
+	#expiresInferred = false;
 	/**
 	 * Details of a rejected dynamic client-registration attempt. Populated by
 	 * {@link #tryRegisterClient} when the provider advertises a registration
@@ -395,7 +404,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	) {
 		super(ctrl, resolveCallbackOptions(config));
 		this.#resolvedClientId = this.#resolveClientId(config);
-		this.#fetch = config.fetch ?? ctrl.fetch ?? fetch;
+		this.#fetch = config.fetch ?? ctrl.fetch ?? wrapFetchForExtraCa(fetch);
 		this.#resource = this.#filterResourceIndicator(
 			resolveResourceUri(config.resource ?? this.#resourceFromAuthorizationUrl(config.authorizationUrl)),
 		);
@@ -441,7 +450,18 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 		return this.#grantedScope ?? this.#requestedScope;
 	}
 
+	/** Whether the token response named no `expires_in`, so the login's `expires` is a one-hour guess. */
+	get expiresInferred(): boolean {
+		return this.#expiresInferred;
+	}
+
 	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
+		// The server names this URL (a challenge's `realm` included) and the login opens it with the OS handler:
+		// any other scheme would launch whatever app owns it (`file:`, `ms-settings:`, …).
+		const authProtocol = new URL(this.config.authorizationUrl).protocol;
+		if (authProtocol !== "http:" && authProtocol !== "https:") {
+			throw new Error(`OAuth authorization URL must use http or https, not ${authProtocol}`);
+		}
 		if (!this.#resolvedClientId) {
 			await this.#tryRegisterClient(redirectUri);
 			// `unapproved_client` explicitly establishes that registration cannot
@@ -581,6 +601,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 		}
 
 		// Calculate expiry timestamp
+		this.#expiresInferred = data.expires_in == null;
 		const expiresIn = data.expires_in ?? 3600; // Default to 1 hour
 		const expires = Date.now() + expiresIn * 1000;
 		this.#grantedScope = typeof data.scope === "string" ? data.scope.trim() || undefined : undefined;
@@ -846,7 +867,7 @@ export async function refreshMCPOAuthToken(
 	// Only an object in the fifth position is the options; a positional
 	// `undefined` resource keeps the trailing options.
 	const optsFromTrailing = typeof resourceOrOpts === "object" ? resourceOrOpts : opts;
-	const fetchImpl: FetchImpl = optsFromTrailing?.fetch ?? fetch;
+	const fetchImpl: FetchImpl = optsFromTrailing?.fetch ?? wrapFetchForExtraCa(fetch);
 	const resource = typeof resourceOrOpts === "string" ? resourceOrOpts : undefined;
 	// Filter against the authorization-server origin when known (RFC 8414
 	// permits authorize/token endpoints on separate origins). Fall back to

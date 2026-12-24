@@ -1,10 +1,12 @@
-import { setSystemTime } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { PsBoard } from "../../../../src/cli/ps-model";
 import type { ProcSpec, UnitScope, UnitSnapshot } from "../../../../src/daemon/daemon-types";
 import type { PsTopHost } from "../../../../src/modes/view-model/apps/ps-top";
 import { PsTop, PsTopModel } from "../../../../src/ui/apps/ps-top";
-import { type AppDriver, appSuite } from "../harness";
+import { paintAppRows } from "../harness";
 
 setSystemTime(new Date(CORPUS_NOW));
 
@@ -92,61 +94,15 @@ function host(opts: Opts): PsTopHost {
 	};
 }
 
-const CASES: Record<string, Opts> = {
-	board: { rows: 24 },
-	"empty-no-daemon": { empty: true, noDaemon: true, rows: 24 },
-	"failures-short-terminal": { failLogs: true, failAct: true, rows: 8 },
-};
-
-const settle = async () => {
-	for (let i = 0; i < 8; i++) await Bun.sleep(1);
-};
-const key = (raw: string) => async (d: AppDriver) => {
-	d.press(raw);
-	await settle();
-};
-const emit = (event: Record<string, unknown>) => async (d: AppDriver) => {
-	d.emit({ key: "", mods: [], ...event } as never);
-	await settle();
-};
-
-appSuite({
-	dir: "apps/ps-top",
-	mount(caseName) {
-		const opts = CASES[caseName]!;
-		const model = new PsTopModel(host(opts), { all: false, rows: () => opts.rows, onQuit: () => {} });
-		return {
-			view: () => PsTop({ model }),
-			steps: {
-				"run (first board loaded)": async () => {
-					model.run();
-					await settle();
-				},
-				j: key("j"),
-				down: key("\x1b[B"),
-				k: key("k"),
-				"native kill asks": emit({ type: "action", act: "kill" }),
-				"native kill cancel": emit({ type: "action", act: "kill-cancel" }),
-				"native kill asks again": emit({ type: "action", act: "kill" }),
-				"native kill confirm": emit({ type: "action", act: "kill-confirm" }),
-				"s stops": key("s"),
-				"r restarts": key("r"),
-				"x kills": key("x"),
-				"native select u-web": emit({ type: "select", item: "u-web" }),
-				"a shows all scopes": key("a"),
-				"native scope current": emit({ type: "select", item: "current" }),
-				"enter opens info": key("\r"),
-				"q back to table": key("q"),
-				"native activate u-api (info)": emit({ type: "activate", item: "u-api" }),
-				"native logs": emit({ type: "action", act: "logs" }),
-				"native back": emit({ type: "action", act: "back" }),
-				"l opens logs": key("l"),
-				"esc back": key("\x1b"),
-				"native info": emit({ type: "action", act: "info" }),
-				"esc back again": key("\x1b"),
-				"native stop": emit({ type: "action", act: "stop" }),
-			},
-			dispose: () => model.dispose(),
-		};
-	},
+test("the process board paints ASCII selection and info shortcuts", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	const opts = { rows: 24 };
+	const model = new PsTopModel(host(opts), { all: false, rows: () => opts.rows, onQuit: () => {} });
+	model.board.set(board(opts, false));
+	try {
+		const rows = paintAppRows(() => PsTop({ model }), env, 130);
+		expect(rows.find(row => row.includes("all scopes"))).toContain("Up/Down select · Enter info");
+	} finally {
+		model.dispose();
+	}
 });

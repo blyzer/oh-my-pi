@@ -1,15 +1,13 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A side-question note in the transcript (native face): the topic head
- * (`btw` tag, question, copy/fold tools), one column per turn, and the
- * latest turn's status; folded, a one-line topic that opens on click.
- *
- * The host supplies the right-click menu, how each turn's `<inject>` block
- * shows, and runs presses. Host answers are read when the note renders:
- * bump `revision` after they change.
+ * A side-question note in the transcript, drawn like a mid-turn aside (`btw-aside.tsx`): the topic head (question,
+ * how the latest turn ended, tools) and one column per turn behind an accent rail; folded, a one-line topic. The
+ * head alone carries the note's click and menu, so the answers select and copy like the agent's own output.
+ * The host supplies the menu and inject states (read on render: bump `revision` after they change) and runs presses.
  */
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import type { BtwInjectState } from "../../../modes/view-model/overlays/btw-inject";
 import type { BtwNoteAction, BtwNoteHost } from "../../../modes/view-model/overlays/btw-note";
 import {
@@ -17,53 +15,63 @@ import {
 	type BtwHistoryTurn,
 	getBtwCopyText,
 	getBtwLatestTurn,
+	getBtwRecordInject,
 	getBtwTurns,
 } from "../../../session/btw-history-model";
-import { BtwAnswerBody, flatError, topicSpans } from "./btw-answer";
+import { SideAnswerError, SideAnswerShell, sideQuestionSpans, steerSummarySpans } from "../../transcript/btw-aside";
+import { BtwAnswerBody, type SideAnswerSecrets } from "./btw-answer";
+import { BtwImages, btwQuestionText } from "./btw-question";
 
 export interface BtwNoteProps {
 	readonly record: Accessor<BtwHistoryRecord>;
+	readonly showImages?: Accessor<boolean>;
 	readonly folded: Accessor<boolean>;
+	/** The key that folds or opens this note, as shown; empty when it acts on another card or is unbound. */
+	readonly foldKey: Accessor<string>;
 	/** The note the composer's follow-ups go to. */
 	readonly active?: Accessor<boolean>;
 	/** Bumped when the host's answers (menu, inject states) changed. */
 	readonly revision?: Accessor<number>;
 	readonly host: BtwNoteHost;
+	readonly obfuscator?: SideAnswerSecrets;
 }
 
-/** A turn's status line, when it has one. */
-export function turnStatusSpans(turn: BtwHistoryTurn): TspSpan[] | undefined {
-	switch (turn.status) {
-		case "running":
-			return [
-				{ s: "accent", t: "●", fx: "pulse" },
-				{ s: "accent", t: " Answering" },
-			];
-		case "error":
-			return [{ s: "error", t: "Failed" }];
-		case "interrupted":
-			return [{ s: "warning", t: "Interrupted" }];
-		case "cancelled":
-			return [{ s: "warning", t: "Cancelled" }];
-		default:
-			return undefined;
-	}
-}
+const FAILED: TspSpan = { s: "error", t: "Failed" };
 
-/** The body of one turn: its answer, a placeholder, and its error. */
-export function BtwTurnBody(props: {
+/** How a turn ended, by status (none when it runs or completed). */
+const TURN_STATUS: Partial<Record<BtwHistoryTurn["status"], TspSpan>> = {
+	error: FAILED,
+	interrupted: { s: "warning", t: "Interrupted" },
+	cancelled: { s: "warning", t: "Cancelled" },
+};
+
+/** The body of one turn: its answer and its error, or a placeholder once it settled without either. */
+function BtwTurnBody(props: {
 	readonly turn: BtwHistoryTurn;
 	readonly inject: BtwInjectState | undefined;
+	readonly sendAction?: string;
+	readonly sendKey?: string;
+	readonly obfuscator?: SideAnswerSecrets;
 }): JSXNode {
 	const { turn } = props;
+	const running = turn.status === "running";
 	const hasAnswer = turn.answer.trim() !== "";
 	const out: JSXNode[] = [];
 	if (hasAnswer)
-		out.push(<BtwAnswerBody answer={turn.answer} inject={props.inject} stream={turn.status === "running"} />);
-	else if (turn.status === "running") out.push(<text role="omp.btw.pending" spans={[{ s: "dim", t: "Thinking…" }]} />);
+		out.push(
+			<BtwAnswerBody
+				role="omp.btw.aside.answer"
+				answer={turn.answer}
+				inject={props.inject}
+				stream={running}
+				sendAction={props.sendAction}
+				sendKey={props.sendKey}
+				obfuscator={props.obfuscator}
+			/>,
+		);
 	if (turn.status === "error") {
-		out.push(<text role="omp.btw.error" wrap="word" spans={[{ s: "error", t: flatError(turn.error) }]} />);
-	} else if (!hasAnswer && turn.status !== "running") {
+		out.push(<SideAnswerError text={turn.error ? sanitizeErrorLine(turn.error) : "Failed"} />);
+	} else if (!hasAnswer && !running) {
 		out.push(<text role="omp.btw.pending" spans={[{ s: "dim", t: "No answer text." }]} />);
 	}
 	return out;
@@ -71,10 +79,14 @@ export function BtwTurnBody(props: {
 
 const NOTE_ACTIONS: ReadonlySet<string> = new Set<BtwNoteAction>([
 	"btw-focus",
+	"btw-blur",
 	"btw-expand",
+	"btw-reply",
 	"btw-fold",
 	"btw-copy",
+	"btw-copy-conversation",
 	"btw-inject",
+	"btw-steer",
 	"btw-branch",
 	"btw-stop",
 	"btw-history",
@@ -84,75 +96,113 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 	const run = (action: string): void => {
 		if (NOTE_ACTIONS.has(action)) props.host.run(props.record(), action as BtwNoteAction);
 	};
-	return () => {
-		const record = props.record();
-		const folded = props.folded();
-		const active = props.active?.() ?? false;
-		props.revision?.();
-		return untrack(() => {
-			const menu = props.host.menu(record, folded);
-			const latest = getBtwLatestTurn(record);
-			const topic = record.title ?? record.question;
-			if (folded) {
-				return (
-					<row
-						role="omp.btw.note.folded"
-						align="center"
-						gap="sm"
-						title="Show this side answer"
-						actions={{ click: "btw-expand", menu, hold: menu }}
-						onAction={run}
-					>
-						<icon key="chev" name="chev-r" />
-						<text
-							role="omp.btw.note.topic"
-							lines={1}
-							truncate="end"
-							spans={[{ s: "accent", t: "btw" }, { t: "  " }, ...topicSpans(topic)]}
-						/>
-						{latest.status === "running" && <spinner key="spinner" />}
-					</row>
-				);
-			}
-			const status = turnStatusSpans(latest);
-			return (
-				<col
-					role={active ? "omp.btw.note.active" : "omp.btw.note"}
-					gap="sm"
-					actions={{ click: "btw-focus", menu, hold: menu }}
-					onAction={run}
-				>
-					<row key="head" role="omp.btw.note.head" align="start" gap="sm">
-						<text role="omp.btw.note.tag" spans={[{ s: "accent", t: "btw" }]} />
-						<md role="omp.btw.note.question" text={topic} />
-						<row role="omp.btw.note.tools" align="center" gap="xs">
-							{getBtwCopyText(record) !== undefined && (
-								<icon
-									key="copy"
-									role="omp.btw.note.tool"
-									name="copy"
-									title="Copy answer"
-									actions={{ click: "btw-copy" }}
-								/>
-							)}
-							<icon
-								key="fold"
-								role="omp.btw.note.tool"
-								name="x"
-								title="Fold to one line"
-								actions={{ click: "btw-fold" }}
-							/>
-						</row>
-					</row>
-					{getBtwTurns(record).map((turn, index) => (
-						<col key={`turn-${index}`} role="omp.btw.note.turn" gap="sm">
-							{index > 0 && <md role="omp.btw.followup" text={turn.question} />}
-							<BtwTurnBody turn={turn} inject={props.host.injectState(record, index)} />
-						</col>
-					))}
-					{status && <text key="status" role="omp.btw.note.status" spans={status} />}
-				</col>
-			);
-		});
+	const sentSteerOf = (record: BtwHistoryRecord): string | undefined => {
+		const latestIndex = getBtwTurns(record).length - 1;
+		return latestIndex >= 0 && props.host.injectState(record, latestIndex) === "sent"
+			? getBtwRecordInject(record)
+			: undefined;
 	};
+	return (
+		<SideAnswerShell
+			folded={props.folded}
+			tone={() => {
+				props.revision?.();
+				return sentSteerOf(props.record()) !== undefined ? "success" : undefined;
+			}}
+			outsideAction={() => (props.active?.() ? "btw-blur" : undefined)}
+			onAction={run}
+			render={() => {
+				const record = props.record();
+				const folded = props.folded();
+				const foldKey = props.foldKey();
+				const active = props.active?.() ?? false;
+				props.revision?.();
+				return untrack(() => {
+					const menu = props.host.menu(record, folded);
+					const turns = getBtwTurns(record);
+					const latest = getBtwLatestTurn(record);
+					const latestIndex = turns.length - 1;
+					const sentSteer = sentSteerOf(record);
+					const canInject = props.host.canInject?.(record) ?? false;
+					const status = TURN_STATUS[latest.status];
+					const foldedStatus: TspSpan | undefined =
+						status ?? (canInject ? { s: "accent", t: "Steer ready" } : undefined);
+					const line = {
+						name: "btw" as const,
+						question: record.title ?? btwQuestionText(record),
+						running: latest.status === "running",
+						native: true,
+						foldKey,
+						menu,
+						toggle: folded ? "btw-expand" : "btw-fold",
+						obfuscator: props.obfuscator,
+					};
+					const tool = (key: string, name: string, title: string) => (
+						<icon
+							key={key}
+							role="omp.btw.aside.tool"
+							name={name}
+							title={title}
+							actions={{ click: `btw-${key}` }}
+						/>
+					);
+					return {
+						line,
+						folded,
+						foldedSummary: sentSteer !== undefined ? steerSummarySpans(sentSteer, props.obfuscator) : undefined,
+						foldedStatus: sentSteer !== undefined ? undefined : foldedStatus,
+						headClick: "btw-focus",
+						// A failed turn says so in its body, with the error.
+						headStatus: status === FAILED ? undefined : status,
+						headTools: [
+							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this note"),
+							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
+							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
+						],
+						body: folded
+							? undefined
+							: [
+									...turns.map((turn, index) => {
+										// Nothing to show under the head yet: an empty column would still take a gap.
+										if (
+											index === 0 &&
+											turn.status === "running" &&
+											!turn.answer.trim() &&
+											!turn.images?.length
+										)
+											return null;
+										const isLatest = index === latestIndex;
+										return (
+											<col key={`turn-${index}`} role="omp.btw.aside.turn" gap="sm">
+												{index > 0 && (
+													<text
+														role="omp.btw.aside.question"
+														wrap="word"
+														spans={sideQuestionSpans(btwQuestionText(turn), props.obfuscator)}
+													/>
+												)}
+												<BtwImages images={turn.images} showImages={props.showImages} />
+												<BtwTurnBody
+													turn={turn}
+													inject={props.host.injectState(record, index)}
+													sendAction={isLatest && canInject ? "btw-inject" : undefined}
+													sendKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
+													obfuscator={props.obfuscator}
+												/>
+											</col>
+										);
+									}),
+									active && (
+										<text
+											key="active"
+											role="omp.btw.aside.note"
+											spans={[{ s: "dim", t: "Your next message goes to this side chat" }]}
+										/>
+									),
+								],
+					};
+				});
+			}}
+		/>
+	);
 }

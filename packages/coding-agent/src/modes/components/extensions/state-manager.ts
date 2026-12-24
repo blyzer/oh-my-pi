@@ -17,17 +17,15 @@ import type { CustomTool } from "../../../capability/tool";
 import type { EffectiveExtensionRoots, SourceMeta } from "../../../capability/types";
 import {
 	disableProvider,
-	disableUserSource,
 	enableProvider,
-	enableUserSource,
 	getProviderInfo,
 	isProviderEnabled,
-	isUserSourceEnabled,
 	loadCapability,
 } from "../../../discovery";
 import { createSourceMeta, getExtensionNameFromPath } from "../../../discovery/helpers";
 import { isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
-import { readDisabledServers, readEnabledServers } from "../../../mcp/config-writer";
+import { isMcpServerEnabled, mcpServerOverrideLists } from "../../../mcp/config";
+import { readMCPConfigFile } from "../../../mcp/config-writer";
 import type { MCPDroppedServer } from "../../../mcp/transforms";
 import { commandPreview } from "../../../extensibility/inventory/inspector-model";
 import { inferMcpTransport } from "../../../extensibility/inventory/mcp-runtime";
@@ -41,15 +39,8 @@ import {
 } from "../../../extensibility/inventory/types";
 
 /**
- * Provider-level gate for one discovered item: the whole-provider switch, plus
- * the `~/` opt-in for user-level items of foreign tools. Item-level disable and
- * shadowing take precedence and are decided by the caller.
- *
- * Mirrors the loader's foreign gate (`allowedRoots` / `isSourceEnabled`,
- * #10666/#10743): a user-scope `claude-plugins` item whose `origin` is not the
- * foreign `~/.claude` tree is an omp-native marketplace root under
- * `~/.omp/plugins` and loads without the opt-in — so the dashboard must render
- * it active, not a phantom `user-opt-in` disabled (#12776).
+ * State of one discovered item: item-level disable and shadowing first, then the
+ * whole-provider switch.
  */
 function resolveState(
 	source: SourceMeta,
@@ -59,12 +50,6 @@ function resolveState(
 	if (isDisabled) return { state: "disabled", disabledReason: "item-disabled" };
 	if (isShadowed) return { state: "shadowed", disabledReason: "shadowed" };
 	if (!isProviderEnabled(source.provider)) return { state: "disabled", disabledReason: "provider-disabled" };
-	if (source.provider === "claude-plugins" && source.origin !== undefined && source.origin !== "claude") {
-		return { state: "active" };
-	}
-	if (source.level === "user" && !isUserSourceEnabled(source.provider)) {
-		return { state: "disabled", disabledReason: "user-opt-in" };
-	}
 	return { state: "active" };
 }
 
@@ -146,7 +131,7 @@ export async function loadAllExtensions(
 			getDescription?: (item: T) => string | undefined;
 			getTrigger?: (item: T) => string | undefined;
 			getShadowedBy?: (item: T) => string | undefined;
-			/** Skip provider/user-source gates for items only `disabledExtensions` controls. */
+			/** Skip the provider gate for items only `disabledExtensions` controls. */
 			itemGateOnly?: boolean;
 		},
 	): void {
@@ -242,27 +227,18 @@ export async function loadAllExtensions(
 	// built-in transform dropped is disabled too, until it is enabled explicitly.
 	try {
 		const userMcpPath = cwd ? getMCPConfigPath("user", cwd) : undefined;
-		const [mcpDisabledNames, mcpForcedEnabled] = await Promise.all([
-			userMcpPath
-				? readDisabledServers(userMcpPath)
-						.then(list => new Set(list))
-						.catch(() => new Set<string>())
-				: Promise.resolve(new Set<string>()),
-			userMcpPath
-				? readEnabledServers(userMcpPath)
-						.then(list => new Set(list))
-						.catch(() => new Set<string>())
-				: Promise.resolve(new Set<string>()),
-		]);
+		// An unreadable user config contributes no overrides, as for the loader.
+		const overrideLists = userMcpPath
+			? await readMCPConfigFile(userMcpPath)
+					.then(mcpServerOverrideLists)
+					.catch(() => mcpServerOverrideLists({}))
+			: mcpServerOverrideLists({});
 		const mcps = await loadCapability<MCPServer>("mcps", loadOpts);
 		for (const server of mcps.all) {
 			const id = makeExtensionId("mcp", server.name);
-			const forced = mcpForcedEnabled.has(server.name);
-			const sourceSaysDisabled = server.enabled === false && !forced;
 			const isDisabled =
-				mcpDisabledNames.has(server.name) ||
+				!isMcpServerEnabled(server.name, server, overrideLists) ||
 				disabledExtensions.has(id) ||
-				sourceSaysDisabled ||
 				builtinDrops?.has(server.name) === true;
 			const { state, disabledReason } = resolveState(
 				server._source,
@@ -388,16 +364,4 @@ export function toggleProvider(providerId: string): boolean {
 		enableProvider(providerId);
 		return true;
 	}
-}
-
-/**
- * Toggle a foreign provider's `~/` config opt-in.
- */
-export function toggleUserSource(providerId: string): boolean {
-	if (isUserSourceEnabled(providerId)) {
-		disableUserSource(providerId);
-		return false;
-	}
-	enableUserSource(providerId);
-	return true;
 }

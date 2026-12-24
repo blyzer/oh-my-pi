@@ -51,6 +51,11 @@ export interface ProcSpec {
 	ready?: DaemonReadySpec;
 	/** Regex; the daemon reports each matching output line to the owner while the unit runs. */
 	notify?: string;
+	/**
+	 * The process shows a desktop window the user works in (headed Chromium). On Windows the daemon then never starts
+	 * it hidden: `windowsHide` would put `SW_HIDE` in its startup info, which Windows applies to its first window.
+	 */
+	window?: boolean;
 }
 
 /** Serializable unit state: one row of the board. */
@@ -91,6 +96,11 @@ export interface UnitSnapshot {
 	cwd?: string;
 	/** False for `external` units and re-adopted detached units the daemon cannot wait on. */
 	supervised: boolean;
+	/**
+	 * A `proc` unit over a process the daemon did not launch (`o2ctl services add`): it has no launch
+	 * command, its output is the file the process writes to, and it is never restarted.
+	 */
+	adopted?: boolean;
 }
 
 /**

@@ -6,8 +6,8 @@
 //! A [`RunTrace`] is an [`EventSink`] attached to one run
 //! ([`RunOptions::events`](crate::session::RunOptions::events)); it folds
 //! every event under a mutex and bumps [`RunTrace::version`]. A poller that
-//! sees a new version takes [`RunTrace::snapshot`] (or
-//! [`RunTrace::snapshot_json`]), the persisted trace model. Presentation
+//! sees a new version can take [`RunTrace::snapshot_since_json`] relative to
+//! its previous snapshot, or [`RunTrace::snapshot_json`] in full. Presentation
 //! borrows the locked native model through [`RunTrace::presentation_json`].
 //! Node offsets are relative to their compiled unit; a located unit's
 //! offset and byte length select its source from the original script.
@@ -46,6 +46,14 @@ const ARG_BYTES: usize = 256;
 const ARG_ITEMS: usize = 64;
 /// Diagnostics kept (the newest).
 const DIAGS: usize = 8;
+/// Syntax nodes (about 250 lines) and source bytes of runtime-read scripts
+/// (`.`/`source`, `eval`, a nested shell's file) whose units a trace keeps
+/// whole. A unit read past either is elided: no source, syntax or nodes, and
+/// its events are not journaled, so a trace does not grow with the size of a
+/// sourced library or of one huge literal in it.
+const SCRIPT_NODES: usize = 1024;
+/// See [`SCRIPT_NODES`].
+const SCRIPT_BYTES: usize = 64 * 1024;
 
 /// A statement's state, derived at snapshot time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +219,9 @@ pub struct Unit {
 	/// Compiler-known wrapper bytes removed at the presentation boundary.
 	pub projection: u32,
 	/// The script a callout (`timeout`, `git`, `xargs`, …) submitted to run
-	/// its operands: host-generated, so the calling command stands for it.
+	/// its operands, or a script file the engine ran in place of the program
+	/// the command named (`ENOEXEC`): not command text, so the calling
+	/// command stands for it.
 	pub callout:    bool,
 	/// The command that ran the script this unit was read from (`eval`,
 	/// `.`, a nested shell) when the script is not literal in its command.
@@ -299,6 +309,8 @@ pub struct Snapshot {
 /// A unit as the fold keeps it.
 #[derive(Clone, Debug)]
 struct UnitState {
+	/// Last announcement or node event. Output alone never changes a unit.
+	revision:    u64,
 	segment:     Option<u32>,
 	/// Native source-context identity shared by a definition and its body units.
 	family:      Option<UnitId>,
@@ -330,9 +342,9 @@ struct Inner {
 	run:          Option<RunId>,
 	root_vpid:    Option<Vpid>,
 	/// Exact membership learned from engine fork events, each marked when
-	/// it runs a callout's script ([`Unit::callout`]): the callout's
-	/// subshell, or a fork of it. Engine forks emit `run: None`;
-	/// API-created subshells have their own `RunId`.
+	/// it runs a callout's script or an executed script file
+	/// ([`Unit::callout`]): that shell, or a fork of it. Engine forks emit
+	/// `run: None`; API-created subshells have their own `RunId`.
 	vpids:        HashMap<Vpid, bool>,
 	vpid_order:   VecDeque<Vpid>,
 	runs:         HashSet<RunId>,
@@ -341,6 +353,16 @@ struct Inner {
 	by_id:        HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
 	diags:        Vec<Diag>,
 	journal:      history::Journal,
+	/// [`SCRIPT_NODES`] and [`SCRIPT_BYTES`] left for runtime-read units.
+	script_room:  (usize, usize),
+	/// The one source-less unit every elided unit resolves to: a runtime-read
+	/// unit past [`SCRIPT_NODES`] or [`SCRIPT_BYTES`], or one defined in such a
+	/// unit. Its events are not journaled. Once set, every later runtime-read
+	/// unit is elided.
+	elided:       Option<u32>,
+	/// Keys of units mapped to [`Self::elided`], so a fork re-announcing one
+	/// (a subshell, command substitution or pipeline stage) maps it there too.
+	elided_keys:  HashSet<(Option<u32>, UnitId)>,
 	segment:      Option<SegmentState>,
 	next_segment: u32,
 	viz_cache:    viz::printer::Cache,
@@ -428,6 +450,9 @@ impl RunTrace {
 				by_id:        HashMap::new(),
 				diags:        Vec::new(),
 				journal:      history::Journal::default(),
+				script_room:  (SCRIPT_NODES, SCRIPT_BYTES),
+				elided:       None,
+				elided_keys:  HashSet::new(),
 				segment:      None,
 				next_segment: 0,
 				viz_cache:    viz::printer::Cache::default(),
@@ -500,11 +525,50 @@ impl RunTrace {
 	/// [`Self::snapshot`] as JSON.
 	pub fn snapshot_json(&self) -> String {
 		let mut inner = self.inner.lock();
+		inner.derive_states();
+		let snapshot = SnapshotJson { inner: &inner, unit_indices: None, history_keep: 0 };
+		serde_json::to_string(&snapshot).expect("the snapshot serializes")
+	}
+
+	/// A JSON update relative to an earlier snapshot of this run. The journal
+	/// only changes at its ends (eviction, coalescing and append), except when
+	/// `finish_segments` marks a possibly older `RunEnd` as the logical end.
+	pub fn snapshot_since_json(&self, since: u64) -> String {
+		let mut inner = self.inner.lock();
 		let ended = inner.status.is_some();
-		for unit in &mut inner.units {
-			derive_states(&mut unit.nodes, &unit.kids, ended);
-		}
-		serde_json::to_string(&SnapshotJson(&inner)).expect("the snapshot serializes")
+		let unit_indices = if since == 0 || ended {
+			// Completion can turn any still-pending node into a skipped one.
+			inner.derive_states();
+			None
+		} else {
+			let mut indices = Vec::new();
+			for (i, unit) in inner.units.iter_mut().enumerate() {
+				if unit.revision > since {
+					derive_states(&mut unit.nodes, &unit.kids, false);
+					indices.push(i);
+				}
+			}
+			Some(indices)
+		};
+		let history_keep = if since == 0 || (ended && inner.next_segment != 0) {
+			0
+		} else {
+			inner
+				.journal
+				.entries
+				.partition_point(|entry| entry.seq <= since)
+		};
+		let delta = SnapshotDelta {
+			history_start: inner.journal.first,
+			history_keep,
+			unit_indices: unit_indices.as_deref(),
+			snapshot: SnapshotJson {
+				inner: &inner,
+				unit_indices: unit_indices.as_deref(),
+				history_keep,
+			},
+		};
+		serde_json::to_string(&delta).expect("the snapshot update serializes")
 	}
 }
 
@@ -608,13 +672,15 @@ impl EventSink for RunTrace {
 
 impl Inner {
 	/// Learn only explicit engine lineage; never infer ownership from output.
-	/// A fork inherits its parent's callout mark.
+	/// A fork inherits its parent's callout mark; an executed script file's
+	/// shell starts one.
 	fn descendants(&mut self, ev: &Event<'_>) {
 		let callout = self.vpids.get(&ev.vpid) == Some(&true);
 		match ev.data {
-			EventData::Subshell { child } | EventData::Background { pid: child, .. } => {
-				self.descendant(child, callout);
+			EventData::Subshell { child, script_file } => {
+				self.descendant(child, callout || script_file);
 			},
+			EventData::Background { pid: child, .. } => self.descendant(child, callout),
 			EventData::Pipeline { stages } => {
 				for &child in stages {
 					self.descendant(child, callout);
@@ -725,7 +791,12 @@ impl Inner {
 			},
 			_ => self.fold_node(ev, t),
 		}
-		if let Some(data) = history::HistoryData::of(ev) {
+		let elided = self.elided.is_some()
+			&& ev
+				.node()
+				.and_then(|node| self.unit_index(ev.vpid, node.unit))
+				== self.elided;
+		if !elided && let Some(data) = history::HistoryData::of(ev) {
 			let mut node = ev
 				.node()
 				.and_then(|node| {
@@ -862,6 +933,7 @@ impl Inner {
 		} else {
 			let u = self.units.len();
 			self.units.push(UnitState {
+				revision:    self.seq,
 				segment:     self.segment_index(),
 				family:      None,
 				id:          Some(nref.unit),
@@ -880,6 +952,7 @@ impl Inner {
 			u
 		};
 		let unit = &mut self.units[u];
+		unit.revision = self.seq;
 		let id = nref.node.0 as usize;
 		let kind_unset = if unit.placeholder && id >= unit.nodes.len() {
 			unit
@@ -958,6 +1031,7 @@ impl Inner {
 			.map(|u| u as usize)
 			.filter(|&u| {
 				self.units[u].placeholder
+					|| Some(u as u32) == self.elided
 					|| self.units[u]
 						.syntax
 						.as_ref()
@@ -976,7 +1050,12 @@ impl Inner {
 				})
 			});
 		if let Some(u) = existing {
+			if Some(u as u32) == self.elided {
+				self.by_id.entry(vpid).or_default().insert(key, u as u32);
+				return;
+			}
 			let unit = &mut self.units[u];
+			unit.revision = self.seq;
 			if let Some(syntax) = syntax
 				&& unit.syntax.as_ref().is_none_or(|existing| {
 					!existing.shares_tree(&syntax)
@@ -1042,6 +1121,46 @@ impl Inner {
 			self.by_id.entry(vpid).or_default().insert(key, u as u32);
 			return;
 		}
+		// A script read at runtime is kept whole only within its budget; a
+		// function it defines goes with it.
+		let runtime = runner.is_some() && !callout;
+		let elided = self.elided.is_some()
+			&& (runtime
+				|| self.elided_keys.contains(&key)
+				|| syntax
+					.as_ref()
+					.and_then(|syntax| syntax.parent)
+					.map(|parent| parent.unit)
+					== self.elided)
+			|| runtime && (nodes.len() > self.script_room.0 || source.len() > self.script_room.1);
+		if elided {
+			let u = *self.elided.get_or_insert_with(|| {
+				self.units.push(UnitState {
+					revision: self.seq,
+					segment,
+					family: None,
+					id: None,
+					at: None,
+					line,
+					source: BString::default(),
+					syntax: None,
+					projection: 0,
+					nodes: Vec::new(),
+					kids: Vec::new(),
+					placeholder: false,
+					callout: false,
+					runner: None,
+				});
+				self.units.len() as u32 - 1
+			});
+			self.by_id.entry(vpid).or_default().insert(key, u);
+			self.elided_keys.insert(key);
+			return;
+		}
+		if runtime {
+			self.script_room.0 -= nodes.len();
+			self.script_room.1 -= source.len();
+		}
 		// A script a command ran is not the command text, whatever it holds.
 		let at = exact_at.or_else(|| {
 			if self.segment.is_none() && root && runner.is_none() {
@@ -1051,6 +1170,7 @@ impl Inner {
 			}
 		});
 		self.units.push(UnitState {
+			revision: self.seq,
 			segment,
 			family: Some(family),
 			id: Some(id),
@@ -1113,11 +1233,15 @@ impl Inner {
 			.or_else(|| find(end.min(script.len())))
 	}
 
-	fn snapshot(&mut self) -> Snapshot {
+	fn derive_states(&mut self) {
 		let ended = self.status.is_some();
 		for unit in &mut self.units {
 			derive_states(&mut unit.nodes, &unit.kids, ended);
 		}
+	}
+
+	fn snapshot(&mut self) -> Snapshot {
+		self.derive_states();
 		Snapshot {
 			v:                 VERSION,
 			seq:               self.seq,
@@ -1147,12 +1271,25 @@ impl Inner {
 	}
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotDelta<'a> {
+	history_start: u64,
+	history_keep:  usize,
+	unit_indices:  Option<&'a [usize]>,
+	snapshot:      SnapshotJson<'a>,
+}
+
 /// Borrowed JSON view: polling never clones the retained journal/output.
-struct SnapshotJson<'a>(&'a Inner);
+struct SnapshotJson<'a> {
+	inner:        &'a Inner,
+	unit_indices: Option<&'a [usize]>,
+	history_keep: usize,
+}
 
 impl Serialize for SnapshotJson<'_> {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		let inner = self.0;
+		let inner = self.inner;
 		let mut out = serializer.serialize_struct("Snapshot", 10)?;
 		out.serialize_field("v", &VERSION)?;
 		out.serialize_field("seq", &inner.seq)?;
@@ -1163,12 +1300,14 @@ impl Serialize for SnapshotJson<'_> {
 			out.serialize_field("rootVpid", &vpid)?;
 		}
 		out.serialize_field("t_ns", &inner.t_ns)?;
-		out.serialize_field("script", &text::Text(&inner.script))?;
-		out.serialize_field("units", &UnitsJson(&inner.units))?;
+		if self.unit_indices.is_none() {
+			out.serialize_field("script", &text::Text(&inner.script))?;
+		}
+		out.serialize_field("units", &UnitsJson(&inner.units, self.unit_indices))?;
 		if !inner.diags.is_empty() {
 			out.serialize_field("diags", &inner.diags)?;
 		}
-		out.serialize_field("history", &inner.journal.entries)?;
+		out.serialize_field("history", &HistoryJson(&inner.journal.entries, self.history_keep))?;
 		if inner.journal.truncated {
 			out.serialize_field("historyTruncated", &true)?;
 		}
@@ -1176,11 +1315,23 @@ impl Serialize for SnapshotJson<'_> {
 	}
 }
 
-struct UnitsJson<'a>(&'a [UnitState]);
+struct HistoryJson<'a>(&'a VecDeque<history::HistoryEvent>, usize);
+
+impl Serialize for HistoryJson<'_> {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_seq(self.0.range(self.1..))
+	}
+}
+
+struct UnitsJson<'a>(&'a [UnitState], Option<&'a [usize]>);
 
 impl Serialize for UnitsJson<'_> {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		serializer.collect_seq(self.0.iter().map(|unit| UnitJson { unit }))
+		if let Some(indices) = self.1 {
+			serializer.collect_seq(indices.iter().map(|&i| UnitJson { unit: &self.0[i] }))
+		} else {
+			serializer.collect_seq(self.0.iter().map(|unit| UnitJson { unit }))
+		}
 	}
 }
 

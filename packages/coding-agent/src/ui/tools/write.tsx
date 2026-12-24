@@ -54,6 +54,8 @@ export interface WriteDetails {
 	readonly resolvedPath?: string;
 	readonly message?: {
 		readonly to?: string;
+		/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
+		readonly toLabel?: string;
 		readonly receipts?: readonly Receipt[];
 	};
 	readonly proc?: unknown;
@@ -64,6 +66,8 @@ export interface WriteDetails {
 		readonly value?: string;
 		readonly outcome?: "applied" | "declined" | "unchanged";
 		readonly effective?: string;
+		readonly presetEdit?: string;
+		readonly sessionEdit?: true;
 	};
 	readonly touchesNoFiles?: boolean;
 }
@@ -164,7 +168,7 @@ const RECEIPT_TONE: Record<string, TspTone> = {
 
 function messageView(target: string, body: string, result: ToolResult<WriteDetails> | undefined): ToolView {
 	const details = result?.details?.message;
-	const recipient = cleanText(details?.to || target || "…");
+	const recipient = cleanText(details?.toLabel || details?.to || target || "…");
 	const receipts = details?.receipts ?? [];
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed").length;
 	const failed = receipts.length - delivered;
@@ -180,10 +184,11 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	const icon = result === undefined ? "pending" : error ? "error" : "irc";
 	const term = {
 		look: "write-card",
+		message: true,
 		// The terminal head draws the broadcast note in the dim meta color.
 		card: {
 			icon,
-			title: `IRC ➤ ${recipient}`,
+			title: recipient,
 			meta: meta.map(span => (span.t === "broadcast" ? { ...span, s: "dim" } : span)),
 		},
 	};
@@ -335,6 +340,8 @@ function cfgView(url: string, content: string | undefined, result: ToolResult<Wr
 	];
 	if (details?.outcome === "declined") badges.push({ label: "declined", color: "warning" });
 	if (details?.outcome === "unchanged") badges.push({ label: "unchanged", color: "muted" });
+	if (details?.presetEdit !== undefined) badges.push({ label: "preset edit", color: "warning" });
+	if (details?.sessionEdit) badges.push({ label: "session edit", color: "warning" });
 	const icon =
 		result === undefined
 			? "pending"
@@ -359,6 +366,8 @@ function cfgView(url: string, content: string | undefined, result: ToolResult<Wr
 	label.push({ t: " " }, { s: save ? "accent strong" : "muted", t: save ? "persist" : "session" });
 	if (details?.outcome === "declined") label.push({ t: " " }, { s: "warning strong", t: "declined" });
 	if (details?.outcome === "unchanged") label.push({ t: " " }, { s: "muted", t: "unchanged" });
+	if (details?.presetEdit !== undefined) label.push({ t: " " }, { s: "warning strong", t: "preset edit" });
+	if (details?.sessionEdit) label.push({ t: " " }, { s: "warning strong", t: "session edit" });
 	const next: TspSpan = {
 		s: "toolOutput",
 		t: cleanText(details?.value ?? content?.trim() ?? "…"),
@@ -417,7 +426,7 @@ function writeFigure(
 	return {
 		lang,
 		source: content.replace(/\r/g, ""),
-		closed: result !== undefined || state.argsComplete,
+		closed: result !== undefined || state.argsComplete || state.cancelled === true,
 	};
 }
 
@@ -492,8 +501,8 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 				// Before the tool resolves its target, the link names the file the argument points at.
 				...(raw && args.content !== undefined ? { link: pendingLinkPath(raw) } : {}),
 				call: true,
-				streaming: !state.argsComplete,
-				spinning: !state.argsComplete,
+				streaming: !state.argsComplete && !state.cancelled,
+				spinning: !state.argsComplete && !state.cancelled,
 			},
 		};
 	},

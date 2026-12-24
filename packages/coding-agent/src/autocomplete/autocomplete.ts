@@ -3,12 +3,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
+import { isOsJunkName } from "./os-junk";
 
 import {
 	extractAtFilePrefix,
 	extractPathPrefix,
 	findLeadingSlashCommandStart,
 	findTrailingSlashCommandStart,
+	getMidPromptSlashArgument,
 	hasPromptTextBeforeSlash,
 	isDirectoryCompletionValue,
 	SKILL_NAMESPACE,
@@ -118,6 +121,8 @@ export function subsequenceScore(query: string, target: string): number {
 }
 
 export interface AutocompleteItem {
+	/** Remove the live invocation, then run on Enter (bare name) or any explicit pick (subcommand row). */
+	inlineAction?: { accept: "enter" | "pick"; run: () => void };
 	value: string;
 	label: string;
 	description?: string;
@@ -152,6 +157,8 @@ export type ModelMentionCompletion =
 	| { kind: "matched"; suggestions: { items: AutocompleteItem[]; prefix: string }; pending?: Promise<void> };
 
 export interface SlashCommand {
+	/** Offer this command's bare invocation as an action in a draft. */
+	runInline?: () => void;
 	name: string;
 	aliases?: string[];
 	description?: string;
@@ -162,11 +169,17 @@ export interface SlashCommand {
 	argumentHint?: string;
 	/** Whether the command consumes argument text after the command name. False means the full input stays normal prompt text once args are present. */
 	allowArgs?: boolean;
+	/** Set false when arguments are not file paths and must not fall back to file completion. */
+	allowFileArgs?: boolean;
+	/** The argument is one model selector, completed by the model mention palette instead of {@link getArgumentCompletions}. */
+	modelArgument?: boolean;
 	/** Dynamic display-only description for slash-command autocomplete. Must be synchronous and side-effect free. */
 	getAutocompleteDescription?: () => string | undefined;
 	// Function to get argument completions for this command
 	// Returns null if no argument completion is available
 	getArgumentCompletions?(argumentPrefix: string): Awaitable<AutocompleteItem[] | null>;
+	/** Reviewed subcommand rows to run when picked in a draft. Never executes the typed argument text. */
+	getInlineArgumentCompletions?(argumentPrefix: string): AutocompleteItem[] | null;
 	/** Return inline hint text for the current argument state (shown as dim ghost text after cursor) */
 	getInlineHint?(argumentText: string): string | null;
 }
@@ -209,6 +222,12 @@ export interface AutocompleteProvider {
 	 * the collapsed `/skill:` namespace row. Returns null outside a command-name token or with no match.
 	 */
 	trySyncSlashCompletion?(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null;
+	/** Synchronously resolve mid-prompt slash completions at the caret. */
+	trySyncMidPromptSlashCompletion?(
+		lines: string[],
+		cursorLine: number,
+		cursorCol: number,
+	): { items: AutocompleteItem[]; prefix: string } | null;
 	/**
 	 * Synchronously list `^` model mention completions for the token at the cursor, so a
 	 * shown mention popup never lags the typed text.
@@ -244,7 +263,7 @@ export interface AutocompleteProvider {
 type CommandEntry = SlashCommand | AutocompleteItem;
 /** Optional behaviors for {@link CombinedAutocompleteProvider}. */
 export interface CombinedAutocompleteOptions {
-	/** Usage count per command name; higher counts rank earlier among equal text-match scores. */
+	/** Usage frecency per command name; higher values rank earlier among equal text-match scores. */
 	commandUsage?: (name: string) => number;
 }
 
@@ -285,6 +304,12 @@ function nativeCommandText(
 	return { nativeDetail: hint ? `${hint} - ${detail}` : detail, state: liveDesc.slice(colon + 2) };
 }
 
+/** Whether the text before the cursor is still a slash command name (`/cmd` with no space after it). */
+function isTypingSlashCommandName(textBeforeCursor: string): boolean {
+	const trimmed = textBeforeCursor.trim();
+	return trimmed.startsWith("/") && !trimmed.includes(" ");
+}
+
 function commandMatchesNameOrAlias(cmd: CommandEntry, commandName: string): boolean {
 	const name = getCommandName(cmd);
 	if (name === commandName) return true;
@@ -305,98 +330,107 @@ export function scoreCommandTextMatch(lowerPrefix: string, lowerTarget: string):
 function buildSlashCommandCompletions(
 	commands: CommandEntry[],
 	lowerPrefix: string,
-	commandUsage?: (name: string) => number,
+	commandUsage: CombinedAutocompleteOptions["commandUsage"],
+	// For submitted commands, collect the *possible* matches for a longer
+	// prefix, in registry order (not the current ranked/display order).
+	nextCandidates?: CommandEntry[],
+	midPrompt?: "skills" | "skills-and-actions",
 ): AutocompleteItem[] {
-	return (
-		commands
-			.flatMap(cmd => {
-				const name = getCommandName(cmd);
-				if (!name) return [];
-				const usage = commandUsage?.(name) ?? 0;
-				const hint = "argumentHint" in cmd && cmd.argumentHint ? cmd.argumentHint : undefined;
-				const staticDesc = getStaticCommandDescription(cmd);
-				let fullDescMemo: string | undefined;
-				let nativeTextMemo: Pick<AutocompleteItem, "nativeDetail" | "state"> = {};
-				let fullDescComputed = false;
-				// Resolve the (possibly live) display description lazily, only once a
-				// candidate actually matches — getAutocompleteDescription reads live
-				// session state and must not run for every command on each keystroke.
-				const resolveFullDesc = (): string | undefined => {
-					if (!fullDescComputed) {
-						const displayDesc = getAutocompleteCommandDescription(cmd);
-						fullDescMemo = hint ? (displayDesc ? `${hint} - ${displayDesc}` : hint) : displayDesc;
-						nativeTextMemo = nativeCommandText(displayDesc, staticDesc, hint);
-						fullDescComputed = true;
-					}
-					return fullDescMemo;
-				};
-				let best: (AutocompleteItem & { score: number; usage: number }) | undefined;
+	const ranked: { item: AutocompleteItem; score: number; usage: number }[] = [];
+	const collapseSkills = nextCandidates !== undefined && !lowerPrefix.startsWith(SKILL_NAMESPACE);
+	const approachesNamespace = SKILL_NAMESPACE.startsWith(lowerPrefix);
+	const commandTier = collapseSkills && !approachesNamespace ? strongestCommandTier(commands, lowerPrefix) : 0;
+	let skillCount = 0;
+	let skillIcon: string | undefined;
+	let skillIconName: string | undefined;
 
-				const isSkillCommand = name.startsWith(SKILL_NAMESPACE);
-				// Skills are matched by their bare name as well as the full
-				// `skill:` name so a broken-out or mid-prompt skill ranks at
-				// prefix strength (`/batch` → `skill:batch`) instead of a weak
-				// full-name fuzzy hit.
-				const nameScore =
-					lowerPrefix.length === 0 && isSkillCommand
-						? 950
-						: isSkillCommand
-							? Math.max(
-									scoreCommandTextMatch(lowerPrefix, name.toLowerCase()),
-									skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()),
-								)
-							: scoreCommandTextMatch(lowerPrefix, name.toLowerCase());
-				const lowerDesc = staticDesc.toLowerCase();
-				const descScore =
-					lowerDesc && subsequenceMatch(lowerPrefix, lowerDesc)
-						? subsequenceScore(lowerPrefix, lowerDesc) * 0.5
-						: 0;
-				const primaryScore = Math.max(nameScore, descScore);
-				if (primaryScore > 0) {
-					const fullDesc = resolveFullDesc();
-					best = {
-						value: name,
-						label: "name" in cmd ? cmd.name : cmd.label,
-						score: primaryScore,
-						usage,
-						...(cmd.icon && { icon: cmd.icon }),
-						...(cmd.iconName && { iconName: cmd.iconName }),
-						...(fullDesc && { description: fullDesc }),
-						...nativeTextMemo,
-						...(nameScore === 0 && { descriptionMatch: true }),
-					};
+	const rank = (cmd: CommandEntry, name: string, nameScore: number, inline?: () => void): boolean => {
+		const staticDesc = getStaticCommandDescription(cmd);
+		const descScore = !inline && staticDesc ? subsequenceScore(lowerPrefix, staticDesc.toLowerCase()) * 0.5 : 0;
+		let score = Math.max(nameScore, descScore);
+		let value = name;
+		let label = "name" in cmd ? name : cmd.label;
+		let descriptionMatch = nameScore === 0;
+		if (lowerPrefix) {
+			for (const alias of getCommandAliases(cmd)) {
+				if (alias === name) continue;
+				const aliasScore = inline
+					? commandBreakoutTier(lowerPrefix, alias.toLowerCase())
+					: scoreCommandTextMatch(lowerPrefix, alias.toLowerCase());
+				if (aliasScore === 0) continue;
+				// A weaker alias hit still allows Enter to accept a description hit.
+				descriptionMatch = false;
+				if (aliasScore <= score) continue;
+				score = aliasScore;
+				if (!inline) {
+					value = alias;
+					label = alias;
 				}
+			}
+		}
+		if (!score) return false;
+		const hint = "argumentHint" in cmd ? cmd.argumentHint : undefined;
+		const liveDesc = getAutocompleteCommandDescription(cmd);
+		const description = hint ? (liveDesc ? `${hint} - ${liveDesc}` : hint) : liveDesc;
+		ranked.push({
+			score,
+			usage: commandUsage?.(name) ?? 0,
+			item: {
+				value,
+				label,
+				...(cmd.icon && { icon: cmd.icon }),
+				...(cmd.iconName && { iconName: cmd.iconName }),
+				...(description && { description }),
+				...nativeCommandText(liveDesc, staticDesc, hint),
+				...(descriptionMatch && { descriptionMatch: true }),
+				...(inline && { inlineAction: { accept: "enter" as const, run: inline } }),
+			},
+		});
+		return true;
+	};
 
-				if (lowerPrefix.length > 0) {
-					for (const alias of getCommandAliases(cmd)) {
-						if (alias === name) continue;
-						const aliasScore = scoreCommandTextMatch(lowerPrefix, alias.toLowerCase());
-						if (aliasScore === 0) continue;
-						// An alias can match even when the description outranks it; Enter
-						// must still accept the command rather than submit the raw query.
-						if (best?.descriptionMatch) delete best.descriptionMatch;
-						if (best && aliasScore <= best.score) continue;
-						const fullDesc = resolveFullDesc();
-						best = {
-							value: alias,
-							label: alias,
-							score: aliasScore,
-							usage,
-							...(cmd.icon && { icon: cmd.icon }),
-							...(cmd.iconName && { iconName: cmd.iconName }),
-							...(fullDesc && { description: fullDesc }),
-							...nativeTextMemo,
-						};
-					}
-				}
-
-				return best ? [best] : [];
-			})
-			// Equal text-match scores fall back to usage frequency, then to the
-			// stable registry order.
-			.sort((a, b) => b.score - a.score || b.usage - a.usage)
-			.map(({ score: _score, usage: _usage, ...rest }) => rest)
-	);
+	for (const cmd of commands) {
+		const name = getCommandName(cmd);
+		if (!name) continue;
+		if (midPrompt && !name.startsWith(SKILL_NAMESPACE)) {
+			if (midPrompt === "skills-and-actions" && lowerPrefix && "name" in cmd && cmd.runInline) {
+				rank(cmd, name, commandBreakoutTier(lowerPrefix, name.toLowerCase()), cmd.runInline);
+			}
+			continue;
+		}
+		let skillTier = 0;
+		if (name.startsWith(SKILL_NAMESPACE)) {
+			if (midPrompt && !midPromptSkillTokenMatches(lowerPrefix, name, getStaticCommandDescription(cmd))) continue;
+			if (collapseSkills && approachesNamespace) {
+				// Any skill may appear when the user completes or leaves `skill:`.
+				skillCount++;
+				skillIcon ??= cmd.icon;
+				skillIconName ??= cmd.iconName;
+				nextCandidates.push(cmd);
+				continue;
+			}
+			skillTier = lowerPrefix
+				? skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase())
+				: 950;
+			if (collapseSkills && skillTier <= commandTier) {
+				// A competing name or alias can stop matching on the next key.
+				if (skillTier) nextCandidates.push(cmd);
+				continue;
+			}
+		}
+		const nameScore = Math.max(skillTier, scoreCommandTextMatch(lowerPrefix, name.toLowerCase()));
+		if (rank(cmd, name, nameScore)) nextCandidates?.push(cmd);
+	}
+	if (skillCount) {
+		const group = {
+			name: SKILL_NAMESPACE,
+			description: `${skillCount} skill${skillCount === 1 ? "" : "s"}`,
+			...(skillIcon && { icon: skillIcon }),
+			...(skillIconName && { iconName: skillIconName }),
+		};
+		rank(group, group.name, lowerPrefix ? scoreCommandTextMatch(lowerPrefix, group.name) : 950);
+	}
+	return ranked.sort((a, b) => b.score - a.score || b.usage - a.usage).map(match => match.item);
 }
 
 /** Exact/leading-prefix tier for ordinary command names and aliases. */
@@ -415,8 +449,8 @@ function commandBreakoutTier(lowerPrefix: string, lowerTarget: string): number {
  * a command whose name starts with the query must not lose to a skill that
  * only contains the query mid-name (`/job` → `jobs` before
  * `skill:…-job-…`; #18891). Only a bare-name-exact hit keeps the 1000 tier.
- * Ties fall back to registry order in the stable sort, so builtins win, and
- * {@link collapseSkillNamespace} keeps the popup command-only on a tie.
+ * On a tier tie with an ordinary command, the submitted popup keeps the
+ * ordinary command and hides the skill.
  */
 function skillBareNameBreakoutTier(lowerPrefix: string, lowerBareName: string): number {
 	if (lowerPrefix.length === 0) return 0;
@@ -437,56 +471,19 @@ function skillBareNameBreakoutTier(lowerPrefix: string, lowerBareName: string): 
 	return 0;
 }
 
-/**
- * Collapse `skill:*` commands into a single `/skill:` namespace row while the
- * typed prefix has not committed to the namespace. A lone group entry (shown
- * only while the prefix is still a prefix of `skill:`) keeps the `/` popup
- * readable. A skill breaks out of the group only when its bare name matches
- * the prefix at the beginning of the name or a hyphen-delimited segment, at a
- * strictly stronger tier than every non-skill command name and alias. Ordinary
- * commands keep exact/leading-prefix tiers only; a tie keeps the popup
- * command-only, and fuzzy-only skill hits never surface. Accepting the group
- * inserts `/skill:` without a trailing space so the reopened popup expands to
- * the individual skills.
- */
-function collapseSkillNamespace(commands: CommandEntry[], lowerPrefix: string): CommandEntry[] {
-	if (lowerPrefix.startsWith(SKILL_NAMESPACE)) return commands;
-	const approachesNamespace = SKILL_NAMESPACE.startsWith(lowerPrefix);
-	let commandTier = 0;
-	if (!approachesNamespace) {
-		for (const cmd of commands) {
-			const name = getCommandName(cmd);
-			if (!name || name.startsWith(SKILL_NAMESPACE)) continue;
-			commandTier = Math.max(commandTier, commandBreakoutTier(lowerPrefix, name.toLowerCase()));
-			for (const alias of getCommandAliases(cmd)) {
-				commandTier = Math.max(commandTier, commandBreakoutTier(lowerPrefix, alias.toLowerCase()));
-			}
-			if (commandTier === 1000) break;
-		}
-	}
-	let skillCount = 0;
-	let skillIcon: string | undefined;
-	let skillIconName: string | undefined;
-	const rest = commands.filter(cmd => {
+/** A bare skill breaks out only when it beats every ordinary name and alias. */
+function strongestCommandTier(commands: CommandEntry[], lowerPrefix: string): number {
+	let tier = 0;
+	for (const cmd of commands) {
 		const name = getCommandName(cmd);
-		if (!name?.startsWith(SKILL_NAMESPACE)) return true;
-		skillCount += 1;
-		skillIcon ??= cmd.icon;
-		skillIconName ??= cmd.iconName;
-		return (
-			!approachesNamespace &&
-			skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()) > commandTier
-		);
-	});
-	if (skillCount === 0) return commands;
-	if (!SKILL_NAMESPACE.startsWith(lowerPrefix)) return rest;
-	rest.push({
-		name: SKILL_NAMESPACE,
-		description: `${skillCount} skill${skillCount === 1 ? "" : "s"}`,
-		...(skillIcon && { icon: skillIcon }),
-		...(skillIconName && { iconName: skillIconName }),
-	});
-	return rest;
+		if (!name || name.startsWith(SKILL_NAMESPACE)) continue;
+		tier = Math.max(tier, commandBreakoutTier(lowerPrefix, name.toLowerCase()));
+		for (const alias of getCommandAliases(cmd)) {
+			tier = Math.max(tier, commandBreakoutTier(lowerPrefix, alias.toLowerCase()));
+		}
+		if (tier === 1000) break;
+	}
+	return tier;
 }
 
 /**
@@ -516,17 +513,9 @@ export function midPromptSkillTokenMatches(lowerToken: string, name: string, des
 	);
 }
 
-function buildMidPromptSkillCompletions(commands: CommandEntry[], lowerPrefix: string): AutocompleteItem[] {
-	return buildSlashCommandCompletions(
-		commands.filter(cmd => {
-			const name = getCommandName(cmd);
-			return (
-				name?.startsWith(SKILL_NAMESPACE) &&
-				midPromptSkillTokenMatches(lowerPrefix, name, getStaticCommandDescription(cmd))
-			);
-		}),
-		lowerPrefix,
-	);
+function midPromptSlashStart(lines: string[], cursorLine: number, textBeforeCursor: string): number | null {
+	const start = findTrailingSlashCommandStart(textBeforeCursor);
+	return start !== null && hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, start) ? start : null;
 }
 
 const DIR_CACHE_MAX = 100;
@@ -550,6 +539,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	#commands: CommandEntry[];
 	#basePath: string;
 	#commandUsage?: (name: string) => number;
+	#previousSlash?: { prefix: string; candidates: CommandEntry[] };
 	// Intentionally separate from omp-natives cache: this cache is a local,
 	// per-directory readdir fast-path for prefix completions. Global fuzzy
 	// discovery continues to use native fuzzyFind + shared scan cache.
@@ -569,6 +559,15 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		this.#commandUsage = options?.commandUsage;
 	}
 
+	#submittedSlashCompletions(lowerPrefix: string): AutocompleteItem[] {
+		const previous = this.#previousSlash;
+		const commands = previous && lowerPrefix.startsWith(previous.prefix) ? previous.candidates : this.#commands;
+		const candidates: CommandEntry[] = [];
+		const items = buildSlashCommandCompletions(commands, lowerPrefix, this.#commandUsage, candidates);
+		this.#previousSlash = { prefix: lowerPrefix, candidates };
+		return items;
+	}
+
 	async getSuggestions(
 		lines: string[],
 		cursorLine: number,
@@ -581,53 +580,41 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 
 		const leadingSlashStart = findLeadingSlashCommandStart(textBeforeCursor);
-		const trailingSlashStart = findTrailingSlashCommandStart(textBeforeCursor);
-		const hasPromptTextBeforeTrailingSlash =
-			trailingSlashStart !== null &&
-			hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, trailingSlashStart);
-		const hasPromptTextBeforeLeadingSlash =
-			leadingSlashStart !== null && hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, leadingSlashStart);
-		const slashStart = hasPromptTextBeforeTrailingSlash
-			? trailingSlashStart
-			: hasPromptTextBeforeLeadingSlash
-				? null
-				: leadingSlashStart;
-		if (slashStart !== null) {
-			const commandText = textBeforeCursor.slice(slashStart);
+		const midPromptStart = midPromptSlashStart(lines, cursorLine, textBeforeCursor);
+		const midPrompt = this.#midPromptSlashSuggestions(lines, cursorLine, textBeforeCursor, midPromptStart);
+		if (midPrompt) return midPrompt;
+		if (
+			midPromptStart === null &&
+			leadingSlashStart !== null &&
+			!hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, leadingSlashStart)
+		) {
+			const commandText = textBeforeCursor.slice(leadingSlashStart);
 			const spaceIndex = commandText.indexOf(" ");
-			const isMidPromptSkillLookup = hasPromptTextBeforeTrailingSlash;
 
 			if (spaceIndex === -1) {
 				// No space yet - complete command names
 				const prefix = commandText.slice(1); // Remove the "/"
 				const lowerPrefix = prefix.toLowerCase();
 
-				const matches = isMidPromptSkillLookup
-					? buildMidPromptSkillCompletions(this.#commands, lowerPrefix)
-					: buildSlashCommandCompletions(
-							collapseSkillNamespace(this.#commands, lowerPrefix),
-							lowerPrefix,
-							this.#commandUsage,
-						);
+				const matches = this.#submittedSlashCompletions(lowerPrefix);
 
 				if (matches.length > 0) {
 					return {
 						items: matches,
 						// Preserve the full text-before-cursor for submitted slash
 						// commands so the editor's Enter-staleness check still applies
-						// completion for `  /sk`. Mid-prompt skill lookup keeps only
-						// the slash token because acceptance replaces only that token.
-						prefix: isMidPromptSkillLookup ? commandText : textBeforeCursor,
+						// completion for `  /sk`.
+						prefix: textBeforeCursor,
 					};
 				}
-				if (!isMidPromptSkillLookup && slashStart === leadingSlashStart && !commandText.slice(1).includes("/")) {
+				if (!commandText.slice(1).includes("/")) {
 					return null;
 				}
 
 				// A slash token with no matching command may still be an absolute
-				// path (`/tmp/fo` at prompt start, `see /tmp` mid-prompt); fall
+				// path (`/tmp/fo` at prompt start); fall
 				// through to file-path completion.
-			} else if (!isMidPromptSkillLookup) {
+			} else {
 				// Give matched commands first chance to complete arguments, then
 				// fall through to prompt-composer file completion when they have
 				// no argument provider or it has no matches.
@@ -654,6 +641,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 				}
 			}
 		}
+
+		if (!this.#allowsFileArguments(lines, cursorLine, textBeforeCursor)) return null;
 
 		// Check for @ file reference (fuzzy search) - must be after a delimiter or at start
 		const atPrefix = extractAtFilePrefix(textBeforeCursor);
@@ -739,22 +728,19 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 
 		const leadingSlashStart = findLeadingSlashCommandStart(textBeforeCursor);
 		const trailingSlashStart = findTrailingSlashCommandStart(textBeforeCursor);
-		const isMidPromptSkillLookup =
-			item.value.startsWith("skill:") &&
+		const isMidPromptSlashLookup =
+			(item.inlineAction?.accept === "enter" || item.value.startsWith("skill:")) &&
 			trailingSlashStart !== null &&
 			hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, trailingSlashStart) &&
 			findTrailingSlashCommandStart(prefix) !== null;
 
-		if (isMidPromptSkillLookup && trailingSlashStart !== null) {
-			// Replace ONLY the partial slash token (e.g. "/sec") at the cursor with
-			// `/skill:<name> `; the rest of the user's draft — prose typed before
-			// the slash, text after the cursor, and any other lines — is preserved.
-			// The submit-time parser (`parseSkillInvocation` in coding-agent/skills)
-			// detects the mid-prompt `/skill:<name>` token and threads the surrounding
-			// prose through as `args`, so the skill still invokes (issue #3913, after
-			// the original mid-prompt autocomplete landed in #3654 wiped the draft).
+		if (isMidPromptSlashLookup && trailingSlashStart !== null) {
+			// Tab spells the canonical name. Enter the argument slot only for commands with reviewed choices.
 			const beforeSlash = currentLine.slice(0, trailingSlashStart);
-			const insert = `/${item.value} `;
+			const keepBare =
+				item.inlineAction &&
+				!this.#commands.some(cmd => "name" in cmd && cmd.name === item.value && cmd.getInlineArgumentCompletions);
+			const insert = keepBare ? `/${item.value}` : `/${item.value} `;
 			const newLine = `${beforeSlash}${insert}${afterCursor}`;
 			const newLines = [...lines];
 			newLines[cursorLine] = newLine;
@@ -931,16 +917,6 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		return entries;
 	}
 
-	invalidateDirCache(dir?: string): void {
-		if (dir) {
-			this.#dirCache.delete(dir);
-			this.#scopedBaseCache.delete(dir);
-		} else {
-			this.#dirCache.clear();
-			this.#scopedBaseCache.clear();
-		}
-	}
-
 	// Get file/directory suggestions for a given path prefix
 	async #getFileSuggestions(prefix: string): Promise<AutocompleteItem[]> {
 		try {
@@ -1003,9 +979,11 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const suggestions: AutocompleteItem[] = [];
 
 			const lowerSearchPrefix = searchPrefix.toLowerCase();
-			// Skip .git directory
 			const matched = entries.filter(
-				entry => entry.name !== ".git" && entry.name.toLowerCase().startsWith(lowerSearchPrefix),
+				entry =>
+					entry.name !== ".git" &&
+					!isOsJunkName(entry.name) &&
+					entry.name.toLowerCase().startsWith(lowerSearchPrefix),
 			);
 			// Directory flag per match; symlinks are stat'ed concurrently to learn whether
 			// they point at a directory. `null` drops a broken symlink, a file deleted
@@ -1147,7 +1125,6 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		}
 	}
 
-	// Force file completion (called on Tab key) - always returns suggestions
 	async getForceFileSuggestions(
 		lines: string[],
 		cursorLine: number,
@@ -1158,10 +1135,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const currentLine = lines[cursorLine] || "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 
-		// Don't trigger if we're typing a slash command at the start of the line
-		if (textBeforeCursor.trim().startsWith("/") && !textBeforeCursor.trim().includes(" ")) {
-			return null;
-		}
+		if (!this.#canCompleteFilesOnTab(lines, cursorLine, textBeforeCursor)) return null;
 
 		// Force extract path prefix - this will always return something
 		const pathMatch = extractPathPrefix(textBeforeCursor, true);
@@ -1182,13 +1156,21 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
 		const currentLine = lines[cursorLine] || "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
+		return this.#canCompleteFilesOnTab(lines, cursorLine, textBeforeCursor);
+	}
 
-		// Don't trigger if we're typing a slash command at the start of the line
-		if (textBeforeCursor.trim().startsWith("/") && !textBeforeCursor.trim().includes(" ")) {
-			return false;
-		}
+	#canCompleteFilesOnTab(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
+		return (
+			!isTypingSlashCommandName(textBeforeCursor) && this.#allowsFileArguments(lines, cursorLine, textBeforeCursor)
+		);
+	}
 
-		return true;
+	#allowsFileArguments(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
+		const start = findLeadingSlashCommandStart(textBeforeCursor);
+		if (start === null || hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, start)) return true;
+		const name = slashCommandName(textBeforeCursor.slice(start));
+		const command = name === undefined ? undefined : this.#commands.find(cmd => commandMatchesNameOrAlias(cmd, name));
+		return !command || !("allowFileArgs" in command) || command.allowFileArgs !== false;
 	}
 
 	/** Get inline hint text for slash commands with subcommand hints */
@@ -1214,6 +1196,53 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 
 		return command.getInlineHint(argumentText);
 	}
+	/** A later slash in a submitted command belongs to its argument text, not a draft action. */
+	#allowsDraftActions(lines: string[], cursorLine: number): boolean {
+		for (let i = 0; i <= cursorLine; i++) {
+			const first = lines[i]?.trimStart();
+			if (!first) continue;
+			const command = /^\/(\S+)(?:\s|$)/.exec(first)?.[1];
+			return (
+				!command ||
+				!this.#commands.some(
+					cmd => commandMatchesNameOrAlias(cmd, command) && (!("allowArgs" in cmd) || cmd.allowArgs !== false),
+				)
+			);
+		}
+		return true;
+	}
+
+	#midPromptSlashSuggestions(lines: string[], cursorLine: number, textBeforeCursor: string, nameStart: number | null) {
+		if (nameStart === null) {
+			const arg = getMidPromptSlashArgument(lines, cursorLine, textBeforeCursor);
+			if (!arg) return null;
+			const cmd = this.#commands.find(command => commandMatchesNameOrAlias(command, arg.commandName));
+			if (!cmd || !("getInlineArgumentCompletions" in cmd) || !cmd.getInlineArgumentCompletions) return null;
+			if (!this.#allowsDraftActions(lines, cursorLine)) return null;
+			const items = cmd.getInlineArgumentCompletions(arg.argumentPrefix);
+			return items?.length ? { items, prefix: arg.prefix } : null;
+		}
+		const slashToken = textBeforeCursor.slice(nameStart);
+		const allowActions =
+			slashToken.length > 1 &&
+			!/\S/.test(lines[cursorLine]?.charAt(textBeforeCursor.length) ?? "") &&
+			this.#allowsDraftActions(lines, cursorLine);
+		const items = buildSlashCommandCompletions(
+			this.#commands,
+			slashToken.slice(1).toLowerCase(),
+			this.#commandUsage,
+			undefined,
+			allowActions ? "skills-and-actions" : "skills",
+		);
+		return items.length ? { items, prefix: slashToken } : null;
+	}
+
+	trySyncMidPromptSlashCompletion(lines: string[], cursorLine: number, cursorCol: number) {
+		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
+		const start = midPromptSlashStart(lines, cursorLine, textBeforeCursor);
+		return this.#midPromptSlashSuggestions(lines, cursorLine, textBeforeCursor, start);
+	}
+
 	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
 		const slashStart = findLeadingSlashCommandStart(textBeforeCursor);
 		if (slashStart === null) return null;
@@ -1221,11 +1250,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		if (commandText.includes(" ")) return null; // Only complete command name, not args
 
 		const lowerPrefix = commandText.slice(1).toLowerCase();
-		const matches = buildSlashCommandCompletions(
-			collapseSkillNamespace(this.#commands, lowerPrefix),
-			lowerPrefix,
-			this.#commandUsage,
-		);
+		const matches = this.#submittedSlashCompletions(lowerPrefix);
 
 		if (matches.length === 0) return null;
 		// Mirror `getSuggestions`: preserve leading whitespace so the editor's

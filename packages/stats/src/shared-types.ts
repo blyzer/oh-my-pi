@@ -25,7 +25,13 @@ export interface AggregatedStats {
 	totalCacheReadTokens: number;
 	/** Total cache write tokens */
 	totalCacheWriteTokens: number;
-	/** Percentage of prompt input tokens served from cache (0-1). */
+	/**
+	 * Cache reads ÷ (uncached input + cache reads) (0-1). Cache writes are excluded,
+	 * so this is not the share of all prompt tokens served from cache; use
+	 * {@link totalCacheWriteTokens} to derive that. The status line's `cache_hit`
+	 * segment counts cache writes in its denominator, so it shows a lower rate when
+	 * there are any.
+	 */
 	cacheRate: number;
 	/**
 	 * Prompt-input cost saved relative to billing the same tokens uncached
@@ -38,6 +44,8 @@ export interface AggregatedStats {
 	unpricedRequests: number;
 	/** Total premium requests */
 	totalPremiumRequests: number;
+	/** Server-reported Copilot AI credits in nano-AIU; null when no request in the range reported any. */
+	totalAiuNano: number | null;
 	/** Average duration in ms */
 	avgDuration: number | null;
 	/** Average TTFT in ms */
@@ -901,6 +909,8 @@ export interface ProviderAggregate {
 	/** Requests excluded because no public-equivalent subscription price exists. */
 	unpricedRequests: number;
 	totalPremiumRequests: number;
+	/** Server-reported Copilot AI credits in nano-AIU; null when no request in the range reported any. */
+	totalAiuNano: number | null;
 	avgTokensPerSecond: number | null;
 }
 
