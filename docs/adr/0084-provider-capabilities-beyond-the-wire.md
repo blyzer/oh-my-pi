@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: accepted by the owner on 2026-12-09, placements 1 to 3 as core and placement 4 as extension (commit `4c643fa167`, #942). Not decided: placement 5 (capability declaration) and question 2 (Gemini programmatic tool calling). Question 3 was answered by the owner on 2026-12-24: confirm V1 to V6 before acceptance, and V7 when the extension is written (section "Verification plan, detailed"). No verification or EGM review is recorded, so the *unverified* claims below stay unconfirmed. Research only; no code changes. A detailed verification plan with a proposed answer to question 3 was written on 2026-12-24 (section "Verification plan, detailed (2026-12-24)"); it has not been run, and the owner has not confirmed its list.
+- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Q2, placement 5 and the required EGM review remain open. No implementation is recorded.
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -18,7 +18,7 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 |---|---|---|---|
 | Anthropic Messages | up to 4 explicit `cache_control` blocks, or one automatic block; 20-block lookback | 5 min (refreshed on use) or 1 h at 2x write cost | writes 1.25x, reads about 0.1x. Minimum cacheable prefix: corrected 2026-12-24, per model, 512 to 4,096 (`docs/research/adr0084-verification-2026-12-24.md`) |
 | OpenAI Responses | implicit, or explicit `prompt_cache_breakpoint` on newer models; 1,024-token minimum prefix | `prompt_cache_options.ttl`: `30m` (default) or `12h`; older models `in_memory` or `24h` | writes 1.25x and 2.5x, reads 0.1x. Column mapping: corrected 2026-12-24 as GPT-5.6 and later versus earlier models; no per-SKU map (`docs/research/adr0084-verification-2026-12-24.md`) |
-| OpenAI Chat | implicit (`prompt_cache_key`) | `in_memory` or `24h` | no explicit breakpoints found |
+| OpenAI Chat | implicit caching and documented `prompt_cache_breakpoint` on text parts | retention depends on the model and request settings | Corrected 2026-12-24 from the full create schema. This is documentation evidence, not a codec claim. |
 | Gemini | none explicit; implicit on 2.5+; explicit `cachedContents` on Gemini 3 and 2.5 | implicit best-effort (about 24 h); explicit defaults to 1 h, billed for storage | |
 
 ### B. Programmatic tool calling
@@ -27,8 +27,8 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 |---|---|---|
 | Anthropic | yes | code execution tool `code_execution_20260120` or later; `allowed_callers` on each tool; not on Haiku 4.5 |
 | OpenAI Responses | yes | `programmatic_tool_calling` tool; `allowed_callers` per tool; model-written JavaScript runs in a sandbox |
-| OpenAI Chat | not documented in the pages read | |
-| Gemini | no equivalent found | code execution is Python only, 30 s limit. Tool combination with `google_search` is preview and is not code calling tools. Python only and the 30 s limit confirmed 2026-12-24; the `google_search` half is still unverified (`docs/research/adr0084-verification-2026-12-24.md`) |
+| OpenAI Chat | no programmatic-tool type in the documented create schema | The full schema lists function and custom tools, without `allowed_callers` (checked 2026-12-24). |
+| Gemini | no sandbox-to-client-function calling documented in the guides read | Python only, 30 s limit. Code execution combines with Google Search and custom functions. The guide does not mark this combination preview (corrected 2026-12-24). |
 
 ### C. Hosted agents, environments and cloud machines
 
@@ -88,9 +88,9 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 ## Verification plan, detailed (2026-12-24)
 
-Written at the owner's request of 2026-12-24. It expands the one-sentence plan above and proposes an answer to question 3. Nothing here has been run, and this section confirms no claim in this record.
+Written at the owner's request of 2026-12-24. The owner subsequently confirmed the Q3 list. The record below distinguishes completed document checks from the pending EGM review.
 
-### Proposed answer to question 3
+### Answer to question 3 (owner, 2026-12-24)
 
 Confirm before acceptance every *unverified* item that feeds a placement the owner accepted as core (placements 1 to 3). An item that feeds only placement 4 (extension) is confirmed when that extension is written. The owner confirmed this list on 2026-12-24. V1 to V6 are the items to confirm before acceptance. V7 waits for the extension.
 
@@ -128,7 +128,7 @@ Run the review on two provider families: Anthropic and OpenAI. They carry all th
 
 ### Order and exit
 
-1. The owner confirms or changes the list above. That answers question 3.
+1. Q3 answered: the owner confirmed the list on 2026-12-24.
 2. Run V1 to V6 and the beta-flag check, and write the results file.
 3. Run the Elephant-Goldfish review.
 4. Decide question 2 from the V3 result, and placement 5 from the confirmed table.
@@ -137,4 +137,10 @@ The plan is done when every item marked "yes" is CONFIRMED or CORRECTED, the rev
 
 ## Verification run 2026-12-24
 
-The owner confirmed V1 to V6 on 2026-12-24. The check is in `docs/research/adr0084-verification-2026-12-24.md`. V1 and V2 are CORRECTED. V3 is CORRECTED for Python-only and the 30 second limit; the `google_search` half is UNCONFIRMED. V4 is UNCONFIRMED. V5 and V6 are CONFIRMED. No live request was sent. The Elephant-Goldfish review named in the plan did not run: this session cannot pin the advisor on Devin or OpenAI. Placements 1 to 3 stay accepted as core. No implementation slice is written here, because that review has not run and V4 is still open.
+The owner confirmed V1 to V6 on 2026-12-24. Results and primary sources are in `docs/research/adr0084-verification-2026-12-24.md`.
+
+V1 to V4 are CORRECTED. V5 and V6 are CONFIRMED. The beta-version checks are also recorded. No live inference request was sent.
+
+These results describe current documentation. They do not establish undocumented provider behaviour or existing OMP codec support.
+
+The required EGM family review did not run because task preflight rejected the requested model pins. Placements 1 to 3 remain accepted as core. Q2 and placement 5 remain open. No implementation started.
