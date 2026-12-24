@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: accepted by the owner on 2026-12-09, placements 1 to 3 as core and placement 4 as extension (commit `4c643fa167`, #942). Not decided: placement 5 (capability declaration), question 2 (Gemini programmatic tool calling) and question 3 (which *unverified* items to confirm). No verification or EGM review is recorded, so the *unverified* claims below stay unconfirmed. Research only; no code changes. A detailed verification plan with a proposed answer to question 3 was written on 2026-12-24 (section "Verification plan, detailed (2026-12-24)"); it has not been run, and the owner has not confirmed its list.
+- Status: accepted by the owner on 2026-12-09, placements 1 to 3 as core and placement 4 as extension (commit `4c643fa167`, #942). Not decided: placement 5 (capability declaration) and question 2 (Gemini programmatic tool calling). Question 3 was answered by the owner on 2026-12-24: confirm V1 to V6 before acceptance, and V7 when the extension is written (section "Verification plan, detailed"). No verification or EGM review is recorded, so the *unverified* claims below stay unconfirmed. Research only; no code changes. A detailed verification plan with a proposed answer to question 3 was written on 2026-12-24 (section "Verification plan, detailed (2026-12-24)"); it has not been run, and the owner has not confirmed its list.
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -16,8 +16,8 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 
 | Provider | Breakpoints | TTL | Notes |
 |---|---|---|---|
-| Anthropic Messages | up to 4 explicit `cache_control` blocks, or one automatic block; 20-block lookback | 5 min (refreshed on use) or 1 h at 2x write cost | writes 1.25x, reads about 0.1x. Minimum cacheable prefix: *unverified* (512 to 4096 tokens from a snippet) |
-| OpenAI Responses | implicit, or explicit `prompt_cache_breakpoint` on newer models; 1,024-token minimum prefix | `prompt_cache_options.ttl`: `30m` (default) or `12h`; older models `in_memory` or `24h` | writes 1.25x and 2.5x, reads 0.1x. Column mapping of model generations: *unverified* |
+| Anthropic Messages | up to 4 explicit `cache_control` blocks, or one automatic block; 20-block lookback | 5 min (refreshed on use) or 1 h at 2x write cost | writes 1.25x, reads about 0.1x. Minimum cacheable prefix: corrected 2026-12-24, per model, 512 to 4,096 (`docs/research/adr0084-verification-2026-12-24.md`) |
+| OpenAI Responses | implicit, or explicit `prompt_cache_breakpoint` on newer models; 1,024-token minimum prefix | `prompt_cache_options.ttl`: `30m` (default) or `12h`; older models `in_memory` or `24h` | writes 1.25x and 2.5x, reads 0.1x. Column mapping: corrected 2026-12-24 as GPT-5.6 and later versus earlier models; no per-SKU map (`docs/research/adr0084-verification-2026-12-24.md`) |
 | OpenAI Chat | implicit (`prompt_cache_key`) | `in_memory` or `24h` | no explicit breakpoints found |
 | Gemini | none explicit; implicit on 2.5+; explicit `cachedContents` on Gemini 3 and 2.5 | implicit best-effort (about 24 h); explicit defaults to 1 h, billed for storage | |
 
@@ -28,7 +28,7 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 | Anthropic | yes | code execution tool `code_execution_20260120` or later; `allowed_callers` on each tool; not on Haiku 4.5 |
 | OpenAI Responses | yes | `programmatic_tool_calling` tool; `allowed_callers` per tool; model-written JavaScript runs in a sandbox |
 | OpenAI Chat | not documented in the pages read | |
-| Gemini | no equivalent found | code execution is Python only, 30 s limit. Tool combination with `google_search` is preview and is not code calling tools. Partly read: *unverified* |
+| Gemini | no equivalent found | code execution is Python only, 30 s limit. Tool combination with `google_search` is preview and is not code calling tools. Python only and the 30 s limit confirmed 2026-12-24; the `google_search` half is still unverified (`docs/research/adr0084-verification-2026-12-24.md`) |
 
 ### C. Hosted agents, environments and cloud machines
 
@@ -41,7 +41,7 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 ### D. Batch, background and hosted tools
 
 - **Batch**: OpenAI `/v1/batches` (24 h window, 50% discount, `expired` status); Anthropic `/v1/messages/batches` (100k requests or 256 MB, results 29 days); Gemini `batchGenerateContent` (`JOB_STATE_EXPIRED` after 48 h).
-- **Background**: OpenAI `background: true` with completion windows `soonest`, `2h`, `8h` (the last two recent; status unverified). Gemini Interactions API `background=true`, GA per the research (*unverified*); the Deep Research agent is preview.
+- **Background**: OpenAI `background: true` with completion windows `soonest`, `2h`, `8h` (confirmed 2026-12-24, with discounts on `2h` and `8h`). Gemini Interactions API `background=true` is a current capability of the GA API (confirmed 2026-12-24); the Deep Research agent is preview.
 - **Hosted tools**: OpenAI `web_search` (GA) and `code_interpreter`; Anthropic `web_search_20260209` (not ZDR-eligible by default) and `code_execution_20260521` (30-day retention; 1,550 free hours per month, then $0.05 per container-hour).
 - **Files and stores**: Anthropic Files out of beta (persist until deleted); Gemini Files auto-deleted after 48 h; Gemini File Search stores persist indefinitely; OpenAI vector stores and `file_search`.
 
@@ -92,7 +92,7 @@ Written at the owner's request of 2026-12-24. It expands the one-sentence plan a
 
 ### Proposed answer to question 3
 
-Confirm before acceptance every *unverified* item that feeds a placement the owner accepted as core (placements 1 to 3). An item that feeds only placement 4 (extension) is confirmed when that extension is written. This list is the agent's proposal. The owner confirms or changes it.
+Confirm before acceptance every *unverified* item that feeds a placement the owner accepted as core (placements 1 to 3). An item that feeds only placement 4 (extension) is confirmed when that extension is written. The owner confirmed this list on 2026-12-24. V1 to V6 are the items to confirm before acceptance. V7 waits for the extension.
 
 | Id | Claim to confirm | ADR line | Feeds | Confirm before acceptance |
 |---|---|---|---|---|
@@ -134,3 +134,7 @@ Run the review on two provider families: Anthropic and OpenAI. They carry all th
 4. Decide question 2 from the V3 result, and placement 5 from the confirmed table.
 
 The plan is done when every item marked "yes" is CONFIRMED or CORRECTED, the review has run, and the results file is committed.
+
+## Verification run 2026-12-24
+
+The owner confirmed V1 to V6 on 2026-12-24. The check is in `docs/research/adr0084-verification-2026-12-24.md`. V1 and V2 are CORRECTED. V3 is CORRECTED for Python-only and the 30 second limit; the `google_search` half is UNCONFIRMED. V4 is UNCONFIRMED. V5 and V6 are CONFIRMED. No live request was sent. The Elephant-Goldfish review named in the plan did not run: this session cannot pin the advisor on Devin or OpenAI. Placements 1 to 3 stay accepted as core. No implementation slice is written here, because that review has not run and V4 is still open.
