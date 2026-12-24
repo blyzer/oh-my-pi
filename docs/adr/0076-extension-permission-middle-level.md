@@ -221,6 +221,24 @@ Updated 2026-12-15 (S2b follow-up, the process grant; S1 code on 2026-12-14; S0 
 
 - **DONE C2.5 (U3 red run; re-run recorded in TASKS.md).** Originally recorded, not re-run: on `feat/adr0076-env-process-grant` at `3f4e13ca9f` (BuildBuddy invocation `9f3b568d-52b4-4531-a997-6e974b720dc8`), `mcp_control_resolver::stdio_mount_needs_a_trusted_host` fails and the sandboxed stdio mount is accepted. The stdio door is open at that commit. The fix is `965dcca613` on the same branch, unmerged and not owner-reviewed.
 
+## Council decision 2026-12-24: the `env.net.fetch` consent line (O9)
+
+The ruling of 2026-12-16 said the O9 consent wording must be fixed before S2b. That ruling read the docs only. The tree already had a line for `env.net.fetch` (`cc1af242d5`, 2026-12-14): "reaches the network on any host", in the highlighted tier. This section records why that line was wrong and what replaces it.
+
+- **Review:** three fresh-context EGM members (design critic, comprehension, skeptical architect), all dispatched on `anthropic/claude-opus-5-5`. They are Anthropic-route reviews and are not independent of each other. The shared brief did not reach the third member at first; it was sent again in full.
+- **Finding, all three:** the line was wrong. `env.net.fetch` grants no request of its own, and next to a scoped `env.net` (as in `extensions/buildbuddy/omp.toml`) the consent showed a host limit and then "any host". All three said this blocks S2b.
+- **Code facts, re-read by the agent after the review:**
+  - `env.net.fetch` is not a DATA capability (`crates/envd/src/policy.rs:38-54`), and `Grants::supported` keeps only names in that list (`policy.rs:72-84`).
+  - Either `env.net.fetch` or `env.net` sets the `fetch` flag of the extension's declared URL schemes (`crates/envd/src/worker.rs:1513`, `:1537-1541`). The flag is an effect label for the read (`crates/envd/src/tool_url/scheme_generation.rs:176-182`).
+  - The host does not fetch a declared scheme's URL. The body is served by `omp.schemes.read` on the extension host that owns the scheme (`scheme_generation.rs:6-7`).
+  - With no scope entries for `env.net`, `check_url` passes every URL (`crates/ext/src/scope.rs`, `check_url`).
+- **Picks:** two members chose dependent wording in the style of the `env.process` line. One chose wording that changes with the `env.net` scope.
+- **Decision (council, under the 2026-12-14 owner delegation; the owner may override):** dependent wording, tier unchanged. The line now reads: "`env.net.fetch`: marks reads of this extension's URL schemes as network fetches; requests need `env.net` and obey its scope".
+- **Not taken:** a tier that follows the `env.net` scope (three cases), and wording that changes when `env.net` is scoped. Both add cases; the chosen text is true in every case.
+- **Not checked by anyone:** whether an extension worker can open a network connection outside the environment gate. If it can, this line and the scoped `env.net` line both understate the reach. That is the kernel-side work of S4.
+- **Code:** `crates/ext/src/scope.rs` (`consent_lines`), with the tests `net_fetch_says_it_needs_env_net_and_never_claims_any_host` and `net_fetch_beside_a_scoped_env_net_does_not_contradict_the_scope`. Local run on 2026-12-24: `cargo test -p omp-ext --locked --lib scope` 25 passed; `--test manifest_scopes` 10 passed.
+- **Effect on S2b:** the wording condition of the 2026-12-16 ruling is met. S2b's other conditions are unchanged: its branches are not merged, and C1 and C2 stay open to owner override.
+
 ## References
 
 - ADR 0075, extension credential host placement (D12, S2).

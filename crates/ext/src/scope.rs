@@ -432,11 +432,15 @@ impl DeclaredCapabilities {
 			.iter()
 			.map(|(capability, scope)| {
 				let (tier, text) = match (ScopeKind::of(capability), scope) {
-					// `env.net.fetch` has no scope vocabulary yet, but it reaches the network,
-					// so it sits in the highlighted tier and never reads as "no scope applies".
+					// `env.net.fetch` is not a DATA grant. It marks reads of the extension's URL
+					// schemes as fetches; a request still needs `env.net` (ADR 0076 O9). The line
+					// stays in the highlighted tier and never reads as "no scope applies".
 					(None, _) if capability.as_str() == NET_FETCH => (
 						ConsentTier::Unscoped,
-						format!("`{capability}`: reaches the network on any host"),
+						format!(
+							"`{capability}`: marks reads of this extension's URL schemes as network \
+							 fetches; requests need `env.net` and obey its scope"
+						),
 					),
 					// `env.process` has no scope vocabulary, but the processes it starts run the
 					// scripts `env.exec` governs, so the line names that dependency (ADR 0076 C1.3).
@@ -660,12 +664,32 @@ mod tests {
 	}
 
 	#[test]
-	fn net_fetch_is_shown_as_reaching_the_network_not_as_no_scope() {
+	fn net_fetch_says_it_needs_env_net_and_never_claims_any_host() {
 		let lines = declared(&["env.net.fetch"], &[]).consent_lines();
 		assert_eq!(lines.len(), 1);
 		assert_eq!(lines[0].tier, ConsentTier::Unscoped);
-		assert!(lines[0].text.contains("reaches the network"), "{}", lines[0].text);
+		assert!(lines[0].text.contains("need `env.net` and obey its scope"), "{}", lines[0].text);
+		assert!(!lines[0].text.contains("any host"), "{}", lines[0].text);
 		assert!(!lines[0].text.contains("no scope applies"), "{}", lines[0].text);
+	}
+
+	#[test]
+	fn net_fetch_beside_a_scoped_env_net_does_not_contradict_the_scope() {
+		let lines =
+			declared(&["env.net", "env.net.fetch"], &[("env.net", &["app.buildbuddy.io:443"])])
+				.consent_lines();
+		let texts = lines
+			.iter()
+			.map(|line| line.text.as_str())
+			.collect::<Vec<_>>();
+		assert_eq!(texts.len(), 2);
+		assert!(
+			texts
+				.iter()
+				.any(|text| text.contains("`app.buildbuddy.io:443`")),
+			"{texts:?}"
+		);
+		assert!(texts.iter().all(|text| !text.contains("any host")), "{texts:?}");
 	}
 
 	#[test]
