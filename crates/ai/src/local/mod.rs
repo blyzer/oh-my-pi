@@ -5,11 +5,6 @@
 pub mod applefm;
 /// Verified, root-confined model artifacts.
 pub mod artifact;
-/// Named tiny-model device preferences and fallback order.
-pub mod device;
-/// `FastEmbed` local embeddings.
-#[cfg(feature = "local-embedding")]
-pub mod embedding;
 /// Candle GGUF runtime for native local inference.
 pub mod gguf;
 /// Bounded tiny-message preprocessing and structural chat formatting.

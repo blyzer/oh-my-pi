@@ -590,6 +590,8 @@ clone).
   also be a Director.
 - Runtime: tokio + rayon only (custom executor crates prohibited); local
   audio/ML via candle, never C/C++ binding graphs (whisper-rs, llama-cpp).
+  Process-boundary rule (C/C++ runtimes only out of process):
+  `docs/adr/0080-local-inference-placement-and-shared-residency.md`.
 - Feature graphs earn their weight: a crate enabling a feature whose code it
   never imports (e.g. app → `omp-ai/realtime` → WebRTC/DTLS/
   Opus) is a defect; cold `cargo run --bin omp` build time is a gate. No

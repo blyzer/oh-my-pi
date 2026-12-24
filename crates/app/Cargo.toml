@@ -56,7 +56,6 @@ local-applefm = ["local", "omp-driver/local-applefm", "omp-ai/local-applefm"]
 local-embedding = [
 	"local",
 	"omp-driver/local-embedding",
-	"omp-ai/local-embedding",
 	"omp-memory/local-embedding",
 ]
 local-stt = ["local", "omp-driver/local-stt", "omp-ai/local-stt"]

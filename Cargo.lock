@@ -7814,7 +7814,6 @@ dependencies = [
  "candle-transformers",
  "crc32fast",
  "dashmap",
- "fastembed",
  "flate2",
  "flume",
  "futures",

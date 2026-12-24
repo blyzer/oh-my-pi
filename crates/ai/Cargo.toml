@@ -19,7 +19,6 @@ local = []
 test-support = []
 local-applefm = ["local"]
 apple-aux-memory = ["local-applefm"]
-local-embedding = ["local", "dep:fastembed"]
 local-stt = [
 	"local",
 	"dep:candle-core",
@@ -65,7 +64,6 @@ candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers = { workspace = true, optional = true }
 crc32fast.workspace = true
-fastembed = { workspace = true, optional = true }
 flate2.workspace = true
 flume.workspace = true
 futures.workspace = true

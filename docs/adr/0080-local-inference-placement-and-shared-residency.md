@@ -1,6 +1,6 @@
 # 0080. Local inference placement and shared residency: out-of-process C and C++ runtimes, one memory budget per process
 
-Status: accepted in part 2026-12-16 (council, EGM, under the 2026-12-14 owner delegation): Decision 1 accepted (O2 option A); Decision 2 direction only, gated on B1, B2 and a production embedding user; Decision 3 discarded (delete `TinyDevice`); owner answers to O1 to O3 recorded 2026-12-03; not started
+Status: accepted in part 2026-12-16 (council, EGM, under the 2026-12-14 owner delegation): Decision 1 accepted (O2 option A); Decision 2 direction only, gated on B1, B2 and a production embedding user; Decision 3 discarded (delete `TinyDevice`); owner answers to O1 to O3 recorded 2026-12-03; the Decision 1 and Decision 3 deletions were made on 2026-12-24 (see "Deletion made 2026-12-24"); Decision 2 not started
 Date: 2026-11-28
 Area: inference
 
@@ -49,6 +49,18 @@ O1. Is semantic recall over local embeddings a product intent (OQ-08)? O2. Accep
 - **O1: yes.** Semantic recall over local embeddings is a product intent. ompv1 is already open to it.
 - **O2: option A.** The process boundary rule is accepted: C and C++ runtimes run only out of process. `fastembed`, which pulls ONNX Runtime, stays only inside the out-of-process embedding worker and not in the main program. The owner noted that benchmarks B1 and B2 (deliverable 10) cannot be run at present. This fixes the direction, and the implementation stays gated on B1 and B2. Nothing may be built before they run.
 - **O3: yes.** One `MemoryPool` per process, and a per-machine lock or socket for the embedding worker. The budget size is not decided here. It is set when this is implemented.
+
+## Deletion made 2026-12-24
+
+The deletion the council ruling names is made. The Status line and the ruling text above describe the state before it.
+
+- **Removed:** `crates/ai/src/local/embedding.rs` (the in-process `fastembed` adapter), its data file `crates/ai/src/local/embedding_models.json` (read only by that adapter), and `crates/ai/src/local/device.rs` (`TinyDevice`; the file held nothing else).
+- **Feature wiring:** `omp-ai` loses the `local-embedding` feature and its optional `fastembed` dependency. The `local-embedding` features of `omp-app` and `omp-driver` stay and no longer name `omp-ai`. `fastembed` stays in the workspace for the out-of-process worker in `omp-memory`.
+- **`AGENTS.md`:** the locked candle rule now points to this record for the process-boundary rule.
+- **Checked before deleting:** no code outside the two files named any of their public items, and `OMP_TINY_DEVICE` was read nowhere else.
+- **Local checks (2026-12-24):** `cargo check -p omp-ai --locked`, with and without `--features local`, exited 0; `cargo tree -i fastembed` for `omp-app` and `omp-driver` with `local-embedding` shows `fastembed` reached only through `omp-memory`; `cargo test -p omp-ai --lib --locked local` passed 18 tests.
+- **Not changed:** the research notes under `docs/research/gateway-capabilities/` and `docs/research/native-resource-architecture/` still cite the removed files. They are dated evidence and stay as written.
+- **Still not built:** Decision 2. It stays gated on benchmarks B1 and B2 and a production embedding user.
 
 ## References
 
