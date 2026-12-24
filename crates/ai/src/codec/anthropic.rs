@@ -4112,25 +4112,39 @@ mod tests {
 	#[test]
 	fn cache_breakpoints_are_absent_without_cross_request_retention() {
 		let policy = WirePolicy::baseline();
-		for retention in [Setting::Unset, Setting::Require(CacheRetention::Request)] {
-			let request = agent_chat(10, 20, retention);
-			let body = lower_with_policy(&request, &policy, None, None);
-			assert_eq!(wire_marker_count(&body), 0);
-		}
+		let [unset, off] =
+			[Setting::Unset, Setting::Require(CacheRetention::Request)].map(|retention| {
+				let request = agent_chat(10, 20, retention);
+				let body = lower_with_policy(&request, &policy, None, None);
+				assert_eq!(wire_marker_count(&body), 0);
+				serde_json::to_vec(&body).unwrap()
+			});
+		assert_eq!(unset, off, "`none` sends the same bytes as an unset retention");
 	}
 
 	#[test]
 	fn cache_breakpoint_ttl_follows_retention() {
 		let policy = WirePolicy::baseline();
 		for (retention, ttl, wire) in [
-			(CacheRetention::Short, CacheTtl::FiveMinutes, "\"ttl\":\"5m\""),
-			(CacheRetention::Long, CacheTtl::OneHour, "\"ttl\":\"1h\""),
+			(
+				CacheRetention::Short,
+				CacheTtl::FiveMinutes,
+				r#""cache_control":{"type":"ephemeral","ttl":"5m"}"#,
+			),
+			(
+				CacheRetention::Long,
+				CacheTtl::OneHour,
+				r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#,
+			),
 		] {
 			let request = agent_chat(6, 10, Setting::Require(retention));
 			let mut body = lower_with_policy(&request, &policy, None, None);
 			assert!(markers(&mut body).iter().all(|(_, marker)| *marker == ttl));
 			let json = serde_json::to_string(&body).unwrap();
+			// `wire` is the whole marker object, so a match leaves no room for a
+			// `scope` key; the second count rules out markers of any other shape.
 			assert_eq!(json.matches(wire).count(), 4, "{json}");
+			assert_eq!(wire_marker_count(&body), 4, "{json}");
 		}
 	}
 
