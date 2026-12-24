@@ -203,7 +203,7 @@ Status: Partially implemented.
   implementation notes; source presence alone is not runtime proof.
 - `VerificationIR` (owner answer 2026-12-03, section above): slice 2 landed (see above); slices 3 to 5 released by the owner's 2026-12-23 acceptance and not started. The 2026-12-23 readiness reviews of D4 to D7 were NOT-READY (see "C-5 readiness review of D4 to D7"); the Q2 reversal is recorded with a draft admission path pending review. Of the types, only the slice 2 `ReportedCheck` set exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). The slice 1 text (field list, wire form, mapping table, admission rule) was landed provisionally on 2026-12-23 ("VerificationIR slice 1 text" above); slices 3 to 5 stay blocked on the owner; the slice order is fixed by C-4.
 
-**Readiness review, 2026-12-23 (Anthropic routes, not independent).** D5 and D6 are NOT-READY in all four runs. D4 and D7 are READY-AFTER-FIXES in some runs and NOT-READY in others; the D7 re-run on the repaired brief (Opus route) is READY-AFTER-FIXES with three blocking gaps. The C-5 gated list is not released. The Grok and OpenAI reviewers have not run because no approved model is named in `modelRoles`; the NVIDIA reviewer is parked. See the `C-5 readiness review` sections and the D7 re-run section at the end of this file.
+**Readiness review, 2026-12-23 (Anthropic routes, not independent).** D5 and D6 are NOT-READY in all four runs. D4 and D7 are READY-AFTER-FIXES in some runs and NOT-READY in others; the D7 re-run on the repaired brief (Opus route) is READY-AFTER-FIXES with three blocking gaps. The C-5 gated list is not released. On 2026-12-23 the owner set the reviewer route for D4 to D7 to Claude and set aside the Grok, OpenAI and NVIDIA reviewers for now; none of the three ran. See the `C-5 readiness review` sections, the D7 re-run section and the reviewer route section at the end of this file.
 
 ## Amendment (2026-12-16): cited test path moved
 
@@ -481,3 +481,12 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 - The line citations in the readiness sections above now use the current numbering: each cited line at or after the old line 206 is two higher. Citations below line 206 did not change.
 - The reviewer briefs and the reviewers' own outputs use the earlier numbering. A quoted reviewer statement keeps its original number.
 - Commit `159667e701` says "line-407 section heading" in its message. That heading is at line 409.
+
+## Reviewer route for D4 to D7, owner decision 2026-12-23
+
+- **Decision (owner, 2026-12-23, relayed by the agent from the owner's instruction, not quoted):** the D4 to D7 readiness reviewer runs on Claude. The Grok, OpenAI and NVIDIA reviewers are set aside for now.
+- **Earlier entries:** the Grok and OpenAI `BLOCKED` entries and the NVIDIA entry in "C-5 readiness review of D4 to D7, Anthropic route, 2026-12-23" record the state before this decision. They no longer wait on the owner. None of the three reviewers ran.
+- **Host setting:** on 2026-12-23 the `review` role in the owner's `~/.omp/agent/config.yml` changed from `nvidia/nvidia/nemotron-3-ultra-550b-a55b` to `anthropic/claude-opus-5-5`. This is a machine-local setting, not repo state.
+- **No new review ran.** The reviews on this route are the Claude runs already recorded above: Fable, Opus, Sonnet, the Fable rerun, and the D7 re-run on the repaired brief (Opus).
+- **Independence:** unchanged. Every recorded reviewer is a Claude model, so the verdicts stay labelled not independent.
+- **Gate:** unchanged. The C-5 gated list is not released. The recorded D4 to D7 gaps are still open.
