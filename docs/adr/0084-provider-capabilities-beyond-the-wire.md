@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Q2, placement 5 and the required EGM review remain open. No implementation is recorded.
+- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Q2 and placement 5 remain open. The EGM family review ran on 2026-12-24. No implementation under this ADR is recorded. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)".
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -166,10 +166,182 @@ READY-AFTER-FIXES for the evidence note only. This is not implementation approva
 
 ### Readiness per core placement
 
-- **Placement 1, request builder: READY-AFTER-FIXES.** The wire seams exist: `cache_control` at `crates/ai/src/codec/anthropic.rs:249-257`, `prompt_cache_breakpoint` at `crates/ai/src/codec/openai_responses.rs:161-164`, and the cache key and retention options at `crates/ai/src/codec/openai_chat.rs:426-431`. Missing: a typed policy for breakpoint choice, TTL defaults, cache-key stability, model eligibility, and what happens on an unsupported combination. Needed proof: exact serialized payloads, and an unchanged payload when caching is off.
+- **Placement 1, request builder: READY-AFTER-FIXES.** The wire seams exist: `cache_control` at `crates/ai/src/codec/anthropic.rs:249-257`, `prompt_cache_breakpoint` at `crates/ai/src/codec/openai_responses.rs:161-164`, and the cache key and retention options at `crates/ai/src/codec/openai_chat.rs:426-431`. Missing: a typed policy for breakpoint choice, TTL defaults, cache-key stability, model eligibility, and what happens on an unsupported combination. Needed proof: exact serialized payloads, and an unchanged payload when caching is off. Correction (2026-12-24, after a code read): a typed `CachePolicy` already exists inside the catalog wire policy. What is missing is codec reads of its fields and a written decision. See the placement 1 draft below.
 - **Placement 2, tool loop: NOT-READY.** The executor seam exists (`ExternalToolExecutor`, `crates/agent/src/dispatch.rs:297`). The normalized `ToolCall` has only an id, a name and arguments (`crates/ai/src/event.rs:30-37`), so nothing carries the caller or enforces `allowed_callers`. Finding 1 above must be decided first.
 - **Placement 3, job ledger: NOT-READY.** See finding 2.
 
 ### Smallest first slice
 
 Anthropic cache request shaping for one explicitly supported model and TTL, in `crates/ai/src/codec/anthropic.rs`, after the placement 1 policy is written. Proof: fixture assertions for the agreed payload, and an unchanged request when caching is off. No live cache-hit claim. It does not depend on placement 5.
+
+## Placement 1 cache policy (draft, 2026-12-24)
+
+Provisional. This section is a draft for an EGM readiness review. It is not an owner decision, and it authorizes no production change. Nothing in it is implemented by this change. It answers the "Missing" list at line 169 for Anthropic first and OpenAI Responses second. For OpenAI Chat it covers only the retention and key options. Gemini is out of scope.
+
+Sources: the capability table (lines 19 to 21), `docs/research/adr0084-verification-2026-12-24.md` rows V1, V2 and V4, and the code ranges named below, read on 2026-12-24. A statement with no row or line is marked as an open question (P1-Q). No vendor page was re-fetched and no request was sent.
+
+### What the code already has (read 2026-12-24)
+
+Line 3 says no implementation is recorded, and line 169 lists the policy as missing. The code read shows that part of placement 1 exists. The lines above are not edited here; the review must reconcile them.
+
+| Layer | Exists | Where |
+|---|---|---|
+| Catalog policy | `CachePolicy`: `control_format`, `supports_long_retention`, `prompt_cache_mode` (documented as Bedrock), `minimum_tokens`, `maximum_checkpoints`, `breakpoint_ttl`, `supports_breakpoints`, `supports_key`. `PromptCacheBreakpointTtl` has one value, `30m`. | `crates/catalog/src/policy.rs:752-772`, `:82-89`, `:145-166` |
+| Catalog capability | `PromptCacheCapabilities` (retention bits, minimum prefix, maximum breakpoints), derived from the policy and the cache prices. | `crates/catalog/src/capability.rs:433-453`, `crates/catalog/src/compile.rs:5397-5438` |
+| User setting | `ai_cache_retention`: `auto` (default), `none`, `short`, `long`. | `crates/catalog/src/settings.rs:237-247`, `:1313-1316` |
+| Request intent | `ChatRequest.cache_retention: Setting<CacheRetention>` (`Request`, `Session`, `Short`, `Long`), the `ContentPart::CachePoint` part, and `CallAffinity.prompt_cache`. | `crates/ai/src/call.rs:979-990`, `:1068-1069`, `:604-605`, `:227-236` |
+| Setting to intent | `auto` becomes `Prefer(Short)` when the codec name is `anthropic` or `bedrock-converse`, and stays unset otherwise. `none` becomes `Require(Request)`. | `crates/ai/src/settings.rs:560-571` |
+| Router | A set `cache_retention` adds the requirement `chat.prompt_cache`, Required or Preferred, checked against `chat.prompt_caching`. | `crates/ai/src/router.rs:1081`, `:1157-1168`, `:1188` |
+| Anthropic codec | `CacheControl` with `ttl` `5m` or `1h`. Automatic placement of at most four markers. Explicit `CachePoint` marks the previous block. The codec reads no `policy.cache` field. | `crates/ai/src/codec/anthropic.rs:180-223`, `:1390`, `:1532`, `:1664-1671`, `:1761-1928` |
+| Responses codec | A `CachePoint` sets `prompt_cache_breakpoint {mode: "explicit"}` only when `supports_breakpoints` is true. `prompt_cache_options {mode, ttl}` takes its TTL from the catalog. `prompt_cache_retention` is `24h` for `Long` when `supports_long_retention` is true. `prompt_cache_key` comes from the call affinity. | `crates/ai/src/codec/openai_responses.rs:162-164`, `:226-249`, `:694-705`, `:2743-2770`, `:3172-3205` |
+| Chat codec | `OpenAiOptions.prompt_cache_key` and `prompt_cache_retention`, sent as `prompt_cache_key` and `prompt_cache_options {retention}`. A `CachePoint` is a capability error. A set `cache_retention` with neither option is a capability error. | `crates/ai/src/codec/openai_chat.rs:425-434`, `:586-589`, `:670-675`, `:814-817`, `:1043-1046`, `:1251`, `:1888-1893` |
+| Driver | `--prompt-cache-key` becomes `HeadlessOptions.prompt_cache_key` and then `CallAffinity.prompt_cache`. The driver chooses no breakpoint and no TTL. | `crates/app/src/cli.rs:1998-2000`, `crates/driver/src/headless/kernel.rs:213-214`, `:3080-3081` |
+
+Not found: a production producer of `ContentPart::CachePoint` (`git grep CachePoint -- crates` shows codecs, code that matches on the part, tests and the stored-conversation variant at `crates/ai/src/session/conversation.rs:199` only); a read of `supports_key`, `minimum_tokens` or `maximum_checkpoints` outside the Bedrock codec and the catalog compiler; a `12h` TTL value; among the tests read, one that compares a whole cache payload with a literal.
+
+### 1. Typed policy shape and owners
+
+The draft adds no second policy type. The policy is the existing three-part shape, with each part owned by one layer (`AGENTS.md:218`: providers are catalog data; `AGENTS.md:16`: the driver composes).
+
+- **Catalog (provider and model facts):** `CachePolicy` (`crates/catalog/src/policy.rs:752-772`). It says what a route accepts. It holds no caller intent.
+- **Request intent (caller):** `Setting<CacheRetention>`, explicit `CachePoint` parts, and `CallAffinity.prompt_cache` (`crates/ai/src/call.rs`).
+- **Driver:** composes the affinity key and the resolved setting into the call. It never picks a block or a TTL string.
+- **Codec:** turns intent plus catalog policy into wire fields. It holds no per-model table.
+
+Draft additions, none built:
+
+| Addition | Type | Source |
+|---|---|---|
+| `PromptCacheBreakpointTtl::TwelveHours` (`12h`) | catalog enum variant | V2 |
+| The Anthropic codec reads `supports_long_retention` before it writes `1h`, and treats `maximum_checkpoints` as a cap at or below four | codec reads of existing fields | line 19; `anthropic.rs:1768-1770` |
+| The `auto` default keys on a catalog fact, not on a codec name | replaces the match at `crates/ai/src/settings.rs:562-566` | `AGENTS.md:218`; P1-Q1 |
+| `CacheOmission` reason: `ModelNotEligible`, `LongRetentionUnsupported`, `BreakpointsUnsupported`, `BudgetExceeded`, `BlockNotCacheable` | recorded outcome, item 6 | P1-Q6 |
+
+### 2. Breakpoint selection
+
+**Anthropic.** The documented limits are four explicit `cache_control` blocks and a 20-block lookback (line 19). The draft adopts the rule already in `budget_cache_breakpoints` (`anthropic.rs:1837-1928`) as the policy:
+
+1. Explicit markers come first and use the budget. They are kept in wire order (tools, then system, then messages).
+2. Free slots are filled in this fixed order: the last cacheable block of the final user-role message; the last cacheable system block; the last tool; the last cacheable block of the previous user-role message.
+3. The total never exceeds four. Cacheable blocks are text (not empty), image, document, tool use and tool result. Thinking blocks and hosted-tool replay blocks are not (`anthropic.rs:1789-1803`).
+4. Placement is a function of the lowered body only, so the same request gives the same markers (`anthropic.rs:1855-1856`, test at `:4091`).
+
+One part of the current rule is not adopted as written: explicit markers beyond four are dropped, earliest first, with no record (`anthropic.rs:1876-1884`). Item 6 applies to it.
+
+**OpenAI Responses.** No automatic breakpoint. Caching without a breakpoint is implicit and provider-side (line 20). An explicit `CachePoint` marks the preceding content part, only when the catalog sets `supports_breakpoints` (`openai_responses.rs:2744-2756`). The verification note records no maximum breakpoint count for OpenAI (P1-Q2).
+
+**OpenAI Chat.** No breakpoint in this policy. V4 records that the schema documents `prompt_cache_breakpoint` on text parts; the codec rejects `CachePoint` (`openai_chat.rs:1251`), and this draft keeps that.
+
+### 3. TTL defaults and allowed values
+
+| Provider | Allowed | Default in this draft | Source | Code today |
+|---|---|---|---|---|
+| Anthropic | `5m`, `1h` | `5m`. `1h` only for `Long` and only when the catalog sets `supports_long_retention`. | line 19 | `Long` maps to `1h`; `Request`, `Session` and `Short` map to `5m` (`anthropic.rs:212-223`). No catalog gate. |
+| OpenAI Responses, GPT-5.6 and later | breakpoint `ttl` `30m`, `12h` | `30m`. `12h` only for `Long`. | V2 | The TTL comes from the catalog, not from the retention; only `30m` exists (`openai_responses.rs:3185-3192`, `policy.rs:82-89`). |
+| OpenAI Responses, earlier models | `prompt_cache_retention` `in_memory`, `24h` | field omitted (provider default). `24h` only for `Long` and `supports_long_retention`. | V2 | Same (`openai_responses.rs:3172-3184`). `in_memory` is never sent. |
+| OpenAI Chat | retention as the route's adapter option gives it | field omitted | line 21 says retention depends on model and settings | `openai_chat.rs:1888-1893` |
+
+`Session` has no documented provider value. The draft maps it to the short value, as the code does. An explicit `CachePoint(Request)` also becomes a `5m` marker today (`anthropic.rs:1664-1665`); see P1-Q3.
+
+### 4. Cache-key stability (OpenAI `prompt_cache_key`)
+
+- The key is the opaque value in `CallAffinity.prompt_cache`. The codec sends it unchanged, on Responses (`openai_responses.rs:3197-3205`) and on Chat (`openai_chat.rs:670-675`), and omits it when the route sets `disable_prompt_caching`.
+- The key is constant for one invocation or session. It does not change per turn.
+- The key must not contain or be derived from a credential, token, account or user identifier, prompt text, file path, host name or time. `call.rs:227-231` already states that no affinity value is a secret; this rule adds the volatile-data ban.
+- No key is derived by default. When the caller gives none, the field is absent. This is today's behaviour; P1-Q4 asks if the driver should supply one.
+- `supports_key` exists in the catalog and no codec read of it was found. The draft adds no gate on it until P1-Q5 is answered.
+
+### 5. Model eligibility
+
+The source is the catalog, per route and model: `CachePolicy`, compiled into `chat.prompt_caching`. Codecs hold no model table.
+
+- **Anthropic:** the V1 per-model minimum goes into `prompt-cache-minimum-tokens`. Today that key is set only in the `amazon-bedrock` block (`crates/catalog/compat/classes/anthropic.kdl:199-296`); the direct provider file sets only `supports-long-cache-retention`, on one residue block (`crates/catalog/compat/providers/anthropic.kdl:21-33`). The minimum is data for the capability table, not a request gate: V1 records that a prompt below the minimum is processed without caching and without an error.
+- **OpenAI:** the vendor publishes no per-SKU map (V2). Eligibility for explicit breakpoints and the `30m` or `12h` TTL is the documented generation boundary, GPT-5.6 and later, written as a catalog revision rule. Earlier generations take `prompt_cache_retention` only. Today the compat data sets `supports-prompt-cache-breakpoints` and the `30m` TTL only for two Daybreak aliases (`crates/catalog/compat/providers/openai.kdl:78-84`); see P1-Q7.
+- **Unknown model:** a model with no catalog cache fact is not eligible. No breakpoint, TTL or retention field is sent for it. A `Prefer` intent is omitted and recorded; a `Require` intent is rejected (item 6). For Anthropic this differs from today, where every model on the `anthropic` codec gets markers under `auto` (P1-Q1).
+
+### 6. Unsupported combinations
+
+The intent strength decides, and it already exists as `Setting::Prefer` and `Setting::Require` (`router.rs:1157-1168`).
+
+| Case | `Require` | `Prefer` |
+|---|---|---|
+| Model not eligible | reject before send, capability error | omit all cache fields, record `ModelNotEligible` |
+| `Long` without long-retention support | reject | send the short value, record `LongRetentionUnsupported` |
+| `CachePoint` where breakpoints are unsupported | reject | omit the breakpoint, record `BreakpointsUnsupported` |
+| More than four Anthropic markers | reject | drop the earliest, record `BudgetExceeded` |
+| `CachePoint` after a block that cannot be cached, or with no block before it | reject (today: `anthropic.cache_point.block_unsupported`, `anthropic.cache_point.orphan`, `anthropic.rs:1668`, `:1763`) | same |
+
+Rule: a request never goes out with a cheaper or dearer cache shape than the intent asked for without a record. Three current paths break this rule and are in scope for later slices: the `1h` marker with no catalog gate (`anthropic.rs:212-223`), the silent drop beyond four markers (`anthropic.rs:1876-1884`), and the Responses `Long` retention that becomes nothing when unsupported (`openai_responses.rs:3183`). The Responses codec already records dropped fields as `ResponsesAdjustment::Dropped` (`openai_responses.rs:3210-3212`). No equivalent was read in the Anthropic codec (P1-Q6).
+
+### 7. Default, and the payload when caching is off
+
+- **Default:** unchanged from today. `ai_cache_retention` is `auto`. On Anthropic this places `5m` markers; on OpenAI it sends no cache field unless a key, a retention option or a `CachePoint` is given. The draft does not make Anthropic caching opt-in, because that would change cost for routes that cache today. It also does not claim the owner chose "on"; see P1-Q1.
+- **Off:** `ai_cache_retention none` gives `Require(Request)`, and the Anthropic codec then places no automatic marker (`anthropic.rs:1776-1787`).
+- **Byte identity:** every cache field is an `Option` that is skipped when empty (`anthropic.rs:255-257`; `openai_responses.rs:162-164`, `:694-705`; `openai_chat.rs:814-817`). The rule: for the same request, the serialized body with caching off equals, byte for byte, the body with `cache_retention` unset, and contains none of `cache_control`, `prompt_cache_breakpoint`, `prompt_cache_options`, `prompt_cache_retention`, `prompt_cache_key`. The existing test counts markers and does not compare bytes (`anthropic.rs:4113-4120`).
+- Explicit `CachePoint` parts are honoured even when the setting is `none` (`anthropic.rs:1782`). "Off" in this draft means no automatic marker; P1-Q8 asks if it must also strip explicit ones.
+- The `prompt-caching-scope-2026-01-05` entry in the static OAuth beta lists (`anthropic.rs:56-74`) does not vary with the cache setting and is outside this policy.
+
+### 8. Acceptance
+
+Fixture tests in each codec's test module. Each builds a fixed request, serializes the body, and compares it with a literal JSON document. None sends a request, and none claims a cache hit.
+
+| Test | Asserts |
+|---|---|
+| `anthropic_cache_off_body_equals_unset_body` | `Require(Request)` and unset give identical bytes; no `cache_control` |
+| `anthropic_cache_short_exact_payload` | the four positions of item 2, each `{"type":"ephemeral","ttl":"5m"}` |
+| `anthropic_cache_long_exact_payload` | the same positions with `"ttl":"1h"`, with `supports_long_retention` true |
+| `anthropic_cache_long_unsupported_is_recorded_or_rejected` | item 6, row 2, for `Prefer` and `Require` |
+| `anthropic_explicit_cache_point_exact_payload` | explicit marker kept; automatic markers fill the rest |
+| `responses_cache_off_exact_payload` | no cache field, with and without `disable_prompt_caching` |
+| `responses_breakpoint_30m_exact_payload` | `prompt_cache_breakpoint` on the part; `prompt_cache_options {"mode":"explicit","ttl":"30m"}` |
+| `responses_breakpoint_12h_exact_payload` | the same with `12h`; needs the new enum value |
+| `responses_retention_24h_exact_payload` | `prompt_cache_retention: "24h"` on an earlier-generation policy |
+| `responses_prompt_cache_key_exact_payload` | the affinity key, unchanged |
+| `responses_breakpoint_on_ineligible_model` | item 6, rows 1 and 3 |
+| `chat_cache_off_exact_payload` | no `prompt_cache_key`, no `prompt_cache_options` |
+| `chat_key_and_retention_exact_payload` | both options as configured |
+| `chat_cache_point_is_rejected` | capability error |
+
+Existing tests that these extend, not replace: `anthropic.rs:4030-4159` (count, order, determinism, TTL substring), `openai_responses.rs:4530`, `:4848`, `:4892`, `:4914`, `:5028`, and `openai_chat.rs:4927`.
+
+### 9. First slice (P1-S1)
+
+- **Scope:** Anthropic only. One model: Claude Sonnet 5.5, which V1 lists with a 512-token minimum. One TTL: `5m`.
+- **First file:** `crates/ai/src/codec/anthropic.rs`, test module only (it starts at line 3490).
+- **Change:** add `anthropic_cache_off_body_equals_unset_body` and `anthropic_cache_short_exact_payload`. No production line changes, because the `5m` placement exists.
+- **Proof:** both tests pass; the literal payload matches item 2; the off payload has no `cache_control`. No live cache-hit claim. No dependence on placement 5.
+- **Not in the slice:** `1h`, the catalog gate, the omission record, OpenAI. Each is a later slice and each waits for the open question that governs it.
+
+This slice is smaller than the one at line 175, because the request shaping that line asks for is already in the codec.
+
+### Open questions (placement 1)
+
+- **P1-Q1.** Anthropic caching is on by default through a codec-name match (`crates/ai/src/settings.rs:562-566`), for every model on that codec. Does the owner keep "on by default"? Should the default move to a catalog fact, and should an unknown model then lose its markers? Either answer changes billing for some routes.
+- **P1-Q2.** OpenAI's maximum number of explicit breakpoints per request is not in the verification note. The Responses codec sets no limit.
+- **P1-Q3.** Should `CachePoint(Request)` produce no marker instead of a `5m` marker? Should `Session` stay mapped to the short value?
+- **P1-Q4.** Should the driver supply a default `prompt_cache_key` when the caller gives none? If yes, the value must come from a non-secret, per-session identifier; which one is not decided. Length and character limits for the key are not in the verification note.
+- **P1-Q5.** `supports_key` is compiled but no codec read was found. Is it meant to gate the key on OpenAI-compatible third-party routes?
+- **P1-Q6.** Where is an omission recorded for the Anthropic codec, and which layer shows it to the user or the journal? Only the Responses adjustment list was read.
+- **P1-Q7.** Which catalog rule gives GPT-5.6 and later models `supports-prompt-cache-breakpoints`? The compat files show it only for the Daybreak aliases. The compiled `crates/catalog/data/catalog.postcard` was not inspected.
+- **P1-Q8.** Must `ai_cache_retention none` also strip explicit `CachePoint` parts? No production producer of that part was found, so the case may be unreachable today.
+- **P1-Q9.** `none` resolves to `Require(Request)`, which adds a Required `chat.prompt_cache` requirement (`router.rs:1162-1167`) and, on the Chat codec, meets the check at `openai_chat.rs:586-589`. Whether an earlier step clears the setting for such routes was not read (`crates/ai/src/provider/builtin.rs:2093-2159` looks related). If it does not, turning caching off can fail a request.
+- **P1-Q10.** The Responses codec sets an item-level `cache_control` for every `CachePoint`, without reading `control_format` (`openai_responses.rs:2757-2769`). Whether a later step removes it for first-party OpenAI routes was not read.
+- **P1-Q11.** The Chat codec sends retention as `prompt_cache_options {retention}`. V2 names `prompt_cache_retention` and V4 names `prompt_cache_breakpoint` with `mode` and `ttl`. Neither row confirms the field the codec sends.
+- **P1-Q12.** Does `1h` on Anthropic need a per-model catalog fact, or is it valid for every model that accepts `5m`? Line 19 gives the price and no model list.
+- **P1-Q13.** The catalog id for the first-slice model was not read. The fixture must use the id the catalog compiles for Claude Sonnet 5.5.
+
+### Readiness review of the draft (2026-12-24)
+
+Two fresh-context reviewers on `anthropic/claude-sonnet-5-5`, an implementation-readiness reviewer and a design critic, read this draft as exact snapshots and checked its code citations. This is provisional council review, not an owner decision.
+
+- **Verdicts.** Readiness reviewer: not ready to build as written. Its description of the existing code is accurate, but its first slice repeats existing tests. Design critic: READY-AFTER-FIXES as a policy draft, not ready as a basis for production change.
+- **P1-S1 overlaps existing tests.** The off-equals-unset case is covered at `anthropic.rs:4113`, the `5m` TTL at `:4123`, and the explicit point at `:4159`. The only new assertion is the exact marker literal `{"type":"ephemeral","ttl":"5m"}` with no `scope` key. A non-duplicative test-only slice: extend `:4113` to assert byte-equal bodies for `Unset` and `Require(Request)`, and extend `:4123` to assert the exact marker literal.
+- **Item 6 against item 7.** `none` resolves to `Require(Request)` (`settings.rs:568`), so the "not eligible + Require → reject" row would fail an off request on an unknown model. "Off" must never add a routing requirement (P1-Q9).
+- **Billing-change list incomplete.** Two more changes come from the draft itself: catalog-unknown models lose the `5m` markers they get today, and the `1h` gate turns a request that works today into a rejection.
+- **No owner for the omission record (P1-Q6).** Only Responses has a mechanism (`ResponsesAdjustment::Dropped`).
+- **"Off" is defined two ways.** It is claimed byte-identical, yet explicit `CachePoint` parts are still sent under `none` (P1-Q8).
+- **Layer ownership.** The `auto` default branches on codec names in `settings.rs:563`, against the rule that provider facts are catalog data.
+- **Non-blocking.** Dropping the earliest explicit markers removes the most reusable prefix. Caller-supplied `prompt_cache_key` values cannot be checked against the "must not contain" list. Prompt caching is consistent with the vendor-tool lock (`AGENTS.md:570`), because it runs no tool on vendor servers.
+- **Owner decisions.** P1-Q1 (caching on by default, and the default for unknown models), the `1h` gate, degrade or reject on too many markers, Responses `Long` retention on unsupported models and the `12h` TTL, P1-Q3, P1-Q4 (a driver default `prompt_cache_key`), and P1-Q8 (whether `none` strips explicit points).
+- **Council can settle.** "Off" adds no routing requirement, the omission-record owner, the complete delta table, the cache-key rule split, and the P1-Q12 evidence read.
+- **Next.** The test-only slice above can start now. Production changes wait on the owner decisions.
