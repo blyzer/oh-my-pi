@@ -4,7 +4,7 @@ Scope: which `omp-fabric` capabilities overlap native omp on the owner's host, t
 omp2 pin: `omp2@fc27ad6021`. Code citations were read on this tree on 2026-12-23.
 Upstream pin: `omp-fabric` 1.29.2, installed at `~/.omp/plugins/node_modules/omp-fabric` (version read from its `package.json`).
 
-Evidence level: the findings in section 1 are observations from one working session. They are not a measured study. No test or benchmark was run for this note.
+Evidence level: the findings in section 1 are observations from one working session. They are not a measured study. No test or benchmark was run for this note. One live check of the changed setting was run on 2026-12-24 (section 5).
 
 ## 1. Study
 
@@ -81,5 +81,9 @@ UNVERIFIED, so do not rely on these:
 
 - ADR: no.
 - Not done: the option (a) evidence run. The plan was to count tool calls and context on five canonical tasks for both settings. It has not been run, so this note does not show that the change reduced cost.
-- UNVERIFIED: that Fabric prewalk is off in practice. The file was edited by hand, not through `/fabric prewalk --disable`, and the session that made the edit was not restarted. Check after the next omp restart.
+- Verified on 2026-12-24, after an omp restart: Fabric prewalk is off in practice. Times are local.
+  - Restart: the omp process log records the session exit at 01:26:06 and the restart at 01:26:29. The `fabric.json` edit was at 23:32:34 on 2026-12-23, so the restarted session read the new setting.
+  - Live check: one audited `omp.write` at 01:41:14 caused no handoff. The session records show 17 main-agent tool calls from the restart to the check, 3 of them after the write, all served by the main model and none by the `prewalk.model` executor.
+  - Comparison: before the edit, the same records show 5 handoffs to the executor, each within 4 to 16 seconds of the triggering call.
+  - Not checked: `/fabric prewalk --status` and the TUI status line. The edit was made by hand, not through `/fabric prewalk --disable`.
 - Open for the owner: whether an isolated sandbox is a requirement; whether a first-party Tier-2 extension is worth its maintenance cost. Option (c) should wait for the three UNVERIFIED points in section 2.
