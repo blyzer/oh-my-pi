@@ -17,7 +17,7 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 | Provider | Breakpoints | TTL | Notes |
 |---|---|---|---|
 | Anthropic Messages | up to 4 explicit `cache_control` blocks, or one automatic block; 20-block lookback | 5 min (refreshed on use) or 1 h at 2x write cost | writes 1.25x, reads about 0.1x. Minimum cacheable prefix: corrected 2026-12-24, per model, 512 to 4,096 (`docs/research/adr0084-verification-2026-12-24.md`) |
-| OpenAI Responses | implicit, or explicit `prompt_cache_breakpoint` on newer models; 1,024-token minimum prefix | `prompt_cache_options.ttl`: `30m` (default) or `12h`; older models `in_memory` or `24h` | writes 1.25x and 2.5x, reads 0.1x. Column mapping: corrected 2026-12-24 as GPT-5.6 and later versus earlier models; no per-SKU map (`docs/research/adr0084-verification-2026-12-24.md`) |
+| OpenAI Responses | implicit, or explicit `prompt_cache_breakpoint` on newer models; 1,024-token minimum prefix for GPT-5.6 and later (the minimum for earlier models varies with request settings) | `prompt_cache_options.ttl`: `30m` (default) or `12h`; older models `in_memory` or `24h` | writes 1.25x and 2.5x, reads 0.1x. Column mapping: corrected 2026-12-24 as GPT-5.6 and later versus earlier models; no per-SKU map (`docs/research/adr0084-verification-2026-12-24.md`) |
 | OpenAI Chat | implicit caching and documented `prompt_cache_breakpoint` on text parts | retention depends on the model and request settings | Corrected 2026-12-24 from the full create schema. This is documentation evidence, not a codec claim. |
 | Gemini | none explicit; implicit on 2.5+; explicit `cachedContents` on Gemini 3 and 2.5 | implicit best-effort (about 24 h); explicit defaults to 1 h, billed for storage | |
 
@@ -55,7 +55,7 @@ Research was run on 2026-12-09 against the vendors' public docs as fetched that 
 - Idempotency keys per remote create.
 - Cost counters for budgets (ACUs, container hours, cache writes).
 
-## Proposed placement (for review, not accepted)
+## Proposed placement (placements 1 to 4 accepted; placement 5 not decided)
 
 Accepted on 2026-12-09 for placements 1 to 4 (see Status); placement 5 was not named in the acceptance.
 
@@ -143,4 +143,33 @@ V1 to V4 are CORRECTED. V5 and V6 are CONFIRMED. The beta-version checks are als
 
 These results describe current documentation. They do not establish undocumented provider behaviour or existing OMP codec support.
 
-The required EGM family review did not run because task preflight rejected the requested model pins. Placements 1 to 3 remain accepted as core. Q2 and placement 5 remain open. No implementation started.
+The EGM family review ran later on 2026-12-24 (section "EGM review of 2026-12-24"). Placements 1 to 3 remain accepted as core. Q2 and placement 5 remain open. No implementation started.
+
+## EGM review of 2026-12-24
+
+The plan above asks for a review on two provider families, Anthropic and OpenAI, by three personas. It ran on 2026-12-24 on `openai-codex/gpt-6.1-sol`. These are provisional council findings, not owner decisions.
+
+### Method and limits
+
+- First attempt: three fresh reviewers read the ADR and the results note through truncated tool output. The comprehension and design reviewers reported that they could not complete a source-grounded review. The implementation-readiness reviewer finished a review from partial reads.
+- Second attempt: a fresh comprehension reviewer and a fresh design critic each read eleven short exact snapshots of this ADR and the results note, all in full. The readiness review was not repeated on the snapshots, so its ruling rests on its first-pass reads. It did not audit executor internals or journal schemas.
+- The reviewers did not re-fetch the vendor pages and sent no live request. Gemini is covered by V3, V6 and question 2, not by a persona.
+
+### Verdict
+
+READY-AFTER-FIXES for the evidence note only. This is not implementation approval. Two text fixes are applied above: the OpenAI minimum prefix at the Responses row now names GPT-5.6 and later, and the placement heading now says which placements are accepted.
+
+### Findings that need an owner decision
+
+1. **Placement 2 and the locked vendor-tool rule.** Anthropic `code_execution` and OpenAI Responses `programmatic_tool_calling` run on vendor servers. `AGENTS.md:570` locks "No vendor server-side tools (lock-in)". Routing later function calls back to the harness does not remove the hosted dependency. Accepting placement 2 does not waive the lock, and placing the work in an extension (placement 4) does not either. The owner must reject or defer these two mechanisms, or amend the lock through its process. A local embedded CPython tool loop would be a different capability, not either vendor's feature. The OpenAI Chat finding does not show Responses support.
+2. **Placement 3 has no ownership contract.** The journal must own the durable job record and the driver must compose the work. The text does not yet name journal events, separate Anthropic and OpenAI batch transition tables, crash reconciliation, idempotent creation, polling ownership, cancellation, deadlines, or what completes a result copy-out.
+
+### Readiness per core placement
+
+- **Placement 1, request builder: READY-AFTER-FIXES.** The wire seams exist: `cache_control` at `crates/ai/src/codec/anthropic.rs:249-257`, `prompt_cache_breakpoint` at `crates/ai/src/codec/openai_responses.rs:161-164`, and the cache key and retention options at `crates/ai/src/codec/openai_chat.rs:426-431`. Missing: a typed policy for breakpoint choice, TTL defaults, cache-key stability, model eligibility, and what happens on an unsupported combination. Needed proof: exact serialized payloads, and an unchanged payload when caching is off.
+- **Placement 2, tool loop: NOT-READY.** The executor seam exists (`ExternalToolExecutor`, `crates/agent/src/dispatch.rs:297`). The normalized `ToolCall` has only an id, a name and arguments (`crates/ai/src/event.rs:30-37`), so nothing carries the caller or enforces `allowed_callers`. Finding 1 above must be decided first.
+- **Placement 3, job ledger: NOT-READY.** See finding 2.
+
+### Smallest first slice
+
+Anthropic cache request shaping for one explicitly supported model and TTL, in `crates/ai/src/codec/anthropic.rs`, after the placement 1 policy is written. Proof: fixture assertions for the agreed payload, and an unchanged request when caching is off. No live cache-hit claim. It does not depend on placement 5.

@@ -754,6 +754,8 @@ On 2026-12-23 D5 and D6 were NOT-READY in every run. D6 and D4 now need text fix
 
 ### Decisions still needed
 
+Update 2026-12-24: the council ruled provisionally on all four points. See "Council decisions of 2026-12-24 on the four open points and the seven drafter rules".
+
 1. **D8 and the `native` executor (D5, D7; line 724).** May a `native` judge judge a `native` producer? D5-G9 and acceptance test 10 need the answer, and D7-G8 applies the same rule.
 2. **The approval store (D5; line 717).** C-5 requires the OD-2 approval store to sit outside every project-writable path and to name the approver. Neither is settled.
 3. **An honored claim with criteria (D5; line 625).** The section says `accept_on_claim` does not skip the judge turn. It does not say what happens when OD-2 honors the claim, the phase declares criteria, and the judge rejects.
@@ -807,3 +809,42 @@ The reviewer also found that the D6-G11 text rewrites Slice B item 2 (line 279) 
 ### Gate
 
 Unchanged. The C-5 gated list is not released: the Implementation gate needs the readiness review to settle D4 to D7, and two of the four are NOT-READY. The next step is to decide the four points above (the owner, or the council under the 2026-12-14 delegation), apply the text fixes, and review again.
+
+## Council decisions of 2026-12-24 on the four open points and the seven drafter rules
+
+The owner told the agent on 2026-12-24 to use EGM for the ADR 0053 decisions. These are provisional council rulings under that delegation. They are not owner answers, and the owner can overturn them. They settle the four points in "Decisions still needed" and the seven rules in "Rules the drafter added". They do not apply the eleven text fixes.
+
+### Method and limits
+
+- First pass: two fresh-context reviewers on `openai-codex/gpt-6.1-sol`, a design critic and an implementation-readiness reviewer. Each answered all four points and all seven rules. They split on D2, D3 and R3.
+- Tie-break: three fresh-context reviewers on `anthropic/claude-sonnet-5-5`: a design critic, an implementation-readiness reviewer and a zoom-out reviewer. Each read six short excerpts of this ADR and chose A or B on D2, D3 and R3.
+- Limits: the tie-break readers' first batched reads came back truncated. Two re-read the excerpts one by one. The design critic recovered some lines from a search index of its own tool output. No tie-break reader saw the `grants.toml` source, so the D2 reuse ruling is inference. Nothing was built or tested.
+
+### The four points
+
+- **D1: ALLOW (both first-pass reviewers agree).** A `native` judge may judge a `native` producer. `native` names an executor kind, not an independent actor. The judge needs a distinct invocation and a fresh session, with no producer conversation in its context, and read-only authority. D8 stays in force: the producer and the dependency executors stay excluded, and a fresh session does not remove an excluded executor. Model independence is checked on its own under C-1. An unknown or same-model result counts under OD-3 unless the phase opted in to `require_independent`.
+- **D2: reuse the grants loader with its own approval table (tie-break 2 to 1; first pass split).** The readiness and zoom-out reviewers chose reuse. The design critic chose a separate operator-config file, because reuse mixes extension grants with operator approvals. Contract of the ruling:
+  - The approval is a distinct table, never an extension grant. It reuses the loader and locking of `<data>/ext/grants.toml`, not its location as proof of trust.
+  - The canonical store path and its existing ancestors must be outside the workspace and every project-writable path. This includes symlink aliases and a configured data root. The check runs when the store is written and when it is read. A workspace-contained store is rejected, not moved.
+  - Each approval records the authenticated operator principal and binds the canonical workspace, the workflow and the exact definition digest (OD-2, line 230). A caller-supplied `granted_by` string does not count.
+  - `OMP_CONFIG_DIR` can resolve inside the workspace (`crates/core/src/dirs.rs:95-100`). The same containment rule applies to recipe and persona roots.
+  - Open: no text defines how the operator principal is authenticated. First owning file: `crates/ext/src/trust.rs`.
+- **D3: the judge prevails (tie-break 3 to 0).** D5 (line 29) accepts a phase on its completion claim only when the phase declares no criteria and no required gates and the workflow says `accept_on_claim`. When criteria exist, the judge decides, and a judge rejection stands. Mandatory gates run before judgment and are never waived (OD-2, line 230). The claim and the judge rejection are both recorded. Open: OD-2 line 221 says an approved claim is "honored". If the owner wants an approved claim to beat declared criteria, that needs a new owner decision. First owning file: `crates/driver/src/adw/production.rs`.
+- **D4: optional recipe key, judgment always runs (both first-pass reviewers agree).** `[phase.acceptance].recipe` is optional. When it is absent, one built-in structured judge runs, so judgment is never omitted. Route order: the authoritative `--model`, then the recipe participant's route, then `@judge`, then `@slow`. The independence policy applies to every participant. First owning file: `crates/driver/src/adw/definition.rs`.
+
+### The seven rules
+
+- **R1, criterion id `[a-z0-9-]+`: KEEP.** Test: `criterion_ids_reject_empty_invalid_and_duplicate_values`.
+- **R2, a claim does not skip the judge turn: REVISE.** The rule holds when criteria exist (D3). With no criteria, D5 line 29 governs. Test: `approved_claim_cannot_override_criterion_rejection`. The no-criteria case is left to the text fix pass.
+- **R3, unknown verdict keys: REVERSED (tie-break 3 to 0).** An unknown key rejects the verdict with a bounded diagnostic. The raw answer is not echoed back as feedback, because it is untrusted judge output (line 265). This reverses the drafter rule that ignored unknown keys and echoed the raw answer. Test: `unknown_verdict_fields_reject_without_raw_echo`. Open: the diagnostic size bound and fields.
+- **R4, `omp adw approve`: KEEP.** Test: `adw_approve_binds_operator_workspace_and_definition`.
+- **R5, `--model` check on resume: KEEP.** Test: `resume_explicit_model_rejects_required_independence_before_dispatch`.
+- **R6, `file:` reference against the live work tree: REVISE.** A reference must be bound to a captured digest, so a change after capture cannot alter the judged evidence. The two first-pass reviewers worded this differently: one resolves against captured artifacts, the other resolves against the live tree and binds the digest. The text fix pass picks the wording. Test: `file_reference_rejects_post_capture_changes_and_root_escape`.
+- **R7, recipe-relative paths and optional route: REVISE.** One explicit base, and containment after canonicalization. An omitted route uses the D4 default. Test: `recipe_paths_reject_symlink_escape_and_routes_follow_precedence`.
+
+### What this does not change
+
+- D5 and D7 stay NOT-READY. The first-pass readiness reviewer rated the whole ADR NOT READY. Its blockers mostly repeat the eleven text fixes above. It adds the missing authentication contract for the operator principal, producer write isolation, and participant provenance when one synthesizer record covers several judges.
+- The Implementation gate is unchanged. The C-5 gated list is not released.
+- The smallest buildable slice is unchanged: the `Verdict` type and strict parser in `crates/review/src/lib.rs`, after text fix 8. The R3 ruling now fixes how that parser treats unknown keys.
+- Next: apply the eleven text fixes with these rulings, then run a fresh readiness review.
