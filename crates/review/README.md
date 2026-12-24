@@ -15,6 +15,11 @@ the review events a run journal records (ADR 0082 S1 to S3).
   the source are held as shared `TargetRef` and `SourceRef` handles, so cloning
   a finding bumps two reference counts instead of copying the values; the wire
   form is the same as the plain `ReviewTarget` and `ReviewSource`.
+- **Judge verdicts.** `parse_verdict` turns a judge's answer into a
+  `Verdict` (`Decision`, feedback, `CriterionVerdict`s, optional scores) for
+  ADR 0053 D4. It accepts exactly one JSON object, rejects unknown keys, and
+  its `VerdictParseError` never contains the answer's text. The driver does not
+  call it yet.
 - **Sessions.** A `ReviewSession` holds the target (`ReviewTarget::RefRange`
   with resolved `Revision`s), the baseline and candidate revisions, the
   reviewers, the findings, the coverage and the disposition. Disposition is per

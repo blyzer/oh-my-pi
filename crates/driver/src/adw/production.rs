@@ -973,31 +973,6 @@ fn judge_delegated(kind: PhaseKind, answer: Str) -> PhaseResult {
 	judge(kind, answer)
 }
 
-/// Verdict decision after evaluating a phase's evidence and completion claim.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum VerdictDecision {
-	/// The phase passed all gates or was accepted on claim.
-	Accept,
-	/// The phase failed a required gate or was rejected by the judge.
-	Reject,
-	/// Human approval is required.
-	NeedsHuman,
-}
-
-/// Structured verdict from evaluating a phase.
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-struct Verdict {
-	/// The decision.
-	decision:    VerdictDecision,
-	/// Feedback explaining the decision.
-	feedback:    Str,
-	/// Whether the judge route differs from the producer route (independent
-	/// review).
-	independent: bool,
-}
-
 /// Whether a `Review` reaches its own first-word verdict: no policy gates it,
 /// or the policy evaluates to a pass. A failed, inconclusive or unevaluable
 /// gate rejects before the reviewer is read, so that rejection says nothing

@@ -4,7 +4,8 @@
 //! S1 holds the finding, verdict and priority types with their parsers. S2 adds
 //! the pure serde types for a review session (ADR 0082): `ReviewSession`,
 //! `Finding`, `ReviewCoverage` and the values they carry. S3 adds the
-//! `ReviewEvent` payloads a run journal records. Nothing here does I/O.
+//! `ReviewEvent` payloads a run journal records. ADR 0053 D4 adds the flat
+//! `Verdict` a judge returns and its strict parser. Nothing here does I/O.
 
 use omp_core::{Str, sf};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ mod recorded;
 mod session;
 #[cfg(test)]
 mod test_support;
+mod verdict;
 
 pub use coverage::{FileCoverage, FileCoverageStatus, IncompleteReason, ReviewCoverage};
 pub use event::{
@@ -34,6 +36,9 @@ pub use git::{ReviewTarget, Revision, RevisionError, TargetRef};
 pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;
 pub use session::{ReviewDecision, ReviewDisposition, ReviewSession, ReviewSessionId};
+pub use verdict::{
+	CriterionKey, CriterionVerdict, Decision, Verdict, VerdictKey, VerdictParseError, parse_verdict,
+};
 
 /// Normalized review finding priority, ordered from release-blocking to minor.
 #[derive(
