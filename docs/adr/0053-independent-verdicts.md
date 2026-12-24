@@ -410,7 +410,7 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 
 - **Route:** `anthropic/claude-fable-5-2` (approved as the `slow` role in `~/.omp/agent/config.yml`), agent `egm-implementation-readiness`, effort `med`, job `ReadinessAnthropicFable`. Brief `/tmp/round3/reviewer-brief-anthropic.md` (sha256 prefix `8cface511396`), the NVIDIA brief with one host route line added.
 - **Served identity:** not observed by the reviewer; the route is host-assigned. This is a Claude reviewer, so it is **not independent** of the four Claude reviews recorded above.
-- **Scope:** ADR lines 1 to 384 only. The reviewer states "Lines 385 to end: not seen." It read those lines through indexed search, not a sequential read, so its "absent" findings rest on targeted searches; it lists lines 251 to 252 as unread.
+- **Scope:** ADR lines 1 to 386 only. The reviewer states "Lines 385 to end: not seen." (its numbering at review time; now line 387) It read those lines through indexed search, not a sequential read, so its "absent" findings rest on targeted searches; it lists lines 253 to 254 as unread.
 
 | Item | Verdict | Blocking gaps | Buildable from text alone? |
 |---|---|---|---|
@@ -420,10 +420,10 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 | D7 | READY-AFTER-FIXES | 2 | no |
 
 - **Blocking gaps (reviewer's line citations):**
-  - D4, L27, L91, L267, L20: field types, wire form and parse rule are absent; the two field lists disagree.
-  - D5, L35, L248, L274, L282: `require_independent` cannot be satisfied; `unknown` is not stated to reject.
-  - D6, L31, L91, L281, L294: `EvidenceBundle` field types, artifact-collection contract and settle field names are absent; "judge's identity" is not observable.
-  - D7, L33: no extension manifest format and no merge rule for parallel reviewer verdicts. L286 says this review settles slices 2 to 5, which contradicts L301 and L306.
+  - D4, L27, L91, L269, L20: field types, wire form and parse rule are absent; the two field lists disagree.
+  - D5, L35, L250, L276, L284: `require_independent` cannot be satisfied; `unknown` is not stated to reject.
+  - D6, L31, L91, L283, L296: `EvidenceBundle` field types, artifact-collection contract and settle field names are absent; "judge's identity" is not observable.
+  - D7, L33: no extension manifest format and no merge rule for parallel reviewer verdicts. L288 says this review settles slices 2 to 5, which contradicts L303 and L308.
 - **Effect:** the C-5 gated list is **not released** by this review. Slices 3 to 5 remain under the 2026-12-23 owner acceptance, as recorded above.
 
 - **Other providers, same brief:**
@@ -445,7 +445,7 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 - **Scope and exposures (reviewers' own statements):**
   - Opus and Fable read ADR line 204, which is inside the allowed range and states the 2026-12-23 D4 to D7 reviews were NOT-READY. Both read it before writing their verdicts, so this exposure weakens independence.
   - Sonnet did not read lines 1-17, 36-45, 53-88, 92-108, 150-213, 225-232 or 288-384 (headings only). Its absent-findings rest on less coverage.
-  - No run read ADR lines 385 to the end.
+  - No run read ADR lines 387 to the end.
 
 | Run | D4 | D5 | D6 | D7 |
 |---|---|---|---|---|
@@ -462,15 +462,22 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 - The brief `D7` quote was truncated in all five briefs (`/tmp/round3/reviewer-brief-anthropic.md` and its opus, sonnet and fable2 copies, and `/tmp/round3/reviewer-brief-nvidia.md`). The damaged block ended `...ships as a wo`, a literal `…` line, and `ntext digest.`.
 - Consequence for the runs above: the Anthropic runs (Opus, Sonnet and Fable rerun, and the earlier Anthropic run) reviewed D7 from ADR line 33, not from the brief text. Their D7 verdicts therefore rest on ADR line 33, which is the intended quote. The NVIDIA run also had the damaged brief, and it never ran.
 - Repair: the D7 block in each brief was replaced with the verbatim ADR line 33. The damaged originals are kept as `*.damaged` next to each brief. The runs above are not repeated.
-- Section placement: the rerun section starts at line 434, not 407. Line 407 is the earlier Anthropic-route section.
+- Section placement: the rerun section starts at line 436, not 409. Line 409 is the earlier Anthropic-route section.
 
 ## D7 re-run on the repaired brief, Anthropic route (Opus), 2026-12-23
 
 - **Labelled: Anthropic route, NOT independent.** Claude (Anthropic). Served identity not observed. Host route `anthropic/claude-opus-5-5`; effort requested `med`.
 - **Agent and brief:** `egm-implementation-readiness`, job `D7RerunOpus`. Brief `/tmp/round3/reviewer-brief-anthropic-d7rerun.md`: the repaired `reviewer-brief-anthropic.md` with only its route line changed to Opus.
 - **Verdict: D7 READY-AFTER-FIXES, 3 blocking gaps.**
-  1. The recipe has no data format. L33 and L251–254 never say what a recipe or persona file holds: reviewer list, routing, prompt fields, synthesizer input and output, stop rule.
+  1. The recipe has no data format. L33 and L253–256 never say what a recipe or persona file holds: reviewer list, routing, prompt fields, synthesizer input and output, stop rule.
   2. Several reviewers, one verdict slot (L27 for D4, L31 for D6, L33 for D7). D4 defines one `Verdict` per judge, and the ADR does not say which reviewer is the judge that ADW settles. The phase result shape at `crates/driver/src/adw/mod.rs:52-54` fits a single judge.
-  3. The persona digest depends on an undefined context digest (L254, L274). D7 provenance cannot close until D6 defines that digest.
-- **Coverage:** the reviewer read ADR L19–34 and L244–292 and grepped headings within lines 1–384. It did not read all of 1–384 and saw nothing from line 385 to the end.
+  3. The persona digest depends on an undefined context digest (L256, L276). D7 provenance cannot close until D6 defines that digest.
+- **Coverage:** the reviewer read ADR L19–34 and L246–294 and grepped headings within lines 1–386. It did not read all of 1–386 and saw nothing from line 387 to the end.
 - **Scope:** D7 only. The other items were not re-run here; their verdicts are in the sections above.
+
+## Line numbers re-based, 2026-12-23
+
+- The status paragraph added at line 206 moved every later line of this file down by two.
+- The line citations in the readiness sections above now use the current numbering: each cited line at or after the old line 206 is two higher. Citations below line 206 did not change.
+- The reviewer briefs and the reviewers' own outputs use the earlier numbering. A quoted reviewer statement keeps its original number.
+- Commit `159667e701` says "line-407 section heading" in its message. That heading is at line 409.
