@@ -203,6 +203,8 @@ Status: Partially implemented.
   implementation notes; source presence alone is not runtime proof.
 - `VerificationIR` (owner answer 2026-12-03, section above): slice 2 landed (see above); slices 3 to 5 released by the owner's 2026-12-23 acceptance and not started. The 2026-12-23 readiness reviews of D4 to D7 were NOT-READY (see "C-5 readiness review of D4 to D7"); the Q2 reversal is recorded with a draft admission path pending review. Of the types, only the slice 2 `ReportedCheck` set exists; the three sources it must unify are as listed there. Owner decision 2026-12-10: it sits beneath the driver types (Q1), and a provider-reported CI or forge result informs the judge but never counts toward a required PASS (Q2, revisitable; a change needs a defined admission path). The slice 1 text (field list, wire form, mapping table, admission rule) was landed provisionally on 2026-12-23 ("VerificationIR slice 1 text" above); slices 3 to 5 stay blocked on the owner; the slice order is fixed by C-4.
 
+**Readiness review, 2026-12-23 (Anthropic routes, not independent).** D5 and D6 are NOT-READY in all four runs. D4 and D7 are READY-AFTER-FIXES in some runs and NOT-READY in others; the D7 re-run on the repaired brief (Opus route) is READY-AFTER-FIXES with three blocking gaps. The C-5 gated list is not released. The Grok and OpenAI reviewers have not run because no approved model is named in `modelRoles`; the NVIDIA reviewer is parked. See the `C-5 readiness review` sections and the D7 re-run section at the end of this file.
+
 ## Amendment (2026-12-16): cited test path moved
 
 - The public contract tests cited in "Status in omp" (`crates/driver/tests/verification_policy.rs`) are now `crates/driver/tests/it/verification_policy.rs` on `origin/omp2` `8460d432b4`. The status label is unchanged.
@@ -403,3 +405,72 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 - **Effect.** D4, D5, D6 and D7 remain behind the Implementation gate. The C-5 gated list is not released by this review. Slices 3 to 5 remain released under the 2026-12-23 owner acceptance, as recorded above.
 
 
+
+## C-5 readiness review of D4 to D7, Anthropic route, 2026-12-23
+
+- **Route:** `anthropic/claude-fable-5-2` (approved as the `slow` role in `~/.omp/agent/config.yml`), agent `egm-implementation-readiness`, effort `med`, job `ReadinessAnthropicFable`. Brief `/tmp/round3/reviewer-brief-anthropic.md` (sha256 prefix `8cface511396`), the NVIDIA brief with one host route line added.
+- **Served identity:** not observed by the reviewer; the route is host-assigned. This is a Claude reviewer, so it is **not independent** of the four Claude reviews recorded above.
+- **Scope:** ADR lines 1 to 384 only. The reviewer states "Lines 385 to end: not seen." It read those lines through indexed search, not a sequential read, so its "absent" findings rest on targeted searches; it lists lines 251 to 252 as unread.
+
+| Item | Verdict | Blocking gaps | Buildable from text alone? |
+|---|---|---|---|
+| D4 | READY-AFTER-FIXES | 2 | no |
+| D5 | NOT-READY | 4 | no |
+| D6 | NOT-READY | 2 | no |
+| D7 | READY-AFTER-FIXES | 2 | no |
+
+- **Blocking gaps (reviewer's line citations):**
+  - D4, L27, L91, L267, L20: field types, wire form and parse rule are absent; the two field lists disagree.
+  - D5, L35, L248, L274, L282: `require_independent` cannot be satisfied; `unknown` is not stated to reject.
+  - D6, L31, L91, L281, L294: `EvidenceBundle` field types, artifact-collection contract and settle field names are absent; "judge's identity" is not observable.
+  - D7, L33: no extension manifest format and no merge rule for parallel reviewer verdicts. L286 says this review settles slices 2 to 5, which contradicts L301 and L306.
+- **Effect:** the C-5 gated list is **not released** by this review. Slices 3 to 5 remain under the 2026-12-23 owner acceptance, as recorded above.
+
+- **Other providers, same brief:**
+  - Grok (`xai-oauth`): **BLOCKED.** No `xai-oauth` model is in `modelRoles`; the config names them only as retry fallbacks and agent overrides. No substitution.
+  - OpenAI (`openai-codex`): **BLOCKED.** Same reason; `openai-codex` models appear only as fallbacks and agent overrides.
+  - NVIDIA (`nvidia/nvidia/nemotron-3-ultra-550b-a55b`): superseded by the owner on 2026-12-23; not launched.
+
+- **Grok and OpenAI, reason restated (2026-12-23):** not launched. The owner's brief says to report a provider blocked when its model is not approved in `modelRoles`. `xai-oauth/grok-4.7` appears only in the retry fallback chains (config.yml lines 147, 192). `openai-codex/gpt-6.1-terra` appears only as the `sdd-implementer` agent override (line 36). Neither is a role, and neither is in the operator-approved model list for the launcher's `model` field. Stored OAuth alone does not approve a route, so no substitute was run. Both reviews remain open until an owner-approved role names them.
+
+## C-5 readiness review of D4 to D7, Anthropic routes (rerun), 2026-12-23
+
+- **Labelled: Anthropic routes, NOT independent.** All three reviewers are Claude models, so they are not independent of each other or of the Claude reviews above. Put on Anthropic by owner steer while Grok and OpenAI are blocked and NVIDIA is parked. Served identity not observed; each route is host-assigned.
+- **Agent:** `egm-implementation-readiness`, effort requested `med`. One run's task header reported `:high` (see below).
+- **Runs:**
+  - `ReadinessAnthropicOpus`: `anthropic/claude-opus-5-5`, brief `/tmp/round3/reviewer-brief-anthropic-opus.md`.
+  - `ReadinessAnthropicSonnet`: `anthropic/claude-sonnet-5-5`, brief `/tmp/round3/reviewer-brief-anthropic-sonnet.md`.
+  - `ReadinessAnthropicFableRerun`: `anthropic/claude-fable-5-2`, second run on that route, brief `/tmp/round3/reviewer-brief-anthropic-fable2.md`. Its task header reported `anthropic/claude-fable-5-2:high`, not `med`.
+- **Briefs:** each differs from `/tmp/round3/reviewer-brief-anthropic.md` only in the route line (line 4). Each is 41 lines.
+- **Scope and exposures (reviewers' own statements):**
+  - Opus and Fable read ADR line 204, which is inside the allowed range and states the 2026-12-23 D4 to D7 reviews were NOT-READY. Both read it before writing their verdicts, so this exposure weakens independence.
+  - Sonnet did not read lines 1-17, 36-45, 53-88, 92-108, 150-213, 225-232 or 288-384 (headings only). Its absent-findings rest on less coverage.
+  - No run read ADR lines 385 to the end.
+
+| Run | D4 | D5 | D6 | D7 |
+|---|---|---|---|---|
+| Opus (claude-opus-5-5) | READY-AFTER-FIXES (3) | NOT-READY (4) | NOT-READY (2) | NOT-READY (2) |
+| Sonnet (claude-sonnet-5-5) | READY-AFTER-FIXES (2) | NOT-READY (3) | NOT-READY (2) | READY-AFTER-FIXES (2) |
+| Fable rerun (claude-fable-5-2) | NOT-READY (3) | NOT-READY (3) | NOT-READY (2) | NOT-READY (2) |
+
+- **Agreement:** all three runs say D5 and D6 are NOT-READY. They disagree on D4 (two READY-AFTER-FIXES, one NOT-READY) and on D7 (one READY-AFTER-FIXES, two NOT-READY).
+- **Effect:** no decision is taken from these runs. The C-5 gated list remains unreleased.
+- **Provenance:** the outputs were clipped in transit. The tables above were recovered from the indexed transcripts (sources sfqb for Opus, sfqc for Sonnet, sfqe for Fable). They are not verbatim.
+
+## Caveat: D7 quote in the reviewer briefs was damaged (2026-12-23 repair)
+
+- The brief `D7` quote was truncated in all five briefs (`/tmp/round3/reviewer-brief-anthropic.md` and its opus, sonnet and fable2 copies, and `/tmp/round3/reviewer-brief-nvidia.md`). The damaged block ended `...ships as a wo`, a literal `…` line, and `ntext digest.`.
+- Consequence for the runs above: the Anthropic runs (Opus, Sonnet and Fable rerun, and the earlier Anthropic run) reviewed D7 from ADR line 33, not from the brief text. Their D7 verdicts therefore rest on ADR line 33, which is the intended quote. The NVIDIA run also had the damaged brief, and it never ran.
+- Repair: the D7 block in each brief was replaced with the verbatim ADR line 33. The damaged originals are kept as `*.damaged` next to each brief. The runs above are not repeated.
+- Section placement: the rerun section starts at line 434, not 407. Line 407 is the earlier Anthropic-route section.
+
+## D7 re-run on the repaired brief, Anthropic route (Opus), 2026-12-23
+
+- **Labelled: Anthropic route, NOT independent.** Claude (Anthropic). Served identity not observed. Host route `anthropic/claude-opus-5-5`; effort requested `med`.
+- **Agent and brief:** `egm-implementation-readiness`, job `D7RerunOpus`. Brief `/tmp/round3/reviewer-brief-anthropic-d7rerun.md`: the repaired `reviewer-brief-anthropic.md` with only its route line changed to Opus.
+- **Verdict: D7 READY-AFTER-FIXES, 3 blocking gaps.**
+  1. The recipe has no data format. L33 and L251–254 never say what a recipe or persona file holds: reviewer list, routing, prompt fields, synthesizer input and output, stop rule.
+  2. Several reviewers, one verdict slot (L27 for D4, L31 for D6, L33 for D7). D4 defines one `Verdict` per judge, and the ADR does not say which reviewer is the judge that ADW settles. The phase result shape at `crates/driver/src/adw/mod.rs:52-54` fits a single judge.
+  3. The persona digest depends on an undefined context digest (L254, L274). D7 provenance cannot close until D6 defines that digest.
+- **Coverage:** the reviewer read ADR L19–34 and L244–292 and grepped headings within lines 1–384. It did not read all of 1–384 and saw nothing from line 385 to the end.
+- **Scope:** D7 only. The other items were not re-run here; their verdicts are in the sections above.
