@@ -160,6 +160,8 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 Status: Partially implemented.
 
+- **D4 type and parser (2026-12-24).** The owner released D4 from the C-5 gate on 2026-12-24 (instruction in session, relayed by the agent, not quoted). `Verdict`, `Decision`, `CriterionVerdict` and `parse_verdict` are in `crates/review/src/verdict.rs` (`Verdict` at `:25`, `VerdictParseError` at `:97`, `parse_verdict` at `:184`), with `From<&ReviewVerdict>`. The parser enforces D4-G1, D4-G2, D4-G10, R1 and R3. Its errors hold only host-chosen values and are at most 128 bytes, so no judge text reaches a diagnostic. The dead `VerdictDecision` and `Verdict` types were removed from `crates/driver/src/adw/production.rs` (D4-G5). Not done: the driver does not call the parser yet, and `phase_prompt` still asks for `ACCEPT` or `REJECT` (D4-G11 lands with the switch). Known limits: a repeated JSON key is last-wins, which the spec allows. A non-finite score rejects as not one JSON object. `From<&ReviewVerdict>` does not re-check its input. Tests: 11 in `verdict::tests`, including `unknown_verdict_fields_reject_without_raw_echo`. A fresh code review approved it with no blocking findings.
+
 - `ProductionAdwHost::model_phase_selector_for` in
   `crates/driver/src/adw/production.rs` already selects `@judge` for an implicit
   review model; an explicit operator model remains authoritative. This existing
@@ -497,6 +499,8 @@ This section was appended to this record on 2026-12-24. It does not edit earlier
 
 **Update 2026-12-24.** Text fixes 1 to 11 of the re-review, and the council rulings of 2026-12-24, were applied to this section in place. In this section `CR-D1` to `CR-D4` and `CR-R1` to `CR-R7` name those rulings, so they do not collide with D1 to D8. Each changed paragraph names its fix or ruling. The rulings are provisional, and the owner can overturn them. Nothing was built or tested. Code cites added by this update were read at `933ee80425`. Lines 494 and later moved with this update. A later section that cites such a line cites the file as it stood before the update. The ids (D5-G9 and so on) are the stable reference.
 
+**Update 2026-12-24, readiness findings.** Council rulings RF-1 to RF-9 and RF-11 to RF-13 were applied to this section in place. `RF-1` to `RF-13` name the 13 findings of "Readiness review of the text fixes (2026-12-24)". RF-10 is reserved for the owner and is not decided here. Each added or changed paragraph names its ruling, and a line after each added paragraph names the test the ruling gives. The rulings are provisional, and the owner can overturn them. Nothing was built or tested. The record of the rulings, with dissent, is "Council decisions of 2026-12-24 on the re-review findings" at the end of this file. Code cites in the RF text were checked against the files at `d5a9793da7`. Lines 494 and later moved again with this update.
+
 ### Method and limits
 
 One agent drafted the gap list and the closing text. The agent is a Claude model. It found 44 gaps: 26 read from recorded decisions and code, and 18 forks. The rerun gap lists were not in this record. Lines 450 to 454 hold counts only, so those gaps were derived and labelled `derived`.
@@ -545,22 +549,33 @@ context_digest = hex(sha256(json(("omp.adw.judge-context.v1", JudgeContext))))
 JudgeContext { assignment: Hash32, criteria: [{id, text}], evidence_digest: Str,
                persona: Option<Hash32>, system_prompt: Hash32,
                tools: [Str], reported: [Str],
-               reviewer_verdicts: [{id, decision}] }
+               reviewer_verdicts: [{id, decision, verdict: Option<Hash32>}] }
 ```
 
-`tools` and `reported` are sorted. `reviewer_verdicts` is empty except for the synthesizer, whose context includes each reviewer's decision (D7-G2). The system prompt and the tool roster are entries, so the digest covers D2's list (line 23) and the persona digest (line 256).
+`tools` and `reported` are sorted. `criteria` and `reviewer_verdicts` keep declaration order (RF-5). `reviewer_verdicts` is empty except for the synthesizer, whose context includes each reviewer's decision and the hash of its parsed verdict (D7-G2, RF-12). The system prompt and the tool roster are entries, so the digest covers D2's list (line 23) and the persona digest (line 256).
+
+**RF-12, reviewer verdicts are hashed (amends D6-G2 and D7-G1).** A `reviewer_verdicts` entry becomes `{id, decision, verdict: Option<Hash32>}`. `verdict` is the SHA-256 of the canonical bytes of the reviewer's parsed `Verdict`:
+
+```
+verdict = sha256(json(("omp.adw.reviewer-verdict.v1", Verdict)))
+```
+
+The host renders the synthesizer's input from that parsed value only, never from the raw answer. It marks each reviewer's feedback and evidence as untrusted reviewer output. A reviewer listed as `unparseable` has no `verdict` and passes no text: the synthesizer sees only its id and `unparseable`. `Verdict` gains `Serialize`. The derive is additive. The parser's input does not change.
+
+Test (RF-12): `context_digest_changes_when_reviewer_feedback_changes`. Two reviewer verdicts that differ only in `feedback` give different context digests. An unparseable reviewer adds no text to the synthesizer turn.
 
 **D6-G3.** A judge context is fresh when the host creates a new session, composes the turn only from the `JudgeContext` inputs, and records the context digest. No input is read from a producer session. Freshness is established by construction and pinned by acceptance test 2. The digest records it. A delegated judge stays `unknown` with reason `context-unverified`, because the host cannot see that executor's context. Cite: C-1 line 244 and test 2 (line 141).
 
-**D6-G4.** `EvidenceBundle` takes its fields from line 31 and its types from the driver (`crates/driver/src/verification/evidence.rs:105-148`). Two members required check ids, so `gate:<check id>` can resolve (D4-G8).
+**D6-G4.** `EvidenceBundle` takes its fields from line 31 and its types from the driver (`crates/driver/src/verification/evidence.rs:105-148`). Two members required check ids, so `gate:<check id>` can resolve (D4-G8). RF-11 (after D4-G8) adds `files`. RF-5 (after D6-G7) fixes `version` at `1`.
 
 ```rust
 pub struct EvidenceBundle {              // serde snake_case, deny_unknown_fields
     pub version: u32, pub phase: Str, pub attempt: u32,
     pub gate:      Option<GateSummary>,  // None: no policy in force
-    pub diff:      Option<BlobRef>,      // {hash, size}; None: no work tree
+    pub diff:      Option<BlobRef>,      // {hash, size}; None: no work tree, never a failed diff (RF-4)
     pub artifacts: Vec<ArtifactRef>,     // {name, hash, size}, sorted by name
     pub claim:     BlobRef,              // the executor's final answer bytes
+    pub files:     Vec<FileRef>,         // {path, hash, size}, sorted by path (RF-11)
 }
 pub struct GateSummary { pub verdict: GateVerdict, pub checks: Vec<GateCheck> }
 pub struct GateCheck   { pub id: Str, pub receipt: Hash32 } // checks sorted by id
@@ -574,20 +589,49 @@ pub struct GateCheck   { pub id: Str, pub receipt: Hash32 } // checks sorted by 
 
 **D6-G5.** The host collects the bundle after the phase ends. It takes the diff against `RunStart.workspace_head` (`crates/journal/src/runlog.rs:102-103`), the gate receipts from the evidence path (`evidence.rs:385-400`), and the executor's answer as the claim. One collector serves native and delegated executors. CI run ids stay with `ReportedCheck` (D6-G9). Two members dropped the hybrid promise. A later decision may add executor-supplied artifacts. This closure does not.
 
-**Fix 3, diff.** The diff is run-cumulative. It compares the work tree at collection with `RunStart.workspace_head`, which the host reads once at run start (`crates/app/src/adw_cmd.rs:165-167`, `:182`). The journal records no head for a phase or an attempt. The diff therefore covers every phase that ran before collection, and a prompt that shows it says so. The bytes are the UTF-8 text of one git-format patch from `omp_vcs::Repo::diff_text` (`crates/vcs/src/lib.rs:142`). The options are: `base` is `workspace_head`, no `head`, no path filter, the default three context lines, and `binary = true` (`crates/vcs/src/types.rs:151-165`). That call compares the base tree with the index and the work tree (`crates/vcs/src/git/diff.rs:334-361`). A binary change is in the bytes as a `GIT binary patch` block. `diff` is the `BlobRef` of those bytes, and it is `None` when `workspace_head` is absent. Three facts are missing and are listed under Still open: untracked files are not in that patch (`diff.rs:438`), a jj workspace refuses a base diff (`crates/vcs/src/lib.rs:256-264`), and no per-phase base exists.
+**Fix 3, diff.** The diff is run-cumulative. It compares the work tree at collection with `RunStart.workspace_head`, which the host reads once at run start (`crates/app/src/adw_cmd.rs:165-167`, `:182`). The journal records no head for a phase or an attempt. The diff therefore covers every phase that ran before collection, and a prompt that shows it says so. The bytes are the UTF-8 text of one git-format patch from `omp_vcs::Repo::diff_text` (`crates/vcs/src/lib.rs:142`). The options are: `base` is `workspace_head`, no `head`, no path filter, the default three context lines, and `binary = true` (`crates/vcs/src/types.rs:151-165`). That call compares the base tree with the index and the work tree (`crates/vcs/src/git/diff.rs:334-361`). A binary change is in the bytes as a `GIT binary patch` block. `diff` is the `BlobRef` of those bytes, and it is `None` when `workspace_head` is absent. RF-4 below rules on a failed diff and on untracked files.
+
+**RF-4, diff errors and untracked files (amends D6-G4, D6-G5 fix 3 and D6-G6).** The host builds a bundle for every producing phase. If the diff call fails, the bundle cannot be built. A jj workspace is one such case: `omp_vcs` refuses a base diff there (`crates/vcs/src/lib.rs:260-261`). `diff` is `None` only when `workspace_head` is absent. It is never `None` for a work tree whose diff failed. When the bundle cannot be built, a phase that needs a judge settles `Rejected` with reason `evidence-uncomputable` and detail `diff` (D6-G6). A phase that needs no judge settles as before, and its settle has no `evidence_digest`. Untracked files enter the bundle through `files` (RF-11). The host lists them with `Repo::status_porcelain` and `UntrackedMode::All` (`crates/vcs/src/lib.rs:134`, `crates/vcs/src/types.rs:169-183`). Ignored files are not listed. The `diff` bytes stay the tracked-file patch of D6-G5. The judge prompt names each untracked path. Still open: a base diff for jj, and a per-phase base.
+
+Tests (RF-4): `jj_workspace_rejects_judged_phase_as_evidence_uncomputable`; `untracked_file_enters_bundle_files_and_evidence_digest`.
 
 **Fix 4.** An explicit `Review` phase builds no bundle of its own, because its final answer is the verdict and not a claim. It judges the phases it consumes. That is the set from which Slice B item 3 (line 280) reads the producer selector: the Review's selected inputs (`crates/driver/src/adw/production.rs:380-383`), each at the version the Review consumed. For each one, the judged bundle is the bundle of the producer attempt that settled that version, and the judged gate summary is the `gate` in that bundle. With one consumed producer, the `evidence_digest` in the Review's `JudgeContext` and on the Review's settle is that bundle's digest. This adds one case to D6-G11: a `Review` settle carries the digest it judged. A consumed producer whose settle has no `evidence_digest` leaves the digest uncomputable, and D6-G6 rejects. The Review's own required gates still run first (Slice A, line 275, and D7-G4). Open: `JudgeContext` holds one `evidence_digest`, and no code or decision says how the bundles of several consumed producers combine. The code combines only their independence findings, by the worst one (`production.rs:372-417`).
 
-**D6-G6.** If the host cannot build the bundle or a digest for a phase that needs a judge, the phase settles `Rejected` with a fixed reason. No judge turn runs. Cite: Slice A, lines 140 and 275. An absent field means not applicable. It is never a placeholder (line 278).
+**D6-G6.** If the host cannot build the bundle or a digest for a phase that needs a judge, the phase settles `Rejected` with reason `evidence-uncomputable` (RF-4, RF-5). No judge turn runs. Cite: Slice A, lines 140 and 275. An absent field means not applicable. It is never a placeholder (line 278).
 
 **D6-G7.** D6 governs the settle fields. ADR 0051 D3 names only the evidence digest and defers to this record. The fields below are additive on `adw.phase.settle@1`, optional, and skipped when absent. An older settle still replays. Cite: line 283. Because D5-G9 is B, `judge` is written on the producing phase's settle when that phase had a judge turn. `JudgeRecord` holds the judge of record only: the built-in judge, or a recipe's synthesizer (D7-G2, fix 11).
 
 ```rust
 pub evidence_digest: Option<Str>,         // 64 lowercase hex
-pub judge:           Option<JudgeRecord>, // absent when no judge verdict was read
-pub basis:           Option<Str>,         // "gate", "judge", or "claim"; D5-G2
+pub judge:           Option<JudgeRecord>, // absent when no judge turn ran (RF-3)
+pub basis:           Option<Str>,         // "gate", "judge", or "claim"; Accepted only (D5-G2, RF-6)
+pub reason:          Option<Str>,         // host rejection code; absent otherwise (RF-5)
 pub struct JudgeRecord { pub executor: Str, pub route: Option<Str>, pub context_digest: Str }
 ```
+
+**RF-5, fixed values.**
+
+- `PhaseSettle` and `PhaseResult` gain `reason: Option<Str>`. It is additive and skipped when absent (line 283). The host sets it on every rejection it writes itself. A judge's own `reject` or `needs_human` leaves it absent. Gate rejections keep the verification report feedback (`production.rs:787-791`) and leave it absent.
+- Settle reason codes:
+
+| Code | Rule | `feedback` holds |
+|---|---|---|
+| `evidence-uncomputable` | D6-G6, RF-4 | `bundle`, `diff`, `evidence-digest` or `context-digest` |
+| `unverified` | D5-G8, RF-6 | empty |
+| `independence-required` | D5-G6, D5-G7 | `unavailable`, `false`, `unknown` or `absent` |
+| `verdict-unparseable` | D4-G2 | the failed rule name |
+| `accept-not-counted` | RF-2 | the criterion diagnostic |
+| `reviewer-floor` | RF-9 | the blocking reviewer ids and decisions |
+| `judge-excluded` | RF-13 | empty |
+
+- Run-level reasons, not settle reasons: `unverified-input: <phase>` (RF-6) and `recipe-invalid: <rule>` (RF-8).
+- D4-G2 rule names: `not-one-object`, `missing-field`, `wrong-type`, `unknown-decision`, `empty-feedback`, `score-out-of-range`, `empty-criterion-id`, `duplicate-criterion-id`, `unknown-key`. The parser's typed error has one variant per rule. The host maps the variant to the name. The parser's input does not change.
+- `EvidenceBundle.version` is `1`. The `files` list of RF-11 is part of version 1. A bundle with another version does not parse.
+- `JudgeContext.criteria` is in the order of the phase's `criteria` list. Ids are unique (D5-G1).
+- `JudgeContext.reviewer_verdicts` is in the order of the recipe's `reviewer` list, not in completion order.
+- A reviewer whose answer is missing or fails D4-G2 is listed with `decision = "unparseable"`. The other decision strings are `accept`, `reject` and `needs_human` (D4-G1).
+
+RF-5 amends D6-G1, D6-G2, D6-G4, D6-G6, D6-G7, D4-G2 and D7-G2. Tests (RF-5): `host_rejection_reasons_use_fixed_codes_in_reason_field`; `judge_context_orders_criteria_and_reviewers_by_declaration`; `unparseable_reviewer_listed_as_unparseable`; `evidence_bundle_and_judge_context_digest_golden_vectors`. The last one also closes the non-blocking "D6 digest golden vectors" item of the readiness review.
 
 **D6-G8.** The judge's identity is the executor that ran the judge turn (`native` or a delegated executor id) and the dispatched route (`provider/model`). It is labelled dispatched. The served model is not recorded until the host has an input for it. Cite: O2a line 52 and Slice B items 1 and 4 (lines 278, 281). A delegated judge has no route, so `route` is absent.
 
@@ -595,7 +639,11 @@ pub struct JudgeRecord { pub executor: Str, pub route: Option<Str>, pub context_
 
 **D6-G10.** The claim is hashed into the bundle and never shown to the judge. The judge prompt names consumed phases and versions only. This holds for the implicit judge turn and for every recipe reviewer. Cite: D2 line 23.
 
-**D6-G11.** `judge` is present when a judge verdict was read. Under D5-G9 that phase may be a `Review` phase or a producing phase that declared criteria. `judge` is absent for a `Code` phase, a claim-accepted phase with no criteria, and a gate-only rejection. `evidence_digest` is present whenever the host built a bundle. Acceptance test 5 applies to settles that have a judge. Line 279 is read as this rule. A producing phase keeps the judge fields absent only when no judge verdict was read.
+**D6-G11.** `judge` is present when a judge turn ran (RF-3). Under D5-G9 that phase may be a `Review` phase or a producing phase that declared criteria. `evidence_digest` is present whenever the host built a bundle. Acceptance test 5 applies to settles that have a judge. Line 279 is read as this rule. A producing phase keeps the judge fields absent only when no judge turn ran (RF-3).
+
+**RF-3 (amends D6-G11 and the D6-G7 comment).** The sentence "`judge` is absent for a `Code` phase, a claim-accepted phase with no criteria, and a gate-only rejection" is replaced. `judge` is present when a judge turn ran, including when its answer did not parse. It is absent when no judge turn ran: a producing phase with no criteria, a phase accepted on an honored claim, a phase rejected by a gate before the turn (D7-G4), a phase rejected because the bundle or a digest could not be computed (D6-G6), and a phase whose judge was excluded (RF-13). The phase kind does not decide it. A `Code` phase that declares criteria gets a judge turn (D5-G9) and its settle carries `judge`. When the answer did not parse, `criteria`, `confidence` and `probability` are absent (D4-G9).
+
+Test (RF-3): `code_phase_with_criteria_records_judge_on_settle`, with a second case where the judge answer is unparseable and `judge` is still present.
 
 **D6-G12.** The stale cites and the Slice B landing are listed under Cite corrections. The legacy `independent` field is still always `None`.
 
@@ -612,7 +660,7 @@ require_independent = true
 criteria = [{ id = "c1", text = "Every new public item has a doc comment." }]
 ```
 
-**D5-G2.** An input is verified when its producer settled `Accepted` with `basis` `gate` or `judge`. `claim` is not verified. `basis` is recorded on the producer's settle, which is where a judge Accept lands under D5-G9. The key is `verified_inputs = true` in `[phase.acceptance]`. It covers every input of the phase. It cannot be named `requires`, because that key is the posture requirement (`crates/driver/src/adw/definition.rs:401-402`). One member added a limit: `basis` is `gate` only when at least one admitted required check passed. A policy that passes with no check does not verify an input.
+**D5-G2.** An input is verified when its producer settled `Accepted` with `basis` `gate` or `judge`. `claim` is not verified. `basis` is recorded on the producer's settle, which is where a judge Accept lands under D5-G9. The key is `verified_inputs = true` in `[phase.acceptance]`. It covers every input of the phase. It cannot be named `requires`, because that key is the posture requirement (`crates/driver/src/adw/definition.rs:401-402`). One member added a limit: `basis` is `gate` only when at least one admitted required check passed. A policy that passes with no check does not verify an input. RF-6 (after D5-G8) fixes the `basis` order and what the host does with an unverified input.
 
 **D5-G3.** The OD-2 store is its own table, `[[adw_claim_approval]]`, in the operator grant file `<data>/ext/grants.toml` (`crates/ext/src/trust.rs:40-43`). It is never an extension grant (CR-D2). It reuses that file's loader and lock (`GrantsFile::read`, `trust.rs:496`, and the locked read-modify-write, `trust.rs:574-579`). It does not take the file's location as proof of trust. The writer is a new `omp adw approve <workflow>` (CR-R4: KEEP). That command is the approval path line 267 names. The approver is the operator (line 230).
 
@@ -631,6 +679,8 @@ Rules for the table (CR-D2, fix 5):
 - `approver` is the authenticated operator principal. A caller-supplied string does not count. The grant file's existing `granted_by` is a channel, not a person (`crates/ext/src/workspace_trust.rs:66-75`). No text defines how the principal is authenticated. That is open, and the approval writer waits on it (Order of work).
 - The canonical store path and its existing ancestors must be outside the workspace and every project-writable path. Symlinks are resolved first, and a configured data root counts (`OMP_DATA_DIR`, `crates/core/src/dirs.rs:244-248`). The check runs when the store is written and when it is read. A store inside the workspace is rejected, not moved.
 
+**RF-10, reserved for the owner.** The council did not decide finding 10, that the approval store is forgeable. D5-G3 above is unchanged. Until the owner answers RF-10, an OD-2 approval is not honored. A phase that relies on `accept_on_claim` then has no honored claim, and D5-G8 governs it. This hold is not an answer to RF-10. It is not a council ruling, and it does not choose among the RF-10 options. It was written on the instruction for this update. Its reason is finding 10: a producer that runs as the operator's OS user can write the approval table, and `approver` is a plain string. The owner's question and options A to D are in "Council decisions of 2026-12-24 on the re-review findings" at the end of this file.
+
 **D5-G4.** The definition digest is `WorkflowDefinition::digest()`, the SHA-256 of the workflow file text as bare hex (`definition.rs:227`, fix 5), journalled as `RunStart.workflow_digest`. The host loads the definition once, before the first dispatch, and a resume refuses a changed definition before any phase runs. Any edit voids the approval. Scope in O1 option B is the tuple of canonical workspace root, workflow name, and definition digest. Persona and recipe files are outside this digest. Cite: `definition.rs:98-102` and `resume.rs:167`.
 
 **D5-G5.** `accept_on_claim` is a per-phase key in `.omp/workflows/<name>.toml`. "The workflow says so" (D5) and "the project file may declare it" (OD-2) both mean that key. One approval covers every such phase in that file, and no other revision of it. An honored claim accepts a phase only when that phase declares no criteria and no required gates (D5-G8, CR-D3). Cite: `definition.rs:37-40` and line 221.
@@ -641,13 +691,31 @@ Rules for the table (CR-D2, fix 5):
 
 **D5-G8.** Line 29 is read as follows. A producing phase with no criteria, no passing gate, and no honored `accept_on_claim` settles `Rejected`. `Unverified` is the reason, not a state. No `SettleStatus` variant is added. A judge Accept on the phase's declared criteria counts as verification. Two members required both sentences. Cite for the rejection: O1 line 48 and test 6 (line 145).
 
+**RF-6, `basis` and unverified inputs (amends D5-G2, D5-G8 and D6-G7).** `basis` is written only on an `Accepted` settle. It is the first of these that applies:
+
+1. `judge`: a judge `accept` counted (D4-G6, RF-9).
+2. `gate`: the mandatory gates passed (D5-G10), and at least one admitted required check passed.
+3. `claim`: an honored `accept_on_claim` (CR-D3).
+
+In D5-G8, a passing gate is item 2. A policy that passes with no admitted check is not a passing gate. A producing phase with no criteria, no honored claim, and only such a policy settles `Rejected` with reason `unverified`.
+
+An input is unverified when its producer's settle has `basis` `claim` or has no `basis`. A settle written before `basis` existed has none. Before the host dispatches a phase with `verified_inputs = true`, it checks every selected input. If one is unverified, the host dispatches nothing for that phase. It halts the run with reason `unverified-input: <producer phase>`, on the halt path the engine uses when no phase can proceed (`crates/driver/src/adw/mod.rs:555-560`). The phase gets no settle and spends no attempt.
+
+Tests (RF-6): `basis_precedence_is_judge_then_gate_then_claim`; `zero_check_policy_is_not_a_passing_gate`; `verified_inputs_halts_before_dispatch_on_unverified_input`. The last one also closes the non-blocking D5-G2 test item of the readiness review.
+
 **CR-D3, an honored claim.** A producing phase is accepted on its completion claim only when it declares no criteria and no required gates, the workflow sets `accept_on_claim`, and OD-2 honors it (D5-G3). The settle's `basis` is then `claim`. When the phase declares criteria, the judge decides, and its rejection stands even when the claim is honored. Both are recorded: the claim as `claim` in the bundle (D6-G4), and the rejection as `verdict` and `feedback` on the settle. When the phase declares required gates and no criteria, the gates decide (D5-G10). Mandatory gates run before judgment and are never waived (line 230). Open, from the ruling: line 221 says an approved claim is honored, and letting it beat declared criteria needs a new owner decision.
 
 **Fix 7, test 6.** Acceptance test 6 (line 145) names only the gate and the claim. It predates D5-G9. It is read with D5-G9 and D5-G2: a producing phase with no passing gate, no judge Accept on its declared criteria, and no honored `accept_on_claim` is rejected, and a rejected phase satisfies no dependency. A phase accepted with `basis` `gate` or `judge` satisfies a dependency that requires verified input. A phase accepted with `basis` `claim` does not. Line 145 is not edited. The test is written to this reading.
 
-**D5-G9.** The host dispatches a judge turn after a producing phase that declares criteria, inside the same attempt, in a new session. It dispatches that turn when the required gates passed, or when no policy is in force and the phase declares no `required_gates` (D5-G10, fix 6). The judge is the built-in structured judge, or the recipe that `[phase.acceptance].recipe` names (CR-D4, D7-G1), so a phase with criteria is always judged. The phase's settle carries the producer's outcome and the judge's verdict. When criteria exist, `accept_on_claim` does not skip this turn and does not override its rejection (CR-R2: REVISE, and CR-D3). With no criteria there is no judge turn, and D5-G8 governs. The host enforces D8: it does not reuse the producer's session, and it does not assign as the judge the producer's delegated executor or the delegated executor of a dependency. An explicit `Review` phase stays valid. It settles its own verdict. It does not stand in for this turn. Vote: 2 to 1.
+**D5-G9.** The host dispatches a judge turn after a producing phase that declares criteria, inside the same attempt, in a new session. It dispatches that turn when the required gates passed, or when no policy is in force and the phase declares no `required_gates` (D5-G10, fix 6). The judge is the built-in structured judge, or the recipe that `[phase.acceptance].recipe` names (CR-D4, D7-G1), so a phase with criteria is always judged. The phase's settle carries the producer's outcome and the judge's verdict. When criteria exist, `accept_on_claim` does not skip this turn and does not override its rejection (CR-R2: REVISE, and CR-D3). With no criteria there is no judge turn, and D5-G8 governs. The host enforces D8: it does not reuse the producer's session, and it does not assign as the judge the producer's delegated executor or the delegated executor of a dependency. RF-13 (after CR-D1) fixes the exclusion key, the input closure and the rejection. An explicit `Review` phase stays valid. It settles its own verdict. It does not stand in for this turn. Vote: 2 to 1.
 
-**CR-D1, `native` judging `native`.** A `native` judge may judge a `native` producer. `native` names an executor kind, not an independent actor. The judge runs as its own invocation, in a new session with no producer conversation, with read-only authority. D8 stays in force: the producer's executor and the dependency executors stay excluded, and a new session does not admit an excluded executor. Acceptance test 10 (line 149) is read with this rule: for the kind `native`, the test passes when the judge's invocation and session are not the producer's. The ruling's reason covers a `native` dependency executor in the same way, though the ruling does not name that case. Model independence is checked on its own under C-1: an unknown or same-model result counts under OD-3 unless the phase set `require_independent`.
+**CR-D1, `native` judging `native`.** A `native` judge may judge a `native` producer. `native` names an executor kind, not an independent actor. The judge runs as its own invocation, in a new session with no producer conversation, with read-only authority. D8 stays in force: the producer's executor and the delegated executors of dependencies stay excluded (RF-13 wording; the ruling said "the dependency executors"), and a new session does not admit an excluded executor. Acceptance test 10 (line 149) is read with this rule: for the kind `native`, the test passes when the judge's invocation and session are not the producer's. RF-13 below names the `native` dependency case. Model independence is checked on its own under C-1: an unknown or same-model result counts under OD-3 unless the phase set `require_independent`.
+
+**RF-13, the D8 exclusion key (amends D8 and CR-D1).** D8 compares executor identities. A delegated executor's identity is its executor id. A `native` executor's identity is its session. The model route is not part of the key: a shared route is an independence finding under C-1 and OD-3, not an exclusion. For a judged phase, the excluded set is its producer and the assigned executor of every phase in its input closure: its selected inputs, their inputs, and so on. A delegated judge whose id is in the set is excluded. A `native` judge is excluded only when its session is in the set. A new session never is. So a `native` judge may judge work whose producer or dependency ran `native`, in a new session. CR-D1 now names the dependency case. The host checks before dispatch. It does not replace an excluded judge with another executor. The phase settles `Rejected` with reason `judge-excluded`. The rule applies to the implicit judge turn, to each recipe participant (D7-G8), and to an explicit `Review` phase. Acceptance test 10 (line 149) is read with this rule and covers the dependency case. In CR-D1 and council D1, "the dependency executors" reads "the delegated executors of dependencies" (D5-G9).
+
+D8 itself (line 35) is not edited. It is read with this rule.
+
+Test (RF-13): `d8_exclusion_keys_on_delegated_id_and_native_session`. A delegated judge equal to a transitive dependency's executor rejects with `judge-excluded`. A `native` judge in a new session judges a `native` producer with a `native` dependency. The same route as the producer is admitted and recorded as not independent.
 
 **CR-D4, judge route.** The judge's route is the first of these that is set: the authoritative `--model`, the recipe participant's `route`, `@judge`, `@slow`. The built-in judge has no recipe route. The independence policy applies to every participant (D7-G8).
 
@@ -659,7 +727,7 @@ Rules for the table (CR-D2, fix 5):
 
 **D4-G1.** `decision` is `accept`, `reject`, or `needs_human`. The key `feedback` is required on every decision, and its value is a string (fix 8). It may be empty only when the decision is `accept`. On a non-accept it is the next attempt's correction. `needs_human` settles as a rejection until a Run state exists. Its settle string is `needs-human`. The wire form is one JSON object, validated field by field, as `parse_review_verdict` does. Cite: D1 line 20 and C-5 line 266. The field set is D4-G3.
 
-**D4-G2.** An answer is unparseable, and rejects, when it is not exactly one JSON object, a required field is missing or has the wrong type, `decision` is not one of the three values, `feedback` is empty on a non-accept, `confidence` or `probability` is outside 0 to 1 or non-finite, a criterion id is empty or repeated, or the object or a criterion entry has a key that D4-G3 does not list (CR-R3: REVERSED). The rejection feedback is a bounded diagnostic that the host writes. It names the failed rule. It does not echo the raw answer, which is untrusted judge output (line 265). The size bound and the fields of the diagnostic are open (CR-R3). Cite: line 27 and test 4 (line 143).
+**D4-G2.** An answer is unparseable, and rejects, when it is not exactly one JSON object, a required field is missing or has the wrong type, `decision` is not one of the three values, `feedback` is empty on a non-accept, `confidence` or `probability` is outside 0 to 1 or non-finite, a criterion id is empty or repeated, or the object or a criterion entry has a key that D4-G3 does not list (CR-R3: REVERSED). The rejection feedback is a bounded diagnostic that the host writes. It names the failed rule. It does not echo the raw answer, which is untrusted judge output (line 265). The size bound and the fields of the diagnostic are open (CR-R3). RF-5 (after D6-G7) names the nine rules and the settle reason `verdict-unparseable`. Cite: line 27 and test 4 (line 143).
 
 **D4-G3.** `Verdict` is a new flat type in `omp-review`. `ReviewVerdict` is unchanged. A conversion maps `correct` to `accept` and any other value to `reject`, and maps `explanation` to `feedback`. Line 269 is read as that conversion, not as new fields on `ReviewVerdict`. The C-1 record is not in this wire form (D4-G7).
 
@@ -673,7 +741,8 @@ Rules for the table (CR-D2, fix 5):
 **Fix 8.** The Rust form follows. `decision`, `feedback` and `criteria` are required keys. `confidence` and `probability` are optional: an absent key and `null` both give `None`, so the `"probability":null` above is valid. In a criterion entry, `id`, `met` and `evidence` are all required. No other key is allowed at either level (CR-R3). The conversion from `ReviewVerdict` gives an empty `criteria`, carries `confidence` over, and leaves `probability` as `None`.
 
 ```rust
-// omp-review; derives Clone, Debug, PartialEq, as ReviewVerdict does (lib.rs:107)
+// omp-review; derives Clone, Debug, PartialEq, as ReviewVerdict does (lib.rs:107);
+// RF-12 adds Serialize
 pub struct Verdict {
     pub decision:    Decision,              // "accept" | "reject" | "needs_human"
     pub feedback:    Str,                   // empty only on accept (D4-G1)
@@ -689,18 +758,43 @@ pub struct CriterionVerdict { pub id: Str, pub met: bool, pub evidence: Vec<Str>
 
 **D4-G5.** The dead `VerdictDecision` and `Verdict` (`production.rs:976-999`) are removed in the D4 slice. They are not the D4 type: they have no criteria, and `independent: bool` can hold `true`, which Slice B forbids. Cite: line 278. The line 171 cite `production.rs:880-889` is now `phase_prompt`.
 
-**D4-G6.** The host counts an `accept` only when every declared criterion id appears once, with `met: true` and non-empty evidence, and every evidence reference resolves. An unknown id rejects. A phase that declares no criteria accepts with an empty list. Gates still come first (line 20). Cite: line 27.
+**D4-G6.** The host counts an `accept` only when every declared criterion id appears once, with `met: true` and non-empty evidence, and every evidence reference resolves. An unknown id rejects. A phase that declares no criteria accepts with an empty list. Gates still come first (line 20). Cite: line 27. RF-1 (after D4-G8) defines a satisfied criterion. RF-2 below defines the settle when this check fails.
+
+**RF-2, host refusal of an accept (amends D4-G6 and D4-G9).** When the judge returns `accept` and the D4-G6 check fails, the phase settles `Rejected`. The settle `verdict` is `reject`. `verdict` holds the decision the host settled, as the gate path writes it today (`production.rs:793-795`). The settle `reason` is `accept-not-counted` (RF-5). The judge's answer stays on the settle: `criteria` keeps its `met` values (RF-1), and the judge record and scores are written (D6-G7, D4-G9). The `feedback` is written by the host. It lists each declared criterion id that failed, with one cause: `missing`, `unmet`, `no-evidence` or `unresolved`. It gives the number of unknown ids and does not echo them. It does not echo the judge's feedback or any evidence string. Its size bound is the CR-R3 bound. This `feedback` is the next attempt's correction (D4-G1).
+
+Test (RF-2): `host_refuses_accept_with_unsatisfied_criteria_and_writes_diagnostic`. It has cases for a missing id, `met: false`, empty evidence, an unresolved reference and an unknown id. Each settles `Rejected`, with `verdict` `reject`, `reason` `accept-not-counted`, and a feedback that contains no judge text.
 
 **D4-G7.** The judge does not report its own independence. The host computes the C-1 record and stores it beside the verdict, on the phase result and on the settle entry. Line 269 is read as that settled record, not as a field the judge emits. This section amends that reading of line 269. One member required the amendment. The field set stays Slice B's until a canonical taxonomy serialization exists. The line 245 fields return then. Cite: D2 line 23 and lines 278, 279, and 286. This reading rests on the provisional Slice B amendment (line 277).
 
-**D4-G8.** `evidence` is a list of references into the bundle. The host resolves each one. An unresolved reference makes the criterion unmet. Two members required the check ids in D6-G4, and a rule for `file:`.
+**D4-G8.** `evidence` is a list of references into the bundle. The host resolves each one. An unresolved reference makes the criterion not satisfied (RF-1). Two members required the check ids in D6-G4, and a rule for `file:`.
 
 - `gate:<check id>` resolves against `GateSummary.checks`. Only a check with a receipt is listed (D6-G4, fix 2).
 - `artifact:<name>` resolves against `artifacts`. That list is empty until the artifact-collection contract exists, so this form does not resolve yet (D6-G4, fix 3).
 - `diff` resolves when `diff` is present.
-- `file:<path>:<line>` resolves against the work tree and is bound to a captured digest (CR-R6: REVISE). The council left two wordings. This text takes the second: resolve against the live tree and bind the digest. The host canonicalizes the path, with symlinks resolved, and the result must be inside the canonical workspace root. The host reads the file once, checks that the line is in range, and captures the SHA-256 of the bytes it read. The settle stores the reference with that digest (D4-G9). Any later check of the reference compares the file with that digest, and a mismatch does not resolve. The first wording, resolution against captured artifacts, was not taken: `artifacts` is empty (fix 3), and the only source capture runs inside the gate runner (`crates/driver/src/verification/runner.rs:412`), so a phase with no policy has no captured file. The digest is on the settle and not in the evidence digest, because the judge picks the reference after the bundle is hashed. A reference that does not resolve is unmet.
+- `file:<path>:<line>` resolves against the `files` list of the bundle (RF-11, which refines CR-R6: REVISE). RF-11 below gives the rule. It replaces the earlier rule of this bullet, which resolved against the live tree, took the digest at resolution, and kept it out of the evidence digest. The settle stores the reference with the matched digest (D4-G9). A reference that does not resolve leaves the criterion not satisfied (RF-1).
 
-**D4-G9.** The settle entry embeds `criteria`. It does not repeat the decision (fix 9): the existing `verdict: Option<Str>` is the decision string (`crates/journal/src/runlog.rs:242-246`) and stays the only one. `confidence` and `probability` are integers per thousand, so `PhaseSettle` and `PhaseResult` keep `Eq`. The fields are additive and skipped when absent (line 283). Cite: line 39. The shape:
+**RF-1, `met` source (amends D4-G8 and D4-G9).** The `met` stored on the settle is the value the judge returned. The host does not change it. The host records its own result for each reference. `EvidenceRef` gains `resolved: bool`. A criterion is satisfied when `met` is true, `evidence` is not empty, and every reference has `resolved: true`. In D4-G8, "makes the criterion unmet" reads "makes the criterion not satisfied". D4-G6 counts satisfied criteria. The parser does not resolve references. The host resolves them after the parse.
+
+```rust
+pub struct EvidenceRef { pub reference: Str, pub resolved: bool, pub digest: Option<Str> }
+// digest: a `file:` reference that resolved (RF-11); absent otherwise
+```
+
+Test (RF-1): `criterion_record_keeps_judge_met_and_host_resolution`. A judge returns `met: true` with one unresolved reference. The settle stores `met: true` and `resolved: false`, and the accept does not count.
+
+**RF-11, `file:` binds to the bundle (amends D4-G8 and D6-G4; refines CR-R6).** The host captures file digests when it builds the bundle, not when it resolves a reference. `EvidenceBundle` gains one member:
+
+```rust
+pub files: Vec<FileRef>, // {path, hash, size}, sorted by path
+```
+
+`files` lists every path that the diff adds or changes, and every untracked file that is not ignored (RF-4). A path is relative to the workspace root and uses `/`. A deleted path is not listed. `hash` is the SHA-256 of the bytes the host read at collection. `files` is inside the evidence digest. A `file:<path>:<line>` reference resolves only when all of these hold: the canonical path is inside the canonical workspace root; it equals the `path` of a `files` entry; the file's bytes now have that entry's `hash`; and the line is in range. Every other `file:` reference does not resolve, including a file the diff does not touch. `EvidenceRef.digest` copies the matched `hash`. This replaces the D4-G8 rule that the digest is taken at resolution and kept out of the evidence digest. Residual risk: a write and its revert, both between collection and resolution, are not detected. Only producer write isolation closes that (RF-10).
+
+RF-11 does not say where `files` sits among the bundle's fields, and field order is part of the canonical bytes (D6-G1). The D6-G4 block puts it last. The golden vector of RF-5 pins the order.
+
+Test (RF-11): `file_reference_resolves_only_against_bundle_files`. A changed file resolves. A file edited after collection does not. An unchanged file does not. A symlink out of the root does not. An untracked file resolves.
+
+**D4-G9.** The settle entry embeds `criteria`. It does not repeat the decision (fix 9): the existing `verdict: Option<Str>` is the decision string (`crates/journal/src/runlog.rs:242-246`) and stays the only one. It holds the decision the host settled (RF-2). `confidence` and `probability` are integers per thousand, so `PhaseSettle` and `PhaseResult` keep `Eq`. The fields are additive and skipped when absent (line 283). Cite: line 39. The shape:
 
 ```rust
 // additive on PhaseSettle (runlog.rs:232-256), beside the D6-G7 fields; each is
@@ -709,10 +803,11 @@ pub criteria:    Option<Vec<CriterionRecord>>, // absent when no verdict was par
 pub confidence:  Option<u16>,                  // per thousand, 0 to 1000
 pub probability: Option<u16>,                  // per thousand, 0 to 1000
 pub struct CriterionRecord { pub id: Str, pub met: bool, pub evidence: Vec<EvidenceRef> }
-pub struct EvidenceRef { pub reference: Str, pub digest: Option<Str> } // digest: `file:` only (D4-G8)
+pub struct EvidenceRef { pub reference: Str, pub resolved: bool, pub digest: Option<Str> } // RF-1
+// digest: a `file:` reference that resolved (RF-11); absent otherwise
 ```
 
-`met` is the value the judge returned. A score is the value times 1000, rounded to the nearest integer. `PhaseResult` (`crates/driver/src/adw/mod.rs:43-58`) gains the same three fields.
+`met` is the value the judge returned (RF-1). A score is the value times 1000, rounded to the nearest integer. `PhaseResult` (`crates/driver/src/adw/mod.rs:43-58`) gains the same three fields. Both also gain `reason` (RF-5).
 
 **D4-G10.** `confidence` and `probability` are optional, finite, and within 0 to 1. Neither changes acceptance. `decision` alone governs. Core defines no threshold. An adapter that turns a score into a decision does so before it returns the `Verdict`. Cite: line 74 and line 269.
 
@@ -720,7 +815,7 @@ pub struct EvidenceRef { pub reference: Str, pub digest: Option<Str> } // digest
 
 ### D7
 
-**D7-G1.** A recipe is a file the host expands into one judge step of a phase attempt. The step is several sessions, one for each reviewer and one for the synthesizer, and it settles once (fix 11). The council table and D5-G9 call this step the judge turn. A phase names a recipe with the optional key `[phase.acceptance].recipe` (CR-D4). Without the key, the step is one built-in structured judge. One member required that this step also be the D5-G9 judge turn. The same file may be named by an explicit `Review` phase. Each reviewer returns a `Verdict`. The synthesizer receives the criteria and those verdicts, not transcripts. Paths have one explicit base, the recipes root of D7-G9 (CR-R7: REVISE). The `recipe` key and every `persona` path are relative to that root. After canonicalization, with symlinks resolved, each path must still be inside the root, or the load rejects. The council required one base and did not name it. This text names the recipes root, because D7-G9 loads from no other. `route` is optional. An omitted route follows the CR-D4 order (D5-G9).
+**D7-G1.** A recipe is a file the host expands into one judge step of a phase attempt. The step is several sessions, one for each reviewer and one for the synthesizer, and it settles once (fix 11). The council table and D5-G9 call this step the judge turn. A phase names a recipe with the optional key `[phase.acceptance].recipe` (CR-D4). Without the key, the step is one built-in structured judge. One member required that this step also be the D5-G9 judge turn. The same file may be named by an explicit `Review` phase. Each reviewer returns a `Verdict`. The synthesizer receives the criteria and those verdicts, not transcripts. The host renders them from the parsed values only and marks them untrusted (RF-12). Paths have one explicit base, the recipes root of D7-G9 (CR-R7: REVISE). The `recipe` key holds a recipe name, not a path (RF-8). Every `persona` path is relative to the root the recipe was read from (RF-7). After canonicalization, with symlinks resolved, each path must still be inside the root, or the load rejects. The council required one base and did not name it. This text names the recipes root. With RF-7 that is the root the recipe was read from. `route` is optional. An omitted route follows the CR-D4 order (D5-G9).
 
 ```toml
 name = "review-loop"
@@ -729,7 +824,24 @@ reviewer = [{ id = "criteria", persona = "personas/criteria.md", route = "@judge
 synthesizer = { persona = "personas/synthesizer.md" }
 ```
 
-**D7-G2.** The synthesizer is the judge of record. ADW settles its `Verdict`. The reviewers' verdicts are inputs in its context digest. The host applies a floor: the synthesizer cannot accept when any reviewer rejected or was unparseable. One judge of record keeps D6's identity, route, and digests on one settle, including the producing phase's settle. Fix 11: `JudgeRecord` holds the synthesizer's executor, route and context digest. Of the reviewers it holds only their decisions, inside that digest. Where each reviewer's executor and route are recorded is open.
+**RF-8, recipe file rules (amends D7-G1).** A recipe file is TOML. An unknown key rejects at every level, as in CR-R3.
+
+- `name`: required. It matches `[a-z0-9-]+` and equals the file name without `.toml`.
+- `version`: required integer. It must be `1`.
+- `reviewer`: required list with at least one entry. Each entry has `id` (required, matches `[a-z0-9-]+`, unique in the file), `persona` (required, a relative path) and `route` (optional).
+- `synthesizer`: required table. `persona` and `route` are optional. With no `persona`, the synthesizer gets the built-in judge instruction, and its `JudgeContext.persona` is absent. The shipped recipe sets no synthesizer persona, so the shipped set stays three personas (D7-G7).
+- `[phase.acceptance].recipe` holds a recipe name, not a path. It matches `[a-z0-9-]+`. The host reads `<root>/<name>.toml` from the RF-7 roots. A phase other than `Review` that names a recipe and declares no criteria fails to load, because it has no judge turn (D5-G9).
+- The host loads every named recipe and every persona when the definition loads, before the first dispatch, on start and on resume. This is the D5-G11 point. A failure fails the run before any dispatch, with reason `recipe-invalid: <rule>`. The host keeps the bytes it read and uses them for the whole process. The persona digest (D7-G6) is the digest of those bytes.
+
+Application note: the example above sets a synthesizer persona. RF-8 allows that in a recipe file, but the shipped recipe sets none. The example was not changed.
+
+Test (RF-8): `recipe_file_rules_reject_at_definition_load`. It has one case each for a bad name, a name that differs from the file, `version = 2`, an empty `reviewer` list, a duplicate reviewer id, an unknown key, a missing synthesizer table, a path outside the root, and a recipe on a phase with no criteria.
+
+**D7-G2.** The synthesizer is the judge of record. ADW settles its `Verdict`. The reviewers' verdicts are inputs in its context digest. The host applies a floor, which RF-9 below defines. One judge of record keeps D6's identity, route, and digests on one settle, including the producing phase's settle. Fix 11: `JudgeRecord` holds the synthesizer's executor, route and context digest. Of the reviewers it holds only their decisions and the hashes of their parsed verdicts, inside that digest (RF-12). Where each reviewer's executor and route are recorded is open.
+
+**RF-9, the floor covers `needs_human` (amends D7-G2).** The synthesizer's `accept` counts only when every reviewer returned a parsed `accept`. A reviewer `reject`, `needs_human` or `unparseable` blocks it. A blocked accept settles `Rejected` with reason `reviewer-floor`. Its `verdict` is `needs-human` when any reviewer returned `needs_human`, and `reject` otherwise. Its `feedback` lists each blocking reviewer id and its decision. It does not echo reviewer feedback. The floor runs before the D4-G6 check. A synthesizer `reject` or `needs_human` stands as returned.
+
+Test (RF-9): `reviewer_floor_blocks_accept_on_reject_needs_human_or_unparseable`. It also closes the non-blocking D7-G2 floor test item of the readiness review.
 
 **D7-G3.** A recipe has no internal loop. One pass runs per phase attempt. A reject returns to the producer through `on_reject` and the attempt budget. An unparseable reviewer or synthesizer answer counts as a reject (lines 27 and 143). A host stop settles the phase `Failed` (`runlog.rs:181-182`).
 
@@ -745,9 +857,15 @@ synthesizer = { persona = "personas/synthesizer.md" }
 - `evidence`: the gate output and the diff support each criterion. It does not use the claim.
 - `scope`: the diff does no more and no less than the assignment.
 
-**D7-G8.** Every reviewer and the synthesizer is its own judge session (fix 11): a new session, no producer conversation, no other reviewer's conversation, the read-only tool allowlist, and D8's exclusion. The verdict's independence is the worst finding over all of them against each producer the turn judges. Any not-independent finding wins, otherwise any unknown finding wins. Two reviewers on the same model are not labelled independent of each other. Cite: D2 line 23, O3b line 58, and C-1 line 246. D8's exclusion is read with CR-D1 (D5-G9): a `native` reviewer or synthesizer may judge a `native` producer, in its own invocation and a new session. The independence policy applies to every participant (CR-D4).
+**D7-G8.** Every reviewer and the synthesizer is its own judge session (fix 11): a new session, no producer conversation, no other reviewer's conversation, the read-only tool allowlist, and D8's exclusion. The verdict's independence is the worst finding over all of them against each producer the turn judges. Any not-independent finding wins, otherwise any unknown finding wins. Two reviewers on the same model are not labelled independent of each other. Cite: D2 line 23, O3b line 58, and C-1 line 246. D8's exclusion is read with CR-D1 and RF-13 (D5-G9): a `native` reviewer or synthesizer may judge a `native` producer, in its own invocation and a new session. The independence policy applies to every participant (CR-D4).
 
-**D7-G9.** The loader reads `<config_dir>/adw/recipes/` only (`crates/core/src/dirs.rs:91-100`). Fix 11: `OMP_CONFIG_DIR` can place `config_dir` inside the workspace (`dirs.rs:95-100`), which would break D7-G5. The loader therefore applies the CR-D2 containment rule to the recipes root on every load: the canonical root and its existing ancestors must be outside the workspace and every project-writable path, with symlinks resolved. A root that fails the check is rejected and loads nothing. The same rule covers persona files, which sit under that root (D7-G1). Two members stopped the extension directory: it is added when its resolution is traced, and only if that root is outside the workspace (D7-G5). The host reads the bytes, which the persona digest needs.
+**D7-G9.** The loader reads `<config_dir>/adw/recipes/` (`crates/core/src/dirs.rs:91-100`). RF-7 below adds the operator-installed extension roots as a second kind of root, which is not built until its resolution is traced. Fix 11: `OMP_CONFIG_DIR` can place `config_dir` inside the workspace (`dirs.rs:95-100`), which would break D7-G5. The loader therefore applies the CR-D2 containment rule to the recipes root on every load: the canonical root and its existing ancestors must be outside the workspace and every project-writable path, with symlinks resolved. A root that fails the check is rejected and loads nothing. The same rule covers persona files, which sit under that root (D7-G1). Two members stopped the extension directory: it is added when its resolution is traced, and only if that root is outside the workspace (D7-G5). The host reads the bytes, which the persona digest needs.
+
+**RF-7, the shipped recipe's load path (amends D7-G9).** The loader has two kinds of root, read in this order: `<config_dir>/adw/recipes/`, then the `adw/recipes/` directory of each operator-installed extension. An operator-installed extension is one listed in the operator install records, `<data>/ext/installed.toml` (`crates/ext/src/config.rs:1092`). The workspace-side records and roots are never read: `.omp/extensions` and `.omp/installed.toml` (`config.rs:1097-1099`). Each root takes the D7-G9 containment check on every load. When a recipe name is found in more than one root, the first root wins, so an operator recipe replaces a shipped one (D7-G5). Persona paths resolve against the root the recipe was read from. Not traced: how an install record names its extension's root directory. Until that is read and cited, the extension root is not built, the shipped recipe cannot load, and D7 stays NOT-READY. The config-dir loader and operator-written recipes do not wait for it.
+
+Cite corrected on application: the council text gives `config.rs:1093` for the operator install records. The line is `:1092` at `d5a9793da7`.
+
+Test (RF-7): `recipe_loader_reads_operator_roots_only_and_operator_recipe_wins`. It also covers the non-blocking D7-G9 containment test item of the readiness review.
 
 ### Gate text
 
@@ -768,9 +886,9 @@ Read at `7584ce81dc`.
 
 - The source of a mandatory security gate. Lines 49 and 230 name one. D5-G10 does not define it. One member objected. This section invents no source.
 - Closed 2026-12-24: a check id is `CheckRequirement.id` (`crates/driver/src/verification/policy.rs:26`), the same value as `EvidenceRecord.check` (`crates/driver/src/verification/evidence.rs:123`).
-- The approval store (CR-D2). The containment check is now a rule (D5-G3). Two facts are still missing: how the operator principal is authenticated, and which paths other than the workspace root count as project-writable. No code or text gives either.
-- The diff (fix 3). No ADW code takes one. `omp_vcs` can render it (D6-G5). Three facts are missing. Untracked files: the base-to-worktree patch leaves them out (`crates/vcs/src/git/diff.rs:438`), so a new file that the producer did not add to the index is not in the digest, and no decision says how to include it. jj: a jj workspace refuses a base diff (`crates/vcs/src/lib.rs:256-264`), and no decision says whether `diff` is then absent or the phase rejects. Per-phase base: the journal has one head for a run, so the diff cannot be cut to one phase.
-- How an installed extension's directory resolves. D7-G9 ships without it.
+- The approval store (CR-D2). The containment check is now a rule (D5-G3). Two facts are still missing: how the operator principal is authenticated, and which paths other than the workspace root count as project-writable. No code or text gives either. RF-10 puts the first fact with the owner. Until the owner answers, an OD-2 approval is not honored (the RF-10 note after D5-G3).
+- The diff (fix 3). No ADW code takes one. `omp_vcs` can render it (D6-G5). Three facts are missing. Untracked files: the base-to-worktree patch leaves them out (`crates/vcs/src/git/diff.rs:438`), so a new file that the producer did not add to the index is not in the digest, and no decision says how to include it. jj: a jj workspace refuses a base diff (`crates/vcs/src/lib.rs:256-264`), and no decision says whether `diff` is then absent or the phase rejects. Per-phase base: the journal has one head for a run, so the diff cannot be cut to one phase. Closed in part 2026-12-24 by RF-4: untracked files enter the bundle through `files`, and a failed diff, including the jj refusal, makes the bundle uncomputable. Still open: a base diff for jj, and a per-phase base.
+- How an installed extension's directory resolves. D7-G9 ships without it. RF-7 names the operator install records as the source. How a record names its extension's root directory is not traced, so the extension root is not built and D7 stays NOT-READY.
 - The ADR 0051 amendment note that D6-G7 calls for. Only lines 23 to 28 of that record were read.
 - The ADR 0052 D3 note. One member called that decision a provisional sketch. The note is not written.
 - A suggestion on D6-G2, not adopted: one member asked to add a hash of the host-rendered turn input as a `JudgeContext` entry.
@@ -780,17 +898,21 @@ Read at `7584ce81dc`.
 - The evidence digest of an explicit `Review` that consumes several producers (fix 4).
 - The size bound and the fields of the parse diagnostic (CR-R3).
 - Where a recipe reviewer's executor and route are recorded (fix 11). The council section lists this as participant provenance and does not rule on it.
-- Writes between the judge's read of a file and the host's capture of its digest (D4-G8). The council section lists producer write isolation and does not rule on it.
+- Writes between the judge's read of a file and the host's capture of its digest (D4-G8). The council section lists producer write isolation and does not rule on it. Narrowed 2026-12-24 by RF-11: the host captures the digest when it builds the bundle. A write and its revert, both between collection and resolution, are still not detected. Only producer write isolation closes that (RF-10).
 - Whether an approved claim may beat declared criteria (CR-D3). Line 221 says "honored". The council ruled that it may not, and the owner can decide otherwise.
+- RF-10, with the owner: what the operator principal is, and whether an OD-2 approval is honored before producer write isolation exists.
+- An upper bound on the number of reviewers in a recipe (RF-8). None is set.
+- A base diff for jj in `omp_vcs` (RF-4). Until it exists, no phase with criteria can be accepted in a jj workspace.
+- Named tests for D4-G6 accept counting beyond RF-2, for D4-G9 replay, and for D5-G10. The council named none.
 
 ### Order of work
 
 1. D6 first: the bundle, the check ids, both digests, and the settle fields (D6-G1, D6-G2, D6-G4, D6-G5, D6-G7).
 2. Then the D6 rules that use them: freshness, the uncomputable-digest rejection, identity, reported items, and the hidden claim.
 3. Then D4 (fix 7): the `Verdict` type, the strict parser, the evidence references, and the settle fields. The type and the parser depend on nothing above, and the re-review names them the smallest slice. D4-G8 waits on D6-G4.
-4. Then D5: the TOML table, the approval table, and the definition digest. The approval writer waits on the operator-principal contract (Still open).
+4. Then D5: the TOML table, the approval table, and the definition digest. The approval writer waits on the operator-principal contract (Still open, RF-10).
 5. Then the implicit judge turn and the acceptance rules (D5-G2, D5-G6, D5-G8, D5-G9). The turn needs the D4 `Verdict` and the criteria rules. D5-G6 waits on the D6 digests.
-6. Then D7: the operator-root loader and the recipe, usable as the implicit judge turn. D7-G6 waits on D6-G2.
+6. Then D7: the operator-root loader and the recipe, usable as the implicit judge turn. D7-G6 waits on D6-G2. The extension root waits on the RF-7 trace.
 7. Cite corrections and the line 288 reading land with this text. They change no code.
 8. The open security-gate source blocks no slice above. It stays undefined until a later decision.
 ## Re-review of D4 to D7 after the gap closure (2026-12-24)
@@ -949,6 +1071,8 @@ Both reviewers say the C-5 gate stays closed. Both confirm all eleven fixes are 
 12. **Reviewer feedback to the synthesizer is unhashed untrusted text (design critic).** The context digest covers only `{id, decision}`.
 13. **D8 identity key for `native` (design critic).** The exclusion key (kind, session, model route) and the native-dependency case are not defined. Test 10 covers only the producer.
 
+Update 2026-12-24: findings 1-9 and 11-13 decided by the council; finding 10 is with the owner (see the council section at the end).
+
 Non-blocking: CR-D1 and council D1 should use the D5-G9 wording "delegated executor". Several behaviours have no named test: D6 digest golden vectors, D4-G6 accept counting, D4-G9 replay, D5-G2, D5-G10, the D7-G2 floor, and the D7-G9 containment check.
 
 ### First slice a developer can start now
@@ -958,3 +1082,62 @@ The D4 `Verdict`, `Decision` and `CriterionVerdict` types and the strict parser 
 ### Gate
 
 Unchanged. Next: decide findings 1 to 13 (the council under the delegation, or the owner for finding 10's trust model), apply them, and review again. The D4 type and parser slice can start without waiting.
+
+## Council decisions of 2026-12-24 on the re-review findings
+
+These are provisional council rulings on the 13 findings of "Readiness review of the text fixes (2026-12-24)". `RF-1` to `RF-13` name those findings in order. The ids do not collide with D1 to D8, CR-D1 to CR-D4 or CR-R1 to CR-R7. The council decided RF-1 to RF-9 and RF-11 to RF-13. It reserved RF-10 for the owner. The rulings are applied in place in "D4 to D7 gap closure (2026-12-24)", where each added or changed paragraph names its ruling.
+
+### Method and limits
+
+- The council was the EGM synthesizer, under the owner's 2026-12-14 delegation. The council document says the delegation was renewed on 2026-12-24. The rulings are provisional. They are not owner answers, and the owner may overturn each one.
+- Agent spawning was disabled in the council session, so no fresh-context reviewer ran. One synthesizer reasoned through three personas: design (D), implementation readiness (R) and zoom-out (Z). The three positions are one model's reasoning. They are not independent of each other, of the drafter, or of the earlier councils (O2a, O3b). "Dissent" below is a persona's position that the ruling did not take.
+- The council read snapshots of this file at `d5a9793da7`: lines 16-36 and 494-960. It did not read lines 1-15 and 37-493, ADR 0006, ADR 0051, ADR 0052, the extension install-record schema, or the `omp-review` crate. It checked code facts with short reads. Nothing was built or run.
+- No recorded owner decision (OD-1 to OD-6) and no earlier council ruling is reversed. RF-11 refines CR-R6. RF-13 makes CR-D1 explicit for the dependency case. RF-2 reads the settle `verdict` field as the code already writes it.
+- No ruling changes the input of the D4 parser (D4-G1, D4-G2, D4-G10). RF-5 needs one typed-error variant for each D4-G2 rule. RF-12 adds `Serialize` to `Verdict`. Both are additive.
+- One agent applied the rulings on 2026-12-24. It applied the paste-ready text of each ruling as written, with these changes: indented code became fenced code; one cite was corrected (RF-7, `config.rs:1092`); and `files` was put last in `EvidenceBundle`, because RF-11 names no position. It also changed the older sentences that a ruling replaces, and each such change names its ruling. The code cites in the applied text were checked against the files at `d5a9793da7`. Nothing was built or tested.
+
+### Rulings
+
+- **RF-1, `met` source.** The stored `met` is the judge's value, and the host never rewrites it. The host records its own result for each reference in a new `resolved` field, and "satisfied" is the host's derived result. Amends D4-G8 and D4-G9. Test: `criterion_record_keeps_judge_met_and_host_resolution`. Dissent: R would also store a derived `satisfied: bool`. Not taken, because it can drift from the facts it derives from.
+- **RF-2, host refusal of a judge `accept`.** The phase settles `Rejected`. The settle `verdict` is `reject`, the reason is `accept-not-counted`, and the feedback is a host diagnostic that echoes no judge text. Amends D4-G6 and D4-G9. Test: `host_refuses_accept_with_unsatisfied_criteria_and_writes_diagnostic`. Dissent: D preferred `verdict` `accept` with status `Rejected`. Not taken, because the code already writes `verdict` as the settled decision, and a reader that maps `verdict` to an outcome would misread it.
+- **RF-3, D6-G11 against D5-G9.** `judge` is present when a judge turn ran, including when its answer did not parse. The phase kind does not decide it, and a `Code` phase with criteria is judged. Amends D6-G11 and the D6-G7 comment. Test: `code_phase_with_criteria_records_judge_on_settle`. Dissent: none on the first part. Z notes that the unparseable case widens the finding. D and R keep it, because the alternative is a rejection with no recorded judge.
+- **RF-4, diff errors and untracked files.** A diff that fails makes the bundle uncomputable, and a judged phase then rejects with `evidence-uncomputable`. A jj workspace is one such case. Untracked files enter the bundle through `files`. Amends D6-G4, D6-G5 fix 3 and D6-G6. Tests: `jj_workspace_rejects_judged_phase_as_evidence_uncomputable` and `untracked_file_enters_bundle_files_and_evidence_digest`. Dissent: Z says that in a jj workspace no phase with criteria can be accepted until `omp_vcs` has a jj base diff, and that this should be a tracked follow-up. D and R accept the loss. D asked whether untracked files should be added to the patch bytes. Not taken, because that needs a new `omp_vcs` diff mode and `files` already binds their content.
+- **RF-5, unstated values.** Host rejection reasons go in a new additive settle field `reason`, with a closed table of codes. `EvidenceBundle.version` is `1`. `JudgeContext.criteria` and `reviewer_verdicts` keep declaration order. An unparseable reviewer is listed as `unparseable`. Amends D6-G1, D6-G2, D6-G4, D6-G6, D6-G7, D4-G2 and D7-G2. Tests: `host_rejection_reasons_use_fixed_codes_in_reason_field`, `judge_context_orders_criteria_and_reviewers_by_declaration`, `unparseable_reviewer_listed_as_unparseable` and `evidence_bundle_and_judge_context_digest_golden_vectors`. Dissent: R preferred codes as a prefix of `feedback`, to avoid a new settle field. Not taken, because a judge can write the same prefix. Z notes that the table is closed: a new host rejection needs a new code by amendment.
+- **RF-6, `basis` precedence and an unverified input.** `basis` is written only on `Accepted`, in the order judge, gate, claim. A policy that passes with no admitted check is not a passing gate. A phase with an unverified input is not dispatched, and the run halts. Amends D5-G2, D5-G8 and D6-G7. Tests: `basis_precedence_is_judge_then_gate_then_claim`, `zero_check_policy_is_not_a_passing_gate` and `verified_inputs_halts_before_dispatch_on_unverified_input`. Dissent: D would reject the consumer, so the `on_reject` route can send work back to a producer. Not taken, because a retry does not change the producer's basis. Z notes that the zero-check rule rejects some workflows that pass today, and accepts it.
+- **RF-7, the shipped recipe cannot load.** The operator-installed extension root is a second loader root, after `<config_dir>/adw/recipes/`. The workspace-side extension roots are never read. How an install record names its extension's root directory is not traced, so the extension root is not built and D7 stays NOT-READY. Amends D7-G9. Test: `recipe_loader_reads_operator_roots_only_and_operator_recipe_wins`. Dissent: Z wants the shipped recipe usable now, and proposes that the docs tell the operator to copy it into `<config_dir>/adw/recipes/`. D and R accept that as an operator workaround, not as the load path. D notes that `adw/recipes/` inside an extension is a new convention [TUNE].
+- **RF-8, recipe file rules.** A strict schema, checked when the definition loads. The synthesizer persona is optional and defaults to the built-in judge instruction. `recipe` holds a name, not a path. Amends D7-G1. Test: `recipe_file_rules_reject_at_definition_load`. Dissent: D wants a required synthesizer persona, so the merge rule is visible data. Not taken, because the shipped set is three personas (D7-G7). Z wants an upper bound on reviewers for cost. None is set, and it is open.
+- **RF-9, the floor misses `needs_human`.** Only a unanimous reviewer `accept` lets the synthesizer's `accept` count. A blocked accept settles with the most severe reviewer outcome. The floor runs before the D4-G6 check. Amends D7-G2. Test: `reviewer_floor_blocks_accept_on_reject_needs_human_or_unparseable`. Dissent: none. R notes that `needs-human` still settles as a rejection until a Run state exists (D4-G1).
+- **RF-10, the approval store is forgeable.** Not decided. It is a question for the owner (below). It amends nothing: D5-G3 is unchanged. Test: none until the owner decides.
+- **RF-11, `file:` digest timing.** The host captures file digests when it builds the bundle, inside the evidence digest, for the files the diff adds or changes and for untracked files. Amends D4-G8 and D6-G4, and refines CR-R6. Test: `file_reference_resolves_only_against_bundle_files`. Dissent: Z notes that a judge can no longer cite an unchanged file, for example an existing test, and accepts the loss. D wanted a full-tree snapshot. Not taken, because the `Repo` facade has no call that reads a file at a revision.
+- **RF-12, reviewer feedback to the synthesizer is unhashed.** The hash of each reviewer's parsed verdict enters the synthesizer's context digest. The synthesizer's input is rendered only from the parsed value and is labelled untrusted. Amends D6-G2 and D7-G1. Test: `context_digest_changes_when_reviewer_feedback_changes`. Dissent: R notes that `f64` scores make the canonical bytes depend on serde_json's float output, and accepts it because the golden vector of RF-5 pins it.
+- **RF-13, the D8 identity key for `native`.** A delegated executor is keyed by its id, and a `native` executor by its session. The model route is not part of the key. The excluded set is the producer and the executors of the transitive input closure. An excluded judge is not replaced, and the phase rejects with `judge-excluded`. Amends D8 and CR-D1, and reads acceptance test 10. Test: `d8_exclusion_keys_on_delegated_id_and_native_session`. Dissent: Z and R prefer direct inputs only, because the transitive closure may exclude often in long pipelines. D says an upstream delegated executor has a stake in its downstream work being accepted. The ruling fails closed and keeps the transitive closure. The owner can narrow it.
+
+Non-blocking items of the readiness review: RF-13 handles the "delegated executor" wording. Tests are now named for the D6 digest golden vectors (RF-5), D5-G2 (RF-6), the D7-G2 floor (RF-9) and the D7-G9 containment check (RF-7). Still without a named test: D4-G6 accept counting beyond RF-2, D4-G9 replay, and D5-G10.
+
+### RF-10, a question for the owner
+
+Finding 10: a producer that runs as the operator's OS user can write the approval table, and `approver` is a plain string. The council did not decide it. The owner must choose two things:
+
+1. **What the operator principal is.** Choices: the OS user account; an operator key the producer cannot read (for example in the OS keychain, unlocked by interactive presence); or another credential.
+2. **Whether an OD-2 approval is honored before producer write isolation exists.**
+
+The options this gives, copied from the council document:
+
+| Option | What it means | Cost |
+|---|---|---|
+| A. Do not honor approvals yet | The reader ignores `[[adw_claim_approval]]` until producer write isolation and an authenticated principal exist. A phase that relies on `accept_on_claim` settles `unverified` (D5-G8). | OD-2 has no effect for now. The design critic proposed this. |
+| B. OS-user trust | The principal is the OS user that runs `omp adw approve` in an interactive terminal. Approvals are honored now. Any process that runs as that user, including a producer, can still write a row. The ADR records this as an accepted risk. | Cheapest. "Authenticated" means only the OS account. |
+| C. Signed approvals | `omp adw approve` signs each row with an operator key the producer cannot read. The reader checks the signature. | Needs a key storage and signing design. No signing code was checked for this ruling. |
+| D. Isolation first | Producers run under an identity or sandbox that cannot write `<data>`. File permissions then protect the store, and the principal is the OS user. | Depends on sandbox work. It must fit the locked sandbox ADR 0006, which this ruling did not read. |
+
+Until the owner answers, an OD-2 approval is not honored (the RF-10 note after D5-G3). That hold is not a choice of option A, and it ends with the owner's answer. The council document says only that the approval writer waits on the operator-principal contract (D5-G3, Order of work item 4), and that this is the current text, not a ruling. The hold on honoring an approval was added on the instruction for this update. D5-G3 is unchanged.
+
+Synthesizer note, not a decision: D, R and Z all rated option B as unsafe without an explicit risk acceptance, because CR-D2 and D5-G3 already say a caller-supplied string does not count.
+
+### Gate
+
+Gate: unchanged except that the owner released D4 from the C-5 gate on 2026-12-24.
+
+- The release of D4 is recorded here as the instruction for this update gave it. The council document does not record it. It says only that the D4 type and parser slice continues.
+- The rest of the C-5 gated list is not released. D7 stays NOT-READY (RF-7). The D5 approval store waits on RF-10.
+- Next: the owner's answer on RF-10, then a fresh readiness review.
