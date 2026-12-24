@@ -413,6 +413,21 @@ Persist a review that runs outside an ADW run. O10 says a journal, not an extens
 - **Open follow-up (TASKS.md, ADR 0082 S3 entry).** An envd `struct Finding` (`crates/envd/src/security_scan/model.rs:79`) shares its name with the review `Finding` (`crates/review/src/finding.rs:231`). The ADR does not address this; it stays open until decided.
 - **Authorization.** This amendment authorizes none of S4 to S9. Each slice needs the owner's go-ahead and its own readiness review before code. S6 is blocked on O6 (coverage when several areas review one file). S9 is blocked on O10 (the store outside an ADW run is open).
 
+## Owner go-ahead for S4 to S9 (2026-12-24)
+
+- **Decision (owner, 2026-12-24, relayed by the agent from the owner's instruction in session, not quoted):** go-ahead for slices S4 to S9.
+- **What it settles:** the "owner's go-ahead" condition in the gate of each of S4 to S9.
+- **What it does not settle:**
+  - Each slice still needs its own `egm-implementation-readiness` review before code (Implementation gate, update of 2026-12-12).
+  - S4: its gate also names "the table confirmed". The go-ahead did not name the cell marked "the owner confirms" (which states a head change reaches) or call 6 (the table lands in S4, not S8). The table is not confirmed.
+  - S5: still blocked on the `review@1` recording and on the unknown-field decision.
+  - S6: still blocked on O6, which has no recorded answer, and on approval of the per-file design and the baseline choice.
+  - S7: decisions 1 to 3 of its gate are still to settle.
+  - S8: the table rows it may add (A1 to A7 and A12) each still need an owner answer, and no entry point is chosen.
+  - S9: still not specifiable. O10 leaves the journal, its owner and its lifetime open.
+- **Earlier text:** the sentences above that say nothing is authorized (the gate updates of 2026-12-12 and 2026-12-14, the `not authorized` heading labels, and the Authorization line of the 2026-12-16 amendment) describe the state before this decision.
+- **Next:** the readiness review of S4. No code was written under this decision.
+
 ## References
 
 ADR 0053 (independent verdicts; `VerificationIR` section, 2026-12-03); ADR 0079 (`CodeQueryResult` and OQ-17 O1); ADR 0049 (tiered integration); ADR 0036 (Python for extensions); ADR 0051 (ADW run journal); [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md); [`docs/parked/2026-10-06-p14-p16-architecture-notes.md`](../parked/2026-10-06-p14-p16-architecture-notes.md); `crates/tools/src/review.rs`; `extensions/pr-review/`; `crates/journal/src/kind.rs`.

@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: accepted by the owner on 2026-12-09, placements 1 to 3 as core and placement 4 as extension (commit `4c643fa167`, #942). Not decided: placement 5 (capability declaration), question 2 (Gemini programmatic tool calling) and question 3 (which *unverified* items to confirm). No verification or EGM review is recorded, so the *unverified* claims below stay unconfirmed. Research only; no code changes.
+- Status: accepted by the owner on 2026-12-09, placements 1 to 3 as core and placement 4 as extension (commit `4c643fa167`, #942). Not decided: placement 5 (capability declaration), question 2 (Gemini programmatic tool calling) and question 3 (which *unverified* items to confirm). No verification or EGM review is recorded, so the *unverified* claims below stay unconfirmed. Research only; no code changes. A detailed verification plan with a proposed answer to question 3 was written on 2026-12-24 (section "Verification plan, detailed (2026-12-24)"); it has not been run, and the owner has not confirmed its list.
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -85,3 +85,52 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 - **Deferred:** Q2 (Gemini programmatic tool calling), Q3 (which unverified items to confirm) and placement 5. The verification plan comes first.
 - Next slice: Run the verification plan. Q3 blocks it.
+
+## Verification plan, detailed (2026-12-24)
+
+Written at the owner's request of 2026-12-24. It expands the one-sentence plan above and proposes an answer to question 3. Nothing here has been run, and this section confirms no claim in this record.
+
+### Proposed answer to question 3
+
+Confirm before acceptance every *unverified* item that feeds a placement the owner accepted as core (placements 1 to 3). An item that feeds only placement 4 (extension) is confirmed when that extension is written. This list is the agent's proposal. The owner confirms or changes it.
+
+| Id | Claim to confirm | ADR line | Feeds | Confirm before acceptance |
+|---|---|---|---|---|
+| V1 | Anthropic minimum cacheable prefix, per model. The record has 512 to 4096 tokens from a snippet. | 19 | Placement 1 | yes |
+| V2 | OpenAI Responses: which model generations take the explicit `prompt_cache_breakpoint` and the `30m` and `12h` TTLs, and which take `in_memory` and `24h`. | 20 | Placement 1 | yes |
+| V3 | Gemini has no programmatic tool calling: code execution is Python only with a 30 s limit, and the `google_search` tool combination is not code calling tools. The page was partly read. | 31 | Placement 2, question 2 | yes |
+| V4 | OpenAI Chat has no programmatic tool calling and no explicit cache breakpoints. Both are absence claims from the pages read. The text does not mark them *unverified*; they are listed because an absence claim from a partial read carries the same risk. | 21, 30 | Placements 1 and 2 | yes |
+| V5 | OpenAI background completion windows `2h` and `8h` exist, and their release status. | 44 | Placement 3 | yes |
+| V6 | Gemini Interactions API `background=true` is GA. | 44 | Placement 3 | yes |
+| V7 | Devin machine and snapshot controls; Cursor's full run-status set; Windsurf and Devin Desktop local capabilities. | 39 | Placement 4 | no; confirm when the extension is written |
+
+### Method
+
+1. For each item, fetch the vendor's current documentation page on the day of the check. Record the URL, the fetch date and the sentence that decides the claim.
+2. Give each item one result. CONFIRMED: the page says what this record says. CORRECTED: the page says something else; record the new value. UNCONFIRMED: the page does not decide the claim.
+3. An UNCONFIRMED item that feeds placements 1 to 3 gets one live request against the provider, if a key is available. Record the request and the response status, never the key. If no key is available, the item stays UNCONFIRMED and blocks acceptance of the part it feeds.
+4. An absence claim (V3, V4) is CONFIRMED only when the page that lists the provider's tools or parameters was read in full. The result names that page.
+5. Write the results to `docs/research/adr0084-verification-<date>.md`, one row per item. Change the capability tables in this ADR only after that file exists, and only for CORRECTED items.
+
+### Beta flags and dates
+
+On the day of acceptance, check these identifiers against the vendor pages and record each as current, renamed or retired:
+
+- `managed-agents-2026-04-01` (line 35).
+- `code_execution_20260120` (line 28).
+- `web_search_20260209` and `code_execution_20260521` (line 45).
+- The OpenAI beta Agents API and the `openai_hosted` sandboxes (line 36).
+- The Gemini Deep Research agent preview (line 44).
+
+### Elephant-Goldfish review
+
+Run the review on two provider families: Anthropic and OpenAI. They carry all three core placements (caching, programmatic tool calling, and batch and background). Use the comprehension, design critic and implementation readiness personas, each in a fresh context, with the results file as input. Gemini is covered by V3, V6 and question 2.
+
+### Order and exit
+
+1. The owner confirms or changes the list above. That answers question 3.
+2. Run V1 to V6 and the beta-flag check, and write the results file.
+3. Run the Elephant-Goldfish review.
+4. Decide question 2 from the V3 result, and placement 5 from the confirmed table.
+
+The plan is done when every item marked "yes" is CONFIRMED or CORRECTED, the review has run, and the results file is committed.
