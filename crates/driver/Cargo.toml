@@ -58,6 +58,7 @@ omp-con.workspace = true
 omp-dom.workspace = true
 omp-ai.workspace = true
 omp-journal.workspace = true
+omp-review.workspace = true
 omp-session.workspace = true
 omp-ssh.workspace = true
 omp-http.workspace = true
@@ -106,7 +107,6 @@ rand.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
-omp-review.workspace = true
 omp-tui.workspace = true
 tokio.workspace = true
 tower.workspace = true
