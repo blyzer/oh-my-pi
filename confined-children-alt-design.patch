@@ -1,0 +1,773 @@
+diff --git a/crates/driver/src/adw/production.rs b/crates/driver/src/adw/production.rs
+index 34fb8b8df0..d705633e4f 100644
+--- a/crates/driver/src/adw/production.rs
++++ b/crates/driver/src/adw/production.rs
+@@ -1447,6 +1447,13 @@ requires = { network = "disabled" }
+ 		let host = host(&project_root, ctx);
+ 		assert_eq!(host.posture().expect("posture").write, WriteScope::WorkspaceWrite);
+ 
++		// The sandbox must start before a refusal below can mean policy: a sandbox that
++		// fails to start reports the same refusal as a denied write.
++		let (inside, spec) = code_phase(&project_root, &["touch", "inside"]);
++		let landed = dispatch(&host, &inside, &spec).await;
++		assert!(landed.accepted, "{}", landed.feedback);
++		assert!(project_root.join("inside").exists());
++
+ 		let directory = project_root.join(".omp/workflows");
+ 		fs::create_dir_all(&directory).expect("workflow directory");
+ 		fs::write(
+@@ -1465,11 +1472,6 @@ requires = { network = "disabled" }
+ 		let refused = dispatch(&host, &phase, spec).await;
+ 		assert!(!refused.accepted, "the write outside the workspace was accepted");
+ 		assert!(!escaped.exists(), "the phase wrote outside the workspace");
+-
+-		let (inside, spec) = code_phase(&project_root, &["touch", "inside"]);
+-		let landed = dispatch(&host, &inside, &spec).await;
+-		assert!(landed.accepted, "{}", landed.feedback);
+-		assert!(project_root.join("inside").exists());
+ 	}
+ 
+ 	/// A code phase runs a command the workspace declares: an untrusted
+diff --git a/crates/envd/src/eval/external_runner.py b/crates/envd/src/eval/external_runner.py
+index 60aca75037..6df9a75adb 100644
+--- a/crates/envd/src/eval/external_runner.py
++++ b/crates/envd/src/eval/external_runner.py
+@@ -9,6 +9,7 @@ import json
+ import os
+ import queue
+ import select
++import signal
+ import socket
+ import sys
+ import threading
+@@ -370,13 +371,54 @@ def _done(run_id: int, outcome: str, started: float) -> None:
+     })
+ 
+ 
++def _parent_death_signal() -> int | None:
++    """The signal the kernel sends this process when its parent dies, or None when unreadable."""
++    if not sys.platform.startswith("linux"):
++        return None
++    try:
++        # Imported here, not at module load: a Python without _ctypes must still run
++        # the plain pid path, which never needs this value.
++        import ctypes
++    except ImportError:
++        return None
++    try:
++        libc = ctypes.CDLL(None, use_errno=True)
++    except OSError:
++        return None
++    signal_number = ctypes.c_int(0)
++    # PR_GET_PDEATHSIG (2) writes the parent-death signal through the pointer.
++    if libc.prctl(2, ctypes.byref(signal_number), 0, 0, 0) != 0:
++        return None
++    return signal_number.value
++
++
++def _parent_identity_valid(init: dict, actual_parent: int, death_signal: int | None) -> bool:
++    """Mirrors `classify_parent` in envd's eval child (process.rs).
++
++    Accepted as one of two attestations: the envd pid from the init frame is the actual
++    parent, or a supervised launcher claim holds, the actual parent is 1 (the init of this
++    child's own pid namespace), and the parent-death signal is SIGKILL.
++    """
++    parent_pid = init.get("parent_pid")
++    if not isinstance(parent_pid, int) or isinstance(parent_pid, bool) or parent_pid <= 1:
++        return False
++    if actual_parent > 1 and actual_parent == parent_pid:
++        return True
++    return (
++        init.get("launcher_dies_with_parent") is True
++        and actual_parent == 1
++        and death_signal == signal.SIGKILL
++    )
++
++
+ def main() -> None:
+     global _active_run, _next_request, _token
+     init = _read()
+     if init is None or init.get("kind") != "init":
+         raise RuntimeError("Init must be the first eval child frame")
+-    parent_pid = init.get("parent_pid")
+-    if not isinstance(parent_pid, int) or parent_pid <= 1 or os.getppid() != parent_pid:
++    # The death signal is read only for a launcher claim, so a plain child never loads ctypes.
++    death_signal = _parent_death_signal() if init.get("launcher_dies_with_parent") is True else None
++    if not _parent_identity_valid(init, os.getppid(), death_signal):
+         raise RuntimeError("eval child parent identity is invalid")
+     _token = init["token"]
+     _next_request = 1
+diff --git a/crates/envd/src/eval/process.rs b/crates/envd/src/eval/process.rs
+index 6baceb1bc0..69d11ba0bc 100644
+--- a/crates/envd/src/eval/process.rs
++++ b/crates/envd/src/eval/process.rs
+@@ -668,6 +668,9 @@ impl EvalChild {
+ 			token,
+ 			session_id: session_id.clone(),
+ 			parent_pid,
++			launcher_dies_with_parent: sandbox
++				.as_deref()
++				.is_some_and(ExecSandbox::launcher_dies_with_parent),
+ 			capabilities,
+ 			prelude,
+ 			python_prelude: Str::from(PYTHON_PRELUDE),
+@@ -1117,13 +1120,18 @@ impl Drop for EvalChild {
+ #[serde(tag = "kind", rename_all = "snake_case")]
+ enum ParentFrame {
+ 	Init {
+-		token:           Str,
+-		session_id:      Bytes,
+-		parent_pid:      u32,
+-		capabilities:    Vec<Str>,
+-		prelude:         Vec<PreludeStubWire>,
+-		python_prelude:  Str,
+-		interrupt_grace: Str,
++		token:                     Str,
++		session_id:                Bytes,
++		parent_pid:                u32,
++		/// A supervised launcher (bwrap `--die-with-parent`) made this child's
++		/// command, so the parent is that launcher's namespace init. Only a
++		/// claim: `classify_parent` checks the kernel.
++		#[serde(default)]
++		launcher_dies_with_parent: bool,
++		capabilities:              Vec<Str>,
++		prelude:                   Vec<PreludeStubWire>,
++		python_prelude:            Str,
++		interrupt_grace:           Str,
+ 	},
+ 	Run {
+ 		run_id:     u64,
+@@ -1448,20 +1456,86 @@ fn start_fd_capture(
+ 	Ok(CaptureBarrier::default())
+ }
+ 
+-/// Validates the parent identity before the embedded interpreter starts.
+-fn validate_parent_identity(parent_pid: u32) -> Result<(), ProcessError> {
++/// How the eval child's parent was attested before the embedded interpreter
++/// starts.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum ParentAttestation {
++	/// envd itself is the parent; the pid watchdog guards that identity.
++	ProtocolOwner,
++	/// A `--die-with-parent` launcher is the parent, as the namespace init (ppid
++	/// 1) of a pid namespace this child runs in. envd is invisible there, so no
++	/// pid watchdog runs; the kernel's parent-death SIGKILL is the lifetime
++	/// guarantee instead.
++	SupervisedLauncher,
++}
++
++/// Kernel facts behind the parent attestation, read once at startup.
++#[derive(Debug, Clone, Copy)]
++struct ParentFacts {
++	/// `getppid()`, widened so the decision itself stays platform-neutral.
++	actual_parent:        i64,
++	/// The init frame claims that a supervised launcher made this child's
++	/// command.
++	launcher_claimed:     bool,
++	/// `PR_GET_PDEATHSIG` is SIGKILL: the kernel kills this child when its
++	/// parent dies.
++	death_signal_is_kill: bool,
++}
++
++/// Decides the parent identity from facts alone. Accepted only as one of two
++/// attestations:
++/// - the envd pid from the init frame is the actual parent (`ProtocolOwner`),
++///   or
++/// - the launcher claim holds, the actual parent is pid 1 of this child's own
++///   namespace, and the parent-death signal is SIGKILL (`SupervisedLauncher`).
++/// A claim alone, or a SIGKILL alone, is refused, and so is parent pid 0 or 1
++/// in every case.
++fn classify_parent(parent_pid: u32, facts: ParentFacts) -> Result<ParentAttestation, ProcessError> {
+ 	if parent_pid <= 1 {
+ 		return Err(ProcessError::InvalidParentIdentity);
+ 	}
++	if facts.actual_parent > 1 && facts.actual_parent == i64::from(parent_pid) {
++		return Ok(ParentAttestation::ProtocolOwner);
++	}
++	if facts.launcher_claimed && facts.actual_parent == 1 && facts.death_signal_is_kill {
++		return Ok(ParentAttestation::SupervisedLauncher);
++	}
++	Err(ProcessError::InvalidParentIdentity)
++}
++
++/// Reads the kernel facts for this process and classifies its parent.
++fn attest_parent(
++	parent_pid: u32,
++	launcher_claimed: bool,
++) -> Result<ParentAttestation, ProcessError> {
+ 	#[cfg(unix)]
+-	{
++	let actual_parent = {
+ 		// SAFETY: getppid has no preconditions and does not access memory.
+-		let actual = unsafe { libc::getppid() };
+-		if actual <= 1 || u32::try_from(actual).ok() != Some(parent_pid) {
+-			return Err(ProcessError::InvalidParentIdentity);
+-		}
+-	}
+-	Ok(())
++		i64::from(unsafe { libc::getppid() })
++	};
++	#[cfg(not(unix))]
++	let actual_parent = i64::from(parent_pid);
++	classify_parent(parent_pid, ParentFacts {
++		actual_parent,
++		launcher_claimed,
++		death_signal_is_kill: parent_death_signal_is_kill(),
++	})
++}
++
++/// Whether the kernel sends SIGKILL to this process when its parent dies.
++#[cfg(target_os = "linux")]
++fn parent_death_signal_is_kill() -> bool {
++	let mut signal: libc::c_int = 0;
++	// SAFETY: PR_GET_PDEATHSIG writes one c_int through the pointer it is given,
++	// and `signal` outlives the call.
++	let status = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, std::ptr::addr_of_mut!(signal)) };
++	status == 0 && signal == libc::SIGKILL
++}
++
++/// Platforms without a readable parent-death signal never attest a launcher.
++#[cfg(not(target_os = "linux"))]
++fn parent_death_signal_is_kill() -> bool {
++	false
+ }
+ 
+ /// Starts a process-local watchdog. Protocol EOF is the pipe half of this
+@@ -1550,24 +1624,37 @@ fn validate_runtime_snapshot(snapshot: RuntimeSnapshot) -> Result<RuntimeSnapsho
+ pub async fn run_eval_child_entry() -> Result<(), ProcessError> {
+ 	let ShieldedProtocol { input, mut output, capture } = shield_protocol_fds()?;
+ 	let mut stdin = BufReader::new(input);
+-	let (token, parent_pid, capabilities, prelude, interrupt_grace) =
++	let (token, parent_pid, launcher_dies_with_parent, capabilities, prelude, interrupt_grace) =
+ 		match read_frame::<_, ParentFrame>(&mut stdin).await? {
+ 			Some(ParentFrame::Init {
+ 				token,
+ 				session_id: _,
+ 				parent_pid,
++				launcher_dies_with_parent,
+ 				capabilities,
+ 				prelude,
+ 				python_prelude: _,
+ 				interrupt_grace,
+-			}) => (token, parent_pid, capabilities, prelude, interrupt_grace.parse::<OmpDuration>()?),
++			}) => (
++				token,
++				parent_pid,
++				launcher_dies_with_parent,
++				capabilities,
++				prelude,
++				interrupt_grace.parse::<OmpDuration>()?,
++			),
+ 			Some(_) => {
+ 				return Err(ProcessError::Protocol(sf!("Init must be the first eval child frame",)));
+ 			},
+ 			None => return Ok(()),
+ 		};
+-	validate_parent_identity(parent_pid)?;
+-	start_parent_watchdog(parent_pid)?;
++	// Only the protocol owner gets the pid watchdog: under a launcher, envd is
++	// invisible and the watchdog would read the launcher's pid namespace as
++	// orphaning, killing the child.
++	match attest_parent(parent_pid, launcher_dies_with_parent)? {
++		ParentAttestation::ProtocolOwner => start_parent_watchdog(parent_pid)?,
++		ParentAttestation::SupervisedLauncher => {},
++	}
+ 	let (outgoing, outgoing_rx) = flume::bounded(1);
+ 	let child_host = Arc::new(ChildBridgeHost {
+ 		token,
+@@ -3060,13 +3147,129 @@ mod tests {
+ 		// SAFETY: getppid has no preconditions and does not access memory.
+ 		let parent = unsafe { libc::getppid() };
+ 		let parent = u32::try_from(parent).expect("parent PID is positive");
+-		validate_parent_identity(parent).expect("actual parent validates");
++		assert_eq!(
++			attest_parent(parent, false).expect("actual parent validates"),
++			ParentAttestation::ProtocolOwner
++		);
+ 		assert!(matches!(
+-			validate_parent_identity(parent.saturating_add(1)),
++			attest_parent(parent.saturating_add(1), false),
+ 			Err(ProcessError::InvalidParentIdentity)
+ 		));
+ 	}
+ 
++	fn facts(actual_parent: i64, launcher_claimed: bool, death_signal_is_kill: bool) -> ParentFacts {
++		ParentFacts { actual_parent, launcher_claimed, death_signal_is_kill }
++	}
++
++	fn refused(outcome: Result<ParentAttestation, ProcessError>) {
++		assert!(matches!(outcome, Err(ProcessError::InvalidParentIdentity)), "{outcome:?}");
++	}
++
++	#[test]
++	fn the_envd_pid_attests_the_protocol_owner_with_or_without_a_claim() {
++		assert_eq!(
++			classify_parent(4242, facts(4242, false, false)).unwrap(),
++			ParentAttestation::ProtocolOwner
++		);
++		assert_eq!(
++			classify_parent(4242, facts(4242, true, false)).unwrap(),
++			ParentAttestation::ProtocolOwner
++		);
++	}
++
++	#[test]
++	fn a_wrong_pid_is_refused_on_the_pid_path() {
++		refused(classify_parent(4242, facts(4243, false, false)));
++		// A claim cannot rescue a parent that is neither envd nor the namespace init.
++		refused(classify_parent(4242, facts(4243, true, true)));
++	}
++
++	#[test]
++	fn a_launcher_claim_without_a_parent_death_kill_is_refused() {
++		refused(classify_parent(4242, facts(1, true, false)));
++	}
++
++	#[test]
++	fn a_claim_with_no_supervision_is_refused() {
++		// No claim means no launcher: a namespace-init parent and a SIGKILL are not
++		// enough alone.
++		refused(classify_parent(4242, facts(1, false, true)));
++		refused(classify_parent(4242, facts(1, false, false)));
++	}
++
++	#[test]
++	fn a_launcher_claim_is_accepted_only_under_the_namespace_init_with_a_kill() {
++		assert_eq!(
++			classify_parent(4242, facts(1, true, true)).unwrap(),
++			ParentAttestation::SupervisedLauncher
++		);
++		// A parent that is not pid 1 is not the namespace init of this child.
++		refused(classify_parent(4242, facts(7, true, true)));
++	}
++
++	#[test]
++	fn parent_pid_zero_or_one_is_refused_whatever_the_facts() {
++		for parent_pid in [0, 1] {
++			refused(classify_parent(parent_pid, facts(1, true, true)));
++			refused(classify_parent(parent_pid, facts(i64::from(parent_pid), false, false)));
++		}
++	}
++
++	#[cfg(target_os = "linux")]
++	#[test]
++	fn the_parent_death_signal_is_read_back_from_the_kernel() {
++		// SAFETY: PR_SET_PDEATHSIG takes an integer signal; the value is disarmed
++		// below.
++		unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
++		assert!(parent_death_signal_is_kill());
++		// SAFETY: resetting to 0 disarms the signal this test armed.
++		unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong) };
++		assert!(!parent_death_signal_is_kill());
++	}
++	#[cfg(unix)]
++	#[test]
++	fn external_runner_parent_identity_matches_the_rust_rule() {
++		let runner = stage_external_runner().expect("stage the external runner");
++		let script = r#"import ast, signal, sys
++# Import would run the runner's module-level fd redirection, so only the pure function is loaded.
++tree = ast.parse(open(sys.argv[1]).read())
++function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_parent_identity_valid')
++namespace = {'signal': signal}
++exec(compile(ast.Module(body=[function], type_ignores=[]), sys.argv[1], 'exec'), namespace)
++check = namespace['_parent_identity_valid']
++def init(parent_pid, claim):
++    return {'kind': 'init', 'parent_pid': parent_pid, 'launcher_dies_with_parent': claim}
++cases = [
++    (init(4242, False), 4242, None, True),
++    (init(4242, True), 4242, None, True),
++    (init(4242, False), 4243, None, False),
++    (init(4242, True), 4243, 9, False),
++    (init(4242, True), 1, 9, True),
++    (init(4242, True), 1, None, False),
++    (init(4242, True), 1, 15, False),
++    (init(4242, False), 1, 9, False),
++    (init(4242, True), 7, 9, False),
++    (init(0, True), 1, 9, False),
++    (init(1, True), 1, 9, False),
++    ({'kind': 'init', 'parent_pid': '4242'}, 4242, None, False),
++]
++for frame, actual, signal_number, expected in cases:
++    got = check(frame, actual, signal_number)
++    if got is not expected:
++        raise SystemExit('case ' + repr(frame) + ' actual=' + str(actual) + ' signal=' + str(signal_number) + ': got ' + str(got) + ', want ' + str(expected))
++print('ok')
++"#;
++		let output = std::process::Command::new("python3")
++			.arg("-c")
++			.arg(script)
++			.arg(&runner)
++			.output()
++			.expect("run python3");
++		let _ = std::fs::remove_file(&runner);
++		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++		assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
++	}
++
+ 	#[test]
+ 	fn dead_kernel_cancellation_retries_only_without_caller_abort_and_only_once() {
+ 		assert!(should_retry_dead_kernel_cancellation(CellOutcome::Cancelled, false, false, true,));
+diff --git a/crates/envd/src/exec_sandbox.rs b/crates/envd/src/exec_sandbox.rs
+index aed2266e41..d10741e60d 100644
+--- a/crates/envd/src/exec_sandbox.rs
++++ b/crates/envd/src/exec_sandbox.rs
+@@ -666,6 +666,15 @@ impl ExecSandbox {
+ 		command
+ 	}
+ 
++	/// Whether the kernel launcher makes this command the child of a
++	/// `--die-with-parent` namespace init, so envd is not its parent. The
++	/// kernel SIGKILLs such a command when its launcher dies. `supervised`
++	/// alone does not imply a launcher: a backend without one, or an
++	/// unsupervised launch, makes no such claim.
++	pub(crate) fn launcher_dies_with_parent(&self) -> bool {
++		argv_dies_with_parent(self.wrapper.launcher(), self.wrapper.prefix_args())
++	}
++
+ 	/// Applies the compiled child environment policy.
+ 	pub(crate) fn resolve_env<I>(&self, environment: I) -> Vec<(OsString, OsString)>
+ 	where
+@@ -1902,6 +1911,47 @@ pub(crate) fn homebrew_shaped_prefix(root: &Path) -> PathBuf {
+ 	prefix
+ }
+ 
++/// Whether a launcher command line makes its command a `--die-with-parent`
++/// child: the flag must lead the launcher's own arguments, where bubblewrap
++/// takes it.
++fn argv_dies_with_parent(launcher: Option<&std::ffi::OsStr>, prefix_args: &[OsString]) -> bool {
++	launcher.is_some()
++		&& prefix_args
++			.first()
++			.is_some_and(|arg| arg.as_os_str() == "--die-with-parent")
++}
++
++#[cfg(test)]
++mod supervision_claim_tests {
++	use std::ffi::{OsStr, OsString};
++
++	use super::argv_dies_with_parent;
++
++	#[test]
++	fn a_supervised_bubblewrap_prefix_makes_the_claim() {
++		let prefix = [OsString::from("--die-with-parent"), OsString::from("--new-session")];
++		assert!(argv_dies_with_parent(Some(OsStr::new("/usr/bin/bwrap")), &prefix));
++	}
++
++	#[test]
++	fn an_unsupervised_prefix_makes_no_claim() {
++		let prefix = [OsString::from("--new-session"), OsString::from("--unshare-all")];
++		assert!(!argv_dies_with_parent(Some(OsStr::new("/usr/bin/bwrap")), &prefix));
++	}
++
++	#[test]
++	fn the_flag_must_lead_the_launcher_arguments() {
++		let prefix = [OsString::from("--new-session"), OsString::from("--die-with-parent")];
++		assert!(!argv_dies_with_parent(Some(OsStr::new("/usr/bin/bwrap")), &prefix));
++	}
++
++	#[test]
++	fn no_launcher_makes_no_claim_even_with_the_flag() {
++		let prefix = [OsString::from("--die-with-parent")];
++		assert!(!argv_dies_with_parent(None, &prefix));
++	}
++}
++
+ #[cfg(test)]
+ mod tests {
+ 	use std::cell::Cell;
+diff --git a/crates/sandbox/src/backends/landlock.rs b/crates/sandbox/src/backends/landlock.rs
+index fee341f5a5..cee9430597 100644
+--- a/crates/sandbox/src/backends/landlock.rs
++++ b/crates/sandbox/src/backends/landlock.rs
+@@ -958,35 +958,117 @@ fn install_relay_filter() -> Result<(), SandboxError> {
+ 
+ #[cfg(target_os = "linux")]
+ fn bring_loopback_up() -> io::Result<()> {
+-	// Bubblewrap creates the private namespace before invoking this helper, but
+-	// Linux leaves its loopback device down until its namespace owner enables it.
+-	// SAFETY: the fd and `ifreq` are initialized for the documented SIOC* ioctls.
++	// Bubblewrap brings its private loopback device up before this helper runs
++	// (`loopback_setup` under `--unshare-net`; observed as flags 0x9 on the
++	// BuildBuddy runner). Enabling a device that is down needs CAP_NET_ADMIN,
++	// which this helper does not hold, so SIOCSIFFLAGS runs only when `lo` is
++	// still down. A denied enable then fails the relay closed.
++	// SAFETY: the fd is initialized by a successful socket call and closed below.
+ 	let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+ 	if fd < 0 {
+ 		return Err(io::Error::last_os_error());
+ 	}
+-	let result = (|| {
+-		// SAFETY: zero initialization is valid for the C `ifreq` input buffer.
+-		let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+-		request.ifr_name[0] = b'l' as libc::c_char;
+-		request.ifr_name[1] = b'o' as libc::c_char;
+-		// SAFETY: SIOCGIFFLAGS fills the flags union member of `request`.
+-		if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } != 0 {
+-			return Err(io::Error::last_os_error());
+-		}
+-		// SAFETY: the preceding ioctl initialized this union member.
+-		unsafe { request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short };
+-		// SAFETY: SIOCSIFFLAGS consumes the initialized flags union member.
+-		if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } != 0 {
+-			return Err(io::Error::last_os_error());
+-		}
+-		Ok(())
+-	})();
++	let result =
++		ensure_loopback_up(|| read_loopback_flags(fd), |flags| write_loopback_flags(fd, flags));
+ 	// SAFETY: `fd` is owned by this function and is no longer used.
+ 	unsafe { libc::close(fd) };
+ 	result
+ }
+ 
++/// Enables loopback only when its flags show it down. `read_flags` must succeed
++/// first (a failed read never reaches `write_flags`), and `write_flags`
++/// receives the current flags with IFF_UP added, every other bit kept.
++#[cfg(target_os = "linux")]
++fn ensure_loopback_up(
++	read_flags: impl FnOnce() -> io::Result<libc::c_short>,
++	write_flags: impl FnOnce(libc::c_short) -> io::Result<()>,
++) -> io::Result<()> {
++	let flags = read_flags()?;
++	if flags & (libc::IFF_UP as libc::c_short) != 0 {
++		return Ok(());
++	}
++	write_flags(flags | (libc::IFF_UP as libc::c_short))
++}
++
++#[cfg(target_os = "linux")]
++fn loopback_request() -> libc::ifreq {
++	// SAFETY: zero initialization is valid for the C `ifreq` buffer.
++	let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
++	request.ifr_name[0] = b'l' as libc::c_char;
++	request.ifr_name[1] = b'o' as libc::c_char;
++	request
++}
++
++#[cfg(target_os = "linux")]
++fn read_loopback_flags(fd: libc::c_int) -> io::Result<libc::c_short> {
++	let mut request = loopback_request();
++	// SAFETY: SIOCGIFFLAGS fills the flags union member of `request`.
++	if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } != 0 {
++		return Err(io::Error::last_os_error());
++	}
++	// SAFETY: the preceding ioctl initialized this union member.
++	Ok(unsafe { request.ifr_ifru.ifru_flags })
++}
++
++#[cfg(target_os = "linux")]
++fn write_loopback_flags(fd: libc::c_int, flags: libc::c_short) -> io::Result<()> {
++	let mut request = loopback_request();
++	request.ifr_ifru.ifru_flags = flags;
++	// SAFETY: SIOCSIFFLAGS consumes the initialized flags union member.
++	if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } != 0 {
++		return Err(io::Error::last_os_error());
++	}
++	Ok(())
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod loopback_tests {
++	use std::{cell::Cell, io};
++
++	use super::ensure_loopback_up;
++
++	const LOOPBACK: libc::c_short = libc::IFF_LOOPBACK as libc::c_short;
++	const UP: libc::c_short = libc::IFF_UP as libc::c_short;
++
++	#[test]
++	fn a_loopback_that_is_already_up_is_never_rewritten() {
++		ensure_loopback_up(|| Ok(UP | LOOPBACK), |_| panic!("an up loopback must not be rewritten"))
++			.expect("up loopback is accepted");
++	}
++
++	#[test]
++	fn a_down_loopback_is_enabled_and_keeps_its_other_flags() {
++		let written = Cell::new(None);
++		ensure_loopback_up(
++			|| Ok(LOOPBACK),
++			|flags| {
++				written.set(Some(flags));
++				Ok(())
++			},
++		)
++		.expect("enable down loopback");
++		assert_eq!(written.get(), Some(UP | LOOPBACK));
++	}
++
++	#[test]
++	fn a_down_loopback_whose_enable_is_denied_fails_closed() {
++		let error =
++			ensure_loopback_up(|| Ok(LOOPBACK), |_| Err(io::Error::from_raw_os_error(libc::EPERM)))
++				.expect_err("a denied enable must fail the relay");
++		assert_eq!(error.raw_os_error(), Some(libc::EPERM));
++	}
++
++	#[test]
++	fn an_unreadable_loopback_fails_closed_without_writing() {
++		let error = ensure_loopback_up(
++			|| Err(io::Error::from_raw_os_error(libc::EPERM)),
++			|_| panic!("no write may follow a failed read"),
++		)
++		.expect_err("an unreadable loopback must fail the relay");
++		assert_eq!(error.raw_os_error(), Some(libc::EPERM));
++	}
++}
++
+ #[cfg(target_os = "linux")]
+ fn apply_landlock(path: &Path) -> Result<(), SandboxError> {
+ 	use landlock::{
+diff --git a/crates/sandbox/tests/bubblewrap.rs b/crates/sandbox/tests/bubblewrap.rs
+index 46dd96984a..5a8e4cad48 100644
+--- a/crates/sandbox/tests/bubblewrap.rs
++++ b/crates/sandbox/tests/bubblewrap.rs
+@@ -721,6 +721,102 @@ fn explicit_unix_socket_fails_closed_when_exact_enforcement_is_unavailable() {
+ 	}));
+ }
+ 
++/// A supervised command runs under its launcher's namespace init, so its parent
++/// is pid 1.
++#[cfg(target_os = "linux")]
++#[test]
++fn live_bubblewrap_supervised_command_is_parented_by_its_namespace_init() {
++	if !live_bubblewrap_available() {
++		return;
++	}
++	let mut spec = SandboxSpec::new("/bin/sh");
++	spec
++		.set_supervised(true)
++		.set_network(NetworkMode::Outbound)
++		.set_degradation(DegradationPolicy::AllowCaveats);
++	let wrapper = Runner::for_backend(Backend::Bubblewrap)
++		.wrap_template(&spec)
++		.expect("compile supervised wrapper");
++	assert!(
++		wrapper
++			.prefix_args()
++			.first()
++			.is_some_and(|arg| arg.as_os_str() == "--die-with-parent"),
++		"a supervised wrapper must lead with --die-with-parent"
++	);
++	let output = std::process::Command::new(wrapper.launcher().expect("kernel launcher"))
++		.args(wrapper.prefix_args())
++		.args(["/bin/sh", "-c", "exec grep -E '^(PPid|NSpid):' /proc/self/status"])
++		.output()
++		.expect("run supervised command");
++	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++	let status = String::from_utf8_lossy(&output.stdout).into_owned();
++	assert!(
++		status.lines().any(|line| line.trim_end() == "PPid:\t1"),
++		"the supervised command is not parented by its namespace init:\n{status}"
++	);
++}
++
++/// The kernel SIGKILLs a supervised command when the process that spawned its
++/// launcher dies: the command's stdout reaches EOF only once the spawner, the
++/// launcher and the command are gone.
++#[cfg(target_os = "linux")]
++#[test]
++fn live_bubblewrap_supervised_command_dies_when_its_spawner_is_killed() {
++	use std::{
++		io::{BufRead as _, BufReader, Read as _},
++		process::{Command, Stdio},
++		sync::mpsc,
++		time::Duration,
++	};
++	if !live_bubblewrap_available() {
++		return;
++	}
++	let mut spec = SandboxSpec::new("/bin/sh");
++	spec
++		.set_supervised(true)
++		.set_network(NetworkMode::Outbound)
++		.set_degradation(DegradationPolicy::AllowCaveats);
++	let wrapper = Runner::for_backend(Backend::Bubblewrap)
++		.wrap_template(&spec)
++		.expect("compile supervised wrapper");
++	// The spawner runs the launcher as its child without exec, as envd does, so
++	// killing it is exactly the parent death the launcher must observe.
++	let mut spawner = Command::new("/bin/sh")
++		.arg("-c")
++		.arg("\"$@\"; true")
++		.arg("spawner")
++		.arg(wrapper.launcher().expect("kernel launcher"))
++		.args(wrapper.prefix_args())
++		.args(["/bin/sh", "-c", "echo started; exec sleep 120"])
++		.stdout(Stdio::piped())
++		.spawn()
++		.expect("spawn the supervised command's spawner");
++	let stdout = spawner.stdout.take().expect("spawner stdout");
++	let (started_tx, started_rx) = mpsc::channel();
++	let (eof_tx, eof_rx) = mpsc::channel();
++	std::thread::spawn(move || {
++		let mut reader = BufReader::new(stdout);
++		let mut line = String::new();
++		let started = reader.read_line(&mut line).is_ok() && line == "started\n";
++		let _ = started_tx.send(started);
++		let mut rest = Vec::new();
++		let _ = reader.read_to_end(&mut rest);
++		let _ = eof_tx.send(());
++	});
++	assert!(
++		started_rx
++			.recv_timeout(Duration::from_secs(60))
++			.expect("the supervised command starts"),
++		"the supervised command did not print its start marker"
++	);
++	spawner.kill().expect("kill the spawner");
++	let _ = spawner.wait();
++	eof_rx
++		.recv_timeout(Duration::from_secs(30))
++		.expect("the supervised command outlived its spawner: its stdout stayed open");
++}
++
+ #[cfg(target_os = "linux")]
+ #[test]
+ fn wrapper_prefix_executes_and_filters_environment_names() {
+diff --git a/justfile b/justfile
+index a57becbad4..54c5f64bb7 100644
+--- a/justfile
++++ b/justfile
+@@ -688,3 +688,42 @@ measure-test-build label focus +pkgs:
+ [group('remote')]
+ measure-feature-builds *labels:
+     scripts/measure-feature-builds.sh {{ labels }}
++
++# TEMPORARY verification recipe (ConfinedChildrenFix): uncommitted, restored byte-for-byte before commit.
++[group('remote')]
++remote-tmp-confined mode:
++    #!/usr/bin/env bash
++    set -uo pipefail
++    rc=0
++    export NEXTEST_HIDE_PROGRESS_BAR=1
++    export OMP_REQUIRE_LIVE_BUBBLEWRAP=1
++    install_bwrap() { command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap); }
++    echo "== mode={{mode}} bwrap-before=$(command -v bwrap || echo absent)"
++    case "{{mode}}" in
++        baseline)
++            install_bwrap
++            echo "== bwrap: $(bwrap --version)"
++            cargo nextest run -p omp-app -p omp-driver --locked --no-fail-fast --status-level all --final-status-level all -E 'test(uds_clients_invoke_owner_eval_and_retain_ordinary_tools) | test(production_eval_covers_bridge_persistence_reset_timeout_cancellation_and_recovery) | test(a_workspace_write_phase_cannot_write_outside_the_workspace) | test(opt_in_py_eval_is_environment_routed_and_uses_a_fresh_namespace) | test(cancelled_exec_preserves_session_cwd_and_kills_term_ignoring_tree) | test(extension_prelude_helper_bridges_eval_without_registering_a_tool)' 2>&1 | cat || rc=$?
++            ;;
++        bwrap-full)
++            install_bwrap
++            echo "== bwrap: $(bwrap --version)"
++            cargo nextest run -p omp-sandbox -p omp-envd -p omp-driver -p omp-app -p omp-e2e --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat || rc=$?
++            ;;
++        clippy)
++            CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy -p omp-sandbox -p omp-envd -p omp-driver --all-targets --locked 2>&1 | cat || rc=$?
++            ;;
++        plain)
++            if command -v bwrap >/dev/null 2>&1; then sudo -n apt-get remove -y -qq bubblewrap || true; fi
++            echo "== plain: bwrap-now=$(command -v bwrap || echo absent)"
++            for pkg in omp-sandbox omp-envd omp-driver omp-app omp-e2e; do
++                echo "== plain package $pkg"
++                just remote-plain-test "$pkg" || rc=$?
++            done
++            ;;
++        *)
++            echo "unknown mode {{mode}}"; rc=2
++            ;;
++    esac
++    echo "== mode={{mode}} exit=$rc"
++    exit "$rc"
