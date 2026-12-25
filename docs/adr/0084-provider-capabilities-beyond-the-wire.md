@@ -705,3 +705,15 @@ This list replaces the "Still open" line in "Owner decisions of 2026-12-25 on pl
 Also carried from the council draft. The advisor did not rule on these:
 - **Too many explicit markers: degrade or reject.** Until the owner answers: today's drop of the earliest markers, plus a `BudgetExceeded` record.
 - **For confirmation:** the ceiling is a user archive setting with no managed source, and `PI_CACHE_RETENTION` is not honoured.
+
+## Owner answers of 2026-12-25 on the placement 1 questions
+
+Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had been through the EGM council, a judge, a reviewer and the advisor, which left it to the owner.
+
+- **P1-Q1, second half.** Keep today's codec match for unknown models. A model outside every catalog class keeps its automatic `5m` markers on the Anthropic codecs.
+- **P1-Q8.** Yes. `none`, the privacy ceiling and the route flag `disable_prompt_caching` also strip explicit `CachePoint` parts. Off means off. The privacy requirement then covers explicit parts too.
+- **P1-Q3.** Keep the `5m` marker for `CachePoint(Request)`.
+- **P1-Q4.** No default `prompt_cache_key`. The driver sends a key only when the caller supplies one.
+- **The `1h` gate.** No per-model gate. `1h` stays allowed on the direct Anthropic route.
+- **Responses `Long` retention.** Degrade with a recorded omission when the model lacks support, and `long` keeps meaning `24h` retention (today's mapping). `12h` stays a literal only. S7 is not needed for this answer.
+- **Still open:** too many explicit markers (degrade or reject). Until answered, today's drop of the earliest markers plus a `BudgetExceeded` record.

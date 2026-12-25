@@ -517,3 +517,15 @@ The guards, the path handling and the exits are wrong or missing.
 The advisor leaves the rest to the council: dropping rename detection, N2, the human exit in R6, the fold limit, and Q2 (carried records keep their `target`; O8 already answers it).
 
 Next: redraft S4 R2 and R4-R10 from the advisor's replacement text, kept in `docs/research/adr0082-s4-advisor-ruling-2026-12-25.md`, then judge and reviewer again.
+
+## Owner answers of 2026-12-25 on S4, S5, S6, S8 and S9
+
+Owner answers given in a form on 2026-12-25, relayed by the agent. The S4 items had been through the EGM council, a judge, a reviewer and the advisor; the others carry the 2026-12-24 council and readiness-review proposals.
+
+- **Manifest scope (S4).** Only the nearest dependency manifest above a finding's file can touch it. A lockfile never does. This was the advisor's recommendation.
+- **Named dependencies (S4, Q1).** Yes: findings name the dependencies they rely on in a later payload revision, filled in by the S6 producer. Until then the scope is the finding's file and its nearest manifest.
+- **A4 (S8).** Struck from the S8 gate. It never had text.
+- **O6 (S6).** A file is `Reviewed` only when its whole diff was reviewed and every required area succeeded. Otherwise it records the reason (omitted, truncated, cancelled, failed). S6's O6 condition is answered.
+- **S5.** S5 stays blocked until an authentic `review@1` recording exists, made after repairing the extension loader if that is needed. A synthetic recording never satisfies O5.
+- **S9 retention.** A standalone review journal is collected under the existing journal garbage-collection policy (`crates/journal/tests/gc.rs`), which the named test `the_review_journal_is_collected_per_policy` expects.
+- **Still open:** the S4 table, to be asked after the S4 redraft passes the judge and the reviewer.

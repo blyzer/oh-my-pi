@@ -1319,3 +1319,13 @@ A judge and a reviewer, each in a fresh context, read the draft. The judge found
 - **Tests.** Eight behaviours had no named test, and the `approval_digest` check compared the digest with itself. Confirmed. Six tests are added, one is listed as deferred, and two are widened.
 - **OV-7.** It was not marked as the drafter's choice. Confirmed. It is marked, and the points for the owner follow OV-9.
 - **Line cites.** "line 230" and "line 283" in the new text did not point at OD-2 and D6-G7. Confirmed. The new text cites the rule ids. Older cites in this record have the same fault and are not changed here.
+
+## Owner answers of 2026-12-25 on the override narrowings
+
+Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had been through the EGM council, a judge, a reviewer and the advisor, which left it to the owner.
+
+- **OV-7 kept.** No override applies to a phase that sets `require_independent`. The judge's `reject` stands there.
+- **OV-8 reversed.** An override may apply to a judge's `needs-human` decision, like any other discretionary rejection. Mandatory gates and failed or unverified evidence stay outside every override (OD-2, the owner's D3 decision).
+- **No standing approvals.** The operator approves each override after the rejection exists and after reading its feedback. The approval names the rejected attempt it overrides. An approval written before the rejection does not count. OV-1 to OV-5, the alternatives table and their tests are to be revised to this per-case flow.
+- **Run-level mark added.** The run's final record (`RunDone`) lists the phases settled by an override, so the run result shows it and the audit is not only on the phase settle.
+- **Next:** revise OV-1 to OV-9 and their tests for the per-case flow, the `needs-human` change and the run-level field, then a readiness review. RF-10 option A still holds: no override can be exercised until approvals are honored.
