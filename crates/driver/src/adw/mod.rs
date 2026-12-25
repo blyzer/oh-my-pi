@@ -48,8 +48,9 @@ pub struct PhaseResult {
 	/// correction. Legacy providers leave this empty when accepted; native
 	/// verification retains its evidence journal reference on acceptance too.
 	pub feedback:     Str,
-	/// Verdict decision recorded by the judge (e.g. "accept", "reject",
-	/// "needs-human"). Absent when the phase was judged without a verdict.
+	/// The decision the host settled: "accept", "reject" or "needs-human". A
+	/// judge's accept that the host did not count is "reject" (ADR 0053 RF-2).
+	/// Absent when the phase was judged without a verdict.
 	pub verdict:      Option<Str>,
 	/// Whether the judge route differs from the producer route (independent
 	/// review). Absent when not applicable.

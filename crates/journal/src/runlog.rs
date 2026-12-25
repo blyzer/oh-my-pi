@@ -296,9 +296,10 @@ pub struct PhaseSettle {
 	pub status:       SettleStatus,
 	/// Verbatim feedback of a rejection; empty otherwise.
 	pub feedback:     Str,
-	/// Verdict decision recorded by the judge (e.g. "accept", "reject",
-	/// "needs-human"). Absent when the settle was created before verdict
-	/// tracking was added.
+	/// The decision the host settled: "accept", "reject" or "needs-human". A
+	/// judge's accept that the host did not count is "reject" (ADR 0053 RF-2).
+	/// Absent when the phase had no verdict, and on a settle created before
+	/// verdict tracking was added.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub verdict:      Option<Str>,
 	/// Whether the judge route differs from the producer route (independent
