@@ -10,7 +10,7 @@
 //! rejection the host writes itself carries a [`SettleReason`] and a
 //! diagnostic that holds no judge text.
 
-use omp_core::{Str, StrMut, sf};
+use omp_core::{Str, StrMut};
 use omp_journal::runlog::{CriterionRecord, EvidenceRef, SettleReason};
 use omp_review::{CriterionVerdict, Decision, parse_verdict};
 use strum::IntoStaticStr;
@@ -54,8 +54,9 @@ pub(super) fn push_instruction(text: &mut StrMut) {
 /// - `needs_human` settles as `reject` does until a Run state exists. Its
 ///   settle string is `needs-human` (D4-G1).
 /// - An answer that does not parse settles rejected with the reason
-///   `verdict-unparseable`. The correction is the parse error's diagnostic,
-///   never the answer (D4-G2).
+///   `verdict-unparseable`. The correction is the name of the D4-G2 rule the
+///   answer broke and nothing else: no key, no criterion index, no parser
+///   sentence and never the answer (RF-5a).
 ///
 /// The judge's criteria and scores stay on every settle whose answer parsed,
 /// with `met` as the judge returned it (RF-1).
@@ -63,13 +64,9 @@ pub(super) fn settle(answer: &str, declared: &[Str]) -> PhaseResult {
 	let verdict = match parse_verdict(answer) {
 		Ok(verdict) => verdict,
 		Err(error) => {
-			// The diagnostic is the next attempt's correction, so the typed error is
-			// rendered here and nowhere else. It holds only values the parser chose.
-			// lintx-allow: error-format the correction is where this error is rendered
-			let diagnostic = sf!("{error}");
 			return PhaseResult {
 				accepted:     false,
-				feedback:     diagnostic,
+				feedback:     Str::new_static(error.rule().into()),
 				verdict:      Some(Str::new_static("reject")),
 				independent:  None,
 				independence: None,
@@ -203,6 +200,8 @@ fn per_thousand(score: f64) -> u16 {
 
 #[cfg(test)]
 mod tests {
+	use omp_review::{CriterionKey, VerdictKey, VerdictParseError};
+
 	use super::*;
 
 	/// Text only a judge could have written. No host diagnostic may hold it.
@@ -325,6 +324,130 @@ mod tests {
 			assert!(!result.feedback.contains(JUDGE_TEXT), "{answer:?}: {:?}", result.feedback);
 			assert_eq!(result.criteria, None, "{answer:?}");
 			assert_eq!((result.confidence, result.probability), (None, None), "{answer:?}");
+		}
+	}
+
+	/// ADR 0053 RF-5a: one answer for each [`VerdictParseError`] variant. The
+	/// correction is the rule's name and holds nothing else.
+	#[test]
+	fn unparseable_verdict_feedback_is_the_rule_name() {
+		// `%J` stands for the judge's text.
+		let top = |template: &str| template.replace("%J", JUDGE_TEXT);
+		// A verdict that parses up to its `criteria` entries.
+		let entries = |entries: &str| {
+			top(&format!(r#"{{"decision":"reject","feedback":"%J","criteria":[{entries}]}}"#))
+		};
+		let index = 0;
+		let key = CriterionKey::Met;
+		let cases = [
+			(top("ACCEPT %J"), VerdictParseError::NotOneJsonObject, "not-one-object"),
+			(
+				top(r#"{"decision":"accept","feedback":"","criteria":[],"%J":true}"#),
+				VerdictParseError::UnknownKey,
+				"unknown-key",
+			),
+			(
+				entries(r#"{"id":"c0","met":true,"evidence":[],"%J":1}"#),
+				VerdictParseError::CriterionUnknownKey { index },
+				"unknown-key",
+			),
+			(
+				top(r#"{"decision":"reject","feedback":"%J","criteria":[],"decision":"accept"}"#),
+				VerdictParseError::DuplicateKey { key: VerdictKey::Decision },
+				"duplicate-key",
+			),
+			(
+				top(r#"{"decision":"accept","feedback":"","criteria":[],"%J":1,"%J":2}"#),
+				VerdictParseError::DuplicateUnknownKey,
+				"duplicate-key",
+			),
+			(
+				entries(r#"{"id":"c0","met":true,"evidence":[],"met":false}"#),
+				VerdictParseError::CriterionDuplicateKey { index, key },
+				"duplicate-key",
+			),
+			(
+				entries(r#"{"id":"c0","met":true,"evidence":[],"%J":1,"%J":2}"#),
+				VerdictParseError::CriterionDuplicateUnknownKey { index },
+				"duplicate-key",
+			),
+			(
+				top(r#"{"feedback":"%J","criteria":[]}"#),
+				VerdictParseError::MissingKey { key: VerdictKey::Decision },
+				"missing-field",
+			),
+			(
+				entries(r#"{"id":"c0","evidence":[]}"#),
+				VerdictParseError::CriterionMissingKey { index, key },
+				"missing-field",
+			),
+			(
+				top(r#"{"decision":"reject","feedback":["%J"],"criteria":[]}"#),
+				VerdictParseError::WrongType { key: VerdictKey::Feedback },
+				"wrong-type",
+			),
+			(
+				entries(r#"{"id":"c0","met":"%J","evidence":[]}"#),
+				VerdictParseError::CriterionWrongType { index, key },
+				"wrong-type",
+			),
+			(entries(r#""%J""#), VerdictParseError::CriterionNotObject { index }, "wrong-type"),
+			(
+				top(r#"{"decision":"%J","feedback":"","criteria":[]}"#),
+				VerdictParseError::UnknownDecision,
+				"unknown-decision",
+			),
+			(
+				top(
+					r#"{"decision":"reject","feedback":"","criteria":[{"id":"c0","met":false,"evidence":["%J"]}]}"#,
+				),
+				VerdictParseError::EmptyFeedback,
+				"empty-feedback",
+			),
+			(
+				top(r#"{"decision":"reject","feedback":"%J","criteria":[],"confidence":2}"#),
+				VerdictParseError::ScoreOutOfRange { key: VerdictKey::Confidence },
+				"score-out-of-range",
+			),
+			(
+				entries(r#"{"id":"","met":true,"evidence":[]}"#),
+				VerdictParseError::CriterionIdEmpty { index },
+				"empty-criterion-id",
+			),
+			(
+				entries(r#"{"id":"%J","met":true,"evidence":[]}"#),
+				VerdictParseError::CriterionIdInvalid { index },
+				"invalid-criterion-id",
+			),
+			(
+				entries(r#"{"id":"c0","met":true,"evidence":[]},{"id":"c0","met":true,"evidence":[]}"#),
+				VerdictParseError::CriterionIdRepeated { index: 1 },
+				"duplicate-criterion-id",
+			),
+		];
+
+		// Eighteen cases with eighteen distinct variants: every variant has one.
+		let variants: Vec<_> = cases
+			.iter()
+			.map(|(_, error, _)| std::mem::discriminant(error))
+			.collect();
+		assert_eq!(variants.len(), 18);
+		for (at, variant) in variants.iter().enumerate() {
+			assert!(
+				!variants.iter().take(at).any(|seen| seen == variant),
+				"case {at} repeats a variant"
+			);
+		}
+
+		for (answer, error, name) in cases {
+			assert!(answer.contains(JUDGE_TEXT), "{answer}");
+			assert_eq!(parse_verdict(&answer), Err(error), "{answer}");
+			let result = settle(&answer, &[]);
+			assert!(!result.accepted, "{answer}");
+			assert_eq!(result.reason, Some(reason(SettleReason::VerdictUnparseable)), "{answer}");
+			assert_eq!(result.feedback, name, "{answer}");
+			assert!(!result.feedback.contains(JUDGE_TEXT), "{answer}");
+			assert!(!answer.contains(name), "{answer}: the answer does not hold the name");
 		}
 	}
 

@@ -210,6 +210,65 @@ pub enum VerdictParseError {
 	},
 }
 
+impl VerdictParseError {
+	/// The D4-G2 rule the answer broke (ADR 0053 RF-5a).
+	///
+	/// The eighteen variants map to eleven rules. The match has no wildcard
+	/// arm: a new variant does not compile until it has a rule.
+	pub const fn rule(self) -> VerdictRule {
+		match self {
+			Self::NotOneJsonObject => VerdictRule::NotOneObject,
+			Self::UnknownKey | Self::CriterionUnknownKey { .. } => VerdictRule::UnknownKey,
+			Self::DuplicateKey { .. }
+			| Self::DuplicateUnknownKey
+			| Self::CriterionDuplicateKey { .. }
+			| Self::CriterionDuplicateUnknownKey { .. } => VerdictRule::DuplicateKey,
+			Self::MissingKey { .. } | Self::CriterionMissingKey { .. } => VerdictRule::MissingField,
+			Self::WrongType { .. }
+			| Self::CriterionWrongType { .. }
+			| Self::CriterionNotObject { .. } => VerdictRule::WrongType,
+			Self::UnknownDecision => VerdictRule::UnknownDecision,
+			Self::EmptyFeedback => VerdictRule::EmptyFeedback,
+			Self::ScoreOutOfRange { .. } => VerdictRule::ScoreOutOfRange,
+			Self::CriterionIdEmpty { .. } => VerdictRule::EmptyCriterionId,
+			Self::CriterionIdInvalid { .. } => VerdictRule::InvalidCriterionId,
+			Self::CriterionIdRepeated { .. } => VerdictRule::DuplicateCriterionId,
+		}
+	}
+}
+
+/// The name of a D4-G2 rule (ADR 0053 RF-5a).
+///
+/// Its kebab-case string is the whole `verdict-unparseable` feedback, so that
+/// feedback holds no key, no criterion index and no parser sentence.
+#[derive(Clone, Copy, Debug, Eq, IntoStaticStr, PartialEq)]
+#[strum(serialize_all = "kebab-case")]
+pub enum VerdictRule {
+	/// The answer is not one JSON object and nothing else.
+	NotOneObject,
+	/// A required key is absent from the verdict or from a criterion entry.
+	MissingField,
+	/// A value has the wrong JSON type. A criterion entry that is not an
+	/// object fails this rule.
+	WrongType,
+	/// `decision` is not one of the three values.
+	UnknownDecision,
+	/// `feedback` is empty and the decision is not `accept`.
+	EmptyFeedback,
+	/// A score is not a finite number from 0 to 1.
+	ScoreOutOfRange,
+	/// A criterion id is the empty string.
+	EmptyCriterionId,
+	/// A criterion id is not empty and does not match `[a-z0-9-]+`.
+	InvalidCriterionId,
+	/// A criterion id equals the id of an earlier entry.
+	DuplicateCriterionId,
+	/// The verdict or a criterion entry has a key that D4-G3 does not list.
+	UnknownKey,
+	/// A key is repeated, also when D4-G3 does not list it.
+	DuplicateKey,
+}
+
 /// Parses a judge's whole answer as one strict verdict (ADR 0053 D4-G1,
 /// D4-G2, D4-G10).
 ///
@@ -951,6 +1010,42 @@ mod tests {
 			VerdictParseError::CriterionDuplicateUnknownKey { index: 3 }.to_string(),
 			"a key is repeated in criteria[3]"
 		);
+	}
+
+	/// ADR 0053 RF-5a.
+	#[test]
+	fn every_variant_maps_to_one_of_the_eleven_rule_names() {
+		let index = 0;
+		let key = VerdictKey::Feedback;
+		let criterion_key = CriterionKey::Met;
+		let cases = [
+			(VerdictParseError::NotOneJsonObject, "not-one-object"),
+			(VerdictParseError::UnknownKey, "unknown-key"),
+			(VerdictParseError::CriterionUnknownKey { index }, "unknown-key"),
+			(VerdictParseError::DuplicateKey { key }, "duplicate-key"),
+			(VerdictParseError::DuplicateUnknownKey, "duplicate-key"),
+			(VerdictParseError::CriterionDuplicateKey { index, key: criterion_key }, "duplicate-key"),
+			(VerdictParseError::CriterionDuplicateUnknownKey { index }, "duplicate-key"),
+			(VerdictParseError::MissingKey { key }, "missing-field"),
+			(VerdictParseError::CriterionMissingKey { index, key: criterion_key }, "missing-field"),
+			(VerdictParseError::WrongType { key }, "wrong-type"),
+			(VerdictParseError::CriterionWrongType { index, key: criterion_key }, "wrong-type"),
+			(VerdictParseError::CriterionNotObject { index }, "wrong-type"),
+			(VerdictParseError::UnknownDecision, "unknown-decision"),
+			(VerdictParseError::EmptyFeedback, "empty-feedback"),
+			(VerdictParseError::ScoreOutOfRange { key: VerdictKey::Confidence }, "score-out-of-range"),
+			(VerdictParseError::CriterionIdEmpty { index }, "empty-criterion-id"),
+			(VerdictParseError::CriterionIdInvalid { index }, "invalid-criterion-id"),
+			(VerdictParseError::CriterionIdRepeated { index }, "duplicate-criterion-id"),
+		];
+		assert_eq!(cases.len(), 18, "one case for each variant");
+		let mut names = BTreeSet::new();
+		for (error, name) in cases {
+			let rule: &'static str = error.rule().into();
+			assert_eq!(rule, name, "{error:?}");
+			names.insert(name);
+		}
+		assert_eq!(names.len(), 11);
 	}
 
 	#[test]

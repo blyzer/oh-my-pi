@@ -37,7 +37,8 @@ pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;
 pub use session::{ReviewDecision, ReviewDisposition, ReviewSession, ReviewSessionId};
 pub use verdict::{
-	CriterionKey, CriterionVerdict, Decision, Verdict, VerdictKey, VerdictParseError, parse_verdict,
+	CriterionKey, CriterionVerdict, Decision, Verdict, VerdictKey, VerdictParseError, VerdictRule,
+	parse_verdict,
 };
 
 /// Normalized review finding priority, ordered from release-blocking to minor.
