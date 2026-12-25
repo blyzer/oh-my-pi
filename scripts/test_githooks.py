@@ -5,7 +5,9 @@ Every test runs real git in a throwaway repository, so the hooks are exercised t
 them. Standard library only.
 """
 
+import json
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +21,8 @@ DELETE_MERGED = ROOT / "scripts/delete-merged-branch.sh"
 
 
 def clean_env(**extra):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "ALLOW_BRANCH_DELETE"))}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("GIT_", "ALLOW_BRANCH_DELETE", "OMP_PUSH_UNATTESTED"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", **extra)
     return env
 
@@ -221,7 +224,10 @@ class PrePushTests(RepoCase):
         self.git("branch", "-m", "trunk", "main")
         self.git("push", "-q", "origin", "main")  # before the hooks are in place
         self.git("switch", "-q", "-c", "feature")
-        self.git("commit", "-q", "--allow-empty", "-m", "work")
+        (self.repo / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/attest-local.py", self.repo / "scripts/attest-local.py")
+        self.git("add", "scripts/attest-local.py")
+        self.git("commit", "-q", "-m", "work")
         self.use_repo_hooks()
 
     def push(self, *refs, **env):
@@ -265,6 +271,71 @@ class PrePushTests(RepoCase):
         self.git("config", "omp.protectedBranches", "main release")
         self.assertNotEqual(self.push("feature:release").returncode, 0)
         self.assertEqual(self.push("feature:other").returncode, 0)
+
+    def attested_tip(self):
+        checker = runpy.run_path(str(ROOT / "scripts/attest-local.py"))
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        ledger = self.repo / "docs/attestations/omp2.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with ledger.open("a") as out:
+            for recipe in checker["PUSH_REQUIRED"]:
+                out.write(json.dumps({"commit": commit, "recipe": recipe, "runner": "local", "exit": 0,
+                                      "invocation": None, "attestation": "hook-test", "utc": "2026-12-25T00:00:00Z"}) + "\n")
+        self.git("add", "docs/attestations/omp2.jsonl")
+        self.git("commit", "-q", "-m", "record attestation")
+        return self.git("rev-parse", "HEAD").stdout.strip()
+
+    def test_blocks_an_unattested_omp2_push(self):
+        result = self.push("feature:omp2", OMP_PUSH_UNATTESTED="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing unattested omp2 push", result.stderr)
+        self.assertNotIn("omp2", self.remote_branches())
+        # The main/master override does not bypass the omp2 attestation check.
+        result = self.push("feature:omp2", ALLOW_PROTECTED_BRANCH="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing unattested omp2 push", result.stderr)
+
+    def test_allows_an_attested_omp2_push_using_the_pushed_sha_not_head(self):
+        tip = self.attested_tip()
+        (self.repo / "later.txt").write_text("not attested\n")
+        self.git("add", "later.txt")
+        self.git("commit", "-q", "-m", "later work")
+        result = self.push(f"{tip}:refs/heads/omp2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("omp2", self.remote_branches())
+        # A passing ledger in HEAD's ancestry does not cover the code change above.
+        result = self.push("feature:omp2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing unattested omp2 push", result.stderr)
+
+    def test_ignores_other_refs(self):
+        # No ledger exists; even a branch/tag named like omp2 must not trigger the check.
+        self.git("tag", "omp2")
+        for ref in ("feature:topic", "feature:omp2-topic", "refs/tags/omp2:refs/tags/omp2"):
+            with self.subTest(ref=ref):
+                result = self.push(ref)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("--check-push", result.stdout + result.stderr)
+
+    def test_ignores_omp2_deletions(self):
+        self.git("push", "-q", "--no-verify", "origin", "feature:omp2")
+        result = self.push("--delete", "omp2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("omp2", self.remote_branches())
+        self.assertNotIn("--check-push", result.stdout + result.stderr)
+
+    def test_override_allows_with_a_warning_naming_the_reason(self):
+        reason = "owner emergency recovery, ticket 42"
+        result = self.push("feature:omp2", OMP_PUSH_UNATTESTED=reason)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"WARNING: allowing unattested omp2 push: OMP_PUSH_UNATTESTED={reason}", result.stderr)
+        self.assertIn("omp2", self.remote_branches())
+
+    def test_checks_each_pushed_ref_even_when_a_topic_ref_comes_first(self):
+        result = self.push("feature:topic", "feature:omp2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing unattested omp2 push", result.stderr)
+        self.assertNotIn("omp2", self.remote_branches())
 
 
 class InstallerTests(RepoCase):

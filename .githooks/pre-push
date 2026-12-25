@@ -21,6 +21,23 @@ if [ -z "${ALLOW_PROTECTED_BRANCH:-}" ]; then
 		exit 1
 	fi
 fi
+# Check the object being pushed, not HEAD or the checkout's ledger. Deletions have a zero
+# local sha. A named owner override is separate from the main/master protection above.
+while read -r _lref lsha rref _rsha; do
+	[ "$rref" = refs/heads/omp2 ] || continue
+	[ "$lsha" = 0000000000000000000000000000000000000000 ] && continue
+	if ! python3 scripts/attest-local.py --check-push "$lsha"; then
+		if [ -n "${OMP_PUSH_UNATTESTED:-}" ]; then
+			echo "pre-push: WARNING: allowing unattested omp2 push: OMP_PUSH_UNATTESTED=$OMP_PUSH_UNATTESTED" >&2
+		else
+			echo "pre-push: refusing unattested omp2 push; attest the commit first." >&2
+			echo "An owner exception needs OMP_PUSH_UNATTESTED set to a non-empty reason." >&2
+			exit 1
+		fi
+	fi
+done <<EOF
+$input
+EOF
 chain=$(dirname "$0")/pre-push.chained
 if [ -x "$chain" ]; then
 	printf '%s\n' "$input" | "$chain" "$@"
