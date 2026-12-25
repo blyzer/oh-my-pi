@@ -69,7 +69,7 @@ fn settles(path: &Path) -> Vec<PhaseSettle> {
 
 /// Runs `FLOW` with `review_answer` as the Review's scripted answer. Returns
 /// the run's exit code, its settles and the text of the run journal.
-async fn run_flow(review_answer: &str) -> (u8, Vec<PhaseSettle>, String) {
+async fn run_flow(review_answer: &'static str) -> (u8, Vec<PhaseSettle>, String) {
 	let workspace = Workspace::new();
 	let scratch = tempfile::tempdir().expect("gateway scratch");
 	let gateway = Gateway::start(scratch.path()).await;
