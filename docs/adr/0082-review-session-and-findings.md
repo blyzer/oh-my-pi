@@ -448,3 +448,11 @@ Open for the owner: the S4 table, A4, O6, the S5 recording, and the S9 retention
 ## References
 
 ADR 0053 (independent verdicts; `VerificationIR` section, 2026-12-03); ADR 0079 (`CodeQueryResult` and OQ-17 O1); ADR 0049 (tiered integration); ADR 0036 (Python for extensions); ADR 0051 (ADW run journal); [`docs/research/oq-17-ir-comparison.md`](../research/oq-17-ir-comparison.md); [`docs/parked/2026-10-06-p14-p16-architecture-notes.md`](../parked/2026-10-06-p14-p16-architecture-notes.md); `crates/tools/src/review.rs`; `extensions/pr-review/`; `crates/journal/src/kind.rs`.
+
+## Owner decision of 2026-12-25 on S4
+
+Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted notes are the owner's own words.
+
+- **The S4 transition table is not confirmed. It is replaced.** Owner answer: "Replace unconditional obsolescence with dependency-aware finding invalidation. Preserve historical findings and their evidence. Relevant code or dependency changes trigger revalidation or reverification, while unrelated changes preserve the existing disposition. VerifiedResolved findings remain historically resolved but must support regression detection when their verification scope changes."
+- **What this supersedes:** the council's S4 table of 2026-12-24 (a head change makes `Open`, `Fixed`, `RejectedWithReason` and `Waived` `Obsolete`) and the A1 default. A head change no longer obsoletes by itself.
+- **What S4 now needs before its readiness review:** a definition of a finding's dependency scope (its file, anchor and any dependencies it names), the rule that decides when a change touches that scope, the disposition a touched finding moves to (revalidation for review findings, reverification for verified ones), and how a `VerifiedResolved` finding records the regression check. Untouched findings keep their disposition. Nothing historical is deleted. S8 (A1 to A7, A12) must be re-read against this rule.

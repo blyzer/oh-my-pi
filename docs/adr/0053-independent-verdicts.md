@@ -1153,3 +1153,14 @@ Gate: unchanged except that the owner released D4 from the C-5 gate on 2026-12-2
 - The release of D4 is recorded here as the instruction for this update gave it. The council document does not record it. It says only that the D4 type and parser slice continues.
 - The rest of the C-5 gated list is not released. D7 stays NOT-READY (RF-7). The D5 approval store waits on RF-10.
 - Next: the owner's answer on RF-10, then a fresh readiness review.
+
+## Owner decision of 2026-12-25 on D3
+
+Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted notes are the owner's own words.
+
+- **D3 overturned: an approved claim may override a discretionary judge rejection.** This reverses the council's 3-to-0 tie-break ruling of 2026-12-24 (CR-D3, RF-2 where it applies to claims). Owner note: "Operator approval may override discretionary judge rejection, but cannot bypass mandatory gates or convert failed or unverified evidence into verified evidence. Record overrides as distinct, auditable dispositions with their scope, justification, and evidence."
+- **What binds now:**
+  - A mandatory verification or security gate that did not pass always rejects (OD-2, line 230). An override never makes evidence verified.
+  - An override is its own disposition, separate from a judge accept and from claim-only acceptance. It records its scope, its justification and the evidence it rests on. The settle shape for it is not yet written (it belongs with RF-5's reason codes and D6).
+- **What it does not change today:** RF-10 option A still holds, so no OD-2 approval is honored until an authenticated principal and producer write isolation exist. This decision governs what an approval does once approvals are honored.
+- **Text to revise:** CR-D3, D5-G5, D5-G9, RF-2 and the R2 note still say the judge prevails. They are superseded by this section and are to be rewritten in the next text pass, with a named test for the override disposition.

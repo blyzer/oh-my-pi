@@ -345,3 +345,11 @@ Two fresh-context reviewers on `anthropic/claude-sonnet-5-5`, an implementation-
 - **Owner decisions.** P1-Q1 (caching on by default, and the default for unknown models), the `1h` gate, degrade or reject on too many markers, Responses `Long` retention on unsupported models and the `12h` TTL, P1-Q3, P1-Q4 (a driver default `prompt_cache_key`), and P1-Q8 (whether `none` strips explicit points).
 - **Council can settle.** "Off" adds no routing requirement, the omission-record owner, the complete delta table, the cache-key rule split, and the P1-Q12 evidence read.
 - **Next.** The test-only slice above can start now. Production changes wait on the owner decisions.
+
+## Owner decisions of 2026-12-25 on placement 2 and P1-Q1
+
+Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted notes are the owner's own words.
+
+- **Placement 2: the lock stands; build a local alternative.** Hosted programmatic tool calling (Anthropic `code_execution`, OpenAI `programmatic_tool_calling`) is not adopted, because `AGENTS.md:570` forbids vendor server-side tools. Instead, a local tool loop runs model-written code in the embedded free-threaded CPython runtime and routes its tool calls to the harness executor. Owner note: "this should be in settings allowing activate or deactivate". So the local loop sits behind a setting that turns it on or off. It is a different capability from either vendor's hosted feature, and needs its own design before code.
+- **P1-Q1: prompt caching stays on by default.** Owner note: "Keep prompt caching enabled by default, with provider-, model-, and session-scoped configuration. Support disabling caching, configurable TTL, automatic cache optimization, cache hit/miss telemetry, and enforcement of applicable privacy and data-retention policies. Preserve OMP1's ability to deactivate caching." These become requirements on the placement 1 policy: settings scoped per provider, per model and per session; an off switch; a configurable TTL; automatic breakpoint optimization; hit and miss telemetry from provider usage fields; and a privacy and retention check before caching (for example no long TTL where a retention policy forbids it).
+- **Still open:** P1-Q3, P1-Q4, P1-Q8, the `1h` gate and Responses `Long` retention.
