@@ -6,9 +6,10 @@ use omp_journal::{
 	Journal, JournalError,
 	idempotency::IdempotencyKey,
 	runlog::{
-		EffectKey, INDEPENDENCE_RULE, IndependenceCause, IndependenceReason, IndependenceRecord,
-		IndependenceValue, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog,
-		RunLogError, RunRecord, RunStart, SettleStatus, vocabulary,
+		CriterionRecord, EffectKey, EvidenceRef, INDEPENDENCE_RULE, IndependenceCause,
+		IndependenceReason, IndependenceRecord, IndependenceValue, InputVersion, PHASE_SETTLE,
+		PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, RunStart,
+		SettleReason, SettleStatus, vocabulary,
 	},
 };
 use omp_review::{
@@ -97,6 +98,10 @@ fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
 		verdict: None,
 		independent: None,
 		independence: None,
+		reason: None,
+		criteria: None,
+		confidence: None,
+		probability: None,
 	})
 }
 
@@ -437,5 +442,123 @@ fn a_journal_cannot_claim_a_verdict_is_independent() {
 			serde_json::from_str::<PhaseSettle>(&json).is_err(),
 			"a settle claiming `{claimed}` must not parse"
 		);
+	}
+}
+
+/// ADR 0053 D4-G9 and RF-5: `reason`, `criteria`, `confidence` and
+/// `probability` are additive on `adw.phase.settle@1`. A run journal whose
+/// settle was written before they existed still reads, resumes and takes more
+/// records, and that settle records none of them.
+#[test]
+fn a_settle_written_before_the_verdict_fields_existed_still_replays() {
+	let directory = tempdir().expect("tempdir");
+	let path = directory.path().join("run.oms");
+	RunLog::create(&path, start("d1"))
+		.expect("create")
+		.append(&dispatch(1))
+		.expect("dispatch");
+	{
+		// The bytes a build before this change wrote for a judged rejection.
+		let (mut journal, entries) = Journal::open_with(&path, vocabulary()).expect("open");
+		journal
+			.append(omp_journal::EntryDraft {
+				kind:  omp_journal::Kind::new(PHASE_SETTLE, 1).expect("kind"),
+				by:    entries.last().map(|entry| entry.id),
+				prior: None,
+				label: None,
+				data:  Str::new_static(
+					r#"{"phase":"build","attempt":1,"status":"rejected","feedback":"tests missing","verdict":"reject"}"#,
+				),
+			})
+			.expect("an old settle");
+	}
+
+	let records = RunLog::read(&path).expect("a journal with an old settle reads");
+	let RunRecord::Settle(old) = &records[2] else {
+		panic!("expected a settle, got {:?}", records[2]);
+	};
+	assert_eq!(old.status, SettleStatus::Rejected);
+	assert_eq!(old.feedback, "tests missing");
+	assert_eq!(old.verdict.as_deref(), Some("reject"));
+	assert_eq!(old.reason, None);
+	assert_eq!(old.criteria, None);
+	assert_eq!(old.confidence, None);
+	assert_eq!(old.probability, None);
+
+	let (mut log, resumed) =
+		RunLog::open(&path, "d1").expect("a journal with an old settle resumes");
+	assert_eq!(resumed.len(), 3);
+	log.append(&dispatch(2))
+		.expect("append after an old settle");
+}
+
+/// A settle with none of the new fields serializes to the bytes it had before
+/// they existed, so a phase with no verdict adds nothing to the journal.
+#[test]
+fn absent_verdict_fields_are_not_serialized() {
+	let RunRecord::Settle(settle) = settle(1, SettleStatus::Accepted) else {
+		unreachable!("settle() builds a Settle");
+	};
+	assert_eq!(
+		serde_json::to_string(&settle).expect("serialize"),
+		r#"{"phase":"build","attempt":1,"status":"accepted","feedback":""}"#
+	);
+}
+
+/// The settle keeps the judge's `met` beside the host's `resolved` for each
+/// reference (ADR 0053 RF-1), and the scores as integers per thousand (D4-G9).
+#[test]
+fn a_judged_settle_round_trips_its_reason_criteria_and_scores() {
+	let RunRecord::Settle(mut settle) = settle(1, SettleStatus::Rejected) else {
+		unreachable!("settle() builds a Settle");
+	};
+	settle.reason = Some(Str::new_static(SettleReason::AcceptNotCounted.into_str()));
+	settle.criteria = Some(vec![CriterionRecord {
+		id:       Str::new_static("c1"),
+		met:      true,
+		evidence: vec![EvidenceRef {
+			reference: Str::new_static("gate:unit-tests"),
+			resolved:  false,
+			digest:    None,
+		}],
+	}]);
+	settle.confidence = Some(800);
+	settle.probability = Some(1000);
+
+	let json = serde_json::to_string(&settle).expect("serialize");
+	assert!(
+		json.ends_with(
+			r#""reason":"accept-not-counted","criteria":[{"id":"c1","met":true,"evidence":[{"reference":"gate:unit-tests","resolved":false}]}],"confidence":800,"probability":1000}"#
+		),
+		"{json}"
+	);
+	let back: PhaseSettle = serde_json::from_str(&json).expect("parse");
+	assert_eq!(back, settle);
+}
+
+/// The `reason` codes are the closed table of ADR 0053 RF-5. The match is
+/// exhaustive, so a new code has to be given its wire string here.
+#[test]
+fn settle_reason_codes_are_the_fixed_table() {
+	let codes = [
+		SettleReason::EvidenceUncomputable,
+		SettleReason::Unverified,
+		SettleReason::IndependenceRequired,
+		SettleReason::VerdictUnparseable,
+		SettleReason::AcceptNotCounted,
+		SettleReason::ReviewerFloor,
+		SettleReason::JudgeExcluded,
+	];
+	for code in codes {
+		let expected = match code {
+			SettleReason::EvidenceUncomputable => "evidence-uncomputable",
+			SettleReason::Unverified => "unverified",
+			SettleReason::IndependenceRequired => "independence-required",
+			SettleReason::VerdictUnparseable => "verdict-unparseable",
+			SettleReason::AcceptNotCounted => "accept-not-counted",
+			SettleReason::ReviewerFloor => "reviewer-floor",
+			SettleReason::JudgeExcluded => "judge-excluded",
+		};
+		assert_eq!(code.into_str(), expected);
 	}
 }

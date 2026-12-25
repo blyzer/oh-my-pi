@@ -587,6 +587,10 @@ mod tests {
 			verdict: None,
 			independent: None,
 			independence: None,
+			reason: None,
+			criteria: None,
+			confidence: None,
+			probability: None,
 		})
 	}
 

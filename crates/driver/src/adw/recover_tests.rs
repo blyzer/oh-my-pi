@@ -123,6 +123,10 @@ impl AdwHost for Shipper {
 			verdict:      None,
 			independent:  None,
 			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
 		}))
 	}
 
@@ -143,6 +147,10 @@ impl AdwHost for Shipper {
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
 				accepted:     false,
@@ -150,6 +158,10 @@ impl AdwHost for Shipper {
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			}),
 		}))
 	}

@@ -47,6 +47,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
 	AdwHost, PhaseResult, PhaseSpec, independence,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
+	verdict,
 };
 use crate::{
 	cfg::CfgFiles,
@@ -526,6 +527,10 @@ impl ProductionAdwHost {
 					verdict:      None,
 					independent:  None,
 					independence: None,
+					reason:       None,
+					criteria:     None,
+					confidence:   None,
+					probability:  None,
 				});
 			},
 			Err(error) => return Err(ProductionError::Execution(error)),
@@ -553,6 +558,10 @@ impl ProductionAdwHost {
 								verdict: None,
 								independent: None,
 								independence: None,
+								reason: None,
+								criteria: None,
+								confidence: None,
+								probability: None,
 							});
 					 },
 				 };
@@ -570,6 +579,10 @@ impl ProductionAdwHost {
 						verdict:      None,
 						independent:  None,
 						independence: None,
+						reason:       None,
+						criteria:     None,
+						confidence:   None,
+						probability:  None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) => {
@@ -583,6 +596,10 @@ impl ProductionAdwHost {
 						verdict:      None,
 						independent:  None,
 						independence: None,
+						reason:       None,
+						criteria:     None,
+						confidence:   None,
+						probability:  None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {
@@ -796,6 +813,10 @@ impl AdwHost for ProductionAdwHost {
 							}),
 							independent:  None,
 							independence: None,
+							reason:       None,
+							criteria:     None,
+							confidence:   None,
+							probability:  None,
 						})
 					},
 					Err(_) => Ok(PhaseResult {
@@ -808,6 +829,10 @@ impl AdwHost for ProductionAdwHost {
 						verdict:      Some(Str::new_static("reject")),
 						independent:  None,
 						independence: None,
+						reason:       None,
+						criteria:     None,
+						confidence:   None,
+						probability:  None,
 					}),
 				}
 			},
@@ -854,7 +879,7 @@ impl AdwHost for ProductionAdwHost {
 				.flatten();
 				let mut result = judge_with_verification(
 					phase.kind,
-					answer,
+					answer.as_str(),
 					*accept_on_claim,
 					&observations,
 					policy.as_ref(),
@@ -910,20 +935,23 @@ fn phase_prompt(
 		text.push_str(correction.as_str());
 	}
 	if phase.kind == PhaseKind::Review {
-		text.push_str(
-			"\n\nAnswer with ACCEPT on its own first line when the work meets the bar, or REJECT \
-			 followed by exactly what must change.",
-		);
+		text.push_str("\n\n");
+		verdict::push_instruction(&mut text);
 	}
 	text.freeze()
 }
 
 /// Reads a model phase's verdict.
 ///
-/// A review phase judges, so its answer is the verdict and an unparseable
-/// answer is a rejection — a reviewer that did not say ACCEPT has not
-/// accepted. A producing phase reports completion, so any answer stands.
-fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
+/// A review phase judges, so its answer is the verdict: the one JSON object of
+/// ADR 0053 D4-G3, settled by [`verdict::settle`]. An answer that does not
+/// parse is a rejection, and there is no first-word fallback (D4-G11). A
+/// producing phase reports completion, so any answer stands.
+///
+/// No phase can declare criteria yet (D5 is gated), so a Review is settled
+/// against an empty declared set: an `accept` with an empty `criteria` list
+/// counts, and an `accept` that names any criterion is not counted (D4-G6).
+fn judge(kind: PhaseKind, answer: &str) -> PhaseResult {
 	if kind != PhaseKind::Review {
 		return PhaseResult {
 			accepted:     true,
@@ -931,34 +959,17 @@ fn judge(kind: PhaseKind, answer: Str) -> PhaseResult {
 			verdict:      None,
 			independent:  None,
 			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
 		};
 	}
-	if answer
-		.as_str()
-		.split_whitespace()
-		.next()
-		.is_some_and(|word| word.eq_ignore_ascii_case("accept"))
-	{
-		PhaseResult {
-			accepted:     true,
-			feedback:     Str::empty(),
-			verdict:      Some(Str::new_static("accept")),
-			independent:  None,
-			independence: None,
-		}
-	} else {
-		PhaseResult {
-			accepted:     false,
-			feedback:     answer,
-			verdict:      Some(Str::new_static("reject")),
-			independent:  None,
-			independence: None,
-		}
-	}
+	verdict::settle(answer, &[])
 }
 
 #[cfg(test)]
-fn judge_delegated(kind: PhaseKind, answer: Str) -> PhaseResult {
+fn judge_delegated(kind: PhaseKind, answer: &str) -> PhaseResult {
 	if kind != PhaseKind::Review && answer.trim().is_empty() {
 		return PhaseResult {
 			accepted:     false,
@@ -968,12 +979,16 @@ fn judge_delegated(kind: PhaseKind, answer: Str) -> PhaseResult {
 			verdict:      None,
 			independent:  None,
 			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
 		};
 	}
 	judge(kind, answer)
 }
 
-/// Whether a `Review` reaches its own first-word verdict: no policy gates it,
+/// Whether a `Review` reaches its own verdict: no policy gates it,
 /// or the policy evaluates to a pass. A failed, inconclusive or unevaluable
 /// gate rejects before the reviewer is read, so that rejection says nothing
 /// about the reviewer's independence (ADR 0053 Slice B amendment, item 2).
@@ -996,18 +1011,18 @@ fn review_reaches_own_verdict(
 /// rule (ADR 0053 D1, O1).
 ///
 /// A verification policy gates every phase kind first. A failed, inconclusive
-/// or unevaluable required gate rejects the phase, even when a reviewer says
-/// ACCEPT or the phase declares `accept_on_claim`. A
+/// or unevaluable required gate rejects the phase, even when a reviewer
+/// accepts or the phase declares `accept_on_claim`. A
 /// `VerificationPolicy::evaluate` error is such a rejection and never falls
 /// through to claim acceptance. When the gate passes, a producing phase is
-/// accepted and a Review phase still needs its first-word ACCEPT.
+/// accepted and a Review phase still needs its own `accept` verdict.
 ///
-/// With no policy there is no gate: a Review keeps its first-word verdict, and
-/// a producing phase is accepted only when it declares `accept_on_claim`;
+/// With no policy there is no gate: a Review keeps its own verdict, and a
+/// producing phase is accepted only when it declares `accept_on_claim`;
 /// otherwise it is rejected as unverified.
 fn judge_with_verification(
 	kind: PhaseKind,
-	answer: Str,
+	answer: &str,
 	accept_on_claim: bool,
 	observations: &[CheckObservation],
 	policy: Option<&VerificationPolicy>,
@@ -1026,6 +1041,10 @@ fn judge_with_verification(
 					verdict:      Some(Str::new_static("accept")),
 					independent:  None,
 					independence: None,
+					reason:       None,
+					criteria:     None,
+					confidence:   None,
+					probability:  None,
 				},
 				GateVerdict::Fail => {
 					let failed: Vec<&str> = assessment
@@ -1040,6 +1059,10 @@ fn judge_with_verification(
 						verdict:      Some(Str::new_static("reject")),
 						independent:  None,
 						independence: None,
+						reason:       None,
+						criteria:     None,
+						confidence:   None,
+						probability:  None,
 					}
 				},
 				GateVerdict::Inconclusive => {
@@ -1058,6 +1081,10 @@ fn judge_with_verification(
 						verdict:      Some(Str::new_static("reject")),
 						independent:  None,
 						independence: None,
+						reason:       None,
+						criteria:     None,
+						confidence:   None,
+						probability:  None,
 					}
 				},
 			},
@@ -1075,13 +1102,16 @@ fn judge_with_verification(
 					verdict:      Some(Str::new_static("reject")),
 					independent:  None,
 					independence: None,
+					reason:       None,
+					criteria:     None,
+					confidence:   None,
+					probability:  None,
 				}
 			},
 		};
 	}
 
-	// Without a policy there is no gate to consult: a Review keeps its first-word
-	// verdict.
+	// Without a policy there is no gate to consult: a Review keeps its own verdict.
 	if kind == PhaseKind::Review {
 		return judge(kind, answer);
 	}
@@ -1097,6 +1127,10 @@ fn judge_with_verification(
 			verdict:      Some(Str::new_static("accept")),
 			independent:  None,
 			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
 		};
 	}
 
@@ -1110,6 +1144,10 @@ fn judge_with_verification(
 		verdict:      Some(Str::new_static("reject")),
 		independent:  None,
 		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
 	}
 }
 
@@ -1309,24 +1347,88 @@ requires = { network = "disabled" }
 		));
 	}
 
+	/// A reviewer's `accept`, with the empty criteria list of a phase that
+	/// declares none (ADR 0053 D4-G3).
+	const ACCEPT: &str = r#"{"decision":"accept","feedback":"","criteria":[]}"#;
+	/// A reviewer's `reject`.
+	const REJECT: &str = r#"{"decision":"reject","feedback":"the tests are missing","criteria":[]}"#;
+
 	#[test]
-	fn a_reviewer_that_did_not_say_accept_has_not_accepted() {
-		assert!(judge(PhaseKind::Review, sf!("ACCEPT")).accepted);
-		assert!(judge(PhaseKind::Review, sf!("  accept\nlooks good")).accepted);
-		let rejected = judge(PhaseKind::Review, sf!("REJECT the tests are missing"));
+	fn a_reviewer_that_did_not_return_an_accept_verdict_has_not_accepted() {
+		assert!(judge(PhaseKind::Review, ACCEPT).accepted);
+		let rejected = judge(PhaseKind::Review, REJECT);
 		assert!(!rejected.accepted);
-		assert_eq!(rejected.feedback, sf!("REJECT the tests are missing"));
-		// An empty or off-script answer is not an acceptance.
-		assert!(!judge(PhaseKind::Review, Str::empty()).accepted);
-		assert!(!judge(PhaseKind::Review, sf!("acceptable with changes")).accepted);
+		assert_eq!(rejected.feedback, "the tests are missing");
+		// There is no first-word fallback (ADR 0053 D4-G11): the answers the old
+		// parse accepted are prose now, and an empty or off-script answer is not
+		// an acceptance either.
+		for answer in ["ACCEPT", "  accept\nlooks good", "", "acceptable with changes"] {
+			let result = judge(PhaseKind::Review, answer);
+			assert!(!result.accepted, "{answer:?}");
+			assert_eq!(result.reason.as_deref(), Some("verdict-unparseable"), "{answer:?}");
+		}
 		// A producing phase reports completion rather than a verdict.
-		assert!(judge(PhaseKind::Agent, sf!("done")).accepted);
+		assert!(judge(PhaseKind::Agent, "done").accepted);
+	}
+
+	/// ADR 0053 RF-5: the host writes `reason` on the rejections it writes
+	/// itself, with a code of the fixed table. A judge's own `reject` or
+	/// `needs_human`, a gate rejection and an acceptance leave it absent.
+	#[test]
+	fn host_rejection_reasons_use_fixed_codes_in_reason_field() {
+		use crate::verification::{CheckOutcome, InconclusiveReason};
+		let review =
+			|answer: &str| judge_with_verification(PhaseKind::Review, answer, false, &[], None);
+
+		// The host's own rejections of a judge's answer.
+		let unparseable = review("ACCEPT");
+		assert!(is_rejection(&unparseable));
+		assert_eq!(unparseable.reason.as_deref(), Some("verdict-unparseable"));
+		let not_counted = review(
+			r#"{"decision":"accept","feedback":"","criteria":[{"id":"c1","met":true,"evidence":["diff"]}]}"#,
+		);
+		assert!(is_rejection(&not_counted));
+		assert_eq!(not_counted.reason.as_deref(), Some("accept-not-counted"));
+
+		// The judge's own decisions.
+		assert_eq!(review(ACCEPT).reason, None);
+		assert_eq!(review(REJECT).reason, None);
+		let needs_human =
+			review(r#"{"decision":"needs_human","feedback":"a person must decide","criteria":[]}"#);
+		assert!(!needs_human.accepted);
+		assert_eq!(needs_human.feedback, "a person must decide");
+		assert_eq!(needs_human.reason, None);
+
+		// A gate rejection keeps its verification feedback and no reason.
+		let unevaluable = {
+			let (policy, passing) = gated(CheckOutcome::Passed);
+			let duplicated = vec![passing[0].clone(), passing[0].clone()];
+			judge_with_verification(PhaseKind::Review, ACCEPT, false, &duplicated, Some(&policy))
+		};
+		let gate_rejections =
+			[CheckOutcome::Failed, CheckOutcome::Inconclusive(InconclusiveReason::NotRun)].map(
+				|outcome| {
+					let (policy, observations) = gated(outcome);
+					judge_with_verification(
+						PhaseKind::Review,
+						ACCEPT,
+						false,
+						&observations,
+						Some(&policy),
+					)
+				},
+			);
+		for rejected in gate_rejections.iter().chain([&unevaluable]) {
+			assert!(is_rejection(rejected));
+			assert!(rejected.feedback.contains("Verification"), "{:?}", rejected.feedback);
+			assert_eq!(rejected.reason, None, "{:?}", rejected.feedback);
+		}
 	}
 
 	#[test]
 	fn judge_with_verification_accepts_on_claim() {
 		// A phase with accept_on_claim is accepted on its completion claim.
-		let result = judge_with_verification(PhaseKind::Agent, sf!("done"), true, &[], None);
+		let result = judge_with_verification(PhaseKind::Agent, "done", true, &[], None);
 		assert!(result.accepted);
 		assert!(result.feedback.is_empty());
 	}
@@ -1334,19 +1436,22 @@ requires = { network = "disabled" }
 	#[test]
 	fn judge_with_verification_rejects_unverified_phase() {
 		// A phase without accept_on_claim is rejected (unverified-by-default).
-		let result = judge_with_verification(PhaseKind::Agent, sf!("done"), false, &[], None);
+		let result = judge_with_verification(PhaseKind::Agent, "done", false, &[], None);
 		assert!(!result.accepted);
 		assert!(result.feedback.contains("accept_on_claim"));
 	}
 
 	#[test]
-	fn judge_with_verification_review_phase_uses_first_word() {
-		// Review phases still use first-word parse regardless of accept_on_claim.
-		assert!(judge_with_verification(PhaseKind::Review, sf!("ACCEPT"), false, &[], None).accepted);
-		assert!(
-			!judge_with_verification(PhaseKind::Review, sf!("REJECT"), false, &[], None).accepted
-		);
-		assert!(!judge_with_verification(PhaseKind::Review, Str::empty(), false, &[], None).accepted);
+	fn judge_with_verification_review_phase_uses_its_verdict() {
+		// A Review phase is settled by its verdict regardless of accept_on_claim.
+		for accept_on_claim in [false, true] {
+			let review = |answer: &str| {
+				judge_with_verification(PhaseKind::Review, answer, accept_on_claim, &[], None)
+			};
+			assert!(review(ACCEPT).accepted);
+			assert!(!review(REJECT).accepted);
+			assert!(!review("").accepted);
+		}
 	}
 
 	/// Every phase kind. The match is exhaustive, so adding a kind forces this
@@ -1390,13 +1495,12 @@ requires = { network = "disabled" }
 
 	#[test]
 	fn a_failed_required_gate_rejects_every_phase_kind_even_when_the_judge_accepts() {
-		// ADR 0053 acceptance test 1: the judge says ACCEPT and the phase claims
+		// ADR 0053 acceptance test 1: the judge accepts and the phase claims
 		// completion, and the failed gate still decides.
 		use crate::verification::CheckOutcome;
 		let (policy, observations) = gated(CheckOutcome::Failed);
 		for kind in every_kind() {
-			let result =
-				judge_with_verification(kind, sf!("ACCEPT"), true, &observations, Some(&policy));
+			let result = judge_with_verification(kind, ACCEPT, true, &observations, Some(&policy));
 			assert!(is_rejection(&result), "{kind} must be rejected by a failed required gate");
 			assert!(result.feedback.contains("Verification failed"), "{kind}: {:?}", result.feedback);
 			assert!(result.feedback.contains("gate"), "{kind}: {:?}", result.feedback);
@@ -1410,8 +1514,7 @@ requires = { network = "disabled" }
 		use crate::verification::{CheckOutcome, InconclusiveReason};
 		let (policy, observations) = gated(CheckOutcome::Inconclusive(InconclusiveReason::Untrusted));
 		for kind in every_kind() {
-			let result =
-				judge_with_verification(kind, sf!("ACCEPT"), true, &observations, Some(&policy));
+			let result = judge_with_verification(kind, ACCEPT, true, &observations, Some(&policy));
 			assert!(is_rejection(&result), "{kind} must be rejected by an inconclusive gate");
 			assert!(
 				result.feedback.contains("Verification inconclusive"),
@@ -1420,7 +1523,7 @@ requires = { network = "disabled" }
 			);
 			assert!(result.feedback.contains("gate"), "{kind}: {:?}", result.feedback);
 
-			let missing = judge_with_verification(kind, sf!("ACCEPT"), true, &[], Some(&policy));
+			let missing = judge_with_verification(kind, ACCEPT, true, &[], Some(&policy));
 			assert!(is_rejection(&missing), "{kind} must be rejected when the gate has no result");
 		}
 	}
@@ -1428,7 +1531,7 @@ requires = { network = "disabled" }
 	#[test]
 	fn an_unevaluable_gate_rejects_every_phase_kind_and_never_falls_through_to_claim_acceptance() {
 		// ADR 0053 acceptance test 1 and the O1 option B error path: a policy that
-		// cannot be evaluated is a failed gate, so neither a reviewer's ACCEPT nor
+		// cannot be evaluated is a failed gate, so neither a reviewer's accept nor
 		// `accept_on_claim` can accept the phase.
 		use crate::verification::CheckOutcome;
 		let (policy, passing) = gated(CheckOutcome::Passed);
@@ -1450,7 +1553,7 @@ requires = { network = "disabled" }
 				for accept_on_claim in [true, false] {
 					let result = judge_with_verification(
 						kind,
-						sf!("ACCEPT"),
+						ACCEPT,
 						accept_on_claim,
 						observations,
 						Some(&policy),
@@ -1472,28 +1575,21 @@ requires = { network = "disabled" }
 	}
 
 	#[test]
-	fn a_passing_gate_leaves_a_review_to_its_first_word_verdict() {
+	fn a_passing_gate_leaves_a_review_to_its_own_verdict() {
 		// A passing gate does not accept a Review on the reviewer's behalf, and a
 		// producing phase is accepted by the passing gate alone.
 		use crate::verification::CheckOutcome;
 		let (policy, observations) = gated(CheckOutcome::Passed);
 		let review = |answer: &str| {
-			judge_with_verification(
-				PhaseKind::Review,
-				sf!("{}", answer),
-				false,
-				&observations,
-				Some(&policy),
-			)
+			judge_with_verification(PhaseKind::Review, answer, false, &observations, Some(&policy))
 		};
-		assert!(review("ACCEPT").accepted);
-		assert!(!review("REJECT").accepted, "a passing gate must not override a reviewer's REJECT");
+		assert!(review(ACCEPT).accepted);
+		assert!(!review(REJECT).accepted, "a passing gate must not override a reviewer's reject");
 		assert!(!review("").accepted, "an unparseable answer rejects even with a passing gate");
 
 		for kind in every_kind() {
 			if kind != PhaseKind::Review {
-				let result =
-					judge_with_verification(kind, sf!("done"), false, &observations, Some(&policy));
+				let result = judge_with_verification(kind, "done", false, &observations, Some(&policy));
 				assert!(result.accepted, "{kind} should be accepted by a passing gate");
 			}
 		}
@@ -1523,13 +1619,8 @@ requires = { network = "disabled" }
 			outcome: CheckOutcome::Passed,
 		}];
 		// A passing gate accepts the phase even without accept_on_claim.
-		let result = judge_with_verification(
-			PhaseKind::Agent,
-			sf!("done"),
-			false,
-			&observations,
-			Some(&policy),
-		);
+		let result =
+			judge_with_verification(PhaseKind::Agent, "done", false, &observations, Some(&policy));
 		assert!(result.accepted, "passing gate should accept");
 		assert!(result.feedback.is_empty());
 
@@ -1542,7 +1633,7 @@ requires = { network = "disabled" }
 		}];
 		let result = judge_with_verification(
 			PhaseKind::Agent,
-			sf!("done"),
+			"done",
 			true,
 			&failed_observations,
 			Some(&policy),
@@ -1561,7 +1652,15 @@ requires = { network = "disabled" }
 		assert!(text.contains("`build` v2"));
 		assert!(text.contains("Judge it."));
 		assert!(text.contains("tests missing"));
-		assert!(text.contains("ACCEPT"));
+		// A Review is told to answer with the verdict object, not a first word
+		// (ADR 0053 D4-G11).
+		assert!(text.contains(r#""decision""#));
+		assert!(text.contains("exactly one JSON object"));
+		assert!(!text.contains("ACCEPT"));
+		// A producing phase reports completion, so it gets no verdict instruction.
+		let build = Phase::new(PhaseName::new("build"), PhaseKind::Agent);
+		let brief = phase_prompt(&build, &sf!("Build it."), 1, None, &[]);
+		assert!(!brief.as_str().contains("JSON"));
 
 		let first = phase_prompt(&phase, &sf!("Judge it."), 1, None, &[]);
 		assert!(!first.as_str().contains("attempt"));
@@ -1605,6 +1704,10 @@ requires = { network = "disabled" }
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),
 		}
@@ -1801,13 +1904,13 @@ requires = { network = "disabled" }
 
 	#[test]
 	fn a_delegated_answer_with_no_text_is_not_a_result() {
-		let empty = judge_delegated(PhaseKind::Agent, Str::empty());
+		let empty = judge_delegated(PhaseKind::Agent, "");
 		assert!(!empty.accepted);
 		assert!(!empty.feedback.is_empty());
-		assert!(!judge_delegated(PhaseKind::Agent, sf!("  \n")).accepted);
-		assert!(judge_delegated(PhaseKind::Agent, sf!("done")).accepted);
-		assert!(judge_delegated(PhaseKind::Review, sf!("ACCEPT")).accepted);
-		assert!(!judge_delegated(PhaseKind::Review, Str::empty()).accepted);
+		assert!(!judge_delegated(PhaseKind::Agent, "  \n").accepted);
+		assert!(judge_delegated(PhaseKind::Agent, "done").accepted);
+		assert!(judge_delegated(PhaseKind::Review, ACCEPT).accepted);
+		assert!(!judge_delegated(PhaseKind::Review, "").accepted);
 	}
 
 	#[tokio::test]
@@ -1996,8 +2099,8 @@ requires = { network = "disabled" }
 	}
 	/// The predicate that decides whether a Review gets an independence record
 	/// must agree with what `judge_with_verification` does. A Review reaches its
-	/// own verdict exactly when the result is the reviewer's first word and not
-	/// a fixed gate-rejection message.
+	/// own verdict exactly when the result is the reviewer's own feedback and
+	/// not a fixed gate-rejection message.
 	#[test]
 	fn review_reaches_own_verdict_agrees_with_the_verdict_judge_with_verification_reads() {
 		use crate::verification::{CheckOutcome, InconclusiveReason};
@@ -2014,17 +2117,12 @@ requires = { network = "disabled" }
 				reaches,
 				"{outcome:?}"
 			);
-			// A reviewer who says REJECT is read only when the gate passes, so the
+			// A reviewer who rejects is read only when the gate passes, so the
 			// feedback is the reviewer's own words exactly then.
-			let result = judge_with_verification(
-				PhaseKind::Review,
-				sf!("REJECT because of the tests"),
-				false,
-				&observations,
-				Some(&policy),
-			);
+			let result =
+				judge_with_verification(PhaseKind::Review, REJECT, false, &observations, Some(&policy));
 			assert_eq!(
-				result.feedback.as_str() == "REJECT because of the tests",
+				result.feedback.as_str() == "the tests are missing",
 				reaches,
 				"{outcome:?}: {:?}",
 				result.feedback
@@ -2034,14 +2132,9 @@ requires = { network = "disabled" }
 		let (policy, passing) = gated(CheckOutcome::Passed);
 		let duplicated = vec![passing[0].clone(), passing[0].clone()];
 		assert!(!review_reaches_own_verdict(&duplicated, Some(&policy)));
-		let result = judge_with_verification(
-			PhaseKind::Review,
-			sf!("REJECT because of the tests"),
-			false,
-			&duplicated,
-			Some(&policy),
-		);
-		assert_ne!(result.feedback.as_str(), "REJECT because of the tests");
+		let result =
+			judge_with_verification(PhaseKind::Review, REJECT, false, &duplicated, Some(&policy));
+		assert_ne!(result.feedback.as_str(), "the tests are missing");
 	}
 	#[test]
 	fn a_review_on_the_producers_model_is_not_independent() {

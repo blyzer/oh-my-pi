@@ -21,6 +21,7 @@ mod recover;
 mod recover_tests;
 pub mod remote;
 pub mod resume;
+mod verdict;
 
 use std::{error::Error as StdError, future::Future, path::Path};
 
@@ -32,8 +33,8 @@ use omp_adw::{
 };
 use omp_core::Str;
 use omp_journal::runlog::{
-	EffectKey, IndependenceRecord, InputVersion, PhaseDispatch, PhaseSettle, RunDone, RunHalt,
-	RunLog, RunLogError, RunRecord, SettleStatus,
+	CriterionRecord, EffectKey, IndependenceRecord, InputVersion, PhaseDispatch, PhaseSettle,
+	RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
 };
 pub use recover::{Recovery, resume_with};
 use tokio_util::sync::CancellationToken;
@@ -56,6 +57,17 @@ pub struct PhaseResult {
 	/// The independence finding for a judged phase (ADR 0053 Slice B). Absent
 	/// when none was computed.
 	pub independence: Option<IndependenceRecord>,
+	/// The `SettleReason` code of a rejection the host wrote itself (ADR 0053
+	/// RF-5). Absent on an acceptance, on a judge's own `reject` or
+	/// `needs_human`, and on a gate rejection.
+	pub reason:       Option<Str>,
+	/// The criteria of the judge's verdict, each reference with the host's
+	/// result (ADR 0053 D4-G9, RF-1). Absent when no verdict was parsed.
+	pub criteria:     Option<Vec<CriterionRecord>>,
+	/// The judge's confidence per thousand (ADR 0053 D4-G9).
+	pub confidence:   Option<u16>,
+	/// The judge's probability per thousand (ADR 0053 D4-G9).
+	pub probability:  Option<u16>,
 }
 
 /// The disposition of one settled phase attempt.
@@ -515,6 +527,10 @@ async fn drive<H: AdwHost>(
 						verdict: result.verdict.clone(),
 						independent: result.independent,
 						independence: result.independence,
+						reason: result.reason.clone(),
+						criteria: result.criteria.clone(),
+						confidence: result.confidence,
+						probability: result.probability,
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
@@ -717,6 +733,10 @@ mod tests {
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			}))
 		}
 	}
@@ -962,6 +982,10 @@ mod tests {
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			}))
 		}
 	}
@@ -1159,6 +1183,10 @@ mod tests {
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			}))
 		}
 	}
@@ -1216,6 +1244,10 @@ mod tests {
 			verdict:      None,
 			independent:  None,
 			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
 		})
 	}
 
@@ -1536,6 +1568,10 @@ depends_on = ["build"]
 				verdict:      None,
 				independent:  None,
 				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
 			}))
 		}
 	}

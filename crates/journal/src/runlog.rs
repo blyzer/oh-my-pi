@@ -11,6 +11,7 @@ use std::path::Path;
 use omp_core::{Str, hash32::Hasher};
 use omp_review::ReviewEvent;
 use serde::{Deserialize, Serialize};
+use strum::IntoStaticStr;
 use thiserror::Error;
 
 use crate::{
@@ -228,6 +229,62 @@ pub struct IndependenceRecord {
 }
 /// The rule id recorded with every independence finding (ADR 0053 C-1).
 pub const INDEPENDENCE_RULE: &str = "0053-C1/1";
+
+/// Why the host rejected a phase, as the code a settle's `reason` holds (ADR
+/// 0053 RF-5).
+///
+/// The table is closed: a new host rejection needs a new code by amendment.
+/// Only the host writes a code. A judge's own `reject` or `needs_human` and a
+/// gate rejection leave `reason` absent, and a judge's verdict has no key for
+/// it, so a judge cannot claim one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "kebab-case", const_into_str)]
+pub enum SettleReason {
+	/// The evidence bundle or one of its digests could not be built (D6-G6,
+	/// RF-4).
+	EvidenceUncomputable,
+	/// A producing phase had no criteria, no passing gate and no honored claim
+	/// (D5-G8, RF-6).
+	Unverified,
+	/// The phase requires an independent verdict and did not get one (D5-G6,
+	/// D5-G7).
+	IndependenceRequired,
+	/// The judge's answer is not a valid verdict (D4-G2).
+	VerdictUnparseable,
+	/// The judge accepted and the host did not count the accept (RF-2).
+	AcceptNotCounted,
+	/// A reviewer's decision blocks the synthesizer's accept (RF-9).
+	ReviewerFloor,
+	/// The judge was excluded (RF-13).
+	JudgeExcluded,
+}
+
+/// One evidence reference of a judged criterion, with the host's result for it
+/// (ADR 0053 D4-G9, RF-1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRef {
+	/// The reference as the judge wrote it.
+	pub reference: Str,
+	/// Whether the host resolved the reference. The host writes it; the judge
+	/// cannot.
+	pub resolved:  bool,
+	/// The digest of a `file:` reference that resolved (RF-11). Absent
+	/// otherwise.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub digest:    Option<Str>,
+}
+
+/// One criterion of a judge's verdict as the settle keeps it (ADR 0053 D4-G9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriterionRecord {
+	/// The criterion id the judge named.
+	pub id:       Str,
+	/// The value the judge returned. The host never rewrites it (RF-1).
+	pub met:      bool,
+	/// The judge's references, each with the host's result.
+	pub evidence: Vec<EvidenceRef>,
+}
+
 /// Payload of `adw.phase.settle@1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseSettle {
@@ -253,6 +310,23 @@ pub struct PhaseSettle {
 	/// this field existed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub independence: Option<IndependenceRecord>,
+	/// The [`SettleReason`] code of a rejection the host wrote itself (ADR 0053
+	/// RF-5). Absent otherwise, including every settle written before this
+	/// field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason:       Option<Str>,
+	/// The criteria of the judge's verdict (ADR 0053 D4-G9). Absent when no
+	/// verdict was parsed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub criteria:     Option<Vec<CriterionRecord>>,
+	/// The judge's confidence per thousand, 0 to 1000 (ADR 0053 D4-G9). Absent
+	/// when the verdict gave none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub confidence:   Option<u16>,
+	/// The judge's probability per thousand, 0 to 1000 (ADR 0053 D4-G9). Absent
+	/// when the verdict gave none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub probability:  Option<u16>,
 }
 
 /// Payload of `adw.phase.uncertain@1`.

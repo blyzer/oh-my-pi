@@ -212,6 +212,10 @@ impl ProductionAdwHost {
 						verdict:      None,
 						independent:  None,
 						independence: None,
+						reason:       None,
+						criteria:     None,
+						confidence:   None,
+						probability:  None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {

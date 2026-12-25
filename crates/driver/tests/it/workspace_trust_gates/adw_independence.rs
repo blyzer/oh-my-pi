@@ -1,4 +1,4 @@
-//! ADR 0053 Slice B end to end: a real two-phase ADW run, each model phase a
+//! ADR 0053 Slice B and D4 end to end: a real ADW run, each model phase a
 //! real child kernel composed by `ProductionAdwHost` and answering from a
 //! scripted gateway, with the settle records read back from the run journal on
 //! disk.
@@ -34,7 +34,7 @@ accept_on_claim = true
 [[phase]]
 name = "review"
 kind = "review"
-prompt = "Judge the change. Answer ACCEPT or REJECT first."
+prompt = "Judge the change."
 inputs = ["polish"]
 "#;
 
@@ -67,10 +67,9 @@ fn settles(path: &Path) -> Vec<PhaseSettle> {
 		.collect()
 }
 
-/// A Review that reaches its own verdict carries an independence record, the
-/// producer does not, and the record is never `independent`.
-#[tokio::test]
-async fn a_review_that_reaches_its_verdict_records_independence_in_the_journal() {
+/// Runs `FLOW` with `review_answer` as the Review's scripted answer. Returns
+/// the run's exit code, its settles and the text of the run journal.
+async fn run_flow(review_answer: &str) -> (u8, Vec<PhaseSettle>, String) {
 	let workspace = Workspace::new();
 	let scratch = tempfile::tempdir().expect("gateway scratch");
 	let gateway = Gateway::start(scratch.path()).await;
@@ -78,10 +77,10 @@ async fn a_review_that_reaches_its_verdict_records_independence_in_the_journal()
 	let definition = definition::load(&workspace.project, "flow").expect("definition");
 	assert_eq!(definition.workflow().phases().len(), 3);
 
-	// Script the producer's answer, then the Review's verdict.
+	// Script the producers' answers, then the Review's.
 	gateway.answer("The change adds a retry.");
 	gateway.answer("The change adds a retry and a test.");
-	gateway.answer("ACCEPT the change is correct.");
+	gateway.answer(review_answer);
 
 	let host = ProductionAdwHost::open(
 		workspace.project.clone(),
@@ -100,17 +99,22 @@ async fn a_review_that_reaches_its_verdict_records_independence_in_the_journal()
 		.await
 		.expect("the run completes");
 	drop(log);
-	assert_eq!(
-		exit.code, 0,
-		"an accepted run exits 0: status {:?}, reason {:?}, records {:?}",
-		exit.status, exit.reason, exit.records
-	);
 
 	// Every prompt reached the scripted model: a phase that never ran would
 	// leave a script unconsumed and a call uncounted.
 	assert_eq!(gateway.fake.take_calls().len(), 3, "every model phase reached the gateway");
 
-	let settled = settles(&journal);
+	let raw = fs::read_to_string(&journal).expect("run journal text");
+	(exit.code, settles(&journal), raw)
+}
+
+/// A Review that reaches its own verdict carries an independence record, the
+/// producer does not, and the record is never `independent`.
+#[tokio::test]
+async fn a_review_that_reaches_its_verdict_records_independence_in_the_journal() {
+	let (code, settled, raw) =
+		run_flow(r#"{"decision":"accept","feedback":"","criteria":[],"confidence":0.9}"#).await;
+	assert_eq!(code, 0, "an accepted run exits 0: {settled:?}");
 	assert_eq!(settled.len(), 3, "one settle per phase: {settled:?}");
 	let build = settled
 		.iter()
@@ -133,6 +137,12 @@ async fn a_review_that_reaches_its_verdict_records_independence_in_the_journal()
 
 	assert_eq!(review.status, SettleStatus::Accepted);
 	assert_eq!(review.verdict.as_deref(), Some("accept"));
+	// The parsed verdict is on the settle (ADR 0053 D4-G9); a producer has none.
+	assert_eq!(review.reason, None);
+	assert_eq!(review.criteria, Some(Vec::new()));
+	assert_eq!(review.confidence, Some(900));
+	assert_eq!(review.probability, None);
+	assert_eq!(build.criteria, None, "a producing phase has no verdict");
 	let record = review
 		.independence
 		.as_ref()
@@ -145,10 +155,30 @@ async fn a_review_that_reaches_its_verdict_records_independence_in_the_journal()
 
 	// The record is in the file itself, not only in what the reader rebuilds,
 	// and nothing in it claims independence.
-	let raw = fs::read_to_string(&journal).expect("run journal text");
 	assert!(raw.contains("unresolved_identity"), "the finding is written to the journal: {raw}");
 	assert!(raw.contains("explicit_model"), "the cause is written to the journal");
 	assert!(!raw.contains("\"independent\":true"), "no settle claims independence");
+}
+
+/// ADR 0053 D4-G2 and D4-G11: an answer that is not the verdict object rejects
+/// the Review. The host writes the reason code and its own diagnostic to the
+/// journal, and the answer itself never reaches the journal.
+#[tokio::test]
+async fn a_review_answer_that_is_not_a_verdict_settles_rejected_without_the_answer() {
+	let (code, settled, raw) = run_flow("ACCEPT the change is correct. REVIEWER-PROSE").await;
+	assert_ne!(code, 0, "a rejected Review does not finish the run: {settled:?}");
+	let review = settled
+		.iter()
+		.find(|s| s.phase == "review")
+		.expect("review settle");
+
+	assert_eq!(review.status, SettleStatus::Rejected);
+	assert_eq!(review.verdict.as_deref(), Some("reject"));
+	assert_eq!(review.reason.as_deref(), Some("verdict-unparseable"));
+	assert_eq!(review.criteria, None, "no verdict was parsed");
+	assert!(!review.feedback.is_empty(), "the host names the failed rule");
+	assert!(!raw.contains("REVIEWER-PROSE"), "the raw answer must not be journalled: {raw}");
+	assert!(raw.contains("\"reason\":\"verdict-unparseable\""), "{raw}");
 }
 
 /// An un-trusted workspace refuses model phases' kernels the way production
