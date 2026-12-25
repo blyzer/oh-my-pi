@@ -512,7 +512,7 @@ fn a_judged_settle_round_trips_its_reason_criteria_and_scores() {
 	let RunRecord::Settle(mut settle) = settle(1, SettleStatus::Rejected) else {
 		unreachable!("settle() builds a Settle");
 	};
-	settle.reason = Some(Str::new_static(SettleReason::AcceptNotCounted.into_str()));
+	settle.reason = Some(Str::new_static(SettleReason::AcceptNotCounted.into()));
 	settle.criteria = Some(vec![CriterionRecord {
 		id:       Str::new_static("c1"),
 		met:      true,
@@ -559,6 +559,6 @@ fn settle_reason_codes_are_the_fixed_table() {
 			SettleReason::ReviewerFloor => "reviewer-floor",
 			SettleReason::JudgeExcluded => "judge-excluded",
 		};
-		assert_eq!(code.into_str(), expected);
+		assert_eq!(<&'static str>::from(code), expected);
 	}
 }

@@ -238,7 +238,7 @@ pub const INDEPENDENCE_RULE: &str = "0053-C1/1";
 /// gate rejection leave `reason` absent, and a judge's verdict has no key for
 /// it, so a judge cannot claim one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
-#[strum(serialize_all = "kebab-case", const_into_str)]
+#[strum(serialize_all = "kebab-case")]
 pub enum SettleReason {
 	/// The evidence bundle or one of its digests could not be built (D6-G6,
 	/// RF-4).

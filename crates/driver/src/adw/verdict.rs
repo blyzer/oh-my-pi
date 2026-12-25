@@ -73,7 +73,7 @@ pub(super) fn settle(answer: &str, declared: &[Str]) -> PhaseResult {
 				verdict:      Some(Str::new_static("reject")),
 				independent:  None,
 				independence: None,
-				reason:       Some(Str::new_static(SettleReason::VerdictUnparseable.into_str())),
+				reason:       Some(Str::new_static(SettleReason::VerdictUnparseable.into())),
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
@@ -95,7 +95,7 @@ pub(super) fn settle(answer: &str, declared: &[Str]) -> PhaseResult {
 		verdict: Some(Str::new_static(settled)),
 		independent: None,
 		independence: None,
-		reason: reason.map(|code| Str::new_static(code.into_str())),
+		reason: reason.map(|code| Str::new_static(code.into())),
 		criteria: Some(criteria),
 		confidence: verdict.confidence.map(per_thousand),
 		probability: verdict.probability.map(per_thousand),
@@ -212,8 +212,8 @@ mod tests {
 		ids.iter().copied().map(Str::new_static).collect()
 	}
 
-	const fn reason(code: SettleReason) -> Option<Str> {
-		Some(Str::new_static(code.into_str()))
+	fn reason(code: SettleReason) -> Option<Str> {
+		Some(Str::new_static(code.into()))
 	}
 
 	const fn reject() -> Option<Str> {
