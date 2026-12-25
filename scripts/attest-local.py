@@ -2,6 +2,8 @@
 """Verify one commit on BuildBuddy and record the result.
 
 Usage: scripts/attest-local.py [--local] [--remote-recipes NAME[,NAME]] [--no-reuse] [COMMIT]   (default HEAD)
+       scripts/attest-local.py --check-push COMMIT
+Any other argument that starts with `-`, and a second COMMIT, exit 2 before anything runs.
 --local runs each recipe with plain `just` on this machine instead of `just remote`.
 Its records carry "runner": "local" and "invocation": null; a pass needs only exit 0.
 --remote-recipes (with --local) sends the named recipes to BuildBuddy through
@@ -40,6 +42,8 @@ record S of it in the ledger still proves COMMIT. All of these must hold:
   - S has runner "local", exit 0 and no `reused_from` (a reused record is never a source);
   - every record of S's attestation has exit 0, and that attestation has a record
     for every recipe this run requires;
+  - no record of S's attestation has a `scope` key other than "full" (a subset run never
+    proves a commit);
   - S.commit is a full 40-character commit id and an ancestor of COMMIT (or COMMIT itself);
   - every path that differs between S.commit and COMMIT is under docs/, is not a
     `*.md` file at any depth and is not under docs/py/. Markdown blocks reuse because
@@ -66,6 +70,26 @@ console line says so. Every other run gets OMP_ATTEST_WORKSPACE_DONE=0.
 Exit status is 0 only when every required recipe has a record for COMMIT
 in this attestation with exit 0 and an invocation URL (a local or reused
 record needs no URL).
+
+Selection. Every recipe runs with AFFECTED_SCOPE=full, AFFECTED_ARGS= and AFFECTED_DOC_ARGS=
+(the variables scripts/ci-macos-objective.sh reads), whatever the caller exported: an
+attestation always proves the whole workspace.
+
+--check-push COMMIT answers one question and writes nothing: does the ledger in COMMIT's own
+tree (`git show COMMIT:docs/attestations/omp2.jsonl`) prove COMMIT? It needs no clean tree and
+no particular HEAD. It exits 0 only when one attestation id in that ledger meets all of this:
+  - every record of the id names the same full 40-character commit C;
+  - C is COMMIT or an ancestor of it, and the only path that differs between C and COMMIT
+    is docs/attestations/omp2.jsonl;
+  - no record of the id has a `scope` key other than "full";
+  - `remote-heavy`, every LINT_SET recipe, `macos-lint` and `macos-rust` each have a record
+    that passes by the rule above (exit 0, plus an invocation URL unless the runner is
+    `local` or `reused`), and so does every other recipe the id has a record for. A failed
+    attempt followed by a passing one of the same recipe passes. The macOS recipes are
+    required on every host, so an attestation made off Darwin never passes;
+  - every `reused` record of the id names a source that is in that ledger: a passing `local`
+    record of the same recipe with that attestation, commit and UTC time.
+Anything else exits 1 and prints why. The omp2 check of .githooks/pre-push runs it.
 
 Environment:
   ATTEST_PLAIN_CRATES  space-separated crates for `remote-plain-test`
@@ -100,7 +124,8 @@ LINT_SET = [
 ]
 MACOS_RECIPES = ("macos-lint", "macos-rust")
 KEYCHAIN_SERVICE = "buildbuddy-omp2-trial"
-LEDGER = Path("docs/attestations/omp2.jsonl")
+LEDGER_PATH = "docs/attestations/omp2.jsonl"  # as git names it, from the top of the repository
+LEDGER = Path(LEDGER_PATH)
 INVOCATION = re.compile(r"https://app\.buildbuddy\.io/invocation/[0-9a-f-]{36}")
 SUMMARY = re.compile(r"^\s*Summary \[.*$")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -120,8 +145,16 @@ REUSE_SUMMARY_PATHS = 5
 REUSE_SUMMARY_CHARS = 400
 INCREMENTAL_ENV = ("CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL")
 WORKSPACE_DONE_ENV = "OMP_ATTEST_WORKSPACE_DONE"
+# The selection variables scripts/ci-macos-objective.sh reads. An attestation proves the whole
+# workspace, so every recipe gets these values whatever the caller exported.
+FULL_SCOPE_ENV = {"AFFECTED_SCOPE": "full", "AFFECTED_ARGS": "", "AFFECTED_DOC_ARGS": ""}
 # Set by recipe_env for every recipe, so an inherited value never reaches one.
-ALWAYS_SET_ENV = frozenset((WORKSPACE_DONE_ENV, "JUST_NO_DOTENV", "OMP_REMOTE_KEYCHAIN_SERVICE"))
+ALWAYS_SET_ENV = frozenset(
+    (WORKSPACE_DONE_ENV, "JUST_NO_DOTENV", "OMP_REMOTE_KEYCHAIN_SERVICE", *FULL_SCOPE_ENV)
+)
+# What a push to omp2 needs a passing record for, on every host (--check-push).
+PUSH_REQUIRED = ("remote-heavy", *LINT_SET, *MACOS_RECIPES)
+PUSH_REASONS = 3  # attestations --check-push explains when none proves the commit
 
 
 def git(*args: str) -> str:
@@ -180,6 +213,7 @@ def recipe_env(recipe: list[str], workspace_done: bool = False) -> dict[str, str
     """Environment of one recipe run. `workspace_done` is honoured for macos-rust only."""
     env = {k: v for k, v in os.environ.items() if k not in DROPPED_ENV}
     env.update({"OMP_REMOTE_KEYCHAIN_SERVICE": KEYCHAIN_SERVICE, "JUST_NO_DOTENV": "true"})
+    env.update(FULL_SCOPE_ENV)  # always set, never inherited: an attestation is never a subset run
     # Always set, never inherited: only this script may claim the workspace suite already ran.
     env[WORKSPACE_DONE_ENV] = "1" if recipe[0] == "macos-rust" and workspace_done else "0"
     if LOCAL and is_local(recipe):
@@ -239,11 +273,10 @@ def no_effect(path: str) -> bool:
     return not lowered.endswith(".md") and not lowered.startswith("docs/py/")
 
 
-def load_ledger() -> list[dict]:
-    if not LEDGER.exists():
-        return []
+def parse_ledger(text: str) -> list[dict]:
+    """The JSON objects on the lines of a ledger; any other line is skipped."""
     records = []
-    for line in LEDGER.read_text(errors="replace").splitlines():
+    for line in text.splitlines():
         try:
             record = json.loads(line)
         except ValueError:
@@ -251,6 +284,31 @@ def load_ledger() -> list[dict]:
         if isinstance(record, dict):
             records.append(record)
     return records
+
+
+def load_ledger() -> list[dict]:
+    return parse_ledger(LEDGER.read_text(errors="replace")) if LEDGER.exists() else []
+
+
+def subset_scope(record: dict) -> bool:
+    """True when a record says it ran less than everything: a `scope` key that is not "full"."""
+    return "scope" in record and record["scope"] != "full"
+
+
+def record_passed(record: dict) -> bool:
+    """The pass rule of one record, for main() and --check-push alike.
+
+    Exit 0, and an invocation URL unless the recipe ran on a machine (runner `local`) or
+    stands on an earlier local pass (runner `reused`). A record without `runner` is from
+    before the field existed, when every run went to BuildBuddy, so it needs the URL.
+    """
+    code = record.get("exit")
+    if type(code) is not int or code != 0:
+        return False
+    if record.get("runner") in ("local", "reused"):
+        return True
+    url = record.get("invocation")
+    return isinstance(url, str) and INVOCATION.fullmatch(url) is not None
 
 
 def find_reuse(name: str, commit: str, ledger: list[dict], host: dict, required: set[str]) -> tuple[dict, list[str]] | None:
@@ -275,7 +333,7 @@ def find_reuse(name: str, commit: str, ledger: list[dict], host: dict, required:
     ]
     for _, _, source in sorted(candidates, key=lambda c: c[:2], reverse=True):
         peers = by_attestation[source["attestation"]]
-        if any(p.get("exit") != 0 or p.get("commit") != source["commit"] for p in peers):
+        if any(p.get("exit") != 0 or p.get("commit") != source["commit"] or subset_scope(p) for p in peers):
             continue
         if not required <= {p.get("recipe") for p in peers}:
             continue
@@ -286,6 +344,130 @@ def find_reuse(name: str, commit: str, ledger: list[dict], host: dict, required:
             continue
         return source, paths
     return None
+
+
+def reuse_source_missing(record: dict, ledger: list[dict]) -> bool:
+    """True when a `reused` record names no passing local record of its recipe in `ledger`."""
+    keys = ("attestation", "commit", "utc")
+    source = record.get("reused_from")
+    if not isinstance(source, dict) or not all(isinstance(source.get(k), str) for k in keys):
+        return True
+    return not any(
+        s.get("recipe") == record.get("recipe")
+        and s.get("runner") == "local"
+        and "reused_from" not in s
+        and record_passed(s)
+        and all(s.get(k) == source[k] for k in keys)
+        for s in ledger
+    )
+
+
+def records_gap(records: list[dict], ledger: list[dict]) -> str | None:
+    """Why the records of one attestation id are not a full passing attestation of one commit.
+
+    None when they are. Nothing here asks git: the commit they name is checked by commit_gap.
+    """
+    for record in records:
+        named = record.get("commit")
+        if not isinstance(named, str) or not COMMIT_ID.fullmatch(named):
+            return f"a record names the commit {repr(named)[:60]}, which is not a full 40-character commit id"
+        if not isinstance(record.get("recipe"), str):
+            return "a record has no recipe name"
+    if len({r["commit"] for r in records}) > 1:
+        return "its records name more than one commit"
+    if any(subset_scope(r) for r in records):
+        return 'a record has a `scope` other than "full"; a subset run never proves a commit'
+    recipes = {r["recipe"] for r in records}
+    missing = [name for name in PUSH_REQUIRED if name not in recipes]
+    if missing:
+        return "it has no record of " + ", ".join(missing)
+    passed = {r["recipe"] for r in records if record_passed(r)}
+    failed = []
+    for name in sorted(recipes - passed):
+        code = [r for r in records if r["recipe"] == name][-1].get("exit")
+        failed.append(f"{name} (exit 0 but no invocation URL)" if code == 0 else f"{name} (exit {code!r})")
+    if failed:
+        return "it has no passing record of " + ", ".join(failed)
+    for record in records:
+        if (record.get("runner") == "reused" or "reused_from" in record) and reuse_source_missing(record, ledger):
+            return f"the reused record of {record['recipe']} names a source record that is not in the ledger"
+    return None
+
+
+def commit_gap(proved: str, commit: str) -> str | None:
+    """Why an attestation of `proved` does not cover `commit`; None when they differ in the ledger alone."""
+    kind = subprocess.run(["git", "cat-file", "-t", proved], capture_output=True, text=True)
+    if kind.returncode != 0 or kind.stdout.strip() != "commit":
+        return f"{proved} is not a commit in this repository"
+    if not is_ancestor(proved, commit):
+        return f"{proved[:10]} is neither {commit[:10]} nor an ancestor of it"
+    paths = changed_paths(proved, commit)
+    if paths is None:
+        return f"git could not compare {proved[:10]} with {commit[:10]}"
+    other = [p for p in paths if p != LEDGER_PATH]
+    if other:
+        shown = ", ".join(other[:REUSE_SUMMARY_PATHS])
+        if len(other) > REUSE_SUMMARY_PATHS:
+            shown += f" (+{len(other) - REUSE_SUMMARY_PATHS} more)"
+        return f"{commit[:10]} differs from the attested {proved[:10]} outside {LEDGER_PATH}: {shown}"
+    return None
+
+
+def check_push(commit: str) -> tuple[bool, list[str]]:
+    """Whether the ledger in `commit`'s own tree proves `commit` for a push to omp2, and why.
+
+    `commit` is a full commit id. Reads through git only; writes nothing. The newest
+    attestation id that qualifies wins; when none does, the lines say why for the newest few.
+    """
+    shown = subprocess.run(["git", "show", f"{commit}:{LEDGER_PATH}"], capture_output=True)
+    if shown.returncode != 0:
+        return False, [f"{LEDGER_PATH} is not in the tree of {commit[:10]}"]
+    ledger = parse_ledger(shown.stdout.decode(errors="replace"))
+    by_attestation: dict[str, list[dict]] = {}
+    newest: dict[str, int] = {}
+    for index, record in enumerate(ledger):
+        if isinstance(record.get("attestation"), str):
+            by_attestation.setdefault(record["attestation"], []).append(record)
+            newest[record["attestation"]] = index
+    if not by_attestation:
+        return False, [f"{LEDGER_PATH} in {commit[:10]} holds no attestation"]
+    commit_gaps: dict[str, str | None] = {}
+    reasons = []
+    for attestation in sorted(by_attestation, key=newest.__getitem__, reverse=True):
+        records = by_attestation[attestation]
+        why = records_gap(records, ledger)
+        if why is None:
+            proved = records[0]["commit"]
+            if proved not in commit_gaps:
+                commit_gaps[proved] = commit_gap(proved, commit)
+            why = commit_gaps[proved]
+            if why is None:
+                return True, [f"attestation {attestation} of {proved}"]
+        reasons.append(f"attestation {attestation}: {why}")
+    older = len(reasons) - PUSH_REASONS
+    if older > 0:
+        reasons[PUSH_REASONS:] = [f"and no older attestation proves it either ({older} checked)"]
+    return False, reasons
+
+
+def check_push_cli(rev: str) -> int:
+    """`--check-push REV`: 0 when a push of REV to omp2 is attested, 1 with the reason when it is not."""
+    done = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}"],
+        capture_output=True, text=True,
+    )
+    commit = done.stdout.strip()
+    if done.returncode != 0 or not COMMIT_ID.fullmatch(commit):
+        print(f"attest-local: --check-push: {rev!r} is not a commit in this repository", file=sys.stderr)
+        return 1
+    ok, why = check_push(commit)
+    if ok:
+        print(f"attest-local: --check-push: {commit} is attested: {why[0]}")
+        return 0
+    print(f"attest-local: --check-push: {commit} is not attested for a push to omp2:", file=sys.stderr)
+    for line in why:
+        print(f"  {line}", file=sys.stderr)
+    return 1
 
 
 def utc_now() -> str:
@@ -351,16 +533,17 @@ def workspace_ran_here(results: list[dict]) -> bool:
 def main() -> int:
     global LOCAL, REMOTE_RECIPES, NO_REUSE, DROPPED_ENV
     argv = sys.argv[1:]
-    LOCAL = "--local" in argv
+    LOCAL = False
     NO_REUSE = False
     DROPPED_ENV = frozenset()
     args: list[str] = []
+    check: str | None = None
     skip = False
     for i, a in enumerate(argv):
         if skip:
             skip = False
         elif a == "--local":
-            continue
+            LOCAL = True
         elif a == "--no-reuse":
             NO_REUSE = True
         elif a == "--remote-recipes":
@@ -369,8 +552,26 @@ def main() -> int:
                 return 2
             REMOTE_RECIPES = {n for n in argv[i + 1].split(",") if n}
             skip = True
+        elif a == "--check-push":
+            if i + 1 >= len(argv):
+                print("attest-local: --check-push needs a commit", file=sys.stderr)
+                return 2
+            check = argv[i + 1]
+            skip = True
+        elif a.startswith("-"):
+            print(f"attest-local: unknown argument {a}; the usage is at the top of scripts/attest-local.py",
+                  file=sys.stderr)
+            return 2
         else:
             args.append(a)
+    if len(args) > 1:
+        print("attest-local: one commit at most, got: " + " ".join(args), file=sys.stderr)
+        return 2
+    if check is not None:
+        if len(argv) != 2:
+            print("attest-local: --check-push takes one commit and no other argument", file=sys.stderr)
+            return 2
+        return check_push_cli(check)
     os.chdir(git("rev-parse", "--show-toplevel"))
     known = {rc[0] for rc in required_recipes()}
     unknown = REMOTE_RECIPES - known
@@ -387,7 +588,7 @@ def main() -> int:
     if REMOTE_RECIPES and not LOCAL:
         print("attest-local: --remote-recipes only applies with --local", file=sys.stderr)
         return 2
-    commit = git("rev-parse", "--verify", (args[0] if args else "HEAD") + "^{commit}")
+    commit = git("rev-parse", "--verify", "--end-of-options", (args[0] if args else "HEAD") + "^{commit}")
     head = git("rev-parse", "HEAD")
     if head != commit:
         print(f"attest-local: HEAD is {head[:10]}, not {commit[:10]}; check out the commit first", file=sys.stderr)
@@ -432,25 +633,27 @@ def main() -> int:
     for rc in serial:
         results.extend(attempt(rc, workspace_done))
 
+    records = []
+    for r in results:
+        reused = "reused_from" in r
+        local = is_local(r["recipe"].split())
+        record = {"commit": commit, "recipe": r["recipe"], "invocation": r["invocation"],
+                  "runner": "reused" if reused else "local" if local else "buildbuddy",
+                  "summary": r["summary"], "exit": r["exit"], "utc": r["utc"],
+                  "attestation": attestation}
+        if reused:
+            record["reused_from"] = r["reused_from"]
+        if reused or local:
+            record["host"] = host
+        if r.get("workspace_skipped"):
+            record["workspace_skipped_for"] = {"recipe": "remote-heavy", "attestation": attestation}
+        records.append(record)
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
     with LEDGER.open("a") as ledger_file:
-        for r in results:
-            reused = "reused_from" in r
-            local = is_local(r["recipe"].split())
-            record = {"commit": commit, "recipe": r["recipe"], "invocation": r["invocation"],
-                      "runner": "reused" if reused else "local" if local else "buildbuddy",
-                      "summary": r["summary"], "exit": r["exit"], "utc": r["utc"],
-                      "attestation": attestation}
-            if reused:
-                record["reused_from"] = r["reused_from"]
-            if reused or local:
-                record["host"] = host
-            if r.get("workspace_skipped"):
-                record["workspace_skipped_for"] = {"recipe": "remote-heavy", "attestation": attestation}
+        for record in records:
             ledger_file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    passed = {r["recipe"] for r in results
-              if r["exit"] == 0 and ("reused_from" in r or is_local(r["recipe"].split()) or r["invocation"])}
+    passed = {record["recipe"] for record in records if record_passed(record)}
     failed = False
     for rc in recipes:
         name = " ".join(rc)

@@ -120,12 +120,48 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
    with the git-ignored `.just.local.env` (see the top of the `justfile`); `attest-local` runs
    every recipe with `just --no-dotenv` and removes the file's keys from each recipe's
    environment (it prints the removed keys), so that file never changes an attestation.
-4. Integrate into `omp2` only when every record for that commit passes. Fast-forward when
+4. Integrate into `omp2` only when every recipe for that commit has a passing record. Fast-forward when
    `omp2` has not moved; otherwise merge `omp2` into the branch first, then re-run step 2 on the
    merged commit. Never rebase, force-push or amend a commit that has been attested.
 
 `attest-local` refuses to run on a dirty checkout, because `just remote` ships uncommitted
 changes to the runner. It does not push anything: the owner decides when a commit reaches `omp2`.
+
+### Attested pushes (owner decisions, 2026-12-25)
+
+A subset run never proves a commit. Every recipe receives `AFFECTED_SCOPE=full`,
+`AFFECTED_ARGS=''` and `AFFECTED_DOC_ARGS=''`, even when the caller exports other values.
+Reuse also rejects a source attestation if any record has a `scope` key other than `full`.
+Records without that key remain eligible.
+
+Run `python3 scripts/attest-local.py --check-push COMMIT` to check a push without running recipes.
+This read-only command reads the ledger from COMMIT's tree, not the checkout.
+It needs neither a clean tree nor a matching HEAD. It writes nothing.
+Exit 0 means one attestation id proves the pushed commit. Exit 1 explains why none does.
+Unknown options or a second positional argument exit 2.
+
+Every record of that id must name one full 40-hex commit C.
+C must equal COMMIT or be its ancestor.
+The paths changed from C to COMMIT must be limited to `docs/attestations/omp2.jsonl`.
+No record of that id can have a `scope` key other than `full`.
+`remote-heavy`, every `LINT_SET` recipe and both macOS recipes must each have a passing record in that id.
+Both macOS recipes are required on every host. A Linux-only attestation therefore cannot prove an `omp2` push.
+Recipes split across ids do not qualify.
+
+The checker uses the same per-record pass rule as a fresh run: exit 0, plus an invocation URL for a BuildBuddy run.
+A failed attempt followed by a passing retry qualifies. A later full passing attestation also qualifies.
+Each `reused` record must name a passing local source record of the same recipe in that ledger.
+The source's attestation id, commit and UTC time must match `reused_from`.
+
+After `just install-githooks`, the `pre-push` hook checks each update to `refs/heads/omp2` with `--check-push`.
+It checks the local SHA from Git's pre-push input, not HEAD. It skips deletions and ignores other refs for this check.
+A failure blocks the push unless `OMP_PUSH_UNATTESTED` contains a non-empty reason.
+For an owner exception, use `OMP_PUSH_UNATTESTED='reason for this exception' git push origin <ref>:omp2`.
+The hook prints a warning with that reason. The existing protected-branch check and chained hook still apply.
+`ALLOW_PROTECTED_BRANCH` does not bypass the attestation check.
+The hook remains a local guard, not a server ruleset. Re-run `just install-githooks` to update an installed copy.
+
+`--affected` is deferred. Before reconsidering it, replay about 30 `omp2` commits and demonstrate a median saving of at least 8 minutes.
 
 ## Previous gate on `omp2` (superseded 2026-12-14)
 

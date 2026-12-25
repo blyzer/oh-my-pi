@@ -132,7 +132,19 @@ earlier passing `local` record of it, from a fully passing attestation on the sa
 since is under `docs/`, is not a `*.md` file and is not under `docs/py/` (`crates/tools/build.rs`
 embeds the docs markdown into `omp-tools`; `macos-rust` checks `docs/py`). Only `remote-heavy`,
 `macos-rust`, `macos-lint`, `clippy`, `fmt-check-rust` and `ci-runtime-spec` can be reused; a
-reused record is never a source for another, and `--no-reuse` runs everything. Rule and record shape: `docs/BRANCH_PROTECTION.md`.
+reused record is never a source for another, and `--no-reuse` runs everything.
+Owner decisions (2026-12-25): a subset run never proves a commit. Every attested recipe gets
+`AFFECTED_SCOPE=full`, `AFFECTED_ARGS=''` and `AFFECTED_DOC_ARGS=''`, regardless of inherited values.
+Reuse rejects a source attestation if any record has a `scope` key other than `full`.
+`python3 scripts/attest-local.py --check-push COMMIT` is read-only and reads the ledger from COMMIT's
+own tree. It needs no clean checkout or matching HEAD. One attestation id must prove all required
+recipes, including both macOS recipes on every host. All its records must name one ancestor commit
+(or COMMIT itself), with no changed path except `docs/attestations/omp2.jsonl` between that commit and COMMIT.
+A passing retry qualifies. Each reused source record must exist in that ledger.
+The installed `omp2` pre-push hook checks the pushed SHA and blocks on failure.
+Only `OMP_PUSH_UNATTESTED='non-empty reason'` overrides this check, with a warning that names the reason.
+`--affected` is deferred until a replay of about 30 `omp2` commits shows a median saving of at least 8 minutes.
+Rule and record shape: `docs/BRANCH_PROTECTION.md`.
 Local incremental builds are opt-in through the git-ignored `.just.local.env` (top of the `justfile`);
 `attest-local` never reads that file.
 CI job selection uses `.github/ci-job-paths.json` and `scripts/ci_scope.py`:

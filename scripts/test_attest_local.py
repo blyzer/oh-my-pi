@@ -1,7 +1,8 @@
 """Tests for scripts/attest-local.py: the per-recipe runner split, record reuse and local speed-ups.
 
 `just` and `git` are stubbed, so these run no build and touch no network or ledger.
-One test builds a throwaway git repository in a temp dir to check the two real git helpers.
+The CheckPush tests and one helper test build throwaway git repositories in a temp dir and
+run real git there.
 """
 import contextlib
 import importlib.util
@@ -9,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -67,9 +69,12 @@ class Harness(unittest.TestCase):
         `ancestors` are the commits git reports as ancestors of HEAD, `diffs` maps such a
         commit to the paths that differ from HEAD. `env_file` is the local env file the run
         finds (none by default, whatever the developer's checkout holds). The console output
-        lands in self.out.
+        lands in self.out, and every stubbed `git` call in self.git_calls.
         """
+        self.git_calls = []
+
         def git(*args):
+            self.git_calls.append(args)
             return {"rev-parse": HEAD, "status": ""}.get(args[0], "x")
 
         if ledger:
@@ -194,6 +199,41 @@ class Split(Harness):
         self.assertEqual(recs, [])
 
 
+class Cli(Harness):
+    """An argument the script does not know is refused before git or any recipe runs."""
+
+    def refused(self, argv):
+        fake = FakeRun()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, recs = self.go(argv, fake)
+        self.assertEqual((code, fake.cmds, recs, self.git_calls), (2, [], [], []), argv)
+        return err.getvalue()
+
+    def test_an_unknown_option_is_refused(self):
+        for argv in (["--locl"], ["--local", "--affected"], ["-n", "HEAD"], ["--check-push=HEAD"], ["--", "HEAD"]):
+            with self.subTest(argv=argv):
+                unknown = next(a for a in argv if a.startswith("-") and a != "--local")
+                self.assertIn(f"unknown argument {unknown}", self.refused(argv))
+
+    def test_a_second_commit_is_refused(self):
+        self.assertIn("one commit at most, got: HEAD HEAD~1", self.refused(["--local", "HEAD", "HEAD~1"]))
+
+    def test_check_push_takes_one_commit_and_no_other_argument(self):
+        self.assertIn("--check-push needs a commit", self.refused(["--check-push"]))
+        for argv in (["--check-push", "HEAD", "--local"], ["--no-reuse", "--check-push", "HEAD"],
+                     ["--check-push", "HEAD", "HEAD"], ["--check-push", "HEAD", "--check-push", "HEAD~1"]):
+            with self.subTest(argv=argv):
+                self.assertIn("--check-push takes one commit and no other argument", self.refused(argv))
+
+    def test_the_commit_reaches_git_after_end_of_options(self):
+        for argv, revision in ((["--local"], "HEAD"), (["--local", "topic"], "topic")):
+            with self.subTest(argv=argv):
+                code, _ = self.go(argv, FakeRun(), macos=False)
+                self.assertEqual(code, 0)
+                self.assertIn(("rev-parse", "--verify", "--end-of-options", revision + "^{commit}"), self.git_calls)
+
+
 def passing_attestation(attestation="src000000001", commit=OLDER, utc="2026-12-20T00:00:00Z", host=HOST, extra=()):
     """Ledger records of one earlier local attestation in which every required recipe passed."""
     names = ["remote-heavy", *extra, *attest.LINT_SET, *attest.MACOS_RECIPES]
@@ -278,6 +318,14 @@ class Reuse(Harness):
         source = [r for r in passing_attestation() if r["recipe"] != "check-e2e-wiring"]
         _, recs = self.attest(source)
         self.assertEqual(reused(recs), set())
+
+    def test_source_from_an_attestation_with_a_subset_scope_record_blocks_reuse(self):
+        source = passing_attestation()
+        record_of(source, "adr-seals")["scope"] = "subset"  # a peer; clippy's own record has no scope
+        _, recs = self.attest(source)
+        self.assertEqual(reused(recs), set())
+        _, recs = self.attest([{**r, "scope": "full"} for r in passing_attestation()])
+        self.assertEqual(reused(recs), ELIGIBLE)
 
     def test_buildbuddy_runner_source_blocks_reuse(self):
         source = passing_attestation()
@@ -462,6 +510,22 @@ class LocalSpeedups(Harness):
     def test_an_inherited_workspace_done_variable_is_overwritten(self):
         self.run_darwin(["--local"], exits={"remote-heavy-local": 1}, environ={attest.WORKSPACE_DONE_ENV: "1"})
         self.assertEqual(self.has_done(), set())
+
+    def test_inherited_selection_variables_are_overwritten_for_every_recipe(self):
+        inherited = {"AFFECTED_SCOPE": "subset", "AFFECTED_ARGS": "-p omp-core", "AFFECTED_DOC_ARGS": "-p omp-core"}
+        self.run_darwin(["--local", "--remote-recipes", "clippy"], environ=inherited)
+        self.assertIn("clippy", self.fake.envs)
+        self.assertIn("macos-rust", self.fake.envs)
+        for name, env in self.fake.envs.items():
+            self.assertEqual({k: env.get(k) for k in inherited},
+                             {"AFFECTED_SCOPE": "full", "AFFECTED_ARGS": "", "AFFECTED_DOC_ARGS": ""}, name)
+
+    def test_every_selection_variable_the_macos_objective_reads_is_always_set(self):
+        script = (ROOT / "scripts" / "ci-macos-objective.sh").read_text()
+        names = set(re.findall(r"\bAFFECTED_[A-Z0-9_]+", script))
+        self.assertIn("AFFECTED_SCOPE", names)
+        self.assertLessEqual(names, attest.ALWAYS_SET_ENV)
+        self.assertLessEqual(names, set(attest.FULL_SCOPE_ENV))
 
     def test_macos_lint_gets_the_shared_clippy_target_dir(self):
         self.run_darwin(["--local"])
@@ -667,6 +731,255 @@ class Helpers(unittest.TestCase):
             # A value that looks like an option is read as a revision, never as an option.
             self.assertIsNone(attest.changed_paths("--output=leak", moved))
             self.assertFalse((repo / "leak").exists())
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class CheckPush(unittest.TestCase):
+    """`--check-push`, run the way the pre-push hook runs it, in a throwaway repository with real git.
+
+    `self.code` is the commit under attestation. `record` commits ledger lines and nothing else.
+    A repository whose ledger holds one good attestation of `self.code` passes every later
+    ledger-only tip, so a test that expects a failure never records a good one first.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = pathlib.Path(tmp.name)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.git("init", "-q", "-b", "omp2")
+        self.code = self.change("pub fn f() {}\n")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=self.repo, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def change(self, text, path="crates/lib.rs"):
+        """Commit a change to a file that is not the ledger; returns the commit."""
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text)
+        return self.commit(f"change {path}")
+
+    def write_ledger(self, records, raw=""):
+        ledger = self.repo / attest.LEDGER_PATH
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with ledger.open("a") as out:
+            out.write(raw + "".join(json.dumps(r) + "\n" for r in records))
+
+    def record(self, records, raw=""):
+        """Append `records` to the ledger and commit that file alone; returns the new tip."""
+        self.write_ledger(records, raw)
+        return self.commit("record")
+
+    def check(self, rev):
+        done = subprocess.run([sys.executable, str(ROOT / "scripts" / "attest-local.py"), "--check-push", rev],
+                              cwd=self.repo, env=self.env, capture_output=True, text=True)
+        out = done.stdout + done.stderr
+        self.assertNotIn("Traceback", out)
+        self.assertIn(done.returncode, (0, 1), out)
+        return done.returncode, out
+
+    def passes(self, tip):
+        code, out = self.check(tip)
+        self.assertEqual(code, 0, out)
+        return out
+
+    def refused(self, records, reason):
+        """Record `records` on a new ledger-only tip; the check must fail and say `reason`."""
+        code, out = self.check(self.record(records))
+        self.assertEqual(code, 1, out)
+        self.assertIn(reason, out)
+
+    def test_a_tip_that_only_adds_the_ledger_passes(self):
+        tip = self.record(passing_attestation("good00000001", commit=self.code), raw="not json\n[1, 2]\n\n")
+        self.assertIn(f"attestation good00000001 of {self.code}", self.passes(tip))
+        self.passes("omp2")  # a branch name resolves to its commit
+        code, out = self.check(self.code)  # the ledger is read from the pushed commit's own tree
+        self.assertEqual(code, 1, out)
+        self.assertIn("is not in the tree of", out)
+        # The usual chain: the commit that records one attestation is the next one attested.
+        second = self.record(passing_attestation("good00000002", commit=tip, utc="2026-12-21T00:00:00Z"))
+        self.assertIn(f"attestation good00000002 of {tip}", self.passes(second))
+
+    def test_a_failed_attempt_then_a_passing_retry_in_the_same_attestation_passes(self):
+        records = passing_attestation("retry0000001", commit=self.code)
+        heavy = record_of(records, "remote-heavy")
+        heavy.pop("host")
+        heavy.update(runner="buildbuddy", invocation=URL)
+        never_started = {**heavy, "exit": 1, "invocation": None, "utc": "2026-12-19T23:00:00Z"}
+        self.passes(self.record([never_started, *records]))
+
+    def test_a_failed_attestation_then_a_later_full_attestation_passes(self):
+        failed = passing_attestation("failed000001", commit=self.code)
+        record_of(failed, "clippy")["exit"] = 101
+        tip = self.record(failed)
+        code, out = self.check(tip)
+        self.assertEqual(code, 1, out)
+        self.assertIn("attestation failed000001: it has no passing record of clippy (exit 101)", out)
+        # The same commit attested again, and the failure record commit attested: either proves its tip.
+        again = self.record(passing_attestation("again0000001", commit=self.code, utc="2026-12-21T00:00:00Z"))
+        self.assertIn("attestation again0000001", self.passes(again))
+        later = self.record(passing_attestation("later0000001", commit=again, utc="2026-12-22T00:00:00Z"))
+        self.assertIn("attestation later0000001", self.passes(later))
+
+    def test_a_tip_that_touches_any_other_path_fails(self):
+        self.write_ledger(passing_attestation(commit=self.code))
+        (self.repo / "docs" / "notes.json").write_text("{}\n")  # reuse accepts this path; a push does not
+        code, out = self.check(self.commit("record and one more file"))
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"outside {attest.LEDGER_PATH}: docs/notes.json", out)
+        code, out = self.check(self.change("pub fn g() {}\n"))  # a later commit on top of the records
+        self.assertEqual(code, 1, out)
+        self.assertIn("crates/lib.rs, docs/notes.json", out)
+
+    def test_a_missing_recipe_fails(self):
+        for name in ("remote-heavy", "adr-seals", "macos-lint", "macos-rust"):
+            with self.subTest(recipe=name):
+                records = [r for r in passing_attestation(f"no-{name}", commit=self.code) if r["recipe"] != name]
+                self.refused(records, f"attestation no-{name}: it has no record of {name}")
+
+    def test_an_attestation_made_off_darwin_fails_on_every_host(self):
+        linux = [r for r in passing_attestation("linux0000001", commit=self.code)
+                 if r["recipe"] not in attest.MACOS_RECIPES]
+        with mock.patch.object(attest, "macos_host", return_value=False), \
+                mock.patch.dict(os.environ, {"ATTEST_PLAIN_CRATES": ""}):
+            # Everything a Linux run requires of itself is there, and it is still not enough.
+            self.assertEqual({rc[0] for rc in attest.required_recipes()}, {r["recipe"] for r in linux})
+            self.assertEqual(attest.records_gap(linux, linux), "it has no record of macos-lint, macos-rust")
+        self.refused(linux, "it has no record of macos-lint, macos-rust")
+
+    def test_a_non_zero_exit_fails(self):
+        records = passing_attestation("exit00000001", commit=self.code)
+        record_of(records, "adr-seals")["exit"] = 1
+        self.refused(records, "it has no passing record of adr-seals (exit 1)")
+        extra = passing_attestation("exit00000002", commit=self.code, extra=["remote-plain-test omp-core"])
+        record_of(extra, "remote-plain-test omp-core")["exit"] = 1  # not in the push set, but this run failed
+        self.refused(extra, "it has no passing record of remote-plain-test omp-core (exit 1)")
+        not_a_number = passing_attestation("exit00000003", commit=self.code)
+        record_of(not_a_number, "clippy")["exit"] = False
+        self.refused(not_a_number, "it has no passing record of clippy")
+
+    def test_a_buildbuddy_record_without_an_invocation_url_fails(self):
+        def remote(attestation, invocation, runner="buildbuddy"):
+            records = passing_attestation(attestation, commit=self.code)
+            clippy = record_of(records, "clippy")
+            clippy.pop("host")
+            clippy.update(invocation=invocation, runner=runner)
+            if runner is None:  # a record from before the field existed
+                clippy.pop("runner")
+            return records
+
+        reason = "it has no passing record of clippy (exit 0 but no invocation URL)"
+        self.refused(remote("nourl0000001", None), reason)
+        self.refused(remote("nourl0000002", None, runner=None), reason)
+        self.refused(remote("nourl0000003", "https://example.invalid/invocation/1"), reason)
+        self.passes(self.record(remote("url000000001", URL, runner=None)))
+
+    def test_recipes_split_across_two_attestations_fail(self):
+        records = passing_attestation("half0000000a", commit=self.code)
+        for r in records[len(records) // 2:]:
+            r["attestation"] = "half0000000b"
+        code, out = self.check(self.record(records))
+        self.assertEqual(code, 1, out)
+        self.assertIn("attestation half0000000a: it has no record of", out)
+        self.assertIn("attestation half0000000b: it has no record of remote-heavy", out)
+
+    def test_an_attestation_of_a_commit_that_is_not_an_ancestor_fails(self):
+        self.git("switch", "-q", "-c", "side")
+        side = self.change("pub fn side() {}\n")
+        self.git("switch", "-q", "omp2")
+        self.refused(passing_attestation(commit=side), f"{side[:10]} is neither")
+
+    def test_a_malformed_or_unknown_attested_commit_fails(self):
+        malformed = "which is not a full 40-character commit id"
+        cases = [(self.code[:12], malformed), (self.code + "0", malformed), ("HEAD", malformed), (None, malformed),
+                 (7, malformed), ("f" * 40, f"{'f' * 40} is not a commit in this repository")]
+        for n, (named, reason) in enumerate(cases):
+            with self.subTest(named=named):
+                self.refused(passing_attestation(f"bad{n:09}", commit=named), reason)
+        absent = [{k: v for k, v in r.items() if k != "commit"} for r in passing_attestation("absent000001")]
+        self.refused(absent, malformed)
+
+    def test_an_attested_object_id_must_name_a_commit_not_an_annotated_tag_or_tree(self):
+        self.git("tag", "-a", "--no-sign", "-m", "tag", "tagged", self.code)
+        for n, rev in enumerate(("refs/tags/tagged", self.code + "^{tree}")):
+            named = self.git("rev-parse", rev)
+            with self.subTest(rev=rev):
+                self.refused(passing_attestation(f"object{n:06}", commit=named),
+                             f"{named} is not a commit in this repository")
+
+    def test_records_of_one_attestation_that_name_two_commits_fail(self):
+        second = self.change("pub fn g() {}\n")
+        records = passing_attestation("mixed0000001", commit=second)
+        record_of(records, "clippy")["commit"] = self.code
+        self.refused(records, "attestation mixed0000001: its records name more than one commit")
+
+    def test_a_record_with_a_scope_other_than_full_fails(self):
+        for n, scope in enumerate(("subset", "none", None, "")):
+            with self.subTest(scope=scope):
+                records = passing_attestation(f"scope{n:07}", commit=self.code)
+                record_of(records, "macos-rust")["scope"] = scope
+                self.refused(records, f"attestation scope{n:07}: a record has a `scope` other than")
+        full = [{**r, "scope": "full"} for r in passing_attestation("scopefull001", commit=self.code)]
+        self.passes(self.record(full))
+
+    def test_a_reused_record_needs_its_source_record_in_the_same_ledger(self):
+        source = passing_attestation("src000000001", commit=self.code)
+        self.record(source)
+        work = self.change("pub fn g() {}\n")  # so the source attestation itself does not prove the tips below
+
+        def reusing(identity, **named):
+            records = passing_attestation(identity, commit=work, utc="2026-12-21T00:00:00Z")
+            record_of(records, "clippy").update(runner="reused", reused_from={
+                "attestation": "src000000001", "commit": self.code, "utc": "2026-12-20T00:00:00Z", **named})
+            return records
+
+        reason = "the reused record of clippy names a source record that is not in the ledger"
+        self.refused(reusing("reuse0000001", attestation="gone00000000"), reason)
+        self.refused(reusing("reuse0000002", utc="2026-01-01T00:00:00Z"), reason)
+        self.refused(reusing("reuse0000003", commit=work), reason)
+        no_source = reusing("reuse0000004")
+        del record_of(no_source, "clippy")["reused_from"]
+        self.refused(no_source, reason)
+        self.passes(self.record(reusing("reuse0000005")))
+
+    def test_a_revision_that_is_not_a_commit_fails_and_is_never_read_as_an_option(self):
+        self.record(passing_attestation(commit=self.code))
+        for rev in ("no-such-branch", "--output=leak", "-h", "", "HEAD^{tree}"):
+            with self.subTest(rev=rev):
+                code, out = self.check(rev)
+                self.assertEqual(code, 1, out)
+                self.assertIn("is not a commit in this repository", out)
+        self.assertFalse((self.repo / "leak").exists())
+        self.passes("HEAD")
+
+    def test_it_needs_no_clean_tree_or_matching_head_and_changes_nothing(self):
+        tip = self.record(passing_attestation(commit=self.code))
+        later = self.change("later\n", "README")  # HEAD is no longer the pushed commit
+        (self.repo / "crates" / "lib.rs").write_text("an uncommitted change\n")
+        (self.repo / "untracked.txt").write_text("x\n")
+        self.write_ledger([{"attestation": "uncommitted", "recipe": "clippy", "exit": 1}])
+
+        def state():
+            files = {str(p.relative_to(self.repo)): p.read_bytes()
+                     for p in sorted(self.repo.rglob("*")) if p.is_file() and ".git" not in p.parts}
+            return (files, self.git("status", "--porcelain"), self.git("rev-parse", "HEAD"),
+                    self.git("for-each-ref"), self.git("stash", "list"))
+
+        before = state()
+        self.assertIn(attest.LEDGER_PATH, before[0])
+        self.passes(tip)
+        code, out = self.check(later)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"outside {attest.LEDGER_PATH}: README", out)
+        self.assertEqual(state(), before)
 
 
 if __name__ == "__main__":
