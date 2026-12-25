@@ -212,12 +212,12 @@ mod tests {
 		ids.iter().copied().map(Str::new_static).collect()
 	}
 
-	fn reason(code: SettleReason) -> Option<Str> {
-		Some(Str::new_static(code.into()))
+	fn reason(code: SettleReason) -> Str {
+		Str::new_static(code.into())
 	}
 
-	const fn reject() -> Option<Str> {
-		Some(Str::new_static("reject"))
+	const fn reject() -> Str {
+		Str::new_static("reject")
 	}
 
 	#[test]
@@ -258,7 +258,7 @@ mod tests {
 			&[],
 		);
 		assert!(!result.accepted);
-		assert_eq!(result.verdict, reject());
+		assert_eq!(result.verdict, Some(reject()));
 		assert_eq!(result.feedback, "c2 is unmet: no test covers the error path.");
 		assert_eq!(result.reason, None, "a judge's own reject is not a host rejection");
 		// The phase declares no criteria; the ones the judge returned are kept.
@@ -299,7 +299,7 @@ mod tests {
 		assert_eq!(human.reason, None, "a judge's own needs_human is not a host rejection");
 		// Only the settle string tells the two apart (D4-G1).
 		assert_eq!(human.verdict.as_deref(), Some("needs-human"));
-		assert_eq!(PhaseResult { verdict: reject(), ..human }, rejected);
+		assert_eq!(PhaseResult { verdict: Some(reject()), ..human }, rejected);
 	}
 
 	#[test]
@@ -319,8 +319,8 @@ mod tests {
 		for answer in answers {
 			let result = settle(&answer, &[]);
 			assert!(!result.accepted, "{answer:?}");
-			assert_eq!(result.verdict, reject(), "{answer:?}");
-			assert_eq!(result.reason, reason(SettleReason::VerdictUnparseable), "{answer:?}");
+			assert_eq!(result.verdict, Some(reject()), "{answer:?}");
+			assert_eq!(result.reason, Some(reason(SettleReason::VerdictUnparseable)), "{answer:?}");
 			assert!(!result.feedback.is_empty(), "{answer:?}: the correction names the failed rule");
 			assert!(!result.feedback.contains(JUDGE_TEXT), "{answer:?}: {:?}", result.feedback);
 			assert_eq!(result.criteria, None, "{answer:?}");
@@ -360,8 +360,8 @@ mod tests {
 		for (declared, criteria, cause) in cases {
 			let result = settle(&accept(&criteria), &declared);
 			assert!(!result.accepted, "{cause}");
-			assert_eq!(result.verdict, reject(), "{cause}");
-			assert_eq!(result.reason, reason(SettleReason::AcceptNotCounted), "{cause}");
+			assert_eq!(result.verdict, Some(reject()), "{cause}");
+			assert_eq!(result.reason, Some(reason(SettleReason::AcceptNotCounted)), "{cause}");
 			assert!(result.feedback.contains(cause), "{cause}: {:?}", result.feedback);
 			for judge_text in [JUDGE_TEXT, "judge-chosen-id", "diff"] {
 				assert!(
@@ -424,7 +424,7 @@ mod tests {
 			"the settle keeps the judge's `met: true` beside the host's `resolved: false`"
 		);
 		assert!(!result.accepted, "an unresolved reference leaves the criterion not satisfied");
-		assert_eq!(result.reason, reason(SettleReason::AcceptNotCounted));
+		assert_eq!(result.reason, Some(reason(SettleReason::AcceptNotCounted)));
 	}
 
 	#[test]
