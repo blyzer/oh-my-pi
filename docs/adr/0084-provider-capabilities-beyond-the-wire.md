@@ -560,7 +560,7 @@ The layer that omits a field records it, with the shared `receipt::Adjustment` (
   - Bedrock records `Prefer(Long)` on a model without long-retention support.
   - Responses already converts `ResponsesAdjustment::Dropped` (`openai_responses.rs:4092`).
   - Chat already pushes records (`openai_chat.rs:1450`, `:1664`).
-- **Record shape.** Feature `chat.prompt_cache`. Reasons: `ModelNotEligible`, `LongRetentionUnsupported`, `BreakpointsUnsupported`, `BudgetExceeded`, `BlockNotCacheable`, `RetentionCeiling`, `TtlUnsupported`. A changed value uses `Substituted {from, to}`.
+- **Record shape.** Feature `chat.prompt_cache`. Reasons: `ModelNotEligible`, `LongRetentionUnsupported`, `BreakpointsUnsupported`, `BudgetExceeded`, `BlockNotCacheable`, `RetentionCeiling`, `TtlUnsupported`, `PolicyDisabled` (added by the provisional answer of 2026-12-25 below, for an explicit marker stripped by off, the privacy ceiling or the route flag). A changed value uses `Substituted {from, to}`.
 - **Journal.** The driver copies the reasons into `cache_omissions` (R7). A test covers the copy (R11).
 - **Settings.** The settings layer records nothing: it picks a value and omits nothing.
 
@@ -716,4 +716,49 @@ Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had
 - **P1-Q4.** No default `prompt_cache_key`. The driver sends a key only when the caller supplies one.
 - **The `1h` gate.** No per-model gate. `1h` stays allowed on the direct Anthropic route.
 - **Responses `Long` retention.** Degrade with a recorded omission when the model lacks support, and `long` keeps meaning `24h` retention (today's mapping). `12h` stays a literal only. S7 is not needed for this answer.
-- **Still open:** too many explicit markers (degrade or reject). Until answered, today's drop of the earliest markers plus a `BudgetExceeded` record.
+- **Still open:** too many explicit markers (degrade or reject). Until answered, today's drop of the earliest markers plus a `BudgetExceeded` record. (History: provisionally answered in "Provisional answers of 2026-12-25 on explicit-marker overflow" below; today's code records nothing yet.)
+
+## Provisional answers of 2026-12-25 on explicit-marker overflow
+
+Who decided: the owner was away for six hours on 2026-12-25 and delegated this question to a fixed process: an EGM council, then a judge and the advisor, then an AI council of three independent seats. Under `AGENTS.md` (owner delegation) the result is a provisional answer, not an owner decision. The owner has not reviewed it and may overturn it. It gives a provisional answer to the "Still open" item above; the selection it keeps is that item's interim position. It authorizes no code: slice S4 (R12) still needs owner acceptance of revision 2. Why, in short, is below; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
+
+### Provisional answer
+
+- **M1. Degrade, never reject.** A request with more explicit markers than the cap is sent. Overflow costs cache coverage, never the request. Why: cache points are optimization hints, and degrading matches the owner's answer for Responses `Long` retention.
+- **M2. Keep the latest markers.** Among the permitted explicit markers in wire order (tool, system, then message blocks), keep the last N, where N is the effective cap, and clear the earlier ones. This is today's selection, unchanged. Why: the EGM council proposed keeping the earliest markers; the judge and the advisor rejected that, because everything after the fourth marker would stay uncached and that suffix grows every turn.
+- **M3. Strip policy-disabled markers before budgeting.** Under `none` (off), the privacy ceiling and the route flag `disable_prompt_caching`, explicit markers are removed first (owner answer P1-Q8 above). They do not count toward the cap. Each one records reason `PolicyDisabled`, never `BudgetExceeded`. Why (advisor): a policy strip is a different event from running out of slots, and one shared reason would make the privacy record unreadable.
+- **M4. One record per removed marker.** Each removed marker adds one `receipt::Adjustment::Dropped` to `ExecutionReceipt.adjustments`, with feature `chat.prompt_cache` and reason `BudgetExceeded` for overflow (`PolicyDisabled` for M3). The driver copies the reasons into `cache_omissions` and keeps their multiplicity (R7, R8). No record carries prompt content.
+- **M5. No reserved slot for the automatic tip.** Explicit markers take the whole cap first. When they fill it, no automatic tip marker is placed. A caller who wants the tip cached marks it, and M2 keeps that marker. Council vote: 3-0. Why: a reserved slot would drop a marker the caller chose and break "explicit markers consume budget first".
+- **M6. `PolicyDisabled` joins the R8 reason list.** R8 above carries it.
+
+Recommendation, not part of the provisional answer: record the skipped automatic tip once, with feature `chat.prompt_cache` and reason `BudgetExceeded`, so the uncached suffix after the last explicit marker is visible in `cache_omissions`. The opus seat recommended this record and this reason. The sonnet seat proposed recording the skipped tip in the same `Dropped` or adjustment record without naming a reason. The Fable seat noted that today no record says so because nothing overflowed. The council did not vote on it.
+
+### What today's code does
+
+Today's code does not yet record, strip, or return dropped anchors. The advisor verified these lines, and they were rechecked at `e4e8703d86`:
+
+- `crates/ai/src/codec/anthropic.rs:1876-1889`: `budget_cache_breakpoints` clears the earliest markers and records nothing. With four explicit markers it returns at `free == 0` before the automatic tip is considered. The function returns nothing (`:1857`). The selection already matches M2 and M5.
+- `anthropic.rs:1782`: explicit `CachePoint` parts are "honoured regardless" of `none`. M3 is not implemented.
+- `anthropic.rs:2250` and `:2354`: the Anthropic `adjustments` vector is always empty. M4 is not implemented.
+- `crates/ai/src/receipt.rs:96`: `Adjustment::Dropped { feature, reason }` exists. `ReasonId` is a string newtype (`receipt.rs:46`), so `PolicyDisabled` needs no type change.
+
+### Proposed tests (not run)
+
+The advisor listed these. None exists or has run. They go with S4 and extend the R11 names `anthropic_markers_over_budget_are_recorded` and `driver_copies_cache_adjustments_into_cache_omissions`.
+
+- `explicit_overflow_keeps_latest_four_and_records_each_drop`
+- `explicit_overflow_keeps_marker_on_tip`: five markers, the last on the tip block. The tip marker survives and the earliest is cleared.
+- `four_explicit_markers_place_no_automatic_tip`: pins the M5 gap.
+- `explicit_markers_preempt_automatic_candidates`
+- `mixed_tool_system_message_markers_share_one_cap`
+- `appended_explicit_marker_shifts_window_and_keeps_previous_three`
+- `cache_off_strips_explicit_points_before_budgeting`, with privacy-ceiling and route-flag variants. Stripped markers do not count toward overflow, and they record `PolicyDisabled`, never `BudgetExceeded`.
+- `no_overflow_emits_no_adjustment`
+- `budget_exceeded_adjustments_reach_cache_omissions`
+- A mixed `1h` and `5m` test, only after the provider's ordering rule is confirmed.
+
+### Still open
+
+- Owner review: the owner may confirm or overturn M1 to M6.
+- The skipped-tip record (the recommendation above).
+- Anthropic's rule that `1h` breakpoints must precede `5m` ones is not confirmed against provider docs. It does not affect M2, because clearing the earliest markers keeps the relative order.

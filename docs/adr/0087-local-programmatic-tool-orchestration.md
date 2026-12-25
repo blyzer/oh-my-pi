@@ -1,6 +1,6 @@
 # 0087. Local programmatic tool orchestration
 
-Status: Proposed 2026-12-25 (no implementation authorization; owner questions O1 to O5 open)
+Status: Proposed 2026-12-25 (no implementation authorization; O1 and O2 answered by the owner; O3 to O5 have provisional answers of 2026-12-25 from the process the owner delegated, not owner-reviewed; O5 split 2-1 and is flagged for the owner)
 Date: 2026-12-25
 Area: tools
 
@@ -33,7 +33,7 @@ Council citations below are against `a5be0ffff5`. The advisor checked the load-b
 - **Roster.** ADR 0024 (rules 3 and 4) keeps a rarely used capability out of the permanent roster. ADR 0025 puts an open-ended operation set behind a code surface, and `eval` is that surface.
 - **Trust boundary.** ADR 0006 closes the set of bridged operations (`__completion__`, `__agent__`, `__workpool__`, `__concurrency__`, `__budget__`, `__dyn__`, `__evalgate__`). A new operation needs an amendment to ADR 0006.
 - **`eval` already calls tools, but not in a way that meets the owner text.** `tool.<name>()` inside `eval` works today (ADR 0006, 2026-10-04 amendment). It is:
-  - not scoped: `SessionBridgeHost::capabilities` grants every native tool except `eval` (`crates/envd/src/eval/bridge.rs:1106-1164`);
+  - not grant-scoped and not envelope-scoped: `SessionBridgeHost::capabilities` grants every native tool except `eval` (`crates/envd/src/eval/bridge.rs:1106-1164`); explicit deny and the invoking request's roster restrictions do apply to nested calls without prompting (ADR 0006, 2026-10-04 amendment; `crates/envd/src/eval/bridge.rs:1004-1026`);
   - not routed through the host: `RegistryBridgeHost::call` calls `Registry::invoke` inside envd (`crates/envd/src/eval/bridge.rs:1029-1044`);
   - not journaled: the only trace is a `tracing::info!` on a refusal (`crates/envd/src/eval/bridge.rs:1016-1023`).
 
@@ -97,7 +97,7 @@ model -> agent loop -> EnvToolExecutor (crates/driver/src/headless/kernel.rs:676
 **D6. Scoped capability authorization.**
 
 1. **Grant.** Start from `orchestrate.tools`. Keep a name only if its route is Native or External (see gate condition 4 for slice 1), it is not list-only (`Registry::list_only`), it is not a session tool such as `task` or `hub`, `ToolRestrictions::check_call` (`crates/tool/src/restrictions.rs:473`) allows it, and `sv_tools_approval` does not set it to `deny`. `eval` is NEVER granted, so there is no recursion. An empty grant, or a requested name that cannot be granted, refuses the whole call before the child starts.
-2. **Envelope.** The union of the granted tools' declared `Effects` (`crates/tool/src/lib.rs:518`). The `eval` call is admitted once against it through `AdmissionGate::argument_scoped` (`crates/envd/src/admission.rs:467`). A policy that prompts gives one prompt for the whole run; `deny` refuses the run; a non-interactive session where a granted tool needs a prompt is refused visibly.
+2. **Envelope.** The union of the granted tools' declared `Effects` (`crates/tool/src/lib.rs:518`). The `eval` call is admitted once against it through `AdmissionGate::argument_scoped` (`crates/envd/src/admission.rs:476`). A policy that prompts gives one prompt for the whole run; `deny` refuses the run; a non-interactive session where a granted tool needs a prompt is refused visibly.
 3. **Each nested call** MUST satisfy all of: its name is in the grant; its effects for these arguments fit inside the admitted envelope (`Effects::is_subset_of`, `crates/tool/src/lib.rs:674`); `ToolRestrictions::check_call` allows these arguments. A nested call NEVER prompts. A call that fails a check raises a typed refusal and is journaled.
 4. **Bridge capabilities.** The orchestration cell's `BridgeCapabilities` (`crates/envd/src/eval/bridge.rs:282`) contain only the grant and the new `dispatch` capability. Completion, agent, workpool, concurrency, evalgate and `dyn` are left out. The grant is a revocable lease (ADR 0006 condition 3), retired when the call settles.
 5. **Not reused.** The extension trust `Grant` and `ScopeGrants` (`crates/ext/src/trust.rs:87`, `crates/ext/src/scope.rs:478`) record publisher consent, which is a different subject.
@@ -250,10 +250,10 @@ Status: Not started
 
 - Nothing in this record is implemented or authorized. `crates/driver/src/orchestration.rs` does not exist.
 - `eval` has no `orchestrate` parameter, and no `__dispatch__` bridged operation exists.
-- The existing `tool.<name>()` path in `eval` is unscoped, envd-local and unjournaled (`crates/envd/src/eval/bridge.rs:1016-1044`, `:1106-1164`).
+- The existing `tool.<name>()` path in `eval` is not grant-scoped, not envelope-scoped, envd-local and unjournaled; deny and roster restrictions apply (ADR 0006, 2026-10-04) (`crates/envd/src/eval/bridge.rs:1004-1044`, `:1106-1164`). Under the provisional O3 answer it stays unrecorded; journal-only recording is a direction, not a slice.
 - ADR 0006 is not amended.
 - ADR 0084 placement 2 still carries its 2026-12-25 text. The advisor asks for "vendor mechanisms rejected; local capability specified in 0087", question 2 (Gemini) marked moot, and the `AGENTS.md:570` citation corrected to `:580`. None of this is done.
-- No `STATUS.md` or `TASKS.md` row exists for this record.
+- `STATUS.md` and `TASKS.md` rows exist.
 
 ## References
 
@@ -263,7 +263,7 @@ Status: Not started
 - ADR 0024, [Small permanent roster](0024-small-permanent-roster.md); ADR 0025, [Long tail behind stable surfaces](0025-long-tail-behind-stable-surfaces.md).
 - ADR 0009, [Bound output once](0009-bound-output-once.md); ADR 0011, [Cancellation needs a kill boundary](0011-cancellation-needs-a-kill-boundary.md); ADR 0039, [Remote control and factory modes](0039-remote-control-and-factory-modes.md).
 - `AGENTS.md:557-558` (embedded CPython only), `:565-567` (fixed wire roster, `dyn` devices), `:580` (no vendor server-side tools).
-- Code: `crates/tools/src/eval.rs:373-379`, `:385`, `:605`; `crates/envd/src/eval/bridge.rs:52-58`, `:100-245`, `:282`, `:1016-1044`, `:1106-1164`; `crates/envd/src/eval/process.rs:584-630`, `:611`, `:743`, `:1028`; `crates/envd/src/exec.rs:587`; `crates/envd/src/admission.rs:467`; `crates/sandbox/src/spec.rs`; `crates/sandbox/src/backends/seatbelt.rs:412`, `bubblewrap.rs:359`, `gvisor.rs:159`; `crates/contract/src/eval_bridge.rs:100`; `crates/agent/src/dispatch.rs:214-240`, `:297`, `:514`; `crates/driver/src/headless/kernel.rs:676-686`, `:1363`; `crates/driver/src/subagent/workpool_scheduler.rs:68`; `crates/tool/src/lib.rs:518`, `:674`; `crates/tool/src/restrictions.rs:473`; `crates/session/src/session.rs:935-998`; `crates/session/src/fold.rs:294`; `crates/session/src/anonymize.rs:469`; `crates/journal/src/kind.rs:49`; `crates/ai/src/event.rs:30-37`; `crates/ext/src/trust.rs:87`; `crates/ext/src/scope.rs:478`.
+- Code: `crates/tools/src/eval.rs:373-379`, `:385`, `:605`; `crates/envd/src/eval/bridge.rs:52-58`, `:100-245`, `:282`, `:1016-1044`, `:1106-1164`; `crates/envd/src/eval/process.rs:584-630`, `:611`, `:743`, `:1028`; `crates/envd/src/exec.rs:587`; `crates/envd/src/admission.rs:476`; `crates/sandbox/src/spec.rs`; `crates/sandbox/src/backends/seatbelt.rs:412`, `bubblewrap.rs:359`, `gvisor.rs:159`; `crates/contract/src/eval_bridge.rs:100`; `crates/agent/src/dispatch.rs:214-240`, `:297`, `:514`; `crates/driver/src/headless/kernel.rs:676-686`, `:1363`; `crates/driver/src/subagent/workpool_scheduler.rs:68`; `crates/tool/src/lib.rs:518`, `:674`; `crates/tool/src/restrictions.rs:473`; `crates/session/src/session.rs:935-998`; `crates/session/src/fold.rs:294`; `crates/session/src/anonymize.rs:469`; `crates/journal/src/kind.rs:49`; `crates/ai/src/event.rs:30-37`; `crates/ext/src/trust.rs:87`; `crates/ext/src/scope.rs:478`.
 - EGM council design "ADR 0084 placement 2: design for local programmatic tool orchestration" (2026-12-25, at `a5be0ffff5`) and the advisor ruling of 2026-12-25 (at `e8d2580881`).
 
 ## Owner answers of 2026-12-25
@@ -272,4 +272,41 @@ Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had
 
 - **O1.** The capability starts from an `orchestrate` block on the existing `eval` tool (the council's recommendation).
 - **O2.** Default off (the council's recommendation).
-- **Still open:** O3 (move ordinary `eval` tool calls to the audited host path), O4 (whether mutating tools and `bash` are ever in scope) and O5 (refuse or use a host-side limit on a sandbox without a memory limit).
+- **Still open for the owner:** O3 (move ordinary `eval` tool calls to the audited host path), O4 (whether mutating tools and `bash` are ever in scope) and O5 (refuse or use a host-side limit on a sandbox without a memory limit). Each has a provisional answer in "Provisional answers of 2026-12-25 on O3, O4 and O5" below, which the owner has not reviewed.
+
+## Provisional answers of 2026-12-25 on O3, O4 and O5
+
+Who decided: the owner was away for six hours on 2026-12-25 and delegated O3, O4 and O5 to a fixed process. For O3 and O4: an EGM council, then a reviewer and the advisor, then an AI council of three independent seats. For O5: an EGM council with a macOS experiment, then the advisor, then the same AI council; O5 had no reviewer. Under `AGENTS.md` (owner delegation) the results are provisional answers, not owner decisions. The owner has not reviewed them and may overturn any of them. They authorize no code, and the implementation gate above is unchanged. Why is given under each answer; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
+
+### O3: ordinary `eval` nested calls stay unrecorded (council 3-0)
+
+- No enforcement (grants, budgets, envelope) moves onto ordinary `eval`. Why: moving it would break working `tool.bash` and `tool.write` scripts and reverse the ADR 0006 owner decision of 2026-10-04 with no consumer.
+- Journal-only recording of ordinary `eval` nested calls (the same `nested.dispatch` and `nested.settle` records, no new refusals) is a direction, not a slice. No slice is committed now. It can be proposed as a slice only after all three of these: slice 1 live, with fold exclusion and the crash-uncertain tests green; a named journal seam; a consumer named by the owner. Why: no route for the record exists today (no envd-to-Session write path, and the `kernel` key is reserved). The owner phrase "records every tool dispatch for audit" describes the new capability, not ordinary `eval`; it is a consumer only if the owner says so.
+- Until then ordinary `eval` stays unrecorded. A nested `tool.<name>()` call reaches every native tool except `eval`, including `write`, `edit` and `bash`, and leaves no journal record of its own. It is not grant-scoped and not envelope-scoped. Explicit deny and roster restrictions do apply (ADR 0006, 2026-10-04 amendment; `crates/envd/src/eval/bridge.rs:1004-1026`).
+- Corrections made in this record: the Context bullet and the "Status in omp" line use the reviewer's wording in place of "not scoped" and "unscoped", and D6.2 cites `crates/envd/src/admission.rs:476` in place of `:467`.
+- Still open for the owner: name a consumer, or leave ordinary `eval` unrecorded.
+- Still open for the council: what happens when a write-ahead record cannot be written, without adding a refusal; a volume bound, because ordinary `eval` has no call budget and each nested call adds about two records.
+
+### O4: phased; this authorizes nothing now (council 3-0)
+
+- **Phase 1:** `read`, `grep` and `find` only, as in the intended first slice.
+- **Phase 2:** `write` and `edit`, conditionally. They are allowed only under one path-scoped prompt per run at `ApprovalScope::Call` (`crates/contract/src/approvals.rs:70-84`), never `Turn`, `Session` or `Persist`. Each nested call must fit the approved path globs (`Effects::is_subset_of`, `crates/tool/src/lib.rs:674`). `deny` and plan-mode restrictions are never overridable. Phase 2 needs all of these first: slice 1 live; crash semantics for a `nested.dispatch` with no `nested.settle`; argument-level path scopes; and proof that `write` and `edit` report their effects per path. The path-scoped prompt does not exist yet, and it must show the globs and the granted tools. Phase 2 needs its own proposal.
+- **Phase 3:** `bash` is undecided and defaults to not permitted. It needs its own proposal. It carries the ADR 0006 O-11 reopening (per-call admission for nested calls, `docs/adr/0006-host-policy-sandbox-stub.md:216-220`), which the advisor moved from phase 2 to phase 3 because phase 2 has no per-call admission. Why `bash` stays out: its declared effects are `*`, so no envelope can confine it, and ADR 0054 builtins admission does not travel to nested calls (`0006:216`).
+- **Why (basis):** ADR 0006 and this record's D6. Ordinary `eval` already reaches `write`, `edit` and `bash` under one approval for the whole `eval` (ADR 0006, 2026-10-04; `eval_effects()` at `crates/tools/src/eval.rs:1464-1480`), so a path-scoped run prompt narrows what exists. D6.2 and D6.3 already define one prompt per run and a per-call subset check. This answer does not rest on ADR 0053.
+
+### O5: refuse before spawn (council split 2-1; flagged for the owner's early attention)
+
+**Flag.** `AGENTS.md` says to stop and ask the owner on a choice the reviewers split on. The owner delegated, so the process went on, but this answer needs the owner's early attention. The council split 2-1, and the advisor's ruling leaned toward the minority. The advisor ruled: "Refuse before spawn when the backend cannot enforce the memory bound. Best effort is an explicit opt-in that records the gap and never claims the memory capability." The advisor then handed the choice between accepting unavailability and approving the opt-in to the owner.
+
+- **Provisional answer (opus and sonnet seats):** when the sandbox backend cannot enforce the memory bound, the call is refused before spawn under `DegradationPolicy::Reject` (D3, D10). No opt-in best-effort mode is approved now. No host-side rlimit floor replaces the bound, and no numeric floor is approved. Why: the owner text says the capability "enforces resource budgets", D10 says the call MUST NOT run without the sandbox, and an opt-in would approve a mechanism nobody has verified.
+- Accepted cost: because the default budget sets 512 MiB (D7), orchestration is unavailable on Bubblewrap and Seatbelt meanwhile. Docker passes `--memory` (`crates/sandbox/src/backends/docker.rs:163-166`), and gVisor applies a cgroup ceiling (`crates/sandbox/src/backends/gvisor.rs:156-159`).
+- Seatbelt under `Reject`, verified at `e4e8703d86`: Seatbelt's capability set has no `ResMemory` or `ResPids` (`crates/sandbox/src/capability.rs:320-332`). Under `Reject` the runner refuses any requested capability the plan does not enforce unless `spec.tolerated` lists it (`crates/sandbox/src/runner.rs:248-256`). The sampled RSS watchdog caveat is added only under `AllowCaveats` (`crates/sandbox/src/backends/seatbelt.rs:412-425`). So a memory bound is refused on Seatbelt under `Reject`.
+- Advisor condition: any rlimit path waits for a Linux test with the real orchestration worker, including deliberate over-limit failures.
+- opus seat conditions for bringing the opt-in back: fix the memory metric and the descendants question, and complete the per-backend table (gate condition 6). Then propose the opt-in as its own owner question, with a defined metric and a recorded gap. opus also proposed checking whether the Bubblewrap child can run in a delegated cgroup v2 scope, which would enforce the budget without any best-effort mode.
+- sonnet seat: an opt-in that records the gap and never claims the capability may be proposed once a real mechanism is named and tested. It named Seatbelt's sampled RSS watchdog under `AllowCaveats` on macOS (`seatbelt.rs:412-425`), or a Linux rlimit shown with the real worker, as possible mechanisms.
+- Evidence: the macOS experiment proved only that `setrlimit` was rejected with EINVAL. The calls came from Python 3.15 wrappers and directly through libc; the embedded CPython 3.14 interpreter ran only the unlimited baseline.
+- **Minority view (Fable seat):** approve an explicit opt-in, default off and set by the user only, that relaxes resource limits only, records each unenforced limit in `orchestration.grant` and never claims the capability. Its two findings:
+  - Process-count limits have the same gap as memory. Bubblewrap disclaims them (`crates/sandbox/src/backends/bubblewrap.rs:360`), and the default budget sets 16 processes (D7).
+  - The opt-in mechanism would be an entry in `spec.tolerated`: under `Reject`, Bubblewrap fails only on `unavailable.difference(spec.tolerated)` (`bubblewrap.rs:96-104`).
+- Still open for the owner: accept the unavailability or approve the opt-in (flagged above); the memory metric; whether descendants count.
+- Still open for the council: the rest of the per-backend table for gate condition 6 (Seatbelt under `Reject` is settled above; AppContainer's commit cap with a caveat under `Reject`, Landlock, and a process-count column remain); the cgroup v2 check under Bubblewrap.

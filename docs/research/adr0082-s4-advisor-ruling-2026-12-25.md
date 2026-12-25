@@ -1,4 +1,4 @@
-> Advisor ruling on the ADR 0082 S4 council draft, 2026-12-25 (provisional, under the owner's delegation; not an owner decision). Kept verbatim so the S4 redraft can use its replacement text for R2 and R4 to R10. Recorded in ADR 0082, section "S4 invalidation rule: council draft and advisor ruling (2026-12-25)".
+> Advisor ruling on the ADR 0082 S4 council draft, 2026-12-25 (provisional, under the owner's delegation; not an owner decision). Kept verbatim so the S4 redraft can use its replacement text for R2 and R4 to R10. Recorded in ADR 0082, section "Provisional answers: S4 council draft and advisor ruling (EGM council, judge, reviewer and advisor, 2026-12-25; not owner-reviewed)".
 
 # Advisor ruling: ADR 0082 S4 dependency-aware invalidation (2026-12-25)
 
