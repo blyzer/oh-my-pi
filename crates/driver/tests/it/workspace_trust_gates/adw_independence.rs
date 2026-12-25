@@ -11,8 +11,8 @@
 //! recorded models without a network.
 use omp_driver::adw::{self, definition, production::ProductionAdwHost};
 use omp_journal::runlog::{
-	IndependenceCause, IndependenceReason, IndependenceValue, PhaseSettle, RunLog, RunRecord,
-	RunStart, SettleStatus,
+	CriterionRecord, EvidenceRef, IndependenceCause, IndependenceReason, IndependenceValue,
+	PhaseSettle, RunLog, RunRecord, RunStart, SettleStatus,
 };
 
 use super::*;
@@ -179,6 +179,52 @@ async fn a_review_answer_that_is_not_a_verdict_settles_rejected_without_the_answ
 	assert!(!review.feedback.is_empty(), "the host names the failed rule");
 	assert!(!raw.contains("REVIEWER-PROSE"), "the raw answer must not be journalled: {raw}");
 	assert!(raw.contains("\"reason\":\"verdict-unparseable\""), "{raw}");
+}
+
+/// ADR 0053 D4-G9: a Review's own `reject` settles through the driver with the
+/// judge's criteria and both scores. The host did not write the rejection, so
+/// the settle has no reason code.
+#[tokio::test]
+async fn a_rejected_review_settle_carries_the_judges_criteria_and_scores() {
+	let (code, settled, raw) = run_flow(
+		r#"{"decision":"reject","feedback":"c2 is unmet: no test covers the retry.",
+		    "criteria":[{"id":"c1","met":true,"evidence":["gate:unit-tests"]},
+		                {"id":"c2","met":false,"evidence":[]}],
+		    "confidence":0.8,"probability":0.25}"#,
+	)
+	.await;
+	assert_ne!(code, 0, "a rejected Review does not finish the run: {settled:?}");
+	let review = settled
+		.iter()
+		.find(|s| s.phase == "review")
+		.expect("review settle");
+
+	assert_eq!(review.status, SettleStatus::Rejected);
+	assert_eq!(review.verdict.as_deref(), Some("reject"));
+	assert_eq!(review.feedback, "c2 is unmet: no test covers the retry.");
+	assert_eq!(review.reason, None, "a judge's own reject is not a host rejection");
+	assert_eq!(
+		review.criteria,
+		Some(vec![
+			CriterionRecord {
+				id:       Str::new_static("c1"),
+				met:      true,
+				evidence: vec![EvidenceRef {
+					reference: Str::new_static("gate:unit-tests"),
+					resolved:  false,
+					digest:    None,
+				}],
+			},
+			CriterionRecord { id: Str::new_static("c2"), met: false, evidence: Vec::new() },
+		]),
+		"the judge's criteria are kept as returned, no reference resolved"
+	);
+	assert_eq!(review.confidence, Some(800));
+	assert_eq!(review.probability, Some(250));
+
+	// The scores are in the file itself, not only in what the reader rebuilds.
+	assert!(raw.contains("\"confidence\":800"), "{raw}");
+	assert!(raw.contains("\"probability\":250"), "{raw}");
 }
 
 /// An un-trusted workspace refuses model phases' kernels the way production

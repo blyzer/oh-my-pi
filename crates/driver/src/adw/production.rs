@@ -1667,6 +1667,32 @@ requires = { network = "disabled" }
 		assert!(!first.as_str().contains("Consuming"));
 	}
 
+	/// ADR 0053 D4-G11: the verdict instruction is the last thing a Review
+	/// reads. It follows the phase's own prompt, and on a retry the correction.
+	#[test]
+	fn a_review_brief_ends_with_the_verdict_instruction() {
+		let mut instruction = StrMut::new("");
+		verdict::push_instruction(&mut instruction);
+		let instruction = instruction.freeze();
+		assert!(instruction.contains("exactly one JSON object"), "{instruction}");
+		let phase = Phase::new(PhaseName::new("review"), PhaseKind::Review);
+
+		let first = phase_prompt(&phase, &sf!("Judge it."), 1, None, &[]);
+		let before = first
+			.as_str()
+			.strip_suffix(instruction.as_str())
+			.expect("a first brief ends with the instruction");
+		assert!(before.ends_with("Judge it.\n\n"), "the phase's prompt comes first: {before}");
+
+		let inputs = [SelectedInput { phase: PhaseName::new("build"), version: 2 }];
+		let retry = phase_prompt(&phase, &sf!("Judge it."), 3, Some(&sf!("tests missing")), &inputs);
+		let before = retry
+			.as_str()
+			.strip_suffix(instruction.as_str())
+			.expect("a retry brief ends with the instruction");
+		assert!(before.ends_with("tests missing\n\n"), "the correction comes first: {before}");
+	}
+
 	/// Loads the single code phase of a workflow declaring `command`.
 	fn code_phase(project: &Path, command: &[&str]) -> (Arc<Phase>, PhaseSpec) {
 		let directory = project.join(".omp/workflows");

@@ -21,7 +21,10 @@ use omp_core::Str;
 use omp_ext::workspace_trust::inventory::WORKFLOWS_DIR;
 use omp_journal::{
 	idempotency::IdempotencyKey,
-	runlog::{EffectKey, PhaseDispatch, RunLog, RunRecord, RunStart, SettleStatus},
+	runlog::{
+		CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch, RunLog, RunRecord, RunStart,
+		SettleStatus,
+	},
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -71,6 +74,32 @@ enum Gate {
 	Accepts,
 	/// Rejects whatever the evidence says.
 	Rejects,
+	/// Rejects with [`judged_rejection`], the settle of a host that refused a
+	/// judge's verdict.
+	Judges,
+}
+
+/// A rejection with every ADR 0053 D4 settle field present.
+fn judged_rejection() -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     Str::new_static("criterion c1 is unmet"),
+		verdict:      Some(Str::new_static("reject")),
+		independent:  None,
+		independence: None,
+		reason:       Some(Str::new_static("accept-not-counted")),
+		criteria:     Some(vec![CriterionRecord {
+			id:       Str::new_static("c1"),
+			met:      false,
+			evidence: vec![EvidenceRef {
+				reference: Str::new_static("gate:unit-tests"),
+				resolved:  false,
+				digest:    None,
+			}],
+		}]),
+		confidence:   Some(800),
+		probability:  Some(250),
+	}
 }
 
 /// Ships a pull request in `build` and accepts `review`.
@@ -163,6 +192,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 			}),
+			Gate::Judges => Some(judged_rejection()),
 		}))
 	}
 }
@@ -519,6 +549,46 @@ async fn an_effect_that_happened_is_settled_by_the_hosts_gate_not_by_the_effect(
 	assert_eq!(exit.status, RunStatus::Halted);
 	assert!(exit.reason.is_some(), "the operator is told why");
 	assert_eq!(world.forge.created.lock().len(), 1, "the effect is not repeated");
+}
+
+/// ADR 0053 D4-G9: the settle that recovery writes to the journal keeps the
+/// reason, the criteria and both scores of the result the host's gate returned.
+#[tokio::test]
+async fn a_recovered_settle_keeps_the_gates_reason_criteria_and_scores() {
+	let world = World::new(&["pr.create"]);
+	let host = world.host(Gate::Judges);
+	world
+		.run_until(&host, &CrashAt::new(Failpoint::BeforeSettleAppend, 1))
+		.await;
+	let registry = world.registry();
+	world
+		.resume(&host, Some(&registry), None)
+		.await
+		.expect("resume");
+	let records = world.records();
+	let recovered: Vec<_> = records
+		.iter()
+		.filter_map(|record| match record {
+			RunRecord::Settle(settle) if settle.phase.as_str() == "build" => Some(settle),
+			_ => None,
+		})
+		.collect();
+	let [settle] = recovered.as_slice() else {
+		panic!("recovery settles the build attempt once: {records:?}");
+	};
+	let gate = judged_rejection();
+	assert_eq!(settle.status, SettleStatus::Rejected);
+	assert_eq!(settle.feedback, gate.feedback);
+	assert_eq!(settle.verdict, gate.verdict);
+	assert_eq!(settle.reason, gate.reason);
+	assert_eq!(settle.criteria, gate.criteria);
+	assert_eq!(settle.confidence, gate.confidence);
+	assert_eq!(settle.probability, gate.probability);
+	// The fixture leaves none of the four absent, so a dropped field cannot
+	// compare equal.
+	assert!(settle.reason.is_some() && settle.criteria.is_some());
+	assert!(settle.confidence.is_some() && settle.probability.is_some());
+	assert_ne!(settle.confidence, settle.probability, "the scores are not swapped");
 }
 
 #[tokio::test]
