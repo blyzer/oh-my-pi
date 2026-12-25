@@ -272,6 +272,28 @@ class PrePushTests(RepoCase):
         self.assertNotEqual(self.push("feature:release").returncode, 0)
         self.assertEqual(self.push("feature:other").returncode, 0)
 
+    def test_a_replacement_cannot_attest_a_ledgerless_push(self):
+        clone = Path(self.tmp) / "clone"
+        self.git("clone", "-q", str(self.remote), str(clone))
+        self.repo = clone
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.repo / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/attest-local.py", self.repo / "scripts/attest-local.py")
+        self.git("add", "scripts/attest-local.py")
+        self.git("commit", "-q", "-m", "unattested work")
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        self.attested_tip()
+        replacement = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("replace", original, replacement)
+        # Git normally sees the forged ledger, but the verifier must read the real tree.
+        self.assertIn(original, self.git("show", f"{original}:docs/attestations/omp2.jsonl").stdout)
+        self.use_repo_hooks()
+        result = self.push(f"{original}:refs/heads/omp2")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("is not in the tree of", result.stderr)
+        self.assertNotIn("omp2", self.remote_branches())
+
     def attested_tip(self):
         checker = runpy.run_path(str(ROOT / "scripts/attest-local.py"))
         commit = self.git("rev-parse", "HEAD").stdout.strip()

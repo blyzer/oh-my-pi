@@ -149,9 +149,14 @@ Both macOS recipes are required on every host. A Linux-only attestation therefor
 Recipes split across ids do not qualify.
 
 The checker uses the same per-record pass rule as a fresh run: exit 0, plus an invocation URL for a BuildBuddy run.
-A failed attempt followed by a passing retry qualifies. A later full passing attestation also qualifies.
-Each `reused` record must name a passing local source record of the same recipe in that ledger.
-The source's attestation id, commit and UTC time must match `reused_from`.
+For each recipe, the last record in the ledger decides. A failed attempt followed by a passing retry qualifies; a pass followed by a failed retry does not. A fresh run applies the same rule. A later full passing attestation also qualifies.
+Every `local` record, and every non-reused record with a `host` key, must name the same `host`. Mixed hosts fail.
+Each `reused` record must name a passing local source record of the same recipe in that ledger. That source must not itself be reused, and it must carry the same `host` as the attestation's fresh records.
+The source's attestation id, commit and UTC time must match `reused_from`. No record of the source's attestation can have a `scope` key other than `full`.
+Every git command of the check runs with `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null`. Replacement objects (`git replace`) and grafts (`info/grafts`) therefore cannot change the objects or history that the check reads. The check guards against nothing else in the repository.
+
+The ledger is self-reported. `--check-push` proves that a matching attestation record exists. It does not prove that the record was produced honestly.
+The hook guards against mistakes, not against a dishonest pusher. `git push --no-verify` or `OMP_PUSH_UNATTESTED` bypasses it.
 
 After `just install-githooks`, the `pre-push` hook checks each update to `refs/heads/omp2` with `--check-push`.
 It checks the local SHA from Git's pre-push input, not HEAD. It skips deletions and ignores other refs for this check.

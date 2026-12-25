@@ -84,12 +84,22 @@ no particular HEAD. It exits 0 only when one attestation id in that ledger meets
   - no record of the id has a `scope` key other than "full";
   - `remote-heavy`, every LINT_SET recipe, `macos-lint` and `macos-rust` each have a record
     that passes by the rule above (exit 0, plus an invocation URL unless the runner is
-    `local` or `reused`), and so does every other recipe the id has a record for. A failed
-    attempt followed by a passing one of the same recipe passes. The macOS recipes are
-    required on every host, so an attestation made off Darwin never passes;
+    `local` or `reused`), and so does every other recipe the id has a record for. The last
+    record of a recipe in the ledger decides: a failed attempt followed by a passing one
+    passes, a pass followed by a failed retry fails (main() applies the same rule). The macOS
+    recipes are required on every host, so an attestation made off Darwin never passes;
+  - every `local` record of the id, and every non-reused record with a `host` key, names the
+    same `host`;
   - every `reused` record of the id names a source that is in that ledger: a passing `local`
-    record of the same recipe with that attestation, commit and UTC time.
+    record of the same recipe with that attestation, commit and UTC time, which is not itself
+    reused, carries the host of the id's fresh records (or, when it has none, the reused
+    record's own host), and whose attestation has no record with a `scope` key other than "full".
 Anything else exits 1 and prints why. The omp2 check of .githooks/pre-push runs it.
+Every git command of this script runs with --no-replace-objects, GIT_NO_REPLACE_OBJECTS=1 and
+GIT_GRAFT_FILE=/dev/null, so replacement objects (`git replace`) and grafts (info/grafts) cannot
+change the objects or history it reads; nothing else about the repository is guarded. The ledger is
+self-reported: --check-push proves that a matching record exists, not that it was produced
+honestly.
 
 Environment:
   ATTEST_PLAIN_CRATES  space-separated crates for `remote-plain-test`
@@ -157,10 +167,19 @@ PUSH_REQUIRED = ("remote-heavy", *LINT_SET, *MACOS_RECIPES)
 PUSH_REASONS = 3  # attestations --check-push explains when none proves the commit
 
 
-def git(*args: str) -> str:
+def git_run(*args: str, check: bool = False, text: bool = True) -> subprocess.CompletedProcess:
+    """Run git so that it reads objects as stored: replacement objects (`git replace`) and grafts are ignored.
+
+    The flag and the variables are both set, so a git that a git command starts ignores them too.
+    """
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
+        ["git", "--no-replace-objects", *args], check=check, capture_output=True, text=text,
+        env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull},
+    )
+
+
+def git(*args: str) -> str:
+    return git_run(*args, check=True).stdout.strip()
 
 
 LOCAL = False
@@ -243,17 +262,12 @@ def host_info() -> dict:
 
 def is_ancestor(older: str, newer: str) -> bool:
     """True when commit `older` is `newer` or one of its ancestors. An unknown commit is not."""
-    return subprocess.run(
-        ["git", "merge-base", "--is-ancestor", "--end-of-options", older, newer], capture_output=True
-    ).returncode == 0
+    return git_run("merge-base", "--is-ancestor", "--end-of-options", older, newer).returncode == 0
 
 
 def changed_paths(older: str, newer: str) -> list[str] | None:
     """Paths that differ between two commits; a rename lists both names. None when git fails."""
-    done = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", older, newer, "--"],
-        capture_output=True, text=True,
-    )
+    done = git_run("diff", "--name-only", "--no-renames", "-z", "--end-of-options", older, newer, "--")
     if done.returncode != 0:
         return None
     return [p for p in done.stdout.split("\0") if p]
@@ -346,20 +360,63 @@ def find_reuse(name: str, commit: str, ledger: list[dict], host: dict, required:
     return None
 
 
-def reuse_source_missing(record: dict, ledger: list[dict]) -> bool:
-    """True when a `reused` record names no passing local record of its recipe in `ledger`."""
+def last_attempts(records: list[dict]) -> dict[str, dict]:
+    """The last record of each recipe, in ledger (run) order: a later attempt decides over an earlier one."""
+    last: dict[str, dict] = {}
+    for record in records:
+        last[record["recipe"]] = record
+    return last
+
+
+def reuse_source_gap(record: dict, records: list[dict], ledger: list[dict]) -> str | None:
+    """Why a `reused` record of the attestation `records` does not stand on a fresh, full-scope local
+    pass in `ledger` from the same host; None when it does.
+
+    The source must carry the host of the attestation's fresh records, or the reused record's own host
+    when the attestation has no fresh record that names one. A source without a `host` never qualifies.
+    """
     keys = ("attestation", "commit", "utc")
+    hosts = fresh_hosts(records) or {json.dumps(record.get("host"), sort_keys=True)}
     source = record.get("reused_from")
+    missing = f"the reused record of {record['recipe']} names a source record that is not in the ledger"
     if not isinstance(source, dict) or not all(isinstance(source.get(k), str) for k in keys):
-        return True
-    return not any(
-        s.get("recipe") == record.get("recipe")
+        return missing
+    if not any(
+        s.get("recipe") == record["recipe"]
         and s.get("runner") == "local"
         and "reused_from" not in s
         and record_passed(s)
         and all(s.get(k) == source[k] for k in keys)
         for s in ledger
-    )
+    ):
+        return missing
+    if not any(
+        s.get("recipe") == record["recipe"]
+        and s.get("runner") == "local"
+        and "reused_from" not in s
+        and record_passed(s)
+        and all(s.get(k) == source[k] for k in keys)
+        and isinstance(s.get("host"), dict)
+        and json.dumps(s["host"], sort_keys=True) in hosts
+        for s in ledger
+    ):
+        return f"the reused record of {record['recipe']} names a source record from another host"
+    if any(subset_scope(s) for s in ledger if s.get("attestation") == source["attestation"]):
+        return (f"the reused record of {record['recipe']} names a source record whose attestation has a "
+                '`scope` other than "full"')
+    return None
+
+
+def fresh_hosts(records: list[dict]) -> set[str]:
+    """The distinct hosts of the records that ran on a machine in this attestation (not reused).
+
+    A `local` record without `host` counts as the host null; a BuildBuddy record without one ran nowhere here.
+    """
+    return {
+        json.dumps(r.get("host"), sort_keys=True)
+        for r in records
+        if r.get("runner") != "reused" and "reused_from" not in r and (r.get("runner") == "local" or "host" in r)
+    }
 
 
 def records_gap(records: list[dict], ledger: list[dict]) -> str | None:
@@ -377,26 +434,31 @@ def records_gap(records: list[dict], ledger: list[dict]) -> str | None:
         return "its records name more than one commit"
     if any(subset_scope(r) for r in records):
         return 'a record has a `scope` other than "full"; a subset run never proves a commit'
+    if len(fresh_hosts(records)) > 1:
+        return "its fresh records name more than one host"
     recipes = {r["recipe"] for r in records}
     missing = [name for name in PUSH_REQUIRED if name not in recipes]
     if missing:
         return "it has no record of " + ", ".join(missing)
-    passed = {r["recipe"] for r in records if record_passed(r)}
     failed = []
-    for name in sorted(recipes - passed):
-        code = [r for r in records if r["recipe"] == name][-1].get("exit")
+    for name, last in sorted(last_attempts(records).items()):
+        if record_passed(last):
+            continue
+        code = last.get("exit")
         failed.append(f"{name} (exit 0 but no invocation URL)" if code == 0 else f"{name} (exit {code!r})")
     if failed:
         return "it has no passing record of " + ", ".join(failed)
     for record in records:
-        if (record.get("runner") == "reused" or "reused_from" in record) and reuse_source_missing(record, ledger):
-            return f"the reused record of {record['recipe']} names a source record that is not in the ledger"
+        if record.get("runner") == "reused" or "reused_from" in record:
+            why = reuse_source_gap(record, records, ledger)
+            if why:
+                return why
     return None
 
 
 def commit_gap(proved: str, commit: str) -> str | None:
     """Why an attestation of `proved` does not cover `commit`; None when they differ in the ledger alone."""
-    kind = subprocess.run(["git", "cat-file", "-t", proved], capture_output=True, text=True)
+    kind = git_run("cat-file", "-t", proved)
     if kind.returncode != 0 or kind.stdout.strip() != "commit":
         return f"{proved} is not a commit in this repository"
     if not is_ancestor(proved, commit):
@@ -419,7 +481,7 @@ def check_push(commit: str) -> tuple[bool, list[str]]:
     `commit` is a full commit id. Reads through git only; writes nothing. The newest
     attestation id that qualifies wins; when none does, the lines say why for the newest few.
     """
-    shown = subprocess.run(["git", "show", f"{commit}:{LEDGER_PATH}"], capture_output=True)
+    shown = git_run("show", f"{commit}:{LEDGER_PATH}", text=False)
     if shown.returncode != 0:
         return False, [f"{LEDGER_PATH} is not in the tree of {commit[:10]}"]
     ledger = parse_ledger(shown.stdout.decode(errors="replace"))
@@ -452,10 +514,7 @@ def check_push(commit: str) -> tuple[bool, list[str]]:
 
 def check_push_cli(rev: str) -> int:
     """`--check-push REV`: 0 when a push of REV to omp2 is attested, 1 with the reason when it is not."""
-    done = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}"],
-        capture_output=True, text=True,
-    )
+    done = git_run("rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}")
     commit = done.stdout.strip()
     if done.returncode != 0 or not COMMIT_ID.fullmatch(commit):
         print(f"attest-local: --check-push: {rev!r} is not a commit in this repository", file=sys.stderr)
@@ -653,7 +712,7 @@ def main() -> int:
         for record in records:
             ledger_file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    passed = {record["recipe"] for record in records if record_passed(record)}
+    passed = {name for name, last in last_attempts(records).items() if record_passed(last)}
     failed = False
     for rc in recipes:
         name = " ".join(rc)

@@ -254,6 +254,20 @@ ELIGIBLE = {"remote-heavy", "macos-rust", "macos-lint", "clippy", "fmt-check-rus
 LEDGER_ONLY = {OLDER: ["docs/attestations/omp2.jsonl"]}  # what a commit that records an attestation changes
 
 
+class LatestAttempts(Harness):
+    def test_main_uses_the_last_attempt_in_both_orders(self):
+        for exits, expected in (((0, 1), 1), ((1, 0), 0)):
+            with self.subTest(exits=exits):
+                results = [{"recipe": "clippy", "invocation": None, "summary": [], "exit": code,
+                            "utc": f"2026-12-25T00:00:0{i}Z", "log": "unused.log"}
+                           for i, code in enumerate(exits)]
+                with mock.patch.object(attest, "required_recipes", return_value=[["clippy"]]), \
+                        mock.patch.object(attest, "run", return_value=results):
+                    code, _ = self.go(["--local", "--no-reuse"], FakeRun())
+                self.assertEqual(code, expected, self.out)
+                self.assertIn(f"{'PASS' if expected == 0 else 'FAIL'} clippy", self.out)
+
+
 class Reuse(Harness):
     """Every case starts from one passing source attestation of OLDER and attests HEAD on Darwin."""
 
@@ -839,6 +853,16 @@ class CheckPush(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("crates/lib.rs, docs/notes.json", out)
 
+    def test_a_passing_attempt_then_a_failed_retry_in_the_same_attestation_fails(self):
+        records = passing_attestation("retryfailed1", commit=self.code)
+        failed = {**record_of(records, "clippy"), "exit": 1}
+        self.refused([*records, failed], "it has no passing record of clippy (exit 1)")
+
+    def test_fresh_records_with_mixed_hosts_fail(self):
+        records = passing_attestation("mixedhosts01", commit=self.code)
+        record_of(records, "clippy")["host"] = {**HOST, "machine": "another-machine"}
+        self.refused(records, "fresh records name more than one host")
+
     def test_a_missing_recipe_fails(self):
         for name in ("remote-heavy", "adr-seals", "macos-lint", "macos-rust"):
             with self.subTest(recipe=name):
@@ -949,6 +973,52 @@ class CheckPush(unittest.TestCase):
         del record_of(no_source, "clippy")["reused_from"]
         self.refused(no_source, reason)
         self.passes(self.record(reusing("reuse0000005")))
+
+    def test_a_reuse_source_attestation_must_have_full_scope_on_every_record(self):
+        work = self.change("pub fn g() {}\n")
+        for recipe in ("clippy", "macos-rust"):
+            for scope in ("subset", "none", None, ""):
+                with self.subTest(recipe=recipe, scope=scope):
+                    identity = f"source-{recipe}-{scope!r}"
+                    source = passing_attestation(identity, commit=self.code)
+                    record_of(source, recipe)["scope"] = scope
+                    records = passing_attestation(f"reuse-{identity}", commit=work)
+                    record_of(records, "clippy").update(runner="reused", reused_from={
+                        k: record_of(source, "clippy")[k] for k in ("attestation", "commit", "utc")})
+                    self.refused([*source, *records], "the reused record of clippy names a source record")
+        source = passing_attestation("full-source", commit=self.code)
+        for record in source:
+            record["scope"] = "full"
+        records = passing_attestation("full-reuse", commit=work)
+        record_of(records, "clippy").update(runner="reused", reused_from={
+            k: record_of(source, "clippy")[k] for k in ("attestation", "commit", "utc")})
+        self.passes(self.record([*source, *records]))
+
+    def test_a_graft_cannot_make_the_attested_commit_an_ancestor(self):
+        attested = self.record(passing_attestation("graft0000001", commit=self.code))
+        orphan = self.git("commit-tree", f"{attested}^{{tree}}", "-m", "orphan with the attested tree")
+        grafts = pathlib.Path(self.git("rev-parse", "--git-path", "info/grafts"))
+        grafts = grafts if grafts.is_absolute() else self.repo / grafts
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(f"{orphan} {self.code}\n")
+        self.git("merge-base", "--is-ancestor", self.code, orphan)  # git itself follows the graft
+        code, out = self.check(orphan)
+        self.assertEqual(code, 1, out)
+        self.assertIn("nor an ancestor", out)
+
+    def test_a_reuse_source_must_come_from_the_host_of_the_fresh_records(self):
+        work = self.change("pub fn g() {}\n")
+        for identity, host, ok in (("otherhost001", {**HOST, "machine": "mac-2"}, False),
+                                   ("samehost0001", HOST, True)):
+            with self.subTest(host=host["machine"]):
+                source = passing_attestation(identity, commit=self.code, host=host)
+                records = passing_attestation(f"r-{identity}", commit=work)
+                record_of(records, "clippy").update(runner="reused", reused_from={
+                    k: record_of(source, "clippy")[k] for k in ("attestation", "commit", "utc")})
+                if ok:
+                    self.passes(self.record([*source, *records]))
+                else:
+                    self.refused([*source, *records], "the reused record of clippy names a source record from another host")
 
     def test_a_revision_that_is_not_a_commit_fails_and_is_never_read_as_an_option(self):
         self.record(passing_attestation(commit=self.code))
