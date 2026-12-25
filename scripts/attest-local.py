@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify one commit on BuildBuddy and record the result.
 
-Usage: scripts/attest-local.py [--local] [--remote-recipes NAME[,NAME]] [COMMIT]   (default HEAD)
+Usage: scripts/attest-local.py [--local] [--remote-recipes NAME[,NAME]] [--no-reuse] [COMMIT]   (default HEAD)
 --local runs each recipe with plain `just` on this machine instead of `just remote`.
 Its records carry "runner": "local" and "invocation": null; a pass needs only exit 0.
 --remote-recipes (with --local) sends the named recipes to BuildBuddy through
@@ -19,14 +19,53 @@ Each recipe runs as its own `just remote <recipe>` invocation with
 OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial. After every run ends,
 one JSON record per run is appended to docs/attestations/omp2.jsonl:
 
-  {"commit", "recipe", "invocation", "summary", "exit", "utc", "attestation"}
+  {"commit", "recipe", "invocation", "runner", "summary", "exit", "utc", "attestation"}
 
 `summary` holds the nextest `Summary [` lines verbatim (a list; empty for
 recipes that run no tests). A run that never reached BuildBuddy (no
-invocation URL) is retried once; both attempts are recorded.
+invocation URL) is retried once; both attempts are recorded. A record of a
+recipe that ran on this machine also carries `host`: machine name, OS version
+and `rustc -V`.
+
+Every `just` run is started with `--no-dotenv` and JUST_NO_DOTENV=true, so the
+local `.just.local.env` opt-in (top of the justfile) never changes what a recipe
+of an attestation sees, in a nested `just` call either. When this script is itself
+started by `just` (`just attest-local`), that file is already in its environment,
+so every key the file names is removed from the environment of each recipe and one
+line lists the removed keys. The variables this script sets are then applied as usual.
+
+Reuse. A recipe that would run on this machine is not run again when an earlier
+record S of it in the ledger still proves COMMIT. All of these must hold:
+  - the recipe is in REUSE_RECIPES (the others always run);
+  - S has runner "local", exit 0 and no `reused_from` (a reused record is never a source);
+  - every record of S's attestation has exit 0, and that attestation has a record
+    for every recipe this run requires;
+  - S.commit is a full 40-character commit id and an ancestor of COMMIT (or COMMIT itself);
+  - every path that differs between S.commit and COMMIT is under docs/, is not a
+    `*.md` file at any depth and is not under docs/py/. Markdown blocks reuse because
+    crates/tools/build.rs embeds every docs `*.md` into omp-tools; docs/py/ blocks it
+    because macos-rust's python-examples step checks that directory;
+  - S.host equals this host (a record without `host` is never reused).
+The newest such S wins; there is no age limit. The run then appends
+
+  {"commit", "recipe", "invocation": null, "runner": "reused", "exit": 0,
+   "reused_from": {"attestation", "commit", "utc"}, "summary", "utc", "attestation", "host"}
+
+and prints `REUSED <recipe> from <attestation> at <commit>` instead of PASS.
+--no-reuse runs every recipe.
+
+Local speed-ups (--local only, never for a recipe sent to BuildBuddy): each
+local recipe runs with CARGO_PROFILE_DEV_INCREMENTAL=true and
+CARGO_PROFILE_TEST_INCREMENTAL=true. `macos-lint` always uses the clippy target
+directory of the `clippy` recipe. When `remote-heavy` ran on this machine in this
+attestation and passed, `macos-rust` gets OMP_ATTEST_WORKSPACE_DONE=1 and skips
+the workspace tests and doctests that run already covered. Its record then carries
+"workspace_skipped_for": {"recipe": "remote-heavy", "attestation": <this run>} and its
+console line says so. Every other run gets OMP_ATTEST_WORKSPACE_DONE=0.
 
 Exit status is 0 only when every required recipe has a record for COMMIT
-in this attestation with exit 0 and an invocation URL.
+in this attestation with exit 0 and an invocation URL (a local or reused
+record needs no URL).
 
 Environment:
   ATTEST_PLAIN_CRATES  space-separated crates for `remote-plain-test`
@@ -39,6 +78,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -64,6 +104,24 @@ LEDGER = Path("docs/attestations/omp2.jsonl")
 INVOCATION = re.compile(r"https://app\.buildbuddy\.io/invocation/[0-9a-f-]{36}")
 SUMMARY = re.compile(r"^\s*Summary \[.*$")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+# A local env file must not change what an attested recipe sees; JUST_NO_DOTENV in
+# recipe_env carries the same switch into a `just` that a recipe starts itself.
+JUST = ("just", "--no-dotenv")
+ENV_FILE = ".just.local.env"  # the justfile's `set dotenv-filename`
+ENV_FILE_KEY = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+# Recipes whose earlier local pass may stand in for a new run when only paths that
+# `no_effect` accepts changed. A recipe that is not listed always runs.
+REUSE_RECIPES = frozenset(
+    ("remote-heavy", "macos-rust", "macos-lint", "clippy", "fmt-check-rust", "ci-runtime-spec")
+)
+REUSE_SUMMARY_PATHS = 5
+REUSE_SUMMARY_CHARS = 400
+INCREMENTAL_ENV = ("CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL")
+WORKSPACE_DONE_ENV = "OMP_ATTEST_WORKSPACE_DONE"
+# Set by recipe_env for every recipe, so an inherited value never reaches one.
+ALWAYS_SET_ENV = frozenset((WORKSPACE_DONE_ENV, "JUST_NO_DOTENV", "OMP_REMOTE_KEYCHAIN_SERVICE"))
 
 
 def git(*args: str) -> str:
@@ -74,6 +132,8 @@ def git(*args: str) -> str:
 
 LOCAL = False
 REMOTE_RECIPES: set[str] = set()
+NO_REUSE = False
+DROPPED_ENV: frozenset[str] = frozenset()  # keys of the local env file, kept out of every recipe
 
 
 def macos_host() -> bool:
@@ -96,14 +156,166 @@ def required_recipes() -> list[list[str]]:
     return recipes
 
 
-def run_once(recipe: list[str], logdir: Path) -> dict:
+def clippy_target_dir() -> str:
+    """The directory the justfile's `clippy` and `remote-heavy-local` recipes pass to clippy."""
+    return os.path.join(os.environ.get("HOME") or str(Path.home()), ".cache", "omp-target-clippy")
+
+
+def local_env_file() -> Path | None:
+    """The env file `just` loads for this checkout: the first in the working directory or a parent."""
+    for folder in (Path.cwd(), *Path.cwd().parents):
+        candidate = folder / ENV_FILE
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def env_file_keys(path: Path) -> set[str]:
+    """Names assigned by the KEY=VALUE lines of an env file."""
+    found = (ENV_FILE_KEY.match(line.strip()) for line in path.read_text(errors="replace").splitlines())
+    return {m.group(1) for m in found if m}
+
+
+def recipe_env(recipe: list[str], workspace_done: bool = False) -> dict[str, str]:
+    """Environment of one recipe run. `workspace_done` is honoured for macos-rust only."""
+    env = {k: v for k, v in os.environ.items() if k not in DROPPED_ENV}
+    env.update({"OMP_REMOTE_KEYCHAIN_SERVICE": KEYCHAIN_SERVICE, "JUST_NO_DOTENV": "true"})
+    # Always set, never inherited: only this script may claim the workspace suite already ran.
+    env[WORKSPACE_DONE_ENV] = "1" if recipe[0] == "macos-rust" and workspace_done else "0"
+    if LOCAL and is_local(recipe):
+        for key in INCREMENTAL_ENV:
+            env[key] = "true"
+    if recipe[0] == "macos-lint":
+        env["CARGO_TARGET_DIR"] = clippy_target_dir()
+    return env
+
+
+def host_info() -> dict:
+    """Where a local recipe ran: machine name, OS version and compiler."""
+
+    def out(cmd: list[str]) -> str | None:
+        try:
+            return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip() or None
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    if sys.platform == "darwin":
+        version = out(["sw_vers", "-productVersion"])
+        system = f"macOS {version}" if version else None
+    else:
+        system = platform.platform() or None
+    return {"machine": platform.node() or None, "os": system, "rustc": out(["rustc", "-V"])}
+
+
+def is_ancestor(older: str, newer: str) -> bool:
+    """True when commit `older` is `newer` or one of its ancestors. An unknown commit is not."""
+    return subprocess.run(
+        ["git", "merge-base", "--is-ancestor", "--end-of-options", older, newer], capture_output=True
+    ).returncode == 0
+
+
+def changed_paths(older: str, newer: str) -> list[str] | None:
+    """Paths that differ between two commits; a rename lists both names. None when git fails."""
+    done = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", older, newer, "--"],
+        capture_output=True, text=True,
+    )
+    if done.returncode != 0:
+        return None
+    return [p for p in done.stdout.split("\0") if p]
+
+
+def no_effect(path: str) -> bool:
+    """True when a change to `path` cannot change the result of a recipe in REUSE_RECIPES.
+
+    Only a file under docs/ qualifies, and then neither markdown at any depth
+    (crates/tools/build.rs embeds every docs `*.md` into omp-tools, so the workspace
+    builds and tests see it) nor anything under docs/py/ (macos-rust's
+    scripts/check-python-examples.py step checks it).
+    """
+    if not path.startswith("docs/"):
+        return False
+    lowered = path.lower()
+    return not lowered.endswith(".md") and not lowered.startswith("docs/py/")
+
+
+def load_ledger() -> list[dict]:
+    if not LEDGER.exists():
+        return []
+    records = []
+    for line in LEDGER.read_text(errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def find_reuse(name: str, commit: str, ledger: list[dict], host: dict, required: set[str]) -> tuple[dict, list[str]] | None:
+    """The newest earlier record that still proves recipe `name` for `commit`, with the paths changed since."""
+    if name not in REUSE_RECIPES or not all(host.get(k) for k in ("machine", "os", "rustc")):
+        return None
+    by_attestation: dict[str, list[dict]] = {}
+    for record in ledger:
+        by_attestation.setdefault(str(record.get("attestation")), []).append(record)
+    candidates = [
+        (str(s.get("utc")), i, s)
+        for i, s in enumerate(ledger)
+        if s.get("recipe") == name
+        and s.get("runner") == "local"
+        and s.get("exit") == 0
+        and "reused_from" not in s
+        and s.get("host") == host
+        and isinstance(s.get("commit"), str)
+        and COMMIT_ID.fullmatch(s["commit"])  # the value goes to git; anything else is not a commit id
+        and isinstance(s.get("attestation"), str)
+        and isinstance(s.get("utc"), str)
+    ]
+    for _, _, source in sorted(candidates, key=lambda c: c[:2], reverse=True):
+        peers = by_attestation[source["attestation"]]
+        if any(p.get("exit") != 0 or p.get("commit") != source["commit"] for p in peers):
+            continue
+        if not required <= {p.get("recipe") for p in peers}:
+            continue
+        if not is_ancestor(source["commit"], commit):
+            continue
+        paths = changed_paths(source["commit"], commit)
+        if paths is None or not all(no_effect(p) for p in paths):
+            continue
+        return source, paths
+    return None
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def reused_result(name: str, source: dict, paths: list[str]) -> dict:
+    shown = ", ".join(paths[:REUSE_SUMMARY_PATHS]) or "none"
+    if len(paths) > REUSE_SUMMARY_PATHS:
+        shown += f" (+{len(paths) - REUSE_SUMMARY_PATHS} more)"
+    line = f"reused from attestation {source['attestation']} at {source['commit']}; changed paths: {shown}"
+    return {
+        "recipe": name,
+        "invocation": None,
+        "summary": [line[:REUSE_SUMMARY_CHARS]],
+        "exit": 0,
+        "utc": utc_now(),
+        "log": None,
+        "reused_from": {"attestation": source["attestation"], "commit": source["commit"], "utc": source["utc"]},
+    }
+
+
+def run_once(recipe: list[str], logdir: Path, workspace_done: bool = False) -> dict:
     name = " ".join(recipe)
     log = logdir / (re.sub(r"[^\w.-]+", "_", name) + f"-{uuid.uuid4().hex[:6]}.log")
-    env = {**os.environ, "OMP_REMOTE_KEYCHAIN_SERVICE": KEYCHAIN_SERVICE}
+    env = recipe_env(recipe, workspace_done)
     if is_local(recipe) and recipe == ["remote-heavy"]:
-        cmd = ["just", "remote-heavy-local"]
+        cmd = [*JUST, "remote-heavy-local"]
     else:
-        cmd = ["just", *recipe] if is_local(recipe) else ["just", "remote", *recipe]
+        cmd = [*JUST, *recipe] if is_local(recipe) else [*JUST, "remote", *recipe]
     with log.open("w") as out:
         code = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, env=env).returncode
     lines = [ANSI.sub("", line) for line in log.read_text(errors="replace").splitlines()]
@@ -114,22 +326,34 @@ def run_once(recipe: list[str], logdir: Path) -> dict:
         "invocation": urls[-1] if urls else None,
         "summary": summary,
         "exit": code,
-        "utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "utc": utc_now(),
         "log": str(log),
+        "workspace_skipped": env[WORKSPACE_DONE_ENV] == "1",
     }
 
 
-def run(recipe: list[str], logdir: Path) -> list[dict]:
-    first = run_once(recipe, logdir)
+def run(recipe: list[str], logdir: Path, workspace_done: bool = False) -> list[dict]:
+    first = run_once(recipe, logdir, workspace_done)
     if not is_local(recipe) and first["exit"] != 0 and first["invocation"] is None:
-        return [first, run_once(recipe, logdir)]
+        return [first, run_once(recipe, logdir, workspace_done)]
     return [first]
 
 
+def workspace_ran_here(results: list[dict]) -> bool:
+    """True when remote-heavy-local ran fresh on this machine in this attestation and passed."""
+    heavy = [r for r in results if r["recipe"] == "remote-heavy"]
+    return bool(
+        LOCAL and is_local(["remote-heavy"]) and heavy
+        and "reused_from" not in heavy[-1] and heavy[-1]["exit"] == 0
+    )
+
+
 def main() -> int:
-    global LOCAL, REMOTE_RECIPES
+    global LOCAL, REMOTE_RECIPES, NO_REUSE, DROPPED_ENV
     argv = sys.argv[1:]
     LOCAL = "--local" in argv
+    NO_REUSE = False
+    DROPPED_ENV = frozenset()
     args: list[str] = []
     skip = False
     for i, a in enumerate(argv):
@@ -137,6 +361,8 @@ def main() -> int:
             skip = False
         elif a == "--local":
             continue
+        elif a == "--no-reuse":
+            NO_REUSE = True
         elif a == "--remote-recipes":
             if i + 1 >= len(argv):
                 print("attest-local: --remote-recipes needs a value", file=sys.stderr)
@@ -171,28 +397,60 @@ def main() -> int:
         print("attest-local: tracked changes would be shipped to the runner as a patch:\n" + dirty, file=sys.stderr)
         return 2
 
+    env_file = local_env_file()
+    if env_file:
+        DROPPED_ENV = frozenset(k for k in env_file_keys(env_file) - ALWAYS_SET_ENV if k in os.environ)
+    if DROPPED_ENV:
+        print(f"attest-local: {env_file} is ignored; removed from every recipe's environment: "
+              + ", ".join(sorted(DROPPED_ENV)))
     recipes = required_recipes()
     attestation = uuid.uuid4().hex[:12]
     logdir = Path(tempfile.mkdtemp(prefix=f"attest-{commit[:10]}-"))
     print(f"attest-local: {commit} attestation {attestation}, {len(recipes)} recipes, logs in {logdir}")
+    host = host_info()
+    # Only a recipe that would run on this machine can be reused: a source record is a local run.
+    reuse: dict[str, dict] = {}
+    if not NO_REUSE:
+        ledger = load_ledger()
+        required = {" ".join(rc) for rc in recipes}
+        for rc in recipes:
+            name = " ".join(rc)
+            found = find_reuse(name, commit, ledger, host, required) if is_local(rc) else None
+            if found:
+                reuse[name] = reused_result(name, *found)
+
+    def attempt(rc: list[str], workspace_done: bool = False) -> list[dict]:
+        name = " ".join(rc)
+        return [reuse[name]] if name in reuse else run(rc, logdir, workspace_done)
+
     parallel = [rc for rc in recipes if rc[0] not in MACOS_RECIPES]
     serial = [rc for rc in recipes if rc[0] in MACOS_RECIPES]
     jobs = max(1, int(os.environ.get("ATTEST_JOBS", "4")))
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = [r for rs in pool.map(lambda rc: run(rc, logdir), parallel) for r in rs]
+        results = [r for rs in pool.map(attempt, parallel) for r in rs]
+    workspace_done = workspace_ran_here(results)
     for rc in serial:
-        results.extend(run(rc, logdir))
+        results.extend(attempt(rc, workspace_done))
 
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
-    with LEDGER.open("a") as ledger:
+    with LEDGER.open("a") as ledger_file:
         for r in results:
+            reused = "reused_from" in r
+            local = is_local(r["recipe"].split())
             record = {"commit": commit, "recipe": r["recipe"], "invocation": r["invocation"],
-                      "runner": "local" if is_local(r["recipe"].split()) else "buildbuddy",
+                      "runner": "reused" if reused else "local" if local else "buildbuddy",
                       "summary": r["summary"], "exit": r["exit"], "utc": r["utc"],
                       "attestation": attestation}
-            ledger.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if reused:
+                record["reused_from"] = r["reused_from"]
+            if reused or local:
+                record["host"] = host
+            if r.get("workspace_skipped"):
+                record["workspace_skipped_for"] = {"recipe": "remote-heavy", "attestation": attestation}
+            ledger_file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    passed = {r["recipe"] for r in results if r["exit"] == 0 and (is_local(r["recipe"].split()) or r["invocation"])}
+    passed = {r["recipe"] for r in results
+              if r["exit"] == 0 and ("reused_from" in r or is_local(r["recipe"].split()) or r["invocation"])}
     failed = False
     for rc in recipes:
         name = " ".join(rc)
@@ -200,7 +458,14 @@ def main() -> int:
         last = attempts[-1] if attempts else None
         ok = name in passed
         failed |= not ok
-        tail = "; ".join(last["summary"]) if last and last["summary"] else ""
+        if ok and last and "reused_from" in last:
+            source = last["reused_from"]
+            print(f"REUSED {name} from {source['attestation']} at {source['commit'][:10]}")
+            continue
+        notes = list(last["summary"]) if last else []
+        if last and last.get("workspace_skipped"):
+            notes.append(f"workspace tests and doctests skipped: remote-heavy ran them in attestation {attestation}")
+        tail = "; ".join(notes)
         print(f"{'PASS' if ok else 'FAIL'} {name}: exit={last['exit'] if last else 'missing'} "
               f"{last['invocation'] if last else ''} {tail}".rstrip())
         if last and not ok:

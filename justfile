@@ -4,6 +4,15 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Local opt-in: `just` looks for the git-ignored file `.just.local.env` in this directory and
+# then in each parent directory, and adds the KEY=VALUE lines of the first one it finds to
+# every recipe's environment (a variable already set in the environment wins). CI and
+# BuildBuddy checkouts have no such file, and scripts/attest-local.py runs every recipe with
+# `just --no-dotenv`, so an attestation never reads it.
+# Incremental builds for everyday local work:
+#   printf 'CARGO_PROFILE_DEV_INCREMENTAL=true\nCARGO_PROFILE_TEST_INCREMENTAL=true\n' > .just.local.env
+set dotenv-filename := ".just.local.env"
+
 # List available recipes.
 default:
     @just --list
@@ -77,11 +86,13 @@ proto-regen:
 
 # Lint the Rust workspace with clippy (CI flags; own target dir so the
 # RUSTC_WORKSPACE_WRAPPER fingerprint never ping-pongs check/test artifacts).
+# The directory is the one remote-heavy-local's clippy lines and attest-local's
+# macos-lint use, so one attestation compiles the clippy graph once.
 # `--all-targets` holds tests, examples and benches to the same policy as
 # library code (e.g. clippy.toml's `std::sync::Mutex` ban).
 [group('format & lint')]
 clippy:
-    CARGO_TARGET_DIR=target/clippy cargo clippy --workspace --all-targets --locked
+    CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
 
 # Warn (never fails) on lock-wrapped map/set state (`Mutex<HashMap<…>>` etc.); prefer
 # `dashmap::DashMap`/`DashSet` or another concurrent structure. clippy's `disallowed-types`
@@ -487,10 +498,13 @@ macos-rust:
     bash scripts/ci-macos-objective.sh rust
 
 # Same steps as remote-heavy, run on this machine. No bwrap install: that is Linux-only.
-# Used by scripts/attest-local.py --local.
+# Used by scripts/attest-local.py --local. The workspace run uses nextest profile `ci`
+# (same retries, fail-fast and slow timeouts as the default profile), the command the
+# macos-rust objective would otherwise repeat; attest-local then sets
+# OMP_ATTEST_WORKSPACE_DONE=1 for macos-rust so the suite runs once per attestation.
 [group('test')]
 remote-heavy-local:
-    cargo nextest run --workspace --exclude omp-e2e --locked
+    cargo nextest run --profile ci --workspace --exclude omp-e2e --locked
     cargo test --doc --workspace --exclude omp-e2e --locked
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
     cargo nextest run -p omp-ai --features realtime-media --locked --no-fail-fast

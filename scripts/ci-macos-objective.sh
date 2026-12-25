@@ -24,6 +24,12 @@ rm -rf "${CARGO_TARGET_DIR}"
 mkdir -p "${CARGO_TARGET_DIR}"
 cargo nextest run --profile ci --workspace --no-run --locked
 )
+# scripts/attest-local.py --local sets OMP_ATTEST_WORKSPACE_DONE=1 only after remote-heavy-local
+# ran these two blocks' commands fresh and passed in the same attestation. CI never sets it,
+# and a GitHub Actions run ignores it.
+if [ "${OMP_ATTEST_WORKSPACE_DONE:-}" = 1 ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "Skipping the workspace tests and doctests: they ran in remote-heavy-local of the same attestation"
+else
 # Test workspace
 (
 set -euo pipefail
@@ -57,6 +63,8 @@ case "$AFFECTED_SCOPE" in
   *) cargo test --doc --workspace --exclude omp-e2e --locked ;;
 esac
 )
+# End of the two blocks OMP_ATTEST_WORKSPACE_DONE=1 skips
+fi
 # Gate frozen Python examples
 (
 python3 scripts/check-python-examples.py

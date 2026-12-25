@@ -41,7 +41,8 @@ What the script does:
 - Edits are a comment line appended to `crates/{core,chat,app}/src/lib.rs`, restored from a copy
   after every repetition, and on exit or interrupt.
 - Runs the exact commands the `just` recipes run (`justfile:check`, `build`, `clippy`, `test`).
-  Clippy uses its own `target/clippy` sub-directory, as `justfile:clippy` does.
+  Clippy uses its own `target/clippy` sub-directory, as `justfile:clippy` did when this was written;
+  since 2026-12-25 `justfile:clippy` uses `$HOME/.cache/omp-target-clippy`.
 - Times each attempt with `/usr/bin/time -l` and records wall, user+sys and max RSS.
 - Every 5 s it samples the load average, foreign compiler processes and foreign %CPU. A process is
   foreign when it is not a descendant of the script.

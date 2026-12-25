@@ -125,6 +125,16 @@ step). P12 needs Seatbelt, so it gates on the macOS job: it skips off macOS,
 and on macOS a failed Seatbelt probe fails it. A push to `omp2` skips the two
 macOS jobs; Darwin attestation runs the same objectives locally
 (`macos-lint`, `macos-rust`).
+Attestation records (`docs/attestations/omp2.jsonl`) name a runner: `local`, `buildbuddy` or
+`reused`. A `reused` record means `scripts/attest-local.py` did not run the recipe again: an
+earlier passing `local` record of it, from a fully passing attestation on the same host
+(machine, macOS version, `rustc -V`), is on an ancestor commit and every path changed
+since is under `docs/`, is not a `*.md` file and is not under `docs/py/` (`crates/tools/build.rs`
+embeds the docs markdown into `omp-tools`; `macos-rust` checks `docs/py`). Only `remote-heavy`,
+`macos-rust`, `macos-lint`, `clippy`, `fmt-check-rust` and `ci-runtime-spec` can be reused; a
+reused record is never a source for another, and `--no-reuse` runs everything. Rule and record shape: `docs/BRANCH_PROTECTION.md`.
+Local incremental builds are opt-in through the git-ignored `.just.local.env` (top of the `justfile`);
+`attest-local` never reads that file.
 CI job selection uses `.github/ci-job-paths.json` and `scripts/ci_scope.py`:
 complete PR files and safe push endpoint diffs select declared consumers;
 unknown/incomplete inputs stay conservative. Required contexts remain declared.

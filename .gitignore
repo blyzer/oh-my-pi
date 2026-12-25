@@ -48,6 +48,7 @@ __pycache__/
 .omp/local/
 .omp/plans/
 .omp/config.toml.lock
+/.just.local.env
 .omp/omp-*.md
 dist/
 

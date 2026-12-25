@@ -59,7 +59,7 @@ The ruleset has no bypass actor, so a force push or a deletion of `omp2` is refu
 
 [`.github/rulesets/omp2-history.json`](../.github/rulesets/omp2-history.json) keeps `bypass_actors` empty. Do not commit a bypass actor there; the override above is temporary.
 
-A pass in `docs/attestations/omp2.jsonl` still needs exit 0 on every recipe, and an invocation URL only on a `buildbuddy` record; a `local` record has none and does not need one.
+A pass in `docs/attestations/omp2.jsonl` still needs exit 0 on every recipe, and an invocation URL only on a `buildbuddy` record; a `local` record has none and does not need one. A `reused` record (step 3 below) passes its recipe: it has exit 0, no invocation URL, and names the earlier `local` record it stands on.
 
 The previous gate (`omp2-protected`, 11 required checks, pull request before merge) was
 deleted on the same day. Its settings are recorded in
@@ -94,6 +94,32 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
    does not need one. In a split run each record names its own runner, and a pass needs exit 0
    on every recipe plus an invocation URL on the ones that ran remotely. It exits non-zero if any
    recipe fails or has no record.
+
+   A record with `"runner": "reused"` means the recipe was not run again for this commit. It
+   carries `reused_from` (the attestation, commit and UTC time of the earlier record) and prints
+   as `REUSED <recipe> from <attestation> at <commit>`. A recipe is reused only when all of this
+   holds: it would run on this machine and is one of `remote-heavy`, `macos-rust`, `macos-lint`,
+   `clippy`, `fmt-check-rust` or `ci-runtime-spec`; the earlier record has runner `local`,
+   exit 0 and is not itself reused; every record of the earlier attestation passed and that
+   attestation covers every recipe required now; its commit is an ancestor of this one and every
+   path that differs between the two is under `docs/`, is not a `*.md` file at any depth and is
+   not under `docs/py/`; and its `host` (machine name, macOS version,
+   `rustc -V`, written on every record that ran on this machine) equals this host. The newest
+   such record is used and there is no age limit. Every other recipe always runs.
+   `--no-reuse` runs everything. A changed `docs` markdown file blocks reuse because
+   `crates/tools/build.rs` embeds every `*.md` under `docs/` into `omp-tools`; `docs/py/` blocks
+   it because the python-examples step of `macos-rust` checks that directory. In practice a
+   commit that only adds records to `docs/attestations/omp2.jsonl` is reused.
+
+   `--local` also runs its local recipes with incremental compilation, gives `macos-lint` the
+   clippy target directory of `just clippy`, and, after `remote-heavy` ran on this machine and
+   passed in the same attestation, lets `macos-rust` skip the workspace tests and doctests that
+   run already covered (`OMP_ATTEST_WORKSPACE_DONE=1`; CI never sets it and a GitHub Actions run
+   ignores it). That `macos-rust` record says so in `workspace_skipped_for` (the recipe
+   `remote-heavy` and this attestation's id). For everyday work, opt in to incremental builds
+   with the git-ignored `.just.local.env` (see the top of the `justfile`); `attest-local` runs
+   every recipe with `just --no-dotenv` and removes the file's keys from each recipe's
+   environment (it prints the removed keys), so that file never changes an attestation.
 4. Integrate into `omp2` only when every record for that commit passes. Fast-forward when
    `omp2` has not moved; otherwise merge `omp2` into the branch first, then re-run step 2 on the
    merged commit. Never rebase, force-push or amend a commit that has been attested.
