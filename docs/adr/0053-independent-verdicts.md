@@ -166,6 +166,7 @@ Status: Partially implemented.
 - **Settle fields (RF-1, RF-5; released by the owner on 2026-12-24).** `adw.phase.settle@1` gains optional `reason`, `criteria`, `confidence` and `probability` (scores per thousand). They are skipped when absent, so older settles replay and serialize to the same bytes; no kind version bump, following the precedent of `independence` (D6-G7). `SettleReason` holds the seven RF-5 codes; only `verdict-unparseable` and `accept-not-counted` are written today. `resolved` is `false` and `digest` absent for every evidence reference, because every reference form resolves against the gated D6 evidence bundle. The journal cannot yet tell "not attempted" from "failed to resolve"; D6 must say how.
 - **Behaviour change.** Review answers, from native and delegated judges alike, must now be the JSON object. A workflow prompt that tells the judge "Answer ACCEPT first" conflicts with the appended instruction, and a judge that wraps its JSON in a code fence rejects the phase. Producing phases and `accept_on_claim` are unchanged.
 - **Open items from the code review of 2026-12-24.** (1) Resolved by RF-5a (2026-12-24). RF-5 said `verdict-unparseable` feedback holds the failed rule name from a list of nine. The code wrote the error's fixed sentence instead, under a `lintx-allow: error-format` marker. The parser has 18 error variants, some with no name in that list (for example an invalid criterion id or a duplicate key), so the mapping needed an ADR decision. RF-5a names eleven rules, `VerdictParseError::rule` maps every variant to one, and the feedback is the rule name only; the marker is gone. (2) Resolved 2026-12-24: `a_rejected_review_settle_carries_the_judges_criteria_and_scores` (`adw_independence.rs`) covers a rejected settle with criteria and a non-null `probability`, and `a_recovered_settle_keeps_the_gates_reason_criteria_and_scores` (`recover_tests.rs`) covers `recover.rs`. (3) Resolved 2026-12-24: `a_review_brief_ends_with_the_verdict_instruction` (`production.rs` tests). Three `large_futures` warnings in `crates/driver/tests/it/workspace_trust_gates/adw_independence.rs` come from awaiting the existing `run_with_log` future three more times; boxing is prohibited (`AGENTS.md`), so they stay until that future type shrinks.
+- **Override disposition (OV-1 to OV-9, drafted 2026-12-25).** Not built. The settle field `operator_override` and the `basis` value `override` do not exist in `crates/journal/src/runlog.rs`, and `crates/driver/src/adw/verdict.rs` never writes them. RF-10 option A and the gated D6 bundle hold the work (OV-9).
 
 - `ProductionAdwHost::model_phase_selector_for` in
   `crates/driver/src/adw/production.rs` already selects `@judge` for an implicit
@@ -609,8 +610,9 @@ Tests (RF-4): `jj_workspace_rejects_judged_phase_as_evidence_uncomputable`; `unt
 ```rust
 pub evidence_digest: Option<Str>,         // 64 lowercase hex
 pub judge:           Option<JudgeRecord>, // absent when no judge turn ran (RF-3)
-pub basis:           Option<Str>,         // "gate", "judge", or "claim"; Accepted only (D5-G2, RF-6)
+pub basis:           Option<Str>,         // "judge", "override", "gate" or "claim"; Accepted only (D5-G2, RF-6, OV-6)
 pub reason:          Option<Str>,         // host rejection code; absent otherwise (RF-5)
+pub operator_override: Option<OverrideRecord>, // present only when basis is "override" (OV-4)
 pub struct JudgeRecord { pub executor: Str, pub route: Option<Str>, pub context_digest: Str }
 ```
 
@@ -648,7 +650,7 @@ RF-5 amends D6-G1, D6-G2, D6-G4, D6-G6, D6-G7, D4-G2 and D7-G2. Tests (RF-5): `h
 
 **D6-G11.** `judge` is present when a judge turn ran (RF-3). Under D5-G9 that phase may be a `Review` phase or a producing phase that declared criteria. `evidence_digest` is present whenever the host built a bundle. Acceptance test 5 applies to settles that have a judge. Line 279 is read as this rule. A producing phase keeps the judge fields absent only when no judge turn ran (RF-3).
 
-**RF-3 (amends D6-G11 and the D6-G7 comment).** The sentence "`judge` is absent for a `Code` phase, a claim-accepted phase with no criteria, and a gate-only rejection" is replaced. `judge` is present when a judge turn ran, including when its answer did not parse. It is absent when no judge turn ran: a producing phase with no criteria, a phase accepted on an honored claim, a phase rejected by a gate before the turn (D7-G4), a phase rejected because the bundle or a digest could not be computed (D6-G6), and a phase whose judge was excluded (RF-13). The phase kind does not decide it. A `Code` phase that declares criteria gets a judge turn (D5-G9) and its settle carries `judge`. When the answer did not parse, `criteria`, `confidence` and `probability` are absent (D4-G9).
+**RF-3 (amends D6-G11 and the D6-G7 comment).** The sentence "`judge` is absent for a `Code` phase, a claim-accepted phase with no criteria, and a gate-only rejection" is replaced. `judge` is present when a judge turn ran, including when its answer did not parse. It is absent when no judge turn ran: a producing phase with no criteria, a phase accepted on an honored claim alone (`basis` `claim`; an override settle had a judge turn and carries `judge`, OV-4), a phase rejected by a gate before the turn (D7-G4), a phase rejected because the bundle or a digest could not be computed (D6-G6), and a phase whose judge was excluded (RF-13). The phase kind does not decide it. A `Code` phase that declares criteria gets a judge turn (D5-G9) and its settle carries `judge`. When the answer did not parse, `criteria`, `confidence` and `probability` are absent (D4-G9).
 
 Test (RF-3): `code_phase_with_criteria_records_judge_on_settle`, with a second case where the judge answer is unparseable and `judge` is still present.
 
@@ -667,9 +669,9 @@ require_independent = true
 criteria = [{ id = "c1", text = "Every new public item has a doc comment." }]
 ```
 
-**D5-G2.** An input is verified when its producer settled `Accepted` with `basis` `gate` or `judge`. `claim` is not verified. `basis` is recorded on the producer's settle, which is where a judge Accept lands under D5-G9. The key is `verified_inputs = true` in `[phase.acceptance]`. It covers every input of the phase. It cannot be named `requires`, because that key is the posture requirement (`crates/driver/src/adw/definition.rs:401-402`). One member added a limit: `basis` is `gate` only when at least one admitted required check passed. A policy that passes with no check does not verify an input. RF-6 (after D5-G8) fixes the `basis` order and what the host does with an unverified input.
+**D5-G2.** An input is verified when its producer settled `Accepted` with `basis` `gate` or `judge`. `claim` and `override` are not verified (OV-6). `basis` is recorded on the producer's settle, which is where a judge Accept lands under D5-G9. The key is `verified_inputs = true` in `[phase.acceptance]`. It covers every input of the phase. It cannot be named `requires`, because that key is the posture requirement (`crates/driver/src/adw/definition.rs:401-402`). One member added a limit: `basis` is `gate` only when at least one admitted required check passed. A policy that passes with no check does not verify an input. RF-6 (after D5-G8) fixes the `basis` order and what the host does with an unverified input.
 
-**D5-G3.** The OD-2 store is its own table, `[[adw_claim_approval]]`, in the operator grant file `<data>/ext/grants.toml` (`crates/ext/src/trust.rs:40-43`). It is never an extension grant (CR-D2). It reuses that file's loader and lock (`GrantsFile::read`, `trust.rs:496`, and the locked read-modify-write, `trust.rs:574-579`). It does not take the file's location as proof of trust. The writer is a new `omp adw approve <workflow>` (CR-R4: KEEP). That command is the approval path line 267 names. The approver is the operator (line 230).
+**D5-G3.** The OD-2 store is its own table, `[[adw_claim_approval]]`, in the operator grant file `<data>/ext/grants.toml` (`crates/ext/src/trust.rs:40-43`). It is never an extension grant (CR-D2). It reuses that file's loader and lock (`GrantsFile::read`, `trust.rs:496`, and the locked read-modify-write, `trust.rs:574-579`). It does not take the file's location as proof of trust. The writer is a new `omp adw approve <workflow>` (CR-R4: KEEP). That command is the approval path line 267 names. The approver is the operator (line 230). Amended 2026-12-25 (OV-2): the row gains an optional `[[adw_claim_approval.override]]` list. Each entry holds a `phase` and a `justification`. The writer refuses the entries that OV-2 and OV-3 name.
 
 ```toml
 [[adw_claim_approval]]
@@ -690,31 +692,32 @@ Rules for the table (CR-D2, fix 5):
 
 **D5-G4.** The definition digest is `WorkflowDefinition::digest()`, the SHA-256 of the workflow file text as bare hex (`definition.rs:227`, fix 5), journalled as `RunStart.workflow_digest`. The host loads the definition once, before the first dispatch, and a resume refuses a changed definition before any phase runs. Any edit voids the approval. Scope in O1 option B is the tuple of canonical workspace root, workflow name, and definition digest. Persona and recipe files are outside this digest. Cite: `definition.rs:98-102` and `resume.rs:167`.
 
-**D5-G5.** `accept_on_claim` is a per-phase key in `.omp/workflows/<name>.toml`. "The workflow says so" (D5) and "the project file may declare it" (OD-2) both mean that key. One approval covers every such phase in that file, and no other revision of it. An honored claim accepts a phase only when that phase declares no criteria and no required gates (D5-G8, CR-D3). Cite: `definition.rs:37-40` and line 221.
+**D5-G5.** `accept_on_claim` is a per-phase key in `.omp/workflows/<name>.toml`. "The workflow says so" (D5) and "the project file may declare it" (OD-2) both mean that key. One approval covers every such phase in that file, and no other revision of it. An honored claim accepts a phase on its own (`basis` `claim`) only when that phase declares no criteria and no required gates (D5-G8, CR-D3). On a phase that declares criteria, an honored approval acts only as an override of the judge's `reject`, and only for a phase that the approval row names with a justification (OV-1 to OV-3). One approval's claim-only coverage spans every such phase in the file; its override coverage spans only the phases it names. Revised 2026-12-25 after the owner overturned D3. Cite: `definition.rs:37-40` and line 221.
 
 **D5-G6.** Until D6 defines the context digest and an independent value is added, no verdict can be recorded as independent. Every Accept under `require_independent` rejects, including the implicit judge turn. A workflow that declares the key still loads, and each rejection names this reason. Cite: test 8 (line 147) and `runlog.rs:188-199`.
 
 **D5-G7.** `require_independent` is satisfied only by a recorded value of independent. `false`, `unknown`, and an absent record all reject. Cite: O2b line 53 and test 8 (line 147). On the implicit judge turn the producer is the phase itself, so the host always computes a record.
 
-**D5-G8.** Line 29 is read as follows. A producing phase with no criteria, no passing gate, and no honored `accept_on_claim` settles `Rejected`. `Unverified` is the reason, not a state. No `SettleStatus` variant is added. A judge Accept on the phase's declared criteria counts as verification. Two members required both sentences. Cite for the rejection: O1 line 48 and test 6 (line 145).
+**D5-G8.** Line 29 is read as follows. A producing phase with no criteria, no passing gate, and no honored `accept_on_claim` settles `Rejected`. `Unverified` is the reason, not a state. No `SettleStatus` variant is added. A judge Accept on the phase's declared criteria counts as verification. Two members required both sentences. Cite for the rejection: O1 line 48 and test 6 (line 145). Amended 2026-12-25 (OV-6): a judge `reject` that an approval overrode is not verification. That phase settles `Accepted` with `basis` `override`. The override accepts it, not the claim.
 
-**RF-6, `basis` and unverified inputs (amends D5-G2, D5-G8 and D6-G7).** `basis` is written only on an `Accepted` settle. It is the first of these that applies:
+**RF-6, `basis` and unverified inputs (amends D5-G2, D5-G8 and D6-G7; amended 2026-12-25 by OV-6).** `basis` is written only on an `Accepted` settle. It is the first of these that applies:
 
 1. `judge`: a judge `accept` counted (D4-G6, RF-9).
-2. `gate`: the mandatory gates passed (D5-G10), and at least one admitted required check passed.
-3. `claim`: an honored `accept_on_claim` (CR-D3).
+2. `override`: an honored approval overrode the judge's `reject` (OV-1 to OV-6).
+3. `gate`: the mandatory gates passed (D5-G10), and at least one admitted required check passed.
+4. `claim`: an honored `accept_on_claim` on a phase with no criteria and no required gates (CR-D3).
 
-In D5-G8, a passing gate is item 2. A policy that passes with no admitted check is not a passing gate. A producing phase with no criteria, no honored claim, and only such a policy settles `Rejected` with reason `unverified`.
+In D5-G8, a passing gate is item 3. `override` comes before `gate`, so a phase whose gates passed and whose judge rejection was overridden still has `basis` `override` and is not verified (OV-6). A policy that passes with no admitted check is not a passing gate. A producing phase with no criteria, no honored claim, and only such a policy settles `Rejected` with reason `unverified`.
 
-An input is unverified when its producer's settle has `basis` `claim` or has no `basis`. A settle written before `basis` existed has none. Before the host dispatches a phase with `verified_inputs = true`, it checks every selected input. If one is unverified, the host dispatches nothing for that phase. It halts the run with reason `unverified-input: <producer phase>`, on the halt path the engine uses when no phase can proceed (`crates/driver/src/adw/mod.rs:555-560`). The phase gets no settle and spends no attempt.
+An input is unverified when its producer's settle has `basis` `claim` or `override`, or has no `basis`. A settle written before `basis` existed has none. Before the host dispatches a phase with `verified_inputs = true`, it checks every selected input. If one is unverified, the host dispatches nothing for that phase. It halts the run with reason `unverified-input: <producer phase>`, on the halt path the engine uses when no phase can proceed (`crates/driver/src/adw/mod.rs:555-560`). The phase gets no settle and spends no attempt.
 
-Tests (RF-6): `basis_precedence_is_judge_then_gate_then_claim`; `zero_check_policy_is_not_a_passing_gate`; `verified_inputs_halts_before_dispatch_on_unverified_input`. The last one also closes the non-blocking D5-G2 test item of the readiness review.
+Tests (RF-6): `basis_precedence_is_judge_then_override_then_gate_then_claim` (renamed 2026-12-25 from `basis_precedence_is_judge_then_gate_then_claim`, OV-6); `zero_check_policy_is_not_a_passing_gate`; `verified_inputs_halts_before_dispatch_on_unverified_input`. The last one also closes the non-blocking D5-G2 test item of the readiness review.
 
-**CR-D3, an honored claim.** A producing phase is accepted on its completion claim only when it declares no criteria and no required gates, the workflow sets `accept_on_claim`, and OD-2 honors it (D5-G3). The settle's `basis` is then `claim`. When the phase declares criteria, the judge decides, and its rejection stands even when the claim is honored. Both are recorded: the claim as `claim` in the bundle (D6-G4), and the rejection as `verdict` and `feedback` on the settle. When the phase declares required gates and no criteria, the gates decide (D5-G10). Mandatory gates run before judgment and are never waived (line 230). Open, from the ruling: line 221 says an approved claim is honored, and letting it beat declared criteria needs a new owner decision.
+**CR-D3, an honored claim (rewritten 2026-12-25; the owner overturned the council ruling, "Owner decision of 2026-12-25 on D3").** A producing phase is accepted on its completion claim alone, with `basis` `claim`, only when it declares no criteria and no required gates, the workflow sets `accept_on_claim`, and OD-2 honors it (D5-G3). When the phase declares required gates and no criteria, the gates decide (D5-G10), and a claim adds nothing. When the phase declares criteria, the judge turn always runs (D5-G9). A judge `accept` that the host counts settles with `basis` `judge`. A judge `reject` is discretionary: an honored approval that names the phase with a justification overrides it, and the phase settles `Accepted` with `basis` `override`, `verdict` `override` and an `operator_override` record (OV-1 to OV-9). Every other rejection stands: a mandatory gate that did not pass (OD-2), a `needs-human` decision (OV-8), and every rejection the host wrote with an RF-5 reason code. Both the claim and the judge's record stay on the settle: the claim in the bundle (D6-G4, D6-G10), the judge's criteria, scores and feedback unchanged (RF-1). An override never makes evidence verified (OV-6). Until RF-10 is answered past option A, no approval is honored, so no override is exercised and a judge `reject` stands (OV-9).
 
-**Fix 7, test 6.** Acceptance test 6 (line 145) names only the gate and the claim. It predates D5-G9. It is read with D5-G9 and D5-G2: a producing phase with no passing gate, no judge Accept on its declared criteria, and no honored `accept_on_claim` is rejected, and a rejected phase satisfies no dependency. A phase accepted with `basis` `gate` or `judge` satisfies a dependency that requires verified input. A phase accepted with `basis` `claim` does not. Line 145 is not edited. The test is written to this reading.
+**Fix 7, test 6.** Acceptance test 6 (line 145) names only the gate and the claim. It predates D5-G9. It is read with D5-G9 and D5-G2: a producing phase with no passing gate, no judge Accept on its declared criteria, and no honored `accept_on_claim` is rejected, and a rejected phase satisfies no dependency. A phase accepted with `basis` `gate` or `judge` satisfies a dependency that requires verified input. A phase accepted with `basis` `claim` does not. Line 145 is not edited. The test is written to this reading. Amended 2026-12-25 (OV-6): a phase with criteria whose judge `reject` was overridden has an honored claim and no judge Accept. The override accepts it, not the claim, and its `basis` is `override`. Like `claim`, `override` does not satisfy a dependency that requires verified input.
 
-**D5-G9.** The host dispatches a judge turn after a producing phase that declares criteria, inside the same attempt, in a new session. It dispatches that turn when the required gates passed, or when no policy is in force and the phase declares no `required_gates` (D5-G10, fix 6). The judge is the built-in structured judge, or the recipe that `[phase.acceptance].recipe` names (CR-D4, D7-G1), so a phase with criteria is always judged. The phase's settle carries the producer's outcome and the judge's verdict. When criteria exist, `accept_on_claim` does not skip this turn and does not override its rejection (CR-R2: REVISE, and CR-D3). With no criteria there is no judge turn, and D5-G8 governs. The host enforces D8: it does not reuse the producer's session, and it does not assign as the judge the producer's delegated executor or the delegated executor of a dependency. RF-13 (after CR-D1) fixes the exclusion key, the input closure and the rejection. An explicit `Review` phase stays valid. It settles its own verdict. It does not stand in for this turn. Vote: 2 to 1.
+**D5-G9.** The host dispatches a judge turn after a producing phase that declares criteria, inside the same attempt, in a new session. It dispatches that turn when the required gates passed, or when no policy is in force and the phase declares no `required_gates` (D5-G10, fix 6). The judge is the built-in structured judge, or the recipe that `[phase.acceptance].recipe` names (CR-D4, D7-G1), so a phase with criteria is always judged. The phase's settle carries the producer's outcome and the judge's verdict. When criteria exist, `accept_on_claim` never skips this turn. The judge's `reject` stands unless an honored approval overrides it under OV-1 to OV-9. An override does not skip the turn, waive a gate or change the judge's record (revised 2026-12-25: the owner overturned CR-D3; CR-R2 still holds for the turn itself). With no criteria there is no judge turn, and D5-G8 governs. The host enforces D8: it does not reuse the producer's session, and it does not assign as the judge the producer's delegated executor or the delegated executor of a dependency. RF-13 (after CR-D1) fixes the exclusion key, the input closure and the rejection. An explicit `Review` phase stays valid. It settles its own verdict. It does not stand in for this turn. Vote: 2 to 1.
 
 **CR-D1, `native` judging `native`.** A `native` judge may judge a `native` producer. `native` names an executor kind, not an independent actor. The judge runs as its own invocation, in a new session with no producer conversation, with read-only authority. D8 stays in force: the producer's executor and the delegated executors of dependencies stay excluded (RF-13 wording; the ruling said "the dependency executors"), and a new session does not admit an excluded executor. Acceptance test 10 (line 149) is read with this rule: for the kind `native`, the test passes when the judge's invocation and session are not the producer's. RF-13 below names the `native` dependency case. Model independence is checked on its own under C-1: an unknown or same-model result counts under OD-3 unless the phase set `require_independent`.
 
@@ -906,7 +909,7 @@ Read at `7584ce81dc`.
 - The size bound and the fields of the parse diagnostic (CR-R3).
 - Where a recipe reviewer's executor and route are recorded (fix 11). The council section lists this as participant provenance and does not rule on it.
 - Writes between the judge's read of a file and the host's capture of its digest (D4-G8). The council section lists producer write isolation and does not rule on it. Narrowed 2026-12-24 by RF-11: the host captures the digest when it builds the bundle. A write and its revert, both between collection and resolution, are still not detected. Only producer write isolation closes that (RF-10).
-- Whether an approved claim may beat declared criteria (CR-D3). Line 221 says "honored". The council ruled that it may not, and the owner can decide otherwise.
+- Whether an approved claim may beat declared criteria (CR-D3). Line 221 says "honored". The council ruled that it may not, and the owner can decide otherwise. Answered by the owner on 2026-12-25: it may, as an override of a discretionary judge `reject`, never of a gate or a host rejection (OV-1 to OV-9).
 - RF-10, with the owner: what the operator principal is, and whether an OD-2 approval is honored before producer write isolation exists.
 - An upper bound on the number of reviewers in a recipe (RF-8). None is set.
 - A base diff for jj in `omp_vcs` (RF-4). Until it exists, no phase with criteria can be accepted in a jj workspace.
@@ -985,6 +988,7 @@ No recorded decision, council vote or code fact supports these. Each needs a dec
   - 2026-12-24: now KEEP (council R1).
 - `accept_on_claim` does not skip the judge turn (the council table says only "applied below");
   - 2026-12-24: now REVISE (council R2). It holds when criteria exist. With no criteria, D5 line 29 governs.
+  - 2026-12-25: superseded in part by the owner's D3 decision. A claim still never skips the judge turn when criteria exist. An honored approval that names the phase with a justification may override the judge's `reject` (OV-1 to OV-9).
 - unknown keys in a verdict are ignored, and the rejection feedback is the failed rule followed by the raw answer;
   - 2026-12-24: now REVERSED (council R3). An unknown key rejects with a bounded diagnostic, and the raw answer is not echoed.
 - the command name `omp adw approve`;
@@ -1027,13 +1031,13 @@ The owner told the agent on 2026-12-24 to use EGM for the ADR 0053 decisions. Th
   - Each approval records the authenticated operator principal and binds the canonical workspace, the workflow and the exact definition digest (OD-2, line 230). A caller-supplied `granted_by` string does not count.
   - `OMP_CONFIG_DIR` can resolve inside the workspace (`crates/core/src/dirs.rs:95-100`). The same containment rule applies to recipe and persona roots.
   - Open: no text defines how the operator principal is authenticated. First owning file: `crates/ext/src/trust.rs`.
-- **D3: the judge prevails (tie-break 3 to 0).** D5 (line 29) accepts a phase on its completion claim only when the phase declares no criteria and no required gates and the workflow says `accept_on_claim`. When criteria exist, the judge decides, and a judge rejection stands. Mandatory gates run before judgment and are never waived (OD-2, line 230). The claim and the judge rejection are both recorded. Open: OD-2 line 221 says an approved claim is "honored". If the owner wants an approved claim to beat declared criteria, that needs a new owner decision. First owning file: `crates/driver/src/adw/production.rs`.
+- **D3: the judge prevails (tie-break 3 to 0).** D5 (line 29) accepts a phase on its completion claim only when the phase declares no criteria and no required gates and the workflow says `accept_on_claim`. When criteria exist, the judge decides, and a judge rejection stands. Mandatory gates run before judgment and are never waived (OD-2, line 230). The claim and the judge rejection are both recorded. Open: OD-2 line 221 says an approved claim is "honored". If the owner wants an approved claim to beat declared criteria, that needs a new owner decision. First owning file: `crates/driver/src/adw/production.rs`. Superseded in part on 2026-12-25 by the owner's D3 decision: an honored approval that names the phase may override a judge `reject` on declared criteria (OV-1 to OV-9). The rest of this ruling holds: the claim-only rule, and mandatory gates that are never waived.
 - **D4: optional recipe key, judgment always runs (both first-pass reviewers agree).** `[phase.acceptance].recipe` is optional. When it is absent, one built-in structured judge runs, so judgment is never omitted. Route order: the authoritative `--model`, then the recipe participant's route, then `@judge`, then `@slow`. The independence policy applies to every participant. First owning file: `crates/driver/src/adw/definition.rs`.
 
 ### The seven rules
 
 - **R1, criterion id `[a-z0-9-]+`: KEEP.** Test: `criterion_ids_reject_empty_invalid_and_duplicate_values`.
-- **R2, a claim does not skip the judge turn: REVISE.** The rule holds when criteria exist (D3). With no criteria, D5 line 29 governs. Test: `approved_claim_cannot_override_criterion_rejection`. The no-criteria case is left to the text fix pass.
+- **R2, a claim does not skip the judge turn: REVISE.** The rule holds when criteria exist (D3). With no criteria, D5 line 29 governs. Test: `approved_claim_cannot_override_criterion_rejection`. The no-criteria case is left to the text fix pass. Superseded in part by the owner on 2026-12-25 (D3): the turn still runs, but an honored approval that names the phase may override the judge's `reject` (OV-1 to OV-9). The test is replaced by `claim_approval_without_override_entry_keeps_judge_rejection` and `override_accepts_discretionary_judge_reject_with_record`.
 - **R3, unknown verdict keys: REVERSED (tie-break 3 to 0).** An unknown key rejects the verdict with a bounded diagnostic. The raw answer is not echoed back as feedback, because it is untrusted judge output (line 265). This reverses the drafter rule that ignored unknown keys and echoed the raw answer. Test: `unknown_verdict_fields_reject_without_raw_echo`. Open: the diagnostic size bound and fields.
 - **R4, `omp adw approve`: KEEP.** Test: `adw_approve_binds_operator_workspace_and_definition`.
 - **R5, `--model` check on resume: KEEP.** Test: `resume_explicit_model_rejects_required_independence_before_dispatch`.
@@ -1106,11 +1110,11 @@ These are provisional council rulings on the 13 findings of "Readiness review of
 ### Rulings
 
 - **RF-1, `met` source.** The stored `met` is the judge's value, and the host never rewrites it. The host records its own result for each reference in a new `resolved` field, and "satisfied" is the host's derived result. Amends D4-G8 and D4-G9. Test: `criterion_record_keeps_judge_met_and_host_resolution`. Dissent: R would also store a derived `satisfied: bool`. Not taken, because it can drift from the facts it derives from.
-- **RF-2, host refusal of a judge `accept`.** The phase settles `Rejected`. The settle `verdict` is `reject`, the reason is `accept-not-counted`, and the feedback is a host diagnostic that echoes no judge text. Amends D4-G6 and D4-G9. Test: `host_refuses_accept_with_unsatisfied_criteria_and_writes_diagnostic`. Dissent: D preferred `verdict` `accept` with status `Rejected`. Not taken, because the code already writes `verdict` as the settled decision, and a reader that maps `verdict` to an outcome would misread it.
+- **RF-2, host refusal of a judge `accept`.** The phase settles `Rejected`. The settle `verdict` is `reject`, the reason is `accept-not-counted`, and the feedback is a host diagnostic that echoes no judge text. Amends D4-G6 and D4-G9. Test: `host_refuses_accept_with_unsatisfied_criteria_and_writes_diagnostic`. Dissent: D preferred `verdict` `accept` with status `Rejected`. Not taken, because the code already writes `verdict` as the settled decision, and a reader that maps `verdict` to an outcome would misread it. Revised 2026-12-25 for the owner's D3 decision: `accept-not-counted` is a host rejection with an RF-5 code (`crates/driver/src/adw/verdict.rs:84`). It is a rule the host enforces, not the judge's own `reject`, so it is not discretionary. No override applies to it (OV-1 item 3). An override applies only to the judge's own `reject`. Its settle carries `verdict` `override`, never `accept` (OV-4), for the reason this ruling gives for not writing `accept` on a rejection.
 - **RF-3, D6-G11 against D5-G9.** `judge` is present when a judge turn ran, including when its answer did not parse. The phase kind does not decide it, and a `Code` phase with criteria is judged. Amends D6-G11 and the D6-G7 comment. Test: `code_phase_with_criteria_records_judge_on_settle`. Dissent: none on the first part. Z notes that the unparseable case widens the finding. D and R keep it, because the alternative is a rejection with no recorded judge.
 - **RF-4, diff errors and untracked files.** A diff that fails makes the bundle uncomputable, and a judged phase then rejects with `evidence-uncomputable`. A jj workspace is one such case. Untracked files enter the bundle through `files`. Amends D6-G4, D6-G5 fix 3 and D6-G6. Tests: `jj_workspace_rejects_judged_phase_as_evidence_uncomputable` and `untracked_file_enters_bundle_files_and_evidence_digest`. Dissent: Z says that in a jj workspace no phase with criteria can be accepted until `omp_vcs` has a jj base diff, and that this should be a tracked follow-up. D and R accept the loss. D asked whether untracked files should be added to the patch bytes. Not taken, because that needs a new `omp_vcs` diff mode and `files` already binds their content.
 - **RF-5, unstated values.** Host rejection reasons go in a new additive settle field `reason`, with a closed table of codes. `EvidenceBundle.version` is `1`. `JudgeContext.criteria` and `reviewer_verdicts` keep declaration order. An unparseable reviewer is listed as `unparseable`. Amends D6-G1, D6-G2, D6-G4, D6-G6, D6-G7, D4-G2 and D7-G2. Tests: `host_rejection_reasons_use_fixed_codes_in_reason_field`, `judge_context_orders_criteria_and_reviewers_by_declaration`, `unparseable_reviewer_listed_as_unparseable` and `evidence_bundle_and_judge_context_digest_golden_vectors`. Dissent: R preferred codes as a prefix of `feedback`, to avoid a new settle field. Not taken, because a judge can write the same prefix. Z notes that the table is closed: a new host rejection needs a new code by amendment.
-- **RF-6, `basis` precedence and an unverified input.** `basis` is written only on `Accepted`, in the order judge, gate, claim. A policy that passes with no admitted check is not a passing gate. A phase with an unverified input is not dispatched, and the run halts. Amends D5-G2, D5-G8 and D6-G7. Tests: `basis_precedence_is_judge_then_gate_then_claim`, `zero_check_policy_is_not_a_passing_gate` and `verified_inputs_halts_before_dispatch_on_unverified_input`. Dissent: D would reject the consumer, so the `on_reject` route can send work back to a producer. Not taken, because a retry does not change the producer's basis. Z notes that the zero-check rule rejects some workflows that pass today, and accepts it.
+- **RF-6, `basis` precedence and an unverified input.** `basis` is written only on `Accepted`, in the order judge, gate, claim. A policy that passes with no admitted check is not a passing gate. A phase with an unverified input is not dispatched, and the run halts. Amends D5-G2, D5-G8 and D6-G7. Tests: `basis_precedence_is_judge_then_gate_then_claim`, `zero_check_policy_is_not_a_passing_gate` and `verified_inputs_halts_before_dispatch_on_unverified_input`. Dissent: D would reject the consumer, so the `on_reject` route can send work back to a producer. Not taken, because a retry does not change the producer's basis. Z notes that the zero-check rule rejects some workflows that pass today, and accepts it. Amended 2026-12-25 (OV-6): the order is judge, override, gate, claim, and `override` is not verified. The first test is renamed `basis_precedence_is_judge_then_override_then_gate_then_claim`.
 - **RF-7, the shipped recipe cannot load.** The operator-installed extension root is a second loader root, after `<config_dir>/adw/recipes/`. The workspace-side extension roots are never read. How an install record names its extension's root directory is not traced, so the extension root is not built and D7 stays NOT-READY. Amends D7-G9. Test: `recipe_loader_reads_operator_roots_only_and_operator_recipe_wins`. Dissent: Z wants the shipped recipe usable now, and proposes that the docs tell the operator to copy it into `<config_dir>/adw/recipes/`. D and R accept that as an operator workaround, not as the load path. D notes that `adw/recipes/` inside an extension is a new convention [TUNE].
 - **RF-8, recipe file rules.** A strict schema, checked when the definition loads. The synthesizer persona is optional and defaults to the built-in judge instruction. `recipe` holds a name, not a path. Amends D7-G1. Test: `recipe_file_rules_reject_at_definition_load`. Dissent: D wants a required synthesizer persona, so the merge rule is visible data. Not taken, because the shipped set is three personas (D7-G7). Z wants an upper bound on reviewers for cost. None is set, and it is open.
 - **RF-9, the floor misses `needs_human`.** Only a unanimous reviewer `accept` lets the synthesizer's `accept` count. A blocked accept settles with the most severe reviewer outcome. The floor runs before the D4-G6 check. Amends D7-G2. Test: `reviewer_floor_blocks_accept_on_reject_needs_human_or_unparseable`. Dissent: none. R notes that `needs-human` still settles as a rejection until a Run state exists (D4-G1).
@@ -1163,4 +1167,155 @@ Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted no
   - A mandatory verification or security gate that did not pass always rejects (OD-2, line 230). An override never makes evidence verified.
   - An override is its own disposition, separate from a judge accept and from claim-only acceptance. It records its scope, its justification and the evidence it rests on. The settle shape for it is not yet written (it belongs with RF-5's reason codes and D6).
 - **What it does not change today:** RF-10 option A still holds, so no OD-2 approval is honored until an authenticated principal and producer write isolation exist. This decision governs what an approval does once approvals are honored.
-- **Text to revise:** CR-D3, D5-G5, D5-G9, RF-2 and the R2 note still say the judge prevails. They are superseded by this section and are to be rewritten in the next text pass, with a named test for the override disposition.
+- **Text to revise:** CR-D3, D5-G5, D5-G9, RF-2 and the R2 note still say the judge prevails. They are superseded by this section and are to be rewritten in the next text pass, with a named test for the override disposition. Done on 2026-12-25 in the text pass that added "Override disposition (draft, 2026-12-25)" below. The same pass marked the council D3 ruling as superseded in part and amended D5-G3, D5-G8 and Fix 7.
+
+## Override disposition (draft, 2026-12-25)
+
+Drafted on the instruction for this update to carry out "Owner decision of 2026-12-25 on D3". It is not a council ruling, and no readiness review has read it. It authorizes no code: RF-10 option A holds, and the D6 evidence bundle is gated (OV-9). It extends CR-D3, D5-G3, D5-G5, D5-G8, D5-G9, Fix 7, RF-2, RF-5 and RF-6 as their rewritten text says.
+
+The owner's words "discretionary judge rejection" are read as a `reject` that the judge of record decided on the declared criteria. A rule the host enforces is not discretionary: a mandatory gate (D5-G10, OD-2), and every rejection that carries an RF-5 reason code.
+
+**OV-1, when an override applies.** The host overrides a settle only when all of these hold:
+
+1. The phase declares criteria, so the judge turn ran (D5-G9), and the answer parsed (D4-G2).
+2. The judge of record decided `reject`. For a recipe that is the synthesizer (D7-G2). D7 is NOT-READY, so the recipe case is read again when D7 is.
+3. The host wrote no RF-5 reason code for the attempt. This excludes `evidence-uncomputable`, `unverified`, `independence-required`, `verdict-unparseable`, `accept-not-counted` (RF-2), `reviewer-floor` and `judge-excluded`.
+4. Every mandatory gate passed (D5-G10). A failed gate rejects before the judge turn, so this follows from item 1. The host checks it again before it writes an override.
+5. The host built the evidence bundle and both digests (D6-G1, D6-G2), so `evidence_digest` and `judge` are on the settle.
+6. The phase does not set `require_independent` (OV-7).
+7. The phase sets `accept_on_claim`, the producer made its completion claim, and an honored approval row names the phase with a justification (OV-2, OV-3).
+
+If any item fails, the judge's `reject` stands as it is today. No new reason code is written for a refused override.
+
+The host decides an override from the parsed `Decision::Reject` of the same attempt (`crates/driver/src/adw/verdict.rs:86`), after the gate check. It never decides one from the settled fields. A gate rejection also settles `verdict` `reject` with no `reason` (`crates/driver/src/adw/production.rs:1059`, `1081` and `1102`), and only the judge record tells the two apart.
+
+**OV-2, scope.** The D5-G3 row gains an optional list. Each entry names one phase and its justification:
+
+```toml
+[[adw_claim_approval]]
+workspace = "/abs/project"
+workflow = "ship"
+definition_digest = "<64 hex, no prefix>"
+approver = "<operator principal>"
+granted_at = "<timestamp>"
+
+[[adw_claim_approval.override]]
+phase = "implement"
+justification = "<operator text>"
+```
+
+- The scope of an override is the tuple of canonical workspace root, workflow name, definition digest (D5-G4) and phase name.
+- The `override` list is the whole set of phases the row may override. A row with no `override` entry honors claim-only acceptance (CR-D3) and overrides nothing.
+- An entry covers every attempt of that phase in every run of that definition until the row is removed. Any edit to the workflow file changes the digest and voids it (D5-G4).
+- Scope never covers a mandatory gate, a rejection with a reason code, a `needs-human` decision (OV-8), or how a consumer treats the phase as an input (OV-6).
+- The writer (`omp adw approve`, D5-G3) refuses an entry whose phase does not exist at that digest, or does not declare both criteria and `accept_on_claim`, and refuses a duplicate phase. The host applies the same check when it settles. A failed check means no override.
+- Criterion-level scope is not offered. The criteria are fixed by the digest, and no need for it is recorded.
+
+**OV-3, justification.** The justification is the operator's own text, written once in the row. It is not empty after trimming, it is at most 1000 bytes of UTF-8, and it has no control characters. The writer refuses any other value, and the host treats such an entry as absent. It never holds judge or producer text. The settle copies it verbatim, so the audit does not depend on the row staying in the store.
+
+**OV-4, the settle record (amends D6-G7 and RF-5).** An override settle has:
+
+- `status` `Accepted`;
+- `verdict` `override`. The host settled the phase by override, not by a judge accept, so the value is never `accept` (RF-2's reason). The two `verdict` doc comments are amended to list `override` (`crates/journal/src/runlog.rs:299`, `crates/driver/src/adw/mod.rs:51`);
+- `basis` `override` (OV-6);
+- `reason` absent. RF-5 codes name host rejections, and the closed table gains no code for an acceptance;
+- `feedback` holding the judge's feedback verbatim: the rejection that the override set aside. The `PhaseSettle.feedback` doc comment says "empty otherwise" (`crates/journal/src/runlog.rs:297`) and is amended to say so;
+- `criteria`, `confidence` and `probability` as the judge returned them, with `met` unchanged (RF-1);
+- `judge` and `evidence_digest` present (OV-1 item 5);
+- the new field `operator_override`:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub operator_override: Option<OverrideRecord>, // present only when basis is "override"
+
+pub struct OverrideRecord {
+    pub overridden:      Str,           // the judge of record's decision: "reject"
+    pub scope:           OverrideScope,
+    pub approver:        Str,           // the authenticated operator principal (RF-10)
+    pub granted_at:      Str,           // from the row
+    pub approval_digest: Str,           // 64 lowercase hex, SHA-256 of the row's canonical bytes
+    pub justification:   Str,           // OV-3, verbatim
+}
+pub struct OverrideScope { pub workspace: Str, pub workflow: Str, pub definition_digest: Str, pub phase: Str }
+```
+
+The canonical bytes of the row follow D6-G1: the serde_json encoding, fields in declaration order, `override` entries sorted by phase. The hashed fields are `workspace`, `workflow`, `definition_digest`, `approver`, `granted_at` and the `override` list, in that order. A golden vector pins this encoding, as RF-5 does for the other digests. The evidence an override rests on is the settle's `evidence_digest` (the bundle holds the gate results and the claim, D6-G4 and D6-G10), the `judge` record with its context digest, the judge's `criteria`, and `approval_digest`. The host writes no override settle when any of them is absent; the judge's `reject` stands. Like the other D6 fields, `operator_override` is additive, optional and skipped when absent, so older settles replay to the same bytes (D6-G7). `recover.rs` carries it like the other settle fields.
+
+**OV-5, how it differs from a judge accept and from claim-only acceptance.**
+
+| | Judge accept | Override | Claim-only |
+|---|---|---|---|
+| Phase declares criteria | yes | yes | no |
+| Required gates | any, all passed | any, all passed | none |
+| Judge turn | ran, parsed | ran, parsed | none |
+| Judge decision | `accept`, counted (D4-G6) | `reject` | none |
+| `status` | `Accepted` | `Accepted` | `Accepted` |
+| `verdict` | `accept` | `override` | `accept` with `criteria` absent, as the claim path writes today (`production.rs:1127`) |
+| `basis` | `judge` | `override` | `claim` |
+| `judge`, `evidence_digest` | present | present, required | `judge` absent (RF-3) |
+| `operator_override` | absent | present | absent |
+| `feedback` | empty | the judge's feedback | empty |
+| Honored approval needed | no | yes, naming the phase with a justification | yes |
+| Verified input (D5-G2) | yes | no | no |
+
+**OV-6, `basis` precedence and verification (amends RF-6, D5-G2 and D6-G7).** The `basis` order is judge, override, gate, claim. `judge` and `override` exclude each other, because one needs a counted accept and the other a `reject`. `override` comes before `gate`, so a gate pass never relabels an overridden phase as verified. `judge` and `gate` are verified. `override`, `claim` and an absent `basis` are not. A consumer with `verified_inputs = true` halts before dispatch with `unverified-input: <producer phase>` (RF-6). An override never changes `met`, `resolved`, a gate result or the bundle.
+
+**OV-7, `require_independent`.** A phase that sets `require_independent` asks for an independent accept, and an override is not one. The host writes no override on such a phase, and the judge's `reject` stands. D5-G6 and D5-G7 are unchanged. This is the drafter's choice, like OV-8. The owner's text does not name `require_independent`, and an `independence-required` rejection is already excluded by its code (OV-1 item 3). The owner may drop this rule.
+
+**OV-8, `needs-human`.** A standing approval does not override `needs-human`. That decision asks a person to decide this case, and an approval written before the case is not that decision. It settles as D4-G1 says until a Run state exists. This is the drafter's choice; the owner may widen the scope.
+
+**OV-9, RF-10 option A.** An override is exercised only through an honored approval. Under option A no approval is honored, so the host never writes `basis` `override` or `operator_override`, and a phase with criteria and `accept_on_claim` whose judge rejects settles `Rejected` as today. The override path is built only after all of these: RF-10 is answered with option C or D, or the owner explicitly accepts option B; D5 releases the store (D5-G3) and criteria (D5-G1); D6 releases the evidence bundle and digests; and a readiness review has read OV-1 to OV-9.
+
+**For the owner to confirm (OV).**
+
+- OV-7 and OV-8 narrow the owner's text. Each is the drafter's choice.
+- An entry is a standing approval. The operator writes the justification before any rejection exists, so the operator has not read the feedback that the override sets aside. An overridden attempt is not retried, because the one settle replaces the `on_reject` route. The alternatives table says why a per-case override is not offered.
+- `RunDone.accepted` stays `true` and does not mark an overridden phase (`crates/journal/src/runlog.rs:353-356`). The audit is on the phase settle only.
+
+Tests (OV):
+
+- `override_accepts_discretionary_judge_reject_with_record` (OV-1, OV-4): the settle is `Accepted` with `verdict` and `basis` `override`, `reason` absent, the judge's feedback and `met` unchanged, `judge` and `evidence_digest` present (RF-3), `operator_override.justification` equal to the row's text byte for byte (OV-3), and `approval_digest` equal to the value that the golden-vector test pins.
+- `override_never_waives_a_failed_mandatory_gate` (OV-1 item 4, OD-2): the phase rejects before the judge turn, and `operator_override` is absent. One case is a phase answer of `accept` with a failed gate: the settle is `reject` with no `reason` and no judge record, and it is not overridden.
+- `override_never_applies_to_a_host_rejection_code` (OV-1 item 3, RF-2): one case for each `SettleReason` variant, from an exhaustive match, so a new code does not compile until its case exists.
+- `overridden_phase_is_not_a_verified_input` (OV-6).
+- `basis_precedence_is_judge_then_override_then_gate_then_claim` (OV-6, replaces the RF-6 test of the old order), with a case where the gates passed with an admitted check and the basis is still `override`.
+- `claim_approval_without_override_entry_keeps_judge_rejection` (OV-2, replaces the R2 test).
+- `override_needs_a_valid_justification` (OV-3): empty, over-long and control-character values give no override.
+- `override_scope_binds_workspace_workflow_digest_and_phase` (OV-2): a change to any one of the four gives no override.
+- `override_refused_under_require_independent` (OV-7).
+- `needs_human_is_not_overridden` (OV-8).
+- `no_override_while_approvals_are_not_honored` (OV-9): written with the D5-G8 slice, it holds while option A does.
+- `settle_without_override_serializes_to_the_same_bytes` and `a_recovered_settle_keeps_the_override_record` (OV-4).
+- `judge_accept_with_override_entry_settles_basis_judge` (OV-1 item 2): `operator_override` is absent.
+- `override_requires_complete_evidence_and_judge_record` (OV-1 item 5, OV-4): a missing bundle, digest or judge record gives no override.
+- `override_requires_accept_on_claim_and_a_completion_claim` (OV-1 item 7): an entry alone gives no override.
+- `override_entry_is_refused_for_unknown_ineligible_or_duplicate_phase` (OV-2): the writer refuses each, and the host gives no override for a row that holds one.
+- `override_entry_covers_every_attempt_and_run_of_the_digest` (OV-2).
+- `approval_digest_golden_vector_sorts_override_entries_by_phase` (OV-4): it fixes the field order and the sort.
+- Deferred until D7 is READY: `override_applies_to_the_synthesizer_reject_of_a_recipe` (OV-1 item 2).
+
+### Alternatives considered (override)
+
+| Alternative | Why not |
+|---|---|
+| A new `SettleStatus::Overridden` | D5-G8 adds no status variant. Every match on status and every dependency check would change. `Accepted` with `basis` `override` keeps the dependency meaning and carries the difference. |
+| An RF-5 code such as `operator-override` | `reason` names host rejections and is absent on an accepted settle. A mixed table would make "reason present" stop meaning "the host rejected". |
+| A separate event after a `Rejected` settle | The `Rejected` settle would route `on_reject` first, and recovery would see two outcomes for one attempt. One settle is atomic. |
+| `verdict` `accept` | The gate and claim paths already write `accept` with no judge record (`production.rs:1041` and `1127`), so the value would not tell an override from them. The owner ruled that the override is a separate disposition. |
+| `verdict` `reject` with status `Accepted` | It is the reader-mapping fault RF-2 avoided. The judge's decision is kept in `operator_override.overridden`. |
+| An override chosen per case after the operator reads the rejection | It needs a Run state and an operator channel, and neither exists. The owner tied the override to the approval. It can be added later as its own decision. |
+| An override that counts as verified | The owner's note forbids it. |
+
+### What the review changed (2026-12-25)
+
+A judge and a reviewer, each in a fresh context, read the draft. The judge found that the design carries out the owner decision. The reviewer found that the text was not ready. Both hold: the design did not change, and the text did. Each finding was checked against the source before it was applied. This is not the readiness review that OV-9 requires.
+
+- **Council D3 ruling.** It still said the judge prevails, with no note. Confirmed: the pass had not touched it. It is marked superseded in part.
+- **D5-G3, D5-G8 and Fix 7.** None named `override`. Confirmed. Each has a dated amendment.
+- **RF-2 ruling.** Its reason said an override would make evidence verified, which OV-6 denies. Confirmed. The reason now names the RF-5 code (`crates/driver/src/adw/verdict.rs:84`).
+- **OV-5.** The table said a claim-only settle has no `verdict`. The code writes `accept` on the gate and claim paths (`crates/driver/src/adw/production.rs:1041` and `1127`). The table and the alternatives row are corrected.
+- **OV-1.** The settled fields cannot tell a judge `reject` from a gate rejection. Confirmed (`production.rs:1059`, `1081` and `1102`). OV-1 now says the host decides from the parsed decision.
+- **OV-4.** The `verdict` doc comments and the hashed row fields were not stated. Confirmed (`crates/journal/src/runlog.rs:297-304`, `crates/driver/src/adw/mod.rs:51`). Both are stated.
+- **Tests.** Eight behaviours had no named test, and the `approval_digest` check compared the digest with itself. Confirmed. Six tests are added, one is listed as deferred, and two are widened.
+- **OV-7.** It was not marked as the drafter's choice. Confirmed. It is marked, and the points for the owner follow OV-9.
+- **Line cites.** "line 230" and "line 283" in the new text did not point at OD-2 and D6-G7. Confirmed. The new text cites the rule ids. Older cites in this record have the same fault and are not changed here.

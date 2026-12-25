@@ -456,3 +456,64 @@ Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted no
 - **The S4 transition table is not confirmed. It is replaced.** Owner answer: "Replace unconditional obsolescence with dependency-aware finding invalidation. Preserve historical findings and their evidence. Relevant code or dependency changes trigger revalidation or reverification, while unrelated changes preserve the existing disposition. VerifiedResolved findings remain historically resolved but must support regression detection when their verification scope changes."
 - **What this supersedes:** the council's S4 table of 2026-12-24 (a head change makes `Open`, `Fixed`, `RejectedWithReason` and `Waived` `Obsolete`) and the A1 default. A head change no longer obsoletes by itself.
 - **What S4 now needs before its readiness review:** a definition of a finding's dependency scope (its file, anchor and any dependencies it names), the rule that decides when a change touches that scope, the disposition a touched finding moves to (revalidation for review findings, reverification for verified ones), and how a `VerifiedResolved` finding records the regression check. Untouched findings keep their disposition. Nothing historical is deleted. S8 (A1 to A7, A12) must be re-read against this rule.
+
+## S4 invalidation rule: council draft and advisor ruling (2026-12-25)
+
+**Pipeline.** After the owner decision above, four steps ran in this order. The EGM council drafted the S4 rule as R1 to R10. An independent judge checked the draft and raised 4 findings. A reviewer checked it and raised 10. Both gave the verdict `incorrect`. The advisor ruled last, on the draft and on both checks. The advisor read the tree at `e8d2580881` and ran one git experiment (git 2.56.0) in a temporary repository. No Rust was built or run.
+
+**Result: the council draft R1 to R10 is not accepted.** The advisor upheld both `incorrect` verdicts. The draft text is not in this record, and it must not be applied as written, here or in the ADR 0082 lines of `STATUS.md` and `TASKS.md`. The owner decision above still governs. S4 has no accepted rule yet.
+
+**Kept from the draft.** The advisor calls the skeleton sound:
+
+- History is immutable (R1). A head change writes nothing to an older session.
+- Applicability is derived and never stored (R5).
+- The touch test runs from the finding's own revision to the new head (R3).
+- Revalidation is a new record in a successor session (R6).
+
+The guards, the path handling and the exits are wrong or missing.
+
+**Defects confirmed: judge.**
+
+- **Judge 1 (P2): false code claim.** The draft says the S4 fold refuses an event after a session closes and an event bound to another head. No fold exists: `crates/review` has no `fold.rs`, `transition.rs` or `scope.rs`, and the refusal rules are text in this record only. The conclusion survives: under those rules the old `HeadChange` row could not be recorded.
+- **Judge 2 (P1): a deleted file leaves `VerifiedResolved` untouched.** The owner's words decide this, so it is not an owner question. Deleting the file is the largest change a verification scope can have. A deleted path touches every state.
+- **Judge 3 (P1): a root manifest touches everything.** Upheld as an inconsistency. The draft argues against whole-package scope in Q1, then adopts something close to it in its manifest rule. The owner's two clauses pull apart here, so this goes to the owner (O1 below).
+- **Judge 4 (P3): the anchor is left out of the touch test.** Wording only. "Its file, anchor and any dependencies it names" in the section above is the relaying agent's gloss, not the owner's quoted words. Keeping the anchor for matching only is defensible. R2 must say that it departs from that gloss.
+
+**Defects confirmed: reviewer.**
+
+- **Reviewer 1 (P1): no predecessor guard.** The guards on a carried record (C) and on its move to `VerifiedResolved` (V) never require that an earlier record exists.
+- **Reviewer 2 (P1): exact-anchor matching verifies a re-raised finding as gone.** The fingerprint is file, category and anchor text, compared exactly (`crates/review/src/finding.rs:209-215`). A finding raised again with a different anchor does not match, so the carried copy moves to `VerifiedResolved`. The advisor ranks this the most serious defect, because `VerifiedResolved` is what S7 trusts.
+- **Reviewer 3 (P1): deleted `VerifiedResolved` plus rename limits.** Same as judge 2. The advisor's experiment: with `--find-renames`, a moved file with 70% of its lines rewritten reads as a delete plus an add. With `diff.renameLimit=2` and six edited renames, git exits 0, reports six deletes plus six adds, and warns on stderr only. The council's word "cautious" for this call is wrong; it is the least cautious choice.
+- **Reviewer 4 (P2): a file reverted to base content can never be revalidated.** Coverage has one entry per file in scope (`crates/review/src/coverage.rs:71-80`), so a file outside the diff has none. Upheld with a different remedy. The reviewer proposed "reviewed-gone". Nothing was reviewed, so `VerifiedResolved` would overclaim. The finding no longer applies to the change: that is `Obsolete`.
+- **Reviewer 5 (P2): rule order, unknown targets, `Added`.** An unknown revision must read as touched before the revision-mismatch check, because no change set can be asked for. `Added` for the scope's own path cannot happen and must read as incomplete.
+- **Reviewer 6 (P2): a carried copy keeps the old target, so a human decision on it reads as stale again.** Also upheld: journal order is not ancestry; a base change unlinks every finding; two records with one fingerprint have no defined governor.
+- **Reviewer 7 (P2): stale S8, G6 and council text.** The draft leaves stale the G6 text, the 2026-12-24 council text for A7 and A12, and the S8 intro and rows.
+- **Reviewer 8 (P2): rename edits under-listed.** The draft calls the rename of the `HeadChange` setter to `Revalidation` free. `StateSetter` is in no recorded data, but the rename also changes three tests in `crates/review/src/finding.rs` (`g6_names_who_sets_each_state`, `obsolete_is_set_by_a_head_change_and_never_by_a_re_review`, `setter_names_are_stable`, which pins `head_change`), the doc comment at line 189 of that file, and `crates/review/README.md` lines 30-33.
+- **Reviewer 9 (P3): test gaps.** The missing test that matters most is "a change in another file leaves the scope untouched".
+- **Reviewer 10 (P3): smaller points.** `Obsolete` must not read as `Current`. Guard C must refuse when the session baseline is unknown (`crates/review/src/session.rs:76`, `baseline: Recorded<Revision>`).
+
+**Defects confirmed: three that neither checker caught.**
+
+- **N1. A renamed file is a dead end.** The draft's rename rule touches the scope, but R6 looks up coverage and the fingerprint by the old path. The successor's coverage and any re-raised finding use the new path. The finding can never be matched, verified or made obsolete.
+- **N2. A re-raise on an untouched `Fixed` or `VerifiedResolved` finding is swallowed.** R6 records nothing for any untouched finding that the reviewer raises again. That is right for `RejectedWithReason` and `Waived`, where a human decided. For `Fixed` and `VerifiedResolved` it discards the reviewer's statement that the problem is present at this head.
+- **N3. The predecessor guard needs the predecessor in the same fold input.** The S9 council proposal (`reviews/<session-id>.journal`) gives each standalone session its own journal, so no carried record could ever be accepted there. S9 must say how a successor reads its predecessors.
+
+**Required changes.**
+
+1. **Drop rename detection.** Produce the change set with `--no-renames`. "The path is gone at the new head" is one condition, whether git calls it deleted or renamed, and it touches every state, `VerifiedResolved` included. The rule then does not depend on git's 50% threshold or on `diff.renameLimit`. Cost: a disposition does not follow a rename. If the problem persists, the reviewer raises it under the new path and a human decides again. This closes judge 2, reviewer 3 and N1.
+2. **One scope revision per record.** The scope revision of any record is the candidate of the session that holds it. The line range applies only to a fresh record (its `target.head` equals that candidate) with `1 <= line_start <= line_end`. A carried record has whole-file scope. `target` stays the link and the reference for the line numbers (O8), nothing more. This removes the special case for `VerifiedResolved` and fixes reviewer 6.
+3. **Add a predecessor guard (P).** An earlier session in the fold input, with the same base, holds a record equal in details, category, source, anchor and target. Guard C becomes P plus a known session baseline.
+4. **Widen guard V.** V is C, plus `Reviewed` coverage of `details.file_path` earlier in the same session, plus no other finding in the session with the same file and category that is `Open`, `Fixed`, `RejectedWithReason` or `Waived`. The anchor does not matter: V refuses while any live finding shares the file and category.
+5. **State the fold limit.** The fold has no change set, so it cannot check that a carried finding was touched or that its path is gone. The S8 operation is the only enforcer, with a named S8 test. Closing this would need a recorded change set, which is a new payload and contradicts "no payload change" in R10.
+6. **Write "S4 specifies", not "the code does".** Split the draft's "What the code gives the rule" into what the code has and what the S4 draft specifies (not built).
+7. **A reverted file becomes `Obsolete`, not `VerifiedResolved`.** When the finding's path is gone at the new head, or its file is no longer in the base to new-head diff, the carried copy moves `Open` to `Obsolete`, for every state.
+
+**Owner questions, as the advisor lists them.** O1 here is the advisor's label, not O1 of 2026-12-14.
+
+- **O1. Which manifest changes touch a finding?** (a) None until findings name their dependencies. (b) Only the nearest manifest above the finding's file, and never a lockfile. (c) Every manifest above the file, including a root lockfile (the draft). Advisor recommendation: (b). Under (c), most dependency bumps void every waiver, rejection and verification, which is close to the unconditional rule the owner replaced. Under (b), a version bump made only in the workspace root or the lockfile goes unnoticed until Q1 lands.
+- **Q1 (unchanged).** Findings name their dependencies in a later payload revision.
+- **The table.** Still the S4 gate. Ask only after the redraft passes the judge and the reviewer.
+
+The advisor leaves the rest to the council: dropping rename detection, N2, the human exit in R6, the fold limit, and Q2 (carried records keep their `target`; O8 already answers it).
+
+Next: redraft S4 R2 and R4-R10 from the advisor's replacement text, kept in `docs/research/adr0082-s4-advisor-ruling-2026-12-25.md`, then judge and reviewer again.
