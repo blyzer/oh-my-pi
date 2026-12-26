@@ -47,9 +47,13 @@ rewrite of `pi`: port observable behavior, not TS shape.
 - `crates/tui`+`tui-macros`: retained declarative UI; `crates/chat`: terminal
   and native chat actor/projections; `crates/gui`: native window host.
   None owns agent/provider policy.
-- `crates/e2e/tests`: authoritative joined-system proofs P1-P8.
-- `PLAN.md`: authoritative plan — locked decisions D1-D8, defect ledger, 8
-  parts + checklists.
+- `crates/e2e/tests`: authoritative joined-system proofs P1-P10 (CI runs
+  P1-P8; `docs/adr/0057-acceptance-proofs.md`).
+- `docs/PLAN.md`: reconstruction of the local-only `PLAN.md` (never
+  committed): recovered parts of D5/D6, proof list, rule-versus-code gaps. It
+  records state; this file holds the rules.
+- `docs/adr/`: one decision per record, with reasoning and current status.
+  Renumbered 2026-12-26; old-to-new table in `docs/adr/README.md`.
 - `fixtures`, `.plan/quirks`: conformance data, recorded incompatibilities.
   Other `.plan` scratch (research, port, feature-map) NEVER outranks production
   code/tests.
@@ -457,8 +461,9 @@ heap-grooming. Non-negotiable:
 
 ### Locked Deviations from pi (owner decisions — NEVER port back)
 "pi does X" is NEVER an argument for any item below. Each was decided
-explicitly; regressing to pi shape = defect, not parity. Full audit ledger:
-`.plan/parity-regression-audit.md`.
+explicitly; regressing to pi shape = defect, not parity. The full audit ledger
+(`.plan/parity-regression-audit.md`) is local-only and not in this repository.
+Known gaps between these rules and the code: `docs/PLAN.md`.
 - Extensions/eval: embedded free-threaded CPython only — no JS/TS plugin
   runtime, no multi-language eval; stdlib frozen in-binary.
 - Shell: in-process bash parser/interpreter + builtin coreutils; NEVER shell
@@ -493,7 +498,7 @@ explicitly; regressing to pi shape = defect, not parity. Full audit ledger:
 - Runtime: tokio + rayon only (custom executor crates prohibited); local
   audio/ML via candle, never C/C++ binding graphs (whisper-rs, llama-cpp).
 - Feature graphs earn their weight: a crate enabling a feature whose code it
-  never imports (e.g. app → `omp-inference/realtime` → WebRTC/DTLS/
+  never imports (e.g. app → `omp-ai/realtime` → WebRTC/DTLS/
   Opus) is a defect; cold `cargo run --bin omp` build time is a gate. No
   dual-committed catalog formats, no leftover port fixtures, no lockfiles
   nothing reads.

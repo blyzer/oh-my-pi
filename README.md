@@ -101,7 +101,7 @@ names are `omp-` prefixed; directory names are not.
 
 | Path                  | What it is                                            |
 | --------------------- | ----------------------------------------------------- |
-| `PLAN.md`             | P0–P7 verification gate ledger                        |
+| `docs/PLAN.md`        | Reconstructed plan: recovered decisions and gaps      |
 | `.plan/quirks/`       | Catalog and inference notes                           |
 | `.plan/qa/`           | Joined-system QA findings and stable regressions      |
 | `fixtures/llm-oracle` | Recorded inference fixtures                           |

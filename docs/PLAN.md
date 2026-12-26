@@ -4,6 +4,17 @@
 `/*PLAN.md` and `/.plan/` as local-only scratch. This file collects what the repository still says
 about it, written 2026-12-26 from `omp2` at `2f92f3b5aa`. Where nothing survives, it says so.
 
+## How this file works with `AGENTS.md` and the ADRs
+
+| File | Holds | If they disagree |
+|---|---|---|
+| `AGENTS.md` | The rules contributors and agents must follow | Wins on what is required |
+| `docs/adr/` | Why each decision was made, and its current status | Explains; does not override |
+| `docs/PLAN.md` | What survives of the plan, and where code misses the rules | Wins on nothing |
+
+Do not copy rules into this file. Change a rule in `AGENTS.md`, record the reason in an ADR, and
+update the gap table below when the code changes.
+
 ## What the original was
 
 - `AGENTS.md`: the "authoritative plan — locked decisions D1-D8, defect ledger, 8 parts +
@@ -55,6 +66,20 @@ the batch dispatch path, not the per-invocation decision procedure". Related:
 
 `AGENTS.md`, "Locked Deviations from pi (owner decisions — NEVER port back)". Its relation to the
 numbered D decisions is not recorded.
+
+## Where code misses the locked rules
+
+Found by reading code on 2026-12-26; nothing was built or run.
+
+| Rule in `AGENTS.md` | What the code does | Record |
+|---|---|---|
+| File edits go through the envd document authority | `ast_edit` renames and writes files directly (`crates/tools/src/ast_edit.rs`) | [0018](adr/0018-document-authority.md) |
+| Fuzzy 3-way rebase | The rebase maps edits only through unchanged, unique bytes (`crates/envd/src/docserver/rebase.rs`) | [0018](adr/0018-document-authority.md) |
+| Local ML through candle, never C/C++ binding graphs | The opt-in `local-embedding` feature uses `fastembed`, which pulls ONNX Runtime | [0019](adr/0019-runtime-and-local-ml-dependencies.md) |
+| Prompt slots are banded (Frozen/Stable/Dynamic/Volatile) | Only partly wired into the assembled prompt | [0032](adr/0032-banded-prompts.md) |
+
+Not a locked rule, but the most serious gap found: configured secrets are not masked on model
+requests ([0033](adr/0033-credentials-and-secrets.md)).
 
 ## Acceptance proofs
 
