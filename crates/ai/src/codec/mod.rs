@@ -34,7 +34,7 @@ use crate::{
 	body::{AttemptEvidenceHandle, BodySource},
 	call::{
 		AccountRoutingContext, CacheLimit, CacheRetention, CacheTtlLiteral, CallAffinity,
-		ChatRequest, OperationCall, SessionRequest, Setting,
+		ChatRequest, ContentPart, OperationCall, SessionRequest, Setting,
 	},
 	error::{Error, ErrorDetail, ErrorKind},
 	event::{ChatEvent, FinishReason, WorkflowResponse},
@@ -1498,6 +1498,15 @@ pub(crate) const CACHE_LONG_RETENTION_UNSUPPORTED: &str = "prompt_cache.long_ret
 pub(crate) const CACHE_MODEL_NOT_ELIGIBLE: &str = "prompt_cache.model_not_eligible";
 
 /// The record for a cache field the codec left out for `reason` (ADR 0084 R8).
+pub(crate) fn explicit_cache_points(request: &ChatRequest) -> usize {
+	request
+		.messages
+		.iter()
+		.flat_map(|message| message.content.iter())
+		.filter(|part| matches!(part, ContentPart::CachePoint(_)))
+		.count()
+}
+
 pub(crate) const fn cache_omission(reason: &'static str) -> Adjustment {
 	Adjustment::Dropped {
 		feature: FeatureId::new_static("chat.prompt_cache"),

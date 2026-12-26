@@ -1129,7 +1129,16 @@ impl Codec for OpenAiCodexCodec {
 				response:     256 * 1024 * 1024,
 			},
 			sealed_body: None,
-			adjustments: ceiling.into_iter().collect(),
+			adjustments: {
+				let mut adjustments: Vec<crate::receipt::Adjustment> = ceiling.into_iter().collect();
+				if limited.cache_limit == crate::call::CacheLimit::Off {
+					adjustments.extend(std::iter::repeat_n(
+						super::cache_omission(super::CACHE_POLICY_DISABLED),
+						super::explicit_cache_points(&limited),
+					));
+				}
+				adjustments
+			},
 			prompt_cache: Some(prompt_cache),
 		})
 	}
@@ -1334,6 +1343,83 @@ mod tests {
 			from:    Str::new_static("24h"),
 			to:      Str::new_static("in_memory"),
 		}
+	}
+
+	/// ADR 0084 M3: Codex strips explicit markers under Off, including the
+	/// route flag, and records one `prompt_cache.policy_disabled` per marker.
+	#[test]
+	fn codex_off_strips_explicit_markers_and_records() {
+		use crate::{
+			call::{CacheRetention, ContentPart, Message},
+			receipt::FeatureId,
+		};
+
+		let encode = |limit: CacheLimit, disable_prompt_caching: bool| {
+			let mut request = cache_chat_request(Setting::Unset, limit);
+			request.messages = Arc::from([
+				Message {
+					role:    crate::call::Role::User,
+					content: Arc::from([
+						ContentPart::Text { text: Str::new_static("one"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]),
+					name:    None,
+				},
+				Message {
+					role:    crate::call::Role::User,
+					content: Arc::from([
+						ContentPart::Text { text: Str::new_static("two"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]),
+					name:    None,
+				},
+			]);
+			let mut route = EncodeContext::default().route.clone();
+			route.endpoint.base_url = Str::new_static("https://chatgpt.com/backend-api");
+			route.capability_limits.disable_prompt_caching = disable_prompt_caching;
+			let target = omp_catalog::WireTarget {
+				route:      omp_catalog::RouteId::from("openai-codex"),
+				codec:      omp_catalog::CodecId::from("openai-codex"),
+				endpoint:   route.endpoint.clone(),
+				wire_model: omp_catalog::WireModelId::new("model"),
+			};
+			let policy = omp_catalog::WirePolicy::baseline();
+			let request_id = RequestId::new("codex-explicit-off");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: &policy,
+				..EncodeContext::default()
+			};
+			OpenAiCodexCodec::new(OpenAiCodexOptions {
+				transport: Some(CodexWireTransport::Http),
+				..OpenAiCodexOptions::default()
+			})
+			.encode(&context, &OperationCall::Chat(Arc::new(request)))
+			.expect("Codex encodes")
+		};
+		let policy_disabled = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  crate::receipt::ReasonId::new_static("prompt_cache.policy_disabled"),
+		};
+		let off = encode(CacheLimit::Off, false);
+		let off_body = String::from_utf8(codex_body(&off).to_vec()).expect("utf-8");
+		assert!(!off_body.contains("cache_control"), "{off_body}");
+		assert_eq!(off.adjustments, vec![policy_disabled.clone(); 2]);
+		let flagged = encode(CacheLimit::Unlimited, true);
+		assert!(
+			!String::from_utf8(codex_body(&flagged).to_vec())
+				.expect("utf-8")
+				.contains("cache_control")
+		);
+		assert_eq!(flagged.adjustments, vec![policy_disabled; 2]);
+		let short = encode(CacheLimit::Short, false);
+		assert!(
+			String::from_utf8(codex_body(&short).to_vec())
+				.expect("utf-8")
+				.contains("cache_control")
+		);
 	}
 
 	/// ADR 0084 R2, R5: Codex rejects, before sending, a required retention the

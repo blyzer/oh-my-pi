@@ -4283,15 +4283,9 @@ impl Codec for OpenAiResponsesCodec {
 			})?;
 		let mut adjustments = canonical_responses_adjustments(&encoded.adjustments)?;
 		if limited.cache_limit == CacheLimit::Off {
-			let markers = limited
-				.messages
-				.iter()
-				.flat_map(|message| message.content.iter())
-				.filter(|part| matches!(part, crate::call::ContentPart::CachePoint(_)))
-				.count();
 			adjustments.extend(std::iter::repeat_n(
 				super::cache_omission(super::CACHE_POLICY_DISABLED),
-				markers,
+				super::explicit_cache_points(&limited),
 			));
 		}
 		if self.options.prompt_cache_retention.is_none() {
