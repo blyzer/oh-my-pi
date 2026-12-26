@@ -1,11 +1,19 @@
 //! Central dispatch, projection, and cancellation contracts.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+	path::PathBuf,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
+};
 
 use omp_agent::{
 	CancelTree, DispatchOptions, DispatchPolicy, DispatchRequest, Dispatcher, ExternalDispatchEvent,
-	ExternalDispatchRequest, ExternalDispatchStream, ExternalToolExecutor, SessionTool,
-	SessionToolCx, SessionToolFuture, ToolCancellation,
+	ExternalDispatchRequest, ExternalDispatchStream, ExternalToolExecutor, Kernel, RunControl,
+	SessionMutation, SessionTool, SessionToolCx, SessionToolFuture, StaticPrompt, ToolCancellation,
+	TurnInput, Up,
 };
 use omp_core::Str;
 use omp_journal::blob::BlobStore;
@@ -19,8 +27,8 @@ use parking_lot::Mutex;
 
 mod support;
 use support::{
-	Fault, Payload, assert_journal_cause, call, journal_entries, registry, request, result_text,
-	session, spec, tool_spec,
+	Fault, Payload, ScriptedInference, assert_journal_cause, call, fresh_session, journal_entries,
+	registry, request, result_text, session, spec, text_script, tool_script, tool_spec,
 };
 
 struct SessionEcho(ToolSpec);
@@ -1379,4 +1387,101 @@ async fn worker_routed_tools_use_the_injected_external_executor() {
 		},
 	}]);
 	assert_journal_cause(&session, entry);
+}
+
+/// An external unit that stays pending until the kernel applies a session
+/// mutation, then settles. It can only settle if the kernel services its
+/// mailbox while this stream is pending.
+struct MutationGatedExternal {
+	started: Arc<tokio::sync::Notify>,
+	release: Arc<tokio::sync::Notify>,
+}
+
+impl ExternalToolExecutor for MutationGatedExternal {
+	fn invoke(&self, _request: ExternalDispatchRequest) -> ExternalDispatchStream {
+		let started = Arc::clone(&self.started);
+		let release = Arc::clone(&self.release);
+		Box::pin(async_stream::stream! {
+			started.notify_one();
+			release.notified().await;
+			yield ExternalDispatchEvent::Done {
+				outcome: CallOutcome::Ok(serde_json::json!({"text": "released by mutation"})),
+				parts: vec![Part::Text { text: Str::new_static("released by mutation") }],
+				is_error: false,
+				source_artifact: None,
+			};
+		})
+	}
+}
+
+/// ADR 0087 gate condition 8, second half: `Up::SessionMutation` sent to a
+/// running kernel is applied while an externally routed call's stream is still
+/// pending, not deferred until the stream settles.
+#[tokio::test]
+async fn kernel_applies_a_session_mutation_while_an_external_stream_is_pending() {
+	let directory = tempfile::tempdir().expect("temporary directory");
+	let started = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	let (inference, _) = ScriptedInference::new([
+		tool_script("gated-1", "worker", serde_json::json!({})),
+		text_script("done"),
+	]);
+	let mut kernel = Kernel::new(
+		inference,
+		worker_registry(),
+		DispatchPolicy::new(BlobStore::open(directory.path().join("blobs")).expect("blob store")),
+		StaticPrompt(Str::new_static("system")),
+	)
+	.with_external_executor(Arc::new(MutationGatedExternal {
+		started: Arc::clone(&started),
+		release: Arc::clone(&release),
+	}));
+	let mailbox = kernel.mailbox();
+	let applied = Arc::new(AtomicBool::new(false));
+	let settled_before_mutation = Arc::new(Mutex::new(None));
+	let host = tokio::spawn({
+		let applied = Arc::clone(&applied);
+		let settled_before_mutation = Arc::clone(&settled_before_mutation);
+		async move {
+			started.notified().await;
+			let mutation = SessionMutation::new(move |session| {
+				let settled = project_thread(session.dom()).into_iter().any(|item| {
+					matches!(
+						item.kind,
+						Some(item::Kind::ToolResult(ref result)) if result.call_id == "gated-1"
+					)
+				});
+				*settled_before_mutation.lock() = Some(settled);
+				applied.store(true, Ordering::SeqCst);
+				release.notify_one();
+			});
+			mailbox
+				.send(Up::SessionMutation(mutation))
+				.expect("kernel mailbox is open");
+		}
+	});
+	let path = directory.path().join("mutation.oms");
+	let mut session = fresh_session(&path);
+	tokio::time::timeout(
+		Duration::from_secs(20),
+		kernel.run_turn(
+			&mut session,
+			TurnInput {
+				text:        Str::new_static("run the gated worker"),
+				attachments: Vec::new(),
+			},
+			RunControl::default(),
+		),
+	)
+	.await
+	.expect("kernel never applied the mutation while the external stream was pending")
+	.expect("turn");
+	host.await.expect("mutation host");
+	assert!(applied.load(Ordering::SeqCst), "the mutation ran");
+	assert_eq!(
+		settled_before_mutation.lock().take(),
+		Some(false),
+		"the mutation ran before the external call settled"
+	);
+	assert_eq!(result_text(&session, "gated-1"), ["released by mutation"]);
 }

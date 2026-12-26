@@ -4,7 +4,7 @@ use std::{
 	env, fs, future, io,
 	path::{Path, PathBuf},
 	process,
-	sync::Arc,
+	sync::{Arc, OnceLock},
 	time::Duration,
 };
 
@@ -595,12 +595,89 @@ impl ParentSessionHost for TestEvalParent {
 	}
 }
 
+/// A parent session whose `__completion__` bridge operation issues a nested
+/// `read` `InvokeTool` on the same client that carries the parent `eval` call.
+/// It stands in for ADR 0087's `__dispatch__` operation, which does not exist
+/// yet: the route will reach the host through this same bridge and then invoke
+/// the nested tool on the session's own client.
+struct NestedInvokeParent {
+	cwd:   PathBuf,
+	bound: Arc<OnceLock<(EnvClient, PathBuf)>>,
+}
+
+#[async_trait::async_trait]
+impl ParentSessionHost for NestedInvokeParent {
+	fn eval_session_config(&self) -> Result<EvalSessionConfig, BridgeHostError> {
+		Ok(EvalSessionConfig { cwd: self.cwd.clone(), local_roots_json: None })
+	}
+
+	async fn completion(
+		&self,
+		_args: Value,
+		_progress: &dyn BridgeProgressSink,
+	) -> Result<Value, BridgeHostError> {
+		let (client, target) = self
+			.bound
+			.get()
+			.ok_or_else(|| BridgeHostError::message("nested client is not bound"))?;
+		let verdict = time::timeout(
+			Duration::from_secs(10),
+			invoke_builtin(
+				client,
+				"nested-read",
+				"read",
+				&read_rev(),
+				json!({"path": target.to_string_lossy()}),
+			),
+		)
+		.await
+		.map_err(|_| {
+			BridgeHostError::message(
+				"nested InvokeTool did not settle while the parent eval call was in flight",
+			)
+		})?;
+		if verdict.is_error {
+			return Err(BridgeHostError::message(format!(
+				"nested read failed: {}",
+				String::from_utf8_lossy(&verdict.json)
+			)));
+		}
+		Ok(json!({"text": String::from_utf8_lossy(&verdict.json)}))
+	}
+
+	async fn agent(
+		&self,
+		_args: Value,
+		_progress: &dyn BridgeProgressSink,
+	) -> Result<Value, BridgeHostError> {
+		Err(BridgeHostError::message("agents are unavailable in the nested-invoke harness"))
+	}
+
+	async fn concurrency(&self, _args: Value) -> Result<Value, BridgeHostError> {
+		Err(BridgeHostError::message("concurrency is unavailable in the nested-invoke harness"))
+	}
+
+	async fn budget(&self, _args: Value) -> Result<Value, BridgeHostError> {
+		Err(BridgeHostError::message("budget is unavailable in the nested-invoke harness"))
+	}
+}
+
 impl Harness {
 	async fn start(registry: Registry) -> Self {
 		Self::start_with_worker(registry, test_config()).await
 	}
 
-	async fn start_with_worker(registry: Registry, mut worker: ExtHostConfig) -> Self {
+	async fn start_with_worker(registry: Registry, worker: ExtHostConfig) -> Self {
+		let eval_parent =
+			Arc::new(TestEvalParent { cwd: env::current_dir().expect("test process cwd") });
+		Self::start_with_eval_parent(registry, worker, eval_parent).await
+	}
+
+	async fn start_with_eval_parent(
+		registry: Registry,
+		mut worker: ExtHostConfig,
+		eval_parent: Arc<dyn ParentSessionHost>,
+	) -> Self {
 		let root = tempfile::tempdir().expect("workspace scratch directory");
 		let state = tempfile::tempdir().expect("state scratch directory");
 		let mut extension_data_bindings = Vec::with_capacity(worker.extensions.len());
@@ -660,10 +737,7 @@ impl Harness {
 			.await
 			.expect("environment hello");
 		let eval_parent = server
-			.bind_eval_sdk_parent(
-				sf!("test-session"),
-				Arc::new(TestEvalParent { cwd: env::current_dir().expect("test process cwd") }),
-			)
+			.bind_eval_sdk_parent(sf!("test-session"), eval_parent)
 			.expect("bind eval parent");
 		Self {
 			client,
@@ -3575,4 +3649,54 @@ async fn owner_client_lsp_status_reports_discovered_workspace_roster() {
 		.find(|server| server.name == "fake")
 		.expect("discovered declaration in owner roster");
 	assert_eq!(fake.stage, omp_proto::document::v1::LspServerStage::Available as i32);
+}
+
+/// ADR 0087 gate condition 8, first half: while a parent `eval` `InvokeTool`
+/// is in flight on a client, a nested `InvokeTool` that the parent's bridge
+/// host issues on that same client completes, and its verdict reaches the
+/// still-running parent cell.
+#[tokio::test]
+async fn nested_invoke_tool_on_the_same_client_completes_while_the_parent_eval_call_is_in_flight() {
+	let bound = Arc::new(OnceLock::new());
+	let harness = Harness::start_with_eval_parent(
+		Registry::new(),
+		test_config(),
+		Arc::new(NestedInvokeParent {
+			cwd:   env::current_dir().expect("test process cwd"),
+			bound: Arc::clone(&bound),
+		}),
+	)
+	.await;
+	let target = harness.root.path().join("nested-fixture.txt");
+	fs::write(&target, "nested-fixture-content\n").expect("nested read fixture");
+	assert!(bound.set((harness.client().clone(), target)).is_ok(), "the nested client binds once");
+
+	let parent = time::timeout(
+		Duration::from_secs(60),
+		invoke_builtin(
+			harness.client(),
+			"parent-eval",
+			"eval",
+			"1",
+			json!({"language": "py", "code": "completion('nested read')"}),
+		),
+	)
+	.await
+	.expect("the parent eval call never settled: the nested InvokeTool stalled behind it");
+	assert!(!parent.is_error, "parent eval failed: {}", String::from_utf8_lossy(&parent.json));
+	let parent: CallOutcome<eval::Payload, eval::Fault> =
+		serde_json::from_slice(&parent.json).expect("typed parent eval verdict");
+	let CallOutcome::Ok(parent) = parent else {
+		panic!("parent eval returned a fault");
+	};
+	let nested = parent
+		.result
+		.clone()
+		.and_then(|result| result.json)
+		.and_then(|value| value.as_str().map(str::to_owned))
+		.unwrap_or_else(|| panic!("parent eval carried no nested verdict: {parent:?}"));
+	assert!(
+		nested.contains("nested-fixture-content"),
+		"nested read verdict did not reach the parent cell: {nested}"
+	);
 }
