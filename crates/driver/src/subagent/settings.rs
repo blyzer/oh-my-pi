@@ -558,7 +558,7 @@ fn string_map(values: Kv) -> BTreeMap<Str, Str> {
 		.collect()
 }
 
-/// Creates a child console context in ADR 0013 order: the parent's live
+/// Creates a child console context in ADR 0021 order: the parent's live
 /// effective picture (every variable, engagement binds included), then
 /// `subagent.cfg`, then `<agent>.cfg`. `config.cfg` is deliberately not
 /// re-read: the parent already applied it, and re-running it would let a

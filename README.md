@@ -235,7 +235,7 @@ OS Host
 | **Subagent ↔ Subagent (`hub`)** | **N - N** | Peer-to-peer message routing via `SessionHub`. | Direct coordination and workpool synchronization between concurrent subagents. |
 | **`envd` ↔ Python Workers** | **1 - N** *(pooled)* | Bounded pool (`DEFAULT_WORKER_LAYER_CEILING = 8`). | Fault containment: native Python C-extensions (wheels) can segfault or leak memory. Isolating them in worker processes prevents crashing `envd`. |
 | **`envd` ↔ Interactive Shells** | **1 - N** | `ExecHost` manages active PTY sessions. | Detached servers and background jobs survive TUI restarts (`hub start`). |
-| **Sessions ↔ Journal (`.oms`)** | **1 - 1** | Exactly one writer (`Session`) appends to one `.oms` file (`ADR 0004`). | Append-only linear history guarantees complete crash recovery and deterministic replay. |
+| **Sessions ↔ Journal (`.oms`)** | **1 - 1** | Exactly one writer (`Session`) appends to one `.oms` file (`ADR 0006`). | Append-only linear history guarantees complete crash recovery and deterministic replay. |
 | **Sessions ↔ CAS BlobStore** | **N - 1** | Shared project CAS keyed by SHA-256. | Deduplicates massive tool outputs across sessions and subagents. |
 | **Clients ↔ `omp serve`** | **N - 1** | Central gRPC server for multiple clients. | Shared inference cache, API key pooling, rate-limiting, and cost accounting. |
 | **Collaboration Room** | **1 - N** *(per room)* | 1 host broadcasts DOM patches to N guest viewers over WebSocket relay. | Real-time session observation and shared terminal debugging. |

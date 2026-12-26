@@ -1,13 +1,13 @@
 //! Host actions: console commands the interactive actor executes locally.
 //!
-//! ADR 0014: keybindings are `bind <chord> "<command>"` lines over the one
+//! ADR 0022: keybindings are `bind <chord> "<command>"` lines over the one
 //! command stream, never an action-id schema. Every configured keybinding
 //! therefore maps to a `cl_*` console command declared here. A bound key,
 //! a `/`-prefixed composer line, and a cfg script all run the same words;
 //! the command posts a [`HostAction`] into the actor's one console mailbox
 //! ([`HostMailbox`]), which the actor drains after each `exec`.
 //!
-//! Commands only *ask*; presentation state stays observer-local (ADR 0005)
+//! Commands only *ask*; presentation state stays observer-local (ADR 0007)
 //! and never enters the session DOM.
 
 use std::{fmt, sync::Arc};
@@ -272,7 +272,7 @@ pub enum HostAction {
 	/// An editor command (`ed_*`): the
 	/// composer applies the named semantic key. Bound chords reach the
 	/// composer only through these, so `bind`/`unbind` decide every editor
-	/// key (ADR 0014).
+	/// key (ADR 0022).
 	Editor(omp_tui::Key),
 	/// A panel command (`panel_*`):
 	/// lowered onto the topmost open panel.

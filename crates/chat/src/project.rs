@@ -2176,7 +2176,7 @@ mod tests {
 		assert!(text.contains("- first step") && text.contains("- second step"), "{text}");
 	}
 
-	/// ADR 0034 §Decision: streaming text is append-only, so the answer's
+	/// ADR 0048 §Decision: streaming text is append-only, so the answer's
 	/// stable prefix may retire into native scrollback while the reply still
 	/// streams. A mutable answer block would pin every row on screen until
 	/// the message ended (`Projection::retire_under_pressure` never retires

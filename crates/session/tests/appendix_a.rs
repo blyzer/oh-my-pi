@@ -1,4 +1,4 @@
-//! ADR 0003 Appendix A regressions exercised through real DOM components.
+//! ADR 0005 Appendix A regressions exercised through real DOM components.
 
 use omp_core::Str;
 use omp_proto::thread::v1::{item, part};

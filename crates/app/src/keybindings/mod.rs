@@ -1,6 +1,6 @@
 //! Physical key chords lowered to command-stream bindings.
 //!
-//! ADR 0014: keybindings are `bind` lines. [`DEFAULT_BINDS`] is the built-in
+//! ADR 0022: keybindings are `bind` lines. [`DEFAULT_BINDS`] is the built-in
 //! default binding set, executed before the user's `config.cfg`;
 //! [`PI_ACTIONS`] maps legacy action ids to the console command each default
 //! binds.

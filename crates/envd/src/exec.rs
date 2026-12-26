@@ -681,7 +681,7 @@ impl ExecHost {
 		let profile = request.shell_profile.as_ref();
 		if let Some(profile) = profile {
 			let requested = profile.profile.trim();
-			// ADR 0028: the in-process interpreter is the only shell; external
+			// ADR 0039: the in-process interpreter is the only shell; external
 			// shells never run a session script.
 			let supported = matches!(requested, "" | "brush");
 			if profile.wire_revision != omp_proto::SCHEMA_REV || !supported {
@@ -3345,7 +3345,7 @@ fn phase_for_state(state: i32) -> ProcessPhase {
 }
 
 /// Detached scripts re-enter this executable as a hidden in-process shell
-/// child (ADR 0028): never `/bin/sh`, never `cmd.exe`.
+/// child (ADR 0039): never `/bin/sh`, never `cmd.exe`.
 fn detached_command(source: &str, sandbox: Option<&ExecSandbox>) -> Result<Command, ExecError> {
 	let executable = env::current_exe()?;
 	let args = crate::shell_child::child_args(source);
@@ -4357,7 +4357,7 @@ mod tests {
 		host.close_session(&opened.session).expect("session closes");
 	}
 
-	/// ADR 0028: a detached script never reaches `/bin/sh`; it re-enters this
+	/// ADR 0039: a detached script never reaches `/bin/sh`; it re-enters this
 	/// executable as the hidden in-process shell child.
 	#[test]
 	fn detached_scripts_reenter_the_in_process_shell() {
@@ -4370,7 +4370,7 @@ mod tests {
 		]);
 	}
 
-	/// ADR 0028: configured host shell executables and `-c` arguments are not
+	/// ADR 0039: configured host shell executables and `-c` arguments are not
 	/// session profiles.
 	#[tokio::test]
 	async fn host_shell_profiles_are_rejected_before_session_start() {
@@ -4394,7 +4394,7 @@ mod tests {
 		));
 	}
 
-	/// ADR 0028: production shells own coreutils and process utilities in
+	/// ADR 0039: production shells own coreutils and process utilities in
 	/// process, even when `$PATH` is empty.
 	#[tokio::test]
 	async fn production_session_owns_coreutils_and_process_builtins() {

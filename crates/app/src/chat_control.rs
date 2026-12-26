@@ -1,6 +1,6 @@
 //! Application controller behind the interactive chat host: the one owner
 //! of the `Session` and the kernel. It turns [`HostCommand`]s into
-//! journal writes (ADR 0005: the host is a projection; the controller is
+//! journal writes (ADR 0007: the host is a projection; the controller is
 //! the actor that mutates), runs turns, and swaps sessions in place for
 //! `/new`, `/resume`, `/fork`, `/drop`, and rewinds.
 //!
@@ -1208,7 +1208,7 @@ impl<C: omp_agent::Inference> Controller<C> {
 	/// Runs one turn (`Some(input)`) or re-runs the last turn's aborted tool
 	/// tail (`None`), routing commands that arrive
 	/// meanwhile: steering, interrupts, and approvals go to the kernel now;
-	/// session mutations wait for the turn to end (ADR 0004: one writer per
+	/// session mutations wait for the turn to end (ADR 0006: one writer per
 	/// journal head). Returns whether the host asked to quit.
 	async fn run_turn(
 		&mut self,
@@ -2558,7 +2558,7 @@ impl<C: omp_agent::Inference> Controller<C> {
 		Ok(())
 	}
 
-	/// Engages or exits one Director family (ADR 0015 `<meta><directors>`).
+	/// Engages or exits one Director family (ADR 0023 `<meta><directors>`).
 	fn director(&mut self, id: &str, engage: bool, args: &[Str]) -> Result<(), DirectorFailure> {
 		use omp_agent::directors::{
 			advisor::Advisor, force_tool::ForceTool, goal::Goal, loop_mode::LoopMode, vibe::Vibe,

@@ -4,7 +4,7 @@
 //! vocalizer.
 //!
 //! Every renderer here is a pure function of session-DOM element state (ADR
-//! 0005: the actor projects, never authors). The DOM contract the renderers
+//! 0007: the actor projects, never authors). The DOM contract the renderers
 //! read, all on elements the kernel journals into a `<turn>`:
 //!
 //! - `<notice kind=K>` with text content. `K` ∈ `error | warn | warning | info

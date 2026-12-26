@@ -785,7 +785,7 @@ fn project_tool(dom: &Dom, handle: Handle, name: &str, node: &Node, items: &mut 
 			vec![thread::Part { kind: Some(part::Kind::Text(result.to_owned())) }]
 		});
 	// Every non-terminal `<diag>` reaches the model as one uniform trailing
-	// part (ADR 0008/0009): never interpolated into the result body, never
+	// part (ADR 0013/0014): never interpolated into the result body, never
 	// dropped on the floor.
 	parts.extend(
 		dom.children(handle)

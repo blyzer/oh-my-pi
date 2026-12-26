@@ -1,10 +1,10 @@
 //! `/agents` definitions browser as a full-screen observer-local [`Panel`]
-//! (ADR 0005). A sidebar of scopes (`All agents`,
+//! (ADR 0007). A sidebar of scopes (`All agents`,
 //! one row per definition source), a body listing agents with
 //! type-to-filter search and a pinned detail block, and a footer that turns
 //! into a chip strip while configuring one agent.
 //!
-//! omp agent definitions are `<agent>.cfg` class scripts (ADR 0013), so the
+//! omp agent definitions are `<agent>.cfg` class scripts (ADR 0021), so the
 //! strip carries only the two knobs the class file owns: `enabled`
 //! (`sv_task_disabled_agents`, flipped by the controller through
 //! `HostCommand::Service` with [`Mutation::SetAgentEnabled`]; the row

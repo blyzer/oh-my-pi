@@ -2,7 +2,7 @@
 //! commands that answer with a multi-line markdown report (`/tools`,
 //! `/security`, `/hotkeys`, `/changelog`, `/context`, …). They are
 //! observer-local
-//! panels (ADR 0005) until the local-block seam lands, so they never enter
+//! panels (ADR 0007) until the local-block seam lands, so they never enter
 //! the journal either way.
 
 use std::time::Duration;

@@ -409,7 +409,7 @@ impl Session {
 			]);
 		}
 		if status == "error" {
-			// A fault is its own `<diag severity=error>` (ADR 0008): it never
+			// A fault is its own `<diag severity=error>` (ADR 0013): it never
 			// overwrites a warning the tool emitted earlier.
 			let mut node = NodeSpec::new(KnownTag::Diag)
 				.with_prop(PropId::Severity, Value::Str(Str::new_static("error")))
@@ -432,7 +432,7 @@ impl Session {
 			if !has_streamed_text {
 				ops.push(Op::Set { h: child, prop: PropId::Text.into(), value: Value::Str(text) });
 			}
-			// The tool's durable truth (ADR 0008: the element carries the
+			// The tool's durable truth (ADR 0013: the element carries the
 			// payload); `data` stays the model-facing projection.
 			ops.push(Op::Set { h: child, prop: PropId::Outcome.into(), value: Value::Json(raw) });
 			if let Some(prompt_parts) = prompt_parts {
@@ -716,7 +716,7 @@ fn project_update(
 		return Ok(());
 	}
 	if let Some(raw) = object.and_then(|map| map.get("diag").or_else(|| map.get("diagnostic"))) {
-		// Every diagnostic is its own structured child (ADR 0008); a tool
+		// Every diagnostic is its own structured child (ADR 0013); a tool
 		// that emits several keeps all of them on the element and on replay.
 		// Data remains the typed authority. Text is only the human projection:
 		// serializing the object there leaks transport JSON into every card.

@@ -706,7 +706,7 @@ impl omp_chat::commands::prompts::SkillExpander for InteractivePrompts {
 }
 
 /// Console values a launch commits before the kernel composes: the
-/// invocation's archive-layer overrides (ADR 0012: the convar is the live
+/// invocation's archive-layer overrides (ADR 0020: the convar is the live
 /// setting; the kernel and every projection read it from here).
 pub(crate) struct LaunchConvars<'a> {
 	pub hide_thinking:     bool,
@@ -906,7 +906,7 @@ pub(crate) async fn run(
 
 	let project = fs::canonicalize(&args.project).into_diagnostic()?;
 	// The host's one console mailbox: bound `cl_*` commands and reply lines
-	// reach the actor through it (ADR 0014).
+	// reach the actor through it (ADR 0022).
 	let ctx = Arc::new(crate::process_ctx_with(
 		&project,
 		omp_chat::HostMailbox::new().attach(omp_con::Ctx::builder()),
@@ -1030,7 +1030,7 @@ pub(crate) async fn run(
 		omp_chat::welcome::WelcomeFacts { recent, lsp }
 	};
 	// Application feeds behind the dashboards and account commands: engines
-	// stay here, the actor only reads rows (ADR 0005).
+	// stay here, the actor only reads rows (ADR 0007).
 	let live_journal = Arc::new(parking_lot::RwLock::new(session.journal_path().to_path_buf()));
 	let (collab_authority, collab) = omp_driver::collab::session::CollabSessionAuthority::new();
 	let _collab_owner = omp_driver::collab::session::spawn_session_owner(collab_authority);

@@ -44,7 +44,7 @@ pub struct DebugAction {
 /// Supported debug operations, in menu order.
 ///
 /// The TS implementation's `remote-debugger` row is intentionally absent:
-/// ADR 0036 prohibits its
+/// ADR 0054 prohibits its
 /// JavaScriptCore inspector and omp has no embedded-Python runtime inspector.
 pub const DEBUG_ACTIONS: [DebugAction; 12] = [
 	DebugAction {

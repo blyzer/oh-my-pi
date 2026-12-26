@@ -1,5 +1,5 @@
 //! Plan mode commands: `/plan [prompt]`
-//! toggles the plan Director (ADR 0015 `<meta><directors>` engagement) and
+//! toggles the plan Director (ADR 0023 `<meta><directors>` engagement) and
 //! submits the prompt once on; `/plan-review` opens the observer-local
 //! review overlay over the plan artifact.
 

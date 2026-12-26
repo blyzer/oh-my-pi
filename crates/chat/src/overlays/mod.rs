@@ -1,11 +1,11 @@
 //! Observer-local overlays: approval prompts projected from controller-owned
 //! DOM state, plus the model picker, prompt-history picker, and transient
-//! notices that live only in the actor (ADR 0005).
+//! notices that live only in the actor (ADR 0007).
 //!
 //! Every other overlay (session picker, tree, rewind, dashboards, side
 //! panels) is a [`Panel`]: a retained component the host stacks, routes keys
 //! to, and composites by its [`PanelAnchor`]. Panels ask for effects through
-//! [`PanelEvent`] — a console line (ADR 0014), a composer recall, a notice,
+//! [`PanelEvent`] — a console line (ADR 0022), a composer recall, a notice,
 //! a clipboard write — and never touch the session DOM.
 
 use std::{
@@ -164,7 +164,7 @@ pub enum PanelEvent {
 		/// Selections in question order; `None` cancels the tool.
 		answers: Option<Vec<omp_tools::ask::Selection>>,
 	},
-	/// Ask the controller for a mutation (ADR 0005: actor input travels back
+	/// Ask the controller for a mutation (ADR 0007: actor input travels back
 	/// as commands; views never own mutations). The panel stays open and
 	/// learns the result through [`Panel::notify`] with
 	/// [`PanelNote::Outcome`].

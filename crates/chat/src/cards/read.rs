@@ -54,7 +54,7 @@ impl Card for ReadCard {
 }
 
 /// Preview lines a collapsed read card shows before folding the rest into
-/// `… N more lines ⟨Ctrl+O: Expand⟩` (ADR 0031: the full preview is
+/// `… N more lines ⟨Ctrl+O: Expand⟩` (ADR 0045: the full preview is
 /// `@expanded` only).
 const COLLAPSED_LINES: usize = 12;
 

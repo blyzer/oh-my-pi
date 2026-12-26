@@ -4,7 +4,7 @@
 //! Every command reads stored accounts and providers through the
 //! [`Services`] seam and opens an observer-local panel
 //! ([`crate::overlays::login`]) or answers with one notice; nothing here
-//! touches the session DOM (ADR 0005).
+//! touches the session DOM (ADR 0007).
 //!
 //! [`Services`]: crate::overlays::services::Services
 

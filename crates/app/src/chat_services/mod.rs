@@ -1,7 +1,7 @@
 //! Application implementation of the chat host's [`Services`] seam: the
 //! data feeds behind `/usage`, `/tools`, `/extensions`, `/login`, `/hub`,
 //! `/plugins`, `/export`, … built once from the composed kernel and handed
-//! to the actor as `HostOptions.services` (ADR 0005: the actor stays a
+//! to the actor as `HostOptions.services` (ADR 0007: the actor stays a
 //! projection; engines stay in the app).
 
 use std::{path::PathBuf, sync::Arc};

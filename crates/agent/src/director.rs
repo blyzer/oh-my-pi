@@ -669,7 +669,7 @@ impl DirectorStack {
 	/// The convar engagement chain this stack projects, outermost first:
 	/// one `(owner, binds)` entry per active `<director>` element, the
 	/// owner being `<family>#<handle>` and the binds the element's `bind/*`
-	/// props (ADR 0015: binds live on the element, so rewind, resume, and
+	/// props (ADR 0023: binds live on the element, so rewind, resume, and
 	/// promotion re-derive them without an engage or exit call).
 	#[must_use]
 	pub fn con_chain(&self, dom: &Dom) -> Vec<(Str, Vec<(Str, omp_con::Value)>)> {

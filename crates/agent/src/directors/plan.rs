@@ -180,7 +180,7 @@ impl Director for Plan {
 	}
 }
 
-/// The engagement layer plan mode installs (ADR 0012/0015): the mode prompt
+/// The engagement layer plan mode installs (ADR 0020/0023): the mode prompt
 /// slot, the `@plan` role route, and the planning tool roster.
 fn plan_binds() -> Vec<(Str, BindValue)> {
 	vec![

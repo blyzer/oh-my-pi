@@ -987,7 +987,7 @@ pub enum SafetyThreshold {
 	BlockMost,
 }
 
-/// Caller-owned forced-call ladder state carried across turns (ADR 0019).
+/// Caller-owned forced-call ladder state carried across turns (ADR 0027).
 ///
 /// The Director states the invariant (`tool_choice` names the tool); inference
 /// chooses the rung from these counters plus the route's catalog facts.

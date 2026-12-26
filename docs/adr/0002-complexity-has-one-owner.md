@@ -3,6 +3,7 @@
 Status: accepted
 Date: 2026-09-02
 Area: foundations
+Formerly: ADR 0002 (renumbered 2026-12-26)
 
 ## Context
 
@@ -13,12 +14,12 @@ journal derivation, every tool invented its own truncation notice, every rendere
 every provider quirk lived in a call-site branch. The evidence is concrete:
 
 - 17 of 78 official pi extension examples hold state; 2 are correct under rewind/resume (Appendix
-  A of the playbook; 0003).
-- One `.includes` scan for image lines cost ~20% of a session's CPU in pi's renderer (0030).
+  A of the playbook; 0005).
+- One `.includes` scan for image lines cost ~20% of a session's CPU in pi's renderer (0044).
 - OpenAI compatibility had grown to ~880 lines of nested provider-name booleans, duplicated across
-  four more files (0017).
+  four more files (0025).
 - Two "workflow" extensions from one author needed a private mutex protocol to coexist; no third
-  party could join it (0015).
+  party could join it (0023).
 
 The misread of "simple good, complex bad": Dijkstra's simplicity is a prerequisite for the
 implementer's reasoning, Brooks's essential complexity cannot be abstracted away, Hickey's
@@ -35,11 +36,11 @@ Applied as a review test:
 
 - If a correctness property (replayability, bounded output, cancellation, sanitized presentation,
   provider compatibility) depends on every extension author remembering to do something, the
-  design is wrong. Make the incorrect state unrepresentable instead (0003, 0008, 0009, 0030).
+  design is wrong. Make the incorrect state unrepresentable instead (0005, 0013, 0014, 0044).
 - A helper that fixes a recurring failure MUST become mandatory in the primitive, not remain an
-  optional utility beside it (0009, 0010).
+  optional utility beside it (0014, 0015).
 - "It's only 30% of the feature" implementations copied into shells, prompts, extensions, and
-  failed tool calls count as the same complexity with no owner. Own it once, deep (0027, 0028).
+  failed tool calls count as the same complexity with no owner. Own it once, deep (0038, 0039).
 - Documentation is NEVER the fix for a distribution of bugs that the API permits.
 
 ## Consequences

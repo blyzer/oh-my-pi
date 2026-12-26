@@ -1,5 +1,5 @@
 //! Ordered tool output frames stream onto the call's `<result>` text (ADR
-//! 0008): a running card reads the accumulated output, the journal never
+//! 0013): a running card reads the accumulated output, the journal never
 //! carries the bytes twice, and replay reproduces the DOM byte for byte.
 
 use std::{sync::Arc, time::Duration};

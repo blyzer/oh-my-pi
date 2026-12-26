@@ -1,4 +1,4 @@
-//! `/plan-review` dialog as an observer-local [`Panel`] (ADR 0005).
+//! `/plan-review` dialog as an observer-local [`Panel`] (ADR 0007).
 //!
 //! The plan is split into sections (preamble + one per ATX heading) and
 //! rendered as one scrollable markdown body; beneath it
@@ -9,7 +9,7 @@
 //! (with undo), and annotates them with feedback that feeds the Refine
 //! branch.
 //!
-//! Execution choices leave as a console line (ADR 0014), refinement recalls
+//! Execution choices leave as a console line (ADR 0022), refinement recalls
 //! the composed feedback, and “Save and quit” opens the native destination
 //! editor with the exact reviewed plan contents.
 

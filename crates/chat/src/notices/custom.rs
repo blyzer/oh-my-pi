@@ -1,7 +1,7 @@
 //! Extension and hook messages: `<notice kind=custom|hook name=<type>>`
 //! elements that the kernel journals into a `<turn>` (`EnvEvent::Notice`), so
 //! they replay on resume, vanish on rewind, and reach every peer actor (ADR
-//! 0005).
+//! 0007).
 
 use omp_core::{Str, sf};
 use omp_dom::{Node, PropId, PropKey, Value};

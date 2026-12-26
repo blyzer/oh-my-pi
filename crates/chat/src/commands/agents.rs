@@ -1,6 +1,6 @@
 //! Agent slash commands:
 //! `/agents` opens the definitions browser, `/hub` the live supervisor, and
-//! `transcript <id>` — the console line the hub runs on Enter (ADR 0014) —
+//! `transcript <id>` — the console line the hub runs on Enter (ADR 0022) —
 //! stacks the transcript viewer for one child over the hub.
 
 use omp_con::{ConError, ConResult, Ctx};

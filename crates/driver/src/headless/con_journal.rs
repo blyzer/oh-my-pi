@@ -1,5 +1,5 @@
 //! Bridge between the process console and the journal-backed `<meta><con>`
-//! component (ADR 0012 `SESSION` flag, ADR 0003 one session tree).
+//! component (ADR 0020 `SESSION` flag, ADR 0005 one session tree).
 //!
 //! Composition hydrates the console's session layer from the opened
 //! journal, then every committed `SESSION` write the console publishes is
@@ -39,7 +39,7 @@ impl ConJournal {
 	///
 	/// A journaled name this build no longer registers is skipped with a
 	/// warning rather than aborting composition: cfg and journal data from
-	/// older builds is user data (ADR 0013).
+	/// older builds is user data (ADR 0021).
 	pub fn attach(ctx: Arc<Ctx>, dom: &Dom) -> Self {
 		hydrate(&ctx, dom);
 		let writes = ctx.subscribe_session_writes();
@@ -183,7 +183,7 @@ mod tests {
 		}
 	}
 
-	/// ADR 0012 `SESSION`: a value set on the console is journaled, survives
+	/// ADR 0020 `SESSION`: a value set on the console is journaled, survives
 	/// a reopen into a fresh console, and never touches the archive layer.
 	#[test]
 	fn session_writes_round_trip_through_the_journal() {
@@ -224,7 +224,7 @@ mod tests {
 		assert!(rejournal.pending_ops(reopened.dom(), cause).is_empty());
 	}
 
-	/// ADR 0004: rewinding past the write re-derives the console from the
+	/// ADR 0006: rewinding past the write re-derives the console from the
 	/// live chain, so the value falls off with the branch.
 	#[test]
 	fn resync_after_rewind_drops_values_that_left_the_live_chain() {

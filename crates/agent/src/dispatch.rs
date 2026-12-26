@@ -1,12 +1,12 @@
 //! Whole-lifetime tool dispatch and central execution policy.
 //!
-//! A call is *prepared* the moment the provider names it (ADR 0008: the
+//! A call is *prepared* the moment the provider names it (ADR 0013: the
 //! executor consumes argument streaming live), *committed* when its canonical
 //! arguments settle, and *driven* by one multiplexed loop that journals every
 //! event of every call in a batch. Independent read-only calls run
 //! concurrently; a mutating call is exclusive within its batch. Every call
 //! settles through exactly one path: a typed terminal, a harness abort, or
-//! detachment into the job primitive (ADR 0010) when it outlives the central
+//! detachment into the job primitive (ADR 0015) when it outlives the central
 //! blocking limit.
 
 use std::{
@@ -94,7 +94,7 @@ pub struct DispatchPolicy {
 	/// Maximum time a call may block the turn.
 	pub blocking_limit:            Duration,
 	/// Bounded wait after a stop request before a call that has not settled
-	/// is forcibly terminated and journaled as effects-unknown (ADR 0011).
+	/// is forcibly terminated and journaled as effects-unknown (ADR 0016).
 	/// Execution units apply their own courtesy grace inside this bound.
 	pub interrupt_grace:           Duration,
 	/// Content-addressed store for complete spilled output.
@@ -231,7 +231,7 @@ pub struct ExternalDispatchRequest {
 	/// Caller-selected output projection policy. The environment still enforces
 	/// its fixed security ceiling.
 	pub output_request: OutputRequest,
-	/// Turn/session cancellation the executor must honor (ADR 0011): once
+	/// Turn/session cancellation the executor must honor (ADR 0016): once
 	/// cancelled, the invocation is interrupted and settles aborted.
 	pub cancellation:   CancellationToken,
 }
@@ -805,8 +805,8 @@ pub trait SessionTool: Send + Sync {
 	}
 }
 
-/// Live ordered output of one dispatched call (ADR 0008 tool output
-/// streaming), bounded on the host side (ADR 0009).
+/// Live ordered output of one dispatched call (ADR 0013 tool output
+/// streaming), bounded on the host side (ADR 0014).
 ///
 /// A tool update carrying `sequence` and `data` is an ordered output frame
 /// (`omp_tools::shell::Update`, eval process frames). The dispatcher binds a
@@ -1208,7 +1208,7 @@ impl PreparedCall {
 	}
 
 	/// Feeds one streamed argument fragment to the executor as it arrives
-	/// (ADR 0008: preview work happens once, while arguments stream).
+	/// (ADR 0013: preview work happens once, while arguments stream).
 	pub fn arg_delta(&self, fragment: &str) {
 		if let Unit::Native { feed } = &self.unit {
 			// A closed feed means the unit already ended (e.g. it rejected the
@@ -1484,7 +1484,7 @@ impl Dispatcher {
 	/// journaled meanwhile skips every call that has not started; a call
 	/// outliving the blocking limit detaches into the job primitive; a stop
 	/// request follows the cooperative → grace →
-	/// forced ladder (ADR 0011). Reports are returned in batch order.
+	/// forced ladder (ADR 0016). Reports are returned in batch order.
 	pub async fn drive(
 		&self,
 		session: &mut Session,
@@ -1993,7 +1993,7 @@ impl Dispatcher {
 		}
 	}
 
-	/// Runs a session-owned tool inline under the ADR 0011 ladder: a stop
+	/// Runs a session-owned tool inline under the ADR 0016 ladder: a stop
 	/// request is followed by the interrupt grace, after which the future is
 	/// dropped and the call journaled as effects-unknown.
 	async fn run_session_tool(
@@ -2887,7 +2887,7 @@ impl Committer {
 		// The raw outcome is published on the element and travels in every
 		// snapshot and patch: bound it under the same policy as the prompt
 		// projection so an actor never receives an unbounded payload (ADR
-		// 0009). `notrunc` selects the larger fixed security ceiling; it never
+		// 0014). `notrunc` selects the larger fixed security ceiling; it never
 		// disables host memory bounds. A `tool_result` hook may demand the spill
 		// regardless.
 		let inline_limit = if call.options.notrunc {

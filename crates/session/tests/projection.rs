@@ -844,7 +844,7 @@ fn projected_results_and_reserved_ready_updates_preflight_before_journaling() {
 	assert_eq!(session.dom().snapshot().as_bytes(), before_dom.as_bytes());
 }
 
-/// ADR 0008: the settled element carries the tool's durable truth. The
+/// ADR 0013: the settled element carries the tool's durable truth. The
 /// journaled `CallOutcome` envelope lands on `<result outcome>` (or `<diag
 /// fault>`), while `data` stays the model-facing prompt parts, and both
 /// survive a reopen.

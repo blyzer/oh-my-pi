@@ -1,6 +1,6 @@
 //! Agent transcript feed behind the hub's transcript viewer (`Enter` on a
 //! `/hub` row): a live child's snapshot plus its patch stream, or a parked
-//! child's journal-derived snapshot (ADR 0005: the actor never reads a
+//! child's journal-derived snapshot (ADR 0007: the actor never reads a
 //! journal; the app does it on the controller side).
 
 use std::{path::PathBuf, time::Duration};

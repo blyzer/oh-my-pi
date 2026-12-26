@@ -4,7 +4,7 @@
 //! Sessions come from the durable journal directory through
 //! [`omp_driver::sessions::SessionIndex`]; pins live beside them in
 //! `session-pins.json`. Agent definitions are the `<agent>.cfg` class files
-//! the spawner executes (ADR 0013): every `.cfg` under `<project>/.omp`
+//! the spawner executes (ADR 0021): every `.cfg` under `<project>/.omp`
 //! other than `config.cfg`/`subagent.cfg`, plus the bundled `task` default
 //! class. Enablement is `sv_task_disabled_agents`, set live on the process
 //! console (children seed from it at spawn) and persisted through the

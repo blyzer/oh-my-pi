@@ -1,9 +1,9 @@
-//! `/resume` session picker as an observer-local [`Panel`] (ADR 0005).
+//! `/resume` session picker as an observer-local [`Panel`] (ADR 0007).
 //!
 //! The picker opens on the project session index, then asks the controller
 //! for project/global replacements when Tab toggles scope. It keeps only the
 //! detached rows and sends every effect outward on the command stream (ADR
-//! 0005/0014): typed index requests plus `resume`, `session_rename`, and
+//! 0007/0022): typed index requests plus `resume`, `session_rename`, and
 //! `session_delete` console lines.
 //!
 //! The picker stacks a search input over a multi-line session list; here the

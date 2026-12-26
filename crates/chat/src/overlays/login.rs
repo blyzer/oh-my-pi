@@ -2,11 +2,11 @@
 //! and the provider picker behind `/login`, `/setup`, `/providers`, and
 //! `/logout` without a provider.
 //!
-//! Every panel is observer-local (ADR 0005): the login dialog only relays
+//! Every panel is observer-local (ADR 0007): the login dialog only relays
 //! [`LoginFlow`] channel traffic, the logout selector posts a typed mutation
 //! to the controller, and a chosen provider becomes a console line
 //! (`login <id>`) so the dialog opens through the one command stream
-//! (ADR 0014).
+//! (ADR 0022).
 
 use std::time::Duration;
 

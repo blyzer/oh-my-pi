@@ -647,7 +647,7 @@ mod tests {
 		assert_eq!(schema["properties"]["timeout"]["minimum"], 5);
 		assert_eq!(schema["properties"]["timeout"]["maximum"], 300);
 		// The contract includes the fields above but has no `notrunc` parameter.
-		// `notrunc` is injected by omp-tool under ADR 0009, so this LSP
+		// `notrunc` is injected by omp-tool under ADR 0014, so this LSP
 		// conformance test verifies its protocol shape without duplicating the
 		// central owner's presentation prose.
 		assert_eq!(schema["properties"]["notrunc"]["type"], "boolean");

@@ -149,7 +149,7 @@ impl Director for ForceTool {
 			return;
 		}
 		// This is semantic intent only. Inference owns the soft/native/costly
-		// translation and receipts each rung (ADRs 0016 and 0019).
+		// translation and receipts each rung (ADRs 0024 and 0027).
 		req.tool_choice = Setting::Require(ToolChoice::Named(self.name.clone()));
 		req.forced_call = Some(ForcedCall {
 			non_compliant_turns: u8::try_from(self.attempts).unwrap_or(u8::MAX),

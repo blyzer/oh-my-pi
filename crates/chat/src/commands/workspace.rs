@@ -3,7 +3,7 @@
 //!
 //! The TS implementation keeps additional workspace directories on the session
 //! manager; here they are the `SESSION` convar [`SV_WORKSPACE_DIRS`] (ADR
-//! 0012), so they journal into `<meta><con>`, survive `-c` resume, fall off on
+//! 0020), so they journal into `<meta><con>`, survive `-c` resume, fall off on
 //! rewind, and seed spawned children. `/move` and `/wt` relocate the journal
 //! and the process working directory through the controller
 //! ([`HostCommand::Move`](crate::HostCommand::Move)); the worktree itself

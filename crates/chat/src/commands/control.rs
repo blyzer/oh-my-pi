@@ -5,7 +5,7 @@
 //!
 //! The model commands reuse the host's picker and roster
 //! ([`HostAction::ModelSelect`], [`HostAction::ModelSet`]); `/fast` flips
-//! the `ai_fastmode` convar (ADR 0012: the convar *is* the setting);
+//! the `ai_fastmode` convar (ADR 0020: the convar *is* the setting);
 //! `/clear` asks the controller for a context reset; `/restart` marks the
 //! process for re-exec and leaves through the same exit path as `/quit`;
 //! `/dump` copies the transcript and writes the request sidecar through the

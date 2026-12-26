@@ -1,4 +1,4 @@
-//! ADR 0013 child seeding and cfg-order regression.
+//! ADR 0021 child seeding and cfg-order regression.
 
 use std::fs;
 

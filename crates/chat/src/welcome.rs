@@ -4,7 +4,7 @@
 //! The mark plays a 3000ms gradient intro on the block's paint clock
 //! (`welcome.ts` `playIntro` / `introLogoFrame`) through
 //! [`Brand`]; the host keeps the block mutable until the intro settles
-//! (ADR 0034) and remounts it on the resting frame.
+//! (ADR 0048) and remounts it on the resting frame.
 
 use std::{
 	sync::LazyLock,
@@ -193,7 +193,7 @@ pub struct Welcome {
 	new_tag:  bool,
 	facts:    WelcomeFacts,
 	brand:    Brand,
-	/// Wrapped tip lines for the last box width (ADR 0030: the cache owns
+	/// Wrapped tip lines for the last box width (ADR 0044: the cache owns
 	/// the memory; the intro repaints every frame at one width).
 	tip_wrap: TipWrap,
 }

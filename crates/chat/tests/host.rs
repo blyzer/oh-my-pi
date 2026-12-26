@@ -1077,7 +1077,7 @@ fn retry_loader_appears_on_inference_retry_and_clears_on_the_next_inference_star
 	assert!(row.contains("Retrying (1/3) in 2.0s…"), "{row}");
 	assert!(row.contains("(esc to cancel)"), "{row}");
 	// The native window paints the same status row above its editor band
-	// (ADR 0005 peer views) and repaints it on the clock alone: the
+	// (ADR 0007 peer views) and repaints it on the clock alone: the
 	// loader's spinner phase turns over well inside a quarter second.
 	assert!(text_of(host.frame()).contains("Retrying (1/3) in"), "{}", text_of(host.frame()));
 	std::thread::sleep(std::time::Duration::from_millis(250));

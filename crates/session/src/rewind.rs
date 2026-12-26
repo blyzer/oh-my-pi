@@ -20,7 +20,7 @@ pub struct LifecycleWork {
 ///
 /// Lifecycle-bearing elements are `<subagent>` and `<job>` members of the job
 /// primitive plus every tool-call element still in `arguments` or `running`
-/// status (ADR 0004: a disappeared tool call is termination work too).
+/// status (ADR 0006: a disappeared tool call is termination work too).
 ///
 /// Reminting a handle during re-derivation does not terminate and respawn the
 /// underlying job or subagent. Such nodes appear in [`LifecycleWork::retained`]

@@ -4,7 +4,7 @@
 //! focused, lists matching child directories, accepts the highlighted path
 //! with Tab or Enter, and sends the chosen path back through the console
 //! command stream. Filesystem mutation remains in the application controller
-//! (ADR 0005).
+//! (ADR 0007).
 
 use std::path::{Path, PathBuf};
 

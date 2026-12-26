@@ -1,6 +1,6 @@
 //! Launch facts for the chat welcome box: the project's recent sessions and
 //! its language-server roster. Both are observer-local projections computed
-//! once at boot (ADR 0005); nothing here is journaled.
+//! once at boot (ADR 0007); nothing here is journaled.
 
 use std::{
 	env,

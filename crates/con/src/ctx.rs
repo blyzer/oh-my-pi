@@ -591,7 +591,7 @@ impl Ctx {
 
 	/// Subscribes to committed session-layer writes of `SESSION`-flagged
 	/// variables — the stream a session controller journals as
-	/// `<meta><con>` patches (ADR 0012: replay-honest values).
+	/// `<meta><con>` patches (ADR 0020: replay-honest values).
 	///
 	/// Each item is `(name, value committed to the session layer)`; a reset
 	/// to default delivers the default value. Engagement layers (Director
@@ -836,7 +836,7 @@ impl Ctx {
 	/// Replaces the whole engagement stack with `chain` (outermost first),
 	/// the projection of the live `<meta><directors>` chain: engage installs
 	/// nothing and exit restores nothing — values derive from the stack
-	/// (ADR 0015). Layers already present with the same owner and binds are
+	/// (ADR 0023). Layers already present with the same owner and binds are
 	/// kept, so a no-op derivation touches no variable.
 	///
 	/// A bind naming an unregistered variable or carrying the wrong type
@@ -929,7 +929,7 @@ impl Ctx {
 
 	/// Captures the effective value of every variable that diverges from its
 	/// default — the parent's live picture a spawned child starts from (ADR
-	/// 0013: inheritance is not a flag; every convar seeds the child).
+	/// 0021: inheritance is not a flag; every convar seeds the child).
 	///
 	/// Values at their default are omitted so the child's own defaults (and
 	/// its `subagent.cfg`/class cfg) govern them without a redundant write.
@@ -1172,7 +1172,7 @@ impl Ctx {
 	}
 
 	/// Runs the spawn-time cfgs only — `subagent.cfg`, then `<agent>.cfg` —
-	/// on a child already seeded from its parent (ADR 0013 order). The main
+	/// on a child already seeded from its parent (ADR 0021 order). The main
 	/// session's `config.cfg` is not re-read.
 	pub fn exec_spawn_configs(&self, loader: &dyn CfgLoader, agent: &str) -> ConResult<ExecOutcome> {
 		let mut total = ExecOutcome::default();

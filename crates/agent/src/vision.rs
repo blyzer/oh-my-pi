@@ -3,7 +3,7 @@
 //! follows the route's image capability; `off` always replaces images by a
 //! text placeholder; `on` always sends them. Read from the session tree's
 //! `<con>` component so replay and resume see the same request the live
-//! turn built (ADR 0012 replay honesty).
+//! turn built (ADR 0020 replay honesty).
 
 use std::sync::Arc;
 

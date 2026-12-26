@@ -5,7 +5,7 @@
 //! id with the environment's [`AskRoute`], opens an [`AskDialog`] /
 //! [`InputDialog`] through the actor's console mailbox, and the host's
 //! `HostCommand::AskAnswer` for that id settles the extension's request
-//! exactly like a tool's `ask` (ADR 0005: the actor answers ids, it never
+//! exactly like a tool's `ask` (ADR 0007: the actor answers ids, it never
 //! owns the request). Facts that only the actor knows (viewport, charset,
 //! appearance) are read through a `PanelCall` round-trip.
 

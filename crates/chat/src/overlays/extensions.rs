@@ -4,7 +4,7 @@
 //! the bottom. Rows come from [`Services::extensions`]; Space asks the
 //! controller to flip the persisted switch (`HostCommand::Service` with
 //! [`Mutation::SetExtensionEnabled`]) and the row changes only once the
-//! outcome comes back through [`Panel::notify`] (ADR 0005).
+//! outcome comes back through [`Panel::notify`] (ADR 0007).
 
 use std::{sync::Arc, time::Duration};
 

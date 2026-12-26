@@ -1,6 +1,6 @@
 //! Application-supplied data feeds for dashboards and account commands.
 //!
-//! The chat actor is a projection over the session DOM (ADR 0005): facts
+//! The chat actor is a projection over the session DOM (ADR 0007): facts
 //! that live outside the journal — provider quotas, the kernel's tool
 //! roster, extension and MCP status, stored OAuth accounts, on-disk
 //! sessions, marketplace plugins — reach panels only through this seam.
@@ -882,7 +882,7 @@ pub struct UrlCompletion {
 
 /// A live or parked agent's transcript as the controller hands it to the
 /// hub viewer: a detached snapshot plus, for a running kernel, the ordered
-/// event stream following it (ADR 0005: the actor never reads a journal).
+/// event stream following it (ADR 0007: the actor never reads a journal).
 pub struct AgentView {
 	/// Detached DOM snapshot of the child session.
 	pub snapshot: omp_dom::Snapshot,
@@ -985,7 +985,7 @@ pub enum DebugOutput {
 
 /// One application-state mutation a dashboard asks the controller for
 /// (`HostCommand::Service`). Panels never call the mutating owner directly
-/// (ADR 0005; ADR 0014: one control stream).
+/// (ADR 0007; ADR 0022: one control stream).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Mutation {
 	/// Enable or disable one extension by id.

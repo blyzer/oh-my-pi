@@ -42,7 +42,7 @@ omp_con::var! {
 	};
 	/// Selected model reasoning level (`off`, `minimal`, `low`, `medium`,
 	/// `high`, `xhigh`, `max`). Routes that cannot honor a level clamp it
-	/// (ADR 0017).
+	/// (ADR 0025).
 	pub static AI_THINKING = ai_thinking: Str {
 		default: Str::new_static("high"),
 		suggest: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -72,7 +72,7 @@ omp_con::var! {
 	/// Mode prompt rendered into the system prompt while engaged: names
 	/// `prompts/modes/<name>.md` (`plan`, `vibe`, `autoresearch`); empty
 	/// renders none. Bound by Directors, so the value derives from the live
-	/// `<meta><directors>` stack (ADR 0015).
+	/// `<meta><directors>` stack (ADR 0023).
 	pub static AI_PROMPT_MODE = ai_prompt_mode: Str {
 		default: Str::new_static(""),
 		suggest: ["plan", "vibe", "autoresearch"],

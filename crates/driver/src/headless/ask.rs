@@ -4,7 +4,7 @@
 //! The pending dialog is not stored here: the tool's own `<ask status=
 //! running>` element (its `<input>` carries the questions) is the fact the
 //! host projects the dialog from, and the answers become the tool's result
-//! through the ordinary dispatch path (ADR 0008). This route only pairs a
+//! through the ordinary dispatch path (ADR 0013). This route only pairs a
 //! waiting invocation with the reply the host sends for its call id — the
 //! same runtime index shape as [`omp_agent::ApprovalRoute`].
 

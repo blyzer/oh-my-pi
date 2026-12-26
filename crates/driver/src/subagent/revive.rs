@@ -2,8 +2,8 @@
 //!
 //! A parked agent comes back over its own session file and accepts prompts
 //! again. The child's journal is reopened and its kernel composed exactly as
-//! at spawn (ADR 0013 cfg
-//! order, ADR 0007 isolation); one loop then drives it: while idle every
+//! at spawn (ADR 0021 cfg
+//! order, ADR 0012 isolation); one loop then drives it: while idle every
 //! `Up::Steer`/`Up::Peer` becomes the next turn, `Up::Subscribe` is
 //! answered from the child session, and after `sv_task_agent_idle_ttl`
 //! without work the loop parks. The parent journal stays the only durable
@@ -257,7 +257,7 @@ async fn run_live(
 	first: Option<Str>,
 	cancel: CancellationToken,
 ) -> Result<(LiveRun, Option<omp_tools::task::WorkspaceOutcome>), SpawnError> {
-	// Every composed child receives mutation-capable tools (ADR 0007).
+	// Every composed child receives mutation-capable tools (ADR 0012).
 	let isolation = create_isolation(&child.env, &child.id).await?;
 	let run = drive(&child, &isolation.root, first, cancel).await;
 	child.sessions.remove(&SessionId::new(child.id.clone()));

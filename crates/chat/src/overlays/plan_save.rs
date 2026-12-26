@@ -3,7 +3,7 @@
 //! The editor is observer-local: it retains the user's text and caret, offers
 //! filesystem path completions, and emits one typed controller command only
 //! after confirmation. The application owns the atomic write and session
-//! transition (ADR 0005).
+//! transition (ADR 0007).
 
 use std::path::PathBuf;
 

@@ -6,7 +6,7 @@
 //! text, so the emoji never flashes inside the reply.
 //!
 //! Reactions are derived from the journaled assistant text, never stored, so
-//! a rebuilt transcript reproduces them exactly (ADR 0005).
+//! a rebuilt transcript reproduces them exactly (ADR 0007).
 
 use std::sync::LazyLock;
 

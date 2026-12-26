@@ -30,7 +30,7 @@ pub trait LiveComponent: Send + Sync {
 	fn id(&self) -> &str;
 	/// Returns whether this reducer consumes `kind`.
 	fn interested(&self, kind: &Kind) -> bool;
-	/// Produces ordinary ADR 0003 DOM operations.
+	/// Produces ordinary ADR 0005 DOM operations.
 	fn reduce(&self, entry: &Entry, dom: &Dom) -> Result<Vec<Op>, LiveComponentError>;
 }
 

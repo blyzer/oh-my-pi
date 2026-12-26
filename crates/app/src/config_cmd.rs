@@ -463,7 +463,7 @@ fn value_at<'a>(document: &'a toml::Table, path: &str) -> Option<&'a toml::Value
 }
 
 /// Migrates legacy TOML settings and keybindings to the archived command
-/// stream, scope for scope (ADR 0012): the user `config.toml` (plus
+/// stream, scope for scope (ADR 0020): the user `config.toml` (plus
 /// `OMP_CONFIG_FILES` overlays) and legacy keybindings become the user
 /// `config.cfg`; `<project>/.omp/config.toml` becomes
 /// `<project>/.omp/config.cfg`, never a global setting. A legacy data-root

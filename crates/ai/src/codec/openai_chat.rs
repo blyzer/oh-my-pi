@@ -341,7 +341,7 @@ impl OpenAiChatProfile {
 				ToolStrictMode::None => ToolStrictWire::Unsupported,
 			};
 		}
-		// ADR 0017: unknown is not support. Only an affirmative compiled
+		// ADR 0025: unknown is not support. Only an affirmative compiled
 		// capability may put the strict field on the wire.
 		if !matches!(policy.tool.supports_strict_mode, Some(true)) {
 			self.tool_strict = ToolStrictWire::Unsupported;

@@ -346,7 +346,7 @@ fn render_settled(view: &CardView<'_>, expanded: bool, ui: &UiContext) -> Compon
 }
 
 /// `Payload::Started`: every child was admitted as a detached runtime job
-/// (ADR 0010) and settles later through `<meta><jobs>`. Such rows stay
+/// (ADR 0015) and settles later through `<meta><jobs>`. Such rows stay
 /// static — with the same dot finished rows use, the id, the agent badge,
 /// and the job state —
 /// never an error panel: the spawn itself succeeded.

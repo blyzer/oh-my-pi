@@ -18,7 +18,7 @@ const MARK: [&str; 5] =
 	["████████████", "   ██  ██   ", "   ██  ██   ", "   ▒▒  ██   ", "       ██   "];
 /// The same mark for a terminal that cannot show block elements
 /// ([`Charset::Ascii`]): `#` for the full cell and `:` for the shaded cell.
-/// Glyph presentation resolves through the charset (ADR 0032), never by
+/// Glyph presentation resolves through the charset (ADR 0046), never by
 /// hand-emitting block characters.
 const MARK_ASCII: [&str; 5] =
 	["############", "   ##  ##   ", "   ##  ##   ", "   ::  ##   ", "       ##   "];

@@ -1104,7 +1104,7 @@ impl<C: Inference> Kernel<C> {
 		self.finish_turn(session, turn, &submission_id, result)
 	}
 
-	/// Records an interrupted turn in the tree (ADR 0004: lifecycle derives
+	/// Records an interrupted turn in the tree (ADR 0006: lifecycle derives
 	/// from the tree): an open assistant closes with `cancelled` and the turn
 	/// ends with `<notice kind=warn>`, never a receipt or a false completion.
 	fn journal_turn_interrupt(&mut self, session: &mut Session, turn: Handle) {
@@ -3059,7 +3059,7 @@ impl<C: Inference> Kernel<C> {
 
 	/// Drains every queued mailbox message at a safe point. A rewind that
 	/// lands here applies its lifecycle work (removed subagents and jobs are
-	/// terminated, ADR 0004) and cancels the turn like every other drain.
+	/// terminated, ADR 0006) and cancels the turn like every other drain.
 	async fn drain_mailbox(
 		&self,
 		session: &mut Session,

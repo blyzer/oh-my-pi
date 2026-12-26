@@ -32,7 +32,7 @@ pub enum StreamOp {
 
 /// One atomic session-tree operation.
 ///
-/// The wire representation is one of the four closed ADR 0003 arrays.
+/// The wire representation is one of the four closed ADR 0005 arrays.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
 	/// Insert a newly minted node under `parent` after an optional sibling.
@@ -112,7 +112,7 @@ impl<'de> Visitor<'de> for OpVisitor {
 	type Value = Op;
 
 	fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str("an ADR 0003 DOM operation array")
+		formatter.write_str("an ADR 0005 DOM operation array")
 	}
 
 	fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>

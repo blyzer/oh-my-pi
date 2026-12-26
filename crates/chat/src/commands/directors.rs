@@ -1,4 +1,4 @@
-//! Director-shaped mode commands: each engages or exits one ADR 0015 Director
+//! Director-shaped mode commands: each engages or exits one ADR 0023 Director
 //! frame under `<meta><directors>` through the controller.
 
 use omp_con::ConError;

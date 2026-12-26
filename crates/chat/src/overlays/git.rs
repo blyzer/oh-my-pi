@@ -3,10 +3,10 @@
 //! A split diff viewer with staging, a tree/flat sidebar, and a commit
 //! composer. Repository reads use [`omp_vcs`] from the actor thread, while
 //! every mutation is emitted as a typed [`HostCommand::Git`] for the
-//! controller (ADR 0005). The panel re-reads status only after an outcome or
+//! controller (ADR 0007). The panel re-reads status only after an outcome or
 //! when the index, `HEAD`, or viewed file changes on disk.
 //!
-//! Deviations from the TS implementation, by ADR 0032 (the renderer owns
+//! Deviations from the TS implementation, by ADR 0046 (the renderer owns
 //! presentation policy) and the no-network actor rule: author avatars
 //! (it fetches GitHub avatars over HTTP) and identicons are not painted; AI
 //! staging and

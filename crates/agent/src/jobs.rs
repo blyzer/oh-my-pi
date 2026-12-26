@@ -172,7 +172,7 @@ pub struct JobBoard {
 	factories:      Mutex<FastHashMap<Str, std::sync::Arc<JobFactory>>>,
 	hooks:          Mutex<Option<crate::LifecycleHooks>>,
 	/// Largest settlement output published inline on a job element; larger
-	/// outputs are spilled to the session blob store (ADR 0009: the DOM and
+	/// outputs are spilled to the session blob store (ADR 0014: the DOM and
 	/// every patch it emits stay bounded, the full result lives in the CAS).
 	output_bound:   AtomicUsize,
 	/// Dispatcher spill namespace. A detached artifact is copied into the

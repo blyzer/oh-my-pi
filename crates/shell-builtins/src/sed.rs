@@ -2878,7 +2878,7 @@ pub mod compiler {
 			assert!(err.to_string().contains(ERR_SANDBOX));
 		}
 
-		/// ADR 0028: the `e` flag would exec a host shell, so it is rejected in
+		/// ADR 0039: the `e` flag would exec a host shell, so it is rejected in
 		/// every mode, not only under `--posix`/`--sandbox`.
 		#[test]
 		fn test_compile_subst_flag_e_is_rejected_in_every_mode() {

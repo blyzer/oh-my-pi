@@ -119,7 +119,7 @@ pub fn process_ctx(project_root: &Path) -> Result<omp_con::Ctx> {
 /// The [`omp_driver::cfg::CfgFiles`] resolver stays installed as the
 /// context's loader and saver, so `exec <profile>` and `writecfg` (model
 /// picker, `/settings`, `omp config set`) work for the whole process life
-/// (ADR 0014), reading `<user>/<name>.cfg` plus the `<project>/.omp`
+/// (ADR 0022), reading `<user>/<name>.cfg` plus the `<project>/.omp`
 /// overlay and writing the user file atomically.
 pub fn process_ctx_with(project_root: &Path, builder: omp_con::CtxBuilder) -> Result<omp_con::Ctx> {
 	let files = omp_driver::cfg::CfgFiles::new(Some(project_root)).into_diagnostic()?;

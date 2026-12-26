@@ -55,7 +55,7 @@ impl Director for Vibe {
 }
 
 /// The engagement layer vibe mode installs: the mode prompt slot and the
-/// coordinator roster (ADR 0012/0015).
+/// coordinator roster (ADR 0020/0023).
 fn vibe_binds() -> Vec<(Str, BindValue)> {
 	vec![
 		(Str::new_static("ai_prompt_mode"), BindValue::Str(Str::new_static("vibe"))),

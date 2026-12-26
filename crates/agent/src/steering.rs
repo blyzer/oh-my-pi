@@ -190,7 +190,7 @@ pub enum Up {
 	},
 	/// Requests a live `(Snapshot, Receiver<Event>)` pair over the session the
 	/// kernel is driving (an actor rendering a child session never reads its
-	/// `.oms`, ADR 0005). Dropped silently when the requester is gone.
+	/// `.oms`, ADR 0007). Dropped silently when the requester is gone.
 	Subscribe(flume::Sender<DomSubscription>),
 }
 

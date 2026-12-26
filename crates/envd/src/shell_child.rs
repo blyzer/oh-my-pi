@@ -2,7 +2,7 @@
 //! in-process shell interpreter.
 //!
 //! Detached named processes (`hub start`, background jobs that outlive the
-//! session) cannot share the session shell, but ADR 0028 forbids handing their
+//! session) cannot share the session shell, but ADR 0039 forbids handing their
 //! script to `/bin/sh`.  The environment host re-enters `omp` with
 //! [`SHELL_CHILD_ARG`] and the script text; this entry builds the same
 //! interpreter production sessions use (default, utility, and process

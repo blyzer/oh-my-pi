@@ -2,7 +2,7 @@
 //!
 //! The session facts stay a projection of the detached DOM replica; this
 //! module owns only the observer-local viewport, focus, and input behavior
-//! (ADR 0005).
+//! (ADR 0007).
 
 use omp_core::Str;
 use omp_tui::{Frame, Key, MouseReport, Size, Ui, UiContext, UiEvent, dom};

@@ -151,7 +151,7 @@ impl ShellExecHost {
 	}
 }
 impl ShellExecHost {
-	/// The only shell profile is the embedded in-process interpreter (ADR 0028);
+	/// The only shell profile is the embedded in-process interpreter (ADR 0039);
 	/// the profile input carries just the configured command prefix.
 	fn shell_profile(&self) -> ShellProfileInput {
 		ShellProfileInput {

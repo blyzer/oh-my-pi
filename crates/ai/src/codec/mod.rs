@@ -189,7 +189,7 @@ pub struct EncodedRequest {
 	/// Enforced byte limits.
 	pub bounds:             SizeBounds,
 	pub(crate) sealed_body: Option<SealedBodyTemplate>,
-	/// Encode-time degradations (ADR 0021 §3) the route encoder receipts
+	/// Encode-time degradations (ADR 0029 §3) the route encoder receipts
 	/// before transport; never a silent change.
 	pub adjustments:        Vec<Adjustment>,
 }

@@ -1,9 +1,9 @@
-//! `ask@2` dialog as an observer-local [`Panel`] (ADR 0005).
+//! `ask@2` dialog as an observer-local [`Panel`] (ADR 0007).
 //!
 //! The dialog is projected from the tool's own `<ask status=running>`
 //! element — its `<input>` carries the questions — and closes when that
 //! element settles; nothing about the dialog enters the DOM. Answers go back
-//! through [`PanelEvent::Ask`] and become the call's result (ADR 0008).
+//! through [`PanelEvent::Ask`] and become the call's result (ADR 0013).
 //!
 //! Shape: one tab per question plus a `Submit` tab when there is more
 //! than one question or any multi-select; a radio/checkbox list per

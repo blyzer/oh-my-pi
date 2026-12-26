@@ -1,7 +1,7 @@
 """DOM patch values for journal-derived extension Components.
 
 This module performs no I/O and exposes no extension-owned journal vocabulary.
-Component callbacks return ordinary ADR 0003 operations; the host commits them
+Component callbacks return ordinary ADR 0005 operations; the host commits them
 as one ``patch@1`` entry before applying them to the session DOM.
 """
 

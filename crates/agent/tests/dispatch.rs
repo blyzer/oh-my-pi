@@ -874,7 +874,7 @@ async fn interrupt_kills_a_running_shell_tool_and_settles_aborted() {
 	assert_journal_cause(&session, entry);
 
 	// A unit that ignores the stop request is forced closed after the bounded
-	// grace and recorded as uncertainty, never left hanging (ADR 0011).
+	// grace and recorded as uncertainty, never left hanging (ADR 0016).
 	let started = Arc::new(tokio::sync::Notify::new());
 	let dispatcher = Dispatcher::new(
 		Arc::clone(&tools),

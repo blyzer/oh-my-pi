@@ -1,6 +1,6 @@
 //! Hierarchical cancellation for sessions, turns, and tool executions.
 //!
-//! Every tool scope carries two views of one stop (ADR 0011):
+//! Every tool scope carries two views of one stop (ADR 0016):
 //!
 //! - the *commit* token is what the tool's own atomic mutation observes. For a
 //!   foreground mutation it is session-only: a turn interrupt never tears an

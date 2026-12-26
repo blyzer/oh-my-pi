@@ -3,7 +3,7 @@
 //! `/memory`, `/ssh`, `/browser`, `/computer`, `/vision`, `/prewalk`,
 //! `/extended-context`, `/advisor`, `/collab`, `/join`, `/leave`, `/live`.
 //!
-//! Every command here either flips a convar (ADR 0012: the convar *is* the
+//! Every command here either flips a convar (ADR 0020: the convar *is* the
 //! live setting), asks the application through the [`Services`] seam, opens
 //! an observer-local panel, or sends a typed controller request. `/advisor`
 //! controls the journal-backed advisor Director; `/vision` sets the journaled

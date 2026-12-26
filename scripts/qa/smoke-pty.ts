@@ -6,7 +6,7 @@ import tuiFactory, { type TuiParams } from "../../.omp/tools/tui.ts";
 
 const repo = resolve(import.meta.dir, "../..");
 const fixture = process.cwd();
-// The document authority is one per project root (ADR 0006): every smoke
+// The document authority is one per project root (ADR 0011): every smoke
 // script that uses this fixture must share one data dir, or the daemon left by
 // the previous script blocks attachment. Matches smoke-spine.sh / smoke-tools.sh.
 process.env.OMP_DATA_DIR ??= resolve(fixture, "data");

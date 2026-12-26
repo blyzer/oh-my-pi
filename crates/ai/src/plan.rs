@@ -311,7 +311,7 @@ pub fn forced_call_ladder(
 /// This keeps the forced choice out of the cached prefix.
 /// Anything earlier — a leading system message, or a system message
 /// hoisted into Anthropic's `system` array — rewrites the cached prefix and
-/// re-bills the whole conversation, the very cost ADR 0019 keeps the soft
+/// re-bills the whole conversation, the very cost ADR 0027 keeps the soft
 /// rung free of. Codecs merge the turn into a trailing user message.
 pub fn apply_forced_call_decision(
 	request: &ChatRequest,

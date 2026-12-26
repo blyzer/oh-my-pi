@@ -1,4 +1,4 @@
-//! Retained transcript (ADR 0034) and the observer-local transcript facts
+//! Retained transcript (ADR 0048) and the observer-local transcript facts
 //! that never enter the session DOM.
 //!
 //! [`Projection`] pairs the elastic-slots history ledger with one live
@@ -415,7 +415,7 @@ impl Projection {
 	/// ledger without touching history; blocks may materialize anywhere; a
 	/// live block that moved behind a newer one reopens the live set in the
 	/// new order (`false`). The slot ledger is never replaced: rows already
-	/// retired into native scrollback stay retired (ADR 0034 exactly-once),
+	/// retired into native scrollback stay retired (ADR 0048 exactly-once),
 	/// so a new tail block — a journaled notice, a toggled projection — is
 	/// admitted beside them, never re-emitted with them.
 	pub(crate) fn reconcile(
@@ -495,7 +495,7 @@ impl Projection {
 		twin: RenderedBlock,
 		now: Duration,
 	) {
-		// Rows already in native scrollback are never rewritten (ADR 0034).
+		// Rows already in native scrollback are never rewritten (ADR 0048).
 		if mounted.retired {
 			mounted.view = next.view;
 			return;
@@ -587,7 +587,7 @@ impl Projection {
 	}
 
 	/// Retires the oldest finished blocks into native scrollback until the
-	/// live document fits the terminal (the row-pressure rule of ADR 0034).
+	/// live document fits the terminal (the row-pressure rule of ADR 0048).
 	pub(crate) fn retire_under_pressure(&mut self, chrome_rows: u16, height: u16) {
 		let budget = u32::from(height);
 		let mut live_rows = self.live_rows().saturating_add(u32::from(chrome_rows));
@@ -733,7 +733,7 @@ mod tests {
 		assert!(!projection.blocks[1].retired);
 		assert_eq!(projection.slots.plan().rows().len(), 2);
 
-		// An unfinished frontier block stalls later retirement (ADR 0034).
+		// An unfinished frontier block stalls later retirement (ADR 0048).
 		projection.retire_under_pressure(3, 1);
 		assert!(projection.blocks[1].retired);
 		assert!(!projection.blocks[2].retired);
@@ -1073,7 +1073,7 @@ mod tests {
 		assert_eq!(live.slots.logical_history().count(), 0, "a reorder writes no history");
 	}
 
-	/// ADR 0034 exactly-once: admitting a new tail block (a journaled hook
+	/// ADR 0048 exactly-once: admitting a new tail block (a journaled hook
 	/// notice, a toggled projection) after rows have retired into native
 	/// scrollback must never stage those rows again — the ledger is
 	/// reconciled, not rebuilt.

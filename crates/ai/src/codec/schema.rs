@@ -42,9 +42,9 @@ pub struct SchemaProjection {
 /// Normalizes a schema once for the selected provider dialect and strict
 /// capability.
 ///
-/// Unknown capability is deliberately unsupported (ADR 0017). A strict schema
+/// Unknown capability is deliberately unsupported (ADR 0025). A strict schema
 /// that cannot be represented without changing its accepted values is sent
-/// non-strict with a typed fallback reason (ADR 0021).
+/// non-strict with a typed fallback reason (ADR 0029).
 pub fn normalize_schema(
 	schema: &Value,
 	requested_strict: bool,

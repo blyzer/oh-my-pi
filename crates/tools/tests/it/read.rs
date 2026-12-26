@@ -457,7 +457,7 @@ async fn payload(sources: Sources, blobs: Blobs, raw: &str) -> read::Payload {
 }
 
 /// Asserts that an oversized read returns its complete text with no
-/// read-level truncation notice and no private artifact spill (ADR 0009:
+/// read-level truncation notice and no private artifact spill (ADR 0014:
 /// bounding happens once, in the dispatcher).
 async fn assert_complete_text(sources: Sources, raw: &str, expected: &str) {
 	let blobs = Blobs::default();

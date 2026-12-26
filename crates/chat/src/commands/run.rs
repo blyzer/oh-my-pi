@@ -1,7 +1,7 @@
 //! Host-side application of a posted [`CommandAction`]: guards read the
 //! detached replica, presentation effects (notices, panels, composer
 //! submits) stay observer-local, and everything that mutates the session
-//! goes to the controller as one [`HostCommand`] (ADR 0005).
+//! goes to the controller as one [`HostCommand`] (ADR 0007).
 
 use std::{fmt::Write as _, path::PathBuf, time::Duration};
 

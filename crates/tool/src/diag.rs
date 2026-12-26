@@ -1,4 +1,4 @@
-//! Structured harness notices attached to a tool call (ADR 0008, 0009).
+//! Structured harness notices attached to a tool call (ADR 0013, 0014).
 //!
 //! A [`Diag`] is protocol data on the call element: the fold materializes it
 //! as a `<diag>` child, the model projection renders every diag as one

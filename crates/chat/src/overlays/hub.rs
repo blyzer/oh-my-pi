@@ -1,5 +1,5 @@
 //! `/hub` live supervisor as full-screen observer-local [`Panel`]s
-//! (ADR 0005).
+//! (ADR 0007).
 //!
 //! Live agents are the `<meta><jobs>` children of the session replica
 //! (`<subagent>` rows and detached `<job>` rows), refreshed after every DOM
@@ -7,11 +7,11 @@
 //! or `By parent` tree over the `owner` link) beside an inspector, and the
 //! `2 Activity` feed derived from the same rows — and asks for every effect
 //! through a [`PanelEvent`]: Enter runs the `transcript <id>` console line
-//! (ADR 0014), which stacks a [`TranscriptViewer`] over the hub.
+//! (ADR 0022), which stacks a [`TranscriptViewer`] over the hub.
 //!
 //! The viewer renders a controller-provided detached snapshot and applies
 //! the ordered DOM patch stream that follows it. It never opens or polls the
-//! child's journal (ADR 0005).
+//! child's journal (ADR 0007).
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 

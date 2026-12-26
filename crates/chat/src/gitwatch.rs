@@ -2,7 +2,7 @@
 //! whether the worktree is dirty, kept live by watching the repository's head
 //! marker with a stat-poll safety net.
 //!
-//! Nothing here is journaled (ADR 0005): the watcher is a projection input of
+//! Nothing here is journaled (ADR 0007): the watcher is a projection input of
 //! one observer, exactly like the terminal size.
 
 use std::{

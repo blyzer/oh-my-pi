@@ -258,7 +258,7 @@ impl ProductionInference {
 	}
 
 	/// Applies the control plane to the next call: `ai_model` re-targets the
-	/// client when it names a different catalog model (ADR 0012: the convar
+	/// client when it names a different catalog model (ADR 0020: the convar
 	/// is the live route), and `ai_thinking` sets the reasoning effort.
 	fn apply_convars(&mut self, request: &mut ChatRequest) {
 		let model = self.selected_model();
@@ -302,7 +302,7 @@ impl ProductionInference {
 }
 
 /// Translates the `ai_thinking` convar into the canonical reasoning request
-/// the catalog allows for `model` (ADR 0017: code branches on compiled
+/// the catalog allows for `model` (ADR 0025: code branches on compiled
 /// capabilities, never on model names).
 ///
 /// The model's thinking policy and routing decide through
@@ -311,7 +311,7 @@ impl ProductionInference {
 /// model that cannot stop reasoning falls back to the catalog's default level
 /// (or stays unset so the router applies `ai_default_thinking`). Models
 /// without a thinking policy never carry a reasoning request; codecs then
-/// spell the resolved effort per route (ADR 0022: one canonical request).
+/// spell the resolved effort per route (ADR 0030: one canonical request).
 fn convar_reasoning(
 	catalog: &omp_catalog::snapshot::Catalog,
 	model: &omp_catalog::ModelKey<str>,
@@ -743,7 +743,7 @@ impl ExternalToolExecutor for EnvToolExecutor {
 				});
 				return;
 			}
-			// ADR 0011: the stop request is forwarded to the environment, which
+			// ADR 0016: the stop request is forwarded to the environment, which
 			// interrupts the unit (TERM, `sv_interrupt_grace`, KILL) and reports
 			// the unit's own verdict; the dispatcher bounds how long that report
 			// may take. Dropping this stream cancels the request as well.
@@ -2125,7 +2125,7 @@ pub async fn compose_kernel(
 		// journal-derived `<meta><todo>` projection, including after resume,
 		// rewind, or an observer-authored todo patch.
 		kernel = kernel.with_session_tool(Arc::new(super::todo::TodoSessionTool::new()));
-		// ADR 0013: `subagent.cfg` and `<agent>.cfg` resolve through the same
+		// ADR 0021: `subagent.cfg` and `<agent>.cfg` resolve through the same
 		// user (`~/.o2`) and project cfg roots every other `exec` uses.
 		// A child at the recursion ceiling never sees `task`,
 		// so it cannot plan a delegation the spawner would refuse.
@@ -2372,7 +2372,7 @@ fn route_facts(
 ) -> RouteFacts {
 	RouteFacts {
 		// `forced_choice` is capability, not cost. Only an affirmative
-		// penalty-free named-choice fact skips ADR 0019's soft escalation.
+		// penalty-free named-choice fact skips ADR 0027's soft escalation.
 		forced_choice_free: catalog
 			.wire_policy(&model.wire_policy)
 			.and_then(|policy| policy.tool.named_choice)

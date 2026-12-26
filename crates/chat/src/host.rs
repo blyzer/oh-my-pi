@@ -1,6 +1,6 @@
 //! Interactive terminal actor over a detached DOM snapshot and event streams.
 //!
-//! Presentation model (ADR 0034): every transcript block is a mutable slot.
+//! Presentation model (ADR 0048): every transcript block is a mutable slot.
 //! Blocks stay on screen — in a top-anchored document that switches to its
 //! tail once it outgrows the terminal — and retire into native scrollback
 //! only under row pressure, oldest first, once the DOM marks them done.
@@ -449,7 +449,7 @@ pub enum HostCommand {
 	},
 	/// Mutate the project checkout on behalf of the Git workbench (stage,
 	/// unstage, apply a patch, discard, commit). The controller runs it and
-	/// answers with `Outcome::Git` through the console mailbox (ADR 0005).
+	/// answers with `Outcome::Git` through the console mailbox (ADR 0007).
 	Git(crate::overlays::git::GitOp),
 	/// Request a refreshed project or all-projects session index. The
 	/// controller answers with `Outcome::SessionIndex`.
@@ -1505,7 +1505,7 @@ impl Presenter {
 
 	/// The welcome block. While  3000ms brand intro runs the block stays
 	/// mutable and unfinalized so it cannot retire into scrollback
-	/// (ADR 0034); the block mounts with the intro time already elapsed, since
+	/// (ADR 0048); the block mounts with the intro time already elapsed, since
 	/// a mounted block's clock starts at its epoch. Once the intro settles
 	/// `finalized` flips, the projection remounts the block once, and that
 	/// remount paints the resting frame.
@@ -4033,7 +4033,7 @@ impl Host {
 			self.presenter.composer.resize(size.width, size.height);
 			// First entry creates the ledger; re-entry after a suspend, an
 			// external editor, or a display reset keeps it — rows already in
-			// native scrollback are never emitted again (ADR 0034).
+			// native scrollback are never emitted again (ADR 0048).
 			if let Some(projection) = self.projection.as_mut() {
 				projection.resize(size);
 			}
@@ -4290,7 +4290,7 @@ impl Host {
 			},
 			// A projection switch re-derives the blocks; the slot ledger is
 			// reconciled, never replaced, so rows already retired into native
-			// scrollback are not staged a second time (ADR 0034).
+			// scrollback are not staged a second time (ADR 0048).
 			Routed::RebuildProjection => {
 				self.reconcile_projection(size);
 				self.present(renderer, size)?;
@@ -4583,7 +4583,7 @@ impl Host {
 
 	/// A session reset (`/new`, `/drop`, rewind, resume): the live document is
 	/// replaced in place while rows already in native scrollback stay put
-	/// (ADR 0034).
+	/// (ADR 0048).
 	fn reset_projection(&mut self, size: Size) {
 		let now = self.presenter.clock.elapsed();
 		let blocks = self.presenter.blocks();

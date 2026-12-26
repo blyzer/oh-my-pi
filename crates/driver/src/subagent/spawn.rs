@@ -850,7 +850,7 @@ fn spawn_child_task(
 
 async fn run_child(prepared: PreparedChild) -> Result<ChildExecution, SpawnError> {
 	let selected_model = omp_agent::AI_MODEL.get(&prepared.ctx);
-	// Every composed child receives mutation-capable tools, so ADR 0007
+	// Every composed child receives mutation-capable tools, so ADR 0012
 	// requires isolation even when a caller attempts to opt out.
 	let isolation = Some(create_isolation(&prepared.env, &prepared.id).await?);
 	let run_root = isolation

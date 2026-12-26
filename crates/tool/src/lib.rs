@@ -1270,7 +1270,7 @@ pub enum Ev<U, P, F> {
 	/// Ephemeral progress, never transcript history.
 	Update(U),
 	/// Durable harness notice materialized as a `<diag>` child of the call
-	/// (ADR 0008); never interpolated into the result body.
+	/// (ADR 0013); never interpolated into the result body.
 	Diag(Diag),
 	/// Terminal structured failure of a parameter the tool pulled.
 	Args(ArgIssue),

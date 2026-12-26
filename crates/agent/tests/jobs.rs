@@ -367,7 +367,7 @@ async fn process_settlement_journals_one_atomic_replayable_completion() {
 	assert!(patch.ops.get().contains("\"custom:delivered\""));
 }
 
-/// ADR 0009: a settlement larger than the central inline bound never lands
+/// ADR 0014: a settlement larger than the central inline bound never lands
 /// on the `<subagent>` element verbatim; the full JSON goes to the session
 /// CAS and the element carries the artifact address plus a bounded head of
 /// the child's text, which `resolve_output` reads back whole.

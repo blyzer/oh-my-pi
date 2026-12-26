@@ -154,7 +154,7 @@ pub struct CardView<'a> {
 	/// Tool lifecycle status.
 	pub status:  CardStatus,
 	/// Accumulated ordered output of a running call: the open stream the
-	/// dispatcher binds to the `<result>` text (ADR 0008 tool output
+	/// dispatcher binds to the `<result>` text (ADR 0013 tool output
 	/// streaming; `Dom::stream_text`). `None` once the stream closes and the
 	/// settled result materializes into `result`.
 	pub output:  Option<&'a str>,
@@ -193,9 +193,9 @@ impl CardView<'_> {
 	}
 
 	/// Deserializes the successful result into the tool's canonical payload
-	/// type: the journaled `CallOutcome::Ok` truth (ADR 0008: the element
+	/// type: the journaled `CallOutcome::Ok` truth (ADR 0013: the element
 	/// carries the payload). The bounded projection (`data` / text — the
-	/// once-bounded prompt parts, ADR 0009) is only consulted when the
+	/// once-bounded prompt parts, ADR 0014) is only consulted when the
 	/// element carries no typed outcome (a foreign or extension tool whose
 	/// result is its projection), never as an override of one.
 	#[must_use]
@@ -501,7 +501,7 @@ fn node_outcome(node: &Node, prop: PropId) -> Option<&str> {
 
 /// Unwraps the `value` of a `CallOutcome` envelope whose `kind` is `kind`.
 ///
-/// Cards apply no size limit of their own (ADR 0009: output is bounded once,
+/// Cards apply no size limit of their own (ADR 0014: output is bounded once,
 /// by dispatch, which spills over-limit outcomes to the CAS as
 /// `CallOutcomeDetails` and journals the `<diag kind=truncated>` address);
 /// whatever the element carries inline is what the card renders.
@@ -536,7 +536,7 @@ fn node_text(node: &Node) -> Option<&str> {
 
 /// Renders a harness diagnostic without exposing its serialized protocol
 /// object. Output bounding is an informational artifact continuation, not a
-/// tool failure (ADR 0009).
+/// tool failure (ADR 0014).
 fn render_notice(node: &Node) -> Option<Component> {
 	let value = node_data(node)
 		.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())

@@ -3061,7 +3061,7 @@ impl OpenAiResponsesCodec {
 				}
 				// The planner's selection is the canonical effort already
 				// clamped to the catalog ladder; the raw request only
-				// stands in when no plan exists (ADR 0022: one request).
+				// stands in when no plan exists (ADR 0030: one request).
 				let effort = value.effort.map(|requested| {
 					context
 						.thinking_selection

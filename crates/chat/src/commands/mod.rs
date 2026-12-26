@@ -1,5 +1,5 @@
 //! Slash-command registry: every `/command` is an `omp_con` `cmd!`
-//! declaration (ADR 0014) whose handler posts one typed [`CommandAction`]
+//! declaration (ADR 0022) whose handler posts one typed [`CommandAction`]
 //! into the actor's console mailbox ([`HostMailbox`]). A `/name args`
 //! composer line, a bound key, and a cfg script all run the same words.
 //!
@@ -14,7 +14,7 @@
 //! Commands only *ask*: the handler parses arguments and posts; the host
 //! ([`crate::host`]) applies the request against its replica, opens an
 //! observer-local overlay, or forwards a [`crate::HostCommand`] to the
-//! application controller, which owns the `Session` (ADR 0005).
+//! application controller, which owns the `Session` (ADR 0007).
 
 use omp_con::{ConResult, Ctx, Severity};
 use omp_core::Str;

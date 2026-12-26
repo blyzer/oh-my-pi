@@ -3,7 +3,7 @@
 //! The application owns microphones, provider transport, reconnect policy,
 //! and delegated agent work. This panel is a retained projection of typed
 //! [`LiveUiEvent`] values and emits typed [`LiveControl`] requests; it never
-//! reads or mutates controller state (ADR 0005).
+//! reads or mutates controller state (ADR 0007).
 
 use std::{
 	fmt::Write as _,

@@ -1376,7 +1376,7 @@ where
 	let mut subagent_seen = HashMap::<String, Value>::new();
 
 	let (snapshot, mut dom_events) = session.subscribe();
-	// The actor's own projection of the session tree (ADR 0005): `get_state`
+	// The actor's own projection of the session tree (ADR 0007): `get_state`
 	// answers from it at any time, including while a turn owns the session.
 	let mut replica = Dom::from_snapshot(&snapshot);
 	let mut projection = RpcEventProjection::default();
@@ -1484,7 +1484,7 @@ where
 	let mut abort_prompt: Option<RpcTurnInput> = None;
 	let mut pending_session_name: Option<Str> = None;
 	let mut pending_todos: Option<Vec<Value>> = None;
-	// `cancel` kills the session scope (ADR 0011): no further turn can run,
+	// `cancel` kills the session scope (ADR 0016): no further turn can run,
 	// so queued follow-ups stay journaled for a later resume instead of
 	// being popped into immediately-cancelled turns.
 	let mut session_cancelled = false;

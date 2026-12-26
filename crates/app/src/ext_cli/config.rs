@@ -5,7 +5,7 @@
 //! extension manifest ids disable a whole extension, `skill:<name>` drops one
 //! skill. The user scope persists to `~/.o2/config.cfg`, the workspace scope
 //! to `<project>/.omp/config.cfg`, through the same lenient load and dump
-//! `omp config set` uses (ADR 0012: one currency; ADR 0014: no second
+//! `omp config set` uses (ADR 0020: one currency; ADR 0022: no second
 //! customization schema). A workspace list replaces the user list when the
 //! project cfg runs after the user cfg, so the first workspace edit starts
 //! from the effective user list; `Delete` drops the override again. A cfg

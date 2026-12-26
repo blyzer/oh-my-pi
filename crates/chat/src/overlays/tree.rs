@@ -1,8 +1,8 @@
-//! `/tree` branch explorer as an observer-local [`Panel`] (ADR 0005). The
+//! `/tree` branch explorer as an observer-local [`Panel`] (ADR 0007). The
 //! journal arrives as a parent-linked entry list
 //! ([`TreeEntry`]); structural entries (`turn.start`, `stream`, `patch`, …)
 //! fold into the nearest message row so the tree shows turns rather than raw
-//! entries, and Enter asks the console to `rewind` to the row (ADR 0014).
+//! entries, and Enter asks the console to `rewind` to the row (ADR 0022).
 //!
 //! The shared filterable select owns type-to-search. Left out on
 //! purpose: `Shift+L` labels, `Ctrl+O` / `Alt+D/T/U/L/A` filter modes, and

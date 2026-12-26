@@ -3,6 +3,7 @@
 Status: accepted
 Date: 2026-09-02
 Area: foundations
+Formerly: ADR 0001 (renumbered 2026-12-26)
 
 ## Context
 
@@ -30,15 +31,15 @@ only satisfies the first is rejected.
 Five consequences follow and bind the rest of the records:
 
 1. **One authoritative session.** Rewind, fork, resume, replication, and inspection MUST derive
-   from the same journaled state (0003, 0004).
+   from the same journaled state (0005, 0006).
 2. **A trusted control plane.** Policy and session ownership stay on the host; sandboxes receive
-   only bounded execution requests (0006).
+   only bounded execution requests (0011).
 3. **Bounded work.** Tool calls, subagents, and background jobs are cancellable streams with
-   central limits and observability (0009, 0010, 0011).
+   central limits and observability (0014, 0015, 0016).
 4. **Explicit compatibility.** Model and provider quirks are structured knowledge, not branches
-   scattered through call sites (0017).
+   scattered through call sites (0025).
 5. **Views are projections.** The TUI, web client, remote client, and subagent inspector render
-   the same state; none becomes an additional authority (0005).
+   the same state; none becomes an additional authority (0007).
 
 ## Consequences
 

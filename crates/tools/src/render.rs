@@ -234,7 +234,7 @@ fn debug_label(value: impl fmt::Debug) -> String {
 ///
 /// Tool implementations never apply byte limits or synthesize truncation
 /// markers. The call-outcome path bounds the resulting parts once and retains
-/// the complete projection in the artifact store (ADR 0009).
+/// the complete projection in the artifact store (ADR 0014).
 pub struct TextProjection {
 	text: String,
 }

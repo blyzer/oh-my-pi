@@ -2,7 +2,7 @@
 //! `exec_configs` and the saver behind `writecfg`.
 //!
 //! Every cfg name resolves to at most two files, user first and project
-//! overlay second (ADR 0013: `config.cfg`, `subagent.cfg`, `<agent>.cfg`,
+//! overlay second (ADR 0021: `config.cfg`, `subagent.cfg`, `<agent>.cfg`,
 //! and any user profile follow one layout):
 //!
 //! - `<profile config root>/<name>.cfg` — `~/.o2` by default,
@@ -498,7 +498,7 @@ mod tests {
 
 	/// The subagent spawn path installs [`CfgFiles`] as its loader (kernel
 	/// `TaskSessionTool`), so `~/.o2/subagent.cfg` and `~/.o2/<agent>.cfg`
-	/// reach every child in ADR 0013 order — user script, project overlay,
+	/// reach every child in ADR 0021 order — user script, project overlay,
 	/// then the agent class — with `config.cfg` never re-read over the seed.
 	#[test]
 	fn spawn_configs_run_user_then_project_subagent_and_agent_cfgs() {

@@ -1568,7 +1568,7 @@ struct LayoutKey {
 	brand_width: u16,
 }
 
-/// The fitted layout retained across animation frames (ADR 0030: the cache
+/// The fitted layout retained across animation frames (ADR 0044: the cache
 /// owns the memory; the spinner repaints the band continuously while only
 /// the brand text moves).
 struct LayoutCache {

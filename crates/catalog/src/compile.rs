@@ -3577,7 +3577,7 @@ fn compile_models(
 			.ok_or_else(|| CompileError::Invariant(sf!("provider wire policy was not interned",)))?;
 		// The native forced-tool-choice penalty is a host-imposed contract
 		// declared once per provider; every model served by that host pays it
-		// unless a more specific rule declares otherwise (ADR 0019).
+		// unless a more specific rule declares otherwise (ADR 0027).
 		let provider_forced_choice_penalty = provider_policy.tool.forced_choice_penalty;
 		let facets = provider_facets
 			.get(&provider)
@@ -5292,10 +5292,10 @@ fn reasoning_capabilities(
 
 /// Derives the router-facing tool feature bits from compiled tool policy.
 ///
-/// Only an affirmative compiled fact sets a bit (ADR 0017: unknown is
+/// Only an affirmative compiled fact sets a bit (ADR 0025: unknown is
 /// unsupported). A route that rejects every tool-choice control clears the
 /// choice bits even when a broader rule declared forced or named choice, so
-/// the forced-call ladder (ADR 0019) never reaches for a selector the wire
+/// the forced-call ladder (ADR 0027) never reaches for a selector the wire
 /// refuses.
 fn tool_feature_bits(policy: &ToolPolicy) -> ToolFeatureBits {
 	let mut features = ToolFeatureBits::empty();
