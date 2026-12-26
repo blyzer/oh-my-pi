@@ -495,6 +495,7 @@ A fresh-context review of this section, in the same form as the slice 1 rounds, 
 
 - **Decision (owner, 2026-12-23, relayed by the agent from the owner's instruction, not quoted):** the D4 to D7 readiness reviewer runs on Claude. The Grok, OpenAI and NVIDIA reviewers are set aside for now.
 - **Earlier entries:** the Grok and OpenAI `BLOCKED` entries and the NVIDIA entry in "C-5 readiness review of D4 to D7, Anthropic route, 2026-12-23" record the state before this decision. They no longer wait on the owner. None of the three reviewers ran.
+- **Update (owner, 2026-12-26, relayed by the agent from the owner's instruction, not quoted):** Grok is not a review route and no task is launched on it. A review that must differ from the Anthropic models runs on an OpenAI model: `sdd-implementer`, which the harness runs as `openai-codex/gpt-6.1-terra`. An OAuth sign-in is enough; no API key is needed. This supersedes the Claude-only route above for the independent re-review of D4 to D7. The Grok and NVIDIA entries above stay as the record of 2026-12-23.
 - **Host setting:** on 2026-12-23 the `review` role in the owner's `~/.omp/agent/config.yml` changed from `nvidia/nvidia/nemotron-3-ultra-550b-a55b` to `anthropic/claude-opus-5-5`. This is a machine-local setting, not repo state.
 - **No new review ran.** The reviews on this route are the Claude runs already recorded above: Fable, Opus, Sonnet, the Fable rerun, and the D7 re-run on the repaired brief (Opus).
 - **Independence:** unchanged. Every recorded reviewer is a Claude model, so the verdicts stay labelled not independent.
@@ -1786,6 +1787,16 @@ What this record does and does not do:
 - OV-9 and RF-10 option A stay the gate. Nothing is built.
 - The earlier readiness reviews were reviews of the same model family (Claude) and said READY-AFTER-FIXES (text only). This review says NOT-READY. The two verdicts disagree. ADR 0053 records both and does not say which is right. It does not claim that the override text is ready for a build.
 - The owner decides what to do with the findings.
+
+**Grok schedule cancelled (owner, 2026-12-26).** The owner stopped the Grok review that was scheduled for 03:20 GMT-4 on 2026-12-26. No Grok review is scheduled and none is recorded. Round 4, row 12 asks for a review by a model other than the producer's, and the OpenAI-route review above is that review (verdict NOT-READY). That matches O2: independent means a different model, and a different provider is better and is recorded, not required. The route may be OAuth or an API key; independence is computed from the resolved route (D3), not from how the account signs in. Any further non-Anthropic review runs on an OpenAI model through `sdd-implementer` (`openai-codex/gpt-6.1-terra`). The D4 to D7 re-review is the next one; see "Reviewer route for D4 to D7".
+
+### Second other-provider review (2026-12-26, OpenAI route)
+Provenance. On 2026-12-26 a second review of the override text ran on an OpenAI route, as a read-only task in a fresh context, over the text committed at `18eb55ff9c`. The harness reported the route as `openai-codex/gpt-6.1-terra:high`; the reviewer said its route was not exposed to it, so the model id rests on the harness report alone. It is one reviewer, not a council, and not an owner ruling. Its report is `docs/research/adr0053-override-cold-review-2026-12-26.md` (em dashes replaced by hyphens; otherwise as written). It reviewed first without the earlier report (Phase A), then compared the thirteen earlier findings with the text (Phase B).
+Verdict. NOT-READY: 1 P0, 6 P1 and 2 P2 in Phase A. The reviewer says these overlap and are not nine distinct defects. A-01 (P0) is the transplanted approval row on a forged override settle, which is the same subject as P0-1 of the first review. The reviewer marks all thirteen earlier findings OPEN and recorded; none is decided and no rule text was changed between the two reviews. A-08 (P2, a required output field that cannot be derived on the size-refusal path) is the one finding that the reviewer calls new, and it calls it a precision candidate, not a demonstrated failure.
+What this record does and does not do:
+- No rule text changes and no finding is decided. OV-9 and RF-10 option A stay the gate. Nothing is built.
+- Two OpenAI-route runs of the same model family now agree with each other on the P0 and on most P1s. That is agreement within one family; it does not replace an owner decision.
+- The controller of the session read the report, but has not checked each of its line citations.
 
 ### For the owner (override)
 
