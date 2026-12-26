@@ -1172,6 +1172,25 @@ Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted no
 - **What it does not change today:** RF-10 option A still holds, so no OD-2 approval is honored until an authenticated principal and producer write isolation exist. This decision governs what an approval does once approvals are honored.
 - **Text to revise:** CR-D3, D5-G5, D5-G9, RF-2 and the R2 note still say the judge prevails. They are superseded by this section and are to be rewritten in the next text pass, with a named test for the override disposition. Done on 2026-12-25 in the text pass that added "Override disposition (draft, 2026-12-25)" below. The same pass marked the council D3 ruling as superseded in part and amended D5-G3, D5-G8 and Fix 7.
 
+## Other-provider review of D4 to D7 (2026-12-26, OpenAI route)
+Provenance. On 2026-12-26 the D4 to D7 readiness review ran on an OpenAI route for the first time. Every earlier readiness review of D4 to D7 was a Claude review. It is one reviewer in a fresh, read-only context over the text committed at `5a0803ea1a`. It is not a council and not an owner ruling. The harness reported the route as `openai-codex/gpt-6.1-terra:high`; the reviewer said that its route and model were not exposed to it, so the model id rests on the harness report alone. Its report is `docs/research/adr0053-d4d7-openai-review-2026-12-26.md` (em dashes replaced by hyphens; its line numbers are those of this file at `5a0803ea1a`, so they are off by the lines added since). It reviewed cold first (Step 1), then compared with the earlier Claude reviews (Step 2).
+
+| Item | Cold verdict | Latest Claude re-review (2026-12-24) | Agree |
+|---|---|---|---|
+| D4 | NOT-READY (2 P1, 1 P2) | READY-AFTER-FIXES | no |
+| D5 | NOT-READY (1 P0, 3 P1) | NOT-READY | yes |
+| D6 | NOT-READY (1 P0, 4 P1) | READY-AFTER-FIXES | no |
+| D7 | NOT-READY (1 P0, 3 P1) | NOT-READY | yes |
+
+Principal blockers, in the reviewer's words shortened. D4-N1: the released driver switch depends on evidence machinery that is still gated. D5-N1 (P0): the mandatory security gates have no defined source. D6-N1 (P0): an explicit Review over several producers has no evidence input. D7-N1 (P0): the shipped recipe root cannot be obtained from the specified inputs.
+
+The comparison. The reviewer says that several earlier findings are addressed by the gap closure and are not reproduced (for example D4 Fix 8 and D4-G9, the D5 digest and no-policy rules, the D6 `GateVerdict` serialization, D7-G1 and RF-8). It says that the four questions of the 2026-12-24 re-review should not all be treated as still undecided: later provisional council rulings answered them, and the owner later changed the claim-versus-criteria rule. It marks D5-N2 and D7-N1 as not new, and D6-N2 to D6-N5 as new in their specific form.
+
+What this record does and does not do:
+- No rule text changes and no finding is decided. The C-5 gated list is not released. Nothing is built.
+- The review disagrees with the Claude re-review on D4 and D6. The ADR records both and does not say which is right. The owner holds the gates (RF-10 option A and the D6 release).
+- The controller of the session read the report's verdict table, finding headings and Step 2. It did not check each line citation.
+
 ## Override disposition (draft, 2026-12-25)
 
 Drafted on 2026-12-25 to carry out "Owner decision of 2026-12-25 on D3", and revised the same day for "Owner answers of 2026-12-25 on the override narrowings" and for the council's provisional answers ("Provisional answers: override mechanism"), including round 4, which this text follows row by row. It is not an owner ruling, and one fresh-context reviewer read the round 6 text for OV-9 readiness (round 6: a single reviewer of the same model family as the drafter, not a council; READY-AFTER-FIXES, text only; see "What the readiness review changed"). That verdict, and the same verdict of the later reviews of the same model family, is not the only one: on 2026-12-25 (evening) the other-provider review that round 4, row 12, asks for ran on an OpenAI route and gave the verdict NOT-READY (1 P0, 7 P1, 5 P2; "Other-provider review (2026-12-25, OpenAI route)"). The verdicts disagree, no finding is decided, and this text is not claimed to be ready for a build. It authorizes no code: RF-10 option A holds, and the D6 evidence bundle is gated (OV-9). It extends CR-D3, D5-G3, D5-G5, D5-G8, D5-G9, Fix 7, RF-2, RF-5 and RF-6 as their rewritten text says. The owner's decision is the one on council point D3 (line 1163). It is not decision D3 of this ADR, the `@judge` role.

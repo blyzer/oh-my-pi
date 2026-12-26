@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. On 2026-12-25 the owner accepted placement 1 revision 2, authorizing S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Built on 2026-12-25 and 2026-12-26: S2 (the off switch, `807377af76`), S3 (scopes, `9009a26b55`), S4 (the ceiling and the omission records, `33d573130f`), S5 (telemetry in the receipts, `5b2b317cd3`) and the marker-cap half of S6 (`c71777ae5c`). Each ran on the remote runners (omp-ai, omp-driver and the dependents pass; clippy clean on the changed lines); omp-e2e has seven known failures that also fail without these changes. S7, the `auto` re-keying half of S6 and every production `CachePoint` producer are not built. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)".
+- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. On 2026-12-25 the owner accepted placement 1 revision 2, authorizing S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Built on 2026-12-25 and 2026-12-26: S2 (the off switch, `807377af76`), S3 (scopes, `9009a26b55`), S4 (the ceiling and the omission records, `33d573130f`), S5 (telemetry in the receipts, `5b2b317cd3`) and the marker-cap half of S6 (`c71777ae5c`). Each ran on the remote runners (omp-ai, omp-driver and the dependents pass; clippy clean on the changed lines); omp-e2e has seven known failures that fail the same way on the commit before S2 (the runner sandbox cannot raise loopback; checked on BuildBuddy on 2026-12-26). An OpenAI-route review of 2026-12-26, partial and not owner-reviewed, found two defects in the built slices; both are fixed in `8978d750d7` (see "Review of S2 to S6"). S7, the `auto` re-keying half of S6 and every production `CachePoint` producer are not built. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)".
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -717,6 +717,29 @@ Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had
 - **The `1h` gate.** No per-model gate. `1h` stays allowed on the direct Anthropic route.
 - **Responses `Long` retention.** Degrade with a recorded omission when the model lacks support, and `long` keeps meaning `24h` retention (today's mapping). `12h` stays a literal only. S7 is not needed for this answer.
 - **Still open:** too many explicit markers (degrade or reject). Until answered, today's drop of the earliest markers plus a `BudgetExceeded` record. (History: provisionally answered in "Provisional answers of 2026-12-25 on explicit-marker overflow" below; today's code records nothing yet.)
+
+## Review of S2 to S6 (2026-12-26, OpenAI route, partial)
+Provenance. On 2026-12-26 a read-only review of the five built slices ran on an OpenAI route (the harness reported `openai-codex/gpt-6.1-terra:high`; the reviewer could not see its own route). It is one reviewer, not a council, and not an owner ruling. It is partial by its own account: it did not finish the rule-by-rule and test-quality audit or the comparison of default bodies with the code before S2, and it left the S5 verdict open. Its report is `docs/research/adr0084-s2s6-openai-review-2026-12-26.md` (em dashes replaced by hyphens; its line numbers are those of the code at `5a0803ea1a`).
+
+| Finding | Subject | Controller's check | Status |
+|---|---|---|---|
+| S2-1 (P0) | The Responses codec sends the prompt-cache session header with caching Off (the `xai` and `xai-oauth` routes set `x-grok-conv-id`) | confirmed in the code and the shipped catalog | fixed in `8978d750d7` |
+| S4-1 (P0) | An adapter retention of `1h`, `12h` or `24h` bypasses a Short ceiling | confirmed; no bundled config sets the adapter option, so a user must set both | fixed for Responses and Chat in `8978d750d7`; Codex still skips the shared check |
+| S3-1 (P1) | After routing, the global setting comes from the live pass, not the snapshot | confirmed; the S3 commit records it as a departure from R1 | owner decision |
+| S3-2 (P1) | A TTL literal outside the route's set is substituted without a record | Bedrock confirmed and fixed; for Chat R3 gives no `to` value | Bedrock fixed; Chat is an ADR gap |
+| S4-2 (P1) | Identical `BudgetExceeded` records are merged before the receipt | confirmed; the multiplicity rule M4 is provisional | open |
+| S5-1 (P1) | The named key-presence test does not exercise key detection | confirmed as a test gap | codec-level tests added; no codec-to-journal test |
+| S2-2 (P1) | The routing test only negotiates | confirmed | not done |
+| S6-1 (P1) | The catalog cap binds explicit markers | the code facts are confirmed; the ADR text conflicts with itself because P1-Q8 is answered and R2, R5 and R12 still say it is not | owner decision, no code change |
+
+Also found while checking, not in the review: the Codex codec calls `encode_chat` without `limit_prompt_cache`, so `Require` rejections and the Short ceiling are not enforced there; Devin sends its ephemeral cache option under Off and reports no cache state; the Gemini `cached_content` option is sent whatever the limit (R3 puts Gemini out of scope).
+
+The attestation of `5a0803ea1a` also failed one recipe, `ci-lintx-ratchet` (crate `ai`, 48 `enum-str-table` findings against a baseline of 46). The two new findings were the TTL `as_str` tables of S3. `8978d750d7` derives them with `strum`; the baseline is not raised.
+
+What this record does and does not do:
+- The reviewer's slice verdicts (S2, S3, S4 and S6 UNSOUND, S5 not determined) rest on a partial review. They are recorded and not adopted. Both P0 findings are fixed; the rest are owner decisions, ADR gaps or unfinished work.
+- The new tests were written before the fixes but were never run red. The unfinished audit is still owed.
+- No rule text changes. S7, the `auto` re-keying half of S6 and every `CachePoint` producer stay unbuilt.
 
 ## Provisional answers of 2026-12-25 on explicit-marker overflow
 
