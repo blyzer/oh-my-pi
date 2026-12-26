@@ -61,16 +61,18 @@ separate chore role is unchanged and is met by the role itself.
 
 ## Status in omp
 
-**Status: Partially implemented.** The `tiny` role, verified local artifacts, the lifecycle runtime and local speech exist; the role resolves to an online model by default; no in-process tiny text generator exists, and most named chores have no caller. (Verified 2026-10-05 against `omp2` at `6bfa10e313`, after the dead-code cleanup; the difficulty module was removed afterwards.)
+**Status: Partially implemented.** The `tiny` role, verified local artifacts, the lifecycle runtime and local speech exist; the role resolves to an online model by default; no in-process tiny text generator exists, and most named chores have no caller. Two chores have one: speech rewriting and subagent description. (Verified 2026-10-05 against `omp2` at `6bfa10e313`, after the dead-code cleanup; the difficulty module was removed afterwards.)
 
 - Role: the `tiny` role has no convar of its own (the unread `ai_tiny_selector` family was removed); it is assigned like any role and falls back to `commit`, then `smol` when unassigned (`crates/catalog/src/selection.rs`, around lines 448 and 480). Speech rewriting resolves `@tiny` through `resolve_role_selector` and calls it (`speech_rewriter` and `SpeechRewriteClient::rewrite` in `crates/driver/src/headless/kernel.rs`; `crates/ai/src/realtime/rewrite.rs`).
 - Local artifacts and lifecycle: curated GGUF artifact catalog and the `ONLINE_TINY_MODEL` sentinel in `crates/ai/src/local/tiny_catalog.rs`; verified artifact store and admission/idle-unload runtime in `crates/ai/src/local/{artifact,runtime}.rs`; `omp tiny-models` installer in `crates/app/src/tiny_models_cmd.rs`.
 - Local speech: candle Whisper and Parakeet STT and Kokoro TTS in `crates/ai/src/local/{stt,parakeet,tts}.rs` behind `local-stt`/`local-tts`.
 - Opt-in on-device text: an Apple Foundation Models route behind `local-applefm` (`crates/ai/src/local/applefm.rs`, bound as the `local` provider's `CodecProfile::AppleFm` in `crates/ai/src/provider/builtin.rs`).
 - Not present: a candle or other in-process generator for the GGUF title, memory and classifier models in `tiny_catalog.rs`.
-- Chores without a caller (checked by grep, 2026-10-05): speech rewriting is the only chore with a production caller. Prompt-difficulty classification has no caller and no code: the auto-thinking `DifficultyClassifier` (`crates/ai/src/difficulty.rs`) was deleted entirely, `classify_online` first and then the memo and deterministic `fallback` path nothing called.
+- Chores without a caller (checked by grep, 2026-10-05): speech rewriting and subagent description (2026-12-17 amendment) are the chores with a production caller. Prompt-difficulty classification has no caller and no code: the auto-thinking `DifficultyClassifier` (`crates/ai/src/difficulty.rs`) was deleted entirely, `classify_online` first and then the memo and deterministic `fallback` path nothing called.
 - Removed dead code: the whole `crates/ai/src/difficulty.rs` module (`Difficulty`, `AutoDifficulty`, `DifficultyBackend`, `DifficultySource`, `DifficultyDecision`, `DifficultyClassifier`, `sanitize_classifier_input`; no consumer anywhere in the repo); the `ModelSettings` selector fields `tiny_selector`, `memory_selector`, `auto_thinking_selector` and `unexpected_stop_selector`, with `SpecialModelPurpose`, `ModelSettings::special_selector`, `Router::special_selector`, the convars `ai_tiny_selector`, `ai_memory_selector`, `ai_auto_thinking_selector`, `ai_unexpected_stop_selector` (nothing read them; their suggestions advertised local models that no generator runs) and their v1 mappings (`providers.tinyModel`, `memoryModel`, `autoThinkingModel`, `unexpectedStopModel` now import as unmapped comments); the whole `crates/ai/src/local/title.rs` module (its two validators `is_low_signal_title_input` and `normalize_generated_title` had no caller, and everything else in the file served only them); and the stale `FastEmbed`/`llama.cpp` module doc lines in `crates/ai/src/local/mod.rs`.
 - Still present and caller-less, kept deliberately: `crates/ai/src/local/message_preproc.rs` (title and chat envelope formatting) and the GGUF artifact catalog `tiny_catalog.rs`, which a future in-process generator would use; `omp tiny-models` installs from that catalog.
+
+Audit 2026-12-26 (by reading code, not run): `describe_assignment` is called from `crates/driver/src/subagent/description.rs:54`, wired at `crates/driver/src/subagent/spawn.rs:1037`. `crates/ai/src/local/{gguf,tiny_backend}.rs` now exist, but they are placeholders: `GGUFEngine::generate` returns a formatted echo of the prompt, `TinyChoreBackend` never builds an adapter, and nothing outside `tiny_backend.rs` uses it, so "no in-process generator" still holds. The role fallback is now at `crates/catalog/src/selection.rs:579` and `:611-612`.
 
 ## References
 
@@ -97,7 +99,6 @@ Slice D5-1 of the council's 0023-D5 decision (option A: subagent description) ad
 - Not proven end to end: the unit tests drive `describe_assignment` and the driver's `begin`/`settle` seam with fake backends. No test runs `run_child` itself, which needs a composed kernel and an isolated worktree, or shows the label on a rendered card.
 
 Verified 2026-12-17 on BuildBuddy with `remote-plain-test`: `omp-ai` 1430 passed and 1 skipped at `18747ac5a0`; `omp-driver` 1086 passed and 1 skipped at `0c162661b0`. The commit between them changes only `omp-ai` test code.
-||||||| parent of 07dba3a03f (feat(memory): refuse the local-memory-model llm mode (ADR 0023))
 
 
 ## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation): memory chores use the `memory` role

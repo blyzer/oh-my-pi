@@ -55,8 +55,10 @@ same boundary viewed from the stop side.
 
 **Status: Implemented.** Cooperative request, bounded grace, forced termination and an effects-unknown record, enforced in the dispatcher and envd. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
+Audit 2026-12-26 (by reading code, not run): the MCP transport files are under `crates/envd/src/mcp/transport/`; the paths below were corrected.
+
 - Scopes and ladder: `crates/agent/src/cancel.rs` and `Dispatcher::dispatch` in `crates/agent/src/dispatch.rs` journal `Abort::EffectsUnknown` for started calls that ignore the grace period.
-- Process-level TERM, grace, KILL: `crates/envd/src/exec.rs`, `crates/envd/src/mcp/{stdio,http}.rs`.
+- Process-level TERM, grace, KILL: `crates/envd/src/exec.rs`, `crates/envd/src/mcp/transport/{stdio,http}.rs`.
 - Verified present: `interrupt_kills_a_running_shell_tool_and_settles_aborted`, `tool_scoped_abort_forces_only_the_selected_sibling_and_replays` (`crates/agent/tests/dispatch.rs`), `crates/agent/tests/cancel.rs`, `crates/e2e/tests/p2_cancel_matrix.rs`, `crates/e2e/tests/p7_tui.rs`.
 
 ### Implementation notes (carried over)
@@ -80,7 +82,7 @@ Workpool cancellation closes every worker input, raises each worker's shared `Jo
 waits a bounded grace for ordinary settlement, and journals its terminal snapshot before aggregate
 delivery. On process restart, a live subagent without an execution unit is orphan-settled instead of
 leaving `wait` and explicit revival fenced behind a phantom `running` state.
-MCP transport execution in `crates/envd/src/mcp/{stdio,http,legacy_sse,timeout}.rs` applies the same
+MCP transport execution in `crates/envd/src/mcp/transport/{stdio,http,legacy_sse,timeout}.rs` applies the same
 contract: request and connection deadlines cover framing and body reads, transport shutdown cancels
 in-flight HTTP/SSE work, and stdio drop/close terminates and reaps the process tree with bounded
 TERM-to-KILL escalation. Hook dispatches own cancellation guards and bounded reply deadlines;
@@ -96,8 +98,8 @@ Proof: `crates/agent/tests/dispatch.rs::interrupt_kills_a_running_shell_tool_and
 `crates/agent/tests/dispatch.rs::tool_scoped_abort_forces_only_the_selected_sibling_and_replays`,
 `crates/agent/tests/turn.rs::scoped_stream_abort_labels_siblings_in_call_order_and_replays`,
 `crates/agent/tests/cancel.rs`,
-`crates/envd/src/mcp/http.rs::tests::close_cancels_an_in_flight_http_exchange`,
-`crates/envd/src/mcp/stdio.rs::tests::close_terminates_descendant_process_group`, and
+`crates/envd/src/mcp/transport/http.rs::tests::close_cancels_an_in_flight_http_exchange`,
+`crates/envd/src/mcp/transport/stdio.rs::tests::close_terminates_descendant_process_group`, and
 `crates/e2e/tests/p7_tui.rs` (real PTY ctrl+c over a `sleep 30`).
 
 ## References

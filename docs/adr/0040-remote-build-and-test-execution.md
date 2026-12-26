@@ -1127,6 +1127,8 @@ top of it in PR 1d.
 
 **Update 2026-12-23:** D4 is decided: the execution-job owner is a typed agent-side enum, with no `JobOwner::RemoteExecution` variant. The enum is implemented (`ExecutionOwner`, 2026-12-23). Gap 3 is accepted by the owner (D1; amendment 2026-12-23). The status below is unchanged.
 
+Audit 2026-12-26 (by reading code, not run): corrected the `omp-exec-ssh` sentence under "Present, but used by no product path": `crates/driver/Cargo.toml` no longer declares that dependency (removed by `f796e0b78f`, #486).
+
 **Status: Partially implemented.** Re-verified 2026-11-04 against `omp2` at `1578b1204c` by reading
 code, tests and `docs/audits/remote-verification-trial.md`. No build, test, remote run or
 measurement was repeated for this re-verification. The record stays `proposed`. The production
@@ -1200,8 +1202,8 @@ Present, but used by no product path:
 
 - `BuildReport` and `BuildStatus` (`crates/exec/src/report.rs`, PR #350). Nothing outside
   `crates/exec/` uses them.
-- The SSH backend (`crates/exec-ssh/`). `crates/driver/Cargo.toml` declares `omp-exec-ssh`, but no
-  driver source uses `omp_exec_ssh`. The orphan `omp-exec-buildbuddy` crate left the workspace
+- The SSH backend (`crates/exec-ssh/`). No other crate depends on `omp-exec-ssh` (`crates/driver`
+  dropped the unused dependency in #486). The orphan `omp-exec-buildbuddy` crate left the workspace
   (dimension-1 steps 1–3); a future extensions repository may restore a Run API client.
 
 The assessment below records the tree as of 2026-11-04. The agent capability described above

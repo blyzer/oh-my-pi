@@ -689,7 +689,9 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 Amendment 2026-12-10 (no pause for leased workers in v1) records a decision and changes no code.
 
-**Status: Partially implemented.** R2 is complete: Submit, Approve, and AnswerUi are served by `crates/serve/src/session.rs:SessionControlRpc::{submit,approve,answer_ui}` and `crates/driver/src/session_wire.rs:SessionWire::{submit,approve,answer_ui}`. Local attach uses `crates/app/src/attach_cmd.rs:run`. New-session Open is served by `crates/serve/src/session.rs:SessionControlRpc::open` and `crates/driver/src/session_wire.rs:SessionWire::open_session`; resume and fork remain `UNIMPLEMENTED` in `SessionControlRpc::open`. Remaining phases are R3a, R3b, R4 and F1-F4; network and fleet status was not reassessed.
+**Status: Partially implemented.** R2 is complete: Submit, Approve, and AnswerUi are served by `crates/serve/src/session.rs:SessionControlRpc::{submit,approve,answer_ui}` and `crates/driver/src/session_wire.rs:SessionWire::{submit,approve,answer_ui}`. Local attach uses `crates/app/src/attach_cmd.rs:run`. New-session Open is served by `crates/serve/src/session.rs:SessionControlRpc::open` and `crates/driver/src/session_wire.rs:SessionWire::open_session`; resume and fork remain `UNIMPLEMENTED` in `SessionControlRpc::open`. R3a (attach over SSH forwarding) is in code (`omp attach --via`, `crates/app/src/attach_cmd.rs:run`, commit `a2f0fc4d5b`); R3b, R4 and F1-F4 remain in whole or in part; network and fleet status was not reassessed.
+
+Audit 2026-12-26 (by reading code, not run): the sentence above listed R3a as remaining; it is wired from the CLI. Parts of F1 also exist (`omp adw resume`, `crates/app/src/adw_cmd.rs`); F1 as a whole was not reassessed.
 
 Phase S0 (spectator proof and headless hosting) landed in commit `38c4e04ff3`: guest-mutation
 admission moved into `crates/driver/src/collab/admission.rs`; `host.rs` (`HeadlessRoom`) and

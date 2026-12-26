@@ -277,7 +277,9 @@ Review findings resolved by the author against source; not owner-approved.
 
 ## Status in omp
 
-**Status: Copilot slice implemented on `feat/adr0065-copilot`, not yet merged to `omp2`.** The owner accepted the Copilot-only scope; SSH import is deferred to a future ADR, and `sv_discover_copilot` and `DiscoverySources` were dropped.
+Audit 2026-12-26 (by reading code, not run): `37851c4c02` is an ancestor of `omp2`; both sources are in the discovery tables (`crates/driver/src/discovery/rules.rs:240-242`, `:1279`). The "not yet merged" sentence is corrected; the `Status:` header above still says it.
+
+**Status: Copilot slice implemented and merged (`37851c4c02`).** The owner accepted the Copilot-only scope; SSH import is deferred to a future ADR, and `sv_discover_copilot` and `DiscoverySources` were dropped.
 
 - Project-root `.github/copilot-instructions.md` participates in context precedence (`crates/driver/src/discovery/rules.rs:223`); `.github/instructions` is a rule source (`rules.rs:1047`). The bounded recursive provider, `applyTo` parsing and outcomes live in `crates/driver/src/discovery/rules/github.rs:54`, `:75`, and `:244`.
 - Tests in `crates/driver/src/discovery/rules/copilot_tests.rs` cover precedence and containment (`copilot_file_alone_is_injected_at_depth_zero`, `copilot_file_symlinked_out_of_the_repository_is_refused`), rule outcomes and path gating (`always_apply_spellings_inject_whole`, `condition_rule_stays_a_stream_rule_with_apply_to_as_path_gate`), limits (`files_beyond_the_file_limit_are_skipped_with_a_warning`), and the kernel discovery seam (`the_kernel_discovery_seam_carries_both_copilot_sources`).

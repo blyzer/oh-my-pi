@@ -106,9 +106,11 @@ MUST run on this public surface so holes in it cannot be ignored.
 
 **Status: Implemented.** Directors are a stack in the session DOM walked by a small loop, and built-in modes run on the same surface. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
-- Verdicts `Pass`, `Continue`, `Yield`, `Push`, `Done`, `Fail` and the stack: `crates/agent/src/director.rs`; built-ins in `crates/agent/src/directors/` (`advisor`, `autoresearch`, `compaction`, `force_tool`, `goal`, `loop_mode`, `plan`, `prewalk`, `snapcompact`, `stream_rules`, `todo_reminder`, `vibe`).
+- Verdicts `Pass`, `Continue`, `Yield`, `Push`, `Done`, `Fail` and the stack: `crates/contract/src/director.rs` (re-exported by `omp-agent`); built-ins in `crates/agent/src/directors/` (`advisor`, `autoresearch`, `compaction`, `evalgate`, `force_tool`, `goal`, `loop_mode`, `plan`, `prewalk`, `snapcompact`, `stream_rules`, `todo_reminder`, `vibe`).
 - Small differences from the sketch: `Fail` pops, journals an error notice and re-offers the candidate (doc on `Verdict::Fail`), where the text says 'pop with an error'; extensions register Directors with `@omp.director` (`crates/py/python/omp/extensions.py`) rather than `agent.direct(...)`.
 - The earlier regime design (`regime.rs`, `arbiter.rs`) was removed; see References.
+
+Audit 2026-12-26 (by reading code, not run): the label above overstates extension support. A `@omp.director` Director is registered (`PyDirector`, `crates/envd/src/exthost/extensions.rs:2139`; installed at `crates/driver/src/headless/kernel.rs:2905-2910`) but no production path engages it: the only production `engage_registered` call names `stream-rules` (`kernel.rs:3186`), `chat_control.rs` engages only built-in ids, and `DirectorStack::on_yield` walks only engaged Directors. So extension code cannot take over a candidate yield today; the built-in Directors can. `docs/py/15-directors.md` (Engagement) records the same.
 
 ### Implementation notes (carried over)
 

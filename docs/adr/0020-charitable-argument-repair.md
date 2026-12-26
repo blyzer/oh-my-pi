@@ -54,10 +54,12 @@ dialect charitably. The repair layer is engine-owned, declarative, and receipted
 
 ## Status in omp
 
-**Status: Implemented.** Declared coercions and aliases run before strict validation, and repairs are receipted. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Partially implemented.** The decoder can apply declared coercions and aliases before strict validation and records a repair trail, but no production tool declares any. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Decoder: `crates/tool/src/incoming.rs` (`Coerce`, `Repair`, `RepairKind::{Alias, Coercion, Elision}`), declared on the argument spec in `crates/tool/src/lib.rs`.
 - Evidence: the dispatcher attaches the repair trail to the call (`crates/agent/src/dispatch.rs`, `"repairs"`), and raw arguments stay journaled.
+
+Audit 2026-12-26 (by reading code, not run): `Registry::register_arg_spec` (`crates/tool/src/registry.rs:2288`) has no caller, so the table that dispatch binds (`:2949`, `:3028`) is empty and no coercion (`"3"` to `3`, `"a,b"` to a list) or field alias runs for a native tool through this layer. Aliases and coercions that an extension sends on a parameter pull are parsed (`crates/envd/src/exthost/params.rs:328-329`) and not applied by `run_parameter_pull` (`crates/envd/src/exthost/backends.rs:495`). The inference-side assembler drops undeclared properties but runs type coercions only for declared ones, and `ToolAssembler::new` supplies none (`crates/ai/src/recovery/tools.rs:505`, `:695-712`; `crates/ai/src/layer/recover.rs:995`). `todo` repairs its own arguments with a tool-local `LenientParams` (`crates/tools/src/todo.rs:387-403`), which rule 3 prohibits.
 
 ## References
 
