@@ -200,7 +200,7 @@ The council proposed one first slice across six crates: the typed parameters and
 
 | Slice | Crates | Content | Excluded | Merges only after |
 |---|---|---|---|---|
-| S0 | `crates/app/tests`, `crates/agent/tests` | the two tests of condition 8 (G8); no production change. Written and passed on branch `cond8` (`cff29c954f`); not merged to the main line | every type and operation in this record | the owner authorizes a test-only slice and the Rust test run (given on 2026-12-25) |
+| S0 | `crates/app/tests`, `crates/agent/tests` | the two tests of condition 8 (G8); no production change. Written and passed on branch `cond8` (`cff29c954f`); committed on the main line as `c733fea2b7` | every type and operation in this record | the owner authorizes a test-only slice and the Rust test run (given on 2026-12-25) |
 | S1 | `crates/session` | the four typed `Session` methods (G1); `fold.rs` arms for the four `kernel` values, so they never reach `project_update` or provider replay, and a dispatch with no settle reads uncertain; anonymize coverage | any caller; the driver seam; convars | owner acceptance; S0 green; R7-Q4 and R7-Q2 ruled |
 | S2 | `crates/tools`, `crates/tool`, `crates/contract`, `crates/envd` | `OrchestrateParams` and the `eval@2` schema; the five convars; typed `DispatchRequest` and `DispatchReply`; a typed dispatch method on `ParentSessionHost`, absent by default; `__dispatch__`; the D6 item 1 grant (Native route only); `BridgeCapabilities` with only the grant and `dispatch`; `tools` stubs and typed Python exceptions; the one-time `eval` admission against the union envelope; the pre-spawn refusals (G3) | `OrchestrationHost`; any real `orchestrate` child; the sandbox spec; the wall-time budget | owner acceptance; S1 merged; ADR 0006 amendment part 1 accepted and written into ADR 0006; where the union envelope is computed specified (conditions 2, 3, 7) |
 | S3 | `crates/driver`, `crates/agent` | `OrchestrationHost`: prepare (G5), write-ahead through a driver type that can send only the four records over `Up::SessionMutation`, refusal when the append fails, admission answered from the envelope with no route to a prompt (G2), Native route only (G4), `read`, `grep` and `find` only, call and byte budgets, 4 at a time, cancellation, no hooks, no `tool.call@1` for nested calls | the sandbox spec; the wall-time kill; enabling orchestration | S2 merged; R7-Q1 and R7-Q3 ruled (conditions 1, 2, 4, 5) |
@@ -296,10 +296,10 @@ No tests were run by the council or the advisor.
 
 ## Status in omp
 
-Status: Not started
+Status: Slice S0 (the two condition-8 tests, no production change) is committed on the main line as `c733fea2b7`; nothing else is started
 
 - Nothing in this record is implemented. The only authorized work is the test-only slice S0 (owner go-ahead of 2026-12-25). `crates/driver/src/orchestration.rs` does not exist.
-- The two condition-8 tests exist on branch `cond8` (`cff29c954f`), not on the main line. They test existing paths only; `__dispatch__` does not exist (G8).
+- The two condition-8 tests were written and passed on branch `cond8` (`cff29c954f`) and are committed on the main line as `c733fea2b7`. They test existing paths only; `__dispatch__` does not exist (G8).
 - `eval` has no `orchestrate` parameter, and no `__dispatch__` bridged operation exists.
 - The existing `tool.<name>()` path in `eval` is not grant-scoped, not envelope-scoped, envd-local and unjournaled; deny and roster restrictions apply (ADR 0006, 2026-10-04) (`crates/envd/src/eval/bridge.rs:1004-1044`, `:1106-1164`). Under the provisional O3 answer it stays unrecorded; journal-only recording is a direction, not a slice.
 - ADR 0006 is not amended.
@@ -450,7 +450,7 @@ A cell that nobody verified counts as not enforced.
 ### G8. Tests before acceptance (run and passed on 2026-12-25, GMT-4; met only for the existing paths the route will use)
 
 - The owner gave the go-ahead on 2026-12-25 ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). It authorized the test-only slice S0 and the remote Rust run.
-- The two tests are on branch `cond8`, commit `cff29c954f` (parent `04b5db0d5a`), pushed to origin and not merged to the main line:
+- The two tests are on branch `cond8`, commit `cff29c954f` (parent `04b5db0d5a`), pushed to origin as a scratch branch, and committed on the main line as `c733fea2b7`:
   - `nested_invoke_tool_on_the_same_client_completes_while_the_parent_eval_call_is_in_flight`, `crates/app/tests/it/envd_contract.rs:3659`. A parent `eval` call (the production Python eval process) runs a cell that calls `completion('nested read')`. The test `ParentSessionHost`, `NestedInvokeParent` (`:603`, bound by `Harness::start_with_eval_parent`, `:676`), sends a nested `InvokeTool` for `read` on the same in-process `EnvClient` and returns the nested verdict to the cell. Pass: the parent verdict is Ok and holds the fixture text from the nested `read`. The cell is blocked until the nested verdict comes back, so a stall fails on a timeout (10 s nested, 60 s parent).
   - `kernel_applies_a_session_mutation_while_an_external_stream_is_pending`, `crates/agent/tests/dispatch.rs:1421`. A real `omp_agent::Kernel` with a scripted model calls one worker-routed tool. The external executor, `MutationGatedExternal` (`:1395`), keeps its stream pending until released. A host task sends `Up::SessionMutation` through `kernel.mailbox()`; the mutation records whether the call already has a tool result and then releases the stream. Pass: the turn completes within 20 s, the mutation saw no tool result yet (`Some(false)`), and the journaled result is the text the stream yields after the release.
 - Where and result: BuildBuddy invocation `3af634ff-d6dd-478d-a535-a999be598015` (2026-12-26, 00:44 to 00:53 UTC, exit 0). The runner fetched `cff29c954f`; the only applied patch was a temporary `justfile` recipe, never committed. `cargo nextest run -p omp-agent -p omp-app --locked --no-fail-fast`, filtered to the two tests: both PASS (0.654 s and 1.977 s); 2 run, 1008 skipped. `cargo clippy -p omp-agent -p omp-app --all-targets --locked` exited 0. Each test ran once, on one Linux runner.
