@@ -4124,6 +4124,7 @@ pub(crate) fn chat_request_with_messages(
 		reasoning:         Setting::Unset,
 		verbosity:         Setting::Unset,
 		cache_retention:   Setting::Unset,
+		cache_limit:       Default::default(),
 		service_tier:      Setting::Unset,
 		sampling:          Sampling::default(),
 		max_output_tokens: None,

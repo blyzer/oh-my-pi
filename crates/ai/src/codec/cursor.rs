@@ -2608,6 +2608,7 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Default::default(),
 			max_output_tokens: None,

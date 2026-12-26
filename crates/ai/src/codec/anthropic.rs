@@ -22,9 +22,9 @@ use crate::{
 	auth::AuthScheme,
 	body::BodySource,
 	call::{
-		CacheRetention, ChatRequest, ContentPart as CanonicalPart, CountTokensRequest, HostedTool,
-		MediaInput, OperationCall, ProviderProof, ReasoningRequest, ReasoningVisibility, Role,
-		Setting, StructuredOutput, ToolChoice, ToolDefinition, ToolResultContent,
+		CacheLimit, CacheRetention, ChatRequest, ContentPart as CanonicalPart, CountTokensRequest,
+		HostedTool, MediaInput, OperationCall, ProviderProof, ReasoningRequest, ReasoningVisibility,
+		Role, Setting, StructuredOutput, ToolChoice, ToolDefinition, ToolResultContent,
 	},
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
@@ -1387,7 +1387,11 @@ pub fn lower_chat(
 	if !matches!(request.verbosity, Setting::Unset) {
 		return Err(capability_error("anthropic.verbosity_unsupported"));
 	}
-	let automatic_ttl = automatic_cache_ttl(&request.cache_retention);
+	let automatic_ttl = if request.cache_limit == CacheLimit::Off {
+		None
+	} else {
+		automatic_cache_ttl(&request.cache_retention)
+	};
 	// The Messages API requires `max_tokens`; use the route output limit or
 	// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` when the catalog
 	// carries no output limit for the route.
@@ -1777,8 +1781,9 @@ const fn ephemeral(ttl: CacheTtl) -> CacheControl {
 /// asks for no cross-request caching.
 ///
 /// `ai_cache_retention auto` is resolved by [`InferenceSettings`] to
-/// [`Setting::Prefer`] [`CacheRetention::Short`] for this codec. `none` lowers
-/// to [`CacheRetention::Request`] and produces no automatic breakpoints.
+/// [`Setting::Prefer`] [`CacheRetention::Short`] for this codec.
+/// [`CacheRetention::Request`] produces no automatic breakpoints; so does
+/// [`CacheLimit::Off`] (`none` or the route flag), checked by the caller.
 /// Explicit [`CanonicalPart::CachePoint`] parts are honoured regardless.
 fn automatic_cache_ttl(setting: &Setting<CacheRetention>) -> Option<CacheTtl> {
 	setting_value(setting)
@@ -2263,6 +2268,7 @@ impl Codec for AnthropicCodec {
 		let OperationCall::Chat(request) = operation else {
 			return Err(capability_error("anthropic.operation.unsupported"));
 		};
+		let limited = super::limit_prompt_cache(request, context.route)?;
 		let target = context
 			.target
 			.ok_or_else(|| encoding_error("anthropic.target.required"))?;
@@ -2276,7 +2282,7 @@ impl Codec for AnthropicCodec {
 			context
 				.policy_model
 				.and_then(|model| model.limits.maximum_output_tokens),
-			request,
+			&limited,
 		)?;
 		let claude_code_oauth = is_claude_code_oauth(context, self.adapter);
 		let has_context_management = body.context_management.is_some();
@@ -3557,6 +3563,7 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: Some(100_000),
@@ -4039,7 +4046,6 @@ mod tests {
 		settings.model.cache_retention = CacheRetentionSetting::None;
 		let mut none = agent_chat(40, 60, Setting::Unset);
 		settings.apply_chat_request(&mut none, ProviderFamily::Other, Some("anthropic"));
-		assert!(matches!(none.cache_retention, Setting::Require(CacheRetention::Request)));
 		let none_body = lower_with_policy(&none, &WirePolicy::baseline(), None, None);
 		assert_eq!(wire_marker_count(&none_body), 0);
 
@@ -4119,7 +4125,33 @@ mod tests {
 				assert_eq!(wire_marker_count(&body), 0);
 				serde_json::to_vec(&body).unwrap()
 			});
-		assert_eq!(unset, off, "`none` sends the same bytes as an unset retention");
+		assert_eq!(unset, off, "request-only retention sends the same bytes as an unset one");
+	}
+
+	/// ADR 0084 R2: under `CacheLimit::Off` no automatic marker is placed, so
+	/// the body is byte-identical to an unset retention.
+	#[test]
+	fn anthropic_cache_off_body_equals_unset_body() {
+		let policy = WirePolicy::baseline();
+		let unset = serde_json::to_vec(&lower_with_policy(
+			&agent_chat(10, 20, Setting::Unset),
+			&policy,
+			None,
+			None,
+		))
+		.unwrap();
+		for retention in [
+			Setting::Unset,
+			Setting::Require(CacheRetention::Request),
+			Setting::Prefer(CacheRetention::Short),
+			Setting::Prefer(CacheRetention::Session),
+			Setting::Prefer(CacheRetention::Long),
+		] {
+			let mut request = agent_chat(10, 20, retention.clone());
+			request.cache_limit = CacheLimit::Off;
+			let body = lower_with_policy(&request, &policy, None, None);
+			assert_eq!(serde_json::to_vec(&body).unwrap(), unset, "retention {retention:?}");
+		}
 	}
 
 	#[test]
@@ -4457,6 +4489,16 @@ mod tests {
 		system: &[&str],
 		affinity: &CallAffinity,
 	) -> EncodedRequest {
+		encode_anthropic_request(kind, canonical_chat(system), affinity, false)
+			.expect("Anthropic request encodes")
+	}
+
+	fn encode_anthropic_request(
+		kind: CredentialKind,
+		request: ChatRequest,
+		affinity: &CallAffinity,
+		disable_prompt_caching: bool,
+	) -> Result<EncodedRequest, Error> {
 		let catalog = Catalog::embedded();
 		let model = catalog
 			.models()
@@ -4477,6 +4519,8 @@ mod tests {
 				route.provider.as_str() == "anthropic" && route.codec.as_str() == "anthropic"
 			})
 			.expect("embedded Anthropic route");
+		let mut route = route.clone();
+		route.capability_limits.disable_prompt_caching = disable_prompt_caching;
 		let wire_model = model
 			.wire_ids
 			.iter()
@@ -4501,16 +4545,80 @@ mod tests {
 				CredentialKind::ApiKey => AuthAuthScheme::ApiKey,
 				_ => panic!("unsupported test credential kind"),
 			}),
-			route,
+			route: &route,
 			target: Some(&target),
 			policy,
 			affinity,
 			..EncodeContext::default()
 		};
 		let codec = AnthropicCodec::direct().with_betas([sf!("route-beta")]);
-		codec
-			.encode(&context, &OperationCall::Chat(Arc::new(canonical_chat(system))))
-			.expect("Anthropic request encodes")
+		codec.encode(&context, &OperationCall::Chat(Arc::new(request)))
+	}
+
+	fn encoded_body_text(encoded: &EncodedRequest) -> String {
+		match &encoded.body {
+			BodySource::Bytes(body) => String::from_utf8(body.to_vec()).expect("UTF-8 body"),
+			_ => panic!("Anthropic body must be bytes"),
+		}
+	}
+
+	fn cacheable_chat(retention: Setting<CacheRetention>) -> ChatRequest {
+		let mut request = canonical_chat(&["stable system"]);
+		request.cache_retention = retention;
+		request
+	}
+
+	/// ADR 0084 R2: the route flag `disable_prompt_caching` turns caching off
+	/// on the Anthropic codec too, so the body equals an unset retention.
+	#[test]
+	fn anthropic_disabled_route_places_no_markers() {
+		let none = CallAffinity::none();
+		let short = || cacheable_chat(Setting::Prefer(CacheRetention::Short));
+		let open = encode_anthropic_request(CredentialKind::ApiKey, short(), &none, false)
+			.expect("open route encodes");
+		assert!(encoded_body_text(&open).contains("\"cache_control\""), "open route places markers");
+		let disabled = encode_anthropic_request(CredentialKind::ApiKey, short(), &none, true)
+			.expect("disabled route encodes");
+		let unset = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			cacheable_chat(Setting::Unset),
+			&none,
+			false,
+		)
+		.expect("unset retention encodes");
+		assert!(!encoded_body_text(&disabled).contains("\"cache_control\""));
+		assert_eq!(encoded_body_text(&disabled), encoded_body_text(&unset));
+	}
+
+	/// ADR 0084 R2 and R5: a caller requirement for cross-request retention is
+	/// rejected before sending under `Off`, whether the request or the route set
+	/// it. `Prefer` and request-only retention are sent without markers.
+	#[test]
+	fn anthropic_require_short_under_off_rejects_before_send() {
+		let none = CallAffinity::none();
+		for retention in [CacheRetention::Short, CacheRetention::Session, CacheRetention::Long] {
+			for route_flag in [false, true] {
+				let mut request = cacheable_chat(Setting::Require(retention));
+				if !route_flag {
+					request.cache_limit = CacheLimit::Off;
+				}
+				let Err(error) =
+					encode_anthropic_request(CredentialKind::ApiKey, request, &none, route_flag)
+				else {
+					panic!("{retention:?} with route flag {route_flag} is rejected before sending");
+				};
+				assert_eq!(error.kind, ErrorKind::CapabilityMismatch, "{retention:?} {route_flag}");
+			}
+		}
+		for retention in
+			[Setting::Prefer(CacheRetention::Short), Setting::Require(CacheRetention::Request)]
+		{
+			let mut request = cacheable_chat(retention);
+			request.cache_limit = CacheLimit::Off;
+			let encoded = encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+				.expect("sent under Off");
+			assert!(!encoded_body_text(&encoded).contains("\"cache_control\""));
+		}
 	}
 
 	#[test]

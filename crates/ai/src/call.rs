@@ -989,6 +989,21 @@ pub enum CacheRetention {
 	Long,
 }
 
+/// Upper bound on prompt caching, set by the user or the route and enforced by
+/// codecs (ADR 0084 R2).
+///
+/// It is not a [`Setting`]: routing never reads it, so [`Self::Off`] adds no
+/// capability requirement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CacheLimit {
+	/// Send no automatic cache field. A caller requirement for retention beyond
+	/// the request is rejected before sending.
+	Off,
+	/// No limit.
+	#[default]
+	Unlimited,
+}
+
 /// Sampling controls whose absence preserves provider defaults.
 #[derive(Clone, Debug, Default)]
 pub struct Sampling {
@@ -1067,6 +1082,8 @@ pub struct ChatRequest {
 	pub verbosity:         Setting<TextVerbosity>,
 	/// Prompt-cache retention intent.
 	pub cache_retention:   Setting<CacheRetention>,
+	/// Prompt-cache limit, enforced by codecs.
+	pub cache_limit:       CacheLimit,
 	/// Service-tier intent.
 	pub service_tier:      Setting<ServiceTier>,
 	/// Sampling settings.

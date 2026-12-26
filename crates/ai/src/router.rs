@@ -1849,6 +1849,7 @@ mod tests {
 				reasoning:         Setting::Unset,
 				verbosity:         Setting::Unset,
 				cache_retention:   Setting::Unset,
+				cache_limit:       Default::default(),
 				service_tier:      Setting::Unset,
 				sampling:          Sampling::default(),
 				max_output_tokens: None,
@@ -1876,5 +1877,105 @@ mod tests {
 		assert!(!anthropic_thinking_binds_model(Some(&superseded), &anthropic, &codec));
 		// A history without any assistant turn never binds.
 		assert!(!anthropic_thinking_binds_model(None, &anthropic, &codec));
+	}
+
+	/// A chat request after the settings pass for `ai_cache_retention`.
+	fn chat_after_cache_setting(
+		setting: omp_catalog::settings::CacheRetentionSetting,
+	) -> OperationCall {
+		use crate::call::{CacheLimit, ChatRequest, NegotiationPolicy, Sampling, Setting};
+
+		let mut settings = crate::settings::InferenceSettings::default();
+		settings.model.cache_retention = setting;
+		let mut chat = ChatRequest {
+			messages:          Arc::from([]),
+			tools:             Arc::from([]),
+			hosted_tools:      Arc::from([]),
+			tool_choice:       Setting::Unset,
+			output:            Setting::Unset,
+			reasoning:         Setting::Unset,
+			verbosity:         Setting::Unset,
+			cache_retention:   Setting::Unset,
+			cache_limit:       CacheLimit::Unlimited,
+			service_tier:      Setting::Unset,
+			sampling:          Sampling::default(),
+			max_output_tokens: None,
+			top_logprobs:      None,
+			safety:            Arc::from([]),
+			negotiation:       NegotiationPolicy::default(),
+			forced_call:       None,
+		};
+		settings.apply_chat_request(&mut chat, omp_catalog::ProviderFamily::Other, None);
+		OperationCall::Chat(Arc::new(chat))
+	}
+
+	/// ADR 0084 R2: `none` is a codec-enforced limit, not a capability the
+	/// route must offer, so it adds no `chat.prompt_cache` requirement.
+	#[test]
+	fn cache_off_adds_no_routing_requirement() {
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		let off = chat_after_cache_setting(CacheRetentionSetting::None);
+		let OperationCall::Chat(request) = &off else {
+			unreachable!("chat request")
+		};
+		assert_eq!(request.cache_limit, crate::call::CacheLimit::Off);
+		assert!(
+			extract_requirements(&off)
+				.iter()
+				.all(|requirement| requirement.feature.0.as_str() != "chat.prompt_cache"),
+			"Off adds no prompt-cache requirement",
+		);
+		let short = chat_after_cache_setting(CacheRetentionSetting::Short);
+		assert!(
+			extract_requirements(&short)
+				.iter()
+				.any(|requirement| requirement.feature.0.as_str() == "chat.prompt_cache"),
+			"a retention setting still states its preference",
+		);
+	}
+
+	/// ADR 0084 R2 (delta row 1): an off request negotiates on a model whose
+	/// catalog marks prompt caching unsupported; the former `Require(Request)`
+	/// lowering did not.
+	#[test]
+	fn cache_off_request_routes_to_model_without_prompt_caching() {
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		let catalog = crate::catalog::snapshot::Catalog::embedded();
+		let mut model = PolicyModel::from(
+			catalog
+				.models()
+				.iter()
+				.find(|model| model.capabilities.chat.is_some())
+				.expect("embedded chat model"),
+		);
+		model
+			.capabilities
+			.chat
+			.as_mut()
+			.expect("chat capabilities")
+			.prompt_caching = Availability::Unsupported;
+		let negotiates = |operation: &OperationCall| {
+			let requirements = extract_requirements(operation);
+			let evidence = requirements
+				.iter()
+				.map(|requirement| catalog_capability_evidence(&model, requirement))
+				.collect::<Vec<_>>();
+			negotiate(&requirements, &evidence, operation_policy(operation)).is_ok()
+		};
+		assert!(negotiates(&chat_after_cache_setting(CacheRetentionSetting::None)));
+
+		let OperationCall::Chat(request) = chat_after_cache_setting(CacheRetentionSetting::Auto)
+		else {
+			unreachable!("chat request")
+		};
+		let mut required = (*request).clone();
+		required.cache_retention =
+			crate::call::Setting::Require(crate::call::CacheRetention::Request);
+		assert!(
+			!negotiates(&OperationCall::Chat(Arc::new(required))),
+			"a required retention still needs a caching model",
+		);
 	}
 }

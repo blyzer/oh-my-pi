@@ -21,8 +21,9 @@ use crate::{
 	answer::{Artifact, ArtifactBody, GenerationEvent, GenerationSummary, ImageArtifact},
 	body::BodySource,
 	call::{
-		Background, ChatRequest, Dimensions, FREEFORM_INPUT_PROPERTY, ImageFormat, ImageQuality,
-		ImageRequest, MediaInput, OpaqueJson, OperationCall, Setting, ToolInputConstraint,
+		Background, CacheLimit, ChatRequest, Dimensions, FREEFORM_INPUT_PROPERTY, ImageFormat,
+		ImageQuality, ImageRequest, MediaInput, OpaqueJson, OperationCall, Setting,
+		ToolInputConstraint,
 	},
 	catalog::{
 		ModalityBits, OperationKind, ProviderId, ReasoningEffort, RouteId, ThinkingEffort,
@@ -3169,7 +3170,13 @@ impl OpenAiResponsesCodec {
 			(verbosity.is_some() || format.is_some())
 				.then_some(ResponsesTextOptions { verbosity, format })
 		};
-		let prompt_cache_retention =
+		// ADR 0084 R2: under Off no automatic cache field is sent. Explicit
+		// breakpoints and their options keep today's behaviour.
+		let cache_off = request.cache_limit == CacheLimit::Off
+			|| context.route.capability_limits.disable_prompt_caching;
+		let prompt_cache_retention = if cache_off {
+			None
+		} else {
 			self
 				.options
 				.prompt_cache_retention
@@ -3181,7 +3188,8 @@ impl OpenAiResponsesCodec {
 						Some(sf!("24h"))
 					},
 					Setting::Unset | Setting::Require(_) | Setting::Prefer(_) => None,
-				});
+				})
+		};
 		let prompt_cache_options = has_prompt_cache_breakpoint.then(|| {
 			let ttl = context
 				.policy
@@ -3192,9 +3200,10 @@ impl OpenAiResponsesCodec {
 		});
 		let cache_control = (context.policy.cache.control_format
 			== Some(CacheControlFormat::Anthropic)
+			&& !cache_off
 			&& !matches!(request.cache_retention, Setting::Unset))
 		.then(|| ResponsesCacheControl { kind: sf!("ephemeral") });
-		let prompt_cache_key = if context.route.capability_limits.disable_prompt_caching {
+		let prompt_cache_key = if cache_off {
 			None
 		} else {
 			context
@@ -4127,8 +4136,9 @@ impl Codec for OpenAiResponsesCodec {
 		let OperationCall::Chat(request) = operation else {
 			return Err(encoding_error("responses_operation_unsupported"));
 		};
+		let request = super::limit_prompt_cache(request, context.route)?;
 		let encoded = self
-			.encode_chat(context, request)
+			.encode_chat(context, &request)
 			.map_err(|error| match error {
 				ResponsesEncodeError::MismatchedProviderProof => {
 					encoding_error("mismatched_responses_provider_proof")
@@ -4226,11 +4236,11 @@ mod tests {
 	use omp_core::{Str, sf};
 
 	use super::{
-		EncodedResponses, HostedImageDecoder, OpenAiResponsesCodec, OpenAiResponsesDecoder,
-		OpenAiResponsesOptions, ResponsesContinuationFailure, ResponsesDecoderAdapter,
-		ResponsesEncodeError, ResponsesErrorEvidence, ResponsesImageDetail, ResponsesInputItem,
-		ResponsesInputItemKind, ResponsesProjection, ResponsesProviderProof, ResponsesRole,
-		ResponsesToolOutput, ResponsesToolOutputPart, classify_continuation_error,
+		CacheLimit, EncodedResponses, HostedImageDecoder, OpenAiResponsesCodec,
+		OpenAiResponsesDecoder, OpenAiResponsesOptions, ResponsesContinuationFailure,
+		ResponsesDecoderAdapter, ResponsesEncodeError, ResponsesErrorEvidence, ResponsesImageDetail,
+		ResponsesInputItem, ResponsesInputItemKind, ResponsesProjection, ResponsesProviderProof,
+		ResponsesRole, ResponsesToolOutput, ResponsesToolOutputPart, classify_continuation_error,
 		encode_provider_proof, hoist_interleaved_tool_batch_messages,
 	};
 	use crate::{
@@ -4278,6 +4288,7 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
@@ -4414,6 +4425,99 @@ mod tests {
 			.expect("cache request encodes")
 			.request
 			.prompt_cache_key
+	}
+
+	/// Runs `encode` on the embedded Responses route with every automatic cache
+	/// source present: an affinity key, an adapter key and retention, long
+	/// retention support and the Anthropic `cache_control` format.
+	fn with_every_cache_source<T>(
+		encode: impl FnOnce(&OpenAiResponsesCodec, &EncodeContext<'_>) -> T,
+	) -> T {
+		let catalog = Catalog::embedded();
+		let (model, route, target) = embedded_openai_responses_fixture(catalog);
+		let mut wire = catalog
+			.wire_policy(&model.wire_policy)
+			.expect("embedded Responses wire policy")
+			.clone();
+		wire.cache.control_format = Some(policy::CacheControlFormat::Anthropic);
+		wire.cache.supports_long_retention = Some(true);
+		let affinity =
+			CallAffinity { prompt_cache: Some(sf!("invocation-cache")), ..CallAffinity::none() };
+		let request_id = RequestId::new("responses-cache-limit");
+		let context = EncodeContext {
+			request_id: &request_id,
+			route: &route,
+			target: Some(&target),
+			policy: &wire,
+			affinity: &affinity,
+			..EncodeContext::default()
+		};
+		let codec = OpenAiResponsesCodec::new(OpenAiResponsesOptions {
+			prompt_cache_key: Some(sf!("adapter-key")),
+			prompt_cache_retention: Some(sf!("24h")),
+			..OpenAiResponsesOptions::default()
+		});
+		encode(&codec, &context)
+	}
+
+	/// ADR 0084 R2: under `CacheLimit::Off` Responses sends no key (affinity or
+	/// adapter), no retention (adapter or intent), no options and no
+	/// request-level `cache_control`.
+	#[test]
+	fn responses_cache_off_sends_no_cache_field() {
+		let request = |limit| {
+			let mut request = empty_chat_request();
+			request.cache_retention = Setting::Prefer(crate::call::CacheRetention::Long);
+			request.cache_limit = limit;
+			request
+		};
+		let open = with_every_cache_source(|codec, context| {
+			codec
+				.encode_chat(context, &request(CacheLimit::Unlimited))
+				.expect("open request encodes")
+		});
+		assert_eq!(open.request.prompt_cache_key.as_deref(), Some("invocation-cache"));
+		assert_eq!(open.request.prompt_cache_retention.as_deref(), Some("24h"));
+		assert!(open.request.cache_control.is_some());
+
+		let off = with_every_cache_source(|codec, context| {
+			codec
+				.encode_chat(context, &request(CacheLimit::Off))
+				.expect("off request encodes")
+		});
+		assert_eq!(off.request.prompt_cache_key, None);
+		assert_eq!(off.request.prompt_cache_retention, None);
+		assert_eq!(off.request.prompt_cache_options, None);
+		assert_eq!(off.request.cache_control, None);
+	}
+
+	/// ADR 0084 R2 and R5: a caller requirement for cross-request retention is
+	/// rejected before sending under `Off`; `Prefer` is sent.
+	#[test]
+	fn responses_require_session_under_off_rejects_before_send() {
+		for retention in [
+			crate::call::CacheRetention::Session,
+			crate::call::CacheRetention::Short,
+			crate::call::CacheRetention::Long,
+		] {
+			let mut request = empty_chat_request();
+			request.cache_retention = Setting::Require(retention);
+			request.cache_limit = CacheLimit::Off;
+			let Err(error) = with_every_cache_source(|codec, context| {
+				codec.encode(context, &OperationCall::Chat(Arc::new(request)))
+			}) else {
+				panic!("{retention:?} is rejected before sending");
+			};
+			assert_eq!(error.kind, crate::error::ErrorKind::CapabilityMismatch, "{retention:?}");
+		}
+		let mut request = empty_chat_request();
+		request.cache_retention = Setting::Prefer(crate::call::CacheRetention::Session);
+		request.cache_limit = CacheLimit::Off;
+		with_every_cache_source(|codec, context| {
+			codec
+				.encode(context, &OperationCall::Chat(Arc::new(request)))
+				.expect("Prefer is sent under Off")
+		});
 	}
 
 	fn image_request() -> ImageRequest {
@@ -5284,6 +5388,7 @@ mod tests {
 			}),
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling {
 				presence_penalty: Some(0.5),
@@ -6047,6 +6152,7 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,

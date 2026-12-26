@@ -21,8 +21,9 @@ use url::Url;
 use crate::{
 	body::BodySource,
 	call::{
-		CacheRetention, ChatRequest, ContentPart, MediaInput, Message, OpaqueJson, OperationCall,
-		ProviderProof, ReasoningVisibility, Role, Setting, ToolChoice, ToolResultContent,
+		CacheLimit, CacheRetention, ChatRequest, ContentPart, MediaInput, Message, OpaqueJson,
+		OperationCall, ProviderProof, ReasoningVisibility, Role, Setting, ToolChoice,
+		ToolResultContent,
 	},
 	codec::{
 		Codec, DecodeContext, Decoder, DecoderState, EncodeContext, EncodedRequest,
@@ -497,6 +498,8 @@ fn encode_converse_request(
 	context: &EncodeContext<'_>,
 	options: &BedrockOptions,
 ) -> Result<Bytes, Error> {
+	let limited = super::limit_prompt_cache(request, context.route)?;
+	let request = &*limited;
 	if request.top_logprobs.is_some() {
 		return Err(encoding_error(ErrorKind::CapabilityMismatch, "bedrock.logprobs.unsupported"));
 	}
@@ -557,6 +560,7 @@ fn encode_converse_request(
 		)?;
 	}
 	if !explicit_cache
+		&& request.cache_limit != CacheLimit::Off
 		&& let Some(retention) = setting_value(&request.cache_retention)
 		&& !matches!(retention, CacheRetention::Request)
 		&& context.policy.cache.prompt_cache_mode == Some(PromptCacheMode::Explicit)
@@ -2487,7 +2491,7 @@ mod tests {
 		interleaved: bool,
 		configure: impl FnOnce(&mut WirePolicy),
 	) -> Bytes {
-		encode_fixture_full(request, options, mode, interleaved, false, configure)
+		encode_fixture_full(request, options, mode, interleaved, false, false, configure)
 	}
 
 	fn encode_fixture_full(
@@ -2496,6 +2500,7 @@ mod tests {
 		mode: ThinkingMode,
 		interleaved: bool,
 		prefix_binding: bool,
+		disable_prompt_caching: bool,
 		configure: impl FnOnce(&mut WirePolicy),
 	) -> Bytes {
 		let catalog = Catalog::embedded();
@@ -2565,10 +2570,12 @@ mod tests {
 			wire_model,
 		};
 		let policy_model = PolicyModel::from(model);
+		let mut route = route.clone();
+		route.capability_limits.disable_prompt_caching = disable_prompt_caching;
 		let request_id = RequestId::new("bedrock-fixture");
 		let context = EncodeContext {
 			request_id: &request_id,
-			route,
+			route: &route,
 			target: Some(&target),
 			policy_model: Some(&policy_model),
 			policy: &policy,
@@ -2589,6 +2596,7 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
@@ -2796,6 +2804,7 @@ mod tests {
 			ThinkingMode::AnthropicAdaptive,
 			false,
 			true,
+			false,
 			|_| {},
 		))
 		.expect("prefix-bound request is JSON");
@@ -2977,8 +2986,8 @@ mod tests {
 		);
 		assert_eq!(explicit["system"][1], serde_json::json!({"cachePoint":{"type":"default"}}),);
 
-		// `none` lowers to `Require(Request)`: explicit cache-capable routes must
-		// still leave it marker-free rather than treating every non-Unset value
+		// Request-only retention: explicit cache-capable routes must still
+		// leave it marker-free rather than treating every non-Unset value
 		// as permission to add checkpoints.
 		request.cache_retention = Setting::Require(CacheRetention::Request);
 		let explicit_none = encode_fixture_with_policy(
@@ -2994,6 +3003,80 @@ mod tests {
 		let explicit_none: Value =
 			serde_json::from_slice(&explicit_none).expect("explicit none cache request is JSON");
 		assert!(!explicit_none.to_string().contains("cachePoint"));
+	}
+
+	fn explicit_cache_policy(policy: &mut WirePolicy) {
+		policy.cache.prompt_cache_mode = Some(PromptCacheMode::Explicit);
+		policy.cache.maximum_checkpoints = Some(2);
+	}
+
+	fn cacheable_bedrock_request(retention: Setting<CacheRetention>) -> ChatRequest {
+		let mut request = base_request(vec![
+			text_message(Role::System, "stable system"),
+			text_message(Role::User, "cache me"),
+		]);
+		request.cache_retention = retention;
+		request
+	}
+
+	/// ADR 0084 R2: under `CacheLimit::Off` no automatic cache point is placed,
+	/// so the body equals an unset retention.
+	#[test]
+	fn bedrock_cache_off_places_no_cache_point() {
+		let options = BedrockOptions::default();
+		let unset = encode_fixture_with_policy(
+			&cacheable_bedrock_request(Setting::Unset),
+			&options,
+			ThinkingMode::Budget,
+			false,
+			explicit_cache_policy,
+		);
+		for retention in
+			[Setting::Prefer(CacheRetention::Short), Setting::Prefer(CacheRetention::Long)]
+		{
+			let mut request = cacheable_bedrock_request(retention);
+			let open = encode_fixture_with_policy(
+				&request,
+				&options,
+				ThinkingMode::Budget,
+				false,
+				explicit_cache_policy,
+			);
+			assert!(String::from_utf8_lossy(&open).contains("cachePoint"), "open request caches");
+			request.cache_limit = CacheLimit::Off;
+			let off = encode_fixture_with_policy(
+				&request,
+				&options,
+				ThinkingMode::Budget,
+				false,
+				explicit_cache_policy,
+			);
+			assert_eq!(off, unset);
+		}
+	}
+
+	/// ADR 0084 R2: the route flag `disable_prompt_caching` turns caching off
+	/// on Bedrock too.
+	#[test]
+	fn bedrock_disabled_route_places_no_cache_point() {
+		let options = BedrockOptions::default();
+		let unset = encode_fixture_with_policy(
+			&cacheable_bedrock_request(Setting::Unset),
+			&options,
+			ThinkingMode::Budget,
+			false,
+			explicit_cache_policy,
+		);
+		let disabled = encode_fixture_full(
+			&cacheable_bedrock_request(Setting::Prefer(CacheRetention::Short)),
+			&options,
+			ThinkingMode::Budget,
+			false,
+			false,
+			true,
+			explicit_cache_policy,
+		);
+		assert_eq!(disabled, unset);
 	}
 
 	#[test]

@@ -17,7 +17,7 @@ use strum::{Display, EnumString, IntoStaticStr, VariantNames};
 
 use crate::{
 	Call,
-	call::{CacheRetention, ChatRequest, OperationCall, Setting, TextVerbosity},
+	call::{CacheLimit, CacheRetention, ChatRequest, OperationCall, Setting, TextVerbosity},
 	layer::retry::RetryBackoff,
 	receipt::ExecutionBudget,
 };
@@ -557,6 +557,12 @@ impl InferenceSettings {
 		self
 			.sampling
 			.apply(chat, top_k, penalties, openai_chat, openai_responses);
+		// ADR 0084 R2: `none` is a limit, not a retention request, so it adds no
+		// routing requirement. It applies outside the `Unset` guard: explicit
+		// caller intent cannot bypass it.
+		if self.model.cache_retention == CacheRetentionSetting::None {
+			chat.cache_limit = CacheLimit::Off;
+		}
 		if matches!(chat.cache_retention, Setting::Unset) {
 			chat.cache_retention = match self.model.cache_retention {
 				CacheRetentionSetting::Auto
@@ -564,8 +570,7 @@ impl InferenceSettings {
 				{
 					Setting::Prefer(CacheRetention::Short)
 				},
-				CacheRetentionSetting::Auto => Setting::Unset,
-				CacheRetentionSetting::None => Setting::Require(CacheRetention::Request),
+				CacheRetentionSetting::Auto | CacheRetentionSetting::None => Setting::Unset,
 				CacheRetentionSetting::Short => Setting::Prefer(CacheRetention::Short),
 				CacheRetentionSetting::Long => Setting::Prefer(CacheRetention::Long),
 			};
@@ -1381,6 +1386,56 @@ mod tests {
 		assert!(settings.retry.validate());
 		assert!(settings.sampling.validate());
 		assert!(settings.providers.validate());
+	}
+
+	fn empty_chat() -> ChatRequest {
+		ChatRequest {
+			messages:          sync::Arc::from([]),
+			tools:             sync::Arc::from([]),
+			hosted_tools:      sync::Arc::from([]),
+			tool_choice:       Setting::Unset,
+			output:            Setting::Unset,
+			reasoning:         Setting::Unset,
+			verbosity:         Setting::Unset,
+			cache_retention:   Setting::Unset,
+			cache_limit:       CacheLimit::Unlimited,
+			service_tier:      Setting::Unset,
+			sampling:          crate::call::Sampling::default(),
+			max_output_tokens: None,
+			top_logprobs:      None,
+			safety:            sync::Arc::from([]),
+			negotiation:       crate::call::NegotiationPolicy::default(),
+			forced_call:       None,
+		}
+	}
+
+	/// ADR 0084 R2: `none` sets the limit and requests no retention, before
+	/// routing (no codec) and after it, and also over explicit caller intent.
+	#[test]
+	fn cache_none_sets_limit_off_and_leaves_retention_unset() {
+		let mut settings = InferenceSettings::default();
+		settings.model.cache_retention = CacheRetentionSetting::None;
+		for codec in [None, Some("anthropic"), Some("bedrock-converse"), Some("openai-responses")] {
+			let mut chat = empty_chat();
+			settings.apply_chat_request(&mut chat, omp_catalog::ProviderFamily::Other, codec);
+			assert_eq!(chat.cache_limit, CacheLimit::Off, "codec {codec:?}");
+			assert!(matches!(chat.cache_retention, Setting::Unset), "codec {codec:?}");
+		}
+		let mut explicit = empty_chat();
+		explicit.cache_retention = Setting::Prefer(CacheRetention::Short);
+		settings.apply_chat_request(
+			&mut explicit,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+		);
+		assert_eq!(explicit.cache_limit, CacheLimit::Off);
+		assert!(matches!(explicit.cache_retention, Setting::Prefer(CacheRetention::Short)));
+
+		settings.model.cache_retention = CacheRetentionSetting::Auto;
+		let mut auto = empty_chat();
+		settings.apply_chat_request(&mut auto, omp_catalog::ProviderFamily::Other, Some("anthropic"));
+		assert_eq!(auto.cache_limit, CacheLimit::Unlimited);
+		assert!(matches!(auto.cache_retention, Setting::Prefer(CacheRetention::Short)));
 	}
 
 	#[test]

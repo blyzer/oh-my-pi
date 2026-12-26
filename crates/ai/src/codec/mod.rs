@@ -1,6 +1,7 @@
 //! Sans-I/O wire-codec contracts shared by every inference transport.
 
 use std::{
+	borrow::Cow,
 	fmt,
 	future::Future,
 	pin::Pin,
@@ -31,11 +32,14 @@ use crate::{
 	},
 	auth::{AuthScheme, BodyPlacement, CredentialApplyError, lease::AppliedCredentials},
 	body::{AttemptEvidenceHandle, BodySource},
-	call::{AccountRoutingContext, CallAffinity, OperationCall, SessionRequest},
-	error::Error,
+	call::{
+		AccountRoutingContext, CacheLimit, CacheRetention, CallAffinity, ChatRequest, OperationCall,
+		SessionRequest, Setting,
+	},
+	error::{Error, ErrorDetail, ErrorKind},
 	event::{ChatEvent, FinishReason, WorkflowResponse},
 	id::{AccountId, PrincipalId, RequestId, ToolCallId},
-	receipt::{Adjustment, Usage},
+	receipt::{Adjustment, ExecutionReceipt, ReasonId, Usage},
 	session::ServerStateBinding,
 	transport::{Frame, FramingProtocol},
 };
@@ -1361,6 +1365,41 @@ pub struct HandshakenResponse {
 	pub control:  Option<flume::Sender<ProviderControlInput>>,
 	/// Owned realtime session; present exactly when `events` is absent.
 	pub realtime: Option<RealtimeSession>,
+}
+
+/// Folds the route's `disable_prompt_caching` flag into the request's
+/// [`CacheLimit`] and rejects caller intent that the limit forbids (ADR 0084
+/// R2, R5).
+///
+/// Under [`CacheLimit::Off`] a caller [`Setting::Require`] of any retention
+/// beyond the request is rejected before sending. [`Setting::Prefer`] is
+/// accepted; codecs then send no automatic cache field. The request is copied
+/// only when the route lowers its limit.
+pub(crate) fn limit_prompt_cache<'r>(
+	request: &'r ChatRequest,
+	route: &RouteDef,
+) -> Result<Cow<'r, ChatRequest>, Error> {
+	let limit = if route.capability_limits.disable_prompt_caching {
+		CacheLimit::Off
+	} else {
+		request.cache_limit
+	};
+	if limit == CacheLimit::Off
+		&& matches!(
+			request.cache_retention,
+			Setting::Require(CacheRetention::Session | CacheRetention::Short | CacheRetention::Long)
+		) {
+		return Err(Error::planning(
+			ErrorKind::CapabilityMismatch,
+			ErrorDetail::capability(sf!("chat.prompt_cache"), ReasonId(sf!("prompt_cache.off"))),
+			ExecutionReceipt::default(),
+		));
+	}
+	Ok(if limit == request.cache_limit {
+		Cow::Borrowed(request)
+	} else {
+		Cow::Owned(ChatRequest { cache_limit: limit, ..request.clone() })
+	})
 }
 
 #[cfg(test)]

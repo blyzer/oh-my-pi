@@ -904,6 +904,7 @@ mod tests {
 				reasoning:         Setting::default(),
 				verbosity:         Setting::default(),
 				cache_retention:   Setting::default(),
+				cache_limit:       Default::default(),
 				service_tier:      Setting::default(),
 				sampling:          Sampling::default(),
 				max_output_tokens: None,

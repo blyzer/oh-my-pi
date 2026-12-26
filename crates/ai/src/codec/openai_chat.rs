@@ -26,9 +26,9 @@ use strum::EnumString;
 use crate::{
 	body::BodySource,
 	call::{
-		ChatRequest, ContentPart, HostedTool, MediaInput, Message, OperationCall, ReasoningRequest,
-		ReasoningVisibility, Role, Setting, StructuredOutput, ToolChoice, ToolDefinition,
-		ToolResultContent,
+		CacheLimit, ChatRequest, ContentPart, HostedTool, MediaInput, Message, OperationCall,
+		ReasoningRequest, ReasoningVisibility, Role, Setting, StructuredOutput, ToolChoice,
+		ToolDefinition, ToolResultContent,
 	},
 	codec::{
 		Codec, DecodeContext, Decoder, DecoderState, EncodeContext, EncodedRequest,
@@ -583,7 +583,15 @@ impl OpenAiChatCodec {
 		let (prompt_cache_key, prompt_cache_options, provider, provider_options, tool_stream) =
 			lower_adapter(self.adapter.as_ref());
 		let service_tier = lower_service_tier(&request.service_tier);
-		let cache_requested = !matches!(&request.cache_retention, Setting::Unset);
+		// ADR 0084 R2: under Off the adapter key and retention are stripped, and
+		// a preferred retention without an adapter option is sent uncached.
+		let cache_off = request.cache_limit == CacheLimit::Off;
+		let (prompt_cache_key, prompt_cache_options) = if cache_off {
+			(None, None)
+		} else {
+			(prompt_cache_key, prompt_cache_options)
+		};
+		let cache_requested = !cache_off && !matches!(&request.cache_retention, Setting::Unset);
 		if cache_requested && prompt_cache_key.is_none() && prompt_cache_options.is_none() {
 			return Err(capability_error());
 		}
@@ -660,6 +668,8 @@ impl Codec for OpenAiChatCodec {
 		let OperationCall::Chat(request) = operation else {
 			return Err(capability_error());
 		};
+		let limited = super::limit_prompt_cache(request, context.route)?;
+		let request = &*limited;
 		let target = context
 			.target
 			.filter(|_| context.policy_model.is_some())
@@ -667,7 +677,7 @@ impl Codec for OpenAiChatCodec {
 		validate_thinking_selection(request, context.thinking_selection)?;
 		let mut selected = self.clone();
 		selected.profile.apply_policy(context.policy);
-		if !context.route.capability_limits.disable_prompt_caching
+		if request.cache_limit != CacheLimit::Off
 			&& let Some(key) = context.affinity.prompt_cache.as_ref()
 			&& let Some(OpenAiChatAdapterOptions::OpenAi(options)) = selected.adapter.as_mut()
 		{
@@ -2908,9 +2918,9 @@ mod tests {
 	use crate::{
 		body::BodySource,
 		call::{
-			CallAffinity, ChatRequest, ContentPart, MediaInput, Message, NegotiationPolicy,
-			OpaqueJson, OperationCall, ReasoningRequest, ReasoningVisibility, Role, Sampling, Setting,
-			ToolChoice, ToolDefinition, ToolInputConstraint, ToolResultContent,
+			CacheLimit, CallAffinity, ChatRequest, ContentPart, MediaInput, Message,
+			NegotiationPolicy, OpaqueJson, OperationCall, ReasoningRequest, ReasoningVisibility, Role,
+			Sampling, Setting, ToolChoice, ToolDefinition, ToolInputConstraint, ToolResultContent,
 		},
 		catalog::ReasoningEffort,
 		codec::{Codec, Decoder, EncodeContext, RawEvent},
@@ -2931,6 +2941,7 @@ mod tests {
 			reasoning: Setting::Unset,
 			verbosity: Setting::Unset,
 			cache_retention: Setting::Unset,
+			cache_limit: Default::default(),
 			service_tier: Setting::Unset,
 			sampling: Sampling::default(),
 			max_output_tokens: None,
@@ -4948,6 +4959,63 @@ mod tests {
 			Some(OpenAiChatAdapterOptions::OpenAi(OpenAiOptions::default())),
 		);
 		assert!(wire.get("prompt_cache_key").is_none());
+	}
+
+	/// ADR 0084 R2 (delta row 2): under `CacheLimit::Off` a request without
+	/// adapter cache options is sent, where a cache request used to be a
+	/// capability error.
+	#[test]
+	fn chat_cache_off_without_adapter_options_sends() {
+		let codec = OpenAiChatCodec::new(OpenAiChatProfile::default(), None);
+		let mut preferred = request(Arc::from([text_message("hello")]));
+		preferred.cache_retention = Setting::Prefer(crate::call::CacheRetention::Short);
+		assert!(codec.encode_chat("gpt", &preferred).is_err(), "no Off limit: capability error");
+		for retention in [Setting::Unset, Setting::Prefer(crate::call::CacheRetention::Short)] {
+			let mut off = request(Arc::from([text_message("hello")]));
+			off.cache_retention = retention;
+			off.cache_limit = CacheLimit::Off;
+			let wire = encode_embedded(
+				&policy::WirePolicy::baseline(),
+				None,
+				off,
+				&CallAffinity::none(),
+				None,
+			);
+			assert!(wire.get("prompt_cache_key").is_none());
+			assert!(wire.get("prompt_cache_options").is_none());
+		}
+	}
+
+	/// ADR 0084 R2 (delta rows 4 and 5): under `CacheLimit::Off` the affinity
+	/// key and the adapter key and retention are all stripped.
+	#[test]
+	fn chat_cache_off_strips_adapter_key_and_retention() {
+		let affinity = CallAffinity {
+			prompt_cache: Some(omp_core::sf!("invocation-cache")),
+			..CallAffinity::none()
+		};
+		let adapter = || {
+			Some(OpenAiChatAdapterOptions::OpenAi(OpenAiOptions {
+				prompt_cache_key: Some(omp_core::sf!("adapter-key")),
+				prompt_cache_retention: Some(omp_core::sf!("24h")),
+				..OpenAiOptions::default()
+			}))
+		};
+		let open = encode_embedded(
+			&policy::WirePolicy::baseline(),
+			None,
+			request(Arc::from([text_message("hello")])),
+			&affinity,
+			adapter(),
+		);
+		assert_eq!(open["prompt_cache_key"], "invocation-cache");
+		assert!(open.get("prompt_cache_options").is_some());
+
+		let mut off = request(Arc::from([text_message("hello")]));
+		off.cache_limit = CacheLimit::Off;
+		let wire = encode_embedded(&policy::WirePolicy::baseline(), None, off, &affinity, adapter());
+		assert!(wire.get("prompt_cache_key").is_none());
+		assert!(wire.get("prompt_cache_options").is_none());
 	}
 
 	#[test]
