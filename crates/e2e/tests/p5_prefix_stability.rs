@@ -160,6 +160,7 @@ async fn p5_snapcompact_archive_preserves_every_system_band_hash() {
 		verbosity:         omp_ai::Setting::Unset,
 		cache_retention:   omp_ai::Setting::Unset,
 		cache_limit:       Default::default(),
+		cache_scope:       Default::default(),
 		service_tier:      omp_ai::Setting::Unset,
 		sampling:          omp_ai::Sampling::default(),
 		max_output_tokens: None,

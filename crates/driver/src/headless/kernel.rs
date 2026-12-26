@@ -369,12 +369,23 @@ impl ProductionInference {
 			.model(&self.model)
 			.map(|spec| spec.service_tier_family)
 			.unwrap_or_default();
-		omp_ai::settings::InferenceSettings::from_con(&self.con).apply_chat_request(
-			request,
-			tier_family,
-			None,
-		);
+		apply_pre_route_settings(&self.con, request, tier_family);
 	}
+}
+
+/// The inference settings pass before routing. It reads the live `con`, so a
+/// session value set after the stack's settings snapshot was built rides the
+/// request to the pass after routing (ADR 0084 R1).
+fn apply_pre_route_settings(
+	con: &omp_con::Ctx,
+	request: &mut ChatRequest,
+	tier_family: omp_catalog::ProviderFamily,
+) {
+	omp_ai::settings::InferenceSettings::from_con(con).apply_chat_request(
+		request,
+		tier_family,
+		None,
+	);
 }
 
 /// Resolves `ai_model` against `catalog`: an exact key or alias, else a role
@@ -2041,6 +2052,7 @@ impl SpeechRewriteClient {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: Some(1_536),
@@ -4455,7 +4467,7 @@ mod tests {
 
 	use super::{
 		EphemeralJournal, HeadlessError, KernelOptions, PinnedRoutes, PromptOverrides,
-		apply_model_override, convar_reasoning, install_prompt_facts,
+		apply_model_override, apply_pre_route_settings, convar_reasoning, install_prompt_facts,
 		install_workpool_yield_contract, install_yield_contract, isolated_call_model,
 		isolated_call_reasoning, isolated_chat, remember_terminal_session, replicate_outcome_blob,
 		replicate_verdict_parts, retarget, route_facts, select_journal_path, session_local_tree,
@@ -5443,6 +5455,7 @@ mod tests {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
@@ -6327,6 +6340,7 @@ mod tests {
 			verbosity: Setting::Unset,
 			cache_retention: Setting::Unset,
 			cache_limit: Default::default(),
+			cache_scope: Default::default(),
 			service_tier: Setting::Unset,
 			sampling: Sampling::default(),
 			max_output_tokens: Some(16),
@@ -6335,6 +6349,83 @@ mod tests {
 			negotiation: NegotiationPolicy::default(),
 			forced_call: None,
 		}
+	}
+
+	/// ADR 0084 R1: the stack's settings snapshot is built before the session
+	/// value is set. The pass before routing reads the live `con` and carries
+	/// the value on the request, so the pass after routing applies it over the
+	/// snapshot's model key and global value.
+	#[test]
+	fn cache_session_value_set_after_stack_build_reaches_post_route_pass() {
+		use omp_ai::{
+			CacheRetention, CacheScopeLevel,
+			settings::{AI_CACHE_RETENTION_SCOPED, CacheRoute},
+		};
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		let con = omp_con::Ctx::new();
+		con.run("ai_cache_retention short").expect("global value");
+		AI_CACHE_RETENTION_SCOPED
+			.set(
+				&con,
+				omp_con::Kv(vec![(
+					Str::new_static("anthropic/claude-cache"),
+					omp_con::Value::Str(Str::new_static("short")),
+				)]),
+			)
+			.expect("model key");
+		let snapshot = crate::registry::inference_settings(&con, None);
+		con.run("ai_cache_retention_session long")
+			.expect("session value set after the stack is built");
+		let provider = omp_catalog::ProviderId::from("anthropic");
+		let model = ModelKey::from("anthropic/claude-cache");
+		let route = CacheRoute { provider: &provider, model: Some(&*model) };
+
+		let mut request = isolated_request(Setting::Unset);
+		apply_pre_route_settings(&con, &mut request, omp_catalog::ProviderFamily::Other);
+		assert_eq!(request.cache_scope.session, Some(CacheRetentionSetting::Long));
+		snapshot.apply_routed_chat_request(
+			&mut request,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(route),
+		);
+		assert!(
+			matches!(request.cache_retention, Setting::Prefer(CacheRetention::Long)),
+			"{:?}",
+			request.cache_retention
+		);
+		assert_eq!(request.cache_scope.source, Some(CacheScopeLevel::Session));
+
+		// The snapshot alone does not hold the session value: without the pass
+		// before routing, its model key applies.
+		let mut unmarked = isolated_request(Setting::Unset);
+		snapshot.apply_routed_chat_request(
+			&mut unmarked,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(route),
+		);
+		assert!(matches!(unmarked.cache_retention, Setting::Prefer(CacheRetention::Short)));
+		assert_eq!(unmarked.cache_scope.source, Some(CacheScopeLevel::Model));
+
+		// A global value changed after the stack is built still applies after
+		// routing when no key matches, as it did before scopes existed.
+		con.run("ai_cache_retention_session inherit")
+			.expect("session value cleared");
+		con.run("ai_cache_retention long")
+			.expect("global value changed after the stack is built");
+		let other = ModelKey::from("anthropic/claude-other");
+		let mut global = isolated_request(Setting::Unset);
+		apply_pre_route_settings(&con, &mut global, omp_catalog::ProviderFamily::Other);
+		snapshot.apply_routed_chat_request(
+			&mut global,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(CacheRoute { provider: &provider, model: Some(&*other) }),
+		);
+		assert!(matches!(global.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(global.cache_scope.source, Some(CacheScopeLevel::Global));
 	}
 
 	/// Routes pinned to gpt-5, whose judge model has one route that answers

@@ -22,14 +22,15 @@ use crate::{
 	auth::AuthScheme,
 	body::BodySource,
 	call::{
-		CacheLimit, CacheRetention, ChatRequest, ContentPart as CanonicalPart, CountTokensRequest,
-		HostedTool, MediaInput, OperationCall, ProviderProof, ReasoningRequest, ReasoningVisibility,
-		Role, Setting, StructuredOutput, ToolChoice, ToolDefinition, ToolResultContent,
+		CacheLimit, CacheRetention, CacheTtlLiteral, ChatRequest, ContentPart as CanonicalPart,
+		CountTokensRequest, HostedTool, MediaInput, OperationCall, ProviderProof, ReasoningRequest,
+		ReasoningVisibility, Role, Setting, StructuredOutput, ToolChoice, ToolDefinition,
+		ToolResultContent,
 	},
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
 	id::ToolCallId,
-	receipt::{ExecutionReceipt, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, ExecutionReceipt, ReasonId, Usage, UsageSource},
 	transport::{EventStreamMessage, Frame, FramingProtocol},
 };
 
@@ -210,6 +211,14 @@ pub struct CacheControl {
 }
 
 impl CacheTtl {
+	/// The wire spelling.
+	const fn as_str(self) -> &'static str {
+		match self {
+			Self::FiveMinutes => "5m",
+			Self::OneHour => "1h",
+		}
+	}
+
 	/// Maps canonical retention buckets to wire representation.
 	#[inline]
 	const fn from_retention(retention: CacheRetention) -> Self {
@@ -1791,6 +1800,25 @@ fn automatic_cache_ttl(setting: &Setting<CacheRetention>) -> Option<CacheTtl> {
 		.map(|retention| CacheTtl::from_retention(*retention))
 }
 
+/// ADR 0084 R3: Messages accepts the `5m` and `1h` literals. For any other
+/// literal the automatic markers carry its class value, and the substitution is
+/// recorded. Off places no automatic marker, so nothing is recorded.
+fn cache_ttl_adjustments(request: &ChatRequest) -> Vec<Adjustment> {
+	if request.cache_limit == CacheLimit::Off {
+		return Vec::new();
+	}
+	automatic_cache_ttl(&request.cache_retention)
+		.and_then(|ttl| {
+			super::ttl_literal_substitution(
+				request,
+				&[CacheTtlLiteral::FiveMinutes, CacheTtlLiteral::OneHour],
+				ttl.as_str(),
+			)
+		})
+		.into_iter()
+		.collect()
+}
+
 /// The `cache_control` slot of a block that may carry one.
 ///
 /// Thinking, redacted thinking, hosted-tool replay blocks, and empty text
@@ -2284,6 +2312,7 @@ impl Codec for AnthropicCodec {
 				.and_then(|model| model.limits.maximum_output_tokens),
 			&limited,
 		)?;
+		let adjustments = cache_ttl_adjustments(&limited);
 		let claude_code_oauth = is_claude_code_oauth(context, self.adapter);
 		let has_context_management = body.context_management.is_some();
 		let has_output_effort = body
@@ -2357,7 +2386,7 @@ impl Codec for AnthropicCodec {
 				response:     256 * 1024 * 1024,
 			},
 			sealed_body: None,
-			adjustments: Vec::new(),
+			adjustments,
 		})
 	}
 
@@ -3564,6 +3593,7 @@ mod tests {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: Some(100_000),
@@ -4618,6 +4648,60 @@ mod tests {
 			let encoded = encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
 				.expect("sent under Off");
 			assert!(!encoded_body_text(&encoded).contains("\"cache_control\""));
+		}
+	}
+
+	/// ADR 0084 R3: Messages accepts the `5m` and `1h` literals. Any other
+	/// literal places markers with its class value, byte-identical to the class
+	/// alone, and records one substitution. Off places no marker and records
+	/// nothing.
+	#[test]
+	fn anthropic_ttl_literal_outside_route_set_is_substituted() {
+		use crate::receipt::FeatureId;
+
+		let none = CallAffinity::none();
+		let encode = |retention: CacheRetention, ttl: Option<CacheTtlLiteral>, limit: CacheLimit| {
+			let mut request = cacheable_chat(Setting::Prefer(retention));
+			request.cache_scope.ttl = ttl;
+			request.cache_limit = limit;
+			encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+				.expect("request encodes")
+		};
+		for (literal, sent) in [
+			(CacheTtlLiteral::ThirtyMinutes, "5m"),
+			(CacheTtlLiteral::InMemory, "5m"),
+			(CacheTtlLiteral::TwelveHours, "1h"),
+			(CacheTtlLiteral::TwentyFourHours, "1h"),
+		] {
+			let class = literal.class();
+			let substituted = encode(class, Some(literal), CacheLimit::Unlimited);
+			let plain = encode(class, None, CacheLimit::Unlimited);
+			assert_eq!(encoded_body_text(&substituted), encoded_body_text(&plain), "{literal:?}");
+			assert!(
+				encoded_body_text(&substituted).contains(&format!("\"ttl\":\"{sent}\"")),
+				"{literal:?} sends {sent}"
+			);
+			assert_eq!(
+				substituted.adjustments,
+				[Adjustment::Substituted {
+					feature: FeatureId::new_static("chat.prompt_cache"),
+					from:    Str::new_static(literal.as_str()),
+					to:      Str::new_static(sent),
+				}],
+				"{literal:?}"
+			);
+			assert!(plain.adjustments.is_empty());
+			let off = encode(class, Some(literal), CacheLimit::Off);
+			assert!(!encoded_body_text(&off).contains("\"cache_control\""));
+			assert!(off.adjustments.is_empty(), "{literal:?} under Off");
+		}
+		for literal in [CacheTtlLiteral::FiveMinutes, CacheTtlLiteral::OneHour] {
+			let accepted = encode(literal.class(), Some(literal), CacheLimit::Unlimited);
+			assert!(accepted.adjustments.is_empty(), "{literal:?} is accepted");
+			assert_eq!(
+				encoded_body_text(&accepted),
+				encoded_body_text(&encode(literal.class(), None, CacheLimit::Unlimited))
+			);
 		}
 	}
 

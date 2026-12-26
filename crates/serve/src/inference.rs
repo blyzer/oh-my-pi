@@ -2484,6 +2484,7 @@ fn chat_request(
 		verbosity: Setting::Unset,
 		cache_retention: Setting::Unset,
 		cache_limit: Default::default(),
+		cache_scope: Default::default(),
 		service_tier: Setting::Unset,
 		sampling,
 		max_output_tokens: params

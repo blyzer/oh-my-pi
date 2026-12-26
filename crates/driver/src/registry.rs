@@ -1380,7 +1380,7 @@ pub async fn production_inference_for_session(
 	Ok(inference)
 }
 
-fn inference_settings(
+pub(crate) fn inference_settings(
 	ctx: &omp_con::Ctx,
 	project_root: Option<&Path>,
 ) -> omp_ai::InferenceSettings {
@@ -1396,6 +1396,7 @@ fn inference_settings(
 		model:                     omp_catalog::settings::ModelSettings::from_con(ctx)
 			.resolve_path_scopes(&cwd, &home),
 		context_promotion_enabled: omp_ai::settings::AI_CONTEXT_PROMOTION_ENABLED.get(ctx),
+		cache:                     omp_ai::settings::CacheScopeSettings::from_con(ctx),
 	}
 }
 

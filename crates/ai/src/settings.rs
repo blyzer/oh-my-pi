@@ -17,7 +17,10 @@ use strum::{Display, EnumString, IntoStaticStr, VariantNames};
 
 use crate::{
 	Call,
-	call::{CacheLimit, CacheRetention, ChatRequest, OperationCall, Setting, TextVerbosity},
+	call::{
+		CacheLimit, CacheRetention, CacheScopeLevel, CacheTtlLiteral, ChatRequest, OperationCall,
+		Setting, TextVerbosity,
+	},
 	layer::retry::RetryBackoff,
 	receipt::ExecutionBudget,
 };
@@ -321,9 +324,135 @@ pub enum TextVerbositySetting {
 	High,
 }
 
+/// Session value of prompt-cache retention (ADR 0084 R1).
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	Default,
+	Deserialize,
+	Display,
+	EnumString,
+	Eq,
+	IntoStaticStr,
+	PartialEq,
+	Serialize,
+	VariantNames,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive, const_into_str)]
+pub enum CacheRetentionSessionSetting {
+	/// Use the model, provider or global value.
+	#[default]
+	Inherit,
+	/// Preserve request intent and catalog defaults.
+	Auto,
+	/// Disable prompt caching.
+	None,
+	/// Request short retention.
+	Short,
+	/// Request long retention.
+	Long,
+}
+
+impl CacheRetentionSessionSetting {
+	/// The value this session sets, or `None` for [`Self::Inherit`].
+	#[must_use]
+	pub const fn value(self) -> Option<CacheRetentionSetting> {
+		match self {
+			Self::Inherit => None,
+			Self::Auto => Some(CacheRetentionSetting::Auto),
+			Self::None => Some(CacheRetentionSetting::None),
+			Self::Short => Some(CacheRetentionSetting::Short),
+			Self::Long => Some(CacheRetentionSetting::Long),
+		}
+	}
+}
+
 omp_con::con_enum!(FallbackRevertPolicy);
 omp_con::con_enum!(UsageReservePolicy);
 omp_con::con_enum!(TextVerbositySetting);
+omp_con::con_enum!(CacheRetentionSessionSetting);
+
+/// A provider or model key's prompt-cache value (ADR 0084 R1, R3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheScopedValue {
+	/// `auto`, `none`, `short` or `long`.
+	Setting(CacheRetentionSetting),
+	/// A TTL literal.
+	Literal(CacheTtlLiteral),
+}
+
+impl CacheScopedValue {
+	/// Parses a setting value: a TTL literal, or `auto`, `none`, `short` or
+	/// `long`.
+	#[must_use]
+	pub fn parse(value: &str) -> Option<Self> {
+		CacheTtlLiteral::parse(value)
+			.map(Self::Literal)
+			.or_else(|| value.parse().ok().map(Self::Setting))
+	}
+}
+
+/// Route identity the pass after routing looks provider and model keys up by.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheRoute<'a> {
+	/// Selected provider; its `provider/*` key applies.
+	pub provider: &'a ProviderId<str>,
+	/// Selected model; its exact key applies.
+	pub model:    Option<&'a ModelKey<str>>,
+}
+
+/// Prompt-cache retention scopes (ADR 0084 R1).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CacheScopeSettings {
+	/// Values keyed by `provider/model-id` (model) or `provider/*` (provider).
+	pub scoped:  BTreeMap<Str, CacheScopedValue>,
+	/// Session value. Only the pass before routing reads it; the pass after
+	/// routing takes it from the request's
+	/// [`CacheScope`](crate::call::CacheScope).
+	pub session: CacheRetentionSessionSetting,
+}
+
+impl CacheScopeSettings {
+	/// Projects the scoped and session values from the control plane.
+	#[must_use]
+	pub fn from_con(ctx: &Ctx) -> Self {
+		Self {
+			scoped:  try_deserialize_table::<BTreeMap<Str, Str>>(AI_CACHE_RETENTION_SCOPED.get(ctx))
+				.unwrap_or_default()
+				.into_iter()
+				.filter_map(|(key, value)| Some((key, CacheScopedValue::parse(&value)?)))
+				.collect(),
+			session: AI_CACHE_RETENTION_SESSION.get(ctx),
+		}
+	}
+
+	/// The model key's value, else the provider key's: an exact model key beats
+	/// `provider/*`.
+	fn route_value(&self, route: CacheRoute<'_>) -> Option<(CacheScopeLevel, CacheScopedValue)> {
+		route
+			.model
+			.and_then(|model| self.scoped.get(model.as_str()))
+			.map(|value| (CacheScopeLevel::Model, *value))
+			.or_else(|| {
+				self
+					.scoped
+					.get(format!("{}/*", route.provider.as_str()).as_str())
+					.map(|value| (CacheScopeLevel::Provider, *value))
+			})
+	}
+}
+
+/// Which settings pass applies prompt-cache values (ADR 0084 R1).
+#[derive(Clone, Copy, Debug)]
+enum CachePass<'a> {
+	/// Before routing: the live session and global values only.
+	BeforeRouting,
+	/// After routing: the session value carried on the request, then the model,
+	/// provider and global values of the snapshot.
+	AfterRouting(Option<CacheRoute<'a>>),
+}
 
 impl SamplingSettings {
 	/// Installs defaults on a chat request while preserving every
@@ -514,6 +643,8 @@ pub struct InferenceSettings {
 	pub model:                     omp_catalog::settings::ModelSettings,
 	/// Whether context-overflow plans may promote to a larger compatible model.
 	pub context_promotion_enabled: bool,
+	/// Prompt-cache retention scopes.
+	pub cache:                     CacheScopeSettings,
 }
 
 impl InferenceSettings {
@@ -526,6 +657,7 @@ impl InferenceSettings {
 			providers:                 ProviderRuntimeSettings::from_con(ctx),
 			model:                     omp_catalog::settings::ModelSettings::from_con(ctx),
 			context_promotion_enabled: crate::settings::AI_CONTEXT_PROMOTION_ENABLED.get(ctx),
+			cache:                     CacheScopeSettings::from_con(ctx),
 		}
 	}
 
@@ -535,20 +667,52 @@ impl InferenceSettings {
 		self.providers.apply_budget(&mut call.budget);
 	}
 
-	/// Applies live control-plane defaults to one chat request for a resolved
-	/// route, preserving every caller-explicit semantic intent.
+	/// Applies live control-plane defaults to one chat request before routing,
+	/// preserving every caller-explicit semantic intent.
 	///
 	/// `tier_family` and `codec` are compiled catalog facts: the model record's
 	/// `service-tier-family` and the route's wire codec. Passing
 	/// [`ProviderFamily::Other`] and `None` applies only route-independent
-	/// settings; callers that already resolved a route pass both so
-	/// codec-specific controls and service-tier policy are projected without
-	/// provider- or model-name branching.
+	/// settings; callers that know the codec pass both so codec-specific
+	/// controls and service-tier policy are projected without provider- or
+	/// model-name branching.
+	///
+	/// Prompt-cache retention comes from the session value of these settings,
+	/// else the global one, and the request records which (ADR 0084 R1).
+	/// Provider and model keys apply only after routing
+	/// ([`Self::apply_routed_chat_request`]).
 	pub fn apply_chat_request(
 		&self,
 		chat: &mut ChatRequest,
 		tier_family: omp_catalog::ProviderFamily,
 		codec: Option<&str>,
+	) {
+		self.apply_chat(chat, tier_family, codec, CachePass::BeforeRouting);
+	}
+
+	/// Applies the snapshot's defaults to one chat request after routing, as
+	/// [`Self::apply_chat_request`] does before it.
+	///
+	/// Prompt-cache retention resolves again unless it is caller intent: the
+	/// session value the request carries from the pass before routing, then the
+	/// `route`'s model key, its provider key and the global value (ADR 0084 R1).
+	/// These values change only the TTL class or the limit, never the route.
+	pub fn apply_routed_chat_request(
+		&self,
+		chat: &mut ChatRequest,
+		tier_family: omp_catalog::ProviderFamily,
+		codec: Option<&str>,
+		route: Option<CacheRoute<'_>>,
+	) {
+		self.apply_chat(chat, tier_family, codec, CachePass::AfterRouting(route));
+	}
+
+	fn apply_chat(
+		&self,
+		chat: &mut ChatRequest,
+		tier_family: omp_catalog::ProviderFamily,
+		codec: Option<&str>,
+		pass: CachePass<'_>,
 	) {
 		let openai_chat = codec == Some("openai-chat");
 		let openai_responses = codec == Some("openai-responses");
@@ -557,24 +721,7 @@ impl InferenceSettings {
 		self
 			.sampling
 			.apply(chat, top_k, penalties, openai_chat, openai_responses);
-		// ADR 0084 R2: `none` is a limit, not a retention request, so it adds no
-		// routing requirement. It applies outside the `Unset` guard: explicit
-		// caller intent cannot bypass it.
-		if self.model.cache_retention == CacheRetentionSetting::None {
-			chat.cache_limit = CacheLimit::Off;
-		}
-		if matches!(chat.cache_retention, Setting::Unset) {
-			chat.cache_retention = match self.model.cache_retention {
-				CacheRetentionSetting::Auto
-					if matches!(codec, Some("anthropic" | "bedrock-converse")) =>
-				{
-					Setting::Prefer(CacheRetention::Short)
-				},
-				CacheRetentionSetting::Auto | CacheRetentionSetting::None => Setting::Unset,
-				CacheRetentionSetting::Short => Setting::Prefer(CacheRetention::Short),
-				CacheRetentionSetting::Long => Setting::Prefer(CacheRetention::Long),
-			};
-		}
+		self.apply_cache(chat, codec, pass);
 		if matches!(chat.service_tier, Setting::Unset)
 			&& let Some(tier) =
 				self
@@ -593,9 +740,79 @@ impl InferenceSettings {
 			.map(|model| model.service_tier_family)
 			.unwrap_or_default();
 		let codec = execution.map(|execution| execution.codec.as_str());
+		let route = execution.map(|execution| CacheRoute {
+			provider: &execution.provider,
+			model:    execution.model.as_deref(),
+		});
 		if let OperationCall::Chat(chat) = &mut call.operation {
-			self.apply_chat_request(sync::Arc::make_mut(chat), tier_family, codec);
+			self.apply_routed_chat_request(sync::Arc::make_mut(chat), tier_family, codec, route);
 		}
+	}
+
+	/// Resolves prompt-cache retention and limit (ADR 0084 R1, R2, R3).
+	///
+	/// Order, highest first: caller intent, the session value unless `inherit`,
+	/// the model key, the provider key, `ai_cache_retention`, then `auto`. The
+	/// session and global values the pass before routing read ride the request
+	/// to the pass after routing; the model and provider keys come from this
+	/// snapshot. A
+	/// resolved `none` is a limit, not a retention request, so it adds no
+	/// routing requirement; it applies outside the `Unset` guard, so caller
+	/// intent cannot bypass it. A limit the caller set is never raised.
+	fn apply_cache(&self, chat: &mut ChatRequest, codec: Option<&str>, pass: CachePass<'_>) {
+		let route = match pass {
+			CachePass::BeforeRouting => {
+				chat.cache_scope.session = self.cache.session.value();
+				chat.cache_scope.global = Some(self.model.cache_retention);
+				None
+			},
+			CachePass::AfterRouting(route) => route,
+		};
+		let global = chat
+			.cache_scope
+			.global
+			.unwrap_or(self.model.cache_retention);
+		let (level, value) = chat
+			.cache_scope
+			.session
+			.map(|session| (CacheScopeLevel::Session, CacheScopedValue::Setting(session)))
+			.or_else(|| route.and_then(|route| self.cache.route_value(route)))
+			.unwrap_or((CacheScopeLevel::Global, CacheScopedValue::Setting(global)));
+		if chat.cache_scope.limited {
+			chat.cache_limit = CacheLimit::Unlimited;
+			chat.cache_scope.limited = false;
+		}
+		if value == CacheScopedValue::Setting(CacheRetentionSetting::None)
+			&& chat.cache_limit != CacheLimit::Off
+		{
+			chat.cache_limit = CacheLimit::Off;
+			chat.cache_scope.limited = true;
+		}
+		if chat.cache_scope.source.is_none() && !matches!(chat.cache_retention, Setting::Unset) {
+			return;
+		}
+		chat.cache_retention = match value {
+			CacheScopedValue::Setting(CacheRetentionSetting::Auto)
+				if matches!(codec, Some("anthropic" | "bedrock-converse")) =>
+			{
+				Setting::Prefer(CacheRetention::Short)
+			},
+			CacheScopedValue::Setting(CacheRetentionSetting::Auto | CacheRetentionSetting::None) => {
+				Setting::Unset
+			},
+			CacheScopedValue::Setting(CacheRetentionSetting::Short) => {
+				Setting::Prefer(CacheRetention::Short)
+			},
+			CacheScopedValue::Setting(CacheRetentionSetting::Long) => {
+				Setting::Prefer(CacheRetention::Long)
+			},
+			CacheScopedValue::Literal(literal) => Setting::Prefer(literal.class()),
+		};
+		chat.cache_scope.source = Some(level);
+		chat.cache_scope.ttl = match value {
+			CacheScopedValue::Literal(literal) => Some(literal),
+			CacheScopedValue::Setting(_) => None,
+		};
 	}
 }
 
@@ -679,6 +896,33 @@ fn validate_retry_chains(_: &Ctx, value: &Kv) -> Result<(), Str> {
 		Ok(())
 	} else {
 		invalid("fallback chains must map selectors to non-empty unique selector lists")
+	}
+}
+
+/// Whether `key` is an exact `provider/model-id` key or a `provider/*` key
+/// (ADR 0084 R1). Role keys, a bare `*` and any other wildcard are refused.
+fn is_cache_scope_key(key: &str) -> bool {
+	key.split_once('/').is_some_and(|(provider, model)| {
+		!provider.is_empty()
+			&& !provider.contains('*')
+			&& !model.is_empty()
+			&& (model == "*" || !model.contains('*'))
+	})
+}
+
+fn validate_cache_retention_scoped(_: &Ctx, value: &Kv) -> Result<(), Str> {
+	let valid = try_deserialize_table::<BTreeMap<Str, Str>>(value.clone()).is_some_and(|table| {
+		table
+			.iter()
+			.all(|(key, value)| is_cache_scope_key(key) && CacheScopedValue::parse(value).is_some())
+	});
+	if valid {
+		Ok(())
+	} else {
+		invalid(
+			"cache retention keys must be provider/model-id or provider/*, and values auto, none, \
+			 short, long, 5m, 30m, in_memory, 1h, 12h or 24h",
+		)
 	}
 }
 
@@ -1323,6 +1567,22 @@ omp_con::var! {
 			"legacy.path": "providers.imageOrder",
 		},
 	};
+	/// Prompt-cache retention for one provider ("provider/*") or one model ("provider/model-id"), as a JSON object, e.g. {"anthropic/*":"short","anthropic/claude-opus-4-5":"1h"}. Values are auto, none, short, long, or a TTL literal (5m, 30m, in_memory, 1h, 12h, 24h); a route that does not accept a literal sends the value of its class and records the substitution. A model key beats a provider key, the session value beats both, and both beat ai_cache_retention. Applied after routing, so it never changes the route.
+	pub static AI_CACHE_RETENTION_SCOPED = ai_cache_retention_scoped: Kv {
+		default: serialize_table(&BTreeMap::<Str, Str>::new()),
+		validate: validate_cache_retention_scoped,
+		flags: archive,
+		meta: {
+			"ui.tab": "providers",
+			"ui.group": "Protocol",
+			"ui.label": "Prompt Cache Retention per Provider or Model",
+		},
+	};
+	/// Prompt-cache retention for this session; inherit uses the model, provider or global value. Session-scoped: journaled with the session and restored on resume, never archived to config, and unreachable from project cfg.
+	pub static AI_CACHE_RETENTION_SESSION = ai_cache_retention_session: CacheRetentionSessionSetting {
+		default: CacheRetentionSessionSetting::Inherit,
+		flags: session,
+	};
 }
 
 #[cfg(test)]
@@ -1399,6 +1659,7 @@ mod tests {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       CacheLimit::Unlimited,
+			cache_scope:       crate::call::CacheScope::default(),
 			service_tier:      Setting::Unset,
 			sampling:          crate::call::Sampling::default(),
 			max_output_tokens: None,
@@ -1436,6 +1697,250 @@ mod tests {
 		settings.apply_chat_request(&mut auto, omp_catalog::ProviderFamily::Other, Some("anthropic"));
 		assert_eq!(auto.cache_limit, CacheLimit::Unlimited);
 		assert!(matches!(auto.cache_retention, Setting::Prefer(CacheRetention::Short)));
+	}
+
+	fn scoped_kv(entries: &[(&'static str, &'static str)]) -> Kv {
+		serialize_table(
+			&entries
+				.iter()
+				.map(|(key, value)| (Str::new_static(key), Str::new_static(value)))
+				.collect::<BTreeMap<_, _>>(),
+		)
+	}
+
+	/// Settings projected from a console holding these cache values.
+	fn cache_settings(
+		global: CacheRetentionSetting,
+		session: CacheRetentionSessionSetting,
+		scoped: &[(&'static str, &'static str)],
+	) -> InferenceSettings {
+		let ctx = Ctx::new();
+		omp_catalog::settings::AI_CACHE_RETENTION
+			.set(&ctx, global)
+			.expect("global value");
+		AI_CACHE_RETENTION_SESSION
+			.set(&ctx, session)
+			.expect("session value");
+		AI_CACHE_RETENTION_SCOPED
+			.set(&ctx, scoped_kv(scoped))
+			.expect("scoped values");
+		InferenceSettings::from_con(&ctx)
+	}
+
+	/// Runs the pass before routing, then the pass after routing on an
+	/// Anthropic-codec route of `provider` serving `model`.
+	fn routed_chat(settings: &InferenceSettings, mut chat: ChatRequest, model: &str) -> ChatRequest {
+		settings.apply_chat_request(&mut chat, omp_catalog::ProviderFamily::Other, None);
+		let provider = ProviderId::from("anthropic");
+		let model = ModelKey::from(model);
+		settings.apply_routed_chat_request(
+			&mut chat,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(CacheRoute { provider: &provider, model: Some(&*model) }),
+		);
+		chat
+	}
+
+	/// ADR 0084 R1: session, then model, then provider, then global.
+	#[test]
+	fn cache_scope_precedence_is_session_then_model_then_provider_then_global() {
+		let keys = [("anthropic/claude-cache", "1h"), ("anthropic/*", "none")];
+		let session = routed_chat(
+			&cache_settings(CacheRetentionSetting::Short, CacheRetentionSessionSetting::Long, &keys),
+			empty_chat(),
+			"anthropic/claude-cache",
+		);
+		assert!(matches!(session.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(session.cache_scope.source, Some(CacheScopeLevel::Session));
+		assert_eq!(session.cache_scope.ttl, None);
+		assert_eq!(session.cache_limit, CacheLimit::Unlimited);
+
+		let inherit =
+			cache_settings(CacheRetentionSetting::Short, CacheRetentionSessionSetting::Inherit, &keys);
+		let model = routed_chat(&inherit, empty_chat(), "anthropic/claude-cache");
+		assert!(matches!(model.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(model.cache_scope.source, Some(CacheScopeLevel::Model));
+		assert_eq!(model.cache_scope.ttl, Some(CacheTtlLiteral::OneHour));
+		assert_eq!(model.cache_limit, CacheLimit::Unlimited);
+
+		let provider = routed_chat(&inherit, empty_chat(), "anthropic/claude-other");
+		assert!(matches!(provider.cache_retention, Setting::Unset));
+		assert_eq!(provider.cache_scope.source, Some(CacheScopeLevel::Provider));
+		assert_eq!(provider.cache_limit, CacheLimit::Off);
+
+		let global = routed_chat(
+			&cache_settings(CacheRetentionSetting::Short, CacheRetentionSessionSetting::Inherit, &[(
+				"openai/*", "none",
+			)]),
+			empty_chat(),
+			"anthropic/claude-cache",
+		);
+		assert!(matches!(global.cache_retention, Setting::Prefer(CacheRetention::Short)));
+		assert_eq!(global.cache_scope.source, Some(CacheScopeLevel::Global));
+		assert_eq!(global.cache_limit, CacheLimit::Unlimited);
+	}
+
+	/// ADR 0084 R1: `inherit` falls through to the next scope; `auto` is a
+	/// value and does not.
+	#[test]
+	fn cache_session_scope_inherit_falls_through() {
+		let inherit = routed_chat(
+			&cache_settings(CacheRetentionSetting::Long, CacheRetentionSessionSetting::Inherit, &[]),
+			empty_chat(),
+			"anthropic/claude-cache",
+		);
+		assert!(matches!(inherit.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(inherit.cache_scope.source, Some(CacheScopeLevel::Global));
+		assert_eq!(inherit.cache_scope.session, None);
+
+		let auto = routed_chat(
+			&cache_settings(CacheRetentionSetting::Long, CacheRetentionSessionSetting::Auto, &[]),
+			empty_chat(),
+			"anthropic/claude-cache",
+		);
+		assert!(matches!(auto.cache_retention, Setting::Prefer(CacheRetention::Short)));
+		assert_eq!(auto.cache_scope.source, Some(CacheScopeLevel::Session));
+	}
+
+	/// ADR 0084 R1: explicit caller intent beats every scope, and a resolved
+	/// `none` still sets the limit over it.
+	#[test]
+	fn cache_caller_intent_beats_every_scope() {
+		let settings =
+			cache_settings(CacheRetentionSetting::Long, CacheRetentionSessionSetting::Inherit, &[
+				("anthropic/claude-cache", "12h"),
+				("anthropic/*", "long"),
+			]);
+		let mut explicit = empty_chat();
+		explicit.cache_retention = Setting::Require(CacheRetention::Short);
+		let explicit = routed_chat(&settings, explicit, "anthropic/claude-cache");
+		assert!(matches!(explicit.cache_retention, Setting::Require(CacheRetention::Short)));
+		assert_eq!(explicit.cache_scope.source, None);
+		assert_eq!(explicit.cache_scope.ttl, None);
+		assert_eq!(explicit.cache_limit, CacheLimit::Unlimited);
+
+		let session = cache_settings(
+			CacheRetentionSetting::Short,
+			CacheRetentionSessionSetting::Long,
+			&[("anthropic/*", "long")],
+		);
+		let mut preferred = empty_chat();
+		preferred.cache_retention = Setting::Prefer(CacheRetention::Request);
+		let preferred = routed_chat(&session, preferred, "anthropic/claude-cache");
+		assert!(matches!(preferred.cache_retention, Setting::Prefer(CacheRetention::Request)));
+
+		let off = cache_settings(
+			CacheRetentionSetting::Long,
+			CacheRetentionSessionSetting::Inherit,
+			&[("anthropic/claude-cache", "none")],
+		);
+		let mut limited = empty_chat();
+		limited.cache_retention = Setting::Prefer(CacheRetention::Long);
+		let limited = routed_chat(&off, limited, "anthropic/claude-cache");
+		assert!(matches!(limited.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(limited.cache_limit, CacheLimit::Off);
+	}
+
+	/// ADR 0084 R1: no new cache variable has the `project` flag; the scoped
+	/// one is archived and the session one is session-only.
+	#[test]
+	fn cache_scoped_settings_are_not_project_settable() {
+		let ctx = Ctx::new();
+		let flags = |name: &str| {
+			ctx.vars()
+				.find(|var| var.name == name)
+				.expect("the convar is registered")
+				.flags
+		};
+		let scoped = flags("ai_cache_retention_scoped");
+		assert!(scoped.contains(omp_con::VarFlags::ARCHIVE));
+		assert!(!scoped.contains(omp_con::VarFlags::PROJECT));
+		let session = flags("ai_cache_retention_session");
+		assert!(session.contains(omp_con::VarFlags::SESSION));
+		assert!(!session.contains(omp_con::VarFlags::ARCHIVE));
+		assert!(!session.contains(omp_con::VarFlags::PROJECT));
+	}
+
+	/// ADR 0084 R1: an exact `provider/model-id` key beats `provider/*`.
+	#[test]
+	fn cache_exact_model_key_beats_provider_wildcard() {
+		let settings =
+			cache_settings(CacheRetentionSetting::Auto, CacheRetentionSessionSetting::Inherit, &[
+				("anthropic/*", "short"),
+				("anthropic/claude-cache", "long"),
+				("openai/*", "none"),
+			]);
+		let exact = routed_chat(&settings, empty_chat(), "anthropic/claude-cache");
+		assert!(matches!(exact.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(exact.cache_scope.source, Some(CacheScopeLevel::Model));
+		let wildcard = routed_chat(&settings, empty_chat(), "anthropic/claude-other");
+		assert!(matches!(wildcard.cache_retention, Setting::Prefer(CacheRetention::Short)));
+		assert_eq!(wildcard.cache_scope.source, Some(CacheScopeLevel::Provider));
+		assert_eq!(wildcard.cache_limit, CacheLimit::Unlimited);
+	}
+
+	/// ADR 0084 R1: keys are an exact `provider/model-id` or `provider/*`; role
+	/// keys, a bare `*` and other wildcards are refused, and so are values
+	/// outside the class and literal sets.
+	#[test]
+	fn cache_scoped_key_rejects_role_key_and_bare_wildcard() {
+		let ctx = Ctx::new();
+		for key in
+			["default", "@plan", "*", "*/claude", "anthropic/", "/claude", "openrouter/google/*"]
+		{
+			assert!(
+				AI_CACHE_RETENTION_SCOPED
+					.set(&ctx, scoped_kv(&[(key, "short")]))
+					.is_err(),
+				"key {key:?} is refused"
+			);
+		}
+		for value in ["forever", "6h", "inherit", ""] {
+			assert!(
+				AI_CACHE_RETENTION_SCOPED
+					.set(&ctx, scoped_kv(&[("anthropic/*", value)]))
+					.is_err(),
+				"value {value:?} is refused"
+			);
+		}
+		AI_CACHE_RETENTION_SCOPED
+			.set(
+				&ctx,
+				scoped_kv(&[
+					("anthropic/*", "auto"),
+					("openai/*", "none"),
+					("anthropic/claude-a", "short"),
+					("anthropic/claude-b", "long"),
+					("anthropic/claude-c", "5m"),
+					("anthropic/claude-d", "30m"),
+					("openai/gpt-a", "in_memory"),
+					("openai/gpt-b", "1h"),
+					("openai/gpt-c", "12h"),
+					("openai/gpt-d", "24h"),
+					("huggingface/deepseek-ai/DeepSeek-V4-Pro", "short"),
+				]),
+			)
+			.expect("valid keys and values are accepted");
+		assert_eq!(InferenceSettings::from_con(&ctx).cache.scoped.len(), 11);
+	}
+
+	/// ADR 0084 R10 row 20: the pass before routing sees only the global
+	/// `short`; the pass after routing applies the model key's `long`.
+	#[test]
+	fn cache_model_key_long_beats_global_short_after_routing() {
+		let settings = cache_settings(
+			CacheRetentionSetting::Short,
+			CacheRetentionSessionSetting::Inherit,
+			&[("anthropic/claude-cache", "long")],
+		);
+		let mut chat = empty_chat();
+		settings.apply_chat_request(&mut chat, omp_catalog::ProviderFamily::Other, None);
+		assert!(matches!(chat.cache_retention, Setting::Prefer(CacheRetention::Short)));
+		assert_eq!(chat.cache_scope.source, Some(CacheScopeLevel::Global));
+		let routed = routed_chat(&settings, chat, "anthropic/claude-cache");
+		assert!(matches!(routed.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(routed.cache_scope.source, Some(CacheScopeLevel::Model));
 	}
 
 	#[test]

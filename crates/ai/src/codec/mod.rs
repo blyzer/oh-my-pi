@@ -33,13 +33,13 @@ use crate::{
 	auth::{AuthScheme, BodyPlacement, CredentialApplyError, lease::AppliedCredentials},
 	body::{AttemptEvidenceHandle, BodySource},
 	call::{
-		AccountRoutingContext, CacheLimit, CacheRetention, CallAffinity, ChatRequest, OperationCall,
-		SessionRequest, Setting,
+		AccountRoutingContext, CacheLimit, CacheRetention, CacheTtlLiteral, CallAffinity,
+		ChatRequest, OperationCall, SessionRequest, Setting,
 	},
 	error::{Error, ErrorDetail, ErrorKind},
 	event::{ChatEvent, FinishReason, WorkflowResponse},
 	id::{AccountId, PrincipalId, RequestId, ToolCallId},
-	receipt::{Adjustment, ExecutionReceipt, ReasonId, Usage},
+	receipt::{Adjustment, ExecutionReceipt, FeatureId, ReasonId, Usage},
 	session::ServerStateBinding,
 	transport::{Frame, FramingProtocol},
 };
@@ -1399,6 +1399,24 @@ pub(crate) fn limit_prompt_cache<'r>(
 		Cow::Borrowed(request)
 	} else {
 		Cow::Owned(ChatRequest { cache_limit: limit, ..request.clone() })
+	})
+}
+
+/// The record for a TTL literal the route does not accept (ADR 0084 R3).
+///
+/// A provider or model key named the literal; the codec sent `sent`, the value
+/// for the literal's class, in its place. `None` when no literal was named or
+/// the route accepts it.
+pub(crate) fn ttl_literal_substitution(
+	request: &ChatRequest,
+	accepted: &[CacheTtlLiteral],
+	sent: &'static str,
+) -> Option<Adjustment> {
+	let literal = request.cache_scope.ttl?;
+	(!accepted.contains(&literal)).then(|| Adjustment::Substituted {
+		feature: FeatureId::new_static("chat.prompt_cache"),
+		from:    Str::new_static(literal.as_str()),
+		to:      Str::new_static(sent),
 	})
 }
 

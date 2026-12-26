@@ -90,6 +90,7 @@ fn chat() -> ChatRequest {
 		verbosity:         Setting::Unset,
 		cache_retention:   Setting::Unset,
 		cache_limit:       Default::default(),
+		cache_scope:       Default::default(),
 		service_tier:      Setting::Unset,
 		sampling:          Sampling::default(),
 		max_output_tokens: Some(16),

@@ -424,6 +424,7 @@ pub fn empty_request() -> ChatRequest {
 		verbosity:         omp_ai::Setting::Unset,
 		cache_retention:   omp_ai::Setting::Unset,
 		cache_limit:       Default::default(),
+		cache_scope:       Default::default(),
 		service_tier:      omp_ai::Setting::Unset,
 		sampling:          omp_ai::Sampling::default(),
 		max_output_tokens: None,

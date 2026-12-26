@@ -757,6 +757,7 @@ mod tests {
 			verbosity:         omp_ai::Setting::Unset,
 			cache_retention:   omp_ai::Setting::Unset,
 			cache_limit:       omp_ai::CacheLimit::Unlimited,
+			cache_scope:       Default::default(),
 			service_tier:      omp_ai::Setting::Unset,
 			sampling:          omp_ai::Sampling::default(),
 			max_output_tokens: None,

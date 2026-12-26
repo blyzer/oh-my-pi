@@ -1004,6 +1004,109 @@ pub enum CacheLimit {
 	Unlimited,
 }
 
+/// A prompt-cache TTL a provider or model key may name (ADR 0084 R3).
+///
+/// A codec sends the literal when its route accepts it. Otherwise it sends the
+/// value for the literal's [class](Self::class) and records the substitution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheTtlLiteral {
+	/// `5m`, a short TTL.
+	FiveMinutes,
+	/// `30m`, a short TTL.
+	ThirtyMinutes,
+	/// `in_memory`, a short TTL.
+	InMemory,
+	/// `1h`, a long TTL.
+	OneHour,
+	/// `12h`, a long TTL.
+	TwelveHours,
+	/// `24h`, a long TTL.
+	TwentyFourHours,
+}
+
+impl CacheTtlLiteral {
+	/// Every literal, in setting order.
+	pub const ALL: [Self; 6] = [
+		Self::FiveMinutes,
+		Self::ThirtyMinutes,
+		Self::InMemory,
+		Self::OneHour,
+		Self::TwelveHours,
+		Self::TwentyFourHours,
+	];
+
+	/// The setting and wire spelling.
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::FiveMinutes => "5m",
+			Self::ThirtyMinutes => "30m",
+			Self::InMemory => "in_memory",
+			Self::OneHour => "1h",
+			Self::TwelveHours => "12h",
+			Self::TwentyFourHours => "24h",
+		}
+	}
+
+	/// Parses the exact setting spelling.
+	#[must_use]
+	pub fn parse(value: &str) -> Option<Self> {
+		Self::ALL
+			.into_iter()
+			.find(|literal| literal.as_str() == value)
+	}
+
+	/// The retention class whose value a route sends when it does not accept
+	/// the literal.
+	#[must_use]
+	pub const fn class(self) -> CacheRetention {
+		match self {
+			Self::FiveMinutes | Self::ThirtyMinutes | Self::InMemory => CacheRetention::Short,
+			Self::OneHour | Self::TwelveHours | Self::TwentyFourHours => CacheRetention::Long,
+		}
+	}
+}
+
+/// Settings scope a request's prompt-cache retention was taken from (ADR 0084
+/// R1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheScopeLevel {
+	/// The session variable.
+	Session,
+	/// An exact `provider/model-id` key.
+	Model,
+	/// A `provider/*` key.
+	Provider,
+	/// The global setting, or its `auto` default.
+	Global,
+}
+
+/// Settings provenance of a request's prompt-cache fields (ADR 0084 R1, R3).
+///
+/// The settings pass before routing writes it and the pass after routing reads
+/// it, so a session value read before routing reaches the pass after routing.
+/// Routing never reads it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheScope {
+	/// Scope a settings pass took `cache_retention` from; `None` when the value
+	/// is caller intent or no settings pass ran.
+	pub source:  Option<CacheScopeLevel>,
+	/// Session value read by the pass before routing; `None` for `inherit` or
+	/// when that pass did not run.
+	pub session: Option<omp_catalog::settings::CacheRetentionSetting>,
+	/// Global value read by the pass before routing; `None` when that pass did
+	/// not run. The pass after routing prefers it to its snapshot's, so a global
+	/// change made after the stack was built still applies, as it did before
+	/// scopes existed.
+	pub global:  Option<omp_catalog::settings::CacheRetentionSetting>,
+	/// Whether a settings pass, not the caller, set `cache_limit` to
+	/// [`CacheLimit::Off`].
+	pub limited: bool,
+	/// TTL literal named by the provider or model key `cache_retention` came
+	/// from.
+	pub ttl:     Option<CacheTtlLiteral>,
+}
+
 /// Sampling controls whose absence preserves provider defaults.
 #[derive(Clone, Debug, Default)]
 pub struct Sampling {
@@ -1084,6 +1187,8 @@ pub struct ChatRequest {
 	pub cache_retention:   Setting<CacheRetention>,
 	/// Prompt-cache limit, enforced by codecs.
 	pub cache_limit:       CacheLimit,
+	/// Settings provenance of the prompt-cache fields.
+	pub cache_scope:       CacheScope,
 	/// Service-tier intent.
 	pub service_tier:      Setting<ServiceTier>,
 	/// Sampling settings.

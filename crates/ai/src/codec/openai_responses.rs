@@ -818,6 +818,15 @@ pub enum ResponsesAdjustment {
 		/// Typed capability or representation reason.
 		reason: Str,
 	},
+	/// A requested value was sent as another value.
+	Substituted {
+		/// Wire field whose value changed.
+		field: Str,
+		/// Requested value.
+		from:  Str,
+		/// Sent value.
+		to:    Str,
+	},
 }
 
 /// An encoded Responses body and its exact adjustment evidence.
@@ -2431,8 +2440,8 @@ impl OpenAiResponsesCodec {
 		request: &ChatRequest,
 	) -> Result<EncodedResponses, ResponsesEncodeError> {
 		use crate::call::{
-			CacheRetention, ContentPart, HostedTool, ReasoningVisibility, Role, Setting,
-			StructuredOutput, TextVerbosity, ToolChoice,
+			CacheRetention, CacheTtlLiteral, ContentPart, HostedTool, ReasoningVisibility, Role,
+			Setting, StructuredOutput, TextVerbosity, ToolChoice,
 		};
 
 		let target = context
@@ -3190,6 +3199,27 @@ impl OpenAiResponsesCodec {
 					Setting::Unset | Setting::Require(_) | Setting::Prefer(_) => None,
 				})
 		};
+		// ADR 0084 R3: Responses accepts the `in_memory` and `24h` literals. Any
+		// other literal sends its class value (`24h`, or the omitted field and
+		// its `in_memory` default), recorded. Adapter retention replaces the
+		// class value, so it records nothing.
+		if !cache_off
+			&& self.options.prompt_cache_retention.is_none()
+			&& let Some(Adjustment::Substituted { from, to, .. }) = super::ttl_literal_substitution(
+				request,
+				&[CacheTtlLiteral::InMemory, CacheTtlLiteral::TwentyFourHours],
+				if prompt_cache_retention.is_some() {
+					"24h"
+				} else {
+					"in_memory"
+				},
+			) {
+			adjustments.push(ResponsesAdjustment::Substituted {
+				field: sf!("prompt_cache_retention"),
+				from,
+				to,
+			});
+		}
 		let prompt_cache_options = has_prompt_cache_breakpoint.then(|| {
 			let ttl = context
 				.policy
@@ -4090,6 +4120,17 @@ fn canonical_responses_adjustments(
 ) -> Result<Vec<Adjustment>, Error> {
 	let mut canonical = Vec::new();
 	for adjustment in adjustments {
+		if let ResponsesAdjustment::Substituted { field, from, to } = adjustment {
+			if field.as_str() != "prompt_cache_retention" {
+				return Err(encoding_error("responses_substituted_adjustment_field"));
+			}
+			canonical.push(Adjustment::Substituted {
+				feature: FeatureId::new_static("chat.prompt_cache"),
+				from:    from.clone(),
+				to:      to.clone(),
+			});
+			continue;
+		}
 		let ResponsesAdjustment::StrictFallback { field, reason } = adjustment else {
 			return Err(encoding_error("responses_adjustment_requires_planning"));
 		};
@@ -4289,6 +4330,7 @@ mod tests {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
@@ -4489,6 +4531,68 @@ mod tests {
 		assert_eq!(off.request.prompt_cache_retention, None);
 		assert_eq!(off.request.prompt_cache_options, None);
 		assert_eq!(off.request.cache_control, None);
+	}
+
+	/// ADR 0084 R3: Responses accepts the `in_memory` and `24h` literals. Any
+	/// other literal sends its class value and records the substitution, which
+	/// reaches the receipt as a canonical `Substituted` adjustment. Off sends no
+	/// retention and records nothing.
+	#[test]
+	fn responses_ttl_literal_outside_route_set_is_substituted() {
+		use crate::call::{CacheRetention, CacheTtlLiteral};
+
+		let mut long = policy::WirePolicy::baseline();
+		long.cache.supports_long_retention = Some(true);
+		let encode = |literal: Option<CacheTtlLiteral>, class: CacheRetention, limit: CacheLimit| {
+			encode_with_policy(&long, |_, _| {
+				let mut request = empty_chat_request();
+				request.cache_retention = Setting::Prefer(class);
+				request.cache_scope.ttl = literal;
+				request.cache_limit = limit;
+				request
+			})
+		};
+		for (literal, sent, retention) in [
+			(CacheTtlLiteral::FiveMinutes, "in_memory", None),
+			(CacheTtlLiteral::ThirtyMinutes, "in_memory", None),
+			(CacheTtlLiteral::OneHour, "24h", Some("24h")),
+			(CacheTtlLiteral::TwelveHours, "24h", Some("24h")),
+		] {
+			let encoded = encode(Some(literal), literal.class(), CacheLimit::Unlimited);
+			assert_eq!(encoded.request.prompt_cache_retention.as_deref(), retention, "{literal:?}");
+			assert_eq!(
+				encoded.request.prompt_cache_retention,
+				encode(None, literal.class(), CacheLimit::Unlimited)
+					.request
+					.prompt_cache_retention,
+				"{literal:?} sends its class value"
+			);
+			assert!(
+				matches!(
+					encoded.adjustments.as_slice(),
+					[super::ResponsesAdjustment::Substituted { field, from, to }]
+						if field == "prompt_cache_retention" && from == literal.as_str() && to == sent
+				),
+				"{literal:?}: {:?}",
+				encoded.adjustments
+			);
+			assert_eq!(
+				super::canonical_responses_adjustments(&encoded.adjustments)
+					.expect("canonical adjustments"),
+				[crate::receipt::Adjustment::Substituted {
+					feature: crate::receipt::FeatureId::new_static("chat.prompt_cache"),
+					from:    omp_core::Str::new_static(literal.as_str()),
+					to:      omp_core::Str::new_static(sent),
+				}]
+			);
+			let off = encode(Some(literal), literal.class(), CacheLimit::Off);
+			assert_eq!(off.request.prompt_cache_retention, None);
+			assert!(off.adjustments.is_empty(), "{literal:?} under Off");
+		}
+		for literal in [CacheTtlLiteral::InMemory, CacheTtlLiteral::TwentyFourHours] {
+			let accepted = encode(Some(literal), literal.class(), CacheLimit::Unlimited);
+			assert!(accepted.adjustments.is_empty(), "{literal:?} is accepted");
+		}
 	}
 
 	/// ADR 0084 R2 and R5: a caller requirement for cross-request retention is
@@ -5389,6 +5493,7 @@ mod tests {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling {
 				presence_penalty: Some(0.5),
@@ -6153,6 +6258,7 @@ mod tests {
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
 			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
