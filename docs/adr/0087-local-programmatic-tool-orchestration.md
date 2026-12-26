@@ -475,6 +475,42 @@ A cell that nobody verified counts as not enforced.
 - The Fable and Opus seats each proposed a four-part split of their own. They differ from each other, and neither is the reviewer's. Neither is recorded here as the split.
 - Whatever the split, the journal seam (G1) lands before the dispatch slice (S2), every part merges with the convar off, and S2 does not land before the ADR 0006 amendment is accepted.
 
+### Independent review of the gate conditions (2026-12-26, OpenAI route, one reviewer)
+
+Provenance. A read-only cold review of this record and of ADR 0006 ran on 2026-12-26 on an OpenAI route (the harness reported `openai-codex/gpt-6.1-terra:high`). It is one reviewer, not a council and not an owner ruling. The report is `docs/research/adr-0087-gate-review-openai.md`. Its verdicts are about readiness of the provisional text for owner acceptance, not about the code.
+
+Findings (High 4, Medium 3):
+
+| Finding | Severity | Subject |
+|---|---|---|
+| F1 | High | The direct route to the session executor can skip the dispatcher's roster checks; `prepare` is not the check |
+| F2 | High | The host admission mechanism (carrier, union envelope) is not specified |
+| F3 | High | Faithful raw arguments (D5, D8) conflict with committed canonical arguments (G5) |
+| F4 | High | Backend enforcement and availability (G6, O5) are unresolved |
+| F5 | Medium | Acceptance evidence for the actual route is incomplete |
+| F6 | Medium | Named tests and slice claims overstate what is tested or specified |
+| F7 | Medium | The 0006 amendment text does not by itself preserve every 0006 check |
+
+Condition verdicts: **READY-FOR-OWNER 1, NEEDS-FIXES 3, BLOCKED 5.**
+
+| Condition | Verdict |
+|---|---|
+| 1 Journal seam | BLOCKED |
+| 2 Envelope and no prompt | BLOCKED |
+| 3 Pre-spawn interpreter and sandbox refusals | NEEDS-FIXES |
+| 4 Native route and no hooks | BLOCKED |
+| 5 Prepare and canonical arguments | BLOCKED |
+| 6 Backend memory and process enforcement | BLOCKED |
+| 7 Code surface and schema | READY-FOR-OWNER |
+| 8 Concurrency pre-acceptance tests | NEEDS-FIXES |
+| 9 Slice split and missing tests | NEEDS-FIXES |
+
+On the ADR 0006 amendment the reviewer finds the intended design compatible with host ownership, the bounded bridge and eval-level prompting. It finds the text as written does not show that every 0006 invariant is kept, and that the proposed `__dispatch__` route can skip the existing roster checks unless the design says how they run (F1, F7). Its conclusion: nothing in this text authorizes building beyond the test-only S0, and the owner's confirmation of the 0006 amendment text is not acceptance of ADR 0087.
+
+Controller's check. F1 and F2 were checked against the code: `Dispatcher::check_roster` and `check_roster_arguments` are separate methods (`crates/agent/src/dispatch.rs:1503,1523`) that the agent loop calls at its own sites (`crates/agent/src/loop.rs:2531,2547,3036,3090`), so a route that does not pass through the loop does not run them; the executor forwards an admission query to the approval route (`crates/driver/src/headless/kernel.rs:1501-1510`). The tally (7 findings, 9 verdicts) adds up. The other findings' line citations and the reviewer's reading of the ADR text were not re-checked.
+
+What this record does and does not do: it is recorded, not adopted. No text above changes, no condition is closed by it, and the five BLOCKED and three NEEDS-FIXES conditions stay open for the next redraft and the owner's answers.
+
 ### The ADR 0006 amendment (gate item 3)
 
 ADR 0006 is not edited. It records owner decisions, and the text below goes into it only after the owner accepts this record and before S2 lands. On 2026-12-25 the owner confirmed this text ("confirm it too … the ADR 0006 amendment"; see "Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). That confirmation does not edit ADR 0006 and does not accept this record.

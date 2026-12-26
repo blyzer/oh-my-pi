@@ -741,6 +741,18 @@ What this record does and does not do:
 - The new tests were written before the fixes but were never run red. The unfinished audit is still owed.
 - No rule text changes. S7, the `auto` re-keying half of S6 and every `CachePoint` producer stay unbuilt.
 
+### Follow-up audit (2026-12-26, same reviewer, still partial)
+
+The reviewer was sent back to finish. Its report is `docs/research/adr-0084-s2-s6-audit-openai.md` (the first pass is `docs/research/adr-0084-s2-s6-review-openai.md`). It still calls itself incomplete. It adds:
+
+- **No new defect.** Reading the source, it found both P0 fixes in place on the paths it inspected, not on every route.
+- **Default bodies, by source comparison only (no code was run).** For a request with no cache setting, no route flag and no ceiling, it found no body change in the Anthropic, Bedrock, Responses, Chat, Codex, Devin or Gemini encoders. A route that sets `disable_prompt_caching` now also drops adapter-supplied retention, keys and session headers (Responses, Chat, Codex) and the Devin option field; the reviewer counts that as a wire change from before S2. Controller's check: the flag is a plain route field (`crates/catalog/src/provider.rs`) and no data file in the tree sets it to true; generated and user catalogs were not checked. Explicit markers on a route whose catalog maximum is below four can still lose markers (S6-1).
+- **Tests.** The R11 tests it listed exist and, by reasoning, none is vacuous. It ran none and did no mutation testing. Several assert an intermediate (settings, lowerer, negotiation, a hand-built receipt) and not the wire or the journal.
+- **Slice verdicts.** S2 SOUND-WITH-FIXES, S3 UNSOUND, S4 UNSOUND, S5 SOUND-WITH-FIXES, S6 marker-cap half UNSOUND. Each UNSOUND rests on an item already in the table above (S3-1, S4-2, S6-1), not on a new finding. It counts P0 0 and P1 5 still open (S2-2, S3-1, S4-2, S5-1, S6-1).
+- **Not checked:** R1 to R8 and R12 line by line, shared code paths, executing the named tests, mutation tests, and codec-to-journal telemetry.
+
+Recorded, not adopted. No rule text changes and no further audit round is planned. The two code gaps (the S2-2 routing test and the S5-1 codec-to-journal test) wait on the owner.
+
 ## Provisional answers of 2026-12-25 on explicit-marker overflow
 
 Who decided: the owner was away for six hours on 2026-12-25 and delegated this question to a fixed process: an EGM council, then a judge and the advisor, then an AI council of three independent seats. Under `AGENTS.md` (owner delegation) the result is a provisional answer, not an owner decision. The owner has not reviewed it and may overturn it. It gives a provisional answer to the "Still open" item above; the selection it keeps is that item's interim position. The provisional answer itself authorizes no code. The owner accepted revision 2 on 2026-12-25, authorizing S4 subject to R12's remaining gates. Why, in short, is below; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
