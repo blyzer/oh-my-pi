@@ -29,8 +29,10 @@ the review events a run journal records (ADR 0082 S1 to S3).
   findings list never means approved.
 - **Lifecycle.** `FindingState` is `Open`, `Fixed`, `RejectedWithReason` (a
   reason is required), `Waived`, `Obsolete` or `VerifiedResolved`.
-  `FindingState::set_by` says who sets each one. The table of legal moves
-  between states is not here; it belongs to the lifecycle-operations slice.
+  `can_become` (`transition.rs`) is the table of legal moves and the only
+  source of who sets a state: default-deny, six legal cells, every state but
+  `Open` terminal. The transition into `Open` has two setters, the reviewer
+  for a fresh record and revalidation for a carried one.
 - **Events.** `ReviewEvent` is one fact a session writes to a run journal:
   `SessionOpened`, `FindingRecorded`, `FindingTransitioned`, `CoverageRecorded`,
   `DispositionDecided` or `SessionClosed`. Each payload names its session and,
