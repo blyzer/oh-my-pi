@@ -5,7 +5,8 @@
 //! the pure serde types for a review session (ADR 0082): `ReviewSession`,
 //! `Finding`, `ReviewCoverage` and the values they carry. S3 adds the
 //! `ReviewEvent` payloads a run journal records. S4 adds the legal-transition
-//! table of a finding's lifecycle, `can_become`. ADR 0053 D4 adds the flat
+//! table of a finding's lifecycle, `can_become`, and the derived scope, touch
+//! test and reads of `scope.rs`. ADR 0053 D4 adds the flat
 //! `Verdict` a judge returns and its strict parser. Nothing here does I/O.
 
 use omp_core::{Str, sf};
@@ -19,6 +20,7 @@ mod finding;
 mod git;
 mod provenance;
 mod recorded;
+mod scope;
 mod session;
 #[cfg(test)]
 mod test_support;
@@ -37,6 +39,11 @@ pub use finding::{
 pub use git::{ReviewTarget, Revision, RevisionError, TargetRef};
 pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;
+pub use scope::{
+	Applicability, ChangeFiles, ChangeKind, ChangeSet, FileChange, FindingScope, FoldView, Hunk,
+	HunkHeaderError, MANIFEST_NAMES, ScopeError, ScopeLines, Touch, TouchReason, applicability,
+	is_manifest, touch,
+};
 pub use session::{ReviewDecision, ReviewDisposition, ReviewSession, ReviewSessionId};
 pub use transition::{Guard, GuardContext, TransitionError, can_become};
 pub use verdict::{

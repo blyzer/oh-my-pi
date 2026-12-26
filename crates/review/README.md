@@ -33,6 +33,10 @@ the review events a run journal records (ADR 0082 S1 to S3).
   source of who sets a state: default-deny, six legal cells, every state but
   `Open` terminal. The transition into `Open` has two setters, the reviewer
   for a fresh record and revalidation for a carried one.
+- **Scope and touch.** `FindingScope` (derived, never stored), `ChangeSet` and
+  `touch` decide whether a change from a record's scope revision to a new head
+  touches it; `applicability` says what the record reads as at that head. The
+  caller resolves revisions and runs git; this crate does no I/O.
 - **Events.** `ReviewEvent` is one fact a session writes to a run journal:
   `SessionOpened`, `FindingRecorded`, `FindingTransitioned`, `CoverageRecorded`,
   `DispositionDecided` or `SessionClosed`. Each payload names its session and,
