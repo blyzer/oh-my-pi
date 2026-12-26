@@ -174,7 +174,7 @@ This record authorizes no production change. Acceptance needs all of the followi
    5. Say where the prepare step runs: `args` must be canonical committed arguments with resolved identity and route.
    6. State memory enforcement per backend (see "What the review changed").
    7. Justify `eval` as a code surface under `AGENTS.md:577-579`, and say that the schema bump lands between sessions only.
-   8. Before acceptance, test that a nested `InvokeTool` works while the parent call is in flight, and that `Up` is serviced during a pending external stream. Run on 2026-12-26 and passed. It is met only for the existing paths the route will use, because `__dispatch__` does not exist yet (G8).
+   8. Before acceptance, test that a nested `InvokeTool` works while the parent call is in flight, and that `Up` is serviced during a pending external stream. Run on 2026-12-25 (GMT-4) and passed. It is met only for the existing paths the route will use, because `__dispatch__` does not exist yet (G8).
    9. Split the first slice as the reviewer proposes, and add its missing tests. The reviewer's split and missing tests are recorded in G9, "First slice, split under condition 9" and "Tests added under condition 9" (provisional; the owner has not accepted the content).
 3. **ADR 0006 amendment.** ADR 0006 is not edited now. The amendment is a gate condition of this record and has two parts. Its text is kept in this record, in "The ADR 0006 amendment (gate item 3)" at the end:
    - add `__dispatch__` to the closed set of bridged operations;
@@ -447,7 +447,7 @@ A cell that nobody verified counts as not enforced.
 - The revision changes only between sessions. ADR 0024 rule 2 prohibits reshaping a schema after the first request, and the roster is latched per session.
 - Cost, accepted and stated: with the default off, every session advertises a parameter that fails with `OrchestrationDisabled`, and it costs prompt tokens while off. The fault message names the convar (D9).
 
-### G8. Tests before acceptance (run and passed on 2026-12-26; met only for the existing paths the route will use)
+### G8. Tests before acceptance (run and passed on 2026-12-25, GMT-4; met only for the existing paths the route will use)
 
 - The owner gave the go-ahead on 2026-12-25 ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). It authorized the test-only slice S0 and the remote Rust run.
 - The two tests are on branch `cond8`, commit `cff29c954f` (parent `04b5db0d5a`), pushed to origin and not merged to the main line:
