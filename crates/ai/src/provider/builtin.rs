@@ -1486,6 +1486,19 @@ fn forced_call_operation(
 	Some(OperationCall::Chat(Arc::new(apply_forced_call_decision(request, &decision))))
 }
 
+/// Prompt-cache records describe the latest encode. Identical `BudgetExceeded`
+/// records are one event per removed marker, so equality must not collapse
+/// them.
+fn is_prompt_cache_adjustment(adjustment: &Adjustment) -> bool {
+	match adjustment {
+		Adjustment::Native { feature }
+		| Adjustment::Emulated { feature, .. }
+		| Adjustment::Dropped { feature, .. }
+		| Adjustment::Substituted { feature, .. }
+		| Adjustment::Escalated { feature, .. } => feature.0.as_str() == "chat.prompt_cache",
+	}
+}
+
 fn encode_wire_request(
 	codec: &dyn Codec,
 	context: &EncodeContext<'_>,
@@ -1876,8 +1889,18 @@ impl AttemptEncoder<Call, Option<CredentialLease>> for RouteEncoder {
 			encode_wire_request(self.codec.as_ref(), &encode_context, operation, execution)?;
 		if !encoded.adjustments.is_empty() {
 			execution.with_receipt(|receipt| {
+				// The receipt describes the latest encode, as `prompt_cache` does below.
+				// Replace this attempt's cache records without collapsing identical ones,
+				// and leave every other adjustment in place.
+				if encoded.adjustments.iter().any(is_prompt_cache_adjustment) {
+					receipt
+						.adjustments
+						.retain(|adjustment| !is_prompt_cache_adjustment(adjustment));
+				}
 				for adjustment in &encoded.adjustments {
-					if !receipt.adjustments.contains(adjustment) {
+					if is_prompt_cache_adjustment(adjustment)
+						|| !receipt.adjustments.contains(adjustment)
+					{
 						receipt.adjustments.push(adjustment.clone());
 					}
 				}
@@ -4098,6 +4121,142 @@ mod tests {
 				penalty: Penalty::CacheInvalidated,
 			}],
 			"re-encoding an attempt must not duplicate the escalation receipt",
+		);
+	}
+
+	/// ADR 0084 M4, R7 and R8: one encode records every removed marker, while
+	/// another encode of that request replaces those records instead of
+	/// stacking them.
+	#[test]
+	fn repeated_encode_preserves_one_budget_record_per_removed_marker() {
+		use crate::call::CacheRetention;
+
+		let catalog = Catalog::embedded();
+		let (model, route, wire_model) = catalog
+			.models()
+			.iter()
+			.find_map(|model| {
+				model.routes.iter().find_map(|route_id| {
+					let route = catalog.route(route_id)?;
+					(route.provider.as_str() == "anthropic" && route.codec.as_str() == "anthropic").then(
+						|| {
+							let wire_model = model
+								.wire_ids
+								.iter()
+								.find(|(candidate, _)| candidate == route_id)
+								.map(|(_, wire_model)| wire_model.clone())
+								.expect("Anthropic wire model");
+							(model, route.clone(), wire_model)
+						},
+					)
+				})
+			})
+			.expect("embedded Anthropic route");
+		let (mut encoder, mut call, ..) = discovery_fixture();
+		encoder.route = route.clone();
+		encoder.codec = codec_binding(&route, &test_cca(), false, false, None, None, None)
+			.expect("Anthropic codec")
+			.primary;
+		let plan = Arc::make_mut(call.execution.as_mut().expect("execution plan"));
+		plan.operation = OperationKind::Chat;
+		plan.model = Some(model.key.clone());
+		plan.provider = route.provider.clone();
+		plan.route = route.id.clone();
+		plan.codec = route.codec.clone();
+		plan.policy_model = Some(Arc::new(PolicyModel::from(model)));
+		plan.wire_policy = Arc::new(
+			catalog
+				.wire_policy(&model.wire_policy)
+				.expect("Anthropic wire policy")
+				.clone(),
+		);
+		plan.wire_target = Some(WireTarget {
+			route: route.id.clone(),
+			codec: route.codec.clone(),
+			endpoint: route.endpoint.clone(),
+			wire_model,
+		});
+		let mut chat = request_hook_chat();
+		chat.hosted_tools = Arc::from([]);
+		chat.tools = Arc::from([]);
+		chat.tool_choice = Setting::Unset;
+		let text = |body: &str| ContentPart::Text { text: Str::new(body), proof: None };
+		let marker = ContentPart::CachePoint(CacheRetention::Short);
+		let mut messages = Vec::new();
+		for n in 0..6 {
+			messages.push(Message {
+				role:    Role::User,
+				content: Arc::from([text(&format!("turn {n}")), marker.clone()]),
+				name:    None,
+			});
+			messages.push(Message {
+				role:    Role::Assistant,
+				content: Arc::from([text("ok")]),
+				name:    None,
+			});
+		}
+		messages.push(Message {
+			role:    Role::User,
+			content: Arc::from([text("next")]),
+			name:    None,
+		});
+		chat.messages = messages.into();
+		call.operation = OperationCall::Chat(Arc::new(chat));
+
+		let context = ExecutionContext::new(ExecutionBudget::default());
+		let unrelated = Adjustment::Escalated {
+			feature: FeatureId(sf!("tool_choice")),
+			penalty: Penalty::CacheInvalidated,
+		};
+		context.with_receipt(|receipt| receipt.adjustments.push(unrelated.clone()));
+		let encode = || {
+			encoder
+				.encode(
+					&call,
+					&None,
+					&BeforeRequestMutation::default(),
+					&context,
+					0,
+					false,
+					Cancellation::default(),
+				)
+				.expect("overflowing request encodes")
+		};
+		encode();
+		let budget = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.budget_exceeded"),
+		};
+		let budget_records = |adjustments: &[Adjustment]| {
+			adjustments
+				.iter()
+				.filter(|adjustment| *adjustment == &budget)
+				.count()
+		};
+		assert_eq!(budget_records(&context.receipt().adjustments), 2);
+		assert_eq!(
+			context
+				.receipt()
+				.adjustments
+				.iter()
+				.filter(|adjustment| *adjustment == &unrelated)
+				.count(),
+			1
+		);
+		encode();
+		assert_eq!(
+			budget_records(&context.receipt().adjustments),
+			2,
+			"a repeated encode describes the latest attempt",
+		);
+		assert_eq!(
+			context
+				.receipt()
+				.adjustments
+				.iter()
+				.filter(|adjustment| *adjustment == &unrelated)
+				.count(),
+			1
 		);
 	}
 
