@@ -1489,6 +1489,7 @@ pub(crate) fn adapter_retention_ceiling_substitution(
 /// Omission reason (ADR 0084 R8): explicit cache markers beyond the route's
 /// marker budget were removed.
 pub(crate) const CACHE_BUDGET_EXCEEDED: &str = "prompt_cache.budget_exceeded";
+pub(crate) const CACHE_POLICY_DISABLED: &str = "prompt_cache.policy_disabled";
 /// Omission reason (ADR 0084 R8): the model does not support long retention,
 /// so preferred long retention was not sent.
 pub(crate) const CACHE_LONG_RETENTION_UNSUPPORTED: &str = "prompt_cache.long_retention_unsupported";

@@ -1579,7 +1579,15 @@ fn lower_chat_budgeted(
 	if let Some(tier) = setting_value(&request.service_tier) {
 		lower_service_tier(&mut body, tier)?;
 	}
-	let over_budget = budget_cache_breakpoints(&mut body, automatic_ttl, cache_marker_cap(policy));
+	// Off removes explicit markers before the cap, so they are not budget
+	// overflow. A cap of zero clears every one; the caller records them as
+	// PolicyDisabled (ADR 0084 M3).
+	let cap = if request.cache_limit == CacheLimit::Off {
+		0
+	} else {
+		cache_marker_cap(policy)
+	};
+	let over_budget = budget_cache_breakpoints(&mut body, automatic_ttl, cap);
 	Ok((body, over_budget))
 }
 fn lower_service_tier(body: &mut MessagesRequest, tier: &ServiceTier) -> Result<(), Error> {
@@ -1840,16 +1848,18 @@ const fn ephemeral(ttl: CacheTtl) -> CacheControl {
 /// [`Setting::Prefer`] [`CacheRetention::Short`] for this codec.
 /// [`CacheRetention::Request`] produces no automatic breakpoints; so does
 /// [`CacheLimit::Off`] (`none` or the route flag), checked by the caller.
-/// Explicit [`CanonicalPart::CachePoint`] parts are honoured regardless.
+/// Explicit [`CanonicalPart::CachePoint`] parts are honoured unless the limit
+/// is [`CacheLimit::Off`] (ADR 0084 M3).
 fn automatic_cache_ttl(setting: &Setting<CacheRetention>) -> Option<CacheTtl> {
 	setting_value(setting)
 		.filter(|retention| !matches!(retention, CacheRetention::Request))
 		.map(|retention| CacheTtl::from_retention(*retention))
 }
 
-/// The prompt-cache records of one encoded request (ADR 0084 R3, R5, R8), in
-/// order: the TTL substitution, then one `BudgetExceeded` omission for each of
-/// the `over_budget` explicit markers the marker budget removed.
+/// The prompt-cache records of one encoded request (ADR 0084 R3, R5, R8, M3),
+/// in order: the TTL substitution, then one `BudgetExceeded` omission for each
+/// explicit marker the cap removed, then one `PolicyDisabled` omission for each
+/// explicit marker Off removed before the cap.
 ///
 /// `request` is the caller's request and `limited` the copy
 /// [`limit_prompt_cache`](super::limit_prompt_cache) returned for it. Under a
@@ -1859,6 +1869,7 @@ fn cache_adjustments(
 	request: &ChatRequest,
 	limited: &ChatRequest,
 	over_budget: usize,
+	policy_disabled: usize,
 ) -> Vec<Adjustment> {
 	let mut adjustments = cache_ttl_adjustments(limited);
 	adjustments.extend(super::retention_ceiling_substitution(
@@ -1870,6 +1881,10 @@ fn cache_adjustments(
 	adjustments.extend(std::iter::repeat_n(
 		super::cache_omission(super::CACHE_BUDGET_EXCEEDED),
 		over_budget,
+	));
+	adjustments.extend(std::iter::repeat_n(
+		super::cache_omission(super::CACHE_POLICY_DISABLED),
+		policy_disabled,
 	));
 	adjustments
 }
@@ -2417,7 +2432,13 @@ impl Codec for AnthropicCodec {
 				.and_then(|model| model.limits.maximum_output_tokens),
 			&limited,
 		)?;
-		let adjustments = cache_adjustments(request, &limited, over_budget.len());
+		let stripped = over_budget.len();
+		let (budget_dropped, policy_disabled) = if limited.cache_limit == CacheLimit::Off {
+			(0, stripped)
+		} else {
+			(stripped, 0)
+		};
+		let adjustments = cache_adjustments(request, &limited, budget_dropped, policy_disabled);
 		let claude_code_oauth = is_claude_code_oauth(context, self.adapter);
 		let has_context_management = body.context_management.is_some();
 		let has_output_effort = body
@@ -4997,6 +5018,79 @@ mod tests {
 			);
 			assert_eq!(six.adjustments, [over_budget.clone(), over_budget.clone()]);
 		}
+	}
+
+	/// ADR 0084 M3: Off, including the route flag, removes explicit markers
+	/// before the cap. Each one records `PolicyDisabled`, never
+	/// `BudgetExceeded`, and none of them remain in the body.
+	#[test]
+	fn anthropic_off_strips_explicit_markers_before_the_cap() {
+		use crate::receipt::FeatureId;
+
+		let none = CallAffinity::none();
+		let with_markers = |limit: CacheLimit, explicit: usize| {
+			let mut request = cacheable_chat(Setting::Unset);
+			request.cache_limit = limit;
+			let mut messages = request.messages.to_vec();
+			for n in 0..explicit {
+				messages.push(message(Role::User, vec![
+					text_part(&format!("turn {n}")),
+					CanonicalContentPart::CachePoint(CacheRetention::Short),
+				]));
+				messages.push(message(Role::Assistant, vec![text_part("ok")]));
+			}
+			messages.push(message(Role::User, vec![text_part("next")]));
+			request.messages = messages.into();
+			request
+		};
+		let policy_disabled = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.policy_disabled"),
+		};
+		let off = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			with_markers(CacheLimit::Off, 6),
+			&none,
+			false,
+		)
+		.expect("Off encodes");
+		assert_eq!(
+			encoded_body_text(&off).matches("\"cache_control\"").count(),
+			0,
+			"Off sends no explicit marker",
+		);
+		assert_eq!(off.adjustments, vec![policy_disabled.clone(); 6]);
+
+		let flagged = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			with_markers(CacheLimit::Unlimited, 2),
+			&none,
+			true,
+		)
+		.expect("a disabled route encodes");
+		assert_eq!(
+			encoded_body_text(&flagged)
+				.matches("\"cache_control\"")
+				.count(),
+			0
+		);
+		assert_eq!(flagged.adjustments, vec![policy_disabled; 2]);
+
+		let short = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			with_markers(CacheLimit::Short, 1),
+			&none,
+			false,
+		)
+		.expect("a short ceiling encodes");
+		assert!(
+			encoded_body_text(&short).contains("\"cache_control\""),
+			"a short ceiling does not strip an explicit marker",
+		);
+		assert!(short.adjustments.iter().all(|adjustment| !matches!(
+			adjustment,
+			Adjustment::Dropped { reason, .. } if reason.0.as_str() == "prompt_cache.policy_disabled"
+		)));
 	}
 
 	/// The automatic markers of `request` under a catalog marker maximum, in
