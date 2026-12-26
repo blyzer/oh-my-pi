@@ -727,9 +727,9 @@ Provenance. On 2026-12-26 a read-only review of the five built slices ran on an 
 | S4-1 (P0) | An adapter retention of `1h`, `12h` or `24h` bypasses a Short ceiling | confirmed; no bundled config sets the adapter option, so a user must set both | fixed for Responses and Chat in `8978d750d7` and for Codex in `407eba8fef` |
 | S3-1 (P1) | After routing, the global setting comes from the live pass, not the snapshot | confirmed; the S3 commit records it as a departure from R1 | owner decision |
 | S3-2 (P1) | A TTL literal outside the route's set is substituted without a record | Bedrock confirmed and fixed; for Chat R3 gives no `to` value | Bedrock fixed; Chat is an ADR gap |
-| S4-2 (P1) | Identical `BudgetExceeded` records are merged before the receipt | confirmed; the multiplicity rule M4 is provisional | open |
-| S5-1 (P1) | The named key-presence test does not exercise key detection | confirmed as a test gap | codec-level tests added; no codec-to-journal test |
-| S2-2 (P1) | The routing test only negotiates | confirmed | not done |
+| S4-2 (P1) | Identical `BudgetExceeded` records are merged before the receipt | confirmed; M4 kept | fixed in `6fad666bd2`; a later encode replaces the records. `merge_receipt` can still collapse a child receipt |
+| S5-1 (P1) | The named key-presence test does not exercise key detection | confirmed as a test gap | codec-to-journal test in `37f564baae`: a real Responses report, key absent from the journal |
+| S2-2 (P1) | The routing test only negotiates | confirmed | `plan_call` test in `5935643732`; Off adds no prompt-cache decision |
 | S6-1 (P1) | The catalog cap binds explicit markers | the code facts are confirmed; the ADR text conflicts with itself because P1-Q8 is answered and R2, R5 and R12 still say it is not | owner decision, no code change |
 
 Also found while checking, not in the review, and fixed in `407eba8fef`: R2 applies to every codec and exempts none, so these were the same breach as S2-1 and S4-1, not owner decisions. Devin sent its ephemeral cache option under Off; it is now sent only when the effective limit is not Off. The Codex codec called `encode_chat` without `limit_prompt_cache`, so `Require` rejections and the Short ceiling were not enforced; it now applies the shared limit and the adapter-retention ceiling, and keeps its guard that refuses every other Responses adjustment. Still open on Codex: a TTL literal outside `in_memory` and `24h` is refused by that guard, and nothing is recorded for unsupported long retention. The Gemini `cached_content` option is sent whatever the limit (R3 puts Gemini out of scope).
@@ -759,8 +759,8 @@ On 2026-12-26 the owner answered a form with four points from the review above. 
 
 - **S3-1: keep as built, amend R1.** The global value after routing comes from the live pass. R1 now says so. No code change.
 - **S6-1: text fix only.** The four places that said explicit `CachePoint` parts keep today's behaviour "until P1-Q8 is answered" (R2, R5, the note under the R5 table and R12) now say that P1-Q8 was answered yes on 2026-12-25 and that the built code is behind that answer. No code change.
-- **S4-2: keep M4, fix the code.** One record per removed marker survives to the receipt, as M4 says. Code work, in a worktree, with a test that fails first.
-- **Tests: build both.** S2-2 (a routing test that selects a route) and S5-1 (a codec-to-journal test of `key_sent`), in the same batch as S4-2.
+- **S4-2: keep M4, fix the code.** Landed locally in `6fad666bd2`. The red run saw 1 record where 2 were required; the focused test then passed. Not attested yet.
+- **Tests: build both.** Landed locally. S2-2 is `5935643732`. S5-1 is `37f564baae`. Not attested yet.
 
 **What the owner should know.** The S6-1 text fix removes the contradiction in the text, not the gap in the code: `none`, the privacy ceiling and the route flag still leave explicit `CachePoint` parts in the request (`anthropic.rs:1782`), and M3 (strip them first) is a provisional answer that no slice authorizes yet. Until it is built the privacy requirement, "Off means off", is met for automatic fields only. Authorizing a slice for M3 is a separate decision.
 
