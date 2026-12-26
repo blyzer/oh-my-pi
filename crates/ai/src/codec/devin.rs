@@ -17,8 +17,8 @@ use crate::{
 	auth::CredentialApplyError,
 	body::BodySource,
 	call::{
-		ChatRequest, ContentPart, MediaInput, Message, OperationCall, Role, Setting, ToolChoice,
-		ToolResultContent,
+		CacheLimit, ChatRequest, ContentPart, MediaInput, Message, OperationCall, Role, Setting,
+		ToolChoice, ToolResultContent,
 	},
 	codec::{
 		Codec, DecodeContext, Decoder, DecoderState, EncodeContext, EncodedRequest, RawCompletion,
@@ -498,6 +498,10 @@ impl DevinCodec {
 		{
 			return Err(invalid_request("devin.explicit_controls.unsupported"));
 		}
+		// ADR 0084 R2: the limit is the request's `cache_limit`, or Off when the
+		// route sets `disable_prompt_caching`. `cache_retention` is Unset here, so
+		// the fold has nothing to refuse.
+		let cache_limit = super::limit_prompt_cache(request, context.route)?.cache_limit;
 
 		let mut system = String::new();
 		let mut prompts = Vec::with_capacity(request.messages.len());
@@ -574,9 +578,8 @@ impl DevinCodec {
 			tools,
 			disable_parallel_tool_calls: !context.policy.tool.supports_parallel_calls.unwrap_or(false),
 			tool_choice: Some(ChatToolChoice { choice: Some(choice) }),
-			system_prompt_cache_options: Some(PromptCacheOptions {
-				r#type: CacheControlType::Ephemeral as i32,
-			}),
+			system_prompt_cache_options: (cache_limit != CacheLimit::Off)
+				.then_some(PromptCacheOptions { r#type: CacheControlType::Ephemeral as i32 }),
 			cascade_id: session.cascade_id.to_string(),
 			execution_id: session.execution_id.to_string(),
 			planner_mode: ConversationalPlannerMode::Default as i32,
@@ -1083,7 +1086,7 @@ mod tests {
 	use wire::exa::codeium_common_pb::ModelUsageStats;
 
 	use super::*;
-	use crate::codec::ToolInputKind;
+	use crate::{codec::ToolInputKind, id::RequestId};
 
 	#[derive(Deserialize)]
 	#[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1316,6 +1319,140 @@ mod tests {
 			.encode_chat(&context, &request, &session)
 			.expect("Devin chat request");
 		assert!(encoded.disable_parallel_tool_calls);
+	}
+
+	/// A chat request with one system message and every control unset, so
+	/// `cache_limit` is the default a caller gets with no setting configured.
+	fn system_only_chat_request() -> ChatRequest {
+		ChatRequest {
+			messages:          Arc::from([Message {
+				role:    Role::System,
+				content: Arc::from([ContentPart::Text { text: sf!("Stay terse."), proof: None }]),
+				name:    None,
+			}]),
+			tools:             Arc::from([]),
+			hosted_tools:      Arc::from([]),
+			tool_choice:       Setting::Unset,
+			output:            Setting::Unset,
+			reasoning:         Setting::Unset,
+			verbosity:         Setting::Unset,
+			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
+			service_tier:      Setting::Unset,
+			sampling:          Default::default(),
+			max_output_tokens: None,
+			top_logprobs:      None,
+			safety:            Arc::from([]),
+			negotiation:       Default::default(),
+			forced_call:       None,
+		}
+	}
+
+	/// The protobuf payload of the Connect body that [`Codec::encode`] produces
+	/// for `request` on a route with the given `disable_prompt_caching` flag.
+	fn encoded_chat_payload(request: ChatRequest, disable_prompt_caching: bool) -> Bytes {
+		let mut route = EncodeContext::default().route.clone();
+		route.endpoint.base_url = sf!("https://api.devin.ai");
+		route.capability_limits.disable_prompt_caching = disable_prompt_caching;
+		let target = omp_catalog::WireTarget {
+			route:      omp_catalog::RouteId::from("devin"),
+			codec:      omp_catalog::CodecId::from("devin"),
+			endpoint:   route.endpoint.clone(),
+			wire_model: omp_catalog::WireModelId::new("model"),
+		};
+		let request_id = RequestId::new("devin-cache-limit");
+		let context = EncodeContext {
+			request_id: &request_id,
+			route: &route,
+			target: Some(&target),
+			..EncodeContext::default()
+		};
+		let encoded = DevinCodec::new()
+			.encode(&context, &OperationCall::Chat(Arc::new(request)))
+			.expect("Devin chat request encodes");
+		let BodySource::Bytes(body) = encoded.body else {
+			panic!("inline Devin chat request")
+		};
+		assert_eq!(body[0], 1, "the Connect message is gzip-compressed");
+		gunzip(&body[5..]).expect("gzip payload")
+	}
+
+	/// ADR 0084 R2: under [`CacheLimit::Off`], from the setting or from the
+	/// route flag `disable_prompt_caching`, the request carries no cache option.
+	#[test]
+	fn cache_off_sends_no_system_prompt_cache_options() {
+		for (limit, disable_prompt_caching) in
+			[(CacheLimit::Off, false), (CacheLimit::Unlimited, true), (CacheLimit::Short, true)]
+		{
+			let mut request = system_only_chat_request();
+			request.cache_limit = limit;
+			let payload = encoded_chat_payload(request, disable_prompt_caching);
+			let sent = GetChatMessageRequest::decode(payload).expect("protobuf");
+			assert_eq!(
+				sent.system_prompt_cache_options, None,
+				"limit {limit:?}, route flag {disable_prompt_caching}"
+			);
+		}
+	}
+
+	/// A limit above Off keeps the ephemeral cache option: the default, which is
+	/// what a request carries when no limit is configured, and Short.
+	#[test]
+	fn cache_unset_and_short_keep_the_ephemeral_option() {
+		for limit in [CacheLimit::default(), CacheLimit::Short] {
+			let mut request = system_only_chat_request();
+			request.cache_limit = limit;
+			let payload = encoded_chat_payload(request, false);
+			let sent = GetChatMessageRequest::decode(payload).expect("protobuf");
+			assert_eq!(
+				sent.system_prompt_cache_options,
+				Some(PromptCacheOptions { r#type: CacheControlType::Ephemeral as i32 }),
+				"limit {limit:?}"
+			);
+		}
+	}
+
+	/// With no cache limit configured the body is, byte for byte, the request
+	/// the codec sent before it read the limit.
+	#[test]
+	fn chat_body_without_a_cache_limit_is_unchanged() {
+		let request = system_only_chat_request();
+		assert_eq!(request.cache_limit, CacheLimit::Unlimited);
+		let temperature = f64::from(0.4_f32);
+		let expected = GetChatMessageRequest {
+			metadata: Some(DevinCodec::new().metadata_wire()),
+			prompt: "Stay terse.".to_owned(),
+			chat_model_uid: "model".to_owned(),
+			request_type: ChatMessageRequestType::Cascade as i32,
+			configuration: Some(CompletionConfiguration {
+				num_completions: 1,
+				max_tokens: DEFAULT_MAX_OUTPUT,
+				max_newlines: 200,
+				temperature,
+				first_temperature: temperature,
+				top_k: 50,
+				top_p: 1.0,
+				stop_patterns: DEFAULT_STOP_PATTERNS
+					.iter()
+					.map(ToString::to_string)
+					.collect(),
+				fim_eot_prob_threshold: 1.0,
+				..CompletionConfiguration::default()
+			}),
+			disable_parallel_tool_calls: true,
+			tool_choice: Some(ChatToolChoice {
+				choice: Some(chat_tool_choice::Choice::OptionName("auto".to_owned())),
+			}),
+			system_prompt_cache_options: Some(PromptCacheOptions {
+				r#type: CacheControlType::Ephemeral as i32,
+			}),
+			cascade_id: "devin-cache-limit".to_owned(),
+			execution_id: "devin-cache-limit".to_owned(),
+			planner_mode: ConversationalPlannerMode::Default as i32,
+			..GetChatMessageRequest::default()
+		};
+		assert_eq!(encoded_chat_payload(request, false), Bytes::from(expected.encode_to_vec()));
 	}
 
 	#[test]

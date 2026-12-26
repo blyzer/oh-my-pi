@@ -1011,31 +1011,42 @@ pub enum CacheLimit {
 	Unlimited,
 }
 
-/// A prompt-cache TTL a provider or model key may name (ADR 0084 R3).
-///
-/// A codec sends the literal when its route accepts it. Otherwise it sends the
-/// value for the literal's [class](Self::class) and records the substitution.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
-pub enum CacheTtlLiteral {
-	/// `5m`, a short TTL.
-	#[strum(serialize = "5m")]
-	FiveMinutes,
-	/// `30m`, a short TTL.
-	#[strum(serialize = "30m")]
-	ThirtyMinutes,
-	/// `in_memory`, a short TTL.
-	#[strum(serialize = "in_memory")]
-	InMemory,
-	/// `1h`, a long TTL.
-	#[strum(serialize = "1h")]
-	OneHour,
-	/// `12h`, a long TTL.
-	#[strum(serialize = "12h")]
-	TwelveHours,
-	/// `24h`, a long TTL.
-	#[strum(serialize = "24h")]
-	TwentyFourHours,
+#[allow(
+	missing_docs,
+	reason = "strum generates the public string-conversion method in this private module"
+)]
+mod cache_ttl_literal {
+	/// A prompt-cache TTL a provider or model key may name (ADR 0084 R3).
+	///
+	/// A codec sends the literal when its route accepts it. Otherwise it sends
+	/// the value for the literal's [class](Self::class) and records the
+	/// substitution.
+	#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
+	#[strum(const_into_str)]
+	pub enum CacheTtlLiteral {
+		/// `5m`, a short TTL.
+		#[strum(serialize = "5m")]
+		FiveMinutes,
+		/// `30m`, a short TTL.
+		#[strum(serialize = "30m")]
+		ThirtyMinutes,
+		/// `in_memory`, a short TTL.
+		#[strum(serialize = "in_memory")]
+		InMemory,
+		/// `1h`, a long TTL.
+		#[strum(serialize = "1h")]
+		OneHour,
+		/// `12h`, a long TTL.
+		#[strum(serialize = "12h")]
+		TwelveHours,
+		/// `24h`, a long TTL.
+		#[strum(serialize = "24h")]
+		TwentyFourHours,
+	}
 }
+
+#[doc(inline)]
+pub use cache_ttl_literal::CacheTtlLiteral;
 
 impl CacheTtlLiteral {
 	/// Every literal, in setting order.
@@ -1048,10 +1059,10 @@ impl CacheTtlLiteral {
 		Self::TwentyFourHours,
 	];
 
-	/// The setting and wire spelling.
+	/// The setting and wire spelling, derived by `strum`.
 	#[must_use]
-	pub fn as_str(self) -> &'static str {
-		self.into()
+	pub const fn as_str(self) -> &'static str {
+		self.into_str()
 	}
 
 	/// Parses the exact setting spelling.

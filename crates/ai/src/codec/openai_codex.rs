@@ -1008,14 +1008,36 @@ impl Codec for OpenAiCodexCodec {
 		let target = context
 			.target
 			.ok_or_else(|| fail("missing_codex_wire_target"))?;
+		// ADR 0084 R2, R5: the shared limit rejects a required retention the
+		// limit forbids and lowers preferred long retention under a short
+		// ceiling.
+		let limited = super::limit_prompt_cache(chat, context.route)?;
 		let encoded = self
 			.responses
-			.encode_chat(context, chat)
+			.encode_chat(context, &limited)
 			.map_err(|_| fail("codex_responses_encoding"))?;
 		if !encoded.adjustments.is_empty() {
 			return Err(fail("codex_adjustment_requires_planning"));
 		}
 		let mut request = encoded.request;
+		// ADR 0084 R5: the ceiling's record is made here, not by the Responses
+		// lowering, so the guard above never refuses a request the ceiling
+		// lowered. A long adapter retention is taken out of the request and the
+		// provider default `in_memory` applies.
+		let ceiling = if self.options.responses.prompt_cache_retention.is_none() {
+			super::retention_ceiling_substitution(chat, &limited, "24h", "in_memory")
+		} else {
+			let blocked = request
+				.prompt_cache_retention
+				.as_deref()
+				.and_then(|retention| {
+					super::adapter_retention_ceiling_substitution(&limited, retention, "in_memory")
+				});
+			if blocked.is_some() {
+				request.prompt_cache_retention = None;
+			}
+			blocked
+		};
 		let responses_lite = context
 			.route
 			.use_responses_lite
@@ -1107,7 +1129,7 @@ impl Codec for OpenAiCodexCodec {
 				response:     256 * 1024 * 1024,
 			},
 			sealed_body: None,
-			adjustments: Vec::new(),
+			adjustments: ceiling.into_iter().collect(),
 			prompt_cache: Some(prompt_cache),
 		})
 	}
@@ -1137,23 +1159,33 @@ impl Codec for OpenAiCodexCodec {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+
 	use omp_core::Str;
 	use serde::Deserialize;
 
 	use super::{
 		CodexContinuationState, CodexFallbackEvidence, CodexFrameDisposition, CodexFrameRouter,
 		CodexModelsDecoder, CodexReplaySafety, CodexResponseCreate, CodexWebSocketFailure,
-		CodexWebSocketProtocolError, apply_all_turns_context_policy,
+		CodexWebSocketProtocolError, CodexWireTransport, OpenAiCodexCodec, OpenAiCodexOptions,
+		apply_all_turns_context_policy,
 		apply_codex_residency_header as super_apply_codex_residency_header, classify_codex_fallback,
 		transform_codex_request,
 	};
 	use crate::{
-		call::AccountRoutingContext,
-		codec::{
-			RequestHeader,
-			openai_responses::{ResponsesOutputItem, ResponsesRequest, ResponsesStreamEvent},
+		body::BodySource,
+		call::{
+			AccountRoutingContext, CacheLimit, CacheRetention, ChatRequest, OperationCall, Setting,
 		},
-		id::RegionId,
+		codec::{
+			Codec as _, EncodeContext, EncodedRequest, RequestHeader,
+			openai_responses::{
+				OpenAiResponsesOptions, ResponsesOutputItem, ResponsesRequest, ResponsesStreamEvent,
+			},
+		},
+		error::{Error, ErrorDetail, ErrorKind},
+		id::{RegionId, RequestId},
+		receipt::{Adjustment, FeatureId},
 	};
 
 	#[test]
@@ -1213,6 +1245,250 @@ mod tests {
 				.and_then(|value| value.context.as_deref()),
 			Some("all_turns")
 		);
+	}
+
+	/// A chat request with no messages and every control unset but the
+	/// prompt-cache retention and limit.
+	fn cache_chat_request(retention: Setting<CacheRetention>, limit: CacheLimit) -> ChatRequest {
+		ChatRequest {
+			messages:          Arc::from([]),
+			tools:             Arc::from([]),
+			hosted_tools:      Arc::from([]),
+			tool_choice:       Setting::Unset,
+			output:            Setting::Unset,
+			reasoning:         Setting::Unset,
+			verbosity:         Setting::Unset,
+			cache_retention:   retention,
+			cache_limit:       limit,
+			cache_scope:       Default::default(),
+			service_tier:      Setting::Unset,
+			sampling:          Default::default(),
+			max_output_tokens: None,
+			top_logprobs:      None,
+			safety:            Arc::from([]),
+			negotiation:       Default::default(),
+			forced_call:       None,
+		}
+	}
+
+	/// Encodes `request` through [`OpenAiCodexCodec`] over HTTP on a route whose
+	/// model supports long retention. `adapter` is the adapter retention option
+	/// and `responses_lite` the route's Responses Lite mode.
+	fn encode_codex_chat(
+		request: ChatRequest,
+		adapter: Option<&'static str>,
+		responses_lite: bool,
+	) -> Result<EncodedRequest, Error> {
+		let mut route = EncodeContext::default().route.clone();
+		route.endpoint.base_url = Str::new_static("https://chatgpt.com/backend-api");
+		route.use_responses_lite = Some(responses_lite);
+		let target = omp_catalog::WireTarget {
+			route:      omp_catalog::RouteId::from("openai-codex"),
+			codec:      omp_catalog::CodecId::from("openai-codex"),
+			endpoint:   route.endpoint.clone(),
+			wire_model: omp_catalog::WireModelId::new("model"),
+		};
+		let mut policy = omp_catalog::WirePolicy::baseline();
+		policy.cache.supports_long_retention = Some(true);
+		let request_id = RequestId::new("codex-cache-limit");
+		let context = EncodeContext {
+			request_id: &request_id,
+			route: &route,
+			target: Some(&target),
+			policy: &policy,
+			..EncodeContext::default()
+		};
+		OpenAiCodexCodec::new(OpenAiCodexOptions {
+			transport: Some(CodexWireTransport::Http),
+			responses: OpenAiResponsesOptions {
+				prompt_cache_retention: adapter.map(Str::new_static),
+				..OpenAiResponsesOptions::default()
+			},
+			..OpenAiCodexOptions::default()
+		})
+		.encode(&context, &OperationCall::Chat(Arc::new(request)))
+	}
+
+	/// The JSON body of an encoded Codex chat request.
+	fn codex_body(encoded: &EncodedRequest) -> &[u8] {
+		let BodySource::Bytes(body) = &encoded.body else {
+			panic!("inline Codex request")
+		};
+		body
+	}
+
+	/// The `prompt_cache_retention` an encoded Codex chat request sends.
+	fn sent_retention(encoded: &EncodedRequest) -> Option<String> {
+		let body: serde_json::Value =
+			serde_json::from_slice(codex_body(encoded)).expect("Codex body is JSON");
+		body
+			.get("prompt_cache_retention")
+			.map(|value| value.as_str().expect("retention is a string").to_owned())
+	}
+
+	/// The record of `24h` retention the short ceiling replaced with the
+	/// provider default.
+	fn ceiling_record() -> Adjustment {
+		Adjustment::Substituted {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			from:    Str::new_static("24h"),
+			to:      Str::new_static("in_memory"),
+		}
+	}
+
+	/// ADR 0084 R2, R5: Codex rejects, before sending, a required retention the
+	/// limit forbids: long under a short ceiling and any retention under Off,
+	/// with the typed reason. Responses Lite makes no difference.
+	#[test]
+	fn codex_required_retention_the_limit_forbids_is_rejected() {
+		let rejection = |retention: CacheRetention, limit: CacheLimit, responses_lite: bool| {
+			let request = cache_chat_request(Setting::Require(retention), limit);
+			let Err(error) = encode_codex_chat(request, None, responses_lite) else {
+				panic!("{retention:?} is rejected under {limit:?}");
+			};
+			assert_eq!(error.kind, ErrorKind::CapabilityMismatch, "{retention:?} under {limit:?}");
+			let Some(ErrorDetail::Capability { feature, reason }) = error.detail_ref() else {
+				panic!("the rejection carries a capability detail");
+			};
+			assert_eq!(feature.as_str(), "chat.prompt_cache");
+			reason.0.as_str().to_owned()
+		};
+		for responses_lite in [false, true] {
+			assert_eq!(
+				rejection(CacheRetention::Long, CacheLimit::Short, responses_lite),
+				"prompt_cache.retention_ceiling"
+			);
+			for retention in [CacheRetention::Session, CacheRetention::Short, CacheRetention::Long] {
+				assert_eq!(rejection(retention, CacheLimit::Off, responses_lite), "prompt_cache.off");
+			}
+		}
+
+		// Without a limit, and within the ceiling, the requirement is sent.
+		let open = encode_codex_chat(
+			cache_chat_request(Setting::Require(CacheRetention::Long), CacheLimit::Unlimited),
+			None,
+			false,
+		)
+		.expect("sent without a ceiling");
+		assert_eq!(sent_retention(&open).as_deref(), Some("24h"));
+		encode_codex_chat(
+			cache_chat_request(Setting::Require(CacheRetention::Short), CacheLimit::Short),
+			None,
+			false,
+		)
+		.expect("short retention is within the ceiling");
+	}
+
+	/// ADR 0084 R5: under a short ceiling preferred long retention is not sent,
+	/// so the provider default `in_memory` applies, and the ceiling's
+	/// substitution is recorded. Without the ceiling `24h` is sent.
+	#[test]
+	fn codex_short_ceiling_lowers_preferred_long_retention() {
+		let prefer_long =
+			|limit: CacheLimit| cache_chat_request(Setting::Prefer(CacheRetention::Long), limit);
+		let open = encode_codex_chat(prefer_long(CacheLimit::Unlimited), None, false)
+			.expect("sent without a ceiling");
+		assert_eq!(sent_retention(&open).as_deref(), Some("24h"));
+		assert!(open.adjustments.is_empty(), "no ceiling, nothing lowered");
+
+		let lowered = encode_codex_chat(prefer_long(CacheLimit::Short), None, false)
+			.expect("a preference is lowered, not rejected");
+		assert_eq!(sent_retention(&lowered), None);
+		assert_eq!(lowered.adjustments, [ceiling_record()]);
+	}
+
+	/// ADR 0084 R5: the short ceiling blocks a long adapter retention too. `24h`
+	/// is not sent and the substitution is recorded, with request retention
+	/// unset or preferred long. A short adapter value, and any value without a
+	/// ceiling, is sent unchanged.
+	#[test]
+	fn codex_short_ceiling_blocks_long_adapter_retention() {
+		for prefer_long in [false, true] {
+			let request = |limit: CacheLimit| {
+				let retention = if prefer_long {
+					Setting::Prefer(CacheRetention::Long)
+				} else {
+					Setting::Unset
+				};
+				cache_chat_request(retention, limit)
+			};
+			let blocked = encode_codex_chat(request(CacheLimit::Short), Some("24h"), false)
+				.expect("adapter retention is lowered, not rejected");
+			assert_eq!(sent_retention(&blocked), None, "long retention: {prefer_long}");
+			assert_eq!(blocked.adjustments, [ceiling_record()], "long retention: {prefer_long}");
+
+			let open = encode_codex_chat(request(CacheLimit::Unlimited), Some("24h"), false)
+				.expect("sent without a ceiling");
+			assert_eq!(sent_retention(&open).as_deref(), Some("24h"), "long retention: {prefer_long}");
+			assert!(open.adjustments.is_empty(), "no ceiling, nothing lowered");
+		}
+
+		let short = encode_codex_chat(
+			cache_chat_request(Setting::Unset, CacheLimit::Short),
+			Some("in_memory"),
+			false,
+		)
+		.expect("a short adapter value is within the ceiling");
+		assert_eq!(sent_retention(&short).as_deref(), Some("in_memory"));
+		assert!(short.adjustments.is_empty());
+	}
+
+	/// Codex makes the ceiling's record itself. Whatever the Responses lowering
+	/// adjusts is still refused, with or without a ceiling.
+	#[test]
+	fn codex_still_refuses_responses_adjustments() {
+		for limit in [CacheLimit::Unlimited, CacheLimit::Short] {
+			let mut request = cache_chat_request(Setting::Prefer(CacheRetention::Long), limit);
+			request.sampling.top_k = Some(40);
+			let Err(error) = encode_codex_chat(request, None, false) else {
+				panic!("a dropped field is refused under {limit:?}");
+			};
+			assert_eq!(error.code.as_deref(), Some("codex_adjustment_requires_planning"), "{limit:?}");
+		}
+	}
+
+	/// Responses Lite never sends retention, so the ceiling changes nothing on
+	/// the wire there: the body is the same with and without it. What the
+	/// ceiling overrode is still recorded.
+	#[test]
+	fn codex_responses_lite_body_is_the_same_under_a_ceiling() {
+		for (prefer_long, adapter) in [(true, None), (false, Some("24h")), (true, Some("24h"))] {
+			let request = |limit: CacheLimit| {
+				let retention = if prefer_long {
+					Setting::Prefer(CacheRetention::Long)
+				} else {
+					Setting::Unset
+				};
+				cache_chat_request(retention, limit)
+			};
+			let open = encode_codex_chat(request(CacheLimit::Unlimited), adapter, true)
+				.expect("sent without a ceiling");
+			let ceiling = encode_codex_chat(request(CacheLimit::Short), adapter, true)
+				.expect("sent under a ceiling");
+			assert_eq!(sent_retention(&open), None, "{prefer_long} {adapter:?}");
+			assert_eq!(codex_body(&ceiling), codex_body(&open), "{prefer_long} {adapter:?}");
+			assert!(open.adjustments.is_empty(), "{prefer_long} {adapter:?}");
+			assert_eq!(ceiling.adjustments, [ceiling_record()], "{prefer_long} {adapter:?}");
+		}
+	}
+
+	/// With no cache limit or retention configured the Codex body is, byte for
+	/// byte, what the codec sent before it applied the limit, in both modes.
+	#[test]
+	fn codex_body_without_a_cache_limit_is_unchanged() {
+		const FULL: &str = r#"{"model":"model","input":[],"stream":true,"store":false,"include":["reasoning.encrypted_content"]}"#;
+		const LITE: &str = r#"{"model":"model","input":[],"stream":true,"store":false,"include":["reasoning.encrypted_content"],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"context":"all_turns"}}"#;
+		for (responses_lite, expected) in [(false, FULL), (true, LITE)] {
+			let encoded = encode_codex_chat(
+				cache_chat_request(Setting::Unset, CacheLimit::default()),
+				None,
+				responses_lite,
+			)
+			.expect("a request with no cache control encodes");
+			let body = str::from_utf8(codex_body(&encoded)).expect("Codex body is UTF-8");
+			assert_eq!(body, expected, "Responses Lite: {responses_lite}");
+			assert!(encoded.adjustments.is_empty(), "Responses Lite: {responses_lite}");
+		}
 	}
 
 	#[test]

@@ -186,18 +186,30 @@ pub enum CacheControlKind {
 	Ephemeral,
 }
 
-/// Cache-control retention accepted by Anthropic prompt cache markers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
-pub enum CacheTtl {
-	/// Cache marker with short retention.
-	#[serde(rename = "5m")]
-	#[strum(serialize = "5m")]
-	FiveMinutes,
-	/// Cache marker with long retention.
-	#[serde(rename = "1h")]
-	#[strum(serialize = "1h")]
-	OneHour,
+#[allow(
+	missing_docs,
+	reason = "strum generates the public string-conversion method in this private module"
+)]
+mod cache_ttl {
+	use serde::{Deserialize, Serialize};
+
+	/// Cache-control retention accepted by Anthropic prompt cache markers.
+	#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
+	#[strum(const_into_str)]
+	pub enum CacheTtl {
+		/// Cache marker with short retention.
+		#[serde(rename = "5m")]
+		#[strum(serialize = "5m")]
+		FiveMinutes,
+		/// Cache marker with long retention.
+		#[serde(rename = "1h")]
+		#[strum(serialize = "1h")]
+		OneHour,
+	}
 }
+
+#[doc(inline)]
+pub use cache_ttl::CacheTtl;
 
 /// Prompt-cache directive accepted on cacheable Anthropic objects.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -213,9 +225,9 @@ pub struct CacheControl {
 }
 
 impl CacheTtl {
-	/// The wire spelling.
-	fn as_str(self) -> &'static str {
-		self.into()
+	/// The wire spelling, derived by `strum`.
+	const fn as_str(self) -> &'static str {
+		self.into_str()
 	}
 
 	/// Maps canonical retention buckets to wire representation.
