@@ -66,11 +66,13 @@ extensions.
 
 ## Status in omp
 
+Audit 2026-12-26 (by reading code, not run): `search_parse` was listed as an existing extension hook; it is rejected at declaration. Also, the 2026-12-13 amendment's "Not yet written: the 16-child open-counting test" is outdated: it is `sixteen_children_share_one_credential_store_and_one_discovery_refresh` (`crates/driver/src/registry/shared_auth_open_tests.rs:150`), and `sv_task_shared_auth_stack` defaults to true (`crates/driver/src/subagent/settings.rs:261-262`).
+
 **Status: Implemented.** Provider infrastructure owns auth, retry, routing and an enumerated operation surface. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Infrastructure: `crates/ai/src/provider`, `crates/ai/src/auth`, `crates/ai/src/discovery`, with the bounded HTTP authority in `crates/envd/src/model_discovery.rs`.
 - Operation surface: `OperationKind` in `crates/catalog/src/capability.rs` enumerates Chat, CountTokens, Tokenize, Detokenize, Embed, GenerateImage, GenerateVideo, Speak, Transcribe, Realtime, Search, Usage, DiscoverModels, Auth, Native, Extract.
-- Extension hooks (`provider_login`, `provider_refresh`, `before_request`, `provider_usage`, `search_parse`) exist in `crates/py/python/omp/hooks.py` and `crates/ai/src/codec/provider_hooks.rs`. Unverified: that no extension path can hold or refresh a credential itself.
+- Extension hooks (`provider_login`, `provider_refresh`, `before_request`, `provider_usage`) exist in `crates/py/python/omp/hooks.py` and `crates/ai/src/codec/provider_hooks.rs`. `search_parse` is declared but not available: subscribing raises `UnsupportedEvent` because no `HookEventId` or production emitter exists (`crates/py/python/omp/hooks.py:347`, `:423-424`). Unverified: that no extension path can hold or refresh a credential itself.
 
 ## Amendment (2026-10-08): credential failures are typed and keep the provider's answer
 

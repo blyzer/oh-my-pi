@@ -147,7 +147,9 @@ S1 landed as tests only: a `#[cfg(test)] mod tests` in `crates/tools/src/read/we
 
 The BuildBuddy run `just remote remote-plain-test omp-tools` on `8c2b1d7c78` (invocation `a2f26538-a5aa-422d-857b-05b3cb36855e`) ends `Summary 833 tests run: 833 passed, 0 skipped`, and all 14 catalog tests pass. `cargo clippy -p omp-tools --all-targets --locked` was run on the remote runner only at `10a2e9fdd0` (invocation `0e233683-0ae2-4997-a621-330babd721dd`): it exits 0 and reports no warning from `catalog.rs`, and the crate still has warnings in other files that predate this slice. It was not re-run on the two later commits, which only add and correct one test.
 
-Mutation checks: each test group has one named mutation, and only one was executed. M01 (the registry lists Vimeo twice) ran on the remote runner (invocation `f94816cb-8f6c-460e-a299-f60e43cba1d0`): `registry_rows_are_unique` and `each_positive_url_resolves_to_its_own_row` fail, so M01 is caught, and the mutation was reverted. The other 13 named mutations (M02 to M14, one per remaining test) were named, not run, so those 13 tests are unverified as detectors of the mutation named for them. S2 to S7 are not started.
+Mutation checks: each test group has one named mutation, and only one was executed. M01 (the registry lists Vimeo twice) ran on the remote runner (invocation `f94816cb-8f6c-460e-a299-f60e43cba1d0`): `registry_rows_are_unique` and `each_positive_url_resolves_to_its_own_row` fail, so M01 is caught, and the mutation was reverted. The other 13 named mutations (M02 to M14, one per remaining test) were named, not run, so those 13 tests are unverified as detectors of the mutation named for them. When S1 landed, S2 to S7 were not started.
+
+Audit 2026-12-26 (by reading code, not run): S2, S3, S4, S6 and S7 are in code and S5 is not, as the status line above says.
 
 ## References
 

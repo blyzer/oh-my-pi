@@ -122,7 +122,7 @@ Facts below were verified by the coordinator on 2026-12-16.
   (`6b80574e-122d-44ac-8ba9-b5b23e8831be`). The earlier codec commit `ece30cbd80` ran `omp-ai` 1387/1387 (`067c683b-fea6-4551-b98b-5e28b8358e67`).
 - **Cost.** The run was billed to the owner's Claude subscription over OAuth, not to the API key. Token counts and cost were not captured: the
   request log redacts token keys.
-- **Earlier S0 artifacts.** The direct-API recording is `fixtures/llm-oracle/anthropic/advisor/` (on `feat/adr0074-advisor`, not on `omp2`). A
+- **Earlier S0 artifacts.** The direct-API recording is `fixtures/llm-oracle/anthropic/advisor/` (merged with `3c2d1f65de`). A
   12-task measurement is on the unmerged branch `docs/adr0074-s0-measurement` (`ca5750d3d8`, US$2.59).
 
 **What landed (merged to `omp2` with this record; branch ids `ece30cbd80` and `49109ac5cd` before the rebase):**
@@ -138,4 +138,5 @@ Facts below were verified by the coordinator on 2026-12-16.
   not done.
 - S3: no catalog `server_advisor` table or validation.
 - Token and cost measurement of an advisor run (the O2 and O4 inputs).
-- Merge of the branch into `omp2`.
+
+Audit 2026-12-26 (by reading code, not run): the advisor code and `fixtures/llm-oracle/anthropic/advisor/` are in this tree (`3c2d1f65de`, `2391be6dfb` are ancestors of HEAD), so the merge is no longer outstanding.

@@ -161,7 +161,7 @@ READY-AFTER-FIXES for the evidence note only. This is not implementation approva
 
 ### Findings that need an owner decision
 
-1. **Placement 2 and the locked vendor-tool rule.** Anthropic `code_execution` and OpenAI Responses `programmatic_tool_calling` run on vendor servers. `AGENTS.md:580` locks "No vendor server-side tools (lock-in)". Routing later function calls back to the harness does not remove the hosted dependency. Accepting placement 2 does not waive the lock, and placing the work in an extension (placement 4) does not either. The owner must reject or defer these two mechanisms, or amend the lock through its process. A local embedded CPython tool loop would be a different capability, not either vendor's feature. The OpenAI Chat finding does not show Responses support.
+1. **Placement 2 and the locked vendor-tool rule.** Anthropic `code_execution` and OpenAI Responses `programmatic_tool_calling` run on vendor servers. `AGENTS.md:592` locks "No vendor server-side tools (lock-in)". Routing later function calls back to the harness does not remove the hosted dependency. Accepting placement 2 does not waive the lock, and placing the work in an extension (placement 4) does not either. The owner must reject or defer these two mechanisms, or amend the lock through its process. A local embedded CPython tool loop would be a different capability, not either vendor's feature. The OpenAI Chat finding does not show Responses support.
 2. **Placement 3 has no ownership contract.** The journal must own the durable job record and the driver must compose the work. The text does not yet name journal events, separate Anthropic and OpenAI batch transition tables, crash reconciliation, idempotent creation, polling ownership, cancellation, deadlines, or what completes a result copy-out.
 
 ### Readiness per core placement
@@ -341,7 +341,7 @@ Two fresh-context reviewers on `anthropic/claude-sonnet-5-5`, an implementation-
 - **No owner for the omission record (P1-Q6).** Only Responses has a mechanism (`ResponsesAdjustment::Dropped`).
 - **"Off" is defined two ways.** It is claimed byte-identical, yet explicit `CachePoint` parts are still sent under `none` (P1-Q8).
 - **Layer ownership.** The `auto` default branches on codec names in `settings.rs:563`, against the rule that provider facts are catalog data.
-- **Non-blocking.** Dropping the earliest explicit markers removes the most reusable prefix. Caller-supplied `prompt_cache_key` values cannot be checked against the "must not contain" list. Prompt caching is consistent with the vendor-tool lock (`AGENTS.md:580`), because it runs no tool on vendor servers.
+- **Non-blocking.** Dropping the earliest explicit markers removes the most reusable prefix. Caller-supplied `prompt_cache_key` values cannot be checked against the "must not contain" list. Prompt caching is consistent with the vendor-tool lock (`AGENTS.md:592`), because it runs no tool on vendor servers.
 - **Owner decisions.** P1-Q1 (caching on by default, and the default for unknown models), the `1h` gate, degrade or reject on too many markers, Responses `Long` retention on unsupported models and the `12h` TTL, P1-Q3, P1-Q4 (a driver default `prompt_cache_key`), and P1-Q8 (whether `none` strips explicit points).
 - **Council can settle.** "Off" adds no routing requirement, the omission-record owner, the complete delta table, the cache-key rule split, and the P1-Q12 evidence read.
 - **Next.** The test-only slice above can start now. Production changes wait on the owner decisions.

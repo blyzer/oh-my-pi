@@ -55,8 +55,10 @@ Applied as a review test:
 **Status: Implemented.** A review rule, enforced by placing each invariant in one engine owner; there is no single code artifact. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - Examples of single owners found in code: central output bound and spill in `crates/agent/src/dispatch.rs` (0009), kill boundary in `crates/agent/src/cancel.rs` (0011), `i` intent injected into every schema by `crates/tool/src/lib.rs` (0026), charitable argument repair in `crates/tool/src/incoming.rs` (0020), compatibility as KDL data in `crates/catalog/compat` (0017).
-- Mechanical backstops: `[workspace.lints]` in `Cargo.toml`, `clippy.toml` disallowed lists, and `tools/lintx` (model-name conditionals), run by `just lint`.
+- Mechanical backstops: `[workspace.lints]` in `Cargo.toml`, `clippy.toml` disallowed lists, run by `just lint`. `just lint` runs only the `tools/lintx` ratchets (error formatting and enum tables), not its model-name lints.
 - No code can prove the rule itself; adherence is checked per change in review.
+
+Audit 2026-12-26 (by reading code, not run): `lint` depends on `lintx-ratchet` (`justfile:368`, `:128-130`) and nothing in it or in `ci.yml` runs `lintx` without `--ratchet`. The `model-gate` and `model-table` lints are also scoped to `crates/inference/src` (`tools/lintx/src/lints/model_name.rs:41`), a directory that does not exist, so no mechanical check on model-name conditionals is in force.
 
 ## References
 

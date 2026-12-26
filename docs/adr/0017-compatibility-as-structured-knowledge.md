@@ -98,8 +98,10 @@ capabilities, NEVER on model or provider names.
 
 - Data: `crates/catalog/compat/{taxonomy,classes,providers}/*.kdl`; compiler and cascade in `crates/catalog/src/{compile,cascade}.rs`; axes in `crates/catalog/src/compat/axes.rs`.
 - Tie handling: `CascadeError::AmbiguousOverlap` ('tie; add an explicit priority').
-- Model-name conditionals in `.rs` are rejected by `tools/lintx` (`just lintx`).
+- Model-name conditionals in `.rs` are a review rule; `tools/lintx` does not currently enforce it (see the audit note below).
 - Runtime discovery rows pass through `omp_catalog::DiscoveryNormalizer`.
+
+Audit 2026-12-26 (by reading code, not run): the earlier line saying `tools/lintx` rejects model-name conditionals was false. The `model-gate` and `model-table` lints are scoped to `crates/inference/src` only (`SCOPED_DIRS`, `tools/lintx/src/lints/model_name.rs:41`), and no `crates/inference` exists, so they check no file. `just lint` also runs only `lintx-ratchet`, not `just lintx`.
 
 ## References
 

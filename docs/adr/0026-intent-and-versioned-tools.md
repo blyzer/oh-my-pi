@@ -46,15 +46,17 @@ input, output, diagnostics, or usage is avoidable technical debt.
 
 ## Status in omp
 
-**Status: Implemented.** Every native schema gets `i` and a durable `name@rev` identity. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
+**Status: Implemented, with exceptions.** Native schemas built with `omp_tool::schema` get `i`, and calls carry a durable `name@rev` identity. (Verified 2026-10-04 against `omp2` at `083b38fe7d`.)
 
 - `i` injection (and `notrunc`) in `crates/tool/src/lib.rs`; `ToolIdentity { name, rev }` in the same file, recorded on every call.
 - Revision cutovers: `checkpoint@3`, `rewind@4`, and `web_search@2` with an explicit redacting `@1` journal lift (`crates/tools/src/web_search.rs`). `read@3` (the `:@symbol` selector, 0027) lifts recorded `@1` and `@2` calls unchanged (`crates/tools/src/read.rs`).
-- Search found no tool-local `reason`/`purpose`/`why` argument fields in `crates/tools/src`.
+- `todo` has a `reason` argument, a blocker note for `block` rather than a call intent (`crates/tools/src/todo.rs:48-55`).
 
 ### Implementation notes (carried over)
 
-Primary implementation: `crates/tool/src/lib.rs`. Every native schema receives `i`; durable calls record `ToolIdentity { name, rev }`. The production checkpoint family is a clean revisioned cutover: `checkpoint@3` owns named create/list and `rewind@4` owns explicit token-or-label selection; the former create-only and report-only argument shapes are rejected rather than accepted through aliases. `crates/tools/src/web_search.rs` records the expanded provider/query/deadline contract as `web_search@2` and carries an explicit, redacting `@1` journal lift.
+Primary implementation: `crates/tool/src/lib.rs`. Schemas built with `omp_tool::schema` receive `i`; durable calls record `ToolIdentity { name, rev }`. The production checkpoint family is a clean revisioned cutover: `checkpoint@3` owns named create/list and `rewind@4` owns explicit token-or-label selection; the former create-only and report-only argument shapes are rejected rather than accepted through aliases. `crates/tools/src/web_search.rs` records the expanded provider/query/deadline contract as `web_search@2` and carries an explicit, redacting `@1` journal lift.
+
+Audit 2026-12-26 (by reading code, not run): two earlier sentences were false (every native schema gets `i`; no `reason` field). The opt-in `py_eval` tool has a hand-written schema without `i` (`crates/tools/src/eval.rs:1405-1412`). Outside the native set, `set_host_tools` registers the host's parameter schema as sent, without injecting `i` (`crates/tool/src/registry.rs:2049-2070`); extension worker tools do get it (`crates/envd/src/tools/registry.rs:2765`).
 
 ## References
 

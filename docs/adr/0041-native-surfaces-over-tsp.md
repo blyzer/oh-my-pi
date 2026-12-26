@@ -437,8 +437,14 @@ item by the owner; none of these is decided here:
 - the GUI window host stays undecided (Decision item 11).
 
 The 0034 amendment that the Consequences section asks for is written: ADR 0034, section "Live TSP
-surfaces" (accepted 2026-12-07, owner answer Q4). Its live-surface layer in `ElasticSlots.tla` is
-still owed. Native editing does not change the transcript protocol, so it needs no amendment.
+surfaces" (accepted 2026-12-07, owner answer Q4). Its live-surface layer is in
+`docs/adr/0034/ElasticSlots.tla` with `ElasticSlotsLive.cfg` and `ElasticSlotsLiveResize.cfg`
+(`1f58efd4da`, 2026-12-16). Native editing does not change the transcript protocol, so it needs no
+amendment.
+
+Audit 2026-12-26 (by reading code, not run): this paragraph said the live-surface layer was still
+owed. It is in the tree and `scripts/check-tla-models.sh` lists both configurations; TLC was not run
+for this audit.
 
 ## Not verified
 

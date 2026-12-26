@@ -254,7 +254,10 @@ Status: Not started
 - `eval` has no `orchestrate` parameter, and no `__dispatch__` bridged operation exists.
 - The existing `tool.<name>()` path in `eval` is not grant-scoped, not envelope-scoped, envd-local and unjournaled; deny and roster restrictions apply (ADR 0006, 2026-10-04) (`crates/envd/src/eval/bridge.rs:1004-1044`, `:1106-1164`). Under the provisional O3 answer it stays unrecorded; journal-only recording is a direction, not a slice.
 - ADR 0006 is not amended.
-- ADR 0084 placement 2 still carries its 2026-12-25 text. The advisor asks for "vendor mechanisms rejected; local capability specified in 0087", question 2 (Gemini) marked moot, and the `AGENTS.md:570` citation corrected to `:580` (the advisor's number at `e8d2580881`; the line is `:592` at `205b1e74a3`). None of this is done.
+- ADR 0084 now records the advisor's ruling on placement 2 ("vendor mechanisms rejected; the local capability is specified in ADR 0087") and marks question 2 (Gemini) moot. The `AGENTS.md` citation there still reads `:580`; the line is `:592`.
+
+Audit 2026-12-26 (by reading code, not run): the earlier bullet said none of the three ADR 0084 changes was done. The first two are done (ADR 0084 status line and "Owner decisions of 2026-12-25"); the citation correction is not (`0084:164`, `0084:354`).
+
 - `STATUS.md` and `TASKS.md` rows exist.
 
 ## References

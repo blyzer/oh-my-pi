@@ -229,7 +229,9 @@ Rejected in round 3: part of S-05 (above). No blocker was raised. Machine-review
 
 ## Status in omp
 
-**Status: Not started.** Reusable today: the clone FFI and errno set (`crates/envd/src/workspace/operations.rs:2051-2108`), the `/wt` flow and its test (`crates/app/src/chat_services/workspace.rs:35-92`, `:159-183`), the `sv_worktree_base` convar (`crates/envd/src/host_settings.rs:138-148`). Unverified: nothing was built or timed; `clonefile` on a directory holding sockets or fifos, Cargo's signed `CACHEDIR.TAG` in `target/`, and `cp -c` behaviour were not observed.
+**Status: D1 to D5 not started (S0 and S1 withdrawn); the OVNFS seam and opt-in setting (OV1, OV2) are in code, the adapter (OV3, OV4) is not.** Reusable today: the clone FFI and errno set (`crates/envd/src/workspace/operations.rs:2398-2455`), the `/wt` flow and its test (`crates/app/src/chat_services/workspace.rs:35-92`, from `:159`), the `sv_worktree_base` convar (`crates/envd/src/host_settings.rs:138-148`). Unverified: nothing was built or timed; `clonefile` on a directory holding sockets or fifos, Cargo's signed `CACHEDIR.TAG` in `target/`, and `cp -c` behaviour were not observed.
+
+Audit 2026-12-26 (by reading code, not run): "Not started" was outdated after the 2026-12-14 amendment. The vendor-name guard test (`crates/core/tests/no_vendor_name_in_core.rs`, `b642c8e474`), the provider seam (`crates/envd/src/workspace/isolation.rs`, `1d13ec4c8a`, used at `crates/envd/src/server/dispatch.rs:3012-3015`) and the setting `sv_task_isolation_provider` (`crates/driver/src/subagent/settings.rs:345`, sent by `create_isolation`, `crates/driver/src/subagent/spawn.rs:1120-1129`, `d0eadb41ef`) exist. Only the built-in provider is registered outside tests, so any other id is refused; no ovnfs adapter is under `extensions/`. The stale line numbers above were corrected.
 
 ## Amendment 2026-12-14 (owner): OVNFS adopted as opt-in
 

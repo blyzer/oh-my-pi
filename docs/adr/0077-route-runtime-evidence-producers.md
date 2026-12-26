@@ -106,17 +106,15 @@ ordinals, never selectors, account names, principals or credential material.
 
 ## Status in omp
 
-**Status: PRV-01 landed** in `2922da098e` (original `39dd9ba9ae`; commit-level WIP; not a claim that the whole ADR is complete). The registry owns a generation-scoped observer (`crates/ai/src/registry.rs:168`, `:225`); `dispatch_preplanned` records each attempt through `observed_attempt` (`crates/ai/src/registry.rs:825`, `:937`), and `Router::runtime_view` overlays observed evidence with explicit evidence taking precedence for model ranking (`crates/ai/src/router.rs:173`, `:304`). The observer and its policy are in `crates/ai/src/route_evidence.rs`.
+**Status: PRV-01 landed** in `1e15f0e3f2` (commit-level WIP; not a claim that the whole ADR is complete). The registry owns a generation-scoped observer (`crates/ai/src/registry.rs:168`, `:225`); `dispatch_preplanned` records each attempt through `observed_attempt` (`crates/ai/src/registry.rs:825`, `:937`), and `Router::runtime_view` overlays observed evidence with explicit evidence taking precedence for model ranking (`crates/ai/src/router.rs:173`, `:304`). The observer and its policy are in `crates/ai/src/route_evidence.rs`.
 
 Tests cover route faults, non-route failures, timing, fallback attempts and explicit precedence (`crates/ai/tests/route_evidence.rs:150`); observer unit tests, router overlay/decay tests (`crates/ai/src/router.rs:1520`) and registry generation tests (`crates/ai/src/registry.rs:1235`) cover the remaining wiring. Remote `OMP_REMOTE_KEYCHAIN_SERVICE=buildbuddy-omp2-trial just remote-test-pkg omp-ai` passed 1425/1425 on the implementation commit: [invocation 37031ac6-2e65-47d3-ba1f-3b4709d97b7a](https://app.buildbuddy.io/invocation/37031ac6-2e65-47d3-ba1f-3b4709d97b7a). No red run was recorded: tests and wiring were committed together.
 
-**Known limitations and follow-up:** `plan_management` sorts health backwards using `health_rank(right).cmp(&health_rank(left))` (`crates/ai/src/router.rs:432`); the overlay is applied only to model ranking. Fix management ranking and its evidence feed in a follow-up. Production observations currently set `first_chunk` to `None` (`crates/ai/src/registry.rs:954`), and failures after the stream is returned are not observed. Evidence is keyed by route only, not account or credential.
+**Known limitations and follow-up:** `plan_management` sorts health backwards using `health_rank(right).cmp(&health_rank(left))` (`crates/ai/src/router.rs:490`); the overlay is applied only to model ranking. Fix management ranking and its evidence feed in a follow-up. Production observations currently set `first_chunk` to `None` (`crates/ai/src/registry.rs:975`), and failures after the stream is returned are not observed. Evidence is keyed by route only, not account or credential.
 
 Next: PRV-02, the response observer. Decision 3 (PRV-03) waits on the O2 benchmark.
 
-## Status in omp
-
-**Status: Not started.** No commit on this branch that cites the record implements it (checked with `git log --grep` for 0077 and PRV-0). Decisions 1, 2 and 4 are accepted and unbuilt. Decision 3 waits on the benchmark in O2.
+Audit 2026-12-26 (by reading code, not run): this section held a second, contradicting "Not started" block, now removed. PRV-01 is wired (`observed_attempt` at `registry.rs:826`, `runtime_view` used at `router.rs:362`); the commit hashes formerly cited here do not resolve in this clone. PRV-04 commits are also in HEAD (`fd9848858c`, `6c4be46be2`, `7f38fca67c`, `8003bf3884`), but the chain resolver `resolve_selector_chain` (`crates/driver/src/discovery/roles.rs:157`) has no caller; the rest of PRV-04's wiring was not traced.
 
 ## References
 
