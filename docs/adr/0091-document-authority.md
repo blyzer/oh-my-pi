@@ -1,0 +1,73 @@
+# 0091. Documents have one authority: revisioned mutations and conflict-typed rebase
+
+Status: proposed
+Date: 2026-12-26
+Area: runtime
+Provenance: `AGENTS.md` owner rule ("Locked Deviations from pi") and `PHILOSOPHY.md` (lesson 4);
+`9c85c97b6a` (first import), `de7a1c71a9` (document server in `omp-envd`)
+
+## Context
+
+`PHILOSOPHY.md` puts the force as "agents don't read files, they check out documents". Parallel
+agents, language servers, the user's editor and subprocesses change the same files. A tool that
+reads from disk, computes new text and writes it back silently discards whatever landed in between.
+
+0037 decides how an ACP editor buffer enters this authority, and 0045 keeps the authority inside
+`omp-envd`. This record states the contract they both rely on.
+
+## Decision
+
+- File edits MUST go through the document authority hosted by `omp-envd`, never through a tool's
+  own disk read and write.
+- A mutation MUST name the base revision it was computed against and a `StalePolicy`: `Fail`,
+  `RebaseNonOverlapping`, or `ForceReplace` (explicit destructive replacement, only with proposed
+  content).
+- Rebase is three-way over base, head and proposal. It maps an edited range only through bytes that
+  are unchanged and occur once in both base and head. It NEVER guesses.
+- A range that cannot be mapped MUST surface as a typed conflict carrying ranges in base
+  coordinates, never as a partial or best-effort write.
+- Tolerance for what the model wrote belongs to the edit engine. The authority's rebase stays
+  exact.
+
+## Consequences
+
+- Two writers editing disjoint, unambiguous regions both succeed, and the commit reports `rebased`.
+- Overlapping or ambiguous edits fail and the caller reads again.
+- Cost accepted: every edit needs a revision and a round trip over `omp.document.v1`. The Myers
+  diff has a 50 ms deadline and then degrades to a coarser valid diff.
+- Writers outside the authority, including shell commands, are not compare-and-swapped.
+
+## Status in omp
+
+Status: Partially implemented.
+
+- `crates/envd/src/docserver/` implements the authority: `transaction.rs` (stale policies),
+  `rebase.rs` (`rebase_edits`, `rebase_content`), `watch.rs`. The wire contract is
+  `crates/proto/proto/omp/document/v1/document.proto`.
+- The edit tools submit `RebaseNonOverlapping` (`crates/tools/src/edit.rs`, `edit/replace.rs`,
+  `edit/apply_patch.rs`). The LSP paths in `crates/envd/src/tool_lsp.rs` use `Fail`.
+- Tests: `crates/e2e/tests/p1_doc_race.rs` and the rebase tests in `transaction.rs`.
+
+Gaps:
+
+- `ast_edit` bypasses the authority. It is registered with the workspace root
+  (`crates/envd/src/tools/roster_host.rs`) and applies through `crates/tools/src/ast_edit.rs`:
+  temporary files renamed over each target, guarded by its own content-hash check
+  (`validate_revisions`), with `fs::write` restores when a later file fails. It takes a recovery
+  snapshot under `.omp/recovery/ast-edit/`, but gets no revision, rebase or typed conflict, and a
+  change that lands between its last check and the rename is overwritten.
+- `AGENTS.md` and `PHILOSOPHY.md` say "fuzzy 3-way rebase". The implemented rebase is not fuzzy.
+  The owner has to choose which text is right.
+
+Unverified:
+
+- Other writers were not audited; only `ast_edit` and the callers named above were read.
+- How subagent diffs (0007) are applied back relative to this authority was not traced.
+- No test was run.
+
+## References
+
+- 0006 (policy on the host), 0007 (subagent filesystem isolation), 0028 (in-process shell),
+  0037 (ACP editor base), 0045 (envd boundaries)
+- `PHILOSOPHY.md`, "The eight lessons"; `AGENTS.md` "Locked Deviations from pi"
+- `crates/envd/src/docserver/`
