@@ -1,6 +1,6 @@
 # 0087. Local programmatic tool orchestration
 
-Status: Proposed 2026-12-25 (no implementation authorization; O1 and O2 answered by the owner; O3 to O5 have provisional answers of 2026-12-25 from the process the owner delegated, not owner-reviewed; O5 split 2-1 and is flagged for the owner)
+Status: Proposed 2026-12-25 (no implementation authorization beyond the test-only slice S0; O1 and O2 answered by the owner; O3 to O5 have provisional answers of 2026-12-25 from the process the owner delegated, not owner-reviewed; O5 split 2-1 and is flagged for the owner; gate conditions 3, 8 and 9 carried out under the owner's go-ahead of 2026-12-25: 3 and 9 recorded as provisional text, 8 run and met only for the existing paths; the gate item 3 contradiction resolved to the council majority, owner-confirmed)
 Date: 2026-12-25
 Area: tools
 
@@ -169,31 +169,47 @@ This record authorizes no production change. Acceptance needs all of the followi
 2. **The nine advisor conditions**, resolved in this record before acceptance:
    1. Name the journal seam and the new typed `Session` methods for the four records. Put the `fold.rs` and `anonymize.rs` changes in the slice list.
    2. Specify how the admitted envelope travels with a nested call so that the call never prompts.
-   3. Refuse any non-embedded interpreter and any absent sandbox with typed faults (`crates/envd/src/eval/process.rs:611`, `crates/envd/src/exec.rs:587`), and add the two tests the judge names.
+   3. Refuse any non-embedded interpreter and any absent sandbox with typed faults (`crates/envd/src/eval/process.rs:611`, `crates/envd/src/exec.rs:587`), and add the two tests the judge names: `orchestration_refuses_non_embedded_interpreter_before_spawn` (`crates/envd`, `eval::process::tests`, asserts `OrchestrateFault::InterpreterNotEmbedded`) and `orchestration_refuses_absent_sandbox_before_spawn` (`crates/envd`, `exec::tests`, asserts `OrchestrateFault::IsolationUnavailable`). Both faults are new; neither exists at `04b5db0d5a`. The names are provisional until the owner accepts this record (G3).
    4. Grant Native-route tools only in slice 1, unless the path to External-route tools is shown. State that no hooks fire for nested calls and that the journal record is the audit contract.
    5. Say where the prepare step runs: `args` must be canonical committed arguments with resolved identity and route.
    6. State memory enforcement per backend (see "What the review changed").
    7. Justify `eval` as a code surface under `AGENTS.md:577-579`, and say that the schema bump lands between sessions only.
-   8. Before acceptance, test that a nested `InvokeTool` works while the parent call is in flight, and that `Up` is serviced during a pending external stream.
-   9. Split the first slice as the reviewer proposes, and add its missing tests.
-3. **ADR 0006 amendment.** ADR 0006 is not edited now. The amendment is a gate condition of this record and has two parts:
+   8. Before acceptance, test that a nested `InvokeTool` works while the parent call is in flight, and that `Up` is serviced during a pending external stream. Run on 2026-12-26 and passed. It is met only for the existing paths the route will use, because `__dispatch__` does not exist yet (G8).
+   9. Split the first slice as the reviewer proposes, and add its missing tests. The reviewer's split and missing tests are recorded in G9, "First slice, split under condition 9" and "Tests added under condition 9" (provisional; the owner has not accepted the content).
+3. **ADR 0006 amendment.** ADR 0006 is not edited now. The amendment is a gate condition of this record and has two parts. Its text is kept in this record, in "The ADR 0006 amendment (gate item 3)" at the end:
    - add `__dispatch__` to the closed set of bridged operations;
-   - reopen the per-call admission deferral (`docs/adr/0006-host-policy-sandbox-stub.md:216-220`, council ruling O-11 of 2026-12-16), naming the owner decision of 2026-12-25 as the consumer.
+   - reopen the per-call admission deferral (`docs/adr/0006-host-policy-sandbox-stub.md:216-220`, council ruling O-11 of 2026-12-16), naming the owner decision of 2026-12-25 as the consumer, only for `__dispatch__` under an orchestration grant, and only as a host-side check of each nested call against the admitted envelope that never prompts. "Eval-level approval is the unit of prompts" stays true, and for ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands (council majority, owner-confirmed on 2026-12-25; see the note below).
 
-Conditions 3 and 9 point at the judge's and the reviewer's verdicts. Those texts are not reproduced here. The revision that resolves the conditions must name the two tests and the slice split in this record.
+Conditions 3 and 9 point at the judge's and the reviewer's verdicts. For condition 3, G3 and "Tests the council named" record the judge's two tests. For condition 9, G9 quotes the reviewer's split and missing tests, and "First slice, split under condition 9" and "Tests added under condition 9" expand them. The owner gave the go-ahead for conditions 3, 8 and 9 ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9", below). He did not review the test names or the split themselves, so both stay provisional until gate item 1.
 
-**Contradiction in this record (found by the Fable council seat; recorded in round 7 on 2026-12-25; not resolved).** The second part of item 3 makes the O-11 reopening a condition of acceptance and names the owner decision of 2026-12-25 as the consumer. The provisional O4 answer (phase 3, below) says the advisor moved that reopening to phase 3 (`bash`), "because phase 2 has no per-call admission". Both cannot hold: under the O4 text nothing reopens O-11 at acceptance. The gate text comes from the advisor's ruling on the design. The O4 text comes from the advisor's later round on O3 and O4 (`docs/research/adr0084-0087-delegated-decisions-2026-12-25.md:76`), which did not edit the gate. The council seats split 2-1. Opus and Sonnet: reopen at acceptance (Opus: only for `__dispatch__` under an orchestration grant, and only as a check against the admitted envelope that never prompts). Fable: do not reopen; the D6 item 3 check is a host-side refusal rule like deny and roster restrictions, phase 3 is the named consumer, and item 3 is corrected. All three agree that a nested call never prompts in phases 1 and 2 and that "Eval-level approval is the unit of prompts" stays true. ADR 0006 records an owner decision, and `AGENTS.md:912-915` says to stop at a split, so neither text is changed here. The owner decides which one stands.
+**Contradiction in this record: resolved to the council majority (owner-confirmed on 2026-12-25).** The Fable council seat found it, and round 7 recorded it. The second part of item 3 made the O-11 reopening a condition of acceptance, naming the owner decision of 2026-12-25 as the consumer. The provisional O4 answer (phase 3, below) said the advisor had moved that reopening to phase 3 (`bash`), "because phase 2 has no per-call admission" (`docs/research/adr0084-0087-delegated-decisions-2026-12-25.md:76`). Both could not hold. The council seats split 2-1, and `AGENTS.md:912-915` sends a split to the owner. On 2026-12-25 the owner confirmed the council answers ("confirm it too … ADR 0087 gate item 3 against the O4 answer, and the ADR 0006 amendment"; his full words are under "Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). The text now follows the majority:
 
-### Intended first slice (not authorized)
+- **Majority (Opus and Sonnet), adopted.** O-11 is reopened at acceptance, only for `__dispatch__` under an orchestration grant, and only as a host-side check of each nested call against the admitted envelope that never prompts. Item 3 above says so, and the O4 phase 3 text below is corrected to match.
+- **Minority (Fable), recorded.** Do not reopen at acceptance. The D6 item 3 check is a host-side refusal rule like explicit deny and roster restrictions, not a per-call admission. Phase 3 (`bash`) is the named consumer, and item 3 should be corrected instead. Fable's own stated risk: if the owner regards the envelope check as per-call admission, item 3 is right as written.
+- All three seats agree that a nested call never prompts in phases 1 and 2, that "Eval-level approval is the unit of prompts" stays true, and that hooks on nested calls stay deferred.
 
-The council proposed one first slice; condition 9 requires it to be split. Its content:
+**Where the nine conditions stand (2026-12-25).** Round 7 counts a condition as resolved only when the owner accepts its text. Gate item 1 is still open, so no condition is resolved yet.
 
-- the typed parameters and the convars;
-- the per-call orchestration sandbox spec;
-- `BridgeCapabilities` limited to the grant;
-- the `__dispatch__` operation and `OrchestrationHost`, with write-ahead journaling;
-- the call-count, wall-time and byte budgets;
-- read-only tools only: tools whose `Effects` include no document writes and no exec, fetch, inference, subagent or desktop authority (`read`, `grep`, `find`). No spend budget is needed while no such tool is granted.
+- Carried out under the owner's go-ahead, waiting for acceptance: 3 (the judge's two tests are recorded; the names are provisional), 8 (both tests ran and passed; met only for the existing paths the route will use, G8), 9 (the reviewer's split and missing tests are recorded; the split is provisional).
+- Provisional text with no open point named: 7 (G7).
+- Open points remain: 1 (R7-Q4, the method names; R7-Q2 before S1), 2 (R7-Q1, the carrier; where the union envelope is computed), 4 (R7-Q3, the `route` value), 5 (R7-Q2, raw or canonical arguments), 6 (the open cells of G6; O5).
+
+### First slice, split under condition 9 (only S0 authorized)
+
+The council proposed one first slice across six crates: the typed parameters and the convars, the orchestration sandbox spec, `BridgeCapabilities` limited to the grant, `__dispatch__` and `OrchestrationHost` with write-ahead journaling, the call, wall-time and byte budgets, and read-only tools only (`read`, `grep`, `find`; tools whose `Effects` include no document writes and no exec, fetch, inference, subagent or desktop authority, so no spend budget is needed). Condition 9 splits it as the reviewer proposed (quoted in G9). The split is provisional: the owner gave the go-ahead to record it, not acceptance of its content. Only S0 is authorized, by the owner's go-ahead for condition 8 (G8); no other slice is. A slice merges only when every condition in its last column holds.
+
+| Slice | Crates | Content | Excluded | Merges only after |
+|---|---|---|---|---|
+| S0 | `crates/app/tests`, `crates/agent/tests` | the two tests of condition 8 (G8); no production change. Written and passed on branch `cond8` (`cff29c954f`); not merged to the main line | every type and operation in this record | the owner authorizes a test-only slice and the Rust test run (given on 2026-12-25) |
+| S1 | `crates/session` | the four typed `Session` methods (G1); `fold.rs` arms for the four `kernel` values, so they never reach `project_update` or provider replay, and a dispatch with no settle reads uncertain; anonymize coverage | any caller; the driver seam; convars | owner acceptance; S0 green; R7-Q4 and R7-Q2 ruled |
+| S2 | `crates/tools`, `crates/tool`, `crates/contract`, `crates/envd` | `OrchestrateParams` and the `eval@2` schema; the five convars; typed `DispatchRequest` and `DispatchReply`; a typed dispatch method on `ParentSessionHost`, absent by default; `__dispatch__`; the D6 item 1 grant (Native route only); `BridgeCapabilities` with only the grant and `dispatch`; `tools` stubs and typed Python exceptions; the one-time `eval` admission against the union envelope; the pre-spawn refusals (G3) | `OrchestrationHost`; any real `orchestrate` child; the sandbox spec; the wall-time budget | owner acceptance; S1 merged; ADR 0006 amendment part 1 accepted and written into ADR 0006; where the union envelope is computed specified (conditions 2, 3, 7) |
+| S3 | `crates/driver`, `crates/agent` | `OrchestrationHost`: prepare (G5), write-ahead through a driver type that can send only the four records over `Up::SessionMutation`, refusal when the append fails, admission answered from the envelope with no route to a prompt (G2), Native route only (G4), `read`, `grep` and `find` only, call and byte budgets, 4 at a time, cancellation, no hooks, no `tool.call@1` for nested calls | the sandbox spec; the wall-time kill; enabling orchestration | S2 merged; R7-Q1 and R7-Q3 ruled (conditions 1, 2, 4, 5) |
+| S4 | `crates/sandbox`, `crates/envd`, `crates/e2e`, `crates/ai` tests | the orchestration `SandboxSpec` (D3); a wall-time budget that counts nested calls; per-backend memory and process-count refusal; `IsolationUnavailable` lifted only on a backend that enforces both; the e2e and D1 codec tests | mutating tools and `bash`, per-argument scopes, inference budgets, remote targets | S3 merged; the owner's answer to O5; the open cells of G6 closed (condition 6) |
+
+- `sv_orchestrate_enabled` stays default off. Off: `OrchestrationDisabled` (D9). On before S4: every `orchestrate` request is refused before spawn with `IsolationUnavailable`. No `orchestrate` child runs before S4.
+- Every slice merges with the convar off and reverts alone. Ordinary `eval` `tool.<name>()` calls do not change (provisional O3).
+- S2 is the dispatch slice of G9 and gate item 3.
+- S4 may land as S4a (wall-time accounting, no enablement) and S4b (spec, refusals, lift).
 
 Left for later: mutating tools and `bash`, per-argument scopes, inference budgets, remote targets (ADR 0039).
 
@@ -203,6 +219,8 @@ Left for later: mutating tools and `bash`, per-argument scopes, inference budget
 |---|---|
 | `crates/tools` | `orchestrate_params_reject_unknown_fields`, `orchestrate_budget_cannot_exceed_convar_ceiling`, `eval_schema_identical_with_orchestration_on_or_off` |
 | `crates/envd/src/eval/tests.rs` | `orchestration_cell_uses_per_call_kernel_and_disposes`, `orchestration_child_has_no_network_and_no_write`, `orchestration_refuses_when_sandbox_backend_unavailable`, `orchestration_grant_limits_bridge_capabilities`, `orchestration_memory_ceiling_kills_child`, `orchestration_wall_budget_includes_nested_calls`, `dispatch_op_absent_without_orchestration_grant`, `dispatch_rejects_malformed_typed_request` |
+| `crates/envd/src/eval/process.rs` `mod tests` (judge-named, 2026-12-25) | `orchestration_refuses_non_embedded_interpreter_before_spawn` |
+| `crates/envd/src/exec.rs` `mod tests` (judge-named, 2026-12-25) | `orchestration_refuses_absent_sandbox_before_spawn` |
 | `crates/envd` admission | `orchestrate_envelope_is_union_of_granted_effects`, `orchestrate_denied_when_any_granted_tool_denied`, `orchestrate_prompts_once_for_whole_run` |
 | `crates/driver` | `orchestration_host_journals_dispatch_before_invoke`, `orchestration_host_refuses_ungranted_tool_without_prompt`, `orchestration_host_refuses_effects_outside_envelope`, `orchestration_host_applies_tool_restrictions_plan_mode`, `orchestration_host_call_budget_exhausts_typed`, `orchestration_host_cancel_propagates_to_nested_calls`, `orchestration_host_never_grants_eval` |
 | `crates/session` | `nested_records_are_kernel_reserved`, `fold_excludes_nested_records_from_provider_replay`, `crash_between_dispatch_and_settle_reads_uncertain` |
@@ -210,6 +228,36 @@ Left for later: mutating tools and `bash`, per-argument scopes, inference budget
 | `crates/e2e` | `orchestrate_disabled_fails_visibly_not_hosted`, `orchestration_read_grep_end_to_end` |
 
 The council abbreviated the `crates/driver` names after the first; the `orchestration_host_` prefix on the others is expanded here.
+
+Slice of each council test: the `crates/session` row lands in S1. The `crates/tools` row, the admission row, `orchestration_grant_limits_bridge_capabilities`, `dispatch_op_absent_without_orchestration_grant` and `dispatch_rejects_malformed_typed_request` land in S2. The `crates/driver` row lands in S3. The other `crates/envd/src/eval/tests.rs` tests and the `crates/ai` and `crates/e2e` rows land in S4. `orchestrate_prompts_once_for_whole_run` has two halves: S2 asserts one admission query for the `eval` call, and S3 asserts zero approval-route calls for nested calls (G2). The two judge-named rows land in S2 (pre-spawn refusals, G3).
+
+### Tests added under condition 9
+
+The reviewer's missing tests (G9), with names given in the 2026-12-25 expansion; tests marked (+) are added by that expansion. The S0 rows give the names as built and run (G8). Every other name is a proposal: none exists in `crates/`, and the owner has not accepted them.
+
+| Slice | Crate | Test | Asserts |
+|---|---|---|---|
+| S0 | `crates/app/tests/it/envd_contract.rs` | `nested_invoke_tool_on_the_same_client_completes_while_the_parent_eval_call_is_in_flight` (as built; the expansion proposed `nested_invoke_tool_completes_while_parent_eval_in_flight`) | a nested `InvokeTool` for `read`, sent from the parent host on the same `EnvClient`, settles while the parent `eval` call is open, within a timeout; PASS at `cff29c954f` (G8) |
+| S0 | `crates/agent/tests/dispatch.rs` | `kernel_applies_a_session_mutation_while_an_external_stream_is_pending` (as built; the expansion proposed `up_session_mutation_serviced_during_pending_external_stream` (+) in `crates/driver/tests/it`) | an `Up::SessionMutation` is applied while an external stream is still pending; PASS at `cff29c954f` (G8) |
+| S1 | `crates/session` | `anonymize_scrubs_nested_record_arguments` | no raw-argument string from a nested record survives anonymization |
+| S1 | `crates/session` | `nested_dispatched_returns_typed_error_when_append_refused` (+) | a refused append is a typed error with no entry written |
+| S1 | `crates/session` | `golden_journal_orchestration_records` (+) | the four records fold and replay byte-stably |
+| S2 | `crates/tools` | `eval_schema_unchanged_after_convar_flip_mid_session` (+) | flipping the convar mid-session changes no schema bytes |
+| S2 | `crates/envd` | `orchestration_grant_refuses_eval_list_only_session_and_non_native` (+), `orchestration_empty_grant_refuses_before_spawn` (+) | refused before spawn, with a typed fault |
+| S2 | `crates/envd` | `dispatch_request_reply_round_trip_typed` | every `DispatchRequest` and `DispatchReply` form round-trips; `args` stays raw |
+| S2 | `crates/envd` | `dispatch_rev_mismatch_refuses_typed` | a stub at an old revision gets `ToolRefused` |
+| S2 | `crates/envd` | `orchestration_stubs_generated_from_live_schema_fill_i` | stub parameters match the live schema and `i` is filled |
+| S2 | `crates/envd` | `orchestration_python_exceptions_are_typed` | `ToolRefused`, `ToolFailed`, `BudgetExhausted`, `Cancelled` raised with their fields |
+| S2 | `crates/envd` | `orchestrate_disabled_names_convar` (+), `orchestrate_enabled_refuses_until_sandbox_spec` (+) | `OrchestrationDisabled` when off; `IsolationUnavailable` when on before S4 |
+| S3 | `crates/driver` | `orchestration_host_append_failure_refuses_without_invoke` (+) | the tool is not invoked when the write-ahead record fails |
+| S3 | `crates/driver` | `orchestration_host_prepares_canonical_args_and_call_id` (+) | canonical arguments and call id `<parent>/n<seq>` |
+| S3 | `crates/driver` | `orchestration_host_never_prompts_for_argument_scoped_tool` | zero approval-route calls for nested `read`, `grep`, `find` |
+| S3 | `crates/driver` | `orchestration_host_refuses_tool_revised_mid_run` | a revision change after the grant refuses the call |
+| S3 | `crates/driver` | `orchestration_host_refuses_non_native_route` (+) | no `ExternalDispatchRequest` for a non-Native route |
+| S3 | `crates/driver` | `orchestration_host_output_byte_budget_exhausts_typed`, `orchestration_host_caps_concurrency_at_four` | byte budget raises `BudgetExhausted`; at most 4 nested calls in flight |
+| S3 | `crates/driver` | `orchestration_host_fires_no_tool_hooks_for_nested_calls` (+), `orchestration_host_writes_no_tool_call_entries_for_nested_calls` (+) | no tool hooks and no `tool.call@1` for nested calls |
+| S4 | `crates/sandbox`, `crates/envd` | `orchestration_spec_refused_per_backend_without_memory_enforcement`, `orchestration_spec_refused_without_pids_enforcement` (+) | refusal under `Reject` matches the G6 table |
+| S4 | `crates/envd` | `orchestration_crashed_child_settles_typed` (+) | a crashed child settles with a typed outcome and `orchestration.end` |
 
 ## Owner questions
 
@@ -250,7 +298,8 @@ No tests were run by the council or the advisor.
 
 Status: Not started
 
-- Nothing in this record is implemented or authorized. `crates/driver/src/orchestration.rs` does not exist.
+- Nothing in this record is implemented. The only authorized work is the test-only slice S0 (owner go-ahead of 2026-12-25). `crates/driver/src/orchestration.rs` does not exist.
+- The two condition-8 tests exist on branch `cond8` (`cff29c954f`), not on the main line. They test existing paths only; `__dispatch__` does not exist (G8).
 - `eval` has no `orchestrate` parameter, and no `__dispatch__` bridged operation exists.
 - The existing `tool.<name>()` path in `eval` is not grant-scoped, not envelope-scoped, envd-local and unjournaled; deny and roster restrictions apply (ADR 0006, 2026-10-04) (`crates/envd/src/eval/bridge.rs:1004-1044`, `:1106-1164`). Under the provisional O3 answer it stays unrecorded; journal-only recording is a direction, not a slice.
 - ADR 0006 is not amended.
@@ -276,6 +325,23 @@ Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had
 - **O2.** Default off (the council's recommendation).
 - **Still open for the owner:** O3 (move ordinary `eval` tool calls to the audited host path), O4 (whether mutating tools and `bash` are ever in scope) and O5 (refuse or use a host-side limit on a sandbox without a memory limit). Each has a provisional answer in "Provisional answers of 2026-12-25 on O3, O4 and O5" below, which the owner has not reviewed.
 
+## Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9
+
+The owner wrote on 2026-12-25 at 20:36 (GMT-4), in the main session (turn 3315; quoted from the session archive), verbatim:
+
+> "go ahead with  ADR 0087 gate conditions 3, 8 and 9. Condition 8 is the test run that decides whether the `__dispatch__` route works at all, and it needs your go-ahead, as Conditions 3 and 9 need a judge test list and a reviewer verdict go ahead."
+
+In the same message:
+
+> "confirm it too ADR 0082's R2 Lines, the five S4 splits and the four R10 costs. ADR 0087 gate item 3 against the O4 answer, and the ADR 0006 amendment."
+
+What this covers in this record:
+
+- **Condition 8.** The go-ahead authorized the test-only slice S0 and the remote Rust run (`AGENTS.md:912-913`). G8 records the run. The owner's sentence repeats this record's earlier framing that the run "decides whether the `__dispatch__` route works at all". The run could not decide that: `__dispatch__` does not exist yet, so the tests covered only the existing paths the route will use.
+- **Conditions 3 and 9.** The go-ahead let the judge's test list and the reviewer's verdict be written into this record (G3, G9, "First slice, split under condition 9", "Tests added under condition 9"). The owner did not review the test names or the split themselves. They stay provisional until gate item 1.
+- **Gate item 3 and the ADR 0006 amendment.** The owner confirmed the council answers. The note under the implementation gate and "The ADR 0006 amendment (gate item 3)" record the result: the majority text for O-11, the Fable minority, and the amendment text kept in this record. ADR 0006 itself is not edited.
+- None of this is owner acceptance of this record. Gate item 1 (owner acceptance, with O1 to O5) is unchanged, and O3 to O5 stay provisional.
+
 ## Provisional answers of 2026-12-25 on O3, O4 and O5
 
 Who decided: the owner was away for six hours on 2026-12-25 and delegated O3, O4 and O5 to a fixed process. For O3 and O4: an EGM council, then a reviewer and the advisor, then an AI council of three independent seats. For O5: an EGM council with a macOS experiment, then the advisor, then the same AI council; O5 had no reviewer. Under `AGENTS.md` (owner delegation) the results are provisional answers, not owner decisions. The owner has not reviewed them and may overturn any of them. They authorize no code, and the implementation gate above is unchanged. Why is given under each answer; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
@@ -291,9 +357,9 @@ Who decided: the owner was away for six hours on 2026-12-25 and delegated O3, O4
 
 ### O4: phased; this authorizes nothing now (council 3-0)
 
-- **Phase 1:** `read`, `grep` and `find` only, as in the intended first slice.
+- **Phase 1:** `read`, `grep` and `find` only, as in "First slice, split under condition 9".
 - **Phase 2:** `write` and `edit`, conditionally. They are allowed only under one path-scoped prompt per run at `ApprovalScope::Call` (`crates/contract/src/approvals.rs:70-84`), never `Turn`, `Session` or `Persist`. Each nested call must fit the approved path globs (`Effects::is_subset_of`, `crates/tool/src/lib.rs:674`). `deny` and plan-mode restrictions are never overridable. Phase 2 needs all of these first: slice 1 live; crash semantics for a `nested.dispatch` with no `nested.settle`; argument-level path scopes; and proof that `write` and `edit` report their effects per path. The path-scoped prompt does not exist yet, and it must show the globs and the granted tools. Phase 2 needs its own proposal.
-- **Phase 3:** `bash` is undecided and defaults to not permitted. It needs its own proposal. It carries the ADR 0006 O-11 reopening (per-call admission for nested calls, `docs/adr/0006-host-policy-sandbox-stub.md:216-220`), which the advisor moved from phase 2 to phase 3 because phase 2 has no per-call admission. Implementation gate item 3 still makes that reopening a condition of acceptance. The two texts disagree; the note under the gate records it (round 7, not resolved). Why `bash` stays out: its declared effects are `*`, so no envelope can confine it, and ADR 0054 builtins admission does not travel to nested calls (`0006:216`).
+- **Phase 3:** `bash` is undecided and defaults to not permitted. It needs its own proposal. The advisor had moved the ADR 0006 O-11 reopening (per-call admission for nested calls, `docs/adr/0006-host-policy-sandbox-stub.md:216-220`) from phase 2 to phase 3, because phase 2 has no per-call admission. Corrected on 2026-12-25 to the council majority, which the owner confirmed (note under the implementation gate): O-11 is reopened at acceptance, but only for `__dispatch__` under an orchestration grant and only as a host-side envelope check that never prompts. Anything more that phase 3 would need, such as a per-call prompt or ADR 0054 builtins admission for nested calls, is not covered by that reopening; the phase 3 proposal must ask for it. Why `bash` stays out: its declared effects are `*`, so no envelope can confine it, and ADR 0054 builtins admission does not travel to nested calls (`0006:216`).
 - **Why (basis):** ADR 0006 and this record's D6. Ordinary `eval` already reaches `write`, `edit` and `bash` under one approval for the whole `eval` (ADR 0006, 2026-10-04; `eval_effects()` at `crates/tools/src/eval.rs:1464-1480`), so a path-scoped run prompt narrows what exists. D6.2 and D6.3 already define one prompt per run and a per-call subset check. This answer does not rest on ADR 0053.
 
 ### O5: refuse before spawn (council split 2-1; flagged for the owner's early attention)
@@ -315,7 +381,7 @@ Who decided: the owner was away for six hours on 2026-12-25 and delegated O3, O4
 
 ## Provisional resolutions of the gate conditions (round 7, 2026-12-25)
 
-Who decided: three AI council seats (Opus, Fable and Sonnet), each working alone, under the owner delegation in `AGENTS.md` (lines 901-911). They read source at `205b1e74a3` and ran no tests. This is provisional council text, not an owner decision. It authorizes no code, and gate item 1 (owner acceptance) is unchanged. A condition counts as resolved only when the owner accepts the text below. Conditions 8 and 9 and the test names of condition 3 are not resolved here; each says what is still needed. Citations in this section are against `205b1e74a3`.
+Who decided: three AI council seats (Opus, Fable and Sonnet), each working alone, under the owner delegation in `AGENTS.md` (lines 901-911). They read source at `205b1e74a3` and ran no tests. This is provisional council text, not an owner decision. It authorizes no code, and gate item 1 (owner acceptance) is unchanged. A condition counts as resolved only when the owner accepts the text below. Conditions 8 and 9 and the test names of condition 3 were not resolved in round 7. They were carried out later under the owner's go-ahead of 2026-12-25: G3 records the judge's test names, G8 the test run and G9 the reviewer's split. The names in G3 and the split in G9 stay provisional, because the owner has not accepted their content. Citations in this section are against `205b1e74a3`.
 
 ### G1. Journal seam and typed `Session` methods (shape 3-0; the method names are the drafter's)
 
@@ -324,7 +390,7 @@ Who decided: three AI council seats (Opus, Fable and Sonnet), each working alone
 - The driver's `OrchestrationHost` reaches them through `Up::SessionMutation` (`crates/agent/src/dispatch.rs:514-517`) with one typed request per record. `SessionMutator::mutate` stays `pub(super)` (`crates/driver/src/subagent/workpool_scheduler.rs:68`). Its visibility MUST NOT be widened: a general mutation seam would let the orchestration host write any session change (Opus seat). The new seam can send only these four requests.
 - The call returns only after the append. When the append fails, the nested call is refused with a typed fault and the tool is not invoked (Fable seat; no seat disagreed). Without this rule `nested.dispatch` is not write-ahead.
 - The `crates/session/src/fold.rs` change (nested records are left out of provider replay) and the `crates/session/src/anonymize.rs` change land in the same slice as the four methods.
-- Depends on condition 8: nobody has shown that the kernel services `Up` while an external stream is pending. If that test fails, this seam fails with it.
+- Depends on condition 8. G8's second test shows that the kernel applies an `Up::SessionMutation` while a scripted external stream is pending. That test does not use `EnvToolExecutor` or a real envd `eval` stream, so the seam is not yet shown end to end; a failure there would fail this seam with it.
 
 ### G2. The envelope and the nested call (rule 3-0; the carrier is open)
 
@@ -334,14 +400,14 @@ Who decided: three AI council seats (Opus, Fable and Sonnet), each working alone
 - Test: `orchestrate_prompts_once_for_whole_run` MUST assert that the approval route is called zero times for nested calls.
 - Open, council question R7-Q1: what carries the reference from `OrchestrationHost` to the executor. Opus: a new field on `ExternalDispatchRequest` (`dispatch.rs:214-240`) with the grant id and the envelope digest. Fable: no flag on the request; an executor whose approval route cannot prompt. Sonnet: a field or a task-local, and the record must say which. PROVISIONAL DRAFTER CHOICE, not voted: the request carries a typed reference (grant id and envelope digest), never a boolean, and the executor that serves it has no route to a prompt.
 
-### G3. Typed refusals before spawn (refusals 3-0; the judge's test names are open)
+### G3. Typed refusals before spawn (refusals 3-0; the judge's test names recorded on 2026-12-25, provisional)
 
 - On the orchestration path the host refuses before spawn, with a typed `OrchestrateFault`, in two cases:
   - the interpreter is not `EMBEDDED_INTERPRETER`. `EvalChild::spawn` takes the external-runner branch otherwise (`crates/envd/src/eval/process.rs:611`);
   - there is no sandbox. `command_for` builds a plain `Command` when `sandbox` is `None` (`process.rs:605-610`), and `child_sandbox` can return `Ok(None)` (`crates/envd/src/exec.rs:587`).
 - The orchestration path takes a sandbox, not an `Option`, and does not call `child_sandbox()` (D3).
-- D10 has `IsolationUnavailable` for the second case. The first case needs a new fault; its name is not fixed (R7-Q4).
-- **OPEN.** The judge's two test names are not in this record. Action: copy them from the judge's verdict of 2026-12-25 into this bullet and into "Tests the council named". The names the seats suggested are their own and MUST NOT stand in for the judge's.
+- D10 has `IsolationUnavailable` for the second case. The first case gets `OrchestrateFault::InterpreterNotEmbedded { interpreter }` (fixed by the judge's verdict of 2026-12-25, which closes R7-Q4 for this fault; provisional until gate item 1). Neither variant exists in the tree at `04b5db0d5a`: a search of `crates/` for `OrchestrateFault`, `IsolationUnavailable` and `OrchestrationDisabled` finds nothing.
+- **Judge's two tests (named 2026-12-25).** `orchestration_refuses_non_embedded_interpreter_before_spawn` in `crates/envd/src/eval/process.rs` `mod tests`; `orchestration_refuses_absent_sandbox_before_spawn` in `crates/envd/src/exec.rs` `mod tests`. They stay provisional until the owner accepts this record (gate item 1). They are recorded in "Tests the council named" as judge-named rows; the seat-suggested names there are not these. The owner gave the go-ahead to record the judge's list; he did not review the names.
 
 ### G4. Native-route tools only in slice 1; no hooks (2 seats explicit, Sonnet with one open point)
 
@@ -381,20 +447,59 @@ A cell that nobody verified counts as not enforced.
 - The revision changes only between sessions. ADR 0024 rule 2 prohibits reshaping a schema after the first request, and the roster is latched per session.
 - Cost, accepted and stated: with the default off, every session advertises a parameter that fails with `OrchestrationDisabled`, and it costs prompt tokens while off. The fault message names the convar (D9).
 
-### G8. Tests before acceptance (NOT RESOLVED; needs a test run)
+### G8. Tests before acceptance (run and passed on 2026-12-26; met only for the existing paths the route will use)
 
-- Nobody has run these two tests: that a nested `InvokeTool` completes while the parent `eval` call is in flight on the same `EnvClient`, and that `Up::SessionMutation` is serviced while an external stream is pending. A search of `crates/` at `205b1e74a3` found no test named for either behaviour; that does not prove no test covers them.
-- They decide whether D4 and the seam of G1 work at all. They come before any other slice.
-- Action: (1) the owner authorizes a test-only slice and the Rust test run; `AGENTS.md:912-913` says to stop and ask before a live BuildBuddy run. (2) Write the two tests. Names proposed by the Opus seat, not fixed: `nested_invoke_tool_completes_while_parent_eval_in_flight` and `up_session_mutation_serviced_during_pending_external_stream`. (3) Record here the test names, the commit, where they ran and the result. (4) If either fails, D4 and G1 are reopened.
+- The owner gave the go-ahead on 2026-12-25 ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). It authorized the test-only slice S0 and the remote Rust run.
+- The two tests are on branch `cond8`, commit `cff29c954f` (parent `04b5db0d5a`), pushed to origin and not merged to the main line:
+  - `nested_invoke_tool_on_the_same_client_completes_while_the_parent_eval_call_is_in_flight`, `crates/app/tests/it/envd_contract.rs:3659`. A parent `eval` call (the production Python eval process) runs a cell that calls `completion('nested read')`. The test `ParentSessionHost`, `NestedInvokeParent` (`:603`, bound by `Harness::start_with_eval_parent`, `:676`), sends a nested `InvokeTool` for `read` on the same in-process `EnvClient` and returns the nested verdict to the cell. Pass: the parent verdict is Ok and holds the fixture text from the nested `read`. The cell is blocked until the nested verdict comes back, so a stall fails on a timeout (10 s nested, 60 s parent).
+  - `kernel_applies_a_session_mutation_while_an_external_stream_is_pending`, `crates/agent/tests/dispatch.rs:1421`. A real `omp_agent::Kernel` with a scripted model calls one worker-routed tool. The external executor, `MutationGatedExternal` (`:1395`), keeps its stream pending until released. A host task sends `Up::SessionMutation` through `kernel.mailbox()`; the mutation records whether the call already has a tool result and then releases the stream. Pass: the turn completes within 20 s, the mutation saw no tool result yet (`Some(false)`), and the journaled result is the text the stream yields after the release.
+- Where and result: BuildBuddy invocation `3af634ff-d6dd-478d-a535-a999be598015` (2026-12-26, 00:44 to 00:53 UTC, exit 0). The runner fetched `cff29c954f`; the only applied patch was a temporary `justfile` recipe, never committed. `cargo nextest run -p omp-agent -p omp-app --locked --no-fail-fast`, filtered to the two tests: both PASS (0.654 s and 1.977 s); 2 run, 1008 skipped. `cargo clippy -p omp-agent -p omp-app --all-targets --locked` exited 0. Each test ran once, on one Linux runner.
+- **`__dispatch__` does not exist.** It is not in the closed set of bridged operations, and `ParentSessionHost::dispatch` does not exist. Test 1 uses `__completion__` as a stand-in for the same child, `BridgeDispatcher`, `ParentSessionHost` leg. The tests do not show that the `__dispatch__` route works. They show that the existing paths it will use do not stall in these two cases.
+- **Not tested:**
+  - the `__dispatch__` operation;
+  - the driver `OrchestrationHost`: admission, write-ahead and settle journaling, the bounded typed result, call ids `<parent_call_id>/n<seq>`, the child cancellation token;
+  - an `ExternalDispatchRequest` issued on the session's own `EnvToolExecutor` from inside an in-flight `eval` call (test 1 sends the nested `InvokeTool` directly on the `EnvClient`, not through `EnvToolExecutor` or the kernel);
+  - the two halves together: a nested call journaled through `Up::SessionMutation` while the parent `eval` stream is pending;
+  - an attached session on the UDS connection to a project daemon (test 1 uses the in-process transport);
+  - a real envd `eval` stream in test 2 (it uses a scripted external executor).
+- Condition 8 is met only for the existing paths the route will use. Neither test failed, so D4 and G1 are not reopened. The untested items above must be covered by tests in S2 and S3 before this record may say the route works.
 
-### G9. The slice split (NOT RESOLVED; the reviewer's text is not in this record)
+### G9. The slice split (the reviewer's text is recorded under the owner's go-ahead; its content is provisional)
 
 - The advisor adopted the reviewer's split, so the reviewer's text governs.
-- Action: copy the reviewer's split and its list of missing tests from the reviewer's verdict of 2026-12-25 into this section, and replace "Intended first slice" with it.
+- The owner gave the go-ahead on 2026-12-25 to record the reviewer's verdict ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). He has not accepted the split or its expansion; both stay provisional until gate item 1.
+- The reviewer's split, quoted from the reviewer's verdict of 2026-12-25 (session archive, `Review84Tools.jsonl`, entry `7cfcfa12`): "First buildable slice: doc's slice 1 spans six crates; split into slice 0 spike (two tests: nested InvokeTool concurrency in envd_contract with fake ParentSessionHost; Up::SessionMutation serviced during pending external stream), slice 1 crates/session-only records + fold + anonymize with tests nested_records_are_kernel_reserved, fold_excludes_nested_records_from_provider_replay, crash_between_dispatch_and_settle_reads_uncertain, slice 2 contract+envd (OrchestrateParams, __dispatch__ typed wire, grant-limited BridgeCapabilities, eval scopes_invocation_effects hook), slice 3 driver OrchestrationHost on SessionMutator+EnvToolExecutor with calls/bytes budgets and no-prompt path (read-only tools, e2e scripted provider), slice 4 sandbox spec, wall clock kill and macOS memory decision; keep SV_ORCHESTRATE_ENABLED default off returning IsolationUnavailable until slice 4."
+- The reviewer's missing tests, quoted from the same verdict: "Untested behaviours: nested InvokeTool concurrent with parent in flight, output-bytes exhaustion and 4-concurrent cap, Python exceptions ToolRefused/ToolFailed/Cancelled, DispatchRequest/Reply wire round trip and rev mismatch, stub generation and i fill, granted tool revised mid-run, nested call never prompting for argument-scoped tools, anonymizer coverage, per-backend memory ceiling."
+- The reviewer's slice 0 is the two tests of condition 8 (G8). Both have run and passed. They carry other names than the expansion proposed, and the second was written in `crates/agent/tests/dispatch.rs`, not in `crates/driver/tests` ("Tests added under condition 9").
+- "First slice, split under condition 9" expands the quote, and "Tests added under condition 9" names the missing tests (expansion of 2026-12-25, read at `04b5db0d5a`). The expansion departs from the quote in three places. S2 also touches `crates/tools` and `crates/tool`, where `OrchestrateParams` (D2) and `scopes_invocation_effects` live. The end-to-end test moves from S3 to S4, because no `orchestrate` child runs before S4. With the convar off the fault is `OrchestrationDisabled` (D9); with it on before S4 the fault is `IsolationUnavailable`.
 - The Fable and Opus seats each proposed a four-part split of their own. They differ from each other, and neither is the reviewer's. Neither is recorded here as the split.
-- Whatever the split, the journal seam (G1) lands before the dispatch slice, every part merges with the convar off, and the dispatch slice does not land before the ADR 0006 amendment is accepted.
+- Whatever the split, the journal seam (G1) lands before the dispatch slice (S2), every part merges with the convar off, and S2 does not land before the ADR 0006 amendment is accepted.
 
 ### The ADR 0006 amendment (gate item 3)
 
-- Part 1, add `__dispatch__` to the closed set: 3-0 yes. Draft text exists (round 7 notes). It is not in ADR 0006, which is not edited before acceptance. ADR 0006 records an owner decision, so the owner accepts the amendment; the council only drafts it.
-- Part 2, reopen the O-11 deferral: not settled. The seats split 2-1 and this record contradicts itself on it; see the note under the implementation gate.
+ADR 0006 is not edited. It records owner decisions, and the text below goes into it only after the owner accepts this record and before S2 lands. On 2026-12-25 the owner confirmed this text ("confirm it too … the ADR 0006 amendment"; see "Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). That confirmation does not edit ADR 0006 and does not accept this record.
+
+- **Part 1, add `__dispatch__` to the closed set:** council 3-0, owner-confirmed. Round 7 drafted it and checked it at `205b1e74a3`: the closed set is seven constants (`crates/envd/src/eval/bridge.rs:44-50`), and no `__dispatch__`, `OrchestrateParams` or `sv_orchestrate` string exists under `crates/`. The `__evalgate__` sealing precedent is ADR 0006 line 166. Text:
+
+~~~~
+## Amendment (date of the owner's acceptance of ADR 0087): `__dispatch__`
+
+Decision rule 4's closed set of bridged operations gains `__dispatch__` (ADR 0087 D4). The four bounds of the bridge exception hold for it.
+
+1. **Granted, not open.** `__dispatch__` is advertised only to a cell started by an `eval` call that carries `orchestrate`, and only while `sv_orchestrate_enabled` is on, as `__evalgate__` is advertised only under its convar. That cell's `BridgeCapabilities` hold the tool grant and `dispatch`, and nothing else. The envd-local `Registry::invoke` route is absent in that cell. Test: `dispatch_op_absent_without_orchestration_grant`.
+2. **Host policy alone authorizes.** The stub sends a typed request that names a tool, a revision and arguments. It holds no grant, envelope or budget. The host decides: the driver's `OrchestrationHost`, reached through the `ParentSessionHost` trait (`crates/contract/src/eval_bridge.rs:100`). Tests: `orchestration_host_refuses_ungranted_tool_without_prompt`, `orchestration_host_applies_tool_restrictions_plan_mode`.
+3. **Revocable lease.** The grant is retired when the `eval` call settles.
+4. **No recursion.** `eval` is never granted. Test: `orchestration_host_never_grants_eval`.
+
+Two nested paths now exist, and this record names both. The ordinary `tool.<name>()` path of the 2026-10-04 amendment is unchanged: it runs through the envd-local registry, leaves no journal record of its own, and obeys explicit deny and roster restrictions (ADR 0087, provisional O3). `__dispatch__` goes through the host's tool executor and is journaled before the tool runs (ADR 0087 D4 and D8).
+
+Until ADR 0087's dispatch slice lands, the name is sealed and nothing is built, as `__evalgate__` was sealed on 2026-12-11 ahead of ADR 0061 slice R2.
+~~~~
+
+- **Part 2, reopen the O-11 deferral:** council 2-1, resolved to the majority (Opus and Sonnet), owner-confirmed; see the note under the implementation gate. Text:
+
+~~~~
+**Per-call admission (O-11), reopened for `__dispatch__` only.** The named consumer is the owner decision of 2026-12-25 on ADR 0084 placement 2. Under an orchestration grant the host decides each nested call against the envelope admitted once for the enclosing `eval`. The decision is made on the host and never opens a prompt, so "Eval-level approval is the unit of prompts" is unchanged. For ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands. `invocation_builtins` still does not travel (R6).
+~~~~
+
+- **Not adopted:** the Fable variant, which kept O-11 closed, named phase 3 (`bash`) as the consumer and corrected gate item 3 instead. It is recorded as the minority under the implementation gate.

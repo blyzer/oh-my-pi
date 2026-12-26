@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. No implementation under this ADR is recorded. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)".
+- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. On 2026-12-25 the owner accepted placement 1 revision 2, authorizing S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. No implementation under this ADR is recorded. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)".
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -362,7 +362,7 @@ Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted no
 
 ## Placement 1 cache policy, revision 2 (2026-12-25)
 
-Proposed. This section holds the council's revised policy for placement 1, with the twelve amendments of the advisor ruling of 2026-12-25 applied in the text. It is not an owner decision, and it authorizes no production change by itself. Where it differs from "Placement 1 cache policy (draft, 2026-12-24)", this section supersedes the draft. Draft items 2 and 5 stand except where R4 and R0 change them.
+Accepted by the owner on 2026-12-25. This section holds the council's revised policy for placement 1, with the twelve amendments of the advisor ruling of 2026-12-25 applied in the text. Acceptance authorizes S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Where it differs from "Placement 1 cache policy (draft, 2026-12-24)", this section supersedes the draft. Draft items 2 and 5 stand except where R4 and R0 change them.
 
 **Sources and limits.**
 - Council: code read on 2026-12-25. No vendor page was fetched and no request was sent.
@@ -664,7 +664,7 @@ The draft's item 8 tests stay, with three changes. `anthropic_cache_off_body_equ
 
 ### R12. Slices
 
-**Ready.** Owner acceptance of this revision authorizes these slices, each with the amendments in the text above. Until then they authorize nothing.
+**Accepted.** On 2026-12-25 the owner accepted placement 1 revision 2, authorizing these slices, each with the amendments in the text above. This does not authorize production `CachePoint` producers, the `auto` re-keying half of S6, S7, or anything else gated below.
 - **S2: off switch (R2).** Includes the route flag on Anthropic and Bedrock, the rejection of `Require(Short)` and `Require(Session)` under Off, and the legacy `none` import test.
 - **S3: scopes (R1, R3).** Includes the two passes, the key grammar with both validate functions, TTL literals with substitution, the session-value path and the resume test.
 - **S4: ceiling and omission records (R5, R8).** It builds on `cache_limit` from S2. Includes the ceiling computed outside the `Unset` guard, the Bedrock `Prefer(Long)` record, and the return value of `budget_cache_breakpoints` for `BudgetExceeded`.
@@ -720,7 +720,7 @@ Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had
 
 ## Provisional answers of 2026-12-25 on explicit-marker overflow
 
-Who decided: the owner was away for six hours on 2026-12-25 and delegated this question to a fixed process: an EGM council, then a judge and the advisor, then an AI council of three independent seats. Under `AGENTS.md` (owner delegation) the result is a provisional answer, not an owner decision. The owner has not reviewed it and may overturn it. It gives a provisional answer to the "Still open" item above; the selection it keeps is that item's interim position. It authorizes no code: slice S4 (R12) still needs owner acceptance of revision 2. Why, in short, is below; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
+Who decided: the owner was away for six hours on 2026-12-25 and delegated this question to a fixed process: an EGM council, then a judge and the advisor, then an AI council of three independent seats. Under `AGENTS.md` (owner delegation) the result is a provisional answer, not an owner decision. The owner has not reviewed it and may overturn it. It gives a provisional answer to the "Still open" item above; the selection it keeps is that item's interim position. The provisional answer itself authorizes no code. The owner accepted revision 2 on 2026-12-25, authorizing S4 subject to R12's remaining gates. Why, in short, is below; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
 
 ### Provisional answer
 
