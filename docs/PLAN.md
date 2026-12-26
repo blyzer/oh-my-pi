@@ -74,9 +74,9 @@ Found by reading code on 2026-12-26; nothing was built or run.
 | Rule in `AGENTS.md` | What the code does | Record |
 |---|---|---|
 | File edits go through the envd document authority | `ast_edit` renames and writes files directly (`crates/tools/src/ast_edit.rs`) | [0018](adr/0018-document-authority.md) |
-| Fuzzy 3-way rebase | The rebase maps edits only through unchanged, unique bytes (`crates/envd/src/docserver/rebase.rs`) | [0018](adr/0018-document-authority.md) |
+| Fuzzy 3-way rebase | Wording mismatch more than a defect: the rebase is exact (unchanged, unique bytes only, `crates/envd/src/docserver/rebase.rs`); fuzzy matching happens earlier, when `old_text` is located (`edit_adapter.rs`) | [0018](adr/0018-document-authority.md) |
 | Local ML through candle, never C/C++ binding graphs | The opt-in `local-embedding` feature uses `fastembed`, which pulls ONNX Runtime | [0019](adr/0019-runtime-and-local-ml-dependencies.md) |
-| Prompt slots are banded (Frozen/Stable/Dynamic/Volatile) | Only partly wired into the assembled prompt | [0032](adr/0032-banded-prompts.md) |
+| Prompt slots are banded (Frozen/Stable/Dynamic/Volatile) | Bands are assembled by hand; `SlotAssembler`, which the P5 proof exercises, has no production caller | [0032](adr/0032-banded-prompts.md) |
 
 Not a locked rule, but the most serious gap found: configured secrets are not masked on model
 requests ([0033](adr/0033-credentials-and-secrets.md)).
