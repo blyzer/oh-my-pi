@@ -596,6 +596,13 @@ fn encode_converse_request(
 		// place of preferred long retention: the short ceiling lowered it, or
 		// the model does not support it.
 		if user_point || system_point {
+			// ADR 0084 R3: Converse accepts the `5m` and `1h` literals. Any
+			// other literal sends the cache point for its class, recorded.
+			adjustments.extend(super::ttl_literal_substitution(
+				request,
+				&[crate::call::CacheTtlLiteral::FiveMinutes, crate::call::CacheTtlLiteral::OneHour],
+				if long_retention { "1h" } else { "5m" },
+			));
 			if let Some(substituted) = ceiling {
 				adjustments.push(substituted);
 			} else if matches!(request.cache_retention, Setting::Prefer(CacheRetention::Long))
@@ -3222,6 +3229,93 @@ mod tests {
 				}],
 				"{supports:?}"
 			);
+		}
+	}
+
+	/// ADR 0084 R3: Converse accepts the `5m` and `1h` literals. Any other
+	/// literal sends the cache point for its class, the default point for a
+	/// short literal and `1h` for a long one on a model with long-retention
+	/// support, and records the substitution. An accepted literal records
+	/// nothing, and neither does Off, which sends no cache point.
+	#[test]
+	fn bedrock_ttl_literal_outside_route_set_is_substituted() {
+		use crate::{call::CacheTtlLiteral, receipt::FeatureId};
+
+		let options = BedrockOptions::default();
+		let encode = |literal: CacheTtlLiteral, supports: Option<bool>, limit: CacheLimit| {
+			let mut request = cacheable_bedrock_request(Setting::Prefer(literal.class()));
+			request.cache_scope.ttl = Some(literal);
+			request.cache_limit = limit;
+			encode_fixture_recorded(
+				&request,
+				&options,
+				ThinkingMode::Budget,
+				false,
+				false,
+				false,
+				|policy| {
+					explicit_cache_policy(policy);
+					policy.cache.supports_long_retention = supports;
+				},
+			)
+		};
+		let substituted = |from: &'static str, to: &'static str| Adjustment::Substituted {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			from:    omp_core::Str::new_static(from),
+			to:      omp_core::Str::new_static(to),
+		};
+		// The cache points on the user message and on the system blocks.
+		let points = |body: &[u8]| {
+			let body: Value = serde_json::from_slice(body).expect("cache request is JSON");
+			[body["messages"][0]["content"][1].clone(), body["system"][1].clone()]
+		};
+		let default_point = serde_json::json!({"cachePoint":{"type":"default"}});
+		let long_point = serde_json::json!({"cachePoint":{"type":"default","ttl":"1h"}});
+
+		let (body, records) = encode(CacheTtlLiteral::FiveMinutes, Some(true), CacheLimit::Unlimited);
+		assert_eq!(points(&body), [default_point.clone(), default_point.clone()]);
+		assert!(records.is_empty(), "`5m` is accepted: {records:?}");
+		let (body, records) = encode(CacheTtlLiteral::OneHour, Some(true), CacheLimit::Unlimited);
+		assert_eq!(points(&body), [long_point.clone(), long_point.clone()]);
+		assert!(records.is_empty(), "`1h` is accepted: {records:?}");
+
+		for (literal, from) in
+			[(CacheTtlLiteral::ThirtyMinutes, "30m"), (CacheTtlLiteral::InMemory, "in_memory")]
+		{
+			let (body, records) = encode(literal, Some(true), CacheLimit::Unlimited);
+			assert_eq!(points(&body), [default_point.clone(), default_point.clone()], "{from}");
+			assert_eq!(records, [substituted(from, "5m")], "{from}");
+		}
+
+		for (literal, from) in
+			[(CacheTtlLiteral::TwelveHours, "12h"), (CacheTtlLiteral::TwentyFourHours, "24h")]
+		{
+			let (body, records) = encode(literal, Some(true), CacheLimit::Unlimited);
+			assert_eq!(points(&body), [long_point.clone(), long_point.clone()], "{from}");
+			assert_eq!(records, [substituted(from, "1h")], "{from}");
+
+			// Without long-retention support the default point is sent. The
+			// substitution names it, and the long-retention omission stays.
+			let (body, records) = encode(literal, Some(false), CacheLimit::Unlimited);
+			assert_eq!(points(&body), [default_point.clone(), default_point.clone()], "{from}");
+			assert_eq!(
+				records,
+				[substituted(from, "5m"), Adjustment::Dropped {
+					feature: FeatureId::new_static("chat.prompt_cache"),
+					reason:  ReasonId::new_static("prompt_cache.long_retention_unsupported"),
+				}],
+				"{from}"
+			);
+
+			// Under a short ceiling (R5) the ceiling's substitution is the one
+			// record, as it is without a literal.
+			let (body, records) = encode(literal, Some(true), CacheLimit::Short);
+			assert_eq!(points(&body), [default_point.clone(), default_point.clone()], "{from}");
+			assert_eq!(records, [substituted(from, "5m")], "{from}");
+
+			let (off, records) = encode(literal, Some(true), CacheLimit::Off);
+			assert!(!String::from_utf8_lossy(&off).contains("cachePoint"), "{from}");
+			assert!(records.is_empty(), "Off was asked for, so nothing is recorded");
 		}
 	}
 

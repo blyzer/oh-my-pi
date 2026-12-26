@@ -187,13 +187,15 @@ pub enum CacheControlKind {
 }
 
 /// Cache-control retention accepted by Anthropic prompt cache markers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
 pub enum CacheTtl {
 	/// Cache marker with short retention.
 	#[serde(rename = "5m")]
+	#[strum(serialize = "5m")]
 	FiveMinutes,
 	/// Cache marker with long retention.
 	#[serde(rename = "1h")]
+	#[strum(serialize = "1h")]
 	OneHour,
 }
 
@@ -212,11 +214,8 @@ pub struct CacheControl {
 
 impl CacheTtl {
 	/// The wire spelling.
-	const fn as_str(self) -> &'static str {
-		match self {
-			Self::FiveMinutes => "5m",
-			Self::OneHour => "1h",
-		}
+	fn as_str(self) -> &'static str {
+		self.into()
 	}
 
 	/// Maps canonical retention buckets to wire representation.

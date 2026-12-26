@@ -1015,19 +1015,25 @@ pub enum CacheLimit {
 ///
 /// A codec sends the literal when its route accepts it. Otherwise it sends the
 /// value for the literal's [class](Self::class) and records the substitution.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
 pub enum CacheTtlLiteral {
 	/// `5m`, a short TTL.
+	#[strum(serialize = "5m")]
 	FiveMinutes,
 	/// `30m`, a short TTL.
+	#[strum(serialize = "30m")]
 	ThirtyMinutes,
 	/// `in_memory`, a short TTL.
+	#[strum(serialize = "in_memory")]
 	InMemory,
 	/// `1h`, a long TTL.
+	#[strum(serialize = "1h")]
 	OneHour,
 	/// `12h`, a long TTL.
+	#[strum(serialize = "12h")]
 	TwelveHours,
 	/// `24h`, a long TTL.
+	#[strum(serialize = "24h")]
 	TwentyFourHours,
 }
 
@@ -1044,15 +1050,8 @@ impl CacheTtlLiteral {
 
 	/// The setting and wire spelling.
 	#[must_use]
-	pub const fn as_str(self) -> &'static str {
-		match self {
-			Self::FiveMinutes => "5m",
-			Self::ThirtyMinutes => "30m",
-			Self::InMemory => "in_memory",
-			Self::OneHour => "1h",
-			Self::TwelveHours => "12h",
-			Self::TwentyFourHours => "24h",
-		}
+	pub fn as_str(self) -> &'static str {
+		self.into()
 	}
 
 	/// Parses the exact setting spelling.

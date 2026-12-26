@@ -1463,6 +1463,29 @@ pub(crate) fn retention_ceiling_substitution(
 	})
 }
 
+/// The record for adapter-supplied retention the short ceiling blocked (ADR
+/// 0084 R5).
+///
+/// Adapter options carry a retention value outside [`ChatRequest`], so
+/// [`limit_prompt_cache`] cannot lower it. Under [`CacheLimit::Short`] a long
+/// TTL (`1h`, `12h`, `24h`) is not sent; `short` is the value the route uses
+/// in its place. `None` when the limit is not short or `retention` is not a
+/// long TTL: the codec then sends `retention` unchanged.
+pub(crate) fn adapter_retention_ceiling_substitution(
+	limited: &ChatRequest,
+	retention: &str,
+	short: &'static str,
+) -> Option<Adjustment> {
+	(limited.cache_limit == CacheLimit::Short
+		&& CacheTtlLiteral::parse(retention).map(CacheTtlLiteral::class)
+			== Some(CacheRetention::Long))
+	.then(|| Adjustment::Substituted {
+		feature: FeatureId::new_static("chat.prompt_cache"),
+		from:    Str::new(retention),
+		to:      Str::new_static(short),
+	})
+}
+
 /// Omission reason (ADR 0084 R8): explicit cache markers beyond the route's
 /// marker budget were removed.
 pub(crate) const CACHE_BUDGET_EXCEEDED: &str = "prompt_cache.budget_exceeded";
