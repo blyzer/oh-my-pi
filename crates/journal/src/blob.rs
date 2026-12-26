@@ -393,6 +393,12 @@ impl BlobStore {
 		Ok(store)
 	}
 
+	/// A store rooted at `root` for reading only: nothing is created, so a
+	/// missing blob reads as [`Error::NotFound`].
+	pub fn at(root: impl Into<PathBuf>) -> Self {
+		Self { root: root.into() }
+	}
+
 	/// Returns the filesystem root that owns this blob namespace.
 	pub fn root(&self) -> &Path {
 		&self.root

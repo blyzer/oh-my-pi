@@ -338,6 +338,21 @@ impl Session {
 		Self::restore(journal, entries, components, blobs)
 	}
 
+	/// Materializes the DOM of a journal without changing anything on disk:
+	/// no writer lock, no torn-tail truncation, no blob directories.
+	///
+	/// This is the path for reading a transcript someone else owns, including
+	/// one its writer still holds open.
+	pub fn read_dom(
+		path: impl AsRef<Path>,
+		components: ComponentRegistry,
+	) -> Result<Dom, SessionError> {
+		let (journal, entries) = Journal::open_read_only(path)?;
+		let root = journal.path().parent().unwrap_or_else(|| Path::new("."));
+		let blobs = BlobStore::at(root);
+		Ok(Self::restore(journal, entries, components, blobs)?.dom)
+	}
+
 	/// Opens a journal using the supplied store for every referenced blob,
 	/// including compaction summaries written before the process restarted.
 	///
