@@ -6686,6 +6686,157 @@ mod tests {
 		);
 	}
 
+	/// ADR 0084 S5: a real Responses encode reports whether a cache key was
+	/// sent. The driver journals that flag and never the key.
+	#[tokio::test]
+	async fn codec_key_sent_reaches_the_journal_without_the_key() {
+		use omp_ai::{
+			OperationCall,
+			body::BodySource,
+			codec::Codec,
+			receipt::{ExecutionReceipt, PromptCacheReport},
+		};
+
+		const SECRET: &str = "s5-secret-cache-key";
+
+		let report_for = |key: Option<&str>| -> PromptCacheReport {
+			let catalog = Catalog::embedded();
+			let spec = catalog
+				.model(ModelKey::from_ref(GPT5))
+				.expect("embedded gpt-5");
+			let route = spec
+				.routes
+				.iter()
+				.filter_map(|route| catalog.route(route))
+				.find(|route| route.codec.as_str() == "openai-responses")
+				.expect("gpt-5 Responses route")
+				.clone();
+			let wire_model = spec
+				.wire_ids
+				.iter()
+				.find(|(candidate, _)| candidate == &route.id)
+				.expect("gpt-5 wire id")
+				.1
+				.clone();
+			let target = WireTarget {
+				route: route.id.clone(),
+				codec: route.codec.clone(),
+				endpoint: route.endpoint.clone(),
+				wire_model,
+			};
+			let policy = catalog
+				.wire_policy(&spec.wire_policy)
+				.expect("gpt-5 wire policy");
+			let affinity = CallAffinity { prompt_cache: key.map(Str::new), ..CallAffinity::none() };
+			let request_id = RequestId::new("s5-codec-key");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy,
+				affinity: &affinity,
+				..EncodeContext::default()
+			};
+			let encoded = OpenAiResponsesCodec::new(OpenAiResponsesOptions::default())
+				.encode(&context, &OperationCall::Chat(Arc::new(isolated_request(Setting::Unset))))
+				.expect("Responses request encodes");
+			let BodySource::Bytes(body) = &encoded.body else {
+				panic!("Responses body must be bytes");
+			};
+			let body = std::str::from_utf8(body).expect("body is utf-8");
+			let report = encoded
+				.prompt_cache
+				.expect("Responses reports cache fields");
+			match key {
+				Some(secret) => {
+					assert!(
+						body.contains(secret),
+						"the codec must send the key this test checks is absent from the journal"
+					);
+					assert!(report.key_sent);
+				},
+				None => {
+					assert!(!body.contains(SECRET));
+					assert!(!report.key_sent);
+				},
+			}
+			report
+		};
+
+		let journal = |report: PromptCacheReport| async move {
+			let receipt =
+				ExecutionReceipt { prompt_cache: Some(report), ..ExecutionReceipt::default() };
+			let usage = omp_ai::Usage::default();
+			let script = FakeScript::chat(vec![
+				Ok(omp_ai::ChatEvent::Started(omp_ai::ResponseMeta {
+					request_id:          RequestId::from("s5-codec-key"),
+					provider:            omp_ai::ProviderId::from("scripted"),
+					route:               omp_ai::RouteId::from("scripted/test"),
+					model:               None,
+					provider_request_id: None,
+					created_at:          std::time::SystemTime::UNIX_EPOCH,
+				})),
+				Ok(omp_ai::ChatEvent::BlockStarted { index: 0, kind: omp_ai::BlockKind::Text }),
+				Ok(omp_ai::ChatEvent::TextDelta { index: 0, text: Str::new_static("pong") }),
+				Ok(omp_ai::ChatEvent::Completed(omp_ai::Completion {
+					reason: omp_ai::FinishReason::Stop,
+					blocks: 1,
+					usage,
+					receipt: receipt.clone().into(),
+				})),
+			])
+			.receipt(receipt);
+			let (mut routes, judge, _live) = isolated_fixture(script);
+			routes.client_mut().set_call_meta(judge);
+			let directory = tempfile::tempdir().expect("temporary directory");
+			let journal_path = directory.path().join("cache.oms");
+			let mut kernel = omp_agent::Kernel::new(
+				ScriptedRoutes(routes),
+				Arc::new(omp_tool::Registry::new()),
+				omp_agent::DispatchPolicy::new(
+					omp_journal::blob::BlobStore::open(directory.path().join("blobs"))
+						.expect("blob store opens"),
+				),
+				omp_agent::StaticPrompt(Str::new_static("test system")),
+			);
+			let mut session =
+				omp_session::Session::create(&journal_path, omp_session::ComponentRegistry::standard())
+					.expect("session creates");
+			kernel
+				.run_turn(
+					&mut session,
+					omp_agent::TurnInput {
+						text:        Str::new_static("ping"),
+						attachments: Vec::new(),
+					},
+					omp_agent::RunControl::default(),
+				)
+				.await
+				.expect("turn completes");
+			drop(session);
+			let text = std::fs::read_to_string(&journal_path).expect("journal reads");
+			let receipts: Vec<omp_journal::data::TurnReceipt> =
+				omp_journal::Journal::scan(&journal_path)
+					.expect("journal scans")
+					.iter()
+					.filter(|entry| entry.kind.name.as_str() == omp_journal::kind::TURN_RECEIPT)
+					.map(|entry| {
+						serde_json::from_str(entry.data.as_str()).expect("turn receipt decodes")
+					})
+					.collect();
+			let [journaled] = receipts.as_slice() else {
+				panic!("one turn receipt is journaled, got {receipts:?}");
+			};
+			(journaled.cache_key_sent, text)
+		};
+
+		let (sent, leaked) = journal(report_for(Some(SECRET))).await;
+		assert!(sent);
+		assert!(!leaked.contains(SECRET), "the journal must not store the cache key");
+		let (absent, _) = journal(report_for(None)).await;
+		assert!(!absent);
+	}
+
 	/// The reasoning an isolated call to `model` carries after the seam, with
 	/// ai_thinking set to `thinking`.
 	fn isolated_reasoning_for(
