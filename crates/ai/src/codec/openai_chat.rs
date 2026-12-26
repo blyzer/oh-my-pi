@@ -593,7 +593,20 @@ impl OpenAiChatCodec {
 		};
 		let cache_requested = !cache_off && !matches!(&request.cache_retention, Setting::Unset);
 		if cache_requested && prompt_cache_key.is_none() && prompt_cache_options.is_none() {
-			return Err(capability_error());
+			// ADR 0084 R10 row 10: without an adapter cache option this route has
+			// no cache field. Preferred retention beyond the request is sent
+			// uncached and recorded; a requirement is still a capability error.
+			if !matches!(
+				&request.cache_retention,
+				Setting::Prefer(
+					crate::call::CacheRetention::Session
+						| crate::call::CacheRetention::Short
+						| crate::call::CacheRetention::Long
+				)
+			) {
+				return Err(capability_error());
+			}
+			adjustments.push(super::cache_omission(super::CACHE_MODEL_NOT_ELIGIBLE));
 		}
 		Ok((
 			WireRequest {
@@ -4968,9 +4981,9 @@ mod tests {
 	#[test]
 	fn chat_cache_off_without_adapter_options_sends() {
 		let codec = OpenAiChatCodec::new(OpenAiChatProfile::default(), None);
-		let mut preferred = request(Arc::from([text_message("hello")]));
-		preferred.cache_retention = Setting::Prefer(crate::call::CacheRetention::Short);
-		assert!(codec.encode_chat("gpt", &preferred).is_err(), "no Off limit: capability error");
+		let mut required = request(Arc::from([text_message("hello")]));
+		required.cache_retention = Setting::Require(crate::call::CacheRetention::Short);
+		assert!(codec.encode_chat("gpt", &required).is_err(), "no Off limit: capability error");
 		for retention in [Setting::Unset, Setting::Prefer(crate::call::CacheRetention::Short)] {
 			let mut off = request(Arc::from([text_message("hello")]));
 			off.cache_retention = retention;
@@ -5017,6 +5030,70 @@ mod tests {
 		let wire = encode_embedded(&policy::WirePolicy::baseline(), None, off, &affinity, adapter());
 		assert!(wire.get("prompt_cache_key").is_none());
 		assert!(wire.get("prompt_cache_options").is_none());
+	}
+
+	/// ADR 0084 R10 row 10: preferred short, session or long retention on a
+	/// route without an adapter cache option is sent with no cache field,
+	/// byte-identical to unset retention, and recorded as one omission, where it
+	/// used to be a capability error. `Require` still errors, and so does
+	/// request-only retention. With an adapter option nothing is omitted.
+	#[test]
+	fn chat_prefer_retention_without_adapter_option_is_recorded() {
+		use crate::{
+			call::CacheRetention,
+			receipt::{Adjustment, FeatureId, ReasonId},
+		};
+
+		let chat = |retention: Setting<CacheRetention>| {
+			let mut chat = request(Arc::from([text_message("hello")]));
+			chat.cache_retention = retention;
+			chat
+		};
+		let codec = OpenAiChatCodec::new(OpenAiChatProfile::default(), None);
+		let (unset, records) = codec
+			.encode_chat_adjusted("gpt", &chat(Setting::Unset))
+			.expect("unset retention encodes");
+		assert!(records.is_empty());
+		for retention in [CacheRetention::Short, CacheRetention::Session, CacheRetention::Long] {
+			let (body, records) = codec
+				.encode_chat_adjusted("gpt", &chat(Setting::Prefer(retention)))
+				.expect("preferred retention is sent");
+			assert_eq!(body, unset, "{retention:?} sends no cache field");
+			assert_eq!(
+				records,
+				[Adjustment::Dropped {
+					feature: FeatureId::new_static("chat.prompt_cache"),
+					reason:  ReasonId::new_static("prompt_cache.model_not_eligible"),
+				}],
+				"{retention:?}"
+			);
+			assert!(
+				codec
+					.encode_chat_adjusted("gpt", &chat(Setting::Require(retention)))
+					.is_err(),
+				"required {retention:?} is still a capability error"
+			);
+		}
+		assert!(
+			codec
+				.encode_chat_adjusted("gpt", &chat(Setting::Prefer(CacheRetention::Request)))
+				.is_err(),
+			"request-only retention keeps its capability error"
+		);
+
+		let adapted = OpenAiChatCodec::new(
+			OpenAiChatProfile::default(),
+			Some(OpenAiChatAdapterOptions::OpenAi(OpenAiOptions {
+				prompt_cache_retention: Some(omp_core::sf!("24h")),
+				..OpenAiOptions::default()
+			})),
+		);
+		let (body, records) = adapted
+			.encode_chat_adjusted("gpt", &chat(Setting::Prefer(CacheRetention::Long)))
+			.expect("adapter retention is sent");
+		let body: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
+		assert_eq!(body["prompt_cache_options"], serde_json::json!({"retention": "24h"}));
+		assert!(records.is_empty());
 	}
 
 	#[test]

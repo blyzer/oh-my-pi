@@ -34,7 +34,7 @@ use crate::{
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
 	id::ToolCallId,
-	receipt::{ExecutionReceipt, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, ExecutionReceipt, ReasonId, Usage, UsageSource},
 	transport::{EventStreamMessage, Frame, FramingProtocol},
 };
 
@@ -146,7 +146,7 @@ impl Codec for BedrockConverseCodec {
 	) -> Result<EncodedRequest, Error> {
 		match operation {
 			OperationCall::Chat(request) => {
-				let body = encode_converse_request(request, context, &self.options)?;
+				let (body, adjustments) = encode_converse_request(request, context, &self.options)?;
 				let target = context.target.ok_or_else(|| {
 					encoding_error(ErrorKind::ProviderContractMismatch, "bedrock.target.missing")
 				})?;
@@ -184,7 +184,8 @@ impl Codec for BedrockConverseCodec {
 						frame:        self.options.max_frame_bytes,
 						response:     self.options.max_response_bytes,
 					},
-				))
+				)
+				.with_adjustments(adjustments))
 			},
 			OperationCall::DiscoverModels(request) => {
 				if request.cursor.is_some() {
@@ -493,12 +494,15 @@ struct ReasoningConfig {
 	effort: Str,
 }
 
+/// Encodes the Converse body and the prompt-cache records of its automatic
+/// cache points (ADR 0084 R5, R8).
 fn encode_converse_request(
 	request: &ChatRequest,
 	context: &EncodeContext<'_>,
 	options: &BedrockOptions,
-) -> Result<Bytes, Error> {
+) -> Result<(Bytes, Vec<Adjustment>), Error> {
 	let limited = super::limit_prompt_cache(request, context.route)?;
+	let ceiling = super::retention_ceiling_substitution(request, &limited, "1h", "5m");
 	let request = &*limited;
 	if request.top_logprobs.is_some() {
 		return Err(encoding_error(ErrorKind::CapabilityMismatch, "bedrock.logprobs.unsupported"));
@@ -547,6 +551,7 @@ fn encode_converse_request(
 	let mut system = Vec::new();
 	let mut history_has_tools = false;
 	let mut explicit_cache = false;
+	let mut adjustments = Vec::new();
 	let mut wire_tool_ids = BTreeMap::new();
 	for message in request.messages.iter() {
 		encode_message(
@@ -568,7 +573,7 @@ fn encode_converse_request(
 		let mut remaining = context.policy.cache.maximum_checkpoints.unwrap_or(0).min(2);
 		let long_retention = matches!(retention, CacheRetention::Long)
 			&& context.policy.cache.supports_long_retention == Some(true);
-		if remaining > 0
+		let user_point = if remaining > 0
 			&& let Some(message) = messages.last_mut()
 			&& message.role == "user"
 		{
@@ -576,9 +581,25 @@ fn encode_converse_request(
 				.content
 				.push(WireContentBlock::CachePoint { cache_point: cache_point(long_retention) });
 			remaining -= 1;
-		}
-		if remaining > 0 && !system.is_empty() {
+			true
+		} else {
+			false
+		};
+		let system_point = remaining > 0 && !system.is_empty();
+		if system_point {
 			system.push(SystemBlock::CachePoint { cache_point: cache_point(long_retention) });
+		}
+		// One record for the automatic points that carry the default TTL in
+		// place of preferred long retention: the short ceiling lowered it, or
+		// the model does not support it.
+		if user_point || system_point {
+			if let Some(substituted) = ceiling {
+				adjustments.push(substituted);
+			} else if matches!(request.cache_retention, Setting::Prefer(CacheRetention::Long))
+				&& !long_retention
+			{
+				adjustments.push(super::cache_omission(super::CACHE_LONG_RETENTION_UNSUPPORTED));
+			}
 		}
 	}
 
@@ -658,7 +679,7 @@ fn encode_converse_request(
 		additional_model_response_field_paths,
 	};
 	serde_json::to_vec(&wire)
-		.map(Bytes::from)
+		.map(|body| (Bytes::from(body), adjustments))
 		.map_err(|_| encoding_error(ErrorKind::Protocol, "bedrock.request.serialization"))
 }
 
@@ -2503,6 +2524,28 @@ mod tests {
 		disable_prompt_caching: bool,
 		configure: impl FnOnce(&mut WirePolicy),
 	) -> Bytes {
+		encode_fixture_recorded(
+			request,
+			options,
+			mode,
+			interleaved,
+			prefix_binding,
+			disable_prompt_caching,
+			configure,
+		)
+		.0
+	}
+
+	/// The fixture body and the adjustments the codec recorded for it.
+	fn encode_fixture_recorded(
+		request: &ChatRequest,
+		options: &BedrockOptions,
+		mode: ThinkingMode,
+		interleaved: bool,
+		prefix_binding: bool,
+		disable_prompt_caching: bool,
+		configure: impl FnOnce(&mut WirePolicy),
+	) -> (Bytes, Vec<Adjustment>) {
 		let catalog = Catalog::embedded();
 		let fixture_model = if mode == ThinkingMode::AnthropicAdaptive {
 			"amazon-bedrock/eu.anthropic.claude-opus-4-7"
@@ -3078,6 +3121,90 @@ mod tests {
 			explicit_cache_policy,
 		);
 		assert_eq!(disabled, unset);
+	}
+
+	/// ADR 0084 R8 and R10 row 17: preferred long retention on a model without
+	/// long-retention support keeps the default cache points, byte-identical to
+	/// short retention, and is recorded as one `LongRetentionUnsupported`
+	/// omission. A model with support sends `1h` and records nothing. Under a
+	/// short ceiling (R5) the record is the ceiling's substitution instead.
+	#[test]
+	fn bedrock_prefer_long_unsupported_is_recorded() {
+		use crate::receipt::FeatureId;
+
+		let options = BedrockOptions::default();
+		let encode =
+			|retention: Setting<CacheRetention>, supports: Option<bool>, limit: CacheLimit| {
+				let mut request = cacheable_bedrock_request(retention);
+				request.cache_limit = limit;
+				encode_fixture_recorded(
+					&request,
+					&options,
+					ThinkingMode::Budget,
+					false,
+					false,
+					false,
+					|policy| {
+						explicit_cache_policy(policy);
+						policy.cache.supports_long_retention = supports;
+					},
+				)
+			};
+		let feature = || FeatureId::new_static("chat.prompt_cache");
+		let default_point = serde_json::json!({"cachePoint":{"type":"default"}});
+
+		let (short, records) =
+			encode(Setting::Prefer(CacheRetention::Short), None, CacheLimit::Unlimited);
+		assert!(records.is_empty());
+		let short_body: Value = serde_json::from_slice(&short).expect("short cache request is JSON");
+		assert_eq!(short_body["messages"][0]["content"][1], default_point);
+		assert_eq!(short_body["system"][1], default_point);
+
+		for supports in [None, Some(false)] {
+			let (body, records) =
+				encode(Setting::Prefer(CacheRetention::Long), supports, CacheLimit::Unlimited);
+			assert_eq!(body, short, "{supports:?}");
+			assert_eq!(
+				records,
+				[Adjustment::Dropped {
+					feature: feature(),
+					reason:  ReasonId::new_static("prompt_cache.long_retention_unsupported"),
+				}],
+				"{supports:?}"
+			);
+			let (body, records) =
+				encode(Setting::Prefer(CacheRetention::Short), supports, CacheLimit::Unlimited);
+			assert_eq!(body, short);
+			assert!(records.is_empty(), "short retention omits nothing");
+			let (off, records) =
+				encode(Setting::Prefer(CacheRetention::Long), supports, CacheLimit::Off);
+			assert!(!String::from_utf8_lossy(&off).contains("cachePoint"));
+			assert!(records.is_empty(), "Off was asked for, so nothing is recorded");
+		}
+
+		let (supported, records) =
+			encode(Setting::Prefer(CacheRetention::Long), Some(true), CacheLimit::Unlimited);
+		let supported: Value =
+			serde_json::from_slice(&supported).expect("long cache request is JSON");
+		let long_point = serde_json::json!({"cachePoint":{"type":"default","ttl":"1h"}});
+		assert_eq!(supported["messages"][0]["content"][1], long_point);
+		assert_eq!(supported["system"][1], long_point);
+		assert!(records.is_empty());
+
+		for supports in [Some(true), Some(false)] {
+			let (body, records) =
+				encode(Setting::Prefer(CacheRetention::Long), supports, CacheLimit::Short);
+			assert_eq!(body, short, "{supports:?}");
+			assert_eq!(
+				records,
+				[Adjustment::Substituted {
+					feature: feature(),
+					from:    sf!("1h"),
+					to:      sf!("5m"),
+				}],
+				"{supports:?}"
+			);
+		}
 	}
 
 	#[test]

@@ -412,6 +412,9 @@ pub struct CacheScopeSettings {
 	/// routing takes it from the request's
 	/// [`CacheScope`](crate::call::CacheScope).
 	pub session: CacheRetentionSessionSetting,
+	/// Retention ceilings keyed by `*`, `provider/*` or `provider/model-id`
+	/// (ADR 0084 R5). Only the pass after routing reads them.
+	pub ceiling: BTreeMap<Str, CacheLimit>,
 }
 
 impl CacheScopeSettings {
@@ -425,7 +428,27 @@ impl CacheScopeSettings {
 				.filter_map(|(key, value)| Some((key, CacheScopedValue::parse(&value)?)))
 				.collect(),
 			session: AI_CACHE_RETENTION_SESSION.get(ctx),
+			ceiling: try_deserialize_table::<BTreeMap<Str, Str>>(AI_CACHE_RETENTION_CEILING.get(ctx))
+				.unwrap_or_default()
+				.into_iter()
+				.filter_map(|(key, value)| Some((key, parse_cache_ceiling(&value)?)))
+				.collect(),
 		}
+	}
+
+	/// The ceiling on `route`: the most restrictive of the `*` entry, the
+	/// route's `provider/*` entry and its exact model entry (ADR 0084 R5).
+	/// Without a route only `*` matches; without a matching entry nothing is
+	/// limited.
+	fn ceiling_for(&self, route: Option<CacheRoute<'_>>) -> CacheLimit {
+		let provider = route.map(|route| format!("{}/*", route.provider.as_str()));
+		let model = route.and_then(|route| route.model);
+		[Some("*"), provider.as_deref(), model.map(|model| model.as_str())]
+			.into_iter()
+			.flatten()
+			.filter_map(|key| self.ceiling.get(key).copied())
+			.min()
+			.unwrap_or(CacheLimit::Unlimited)
 	}
 
 	/// The model key's value, else the provider key's: an exact model key beats
@@ -749,7 +772,7 @@ impl InferenceSettings {
 		}
 	}
 
-	/// Resolves prompt-cache retention and limit (ADR 0084 R1, R2, R3).
+	/// Resolves prompt-cache retention and limit (ADR 0084 R1, R2, R3, R5).
 	///
 	/// Order, highest first: caller intent, the session value unless `inherit`,
 	/// the model key, the provider key, `ai_cache_retention`, then `auto`. The
@@ -757,16 +780,21 @@ impl InferenceSettings {
 	/// to the pass after routing; the model and provider keys come from this
 	/// snapshot. A
 	/// resolved `none` is a limit, not a retention request, so it adds no
-	/// routing requirement; it applies outside the `Unset` guard, so caller
-	/// intent cannot bypass it. A limit the caller set is never raised.
+	/// routing requirement.
+	///
+	/// The limit is the lower of that off switch and the route's ceiling (ADR
+	/// 0084 R5), which only the pass after routing reads, from this snapshot.
+	/// It applies outside the `Unset` guard, so caller intent cannot bypass it,
+	/// and it leaves the retention value alone: the codec enforces the limit
+	/// and records what it changed. A limit the caller set is never raised.
 	fn apply_cache(&self, chat: &mut ChatRequest, codec: Option<&str>, pass: CachePass<'_>) {
-		let route = match pass {
+		let (route, ceiling) = match pass {
 			CachePass::BeforeRouting => {
 				chat.cache_scope.session = self.cache.session.value();
 				chat.cache_scope.global = Some(self.model.cache_retention);
-				None
+				(None, CacheLimit::Unlimited)
 			},
-			CachePass::AfterRouting(route) => route,
+			CachePass::AfterRouting(route) => (route, self.cache.ceiling_for(route)),
 		};
 		let global = chat
 			.cache_scope
@@ -778,15 +806,17 @@ impl InferenceSettings {
 			.map(|session| (CacheScopeLevel::Session, CacheScopedValue::Setting(session)))
 			.or_else(|| route.and_then(|route| self.cache.route_value(route)))
 			.unwrap_or((CacheScopeLevel::Global, CacheScopedValue::Setting(global)));
-		if chat.cache_scope.limited {
-			chat.cache_limit = CacheLimit::Unlimited;
-			chat.cache_scope.limited = false;
+		if let Some(caller) = chat.cache_scope.lowered_from.take() {
+			chat.cache_limit = caller;
 		}
-		if value == CacheScopedValue::Setting(CacheRetentionSetting::None)
-			&& chat.cache_limit != CacheLimit::Off
-		{
-			chat.cache_limit = CacheLimit::Off;
-			chat.cache_scope.limited = true;
+		let limit = if value == CacheScopedValue::Setting(CacheRetentionSetting::None) {
+			CacheLimit::Off
+		} else {
+			ceiling
+		};
+		if limit < chat.cache_limit {
+			chat.cache_scope.lowered_from = Some(chat.cache_limit);
+			chat.cache_limit = limit;
 		}
 		if chat.cache_scope.source.is_none() && !matches!(chat.cache_retention, Setting::Unset) {
 			return;
@@ -922,6 +952,34 @@ fn validate_cache_retention_scoped(_: &Ctx, value: &Kv) -> Result<(), Str> {
 		invalid(
 			"cache retention keys must be provider/model-id or provider/*, and values auto, none, \
 			 short, long, 5m, 30m, in_memory, 1h, 12h or 24h",
+		)
+	}
+}
+
+/// Parses one `ai_cache_retention_ceiling` value (ADR 0084 R5): `none` is
+/// [`CacheLimit::Off`], `short` is [`CacheLimit::Short`], and `long`, the
+/// highest class, limits nothing.
+fn parse_cache_ceiling(value: &str) -> Option<CacheLimit> {
+	match value.parse().ok()? {
+		CacheRetentionSetting::None => Some(CacheLimit::Off),
+		CacheRetentionSetting::Short => Some(CacheLimit::Short),
+		CacheRetentionSetting::Long => Some(CacheLimit::Unlimited),
+		CacheRetentionSetting::Auto => None,
+	}
+}
+
+fn validate_cache_retention_ceiling(_: &Ctx, value: &Kv) -> Result<(), Str> {
+	let valid = try_deserialize_table::<BTreeMap<Str, Str>>(value.clone()).is_some_and(|table| {
+		table.iter().all(|(key, value)| {
+			(key.as_str() == "*" || is_cache_scope_key(key)) && parse_cache_ceiling(value).is_some()
+		})
+	});
+	if valid {
+		Ok(())
+	} else {
+		invalid(
+			"cache retention ceiling keys must be *, provider/* or provider/model-id, and values \
+			 none, short or long",
 		)
 	}
 }
@@ -1578,6 +1636,17 @@ omp_con::var! {
 			"ui.label": "Prompt Cache Retention per Provider or Model",
 		},
 	};
+	/// Upper bound on prompt-cache retention, as a JSON object keyed by "*" (every route), "provider/*" or "provider/model-id", e.g. {"*":"short","openai/*":"none"}. Values are none (no automatic cache field is sent), short (no long TTL: preferred long retention is sent as the short value and recorded, required long retention is rejected before sending) or long (no limit). The most restrictive matching entry wins, and no scope or caller intent can raise retention above it. Empty by default; never settable from project cfg. Applied after routing, so it never changes the route.
+	pub static AI_CACHE_RETENTION_CEILING = ai_cache_retention_ceiling: Kv {
+		default: serialize_table(&BTreeMap::<Str, Str>::new()),
+		validate: validate_cache_retention_ceiling,
+		flags: archive,
+		meta: {
+			"ui.tab": "providers",
+			"ui.group": "Protocol",
+			"ui.label": "Prompt Cache Retention Ceiling",
+		},
+	};
 	/// Prompt-cache retention for this session; inherit uses the model, provider or global value. Session-scoped: journaled with the session and restored on resume, never archived to config, and unreachable from project cfg.
 	pub static AI_CACHE_RETENTION_SESSION = ai_cache_retention_session: CacheRetentionSessionSetting {
 		default: CacheRetentionSessionSetting::Inherit,
@@ -1714,6 +1783,16 @@ mod tests {
 		session: CacheRetentionSessionSetting,
 		scoped: &[(&'static str, &'static str)],
 	) -> InferenceSettings {
+		cache_settings_under(&[], global, session, scoped)
+	}
+
+	/// [`cache_settings`] with these `ai_cache_retention_ceiling` entries.
+	fn cache_settings_under(
+		ceiling: &[(&'static str, &'static str)],
+		global: CacheRetentionSetting,
+		session: CacheRetentionSessionSetting,
+		scoped: &[(&'static str, &'static str)],
+	) -> InferenceSettings {
 		let ctx = Ctx::new();
 		omp_catalog::settings::AI_CACHE_RETENTION
 			.set(&ctx, global)
@@ -1724,14 +1803,28 @@ mod tests {
 		AI_CACHE_RETENTION_SCOPED
 			.set(&ctx, scoped_kv(scoped))
 			.expect("scoped values");
+		AI_CACHE_RETENTION_CEILING
+			.set(&ctx, scoped_kv(ceiling))
+			.expect("ceiling values");
 		InferenceSettings::from_con(&ctx)
 	}
 
 	/// Runs the pass before routing, then the pass after routing on an
+	/// Anthropic-codec route of the `anthropic` provider serving `model`.
+	fn routed_chat(settings: &InferenceSettings, chat: ChatRequest, model: &str) -> ChatRequest {
+		routed_chat_on(settings, chat, "anthropic", model)
+	}
+
+	/// Runs the pass before routing, then the pass after routing on an
 	/// Anthropic-codec route of `provider` serving `model`.
-	fn routed_chat(settings: &InferenceSettings, mut chat: ChatRequest, model: &str) -> ChatRequest {
+	fn routed_chat_on(
+		settings: &InferenceSettings,
+		mut chat: ChatRequest,
+		provider: &str,
+		model: &str,
+	) -> ChatRequest {
 		settings.apply_chat_request(&mut chat, omp_catalog::ProviderFamily::Other, None);
-		let provider = ProviderId::from("anthropic");
+		let provider = ProviderId::from(provider);
 		let model = ModelKey::from(model);
 		settings.apply_routed_chat_request(
 			&mut chat,
@@ -1860,6 +1953,10 @@ mod tests {
 		assert!(session.contains(omp_con::VarFlags::SESSION));
 		assert!(!session.contains(omp_con::VarFlags::ARCHIVE));
 		assert!(!session.contains(omp_con::VarFlags::PROJECT));
+		let ceiling = flags("ai_cache_retention_ceiling");
+		assert!(ceiling.contains(omp_con::VarFlags::ARCHIVE));
+		assert!(!ceiling.contains(omp_con::VarFlags::PROJECT));
+		assert!(!ceiling.contains(omp_con::VarFlags::SESSION));
 	}
 
 	/// ADR 0084 R1: an exact `provider/model-id` key beats `provider/*`.
@@ -1941,6 +2038,220 @@ mod tests {
 		let routed = routed_chat(&settings, chat, "anthropic/claude-cache");
 		assert!(matches!(routed.cache_retention, Setting::Prefer(CacheRetention::Long)));
 		assert_eq!(routed.cache_scope.source, Some(CacheScopeLevel::Model));
+	}
+
+	/// ADR 0084 R1: `*` is a valid key only in `ai_cache_retention_ceiling`,
+	/// next to `provider/*` and `provider/model-id`. Its values are `none`,
+	/// `short` and `long`; it is empty by default.
+	#[test]
+	fn cache_ceiling_key_accepts_bare_wildcard() {
+		let ctx = Ctx::new();
+		assert!(InferenceSettings::from_con(&ctx).cache.ceiling.is_empty());
+		AI_CACHE_RETENTION_CEILING
+			.set(
+				&ctx,
+				scoped_kv(&[
+					("*", "short"),
+					("anthropic/*", "none"),
+					("anthropic/claude-a", "long"),
+					("huggingface/deepseek-ai/DeepSeek-V4-Pro", "short"),
+				]),
+			)
+			.expect("the bare wildcard, provider and model keys are accepted");
+		assert_eq!(
+			InferenceSettings::from_con(&ctx).cache.ceiling,
+			BTreeMap::from([
+				(Str::new_static("*"), CacheLimit::Short),
+				(Str::new_static("anthropic/*"), CacheLimit::Off),
+				(Str::new_static("anthropic/claude-a"), CacheLimit::Unlimited),
+				(Str::new_static("huggingface/deepseek-ai/DeepSeek-V4-Pro"), CacheLimit::Short),
+			])
+		);
+		assert!(
+			AI_CACHE_RETENTION_SCOPED
+				.set(&ctx, scoped_kv(&[("*", "short")]))
+				.is_err(),
+			"the scoped variable still refuses the bare wildcard"
+		);
+		for key in
+			["default", "@plan", "**", "*/claude", "anthropic/", "/claude", "openrouter/google/*"]
+		{
+			assert!(
+				AI_CACHE_RETENTION_CEILING
+					.set(&ctx, scoped_kv(&[(key, "short")]))
+					.is_err(),
+				"key {key:?} is refused"
+			);
+		}
+		for value in ["auto", "inherit", "5m", "1h", "24h", "forever", ""] {
+			assert!(
+				AI_CACHE_RETENTION_CEILING
+					.set(&ctx, scoped_kv(&[("*", value)]))
+					.is_err(),
+				"value {value:?} is refused"
+			);
+		}
+	}
+
+	/// ADR 0084 R1 and R5: the ceiling binds values from the session and model
+	/// scopes. Settings lower `cache_limit` and keep the resolved retention, so
+	/// the codec can send the short value and record the substitution. Only the
+	/// pass after routing reads the ceiling.
+	#[test]
+	fn cache_ceiling_clamps_session_and_model_scopes() {
+		let short: &[(&'static str, &'static str)] = &[("*", "short")];
+		let session = cache_settings_under(
+			short,
+			CacheRetentionSetting::Short,
+			CacheRetentionSessionSetting::Long,
+			&[],
+		);
+		let mut before = empty_chat();
+		session.apply_chat_request(&mut before, omp_catalog::ProviderFamily::Other, None);
+		assert_eq!(before.cache_limit, CacheLimit::Unlimited, "the pass before routing reads none");
+		let clamped = routed_chat(&session, empty_chat(), "anthropic/claude-cache");
+		assert!(matches!(clamped.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(clamped.cache_scope.source, Some(CacheScopeLevel::Session));
+		assert_eq!(clamped.cache_limit, CacheLimit::Short);
+
+		let model = cache_settings_under(
+			short,
+			CacheRetentionSetting::Short,
+			CacheRetentionSessionSetting::Inherit,
+			&[("anthropic/claude-cache", "1h")],
+		);
+		let clamped = routed_chat(&model, empty_chat(), "anthropic/claude-cache");
+		assert!(matches!(clamped.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(clamped.cache_scope.source, Some(CacheScopeLevel::Model));
+		assert_eq!(clamped.cache_scope.ttl, Some(CacheTtlLiteral::OneHour));
+		assert_eq!(clamped.cache_limit, CacheLimit::Short);
+
+		let off = cache_settings_under(
+			&[("anthropic/claude-cache", "none")],
+			CacheRetentionSetting::Short,
+			CacheRetentionSessionSetting::Long,
+			&[("anthropic/claude-cache", "long")],
+		);
+		let stopped = routed_chat(&off, empty_chat(), "anthropic/claude-cache");
+		assert!(matches!(stopped.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(stopped.cache_limit, CacheLimit::Off);
+		let other = routed_chat(&off, empty_chat(), "anthropic/claude-other");
+		assert!(matches!(other.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(other.cache_limit, CacheLimit::Unlimited, "no entry matches this model");
+
+		let open = cache_settings(
+			CacheRetentionSetting::Short,
+			CacheRetentionSessionSetting::Long,
+			&[("anthropic/claude-cache", "long")],
+		);
+		let unbound = routed_chat(&open, empty_chat(), "anthropic/claude-cache");
+		assert_eq!(unbound.cache_limit, CacheLimit::Unlimited, "an empty ceiling enforces nothing");
+	}
+
+	/// ADR 0084 R5: of the `*`, `provider/*` and exact model entries that
+	/// match the route, the most restrictive wins; an exact key does not beat a
+	/// wildcard. The limit is the lower of the ceiling and the off switch.
+	#[test]
+	fn cache_ceiling_most_restrictive_entry_wins() {
+		let limit = |ceiling: &[(&'static str, &'static str)], provider: &str, model: &str| {
+			let settings = cache_settings_under(
+				ceiling,
+				CacheRetentionSetting::Long,
+				CacheRetentionSessionSetting::Inherit,
+				&[],
+			);
+			routed_chat_on(&settings, empty_chat(), provider, model).cache_limit
+		};
+		let exact_long: &[(&'static str, &'static str)] =
+			&[("*", "long"), ("anthropic/*", "short"), ("anthropic/claude-cache", "long")];
+		assert_eq!(limit(exact_long, "anthropic", "anthropic/claude-cache"), CacheLimit::Short);
+		assert_eq!(limit(exact_long, "openai", "openai/gpt-cache"), CacheLimit::Unlimited);
+		let wildcard_none: &[(&'static str, &'static str)] =
+			&[("*", "none"), ("anthropic/*", "short"), ("anthropic/claude-cache", "long")];
+		assert_eq!(limit(wildcard_none, "anthropic", "anthropic/claude-cache"), CacheLimit::Off);
+		let provider_none: &[(&'static str, &'static str)] =
+			&[("*", "short"), ("anthropic/*", "none")];
+		assert_eq!(limit(provider_none, "anthropic", "anthropic/claude-cache"), CacheLimit::Off);
+		assert_eq!(limit(provider_none, "openai", "openai/gpt-cache"), CacheLimit::Short);
+		let model_short: &[(&'static str, &'static str)] =
+			&[("*", "long"), ("anthropic/claude-cache", "short")];
+		assert_eq!(limit(model_short, "anthropic", "anthropic/claude-cache"), CacheLimit::Short);
+		assert_eq!(limit(model_short, "anthropic", "anthropic/claude-other"), CacheLimit::Unlimited);
+
+		let switched_off = cache_settings_under(
+			&[("*", "short")],
+			CacheRetentionSetting::None,
+			CacheRetentionSessionSetting::Inherit,
+			&[],
+		);
+		assert_eq!(
+			routed_chat(&switched_off, empty_chat(), "anthropic/claude-cache").cache_limit,
+			CacheLimit::Off,
+			"the off switch is lower than a short ceiling"
+		);
+	}
+
+	/// ADR 0084 R1 and R5: the limit is computed outside the `Unset` guard, so
+	/// explicit caller intent keeps its value and still gets the limit; the
+	/// codec then rejects or substitutes. A limit the caller set is never
+	/// raised, and a later pass restores it before computing the limit again.
+	#[test]
+	fn cache_limit_and_ceiling_apply_over_caller_intent() {
+		let short = cache_settings_under(
+			&[("*", "short")],
+			CacheRetentionSetting::Auto,
+			CacheRetentionSessionSetting::Inherit,
+			&[],
+		);
+		let mut required = empty_chat();
+		required.cache_retention = Setting::Require(CacheRetention::Long);
+		let required = routed_chat(&short, required, "anthropic/claude-cache");
+		assert!(matches!(required.cache_retention, Setting::Require(CacheRetention::Long)));
+		assert_eq!(required.cache_scope.source, None);
+		assert_eq!(required.cache_limit, CacheLimit::Short);
+		let mut preferred = empty_chat();
+		preferred.cache_retention = Setting::Prefer(CacheRetention::Long);
+		let preferred = routed_chat(&short, preferred, "anthropic/claude-cache");
+		assert!(matches!(preferred.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(preferred.cache_scope.source, None);
+		assert_eq!(preferred.cache_limit, CacheLimit::Short);
+
+		let none = cache_settings_under(
+			&[("anthropic/*", "none")],
+			CacheRetentionSetting::Long,
+			CacheRetentionSessionSetting::Inherit,
+			&[],
+		);
+		let mut required = empty_chat();
+		required.cache_retention = Setting::Require(CacheRetention::Short);
+		let required = routed_chat(&none, required, "anthropic/claude-cache");
+		assert!(matches!(required.cache_retention, Setting::Require(CacheRetention::Short)));
+		assert_eq!(required.cache_limit, CacheLimit::Off);
+
+		let mut caller_off = empty_chat();
+		caller_off.cache_limit = CacheLimit::Off;
+		let caller_off = routed_chat(&short, caller_off, "anthropic/claude-cache");
+		assert_eq!(caller_off.cache_limit, CacheLimit::Off, "a short ceiling never raises Off");
+		assert_eq!(caller_off.cache_scope.lowered_from, None);
+
+		// The global `none` lowers the caller's Short to Off before routing. The
+		// model key replaces `none` after routing, so the caller's Short returns
+		// and is not raised to Unlimited.
+		let restored = cache_settings_under(
+			&[("*", "long")],
+			CacheRetentionSetting::None,
+			CacheRetentionSessionSetting::Inherit,
+			&[("anthropic/claude-cache", "long")],
+		);
+		let mut caller_short = empty_chat();
+		caller_short.cache_limit = CacheLimit::Short;
+		let mut before = caller_short.clone();
+		restored.apply_chat_request(&mut before, omp_catalog::ProviderFamily::Other, None);
+		assert_eq!(before.cache_limit, CacheLimit::Off);
+		assert_eq!(before.cache_scope.lowered_from, Some(CacheLimit::Short));
+		let after = routed_chat(&restored, caller_short, "anthropic/claude-cache");
+		assert_eq!(after.cache_limit, CacheLimit::Short);
+		assert_eq!(after.cache_scope.lowered_from, None);
 	}
 
 	#[test]

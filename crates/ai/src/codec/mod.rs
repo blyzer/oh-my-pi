@@ -1373,8 +1373,16 @@ pub struct HandshakenResponse {
 ///
 /// Under [`CacheLimit::Off`] a caller [`Setting::Require`] of any retention
 /// beyond the request is rejected before sending. [`Setting::Prefer`] is
-/// accepted; codecs then send no automatic cache field. The request is copied
-/// only when the route lowers its limit.
+/// accepted; codecs then send no automatic cache field.
+///
+/// Under [`CacheLimit::Short`] a caller [`Setting::Require`] of long retention
+/// is rejected before sending. A [`Setting::Prefer`] of long retention, by
+/// class or by a long TTL literal, becomes a preference for short retention in
+/// the returned copy, so the codec sends its short value;
+/// [`retention_ceiling_substitution`] gives the record.
+///
+/// The request is copied only when the route lowers its limit or the ceiling
+/// lowers its retention.
 pub(crate) fn limit_prompt_cache<'r>(
 	request: &'r ChatRequest,
 	route: &RouteDef,
@@ -1384,22 +1392,82 @@ pub(crate) fn limit_prompt_cache<'r>(
 	} else {
 		request.cache_limit
 	};
-	if limit == CacheLimit::Off
-		&& matches!(
-			request.cache_retention,
-			Setting::Require(CacheRetention::Session | CacheRetention::Short | CacheRetention::Long)
-		) {
+	let refused = match (limit, &request.cache_retention) {
+		(
+			CacheLimit::Off,
+			Setting::Require(CacheRetention::Session | CacheRetention::Short | CacheRetention::Long),
+		) => Some("prompt_cache.off"),
+		(CacheLimit::Short, Setting::Require(CacheRetention::Long)) => {
+			Some("prompt_cache.retention_ceiling")
+		},
+		_ => None,
+	};
+	if let Some(reason) = refused {
 		return Err(Error::planning(
 			ErrorKind::CapabilityMismatch,
-			ErrorDetail::capability(sf!("chat.prompt_cache"), ReasonId(sf!("prompt_cache.off"))),
+			ErrorDetail::capability(sf!("chat.prompt_cache"), ReasonId::new_static(reason)),
 			ExecutionReceipt::default(),
 		));
 	}
-	Ok(if limit == request.cache_limit {
+	let lowered = limit == CacheLimit::Short
+		&& matches!(request.cache_retention, Setting::Prefer(CacheRetention::Long));
+	Ok(if limit == request.cache_limit && !lowered {
 		Cow::Borrowed(request)
 	} else {
-		Cow::Owned(ChatRequest { cache_limit: limit, ..request.clone() })
+		let mut limited = request.clone();
+		limited.cache_limit = limit;
+		if lowered {
+			limited.cache_retention = Setting::Prefer(CacheRetention::Short);
+			limited.cache_scope.ttl = None;
+		}
+		Cow::Owned(limited)
 	})
+}
+
+/// The record for preferred long retention the ceiling lowered to short (ADR
+/// 0084 R5).
+///
+/// `request` is the request as the caller passed it to the codec and `limited`
+/// the copy [`limit_prompt_cache`] returned for it. `long` is the value the
+/// route sends for long retention and `short` the value the codec sent in its
+/// place. A long TTL literal named by a provider or model key is the requested
+/// value in place of `long`. `None` when the ceiling lowered nothing.
+pub(crate) fn retention_ceiling_substitution(
+	request: &ChatRequest,
+	limited: &ChatRequest,
+	long: &'static str,
+	short: &'static str,
+) -> Option<Adjustment> {
+	(limited.cache_limit == CacheLimit::Short
+		&& matches!(request.cache_retention, Setting::Prefer(CacheRetention::Long)))
+	.then(|| Adjustment::Substituted {
+		feature: FeatureId::new_static("chat.prompt_cache"),
+		from:    Str::new_static(
+			request
+				.cache_scope
+				.ttl
+				.map_or(long, CacheTtlLiteral::as_str),
+		),
+		to:      Str::new_static(short),
+	})
+}
+
+/// Omission reason (ADR 0084 R8): explicit cache markers beyond the route's
+/// marker budget were removed.
+pub(crate) const CACHE_BUDGET_EXCEEDED: &str = "prompt_cache.budget_exceeded";
+/// Omission reason (ADR 0084 R8): the model does not support long retention,
+/// so preferred long retention was not sent.
+pub(crate) const CACHE_LONG_RETENTION_UNSUPPORTED: &str = "prompt_cache.long_retention_unsupported";
+/// Omission reason (ADR 0084 R8): the route has no cache field to carry the
+/// preferred retention, so no cache field was sent.
+pub(crate) const CACHE_MODEL_NOT_ELIGIBLE: &str = "prompt_cache.model_not_eligible";
+
+/// The record for a cache field the codec left out for `reason` (ADR 0084 R8).
+pub(crate) const fn cache_omission(reason: &'static str) -> Adjustment {
+	Adjustment::Dropped {
+		feature: FeatureId::new_static("chat.prompt_cache"),
+		reason:  ReasonId::new_static(reason),
+	}
 }
 
 /// The record for a TTL literal the route does not accept (ADR 0084 R3).

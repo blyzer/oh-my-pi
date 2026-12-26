@@ -4115,6 +4115,44 @@ pub(super) fn hosted_image_decoder(
 	})
 }
 
+/// The record for long retention the request asked for and did not get (ADR
+/// 0084 R5, R8), on a codec without adapter retention.
+///
+/// `request` is the caller's request, `limited` the copy
+/// [`limit_prompt_cache`](super::limit_prompt_cache) returned for it and
+/// `encoded` its encoding. Under a short ceiling, preferred long retention is
+/// sent as the omitted field and its `in_memory` default: a substitution.
+/// Otherwise long retention on a model without long-retention support is
+/// omitted: a `LongRetentionUnsupported` omission. Off sends no retention and
+/// records nothing, and a TTL literal [`OpenAiResponsesCodec::encode_chat`]
+/// recorded as substituted is not recorded a second time.
+fn long_retention_adjustment(
+	request: &ChatRequest,
+	limited: &ChatRequest,
+	encoded: &EncodedResponses,
+) -> Option<Adjustment> {
+	if limited.cache_limit == CacheLimit::Off {
+		return None;
+	}
+	if let Some(substituted) =
+		super::retention_ceiling_substitution(request, limited, "24h", "in_memory")
+	{
+		return Some(substituted);
+	}
+	let unsupported = matches!(
+		limited.cache_retention,
+		Setting::Require(crate::call::CacheRetention::Long)
+			| Setting::Prefer(crate::call::CacheRetention::Long)
+	) && encoded.request.prompt_cache_retention.is_none()
+		&& !encoded.adjustments.iter().any(|adjustment| {
+			matches!(
+				adjustment,
+				ResponsesAdjustment::Substituted { field, .. } if field == "prompt_cache_retention"
+			)
+		});
+	unsupported.then(|| super::cache_omission(super::CACHE_LONG_RETENTION_UNSUPPORTED))
+}
+
 fn canonical_responses_adjustments(
 	adjustments: &[ResponsesAdjustment],
 ) -> Result<Vec<Adjustment>, Error> {
@@ -4177,9 +4215,9 @@ impl Codec for OpenAiResponsesCodec {
 		let OperationCall::Chat(request) = operation else {
 			return Err(encoding_error("responses_operation_unsupported"));
 		};
-		let request = super::limit_prompt_cache(request, context.route)?;
+		let limited = super::limit_prompt_cache(request, context.route)?;
 		let encoded = self
-			.encode_chat(context, &request)
+			.encode_chat(context, &limited)
 			.map_err(|error| match error {
 				ResponsesEncodeError::MismatchedProviderProof => {
 					encoding_error("mismatched_responses_provider_proof")
@@ -4218,7 +4256,10 @@ impl Codec for OpenAiResponsesCodec {
 					encoding_error("mismatched_responses_server_state")
 				},
 			})?;
-		let adjustments = canonical_responses_adjustments(&encoded.adjustments)?;
+		let mut adjustments = canonical_responses_adjustments(&encoded.adjustments)?;
+		if self.options.prompt_cache_retention.is_none() {
+			adjustments.extend(long_retention_adjustment(request, &limited, &encoded));
+		}
 		let body = serde_json::to_vec(&encoded.request)
 			.map(Bytes::from)
 			.map_err(|_| encoding_error("responses_request_serialization"))?;
@@ -4592,6 +4633,119 @@ mod tests {
 		for literal in [CacheTtlLiteral::InMemory, CacheTtlLiteral::TwentyFourHours] {
 			let accepted = encode(Some(literal), literal.class(), CacheLimit::Unlimited);
 			assert!(accepted.adjustments.is_empty(), "{literal:?} is accepted");
+		}
+	}
+
+	/// ADR 0084 R10 row 9 and the owner answer on Responses `Long` retention:
+	/// long retention on a model without long-retention support is still
+	/// omitted, and is now recorded as one `LongRetentionUnsupported` omission
+	/// in the encoded request's adjustments. A model with support sends `24h`
+	/// and records nothing. Under a short ceiling (R5) preferred long retention
+	/// is omitted and recorded as the ceiling's substitution instead.
+	#[test]
+	fn responses_long_unsupported_is_recorded() {
+		use crate::{
+			body::BodySource,
+			call::{CacheRetention, CacheTtlLiteral},
+			receipt::{Adjustment, FeatureId, ReasonId},
+		};
+
+		// The sent `prompt_cache_retention` and the recorded adjustments.
+		let encode = |supports: Option<bool>, adapter: Option<Str>, request: ChatRequest| {
+			let catalog = Catalog::embedded();
+			let (model, route, target) = embedded_openai_responses_fixture(catalog);
+			let mut wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy")
+				.clone();
+			wire.cache.supports_long_retention = supports;
+			let request_id = RequestId::new("responses-long-retention");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: &wire,
+				..EncodeContext::default()
+			};
+			let encoded = OpenAiResponsesCodec::new(OpenAiResponsesOptions {
+				prompt_cache_retention: adapter,
+				..OpenAiResponsesOptions::default()
+			})
+			.encode(&context, &OperationCall::Chat(Arc::new(request)))
+			.expect("request encodes");
+			let BodySource::Bytes(body) = &encoded.body else {
+				panic!("Responses body must be bytes");
+			};
+			let body: serde_json::Value = serde_json::from_slice(body).expect("body is JSON");
+			let sent = body
+				.get("prompt_cache_retention")
+				.map(|value| value.as_str().expect("retention is a string").to_owned());
+			(sent, encoded.adjustments)
+		};
+		let request =
+			|retention: Setting<CacheRetention>, ttl: Option<CacheTtlLiteral>, limit: CacheLimit| {
+				let mut request = empty_chat_request();
+				request.cache_retention = retention;
+				request.cache_scope.ttl = ttl;
+				request.cache_limit = limit;
+				request
+			};
+		let feature = || FeatureId::new_static("chat.prompt_cache");
+		let unsupported = Adjustment::Dropped {
+			feature: feature(),
+			reason:  ReasonId::new_static("prompt_cache.long_retention_unsupported"),
+		};
+		let substituted = |from: &'static str| Adjustment::Substituted {
+			feature: feature(),
+			from:    Str::new_static(from),
+			to:      sf!("in_memory"),
+		};
+		let long = || Setting::Prefer(CacheRetention::Long);
+
+		for supports in [None, Some(false)] {
+			for retention in [long(), Setting::Require(CacheRetention::Long)] {
+				let (sent, records) =
+					encode(supports, None, request(retention, None, CacheLimit::Unlimited));
+				assert_eq!(sent, None, "{supports:?}");
+				assert_eq!(records, std::slice::from_ref(&unsupported), "{supports:?}");
+			}
+			let accepted_literal = Some(CacheTtlLiteral::TwentyFourHours);
+			let (sent, records) =
+				encode(supports, None, request(long(), accepted_literal, CacheLimit::Unlimited));
+			assert_eq!(sent, None);
+			assert_eq!(records, std::slice::from_ref(&unsupported));
+			// A literal outside the route's set keeps its one substitution record.
+			let (sent, records) = encode(
+				supports,
+				None,
+				request(long(), Some(CacheTtlLiteral::TwelveHours), CacheLimit::Unlimited),
+			);
+			assert_eq!(sent, None);
+			assert_eq!(records, [substituted("12h")]);
+
+			let short = Setting::Prefer(CacheRetention::Short);
+			let (sent, records) = encode(supports, None, request(short, None, CacheLimit::Unlimited));
+			assert_eq!(sent, None);
+			assert!(records.is_empty(), "short retention omits nothing");
+			let (sent, records) =
+				encode(supports, Some(sf!("24h")), request(long(), None, CacheLimit::Unlimited));
+			assert_eq!(sent.as_deref(), Some("24h"), "adapter retention replaces the class value");
+			assert!(records.is_empty());
+			let (sent, records) = encode(supports, None, request(long(), None, CacheLimit::Off));
+			assert_eq!(sent, None);
+			assert!(records.is_empty(), "Off was asked for, so nothing is recorded");
+		}
+
+		let (sent, records) = encode(Some(true), None, request(long(), None, CacheLimit::Unlimited));
+		assert_eq!(sent.as_deref(), Some("24h"));
+		assert!(records.is_empty());
+
+		for supports in [Some(true), Some(false)] {
+			for (ttl, from) in [(None, "24h"), (Some(CacheTtlLiteral::TwelveHours), "12h")] {
+				let (sent, records) = encode(supports, None, request(long(), ttl, CacheLimit::Short));
+				assert_eq!(sent, None, "{supports:?} {ttl:?}");
+				assert_eq!(records, [substituted(from)], "{supports:?} {ttl:?}");
+			}
 		}
 	}
 

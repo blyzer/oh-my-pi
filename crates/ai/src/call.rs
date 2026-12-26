@@ -994,11 +994,18 @@ pub enum CacheRetention {
 ///
 /// It is not a [`Setting`]: routing never reads it, so [`Self::Off`] adds no
 /// capability requirement.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+///
+/// Variants are ordered from the most restrictive to the least, so the lower of
+/// two limits is their minimum.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CacheLimit {
 	/// Send no automatic cache field. A caller requirement for retention beyond
 	/// the request is rejected before sending.
 	Off,
+	/// Send no long TTL (ADR 0084 R5). Preferred long retention is sent as the
+	/// route's short value and recorded; required long retention is rejected
+	/// before sending.
+	Short,
 	/// No limit.
 	#[default]
 	Unlimited,
@@ -1090,21 +1097,23 @@ pub enum CacheScopeLevel {
 pub struct CacheScope {
 	/// Scope a settings pass took `cache_retention` from; `None` when the value
 	/// is caller intent or no settings pass ran.
-	pub source:  Option<CacheScopeLevel>,
+	pub source:       Option<CacheScopeLevel>,
 	/// Session value read by the pass before routing; `None` for `inherit` or
 	/// when that pass did not run.
-	pub session: Option<omp_catalog::settings::CacheRetentionSetting>,
+	pub session:      Option<omp_catalog::settings::CacheRetentionSetting>,
 	/// Global value read by the pass before routing; `None` when that pass did
 	/// not run. The pass after routing prefers it to its snapshot's, so a global
 	/// change made after the stack was built still applies, as it did before
 	/// scopes existed.
-	pub global:  Option<omp_catalog::settings::CacheRetentionSetting>,
-	/// Whether a settings pass, not the caller, set `cache_limit` to
-	/// [`CacheLimit::Off`].
-	pub limited: bool,
+	pub global:       Option<omp_catalog::settings::CacheRetentionSetting>,
+	/// The `cache_limit` the request carried before a settings pass lowered
+	/// it; `None` when no settings pass lowered it. The next pass restores it
+	/// before it computes the limit again, so a limit the caller set is never
+	/// raised.
+	pub lowered_from: Option<CacheLimit>,
 	/// TTL literal named by the provider or model key `cache_retention` came
 	/// from.
-	pub ttl:     Option<CacheTtlLiteral>,
+	pub ttl:          Option<CacheTtlLiteral>,
 }
 
 /// Sampling controls whose absence preserves provider defaults.
