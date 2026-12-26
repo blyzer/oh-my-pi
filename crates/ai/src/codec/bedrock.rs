@@ -554,6 +554,7 @@ fn encode_converse_request(
 	let mut system = Vec::new();
 	let mut history_has_tools = false;
 	let mut explicit_cache = false;
+	let mut policy_disabled = 0usize;
 	let mut adjustments = Vec::new();
 	let mut wire_tool_ids = BTreeMap::new();
 	for message in request.messages.iter() {
@@ -565,8 +566,14 @@ fn encode_converse_request(
 			&mut history_has_tools,
 			&mut wire_tool_ids,
 			&mut explicit_cache,
+			request.cache_limit == CacheLimit::Off,
+			&mut policy_disabled,
 		)?;
 	}
+	adjustments.extend(std::iter::repeat_n(
+		super::cache_omission(super::CACHE_POLICY_DISABLED),
+		policy_disabled,
+	));
 	if !explicit_cache
 		&& request.cache_limit != CacheLimit::Off
 		&& let Some(retention) = setting_value(&request.cache_retention)
@@ -714,6 +721,8 @@ fn encode_message(
 	history_has_tools: &mut bool,
 	wire_tool_ids: &mut BTreeMap<Str, Str>,
 	explicit_cache: &mut bool,
+	cache_off: bool,
+	policy_disabled: &mut usize,
 ) -> Result<(), Error> {
 	if message.role == Role::System {
 		for part in message.content.iter() {
@@ -729,13 +738,17 @@ fn encode_message(
 					));
 				},
 				ContentPart::CachePoint(retention) => {
-					*explicit_cache = true;
-					system.push(SystemBlock::CachePoint {
-						cache_point: cache_point(
-							matches!(retention, CacheRetention::Long)
-								&& context.policy.cache.supports_long_retention == Some(true),
-						),
-					});
+					if cache_off {
+						*policy_disabled += 1;
+					} else {
+						*explicit_cache = true;
+						system.push(SystemBlock::CachePoint {
+							cache_point: cache_point(
+								matches!(retention, CacheRetention::Long)
+									&& context.policy.cache.supports_long_retention == Some(true),
+							),
+						});
+					}
 				},
 				ContentPart::Text { .. } => {},
 				_ => {
@@ -847,13 +860,17 @@ fn encode_message(
 				return Err(encoding_error(ErrorKind::InvalidRequest, "bedrock.tool_result.role"));
 			},
 			ContentPart::CachePoint(retention) => {
-				*explicit_cache = true;
-				content.push(WireContentBlock::CachePoint {
-					cache_point: cache_point(
-						matches!(retention, CacheRetention::Long)
-							&& context.policy.cache.supports_long_retention == Some(true),
-					),
-				});
+				if cache_off {
+					*policy_disabled += 1;
+				} else {
+					*explicit_cache = true;
+					content.push(WireContentBlock::CachePoint {
+						cache_point: cache_point(
+							matches!(retention, CacheRetention::Long)
+								&& context.policy.cache.supports_long_retention == Some(true),
+						),
+					});
+				}
 			},
 		}
 	}
@@ -3146,6 +3163,77 @@ mod tests {
 			explicit_cache_policy,
 		);
 		assert_eq!(disabled, unset);
+	}
+
+	/// ADR 0084 M3: Off, including the route flag, does not send an explicit
+	/// cache point. Each one records `prompt_cache.policy_disabled`.
+	#[test]
+	fn bedrock_off_strips_explicit_cache_points() {
+		use crate::receipt::FeatureId;
+
+		let options = BedrockOptions::default();
+		let marked = |limit: CacheLimit| {
+			let mut request = base_request(vec![
+				Message {
+					role:    Role::System,
+					content: vec![
+						ContentPart::Text { text: sf!("stable"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]
+					.into(),
+					name:    None,
+				},
+				Message {
+					role:    Role::User,
+					content: vec![
+						ContentPart::Text { text: sf!("turn"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]
+					.into(),
+					name:    None,
+				},
+			]);
+			request.cache_limit = limit;
+			request
+		};
+		let policy_disabled = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.policy_disabled"),
+		};
+		let (off_body, off_adjustments) = encode_fixture_recorded(
+			&marked(CacheLimit::Off),
+			&options,
+			ThinkingMode::Budget,
+			false,
+			false,
+			false,
+			|_| {},
+		);
+		assert!(!String::from_utf8_lossy(&off_body).contains("cachePoint"));
+		assert_eq!(off_adjustments, vec![policy_disabled.clone(); 2]);
+
+		let (flagged_body, flagged_adjustments) = encode_fixture_recorded(
+			&marked(CacheLimit::Unlimited),
+			&options,
+			ThinkingMode::Budget,
+			false,
+			false,
+			true,
+			|_| {},
+		);
+		assert!(!String::from_utf8_lossy(&flagged_body).contains("cachePoint"));
+		assert_eq!(flagged_adjustments, vec![policy_disabled; 2]);
+
+		let (short_body, _) = encode_fixture_recorded(
+			&marked(CacheLimit::Short),
+			&options,
+			ThinkingMode::Budget,
+			false,
+			false,
+			false,
+			|_| {},
+		);
+		assert!(String::from_utf8_lossy(&short_body).contains("cachePoint"));
 	}
 
 	/// ADR 0084 R8 and R10 row 17: preferred long retention on a model without

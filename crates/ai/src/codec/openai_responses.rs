@@ -2751,6 +2751,11 @@ impl OpenAiResponsesCodec {
 						});
 					},
 					ContentPart::CachePoint(retention) => {
+						if request.cache_limit == CacheLimit::Off
+							|| context.route.capability_limits.disable_prompt_caching
+						{
+							continue;
+						}
 						if context.policy.cache.supports_breakpoints == Some(true) {
 							let breakpoint = ResponsesPromptCacheBreakpoint { mode: sf!("explicit") };
 							if let Some(last) = content.last_mut() {
@@ -3179,8 +3184,8 @@ impl OpenAiResponsesCodec {
 			(verbosity.is_some() || format.is_some())
 				.then_some(ResponsesTextOptions { verbosity, format })
 		};
-		// ADR 0084 R2: under Off no automatic cache field is sent. Explicit
-		// breakpoints and their options keep today's behaviour.
+		// ADR 0084 R2 and M3: under Off no automatic cache field is sent, and
+		// explicit breakpoints and cache controls are omitted too.
 		let cache_off = request.cache_limit == CacheLimit::Off
 			|| context.route.capability_limits.disable_prompt_caching;
 		let prompt_cache_retention = if cache_off {
@@ -4277,6 +4282,18 @@ impl Codec for OpenAiResponsesCodec {
 				},
 			})?;
 		let mut adjustments = canonical_responses_adjustments(&encoded.adjustments)?;
+		if limited.cache_limit == CacheLimit::Off {
+			let markers = limited
+				.messages
+				.iter()
+				.flat_map(|message| message.content.iter())
+				.filter(|part| matches!(part, crate::call::ContentPart::CachePoint(_)))
+				.count();
+			adjustments.extend(std::iter::repeat_n(
+				super::cache_omission(super::CACHE_POLICY_DISABLED),
+				markers,
+			));
+		}
 		if self.options.prompt_cache_retention.is_none() {
 			adjustments.extend(long_retention_adjustment(request, &limited, &encoded));
 		} else if let Some(substituted) =
@@ -4612,6 +4629,80 @@ mod tests {
 		assert_eq!(off.request.prompt_cache_retention, None);
 		assert_eq!(off.request.prompt_cache_options, None);
 		assert_eq!(off.request.cache_control, None);
+	}
+
+	/// ADR 0084 M3: Off, including the route flag, does not send an explicit
+	/// breakpoint or cache control. Each marker records
+	/// `prompt_cache.policy_disabled` on the receipt.
+	#[test]
+	fn responses_off_strips_explicit_cache_points() {
+		use crate::{
+			body::BodySource,
+			call::CacheRetention,
+			codec::EncodedRequest,
+			receipt::{Adjustment, FeatureId, ReasonId},
+		};
+
+		let encode = |limit: CacheLimit, disable_prompt_caching: bool| {
+			let catalog = Catalog::embedded();
+			let (model, mut route, target) = embedded_openai_responses_fixture(catalog);
+			route.capability_limits.disable_prompt_caching = disable_prompt_caching;
+			let wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy");
+			let request_id = RequestId::new("responses-explicit-off");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: wire,
+				..EncodeContext::default()
+			};
+			let mut request = empty_chat_request();
+			request.cache_limit = limit;
+			request.messages = Arc::from([
+				Message {
+					role:    Role::User,
+					content: Arc::from([
+						ContentPart::Text { text: sf!("one"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]),
+					name:    None,
+				},
+				Message {
+					role:    Role::User,
+					content: Arc::from([
+						ContentPart::Text { text: sf!("two"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]),
+					name:    None,
+				},
+			]);
+			OpenAiResponsesCodec::default()
+				.encode(&context, &OperationCall::Chat(Arc::new(request)))
+				.expect("request encodes")
+		};
+		let policy_disabled = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.policy_disabled"),
+		};
+		let body_of = |encoded: &EncodedRequest| match &encoded.body {
+			BodySource::Bytes(body) => String::from_utf8(body.to_vec()).expect("utf-8 body"),
+			_ => panic!("Responses body must be bytes"),
+		};
+		let off = encode(CacheLimit::Off, false);
+		let off_body = body_of(&off);
+		assert!(!off_body.contains("cache_control"), "{off_body}");
+		assert!(!off_body.contains("prompt_cache_breakpoint"), "{off_body}");
+		assert_eq!(off.adjustments, vec![policy_disabled.clone(); 2]);
+
+		let flagged = encode(CacheLimit::Unlimited, true);
+		let flagged_body = body_of(&flagged);
+		assert!(!flagged_body.contains("cache_control"));
+		assert_eq!(flagged.adjustments, vec![policy_disabled; 2]);
+
+		let short = encode(CacheLimit::Short, false);
+		assert!(body_of(&short).contains("cache_control"));
 	}
 
 	/// ADR 0084 R3: Responses accepts the `in_memory` and `24h` literals. Any
