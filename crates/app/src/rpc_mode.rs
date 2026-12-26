@@ -1195,6 +1195,12 @@ fn rpc_state(
 	})
 }
 
+/// Projects a subagent journal named by an RPC client into its messages.
+fn subagent_messages(path: &Path) -> Result<Vec<Value>, omp_session::SessionError> {
+	let dom = Session::read_dom(path, omp_session::ComponentRegistry::standard())?;
+	Ok(rpc_messages(&dom))
+}
+
 fn rpc_subagents(jobs: &omp_agent::JobBoard) -> Vec<Value> {
 	let mut snapshots = jobs
 		.list()
@@ -2095,8 +2101,8 @@ where
 										let path = request.params.get("sessionFile").and_then(Value::as_str)
 											.map(PathBuf::from)
 											.unwrap_or_else(|| home.sessions_dir.join(format!("{}.oms", safe_session_name(selector))));
-										match Session::open(&path, omp_session::ComponentRegistry::standard()) {
-											Ok(child_session) => {
+										match subagent_messages(&path) {
+											Ok(messages) => {
 												let next_byte = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
 												RpcResponse::success(id, command.as_str(), json!({
 													"sessionFile": path,
@@ -2104,7 +2110,7 @@ where
 													"nextByte": next_byte,
 													"reset": false,
 													"entries": [],
-													"messages": rpc_messages(child_session.dom()),
+													"messages": messages,
 												})).into_diagnostic()?
 											},
 											Err(source) => RpcResponse::error(
@@ -3654,6 +3660,49 @@ mod tests {
 	use omp_core::Str;
 
 	use super::kernel_event_value;
+
+	/// Every file under `root`, so a test can assert a read created none.
+	fn listing(root: &std::path::Path) -> Vec<std::ffi::OsString> {
+		let mut names: Vec<_> = std::fs::read_dir(root)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name())
+			.collect();
+		names.sort();
+		names
+	}
+
+	#[test]
+	fn subagent_messages_leaves_a_client_named_file_untouched() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("notes.oms");
+		std::fs::write(&path, "not a journal\n").unwrap();
+
+		let _ = super::subagent_messages(&path);
+
+		assert_eq!(std::fs::read(&path).unwrap(), b"not a journal\n");
+		assert_eq!(listing(directory.path()), ["notes.oms"]);
+	}
+
+	#[test]
+	fn subagent_messages_reads_a_transcript_its_writer_still_holds() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("child.oms");
+		let mut writer =
+			omp_session::Session::create(&path, omp_session::ComponentRegistry::standard()).unwrap();
+		writer.begin_turn().unwrap();
+		writer.user("hello", Vec::new()).unwrap();
+		let mut file = std::fs::OpenOptions::new()
+			.append(true)
+			.open(&path)
+			.unwrap();
+		std::io::Write::write_all(&mut file, b"event: msg.user@1\n").unwrap();
+		let before = std::fs::read(&path).unwrap();
+
+		let messages = super::subagent_messages(&path).unwrap();
+
+		assert_eq!(messages.len(), 1);
+		assert_eq!(std::fs::read(&path).unwrap(), before);
+	}
 
 	#[tokio::test]
 	async fn startup_trust_precedes_composition_and_preserves_pipelined_input() {

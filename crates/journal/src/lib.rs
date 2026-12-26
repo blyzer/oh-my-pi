@@ -71,8 +71,9 @@ pub fn session_principal(journal: &Path) -> Str {
 pub struct Journal {
 	path:                 PathBuf,
 	file:                 File,
-	_lock:                WriterLock,
-	_namespace:           JournalNamespaceLock,
+	/// `None` only for [`Journal::open_read_only`].
+	_lock:                Option<WriterLock>,
+	_namespace:           Option<JournalNamespaceLock>,
 	generator:            MonotonicUlid,
 	ids:                  FastHashSet<EntryId>,
 	entry_count:          usize,
@@ -119,8 +120,8 @@ impl Journal {
 		Ok(Self {
 			path,
 			file,
-			_lock: lock,
-			_namespace: namespace,
+			_lock: Some(lock),
+			_namespace: Some(namespace),
 			generator: MonotonicUlid::default(),
 			ids: FastHashSet::default(),
 			entry_count: 0,
@@ -177,9 +178,42 @@ impl Journal {
 			Self {
 				path,
 				file,
-				_lock: lock,
-				_namespace: namespace,
+				_lock: Some(lock),
+				_namespace: Some(namespace),
 				generator: MonotonicUlid::seeded(floor),
+				ids,
+				entry_count: entries.len(),
+				recovered_tail_bytes: torn_len,
+				vocabulary,
+			},
+			entries,
+		))
+	}
+
+	/// Opens an existing journal without changing anything on disk: no lock
+	/// sidecar, no truncation of a torn tail, and a file handle that refuses
+	/// [`Self::append`].
+	///
+	/// # Errors
+	///
+	/// As [`Self::scan`].
+	pub fn open_read_only(path: impl AsRef<Path>) -> Result<(Self, Vec<Entry>), JournalError> {
+		let path = path.as_ref().to_path_buf();
+		let vocabulary = Vocabulary::builtin();
+		let file = File::open(&path)?;
+		let Decoded { entries, torn_len, .. } =
+			decode_committed(BufReader::with_capacity(READ_BUFFER, File::open(&path)?), &vocabulary)?;
+		let mut ids = FastHashSet::default();
+		for entry in &entries {
+			ids.insert(entry.id);
+		}
+		Ok((
+			Self {
+				path,
+				file,
+				_lock: None,
+				_namespace: None,
+				generator: MonotonicUlid::seeded(None),
 				ids,
 				entry_count: entries.len(),
 				recovered_tail_bytes: torn_len,
@@ -554,8 +588,8 @@ impl JournalNamespaceLock {
 
 /// Locks retained across an atomic journal inode replacement.
 pub(crate) struct ReplaceLock {
-	_writer:    WriterLock,
-	_namespace: JournalNamespaceLock,
+	_writer:    Option<WriterLock>,
+	_namespace: Option<JournalNamespaceLock>,
 }
 
 impl WriterLock {
