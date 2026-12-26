@@ -480,6 +480,9 @@ impl ExecutionContext {
 				destination.adjustments.push(adjustment.clone());
 			}
 		}
+		if source.prompt_cache.is_some() {
+			destination.prompt_cache = source.prompt_cache;
+		}
 		for recovery in &source.recoveries {
 			if !destination.recoveries.contains(recovery) {
 				destination.recoveries.push(recovery.clone());

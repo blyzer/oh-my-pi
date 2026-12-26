@@ -82,22 +82,23 @@ pub(crate) fn workflow_creation_request(
 		.map(Bytes::from)
 		.map_err(|_| protocol_error(ErrorPhase::Encoding, "gitlab.workflow.create_serialization"))?;
 	Ok(EncodedRequest {
-		operation:   omp_catalog::OperationKind::Auth,
-		method:      RequestMethod::Post,
-		uri:         Str::new(&endpoint),
-		headers:     Box::new([
+		operation:    omp_catalog::OperationKind::Auth,
+		method:       RequestMethod::Post,
+		uri:          Str::new(&endpoint),
+		headers:      Box::new([
 			RequestHeader { name: sf!("accept"), value: sf!("application/json") },
 			RequestHeader { name: sf!("content-type"), value: sf!("application/json") },
 		]),
-		body:        BodySource::Bytes(body),
-		framing:     FramingProtocol::Raw,
-		bounds:      SizeBounds {
+		body:         BodySource::Bytes(body),
+		framing:      FramingProtocol::Raw,
+		bounds:       SizeBounds {
 			request_body: 1024 * 1024,
 			frame:        1024 * 1024,
 			response:     1024 * 1024,
 		},
-		sealed_body: None,
-		adjustments: Vec::new(),
+		sealed_body:  None,
+		adjustments:  Vec::new(),
+		prompt_cache: None,
 	})
 }
 
@@ -372,22 +373,23 @@ impl GitLabDirectRoute {
 			.map(Bytes::from)
 			.map_err(|_| protocol_error(ErrorPhase::Encoding, "gitlab.direct_access.request"))?;
 		Ok(EncodedRequest {
-			operation:   omp_catalog::OperationKind::Auth,
-			method:      RequestMethod::Post,
-			uri:         self.exchange_endpoint.clone(),
-			headers:     Box::new([RequestHeader {
+			operation:    omp_catalog::OperationKind::Auth,
+			method:       RequestMethod::Post,
+			uri:          self.exchange_endpoint.clone(),
+			headers:      Box::new([RequestHeader {
 				name:  sf!("content-type"),
 				value: sf!("application/json"),
 			}]),
-			body:        BodySource::Bytes(body),
-			framing:     FramingProtocol::Raw,
-			bounds:      SizeBounds {
+			body:         BodySource::Bytes(body),
+			framing:      FramingProtocol::Raw,
+			bounds:       SizeBounds {
 				request_body: 1024 * 1024,
 				frame:        1024 * 1024,
 				response:     1024 * 1024,
 			},
-			sealed_body: None,
-			adjustments: Vec::new(),
+			sealed_body:  None,
+			adjustments:  Vec::new(),
+			prompt_cache: None,
 		})
 	}
 }
@@ -651,6 +653,7 @@ impl Codec for GitLabWorkflowCodec {
 					},
 					sealed_body: None,
 					adjustments: Vec::new(),
+					prompt_cache: None,
 				})
 			},
 			OperationCall::DiscoverModels(request) => {
@@ -659,22 +662,23 @@ impl Codec for GitLabWorkflowCodec {
 				}
 				let namespace = gitlab_root_namespace(context)?;
 				Ok(EncodedRequest {
-					operation:   omp_catalog::OperationKind::DiscoverModels,
-					method:      RequestMethod::Post,
-					uri:         endpoint(&context.route.endpoint.base_url, "/api/graphql"),
-					headers:     Box::new([
+					operation:    omp_catalog::OperationKind::DiscoverModels,
+					method:       RequestMethod::Post,
+					uri:          endpoint(&context.route.endpoint.base_url, "/api/graphql"),
+					headers:      Box::new([
 						RequestHeader { name: sf!("accept"), value: sf!("application/json") },
 						RequestHeader { name: sf!("content-type"), value: sf!("application/json") },
 					]),
-					body:        BodySource::Bytes(encode_discovery_request(namespace)?),
-					framing:     FramingProtocol::Raw,
-					bounds:      SizeBounds {
+					body:         BodySource::Bytes(encode_discovery_request(namespace)?),
+					framing:      FramingProtocol::Raw,
+					bounds:       SizeBounds {
 						request_body: 1024 * 1024,
 						frame:        16 * 1024 * 1024,
 						response:     16 * 1024 * 1024,
 					},
-					sealed_body: None,
-					adjustments: Vec::new(),
+					sealed_body:  None,
+					adjustments:  Vec::new(),
+					prompt_cache: None,
 				})
 			},
 			_ => Err(capability_error("gitlab.workflow.operation_unsupported")),

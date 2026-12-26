@@ -699,6 +699,38 @@ pub struct InferenceRecovery {
 	pub steps:       u32,
 }
 
+/// Whether the codec sent any prompt-cache field with a request (ADR 0084 R7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheState {
+	/// The request carried at least one cache field.
+	On,
+	/// The request carried no cache field.
+	Off,
+}
+
+/// Which prompt-cache counts the serving route's decoder reports (ADR 0084
+/// R7).
+///
+/// A receipt stores plain counts, so a count the provider did not report
+/// reads as 0. The reader names what the route reports; the receipt cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheCounts {
+	/// The decoder reads a cache-read count.
+	pub read:  bool,
+	/// The decoder reads a cache-write count.
+	pub write: bool,
+}
+
+/// Cache-read share of one request's prompt, as an exact fraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheRatio {
+	/// Prompt tokens read from the cache.
+	pub read:   u64,
+	/// Prompt tokens in total: input, cache reads and reported cache writes.
+	pub prompt: u64,
+}
+
 /// `turn.receipt@1` payload.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnReceipt {
@@ -715,6 +747,21 @@ pub struct TurnReceipt {
 	/// Prompt-cache tokens written.
 	#[serde(default, skip_serializing_if = "is_zero")]
 	pub cache_write:                 u64,
+	/// Subset of `cache_write` written with one-hour retention.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub cache_write_1h:              u64,
+	/// Whether the codec sent any prompt-cache field with the request; the
+	/// codec is the source. `None` in journals written before the field
+	/// existed and when no codec reported.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_state:                 Option<CacheState>,
+	/// Whether the request carried a prompt-cache key. Never the key value.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub cache_key_sent:              bool,
+	/// Reason ids of the prompt-cache fields the codec left out, copied from
+	/// the execution receipt's adjustments in their order.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub cache_omissions:             Vec<Str>,
 	/// Milliseconds from request start to the first streamed token, measured
 	/// on the kernel's clock.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -748,12 +795,62 @@ impl TurnReceipt {
 			cost_nano_usd,
 			cache_read: 0,
 			cache_write: 0,
+			cache_write_1h: 0,
+			cache_state: None,
+			cache_key_sent: false,
+			cache_omissions: Vec::new(),
 			ttft_ms: None,
 			duration_ms: None,
 			premium_requests_millionths: 0,
 			identity: None,
 			recoveries: Vec::new(),
 		}
+	}
+
+	/// Whether the request read from the prompt cache (ADR 0084 R7). Hit and
+	/// miss are computed when read and never stored, so no second counter can
+	/// disagree with `cache_read`.
+	#[must_use]
+	pub const fn cache_hit(&self) -> bool {
+		self.cache_read > 0
+	}
+
+	/// Whether the request missed the prompt cache: the codec sent a cache
+	/// field and nothing was read. `None` is unknown: either the route's
+	/// decoder reads no cache-read count, so a stored 0 says nothing, or no
+	/// codec reported whether a cache field was sent.
+	#[must_use]
+	pub const fn cache_miss(&self, counts: CacheCounts) -> Option<bool> {
+		if self.cache_hit() {
+			return Some(false);
+		}
+		if !counts.read {
+			return None;
+		}
+		match self.cache_state {
+			Some(CacheState::On) => Some(true),
+			Some(CacheState::Off) => Some(false),
+			None => None,
+		}
+	}
+
+	/// Cache-read share of the prompt: `cache_read / (input + cache_read +
+	/// cache_write)`. A write count the route does not report is left out of
+	/// the prompt, not counted as 0. `None` without a cache-read count or
+	/// with an empty prompt.
+	#[must_use]
+	pub const fn cache_ratio(&self, counts: CacheCounts) -> Option<CacheRatio> {
+		if !counts.read {
+			return None;
+		}
+		let mut prompt = self.tokens_in.saturating_add(self.cache_read);
+		if counts.write {
+			prompt = prompt.saturating_add(self.cache_write);
+		}
+		if prompt == 0 {
+			return None;
+		}
+		Some(CacheRatio { read: self.cache_read, prompt })
 	}
 }
 
@@ -1012,6 +1109,162 @@ mod tests {
 			r#""identity":{"role":"advisor","provider":"anthropic","model":"claude-sonnet-4-5"}"#
 		));
 		assert_eq!(serde_json::from_str::<TurnReceipt>(&json).expect("round trip"), advisor);
+	}
+
+	/// ADR 0084 R7: the cache fields are additive. A receipt written before
+	/// them reads their defaults and is written back unchanged, and a receipt
+	/// carrying them round-trips, omission order and multiplicity included.
+	#[test]
+	fn turn_receipt_cache_fields_round_trip_and_default() {
+		let legacy_json = r#"{"tokens_in":1,"tokens_out":2,"cost_nano_usd":3}"#;
+		let legacy: TurnReceipt = serde_json::from_str(legacy_json).expect("legacy receipt");
+		assert_eq!(legacy.cache_write_1h, 0);
+		assert_eq!(legacy.cache_state, None);
+		assert!(!legacy.cache_key_sent);
+		assert!(legacy.cache_omissions.is_empty());
+		assert_eq!(legacy, TurnReceipt::tokens(1, 2, 3));
+		assert_eq!(serde_json::to_string(&legacy).expect("legacy receipt serializes"), legacy_json);
+
+		let receipt = TurnReceipt {
+			cache_write: 900,
+			cache_write_1h: 400,
+			cache_state: Some(CacheState::On),
+			cache_key_sent: true,
+			cache_omissions: vec![
+				Str::new_static("prompt_cache.budget_exceeded"),
+				Str::new_static("prompt_cache.budget_exceeded"),
+				Str::new_static("prompt_cache.long_retention_unsupported"),
+			],
+			..TurnReceipt::tokens(1, 2, 3)
+		};
+		let json = serde_json::to_string(&receipt).expect("cache receipt serializes");
+		assert_eq!(
+			json,
+			r#"{"tokens_in":1,"tokens_out":2,"cost_nano_usd":3,"cache_write":900,"cache_write_1h":400,"cache_state":"on","cache_key_sent":true,"cache_omissions":["prompt_cache.budget_exceeded","prompt_cache.budget_exceeded","prompt_cache.long_retention_unsupported"]}"#
+		);
+		assert_eq!(serde_json::from_str::<TurnReceipt>(&json).expect("round trip"), receipt);
+
+		let off = TurnReceipt { cache_state: Some(CacheState::Off), ..TurnReceipt::tokens(1, 2, 3) };
+		let json = serde_json::to_string(&off).expect("off receipt serializes");
+		assert_eq!(json, r#"{"tokens_in":1,"tokens_out":2,"cost_nano_usd":3,"cache_state":"off"}"#);
+		assert_eq!(serde_json::from_str::<TurnReceipt>(&json).expect("round trip"), off);
+	}
+
+	/// ADR 0084 R7: a hit is `cache_read > 0`; a miss is a sent cache field
+	/// with nothing read. Neither is stored.
+	#[test]
+	fn cache_hit_and_miss_derive_from_receipt() {
+		let counts = CacheCounts { read: true, write: true };
+		let receipt = |cache_read: u64, cache_state: Option<CacheState>| TurnReceipt {
+			cache_read,
+			cache_state,
+			..TurnReceipt::tokens(100, 10, 0)
+		};
+
+		let hit = receipt(40, Some(CacheState::On));
+		assert!(hit.cache_hit());
+		assert_eq!(hit.cache_miss(counts), Some(false));
+
+		let miss = receipt(0, Some(CacheState::On));
+		assert!(!miss.cache_hit());
+		assert_eq!(miss.cache_miss(counts), Some(true));
+
+		// No cache field sent: nothing could be missed.
+		let off = receipt(0, Some(CacheState::Off));
+		assert!(!off.cache_hit());
+		assert_eq!(off.cache_miss(counts), Some(false));
+
+		// No codec reported whether a cache field was sent (a receipt written
+		// before the field, the gateway): a stored 0 is unknown, not a miss.
+		let unreported = receipt(0, None);
+		assert!(!unreported.cache_hit());
+		assert_eq!(unreported.cache_miss(counts), None);
+
+		// A read is a hit whatever the state: provider-side caching needs no
+		// cache field.
+		for state in [Some(CacheState::Off), None] {
+			let implicit = receipt(40, state);
+			assert!(implicit.cache_hit(), "{state:?}");
+			assert_eq!(implicit.cache_miss(counts), Some(false), "{state:?}");
+		}
+
+		assert_eq!(
+			serde_json::to_string(&miss).expect("miss receipt serializes"),
+			r#"{"tokens_in":100,"tokens_out":10,"cost_nano_usd":0,"cache_state":"on"}"#
+		);
+	}
+
+	/// ADR 0084 R6, R7: the receipt records that a key was sent as a flag. The
+	/// field cannot hold the key value.
+	#[test]
+	fn cache_key_sent_records_presence_not_value() {
+		let receipt = TurnReceipt {
+			cache_state: Some(CacheState::On),
+			cache_key_sent: true,
+			..TurnReceipt::tokens(1, 2, 3)
+		};
+		let json = serde_json::to_string(&receipt).expect("key receipt serializes");
+		assert_eq!(
+			json,
+			r#"{"tokens_in":1,"tokens_out":2,"cost_nano_usd":3,"cache_state":"on","cache_key_sent":true}"#
+		);
+		assert_eq!(serde_json::from_str::<TurnReceipt>(&json).expect("round trip"), receipt);
+		assert!(
+			serde_json::from_str::<TurnReceipt>(
+				r#"{"tokens_in":1,"tokens_out":2,"cost_nano_usd":3,"cache_key_sent":"session-key"}"#
+			)
+			.is_err(),
+			"a key value in place of the flag does not parse"
+		);
+	}
+
+	/// ADR 0084 R7: on a route whose decoder reads no cache-read count, a
+	/// stored 0 is unknown, not a miss.
+	#[test]
+	fn cache_miss_is_unknown_without_cache_read_field() {
+		for state in [Some(CacheState::On), Some(CacheState::Off), None] {
+			let receipt = TurnReceipt { cache_state: state, ..TurnReceipt::tokens(100, 10, 0) };
+			for write in [false, true] {
+				assert_eq!(
+					receipt.cache_miss(CacheCounts { read: false, write }),
+					None,
+					"{state:?} write {write}"
+				);
+			}
+		}
+		let on = TurnReceipt { cache_state: Some(CacheState::On), ..TurnReceipt::tokens(100, 10, 0) };
+		assert_eq!(on.cache_miss(CacheCounts { read: true, write: false }), Some(true));
+	}
+
+	/// ADR 0084 R7: the ratio is `cache_read / (input + cache_read +
+	/// cache_write)`, and a write count the route does not report is left out
+	/// of the prompt.
+	#[test]
+	fn cache_ratio_leaves_out_unreported_writes() {
+		let receipt =
+			TurnReceipt { cache_read: 300, cache_write: 100, ..TurnReceipt::tokens(100, 10, 0) };
+		assert_eq!(
+			receipt.cache_ratio(CacheCounts { read: true, write: true }),
+			Some(CacheRatio { read: 300, prompt: 500 })
+		);
+		assert_eq!(
+			receipt.cache_ratio(CacheCounts { read: true, write: false }),
+			Some(CacheRatio { read: 300, prompt: 400 }),
+			"an unreported write count is no term of the prompt"
+		);
+
+		// Responses reports no write count: its ratio has no write term.
+		let responses = TurnReceipt { cache_read: 300, ..TurnReceipt::tokens(100, 10, 0) };
+		assert_eq!(
+			responses.cache_ratio(CacheCounts { read: true, write: false }),
+			Some(CacheRatio { read: 300, prompt: 400 })
+		);
+
+		assert_eq!(receipt.cache_ratio(CacheCounts { read: false, write: true }), None);
+		assert_eq!(
+			TurnReceipt::tokens(0, 10, 0).cache_ratio(CacheCounts { read: true, write: true }),
+			None
+		);
 	}
 
 	#[test]

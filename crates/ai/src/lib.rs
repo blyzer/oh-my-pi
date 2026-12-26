@@ -52,6 +52,7 @@ pub use codec::{
 	ProviderHookObserver, ProviderLoginHookRequest, ProviderRefreshHookRequest,
 	ProviderRefreshReason, ProviderResponseHooks, ProviderResponseObservation,
 	ProviderResponseObserver, ProviderSignHookRequest, ProviderSignature,
+	prompt_cache_omission_reason,
 };
 pub use error::*;
 pub use event::*;

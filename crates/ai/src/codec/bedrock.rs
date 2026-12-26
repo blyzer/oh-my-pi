@@ -34,7 +34,7 @@ use crate::{
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
 	id::ToolCallId,
-	receipt::{Adjustment, ExecutionReceipt, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, ExecutionReceipt, PromptCacheReport, ReasonId, Usage, UsageSource},
 	transport::{EventStreamMessage, Frame, FramingProtocol},
 };
 
@@ -146,7 +146,8 @@ impl Codec for BedrockConverseCodec {
 	) -> Result<EncodedRequest, Error> {
 		match operation {
 			OperationCall::Chat(request) => {
-				let (body, adjustments) = encode_converse_request(request, context, &self.options)?;
+				let (body, adjustments, prompt_cache) =
+					encode_converse_request(request, context, &self.options)?;
 				let target = context.target.ok_or_else(|| {
 					encoding_error(ErrorKind::ProviderContractMismatch, "bedrock.target.missing")
 				})?;
@@ -185,7 +186,8 @@ impl Codec for BedrockConverseCodec {
 						response:     self.options.max_response_bytes,
 					},
 				)
-				.with_adjustments(adjustments))
+				.with_adjustments(adjustments)
+				.with_prompt_cache(prompt_cache))
 			},
 			OperationCall::DiscoverModels(request) => {
 				if request.cursor.is_some() {
@@ -494,13 +496,14 @@ struct ReasoningConfig {
 	effort: Str,
 }
 
-/// Encodes the Converse body and the prompt-cache records of its automatic
-/// cache points (ADR 0084 R5, R8).
+/// Encodes the Converse body, the prompt-cache records of its automatic
+/// cache points (ADR 0084 R5, R8) and the report of the cache points the body
+/// carries (R7).
 fn encode_converse_request(
 	request: &ChatRequest,
 	context: &EncodeContext<'_>,
 	options: &BedrockOptions,
-) -> Result<(Bytes, Vec<Adjustment>), Error> {
+) -> Result<(Bytes, Vec<Adjustment>, PromptCacheReport), Error> {
 	let limited = super::limit_prompt_cache(request, context.route)?;
 	let ceiling = super::retention_ceiling_substitution(request, &limited, "1h", "5m");
 	let request = &*limited;
@@ -668,6 +671,19 @@ fn encode_converse_request(
 			sanitize_request_metadata_value(Value::Object(object))
 		})
 		.flatten();
+	// ADR 0084 R7: `sent` when at least one cache point, automatic or
+	// explicit, is left in the body. Converse has no cache key.
+	let prompt_cache = PromptCacheReport {
+		sent:     messages.iter().any(|message| {
+			message
+				.content
+				.iter()
+				.any(|block| matches!(block, WireContentBlock::CachePoint { .. }))
+		}) || system
+			.iter()
+			.any(|block| matches!(block, SystemBlock::CachePoint { .. })),
+		key_sent: false,
+	};
 	let wire = ConverseStreamRequest {
 		messages,
 		system,
@@ -679,7 +695,7 @@ fn encode_converse_request(
 		additional_model_response_field_paths,
 	};
 	serde_json::to_vec(&wire)
-		.map(|body| (Bytes::from(body), adjustments))
+		.map(|body| (Bytes::from(body), adjustments, prompt_cache))
 		.map_err(|_| encoding_error(ErrorKind::Protocol, "bedrock.request.serialization"))
 }
 
@@ -2626,7 +2642,9 @@ mod tests {
 			thinking_selection: thinking_selection.as_ref(),
 			..EncodeContext::default()
 		};
-		encode_converse_request(request, &context, options).expect("fixture request encodes")
+		let (body, adjustments, _) =
+			encode_converse_request(request, &context, options).expect("fixture request encodes");
+		(body, adjustments)
 	}
 
 	fn base_request(messages: Vec<Message>) -> ChatRequest {

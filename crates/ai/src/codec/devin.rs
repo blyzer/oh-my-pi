@@ -431,29 +431,31 @@ impl Codec for DevinCodec {
 					},
 					sealed_body: None,
 					adjustments: Vec::new(),
+					prompt_cache: None,
 				}
 				.with_sealed_body(SealedBodyTemplate::Devin(DevinSealedBody::Chat(template))))
 			},
 			OperationCall::DiscoverModels(_) => {
 				let template = self.discovery_request();
 				Ok(EncodedRequest {
-					operation:   omp_catalog::OperationKind::DiscoverModels,
-					method:      RequestMethod::Post,
-					uri:         endpoint(&context.route.endpoint.base_url, DISCOVERY_PATH),
-					headers:     Box::new([
+					operation:    omp_catalog::OperationKind::DiscoverModels,
+					method:       RequestMethod::Post,
+					uri:          endpoint(&context.route.endpoint.base_url, DISCOVERY_PATH),
+					headers:      Box::new([
 						RequestHeader { name: sf!("accept"), value: sf!("*/*") },
 						RequestHeader { name: sf!("content-type"), value: sf!("application/proto") },
 						RequestHeader { name: sf!("connect-protocol-version"), value: sf!("1") },
 					]),
-					body:        BodySource::Bytes(template.clone()),
-					framing:     FramingProtocol::Raw,
-					bounds:      SizeBounds {
+					body:         BodySource::Bytes(template.clone()),
+					framing:      FramingProtocol::Raw,
+					bounds:       SizeBounds {
 						request_body: 1024 * 1024,
 						frame:        32 * 1024 * 1024,
 						response:     32 * 1024 * 1024,
 					},
-					sealed_body: None,
-					adjustments: Vec::new(),
+					sealed_body:  None,
+					adjustments:  Vec::new(),
+					prompt_cache: None,
 				}
 				.with_sealed_body(SealedBodyTemplate::Devin(DevinSealedBody::Discovery(template))))
 			},

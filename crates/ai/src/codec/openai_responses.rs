@@ -35,7 +35,7 @@ use crate::{
 	error::{Error, ErrorKind, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, ToolCall, UsageUpdate},
 	id::{RequestId, ToolCallId},
-	receipt::{Adjustment, Cost, FeatureId, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, Cost, FeatureId, PromptCacheReport, ReasonId, Usage, UsageSource},
 	session::StoredProviderStateEvent,
 	transport::{Frame, FramingProtocol},
 };
@@ -4153,6 +4153,25 @@ fn long_retention_adjustment(
 	unsupported.then(|| super::cache_omission(super::CACHE_LONG_RETENTION_UNSUPPORTED))
 }
 
+/// What the request carries for prompt caching (ADR 0084 R7): the key, the
+/// retention, the breakpoint options, a request-level or per-item cache
+/// control, or the affinity key in the route's prompt-cache session header.
+/// A part breakpoint always comes with the breakpoint options.
+pub(super) fn cache_report(request: &ResponsesRequest, session_header: bool) -> PromptCacheReport {
+	let key_sent = request.prompt_cache_key.is_some() || session_header;
+	PromptCacheReport {
+		sent: key_sent
+			|| request.prompt_cache_retention.is_some()
+			|| request.prompt_cache_options.is_some()
+			|| request.cache_control.is_some()
+			|| request
+				.input
+				.iter()
+				.any(|item| item.cache_control.is_some()),
+		key_sent,
+	}
+}
+
 fn canonical_responses_adjustments(
 	adjustments: &[ResponsesAdjustment],
 ) -> Result<Vec<Adjustment>, Error> {
@@ -4193,23 +4212,24 @@ impl Codec for OpenAiResponsesCodec {
 				.target
 				.ok_or_else(|| encoding_error("missing_responses_image_wire_target"))?;
 			return Ok(EncodedRequest {
-				operation:   OperationKind::GenerateImage,
-				method:      RequestMethod::Post,
-				uri:         responses_uri(target.endpoint.base_url.as_str()),
-				headers:     vec![
+				operation:    OperationKind::GenerateImage,
+				method:       RequestMethod::Post,
+				uri:          responses_uri(target.endpoint.base_url.as_str()),
+				headers:      vec![
 					super::RequestHeader { name: sf!("content-type"), value: sf!("application/json") },
 					super::RequestHeader { name: sf!("accept"), value: sf!("text/event-stream") },
 				]
 				.into_boxed_slice(),
-				body:        BodySource::Bytes(hosted_image_body(context, request)?),
-				framing:     FramingProtocol::Sse,
-				bounds:      SizeBounds {
+				body:         BodySource::Bytes(hosted_image_body(context, request)?),
+				framing:      FramingProtocol::Sse,
+				bounds:       SizeBounds {
 					request_body: 64 * 1024 * 1024,
 					frame:        16 * 1024 * 1024,
 					response:     256 * 1024 * 1024,
 				},
-				sealed_body: None,
-				adjustments: Vec::new(),
+				sealed_body:  None,
+				adjustments:  Vec::new(),
+				prompt_cache: None,
 			});
 		}
 		let OperationCall::Chat(request) = operation else {
@@ -4267,12 +4287,12 @@ impl Codec for OpenAiResponsesCodec {
 			super::RequestHeader { name: sf!("content-type"), value: sf!("application/json") },
 			super::RequestHeader { name: sf!("accept"), value: sf!("text/event-stream") },
 		];
-		if let Some(header) = prompt_cache_session_header(
+		let session_header = prompt_cache_session_header(
 			context.policy.headers.prompt_cache_session,
 			context.affinity.prompt_cache.clone(),
-		) {
-			headers.push(header);
-		}
+		);
+		let prompt_cache = cache_report(&encoded.request, session_header.is_some());
+		headers.extend(session_header);
 		Ok(EncodedRequest {
 			operation: OperationKind::Chat,
 			method: RequestMethod::Post,
@@ -4294,6 +4314,7 @@ impl Codec for OpenAiResponsesCodec {
 			},
 			sealed_body: None,
 			adjustments,
+			prompt_cache: Some(prompt_cache),
 		})
 	}
 

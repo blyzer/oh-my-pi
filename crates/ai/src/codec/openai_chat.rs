@@ -42,7 +42,9 @@ use crate::{
 	},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
 	id::ToolCallId,
-	receipt::{Adjustment, ExecutionReceipt, FeatureId, ReasonId, Usage, UsageSource},
+	receipt::{
+		Adjustment, ExecutionReceipt, FeatureId, PromptCacheReport, ReasonId, Usage, UsageSource,
+	},
 	transport::{Frame, FramingProtocol},
 };
 
@@ -487,11 +489,27 @@ impl OpenAiChatCodec {
 		model: &str,
 		request: &ChatRequest,
 	) -> Result<(Bytes, Vec<Adjustment>), Error> {
+		self
+			.encode_chat_reported(model, request)
+			.map(|(body, adjustments, _)| (body, adjustments))
+	}
+
+	/// Encodes a chat request with its adjustments and the report of the
+	/// prompt-cache fields the body carries (ADR 0084 R7): the adapter or
+	/// affinity key and the adapter retention.
+	fn encode_chat_reported(
+		&self,
+		model: &str,
+		request: &ChatRequest,
+	) -> Result<(Bytes, Vec<Adjustment>, PromptCacheReport), Error> {
 		let (wire, adjustments) = self.lower_request(model, request)?;
+		let key_sent = wire.prompt_cache_key.is_some();
+		let prompt_cache =
+			PromptCacheReport { sent: key_sent || wire.prompt_cache_options.is_some(), key_sent };
 		let body = serde_json::to_vec(&wire)
 			.map(Bytes::from)
 			.map_err(|_| encoding_error(ErrorKind::InternalInvariant))?;
-		Ok((body, adjustments))
+		Ok((body, adjustments, prompt_cache))
 	}
 
 	/// Creates a fresh sans-I/O decoder for one Chat Completions response.
@@ -708,7 +726,8 @@ impl Codec for OpenAiChatCodec {
 		let wire_model = context
 			.thinking_selection
 			.map_or(&target.wire_model, |selection| &selection.wire_model);
-		let (body, adjustments) = selected.encode_chat_adjusted(wire_model.as_str(), request)?;
+		let (body, adjustments, prompt_cache) =
+			selected.encode_chat_reported(wire_model.as_str(), request)?;
 		if body.len() as u64 > selected.profile.max_request_bytes {
 			return Err(encoding_error(ErrorKind::InvalidRequest));
 		}
@@ -731,6 +750,7 @@ impl Codec for OpenAiChatCodec {
 			},
 			sealed_body: None,
 			adjustments,
+			prompt_cache: Some(prompt_cache),
 		})
 	}
 

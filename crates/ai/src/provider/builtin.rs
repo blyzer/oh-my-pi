@@ -1883,6 +1883,11 @@ impl AttemptEncoder<Call, Option<CredentialLease>> for RouteEncoder {
 				}
 			});
 		}
+		// ADR 0084 R7: the codec is the source of the cache state. Each encode
+		// replaces the report, so the receipt describes the latest attempt.
+		if let Some(report) = encoded.prompt_cache {
+			execution.with_receipt(|receipt| receipt.prompt_cache = Some(report));
+		}
 		append_endpoint_api_version(
 			&mut encoded.uri,
 			route.endpoint.api_version.as_deref(),

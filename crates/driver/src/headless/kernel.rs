@@ -6556,6 +6556,136 @@ mod tests {
 		);
 	}
 
+	/// The kernel's inference seam over the one scripted route: a request goes
+	/// through the production client and its layers to the fake provider.
+	struct ScriptedRoutes(PinnedRoutes);
+
+	impl omp_agent::Inference for ScriptedRoutes {
+		fn chat(
+			&mut self,
+			request: ChatRequest,
+		) -> impl std::future::Future<Output = Result<omp_ai::ChatStream, omp_ai::Error>> + Send {
+			self.0.client_mut().execute(request)
+		}
+	}
+
+	/// ADR 0084 R7, R8: a kernel turn journals the codec's cache report and the
+	/// reason id of every prompt-cache record on the execution receipt, in
+	/// receipt order. A substitution maps to its reason, a record of another
+	/// feature is not copied, and the key is journaled as a flag.
+	#[tokio::test]
+	async fn driver_copies_cache_adjustments_into_cache_omissions() {
+		use omp_ai::{
+			Adjustment, BlockKind, ChatEvent, Completion, ExecutionReceipt, FeatureId, FinishReason,
+			PromptCacheReport, ProviderId, ResponseMeta, RouteId, Usage,
+		};
+		use omp_journal::data::{CacheState, TurnReceipt};
+
+		let dropped = |feature: &'static str, reason: &'static str| Adjustment::Dropped {
+			feature: FeatureId::new_static(feature),
+			reason:  ReasonId::new_static(reason),
+		};
+		let substituted = |from: &'static str, to: &'static str| Adjustment::Substituted {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			from:    Str::new_static(from),
+			to:      Str::new_static(to),
+		};
+		let usage = Usage {
+			input_tokens: 100,
+			output_tokens: 7,
+			cache_read_tokens: 40,
+			cache_write_tokens: 900,
+			cache_write_1h_tokens: 400,
+			..Usage::default()
+		};
+		let receipt = ExecutionReceipt {
+			adjustments: vec![
+				dropped("chat.prompt_cache", "prompt_cache.budget_exceeded"),
+				dropped("chat.tool.strict", "catalog.strict-schema-unsupported"),
+				substituted("1h", "5m"),
+				dropped("chat.prompt_cache", "prompt_cache.long_retention_unsupported"),
+				substituted("30m", "5m"),
+			],
+			prompt_cache: Some(PromptCacheReport { sent: true, key_sent: true }),
+			usage,
+			..ExecutionReceipt::default()
+		};
+		let script = FakeScript::chat(vec![
+			Ok(ChatEvent::Started(ResponseMeta {
+				request_id:          RequestId::from("scripted-request"),
+				provider:            ProviderId::from("scripted"),
+				route:               RouteId::from("scripted/test"),
+				model:               None,
+				provider_request_id: None,
+				created_at:          std::time::SystemTime::UNIX_EPOCH,
+			})),
+			Ok(ChatEvent::BlockStarted { index: 0, kind: BlockKind::Text }),
+			Ok(ChatEvent::TextDelta { index: 0, text: Str::new_static("pong") }),
+			Ok(ChatEvent::Completed(Completion {
+				reason: FinishReason::Stop,
+				blocks: 1,
+				usage,
+				receipt: receipt.clone().into(),
+			})),
+		])
+		.receipt(receipt);
+		let (mut routes, judge, _live) = isolated_fixture(script);
+		routes.client_mut().set_call_meta(judge);
+
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let journal_path = directory.path().join("cache.oms");
+		let mut kernel = omp_agent::Kernel::new(
+			ScriptedRoutes(routes),
+			Arc::new(omp_tool::Registry::new()),
+			omp_agent::DispatchPolicy::new(
+				omp_journal::blob::BlobStore::open(directory.path().join("blobs"))
+					.expect("blob store opens"),
+			),
+			omp_agent::StaticPrompt(Str::new_static("test system")),
+		);
+		let mut session =
+			omp_session::Session::create(&journal_path, omp_session::ComponentRegistry::standard())
+				.expect("session creates");
+		kernel
+			.run_turn(
+				&mut session,
+				omp_agent::TurnInput { text: Str::new_static("ping"), attachments: Vec::new() },
+				omp_agent::RunControl::default(),
+			)
+			.await
+			.expect("turn completes");
+		drop(session);
+
+		let receipts: Vec<TurnReceipt> = omp_journal::Journal::scan(&journal_path)
+			.expect("journal scans")
+			.iter()
+			.filter(|entry| entry.kind.name.as_str() == omp_journal::kind::TURN_RECEIPT)
+			.map(|entry| serde_json::from_str(entry.data.as_str()).expect("turn receipt decodes"))
+			.collect();
+		let [journaled] = receipts.as_slice() else {
+			panic!("one turn receipt is journaled, got {receipts:?}");
+		};
+		assert_eq!(
+			journaled
+				.cache_omissions
+				.iter()
+				.map(Str::as_str)
+				.collect::<Vec<_>>(),
+			[
+				"prompt_cache.budget_exceeded",
+				"prompt_cache.retention_ceiling",
+				"prompt_cache.long_retention_unsupported",
+				"prompt_cache.ttl_unsupported",
+			]
+		);
+		assert_eq!(journaled.cache_state, Some(CacheState::On));
+		assert!(journaled.cache_key_sent);
+		assert_eq!(
+			(journaled.cache_read, journaled.cache_write, journaled.cache_write_1h),
+			(40, 900, 400)
+		);
+	}
+
 	/// The reasoning an isolated call to `model` carries after the seam, with
 	/// ai_thinking set to `thinking`.
 	fn isolated_reasoning_for(

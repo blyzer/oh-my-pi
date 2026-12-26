@@ -958,6 +958,7 @@ impl Codec for OpenAiCodexCodec {
 				},
 				sealed_body: None,
 				adjustments: Vec::new(),
+				prompt_cache: None,
 			});
 		}
 		if let OperationCall::GenerateImage(request) = operation {
@@ -985,19 +986,20 @@ impl Codec for OpenAiCodexCodec {
 			}
 			apply_codex_residency_header(&mut headers, context.account);
 			return Ok(EncodedRequest {
-				operation:   OperationKind::GenerateImage,
-				method:      RequestMethod::Post,
-				uri:         endpoint,
-				headers:     headers.into_boxed_slice(),
-				body:        BodySource::Bytes(hosted_image_body(context, request)?),
-				framing:     FramingProtocol::Sse,
-				bounds:      SizeBounds {
+				operation:    OperationKind::GenerateImage,
+				method:       RequestMethod::Post,
+				uri:          endpoint,
+				headers:      headers.into_boxed_slice(),
+				body:         BodySource::Bytes(hosted_image_body(context, request)?),
+				framing:      FramingProtocol::Sse,
+				bounds:       SizeBounds {
 					request_body: 64 * 1024 * 1024,
 					frame:        16 * 1024 * 1024,
 					response:     256 * 1024 * 1024,
 				},
-				sealed_body: None,
-				adjustments: Vec::new(),
+				sealed_body:  None,
+				adjustments:  Vec::new(),
+				prompt_cache: None,
 			});
 		}
 		let OperationCall::Chat(chat) = operation else {
@@ -1062,6 +1064,9 @@ impl Codec for OpenAiCodexCodec {
 				&self.options.turn_metadata,
 			);
 		}
+		// ADR 0084 R7: read from the request as it is sent, after the Codex
+		// transforms. Codex sends no prompt-cache session header.
+		let prompt_cache = super::openai_responses::cache_report(&request, false);
 		let endpoint = resolve_codex_responses_url(target.endpoint.base_url.as_str());
 		let (uri, body, framing, accept, method) = match transport {
 			CodexWireTransport::Http => (
@@ -1103,6 +1108,7 @@ impl Codec for OpenAiCodexCodec {
 			},
 			sealed_body: None,
 			adjustments: Vec::new(),
+			prompt_cache: Some(prompt_cache),
 		})
 	}
 

@@ -11,9 +11,9 @@ use std::{
 
 use futures::StreamExt as _;
 use omp_ai::{
-	ArtifactBody, BlockKind, ChatEvent, ChatRequest, ChatStream, Client, Completion, FinishReason,
-	Message as InferenceMessage, NegotiationPolicy, Planner, ReasoningRequest, RecoveryKind,
-	RecoveryRecord, SafetySetting, Sampling, Setting, Usage,
+	ArtifactBody, BlockKind, ChatEvent, ChatRequest, ChatStream, Client, Completion,
+	ExecutionReceipt, FinishReason, Message as InferenceMessage, NegotiationPolicy, Planner,
+	ReasoningRequest, RecoveryKind, RecoveryRecord, SafetySetting, Sampling, Setting, Usage,
 };
 use omp_core::{FastHashMap, Hash32, Str, sf};
 use omp_dom::{Handle, KnownTag, NodeSpec, Op, PropId, PropKey, Tag, Txn, Value};
@@ -21,8 +21,9 @@ use omp_journal::{
 	EntryId,
 	blob::BlobStore,
 	data::{
-		AsyncJobDelivery, AsyncJobStatus, AsyncResult, Attachment, FileMentions, InferenceRecovery,
-		InferenceRecoveryKind, MentionedFile, MentionedFileState, SkillPrompt, TurnReceipt,
+		AsyncJobDelivery, AsyncJobStatus, AsyncResult, Attachment, CacheState, FileMentions,
+		InferenceRecovery, InferenceRecoveryKind, MentionedFile, MentionedFileState, SkillPrompt,
+		TurnReceipt,
 	},
 };
 use omp_proto::{
@@ -3228,12 +3229,15 @@ impl<C: Inference> Kernel<C> {
 								}),
 							)?;
 						}
-						session.receipt(receipt_facts(
-							&usage,
-							cost_nano_usd(&completion),
-							request_started,
-							first_token,
-							&completion.receipt.recoveries,
+						session.receipt(cache_telemetry(
+							receipt_facts(
+								&usage,
+								cost_nano_usd(&completion),
+								request_started,
+								first_token,
+								&completion.receipt.recoveries,
+							),
+							&completion.receipt,
 						))?;
 						self.apply_live_components(session)?;
 						completed = true;
@@ -5404,12 +5408,40 @@ fn receipt_facts(
 		cost_nano_usd,
 		cache_read: usage.cache_read_tokens,
 		cache_write: usage.cache_write_tokens,
+		cache_write_1h: usage.cache_write_1h_tokens,
+		cache_state: None,
+		cache_key_sent: false,
+		cache_omissions: Vec::new(),
 		ttft_ms: first_token.map(|at| millis(at.duration_since(request_started))),
 		duration_ms: Some(millis(request_started.elapsed())),
 		premium_requests_millionths: usage.premium_requests_millionths,
 		identity: None,
 		recoveries: recoveries.iter().map(journal_recovery).collect(),
 	}
+}
+
+/// Copies the prompt-cache telemetry of one settled execution into its turn
+/// receipt (ADR 0084 R7, R8): the codec's report of the cache fields it sent,
+/// and the reason id of every `chat.prompt_cache` record among the receipt
+/// adjustments, in receipt order. `omp_ai` owns the records and names the
+/// reason of each, a substitution included.
+pub(crate) fn cache_telemetry(mut facts: TurnReceipt, execution: &ExecutionReceipt) -> TurnReceipt {
+	if let Some(report) = execution.prompt_cache {
+		facts.cache_state = Some(if report.sent {
+			CacheState::On
+		} else {
+			CacheState::Off
+		});
+		facts.cache_key_sent = report.key_sent;
+	}
+	facts.cache_omissions = execution
+		.adjustments
+		.iter()
+		.filter_map(|adjustment| {
+			omp_ai::prompt_cache_omission_reason(adjustment).map(|reason| reason.0)
+		})
+		.collect();
+	facts
 }
 
 pub(crate) fn journal_recovery(recovery: &RecoveryRecord) -> InferenceRecovery {

@@ -552,6 +552,21 @@ pub struct ContextUsageReceipt {
 	pub snapcompact_savings: Option<u64>,
 }
 
+/// What a codec reports about the prompt-cache fields of the request it
+/// encoded (ADR 0084 R7).
+///
+/// The codec is the only source: it alone knows which fields left in the
+/// request. A codec that does not report leaves the receipt's value `None`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PromptCacheReport {
+	/// The request carried at least one cache field: a cache marker or cache
+	/// point, a retention, cache options, a cache control or a key.
+	pub sent:     bool,
+	/// The request carried a prompt-cache key. The key value is never
+	/// recorded.
+	pub key_sent: bool,
+}
+
 /// Complete accounting record for an execution, including failed hidden
 /// attempts.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -560,6 +575,10 @@ pub struct ExecutionReceipt {
 	pub plan:          PlanSummary,
 	/// Negotiation changes made with caller permission.
 	pub adjustments:   Vec<Adjustment>,
+	/// Prompt-cache fields the codec sent on the latest encoded attempt;
+	/// `None` when no codec reported.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub prompt_cache:  Option<PromptCacheReport>,
 	/// Every visible and hidden attempt.
 	pub attempts:      Vec<AttemptReceipt>,
 	/// Exactly one model attributed after successful settlement.

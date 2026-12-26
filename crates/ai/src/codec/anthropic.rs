@@ -30,7 +30,7 @@ use crate::{
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
 	id::ToolCallId,
-	receipt::{Adjustment, ExecutionReceipt, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, ExecutionReceipt, PromptCacheReport, ReasonId, Usage, UsageSource},
 	transport::{EventStreamMessage, Frame, FramingProtocol},
 };
 
@@ -2020,6 +2020,24 @@ fn budget_cache_breakpoints(
 	dropped
 }
 
+/// What the finished body carries for prompt caching (ADR 0084 R7): `sent`
+/// when at least one marker, automatic or explicit, is left in it. Messages
+/// has no cache key.
+fn cache_report(body: &mut MessagesRequest) -> PromptCacheReport {
+	let block_marked =
+		|block: &mut ContentBlock| block_cache_slot(block).is_some_and(|slot| slot.is_some());
+	let sent = body
+		.tools
+		.iter_mut()
+		.any(|tool| tool_cache_slot(tool).is_some())
+		|| body.system.iter_mut().any(block_marked)
+		|| body
+			.messages
+			.iter_mut()
+			.any(|message| message.content.iter_mut().any(block_marked));
+	PromptCacheReport { sent, key_sent: false }
+}
+
 fn lower_tool_choice(setting: &Setting<ToolChoice>) -> Option<WireToolChoice> {
 	setting_value(setting).map(|choice| match choice {
 		ToolChoice::Disabled => WireToolChoice::None,
@@ -2328,19 +2346,20 @@ fn encoded_count_tokens(
 			.push(RequestHeader { name: sf!("anthropic-beta"), value: merged_betas.header_value() });
 	}
 	Ok(EncodedRequest {
-		operation:   OperationKind::CountTokens,
-		method:      RequestMethod::Post,
-		uri:         count_tokens_uri(target.endpoint.base_url.as_str()),
-		headers:     headers.into_boxed_slice(),
-		body:        BodySource::Bytes(body),
-		framing:     FramingProtocol::Raw,
-		bounds:      SizeBounds {
+		operation:    OperationKind::CountTokens,
+		method:       RequestMethod::Post,
+		uri:          count_tokens_uri(target.endpoint.base_url.as_str()),
+		headers:      headers.into_boxed_slice(),
+		body:         BodySource::Bytes(body),
+		framing:      FramingProtocol::Raw,
+		bounds:       SizeBounds {
 			request_body: 32 * 1024 * 1024,
 			frame:        1024 * 1024,
 			response:     1024 * 1024,
 		},
-		sealed_body: None,
-		adjustments: Vec::new(),
+		sealed_body:  None,
+		adjustments:  Vec::new(),
+		prompt_cache: None,
 	})
 }
 
@@ -2413,6 +2432,7 @@ impl Codec for AnthropicCodec {
 		if has_output_effort {
 			betas.insert(sf!(CLAUDE_CODE_EFFORT_BETA));
 		}
+		let prompt_cache = cache_report(&mut body);
 		let projected = project(MessagesIntent { body, fallbacks: Vec::new(), betas }, self.adapter)?;
 		let mut headers =
 			vec![RequestHeader { name: sf!("content-type"), value: sf!("application/json") }];
@@ -2447,6 +2467,7 @@ impl Codec for AnthropicCodec {
 			},
 			sealed_body: None,
 			adjustments,
+			prompt_cache: Some(prompt_cache),
 		})
 	}
 
@@ -4241,6 +4262,30 @@ mod tests {
 			request.cache_limit = CacheLimit::Off;
 			let body = lower_with_policy(&request, &policy, None, None);
 			assert_eq!(serde_json::to_vec(&body).unwrap(), unset, "retention {retention:?}");
+		}
+	}
+
+	/// ADR 0084 R7: the report is read from the finished body. `sent` holds
+	/// exactly when a marker is left in it, and Messages never sends a key.
+	#[test]
+	fn anthropic_cache_report_follows_the_markers_in_the_body() {
+		let policy = WirePolicy::baseline();
+		for (retention, limit, sent) in [
+			(Setting::Unset, CacheLimit::Unlimited, false),
+			(Setting::Require(CacheRetention::Request), CacheLimit::Unlimited, false),
+			(Setting::Prefer(CacheRetention::Short), CacheLimit::Unlimited, true),
+			(Setting::Prefer(CacheRetention::Long), CacheLimit::Short, true),
+			(Setting::Prefer(CacheRetention::Short), CacheLimit::Off, false),
+		] {
+			let mut request = agent_chat(10, 20, retention.clone());
+			request.cache_limit = limit;
+			let mut body = lower_with_policy(&request, &policy, None, None);
+			assert_eq!(wire_marker_count(&body) > 0, sent, "{retention:?} under {limit:?}");
+			assert_eq!(
+				cache_report(&mut body),
+				PromptCacheReport { sent, key_sent: false },
+				"{retention:?} under {limit:?}"
+			);
 		}
 	}
 

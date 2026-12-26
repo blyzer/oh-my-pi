@@ -290,19 +290,20 @@ impl Codec for OllamaCodec {
 			OperationCall::Chat(request) => encode_chat(context, request),
 			OperationCall::Embed(request) => encode_embed(context, request),
 			OperationCall::DiscoverModels(_) => Ok(EncodedRequest {
-				operation:   OperationKind::DiscoverModels,
-				method:      RequestMethod::Get,
-				uri:         join_uri(context.route.endpoint.base_url.as_str(), "/api/tags"),
-				headers:     Box::new([]),
-				body:        BodySource::Bytes(Bytes::new()),
-				framing:     FramingProtocol::Raw,
-				bounds:      SizeBounds {
+				operation:    OperationKind::DiscoverModels,
+				method:       RequestMethod::Get,
+				uri:          join_uri(context.route.endpoint.base_url.as_str(), "/api/tags"),
+				headers:      Box::new([]),
+				body:         BodySource::Bytes(Bytes::new()),
+				framing:      FramingProtocol::Raw,
+				bounds:       SizeBounds {
 					request_body: 0,
 					frame:        MAX_RESPONSE_BYTES,
 					response:     MAX_RESPONSE_BYTES,
 				},
-				sealed_body: None,
-				adjustments: Vec::new(),
+				sealed_body:  None,
+				adjustments:  Vec::new(),
+				prompt_cache: None,
 			}),
 			_ => Err(capability_error("ollama_operation_not_supported")),
 		}
@@ -489,23 +490,24 @@ fn encode_chat(
 		return Err(invalid_request("ollama_request_body_too_large"));
 	}
 	Ok(EncodedRequest {
-		operation:   OperationKind::Chat,
-		method:      RequestMethod::Post,
-		uri:         join_uri(context.route.endpoint.base_url.as_str(), "/api/chat"),
-		headers:     vec![RequestHeader {
+		operation:    OperationKind::Chat,
+		method:       RequestMethod::Post,
+		uri:          join_uri(context.route.endpoint.base_url.as_str(), "/api/chat"),
+		headers:      vec![RequestHeader {
 			name:  sf!("content-type"),
 			value: sf!("application/json"),
 		}]
 		.into_boxed_slice(),
-		body:        BodySource::Bytes(body),
-		framing:     FramingProtocol::Ndjson,
-		bounds:      SizeBounds {
+		body:         BodySource::Bytes(body),
+		framing:      FramingProtocol::Ndjson,
+		bounds:       SizeBounds {
 			request_body: MAX_REQUEST_BYTES,
 			frame:        MAX_FRAME_BYTES,
 			response:     MAX_RESPONSE_BYTES,
 		},
-		sealed_body: None,
-		adjustments: Vec::new(),
+		sealed_body:  None,
+		adjustments:  Vec::new(),
+		prompt_cache: None,
 	})
 }
 

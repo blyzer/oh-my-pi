@@ -2389,6 +2389,7 @@ impl Codec for GeminiCodec {
 			},
 			sealed_body: None,
 			adjustments,
+			prompt_cache: None,
 		})
 	}
 
@@ -2660,6 +2661,7 @@ fn encode_google_unary(
 		},
 		sealed_body: None,
 		adjustments: Vec::new(),
+		prompt_cache: None,
 	})
 }
 

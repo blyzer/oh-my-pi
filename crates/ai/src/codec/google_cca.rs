@@ -519,20 +519,21 @@ impl GoogleCcaCodec {
 			));
 		}
 		Ok(EncodedRequest {
-			operation:   OperationKind::DiscoverModels,
-			method:      RequestMethod::Post,
-			uri:         format!("{}{}", base_url.trim_end_matches('/'), FETCH_AVAILABLE_MODELS_PATH)
+			operation:    OperationKind::DiscoverModels,
+			method:       RequestMethod::Post,
+			uri:          format!("{}{}", base_url.trim_end_matches('/'), FETCH_AVAILABLE_MODELS_PATH)
 				.into(),
-			headers:     self.discovery_headers(),
-			body:        BodySource::Bytes(Bytes::from_static(b"{}")),
-			framing:     FramingProtocol::Raw,
-			bounds:      SizeBounds {
+			headers:      self.discovery_headers(),
+			body:         BodySource::Bytes(Bytes::from_static(b"{}")),
+			framing:      FramingProtocol::Raw,
+			bounds:       SizeBounds {
 				request_body: 2,
 				frame:        16 * 1024 * 1024,
 				response:     256 * 1024 * 1024,
 			},
-			sealed_body: None,
-			adjustments: Vec::new(),
+			sealed_body:  None,
+			adjustments:  Vec::new(),
+			prompt_cache: None,
 		})
 	}
 }
@@ -672,27 +673,28 @@ impl Codec for GoogleCcaCodec {
 		}
 		.map_err(|error| cca_decode_fault("invalid CCA request", error).into_inference(false))?;
 		Ok(EncodedRequest {
-			operation:   OperationKind::Chat,
-			method:      RequestMethod::Post,
-			uri:         format!(
+			operation:    OperationKind::Chat,
+			method:       RequestMethod::Post,
+			uri:          format!(
 				"{}{}",
 				target.endpoint.base_url.as_str().trim_end_matches('/'),
 				STREAM_GENERATE_PATH,
 			)
 			.into(),
-			headers:     self.request_headers(
+			headers:      self.request_headers(
 				target.wire_model.as_str(),
 				context.policy.headers.claude_thinking_beta == Some(true),
 			),
-			body:        BodySource::Bytes(Bytes::from(body)),
-			framing:     FramingProtocol::Sse,
-			bounds:      SizeBounds {
+			body:         BodySource::Bytes(Bytes::from(body)),
+			framing:      FramingProtocol::Sse,
+			bounds:       SizeBounds {
 				request_body: 32 * 1024 * 1024,
 				frame:        16 * 1024 * 1024,
 				response:     512 * 1024 * 1024,
 			},
-			sealed_body: None,
-			adjustments: Vec::new(),
+			sealed_body:  None,
+			adjustments:  Vec::new(),
+			prompt_cache: None,
 		})
 	}
 
