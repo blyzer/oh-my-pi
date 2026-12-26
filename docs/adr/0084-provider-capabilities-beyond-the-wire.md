@@ -419,7 +419,7 @@ The ceiling (R5) then clamps the result. The ceiling is not a precedence level: 
 - **After routing** (`apply_call`). This pass resolves the full order again whenever the value is not explicit caller intent. It receives the resolved provider id and model id for the key lookup.
 - **Scoped values never re-route.** After the route is chosen, provider and model keys can only change the TTL class or set Off on that route.
 - **`cache_limit` and the ceiling are computed outside the `Unset` guard.** Explicit caller intent cannot bypass them.
-- **Session value path.** The settings used after routing are a snapshot built with the stack (`crates/driver/src/registry.rs:1330`, `:1778`). A session value set later is not in that snapshot. The pass before routing reads the live `con` on every request, so it carries the session value on the request through the mark above. The pass after routing takes the session value from the mark, and the model, provider, global and ceiling values from the snapshot. S3 ships a test for a session value set after the stack is built.
+- **Session value path.** The settings used after routing are a snapshot built with the stack (`crates/driver/src/registry.rs:1330`, `:1778`). A session value set later is not in that snapshot. The pass before routing reads the live `con` on every request, so it carries the session value on the request through the mark above. The pass after routing takes the session value from the mark, the model, provider and ceiling values from the snapshot, and the global value from the live pass (amended 2026-12-26 to match S3 as built, on the owner's form answer for S3-1). S3 ships a test for a session value set after the stack is built.
 
 ### R2. Off switch (settles P1-Q9)
 
@@ -434,7 +434,7 @@ The ceiling (R5) then clamps the result. The ceiling is not a precedence level: 
   - no `prompt_cache_key`, whether it comes from the affinity or from adapter options
   - no `prompt_cache_retention` and no `prompt_cache_options`
   - no Responses request-level `cache_control`
-- **Exception: explicit `CachePoint` parts.** They keep today's behaviour under Off, under the ceiling and under the route flag until the owner answers P1-Q8. No slice may add a production `CachePoint` producer before that answer. The advisor found none outside codec lowering and the stored-conversation round trip.
+- **Exception: explicit `CachePoint` parts.** They keep today's behaviour under Off, under the ceiling and under the route flag until M3 is built. The owner answered P1-Q8 on 2026-12-25 (yes: explicit parts are stripped too), so this text describes the built behaviour, which is behind that answer (amended 2026-12-26). No slice may add a production `CachePoint` producer before M3 is built. The advisor found none outside codec lowering and the stored-conversation round trip.
 - `Require(Short)` or `Require(Session)` from the caller under Off is rejected before sending (R5).
 - Defects this fixes (read 2026-12-25):
   - Router: `none` adds a Required `chat.prompt_cache`, so an off request fails on a model without `chat.prompt_caching`.
@@ -509,7 +509,7 @@ No managed or admin config layer exists. The `con` origins are Default, Archive,
 
 **What it does not block.**
 - `short` still retains: the provider keeps the cached prefix for the short TTL. Only `none` stops retention.
-- Explicit `CachePoint` parts are not bound by the ceiling, the off switch or the route flag until the owner answers P1-Q8 (R2). Until then the owner's privacy and retention requirement is recorded as met for automatic fields only.
+- Explicit `CachePoint` parts are not bound by the ceiling, the off switch or the route flag until M3 is built. The owner answered P1-Q8 on 2026-12-25 (yes: explicit parts are stripped too), so this text describes the built behaviour, which is behind that answer (amended 2026-12-26) (R2). Until then the owner's privacy and retention requirement is recorded as met for automatic fields only.
 
 ### R6. Cache-key rule split (settled)
 
@@ -577,7 +577,7 @@ The layer that omits a field records it, with the shared `receipt::Adjustment` (
 
 ### R10. Complete delta table (today, then this revision)
 
-In rows 1 to 6, "not sent" and "stripped" cover automatic cache fields. Explicit `CachePoint` parts are the exception in R2 until P1-Q8 is answered.
+In rows 1 to 6, "not sent" and "stripped" cover automatic cache fields. Explicit `CachePoint` parts are the exception in R2 until M3 is built (P1-Q8 was answered yes on 2026-12-25; the built code is behind that answer, amended 2026-12-26).
 
 | # | Case | Today | Revision | Billing or behaviour | Slice |
 |---|---|---|---|---|---|
@@ -675,7 +675,7 @@ The draft's item 8 tests stay, with three changes. `anthropic_cache_off_body_equ
 - **S6, `auto` re-keying half.** It waits on the second half of P1-Q1.
 - **S7: `12h` (R3).** It is not authorized. `12h` has no production path, and the meaning of `Long` on GPT-5.6 and later is open.
 
-No ready slice may add a production `CachePoint` producer. Explicit `CachePoint` parts keep today's behaviour until P1-Q8 is answered.
+No ready slice may add a production `CachePoint` producer. Explicit `CachePoint` parts keep today's behaviour until M3 is built (P1-Q8 was answered yes on 2026-12-25; the built code is behind that answer, amended 2026-12-26).
 
 ### Council settled, as amended
 
@@ -752,6 +752,17 @@ The reviewer was sent back to finish. Its report is `docs/research/adr-0084-s2-s
 - **Not checked:** R1 to R8 and R12 line by line, shared code paths, executing the named tests, mutation tests, and codec-to-journal telemetry.
 
 Recorded, not adopted. No rule text changes and no further audit round is planned. The two code gaps (the S2-2 routing test and the S5-1 codec-to-journal test) wait on the owner.
+
+### Owner form answers of 2026-12-26 (S3-1, S6-1, S4-2, tests)
+
+On 2026-12-26 the owner answered a form with four points from the review above. All four answers equal the option the form preselected, which was the controller's recommendation because the ADR had no drafted answer. The form returns the preselected value when nobody answers in time, so this record cannot tell a confirmation from a default. The owner may overturn any of them.
+
+- **S3-1: keep as built, amend R1.** The global value after routing comes from the live pass. R1 now says so. No code change.
+- **S6-1: text fix only.** The four places that said explicit `CachePoint` parts keep today's behaviour "until P1-Q8 is answered" (R2, R5, the note under the R5 table and R12) now say that P1-Q8 was answered yes on 2026-12-25 and that the built code is behind that answer. No code change.
+- **S4-2: keep M4, fix the code.** One record per removed marker survives to the receipt, as M4 says. Code work, in a worktree, with a test that fails first.
+- **Tests: build both.** S2-2 (a routing test that selects a route) and S5-1 (a codec-to-journal test of `key_sent`), in the same batch as S4-2.
+
+**What the owner should know.** The S6-1 text fix removes the contradiction in the text, not the gap in the code: `none`, the privacy ceiling and the route flag still leave explicit `CachePoint` parts in the request (`anthropic.rs:1782`), and M3 (strip them first) is a provisional answer that no slice authorizes yet. Until it is built the privacy requirement, "Off means off", is met for automatic fields only. Authorizing a slice for M3 is a separate decision.
 
 ## Provisional answers of 2026-12-25 on explicit-marker overflow
 

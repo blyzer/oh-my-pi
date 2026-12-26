@@ -1,6 +1,6 @@
 # 0087. Local programmatic tool orchestration
 
-Status: Proposed 2026-12-25 (no implementation authorization beyond the test-only slice S0; O1 and O2 answered by the owner; O3 to O5 have provisional answers of 2026-12-25 from the process the owner delegated, not owner-reviewed; O5 split 2-1 and is flagged for the owner; gate conditions 3, 8 and 9 carried out under the owner's go-ahead of 2026-12-25: 3 and 9 recorded as provisional text, 8 run and met only for the existing paths; the gate item 3 contradiction resolved to the council majority, owner-confirmed)
+Status: Proposed 2026-12-25 (no implementation authorization beyond the test-only slice S0; O1 and O2 answered by the owner; O3 to O5 had provisional answers of 2026-12-25 from the process the owner delegated (O5 split 2-1) and were answered by the owner on a form on 2026-12-26, every answer equal to the form's default, so a confirmation cannot be told from a timeout; condition 8's narrower evidence was accepted the same way; ADR 0087 itself is not accepted; gate conditions 3, 8 and 9 carried out under the owner's go-ahead of 2026-12-25: 3 and 9 recorded as provisional text, 8 run and met only for the existing paths; the gate item 3 contradiction resolved to the council majority, owner-confirmed)
 Date: 2026-12-25
 Area: tools
 
@@ -510,6 +510,17 @@ On the ADR 0006 amendment the reviewer finds the intended design compatible with
 Controller's check. F1 and F2 were checked against the code: `Dispatcher::check_roster` and `check_roster_arguments` are separate methods (`crates/agent/src/dispatch.rs:1503,1523`) that the agent loop calls at its own sites (`crates/agent/src/loop.rs:2531,2547,3036,3090`), so a route that does not pass through the loop does not run them; the executor forwards an admission query to the approval route (`crates/driver/src/headless/kernel.rs:1501-1510`). The tally (7 findings, 9 verdicts) adds up. The other findings' line citations and the reviewer's reading of the ADR text were not re-checked.
 
 What this record does and does not do: it is recorded, not adopted. No text above changes, no condition is closed by it, and the five BLOCKED and three NEEDS-FIXES conditions stay open for the next redraft and the owner's answers.
+
+### Owner form answers of 2026-12-26 (O3, O4, O5, condition 8)
+
+On 2026-12-26 the owner answered a form with four points. All four answers equal the option the form preselected (the council's provisional answer), and the form returns the preselected value when nobody answers in time, so this record cannot tell a confirmation from a default. The owner may overturn any of them.
+
+- **O3:** ordinary `eval` nested calls stay unrecorded and not grant-scoped. Journal-only recording is a direction, not a slice.
+- **O4:** phased. Phase 1 is `read`, `grep` and `find`; phase 2 is `write` and `edit` under one path-scoped prompt per call; phase 3, `bash`, is undecided and not permitted.
+- **O5:** refuse before spawn when the backend cannot enforce the memory bound. Orchestration stays unavailable on Bubblewrap and Seatbelt meanwhile. Fable's opt-in view is not adopted.
+- **Condition 8:** the two existing-path concurrency tests are accepted as the pre-acceptance evidence. Tests for the future route are still owed in S2 and S3 before this record may say the route works.
+
+This does not accept ADR 0087. Gate item 1 is unchanged, the five BLOCKED and three NEEDS-FIXES conditions stay open, and nothing beyond the test-only S0 is authorized.
 
 ### The ADR 0006 amendment (gate item 3)
 
