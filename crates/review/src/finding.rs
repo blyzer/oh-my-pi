@@ -147,9 +147,10 @@ fn is_blank(text: &str) -> bool {
 
 /// The lifecycle state of a finding.
 ///
-/// ADR 0082 G6 fixes who sets each state; [`FindingState::set_by`] states it.
-/// The table of legal moves from one state to another is not part of this
-/// type: B8 assigns it to the lifecycle-operations slice.
+/// ADR 0082 G6 fixes who sets each state. Who sets it, and which moves from one
+/// state to another are legal, is the table of
+/// [`can_become`](crate::can_become) (S4 R7): the transition into `Open` has
+/// two setters, so the setter is not a function of the state alone.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingState {
@@ -172,6 +173,8 @@ pub enum FindingState {
 }
 
 /// Who or what sets a lifecycle state (ADR 0082 G6).
+///
+/// [`can_become`](crate::can_become) is the only source of a setter.
 #[derive(
 	Clone,
 	Copy,
@@ -198,20 +201,6 @@ pub enum StateSetter {
 	Revalidation,
 	/// A re-review that finds the finding gone.
 	ReReview,
-}
-
-impl FindingState {
-	/// Who may set this state.
-	pub const fn set_by(&self) -> StateSetter {
-		match self {
-			Self::Open => StateSetter::Reviewer,
-			Self::Fixed | Self::RejectedWithReason { .. } | Self::Waived => {
-				StateSetter::HumanOrApproval
-			},
-			Self::Obsolete => StateSetter::Revalidation,
-			Self::VerifiedResolved => StateSetter::ReReview,
-		}
-	}
 }
 
 /// What a re-review matches a finding on (ADR 0082 O9).
@@ -392,43 +381,6 @@ mod tests {
 	#[test]
 	fn acknowledged_is_not_a_state() {
 		assert!(serde_json::from_value::<FindingState>(json!({"kind": "acknowledged"})).is_err());
-	}
-
-	#[test]
-	fn g6_names_who_sets_each_state() {
-		let expected = [
-			StateSetter::Reviewer,
-			StateSetter::HumanOrApproval,
-			StateSetter::HumanOrApproval,
-			StateSetter::HumanOrApproval,
-			StateSetter::Revalidation,
-			StateSetter::ReReview,
-		];
-		for (state, setter) in every_state().iter().zip(expected) {
-			assert_eq!(state.set_by(), setter, "{state:?}");
-		}
-	}
-
-	#[test]
-	fn obsolete_is_set_by_a_head_change_and_never_by_a_re_review() {
-		assert_eq!(FindingState::Obsolete.set_by(), StateSetter::Revalidation);
-		assert_eq!(FindingState::VerifiedResolved.set_by(), StateSetter::ReReview);
-		assert_ne!(FindingState::Obsolete.set_by(), FindingState::VerifiedResolved.set_by());
-	}
-
-	#[test]
-	fn setter_names_are_stable() {
-		let all = [
-			(StateSetter::Reviewer, "reviewer"),
-			(StateSetter::HumanOrApproval, "human_or_approval"),
-			(StateSetter::Revalidation, "revalidation"),
-			(StateSetter::ReReview, "re_review"),
-		];
-		for (setter, name) in all {
-			assert_eq!(serde_json::to_value(setter).expect("serialize setter"), json!(name));
-			assert_eq!(setter.to_string(), name);
-			assert_eq!(round_trip(&setter), setter);
-		}
 	}
 
 	#[test]
