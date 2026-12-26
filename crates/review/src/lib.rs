@@ -17,6 +17,7 @@ use strum::{Display, EnumString, IntoStaticStr};
 mod coverage;
 mod event;
 mod finding;
+mod fold;
 mod git;
 mod provenance;
 mod recorded;
@@ -36,6 +37,7 @@ pub use finding::{
 	Finding, FindingCategory, FindingFingerprint, FindingId, FindingPublication, FindingState,
 	RejectionReason, RejectionReasonError, StateSetter,
 };
+pub use fold::{FoldError, FoldedSession, ReviewFold, carried_publication, fold};
 pub use git::{ReviewTarget, Revision, RevisionError, TargetRef};
 pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;

@@ -151,7 +151,7 @@ const fn guarded(
 	}
 }
 
-fn session_base(session: &ReviewSession) -> Option<&Revision> {
+pub fn session_base(session: &ReviewSession) -> Option<&Revision> {
 	session.target.known().map(|target| target.endpoints().0)
 }
 
@@ -187,13 +187,16 @@ fn predecessor_holds(record: &Finding, ctx: &GuardContext<'_>) -> bool {
 		.iter()
 		.filter(|earlier| session_base(earlier) == Some(base))
 		.flat_map(|earlier| &earlier.findings)
-		.any(|held| {
-			held.details == record.details
-				&& held.category == record.category
-				&& held.source == record.source
-				&& held.anchor == record.anchor
-				&& held.target == record.target
-		})
+		.any(|held| predecessor_equal(held, record))
+}
+
+/// The equality of guard P: details, category, source, anchor and target.
+pub fn predecessor_equal(held: &Finding, record: &Finding) -> bool {
+	held.details == record.details
+		&& held.category == record.category
+		&& held.source == record.source
+		&& held.anchor == record.anchor
+		&& held.target == record.target
 }
 
 /// Guard C: carried, with guard P, and the session's baseline is recorded.
