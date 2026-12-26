@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. On 2026-12-25 the owner accepted placement 1 revision 2, authorizing S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Built on 2026-12-25 and 2026-12-26: S2 (the off switch, `807377af76`), S3 (scopes, `9009a26b55`), S4 (the ceiling and the omission records, `33d573130f`), S5 (telemetry in the receipts, `5b2b317cd3`) and the marker-cap half of S6 (`c71777ae5c`). Each ran on the remote runners (omp-ai, omp-driver and the dependents pass; clippy clean on the changed lines); omp-e2e has seven known failures that fail the same way on the commit before S2 (the runner sandbox cannot raise loopback; checked on BuildBuddy on 2026-12-26). An OpenAI-route review of 2026-12-26, partial and not owner-reviewed, found two defects in the built slices; both are fixed in `8978d750d7`, and Devin and Codex, which the review did not name, followed in `407eba8fef` (see "Review of S2 to S6"). S7, the `auto` re-keying half of S6 and every production `CachePoint` producer are not built. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)". On 2026-12-26 the owner authorized the M3 slice (strip explicit `CachePoint` parts under Off, the privacy ceiling and `disable_prompt_caching`, recorded as `PolicyDisabled`, not counted toward the cap). That authorization does not cover a production `CachePoint` producer, the `auto` re-keying half of S6, or S7. The slice is not built yet.
+- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. On 2026-12-25 the owner accepted placement 1 revision 2, authorizing S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Built on 2026-12-25 and 2026-12-26: S2 (the off switch, `807377af76`), S3 (scopes, `9009a26b55`), S4 (the ceiling and the omission records, `33d573130f`), S5 (telemetry in the receipts, `5b2b317cd3`) and the marker-cap half of S6 (`c71777ae5c`). Each ran on the remote runners (omp-ai, omp-driver and the dependents pass; clippy clean on the changed lines); omp-e2e has seven known failures that fail the same way on the commit before S2 (the runner sandbox cannot raise loopback; checked on BuildBuddy on 2026-12-26). An OpenAI-route review of 2026-12-26, partial and not owner-reviewed, found two defects in the built slices; both are fixed in `8978d750d7`, and Devin and Codex, which the review did not name, followed in `407eba8fef` (see "Review of S2 to S6"). S7, the `auto` re-keying half of S6 and every production `CachePoint` producer are not built. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)". On 2026-12-26 the owner authorized the M3 slice (strip explicit `CachePoint` parts under Off, the privacy ceiling and `disable_prompt_caching`, recorded as `PolicyDisabled`, not counted toward the cap). That authorization does not cover a production `CachePoint` producer, the `auto` re-keying half of S6, or S7. Built in `c1ed923de5`, local only and not attested.
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -434,7 +434,7 @@ The ceiling (R5) then clamps the result. The ceiling is not a precedence level: 
   - no `prompt_cache_key`, whether it comes from the affinity or from adapter options
   - no `prompt_cache_retention` and no `prompt_cache_options`
   - no Responses request-level `cache_control`
-- **Exception: explicit `CachePoint` parts.** They keep today's behaviour under Off, under the ceiling and under the route flag until M3 is built. The owner answered P1-Q8 on 2026-12-25 (yes: explicit parts are stripped too), so this text describes the built behaviour, which is behind that answer (amended 2026-12-26). No slice may add a production `CachePoint` producer before M3 is built. The advisor found none outside codec lowering and the stored-conversation round trip.
+- **Exception: explicit `CachePoint` parts.** M3, built in `c1ed923de5`, strips them under Off, the privacy ceiling and the route flag. No slice may add a production `CachePoint` producer. The advisor found none outside codec lowering and the stored-conversation round trip.
 - `Require(Short)` or `Require(Session)` from the caller under Off is rejected before sending (R5).
 - Defects this fixes (read 2026-12-25):
   - Router: `none` adds a Required `chat.prompt_cache`, so an off request fails on a model without `chat.prompt_caching`.
@@ -509,7 +509,7 @@ No managed or admin config layer exists. The `con` origins are Default, Archive,
 
 **What it does not block.**
 - `short` still retains: the provider keeps the cached prefix for the short TTL. Only `none` stops retention.
-- Explicit `CachePoint` parts are not bound by the ceiling, the off switch or the route flag until M3 is built. The owner answered P1-Q8 on 2026-12-25 (yes: explicit parts are stripped too), so this text describes the built behaviour, which is behind that answer (amended 2026-12-26) (R2). Until then the owner's privacy and retention requirement is recorded as met for automatic fields only.
+- Explicit `CachePoint` parts are stripped under Off, the privacy ceiling and the route flag (M3, `c1ed923de5`) (R2).
 
 ### R6. Cache-key rule split (settled)
 
@@ -577,7 +577,7 @@ The layer that omits a field records it, with the shared `receipt::Adjustment` (
 
 ### R10. Complete delta table (today, then this revision)
 
-In rows 1 to 6, "not sent" and "stripped" cover automatic cache fields. Explicit `CachePoint` parts are the exception in R2 until M3 is built (P1-Q8 was answered yes on 2026-12-25; the built code is behind that answer, amended 2026-12-26).
+In rows 1 to 6, "not sent" and "stripped" cover automatic cache fields. Explicit `CachePoint` parts are stripped under Off (M3, `c1ed923de5`).
 
 | # | Case | Today | Revision | Billing or behaviour | Slice |
 |---|---|---|---|---|---|
@@ -676,7 +676,7 @@ The draft's item 8 tests stay, with three changes. `anthropic_cache_off_body_equ
 - **S6, `auto` re-keying half.** It waits on the second half of P1-Q1.
 - **S7: `12h` (R3).** It is not authorized. `12h` has no production path, and the meaning of `Long` on GPT-5.6 and later is open.
 
-No ready slice may add a production `CachePoint` producer. Explicit `CachePoint` parts keep today's behaviour until M3 is built (P1-Q8 was answered yes on 2026-12-25; the built code is behind that answer, amended 2026-12-26).
+No ready slice may add a production `CachePoint` producer. Explicit `CachePoint` parts are stripped under Off (M3, `c1ed923de5`).
 
 ### Council settled, as amended
 
@@ -763,7 +763,7 @@ On 2026-12-26 the owner answered a form with four points from the review above. 
 - **S4-2: keep M4, fix the code.** Landed locally in `6fad666bd2`. The red run saw 1 record where 2 were required; the focused test then passed. Not attested yet.
 - **Tests: build both.** Landed locally. S2-2 is `5935643732`. S5-1 is `37f564baae`. Not attested yet.
 
-**What the owner should know.** The S6-1 text fix removes the contradiction in the text, not the gap in the code: `none`, the privacy ceiling and the route flag still leave explicit `CachePoint` parts in the request (`anthropic.rs:1782`), and M3 (strip them first) is a provisional answer that no slice authorizes yet. Until it is built the privacy requirement, "Off means off", is met for automatic fields only. The owner authorized that slice on 2026-12-26. It is not built yet, so Off still means off for automatic fields only.
+**What the owner should know.** The S6-1 text fix removed a contradiction in the text. The code gap it named is closed in `c1ed923de5`: Off, including the route flag, removes explicit `CachePoint` parts before the cap and records `prompt_cache.policy_disabled`. A short ceiling still keeps an explicit marker. Local only and not attested. This does not authorize a production `CachePoint` producer.
 
 ## Provisional answers of 2026-12-25 on explicit-marker overflow
 
