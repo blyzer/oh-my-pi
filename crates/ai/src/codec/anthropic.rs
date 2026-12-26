@@ -1392,7 +1392,8 @@ pub fn lower_chat(
 }
 
 /// [`lower_chat`], also returning the explicit cache markers the marker budget
-/// removed from the body, in wire order (ADR 0084 R4).
+/// removed from the body, in wire order (ADR 0084 R4). The budget is
+/// [`cache_marker_cap`] of `policy`.
 fn lower_chat_budgeted(
 	model: Str,
 	provider: &ProviderId<str>,
@@ -1567,7 +1568,7 @@ fn lower_chat_budgeted(
 	if let Some(tier) = setting_value(&request.service_tier) {
 		lower_service_tier(&mut body, tier)?;
 	}
-	let over_budget = budget_cache_breakpoints(&mut body, automatic_ttl);
+	let over_budget = budget_cache_breakpoints(&mut body, automatic_ttl, cache_marker_cap(policy));
 	Ok((body, over_budget))
 }
 fn lower_service_tier(body: &mut MessagesRequest, tier: &ServiceTier) -> Result<(), Error> {
@@ -1807,6 +1808,16 @@ fn apply_cache(block: &mut ContentBlock, marker: CacheControl) -> Result<(), Err
 /// (tools, system, and message blocks together).
 const MAX_CACHE_BREAKPOINTS: usize = 4;
 
+/// The marker cap of one route (ADR 0084 R4 item 3): the catalog's
+/// `maximum_checkpoints`, never above [`MAX_CACHE_BREAKPOINTS`]. A route
+/// without a catalog value gets [`MAX_CACHE_BREAKPOINTS`].
+fn cache_marker_cap(policy: &WirePolicy) -> usize {
+	policy
+		.cache
+		.maximum_checkpoints
+		.map_or(MAX_CACHE_BREAKPOINTS, |maximum| usize::from(maximum).min(MAX_CACHE_BREAKPOINTS))
+}
+
 const fn ephemeral(ttl: CacheTtl) -> CacheControl {
 	CacheControl { kind: CacheControlKind::Ephemeral, ttl, scope: None }
 }
@@ -1919,7 +1930,11 @@ impl Anchor {
 	}
 }
 
-/// Enforces the four-breakpoint ceiling and places automatic breakpoints.
+/// Enforces the marker cap and places automatic breakpoints.
+///
+/// `cap` is the route's [`cache_marker_cap`]: four, or a lower catalog
+/// maximum. With a lower cap the positions below are filled in the same order
+/// until the cap is reached, and a cap of zero leaves no marker in the body.
 ///
 /// Anthropic caches the prefix `tools -> system -> messages` up to each
 /// marked block and documents at most four markers per request. Stamping every
@@ -1946,6 +1961,7 @@ impl Anchor {
 fn budget_cache_breakpoints(
 	body: &mut MessagesRequest,
 	ttl: Option<CacheTtl>,
+	cap: usize,
 ) -> SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> {
 	let mut marked: SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> = SmallVec::new();
 	for (index, tool) in body.tools.iter_mut().enumerate() {
@@ -1966,8 +1982,8 @@ fn budget_cache_breakpoints(
 		}
 	}
 	// `marked` holds every explicit marker in wire order; clear the earliest
-	// beyond the ceiling.
-	let overflow = marked.len().saturating_sub(MAX_CACHE_BREAKPOINTS);
+	// beyond the cap.
+	let overflow = marked.len().saturating_sub(cap);
 	for anchor in &marked[..overflow] {
 		if let Some(slot) = anchor.slot(body) {
 			*slot = None;
@@ -1975,8 +1991,7 @@ fn budget_cache_breakpoints(
 	}
 	let dropped: SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> = marked.drain(..overflow).collect();
 	let Some(ttl) = ttl else { return dropped };
-	let free = MAX_CACHE_BREAKPOINTS - marked.len();
-	if free == 0 {
+	if marked.len() >= cap {
 		return dropped;
 	}
 	let mut candidates: SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> = SmallVec::new();
@@ -2009,7 +2024,7 @@ fn budget_cache_breakpoints(
 	}
 	candidates.extend(previous);
 	for anchor in candidates {
-		if marked.contains(&anchor) || marked.len() >= MAX_CACHE_BREAKPOINTS {
+		if marked.contains(&anchor) || marked.len() >= cap {
 			continue;
 		}
 		if let Some(slot) = anchor.slot(body).filter(|slot| slot.is_none()) {
@@ -4634,6 +4649,18 @@ mod tests {
 		affinity: &CallAffinity,
 		disable_prompt_caching: bool,
 	) -> Result<EncodedRequest, Error> {
+		encode_anthropic_request_with_policy(kind, request, affinity, disable_prompt_caching, |_| {})
+	}
+
+	/// [`encode_anthropic_request`] over a copy of the embedded route's wire
+	/// policy that `adjust_policy` has changed.
+	fn encode_anthropic_request_with_policy(
+		kind: CredentialKind,
+		request: ChatRequest,
+		affinity: &CallAffinity,
+		disable_prompt_caching: bool,
+		adjust_policy: impl FnOnce(&mut WirePolicy),
+	) -> Result<EncodedRequest, Error> {
 		let catalog = Catalog::embedded();
 		let model = catalog
 			.models()
@@ -4669,9 +4696,11 @@ mod tests {
 			endpoint: route.endpoint.clone(),
 			wire_model,
 		};
-		let policy = catalog
+		let mut policy = catalog
 			.wire_policy(&model.wire_policy)
-			.expect("Anthropic wire policy");
+			.expect("Anthropic wire policy")
+			.clone();
+		adjust_policy(&mut policy);
 		let request_id = RequestId::new("anthropic-oauth-fingerprint");
 		let context = EncodeContext {
 			request_id: &request_id,
@@ -4682,7 +4711,7 @@ mod tests {
 			}),
 			route: &route,
 			target: Some(&target),
-			policy,
+			policy: &policy,
 			affinity,
 			..EncodeContext::default()
 		};
@@ -4957,6 +4986,170 @@ mod tests {
 			);
 			assert_eq!(six.adjustments, [over_budget.clone(), over_budget.clone()]);
 		}
+	}
+
+	/// The automatic markers of `request` under a catalog marker maximum, in
+	/// wire order.
+	fn anchors_under_maximum(request: &ChatRequest, maximum: Option<u8>) -> Vec<Anchor> {
+		let mut policy = WirePolicy::baseline();
+		policy.cache.maximum_checkpoints = maximum;
+		let mut body = lower_with_policy(request, &policy, None, None);
+		markers(&mut body)
+			.into_iter()
+			.map(|(anchor, _)| anchor)
+			.collect()
+	}
+
+	/// ADR 0084 R4 item 3 and R10 row 14: the marker cap is
+	/// `min(catalog maximum, 4)`. A lower catalog maximum keeps the automatic
+	/// positions in budget order (tip, system tail, tool tail, previous turn)
+	/// until the cap is reached, and a higher one still stops at four.
+	/// Explicit markers beyond a lowered cap are dropped, earliest first, and
+	/// each is recorded as one `BudgetExceeded` omission.
+	#[test]
+	fn anthropic_marker_cap_follows_catalog_maximum() {
+		use crate::receipt::FeatureId;
+
+		let request = agent_chat(5, 7, Setting::Prefer(CacheRetention::Short));
+		let full = anchors_under_maximum(&request, None);
+		let [tool, system, previous, tip] = full[..] else {
+			panic!("an agent history fills the four positions: {full:?}");
+		};
+		assert!(matches!(tool, Anchor::Tool(_)), "{full:?}");
+		assert!(matches!(system, Anchor::System(_)), "{full:?}");
+		assert_ne!(previous, tip);
+		for (maximum, expected) in [
+			(0, vec![]),
+			(1, vec![tip]),
+			(2, vec![system, tip]),
+			(3, vec![tool, system, tip]),
+			(4, full.clone()),
+			(5, full.clone()),
+			(u8::MAX, full),
+		] {
+			assert_eq!(
+				anchors_under_maximum(&request, Some(maximum)),
+				expected,
+				"catalog maximum {maximum}"
+			);
+		}
+
+		// Three explicit markers, through the codec, under lowered caps.
+		let none = CallAffinity::none();
+		let encode = |maximum: u8, retention: Setting<CacheRetention>| {
+			let mut request = cacheable_chat(retention);
+			let mut messages = request.messages.to_vec();
+			for n in 0..3 {
+				messages.push(message(Role::User, vec![
+					text_part(&format!("turn {n}")),
+					CanonicalContentPart::CachePoint(CacheRetention::Short),
+				]));
+				messages.push(message(Role::Assistant, vec![text_part("ok")]));
+			}
+			messages.push(message(Role::User, vec![text_part("next")]));
+			request.messages = messages.into();
+			encode_anthropic_request_with_policy(
+				CredentialKind::ApiKey,
+				request,
+				&none,
+				false,
+				|policy| policy.cache.maximum_checkpoints = Some(maximum),
+			)
+			.expect("request encodes")
+		};
+		// Texts of the message blocks that carry a marker, in wire order.
+		let marked = |encoded: &EncodedRequest| -> Vec<String> {
+			let body: Value = serde_json::from_str(&encoded_body_text(encoded)).expect("body is JSON");
+			body["messages"]
+				.as_array()
+				.expect("messages")
+				.iter()
+				.filter_map(|message| message["content"].as_array())
+				.flatten()
+				.filter(|block| block.get("cache_control").is_some())
+				.map(|block| {
+					block["text"]
+						.as_str()
+						.expect("marked text block")
+						.to_owned()
+				})
+				.collect()
+		};
+		let over_budget = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.budget_exceeded"),
+		};
+		let cases: [(u8, &[&str]); 4] = [
+			(3, &["turn 0", "turn 1", "turn 2"]),
+			(2, &["turn 1", "turn 2"]),
+			(1, &["turn 2"]),
+			(0, &[]),
+		];
+		for retention in [Setting::Unset, Setting::Prefer(CacheRetention::Short)] {
+			for (maximum, kept) in cases {
+				let encoded = encode(maximum, retention.clone());
+				assert_eq!(marked(&encoded), kept, "catalog maximum {maximum}, {retention:?}");
+				// The explicit markers fill the cap, so no automatic marker is
+				// added anywhere in the body.
+				assert_eq!(
+					encoded_body_text(&encoded)
+						.matches("\"cache_control\"")
+						.count(),
+					kept.len(),
+					"catalog maximum {maximum}, {retention:?}"
+				);
+				assert_eq!(
+					encoded.adjustments,
+					vec![over_budget.clone(); 3 - kept.len()],
+					"catalog maximum {maximum}, {retention:?}"
+				);
+			}
+		}
+	}
+
+	/// ADR 0084 R4 item 3 and R10 row 14: without a catalog maximum the cap is
+	/// four, so the body is byte-identical to the one under a catalog maximum
+	/// of four. No direct Anthropic model carries a catalog maximum today, so
+	/// none of them changes.
+	#[test]
+	fn anthropic_marker_cap_is_four_without_catalog_value() {
+		let absent = WirePolicy::baseline();
+		assert_eq!(absent.cache.maximum_checkpoints, None);
+		assert_eq!(cache_marker_cap(&absent), MAX_CACHE_BREAKPOINTS);
+		let mut four = WirePolicy::baseline();
+		four.cache.maximum_checkpoints = Some(4);
+		for retention in [CacheRetention::Short, CacheRetention::Long] {
+			let request = agent_chat(40, 60, Setting::Prefer(retention));
+			let body = lower_with_policy(&request, &absent, None, None);
+			assert_eq!(wire_marker_count(&body), MAX_CACHE_BREAKPOINTS, "{retention:?}");
+			assert_eq!(
+				serde_json::to_vec(&body).unwrap(),
+				serde_json::to_vec(&lower_with_policy(&request, &four, None, None)).unwrap(),
+				"{retention:?}"
+			);
+		}
+
+		let catalog = Catalog::embedded();
+		let mut direct = 0_usize;
+		for model in catalog.models() {
+			let is_direct = model
+				.routes
+				.iter()
+				.filter_map(|id| catalog.route(id))
+				.any(|route| {
+					route.provider.as_str() == "anthropic" && route.codec.as_str() == "anthropic"
+				});
+			if !is_direct {
+				continue;
+			}
+			let policy = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("Anthropic wire policy");
+			assert_eq!(policy.cache.maximum_checkpoints, None, "{:?}", model.key);
+			assert_eq!(cache_marker_cap(policy), MAX_CACHE_BREAKPOINTS, "{:?}", model.key);
+			direct += 1;
+		}
+		assert!(direct > 0, "the embedded catalog has direct Anthropic models");
 	}
 
 	#[test]
