@@ -2715,6 +2715,76 @@ mod tests {
 		assert_eq!(std_fs::read(&sibling).expect("sibling bytes"), b"ok");
 	}
 
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn write_tool_cannot_reach_the_adw_tree() {
+		let home = std::env::var_os("HOME")
+			.or_else(|| std::env::var_os("USERPROFILE"))
+			.expect("home");
+		let sandbox = tempfile::tempdir_in(&home).expect("sandbox");
+		let real = std_fs::canonicalize(sandbox.path()).expect("canonical sandbox");
+		let workspace = real.join("workspace");
+		let data = real.join("data");
+		let adw = data.join("adw");
+		std_fs::create_dir_all(&workspace).expect("workspace");
+		std_fs::create_dir_all(&adw).expect("adw");
+		let journal = adw.join("run.oms");
+		std_fs::write(&journal, b"keep").expect("fixture");
+		std::os::unix::fs::symlink(&adw, workspace.join("alias")).expect("symlink");
+		let environment = crate::docserver::environment::Environment::new(
+			crate::docserver::ServerConfig::new(&workspace).expect("server config"),
+		)
+		.expect("environment");
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		tokio::spawn(async move {
+			let _ = crate::docserver::connection::serve_connection(
+				environment,
+				server,
+				crate::docserver::connection::ConnectionConfig::default(),
+			)
+			.await;
+		});
+		let host = DocumentHost::connect(client).await.expect("document host");
+		host.extend_protected_writes(&crate::exec_settings::protected_write_paths(&data, &real));
+		let relative = sandbox
+			.path()
+			.strip_prefix(&home)
+			.expect("home-relative sandbox");
+		let tilde = Path::new("~").join(relative).join("data/adw/run.oms");
+		for spelling in [
+			journal.clone(),
+			workspace.join("../data/adw/run.oms"),
+			workspace.join("alias/run.oms"),
+			tilde,
+		] {
+			let result = host
+				.write_plain(PlainWriteRequest {
+					path:            Str::from(spelling.to_string_lossy().into_owned()),
+					content:         Str::from("changed"),
+					format_policy:   FormatPolicy::Disabled,
+					guard_generated: false,
+				})
+				.await;
+			assert!(matches!(result, Err(WriteCommitError::Rejected(_))), "{spelling:?}: {result:?}");
+		}
+		assert_eq!(std_fs::read(journal).expect("journal"), b"keep");
+		use omp_tools::write::SpecialWriteControl;
+		let control = SpecialWriteControl::new();
+		let archive = format!("{}:member.txt", adw.join("runs").join("planted.tar").display());
+		for spelling in [
+			archive.clone(),
+			format!("../data/adw/runs/planted.tar:member.txt"),
+			format!("alias/runs/planted.tar:member.txt"),
+		] {
+			let label = spelling.clone();
+			let result = host
+				.write_archive_member(Str::from(spelling), Bytes::from_static(b"x"), control.clone())
+				.await;
+			assert!(result.is_err(), "{label}: {result:?}");
+		}
+		assert!(!adw.join("runs").join("planted.tar").exists(), "archive write created a file");
+	}
+
 	#[test]
 	fn generated_file_markers_and_suffixes_are_blocked() {
 		assert!(auto_generated_file(
@@ -3317,7 +3387,9 @@ fn write_archive_member_blocking(
 	if !control.begin_effects() {
 		return Err(special_write_cancelled());
 	}
+	refuse_host_protected_write(host, &final_path)?;
 	if let Some(parent) = final_path.parent() {
+		refuse_host_protected_write(host, parent)?;
 		std_fs::create_dir_all(parent).map_err(special_fault)?;
 	}
 	atomic_replace(&final_path, |output| match (format_for_path(&final_path), exists) {
@@ -3489,6 +3561,7 @@ fn write_sqlite_row_blocking(
 	if !control.begin_effects() {
 		return Err(special_write_cancelled());
 	}
+	refuse_host_protected_write(host, &absolute)?;
 	let mut connection = rusqlite::Connection::open_with_flags(
 		&absolute,
 		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
@@ -3515,6 +3588,14 @@ fn write_sqlite_row_blocking(
 		operation:     mutation.operation,
 		snapshot_tag:  None,
 	}))
+}
+
+fn refuse_host_protected_write(
+	host: &DocumentHost,
+	target: &std::path::Path,
+) -> Result<(), backends::Fault> {
+	crate::exec_settings::refuse_protected_write(target, host.protected_writes().as_ref())
+		.map_err(special_fault)
 }
 
 /// Resolves an archive or SQLite write target; the calling invocation's
@@ -3566,6 +3647,7 @@ fn resolve_special_write_path(
 	if let Some(scope) = scope {
 		scope.admit_path(&resolved)?;
 	}
+	refuse_host_protected_write(host, &resolved)?;
 	Ok(resolved)
 }
 

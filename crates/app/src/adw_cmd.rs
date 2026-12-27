@@ -156,10 +156,9 @@ fn create_run_log(
 	host: &ProductionAdwHost,
 ) -> miette::Result<(omp_journal::runlog::RunLog, PathBuf)> {
 	let run = omp_core::ulid::Ulid::generate().to_string();
-	let path = data_dir.join("adw").join("runs").join(format!("{run}.oms"));
-	if let Some(parent) = path.parent() {
-		std::fs::create_dir_all(parent).into_diagnostic()?;
-	}
+	let path = omp_journal::create_adw_directory(data_dir, "runs")
+		.into_diagnostic()?
+		.join(format!("{run}.oms"));
 	let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
 	let head = omp_vcs::detect(&root)
 		.ok()
@@ -182,7 +181,7 @@ fn create_run_log(
 		workspace_head: head.map(Str::from),
 		created: Str::from(jiff::Timestamp::now().to_string()),
 	};
-	let log = omp_journal::runlog::RunLog::create(&path, start)
+	let log = omp_journal::runlog::RunLog::create_private(&path, start)
 		.map_err(|error| miette::miette!("could not create run log: {error}"))?;
 	Ok((log, path))
 }

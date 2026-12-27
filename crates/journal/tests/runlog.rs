@@ -57,6 +57,23 @@ fn review_closed() -> RunRecord {
 	}))
 }
 
+#[cfg(unix)]
+#[test]
+fn private_run_log_has_owner_only_mode() {
+	use std::os::unix::fs::PermissionsExt as _;
+	let dir = tempfile::tempdir().expect("directory");
+	let path = dir.path().join("run.oms");
+	let _log = RunLog::create_private(&path, start("digest")).expect("run log");
+	assert_eq!(
+		std::fs::metadata(path)
+			.expect("journal")
+			.permissions()
+			.mode()
+			& 0o777,
+		0o600
+	);
+}
+
 fn start(digest: &str) -> RunStart {
 	RunStart {
 		run:                 Str::new_static("01RUN"),

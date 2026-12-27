@@ -290,6 +290,17 @@ impl Session {
 		Self::initialize(journal, components, blobs)
 	}
 
+	/// Creates a new owner-only session journal.
+	pub fn create_private(
+		path: impl AsRef<Path>,
+		components: ComponentRegistry,
+	) -> Result<Self, SessionError> {
+		let journal = Journal::create_private(path)?;
+		let root = journal.path().parent().unwrap_or_else(|| Path::new("."));
+		let blobs = BlobStore::open_private(root)?;
+		Self::initialize(journal, components, blobs)
+	}
+
 	/// Creates a new journal whose content-addressed references all resolve
 	/// through the supplied session blob store.
 	pub fn create_with_blob_store(

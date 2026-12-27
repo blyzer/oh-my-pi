@@ -8816,6 +8816,7 @@ version = "2.0.0"
 dependencies = [
  "bytes",
  "cap-std",
+ "libc",
  "memchr",
  "omp-ar",
  "omp-core",

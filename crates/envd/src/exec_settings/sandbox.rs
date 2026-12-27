@@ -587,7 +587,11 @@ pub const OWNER_RUN_DIR: &str = "run";
 /// files are also denied to sandboxed reads (see [`is_credential_store_path`]).
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
-	candidates.extend([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)]);
+	candidates.extend([
+		data_dir.join(EVALGATE_STORE_DIR),
+		data_dir.join(OWNER_RUN_DIR),
+		data_dir.join("adw"),
+	]);
 	candidates.extend(credential_store_paths(data_dir));
 	// The config root holds `config.cfg`, the agent assets and the cfg scripts
 	// (`~/.o2`, or `OMP_CONFIG_DIR`). The active profile directory sits under
@@ -656,7 +660,11 @@ fn protected_paths_for_host(data_dir: Option<&Path>, home: Option<&Path>) -> Vec
 		(Some(data_dir), Some(home)) => protected_write_paths(data_dir, home),
 		(Some(data_dir), None) => {
 			let mut paths = std::iter::once(data_dir.join("ext"))
-				.chain([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)])
+				.chain([
+					data_dir.join(EVALGATE_STORE_DIR),
+					data_dir.join(OWNER_RUN_DIR),
+					data_dir.join("adw"),
+				])
 				.chain(credential_store_paths(data_dir))
 				.map(protected_spelling)
 				.collect::<Vec<_>>();
@@ -1199,6 +1207,7 @@ mod tests {
 			real.join("data-real/ext"),
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
+			real.join("data-real/adw"),
 			canonical_extension_root,
 			config_root,
 			profile_dir,
@@ -1293,7 +1302,11 @@ mod tests {
 		// The config root contains the extension root, so it is one more entry.
 		let mut expected = vec![extension_root, omp_core::dirs::config_dir(&home)];
 		expected.extend(credential_store_paths(&data_dir));
-		expected.extend([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)]);
+		expected.extend([
+			data_dir.join(EVALGATE_STORE_DIR),
+			data_dir.join(OWNER_RUN_DIR),
+			data_dir.join("adw"),
+		]);
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
 	}
@@ -1316,6 +1329,7 @@ mod tests {
 			real.join("data-real/ext"),
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
+			real.join("data-real/adw"),
 		];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();

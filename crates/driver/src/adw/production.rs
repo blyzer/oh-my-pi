@@ -326,8 +326,7 @@ impl ProductionAdwHost {
 		cancel: &CancellationToken,
 	) -> Result<Str, ProductionError> {
 		let registry = ExecutorRegistry::from_ctx(&self.ctx);
-		let journals = self.data_dir.join("adw").join("delegated");
-		fs::create_dir_all(&journals)?;
+		let journals = omp_journal::create_adw_directory(&self.data_dir, "delegated")?;
 		let stem: String = phase
 			.name
 			.as_str()
@@ -344,7 +343,7 @@ impl ProductionAdwHost {
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_millis());
 		let path = journals.join(format!("{stem}-{attempt}-{stamp}.oms"));
-		let mut session = Session::create(&path, ComponentRegistry::standard())
+		let mut session = Session::create_private(&path, ComponentRegistry::standard())
 			.map_err(ProductionError::DelegatedJournal)?;
 		let answer = run_delegated_prompt(
 			&registry,

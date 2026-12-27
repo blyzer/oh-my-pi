@@ -40,6 +40,54 @@ const READ_BUFFER: usize = 64 << 10;
 /// Conventional journal file extension.
 pub const FILE_EXTENSION: &str = "oms";
 
+#[cfg(unix)]
+pub(crate) fn refuse_symlink_directory(path: &Path) -> io::Result<()> {
+	let metadata = fs::symlink_metadata(path)?;
+	if metadata.file_type().is_symlink() {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink directory"));
+	}
+	if !metadata.is_dir() {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "path is not a directory"));
+	}
+	Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn fchmod_dir_private_no_follow(path: &Path) -> io::Result<()> {
+	use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+	refuse_symlink_directory(path)?;
+	let directory = OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+		.open(path)?;
+	directory.set_permissions(fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(unix)]
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+	match fs::symlink_metadata(path) {
+		Ok(_) => refuse_symlink_directory(path),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => {
+			let mut builder = fs::DirBuilder::new();
+			use std::os::unix::fs::DirBuilderExt as _;
+			builder.mode(0o700);
+			match builder.create(path) {
+				Ok(()) => fchmod_dir_private_no_follow(path),
+				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+					refuse_symlink_directory(path)
+				},
+				Err(error) => Err(error),
+			}
+		},
+		Err(error) => Err(error),
+	}
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+	fs::create_dir_all(path)
+}
+
 /// The invocation principal a session is named by: the lowercase hex SHA-256
 /// of its journal path as spelled.
 ///
@@ -55,6 +103,24 @@ pub fn session_principal(journal: &Path) -> Str {
 			.to_hex()
 			.as_str(),
 	)
+}
+
+/// Creates an owner-only ADW journal directory and returns its path.
+///
+/// # Errors
+///
+/// Returns an I/O error if a directory cannot be created or secured.
+pub fn create_adw_directory(data_dir: &Path, leaf: &str) -> io::Result<PathBuf> {
+	if !matches!(leaf, "runs" | "delegated") {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid ADW journal directory"));
+	}
+	fs::create_dir_all(data_dir)?;
+	let adw = data_dir.join("adw");
+	create_private_directory(&adw)?;
+	#[cfg(unix)]
+	fchmod_dir_private_no_follow(&adw)?;
+	create_private_directory(&adw.join(leaf))?;
+	Ok(adw.join(leaf))
 }
 
 /// The single writer for one session journal.
@@ -102,7 +168,36 @@ impl Journal {
 		path: impl AsRef<Path>,
 		vocabulary: Vocabulary,
 	) -> Result<Self, JournalError> {
-		let path = path.as_ref().to_path_buf();
+		Self::create_inner(path.as_ref(), vocabulary, false)
+	}
+
+	/// Creates an owner-only journal with the supplied vocabulary.
+	///
+	/// # Errors
+	///
+	/// As [`Self::create_with`].
+	pub fn create_private_with(
+		path: impl AsRef<Path>,
+		vocabulary: Vocabulary,
+	) -> Result<Self, JournalError> {
+		Self::create_inner(path.as_ref(), vocabulary, true)
+	}
+
+	/// Creates an owner-only journal with the built-in vocabulary.
+	///
+	/// # Errors
+	///
+	/// As [`Self::create`].
+	pub fn create_private(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+		Self::create_private_with(path, Vocabulary::builtin())
+	}
+
+	fn create_inner(
+		path: &Path,
+		vocabulary: Vocabulary,
+		private: bool,
+	) -> Result<Self, JournalError> {
+		let path = path.to_path_buf();
 		if let Some(parent) = path
 			.parent()
 			.filter(|parent| !parent.as_os_str().is_empty())
@@ -111,11 +206,16 @@ impl Journal {
 		}
 		let namespace = JournalNamespaceLock::acquire_shared(&path)?;
 		let lock = WriterLock::acquire(&path)?;
-		let file = OpenOptions::new()
-			.create_new(true)
-			.append(true)
-			.read(true)
-			.open(&path)?;
+		let mut options = OpenOptions::new();
+		options.create_new(true).append(true).read(true);
+		#[cfg(unix)]
+		if private {
+			use std::os::unix::fs::OpenOptionsExt as _;
+			options.mode(0o600);
+		}
+		#[cfg(not(unix))]
+		let _ = private;
+		let file = options.open(&path)?;
 		Ok(Self {
 			path,
 			file,

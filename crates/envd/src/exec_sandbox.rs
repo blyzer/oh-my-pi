@@ -3347,6 +3347,45 @@ mod tests {
 		);
 	}
 
+	/// Scoped writes already refuse existing and future siblings of a nested
+	/// workspace.
+	#[test]
+	fn adw_workspace_sandbox_denies_sibling_run_journals() {
+		let dir = tempfile::tempdir().expect("base");
+		let base = fs::canonicalize(dir.path()).expect("base");
+		let adw = base.join("data/adw");
+		let workspace = adw.join("project");
+		let runs = adw.join("runs");
+		fs::create_dir_all(&workspace).expect("workspace");
+		fs::create_dir_all(&runs).expect("runs");
+		let settings = SandboxSettings {
+			protected_write_paths: vec![adw.clone()],
+			exclude_tmpdir: true,
+			exclude_slash_tmp: true,
+			..SandboxSettings::default()
+		};
+		let parts =
+			policy_parts(&settings, &workspace, WriteMode::Scoped, None, None).expect("policy");
+		assert!(
+			parts
+				.file_policy
+				.check_write(&workspace.join("file"))
+				.is_ok()
+		);
+		assert!(
+			parts
+				.file_policy
+				.check_write(&runs.join("run.oms"))
+				.is_err()
+		);
+		assert!(
+			parts
+				.file_policy
+				.check_write(&adw.join("future/run.oms"))
+				.is_err()
+		);
+	}
+
 	/// A protected location that contains a writable root is skipped only while
 	/// it is itself outside every writable root. When the workspace already
 	/// covers it, the deny stays, so a sibling of the nested root is not left

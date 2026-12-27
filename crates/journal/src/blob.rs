@@ -366,7 +366,8 @@ impl GcWalk<'_> {
 /// A filesystem-backed, content-addressed blob store.
 #[derive(Clone, Debug)]
 pub struct BlobStore {
-	root: PathBuf,
+	root:    PathBuf,
+	private: bool,
 }
 
 impl BlobStore {
@@ -377,9 +378,22 @@ impl BlobStore {
 	///
 	/// Returns [`Error::Io`] when the directory hierarchy cannot be created.
 	pub fn open(root: impl Into<PathBuf>) -> Result<Self, Error> {
-		let store = Self { root: root.into() };
-		fs::create_dir_all(store.blobs_dir())?;
-		fs::create_dir_all(store.tmp_dir())?;
+		Self::open_inner(root.into(), false)
+	}
+
+	/// Opens a store with owner-only directories.
+	///
+	/// # Errors
+	///
+	/// As [`Self::open`].
+	pub fn open_private(root: impl Into<PathBuf>) -> Result<Self, Error> {
+		Self::open_inner(root.into(), true)
+	}
+
+	fn open_inner(root: PathBuf, private: bool) -> Result<Self, Error> {
+		let store = Self { root, private };
+		store.create_dirs(&store.blobs_dir())?;
+		store.create_dirs(&store.tmp_dir())?;
 		sync_directory(&store.root)?;
 		sync_directory(&store.blobs_dir())?;
 		sync_directory(&store.tmp_dir())?;
@@ -391,6 +405,20 @@ impl BlobStore {
 			sync_directory(parent)?;
 		}
 		Ok(store)
+	}
+
+	fn create_dirs(&self, path: &Path) -> io::Result<()> {
+		if !self.private {
+			return fs::create_dir_all(path);
+		}
+		let relative = path.strip_prefix(&self.root).map_err(io::Error::other)?;
+		let mut current = self.root.clone();
+		crate::create_private_directory(&current)?;
+		for component in relative.components() {
+			current.push(component);
+			crate::create_private_directory(&current)?;
+		}
+		Ok(())
 	}
 
 	/// Returns the filesystem root that owns this blob namespace.
@@ -912,11 +940,11 @@ impl BlobStore {
 		Ok(())
 	}
 
-	fn prepare_destination(destination: &Path) -> Result<(), Error> {
+	fn prepare_destination(&self, destination: &Path) -> Result<(), Error> {
 		let parent = destination
 			.parent()
 			.ok_or_else(|| io::Error::other("blob destination has no parent"))?;
-		fs::create_dir_all(parent)?;
+		self.create_dirs(parent)?;
 		sync_directory(parent)?;
 		if let Some(first_fanout) = parent.parent() {
 			sync_directory(first_fanout)?;
@@ -929,7 +957,7 @@ impl BlobStore {
 
 	fn create_temp(&self) -> Result<(File, TemporaryPath), Error> {
 		let directory = self.tmp_dir();
-		fs::create_dir_all(&directory)?;
+		self.create_dirs(&directory)?;
 		loop {
 			let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 			let name = format!("{}-{sequence:016x}.blob", process::id());
@@ -1007,7 +1035,7 @@ impl BlobStage {
 			return Ok(reference);
 		}
 
-		BlobStore::prepare_destination(&destination)?;
+		self.store.prepare_destination(&destination)?;
 		BlobStore::commit(self.temporary, &destination)?;
 		Ok(reference)
 	}

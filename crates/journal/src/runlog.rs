@@ -523,7 +523,19 @@ impl RunLog {
 	///
 	/// [`RunLogError`] when the file exists or a record cannot be written.
 	pub fn create(path: impl AsRef<Path>, start: RunStart) -> Result<Self, RunLogError> {
-		let mut journal = Journal::create_with(path, vocabulary())?;
+		Self::initialize(Journal::create_with(path, vocabulary())?, start)
+	}
+
+	/// Creates an owner-only run journal.
+	///
+	/// # Errors
+	///
+	/// As [`Self::create`].
+	pub fn create_private(path: impl AsRef<Path>, start: RunStart) -> Result<Self, RunLogError> {
+		Self::initialize(Journal::create_private_with(path, vocabulary())?, start)
+	}
+
+	fn initialize(mut journal: Journal, start: RunStart) -> Result<Self, RunLogError> {
 		let genesis = serde_json::to_string(&crate::data::Genesis {
 			version: crate::data::GENESIS_VERSION,
 			cwd:     start.workspace_root.clone(),
