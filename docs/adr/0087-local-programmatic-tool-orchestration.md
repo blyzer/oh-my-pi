@@ -1,6 +1,6 @@
 # 0087. Local programmatic tool orchestration
 
-Status: Proposed 2026-12-25 (no implementation authorization beyond the test-only slice S0; O1 and O2 answered by the owner; O3 to O5 had provisional answers of 2026-12-25 from the process the owner delegated (O5 split 2-1) and were answered by the owner on a form on 2026-12-26, every answer equal to the form's default, so a confirmation cannot be told from a timeout; condition 8's narrower evidence was accepted the same way; ADR 0087 itself is not accepted; gate conditions 3, 8 and 9 carried out under the owner's go-ahead of 2026-12-25: 3 and 9 recorded as provisional text, 8 run and met only for the existing paths; the gate item 3 contradiction resolved to the council majority, owner-confirmed; the gate-condition text redrafted on 2026-12-27 against the review of 2026-12-26, as provisional drafter text that closes no condition and authorizes nothing)
+Status: Proposed 2026-12-25 (no implementation authorization beyond the test-only slice S0; O1 and O2 answered by the owner; O3 to O5 had provisional answers of 2026-12-25 from the process the owner delegated (O5 split 2-1) and were answered by the owner on a form on 2026-12-26, every answer equal to the form's default, so a confirmation cannot be told from a timeout; condition 8's narrower evidence was accepted the same way; ADR 0087 itself is not accepted; gate conditions 3, 8 and 9 carried out under the owner's go-ahead of 2026-12-25: 3 and 9 recorded as provisional text, 8 run and met only for the existing paths; the gate item 3 contradiction resolved to the council majority, owner-confirmed; the gate-condition text redrafted on 2026-12-27 against the review of 2026-12-26, as provisional drafter text that closes no condition and authorizes nothing; on his fourth form of 2026-12-27 the owner accepted the four F6 departures from the reviewer's split and confirmed the F7 supplement to ADR 0006 with two additions, and neither answer accepts this record or releases a slice)
 Date: 2026-12-25
 Area: tools
 
@@ -179,7 +179,7 @@ This record authorizes no production change. Acceptance needs all of the followi
 3. **ADR 0006 amendment.** ADR 0006 was not edited when this was written; its text was applied there on 2026-12-27 on the owner's instruction, without accepting this record. The amendment is a gate condition of this record and has two parts. Its text is kept in this record, in "The ADR 0006 amendment (gate item 3)" at the end:
    - add `__dispatch__` to the closed set of bridged operations;
    - reopen the per-call admission deferral (`docs/adr/0006-host-policy-sandbox-stub.md:216-220`, council ruling O-11 of 2026-12-16), naming the owner decision of 2026-12-25 as the consumer, only for `__dispatch__` under an orchestration grant, and only as a host-side check of each nested call against the admitted envelope that never prompts. "Eval-level approval is the unit of prompts" stays true, and for ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands (council majority, owner-confirmed on 2026-12-25; see the note below).
-   - Added by the redraft of 2026-12-27 (F7), drafted and not owner-confirmed: a supplement that states the checks `__dispatch__` keeps and both revocation events. Its text is under "Supplement for F7" at the end of this record. It is not in ADR 0006. S2 does not merge before the owner confirms it and ADR 0006 carries it.
+   - Added by the redraft of 2026-12-27 (F7): a supplement that states the checks `__dispatch__` keeps and both revocation events. The owner confirmed it with two additions on his fourth form of 2026-12-27 ("Owner answers of 2026-12-27", at the end of this record). Its final text is under "Supplement for F7", and ADR 0006 carries it since that day. S2 was not to merge before both; that part of the S2 gate is met, and the other parts stand.
 
 Conditions 3 and 9 point at the judge's and the reviewer's verdicts. For condition 3, G3 and "Tests the council named" record the judge's two tests. For condition 9, G9 quotes the reviewer's split and missing tests, and "First slice, split under condition 9" and "Tests added under condition 9" expand them. The owner gave the go-ahead for conditions 3, 8 and 9 ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9", below). He did not review the test names or the split themselves, so both stay provisional until gate item 1.
 
@@ -200,7 +200,8 @@ Conditions 3 and 9 point at the judge's and the reviewer's verdicts. For conditi
 - R7-Q3 is answered from source (G4).
 - R7-Q2 as posed is rejected on `AGENTS.md:583`. The question that replaces it is how the record binds the arguments as sent to the canonical object (F3, G5).
 - R7-Q1 and R7-Q4 stay open, each now with options and a recommendation (G2, G1).
-- After the EGM council of 2026-12-27: F3, F4, R7-Q1 and R7-Q4 carry provisional agent decisions under the owner's delegation of that day. F6 and F7 carry council recommendations and still wait for the owner. No condition is closed by either.
+- After the EGM council of 2026-12-27: F3, F4, R7-Q1 and R7-Q4 carry provisional agent decisions under the owner's delegation of that day. F6 and F7 carried council recommendations and waited for the owner. No condition is closed by either.
+- After the owner's fourth form of 2026-12-27: the owner accepted all four F6 departures and confirmed the F7 supplement with two additions ("Owner answers of 2026-12-27"). F7 is closed in ADR 0006. This record is not accepted by that, so gate item 1 and the conditions stand as before.
 
 ### First slice, split under condition 9 (only S0 authorized)
 
@@ -210,7 +211,7 @@ The council proposed one first slice across six crates: the typed parameters and
 |---|---|---|---|---|
 | S0 | `crates/app/tests`, `crates/agent/tests` | the two tests of condition 8 (G8); no production change. Written and passed on branch `cond8` (`cff29c954f`); committed on the main line as `c733fea2b7` | every type and operation in this record | the owner authorizes a test-only slice and the Rust test run (given on 2026-12-25) |
 | S1 | `crates/session` | the four typed `Session` methods (G1); `fold.rs` arms for the four `kernel` values, so they never reach `project_update` or provider replay, and a dispatch with no settle reads uncertain; anonymize coverage | any caller; the driver seam; convars | owner acceptance; S0 green; R7-Q4 ruled; the binding of the arguments as sent to the canonical object ruled (F3, G5) |
-| S2 | `crates/tools`, `crates/tool`, `crates/contract`, `crates/envd` | `OrchestrateParams` and the `eval@2` schema; the five convars; typed `DispatchRequest` and `DispatchReply`; a typed dispatch method on `ParentSessionHost`, absent by default; `__dispatch__`; the D6 item 1 grant (Native route only); `BridgeCapabilities` with only the grant and `dispatch`; `tools` stubs and typed Python exceptions; the one-time `eval` admission against the union envelope; the pre-spawn refusals (G3) | `OrchestrationHost`; any real `orchestrate` child; the sandbox spec; the wall-time budget | owner acceptance; S1 merged; ADR 0006 amendment part 1 accepted and written into ADR 0006; the F7 supplement confirmed by the owner and written into ADR 0006; F1 closed and recorded in ADR 0006 (it must be closed before `__dispatch__` is built, `docs/adr/0006-host-policy-sandbox-stub.md:226,249`); where the union envelope is computed and admitted ruled (R7-Q1, G2) (conditions 2, 3, 7) |
+| S2 | `crates/tools`, `crates/tool`, `crates/contract`, `crates/envd` | `OrchestrateParams` and the `eval@2` schema; the five convars; typed `DispatchRequest` and `DispatchReply`; a typed dispatch method on `ParentSessionHost`, absent by default; `__dispatch__`; the D6 item 1 grant (Native route only); `BridgeCapabilities` with only the grant and `dispatch`; `tools` stubs and typed Python exceptions; the one-time `eval` admission against the union envelope; the pre-spawn refusals (G3) | `OrchestrationHost`; any real `orchestrate` child; the sandbox spec; the wall-time budget | owner acceptance; S1 merged; ADR 0006 amendment part 1 accepted and written into ADR 0006; the F7 supplement confirmed by the owner and written into ADR 0006 (met on 2026-12-27, the owner's fourth form); F1 closed and recorded in ADR 0006 (it must be closed before `__dispatch__` is built, `docs/adr/0006-host-policy-sandbox-stub.md:226,262`; not met); where the union envelope is computed and admitted ruled (R7-Q1, G2) (conditions 2, 3, 7) |
 | S3 | `crates/driver`, `crates/agent` | `OrchestrationHost`: prepare (G5), write-ahead through a driver type that can send only the four records over `Up::SessionMutation`, refusal when the append fails, admission answered from the envelope with no route to a prompt (G2), Native route only (G4), `read`, `grep` and `find` only, call and byte budgets, 4 at a time, cancellation, no hooks, no `tool.call@1` for nested calls | the sandbox spec; the wall-time kill; enabling orchestration | S2 merged; the carrier ruled (R7-Q1, G2); the G4 route reading and the G5 check order accepted (R7-Q3, F1); the integrated route test green (F5, G8) (conditions 1, 2, 4, 5) |
 | S4 | `crates/sandbox`, `crates/envd`, `crates/e2e`, `crates/ai` tests | the orchestration `SandboxSpec` (D3); a wall-time budget that counts nested calls; per-backend memory and process-count refusal; `IsolationUnavailable` lifted only on a backend that enforces both; the e2e and D1 codec tests | mutating tools and `bash`, per-argument scopes, inference budgets, remote targets | S3 merged; the owner's answer to O5; the open cells of G6 closed; before the refusal is lifted on a backend: a measured over-limit test for memory and for process count on that backend, the attached-session transport test and the end-to-end test, all green (F4, F5, F6) (condition 6) |
 
@@ -241,7 +242,7 @@ Slice of each council test: the `crates/session` row lands in S1. The `crates/to
 
 ### Tests added under condition 9
 
-The reviewer's missing tests (G9), with names given in the 2026-12-25 expansion; tests marked (+) are added by that expansion. The S0 rows give the names as built and run (G8). Every other name is a proposal: none exists in `crates/`, and the owner has not accepted them. The redraft of 2026-12-27 marks the tests it adds with (r) and the assertions it sharpens with "respecified", each with its finding; they are proposals too.
+The reviewer's missing tests (G9), with names given in the 2026-12-25 expansion; tests marked (+) are added by that expansion. The S0 rows give the names as built and run (G8). Every other name is a proposal: none exists in `crates/`, and the owner has not accepted them. The redraft of 2026-12-27 marks the tests it adds with (r) and the assertions it sharpens with "respecified", each with its finding; they are proposals too. On 2026-12-27 the owner accepted the departure they make from the reviewer's split (G9, the fourth departure). None of these tests exists.
 
 | Slice | Crate | Test | Asserts |
 |---|---|---|---|
@@ -320,7 +321,7 @@ Status: Slice S0 (the two condition-8 tests, no production change) is committed 
 - The two condition-8 tests were written and passed on branch `cond8` (`cff29c954f`) and are committed on the main line as `c733fea2b7`. They test existing paths only; `__dispatch__` does not exist (G8).
 - `eval` has no `orchestrate` parameter, and no `__dispatch__` bridged operation exists.
 - The existing `tool.<name>()` path in `eval` is not grant-scoped, not envelope-scoped, envd-local and unjournaled; deny and roster restrictions apply (ADR 0006, 2026-10-04) (`crates/envd/src/eval/bridge.rs:1004-1044`, `:1106-1164`). Under the provisional O3 answer it stays unrecorded; journal-only recording is a direction, not a slice.
-- ADR 0006 is not amended.
+- ADR 0006 carries the `__dispatch__` amendment ("Amendment (2026-12-27): `__dispatch__`"). Its text was applied on 2026-12-27 on the owner's instruction. The F7 supplement was added to it the same day, after the owner confirmed it on his fourth form. Neither accepts this record. The name is sealed and nothing is built. ADR 0006 still lists F1 as open.
 - ADR 0084 placement 2 still carries its 2026-12-25 text. The advisor asks for "vendor mechanisms rejected; local capability specified in 0087", question 2 (Gemini) marked moot, and the `AGENTS.md:570` citation corrected to `:580` (the advisor's number at `e8d2580881`; the line is `:592` at `205b1e74a3`). None of this is done.
 - `STATUS.md` and `TASKS.md` rows exist.
 
@@ -552,14 +553,15 @@ A cell that nobody verified counts as not enforced.
 
 ### G9. The slice split (the reviewer's text is recorded under the owner's go-ahead; its content is provisional)
 
-- The advisor adopted the reviewer's split. This bullet used to add "so the reviewer's text governs". The expansion below departs from the reviewer's quote, so both cannot govern (F6). Redraft of 2026-12-27: the quote is the source. The expansion, with every departure listed below, is the text put to the owner at gate item 1. The owner accepts each departure or returns the split to the quote. Until then neither is accepted.
-- The owner gave the go-ahead on 2026-12-25 to record the reviewer's verdict ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). He has not accepted the split or its expansion; both stay provisional until gate item 1.
+- The advisor adopted the reviewer's split. This bullet used to add "so the reviewer's text governs". The expansion below departs from the reviewer's quote, so both cannot govern (F6). Redraft of 2026-12-27: the quote is the source. The expansion, with every departure listed below, is the text put to the owner at gate item 1. The owner accepts each departure or returns the split to the quote. Until then neither is accepted. (Answered on 2026-12-27: the owner accepted all four departures; see the last bullet of this section.)
+- The owner gave the go-ahead on 2026-12-25 to record the reviewer's verdict ("Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). He has not accepted the split or its expansion; both stay provisional until gate item 1. (On 2026-12-27 he accepted the four departures of the expansion; see the last bullet of this section.)
 - The reviewer's split, quoted from the reviewer's verdict of 2026-12-25 (session archive, `Review84Tools.jsonl`, entry `7cfcfa12`): "First buildable slice: doc's slice 1 spans six crates; split into slice 0 spike (two tests: nested InvokeTool concurrency in envd_contract with fake ParentSessionHost; Up::SessionMutation serviced during pending external stream), slice 1 crates/session-only records + fold + anonymize with tests nested_records_are_kernel_reserved, fold_excludes_nested_records_from_provider_replay, crash_between_dispatch_and_settle_reads_uncertain, slice 2 contract+envd (OrchestrateParams, __dispatch__ typed wire, grant-limited BridgeCapabilities, eval scopes_invocation_effects hook), slice 3 driver OrchestrationHost on SessionMutator+EnvToolExecutor with calls/bytes budgets and no-prompt path (read-only tools, e2e scripted provider), slice 4 sandbox spec, wall clock kill and macOS memory decision; keep SV_ORCHESTRATE_ENABLED default off returning IsolationUnavailable until slice 4."
 - The reviewer's missing tests, quoted from the same verdict: "Untested behaviours: nested InvokeTool concurrent with parent in flight, output-bytes exhaustion and 4-concurrent cap, Python exceptions ToolRefused/ToolFailed/Cancelled, DispatchRequest/Reply wire round trip and rev mismatch, stub generation and i fill, granted tool revised mid-run, nested call never prompting for argument-scoped tools, anonymizer coverage, per-backend memory ceiling."
 - The reviewer's slice 0 is the two tests of condition 8 (G8). Both have run and passed. They carry other names than the expansion proposed, and the second was written in `crates/agent/tests/dispatch.rs`, not in `crates/driver/tests` ("Tests added under condition 9").
 - "First slice, split under condition 9" expands the quote, and "Tests added under condition 9" names the missing tests (expansion of 2026-12-25, read at `04b5db0d5a`). The expansion departs from the quote in three places. S2 also touches `crates/tools` and `crates/tool`, where `OrchestrateParams` (D2) and `scopes_invocation_effects` live. The end-to-end test moves from S3 to S4, because no `orchestrate` child runs before S4. With the convar off the fault is `OrchestrationDisabled` (D9); with it on before S4 the fault is `IsolationUnavailable`.
 - The redraft of 2026-12-27 adds a fourth departure: the tests marked (r), the sharpened assertions, and the gates added to the last column of the slice table (F1 to F6). The end-to-end test still runs before orchestration is enabled: it is in S4, and the lift of the refusal in S4 waits for it.
-- EGM council of 2026-12-27: the four departures are recommended for acceptance, 3 to 0. It is an agent recommendation under the owner's delegation of 2026-12-27, not an owner word. The first bullet reserves the acceptance for the owner at gate item 1, so the departures are not accepted and the split stays provisional.
+- EGM council of 2026-12-27: the four departures are recommended for acceptance, 3 to 0. It is an agent recommendation under the owner's delegation of 2026-12-27, not an owner word. The first bullet reserves the acceptance for the owner at gate item 1, so that vote accepted nothing.
+- Owner, fourth form of 2026-12-27, question 2 ("ADR 0087 F6, the four departures from the reviewer's test split"), verbatim: "Accept all four". The four departures listed above are accepted by the owner. Reading (the drafter's, not the owner's words): the answer names the departures. It does not say that the reviewer's split as a whole, the test names or condition 9 are accepted, and it releases no slice. In those respects the split stays provisional until gate item 1.
 - The Fable and Opus seats each proposed a four-part split of their own. They differ from each other, and neither is the reviewer's. Neither is recorded here as the split.
 - Whatever the split, the journal seam (G1) lands before the dispatch slice (S2), every part merges with the convar off, and S2 does not land before the ADR 0006 amendment is accepted.
 
@@ -622,13 +624,13 @@ The table and the two lists below were updated after the EGM council of 2026-12-
 
 | Id | Disposition | Where | What remains |
 |---|---|---|---|
-| F1 | Fixed in text | G5 (check order), G4 (route) | The S3 function that commits the canonical object without `prepare`. The tests are proposals. ADR 0006 still lists F1 as open (`docs/adr/0006-host-policy-sandbox-stub.md:249`), and S2 now waits for that closure. |
+| F1 | Fixed in text | G5 (check order), G4 (route) | The S3 function that commits the canonical object without `prepare`. The tests are proposals. ADR 0006 still lists F1 as open (`docs/adr/0006-host-policy-sandbox-stub.md:262`), and S2 now waits for that closure. The owner's fourth form does not cover F1. |
 | F2 | Open | G2 | The fail-closed rules are written. The carrier and the placement are R7-Q1, now provisional. The handoff of the grant and the envelope to `OrchestrationHost` is not specified. |
 | F3 | Provisional: (a). Agent decision under the owner's delegation of 2026-12-27 (EGM council, 3 to 0) | G5 | The owner may overturn it. One seat pins the digest bytes; no other seat voted on that. S3 fixes the function that commits the canonical object. |
 | F4 | Provisional: refuse before spawn, no tolerance, no opt-in; descendants count; the metric is the backend's own ceiling. Agent decision under the owner's delegation of 2026-12-27 (EGM council, 3 to 0) | G6 | The owner may overturn it. AppContainer stays refused and its cells stay open (council split, fail-closed reading). The cgroup v2 check and the backend runs remain. |
 | F5 | Fixed in text | condition 8, G8, the slice table | The integrated test and the transport test are gates. Neither test exists. |
-| F6 | Fixed in text; waiting for the owner | "Tests added under condition 9", G2, G9 | The EGM council of 2026-12-27 recommends the departures for acceptance, 3 to 0. That is a recommendation. The owner accepts or rejects the departures from the reviewer's split at gate item 1. |
-| F7 | Open; waiting for the owner | "Supplement for F7" | The text is drafted. The EGM council of 2026-12-27 recommends confirmation, 3 to 0, with two additions that one seat each asked for and no majority adopted. That is a recommendation. The owner confirms it, and then it goes into ADR 0006. |
+| F6 | Fixed in text; the four departures accepted by the owner on 2026-12-27 (fourth form: "Accept all four") | "Tests added under condition 9", G2, G9 | The EGM council of 2026-12-27 had recommended acceptance, 3 to 0. Reading: the split as a whole, the test names and condition 9 still wait for gate item 1. |
+| F7 | Closed: confirmed by the owner with two additions on 2026-12-27 (fourth form) | "Supplement for F7"; ADR 0006, "Checks that hold for `__dispatch__`" | The final text is in ADR 0006, and F7 is closed there. The wording of the two additions is the drafter's reading of the owner's words. F1 is not covered. |
 | R7-Q1 | Provisional: carrier (2), placement (A) on the two conditions. Agent decision under the owner's delegation of 2026-12-27 (EGM council, 2 to 0; the third seat did not vote) | G2 | The owner may overturn it. The handoff to `OrchestrationHost` is not specified; one seat holds S2 until it is named. |
 | R7-Q2 | Rejected as posed | G5 | `AGENTS.md:583`. F3 replaces it. |
 | R7-Q3 | Fixed in text, from source | G4 | `route` is `ToolRoute::Remote`, as the session registry resolves it. Not run. The seat that asked has not seen it. |
@@ -636,12 +638,12 @@ The table and the two lists below were updated after the EGM council of 2026-12-
 
 Still for the owner:
 
-- F7: confirm the supplement, so that it can go into ADR 0006. The council recommends confirmation; the delegation does not reopen ADR 0006.
+- F7: answered on the fourth form of 2026-12-27. The owner confirmed the supplement with two additions, and the final text is in ADR 0006. Nothing more is asked of the owner here.
 - F4 and O5: provisional (see the table). The owner overturns it or lets it stand: descendants count, the backend's own ceiling is the metric, and orchestration stays unavailable on every macOS host and on Linux when the backend is Bubblewrap or Landlock.
 - F3: provisional, (a). The owner overturns it or lets it stand. It keeps the arguments as sent, so it does not touch the `AGENTS.md:583` lock.
 - R7-Q4: provisional, (b). The owner overturns it or lets it stand.
 - R7-Q1: provisional, carrier (2) and placement (A). The owner overturns it or lets it stand.
-- F6: the departures from the reviewer's split. The council recommends acceptance; the acceptance is the owner's, at gate item 1.
+- F6: answered on the fourth form of 2026-12-27. The owner accepted all four departures from the reviewer's split. The split as a whole and condition 9 wait for gate item 1 (reading; see G9).
 - The G4 and G5 text for F1 and R7-Q3, as part of gate item 1.
 
 Still for a council or a structured review:
@@ -654,15 +656,17 @@ Still for a council or a structured review:
 Left as found:
 
 - Two notes of the review outside F1 to F7. Condition 3: state the absent-sandbox fault at the entry boundary, and assert that neither a child nor an external runner was spawned. Condition 7: assert that the revision latches between sessions.
-- "Status in omp" still says that ADR 0006 is not amended. The amendment text was applied there on 2026-12-27.
+- "Status in omp" said that ADR 0006 was not amended. Corrected on 2026-12-27, with the owner's fourth form.
 - This record cites the O-11 deferral as `0006:216-220`. At `3680510bad` the R6 sentence is at `:218` and the O-11 ruling at `:220-222`.
-- ADR 0006, `STATUS.md` and `TASKS.md` were not edited.
+- `STATUS.md` and `TASKS.md` were not edited. The redraft did not edit ADR 0006; the F7 supplement went into it later on 2026-12-27, after the owner confirmed it.
 
 ### The ADR 0006 amendment (gate item 3)
 
 ADR 0006 is not edited. It records owner decisions, and the text below goes into it only after the owner accepts this record and before S2 lands. On 2026-12-25 the owner confirmed this text ("confirm it too … the ADR 0006 amendment"; see "Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). That confirmation does not edit ADR 0006 and does not accept this record.
 
 **Update 2026-12-27.** The owner directed that the text be applied ("correct those texts on ADR 0006 based on what it come from ADR 0087"). It is now ADR 0006's "Amendment (2026-12-27): `__dispatch__`", with F1 and F7 listed there as open. That instruction replaces the "only after the owner accepts this record" condition above for the edit alone: this record is still Proposed, and no slice is released by it. The text below is kept as the drafted original.
+
+**Update 2026-12-27, after the owner's fourth form.** The owner confirmed the F7 supplement with two additions ("Owner answers of 2026-12-27"). Its final text is under "Supplement for F7", below. The same text is now in ADR 0006's amendment, under "Checks that hold for `__dispatch__` (owner-confirmed 2026-12-27)", and F7 is closed there. ADR 0006 still lists F1 as open; the owner's answer does not cover it. Parts 1 and 2 below are unchanged.
 
 - **Part 1, add `__dispatch__` to the closed set:** council 3-0, owner-confirmed. Round 7 drafted it and checked it at `205b1e74a3`: the closed set is seven constants (`crates/envd/src/eval/bridge.rs:44-50`), and no `__dispatch__`, `OrchestrateParams` or `sv_orchestrate` string exists under `crates/`. The `__evalgate__` sealing precedent is ADR 0006 line 166. Text:
 
@@ -689,18 +693,23 @@ Until ADR 0087's dispatch slice lands, the name is sealed and nothing is built, 
 
 - **Not adopted:** the Fable variant, which kept O-11 closed, named phase 3 (`bash`) as the consumer and corrected gate item 3 instead. It is recorded as the minority under the implementation gate.
 
-#### Supplement for F7 (drafted 2026-12-27; not owner-confirmed; not in ADR 0006)
+#### Supplement for F7 (drafted 2026-12-27; confirmed by the owner with two additions the same day; in ADR 0006)
 
-The two parts above are the owner-confirmed original and are unchanged. The review found that they do not restate every ADR 0006 check (F7). ADR 0006 now lists F1 and F7 as open before its amendment takes effect (`docs/adr/0006-host-policy-sandbox-stub.md:245-250`). The text below is proposed for that amendment. ADR 0006 records owner decisions, so the text goes in only when the owner confirms it. S2 does not merge before that. Text:
+The two parts above are the owner-confirmed original and are unchanged. The review found that they do not restate every ADR 0006 check (F7). ADR 0006 listed F1 and F7 as open before its amendment takes effect. The supplement was drafted for that amendment, to go in only when the owner confirmed it.
+
+On his fourth form of 2026-12-27 the owner confirmed it, verbatim: "Yes, with two additions council members asked for: tie the size limits to D7, and say that the roster, write-scope and stream limits apply to \_\_dispatch\_\_ too". The text below is the final one. It is in ADR 0006 under "Checks that hold for `__dispatch__` (owner-confirmed 2026-12-27)" (`docs/adr/0006-host-policy-sandbox-stub.md:245-256`), and F7 is closed there (`:263`). F1 stays open there (`:262`).
+
+Against the draft, two things changed, and only these. Check 3 named no limit; it now names the D7 byte budget. Check 6 is new. The wording of both is the drafter's reading of the owner's words; "Owner answers of 2026-12-27" records the reading. Final text:
 
 ~~~~
 **Checks that hold for `__dispatch__` (ADR 0087 G2, G4, G5).**
 
 1. **Deny and roster before anything runs.** For each nested call the host checks explicit `deny` and the roster restrictions of the request that named the enclosing `eval`, on the committed arguments. It does so before any preview or execution and before the journal records an admission. A check that fails, or that cannot run, refuses the call. The restrictions travel with the dispatched call, so the environment still confines writes.
 2. **Two revocations.** Bound 3 of decision rule 4 is unchanged: retiring the parent binding revokes later calls. The orchestration grant is also retired when the `eval` call settles. Either event refuses every later `__dispatch__`.
-3. **Bounded on the host.** The host bounds the request the stub sends before it decodes it, and bounds the result it returns to the stub (ADR 0087 D4 step 5, D7).
+3. **Bounded on the host, by ADR 0087 D7.** Before it decodes the request the stub sends, the host bounds it by `sv_orchestrate_max_output_bytes`, the ceiling of D7's byte budget. It bounds the result it returns to the stub by D7's counter of bytes returned into the child (ADR 0087 D4 step 5).
 4. **Ordinary calls keep the R6 rule.** "Nested calls have no per-call admission" (R6) is true of ordinary nested `tool.<name>()` calls. For `__dispatch__` the host decides each call against the admitted envelope and never prompts. `invocation_builtins` does not travel on either path.
 5. **An exception, not the criterion met.** The council ruling of 2026-12-16 reopens O-11 only for a named consumer: an extension or hook that must observe nested calls, or a reported case where a nested call needed its own prompt. The reopening for `__dispatch__` rests on the owner decision of 2026-12-25 as a deliberate, owner-confirmed exception. It is not a finding that the 2026-12-16 criterion was met.
+6. **The earlier checks of this record hold too.** The roster snapshot of the request that named the enclosing `eval`, explicit `deny`, the check before any preview or execution, the write scope the environment enforces, and the host-side bounds on every stream that crosses back hold for `__dispatch__`, as they hold for ordinary nested calls. The two tests that bound 2 above names are examples of these checks, not the whole list.
 ~~~~
 
 ## EGM council of 2026-12-27 (under the owner's delegation of the same day)
@@ -709,9 +718,35 @@ The owner said "any questions use EGM for answers and take the decision." Three 
 
 - **F3, binding the arguments as sent.** (a): `nested.dispatch` keeps the arguments as sent and adds a digest of the canonical object. 3 to 0. One seat pins the digest as the SHA-256 of the exact `Box<RawValue>` in `ExternalDispatchRequest.args`, without re-serializing; no other seat voted on that. Two seats require that the anonymizer covers the digest too. The function that commits the canonical object without `prepare` is fixed in S3, not here.
 - **F4 with O5, the memory bound.** The refuse-before-spawn rule stands, with no tolerance and no opt-in. Descendants count; the metric is the backend's own enforced ceiling, not RSS. Orchestration stays unavailable on every macOS host and on Linux when the backend is Bubblewrap or Landlock. 3 to 0. AppContainer is a split: egm-design accepts its job commit cap as the metric, egm-implementation-readiness refuses AppContainer until an over-limit run stops the worker, and egm-zoom-out defers the cells. The fail-closed reading is taken: AppContainer stays refused and its cells stay open.
-- **F6, departures from the reviewer's test split.** Recommended for acceptance, 3 to 0. G9 reserves the acceptance for the owner at gate item 1, so they are not accepted yet.
-- **F7, the supplement to ADR 0006.** Recommended for confirmation, 3 to 0, with two additions that one seat each asked for and no majority adopted: a sentence that the roster snapshot, explicit `deny`, the check before preview, the write scope and the bounded streams hold for `__dispatch__` too (egm-design); and bounds pinned to D7 (egm-implementation-readiness). It still needs the owner before it can amend ADR 0006, because that record is locked and a delegation does not reopen it.
+- **F6, departures from the reviewer's test split.** Recommended for acceptance, 3 to 0. G9 reserves the acceptance for the owner at gate item 1, so they are not accepted yet. Update: the owner accepted all four on his fourth form of 2026-12-27 ("Owner answers of 2026-12-27").
+- **F7, the supplement to ADR 0006.** Recommended for confirmation, 3 to 0, with two additions that one seat each asked for and no majority adopted: a sentence that the roster snapshot, explicit `deny`, the check before preview, the write scope and the bounded streams hold for `__dispatch__` too (egm-design); and bounds pinned to D7 (egm-implementation-readiness). It still needs the owner before it can amend ADR 0006, because that record is locked and a delegation does not reopen it. Update: the owner confirmed it with both additions on his fourth form of 2026-12-27, and the final text is in ADR 0006 ("Owner answers of 2026-12-27").
 - **R7-Q1, the carrier and the placement.** Carrier (2), an executor with no approval route; placement (A), the environment gate, on the two conditions the text names. 2 to 0; the third seat did not vote. One seat adds that S2 does not start until the handoff is named: a `ParentSessionHost` method, unavailable by default, called after the union is admitted and before the spawn.
 - **R7-Q4, the method names.** (b), the same names with the `call_` prefix. 3 to 0.
 
 A second read of this redraft by a reviewer that did not write it is still required before any condition is called closed.
+
+## Owner answers of 2026-12-27 (fourth form: F6 and F7)
+
+On 2026-12-27 the owner answered a fourth form. Two of its questions are about this record. Every question of the form was preselected on "Leave it open", "Not now" or unticked, except question 9. Both answers below differ from their preselection, so they are the owner's choices and not defaults. The option texts were drafted by the agent. The notes field was empty. The answers are quoted verbatim. The questions are named as the record of the form names them.
+
+- **Question 2, "ADR 0087 F6, the four departures from the reviewer's test split":** "Accept all four".
+- **Question 3, "ADR 0087 F7, the supplement to ADR 0006":** "Yes, with two additions council members asked for: tie the size limits to D7, and say that the roster, write-scope and stream limits apply to \_\_dispatch\_\_ too".
+
+What the answers change:
+
+- **F6: the four departures are accepted by the owner.** They are the ones G9 lists. S2 also touches `crates/tools` and `crates/tool`. The end-to-end test is in S4, not in S3. The fault is `OrchestrationDisabled` with the convar off and `IsolationUnavailable` with it on before S4. The tests marked (r), the sharpened assertions and the gates added to the last column of the slice table stand.
+- **F7: the supplement is confirmed, and F7 is closed.** The final text is under "Supplement for F7". It is in ADR 0006's `__dispatch__` amendment since 2026-12-27, under "Checks that hold for `__dispatch__` (owner-confirmed 2026-12-27)", and F7 is closed there. That part of the S2 merge gate is met.
+
+Readings. These are the drafter's, not the owner's words, and the owner may correct them:
+
+- F6: the answer names the departures. It does not say that the reviewer's split as a whole, the test names or condition 9 are accepted. Those wait for gate item 1, as before.
+- F7, "tie the size limits to D7": D7 has one byte budget, the bytes returned into the child, with the ceiling `sv_orchestrate_max_output_bytes`. It has no row for the size of a request. Check 3 uses that ceiling for the request and that counter for the result, as the council seat that asked for the addition wrote it (egm-implementation-readiness). A separate limit for the request would need a new row in D7 and a change to check 3.
+- F7, "the roster, write-scope and stream limits apply to \_\_dispatch\_\_ too": check 6 is the sentence the council seat asked for (egm-design). It also names explicit `deny` and the check before preview. Both were already in check 1 of the supplement the owner confirmed.
+- F1 is not covered by either answer. ADR 0006 still lists it as open (`docs/adr/0006-host-policy-sandbox-stub.md:262`), and S2 still waits for it.
+
+What the answers do not do:
+
+- They do not accept this record. It stays Proposed, gate item 1 is unchanged, and only the test-only S0 is authorized.
+- They release no slice. The form said: "No answer here turns overrides on or releases code." The other gates of S2 stand: owner acceptance, S1 merged, F1 closed and recorded in ADR 0006, and the R7-Q1 ruling.
+- Question 9 of the same form is about ADR 0053. Its answer equals its preselection, so nothing is approved by it.
+- They do not touch F3, F4, R7-Q1 or R7-Q4. The form did not ask about them, and they keep their provisional agent decisions.

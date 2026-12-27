@@ -861,4 +861,4 @@ The owner said "any questions use EGM for answers and take the decision." Three 
 - **R5 readings:** all four kept. 3 to 0. "The latest record" means journal order; a chain of carried copies resolves link by link; a carried copy's predecessor is its chain origin and `applicability` never reads it for a copy; an unknown target is accepted only as fresh and an unknown state counts as live for guard V.
 - **F12, overlapping tests:** keep the tests and close the item, 3 to 0. One seat would drop the loop over all states in `a_rejection_reason_never_changes`, because the table test already denies those moves.
 
-One seat asks that the "Governing record" rule say "in journal order". No seat ran a test. Still open for the owner: the transition table as a whole.
+One seat asks that the "Governing record" rule say "in journal order". No seat ran a test. Answered on 2026-12-27, after this council: the owner accepted the transition table as a whole, as built. His answer on a form whose preselection was "Leave it open": "Yes, accept it". The table is OWNER-CONFIRMED, and nothing of S4 waits for the owner.

@@ -1,11 +1,13 @@
 # ADR 0053 option D: write isolation and operator authentication (design)
 
-**Status: PROPOSED design. Not approved. Nothing in this file is authorized or activated, and nothing was built.**
+**Status: PROPOSED design. Not approved. No override is activated and no approval is honored.** Three slices have an owner go-ahead and nothing else: S0 and S1, which are pushed, and S3a, which the owner authorized in the fourth form of 2026-12-27 and which is being built on branch `feat/sandbox-proc-isolate`. None of them turns an override on.
 The owner asked for this design on 2026-12-27 (second form): "Start the option D architectural design and investigate operator identity, authentication and authorization by reusing existing OMP2 mechanisms. Ensure that the agent cannot authorize its own override. Do not activate overrides or authorize code release." (`docs/adr/0053-independent-verdicts.md`, "Owner form answers of 2026-12-27, second form (override)", ``:2192``). On the same day he answered a third form of six questions; section 2a quotes it. Its last words: "RF-10 option A remains enforced. These decisions authorize design and evaluation, not activation of override functionality or code release." RF-10 itself has no answer. ADR 0053 takes no rule from this file until the owner approves it (`0053:2204`). This file does not change ADR 0053, `STATUS.md` or `TASKS.md`, and it releases no code.
 
 Revision 3 (2026-12-27). Revision 1 recommended the OS user with a terminal confirmation; a fresh-context review rated it NOT-READY. Revision 2 required a FIDO2 key, a root-owned key list and Linux only. Revision 3 applies the owner's third form: a backend-neutral authorization contract, a backend-neutral isolation capability contract, a protected trust registry, and exclusions that end when equivalent isolation is proven. Section 17 lists what changed.
 
 Revision 4 (2026-12-27). The EGM council voted on five questions of this file (its Q21 to Q25; record: `local://council-0053-votes.md`, a session file). Their answers are applied as PROVISIONAL council answers, with the votes. The council's own words: "These votes never approve the design, answer RF-10, accept a scanner, activate overrides or release code." One requirement, I-8, is OPEN and blocks approval of this design (5.1a).
+
+Revision 6 (2026-12-27). The owner answered a fourth form (section 2b). His answers to questions 1 to 8 of section 16 are applied in place, and S3a is marked AUTHORIZED. His answer to the approval question is "Not yet", so this design stays PROPOSED and RF-10 stays unanswered.
 
 Revision 5 (2026-12-27). Section 5.1a now holds the evidence on I-8, with I-3 and I-4 on the ADW route: a source trace and three throwaway probes (two on this Mac, one on a BuildBuddy Linux runner). I-8 stays OPEN: no eligible path is proven. No production code was changed and no local build was made.
 
@@ -54,12 +56,41 @@ The form is a record of the session, not a file in this repository. Its text was
 The author's readings. Each is a reading, not the owner's words, and the owner may correct it.
 
 1. "Operator-verified" is read as: the hardware verified the operator (biometric or PIN) for this signature. A touch alone (presence) is not enough. Revision 2 asked for presence only.
-2. "Trusted transaction confirmation" is read as: before the operator act, the operator sees the exact content that the signature covers, on a display that no process inside the agent's modification authority can change, and the key cannot be used by a route that skips that display (owner question 1).
+2. "Trusted transaction confirmation" is read as: before the operator act, the operator sees the exact content that the signature covers, on a display that no process inside the agent's modification authority can change, and the key cannot be used by a route that skips that display. (Confirmed by the owner in the fourth form: "The approval key must not be usable without the confirmation screen.")
 3. "The agent's modification authority" is read as: everything that a process with the operator's user id can write without a fresh operator act.
-4. "Linux as the default execution environment" is read as: execution that is to be eligible for an override runs in Linux, on a Linux host or in a Linux guest on macOS. It is not read as moving ordinary workflows into Linux (owner question 4).
-5. "No docker or podman" is read as: no design may need them, and the Docker backends that exist in the tree never count as a proven boundary. Whether an OCI-image tool that is neither, such as Apple `container`, is acceptable is owner question 5.
+4. "Linux as the default execution environment" is read as: execution that is to be eligible for an override runs in Linux, on a Linux host or in a Linux guest on macOS. It is not read as moving ordinary workflows into Linux. (Confirmed by the owner in the fourth form: "'Linux by default' applies only to runs that may be overridden".)
+5. "No docker or podman" is read as: no design may need them, and the Docker backends that exist in the tree never count as a proven boundary. An OCI-image tool that is neither, Apple `container`, is settled by the owner in the fourth form: "Apple container is allowed as an option, never required".
 6. "Process-starting tools" is read as the tools that revision 2 excluded: tools that start a process outside the sandbox. A shell, a test runner or a compiler that runs inside the proven boundary was never excluded and is not excluded now.
 7. "Do not restrict ordinary non-override workflows" is read as a rule for the exclusions and the eligibility record. Slice S1 does change ordinary behaviour in one way (section 14); it closes the exposure above and is not an override restriction.
+
+## 2b. Owner form of 2026-12-27, fourth form
+
+Record: `local://owner-answers-form4.md`, a session file. The option texts were drafted by the agent; every answer below except question 9 differs from its preselection, so each is the owner's choice. The notes field was empty. The form said: "No answer here turns overrides on or releases code." Questions 1 to 3 concern other records.
+
+| Form question | The owner's answer, verbatim |
+|---|---|
+| 4. How long override evidence is kept | "At most 30 days" |
+| 5. How long an unused approval is valid | "At most 24 hours" |
+| 6. ADR 0053 gaps, both ticked | "A crashed run that never finished also releases its evidence after the limit"; "Add the file listing as an optional field, so older builds can still read ordinary runs" |
+| 7. Option D design rules, all seven ticked | "The approval key must not be usable without the confirmation screen. A security key plugged into the agent's own machine is then not enough" |
+| | "A typed PIN counts only on a separate device" |
+| | "'Linux by default' applies only to runs that may be overridden" |
+| | "Apple container is allowed as an option, never required" |
+| | "Isolation from host processes is required, with the system-call filter on in every network mode" |
+| | "Revoking a key is complete only after an administrator confirms it" |
+| | "The journal protection already pushed stays for ordinary runs" |
+| 8. Slice S3a | "Yes, build it for all sandboxed commands". The question said: "It turns the system-call filter on in every Bubblewrap network mode and closes file handles a sandboxed process should not inherit. That affects ordinary sandboxed commands, for example debuggers with the network open." |
+| 9. Approving option D, answering RF-10 and accepting a secret scanner | "Not yet: isolation is unproven and no scanner has been run" |
+
+Question 9 equals its preselection and means that nothing is approved: this design stays PROPOSED, RF-10 has no answer, and no scanner is accepted. S3a is the only code that the form authorizes.
+
+The author's readings of the fourth form. Each is a reading, not the owner's words.
+
+1. "A security key plugged into the agent's own machine is then not enough" is read strictly: a FIDO2 key attached to the governed host is not enrolled for that host, whatever the key can show. On the governed host only the `exclusive-helper` class remains; a key with its own display counts only on a separate device. The owner may widen this.
+2. "At most 24 hours" is read as a fixed upper limit on the time between the issue of an approval and the host's append of the override settle. A setting can lower it and cannot raise it. The form does not say when the 24 hours start; this file starts them at `issued_at`, a new field inside the signed challenge (10.3).
+3. "At most 30 days" is read as the fixed upper limit of the retention period of D6-G13 item 7. That rule is the ADR author's; this file only follows it.
+4. "only after an administrator confirms it" is read as the administrator act that raises `min_generation` in the anchor (section 7).
+5. "build it for all sandboxed commands" is read as authorizing the two changes that the question described. S3a as section 5.1a lists it also has two capability values and live tests; whether the build includes them was not checked by this author.
 
 ## 3. Threat model
 
@@ -130,7 +161,7 @@ The contract names what a boundary must guarantee for one execution path. It doe
 | I-4 | The path holds no terminal of the operator. | A new fact; no capability exists for it (M17) |
 | I-5 | Containment: every process of the path, descendants included, started inside the boundary. A tool that starts a process outside it breaks the path. | A fact of the dispatch, from the tool roster and the launch route |
 | I-6 | The backend, its version, the operating system and the architecture are recorded. | The dispatch record (10.4) |
-| I-8 | **OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. This includes access through a descriptor that the path inherited. | No capability names it; 5.1a proposes `proc.isolate` |
+| I-8 | **REQUIRED (owner, fourth form); unproven, so OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. This includes access through a descriptor that the path inherited. | No capability names it; 5.1a proposes `proc.isolate` |
 | I-7 | Fail closed: a missing capability, a caveat on a required capability, an unknown backend or an unproven combination gives `Unresolved`. | The host check (10.5) |
 
 **Proven.** A combination (operating system, architecture, backend) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
@@ -141,7 +172,7 @@ The host records what it configured, not what the path reports about itself.
 
 ### 5.1a I-8, OPEN: no trace, signal or memory access from a producer to host processes
 
-**Status: OPEN. No eligible path is proven.** This section was rewritten on 2026-12-27 (revision 5) with a source trace and three throwaway probes. It changes no production code and proves no combination: no probe ran omp's own launcher, and ARM64 was not run.
+**Status: OPEN. No eligible path is proven.** I-8 is a requirement by the owner's words (fourth form): "Isolation from host processes is required, with the system-call filter on in every network mode". It stays open because it is unproven, not because it is undecided. This section was rewritten on 2026-12-27 (revision 5) with a source trace and three throwaway probes. It changes no production code and proves no combination: no probe ran omp's own launcher, and ARM64 was not run.
 
 Why it matters: a producer that can attach to the `omp adw run` host, or to a signing component, needs to write no file.
 
@@ -242,13 +273,16 @@ The first remote run is void for the signal tests (section 18). ARM64: NOT RUN; 
 
 `Capability` has no value for process isolation. Proposed: `proc.isolate` (`Capability::ProcIsolate`). A backend puts it into `enforced` only when all three hold: host processes cannot be named, or every trace, signal and memory call at a process outside the boundary is denied; the denial does not depend on the network mode; and the child inherits only the descriptors that the launch declares. I-4 needs its own value, for example `tty.detach`: no controlling terminal of the host and no terminal device reachable by path. The override profile then requires both, and the dispatch record of 10.4 shows them.
 
-#### Smallest slice that would close it: S3a (not authorized)
+#### Smallest slice that would close it: S3a (AUTHORIZED by the owner, fourth form; being built on branch `feat/sandbox-proc-isolate`)
+
+The owner: "Yes, build it for all sandboxed commands". The build is not this author's and was not read; the list below is the design, and the deviation under item 3 is recorded as the orchestrating agent reported it. The authorization covers this slice and nothing else: it turns no override on and proves no combination until its live tests pass.
 
 The sandbox crate only; no ADW code.
 
 1. Add `proc.isolate` and `tty.detach` to `Capability` (`crates/sandbox/src/capability.rs`).
 2. Bubblewrap: add the hidden helper in every network mode. `FilterMode::Enabled` already compiles the deny list with no network rule (`landlock.rs:423-438`, `:521`), and Landlock uses it. Change the test at `tests/bubblewrap.rs:91`, which pins the opposite.
 3. The helper closes every descriptor above 2 that the launch did not declare, before it starts the program. Today nothing does (`bubblewrap.rs:124-126`).
+   **Deviation of the build from this item (PROVISIONAL choice of the orchestrating agent).** The helper does not close the undeclared descriptors. The shell passes process-substitution descriptors to its child on purpose (`bubblewrap.rs:124-126`: "Leaving them open preserves shell-injected high descriptors such as process-substitution fd 63"; the live test at `crates/sandbox/tests/bubblewrap.rs:836` pins it), and a helper inside the boundary cannot tell those from a leak. Instead the spawning side marks every descriptor above 2 that it did not declare close-on-exec, right before the exec. The requirement is unchanged: the child inherits only what the launch declares. What moves is the place: the side that knows the declared set enforces it, for every backend and not only where a helper runs. Not checked by this author: that a descriptor opened by another thread between the marking and the exec cannot pass, and that the declared set of the shell is exactly its own descriptor table.
 4. Bubblewrap then enforces both capabilities. Seatbelt claims neither until a live test passes and the `/dev/tty` rule is narrowed or the child is started in a new session.
 5. The live tests below, on a Linux runner with Bubblewrap for each architecture, and on macOS.
 
@@ -282,7 +316,7 @@ I-8 closes when S3a is built, these tests pass live on each combination that is 
 ### 5.3 macOS-hosted Linux execution through Virtualization.framework
 
 - **What Apple documents (external).** A process needs the `com.apple.security.virtualization` entitlement to use the Virtualization APIs. On Apple silicon, a Linux guest can run x86_64 Linux binaries through Rosetta, shared in with `VZLinuxRosettaDirectoryShare`, in macOS 13 and later.
-- **Two routes.** (a) omp drives Virtualization.framework from its own entitled helper. (b) An adapter drives Apple `container`, which runs Linux containers as lightweight virtual machines, consumes OCI images, needs Apple silicon and macOS 26 or later, and is installed with an administrator password as a system service (external). ADR 0070 names (b) as the first adapter of the V0 spike and requires every VM tool to be an adapter behind `ExecutionBackend` (M19).
+- **Two routes.** (a) omp drives Virtualization.framework from its own entitled helper. (b) An adapter drives Apple `container` (the owner, fourth form: "allowed as an option, never required"; so no proof and no test may depend on it, and route (a) or a Linux host must reach the same result), which runs Linux containers as lightweight virtual machines, consumes OCI images, needs Apple silicon and macOS 26 or later, and is installed with an administrator password as a system service (external). ADR 0070 names (b) as the first adapter of the V0 spike and requires every VM tool to be an adapter behind `ExecutionBackend` (M19).
 - **What the accepted records allow.** A Linux guest is an execution placement (ADR 0086), not a macOS sandbox backend, so ADR 0070 D1 and the Q7 rule stand: this design claims no macOS confinement. It claims that every execution path of the run ran in a proven Linux boundary. A path that must run natively on macOS makes the run ineligible.
 - **What blocks it.** ADR 0070 D2: no production MicroVM backend until V0 passes. This file authorizes none. This Mac has no nested virtualization (ADR 0070, `:230`), which does not matter for Bubblewrap in the guest.
 - **Not designed here:** the guest image and its pin, the stub in the guest, the share of the workspace, and the result channel.
@@ -306,9 +340,9 @@ An approval is a signature that meets every line below. A backend is admitted on
 | C-1 | Hardware-backed: the private key was generated in hardware and cannot be exported. | The registry entry's kind, fixed at enrolment. A software key cannot be enrolled. |
 | C-2 | Operator-verified: the hardware verified the operator for this signature. | A flag inside the signed bytes where the backend has one; otherwise the key's access control, fixed at enrolment. |
 | C-3 | Challenge-bound: the signed bytes contain the host's challenge. | The host recomputes the challenge from the journal (10.3). |
-| C-4 | Trusted transaction confirmation (reading 2). | The registry entry's confirmation class, fixed at enrolment (6.3). |
+| C-4 | Trusted transaction confirmation (reading 2). The owner: "The approval key must not be usable without the confirmation screen." | The registry entry's confirmation class, fixed at enrolment (6.3). |
 | C-5 | Enrolment and revocation. | Section 7. |
-| C-6 | Expiry. | `expires_at` inside the challenge; checked when the host appends the override settle. |
+| C-6 | Expiry. The owner: "At most 24 hours". | `issued_at` and `expires_at` inside the challenge; `expires_at` is at most 24 hours after `issued_at`; checked when the approve verb stores the row and when the host appends the override settle. |
 | C-7 | Replay protection. | The challenge names one attempt of one run; a row is spent once its override settle exists (OV-2, `0053:1335`); the authenticator's signature counter is recorded where it has one. |
 | C-8 | Binding to the exact attempt, evidence and policy. | The challenge covers `approval_digest`, `evidence_digest` and the policy digest (10.3). |
 | C-9 | No insecure fallback. | No backend, an unknown kind, or a failed check means nothing is honored. No software key, no password alone, no terminal answer alone. |
@@ -321,7 +355,7 @@ Sources are in section 19. None was tested.
 
 | Backend | C-1 | C-2 | C-3 | C-4 | Platforms and cost | Verdict |
 |---|---|---|---|---|---|---|
-| FIDO2 with user verification (a security key with a PIN or a fingerprint reader) | Yes. | Yes, in the signature: the signed authenticator data carries a User Verified flag beside User Present (WebAuthn, authenticator data). | Yes: the caller chooses the 32 bytes that are signed with the authenticator data. | Weak on the agent's machine: common keys have no display, WebAuthn's transaction-text extension of Level 1 was dropped, and any local process can send its own request to a USB key. A PIN typed on the host can be seen by a process of the user; a fingerprint on the key cannot. | macOS and Linux, ARM64 and AMD64. No signed build. A FIDO2 library, or OpenSSH's FIDO keys with `verify-required` and `ssh-keygen -Y sign` (details not re-verified). | Admitted when signing happens on a separate device (6.3), or with on-key verification and a display; otherwise it fails C-4. |
+| FIDO2 with user verification (a security key with a PIN or a fingerprint reader) | Yes. | Yes, in the signature: the signed authenticator data carries a User Verified flag beside User Present (WebAuthn, authenticator data). | Yes: the caller chooses the 32 bytes that are signed with the authenticator data. | Weak on the agent's machine: common keys have no display, WebAuthn's transaction-text extension of Level 1 was dropped, and any local process can send its own request to a USB key. A PIN typed on the host can be seen by a process of the user; a fingerprint on the key cannot. Settled by the owner (fourth form): a security key plugged into the agent's own machine "is then not enough". | macOS and Linux, ARM64 and AMD64. No signed build. A FIDO2 library, or OpenSSH's FIDO keys with `verify-required` and `ssh-keygen -Y sign` (details not re-verified). | Admitted when signing happens on a separate device (6.3), or with on-key verification and a display; otherwise it fails C-4. |
 | Apple Secure Enclave with Touch ID | Yes: a key created with `kSecAttrTokenIDSecureEnclave`. | Enforced by the enclave through the key's access control (`privateKeyUsage` with a biometry flag). The signature itself carries no flag, so the proof is the enrolment record. | Yes. | Good if a signed helper is the only route to the key: the key's keychain access group admits only that helper, and the helper shows the fields and signs their digest. The Touch ID dialog text comes from the caller, so it proves nothing by itself. | macOS only. Needs a signed build: the data protection keychain relies on access groups, which are restricted entitlements authorised by a provisioning profile. omp has no signing story today (ADR 0070 O3, `:147`). | Admitted after a signed helper exists. A good signing device for a Linux host. |
 | Separate-device approval | By the device's own authenticator (one of the rows above). | The same. | Yes: the challenge travels to the device and the signature back. | Best: the device shows the fields itself, and no agent of the run executes there. The host cannot prove that; the registry entry asserts it. | (a) A second machine of the operator runs the signing component. (b) A phone as a FIDO authenticator through the hybrid transport of CTAP 2.2 (a QR code, Bluetooth proximity and a tunnel service); library support outside browsers is not verified. M18 gives a pattern for pairing and challenge, not a credential. | **Recommended deployment**, in form (a). |
 | TPM 2.0 key | Yes. | By an authorization value: a policy can be bound to it (`TPM2_PolicyAuthValue`), and failed tries count toward a lockout. The value is typed on the host and handed to the TPM by a process, and a TPM has no touch. A process of the user that learned the value can then use the key unseen. | Yes. | None. | Linux and Windows hardware; not Macs. | Not admitted as an authenticator. A candidate for the registry anchor (7). |
@@ -334,7 +368,12 @@ The registry entry of a key states one class, set at enrolment:
 
 - `separate-device`: the signing component and the key are on a machine where the operator declares that no agent of the governed host runs.
 - `exclusive-helper`: the key can be used only through a signing component that the agent cannot modify and that shows what it signs.
-- `authenticator-display`: the authenticator shows the content itself.
+- `authenticator-display`: the authenticator shows the content itself. By reading 1 of section 2b it counts only on a separate device.
+
+Rules from the owner's fourth form:
+
+- "The approval key must not be usable without the confirmation screen. A security key plugged into the agent's own machine is then not enough". A security key attached to the governed host is not enrolled for that host. On the governed host only `exclusive-helper` remains.
+- "A typed PIN counts only on a separate device". The registry entry records how the authenticator verifies the operator. With a typed PIN the entry is valid only in the class `separate-device`. On the governed host, C-2 is met only by verification on the authenticator itself, which a signed helper over the Secure Enclave with Touch ID gives.
 
 A key with none of these is not enrolled. The class is the operator's declaration at enrolment, not a cryptographic proof; section 15 states that.
 
@@ -357,8 +396,8 @@ The verifier, the registry, the gate and the negative tests must run where no ha
 | T-1 | No process inside the agent's modification authority (reading 3) can add, change or remove an entry, or roll the registry back. |
 | T-2 | The host reads it without administrator rights. "OMP2 itself should not need to run as root." |
 | T-3 | Each read verifies integrity and freshness, and fails closed. |
-| T-4 | Enrolment and revocation are operator acts at least as strong as an approval, or an administrator act of the operating system. |
-| T-5 | An entry holds: key id, public key, authenticator kind, access-control facts, confirmation class, enrolment time, expiry, revocation mark. |
+| T-4 | Enrolment is an operator act at least as strong as an approval. A revocation needs that act and an administrator act. The owner: "Revoking a key is complete only after an administrator confirms it". |
+| T-5 | An entry holds: key id, public key, authenticator kind, access-control facts, how the authenticator verifies the operator (a typed PIN is valid only with the class `separate-device`), confirmation class, enrolment time, expiry, revocation mark. |
 
 **Implementations evaluated.**
 
@@ -375,11 +414,11 @@ The verifier, the registry, the gate and the negative tests must run where no ha
 - The host refuses a registry whose generation is below `min_generation`, and gives no key when the anchor cannot be read or fails its ownership check.
 - A change that adds authority (an enrolment) is a signed change at the next generation and needs no change of the anchor. Putting back an older registry can only remove that key, which fails closed.
 - A change that removes or narrows authority (revoking a key, shortening an expiry, changing a confirmation class, replacing the root key) is complete only when an administrator act has raised `min_generation` to the generation of that change. The revoke verb does both steps, reads the anchor back, and reports "complete" only then. Otherwise it reports that the revocation is pending and that an older registry can still restore the key, and it exits with a failure status.
-- T-4 is amended to match: a revocation needs the operator's hardware act and an administrator act.
+- T-4 states the same: a revocation needs the operator's hardware act and an administrator act. This is the owner's rule since the fourth form ("Revoking a key is complete only after an administrator confirms it"); "confirms" is read as the raise of `min_generation` (reading 4 of section 2b).
 
 Limit, stated: between the signed change and the raise of the anchor the revoked key can be restored. Cost, which Design wrote against it: every revocation needs administrator rights.
 
-**Council, Q22 (PROVISIONAL).** 3 to 0 that the text had to change. 2 to 1 for the rule above (Design and Ready). Zoom's minority: make the first Linux registry one root-owned file that meets T-1 to T-5, and defer the signed registry, the root key and the generations; then every enrolment and revocation needs an administrator.
+**Council, Q22 (PROVISIONAL for the signed registry; the revocation rule is confirmed by the owner).** 3 to 0 that the text had to change. 2 to 1 for the rule above (Design and Ready). Zoom's minority: make the first Linux registry one root-owned file that meets T-1 to T-5, and defer the signed registry, the root key and the generations; then every enrolment and revocation needs an administrator.
 
 **Recommendation:** the contract, implemented as (b) with the anchor rule above. The first anchor is a root-owned file on Linux. A TPM index and the macOS System keychain are later anchors, each admitted after its own validation.
 
@@ -403,12 +442,12 @@ An excluded path makes its run ineligible for an override. It changes nothing el
 
 **No override is honored unless R1 to R4 all hold. There is no fallback and no accepted risk in their place.**
 
-- **R1, isolation by contract.** Every execution path of the run met the override isolation profile on a proven combination (5.1). The first proven backend is Linux with Bubblewrap, on ARM64 and on AMD64. The second is a Linux guest on macOS through Virtualization.framework, after ADR 0070's V0 gate. Native macOS isolation is admitted when a backend proves the profile. Everything else fails closed.
+- **R1, isolation by contract.** Every execution path of the run met the override isolation profile on a proven combination (5.1). The first proven backend is Linux with Bubblewrap, on ARM64 and on AMD64. The second is a Linux guest on macOS through Virtualization.framework, after ADR 0070's V0 gate. Native macOS isolation is admitted when a backend proves the profile. Everything else fails closed. This applies only to runs that may be overridden (the owner, fourth form); ordinary runs keep their placement. The profile includes I-8, with the system-call filter on in every network mode (the owner, fourth form).
 - **R2, the protected tree.** `<data>/adw` and the registry anchor are in the owner-protected set (S1, in progress).
-- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. The recommended deployment signs on a separate device. A TPM key is not an authenticator. An unsigned row is never honored.
+- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. Signing happens on a separate device, or on the governed host only through an exclusive signed helper: a security key plugged into the agent's own machine is not enough, and a typed PIN counts only on a separate device (the owner, fourth form). An approval is valid for at most 24 hours (the owner, fourth form). A TPM key is not an authenticator. An unsigned row is never honored.
 - **R4, the switch.** One operator-only switch, default off, which the owner accepted.
 
-This design is not ready for approval: I-8 is open, and no path has a live proof of I-3, I-4 or I-8 through omp's own launcher (5.1a). The council answers of Q21 to Q25 inside R1 and R3 are provisional.
+This design is not approved. The owner, fourth form: "Not yet: isolation is unproven and no scanner has been run". I-8 is unproven, and no path has a live proof of I-3, I-4 or I-8 through omp's own launcher (5.1a). The council answers of Q21 to Q25 inside R1 and R3 are provisional.
 
 The principal is the holder of an enrolled key, not the OS user. That keeps OV-2: executors act as the OS user, and none can act as the key holder.
 
@@ -429,14 +468,15 @@ Section 7. The host loads the registry on every check. A load that fails, an anc
 
 ### 10.3 The challenge
 
-`challenge = sha256(json(("omp.adw.override-challenge.v1", approval_digest, evidence_digest, policy_digest, key_id, registry_generation, expires_at)))`, in the encoding that the ADR uses for `approval_digest` (`0053:1372`).
+`challenge = sha256(json(("omp.adw.override-challenge.v1", approval_digest, evidence_digest, policy_digest, key_id, registry_generation, issued_at, expires_at)))`, in the encoding that the ADR uses for `approval_digest` (`0053:1372`).
 
 - `approval_digest` covers the ten fields of the row, so the run, the phase, the attempt and `rejected_settle_digest` are bound, and with them the one attempt.
 - `evidence_digest` and `policy_digest` are those of the attempt's `Rejected` settle and its bundle. They are reachable from `rejected_settle_digest` already; naming them makes the owner's "evidence and policy" explicit and lets the signing component show them.
 - The host recomputes the challenge from the journal. It never takes it from the row.
-- The signature, the backend's assertion data, `key_id`, `registry_generation` and `expires_at` are stored beside the row and outside `approval_digest`. The OV-2 row block and its strict loader need an amendment for them, by the ADR's author (owner question 9).
+- The signature, the backend's assertion data, `key_id`, `registry_generation`, `issued_at` and `expires_at` are stored beside the row and outside `approval_digest`. The OV-2 row block and its strict loader need an amendment for them, by the ADR's author (council Q24, below).
+- `issued_at` is the time at which the signing component asked for the signature. The host refuses a row whose `expires_at` is more than 24 hours after its `issued_at` (the owner, fourth form: "At most 24 hours"; reading 2 of section 2b), and a row whose `issued_at` is later than the host clock when the approve verb stores it. A setting can lower the 24 hours and cannot raise them.
 - Expiry is checked against the host clock when the override settle is appended. A replay does not read the clock.
-- `expires_at` is never later than the `retain_until` of the attempt's `awaiting-override` halt (D6-G13 item 7, `0053:699`). The approve verb refuses a later value. After `retain_until` no override settle is written, with or without a row (item 7, part (e)).
+- `expires_at` is never later than the `retain_until` of the attempt's `awaiting-override` halt (D6-G13 item 7, `0053:699`). The approve verb refuses a later value. The retention period is at most 30 days (the owner, fourth form), so an approval of at most 24 hours rarely meets this bound; it matters for an approval issued near the end of the period. After `retain_until` no override settle is written, with or without a row (item 7, part (e)).
 
 **Council, Q24 (PROVISIONAL).** The envelope lies outside the ten-field digest: A, 3 to 0, because a signature cannot lie inside the digest that it signs, and the ten-field golden vector stays unchanged. Three notes against it, and what this file does with each:
 
@@ -457,7 +497,7 @@ Each dispatch appends, under a new kind revision: `{kind, uid, os, arch, backend
 3. `<data>/adw` and the registry anchor are in `host_protected_write_paths()` and contain no writable root (`crates/envd/src/exec_sandbox.rs:1469-1475`);
 4. `<data>`, `<data>/adw`, `runs`, each per-run store and the approvals file are owned by the user, are `0700` or `0600`, and have no symlink component;
 5. the registry loads and holds a usable key;
-6. the row's signature meets C-1 to C-9 for the recomputed challenge, and the time is before `expires_at` and before the halt's `retain_until`.
+6. the row's signature meets C-1 to C-9 for the recomputed challenge, `expires_at` is at most 24 hours after `issued_at`, and the time is before `expires_at` and before the halt's `retain_until`.
 
 The two times at which the gate runs have different results (corrected after the outside review of 2026-12-27, finding 2):
 
@@ -479,7 +519,7 @@ The names of the failures that this design adds (the switch, isolation unresolve
 
 - A row written by hand is never honored: it has no valid signature.
 - Revocation of unused approvals, which the owner accepted: `omp adw revoke` removes an unspent row. A key is revoked by a signed registry change together with the administrator's raise of `min_generation` (section 7). Until the raise is made and the anchor is read back, the revocation is **pending**: the current registry gives the key no standing, but an older signed registry put back in its place restores the key, and its unspent rows are honored again. Only a completed revocation holds against that. A settled override stays in the journal and replays, shown as approved by a key that was revoked later.
-- An approval that expires before the host appends the override settle is not honored.
+- An approval that expires before the host appends the override settle is not honored. No approval lives longer than 24 hours (the owner, fourth form).
 
 ### 10.8 How the host keeps the agent from authorizing itself
 
@@ -494,7 +534,7 @@ ADR 0053 now holds the retention rules, by its author (D6-G13). This section fol
 - D6-G13 item 1, rule (3): "The content scan is an existing scanner that was evaluated. ADR 0053 adds no scanner to the runtime and chooses none."
 - The scan is one layer that decides a put, beside the path exclusion and the explicit list of artifacts. Redaction, restricted access, encryption and bounded retention are layers of the store.
 - An excluded item is recorded by the host in the one typed `excluded` list of the bundle, which the halt copies (`0053:587`, `0053:684`; one list: PROVISIONAL council answer, 2 to 1, question 13). An entry holds the kind (a file is kind `UntrackedFile` with the path as its name), the hash, a reason (`DeniedPath`, `SensitiveContent` or `Unrelated`) and whether the item is essential (`0053:689`, `0053:690`). A scanner finding is `SensitiveContent`. The enum has no reason for a scan that could not run; which reason that takes is the ADR's author's choice.
-- D6-G13 item 7 (`0053:699`), bounded retention: the halt carries `retain_until`; after it the bytes are released and no override settle is written. The period is a setting with a fixed upper limit that the owner names. A scanner has no part in that rule.
+- D6-G13 item 7 (`0053:699`), bounded retention: the halt carries `retain_until`; after it the bytes are released and no override settle is written. The period is a setting with a fixed upper limit. The owner named it in the fourth form: "At most 30 days". He also ticked: "A crashed run that never finished also releases its evidence after the limit". Both are for the ADR's author to apply in D6-G13; this file follows them. A scanner has no part in that rule.
 
 What this section is: a paper evaluation of the three scanners that the owner named. None was run and detection quality was not measured, so it does not yet meet "was evaluated" in any measured sense. It chooses and accepts no scanner. The tree has none today: a search for the three names found nothing, and ADR 0053 records that no code finds or masks a secret in a claim, a diff, a payload or a file (`0053:2226`).
 
@@ -547,6 +587,8 @@ Authorization contract and registry:
 - `assertion_without_user_verification_gives_no_override` (presence alone)
 - `software_key_cannot_be_enrolled`, `key_without_a_confirmation_class_cannot_be_enrolled`, `unknown_authenticator_kind_gives_no_override`
 - `approval_for_another_evidence_digest_gives_no_override`, `approval_under_another_policy_digest_gives_no_override`
+- `approval_valid_for_more_than_24_hours_is_refused`, `approval_issued_in_the_future_is_refused`
+- `security_key_attached_to_the_governed_host_cannot_be_enrolled`, `typed_pin_key_outside_a_separate_device_cannot_be_enrolled`
 - `expired_approval_gives_no_override`, `spent_row_gives_no_second_override`, `revoked_key_gives_no_override`
 - `registry_entry_not_signed_under_the_anchor_is_ignored`, `anchor_the_user_can_write_is_ignored`
 - `older_registry_cannot_undo_a_completed_revocation` (negative: after a revocation is complete, the registry file is replaced by the earlier signed one; the host refuses it as below `min_generation`, and the revoked key signs nothing that is honored)
@@ -577,10 +619,10 @@ Each needs its own owner go-ahead. Sizes are relative. This file authorizes none
 
 | Slice | Content | Owning files | Depends on | Size |
 |---|---|---|---|---|
-| S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small; in progress |
-| S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; in progress |
+| S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small; pushed |
+| S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; pushed. The owner, fourth form: "The journal protection already pushed stays for ordinary runs". |
 | S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text | medium |
-| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only. | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
+| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form) and being built on branch `feat/sandbox-proc-isolate`. The rest of S3 has no go-ahead. | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
 | S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing. | not designed in detail | an owner decision (questions 1 to 3) | large |
 | S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. | not designed in detail | S4 | medium |
 | S6 | `omp adw approve`, `revoke`, `decline`; added to the protected touch. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment | medium |
@@ -595,7 +637,8 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 
 ## 14. Behaviour changes if built
 
-- S1, for ordinary workflows too: the model's `write` tool and sandboxed commands can no longer write `<data>/adw`, and a nested `omp adw run` from a sandboxed shell fails to create its journal. `edit` changes only where `<data>` lies inside the workspace (`crates/envd/src/tool_document.rs:911-913`).
+- S1, for ordinary workflows too (it stands; the owner, fourth form: "The journal protection already pushed stays for ordinary runs"): the model's `write` tool and sandboxed commands can no longer write `<data>/adw`, and a nested `omp adw run` from a sandboxed shell fails to create its journal. `edit` changes only where `<data>` lies inside the workspace (`crates/envd/src/tool_document.rs:911-913`).
+- S3a, for all sandboxed commands (the owner, fourth form: "Yes, build it for all sandboxed commands"): the system-call filter is on in every Bubblewrap network mode, so with the network open a sandboxed command can no longer trace another process or signal a process outside its own tree, "for example debuggers with the network open"; and a sandboxed child no longer inherits a descriptor that its launch did not declare.
 - Every dispatch gains an identity record. It changes no outcome of a run without an override.
 - Overrides exist only for runs whose every path was proven, with a registry and an admitted authenticator, and only with the switch on.
 
@@ -619,27 +662,33 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 
 Accepted by the owner in the third form, and no longer questions: the default-off switch; revocation of unused approvals; signature-bearing rows.
 
+**Answered by the owner in the fourth form (2026-12-27; section 2b). Each is applied in place.**
+
+| Revision 5 question | The owner's words | Applied in |
+|---|---|---|
+| 1. Must the key be unusable by a route that skips the display? | "The approval key must not be usable without the confirmation screen. A security key plugged into the agent's own machine is then not enough" | C-4 (6.1), the FIDO2 row (6.2), 6.3, R3 |
+| 2. A PIN typed on the host | "A typed PIN counts only on a separate device" | C-2 (6.1), 6.3, T-5 (7) |
+| 3. "Linux as the default execution environment" | "'Linux by default' applies only to runs that may be overridden" | reading 4 of section 2a, R1 |
+| 4. Apple `container` | "Apple container is allowed as an option, never required" | reading 5 of section 2a, 5.3 |
+| 5. How long an approval may live | "At most 24 hours"; for the evidence, "At most 30 days" | C-6 (6.1), 10.3, 10.5, 10.7, section 11 |
+| 6. The S1 change to ordinary workflows | "The journal protection already pushed stays for ordinary runs" | sections 13 and 14 |
+| 7. I-8 and the filter | "Isolation from host processes is required, with the system-call filter on in every network mode" | I-8 (5.1), 5.1a, 10.5 |
+| 8. An administrator act for each revocation | "Revoking a key is complete only after an administrator confirms it" | section 7, 10.7 |
+| (new) Slice S3a | "Yes, build it for all sandboxed commands" | 5.1a, sections 13 and 14 |
+
 **Answered provisionally by the council (2026-12-27). The owner may overturn each.**
 
 | Revision 3 question | Council | Answer | Vote |
 |---|---|---|---|
 | 2. Which authenticator backends first? | Q21 | FIDO2 with user verification, then Secure Enclave; TPM is not an authenticator | 3 to 0 |
-| 6. The registry and its anchor | Q22 | A signed registry under an anchor; the anchor is not written once, and a revocation is complete only when an administrator has raised `min_generation` | 3 to 0 that the text changes; 2 to 1 for this rule (Zoom: one root-owned file) |
+| 6. The registry and its anchor | Q22 | A signed registry under an anchor; the anchor is not written once. The revocation half is now the owner's rule (fourth form). | 3 to 0 that the text changes; 2 to 1 for this rule (Zoom: one root-owned file) |
 | 8. What a remote executor must prove | Q23 | Both proofs of section 8; excluded meanwhile | 2 to 1 (Zoom: exclude until a remote design is approved) |
 | 9. The signature envelope outside the ten-field digest | Q24 | Yes | 3 to 0; two points left OPEN for the ADR's author (10.3) |
-| 11. The isolation profile and the "proven" bar | Q25 | As written | 2 to 1; Design's I-8 recorded as OPEN and blocking |
+| 11. The isolation profile and the "proven" bar | Q25 | As written | 2 to 1; I-8 is now a requirement by the owner's words, and unproven |
 
-**For the owner only.**
+**For the owner only, unanswered.**
 
-1. **Does "trusted transaction confirmation" require that the key cannot be used by a route that skips the display?** If yes, a FIDO2 key on the agent's own machine does not qualify, and signing moves to a separate device or to an exclusive helper. Recommendation: yes.
-2. **Is a PIN typed on the host an acceptable operator verification?** Recommendation: only on a separate device; on the agent's machine only verification on the authenticator itself.
-3. **Is "Linux as the default execution environment" a rule for override-eligible execution only?** Recommendation: yes; ordinary workflows keep their placement.
-4. **Does "no docker or podman" also exclude Apple `container`,** which consumes OCI images and which ADR 0070 names as the first V0 adapter? Recommendation: allow it as one adapter, never as a requirement.
-5. **How long may an approval live before it is used?** It can never outlive the retention of its halt (D6-G13 item 7), whose upper limit the owner also names. Recommendation: one answer for both: a short fixed upper limit that a setting can lower and cannot raise, and an approval limit no longer than it.
-6. **Does the S1 change to ordinary workflows (section 14) stand?** Recommendation: yes; it closes an exposure.
-7. **I-8: is it a requirement of the profile, and must the syscall filter be installed in every network mode for a path that is to be eligible?** Recommendation: yes to both. The probe of 5.1a shows that the process-id namespace alone stops access by process id, and that an inherited descriptor passes through it; the filter and a descriptor rule are the second barrier.
-8. **Is an administrator act for each revocation acceptable?** The council's majority says yes; the alternative is Zoom's single root-owned file, which needs an administrator for each enrolment too. Recommendation: the majority's rule.
-9. **The RF-10 answer and the approval of this design.** Recommendation: neither now. I-8 is open and no combination is proven (5.1a).
+1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: S3a built and its live tests passed on each combination that is to be proven (5.1a), and a scanner run on real evidence (section 11).
 
 ## 17. Revisions
 
@@ -676,6 +725,8 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 | Q24, 3 to 0 | Recorded in 10.3, with the three notes against it; two are OPEN for the ADR's author; the sentence on a recorded honoring time is withdrawn. |
 | Q25, 2 to 1 | Recorded in 5.1. I-8 added as OPEN and blocking (5.1a), with what Bubblewrap and Seatbelt do today. |
 | ADR 0053 D6-G13 item 7 | Section 11 follows the ADR's retention rules; `expires_at` is bounded by `retain_until` (10.3, 10.5). |
+
+**Revision 5 to 6: the owner's fourth form.** Section 2b quotes it. Questions 1 to 8 of section 16 are answered and applied in place: exclusive use behind the confirmation display, a typed PIN only on a separate device, Linux by default only for runs that may be overridden, Apple `container` optional, a 24-hour limit for an approval (`issued_at` enters the challenge), a 30-day limit for the evidence, I-8 a requirement with the filter in every network mode, an administrator act for each revocation, and S1 stands. S3a is AUTHORIZED, with one recorded deviation of the build from item 3 of its list. The approval question is unanswered.
 
 **Revision 4 to 5: the evidence on I-8.** Section 5.1a is rewritten with the source trace, the probes, the requirement text, the missing capability, slice S3a and the named tests. I-8 stays OPEN.
 

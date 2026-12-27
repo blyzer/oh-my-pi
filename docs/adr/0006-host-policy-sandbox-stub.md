@@ -242,9 +242,22 @@ Until ADR 0087's dispatch slice lands, the name is sealed and nothing is built, 
 
 This supersedes the council ruling of 2026-12-16 on O-11 for `__dispatch__` only. The minority variant (keep O-11 closed and name phase 3 `bash` as the consumer) was not adopted; ADR 0087 records it.
 
+### Checks that hold for `__dispatch__` (owner-confirmed 2026-12-27)
+
+**Provenance.** This is the supplement drafted in ADR 0087 ("Supplement for F7") to answer finding F7 below. On 2026-12-27 the owner answered it on a form (the fourth form of that day, question 3, "ADR 0087 F7, the supplement to ADR 0006"). His answer, verbatim: "Yes, with two additions council members asked for: tie the size limits to D7, and say that the roster, write-scope and stream limits apply to \_\_dispatch\_\_ too". The answer differs from the option the form preselected, so it is the owner's choice. The option text was drafted by the agent. The two additions are the bounds in check 3 and the whole of check 6; their wording is the drafter's reading of the owner's words, and ADR 0087 records that reading. This closes F7. It does not close F1, it does not accept ADR 0087, which is still Proposed, and it releases no build slice.
+
+**Checks that hold for `__dispatch__` (ADR 0087 G2, G4, G5).**
+
+1. **Deny and roster before anything runs.** For each nested call the host checks explicit `deny` and the roster restrictions of the request that named the enclosing `eval`, on the committed arguments. It does so before any preview or execution and before the journal records an admission. A check that fails, or that cannot run, refuses the call. The restrictions travel with the dispatched call, so the environment still confines writes.
+2. **Two revocations.** Bound 3 of decision rule 4 is unchanged: retiring the parent binding revokes later calls. The orchestration grant is also retired when the `eval` call settles. Either event refuses every later `__dispatch__`.
+3. **Bounded on the host, by ADR 0087 D7.** Before it decodes the request the stub sends, the host bounds it by `sv_orchestrate_max_output_bytes`, the ceiling of D7's byte budget. It bounds the result it returns to the stub by D7's counter of bytes returned into the child (ADR 0087 D4 step 5).
+4. **Ordinary calls keep the R6 rule.** "Nested calls have no per-call admission" (R6) is true of ordinary nested `tool.<name>()` calls. For `__dispatch__` the host decides each call against the admitted envelope and never prompts. `invocation_builtins` does not travel on either path.
+5. **An exception, not the criterion met.** The council ruling of 2026-12-16 reopens O-11 only for a named consumer: an extension or hook that must observe nested calls, or a reported case where a nested call needed its own prompt. The reopening for `__dispatch__` rests on the owner decision of 2026-12-25 as a deliberate, owner-confirmed exception. It is not a finding that the 2026-12-16 criterion was met.
+6. **The earlier checks of this record hold too.** The roster snapshot of the request that named the enclosing `eval`, explicit `deny`, the check before any preview or execution, the write scope the environment enforces, and the host-side bounds on every stream that crosses back hold for `__dispatch__`, as they hold for ordinary nested calls. The two tests that bound 2 above names are examples of these checks, not the whole list.
+
 ### Open before this takes effect
 
 The review of ADR 0087 on 2026-12-26 found the intended design compatible with host ownership, the bounded bridge and eval-level prompting, but found that the text above does not show that every invariant of this record is kept:
 
 - **F1 (High).** "The direct route to the session executor can skip the dispatcher's roster checks; `prepare` is not the check." `Dispatcher::check_roster` and `check_roster_arguments` are separate methods that the agent loop calls at its own sites, so a route that does not pass through the loop does not run them. The design must say how they run for `__dispatch__`.
-- **F7 (Medium).** "The 0006 amendment text does not by itself preserve every 0006 check."
+- **F7 (Medium). Closed 2026-12-27.** "The 0006 amendment text does not by itself preserve every 0006 check." The owner confirmed the supplement with two additions; its text is "Checks that hold for `__dispatch__`", above. His answer does not cover F1, which stays open.
