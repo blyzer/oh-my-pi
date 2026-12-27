@@ -1,9 +1,11 @@
 # ADR 0053 option D: write isolation and operator authentication (design)
 
-**Status: PROPOSED design. Not approved. Nothing in this file is authorized, and nothing was built.**
-The owner asked for this design on 2026-12-27 (second form): "Start the option D architectural design and investigate operator identity, authentication and authorization by reusing existing OMP2 mechanisms. Ensure that the agent cannot authorize its own override. Do not activate overrides or authorize code release." (`docs/adr/0053-independent-verdicts.md`, "Owner form answers of 2026-12-27, second form (override)", `:2172`). RF-10 option A stays enforced. RF-10 itself has no answer: the owner started the design and chose no option. ADR 0053 takes no rule from this file until the owner approves it (`0053:2184`). This file does not change ADR 0053, `STATUS.md` or `TASKS.md`, and it releases no code.
+**Status: PROPOSED design. Not approved. Nothing in this file is authorized or activated, and nothing was built.**
+The owner asked for this design on 2026-12-27 (second form): "Start the option D architectural design and investigate operator identity, authentication and authorization by reusing existing OMP2 mechanisms. Ensure that the agent cannot authorize its own override. Do not activate overrides or authorize code release." (`docs/adr/0053-independent-verdicts.md`, "Owner form answers of 2026-12-27, second form (override)", ``:2192``). On the same day he answered a third form of six questions; section 2a quotes it. Its last words: "RF-10 option A remains enforced. These decisions authorize design and evaluation, not activation of override functionality or code release." RF-10 itself has no answer. ADR 0053 takes no rule from this file until the owner approves it (`0053:2204`). This file does not change ADR 0053, `STATUS.md` or `TASKS.md`, and it releases no code.
 
-Revision 2 (2026-12-27). A fresh-context review rated revision 1 NOT-READY (8 findings). Section 14 lists each finding and what changed. The main change: revision 1 recommended the OS user as the principal with a terminal confirmation. That did not stop self-authorization. Revision 2 honors no row without a presence-gated signature and accepts no risk in its place.
+Revision 3 (2026-12-27). Revision 1 recommended the OS user with a terminal confirmation; a fresh-context review rated it NOT-READY. Revision 2 required a FIDO2 key, a root-owned key list and Linux only. Revision 3 applies the owner's third form: a backend-neutral authorization contract, a backend-neutral isolation capability contract, a protected trust registry, and exclusions that end when equivalent isolation is proven. Section 17 lists what changed.
+
+Revision 4 (2026-12-27). The EGM council voted on five questions of this file (its Q21 to Q25; record: `local://council-0053-votes.md`, a session file). Their answers are applied as PROVISIONAL council answers, with the votes. The council's own words: "These votes never approve the design, answer RF-10, accept a scanner, activate overrides or release code." One requirement, I-8, is OPEN and blocks approval of this design (5.1a).
 
 ## Exposure in today's code
 
@@ -12,23 +14,50 @@ This is independent of overrides and exists now.
 - **What.** The model's `write` tool can replace a file under `<data>/adw`, run journals included, in every sandbox mode. A target outside the Environment root takes a direct branch (`crates/envd/src/tool_document.rs:1895-1896`), and the only path refusal before it is the owner-protected set (`:1864-1865`), which does not hold `<data>/adw` (`crates/envd/src/exec_settings/sandbox.rs:588-606`). The approval tier comes from declared effects, not from the path, and a document tool does not see the sandbox state (`crates/contract/src/posture.rs:205-224`, `:394-410`, `:530-534`).
 - **Evidence.** Two independent code readings agree (this pass and the review). An existing test asserts that an unprotected write outside the root lands (`crates/envd/src/tool_document.rs:2710-2715`). Nobody reproduced it by running the tool against `<data>/adw`.
 - **Limits.** The tool replaces the whole file and cannot append. It is refused in plan mode and in a read-only subagent (`crates/envd/src/write_scope.rs:107-112`), asks under `always-ask`, and is refused by a per-tool `deny`. A gateway-backed phase has no tools (`crates/driver/src/adw/production.rs:295`). `edit` already refuses a path outside the workspace root (`crates/envd/src/tool_document.rs:911-913`).
-- **Smallest fix slice (S1, not authorized).** Add `data_dir.join("adw")` to both builders of the protected set (`crates/envd/src/exec_settings/sandbox.rs:588-606`, `:654-668`) and update the tests that list the set (`:1168-1201`, `:1296`, `:1317-1318`). The sandbox deny, the file-tool refusal, the protected-touch question and the no-amendment rule all read that one list (M2 to M5 below). Add `write_tool_cannot_reach_the_adw_tree`. One production file.
+- **Smallest fix slice (S0 and S1).** Main reports that both are being implemented now, outside this file. The change: add `data_dir.join("adw")` to both builders of the protected set (`crates/envd/src/exec_settings/sandbox.rs:588-606`, `:654-668`) and update the tests that list the set (`:1168-1201`, `:1296`, `:1317-1318`). The sandbox deny, the file-tool refusal, the protected-touch question and the no-amendment rule all read that one list (M2 to M5 below). Add `write_tool_cannot_reach_the_adw_tree`. One production file.
 
 ## 1. Scope, sources and limits of this pass
 
-- Read against branch `lp2-stored-account` at `9906b5bde1` on 2026-12-27. Source citations (`crates/...`) are to that commit.
-- ADR 0053 was being edited by another author in the working tree during this pass, and its lines moved once between two reads. Each ADR citation therefore names its label or section; the line number (`0053:N`) is that of the working tree at the last check and may have moved again.
-- Method: code reading only. No test was run and nothing was compiled, so each statement about behaviour is a reading of the cited lines, not an observed result. Section 12 lists what was not traced.
-- One author and one fresh-context reviewer. Platform facts from outside the repository are marked "external" and listed in section 16.
+- Read against branch `lp2-stored-account` at `9906b5bde1` on 2026-12-27. Source citations (`crates/...`) are to that commit. That hash is now commit `6dc660ff04` after an author-address rewrite; both resolve to the same tree (`f86dd97fb0`, checked with `git rev-parse`), so the cited lines are the same bytes.
+- ADR 0053 was being edited by another author in the working tree during this pass, and its lines moved once between two reads. Each ADR citation therefore names its label or section; the line number (`0053:N`) is that of the working tree at the last check. The numbers moved five times during this work and will move again; the label is the reference.
+- Method: code reading only. No test was run and nothing was compiled, so each statement about behaviour is a reading of the cited lines, not an observed result. Section 15 lists what was not traced.
+- One author. A fresh-context reviewer read revision 1; nobody has reviewed revisions 2 and 3. Platform facts from outside the repository are marked "external" and listed in section 19.
 
 ## 2. What ADR 0053 asks of this design
 
-- RF-10 option D, as the council wrote it: "Producers run under an identity or sandbox that cannot write `<data>`. File permissions then protect the store, and the principal is the OS user" (RF-10 options table, `0053:1202`).
-- The owner, second form of 2026-12-27: every disposition-changing override requires option D, and "Option D is resolved only when its design is approved, implemented, enforced and tested" (`0053:2166`). OV-9's first bullet turns that into four conditions: (1) the owner has approved the design; (2) it is built; (3) the host makes the design's check on every path that can append a `RunHalt` with `awaiting_override` or an override settle; (4) the tests that the design names pass (OV-9, first bullet, `0053:1452`).
-- Write isolation is a condition of its own and covers `<data>/adw/runs`, the per-run bundle store and `<data>/adw/override-approvals.toml`, so that the one tree `<data>/adw` names what option D protects (OV-9, write-isolation bullet, `0053:1457`).
-- "The agent cannot authorize its own override" is OV-2's rule: the approver is never a principal that an executor of the run can act as; until each dispatch records the identity the executor ran under, an executor counts as able to act as every principal, so no approver passes (OV-2, `0053:1324`; `0053:2190`). The test is `approver_the_run_can_act_as_is_refused` (`0053:1524`).
-- The RF-10 answer must state: how a principal is authenticated and by which component; how that is bound to the ten fields of the row; which processes may create, append to, truncate or replace the journals, the per-run stores and the approvals file, parents and symlinks included; whether a hand-written row grants; how a withdrawn principal is treated; and the dispatch identity record (`0053:1452`).
-- Tests the ADR already names and defers to this design: `no_override_is_enabled_while_write_isolation_is_unresolved` (one case for each of the four conditions being unmet), `forged_principal_gives_no_override`, `copied_authorization_with_a_changed_field_gives_no_override`, `executor_cannot_act_as_the_approver`, `hand_written_row_follows_the_rf_10_answer` (`0053:1452`).
+- RF-10 option D, as the council wrote it: "Producers run under an identity or sandbox that cannot write `<data>`. File permissions then protect the store, and the principal is the OS user" (RF-10 options table, `0053:1207`).
+- The owner, second form of 2026-12-27: every disposition-changing override requires option D, and "Option D is resolved only when its design is approved, implemented, enforced and tested" (`0053:2186`). OV-9's first bullet turns that into four conditions: (1) the owner has approved the design; (2) it is built; (3) the host makes the design's check on every path that can append a `RunHalt` with `awaiting_override` or an override settle; (4) the tests that the design names pass (OV-9, first bullet, `0053:1461`).
+- Write isolation is a condition of its own and covers `<data>/adw/runs`, the per-run bundle store and `<data>/adw/override-approvals.toml`, so that the one tree `<data>/adw` names what option D protects (OV-9, write-isolation bullet, `0053:1466`).
+- "The agent cannot authorize its own override" is OV-2's rule: the approver is never a principal that an executor of the run can act as; until each dispatch records the identity the executor ran under, an executor counts as able to act as every principal, so no approver passes (OV-2, `0053:1331`; `0053:2210`). The test is `approver_the_run_can_act_as_is_refused` (`0053:1544`).
+- The RF-10 answer must state: how a principal is authenticated and by which component; how that is bound to the ten fields of the row; which processes may create, append to, truncate or replace the journals, the per-run stores and the approvals file, parents and symlinks included; whether a hand-written row grants; how a withdrawn principal is treated; and the dispatch identity record (`0053:1461`).
+- Tests the ADR already names and defers to this design: `no_override_is_enabled_while_write_isolation_is_unresolved` (one case for each of the four conditions being unmet), `forged_principal_gives_no_override`, `copied_authorization_with_a_changed_field_gives_no_override`, `executor_cannot_act_as_the_approver`, `hand_written_row_follows_the_rf_10_answer` (`0053:1461`).
+
+## 2a. Owner form of 2026-12-27, third form
+
+The form is a record of the session, not a file in this repository. Its text was read through the session index. One line of the option notes ("Python and QuickJS guests.") could not be reached there and was relayed by the coordinating agent. The quoted words are the owner's and bind. The fields `push`, `raw` and notes 1 and 6 concern other work and are not used here.
+
+| Field | The owner's words, verbatim |
+|---|---|
+| `key` | "Hardware-backed authentication abstraction, but not exclusively an external FIDO2 key." |
+| `macos` | "Linux first, cross-platform architecture. Linux as the default execution environment, macOS compatibility, ARM64/AMD64 and no docker or podman" |
+| `rest` | "revisit" (the option "Change some (say which in the notes)") |
+| Note 2 | "Require hardware-backed, operator-verified, challenge-bound approval signatures, but do not make an external FIDO2 key the exclusive authentication mechanism. Define a backend-neutral authorization contract. Evaluate FIDO2 with user verification, Apple Secure Enclave with Touch ID, separate-device approvals, and TPM-backed alternatives. Require trusted transaction confirmation, key enrollment, revocation, expiry, replay protection and binding to the exact attempt, evidence and policy. No insecure fallback." |
+| Note 3 | "Implement Linux/Bubblewrap first, but design a backend-neutral isolation capability contract. Evaluate macOS-hosted Linux execution using Apple Virtualization.framework and future native macOS isolation. Support ARM64 and AMD64 without requiring Docker or Podman. Unsupported or insufficiently isolated environments must fail closed." |
+| Note 4 | "Accept the operator-only default-off switch, revocation of unused approvals, and signature-bearing approval rows. Generalize the root-owned key registry into an agent-inaccessible protected trust registry. Exclude delegated, remote and process-starting tools initially, but allow future eligibility when all relevant capability boundaries demonstrate equivalent isolation. Do not restrict ordinary non-override workflows." |
+| Note 5 | "Retain new or modified candidate files and selectively retain pre-existing untracked files only when required for verification. Reference unchanged tracked files through immutable baselines. Exclude unrelated files and protect sensitive evidence. Evaluate existing secret scanners rather than developing a new scanner in the runtime. Incomplete essential evidence must prevent override authorization." |
+| `files`, the part on scanning | "Investigate existing secret-scanning tools rather than developing a new scanner inside the OMP2 runtime. Candidates worth evaluating: Gitleaks. TruffleHog. detect-secrets. Secret scanning alone is insufficient because scanners cannot guarantee that every possible secret will be detected. Use layered protection: Path exclusions. Content scanning. Explicit artifact allowlists. Redaction. Restricted evidence access. Encryption where appropriate. Bounded retention. If evidence essential to authorization cannot be safely preserved or verified, the override should fail closed." |
+| Option notes, the registry | "The actual requirement should be that the trust registry is outside the agent's modification authority." "A root-owned file is one Linux implementation. Other validated mechanisms might include a protected system service or a platform-specific trust store." "OMP2 itself should not need to run as root." |
+| Option notes, the exclusions | "I agree with excluding them from the initial override implementation, but not permanently." "These restrictions could otherwise conflict with important OMP2 capabilities:" "Delegated subagents." "Shell-based development tools." "Test runners." "Compilers and build systems." "ACP and MCP integrations." "Remote execution." "Python and QuickJS guests." (relayed) "Eventually, eligibility should depend on whether every relevant execution path is covered by the verified isolation boundary." "Normal non-override workflows should remain unaffected by these new restrictions." |
+
+The author's readings. Each is a reading, not the owner's words, and the owner may correct it.
+
+1. "Operator-verified" is read as: the hardware verified the operator (biometric or PIN) for this signature. A touch alone (presence) is not enough. Revision 2 asked for presence only.
+2. "Trusted transaction confirmation" is read as: before the operator act, the operator sees the exact content that the signature covers, on a display that no process inside the agent's modification authority can change, and the key cannot be used by a route that skips that display (owner question 1).
+3. "The agent's modification authority" is read as: everything that a process with the operator's user id can write without a fresh operator act.
+4. "Linux as the default execution environment" is read as: execution that is to be eligible for an override runs in Linux, on a Linux host or in a Linux guest on macOS. It is not read as moving ordinary workflows into Linux (owner question 4).
+5. "No docker or podman" is read as: no design may need them, and the Docker backends that exist in the tree never count as a proven boundary. Whether an OCI-image tool that is neither, such as Apple `container`, is acceptable is owner question 5.
+6. "Process-starting tools" is read as the tools that revision 2 excluded: tools that start a process outside the sandbox. A shell, a test runner or a compiler that runs inside the proven boundary was never excluded and is not excluded now.
+7. "Do not restrict ordinary non-override workflows" is read as a rule for the exclusions and the eligibility record. Slice S1 does change ordinary behaviour in one way (section 14); it closes the exposure above and is not an override restriction.
 
 ## 3. Threat model
 
@@ -48,7 +77,7 @@ What a producer can reach today:
 |---|---|---|
 | Run journals `<data>/adw/runs/<run>.oms` | Created by the host with `create_dir_all` and no explicit mode. `<data>/adw` is not in the owner-protected set. The sandboxed shell is kept out only because the path lies outside the writable roots, and only while the sandbox is on and constructed. The `write` tool can replace the file in every sandbox mode ("Exposure in today's code"). | `crates/app/src/adw_cmd.rs:159-161`; `crates/journal/src/lib.rs:104-118`; `crates/envd/src/exec_settings/sandbox.rs:588-606`; `crates/envd/src/exec_sandbox.rs:1409-1434`; `crates/envd/src/tool_document.rs:1864-1865`, `:1895-1896` |
 | Delegated journals `<data>/adw/delegated` | Same tree, same exposure. | `crates/driver/src/adw/production.rs:329-330` |
-| Approvals file, per-run store | Do not exist. ADR 0053 places them in `<data>/adw`. | `0053:1457`, `0053:1461` |
+| Approvals file, per-run store | Do not exist. ADR 0053 places them in `<data>/adw`. | `0053:1466`, `0053:1471` |
 | Journal integrity | An advisory exclusive lock on a sidecar file. Entries carry no signature or MAC (`crates/journal/src` holds no signing code; `chain.rs` links entries by `prior` only). A second writer that ignores the lock is not stopped. | `crates/journal/src/lib.rs:585-599`; `crates/journal/src/chain.rs:1-12` |
 | Resume input | `omp adw resume` accepts any journal path. | `crates/driver/src/adw/resume.rs:30-31`; `crates/app/src/cli.rs:1087-1090` |
 | Signing keys | No operator signing key exists. Ed25519 is used only to verify extension publisher keys. The credential key is a `0600` file beside the database, or a macOS Keychain generic password. | `crates/ext/src/trust.rs:17`, `:1064`; `crates/ai/src/auth/key.rs:219-228`, `:412-448` |
@@ -57,7 +86,7 @@ What a producer can reach today:
 | Owner socket | `<data>/run/session.sock`, directory `0700`, socket `0600`. "The socket is the authenticator": any process of the OS user that reaches it is `owner` with `Approve` and `AnswerUi`. | `crates/driver/src/session_wire.rs:337-364`, `:388-396` |
 | Sandbox off, or not constructed | The posture is `Unconfined`. With default settings and mode `off` no sandbox spec is built. | `crates/driver/src/adw/production.rs:694-703`; `crates/envd/src/exec_sandbox.rs:362-369` |
 
-Out of scope: another OS user, root, a kernel or sandbox escape, a remote attacker, and a replaced `omp` binary (section 12, item 1).
+Out of scope: another OS user, root, a kernel or sandbox escape, a remote attacker, and a replaced `omp` binary (section 15, item 1).
 
 ## 4. Inventory of existing mechanisms
 
@@ -70,7 +99,7 @@ Out of scope: another OS user, root, a kernel or sandbox escape, a remote attack
 | M5 | No amendment for protected locations | A sandbox denial under a protected location offers no one-click widening. | Applies only where a person is asked. | `crates/envd/src/exec_sandbox.rs:521-530` |
 | M6 | macOS backend | Seatbelt through `/usr/bin/sandbox-exec`: deny by default, writes denied from `/` and allowed per scope, mach lookups and unix sockets denied except an allow list. | Allows `process-exec*`, and write plus ioctl on `/dev/tty`. Native verification does not accept it (M15). | `crates/sandbox/src/backends/seatbelt.rs:21-27`, `:82-83`, `:182`, `:264-268` |
 | M7 | Linux backends | Bubblewrap (`--unshare-all`, `--new-session`, read-only binds for write-deny paths) is required for a normal child. Landlock is not selected automatically and cannot subtract a write-deny path under a writable root. | A Landlock-only host cannot enforce M2. Whether unix sockets on the read-only bound host tree stay reachable was not traced. | `crates/sandbox/src/backends/bubblewrap.rs:123`, `:140`, `:168-184`; `crates/sandbox/src/backends/landlock.rs:88-91`, `:134-139`; `crates/sandbox/src/runner.rs:72`, `:192-193` |
-| M8 | envd daemon policy `deny_write` | A per-profile path list, empty by default. | Its relation to M2 was not traced. ADR 0053 already notes that it does not cover executors outside envd. | `crates/envd/src/policy.rs:389`, `:412`; `0053:1461` |
+| M8 | envd daemon policy `deny_write` | A per-profile path list, empty by default. | Its relation to M2 was not traced. ADR 0053 already notes that it does not cover executors outside envd. | `crates/envd/src/policy.rs:389`, `:412`; `0053:1471` |
 | M9 | Credential store and Keychain | The key file is `0600` and is read-denied to the sandbox; the Keychain source stores generic passwords. | Binds access to an executable identity, which an ad-hoc-signed rebuild changes. No presence check. Not a signing facility. | `crates/ai/src/auth/key.rs:219-228`, `:412-448`; `crates/envd/src/exec_settings/sandbox.rs:563-572` |
 | M10 | Extension grants | `<data>/ext/grants.toml`, written atomically under a lock; covered by M2 to M5. | The CLI channel is self-declared. An unsandboxed process of the user can write it. | `crates/ext/src/trust.rs:39-44`, `:24`, `:535`; `crates/app/src/trust_cmd.rs:44-121` |
 | M11 | Terminal-origin answers (ADR 0061) | An approval counts only as the answer to the exact question the host issued, and only when it came from the owner's terminal. An answer over the owner socket counts as none. | Works inside an interactive session only. It proves a terminal answer in the host process, not a person. | `crates/driver/src/headless/ask.rs:31-41`; `crates/driver/src/evalgate_host.rs:8-13`, `:845-850`; `crates/app/src/chat_control.rs:3332`; `crates/driver/src/session_wire.rs:932` |
@@ -79,228 +108,495 @@ Out of scope: another OS user, root, a kernel or sandbox escape, a remote attack
 | M14 | Journal writer lock | One cooperating writer per journal; collection takes a namespace lease. | Advisory only. No tamper evidence. | `crates/journal/src/lib.rs:66-74`, `:585-599` |
 | M15 | Native verification runtime | Opens only when the native backend is Bubblewrap; otherwise `ConfinementUnavailable`. | Never opens on macOS. OV-1 item 4 needs a passing gate, so no attempt on macOS can be eligible today. | `crates/envd/src/verification.rs:242-244`, `:735-740` |
 | M16 | Ed25519 verification | `ring` verifies extension publisher keys and rotations. | Verifies only; nothing in the tree signs with an operator key or talks to a hardware authenticator. | `crates/ext/src/trust.rs:17`, `:1064-1080` |
+| M17 | Sandbox capability contract | `omp_sandbox` is already backend-neutral: a closed `Backend` enum, a `Capability` enum (`FsWriteDeny`, `FsWriteScope`, `IpcRestrict`, `KernelIsolation`, `ProcNoExec` and others), and a `Plan` that records the requested set, the enforced set and caveats. `DegradationPolicy::Reject` refuses a plan that misses a requested guarantee. | Has no capability for "no operator terminal". Which backends enforce `IpcRestrict` was not traced. The plan is not journalled per dispatch. | `crates/sandbox/src/capability.rs:22-47`, `:70-126`, `:195`; `crates/sandbox/src/plan.rs:58-67`; `crates/sandbox/src/spec.rs:116-126` |
+| M18 | Device key (ADR 0039 A2) | An Ed25519 device key with a pairing code, challenge signing and a verifier. ADR 0039 chose it for network listeners, with a one-shot nonce. | The key is a software key in a `0600` file, so it is not hardware-backed. Pairing, enrolment and the device challenge are not built. Nothing outside `crates/rpc` calls it. | `crates/rpc/src/device_auth.rs:1-9`, `:112-123`; `docs/adr/0039-remote-control-and-factory-modes.md:139-141`, `:236-239`, `:659` |
+| M19 | Execution backend contract and the MicroVM records | `ExecutionBackend` is the placement contract. ADR 0086 (accepted) and ADR 0070 hold the MicroVM decisions: a vendor or VM tool is an adapter shipped as an extension behind that contract, not a `Backend` variant; Apple `container` is the first adapter of the V0 spike. | ADR 0070 D1: no VM-backed macOS sandbox backend now. D2: no production MicroVM backend ships until V0 passes. Q7: "A Linux guest is not macOS. A MicroVM may add a Linux-side boundary only." | `crates/exec/src/backend.rs:143`; `docs/adr/0070-platform-sandbox-ci.md:61`, `:63`, `:204`, `:229`, `:232`; `docs/adr/0086-microvm-execution-backend.md:3` |
 
-## 5. Options for write isolation
+## 5. Isolation: a backend-neutral capability contract
 
-| Option | What it is | Stops | Does not stop | Cost and platform limits |
+### 5.1 The contract
+
+The contract names what a boundary must guarantee for one execution path. It does not name a mechanism. It reuses M17: a path's `Plan` already states which capabilities were requested and which are enforced.
+
+**Override isolation profile, version 1.** For every execution path of the run (a phase's process tree, and every process that a tool of the phase starts):
+
+| # | Requirement | Expressed as |
+|---|---|---|
+| I-1 | The protected tree (`<data>/adw`, the registry anchor, the config root) is not writable: create, append, truncate, replace, unlink, by literal and resolved spelling, parents and symlinks included. | `Capability::FsWriteDeny` enforced with no caveat, or the tree is not present in the path's filesystem view at all |
+| I-2 | Writes land only in declared scopes. | `Capability::FsWriteScope` enforced |
+| I-3 | No host IPC endpoint is reachable: the owner socket, the user bus, a container or hypervisor control socket. | `Capability::IpcRestrict` enforced |
+| I-4 | The path holds no terminal of the operator. | A new fact; no capability exists for it (M17) |
+| I-5 | Containment: every process of the path, descendants included, started inside the boundary. A tool that starts a process outside it breaks the path. | A fact of the dispatch, from the tool roster and the launch route |
+| I-6 | The backend, its version, the operating system and the architecture are recorded. | The dispatch record (10.4) |
+| I-8 | **OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. | No capability names it; see 5.1a |
+| I-7 | Fail closed: a missing capability, a caveat on a required capability, an unknown backend or an unproven combination gives `Unresolved`. | The host check (10.5) |
+
+**Proven.** A combination (operating system, architecture, backend) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
+
+The host records what it configured, not what the path reports about itself.
+
+**Council, Q25 (PROVISIONAL).** The profile and the "proven" bar stand as written: A, 2 to 1 (Zoom and Ready for; Design for A plus I-8, and for a proven table that is also keyed by backend version). The notes against: I-3 and I-4 are untraced on the ADW route, and proof needs live ARM64 and AMD64 runners. Design's I-8 is recorded as OPEN, "to be answered before the design can be approved". The table of proven combinations is keyed by backend version here as well (I-6), which costs nothing and fails closed.
+
+### 5.1a I-8, OPEN: no trace, signal or memory access from a producer to host processes
+
+Why it matters: a producer that can attach to the `omp adw run` host, or to a signing component, needs to write no file.
+
+What the backends do today, by reading only. Nothing was run.
+
+| Backend | Fact | Source |
+|---|---|---|
+| Bubblewrap | The launcher passes `--unshare-all`, which the manual defines as including `--unshare-pid`, and mounts a new `/proc`. A host process then has no process id inside the child's namespace, so `ptrace`, `kill` and `/proc/<pid>/mem` cannot name it. | `crates/sandbox/src/backends/bubblewrap.rs:123`, `:143`; bwrap manual (external) |
+| Bubblewrap | A seccomp filter denies `ptrace`, `process_vm_readv`, `process_vm_writev`, `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal`. It is installed **only** when the network mode is `Disabled` or `Outbound`. With `Enabled` there is no filter, and the process-id namespace is the only barrier. | `crates/sandbox/src/backends/landlock.rs:423-438`; `crates/sandbox/src/backends/bubblewrap.rs:58-59`, `:235` |
+| Bubblewrap | The plan states the denial only as free caveat text, and only for a disabled network with no unix socket. No `Capability` names it, so a dispatch record cannot show it. | `crates/sandbox/src/backends/bubblewrap.rs:254-259`; `crates/sandbox/src/capability.rs:70-126` |
+| Bubblewrap | "Bubblewrap passes inherited descriptors through to the final exec". Whether a descriptor that refers to a host process or to the host's `/proc` can be inherited on the ADW route was not traced. | `crates/sandbox/src/backends/bubblewrap.rs:124` |
+| Seatbelt | The profile is `(deny default)` and allows `signal` and `process-info*` only for `(target same-sandbox)`. By reading, a signal to a process outside the sandbox is denied. No rule allows a task port. Whether the default denial covers every route to another process's memory was not verified: Apple publishes no reference for the profile language. | `crates/sandbox/src/backends/seatbelt.rs:25`, `:28-29`, `:82` |
+| Host | No code outside the sandbox crate marks a process non-dumpable; the relay child does. On Linux, whether one process of a user may attach to another depends on the Yama `ptrace_scope` setting (external). This concerns processes outside the boundary (section 15, item 1), not I-8. | `crates/sandbox/src/backends/landlock.rs:967-969`; search of `crates/` for `PR_SET_DUMPABLE` |
+
+What closes I-8. Until all three exist, no combination is proven and this design cannot be approved:
+
+1. a capability for it in the sandbox contract, enforced in the plan, so that the dispatch record can state it;
+2. a decision that the syscall filter is installed in every network mode for a path that is to be eligible, or a proof that the process-id namespace alone is enough, inherited descriptors included;
+3. the live negative test `producer_cannot_trace_signal_or_read_memory_of_a_host_process` on each combination and in each network mode: attach, signal, `process_vm_readv`, `/proc/<pid>/mem`, a process descriptor opened by id, and inherited descriptors.
+
+### 5.2 Backends evaluated
+
+| Backend | State in the tree | Against the profile | ARM64 / AMD64 | Verdict |
 |---|---|---|---|---|
-| W1. Extend the owner-protected set with `<data>/adw` | One more entry in M2. M3, M4 and M5 follow from the same list. | A sandboxed command and the `write` tool: create, append, truncate, replace, unlink, and parent or symlink tricks that M2 already handles. Closes today's exposure. | Sandbox `off` or unconstructed; `Host` tools that start processes; delegated CLIs; a Landlock-only host; any other process of the user. | Small. macOS: Seatbelt. Linux: needs Bubblewrap. A nested `omp adw run` started from a sandboxed shell can no longer write its journal. |
-| W2. A broker process owns `<data>/adw` | A daemon under another account owns the tree; the host asks it to append. | Every same-user process that is not the host. | Nothing unless the broker can tell the host from a producer with the same user id. On macOS that needs a code-signing requirement on the peer, which ad-hoc development builds do not satisfy (`crates/ai/src/auth/key.rs:221-225` records the same problem). On Linux no equivalent was found. | Large. Needs administrator rights. Adds a second owner of journals, against ADR 0006 (`docs/adr/0006-host-policy-sandbox-stub.md:33-34`). |
-| W3. Producers run as another OS identity | A dedicated user, or the existing container backends. | All producer shapes, by ordinary file permissions. This is the literal reading of option D. | Any agent that runs as the operator and is not a producer, for example one that started the run. A shared workspace must stay writable to both identities; vendor CLI logins live in the operator's home. | Large. macOS: creating a user needs an administrator; ADR 0070 decided against a VM-backed macOS sandbox. Linux: user namespaces or a container runtime. |
-| W4. Tamper evidence only | The host signs or MACs journal entries and bundles. | Detects edits made by a process that lacks the key. | The owner ruled that signatures are not isolation (`0053:1452`, `0053:1457`). A native phase shares the host process. | Medium. |
+| Linux, Bubblewrap | Built. Required for a normal child (`crates/sandbox/src/runner.rs:192-193`). | I-1 by read-only binds (`bubblewrap.rs:168-184`); `--unshare-all`, `--new-session` (`:123`). I-3 and I-4 not traced. Native verification accepts it (M15). | Both, each to be proven. Needs unprivileged user namespaces, which some distributions restrict (external, not re-verified). | **First.** No Docker or Podman. |
+| Linux, Landlock | Built, not selected automatically. | Fails I-1: cannot subtract a write-deny path under a writable root (`landlock.rs:134-139`). | n/a | Never proven for this profile. |
+| Linux, gVisor | Built (`Capability::KernelIsolation`). | Not evaluated. | Not evaluated. | Later candidate. |
+| Docker forms | Built (`DockerEphemeral`, `DockerRunscEphemeral`). | Not evaluated. | n/a | Never counted (reading 5). |
+| macOS-hosted Linux guest | Not built. Records: M19. | The guest runs Linux with Bubblewrap, so the proven backend is reused inside it, and native verification can open there. `<data>` is not shared into the guest, so I-1 holds by absence, and the host knows that from its own share list. The journal, policy and approval stay on the macOS host, as ADR 0006 requires (`docs/adr/0006-host-policy-sandbox-stub.md:33-37`). | Apple silicon: ARM64 guest; x86_64 Linux binaries run through Rosetta in the guest, macOS 13 and later (external). Intel Mac: AMD64 guest (external, not re-verified). | **Second.** See 5.3. |
+| Native macOS, Seatbelt | Built. | Fails today: native verification does not accept it, because it "permits execution outside scoped read roots" (`crates/envd/src/verification.rs:735-740`); the profile allows write and ioctl on `/dev/tty` (`seatbelt.rs:266-268`), against I-4. `sandbox-exec` is deprecated (ADR 0070 D1, `:61`). | n/a | Not proven. |
+| Native macOS, future | Not built. | Candidates named, not evaluated: App Sandbox for a signed helper; an Endpoint Security client; a second OS user. Each needs a signed build or administrator rights (ADR 0070 O3, `:147`: omp has no signing story). | n/a | Admitted by the contract when one proves the profile and the closed-input rule of native verification. |
+| Windows, AppContainer | Built. | Not evaluated. | Not evaluated. | Out of scope. |
 
-## 6. Options for operator authentication
+### 5.3 macOS-hosted Linux execution through Virtualization.framework
 
-| Option | What it is | Strength | Limits |
-|---|---|---|---|
-| A1. OS user, no more | RF-10 option B. | None against a producer. | Not accepted by the owner for overrides (`0053:1452`). |
-| A2. Terminal answer to a host-issued, digest-bound question | `omp adw approve` shows the ten fields and takes a typed confirmation. The M11 rule as a CLI verb. | None as authentication: a process outside the sandbox can open a pseudo-terminal and answer, or write the row directly. Revision 1 relied on it; the review rejected that (B2). | Kept only as the display of what is being signed. |
-| A3. OS presence dialog | macOS LocalAuthentication (Touch ID or password). | A producer can raise the dialog but cannot satisfy it. | The result is a boolean in the calling process, so a process that writes the row itself never needs it. External. |
-| A4. Presence-gated signing key | RF-10 option C: a key that signs `approval_digest` only after a physical act. Candidates: a FIDO2 security key (macOS and Linux), or a Secure Enclave key. | Holds against every process of the user, confined or not, because none can produce the physical act. The signature itself carries the presence flag. | Needs hardware. The list of enrolled public keys must lie where the user's processes cannot write. A Secure Enclave or data-protection Keychain item needs a restricted entitlement and a provisioning profile, which an unsigned CLI build lacks (external, section 16). A software key in a file or in the Keychain does not qualify: a same-user process can use it. |
+- **What Apple documents (external).** A process needs the `com.apple.security.virtualization` entitlement to use the Virtualization APIs. On Apple silicon, a Linux guest can run x86_64 Linux binaries through Rosetta, shared in with `VZLinuxRosettaDirectoryShare`, in macOS 13 and later.
+- **Two routes.** (a) omp drives Virtualization.framework from its own entitled helper. (b) An adapter drives Apple `container`, which runs Linux containers as lightweight virtual machines, consumes OCI images, needs Apple silicon and macOS 26 or later, and is installed with an administrator password as a system service (external). ADR 0070 names (b) as the first adapter of the V0 spike and requires every VM tool to be an adapter behind `ExecutionBackend` (M19).
+- **What the accepted records allow.** A Linux guest is an execution placement (ADR 0086), not a macOS sandbox backend, so ADR 0070 D1 and the Q7 rule stand: this design claims no macOS confinement. It claims that every execution path of the run ran in a proven Linux boundary. A path that must run natively on macOS makes the run ineligible.
+- **What blocks it.** ADR 0070 D2: no production MicroVM backend until V0 passes. This file authorizes none. This Mac has no nested virtualization (ADR 0070, `:230`), which does not matter for Bubblewrap in the guest.
+- **Not designed here:** the guest image and its pin, the stub in the guest, the share of the workspace, and the result channel.
 
-## 7. Recommendation
+### 5.4 Other isolation options, kept from revision 2
 
-**No override is honored unless all of R1 to R3 hold. There is no fallback and no accepted risk in their place.**
+| Option | Verdict |
+|---|---|
+| W2, a broker under another account owns `<data>/adw` | Not recommended: it must tell the host from a producer with the same user id, and a second owner of journals goes against ADR 0006 (`:33-34`). |
+| W3, producers run as another OS user | Not recommended as the first step: it needs an administrator, and it does not stop an agent that runs as the operator. The guest of 5.3 gives the same separation without a second user. |
+| W4, signed journals only | Not isolation (`0053:1461`, `0053:1466`). |
 
-- **R1, isolation (W1).** `<data>/adw` is in the owner-protected set.
-- **R2, confinement of every executor.** Every dispatch of the run is recorded `confined` under the definition of 8.4. A dispatch with a `Host` tool that can write or start a process, a delegated or remote dispatch, an unconfined verification phase, or a host where the boundary cannot be enforced makes the run ineligible.
-- **R3, a signed row (A4, RF-10 option C).** The row carries a valid signature over `approval_digest` from an enrolled approver key, with the presence flag set. The enrolment list lies in a root-owned location. An unsigned row, and so every hand-written row, is never honored.
+## 6. Authorization: a backend-neutral contract
+
+### 6.1 The contract
+
+An approval is a signature that meets every line below. A backend is admitted only if it meets every line, and each line names what proves it.
+
+| # | Requirement (the owner's words in note 2) | What the host checks |
+|---|---|---|
+| C-1 | Hardware-backed: the private key was generated in hardware and cannot be exported. | The registry entry's kind, fixed at enrolment. A software key cannot be enrolled. |
+| C-2 | Operator-verified: the hardware verified the operator for this signature. | A flag inside the signed bytes where the backend has one; otherwise the key's access control, fixed at enrolment. |
+| C-3 | Challenge-bound: the signed bytes contain the host's challenge. | The host recomputes the challenge from the journal (10.3). |
+| C-4 | Trusted transaction confirmation (reading 2). | The registry entry's confirmation class, fixed at enrolment (6.3). |
+| C-5 | Enrolment and revocation. | Section 7. |
+| C-6 | Expiry. | `expires_at` inside the challenge; checked when the host appends the override settle. |
+| C-7 | Replay protection. | The challenge names one attempt of one run; a row is spent once its override settle exists (OV-2, `0053:1335`); the authenticator's signature counter is recorded where it has one. |
+| C-8 | Binding to the exact attempt, evidence and policy. | The challenge covers `approval_digest`, `evidence_digest` and the policy digest (10.3). |
+| C-9 | No insecure fallback. | No backend, an unknown kind, or a failed check means nothing is honored. No software key, no password alone, no terminal answer alone. |
+
+The contract has three roles, which may run on different machines: the host issues the challenge, a signing component obtains the signature, and the host verifies it. Verification needs only a public key. The authenticator kinds are a closed enum, as executors are (`crates/driver/src/delegated_host.rs:23`).
+
+### 6.2 Backends evaluated
+
+Sources are in section 19. None was tested.
+
+| Backend | C-1 | C-2 | C-3 | C-4 | Platforms and cost | Verdict |
+|---|---|---|---|---|---|---|
+| FIDO2 with user verification (a security key with a PIN or a fingerprint reader) | Yes. | Yes, in the signature: the signed authenticator data carries a User Verified flag beside User Present (WebAuthn, authenticator data). | Yes: the caller chooses the 32 bytes that are signed with the authenticator data. | Weak on the agent's machine: common keys have no display, WebAuthn's transaction-text extension of Level 1 was dropped, and any local process can send its own request to a USB key. A PIN typed on the host can be seen by a process of the user; a fingerprint on the key cannot. | macOS and Linux, ARM64 and AMD64. No signed build. A FIDO2 library, or OpenSSH's FIDO keys with `verify-required` and `ssh-keygen -Y sign` (details not re-verified). | Admitted when signing happens on a separate device (6.3), or with on-key verification and a display; otherwise it fails C-4. |
+| Apple Secure Enclave with Touch ID | Yes: a key created with `kSecAttrTokenIDSecureEnclave`. | Enforced by the enclave through the key's access control (`privateKeyUsage` with a biometry flag). The signature itself carries no flag, so the proof is the enrolment record. | Yes. | Good if a signed helper is the only route to the key: the key's keychain access group admits only that helper, and the helper shows the fields and signs their digest. The Touch ID dialog text comes from the caller, so it proves nothing by itself. | macOS only. Needs a signed build: the data protection keychain relies on access groups, which are restricted entitlements authorised by a provisioning profile. omp has no signing story today (ADR 0070 O3, `:147`). | Admitted after a signed helper exists. A good signing device for a Linux host. |
+| Separate-device approval | By the device's own authenticator (one of the rows above). | The same. | Yes: the challenge travels to the device and the signature back. | Best: the device shows the fields itself, and no agent of the run executes there. The host cannot prove that; the registry entry asserts it. | (a) A second machine of the operator runs the signing component. (b) A phone as a FIDO authenticator through the hybrid transport of CTAP 2.2 (a QR code, Bluetooth proximity and a tunnel service); library support outside browsers is not verified. M18 gives a pattern for pairing and challenge, not a credential. | **Recommended deployment**, in form (a). |
+| TPM 2.0 key | Yes. | By an authorization value: a policy can be bound to it (`TPM2_PolicyAuthValue`), and failed tries count toward a lockout. The value is typed on the host and handed to the TPM by a process, and a TPM has no touch. A process of the user that learned the value can then use the key unseen. | Yes. | None. | Linux and Windows hardware; not Macs. | Not admitted as an authenticator. A candidate for the registry anchor (7). |
+
+**Council, Q21 (PROVISIONAL).** Order of backends: FIDO2 with user verification first, Apple Secure Enclave with Touch ID second; a TPM key is not an authenticator. A, 3 to 0. The note that all three seats wrote against it: on the agent's own machine common keys fail C-4, so the first use needs a separate device, or an authenticator with its own display. That is the confirmation class rule of 6.3, which the vote leaves in place.
+
+### 6.3 Confirmation classes
+
+The registry entry of a key states one class, set at enrolment:
+
+- `separate-device`: the signing component and the key are on a machine where the operator declares that no agent of the governed host runs.
+- `exclusive-helper`: the key can be used only through a signing component that the agent cannot modify and that shows what it signs.
+- `authenticator-display`: the authenticator shows the content itself.
+
+A key with none of these is not enrolled. The class is the operator's declaration at enrolment, not a cryptographic proof; section 15 states that.
+
+### 6.4 A test-only authenticator, and why it cannot ship
+
+The verifier, the registry, the gate and the negative tests must run where no hardware is present. (Requested by the coordinating agent as Ready's note on Q21; that note is not in the votes file this author read.)
+
+- **The seam.** The authenticator kinds are a closed enum. One more kind, `test`, exists only under a cargo feature of the crate that owns the verifier, written as the tree writes such seams: `#[cfg(any(test, feature = "test-support"))]` (`crates/ai/src/provider/fake.rs:1`; `crates/vcs/src/lib.rs:21`). Its key is a software key that the test process generates and that sets its own verification flag.
+- **Not in a shipped build.** The feature is off by default and is named only under `[dev-dependencies]`, as the application crate does for other test features (`crates/app/Cargo.toml:154-162`). The workspace uses resolver 3 (`Cargo.toml:3`); that a dev-dependency feature is not unified into a normal build under it is Cargo's documented rule and was not re-verified here.
+- **Refused by a shipped build.** In a build without the feature the kind does not exist, so a registry entry of kind `test` is an unknown kind and gives no key (C-9). The enrol verb has no route to it.
+- **Guards, each a test.** `shipped_binary_refuses_a_test_authenticator_entry` runs the built `omp` binary, not a test harness, against a registry that holds a `test` entry and expects a refusal. `normal_dependency_graph_does_not_enable_the_test_authenticator` reads the resolved features of the application crate without dev-dependencies.
+- **What it proves.** The verifier's logic: C-3 and C-5 to C-9, and the reading of the flags of C-2. It never proves C-1, the hardware half of C-2, or C-4. A backend is admitted only by a recorded live run with real hardware; without one it is "not run".
+
+## 7. Protected trust registry
+
+**Contract.**
+
+| # | Requirement |
+|---|---|
+| T-1 | No process inside the agent's modification authority (reading 3) can add, change or remove an entry, or roll the registry back. |
+| T-2 | The host reads it without administrator rights. "OMP2 itself should not need to run as root." |
+| T-3 | Each read verifies integrity and freshness, and fails closed. |
+| T-4 | Enrolment and revocation are operator acts at least as strong as an approval, or an administrator act of the operating system. |
+| T-5 | An entry holds: key id, public key, authenticator kind, access-control facts, confirmation class, enrolment time, expiry, revocation mark. |
+
+**Implementations evaluated.**
+
+| Implementation | T-1 | Cost and limits |
+|---|---|---|
+| (a) A root-owned file | By file ownership. Fails where the user's processes can become root unasked. | Linux and macOS. Every change needs an administrator. Revision 2's choice; the owner calls it "one Linux implementation". |
+| (b) A signed registry under an anchor | Entries and a generation number are signed by a registry root key that itself meets section 6. The file may lie anywhere. Only the root public key and the lowest accepted generation, the anchor, need protection. | An enrolment needs the operator's hardware act and no change of the anchor. A revocation is complete only after an administrator has raised the anchor's `min_generation` (below). |
+| (c) A protected system service | A system daemon holds the registry and takes changes after an administrator prompt. | A new daemon and its installer; larger. Reading needs no trust in the caller. |
+| (d) A platform trust store | macOS: the System keychain, which needs administrator authorization to change (external, not re-verified). Linux: none in common use. A TPM non-volatile index with a write policy can hold the anchor (external, not re-verified). | Per platform. Useful as an anchor for (b). |
+
+**The anchor, corrected (council Q22).** Revision 3 said that the anchor is written once. That was wrong: a process of the user could put back an older registry that the root key had signed, with a generation that the anchor still accepted, and so undo a revocation. All three seats said that the text must change. The rule is now:
+
+- The anchor holds the registry root public key and `min_generation`, the lowest registry generation that the host accepts. It is **not** written once.
+- The host refuses a registry whose generation is below `min_generation`, and gives no key when the anchor cannot be read or fails its ownership check.
+- A change that adds authority (an enrolment) is a signed change at the next generation and needs no change of the anchor. Putting back an older registry can only remove that key, which fails closed.
+- A change that removes or narrows authority (revoking a key, shortening an expiry, changing a confirmation class, replacing the root key) is complete only when an administrator act has raised `min_generation` to the generation of that change. The revoke verb does both steps, reads the anchor back, and reports "complete" only then. Otherwise it reports that the revocation is pending and that an older registry can still restore the key, and it exits with a failure status.
+- T-4 is amended to match: a revocation needs the operator's hardware act and an administrator act.
+
+Limit, stated: between the signed change and the raise of the anchor the revoked key can be restored. Cost, which Design wrote against it: every revocation needs administrator rights.
+
+**Council, Q22 (PROVISIONAL).** 3 to 0 that the text had to change. 2 to 1 for the rule above (Design and Ready). Zoom's minority: make the first Linux registry one root-owned file that meets T-1 to T-5, and defer the signed registry, the root key and the generations; then every enrolment and revocation needs an administrator.
+
+**Recommendation:** the contract, implemented as (b) with the anchor rule above. The first anchor is a root-owned file on Linux. A TPM index and the macOS System keychain are later anchors, each admitted after its own validation.
+
+## 8. Exclusions, and how they end
+
+Revision 2 excluded delegated executors, remote executors and tools that start a process outside the sandbox. The owner agrees for the first implementation, "but not permanently". The rule is therefore stated per execution path, not per tool name: a path is eligible when its dispatch record shows the profile of 5.1 enforced by a proven combination. "Equivalent isolation" is that and nothing weaker.
+
+| Capability the owner names | First implementation | What makes it eligible |
+|---|---|---|
+| Shell-based development tools, test runners, compilers and build systems | Eligible when they run inside the proven boundary, which is the default for a command phase and for the sandboxed shell tool. | Nothing more (reading 6). |
+| Delegated subagents, ACP integrations | Excluded: the vendor CLI enforces itself (M13). | The CLI's whole process tree is started through an omp backend that enforces the profile. The vendor's own sandbox does not count. |
+| MCP integrations, debug adapters | Excluded: started with a plain `Command::new` (section 3). | The server or adapter is started through the backend. |
+| Remote execution | Excluded. | The adapter proves two things: the remote side has no route to the local protected tree, the registry or the owner socket other than the executor protocol; and the remote boundary meets the profile, attested in a form the host can verify. Neither is designed. |
+| Python and QuickJS guests | Not traced. Excluded until traced. | The guest's process and every process it starts are inside the boundary. |
+
+**Council, Q23 (PROVISIONAL).** A remote executor must give both proofs of the table: A, 2 to 1 (Design and Ready). Zoom's minority: state no proof now, and keep remote paths excluded until a remote design is approved. Under either answer remote execution stays excluded now, and neither proof nor the attestation format is designed.
+
+An excluded path makes its run ineligible for an override. It changes nothing else: the run executes as it does today.
+
+## 9. Recommendation
+
+**No override is honored unless R1 to R4 all hold. There is no fallback and no accepted risk in their place.**
+
+- **R1, isolation by contract.** Every execution path of the run met the override isolation profile on a proven combination (5.1). The first proven backend is Linux with Bubblewrap, on ARM64 and on AMD64. The second is a Linux guest on macOS through Virtualization.framework, after ADR 0070's V0 gate. Native macOS isolation is admitted when a backend proves the profile. Everything else fails closed.
+- **R2, the protected tree.** `<data>/adw` and the registry anchor are in the owner-protected set (S1, in progress).
+- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. The recommended deployment signs on a separate device. A TPM key is not an authenticator. An unsigned row is never honored.
+- **R4, the switch.** One operator-only switch, default off, which the owner accepted.
+
+This design is not ready for approval: I-8 is open (5.1a), and I-3 and I-4 are untraced. The council answers of Q21 to Q25 inside R1 and R3 are provisional.
 
 The principal is the holder of an enrolled key, not the OS user. That keeps OV-2: executors act as the OS user, and none can act as the key holder.
 
-As the owner instructed, R1 and R2 reuse mechanisms that are in the tree (M2 to M5, M15, M16 for verification of the signature). R3's signing side and the enrolment are new; no existing mechanism in the tree supplies a credential that a same-user process cannot use.
+Reuse, as the owner instructed: the capability contract and its plan (M17), the protected set and its three enforcement points (M2 to M5), the execution backend contract and the MicroVM records (M19), Ed25519 verification and the device-key pattern (M16, M18), the closed-enum and digest-pin conventions (M13). New: the signing side of each authenticator backend and the registry.
 
-What this means per platform, failing closed:
+## 10. Authorization model (proposed)
 
-- **Linux with Bubblewrap and a hardware key:** can become eligible after the slices of section 10.
-- **macOS:** not eligible for overrides. Native verification never opens there (M15), and OV-1 item 4 needs its passing gate. S1 still applies on macOS. A macOS verification backend is a separate decision and is not designed here.
-- **A host with the sandbox off or unconstructed, Landlock only, or no hardware key:** not eligible.
+### 10.1 Principal and authentication
 
-W3 is not recommended as a replacement for R3: it stops producers and does not stop an agent that runs as the operator. It may later strengthen R2.
-
-## 8. Authorization model (proposed)
-
-### 8.1 Principal and authentication
-
-- The principal is `key:<sha256 of the enrolled public key>`. The row's `approver` is that string, written by the approve verb from the enrolment list, never taken from an argument.
-- The component that authenticates is the host, at three places: the approve verb when it writes the row, the host when it honors the row, and the replay check that looks the row up (OV-4, check 3). Each verifies the signature against the enrolment list. The approve verb only requests the signature; it is not trusted to have checked anything.
-- The signature is a FIDO2 assertion whose challenge is `approval_digest`, under a relying-party name used for nothing else. The verifier requires the user-presence flag in the signed authenticator data (external, section 16).
-- The approve verb prints the ten fields and the digest before it asks for the touch. That display is for the person. It carries no authority.
+- The principal is `key:<sha256 of the enrolled public key>`. The row's `approver` is that string, taken from the registry, never from an argument.
+- The host authenticates at three places: when the approve verb stores the row, when the host honors it, and at the replay lookup (OV-4, check 3). The signing component is not trusted to have checked anything.
+- The signing component shows the ten fields, the evidence digest, the policy digest and the expiry, then asks for the operator act. On a separate device it receives the challenge and the fields as a file or a code and returns the signed row.
 - An answer over the owner socket, RPC or ACP, a terminal answer without a signature, and a row written by hand are not approvals.
 
-### 8.2 Enrolment
+### 10.2 Registry
 
-The enrolment list is a root-owned file, written once with administrator rights by an enrol verb (proposed paths: `/etc/omp/adw-approvers.toml` on Linux, `/Library/Application Support/omp/adw-approvers.toml` on macOS). The host reads it only if the file and every parent are owned by user id 0, are not writable by group or others, and have no symlink component. Otherwise the list is empty and nothing is honored. A list in `<data>` or in the config root would not do: a process of the user outside the sandbox could add its own key.
+Section 7. The host loads the registry on every check. A load that fails, an anchor that fails its ownership check, a generation below the anchor's `min_generation`, or an entry that is expired or revoked gives no key.
 
-### 8.3 Binding to the ten fields
+### 10.3 The challenge
 
-`approval_digest` is defined over the whole row (`0053:1365`), and `approver` is one of the ten fields. The signature covers the digest. A row with a changed field has another digest, so the signature fails. A row copied to another attempt names another run, phase, attempt or `rejected_settle_digest`. The signature and the authenticator data are stored beside the row and outside the digest; the OV-2 row block and its strict loader need an amendment for those fields (owner question 8).
+`challenge = sha256(json(("omp.adw.override-challenge.v1", approval_digest, evidence_digest, policy_digest, key_id, registry_generation, expires_at)))`, in the encoding that the ADR uses for `approval_digest` (`0053:1372`).
 
-### 8.4 Dispatch identity record
+- `approval_digest` covers the ten fields of the row, so the run, the phase, the attempt and `rejected_settle_digest` are bound, and with them the one attempt.
+- `evidence_digest` and `policy_digest` are those of the attempt's `Rejected` settle and its bundle. They are reachable from `rejected_settle_digest` already; naming them makes the owner's "evidence and policy" explicit and lets the signing component show them.
+- The host recomputes the challenge from the journal. It never takes it from the row.
+- The signature, the backend's assertion data, `key_id`, `registry_generation` and `expires_at` are stored beside the row and outside `approval_digest`. The OV-2 row block and its strict loader need an amendment for them, by the ADR's author (owner question 9).
+- Expiry is checked against the host clock when the override settle is appended. A replay does not read the clock.
+- `expires_at` is never later than the `retain_until` of the attempt's `awaiting-override` halt (D6-G13 item 7, `0053:699`). The approve verb refuses a later value. After `retain_until` no override settle is written, with or without a row (item 7, part (e)).
 
-Each dispatch appends, under a new kind revision, `{kind, uid, backend, confines, adw_protected, write_scope, roster_closed, no_terminal, sockets_closed}`. `kind` is `native`, `command`, `verification`, `delegated` or `remote`. The host takes the record from the journal, never from its configuration at resume (`0053:1324`). `confined` means:
+**Council, Q24 (PROVISIONAL).** The envelope lies outside the ten-field digest: A, 3 to 0, because a signature cannot lie inside the digest that it signs, and the ten-field golden vector stays unchanged. Three notes against it, and what this file does with each:
 
-| Kind | `confined` needs |
-|---|---|
-| `native` | `confines`, `adw_protected`, and `roster_closed`: the phase's tool roster holds no `Host`-confined tool that can write or start a process (a closed allow list decides; `debug` and MCP stdio tools are out), the approval mode is not an explicit `yolo`, and no per-tool `allow` names a `Host` tool. A gateway-backed phase has no tools and passes. |
-| `command` | `confines`, `adw_protected`, `no_terminal`, `sockets_closed`. |
-| `verification` | the strict verification sandbox was available for that phase (`crates/driver/src/verification/runner.rs:172-187`). |
-| `delegated`, `remote` | never. |
+- *Every envelope field must be bound by the challenge or checked separately* (Zoom). `key_id`, `registry_generation` and `expires_at` are inside the challenge. The backend's assertion data is signed together with the challenge by the authenticator. The signature is the thing verified. No envelope field is left unbound.
+- *Replay check 3 compares only the ten-field digest, so a replay must verify the envelope separately* (Ready). OPEN, for the ADR's author: the override settle must carry the envelope, with the public key, so that a replay can verify the signature and that `key_id` is the hash of that key. Whether the key was enrolled at `registry_generation` cannot be proven again later without the registry of that time; a replay takes it as recorded.
+- *The settle carries no signature, and a recorded honoring time conflicts with the whole-settle equality of check 4* (Design; `0053:1470`). OPEN, for the ADR's author. Revision 3 said that the settle records the honoring time; that sentence is withdrawn until `override_settle` has a defined input for it.
 
-All dispatches of the run count, not only the rejected attempt, because an earlier unconfined phase could have prepared the write. The executors' principal is their `uid`. It is never a `key:` principal.
+### 10.4 Dispatch identity record
 
-### 8.5 The check the host makes
+Each dispatch appends, under a new kind revision: `{kind, uid, os, arch, backend, backend_version, profile_version, requested, enforced, caveats, contained, shares}`. `kind` is `native`, `command`, `verification`, `delegated` or `remote`. `requested`, `enforced` and `caveats` are those of the path's `Plan` (M17). `contained` is I-5. `shares` lists what the host exposed to a guest. The host takes the record from the journal, never from its configuration at resume (`0053:1331`). The executors' principal is their `uid`; it is never a `key:` principal. The record is written for every run and gates only overrides.
+
+### 10.5 The check the host makes
 
 `adw_override_gate` returns `Enforced` or `Unresolved(reason)`. It runs on every path that can append a `RunHalt` with `awaiting_override` or an override settle: both settle sites, resume, and the approve verb. `Enforced` needs all of:
 
-1. the release switch of section 9 is on;
-2. the native backend is Bubblewrap and the probed sandbox confines (`crates/driver/src/adw/production.rs:694-698`; `crates/envd/src/verification.rs:735-740`); Seatbelt, Landlock, `off` and an unconstructed sandbox are `Unresolved`;
-3. `<data>/adw` is in `host_protected_write_paths()` and contains no writable root, since a protected location that contains a writable root is not denied (`crates/envd/src/exec_sandbox.rs:1469-1475`);
+1. the switch is on;
+2. every dispatch record of the run names a proven combination, has the profile's required capabilities inside `enforced`, has no caveat on one of them, and is `contained`; I-8 is one of them once it has a capability (5.1a), and until then this item fails;
+3. `<data>/adw` and the registry anchor are in `host_protected_write_paths()` and contain no writable root (`crates/envd/src/exec_sandbox.rs:1469-1475`);
 4. `<data>`, `<data>/adw`, `runs`, each per-run store and the approvals file are owned by the user, are `0700` or `0600`, and have no symlink component;
-5. every dispatch identity record of the run is `confined` (8.4);
-6. the enrolment list passes 8.2 and holds a key that is not revoked;
-7. the row's signature verifies against such a key, with the presence flag set.
+5. the registry loads and holds a usable key;
+6. the row's signature meets C-1 to C-9 for the recomputed challenge, and the time is before `expires_at` and before the halt's `retain_until`.
 
-Items 1 to 6 decide whether the run may pause for an override. Item 7 decides whether a row is honored. While any item fails, a rejection ends as it does today.
+The two times at which the gate runs have different results (corrected after the outside review of 2026-12-27, finding 2):
 
-### 8.6 Who may write what
+- **Before a halt, at a settle site.** Items 1 to 5 decide whether the host appends the `awaiting-override` halt. While one of them fails, the rejection ends as it does today: the `Rejected` settle, then `RunDone`, and no halt. Item 6 is not read, because no row can exist yet.
+- **After a halt, on resume or in the approve verb.** The run already waits. A failure of any item, item 6 included, is a refusal under OV-1: the host appends nothing, the journal is unchanged, the run keeps waiting, and `RunExit.reason` is `override refused for <phase> attempt <n>: <first failed check>` (OV-1, `0053:1301`; for a journal that waits while approvals are not honored, OV-9, `0053:1459`). It is not turned into a `RunDone`. The run can still be declined.
+
+The names of the failures that this design adds (the switch, isolation unresolved, the registry, the signature, an approval past `expires_at`) and their places in the order of OV-1 are not chosen here. They are for the ADR's author; OV-1 already names `expired` for a halt past `retain_until`.
+
+### 10.6 Who may write what
 
 | Object | May create, append, truncate, replace | Enforced against |
 |---|---|---|
-| Run journal, per-run store | The `omp adw run` or `resume` host that holds the writer lock | Confined executors (R1, R2). Not against other processes of the user; a forged override settle is refused at replay because no signed row matches it. |
-| Approvals file | `omp adw approve`, `revoke`, `decline` | Confined executors (R1, R2). Any process of the user can write bytes there; only a signed row is honored (R3). |
-| Enrolment list | Root, through the enrol verb | File ownership (8.2). |
-| Parents and symlinks | As above | M2 denies both spellings and missing paths (`crates/envd/src/exec_sandbox.rs:1461-1468`; `crates/envd/src/exec_settings/sandbox.rs:672-695`); items 4 and 6 on load. |
+| Run journal, per-run store | The `omp adw run` or `resume` host that holds the writer lock | Paths of the run (R1, R2). Not against other processes of the user; a forged override settle is refused at replay because no signed row matches it. |
+| Approvals file | `omp adw approve`, `revoke`, `decline` | Paths of the run (R1, R2). Any process of the user can write bytes there; only a signed row is honored (R3). |
+| Trust registry | The operator, by a signed change under the anchor | Section 7. |
+| Parents and symlinks | As above | M2 denies both spellings and missing paths (`crates/envd/src/exec_sandbox.rs:1461-1468`; `crates/envd/src/exec_settings/sandbox.rs:672-695`); items 3 to 5 on load. |
 
-### 8.7 Hand-written rows and withdrawal
+### 10.7 Hand-written rows, revocation, expiry
 
-- A row written by hand is never honored: it has no valid signature. `hand_written_row_follows_the_rf_10_answer` asserts the refusal.
-- A key is withdrawn by marking it revoked in the enrolment list. Its unspent rows are not honored from then on. A settled override stays in the journal and replays, shown as approved by a key that was revoked later (owner question 7).
+- A row written by hand is never honored: it has no valid signature.
+- Revocation of unused approvals, which the owner accepted: `omp adw revoke` removes an unspent row. A key is revoked by a signed registry change together with the administrator's raise of `min_generation` (section 7). Until the raise is made and the anchor is read back, the revocation is **pending**: the current registry gives the key no standing, but an older signed registry put back in its place restores the key, and its unspent rows are honored again. Only a completed revocation holds against that. A settled override stays in the journal and replays, shown as approved by a key that was revoked later.
+- An approval that expires before the host appends the override settle is not honored.
 
-### 8.8 How the host keeps the agent from authorizing itself
+### 10.8 How the host keeps the agent from authorizing itself
 
-1. No executor of the run could write the row, the settle or the bundle: each ran confined (8.4), and the boundary denies the tree (R1).
-2. No process of the user, executor or not, can produce a row that is honored: that needs a signature with a physical act (R3), from a key that only root can enrol (8.2).
-3. The approver principal is a key, and every executor's principal is a user id, so `approver_the_run_can_act_as_is_refused` (`0053:1524`) refuses every row whose approver is not an enrolled `key:` principal, and passes a key principal.
+1. No execution path of the run could write the row, the settle, the bundle or the registry: each met the profile on a proven combination (R1, R2).
+2. No process of the user can produce a row that is honored: that needs an operator-verified signature from hardware (R3), under a key that only an operator act can enrol (7).
+3. The approver is a `key:` principal and every executor is a `uid` principal, so `approver_the_run_can_act_as_is_refused` (`0053:1544`) refuses a `uid` approver and passes an enrolled key.
 
-What this does not claim is in section 12.
+## 11. Evidence scanners (note 5)
 
-## 9. Meeting "approved, implemented, enforced and tested"
+ADR 0053 now holds the retention rules, by its author (D6-G13). This section follows them and adds no rule. What it follows:
+
+- D6-G13 item 1, rule (3): "The content scan is an existing scanner that was evaluated. ADR 0053 adds no scanner to the runtime and chooses none."
+- The scan is one layer that decides a put, beside the path exclusion and the explicit list of artifacts. Redaction, restricted access, encryption and bounded retention are layers of the store.
+- An excluded item is recorded by the host in the one typed `excluded` list of the bundle, which the halt copies (`0053:587`, `0053:684`; one list: PROVISIONAL council answer, 2 to 1, question 13). An entry holds the kind (a file is kind `UntrackedFile` with the path as its name), the hash, a reason (`DeniedPath`, `SensitiveContent` or `Unrelated`) and whether the item is essential (`0053:689`, `0053:690`). A scanner finding is `SensitiveContent`. The enum has no reason for a scan that could not run; which reason that takes is the ADR's author's choice.
+- D6-G13 item 7 (`0053:699`), bounded retention: the halt carries `retain_until`; after it the bytes are released and no override settle is written. The period is a setting with a fixed upper limit that the owner names. A scanner has no part in that rule.
+
+What this section is: a paper evaluation of the three scanners that the owner named. None was run and detection quality was not measured, so it does not yet meet "was evaluated" in any measured sense. It chooses and accepts no scanner. The tree has none today: a search for the three names found nothing, and ADR 0053 records that no code finds or masks a secret in a claim, a diff, a payload or a file (`0053:2226`).
+
+| Tool | Licence | Form | Inputs | Network | Fit |
+|---|---|---|---|---|---|
+| Gitleaks | MIT (`LICENSE`) | One Go binary; "binary form for many popular platforms" (README) | `git`, `dir` (directories or files) and `stdin` commands; a baseline file (README, usage) | Detection is by regular expressions (README); no network step is described in the lines read | Candidate for the first adapter. Runs offline on a set of files or a stream. |
+| TruffleHog | AGPL-3.0 (README badge) | One Go binary | Git, filesystems and many services (README) | It validates findings; a flag, `--no-verification`, turns that off (README). Validation means using a found credential against its service. | Only with verification off. Not bundled. |
+| detect-secrets | Apache-2.0 (`LICENSE`) | Python package | `detect-secrets scan`, with a baseline file and plugins (README) | Not described in the lines read | Candidate for a second adapter, where a Python runtime is acceptable. |
+
+Proposed adapter shape, for the ADR's author to take or leave:
+
+- The scanner is an external program that the operator installs and pins by digest, as the Codex program is pinned (`crates/driver/src/delegated_host.rs:14-17`). The runtime gains no scanner of its own.
+- It runs inside the sandbox with the network disabled, before the put, over the item that is a candidate for retention.
+- The adapter maps each tool's output to: clean; findings (rule and span, never the matched text, so that the record holds no secret); or error.
+- A finding, a missing scanner, an error or a timeout means that the item is not put, and the host records the exclusion in the ADR's list with its reason. Whether that forfeits the override is the ADR's rule for essential evidence (`excluded_essential_evidence_gives_no_override`), not the adapter's.
+- The adapter never extends `retain_until` and never keeps a copy of what it scanned.
+
+## 12. Meeting "approved, implemented, enforced and tested"
 
 | Condition (OV-9, first bullet) | What meets it | State |
 |---|---|---|
 | (1) Approved | A dated owner approval of this design, or of another, recorded in ADR 0053. | Not given. This file cannot give it. |
-| (2) Implemented | Slices S1 to S6. | Not started. |
-| (3) Enforced | The 8.5 check, failing closed, on every path that can append a `RunHalt` with `awaiting_override` or an override settle. | Not started. |
-| (4) Tested | The tests below, live on Linux with Bubblewrap. A runner that is not available is recorded as not run, never as passed. | Not started. |
+| (2) Implemented | Slices S1 to S7. | S0 and S1 in progress; the rest not started. |
+| (3) Enforced | The 10.5 check, failing closed, on every path that can append a `RunHalt` with `awaiting_override` or an override settle. | Not started. |
+| (4) Tested | The tests below, live, on each combination that is to be proven. A runner that is not available is recorded as not run, never as passed. | Not started. |
 
-Conditions (1), (2) and (4) are facts about the project, which a running host cannot observe. The proposal is one operator-only switch, default off, with no project override (the form `crates/driver/src/delegated_acp.rs:5-8` describes), kept in the config root that M2 and M4 already protect. A release turns it on only after the three conditions are recorded. With it off, nothing is honored (owner question 1).
+Conditions (1), (2) and (4) are facts about the project, which a running host cannot observe. The switch of R4 stands for them: operator-only, default off, no project override (the form `crates/driver/src/delegated_acp.rs:5-8` describes), in the config root that M2 and M4 protect.
 
 Proposed tests (names are proposals; the ADR's names are kept).
 
-Isolation and confinement:
+Isolation contract:
 
-- `adw_tree_is_in_the_owner_protected_set`
-- `sandboxed_shell_cannot_write_the_adw_tree` (create, append, truncate, rename over, unlink, parent swapped for a symlink; live Seatbelt and live Bubblewrap)
-- `write_tool_cannot_reach_the_adw_tree` (absolute, `..`, `~`, symlink alias)
-- `edit_tool_cannot_reach_the_adw_tree_inside_the_workspace` (the case of `<data>` under the workspace root; outside it `edit` refuses already)
-- `shell_command_naming_the_adw_tree_is_a_protected_touch`, `adw_approve_command_is_a_protected_touch`
-- `adw_tree_denial_offers_no_amendment`
-- `sandbox_off_reports_unresolved`, `unconstructed_sandbox_reports_unresolved`, `landlock_only_host_reports_unresolved`, `seatbelt_host_reports_unresolved`
-- `native_dispatch_with_a_host_process_tool_is_not_confined` (`debug`, an MCP stdio server), `explicit_yolo_dispatch_is_not_confined`
+- `adw_tree_is_in_the_owner_protected_set`, `write_tool_cannot_reach_the_adw_tree`, `edit_tool_cannot_reach_the_adw_tree_inside_the_workspace`
+- `sandboxed_shell_cannot_write_the_adw_tree` (create, append, truncate, rename over, unlink, parent swapped for a symlink; live, per combination)
+- `shell_command_naming_the_adw_tree_is_a_protected_touch`, `adw_approve_command_is_a_protected_touch`, `adw_tree_denial_offers_no_amendment`
+- `plan_with_a_caveat_on_a_required_capability_reports_unresolved`
+- `unproven_backend_or_architecture_reports_unresolved` (Landlock, Seatbelt, sandbox off, unconstructed)
+- `docker_backend_is_never_counted_as_proven`
+- `path_with_a_process_started_outside_the_boundary_is_not_contained` (`debug`, an MCP stdio server)
+- `sandboxed_child_cannot_inject_terminal_input`, `sandboxed_child_cannot_reach_the_owner_socket_or_the_user_bus`
+- `producer_cannot_trace_signal_or_read_memory_of_a_host_process` (I-8; per combination and per network mode)
 - `unconfined_verification_phase_makes_the_run_ineligible`
-- `delegated_dispatch_makes_the_run_ineligible_for_override`
-- `no_override_is_enabled_while_write_isolation_is_unresolved` (ADR; one case for each of the four conditions being unmet: the switch off for conditions 1, 2 and 4, and the 8.5 check failing for condition 3)
+- `excluded_path_becomes_eligible_only_with_a_proven_record` (delegated, remote)
+- `guest_path_never_sees_the_data_directory` (with the guest slice)
+- `ordinary_run_with_a_delegated_phase_is_unchanged` (the record gates nothing but overrides)
+- `no_override_is_enabled_while_write_isolation_is_unresolved` (ADR; one case for each of the four conditions being unmet: the switch off for conditions 1, 2 and 4, and the 10.5 check failing for condition 3)
+
+Authorization contract and registry:
+
+- `assertion_without_user_verification_gives_no_override` (presence alone)
+- `software_key_cannot_be_enrolled`, `key_without_a_confirmation_class_cannot_be_enrolled`, `unknown_authenticator_kind_gives_no_override`
+- `approval_for_another_evidence_digest_gives_no_override`, `approval_under_another_policy_digest_gives_no_override`
+- `expired_approval_gives_no_override`, `spent_row_gives_no_second_override`, `revoked_key_gives_no_override`
+- `registry_entry_not_signed_under_the_anchor_is_ignored`, `anchor_the_user_can_write_is_ignored`
+- `older_registry_cannot_undo_a_completed_revocation` (negative: after a revocation is complete, the registry file is replaced by the earlier signed one; the host refuses it as below `min_generation`, and the revoked key signs nothing that is honored)
+- `revocation_is_not_reported_complete_until_the_anchor_is_raised` (the administrator step is skipped; the verb fails and names the risk)
+- `older_registry_can_only_remove_an_enrolment`
+- `approval_that_outlives_the_retention_of_its_halt_is_refused`
+- `shipped_binary_refuses_a_test_authenticator_entry`, `normal_dependency_graph_does_not_enable_the_test_authenticator`
+- `host_runs_the_gate_without_root`
 
 Negative tests in which the agent tries to authorize itself:
 
 - `executor_cannot_act_as_the_approver` (ADR): a phase runs `omp adw approve` for its own rejected attempt; no row appears and the run ends `Rejected`.
-- `phase_that_writes_its_own_approval_row_gets_no_override` (by `write`, by shell redirection, by a script, by a `Host` tool's child process).
-- `unsigned_row_written_outside_the_sandbox_gives_no_override` (the agent that started the run writes the row).
-- `hand_written_row_follows_the_rf_10_answer` (ADR): refused.
-- `row_signed_without_the_presence_flag_gives_no_override`
-- `row_signed_by_a_key_that_is_not_enrolled_gives_no_override`, `enrolment_list_the_user_can_write_is_ignored`
+- `phase_that_writes_its_own_approval_row_gets_no_override` (by `write`, by shell redirection, by a script, by a tool's child process)
+- `unsigned_row_written_outside_the_sandbox_gives_no_override` (the agent that started the run writes the row)
+- `agent_cannot_enrol_its_own_key`
+- `hand_written_row_follows_the_rf_10_answer` (ADR): refused
 - `forged_principal_gives_no_override`, `copied_authorization_with_a_changed_field_gives_no_override` (ADR)
-- `approver_the_run_can_act_as_is_refused` (ADR, `0053:1524`): a `uid` principal is refused.
+- `approver_the_run_can_act_as_is_refused` (ADR, `0053:1544`): a `uid` principal is refused
 - `phase_that_appends_an_override_settle_to_its_journal_is_refused`, `phase_that_replaces_a_bundle_blob_is_refused`
 - `approve_answer_over_the_owner_socket_is_not_an_approval`
-- `sandboxed_child_cannot_inject_terminal_input`, `sandboxed_child_cannot_reach_the_owner_socket_or_the_user_bus`
 - `agent_cannot_enable_overrides_through_config`
 
-## 10. Slices
+Evidence scanner: `scanner_missing_or_failing_excludes_the_item`, `scanner_record_holds_no_matched_text`, `scanner_runs_without_network`. The eligibility effect is tested by the ADR's `excluded_essential_evidence_gives_no_override`.
 
-Each needs its own owner go-ahead. Sizes are relative.
+## 13. Slices
+
+Each needs its own owner go-ahead. Sizes are relative. This file authorizes none.
 
 | Slice | Content | Owning files | Depends on | Size |
 |---|---|---|---|---|
-| S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small |
-| S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small |
-| S2 | The dispatch identity record with `verification` and the 8.4 rules. | `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text | medium |
-| S3 | Boundary work that the record reports: the closed tool roster for ADW phases; no controlling terminal for a child on the ADW route; the owner socket, the user bus and container sockets closed to it. Each with its negative test. | `crates/driver/src/adw/production.rs`, `crates/tools/src/`, `crates/sandbox/src/backends/` | S2 | large |
-| S4 | Signed rows: the enrol verb, the root-owned list, the FIDO2 signing call, verification with the presence flag. | not designed in detail | an owner decision on the key | large |
-| S5 | `omp adw approve`, `revoke`, `decline`; all three added to the protected touch. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4; D5-G3 store release; the OV-2 row amendment | medium |
-| S6 | `adw_override_gate` wired into both settle sites, resume and the approve verb. | `crates/driver/src/adw/` | S2 to S5; the OV-1 to OV-8 build | small |
-| S7 | Run delegated CLIs inside the omp sandbox, so that such runs can be eligible. | `crates/envd/src/acp_client/` | S2 | large |
-| S8 | A macOS verification backend, so that macOS can be eligible. | not designed | a separate decision | large |
+| S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small; in progress |
+| S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; in progress |
+| S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text | medium |
+| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8 (a capability, the filter in every network mode, inherited descriptors); each with its live negative test. | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
+| S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing. | not designed in detail | an owner decision (questions 1 to 3) | large |
+| S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. | not designed in detail | S4 | medium |
+| S6 | `omp adw approve`, `revoke`, `decline`; added to the protected touch. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment | medium |
+| S7 | `adw_override_gate` wired into both settle sites, resume and the approve verb; the switch. | `crates/driver/src/adw/` | S2 to S6; the OV-1 to OV-8 build | small |
+| S8 | The Apple Secure Enclave backend with its signed helper. | not designed | a signing story (ADR 0070 O3) | large |
+| S9 | Delegated CLIs, MCP servers and debug adapters started through the backend, so that their paths can be proven. | `crates/envd/src/acp_client/`, `crates/envd/src/mcp/`, `crates/envd/src/docserver/` | S2 | large |
+| S10 | macOS-hosted Linux guest execution as an `ExecutionBackend` adapter. | an extension (ADR 0070, `:232`) | ADR 0070 V0; an owner decision | large |
+| S11 | Remote executors: the two proofs of section 8. | not designed | S2 | large |
+| S12 | The evidence scanner adapter. | with D6-G13 | the ADR author's retention rules | medium |
 
-S1 has value without overrides. It is still a behaviour change and is not authorized. Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`; the live sandbox tests need a Linux runner with Bubblewrap, and S1's need a macOS runner too.
+Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live tests need a Linux runner with Bubblewrap on each architecture; S1's need a macOS runner too.
 
-## 11. Behaviour changes if built
+## 14. Behaviour changes if built
 
-- The model's `write` tool and sandboxed commands can no longer write `<data>/adw`. `edit` changes only where `<data>` lies inside the workspace; elsewhere it refuses already (`crates/envd/src/tool_document.rs:911-913`).
-- A nested `omp adw run` from a sandboxed shell fails to create its journal.
-- Overrides exist only on Linux with Bubblewrap, a hardware key and a root-owned enrolment list, and only for runs whose every dispatch was confined.
+- S1, for ordinary workflows too: the model's `write` tool and sandboxed commands can no longer write `<data>/adw`, and a nested `omp adw run` from a sandboxed shell fails to create its journal. `edit` changes only where `<data>` lies inside the workspace (`crates/envd/src/tool_document.rs:911-913`).
+- Every dispatch gains an identity record. It changes no outcome of a run without an override.
+- Overrides exist only for runs whose every path was proven, with a registry and an admitted authenticator, and only with the switch on.
 
-## 12. What stays unsolved
+## 15. What stays unsolved
 
-1. **A subverted host.** A process of the user outside the sandbox can replace the `omp` binary or drive the host. Then no check runs. This is outside the override question: such a process can also fake an ordinary acceptance. A signed row keeps one property: an honest verifier that replays the journal finds no valid row.
-2. **Presence is not intent.** A person can touch the key without reading what is signed. The dedicated relying-party name stops reuse of a touch given to another service, not a careless touch.
-3. **The closed roster is unbuilt and unclassified.** 26 files declare a `Host` tool; which of them can write or start a process was checked only for `debug` and MCP stdio.
-4. **History.** The record covers one run. An earlier unconfined session could have left something that acts later. R3 limits the damage to what needs no signature.
-5. **Workspace poisoning.** A producer may leave a script that the operator later runs unsandboxed.
-6. **Terminal and sockets.** Not traced on the ADW route (section 3). S3 must prove them; until then no dispatch is `confined`.
-7. **Time of check.** The file-tool refusal and the write are separate steps (`crates/envd/src/exec_settings/sandbox.rs:726-728`).
-8. **Administrator rights without a password.** If the user's processes can become root unasked, the enrolment list is theirs.
-9. **Reads.** Producers can read journals, bundles and the approvals file.
-10. Remote executors, Windows, the relation of M8 to M2, and every detail of the FIDO2 signing call were not analysed.
+1. **A subverted host.** A process of the user outside the boundary can replace the `omp` binary or drive the host. Then no check runs. Such a process can also fake an ordinary acceptance. A signed row keeps one property: an honest verifier that replays the journal finds no valid row.
+2. **The confirmation class is declared, not proven.** The host cannot verify that a device is separate or that a helper is the only route to a key. A wrong declaration at enrolment weakens C-4 to nothing.
+3. **Verification is not intent.** An operator can verify without reading.
+4. **Secure Enclave signatures carry no verification flag.** The host relies on the enrolment record for C-2.
+5. **Containment is unbuilt and untraced.** 26 files declare a `Host` tool; only `debug` and MCP stdio were checked. Python and QuickJS guests were not traced.
+6. **Terminal and host IPC** were not traced on the ADW route. Until S3 proves them, no combination is proven.
+7. **History and workspace poisoning.** The record covers one run. An earlier unconfined session, or a script left in the workspace, can act later.
+8. **Time of check.** The file-tool refusal and the write are separate steps (`crates/envd/src/exec_settings/sandbox.rs:726-728`).
+9. **Administrator rights without a password** defeat a root-owned anchor.
+10. **Reads.** Paths of the run can read journals, bundles and the approvals file.
+11. **I-8 is open** (5.1a): the syscall filter is absent when the network is enabled, inherited descriptors are untraced, and the Seatbelt reading is unverified.
+12. **A revocation is not instant.** Until the anchor is raised, an older registry restores the key (section 7).
+13. Not analysed: Windows; the relation of M8 to M2; the wire details of each authenticator backend; the guest image; remote attestation.
 
-## 13. Owner questions
+## 16. Questions
 
-1. **How does the host know that conditions (1), (2) and (4) hold?** Recommendation: one operator-only switch, default off, with no project override, in the protected config root; turned on only after the approval, the build and the tests are recorded in ADR 0053.
-2. **Authorize S0 and S1 alone, now, as the fix for today's exposure?** Recommendation: yes.
-3. **Is the RF-10 answer "the principal is the holder of an enrolled, presence-gated key; no unsigned row is ever honored"?** Recommendation: yes. It is option C required together with option D's isolation, with no risk accepted.
-4. **Which key?** Recommendation: a FIDO2 hardware key only. A machine without one has no overrides. A Secure Enclave key can follow when a signed build exists.
-5. **Is the enrolment list a root-owned file written once with administrator rights?** Recommendation: yes; no location that the user can write is safe.
-6. **Is macOS ineligible for overrides until it has a verification backend?** Recommendation: yes, and decide S8 separately.
-7. **How is a revoked key treated?** Recommendation: unspent rows are refused; settled overrides stay and are shown as revoked.
-8. **May the OV-2 row block gain signature fields outside the digest?** Recommendation: yes, as an amendment by the ADR's author.
-9. **Are runs with a delegated or remote phase, or a `Host` process tool, excluded, and does the record cover every dispatch?** Recommendation: yes to both.
+Accepted by the owner in the third form, and no longer questions: the default-off switch; revocation of unused approvals; signature-bearing rows.
 
-## 14. Review of revision 1 (fresh context, 2026-12-27): NOT-READY
+**Answered provisionally by the council (2026-12-27). The owner may overturn each.**
 
-The review also confirmed the write-tool finding by its own reading. Every finding was checked against the source.
+| Revision 3 question | Council | Answer | Vote |
+|---|---|---|---|
+| 2. Which authenticator backends first? | Q21 | FIDO2 with user verification, then Secure Enclave; TPM is not an authenticator | 3 to 0 |
+| 6. The registry and its anchor | Q22 | A signed registry under an anchor; the anchor is not written once, and a revocation is complete only when an administrator has raised `min_generation` | 3 to 0 that the text changes; 2 to 1 for this rule (Zoom: one root-owned file) |
+| 8. What a remote executor must prove | Q23 | Both proofs of section 8; excluded meanwhile | 2 to 1 (Zoom: exclude until a remote design is approved) |
+| 9. The signature envelope outside the ten-field digest | Q24 | Yes | 3 to 0; two points left OPEN for the ADR's author (10.3) |
+| 11. The isolation profile and the "proven" bar | Q25 | As written | 2 to 1; Design's I-8 recorded as OPEN and blocking |
 
-| Finding | Disposition | Where |
-|---|---|---|
-| B1 (P0): `Enforced` could hold while a `Host` tool ran a process unconfined (`debug.rs:331`, `dap_protocol.rs:178`, `stdio.rs:438`) | Fixed: `roster_closed` in the record; otherwise ineligible | 8.4, 8.5 item 5, S3 |
-| B2 (P0): the terminal confirmation was not enforced; hand-written rows were honored | Fixed: a signed row is required; unsigned rows are never honored; no risk acceptance | 7 (R3), 8.1, 8.7 |
-| B3 (P1): the approver was the user id that every executor shares, against OV-2 | Fixed: the principal is a key | 8.1, 8.8 |
-| B4 (P1): macOS can never be eligible (`verification.rs:242`, `:735-740`) | Fixed: macOS declared ineligible; S8 named | 7, 8.5 item 2 |
-| B5 (P1): verification phases were missing | Fixed: producer shape and `kind` added | 3, 8.4 |
-| B6 (P1): tests without implementing work | Fixed: slice S3 before the gate; the gate depends on its record fields | 8.4, 10 |
-| B7 (P2): `omp adw approve` was not a protected touch (`admission.rs:943-958`) | Fixed: added in S5 as defence in depth | 10, tests |
-| B8 (P3): `edit` already refuses outside the workspace (`tool_document.rs:911-913`) | Fixed | 4 (M3), 9, 11 |
+**For the owner only.**
 
-## 15. Tracks that produced nothing
+1. **Does "trusted transaction confirmation" require that the key cannot be used by a route that skips the display?** If yes, a FIDO2 key on the agent's own machine does not qualify, and signing moves to a separate device or to an exclusive helper. Recommendation: yes.
+2. **Is a PIN typed on the host an acceptable operator verification?** Recommendation: only on a separate device; on the agent's machine only verification on the authenticator itself.
+3. **Is "Linux as the default execution environment" a rule for override-eligible execution only?** Recommendation: yes; ordinary workflows keep their placement.
+4. **Does "no docker or podman" also exclude Apple `container`,** which consumes OCI images and which ADR 0070 names as the first V0 adapter? Recommendation: allow it as one adapter, never as a requirement.
+5. **How long may an approval live before it is used?** It can never outlive the retention of its halt (D6-G13 item 7), whose upper limit the owner also names. Recommendation: one answer for both: a short fixed upper limit that a setting can lower and cannot raise, and an approval limit no longer than it.
+6. **Does the S1 change to ordinary workflows (section 14) stand?** Recommendation: yes; it closes an exposure.
+7. **I-8: is it a requirement of the profile, and must the syscall filter be installed in every network mode for a path that is to be eligible?** Recommendation: yes to both. A proof by the process-id namespace alone would have to cover inherited descriptors, and nobody has traced them.
+8. **Is an administrator act for each revocation acceptable?** The council's majority says yes; the alternative is Zoom's single root-owned file, which needs an administrator for each enrolment too. Recommendation: the majority's rule.
+9. **The RF-10 answer and the approval of this design.** Recommendation: neither now. I-8 is open, I-3 and I-4 are untraced, and no combination is proven.
 
-- No test was run and no build was made.
-- The approval route of a native ADW child kernel when a call must ask was not found.
-- The tool roster of an ADW child kernel was not listed.
-- ADR 0006 was read only at its decision (`docs/adr/0006-host-policy-sandbox-stub.md:31-37`); ADR 0039, 0045, 0075 and 0078 were not read.
+## 17. Revisions
 
-## 16. External references
+**Revision 1 to 2: the fresh-context review (NOT-READY, 8 findings).** Every finding was checked against the source and fixed.
 
-- Apple, TN3137 "On Mac keychain APIs and implementations": https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains (file-based and data-protection keychains).
-- Apple Developer Forums, thread 759481: https://developer.apple.com/forums/thread/759481 (the data-protection keychain relies on keychain access groups, which are restricted entitlements authorised by a provisioning profile).
-- Linux kernel, Landlock: https://docs.kernel.org/userspace-api/landlock.html (unprivileged, allow-list rules; the note that `TIOCSTI` requires `CAP_SYS_ADMIN` on modern systems).
-- Not re-verified in this pass: the user-presence flag in FIDO2 and WebAuthn authenticator data (W3C WebAuthn, authenticator data); FIDO2 library support on macOS and Linux; Apple's deprecation notice for `sandbox-exec`; LocalAuthentication from a command-line tool; unprivileged user-namespace limits on Linux distributions.
+| Finding | State in revision 3 |
+|---|---|
+| B1 (P0): a `Host` tool could run a process unconfined (`debug.rs:331`, `dap_protocol.rs:178`, `stdio.rs:438`) | I-5, containment per path (5.1, 10.5 item 2) |
+| B2 (P0): the terminal confirmation was not enforced | R3; unsigned rows are never honored |
+| B3 (P1): the approver was the shared user id | The principal is a key (10.1, 10.8) |
+| B4 (P1): macOS can never be eligible (`verification.rs:242`, `:735-740`) | Native macOS is not proven; a Linux guest on macOS is the second backend (5.2, 5.3) |
+| B5 (P1): verification phases were missing | Section 3; `kind` in 10.4 |
+| B6 (P1): tests without implementing work | Slice S3; nothing is proven before it |
+| B7 (P2): `omp adw approve` was not a protected touch (`admission.rs:943-958`) | Slice S6 |
+| B8 (P3): `edit` already refuses outside the workspace | M3, sections 12 and 14 |
+
+**Revision 2 to 3: the owner's third form.**
+
+| The owner's words | Change |
+|---|---|
+| Note 2 | "A FIDO2 hardware key only" is replaced by the contract of 6.1 and four evaluated backends. User verification replaces presence. Expiry, evidence and policy enter the challenge (10.3). Confirmation classes (6.3). |
+| Note 3 | "Linux with Bubblewrap only; macOS ineligible" is replaced by the capability contract of 5.1, the proven table, and the evaluation of a Linux guest on macOS and of native macOS isolation. Docker forms never count. |
+| Note 4, the registry | The root-owned list is replaced by the registry contract of section 7. |
+| Note 4, the exclusions | The fixed exclusions are replaced by per-path eligibility (section 8). |
+| Note 5 | Section 11. |
+
+**Revision 3 to 4: the council votes on Q21 to Q25.**
+
+| Source | Change |
+|---|---|
+| Q21, 3 to 0 | Recorded as provisional in 6.2. A test-only authenticator that cannot ship (6.4). |
+| Q22, 3 to 0 and 2 to 1 | The written-once anchor is withdrawn. `min_generation`, the administrator step of a revocation, and three tests (section 7, section 12). |
+| Q23, 2 to 1 | Recorded in section 8. |
+| Q24, 3 to 0 | Recorded in 10.3, with the three notes against it; two are OPEN for the ADR's author; the sentence on a recorded honoring time is withdrawn. |
+| Q25, 2 to 1 | Recorded in 5.1. I-8 added as OPEN and blocking (5.1a), with what Bubblewrap and Seatbelt do today. |
+| ADR 0053 D6-G13 item 7 | Section 11 follows the ADR's retention rules; `expires_at` is bounded by `retain_until` (10.3, 10.5). |
+
+## 18. Tracks that produced nothing
+
+- No test was run and no build was made. No authenticator, scanner or virtual machine was tried.
+- The approval route of a native ADW child kernel when a call must ask was not found. Its tool roster was not listed.
+- Which backends enforce `IpcRestrict`, and the placement of Python and QuickJS guests, were not traced.
+- ADR 0006 was read only at its decision; ADR 0039, 0070 and 0086 only at the cited lines; ADR 0045, 0052, 0075 and 0078 were not read.
+- One line of the owner's option notes was not read directly (section 2a).
+- Ready's note on Q21 was not found in the votes file; 6.4 answers the request as relayed.
+- Which of the two seccomp filter modes Bubblewrap installs, and descriptor inheritance on the ADW route, were not traced. No Apple reference for the Seatbelt profile language was found.
+
+## 19. External references
+
+Read as search results or as the cited file lines on 2026-12-27; none was read in full.
+
+- W3C, Web Authentication Level 2, authenticator data (User Present and User Verified flags; user verification happens inside the authenticator boundary): https://www.w3.org/TR/webauthn-2/
+- W3C WebAuthn issues 1386 and 2022 (the transaction-text extension of Level 1): https://github.com/w3c/webauthn/issues/1386 , https://github.com/w3c/webauthn/issues/2022
+- FIDO Alliance, CTAP 2.2 (hybrid transport: a tunnel service and Bluetooth proximity): https://fidoalliance.org/specs/fido-v2.2-ps-20250714/fido-client-to-authenticator-protocol-v2.2-ps-20250714.pdf
+- OpenSSH, `PROTOCOL.u2f` and `ssh-keygen(1)` (FIDO keys, `verify-required`): https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.u2f , https://man.openbsd.org/ssh-keygen
+- Apple, "Protecting keys with the Secure Enclave" and `privateKeyUsage`: https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave , https://developer.apple.com/documentation/security/secaccesscontrolcreateflags/privatekeyusage
+- Apple, TN3137 "On Mac keychain APIs and implementations", and Developer Forums thread 759481 (restricted entitlements and provisioning profiles): https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains , https://developer.apple.com/forums/thread/759481
+- Apple, `LAContext`: https://developer.apple.com/documentation/localauthentication/lacontext
+- Apple, "Adding the Virtualization Entitlement to Your Project" and "Running Intel Binaries in Linux VMs": https://developer.apple.com/documentation/virtualization/adding-the-virtualization-entitlement-to-your-project , https://developer.apple.com/documentation/virtualization/running-intel-binaries-in-linux-vms
+- Apple `container`, README: https://github.com/apple/container
+- Trusted Computing Group, TPM 2.0 Library, Part 1 (Architecture) and Part 3 (Commands, `TPM2_PolicyAuthValue`): https://trustedcomputinggroup.org/resource/tpm-library-specification/
+- Gitleaks (README, `LICENSE`): https://github.com/gitleaks/gitleaks
+- TruffleHog (README): https://github.com/trufflesecurity/trufflehog
+- detect-secrets (README, `LICENSE`): https://github.com/Yelp/detect-secrets
+- Linux kernel, Landlock: https://docs.kernel.org/userspace-api/landlock.html
+- Bubblewrap manual, `bwrap.xml`, `--unshare-all` ("Currently equivalent with: --unshare-user-try --unshare-ipc --unshare-pid --unshare-net --unshare-uts --unshare-cgroup-try"): https://github.com/containers/bubblewrap/blob/main/bwrap.xml
+- Linux kernel, Yama (`ptrace_scope`): https://docs.kernel.org/admin-guide/LSM/Yama.html
+- Not re-verified: Cargo's feature-unification rule for dev-dependencies under resolver 3; on-authenticator displays; FIDO2 library support for the hybrid transport; Virtualization.framework on Intel Macs; the macOS System keychain's authorization rule; TPM non-volatile index policies; unprivileged user-namespace limits on Linux distributions; whether a Touch ID dialog can be raised for a Secure Enclave key from an unsigned tool.
