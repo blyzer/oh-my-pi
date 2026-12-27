@@ -176,7 +176,7 @@ This record authorizes no production change. Acceptance needs all of the followi
    7. Justify `eval` as a code surface under `AGENTS.md:577-579`, and say that the schema bump lands between sessions only.
    8. Before acceptance, test that a nested `InvokeTool` works while the parent call is in flight, and that `Up` is serviced during a pending external stream. Run on 2026-12-25 (GMT-4) and passed. It is met only for the existing paths the route will use, because `__dispatch__` does not exist yet (G8).
    9. Split the first slice as the reviewer proposes, and add its missing tests. The reviewer's split and missing tests are recorded in G9, "First slice, split under condition 9" and "Tests added under condition 9" (provisional; the owner has not accepted the content).
-3. **ADR 0006 amendment.** ADR 0006 is not edited now. The amendment is a gate condition of this record and has two parts. Its text is kept in this record, in "The ADR 0006 amendment (gate item 3)" at the end:
+3. **ADR 0006 amendment.** ADR 0006 was not edited when this was written; its text was applied there on 2026-12-27 on the owner's instruction, without accepting this record. The amendment is a gate condition of this record and has two parts. Its text is kept in this record, in "The ADR 0006 amendment (gate item 3)" at the end:
    - add `__dispatch__` to the closed set of bridged operations;
    - reopen the per-call admission deferral (`docs/adr/0006-host-policy-sandbox-stub.md:216-220`, council ruling O-11 of 2026-12-16), naming the owner decision of 2026-12-25 as the consumer, only for `__dispatch__` under an orchestration grant, and only as a host-side check of each nested call against the admitted envelope that never prompts. "Eval-level approval is the unit of prompts" stays true, and for ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands (council majority, owner-confirmed on 2026-12-25; see the note below).
 
@@ -339,7 +339,7 @@ What this covers in this record:
 
 - **Condition 8.** The go-ahead authorized the test-only slice S0 and the remote Rust run (`AGENTS.md:912-913`). G8 records the run. The owner's sentence repeats this record's earlier framing that the run "decides whether the `__dispatch__` route works at all". The run could not decide that: `__dispatch__` does not exist yet, so the tests covered only the existing paths the route will use.
 - **Conditions 3 and 9.** The go-ahead let the judge's test list and the reviewer's verdict be written into this record (G3, G9, "First slice, split under condition 9", "Tests added under condition 9"). The owner did not review the test names or the split themselves. They stay provisional until gate item 1.
-- **Gate item 3 and the ADR 0006 amendment.** The owner confirmed the council answers. The note under the implementation gate and "The ADR 0006 amendment (gate item 3)" record the result: the majority text for O-11, the Fable minority, and the amendment text kept in this record. ADR 0006 itself is not edited.
+- **Gate item 3 and the ADR 0006 amendment.** The owner confirmed the council answers. The note under the implementation gate and "The ADR 0006 amendment (gate item 3)" record the result: the majority text for O-11, the Fable minority, and the amendment text kept in this record. ADR 0006 itself was not edited then (applied 2026-12-27 on the owner's instruction).
 - None of this is owner acceptance of this record. Gate item 1 (owner acceptance, with O1 to O5) is unchanged, and O3 to O5 stay provisional.
 
 ## Provisional answers of 2026-12-25 on O3, O4 and O5
@@ -525,6 +525,8 @@ This does not accept ADR 0087. Gate item 1 is unchanged, the five BLOCKED and th
 ### The ADR 0006 amendment (gate item 3)
 
 ADR 0006 is not edited. It records owner decisions, and the text below goes into it only after the owner accepts this record and before S2 lands. On 2026-12-25 the owner confirmed this text ("confirm it too … the ADR 0006 amendment"; see "Owner go-ahead of 2026-12-25 for conditions 3, 8 and 9"). That confirmation does not edit ADR 0006 and does not accept this record.
+
+**Update 2026-12-27.** The owner directed that the text be applied ("correct those texts on ADR 0006 based on what it come from ADR 0087"). It is now ADR 0006's "Amendment (2026-12-27): `__dispatch__`", with F1 and F7 listed there as open. That instruction replaces the "only after the owner accepts this record" condition above for the edit alone: this record is still Proposed, and no slice is released by it. The text below is kept as the drafted original.
 
 - **Part 1, add `__dispatch__` to the closed set:** council 3-0, owner-confirmed. Round 7 drafted it and checked it at `205b1e74a3`: the closed set is seven constants (`crates/envd/src/eval/bridge.rs:44-50`), and no `__dispatch__`, `OrchestrateParams` or `sv_orchestrate` string exists under `crates/`. The `__evalgate__` sealing precedent is ADR 0006 line 166. Text:
 

@@ -73,7 +73,8 @@ The trust boundary is fixed as follows.
      and is withheld when `sv_evalgate_enabled` is false. The callee is host code: it reads and
      writes the flow store under host-owned storage, and approval for a stage is asked by the
      host, never by the stub. The stub supplies only the flow name, variant name, bounded result
-     rows and a requested stage, and receives only typed results.
+     rows and a requested stage, and receives only typed results. Amended 2026-12-27: `__dispatch__`
+     (ADR 0087, proposed) joins the set under the amendment of that date below; nothing is built.
   5. It is not a general duplex channel. Its behavior on remote targets is unspecified until 0039
      designs the remote worker protocol.
 
@@ -164,6 +165,7 @@ The owner decided four follow-ups to the nested-call amendment:
 - Is each bridged call authorized by host policy? `__workpool__`: yes, in the host's own terms. `SchedulerRegistry::bridge_call` refuses eval-defined tools unless `sv_eval_tools_enabled` (`ConWorkpoolPolicy::eval_tools_enabled`), and `KernelWorkpoolLauncher::spawn` (`crates/driver/src/subagent/workpool_runtime.rs`) refuses a worker past the `sv_task_recursion_depth` ceiling, for an agent in `sv_task_disabled_agents`, or at `sv_task_max_concurrency` active subagents. Workers are child kernels built through `compose_kernel` in isolated workspaces, so their tool calls use the child's normal loop. No interactive approval or `AdmissionGate` runs for the bridge call itself: the enclosing `eval` invocation is admitted once with the effect envelope from `eval_effects()` (`crates/tools/src/eval.rs`, line 1304: any command with network, writes to `**`, `subagents: u32::MAX`, unbounded inference), so pool creation and push are bounded by the convar limits above, not by a per-call approval. `__completion__`, `__agent__`, `__concurrency__`, `__budget__`: no production implementation, so not reachable; a future host MUST enforce rule 2 of the exception when it adds one.
 - `__dyn__` (amended 2026-12-11): authorized as discovery only. The host serves `list`, `search` and `help` from the bound registry (`crates/envd/src/eval/bridge.rs`, `dyn_catalog`); no policy gate applies because nothing runs. The device registry decides what is visible: the config device is in it only when the composing session's `DeviceGate` mounted it (ADR 0025 `Status in omp`). Tests: the `dyn_*` tests in `bridge.rs` and `dyn_lists_the_config_device_only_where_the_session_gate_mounts_it` in `eval/bridge.rs`.
 - `__evalgate__` (amended 2026-12-11): not implemented. The amendment seals the name and its bounds ahead of ADR 0061 slice R2, which adds the op, its capability bit and the reserved prelude name `evalgate` in `crates/envd/src/eval/bridge.rs`. Until R2 lands, the set of built operations is unchanged.
+- `__dispatch__` (amended 2026-12-27): not implemented. The amendment seals the name and its bounds ahead of ADR 0087's dispatch slice (S2); the only `__dispatch__` text under `crates/` is a test comment saying the operation does not exist (`crates/app/tests/it/envd_contract.rs:600`). Until that slice lands, the set of built operations is unchanged.
 - Nested native-tool calls (`tool.<name>()` in the Python prelude), formerly the open gap. `SessionBridgeHost::capabilities` still grants every native registry tool except `eval`, and `RegistryBridgeHost::call` still calls `Registry::invoke` directly, but every nested registry call now passes `SessionBridgeHost::admit_nested` first (`crates/envd/src/eval/bridge.rs`): an explicit `deny` override refuses with `BridgeHostError::ApprovalDenied`, then the cell's `ToolRestrictions` refuse with `BridgeHostError::RosterRestricted` (the same `RosterDenial` text the agent journals). Both surface in the cell as a `RuntimeError` naming the tool and the reason, exactly as other bridge errors surface. `allow` and `prompt` policies, and the approval mode's tier, are not consulted for nested calls: the `eval` admission is the prompt. The privileged parent operations (`__workpool__` and the others) and prelude helpers are not roster tool names and are not roster-checked. A cell takes the restrictions it applies at one point, `EvalExec::runtime_snapshot(owner, session, restrictions)` (`crates/tools/src/eval.rs`): `eval@1` and `py_eval@1` pass their invocation's `IncomingParams::restrictions`, and a forwarded eval-defined tool those of the request that named it (item 4 under Verified).
 - Agent-side dispatch check (the guard `crates/agent/src/directors/plan.rs` refers to): `Dispatcher::check_roster*` against the request's snapshot, at `ToolCallStarted` (before an execution unit opens, so a refused `edit` never previews), at the non-streamed `ToolCallReady`, after a `tool_call` hook rewrites the target, on `retry_tool_tail`, for provider workflow actions, and before inline sloppy-edit recovery. It covers native, session and host tools. A refused call is journaled faithfully and settles as `CallOutcome::policy_denied` with code `tool.roster.restricted` (`Dispatcher::deny_prepared`). Plan's `write` opens no unit until its committed `path` passes the plan-file check (`omp_tool::plan_target_matches`: lexical, fail-closed; `..`, backslashes, percent escapes, absolute-vs-relative mismatches and any other spelling are refused).
 - Verified (by reading, unless a test is named):
@@ -218,3 +220,31 @@ A nested call runs with the approval relay of the invocation that started the ce
 ## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation): O-11
 
 The 2026-10-04 deferral of per-call admission (`sv_eval_nested_approval`) and of hooks on nested calls stands. Session-scoped approvals now exist (`ApprovalScope::Session`), so that precondition is met. It is necessary but not sufficient. The deferral is reopened only by a named consumer: an extension or hook that must observe nested calls, or a reported case where a nested call needed its own prompt. No slice follows.
+
+## Amendment (2026-12-27): `__dispatch__`
+
+**Provenance and status.** The text of this amendment is the one drafted in ADR 0087, "The ADR 0006 amendment (gate item 3)": Part 1 from a 3-0 council, Part 2 from a 2-1 council resolved to the majority. The owner confirmed that text on 2026-12-25 and directed on 2026-12-27 that it be applied here ("correct those texts on ADR 0006 based on what it come from ADR 0087"). ADR 0087 had set its own acceptance as the condition for this edit; the owner's instruction replaces that condition for the edit only. **ADR 0087 is still Proposed, and nothing here accepts it or releases a build slice.** The two open findings below must be closed before `__dispatch__` is built.
+
+Decision rule 4's closed set of bridged operations gains `__dispatch__` (ADR 0087 D4). The four bounds of the bridge exception hold for it.
+
+1. **Granted, not open.** `__dispatch__` is advertised only to a cell started by an `eval` call that carries `orchestrate`, and only while `sv_orchestrate_enabled` is on, as `__evalgate__` is advertised only under its convar. That cell's `BridgeCapabilities` hold the tool grant and `dispatch`, and nothing else. The envd-local `Registry::invoke` route is absent in that cell. Test: `dispatch_op_absent_without_orchestration_grant`.
+2. **Host policy alone authorizes.** The stub sends a typed request that names a tool, a revision and arguments. It holds no grant, envelope or budget. The host decides: the driver's `OrchestrationHost`, reached through the `ParentSessionHost` trait (`crates/contract/src/eval_bridge.rs:100`). Tests: `orchestration_host_refuses_ungranted_tool_without_prompt`, `orchestration_host_applies_tool_restrictions_plan_mode`.
+3. **Revocable lease.** The grant is retired when the `eval` call settles.
+4. **No recursion.** `eval` is never granted. Test: `orchestration_host_never_grants_eval`.
+
+Two nested paths now exist, and this record names both. The ordinary `tool.<name>()` path of the 2026-10-04 amendment is unchanged: it runs through the envd-local registry, leaves no journal record of its own, and obeys explicit deny and roster restrictions (ADR 0087, provisional O3). `__dispatch__` goes through the host's tool executor and is journaled before the tool runs (ADR 0087 D4 and D8).
+
+Until ADR 0087's dispatch slice lands, the name is sealed and nothing is built, as `__evalgate__` was sealed on 2026-12-11 ahead of ADR 0061 slice R2.
+
+### Per-call admission (O-11), reopened for `__dispatch__` only
+
+**Per-call admission (O-11), reopened for `__dispatch__` only.** The named consumer is the owner decision of 2026-12-25 on ADR 0084 placement 2. Under an orchestration grant the host decides each nested call against the envelope admitted once for the enclosing `eval`. The decision is made on the host and never opens a prompt, so "Eval-level approval is the unit of prompts" is unchanged. For ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands. `invocation_builtins` still does not travel (R6).
+
+This supersedes the council ruling of 2026-12-16 on O-11 for `__dispatch__` only. The minority variant (keep O-11 closed and name phase 3 `bash` as the consumer) was not adopted; ADR 0087 records it.
+
+### Open before this takes effect
+
+The review of ADR 0087 on 2026-12-26 found the intended design compatible with host ownership, the bounded bridge and eval-level prompting, but found that the text above does not show that every invariant of this record is kept:
+
+- **F1 (High).** "The direct route to the session executor can skip the dispatcher's roster checks; `prepare` is not the check." `Dispatcher::check_roster` and `check_roster_arguments` are separate methods that the agent loop calls at its own sites, so a route that does not pass through the loop does not run them. The design must say how they run for `__dispatch__`.
+- **F7 (Medium).** "The 0006 amendment text does not by itself preserve every 0006 check."
