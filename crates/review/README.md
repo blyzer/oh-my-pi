@@ -1,7 +1,8 @@
 # omp-review
 
 Shared contract for review findings, review sessions, review coverage and
-the review events a run journal records (ADR 0082 S1 to S3).
+the review events a run journal records, with the fold of those events, the
+transition table and the scope reads (ADR 0082 S1 to S4).
 
 ## What is in it
 
@@ -35,8 +36,18 @@ the review events a run journal records (ADR 0082 S1 to S3).
   for a fresh record and revalidation for a carried one.
 - **Scope and touch.** `FindingScope` (derived, never stored), `ChangeSet` and
   `touch` decide whether a change from a record's scope revision to a new head
-  touches it; `applicability` says what the record reads as at that head. The
-  caller resolves revisions and runs git; this crate does no I/O.
+  touches it; `applicability` says what the record reads as at that head.
+  `fold_views` derives each record's `FoldView` from a fold (carried copy,
+  chain of carried copies, same-fingerprint predecessor), and
+  `governing_record` names the record that governs a fingerprint at a head
+  (`scope.rs`). The caller resolves revisions and runs git; this crate does no
+  I/O.
+- **Fold.** `fold` (`fold.rs`) folds review events, in journal order, into
+  sessions (`ReviewFold`, `FoldedSession`). It is pure and deterministic. It
+  refuses an event for an unknown session, a conflicting duplicate, an event
+  after close and an event bound to other revisions, in that order, before it
+  consults the transition table; an identical duplicate is ignored and
+  counted.
 - **Events.** `ReviewEvent` is one fact a session writes to a run journal:
   `SessionOpened`, `FindingRecorded`, `FindingTransitioned`, `CoverageRecorded`,
   `DispositionDecided` or `SessionClosed`. Each payload names its session and,
@@ -53,10 +64,11 @@ reads no clock, and it holds no credentials. It names no vendor and no
 provider. Each type has one owned definition that serializes both ways, so a
 child agent, a tool, a journal record and a judge read the same shape.
 
-It names no journal kind and folds no events, and it changes no device wire.
-The kind names and the encoding of each event live in `omp-journal`; the fold
-and the device payload are later slices. Severity names (critical, high, medium, low) live in the
-adapter that maps them to P0 to P3, not here. The `ReviewDecision` value is
+It names no journal kind and changes no device wire. The kind names and the
+encoding of each event live in `omp-journal`; the driver reads a run journal
+and hands its review events to `fold`. The device payload is a later slice.
+Severity names (critical, high, medium, low) live in the adapter that maps
+them to P0 to P3, not here. The `ReviewDecision` value is
 unrelated to the permission `ApprovalDecision` and does not convert to it.
 
 Reviewer logic does not live here. Producing findings stays with the reviewer

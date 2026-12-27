@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use omp_core::Str;
 use thiserror::Error;
 
-use crate::{Finding, FindingState, Recorded, ReviewSession, Revision};
+use crate::{
+	Finding, FindingFingerprint, FindingState, Recorded, ReviewFold, ReviewSession, Revision,
+	transition::{predecessor_equal, session_base},
+};
 
 /// The dependency manifest names, a closed list (S4 R2). A lockfile is never a
 /// manifest, and an ecosystem not on the list has no dependency scope.
@@ -386,7 +389,7 @@ pub fn touch(
 			}
 		}
 	}
-	// Rule 8: the nearest manifest, or a nearer added one.
+	// Rule 8: the nearest manifest, or an added one as near or nearer.
 	if dependency_touched(&scope.file, changes, manifests_at_from) {
 		push_once(&mut reasons, TouchReason::Dependency);
 	}
@@ -430,9 +433,10 @@ fn push_once(reasons: &mut Vec<TouchReason>, reason: TouchReason) {
 
 /// Rule 8. A change to a nearest manifest (every manifest in the nearest
 /// directory above the file holding one at `from`), or an `Added` manifest
-/// nearer than it. With no manifest above the file at `from`, the nearest
-/// `Added` manifest above it. Other manifests and every lockfile touch
-/// nothing.
+/// nearer than it or in that same directory (R2: a directory with several
+/// manifests has all of them as nearest). With no manifest above the file at
+/// `from`, the nearest `Added` manifest above it. Other manifests and every
+/// lockfile touch nothing.
 fn dependency_touched(file: &str, changes: &[FileChange], manifests_at_from: &[Str]) -> bool {
 	let dirs = ancestors(file);
 	let depth = |path: &str| -> Option<usize> {
@@ -454,7 +458,7 @@ fn dependency_touched(file: &str, changes: &[FileChange], manifests_at_from: &[S
 		Some(level) => {
 			changes.iter().any(|change| {
 				depth(change.path.as_str()) == Some(level) && manifests_at_from.contains(&change.path)
-			}) || added.any(|depth| depth < level)
+			}) || added.any(|depth| depth <= level)
 		},
 		None => added.next().is_some(),
 	}
@@ -523,12 +527,260 @@ pub const fn applicability(record: &Finding, view: &FoldView<'_>, touch: &Touch)
 	}
 }
 
+/// One record of a fold with the facts the R5 reads derive for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordView<'a> {
+	/// The session that holds the record.
+	pub session: &'a ReviewSession,
+	/// The record as folded.
+	pub record:  &'a Finding,
+	/// What the fold derives about the record, for [`applicability`].
+	pub view:    FoldView<'a>,
+}
+
+/// The [`FoldView`] of every record of `fold`, in the journal order of their
+/// `finding.recorded` events (S4 R5).
+///
+/// - A carried copy's `chain_origin` is the state of the first record on its
+///   chain of carried copies that is not an undecided carried copy. The chain
+///   follows the predecessor of guard P: the P-equal record in the latest
+///   earlier session with the same base that holds one before the copy, the
+///   last of several in journal order (R5 "Predecessor").
+/// - A fresh record's `predecessor` is the state of the record that governs its
+///   fingerprint at its session's candidate, over the records that precede it
+///   in the sessions opened before its own, resolved through the chain of
+///   carried copies. A carried copy's `predecessor` is its `chain_origin`. A
+///   record with no fingerprint has none.
+/// - Every state is the one folded up to the record that reads it, which is
+///   what guard P saw when the fold accepted the record.
+///
+/// A record the fold did not order (a `ReviewFold` built by hand) is placed
+/// after the ordered ones, session by session, and read in its recorded state.
+pub fn fold_views(fold: &ReviewFold) -> Vec<RecordView<'_>> {
+	FoldReads::new(fold).views()
+}
+
+/// The record of `fold` that governs `record`'s fingerprint for `head`
+/// within `base` (S4 R5 "Governing record").
+///
+/// That is the record in a session with candidate `head` and base `base`, the
+/// last in journal order if several sessions share `head`; otherwise the
+/// latest record, in journal order, of a session with base `base`. Other
+/// bases never govern. Matching uses the full fingerprint (file, category and
+/// anchor). A record with no fingerprint (no or a blank anchor, or an unknown
+/// category) is never matched and governs only itself: the answer is then the
+/// record itself, when a session of `fold` with base `base` holds it.
+pub fn governing_record<'a>(
+	fold: &'a ReviewFold,
+	record: &Finding,
+	base: &Revision,
+	head: &Revision,
+) -> Option<&'a Finding> {
+	let reads = FoldReads::new(fold);
+	let at = match record.fingerprint() {
+		Some(fingerprint) => {
+			reads.governing(&fingerprint, base, head, reads.entries.len(), reads.sessions.len())
+		},
+		None => reads
+			.entries
+			.iter()
+			.position(|entry| entry.record.id == record.id && reads.base(entry.session) == Some(base)),
+	};
+	at.map(|at| reads.entries[at].record)
+}
+
+/// The state every record is recorded in.
+static OPEN: FindingState = FindingState::Open;
+
+/// The records of a fold in journal order, with what the R5 reads need.
+struct FoldReads<'a> {
+	sessions: Vec<&'a ReviewSession>,
+	entries:  Vec<ReadEntry<'a>>,
+}
+
+/// One record of a fold.
+struct ReadEntry<'a> {
+	/// The index of its session in `FoldReads::sessions`.
+	session:     usize,
+	record:      &'a Finding,
+	fingerprint: Option<FindingFingerprint>,
+	/// A carried copy: its target is recorded and is not its session's.
+	carried:     bool,
+	/// Its position in journal order.
+	recorded:    usize,
+	/// Its folded state holds for a reader after this position; before it,
+	/// the record was `Open`.
+	settled:     usize,
+}
+
+impl<'a> FoldReads<'a> {
+	fn new(fold: &'a ReviewFold) -> Self {
+		let sessions: Vec<&ReviewSession> =
+			fold.sessions.iter().map(|folded| &folded.session).collect();
+		let mut held: Vec<(usize, &Finding)> = sessions
+			.iter()
+			.enumerate()
+			.flat_map(|(index, session)| session.findings.iter().map(move |record| (index, record)))
+			.collect();
+		let mut entries = Vec::with_capacity(held.len());
+		let mut next = 0;
+		for order in &fold.order {
+			let Some(at) = held
+				.iter()
+				.position(|(_, record)| record.id == order.finding)
+			else {
+				continue;
+			};
+			let (session, record) = held.remove(at);
+			let settled = order.transitioned.unwrap_or(order.recorded);
+			next = next.max(settled.max(order.recorded).saturating_add(1));
+			entries.push(ReadEntry::new(sessions[session], session, record, order.recorded, settled));
+		}
+		// Records the fold did not order: after the others, in their recorded
+		// state.
+		for (session, record) in held {
+			entries.push(ReadEntry::new(sessions[session], session, record, next, 0));
+			next = next.saturating_add(1);
+		}
+		Self { sessions, entries }
+	}
+
+	fn base(&self, session: usize) -> Option<&'a Revision> {
+		session_base(self.sessions[session])
+	}
+
+	/// The state of the entry at `at` as a reader at `position` sees it.
+	fn state_at(&self, at: usize, position: usize) -> Option<&'a FindingState> {
+		let entry = &self.entries[at];
+		if entry.settled < position {
+			entry.record.state.known()
+		} else {
+			Some(&OPEN)
+		}
+	}
+
+	/// The state of the entry at `at` for a reader at `position`, resolved
+	/// through the chain of carried copies: an undecided carried copy gives way
+	/// to the record it was carried from, and every link is read at the
+	/// reader's `position`, not when the link after it was recorded (R5
+	/// "Predecessor"). A link always precedes the copy, so the walk ends.
+	fn resolved(&self, at: usize, position: usize) -> Option<&'a FindingState> {
+		let state = self.state_at(at, position);
+		if self.entries[at].carried && matches!(state, Some(FindingState::Open)) {
+			self
+				.carried_from(at)
+				.and_then(|from| self.resolved(from, position))
+		} else {
+			state
+		}
+	}
+
+	/// The predecessor of guard P of the carried copy at `at`.
+	fn carried_from(&self, at: usize) -> Option<usize> {
+		let entry = &self.entries[at];
+		let base = self.base(entry.session)?;
+		self.entries[..at]
+			.iter()
+			.enumerate()
+			.filter(|(_, held)| {
+				held.session < entry.session
+					&& self.base(held.session) == Some(base)
+					&& predecessor_equal(held.record, entry.record)
+			})
+			.max_by_key(|(index, held)| (held.session, *index))
+			.map(|(index, _)| index)
+	}
+
+	/// The same-fingerprint predecessor of the fresh record at `at`.
+	fn raised_after(&self, at: usize) -> Option<usize> {
+		let entry = &self.entries[at];
+		let fingerprint = entry.fingerprint.as_ref()?;
+		let session = self.sessions[entry.session];
+		self.governing(
+			fingerprint,
+			self.base(entry.session)?,
+			session.candidate.known()?,
+			at,
+			entry.session,
+		)
+	}
+
+	/// The governing record of `fingerprint` for `head` within `base`, over the
+	/// first `before` entries and the sessions before `sessions_before`.
+	fn governing(
+		&self,
+		fingerprint: &FindingFingerprint,
+		base: &Revision,
+		head: &Revision,
+		before: usize,
+		sessions_before: usize,
+	) -> Option<usize> {
+		self.entries[..before]
+			.iter()
+			.enumerate()
+			.filter(|(_, held)| {
+				held.session < sessions_before
+					&& held.fingerprint.as_ref() == Some(fingerprint)
+					&& self.base(held.session) == Some(base)
+			})
+			.max_by_key(|(index, held)| {
+				(self.sessions[held.session].candidate.known() == Some(head), *index)
+			})
+			.map(|(index, _)| index)
+	}
+
+	fn views(&self) -> Vec<RecordView<'a>> {
+		let mut views = Vec::with_capacity(self.entries.len());
+		for (at, entry) in self.entries.iter().enumerate() {
+			let view = if entry.carried {
+				let origin = self
+					.carried_from(at)
+					.and_then(|from| self.resolved(from, entry.recorded));
+				FoldView {
+					carried:      true,
+					chain_origin: origin,
+					predecessor:  entry.fingerprint.as_ref().and(origin),
+				}
+			} else {
+				let predecessor = self
+					.raised_after(at)
+					.and_then(|from| self.resolved(from, entry.recorded));
+				FoldView { carried: false, chain_origin: None, predecessor }
+			};
+			views.push(RecordView {
+				session: self.sessions[entry.session],
+				record: entry.record,
+				view,
+			});
+		}
+		views
+	}
+}
+
+impl<'a> ReadEntry<'a> {
+	fn new(
+		session: &ReviewSession,
+		index: usize,
+		record: &'a Finding,
+		recorded: usize,
+		settled: usize,
+	) -> Self {
+		let carried = record
+			.target
+			.known()
+			.is_some_and(|target| session.target.known() != Some(target.as_target()));
+		Self { session: index, record, fingerprint: record.fingerprint(), carried, recorded, settled }
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::{
-		RejectionReason, ReviewSessionId, ReviewTarget,
-		test_support::{agent, finding, revision},
+		FileCoverageStatus, FindingCategory, FindingId, FindingPriority, FindingPublication,
+		FoldError, Guard, RejectionReason, ReviewEvent, ReviewSessionId, ReviewTarget, TargetRef,
+		fold,
+		test_support::{At, S0, S1, S2, agent, finding, revision, target},
 	};
 
 	const FILE: &str = "src/lib.rs";
@@ -967,6 +1219,26 @@ mod tests {
 	}
 
 	#[test]
+	fn an_added_manifest_beside_the_nearest_manifest_touches_the_scope() {
+		// R2: a directory with several manifests has all of them as nearest, so
+		// a manifest added beside the nearest one is nearest too.
+		let beside = vec![entry("crates/x/package.json", ChangeKind::Added)];
+		assert_eq!(
+			crate_touch(beside, &["Cargo.toml", "crates/x/Cargo.toml"]),
+			touched(&[TouchReason::Dependency])
+		);
+		// The same in the file's own directory.
+		let own = vec![entry("crates/x/src/go.mod", ChangeKind::Added)];
+		assert_eq!(
+			crate_touch(own, &["crates/x/src/Cargo.toml"]),
+			touched(&[TouchReason::Dependency])
+		);
+		// A lockfile added beside the nearest manifest still touches nothing.
+		let lockfile = vec![entry("crates/x/Cargo.lock", ChangeKind::Added)];
+		assert_eq!(crate_touch(lockfile, &["crates/x/Cargo.toml"]), Ok(Touch::Untouched));
+	}
+
+	#[test]
 	fn a_farther_added_manifest_does_not_touch() {
 		let changes = vec![entry("crates/package.json", ChangeKind::Added)];
 		assert_eq!(crate_touch(changes, &["crates/x/Cargo.toml"]), Ok(Touch::Untouched));
@@ -1268,19 +1540,39 @@ mod tests {
 
 	#[test]
 	fn an_untouched_finding_keeps_its_state_reason_and_publication() {
+		// Through the read: untouched, every state but `Obsolete` holds as
+		// recorded.
 		for state in every_state() {
 			if state == FindingState::Obsolete {
 				continue;
 			}
-			let record = record_in(state.clone());
-			let before = record.clone();
 			assert_eq!(
-				applicability(&record, &FRESH, &Touch::Untouched),
+				applicability(&record_in(state.clone()), &FRESH, &Touch::Untouched),
 				Applicability::Current,
 				"{state:?}"
 			);
-			assert_eq!(record, before);
 		}
+		// Through a fold: a reviewed finding rejected with a reason, left
+		// untouched by a head change from `b` to `c` in another file.
+		let reviewed = Recorded::Known(FindingPublication::Reviewed);
+		let rejected = FindingState::RejectedWithReason { reason: reason("not a bug") };
+		let events = [
+			S0.opened(),
+			S0.recorded(Finding { publication: reviewed.clone(), ..finding("F-1") }),
+			S0.moved("F-1", OPEN, rejected.clone()),
+			S0.closed(),
+		];
+		let fold = folded(&events);
+		let read = view_of(&fold, "F-1");
+		let scope = FindingScope::new(read.record, read.session, resolves_all);
+		let elsewhere = present(vec![modified("src/other.rs", &[hunk(1, 1)])]);
+		let untouched =
+			touch(&scope, &rejected, Some(&elsewhere), &head()).expect("measured from b to c");
+		assert_eq!(untouched, Touch::Untouched);
+		assert_eq!(applicability(read.record, &read.view, &untouched), Applicability::Current);
+		// The state with its reason, and the publication, are the recorded ones.
+		assert_eq!(read.record.state, Recorded::Known(rejected));
+		assert_eq!(read.record.publication, reviewed);
 	}
 
 	#[test]
@@ -1395,5 +1687,396 @@ mod tests {
 		for touch in [Touch::Untouched, content()] {
 			assert_eq!(applicability(&record, &view, &touch), Applicability::NeedsRevalidation);
 		}
+	}
+
+	// --- Reads through a fold (S4 R5): `fold_views` and `governing_record` ---
+
+	const S3: At = At("S-3", 'a', 'e');
+	const REVIEWED: FileCoverageStatus = FileCoverageStatus::Reviewed;
+	const OPEN: FindingState = FindingState::Open;
+
+	/// `finding(id)` raised fresh in the session `at`: its target is the
+	/// session's, its file, category and anchor are those of `finding`.
+	fn raised(id: &str, at: At) -> Finding {
+		Finding { target: Recorded::Known(TargetRef::from(target(at.1, at.2))), ..finding(id) }
+	}
+
+	/// A carried copy of `of`: the same record under a new id, `Open`.
+	fn copy(id: &str, of: &Finding) -> Finding {
+		Finding { id: FindingId::from(id), state: Recorded::Known(OPEN), ..of.clone() }
+	}
+
+	fn folded(events: &[ReviewEvent]) -> ReviewFold {
+		fold(events).expect("the fold accepts the events")
+	}
+
+	fn with(mut events: Vec<ReviewEvent>, more: &[ReviewEvent]) -> Vec<ReviewEvent> {
+		events.extend_from_slice(more);
+		events
+	}
+
+	fn view_of<'a>(fold: &'a ReviewFold, id: &str) -> RecordView<'a> {
+		let views = fold_views(fold);
+		views
+			.into_iter()
+			.find(|read| read.record.id == id)
+			.expect("the record has a view")
+	}
+
+	fn reads(fold: &ReviewFold, id: &str, touch: &Touch) -> Applicability {
+		let read = view_of(fold, id);
+		applicability(read.record, &read.view, touch)
+	}
+
+	fn governing(fold: &ReviewFold, record: &Finding, base: char, head: char) -> Option<FindingId> {
+		governing_record(fold, record, &revision(base), &revision(head)).map(|held| held.id.clone())
+	}
+
+	#[allow(clippy::unnecessary_wraps, reason = "compared with the Option that governing returns")]
+	fn id(text: &str) -> Option<FindingId> {
+		Some(FindingId::from(text))
+	}
+
+	/// `F-1` raised at `b` and fixed, in a closed session.
+	fn fixed_history() -> Vec<ReviewEvent> {
+		vec![
+			S0.opened(),
+			S0.recorded(finding("F-1")),
+			S0.moved("F-1", OPEN, FindingState::Fixed),
+			S0.closed(),
+		]
+	}
+
+	/// `F-1` raised at `b`, carried to `c` as `F-2` and verified there by a
+	/// complete re-review (R6 case 3).
+	fn verified_history() -> Vec<ReviewEvent> {
+		vec![
+			S0.opened(),
+			S0.recorded(finding("F-1")),
+			S0.closed(),
+			S1.opened(),
+			S1.covered(FILE, REVIEWED),
+			S1.recorded(copy("F-2", &finding("F-1"))),
+			S1.moved("F-2", OPEN, FindingState::VerifiedResolved),
+			S1.closed(),
+		]
+	}
+
+	#[test]
+	fn the_governing_record_is_chosen_by_candidate_then_journal_order_within_the_base() {
+		let again = At("S-1b", 'a', 'c');
+		let rebased = At("S-9", 'f', 'c');
+		let events = vec![
+			S0.opened(),
+			S0.recorded(finding("F-1")),
+			S1.opened(),
+			again.opened(),
+			// Two sessions at `c`: `G-2` is recorded first, in the session opened
+			// later; `G-1` is the last in journal order, and is fixed.
+			again.recorded(raised("G-2", again)),
+			S1.recorded(raised("G-1", S1)),
+			S1.moved("G-1", OPEN, FindingState::Fixed),
+			S2.opened(),
+			S2.recorded(raised("H-1", S2)),
+			rebased.opened(),
+			rebased.recorded(raised("X-1", rebased)),
+		];
+		let fold = folded(&events);
+		let probe = finding("F-1");
+		// At `c`: the last record in journal order of the sessions at `c`, though
+		// `H-1` at `d` is later in journal order.
+		assert_eq!(governing(&fold, &probe, 'a', 'c'), id("G-1"));
+		assert_eq!(governing(&fold, &probe, 'a', 'b'), id("F-1"));
+		// No session at `e`: the latest record of the base. Another base never
+		// governs, though `X-1` is the latest record of all.
+		assert_eq!(governing(&fold, &probe, 'a', 'e'), id("H-1"));
+		assert_eq!(governing(&fold, &probe, 'f', 'c'), id("X-1"));
+		assert_eq!(governing(&fold, &probe, 'b', 'c'), None);
+		// Raised again at `c`, the finding reads its predecessor through that
+		// choice: `G-1` was fixed, so a regression (`G-2` is still open).
+		let later = At("S-1c", 'a', 'c');
+		let fold = folded(&with(events, &[later.opened(), later.recorded(raised("K-1", later))]));
+		assert_eq!(view_of(&fold, "K-1").view.predecessor, Some(&FindingState::Fixed));
+		assert_eq!(reads(&fold, "K-1", &Touch::Untouched), Applicability::Regression);
+	}
+
+	#[test]
+	fn fingerprint_matching_uses_file_category_and_anchor_only() {
+		// Everything but file, category and anchor differs: the same finding.
+		let mut same = raised("R-same", S1);
+		same.details.title = Str::new("Another title");
+		same.details.body = Str::new("Another body.");
+		same.details.priority = FindingPriority::P3;
+		same.details.line_start = 40;
+		same.details.line_end = 41;
+		same.source = Recorded::Unknown;
+		let mut file = raised("R-file", S1);
+		file.details.file_path = Str::new("src/main.rs");
+		let category =
+			Finding { category: Recorded::Known(FindingCategory::Nit), ..raised("R-category", S1) };
+		let anchor = Finding { anchor: Some(Str::new("while i < len {")), ..raised("R-anchor", S1) };
+		let others = [file, category, anchor];
+		let mut events = with(fixed_history(), &[S1.opened(), S1.recorded(same.clone())]);
+		events.extend(others.iter().cloned().map(|record| S1.recorded(record)));
+		let fold = folded(&events);
+
+		assert_eq!(governing(&fold, &same, 'a', 'b'), id("F-1"));
+		assert_eq!(view_of(&fold, "R-same").view.predecessor, Some(&FindingState::Fixed));
+		assert_eq!(reads(&fold, "R-same", &Touch::Untouched), Applicability::Regression);
+		// Another file, category or anchor: another finding, which governs its
+		// own fingerprint and has no predecessor.
+		for other in &others {
+			let name = other.id.as_str();
+			assert_eq!(governing(&fold, other, 'a', 'b'), Some(other.id.clone()), "{name}");
+			assert_eq!(view_of(&fold, name).view.predecessor, None, "{name}");
+			assert_eq!(reads(&fold, name, &Touch::Untouched), Applicability::Current, "{name}");
+		}
+	}
+
+	#[test]
+	fn a_finding_without_an_anchor_governs_only_itself() {
+		for anchor in [None, Some(Str::new("")), Some(Str::new(" \t "))] {
+			let first = Finding { anchor: anchor.clone(), ..finding("F-1") };
+			let again = Finding { anchor: anchor.clone(), ..raised("F-2", S1) };
+			let events = [
+				S0.opened(),
+				S0.recorded(first.clone()),
+				S0.moved("F-1", OPEN, FindingState::Fixed),
+				S0.closed(),
+				S1.opened(),
+				S1.recorded(again.clone()),
+			];
+			let fold = folded(&events);
+			// Raised again after a fix, it is not matched: no predecessor, no
+			// regression.
+			assert_eq!(view_of(&fold, "F-2").view.predecessor, None, "{anchor:?}");
+			assert_eq!(reads(&fold, "F-2", &Touch::Untouched), Applicability::Current, "{anchor:?}");
+			// Each governs itself at any head, and nothing else.
+			assert_eq!(governing(&fold, &again, 'a', 'b'), id("F-2"), "{anchor:?}");
+			assert_eq!(governing(&fold, &first, 'a', 'c'), id("F-1"), "{anchor:?}");
+			assert_eq!(governing(&fold, &finding("F-9"), 'a', 'b'), None, "{anchor:?}");
+		}
+		// The same history with an anchor on both is a regression.
+		let events = with(fixed_history(), &[S1.opened(), S1.recorded(raised("F-2", S1))]);
+		assert_eq!(reads(&folded(&events), "F-2", &Touch::Untouched), Applicability::Regression);
+	}
+
+	#[test]
+	fn a_finding_with_an_unknown_category_governs_only_itself_and_blocks_verified() {
+		let unknown = |record: Finding| Finding { category: Recorded::Unknown, ..record };
+		let events = [
+			S0.opened(),
+			S0.recorded(unknown(finding("F-1"))),
+			S0.moved("F-1", OPEN, FindingState::Fixed),
+			S0.closed(),
+			S1.opened(),
+			S1.recorded(unknown(raised("F-2", S1))),
+		];
+		let fold = folded(&events);
+		assert_eq!(view_of(&fold, "F-2").view.predecessor, None);
+		assert_eq!(reads(&fold, "F-2", &Touch::Untouched), Applicability::Current);
+		assert_eq!(governing(&fold, &unknown(finding("F-1")), 'a', 'c'), id("F-1"));
+		// An unknown category is never matched, not even by a known one.
+		assert_eq!(governing(&fold, &finding("F-9"), 'a', 'c'), None);
+
+		// For guard V an unknown category is every category: a live finding of
+		// the file with one keeps the carried copy from `VerifiedResolved`.
+		let verify = |other: Finding| {
+			vec![
+				S0.opened(),
+				S0.recorded(finding("F-1")),
+				S0.closed(),
+				S1.opened(),
+				S1.covered(FILE, REVIEWED),
+				S1.recorded(copy("F-2", &finding("F-1"))),
+				S1.recorded(other),
+				S1.moved("F-2", OPEN, FindingState::VerifiedResolved),
+			]
+		};
+		let blocker = Finding { anchor: Some(Str::new("other")), ..unknown(raised("U-1", S1)) };
+		let refused = crate::fold(&verify(blocker)).expect_err("guard V refuses");
+		assert_eq!(refused, FoldError::GuardRefused(Guard::Verified));
+		let nit = Finding { category: Recorded::Known(FindingCategory::Nit), ..raised("U-1", S1) };
+		let fold = folded(&verify(nit));
+		assert_eq!(governing(&fold, &finding("F-1"), 'a', 'c'), id("F-2"));
+		assert_eq!(reads(&fold, "F-2", &Touch::Untouched), Applicability::Current);
+		assert_eq!(reads(&fold, "F-2", &content()), Applicability::NeedsReverification);
+	}
+
+	#[test]
+	fn case_1_needs_the_full_fingerprint() {
+		let prefix = with(fixed_history(), &[
+			S1.opened(),
+			S1.covered(FILE, REVIEWED),
+			S1.recorded(copy("F-2", &finding("F-1"))),
+		]);
+		// The same file and category with another anchor is not `F-1` raised
+		// again: no predecessor and no regression.
+		let elsewhere = Finding { anchor: Some(Str::new("while i < len {")), ..raised("R-1", S1) };
+		let fold = folded(&with(prefix.clone(), &[S1.recorded(elsewhere.clone())]));
+		assert_eq!(view_of(&fold, "R-1").view.predecessor, None);
+		assert_eq!(reads(&fold, "R-1", &Touch::Untouched), Applicability::Current);
+		// Guard V needs only file and category, so the same record blocks the
+		// carried copy from `VerifiedResolved`.
+		let verify = S1.moved("F-2", OPEN, FindingState::VerifiedResolved);
+		let refused = crate::fold(&with(prefix.clone(), &[S1.recorded(elsewhere), verify.clone()]));
+		assert_eq!(refused, Err(FoldError::GuardRefused(Guard::Verified)));
+		folded(&with(prefix.clone(), &[verify]));
+		// The full fingerprint is `F-1` raised again: a regression of the fix.
+		let fold = folded(&with(prefix, &[S1.recorded(raised("R-2", S1))]));
+		assert_eq!(view_of(&fold, "R-2").view.predecessor, Some(&FindingState::Fixed));
+		assert_eq!(reads(&fold, "R-2", &Touch::Untouched), Applicability::Regression);
+	}
+
+	#[test]
+	fn an_untouched_verified_finding_raised_again_reads_as_regression() {
+		let events = with(verified_history(), &[S2.opened(), S2.recorded(raised("F-3", S2))]);
+		let fold = folded(&events);
+		// No session at `d` held the finding before: the verified copy governs.
+		assert_eq!(governing(&fold, &finding("F-1"), 'a', 'c'), id("F-2"));
+		// Untouched, the verified record reads as current ...
+		assert_eq!(reads(&fold, "F-2", &Touch::Untouched), Applicability::Current);
+		// ... and raised again at `d` it is a regression, touched or not.
+		assert_eq!(view_of(&fold, "F-3").view.predecessor, Some(&FindingState::VerifiedResolved));
+		for touch in [Touch::Untouched, content()] {
+			assert_eq!(reads(&fold, "F-3", &touch), Applicability::Regression, "{touch:?}");
+		}
+	}
+
+	#[test]
+	fn a_finding_raised_again_after_a_carry_keeps_the_regression_read() {
+		let events = with(fixed_history(), &[
+			// Carried twice and never decided (R6 case 4).
+			S1.opened(),
+			S1.recorded(copy("F-2", &finding("F-1"))),
+			S1.closed(),
+			S2.opened(),
+			S2.recorded(copy("F-3", &finding("F-1"))),
+			S2.closed(),
+			S3.opened(),
+			S3.recorded(raised("F-4", S3)),
+		]);
+		let fold = folded(&events);
+		// Before `e` the undecided copy `F-3` governs; its chain of carried
+		// copies resolves to the fixed `F-1`.
+		assert_eq!(governing(&fold, &finding("F-1"), 'a', 'd'), id("F-3"));
+		assert_eq!(governing(&fold, &finding("F-1"), 'a', 'e'), id("F-4"));
+		assert_eq!(view_of(&fold, "F-3").view.chain_origin, Some(&FindingState::Fixed));
+		assert_eq!(view_of(&fold, "F-4").view.predecessor, Some(&FindingState::Fixed));
+		for touch in [Touch::Untouched, content()] {
+			assert_eq!(reads(&fold, "F-4", &touch), Applicability::Regression, "{touch:?}");
+		}
+	}
+
+	#[test]
+	fn a_second_carry_keeps_the_needs_reverification_read() {
+		let events = with(verified_history(), &[
+			S2.opened(),
+			S2.recorded(copy("F-3", &finding("F-1"))),
+			S2.closed(),
+			S3.opened(),
+			S3.recorded(copy("F-4", &finding("F-1"))),
+		]);
+		let fold = folded(&events);
+		// `F-3` is carried from the verified `F-2`; `F-4` from the undecided
+		// `F-3`, whose chain resolves to `F-2`.
+		for name in ["F-3", "F-4"] {
+			let read = view_of(&fold, name);
+			assert!(read.view.carried, "{name}");
+			assert_eq!(read.view.chain_origin, Some(&FindingState::VerifiedResolved), "{name}");
+			for touch in [Touch::Untouched, content()] {
+				assert_eq!(
+					reads(&fold, name, &touch),
+					Applicability::NeedsReverification,
+					"{name} {touch:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn a_chain_link_is_read_at_the_moment_of_the_record_that_follows_it() {
+		// `F-2` is carried from `F-1` and left open; `F-3` is carried from
+		// `F-2`. Then `F-2` is verified, in its still-open session. `F-4`,
+		// recorded last, is carried from `F-3`: its chain reaches `F-2` and reads
+		// it as folded by then (R5 "Predecessor"), not as `F-3` saw it.
+		let events = [
+			S0.opened(),
+			S0.recorded(finding("F-1")),
+			S0.closed(),
+			S1.opened(),
+			S1.covered(FILE, REVIEWED),
+			S1.recorded(copy("F-2", &finding("F-1"))),
+			S2.opened(),
+			S2.recorded(copy("F-3", &finding("F-1"))),
+			S1.moved("F-2", OPEN, FindingState::VerifiedResolved),
+			S3.opened(),
+			S3.recorded(copy("F-4", &finding("F-1"))),
+		];
+		let fold = folded(&events);
+		// `F-3` was recorded while `F-2` was still open.
+		assert_eq!(view_of(&fold, "F-3").view.chain_origin, Some(&OPEN));
+		// `F-4` was recorded after `F-2` was verified.
+		assert_eq!(view_of(&fold, "F-4").view.chain_origin, Some(&FindingState::VerifiedResolved));
+		for touch in [Touch::Untouched, content()] {
+			assert_eq!(reads(&fold, "F-4", &touch), Applicability::NeedsReverification, "{touch:?}");
+		}
+	}
+
+	#[test]
+	fn a_predecessor_state_is_the_one_folded_when_the_record_was_recorded() {
+		// `F-1` is fixed after `R-1` raised it again at `c`: `R-1` saw it open
+		// (R5 "Predecessor"), so it is no regression.
+		let events = [
+			S0.opened(),
+			S0.recorded(finding("F-1")),
+			S1.opened(),
+			S1.recorded(raised("R-1", S1)),
+			S0.moved("F-1", OPEN, FindingState::Fixed),
+			S2.opened(),
+			S2.recorded(copy("F-2", &finding("F-1"))),
+		];
+		let fold = folded(&events);
+		assert_eq!(view_of(&fold, "R-1").view.predecessor, Some(&OPEN));
+		assert_eq!(reads(&fold, "R-1", &Touch::Untouched), Applicability::Current);
+		// A copy recorded after the fix sees it fixed.
+		assert_eq!(view_of(&fold, "F-2").view.chain_origin, Some(&FindingState::Fixed));
+	}
+
+	#[test]
+	fn a_head_change_changes_no_publication_value_of_a_touched_finding() {
+		let reviewed = Recorded::Known(FindingPublication::Reviewed);
+		let first = Finding { publication: reviewed.clone(), ..finding("F-1") };
+		let events = [
+			S0.opened(),
+			S0.recorded(first.clone()),
+			S0.closed(),
+			S1.opened(),
+			S1.recorded(copy("F-2", &first)),
+		];
+		let fold = folded(&events);
+		// The head moves from `b` to `c` and the change touches `F-1`'s lines.
+		let at_b = view_of(&fold, "F-1").session;
+		let scope = FindingScope::new(&first, at_b, resolves_all);
+		let change_set = present(vec![modified(FILE, &[hunk(11, 1)])]);
+		let moved = touch(&scope, &OPEN, Some(&change_set), &head()).expect("measured from b to c");
+		assert_eq!(moved, Touch::Touched(vec![TouchReason::Content]));
+		assert_eq!(reads(&fold, "F-1", &moved), Applicability::NeedsRevalidation);
+		// The copy at `c` is undecided; it and `F-1` keep the reviewed value.
+		assert!(view_of(&fold, "F-2").view.carried);
+		assert_eq!(reads(&fold, "F-2", &Touch::Untouched), Applicability::NeedsRevalidation);
+		let views = fold_views(&fold);
+		assert_eq!(views.len(), 2);
+		for read in views {
+			assert_eq!(read.record.publication, reviewed, "{}", read.record.id.as_str());
+		}
+		// No S3 event changes a publication value, so the check above cannot be
+		// made to fail by a head change. What can fail is the fold: it refuses a
+		// carried copy whose publication is not its predecessor's.
+		let local =
+			Finding { publication: Recorded::Known(FindingPublication::Local), ..copy("F-3", &first) };
+		let mut other = events.to_vec();
+		other.push(S1.recorded(local));
+		assert_eq!(crate::fold(&other).err(), Some(FoldError::PublicationMismatch));
 	}
 }

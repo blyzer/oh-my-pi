@@ -4,10 +4,12 @@
 //! S1 holds the finding, verdict and priority types with their parsers. S2 adds
 //! the pure serde types for a review session (ADR 0082): `ReviewSession`,
 //! `Finding`, `ReviewCoverage` and the values they carry. S3 adds the
-//! `ReviewEvent` payloads a run journal records. S4 adds the legal-transition
-//! table of a finding's lifecycle, `can_become`, and the derived scope, touch
-//! test and reads of `scope.rs`. ADR 0053 D4 adds the flat
-//! `Verdict` a judge returns and its strict parser. Nothing here does I/O.
+//! `ReviewEvent` payloads a run journal records. S4 adds the fold of those
+//! events into sessions (`fold.rs`: `fold`, `ReviewFold`), the legal-transition
+//! table of a finding's lifecycle (`transition.rs`: `can_become`), and the
+//! derived scope, touch test and reads of `scope.rs` (`touch`,
+//! `applicability`, `fold_views`, `governing_record`). ADR 0053 D4 adds the
+//! flat `Verdict` a judge returns and its strict parser. Nothing here does I/O.
 
 use omp_core::{Str, sf};
 use serde::{Deserialize, Serialize};
@@ -43,8 +45,8 @@ pub use provenance::{ReviewSource, SourceRef};
 pub use recorded::Recorded;
 pub use scope::{
 	Applicability, ChangeFiles, ChangeKind, ChangeSet, FileChange, FindingScope, FoldView, Hunk,
-	HunkHeaderError, MANIFEST_NAMES, ScopeError, ScopeLines, Touch, TouchReason, applicability,
-	is_manifest, touch,
+	HunkHeaderError, MANIFEST_NAMES, RecordView, ScopeError, ScopeLines, Touch, TouchReason,
+	applicability, fold_views, governing_record, is_manifest, touch,
 };
 pub use session::{ReviewDecision, ReviewDisposition, ReviewSession, ReviewSessionId};
 pub use transition::{Guard, GuardContext, TransitionError, can_become};

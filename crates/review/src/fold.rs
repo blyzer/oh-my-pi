@@ -5,17 +5,21 @@
 //! in journal order. Before the transition table is consulted it refuses an
 //! event for an unknown session or after close, an event bound to other
 //! revisions than its session's target, and a conflicting duplicate; an
-//! identical duplicate is ignored and counted.
+//! identical duplicate is ignored and counted. [`fold`] documents the order of
+//! these checks.
 //!
 //! Duplicate keys: the session for `opened` and `closed`, the finding id for
 //! `finding.recorded`, (finding id, `from`, `to`) for `finding.transitioned`,
 //! (session, file path) for `coverage.recorded`, and the whole payload for
-//! `disposition.decided`.
+//! `disposition.decided`. A decision is a duplicate while its session is open
+//! only when it equals the session's latest decision, so Revise, Publish,
+//! Revise folds as Revise; once the session is closed, a decision equal to any
+//! earlier one of the session is a duplicate.
 
 use thiserror::Error;
 
 use crate::{
-	CoverageRecorded, DispositionDecided, Finding, FindingPublication, FindingRecorded,
+	CoverageRecorded, DispositionDecided, Finding, FindingId, FindingPublication, FindingRecorded,
 	FindingState, FindingTransitioned, Guard, GuardContext, Recorded, ReviewBinding, ReviewCoverage,
 	ReviewDisposition, ReviewEvent, ReviewSession, ReviewSessionId, SessionClosed, SessionOpened,
 	SessionOutcome, StateSetter, TransitionError, can_become,
@@ -40,7 +44,25 @@ pub struct FoldedSession {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReviewFold {
 	/// One entry per opened session.
-	pub sessions: Vec<FoldedSession>,
+	pub sessions:     Vec<FoldedSession>,
+	/// The accepted `finding.recorded` events in journal order, with when each
+	/// was recorded and moved. Internal: it gives the R5 reads the journal
+	/// order across sessions (S4 R5 "Governing record" and "Predecessor").
+	pub(crate) order: Vec<RecordOrder>,
+}
+
+/// When the fold accepted one finding and its transition, as positions in
+/// one count of the accepted `finding.recorded` and `finding.transitioned`
+/// events. An ignored duplicate takes no position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordOrder {
+	/// The finding.
+	pub finding:      FindingId,
+	/// The position of its `finding.recorded`.
+	pub recorded:     usize,
+	/// The position of its `finding.transitioned`; `None` while it is
+	/// `Open`. Every state but `Open` is terminal, so there is at most one.
+	pub transitioned: Option<usize>,
 }
 
 impl ReviewFold {
@@ -115,6 +137,24 @@ pub fn carried_publication(
 
 /// Folds events, in journal order, into sessions.
 ///
+/// Each event is checked in this order, and the first check that applies
+/// decides:
+///
+/// 1. Unknown session: an event whose session has not opened is refused
+///    ([`FoldError::UnknownSession`]).
+/// 2. Duplicate: an event identical to a folded one with the same key is
+///    ignored and counted, even after close; the same key with another payload
+///    is refused ([`FoldError::Conflict`]). A decision repeats only its
+///    session's latest decision while the session is open, and any earlier
+///    decision of the session once it is closed.
+/// 3. After close: any other event for a closed session is refused
+///    ([`FoldError::AfterClose`]).
+/// 4. Binding: an event bound to other revisions than its session's target is
+///    refused ([`FoldError::BindingMismatch`]).
+/// 5. A transition's finding must exist ([`FoldError::UnknownFinding`]) and its
+///    `from` must be the folded state ([`FoldError::StaleFrom`]).
+/// 6. The transition table, its guards and the publication rules.
+///
 /// # Errors
 ///
 /// [`FoldError`] for the first event the fold refuses.
@@ -125,7 +165,10 @@ pub fn fold<'a>(
 	for event in events {
 		folder.apply(event)?;
 	}
-	Ok(ReviewFold { sessions: folder.slots.into_iter().map(|slot| slot.folded).collect() })
+	Ok(ReviewFold {
+		sessions: folder.slots.into_iter().map(|slot| slot.folded).collect(),
+		order:    folder.order,
+	})
 }
 
 /// One session while it is folded, with what its duplicate checks need.
@@ -136,8 +179,9 @@ struct Slot {
 	closed:  Option<SessionClosed>,
 }
 
-/// The fold's state: the sessions in `opened` order and the logs of folded
-/// events the duplicate keys are checked against.
+/// The fold's state: the sessions in `opened` order, the logs of folded
+/// events the duplicate keys are checked against, and the order of the
+/// accepted findings and transitions.
 #[derive(Default)]
 struct Folder {
 	slots:        Vec<Slot>,
@@ -145,6 +189,10 @@ struct Folder {
 	transitioned: Vec<FindingTransitioned>,
 	coverage:     Vec<CoverageRecorded>,
 	decided:      Vec<DispositionDecided>,
+	order:        Vec<RecordOrder>,
+	/// The next position for an accepted `finding.recorded` or
+	/// `finding.transitioned`.
+	position:     usize,
 }
 
 /// The first folded event with the same key: `Ok(true)` when it is the same
@@ -179,6 +227,13 @@ impl Folder {
 			.iter()
 			.position(|slot| slot.opened.session == *id)
 			.ok_or(FoldError::UnknownSession)
+	}
+
+	/// Takes the next position for an accepted finding event.
+	const fn next_position(&mut self) -> usize {
+		let position = self.position;
+		self.position = position.saturating_add(1);
+		position
 	}
 
 	/// Counts an ignored duplicate against the session at `at`.
@@ -288,6 +343,12 @@ impl Folder {
 		}
 		self.recorded.push(recorded.clone());
 		self.slots[at].folded.session.findings.push(finding.clone());
+		let position = self.next_position();
+		self.order.push(RecordOrder {
+			finding:      finding.id.clone(),
+			recorded:     position,
+			transitioned: None,
+		});
 		Ok(())
 	}
 
@@ -313,6 +374,14 @@ impl Folder {
 		can_become(Some(&moved.from), &moved.to, &findings[position], &self.context(at))?;
 		self.slots[at].folded.session.findings[position].state = Recorded::Known(moved.to.clone());
 		self.transitioned.push(moved.clone());
+		let moved_at = self.next_position();
+		if let Some(order) = self
+			.order
+			.iter_mut()
+			.find(|order| order.finding == moved.finding)
+		{
+			order.transitioned = Some(moved_at);
+		}
 		Ok(())
 	}
 
@@ -338,7 +407,20 @@ impl Folder {
 
 	fn decide(&mut self, decided: &DispositionDecided) -> Result<(), FoldError> {
 		let at = self.index(&decided.session)?;
-		if repeated(&self.decided, decided, |earlier| earlier == decided)? {
+		// The payload names the session, so these logs hold this session's
+		// decisions only. While the session is open only its latest decision is
+		// repeated; after close nothing can change the disposition, so any
+		// earlier decision is.
+		let mut earlier = self
+			.decided
+			.iter()
+			.filter(|one| one.session == decided.session);
+		let duplicate = if self.slots[at].closed.is_some() {
+			earlier.any(|one| one == decided)
+		} else {
+			earlier.next_back() == Some(decided)
+		};
+		if duplicate {
 			self.count_duplicate(at);
 			return Ok(());
 		}
@@ -374,95 +456,11 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		FileCoverage, FileCoverageStatus, FindingId, IncompleteReason, RejectionReason,
-		ReviewDecision, ReviewTarget,
-		test_support::{agent, finding, revision},
+		FileCoverageStatus, FindingId, IncompleteReason, RejectionReason, ReviewDecision,
+		test_support::{At, S0, S1, S2, finding},
 	};
 
 	const FILE: &str = "src/lib.rs";
-
-	/// A session id with the base and head of its target.
-	#[derive(Clone, Copy)]
-	struct At(&'static str, char, char);
-
-	const S0: At = At("S-0", 'a', 'b');
-	const S1: At = At("S-1", 'a', 'c');
-	const S2: At = At("S-2", 'a', 'd');
-
-	fn target(base: char, head: char) -> ReviewTarget {
-		ReviewTarget::RefRange { base: revision(base), head: revision(head) }
-	}
-
-	impl At {
-		fn id(self) -> ReviewSessionId {
-			ReviewSessionId::from(self.0)
-		}
-
-		fn binding(self) -> ReviewBinding {
-			ReviewBinding { baseline: revision(self.1), candidate: revision(self.2) }
-		}
-
-		fn opened_attempt(self, attempt: u32) -> ReviewEvent {
-			ReviewEvent::SessionOpened(SessionOpened {
-				session: self.id(),
-				run: Str::new("01RUN"),
-				phase: Str::new("review"),
-				attempt,
-				target: target(self.1, self.2),
-				reviewers: vec![agent()],
-			})
-		}
-
-		fn opened(self) -> ReviewEvent {
-			self.opened_attempt(1)
-		}
-
-		fn recorded(self, finding: Finding) -> ReviewEvent {
-			ReviewEvent::FindingRecorded(FindingRecorded {
-				session: self.id(),
-				binding: self.binding(),
-				finding,
-			})
-		}
-
-		fn moved(self, finding: &str, from: FindingState, to: FindingState) -> ReviewEvent {
-			ReviewEvent::FindingTransitioned(FindingTransitioned {
-				session: self.id(),
-				binding: self.binding(),
-				finding: FindingId::from(finding),
-				from,
-				to,
-			})
-		}
-
-		fn covered(self, path: &str, status: FileCoverageStatus) -> ReviewEvent {
-			ReviewEvent::CoverageRecorded(CoverageRecorded {
-				session: self.id(),
-				binding: self.binding(),
-				file:    FileCoverage { file_path: Str::new(path), status },
-			})
-		}
-
-		fn decided(self, decision: ReviewDecision) -> ReviewEvent {
-			ReviewEvent::DispositionDecided(DispositionDecided {
-				session: self.id(),
-				binding: self.binding(),
-				decision,
-			})
-		}
-
-		fn closed_with(self, outcome: SessionOutcome) -> ReviewEvent {
-			ReviewEvent::SessionClosed(SessionClosed {
-				session: self.id(),
-				binding: self.binding(),
-				outcome,
-			})
-		}
-
-		fn closed(self) -> ReviewEvent {
-			self.closed_with(SessionOutcome::Completed)
-		}
-	}
 
 	fn reason(text: &str) -> RejectionReason {
 		RejectionReason::parse(text).expect("non-blank reason")
@@ -743,6 +741,123 @@ mod tests {
 		assert_eq!(state_of(&decided, S0, "F-1"), Recorded::Known(FindingState::Open));
 	}
 
+	fn decided_as(fold: &ReviewFold) -> Recorded<ReviewDisposition> {
+		session(fold, S0).session.disposition.clone()
+	}
+
+	const fn decision(decision: ReviewDecision) -> Recorded<ReviewDisposition> {
+		Recorded::Known(ReviewDisposition::Decided(decision))
+	}
+
+	/// `S-0` decides Revise, then Publish, then Revise again.
+	fn changing_decisions() -> Vec<ReviewEvent> {
+		vec![
+			S0.opened(),
+			S0.decided(ReviewDecision::Revise),
+			S0.decided(ReviewDecision::Publish),
+			S0.decided(ReviewDecision::Revise),
+		]
+	}
+
+	#[test]
+	fn a_repeated_decision_that_is_not_the_latest_becomes_the_latest() {
+		let fold = folded(&changing_decisions());
+		assert_eq!(decided_as(&fold), decision(ReviewDecision::Revise));
+		assert_eq!(session(&fold, S0).duplicates, 0);
+	}
+
+	#[test]
+	fn a_decision_equal_to_the_latest_is_ignored_and_counted() {
+		let once = [S0.opened(), S0.decided(ReviewDecision::Accept)];
+		let twice = with(once.to_vec(), &[S0.decided(ReviewDecision::Accept)]);
+		let fold = folded(&twice);
+		assert_eq!(decided_as(&fold), decision(ReviewDecision::Accept));
+		assert_eq!(session(&fold, S0).duplicates, 1);
+		assert_eq!(fold.sessions[0].session, folded(&once).sessions[0].session);
+		// The latest after a change of mind is the one a repeat is compared with.
+		let repeated = with(changing_decisions(), &[S0.decided(ReviewDecision::Revise)]);
+		let fold = folded(&repeated);
+		assert_eq!(decided_as(&fold), decision(ReviewDecision::Revise));
+		assert_eq!(session(&fold, S0).duplicates, 1);
+	}
+
+	#[test]
+	fn replaying_a_closed_log_with_changing_decisions_ignores_every_event() {
+		let events = with(changing_decisions(), &[S0.closed()]);
+		let once = folded(&events);
+		assert_eq!(decided_as(&once), decision(ReviewDecision::Revise));
+		assert_eq!(session(&once, S0).duplicates, 0);
+		let replayed = fold(events.iter().chain(&events)).expect("replay folds");
+		let (again, first) = (session(&replayed, S0), session(&once, S0));
+		assert_eq!(again.session, first.session);
+		assert_eq!(again.outcome, first.outcome);
+		// Every replayed event, the three decisions included, is a duplicate.
+		assert_eq!(again.duplicates, u32::try_from(events.len()).expect("small"));
+	}
+
+	#[test]
+	fn replaying_an_open_log_with_changing_decisions_ends_on_the_same_disposition() {
+		let events = changing_decisions();
+		let once = folded(&events);
+		let replayed = fold(events.iter().chain(&events)).expect("replay folds");
+		assert_eq!(decided_as(&replayed), decided_as(&once));
+		assert_eq!(decided_as(&replayed), decision(ReviewDecision::Revise));
+	}
+
+	/// `S-0` with one event of every kind, closed.
+	fn closed_session() -> Vec<ReviewEvent> {
+		vec![
+			S0.opened(),
+			S0.recorded(finding("F-1")),
+			S0.moved("F-1", FindingState::Open, FindingState::Fixed),
+			S0.covered(FILE, REVIEWED),
+			S0.decided(ReviewDecision::Revise),
+			S0.decided(ReviewDecision::Accept),
+			S0.closed(),
+		]
+	}
+
+	#[test]
+	fn an_identical_event_after_close_is_ignored_and_counted_but_a_different_one_is_refused() {
+		let base = closed_session();
+		let clean = folded(&base);
+		for event in &base {
+			let mut expected = clean.clone();
+			expected.sessions[0].duplicates = 1;
+			assert_eq!(
+				folded(&with(base.clone(), std::slice::from_ref(event))),
+				expected,
+				"{event:?}"
+			);
+		}
+		for event in [
+			S0.recorded(finding("F-9")),
+			S0.moved("F-1", FindingState::Fixed, FindingState::Waived),
+			S0.covered("src/main.rs", REVIEWED),
+			S0.decided(ReviewDecision::Publish),
+		] {
+			let events = with(base.clone(), std::slice::from_ref(&event));
+			assert_eq!(refused(&events), FoldError::AfterClose, "{event:?}");
+		}
+	}
+
+	#[test]
+	fn a_conflicting_duplicate_after_close_is_refused() {
+		let mut retitled = finding("F-1");
+		retitled.details.title = Str::new("Another title");
+		let truncated = FileCoverageStatus::Incomplete { reason: IncompleteReason::Truncated };
+		for event in [
+			S0.opened_attempt(2),
+			S0.recorded(retitled),
+			At("S-0", 'a', 'd').moved("F-1", FindingState::Open, FindingState::Fixed),
+			S0.covered(FILE, truncated),
+			S0.closed_with(SessionOutcome::Abandoned { reason: Str::new("superseded") }),
+		] {
+			let events = with(closed_session(), std::slice::from_ref(&event));
+			assert_eq!(refused(&events), FoldError::Conflict, "{event:?}");
+		}
+	}
+
 	#[test]
 	fn a_carried_record_without_a_predecessor_session_is_refused() {
 		let alone = [S1.opened(), S1.recorded(finding("F-2"))];
@@ -801,6 +916,13 @@ mod tests {
 
 	#[test]
 	fn a_carried_approved_for_publication_becomes_reviewed_while_published_and_unknown_are_kept() {
+		// This tests `carried_publication` directly, not through the fold: a fold
+		// cannot hold such a predecessor. A fresh record must be `Known(Local)` or
+		// `Known(Reviewed)`, a carried one copies its predecessor's value, and no
+		// S3 event changes a publication after `finding.recorded`, so no folded
+		// record is `ApprovedForPublication`, `Published` or `Unknown`. The
+		// `Local` and `Reviewed` rows go through the fold in
+		// `a_carried_record_with_another_publication_than_its_mapped_predecessor_is_refused`.
 		let cases = [
 			(known(FindingPublication::ApprovedForPublication), known(FindingPublication::Reviewed)),
 			(known(FindingPublication::Published), known(FindingPublication::Published)),
@@ -868,18 +990,25 @@ mod tests {
 		let early =
 			[S0.opened(), S1.opened(), S1.recorded(finding("F-2")), S0.recorded(finding("F-1"))];
 		assert_eq!(refused(&early), FoldError::TargetMismatch);
-		// A copy accepted against its predecessor stays accepted when an equal
-		// record with another publication is appended to the older session.
+		// The R5 reads keep the same rule: the copy's chain of carried copies
+		// leads to the fixed `F-1` that guard P saw, never to the open equal
+		// record appended to the older session after the copy.
 		let events = [
 			S0.opened(),
 			S0.recorded(finding("F-1")),
+			S0.moved("F-1", FindingState::Open, FindingState::Fixed),
 			S1.opened(),
 			S1.recorded(finding("F-2")),
-			S0.recorded(with_publication(twin("F-1b"), known(FindingPublication::Reviewed))),
+			S0.recorded(twin("F-1b")),
 		];
 		let fold = folded(&events);
-		let copy = &session(&fold, S1).session.findings[0];
-		assert_eq!(copy.publication, known(FindingPublication::Local));
+		let views = crate::fold_views(&fold);
+		let copy = views
+			.iter()
+			.find(|read| read.record.id == "F-2")
+			.expect("the copy has a view");
+		assert!(copy.view.carried);
+		assert_eq!(copy.view.chain_origin, Some(&FindingState::Fixed));
 	}
 
 	#[test]

@@ -4,8 +4,11 @@ use omp_core::Str;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-	Finding, FindingCategory, FindingDetails, FindingId, FindingPriority, FindingPublication,
-	FindingState, Recorded, ReviewSource, ReviewTarget, Revision, SourceRef, TargetRef,
+	CoverageRecorded, DispositionDecided, FileCoverage, FileCoverageStatus, Finding,
+	FindingCategory, FindingDetails, FindingId, FindingPriority, FindingPublication,
+	FindingRecorded, FindingState, FindingTransitioned, Recorded, ReviewBinding, ReviewDecision,
+	ReviewEvent, ReviewSessionId, ReviewSource, ReviewTarget, Revision, SessionClosed,
+	SessionOpened, SessionOutcome, SourceRef, TargetRef,
 };
 
 /// Serializes then deserializes a value, so a test sees what a journal sees.
@@ -61,5 +64,89 @@ pub fn finding(id: &str) -> Finding {
 		state:       Recorded::Known(FindingState::Open),
 		publication: Recorded::Known(FindingPublication::Local),
 		anchor:      Some(Str::new("for i in 0..len - 1 {")),
+	}
+}
+
+/// A session id with the base and head of its target, and the S3 events
+/// bound to them.
+#[derive(Clone, Copy)]
+pub struct At(pub &'static str, pub char, pub char);
+
+pub const S0: At = At("S-0", 'a', 'b');
+pub const S1: At = At("S-1", 'a', 'c');
+pub const S2: At = At("S-2", 'a', 'd');
+
+pub fn target(base: char, head: char) -> ReviewTarget {
+	ReviewTarget::RefRange { base: revision(base), head: revision(head) }
+}
+
+impl At {
+	pub fn id(self) -> ReviewSessionId {
+		ReviewSessionId::from(self.0)
+	}
+
+	pub fn binding(self) -> ReviewBinding {
+		ReviewBinding { baseline: revision(self.1), candidate: revision(self.2) }
+	}
+
+	pub fn opened_attempt(self, attempt: u32) -> ReviewEvent {
+		ReviewEvent::SessionOpened(SessionOpened {
+			session: self.id(),
+			run: Str::new("01RUN"),
+			phase: Str::new("review"),
+			attempt,
+			target: target(self.1, self.2),
+			reviewers: vec![agent()],
+		})
+	}
+
+	pub fn opened(self) -> ReviewEvent {
+		self.opened_attempt(1)
+	}
+
+	pub fn recorded(self, finding: Finding) -> ReviewEvent {
+		ReviewEvent::FindingRecorded(FindingRecorded {
+			session: self.id(),
+			binding: self.binding(),
+			finding,
+		})
+	}
+
+	pub fn moved(self, finding: &str, from: FindingState, to: FindingState) -> ReviewEvent {
+		ReviewEvent::FindingTransitioned(FindingTransitioned {
+			session: self.id(),
+			binding: self.binding(),
+			finding: FindingId::from(finding),
+			from,
+			to,
+		})
+	}
+
+	pub fn covered(self, path: &str, status: FileCoverageStatus) -> ReviewEvent {
+		ReviewEvent::CoverageRecorded(CoverageRecorded {
+			session: self.id(),
+			binding: self.binding(),
+			file:    FileCoverage { file_path: Str::new(path), status },
+		})
+	}
+
+	pub fn decided(self, decision: ReviewDecision) -> ReviewEvent {
+		ReviewEvent::DispositionDecided(DispositionDecided {
+			session: self.id(),
+			binding: self.binding(),
+			decision,
+		})
+	}
+
+	pub fn closed_with(self, outcome: SessionOutcome) -> ReviewEvent {
+		ReviewEvent::SessionClosed(SessionClosed {
+			session: self.id(),
+			binding: self.binding(),
+			outcome,
+		})
+	}
+
+	pub fn closed(self) -> ReviewEvent {
+		self.closed_with(SessionOutcome::Completed)
 	}
 }
