@@ -21,6 +21,7 @@ mod recover;
 mod recover_tests;
 pub mod remote;
 pub mod resume;
+pub mod review;
 mod verdict;
 
 use std::{error::Error as StdError, future::Future, path::Path};

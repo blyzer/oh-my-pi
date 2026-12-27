@@ -89,7 +89,7 @@ fn dispatch(attempt: u32) -> RunRecord {
 	})
 }
 
-fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
+const fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
 	RunRecord::Settle(PhaseSettle {
 		phase: Str::new_static("build"),
 		attempt,
@@ -561,4 +561,42 @@ fn settle_reason_codes_are_the_fixed_table() {
 		};
 		assert_eq!(<&'static str>::from(code), expected);
 	}
+}
+
+#[test]
+fn a_record_is_kept_by_the_log_only_after_its_write_succeeds() {
+	let dir = tempdir().expect("tempdir");
+	let path = dir.path().join("run.jsonl");
+	let mut log = RunLog::create(&path, start("digest")).expect("create");
+	assert_eq!(log.records(), [RunRecord::Start(start("digest"))].as_slice());
+
+	let dispatch = RunRecord::Dispatch(PhaseDispatch {
+		phase:    Str::new_static("plan"),
+		attempt:  1,
+		inputs:   Vec::new(),
+		executor: Str::new_static("native"),
+		posture:  Str::new_static(""),
+		effects:  Vec::new(),
+	});
+	log.append(&dispatch).expect("append a dispatch");
+	// A write the journal refuses: data over its hard cap. The crate has no
+	// failure seam, and this is a real refusal by the journal write.
+	let oversized = RunRecord::Halt(RunHalt {
+		reason: Str::new("x".repeat(omp_journal::sse::DATA_HARD_CAP + 1)),
+	});
+	assert!(log.append(&oversized).is_err());
+	let kept = vec![RunRecord::Start(start("digest")), dispatch.clone()];
+	assert_eq!(log.records(), kept.as_slice());
+	assert_eq!(RunLog::read(&path).expect("read"), kept);
+
+	// After a terminal record the log refuses before writing and keeps nothing.
+	log.append(&RunRecord::Done(RunDone { accepted: true }))
+		.expect("append done");
+	assert!(matches!(log.append(&dispatch), Err(RunLogError::Finished)));
+	let kept = log.records().to_vec();
+	drop(log);
+	let (reopened, records) = RunLog::open(&path, "digest").expect("open");
+	assert_eq!(records.len(), 3);
+	assert_eq!(reopened.records(), records.as_slice());
+	assert_eq!(kept, records);
 }

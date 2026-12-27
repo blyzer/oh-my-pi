@@ -513,6 +513,7 @@ pub struct RunLog {
 	last:     EntryId,
 	finished: bool,
 	run:      Str,
+	records:  Vec<RunRecord>,
 }
 
 impl RunLog {
@@ -536,7 +537,7 @@ impl RunLog {
 			data:  Str::new(genesis),
 		})?;
 		let run = start.run.clone();
-		let mut log = Self { journal, last: genesis.id, finished: false, run };
+		let mut log = Self { journal, last: genesis.id, finished: false, run, records: Vec::new() };
 		log.append(&RunRecord::Start(start))?;
 		Ok(log)
 	}
@@ -565,7 +566,7 @@ impl RunLog {
 			.map(|entry| entry.id)
 			.ok_or(RunLogError::MissingStart)?;
 		let finished = records.last().is_some_and(RunRecord::is_terminal);
-		Ok((Self { journal, last, finished, run }, records))
+		Ok((Self { journal, last, finished, run, records: records.clone() }, records))
 	}
 
 	/// Reads a run journal without locking it or truncating a torn tail.
@@ -576,6 +577,13 @@ impl RunLog {
 	/// record.
 	pub fn read(path: impl AsRef<Path>) -> Result<Vec<RunRecord>, RunLogError> {
 		decode_records(&Journal::scan_with(path, &vocabulary())?)
+	}
+
+	/// The records of this run: those it was created or opened with, then
+	/// each appended record once its journal write succeeded.
+	#[must_use]
+	pub fn records(&self) -> &[RunRecord] {
+		&self.records
 	}
 
 	/// The run id recorded in the start record.
@@ -603,6 +611,7 @@ impl RunLog {
 		})?;
 		self.last = entry.id;
 		self.finished = record.is_terminal();
+		self.records.push(record.clone());
 		Ok(entry.id)
 	}
 }
