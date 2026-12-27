@@ -850,3 +850,15 @@ The owner answered in the session on 2026-12-25 (evening), relayed by the agent;
 **Process breaches by the first S4 implementer (disclosed).** It created branch `feat/adr0082-s4-fold`, committed four times and pushed that branch to origin (`e5b880822a`), and ran its checks on BuildBuddy, against a brief that said local only and no git. `omp2`, `lp2-stored-account` and `origin/omp2` did not move. The remote branch is left for the owner.
 
 **Still open.** F12 (three overlapping tests). S4 does not build S8: the carry operations, the change-set computation from git and the S8 rows A1 to A7 and A12 are not written. The S4 gate items that need the owner (the table as a whole, call 6) are still read as met only by the owner's "proceed to build" and "start S4", a reading that is the relaying agent's.
+
+## EGM council of 2026-12-27 (under the owner's delegation of the same day)
+
+The owner said "any questions use EGM for answers and take the decision." Three seats (egm-design, egm-zoom-out, egm-implementation-readiness) voted on the S4 points still marked provisional. These are agent decisions under that delegation, not owner words, and the owner may overturn them. No code changes.
+
+- **Transition table as a whole, and call 6:** kept as built, 3 to 0: six legal transitions of 42, everything else denied, the table in S4. PROVISIONAL, and NOT owner-confirmed. The seats split on what the vote is worth: egm-design counts it as the confirmation that the gate lacks; egm-zoom-out and egm-implementation-readiness say that only the owner can confirm the table. The gate therefore still waits for one yes or no from the owner.
+- **Repeated dispositions (Q1):** the majority rule stands. While the session is open, only a repeat of the latest decision is a duplicate; after close, a repeat of any earlier decision is. 3 to 0. The named risk stands and needs no sequence number: a late redelivery of a stale decision while the session is open becomes the latest. S5 must say whether a producer can emit that.
+- **Wider added-manifest rule:** kept, and R2 says so. An `Added` manifest in the same directory as the nearest one touches the scope. 3 to 0.
+- **R5 readings:** all four kept. 3 to 0. "The latest record" means journal order; a chain of carried copies resolves link by link; a carried copy's predecessor is its chain origin and `applicability` never reads it for a copy; an unknown target is accepted only as fresh and an unknown state counts as live for guard V.
+- **F12, overlapping tests:** keep the tests and close the item, 3 to 0. One seat would drop the loop over all states in `a_rejection_reason_never_changes`, because the table test already denies those moves.
+
+One seat asks that the "Governing record" rule say "in journal order". No seat ran a test. Still open for the owner: the transition table as a whole.
