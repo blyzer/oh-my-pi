@@ -204,18 +204,29 @@ impl Journal {
 		{
 			fs::create_dir_all(parent)?;
 		}
-		let namespace = JournalNamespaceLock::acquire_shared(&path)?;
-		let lock = WriterLock::acquire(&path)?;
-		let mut options = OpenOptions::new();
-		options.create_new(true).append(true).read(true);
 		#[cfg(unix)]
-		if private {
-			use std::os::unix::fs::OpenOptionsExt as _;
-			options.mode(0o600);
-		}
+		let private_files = if private {
+			Some(Self::create_private_files(&path)?)
+		} else {
+			None
+		};
 		#[cfg(not(unix))]
-		let _ = private;
-		let file = options.open(&path)?;
+		let private_files = {
+			let _ = private;
+			None
+		};
+		let (namespace, lock, file) = if let Some(files) = private_files {
+			files
+		} else {
+			let namespace = JournalNamespaceLock::acquire_shared(&path)?;
+			let lock = WriterLock::acquire(&path)?;
+			let file = OpenOptions::new()
+				.create_new(true)
+				.append(true)
+				.read(true)
+				.open(&path)?;
+			(namespace, lock, file)
+		};
 		Ok(Self {
 			path,
 			file,
@@ -227,6 +238,44 @@ impl Journal {
 			recovered_tail_bytes: 0,
 			vocabulary,
 		})
+	}
+
+	/// The no-follow open protects the final parent component, not its
+	/// ancestors.
+	#[cfg(unix)]
+	fn create_private_files(
+		path: &Path,
+	) -> Result<(JournalNamespaceLock, WriterLock, File), JournalError> {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		use cap_std::fs::{Dir, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+		let parent = path
+			.parent()
+			.filter(|p| !p.as_os_str().is_empty())
+			.unwrap_or_else(|| Path::new("."));
+		let name = path
+			.file_name()
+			.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "journal has no file name"))?;
+		let directory = OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+			.open(parent)?;
+		let directory = Dir::from_std_file(directory);
+		let mut lock_options = CapOpenOptions::new();
+		lock_options.create(true).read(true).write(true);
+		let namespace_file = directory
+			.open_with(".journal-gc.lock", &lock_options)?
+			.into_std();
+		let namespace =
+			JournalNamespaceLock::lock_shared(namespace_file, JournalNamespaceLock::path(path))?;
+		let mut sidecar = name.to_os_string();
+		sidecar.push(".lock");
+		let lock_file = directory.open_with(sidecar, &lock_options)?.into_std();
+		let lock = WriterLock::lock(lock_file, path)?;
+		let mut options = CapOpenOptions::new();
+		options.create_new(true).append(true).read(true).mode(0o600);
+		let file = directory.open_with(name, &options)?.into_std();
+		Ok((namespace, lock, file))
 	}
 
 	/// Opens an existing journal, returning its committed entries.
@@ -630,6 +679,10 @@ impl JournalNamespaceLock {
 			.read(true)
 			.write(true)
 			.open(&path)?;
+		Self::lock_shared(file, path)
+	}
+
+	fn lock_shared(file: File, path: PathBuf) -> Result<Self, JournalError> {
 		match File::try_lock_shared(&file) {
 			Ok(()) => Ok(Self { _file: file }),
 			Err(fs::TryLockError::WouldBlock) => Err(JournalError::NamespaceLocked { path }),
@@ -689,6 +742,10 @@ impl WriterLock {
 			.read(true)
 			.write(true)
 			.open(Self::sidecar(path))?;
+		Self::lock(file, path)
+	}
+
+	fn lock(file: File, path: &Path) -> Result<Self, JournalError> {
 		match file.try_lock() {
 			Ok(()) => Ok(Self { _file: file }),
 			Err(fs::TryLockError::WouldBlock) => {

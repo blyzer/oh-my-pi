@@ -85,6 +85,19 @@ fn create_adw_directory_refuses_a_symlink_leaf() {
 
 #[cfg(unix)]
 #[test]
+fn private_journal_refuses_symlink_parent_without_creating_any_files() {
+	use std::os::unix::fs::symlink;
+	let temp = tempfile::tempdir().expect("temp");
+	let target = temp.path().join("target");
+	fs::create_dir(&target).expect("target");
+	let parent = temp.path().join("parent");
+	symlink(&target, &parent).expect("symlink");
+	assert!(omp_journal::Journal::create_private(parent.join("journal.oms")).is_err());
+	assert_eq!(fs::read_dir(target).expect("target entries").count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn private_blob_store_refuses_a_blobs_symlink() {
 	use std::os::unix::fs::symlink;
 	let temp = tempfile::tempdir().expect("temp");
