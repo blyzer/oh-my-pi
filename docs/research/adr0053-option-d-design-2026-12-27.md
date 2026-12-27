@@ -7,6 +7,8 @@ Revision 3 (2026-12-27). Revision 1 recommended the OS user with a terminal conf
 
 Revision 4 (2026-12-27). The EGM council voted on five questions of this file (its Q21 to Q25; record: `local://council-0053-votes.md`, a session file). Their answers are applied as PROVISIONAL council answers, with the votes. The council's own words: "These votes never approve the design, answer RF-10, accept a scanner, activate overrides or release code." One requirement, I-8, is OPEN and blocks approval of this design (5.1a).
 
+Revision 5 (2026-12-27). Section 5.1a now holds the evidence on I-8, with I-3 and I-4 on the ADW route: a source trace and three throwaway probes (two on this Mac, one on a BuildBuddy Linux runner). I-8 stays OPEN: no eligible path is proven. No production code was changed and no local build was made.
+
 ## Exposure in today's code
 
 This is independent of overrides and exists now.
@@ -20,7 +22,7 @@ This is independent of overrides and exists now.
 
 - Read against branch `lp2-stored-account` at `9906b5bde1` on 2026-12-27. Source citations (`crates/...`) are to that commit. That hash is now commit `6dc660ff04` after an author-address rewrite; both resolve to the same tree (`f86dd97fb0`, checked with `git rev-parse`), so the cited lines are the same bytes.
 - ADR 0053 was being edited by another author in the working tree during this pass, and its lines moved once between two reads. Each ADR citation therefore names its label or section; the line number (`0053:N`) is that of the working tree at the last check. The numbers moved five times during this work and will move again; the label is the reference.
-- Method: code reading only. No test was run and nothing was compiled, so each statement about behaviour is a reading of the cited lines, not an observed result. Section 15 lists what was not traced.
+- Method: code reading. No test of the repository was run and nothing was compiled locally, so each statement about behaviour is a reading of the cited lines, not an observed result. The one exception is section 5.1a, which reports three throwaway probes and says which statements they support. Section 15 lists what was not traced.
 - One author. A fresh-context reviewer read revision 1; nobody has reviewed revisions 2 and 3. Platform facts from outside the repository are marked "external" and listed in section 19.
 
 ## 2. What ADR 0053 asks of this design
@@ -128,7 +130,7 @@ The contract names what a boundary must guarantee for one execution path. It doe
 | I-4 | The path holds no terminal of the operator. | A new fact; no capability exists for it (M17) |
 | I-5 | Containment: every process of the path, descendants included, started inside the boundary. A tool that starts a process outside it breaks the path. | A fact of the dispatch, from the tool roster and the launch route |
 | I-6 | The backend, its version, the operating system and the architecture are recorded. | The dispatch record (10.4) |
-| I-8 | **OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. | No capability names it; see 5.1a |
+| I-8 | **OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. This includes access through a descriptor that the path inherited. | No capability names it; 5.1a proposes `proc.isolate` |
 | I-7 | Fail closed: a missing capability, a caveat on a required capability, an unknown backend or an unproven combination gives `Unresolved`. | The host check (10.5) |
 
 **Proven.** A combination (operating system, architecture, backend) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
@@ -139,30 +141,136 @@ The host records what it configured, not what the path reports about itself.
 
 ### 5.1a I-8, OPEN: no trace, signal or memory access from a producer to host processes
 
+**Status: OPEN. No eligible path is proven.** This section was rewritten on 2026-12-27 (revision 5) with a source trace and three throwaway probes. It changes no production code and proves no combination: no probe ran omp's own launcher, and ARM64 was not run.
+
 Why it matters: a producer that can attach to the `omp adw run` host, or to a signing component, needs to write no file.
 
-What the backends do today, by reading only. Nothing was run.
+**Requirement text (proposed).** For every execution path of the run, no process of the path can do any of these to a process outside the boundary: (a) name it by process id; (b) send it a signal; (c) attach to it as a tracer; (d) read or write its memory; (e) do (b) to (d) through a descriptor that the path inherited. The path inherits only the descriptors that its dispatch declares. A backend states this as an enforced capability in its plan, or the path is ineligible.
 
-| Backend | Fact | Source |
+#### What each path gets today, by source
+
+| Path | Naming a host process | Trace, signal and memory calls | Source |
+|---|---|---|---|
+| Bubblewrap, network `Disabled` | New process-id namespace and a new `/proc`: `--unshare-all`, `--proc /proc` | Denied by a seccomp filter: `ptrace`, `process_vm_readv`, `process_vm_writev`, `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`. `pidfd_open` is not in the list. | `crates/sandbox/src/backends/bubblewrap.rs:123`, `:143-144`, `:58-59`, `:235-239`; `crates/sandbox/src/backends/landlock.rs:423-438` |
+| Bubblewrap, network `Outbound` (the shipped default, `scoped`) | The same | The same filter; the deny list is built before the per-mode rules | `crates/envd/src/exec_settings/sandbox.rs:199-200`; `crates/envd/src/exec_sandbox.rs:253-258`; `landlock.rs:423-438`, `:489-494` |
+| Bubblewrap, network `Enabled` (the operator set `open`) | The same namespace; `--share-net` keeps only the network | **No filter.** The helper that installs it is added only for `Disabled` and `Outbound`. The namespace is the only barrier. This path is ineligible in any case: the launcher drops `IpcRestrict` for it (I-3). | `bubblewrap.rs:58-59`, `:127-130`, `:106-111`; test `enabled_network_skips_hidden_seccomp_child` (`crates/sandbox/tests/bubblewrap.rs:91`) pins the absence |
+| Seatbelt, every network mode | No namespace; host process ids are visible | The base policy is `(deny default)` and allows `signal` and `process-info*` only for `(target same-sandbox)`. The base policy is the same text in every network mode. | `crates/sandbox/src/backends/seatbelt.rs:24-29`, `:137`, `:157-187` |
+
+No `Capability` names any of this (`crates/sandbox/src/capability.rs:70-126`). Bubblewrap states it only as free caveat text, and only for a disabled network without a unix socket (`bubblewrap.rs:254-259`). A dispatch record therefore cannot show it.
+
+#### Inherited descriptors and the terminal on the ADW route (I-3, I-4)
+
+| Point | Fact | Source |
 |---|---|---|
-| Bubblewrap | The launcher passes `--unshare-all`, which the manual defines as including `--unshare-pid`, and mounts a new `/proc`. A host process then has no process id inside the child's namespace, so `ptrace`, `kill` and `/proc/<pid>/mem` cannot name it. | `crates/sandbox/src/backends/bubblewrap.rs:123`, `:143`; bwrap manual (external) |
-| Bubblewrap | A seccomp filter denies `ptrace`, `process_vm_readv`, `process_vm_writev`, `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal`. It is installed **only** when the network mode is `Disabled` or `Outbound`. With `Enabled` there is no filter, and the process-id namespace is the only barrier. | `crates/sandbox/src/backends/landlock.rs:423-438`; `crates/sandbox/src/backends/bubblewrap.rs:58-59`, `:235` |
-| Bubblewrap | The plan states the denial only as free caveat text, and only for a disabled network with no unix socket. No `Capability` names it, so a dispatch record cannot show it. | `crates/sandbox/src/backends/bubblewrap.rs:254-259`; `crates/sandbox/src/capability.rs:70-126` |
-| Bubblewrap | "Bubblewrap passes inherited descriptors through to the final exec". Whether a descriptor that refers to a host process or to the host's `/proc` can be inherited on the ADW route was not traced. | `crates/sandbox/src/backends/bubblewrap.rs:124` |
-| Seatbelt | The profile is `(deny default)` and allows `signal` and `process-info*` only for `(target same-sandbox)`. By reading, a signal to a process outside the sandbox is denied. No rule allows a task port. Whether the default denial covers every route to another process's memory was not verified: Apple publishes no reference for the profile language. | `crates/sandbox/src/backends/seatbelt.rs:25`, `:28-29`, `:82` |
-| Host | No code outside the sandbox crate marks a process non-dumpable; the relay child does. On Linux, whether one process of a user may attach to another depends on the Yama `ptrace_scope` setting (external). This concerns processes outside the boundary (section 15, item 1), not I-8. | `crates/sandbox/src/backends/landlock.rs:967-969`; search of `crates/` for `PR_SET_DUMPABLE` |
+| Command phase, the route | The phase builds a `LocalBackend` over the environment host and starts one request; the backend sends an `ExecRequest` with a script and no terminal request. | `crates/driver/src/adw/production.rs:480-486`, `:490-509`; `crates/exec-local/src/lib.rs:107-118` |
+| Command phase, stdio | Without a terminal request the host gives the shell three pipes. | `crates/envd/src/exec.rs:3479-3499` |
+| Command phase, session | A child whose stdin is not a terminal is started in a new session (`setsid` before exec), so it has no controlling terminal. | `crates/shell/src/commands.rs:1144-1157`, `:737-745`; `crates/shell/src/sys/unix/commands.rs:87-93` |
+| Command phase, other descriptors | The shell passes only the descriptors of its own table. Rust's standard library opens files and pipes close-on-exec (external, not re-verified), and the journal is opened through it. A full list of the descriptors that the host holds was not made. | `crates/shell/src/commands.rs:328-332`; `crates/shell/src/sys/unix/commands.rs:25-41`; `crates/journal/src/lib.rs:230`, `:315` |
+| Shell tool of a native phase | It asks for a terminal; the host then opens its own pseudo-terminal with `openpty`, which is not the operator's. No line sets close-on-exec on those two descriptors; whether another child can inherit them was not tested. | `crates/envd/src/tool_shell.rs:401`, `:498`; `crates/envd/src/exec.rs:3462-3475` |
+| The sandbox runner (`Runner::run`) | It sets a new process group and no new session, so on Seatbelt a child keeps the host's controlling terminal if the host has one. Which ADW dispatches use this route was not traced; the verification route's spawn was not found. | `crates/sandbox/src/runner.rs:878-882`, `:888` |
+| Bubblewrap, terminal | `--new-session` and a new `/dev`. | `bubblewrap.rs:123`, `:144` |
+| Bubblewrap, descriptors | "Bubblewrap passes inherited descriptors through to the final exec; it has no `--preserve-fds` flag." A live test pins that inherited descriptors survive. | `bubblewrap.rs:124-126`; `crates/sandbox/tests/bubblewrap.rs:836` |
+| Seatbelt, terminal | The profile allows write and ioctl on `/dev/tty`; a `/dev/ttysN` device needs the pty extension. | `seatbelt.rs:91-100` |
+| I-3, `IpcRestrict` | Bubblewrap drops it when a unix socket is granted or the network is `Enabled`. Seatbelt never claims it; it claims `MachRestrict`. So no Seatbelt plan can meet I-3 as the profile is written. | `bubblewrap.rs:106-111`; `seatbelt.rs:133` |
 
-What closes I-8. Until all three exist, no combination is proven and this design cannot be approved:
+#### Probes
 
-1. a capability for it in the sandbox contract, enforced in the plan, so that the dispatch record can state it;
-2. a decision that the syscall filter is installed in every network mode for a path that is to be eligible, or a proof that the process-id namespace alone is enough, inherited descriptors included;
-3. the live negative test `producer_cannot_trace_signal_or_read_memory_of_a_host_process` on each combination and in each network mode: attach, signal, `process_vm_readv`, `/proc/<pid>/mem`, a process descriptor opened by id, and inherited descriptors.
+All three are throwaway programs under `/tmp`. Each acted only on a process or a pseudo-terminal that the probe itself started. None ran omp's launcher, so each tests the profile text or the flags, not omp's argument list.
+
+**Probe 1, macOS 27.3.1, arm64: signals, tracing, task ports.** The profile is `SEATBELT_BASE_POLICY`, cut byte for byte from `seatbelt.rs`, followed by the lines that `compile` writes for broad reads, a scoped write root and the network mode (`seatbelt.rs:137-275`). A C target with a `SIGUSR1` handler ran outside the sandbox. A C probe ran three times: `./probe <pid> <pty>`, then `/usr/bin/sandbox-exec -p "$(cat disabled.sb)" ./probe <pid> <pty>`, then the same with `enabled.sb`. The two sandboxed runs gave the same lines.
+
+| Call | No sandbox | Under the profile |
+|---|---|---|
+| `kill(target,0)`, `kill(target,SIGUSR1)` | `rc=0`; the target received the signal | `rc=-1 errno=1 (Operation not permitted)`; the target received nothing |
+| `ptrace(PT_ATTACHEXC,target)` | `rc=-1 errno=1` | `rc=-1 errno=1` |
+| `task_for_pid(target)` | `kr=5 ((os/kern) failure)` | `kr=5` |
+| `task_name_for_pid(target)` | `kr=0` | `kr=5 ((os/kern) failure)` |
+| `proc_pidinfo(target)` | `bytes=136` | `bytes=136` |
+| `open(own pty slave,O_RDWR)` | `rc=0` | `rc=-1 errno=1` |
+| `open(outside write scope,O_CREAT)` | `rc=0` | `rc=-1 errno=1` |
+| `kill(own child,0)`, the control | `rc=0` | `rc=0` |
+
+**Probe 2, macOS: the controlling terminal.** A Python script gave the probe a new pseudo-terminal as its controlling terminal (`pty.fork`), then ran `./ttyprobe` and `/usr/bin/sandbox-exec -p <disabled.sb> ./ttyprobe`.
+
+| Call | No sandbox | Under the profile |
+|---|---|---|
+| `open(/dev/tty,O_RDWR)` | `rc=0` | `rc=0` |
+| `write(/dev/tty)` | `rc=1` | `rc=1` |
+| `ioctl(/dev/tty,TIOCSTI)` | `rc=0` | `rc=-1 errno=1 (Operation not permitted)` |
+
+Without a controlling terminal (probe 1) `open(/dev/tty)` gave `errno=6 (Device not configured)` with and without the sandbox. A third case meant to call `setsid` first is void: the probe was already a session leader and `setsid` returned `errno=1`.
+
+**Probe 3, Linux 5.15.0, x86_64, Bubblewrap 0.8.0, on a BuildBuddy runner.** No tracked file was changed: the existing recipe `run-shell` carried the script (`scripts/remote-verify.sh run-shell -c "'echo <base64 of the script>|base64 -d|/bin/sh'"`). The script started `sleep 300` as the target (id 3071), then ran `bwrap --new-session --unshare-all [--share-net] --ro-bind / / --proc /proc --dev /dev --bind /tmp /tmp -- /bin/sh /tmp/i8-inner.sh`, the flags of `bubblewrap.rs:123`, `:127-130` and `:143-144`. The runner has no Yama setting. Outside, `kill -0` and a read of the target's `maps` succeeded.
+
+| Inside | Network unshared | `--share-net` |
+|---|---|---|
+| Own process id; process ids visible in `/proc` | 2; 5 | 2; 5 |
+| `kill -0 3071`, `kill -USR1 3071` | `No such process` | `No such process` |
+| `/proc/3071` | absent | absent |
+| `ptrace(PTRACE_ATTACH)`, `pidfd_open`, `process_vm_readv` on 3071 (Python `ctypes`) | each `rc=-1 errno=3 (No such process)` | the same |
+| Open descriptors | `0 1 2 3` | `0 1 2 3` |
+| `/dev/pts`; `: > /dev/tty` | `ptmx` only; fails | the same |
+
+A third run passed the host's `/proc/3071` as descriptor 8 (`8</proc/3071`): descriptor 8 was open inside, `/proc/self/fd/8/status` was readable (`Name: sleep`), and `maps` and `environ` could not be opened (`Permission denied`). The target was alive afterwards.
+
+The first remote run is void for the signal tests (section 18). ARM64: NOT RUN; the runner is `--arch=amd64` (`scripts/remote-verify.sh`).
+
+#### What is proven, and by what
+
+| Statement | Evidence | Limit |
+|---|---|---|
+| With Bubblewrap's `--unshare-all`, a process cannot name a host process: signal, trace, `pidfd_open` and `process_vm_readv` by id all fail, with and without `--share-net` | Probe 3 | The flags, not omp's launcher. One kernel, one Bubblewrap version, AMD64 only. |
+| The filter's deny list holds the trace, memory and signal calls | Source; the unit test `filters_deny_host_process_signals` (`landlock.rs:1133`) checks the compiled rules | Not run here. No test sends a denied call at a host process under Bubblewrap. |
+| The filter is absent for network `Enabled` | Source; the test at `tests/bubblewrap.rs:91` | |
+| An inherited descriptor passes through Bubblewrap; one to a host `/proc/<pid>` exposes `status` but not `maps` or `environ` | Probe 3 | This kernel, without Yama. `mem` and a process descriptor (`pidfd`) were not tried. |
+| Bubblewrap leaves no host terminal reachable by path | Probe 3 (`/dev/pts`, `/dev/tty`) | As the first row. |
+| The Seatbelt profile stops a signal to a process outside the sandbox, and `task_name_for_pid` | Probe 1; the repository test `same_sandbox_signal_rules_isolate_the_host_parent` (`crates/sandbox/tests/seatbelt.rs:597`), not run here | One macOS version. |
+| Under the Seatbelt profile a process cannot open another pseudo-terminal by its device path, and cannot inject input into its controlling terminal | Probes 1 and 2 | One macOS version. The profile allows `file-ioctl` on `/dev/tty`, so the refusal of `TIOCSTI` comes from elsewhere and is not a stated guarantee. |
+| A command phase's child has pipes for stdio and no controlling terminal | Source only | Not observed in a run. |
+
+#### What is not proven
+
+1. Anything through omp's own launcher: its argument list, its hidden helper, the filter as installed. No live test attacks a host process.
+2. ARM64, on Linux.
+3. That the Seatbelt profile stops tracing and memory access. `ptrace` and `task_for_pid` fail without the sandbox as well, so probe 1 cannot tell the profile from the system. A root process or one with a debugging entitlement was not tried.
+4. That a path holds no descriptor it should not. The command phase is traced by reading; the pseudo-terminal descriptors of the shell tool, the verification route and the native phase's tools are not.
+5. Under Seatbelt, a path that holds a controlling terminal **can write to it** (probe 2). That fails I-4 for any dispatch that goes through `Runner::run` from a host with a terminal. Text written there can imitate a prompt.
+6. Under Seatbelt a process can read the process information of a host process (`proc_pidinfo`, probe 1), although the profile allows it only for the same sandbox. This is outside the text of I-8 and is recorded as an observation.
+7. `pidfd_open` is not in the filter's list. With the namespace it finds no host process (probe 3); a process descriptor that was inherited is a different case and was not tried.
+
+#### The missing capability
+
+`Capability` has no value for process isolation. Proposed: `proc.isolate` (`Capability::ProcIsolate`). A backend puts it into `enforced` only when all three hold: host processes cannot be named, or every trace, signal and memory call at a process outside the boundary is denied; the denial does not depend on the network mode; and the child inherits only the descriptors that the launch declares. I-4 needs its own value, for example `tty.detach`: no controlling terminal of the host and no terminal device reachable by path. The override profile then requires both, and the dispatch record of 10.4 shows them.
+
+#### Smallest slice that would close it: S3a (not authorized)
+
+The sandbox crate only; no ADW code.
+
+1. Add `proc.isolate` and `tty.detach` to `Capability` (`crates/sandbox/src/capability.rs`).
+2. Bubblewrap: add the hidden helper in every network mode. `FilterMode::Enabled` already compiles the deny list with no network rule (`landlock.rs:423-438`, `:521`), and Landlock uses it. Change the test at `tests/bubblewrap.rs:91`, which pins the opposite.
+3. The helper closes every descriptor above 2 that the launch did not declare, before it starts the program. Today nothing does (`bubblewrap.rs:124-126`).
+4. Bubblewrap then enforces both capabilities. Seatbelt claims neither until a live test passes and the `/dev/tty` rule is narrowed or the child is started in a new session.
+5. The live tests below, on a Linux runner with Bubblewrap for each architecture, and on macOS.
+
+#### Named negative tests
+
+- `bubblewrap_child_cannot_signal_a_host_process` (network `Disabled`, `Outbound`, `Enabled`)
+- `bubblewrap_child_cannot_trace_or_read_memory_of_a_host_process` (`ptrace`, `process_vm_readv`, `/proc/<pid>/mem`, `pidfd_open`)
+- `bubblewrap_filter_is_installed_in_every_network_mode`
+- `sandboxed_child_inherits_only_declared_descriptors` (a descriptor to a host `/proc/<pid>`, a process descriptor, a pseudo-terminal master, the journal)
+- `seatbelt_child_cannot_signal_or_name_the_task_of_a_host_process`
+- `seatbelt_child_with_a_controlling_terminal_cannot_write_to_it` (fails today, by probe 2)
+- `adw_command_child_has_no_controlling_terminal_and_only_pipes`
+- `plan_without_proc_isolate_reports_unresolved`, `plan_without_tty_detach_reports_unresolved`
+- `producer_cannot_trace_signal_or_read_memory_of_a_host_process`: the test of the whole route, through `omp adw run`, per combination and per network mode.
+
+I-8 closes when S3a is built, these tests pass live on each combination that is to be proven, and the runs are recorded. Until then every combination is unproven and the gate of 10.5 fails on item 2.
 
 ### 5.2 Backends evaluated
 
 | Backend | State in the tree | Against the profile | ARM64 / AMD64 | Verdict |
 |---|---|---|---|---|
-| Linux, Bubblewrap | Built. Required for a normal child (`crates/sandbox/src/runner.rs:192-193`). | I-1 by read-only binds (`bubblewrap.rs:168-184`); `--unshare-all`, `--new-session` (`:123`). I-3 and I-4 not traced. Native verification accepts it (M15). | Both, each to be proven. Needs unprivileged user namespaces, which some distributions restrict (external, not re-verified). | **First.** No Docker or Podman. |
+| Linux, Bubblewrap | Built. Required for a normal child (`crates/sandbox/src/runner.rs:192-193`). | I-1 by read-only binds (`bubblewrap.rs:168-184`); `--unshare-all`, `--new-session` (`:123`). I-3: `IpcRestrict` is enforced only without a unix-socket grant and with the network not `Enabled` (`:106-111`), so an `Enabled` path is ineligible. I-4 and I-8: 5.1a. Native verification accepts it (M15). | Both, each to be proven. Needs unprivileged user namespaces, which some distributions restrict (external, not re-verified). | **First.** No Docker or Podman. |
 | Linux, Landlock | Built, not selected automatically. | Fails I-1: cannot subtract a write-deny path under a writable root (`landlock.rs:134-139`). | n/a | Never proven for this profile. |
 | Linux, gVisor | Built (`Capability::KernelIsolation`). | Not evaluated. | Not evaluated. | Later candidate. |
 | Docker forms | Built (`DockerEphemeral`, `DockerRunscEphemeral`). | Not evaluated. | n/a | Never counted (reading 5). |
@@ -300,7 +408,7 @@ An excluded path makes its run ineligible for an override. It changes nothing el
 - **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. The recommended deployment signs on a separate device. A TPM key is not an authenticator. An unsigned row is never honored.
 - **R4, the switch.** One operator-only switch, default off, which the owner accepted.
 
-This design is not ready for approval: I-8 is open (5.1a), and I-3 and I-4 are untraced. The council answers of Q21 to Q25 inside R1 and R3 are provisional.
+This design is not ready for approval: I-8 is open, and no path has a live proof of I-3, I-4 or I-8 through omp's own launcher (5.1a). The council answers of Q21 to Q25 inside R1 and R3 are provisional.
 
 The principal is the holder of an enrolled key, not the OS user. That keeps OV-2: executors act as the OS user, and none can act as the key holder.
 
@@ -427,7 +535,7 @@ Isolation contract:
 - `docker_backend_is_never_counted_as_proven`
 - `path_with_a_process_started_outside_the_boundary_is_not_contained` (`debug`, an MCP stdio server)
 - `sandboxed_child_cannot_inject_terminal_input`, `sandboxed_child_cannot_reach_the_owner_socket_or_the_user_bus`
-- `producer_cannot_trace_signal_or_read_memory_of_a_host_process` (I-8; per combination and per network mode)
+- `producer_cannot_trace_signal_or_read_memory_of_a_host_process` (I-8; per combination and per network mode), and the tests named in 5.1a
 - `unconfined_verification_phase_makes_the_run_ineligible`
 - `excluded_path_becomes_eligible_only_with_a_proven_record` (delegated, remote)
 - `guest_path_never_sees_the_data_directory` (with the guest slice)
@@ -472,7 +580,7 @@ Each needs its own owner go-ahead. Sizes are relative. This file authorizes none
 | S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small; in progress |
 | S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; in progress |
 | S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text | medium |
-| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8 (a capability, the filter in every network mode, inherited descriptors); each with its live negative test. | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
+| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only. | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
 | S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing. | not designed in detail | an owner decision (questions 1 to 3) | large |
 | S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. | not designed in detail | S4 | medium |
 | S6 | `omp adw approve`, `revoke`, `decline`; added to the protected touch. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment | medium |
@@ -498,12 +606,12 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 3. **Verification is not intent.** An operator can verify without reading.
 4. **Secure Enclave signatures carry no verification flag.** The host relies on the enrolment record for C-2.
 5. **Containment is unbuilt and untraced.** 26 files declare a `Host` tool; only `debug` and MCP stdio were checked. Python and QuickJS guests were not traced.
-6. **Terminal and host IPC** were not traced on the ADW route. Until S3 proves them, no combination is proven.
+6. **Terminal and host IPC.** Traced for the command phase and probed outside omp (5.1a). Not traced: the verification route, the native phase's tool roster, and every descriptor that the host holds. Under Seatbelt a path that holds a controlling terminal can write to it. Until S3 proves them through omp's own launcher, no combination is proven.
 7. **History and workspace poisoning.** The record covers one run. An earlier unconfined session, or a script left in the workspace, can act later.
 8. **Time of check.** The file-tool refusal and the write are separate steps (`crates/envd/src/exec_settings/sandbox.rs:726-728`).
 9. **Administrator rights without a password** defeat a root-owned anchor.
 10. **Reads.** Paths of the run can read journals, bundles and the approvals file.
-11. **I-8 is open** (5.1a): the syscall filter is absent when the network is enabled, inherited descriptors are untraced, and the Seatbelt reading is unverified.
+11. **I-8 is open** (5.1a): no capability records it, the syscall filter is absent when the network is enabled, an inherited descriptor passes through Bubblewrap, ARM64 was not run, and under Seatbelt the trace and memory routes could not be told apart from the system's own refusal.
 12. **A revocation is not instant.** Until the anchor is raised, an older registry restores the key (section 7).
 13. Not analysed: Windows; the relation of M8 to M2; the wire details of each authenticator backend; the guest image; remote attestation.
 
@@ -529,9 +637,9 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 4. **Does "no docker or podman" also exclude Apple `container`,** which consumes OCI images and which ADR 0070 names as the first V0 adapter? Recommendation: allow it as one adapter, never as a requirement.
 5. **How long may an approval live before it is used?** It can never outlive the retention of its halt (D6-G13 item 7), whose upper limit the owner also names. Recommendation: one answer for both: a short fixed upper limit that a setting can lower and cannot raise, and an approval limit no longer than it.
 6. **Does the S1 change to ordinary workflows (section 14) stand?** Recommendation: yes; it closes an exposure.
-7. **I-8: is it a requirement of the profile, and must the syscall filter be installed in every network mode for a path that is to be eligible?** Recommendation: yes to both. A proof by the process-id namespace alone would have to cover inherited descriptors, and nobody has traced them.
+7. **I-8: is it a requirement of the profile, and must the syscall filter be installed in every network mode for a path that is to be eligible?** Recommendation: yes to both. The probe of 5.1a shows that the process-id namespace alone stops access by process id, and that an inherited descriptor passes through it; the filter and a descriptor rule are the second barrier.
 8. **Is an administrator act for each revocation acceptable?** The council's majority says yes; the alternative is Zoom's single root-owned file, which needs an administrator for each enrolment too. Recommendation: the majority's rule.
-9. **The RF-10 answer and the approval of this design.** Recommendation: neither now. I-8 is open, I-3 and I-4 are untraced, and no combination is proven.
+9. **The RF-10 answer and the approval of this design.** Recommendation: neither now. I-8 is open and no combination is proven (5.1a).
 
 ## 17. Revisions
 
@@ -569,6 +677,8 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 | Q25, 2 to 1 | Recorded in 5.1. I-8 added as OPEN and blocking (5.1a), with what Bubblewrap and Seatbelt do today. |
 | ADR 0053 D6-G13 item 7 | Section 11 follows the ADR's retention rules; `expires_at` is bounded by `retain_until` (10.3, 10.5). |
 
+**Revision 4 to 5: the evidence on I-8.** Section 5.1a is rewritten with the source trace, the probes, the requirement text, the missing capability, slice S3a and the named tests. I-8 stays OPEN.
+
 ## 18. Tracks that produced nothing
 
 - No test was run and no build was made. No authenticator, scanner or virtual machine was tried.
@@ -577,7 +687,10 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 - ADR 0006 was read only at its decision; ADR 0039, 0070 and 0086 only at the cited lines; ADR 0045, 0052, 0075 and 0078 were not read.
 - One line of the owner's option notes was not read directly (section 2a).
 - Ready's note on Q21 was not found in the votes file; 6.4 answers the request as relayed.
-- Which of the two seccomp filter modes Bubblewrap installs, and descriptor inheritance on the ADW route, were not traced. No Apple reference for the Seatbelt profile language was found.
+- No Apple reference for the Seatbelt profile language was found.
+- The first Linux probe run gave no result for the signal tests: the shell of the runner recipe returned an empty process id for a background job. The second run started the target from `/bin/sh`.
+- On macOS the probe could not separate the profile from the system for `ptrace` and `task_for_pid`: both fail without the sandbox too.
+- The verification route's spawn was not found in `crates/envd/src/verification.rs` by a search for its stdio and session calls.
 
 ## 19. External references
 
@@ -599,4 +712,5 @@ Read as search results or as the cited file lines on 2026-12-27; none was read i
 - Linux kernel, Landlock: https://docs.kernel.org/userspace-api/landlock.html
 - Bubblewrap manual, `bwrap.xml`, `--unshare-all` ("Currently equivalent with: --unshare-user-try --unshare-ipc --unshare-pid --unshare-net --unshare-uts --unshare-cgroup-try"): https://github.com/containers/bubblewrap/blob/main/bwrap.xml
 - Linux kernel, Yama (`ptrace_scope`): https://docs.kernel.org/admin-guide/LSM/Yama.html
+- BuildBuddy invocations of the Linux probe (5.1a): https://app.buildbuddy.io/invocation/e57adc7b-8fb1-49e3-848a-2c8211c31512 (first run, target id empty) and https://app.buildbuddy.io/invocation/978799a0-31f6-490d-a030-0a3bc58cff54 (second run)
 - Not re-verified: Cargo's feature-unification rule for dev-dependencies under resolver 3; on-authenticator displays; FIDO2 library support for the hybrid transport; Virtualization.framework on Intel Macs; the macOS System keychain's authorization rule; TPM non-volatile index policies; unprivileged user-namespace limits on Linux distributions; whether a Touch ID dialog can be raised for a Secure Enclave key from an unsigned tool.
