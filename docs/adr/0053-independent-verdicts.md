@@ -1841,3 +1841,22 @@ On 2026-12-26 the owner answered a form with the seven points of this section th
 - **Option D design (write isolation):** not started. OV-9's isolation condition stays unmet.
 
 What this does and does not do: no rule text changes, OV-9 stays the gate and RF-10 option A holds. Nothing is built or authorized. The mechanism for keeping the evidence contents (Opus's halt-record rooting, Fable's named blobs, or rooting every judged settle) still has no majority and stays open.
+
+### Owner form answers of 2026-12-27 (override)
+
+On 2026-12-27 the owner answered a form with the three points still open and a question about the seven answers of 2026-12-26. "Change nothing" was preselected on every question, and every answer differs from it, so these are the owner's choices. The option texts were drafted by the agent; the quoted texts below are the owner's own.
+
+- **Evidence contents:** the halt record names the blobs, re-stored before the append. Owner: "Confirm the halt-record evidence retention approach, with durable content-addressed blobs protected against garbage collection during commit and recovery."
+- **Security-gate source (D5-G10):** Owner: "Use the effective verification policy as the authoritative source, with fail-closed enforcement." And: "Define the effective, versioned verification policy as the authoritative source of mandatory security gates. Missing, invalid, or ambiguously classified policies must fail closed. An explicitly valid policy declaring no mandatory security gates is distinguishable from an absent policy."
+- **Terminal-only rule:** confirmed. Owner: "Confirm terminal-only override eligibility, subject to all non-overridable security and reviewer restrictions."
+- **The seven answers of 2026-12-26:** "Some need another look." Owner: "Confirm the Review settle restriction, reviewer-floor exclusion, separate override file, and strict approvals-file validation." These four are now owner-confirmed.
+- **A run waiting for an override: REOPENED.** Owner: "Reconsider Halted with exit code 1. Represent AwaitingOverride as a distinct state or typed halt reason, and evaluate a dedicated CLI exit code." The 2026-12-26 answer (status `Halted`, exit 1) no longer stands as the owner's choice; no replacement is chosen.
+- **Option D (write isolation):** Owner: "Defer option D write isolation while RF-10 option A remains enforced, but require its resolution before enabling overrides that authorize writes or code release."
+
+**The drafter's readings (not the owner's words; the owner may correct them).**
+- "Missing ... policies must fail closed" is read as a rule about override eligibility (OV-1 item 4), the subject of the form. Read for every phase it would reject each phase that runs with no policy, which the owner was not asked.
+- The option D sentence is read as an added condition. It does not loosen RF-10: honoring still needs what "Owner decisions of 2026-12-24" requires, and OV-9 stays the gate. Whether any override authorizes neither writes nor code release is not stated here.
+
+**Gap between these answers and the code (checked 2026-12-27).** `CheckRequirement` (`crates/driver/src/verification/policy.rs:24-29`) holds only `id` and `required`, so no check is classified as a security check, and a policy is identified by a digest (`VerificationScope.policy`), not by a version number. "Ambiguously classified" and "declaring no mandatory security gates" need a classification or a declaration that does not exist. D5-G10, OV-1 item 4, the OV-6 and D6 text about the retained contents, and the waiting-run text are not rewritten by this section.
+
+What this does and does not do: nothing is built or authorized, RF-10 option A holds, and no approval is honored. A text pass, then a readiness review, must carry these answers into the rules.
