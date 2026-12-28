@@ -48,6 +48,7 @@ mod regex;
 pub mod results;
 mod shell;
 pub mod sourceinfo;
+mod stages;
 pub mod sys;
 pub mod tests;
 pub mod timing;

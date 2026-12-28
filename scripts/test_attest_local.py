@@ -1496,6 +1496,7 @@ MARKDOWN_READERS = {
     "crates/py/tests/it/dynamic_parent_projection_contract.rs": "loads the python source of an extension",
     "crates/sandbox/tests/bubblewrap.rs": "mounts its own binary; .agents is in a temporary directory",
     "crates/session/tests/anonymize.rs": "reads src/ of its crate; the .md names are samples",
+    "crates/shell-builtins/src/swap_table_tests.rs": "reads src/ of its crate; parent() is of temporary paths",
     "crates/shell/src/parser/snapshot_names.rs": "reads src/ of its crate",
     "crates/tools/tests/it/read.rs": "reads tests/fixtures of its crate; the .md names are tool arguments",
     "scripts/check-spec.rs": "finds the root, then reads Cargo.toml, .rs and .py files; docs/ is in comments",

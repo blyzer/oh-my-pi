@@ -35,7 +35,8 @@ static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
 
 /// The policy travels in the helper's arguments, so a command that may write
 /// the temporary directory finds no policy file there to widen the next launch.
-/// Skips on a kernel without the required Landlock version.
+/// Skips on a kernel without the required Landlock version, except in a run
+/// that sets `OMP_REQUIRE_LIVE_LANDLOCK`.
 #[cfg(target_os = "linux")]
 #[test]
 fn live_landlock_carries_its_policy_in_the_arguments_and_refuses_an_altered_one() {
@@ -46,6 +47,10 @@ fn live_landlock_carries_its_policy_in_the_arguments_and_refuses_an_altered_one(
 	};
 
 	if !omp_sandbox::backend_status(Backend::Landlock).is_available() {
+		assert!(
+			std::env::var_os("OMP_REQUIRE_LIVE_LANDLOCK").is_none(),
+			"OMP_REQUIRE_LIVE_LANDLOCK is set but Landlock is unavailable"
+		);
 		eprintln!("skipped: Landlock is unavailable");
 		return;
 	}
@@ -175,6 +180,25 @@ fn pathname_socket_allowance_fails_closed_without_exact_enforcement() {
 	assert!(matches!(error, omp_sandbox::SandboxError::EnforcementUnavailable {
 		backend:   Backend::Landlock,
 		authority: "Unix-domain socket path grants",
+	}));
+}
+
+/// Landlock has no private network to put a relay in, so a command could go
+/// around the proxy. Dropping the endpoint would hand it an open network.
+#[test]
+fn a_scoped_proxy_endpoint_is_refused_rather_than_ignored() {
+	let mut spec = SandboxSpec::new(executable());
+	spec.set_network(NetworkMode::Outbound);
+	spec
+		.set_proxy_endpoint(18443, Some(Path::new("/run/omp-test/broker.sock")))
+		.expect("proxy endpoint");
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let error = Runner::for_backend(Backend::Landlock)
+		.compile(&spec)
+		.expect_err("an endpoint that cannot be enforced must fail closed");
+	assert!(matches!(error, SandboxError::EnforcementUnavailable {
+		backend:   Backend::Landlock,
+		authority: "scoped proxy endpoint",
 	}));
 }
 

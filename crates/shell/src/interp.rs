@@ -5,7 +5,7 @@ use std::{
 	collections::VecDeque,
 	ffi::{OsStr, OsString},
 	fs,
-	future::Future,
+	future::{self, Future},
 	io,
 	io::Write,
 	iter,
@@ -13,6 +13,7 @@ use std::{
 	pin::Pin,
 	sync::Arc,
 	thread,
+	time::Duration,
 };
 
 use itertools::Itertools;
@@ -26,6 +27,7 @@ use crate::{
 	error, expansion, extendedtests, extensions, ioutils, jobs, openfiles,
 	openfiles::{OpenFile, OpenFileEntry, OpenFiles},
 	parser::ast::{self, CommandPrefixOrSuffixItem},
+	processes::CancelGrace,
 	results::{ExecutionExitCode, ExecutionResult, ExecutionSpawnResult, ExecutionWaitResult},
 	shell::Shell,
 	sys, timing,
@@ -90,7 +92,19 @@ pub trait SpawnObserver: Send + Sync {
 	/// Reports a freshly spawned external child. `pgid` is the child's process
 	/// group id when known (always its own pid under `NewProcessGroup`).
 	fn on_spawn(&self, pid: i32, pgid: Option<i32>);
+
+	/// How long a cancelled run leaves its children to a host that ends them
+	/// itself. Asked once the run is cancelled, so a host sets it before it
+	/// cancels. The shell kills what is left after that.
+	///
+	/// Zero, the default, kills at once. It is also the right answer as long as
+	/// the host has not cancelled the run: a builtin such as `timeout` cancels
+	/// its command in the same way, and nobody else signals those children.
+	fn cancel_grace(&self) -> Duration {
+		Duration::ZERO
+	}
 }
+
 /// File-operation admission consulted by in-process shell filesystem access.
 ///
 /// Implementations receive the complete requested operation so protected
@@ -259,6 +273,8 @@ pub struct ExecutionParameters {
 	pub detach_reparent:      bool,
 	/// Optional cancellation token shared with callers.
 	cancel_token:             Option<CancellationToken>,
+	/// What the host has to end the children of a run that it cancels.
+	cancel_grace:             CancelGrace,
 	/// Optional command-output marker hook.
 	command_output_marker:    Option<Arc<dyn ExternalCommandOutputMarker>>,
 	/// Whether command-output marking was disabled by shell syntax that can
@@ -285,6 +301,11 @@ impl ExecutionParameters {
 	/// Assigns a cancellation token for this execution.
 	pub fn set_cancel_token(&mut self, token: CancellationToken) {
 		self.cancel_token = Some(token);
+		self.cancel_grace = CancelGrace::new(self.spawn_observer.clone());
+	}
+
+	pub(crate) const fn cancel_grace(&self) -> &CancelGrace {
+		&self.cancel_grace
 	}
 
 	/// Returns the cancellation token, if present.
@@ -321,6 +342,7 @@ impl ExecutionParameters {
 
 	/// Assigns a spawn-observer hook for this execution.
 	pub fn set_spawn_observer(&mut self, observer: Arc<dyn SpawnObserver>) {
+		self.cancel_grace = CancelGrace::new(Some(observer.clone()));
 		self.spawn_observer = Some(observer);
 	}
 
@@ -1008,7 +1030,10 @@ async fn spawn_pipeline_processes(
 	}
 
 	for (current_pipeline_index, command) in pipeline.seq.iter().enumerate() {
-		ensure_not_cancelled(params)?;
+		if let Err(error) = ensure_not_cancelled(params) {
+			leave_to_host(spawn_results, params).await;
+			return Err(error);
+		}
 		//
 		// We run a command directly in the current shell if either of the following is
 		// true:
@@ -1059,9 +1084,32 @@ async fn spawn_pipeline_processes(
 			}
 		};
 
-		let spawn_result = command
+		let spawned = command
 			.execute_in_pipeline(pipeline_context, cmd_params)
-			.await?;
+			.await;
+		let spawn_result = match spawned {
+			Ok(ExecutionSpawnResult::Completed(result)) if !run_in_current_shell => {
+				// What an error does to the control flow ends with the subshell.
+				ExecutionResult::from(result.exit_code).into()
+			},
+			Err(error)
+				if pipeline_len > 1 && !matches!(error.kind(), error::ErrorKind::Interrupted) =>
+			{
+				// The stage failed before it started, for example in an expansion. The
+				// others still run, and are waited for, whatever becomes of the error.
+				let result = if run_in_current_shell {
+					Err(error)
+				} else {
+					commands::contain_stage_error(Err(error), shell, &mut params.stderr(shell))
+				};
+				ExecutionSpawnResult::StartedTask(tokio::spawn(future::ready(result)))
+			},
+			Err(error) => {
+				leave_to_host(spawn_results, params).await;
+				return Err(error);
+			},
+			Ok(spawned) => spawned,
+		};
 
 		// Update the process group ID if something was spawned.
 		if let ExecutionSpawnResult::StartedProcess(child) = &spawn_result {
@@ -1074,6 +1122,22 @@ async fn spawn_pipeline_processes(
 	}
 
 	Ok(spawn_results)
+}
+
+/// Waits for the children of a cancelled pipeline until the host has ended them
+/// or its grace is over. Without a grace they are dropped, which kills them.
+async fn leave_to_host(
+	children: impl IntoIterator<Item = ExecutionSpawnResult>,
+	params: &ExecutionParameters,
+) {
+	if params.cancel_grace.deadline().is_some() {
+		futures::future::join_all(
+			children
+				.into_iter()
+				.map(|child| child.wait_with_grace(params.cancel_token(), &params.cancel_grace)),
+		)
+		.await;
+	}
 }
 
 async fn wait_for_pipeline_processes_and_update_status(
@@ -1092,15 +1156,23 @@ async fn wait_for_pipeline_processes_and_update_status(
 	shell.last_pipeline_statuses_mut().clear();
 
 	while let Some(child) = process_spawn_results.pop_front() {
-		ensure_not_cancelled(params)?;
+		if let Err(error) = ensure_not_cancelled(params) {
+			leave_to_host(iter::once(child).chain(process_spawn_results), params).await;
+			return Err(error);
+		}
 		let waited = if !stopped_children.is_empty() {
 			child.poll(params.cancel_token()).await
 		} else {
-			child.wait_with_cancel(params.cancel_token()).await
+			child
+				.wait_with_grace(params.cancel_token(), &params.cancel_grace)
+				.await
 		};
 		let wait_result = match waited {
 			Ok(wait_result) => wait_result,
-			Err(error) if matches!(error.kind(), error::ErrorKind::Interrupted) => return Err(error),
+			Err(error) if matches!(error.kind(), error::ErrorKind::Interrupted) => {
+				leave_to_host(process_spawn_results, params).await;
+				return Err(error);
+			},
 			// An error that ends the command does so once every stage has ended.
 			Err(error) => {
 				let exit_code = ExecutionExitCode::from(&error);
@@ -1193,7 +1265,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 						let compound = compound.clone();
 						let redirects = redirects.clone();
 						let mut params = params;
-						Ok(commands::spawn_stage(async move {
+						Ok(commands::spawn_stage(shell.stage_limits.clone(), async move {
 							let result = async {
 								if let Some(redirects) = &redirects {
 									for redirect in &redirects.0 {
@@ -1364,6 +1436,7 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 
 		let body = coproc.body.clone();
 		let cancel_token = child_params.cancel_token();
+		let cancel_grace = child_params.cancel_grace.clone();
 		let join_handle = tokio::spawn(async move {
 			let pipeline_context = PipelineExecutionContext {
 				shell:            commands::ShellForCommand::ParentShell(&mut child_shell),
@@ -1373,7 +1446,10 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 			let spawn_result = body
 				.execute_in_pipeline(pipeline_context, child_params)
 				.await?;
-			match spawn_result.wait_with_cancel(cancel_token).await? {
+			match spawn_result
+				.wait_with_grace(cancel_token, &cancel_grace)
+				.await?
+			{
 				ExecutionWaitResult::Completed(result) => Ok(result),
 				ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
 			}

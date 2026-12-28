@@ -629,7 +629,7 @@ fn fill_dir(
 	if opts.verbose {
 		announce(host, entry);
 	}
-	let names = list_dir(entry.path)
+	let names = list_dir(host, entry.path)
 		.map_err(|error| CpFault::ReadDir { quoted: quoted(entry.source), source: error })?;
 	for name in names {
 		if host.is_cancelled() {
@@ -651,10 +651,8 @@ fn fill_dir(
 
 /// The names in the source directory `path`, sorted so the copy and its
 /// messages come in a stable order.
-fn list_dir(path: &Path) -> io::Result<Vec<OsString>> {
-	let mut names = fs::read_dir(path)?
-		.map(|entry| entry.map(|entry| entry.file_name()))
-		.collect::<io::Result<Vec<_>>>()?;
+fn list_dir(host: &Host, path: &Path) -> io::Result<Vec<OsString>> {
+	let mut names = host.list_dir(path)?;
 	names.sort();
 	Ok(names)
 }
@@ -665,13 +663,10 @@ fn narrow_owner_bits(site: &WriteSite, source_mode: u32) -> io::Result<()> {
 	if source_mode & 0o700 == 0o700 {
 		return Ok(());
 	}
-	let stat = site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow)?;
-	if !is_kind(&stat, libc::S_IFDIR) {
-		return Ok(());
-	}
-	site
+	let dir = site
 		.dir
-		.chmod_at(&site.name, u32::from(stat.st_mode) & source_mode & 0o777)
+		.open_subdir(&site.name, SymlinkBehavior::NoFollow)?;
+	dir.set_mode(u32::from(dir.stat()?.st_mode) & source_mode & 0o777)
 }
 
 /// Copies the child `entry` of a directory being copied to `name` in
@@ -766,7 +761,8 @@ fn copy_link(
 	admit_read(host, entry.path).map_err(|error| open_fault(entry.source, error))?;
 	let link = fs::symlink_metadata(entry.path)
 		.map_err(|error| CpFault::Stat { quoted: quoted(entry.source), source: error })?;
-	let target = fs::read_link(entry.path)
+	let target = host
+		.read_link(entry.path)
 		.map_err(|error| CpFault::ReadLink { quoted: quoted(entry.source), source: error })?;
 	let existing = match site.dir.stat_at(&site.name, SymlinkBehavior::NoFollow) {
 		Ok(stat) => Some(stat),

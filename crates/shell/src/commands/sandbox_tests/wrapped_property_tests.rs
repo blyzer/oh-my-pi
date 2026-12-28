@@ -3,9 +3,9 @@
 //!
 //! Each case is a small script from the grammar below. It runs twice, each time
 //! in a fresh copy of the same directory: once plainly, and once behind the
-//! launcher of [`EnvWrapper`], where the shell seals descriptors and, on Linux,
-//! replaces a file opened for reading by a copy. The run without a launcher
-//! says what is right.
+//! launcher, where the shell seals descriptors and, on Linux, replaces a file
+//! opened for reading by a copy. The run without a launcher says what is right.
+//! One test has a launcher that only wraps, the other a sandbox of the system.
 //!
 //! The comparison ignores nothing but the path of the temporary directory. What
 //! differs on purpose, or is not the same in two runs of one script, is left
@@ -30,13 +30,13 @@
 //!   instead of reading, and a copy can have another block size.
 //! - Background jobs and process substitution: the shell does not wait for
 //!   them, so what they leave of a shared file is a matter of timing.
-//! - `$(read …)` in a later stage of a pipeline. This one is a defect, with a
-//!   launcher and without: the builtin blocks a worker of the runtime while it
-//!   waits for the stage before it, and the script can hang.
 
 use std::{
+	borrow::Cow,
 	collections::BTreeMap,
-	env, fs,
+	env,
+	ffi::{OsStr, OsString},
+	fs,
 	io::{Read as _, Seek as _, Write as _},
 	path::Path,
 	sync::{
@@ -54,12 +54,18 @@ use proptest::{
 };
 
 use super::EnvWrapper;
-use crate::{Shell, SourceInfo, SpawnObserver, builtins, openfiles, openfiles::OpenFiles};
+use crate::{
+	Shell, SourceInfo, SpawnObserver, SpawnWrapper, builtins, openfiles, openfiles::OpenFiles,
+};
 
 /// Cases of a run that does not set `PROPTEST_CASES`.
 const DEFAULT_CASES: u32 = 64;
+/// The same behind a real sandbox.
+const SANDBOX_CASES: u32 = 24;
 /// Every script ends by construction, so one that takes this long hangs.
 const TIME_LIMIT: Duration = Duration::from_secs(20);
+/// The same behind a real sandbox, where each program starts slowly.
+const SANDBOX_TIME_LIMIT: Duration = Duration::from_secs(60);
 /// nextest stops a test after four minutes; a failure must be reported before.
 const SHRINK_TIME_MS: u32 = 90_000;
 /// One byte more than the shell copies into memory (`COPY_LIMIT`).
@@ -148,6 +154,9 @@ const FILTERS: &[&str] = &[
 	"while read -r b; do echo \"piped [$b]\"; done",
 	"while read -r b; do /bin/echo piped; done",
 	"/bin/sh -c 'read -r l; printf \"sh [%s]\\n\" \"$l\"; exec /bin/cat'",
+	"echo \"got $(read -r b; echo \"[$b]\"; /bin/cat)\"",
+	"{ s=$(read -r b; echo \"[$b]\"); echo \"got $s\"; /bin/cat; }",
+	"while s=$(read -r b && echo \"[$b]\"); do echo \"got $s\"; done",
 ];
 
 /// Commands that do not read.
@@ -727,9 +736,93 @@ impl SpawnObserver for Started {
 	}
 }
 
+/// What stands in front of each program that a run starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launcher {
+	/// Nothing.
+	None,
+	/// `/usr/bin/env`, which only wraps.
+	Env,
+	/// A sandbox of the system with the fixed policy of [`Launched::sandbox`].
+	Sandbox,
+}
+
+impl Launcher {
+	/// Every script ends by construction, so one that takes longer hangs.
+	const fn time_limit(self) -> Duration {
+		match self {
+			Self::None | Self::Env => TIME_LIMIT,
+			Self::Sandbox => SANDBOX_TIME_LIMIT,
+		}
+	}
+}
+
+/// Puts a launcher before each program and records what it starts.
+struct Launched {
+	program:   &'static str,
+	arguments: Vec<OsString>,
+	record:    EnvWrapper,
+}
+
+impl Launched {
+	fn by_env() -> Self {
+		Self { program: "/usr/bin/env", arguments: Vec::new(), record: EnvWrapper::default() }
+	}
+
+	/// Lets a program read the system, write in `dir` only, and use no network.
+	/// This crate does not depend on omp-sandbox, so this is not the policy that
+	/// omp runs commands under; the launchers are the same.
+	#[cfg(target_os = "linux")]
+	fn sandbox(dir: &Path) -> Self {
+		let mut arguments: Vec<OsString> =
+			["--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev"]
+				.into_iter()
+				.chain(["--proc", "/proc", "--bind"])
+				.map(OsString::from)
+				.collect();
+		arguments.extend([dir.into(), dir.into(), "--".into()]);
+		Self { program: "/usr/bin/bwrap", arguments, record: EnvWrapper::default() }
+	}
+
+	/// As on Linux, with the sandbox of macOS.
+	#[cfg(not(target_os = "linux"))]
+	fn sandbox(dir: &Path) -> Self {
+		let policy = std::format!(
+			"(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \
+			 \"{}\") (literal \"/dev/null\"))",
+			dir.display()
+		);
+		Self {
+			program:   "/usr/bin/sandbox-exec",
+			arguments: vec!["-p".into(), policy.into()],
+			record:    EnvWrapper::default(),
+		}
+	}
+}
+
+impl SpawnWrapper for Launched {
+	fn launcher(&self) -> Option<(&OsStr, &[OsString])> {
+		Some((OsStr::new(self.program), &self.arguments))
+	}
+
+	fn env_allowed(&self, key: &str) -> bool {
+		self.record.env_allowed(key)
+	}
+
+	fn observe_launch<'p>(
+		&self,
+		program: &dyn Fn() -> Option<Cow<'p, Path>>,
+		args: &mut dyn Iterator<Item = &OsStr>,
+	) {
+		self.record.observe_launch(program, args);
+	}
+}
+
 /// Runs the case in a new directory, under a protected root shell as envd does.
-fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
+fn run(case: &Case, launcher: Launcher) -> crate::TestResult<Outcome> {
 	let dir = tempfile::tempdir()?;
+	// A sandbox compares real paths, and macOS has a link in this one.
+	let root = dir.path().canonicalize()?;
 	for (name, input) in ["in1", "in2"].into_iter().zip(&case.inputs) {
 		let mut file = fs::File::create(dir.path().join(name))?;
 		file.write_all(input.contents.as_bytes())?;
@@ -741,7 +834,11 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 	let mut stdout = tempfile::tempfile()?;
 	let mut stderr = tempfile::tempfile()?;
 	let started = Arc::new(Started::default());
-	let wrapper = Arc::new(EnvWrapper::default());
+	let wrapper = match launcher {
+		Launcher::None => None,
+		Launcher::Env => Some(Arc::new(Launched::by_env())),
+		Launcher::Sandbox => Some(Arc::new(Launched::sandbox(&root))),
+	};
 
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(2)
@@ -752,7 +849,7 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 			.builtins(builtins::default_builtins())
 			.build()
 			.await?;
-		shell.set_working_dir(dir.path())?;
+		shell.set_working_dir(&root)?;
 		// A script that does not parse would fail the same way in both runs.
 		shell.parse_string(case.script.as_str())?;
 		let mut params = shell.default_exec_params();
@@ -761,8 +858,8 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 		params.set_fd(OpenFiles::STDOUT_FD, stdout.try_clone()?.into());
 		params.set_fd(OpenFiles::STDERR_FD, stderr.try_clone()?.into());
 		params.set_spawn_observer(started.clone());
-		if wrapped {
-			params.set_spawn_wrapper(wrapper.clone());
+		if let Some(wrapper) = wrapper.clone() {
+			params.set_spawn_wrapper(wrapper);
 		}
 		let source = SourceInfo::from("(wrapped property test)");
 		let result = shell
@@ -774,7 +871,7 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 	let status = match result? {
 		Ok(result) => Ok(u8::from(result.exit_code)),
 		Err(error) => {
-			let message = without_directory(error.to_string().into_bytes(), dir.path());
+			let message = without_directory(error.to_string().into_bytes(), &root);
 			Err(String::from_utf8_lossy(&message).into_owned())
 		},
 	};
@@ -784,15 +881,15 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 		let mut contents = Vec::new();
 		stream.rewind()?;
 		stream.read_to_end(&mut contents)?;
-		files.insert(name.to_owned(), without_directory(contents, dir.path()));
+		files.insert(name.to_owned(), without_directory(contents, &root));
 	}
 	for entry in fs::read_dir(dir.path())? {
 		let entry = entry?;
-		let contents = without_directory(fs::read(entry.path())?, dir.path());
+		let contents = without_directory(fs::read(entry.path())?, &root);
 		files.insert(entry.file_name().to_string_lossy().into_owned(), contents);
 	}
 	let started = started.0.load(Ordering::Relaxed);
-	let launched = wrapper.observed.lock().len();
+	let launched = wrapper.map_or(0, |wrapper| wrapper.record.observed.lock().len());
 	Ok(Outcome { status, files, started, launched })
 }
 
@@ -824,13 +921,13 @@ fn excerpt(contents: &[u8], other: &[u8]) -> String {
 	)
 }
 
-fn check(case: &Case) -> Result<(), TestCaseError> {
-	let runs = [false, true].map(|wrapped| {
+fn check(case: &Case, launcher: Launcher) -> Result<(), TestCaseError> {
+	let runs = [Launcher::None, launcher].map(|launcher| {
 		let (sender, receiver) = mpsc::channel();
 		let case = case.clone();
 		// A thread of its own can be left behind when it hangs.
 		thread::spawn(move || {
-			let _ = sender.send(run(&case, wrapped).map_err(|error| error.to_string()));
+			let _ = sender.send(run(&case, launcher).map_err(|error| error.to_string()));
 		});
 		receiver
 	});
@@ -840,7 +937,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
 		.zip(["without a launcher", "behind a launcher"])
 	{
 		let outcome = receiver
-			.recv_timeout(TIME_LIMIT)
+			.recv_timeout(launcher.time_limit())
 			.map_err(|error| TestCaseError::fail(std::format!("the run {name} did not end: {error}")))?
 			.map_err(|error| TestCaseError::fail(std::format!("the run {name} failed: {error}")))?;
 		outcomes.push(outcome);
@@ -873,19 +970,17 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
 	Ok(())
 }
 
-/// A script leaves the same output, status and files behind a launcher as
-/// without one.
+/// Runs `cases` cases, unless `PROPTEST_CASES` says otherwise, of the property
+/// behind `launcher`. `name` is the test, for the command that replays it.
 ///
-/// A failure prints the smallest script found and the command that replays it,
-/// and adds the case to `proptest-regressions`, which is to be committed.
-/// `PROPTEST_CASES` sets the number of cases; for a run of more than four
-/// minutes use `cargo test`, since nextest stops the test then.
-#[test]
-fn wrapped_scripts_do_what_they_do_without_a_launcher() {
+/// A failure prints the smallest script found and that command, and adds the
+/// case to `proptest-regressions`, which is to be committed. For a run of more
+/// than four minutes use `cargo test`, since nextest stops the test then.
+fn scripts_do_the_same_behind(launcher: Launcher, cases: u32, name: &str) {
 	let mut config =
 		Config { source_file: Some(file!()), max_shrink_time: SHRINK_TIME_MS, ..Config::default() };
 	if env::var_os("PROPTEST_CASES").is_none() {
-		config.cases = DEFAULT_CASES;
+		config.cases = cases;
 	}
 	let seed = match config.rng_seed {
 		RngSeed::Fixed(seed) => seed,
@@ -894,7 +989,7 @@ fn wrapped_scripts_do_what_they_do_without_a_launcher() {
 	config.rng_seed = RngSeed::Fixed(seed);
 	let cases = config.cases;
 
-	let Err(error) = TestRunner::new(config).run(&case(), |case| check(&case)) else {
+	let Err(error) = TestRunner::new(config).run(&case(), |case| check(&case, launcher)) else {
 		return;
 	};
 	let module = module_path!()
@@ -902,7 +997,7 @@ fn wrapped_scripts_do_what_they_do_without_a_launcher() {
 		.map_or(module_path!(), |(_, module)| module);
 	let replay = std::format!(
 		"PROPTEST_RNG_SEED={seed} PROPTEST_CASES={cases} cargo test -p omp-shell --lib -- --exact \
-		 {module}::wrapped_scripts_do_what_they_do_without_a_launcher"
+		 {module}::{name}"
 	);
 	match error {
 		TestError::Fail(reason, case) => panic!(
@@ -912,4 +1007,85 @@ fn wrapped_scripts_do_what_they_do_without_a_launcher() {
 		),
 		TestError::Abort(reason) => panic!("no verdict: {reason}\nreplay with\n{replay}"),
 	}
+}
+
+/// A script leaves the same output, status and files behind a launcher as
+/// without one.
+#[test]
+fn wrapped_scripts_do_what_they_do_without_a_launcher() {
+	scripts_do_the_same_behind(
+		Launcher::Env,
+		DEFAULT_CASES,
+		"wrapped_scripts_do_what_they_do_without_a_launcher",
+	);
+}
+
+/// Whether the tests behind a real sandbox can run. On Linux they skip where
+/// Bubblewrap does not work, unless `OMP_REQUIRE_LIVE_BUBBLEWRAP` is set. The
+/// sandbox of macOS is always there.
+fn sandbox_available() -> bool {
+	let dir = tempfile::tempdir().expect("temporary directory");
+	let sandbox = Launched::sandbox(&dir.path().canonicalize().expect("real path"));
+	let probe = std::process::Command::new(sandbox.program)
+		.args(&sandbox.arguments)
+		.args(["/bin/sh", "-c", "exit 0"])
+		.output();
+	if probe.as_ref().is_ok_and(|output| output.status.success()) {
+		return true;
+	}
+	assert!(
+		cfg!(target_os = "linux") && env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+		"{} does not work: {probe:?}",
+		sandbox.program
+	);
+	eprintln!("skipped: {} does not work: {probe:?}", sandbox.program);
+	false
+}
+
+/// The same property behind a sandbox that the system enforces, Bubblewrap or
+/// the one of macOS. It has fewer cases, because every start takes longer.
+#[test]
+fn live_bubblewrap_scripts_do_what_they_do_without_a_sandbox() {
+	if sandbox_available() {
+		scripts_do_the_same_behind(
+			Launcher::Sandbox,
+			SANDBOX_CASES,
+			"live_bubblewrap_scripts_do_what_they_do_without_a_sandbox",
+		);
+	}
+}
+
+/// The sandbox of that property is a real one: it refuses a write next to the
+/// directory of the script and a connection to a listener of this test, both of
+/// which succeed without it.
+#[test]
+fn live_bubblewrap_sandbox_confines_the_programs_of_a_script() -> crate::TestResult<()> {
+	if !sandbox_available() {
+		return Ok(());
+	}
+	let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+	let port = listener.local_addr()?.port();
+	for (launcher, confined) in [(Launcher::None, false), (Launcher::Sandbox, true)] {
+		let outside = tempfile::tempdir()?;
+		let file = outside.path().join("file");
+		let script = std::format!(
+			"/bin/sh -c 'echo in >inside'; echo \"inside $?\"
+			/bin/sh -c 'echo out >{}' || echo no write
+			/bin/bash -c ': </dev/tcp/127.0.0.1/{port}' || echo no connection",
+			file.display()
+		);
+		let empty = || Input { contents: String::new(), size: None };
+		let outcome = run(&Case { script, inputs: [empty(), empty()] }, launcher)?;
+		let stdout = String::from_utf8_lossy(&outcome.files["stdout"]).into_owned();
+		let expected = if confined {
+			"inside 0\nno write\nno connection\n"
+		} else {
+			"inside 0\n"
+		};
+		let stderr = String::from_utf8_lossy(&outcome.files["stderr"]);
+		assert_eq!(stdout, expected, "{launcher:?}: {stderr}");
+		assert_eq!(outcome.files["inside"], b"in\n", "{launcher:?}");
+		assert_eq!(file.exists(), !confined, "{launcher:?}");
+	}
+	Ok(())
 }

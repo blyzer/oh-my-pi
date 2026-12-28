@@ -544,10 +544,12 @@ impl Volume {
 	/// [`Self::same`], or the one case in which a denial errs on the closed
 	/// side: where nothing exists yet, macOS and Windows match names that
 	/// differ only in case or normalization even on a volume that keeps them
-	/// apart, and take the dotless `i` for `i`.
+	/// apart, and take the dotless `i` for `i`. Linux does so in a directory
+	/// that folds case.
 	fn same_or_closed(&self, one: &OsStr, other: &OsStr) -> bool {
 		self.same(one, other)
-			|| (cfg!(any(target_os = "macos", windows)) && letters(one) == letters(other))
+			|| ((cfg!(any(target_os = "macos", windows)) || self.same("a".as_ref(), "A".as_ref()))
+				&& letters(one) == letters(other))
 	}
 }
 
@@ -1228,6 +1230,95 @@ fn the_oracle_agrees_with_the_kernel() {
 		}
 		Ok(())
 	});
+}
+
+/// Hard links. Every rule names a path, so two things hold for a denied file:
+///
+/// - By its own name it is refused for reading or writing, whichever the rule
+///   denies, however many names it has. `ln` and `cp -l` ask for both on their
+///   source, so no new name can be made from it.
+/// - Another name that exists already is judged by itself and admitted. That is
+///   the known gap `hard_link_tests` describes; it is only counted here, so
+///   that closing it fails this test and not a case by chance.
+///
+/// The oracle knows the file by device and inode and the rule by the names the
+/// volume takes for one.
+#[test]
+fn a_denied_file_gets_no_other_name() {
+	let name = "a_denied_file_gets_no_other_name";
+	let volume = Volume::new();
+	let reached = RefCell::new(FastHashMap::<&str, usize>::default());
+	let count =
+		|kind, seen: bool| *reached.borrow_mut().entry(kind).or_default() += usize::from(seen);
+	check(name, &(case(), vec((any::<Index>(), spelling()), 1..=4)), |(case, picks)| {
+		let world = World::build(&case);
+		let work = world.base.join(WORK);
+		// Where each rule leads, before a file is put in the way of another rule.
+		let end = |rule: &Rule| walk(&rule.path).expect("a rule that leads somewhere").path;
+		let rules = world
+			.read_rules
+			.iter()
+			.map(|rule| (end(rule), true))
+			.chain(world.write_rules.iter().map(|rule| (end(rule), false)))
+			.collect::<Vec<_>>();
+		let below = |path: &Path, end: &Path| {
+			let (path, end) = (split(path.as_os_str()), split(end.as_os_str()));
+			let (path, end) = (path.collect::<Vec<_>>(), end.collect::<Vec<_>>());
+			end.len() <= path.len()
+				&& end
+					.iter()
+					.zip(&path)
+					.all(|(one, other)| volume.same(one, other))
+		};
+		for (at, (pick, spelling)) in picks.iter().enumerate() {
+			let (end, reads) = pick.get(&rules);
+			let reads = *reads;
+			// A file at the denied location, or in it when that is a directory.
+			let file = if end.is_dir() {
+				end.join("held")
+			} else {
+				end.clone()
+			};
+			let parent = file.parent().expect("a directory");
+			if fs::create_dir_all(parent).is_err() || (!file.exists() && fs::write(&file, "").is_err())
+			{
+				continue;
+			}
+			let alias = work.join(format!("alias-{at}"));
+			fs::hard_link(&file, &alias).expect("another name, made from outside");
+			prop_assert_eq!(id(&file), id(&alias), "two names of one file");
+
+			let own = file
+				.file_name()
+				.and_then(OsStr::to_str)
+				.expect("a UTF-8 name");
+			let respelled = file.with_file_name(spelling.apply(own));
+			for file in [&file, &respelled] {
+				if !below(file, end) || id(file) != id(&alias) {
+					continue;
+				}
+				let admitted = if reads {
+					world.policy.check_read(file).is_ok()
+				} else {
+					world.policy.check_write(file).is_ok()
+				};
+				prop_assert!(!admitted, "a denied file is open to `ln`\n{}", world.describe(file));
+				count("a read-denied file with two names", reads);
+				count("a write-denied file with two names", !reads);
+			}
+			if rules.iter().all(|(end, _)| !below(&alias, end)) {
+				count("another name that is read", reads && world.policy.check_read(&alias).is_ok());
+				count(
+					"another name that is written",
+					!reads && world.policy.check_write(&alias).is_ok(),
+				);
+			}
+		}
+		Ok(())
+	});
+	let reached = reached.into_inner();
+	println!("{reached:#?}");
+	assert!(reached.values().all(|count| *count > 0), "never reached: {reached:?}");
 }
 
 /// The properties are not empty: the cases reach each kind of request that they

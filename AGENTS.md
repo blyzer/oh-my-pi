@@ -115,6 +115,8 @@ all recipes.
   a revocable key; `scripts/remote-verify.sh`, `docs/audits/remote-verification-trial.md`). Linux
   only: macOS-only proofs (P12, Seatbelt) stay local. Local development never depends on it; CI
   runs `just remote-heavy` there as the required check `Remote Linux verification (BuildBuddy)`.
+- Linux on an Apple silicon Mac: `just linux-vm <crate> [nextest filter]` runs a crate's tests on a
+  real ARM64 kernel in a VM (Apple's `container`), Landlock and Bubblewrap included.
 
 CI (`.github/workflows/ci.yml`): authoritative Cargo-only gate. Format,
 licences, runtime-symbol contracts and a second workspace lint on Linux;

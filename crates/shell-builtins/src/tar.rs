@@ -466,10 +466,8 @@ fn add(
 			host.error(member_fault(&shown, "Cannot open", source), 2);
 			return Ok(());
 		}
-		let mut names: Vec<OsString> = match fs::read_dir(path) {
-			Ok(entries) => entries
-				.filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-				.collect(),
+		let mut names = match host.list_dir(path) {
+			Ok(names) => names,
 			Err(source) => {
 				host.error(member_fault(&shown, "Cannot open", source), 2);
 				return Ok(());
@@ -482,7 +480,7 @@ fn add(
 	} else if file_type.is_file() {
 		header.set_entry_type(::tar::EntryType::Regular);
 		header.set_size(meta.len());
-		let file = match host.open_read(path) {
+		let file = match host.open_regular(path) {
 			Ok(file) => file,
 			Err(source) => {
 				host.error(member_fault(&shown, "Cannot open", source), 2);
@@ -491,7 +489,7 @@ fn add(
 		};
 		builder.append_data(&mut header, member, file)?;
 	} else if file_type.is_symlink() {
-		let target = match fs::read_link(path) {
+		let target = match host.read_link(path) {
 			Ok(target) => target,
 			Err(source) => {
 				host.error(member_fault(&shown, "Cannot readlink", source), 2);

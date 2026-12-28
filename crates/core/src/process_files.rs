@@ -41,6 +41,8 @@ pub fn open_file(resolved: &Path) -> io::Result<File> {
 	if names_process(resolved) {
 		return Err(refused().into());
 	}
+	#[cfg(all(test, target_os = "linux"))]
+	swap_tests::pause();
 	let file = File::open(resolved)?;
 	if is_process_file(&file) {
 		return Err(refused().into());
@@ -199,6 +201,10 @@ pub fn is_process_file(file: &File) -> bool {
 pub const fn is_process_file(_file: &File) -> bool {
 	false
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "process_files_swap_tests.rs"]
+mod swap_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

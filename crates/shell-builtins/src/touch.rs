@@ -614,7 +614,17 @@ fn touch_file(
 		host
 			.ensure_writable(path)
 			.map_err(|error| io_context(error, format!("cannot touch {}", filename.quote())))?;
-		if let Err(error) = host.open_output(path, PathAccess::Write) {
+		// Under a policy a name that was taken meanwhile is left as it is: opening
+		// it could wait on a FIFO.
+		let created = if host.path_policy().is_some() {
+			match host.open_output(path, PathAccess::CreateNew) {
+				Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+				result => result.map(drop),
+			}
+		} else {
+			host.open_output(path, PathAccess::Write).map(drop)
+		};
+		if let Err(error) = created {
 			// A trailing separator denotes a directory, but an open cannot
 			// create one.
 			let is_directory = path

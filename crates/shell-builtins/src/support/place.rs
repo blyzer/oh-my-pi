@@ -37,11 +37,13 @@ pub(crate) enum Place {
 impl Place {
 	/// Admits `path` for writing and reaches it. A refusal reads as that of
 	/// [`Host::ensure_writable`].
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn reach(host: &Host, path: impl AsRef<Path>) -> io::Result<Self> {
 		Self::reach_with(host.path_policy().map(|policy| &**policy), host.resolve(path))
 	}
 
 	/// [`Self::reach`] for an absolute `path`, without a [`Host`].
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn reach_with(policy: Option<&dyn PathPolicy>, path: PathBuf) -> io::Result<Self> {
 		let Some(policy) = policy else {
 			return Ok(Self::Named(path));
@@ -165,6 +167,15 @@ impl Place {
 		match self {
 			Self::Named(path) => std::os::unix::fs::symlink(target, path),
 			Self::Held(site) => site.dir.symlink_at(target, &site.name),
+		}
+	}
+
+	/// Reads what the symbolic link here holds.
+	#[cfg(unix)]
+	pub(crate) fn read_link(&self) -> io::Result<PathBuf> {
+		match self {
+			Self::Named(path) => fs::read_link(path),
+			Self::Held(site) => site.dir.read_link_at(&site.name),
 		}
 	}
 

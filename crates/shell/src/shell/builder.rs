@@ -14,6 +14,7 @@ use crate::{
 	parser::ParserImpl,
 	pathcache,
 	shell::KeyBindingsHelper,
+	stages::StageLimits,
 	traps,
 };
 
@@ -271,6 +272,7 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
 			history: None,
 			virtual_umask: 0o022,
 			virtual_resource_limits: Vec::new(),
+			stage_limits: StageLimits::for_session(),
 		}
 	}
 }

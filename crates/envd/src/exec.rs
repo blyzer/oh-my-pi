@@ -1,6 +1,7 @@
 //! Environment-daemon process and persistent shell-session host.
 
 use std::{
+	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	env,
 	ffi::{OsStr, OsString},
@@ -21,7 +22,11 @@ use std::{
 use bytes::{Buf as _, Bytes, BytesMut};
 use flume::Receiver;
 use futures::future::try_join_all;
-use nix::errno::Errno;
+use nix::{
+	errno::Errno,
+	sys::signal::{self, Signal},
+	unistd::Pid,
+};
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{ApprovalRoute, ApprovalScope, ApprovalSpec, TicketState};
 use omp_core::{Hash32, Str, sf};
@@ -46,8 +51,8 @@ use omp_proto::{
 	toolhost::v1::{HostFrame, Ping, WorkerFrame, host_frame, worker_frame},
 };
 use omp_shell::{
-	ExecutionParameters, PathAccess, ProcessScope, Shell, ShellValue, ShellVariable, SourceInfo,
-	SpawnObserver, SpawnWrapper,
+	ExecutionParameters, OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy, ProcessScope,
+	Shell, ShellValue, ShellVariable, SourceInfo, SpawnObserver, SpawnWrapper,
 	env::EnvironmentScope,
 	openfiles::{OpenFile, OpenFiles},
 	processes::{ProcessSignal, signal_process_group},
@@ -71,7 +76,9 @@ use super::{
 		find_marker, network_diag,
 	},
 	exec_sandbox,
-	exec_sandbox::{ApprovedPathScope, ExecSandbox, SandboxConsumer, SandboxDenialFact},
+	exec_sandbox::{
+		ApprovedPathScope, ExecSandbox, ExecSandboxAttempt, SandboxConsumer, SandboxDenialFact,
+	},
 	exec_settings::{ExecSandboxMode, NetworkConfinement, SandboxSettings, ShellSettings},
 	process_identity::ProcessIdentity,
 	process_log,
@@ -287,6 +294,8 @@ struct SessionHandle {
 	command_prefix:    Str,
 	sandbox:           Option<Arc<ExecSandbox>>,
 	process_scope:     Arc<SpawnBook>,
+	/// Ends the runs of this session when its last handle is dropped.
+	runs:              Arc<SessionRuns>,
 	/// The opt-in builtin set this session's shell was built with.
 	extra_builtins:    Arc<[Str]>,
 	sandbox_announced: Arc<AtomicBool>,
@@ -418,6 +427,7 @@ struct RunControl {
 	cancel_tx:        flume::Sender<CancelRequest>,
 	input:            Mutex<Option<InputSink>>,
 	spawns:           Arc<SpawnBook>,
+	end:              Arc<RunEnd>,
 	finished:         AtomicBool,
 	retained:         Mutex<Option<Weak<NamedProcess>>>,
 	events:           Weak<Receiver<ExecEvent>>,
@@ -441,6 +451,263 @@ struct SpawnBook {
 	groups:  Mutex<Vec<i32>>,
 	pids:    Mutex<Vec<i32>>,
 	session: Option<Arc<SpawnBook>>,
+}
+
+/// Where a run is in its life.
+#[derive(Clone, Copy, Debug)]
+enum RunPhase {
+	/// Its script runs.
+	Running,
+	/// Its script came to its end. Its `&` jobs may go on.
+	Settled,
+	/// It was cancelled, timed out, or its session is gone. Nothing of it may
+	/// act any more, and its programs get `grace` to clean up.
+	Ended { grace: Duration },
+}
+
+/// Ends a run for everything that acts for it.
+///
+/// A stage of a pipeline and a `&` job have a thread or a task of their own,
+/// so dropping the script does not stop them. They reach files and programs
+/// only through the run's parameters, which all ask this value: once the run
+/// has ended its token is cancelled, its [`RunPolicy`] and its [`RunWrapper`]
+/// refuse, and a program that starts all the same is killed as it is reported.
+struct RunEnd {
+	phase:  Mutex<RunPhase>,
+	token:  CancellationToken,
+	spawns: Arc<SpawnBook>,
+	/// Programs a builtin started itself, which have no process group of their
+	/// own: the process identifier and its start generation, which tells the
+	/// program from a later one that got the same identifier.
+	loose:  Mutex<Vec<(u32, u64)>>,
+}
+
+impl RunEnd {
+	fn new(spawns: Arc<SpawnBook>) -> Self {
+		Self {
+			phase: Mutex::new(RunPhase::Running),
+			token: CancellationToken::new(),
+			spawns,
+			loose: Mutex::new(Vec::new()),
+		}
+	}
+
+	fn ended(&self) -> bool {
+		matches!(*self.phase.lock(), RunPhase::Ended { .. })
+	}
+
+	/// Ends the run if its script still runs, and returns whether it did. The
+	/// jobs of a script that came to its end are left alone.
+	fn stop(&self, grace: Duration) -> bool {
+		{
+			let mut phase = self.phase.lock();
+			if !matches!(*phase, RunPhase::Running) {
+				return false;
+			}
+			*phase = RunPhase::Ended { grace };
+		}
+		self.token.cancel();
+		true
+	}
+
+	/// Records that the script came to its end.
+	fn settle(&self) {
+		let mut phase = self.phase.lock();
+		if matches!(*phase, RunPhase::Running) {
+			*phase = RunPhase::Settled;
+		}
+	}
+
+	/// Ends what a script left running, with the session that owns it.
+	fn close(&self) {
+		{
+			let mut phase = self.phase.lock();
+			if !matches!(*phase, RunPhase::Ended { .. }) {
+				*phase = RunPhase::Ended { grace: Duration::ZERO };
+			}
+		}
+		self.token.cancel();
+	}
+
+	fn signal(&self, signal: ProcessSignal) {
+		let _ = self.spawns.signal(signal);
+		let number = match signal {
+			ProcessSignal::Terminate => Signal::SIGTERM,
+			_ => Signal::SIGKILL,
+		};
+		for &(pid, start_generation) in self.loose.lock().iter() {
+			if ProcessIdentity::capture(pid)
+				.is_ok_and(|identity| identity.start_generation == start_generation)
+			{
+				let _ = signal::kill(Pid::from_raw(pid as i32), number);
+			}
+		}
+	}
+
+	/// Asks every program of an ended run to stop, and kills after `grace` what
+	/// is left.
+	async fn terminate(&self, grace: Duration) {
+		if self.spawns.groups.lock().is_empty() && self.loose.lock().is_empty() {
+			return;
+		}
+		self.signal(ProcessSignal::Terminate);
+		if !grace.is_zero() {
+			time::sleep(grace).await;
+		}
+		self.signal(ProcessSignal::Kill);
+	}
+}
+
+impl SpawnObserver for RunEnd {
+	fn on_spawn(&self, pid: i32, pgid: Option<i32>) {
+		self.spawns.on_spawn(pid, pgid);
+		if pgid.is_none()
+			&& let Ok(pid) = u32::try_from(pid)
+			&& let Ok(identity) = ProcessIdentity::capture(pid)
+		{
+			self.loose.lock().push((pid, identity.start_generation));
+		}
+		// Recorded first, so a run that ends now either finds the program in its
+		// books or is seen as ended here.
+		if self.ended() {
+			let _ = signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+		}
+	}
+
+	/// Zero until the run has ended: a builtin such as `timeout` cancels its own
+	/// command, whose programs nobody ends here.
+	fn cancel_grace(&self) -> Duration {
+		match *self.phase.lock() {
+			RunPhase::Ended { grace } => grace,
+			RunPhase::Running | RunPhase::Settled => Duration::ZERO,
+		}
+	}
+}
+
+/// The path policy of one attempt, for as long as its run lasts. An approval
+/// the attempt was given therefore ends when the run is ended.
+struct RunPolicy {
+	end:     Arc<RunEnd>,
+	attempt: Arc<ExecSandboxAttempt>,
+}
+
+impl RunPolicy {
+	/// Refuses `path` once the run has ended. This is no denial of the sandbox,
+	/// so the attempt records none.
+	fn admit(&self, path: &Path, access: PathAccess) -> Result<(), PathDenied> {
+		if self.end.ended() {
+			return Err(PathDenied { path: path.to_path_buf(), access });
+		}
+		Ok(())
+	}
+}
+
+impl PathPolicy for RunPolicy {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Read)?;
+		self.attempt.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Write)?;
+		self.attempt.check_write(path)
+	}
+
+	fn admits_write(&self, path: &Path) -> bool {
+		!self.end.ended() && self.attempt.admits_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError> {
+		self.admit(path, request.access)?;
+		self.attempt.open(path, request)
+	}
+}
+
+/// The spawn wrapper of one attempt, for as long as its run lasts. A run
+/// without a sandbox has one too, which changes nothing until the run ends.
+struct RunWrapper {
+	end:     Arc<RunEnd>,
+	attempt: Option<Arc<ExecSandboxAttempt>>,
+}
+
+impl SpawnWrapper for RunWrapper {
+	/// A wrapper cannot refuse a launch, so an ended run gets a launcher that
+	/// cannot be executed.
+	fn launcher(&self) -> Option<(&OsStr, &[OsString])> {
+		if self.end.ended() {
+			return Some((OsStr::new("/dev/null"), &[]));
+		}
+		self.attempt.as_ref()?.launcher()
+	}
+
+	fn env_allowed(&self, key: &str) -> bool {
+		self
+			.attempt
+			.as_ref()
+			.is_none_or(|attempt| attempt.env_allowed(key))
+	}
+
+	fn resolve_env(&self, environment: &mut Vec<(OsString, OsString)>) {
+		if let Some(attempt) = &self.attempt {
+			attempt.resolve_env(environment);
+		}
+	}
+
+	fn observe_launch<'p>(
+		&self,
+		program: &dyn Fn() -> Option<Cow<'p, Path>>,
+		args: &mut dyn Iterator<Item = &OsStr>,
+	) {
+		if let Some(attempt) = &self.attempt {
+			attempt.observe_launch(program, args);
+		}
+	}
+}
+
+/// Ends a run whose task is dropped before the run came to an end, as when the
+/// runtime shuts down.
+struct UnfinishedRun(Arc<RunControl>);
+
+impl Drop for UnfinishedRun {
+	fn drop(&mut self) {
+		if self.0.end.stop(Duration::ZERO) {
+			self.0.end.signal(ProcessSignal::Kill);
+		}
+	}
+}
+
+/// The runs of a session that may still act. They end with it.
+#[derive(Default)]
+struct SessionRuns(Mutex<Vec<(Weak<RunControl>, Arc<RunEnd>)>>);
+
+impl SessionRuns {
+	fn add(&self, control: &Arc<RunControl>) {
+		let mut runs = self.0.lock();
+		// Nobody else holds the end of a run that is over and left no job.
+		runs.retain(|(_, end)| Arc::strong_count(end) > 1);
+		runs.push((Arc::downgrade(control), control.end.clone()));
+	}
+}
+
+impl Drop for SessionRuns {
+	fn drop(&mut self) {
+		for (control, end) in self.0.get_mut().drain(..) {
+			let running = control
+				.upgrade()
+				.filter(|control| !control.finished.load(Ordering::Acquire));
+			match running {
+				Some(control)
+					if control
+						.retained
+						.lock()
+						.as_ref()
+						.and_then(Weak::upgrade)
+						.is_some() => {},
+				Some(control) => control.cancel(CANCEL_GRACE),
+				None => end.close(),
+			}
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -621,6 +888,7 @@ impl ExecHost {
 				Ok(None)
 			},
 			Err(source) => {
+				tracing::warn!(error = %omp_sandbox::ErrorChain(&source), "sandbox cannot start");
 				Err(ExecError::Sandbox { mode: settings.mode.into(), cause: Box::new(source) })
 			},
 		}
@@ -979,6 +1247,7 @@ impl ExecHost {
 				command_prefix,
 				sandbox,
 				process_scope,
+				runs: Arc::default(),
 				extra_builtins,
 				sandbox_announced: Arc::new(AtomicBool::new(false)),
 				network_announced: Arc::new(NetworkAnnouncements::default()),
@@ -1205,14 +1474,16 @@ impl ExecHost {
 			output_request,
 		)?));
 		let (cancel_tx, cancel_rx) = flume::bounded(1);
+		let spawns = Arc::new(SpawnBook {
+			groups:  Mutex::new(Vec::new()),
+			pids:    Mutex::new(Vec::new()),
+			session: Some(session.process_scope.clone()),
+		});
 		let control = Arc::new(RunControl {
 			cancel_tx,
 			input: Mutex::new(None),
-			spawns: Arc::new(SpawnBook {
-				groups:  Mutex::new(Vec::new()),
-				pids:    Mutex::new(Vec::new()),
-				session: Some(session.process_scope.clone()),
-			}),
+			end: Arc::new(RunEnd::new(spawns.clone())),
+			spawns,
 			finished: AtomicBool::new(false),
 			retained: Mutex::new(None),
 			events: Arc::downgrade(&events),
@@ -1241,6 +1512,7 @@ impl ExecHost {
 			approvals: issuer.approvals,
 			reflection: issuer.reflection,
 		};
+		session.runs.add(&control);
 		session
 			.tx
 			.send(command)
@@ -1617,14 +1889,16 @@ impl ExecHost {
 			},
 		};
 		let (cancel_tx, cancel_rx) = flume::bounded(1);
+		let spawns = Arc::new(SpawnBook {
+			groups:  Mutex::new(vec![pid as i32]),
+			pids:    Mutex::new(Vec::new()),
+			session: None,
+		});
 		let control = Arc::new(RunControl {
 			cancel_tx,
 			input: Mutex::new(None),
-			spawns: Arc::new(SpawnBook {
-				groups:  Mutex::new(vec![pid as i32]),
-				pids:    Mutex::new(Vec::new()),
-				session: None,
-			}),
+			end: Arc::new(RunEnd::new(spawns.clone())),
+			spawns,
 			finished: AtomicBool::new(false),
 			retained: Mutex::new(None),
 			events: Weak::new(),
@@ -1859,14 +2133,16 @@ impl ExecHost {
 				record.log_rotations,
 			)?;
 			let (cancel_tx, cancel_rx) = flume::bounded(1);
+			let spawns = Arc::new(SpawnBook {
+				groups:  Mutex::new(vec![record.identity.pid as i32]),
+				pids:    Mutex::new(Vec::new()),
+				session: None,
+			});
 			let control = Arc::new(RunControl {
 				cancel_tx,
 				input: Mutex::new(None),
-				spawns: Arc::new(SpawnBook {
-					groups:  Mutex::new(vec![record.identity.pid as i32]),
-					pids:    Mutex::new(Vec::new()),
-					session: None,
-				}),
+				end: Arc::new(RunEnd::new(spawns.clone())),
+				spawns,
 				finished: AtomicBool::new(false),
 				retained: Mutex::new(None),
 				events: Weak::new(),
@@ -2557,7 +2833,9 @@ impl Drop for ProcessReservation {
 impl RunControl {
 	fn cancel(&self, grace: Duration) {
 		self.cancel_requested.store(true, Ordering::Release);
+		// The request goes first: once the run stops, its waiter finds it.
 		let _ = self.cancel_tx.try_send(CancelRequest { grace });
+		self.end.stop(grace);
 	}
 
 	fn close_input(&self) {
@@ -2613,21 +2891,12 @@ impl SpawnBook {
 	}
 
 	fn signal(&self, signal: ProcessSignal) -> Result<(), io::Error> {
+		let mut result = Ok(());
+		// One group that cannot be signalled does not spare the others.
 		for pgid in self.groups.lock().iter().copied() {
-			signal_process_group(pgid, signal)?;
+			result = result.and(signal_process_group(pgid, signal));
 		}
-		Ok(())
-	}
-
-	async fn terminate(&self, grace: Duration) {
-		if self.groups.lock().is_empty() {
-			return;
-		}
-		let _ = self.signal(ProcessSignal::Terminate);
-		if !grace.is_zero() {
-			time::sleep(grace).await;
-		}
-		let _ = self.signal(ProcessSignal::Kill);
+		result
 	}
 }
 
@@ -2694,6 +2963,7 @@ async fn run_session_command(
 		},
 		Err(flume::TryRecvError::Empty) => {},
 	}
+	let _unfinished = UnfinishedRun(command.control.clone());
 	let cancel_rx = command.cancel_rx.clone();
 	let sandbox_active = command.sandbox.is_some();
 	let network = command.sandbox.as_deref().and_then(NetworkInForce::of);
@@ -2774,22 +3044,26 @@ async fn run_session_command(
 		.events
 		.send(ExecEvent::Started { exec_id: command.exec.clone() });
 	params.process_group_policy = omp_shell::ProcessGroupPolicy::NewProcessGroup;
-	params.set_spawn_observer(command.control.spawns.clone());
+	let end = &command.control.end;
+	params.set_cancel_token(end.token.clone());
+	params.set_spawn_observer(end.clone());
 	params.set_process_scope(command.control.spawns.clone());
 	params.set_protect_host_process(true);
 	if let Some(attempt) = attempt.as_ref() {
-		params.set_path_policy(attempt.clone());
-		params.set_spawn_wrapper(attempt.clone());
+		params
+			.set_path_policy(Arc::new(RunPolicy { end: end.clone(), attempt: attempt.clone() }));
 	}
+	params
+		.set_spawn_wrapper(Arc::new(RunWrapper { end: end.clone(), attempt: attempt.clone() }));
 	let source_info = SourceInfo::from("env/v1 exec");
+	let timeout = async {
+		match command.timeout {
+			Some(timeout) => time::sleep(timeout).await,
+			None => future::pending().await,
+		}
+	};
+	tokio::pin!(timeout);
 	let result = {
-		let timeout = async {
-			match command.timeout {
-				Some(timeout) => time::sleep(timeout).await,
-				None => future::pending().await,
-			}
-		};
-		tokio::pin!(timeout);
 		// Every `dyn` call of this attempt answers to the command's issuer.
 		let _issued = issuer.enter(CommandIssuer {
 			owner:      command.owner.clone(),
@@ -2811,16 +3085,29 @@ async fn run_session_command(
 			  },
 			  request = cancel_rx.recv_async() => {
 					 let request = request.unwrap_or(CancelRequest { grace: CANCEL_GRACE });
-					 command.control.spawns.terminate(request.grace).await;
+					 end.stop(request.grace);
+					 end.terminate(request.grace).await;
 					 (RunTerminal::Cancelled, None)
 			  },
 			  () = &mut timeout => {
-					 command.control.spawns.terminate(CANCEL_GRACE).await;
+					 end.stop(CANCEL_GRACE);
+					 end.terminate(CANCEL_GRACE).await;
 					 (RunTerminal::Timeout, None)
 			  },
 		}
 	};
-	let (result, shell_error) = result;
+	let (mut result, mut shell_error) =
+		if end.ended() && !matches!(result.0, RunTerminal::Cancelled | RunTerminal::Timeout) {
+			// The cancel stopped the script before the wait above saw the request,
+			// so its programs are still to be ended.
+			let request = cancel_rx
+				.try_recv()
+				.unwrap_or(CancelRequest { grace: CANCEL_GRACE });
+			end.terminate(request.grace).await;
+			(RunTerminal::Cancelled, None)
+		} else {
+			result
+		};
 	if let Some(error) = shell_error.as_ref()
 		&& sandbox_active
 	{
@@ -2832,8 +3119,29 @@ async fn run_session_command(
 	shell.release_run_files(&params);
 	drop(params);
 	command.control.close_input();
-	for reader in readers {
-		let _ = reader.await;
+	let drained = async {
+		for reader in readers {
+			let _ = reader.await;
+		}
+	};
+	tokio::pin!(drained);
+	// A `&` job that kept the output open holds the run here after its script,
+	// so the run can still be cancelled and time out.
+	loop {
+		let (grace, terminal) = tokio::select! {
+			() = &mut drained => break,
+			request = cancel_rx.recv_async() => {
+				(request.map_or(CANCEL_GRACE, |request| request.grace), RunTerminal::Cancelled)
+			},
+			() = &mut timeout, if !end.ended() => (CANCEL_GRACE, RunTerminal::Timeout),
+		};
+		end.stop(grace);
+		end.terminate(grace).await;
+		if result != RunTerminal::Timeout {
+			result = terminal;
+		}
+		// What the script met is no longer worth a question to the user.
+		shell_error = None;
 	}
 	let facts = attempt
 		.as_ref()
@@ -3018,6 +3326,7 @@ async fn finish_session_command(
 	{
 		result = RunTerminal::Cancelled;
 	}
+	command.control.end.settle();
 	command.control.finished.store(true, Ordering::Release);
 	let finished = command.output.lock().finish_with_projection();
 	let (spilled_output, projection) = match finished {
@@ -7530,6 +7839,9 @@ mod tests {
 		));
 	}
 }
+
+#[cfg(all(test, unix))]
+mod run_end_tests;
 
 #[cfg(test)]
 mod sandbox_setup_failure_tests {

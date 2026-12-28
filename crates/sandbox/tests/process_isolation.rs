@@ -445,6 +445,9 @@ print(child.wait(timeout=30))
 				&& host_forbids_tracing()
 			{
 				eprintln!("no control for {operation}: Yama forbids tracing on this host");
+			} else if operation == "process_vm_readv" && control == Err(libc::ENOSYS) {
+				// The sandboxed call below must still get the filter's `EPERM`.
+				eprintln!("no control for {operation}: this kernel is built without it");
 			} else {
 				assert_eq!(control, Ok(value.to_owned()), "{operation} without the sandbox");
 			}

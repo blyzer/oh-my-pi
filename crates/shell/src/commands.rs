@@ -8,14 +8,13 @@ use std::{
 	iter, ops,
 	path::{Path, PathBuf},
 	pin::Pin,
-	process,
-	sync::atomic::{AtomicUsize, Ordering},
-	thread,
+	process, thread,
 };
 
+use futures::{FutureExt as _, future::Either};
 use itertools::Itertools;
 use sys::commands::{CommandExt, CommandFdInjectionExt, CommandFgControlExt, CommandSessionExt};
-use tokio::{runtime, sync::oneshot};
+use tokio::{runtime, sync::oneshot, task};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -28,6 +27,7 @@ use crate::{
 	parser::ast,
 	pathsearch, processes,
 	results::{ExecutionSpawnResult, ExecutionWaitResult},
+	stages::{StageLimits, StageSlot},
 	sys::{self, async_pipe::AsyncPipeReader},
 	traps, variables,
 };
@@ -674,7 +674,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 		args: Vec<CommandArg>,
 	) -> ExecutionSpawnResult {
 		let last_arg = Self::take_last_arg(&args);
-		spawn_stage(async move {
+		spawn_stage(shell.stage_limits.clone(), async move {
 			let mut stderr = params.stderr(&shell);
 			let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
 			let result = execute_builtin_command(&builtin, cmd_context, args).await;
@@ -728,7 +728,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 				let command_name = self.command_name;
 				let args = self.args;
 				let cancel_token = params.cancel_token();
-				Ok(spawn_stage(async move {
+				let cancel_grace = params.cancel_grace().clone();
+				Ok(spawn_stage(shell.stage_limits.clone(), async move {
 					let mut stderr = params.stderr(&shell);
 					let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
 					let result = invoke_shell_function(func_registration, cmd_context, &args[1..]).await;
@@ -738,7 +739,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 					shell.update_last_arg_variable(last_arg);
 
 					let result = match result {
-						Ok(spawned) => spawned.wait_with_cancel(cancel_token).await,
+						Ok(spawned) => spawned.wait_with_grace(cancel_token, &cancel_grace).await,
 						Err(error) => Err(error),
 					};
 					let result = result.map(|waited| match waited {
@@ -946,6 +947,7 @@ pub(crate) fn execute_external_command(
 			}
 
 			let mut child_process = processes::ChildProcess::new(child, pid, actual_pgid);
+			child_process.set_cancel_grace(context.params.cancel_grace().clone());
 			if let Some((output, markers)) = marker_output.take() {
 				child_process.set_completion_marker(
 					output,
@@ -1020,53 +1022,49 @@ fn write_completion_marker(
 /// nested stages held them all, the inner ones and all other blocking work
 /// would wait for ever.
 ///
-/// When no thread can be started, the wait for the stage fails, and with it the
-/// command.
+/// When no thread can be started, or too many stages run (see
+/// [`crate::stages`]), the wait for the stage fails, and with it the command.
 pub(crate) fn spawn_stage(
+	limits: StageLimits,
 	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
 ) -> ExecutionSpawnResult {
-	let started = start_stage(stage, &RUNNING_STAGES, STAGE_LIMIT);
-	ExecutionSpawnResult::StartedTask(tokio::spawn(async move {
-		started?.await.map_err(|_| ErrorKind::StageLost)?
-	}))
+	ExecutionSpawnResult::StartedTask(spawn_on_own_thread(limits, stage))
 }
 
-/// The most stages that run at the same time in this process. The system's own
-/// limit on threads is no substitute: where a script reaches it, the runtime
-/// cannot start its threads either, and panics.
-const STAGE_LIMIT: usize = 1024;
-static RUNNING_STAGES: AtomicUsize = AtomicUsize::new(0);
-
-/// Counts a stage in `running` for as long as it lives.
-struct StageSlot(&'static AtomicUsize);
-
-impl StageSlot {
-	fn take(running: &'static AtomicUsize, limit: usize) -> Result<Self, ErrorKind> {
-		// Counted first, so that the slot gives the count back when it is refused.
-		let slot = Self(running);
-		if running.fetch_add(1, Ordering::Relaxed) < limit {
-			Ok(slot)
-		} else {
-			Err(ErrorKind::TooManyStages { limit })
-		}
-	}
+/// Does what [`spawn_stage`] describes, also for a command substitution, whose
+/// builtins block their thread in the same way.
+fn spawn_on_own_thread(
+	limits: StageLimits,
+	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
+) -> task::JoinHandle<Result<ExecutionResult, error::Error>> {
+	// Polled here once. So a stage that need not wait has started when this
+	// returns, even if the caller goes on to block the only worker, and one that
+	// must wait is in the queue before the later stages of its pipeline.
+	let mut slot = Box::pin(task::unconstrained(limits.take()));
+	let started = match slot.as_mut().now_or_never() {
+		Some(slot) => Either::Left(
+			slot
+				.map_err(Into::into)
+				.and_then(|slot| start_stage(stage, slot)),
+		),
+		None => Either::Right((slot, stage)),
+	};
+	tokio::spawn(async move {
+		let result = match started {
+			Either::Left(result) => result?,
+			Either::Right((slot, stage)) => start_stage(stage, slot.await?)?,
+		};
+		result.await.map_err(|_| ErrorKind::StageLost)?
+	})
 }
 
-impl Drop for StageSlot {
-	fn drop(&mut self) {
-		self.0.fetch_sub(1, Ordering::Relaxed);
-	}
-}
-
-/// Runs `stage` on a new thread, unless `limit` stages are `running`, and
-/// returns where its result arrives. The thread has the default stack size, as
-/// the workers of the runtime have.
+/// Runs `stage`, which holds `slot`, on a new thread, and returns where its
+/// result arrives. The thread has the default stack size, as the workers of the
+/// runtime have.
 fn start_stage(
 	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
-	running: &'static AtomicUsize,
-	limit: usize,
+	slot: StageSlot,
 ) -> Result<oneshot::Receiver<Result<ExecutionResult, error::Error>>, error::Error> {
-	let slot = StageSlot::take(running, limit)?;
 	let runtime = runtime::Handle::current();
 	let (sender, receiver) = oneshot::channel();
 	thread::Builder::new()
@@ -1228,7 +1226,10 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
 
 	let mut async_reader = AsyncPipeReader::new(reader)?;
 
-	let cmd_join_handle = tokio::spawn(run_substitution_command(subshell, params, s));
+	let cmd_join_handle = spawn_on_own_thread(
+		shell.stage_limits.clone(),
+		run_substitution_command(subshell, params, s),
+	);
 
 	let output_str = async_reader.read_to_string().await?;
 
@@ -1412,6 +1413,10 @@ fn launch_program<'n, SE: extensions::ShellExtensions>(
 #[cfg(test)]
 mod sandbox_tests {
 	#[cfg(unix)]
+	mod cancel_grace_tests;
+	#[cfg(unix)]
+	mod pipeline_stage_tests;
+	#[cfg(unix)]
 	mod wrapped_property_tests;
 
 	use std::{
@@ -1421,7 +1426,9 @@ mod sandbox_tests {
 	};
 
 	use super::*;
-	use crate::{OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy, SpawnWrapper};
+	use crate::{
+		OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy, SpawnWrapper, stages::StageSlots,
+	};
 
 	/// Each observed launch: its program, if the shell found one, and its
 	/// arguments.
@@ -2010,22 +2017,22 @@ mod sandbox_tests {
 	/// that ends makes room for the next.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn stages_above_the_limit_are_refused() -> crate::TestResult<()> {
-		static RUNNING: AtomicUsize = AtomicUsize::new(0);
+		let limits =
+			StageLimits::new(1, Arc::new(StageSlots::new(2)), std::time::Duration::from_millis(50));
 		let (release, held) = oneshot::channel::<()>();
 		let first = start_stage(
 			async {
 				let _ = held.await;
 				Ok(ExecutionResult::new(7))
 			},
-			&RUNNING,
-			1,
+			limits.clone().take().await?,
 		)?;
-		let refused = start_stage(async { Ok(ExecutionResult::success()) }, &RUNNING, 1);
+		let refused = limits.clone().take().await;
 		let message = refused.err().map(|error| error.to_string());
 		assert_eq!(message.as_deref(), Some("cannot start another pipeline stage: 1 are running"));
 		let _ = release.send(());
 		assert_eq!(u8::from(first.await??.exit_code), 7);
-		let next = start_stage(async { Ok(ExecutionResult::new(8)) }, &RUNNING, 1)?;
+		let next = start_stage(async { Ok(ExecutionResult::new(8)) }, limits.take().await?)?;
 		assert_eq!(u8::from(next.await??.exit_code), 8);
 		Ok(())
 	}

@@ -104,6 +104,15 @@ impl SpawnObserver for SpawnRecorder {
 			parent.on_spawn(pid, pgid);
 		}
 	}
+
+	/// The run's own grace, so that a program under `timeout` may end cleanly
+	/// too.
+	fn cancel_grace(&self) -> Duration {
+		self
+			.parent
+			.as_ref()
+			.map_or(Duration::ZERO, |parent| parent.cancel_grace())
+	}
 }
 
 impl SpawnRecorder {

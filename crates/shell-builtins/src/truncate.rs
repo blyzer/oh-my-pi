@@ -251,9 +251,12 @@ fn file_truncate(
 	host
 		.ensure_writable(filename)
 		.map_err(|error| fault(error))?;
-	// The policy's open always creates. That matters only when the file, which
-	// was there above, has gone since; the new one is as confined as the old.
-	let opened = if create || host.path_policy().is_some() {
+	// An open under a policy always creates. That matters only when the file,
+	// which was there above, has gone since; the new one is as confined as the
+	// old. It does not wait on a FIFO that took the name since the check above.
+	let opened = if host.path_policy().is_some() {
+		host.open_output_nonblocking(filename, PathAccess::Write)
+	} else if create {
 		host.open_output(filename, PathAccess::Write)
 	} else {
 		File::options().write(true).open(&resolved)

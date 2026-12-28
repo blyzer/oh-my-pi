@@ -38,6 +38,7 @@ pub mod debug_logs;
 pub mod diagnostics;
 pub mod dry_balance_cmd;
 pub mod endpoint;
+pub mod entry;
 pub mod exit_diagnostics;
 pub mod ext_cli;
 pub mod gallery_cmd;

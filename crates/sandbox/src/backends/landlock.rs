@@ -99,6 +99,15 @@ pub fn compile(
 			authority: "Unix-domain socket path grants",
 		});
 	}
+	// Without a private network a command could go around the proxy.
+	if spec.network == NetworkMode::Outbound
+		&& (spec.proxy_port.is_some() || spec.proxy_socket.is_some())
+	{
+		return Err(SandboxError::EnforcementUnavailable {
+			backend:   Backend::Landlock,
+			authority: "scoped proxy endpoint",
+		});
+	}
 	let mut unavailable = requested.difference(LANDLOCK_CAPABILITIES);
 	if spec.network == NetworkMode::Disabled && !spec.unix_sockets.is_empty() {
 		enforced = enforced.difference(CapabilitySet::one(Capability::NetDisable));
@@ -600,14 +609,17 @@ fn refuse_x32_calls(program: &mut seccompiler::BpfProgram) -> Result<(), Sandbox
 	Ok(())
 }
 
-/// Newer forms of `fchmodat`, `setxattr` and `removexattr`, which `libc` does
-/// not name on every architecture. Their numbers are the same on all of them.
+/// Newer forms of `fchmodat`, `setxattr` and `removexattr`, and the call that
+/// sets inode flags, which `libc` does not name on every architecture. Their
+/// numbers are the same on all of them.
 #[cfg(target_os = "linux")]
 const SYS_FCHMODAT2: i64 = 452;
 #[cfg(target_os = "linux")]
 const SYS_SETXATTRAT: i64 = 463;
 #[cfg(target_os = "linux")]
 const SYS_REMOVEXATTRAT: i64 = 466;
+#[cfg(target_os = "linux")]
+const SYS_FILE_SETATTR: i64 = 469;
 
 #[cfg(target_os = "linux")]
 fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
@@ -662,6 +674,7 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 		libc::SYS_lremovexattr,
 		libc::SYS_fremovexattr,
 		SYS_REMOVEXATTRAT,
+		SYS_FILE_SETATTR,
 		libc::SYS_bind,
 		libc::SYS_listen,
 		libc::SYS_socketpair,
@@ -1012,8 +1025,9 @@ fn install_relay_filter() -> Result<(), SandboxError> {
 
 #[cfg(target_os = "linux")]
 fn bring_loopback_up() -> io::Result<()> {
-	// Bubblewrap creates the private namespace before invoking this helper, but
-	// Linux leaves its loopback device down until its namespace owner enables it.
+	// Linux leaves the loopback device of a new namespace down until the owner of
+	// the namespace enables it. Bubblewrap does so itself and then drops the
+	// capability, so asking again for a device that is up would be refused.
 	// SAFETY: the fd and `ifreq` are initialized for the documented SIOC* ioctls.
 	let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
 	if fd < 0 {
@@ -1029,6 +1043,10 @@ fn bring_loopback_up() -> io::Result<()> {
 			return Err(io::Error::last_os_error());
 		}
 		// SAFETY: the preceding ioctl initialized this union member.
+		if unsafe { request.ifr_ifru.ifru_flags } & libc::IFF_UP as libc::c_short != 0 {
+			return Ok(());
+		}
+		// SAFETY: as above.
 		unsafe { request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short };
 		// SAFETY: SIOCSIFFLAGS consumes the initialized flags union member.
 		if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } != 0 {
@@ -1179,6 +1197,9 @@ impl Policy {
 
 #[cfg(all(test, target_os = "linux"))]
 mod filter_properties;
+
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_verdict_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

@@ -77,6 +77,10 @@ pub(crate) struct ApprovedPathScope {
 	scope:         PathBuf,
 	link:          Option<ApprovedLink>,
 	display_scope: PathBuf,
+	/// The missing path the approval is about, when `scope`, the nearest
+	/// existing directory, also holds denied locations that this path does not
+	/// lie in. Those stay denied: the prompt names none of them.
+	missing:       Option<PathBuf>,
 	identity:      PathIdentity,
 	/// A handle on the captured scope, held while the approval is pending so
 	/// its inode stays allocated: ext4 and tmpfs hand a removed directory's
@@ -116,6 +120,8 @@ impl ApprovedPathScope {
 		link: Option<ApprovedLink>,
 	) -> io::Result<Self> {
 		let scope = nearest_existing_scope(requested)?;
+		#[cfg(test)]
+		pause::at("anchor scope");
 		#[cfg(unix)]
 		{
 			// The identity is read from the held handle, so it describes exactly
@@ -125,11 +131,17 @@ impl ApprovedPathScope {
 				Some(anchor) => PathIdentity::of_handle(anchor)?,
 				None => PathIdentity::capture(&scope)?,
 			};
+			// Swapped before the anchor was opened, the path led elsewhere, and so
+			// would the approval.
+			if !leads_to_itself(&scope)? {
+				return Err(io::Error::other("the path changed while its approval was captured"));
+			}
 			Ok(Self {
 				access,
 				display_scope: scope.clone(),
 				scope,
 				link,
+				missing: None,
 				identity,
 				_anchor: anchor.map(Arc::new),
 			})
@@ -137,7 +149,7 @@ impl ApprovedPathScope {
 		#[cfg(not(unix))]
 		{
 			let identity = PathIdentity::capture(&scope)?;
-			Ok(Self { access, display_scope: scope.clone(), scope, link, identity })
+			Ok(Self { access, display_scope: scope.clone(), scope, link, missing: None, identity })
 		}
 	}
 
@@ -174,7 +186,10 @@ impl ApprovedPathScope {
 			},
 			None => true,
 		};
-		if leads_there && PathIdentity::capture(&self.scope)? == self.identity {
+		if leads_there
+			&& leads_to_itself(&self.scope)?
+			&& PathIdentity::capture(&self.scope)? == self.identity
+		{
 			Ok(())
 		} else {
 			Err(io::Error::other("approved path scope identity changed"))
@@ -1189,13 +1204,25 @@ impl FilePolicy {
 			{
 				return Err(io::Error::other("a denied location lies below the link or its target"));
 			}
+			#[cfg(test)]
+			pause::at("capture link");
 			return ApprovedPathScope::capture_link(ApprovedLink {
 				path: link,
 				target,
 				target_refused,
 			});
 		}
-		ApprovedPathScope::capture(path, access)
+		let mut approved = ApprovedPathScope::capture(path, access)?;
+		if access == ApprovedPathAccess::Write && approved.scope != path {
+			let path = resolve_write_path(path)?;
+			let holds_others = self.write_denied.iter().any(|root| {
+				*root != approved.scope
+					&& lies_within(root, &approved.scope)
+					&& !lies_within(&path, root)
+			});
+			approved.missing = holds_others.then_some(path);
+		}
+		Ok(approved)
 	}
 
 	/// Whether the physical `path` is approved, or lies under a writable root
@@ -1413,29 +1440,55 @@ fn system_link_targets(path: PathBuf) -> PathBuf {
 	path
 }
 
+/// Opens the physical directory `root` and follows no link, also not above it:
+/// a directory there can lie in another writable root, such as `/tmp`, and be
+/// swapped for a link after admission.
+#[cfg(unix)]
+fn open_root(root: &Path) -> io::Result<rustix::fd::OwnedFd> {
+	use rustix::fs::{Mode, OFlags};
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		// `O_PATH` needs no permission to list the directories above the root.
+		let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+		let mut directory = rustix::fs::open("/", flags, Mode::empty())?;
+		for component in root.components() {
+			if let Component::Normal(name) = component {
+				directory = rustix::fs::openat(&directory, name, flags, Mode::empty())?;
+			}
+		}
+		Ok(directory)
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	{
+		// The kernel refuses this flag together with `O_NOFOLLOW`, which it
+		// includes.
+		#[cfg(target_vendor = "apple")]
+		let no_link = OFlags::from_bits_retain(libc::O_NOFOLLOW_ANY.cast_unsigned());
+		#[cfg(not(target_vendor = "apple"))]
+		let no_link = OFlags::NOFOLLOW;
+		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | no_link;
+		Ok(rustix::fs::open(root, flags, Mode::empty())?)
+	}
+}
+
 #[cfg(unix)]
 fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Result<fs::File> {
 	use std::{
 		ffi::CString,
-		os::{fd::FromRawFd as _, unix::ffi::OsStrExt as _},
+		os::{
+			fd::{FromRawFd as _, IntoRawFd as _},
+			unix::ffi::OsStrExt as _,
+		},
 	};
 
 	let access = request.access;
 	let relative = path.strip_prefix(root).map_err(|_| {
 		io::Error::new(io::ErrorKind::PermissionDenied, "path escapes authorized root")
 	})?;
-	let root_name = CString::new(root.as_os_str().as_bytes())
-		.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root path"))?;
-	// SAFETY: the C string is NUL terminated and points to immutable memory.
-	let mut fd = unsafe {
-		libc::open(
-			root_name.as_ptr(),
-			libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-		)
-	};
-	if fd < 0 {
-		return Err(io::Error::last_os_error());
-	}
+	#[cfg(test)]
+	pause::at("open root");
+	let mut fd = open_root(root)?.into_raw_fd();
 	let components = relative.components().collect::<Vec<_>>();
 	for component in &components[..components.len().saturating_sub(1)] {
 		let Component::Normal(name) = component else {
@@ -1444,6 +1497,8 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 		};
 		let name = CString::new(name.as_bytes())
 			.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+		#[cfg(test)]
+		pause::at("open directory");
 		// SAFETY: `fd` is owned here and the component string is NUL terminated.
 		let next = unsafe {
 			libc::openat(
@@ -1471,6 +1526,8 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 		PathAccess::ReadWrite => libc::O_RDWR | libc::O_CREAT,
 		PathAccess::Write => libc::O_WRONLY | libc::O_CREAT,
 	};
+	#[cfg(test)]
+	pause::at("open file");
 	// SAFETY: `fd` is owned here and the final component string is NUL terminated.
 	let opened = unsafe {
 		libc::openat(
@@ -1537,6 +1594,8 @@ fn policy_parts_with_approved_scope(
 				source,
 			})?;
 	}
+	#[cfg(test)]
+	pause::at("grant scope");
 	let mut spec = SandboxSpec::new(OsString::new());
 	spec
 		.set_write(write)
@@ -1653,6 +1712,19 @@ fn policy_parts_with_approved_scope(
 		record_read_deny(&mut spec, &mut read_denied, path)?;
 	}
 
+	// The approval of a missing path makes its scope one more writable root and
+	// lifts only the denials the path lies in. An override would lift all others
+	// below the scope with them.
+	let missing = approved_scope
+		.filter(|_| settings.mode == ExecSandboxMode::WorkspaceWrite)
+		.and_then(|scope| Some((scope.scope.as_path(), scope.missing.as_deref()?)));
+	let lifted = |location: &Path| {
+		missing.is_some_and(|(_, path)| {
+			lies_within(path, location)
+				|| resolve_write_path(location).is_ok_and(|location| lies_within(path, &location))
+		})
+	};
+
 	let mut writable = Vec::new();
 	let mut denied = Vec::new();
 	if settings.mode == ExecSandboxMode::WorkspaceWrite {
@@ -1683,6 +1755,12 @@ fn policy_parts_with_approved_scope(
 			push_unique(&mut writable, canonical_root.clone());
 			roots.push((root, canonical_root, protect_carve_outs));
 		}
+		if let Some((scope, _)) = missing
+			&& !writable.iter().any(|root| scope.starts_with(root))
+		{
+			spec.allow_write(scope)?;
+			push_unique(&mut writable, scope.to_path_buf());
+		}
 		// Every root is now known before a carve-out is classified. A gitdir
 		// target under a later root therefore remains protected.
 		for (logical_root, canonical_root, protect_carve_outs) in roots {
@@ -1694,7 +1772,9 @@ fn policy_parts_with_approved_scope(
 					carve_out_paths(&logical_root, &canonical_root, name).map_err(|source| {
 						SandboxError::Canonicalize { path: logical_root.join(name), source }
 					})? {
-					record_write_deny(&mut spec, &writable, &mut denied, write, carve_out)?;
+					if !lifted(&carve_out) {
+						record_write_deny(&mut spec, &writable, &mut denied, write, carve_out)?;
+					}
 				}
 			}
 		}
@@ -1740,6 +1820,9 @@ fn policy_parts_with_approved_scope(
 		let absolute = std::path::absolute(path.as_str()).map_err(|source| {
 			SandboxError::Canonicalize { path: PathBuf::from(path.as_str()), source }
 		})?;
+		if lifted(&absolute) {
+			continue;
+		}
 		let literal = normalize_absolute(&absolute).map_err(|source| SandboxError::Canonicalize {
 			path: PathBuf::from(path.as_str()),
 			source,
@@ -1755,6 +1838,7 @@ fn policy_parts_with_approved_scope(
 		.map(|scope| scope.scope.clone());
 	let write_amendment = approved_scope
 		.filter(|scope| scope.access == ApprovedPathAccess::Write)
+		.filter(|_| missing.is_none())
 		.and_then(ApprovedPathScope::tree)
 		.map(Path::to_path_buf);
 	let write_entries = approved_scope
@@ -1774,6 +1858,16 @@ fn policy_parts_with_approved_scope(
 		if fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()) {
 			spec.allow_write_override(path)?;
 		}
+	}
+	// The spec resolved the approved paths once more, so a link swapped in since
+	// the first check would be granted where it leads.
+	if let Some(scope) = approved_scope {
+		scope
+			.verify()
+			.map_err(|source| SandboxError::Canonicalize {
+				path: scope.display_scope.clone(),
+				source,
+			})?;
 	}
 
 	let roots_label = if writable.is_empty() {
@@ -1830,6 +1924,11 @@ fn policy_parts_with_approved_scope(
 			snapshot.freeze()
 		},
 	})
+}
+
+/// Whether no entry on the physical `path` is a link now.
+fn leads_to_itself(path: &Path) -> io::Result<bool> {
+	Ok(resolve_write_path(path)? == path)
 }
 
 fn nearest_existing_scope(path: &Path) -> io::Result<PathBuf> {
@@ -2239,8 +2338,16 @@ pub(crate) fn homebrew_shaped_prefix(root: &Path) -> PathBuf {
 	prefix
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod hard_link_tests;
 #[cfg(all(test, unix))]
 mod path_property_tests;
+#[cfg(all(test, unix))]
+mod path_swap_tests;
+#[cfg(test)]
+mod pause;
+#[cfg(all(test, target_os = "linux"))]
+mod scoped_network_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3572,7 +3679,7 @@ mod tests {
 	/// Whether live Bubblewrap tests can run here; its absence fails a run that
 	/// sets `OMP_REQUIRE_LIVE_BUBBLEWRAP`.
 	#[cfg(target_os = "linux")]
-	fn live_bubblewrap_available() -> bool {
+	pub(super) fn live_bubblewrap_available() -> bool {
 		let available = omp_sandbox::backend_status(omp_sandbox::Backend::Bubblewrap).is_available();
 		assert!(
 			available || std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
@@ -3583,8 +3690,8 @@ mod tests {
 
 	/// Runs `script` in a fresh shell session of `host` and returns its outcome
 	/// and output.
-	#[cfg(target_os = "linux")]
-	async fn run_in_session(
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) async fn run_in_session(
 		host: &crate::exec::ExecHost,
 		workspace: &Path,
 		script: &str,
@@ -4871,6 +4978,106 @@ mod tests {
 		fs::remove_dir(&scope).expect("remove scope");
 		fs::create_dir(&scope).expect("replace scope");
 		assert!(frozen.verify().is_err());
+	}
+
+	/// A missing path is approved through the nearest directory that exists.
+	/// When that is the workspace, the approval of `.omp/x` is about `.omp`,
+	/// and says nothing of `.git`, which stays protected.
+	#[cfg(unix)]
+	#[test]
+	fn approving_a_missing_path_lifts_no_other_protection() {
+		let root = tempfile::tempdir().expect("root");
+		let base = fs::canonicalize(root.path()).expect("canonical root");
+		let ws = base.join("ws");
+		fs::create_dir_all(ws.join(".git/hooks")).expect("carve-out");
+		fs::create_dir(ws.join("locked")).expect("write-denied directory");
+		let settings = SandboxSettings {
+			exclude_tmpdir: true,
+			exclude_slash_tmp: true,
+			write_deny: vec![Str::from(ws.join("locked").to_str().expect("a UTF-8 path"))],
+			..workspace_settings()
+		};
+		let kept = [ws.join(".git/hooks/x"), ws.join(".agents/x"), ws.join("locked/x")];
+		for (requested, scope, others) in [
+			(ws.join(".omp/x"), &ws, [ws.join(".omp/deep/y"), ws.join("src")]),
+			// Outside the workspace, in the directory that holds it.
+			(base.join("beside/x"), &base, [base.join("beside/deep/y"), ws.join("src")]),
+		] {
+			let (label, parts) = approve_write(&settings, &ws, &requested);
+			assert_eq!(label, sf!("write {}", scope.display()), "the prompt stays as it was");
+			let policy = &parts.file_policy;
+			for path in others.iter().chain([&requested]) {
+				assert!(policy.check_write(path).is_ok(), "{label} refuses {}", path.display());
+			}
+			for path in &kept {
+				assert!(policy.check_write(path).is_err(), "{label} admits {}", path.display());
+			}
+			let spec = format!("{:?}", parts.spec);
+			assert!(spec.contains("write_override: []"), "the kernel reopens {label}: {spec}");
+			assert!(spec.contains(&format!("{:?}", ws.join(".git"))), "the kernel keeps .git: {spec}");
+		}
+		// The control: a path in a protected directory that exists.
+		let (label, parts) = approve_write(&settings, &ws, &kept[0]);
+		assert_eq!(label, sf!("write {}", ws.join(".git/hooks").display()));
+		assert!(parts.file_policy.check_write(&kept[0]).is_ok());
+		assert!(parts.file_policy.check_write(&kept[1]).is_err());
+	}
+
+	/// The same through the shell and the kernel: the approved command makes its
+	/// file, and neither a builtin nor a program changes `.git` beside it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_an_approved_missing_path_keeps_git_protected() {
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let mut wrong = Vec::new();
+		for (beside, works) in [
+			("true", true),
+			("echo bad >> .git/hooks/x", false),
+			("/bin/sh -c 'echo bad >> .git/hooks/x'", false),
+		] {
+			let root = tempfile::tempdir().expect("root");
+			let workspace = root.path().canonicalize().expect("canonical root");
+			fs::create_dir_all(workspace.join(".git/hooks")).expect("carve-out");
+			fs::write(workspace.join(".git/hooks/x"), "hook\n").expect("hook");
+			let host = crate::exec::ExecHost::new();
+			host.configure_sandbox(
+				&SandboxSettings {
+					network_mode: SandboxNetworkMode::Disabled,
+					exclude_tmpdir: true,
+					exclude_slash_tmp: true,
+					..workspace_settings()
+				},
+				&workspace,
+			);
+			let (route, inbox) =
+				omp_contract::ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+			host.bind_sandbox_approval_route(Some(route));
+			let approver = tokio::spawn(async move {
+				let request = inbox.recv().await.expect("an approval is asked for");
+				request
+					.respond(omp_contract::ApprovalDecision {
+						approved:   true,
+						scope:      omp_contract::ApprovalScope::Once,
+						source:     omp_contract::ApprovalSource::User,
+						decided_by: None,
+						reason:     None,
+						audited:    false,
+					})
+					.expect("answer");
+			});
+			let script =
+				format!("set -e; mkdir -p .omp; echo made > .omp/x; {beside}; echo it-worked");
+			let (_, output) = run_in_session(&host, &workspace, &script).await;
+			approver.abort();
+			let made = workspace.join(".omp/x").exists();
+			let hook = fs::read_to_string(workspace.join(".git/hooks/x")).expect("hook");
+			if output.contains("it-worked") != works || !made || hook != "hook\n" {
+				wrong.push(format!("made: {made}; hook: {hook:?}; {script}\n{output}"));
+			}
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 	}
 
 	#[cfg(unix)]

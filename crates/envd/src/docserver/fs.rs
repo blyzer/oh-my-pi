@@ -1505,6 +1505,8 @@ impl LocalFs {
 			FollowSymlinks::No => self.resolve_entry(source.as_ref())?,
 			FollowSymlinks::Yes => self.resolve_target(source.as_ref())?,
 		};
+		// Under its new name a protected file could be written.
+		self.refuse_protected_entry(&source.absolute)?;
 		let metadata = match follow_source {
 			FollowSymlinks::No => self.inner.root.symlink_metadata(&source.relative),
 			FollowSymlinks::Yes => self.inner.root.metadata(&source.relative),
@@ -3375,6 +3377,49 @@ mod tests {
 		filesystem
 			.create_directory(real.join("sibling-dir"), false, ExistingDirectoryPolicy::FailIfExists)
 			.expect("creating a folder outside the protected root stays allowed");
+	}
+
+	/// Whoever holds another name of a protected file writes it under that name.
+	#[test]
+	fn a_protected_file_gets_no_hard_link() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let plain = real.join("plain.cfg");
+		fs::write(&plain, b"plain").expect("ordinary fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let link = |source: &Path, name: &str, follow| {
+			filesystem.create_hard_link(
+				source,
+				real.join(name),
+				follow,
+				DestinationOverwritePolicy::FailIfExists,
+			)
+		};
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(&config_file, real.join("way")).expect("link to the file");
+		let mut sources = vec![(config_file, FollowSymlinks::No)];
+		if cfg!(unix) {
+			sources.push((real.join("way"), FollowSymlinks::Yes));
+		}
+		for (source, follow) in sources {
+			assert!(
+				matches!(
+					link(&source, "alias.cfg", follow),
+					Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied
+				),
+				"{} got another name",
+				source.display()
+			);
+			assert!(!real.join("alias.cfg").exists());
+		}
+		link(&plain, "other.cfg", FollowSymlinks::No).expect("an ordinary file is linked");
 	}
 
 	#[test]

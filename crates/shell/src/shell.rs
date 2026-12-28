@@ -55,6 +55,7 @@ use crate::{
 	callstack::CallStack,
 	env::EnvironmentLookup,
 	parser::{ParserImpl, ast::Node},
+	stages::StageLimits,
 	traps::TrapHandlerConfig,
 	variables::ShellVariable,
 };
@@ -153,6 +154,9 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
 	/// Shell-local resource limits keyed by the `ulimit` option letter.
 	virtual_resource_limits: Vec<(char, u64, u64)>,
+
+	/// How many pipeline stages may run, shared with all subshells.
+	pub(crate) stage_limits: StageLimits,
 }
 
 impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
@@ -193,6 +197,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
 			history: self.history.clone(),
 			virtual_umask: self.virtual_umask,
 			virtual_resource_limits: self.virtual_resource_limits.clone(),
+			stage_limits: self.stage_limits.clone(),
 			depth: self.depth + 1,
 		}
 	}

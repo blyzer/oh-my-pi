@@ -4,16 +4,22 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 #[cfg(windows)]
 use std::ptr;
-use std::{future, io, io::Write, pin, process};
+use std::{
+	future, io,
+	io::Write,
+	pin, process,
+	sync::{Arc, OnceLock},
+};
 
 use futures::FutureExt;
 #[cfg(unix)]
 use nix::sys::signal;
 #[cfg(unix)]
 use nix::{errno::Errno, unistd::Pid};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use crate::{error, openfiles::OpenFile, sys};
+use crate::{SpawnObserver, error, openfiles::OpenFile, sys};
 
 /// A portable subset of signals accepted by environment process controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +147,31 @@ struct CompletionMarker {
 pub(crate) type WaitableChildProcess =
 	pin::Pin<Box<dyn futures::Future<Output = Result<process::Output, io::Error>> + Send + Sync>>;
 
+/// How long a cancelled run leaves its children to a host that ends them itself
+/// (see [`SpawnObserver::cancel_grace`]). The clones of one run share the
+/// deadline, so that several waits in a row do not add up.
+#[derive(Clone, Default)]
+pub(crate) struct CancelGrace {
+	host:     Option<Arc<dyn SpawnObserver>>,
+	deadline: Arc<OnceLock<time::Instant>>,
+}
+
+impl CancelGrace {
+	pub(crate) fn new(host: Option<Arc<dyn SpawnObserver>>) -> Self {
+		Self { host, deadline: Arc::default() }
+	}
+
+	/// When the grace ends, to be asked once the run is cancelled. `None` if the
+	/// host gives none.
+	pub(crate) fn deadline(&self) -> Option<time::Instant> {
+		if let Some(deadline) = self.deadline.get() {
+			return Some(*deadline);
+		}
+		let grace = self.host.as_ref()?.cancel_grace();
+		(!grace.is_zero()).then(|| *self.deadline.get_or_init(|| time::Instant::now() + grace))
+	}
+}
+
 /// Tracks a child process being awaited.
 pub struct ChildProcess {
 	/// A waitable future that will yield the results of a child process's
@@ -157,6 +188,7 @@ pub struct ChildProcess {
 	kill_handle:       Option<OwnedHandle>,
 	completion_marker: Option<CompletionMarker>,
 	terminate_on_drop: bool,
+	cancel_grace:      CancelGrace,
 }
 
 impl ChildProcess {
@@ -178,7 +210,12 @@ impl ChildProcess {
 			kill_handle,
 			completion_marker: None,
 			terminate_on_drop: true,
+			cancel_grace: CancelGrace::default(),
 		}
+	}
+
+	pub(crate) fn set_cancel_grace(&mut self, grace: CancelGrace) {
+		self.cancel_grace = grace;
 	}
 
 	/// Returns the process's ID.
@@ -239,7 +276,7 @@ impl ChildProcess {
 	/// Waits for the process to exit.
 	///
 	/// If a cancellation token is provided and triggered, the process will be
-	/// killed.
+	/// killed, after the grace that the host has for ending it.
 	pub async fn wait(
 		&mut self,
 		cancel_token: Option<CancellationToken>,
@@ -272,6 +309,12 @@ impl ChildProcess {
 					break Ok(ProcessWaitResult::Completed(output))
 				},
 				_ = &mut cancelled => {
+					if let Some(deadline) = self.cancel_grace.deadline()
+						&& let Ok(Ok(output)) = time::timeout_at(deadline, &mut self.exec_future).await
+					{
+						self.record_exit(&output);
+						self.reaped = true;
+					}
 					self.kill();
 					self.write_completion_marker(130);
 					break Ok(ProcessWaitResult::Cancelled)

@@ -52,11 +52,11 @@ filter_modes![
 ];
 
 /// The modes in the order of [`MODES`], then the relay filter.
-const FILTERS: usize = MODES.len() + 1;
+pub(super) const FILTERS: usize = MODES.len() + 1;
 
 /// What a filter does with one system call of the native architecture.
 #[derive(Clone, Copy, Debug)]
-enum Rule {
+pub(super) enum Rule {
 	Allow,
 	Refuse,
 	/// Allowed for the `AF_UNIX` domain only.
@@ -89,7 +89,7 @@ const CONNECTED: [Rule; FILTERS] = [R, A, A, A, A, A, A];
 const RELAY: [Rule; FILTERS] = [A, A, A, A, A, A, R];
 
 /// Every system call that some filter does not simply allow.
-const VERDICTS: &[(i64, [Rule; FILTERS])] = &[
+pub(super) const VERDICTS: &[(i64, [Rule; FILTERS])] = &[
 	(libc::SYS_ptrace, NEVER),
 	(libc::SYS_process_vm_readv, NEVER),
 	(libc::SYS_process_vm_writev, NEVER),
@@ -146,11 +146,13 @@ const VERDICTS: &[(i64, [Rule; FILTERS])] = &[
 	(libc::SYS_removexattr, RELAY),
 	(libc::SYS_lremovexattr, RELAY),
 	(libc::SYS_fremovexattr, RELAY),
-	// `fchmodat2`, `setxattrat` and `removexattrat`, by their numbers in the
-	// kernel's tables: `libc` does not name them on every architecture.
+	// `fchmodat2`, `setxattrat`, `removexattrat` and `file_setattr`, by their
+	// numbers in the kernel's tables: `libc` does not name them on every
+	// architecture.
 	(452, RELAY),
 	(463, RELAY),
 	(466, RELAY),
+	(469, RELAY),
 	#[cfg(target_arch = "x86_64")]
 	(libc::SYS_open, RELAY),
 	#[cfg(target_arch = "x86_64")]
@@ -201,7 +203,7 @@ const STRICTER_THEN_LOOSER: [(FilterMode, FilterMode); 5] = [
 const ARCH_X86_64: u32 = 0xc000_003e;
 const ARCH_AARCH64: u32 = 0xc000_00b7;
 const ARCH_I386: u32 = 0x4000_0003;
-const NATIVE: u32 = if cfg!(target_arch = "x86_64") {
+pub(super) const NATIVE: u32 = if cfg!(target_arch = "x86_64") {
 	ARCH_X86_64
 } else {
 	ARCH_AARCH64
@@ -217,7 +219,7 @@ const X32: u32 = 0x4000_0000;
 const NUMBERS: u32 = 1024;
 
 const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
-const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+pub(super) const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
 const KILL: u32 = libc::SECCOMP_RET_KILL_PROCESS;
 
 // The instructions `seccompiler` emits and `refuse_x32_calls` adds.
@@ -295,7 +297,7 @@ pub(super) fn verdict(program: &[sock_filter], call: &Call) -> u32 {
 }
 
 /// Every filter with its name, in the column order of [`VERDICTS`].
-fn filters() -> Vec<(String, BpfProgram)> {
+pub(super) fn filters() -> Vec<(String, BpfProgram)> {
 	MODES
 		.into_iter()
 		.map(|mode| (format!("{mode:?}"), compile_filter(mode).expect("filter")))
@@ -304,7 +306,7 @@ fn filters() -> Vec<(String, BpfProgram)> {
 }
 
 /// The documented verdict of the filter in column `filter`.
-fn expected(filter: usize, call: &Call) -> u32 {
+pub(super) fn expected(filter: usize, call: &Call) -> u32 {
 	if call.arch != NATIVE {
 		return KILL;
 	}

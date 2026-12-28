@@ -1185,7 +1185,7 @@ fn recursive_size(path: impl AsRef<Path>) -> io::Result<u64> {
 fn rename_symlink_fallback(host: &mut Host, from: &Path, to: &Path) -> io::Result<()> {
 	// `read_link` returns the symlink's *contents* (its literal target), which
 	// must not be resolved; only the from/to operands are filesystem locations.
-	let path_symlink_points_to = fs::read_link(host.resolve(from))?;
+	let path_symlink_points_to = Place::reach(host, from)?.read_link()?;
 	let to_place = Place::reach(host, to)?;
 	match to_place.symlink(&path_symlink_points_to) {
 		// A rename would have replaced it.
@@ -1362,11 +1362,7 @@ fn copy_dir_contents_recursive(
 	// Resolve the directory for the read, but rebuild each child path from the
 	// display operand directory so recursion and verbose output keep the
 	// operand-relative form.
-	let entries = fs::read_dir(host.resolve(from_dir))?;
-
-	for entry in entries {
-		let entry = entry?;
-		let file_name = entry.file_name();
+	for file_name in host.list_dir(from_dir)? {
 		let from_path = from_dir.join(&file_name);
 		let to_path = to_dir.join(&file_name);
 		host.ensure_writable(&from_path)?;
@@ -1486,6 +1482,18 @@ fn copy_file_with_hardlinks_helper(
 /// must not carry out bytes the policy hides. The target is opened through the
 /// policy too, by its physical path.
 fn copy_contents(host: &Host, from: &Path, to: &Path) -> io::Result<u64> {
+	#[cfg(unix)]
+	if host.path_policy().is_some() {
+		// Whatever took either name since the move looked at it is refused: the
+		// source is no FIFO to wait on, and the target, whose old file is gone by
+		// now, no other name of a file that is not to be written.
+		let mut source = host.open_regular(from)?;
+		let permissions = source.metadata()?.permissions();
+		let mut target = host.open_write(Place::reach(host, to)?.path(), PathAccess::CreateNew)?;
+		let copied = io::copy(&mut source, &mut target)?;
+		target.set_permissions(permissions)?;
+		return Ok(copied);
+	}
 	let mut source = host.open_read(from)?;
 	let permissions = source.metadata()?.permissions();
 	let mut target = host.open_write(Place::reach(host, to)?.path(), PathAccess::Truncate)?;
