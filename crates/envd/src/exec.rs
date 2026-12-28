@@ -3232,6 +3232,8 @@ async fn run_session_command(
 			if command.reruns.admits(&denial.fact, covered, bound)
 				&& let Some(amendment) = approved_amendment(sandbox, &denial.fact)
 			{
+				// A rerun has another sandbox, which does not know what this one says.
+				announce_names(&command);
 				let scope = amendment.scope_label();
 				let granted = if covered {
 					Some(AmendmentGrant::Session)
@@ -3355,20 +3357,18 @@ fn push_network_diag(command: &SessionCommand, trouble: Option<NetworkTrouble>, 
 /// Tells the session, once for each change, which other names of denied files
 /// external programs can still use.
 fn announce_names(command: &SessionCommand) {
-	let Some(note) = command
-		.sandbox
-		.as_ref()
-		.and_then(|sandbox| sandbox.names_note())
-	else {
+	let Some(sandbox) = &command.sandbox else {
 		return;
 	};
-	let mut announced = command.names_announced.lock();
-	if !announced.contains(note) {
-		announced.push(note.clone());
-		command
-			.diags
-			.lock()
-			.push(omp_tool::Diag::warn(omp_tool::DiagKind::Sandbox, note.clone()));
+	for note in sandbox.names_notes() {
+		let mut announced = command.names_announced.lock();
+		if !announced.contains(&note) {
+			announced.push(note.clone());
+			command
+				.diags
+				.lock()
+				.push(omp_tool::Diag::warn(omp_tool::DiagKind::Sandbox, note));
+		}
 	}
 }
 

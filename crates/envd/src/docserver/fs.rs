@@ -337,6 +337,7 @@ struct LocalFsInner {
 	root_path:          PathBuf,
 	max_document_bytes: u64,
 	protected_writes:   Arc<[PathBuf]>,
+	named_reads:        Arc<[PathBuf]>,
 	temp_sequence:      AtomicU64,
 	#[cfg(test)]
 	mutation_hook:      Mutex<Option<MutationHook>>,
@@ -509,6 +510,7 @@ impl LocalFs {
 				root_path,
 				max_document_bytes: config.max_document_bytes().get(),
 				protected_writes: config.protected_writes(),
+				named_reads: config.named_reads(),
 				temp_sequence: AtomicU64::new(0),
 				#[cfg(test)]
 				mutation_hook: Mutex::new(None),
@@ -865,6 +867,7 @@ impl LocalFs {
 			));
 		}
 		let source = self.prepare_entry(source.as_ref(), source_expected, "prepare move source")?;
+		self.refuse_named_move(&source.path)?;
 		let destination = self.prepare_entry(
 			destination.as_ref(),
 			destination_expected,
@@ -1263,6 +1266,20 @@ impl LocalFs {
 		)
 	}
 
+	/// Refuses to rename an entry out of a rule of the command sandbox, which
+	/// goes by the name.
+	fn refuse_named_move(&self, absolute: &Path) -> Result<()> {
+		crate::exec_settings::refuse_protected_move(absolute, &[], &self.inner.named_reads).map_err(
+			|error| {
+				Self::io_error(
+					"refuse to rename a denied entry",
+					absolute,
+					io::Error::new(io::ErrorKind::PermissionDenied, error),
+				)
+			},
+		)
+	}
+
 	/// Refuses to rename or remove a directory above a protected location, or
 	/// the location itself.
 	fn refuse_above_protected(&self, absolute: &Path) -> Result<()> {
@@ -1312,6 +1329,7 @@ impl LocalFs {
 		Self::reject_root_entry(&destination, "rename")?;
 		self.refuse_protected_entry(&source.absolute)?;
 		self.refuse_above_protected(&source.absolute)?;
+		self.refuse_named_move(&source.absolute)?;
 		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = self
 			.inner
@@ -3397,6 +3415,49 @@ mod tests {
 
 	/// Whoever moves the directory above a protected location moves the
 	/// location.
+	/// An entry that commands must not read keeps its name, also on the way an
+	/// editor's rename takes. Its neighbours move.
+	#[test]
+	fn an_entry_denied_by_name_is_not_renamed() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		fs::create_dir_all(real.join("app/deep")).expect("directories");
+		for file in ["app/deep/key", "app/deep/plain", "app/other"] {
+			fs::write(real.join(file), "content").expect("file");
+		}
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.with_named_reads(vec![real.join("app/deep/key"), real.join("missing")]);
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		for refused in ["app/deep/key", "app/deep", "app"] {
+			filesystem
+				.rename(
+					real.join(refused),
+					real.join("moved"),
+					DestinationOverwritePolicy::FailIfExists,
+				)
+				.expect_err("the rename leaves the rule");
+			assert!(real.join("app/deep/key").exists());
+		}
+		let prepare = |from: &str| {
+			filesystem.prepare_move(
+				real.join(from),
+				real.join("moved"),
+				present_expectation(&filesystem, &real.join(from)),
+				DiskExpectation::Missing,
+			)
+		};
+		prepare("app/deep/key").expect_err("the prepared rename leaves the rule");
+		prepare("app/deep/plain").expect("a neighbour moves");
+		filesystem
+			.rename(
+				real.join("app/other"),
+				real.join("moved"),
+				DestinationOverwritePolicy::FailIfExists,
+			)
+			.expect("a neighbour moves");
+	}
+
 	#[test]
 	fn a_directory_above_a_protected_one_is_not_renamed_or_removed() {
 		let root = tempfile::tempdir().expect("workspace");

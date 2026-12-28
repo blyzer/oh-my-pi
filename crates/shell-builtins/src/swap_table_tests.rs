@@ -287,6 +287,8 @@ fn names() -> Vec<Operation> {
 		op!(Mkdir, ["d/new"], ["d/new"]),
 		op!(Mkdir, ["-p", "d/new/er"], ["d/new", "d/new/er"]),
 		op!(Mkdir, ["-m", "700", "d/new"], ["d/new"]),
+		// The umask takes bits from this one, so its mode is set after.
+		op!(Mkdir, ["-m", "777", "d/new"], ["d/new"]),
 		op!(Mktemp, ["-p", "d"], ["d"]),
 		op!(Mktemp, ["d/new.XXXXXX"], ["d"]),
 		op!(Mktemp, ["-d", "-p", "d"], ["d"]),
@@ -928,11 +930,6 @@ struct Outcome {
 	leaked:  Option<String>,
 }
 
-/// Held by a run of a builtin that reads the umask by setting it, for the whole
-/// process. Two at once could leave it changed; beside one, what others create
-/// is only open to more users for a moment, which no check here looks at.
-static UMASK: Mutex<()> = Mutex::new(());
-
 /// Runs `operation` in a fresh tree with `swap` at its `nth` point, or before
 /// it starts when `nth` is zero.
 fn run(
@@ -974,9 +971,7 @@ fn run(
 		Box::new(move |point| swapper.reach(point))
 	};
 	let policy = judge.clone();
-	let umask = matches!(operation.utility, "mkdir" | "chmod").then(|| UMASK.lock());
 	let (code, capture) = pause::with(hook, || (operation.run)(&argv, &tree.root, policy));
-	drop(umask);
 	let shown = [capture.out(), capture.err()]
 		.into_iter()
 		.find(|text| text.contains(SECRET));
@@ -1464,7 +1459,6 @@ const UNREACHED: &[(&str, &str, usize, &str)] = &[
 		1,
 		"a seam itself: its caller counts",
 	),
-	("support/place.rs", "site.dir.chmod_at(", 1, "needs a directory with a default ACL"),
 ];
 
 /// Every place where a builtin asks the seams for an entry is reached by an

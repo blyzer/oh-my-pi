@@ -568,6 +568,7 @@ pub struct ServerConfig {
 	project_binaries:   bool,
 	workspace_trust:    WorkspaceTrust,
 	protected_writes:   Arc<[PathBuf]>,
+	named_reads:        Arc<[PathBuf]>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -593,6 +594,7 @@ impl PartialEq for ServerConfig {
 			&& self.project_binaries == other.project_binaries
 			&& self.workspace_trust == other.workspace_trust
 			&& self.protected_writes == other.protected_writes
+			&& self.named_reads == other.named_reads
 	}
 }
 
@@ -705,6 +707,7 @@ impl ServerConfig {
 			project_binaries:   false,
 			workspace_trust:    WorkspaceTrust::Untrusted,
 			protected_writes:   crate::exec_settings::host_protected_write_paths().into(),
+			named_reads:        Arc::default(),
 		})
 	}
 
@@ -753,6 +756,18 @@ impl ServerConfig {
 	/// (ADR 0072 D5).
 	pub(crate) fn protected_writes(&self) -> Arc<[PathBuf]> {
 		Arc::clone(&self.protected_writes)
+	}
+
+	/// The paths the command sandbox denies to read by their names, so an entry
+	/// there must not get another one.
+	pub(crate) fn named_reads(&self) -> Arc<[PathBuf]> {
+		Arc::clone(&self.named_reads)
+	}
+
+	/// Sets [`Self::named_reads`].
+	pub(crate) fn with_named_reads(mut self, paths: Vec<PathBuf>) -> Self {
+		self.named_reads = paths.into();
+		self
 	}
 
 	/// Adds `paths` to the protected set; the set only grows. A session adds its

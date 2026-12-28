@@ -2464,6 +2464,7 @@ async fn a_running_document_authority_admits_only_sessions_of_its_own_trust() {
 					claude_plugins:   Arc::default(),
 					workspace_trust:  trust,
 					protected_writes: Vec::new(),
+					named_reads:      Vec::new(),
 				},
 				sf!("test-build"),
 			)
@@ -2518,6 +2519,7 @@ async fn start_document_authority(
 			claude_plugins:   Arc::default(),
 			workspace_trust:  trust,
 			protected_writes: Vec::new(),
+			named_reads:      Vec::new(),
 		},
 		Str::from(server_build),
 		handoff_timeout,
@@ -3051,6 +3053,7 @@ async fn spawned_document_authority_reports_installed_plugin_lsp_servers() {
 			user_config_root: None,
 			claude_plugins:   plugins.plugins.into(),
 			protected_writes: Vec::new(),
+			named_reads:      Vec::new(),
 			workspace_trust:  WorkspaceTrust::Untrusted,
 		},
 		sf!("test-build"),
@@ -3110,6 +3113,7 @@ async fn new_build_attach_waits_for_stale_docserver_authority_to_drain() {
 				workspace_trust:  WorkspaceTrust::Untrusted,
 				shutdown:         Some(serve_shutdown),
 				protected_writes: Vec::new(),
+				named_reads:      Vec::new(),
 				server_build:     old_config.server_build().clone(),
 				connections:      None,
 			},
@@ -4106,6 +4110,7 @@ async fn a_stale_owner_that_never_drains_fails_closed_at_the_handoff_bound() {
 		claude_plugins:   Arc::default(),
 		workspace_trust:  WorkspaceTrust::Trusted,
 		protected_writes: Vec::new(),
+		named_reads:      Vec::new(),
 	};
 
 	// The owner keeps its session alive for the whole test, so it never drains.

@@ -462,6 +462,9 @@ fn compose_unsealed_command<S: AsRef<OsStr>, SE: extensions::ShellExtensions>(
 	#[cfg(unix)]
 	if context.params.protect_host_process() {
 		builtins::ulimit::apply_virtual_limits(context.shell, &mut cmd);
+	}
+	#[cfg(unix)]
+	{
 		let mask = context.shell.virtual_umask();
 		let mask = libc::mode_t::try_from(mask).expect("shell umask fits mode_t");
 		// SAFETY: umask is async-signal-safe and runs in the child after fork.

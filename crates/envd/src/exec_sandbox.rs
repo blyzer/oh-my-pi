@@ -477,9 +477,11 @@ impl NamedRules {
 			.apply()
 			.and_then(|(spec, ..)| Runner::native_command()?.wrap_template(&spec));
 		let command = command.map(Arc::new).unwrap_or_else(|error| {
+			// lintx-allow: error-format the session note, rendered once
 			let note = sf!(
 				"sandbox: the rules for new names (hard links) of denied files could not be applied, \
-				 so external programs can use these names: {error}"
+				 so external programs can use these names: {}",
+				omp_sandbox::ErrorChain(&error)
 			);
 			tracing::warn!("{note}");
 			rules.names.note = Some(note);
@@ -497,6 +499,8 @@ impl NamedRules {
 /// Precompiled kernel launcher and matching in-process file policy.
 pub(crate) struct ExecSandbox {
 	wrapper:      Wrapper,
+	/// What the checks before an approval did not look at.
+	said:         Mutex<Vec<Str>>,
 	file_policy:  FilePolicy,
 	failure_note: Str,
 	settings:     Arc<SandboxSettings>,
@@ -552,6 +556,9 @@ struct FilePolicy {
 	write_amendment: Option<PathBuf>,
 	/// See [`ApprovedPathScope::entries`].
 	write_entries:   Arc<[PathBuf]>,
+	/// Knows the files whose denied name is gone.
+	#[cfg(unix)]
+	names:           Option<objects::Names>,
 	/// The denied files that have another name, once one was asked for.
 	#[cfg(unix)]
 	linked:          Arc<Mutex<Option<objects::Linked>>>,
@@ -643,6 +650,7 @@ impl ExecSandbox {
 					note.push_str(root.to_string_lossy().as_ref());
 				}
 				Ok(Some(Arc::new(Self {
+					said: Mutex::default(),
 					wrapper: Wrapper::new(
 						Arc::new(wrapper),
 						#[cfg(unix)]
@@ -753,6 +761,7 @@ impl ExecSandbox {
 			note.push_str(root.to_string_lossy().as_ref());
 		}
 		Ok(Some(Arc::new(Self {
+			said: Mutex::default(),
 			wrapper: Wrapper::new(
 				Arc::new(wrapper),
 				#[cfg(unix)]
@@ -775,11 +784,19 @@ impl ExecSandbox {
 
 	/// What external programs can still do because a search for the other names
 	/// of denied files missed something, as of the last command.
-	pub(crate) fn names_note(&self) -> Option<&Str> {
+	/// And what the check before an approval did not look at.
+	pub(crate) fn names_notes(&self) -> Vec<Str> {
+		let mut notes = self.said.lock().clone();
 		#[cfg(unix)]
-		return self.wrapper.last().names.as_ref()?.names.note.as_ref();
-		#[cfg(not(unix))]
-		None
+		notes.extend(
+			self
+				.wrapper
+				.last()
+				.names
+				.as_ref()
+				.and_then(|rules| rules.names.note.clone()),
+		);
+		notes
 	}
 
 	/// The network confinement this wrapper really applies.
@@ -828,7 +845,13 @@ impl ExecSandbox {
 		};
 		let scope = scope.ok()?;
 		let withheld = |path: &Path, scope: &Path| {
-			amendment_reaches_owner_protected(&self.settings, path, scope, access)
+			let say = |note: Str| {
+				let mut said = self.said.lock();
+				if !said.contains(&note) {
+					said.push(note);
+				}
+			};
+			amendment_reaches_owner_protected(&self.settings, path, scope, access, &say)
 				|| (self.file_policy.hides_processes
 					&& (amendment_reaches_processes(path, scope) || names_refused_device(path)))
 		};
@@ -903,6 +926,7 @@ impl ExecSandbox {
 				#[cfg(unix)]
 				None,
 			),
+			said:         Mutex::default(),
 			file_policy:  parts.file_policy,
 			failure_note: Str::new_static("sandbox: backend=environment-only; network=scoped"),
 			settings:     Arc::new(settings.clone()),
@@ -939,6 +963,7 @@ impl ExecSandbox {
 				#[cfg(unix)]
 				None,
 			),
+			said:         Mutex::default(),
 			file_policy:  parts.file_policy,
 			failure_note: Str::new_static("sandbox: backend=environment-only; network=disabled"),
 			settings:     Arc::new(settings.clone()),
@@ -1373,14 +1398,24 @@ impl FilePolicy {
 	fn denies_object(&self, file: &fs::Metadata, path: &Path, access: PathAccess) -> bool {
 		use std::os::unix::fs::MetadataExt as _;
 
-		if !file.is_file() || file.nlink() < 2 {
+		if !file.is_file() {
 			return false;
 		}
-		let mut linked = self.linked.lock();
-		if !linked.as_ref().is_some_and(|linked| linked.knows(file)) {
-			*linked = Some(objects::Linked::find(&self.read_denied, &self.write_denied));
-		}
-		let Some(denied) = linked.as_ref().and_then(|linked| linked.denied(file)) else {
+		let former = self
+			.names
+			.as_ref()
+			.and_then(|names| names.formerly_denied(file));
+		let denied = former.or_else(|| {
+			if file.nlink() < 2 {
+				return None;
+			}
+			let mut linked = self.linked.lock();
+			if !linked.as_ref().is_some_and(|linked| linked.knows(file)) {
+				*linked = Some(objects::Linked::find(&self.read_denied, &self.write_denied));
+			}
+			linked.as_ref().and_then(|linked| linked.denied(file))
+		});
+		let Some(denied) = denied else {
 			return false;
 		};
 		let approved =
@@ -1462,11 +1497,15 @@ impl FilePolicy {
 				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
 				Err(_) => root.clone(),
 			};
-			if [entry.as_path(), &stored]
-				.iter()
-				.any(|entry| lies_within(entry, &stands) || lies_within(&stands, entry))
-			{
-				return Err(Self::denied(&stands, PathAccess::Write));
+			// The root can be a link itself. Without it the rule finds nothing.
+			let link = Self::named_entry(root).ok().filter(|link| *link != stands);
+			for held in [Some(stands), link].into_iter().flatten() {
+				if [entry.as_path(), &stored]
+					.iter()
+					.any(|entry| lies_within(entry, &held) || lies_within(&held, entry))
+				{
+					return Err(Self::denied(&held, PathAccess::Write));
+				}
 			}
 		}
 		Ok(())
@@ -2294,6 +2333,8 @@ fn policy_parts_with_approved_scope(
 			write_amendment,
 			write_entries: write_entries.into(),
 			#[cfg(unix)]
+			names: Some(names.names.clone()),
+			#[cfg(unix)]
 			linked: Arc::default(),
 		},
 		roots_label,
@@ -2426,6 +2467,7 @@ fn amendment_reaches_owner_protected(
 	path: &Path,
 	scope: &Path,
 	access: ApprovedPathAccess,
+	say: &dyn Fn(Str),
 ) -> bool {
 	fn spellings(location: &Path) -> Vec<PathBuf> {
 		let mut found = Vec::new();
@@ -2459,11 +2501,17 @@ fn amendment_reaches_owner_protected(
 	// The scope can hold another name of a protected file. A link is approved as
 	// the entry it is.
 	#[cfg(unix)]
-	if !fs::symlink_metadata(scope).is_ok_and(|entry| entry.is_symlink())
-		&& objects::has_name_under(&protected, scope)
-	{
-		return true;
+	if !fs::symlink_metadata(scope).is_ok_and(|entry| entry.is_symlink()) {
+		let under = objects::names_under(&protected, scope);
+		if let Some(missed) = under.missed {
+			say(missed);
+		}
+		if under.held {
+			return true;
+		}
 	}
+	#[cfg(not(unix))]
+	let _ = say;
 	protected.into_iter().any(|location| {
 		lies_within(&location, scope)
 			|| lies_within(&location, &on_disk(scope))
@@ -5207,7 +5255,7 @@ mod tests {
 		let settings =
 			SandboxSettings { protected_write_paths: protected, ..SandboxSettings::default() };
 		let reaches = |path: &Path, scope: &Path, access| {
-			amendment_reaches_owner_protected(&settings, path, scope, access)
+			amendment_reaches_owner_protected(&settings, path, scope, access, &|_| ())
 		};
 		let (read, write) = (ApprovedPathAccess::Read, ApprovedPathAccess::Write);
 
@@ -5251,7 +5299,13 @@ mod tests {
 			..SandboxSettings::default()
 		};
 		let link = root.join("innocent");
-		assert!(amendment_reaches_owner_protected(&settings, &link, &link, ApprovedPathAccess::Read));
+		assert!(amendment_reaches_owner_protected(
+			&settings,
+			&link,
+			&link,
+			ApprovedPathAccess::Read,
+			&|_| ()
+		));
 	}
 
 	/// With nothing protected, no amendment is refused on this ground.
@@ -5263,7 +5317,8 @@ mod tests {
 			&SandboxSettings::default(),
 			&root.join("file"),
 			&root,
-			ApprovedPathAccess::Write
+			ApprovedPathAccess::Write,
+			&|_| ()
 		));
 	}
 

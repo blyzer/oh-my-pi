@@ -380,7 +380,7 @@ fn run(matches: &ArgMatches, host: &mut Host) -> i32 {
 		let mode = option_mode.or(positional_mode).expect("mode present");
 		match mode.to_str().filter(|mode| valid_mode(mode)) {
 			Some(mode) => {
-				umask = mode::get_umask();
+				umask = host.umask();
 				ModeSpec::Mode(mode.to_owned())
 			},
 			None => return usage_error(host, format_args!("invalid mode: {}", mode.quote()), 1),
@@ -970,7 +970,7 @@ mod tests {
 		let dir = fixture();
 		let (code, _, err) = chmod(dir.path(), &["-w", "f"]);
 		// The test process umask is 022 in CI and on developer machines.
-		if crate::support::mode::get_umask() == 0o022 {
+		if omp_shell::process_umask() == 0o022 {
 			assert_eq!(code, 1);
 			assert_eq!(err, "chmod: f: new permissions are r--rw-r--, not r--r--r--\n");
 			assert_eq!(mode(&dir.path().join("f")), 0o464);

@@ -28,6 +28,23 @@ my $result = syscall($number, $here, $from, $here, $to, $flags);
 print $result == 0 ? "renamed\n" : "refused: $!\n";
 "#;
 
+/// Whether the directories above a denied file are part of the workspace for a
+/// rename. Bubblewrap before 0.8 has to mount each of them.
+fn moves_freely() -> bool {
+	if !cfg!(target_os = "linux") {
+		return true;
+	}
+	let help = Command::new("bwrap")
+		.arg("--help")
+		.output()
+		.expect("bwrap runs");
+	let free = String::from_utf8_lossy(&help.stdout).contains("--disable-userns");
+	if !free {
+		eprintln!("this Bubblewrap is too old to pin directories out of view");
+	}
+	free
+}
+
 struct Tree {
 	_root:    TempDir,
 	ws:       PathBuf,
@@ -72,6 +89,105 @@ impl Tree {
 		host.configure_sandbox(&self.settings, &self.ws);
 		run_in_session(&host, &self.ws, script).await.1
 	}
+}
+
+/// Files move and get names across the directories above a nested denied file
+/// as anywhere else, by `git mv` and by the bare system call.
+#[tokio::test]
+async fn live_sandbox_moves_files_across_directories_above_a_denied_file() {
+	if !live_sandbox_available() || !moves_freely() {
+		return;
+	}
+	let tree = Tree::new(&["repo/packages/app/.env"], &[]);
+	let script = "set -e; cd repo; r() { /usr/bin/perl ../rename.pl \"$1\" \"$2\" 0; }; git init \
+	              -q .; echo a > packages/app/a; echo l > packages/lib; mkdir packages/new; git \
+	              add packages/app/a packages/lib; git mv packages/app/a top; git mv top \
+	              packages/b; git mv packages/lib packages/app/lib; r packages/b packages/app/b; r \
+	              packages/app/b c; r c packages/c; r packages/new new; r new packages/app/new; \
+	              /bin/ln packages/c hard; r packages moved; r packages/app moved; echo it-worked";
+	let output = tree.run(script).await;
+	assert_eq!(output.matches("renamed\n").count(), 5, "{output}");
+	assert_eq!(output.matches("refused").count(), 2, "{output}");
+	assert!(output.contains("it-worked"), "{output}");
+	assert!(tree.ws.join("repo/packages/app/.env").exists());
+}
+
+/// What holds those directories in place cannot be left behind: a program gets
+/// no namespace of its own there. Without a nested denied file it does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_sandbox_makes_no_user_namespace_beside_a_nested_denied_file() {
+	if !live_sandbox_available() {
+		return;
+	}
+	if !moves_freely() {
+		return;
+	}
+	let number = if cfg!(target_arch = "x86_64") {
+		272
+	} else {
+		97
+	};
+	let script = format!(
+		"/usr/bin/perl -e 'print syscall({number}, 0x10020000) == 0 ? \"made\" : \"refused: $!\"'"
+	);
+	let nested = Tree::new(&["a/b/key"], &[]).run(&script).await;
+	assert!(nested.contains("refused"), "{nested}");
+	let flat = Tree::new(&["key"], &[]).run(&script).await;
+	assert!(flat.contains("made"), "{flat}");
+}
+
+/// A denied path that is a link keeps its name too: without the link the rule
+/// finds nothing.
+#[tokio::test]
+async fn live_sandbox_builtins_move_no_denied_link() {
+	if !live_sandbox_available() {
+		return;
+	}
+	let mut tree = Tree::new(&[], &[]);
+	fs::create_dir_all(tree.ws.join("links")).expect("directory");
+	fs::create_dir_all(tree.ws.join("store")).expect("directory");
+	fs::write(tree.ws.join("store/key"), "secret").expect("file");
+	let link = tree.ws.join("links/key");
+	std::os::unix::fs::symlink(tree.ws.join("store/key"), &link).expect("link");
+	std::os::unix::fs::symlink("nowhere", tree.ws.join("links/other")).expect("link");
+	tree
+		.settings
+		.read_deny
+		.push(Str::from(link.to_str().expect("a UTF-8 path")));
+	for script in ["mv links/key moved", "mv links moved", "mv store/key moved"] {
+		let output = tree.run(&format!("{script} && echo it-worked")).await;
+		assert!(!output.contains("it-worked"), "{script}: {output}");
+		assert!(link.is_symlink() && link.exists(), "{script}: {output}");
+	}
+	let output = tree.run("mv links/other moved && echo it-worked").await;
+	assert!(output.contains("it-worked"), "{output}");
+}
+
+/// The umask belongs to the session: its builtins and its programs follow it,
+/// and the process that runs the shell keeps its own.
+#[tokio::test]
+async fn live_sandbox_umask_is_the_one_of_the_session() {
+	use std::os::unix::fs::MetadataExt as _;
+
+	if !live_sandbox_available() {
+		return;
+	}
+	let tree = Tree::new(&[], &[]);
+	let output = tree
+		.run("umask 027; umask; mkdir -p one/two; /bin/mkdir three; mkdir -m 777 four; echo x > five")
+		.await;
+	assert!(output.contains("0027"), "{output}");
+	for (name, mode) in
+		[("one", 0o750), ("one/two", 0o750), ("three", 0o750), ("four", 0o777), ("five", 0o640)]
+	{
+		let status = fs::metadata(tree.ws.join(name)).expect("an entry");
+		assert_eq!(status.mode() & 0o777, mode, "{name}: {output}");
+	}
+	let own = tree.ws.join("own");
+	fs::create_dir(&own).expect("directory");
+	let own = fs::metadata(own).expect("status").mode() & 0o777;
+	assert_eq!(own, 0o777 & !omp_shell::process_umask());
 }
 
 /// An exchange moves both sides, so a denied entry is refused on either one,
@@ -170,16 +286,16 @@ async fn live_sandbox_git_works_beside_denied_files() {
 	for step in ["commit", "rename", "checkout", "worktree", "gc", "branch"] {
 		assert!(output.contains(&format!("step-{step}")), "{step}: {output}");
 	}
-	// The price of a denied file: the directory that holds it is a file system
-	// of its own on Linux. `git mv` out of it fails there, as it does between
-	// two; `mv` copies.
+	// The directory that holds a denied file is no file system of its own, so
+	// `git mv` out of it works. With an old Bubblewrap it is one, and `mv` copies.
 	let output = tree
 		.run(
 			"cd repo; git mv config/b src/c && echo renamed; test -e config/b && /bin/mv config/b \
 			 src/c && git add -A config src && echo copied; test -f src/c && echo arrived",
 		)
 		.await;
-	assert_eq!(output.contains("copied"), cfg!(target_os = "linux"), "{output}");
+	assert_eq!(output.contains("renamed"), moves_freely(), "{output}");
+	assert_eq!(output.contains("copied"), !moves_freely(), "{output}");
 	assert!(output.contains("arrived"), "{output}");
 	// The control: the rules hold in the same session.
 	let output = tree

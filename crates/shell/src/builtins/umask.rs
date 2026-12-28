@@ -1,5 +1,4 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::fs;
 use std::io::Write;
 
 use clap::Parser;
@@ -9,7 +8,7 @@ use crate::{
 	Error, ErrorKind, ExecutionContext, ExecutionResult, ShellExtensions, builtins, int_utils::parse,
 };
 
-/// Manage the process umask.
+/// Manage the umask of the shell and of what it starts.
 #[derive(Parser)]
 pub(crate) struct UmaskCommand {
 	/// If MODE is omitted, output in a form that may be reused as input.
@@ -31,34 +30,19 @@ impl builtins::Command for UmaskCommand {
 		&self,
 		context: ExecutionContext<'_, SE>,
 	) -> Result<ExecutionResult, Self::Error> {
-		let protected = context.params.protect_host_process();
 		if let Some(mode) = &self.mode {
 			if mode.starts_with(|c: char| c.is_digit(8)) {
-				let parsed = parse(mode.as_str(), 8)?;
-				if protected {
-					context.shell.set_virtual_umask(u32::from(parsed));
-				} else {
-					set_umask(parsed)?;
-				}
+				let parsed: stat::mode_t = parse(mode.as_str(), 8)?;
+				let mask = stat::Mode::from_bits(parsed).ok_or_else(|| ErrorKind::InvalidUmask)?;
+				context
+					.shell
+					.set_virtual_umask(u32::from((mask & stat::Mode::from_bits_truncate(0o777)).bits()));
 			} else {
-				let current_umask = if protected {
-					context.shell.virtual_umask()
-				} else {
-					get_umask()?
-				};
-				let parsed = parse_symbolic_umask(mode, current_umask)?;
-				if protected {
-					context.shell.set_virtual_umask(u32::from(parsed));
-				} else {
-					set_umask(parsed)?;
-				}
+				let parsed = parse_symbolic_umask(mode, context.shell.virtual_umask())?;
+				context.shell.set_virtual_umask(u32::from(parsed));
 			}
 		} else {
-			let umask = if protected {
-				context.shell.virtual_umask()
-			} else {
-				get_umask()?
-			};
+			let umask = context.shell.virtual_umask();
 
 			let formatted = if self.symbolic_output {
 				let u = symbolic_mask_from_bits((!umask & 0o700) >> 6);
@@ -78,27 +62,6 @@ impl builtins::Command for UmaskCommand {
 
 		Ok(ExecutionResult::success())
 	}
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn get_umask() -> Result<u32, Error> {
-	let status = fs::read_to_string("/proc/self/status")?;
-	status
-		.lines()
-		.find_map(|line| line.strip_prefix("Umask:"))
-		.and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
-		.ok_or_else(|| ErrorKind::InvalidUmask.into())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[expect(
-	clippy::unnecessary_wraps,
-	reason = "platform-specific implementations share a fallible API"
-)]
-fn get_umask() -> Result<u32, Error> {
-	let u = stat::umask(stat::Mode::empty());
-	stat::umask(u);
-	Ok(u32::from(u.bits()))
 }
 
 fn parse_symbolic_umask(mode: &str, current_umask: u32) -> Result<stat::mode_t, Error> {
@@ -174,13 +137,6 @@ fn parse_symbolic_umask(mode: &str, current_umask: u32) -> Result<stat::mode_t, 
 	} else {
 		Err(ErrorKind::InvalidUmask.into())
 	}
-}
-
-fn set_umask(value: stat::mode_t) -> Result<(), Error> {
-	// value of mode_t can be platform dependent
-	let mode = stat::Mode::from_bits(value).ok_or_else(|| ErrorKind::InvalidUmask)?;
-	stat::umask(mode);
-	Ok(())
 }
 
 fn symbolic_mask_from_bits(bits: u32) -> String {

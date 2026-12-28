@@ -11,9 +11,8 @@ use std::{
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser, parser::ValuesRef};
 use omp_shell::{ShellExtensions, builtins::Registration};
-#[cfg(unix)]
-use rustix::fs;
 
+#[cfg(unix)]
 #[cfg(not(windows))]
 use crate::support::mode;
 #[cfg(all(unix, target_os = "linux"))]
@@ -41,17 +40,17 @@ struct Config {
 }
 
 #[cfg(windows)]
-fn get_mode(_matches: &ArgMatches) -> Result<u32, String> {
+fn get_mode(_matches: &ArgMatches, _umask: u32) -> Result<u32, String> {
 	Ok(DEFAULT_PERM)
 }
 
 #[cfg(not(windows))]
-fn get_mode(matches: &ArgMatches) -> Result<u32, String> {
+fn get_mode(matches: &ArgMatches, umask: u32) -> Result<u32, String> {
 	if let Some(mode_arg) = matches.get_one::<String>(options::MODE) {
-		mode::parse_chmod(DEFAULT_PERM, mode_arg, true, mode::get_umask())
+		mode::parse_chmod(DEFAULT_PERM, mode_arg, true, umask)
 	} else {
 		// If no mode argument is specified, return the mode derived from umask.
-		Ok(!mode::get_umask() & DEFAULT_PERM)
+		Ok(!umask & DEFAULT_PERM)
 	}
 }
 
@@ -136,7 +135,7 @@ impl Utility for Mkdir {
 			.matches
 			.get_many::<OsString>(options::DIRS)
 			.unwrap_or_default();
-		let config = match get_mode(&self.matches) {
+		let config = match get_mode(&self.matches, host.umask()) {
 			Ok(mode) => Config {
 				recursive: self.matches.get_flag(options::PARENTS),
 				mode,
@@ -265,32 +264,17 @@ fn create_dir(
 	create_single_dir(path, is_parent, config, host)
 }
 
-/// Restores the process umask when directory creation finishes or unwinds.
-#[cfg(unix)]
-#[must_use]
-struct UmaskGuard(fs::Mode);
-
-#[cfg(unix)]
-impl UmaskGuard {
-	fn set(new_mask: fs::Mode) -> Self {
-		let old_mask = rustix::process::umask(new_mask);
-		Self(old_mask)
-	}
-}
-
-#[cfg(unix)]
-impl Drop for UmaskGuard {
-	fn drop(&mut self) {
-		rustix::process::umask(self.0);
-	}
-}
-
+/// Creates a directory with `mode`. The umask belongs to the whole process, so
+/// it stays; the bits it took are added once the directory is there, which was
+/// never open to more users than asked for.
 #[cfg(unix)]
 fn create_dir_with_mode(place: &Place, mode: u32) -> io::Result<()> {
-	// GNU mkdir creates with the exact requested mode atomically by temporarily
-	// disabling the process umask.
-	let _guard = UmaskGuard::set(fs::Mode::empty());
-	place.create_dir(mode)
+	if mode & 0o777 & omp_shell::process_umask() == 0 {
+		return place.create_dir(mode);
+	}
+	// Its owner must be able to open it for that.
+	place.create_dir(mode | 0o500)?;
+	place.set_dir_mode(mode)
 }
 
 #[cfg(not(unix))]
@@ -318,7 +302,7 @@ fn create_single_dir(
 	#[cfg(unix)]
 	let create_mode = if is_parent {
 		// Parents made by `-p` use the umask-derived mode with `u+wx` restored.
-		(!mode::get_umask() & 0o777) | 0o300
+		(!host.umask() & 0o777) | 0o300
 	} else {
 		config.mode
 	};
@@ -344,7 +328,7 @@ fn create_single_dir(
 				let acl_perm_bits = fsxattr::get_acl_perm_bits_from_xattr(&fs_path);
 				if acl_perm_bits != 0 {
 					place
-						.set_mode(create_mode | acl_perm_bits)
+						.set_dir_mode(create_mode | acl_perm_bits)
 						.map_err(|source| {
 							MkdirError::io_with_context(
 								source,
@@ -380,6 +364,36 @@ mod tests {
 
 	use super::Mkdir;
 	use crate::host::run_util;
+
+	/// The mode is exact and the umask of the process stays, also with many at
+	/// once and beside threads that create files.
+	#[cfg(unix)]
+	#[test]
+	fn directories_get_exact_modes_and_the_umask_stays() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let root = tempfile::tempdir().expect("directory");
+		let mode =
+			|path: &std::path::Path| fs::metadata(path).expect("entry").permissions().mode() & 0o7777;
+		fs::write(root.path().join("probe"), "").expect("file");
+		let plain = mode(&root.path().join("probe"));
+		std::thread::scope(|scope| {
+			for thread in 0..8 {
+				let root = root.path();
+				scope.spawn(move || {
+					for round in 0..50 {
+						let name = format!("d-{thread}-{round}");
+						let (code, _) = run_util::<Mkdir>(&["-m", "777", &name], "", root);
+						assert_eq!(code, 0);
+						assert_eq!(mode(&root.join(&name)), 0o777);
+						let file = root.join(format!("f-{thread}-{round}"));
+						fs::write(&file, "").expect("file");
+						assert_eq!(mode(&file), plain, "the umask changed");
+					}
+				});
+			}
+		});
+	}
 
 	#[test]
 	fn creates_relative_operand_under_host_cwd() {

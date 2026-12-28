@@ -198,15 +198,19 @@ impl Place {
 		}
 	}
 
-	/// Changes the permission bits.
-	#[cfg(target_os = "linux")]
-	pub(crate) fn set_mode(&self, mode: u32) -> io::Result<()> {
-		use std::os::unix::fs::PermissionsExt as _;
-
-		match self {
-			Self::Named(path) => fs::set_permissions(path, fs::Permissions::from_mode(mode)),
-			Self::Held(site) => site.dir.chmod_at(&site.name, mode),
-		}
+	/// Changes the permission bits of the directory here, and keeps the others,
+	/// such as a set-group-ID bit that the directory above handed down. The name
+	/// may lead elsewhere by now, also to another name of a protected file, so
+	/// it is opened as a directory first.
+	pub(crate) fn set_dir_mode(&self, mode: u32) -> io::Result<()> {
+		let dir = match self {
+			Self::Named(path) => DirFd::open(path, SymlinkBehavior::NoFollow)?,
+			Self::Held(site) => site
+				.dir
+				.open_subdir(&site.name, SymlinkBehavior::NoFollow)?,
+		};
+		let others = u32::from(dir.stat()?.st_mode) & 0o7000;
+		dir.set_mode(mode | others)
 	}
 
 	/// Creates a symbolic link that holds `target`.

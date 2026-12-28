@@ -278,6 +278,8 @@ pub(in crate::server) struct DocumentConfigInputs {
 	/// Extra paths the file tools refuse to write, from the session's sandbox
 	/// list (ADR 0072 D5).
 	pub(in crate::server) protected_writes: Vec<PathBuf>,
+	/// Paths the session's sandbox denies to read by their names.
+	pub(in crate::server) named_reads:      Vec<PathBuf>,
 }
 
 /// The user configuration root the document authority probes for `lsp.json`
@@ -429,6 +431,7 @@ pub(in crate::server) async fn connect_or_start_docserver_with_handoff(
 					workspace_trust:  task_config.workspace_trust,
 					shutdown:         Some(task_shutdown),
 					protected_writes: task_config.protected_writes,
+					named_reads:      task_config.named_reads,
 					server_build:     task_server_build,
 					connections:      task_connections,
 				},

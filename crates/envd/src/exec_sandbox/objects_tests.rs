@@ -211,7 +211,7 @@ fn a_long_search_goes_on_and_is_said() {
 	// The search cannot end before the lock is free, so the wait is over first.
 	let early = {
 		let mut state = registry.state.lock();
-		state.searching = true;
+		state.started = Some(Instant::now());
 		state.give_up(Duration::ZERO);
 		drop(state);
 		registry.names()
@@ -232,8 +232,127 @@ fn a_name_under_a_scope_is_told() {
 	let (_tree, base) = tree();
 	link(&base, "work/one");
 	let denied = [base.join("denied")];
-	assert!(has_name_under(&denied, &base.join("work")));
-	assert!(!has_name_under(&denied, &base.join("away")));
+	assert!(names_under(&denied, &base.join("work")).held);
+	assert!(!names_under(&denied, &base.join("away")).held);
+}
+
+/// Not only who began a search waits for it.
+#[test]
+fn every_caller_waits_for_a_running_search() {
+	let (_tree, base) = tree();
+	link(&base, "work/one");
+	let registry = registry(&base, Duration::from_secs(20));
+	registry.state.lock().started = Some(Instant::now());
+	std::thread::scope(|scope| {
+		let callers = [(); 3].map(|()| scope.spawn(|| registry.names()));
+		std::thread::sleep(Duration::from_millis(200));
+		assert!(callers.iter().all(|caller| !caller.is_finished()));
+		registry.search();
+		for caller in callers {
+			let names = caller.join().expect("names");
+			assert_eq!(paths(&base, &names), ["work/one"]);
+			assert_eq!(names.note, None);
+		}
+	});
+}
+
+/// Who comes later waits no longer than the first: the time counts from the
+/// start of the search.
+#[test]
+fn the_wait_counts_from_the_start_of_the_search() {
+	let (_tree, base) = tree();
+	let registry = registry(&base, Duration::from_secs(20));
+	registry.state.lock().started = Instant::now().checked_sub(Duration::from_secs(20));
+	let start = Instant::now();
+	let note = registry.names().note.expect("a note");
+	assert!(note.contains("goes on"), "{note}");
+	assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// The content of a denied file stays denied under its other names when the
+/// denied name is replaced, as an editor does, or removed.
+#[test]
+fn names_outlive_the_denied_one() {
+	for replaced in [true, false] {
+		let (_tree, base) = tree();
+		link(&base, "work/one");
+		link(&base, "work/two");
+		let registry = registry(&base, LONGEST_WAIT);
+		let before = registry.names();
+		assert_eq!(paths(&base, &before), ["work/one", "work/two"]);
+		let key = base.join("denied/key");
+		if replaced {
+			fs::write(base.join("denied/new"), "new").expect("file");
+			fs::rename(base.join("denied/new"), &key).expect("replaced");
+		} else {
+			fs::remove_file(&key).expect("removed");
+		}
+		let names = registry.names();
+		assert_eq!(paths(&base, &names), ["work/one", "work/two"], "replaced: {replaced}");
+		assert!(names.aliases.iter().all(|alias| alias.denied.read));
+		let note = names.note.clone().expect("a note");
+		let one = base.join("work/one");
+		let told = format!("{} stays denied: it is what {}", one.display(), key.display());
+		assert!(note.contains(&*told), "{note}");
+
+		// One is left, and it is renamed. Then nothing of the file is left.
+		fs::remove_file(&one).expect("removed");
+		fs::rename(base.join("work/two"), base.join("work/three")).expect("renamed");
+		let names = registry.names();
+		assert_eq!(paths(&base, &names), ["work/three"], "replaced: {replaced}");
+		let status = |name: &str| fs::metadata(base.join(name)).expect("status");
+		assert!(
+			names
+				.formerly_denied(&status("work/three"))
+				.is_some_and(|denied| denied.read)
+		);
+		fs::write(base.join("work/plain"), "").expect("file");
+		assert_eq!(names.formerly_denied(&status("work/plain")), None);
+		fs::remove_file(base.join("work/three")).expect("removed");
+		assert!(registry.names().aliases.is_empty());
+	}
+}
+
+/// What the check before an approval does not look at is told.
+#[test]
+fn a_scope_that_is_not_searched_whole_is_told() {
+	let (_tree, base) = tree();
+	link(&base, "away/one");
+	let denied = [base.join("denied")];
+	let late = names_under_within(&denied, &base.join("work"), Duration::ZERO);
+	let missed = late.missed.expect("a note");
+	assert!(late.held && missed.contains("takes longer"), "{missed}");
+
+	let closed = base.join("work/closed");
+	fs::create_dir(&closed).expect("directory");
+	fs::set_permissions(&closed, fs::Permissions::from_mode(0)).expect("mode");
+	let readable = fs::read_dir(&closed).is_ok();
+	let under = names_under(&denied, &base.join("work"));
+	fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).expect("mode");
+	if !readable {
+		let missed = under.missed.expect("a note");
+		assert!(!under.held && missed.contains(&*closed.display().to_string()), "{missed}");
+	}
+}
+
+/// The objects of a repository are not looked at one by one, nor are those of
+/// its large files; a directory that only has such a name is.
+#[test]
+fn object_stores_are_told() {
+	let (_tree, base) = tree();
+	for directory in ["git/objects", "git/lfs/objects", "plain/objects", "plain/lfs/objects"] {
+		fs::create_dir_all(base.join(directory)).expect("directories");
+	}
+	fs::write(base.join("git/HEAD"), "").expect("file");
+	for (directory, store) in [
+		("git/objects", true),
+		("git/lfs/objects", true),
+		("git/lfs", false),
+		("plain/objects", false),
+		("plain/lfs/objects", false),
+	] {
+		assert_eq!(is_object_store(&base.join(directory)), store, "{directory}");
+	}
 }
 
 /// What the search costs, printed for a report and not judged:

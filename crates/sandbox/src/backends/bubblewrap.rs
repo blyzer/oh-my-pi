@@ -164,6 +164,20 @@ fn compile_with_helper(
 		// Bubblewrap creates the mount point when it made no such node.
 		argv.extend(["--dev-bind", "/dev/null", "/dev/console"].map(OsString::from));
 	}
+	let pins = pinned_directories(&writable_roots, spec.read_deny.iter().chain(&spec.write_deny));
+	let below_overrides = spec
+		.write_override
+		.iter()
+		.flat_map(|path| pinned_directories(slice::from_ref(path), &spec.read_deny));
+	let pinned = pins
+		.iter()
+		.cloned()
+		.chain(below_overrides)
+		.collect::<BTreeSet<_>>();
+	let hides_pins = !pinned.is_empty() && can_refuse_user_namespaces();
+	if hides_pins {
+		push_hidden_pins(&mut argv, &pinned);
+	}
 	let private_views_end = argv.len();
 	if spec.allow_temp {
 		for root in &temporary_writable {
@@ -175,7 +189,7 @@ fn compile_with_helper(
 			push_bind(&mut argv, "--bind", path);
 		}
 	}
-	let pins = pinned_directories(&writable_roots, spec.read_deny.iter().chain(&spec.write_deny));
+	let pins = if hides_pins { BTreeSet::new() } else { pins };
 	push_pins(&mut argv, &pins, None);
 	for socket in &spec.unix_sockets {
 		push_bind(&mut argv, "--bind", socket);
@@ -225,6 +239,9 @@ fn compile_with_helper(
 	let read_pins = pinned_directories(&writable_roots, &spec.read_deny);
 	for path in &spec.write_override {
 		push_bind(&mut argv, "--bind", path);
+		if hides_pins {
+			continue;
+		}
 		push_pins(&mut argv, &read_pins, Some(path));
 		let outside = pinned_directories(slice::from_ref(path), &spec.read_deny);
 		push_pins(&mut argv, &outside.difference(&read_pins).cloned().collect(), None);
@@ -305,6 +322,9 @@ fn compile_with_helper(
 	argv.extend(spec.args.iter().cloned());
 
 	let mut plan = Plan::new(Backend::Bubblewrap, requested, enforced, argv, true);
+	if !pinned.is_empty() {
+		plan.add_caveat(Caveat::general(pin_caveat(&pinned, hides_pins)));
+	}
 	plan.add_caveat(Caveat::general(
 		"Bubblewrap seccomp denies ptrace, process_vm access, pidfd_getfd, io_uring, and pidfd \
 		 signals in every network mode, also between processes inside the sandbox",
@@ -610,10 +630,9 @@ fn effective_writable_roots(spec: &SandboxSpec, temporary_writable: &[PathBuf]) 
 ///
 /// The kernel refuses to rename or exchange a mount point, so nothing that is
 /// mounted over a protected path can be moved. A directory above it can, and
-/// what it holds is then out of the rule for the next command. Bound onto
-/// themselves, these directories are mount points too. The price is that a
-/// rename or a hard link between one of them and its surroundings fails with
-/// `EXDEV`, as between two file systems; `mv` copies then.
+/// what it holds is then out of the rule for the next command. So these
+/// directories are made mount points too, see [`push_hidden_pins`] and
+/// [`push_pins`].
 fn pinned_directories<'a>(
 	writable_roots: &[PathBuf],
 	protected: impl IntoIterator<Item = &'a PathBuf>,
@@ -633,7 +652,106 @@ fn pinned_directories<'a>(
 		.collect()
 }
 
-/// Binds `pins` onto themselves from the top down, or only those below a
+/// Where the hidden mounts of [`push_hidden_pins`] are attached, in the private
+/// `/dev`.
+const HIDDEN_PINS: &str = "/dev/.omp-pins";
+
+/// Makes `pins` mount points without a mount in the view of the command.
+///
+/// The kernel refuses to move a directory that is a mount point of any mount in
+/// the namespace, whichever path leads there. So the directory above each pin
+/// is bound to a place of its own, the pin is bound onto itself there, and an
+/// empty file system covers that place. The workspace stays one mount, and
+/// files move freely in and out of the pinned directories.
+///
+/// Only the owner of the namespace could take these mounts away, and a command
+/// owns one that it makes: it could leave the hidden mounts behind and move the
+/// directory there. So it must not make any, see
+/// [`can_refuse_user_namespaces`].
+fn push_hidden_pins(argv: &mut Vec<OsString>, pins: &BTreeSet<PathBuf>) {
+	let mut parents = BTreeMap::<&Path, Vec<&Path>>::new();
+	for pin in pins {
+		if let Some(parent) = pin.parent() {
+			parents.entry(parent).or_default().push(pin);
+		}
+	}
+	argv.extend(["--unshare-user", "--disable-userns", "--dir", HIDDEN_PINS].map(OsString::from));
+	for (index, (parent, pins)) in parents.into_iter().enumerate() {
+		let place = Path::new(HIDDEN_PINS).join(index.to_string());
+		argv.extend([
+			OsString::from("--ro-bind-try"),
+			parent.as_os_str().to_owned(),
+			place.clone().into_os_string(),
+		]);
+		for pin in pins {
+			argv.extend([
+				OsString::from("--ro-bind-try"),
+				pin.as_os_str().to_owned(),
+				place
+					.join(pin.file_name().unwrap_or_default())
+					.into_os_string(),
+			]);
+		}
+	}
+	argv.extend(["--tmpfs", HIDDEN_PINS, "--remount-ro", HIDDEN_PINS].map(OsString::from));
+}
+
+/// Whether Bubblewrap can keep a command from making user namespaces here.
+/// Asked once per process; `--disable-userns` came with version 0.8.
+fn can_refuse_user_namespaces() -> bool {
+	#[cfg(not(target_os = "linux"))]
+	{
+		false
+	}
+	#[cfg(target_os = "linux")]
+	{
+		static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		*CAN.get_or_init(|| {
+			Command::new(launcher())
+				.args(["--unshare-all", "--unshare-user", "--disable-userns"])
+				.args(["--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"])
+				.args(["--dir", HIDDEN_PINS, "--tmpfs", HIDDEN_PINS, "--remount-ro", HIDDEN_PINS])
+				.args(["--", "/bin/true"])
+				.output()
+				.is_ok_and(|output| output.status.success())
+		})
+	}
+}
+
+/// Says what keeps the directories above protected files in place, and what a
+/// command cannot do because of it.
+fn pin_caveat(pins: &BTreeSet<PathBuf>, hidden: bool) -> String {
+	const NAMED: usize = 3;
+
+	let mut names = pins
+		.iter()
+		.take(NAMED)
+		.map(|path| path.display().to_string())
+		.collect::<Vec<_>>()
+		.join(", ");
+	if pins.len() > NAMED {
+		names.push_str(&format!(" and {} more", pins.len() - NAMED));
+	}
+	if hidden {
+		format!(
+			"directories above a denied or protected path cannot be moved ({names}), and programs \
+			 cannot create user namespaces because of that (a browser's own sandbox, bwrap, podman)"
+		)
+	} else {
+		format!(
+			"directories above a denied or protected path are mounts of their own ({names}): moving \
+			 or hard-linking a file into or out of one fails with \"Invalid cross-device link\", so \
+			 copy and delete instead; Bubblewrap 0.8 or later avoids this"
+		)
+	}
+}
+
+/// Binds `pins` onto themselves, for hosts without [`push_hidden_pins`]. The
+/// price is that a rename or a hard link between one of them and its
+/// surroundings fails with `EXDEV`, as between two file systems; `mv` copies
+/// then.
+///
+/// Works from the top down, or only on those below a
 /// directory that was just mounted and covers them. One that is gone when a
 /// command starts is left out.
 fn push_pins(argv: &mut Vec<OsString>, pins: &BTreeSet<PathBuf>, below: Option<&Path>) {
@@ -1028,6 +1146,45 @@ mod tests {
 			)
 			.expect("plan");
 			let argv = plan.argv().to_vec();
+			let relative = |path: &OsString| {
+				Path::new(path)
+					.strip_prefix(&ws)
+					.expect("in the workspace")
+					.to_path_buf()
+			};
+			// With hidden pins the view holds no mount for them. Each is bound onto
+			// itself below its own parent, and all of that is covered in the end.
+			let mut hidden = Vec::new();
+			for (at, _) in argv
+				.iter()
+				.enumerate()
+				.filter(|(_, word)| *word == "--ro-bind-try")
+			{
+				let place = Path::new(&argv[at + 2]);
+				assert!(place.starts_with(HIDDEN_PINS), "{place:?}");
+				let holder = place.parent().expect("a parent");
+				if holder == Path::new(HIDDEN_PINS) {
+					continue;
+				}
+				let above = argv
+					.windows(3)
+					.find(|words| words[0] == "--ro-bind-try" && Path::new(&words[2]) == holder)
+					.expect("the parent is bound");
+				assert_eq!(Path::new(&argv[at + 1]).parent(), Some(Path::new(&above[1])));
+				assert!(
+					argv[at..]
+						.windows(2)
+						.any(|words| words[0] == "--tmpfs" && words[1] == HIDDEN_PINS),
+					"the place is covered"
+				);
+				hidden.push(relative(&argv[at + 1]));
+			}
+			if !hidden.is_empty() {
+				assert!(argv.iter().any(|word| word == "--disable-userns"));
+				assert!(!argv.iter().any(|word| word == "--bind-try"));
+				hidden.sort();
+				return hidden;
+			}
 			argv
 				.iter()
 				.enumerate()

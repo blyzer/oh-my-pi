@@ -224,6 +224,7 @@ pub(crate) struct Host {
 	cwd:                   PathBuf,
 	env:                   HashMap<String, String>,
 	path_policy:           Option<Arc<dyn PathPolicy>>,
+	umask:                 u32,
 	/// Process-substitution pipes this invocation's `/dev/fd/<n>` arguments
 	/// name; kept open for the utility's lifetime.
 	substituted:           SubstitutedFds,
@@ -268,6 +269,11 @@ impl Host {
 	/// one implementation backs several builtins (`grep` and `rg`).
 	pub fn name(&self) -> &str {
 		&self.name
+	}
+
+	/// The umask of the shell that runs the utility.
+	pub const fn umask(&self) -> u32 {
+		self.umask
 	}
 
 	/// The shell working directory that relative paths resolve against.
@@ -1903,6 +1909,7 @@ fn build_host<SE: ShellExtensions>(
 		cwd: context.shell.working_dir().to_path_buf(),
 		env,
 		path_policy: context.params.path_policy().cloned(),
+		umask: context.shell.virtual_umask(),
 		substituted: SubstitutedFds::default(),
 		spawn_wrapper,
 		#[cfg(unix)]
@@ -2192,6 +2199,7 @@ mod testing {
 				cwd: cwd.into(),
 				env: HashMap::new(),
 				path_policy: None,
+				umask: omp_shell::process_umask(),
 				substituted: SubstitutedFds::default(),
 				spawn_wrapper: None,
 				#[cfg(unix)]

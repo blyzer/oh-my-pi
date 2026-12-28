@@ -15,6 +15,8 @@
 //!
 //! Implements the shell abstraction, interpreter, and supporting facilities.
 /// Static policy analysis for parsed shell programs.
+pub use umask::process_umask;
+
 pub mod analysis;
 pub mod arithmetic;
 mod braceexpansion;
@@ -54,6 +56,7 @@ pub mod tests;
 pub mod timing;
 pub mod trace_categories;
 pub mod traps;
+mod umask;
 pub mod variables;
 mod wellknownvars;
 

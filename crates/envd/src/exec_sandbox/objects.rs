@@ -75,6 +75,12 @@ struct Object {
 	denied:  Denied,
 	/// The names that lie under no rule.
 	unknown: u64,
+	/// When the file was made. An inode number is used again after a file is
+	/// gone.
+	born:    Option<SystemTime>,
+	/// Whether no rule names the file any more: its denied name was replaced or
+	/// removed.
+	gone:    bool,
 }
 
 /// The state of a file that tells whether its names changed.
@@ -149,6 +155,8 @@ impl Linked {
 					links:   Links::of(file),
 					denied:  Denied::default(),
 					unknown: file.nlink(),
+					born:    file.created().ok(),
+					gone:    false,
 				});
 				let denied = denied(path);
 				object.denied.read |= denied.read;
@@ -187,6 +195,39 @@ impl Linked {
 
 	pub(super) fn denied(&self, file: &fs::Metadata) -> Option<Denied> {
 		self.objects.get(&id(file)).map(|object| object.denied)
+	}
+
+	/// Adds the files of `known` that no rule names any more, as far as they may
+	/// still have a name: the content that was denied is in them.
+	fn carry(&mut self, known: &Found) {
+		for file in &known.files {
+			// With one name left it is no longer listed, but a rule still names it.
+			let ruled = self.objects.contains_key(&file.id)
+				|| self.files.iter().any(|(_, links)| links.id == file.id)
+				|| fs::symlink_metadata(&file.path).is_ok_and(|status| id(&status) == file.id);
+			if ruled {
+				continue;
+			}
+			let standing = known
+				.aliases
+				.iter()
+				.filter(|alias| alias.id == file.id)
+				.filter_map(|alias| fs::symlink_metadata(&alias.path).ok())
+				.find(|status| id(status) == file.id && status.created().ok() == file.born);
+			let links = standing.as_ref().map_or(
+				// Renamed perhaps, so it is searched for.
+				Links { id: file.id, number: file.number.max(2) - 1, changed: (0, 0) },
+				Links::of,
+			);
+			self.objects.insert(file.id, Object {
+				path: file.path.clone(),
+				links,
+				denied: file.denied,
+				unknown: links.number,
+				born: file.born,
+				gone: true,
+			});
+		}
 	}
 
 	/// Names the files that have names no rule covers.
@@ -246,7 +287,8 @@ struct State {
 	/// The found names that get a rule.
 	aliases:    Arc<[Alias]>,
 	note:       Option<Str>,
-	searching:  bool,
+	/// When the search that is running began.
+	started:    Option<Instant>,
 	/// Counts the changes of the names and of the note.
 	generation: u64,
 }
@@ -258,6 +300,19 @@ struct Found {
 	wanted:     Vec<(Links, u64)>,
 	aliases:    Vec<Alias>,
 	unreadable: Vec<PathBuf>,
+	/// The same files, to know them when their denied name is gone.
+	files:      Vec<Known>,
+}
+
+/// A denied file with other names.
+#[derive(Clone)]
+struct Known {
+	id:     Id,
+	path:   PathBuf,
+	denied: Denied,
+	number: u64,
+	born:   Option<SystemTime>,
+	gone:   bool,
 }
 
 /// The other names that are known at one moment.
@@ -275,6 +330,18 @@ impl Names {
 	/// when one got or lost a name.
 	pub(super) fn are_current(&self) -> bool {
 		self.registry.names().generation == self.generation
+	}
+
+	/// What is refused for `file` because it was a denied one, although no rule
+	/// names it any more.
+	pub(super) fn formerly_denied(&self, file: &fs::Metadata) -> Option<Denied> {
+		let state = self.registry.state.lock();
+		let known = state
+			.found
+			.files
+			.iter()
+			.find(|known| known.gone && known.id == id(file))?;
+		(known.born == file.created().ok()).then_some(known.denied)
 	}
 }
 
@@ -306,37 +373,69 @@ pub(super) fn names(read: &[PathBuf], write: &[PathBuf], search: &[&Path]) -> Na
 	registry.names()
 }
 
+/// What [`names_under`] tells.
+pub(super) struct Under {
+	/// Whether a name lies there, or that could not be told in
+	/// [`LONGEST_WAIT`].
+	pub(super) held:   bool,
+	/// What was not looked at, for the user and the model.
+	pub(super) missed: Option<Str>,
+}
+
 /// Whether a name of what `denied` covers lies under `scope`, outside these
-/// rules. Also `true` when that cannot be told in [`LONGEST_WAIT`].
-pub(super) fn has_name_under(denied: &[PathBuf], scope: &Path) -> bool {
+/// rules. Asked before an approval for `scope` is offered.
+pub(super) fn names_under(denied: &[PathBuf], scope: &Path) -> Under {
+	names_under_within(denied, scope, LONGEST_WAIT)
+}
+
+fn names_under_within(denied: &[PathBuf], scope: &Path, wait: Duration) -> Under {
 	let index = Linked::find(&[], denied);
+	let mut under = Under { held: false, missed: None };
 	if index.objects.values().all(|object| object.unknown == 0) {
-		return false;
+		return under;
 	}
 	let Ok(scope) = fs::canonicalize(scope) else {
-		return false;
+		return under;
 	};
-	let end = Instant::now() + LONGEST_WAIT;
+	let end = Instant::now() + wait;
 	let ruled = |path: &Path| denied.iter().any(|rule| path.starts_with(rule));
-	let mut found = false;
+	let mut unreadable = Vec::new();
 	walk(&scope, &ruled, &mut |entry| {
-		found = match entry {
+		match entry {
 			Entry::File(path, file) => {
-				file.nlink() > 1 && index.denied(file).is_some() && !ruled(path)
+				under.held = file.nlink() > 1 && index.denied(file).is_some() && !ruled(path);
 			},
 			Entry::Directory(_) if Instant::now() > end => {
-				tracing::warn!(
-					"sandbox: no approval is offered for {}: the search for other names of protected \
-					 files in it takes longer than {LONGEST_WAIT:?}",
+				under.held = true;
+				under.missed = Some(sf!(
+					"sandbox: no approval is offered for {}: the search for other names (hard links) \
+					 of protected files in it takes longer than {wait:?}",
 					scope.display()
-				);
-				true
+				));
 			},
-			_ => false,
-		};
-		!found
+			Entry::Unreadable(path) => unreadable.push(path.to_path_buf()),
+			_ => {},
+		}
+		!under.held
 	});
-	found
+	if !under.held && !unreadable.is_empty() {
+		let named = unreadable
+			.iter()
+			.take(NAMED)
+			.map(|path| sf!("{}", path.display()))
+			.collect::<Vec<_>>();
+		under.missed = Some(sf!(
+			"sandbox: an approval for {} may also open other names (hard links) of protected files: \
+			 {} directories in it cannot be searched, such as {}",
+			scope.display(),
+			unreadable.len(),
+			join(&named)
+		));
+	}
+	if let Some(missed) = &under.missed {
+		tracing::warn!("{missed}");
+	}
+	under
 }
 
 impl Registry {
@@ -346,21 +445,34 @@ impl Registry {
 
 	fn names(self: &Arc<Self>) -> Names {
 		let mut state = self.state.lock();
-		if !state.searching && state.is_stale() {
-			state.searching = true;
-			let registry = Arc::clone(self);
-			let started = thread::Builder::new()
-				.name("denied-names".to_owned())
-				.spawn(move || registry.search());
-			if started.is_err() {
-				drop(state);
-				self.search();
-				state = self.state.lock();
-			}
-			let end = Instant::now() + self.wait;
-			while state.searching && !self.done.wait_until(&mut state, end).timed_out() {}
-			if state.searching {
+		let limit = Instant::now() + self.wait;
+		let mut searched = false;
+		loop {
+			let started = match state.started {
+				Some(started) => started,
+				None if searched || !state.is_stale() => break,
+				None => {
+					let now = Instant::now();
+					state.started = Some(now);
+					searched = true;
+					let registry = Arc::clone(self);
+					let thread = thread::Builder::new()
+						.name("denied-names".to_owned())
+						.spawn(move || registry.search());
+					if thread.is_err() {
+						drop(state);
+						self.search();
+						state = self.state.lock();
+						continue;
+					}
+					now
+				},
+			};
+			// Everyone waits, whoever began the search, and all to the same end.
+			let end = (started + self.wait).min(limit);
+			if self.done.wait_until(&mut state, end).timed_out() && state.started == Some(started) {
 				state.give_up(self.wait);
+				break;
 			}
 		}
 		Names {
@@ -372,12 +484,10 @@ impl Registry {
 	}
 
 	fn search(&self) {
-		let index = Linked::find(&self.rules.read, &self.rules.write);
-		let known = {
-			let mut state = self.state.lock();
-			state.wanted = index.wanted_note();
-			state.found.clone()
-		};
+		let mut index = Linked::find(&self.rules.read, &self.rules.write);
+		let known = self.state.lock().found.clone();
+		index.carry(&known);
+		self.state.lock().wanted = index.wanted_note();
 		let mut missed = Missed::default();
 		let found = self.find_aliases(&index, known, &mut missed);
 		missed.unreadable.extend(index.unreadable.iter().cloned());
@@ -411,7 +521,7 @@ impl Registry {
 		state.found = found;
 		state.wanted = None;
 		state.index = Some(index);
-		state.searching = false;
+		state.started = None;
 		self.done.notify_all();
 	}
 
@@ -447,6 +557,27 @@ impl Registry {
 				missed.not_found.add(&object.path, names);
 			}
 		}
+		for alias in &found.aliases {
+			if let Some(object) = index.objects.get(&alias.id).filter(|object| object.gone) {
+				missed.kept.push((alias.path.clone(), object.path.clone()));
+			}
+		}
+		let files = index
+			.objects
+			.iter()
+			.filter(|(_, object)| object.unknown > 0)
+			// A gone one that no name leads to any more is told once, then forgotten.
+			.filter(|(id, object)| !object.gone || found.aliases.iter().any(|alias| alias.id == **id))
+			.map(|(id, object)| Known {
+				id:     *id,
+				path:   object.path.clone(),
+				denied: object.denied,
+				number: object.links.number,
+				born:   object.born,
+				gone:   object.gone,
+			})
+			.collect();
+		found.files = files;
 		missed.unreadable.extend(found.unreadable.iter().cloned());
 		found
 	}
@@ -473,9 +604,13 @@ impl Registry {
 		for root in outermost(&search) {
 			walk(root, &ruled, &mut |entry| {
 				match entry {
-					Entry::File(path, file) if file.nlink() > 1 && !ruled(path) => {
+					Entry::File(path, file)
+						if !ruled(path) && (file.nlink() > 1 || objects.contains_key(&id(file))) =>
+					{
 						let id = id(file);
-						if let Some(object) = objects.get(&id).filter(|object| object.unknown > 0) {
+						if let Some(object) = objects.get(&id).filter(|object| {
+							object.unknown > 0 && (!object.gone || object.born == file.created().ok())
+						}) {
 							found.aliases.push(Alias {
 								path: path.to_path_buf(),
 								denied: object.denied,
@@ -567,6 +702,9 @@ struct Missed {
 	beyond:     Missing,
 	unreadable: Vec<PathBuf>,
 	crowded:    Option<PathBuf>,
+	/// Names of files that no rule names any more, each with the denied name the
+	/// file had. They stay denied.
+	kept:       Vec<(PathBuf, PathBuf)>,
 }
 
 impl Missed {
@@ -596,10 +734,22 @@ impl Missed {
 				path.display()
 			));
 		}
-		if said.is_empty() {
-			return None;
+		let mut notes = Vec::new();
+		if !said.is_empty() {
+			notes.push(sf!("{NOTE} {}", join(&said)));
 		}
-		Some(sf!("{NOTE} {}", join(&said)))
+		self.kept.sort();
+		for (path, file) in self.kept.iter().take(NAMED) {
+			notes.push(sf!(
+				"sandbox: {} stays denied: it is what {} was before that was replaced or removed",
+				path.display(),
+				file.display()
+			));
+		}
+		if let Some(more) = self.kept.len().checked_sub(NAMED).filter(|more| *more > 0) {
+			notes.push(sf!("sandbox: {more} more names of such files stay denied"));
+		}
+		(!notes.is_empty()).then(|| join(&notes))
 	}
 }
 
@@ -633,11 +783,19 @@ fn outermost<'a>(roots: impl IntoIterator<Item = &'a PathBuf>) -> Vec<&'a Path> 
 	sorted
 }
 
-/// Whether `directory` holds the objects of a git repository. `git clone` links
-/// these between repositories, thousands at a time, and each is named by the
-/// hash of its content. A rule against writes covers them by name only.
+/// Whether `directory` holds the objects of a git repository or of its large
+/// files. `git clone` links these between repositories, thousands at a time,
+/// and each is named by the hash of its content. A rule against writes covers
+/// them by name only.
 fn is_object_store(directory: &Path) -> bool {
-	directory.ends_with("objects") && directory.with_file_name("HEAD").is_file()
+	let repository = if directory.ends_with("lfs/objects") {
+		directory.parent().and_then(Path::parent)
+	} else if directory.ends_with("objects") {
+		directory.parent()
+	} else {
+		None
+	};
+	repository.is_some_and(|repository| repository.join("HEAD").is_file())
 }
 
 /// What [`walk`] comes across.

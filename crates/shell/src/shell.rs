@@ -378,7 +378,9 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 		self.depth > 0
 	}
 
-	pub(crate) const fn virtual_umask(&self) -> u32 {
+	/// The permission bits this shell takes from what it creates. The process
+	/// has its own mask, which all its threads share and no shell changes.
+	pub const fn virtual_umask(&self) -> u32 {
 		self.virtual_umask
 	}
 

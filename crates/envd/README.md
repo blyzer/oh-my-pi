@@ -68,7 +68,17 @@ client and framing boundary; it does not contain an alternate host.
   at most 256 names get a rule. Whenever names are missing (not found, beyond
   the limit, in a directory that cannot be read, or not searched yet), the log
   and a note in the session say so, with the file and the number. Such a
-  search warns; it does not refuse external programs.
+  search warns; it does not refuse external programs. When the denied name of
+  a file is replaced or removed, its other known names stay denied for as long
+  as the process runs, and a note names them.
+  The directories between a writable root and a denied path cannot be moved.
+  On Linux with Bubblewrap 0.8 or later they are held by mounts outside the
+  command's view, so files move freely in and out of them; in return programs
+  get no user namespaces while such a nested path is denied (a browser's own
+  sandbox, bwrap and podman need them). With an older Bubblewrap each of these
+  directories is a mount of its own, and a rename or a hard link across it
+  fails with `EXDEV`. The sandbox note says which case applies and names the
+  directories.
   The sandbox's in-shell path check walks each path as the kernel does
   (links followed in place, `..` applied after them) and a redirection opens
   exactly the path it judged. Under the default `host` read mode reads follow
