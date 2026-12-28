@@ -1182,14 +1182,18 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 						let compound = compound.clone();
 						let redirects = redirects.clone();
 						let mut params = params;
-						Ok(ExecutionSpawnResult::StartedTask(tokio::spawn(async move {
-							if let Some(redirects) = &redirects {
-								for redirect in &redirects.0 {
-									setup_redirect(&mut shell, &mut params, redirect).await?;
+						Ok(commands::spawn_stage(async move {
+							let result = async {
+								if let Some(redirects) = &redirects {
+									for redirect in &redirects.0 {
+										setup_redirect(&mut shell, &mut params, redirect).await?;
+									}
 								}
+								compound.execute(&mut shell, &params).await
 							}
-							compound.execute(&mut shell, &params).await
-						})))
+							.await;
+							commands::contain_stage_error(result, &shell, &mut params.stderr(&shell))
+						}))
 					},
 					mut shell => {
 						if let Some(redirects) = redirects {

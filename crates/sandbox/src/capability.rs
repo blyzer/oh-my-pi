@@ -97,6 +97,12 @@ pub enum Capability {
 	#[serde(rename = "fs.write.scope")]
 	FsWriteScope,
 	/// Prevent access to host local IPC endpoints.
+	///
+	/// Bubblewrap claims it unless the network is enabled: no Unix socket of the
+	/// host can be reached by name, and System V and POSIX IPC are private. Two
+	/// things are outside the claim: descriptors that the launcher passes on,
+	/// and named pipes in the readable view, which open for writing even under
+	/// a read-only mount.
 	#[strum(serialize = "ipc.restrict")]
 	#[serde(rename = "ipc.restrict")]
 	IpcRestrict,

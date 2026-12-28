@@ -54,5 +54,6 @@ anyhow.workspace = true
 insta.workspace = true
 parking_lot.workspace = true
 pretty_assertions.workspace = true
+proptest.workspace = true
 serde.workspace = true
 tempfile.workspace = true

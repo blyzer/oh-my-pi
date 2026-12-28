@@ -8,6 +8,8 @@ use std::{
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	sync::Arc,
+	thread,
+	time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -52,8 +54,14 @@ impl MarkedChild {
 			.expect("marked child");
 		let marked = Self(child);
 		// Without this the tests below would pass on a runner that hides the child.
-		let environ = fs::read(marked.directory().join("environ")).expect("child environment");
-		assert!(contains_marker(&environ), "the marker must be in the child's environment");
+		// `spawn` returns while the kernel still sets up the new program, and until
+		// it has, the file is empty.
+		let environ = marked.directory().join("environ");
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !contains_marker(&fs::read(&environ).expect("child environment")) {
+			assert!(Instant::now() < deadline, "the marker must be in the child's environment");
+			thread::sleep(Duration::from_millis(1));
+		}
 		marked
 	}
 

@@ -136,8 +136,8 @@ pub fn compile(
 		 filesystem rules",
 	));
 	plan.add_caveat(Caveat::general(
-		"Landlock seccomp always denies ptrace, process_vm access, and io_uring, and kill-family \
-		 signals",
+		"Landlock seccomp always denies ptrace, process_vm access, pidfd_getfd, and io_uring, and \
+		 kill-family signals",
 	));
 	if spec.network == NetworkMode::Disabled && !spec.unix_sockets.is_empty() {
 		plan.add_caveat(Caveat::capability(
@@ -302,12 +302,17 @@ pub fn run_child_entry() -> Result<(), SandboxError> {
 
 /// Seccomp filters the helper can install, by the name it takes in its argv.
 ///
-/// Every mode denies `ptrace`, `process_vm_*`, `io_uring`, and
+/// Every mode denies `ptrace`, `process_vm_*`, `pidfd_getfd`, `io_uring`, and
 /// `pidfd_send_signal`. Every mode except [`Self::EnabledPidNamespace`] denies
 /// the `kill` family too.
+///
+/// "Unix socketpairs only" means connected pairs, stream or seqpacket. Datagram
+/// and raw Unix sockets are denied, alone or in a pair, because they can send
+/// to any host socket whose name they know.
 #[derive(Clone, Copy, Debug, Eq, EnumString, IntoStaticStr, PartialEq)]
 pub enum FilterMode {
-	/// No network; Unix socketpairs only.
+	/// No network; Unix socketpairs only. A Unix stream or seqpacket socket can
+	/// be created outside a pair, but not connected.
 	#[strum(serialize = "disabled-strict")]
 	DisabledStrict,
 	/// No network; Unix sockets may connect.
@@ -390,6 +395,41 @@ fn deny_addressed_sendto(
 	Ok(())
 }
 
+/// Refuses `socket` or `socketpair` for every domain except `AF_UNIX`, and for
+/// the `AF_UNIX` types that send to a named peer without `connect`: datagram,
+/// and raw, which the kernel turns into datagram. `sendmsg` passes the name
+/// behind a pointer that a filter cannot follow, so the socket itself must not
+/// exist. On a connected stream socket the kernel refuses a name, and on a
+/// connected seqpacket socket it ignores one.
+#[cfg(target_os = "linux")]
+fn unix_connections_only() -> Result<Vec<seccompiler::SeccompRule>, SandboxError> {
+	use seccompiler::{
+		SeccompCmpArgLen,
+		SeccompCmpOp::{MaskedEq, Ne},
+		SeccompCondition, SeccompRule,
+	};
+
+	/// The kernel's `SOCK_TYPE_MASK`: `SOCK_CLOEXEC` and `SOCK_NONBLOCK` share
+	/// the argument with the type.
+	const TYPE_MASK: u64 = 0xf;
+
+	let refused = [
+		(0, Ne, libc::AF_UNIX),
+		(1, MaskedEq(TYPE_MASK), libc::SOCK_DGRAM),
+		(1, MaskedEq(TYPE_MASK), libc::SOCK_RAW),
+	];
+	let rules = refused
+		.into_iter()
+		.map(|(argument, operator, value)| {
+			let condition =
+				SeccompCondition::new(argument, SeccompCmpArgLen::Dword, operator, value as u64)
+					.map_err(seccompiler::Error::from)?;
+			SeccompRule::new(vec![condition]).map_err(seccompiler::Error::from)
+		})
+		.collect::<Result<_, seccompiler::Error>>()?;
+	Ok(rules)
+}
+
 #[cfg(target_os = "linux")]
 fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxError> {
 	use std::collections::BTreeMap;
@@ -405,6 +445,7 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 		libc::SYS_ptrace,
 		libc::SYS_process_vm_readv,
 		libc::SYS_process_vm_writev,
+		libc::SYS_pidfd_getfd,
 		libc::SYS_io_uring_setup,
 		libc::SYS_io_uring_enter,
 		libc::SYS_io_uring_register,
@@ -426,18 +467,8 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 	}
 	match mode {
 		FilterMode::DisabledStrict => {
-			let unix_only = SeccompRule::new(vec![
-				SeccompCondition::new(
-					0,
-					SeccompCmpArgLen::Dword,
-					SeccompCmpOp::Ne,
-					libc::AF_UNIX as u64,
-				)
-				.map_err(seccompiler::Error::from)?,
-			])
-			.map_err(seccompiler::Error::from)?;
-			rules.insert(libc::SYS_socket, vec![unix_only.clone()]);
-			rules.insert(libc::SYS_socketpair, vec![unix_only]);
+			rules.insert(libc::SYS_socket, unix_connections_only()?);
+			rules.insert(libc::SYS_socketpair, unix_connections_only()?);
 			for syscall in [
 				libc::SYS_connect,
 				libc::SYS_accept,
@@ -490,18 +521,8 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 				.map_err(seccompiler::Error::from)?,
 			])
 			.map_err(seccompiler::Error::from)?;
-			let unix_socketpair_only = SeccompRule::new(vec![
-				SeccompCondition::new(
-					0,
-					SeccompCmpArgLen::Dword,
-					SeccompCmpOp::Ne,
-					libc::AF_UNIX as u64,
-				)
-				.map_err(seccompiler::Error::from)?,
-			])
-			.map_err(seccompiler::Error::from)?;
 			rules.insert(libc::SYS_socket, vec![unix_socket]);
-			rules.insert(libc::SYS_socketpair, vec![unix_socketpair_only]);
+			rules.insert(libc::SYS_socketpair, unix_connections_only()?);
 			for syscall in [libc::SYS_accept, libc::SYS_accept4, libc::SYS_bind, libc::SYS_listen] {
 				deny(&mut rules, syscall);
 			}
@@ -579,6 +600,15 @@ fn refuse_x32_calls(program: &mut seccompiler::BpfProgram) -> Result<(), Sandbox
 	Ok(())
 }
 
+/// Newer forms of `fchmodat`, `setxattr` and `removexattr`, which `libc` does
+/// not name on every architecture. Their numbers are the same on all of them.
+#[cfg(target_os = "linux")]
+const SYS_FCHMODAT2: i64 = 452;
+#[cfg(target_os = "linux")]
+const SYS_SETXATTRAT: i64 = 463;
+#[cfg(target_os = "linux")]
+const SYS_REMOVEXATTRAT: i64 = 466;
+
 #[cfg(target_os = "linux")]
 fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 	use std::collections::BTreeMap;
@@ -594,6 +624,7 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 		libc::SYS_ptrace,
 		libc::SYS_process_vm_readv,
 		libc::SYS_process_vm_writev,
+		libc::SYS_pidfd_getfd,
 		libc::SYS_io_uring_setup,
 		libc::SYS_io_uring_enter,
 		libc::SYS_io_uring_register,
@@ -607,6 +638,7 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 		libc::SYS_execveat,
 		libc::SYS_openat,
 		libc::SYS_openat2,
+		libc::SYS_open_by_handle_at,
 		libc::SYS_unlinkat,
 		libc::SYS_renameat,
 		libc::SYS_renameat2,
@@ -614,26 +646,31 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 		libc::SYS_linkat,
 		libc::SYS_symlinkat,
 		libc::SYS_mknodat,
+		libc::SYS_truncate,
 		libc::SYS_ftruncate,
 		libc::SYS_fchmod,
+		libc::SYS_fchmodat,
+		SYS_FCHMODAT2,
 		libc::SYS_fchown,
 		libc::SYS_fchownat,
 		libc::SYS_utimensat,
 		libc::SYS_setxattr,
 		libc::SYS_lsetxattr,
 		libc::SYS_fsetxattr,
+		SYS_SETXATTRAT,
 		libc::SYS_removexattr,
 		libc::SYS_lremovexattr,
 		libc::SYS_fremovexattr,
+		SYS_REMOVEXATTRAT,
 		libc::SYS_bind,
 		libc::SYS_listen,
 		libc::SYS_socketpair,
 	] {
 		deny(&mut rules, syscall);
 	}
-	// Legacy path syscalls exist only on the x86 Linux ABI. The modern `*at`
-	// variants above cover architectures such as aarch64 that intentionally
-	// expose no `SYS_open`/`SYS_unlink` constants.
+	// These legacy path syscalls exist only on the x86 Linux ABI. The list above
+	// covers architectures such as aarch64 that intentionally expose no
+	// `SYS_open`/`SYS_unlink` constants.
 	#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 	for syscall in [
 		libc::SYS_open,
@@ -645,13 +682,12 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 		libc::SYS_link,
 		libc::SYS_symlink,
 		libc::SYS_mknod,
-		libc::SYS_truncate,
 		libc::SYS_chmod,
-		libc::SYS_fchmodat,
 		libc::SYS_chown,
 		libc::SYS_lchown,
 		libc::SYS_utime,
 		libc::SYS_utimes,
+		libc::SYS_futimesat,
 	] {
 		deny(&mut rules, syscall);
 	}
@@ -1140,6 +1176,10 @@ impl Policy {
 		Ok(decoded)
 	}
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod filter_properties;
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
 	use std::{
@@ -1152,21 +1192,13 @@ mod tests {
 	use super::{
 		FilterMode, MAX_POLICY_LEN, POLICY_PLACEHOLDER, Policy, RelayChildFailure, RelayStage, at,
 		capabilities, compile, compile_filter, compile_relay_filter, configure_relay_process,
+		filter_properties::{self, Call, MODES},
 		insert_policy, refuse_x32_calls, relay_launch_error, relay_ready_pipe, wait_for_relay_ready,
 	};
 	use crate::{
 		Backend, DegradationPolicy, ErrorChain, NetworkMode, SandboxError, SandboxOperation,
 		SandboxSpec, WriteMode,
 	};
-
-	const MODES: [FilterMode; 6] = [
-		FilterMode::DisabledStrict,
-		FilterMode::DisabledUnix,
-		FilterMode::Enabled,
-		FilterMode::EnabledPidNamespace,
-		FilterMode::Outbound,
-		FilterMode::OutboundUnixRestricted,
-	];
 
 	/// Whether `program` compares the system call number with `syscall`. The
 	/// opcode is `BPF_JMP | BPF_JEQ | BPF_K`, so a jump offset of the same value
@@ -1177,46 +1209,10 @@ mod tests {
 			.any(|instruction| instruction.code == 0x15 && instruction.k == syscall as u32)
 	}
 
-	/// Runs `program` on one system call, as the kernel does, and returns its
-	/// verdict. Panics on an instruction `seccompiler` does not emit.
+	/// Runs `program` on a system call that has only a first argument.
 	fn verdict(program: &seccompiler::BpfProgram, arch: u32, number: u32, first: u64) -> u32 {
-		let mut data = [0_u8; 64];
-		data[..4].copy_from_slice(&number.to_ne_bytes());
-		data[4..8].copy_from_slice(&arch.to_ne_bytes());
-		data[16..24].copy_from_slice(&first.to_ne_bytes());
-		let mut accumulator = 0_u32;
-		let mut next = 0;
-		loop {
-			let instruction = &program[next];
-			next += 1;
-			let operand = instruction.k;
-			let taken = match instruction.code {
-				0x20 => {
-					let offset = operand as usize;
-					let word = data[offset..offset + 4].try_into().expect("four bytes");
-					accumulator = u32::from_ne_bytes(word);
-					continue;
-				},
-				0x54 => {
-					accumulator &= operand;
-					continue;
-				},
-				0x05 => {
-					next += operand as usize;
-					continue;
-				},
-				0x06 => return operand,
-				0x15 => accumulator == operand,
-				0x25 => accumulator > operand,
-				0x35 => accumulator >= operand,
-				code => panic!("unexpected instruction {code:#x}"),
-			};
-			next += usize::from(if taken {
-				instruction.jt
-			} else {
-				instruction.jf
-			});
-		}
+		let args = [first, 0, 0, 0, 0, 0];
+		filter_properties::verdict(program, &Call { arch, number, instruction_pointer: 0, args })
 	}
 
 	#[test]
@@ -1462,6 +1458,21 @@ mod tests {
 				.any(|instruction| instruction.k == libc::SYS_socket as u32),
 			"relay filter must only create Unix sockets",
 		);
+	}
+
+	/// Both calls stood in the list for x86 only, although aarch64 has them, so
+	/// the relay filter allowed them there.
+	#[test]
+	fn relay_filter_refuses_fchmodat_and_truncate_on_every_architecture() {
+		let filter = compile_relay_filter().expect("relay filter");
+		let native = filter[1].k;
+		for syscall in [libc::SYS_fchmodat, libc::SYS_truncate] {
+			assert_eq!(
+				verdict(&filter, native, syscall as u32, 0),
+				libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+				"relay filter must refuse syscall {syscall}"
+			);
+		}
 	}
 
 	#[test]

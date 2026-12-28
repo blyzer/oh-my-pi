@@ -73,6 +73,10 @@ enum ApprovedPathAccess {
 pub(crate) struct ApprovedPathScope {
 	access:        ApprovedPathAccess,
 	scope:         PathBuf,
+	/// The link that the refused path names, where that link stands. `scope` is
+	/// what it leads to; an approval to write admits this link too, and no other
+	/// one outside `scope`.
+	link:          Option<PathBuf>,
 	display_scope: PathBuf,
 	identity:      PathIdentity,
 	/// A handle on the captured scope, held while the approval is pending so
@@ -86,7 +90,13 @@ pub(crate) struct ApprovedPathScope {
 
 impl ApprovedPathScope {
 	fn capture(path: &Path, access: ApprovedPathAccess) -> io::Result<Self> {
-		let requested = normalize_absolute(&std::path::absolute(path)?)?;
+		let link = named_link(&policy_physical_spelling(path)?);
+		let requested = match &link {
+			// A dangling link leads to its missing target, not to the directory that
+			// holds the link.
+			Some(link) => resolve_write_path(link)?,
+			None => normalize_absolute(&std::path::absolute(path)?)?,
+		};
 		let scope = nearest_existing_scope(&requested)?;
 		#[cfg(unix)]
 		{
@@ -101,6 +111,7 @@ impl ApprovedPathScope {
 				access,
 				display_scope: scope.clone(),
 				scope,
+				link,
 				identity,
 				_anchor: anchor.map(Arc::new),
 			})
@@ -108,7 +119,7 @@ impl ApprovedPathScope {
 		#[cfg(not(unix))]
 		{
 			let identity = PathIdentity::capture(&scope)?;
-			Ok(Self { access, display_scope: scope.clone(), scope, identity })
+			Ok(Self { access, display_scope: scope.clone(), scope, link, identity })
 		}
 	}
 
@@ -319,6 +330,8 @@ struct FilePolicy {
 	hides_processes: bool,
 	read_amendment:  Option<PathBuf>,
 	write_amendment: Option<PathBuf>,
+	/// See [`ApprovedPathScope::link`].
+	approved_link:   Option<PathBuf>,
 }
 
 struct PolicyParts {
@@ -1075,6 +1088,10 @@ impl FilePolicy {
 	/// against the writable and `write_deny` roots. Builtins gated here through
 	/// `check_write` write through links to an admitted target;
 	/// [`Self::open`] refuses any write whose walk followed one.
+	///
+	/// `rm`, `mv` and `ln` ask with the same call and then act on the name
+	/// itself, so a link that `path` names must be writable where it stands too.
+	/// An approval covers its scope and the one link it was asked for.
 	fn admit_write(&self, path: &Path) -> Result<(PathBuf, bool), PathDenied> {
 		let physical =
 			policy_physical_spelling(path).map_err(|_| Self::denied(path, PathAccess::Write))?;
@@ -1084,22 +1101,28 @@ impl FilePolicy {
 		if self.hides_processes && names_process(&resolved) {
 			return Err(Self::denied(&resolved, PathAccess::Write));
 		}
-		if resolved == Path::new("/dev/null") {
-			return Ok((resolved, followed_link));
+		if let Some(link) = named_link(&physical)
+			&& self.approved_link.as_ref() != Some(&link)
+			&& !self.write_admitted_at(&link)
+		{
+			return Err(Self::denied(&link, PathAccess::Write));
 		}
-		if self
+		if resolved != Path::new("/dev/null") && !self.write_admitted_at(&resolved) {
+			return Err(Self::denied(&resolved, PathAccess::Write));
+		}
+		Ok((resolved, followed_link))
+	}
+
+	/// Whether the physical `path` lies in the approved scope, or under a
+	/// writable root and outside every denied location.
+	fn write_admitted_at(&self, path: &Path) -> bool {
+		self
 			.write_amendment
 			.as_ref()
-			.is_some_and(|scope| resolved.starts_with(scope))
-		{
-			return Ok((resolved, followed_link));
-		}
-		let allowed = self.writable.iter().any(|root| resolved.starts_with(root));
-		if allowed && !self.write_denied_at(&resolved) && !self.write_denied_at(&on_disk(&resolved)) {
-			Ok((resolved, followed_link))
-		} else {
-			Err(Self::denied(&resolved, PathAccess::Write))
-		}
+			.is_some_and(|scope| path.starts_with(scope))
+			|| (self.writable.iter().any(|root| path.starts_with(root))
+				&& !self.write_denied_at(path)
+				&& !self.write_denied_at(&on_disk(path)))
 	}
 
 	/// Opens `path` after admitting it. A refusal, and any failure of the
@@ -1611,10 +1634,9 @@ fn policy_parts_with_approved_scope(
 				.iter()
 				.any(|root| root.as_path() != location && root.starts_with(location))
 		};
-		let in_scope = |location: &Path| writable.iter().any(|root| location.starts_with(root));
 		if (contains_writable_root(&literal) || contains_writable_root(&resolved))
-			&& !in_scope(&literal)
-			&& !in_scope(&resolved)
+			&& !in_write_scope(&writable, &literal)
+			&& !in_write_scope(&writable, &resolved)
 		{
 			continue;
 		}
@@ -1641,6 +1663,9 @@ fn policy_parts_with_approved_scope(
 	let write_amendment = approved_scope
 		.filter(|scope| scope.access == ApprovedPathAccess::Write)
 		.map(|scope| scope.scope.clone());
+	let approved_link = approved_scope
+		.filter(|scope| scope.access == ApprovedPathAccess::Write)
+		.and_then(|scope| scope.link.clone());
 	if let Some(path) = read_amendment.as_ref() {
 		spec.allow_read_override(path)?;
 	}
@@ -1672,6 +1697,7 @@ fn policy_parts_with_approved_scope(
 			hides_processes: false,
 			read_amendment,
 			write_amendment,
+			approved_link,
 		},
 		roots_label,
 		inactive_roots: inactive_roots.into(),
@@ -1808,8 +1834,8 @@ fn record_write_deny(
 		.map_err(|source| SandboxError::Canonicalize { path: logical.clone(), source })?;
 	// Preserve an in-scope logical symlink even when its target escapes. The
 	// backend must reject or protect the directory entry itself before mounts.
-	let logical_in_scope = writable.iter().any(|root| logical.starts_with(root));
-	let resolved_in_scope = writable.iter().any(|root| resolved.starts_with(root));
+	let logical_in_scope = in_write_scope(writable, &logical);
+	let resolved_in_scope = in_write_scope(writable, &resolved);
 	if logical_in_scope && !resolved_in_scope {
 		spec.deny_write_lexical(&logical)?;
 	} else if write == WriteMode::Overlay || logical_in_scope || resolved_in_scope {
@@ -1978,6 +2004,27 @@ fn resolve_write_path(path: &Path) -> io::Result<PathBuf> {
 	resolve_physical_path(path, |_, _| {})
 }
 
+/// The physical place of the symlink that `path` itself names, if it names one:
+/// the links above the last name are followed, that one is not.
+fn named_link(path: &Path) -> Option<PathBuf> {
+	let link = resolve_write_path(path.parent()?)
+		.ok()?
+		.join(path.file_name()?);
+	fs::symlink_metadata(&link)
+		.is_ok_and(|entry| entry.file_type().is_symlink())
+		.then_some(link)
+}
+
+/// Whether `location` lies under a writable root by any name the volume takes
+/// for it. Used only to keep denials: one that is wrongly thought out of scope
+/// never reaches the kernel policy.
+fn in_write_scope(writable: &[PathBuf], location: &Path) -> bool {
+	let stored = on_disk(location);
+	writable
+		.iter()
+		.any(|root| lies_within(location, root) || lies_within(&stored, &on_disk(root)))
+}
+
 /// Resolves `path` physically: each symlink is followed where it stands and a
 /// later `..` leaves the directory the walk is in, as the kernel does. Missing
 /// components are kept as spelled, so a path still to be created resolves.
@@ -2081,6 +2128,9 @@ pub(crate) fn homebrew_shaped_prefix(root: &Path) -> PathBuf {
 	symlink("../Cellar/tool/1.0", prefix.join("opt/tool")).expect("opt link");
 	prefix
 }
+
+#[cfg(all(test, unix))]
+mod path_props;
 
 #[cfg(test)]
 mod tests {
@@ -3752,6 +3802,173 @@ mod tests {
 			}
 			assert!(policy.open(&root.join("PUBLIC"), READ).is_ok());
 		}
+	}
+
+	/// `rm`, `mv` and `ln` act on the name they are given, and ask with
+	/// `check_write`. Judged by its target alone, a link in a protected
+	/// directory could be replaced, and so could one outside every writable
+	/// root, as long as it led into the workspace. `path_props` covers it.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_is_writable_only_if_it_may_change_where_it_stands() {
+		use std::os::unix::fs::symlink;
+
+		let workspace = tempfile::tempdir().expect("workspace");
+		let outside = tempfile::tempdir().expect("outside");
+		let ws = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		let outside = fs::canonicalize(outside.path()).expect("canonical directory");
+		fs::create_dir_all(ws.join(".git/hooks")).expect("carve-out");
+		fs::write(ws.join("check"), "").expect("link target");
+		symlink("../../check", ws.join(".git/hooks/pre-commit")).expect("hook");
+		symlink("/dev/null", ws.join(".git/hooks/pre-push")).expect("disabled hook");
+		symlink(ws.join("check"), outside.join("tool")).expect("link into the workspace");
+		symlink(&ws, outside.join("alias")).expect("alias of the workspace");
+		symlink("check", ws.join("link")).expect("ordinary link");
+		let settings =
+			SandboxSettings { exclude_tmpdir: true, exclude_slash_tmp: true, ..workspace_settings() };
+		let policy = policy_parts(&settings, &ws, WriteMode::Scoped, None, None)
+			.expect("policy")
+			.file_policy;
+		for link in [
+			ws.join(".git/hooks/pre-commit"),
+			ws.join(".git/hooks/pre-push"),
+			outside.join("alias/.git/hooks/pre-commit"),
+			outside.join("tool"),
+		] {
+			let denied = policy.check_write(&link).expect_err("a protected link");
+			assert!(denied.path.ends_with(link.file_name().expect("name")), "{denied:?}");
+		}
+		for writable in [ws.join("check"), ws.join("link"), outside.join("alias/link")] {
+			assert!(policy.check_write(&writable).is_ok(), "{} is refused", writable.display());
+		}
+	}
+
+	/// An approval lets one command run again. It must not let that run replace
+	/// links nobody was asked about, only because they lead into the approved
+	/// scope. The link the refused command named is the one the user saw.
+	#[cfg(unix)]
+	#[test]
+	fn an_approval_covers_no_other_link_into_its_scope() {
+		use std::os::unix::fs::symlink;
+
+		let workspace = tempfile::tempdir().expect("workspace");
+		let outside = tempfile::tempdir().expect("outside");
+		let ws = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		let outside = fs::canonicalize(outside.path()).expect("canonical directory");
+		let shared = outside.join("shared");
+		fs::create_dir(&shared).expect("shared directory");
+		fs::create_dir_all(ws.join(".git/hooks")).expect("carve-out");
+		fs::write(shared.join("hook"), "").expect("link target");
+		let hook = ws.join(".git/hooks/pre-commit");
+		let tool = outside.join("tool");
+		symlink(shared.join("hook"), &hook).expect("hook");
+		symlink(shared.join("hook"), &tool).expect("tool");
+		symlink(shared.join("hook"), shared.join("alias")).expect("link in the scope");
+		symlink(shared.join("hook"), ws.join("link")).expect("link in the workspace");
+		let settings =
+			SandboxSettings { exclude_tmpdir: true, exclude_slash_tmp: true, ..workspace_settings() };
+		let approved = |denied: &Path| {
+			let scope = ApprovedPathScope::capture(denied, ApprovedPathAccess::Write).expect("scope");
+			policy_parts_with_approved_scope(
+				&settings,
+				&ws,
+				WriteMode::Scoped,
+				requested_network_mode(&settings),
+				None,
+				None,
+				Some(&scope),
+			)
+			.expect("amended policy")
+			.file_policy
+		};
+
+		// The missing file makes the whole directory the approved scope.
+		let policy = approved(&shared.join("new"));
+		for admitted in
+			[shared.join("new"), shared.join("hook"), shared.join("alias"), ws.join("link")]
+		{
+			assert!(policy.check_write(&admitted).is_ok(), "{} is refused", admitted.display());
+		}
+		for link in [&hook, &tool] {
+			let denied = policy
+				.check_write(link)
+				.expect_err("a link nobody was asked about");
+			assert_eq!(&denied.path, link);
+		}
+
+		// The user was asked about `tool`, so its approval must be of use.
+		let policy = approved(&tool);
+		assert!(policy.check_write(&tool).is_ok());
+		assert!(policy.check_write(&hook).is_err());
+
+		// A link to a missing file asks for the directory of that file, never for
+		// the one that holds the link.
+		let dangling = outside.join("dangling");
+		symlink(shared.join("missing"), &dangling).expect("dangling link");
+		let policy = approved(&dangling);
+		assert!(policy.check_write(&dangling).is_ok());
+		assert!(policy.check_write(&shared.join("missing")).is_ok());
+		assert!(policy.check_write(&outside.join("beside")).is_err());
+		assert!(policy.check_write(&hook).is_err());
+	}
+
+	/// A denial that names the writable root in another case was kept in process
+	/// but left out of the kernel policy, so a command could write there.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_write_deny_reaches_the_kernel_policy_under_another_name() {
+		let sandbox = tempfile::tempdir().expect("sandbox");
+		let base = fs::canonicalize(sandbox.path()).expect("canonical directory");
+		let workspace = base.join("repo");
+		let secret = workspace.join("secret");
+		fs::create_dir_all(&secret).expect("denied directory");
+		let respelled = base.join("REPO/Secret");
+		assert!(
+			fs::metadata(&respelled).is_ok(),
+			"control: this test needs a volume that ignores case"
+		);
+		let settings = SandboxSettings {
+			write_deny: vec![Str::from(respelled.to_string_lossy().as_ref())],
+			exclude_tmpdir: true,
+			exclude_slash_tmp: true,
+			..workspace_settings()
+		};
+		let parts =
+			policy_parts(&settings, &workspace, WriteMode::Scoped, None, None).expect("policy");
+		assert!(parts.file_policy.check_write(&secret.join("key")).is_err());
+		let spec = format!("{:?}", parts.spec);
+		let denied = spec
+			.split_once("write_deny: [")
+			.and_then(|(_, rest)| rest.split_once(']'))
+			.expect("the denials of the kernel policy")
+			.0;
+		assert!(denied.contains(&format!("{secret:?}")), "{denied}");
+	}
+
+	/// See `protected_path_in_scope_stays_denied_when_it_contains_a_writable_root`;
+	/// here the outer writable root is configured in another case.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_protected_path_stays_denied_in_a_root_configured_in_another_case() {
+		let sandbox = tempfile::tempdir().expect("sandbox");
+		let base = fs::canonicalize(sandbox.path()).expect("canonical directory");
+		let protected = base.join("outer/protected");
+		let workspace = protected.join("nested");
+		fs::create_dir_all(&workspace).expect("nested workspace");
+		let outer = base.join("OUTER");
+		assert!(fs::metadata(&outer).is_ok(), "control: this test needs a volume that ignores case");
+		let settings = SandboxSettings {
+			writable_roots: vec![Str::from(outer.to_string_lossy().as_ref())],
+			protected_write_paths: vec![protected],
+			exclude_tmpdir: true,
+			exclude_slash_tmp: true,
+			..workspace_settings()
+		};
+		let policy = policy_parts(&settings, &workspace, WriteMode::Scoped, None, None)
+			.expect("policy")
+			.file_policy;
+		assert!(policy.check_write(&outer.join("other")).is_ok());
+		assert!(policy.check_write(&outer.join("protected/store")).is_err());
 	}
 
 	#[test]

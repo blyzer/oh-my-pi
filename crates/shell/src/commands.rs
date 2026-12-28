@@ -672,6 +672,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 	) -> ExecutionSpawnResult {
 		let last_arg = Self::take_last_arg(&args);
 		let join_handle = tokio::task::spawn_blocking(move || {
+			let mut stderr = params.stderr(&shell);
 			let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
 			let result = tokio::runtime::Handle::current().block_on(execute_builtin_command(
 				&builtin,
@@ -682,7 +683,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 			// Update $_ after command execution.
 			shell.update_last_arg_variable(last_arg);
 
-			result
+			contain_stage_error(result, &shell, &mut stderr)
 		});
 
 		ExecutionSpawnResult::StartedTask(join_handle)
@@ -730,7 +731,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 				let command_name = self.command_name;
 				let args = self.args;
 				let cancel_token = params.cancel_token();
-				let join_handle = tokio::spawn(async move {
+				Ok(spawn_stage(async move {
+					let mut stderr = params.stderr(&shell);
 					let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
 					let result = invoke_shell_function(func_registration, cmd_context, &args[1..]).await;
 
@@ -738,12 +740,16 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 					// the function body, matching the parent-shell path.
 					shell.update_last_arg_variable(last_arg);
 
-					match result?.wait_with_cancel(cancel_token).await? {
-						ExecutionWaitResult::Completed(result) => Ok(result),
-						ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
-					}
-				});
-				Ok(ExecutionSpawnResult::StartedTask(join_handle))
+					let result = match result {
+						Ok(spawned) => spawned.wait_with_cancel(cancel_token).await,
+						Err(error) => Err(error),
+					};
+					let result = result.map(|waited| match waited {
+						ExecutionWaitResult::Completed(result) => result,
+						ExecutionWaitResult::Stopped(_) => ExecutionResult::stopped(),
+					});
+					contain_stage_error(result, &shell, &mut stderr)
+				}))
 			},
 			mut shell => {
 				let cmd_context =
@@ -1005,6 +1011,40 @@ fn write_completion_marker(
 ) -> io::Result<()> {
 	write!(output, "{}{}{}", markers.end_marker_prefix, exit_code, markers.end_marker_suffix)?;
 	output.flush()
+}
+
+/// Starts a stage of a pipeline that runs in a subshell of its own.
+///
+/// It gets a thread of its own, as a stage that is a single builtin does. A
+/// builtin such as `read` blocks its thread while it waits for the stage before
+/// it. On a worker of the runtime that could keep the other stage from ever
+/// running, or leave no worker to notice that a child has ended.
+pub(crate) fn spawn_stage(
+	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
+) -> ExecutionSpawnResult {
+	let runtime = tokio::runtime::Handle::current();
+	ExecutionSpawnResult::StartedTask(tokio::task::spawn_blocking(move || runtime.block_on(stage)))
+}
+
+/// The result of a pipeline stage that ran as a task, in a subshell of its own.
+///
+/// An error ends that stage only, as it ends only a `( … )` subshell: it is
+/// shown on the stage's `stderr` and becomes its status. Passed on, it would
+/// end the wait for the pipeline while later stages still run, and the script
+/// would go on without their output. Cancellation is no error of the stage and
+/// is passed on.
+pub(crate) fn contain_stage_error<SE: extensions::ShellExtensions>(
+	result: Result<ExecutionResult, error::Error>,
+	shell: &Shell<SE>,
+	stderr: &mut impl io::Write,
+) -> Result<ExecutionResult, error::Error> {
+	match result {
+		Err(error) if !matches!(error.kind(), ErrorKind::Interrupted) => {
+			let _ = shell.display_error(stderr, &error);
+			Ok(ExecutionResult::from(error.into_result(shell).exit_code))
+		},
+		result => result,
+	}
 }
 
 async fn execute_builtin_command<SE: extensions::ShellExtensions>(
@@ -1314,6 +1354,9 @@ fn launch_program<'n, SE: extensions::ShellExtensions>(
 
 #[cfg(test)]
 mod sandbox_tests {
+	#[cfg(unix)]
+	mod wrapped_props;
+
 	use std::{
 		ffi::{OsStr, OsString},
 		fs,
@@ -1750,6 +1793,66 @@ mod sandbox_tests {
 			}
 			assert!(outputs[0].contains("one\n"), "the reference read nothing: {script}");
 			assert_eq!(outputs[1], outputs[0], "{script}");
+		}
+		Ok(())
+	}
+
+	/// A stage of a pipeline that fails with an error of the shell ends alone:
+	/// the message goes to the stage's own standard error, the pipeline waits
+	/// for its other stages, and the script goes on after it. Found by
+	/// [`wrapped_props`], where the count of the first script was missing: the
+	/// script had ended while `wc` still ran.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn pipelines_wait_for_every_stage_after_one_fails() -> crate::TestResult<()> {
+		for (stage, reader, seen) in [
+			("{ while read -r a; do :; done <&9; }", "/usr/bin/wc -l | /usr/bin/tr -d ' '", "1\n"),
+			("while read -r a; do :; done <&9", "/bin/cat", ""),
+			("read -r -u 9 a", "/bin/cat", "error: read: bad file descriptor: 9\n"),
+			("f", "/bin/cat", "error: bad file descriptor: 9\n"),
+		] {
+			for wrapped in [false, true] {
+				let dir = tempfile::tempdir()?;
+				let script = std::format!(
+					"f() {{ while read -r a; do :; done <&9; }}
+					{stage} 2>&1 | {{ /bin/sleep 0.1; {reader}; }} >out; echo \"status $?\" >>out"
+				);
+				let wrapper = wrapped.then(|| Arc::new(EnvWrapper::default()) as Arc<dyn SpawnWrapper>);
+				run_fd_script(&script, dir.path(), wrapper, false).await?;
+				let out = fs::read_to_string(dir.path().join("out"))?;
+				assert_eq!(out, std::format!("{seen}status 0\n"), "{script}, wrapped: {wrapped}");
+			}
+		}
+		Ok(())
+	}
+
+	/// A stage that waits for input in a builtin does not keep the stage before
+	/// it from going on. Found by [`wrapped_props`] as a rare hang; with a
+	/// single worker, which the reading stage would block, it is a certain one.
+	#[cfg(unix)]
+	#[test]
+	fn reading_stages_leave_the_other_stages_running() -> crate::TestResult<()> {
+		for reader in ["{ read -r a; read -r b; echo \"$a $b\"; }", "f"] {
+			let dir = tempfile::tempdir()?;
+			let script = std::format!(
+				"f() {{ read -r a; read -r b; echo \"$a $b\"; }}
+				{{ /bin/echo one; /bin/echo two; }} | {reader} >out"
+			);
+			let (sender, receiver) = std::sync::mpsc::channel();
+			let path = dir.path().to_path_buf();
+			// A thread that can be left behind when it hangs.
+			std::thread::spawn(move || {
+				let runtime = tokio::runtime::Builder::new_current_thread()
+					.enable_all()
+					.build()
+					.expect("runtime");
+				let ran = runtime
+					.block_on(run_fd_script(&script, &path, None, false))
+					.map_err(|error| error.to_string());
+				let _ = sender.send(ran);
+			});
+			receiver.recv_timeout(std::time::Duration::from_secs(20))??;
+			assert_eq!(fs::read_to_string(dir.path().join("out"))?, "one two\n", "{reader}");
 		}
 		Ok(())
 	}

@@ -186,8 +186,9 @@ while sys.stdin.readline():
 "#;
 
 	/// Makes one attempt on the target and prints `ok <value>` or `errno <n>`.
-	/// `pidfd_send_signal` (424) and `pidfd_open` (434) have the same number on
-	/// every architecture; the numbers that differ are arguments.
+	/// `pidfd_send_signal` (424), `pidfd_open` (434) and `pidfd_getfd` (438)
+	/// have the same number on every architecture; the numbers that differ are
+	/// arguments.
 	const ATTEMPT: &str = r#"
 import ctypes, os, signal, sys
 operation = sys.argv[1]
@@ -227,6 +228,11 @@ def pidfd_open():
 
 def pidfd_send_signal():
     checked(libc.syscall(long(424), long(pidfd_open()), long(signal.SIGUSR1), None, long(0)))
+
+def pidfd_getfd():
+    # On the probe itself: the namespace hides the target from pidfd_open.
+    own = checked(libc.syscall(long(434), long(os.getpid()), long(0)))
+    os.close(checked(libc.syscall(long(438), long(own), long(0), long(0))))
 
 def ptrace_attach():
     checked(libc.ptrace(long(16), long(pid), None, None))
@@ -415,7 +421,8 @@ print(child.wait(timeout=30))
 		assert_eq!(ended, format!("-{}\n", libc::SIGTERM));
 	}
 
-	/// Without the filter the first two attempts return `ESRCH`. Without the
+	/// Without the filter the first two attempts return `ESRCH`, and
+	/// `pidfd_getfd`, which the probe makes on itself, succeeds. Without the
 	/// namespace, or without the private `/proc`, `/proc/<pid>/mem` exists;
 	/// without the namespace `pidfd_open` succeeds.
 	#[test]
@@ -426,6 +433,7 @@ print(child.wait(timeout=30))
 		let attempts = [
 			("ptrace_attach", "", libc::EPERM),
 			("process_vm_readv", SECRET, libc::EPERM),
+			("pidfd_getfd", "", libc::EPERM),
 			("proc_mem", SECRET, libc::ENOENT),
 			("pidfd_open", "", libc::ESRCH),
 		];

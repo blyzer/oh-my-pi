@@ -297,8 +297,11 @@ fn compile_with_helper(
 
 	let mut plan = Plan::new(Backend::Bubblewrap, requested, enforced, argv, true);
 	plan.add_caveat(Caveat::general(
-		"Bubblewrap seccomp denies ptrace, process_vm access, io_uring, and pidfd signals in every \
-		 network mode, also between processes inside the sandbox",
+		"Bubblewrap seccomp denies ptrace, process_vm access, pidfd_getfd, io_uring, and pidfd \
+		 signals in every network mode, also between processes inside the sandbox",
+	));
+	plan.add_caveat(Caveat::general(
+		"Bubblewrap read-only mounts do not stop writes to a host named pipe in the readable view",
 	));
 	if spec.network != NetworkMode::Enabled {
 		plan.add_caveat(Caveat::general(
@@ -308,8 +311,8 @@ fn compile_with_helper(
 	}
 	if spec.network == NetworkMode::Disabled && spec.unix_sockets.is_empty() {
 		plan.add_caveat(Caveat::general(
-			"Bubblewrap seccomp denies host-reaching socket operations while allowing private Unix \
-			 socketpairs",
+			"Bubblewrap seccomp denies host-reaching socket operations, datagram Unix sockets \
+			 included, while allowing private stream and seqpacket Unix socketpairs",
 		));
 	}
 	if exposes_host {

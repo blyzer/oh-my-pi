@@ -62,6 +62,7 @@ pub enum NetworkMode {
 	///
 	/// - tracing: `ptrace`, so debuggers and `strace` do not work;
 	/// - memory access: `process_vm_readv` and `process_vm_writev`;
+	/// - taking a descriptor from another process: `pidfd_getfd`;
 	/// - `pidfd_send_signal`;
 	/// - `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
 	///

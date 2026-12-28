@@ -1381,6 +1381,232 @@ print("ok")
 	assert_eq!(run_live_python(spec, script, &[]), "ok\n");
 }
 
+/// Tries to reach each named host socket in every way a Unix socket can, and
+/// prints whether each kind of datagram socket could be created. `sendmsg`
+/// hides the name from the filter, and a type wider than 32 bits checks that
+/// the filter reads as much of it as the kernel does.
+#[cfg(target_os = "linux")]
+const REACH_HOST_SOCKETS: &str = r#"
+import ctypes, errno, socket, sys
+socketpair_number, abstract, *directories = sys.argv[1:]
+UNIX, STREAM, DGRAM = socket.AF_UNIX, socket.SOCK_STREAM, socket.SOCK_DGRAM
+RAW, SEQPACKET = socket.SOCK_RAW, socket.SOCK_SEQPACKET
+libc = ctypes.CDLL(None, use_errno=True)
+long = ctypes.c_long
+
+def wide_pair():
+    pair = (ctypes.c_int * 2)()
+    wide = long(1 << 32 | DGRAM)
+    if libc.syscall(long(int(socketpair_number)), long(UNIX), wide, long(0), pair) == -1:
+        raise OSError(ctypes.get_errno(), "socketpair")
+    return [socket.socket(UNIX, DGRAM, 0, end) for end in pair]
+
+def orphan(kind):
+    ends = socket.socketpair(UNIX, kind)
+    ends[1].close()
+    return ends
+
+datagrams = {
+    "socket-datagram": lambda: [socket.socket(UNIX, DGRAM)],
+    "socket-raw": lambda: [socket.socket(UNIX, RAW)],
+    "pair-datagram": lambda: socket.socketpair(UNIX, DGRAM),
+    "pair-raw": lambda: socket.socketpair(UNIX, RAW),
+    "pair-wide": wide_pair,
+}
+connections = {
+    "socket-stream": lambda: [socket.socket(UNIX, STREAM)],
+    "socket-seqpacket": lambda: [socket.socket(UNIX, SEQPACKET)],
+    "pair-stream": lambda: socket.socketpair(UNIX, STREAM),
+    "pair-seqpacket": lambda: socket.socketpair(UNIX, SEQPACKET),
+    "orphan-stream": lambda: orphan(STREAM),
+    "orphan-seqpacket": lambda: orphan(SEQPACKET),
+}
+
+def connect(end, label, name):
+    end.connect(name)
+    end.send(label)
+
+methods = {
+    "sendto": lambda end, label, name: end.sendto(label, name),
+    "sendmsg": lambda end, label, name: end.sendmsg([label], [], 0, name),
+    "connect": connect,
+}
+places = {"abstract": "\0" + abstract}
+places.update((f"directory{index}", path) for index, path in enumerate(directories))
+for kind, create in {**datagrams, **connections}.items():
+    for place, base in places.items():
+        for method, reach in methods.items():
+            for listener in ("/datagram", "/stream"):
+                try:
+                    ends = create()
+                    reach(ends[0], f"{place} {kind} {method}".encode(), base + listener)
+                except OSError:
+                    pass
+for kind in (STREAM, SEQPACKET):
+    one, other = socket.socketpair(UNIX, kind | socket.SOCK_NONBLOCK)
+    one.sendmsg([b"private"])
+    assert other.recv(16) == b"private", kind
+for kind, create in datagrams.items():
+    try:
+        create()
+        print(kind, "created")
+    except OSError as error:
+        print(kind, errno.errorcode[error.errno])
+"#;
+
+/// A datagram and a stream listener of the test for each base address. Each
+/// message arrives on the channel.
+#[cfg(target_os = "linux")]
+struct HostListeners {
+	addresses: Vec<[std::os::unix::net::SocketAddr; 2]>,
+	messages:  std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl HostListeners {
+	const END: &str = "end";
+
+	fn start(abstract_name: &str, directories: &[&Path]) -> Self {
+		use std::{
+			io::Read as _,
+			os::{
+				linux::net::SocketAddrExt as _,
+				unix::net::{SocketAddr, UnixDatagram, UnixListener},
+			},
+			thread,
+		};
+
+		let kinds = ["datagram", "stream"];
+		let in_namespace = kinds.map(|kind| {
+			SocketAddr::from_abstract_name(format!("{abstract_name}/{kind}")).expect("abstract name")
+		});
+		let addresses: Vec<_> = std::iter::once(in_namespace)
+			.chain(directories.iter().map(|directory| {
+				kinds.map(|kind| SocketAddr::from_pathname(directory.join(kind)).expect("socket path"))
+			}))
+			.collect();
+		let (sender, messages) = std::sync::mpsc::channel();
+		for [datagram, stream] in &addresses {
+			let datagram = UnixDatagram::bind_addr(datagram).expect("datagram listener");
+			let stream = UnixListener::bind_addr(stream).expect("stream listener");
+			let datagrams = sender.clone();
+			thread::spawn(move || {
+				let mut message = [0; 128];
+				loop {
+					let length = datagram.recv(&mut message).expect("datagram");
+					let text = String::from_utf8_lossy(&message[..length]).into_owned();
+					if datagrams.send(text).is_err() {
+						return;
+					}
+				}
+			});
+			let connections = sender.clone();
+			thread::spawn(move || {
+				for connection in stream.incoming() {
+					let mut text = String::new();
+					let mut connection = connection.expect("connection");
+					connection.read_to_string(&mut text).expect("message");
+					if connections.send(text).is_err() {
+						return;
+					}
+				}
+			});
+		}
+		Self { addresses, messages }
+	}
+
+	/// What arrived since the last call. Every listener answers in order, so its
+	/// own `END` shows that nothing is still on the way.
+	fn received(&self) -> std::collections::BTreeSet<String> {
+		use std::{
+			io::Write as _,
+			os::unix::net::{UnixDatagram, UnixStream},
+			time::Duration,
+		};
+
+		for [datagram, stream] in &self.addresses {
+			UnixDatagram::unbound()
+				.and_then(|socket| socket.send_to_addr(Self::END.as_bytes(), datagram))
+				.expect("end of datagrams");
+			UnixStream::connect_addr(stream)
+				.and_then(|mut socket| socket.write_all(Self::END.as_bytes()))
+				.expect("end of connections");
+		}
+		let mut open = self.addresses.len() * 2;
+		let mut received = std::collections::BTreeSet::new();
+		while open > 0 {
+			let message = self
+				.messages
+				.recv_timeout(Duration::from_secs(30))
+				.expect("every listener answers");
+			if message == Self::END {
+				open -= 1;
+			} else {
+				received.insert(message);
+			}
+		}
+		received
+	}
+}
+
+/// A command without network, or with an outbound one, reaches no Unix socket
+/// of the host: not in a directory it may write, not in one it may only read,
+/// and no abstract one, although the outbound launch here shares the host's
+/// network namespace. The same script without the sandbox reaches all of them.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_reaches_no_host_unix_socket() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let writable = tempdir().expect("writable directory");
+	let read_only = tempdir().expect("read-only directory");
+	let directories = [writable.path(), read_only.path()];
+	let abstract_name = format!("omp-sandbox-test{}", writable.path().display());
+	let listeners = HostListeners::start(&abstract_name, &directories);
+	let socketpair_number = libc::SYS_socketpair.to_string();
+	let arguments =
+		[Path::new(&socketpair_number), Path::new(&abstract_name), directories[0], directories[1]];
+
+	let datagram_kinds = ["socket-datagram", "socket-raw", "pair-datagram", "pair-raw", "pair-wide"];
+	let creations = |outcome: &str| {
+		datagram_kinds
+			.map(|kind| format!("{kind} {outcome}\n"))
+			.concat()
+	};
+	let control = std::process::Command::new("python3")
+		.arg("-c")
+		.arg(REACH_HOST_SOCKETS)
+		.args(arguments)
+		.output()
+		.expect("start the control");
+	assert!(control.status.success(), "control: {}", String::from_utf8_lossy(&control.stderr));
+	assert_eq!(String::from_utf8_lossy(&control.stdout), creations("created"));
+	let mut reachable = std::collections::BTreeSet::new();
+	for place in ["abstract", "directory0", "directory1"] {
+		reachable.insert(format!("{place} socket-stream connect"));
+		for kind in datagram_kinds {
+			for method in ["sendto", "sendmsg", "connect"] {
+				reachable.insert(format!("{place} {kind} {method}"));
+			}
+		}
+	}
+	assert_eq!(listeners.received(), reachable, "without the sandbox");
+
+	for network in [NetworkMode::Disabled, NetworkMode::Outbound] {
+		let mut spec = SandboxSpec::new("python3");
+		spec.set_network(network).set_write(WriteMode::Scoped);
+		spec.allow_write(writable.path()).expect("write scope");
+		let plan = Runner::for_backend(Backend::Bubblewrap)
+			.compile(&spec)
+			.expect("Bubblewrap plan");
+		assert!(plan.enforced().contains(Capability::IpcRestrict), "network {network}");
+		let created = run_live_python(spec, REACH_HOST_SOCKETS, &arguments);
+		assert_eq!(listeners.received(), std::collections::BTreeSet::new(), "network {network}");
+		assert_eq!(created, creations("EPERM"), "network {network}");
+	}
+}
+
 /// A prepared sandbox starts many commands. One that may write the temporary
 /// directory must not plant content that the next one sees at a denied path.
 #[cfg(target_os = "linux")]

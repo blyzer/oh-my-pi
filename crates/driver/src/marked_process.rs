@@ -2,8 +2,11 @@
 //! environment of the test process.
 
 use std::{
+	fs,
 	path::PathBuf,
 	process::{Child, Command, Stdio},
+	thread,
+	time::{Duration, Instant},
 };
 
 /// Value the child holds; no loaded text may contain it.
@@ -21,7 +24,18 @@ impl MarkedProcess {
 			.stdin(Stdio::piped())
 			.spawn()
 			.expect("marked child");
-		Self(child)
+		let marked = Self(child);
+		// `spawn` returns while the kernel still sets up the new program. Until it
+		// has, the file is empty, and a test that finds no marker proves nothing.
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !fs::read_to_string(marked.environment())
+			.expect("child environment")
+			.contains(MARKER)
+		{
+			assert!(Instant::now() < deadline, "the marker must be in the child's environment");
+			thread::sleep(Duration::from_millis(1));
+		}
+		marked
 	}
 
 	/// Directory procfs keeps for the child.
