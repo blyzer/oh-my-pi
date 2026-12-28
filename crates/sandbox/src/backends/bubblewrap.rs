@@ -82,6 +82,7 @@ fn compile_with_helper(
 	// The helper installs a seccomp filter in every network mode: the trace and
 	// memory denials do not depend on the network policy.
 	let helper = landlock::existing_helper(Backend::Bubblewrap, helper)?;
+	let helper_on_host = helper.clone();
 	// A scoped read view starts on an empty root and binds only these paths.
 	let scoped_readable = (!spec.readable.is_empty()).then(|| {
 		let mut readable = runtime_closure(program);
@@ -164,19 +165,18 @@ fn compile_with_helper(
 		// Bubblewrap creates the mount point when it made no such node.
 		argv.extend(["--dev-bind", "/dev/null", "/dev/console"].map(OsString::from));
 	}
-	let pins = pinned_directories(&writable_roots, spec.read_deny.iter().chain(&spec.write_deny));
-	let below_overrides = spec
-		.write_override
+	let pinned_links = spec
+		.denied_links
 		.iter()
-		.flat_map(|path| pinned_directories(slice::from_ref(path), &spec.read_deny));
-	let pinned = pins
-		.iter()
+		.filter(|link| {
+			path_under_any(link, &writable_roots)
+				&& !PRIVATE_VIEWS.iter().any(|view| link.starts_with(view))
+		})
 		.cloned()
-		.chain(below_overrides)
-		.collect::<BTreeSet<_>>();
-	let hides_pins = !pinned.is_empty() && can_refuse_user_namespaces();
-	if hides_pins {
-		push_hidden_pins(&mut argv, &pinned);
+		.collect::<Vec<_>>();
+	let Pins { visible, hidden, bars } = plan_pins(spec, &writable_roots)?;
+	if !hidden.is_empty() {
+		push_hidden_pins(&mut argv, &hidden);
 	}
 	let private_views_end = argv.len();
 	if spec.allow_temp {
@@ -189,14 +189,13 @@ fn compile_with_helper(
 			push_bind(&mut argv, "--bind", path);
 		}
 	}
-	let pins = if hides_pins { BTreeSet::new() } else { pins };
-	push_pins(&mut argv, &pins, None);
+	push_pins(&mut argv, &visible, None);
 	for socket in &spec.unix_sockets {
 		push_bind(&mut argv, "--bind", socket);
 	}
 	for (directory, hidden) in &absent_denies.masks {
 		push_directory_snapshot(&mut argv, spec, directory, hidden, &writable_roots)?;
-		push_pins(&mut argv, &pins, Some(directory));
+		push_pins(&mut argv, &visible, Some(directory));
 	}
 	if let Some(socket) = &spec.proxy_socket {
 		let parent = socket.parent().ok_or(SandboxError::InvalidMountPath {
@@ -236,15 +235,10 @@ fn compile_with_helper(
 	// Bind overrides after read-only masks so a one-shot nested exception
 	// supersedes only its own parent carve-out.
 	// It approves writes and no more, so what must not be read keeps its place.
-	let read_pins = pinned_directories(&writable_roots, &spec.read_deny);
 	for path in &spec.write_override {
 		push_bind(&mut argv, "--bind", path);
-		if hides_pins {
-			continue;
-		}
-		push_pins(&mut argv, &read_pins, Some(path));
-		let outside = pinned_directories(slice::from_ref(path), &spec.read_deny);
-		push_pins(&mut argv, &outside.difference(&read_pins).cloned().collect(), None);
+		let below = read_pins(slice::from_ref(path), spec);
+		push_pins(&mut argv, &below.intersection(&visible).cloned().collect(), Some(path));
 	}
 	for path in spec.read_deny.iter().filter(|path| path.exists()) {
 		let placeholder = if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
@@ -321,10 +315,18 @@ fn compile_with_helper(
 	argv.push(program.as_os_str().to_owned());
 	argv.extend(spec.args.iter().cloned());
 
-	let mut plan = Plan::new(Backend::Bubblewrap, requested, enforced, argv, true);
-	if !pinned.is_empty() {
-		plan.add_caveat(Caveat::general(pin_caveat(&pinned, hides_pins)));
+	if !pinned_links.is_empty() {
+		argv = pin_links_first(argv, spec, helper_on_host, &pinned_links);
 	}
+
+	let mut plan = Plan::new(Backend::Bubblewrap, requested, enforced, argv, true);
+	if !hidden.is_empty() {
+		plan.add_caveat(Caveat::general(hidden_pin_caveat(&hidden)));
+	}
+	if !visible.is_empty() {
+		plan.add_caveat(Caveat::general(visible_pin_caveat(&visible)));
+	}
+	plan.set_namespace_bars(bars);
 	plan.add_caveat(Caveat::general(
 		"Bubblewrap seccomp denies ptrace, process_vm access, pidfd_getfd, io_uring, and pidfd \
 		 signals in every network mode, also between processes inside the sandbox",
@@ -652,6 +654,108 @@ fn pinned_directories<'a>(
 		.collect()
 }
 
+/// What keeps the directories above protected paths in place.
+struct Pins {
+	/// Mounts of their own in the view of the command, see [`push_pins`].
+	visible: BTreeSet<PathBuf>,
+	/// See [`push_hidden_pins`].
+	hidden:  BTreeSet<PathBuf>,
+	/// The denied paths that need `hidden`, and so no user namespaces.
+	bars:    Vec<PathBuf>,
+}
+
+/// The directories above what must not be read, with the links that lead there.
+fn read_pins(writable_roots: &[PathBuf], spec: &SandboxSpec) -> BTreeSet<PathBuf> {
+	pinned_directories(writable_roots, spec.read_deny.iter().chain(&spec.denied_links))
+}
+
+/// Chooses the kind of each pin. Both hold equally well.
+///
+/// Hidden ones let files move freely, and cost the command its user namespaces.
+/// That is worth it only beside a path the user denied. A directory above a
+/// writable root holds a mount already, and omp's own rules must not take
+/// namespaces from every session.
+fn plan_pins(spec: &SandboxSpec, writable_roots: &[PathBuf]) -> Result<Pins, SandboxError> {
+	let protected = || {
+		spec
+			.read_deny
+			.iter()
+			.chain(&spec.denied_links)
+			.chain(&spec.write_deny)
+	};
+	let mut visible = pinned_directories(writable_roots, protected());
+	for path in &spec.write_override {
+		visible.extend(read_pins(slice::from_ref(path), spec));
+	}
+	let none = Pins { visible: BTreeSet::new(), hidden: BTreeSet::new(), bars: Vec::new() };
+	if visible.is_empty() {
+		return Ok(none);
+	}
+	let above_a_root = |directory: &Path| {
+		writable_roots
+			.iter()
+			.any(|root| root.starts_with(directory))
+	};
+	let wanted = |path: &PathBuf| {
+		if spec.default_denies.binary_search(path).is_ok() {
+			return BTreeSet::new();
+		}
+		let mut pins = pinned_directories(writable_roots, [path]);
+		if !spec.write_deny.contains(path) {
+			pins.extend(pinned_directories(&spec.write_override, [path]));
+		}
+		pins.retain(|directory| !above_a_root(directory));
+		pins
+	};
+	let mut hidden = BTreeSet::new();
+	let mut bars = Vec::new();
+	for path in protected() {
+		let pins = wanted(path);
+		if !pins.is_empty() {
+			hidden.extend(pins);
+			insert_path(&mut bars, path.clone());
+		}
+	}
+	match pin_support() {
+		PinSupport::Hidden => {
+			visible.retain(|directory| !hidden.contains(directory));
+			Ok(Pins { visible, hidden, bars })
+		},
+		// As strong, and the note says what they cost.
+		PinSupport::Visible => Ok(Pins { visible, ..none }),
+		// Without either, the next command could find a denied file elsewhere.
+		PinSupport::None => Err(SandboxError::EnforcementUnavailable {
+			backend:   Backend::Bubblewrap,
+			authority: "place of the directories above a denied or protected path",
+		}),
+	}
+}
+
+/// Puts the step that pins `links` before the launch in `argv`: a Bubblewrap
+/// that changes nothing and lets the helper mount, see
+/// [`landlock::PIN_LINKS_ARG`].
+fn pin_links_first(
+	argv: Vec<OsString>,
+	spec: &SandboxSpec,
+	helper: PathBuf,
+	links: &[PathBuf],
+) -> Vec<OsString> {
+	let mut first = vec![launcher()];
+	if spec.supervised {
+		first.push(OsString::from("--die-with-parent"));
+	}
+	first.extend(
+		["--unshare-user", "--cap-add", "CAP_SYS_ADMIN", "--dev-bind", "/", "/", "--"]
+			.map(OsString::from),
+	);
+	first.push(helper.into_os_string());
+	first.extend([landlock::HIDDEN_CHILD_ARG, landlock::PIN_LINKS_ARG].map(OsString::from));
+	first.extend(links.iter().map(|link| link.clone().into_os_string()));
+	first.push(OsString::from("--"));
+	first.extend(argv);
+	first
+}
+
 /// Where the hidden mounts of [`push_hidden_pins`] are attached, in the private
 /// `/dev`.
 const HIDDEN_PINS: &str = "/dev/.omp-pins";
@@ -666,8 +770,7 @@ const HIDDEN_PINS: &str = "/dev/.omp-pins";
 ///
 /// Only the owner of the namespace could take these mounts away, and a command
 /// owns one that it makes: it could leave the hidden mounts behind and move the
-/// directory there. So it must not make any, see
-/// [`can_refuse_user_namespaces`].
+/// directory there. So it must not make any, see [`pin_support`].
 fn push_hidden_pins(argv: &mut Vec<OsString>, pins: &BTreeSet<PathBuf>) {
 	let mut parents = BTreeMap::<&Path, Vec<&Path>>::new();
 	for pin in pins {
@@ -696,31 +799,61 @@ fn push_hidden_pins(argv: &mut Vec<OsString>, pins: &BTreeSet<PathBuf>) {
 	argv.extend(["--tmpfs", HIDDEN_PINS, "--remount-ro", HIDDEN_PINS].map(OsString::from));
 }
 
-/// Whether Bubblewrap can keep a command from making user namespaces here.
-/// Asked once per process; `--disable-userns` came with version 0.8.
-fn can_refuse_user_namespaces() -> bool {
+/// What the installed Bubblewrap can hold a directory in place with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux has Bubblewrap"))]
+enum PinSupport {
+	/// Mounts out of view, and no user namespaces that could shake them off.
+	/// `--disable-userns` came with version 0.8.
+	Hidden,
+	/// Mounts in the view of the command.
+	Visible,
+	/// Bubblewrap runs, but neither works.
+	None,
+}
+
+/// Tries the kinds of pins with the launcher, once per process.
+fn pin_support() -> PinSupport {
 	#[cfg(not(target_os = "linux"))]
 	{
-		false
+		PinSupport::Visible
 	}
 	#[cfg(target_os = "linux")]
 	{
-		static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-		*CAN.get_or_init(|| {
-			Command::new(launcher())
-				.args(["--unshare-all", "--unshare-user", "--disable-userns"])
-				.args(["--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"])
-				.args(["--dir", HIDDEN_PINS, "--tmpfs", HIDDEN_PINS, "--remount-ro", HIDDEN_PINS])
-				.args(["--", "/bin/true"])
-				.output()
-				.is_ok_and(|output| output.status.success())
+		static SUPPORT: std::sync::OnceLock<PinSupport> = std::sync::OnceLock::new();
+		*SUPPORT.get_or_init(|| {
+			let starts = |options: &[&str]| {
+				Command::new(launcher())
+					.args(["--unshare-all", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"])
+					.args(options)
+					.args(["--", "/bin/true"])
+					.output()
+					.is_ok_and(|output| output.status.success())
+			};
+			let hidden = [
+				"--unshare-user",
+				"--disable-userns",
+				"--dir",
+				HIDDEN_PINS,
+				"--tmpfs",
+				HIDDEN_PINS,
+				"--remount-ro",
+				HIDDEN_PINS,
+			];
+			if starts(&hidden) {
+				PinSupport::Hidden
+			} else if starts(&["--bind-try", "/tmp", "/tmp"]) || !starts(&[]) {
+				// A Bubblewrap that starts nothing at all reports that itself.
+				PinSupport::Visible
+			} else {
+				PinSupport::None
+			}
 		})
 	}
 }
 
-/// Says what keeps the directories above protected files in place, and what a
-/// command cannot do because of it.
-fn pin_caveat(pins: &BTreeSet<PathBuf>, hidden: bool) -> String {
+/// Names the first few of `pins`.
+fn pin_names(pins: &BTreeSet<PathBuf>) -> String {
 	const NAMED: usize = 3;
 
 	let mut names = pins
@@ -732,18 +865,29 @@ fn pin_caveat(pins: &BTreeSet<PathBuf>, hidden: bool) -> String {
 	if pins.len() > NAMED {
 		names.push_str(&format!(" and {} more", pins.len() - NAMED));
 	}
-	if hidden {
-		format!(
-			"directories above a denied or protected path cannot be moved ({names}), and programs \
-			 cannot create user namespaces because of that (a browser's own sandbox, bwrap, podman)"
-		)
+	names
+}
+
+fn hidden_pin_caveat(pins: &BTreeSet<PathBuf>) -> String {
+	format!(
+		"directories above a denied path cannot be moved ({}), and programs cannot create user \
+		 namespaces because of that (a browser's own sandbox, bwrap, podman)",
+		pin_names(pins)
+	)
+}
+
+fn visible_pin_caveat(pins: &BTreeSet<PathBuf>) -> String {
+	let newer = if pin_support() == PinSupport::Hidden {
+		""
 	} else {
-		format!(
-			"directories above a denied or protected path are mounts of their own ({names}): moving \
-			 or hard-linking a file into or out of one fails with \"Invalid cross-device link\", so \
-			 copy and delete instead; Bubblewrap 0.8 or later avoids this"
-		)
-	}
+		"; Bubblewrap 0.8 or later avoids this beside paths you denied"
+	};
+	format!(
+		"directories above a denied or protected path are mounts of their own ({}): moving or \
+		 hard-linking a file into or out of one fails with \"Invalid cross-device link\", so copy \
+		 and delete instead{newer}",
+		pin_names(pins)
+	)
 }
 
 /// Binds `pins` onto themselves, for hosts without [`push_hidden_pins`]. The

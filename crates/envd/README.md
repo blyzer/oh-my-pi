@@ -72,13 +72,17 @@ client and framing boundary; it does not contain an alternate host.
   a file is replaced or removed, its other known names stay denied for as long
   as the process runs, and a note names them.
   The directories between a writable root and a denied path cannot be moved.
-  On Linux with Bubblewrap 0.8 or later they are held by mounts outside the
-  command's view, so files move freely in and out of them; in return programs
-  get no user namespaces while such a nested path is denied (a browser's own
-  sandbox, bwrap and podman need them). With an older Bubblewrap each of these
-  directories is a mount of its own, and a rename or a hard link across it
-  fails with `EXDEV`. The sandbox note says which case applies and names the
-  directories.
+  On Linux with Bubblewrap 0.8 or later those above a path you denied are held
+  by mounts outside the command's view, so files move freely in and out of
+  them; in return programs get no user namespaces while such a nested path is
+  denied (a browser's own sandbox, bwrap and podman need them), and a program
+  that fails because of it is explained in a note. omp's own rules never take
+  namespaces away: directories above a writable root or above a location omp
+  protects itself are mounts in view, as all of them are with an older
+  Bubblewrap, and a rename or a hard link across such a directory fails with
+  `EXDEV`. The sandbox note names the directories. A Bubblewrap that can do
+  neither starts nothing. A denied path that is a link, and each link on the
+  way to it, keeps its name too.
   The sandbox's in-shell path check walks each path as the kernel does
   (links followed in place, `..` applied after them) and a redirection opens
   exactly the path it judged. Under the default `host` read mode reads follow

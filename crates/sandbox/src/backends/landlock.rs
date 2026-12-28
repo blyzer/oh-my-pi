@@ -40,7 +40,8 @@ use crate::{
 /// Embedding binaries using [`crate::CommandWrapper`] must dispatch this
 /// argument to [`run_child_entry`] before launching untrusted work. Its
 /// stable argv contract is `HIDDEN_CHILD_ARG FILTER_MODE [--landlock POLICY]
-/// [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`.
+/// [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`, or for the step before
+/// Bubblewrap `HIDDEN_CHILD_ARG --pin-links LINK... -- LAUNCHER ARGS...`.
 ///
 /// `POLICY` is the encoded Landlock policy itself, never a path: a policy file
 /// could be rewritten by a sandboxed process to widen a later launch.
@@ -727,6 +728,154 @@ fn loopback_probe_child() -> ! {
 	}
 }
 
+/// First word of the helper's step before Bubblewrap, see
+/// [`pin_links_and_launch`].
+pub const PIN_LINKS_ARG: &str = "--pin-links";
+
+/// Makes each link named up to `--` a mount point, gives up every capability,
+/// and becomes the program after it.
+///
+/// The kernel refuses to rename or remove a mount point. Bubblewrap follows a
+/// link and would mount on what it leads to, so this step runs in a namespace
+/// around the one of the command, which gets the mounts and cannot undo them.
+#[cfg(target_os = "linux")]
+fn pin_links_and_launch(mut args: impl Iterator<Item = OsString>) -> Result<(), SandboxError> {
+	use std::os::unix::process::CommandExt as _;
+
+	loop {
+		let link = args
+			.next()
+			.ok_or(SandboxError::InvalidSandboxChildArguments)?;
+		if link == OsStr::new("--") {
+			break;
+		}
+		let path = PathBuf::from(link);
+		pin_link(&path).map_err(|source| SandboxError::BackendPath {
+			backend: Backend::Bubblewrap,
+			operation: SandboxOperation::Launch,
+			path,
+			source,
+		})?;
+	}
+	let failed = |source| SandboxError::BackendIo {
+		backend: Backend::Bubblewrap,
+		operation: SandboxOperation::Launch,
+		source,
+	};
+	drop_capabilities().map_err(failed)?;
+	let launcher = args
+		.next()
+		.ok_or(SandboxError::InvalidSandboxChildArguments)?;
+	Err(failed(std::process::Command::new(launcher).args(args).exec()))
+}
+
+#[cfg(target_os = "linux")]
+fn system_call(result: libc::c_long) -> io::Result<libc::c_int> {
+	if result < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	libc::c_int::try_from(result).map_err(io::Error::other)
+}
+
+/// Mounts the link at `path` onto itself. One that is gone, or is no link any
+/// more, is left alone, as a directory above a denied path is.
+#[cfg(target_os = "linux")]
+fn pin_link(path: &Path) -> io::Result<()> {
+	use std::{ffi::CString, os::fd::OwnedFd};
+
+	/// `struct mount_attr` of `mount_setattr(2)`.
+	#[repr(C)]
+	struct MountAttributes {
+		set:         u64,
+		clear:       u64,
+		propagation: u64,
+		namespace:   u64,
+	}
+	/// `MOUNT_ATTR_RDONLY`, `MOUNT_ATTR_NOSUID` and `MOUNT_ATTR_NODEV`.
+	/// Bubblewrap sets missing ones by path, which would follow the link.
+	const ATTRIBUTES: u64 = 1 | 2 | 4;
+	/// `OPEN_TREE_CLONE`.
+	const CLONE: libc::c_int = 1;
+	/// `MOVE_MOUNT_F_EMPTY_PATH` and `MOVE_MOUNT_T_EMPTY_PATH`.
+	const BY_DESCRIPTOR: libc::c_int = 0x4 | 0x40;
+
+	let name = CString::new(path.as_os_str().as_bytes())?;
+	let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+	// SAFETY: `name` is a live, NUL-terminated string.
+	let link = match system_call(unsafe { libc::open(name.as_ptr(), flags) }.into()) {
+		// SAFETY: the kernel just returned this descriptor and nobody else owns it.
+		Ok(descriptor) => File::from(unsafe { OwnedFd::from_raw_fd(descriptor) }),
+		Err(error)
+			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+		{
+			return Ok(());
+		},
+		Err(error) => return Err(error),
+	};
+	if !link.metadata()?.file_type().is_symlink() {
+		return Ok(());
+	}
+	// The descriptor stands for the link from here on, whatever its name does.
+	// SAFETY: a live descriptor and an empty, NUL-terminated name.
+	let tree = system_call(unsafe {
+		libc::syscall(
+			libc::SYS_open_tree,
+			link.as_raw_fd(),
+			c"".as_ptr(),
+			CLONE | libc::AT_EMPTY_PATH | libc::O_CLOEXEC,
+		)
+	})?;
+	// SAFETY: the kernel just returned this descriptor and nobody else owns it.
+	let tree = unsafe { OwnedFd::from_raw_fd(tree) };
+	let attributes =
+		MountAttributes { set: ATTRIBUTES, clear: 0, propagation: 0, namespace: 0 };
+	// SAFETY: `attributes` lives through the call and its size is passed with it.
+	system_call(unsafe {
+		libc::syscall(
+			libc::SYS_mount_setattr,
+			tree.as_raw_fd(),
+			c"".as_ptr(),
+			libc::AT_EMPTY_PATH,
+			&raw const attributes,
+			size_of::<MountAttributes>(),
+		)
+	})?;
+	// SAFETY: two live descriptors and empty, NUL-terminated names.
+	system_call(unsafe {
+		libc::syscall(
+			libc::SYS_move_mount,
+			tree.as_raw_fd(),
+			c"".as_ptr(),
+			link.as_raw_fd(),
+			c"".as_ptr(),
+			BY_DESCRIPTOR,
+		)
+	})?;
+	Ok(())
+}
+
+/// Gives up every capability, also for the programs that follow.
+#[cfg(target_os = "linux")]
+fn drop_capabilities() -> io::Result<()> {
+	#[repr(C)]
+	struct Header {
+		version: u32,
+		pid:     libc::c_int,
+	}
+	/// `_LINUX_CAPABILITY_VERSION_3`, which takes two words for each set.
+	const VERSION: u32 = 0x2008_0522;
+
+	// SAFETY: `prctl` takes no pointer here.
+	let cleared =
+		unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+	system_call(cleared.into())?;
+	let header = Header { version: VERSION, pid: 0 };
+	let none = [0_u32; 6];
+	// SAFETY: both point to live memory of the size this version reads.
+	system_call(unsafe { libc::syscall(libc::SYS_capset, &raw const header, none.as_ptr()) })?;
+	Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn run_child_entry_linux() -> Result<(), SandboxError> {
 	use std::os::unix::process::CommandExt as _;
@@ -738,7 +887,13 @@ fn run_child_entry_linux() -> Result<(), SandboxError> {
 		loopback_probe_child();
 	}
 
-	let mut args = std::env::args_os().skip(2);
+	let mut args = std::env::args_os().skip(2).peekable();
+	if args
+		.next_if(|arg| arg == OsStr::new(PIN_LINKS_ARG))
+		.is_some()
+	{
+		return pin_links_and_launch(args);
+	}
 	let program = compile_filter(FilterMode::from_argument(args.next())?)?;
 	let next = args
 		.next()

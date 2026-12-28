@@ -1,5 +1,4 @@
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::io::Write;
+use std::io::Write as _;
 
 use clap::Parser;
 use nix::sys::stat;

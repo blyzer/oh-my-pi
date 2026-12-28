@@ -3427,9 +3427,14 @@ mod tests {
 		}
 		let config = ServerConfig::new(&real)
 			.expect("server config")
-			.with_named_reads(vec![real.join("app/deep/key"), real.join("missing")]);
+			.with_named_reads(vec![
+				real.join("app/deep/key"),
+				real.join("missing"),
+				real.join("link"),
+			]);
+		std::os::unix::fs::symlink(real.join("app/deep/key"), real.join("link")).expect("link");
 		let filesystem = LocalFs::new(&config).expect("local filesystem");
-		for refused in ["app/deep/key", "app/deep", "app"] {
+		for refused in ["app/deep/key", "app/deep", "app", "link"] {
 			filesystem
 				.rename(
 					real.join(refused),

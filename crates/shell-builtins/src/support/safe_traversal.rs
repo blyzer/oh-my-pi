@@ -349,6 +349,7 @@ impl DirFd {
 		&self,
 		name: &OsStr,
 		extra: OFlags,
+		mode: u32,
 	) -> io::Result<std::fs::File> {
 		#[cfg(test)]
 		pause::at("open_write_nonblocking_at");
@@ -360,8 +361,20 @@ impl DirFd {
 			| OFlags::NOCTTY
 			| OFlags::CLOEXEC
 			| extra;
-		let mode = Mode::from_bits_truncate(0o666);
-		let fd = rustix::fs::openat(&self.fd, name, flags, mode).map_err(io::Error::from)?;
+		let bits = Mode::from_bits_truncate(mode as _);
+		if omp_shell::process_umask_narrows(mode) {
+			// Only an exclusive open tells that the file is new and ours.
+			match rustix::fs::openat(&self.fd, name, flags | OFlags::EXCL, bits) {
+				Ok(fd) => {
+					let file = std::fs::File::from(fd);
+					omp_shell::widen_new_file_at(&file, self.fd.as_raw_fd(), mode);
+					return Ok(file);
+				},
+				Err(rustix::io::Errno::EXIST) => {},
+				Err(error) => return Err(error.into()),
+			}
+		}
+		let fd = rustix::fs::openat(&self.fd, name, flags, bits).map_err(io::Error::from)?;
 		Ok(std::fs::File::from(fd))
 	}
 

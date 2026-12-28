@@ -724,6 +724,7 @@ impl EnvServer {
 			workspace_trust,
 		);
 		exec.configure_sandbox(&sandbox_settings, workspace.root());
+		exec.set_document_note(documents.unchecked_moves());
 		host_settings.tools = host_settings
 			.tools
 			.with_workspace_trust(workspace_trust)

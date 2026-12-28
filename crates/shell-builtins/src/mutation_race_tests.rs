@@ -342,7 +342,7 @@ fn a_swapped_directory_redirects_no_move_between_file_systems() {
 			match name {
 				"file" => fs::write(&source, "moved\n").expect("file"),
 				"link" => symlink("target", &source).expect("link"),
-				"fifo" => crate::support::fsutil::make_fifo(&source).expect("FIFO"),
+				"fifo" => crate::support::fsutil::make_fifo(&source, 0o666).expect("FIFO"),
 				_ => {
 					fs::create_dir_all(source.join("sub/deep")).expect("nested directory");
 					fs::write(source.join("sub/deep/x"), "moved\n").expect("nested file");
@@ -381,7 +381,7 @@ fn a_swapped_source_directory_redirects_no_removal_between_file_systems() {
 			let tree = Tree::new();
 			for dir in [tree.root.join("d"), tree.outside.clone()] {
 				symlink("target", dir.join("link")).expect("link");
-				crate::support::fsutil::make_fifo(&dir.join("fifo")).expect("FIFO");
+				crate::support::fsutil::make_fifo(&dir.join("fifo"), 0o666).expect("FIFO");
 			}
 			let other = tempfile::tempdir_in("/dev/shm").expect("memory file system");
 			let before = snapshot(&tree.outside);

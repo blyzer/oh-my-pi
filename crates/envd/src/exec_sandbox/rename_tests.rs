@@ -30,7 +30,7 @@ print $result == 0 ? "renamed\n" : "refused: $!\n";
 
 /// Whether the directories above a denied file are part of the workspace for a
 /// rename. Bubblewrap before 0.8 has to mount each of them.
-fn moves_freely() -> bool {
+pub(super) fn moves_freely() -> bool {
 	if !cfg!(target_os = "linux") {
 		return true;
 	}
@@ -45,14 +45,14 @@ fn moves_freely() -> bool {
 	free
 }
 
-struct Tree {
+pub(super) struct Tree {
 	_root:    TempDir,
 	ws:       PathBuf,
 	settings: SandboxSettings,
 }
 
 impl Tree {
-	fn new(read_deny: &[&str], write_deny: &[&str]) -> Self {
+	pub(super) fn new(read_deny: &[&str], write_deny: &[&str]) -> Self {
 		let root = tempfile::tempdir().expect("tree");
 		let ws = fs::canonicalize(root.path())
 			.expect("canonical tree")
@@ -84,7 +84,27 @@ impl Tree {
 		Self { _root: root, ws, settings }
 	}
 
-	async fn run(&self, script: &str) -> String {
+	#[cfg(target_os = "linux")]
+	pub(super) const fn settings(&self) -> &SandboxSettings {
+		&self.settings
+	}
+
+	#[cfg(target_os = "linux")]
+	pub(super) fn workspace(&self) -> &Path {
+		&self.ws
+	}
+
+	/// [`Self::run`] with what the session said about the run.
+	#[cfg(target_os = "linux")]
+	pub(super) async fn run_told(&self, script: &str) -> (String, String) {
+		let host = crate::exec::ExecHost::new();
+		host.configure_sandbox(&self.settings, &self.ws);
+		let limit = std::time::Duration::from_secs(30);
+		let (_, output, said) = super::tests::run_with_diags(&host, &self.ws, script, limit).await;
+		(output, said)
+	}
+
+	pub(super) async fn run(&self, script: &str) -> String {
 		let host = crate::exec::ExecHost::new();
 		host.configure_sandbox(&self.settings, &self.ws);
 		run_in_session(&host, &self.ws, script).await.1
@@ -94,7 +114,7 @@ impl Tree {
 /// Files move and get names across the directories above a nested denied file
 /// as anywhere else, by `git mv` and by the bare system call.
 #[tokio::test]
-async fn live_sandbox_moves_files_across_directories_above_a_denied_file() {
+pub(super) async fn live_sandbox_moves_files_across_directories_above_a_denied_file() {
 	if !live_sandbox_available() || !moves_freely() {
 		return;
 	}
@@ -155,13 +175,192 @@ async fn live_sandbox_builtins_move_no_denied_link() {
 		.settings
 		.read_deny
 		.push(Str::from(link.to_str().expect("a UTF-8 path")));
-	for script in ["mv links/key moved", "mv links moved", "mv store/key moved"] {
+	// A rule can name a link before what it leads to is there.
+	let early = tree.ws.join("links/early");
+	std::os::unix::fs::symlink("later", &early).expect("link");
+	tree
+		.settings
+		.read_deny
+		.push(Str::from(early.to_str().expect("a UTF-8 path")));
+	for script in
+		["mv links/key moved", "mv links moved", "mv store/key moved", "mv links/early moved"]
+	{
 		let output = tree.run(&format!("{script} && echo it-worked")).await;
 		assert!(!output.contains("it-worked"), "{script}: {output}");
-		assert!(link.is_symlink() && link.exists(), "{script}: {output}");
+		assert!(link.is_symlink() && link.exists() && early.is_symlink(), "{script}: {output}");
 	}
 	let output = tree.run("mv links/other moved && echo it-worked").await;
 	assert!(output.contains("it-worked"), "{output}");
+}
+
+/// External programs cannot move or remove a link that a rule names either, nor
+/// a link on the way to the denied file. Whatever lies beside it moves.
+#[tokio::test]
+pub(super) async fn live_sandbox_programs_move_no_denied_link() {
+	if !live_sandbox_available() {
+		return;
+	}
+	let mut tree = Tree::new(&[], &[]);
+	for directory in ["links", "store/deep"] {
+		fs::create_dir_all(tree.ws.join(directory)).expect("directory");
+	}
+	fs::write(tree.ws.join("store/deep/key"), "secret").expect("file");
+	for (target, link) in
+		[("store/deep", "links/way"), ("links/way/key", "links/hop"), ("links/hop", "top")]
+	{
+		std::os::unix::fs::symlink(tree.ws.join(target), tree.ws.join(link)).expect("link");
+	}
+	tree.settings.read_deny = vec![Str::from(tree.ws.join("top").to_str().expect("a UTF-8 path"))];
+	for script in [
+		"/bin/mv top moved",
+		"/bin/rm -f top",
+		"/bin/mv links/hop moved",
+		"/bin/mv links/way moved",
+		"/bin/mv links moved",
+		"/bin/mv store/deep moved",
+		"/bin/cat top",
+	] {
+		let output = tree.run(&format!("{script} && echo it-worked")).await;
+		// What covers the file is empty, and can be read.
+		let refused = script == "/bin/cat top" || !output.contains("it-worked");
+		assert!(refused && !output.contains("secret"), "{script}: {output}");
+		let kept = fs::read_to_string(tree.ws.join("top")).expect("the rule finds its file");
+		assert_eq!(kept, "secret", "{script}: {output}");
+	}
+	let output = tree
+		.run(
+			"set -e; /bin/ln -s nowhere links/new; /bin/mv links/new other; /bin/rm other; echo x > \
+			 links/file; /bin/mv links/file store/file; /bin/cat store/file; echo it-worked",
+		)
+		.await;
+	assert!(output.contains("it-worked"), "{output}");
+}
+
+/// Gives `directory` a default ACL: everything for the owner, reading for the
+/// group, nothing for others.
+#[cfg(target_os = "linux")]
+fn give_default_acl(directory: &Path) {
+	use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+	let mut acl = 2_u32.to_le_bytes().to_vec();
+	for (tag, permissions) in [(1_u16, 7_u16), (4, 5), (0x20, 0)] {
+		acl.extend(tag.to_le_bytes());
+		acl.extend(permissions.to_le_bytes());
+		acl.extend(u32::MAX.to_le_bytes());
+	}
+	let path = CString::new(directory.as_os_str().as_bytes()).expect("a path");
+	// SAFETY: live strings, and a buffer of the length passed with it.
+	let set = unsafe {
+		libc::setxattr(
+			path.as_ptr(),
+			c"system.posix_acl_default".as_ptr(),
+			acl.as_ptr().cast(),
+			acl.len(),
+			0,
+		)
+	};
+	assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+	assert!(omp_shell::has_default_acl(directory));
+}
+
+/// New files and directories get the modes that bash and the programs of the
+/// system give them, whether the shell runs them itself or starts them.
+#[tokio::test]
+async fn live_sandbox_creations_follow_the_umask_as_in_bash() {
+	use std::os::unix::fs::MetadataExt as _;
+
+	const SCRIPT: &str = "
+		touch a; cp b c; cp exe copy; cp -r src tree; echo x | tee tee >/dev/null
+		dd if=b of=dd 2>/dev/null; sort -T . -o sort b; sed -n 'w sed' b; echo x > redirect
+		tar -cf t.tar src; mkdir out; tar -xf t.tar -C out; mkdir -p p/q
+		find src -name x -exec touch found ';'; echo listed | xargs /usr/bin/touch
+		(touch behind) & wait
+		echo x >> old; echo x | tee old >/dev/null; touch old; echo x > old
+	";
+
+	fn modes(top: &Path, at: &Path, found: &mut Vec<String>) {
+		for entry in fs::read_dir(at).expect("directory") {
+			let path = entry.expect("entry").path();
+			let status = fs::symlink_metadata(&path).expect("status");
+			let name = path.strip_prefix(top).expect("below").display();
+			// Bubblewrap makes the places of omp's own rules in the workspace.
+			if path.parent() == Some(top) && [".agents", ".git", ".omp"].contains(&&*name.to_string())
+			{
+				continue;
+			}
+			found.push(format!("{name} {:o}", status.mode() & 0o7777));
+			if status.is_dir() {
+				modes(top, &path, found);
+			}
+		}
+		found.sort();
+	}
+
+	if !live_sandbox_available() {
+		return;
+	}
+	let cases = ["077", "002"]
+		.into_iter()
+		.flat_map(|umask| [false, cfg!(target_os = "linux")].map(|acl| (umask, acl)));
+	for (umask, acl) in cases {
+		for mode in [ExecSandboxMode::WorkspaceWrite, ExecSandboxMode::Off] {
+			let mut seen = Vec::new();
+			let mut said = String::new();
+			for in_bash in [true, false] {
+				let mut tree = Tree::new(&[], &[]);
+				tree.settings.mode = mode;
+				#[cfg(target_os = "linux")]
+				if acl {
+					give_default_acl(&tree.ws);
+				}
+				fs::create_dir(tree.ws.join("src")).expect("directory");
+				for (name, mode) in
+					[("b", 0o666), ("old", 0o600), ("exe", 0o777), ("src/x", 0o664), ("src", 0o775)]
+				{
+					let path = tree.ws.join(name);
+					if !path.is_dir() {
+						fs::write(&path, "x\n").expect("file");
+					}
+					fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+				}
+				// The process that runs the shell may be stricter than the session.
+				let script = format!("umask {umask}\n{SCRIPT}");
+				if in_bash {
+					let output = Command::new("/bin/bash")
+						.args(["-c", &script])
+						.current_dir(&tree.ws)
+						.output()
+						.expect("bash runs");
+					assert!(output.status.success(), "{output:?}");
+				} else {
+					said = tree.run(&script).await;
+				}
+				let mut found = Vec::new();
+				modes(&tree.ws, &tree.ws, &mut found);
+				seen.push(found);
+			}
+			assert!(seen[0].len() > 20, "{:?}", seen[0]);
+			if acl && umask == "077" {
+				// The kernel leaves the umask out under a default ACL. The shell and its
+				// builtins do not: to look for the ACL first could make a file too open
+				// when that changes. So their files are stricter here, never wider.
+				let parts = |entry: &String| {
+					let (name, mode) = entry.rsplit_once(' ').expect("a name and a mode");
+					(name.to_owned(), u32::from_str_radix(mode, 8).expect("a mode"))
+				};
+				assert_eq!(seen[0].len(), seen[1].len(), "{seen:?}: {said}");
+				for (bash, own) in seen[0].iter().map(parts).zip(seen[1].iter().map(parts)) {
+					assert_eq!(bash.0, own.0, "{seen:?}: {said}");
+					assert_eq!(own.1 & !bash.1, 0, "{own:?} is wider than {bash:?}");
+					if ["out", "p", "p/q"].contains(&&*bash.0) {
+						assert_eq!(own, bash, "mkdir");
+					}
+				}
+				continue;
+			}
+			assert_eq!(seen[1], seen[0], "umask {umask}, ACL {acl}, {mode:?}: {said}");
+		}
+	}
 }
 
 /// The umask belongs to the session: its builtins and its programs follow it,
@@ -241,7 +440,7 @@ async fn live_sandbox_exchanges_no_denied_file() {
 /// `git` in a repository whose hooks are protected and which holds a file that
 /// must not be read, so that every directory above both keeps its place.
 #[tokio::test]
-async fn live_sandbox_git_works_beside_denied_files() {
+pub(super) async fn live_sandbox_git_works_beside_denied_files() {
 	if !live_sandbox_available() {
 		return;
 	}
@@ -309,7 +508,7 @@ async fn live_sandbox_git_works_beside_denied_files() {
 /// `cargo build` hard-links and renames in `target`; here with a denied file
 /// beside the sources and one in `target` itself.
 #[tokio::test]
-async fn live_sandbox_cargo_builds_beside_denied_files() {
+pub(super) async fn live_sandbox_cargo_builds_beside_denied_files() {
 	if !live_sandbox_available() {
 		return;
 	}

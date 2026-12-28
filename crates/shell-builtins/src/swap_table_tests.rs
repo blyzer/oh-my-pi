@@ -158,7 +158,7 @@ impl Swap {
 			},
 			Self::Fifo => {
 				let _ = fs::rename(&at, aside);
-				let _ = make_fifo(&at);
+				let _ = make_fifo(&at, 0o666);
 			},
 			Self::Directory => {
 				let _ = fs::rename(&at, aside);
@@ -559,7 +559,7 @@ impl Tree {
 		}
 		if wanted("pipes") {
 			directory("pipes");
-			make_fifo(&dir.join("pipes/fifo")).expect("FIFO");
+			make_fifo(&dir.join("pipes/fifo"), 0o666).expect("FIFO");
 		}
 		if wanted("pair") {
 			directory("pair");

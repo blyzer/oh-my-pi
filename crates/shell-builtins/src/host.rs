@@ -354,7 +354,7 @@ impl Host {
 	#[cfg_attr(test, track_caller)]
 	pub fn open_write(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
 		let path = resolve_against(&self.cwd, path.as_ref());
-		open_resolved_write(self.path_policy.as_deref(), &path, access)
+		open_resolved_write(self.path_policy.as_deref(), &path, access, self.umask)
 	}
 
 	/// Opens the file a user names to be written, through links: the write-side
@@ -362,7 +362,7 @@ impl Host {
 	/// [`open_resolved_output`].
 	#[cfg_attr(test, track_caller)]
 	pub fn open_output(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
-		open_resolved_output(self.path_policy.as_deref(), &self.resolve(path), access)
+		open_resolved_output(self.path_policy.as_deref(), &self.resolve(path), access, self.umask)
 	}
 
 	/// [`Host::open_output`]; there is no FIFO in the file system to wait for.
@@ -399,7 +399,8 @@ impl Host {
 		if self.path_policy.is_none() {
 			let mut options = File::options();
 			access_options(&mut options, access);
-			return options.custom_flags(libc::O_NONBLOCK).open(path);
+			options.custom_flags(libc::O_NONBLOCK);
+			return omp_shell::open_creating(&options, &path, 0o666 & !self.umask);
 		}
 		self.admit_write(&path)?;
 		let physical = follow_links(&path)?;
@@ -422,7 +423,10 @@ impl Host {
 				return Err(io::ErrorKind::InvalidInput.into());
 			},
 		};
-		let file = site.dir.open_write_nonblocking_at(&site.name, extra)?;
+		let mode = 0o666 & !self.umask;
+		let file = site
+			.dir
+			.open_write_nonblocking_at(&site.name, extra, mode)?;
 		if is_refused_device(&file.metadata()?) || omp_core::process_files::is_process_file(&file) {
 			return Err(refused());
 		}
@@ -444,6 +448,7 @@ impl Host {
 		create_mode: u32,
 	) -> io::Result<File> {
 		let path = resolve_against(&self.cwd, path.as_ref());
+		let create_mode = create_mode & !self.umask;
 		open_resolved_write_with_mode(self.path_policy.as_deref(), &path, access, create_mode)
 	}
 
@@ -642,6 +647,8 @@ impl Host {
 		} else {
 			process::Command::new(program)
 		};
+		#[cfg(unix)]
+		set_child_umask(&mut command, self.umask);
 		command.current_dir(&self.cwd).env_clear();
 		if let Some(wrapper) = &self.spawn_wrapper {
 			let mut environment: Vec<_> = self
@@ -760,6 +767,8 @@ impl Host {
 					.map(|(k, v)| (k.clone(), v.clone()))
 					.collect(),
 			),
+			#[cfg(unix)]
+			umask: self.umask,
 			stderr: self.stderr.dup_file(),
 			wrapper: self.spawn_wrapper.clone(),
 			#[cfg(unix)]
@@ -1175,9 +1184,10 @@ pub(crate) fn open_resolved_output(
 	policy: Option<&dyn PathPolicy>,
 	path: &Path,
 	access: PathAccess,
+	umask: u32,
 ) -> io::Result<File> {
 	if policy.is_none() {
-		return open_access(path, access);
+		return open_resolved_write(None, path, access, umask);
 	}
 	admit_resolved_write(policy, path)?;
 	let physical = follow_links(path)?;
@@ -1186,7 +1196,7 @@ pub(crate) fn open_resolved_output(
 	if physical.is_dir() {
 		return Err(io::ErrorKind::IsADirectory.into());
 	}
-	open_resolved_write(policy, &physical, access)
+	open_resolved_write(policy, &physical, access, umask)
 }
 
 /// [`open_resolved_write`] creating a new file with `create_mode`.
@@ -1198,8 +1208,6 @@ pub(crate) fn open_resolved_write_with_mode(
 	access: PathAccess,
 	create_mode: u32,
 ) -> io::Result<File> {
-	use std::os::unix::fs::OpenOptionsExt;
-
 	#[cfg(test)]
 	pause::at("the policy");
 
@@ -1210,35 +1218,46 @@ pub(crate) fn open_resolved_write_with_mode(
 		None => {
 			let mut options = File::options();
 			access_options(&mut options, access);
-			options.mode(create_mode).open(path)
+			omp_shell::open_creating(&options, path, create_mode)
 		},
 	}
 }
 
 /// Opens an already resolved, absolute `path` for `access` through `policy`.
 ///
-/// This is the write twin of [`open_resolved_read`]. `create_mode` is
-/// `0o666`; the kernel applies the process umask.
+/// This is the write twin of [`open_resolved_read`]. A new file gets `0o666`
+/// less `umask`, that of the session: the kernel knows only the one of the
+/// process, which no builtin changes.
+#[cfg(unix)]
 #[cfg_attr(test, track_caller)]
 pub(crate) fn open_resolved_write(
 	policy: Option<&dyn PathPolicy>,
 	path: &Path,
 	access: PathAccess,
+	umask: u32,
 ) -> io::Result<File> {
-	#[cfg(test)]
-	pause::at("the policy");
+	open_resolved_write_with_mode(policy, path, access, 0o666 & !umask)
+}
+
+/// Opens an already resolved, absolute `path` for `access` through `policy`.
+/// There is no umask here.
+#[cfg(not(unix))]
+pub(crate) fn open_resolved_write(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+	access: PathAccess,
+	_umask: u32,
+) -> io::Result<File> {
 	match policy {
 		Some(policy) => policy
 			.open(path, OpenRequest { access, create_mode: 0o666 })
 			.map_err(io::Error::from),
-		None => open_access(path, access),
+		None => {
+			let mut options = File::options();
+			access_options(&mut options, access);
+			options.open(path)
+		},
 	}
-}
-
-fn open_access(path: &Path, access: PathAccess) -> io::Result<File> {
-	let mut options = File::options();
-	access_options(&mut options, access);
-	options.open(path)
 }
 
 /// The open flags `access` stands for.
@@ -1392,13 +1411,28 @@ fn same_destination(_a: &OpenFile, _b: &OpenFile) -> bool {
 	false
 }
 
+/// Gives a program the umask of the session, not the one of this process.
+#[cfg(unix)]
+fn set_child_umask(command: &mut process::Command, umask: u32) {
+	use std::os::unix::process::CommandExt as _;
+
+	let umask = umask as libc::mode_t;
+	// SAFETY: `umask` is async-signal-safe, and the closure does nothing else.
+	unsafe {
+		command.pre_exec(move || {
+			libc::umask(umask);
+			Ok(())
+		});
+	}
+}
+
 /// A shell-faithful launcher for child processes started by a utility builtin.
 ///
-/// Carries the three things a child must inherit from the *shell* rather than
-/// from the host process: the working directory, the exported environment
-/// (which is also what `PATH` lookup resolves against, so a program installed
-/// only on the shell's `PATH` is found), and a duplicate of the command's
-/// standard error.
+/// Carries the four things a child must inherit from the *shell* rather than
+/// from the host process: the working directory, the umask, the exported
+/// environment (which is also what `PATH` lookup resolves against, so a program
+/// installed only on the shell's `PATH` is found), and a duplicate of the
+/// command's standard error.
 ///
 /// That last one matters more than it looks: the host process's fd 2 belongs to
 /// the TUI, so a child left with inherited stderr writes straight into the
@@ -1408,6 +1442,8 @@ fn same_destination(_a: &OpenFile, _b: &OpenFile) -> bool {
 pub(crate) struct ChildEnv {
 	cwd:            PathBuf,
 	env:            Arc<Vec<(String, String)>>,
+	#[cfg(unix)]
+	umask:          u32,
 	stderr:         OpenFile,
 	wrapper:        Option<Arc<dyn SpawnWrapper>>,
 	#[cfg(unix)]
@@ -1438,6 +1474,8 @@ impl ChildEnv {
 		} else {
 			process::Command::new(program)
 		};
+		#[cfg(unix)]
+		set_child_umask(&mut command, self.umask);
 		command
 			.current_dir(&self.cwd)
 			.env_clear()

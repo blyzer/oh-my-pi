@@ -1101,6 +1101,90 @@ fn live_bubblewrap_available() -> bool {
 	false
 }
 
+/// A Bubblewrap that cannot refuse user namespaces gets the mounts in view,
+/// which hold as well, and says so. One that can do neither starts nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_older_launchers_hold_the_directories_or_refuse() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	const CASE: &str = "OMP_TEST_PIN_CASE";
+	const NAME: &str = "live_bubblewrap_older_launchers_hold_the_directories_or_refuse";
+
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let tree = tempdir().expect("tree");
+	let root = fs::canonicalize(tree.path()).expect("canonical tree");
+	let Some(case) = std::env::var_os(CASE) else {
+		// The launcher is chosen once per process, so each case gets its own.
+		for (case, unknown) in [("visible", "--disable-userns"), ("none", "--*-userns|--bind-try")] {
+			let launcher = root.join(case);
+			let script = format!(
+				"#!/bin/sh\nfor word; do case $word in {unknown}) echo \"bwrap: Unknown option \
+				 $word\" >&2; exit 1;; --) break;; esac; done\nexec bwrap \"$@\"\n"
+			);
+			fs::write(&launcher, script).expect("launcher");
+			fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("mode");
+			let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+				.args([NAME, "--exact", "--nocapture"])
+				.env(CASE, case)
+				.env("OMP_SANDBOX_BWRAP", &launcher)
+				.output()
+				.expect("the case runs");
+			let text = String::from_utf8_lossy(&output.stdout);
+			assert!(
+				output.status.success() && text.contains("1 passed"),
+				"{case}: {text}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+		}
+		return;
+	};
+
+	let denied = root.join("above/key");
+	fs::create_dir(root.join("above")).expect("directory");
+	fs::write(&denied, "secret").expect("file");
+	let mut spec = SandboxSpec::new("/bin/sh");
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&root).expect("writable");
+	spec.deny_read(&denied).expect("denied");
+	spec.set_dir(&root);
+	spec
+		.arg("-c")
+		.arg("mv above moved && echo MOVED; cat above/key; echo done");
+	let runner = Runner::for_backend(Backend::Bubblewrap);
+	let plan = runner.compile(&spec);
+	if case == "none" {
+		assert!(matches!(plan, Err(SandboxError::EnforcementUnavailable { .. })), "{plan:?}");
+		// Without a directory to hold, the same launcher still serves.
+		let mut flat = SandboxSpec::new("/bin/true");
+		flat.set_write(WriteMode::Scoped);
+		flat.allow_write(&root).expect("writable");
+		runner.compile(&flat).expect("a plan without pins");
+		return;
+	}
+	let plan = plan.expect("a plan with visible pins");
+	assert!(plan.namespace_bars().is_empty());
+	assert!(
+		plan
+			.caveats()
+			.iter()
+			.any(|caveat| caveat.message.contains("are mounts of their own")),
+		"{:?}",
+		plan.caveats()
+	);
+	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
+	let output = prepared
+		.command()
+		.expect("command")
+		.output()
+		.expect("launch");
+	let text = String::from_utf8_lossy(&output.stdout);
+	assert!(text.contains("done") && !text.contains("MOVED") && !text.contains("secret"), "{text}");
+	assert!(denied.exists());
+}
+
 /// Runs `script` under Bubblewrap with `args`; returns its stdout.
 #[cfg(target_os = "linux")]
 fn run_live_python(mut spec: SandboxSpec, script: &str, args: &[&Path]) -> String {

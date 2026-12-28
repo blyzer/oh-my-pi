@@ -30,7 +30,7 @@ use crate::{
 	Capability, CapabilitySet, EnvironmentPolicy, EnvironmentSource, SandboxError, SpecViolation,
 	paths::{
 		absolute_lexical, canonicalize_approved, canonicalize_deny, canonicalize_existing,
-		insert_path, os_string_bytes, path_under_any, temp_roots,
+		insert_path, links_on_the_way, os_string_bytes, path_under_any, temp_roots,
 	},
 };
 
@@ -203,6 +203,11 @@ pub struct SandboxSpec {
 	pub(crate) write:          WriteMode,
 	pub(crate) readable:       Vec<PathBuf>,
 	pub(crate) read_deny:      Vec<PathBuf>,
+	/// The links on the way to a read-denied path, as the rule spells it. The
+	/// rule is found again only while they stand.
+	pub(crate) denied_links:   Vec<PathBuf>,
+	/// Denied paths and links that nobody asked for by name.
+	pub(crate) default_denies: Vec<PathBuf>,
 	pub(crate) read_override:  Vec<PathBuf>,
 	pub(crate) writable:       Vec<PathBuf>,
 	pub(crate) write_deny:     Vec<PathBuf>,
@@ -234,6 +239,8 @@ impl SandboxSpec {
 			write:          WriteMode::Deny,
 			readable:       Vec::new(),
 			read_deny:      Vec::new(),
+			denied_links:   Vec::new(),
+			default_denies: Vec::new(),
 			read_override:  Vec::new(),
 			writable:       Vec::new(),
 			write_deny:     Vec::new(),
@@ -349,6 +356,24 @@ impl SandboxSpec {
 	/// existing ancestor.
 	pub fn deny_read(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, SandboxError> {
 		insert_path(&mut self.read_deny, canonicalize_deny(path.as_ref())?);
+		for link in links_on_the_way(path.as_ref()) {
+			insert_path(&mut self.denied_links, link);
+		}
+		Ok(self)
+	}
+
+	/// Says that the denial of `path` is one of omp's own and not a choice of
+	/// the user. It protects as much, but a command is not kept from making user
+	/// namespaces because of it.
+	///
+	/// # Errors
+	///
+	/// When `path` has no absolute spelling.
+	pub fn default_deny(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, SandboxError> {
+		insert_path(&mut self.default_denies, canonicalize_deny(path.as_ref())?);
+		for link in links_on_the_way(path.as_ref()) {
+			insert_path(&mut self.default_denies, link);
+		}
 		Ok(self)
 	}
 
@@ -649,6 +674,8 @@ impl SandboxSpec {
 		hash_bytes(&mut hasher, write.as_bytes());
 		hash_paths(&mut hasher, &self.readable);
 		hash_paths(&mut hasher, &self.read_deny);
+		hash_paths(&mut hasher, &self.denied_links);
+		hash_paths(&mut hasher, &self.default_denies);
 		hash_paths(&mut hasher, &self.read_override);
 		hash_paths(&mut hasher, &self.writable);
 		hash_paths(&mut hasher, &self.write_deny);

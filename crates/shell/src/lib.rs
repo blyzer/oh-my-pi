@@ -16,6 +16,8 @@
 //! Implements the shell abstraction, interpreter, and supporting facilities.
 /// Static policy analysis for parsed shell programs.
 pub use umask::process_umask;
+#[cfg(unix)]
+pub use umask::{has_default_acl, open_creating, process_umask_narrows, widen_new_file_at};
 
 pub mod analysis;
 pub mod arithmetic;

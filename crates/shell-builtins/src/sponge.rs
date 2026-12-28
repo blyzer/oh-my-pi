@@ -149,14 +149,14 @@ fn replace(host: &Host, target: &Path, buffer: &[u8]) -> io::Result<()> {
 	if host.path_policy().is_some() {
 		return atomic_write::replace(host, target, buffer, "sponge");
 	}
-	replace_atomically(target, buffer)
+	replace_atomically(target, buffer, host.umask())
 }
 
 /// Writes `buffer` to a fresh temporary file beside `target`, copies the
 /// existing target's permissions onto it, then renames it over the target so
 /// readers never observe a truncated file.
-fn replace_atomically(target: &Path, buffer: &[u8]) -> io::Result<()> {
-	let (temp_path, mut temp) = create_sibling_temp(target)?;
+fn replace_atomically(target: &Path, buffer: &[u8], umask: u32) -> io::Result<()> {
+	let (temp_path, mut temp) = create_sibling_temp(target, umask)?;
 	let result = write_and_swap(target, &temp_path, &mut temp, buffer);
 	if result.is_err() {
 		let _ = fs::remove_file(&temp_path);
@@ -180,7 +180,7 @@ fn write_and_swap(
 
 /// Creates a uniquely named `.<basename>.sponge.<random>` file next to
 /// `target` with `create_new`, retrying on collision.
-fn create_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+fn create_sibling_temp(target: &Path, umask: u32) -> io::Result<(PathBuf, File)> {
 	static COUNTER: AtomicU64 = AtomicU64::new(0);
 	let dir = target
 		.parent()
@@ -199,7 +199,16 @@ fn create_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
 			.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
 			.wrapping_add(process::id() as u64);
 		let path = dir.join(format!(".{base}.sponge.{tag:016x}"));
-		match OpenOptions::new().write(true).create_new(true).open(&path) {
+		let mut options = OpenOptions::new();
+		options.write(true).create_new(true);
+		#[cfg(unix)]
+		let opened = omp_shell::open_creating(&options, &path, 0o666 & !umask);
+		#[cfg(not(unix))]
+		let opened = {
+			let _ = umask;
+			options.open(&path)
+		};
+		match opened {
 			Ok(file) => return Ok((path, file)),
 			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),

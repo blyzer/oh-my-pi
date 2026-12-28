@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ pub struct Plan {
 	argv:           Vec<OsString>,
 	profile:        Option<Str>,
 	caveats:        Vec<Caveat>,
+	namespace_bars: Vec<PathBuf>,
 	filesystem:     Option<FilesystemVirtualizationKind>,
 	command_backed: bool,
 }
@@ -86,6 +87,7 @@ impl Plan {
 			argv,
 			profile: None,
 			caveats: Vec::new(),
+			namespace_bars: Vec::new(),
 			filesystem: None,
 			command_backed,
 		}
@@ -139,6 +141,16 @@ impl Plan {
 
 	pub(crate) fn set_profile(&mut self, profile: impl Into<Str>) {
 		self.profile = Some(profile.into());
+	}
+
+	/// The denied paths because of which a command cannot make user namespaces.
+	#[must_use]
+	pub fn namespace_bars(&self) -> &[PathBuf] {
+		&self.namespace_bars
+	}
+
+	pub(crate) fn set_namespace_bars(&mut self, paths: Vec<PathBuf>) {
+		self.namespace_bars = paths;
 	}
 
 	pub(crate) fn add_caveat(&mut self, caveat: Caveat) {

@@ -1153,7 +1153,7 @@ fn rename_fifo_fallback(host: &mut Host, from: &Path, to: &Path) -> io::Result<(
 	if host.resolve(to).try_exists()? {
 		to_place.remove_file()?;
 	}
-	to_place.make_fifo()?;
+	to_place.make_fifo(host.umask())?;
 	Place::reach(host, from)?.remove_file()
 }
 
@@ -1313,7 +1313,7 @@ fn copy_dir_contents(
 	display_manager: Option<&MultiProgress>,
 ) -> io::Result<()> {
 	// Create the destination directory
-	Place::reach(host, to)?.ensure_dir()?;
+	Place::reach(host, to)?.ensure_dir(host.umask())?;
 
 	// Recursively copy contents
 	#[cfg(unix)]
@@ -1397,7 +1397,7 @@ fn copy_dir_contents_recursive(
 			print_verbose(host, &from_path, &to_path);
 		} else if host.resolve(&from_path).is_dir() {
 			// Recursively copy subdirectory (only real directories, not symlinks)
-			Place::reach(host, &to_path)?.ensure_dir()?;
+			Place::reach(host, &to_path)?.ensure_dir(host.umask())?;
 
 			print_verbose(host, &from_path, &to_path);
 
@@ -1469,7 +1469,7 @@ fn copy_file_with_hardlinks_helper(
 		// Copy a symlink file (no-follow).
 		rename_symlink_fallback(host, from, to)?;
 	} else if is_fifo(host.resolve(from).symlink_metadata()?.file_type()) {
-		Place::reach(host, to)?.make_fifo()?;
+		Place::reach(host, to)?.make_fifo(host.umask())?;
 	} else {
 		// Copy a regular file.
 		copy_contents(host, from, &host.resolve(to))?;

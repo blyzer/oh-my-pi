@@ -801,16 +801,30 @@ pub fn refuse_protected_move(
 		source: error,
 	})?;
 	let entry = on_disk(&entry).into_owned();
-	let standing = |location: &PathBuf| fs::canonicalize(location).ok();
+	// A location that is itself a link keeps its name too: without the link the
+	// rule finds nothing.
+	let standing = |location: &PathBuf| {
+		let link = fs::symlink_metadata(location)
+			.is_ok_and(|status| status.is_symlink())
+			.then(|| {
+				Some(
+					fs::canonicalize(location.parent()?)
+						.ok()?
+						.join(location.file_name()?),
+				)
+			})
+			.flatten();
+		fs::canonicalize(location).ok().into_iter().chain(link)
+	};
 	let refused = above
 		.iter()
 		.chain(within)
-		.filter_map(standing)
+		.flat_map(standing)
 		.find(|location| lies_within(location, &entry))
 		.or_else(|| {
 			within
 				.iter()
-				.filter_map(standing)
+				.flat_map(standing)
 				.find(|location| lies_within(&entry, location))
 		});
 	match refused {

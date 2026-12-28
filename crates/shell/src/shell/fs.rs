@@ -229,6 +229,12 @@ impl<SE: ShellExtensions> Shell<SE> {
 			return result.map(OpenFile::from);
 		}
 
+		// A shell that owns its process does not set the umask of that either.
+		#[cfg(unix)]
+		if access != PathAccess::Read {
+			let mode = 0o666 & !self.virtual_umask();
+			return Ok(crate::open_creating(options, &path_to_open, mode)?.into());
+		}
 		Ok(options.open(path_to_open)?.into())
 	}
 

@@ -630,6 +630,8 @@ struct Inner {
 	/// What the command sandbox denies by name; see
 	/// [`DocumentHost::admit_move`].
 	named_locations:    RwLock<NamedLocations>,
+	/// See [`DocumentHost::unchecked_moves`].
+	unchecked_moves:    RwLock<Option<Str>>,
 }
 
 /// See [`crate::exec_sandbox::named_locations`].
@@ -914,6 +916,7 @@ impl DocumentHost {
 			late_sink: RwLock::new(None),
 			protected_writes: RwLock::new(crate::exec_settings::host_protected_write_paths().into()),
 			named_locations: RwLock::default(),
+			unchecked_moves: RwLock::default(),
 		});
 		install_connection(&inner, negotiated.1, negotiated.2, negotiated.3, negotiated.4, None);
 		Ok(Self { inner })
@@ -935,6 +938,16 @@ impl DocumentHost {
 			}
 		}
 		*current = merged.into();
+	}
+
+	/// What to tell the session about denied paths that the document server may
+	/// not know, because another session started it.
+	pub(crate) fn unchecked_moves(&self) -> Option<Str> {
+		self.inner.unchecked_moves.read().clone()
+	}
+
+	pub(crate) fn set_unchecked_moves(&self, note: Str) {
+		*self.inner.unchecked_moves.write() = Some(note);
 	}
 
 	/// Adds what the session's command sandbox denies by name. The set only

@@ -118,8 +118,8 @@ pub(crate) fn replace_observed(
 
 /// Creates a uniquely named `.<base>.<tag>.<unique>` file in `dir` with
 /// create-new, retrying on collision. The file is created with `create_mode`
-/// (before the umask), so a caller passing a mode no wider than its target's
-/// never has a moment when the temporary file is wider.
+/// less the umask of the session, so a caller passing a mode no wider than its
+/// target's never has a moment when the temporary file is wider.
 pub(crate) fn create_sibling_temp(
 	host: &Host,
 	dir: &Path,
@@ -128,6 +128,7 @@ pub(crate) fn create_sibling_temp(
 	create_mode: u32,
 ) -> io::Result<(OsString, File)> {
 	let policy = host.path_policy().map(|policy| &**policy);
+	let create_mode = create_mode & !host.umask();
 	create_resolved_sibling_temp(policy, &host.resolve(dir), base, tag, create_mode)
 }
 

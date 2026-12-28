@@ -2411,11 +2411,6 @@ pub(crate) async fn setup_redirect(
 					};
 
 					let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
-					#[cfg(unix)]
-					if params.protect_host_process() {
-						options.mode(0o666 & !shell.virtual_umask());
-					}
-
 					let opened_file = shell
 						.open_file(&options, &expanded_file_path, params, access)
 						.map_err(|error| redirection_error(&expanded_file_path, &error))?;
@@ -2643,10 +2638,6 @@ fn setup_redirect_output_and_error_to(
 		.write(true)
 		.truncate(!append)
 		.append(append);
-	#[cfg(unix)]
-	if params.protect_host_process() {
-		file_options.mode(0o666 & !shell.virtual_umask());
-	}
 
 	let stdout_file = shell
 		.open_file(

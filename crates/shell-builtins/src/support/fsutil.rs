@@ -368,15 +368,15 @@ pub(crate) fn path_ends_with_terminator(path: &Path) -> bool {
 	}
 }
 
-/// Creates a FIFO with mode `0666`, subject to the process umask.
+/// Creates a FIFO with `mode`, subject to the process umask.
 #[cfg(unix)]
-pub(crate) fn make_fifo(path: &Path) -> io::Result<()> {
+pub(crate) fn make_fifo(path: &Path, mode: u32) -> io::Result<()> {
 	use std::{ffi::CString, os::unix::ffi::OsStrExt};
 	let path = CString::new(path.as_os_str().as_bytes())
 		.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
 	// SAFETY: `path` is a live, NUL-terminated C string and `mkfifo` retains no
 	// pointer.
-	if unsafe { libc::mkfifo(path.as_ptr(), 0o666) } == 0 {
+	if unsafe { libc::mkfifo(path.as_ptr(), mode as libc::mode_t) } == 0 {
 		Ok(())
 	} else {
 		Err(io::Error::last_os_error())

@@ -757,7 +757,7 @@ fn ensure_dirs(host: &Host, root: &Path, parts: &[OsString], shown: &str) -> Res
 			Err(source) if source.kind() == io::ErrorKind::NotFound => {
 				site
 					.dir
-					.mkdir_at(&site.name, 0o777)
+					.mkdir_at(&site.name, 0o777 & !host.umask())
 					.map_err(|source| member(shown, "Cannot mkdir", source))?;
 			},
 			Err(source) => return Err(member(shown, "Cannot mkdir", source)),

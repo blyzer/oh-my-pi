@@ -620,7 +620,7 @@ fn fill_dir(
 			// search and write it until its children are in; see `narrow_owner_bits`.
 			site
 				.dir
-				.mkdir_at(&site.name, (meta.mode() & 0o777) | 0o700)
+				.mkdir_at(&site.name, (meta.mode() & 0o777 & !host.umask()) | 0o700)
 				.map_err(|error| CpFault::CreateDir { quoted: quoted(entry.dest), source: error })?;
 			true
 		},
@@ -643,7 +643,7 @@ fn fill_dir(
 		}
 	}
 	if created {
-		narrow_owner_bits(site, meta.mode())
+		narrow_owner_bits(site, meta.mode() & !host.umask())
 			.map_err(|error| CpFault::Attributes { quoted: quoted(entry.dest), source: error })?;
 	}
 	Ok(())
@@ -657,8 +657,8 @@ fn list_dir(host: &Host, path: &Path) -> io::Result<Vec<OsString>> {
 	Ok(names)
 }
 
-/// Gives a directory this copy created the umask-reduced mode of its source:
-/// it had owner bits the source lacks only so its children could be written.
+/// Gives a directory this copy created the mode of its source less the umask:
+/// it had owner bits beyond that only so its children could be written.
 fn narrow_owner_bits(site: &WriteSite, source_mode: u32) -> io::Result<()> {
 	if source_mode & 0o700 == 0o700 {
 		return Ok(());

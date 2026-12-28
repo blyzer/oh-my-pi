@@ -54,6 +54,44 @@ pub fn canonicalize_deny(path: &Path) -> Result<PathBuf, SandboxError> {
 	}
 }
 
+/// Every link that `path` leads through, each by where it stands. The path need
+/// not exist to its end.
+pub fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+	/// As many links as Linux follows in one path.
+	const MOST: usize = 40;
+
+	let mut links = Vec::new();
+	let Ok(absolute) = std::path::absolute(path) else {
+		return links;
+	};
+	let step = |component: Component<'_>| PathBuf::from(component.as_os_str());
+	let mut left = absolute.components().rev().map(step).collect::<Vec<_>>();
+	let mut at = PathBuf::new();
+	while let Some(next) = left.pop() {
+		if next == Path::new("..") {
+			at.pop();
+			continue;
+		}
+		// A root takes the place of what came before it.
+		at.push(&next);
+		let physical = normalize_firmlink(at.clone());
+		if physical != at {
+			at = physical;
+			continue;
+		}
+		let Ok(target) = fs::read_link(&at) else {
+			continue;
+		};
+		if links.len() == MOST {
+			break;
+		}
+		links.push(at.clone());
+		at.pop();
+		left.extend(target.components().rev().map(step));
+	}
+	links
+}
+
 pub fn absolute_lexical(path: &Path) -> Result<PathBuf, SandboxError> {
 	let absolute = if path.is_absolute() {
 		path.to_path_buf()

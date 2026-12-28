@@ -1281,7 +1281,8 @@ mod ext_sort {
 
 				let mut files =
 					iter::once(Ok(Box::new(Cursor::new(input.into_bytes())) as Box<dyn Read + Send>));
-				let output = Output::new(Some(out_path.as_os_str()), None, None).expect("open output");
+				let output =
+					Output::new(Some(out_path.as_os_str()), None, None, 0o022).expect("open output");
 				let mut tmp_dir = TmpDirWrapper::new(env::temp_dir(), None);
 
 				ext_sort(
@@ -2553,7 +2554,7 @@ mod tmp_dir {
 				#[cfg(unix)]
 				Holder::Held(place) => place.path().join(file_name),
 			};
-			let file = open_resolved_write(self.policy.as_deref(), &path, PathAccess::Truncate)
+			let file = open_resolved_write(self.policy.as_deref(), &path, PathAccess::Truncate, 0o077)
 				.map_err(|error| SortError::OpenTmpFileFailed { error })?;
 			Ok((file, TmpPath { path, policy: self.policy.clone() }))
 		}
@@ -2837,12 +2838,13 @@ impl Output {
 		name: Option<impl AsRef<OsStr>>,
 		stdout: Option<OpenFile>,
 		policy: Option<&dyn PathPolicy>,
+		umask: u32,
 	) -> SortResult<Self> {
 		let file = if let Some(name) = name {
 			let path = Path::new(name.as_ref());
 			// This is different from `File::create()` because we don't truncate the output
 			// yet. This allows using the output file as an input file.
-			let file = open_resolved_output(policy, path, PathAccess::Write)
+			let file = open_resolved_output(policy, path, PathAccess::Write, umask)
 				.map_err(|error| SortError::OpenFailed { path: path.to_owned(), error })?;
 			Some((name.as_ref().to_owned(), file))
 		} else {
@@ -4717,8 +4719,10 @@ fn uu_sort(
 		.or_else(|| host.var("TMPDIR").map(PathBuf::from))
 		.unwrap_or_else(|| PathBuf::from("/tmp"));
 	let mut tmp_dir = TmpDirWrapper::new(
+		// Asked for an entry in it: the directory itself is not written.
 		host
-			.ensure_writable(tmp_base)
+			.ensure_writable(tmp_base.join("uutils_sort"))
+			.map(|_| host.resolve(&tmp_base))
 			.map_err(|error| SortError::OpenTmpFileFailed { error })?,
 		host.path_policy().cloned(),
 	);
@@ -4887,6 +4891,7 @@ fn uu_sort(
 		output_path.as_ref(),
 		Some(host.stdout_clone()),
 		host.path_policy().map(|policy| &**policy),
+		host.umask(),
 	)?;
 
 	if settings.debug {

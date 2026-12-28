@@ -36,6 +36,8 @@ mod options {
 struct Config {
 	recursive: bool,
 	mode:      u32,
+	/// Whether `-m` gave the mode.
+	exact:     bool,
 	verbose:   bool,
 }
 
@@ -139,6 +141,7 @@ impl Utility for Mkdir {
 			Ok(mode) => Config {
 				recursive: self.matches.get_flag(options::PARENTS),
 				mode,
+				exact: self.matches.contains_id(options::MODE),
 				verbose: self.matches.get_flag(options::VERBOSE),
 			},
 			Err(message) => {
@@ -267,8 +270,14 @@ fn create_dir(
 /// Creates a directory with `mode`. The umask belongs to the whole process, so
 /// it stays; the bits it took are added once the directory is there, which was
 /// never open to more users than asked for.
+///
+/// With `by_acl` a default ACL of the directory above decides, and the kernel
+/// leaves the umask out.
 #[cfg(unix)]
-fn create_dir_with_mode(place: &Place, mode: u32) -> io::Result<()> {
+fn create_dir_with_mode(place: &Place, mode: u32, by_acl: bool) -> io::Result<()> {
+	if by_acl {
+		return place.create_dir(0o777);
+	}
 	if mode & 0o777 & omp_shell::process_umask() == 0 {
 		return place.create_dir(mode);
 	}
@@ -278,7 +287,7 @@ fn create_dir_with_mode(place: &Place, mode: u32) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_dir_with_mode(place: &Place, _mode: u32) -> io::Result<()> {
+fn create_dir_with_mode(place: &Place, _mode: u32, _by_acl: bool) -> io::Result<()> {
 	use std::fs;
 	fs::create_dir(place.path())
 }
@@ -309,12 +318,19 @@ fn create_single_dir(
 	#[cfg(not(unix))]
 	let create_mode = config.mode;
 
+	// A default ACL of the directory above decides alone, unless `-m` does.
+	#[cfg(unix)]
+	let by_acl =
+		(is_parent || !config.exact) && fs_path.parent().is_some_and(omp_shell::has_default_acl);
+	#[cfg(not(unix))]
+	let by_acl = false;
+
 	let created = if path_exists && host.path_policy().is_some() {
 		// Not left to the system call: what was there may be gone by now, and the
 		// path was not admitted.
 		Err(io::ErrorKind::AlreadyExists.into())
 	} else {
-		create_dir_with_mode(&place, create_mode)
+		create_dir_with_mode(&place, create_mode, by_acl)
 	};
 	match created {
 		Ok(()) => {
@@ -324,7 +340,7 @@ fn create_single_dir(
 			}
 
 			#[cfg(all(unix, target_os = "linux"))]
-			if !path_exists {
+			if !path_exists && !by_acl {
 				let acl_perm_bits = fsxattr::get_acl_perm_bits_from_xattr(&fs_path);
 				if acl_perm_bits != 0 {
 					place

@@ -7896,7 +7896,7 @@ pub mod named_writer {
 	// file that was distributed with this source code.
 
 	use std::{
-		cell::RefCell,
+		cell::{Cell, RefCell},
 		fs::File,
 		io::{self, BufWriter, Write},
 		path::{Path, PathBuf},
@@ -7918,16 +7918,20 @@ pub mod named_writer {
 		 /// Path policy scoped to the current sed invocation: it admits the
 		 /// script-named `w` output files and the `r` and `-f` files it reads.
 		 static PATH_POLICY: RefCell<Option<Arc<dyn PathPolicy>>> = const { RefCell::new(None) };
+		 /// The umask of the session, for the `w` output files.
+		 static UMASK: Cell<u32> = const { Cell::new(0) };
 	}
 
-	/// Restores the thread-local path policy when a sed invocation finishes.
-	pub(crate) struct PathPolicyGuard(Option<Arc<dyn PathPolicy>>);
+	/// Restores the thread-local path policy and umask when a sed invocation
+	/// finishes.
+	pub(crate) struct PathPolicyGuard(Option<Arc<dyn PathPolicy>>, u32);
 
 	impl PathPolicyGuard {
-		/// Installs the invocation's path policy for script-named files.
-		pub(crate) fn install(policy: Option<Arc<dyn PathPolicy>>) -> Self {
+		/// Installs the invocation's path policy and umask for script-named
+		/// files.
+		pub(crate) fn install(policy: Option<Arc<dyn PathPolicy>>, umask: u32) -> Self {
 			let previous = PATH_POLICY.with(|slot| slot.replace(policy));
-			Self(previous)
+			Self(previous, UMASK.replace(umask))
 		}
 	}
 
@@ -7948,6 +7952,7 @@ pub mod named_writer {
 			PATH_POLICY.with(|slot| {
 				let _ = slot.replace(self.0.take());
 			});
+			UMASK.set(self.1);
 		}
 	}
 
@@ -7972,7 +7977,8 @@ pub mod named_writer {
 			})?;
 			let file = PATH_POLICY
 				.with(|slot| {
-					open_resolved_output(slot.borrow().as_deref(), &path, PathAccess::Truncate)
+					let policy = slot.borrow();
+					open_resolved_output(policy.as_deref(), &path, PathAccess::Truncate, UMASK.get())
 				})
 				.map_err(|e| {
 					runtime_error::<()>(
@@ -9594,7 +9600,8 @@ impl Utility for Sed {
 
 	fn run(self, host: &mut Host) -> i32 {
 		named_writer::reset();
-		let _path_policy = named_writer::PathPolicyGuard::install(host.path_policy().cloned());
+		let _path_policy =
+			named_writer::PathPolicyGuard::install(host.path_policy().cloned(), host.umask());
 		if !self.matches.args_present() {
 			let _ = write!(host.stdout, "{}", uu_app().render_help());
 			return 1;

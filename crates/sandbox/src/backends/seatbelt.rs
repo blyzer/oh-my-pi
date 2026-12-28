@@ -594,9 +594,16 @@ fn push_read_deny_places(profile: &mut String, spec: &SandboxSpec) {
 		return;
 	}
 	push_scopes(profile, "deny", "file-write-unlink", spec.read_deny.iter().map(PathBuf::as_path));
+	// A rule that names a link finds nothing once the link is gone.
+	for link in &spec.denied_links {
+		profile.push_str("(deny file-write-unlink (literal ");
+		push_path_string(profile, link);
+		profile.push_str("))\n");
+	}
 	let above = spec
 		.read_deny
 		.iter()
+		.chain(&spec.denied_links)
 		.flat_map(|path| path.ancestors().skip(1))
 		.collect::<BTreeSet<_>>();
 	for directory in above {

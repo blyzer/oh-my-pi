@@ -1362,7 +1362,12 @@ fn a_rename_carries_no_denied_entry() {
 		let mut carried = Vec::new();
 		below(&entry, &mut carried);
 		let carries = |denied: Vec<Id>| denied.iter().any(|id| carried.contains(id));
-		let unreadable = carries(denied(&world.read_rules));
+		// A rule that names a link finds nothing without it.
+		let by_link = world
+			.read_rules
+			.iter()
+			.any(|rule| named_link(&rule.path).is_some_and(|(_, link)| link.starts_with(&entry)));
+		let unreadable = by_link || carries(denied(&world.read_rules));
 		let protected = carries(denied(&world.write_rules));
 		let writable = world.policy.check_write(request).is_ok();
 		let movable = writable && world.policy.check_move(request).is_ok();

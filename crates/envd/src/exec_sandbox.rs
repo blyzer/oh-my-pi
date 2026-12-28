@@ -799,6 +799,35 @@ impl ExecSandbox {
 		notes
 	}
 
+	/// What to say about a program that could not make a user namespace, when
+	/// the rules of this sandbox are the reason.
+	pub(crate) fn namespace_note(&self) -> Option<Str> {
+		const NAMED: usize = 3;
+
+		let bars = self.wrapper.last().command.namespace_bars();
+		if bars.is_empty() {
+			return None;
+		}
+		let mut names = bars
+			.iter()
+			.take(NAMED)
+			.map(|path| path.display().to_string())
+			.collect::<Vec<_>>()
+			.join(", ");
+		if bars.len() > NAMED {
+			names.push_str(&format!(" and {} more", bars.len() - NAMED));
+		}
+		Some(sf!(
+			"sandbox: a program could not create a user namespace, which it needs for a sandbox of \
+			 its own (it may say \"No space left on device\"). omp refuses these namespaces because \
+			 of a denied path inside a subdirectory: {names}. In a namespace of its own a program \
+			 could move that directory out of the rule. Nothing was weakened, and retrying does not \
+			 help. Only the user can change this: run the program outside omp, move the denied path \
+			 to the top of the workspace, or take it out of sv_sandbox_read_deny or \
+			 sv_sandbox_write_deny, which ends its protection."
+		))
+	}
+
 	/// The network confinement this wrapper really applies.
 	pub(crate) const fn network(&self) -> NetworkConfinement {
 		self.network
@@ -1493,13 +1522,17 @@ impl FilePolicy {
 		let stored = on_disk(&entry);
 		for root in self.read_denied.iter() {
 			let stands = match fs::canonicalize(root) {
-				Ok(stands) => stands,
-				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-				Err(_) => root.clone(),
+				Ok(stands) => Some(stands),
+				Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+				Err(_) => Some(root.clone()),
 			};
 			// The root can be a link itself. Without it the rule finds nothing.
-			let link = Self::named_entry(root).ok().filter(|link| *link != stands);
-			for held in [Some(stands), link].into_iter().flatten() {
+			let link = Self::named_entry(root).ok().filter(|link| match &stands {
+				Some(stands) => link != stands,
+				// It can lead to what does not exist yet.
+				None => fs::symlink_metadata(link).is_ok_and(|status| status.is_symlink()),
+			});
+			for held in [stands, link].into_iter().flatten() {
 				if [entry.as_path(), &stored]
 					.iter()
 					.any(|entry| lies_within(entry, &held) || lies_within(&held, entry))
@@ -1936,23 +1969,37 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 	};
 	#[cfg(test)]
 	pause::at("open file");
-	// SAFETY: `fd` is owned here and the final component string is NUL terminated.
-	let opened = unsafe {
-		libc::openat(
-			fd,
-			final_name.as_ptr(),
-			// `O_NOCTTY`: a terminal must never become this process's own.
-			flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
-			request.create_mode as libc::mode_t as libc::c_uint,
-		)
+	let open = |extra: libc::c_int| {
+		// SAFETY: `fd` is owned here and the final component string is NUL terminated.
+		let opened = unsafe {
+			libc::openat(
+				fd,
+				final_name.as_ptr(),
+				// `O_NOCTTY`: a terminal must never become this process's own.
+				flags | extra | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
+				request.create_mode as libc::mode_t as libc::c_uint,
+			)
+		};
+		if opened < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: `opened` is a freshly opened descriptor whose ownership transfers to
+		// File.
+		Ok(unsafe { fs::File::from_raw_fd(opened) })
+	};
+	let narrowed =
+		access != PathAccess::Read && omp_shell::process_umask_narrows(request.create_mode);
+	// Only an exclusive open tells that the file is new and ours.
+	let opened = match narrowed.then(|| open(libc::O_EXCL)) {
+		Some(Ok(file)) => {
+			omp_shell::widen_new_file_at(&file, fd, request.create_mode);
+			Ok(file)
+		},
+		Some(Err(error)) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+		Some(Err(_)) | None => open(0),
 	};
 	unsafe { libc::close(fd) };
-	if opened < 0 {
-		return Err(io::Error::last_os_error());
-	}
-	// SAFETY: `opened` is a freshly opened descriptor whose ownership transfers to
-	// File.
-	Ok(unsafe { fs::File::from_raw_fd(opened) })
+	opened
 }
 
 /// The kernel network mode `settings` name, before any consumer or
@@ -2118,6 +2165,7 @@ fn policy_parts_with_approved_scope(
 			return Err(SandboxError::InvalidDenyPath { path: path.clone() });
 		}
 		record_read_deny(&mut spec, &mut read_denied, path)?;
+		spec.default_deny(path)?;
 	}
 
 	// The approval of a missing path makes its scope one more writable root and
@@ -2181,6 +2229,7 @@ fn policy_parts_with_approved_scope(
 						SandboxError::Canonicalize { path: logical_root.join(name), source }
 					})? {
 					if !lifted(&carve_out) {
+						spec.default_deny(&carve_out)?;
 						record_write_deny(&mut spec, &writable, &mut denied, write, carve_out)?;
 					}
 				}
@@ -2221,6 +2270,7 @@ fn policy_parts_with_approved_scope(
 		{
 			continue;
 		}
+		spec.default_deny(path)?;
 		record_write_deny(&mut spec, &writable, &mut denied, write, literal)?;
 		record_write_deny(&mut spec, &writable, &mut denied, write, resolved)?;
 	}
@@ -2837,6 +2887,8 @@ pub(crate) fn homebrew_shaped_prefix(root: &Path) -> PathBuf {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod hard_link_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod nested_sandbox_tests;
 #[cfg(all(test, unix))]
 mod path_property_tests;
 #[cfg(all(test, unix))]

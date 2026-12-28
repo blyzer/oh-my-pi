@@ -270,6 +270,8 @@ struct HostInner {
 	persistence:            Mutex<Option<ProcessPersistence>>,
 	next_order:             AtomicU64,
 	sandbox:                Mutex<Option<SandboxConfig>>,
+	/// What the document server may not check, for the session note.
+	document_note:          Mutex<Option<Str>>,
 	/// Opt-in utility builtins (`sv_shell_builtins_extra`) that shells and
 	/// detached scripts built from now on register; empty unless the user
 	/// listed a name.
@@ -808,6 +810,7 @@ impl ExecHost {
 				persistence:            Mutex::new(None),
 				next_order:             AtomicU64::new(1),
 				sandbox:                Mutex::new(None),
+				document_note:          Mutex::new(None),
 				extra_builtins:         Mutex::new(Arc::from([])),
 				sandbox_approval_route: Mutex::new(None),
 			}),
@@ -868,6 +871,11 @@ impl ExecHost {
 			state:          OnceLock::new(),
 		});
 		*self.inner.sandbox.lock() = config;
+	}
+
+	/// Sets what sandboxed sessions hear about the document server they share.
+	pub(crate) fn set_document_note(&self, note: Option<Str>) {
+		*self.inner.document_note.lock() = note;
 	}
 
 	/// Reports whether a constructed sandbox confines commands of this host.
@@ -3008,6 +3016,10 @@ async fn run_session_command(
 	let cancel_rx = command.cancel_rx.clone();
 	let sandbox_active = command.sandbox.is_some();
 	let network = command.sandbox.as_deref().and_then(NetworkInForce::of);
+	let namespace_note = command
+		.sandbox
+		.as_ref()
+		.and_then(|sandbox| sandbox.namespace_note());
 	let setup = setup_io(
 		command.pty.as_ref(),
 		command.control.clone(),
@@ -3017,6 +3029,7 @@ async fn run_session_command(
 		command.sequence.clone(),
 		sandbox_active,
 		network.is_some(),
+		namespace_note.is_some(),
 	);
 	let Ok((mut params, mut readers, sequencer)) = setup else {
 		finish_session_command(
@@ -3195,7 +3208,7 @@ async fn run_session_command(
 	} else {
 		result
 	};
-	let (denial, network_marker) = {
+	let (denial, network_marker, namespace_marker) = {
 		let sequencer = sequencer.lock();
 		let denial = classify_sandbox_denial(
 			sandbox_active,
@@ -3208,8 +3221,19 @@ async fn run_session_command(
 			.network_scan
 			.as_ref()
 			.is_some_and(NetworkMarkerScan::found);
-		(denial, marker)
+		let namespace = sequencer
+			.namespace_scan
+			.as_ref()
+			.is_some_and(NetworkMarkerScan::found);
+		(denial, marker, namespace)
 	};
+	if let Some(note) = namespace_note.filter(|_| namespace_marker) {
+		let mut diags = command.diags.lock();
+		// A rerun of the same command says it once.
+		if !diags.iter().any(|diag| diag.text == note) {
+			diags.push(omp_tool::Diag::warn(omp_tool::DiagKind::Sandbox, note));
+		}
+	}
 	let network_trouble = network.map(|network| NetworkTrouble {
 		network,
 		refusal: facts.refusal,
@@ -3355,12 +3379,16 @@ fn push_network_diag(command: &SessionCommand, trouble: Option<NetworkTrouble>, 
 }
 
 /// Tells the session, once for each change, which other names of denied files
-/// external programs can still use.
+/// external programs can still use, and what the document server may not check.
 fn announce_names(command: &SessionCommand) {
 	let Some(sandbox) = &command.sandbox else {
 		return;
 	};
-	for note in sandbox.names_notes() {
+	let documents = command
+		.host
+		.upgrade()
+		.and_then(|inner| inner.document_note.lock().clone());
+	for note in sandbox.names_notes().into_iter().chain(documents) {
 		let mut announced = command.names_announced.lock();
 		if !announced.contains(&note) {
 			announced.push(note.clone());
@@ -3817,6 +3845,7 @@ fn setup_io(
 	sequence: Arc<AtomicU64>,
 	capture_sandbox_diagnostic: bool,
 	scan_network_markers: bool,
+	scan_namespace_markers: bool,
 ) -> Result<(ExecutionParameters, OutputReaders, Arc<Mutex<OutputSequencer>>), ExecError> {
 	let mut params = ExecutionParameters::default();
 	let (stopped, stop) = io::pipe()?;
@@ -3828,6 +3857,7 @@ fn setup_io(
 		output,
 		sandbox_diagnostic: capture_sandbox_diagnostic.then(Vec::new),
 		network_scan: scan_network_markers.then(NetworkMarkerScan::new),
+		namespace_scan: scan_namespace_markers.then(NetworkMarkerScan::for_namespaces),
 	}));
 	if let Some(pty) = pty {
 		let winsize = nix::pty::Winsize {
@@ -4003,10 +4033,15 @@ struct OutputSequencer {
 	/// failures in each chunk as it arrives, independently of the capture
 	/// above, which stops growing at a denial marker.
 	network_scan:       Option<NetworkMarkerScan>,
+	/// Present while the sandbox refuses user namespaces.
+	namespace_scan:     Option<NetworkMarkerScan>,
 }
 impl OutputSequencer {
 	fn capture_sandbox_diagnostic(&mut self, data: &[u8]) {
 		if let Some(scan) = self.network_scan.as_mut() {
+			scan.feed(data);
+		}
+		if let Some(scan) = self.namespace_scan.as_mut() {
 			scan.feed(data);
 		}
 		let Some(diagnostic) = self.sandbox_diagnostic.as_mut() else {
@@ -5329,6 +5364,7 @@ mod tests {
 			)),
 			sandbox_diagnostic: Some(Vec::new()),
 			network_scan: Some(NetworkMarkerScan::new()),
+			namespace_scan: None,
 		};
 		sequencer.capture_sandbox_diagnostic(b"curl: (6) Could not resolve ");
 		sequencer.capture_sandbox_diagnostic(b"host: example.com\n");

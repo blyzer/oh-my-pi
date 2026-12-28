@@ -168,12 +168,26 @@ impl Place {
 		}
 	}
 
-	/// Creates the directory unless it is there already.
-	pub(crate) fn ensure_dir(&self) -> io::Result<()> {
+	/// Creates the directory, with all permissions less `umask`, unless it is
+	/// there already.
+	pub(crate) fn ensure_dir(&self, umask: u32) -> io::Result<()> {
 		match self {
-			Self::Named(path) => fs::create_dir_all(path),
 			#[cfg(unix)]
-			Self::Held(site) => match site.dir.mkdir_at(&site.name, 0o777) {
+			Self::Named(path) => {
+				use std::os::unix::fs::DirBuilderExt as _;
+
+				fs::DirBuilder::new()
+					.recursive(true)
+					.mode(0o777 & !umask)
+					.create(path)
+			},
+			#[cfg(not(unix))]
+			Self::Named(path) => {
+				let _ = umask;
+				fs::create_dir_all(path)
+			},
+			#[cfg(unix)]
+			Self::Held(site) => match site.dir.mkdir_at(&site.name, 0o777 & !umask) {
 				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
 					site
 						.dir
@@ -240,10 +254,11 @@ impl Place {
 	}
 
 	/// Creates a FIFO with mode `0666`, before the umask.
-	pub(crate) fn make_fifo(&self) -> io::Result<()> {
+	pub(crate) fn make_fifo(&self, umask: u32) -> io::Result<()> {
+		let mode = 0o666 & !umask;
 		match self {
-			Self::Named(path) => fsutil::make_fifo(path),
-			Self::Held(site) => site.dir.mkfifo_at(&site.name, 0o666),
+			Self::Named(path) => fsutil::make_fifo(path, mode),
+			Self::Held(site) => site.dir.mkfifo_at(&site.name, mode),
 		}
 	}
 }

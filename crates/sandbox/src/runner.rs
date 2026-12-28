@@ -306,6 +306,7 @@ impl Runner {
 		let placeholder = Path::new(COMMAND_WRAPPER_PLACEHOLDER);
 		let plan = self.compile_program(spec, placeholder)?;
 		let caveats = plan.caveats().to_vec();
+		let namespace_bars = plan.namespace_bars().to_vec();
 		let mut preparation_spec = spec.clone();
 		preparation_spec.environment = crate::EnvironmentPolicy::exact(Vec::new());
 		let mut prepared = self.prepare(plan, &preparation_spec)?;
@@ -341,6 +342,7 @@ impl Runner {
 			prefix_args,
 			environment: spec.environment.clone(),
 			caveats,
+			namespace_bars,
 			resources: std::mem::take(&mut prepared.resources),
 		})
 	}
@@ -543,11 +545,12 @@ pub struct RunOutput {
 /// dropped. The wrapper is `Send + Sync`; launcher and policy accessors
 /// allocate nothing.
 pub struct CommandWrapper {
-	launcher:    Option<OsString>,
-	prefix_args: Vec<OsString>,
-	environment: crate::EnvironmentPolicy,
-	caveats:     Vec<Caveat>,
-	resources:   Vec<PreparedResource>,
+	launcher:       Option<OsString>,
+	prefix_args:    Vec<OsString>,
+	environment:    crate::EnvironmentPolicy,
+	caveats:        Vec<Caveat>,
+	namespace_bars: Vec<PathBuf>,
+	resources:      Vec<PreparedResource>,
 }
 
 impl CommandWrapper {
@@ -555,11 +558,12 @@ impl CommandWrapper {
 	#[must_use]
 	pub fn environment_only(spec: &SandboxSpec) -> Self {
 		Self {
-			launcher:    None,
-			prefix_args: Vec::new(),
-			environment: spec.environment.clone(),
-			caveats:     Vec::new(),
-			resources:   Vec::new(),
+			launcher:       None,
+			prefix_args:    Vec::new(),
+			environment:    spec.environment.clone(),
+			caveats:        Vec::new(),
+			namespace_bars: Vec::new(),
+			resources:      Vec::new(),
 		}
 	}
 
@@ -590,6 +594,12 @@ impl CommandWrapper {
 		V: Into<OsString>,
 	{
 		self.environment.resolve_env(environment)
+	}
+
+	/// The denied paths because of which a command cannot make user namespaces.
+	#[must_use]
+	pub fn namespace_bars(&self) -> &[PathBuf] {
+		&self.namespace_bars
 	}
 
 	/// Returns caveats recorded by the backend for this compiled policy.
