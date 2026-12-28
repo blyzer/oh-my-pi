@@ -697,6 +697,9 @@ and adds it here if it applies to every agent.
   it is present.
 - Before you add an existing check to a gate, run it on the base commit: it may
   already fail there.
+- Run the quick checks on the final tree before you start an attestation:
+  `just ci-lintx-ratchet`, `just ci-format-steps` and `just fmt-check-rust`. One
+  style finding costs the whole run.
 
 ### Docs Ledgers (CRITICAL)
 A change that moves how far something is built moves the ledgers that say so,

@@ -1483,7 +1483,7 @@ MARKDOWN_READERS = {
     "crates/edit/tests/common/mod.rs": "reads tests/fixtures of its crate",
     "crates/envd/src/eval/process.rs": "finds a python and the omp binary; PLAN.md is in a scratch directory",
     "crates/envd/src/exec_sandbox.rs": "path rules of a sandbox in temporary directories",
-    "crates/envd/src/exec_sandbox/path_props.rs": "path spellings of a sandbox; opens nothing in the checkout",
+    "crates/envd/src/exec_sandbox/path_property_tests.rs": "path spellings of a sandbox; opens nothing in the checkout",
     "crates/envd/src/lib.rs": "starts its own binary; docs is the document module",
     "crates/envd/src/process_file_tests.rs": "climbs to /proc on purpose; docs is the document module",
     "crates/envd/src/server/tests/probes.rs": "includes a fixture of omp-tools; the paths are tool arguments",

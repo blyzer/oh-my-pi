@@ -2240,7 +2240,7 @@ pub(crate) fn homebrew_shaped_prefix(root: &Path) -> PathBuf {
 }
 
 #[cfg(all(test, unix))]
-mod path_props;
+mod path_property_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3917,7 +3917,8 @@ mod tests {
 	/// `rm`, `mv` and `ln` act on the name they are given, and ask with
 	/// `check_write`. Judged by its target alone, a link in a protected
 	/// directory could be replaced, and so could one outside every writable
-	/// root, as long as it led into the workspace. `path_props` covers it.
+	/// root, as long as it led into the workspace. `path_property_tests` covers
+	/// it.
 	#[cfg(unix)]
 	#[test]
 	fn a_link_is_writable_only_if_it_may_change_where_it_stands() {

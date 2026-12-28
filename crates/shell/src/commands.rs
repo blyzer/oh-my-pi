@@ -1412,7 +1412,7 @@ fn launch_program<'n, SE: extensions::ShellExtensions>(
 #[cfg(test)]
 mod sandbox_tests {
 	#[cfg(unix)]
-	mod wrapped_props;
+	mod wrapped_property_tests;
 
 	use std::{
 		ffi::{OsStr, OsString},
@@ -1857,8 +1857,8 @@ mod sandbox_tests {
 	/// A stage of a pipeline that fails with an error of the shell ends alone:
 	/// the message goes to the stage's own standard error, the pipeline waits
 	/// for its other stages, and the script goes on after it. Found by
-	/// [`wrapped_props`], where the count of the first script was missing: the
-	/// script had ended while `wc` still ran.
+	/// [`wrapped_property_tests`], where the count of the first script was
+	/// missing: the script had ended while `wc` still ran.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn pipelines_wait_for_every_stage_after_one_fails() -> crate::TestResult<()> {
@@ -1884,8 +1884,9 @@ mod sandbox_tests {
 	}
 
 	/// A stage that waits for input in a builtin does not keep the stage before
-	/// it from going on. Found by [`wrapped_props`] as a rare hang; with a
-	/// single worker, which the reading stage would block, it is a certain one.
+	/// it from going on. Found by [`wrapped_property_tests`] as a rare hang;
+	/// with a single worker, which the reading stage would block, it is a
+	/// certain one.
 	#[cfg(unix)]
 	#[test]
 	fn reading_stages_leave_the_other_stages_running() -> crate::TestResult<()> {

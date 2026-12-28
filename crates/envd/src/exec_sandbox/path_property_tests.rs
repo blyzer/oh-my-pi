@@ -10,8 +10,9 @@
 //! does not.
 //!
 //! A failure prints the seed and the command that replays it, and saves the
-//! case in `crates/envd/proptest-regressions/exec_sandbox/path_props.txt`.
-//! Commit that file with the fix. `PROPTEST_CASES` raises the number of cases.
+//! case in `crates/envd/proptest-regressions/exec_sandbox/path_property_tests.
+//! txt`. Commit that file with the fix. `PROPTEST_CASES` raises the number of
+//! cases.
 
 use std::{
 	cell::RefCell,
@@ -927,9 +928,9 @@ where
 		format!(
 			"{error}\n{runner}\nTo replay this run (seed {seed}):\n  PROPTEST_RNG_SEED={seed} \
 			 PROPTEST_CASES={cases} cargo nextest run -p omp-envd --lib -E \
-			 'test(=exec_sandbox::path_props::{name})'\nThe failing case is saved in \
-			 crates/envd/proptest-regressions/exec_sandbox/path_props.txt and runs first from now \
-			 on; commit it with the fix."
+			 'test(=exec_sandbox::path_property_tests::{name})'\nThe failing case is saved in \
+			 crates/envd/proptest-regressions/exec_sandbox/path_property_tests.txt and runs first \
+			 from now on; commit it with the fix."
 		)
 	})
 }
