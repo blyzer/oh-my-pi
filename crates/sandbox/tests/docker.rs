@@ -356,6 +356,63 @@ fn docker_prepare_locks_image_materializes_private_files_and_owns_cleanup() {
 	assert!(!seccomp_path.exists());
 }
 
+/// Docker reads these files, and mounts these sources, when it starts the
+/// container; a process in another sandbox must not be able to change them.
+#[test]
+fn docker_launch_files_and_masks_are_out_of_reach_of_a_sandboxed_process() {
+	let _lock = ENV_LOCK.lock();
+	let root = TempDir::new().unwrap();
+	let docker = fake_docker(root.path());
+	let denied_file = root.path().join("secret");
+	let denied_directory = root.path().join("private");
+	fs::write(&denied_file, b"secret").unwrap();
+	fs::create_dir(&denied_directory).unwrap();
+	let inspect = r#"[{"Id":"sha256:immutable","Config":{"Volumes":{}}}]"#;
+	let _env = EnvRestore::set(&[
+		("OMP_SANDBOX_DOCKER", docker.as_os_str()),
+		("OMP_SANDBOX_DOCKER_IMAGE", OsStr::new("alpine:latest")),
+		("OMP_SANDBOX_DOCKER_RUNTIME", OsStr::new("")),
+		("OMP_TEST_DOCKER_INSPECT", OsStr::new(inspect)),
+	]);
+	let mut spec = SandboxSpec::new("/bin/true");
+	spec
+		.set_network(NetworkMode::Outbound)
+		.set_environment(EnvironmentSource::Exact(vec![OsString::from("TOKEN=private-value")]))
+		.set_degradation(DegradationPolicy::AllowCaveats);
+	spec.deny_read(&denied_file).unwrap();
+	spec.deny_read(&denied_directory).unwrap();
+	let runner = Runner::for_backend(Backend::DockerEphemeral);
+	let plan = runner.compile(&spec).unwrap();
+	let prepared = runner.prepare(plan, &spec).unwrap();
+	let args: Vec<String> = prepared
+		.args()
+		.iter()
+		.map(|arg| arg.to_string_lossy().into_owned())
+		.collect();
+
+	let temporary = fs::canonicalize(std::env::temp_dir()).unwrap();
+	let seccomp = args
+		.iter()
+		.find_map(|arg| arg.strip_prefix("seccomp="))
+		.expect("seccomp profile");
+	for file in [value_after(&args, "--env-file"), seccomp] {
+		assert!(Path::new(file).is_file(), "{file}");
+		assert!(!Path::new(file).starts_with(&temporary), "{file}");
+	}
+	let denied_file = fs::canonicalize(denied_file).unwrap();
+	let denied_directory = fs::canonicalize(denied_directory).unwrap();
+	assert_pair(
+		&args,
+		"--mount",
+		&format!("type=bind,src=/dev/null,dst={},readonly", denied_file.display()),
+	);
+	assert_pair(
+		&args,
+		"--mount",
+		&format!("type=tmpfs,dst={},readonly,tmpfs-mode=0700", denied_directory.display()),
+	);
+}
+
 #[test]
 fn docker_runsc_prepare_rejects_an_unregistered_runtime() {
 	let _lock = ENV_LOCK.lock();

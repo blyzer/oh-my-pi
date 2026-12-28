@@ -121,12 +121,10 @@ pub mod matchers {
 		 * file that was distributed with this source code.
 		 */
 
-		use std::{
-			fs,
-			io::{self, Write},
-		};
+		use std::io::{self, Write};
 
 		use super::{Matcher, MatcherIO, WalkEntry};
+		use crate::{host::Host, support::place::Place};
 
 		pub struct DeleteMatcher;
 
@@ -135,11 +133,12 @@ pub mod matchers {
 				Self
 			}
 
-			fn delete(&self, entry: &WalkEntry) -> io::Result<()> {
+			fn delete(&self, host: &Host, entry: &WalkEntry) -> io::Result<()> {
+				let place = Place::reach(host, entry.path())?;
 				if entry.file_type().is_dir() && !entry.path_is_symlink() {
-					fs::remove_dir(entry.path())
+					place.remove_dir()
 				} else {
-					fs::remove_file(entry.path())
+					place.remove_file()
 				}
 			}
 		}
@@ -156,13 +155,8 @@ pub mod matchers {
 					return true;
 				}
 
-				if let Err(error) = matcher_io.host().ensure_writable(path) {
-					matcher_io.set_exit_code(1);
-					writeln!(&mut matcher_io.host().stderr, "Failed to delete {path_str}: {error}")
-						.unwrap();
-					return false;
-				}
-				match self.delete(file_info) {
+				let deleted = self.delete(&matcher_io.host(), file_info);
+				match deleted {
 					Ok(()) => true,
 					Err(e) => {
 						matcher_io.set_exit_code(1);
@@ -3650,6 +3644,7 @@ pub mod matchers {
 	use fs::FileSystemMatcher;
 	use jiff::{Timestamp, civil::DateTime, fmt::strtime, tz::TimeZone};
 	use ls::Ls;
+	use omp_shell::PathAccess;
 
 	#[cfg(unix)]
 	use self::stat::{InodeMatcher, LinksMatcher};
@@ -4065,7 +4060,7 @@ pub mod matchers {
 	/// Creates a file if it doesn't exist.
 	/// If it does exist, it will be overwritten.
 	fn get_or_create_file(path: &str, host: &Host) -> Result<File, Box<dyn Error>> {
-		let file = File::create(host.ensure_writable(path)?)?;
+		let file = host.open_output(path, PathAccess::Truncate)?;
 		Ok(file)
 	}
 

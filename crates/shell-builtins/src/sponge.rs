@@ -15,9 +15,11 @@ use std::{
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use omp_shell::{ShellExtensions, builtins::Registration};
+use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 
 use crate::host::{Host, Utility, format_usage, matches_parser, util};
+#[cfg(unix)]
+use crate::support::atomic_write;
 
 const OPT_APPEND: &str = "append";
 const ARG_FILE: &str = "file";
@@ -65,9 +67,9 @@ impl Utility for Sponge {
 			},
 		};
 		let result = if self.matches.get_flag(OPT_APPEND) {
-			append_to(&target, &buffer)
+			append_to(host, &target, &buffer)
 		} else {
-			replace_atomically(&target, &buffer)
+			replace(host, &target, &buffer)
 		};
 		match result {
 			Ok(()) => 0,
@@ -134,10 +136,20 @@ fn soak_stdin(host: &mut Host) -> Result<Vec<u8>, SoakError> {
 	}
 }
 
-fn append_to(target: &Path, buffer: &[u8]) -> io::Result<()> {
-	let mut file = OpenOptions::new().append(true).create(true).open(target)?;
+fn append_to(host: &Host, target: &Path, buffer: &[u8]) -> io::Result<()> {
+	let mut file = host.open_output(target, PathAccess::Append)?;
 	file.write_all(buffer)?;
 	file.flush()
+}
+
+/// Replaces `target` as a whole. With a policy installed that is done through
+/// it, in a directory that no link swapped in meanwhile can redirect.
+fn replace(host: &Host, target: &Path, buffer: &[u8]) -> io::Result<()> {
+	#[cfg(unix)]
+	if host.path_policy().is_some() {
+		return atomic_write::replace(host, target, buffer, "sponge");
+	}
+	replace_atomically(target, buffer)
 }
 
 /// Writes `buffer` to a fresh temporary file beside `target`, copies the

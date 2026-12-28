@@ -44,6 +44,8 @@ use std::{ffi::OsStr, os::fd};
 use bytes::Bytes;
 use im::HashMap;
 use omp_core::Str;
+#[cfg(unix)]
+use omp_shell::sys::commands::AdmittedDevices;
 use omp_shell::{
 	Error, ExecutionContext, ExecutionResult, OpenRequest, PathAccess, PathPolicy, ProcessScope,
 	ShellExtensions, SpawnObserver, SpawnWrapper,
@@ -51,7 +53,7 @@ use omp_shell::{
 	openfiles::{self, OpenFile, OpenFiles},
 	sys::fs,
 };
-#[cfg(test)]
+#[cfg(any(test, unix))]
 use omp_shell::{OpenError, PathDenied};
 use omp_tool::Diag;
 use parking_lot::Mutex;
@@ -60,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::support::fault::fault;
 #[cfg(unix)]
-use crate::support::safe_traversal::DirFd;
+use crate::support::safe_traversal::{DirFd, SymlinkBehavior};
 
 /// A boxed dynamic-device host operation.
 ///
@@ -224,6 +226,9 @@ pub(crate) struct Host {
 	/// name; kept open for the utility's lifetime.
 	substituted:           SubstitutedFds,
 	spawn_wrapper:         Option<Arc<dyn SpawnWrapper>>,
+	/// The devices a sandboxed child may get as a standard stream.
+	#[cfg(unix)]
+	stream_devices:        AdmittedDevices,
 	process_scope:         Option<Arc<dyn ProcessScope>>,
 	spawn_observer:        Option<Arc<dyn SpawnObserver>>,
 	cancel:                Arc<AtomicBool>,
@@ -304,44 +309,14 @@ impl Host {
 	/// open. Only the directory is resolved, so a file renamed over the name
 	/// meanwhile is opened as whatever the name holds then; a trailing `/` or
 	/// a final `..` names a directory and is resolved whole.
+	///
+	/// As [`PathPolicy::open`] does for a sandboxed command, it refuses a
+	/// terminal, any other device but the harmless ones, and the files of a
+	/// process: by name before the open, since opening a device can have an
+	/// effect, and again by the descriptor.
 	#[cfg(unix)]
 	pub fn open_read_nonblocking(&self, path: impl AsRef<Path>) -> io::Result<File> {
-		use std::os::unix::fs::OpenOptionsExt as _;
-
-		use crate::support::safe_traversal::SymlinkBehavior;
-
-		let path = self.resolve(path);
-		let plain = |path: &Path| {
-			File::options()
-				.read(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(path)
-		};
-		let Some(policy) = self.path_policy.as_deref() else {
-			return plain(&path);
-		};
-		let admit = |path: &Path| {
-			policy
-				.check_read(path)
-				.map_err(|denied| io::Error::from(omp_shell::OpenError::Denied(denied)))
-		};
-		admit(&path)?;
-		let physical = match (path.parent(), path.file_name()) {
-			(Some(parent), Some(name)) if !path.as_os_str().as_encoded_bytes().ends_with(b"/") => {
-				std::fs::canonicalize(parent)?.join(name)
-			},
-			_ => std::fs::canonicalize(&path)?,
-		};
-		if physical != path {
-			admit(&physical)?;
-		}
-		match (physical.parent(), physical.file_name()) {
-			(Some(parent), Some(name)) => {
-				DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?.open_read_nonblocking_at(name)
-			},
-			// The root has no parent and is no link.
-			_ => plain(&physical),
-		}
+		open_resolved_read_nonblocking(self.path_policy.as_deref(), &self.resolve(path))
 	}
 
 	/// Opens a file for writing through the installed path policy.
@@ -354,6 +329,13 @@ impl Host {
 	pub fn open_write(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
 		let path = resolve_against(&self.cwd, path.as_ref());
 		open_resolved_write(self.path_policy.as_deref(), &path, access)
+	}
+
+	/// Opens the file a user names to be written, through links: the write-side
+	/// open for a builtin that writes to a link's target, as `tee` does. See
+	/// [`open_resolved_output`].
+	pub fn open_output(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
+		open_resolved_output(self.path_policy.as_deref(), &self.resolve(path), access)
 	}
 
 	/// [`Host::open_write`] creating a new file with `create_mode` (before
@@ -369,19 +351,8 @@ impl Host {
 		access: PathAccess,
 		create_mode: u32,
 	) -> io::Result<File> {
-		use std::os::unix::fs::OpenOptionsExt;
-
 		let path = resolve_against(&self.cwd, path.as_ref());
-		match self.path_policy.as_deref() {
-			Some(policy) => policy
-				.open(&path, OpenRequest { access, create_mode })
-				.map_err(io::Error::from),
-			None => {
-				let mut options = File::options();
-				access_options(&mut options, access);
-				options.mode(create_mode).open(&path)
-			},
-		}
+		open_resolved_write_with_mode(self.path_policy.as_deref(), &path, access, create_mode)
 	}
 
 	/// Reads a whole file through [`Host::open_read`].
@@ -420,12 +391,7 @@ impl Host {
 	/// error carrying the typed [`omp_shell::PathDenied`], as in
 	/// [`Host::open_write`].
 	pub fn admit_write(&self, path: &Path) -> io::Result<()> {
-		match &self.path_policy {
-			Some(policy) => policy
-				.check_write(path)
-				.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
-			None => Ok(()),
-		}
+		admit_resolved_write(self.path_policy.as_deref(), path)
 	}
 
 	/// Reaches `path` for a mutation that is not a file open (`rmdir`, a mode
@@ -444,43 +410,26 @@ impl Host {
 	/// it stands for.
 	#[cfg(unix)]
 	pub fn open_write_site(&self, path: impl AsRef<Path>) -> io::Result<WriteSite> {
-		use std::os::unix::ffi::{OsStrExt, OsStringExt};
+		write_site(self.path_policy.as_deref(), self.resolve(path))
+	}
 
-		use crate::support::safe_traversal::SymlinkBehavior;
-
-		let mut path = self.resolve(path);
-		loop {
-			let bytes = path.as_os_str().as_bytes();
-			let end = bytes
-				.iter()
-				.rposition(|byte| *byte != b'/')
-				.map_or(0, |at| at + 1);
-			if end == 0 {
-				// The root has no parent: it is its own `.`.
-				let root = Path::new("/");
-				self.admit_write(root)?;
-				let dir = DirFd::open_walk(root, SymlinkBehavior::NoFollow)?;
-				return Ok(WriteSite { dir, name: OsString::from("."), path: root.to_path_buf() });
-			}
-			let trimmed = &bytes[..end];
-			let split = trimmed.iter().rposition(|byte| *byte == b'/');
-			let name = &trimmed[split.map_or(0, |at| at + 1)..];
-			if name == b"." || name == b".." {
-				path = std::fs::canonicalize(&path)?;
-				continue;
-			}
-			let parent = match split {
-				Some(0) => PathBuf::from("/"),
-				Some(at) => PathBuf::from(OsString::from_vec(trimmed[..at].to_vec())),
-				None => PathBuf::from("."),
-			};
-			let name = OsString::from_vec(name.to_vec());
-			let parent = std::fs::canonicalize(parent)?;
-			let physical = parent.join(&name);
-			self.admit_write(&physical)?;
-			let dir = DirFd::open_walk(&parent, SymlinkBehavior::NoFollow)?;
-			return Ok(WriteSite { dir, name, path: physical });
+	/// Opens the directory `path` for a walk that removes what it holds, and
+	/// returns the physical path to judge its entries by. With a policy
+	/// installed the links in `path` are resolved once and the result is walked
+	/// without following one, so the descriptor is of the directory whose path
+	/// is returned. Without a policy there is nothing to judge, and no path.
+	#[cfg(unix)]
+	pub fn open_dir_for_removal(
+		&self,
+		path: impl AsRef<Path>,
+	) -> io::Result<(DirFd, Option<PathBuf>)> {
+		let path = self.resolve(path);
+		if self.path_policy.is_none() {
+			return Ok((DirFd::open(&path, SymlinkBehavior::Follow)?, None));
 		}
+		let physical = std::fs::canonicalize(path)?;
+		let dir = DirFd::open_walk(&physical, SymlinkBehavior::NoFollow)?;
+		Ok((dir, Some(physical)))
 	}
 
 	/// Returns the installed write-path policy.
@@ -542,7 +491,7 @@ impl Host {
 			let mut command = process::Command::new(launcher);
 			command.args(prefix).arg(program);
 			#[cfg(unix)]
-			confine_descriptors(&mut command);
+			confine_descriptors(&mut command, self.stream_devices);
 			command
 		} else {
 			process::Command::new(program)
@@ -657,19 +606,21 @@ impl Host {
 	/// its compressor from inside the temp-file abstraction, for instance.
 	pub fn child_env(&self) -> ChildEnv {
 		ChildEnv {
-			cwd:            self.cwd.clone(),
-			env:            Arc::new(
+			cwd: self.cwd.clone(),
+			env: Arc::new(
 				self
 					.env
 					.iter()
 					.map(|(k, v)| (k.clone(), v.clone()))
 					.collect(),
 			),
-			stderr:         self.stderr.dup_file(),
-			wrapper:        self.spawn_wrapper.clone(),
-			path_policy:    self.path_policy.clone(),
+			stderr: self.stderr.dup_file(),
+			wrapper: self.spawn_wrapper.clone(),
+			#[cfg(unix)]
+			stream_devices: self.stream_devices,
+			path_policy: self.path_policy.clone(),
 			spawn_observer: self.spawn_observer.clone(),
-			process_scope:  self.process_scope.clone(),
+			process_scope: self.process_scope.clone(),
 		}
 	}
 
@@ -719,8 +670,8 @@ impl Host {
 /// fails its spawn when one of them reaches past the sandbox. Both checks run
 /// in the child, after the caller has wired the streams.
 #[cfg(unix)]
-fn confine_descriptors(command: &mut process::Command) {
-	omp_shell::sys::commands::refuse_host_access_stdio(command);
+fn confine_descriptors(command: &mut process::Command, devices: AdmittedDevices) {
+	omp_shell::sys::commands::refuse_host_access_stdio(command, devices);
 	omp_core::fd_seal::seal_undeclared(command, Vec::new());
 }
 
@@ -783,25 +734,15 @@ impl ReadOpener {
 
 	/// Opens a FIFO for reading with `O_NONBLOCK` (then clears it), so the
 	/// open does not wait for a writer; `tail --pid` needs that to keep
-	/// watching its process. [`OpenRequest`] cannot carry the flag, so with a
-	/// policy installed the path is judged by [`PathPolicy::check_read`] and
-	/// opened with `O_NOFOLLOW`, which refuses a link swapped in after the
-	/// check.
+	/// watching its process. The path is judged and walked, and the opened file
+	/// checked, as in [`Host::open_read_nonblocking`].
 	#[cfg(unix)]
 	pub fn open_fifo_nonblocking(&self, path: impl AsRef<Path>) -> io::Result<File> {
-		use std::os::{fd::AsFd as _, unix::fs::OpenOptionsExt as _};
+		use std::os::fd::AsFd as _;
 
 		use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
-		let path = self.resolve(path);
-		let mut flags = libc::O_NONBLOCK;
-		if let Some(policy) = &self.policy {
-			policy
-				.check_read(&path)
-				.map_err(|denied| io::Error::from(omp_shell::OpenError::Denied(denied)))?;
-			flags |= libc::O_NOFOLLOW;
-		}
-		let file = File::options().read(true).custom_flags(flags).open(&path)?;
+		let file = open_resolved_read_nonblocking(self.policy.as_deref(), &self.resolve(path))?;
 		let flags = fcntl_getfl(file.as_fd())?;
 		fcntl_setfl(file.as_fd(), flags & !OFlags::NONBLOCK)?;
 		Ok(file)
@@ -916,6 +857,184 @@ pub(crate) fn open_resolved_read(policy: Option<&dyn PathPolicy>, path: &Path) -
 			.open(path, OpenRequest { access: PathAccess::Read, create_mode: 0 })
 			.map_err(io::Error::from),
 		None => File::open(path),
+	}
+}
+
+/// [`Host::open_read_nonblocking`] for an already resolved, absolute `path`.
+#[cfg(unix)]
+fn open_resolved_read_nonblocking(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+) -> io::Result<File> {
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	use omp_shell::sys::commands::is_refused_device;
+
+	let plain = |path: &Path| {
+		File::options()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)
+	};
+	let Some(policy) = policy else {
+		return plain(path);
+	};
+	let admit = |path: &Path| {
+		policy
+			.check_read(path)
+			.map_err(|denied| io::Error::from(OpenError::Denied(denied)))
+	};
+	admit(path)?;
+	let physical = match (path.parent(), path.file_name()) {
+		(Some(parent), Some(name)) if !path.as_os_str().as_encoded_bytes().ends_with(b"/") => {
+			std::fs::canonicalize(parent)?.join(name)
+		},
+		_ => std::fs::canonicalize(path)?,
+	};
+	if physical != path {
+		admit(&physical)?;
+	}
+	let refused = || {
+		let denied = PathDenied { path: physical.clone(), access: PathAccess::Read };
+		io::Error::from(OpenError::Denied(denied))
+	};
+	if std::fs::symlink_metadata(&physical).is_ok_and(|status| is_refused_device(&status)) {
+		return Err(refused());
+	}
+	let file = match (physical.parent(), physical.file_name()) {
+		(Some(parent), Some(name)) => {
+			DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?.open_read_nonblocking_at(name)?
+		},
+		// The root has no parent and is no link.
+		_ => plain(&physical)?,
+	};
+	if is_refused_device(&file.metadata()?) || omp_core::process_files::is_process_file(&file) {
+		return Err(refused());
+	}
+	Ok(file)
+}
+
+/// [`Host::admit_write`] without a [`Host`].
+fn admit_resolved_write(policy: Option<&dyn PathPolicy>, path: &Path) -> io::Result<()> {
+	match policy {
+		Some(policy) => policy
+			.check_write(path)
+			.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
+		None => Ok(()),
+	}
+}
+
+/// [`Host::open_write_site`] for an already resolved, absolute `path`.
+#[cfg(unix)]
+pub(crate) fn write_site(
+	policy: Option<&dyn PathPolicy>,
+	mut path: PathBuf,
+) -> io::Result<WriteSite> {
+	use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+	loop {
+		let bytes = path.as_os_str().as_bytes();
+		let end = bytes
+			.iter()
+			.rposition(|byte| *byte != b'/')
+			.map_or(0, |at| at + 1);
+		if end == 0 {
+			// The root has no parent: it is its own `.`.
+			let root = Path::new("/");
+			admit_resolved_write(policy, root)?;
+			let dir = DirFd::open_walk(root, SymlinkBehavior::NoFollow)?;
+			return Ok(WriteSite { dir, name: OsString::from("."), path: root.to_path_buf() });
+		}
+		let trimmed = &bytes[..end];
+		let split = trimmed.iter().rposition(|byte| *byte == b'/');
+		let name = &trimmed[split.map_or(0, |at| at + 1)..];
+		if name == b"." || name == b".." {
+			path = std::fs::canonicalize(&path)?;
+			continue;
+		}
+		let parent = match split {
+			Some(0) => PathBuf::from("/"),
+			Some(at) => PathBuf::from(OsString::from_vec(trimmed[..at].to_vec())),
+			None => PathBuf::from("."),
+		};
+		let name = OsString::from_vec(name.to_vec());
+		let parent = std::fs::canonicalize(parent)?;
+		let physical = parent.join(&name);
+		admit_resolved_write(policy, &physical)?;
+		let dir = DirFd::open_walk(&parent, SymlinkBehavior::NoFollow)?;
+		return Ok(WriteSite { dir, name, path: physical });
+	}
+}
+
+/// The physical path a write to the absolute `path` reaches: the links of its
+/// directory and a final link are resolved once, here, the latter also when its
+/// target does not exist yet.
+pub(crate) fn follow_links(path: &Path) -> io::Result<PathBuf> {
+	/// As many as Linux follows in one path.
+	const MAX_LINKS: usize = 40;
+
+	let mut path = path.to_path_buf();
+	for _ in 0..=MAX_LINKS {
+		let names_directory = path.as_os_str().as_encoded_bytes().ends_with(b"/");
+		let (Some(parent), Some(name), false) = (path.parent(), path.file_name(), names_directory)
+		else {
+			return std::fs::canonicalize(path);
+		};
+		let parent = std::fs::canonicalize(parent)?;
+		let physical = parent.join(name);
+		match std::fs::read_link(&physical) {
+			Ok(target) => path = parent.join(target),
+			Err(_) => return Ok(physical),
+		}
+	}
+	Err(io::Error::other("too many levels of symbolic links"))
+}
+
+/// Opens an already resolved, absolute `path` that a user names to be written,
+/// through links. Every builtin that writes to a link's target ends here.
+///
+/// With a policy installed `path` is judged as spelled, its links are resolved
+/// once ([`follow_links`]), and the physical path is opened by
+/// [`PathPolicy::open`], which judges it again and follows no link on the way.
+/// So a link swapped in at any moment is judged by where it leads, or fails the
+/// open.
+pub(crate) fn open_resolved_output(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+	access: PathAccess,
+) -> io::Result<File> {
+	if policy.is_none() {
+		return open_access(path, access);
+	}
+	admit_resolved_write(policy, path)?;
+	let physical = follow_links(path)?;
+	// The policy reports what the file system refuses as its own denial, which a
+	// directory is not.
+	if physical.is_dir() {
+		return Err(io::ErrorKind::IsADirectory.into());
+	}
+	open_resolved_write(policy, &physical, access)
+}
+
+/// [`open_resolved_write`] creating a new file with `create_mode`.
+#[cfg(unix)]
+pub(crate) fn open_resolved_write_with_mode(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+	access: PathAccess,
+	create_mode: u32,
+) -> io::Result<File> {
+	use std::os::unix::fs::OpenOptionsExt;
+
+	match policy {
+		Some(policy) => policy
+			.open(path, OpenRequest { access, create_mode })
+			.map_err(io::Error::from),
+		None => {
+			let mut options = File::options();
+			access_options(&mut options, access);
+			options.mode(create_mode).open(path)
+		},
 	}
 }
 
@@ -1111,6 +1230,8 @@ pub(crate) struct ChildEnv {
 	env:            Arc<Vec<(String, String)>>,
 	stderr:         OpenFile,
 	wrapper:        Option<Arc<dyn SpawnWrapper>>,
+	#[cfg(unix)]
+	stream_devices: AdmittedDevices,
 	path_policy:    Option<Arc<dyn PathPolicy>>,
 	spawn_observer: Option<Arc<dyn SpawnObserver>>,
 	process_scope:  Option<Arc<dyn ProcessScope>>,
@@ -1132,7 +1253,7 @@ impl ChildEnv {
 			let mut command = process::Command::new(launcher);
 			command.args(prefix).arg(program);
 			#[cfg(unix)]
-			confine_descriptors(&mut command);
+			confine_descriptors(&mut command, self.stream_devices);
 			command
 		} else {
 			process::Command::new(program)
@@ -1610,6 +1731,8 @@ fn build_host<SE: ShellExtensions>(
 		path_policy: context.params.path_policy().cloned(),
 		substituted: SubstitutedFds::default(),
 		spawn_wrapper,
+		#[cfg(unix)]
+		stream_devices: context.params.stream_devices(),
 		process_scope: context.params.process_scope().cloned(),
 		spawn_observer: context.params.spawn_observer().cloned(),
 		cancel,
@@ -1726,19 +1849,28 @@ mod testing {
 
 	/// Test policy admitting writes only beneath one root.
 	pub(crate) struct ScopedPathPolicy {
-		root: PathBuf,
+		root:     PathBuf,
+		/// The root with its links resolved, which is how a builtin names what
+		/// it opens: macOS keeps temporary files behind a link.
+		physical: PathBuf,
 	}
 
 	impl ScopedPathPolicy {
 		/// Creates a policy admitting `root` and its descendants.
 		pub(crate) fn new(root: impl AsRef<Path>) -> Self {
-			Self { root: root.as_ref().to_path_buf() }
+			let root = root.as_ref().to_path_buf();
+			let physical = root.canonicalize().unwrap_or_else(|_| root.clone());
+			Self { root, physical }
+		}
+
+		fn admits(&self, path: &Path) -> bool {
+			path.starts_with(&self.root) || path.starts_with(&self.physical)
 		}
 	}
 
 	impl PathPolicy for ScopedPathPolicy {
 		fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
-			if path.starts_with(&self.root) {
+			if self.admits(path) {
 				Ok(())
 			} else {
 				Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Read })
@@ -1746,7 +1878,7 @@ mod testing {
 		}
 
 		fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
-			if path.starts_with(&self.root) {
+			if self.admits(path) {
 				Ok(())
 			} else {
 				Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write })
@@ -1754,7 +1886,7 @@ mod testing {
 		}
 
 		fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
-			if !path.starts_with(&self.root) {
+			if !self.admits(path) {
 				return Err(PathDenied { path: path.to_path_buf(), access: request.access }.into());
 			}
 			Ok(open_for(path, request.access)?)
@@ -1888,6 +2020,8 @@ mod testing {
 				path_policy: None,
 				substituted: SubstitutedFds::default(),
 				spawn_wrapper: None,
+				#[cfg(unix)]
+				stream_devices: super::AdmittedDevices::harmless(),
 				process_scope: None,
 				spawn_observer: None,
 				cancel,

@@ -266,7 +266,8 @@ remote-key-probe:
 [group('remote')]
 remote-heavy:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
-    cargo nextest run --workspace --exclude omp-e2e --locked
+    # The live Bubblewrap tests fail here instead of skipping when it cannot start (CI `remote_linux`).
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 cargo nextest run --workspace --exclude omp-e2e --locked
     cargo test --doc --workspace --exclude omp-e2e --locked
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
     # ADR 0049 D3.7: the workspace runs above build realtime-core only. The native live peer

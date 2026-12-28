@@ -5,7 +5,6 @@
 use std::{
 	ffi,
 	ffi::OsString,
-	fs::File,
 	io,
 	io::{BufRead, BufReader, BufWriter, Write},
 	mem,
@@ -15,7 +14,7 @@ use std::{
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
-use omp_shell::{ShellExtensions, builtins::Registration};
+use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser, util},
@@ -818,14 +817,7 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 	}
 
 	let input_path = operand_path(host, in_file_name);
-	let output_path = out_file_name
-		.filter(|path| *path != "-")
-		.map(|path| {
-			host
-				.ensure_writable(path)
-				.map_err(|error| io_error(&format!("Could not open {}", path.maybe_quote()), error))
-		})
-		.transpose()?;
+	let output_path = out_file_name.filter(|path| *path != "-");
 
 	let input_file = input_path
 		.as_ref()
@@ -844,15 +836,17 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 	let output_file = output_path
 		.as_ref()
 		.map(|path| {
-			File::create(path).map_err(|error| {
-				io_error(
-					&format!(
-						"Could not open {}",
-						out_file_name.expect("path operand exists").maybe_quote()
-					),
-					error,
-				)
-			})
+			host
+				.open_output(path, PathAccess::Truncate)
+				.map_err(|error| {
+					io_error(
+						&format!(
+							"Could not open {}",
+							out_file_name.expect("path operand exists").maybe_quote()
+						),
+						error,
+					)
+				})
 		})
 		.transpose()?;
 

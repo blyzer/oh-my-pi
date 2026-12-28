@@ -1,16 +1,10 @@
 use std::{ffi::OsString, process::Command};
 
 use omp_core::{CowBytes, Str};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 use tokio::process::Child;
 
 use crate::{Backend, CleanupFailure, CleanupFailures, SandboxError, SandboxOperation};
-
-/// Explicitly owned Docker preparation artifacts, released in reverse order.
-pub enum DockerArtifact {
-	File(Option<NamedTempFile>),
-	Directory(Option<TempDir>),
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ContainerState {
@@ -19,12 +13,13 @@ enum ContainerState {
 	Finished,
 }
 
-/// Runtime state which keeps Docker secrets and masks alive for the container.
+/// Runtime state which keeps Docker's launch files alive for the container.
 pub struct DockerPrepared {
 	backend:   Backend,
 	docker:    OsString,
 	name:      Str,
-	artifacts: Vec<DockerArtifact>,
+	/// Released in reverse order.
+	artifacts: Vec<NamedTempFile>,
 	state:     ContainerState,
 }
 
@@ -33,7 +28,7 @@ impl DockerPrepared {
 		backend: Backend,
 		docker: OsString,
 		name: OsString,
-		artifacts: Vec<DockerArtifact>,
+		artifacts: Vec<NamedTempFile>,
 	) -> Self {
 		Self {
 			backend,
@@ -147,34 +142,15 @@ impl DockerPrepared {
 	}
 
 	fn cleanup_artifacts(&mut self, backend: Backend, failures: &mut Vec<CleanupFailure>) {
-		while let Some(artifact) = self.artifacts.pop() {
-			match artifact {
-				DockerArtifact::File(mut file) => {
-					if let Some(file) = file.take() {
-						let path = file.path().to_path_buf();
-						if let Err(source) = file.close() {
-							failures.push(CleanupFailure::BackendPath {
-								backend,
-								operation: SandboxOperation::Cleanup,
-								path,
-								source,
-							});
-						}
-					}
-				},
-				DockerArtifact::Directory(mut directory) => {
-					if let Some(directory) = directory.take() {
-						let path = directory.path().to_path_buf();
-						if let Err(source) = directory.close() {
-							failures.push(CleanupFailure::BackendPath {
-								backend,
-								operation: SandboxOperation::Cleanup,
-								path,
-								source,
-							});
-						}
-					}
-				},
+		while let Some(file) = self.artifacts.pop() {
+			let path = file.path().to_path_buf();
+			if let Err(source) = file.close() {
+				failures.push(CleanupFailure::BackendPath {
+					backend,
+					operation: SandboxOperation::Cleanup,
+					path,
+					source,
+				});
 			}
 		}
 	}

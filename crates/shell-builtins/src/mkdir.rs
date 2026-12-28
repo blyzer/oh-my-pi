@@ -20,7 +20,7 @@ use crate::support::mode;
 use crate::support::xattr as fsxattr;
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser, util},
-	support::{fsutil, quote::Quotable},
+	support::{fsutil, place::Place, quote::Quotable},
 };
 
 const DEFAULT_PERM: u32 = 0o777;
@@ -228,21 +228,6 @@ fn mkdir(path: &Path, config: &Config, host: &mut Host) -> Result<(), MkdirError
 	create_dir(&path, false, config, host)
 }
 
-#[cfg(all(unix, target_os = "linux"))]
-fn chmod(fs_path: &Path, display_path: &Path, mode: u32) -> Result<(), MkdirError> {
-	use std::{
-		fs::{Permissions, set_permissions},
-		os::unix::fs::PermissionsExt,
-	};
-
-	set_permissions(fs_path, Permissions::from_mode(mode)).map_err(|source| {
-		MkdirError::io_with_context(
-			source,
-			format!("cannot set permissions {}", display_path.quote()),
-		)
-	})
-}
-
 // Uses an iterative approach instead of recursion to avoid stack overflow with
 // deep nesting.
 fn create_dir(
@@ -301,21 +286,17 @@ impl Drop for UmaskGuard {
 }
 
 #[cfg(unix)]
-fn create_dir_with_mode(path: &Path, mode: u32) -> io::Result<()> {
-	use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
-
-	use rustix::fs;
-
+fn create_dir_with_mode(place: &Place, mode: u32) -> io::Result<()> {
 	// GNU mkdir creates with the exact requested mode atomically by temporarily
 	// disabling the process umask.
 	let _guard = UmaskGuard::set(fs::Mode::empty());
-	DirBuilder::new().mode(mode).create(path)
+	place.create_dir(mode)
 }
 
 #[cfg(not(unix))]
-fn create_dir_with_mode(path: &Path, _mode: u32) -> io::Result<()> {
+fn create_dir_with_mode(place: &Place, _mode: u32) -> io::Result<()> {
 	use std::fs;
-	fs::create_dir(path)
+	fs::create_dir(place.path())
 }
 
 fn create_single_dir(
@@ -324,12 +305,15 @@ fn create_single_dir(
 	config: &Config,
 	host: &mut Host,
 ) -> Result<(), MkdirError> {
-	let mut fs_path = host.resolve(path);
-	if !fs_path.exists() {
-		fs_path = host.ensure_writable(path).map_err(MkdirError::io)?;
-	}
-	#[cfg(all(unix, target_os = "linux"))]
+	let fs_path = host.resolve(path);
 	let path_exists = fs_path.exists();
+	// Nothing is made where something is, so `-p` over an existing directory
+	// outside the writable roots is no write.
+	let place = if path_exists {
+		Place::Named(fs_path.clone())
+	} else {
+		Place::reach(host, path).map_err(MkdirError::io)?
+	};
 
 	#[cfg(unix)]
 	let create_mode = if is_parent {
@@ -341,7 +325,14 @@ fn create_single_dir(
 	#[cfg(not(unix))]
 	let create_mode = config.mode;
 
-	match create_dir_with_mode(&fs_path, create_mode) {
+	let created = if path_exists && host.path_policy().is_some() {
+		// Not left to the system call: what was there may be gone by now, and the
+		// path was not admitted.
+		Err(io::ErrorKind::AlreadyExists.into())
+	} else {
+		create_dir_with_mode(&place, create_mode)
+	};
+	match created {
 		Ok(()) => {
 			if config.verbose {
 				writeln!(host.stdout, "mkdir: created directory {}", path.quote())
@@ -352,7 +343,14 @@ fn create_single_dir(
 			if !path_exists {
 				let acl_perm_bits = fsxattr::get_acl_perm_bits_from_xattr(&fs_path);
 				if acl_perm_bits != 0 {
-					chmod(&fs_path, path, create_mode | acl_perm_bits)?;
+					place
+						.set_mode(create_mode | acl_perm_bits)
+						.map_err(|source| {
+							MkdirError::io_with_context(
+								source,
+								format!("cannot set permissions {}", path.quote()),
+							)
+						})?;
 				}
 			}
 

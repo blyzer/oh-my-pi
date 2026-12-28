@@ -6,12 +6,12 @@
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::{
 	ffi::OsString,
-	fs::{Metadata, OpenOptions, metadata},
+	fs::{File, Metadata, metadata},
 	io::ErrorKind,
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use omp_shell::{ShellExtensions, builtins::Registration};
+use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser, util},
@@ -248,14 +248,17 @@ fn file_truncate(
 	if !create && !resolved.exists() {
 		return Ok(());
 	}
-	let resolved = host
+	host
 		.ensure_writable(filename)
 		.map_err(|error| fault(error))?;
-	let file = match OpenOptions::new()
-		.write(true)
-		.create(create)
-		.open(&resolved)
-	{
+	// The policy's open always creates. That matters only when the file, which
+	// was there above, has gone since; the new one is as confined as the old.
+	let opened = if create || host.path_policy().is_some() {
+		host.open_output(filename, PathAccess::Write)
+	} else {
+		File::options().write(true).open(&resolved)
+	};
+	let file = match opened {
 		Ok(file) => file,
 		Err(error) if error.kind() == ErrorKind::NotFound && !create => return Ok(()),
 		Err(error) => {

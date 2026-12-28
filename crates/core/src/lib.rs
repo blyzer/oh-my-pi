@@ -16,6 +16,7 @@ pub const USER_AGENT: &str = concat!("omp/", env!("CARGO_PKG_VERSION"));
 pub mod append_vec;
 pub mod cache;
 pub mod cow_bytes;
+pub mod credential_env;
 /// Stable local and UTC display-time formatting.
 pub mod dirs;
 pub mod display_time;
@@ -40,6 +41,7 @@ pub mod process_files;
 pub mod project_file;
 pub mod qr;
 pub mod secret;
+pub mod self_protect;
 pub mod semver;
 /// Tolerant JSON for malformed, partial, and streaming documents.
 pub mod slopjson;

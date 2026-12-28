@@ -539,9 +539,9 @@ pub struct RunOutput {
 
 /// Precompiled sandbox launcher reused across many command spawns.
 ///
-/// Temporary profile, BPF, policy, and bind-mask resources remain alive until
-/// this value is dropped. The wrapper is `Send + Sync`; launcher and policy
-/// accessors allocate nothing.
+/// Bind-mask and workspace-clone resources remain alive until this value is
+/// dropped. The wrapper is `Send + Sync`; launcher and policy accessors
+/// allocate nothing.
 pub struct CommandWrapper {
 	launcher:    Option<OsString>,
 	prefix_args: Vec<OsString>,

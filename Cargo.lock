@@ -8300,6 +8300,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-application-services",
  "objc2-core-foundation",
+ "omp-core",
  "parking_lot",
  "pipewire",
  "reis",

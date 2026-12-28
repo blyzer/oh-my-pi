@@ -2,15 +2,32 @@
 
 use std::{env, io};
 
-use omp_core::Str;
+use omp_core::{
+	Str,
+	self_protect::{self, Inspection},
+};
 use omp_memory::embedding::{
 	protocol::{InboundFrame, LogLevel, MAX_FRAME_BYTES, OutboundFrame},
 	worker::EmbeddingWorker,
 };
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdout, stdin, stdout};
+use tokio::{
+	io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdout, stdin, stdout},
+	runtime,
+};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
+	// The supervisor starts this worker with omp's whole environment.
+	// SAFETY: nothing has started a thread or read the environment yet.
+	if let Err(error) = unsafe { self_protect::protect_process(Inspection::Refused) } {
+		eprintln!("omp embedding worker: {error}");
+	}
+	runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()?
+		.block_on(serve())
+}
+
+async fn serve() -> io::Result<()> {
 	let generation = env::var("OMP_MEMORY_WORKER_GENERATION")
 		.ok()
 		.and_then(|value| value.parse::<u64>().ok())

@@ -6,8 +6,13 @@
 //! ambient names, always drops any name that looks like a secret, and adds only
 //! the explicit entries an operator profile names.
 //!
-//! The allowlist and the secret-name markers live here once; eval and the
-//! delegated executors share them.
+//! The allowlist lives here once, for eval and the delegated executors. Which
+//! names are secret is decided in [`omp_core::credential_env`].
+//!
+//! Programs that act for the user are treated differently, because they may
+//! need the user's own credentials. A debug adapter and the program it debugs
+//! inherit everything. A language server and the Python extension worker lose
+//! only the keys of omp's model providers (`withhold_model_credentials`).
 
 use std::{
 	collections::BTreeMap,
@@ -15,12 +20,119 @@ use std::{
 	ffi::{OsStr, OsString},
 	path::PathBuf,
 	process::Command,
+	sync::LazyLock,
 };
 
-/// Name fragments that mark a variable as a secret. A name containing any of
-/// these is never inherited, even when it would otherwise be allowed.
-const SECRET_MARKERS: &[&str] =
-	&["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY", "CREDENTIAL"];
+use omp_catalog::{ApplicationDefaultSource, Catalog, CredentialSourceSpec};
+pub(crate) use omp_core::credential_env::is_secret_name;
+use omp_core::{FastHashSet, self_protect::ALLOW_DEBUGGER_ENV};
+
+/// Variables that omp reads for a model provider but that belong to a service
+/// which the user's tools use as well. They are inherited like `GITHUB_TOKEN`.
+/// The AWS chain is treated the same; the catalog does not name its variables.
+const SHARED_CREDENTIAL_NAMES: [&str; 2] = ["GITLAB_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"];
+
+/// Names that model providers document but the catalog does not list, and that
+/// do not follow from a listed one.
+const OTHER_MODEL_CREDENTIAL_NAMES: [&str; 2] = ["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"];
+
+/// How the name of a credential ends; the provider's name comes before it. An
+/// ending that contains another comes first.
+const CREDENTIAL_ENDINGS: [&str; 8] = [
+	"_API_KEY",
+	"_APIKEY",
+	"_KEY",
+	"_ACCESS_TOKEN",
+	"_API_TOKEN",
+	"_AUTH_TOKEN",
+	"_OAUTH_TOKEN",
+	"_TOKEN",
+];
+
+/// The model providers' credential variables.
+struct ModelCredentials {
+	names:     FastHashSet<&'static str>,
+	/// What precedes the ending in each name: with `OPENAI` known, `OPENAI_KEY`
+	/// is recognized too.
+	providers: FastHashSet<&'static str>,
+}
+
+static MODEL_CREDENTIALS: LazyLock<ModelCredentials> = LazyLock::new(|| {
+	let names = catalog_credential_names()
+		.into_iter()
+		.chain(OTHER_MODEL_CREDENTIAL_NAMES)
+		.filter(|name| !SHARED_CREDENTIAL_NAMES.contains(name))
+		.collect::<FastHashSet<_>>();
+	let providers = names
+		.iter()
+		// `GOOGLE` alone is more than a model provider.
+		.filter(|name| !OTHER_MODEL_CREDENTIAL_NAMES.contains(name))
+		.filter_map(|name| credential_provider(name))
+		.collect();
+	ModelCredentials { names, providers }
+});
+
+/// Every variable from which the bundled catalog reads a credential.
+fn catalog_credential_names() -> Vec<&'static str> {
+	let mut names = Vec::new();
+	for spec in Catalog::embedded().auth_specs() {
+		for source in &spec.credential_sources {
+			match source {
+				CredentialSourceSpec::Environment { ordered_names } => names.extend(ordered_names),
+				CredentialSourceSpec::BasicEnvironment { username_names, password_names } => {
+					names.extend(username_names);
+					names.extend(password_names);
+				},
+				CredentialSourceSpec::ApplicationDefault { api_key_env, sources, .. } => {
+					names.extend(api_key_env);
+					names.extend(sources.iter().filter_map(|source| match source {
+						ApplicationDefaultSource::EnvironmentAccessToken { variable } => Some(variable),
+						ApplicationDefaultSource::CredentialFile { path_environment, .. } => {
+							path_environment.as_ref()
+						},
+						ApplicationDefaultSource::Metadata { .. } => None,
+					}));
+				},
+				CredentialSourceSpec::Stored
+				| CredentialSourceSpec::AwsChain
+				| CredentialSourceSpec::Oauth { .. }
+				| CredentialSourceSpec::Session => {},
+			}
+		}
+	}
+	names.into_iter().map(|name| name.as_str()).collect()
+}
+
+/// `OPENAI` for `OPENAI_API_KEY`.
+fn credential_provider(name: &str) -> Option<&str> {
+	CREDENTIAL_ENDINGS
+		.iter()
+		.find_map(|ending| name.strip_suffix(ending))
+		.filter(|provider| !provider.is_empty())
+}
+
+/// Whether `name` holds the credential of a model provider that omp uses, under
+/// the name omp reads or another common spelling of it.
+#[must_use]
+pub(crate) fn is_model_credential_name(name: &OsStr) -> bool {
+	let upper = name.to_string_lossy().to_ascii_uppercase();
+	MODEL_CREDENTIALS.names.contains(upper.as_str())
+		|| credential_provider(&upper)
+			.is_some_and(|provider| MODEL_CREDENTIALS.providers.contains(provider))
+}
+
+/// Keeps the keys of omp's model providers out of a program that acts for the
+/// user, and lets it inherit the rest, `GITHUB_TOKEN` and `NPM_TOKEN` included.
+///
+/// Call it before setting the entries that the user configured for the program:
+/// a later [`Command::env`] for the same name wins.
+pub(crate) fn withhold_model_credentials(command: &mut Command) {
+	for (name, _) in env::vars_os() {
+		if is_model_credential_name(&name) {
+			command.env_remove(name);
+		}
+	}
+}
 
 /// Ambient names every child may inherit when they are not secrets.
 const AMBIENT_NAMES: &[&str] = &[
@@ -71,13 +183,6 @@ impl ProjectDaemonDirectories {
 			cache:  native.cache,
 		})
 	}
-}
-
-/// Whether `name` looks like a secret by its name alone.
-#[must_use]
-pub(crate) fn is_secret_name(name: &OsStr) -> bool {
-	let upper = name.to_string_lossy().to_ascii_uppercase();
-	SECRET_MARKERS.iter().any(|marker| upper.contains(marker))
 }
 
 /// Whether `name` is an ambient variable a child may inherit: allowlisted, a
@@ -173,15 +278,18 @@ impl ChildEnv {
 	}
 
 	/// Environment for a project envd daemon: ambient allowlist, plus the
-	/// active profile when one is selected. Secret-looking parent variables
-	/// are not copied.
+	/// active profile when one is selected and the debugger opt-out when it is
+	/// set. Secret-looking parent variables are not copied.
 	#[must_use]
 	pub(crate) fn project_daemon_env_from(
 		source: impl IntoIterator<Item = (OsString, OsString)>,
 		profile: Option<&str>,
 		directories: Option<&ProjectDaemonDirectories>,
 	) -> Self {
-		let env = Self::ambient_from(source);
+		let source = source.into_iter().collect::<Vec<_>>();
+		let env = Self::ambient_from(source.iter().cloned())
+			// Who debugs a session debugs its daemon too.
+			.with_inherited_from([ALLOW_DEBUGGER_ENV], source);
 		// The daemon derives the protected write paths its sandbox policy digests
 		// from these roots. They are set to the session's own resolved roots, not
 		// copied from whichever variables the session happened to use (`OMP_*` or
@@ -316,6 +424,61 @@ mod tests {
 		);
 		for name in ["OMP_CONFIG_DIR", "OMP_DATA_DIR", "OMP_STATE_DIR", "OMP_CACHE_DIR"] {
 			assert!(!env.contains(OsStr::new(name)), "{name} appeared from nowhere");
+		}
+	}
+
+	#[test]
+	fn project_daemon_env_passes_the_debugger_opt_out_on_only_when_it_is_set() {
+		let name = OsStr::new(ALLOW_DEBUGGER_ENV);
+		let daemon = |pairs| ChildEnv::project_daemon_env_from(source(pairs), None, None);
+		assert!(daemon(&[(ALLOW_DEBUGGER_ENV, "1")]).contains(name));
+		assert!(!daemon(&[("PATH", "/usr/bin")]).contains(name));
+	}
+
+	#[test]
+	fn every_catalog_credential_variable_is_on_the_broad_list() {
+		use omp_core::credential_env::is_credential_name;
+
+		let mut names = catalog_credential_names();
+		assert!(!names.is_empty(), "the catalog names no credential variable");
+		names.retain(|name| !is_credential_name(OsStr::new(name)));
+		assert!(names.is_empty(), "the browser would inherit {names:?}");
+	}
+
+	#[test]
+	fn model_credentials_are_told_from_the_users_other_credentials() {
+		for name in [
+			"OPENAI_API_KEY",
+			"OPENAI_KEY",
+			"OPENAI_APIKEY",
+			"ANTHROPIC_AUTH_TOKEN",
+			"OMP_ANTHROPIC_API_KEY",
+			"GEMINI_API_KEY",
+			"GOOGLE_API_KEY",
+			"AWS_BEARER_TOKEN_BEDROCK",
+			"COPILOT_GITHUB_TOKEN",
+			"SNOWFLAKE_PAT",
+			"openai_api_key",
+		] {
+			assert!(is_model_credential_name(OsStr::new(name)), "{name}");
+		}
+		for name in [
+			"GITHUB_TOKEN",
+			"GH_TOKEN",
+			"GITHUB_PAT",
+			"GITLAB_TOKEN",
+			"NPM_TOKEN",
+			"CARGO_REGISTRY_TOKEN",
+			"DATABASE_PASSWORD",
+			"CLOUDFLARE_API_TOKEN",
+			"GOOGLE_APPLICATION_CREDENTIALS",
+			"GOOGLE_MAPS_KEY",
+			"AWS_ACCESS_KEY_ID",
+			"AWS_SECRET_ACCESS_KEY",
+			"OPENAI_BASE_URL",
+			"JAVA_HOME",
+		] {
+			assert!(!is_model_credential_name(OsStr::new(name)), "{name}");
 		}
 	}
 

@@ -12,7 +12,10 @@ use omp_con::{Ctx, Kv, Value};
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{Provenance, SandboxState};
+use crate::{
+	admission::{Provenance, SandboxState},
+	path_deny::{lies_within, on_disk},
+};
 
 /// Exec sandbox posture selected by the user.
 #[derive(
@@ -731,8 +734,9 @@ pub enum ProtectedWriteError {
 /// so a symbolic link, a `..` spelling or a protected location created after
 /// the list was built cannot hide the target. Paths are compared by
 /// component, never as string prefixes: `config-sibling` is not under
-/// `config`. The check and the write are separate steps, so a link swapped
-/// in between them is not caught.
+/// `config`. On macOS and Windows, names that differ only in case or
+/// normalization count as the same name. The check and the write are separate
+/// steps, so a link swapped in between them is not caught.
 ///
 /// # Errors
 ///
@@ -748,9 +752,10 @@ pub fn refuse_protected_write(
 	}
 	let canonical = canonical_protected_location(target)
 		.map_err(|source| ProtectedWriteError::Unresolved { target: target.to_path_buf(), source })?;
+	let stored = on_disk(&canonical).into_owned();
 	for location in protected {
 		let location = protected_spelling(location.clone());
-		if canonical.starts_with(&location) {
+		if lies_within(&stored, &on_disk(&location)) {
 			return Err(ProtectedWriteError::Protected { target: canonical, protected: location });
 		}
 	}
@@ -1253,6 +1258,34 @@ mod tests {
 		refuse_protected_write(&real.join("config-sibling/config.cfg"), &list)
 			.expect("a sibling stays writable");
 		refuse_protected_write(&protected.join("config.cfg"), &[]).expect("nothing is protected");
+	}
+
+	/// The file system opens a protected location under more names than its own,
+	/// also one that does not exist yet.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn protected_writes_are_refused_under_every_name_the_volume_accepts() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		fs::create_dir(real.join("ext")).expect("existing location");
+		let list = [real.join("ext"), real.join("adw"), real.join("credentials.key")];
+		let data_volume =
+			Path::new("/System/Volumes/Data").join(real.strip_prefix("/").expect("an absolute path"));
+		for root in [&real, &data_volume] {
+			for name in
+				["ext/a", "EXT/a", "adw/a", "ADW/a", "Credentials.KEY", "credential\u{17f}.key"]
+			{
+				let target = root.join(name);
+				assert!(
+					matches!(
+						refuse_protected_write(&target, &list),
+						Err(ProtectedWriteError::Protected { .. })
+					),
+					"{target:?} was not refused"
+				);
+			}
+			refuse_protected_write(&root.join("EXTRA/a"), &list).expect("another name stays writable");
+		}
 	}
 
 	/// The config root (`config.cfg`, agent assets, cfg scripts) is a protected

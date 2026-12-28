@@ -5,8 +5,6 @@
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix;
-#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows;
@@ -23,7 +21,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle, T
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "redox"))))]
 use omp_core::FastHashMap;
 use omp_core::{FastHashSet, FastState};
-use omp_shell::{ShellExtensions, builtins::Registration, openfiles::OpenFile};
+use omp_shell::{PathAccess, ShellExtensions, builtins::Registration, openfiles::OpenFile};
 use parking_lot::Mutex;
 use thiserror::Error;
 #[cfg(windows)]
@@ -35,7 +33,7 @@ use self::hardlink::{
 	with_optional_hardlink_context,
 };
 #[cfg(unix)]
-use crate::support::fsutil::{display_permissions_unix, make_fifo};
+use crate::support::fsutil::display_permissions_unix;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "redox"))))]
 use crate::support::xattr as fsxattr;
 use crate::{
@@ -50,6 +48,7 @@ use crate::{
 			MissingHandling, ResolveMode, are_hardlinks_or_one_way_symlink_to_same_file,
 			are_hardlinks_to_same_file, canonicalize, path_ends_with_terminator,
 		},
+		place::Place,
 		quote::Quotable,
 	},
 };
@@ -1000,7 +999,7 @@ fn rename(
 		// normalize behavior between *nix and windows
 		if from_fs.is_dir() {
 			if is_empty_dir(host, to) {
-				fs::remove_dir(&to_fs)?;
+				Place::reach(host, to)?.remove_dir()?;
 			} else {
 				return Err(io::Error::other("Directory not empty"));
 			}
@@ -1072,10 +1071,11 @@ fn rename_with_fallback(
 	#[cfg(not(unix))] _hardlink_tracker: Option<()>,
 	#[cfg(not(unix))] _hardlink_scanner: Option<()>,
 ) -> io::Result<()> {
-	let from_fs = host.ensure_writable(from)?;
-	let to_fs = host.ensure_writable(to)?;
+	let from_fs = host.resolve(from);
+	let from_place = Place::reach(host, from)?;
+	let to_place = Place::reach(host, to)?;
 
-	fs::rename(&from_fs, &to_fs).or_else(|err| {
+	from_place.rename_to(&to_place).or_else(|err| {
 		#[cfg(windows)]
 		const EXDEV: i32 = Foundation::ERROR_NOT_SAME_DEVICE as _;
 		#[cfg(unix)]
@@ -1145,11 +1145,12 @@ fn rename_with_fallback(
 /// Replace the destination with a new pipe with the same name as the source.
 #[cfg(unix)]
 fn rename_fifo_fallback(host: &mut Host, from: &Path, to: &Path) -> io::Result<()> {
-	let to_fs = host.resolve(to);
-	if to_fs.try_exists()? {
-		fs::remove_file(&to_fs)?;
+	let to_place = Place::reach(host, to)?;
+	if host.resolve(to).try_exists()? {
+		to_place.remove_file()?;
 	}
-	make_fifo(&to_fs).and_then(|_| fs::remove_file(host.resolve(from)))
+	to_place.make_fifo()?;
+	Place::reach(host, from)?.remove_file()
 }
 
 #[cfg(not(unix))]
@@ -1185,12 +1186,20 @@ fn rename_symlink_fallback(host: &mut Host, from: &Path, to: &Path) -> io::Resul
 	// `read_link` returns the symlink's *contents* (its literal target), which
 	// must not be resolved; only the from/to operands are filesystem locations.
 	let path_symlink_points_to = fs::read_link(host.resolve(from))?;
-	unix::fs::symlink(path_symlink_points_to, host.resolve(to))?;
+	let to_place = Place::reach(host, to)?;
+	match to_place.symlink(&path_symlink_points_to) {
+		// A rename would have replaced it.
+		Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+			to_place.remove_file()?;
+			to_place.symlink(&path_symlink_points_to)?;
+		},
+		result => result?,
+	}
 	#[cfg(not(any(target_os = "macos", target_os = "redox")))]
 	{
 		let _ = copy_xattrs_if_supported(host, from, to);
 	}
-	fs::remove_file(host.resolve(from))
+	Place::reach(host, from)?.remove_file()
 }
 
 #[cfg(windows)]
@@ -1231,7 +1240,7 @@ fn rename_dir_fallback(
 	// `move_dir` would otherwise behave differently.
 	let to_fs = host.resolve(to);
 	if to_fs.exists() {
-		fs::remove_dir_all(&to_fs)?;
+		Place::reach(host, to)?.remove_dir_all()?;
 	}
 
 	// Calculate total size of directory
@@ -1252,8 +1261,12 @@ fn rename_dir_fallback(
 	};
 
 	#[cfg(all(unix, not(any(target_os = "macos", target_os = "redox"))))]
-	let xattrs =
-		fsxattr::retrieve_xattrs(host.resolve(from)).unwrap_or_else(|_| FastHashMap::default());
+	let xattrs = if host.path_policy().is_none() {
+		fsxattr::retrieve_xattrs(host.resolve(from)).unwrap_or_else(|_| FastHashMap::default())
+	} else {
+		// Copied below from one open directory to the other.
+		FastHashMap::default()
+	};
 
 	// Use directory copying (with or without hardlink support)
 	let result = copy_dir_contents(
@@ -1270,12 +1283,16 @@ fn rename_dir_fallback(
 	);
 
 	#[cfg(all(unix, not(any(target_os = "macos", target_os = "redox"))))]
-	fsxattr::apply_xattrs(host.resolve(to), xattrs)?;
+	if host.path_policy().is_none() {
+		fsxattr::apply_xattrs(host.resolve(to), xattrs)?;
+	} else if result.is_ok() {
+		copy_xattrs_if_supported(host, from, to)?;
+	}
 
 	result?;
 
 	// Remove the source directory after successful copy
-	fs::remove_dir_all(host.resolve(from))?;
+	Place::reach(host, from)?.remove_dir_all()?;
 
 	Ok(())
 }
@@ -1292,7 +1309,7 @@ fn copy_dir_contents(
 	display_manager: Option<&MultiProgress>,
 ) -> io::Result<()> {
 	// Create the destination directory
-	fs::create_dir_all(host.resolve(to))?;
+	Place::reach(host, to)?.ensure_dir()?;
 
 	// Recursively copy contents
 	#[cfg(unix)]
@@ -1380,7 +1397,7 @@ fn copy_dir_contents_recursive(
 			print_verbose(host, &from_path, &to_path);
 		} else if host.resolve(&from_path).is_dir() {
 			// Recursively copy subdirectory (only real directories, not symlinks)
-			fs::create_dir_all(host.resolve(&to_path))?;
+			Place::reach(host, &to_path)?.ensure_dir()?;
 
 			print_verbose(host, &from_path, &to_path);
 
@@ -1442,7 +1459,7 @@ fn copy_file_with_hardlinks_helper(
 	if let Some(existing_target) =
 		hardlink_tracker.check_hardlink(host, from, to, hardlink_scanner, &hardlink_options)
 	{
-		fs::hard_link(host.resolve(&existing_target), host.resolve(to))?;
+		Place::reach(host, &existing_target)?.hard_link_to(&Place::reach(host, to)?)?;
 		return Ok(());
 	}
 
@@ -1450,7 +1467,7 @@ fn copy_file_with_hardlinks_helper(
 		// Copy a symlink file (no-follow).
 		rename_symlink_fallback(host, from, to)?;
 	} else if is_fifo(host.resolve(from).symlink_metadata()?.file_type()) {
-		make_fifo(&host.resolve(to))?;
+		Place::reach(host, to)?.make_fifo()?;
 	} else {
 		// Copy a regular file.
 		copy_contents(host, from, &host.resolve(to))?;
@@ -1466,11 +1483,12 @@ fn copy_file_with_hardlinks_helper(
 
 /// Copies a regular file's contents and permission bits, as [`fs::copy`]
 /// does, reading the source through the path policy: a move across devices
-/// must not carry out bytes the policy hides.
+/// must not carry out bytes the policy hides. The target is opened through the
+/// policy too, by its physical path.
 fn copy_contents(host: &Host, from: &Path, to: &Path) -> io::Result<u64> {
 	let mut source = host.open_read(from)?;
 	let permissions = source.metadata()?.permissions();
-	let mut target = fs::File::create(to)?;
+	let mut target = host.open_write(Place::reach(host, to)?.path(), PathAccess::Truncate)?;
 	let copied = io::copy(&mut source, &mut target)?;
 	target.set_permissions(permissions)?;
 	Ok(copied)
@@ -1486,7 +1504,7 @@ fn rename_file_fallback(
 	let to_fs = host.resolve(to);
 	// Remove existing target file if it exists
 	if to_fs.is_symlink() {
-		fs::remove_file(&to_fs).map_err(|err| {
+		Place::reach(host, to)?.remove_file().map_err(|err| {
 			let inter_device_msg = fault_in(
 				format!(
 					"inter-device move failed: {} to {}; unable to remove target",
@@ -1499,7 +1517,7 @@ fn rename_file_fallback(
 		})?;
 	} else if to_fs.exists() {
 		// For non-symlinks, just remove the file without special error handling
-		fs::remove_file(&to_fs)?;
+		Place::reach(host, to)?.remove_file()?;
 	}
 
 	// Check if this file is part of a hardlink group and if so, create a hardlink
@@ -1513,8 +1531,8 @@ fn rename_file_fallback(
 				tracker.check_hardlink(host, from, to, scanner, &hardlink_options)
 			{
 				// Create a hardlink to the first moved file instead of copying
-				fs::hard_link(host.resolve(&existing_target), &to_fs)?;
-				fs::remove_file(host.resolve(from))?;
+				Place::reach(host, &existing_target)?.hard_link_to(&Place::reach(host, to)?)?;
+				Place::reach(host, from)?.remove_file()?;
 				return Ok(());
 			}
 		}
@@ -1530,7 +1548,8 @@ fn rename_file_fallback(
 		let _ = copy_xattrs_if_supported(host, from, to);
 	}
 
-	fs::remove_file(host.resolve(from))
+	Place::reach(host, from)?
+		.remove_file()
 		.map_err(|err| io::Error::new(err.kind(), "Permission denied"))?;
 	Ok(())
 }
@@ -1540,7 +1559,14 @@ fn rename_file_fallback(
 /// which is acceptable when moving files across filesystems.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "redox"))))]
 fn copy_xattrs_if_supported(host: &Host, from: &Path, to: &Path) -> io::Result<()> {
-	match fsxattr::copy_xattrs(host.resolve(from), host.resolve(to)) {
+	let copied = if host.path_policy().is_none() {
+		fsxattr::copy_xattrs(host.resolve(from), host.resolve(to))
+	} else {
+		let source = Place::reach(host, from)?.open_for_attributes()?;
+		let target = Place::reach(host, to)?.open_for_attributes()?;
+		fsxattr::copy_xattrs_fd(&source, &target)
+	};
+	match copied {
 		Ok(()) => Ok(()),
 		Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(()),
 		Err(e) => Err(e),

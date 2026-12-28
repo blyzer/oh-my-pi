@@ -82,6 +82,7 @@ mod media_devices;
 mod media_tts;
 pub mod memory;
 pub mod model_discovery;
+mod path_deny;
 /// Host-side credential placement for extension HTTP egress (ADR 0075).
 pub mod placement;
 #[cfg(test)]

@@ -316,7 +316,12 @@ pub fn is_sqlite_target(display_path: &str, prefix: &[u8]) -> bool {
 ///
 /// SQLite opens the database and its sidecars by name and keeps the
 /// descriptors to itself, so their paths are judged before the open and again
-/// after the first read.
+/// after the first read. A swap in between, or an `ATTACH` in a raw query, can
+/// still make it open a process's file, but shows the model nothing of it:
+/// procfs gives those files size 0, so SQLite takes the database for an empty
+/// one and a `-wal` or `-journal` for one without records, and its errors
+/// never quote a file. It looks only at the first 100 bytes of a database, and
+/// takes from them no more than the page layout.
 pub fn open_read_only(path: &Path) -> Result<Connection, Error> {
 	refuse_process_files(path)?;
 	let flags = if requires_wal_sidecar_initialization(path)? {
@@ -1396,6 +1401,58 @@ mod tests {
 				.execute("INSERT INTO records VALUES ('changed')", [])
 				.is_err()
 		);
+	}
+
+	/// Why [`open_read_only`] may leave the moment between its two checks open:
+	/// here SQLite opens the files with no check at all.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn sqlite_shows_nothing_of_a_process_file_it_opens() {
+		use std::os::unix::fs::symlink;
+
+		const SCHEMA: &str = "SELECT * FROM sqlite_master";
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let environment = process.environment();
+		let held = fs::read(&environment).unwrap();
+		assert!(held.ends_with(b"marker\0"), "the marker must be there to be found");
+
+		let unchecked =
+			|path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+		let main = unchecked(&environment);
+		assert!(execute_read_query(&main, SCHEMA).unwrap().rows.is_empty());
+
+		let directory = tempfile::tempdir().unwrap();
+		let database = directory.path().join("real.sqlite");
+		let writer = Connection::open(&database).unwrap();
+		writer
+			.execute_batch("CREATE TABLE records(value TEXT);")
+			.unwrap();
+		drop(writer);
+		let reader = unchecked(&database);
+		let attach = format!("ATTACH '{}' AS process", environment.display());
+		assert!(
+			execute_read_query(&reader, &attach)
+				.unwrap()
+				.rows
+				.is_empty()
+		);
+		let attached = execute_read_query(&reader, "SELECT * FROM process.sqlite_master").unwrap();
+		assert!(attached.rows.is_empty());
+		drop(reader);
+
+		for (mode, suffix) in [("DELETE", "-journal"), ("WAL", "-wal")] {
+			let writer = Connection::open(&database).unwrap();
+			writer.pragma_update(None, "journal_mode", mode).unwrap();
+			drop(writer);
+			let sidecar = sidecar_path(&database, suffix);
+			symlink(&environment, &sidecar).unwrap();
+			let shown = match execute_read_query(&unchecked(&database), SCHEMA) {
+				Ok(result) => format!("{result:?}"),
+				Err(error) => error.to_string(),
+			};
+			assert!(!shown.contains("marker") && !shown.contains("OMP_READ_HOLE"), "{suffix}");
+			let _ = fs::remove_file(sidecar);
+		}
 	}
 
 	#[cfg(target_os = "linux")]

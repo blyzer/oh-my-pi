@@ -8,7 +8,7 @@ use std::{
 	time::Duration,
 };
 
-use omp_core::Str;
+use omp_core::{Str, credential_env::withhold_credentials};
 use tokio::{
 	io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
 	process::{Child, ChildStdin, ChildStdout, Command},
@@ -230,6 +230,9 @@ struct WorkerProcess {
 impl WorkerProcess {
 	async fn spawn(config: &SupervisorConfig, generation: u64) -> Result<Self> {
 		let mut command = Command::new(&config.executable);
+		// The worker reads no credential: the model hub's token comes from a file
+		// under `HF_HOME`.
+		withhold_credentials(command.as_std_mut());
 		command
 			.args(&config.args)
 			.env("OMP_MEMORY_WORKER_GENERATION", generation.to_string())
@@ -285,5 +288,36 @@ async fn reap_locked(slot: &mut Option<WorkerProcess>) {
 	if let Some(mut process) = slot.take() {
 		let _ = process.child.start_kill();
 		let _ = process.child.wait().await;
+	}
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{env, fs};
+
+	use super::*;
+
+	#[tokio::test]
+	async fn the_worker_inherits_no_credential_but_gets_what_it_reads() {
+		let root = env::temp_dir().join(format!("omp-memory-{}", omp_core::Ulid::generate()));
+		fs::create_dir_all(&root).expect("directory");
+		let seen = root.join("seen");
+		// SAFETY: set before the child starts, and no other test in this crate
+		// reads these names.
+		unsafe {
+			env::set_var("OMP_MEMORY_TEST_PARENT_API_KEY", "must-not-leak");
+			env::set_var("SNOWFLAKE_PAT", "must-not-leak");
+			env::set_var("HF_ENDPOINT", "https://models.example.test");
+		}
+		let mut config = SupervisorConfig::new("/bin/sh");
+		config.args = vec!["-c".into(), format!("env > '{}'", seen.display()).into()];
+		// The process writes its environment and exits without an answer.
+		let answer = EmbeddingSupervisor::new(config).ping().await;
+		assert!(answer.is_err(), "the spy speaks no protocol");
+		let seen = fs::read_to_string(seen).expect("the worker ran");
+		fs::remove_dir_all(&root).expect("clean up");
+		assert!(!seen.contains("must-not-leak"), "{seen}");
+		assert!(seen.contains("HF_ENDPOINT=https://models.example.test"), "{seen}");
+		assert!(seen.contains("OMP_MEMORY_WORKER_GENERATION=1"), "{seen}");
 	}
 }

@@ -453,6 +453,11 @@ pub enum SandboxError {
 		#[from]
 		source: seccompiler::Error,
 	},
+	/// The compiled seccomp program does not begin with the architecture check
+	/// that the x32 refusal has to follow.
+	#[cfg(target_os = "linux")]
+	#[error("the compiled seccomp filter does not begin with an architecture check")]
+	SeccompLayout,
 	/// A backend mount path cannot be represented safely.
 	#[error("sandbox backend {backend} cannot mount path {path}")]
 	InvalidMountPath {

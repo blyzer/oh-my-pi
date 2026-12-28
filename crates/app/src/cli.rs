@@ -1269,7 +1269,8 @@ pub struct BrowserRelayArgs {
 	/// Run under machine-global consumer lease ownership.
 	#[arg(long, hide = true)]
 	pub managed:  bool,
-	/// Optional extension authentication token.
+	/// Extension authentication token. Deprecated, because every local process
+	/// can read arguments: set OMP_BROWSER_RELAY_TOKEN instead.
 	#[arg(long)]
 	pub token:    Option<Str>,
 	/// Extension installation directory.

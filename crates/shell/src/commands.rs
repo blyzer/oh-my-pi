@@ -255,16 +255,27 @@ fn seal_wrapped_command<SE: extensions::ShellExtensions>(
 /// [`sys::commands::host_access_fault`]), as after `exec 3<.`. The seal passes
 /// what the shell's table declares, so the table itself must be harmless. A
 /// standard stream the table leaves out is inherited from this process and is
-/// examined there.
+/// examined there. A terminal passes only as a standard stream, and only when
+/// the run was given it: one that a script kept in the session with `exec`
+/// stays out.
 #[cfg(unix)]
 fn refuse_host_access_descriptors<SE: extensions::ShellExtensions>(
 	context: &ExecutionContext<'_, SE>,
 ) -> Result<(), error::Error> {
 	use std::os::fd::AsRawFd as _;
 
-	let check = |descriptor: ShellFd, source| match sys::commands::host_access_fault(source)? {
-		Some(kind) => Err(error::Error::from(ErrorKind::SandboxDescriptor { descriptor, kind })),
-		None => Ok(()),
+	let streams = context.params.stream_devices();
+	let others = sys::commands::AdmittedDevices::harmless();
+	let check = |descriptor: ShellFd, source| {
+		let devices = if descriptor <= OpenFiles::STDERR_FD {
+			&streams
+		} else {
+			&others
+		};
+		match sys::commands::host_access_fault(source, devices)? {
+			Some(kind) => Err(error::Error::from(ErrorKind::SandboxDescriptor { descriptor, kind })),
+			None => Ok(()),
+		}
 	};
 	let mut inherited = [true; 3];
 	for (descriptor, file) in context.iter_fds() {
@@ -1565,6 +1576,75 @@ mod sandbox_tests {
 				let dir = tempfile::tempdir()?;
 				let (_, stderr) = try_fd_script(&script, dir.path(), wrapper, detach_reparent).await?;
 				assert_eq!(dir.path().join("ran").exists(), runs, "{script}: {stderr}");
+			}
+		}
+		Ok(())
+	}
+
+	/// A terminal that a run without a launcher kept in the session does not
+	/// reach a command behind one, under any number. The run's own terminal
+	/// does, as a standard stream, and so does a harmless device. Without a
+	/// launcher every one of the commands runs.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn wrapped_commands_never_get_a_terminal_the_session_kept() -> crate::TestResult<()> {
+		let source = SourceInfo::from("(kept terminal test)");
+		for (script, passes) in [
+			("/bin/sh -c ': >ran'", false),
+			("/bin/sh -c ': >ran' 3<&-", true),
+			("/bin/sh -c ': >ran' <&3 3<&-", false),
+			("/bin/sh -c ': >ran' >&3 3<&-", false),
+			("/bin/sh -c ': >ran' 3</dev/null", true),
+		] {
+			for wrapped in [false, true] {
+				let dir = tempfile::tempdir()?;
+				let mut shell: Shell = Shell::builder()
+					.builtins(builtins::default_builtins())
+					.build()
+					.await?;
+				shell.set_working_dir(dir.path())?;
+
+				let kept = nix::pty::openpty(None, None)?;
+				let mut params = shell.default_exec_params();
+				params.set_fd(5, fs::File::from(kept.slave).into());
+				shell.run_string("exec 3<&5 5<&-", &source, &params).await?;
+
+				let own = nix::pty::openpty(None, None)?;
+				let terminal = fs::File::from(own.slave);
+				let mut params = shell.default_exec_params();
+				for stream in OpenFiles::STDIN_FD..=OpenFiles::STDERR_FD {
+					params.set_fd(stream, terminal.try_clone()?.into());
+				}
+				if wrapped {
+					params.set_spawn_wrapper(Arc::new(EnvWrapper::default()));
+				}
+				shell.run_string(script, &source, &params).await?;
+				assert_eq!(
+					dir.path().join("ran").exists(),
+					passes || !wrapped,
+					"{script}, wrapped: {wrapped}"
+				);
+			}
+		}
+		Ok(())
+	}
+
+	/// A protected input file above the limit for a copy fails the command, and
+	/// the message names the limit, whether the command's own redirection or an
+	/// earlier `exec` opens the file. Without a launcher the command gets the
+	/// file. It is sparse: only a copy would take up the disk.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn wrapped_commands_get_no_copy_of_a_huge_file() -> crate::TestResult<()> {
+		for script in ["/bin/sh -c ': >ran' <input", "exec 3<input; /bin/sh -c ': >ran' <&3"] {
+			for wrapped in [false, true] {
+				let dir = tempfile::tempdir()?;
+				fs::File::create(dir.path().join("input"))?.set_len((1 << 30) + 1)?;
+				let wrapper = wrapped.then(|| Arc::new(EnvWrapper::default()) as Arc<dyn SpawnWrapper>);
+				let (_, stderr) = try_fd_script(script, dir.path(), wrapper, false).await?;
+				let case = std::format!("{script}, wrapped: {wrapped}: {stderr}");
+				assert_eq!(dir.path().join("ran").exists(), !wrapped, "{case}");
+				assert_eq!(stderr.contains("1024 MiB limit"), wrapped, "{case}");
 			}
 		}
 		Ok(())

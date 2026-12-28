@@ -3,9 +3,12 @@ use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::{
 	error, fmt,
-	fs::{self, File},
-	io::{self, Read as _, Write},
-	os::fd::{AsRawFd as _, FromRawFd as _},
+	fs::File,
+	io::{self, Read as _, Write as _},
+	os::{
+		fd::{AsRawFd as _, FromRawFd as _},
+		unix::ffi::{OsStrExt as _, OsStringExt as _},
+	},
 	time::Duration,
 };
 use std::{
@@ -13,9 +16,9 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use strum::{EnumString, IntoStaticStr};
 #[cfg(target_os = "linux")]
-use tempfile::{Builder, NamedTempFile};
+use omp_core::Hash32;
+use strum::{EnumString, IntoStaticStr};
 #[cfg(target_os = "linux")]
 use thiserror::Error;
 
@@ -28,16 +31,19 @@ use crate::{
 #[cfg(target_os = "linux")]
 use crate::{
 	WriteMode,
-	paths::{insert_path, os_string_bytes, temp_roots},
-	runner::{COMMAND_WRAPPER_PLACEHOLDER, PreparedResource},
+	paths::{insert_path, temp_roots},
+	runner::COMMAND_WRAPPER_PLACEHOLDER,
 };
 
 /// Hidden same-binary child role which installs Linux confinement before exec.
 ///
 /// Embedding binaries using [`crate::CommandWrapper`] must dispatch this
 /// argument to [`run_child_entry`] before launching untrusted work. Its
-/// stable argv contract is `HIDDEN_CHILD_ARG FILTER_MODE [--landlock
-/// POLICY_PATH] [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`.
+/// stable argv contract is `HIDDEN_CHILD_ARG FILTER_MODE [--landlock POLICY]
+/// [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`.
+///
+/// `POLICY` is the encoded Landlock policy itself, never a path: a policy file
+/// could be rewritten by a sandboxed process to widen a later launch.
 ///
 /// `FILTER_MODE` is one of a closed set of names. The helper compiles the
 /// seccomp filter it stands for in its own memory, so no other process can
@@ -50,7 +56,14 @@ pub const LOOPBACK_PROBE_ARG: &str = "--loopback-probe";
 
 pub const POLICY_PLACEHOLDER: &str = "@omp-sandbox-landlock-policy@";
 #[cfg(target_os = "linux")]
-const POLICY_MAGIC: &[u8; 8] = b"OMPLL\0\0\x01";
+const POLICY_MAGIC: &[u8] = b"omp-landlock-v2:";
+/// Longest policy argument. Linux refuses to start a program with an argument
+/// above 32 pages (128 KiB with the smallest page), counting its final NUL.
+#[cfg(target_os = "linux")]
+const MAX_POLICY_LEN: usize = 128 * 1024 - 1;
+/// Length of a SHA-256 digest in hexadecimal.
+#[cfg(target_os = "linux")]
+const POLICY_DIGEST_LEN: usize = 64;
 #[cfg(target_os = "linux")]
 const MIN_ABI: u32 = 5;
 #[cfg(target_os = "linux")]
@@ -177,7 +190,8 @@ pub fn existing_helper(backend: Backend, image: PathBuf) -> Result<PathBuf, Sand
 	}
 }
 
-/// Writes the Landlock policy that the helper applies before the filter.
+/// Puts the Landlock policy that the helper applies before the filter into the
+/// helper's arguments.
 pub fn prepare(spec: &SandboxSpec, prepared: &mut PreparedSandbox) -> Result<(), SandboxError> {
 	#[cfg(not(target_os = "linux"))]
 	{
@@ -186,116 +200,37 @@ pub fn prepare(spec: &SandboxSpec, prepared: &mut PreparedSandbox) -> Result<(),
 	}
 	#[cfg(target_os = "linux")]
 	{
-		let backend = prepared.backend;
-		let program = prepared
-			.args
-			.windows(2)
-			.find(|pair| pair[0] == OsStr::new("--"))
-			.map(|pair| PathBuf::from(&pair[1]))
-			.ok_or(SandboxError::MissingPlanPlaceholder {
-				backend,
-				placeholder: COMMAND_WRAPPER_PLACEHOLDER,
-			})?;
-		let mut policy = secure_temp_file("omp-sandbox-landlock-")?;
-		write_policy(policy.as_file_mut(), spec, &program).map_err(|source| {
-			SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: policy.path().to_path_buf(),
-				source,
-			}
-		})?;
-		replace_placeholder(&mut prepared.args, backend, POLICY_PLACEHOLDER, policy.path())?;
-		prepared.push_resource(PreparedResource::File(Some(policy)));
-		Ok(())
+		insert_policy(prepared.backend, spec, &mut prepared.args)
 	}
 }
 
 #[cfg(target_os = "linux")]
-fn replace_placeholder(
-	args: &mut [OsString],
+fn insert_policy(
 	backend: Backend,
-	placeholder: &'static str,
-	replacement: &Path,
+	spec: &SandboxSpec,
+	args: &mut [OsString],
 ) -> Result<(), SandboxError> {
-	let mut found = false;
-	for arg in args {
-		if arg == OsStr::new(placeholder) {
-			*arg = replacement.as_os_str().to_owned();
-			found = true;
-		}
-	}
-	if found {
-		Ok(())
-	} else {
-		Err(SandboxError::MissingPlanPlaceholder { backend, placeholder })
-	}
-}
-
-#[cfg(target_os = "linux")]
-fn secure_temp_file(prefix: &str) -> Result<NamedTempFile, SandboxError> {
-	let file =
-		Builder::new()
-			.prefix(prefix)
-			.tempfile()
-			.map_err(|source| SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: std::env::temp_dir(),
-				source,
-			})?;
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt as _;
-		fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600)).map_err(|source| {
-			SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: file.path().to_path_buf(),
-				source,
-			}
+	let program = args
+		.windows(2)
+		.find(|pair| pair[0] == OsStr::new("--"))
+		.map(|pair| PathBuf::from(&pair[1]))
+		.ok_or(SandboxError::MissingPlanPlaceholder {
+			backend,
+			placeholder: COMMAND_WRAPPER_PLACEHOLDER,
 		})?;
-	}
-	Ok(file)
-}
-
-#[cfg(target_os = "linux")]
-fn write_policy(mut writer: impl Write, spec: &SandboxSpec, program: &Path) -> io::Result<()> {
-	writer.write_all(POLICY_MAGIC)?;
-	writer.write_all(&[u8::from(spec.readable.is_empty())])?;
-	let mut readable = if spec.readable.is_empty() {
-		Vec::new()
-	} else {
-		super::bubblewrap::runtime_closure(program)
-	};
-	readable.extend(spec.readable.iter().cloned());
-	readable.extend(spec.unix_sockets.iter().cloned());
-	if let Some(dir) = &spec.dir {
-		insert_path(&mut readable, dir.clone());
-	}
-	let mut writable = if matches!(spec.write, WriteMode::Scoped | WriteMode::Overlay) {
-		spec.writable.clone()
-	} else {
-		Vec::new()
-	};
-	if spec.allow_temp {
-		for root in temp_roots() {
-			insert_path(&mut writable, root);
-		}
-	}
-	write_paths(&mut writer, &readable)?;
-	write_paths(&mut writer, &writable)
-}
-
-#[cfg(target_os = "linux")]
-fn write_paths(writer: &mut impl Write, paths: &[PathBuf]) -> io::Result<()> {
-	let count = u32::try_from(paths.len())
-		.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many Landlock paths"))?;
-	writer.write_all(&count.to_le_bytes())?;
-	for path in paths {
-		let bytes = os_string_bytes(path.as_os_str());
-		let length = u32::try_from(bytes.len())
-			.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Landlock path is too long"))?;
-		writer.write_all(&length.to_le_bytes())?;
-		writer.write_all(&bytes)?;
-	}
+	let policy = Policy::for_spec(spec, &program)
+		.encode()
+		.map_err(|source| SandboxError::BackendIo {
+			backend,
+			operation: SandboxOperation::Prepare,
+			source,
+		})?;
+	// The first match is the helper's own argument; the command's follow it.
+	let argument = args
+		.iter_mut()
+		.find(|arg| *arg == OsStr::new(POLICY_PLACEHOLDER))
+		.ok_or(SandboxError::MissingPlanPlaceholder { backend, placeholder: POLICY_PLACEHOLDER })?;
+	*argument = policy;
 	Ok(())
 }
 
@@ -459,10 +394,7 @@ fn deny_addressed_sendto(
 fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxError> {
 	use std::collections::BTreeMap;
 
-	use seccompiler::{
-		SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
-		TargetArch,
-	};
+	use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
 
 	fn deny(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, syscall: i64) {
 		rules.insert(syscall, Vec::new());
@@ -576,6 +508,17 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 		},
 		FilterMode::Enabled | FilterMode::EnabledPidNamespace => {},
 	}
+	build_filter(rules)
+}
+
+/// Compiles `rules` into a program that answers `EPERM` for a matching system
+/// call and allows every other one, x32 calls excepted.
+#[cfg(target_os = "linux")]
+fn build_filter(
+	rules: std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
+) -> Result<seccompiler::BpfProgram, SandboxError> {
+	use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+
 	let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(seccompiler::Error::from)?;
 	let filter = SeccompFilter::new(
 		rules,
@@ -584,20 +527,63 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 		arch,
 	)
 	.map_err(seccompiler::Error::from)?;
-	filter
-		.try_into()
-		.map_err(seccompiler::Error::from)
-		.map_err(Into::into)
+	let mut program = BpfProgram::try_from(filter).map_err(seccompiler::Error::from)?;
+	if cfg!(target_arch = "x86_64") {
+		refuse_x32_calls(&mut program)?;
+	}
+	Ok(program)
+}
+
+/// Makes `program` answer `EPERM` for every system call number from
+/// `0x4000_0000` up.
+///
+/// An x32 call on `x86_64` passes the architecture check with that bit set in
+/// its number, so it matches no rule and would be allowed. `seccompiler` has no
+/// option for it. The refusal goes in right after the architecture check, whose
+/// passing jump lands on it. Every other jump is relative and starts behind the
+/// insertion, so none of them changes.
+#[cfg(target_os = "linux")]
+fn refuse_x32_calls(program: &mut seccompiler::BpfProgram) -> Result<(), SandboxError> {
+	use seccompiler::sock_filter;
+
+	const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+	// `BPF_LD | BPF_W | BPF_ABS`, `BPF_JMP | BPF_JEQ | BPF_K`,
+	// `BPF_JMP | BPF_JGE | BPF_K` and `BPF_RET | BPF_K`.
+	const LOAD: u16 = 0x20;
+	const JUMP_IF_EQUAL: u16 = 0x15;
+	const JUMP_IF_AT_LEAST: u16 = 0x35;
+	const RETURN: u16 = 0x06;
+	// Offsets in `struct seccomp_data`.
+	const NUMBER: u32 = 0;
+	const ARCHITECTURE: u32 = 4;
+
+	let checks_architecture = matches!(program.as_slice(), [
+		sock_filter { code: LOAD, k: ARCHITECTURE, .. },
+		sock_filter { code: JUMP_IF_EQUAL, jt: 1, jf: 0, .. },
+		sock_filter { code: RETURN, .. },
+		..
+	]);
+	if !checks_architecture {
+		return Err(SandboxError::SeccompLayout);
+	}
+	program.splice(3..3, [
+		sock_filter { code: LOAD, jt: 0, jf: 0, k: NUMBER },
+		sock_filter { code: JUMP_IF_AT_LEAST, jt: 0, jf: 1, k: X32_SYSCALL_BIT },
+		sock_filter {
+			code: RETURN,
+			jt:   0,
+			jf:   0,
+			k:    libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+		},
+	]);
+	Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 	use std::collections::BTreeMap;
 
-	use seccompiler::{
-		SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
-		TargetArch,
-	};
+	use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
 
 	fn deny(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, syscall: i64) {
 		rules.insert(syscall, Vec::new());
@@ -675,18 +661,7 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 	])
 	.map_err(seccompiler::Error::from)?;
 	rules.insert(libc::SYS_socket, vec![unix_only]);
-	let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(seccompiler::Error::from)?;
-	let filter = SeccompFilter::new(
-		rules,
-		SeccompAction::Allow,
-		SeccompAction::Errno(libc::EPERM as u32),
-		arch,
-	)
-	.map_err(seccompiler::Error::from)?;
-	filter
-		.try_into()
-		.map_err(seccompiler::Error::from)
-		.map_err(Into::into)
+	build_filter(rules)
 }
 
 /// Raises loopback in this namespace and exits: the scoped relay's own step.
@@ -729,7 +704,7 @@ fn run_child_entry_linux() -> Result<(), SandboxError> {
 		if separator != OsStr::new("--") {
 			return Err(SandboxError::InvalidSandboxChildArguments);
 		}
-		apply_landlock(Path::new(&policy))?;
+		apply_landlock(&policy)?;
 		(Backend::Landlock, args.next())
 	} else if next == OsStr::new("--proxy-relay") {
 		let socket = args
@@ -1031,20 +1006,15 @@ fn bring_loopback_up() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_landlock(path: &Path) -> Result<(), SandboxError> {
+fn apply_landlock(policy: &OsStr) -> Result<(), SandboxError> {
 	use landlock::{
 		ABI, Access as _, AccessFs, CompatLevel, Compatible as _, Ruleset, RulesetAttr,
 		RulesetCreatedAttr, RulesetStatus,
 	};
 
-	let bytes = fs::read(path).map_err(|source| SandboxError::Artifact {
+	let policy = Policy::decode(policy).map_err(|source| SandboxError::BackendIo {
+		backend: Backend::Landlock,
 		operation: SandboxOperation::Launch,
-		path: path.to_path_buf(),
-		source,
-	})?;
-	let policy = Policy::decode(&bytes).map_err(|source| SandboxError::Artifact {
-		operation: SandboxOperation::Launch,
-		path: path.to_path_buf(),
 		source,
 	})?;
 	let abi = ABI::V5;
@@ -1067,7 +1037,12 @@ fn apply_landlock(path: &Path) -> Result<(), SandboxError> {
 	Ok(())
 }
 
+/// Paths a Landlock launch may use, carried to the helper in one argument:
+/// `POLICY_MAGIC`, the SHA-256 of the body in hexadecimal, then the body. The
+/// body is `a` (read everything) or `s` (read only what is listed), followed by
+/// one `r<length>:<path>` or `w<length>:<path>` record for each path.
 #[cfg(target_os = "linux")]
+#[derive(Debug, Eq, PartialEq)]
 struct Policy {
 	read_all: bool,
 	readable: Vec<PathBuf>,
@@ -1076,54 +1051,113 @@ struct Policy {
 
 #[cfg(target_os = "linux")]
 impl Policy {
-	fn decode(bytes: &[u8]) -> io::Result<Self> {
-		if !bytes.starts_with(POLICY_MAGIC) || bytes.len() < POLICY_MAGIC.len() + 1 {
-			return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Landlock policy"));
+	fn for_spec(spec: &SandboxSpec, program: &Path) -> Self {
+		let read_all = spec.readable.is_empty();
+		let mut readable = if read_all {
+			Vec::new()
+		} else {
+			super::bubblewrap::runtime_closure(program)
+		};
+		readable.extend(spec.readable.iter().cloned());
+		readable.extend(spec.unix_sockets.iter().cloned());
+		if let Some(dir) = &spec.dir {
+			insert_path(&mut readable, dir.clone());
 		}
-		let mut cursor = POLICY_MAGIC.len();
-		let read_all = take(bytes, &mut cursor, 1)?[0] != 0;
-		let readable = read_paths(bytes, &mut cursor)?;
-		let writable = read_paths(bytes, &mut cursor)?;
-		if cursor != bytes.len() {
-			return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing Landlock policy data"));
+		let mut writable = if matches!(spec.write, WriteMode::Scoped | WriteMode::Overlay) {
+			spec.writable.clone()
+		} else {
+			Vec::new()
+		};
+		if spec.allow_temp {
+			for root in temp_roots() {
+				insert_path(&mut writable, root);
+			}
 		}
-		Ok(Self { read_all, readable, writable })
+		Self { read_all, readable, writable }
 	}
-}
 
-#[cfg(target_os = "linux")]
-fn read_paths(bytes: &[u8], cursor: &mut usize) -> io::Result<Vec<PathBuf>> {
-	use std::os::unix::ffi::OsStringExt as _;
-
-	let count = u32::from_le_bytes(take(bytes, cursor, 4)?.try_into().unwrap()) as usize;
-	let mut paths = Vec::with_capacity(count);
-	for _ in 0..count {
-		let length = u32::from_le_bytes(take(bytes, cursor, 4)?.try_into().unwrap()) as usize;
-		let path = OsString::from_vec(take(bytes, cursor, length)?.to_vec());
-		paths.push(PathBuf::from(path));
+	fn encode(&self) -> io::Result<OsString> {
+		let mut body = vec![if self.read_all { b'a' } else { b's' }];
+		for (kind, paths) in [('r', &self.readable), ('w', &self.writable)] {
+			for path in paths {
+				let path = path.as_os_str().as_bytes();
+				write!(body, "{kind}{}:", path.len())?;
+				body.extend_from_slice(path);
+			}
+		}
+		let mut policy = POLICY_MAGIC.to_vec();
+		write!(policy, "{}", Hash32::sum(&body))?;
+		policy.append(&mut body);
+		if policy.len() > MAX_POLICY_LEN {
+			return Err(io::Error::new(
+				io::ErrorKind::ArgumentListTooLong,
+				"the Landlock policy names too many paths for one argument",
+			));
+		}
+		Ok(OsString::from_vec(policy))
 	}
-	Ok(paths)
-}
 
-#[cfg(target_os = "linux")]
-fn take<'a>(bytes: &'a [u8], cursor: &mut usize, length: usize) -> io::Result<&'a [u8]> {
-	let end = cursor
-		.checked_add(length)
-		.filter(|end| *end <= bytes.len())
-		.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated Landlock policy"))?;
-	let value = &bytes[*cursor..end];
-	*cursor = end;
-	Ok(value)
+	/// Reads the helper argument, refusing one that differs in any byte from
+	/// what [`Self::encode`] wrote.
+	fn decode(policy: &OsStr) -> io::Result<Self> {
+		let invalid =
+			|| io::Error::new(io::ErrorKind::InvalidData, "invalid or altered Landlock policy");
+		let (digest, body) = policy
+			.as_bytes()
+			.strip_prefix(POLICY_MAGIC)
+			.and_then(|rest| rest.split_at_checked(POLICY_DIGEST_LEN))
+			.ok_or_else(invalid)?;
+		if Hash32::sum(body).to_string().as_bytes() != digest {
+			return Err(invalid());
+		}
+		let (scope, mut rest) = body.split_first().ok_or_else(invalid)?;
+		let read_all = match scope {
+			b'a' => true,
+			b's' => false,
+			_ => return Err(invalid()),
+		};
+		let mut decoded = Self { read_all, readable: Vec::new(), writable: Vec::new() };
+		while let Some((kind, record)) = rest.split_first() {
+			let separator = record
+				.iter()
+				.position(|byte| *byte == b':')
+				.ok_or_else(invalid)?;
+			let length = std::str::from_utf8(&record[..separator])
+				.ok()
+				.and_then(|length| length.parse().ok())
+				.ok_or_else(invalid)?;
+			let (path, tail) = record[separator + 1..]
+				.split_at_checked(length)
+				.ok_or_else(invalid)?;
+			let paths = match kind {
+				b'r' => &mut decoded.readable,
+				b'w' => &mut decoded.writable,
+				_ => return Err(invalid()),
+			};
+			paths.push(PathBuf::from(OsStr::from_bytes(path)));
+			rest = tail;
+		}
+		Ok(decoded)
+	}
 }
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-	use std::io::{self, Write as _};
+	use std::{
+		ffi::{OsStr, OsString},
+		io::{self, Write as _},
+		os::unix::ffi::{OsStrExt as _, OsStringExt as _},
+		path::{Path, PathBuf},
+	};
 
 	use super::{
-		FilterMode, RelayChildFailure, RelayStage, at, compile_filter, compile_relay_filter,
-		configure_relay_process, relay_launch_error, relay_ready_pipe, wait_for_relay_ready,
+		FilterMode, MAX_POLICY_LEN, POLICY_PLACEHOLDER, Policy, RelayChildFailure, RelayStage, at,
+		capabilities, compile, compile_filter, compile_relay_filter, configure_relay_process,
+		insert_policy, refuse_x32_calls, relay_launch_error, relay_ready_pipe, wait_for_relay_ready,
 	};
-	use crate::{Backend, ErrorChain, NetworkMode, SandboxError, SandboxOperation, SandboxSpec};
+	use crate::{
+		Backend, DegradationPolicy, ErrorChain, NetworkMode, SandboxError, SandboxOperation,
+		SandboxSpec, WriteMode,
+	};
 
 	const MODES: [FilterMode; 6] = [
 		FilterMode::DisabledStrict,
@@ -1141,6 +1175,163 @@ mod tests {
 		program
 			.iter()
 			.any(|instruction| instruction.code == 0x15 && instruction.k == syscall as u32)
+	}
+
+	/// Runs `program` on one system call, as the kernel does, and returns its
+	/// verdict. Panics on an instruction `seccompiler` does not emit.
+	fn verdict(program: &seccompiler::BpfProgram, arch: u32, number: u32, first: u64) -> u32 {
+		let mut data = [0_u8; 64];
+		data[..4].copy_from_slice(&number.to_ne_bytes());
+		data[4..8].copy_from_slice(&arch.to_ne_bytes());
+		data[16..24].copy_from_slice(&first.to_ne_bytes());
+		let mut accumulator = 0_u32;
+		let mut next = 0;
+		loop {
+			let instruction = &program[next];
+			next += 1;
+			let operand = instruction.k;
+			let taken = match instruction.code {
+				0x20 => {
+					let offset = operand as usize;
+					let word = data[offset..offset + 4].try_into().expect("four bytes");
+					accumulator = u32::from_ne_bytes(word);
+					continue;
+				},
+				0x54 => {
+					accumulator &= operand;
+					continue;
+				},
+				0x05 => {
+					next += operand as usize;
+					continue;
+				},
+				0x06 => return operand,
+				0x15 => accumulator == operand,
+				0x25 => accumulator > operand,
+				0x35 => accumulator >= operand,
+				code => panic!("unexpected instruction {code:#x}"),
+			};
+			next += usize::from(if taken {
+				instruction.jt
+			} else {
+				instruction.jf
+			});
+		}
+	}
+
+	#[test]
+	fn every_filter_refuses_x32_numbers_and_keeps_its_other_verdicts() {
+		const X32: u32 = 0x4000_0000;
+		const ARCH_I386: u32 = 0x4000_0003;
+		const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+		const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+		const KILL: u32 = libc::SECCOMP_RET_KILL_PROCESS;
+
+		let mut filters: Vec<_> = MODES
+			.into_iter()
+			.map(|mode| (format!("{mode:?}"), compile_filter(mode).expect("filter")))
+			.collect();
+		filters.push(("relay".to_owned(), compile_relay_filter().expect("relay filter")));
+		for (name, program) in &mut filters {
+			// Only an `x86_64` kernel has x32 calls. The insertion itself does not
+			// depend on the architecture, so prove it everywhere.
+			if !cfg!(target_arch = "x86_64") {
+				refuse_x32_calls(program).expect("architecture check comes first");
+			}
+			let native = program[1].k;
+			let getpid = libc::SYS_getpid as u32;
+			let ptrace = libc::SYS_ptrace as u32;
+
+			assert_eq!(verdict(program, native, getpid, 0), ALLOW, "{name}");
+			assert_eq!(verdict(program, native, ptrace, 0), REFUSE, "{name}");
+			assert_eq!(verdict(program, native, X32 - 1, 0), ALLOW, "{name}");
+			// 521 is the x32 number of `ptrace`, which no native rule names.
+			for number in [X32, X32 | getpid, X32 | ptrace, X32 | 521, u32::MAX] {
+				assert_eq!(verdict(program, native, number, 0), REFUSE, "{name}, {number:#x}");
+			}
+			for number in [getpid, ptrace, X32 | getpid] {
+				assert_eq!(verdict(program, ARCH_I386, number, 0), KILL, "{name}, {number:#x}");
+			}
+		}
+
+		// The rules behind the insertion still jump where they did.
+		let strict = &filters[0].1;
+		let native = strict[1].k;
+		let socket = libc::SYS_socket as u32;
+		assert_eq!(verdict(strict, native, socket, libc::AF_UNIX as u64), ALLOW);
+		assert_eq!(verdict(strict, native, socket, libc::AF_INET as u64), REFUSE);
+	}
+
+	#[test]
+	fn a_program_without_a_leading_architecture_check_is_not_patched() {
+		let mut program = compile_filter(FilterMode::Enabled).expect("filter");
+		program.remove(0);
+		let before = program.clone();
+		assert!(matches!(refuse_x32_calls(&mut program), Err(SandboxError::SeccompLayout)));
+		assert_eq!(program, before);
+	}
+
+	fn policy() -> Policy {
+		Policy {
+			read_all: false,
+			readable: vec!["/usr/lib".into(), "/srv/w3:/odd\nname".into()],
+			writable: vec![PathBuf::from(OsString::from_vec(b"/srv/\xff\xfe".to_vec())), "/".into()],
+		}
+	}
+
+	#[test]
+	fn a_policy_survives_its_trip_through_the_argument() {
+		let nothing = Policy { read_all: true, readable: Vec::new(), writable: Vec::new() };
+		for policy in [policy(), nothing] {
+			let argument = policy.encode().expect("encoded policy");
+			assert!(!argument.as_bytes().contains(&0), "an argument cannot hold a NUL");
+			assert_eq!(Policy::decode(&argument).expect("decoded policy"), policy);
+		}
+	}
+
+	#[test]
+	fn the_policy_itself_replaces_only_the_helper_s_placeholder() {
+		let writable = tempfile::tempdir().expect("writable directory");
+		let mut spec = SandboxSpec::new("/bin/true");
+		spec.arg(POLICY_PLACEHOLDER);
+		spec.set_write(WriteMode::Scoped).set_allow_temp(true);
+		spec.allow_write(writable.path()).expect("write scope");
+		let requested = spec.requested_capabilities();
+		spec.set_degradation(DegradationPolicy::AllowCaveats);
+		let enforced = requested.intersection(capabilities());
+		let plan = compile(&spec, Path::new("/bin/true"), requested, enforced).expect("plan");
+		let mut args = plan.argv()[1..].to_vec();
+		insert_policy(Backend::Landlock, &spec, &mut args).expect("policy argument");
+
+		let carried = Policy::decode(&args[3]).expect("the argument after --landlock");
+		assert_eq!(carried, Policy::for_spec(&spec, Path::new("/bin/true")));
+		assert!(carried.writable.contains(&spec.writable[0]));
+		assert_eq!(args.last().expect("command argument"), POLICY_PLACEHOLDER);
+	}
+
+	#[test]
+	fn an_altered_policy_is_refused() {
+		let argument = policy().encode().expect("encoded policy").into_vec();
+		for index in 0..argument.len() {
+			let mut altered = argument.clone();
+			altered[index] ^= 1;
+			assert!(Policy::decode(OsStr::from_bytes(&altered)).is_err(), "byte {index}");
+			assert!(Policy::decode(OsStr::from_bytes(&argument[..index])).is_err(), "cut at {index}");
+		}
+		let mut longer = argument;
+		longer.extend_from_slice(b"w1:/");
+		assert!(Policy::decode(OsStr::from_bytes(&longer)).is_err(), "added record");
+		assert!(Policy::decode(OsStr::new("/tmp/omp-sandbox-landlock-x")).is_err(), "a path");
+	}
+
+	#[test]
+	fn a_policy_too_long_for_one_argument_is_refused() {
+		let mut policy = policy();
+		policy.writable = vec![PathBuf::from("/".repeat(1024)); MAX_POLICY_LEN / 1024 + 1];
+		let error = policy
+			.encode()
+			.expect_err("policy above the argument limit");
+		assert_eq!(error.kind(), io::ErrorKind::ArgumentListTooLong);
 	}
 
 	#[test]

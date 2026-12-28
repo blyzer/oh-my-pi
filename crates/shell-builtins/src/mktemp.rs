@@ -20,6 +20,8 @@ use clap::{
 	builder::{TypedValueParser, ValueParserFactory},
 	error,
 };
+#[cfg(unix)]
+use omp_shell::PathAccess;
 use omp_shell::{ShellExtensions, builtins::Registration};
 use rand::{
 	RngExt as _, SeedableRng as _,
@@ -28,6 +30,8 @@ use rand::{
 use tempfile::Builder;
 use thiserror::Error;
 
+#[cfg(unix)]
+use crate::support::place::Place;
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser, os_bytes, util},
 	support::quote::Quotable,
@@ -523,6 +527,45 @@ fn make_temp_file(
 	}
 }
 
+/// [`make_temp_dir`] and [`make_temp_file`] with a path policy installed:
+/// every attempt is admitted and created without following a link swapped in
+/// for a directory of the path. Returns the name made in `dir`.
+#[cfg(unix)]
+fn make_confined(
+	host: &Host,
+	dir: &Path,
+	prefix: &str,
+	rand: usize,
+	suffix: &str,
+	make_dir: bool,
+) -> io::Result<OsString> {
+	/// Names tried before giving up, as many as `tempfile` tries.
+	const ATTEMPTS: usize = 1 << 16;
+
+	let dir = fs::canonicalize(dir)?;
+	for _ in 0..ATTEMPTS {
+		let path = dry_exec(&dir, prefix, rand, suffix);
+		let created = if make_dir {
+			Place::reach(host, &path).and_then(|place| place.create_dir(0o700))
+		} else {
+			host
+				.open_write_with_mode(&path, PathAccess::CreateNew, 0o600)
+				.map(drop)
+		};
+		match created {
+			Ok(()) => {
+				return Ok(path
+					.file_name()
+					.expect("a template ends in a name")
+					.to_os_string());
+			},
+			Err(error) if error.kind() == ErrorKind::AlreadyExists => {},
+			Err(error) => return Err(error),
+		}
+	}
+	Err(ErrorKind::AlreadyExists.into())
+}
+
 fn exec(
 	host: &Host,
 	dir: &Path,
@@ -534,6 +577,21 @@ fn exec(
 	// Only the filesystem-facing form is resolved. The returned path retains
 	// the spelling implied by the user's operands, which scripts consume.
 	let resolved_dir = host.ensure_writable(dir)?;
+	#[cfg(unix)]
+	if host.path_policy().is_some() {
+		let name =
+			make_confined(host, &resolved_dir, prefix, rand, suffix, make_dir).map_err(|error| {
+				match error.kind() {
+					ErrorKind::NotFound => {
+						let kind = if make_dir { "directory" } else { "file" };
+						let filename = format!("{prefix}{}{suffix}", "X".repeat(rand));
+						MkTempError::NotFound(kind.to_string(), dir.join(filename))
+					},
+					_ => MkTempError::Io(error),
+				}
+			})?;
+		return Ok(dir.join(name));
+	}
 	let created = if make_dir {
 		make_temp_dir(&resolved_dir, dir, prefix, rand, suffix)?
 	} else {

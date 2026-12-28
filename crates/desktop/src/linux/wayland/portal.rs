@@ -1,7 +1,32 @@
 use std::{
 	env, fs,
 	path::{Path, PathBuf},
+	time::Duration,
 };
+
+use omp_core::self_protect;
+use tokio::time::{self, error::Elapsed};
+
+/// How long the portal may take to identify omp. It answers without asking the
+/// user, so only its start by the message bus takes time; this is the time the
+/// bus itself allows for that. A shorter limit would turn one slow start into
+/// a session without input, because the caller keeps the error.
+const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Runs the first `calls` to the portal while it may inspect this process.
+///
+/// The portal identifies its caller through `/proc/<pid>` at the first call,
+/// which reads the interface version, and remembers it for the connection. So
+/// `calls` covers connecting and `CreateSession`; the later calls wait for the
+/// user and must stay outside. Dropping `calls` at the timeout closes the
+/// process again.
+pub(super) async fn identified<T>(calls: impl Future<Output = T>) -> Result<T, Elapsed> {
+	time::timeout(IDENTIFY_TIMEOUT, async {
+		let _window = self_protect::allow_inspection();
+		calls.await
+	})
+	.await
+}
 
 /// File name of the `RemoteDesktop` restore token that pre-#7884 builds wrote
 /// (world-readable) during read-only `computer` calls. Nothing reads it after

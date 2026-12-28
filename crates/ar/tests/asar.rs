@@ -68,6 +68,25 @@ fn reads_unpacked_members_from_the_adjacent_sibling_tree() {
 	assert!(matches!(archive.read("assets/external.txt"), Err(Error::Io(_))));
 }
 
+/// What the caller opened is what is read, whatever the path leads to by then.
+#[test]
+fn an_opened_archive_needs_its_path_only_to_find_unpacked_members() {
+	let directory = tempdir().unwrap();
+	let archive_path = directory.path().join("bundle.asar");
+	let files = json!({"external.txt": {"size": 8, "unpacked": true}});
+	fs::write(&archive_path, fixture(files, b"")).unwrap();
+	let unpacked_path = directory.path().join("bundle.asar.unpacked");
+	fs::create_dir(&unpacked_path).unwrap();
+	fs::write(unpacked_path.join("external.txt"), b"external").unwrap();
+
+	let file = fs::File::open(&archive_path).unwrap();
+	fs::remove_file(&archive_path).unwrap();
+	let mut archive =
+		Archive::from_file_with_format_and_limits(file, &archive_path, Format::Asar, Limits::DEFAULT)
+			.unwrap();
+	assert_eq!(archive.read("external.txt").unwrap(), b"external");
+}
+
 /// An archive names its unpacked members, and the tree beside it can be a link,
 /// so both choose the file that is opened.
 #[cfg(target_os = "linux")]

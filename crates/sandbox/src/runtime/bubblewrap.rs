@@ -1,10 +1,17 @@
-use std::{env, ffi::OsStr, path::Path};
+use std::{
+	ffi::OsStr,
+	path::{Path, PathBuf},
+};
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt as _};
 
 use strum::IntoStaticStr;
 
-use crate::{Backend, PreparedSandbox, SandboxError, SandboxOperation, runner::PreparedResource};
+#[cfg(unix)]
+use crate::SandboxOperation;
+use crate::{
+	Backend, PreparedSandbox, SandboxError, paths::create_artifact, runner::PreparedResource,
+};
 
 #[derive(Clone, Copy, Debug, Eq, IntoStaticStr, PartialEq)]
 enum MaskKind {
@@ -22,29 +29,27 @@ impl MaskKind {
 
 /// Replaces mask placeholders with empty artifacts owned by the prepared
 /// sandbox. Dropping the prepared value closes and removes every mask.
+///
+/// The masks lie where no sandboxed process can write: content planted in one
+/// would show up at the denied path in every later launch.
 pub fn prepare(mut prepared: PreparedSandbox) -> Result<PreparedSandbox, SandboxError> {
+	let writable = writable_sources(&prepared);
 	if has_placeholder(&prepared, MaskKind::File) {
-		let file = tempfile::Builder::new()
-			.prefix("omp-sandbox-bwrap-mask-")
-			.tempfile()
-			.map_err(|source| SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: env::temp_dir(),
-				source,
-			})?;
+		let file = create_artifact(Backend::Bubblewrap, &writable, |root| {
+			tempfile::Builder::new()
+				.prefix("omp-sandbox-bwrap-mask-")
+				.tempfile_in(root)
+		})?;
 		set_file_mode(file.path())?;
 		replace_placeholder(&mut prepared, MaskKind::File, file.path())?;
 		prepared.push_resource(PreparedResource::File(Some(file)));
 	}
 	if has_placeholder(&prepared, MaskKind::Directory) {
-		let directory = tempfile::Builder::new()
-			.prefix("omp-sandbox-bwrap-mask-")
-			.tempdir()
-			.map_err(|source| SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: env::temp_dir(),
-				source,
-			})?;
+		let directory = create_artifact(Backend::Bubblewrap, &writable, |root| {
+			tempfile::Builder::new()
+				.prefix("omp-sandbox-bwrap-mask-")
+				.tempdir_in(root)
+		})?;
 		set_directory_mode(directory.path())?;
 		replace_placeholder(&mut prepared, MaskKind::Directory, directory.path())?;
 		prepared.push_resource(PreparedResource::Directory(Some(directory)));
@@ -82,11 +87,25 @@ fn replace_placeholder(
 }
 
 fn mount_sources(prepared: &PreparedSandbox) -> impl Iterator<Item = &OsStr> {
+	bind_sources(prepared, "--ro-bind")
+}
+
+/// Host paths the sandbox can write.
+fn writable_sources(prepared: &PreparedSandbox) -> Vec<PathBuf> {
+	bind_sources(prepared, "--bind")
+		.map(PathBuf::from)
+		.collect()
+}
+
+fn bind_sources<'a>(
+	prepared: &'a PreparedSandbox,
+	option: &'static str,
+) -> impl Iterator<Item = &'a OsStr> {
 	prepared
 		.args
 		.windows(2)
 		.take_while(|window| window[0] != "--")
-		.filter(|window| window[0] == "--ro-bind")
+		.filter(move |window| window[0] == option)
 		.map(|window| window[1].as_os_str())
 }
 

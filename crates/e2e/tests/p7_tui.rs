@@ -779,6 +779,9 @@ impl PtyChild {
 			.env("OMP_TTY", &device)
 			.env("OMP_TUI_CHARSET", CHARSET_ENV)
 			.env("OMP_TUI_DEBUG", debug)
+			// The proof reads `/proc/<pid>/exe` of the project daemon, which a
+			// protected omp process refuses. The daemon gets this from the chat.
+			.env("OMP_ALLOW_DEBUGGER", "1")
 			.env("NO_COLOR", "1")
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())

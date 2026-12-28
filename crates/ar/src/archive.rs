@@ -12,7 +12,10 @@ use std::{
 
 use cap_std::fs::Dir;
 use flate2::read::MultiGzDecoder;
-use omp_core::Str;
+use omp_core::{
+	Str,
+	process_files::{ProcessFileRefused, is_process_file},
+};
 use strum::{EnumString, IntoStaticStr};
 
 use crate::{
@@ -849,7 +852,7 @@ impl Archive<BufReader<File>> {
 	/// Opens and indexes an archive with explicit resource ceilings.
 	pub fn open_with_limits(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
 		let path = path.as_ref();
-		let mut source = BufReader::new(File::open(path)?);
+		let mut source = BufReader::new(open_source(path)?);
 		let format = match Format::from_path(path) {
 			Some(format) => format,
 			None => sniff_source(&mut source)?,
@@ -871,7 +874,23 @@ impl Archive<BufReader<File>> {
 		limits: Limits,
 	) -> Result<Self> {
 		let path = path.as_ref();
-		let source = BufReader::new(File::open(path)?);
+		Self::from_file_with_format_and_limits(open_source(path)?, path, format, limits)
+	}
+
+	/// Indexes a file the caller has opened, as an explicit archive format with
+	/// explicit limits.
+	///
+	/// `path` is not opened. It names what the archive leaves unnamed: a lone
+	/// compressed member, and the tree beside an ASAR archive that holds its
+	/// unpacked members.
+	pub fn from_file_with_format_and_limits(
+		file: File,
+		path: impl AsRef<Path>,
+		format: Format,
+		limits: Limits,
+	) -> Result<Self> {
+		let path = path.as_ref();
+		let source = BufReader::new(file);
 		let mut archive = Self::index_source(source, format, limits, member_stem(path))?;
 		archive.set_filesystem_path(path);
 		Ok(archive)
@@ -1098,6 +1117,23 @@ fn index_decoded_stream(bytes: &[u8], stem: Option<Str>, limits: Limits) -> Resu
 			stored_size: bytes.len() as u64,
 		},
 	}])
+}
+
+/// Opens the archive at `path` unless a process's own file is there. The
+/// descriptor is judged, because a path can change after its caller checked it.
+fn open_source(path: &Path) -> io::Result<File> {
+	let file = File::open(path)?;
+	refuse_process_file(&file, path)?;
+	Ok(file)
+}
+
+/// Refuses an open `file` that procfs keeps for a process; `path` names it in
+/// the error.
+pub(crate) fn refuse_process_file(file: &File, path: &Path) -> io::Result<()> {
+	if is_process_file(file) {
+		return Err(ProcessFileRefused { path: path.to_path_buf() }.into());
+	}
+	Ok(())
 }
 
 /// Derives the single-member name for a compressed file: its filename minus

@@ -22,9 +22,9 @@ use spa::{
 	pod::serialize::PodSerializer,
 	utils,
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, time::error::Elapsed};
 
-use super::portal::{read_token, store_token};
+use super::portal::{self, read_token, store_token};
 use crate::error::{CoreResult, DesktopError, ErrorCode};
 
 const SCREENCAST_TOKEN: &str = "screencast-token";
@@ -35,6 +35,8 @@ const SCREENCAST_TOKEN: &str = "screencast-token";
 enum WaylandCaptureError {
 	#[error("ScreenCast portal")]
 	Portal(#[source] ashpd::Error),
+	#[error("the ScreenCast portal did not open a session in time")]
+	Unanswered(#[source] Elapsed),
 	#[error("ScreenCast CreateSession")]
 	CreateSession(#[source] ashpd::Error),
 	#[error("ScreenCast SelectSources")]
@@ -86,13 +88,18 @@ enum WaylandCaptureError {
 }
 
 async fn open_screencast() -> Result<(u32, OwnedFd), WaylandCaptureError> {
-	let portal = Screencast::new()
-		.await
-		.map_err(WaylandCaptureError::Portal)?;
-	let session = portal
-		.create_session()
-		.await
-		.map_err(WaylandCaptureError::CreateSession)?;
+	let (portal, session) = portal::identified(async {
+		let portal = Screencast::new()
+			.await
+			.map_err(WaylandCaptureError::Portal)?;
+		let session = portal
+			.create_session()
+			.await
+			.map_err(WaylandCaptureError::CreateSession)?;
+		Ok::<_, WaylandCaptureError>((portal, session))
+	})
+	.await
+	.map_err(WaylandCaptureError::Unanswered)??;
 	let restore_token = read_token(SCREENCAST_TOKEN);
 	portal
 		.select_sources(

@@ -54,6 +54,8 @@ mod ls;
 mod md5sum;
 mod mkdir;
 mod mktemp;
+#[cfg(all(test, unix))]
+mod mutation_race_tests;
 mod mv;
 #[cfg(unix)]
 mod nl;

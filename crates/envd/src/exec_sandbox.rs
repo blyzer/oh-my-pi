@@ -33,6 +33,7 @@ use crate::{
 		EnvironmentInheritance, ExecSandboxMode, NetworkConfinement, ReadMode, SandboxSettings,
 		UnscopedWrites, is_credential_store_path,
 	},
+	path_deny::{lies_within, on_disk},
 	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy},
 };
 
@@ -1009,7 +1010,12 @@ impl FilePolicy {
 		let mut denied_entry = None::<PathBuf>;
 		let resolved = resolve_physical_path(&physical, |entry, is_link| {
 			followed_link |= is_link;
-			if denied_entry.is_none() && self.read_denied_under(entry) {
+			// The end of the walk is judged on disk below, and with it every
+			// directory above it. Only a link leads elsewhere.
+			if denied_entry.is_none()
+				&& (self.read_denied_under(entry)
+					|| (is_link && self.read_denied_under(&on_disk(entry))))
+			{
 				denied_entry = Some(entry.to_path_buf());
 			}
 		})
@@ -1033,7 +1039,7 @@ impl FilePolicy {
 		if resolved == Path::new("/dev/null") {
 			return Ok(resolved);
 		}
-		if self.read_denied_under(&resolved) {
+		if self.read_denied_under(&resolved) || self.read_denied_under(&on_disk(&resolved)) {
 			return Err(Self::denied(&resolved, PathAccess::Read));
 		}
 		if let Some(entry) = denied_entry {
@@ -1046,7 +1052,16 @@ impl FilePolicy {
 	}
 
 	fn read_denied_under(&self, path: &Path) -> bool {
-		self.read_denied.iter().any(|root| path.starts_with(root))
+		self.read_denied.iter().any(|root| lies_within(path, root))
+	}
+
+	/// Whether a write to `path` changes a denied location or replaces a
+	/// directory above one.
+	fn write_denied_at(&self, path: &Path) -> bool {
+		self
+			.write_denied
+			.iter()
+			.any(|root| lies_within(path, root) || lies_within(root, path))
 	}
 
 	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
@@ -1080,11 +1095,7 @@ impl FilePolicy {
 			return Ok((resolved, followed_link));
 		}
 		let allowed = self.writable.iter().any(|root| resolved.starts_with(root));
-		let denied = self
-			.write_denied
-			.iter()
-			.any(|root| resolved.starts_with(root) || root.starts_with(&resolved));
-		if allowed && !denied {
+		if allowed && !self.write_denied_at(&resolved) && !self.write_denied_at(&on_disk(&resolved)) {
 			Ok((resolved, followed_link))
 		} else {
 			Err(Self::denied(&resolved, PathAccess::Write))
@@ -1729,11 +1740,10 @@ fn record_read_deny(
 		normalize_absolute(&absolute)
 			.map_err(|source| SandboxError::Canonicalize { path: absolute.clone(), source })?,
 	);
-	push_unique(
-		read_denied,
-		resolve_write_path(&absolute)
-			.map_err(|source| SandboxError::Canonicalize { path: absolute, source })?,
-	);
+	let resolved = resolve_write_path(&absolute)
+		.map_err(|source| SandboxError::Canonicalize { path: absolute, source })?;
+	push_unique(read_denied, on_disk(&resolved).into_owned());
+	push_unique(read_denied, resolved);
 	Ok(())
 }
 
@@ -1757,6 +1767,7 @@ fn amendment_reaches_owner_protected(
 				found.push(literal);
 			}
 			if let Ok(resolved) = resolve_write_path(&absolute) {
+				found.push(on_disk(&resolved).into_owned());
 				found.push(resolved);
 			}
 		}
@@ -1778,7 +1789,9 @@ fn amendment_reaches_owner_protected(
 	protected
 		.flat_map(|location| spellings(location))
 		.any(|location| {
-			location.starts_with(scope) || named.iter().any(|named| named.starts_with(&location))
+			lies_within(&location, scope)
+				|| lies_within(&location, &on_disk(scope))
+				|| named.iter().any(|named| lies_within(named, &location))
 		})
 }
 
@@ -1803,6 +1816,7 @@ fn record_write_deny(
 		spec.deny_write(&logical)?;
 	}
 	push_unique(denied, logical);
+	push_unique(denied, on_disk(&resolved).into_owned());
 	push_unique(denied, resolved);
 	Ok(())
 }
@@ -3676,6 +3690,68 @@ mod tests {
 				.open(&workspace.path().join("fresh"), create_new)
 				.is_ok()
 		);
+	}
+
+	/// A name for the same file that the volume accepts but that differs in
+	/// bytes must not get past a write denial, whether the file exists or not.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_carve_out_is_protected_under_every_name_the_volume_accepts() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		fs::create_dir_all(workspace.path().join(".git/hooks")).expect("carve-out");
+		let policy =
+			policy_parts(&workspace_settings(), workspace.path(), WriteMode::Scoped, None, None)
+				.expect("policy")
+				.file_policy;
+		assert!(
+			fs::metadata(workspace.path().join(".GIT/hooks")).is_ok(),
+			"control: this test needs a volume that ignores case"
+		);
+		for name in [".git", ".GIT", ".GIT/hooks/pre-commit", ".Git/HOOKS/pre-commit", ".OMP/new"] {
+			let target = workspace.path().join(name);
+			assert!(policy.check_write(&target).is_err(), "{name} is writable");
+		}
+		for name in [".gitignore", "GIT/config", "src/.GIT"] {
+			let target = workspace.path().join(name);
+			assert!(policy.check_write(&target).is_ok(), "{name} is refused");
+		}
+	}
+
+	/// See `a_carve_out_is_protected_under_every_name_the_volume_accepts`.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn read_deny_holds_under_every_name_the_volume_accepts() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let outside = tempfile::tempdir().expect("outside");
+		let outside = fs::canonicalize(outside.path()).expect("canonical directory");
+		let secret = outside.join("caf\u{e9}");
+		fs::create_dir(&secret).expect("secret root");
+		fs::write(secret.join("key"), "private").expect("secret file");
+		fs::write(outside.join("public"), "public").expect("public file");
+		std::os::unix::fs::symlink(outside.join("public"), secret.join("exit")).expect("link");
+		let settings = SandboxSettings {
+			read_deny: [secret.clone(), outside.join("later")]
+				.iter()
+				.map(|path| Str::from(path.to_string_lossy().as_ref()))
+				.collect(),
+			..workspace_settings()
+		};
+		let policy = policy_parts(&settings, workspace.path(), WriteMode::Scoped, None, None)
+			.expect("policy")
+			.file_policy;
+		let data_volume = Path::new("/System/Volumes/Data")
+			.join(outside.strip_prefix("/").expect("an absolute path"));
+		// Created after the policy, under another name than the denied one.
+		fs::create_dir(outside.join("LATER")).expect("later root");
+		fs::write(outside.join("LATER/key"), "private").expect("later file");
+		for root in [&outside, &data_volume] {
+			for name in ["caf\u{e9}/key", "CAFE\u{301}/KEY", "cafe\u{301}/exit", "Later/key"] {
+				let target = root.join(name);
+				assert!(fs::read(&target).is_ok(), "control: {} opens", target.display());
+				assert!(policy.open(&target, READ).is_err(), "{} is readable", target.display());
+			}
+			assert!(policy.open(&root.join("PUBLIC"), READ).is_ok());
+		}
 	}
 
 	#[test]

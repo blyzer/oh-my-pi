@@ -285,7 +285,8 @@ impl DirFd {
 	/// returned descriptor keeps the flag.
 	pub(crate) fn open_read_nonblocking_at(&self, name: &OsStr) -> io::Result<std::fs::File> {
 		validate_name(name)?;
-		let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+		let flags =
+			OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
 		let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io::Error::from)?;
 		Ok(std::fs::File::from(fd))
 	}
@@ -293,9 +294,53 @@ impl DirFd {
 	/// Renames a child of this directory to another name in it, replacing any
 	/// existing file there.
 	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+		self.rename_into(from, self, to)
+	}
+
+	/// Renames the child `from` to `to` in `to_dir`, replacing any existing file
+	/// there. Neither name is followed when it is a link.
+	pub(crate) fn rename_into(&self, from: &OsStr, to_dir: &Self, to: &OsStr) -> io::Result<()> {
 		validate_name(from)?;
 		validate_name(to)?;
-		rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(io::Error::from)
+		rustix::fs::renameat(&self.fd, from, &to_dir.fd, to).map_err(io::Error::from)
+	}
+
+	/// Creates the FIFO `name` with `mode` (before the umask). An existing entry
+	/// of that name fails with `EEXIST`.
+	pub(crate) fn mkfifo_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		validate_name(name)?;
+		let name = os_str_to_cstring(name)?;
+		// SAFETY: the descriptor is valid and `name` is a NUL-terminated string
+		// that outlives the call.
+		let result =
+			unsafe { libc::mkfifoat(self.fd.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
+		if result == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// Sets the access and modification times of the child `name`, of a link
+	/// itself and not of its target. A regular file is opened for writing where
+	/// that is allowed, so that Linux reports `IN_CLOSE_WRITE` to watchers.
+	pub(crate) fn set_times_at(
+		&self,
+		name: &OsStr,
+		times: &rustix::fs::Timestamps,
+	) -> io::Result<()> {
+		let stat = self.stat_at(name, SymlinkBehavior::NoFollow)?;
+		if u32::from(stat.st_mode) & u32::from(libc::S_IFMT) == u32::from(libc::S_IFREG) {
+			let flags =
+				OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
+			if let Ok(file) = rustix::fs::openat(&self.fd, name, flags, Mode::empty())
+				&& rustix::fs::futimens(&file, times).is_ok()
+			{
+				return Ok(());
+			}
+		}
+		rustix::fs::utimensat(&self.fd, name, times, AtFlags::SYMLINK_NOFOLLOW)
+			.map_err(io::Error::from)
 	}
 }
 

@@ -657,6 +657,33 @@ a script that rewrites them.
   or skill body authored here: none of them may demonstrate or imply a
   script-patch recipe.
 
+### Lessons learned
+Mistakes made in this repo that no rule above covers. Read this first. When you
+find a new one, report it to whoever started you; the owner's session saves it
+and adds it here if it applies to every agent.
+- Give a subagent its whole brief in its own task step, or in a file that the
+  step names: the shared `context` of a `task` call may not reach it. Tell it
+  to read this section and to report new lessons.
+- Tool calls sent together run at the same time. Verify a commit, push or edit
+  in a later call, never beside it.
+- Use absolute paths in a worktree: a relative path edits the main checkout.
+  After an agent reports, run `git status --short` in both.
+- Add a new test beside the old ones. Before you accept a diff, list the test
+  functions and assertions it removes.
+- After you replace a ledger row, look in the removed text for open items that
+  the new text lost.
+- Read every council or review report in full before you record a vote or a
+  verdict, and record splits, abstentions and what only the owner can decide.
+- Before you restart a remote run, stop the old one and confirm that no
+  `bb remote` process is left. Give each run its own log file.
+- A pass on macOS says nothing about code behind `cfg(target_os = "linux")`,
+  clippy included: run `just remote remote-heavy` on the final tree.
+- A live test that skips also passes. Run it where a skip fails
+  (`OMP_REQUIRE_LIVE_BUBBLEWRAP=1`), or find its name and duration in the log.
+- Before you call a failure old, test the commit from before your own recent
+  work, not only `origin/omp2`.
+- Do not call a platform unaffected without a probe on it.
+
 ### Docs Ledgers (CRITICAL)
 A change that moves how far something is built moves the ledgers that say so,
 in the same pull request. The first row is enforced by `just check-adr-bookkeeping`

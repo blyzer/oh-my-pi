@@ -73,7 +73,7 @@ mod remote;
 #[cfg(target_os = "macos")]
 mod wk;
 
-use std::{env, path::PathBuf};
+use std::{env, ffi::OsString, path::PathBuf};
 
 use flume::Receiver;
 use omp_core::{IntoStr, Str};
@@ -343,6 +343,13 @@ impl WebViewBuilder {
 			.page
 			.arguments
 			.extend(arguments.into_iter().map(|argument| argument.to_str()));
+		self
+	}
+
+	/// Keep the named environment variables out of an owned remote browser
+	/// process, which otherwise inherits the host's whole environment.
+	pub fn withhold_env(mut self, names: impl IntoIterator<Item = OsString>) -> Self {
+		self.page.withheld_env.extend(names);
 		self
 	}
 

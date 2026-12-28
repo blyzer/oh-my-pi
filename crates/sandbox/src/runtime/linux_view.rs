@@ -11,7 +11,7 @@ use tempfile::Builder;
 use crate::{
 	Backend, SandboxError, SandboxOperation, SandboxSpec,
 	backends::gvisor_oci::OciMount,
-	paths::{path_under_any, temp_roots},
+	paths::{create_artifact, path_under_any, temp_roots},
 	runtime::gvisor::{GvisorPrepared, GvisorResource},
 };
 
@@ -51,14 +51,11 @@ pub(crate) fn prepare(
 		mounts.extend(view.mounts.iter().map(oci_mount));
 		PathBuf::from("/")
 	} else {
-		let root = Builder::new()
-			.prefix("omp-sandbox-gvisor-root-")
-			.tempdir()
-			.map_err(|source| SandboxError::BackendIo {
-				backend: Backend::Gvisor,
-				operation: SandboxOperation::Prepare,
-				source,
-			})?;
+		let root = create_artifact(Backend::Gvisor, &spec.writable, |root| {
+			Builder::new()
+				.prefix("omp-sandbox-gvisor-root-")
+				.tempdir_in(root)
+		})?;
 		let root_path = root.path().to_path_buf();
 		let runtime_mounts = with_runtime_closure(view.mounts, program);
 		for mount in &runtime_mounts {
@@ -70,14 +67,12 @@ pub(crate) fn prepare(
 	};
 
 	if !view.read_deny.is_empty() {
-		let scratch = Builder::new()
-			.prefix("omp-sandbox-gvisor-deny-")
-			.tempdir()
-			.map_err(|source| SandboxError::BackendIo {
-				backend: Backend::Gvisor,
-				operation: SandboxOperation::Prepare,
-				source,
-			})?;
+		// Content planted in a mask would show up at the denied path.
+		let scratch = create_artifact(Backend::Gvisor, &spec.writable, |root| {
+			Builder::new()
+				.prefix("omp-sandbox-gvisor-deny-")
+				.tempdir_in(root)
+		})?;
 		for (index, denied) in view.read_deny.iter().enumerate() {
 			let Ok(metadata) = fs::symlink_metadata(denied) else {
 				continue;
@@ -273,7 +268,11 @@ mod tests {
 	use tempfile::tempdir;
 
 	use super::{MountMode, build_view, prepare};
-	use crate::{SandboxSpec, WriteMode, runtime::gvisor::GvisorPrepared};
+	use crate::{
+		SandboxSpec, WriteMode,
+		paths::{path_under_any, temp_roots},
+		runtime::gvisor::GvisorPrepared,
+	};
 
 	#[test]
 	fn writable_mount_overrides_duplicate_readonly_mount() {
@@ -308,6 +307,28 @@ mod tests {
 			.find(|mount| mount.source == denied)
 			.expect("denied mount");
 		assert_eq!(mount.mode, MountMode::ReadOnly);
+	}
+
+	#[test]
+	fn root_and_masks_lie_outside_every_writable_directory() {
+		let directory = tempdir().expect("scope");
+		let denied = directory.path().join("secret");
+		fs::write(&denied, b"secret").expect("denied file");
+		let mut spec = SandboxSpec::new("/bin/echo");
+		spec.allow_read(directory.path()).expect("read scope");
+		spec.deny_read(&denied).expect("read deny");
+		let denied = fs::canonicalize(denied).expect("canonical denied");
+		let mut state = GvisorPrepared::default();
+		let filesystem =
+			prepare(&spec, std::path::Path::new("/bin/echo"), &mut state).expect("filesystem view");
+		let mask = filesystem
+			.mounts
+			.iter()
+			.find(|mount| mount.destination == denied.to_string_lossy())
+			.expect("deny mask");
+		for artifact in [filesystem.rootfs.as_path(), std::path::Path::new(&mask.source)] {
+			assert!(!path_under_any(artifact, &temp_roots()), "{}", artifact.display());
+		}
 	}
 
 	#[test]

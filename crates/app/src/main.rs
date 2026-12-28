@@ -4,13 +4,15 @@
 
 use std::{env, panic, process::ExitCode};
 
+use omp_core::self_protect::{self, Inspection, ProtectError};
+use tokio::runtime;
 #[cfg(windows)]
 use windows_sys::Win32::System::Console;
 
 fn process_bootstrap() {
 	omp_http::install_tls_provider();
-	// Safety: this runs as the first statement in `main`, before OMP starts any
-	// daemon, worker, or application thread that could concurrently read env.
+	// Safety: `main` calls this before it builds the runtime, so no other thread
+	// can concurrently read env.
 	unsafe {
 		env::remove_var("MallocStackLogging");
 		env::remove_var("MallocStackLoggingNoCompact");
@@ -57,11 +59,41 @@ fn install_panic_hook() {
 	}));
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Whether the user's other processes may inspect the role this process has.
+///
+/// The sandbox helper and the detached shell run the user's program with the
+/// environment they were given, so there is nothing to hide from it. The
+/// project daemon identifies a detached run by its `/proc/<pid>/exe` and stops
+/// one that it cannot identify.
+fn inspection() -> Inspection {
+	let runs_user_program = env::args_os().nth(1).is_some_and(|arg| {
+		arg == omp_sandbox::HIDDEN_CHILD_ARG || arg == omp_envd::shell_child::SHELL_CHILD_ARG
+	});
+	if runs_user_program {
+		Inspection::Allowed
+	} else {
+		Inspection::Refused
+	}
+}
+
+fn main() -> ExitCode {
+	// `#[tokio::main]` would start the runtime's threads before this statement.
+	// SAFETY: nothing has started a thread or read the environment yet.
+	let protection = unsafe { self_protect::protect_process(inspection()) };
 	process_bootstrap();
+	runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.expect("Failed building the Runtime")
+		.block_on(run(protection))
+}
+
+async fn run(protection: Result<(), ProtectError>) -> ExitCode {
 	omp_observability::logging::init();
 	install_panic_hook();
+	if let Err(error) = protection {
+		tracing::warn!(target: "omp", ?error, "other processes may read omp's startup environment");
+	}
 	if env::args_os()
 		.nth(1)
 		.is_some_and(|arg| arg == omp_sandbox::HIDDEN_CHILD_ARG)

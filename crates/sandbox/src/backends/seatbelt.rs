@@ -21,11 +21,17 @@ use crate::{
 const LAUNCHER: &str = "/usr/bin/sandbox-exec";
 pub const EPHEMERAL_ROOT_PLACEHOLDER: &str = "<omp-sandbox-ephemeral-root>";
 
+// `(deny default)` leaves `process-info*` open, so it is denied by name. That
+// also refuses `sysctl` `KERN_PROCARGS2`, which returns the startup environment
+// of any process of the user: the kernel checks it as `process-info-pidinfo`,
+// and no `sysctl-read` rule reaches it. Listing process ids stays allowed.
 const SEATBELT_BASE_POLICY: &str = r#"(version 1)
 (deny default)
 (allow process-exec*)
 (allow process-fork)
 (allow signal (target same-sandbox))
+(deny process-info*)
+(allow process-info-listpids)
 (allow process-info* (target same-sandbox))
 (allow sysctl-read
 	(sysctl-name "hw.activecpu")

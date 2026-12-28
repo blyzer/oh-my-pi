@@ -334,15 +334,12 @@ pub fn open_archive_path(
 	let format = archive_format_from_path(path).ok_or_else(|| ArchiveError::UnsupportedFormat {
 		path: path.to_string_lossy().into_owned(),
 	})?;
-	refuse_process_path(path)?;
-	let archive =
-		Archive::open_with_format_and_limits(path, format, archive_limits()).map_err(|error| {
-			match error {
-				ArError::Io(source) => {
-					ArchiveError::Io { action: "open", path: path.to_path_buf(), source }
-				},
-				other => archive_error(other, format),
-			}
+	let failed = |source| ArchiveError::Io { action: "open", path: path.to_path_buf(), source };
+	let file = omp_walker::open_file(path).map_err(failed)?;
+	let archive = Archive::from_file_with_format_and_limits(file, path, format, archive_limits())
+		.map_err(|error| match error {
+			ArError::Io(source) => failed(source),
+			other => archive_error(other, format),
 		})?;
 	let unpacked_root = (format == ArchiveFormat::Asar).then(|| {
 		let mut root = path.as_os_str().to_owned();

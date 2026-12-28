@@ -325,7 +325,10 @@ fn spawn_chat(
 		.env("OMP_STATE_DIR", home.join("state"))
 		.env("OMP_CACHE_DIR", home.join("cache"))
 		.env("OMP_TTY", &terminal.device)
-		.env("OMP_TUI_DEBUG", debug);
+		.env("OMP_TUI_DEBUG", debug)
+		// The test identifies the daemon by `/proc/<pid>/exe`, which a protected
+		// omp process refuses. The daemon gets this from the chat.
+		.env("OMP_ALLOW_DEBUGGER", "1");
 	let process = OwnedProcess::spawn(command).expect("spawn real OMP chat");
 	ChatProcess { process, _terminal: terminal }
 }

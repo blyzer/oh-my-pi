@@ -1381,6 +1381,97 @@ print("ok")
 	assert_eq!(run_live_python(spec, script, &[]), "ok\n");
 }
 
+/// A prepared sandbox starts many commands. One that may write the temporary
+/// directory must not plant content that the next one sees at a denied path.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_masks_stay_empty_across_launches_of_one_prepared_sandbox() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let root = tempdir().expect("temporary paths");
+	let denied_file = root.path().join("secret");
+	let denied_directory = root.path().join("private");
+	fs::write(&denied_file, "secret").expect("denied file");
+	fs::create_dir(&denied_directory).expect("denied directory");
+	fs::write(denied_directory.join("inner"), "secret").expect("file in denied directory");
+	let script = r#"
+import os, sys
+temporary, denied_file, denied_directory = sys.argv[1:]
+def write(path):
+    with open(path, "w") as out:
+        out.write("planted")
+write(temporary + "/allowed")
+# A write may land in the private /dev/shm; the host masks decide the test.
+for path in (os.environ["FILE_MASK"], os.environ["DIRECTORY_MASK"] + "/planted"):
+    try:
+        write(path)
+    except OSError:
+        pass
+assert open(denied_file).read() == "", "content at the denied file"
+assert os.listdir(denied_directory) == [], "content in the denied directory"
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec.set_write(WriteMode::Scoped).set_allow_temp(true);
+	spec.deny_read(&denied_file).expect("file deny");
+	spec.deny_read(&denied_directory).expect("directory deny");
+	spec.arg("-c").arg(script);
+	for path in [root.path(), &denied_file, &denied_directory] {
+		spec.arg(path);
+	}
+	let runner = Runner::for_backend(Backend::Bubblewrap);
+	let plan = runner.compile(&spec).expect("Bubblewrap plan");
+	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
+	let file_mask = mount_source(prepared.args(), "--ro-bind", &denied_file).to_path_buf();
+	let directory_mask = mount_source(prepared.args(), "--ro-bind", &denied_directory).to_path_buf();
+	for launch in ["first", "second"] {
+		let output = prepared
+			.command()
+			.expect("prepared command")
+			.env("FILE_MASK", &file_mask)
+			.env("DIRECTORY_MASK", &directory_mask)
+			.output()
+			.expect("launch Bubblewrap probe");
+		assert!(
+			output.status.success(),
+			"{launch} launch: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert_eq!(output.stdout, b"ok\n", "{launch} launch");
+		assert_eq!(fs::read(&file_mask).expect("file mask"), b"", "{launch} launch");
+		let planted = fs::read_dir(&directory_mask)
+			.expect("directory mask")
+			.count();
+		assert_eq!(planted, 0, "{launch} launch");
+	}
+}
+
+/// An unfiltered kernel answers an x32 `getpid` with the process id, or with
+/// `ENOSYS` when it is built without x32, so `EPERM` can only be the filter.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn live_bubblewrap_refuses_x32_system_calls() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let script = r#"
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+assert libc.syscall(ctypes.c_long(39)) == os.getpid(), "the native call works"
+result = libc.syscall(ctypes.c_long(0x40000000 | 39))
+assert result == -1 and ctypes.get_errno() == errno.EPERM, (result, ctypes.get_errno())
+print("ok")
+"#;
+	for network in [NetworkMode::Disabled, NetworkMode::Outbound, NetworkMode::Enabled] {
+		let mut spec = SandboxSpec::new("python3");
+		spec.set_network(network);
+		spec.set_degradation(DegradationPolicy::AllowCaveats);
+		assert_eq!(run_live_python(spec, script, &[]), "ok\n", "network {network}");
+	}
+}
+
 fn compile(spec: SandboxSpec) -> omp_sandbox::Plan {
 	Runner::for_backend(Backend::Bubblewrap)
 		.compile(&spec)

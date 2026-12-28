@@ -2,8 +2,6 @@
 //!
 //! Ported from uutils coreutils 0.8.0.
 
-#[cfg(any(unix, target_os = "redox"))]
-use std::os::unix::fs::symlink;
 #[cfg(windows)]
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::{
@@ -29,6 +27,7 @@ use crate::{
 			MissingHandling, ResolveMode, canonicalize, make_path_relative_to,
 			paths_refer_to_same_file,
 		},
+		place::Place,
 		quote::Quotable,
 	},
 };
@@ -380,18 +379,18 @@ fn link_files_in_dir(
 	let mut all_successful = true;
 	for srcpath in files {
 		let targetpath = if settings.no_dereference && target_dir_fs.is_symlink() {
-			host.ensure_writable(target_dir)?;
+			let place = Place::reach(host, target_dir)?;
 			let remove_target = |host: &mut Host| {
 				// In that case, we don't want to do link resolution.
 				if target_dir_fs.is_file()
-					&& let Err(e) = fs::remove_file(&target_dir_fs)
+					&& let Err(e) = place.remove_file()
 				{
 					show_error(host, format_args!("Could not update {}: {e}", target_dir.quote()));
 				}
 				#[cfg(windows)]
 				if target_dir_fs.is_dir() {
 					// On Windows a directory symlink can be considered a directory.
-					if let Err(e) = fs::remove_dir(&target_dir_fs) {
+					if let Err(e) = place.remove_dir() {
 						show_error(host, format_args!("Could not update {}: {e}", target_dir.quote()));
 					}
 				}
@@ -476,7 +475,19 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 	// Resolve both filesystem operands, but never resolve `source`: it is the
 	// text stored inside a symbolic link.
 	let src_fs = host.resolve(src);
-	let dst_fs = host.ensure_writable(dst)?;
+	let dst_fs = host.resolve(dst);
+	let kind = if settings.symbolic {
+		"symbolic"
+	} else {
+		"hard"
+	};
+	let dst_place = Place::reach(host, dst).map_err(|e| {
+		LnError::Message(fault_in(
+			format!("failed to create {kind} link {}", dst.quote()),
+			strip_errno(&e),
+		))
+	})?;
+	let mut backup_place = None;
 
 	if dst_fs.is_symlink() || dst_fs.exists() {
 		// Probe numbered backups from the resolved destination.
@@ -488,9 +499,11 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 			}
 		}
 		if let Some(p) = &backup_path {
-			host.ensure_writable(p)?;
-			fs::rename(&dst_fs, p)
+			let place = Place::reach(host, p)?;
+			dst_place
+				.rename_to(&place)
 				.map_err(|e| LnError::Message(fault_in(format!("cannot backup {}", dst.quote()), e)))?;
+			backup_place = Some(place);
 		}
 		match settings.overwrite {
 			OverwriteMode::NoClobber => {},
@@ -499,7 +512,7 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 					return Err(LnError::SomeLinksFailed.into());
 				}
 
-				let _ = fs::remove_file(&dst_fs);
+				let _ = dst_place.remove_file();
 				// In case of error, don't do anything
 			},
 			OverwriteMode::Force => {
@@ -517,14 +530,14 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 						return Err(LnError::SameFile(src.to_owned(), dst.to_owned()).into());
 					}
 				}
-				let _ = fs::remove_file(&dst_fs);
+				let _ = dst_place.remove_file();
 				// In case of error, don't do anything
 			},
 		}
 	}
 
 	let res: LnResult<()> = if settings.symbolic {
-		make_symlink(host, &source, &dst_fs).map_err(|e| {
+		make_symlink(host, &source, &dst_place).map_err(|e| {
 			LnError::Message(fault_in(
 				format!("failed to create symbolic link {}", dst.quote()),
 				strip_errno(&e),
@@ -540,7 +553,7 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 		} else {
 			source_fs
 		};
-		match fs::hard_link(&p, &dst_fs) {
+		match hard_link(host, &p, &dst_place) {
 			Ok(()) => Ok(()),
 			Err(_) if p.is_dir() => {
 				Err(LnError::FailedToCreateHardLinkDir(source.to_path_buf()).into())
@@ -553,8 +566,9 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 	};
 
 	if let Err(e) = res {
-		if let Some(p) = &backup_path {
-			fs::rename(p, &dst_fs)
+		if let Some(place) = &backup_place {
+			place
+				.rename_to(&dst_place)
 				.map_err(|e| LnError::Message(fault_in(format!("cannot backup {}", dst.quote()), e)))?;
 		}
 		return Err(e);
@@ -587,30 +601,34 @@ fn strip_errno(error: &io::Error) -> String {
 		.to_string()
 }
 
+/// Makes `dst` a hard link to the file at `src`.
+///
+/// The new name reaches the source's contents, so a policy must admit the
+/// source for reading and writing too: otherwise a link in a writable directory
+/// would open a file outside it.
+fn hard_link(host: &Host, src: &Path, dst: &Place) -> io::Result<()> {
+	if let Some(policy) = host.path_policy() {
+		policy.check_read(src).map_err(io::Error::other)?;
+	}
+	Place::reach(host, src)?.hard_link_to(dst)
+}
+
 #[cfg(any(unix, target_os = "redox"))]
-fn make_symlink<P1: AsRef<Path>, P2: AsRef<Path>>(
-	_host: &Host,
-	src: P1,
-	dst: P2,
-) -> io::Result<()> {
-	symlink(src, dst)
+fn make_symlink(_host: &Host, src: &Path, dst: &Place) -> io::Result<()> {
+	dst.symlink(src)
 }
 
 #[cfg(windows)]
-fn make_symlink<P1: AsRef<Path>, P2: AsRef<Path>>(host: &Host, src: P1, dst: P2) -> io::Result<()> {
-	if host.resolve(src.as_ref()).is_dir() {
-		symlink_dir(src, dst)
+fn make_symlink(host: &Host, src: &Path, dst: &Place) -> io::Result<()> {
+	if host.resolve(src).is_dir() {
+		symlink_dir(src, dst.path())
 	} else {
-		symlink_file(src, dst)
+		symlink_file(src, dst.path())
 	}
 }
 
 #[cfg(target_os = "wasi")]
-fn make_symlink<P1: AsRef<Path>, P2: AsRef<Path>>(
-	_host: &Host,
-	_src: P1,
-	_dst: P2,
-) -> io::Result<()> {
+fn make_symlink(_host: &Host, _src: &Path, _dst: &Place) -> io::Result<()> {
 	Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks not supported on this platform"))
 }
 

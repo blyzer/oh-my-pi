@@ -7,8 +7,11 @@
 
 use std::{
 	collections::HashMap,
-	io::Read as _,
-	path::PathBuf,
+	env,
+	ffi::OsString,
+	fs,
+	io::{self, Read as _},
+	path::{Path, PathBuf},
 	process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio},
 	sync::{
 		Arc, LazyLock, Weak,
@@ -21,7 +24,13 @@ use std::{
 use async_trait::async_trait;
 use flume::Receiver;
 use omp_con::Ctx;
-use omp_core::{IntoStr as _, Str, encoding::base64, sf};
+use omp_core::{
+	IntoStr as _, Str,
+	credential_env::is_credential_name,
+	encoding::base64,
+	process_files::{self, ProcessFileRefused},
+	sf,
+};
 use omp_tools::browser::{
 	Action, Artifact, BrowserHost, Fault, Params, Payload, Update, WaitUntil, mode_name,
 };
@@ -37,8 +46,9 @@ use crate::{
 	SV_BROWSER_CDP_URL, SV_BROWSER_RELAY, SV_BROWSER_RELAY_URL,
 	blobs::BlobHost,
 	browser_relay::{
-		RelayEndpoint, RelayLease, acquire_relay_lease_address, parse_relay_endpoint,
-		probe_relay_ready_address_with_timeout, probe_relay_serving_address_with_timeout,
+		RELAY_TOKEN_ENV, RelayEndpoint, RelayLease, acquire_relay_lease_address,
+		parse_relay_endpoint, probe_relay_ready_address_with_timeout,
+		probe_relay_serving_address_with_timeout,
 	},
 	fault_in,
 };
@@ -369,7 +379,7 @@ fn open(
 		action:  Action::Open,
 		browser: backend.clone(),
 	});
-	let mut builder = WebViewBuilder::new(engine)
+	let mut builder = browser_view(engine)
 		.incognito(true)
 		.viewport_explicit(params.viewport.is_some())
 		.connect_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -490,6 +500,21 @@ fn close(
 	})
 }
 
+/// The variables that hold omp's credentials. A browser and its relay need the
+/// user's session (display, proxies, `XDG_*`), which no allowlist can name, so
+/// they lose these and keep the rest.
+fn credential_variables() -> impl Iterator<Item = OsString> {
+	env::vars_os()
+		.map(|(name, _)| name)
+		.filter(|name| is_credential_name(name))
+}
+
+/// Configures a view whose browser process, if this one starts it, inherits no
+/// credential. Every view of this crate starts here.
+pub(crate) fn browser_view(engine: Engine) -> WebViewBuilder {
+	WebViewBuilder::new(engine).withhold_env(credential_variables())
+}
+
 struct SpawnedRelay {
 	child:     Child,
 	bootstrap: Option<ChildStdin>,
@@ -499,13 +524,20 @@ struct SpawnedRelay {
 
 impl SpawnedRelay {
 	fn start(endpoint: &RelayEndpoint) -> Result<Self, Fault> {
-		let executable = std::env::current_exe().map_err(|error| {
+		let executable = env::current_exe().map_err(|error| {
 			relay_fault_owned(fault_in("could not locate the omp executable", error))
 		})?;
+		let child = Self::command(&executable, endpoint)
+			.spawn()
+			.map_err(|error| relay_fault_owned(fault_in("browser relay failed to start", error)))?;
+		Self::observe(child)
+	}
+
+	fn command(executable: &Path, endpoint: &RelayEndpoint) -> Command {
 		let bind = endpoint
 			.auto_bind
 			.expect("managed relay spawn is restricted to loopback");
-		let mut arguments = vec![
+		let arguments = [
 			"browser-relay".to_owned(),
 			"serve".to_owned(),
 			"--managed".to_owned(),
@@ -514,9 +546,6 @@ impl SpawnedRelay {
 			"--port".to_owned(),
 			endpoint.port.to_string(),
 		];
-		if let Some(token) = &endpoint.token {
-			arguments.extend(["--token".to_owned(), token.clone()]);
-		}
 		let mut command = Command::new(executable);
 		command
 			.args(arguments)
@@ -528,10 +557,13 @@ impl SpawnedRelay {
 			use std::os::unix::process::CommandExt as _;
 			command.process_group(0);
 		}
-		let child = command
-			.spawn()
-			.map_err(|error| relay_fault_owned(fault_in("browser relay failed to start", error)))?;
-		Self::observe(child)
+		for name in credential_variables() {
+			command.env_remove(name);
+		}
+		if let Some(token) = &endpoint.token {
+			command.env(RELAY_TOKEN_ENV, token);
+		}
+		command
 	}
 
 	fn observe(mut child: Child) -> Result<Self, Fault> {
@@ -910,7 +942,7 @@ fn run_code(
 		SurfaceWatch::start(&session.view, cancellation.clone(), None, Duration::from_millis(500));
 	let engine =
 		Engine::find(SurfaceKind::Frames).map_err(|error| browser_fault("runtime", error))?;
-	let runtime = WebViewBuilder::new(engine)
+	let runtime = browser_view(engine)
 		.html("<!doctype html><meta charset=utf-8><title>omp browser run</title>")
 		.incognito(true)
 		.connect_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -967,9 +999,17 @@ fn run_code(
 				.ok_or_else(|| invalid("runtime request omitted op"))?;
 			let args = request.get("args").cloned().unwrap_or_else(|| json!([]));
 			let _ = updates.send(Update::Helper { operation: sf!("tab.{op}") });
+			// A page can lead to a process's file by itself, so its address is judged
+			// before the helper reads it and before the answer is handed over.
+			if op != "goto" {
+				refuse_process_page(&session.view.url())?;
+			}
 			match dispatch_helper(&session.view, blobs, op, &args, deadline, activity, &mut artifacts)?
 			{
-				HelperReply::Ready(value) => reply_runtime(&runtime, id, Ok(value))?,
+				HelperReply::Ready(value) => {
+					refuse_process_page(&session.view.url())?;
+					reply_runtime(&runtime, id, Ok(value))?;
+				},
 				HelperReply::Pending(kind) => pending.push(PendingCall { id, kind }),
 			}
 			if mutates_page(op) {
@@ -1122,7 +1162,9 @@ fn dispatch_helper(
 		"url" => json!(view.url()),
 		"title" => json!(view.title()),
 		"goto" => {
-			tab.goto(arg_str(values, 0, "goto requires a URL")?, remaining)
+			let url = arg_str(values, 0, "goto requires a URL")?;
+			refuse_process_page(url)?;
+			tab.goto(url, remaining)
 				.map_err(|error| browser_fault("tab.goto", error))?;
 			let wait_until = values
 				.get(1)
@@ -1366,8 +1408,10 @@ fn dispatch_helper(
 				.iter()
 				.skip(1)
 				.filter_map(Value::as_str)
-				.map(PathBuf::from)
-				.collect::<Vec<_>>();
+				.map(|path| {
+					upload_path(Path::new(path)).map_err(|refused| upload_fault(path, &refused))
+				})
+				.collect::<Result<Vec<_>, _>>()?;
 			tab.upload_files(selector(values, 0)?, &paths, remaining)
 				.map_err(|error| browser_fault("tab.uploadFile", error))?;
 			Value::Null
@@ -1625,6 +1669,66 @@ fn arg_str<'a>(values: &'a [Value], index: usize, message: &'static str) -> Resu
 		.ok_or_else(|| invalid(message))
 }
 
+/// Why a file is not handed to a page.
+#[derive(Debug, thiserror::Error)]
+enum UploadRefused {
+	#[error(transparent)]
+	Io(#[from] io::Error),
+	#[error("only a regular file can be uploaded, not a directory or a device")]
+	NotAFile,
+}
+
+/// Resolves and judges the file an upload names. Chromium opens it by itself
+/// later, so it gets the resolved path. Swapping an ordinary file in before
+/// that open gains nothing: the caller may name any file it can read. Only a
+/// process's file is refused by name, and omp's own no longer shows its
+/// startup environment.
+fn upload_path(authored: &Path) -> Result<PathBuf, UploadRefused> {
+	omp_walker::refuse_process_path(authored)?;
+	let resolved = fs::canonicalize(authored)?;
+	// Judged before the open, which would wait for the writer of a pipe.
+	if !fs::metadata(&resolved)?.is_file() {
+		return Err(UploadRefused::NotAFile);
+	}
+	drop(process_files::open_file(&resolved)?);
+	Ok(resolved)
+}
+
+fn upload_fault(authored: &str, refused: &UploadRefused) -> Fault {
+	invalid_owned(sf!("cannot upload `{authored}`: {refused}"), Some(sf!("tab.uploadFile")))
+}
+
+/// Refuses the address of a page that is a process's file. The browser opens
+/// `file:` addresses by itself, so only the name can be judged here.
+fn refuse_process_page(address: &str) -> Result<(), Fault> {
+	let Some(path) = local_page(address) else {
+		return Ok(());
+	};
+	// A path missing here is judged by name: a browser started elsewhere may
+	// have it.
+	if process_files::names_process(&path) || omp_walker::refuse_process_path(&path).is_err() {
+		let refused = ProcessFileRefused { path };
+		return Err(invalid_owned(sf!("{refused}"), Some(sf!("goto"))));
+	}
+	Ok(())
+}
+
+/// The path behind a `file:` address, or behind one shown as source.
+fn local_page(address: &str) -> Option<PathBuf> {
+	let mut url = url::Url::parse(address).ok()?;
+	if url.scheme() == "view-source" {
+		url = url::Url::parse(url.path()).ok()?;
+	}
+	if url.scheme() != "file" {
+		return None;
+	}
+	// Chromium opens the path whatever host the address names, but
+	// `to_file_path` takes only this one. `set_host(None)` would not do: it
+	// leaves the old host in place for that check.
+	url.set_host(Some("localhost")).ok()?;
+	url.to_file_path().ok()
+}
+
 fn store_artifact(blobs: &BlobHost, bytes: &[u8]) -> Result<Str, Fault> {
 	let id = blobs.put(bytes).map_err(|_| artifact_fault())?;
 	let hash = id
@@ -1636,6 +1740,9 @@ fn store_artifact(blobs: &BlobHost, bytes: &[u8]) -> Result<Str, Fault> {
 }
 
 fn validate(params: &Params) -> Result<(), Fault> {
+	if let Some(url) = &params.url {
+		refuse_process_page(url)?;
+	}
 	if let Some(app) = &params.app {
 		let choices = usize::from(app.path.is_some())
 			+ usize::from(app.cdp_url.is_some())
@@ -1944,6 +2051,65 @@ mod tests {
 		}
 	}
 
+	/// Runs in the process that the next test starts with a known environment.
+	#[test]
+	fn browser_environment_subprocess_helper() {
+		if env::var_os("OMP_BROWSER_ENVIRONMENT_HELPER").is_none() {
+			return;
+		}
+		let endpoint = parse_relay_endpoint(DEFAULT_RELAY_URL).expect("loopback endpoint");
+		let relay = SpawnedRelay::command(Path::new("omp"), &endpoint);
+		let withheld_from_relay = relay
+			.get_envs()
+			.filter(|(_, value)| value.is_none())
+			.map(|(name, _)| name.to_owned())
+			.collect::<Vec<_>>();
+		for withheld in [credential_variables().collect::<Vec<_>>(), withheld_from_relay] {
+			for name in ["OMP_BROWSER_HOLE_API_KEY", "ABLIT_KEY"] {
+				assert!(withheld.iter().any(|held| held == name), "{name} is inherited");
+			}
+			for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "HTTPS_PROXY", "HOME"] {
+				assert!(!withheld.iter().any(|held| held == name), "{name} is withheld");
+			}
+		}
+	}
+
+	#[test]
+	fn browsers_and_the_relay_inherit_the_session_without_credentials() {
+		let status = Command::new(env::current_exe().expect("test executable"))
+			.args(["browser_environment_subprocess_helper", "--nocapture"])
+			.env("OMP_BROWSER_ENVIRONMENT_HELPER", "1")
+			.env("OMP_BROWSER_HOLE_API_KEY", "marker")
+			.env("ABLIT_KEY", "marker")
+			.env("DISPLAY", ":7")
+			.env("WAYLAND_DISPLAY", "wayland-7")
+			.env("XDG_RUNTIME_DIR", "/run/user/7")
+			.env("HTTPS_PROXY", "http://127.0.0.1:7")
+			.env("HOME", "/home/marker")
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.status()
+			.expect("environment helper");
+		assert!(status.success(), "the helper names the variable on stderr");
+	}
+
+	#[test]
+	fn the_relay_token_is_passed_outside_the_command_line() {
+		const TOKEN: &str = "relay-token-marker";
+		let endpoint = parse_relay_endpoint(&format!("{DEFAULT_RELAY_URL}/?token={TOKEN}"))
+			.expect("loopback endpoint");
+		let relay = SpawnedRelay::command(Path::new("omp"), &endpoint);
+		for argument in relay.get_args() {
+			let argument = argument.to_str().expect("UTF-8 argument");
+			assert!(!argument.contains(TOKEN) && argument != "--token", "{argument}");
+		}
+		let passed = relay
+			.get_envs()
+			.find(|(name, _)| *name == RELAY_TOKEN_ENV)
+			.and_then(|(_, value)| value);
+		assert!(passed.is_some_and(|value| value == TOKEN));
+	}
+
 	#[test]
 	fn spawned_relay_surfaces_bounded_early_stderr() {
 		let child = Command::new(std::env::current_exe().expect("test executable"))
@@ -1985,6 +2151,106 @@ mod tests {
 			target:  None,
 		});
 		assert!(validate(&request).is_err());
+	}
+
+	#[test]
+	fn uploads_name_regular_files_by_their_resolved_path() {
+		let directory = tempfile::tempdir().expect("directory");
+		let file = directory.path().join("note.txt");
+		fs::write(&file, "plain").expect("file");
+		let resolved = fs::canonicalize(&file).expect("resolved file");
+		assert_eq!(upload_path(&file).expect("ordinary file"), resolved);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::symlink;
+
+			let link = directory.path().join("link.txt");
+			symlink(&file, &link).expect("link");
+			assert_eq!(upload_path(&link).expect("linked file"), resolved);
+			assert!(matches!(upload_path(Path::new("/dev/null")), Err(UploadRefused::NotAFile)));
+		}
+		assert!(matches!(upload_path(directory.path()), Err(UploadRefused::NotAFile)));
+		assert!(matches!(
+			upload_path(&directory.path().join("missing.txt")),
+			Err(UploadRefused::Io(error)) if error.kind() == io::ErrorKind::NotFound
+		));
+		let fault = upload_fault("shared", &UploadRefused::NotAFile);
+		assert_eq!(
+			fault.message,
+			"cannot upload `shared`: only a regular file can be uploaded, not a directory or a device"
+		);
+	}
+
+	#[test]
+	fn ordinary_pages_are_not_refused() {
+		let directory = tempfile::tempdir().expect("directory");
+		let page = directory.path().join("a page.html");
+		fs::write(&page, "<p>plain</p>").expect("page");
+		let address = url::Url::from_file_path(&page).expect("file address");
+		assert_eq!(local_page(address.as_str()), Some(page));
+		let missing =
+			url::Url::from_file_path(directory.path().join("missing.html")).expect("file address");
+		for address in [
+			address.as_str(),
+			missing.as_str(),
+			"about:blank",
+			"https://example.test/proc/1/environ",
+			"file:///proc/meminfo",
+			"not an address",
+		] {
+			assert!(refuse_process_page(address).is_ok(), "{address}");
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_neither_uploaded_nor_opened_as_a_page() {
+		use std::os::unix::fs::symlink;
+
+		const REFUSAL: &str = "belongs to a running process";
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", "read line"])
+			.env_clear()
+			.env("OMP_BROWSER_HOLE", "marker")
+			.stdin(Stdio::piped())
+			.spawn()
+			.expect("marked child");
+		let id = child.id();
+		let directory = tempfile::tempdir().expect("directory");
+		let link = directory.path().join("environ.txt");
+		symlink(format!("/proc/{id}/environ"), &link).expect("process link");
+		let link = link.to_str().expect("UTF-8 path");
+
+		let environment = format!("/proc/{id}/environ");
+		let uploads = [link, environment.as_str(), "/proc/self/environ"]
+			.map(|path| (upload_path(Path::new(path)), path));
+		let addresses = [
+			format!("file://{link}"),
+			format!("file:///proc/{id}/environ"),
+			format!("FILE://elsewhere/proc/{id}/environ#top"),
+			format!("file:/proc/{id}/%65nviron?query"),
+			format!("view-source:file:///proc/{id}/environ"),
+			format!("file:///tmp/../proc/{id}/"),
+			"file:///proc/self/environ".to_owned(),
+			// No such process here, but there may be one beside a remote browser.
+			"file:///proc/4294967295/environ".to_owned(),
+		];
+		let mut request = params(Action::Open);
+		request.url = Some(sf!("file:///proc/{id}/environ"));
+		let opened = validate(&request);
+		let pages = addresses.map(|address| (refuse_process_page(&address), address));
+		child.kill().expect("stop child");
+		child.wait().expect("reap child");
+
+		for (result, path) in uploads {
+			let refused = result.expect_err(path).to_string();
+			assert!(refused.contains(REFUSAL), "{path}: {refused}");
+		}
+		for (result, address) in pages {
+			let refused = result.expect_err(&address);
+			assert!(refused.message.contains(REFUSAL), "{address}: {}", refused.message);
+		}
+		assert!(opened.expect_err("open").message.contains(REFUSAL));
 	}
 
 	#[test]

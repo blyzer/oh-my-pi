@@ -1,20 +1,17 @@
 //! Bounded read-only Electron ASAR indexing and member access.
 
 use std::{
-	fs,
 	io::{self, Read, Seek, SeekFrom, Write},
 	path::Path,
 };
 
 use cap_std::{ambient_authority, fs::Dir};
-use omp_core::{
-	Str, StrMut,
-	process_files::{ProcessFileRefused, is_process_file},
-};
+use omp_core::{Str, StrMut};
 use serde_json::{Map, Value};
 
 use crate::{
 	Entry, Error, Limits, Result,
+	archive::refuse_process_file,
 	entry::Storage,
 	path::{normalize, validate},
 };
@@ -231,17 +228,11 @@ pub(crate) fn read_entry_to<W: Write>(
 			let root = unpacked_root.ok_or(Error::InvalidArchive {
 				problem: "unpacked ASAR member requires a filesystem archive source",
 			})?;
-			let refuse = |file: &fs::File, path: &Path| {
-				if is_process_file(file) {
-					return Err(io::Error::from(ProcessFileRefused { path: path.to_path_buf() }));
-				}
-				Ok(())
-			};
 			let directory = Dir::open_ambient_dir(root, ambient_authority())?.into_std_file();
-			refuse(&directory, root)?;
+			refuse_process_file(&directory, root)?;
 			let member = Path::new(entry.path());
 			let mut file = Dir::from_std_file(directory).open(member)?.into_std();
-			refuse(&file, &root.join(member))?;
+			refuse_process_file(&file, &root.join(member))?;
 			copy_member(&mut file, entry, output, true)
 		},
 		Storage::Link { target_path, .. } => {

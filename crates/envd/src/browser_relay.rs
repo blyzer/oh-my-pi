@@ -57,6 +57,10 @@ const MAX_PARALLEL_SOCKET_RPCS: usize = 16;
 const DEFAULT_GROUP_TITLE: &str = "omp";
 const DEFAULT_GROUP_COLOR: &str = "cyan";
 const DEFAULT_PORT: u16 = 9224;
+/// Environment variable from which `omp browser-relay` takes its extension
+/// token. Every local process can read arguments, while omp overwrites its
+/// startup environment.
+pub const RELAY_TOKEN_ENV: &str = "OMP_BROWSER_RELAY_TOKEN";
 const LEASE_PATH: &str = "/__omp/browser-relay/lease";
 const LEASE_PROTOCOL: &str = "omp-browser-relay-lease";
 

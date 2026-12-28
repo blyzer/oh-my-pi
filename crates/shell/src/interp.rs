@@ -246,6 +246,10 @@ pub trait ProcessScope: Send + Sync {
 pub struct ExecutionParameters {
 	/// The open files tracked by the current context.
 	open_files:               OpenFiles,
+	/// The terminals among the standard streams the caller set. Redirections do
+	/// not change this: they act on `open_files`.
+	#[cfg(unix)]
+	run_terminals:            crate::sys::commands::RunTerminals,
 	/// Policy for how to manage spawned external processes.
 	pub process_group_policy: ProcessGroupPolicy,
 	/// Whether external commands spawned in this context should reparent out of
@@ -463,12 +467,26 @@ impl ExecutionParameters {
 
 	/// Sets the given file descriptor to the provided open file.
 	///
+	/// This is for the caller that starts a run. A terminal set here as a
+	/// standard stream is the run's own, which a sandboxed command may get; see
+	/// [`Self::stream_devices`].
+	///
 	/// # Arguments
 	///
 	/// * `fd` - The file descriptor number to set.
 	/// * `file` - The open file to set.
 	pub fn set_fd(&mut self, fd: ShellFd, file: OpenFile) {
+		#[cfg(unix)]
+		self.run_terminals.record(fd, &file);
 		self.open_files.set_fd(fd, file);
+	}
+
+	/// The character devices a sandboxed command of this run may get as standard
+	/// input, output or error: the harmless ones and the run's own terminals.
+	/// For a stream the caller did not set, that is this process's own.
+	#[cfg(unix)]
+	pub fn stream_devices(&self) -> crate::sys::commands::AdmittedDevices {
+		crate::sys::commands::AdmittedDevices::for_streams(&self.run_terminals)
 	}
 
 	/// The open files these parameters set themselves, without the shell's.
@@ -2451,7 +2469,7 @@ pub(crate) async fn setup_redirect(
 /// [`crate::sys::commands::confine_input`]). Done here, before the file has a
 /// duplicate, every command and builtin that uses the descriptor reads on from
 /// where the last one stopped, as with the file itself. Without a launcher the
-/// file stays.
+/// file stays. A file too large to copy fails the redirection.
 #[cfg(target_os = "linux")]
 async fn confine_opened_file(params: &ExecutionParameters, file: OpenFile) -> io::Result<OpenFile> {
 	if !params

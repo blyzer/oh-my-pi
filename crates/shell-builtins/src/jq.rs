@@ -28,6 +28,8 @@ use jaq_json::Val;
 use omp_shell::{ShellExtensions, builtins::Registration, openfiles::OpenFile};
 
 use crate::host::{Host, ReadOpener, StreamWriter, Utility, util};
+#[cfg(unix)]
+use crate::support::atomic_write;
 
 mod cli {
 	//! Command-line argument parsing.
@@ -1154,6 +1156,18 @@ fn real_main(cli: &Cli, host: &mut Host) -> Result<i32, Error> {
 			let inputs = read::slice(cli, &file);
 			if cli.in_place {
 				host.ensure_writable(path)?;
+				// With a policy installed the new contents go through it, into a
+				// directory that no link swapped in meanwhile can redirect.
+				#[cfg(unix)]
+				if host.path_policy().is_some() {
+					let mut contents = Vec::new();
+					last = filter::run(cli, &filter, ctx.clone(), inputs, |output| {
+						output::print(&mut contents, cli, &output)
+					})?;
+					mem::drop(file);
+					atomic_write::replace(host, path, &contents, "jq")?;
+					continue;
+				}
 				// create a temporary file where output is written to,
 				// in the resolved target's directory so the final rename
 				// stays on the same filesystem

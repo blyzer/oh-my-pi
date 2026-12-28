@@ -30,7 +30,7 @@ use thiserror::Error;
 
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser, os_bytes, util},
-	support::{clap_ext::ShortcutValueParser, quote::Quotable},
+	support::{clap_ext::ShortcutValueParser, place::Place, quote::Quotable},
 };
 
 macro_rules! show_error {
@@ -73,7 +73,12 @@ mod platform {
 
 	// Unix-specific implementations for the rm utility
 
-	use std::{ffi::OsStr, fs, io, os::unix::fs::PermissionsExt, path::Path};
+	use std::{
+		ffi::OsStr,
+		fs, io,
+		os::unix::fs::PermissionsExt,
+		path::{Path, PathBuf},
+	};
 
 	use indicatif::ProgressBar;
 
@@ -83,6 +88,7 @@ mod platform {
 		verbose_removed_file,
 	};
 	use crate::support::{
+		place::Place,
 		quote::Quotable,
 		safe_traversal::{DirFd, SymlinkBehavior},
 	};
@@ -181,6 +187,34 @@ mod platform {
 		fs::metadata(host.resolve(path)).is_ok_and(|metadata| is_readable_metadata(&metadata))
 	}
 
+	/// Unlinks `path` relative to its directory, or returns `None` when that
+	/// cannot be opened as one. With a policy installed the directory is the one
+	/// the admission judged.
+	fn unlink(host: &Host, path: &Path, is_dir: bool) -> Option<io::Result<()>> {
+		// If there is no parent (path is directly under cwd), unlinkat relative to "."
+		let parent = path.parent().unwrap_or(Path::new("."));
+		let name = path.file_name()?;
+		if host.path_policy().is_some() {
+			return Some(Place::reach(host, path).and_then(|place| {
+				if is_dir {
+					place.remove_dir()
+				} else {
+					place.remove_file()
+				}
+			}));
+		}
+		let dir_fd = DirFd::open(&host.resolve(parent), SymlinkBehavior::Follow).ok()?;
+		Some(dir_fd.unlink_at(name, is_dir))
+	}
+
+	/// Admits the entry `name` of the open directory whose physical path is
+	/// `physical` (see [`Host::open_dir_for_removal`]). The entry is judged
+	/// where the descriptor is, not by the operand's spelling, which may lead
+	/// somewhere else by now.
+	fn admit_entry(host: &Host, physical: Option<&Path>, name: &OsStr) -> io::Result<()> {
+		physical.map_or(Ok(()), |dir| host.ensure_writable(dir.join(name)).map(drop))
+	}
+
 	/// Remove a single file using safe traversal
 	pub fn safe_remove_file(
 		host: &mut Host,
@@ -188,16 +222,7 @@ mod platform {
 		options: &Options,
 		progress_bar: Option<&ProgressBar>,
 	) -> Option<bool> {
-		// If there is no parent (path is directly under cwd), unlinkat relative to "."
-		let parent = path.parent().unwrap_or(Path::new("."));
-		let file_name = path.file_name()?;
-
-		let dir_fd = DirFd::open(&host.resolve(parent), SymlinkBehavior::Follow).ok()?;
-		if let Err(error) = host.ensure_writable(path) {
-			return Some(show_removal_error(host, error, path));
-		}
-
-		match dir_fd.unlink_at(file_name, false) {
+		match unlink(host, path, false)? {
 			Ok(_) => {
 				// Update progress bar for file removal
 				if let Some(pb) = progress_bar {
@@ -224,15 +249,7 @@ mod platform {
 		options: &Options,
 		progress_bar: Option<&ProgressBar>,
 	) -> Option<bool> {
-		let parent = path.parent().unwrap_or(Path::new("."));
-		let dir_name = path.file_name()?;
-
-		let dir_fd = DirFd::open(&host.resolve(parent), SymlinkBehavior::Follow).ok()?;
-		if let Err(error) = host.ensure_writable(path) {
-			return Some(show_removal_error(host, error, path));
-		}
-
-		match dir_fd.unlink_at(dir_name, true) {
+		match unlink(host, path, true)? {
 			Ok(_) => {
 				// Update progress bar for directory removal
 				if let Some(pb) = progress_bar {
@@ -272,6 +289,7 @@ mod platform {
 	fn handle_permission_denied(
 		host: &mut Host,
 		dir_fd: &DirFd,
+		physical: Option<&Path>,
 		entry_name: &OsStr,
 		entry_path: &Path,
 		options: &Options,
@@ -279,7 +297,7 @@ mod platform {
 		// When we can't open a subdirectory due to permission denied,
 		// try to remove it directly (it might be empty).
 		// This matches GNU rm behavior with -f flag.
-		if let Err(error) = host.ensure_writable(entry_path) {
+		if let Err(error) = admit_entry(host, physical, entry_name) {
 			return show_removal_error(host, error, entry_path);
 		}
 		if let Err(_remove_err) = dir_fd.unlink_at(entry_name, true) {
@@ -299,12 +317,13 @@ mod platform {
 	fn handle_unlink(
 		host: &mut Host,
 		dir_fd: &DirFd,
+		physical: Option<&Path>,
 		entry_name: &OsStr,
 		entry_path: &Path,
 		is_dir: bool,
 		options: &Options,
 	) -> bool {
-		if let Err(error) = host.ensure_writable(entry_path) {
+		if let Err(error) = admit_entry(host, physical, entry_name) {
 			return show_removal_error(host, error, entry_path);
 		}
 		if let Err(e) = dir_fd.unlink_at(entry_name, is_dir) {
@@ -327,11 +346,11 @@ mod platform {
 		options: &Options,
 		error_occurred: bool,
 	) -> bool {
-		let fs_path = match host.ensure_writable(path) {
-			Ok(path) => path,
+		let place = match Place::reach(host, path) {
+			Ok(place) => place,
 			Err(error) => return show_removal_error(host, error, path),
 		};
-		match fs::remove_dir(fs_path) {
+		match place.remove_dir() {
 			Err(_) if !error_occurred && !is_readable(host, path) => {
 				// For compatibility with GNU test case
 				// `tests/rm/unread2.sh`, show "Permission denied" in this
@@ -383,18 +402,18 @@ mod platform {
 		};
 
 		// Try to open the directory using DirFd for secure traversal
-		let dir_fd = match DirFd::open(&host.resolve(path), SymlinkBehavior::Follow) {
-			Ok(fd) => fd,
+		let (dir_fd, physical) = match host.open_dir_for_removal(path) {
+			Ok(opened) => opened,
 			Err(e) => {
 				// If we can't open the directory for safe traversal,
 				// handle the error appropriately and try to remove if possible
 				if e.kind() == io::ErrorKind::PermissionDenied {
 					// Try to remove the directory directly if it's empty
-					let fs_path = match host.ensure_writable(path) {
-						Ok(path) => path,
+					let place = match Place::reach(host, path) {
+						Ok(place) => place,
 						Err(error) => return show_removal_error(host, error, path),
 					};
-					if fs::remove_dir(fs_path).is_ok() {
+					if place.remove_dir().is_ok() {
 						verbose_removed_directory(host, path, options);
 						return false;
 					}
@@ -415,7 +434,14 @@ mod platform {
 			None
 		};
 
-		let error = safe_remove_dir_recursive_impl(host, path, &dir_fd, options, root_device);
+		let error = safe_remove_dir_recursive_impl(
+			host,
+			path,
+			&dir_fd,
+			physical.as_deref(),
+			options,
+			root_device,
+		);
 
 		// After processing all children, remove the directory itself
 		if error {
@@ -458,6 +484,7 @@ mod platform {
 		host: &mut Host,
 		path: &Path,
 		dir_fd: &DirFd,
+		physical: Option<&Path>,
 		options: &Options,
 		root_device: Option<u64>,
 	) -> bool {
@@ -509,6 +536,7 @@ mod platform {
 							error |= handle_permission_denied(
 								host,
 								dir_fd,
+								physical,
 								entry_name.as_ref(),
 								&entry_path,
 								options,
@@ -542,10 +570,12 @@ mod platform {
 					continue;
 				}
 
+				let child_physical: Option<PathBuf> = physical.map(|dir| dir.join(&entry_name));
 				let child_error = safe_remove_dir_recursive_impl(
 					host,
 					&entry_path,
 					&child_dir_fd,
+					child_physical.as_deref(),
 					options,
 					root_device,
 				);
@@ -566,13 +596,13 @@ mod platform {
 				// Remove the now-empty subdirectory using safe unlinkat
 				if !child_error {
 					error |=
-						handle_unlink(host, dir_fd, entry_name.as_ref(), &entry_path, true, options);
+						handle_unlink(host, dir_fd, physical, &entry_name, &entry_path, true, options);
 				}
 			} else {
 				// Remove file - check if user wants to remove it first
 				if prompt_file_with_stat(host, &entry_path, &entry_stat, options) {
 					error |=
-						handle_unlink(host, dir_fd, entry_name.as_ref(), &entry_path, false, options);
+						handle_unlink(host, dir_fd, physical, &entry_name, &entry_path, false, options);
 				}
 			}
 		}
@@ -585,6 +615,7 @@ mod platform {
 		_host: &mut Host,
 		_path: &Path,
 		_dir_fd: &DirFd,
+		_physical: Option<&Path>,
 		_options: &Options,
 		_root_device: Option<u64>,
 	) -> bool {
@@ -650,11 +681,11 @@ fn show_permission_denied_error(host: &mut Host, path: &Path) -> bool {
 
 /// Helper function to remove a directory and handle results
 fn remove_dir_with_feedback(host: &mut Host, path: &Path, options: &Options) -> bool {
-	let fs_path = match host.ensure_writable(path) {
-		Ok(path) => path,
+	let place = match Place::reach(host, path) {
+		Ok(place) => place,
 		Err(error) => return show_removal_error(host, error, path),
 	};
-	match fs::remove_dir(fs_path) {
+	match place.remove_dir() {
 		Ok(_) => {
 			verbose_removed_directory(host, path, options);
 			false
@@ -1600,11 +1631,11 @@ fn remove_file(
 		}
 
 		// Fallback method for non-Unix, Redox, or when safe traversal is unavailable
-		let fs_path = match host.ensure_writable(path) {
-			Ok(path) => path,
+		let place = match Place::reach(host, path) {
+			Ok(place) => place,
 			Err(error) => return show_removal_error(host, error, path),
 		};
-		match fs::remove_file(fs_path) {
+		match place.remove_file() {
 			Ok(_) => {
 				verbose_removed_file(host, path, options);
 			},
