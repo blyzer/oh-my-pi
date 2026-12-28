@@ -439,6 +439,8 @@ struct NamedRules {
 	spec:        Arc<SandboxSpec>,
 	read_denied: Arc<[PathBuf]>,
 	denied:      Arc<[PathBuf]>,
+	/// Those of both that the user chose; the others are omp's own.
+	by_user:     Arc<[PathBuf]>,
 	writable:    Arc<[PathBuf]>,
 	search:      Arc<[PathBuf]>,
 	write:       WriteMode,
@@ -453,6 +455,9 @@ impl NamedRules {
 		let mut read_denied = self.read_denied.to_vec();
 		let mut denied = self.denied.to_vec();
 		for alias in self.names.aliases.iter() {
+			if !alias.denied.by_user {
+				spec.default_deny(&alias.path)?;
+			}
 			if alias.denied.read {
 				record_read_deny(&mut spec, &mut read_denied, &alias.path)?;
 			}
@@ -492,7 +497,7 @@ impl NamedRules {
 
 	fn look(&self) -> objects::Names {
 		let search = self.search.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-		objects::names(&self.read_denied, &self.denied, &search)
+		objects::names(&self.read_denied, &self.denied, &self.by_user, &search)
 	}
 }
 
@@ -1440,7 +1445,7 @@ impl FilePolicy {
 			}
 			let mut linked = self.linked.lock();
 			if !linked.as_ref().is_some_and(|linked| linked.knows(file)) {
-				*linked = Some(objects::Linked::find(&self.read_denied, &self.write_denied));
+				*linked = Some(objects::Linked::find(&self.read_denied, &self.write_denied, &[]));
 			}
 			linked.as_ref().and_then(|linked| linked.denied(file))
 		});
@@ -2151,6 +2156,8 @@ fn policy_parts_with_approved_scope(
 	for path in &settings.read_deny {
 		record_read_deny(&mut spec, &mut read_denied, Path::new(path.as_str()))?;
 	}
+	// What the user chose, apart from omp's own rules.
+	let mut by_user = read_denied.clone();
 	// The credential store files are denied to reads as well as writes, under
 	// both their literal and resolved spellings, whether or not they exist yet.
 	// A command that could read the key could open every stored credential, so
@@ -2274,6 +2281,7 @@ fn policy_parts_with_approved_scope(
 		record_write_deny(&mut spec, &writable, &mut denied, write, literal)?;
 		record_write_deny(&mut spec, &writable, &mut denied, write, resolved)?;
 	}
+	let mut write_denied = Vec::new();
 	for path in &settings.write_deny {
 		let absolute = std::path::absolute(path.as_str()).map_err(|source| {
 			SandboxError::Canonicalize { path: PathBuf::from(path.as_str()), source }
@@ -2287,8 +2295,12 @@ fn policy_parts_with_approved_scope(
 		})?;
 		let resolved = resolve_write_path(&absolute)
 			.map_err(|source| SandboxError::Canonicalize { path: literal.clone(), source })?;
-		record_write_deny(&mut spec, &writable, &mut denied, write, literal)?;
-		record_write_deny(&mut spec, &writable, &mut denied, write, resolved)?;
+		record_write_deny(&mut spec, &writable, &mut write_denied, write, literal)?;
+		record_write_deny(&mut spec, &writable, &mut write_denied, write, resolved)?;
+	}
+	for path in write_denied {
+		push_unique(&mut by_user, path.clone());
+		push_unique(&mut denied, path);
 	}
 
 	let read_amendment = approved_scope
@@ -2345,11 +2357,12 @@ fn policy_parts_with_approved_scope(
 			.chain([workspace_root])
 			.collect::<Vec<_>>();
 		let rules = NamedRules {
-			names: objects::names(&read_denied, &denied, &search),
+			names: objects::names(&read_denied, &denied, &by_user, &search),
 			search: search.iter().map(|root| root.to_path_buf()).collect(),
 			spec: Arc::new(spec),
 			read_denied: read_denied.into(),
 			denied: denied.into(),
+			by_user: by_user.into(),
 			writable: writable.as_slice().into(),
 			write,
 		};

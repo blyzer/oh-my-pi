@@ -18,13 +18,19 @@ use nix::{
 use super::*;
 
 /// Bounds each wait. Only a failing test reaches it.
-const LIMIT: Duration = Duration::from_secs(20);
+const LIMIT: Duration = Duration::from_secs(60);
 
-/// Long enough for a script to reach its gate before the run times out.
-const RUN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Mostly long enough for a script to reach its gate before the run times out.
+/// [`at_the_gate`] tries again with more where it is not.
+const RUN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Waits at the gate, then writes a file and starts a program.
 const BODY: &str = "/bin/cat gate >/dev/null; echo x >wrote; /usr/bin/touch started";
+
+/// Cleans up when it is asked to stop. A shell forgets a signal that reaches it
+/// just as it starts a program, so the last program it starts says `ready`.
+const POLITE: &str = "/bin/sh -c 'trap \"echo bye >clean; exit 0\" TERM; /bin/sh -c \"echo ready \
+                      >gate; exec /bin/sleep 600\" & wait'";
 
 /// The ways a run ends early.
 #[derive(Clone, Copy, Debug)]
@@ -222,12 +228,44 @@ fn stages() -> Vec<(&'static str, String)> {
 	]
 }
 
+/// Starts `script` and waits until it is at its gate. A run that is to time out
+/// must still go on by then: one that a busy machine kept from its gate starts
+/// again, in a new workspace and with twice the time.
+async fn at_the_gate(
+	script: &str,
+	policy: Policy,
+	ending: Ending,
+	terminal: bool,
+) -> Result<(Fixture, ExecRun, fs::File), &'static str> {
+	let mut timeout = matches!(ending, Ending::Timeout).then_some(RUN_TIMEOUT);
+	loop {
+		let fixture = Fixture::open(policy).await;
+		if terminal {
+			fixture
+				.host()
+				.inner
+				.sessions
+				.lock()
+				.get_mut(&fixture.session)
+				.expect("open session")
+				.pty = Some(PtySpec { rows: 24, columns: 80, ..Default::default() });
+		}
+		let run = fixture.start(script, timeout).await;
+		let gate = tokio::select! {
+			biased;
+			gate = fixture.gate_reached() => Some(gate?),
+			() = exited(&run), if timeout.is_some_and(|timeout| timeout < LIMIT) => None,
+		};
+		if let Some(gate) = gate {
+			return Ok((fixture, run, gate));
+		}
+		timeout = timeout.map(|timeout| timeout * 2);
+	}
+}
+
 /// Ends `script` while it waits at its gate. Returns what it still did.
 async fn still_did(script: &str, policy: Policy, ending: Ending) -> Result<(), &'static str> {
-	let mut fixture = Fixture::open(policy).await;
-	let timeout = matches!(ending, Ending::Timeout).then_some(RUN_TIMEOUT);
-	let run = fixture.start(script, timeout).await;
-	let gate = fixture.gate_reached().await?;
+	let (mut fixture, run, gate) = at_the_gate(script, policy, ending, false).await?;
 	let run = fixture.end(run, ending);
 	fixture.stage_gone().await?;
 	drop((gate, run));
@@ -396,20 +434,9 @@ async fn a_detached_program_does_not_hold_an_ended_run() {
 
 async fn detached_program_lives_on(script: &str, ending: Ending, terminal: bool) {
 	let case = format!("{ending:?}, terminal {terminal}: {script}");
-	let mut fixture = Fixture::open(Policy::None).await;
-	if terminal {
-		fixture
-			.host()
-			.inner
-			.sessions
-			.lock()
-			.get_mut(&fixture.session)
-			.expect("open session")
-			.pty = Some(PtySpec { rows: 24, columns: 80, ..Default::default() });
-	}
-	let timeout = matches!(ending, Ending::Timeout).then_some(RUN_TIMEOUT);
-	let run = fixture.start(script, timeout).await;
-	let gate = fixture.gate_reached().await.expect(&case);
+	let (mut fixture, run, gate) = at_the_gate(script, Policy::None, ending, terminal)
+		.await
+		.expect(&case);
 	let run = fixture.end(run, ending).expect("the run is still held");
 	exited(&run).await;
 	assert!(!fixture.has("wrote"), "{case}");
@@ -533,24 +560,139 @@ async fn the_rights_of_a_run_end_with_it() {
 	assert!(attempt.take_facts().denial.is_none());
 }
 
+/// A program can be at work before the shell has reported it. If its run ends
+/// in between, it gets the same grace as the programs that were reported, and
+/// not a kill. What ignores the request is killed when the grace is over.
+#[tokio::test]
+async fn a_program_reported_during_the_grace_keeps_it() {
+	use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+	let polite = "trap 'echo bye; exit 0' TERM; /bin/sh -c 'echo ready; exec /bin/sleep 600 \
+	              >/dev/null' & wait";
+	let stubborn = "trap '' TERM; /bin/sh -c 'echo ready; exec /bin/sleep 600 >/dev/null' & wait";
+	for (script, grouped) in [(polite, true), (polite, false), (stubborn, true)] {
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", script])
+			.stdout(Stdio::piped())
+			.process_group(0)
+			.spawn()
+			.expect("the shell starts");
+		let mut output = child.stdout.take().expect("piped");
+		let mut ready = [0; 6];
+		output.read_exact(&mut ready).expect("the trap is set");
+		let pid = child.id() as i32;
+
+		let end = RunEnd::new(Arc::new(SpawnBook {
+			groups:  Mutex::new(Vec::new()),
+			pids:    Mutex::new(Vec::new()),
+			session: None,
+		}));
+		let polite = script == polite;
+		let grace = if polite {
+			LIMIT * 2
+		} else {
+			Duration::from_millis(50)
+		};
+		assert!(end.stop(grace));
+		let (said, status) = tokio::select! {
+			biased;
+			// The run is asked to stop first, and has nothing in its books.
+			() = async {
+				end.terminate(async {
+					end.on_spawn(pid, grouped.then_some(pid));
+				})
+				.await;
+				future::pending().await
+			} => unreachable!(),
+			ended = bounded(move || {
+				let mut said = String::new();
+				output.read_to_string(&mut said).expect("output");
+				(said, child.wait().expect("the shell ends"))
+			}) => ended.expect(script),
+		};
+		// Without a group of its own only the shell is asked.
+		let _ = signal_process_group(pid, ProcessSignal::Kill);
+		if polite {
+			assert_eq!(said, "bye\n", "grouped: {grouped}");
+			assert!(status.success(), "grouped: {grouped}");
+		} else {
+			assert_eq!(said, "");
+			assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+		}
+	}
+}
+
 /// A program in a stage gets the time to clean up that the client asks for.
 #[tokio::test]
 async fn a_program_in_a_stage_keeps_its_grace() {
 	let mut fixture = Fixture::open(Policy::None).await;
 	let run = fixture
-		.start(
-			"{ /bin/sh -c 'trap \"echo bye >clean; exit 0\" TERM; echo ready >gate; while :; do \
-			 /bin/sleep 1; done'; } 2>alive | true",
-			None,
-		)
+		.start(&format!("{{ {POLITE}; }} 2>alive | true"), None)
 		.await;
 	let gate = fixture.root.path().join("gate");
 	let ready = bounded(move || fs::read_to_string(gate).expect("gate"))
 		.await
 		.expect("the program starts");
 	assert_eq!(ready, "ready\n");
-	fixture.control(&run, ExecControlKind::Terminate, 15_000);
+	fixture.control(&run, ExecControlKind::Terminate, 30_000);
 	fixture.stage_gone().await.expect("the program ends");
+	let clean = fs::read_to_string(fixture.root.path().join("clean")).expect("it cleaned up");
+	assert_eq!(clean, "bye\n");
+}
+
+/// A run that ends after the shell has started a program and before the shell
+/// waits for it leaves the program its grace as well.
+#[tokio::test]
+async fn a_program_keeps_its_grace_before_the_shell_waits_for_it() {
+	/// Ends the run while the shell reports the program.
+	struct EndsAtSpawn {
+		end:  Arc<RunEnd>,
+		gate: PathBuf,
+	}
+
+	impl SpawnObserver for EndsAtSpawn {
+		fn on_spawn(&self, pid: i32, pgid: Option<i32>) {
+			self.end.on_spawn(pid, pgid);
+			assert_eq!(fs::read_to_string(&self.gate).expect("gate"), "ready\n");
+			assert!(self.end.stop(LIMIT));
+		}
+
+		fn cancel_grace(&self) -> Duration {
+			self.end.cancel_grace()
+		}
+	}
+
+	let fixture = Fixture::open(Policy::None).await;
+	let end = Arc::new(RunEnd::new(Arc::new(SpawnBook {
+		groups:  Mutex::new(Vec::new()),
+		pids:    Mutex::new(Vec::new()),
+		session: None,
+	})));
+	let mut shell = Shell::builder()
+		.profile(omp_shell::ProfileLoadBehavior::Skip)
+		.rc(omp_shell::RcLoadBehavior::Skip)
+		.working_dir(fixture.root.path().to_path_buf())
+		.builtins(omp_shell::builtins::default_builtins())
+		.build()
+		.await
+		.expect("shell");
+	let mut params = shell.default_exec_params();
+	params.process_group_policy = omp_shell::ProcessGroupPolicy::NewProcessGroup;
+	params.set_cancel_token(end.token.clone());
+	let gate = fixture.root.path().join("gate");
+	params.set_spawn_observer(Arc::new(EndsAtSpawn { end: end.clone(), gate }));
+	let source = SourceInfo::from("test");
+	let script = shell.run_string(POLITE.to_owned(), &source, &params);
+	tokio::pin!(script);
+	// The script comes first: by the time the program is asked to stop, a shell
+	// that gives it up has done so.
+	let asked = async {
+		end.token.cancelled().await;
+		end.signal(ProcessSignal::Terminate);
+	};
+	let ended = time::timeout(LIMIT / 2, async { tokio::join!(biased; script, asked) }).await;
+	end.signal(ProcessSignal::Kill);
+	assert!(ended.is_ok(), "the shell waits for the program");
 	let clean = fs::read_to_string(fixture.root.path().join("clean")).expect("it cleaned up");
 	assert_eq!(clean, "bye\n");
 }

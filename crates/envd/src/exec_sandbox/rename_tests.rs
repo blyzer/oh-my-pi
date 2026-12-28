@@ -260,7 +260,7 @@ fn give_default_acl(directory: &Path) {
 		)
 	};
 	assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-	assert!(omp_shell::has_default_acl(directory));
+	assert!(omp_shell::has_default_acl(directory).expect("an answer"));
 }
 
 /// New files and directories get the modes that bash and the programs of the

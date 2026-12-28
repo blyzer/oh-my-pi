@@ -50,8 +50,10 @@ const CLOCK_LAG: Duration = Duration::from_millis(100);
 /// What the rules refuse for a file.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Denied {
-	pub(super) read:  bool,
-	pub(super) write: bool,
+	pub(super) read:    bool,
+	pub(super) write:   bool,
+	/// Whether a rule of the user does, and not only omp's own.
+	pub(super) by_user: bool,
 }
 
 /// Another name of a denied file, which no rule covers.
@@ -113,8 +115,13 @@ pub(super) struct Linked {
 }
 
 impl Linked {
-	/// Looks through everything the rules deny.
-	pub(super) fn find(read_denied: &[PathBuf], write_denied: &[PathBuf]) -> Self {
+	/// Looks through everything the rules deny. `by_user` are those of them that
+	/// the user chose.
+	pub(super) fn find(
+		read_denied: &[PathBuf],
+		write_denied: &[PathBuf],
+		by_user: &[PathBuf],
+	) -> Self {
 		let mut found = Self {
 			taken:       SystemTime::now(),
 			objects:     FastHashMap::default(),
@@ -129,8 +136,9 @@ impl Linked {
 		for root in outermost(read_denied.iter().chain(write_denied)) {
 			walk(root, &skip, &mut |entry| {
 				found.add(entry, |path| Denied {
-					read:  under(path, read_denied),
-					write: under(path, write_denied),
+					read:    under(path, read_denied),
+					write:   under(path, write_denied),
+					by_user: under(path, by_user),
 				});
 				true
 			});
@@ -161,6 +169,7 @@ impl Linked {
 				let denied = denied(path);
 				object.denied.read |= denied.read;
 				object.denied.write |= denied.write;
+				object.denied.by_user |= denied.by_user;
 				object.unknown = object.unknown.saturating_sub(1);
 			},
 			Entry::Directory(path) => {
@@ -264,9 +273,11 @@ impl Linked {
 /// What a policy denies, and where other names of that are searched for.
 #[derive(Clone, Eq, PartialEq)]
 struct Rules {
-	read:   Vec<PathBuf>,
-	write:  Vec<PathBuf>,
-	search: Vec<PathBuf>,
+	read:    Vec<PathBuf>,
+	write:   Vec<PathBuf>,
+	/// Those of both that the user chose.
+	by_user: Vec<PathBuf>,
+	search:  Vec<PathBuf>,
 }
 
 /// The other names of what one set of rules denies, kept up to date for all
@@ -346,16 +357,23 @@ impl Names {
 }
 
 /// The other names of what `read` and `write` deny, as far as they lie under
-/// `search`. Waits up to [`LONGEST_WAIT`] for a search.
-pub(super) fn names(read: &[PathBuf], write: &[PathBuf], search: &[&Path]) -> Names {
+/// `search`. `by_user` are the denied paths that the user chose. Waits up to
+/// [`LONGEST_WAIT`] for a search.
+pub(super) fn names(
+	read: &[PathBuf],
+	write: &[PathBuf],
+	by_user: &[PathBuf],
+	search: &[&Path],
+) -> Names {
 	/// The rules of a few projects, the last used one at the end.
 	static SHARED: LazyLock<Mutex<Vec<Arc<Registry>>>> = LazyLock::new(Mutex::default);
 	const KEPT: usize = 8;
 
 	let rules = Rules {
-		read:   read.to_vec(),
-		write:  write.to_vec(),
-		search: search.iter().map(|path| path.to_path_buf()).collect(),
+		read:    read.to_vec(),
+		write:   write.to_vec(),
+		by_user: by_user.to_vec(),
+		search:  search.iter().map(|path| path.to_path_buf()).collect(),
 	};
 	let registry = {
 		let mut shared = SHARED.lock();
@@ -389,7 +407,7 @@ pub(super) fn names_under(denied: &[PathBuf], scope: &Path) -> Under {
 }
 
 fn names_under_within(denied: &[PathBuf], scope: &Path, wait: Duration) -> Under {
-	let index = Linked::find(&[], denied);
+	let index = Linked::find(&[], denied, &[]);
 	let mut under = Under { held: false, missed: None };
 	if index.objects.values().all(|object| object.unknown == 0) {
 		return under;
@@ -484,7 +502,7 @@ impl Registry {
 	}
 
 	fn search(&self) {
-		let mut index = Linked::find(&self.rules.read, &self.rules.write);
+		let mut index = Linked::find(&self.rules.read, &self.rules.write, &self.rules.by_user);
 		let known = self.state.lock().found.clone();
 		index.carry(&known);
 		self.state.lock().wanted = index.wanted_note();

@@ -35,33 +35,39 @@ pub fn process_umask_narrows(mode: u32) -> bool {
 }
 
 /// Whether new entries of `directory` get their permissions from a default ACL.
-/// The kernel leaves the umask out then. When the system does not say, the
-/// answer is yes, which keeps the stricter mode.
+/// The kernel leaves the umask out then.
+///
+/// # Errors
+///
+/// When the system does not say. The caller must take the stricter mode then.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[must_use]
-pub fn has_default_acl(directory: &Path) -> bool {
+pub fn has_default_acl(directory: &Path) -> io::Result<bool> {
 	use std::{ffi::CString, os::unix::ffi::OsStrExt as _, ptr};
 
-	let Ok(path) = CString::new(directory.as_os_str().as_bytes()) else {
-		return true;
-	};
+	let path = CString::new(directory.as_os_str().as_bytes())?;
 	// SAFETY: two live, NUL-terminated strings, and no buffer for a size of zero.
 	let size = unsafe {
 		libc::getxattr(path.as_ptr(), c"system.posix_acl_default".as_ptr(), ptr::null_mut(), 0)
 	};
-	size >= 0
-		|| !matches!(
-			io::Error::last_os_error().raw_os_error(),
-			Some(libc::ENODATA | libc::EOPNOTSUPP)
-		)
+	if size >= 0 {
+		return Ok(true);
+	}
+	let error = io::Error::last_os_error();
+	match error.raw_os_error() {
+		Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(false),
+		_ => Err(error),
+	}
 }
 
 /// Whether new entries of `directory` get their permissions from a default ACL.
 /// Only Linux has these; the ACLs of macOS leave the mode and the umask alone.
+///
+/// # Errors
+///
+/// Never here.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-#[must_use]
-pub const fn has_default_acl(_directory: &Path) -> bool {
-	false
+pub const fn has_default_acl(_directory: &Path) -> io::Result<bool> {
+	Ok(false)
 }
 
 /// Gives `file`, which the caller just made in `directory` with an exclusive
@@ -70,7 +76,7 @@ pub const fn has_default_acl(_directory: &Path) -> bool {
 /// stays.
 #[cfg(unix)]
 fn widen_new_file(file: &File, directory: &Path, mode: u32) {
-	if !has_default_acl(directory) {
+	if matches!(has_default_acl(directory), Ok(false)) {
 		let _ = file.set_permissions(Permissions::from_mode(mode & 0o777));
 	}
 }

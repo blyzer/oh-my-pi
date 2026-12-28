@@ -271,12 +271,15 @@ fn create_dir(
 /// it stays; the bits it took are added once the directory is there, which was
 /// never open to more users than asked for.
 ///
-/// With `by_acl` a default ACL of the directory above decides, and the kernel
-/// leaves the umask out.
+/// `by_acl` says whether a default ACL of the directory above decides; the
+/// kernel leaves the umask out then. When that could not be told, the directory
+/// is made with `mode` and nothing is added.
 #[cfg(unix)]
-fn create_dir_with_mode(place: &Place, mode: u32, by_acl: bool) -> io::Result<()> {
-	if by_acl {
-		return place.create_dir(0o777);
+fn create_dir_with_mode(place: &Place, mode: u32, by_acl: &io::Result<bool>) -> io::Result<()> {
+	match by_acl {
+		Ok(true) => return place.create_dir(0o777),
+		Err(_) => return place.create_dir(mode),
+		Ok(false) => {},
 	}
 	if mode & 0o777 & omp_shell::process_umask() == 0 {
 		return place.create_dir(mode);
@@ -287,7 +290,7 @@ fn create_dir_with_mode(place: &Place, mode: u32, by_acl: bool) -> io::Result<()
 }
 
 #[cfg(not(unix))]
-fn create_dir_with_mode(place: &Place, _mode: u32, _by_acl: bool) -> io::Result<()> {
+fn create_dir_with_mode(place: &Place, _mode: u32, _by_acl: &io::Result<bool>) -> io::Result<()> {
 	use std::fs;
 	fs::create_dir(place.path())
 }
@@ -320,17 +323,19 @@ fn create_single_dir(
 
 	// A default ACL of the directory above decides alone, unless `-m` does.
 	#[cfg(unix)]
-	let by_acl =
-		(is_parent || !config.exact) && fs_path.parent().is_some_and(omp_shell::has_default_acl);
+	let by_acl = fs_path
+		.parent()
+		.filter(|_| is_parent || !config.exact)
+		.map_or(Ok(false), omp_shell::has_default_acl);
 	#[cfg(not(unix))]
-	let by_acl = false;
+	let by_acl = Ok(false);
 
 	let created = if path_exists && host.path_policy().is_some() {
 		// Not left to the system call: what was there may be gone by now, and the
 		// path was not admitted.
 		Err(io::ErrorKind::AlreadyExists.into())
 	} else {
-		create_dir_with_mode(&place, create_mode, by_acl)
+		create_dir_with_mode(&place, create_mode, &by_acl)
 	};
 	match created {
 		Ok(()) => {
@@ -340,7 +345,7 @@ fn create_single_dir(
 			}
 
 			#[cfg(all(unix, target_os = "linux"))]
-			if !path_exists && !by_acl {
+			if !path_exists && matches!(by_acl, Ok(false)) {
 				let acl_perm_bits = fsxattr::get_acl_perm_bits_from_xattr(&fs_path);
 				if acl_perm_bits != 0 {
 					place
@@ -380,6 +385,29 @@ mod tests {
 
 	use super::Mkdir;
 	use crate::host::run_util;
+
+	/// When the system does not say whether a default ACL decides, the directory
+	/// is not open to more users than the umask of the session allows.
+	#[cfg(unix)]
+	#[test]
+	fn an_unknown_default_acl_keeps_the_umask() {
+		use std::{io, os::unix::fs::PermissionsExt as _};
+
+		use super::{Place, create_dir_with_mode};
+
+		#[cfg(target_os = "linux")]
+		omp_shell::has_default_acl(std::path::Path::new("/missing/directory"))
+			.expect_err("an unexpected error is no answer");
+		let root = tempfile::tempdir().expect("directory");
+		assert!(!omp_shell::has_default_acl(root.path()).expect("an answer"));
+		for mode in [0o700, 0o750, 0o755] {
+			let path = root.path().join(format!("{mode:o}"));
+			let unknown = Err(io::ErrorKind::PermissionDenied.into());
+			create_dir_with_mode(&Place::Named(path.clone()), mode, &unknown).expect("created");
+			let made = fs::metadata(&path).expect("entry").permissions().mode() & 0o777;
+			assert_eq!(made & !mode, 0, "{made:o} is wider than {mode:o}");
+		}
+	}
 
 	/// The mode is exact and the umask of the process stays, also with many at
 	/// once and beside threads that create files.

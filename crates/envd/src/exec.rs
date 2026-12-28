@@ -472,6 +472,10 @@ enum RunPhase {
 	/// It was cancelled, timed out, or its session is gone. Nothing of it may
 	/// act any more, and its programs get `grace` to clean up.
 	Ended { grace: Duration },
+	/// Its programs have been asked to stop, and `grace` runs.
+	Asked { grace: Duration },
+	/// Its grace is over, and its programs are killed.
+	Over,
 }
 
 /// Ends a run for everything that acts for it.
@@ -489,8 +493,6 @@ struct RunEnd {
 	/// own: the process identifier and its start generation, which tells the
 	/// program from a later one that got the same identifier.
 	loose:  Mutex<Vec<(u32, u64)>>,
-	/// Whether [`RunEnd::terminate`] has been here.
-	asked:  AtomicBool,
 }
 
 impl RunEnd {
@@ -500,12 +502,11 @@ impl RunEnd {
 			token: CancellationToken::new(),
 			spawns,
 			loose: Mutex::new(Vec::new()),
-			asked: AtomicBool::new(false),
 		}
 	}
 
 	fn ended(&self) -> bool {
-		matches!(*self.phase.lock(), RunPhase::Ended { .. })
+		!matches!(*self.phase.lock(), RunPhase::Running | RunPhase::Settled)
 	}
 
 	/// Ends the run if its script still runs, and returns whether it did. The
@@ -534,11 +535,23 @@ impl RunEnd {
 	fn close(&self) {
 		{
 			let mut phase = self.phase.lock();
-			if !matches!(*phase, RunPhase::Ended { .. }) {
-				*phase = RunPhase::Ended { grace: Duration::ZERO };
+			if matches!(*phase, RunPhase::Running | RunPhase::Settled) {
+				*phase = RunPhase::Over;
 			}
 		}
 		self.token.cancel();
+	}
+
+	/// Kills every program of the run, and from now on any that is reported.
+	fn kill(&self) {
+		let mut phase = self.phase.lock();
+		*phase = RunPhase::Over;
+		self.signal(ProcessSignal::Kill);
+	}
+
+	/// Whether no program of the run has been reported.
+	fn idle(&self) -> bool {
+		self.spawns.groups.lock().is_empty() && self.loose.lock().is_empty()
 	}
 
 	fn signal(&self, signal: ProcessSignal) {
@@ -559,25 +572,38 @@ impl RunEnd {
 	/// Asks every program of an ended run to stop, and kills after its grace
 	/// what is left. Does nothing for a run that has not ended, and nothing the
 	/// second time.
-	async fn terminate(&self) {
-		let RunPhase::Ended { grace } = *self.phase.lock() else {
-			return;
+	///
+	/// `script` is over once the run starts no more programs. A program runs for
+	/// a moment before it is reported, so without any in the books this waits
+	/// for `script`, but no longer than [`CANCEL_GRACE`]: a builtin may be
+	/// stuck.
+	async fn terminate(&self, script: impl Future) {
+		let (grace, asked) = {
+			let mut phase = self.phase.lock();
+			let RunPhase::Ended { grace } = *phase else {
+				return;
+			};
+			*phase = RunPhase::Asked { grace };
+			self.signal(ProcessSignal::Terminate);
+			(grace, time::Instant::now())
 		};
-		if self.asked.swap(true, Ordering::AcqRel)
-			|| (self.spawns.groups.lock().is_empty() && self.loose.lock().is_empty())
-		{
-			return;
-		}
-		self.signal(ProcessSignal::Terminate);
 		if !grace.is_zero() {
-			time::sleep(grace).await;
+			if self.idle() {
+				let _ = time::timeout(grace.min(CANCEL_GRACE), script).await;
+			}
+			if !self.idle() {
+				time::sleep_until(asked + grace).await;
+			}
 		}
-		self.signal(ProcessSignal::Kill);
+		self.kill();
 	}
 }
 
 impl SpawnObserver for RunEnd {
 	fn on_spawn(&self, pid: i32, pgid: Option<i32>) {
+		// Held to the end, so that the run is asked to stop either before this
+		// program is in the books or after.
+		let phase = self.phase.lock();
 		self.spawns.on_spawn(pid, pgid);
 		if pgid.is_none()
 			&& let Ok(pid) = u32::try_from(pid)
@@ -585,13 +611,27 @@ impl SpawnObserver for RunEnd {
 		{
 			self.loose.lock().push((pid, identity.start_generation));
 		}
-		// Recorded first, so a run that ends now either finds the program in its
-		// books or is seen as ended here.
-		if self.ended() {
-			if let Some(pgid) = pgid {
-				let _ = signal_process_group(pgid, ProcessSignal::Kill);
-			}
-			let _ = signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+		let kill = match *phase {
+			RunPhase::Running | RunPhase::Settled => return,
+			RunPhase::Ended { grace } | RunPhase::Asked { grace } if grace.is_zero() => true,
+			// It is asked to stop with the others.
+			RunPhase::Ended { .. } => return,
+			RunPhase::Asked { .. } => false,
+			RunPhase::Over => true,
+		};
+		match (pgid, kill) {
+			(Some(pgid), false) => {
+				let _ = signal_process_group(pgid, ProcessSignal::Terminate);
+			},
+			(None, false) => {
+				let _ = signal::kill(Pid::from_raw(pid), Signal::SIGTERM);
+			},
+			(pgid, true) => {
+				if let Some(pgid) = pgid {
+					let _ = signal_process_group(pgid, ProcessSignal::Kill);
+				}
+				let _ = signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+			},
 		}
 	}
 
@@ -599,8 +639,8 @@ impl SpawnObserver for RunEnd {
 	/// command, whose programs nobody ends here.
 	fn cancel_grace(&self) -> Duration {
 		match *self.phase.lock() {
-			RunPhase::Ended { grace } => grace,
-			RunPhase::Running | RunPhase::Settled => Duration::ZERO,
+			RunPhase::Ended { grace } | RunPhase::Asked { grace } => grace,
+			RunPhase::Running | RunPhase::Settled | RunPhase::Over => Duration::ZERO,
 		}
 	}
 }
@@ -711,7 +751,7 @@ impl Drop for UnfinishedRun {
 	fn drop(&mut self) {
 		if !self.0.finished.load(Ordering::Acquire) {
 			self.0.end.stop(Duration::ZERO);
-			self.0.end.signal(ProcessSignal::Kill);
+			self.0.end.kill();
 		}
 	}
 }
@@ -3140,12 +3180,12 @@ async fn run_session_command(
 			  request = cancel_rx.recv_async() => {
 					 let request = request.unwrap_or(CancelRequest { grace: CANCEL_GRACE });
 					 end.stop(request.grace);
-					 end.terminate().await;
+					 end.terminate(&mut execution).await;
 					 (RunTerminal::Cancelled, None)
 			  },
 			  () = &mut timeout => {
 					 end.stop(CANCEL_GRACE);
-					 end.terminate().await;
+					 end.terminate(&mut execution).await;
 					 (RunTerminal::Timeout, None)
 			  },
 		}
@@ -3181,7 +3221,7 @@ async fn run_session_command(
 	if end.ended() {
 		// The cancel may have stopped the script before anything here saw the
 		// request, so its programs may still be there.
-		end.terminate().await;
+		end.terminate(readers.closed()).await;
 		if result != RunTerminal::Timeout {
 			result = RunTerminal::Cancelled;
 		}
@@ -3227,7 +3267,9 @@ async fn run_session_command(
 			.is_some_and(NetworkMarkerScan::found);
 		(denial, marker, namespace)
 	};
-	if let Some(note) = namespace_note.filter(|_| namespace_marker) {
+	// A command that succeeds may only have printed such a text.
+	let namespace_failed = namespace_marker && matches!(result.command_end(), CommandEnd::Failed);
+	if let Some(note) = namespace_note.filter(|_| namespace_failed) {
 		let mut diags = command.diags.lock();
 		// A rerun of the same command says it once.
 		if !diags.iter().any(|diag| diag.text == note) {
@@ -3415,7 +3457,7 @@ async fn finish_session_command(
 	// On every way out: a script that came to its end leaves its `&` jobs alone,
 	// and one that was ended, also at an approval prompt, takes them with it.
 	command.control.end.settle();
-	command.control.end.terminate().await;
+	command.control.end.terminate(future::ready(())).await;
 	command.control.finished.store(true, Ordering::Release);
 	let finished = command.output.lock().finish_with_projection();
 	let (spilled_output, projection) = match finished {

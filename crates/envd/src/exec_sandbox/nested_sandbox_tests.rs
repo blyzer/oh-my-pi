@@ -213,8 +213,6 @@ async fn live_bubblewrap_a_refused_namespace_is_explained() {
 		// What Chromium and Podman print.
 		"/bin/sh -c 'echo \"FATAL:zygote_host_impl_linux.cc No usable sandbox! Update\" >&2; exit 1'",
 		"/bin/sh -c 'echo \"cannot clone: No space left on device\" >&2; exit 125'",
-		// Also when the script goes on.
-		"/usr/bin/unshare -U /bin/true || echo went on",
 	] {
 		let (output, said) = nested.run_told(script).await;
 		assert_eq!(said.matches(EXPLAINED).count(), 1, "{script}: {said}{output}");
@@ -225,6 +223,17 @@ async fn live_bubblewrap_a_refused_namespace_is_explained() {
 	}
 	let (_, said) = nested.run_told("/bin/false; echo other trouble >&2").await;
 	assert!(!said.contains(EXPLAINED), "{said}");
+	// A command that succeeds needs no reason, whatever it printed.
+	fs::write(nested.workspace().join("log"), "No usable sandbox! Update\n").expect("log");
+	for script in [
+		"/bin/grep usable log >&2",
+		"/bin/cat log >&2; echo usable",
+		"/usr/bin/unshare -U /bin/true || echo usable",
+	] {
+		let (output, said) = nested.run_told(script).await;
+		assert!(output.contains("usable"), "{script}: {output}");
+		assert!(!said.contains(EXPLAINED), "{script}: {said}");
+	}
 	let (output, said) = flat
 		.run_told("/usr/bin/unshare -U /bin/true && echo it-worked")
 		.await;
@@ -246,6 +255,42 @@ async fn live_bubblewrap_the_document_note_reaches_the_session() {
 		super::tests::run_with_diags(&host, tree.workspace(), "echo ran", limit).await;
 	assert!(output.contains("ran"), "{output}");
 	assert_eq!(said.matches("renames may not be checked").count(), 1, "{said}");
+}
+
+/// Another name of a file that only omp's own rules protect takes no namespaces
+/// away either, however deep it lies, and is protected all the same. When a
+/// rule of the user denies the file too, it is the user's.
+#[tokio::test]
+async fn live_bubblewrap_a_name_of_a_file_omp_protects_leaves_user_namespaces() {
+	if !live_bubblewrap_available() || !moves_freely() {
+		return;
+	}
+	for by_user in [false, true] {
+		let tree = Tree::new(&[], if by_user { &["key"] } else { &[] });
+		let workspace = tree.workspace();
+		for directory in [".git/hooks", "a/b", "place"] {
+			fs::create_dir_all(workspace.join(directory)).expect("directory");
+		}
+		let hook = workspace.join(".git/hooks/x");
+		if by_user {
+			fs::hard_link(workspace.join("key"), &hook).expect("hook");
+		} else {
+			fs::write(&hook, "secret\n").expect("hook");
+		}
+		fs::hard_link(&hook, workspace.join("a/b/x")).expect("another name");
+		program(workspace, SHAKE);
+		let script = format!(
+			"/usr/bin/perl try.pl {} a place; /bin/sh -c 'echo changed >> a/b/x'; /bin/mv a moved; \
+			 echo ended",
+			workspace.display()
+		);
+		let output = tree.run(&script).await;
+		assert!(output.contains("finished") && output.contains("ended"), "{output}");
+		assert_eq!(output.contains("unshare made"), !by_user, "by the user: {by_user}: {output}");
+		assert!(!output.contains("SHAKEN"), "by the user: {by_user}: {output}");
+		let kept = fs::read_to_string(workspace.join("a/b/x")).expect("still there");
+		assert_eq!(kept, "secret\n", "by the user: {by_user}: {output}");
+	}
 }
 
 /// omp's own rules take no namespaces away, wherever the workspace lies, and

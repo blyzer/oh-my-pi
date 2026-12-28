@@ -14,9 +14,10 @@ fn tree() -> (tempfile::TempDir, PathBuf) {
 
 fn registry(base: &Path, wait: Duration) -> Arc<Registry> {
 	let rules = Rules {
-		read:   vec![base.join("denied")],
-		write:  Vec::new(),
-		search: vec![base.join("work")],
+		read:    vec![base.join("denied")],
+		write:   Vec::new(),
+		by_user: Vec::new(),
+		search:  vec![base.join("work")],
 	};
 	Arc::new(Registry::new(rules, wait))
 }
@@ -59,6 +60,7 @@ fn finds_the_names_no_rule_covers() {
 		&[base.join("key")],
 		// The same place twice, as the rules have it.
 		&[base.join("git"), base.join("git/hooks")],
+		&[],
 		&[&base.join("work"), &base.join("work/deep")],
 	);
 	let mut found = names
@@ -82,6 +84,32 @@ fn finds_the_names_no_rule_covers() {
 	);
 }
 
+/// Another name tells whose rule denies its file. One of the user counts, also
+/// beside one of omp's own.
+#[test]
+fn a_name_tells_whose_rule_it_follows() {
+	let tree = tempfile::tempdir().expect("tree");
+	let base = fs::canonicalize(tree.path()).expect("canonical tree");
+	for directory in ["git", "work"] {
+		fs::create_dir(base.join(directory)).expect("directory");
+	}
+	for file in ["git/own", "git/both"] {
+		fs::write(base.join(file), "content").expect("file");
+	}
+	for (file, name) in [("git/own", "work/own"), ("git/both", "key"), ("key", "work/both")] {
+		fs::hard_link(base.join(file), base.join(name)).expect("another name");
+	}
+	let key = base.join("key");
+	let names = names(&[], &[base.join("git"), key.clone()], &[key], &[&base.join("work")]);
+	let mut found = names
+		.aliases
+		.iter()
+		.map(|alias| (alias.path.clone(), alias.denied.by_user))
+		.collect::<Vec<_>>();
+	found.sort();
+	assert_eq!(found, [(base.join("work/both"), true), (base.join("work/own"), false)]);
+}
+
 /// A name that was added since is noticed by the time of the change, however
 /// soon it came; an older file costs no second look.
 #[test]
@@ -91,7 +119,7 @@ fn a_new_name_makes_the_index_stale() {
 	fs::create_dir(path("denied")).expect("directory");
 	fs::write(path("plain"), "").expect("file");
 	std::thread::sleep(CLOCK_LAG * 2);
-	let linked = Linked::find(&[path("denied")], &[]);
+	let linked = Linked::find(&[path("denied")], &[], &[]);
 	let metadata = || {
 		File::open(path("plain"))
 			.and_then(|file| file.metadata())
@@ -377,7 +405,7 @@ fn measure_the_search() {
 	let work = base.join("work");
 	let time = |what: &str| {
 		let start = Instant::now();
-		let names = names(&[], &rules, &[&work]);
+		let names = names(&[], &rules, &[], &[&work]);
 		println!("M {what}: {} found in {:?}", names.aliases.len(), start.elapsed());
 		let start = Instant::now();
 		for _ in 0..100 {
@@ -390,7 +418,7 @@ fn measure_the_search() {
 	time("the same, one name not found in 100,000 files");
 	let start = Instant::now();
 	let status = fs::metadata(base.join("git/0/0")).expect("status");
-	let linked = Linked::find(&[], &rules);
+	let linked = Linked::find(&[], &rules, &[]);
 	println!("M the index: {:?}", start.elapsed());
 	let start = Instant::now();
 	for _ in 0..FILES {
