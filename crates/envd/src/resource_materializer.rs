@@ -13,7 +13,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use omp_core::{Hash32, hash32::Hasher};
+use omp_core::{Hash32, hash32::Hasher, process_files::names_process};
 use omp_exec::capture_entries;
 use omp_journal::blob::{BlobStore, Error};
 use omp_proto::env::v1::{
@@ -452,6 +452,7 @@ impl Inner {
 		if !canonical.starts_with(grant) {
 			return Err(MaterializationError::OutsideGrant);
 		}
+		omp_walker::refuse_process_path(&canonical)?;
 		Ok(canonical)
 	}
 
@@ -534,6 +535,9 @@ fn copy_entry(
 		let mut entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
 		entries.sort_unstable_by_key(fs::DirEntry::file_name);
 		for entry in entries {
+			if names_process(&entry.path()) {
+				continue;
+			}
 			copy_entry(
 				&entry.path(),
 				&destination.join(entry.file_name()),
@@ -552,7 +556,7 @@ fn copy_entry(
 	if next > limit {
 		return Err(MaterializationError::TooLarge { limit });
 	}
-	let mut input = fs::File::open(source)?;
+	let mut input = omp_walker::open_file(source)?;
 	let mut output = fs::File::create(destination)?;
 	#[cfg(unix)]
 	{

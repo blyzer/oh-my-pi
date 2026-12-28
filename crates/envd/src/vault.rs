@@ -15,9 +15,11 @@ use std::{
 	time::Duration,
 };
 
+use cap_std::{ambient_authority, fs::Dir};
 use omp_core::{
 	CowBytes, Str,
 	fs::replace_file_atomically,
+	process_files::{ProcessFileRefused, is_process_file, names_process},
 	project_file::{self, Containment, ProjectFileError, containment_root},
 };
 use omp_ext::workspace_trust::{
@@ -330,6 +332,9 @@ impl VaultService {
 			},
 		};
 		ensure_contained(&root, &canonical)?;
+		if names_process(&canonical) {
+			return Err(ProcessFileRefused { path: canonical }.into());
+		}
 		Ok((root, canonical))
 	}
 
@@ -341,7 +346,7 @@ impl VaultService {
 		relative: &str,
 		limit: usize,
 	) -> Result<CowBytes<'static>, VaultError> {
-		let (_, path) = self.canonical_target(vault, relative).await?;
+		let (root, path) = self.canonical_target(vault, relative).await?;
 		let metadata = tokio::fs::metadata(&path)
 			.await
 			.map_err(|source| VaultError::Io {
@@ -359,16 +364,17 @@ impl VaultService {
 		if actual > limit {
 			return Err(VaultError::Limit { limit, actual });
 		}
-		let file = tokio::fs::File::open(&path)
+		let note = path.clone();
+		let file = tokio::task::spawn_blocking(move || open_note(&root, &note))
 			.await
-			.map_err(|source| VaultError::Io {
+			.map_err(|error| VaultError::Io {
 				operation: VaultOperation::Read,
-				path: path.clone(),
-				source,
-			})?;
+				path:      path.clone(),
+				source:    error.into(),
+			})??;
 		let bound = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
 		let mut bytes = Vec::with_capacity(actual.min(limit));
-		file
+		tokio::fs::File::from_std(file)
 			.take(bound)
 			.read_to_end(&mut bytes)
 			.await
@@ -1144,6 +1150,29 @@ fn ensure_contained(root: &Path, target: &Path) -> Result<(), VaultError> {
 	}
 }
 
+/// Opens the resolved note at `path` beneath the vault's `root`.
+///
+/// The open walks from the root's handle and follows no link out of it, so the
+/// file is inside the vault even if a directory was swapped after `path` was
+/// resolved. A process's file in procfs is refused, judged by its descriptor.
+fn open_note(root: &Path, path: &Path) -> Result<fs::File, VaultError> {
+	let relative = path
+		.strip_prefix(root)
+		.map_err(|_| VaultError::Escape { path: path.to_path_buf() })?;
+	let file = Dir::open_ambient_dir(root, ambient_authority())
+		.and_then(|root| root.open(relative))
+		.map_err(|source| VaultError::Io {
+			operation: VaultOperation::Read,
+			path: path.to_path_buf(),
+			source,
+		})?
+		.into_std();
+	if is_process_file(&file) {
+		return Err(ProcessFileRefused { path: path.to_path_buf() }.into());
+	}
+	Ok(file)
+}
+
 /// Largest `vaults.toml` read: a name-to-root table, never a document.
 const VAULTS_FILE_LIMIT: u64 = 256 * 1024;
 
@@ -1285,6 +1314,9 @@ pub enum VaultError {
 	/// read.
 	#[error(transparent)]
 	File(#[from] ProjectFileError),
+	/// The path belongs to a process in procfs.
+	#[error(transparent)]
+	ProcessFile(#[from] ProcessFileRefused),
 	/// Filesystem operation failed.
 	#[error("cannot {operation} vault path {path}")]
 	Io {
@@ -1929,6 +1961,53 @@ mod tests {
 			service.obsidian_read("notes", "note.md").await,
 			Err(VaultError::ObsidianTimeout { operation: ObsidianOperation::Read, .. })
 		));
+	}
+
+	/// The path was resolved while `sub` was a directory, and `sub` became a
+	/// link out of the vault before the open.
+	#[cfg(unix)]
+	#[test]
+	fn a_note_swapped_for_an_escaping_link_is_not_opened() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let root = temp.path().join("notes");
+		let outside = temp.path().join("outside");
+		fs::create_dir_all(root.join("kept")).expect("vault root");
+		fs::create_dir_all(&outside).expect("outside root");
+		fs::write(root.join("kept/note"), "note").expect("note");
+		fs::write(outside.join("note"), "nope").expect("outside file");
+		std::os::unix::fs::symlink(&outside, root.join("sub")).expect("escape link");
+		assert!(open_note(&root, &root.join("kept/note")).is_ok());
+		assert!(open_note(&root, &root.join("sub/note")).is_err());
+	}
+
+	/// A vault rooted at `/` contains procfs, so containment alone does not
+	/// keep process files out.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn process_files_are_refused_in_a_vault_that_contains_procfs() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let config = temp.path().join("vaults.toml");
+		write_config(&config, &[("all", Path::new("/"))]);
+		let service = VaultService::load_layered(
+			&VaultPaths {
+				user:    config,
+				project: temp.path().join("missing"),
+				root:    temp.path().to_path_buf(),
+			},
+			WorkspaceTrust::Untrusted,
+		)
+		.expect("vault service");
+		for relative in ["proc/self/environ", "proc/self/maps"] {
+			let read = service.read("all", relative, 1 << 20).await.map(drop);
+			assert!(matches!(read, Err(VaultError::ProcessFile(_))), "{relative}: {read:?}");
+		}
+		let listed = service.list("all", "proc/self", 64).await.map(drop);
+		assert!(matches!(listed, Err(VaultError::ProcessFile(_))), "{listed:?}");
+		assert!(service.read("all", "proc/version", 1 << 20).await.is_ok());
+
+		// `self` names no process until it is opened, so the descriptor decides.
+		let opened = open_note(Path::new("/"), Path::new("/proc/self/environ")).map(drop);
+		assert!(matches!(opened, Err(VaultError::ProcessFile(_))), "{opened:?}");
 	}
 
 	#[cfg(unix)]

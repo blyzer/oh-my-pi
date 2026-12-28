@@ -496,6 +496,13 @@ impl Host {
 			.is_some_and(|wrapper| wrapper.launcher().is_some())
 	}
 
+	/// Whether a walk may enter the directories procfs keeps for each process:
+	/// only with neither a sandbox launcher nor a path policy, when every
+	/// other builtin reads them too.
+	pub fn walks_enter_processes(&self) -> bool {
+		self.path_policy.is_none() && !self.kernel_sandbox_active()
+	}
+
 	/// Returns whether the active process scope permits observing `pid`.
 	pub fn may_observe(&self, pid: i32) -> bool {
 		self

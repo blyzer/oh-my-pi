@@ -21,7 +21,10 @@ use model::{
 	Evidence, Finding, KnowledgeBase, Location, Operation, Plan, Producer, Provenance, Remediation,
 	Scan, State, Validation, validation_evidence,
 };
-use omp_core::{CowBytes, Hash32, Str, Ulid};
+use omp_core::{
+	CowBytes, Hash32, Str, Ulid,
+	process_files::{self, names_process},
+};
 use omp_tools::{
 	read::{
 		Fault as ReadFault,
@@ -457,7 +460,7 @@ impl SecurityScanService {
 		if fs::metadata(&input).map_err(|_| Fault::Storage)?.len() > MAX_SARIF_BYTES {
 			return Err(Fault::InvalidSarif);
 		}
-		let bytes = fs::read(&input).map_err(|_| Fault::Storage)?;
+		let bytes = process_files::read(&input).map_err(|_| Fault::Storage)?;
 		let value: Value = serde_json::from_slice(&bytes).map_err(|_| Fault::InvalidSarif)?;
 		let mut scan = sarif::import(value, &self.root, &input)?;
 		scan.sarif = Some(sarif::export(&scan, &self.root));
@@ -1173,7 +1176,7 @@ fn scan_workspace(
 		if metadata.len() > MAX_FILE_BYTES {
 			continue;
 		}
-		let bytes = fs::read(&path).map_err(|_| Fault::Storage)?;
+		let bytes = process_files::read(&path).map_err(|_| Fault::Storage)?;
 		let Ok(text) = std::str::from_utf8(&bytes) else {
 			continue;
 		};
@@ -1444,7 +1447,7 @@ fn tree_digest(
 				continue;
 			}
 			material.extend_from_slice(path.to_string_lossy().as_bytes());
-			material.extend_from_slice(&fs::read(full).map_err(|_| Fault::Storage)?);
+			material.extend_from_slice(&process_files::read(&full).map_err(|_| Fault::Storage)?);
 		}
 	}
 	Ok(Str::new(Hash32::sum(&material).to_hex().as_str()))
@@ -1506,7 +1509,7 @@ fn knowledge_bases(root: &Path, paths: Vec<Str>) -> Result<Vec<KnowledgeBase>, F
 		.into_iter()
 		.map(|path| {
 			let full = workspace_path(root, &path, true)?;
-			let bytes = fs::read(&full).map_err(|_| Fault::Storage)?;
+			let bytes = process_files::read(&full).map_err(|_| Fault::Storage)?;
 			Ok(KnowledgeBase {
 				path,
 				sha256: Str::new(Hash32::sum(&bytes).to_hex().as_str()),
@@ -1626,7 +1629,9 @@ fn collect_files(
 			continue;
 		}
 		if kind.is_dir() {
-			collect_files(root, &path, paths, cancellation)?;
+			if !names_process(&path) {
+				collect_files(root, &path, paths, cancellation)?;
+			}
 		} else if kind.is_file() {
 			paths.push(path);
 		}

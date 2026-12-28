@@ -302,7 +302,7 @@ fn copy_artifact_entries(source: &Path, destination: &Path) -> Result<(), io::Er
 					"local artifact destination is a symbolic link",
 				));
 			}
-			fs::copy(entry.path(), destination)?;
+			omp_core::process_files::copy(&entry.path(), &destination)?;
 		}
 	}
 	Ok(())
@@ -484,7 +484,7 @@ impl Resolve for LocalResolver {
 				)),
 			});
 		}
-		let bytes = fs::read(&target).map_err(io_fault)?;
+		let bytes = omp_core::process_files::read(&target).map_err(io_fault)?;
 		let sniff = &bytes[..bytes.len().min(SNIFF_BYTES)];
 		if !image && (sniff.contains(&0) || str::from_utf8(sniff).is_err()) {
 			return Err(binary_fault(resource));

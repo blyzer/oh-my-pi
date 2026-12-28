@@ -283,6 +283,19 @@ pub fn is_supported_extension(path: &Path) -> bool {
 		})
 }
 
+/// Parsing options whose linked images, which `usvg` opens by the path the
+/// document names, leave out a process's files.
+fn svg_options() -> resvg::usvg::Options<'static> {
+	let load = resvg::usvg::ImageHrefResolver::default_string_resolver();
+	let mut options = resvg::usvg::Options::default();
+	options.image_href_resolver.resolve_string =
+		Box::new(move |href: &str, options: &resvg::usvg::Options<'_>| {
+			omp_walker::refuse_process_path(&options.get_abs_path(Path::new(href))).ok()?;
+			load(href, options)
+		});
+	options
+}
+
 /// Rasterizes SVG or gzip-compressed SVGZ bytes to a bounded PNG.
 ///
 /// The source is rejected above the ordinary image input limit, including
@@ -305,8 +318,8 @@ pub fn rasterize_svg(source: &[u8], gzip: bool) -> Result<Bytes, SvgRasterFault>
 	} else {
 		source
 	};
-	let tree = resvg::usvg::Tree::from_data(source, &resvg::usvg::Options::default())
-		.map_err(SvgRasterFault::Parse)?;
+	let tree =
+		resvg::usvg::Tree::from_data(source, &svg_options()).map_err(SvgRasterFault::Parse)?;
 	let size = tree.size();
 	let scale = (SVG_IMAGE_MAX_EDGE as f32 / size.width().max(size.height())).min(1.0);
 	let width = (size.width() * scale)
@@ -1127,5 +1140,31 @@ mod tests {
 		assert!(encoded.was_animated);
 		assert!(!encoded.animation_preserved);
 		assert_reported_dimensions_match_bytes(&encoded);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn svg_images_linked_from_a_process_are_left_out() {
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let command = process.directory().join("cmdline");
+		let directory = tempfile::tempdir().expect("directory");
+		let plain = directory.path().join("plain.gif");
+		std::fs::write(&plain, crate::marked_process::MARKED_COMMAND).expect("plain image");
+		// `usvg` loads no path without an extension, so a link has to supply one.
+		let linked = directory.path().join("linked.gif");
+		std::os::unix::fs::symlink(&command, &linked).expect("process link");
+
+		let options = svg_options();
+		let load = |path: &Path| {
+			(options.image_href_resolver.resolve_string)(path.to_str().expect("UTF-8"), &options)
+		};
+		assert!(load(&plain).is_some());
+		assert!(load(&command).is_none());
+		assert!(load(&linked).is_none());
+		let unguarded = resvg::usvg::ImageHrefResolver::default_string_resolver();
+		assert!(
+			unguarded(linked.to_str().expect("UTF-8"), &options).is_some(),
+			"the marker must pass for an image, or this test proves nothing"
+		);
 	}
 }

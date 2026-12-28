@@ -12,7 +12,9 @@ use std::{
 	},
 };
 
-use omp_core::{Str, StrMut, sf};
+#[cfg(unix)]
+use omp_core::process_files::is_process_file;
+use omp_core::{Str, StrMut, process_files::names_process, sf};
 use omp_sandbox::{
 	Capability, CommandWrapper, DegradationPolicy, EnvironmentSource, NetworkMode,
 	RUNTIME_READ_ROOTS, ResourceLimits, Runner, SandboxError, SandboxSpec, WriteMode,
@@ -1185,66 +1187,6 @@ impl FilePolicy {
 			Err(Self::denied(path, access).into())
 		}
 	}
-}
-
-/// Whether the resolved `path` is a process's own directory in procfs or lies
-/// in one: `/proc/<pid>`, where `self` and `thread-self` resolve, or a numeric
-/// component of a procfs mounted elsewhere.
-///
-/// A component that cannot be inspected counts as one, except a missing one:
-/// it has nothing to open, and [`is_process_file`] judges the descriptor if it
-/// appears before the open.
-#[cfg(target_os = "linux")]
-fn names_process(path: &Path) -> bool {
-	use rustix::{
-		fs::{PROC_SUPER_MAGIC, statfs},
-		io::Errno,
-	};
-
-	fn is_number(name: &OsStr) -> bool {
-		name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
-	}
-
-	if let Ok(inside) = path.strip_prefix("/proc") {
-		return inside
-			.components()
-			.next()
-			.is_some_and(|first| is_number(first.as_os_str()));
-	}
-	path
-		.ancestors()
-		.filter(|prefix| prefix.file_name().is_some_and(is_number))
-		.any(|prefix| match statfs(prefix) {
-			Ok(filesystem) => filesystem.f_type == PROC_SUPER_MAGIC,
-			Err(error) => !matches!(error, Errno::NOENT | Errno::NOTDIR),
-		})
-}
-
-/// Only Linux's procfs opens a process's memory and environment as files.
-#[cfg(not(target_os = "linux"))]
-const fn names_process(_path: &Path) -> bool {
-	false
-}
-
-/// Whether the open `file` is one procfs keeps for a process, judged by the
-/// path the kernel reports for the descriptor. A descriptor that cannot be
-/// inspected counts as one.
-#[cfg(target_os = "linux")]
-fn is_process_file(file: &fs::File) -> bool {
-	use std::os::fd::AsRawFd as _;
-
-	match rustix::fs::fstatfs(file) {
-		Ok(filesystem) if filesystem.f_type != rustix::fs::PROC_SUPER_MAGIC => false,
-		Ok(_) => fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-			.map_or(true, |path| names_process(&path)),
-		Err(_) => true,
-	}
-}
-
-/// See [`names_process`].
-#[cfg(all(unix, not(target_os = "linux")))]
-const fn is_process_file(_file: &fs::File) -> bool {
-	false
 }
 
 /// Whether `metadata` describes a character device a sandboxed command must not

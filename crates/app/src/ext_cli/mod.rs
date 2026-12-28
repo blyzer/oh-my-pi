@@ -14,7 +14,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use futures::StreamExt as _;
 use miette::{Diagnostic, IntoDiagnostic as _, miette};
-use omp_core::{Hash32, Str, base64, encoding::hex, sf};
+use omp_core::{Hash32, Str, base64, encoding::hex, process_files, sf};
 use omp_driver::{plugin_commands::PluginCommandSet, workspace_trust::evaluate_workspace};
 use omp_env::{BundleFile, pack_bundle, unpack_bundle};
 use omp_ext::{
@@ -3339,7 +3339,7 @@ fn read_development_manifest(root: &Path) -> miette::Result<DeploymentManifest> 
 	if !path.is_file() {
 		return Ok(DeploymentManifest::default());
 	}
-	let text = fs::read_to_string(path).into_diagnostic()?;
+	let text = process_files::read_to_string(&path).into_diagnostic()?;
 	let manifest = DeploymentManifest::parse(&text).map_err(extension_failure)?;
 	manifest.validate().map_err(extension_failure)?;
 	Ok(manifest)
@@ -3378,7 +3378,7 @@ fn read_installed_manifest_value(
 	let Some(path) = installed_manifest_path(installed) else {
 		return Ok(None);
 	};
-	toml::from_str(&fs::read_to_string(path).into_diagnostic()?)
+	toml::from_str(&process_files::read_to_string(&path).into_diagnostic()?)
 		.map(Some)
 		.into_diagnostic()
 }

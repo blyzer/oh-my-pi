@@ -18,7 +18,7 @@ use omp_ai::{
 	AnswerBody, Call, CallMeta, ChatEvent, ChatRequest, ChatStream, ContentPart, ExecutionBudget,
 	Message, NegotiationPolicy, OperationCall, RequestId, Role, Sampling, Setting, Target,
 };
-use omp_core::{FastHashMap, Hash32, SecretString, Str, StrMut, Ulid, sf};
+use omp_core::{FastHashMap, Hash32, SecretString, Str, StrMut, Ulid, process_files, sf};
 use omp_dom::{Op, PropKey, Txn, Value};
 use omp_envd::fetch_host::{FetchHostNamer, NETWORK_APPROVAL_KIND, NamedFetches};
 use omp_ext::workspace_trust::WorkspaceTrust;
@@ -4240,7 +4240,7 @@ fn session_local_tree(journal: &Path) -> Option<PathBuf> {
 
 fn copy_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 	let result = (|| {
-		let mut source = fs::File::open(source)?;
+		let mut source = process_files::open_file(source)?;
 		let mut destination = fs::OpenOptions::new()
 			.write(true)
 			.create_new(true)

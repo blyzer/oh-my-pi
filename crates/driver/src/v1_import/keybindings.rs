@@ -45,7 +45,7 @@ use std::{
 };
 
 use omp_con::{ConError, Ctx, Source, Value, normalize_chord};
-use omp_core::{FastHashSet, Str};
+use omp_core::{FastHashSet, Str, process_files};
 use serde::{
 	Deserialize, Deserializer,
 	de::{IgnoredAny, MapAccess, Visitor},
@@ -371,7 +371,7 @@ impl<'de> Deserialize<'de> for V1Bindings {
 }
 
 fn read_bindings(path: &Path) -> Result<V1Bindings, KeybindingsImportError> {
-	let text = std::fs::read_to_string(path)
+	let text = process_files::read_to_string(path)
 		.map_err(|source| KeybindingsImportError::Read { path: path.to_owned(), source })?;
 	if path
 		.extension()

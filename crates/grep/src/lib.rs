@@ -26,7 +26,7 @@ use bytecount::count;
 use grep_matcher::Matcher;
 use grep_pcre2::{RegexMatcher as PcreMatcher, RegexMatcherBuilder as PcreMatcherBuilder};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files::is_process_file, sf};
 use omp_walker::{
 	CompiledWalkGlob, DirectoryErrorMode, FileCandidate, FollowLinks, SizeHintPolicy, WalkDetail,
 	WalkFilter, WalkOrder, WalkRequest,
@@ -793,6 +793,8 @@ fn grep_stream_inner<S: GrepSink>(
 	let deadline = Deadline::new(options.timeout_ms);
 	deadline.check().map_err(GrepStreamError::Grep)?;
 	let target = resolve_search_path(options.path.as_str()).map_err(GrepStreamError::Grep)?;
+	omp_walker::refuse_process_path(&target)
+		.map_err(|error| GrepStreamError::Grep(GrepError::Search { cause: Box::new(error) }))?;
 	let metadata = fs::metadata(&target)
 		.map_err(|_| GrepStreamError::Grep(GrepError::PathNotFound { path: options.path.clone() }))?;
 	let matcher = CompiledGrep::new(options.pattern.as_str(), RegexOptions {
@@ -1414,19 +1416,29 @@ impl GrepSink for AggregateGrepCollector {
 	}
 }
 
+/// Opens a file to search; `None` skips one that is gone, unreadable, or a
+/// process's own in procfs. The target's path is judged before the search and
+/// each directory by the walk, so only the descriptor is left to judge.
+fn open_searchable(path: &Path) -> io::Result<Option<File>> {
+	match File::open(path) {
+		Ok(file) if is_process_file(&file) => Ok(None),
+		Ok(file) => Ok(Some(file)),
+		Err(error)
+			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+		{
+			Ok(None)
+		},
+		Err(error) => Err(error),
+	}
+}
+
 fn read_file_bytes_with_size(
 	path: &Path,
 	size_hint: Option<u64>,
 	buffer: &mut Vec<u8>,
 ) -> io::Result<ReadFile> {
-	let file = match File::open(path) {
-		Ok(file) => file,
-		Err(error)
-			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
-		{
-			return Ok(ReadFile::Skipped);
-		},
-		Err(error) => return Err(error),
+	let Some(file) = open_searchable(path)? else {
+		return Ok(ReadFile::Skipped);
 	};
 	let size = if let Some(size) = size_hint {
 		size
@@ -1448,14 +1460,8 @@ fn read_file_bytes_with_size(
 }
 
 fn read_file_prefix(path: &Path, buffer: &mut Vec<u8>) -> io::Result<ReadFile> {
-	let file = match File::open(path) {
-		Ok(file) => file,
-		Err(error)
-			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
-		{
-			return Ok(ReadFile::Skipped);
-		},
-		Err(error) => return Err(error),
+	let Some(file) = open_searchable(path)? else {
+		return Ok(ReadFile::Skipped);
 	};
 	let metadata = file.metadata()?;
 	if !metadata.is_file() {
@@ -1865,5 +1871,61 @@ mod tests {
 		let mut options = options("needle");
 		options.timeout_ms = Some(0);
 		assert!(matches!(search(b"needle", &options), Err(GrepError::Timeout { timeout_ms: 0 })));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_by_name_and_left_out_of_walks() {
+		use std::{
+			os::unix::fs::symlink,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", "read line"])
+			.env_clear()
+			.env("OMP_READ_HOLE", "needle")
+			.stdin(Stdio::piped())
+			.spawn()
+			.expect("child");
+		let process = PathBuf::from(format!("/proc/{}", child.id()));
+		let root = TempDir::new();
+		fs::write(root.0.join("plain.txt"), "needle\n").unwrap();
+		symlink(&process, root.0.join("process")).unwrap();
+		symlink(process.join("environ"), root.0.join("environ.txt")).unwrap();
+
+		let search_path = |pattern: &str, path: &Path| {
+			let mut options = options(pattern);
+			options.path = Str::from(path.to_string_lossy());
+			grep(&options)
+		};
+		let named = [process.join("environ"), process, root.0.join("environ.txt")]
+			.map(|path| search_path("needle", &path));
+		let mut sink = RecordingSink::default();
+		let opened = CompiledGrep::new("needle", RegexOptions::default())
+			.unwrap()
+			.search_file(
+				&root.0.join("environ.txt"),
+				"environ.txt",
+				StreamOptions::default(),
+				&mut sink,
+			);
+		let walked = search_path("needle", &root.0);
+		let _ = child.kill();
+		let _ = child.wait();
+
+		for result in named {
+			let Err(GrepError::Search { cause }) = result else {
+				panic!("a named process path was searched");
+			};
+			assert!(cause.to_string().starts_with("refused: "), "{cause}");
+		}
+		assert_eq!(opened.map(|summary| summary.files_searched).ok(), Some(0));
+		assert!(sink.records.is_empty());
+		let walked = walked.unwrap();
+		assert_eq!((walked.files_searched, walked.total_matches), (1, 1));
+		assert_eq!(walked.matches[0].path.as_str(), "plain.txt");
+		let meminfo = search_path("MemTotal", Path::new("/proc/meminfo")).unwrap();
+		assert_eq!(meminfo.total_matches, 1);
 	}
 }

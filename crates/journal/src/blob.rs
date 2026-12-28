@@ -31,7 +31,12 @@ use std::{
 use bytes::Bytes;
 use cap_std::{ambient_authority, fs::Dir};
 use omp_ar::{Archive, Format};
-use omp_core::{FastHashSet, Hash32, Str, encoding::hex::ArrayStr, hash32::Hasher};
+use omp_core::{
+	FastHashSet, Hash32, Str,
+	encoding::hex::ArrayStr,
+	hash32::Hasher,
+	process_files::{self, ProcessFileRefused, is_process_file},
+};
 use serde::{
 	Deserialize, Deserializer, Serialize, Serializer,
 	de::{self, Visitor},
@@ -642,7 +647,7 @@ impl BlobStore {
 	/// Returns [`Error::NotFound`] when the blob is absent, [`Error::Corrupt`]
 	/// when its length is wrong, or [`Error::Io`] for another read failure.
 	pub fn get(&self, reference: &BlobRef) -> Result<Bytes, Error> {
-		let data = fs::read(self.path(reference)).map_err(map_read_error)?;
+		let data = process_files::read(&self.path(reference)).map_err(map_read_error)?;
 		let actual = usize_to_u64(data.len())?;
 		if actual != reference.size {
 			return Err(Error::Corrupt { expected: reference.size, actual });
@@ -664,7 +669,11 @@ impl BlobStore {
 	/// [`Error::Io`] when metadata or positioning fails.
 	pub fn open_range(&self, hash: Hash32, offset: u64, length: u64) -> Result<BlobRange, Error> {
 		let probe = BlobRef { hash, size: 0 };
-		let mut file = File::open(self.path(&probe)).map_err(map_read_error)?;
+		let path = self.path(&probe);
+		let mut file = File::open(&path).map_err(map_read_error)?;
+		if is_process_file(&file) {
+			return Err(Error::Io(ProcessFileRefused { path }.into()));
+		}
 		let size = file.metadata()?.len();
 		if offset > size {
 			return Err(Error::RangeOutOfBounds { offset, size });
@@ -1293,6 +1302,23 @@ mod tests {
 		fs::write(store.path(&reference), b"tampered").unwrap();
 
 		assert!(!store.verify(&reference).unwrap());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_blob_that_links_to_a_process_file_is_refused() {
+		let directory = tempdir().unwrap();
+		let store = BlobStore::open(directory.path()).unwrap();
+		let mut reference = store.put(b"original").unwrap();
+		let path = store.path(&reference);
+		fs::remove_file(&path).unwrap();
+		std::os::unix::fs::symlink("/proc/self/environ", &path).unwrap();
+		// The right size, so that only the refusal can stop the read.
+		reference.size = fs::read("/proc/self/environ").unwrap().len() as u64;
+
+		let refused = |result: Result<(), Error>| matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied);
+		assert!(refused(store.get(&reference).map(drop)));
+		assert!(refused(store.open_range(reference.hash, 0, 0).map(drop)));
 	}
 
 	#[test]

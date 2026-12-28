@@ -20,7 +20,12 @@ use http::{
 	header::{ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
 };
 use omp_cache::document_cache::{DocumentCache, DocumentCacheKey};
-use omp_core::{Hash32, Str, dirs::home_dir, sf, shorten_home_path};
+use omp_core::{
+	Hash32, Str,
+	dirs::home_dir,
+	process_files::{self, ProcessFileRefused, names_process},
+	sf, shorten_home_path,
+};
 use omp_tool::Diag;
 use omp_tools::read::{
 	DirectoryEntry, DirectorySource, Fault, ReadLease, ReadSources, SNAPSHOT_MAX_BYTES,
@@ -613,6 +618,9 @@ impl ReadSourceAdapter {
 		let canonical = tokio::fs::canonicalize(&candidate)
 			.await
 			.map_err(|error| source_io("canonicalize", authored, error))?;
+		if names_process(&canonical) {
+			return Err(Fault::source(ProcessFileRefused { path: candidate }));
+		}
 		let metadata = tokio::fs::metadata(&canonical)
 			.await
 			.map_err(|error| source_io("stat", authored, error))?;
@@ -767,8 +775,14 @@ impl ReadLease for ReadDocumentLease {
 	}
 }
 
+/// Reads a whole file unless procfs keeps it for a process.
+async fn read_file(path: &str) -> io::Result<Vec<u8>> {
+	let path = PathBuf::from(path);
+	task::spawn_blocking(move || process_files::read(&path)).await?
+}
+
 async fn open_filesystem_lease(io_path: Str, source_path: Str) -> Result<ReadDocumentLease, Fault> {
-	let bytes = tokio::fs::read(io_path.as_str())
+	let bytes = read_file(&io_path)
 		.await
 		.map(Bytes::from)
 		.map_err(|error| source_io("read", &io_path, error))?;
@@ -872,7 +886,7 @@ impl ReadSources for ReadSourceAdapter {
 	}
 
 	async fn read_bytes(&self, path: Str) -> Result<Bytes, Fault> {
-		tokio::fs::read(path.as_str())
+		read_file(&path)
 			.await
 			.map(Bytes::from)
 			.map_err(|error| source_io("read", &path, error))
@@ -882,11 +896,14 @@ impl ReadSources for ReadSourceAdapter {
 		if max_bytes == 0 {
 			return Ok(Bytes::new());
 		}
-		let file = tokio::fs::File::open(path.as_str())
+		let target = PathBuf::from(path.as_str());
+		let file = task::spawn_blocking(move || omp_walker::open_file(&target))
 			.await
+			.map_err(io::Error::from)
+			.flatten()
 			.map_err(|error| source_io("read", &path, error))?;
 		let mut prefix = Vec::with_capacity(max_bytes);
-		file
+		tokio::fs::File::from_std(file)
 			.take(u64::try_from(max_bytes).unwrap_or(u64::MAX))
 			.read_to_end(&mut prefix)
 			.await
@@ -901,6 +918,7 @@ impl ReadSources for ReadSourceAdapter {
 	) -> impl Future<Output = Result<DirectorySource, Fault>> + Send + '_ {
 		ready((|| {
 			let root = PathBuf::from(path.as_str());
+			omp_walker::refuse_process_path(&root).map_err(Fault::source)?;
 			let request = WalkRequest::new(root.clone())
 				.hidden(true)
 				.gitignore(false)
@@ -1088,6 +1106,9 @@ fn float_to_u64(value: f64) -> u64 {
 }
 
 fn source_io(action: &str, path: &str, error: io::Error) -> Fault {
+	if let Some(refused) = omp_walker::process_refusal(&error) {
+		return Fault::source(refused);
+	}
 	Fault::source(format!("Cannot {action} '{path}': {error}"))
 }
 

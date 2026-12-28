@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files, sf};
 use omp_edit::store::file_hash;
 use omp_tool::FetchEffects;
 use omp_tools::{
@@ -950,6 +950,7 @@ fn resolve_literal_grep_target(
 ) -> Result<Option<GrepTarget>, grep::Fault> {
 	let input = normalize_input(input);
 	let literal = resolve_input_path(host.root(), &input);
+	omp_walker::refuse_process_path(&literal).map_err(grep_workspace_message)?;
 	let metadata = match fs::metadata(&literal) {
 		Ok(metadata) => metadata,
 		Err(error) if is_missing(&error) => return Ok(None),
@@ -970,6 +971,7 @@ fn resolve_grep_target(
 ) -> Result<Option<GrepTarget>, grep::Fault> {
 	let input = normalize_input(input);
 	let literal = resolve_input_path(host.root(), &input);
+	omp_walker::refuse_process_path(&literal).map_err(grep_workspace_message)?;
 	match fs::metadata(&literal) {
 		Ok(metadata) => {
 			let canonical = fs::canonicalize(&literal).map_err(grep_workspace_message)?;
@@ -987,6 +989,7 @@ fn resolve_grep_target(
 		return Ok(None);
 	};
 	let base = resolve_input_path(host.root(), &parsed.base);
+	omp_walker::refuse_process_path(&base).map_err(grep_workspace_message)?;
 	let metadata = match fs::metadata(&base) {
 		Ok(metadata) => metadata,
 		Err(error) if is_missing(&error) => return Ok(None),
@@ -1009,7 +1012,7 @@ fn prepare_grep_snapshot(source_key: Str, path: &Path) -> Option<SearchSnapshot>
 	if metadata.len() > SNAPSHOT_MAX_BYTES {
 		return None;
 	}
-	let bytes = Bytes::from(fs::read(path).ok()?);
+	let bytes = Bytes::from(process_files::read(path).ok()?);
 	let text = snapshot_text(&bytes)?;
 	let revision = Bytes::from(file_hash(&text));
 	Some(SearchSnapshot { source_key, revision, bytes })
@@ -1125,6 +1128,7 @@ fn glob_blocking(
 			return Err(glob::Fault::RootSearch);
 		}
 		let literal_path = resolve_input_path(host.root(), &input);
+		omp_walker::refuse_process_path(&literal_path).map_err(glob_workspace_message)?;
 		let (parsed, metadata, target_path) = match fs::metadata(&literal_path) {
 			Ok(metadata) => (
 				FindPattern { base: input.clone(), pattern: "**/*".to_owned(), has_glob: false },
@@ -1137,6 +1141,7 @@ fn glob_blocking(
 					return Err(glob::Fault::RootSearch);
 				}
 				let target_path = resolve_input_path(host.root(), &parsed.base);
+				omp_walker::refuse_process_path(&target_path).map_err(glob_workspace_message)?;
 				match fs::metadata(&target_path) {
 					Ok(metadata) => (parsed, metadata, target_path),
 					Err(error) if is_missing(&error) => {

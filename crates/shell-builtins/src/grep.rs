@@ -1082,7 +1082,8 @@ fn search_dir<M: Matcher, W: Write>(
 	out: &mut W,
 	had_error: &mut bool,
 ) -> io::Result<bool> {
-	let request = grep_walk_request(resolved, follow_links);
+	let request =
+		grep_walk_request(resolved, follow_links).enter_processes(host.walks_enter_processes());
 	let mut any = false;
 	let had_error_state = cell::Cell::new(*had_error);
 	let cancel = host.cancel_flag();

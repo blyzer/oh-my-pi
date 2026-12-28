@@ -272,9 +272,10 @@ pub fn resolve_search_path(path: &str) -> Result<PathBuf, WalkError<String>> {
 	Ok(fs::canonicalize(&root).unwrap_or(root))
 }
 
-fn collect_entries_uncached<H, E>(
+pub fn collect_entries_uncached<H, E>(
 	root: &Path,
 	mut options: WalkOptions,
+	enter_processes: bool,
 	heartbeat: &H,
 ) -> Result<CollectedEntries, WalkError<String>>
 where
@@ -284,8 +285,10 @@ where
 	options.cache = false;
 	// The public collect API keeps its `E = String` contract (#408); the
 	// heartbeat fault renders once here.
-	// lintx-allow: error-format collect API E=String contract
-	collect_entries_native(root, options, || heartbeat().map_err(|err| err.to_string()))
+	collect_entries_native(root, options, enter_processes, || {
+		// lintx-allow: error-format collect API E=String contract
+		heartbeat().map_err(|err| err.to_string())
+	})
 }
 
 fn get_or_scan<H, E>(
@@ -299,7 +302,7 @@ where
 {
 	let ttl = *CACHE_TTL_MS;
 	if ttl == 0 {
-		return collect_entries_uncached(root, options, heartbeat);
+		return collect_entries_uncached(root, options, false, heartbeat);
 	}
 
 	let key = cache_key(root, options);
@@ -316,7 +319,7 @@ where
 		SCAN_CACHE.remove(&key);
 	}
 
-	let scan = collect_entries_uncached(root, options, heartbeat)?;
+	let scan = collect_entries_uncached(root, options, false, heartbeat)?;
 	SCAN_CACHE.insert(key, CacheEntry { created_at: now, entries: scan.entries.clone() });
 	evict_oldest();
 	Ok(CollectedEntries { entries: scan.entries, cache_age_ms: 0 })
@@ -334,7 +337,7 @@ where
 	if options.cache {
 		get_or_scan(root, options, &heartbeat)
 	} else {
-		collect_entries_uncached(root, options, &heartbeat)
+		collect_entries_uncached(root, options, false, &heartbeat)
 	}
 }
 

@@ -24,6 +24,8 @@ pub mod ext_updates;
 pub mod headless;
 pub mod keybindings;
 pub mod legacy_settings;
+#[cfg(all(test, target_os = "linux"))]
+mod marked_process;
 pub mod placement_credentials;
 pub mod plugin_commands;
 pub mod plugin_hooks;

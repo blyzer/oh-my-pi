@@ -13,7 +13,7 @@ use std::{
 };
 
 use omp_catalog::ProviderId;
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use serde::Deserialize;
 use strum::{Display, EnumString, IntoStaticStr};
 use thiserror::Error;
@@ -312,7 +312,7 @@ fn decode_legacy(
 	path: &Path,
 	format: LegacyFormat,
 ) -> Result<LegacyModelsConfig, ModelsImportError> {
-	let text = fs::read_to_string(path)?;
+	let text = process_files::read_to_string(path)?;
 	Ok(match format {
 		LegacyFormat::Toml => toml::from_str(&text)?,
 		LegacyFormat::Json => omp_core::slopjson::from_str(&text)?,

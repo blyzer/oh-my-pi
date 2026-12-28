@@ -11,7 +11,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files, sf};
 use omp_ext::{
 	claude_plugin::{
 		ClaudePlugin, ConfigDeclaration, PluginScope, expand_plugin_vars, resolve_plugin_command,
@@ -373,7 +373,7 @@ fn read_agent_plugin(
 		tracing::warn!(path = %manifest_path.display(), "ignored Agent Plugin manifest outside its package");
 		return None;
 	}
-	let body = fs::read_to_string(manifest_path).ok()?;
+	let body = process_files::read_to_string(&manifest_path).ok()?;
 	let manifest = serde_json::from_str::<AgentPluginManifest>(&body).ok()?;
 	if manifest.schema != AGENT_PLUGIN_SCHEMA || !safe_plugin_name(&manifest.name) {
 		return None;
@@ -829,7 +829,7 @@ fn read_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 }
 
 fn read_source<T>(path: &Path, parse: impl FnOnce(&str) -> Result<T, ReadError>) -> Option<T> {
-	let body = match fs::read_to_string(path) {
+	let body = match process_files::read_to_string(path) {
 		Ok(body) => body,
 		Err(error)
 			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>

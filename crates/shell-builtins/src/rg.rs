@@ -1265,6 +1265,7 @@ fn build_walk(host: &mut Host, cli: &Rg, root: &Path) -> Result<RgWalk, String> 
 		.visit_order(omp_walker::VisitOrder::PreOrder)
 		.directory_errors(omp_walker::DirectoryErrorMode::Visit)
 		.same_file_system(cli.one_file_system && !cli.no_one_file_system)
+		.enter_processes(host.walks_enter_processes())
 		.cache(false);
 	Ok(RgWalk { request, filters })
 }

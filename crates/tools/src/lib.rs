@@ -79,6 +79,8 @@ pub mod learn;
 pub mod lsp;
 /// Isolated generated-skill create, update, and delete tool.
 pub mod manage_skill;
+#[cfg(all(test, target_os = "linux"))]
+mod marked_process;
 /// Typed Mnemopi recall, reflect, and retain tools.
 pub mod memory;
 /// Typed Mnemopi mutation tool.

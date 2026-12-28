@@ -4883,7 +4883,8 @@ fn process_dir_walk_request(
 	resolved_root: &Path,
 	operand: &Path,
 ) -> i32 {
-	let request = build_find_walk_request(config, resolved_root);
+	let request =
+		build_find_walk_request(config, resolved_root).enter_processes(host.walks_enter_processes());
 	let current_dir = RefCell::new(None);
 	let ret = Cell::new(0);
 	let local_quit = Cell::new(false);

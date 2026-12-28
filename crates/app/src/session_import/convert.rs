@@ -6,7 +6,7 @@ use std::{
 };
 
 use miette::{IntoDiagnostic as _, miette};
-use omp_core::{FastHashMap, FastHashSet, Str, base64};
+use omp_core::{FastHashMap, FastHashSet, Str, base64, process_files};
 use omp_dom::{Handle, KnownTag, NodeSpec, Op, PropId, PropKey, Tag, Txn, Value as DomValue};
 use omp_journal::{
 	EntryId,
@@ -94,7 +94,7 @@ fn import(
 	// The stamp is taken before the bytes are read: a write after it moves
 	// the modification time (and a restore of that the change time) past the
 	// recorded one.
-	let mut file = fs::File::open(source).into_diagnostic()?;
+	let mut file = process_files::open_file(source).into_diagnostic()?;
 	let stamped_at = SystemTime::now();
 	let file_metadata = file.metadata().into_diagnostic()?;
 	let mut bytes = Vec::with_capacity(usize::try_from(file_metadata.len()).unwrap_or(0));

@@ -20,7 +20,7 @@ use std::{
 	time::{Duration, SystemTime},
 };
 
-use omp_core::{IntoStr, Str, sf};
+use omp_core::{IntoStr, Str, process_files, sf};
 use omp_dom::Dom;
 use omp_tui::{
 	Color, DiffActionKind, DiffBuildOptions, DiffDocument, DiffPane, DiffPaneState, DiffPatchTarget,
@@ -427,7 +427,7 @@ impl GitModel {
 	}
 
 	fn worktree_or_empty(&self, path: &str) -> GitResult<Vec<u8>> {
-		match fs::read(self.root().join(path)) {
+		match process_files::read(&self.root().join(path)) {
 			Ok(bytes) => Ok(bytes),
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
 			Err(error) => Err(error.into()),

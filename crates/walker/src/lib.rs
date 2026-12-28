@@ -18,6 +18,7 @@
 
 mod cache;
 pub mod glob;
+mod process;
 
 #[cfg(not(unix))]
 use std::ffi::OsString;
@@ -46,6 +47,7 @@ pub use cache::{
 	should_skip_path, walk_workers,
 };
 use parking_lot::Mutex;
+pub use process::{open_file, process_refusal, refuse_process_path};
 
 const HEARTBEAT_INTERVAL: usize = 128;
 
@@ -571,6 +573,7 @@ pub struct WalkRequest {
 	empty_recheck:    EmptyRecheck,
 	visit_order:      VisitOrder,
 	size_hint_policy: SizeHintPolicy,
+	enter_processes:  bool,
 }
 
 impl WalkRequest {
@@ -600,6 +603,7 @@ impl WalkRequest {
 			empty_recheck: EmptyRecheck::Configured,
 			visit_order,
 			size_hint_policy: SizeHintPolicy::FromDetail,
+			enter_processes: false,
 		}
 	}
 
@@ -725,6 +729,14 @@ impl WalkRequest {
 	/// Set size metadata policy.
 	pub const fn size_hints(mut self, size_hint_policy: SizeHintPolicy) -> Self {
 		self.size_hint_policy = size_hint_policy;
+		self
+	}
+
+	/// Lets the walk enter the directories procfs keeps for each process, which
+	/// it otherwise leaves out and refuses as a root. They expose the memory and
+	/// environment of processes, this one included. Such a walk is never cached.
+	pub const fn enter_processes(mut self, enter: bool) -> Self {
+		self.enter_processes = enter;
 		self
 	}
 
@@ -950,7 +962,7 @@ impl WalkRequest {
 			visitor,
 			predicate,
 		};
-		walk_entries(&self.root, options, &mut adapter, &mut heartbeat)
+		walk_entries_entering(&self.root, options, self.enter_processes, &mut adapter, &mut heartbeat)
 	}
 
 	/// Run `operation` for each accepted regular file.
@@ -1164,7 +1176,11 @@ impl WalkRequest {
 		H: Fn() -> Result<(), E> + Sync,
 		E: Display,
 	{
-		collect_entries(&self.root, options, heartbeat)
+		if self.enter_processes {
+			cache::collect_entries_uncached(&self.root, options, true, heartbeat)
+		} else {
+			collect_entries(&self.root, options, heartbeat)
+		}
 	}
 
 	fn should_recheck_empty(&self, cache_age_ms: u64) -> bool {
@@ -1276,10 +1292,11 @@ where
 }
 
 struct ParallelWalkContext {
-	root:    PathBuf,
-	options: WalkOptions,
-	filter:  WalkFilter,
-	matcher: FastIgnore,
+	root:            PathBuf,
+	options:         WalkOptions,
+	filter:          WalkFilter,
+	matcher:         FastIgnore,
+	enter_processes: bool,
 }
 
 struct ParallelWalkShared<'a, E, S, H> {
@@ -1344,7 +1361,9 @@ where
 	}
 
 	options.cache = false;
-	let Some(root_entry) = root_entry(&request.root, options.detail, options.follow_links)? else {
+	let Some(root_entry) =
+		root_entry(&request.root, options.detail, options.follow_links, request.enter_processes)?
+	else {
 		return Ok(WalkStatus::Complete);
 	};
 	let context = ParallelWalkContext {
@@ -1352,6 +1371,7 @@ where
 		options,
 		filter: request.filter.clone(),
 		matcher: FastIgnore::new(options.use_gitignore),
+		enter_processes: request.enter_processes,
 	};
 	let root_ignore = context.matcher.root_state(&context.root);
 	let shared = ParallelWalkShared::new(sink, heartbeat);
@@ -1404,7 +1424,7 @@ where
 	options.emit_root = true;
 	options.directory_errors = DirectoryErrorMode::Visit;
 	let mut visitor = SerialCandidateVisitor { filter: &request.filter, sink };
-	walk_entries(&request.root, options, &mut visitor, heartbeat)
+	walk_entries_entering(&request.root, options, request.enter_processes, &mut visitor, heartbeat)
 }
 
 fn emit_parallel_root_file<E, S, H>(
@@ -1527,6 +1547,7 @@ fn walk_parallel_dir<'scope, E, S, H>(
 	let ignore_entries = match collect_directory_entries(
 		&dir,
 		context.options.detail,
+		context.enter_processes,
 		&mut scratch,
 		&context.matcher,
 		derive_ignore_from_entries,
@@ -1582,7 +1603,9 @@ fn walk_parallel_dir<'scope, E, S, H>(
 		absolute.push(name);
 		push_relative_name(&mut relative, &name_str);
 		let is_dir = entry.file_type == FileType::Dir;
-		if !context.matcher.is_ignored(&dir_ignore, &absolute, is_dir) {
+		if (context.enter_processes || !process::leaves_out(&absolute, false, is_dir))
+			&& !context.matcher.is_ignored(&dir_ignore, &absolute, is_dir)
+		{
 			let decision = {
 				let meta = EntryMeta {
 					root:          &context.root,
@@ -2361,7 +2384,15 @@ fn root_entry<E>(
 	root: &Path,
 	detail: WalkDetail,
 	follow_links: FollowLinks,
+	enter_processes: bool,
 ) -> Result<Option<RootEntry>, WalkError<E>> {
+	if !enter_processes {
+		process::refuse_process_path(root).map_err(|err| WalkError::InvalidData {
+			path:   root.to_path_buf(),
+			step:   None,
+			source: Some(err),
+		})?;
+	}
 	let metadata = if follow_links.follow_at_depth(0) {
 		match fs::metadata(root) {
 			Ok(metadata) => metadata,
@@ -2431,13 +2462,14 @@ where
 fn collect_entries_native<E, H>(
 	root: &Path,
 	options: WalkOptions,
+	enter_processes: bool,
 	heartbeat: H,
 ) -> Result<CollectedEntries, WalkError<E>>
 where
 	H: FnMut() -> Result<(), E>,
 {
 	let mut collector = CollectVisitor::new();
-	let _status = walk_entries(root, options, &mut collector, heartbeat)?;
+	let _status = walk_entries_entering(root, options, enter_processes, &mut collector, heartbeat)?;
 	if options.contents_first {
 		sort_collected_depth_first(&mut collector.entries);
 	} else {
@@ -2468,6 +2500,22 @@ where
 	V: EntryVisitor,
 	H: FnMut() -> Result<(), V::Error>,
 {
+	walk_entries_entering(root, options, false, visitor, heartbeat)
+}
+
+/// [`walk_entries`], entering process directories when `enter_processes` (see
+/// [`WalkRequest::enter_processes`]).
+fn walk_entries_entering<V, H>(
+	root: &Path,
+	options: WalkOptions,
+	enter_processes: bool,
+	visitor: &mut V,
+	heartbeat: H,
+) -> Result<WalkStatus, WalkError<V::Error>>
+where
+	V: EntryVisitor,
+	H: FnMut() -> Result<(), V::Error>,
+{
 	if options.min_depth > options.max_depth {
 		return Ok(WalkStatus::Complete);
 	}
@@ -2479,6 +2527,7 @@ where
 	let mut context = WalkContext {
 		root_path: root,
 		options,
+		enter_processes,
 		root_device,
 		symlink_ancestors: SymlinkAncestorStack::default(),
 		matcher,
@@ -2495,6 +2544,7 @@ where
 struct WalkContext<'a, H> {
 	root_path:         &'a Path,
 	options:           WalkOptions,
+	enter_processes:   bool,
 	root_device:       Option<u64>,
 	symlink_ancestors: SymlinkAncestorStack,
 	matcher:           FastIgnore,
@@ -2516,7 +2566,8 @@ impl<H> WalkContext<'_, H> {
 		V: EntryVisitor,
 		H: FnMut() -> Result<(), V::Error>,
 	{
-		let root_entry = root_entry(root, self.options.detail, self.options.follow_links)?;
+		let root_entry =
+			root_entry(root, self.options.detail, self.options.follow_links, self.enter_processes)?;
 		let Some(root_entry) = root_entry else {
 			return Ok(WalkStatus::Complete);
 		};
@@ -2666,6 +2717,7 @@ impl<H> WalkContext<'_, H> {
 		let ignore_entries = match collect_directory_entries(
 			&self.absolute_path,
 			self.options.detail,
+			self.enter_processes,
 			&mut scratch,
 			&self.matcher,
 			derive_ignore_from_entries,
@@ -2831,6 +2883,12 @@ impl<H> WalkContext<'_, H> {
 			}
 		}
 
+		if !self.enter_processes
+			&& process::leaves_out(&self.absolute_path, followed_metadata.is_some(), is_dir)
+		{
+			return Ok(false);
+		}
+
 		if self
 			.matcher
 			.is_ignored(dir_ignore, &self.absolute_path, is_dir)
@@ -2975,6 +3033,7 @@ impl<H> WalkContext<'_, H> {
 fn collect_directory_entries<E>(
 	dir: &Path,
 	detail: WalkDetail,
+	enter_processes: bool,
 	scratch: &mut DirScratch,
 	matcher: &FastIgnore,
 	derive_ignore_from_entries: bool,
@@ -2983,13 +3042,14 @@ fn collect_directory_entries<E>(
 	let mut ignore_entries = IgnoreEntryNames::default();
 	let track_ignore_entries = derive_ignore_from_entries && matcher.use_gitignore;
 	let mut read_buffer = mem::take(&mut scratch.read_buffer);
-	let result = platform::read_dir_entries(dir, detail, &mut read_buffer, |entry| {
-		if track_ignore_entries {
-			ignore_entries.record(entry.name.as_ref(), entry.file_type);
-		}
-		scratch.push(entry);
-		Ok(ReadDirControl::Continue)
-	});
+	let result =
+		platform::read_dir_entries(dir, detail, enter_processes, &mut read_buffer, |entry| {
+			if track_ignore_entries {
+				ignore_entries.record(entry.name.as_ref(), entry.file_type);
+			}
+			scratch.push(entry);
+			Ok(ReadDirControl::Continue)
+		});
 	scratch.read_buffer = read_buffer;
 	result?;
 	Ok(ignore_entries)
@@ -3494,6 +3554,7 @@ mod platform {
 	pub fn read_dir_entries<F, E>(
 		path: &Path,
 		detail: WalkDetail,
+		_enter_processes: bool,
 		buffer: &mut Vec<u8>,
 		mut emit: F,
 	) -> Result<ReadDirControl, ReadDirError<E>>
@@ -3727,13 +3788,19 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
 	use std::{
-		ffi::{CStr, CString, OsStr},
+		ffi::{CStr, OsStr},
+		fs::{File, OpenOptions},
 		io,
 		mem::{size_of, zeroed},
-		os::unix::ffi::OsStrExt,
+		os::{
+			fd::AsRawFd,
+			unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+		},
 		path::Path,
 		ptr,
 	};
+
+	use omp_core::process_files::is_process_file;
 
 	use super::{
 		FileType, RawDirEntry, ReadDirControl, ReadDirError, WalkDetail, WalkError, mtime_millis,
@@ -3786,15 +3853,6 @@ mod platform {
 		__spare3:             [u64; 12],
 	}
 
-	struct FdGuard(libc::c_int);
-
-	impl Drop for FdGuard {
-		fn drop(&mut self) {
-			// SAFETY: `FdGuard` owns this file descriptor and closes it exactly once.
-			unsafe { libc::close(self.0) };
-		}
-	}
-
 	struct EntryStat {
 		file_type: FileType,
 		mtime:     Option<f64>,
@@ -3804,13 +3862,18 @@ mod platform {
 	pub fn read_dir_entries<F, E>(
 		path: &Path,
 		detail: WalkDetail,
+		enter_processes: bool,
 		buffer: &mut Vec<u8>,
 		mut emit: F,
 	) -> Result<ReadDirControl, ReadDirError<E>>
 	where
 		F: FnMut(RawDirEntry<'_>) -> Result<ReadDirControl, WalkError<E>>,
 	{
-		let fd = open_dir(path)?;
+		let dir = open_dir(path)?;
+		if !enter_processes && is_process_file(&dir) {
+			return Ok(ReadDirControl::Continue);
+		}
+		let fd = dir.as_raw_fd();
 		if buffer.len() != BUFFER_SIZE {
 			buffer.resize(BUFFER_SIZE, 0);
 		}
@@ -3819,7 +3882,7 @@ mod platform {
 			let read = unsafe {
 				libc::syscall(
 					libc::SYS_getdents64,
-					fd.0,
+					fd,
 					buffer.as_mut_ptr().cast::<libc::c_void>(),
 					buffer.len(),
 				)
@@ -3855,7 +3918,7 @@ mod platform {
 
 				let dtype_file_type = file_type_from_dtype(d_type);
 				let stat = if detail == WalkDetail::Full || dtype_file_type.is_none() {
-					match stat_entry(fd.0, name_bytes, detail) {
+					match stat_entry(fd, name_bytes, detail) {
 						Ok(Some(stat)) => Some(stat),
 						Ok(None) => continue,
 						Err(err) if is_skippable_entry_error(&err) => continue,
@@ -3884,18 +3947,11 @@ mod platform {
 		Ok(ReadDirControl::Continue)
 	}
 
-	fn open_dir(path: &Path) -> io::Result<FdGuard> {
-		let path = CString::new(path.as_os_str().as_bytes())
-			.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-		// SAFETY: `path` is a NUL-terminated C string; flags request a directory
-		// descriptor used only with getdents/statx and do not retain the pointer.
-		let fd =
-			unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-		if fd < 0 {
-			Err(io::Error::last_os_error())
-		} else {
-			Ok(FdGuard(fd))
-		}
+	fn open_dir(path: &Path) -> io::Result<File> {
+		OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_DIRECTORY)
+			.open(path)
 	}
 
 	fn stat_entry(
@@ -4094,6 +4150,7 @@ mod platform {
 	pub fn read_dir_entries<F, E>(
 		path: &Path,
 		detail: WalkDetail,
+		_enter_processes: bool,
 		buffer: &mut Vec<u8>,
 		mut emit: F,
 	) -> Result<ReadDirControl, ReadDirError<E>>
@@ -4246,6 +4303,7 @@ mod platform {
 	pub fn read_dir_entries<F, E>(
 		path: &Path,
 		detail: WalkDetail,
+		_enter_processes: bool,
 		_buffer: &mut Vec<u8>,
 		mut emit: F,
 	) -> Result<ReadDirControl, ReadDirError<E>>

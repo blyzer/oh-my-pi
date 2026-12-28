@@ -17,7 +17,7 @@ use omp_chat::overlays::services::{
 	AgentRow, ForeignSessionRow, ForeignSessionSource, ServiceError, ServiceResult, SessionRow,
 	SessionScope,
 };
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use omp_driver::{sessions::SessionIndex, subagent::settings::SV_TASK_DISABLED_AGENTS};
 
 use super::ServiceState;
@@ -164,7 +164,7 @@ pub fn agents(state: &ServiceState) -> ServiceResult<Vec<AgentRow>> {
 		else {
 			continue;
 		};
-		let source = fs::read_to_string(&path).map_err(ServiceError::failed)?;
+		let source = process_files::read_to_string(&path).map_err(ServiceError::failed)?;
 		let (description, model) = describe_cfg(&source);
 		rows.push(AgentRow {
 			name: Str::new(name),

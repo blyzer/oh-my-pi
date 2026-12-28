@@ -14,10 +14,10 @@
 //! provider-native state v2 cannot replay (thinking signatures, prompt-cache
 //! keys, credential pins) stays foreign metadata only.
 
-use std::{borrow::Cow, fmt::Write as _, fs, path::Path};
+use std::{borrow::Cow, fmt::Write as _, path::Path};
 
 use miette::{IntoDiagnostic as _, miette};
-use omp_core::{FastHashMap, Str, base64, sf};
+use omp_core::{FastHashMap, Str, base64, process_files, sf};
 use omp_dom::{KnownTag, Op, PropId, PropKey, Txn, Value as DomValue};
 use omp_journal::{EntryId, data::Compaction};
 use omp_session::{Session, components::jobs};
@@ -420,7 +420,7 @@ fn resolve_images<'v>(content: &'v Value, blobs: Option<&Path>) -> Cow<'v, Value
 						.all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
 				let bytes = blobs
 					.filter(|_| canonical)
-					.and_then(|blobs| fs::read(blobs.join(hash)).ok());
+					.and_then(|blobs| process_files::read(&blobs.join(hash)).ok());
 				match bytes {
 					Some(bytes) => {
 						let mut block = block.clone();

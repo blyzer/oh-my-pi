@@ -91,6 +91,8 @@ mod plan_writes;
 pub mod plugin_commands;
 pub mod policy;
 mod presence;
+#[cfg(all(test, target_os = "linux"))]
+mod process_file_tests;
 pub mod process_identity;
 pub mod process_log;
 pub mod process_store;

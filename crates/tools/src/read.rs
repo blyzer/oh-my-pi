@@ -1629,7 +1629,9 @@ impl<S: ReadSources, B: ReadBlobs, R: resolver::Resolve> ReadTool<S, B, R> {
 		let result = if hinted_format == Some(archive::ArchiveFormat::Asar) {
 			match archive::read_archive_path(stat.canonical_path.as_str(), target) {
 				Ok(result) => result,
-				Err(archive::ArchiveError::Io { .. }) => {
+				Err(archive::ArchiveError::Io { source, .. })
+					if omp_walker::process_refusal(&source).is_none() =>
+				{
 					let bytes = self.sources.read_bytes(stat.canonical_path.clone()).await?;
 					archive::read_archive_bytes(bytes, archive::ArchiveFormat::Asar, target)
 						.map_err(Fault::source)?

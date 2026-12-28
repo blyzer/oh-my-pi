@@ -11,12 +11,12 @@
 //! `.`-separated segment. A `null` value is absent.
 
 use std::{
-	fmt, fs, io,
+	fmt, io,
 	path::{Path, PathBuf},
 };
 
 use omp_con::{Kv, Span, TypeSpec, Value, ValueKind, VarView};
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 
@@ -330,7 +330,7 @@ pub enum LegacySettingsError {
 }
 
 fn read_text(path: &Path) -> Result<Option<String>, LegacySettingsError> {
-	match fs::read_to_string(path) {
+	match process_files::read_to_string(path) {
 		Ok(text) => Ok(Some(text)),
 		Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
 		Err(source) => Err(LegacySettingsError::Read { path: path.to_owned(), source }),

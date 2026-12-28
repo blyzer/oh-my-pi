@@ -383,18 +383,24 @@ impl Tool for AstEdit {
 					return;
 				}
 				let mut original = Vec::with_capacity(byte_len as usize);
-				let read_result = fs::File::open(&absolute).and_then(|file| {
+				let read_result = omp_walker::open_file(&absolute).and_then(|file| {
 					file
 						.take(MAX_FILE_BYTES + 1)
 						.read_to_end(&mut original)
 						.map(|_| ())
 				});
 				if let Err(error) = read_result {
+					let message = Str::new(error.to_string());
+					// Walks leave process files out, so the caller named this one.
+					if omp_walker::process_refusal(&error).is_some() {
+						yield done(Err(Fault { message }));
+						return;
+					}
 					push_advisory(
 						&mut advisories,
 						&mut advisories_total,
 						file.relative_path,
-						Str::new(error.to_string()),
+						message,
 					);
 					continue;
 				}
@@ -681,7 +687,7 @@ fn validate_revisions(prepared: &[Prepared]) -> Result<(), ProposalActionError> 
 			return Err(ProposalActionError::RevisionChanged { path: item.absolute.clone() });
 		}
 		let mut current = Vec::with_capacity(byte_len as usize);
-		fs::File::open(&item.absolute)
+		omp_walker::open_file(&item.absolute)
 			.and_then(|file| {
 				file
 					.take(MAX_FILE_BYTES + 1)
@@ -1274,5 +1280,45 @@ mod tests {
 			fs::read_to_string(&path).expect("concurrent source remains"),
 			"fn concurrent() {}\n"
 		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_by_name_and_left_out_of_walks() {
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let temp = tempfile::tempdir().expect("temporary workspace");
+		fs::write(temp.path().join("plain.ts"), "old(1);\n").expect("seed source");
+		let link = temp.path().join("environ.ts");
+		std::os::unix::fs::symlink(process.environment(), &link).expect("file link");
+		std::os::unix::fs::symlink(process.directory(), temp.path().join("process"))
+			.expect("directory link");
+		let environment = process.environment();
+		let environment = environment.to_str().expect("UTF-8 path");
+		for path in ["environ.ts", "process/environ", environment] {
+			let refused = invoke(
+				temp.path().to_path_buf(),
+				accepting_registry(),
+				&format!(r#"{{"ops":[{{"pat":"old","out":"new"}}],"paths":["{path}"]}}"#),
+			)
+			.expect_err("process file");
+			assert!(refused.message.starts_with("refused: "), "{path}: {refused}");
+		}
+		for path in [".", "**/*"] {
+			let payload = invoke(
+				temp.path().to_path_buf(),
+				accepting_registry(),
+				&format!(r#"{{"ops":[{{"pat":"old($A)","out":"new($A)"}}],"paths":["{path}"]}}"#),
+			)
+			.expect("walk succeeds");
+			assert_eq!((payload.files_searched, payload.advisories_total), (1, 0), "{path}");
+		}
+
+		// A source swapped for a link after the preview is refused at apply.
+		let staged = action(temp.path(), &link, b"old(1);\n", "new(1);\n");
+		assert!(matches!(
+			staged.apply(),
+			Err(ProposalActionError::Io { source, .. })
+				if omp_walker::process_refusal(&source).is_some()
+		));
 	}
 }

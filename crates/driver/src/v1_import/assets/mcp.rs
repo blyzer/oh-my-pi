@@ -6,12 +6,9 @@
 //! only read, never moved or deleted. A name v2 already declares keeps v2's
 //! declaration.
 
-use std::{
-	fs,
-	path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use omp_envd::mcp::{
 	config::{McpConfigFile, validate_server, validate_server_name},
 	config_store::McpConfigStore,
@@ -39,7 +36,7 @@ pub(super) fn merge(
 	let mut merged = store.read().map_err(AssetError::McpStore)?;
 	let mut changed = false;
 	for source in sources {
-		let bytes = fs::read(source)
+		let bytes = process_files::read(source)
 			.map_err(|error| AssetError::Read { path: source.clone(), source: error })?;
 		let file = match serde_json::from_slice::<McpConfigFile>(&bytes) {
 			Ok(file) => file,

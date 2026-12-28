@@ -298,7 +298,9 @@ pub enum ArchiveError {
 
 /// Indexed archive reader backed by `omp-ar`.
 pub struct ArchiveReader<R> {
-	archive: Archive<R>,
+	archive:       Archive<R>,
+	/// Directory beside an ASAR archive that holds its unpacked members.
+	unpacked_root: Option<PathBuf>,
 }
 
 /// Infers an archive format from a filename. Matching is ASCII
@@ -332,6 +334,7 @@ pub fn open_archive_path(
 	let format = archive_format_from_path(path).ok_or_else(|| ArchiveError::UnsupportedFormat {
 		path: path.to_string_lossy().into_owned(),
 	})?;
+	refuse_process_path(path)?;
 	let archive =
 		Archive::open_with_format_and_limits(path, format, archive_limits()).map_err(|error| {
 			match error {
@@ -341,7 +344,20 @@ pub fn open_archive_path(
 				other => archive_error(other, format),
 			}
 		})?;
-	Ok(ArchiveReader { archive })
+	let unpacked_root = (format == ArchiveFormat::Asar).then(|| {
+		let mut root = path.as_os_str().to_owned();
+		root.push(".unpacked");
+		PathBuf::from(root)
+	});
+	Ok(ArchiveReader { archive, unpacked_root })
+}
+
+fn refuse_process_path(path: &Path) -> Result<(), ArchiveError> {
+	omp_walker::refuse_process_path(path).map_err(|source| ArchiveError::Io {
+		action: "open",
+		path: path.to_path_buf(),
+		source,
+	})
 }
 
 /// Opens format-tagged archive bytes. Members remain lazy over the retained
@@ -352,7 +368,7 @@ pub fn open_archive_bytes(
 ) -> Result<ArchiveReader<Cursor<Bytes>>, ArchiveError> {
 	let archive = Archive::with_format_and_limits(Cursor::new(bytes), format, archive_limits())
 		.map_err(|error| archive_error(error, format))?;
-	Ok(ArchiveReader { archive })
+	Ok(ArchiveReader { archive, unpacked_root: None })
 }
 
 /// Reads one complete root, directory, or member target from an archive path.
@@ -434,6 +450,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
 				.archive
 				.resolve_entry(&normalized)
 				.map_err(|error| archive_error(error, format))?;
+			if let Some(root) = &self.unpacked_root {
+				refuse_process_path(&root.join(entry.path()))?;
+			}
 			node_from_entry(entry, normalized.clone())
 		};
 		if node.is_directory {
@@ -732,5 +751,60 @@ mod tests {
 		assert_eq!(diag.severity, omp_tool::Severity::Info);
 		assert_eq!(diag.continuation.as_deref(), Some(":2+2"));
 		assert_eq!(diag.omitted, Some(omp_tool::Omitted { count: 2, unit: omp_tool::Unit::Entries }));
+	}
+
+	/// An ASAR archive whose one member, at `path`, lies in the unpacked tree.
+	#[cfg(target_os = "linux")]
+	fn unpacked_asar(path: &[&str], size: usize) -> Vec<u8> {
+		let member = serde_json::json!({ "size": size, "unpacked": true });
+		let tree = path
+			.iter()
+			.rev()
+			.fold(member, |node, name| serde_json::json!({ "files": { *name: node } }));
+		let json = tree.to_string();
+		let padded = (4 + json.len() + 1).next_multiple_of(4);
+		let mut bytes = Vec::new();
+		for value in [4, 4 + padded, padded, json.len()] {
+			bytes.extend_from_slice(&u32::try_from(value).expect("small header").to_le_bytes());
+		}
+		bytes.extend_from_slice(json.as_bytes());
+		bytes.resize(12 + padded, 0);
+		bytes
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_as_archive_and_as_unpacked_member() {
+		use std::os::unix::fs::symlink;
+
+		let refused = |path: &Path, target: &str| {
+			matches!(
+				read_archive_path(path, target),
+				Err(ArchiveError::Io { source, .. })
+					if omp_walker::process_refusal(&source).is_some()
+			)
+		};
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let directory = tempfile::tempdir().expect("directory");
+		let link = directory.path().join("environ.asar");
+		symlink(process.environment(), &link).expect("file link");
+		assert!(refused(&link, ""));
+
+		// The unpacked tree is all of the filesystem, so the member names the file.
+		let archive = directory.path().join("root.asar");
+		let member = process.environment();
+		let member = member.to_str().expect("UTF-8 path").trim_start_matches('/');
+		let names = member.split('/').collect::<Vec<_>>();
+		std::fs::write(&archive, unpacked_asar(&names, 21)).expect("archive");
+		symlink("/", directory.path().join("root.asar.unpacked")).expect("tree link");
+		assert!(refused(&archive, member));
+
+		let plain = directory.path().join("plain.asar");
+		std::fs::write(&plain, unpacked_asar(&["note.txt"], 5)).expect("archive");
+		let unpacked = directory.path().join("plain.asar.unpacked");
+		std::fs::create_dir(&unpacked).expect("unpacked tree");
+		std::fs::write(unpacked.join("note.txt"), "plain").expect("member");
+		let read = read_archive_path(&plain, "note.txt").expect("ordinary member");
+		assert!(matches!(read.content, ArchiveContent::Text(member) if member.text == "plain"));
 	}
 }

@@ -18,7 +18,11 @@ use cap_std::{
 };
 #[cfg(test)]
 use omp_core::Hash32;
-use omp_core::{Str, sf};
+use omp_core::{
+	Str,
+	process_files::{ProcessFileRefused, names_process},
+	sf,
+};
 #[cfg(test)]
 use parking_lot::Mutex;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -1111,6 +1115,9 @@ impl LocalFs {
 			};
 			let child_relative = resolved.relative.join(&file_name);
 			let child_absolute = resolved.absolute.join(&file_name);
+			if names_process(&child_absolute) {
+				continue;
+			}
 			let metadata = self
 				.inner
 				.root
@@ -1656,13 +1663,49 @@ impl LocalFs {
 	fn resolve_entry(&self, path: &Path) -> Result<ResolvedPath> {
 		let relative = self.lexical_relative(path)?;
 		if relative == Path::new(".") {
-			return Ok(ResolvedPath { absolute: self.inner.root_path.clone(), relative });
+			return self.admit_resolved(relative);
 		}
 		let (parent, name) = Self::split_relative(&relative)
 			.ok_or_else(|| Self::invalid_argument(path, "path has no final component"))?;
 		let canonical_parent = self.canonicalize_existing(&parent, path)?;
-		let relative = canonical_parent.join(name);
-		Ok(ResolvedPath { absolute: self.absolute_for(&relative), relative })
+		self.admit_resolved(canonical_parent.join(name))
+	}
+
+	/// Accepts a resolved path unless it belongs to a process in procfs.
+	fn admit_resolved(&self, relative: PathBuf) -> Result<ResolvedPath> {
+		let absolute = self.absolute_for(&relative);
+		if names_process(&absolute) {
+			return Err(Self::process_refusal(&absolute));
+		}
+		Ok(ResolvedPath { absolute, relative })
+	}
+
+	fn process_refusal(path: &Path) -> Error {
+		Self::io_error(
+			"open document target",
+			path,
+			ProcessFileRefused { path: path.to_path_buf() }.into(),
+		)
+	}
+
+	/// Judges an opened handle, because a directory above the target can be
+	/// swapped for procfs after the path was admitted. One that cannot be
+	/// inspected is refused.
+	#[cfg(target_os = "linux")]
+	fn refuse_process_handle(handle: &impl std::os::fd::AsFd, path: &Path) -> Result<()> {
+		let refused = handle.as_fd().try_clone_to_owned().map_or(true, |owned| {
+			omp_core::process_files::is_process_file(&std::fs::File::from(owned))
+		});
+		if refused {
+			return Err(Self::process_refusal(path));
+		}
+		Ok(())
+	}
+
+	/// Only Linux has procfs.
+	#[cfg(not(target_os = "linux"))]
+	const fn refuse_process_handle<T>(_handle: &T, _path: &Path) -> Result<()> {
+		Ok(())
 	}
 
 	fn resolve_target(&self, path: &Path) -> Result<ResolvedPath> {
@@ -1685,7 +1728,7 @@ impl LocalFs {
 						},
 						error => error,
 					})?;
-				Ok(ResolvedPath { absolute: self.absolute_for(&relative), relative })
+				self.admit_resolved(relative)
 			},
 			Ok(_) => Ok(entry),
 			Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(entry),
@@ -1972,6 +2015,7 @@ impl LocalFs {
 			},
 			Err(source) => return Err(Self::io_error("open document bytes", path, source)),
 		};
+		Self::refuse_process_handle(&file, path)?;
 		let before = file
 			.metadata()
 			.map_err(|source| Self::io_error("inspect open document", path, source))?;
@@ -2193,6 +2237,7 @@ impl LocalFs {
 			self.inner.root.open_dir(parent).map_err(|source| {
 				Self::io_error("open parent directory", &resolved.absolute, source)
 			})?;
+		Self::refuse_process_handle(&directory, &resolved.absolute)?;
 		Ok((directory, name))
 	}
 
@@ -3004,6 +3049,53 @@ mod tests {
 			.expect("flush through a capability handle");
 		LocalFs::flush_directory(&filesystem.inner.root, filesystem.root_path())
 			.expect("flush the root handle");
+	}
+
+	/// An Environment rooted at `/` contains procfs, so containment alone does
+	/// not keep process files out.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_under_a_root_that_contains_procfs() {
+		let filesystem =
+			LocalFs::new(&ServerConfig::new("/").expect("server config")).expect("local filesystem");
+		let own = PathBuf::from(format!("/proc/{}", std::process::id()));
+		let refusal = |error: Error| match error {
+			Error::Io { source, .. } => source
+				.get_ref()
+				.is_some_and(|source| source.is::<ProcessFileRefused>()),
+			_ => false,
+		};
+		for path in [own.join("environ"), PathBuf::from("/proc/self/environ"), own.join("maps")] {
+			// Never print what a failed refusal would have read.
+			let error = filesystem
+				.stable_read(&path)
+				.map(drop)
+				.expect_err("process file read");
+			assert!(refusal(error), "{}", path.display());
+		}
+		let error = filesystem
+			.list_directory(&own, FollowSymlinks::Yes)
+			.map(drop)
+			.expect_err("process directory listing");
+		assert!(refusal(error));
+		let listed = filesystem
+			.list_directory("/proc", FollowSymlinks::No)
+			.expect("/proc listing");
+		assert!(listed.iter().any(|entry| entry.name == "meminfo"));
+		assert!(
+			!listed
+				.iter()
+				.any(|entry| entry.name.bytes().all(|byte| byte.is_ascii_digit()))
+		);
+
+		// What the check after the open sees when a directory was swapped.
+		let swapped = filesystem
+			.inner
+			.root
+			.open_dir(own.strip_prefix("/").expect("absolute path"))
+			.expect("process directory handle");
+		assert!(LocalFs::refuse_process_handle(&swapped, &own).is_err());
+		assert!(LocalFs::refuse_process_handle(&filesystem.inner.root, Path::new("/")).is_ok());
 	}
 
 	#[test]

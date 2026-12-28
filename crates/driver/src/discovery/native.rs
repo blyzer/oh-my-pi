@@ -14,7 +14,7 @@ use std::{
 };
 
 use omp_agent::HookPhase;
-use omp_core::{ArtifactDigest, Hash32, Provenance, Str};
+use omp_core::{ArtifactDigest, Hash32, Provenance, Str, process_files};
 use omp_envd::{
 	exec_settings::ExecSandboxMode,
 	exthost::{
@@ -639,7 +639,7 @@ fn load_manifest(root: &Path) -> Result<Option<LoadedManifest>, NativeExtensionE
 	if !pyproject.is_file() {
 		return Ok(None);
 	}
-	let text = fs::read_to_string(&pyproject)
+	let text = process_files::read_to_string(&pyproject)
 		.map_err(|source| NativeExtensionError::ReadManifest { path: pyproject.clone(), source })?;
 	let document = toml::from_str::<toml::Value>(&text)
 		.map_err(|source| NativeExtensionError::PyProject { path: pyproject.clone(), source })?;
@@ -661,7 +661,7 @@ fn read_projected_manifest(
 	root: &Path,
 	path: PathBuf,
 ) -> Result<LoadedManifest, NativeExtensionError> {
-	let text = fs::read_to_string(&path)
+	let text = process_files::read_to_string(&path)
 		.map_err(|source| NativeExtensionError::ReadManifest { path: path.clone(), source })?;
 	let manifest = DeploymentManifest::parse(&text)
 		.map_err(|source| NativeExtensionError::Manifest { path: path.clone(), source })?;

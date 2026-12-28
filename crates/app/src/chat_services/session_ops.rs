@@ -11,7 +11,7 @@ use std::{
 };
 
 use omp_chat::overlays::services::{LocalFile, ServiceError, ServiceResult, SideEvent, TreeEntry};
-use omp_core::{Str, Ulid};
+use omp_core::{Str, Ulid, process_files};
 use omp_dom::{Op, PropId, Txn, Value};
 use omp_journal::{Journal, kind};
 use omp_session::{ComponentRegistry, Session};
@@ -112,7 +112,7 @@ fn local_path(state: &ServiceState, url: &str) -> ServiceResult<PathBuf> {
 /// Reads one `local://` artifact of the live session.
 pub(super) fn read_local(state: &ServiceState, url: &str) -> ServiceResult<Str> {
 	let path = local_path(state, url)?;
-	fs::read_to_string(&path)
+	process_files::read_to_string(&path)
 		.map(Str::new)
 		.map_err(|error| io(&error))
 }

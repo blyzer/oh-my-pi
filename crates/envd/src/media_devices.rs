@@ -981,7 +981,7 @@ fn load_input_image(root: &Path, authored: &str) -> Result<thread_pb::Blob, Medi
 			"input_image escapes the workspace",
 		));
 	}
-	let file = std::fs::File::open(&target).map_err(media_io_fault)?;
+	let file = omp_walker::open_file(&target).map_err(media_io_fault)?;
 	let metadata = file.metadata().map_err(media_io_fault)?;
 	if !metadata.is_file() {
 		return Err(media_fault(

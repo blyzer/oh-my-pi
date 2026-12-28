@@ -1,7 +1,6 @@
 //! Dense URL-scheme dispatch and constructor-owned resolver primitives.
 
 use std::{
-	fs,
 	future::Future,
 	io,
 	io::Read as _,
@@ -96,7 +95,9 @@ impl DocsArchive {
 				message: Str::new_static("omp:// documentation paths cannot escape the docs root."),
 			});
 		}
-		let bytes = fs::read(canonical)
+		let mut bytes = Vec::new();
+		omp_walker::open_file(&canonical)
+			.and_then(|mut file| file.read_to_end(&mut bytes))
 			.map_err(|source| Fault::source_in("Cannot read development documentation", source))?;
 		Ok(Some(CowBytes::from(bytes)))
 	}
@@ -1570,5 +1571,14 @@ mod tests {
 		let bytes = docs.read(names[0]).unwrap().unwrap();
 		assert!(!bytes.is_empty());
 		assert!(docs.read("../Cargo.toml").is_err());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn documentation_in_a_process_directory_is_refused() {
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let docs = |root: PathBuf| DocsArchive { inflated: DashMap::new(), dev_root: root };
+		assert!(docs(process.directory()).read("environ").is_err());
+		assert!(matches!(docs(PathBuf::from("/proc")).read("meminfo"), Ok(Some(_))));
 	}
 }

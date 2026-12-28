@@ -18,7 +18,12 @@ use std::{
 use bytes::Bytes;
 use flate2::{read::GzDecoder, write::GzEncoder};
 use omp_core::{
-	Hash32, Str, dirs::home_dir, encoding::hex, fs::replace_file_atomically, sf, shorten_home_path,
+	Hash32, Str,
+	dirs::home_dir,
+	encoding::hex,
+	fs::replace_file_atomically,
+	process_files::{ProcessFileRefused, names_process},
+	sf, shorten_home_path,
 };
 use omp_edit::{
 	modes::hashline::{
@@ -908,6 +913,7 @@ fn resolve_document_for_prepare(
 		let relative = normalize_relative(Path::new(input))?;
 		(root_path.join(relative), None)
 	};
+	omp_walker::refuse_process_path(&candidate).map_err(fault_text)?;
 	if candidate == root_path || !candidate.starts_with(&root_path) {
 		return Err("document path escapes or names the workspace root".into());
 	}
@@ -1006,7 +1012,9 @@ fn find_unique_workspace_suffix(root: &Path, suffix: &Path) -> Result<Option<Pat
 				continue;
 			};
 			if kind.is_dir() {
-				pending.push(path);
+				if !names_process(&path) {
+					pending.push(path);
+				}
 			} else if kind.is_file()
 				&& path
 					.strip_prefix(root)
@@ -2149,11 +2157,21 @@ fn resolve_plain_write_from_root(root: &Path, input: &str) -> Result<ResolvedPla
 		.strip_prefix(ancestor)
 		.map_err(|_| "document path could not be resolved from its existing ancestor")?;
 	let path = join_nonempty_suffix(canonical_ancestor, suffix);
+	refuse_process_file(&path).map_err(fault_text)?;
 	let use_document_host = path != canonical_root && path.starts_with(&canonical_root);
 	let uri = Url::from_file_path(&path)
 		.map_err(|()| "document path cannot be represented as a file URI".to_owned())?;
 	let display_path = display_write_path(&path, &canonical_root);
 	Ok(ResolvedPlainWrite { uri: Str::from(uri.as_str()), path, display_path, use_document_host })
+}
+
+/// Refuses a resolved write target that belongs to a process: a write reads the
+/// old content first, and may be told to replace only part of it.
+fn refuse_process_file(resolved: &Path) -> Result<(), ProcessFileRefused> {
+	if names_process(resolved) {
+		return Err(ProcessFileRefused { path: resolved.to_path_buf() });
+	}
+	Ok(())
 }
 
 fn canonical_workspace_root(root: &Path) -> Result<PathBuf, String> {
@@ -2184,7 +2202,7 @@ fn display_write_path(path: &Path, workspace_root: &Path) -> Str {
 fn read_file_prefix(path: &Path, limit: u64) -> Result<Bytes, String> {
 	use io::Read as _;
 
-	let file = std_fs::File::open(path).map_err(fault_text)?;
+	let file = omp_walker::open_file(path).map_err(fault_text)?;
 	let mut prefix = Vec::with_capacity(usize::try_from(limit).unwrap_or(16 * 1024));
 	file
 		.take(limit)
@@ -3394,21 +3412,21 @@ fn write_archive_member_blocking(
 	}
 	atomic_replace(&final_path, |output| match (format_for_path(&final_path), exists) {
 		(archive::ArchiveFormat::Zip, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			rewrite_zip_member(input, output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::Zip, false) => {
 			create_zip_member(output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::Tar, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			rewrite_tar_member(input, output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::Tar, false) => {
 			create_tar_member(output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::TarGz, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			let mut decoder = GzDecoder::new(input);
 			let limit = archive::MAX_TAR_ARCHIVE_BYTES;
 			let mut decoded = Vec::new();
@@ -3432,7 +3450,7 @@ fn write_archive_member_blocking(
 			Ok(())
 		},
 		(archive::ArchiveFormat::TarZst, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			let mut decoder = zstd::stream::read::Decoder::new(input).map_err(special_fault)?;
 			let limit = archive::MAX_TAR_ARCHIVE_BYTES;
 			let mut decoded = Vec::new();
@@ -3503,7 +3521,7 @@ fn archive_member_exists(
 			<&'static str>::from(format)
 		)));
 	}
-	let file = std_fs::File::open(path).map_err(special_fault)?;
+	let file = omp_walker::open_file(path).map_err(special_fault)?;
 	let archive = omp_ar::Archive::with_format(file, format).map_err(special_fault)?;
 	Ok(archive
 		.entry(member)
@@ -3537,7 +3555,7 @@ fn write_sqlite_row_blocking(
 		match std_fs::metadata(&absolute) {
 			Ok(metadata) if metadata.is_file() => {
 				let mut prefix = [0_u8; 16];
-				let sqlite = std_fs::File::open(&absolute)
+				let sqlite = omp_walker::open_file(&absolute)
 					.and_then(|mut file| io::Read::read_exact(&mut file, &mut prefix))
 					.is_ok() && looks_like_sqlite(&prefix);
 				if sqlite {
@@ -3562,6 +3580,12 @@ fn write_sqlite_row_blocking(
 		return Err(special_write_cancelled());
 	}
 	refuse_host_protected_write(host, &absolute)?;
+	// SQLite opens these by name and hands out no descriptor to judge.
+	for suffix in ["", "-journal", "-wal", "-shm"] {
+		let mut file = absolute.clone().into_os_string();
+		file.push(suffix);
+		omp_walker::refuse_process_path(Path::new(&file)).map_err(special_fault)?;
+	}
 	let mut connection = rusqlite::Connection::open_with_flags(
 		&absolute,
 		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
@@ -3644,6 +3668,7 @@ fn resolve_special_write_path(
 		.strip_prefix(ancestor)
 		.map_err(|_| special_fault("write path could not be resolved from its existing ancestor"))?;
 	let resolved = join_nonempty_suffix(canonical_ancestor, suffix);
+	refuse_process_file(&resolved).map_err(special_fault)?;
 	if let Some(scope) = scope {
 		scope.admit_path(&resolved)?;
 	}

@@ -13,8 +13,8 @@ use ast_grep_core::{
 	tree_sitter::LanguageExt,
 };
 use ignore::WalkBuilder;
-use omp_core::Str;
-use omp_walker::glob::CompiledGlobSet;
+use omp_core::{Str, process_files::names_process};
+use omp_walker::{glob::CompiledGlobSet, refuse_process_path};
 use smallvec::SmallVec;
 
 use crate::{AstError, Result, language::SupportLang};
@@ -453,6 +453,7 @@ pub fn collect_matched_files_filtered_bounded(
 	filter: Option<&str>,
 	maximum: usize,
 ) -> Result<Vec<MatchedFile>, io::Error> {
+	refuse_process_path(cwd)?;
 	let root = fs::canonicalize(cwd)?;
 	let filter = filter
 		.map(str::trim)
@@ -494,6 +495,7 @@ pub fn collect_matched_files_filtered_bounded(
 		} else {
 			root.join(candidate)
 		};
+		refuse_process_path(&candidate)?;
 		let candidate = match fs::canonicalize(&candidate) {
 			Ok(candidate) if candidate.starts_with(&root) => candidate,
 			Ok(_) => {
@@ -570,7 +572,10 @@ fn collect_walk_files(
 		.hidden(false)
 		.git_ignore(true)
 		.git_global(true)
-		.git_exclude(true);
+		.git_exclude(true)
+		.filter_entry(|entry| {
+			!(entry.file_type().is_some_and(|kind| kind.is_dir()) && names_process(entry.path()))
+		});
 	for entry in builder.build() {
 		let entry = entry.map_err(io::Error::other)?;
 		if !entry.file_type().is_some_and(|kind| kind.is_file()) {

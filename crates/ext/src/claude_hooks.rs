@@ -16,12 +16,11 @@
 use std::{
 	collections::BTreeMap,
 	fmt::{self, Display, Write as _},
-	fs,
 	path::Path,
 	time::Duration,
 };
 
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -580,7 +579,7 @@ pub(crate) fn load_hooks(
 		let owned;
 		let body = match declaration {
 			ConfigDeclaration::Inline { servers, .. } => servers.as_str(),
-			ConfigDeclaration::File(file) => match fs::read_to_string(file) {
+			ConfigDeclaration::File(file) => match process_files::read_to_string(file) {
 				Ok(text) => {
 					owned = text;
 					owned.as_str()

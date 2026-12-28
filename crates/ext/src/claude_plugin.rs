@@ -67,7 +67,7 @@ use std::{
 	sync::Arc,
 };
 
-use omp_core::{Hash32, Str};
+use omp_core::{Hash32, Str, process_files};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use strum::{Display, IntoStaticStr};
@@ -943,7 +943,7 @@ impl ClaudePlugins {
 			.filter(|_| trusted)
 			.map(|settings| project_root.join(settings));
 		for path in iter::once(home.config_dir().join("settings.json")).chain(project) {
-			let Ok(bytes) = fs::read(&path) else {
+			let Ok(bytes) = process_files::read(&path) else {
 				continue;
 			};
 			match enabled_plugin_overrides(&bytes) {
@@ -1151,7 +1151,7 @@ struct AgentPluginHeader {
 }
 
 fn is_agent_plugin(root: &Path) -> bool {
-	let Ok(body) = fs::read(root.join("plugin.json")) else {
+	let Ok(body) = process_files::read(&root.join("plugin.json")) else {
 		return false;
 	};
 	serde_json::from_slice::<AgentPluginHeader>(&body)
@@ -1280,7 +1280,7 @@ fn read_manifest(
 ) -> Option<(Option<PathBuf>, ManifestWire)> {
 	for dir in [".omp-plugin", ".claude-plugin"] {
 		let path = root.join(dir).join("plugin.json");
-		let bytes = match fs::read(&path) {
+		let bytes = match process_files::read(&path) {
 			Ok(bytes) => bytes,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
 			Err(source) => {
@@ -1582,6 +1582,57 @@ mod tests {
 		);
 		assert_eq!(resolved.plugins.len(), 1);
 		assert!(resolved.plugins[0].approved_commands.is_empty());
+	}
+
+	/// A plugin's manifest and hook files may be links; one into another
+	/// process's environment is a diagnostic that carries none of it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn plugin_files_linked_to_a_process_environment_are_refused() {
+		use std::{
+			os::unix::fs::symlink,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", "read line"])
+			.env_clear()
+			.env("OMP_READ_HOLE", "marker")
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let environment = format!("/proc/{}/environ", child.id());
+		let temp = tempfile::tempdir().unwrap();
+		let root = temp.path().join("plugin");
+		fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+		symlink(&environment, root.join(".claude-plugin/plugin.json")).unwrap();
+		symlink(&environment, root.join("hooks.json")).unwrap();
+		let id = Str::new_static("linked@m");
+		let mut diagnostics = Vec::new();
+
+		let manifest = read_manifest(&id, &root, &mut diagnostics);
+		let hooks = crate::claude_hooks::load_hooks(
+			&id,
+			&[ConfigDeclaration::File(root.join("hooks.json"))],
+			&mut diagnostics,
+		);
+		let _ = child.kill();
+		let _ = child.wait();
+
+		assert!(manifest.is_none());
+		assert!(hooks.is_empty());
+		let refused = diagnostics
+			.iter()
+			.map(|diagnostic| match diagnostic {
+				PluginDiagnostic::ManifestRead { source, .. } => source.kind(),
+				PluginDiagnostic::InvalidComponent { source, .. } => source
+					.downcast_ref::<io::Error>()
+					.expect("a read failure, not a parse failure")
+					.kind(),
+				_ => panic!("unexpected diagnostic"),
+			})
+			.collect::<Vec<_>>();
+		assert_eq!(refused, [io::ErrorKind::PermissionDenied; 2]);
 	}
 
 	#[test]

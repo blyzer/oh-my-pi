@@ -20,7 +20,7 @@ use std::{fs::OpenOptions, os::fd::AsRawFd as _};
 
 use bytes::Bytes;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use omp_core::{Str, Ulid, encoding::hex, sf};
+use omp_core::{Str, Ulid, encoding::hex, process_files, sf};
 use omp_exec::DEFAULT_UPLOAD_DENY;
 use omp_proto::{
 	document::v1::{
@@ -1455,7 +1455,7 @@ impl WorkspaceOperations {
 	) -> Result<(BlobId, u32), WorkspaceOperationError> {
 		let mut source = open_snapshot_file(path)?;
 		let metadata = source.metadata()?;
-		if !metadata.is_file() {
+		if !metadata.is_file() || process_files::is_process_file(&source) {
 			return Err(WorkspaceOperationError::OutsideRoot);
 		}
 		let fingerprint = file_fingerprint(&metadata);
@@ -2413,7 +2413,7 @@ fn try_clone_file_cow(source: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn try_clone_file_cow(source: &Path, destination: &Path) -> io::Result<()> {
-	let source = File::open(source)?;
+	let source = process_files::open_file(source)?;
 	let output = OpenOptions::new()
 		.write(true)
 		.create_new(true)
@@ -2460,7 +2460,7 @@ fn hardlink_copy_fallback(source: &Path, destination: &Path) -> io::Result<()> {
 	// inodes with its isolated child.
 	if fs::hard_link(source, destination).is_ok() {
 		let temporary = destination.with_extension(format!("omp-copy-{}", Ulid::generate()));
-		let copied = fs::copy(source, &temporary);
+		let copied = process_files::copy(source, &temporary);
 		if let Err(error) = copied {
 			let _ = fs::remove_file(destination);
 			let _ = fs::remove_file(temporary);
@@ -2470,7 +2470,7 @@ fn hardlink_copy_fallback(source: &Path, destination: &Path) -> io::Result<()> {
 		fs::remove_file(destination)?;
 		fs::rename(temporary, destination)
 	} else {
-		fs::copy(source, destination).map(|_| ())
+		process_files::copy(source, destination).map(|_| ())
 	}
 }
 fn unix_epoch_ms() -> u64 {

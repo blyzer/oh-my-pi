@@ -3,7 +3,7 @@
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BTreeSet},
-	env, fs, io,
+	env, io,
 	iter::FusedIterator,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -25,7 +25,7 @@ use omp_catalog::{
 	SourceWirePolicy, ThinkingPolicy, ThinkingRouting, UnsafeTrustScope, WireModelId, WirePolicy,
 	WirePolicyId, compile_wire_policy,
 };
-use omp_core::{Str, string_id};
+use omp_core::{Str, process_files, string_id};
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 use toml::de;
@@ -323,7 +323,7 @@ where
 
 /// Decodes a native configured-model file.
 pub fn load_models_config(path: &Path) -> Result<ModelsConfig, ModelsConfigError> {
-	let source = fs::read_to_string(path)?;
+	let source = process_files::read_to_string(path)?;
 	let config = toml::from_str(&source)?;
 	validate_discovery(&config)?;
 	Ok(config)
@@ -1636,6 +1636,8 @@ pub enum ModelsConfigError {
 
 #[cfg(test)]
 mod tests {
+	use std::fs;
+
 	use super::*;
 
 	#[test]

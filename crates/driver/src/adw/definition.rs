@@ -14,7 +14,7 @@ use std::{
 use omp_adw::{
 	OnReject, Phase, PhaseKind, PhaseName, Requirement, Workflow, WorkflowError, WorkflowName,
 };
-use omp_core::{FastHashMap, Hash32, Str};
+use omp_core::{FastHashMap, Hash32, Str, process_files};
 use omp_ext::workspace_trust::inventory::{WORKFLOW_EXTENSION, WORKFLOWS_DIR};
 use serde::Deserialize;
 
@@ -220,7 +220,7 @@ pub fn load(project_root: &Path, name: &str) -> Result<WorkflowDefinition, Defin
 	if !path.is_file() {
 		return Err(DefinitionError::Unknown { name: Str::new(name) });
 	}
-	let text = fs::read_to_string(&path)
+	let text = process_files::read_to_string(&path)
 		.map_err(|source| DefinitionError::Read { path: path.clone(), source })?;
 	let file: FileWorkflow =
 		toml::from_str(&text).map_err(|source| DefinitionError::Parse { path, source })?;

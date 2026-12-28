@@ -62,6 +62,8 @@ mod nproc;
 mod od;
 mod paste;
 mod printenv;
+#[cfg(all(test, target_os = "linux"))]
+mod process_walk_tests;
 #[cfg(test)]
 mod read_policy_tests;
 #[cfg(all(test, unix))]

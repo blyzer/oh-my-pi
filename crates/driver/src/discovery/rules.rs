@@ -1652,6 +1652,37 @@ mod tests {
 		);
 	}
 
+	/// The user's own `AGENTS.md` may link anywhere except into a process.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn context_files_linked_to_a_process_environment_are_skipped() {
+		use std::os::unix::fs::symlink;
+
+		use crate::marked_process::MarkedProcess;
+
+		let process = MarkedProcess::spawn();
+		let (_temp, home, repo, project) = layout();
+		let config_root = home.join(".o2");
+		fs::create_dir_all(config_root.join("agent")).unwrap();
+		symlink(process.environment(), config_root.join("agent/AGENTS.md")).unwrap();
+		symlink(process.environment(), repo.join("AGENTS.md")).unwrap();
+		write(&project.join("AGENTS.md"), "project level");
+
+		let files = ContextFiles::discover(&project, &home, &config_root);
+
+		assert_eq!(files.files.len(), 1);
+		assert_eq!(files.files[0].content.as_str(), "project level");
+		let warnings = files
+			.warnings
+			.iter()
+			.map(|warning| warning.message.as_str())
+			.collect::<Vec<_>>();
+		assert_eq!(warnings, [
+			"refused: belongs to a running process and can expose its memory or environment",
+			"refused: resolves outside the project root",
+		]);
+	}
+
 	/// The single-file rules (`.cursorrules`, `RULES.md`) resolve inside the
 	/// repository too: an outside symlink is refused with a warning and the
 	/// sibling rules still load.

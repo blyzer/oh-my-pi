@@ -45,7 +45,7 @@ use std::{
 };
 
 use omp_con::{ConError, Ctx, Origin, ParseError, Value, VarFlags};
-use omp_core::{FastHashSet, Hash32, Str};
+use omp_core::{FastHashSet, Hash32, Str, process_files};
 use thiserror::Error;
 
 use super::{
@@ -285,7 +285,7 @@ fn import_file(
 }
 
 fn read_cfg(path: &Path) -> Result<Option<String>, SettingsImportError> {
-	match fs::read_to_string(path) {
+	match process_files::read_to_string(path) {
 		Ok(text) => Ok(Some(text)),
 		Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
 		Err(source) => Err(SettingsImportError::Cfg(

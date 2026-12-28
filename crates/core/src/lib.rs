@@ -35,6 +35,7 @@ pub mod open;
 pub mod path;
 pub mod phase;
 pub mod principal;
+pub mod process_files;
 /// Bounded, contained reads of project-supplied files.
 pub mod project_file;
 pub mod qr;

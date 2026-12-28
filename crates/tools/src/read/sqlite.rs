@@ -3,8 +3,8 @@
 use std::{
 	collections::HashMap,
 	fmt::Write,
-	fs::File,
-	io::{Read, Seek, SeekFrom},
+	fs,
+	io::{self, Read, Seek, SeekFrom},
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -47,6 +47,9 @@ pub enum Error {
 	/// SQLite rejected or failed the operation.
 	#[error(transparent)]
 	Sqlite(#[from] rusqlite::Error),
+	/// The database or a file beside it cannot be opened safely.
+	#[error(transparent)]
+	Io(#[from] io::Error),
 	/// `limit` was not a positive integer.
 	#[error("SQLite limit must be a positive integer; got '{value}'")]
 	InvalidLimit { value: String },
@@ -310,8 +313,13 @@ pub fn is_sqlite_target(display_path: &str, prefix: &[u8]) -> bool {
 /// after SQLite removes its `-wal` and `-shm` files. SQLite cannot recreate
 /// those sidecars through a read-only file handle, so that case is opened
 /// read-write once and immediately constrained with `query_only`.
+///
+/// SQLite opens the database and its sidecars by name and keeps the
+/// descriptors to itself, so their paths are judged before the open and again
+/// after the first read.
 pub fn open_read_only(path: &Path) -> Result<Connection, Error> {
-	let flags = if requires_wal_sidecar_initialization(path) {
+	refuse_process_files(path)?;
+	let flags = if requires_wal_sidecar_initialization(path)? {
 		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI
 	} else {
 		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI
@@ -322,19 +330,40 @@ pub fn open_read_only(path: &Path) -> Result<Connection, Error> {
 	connection
 		.query_row("SELECT name FROM sqlite_master LIMIT 1", [], |_| Ok(()))
 		.optional()?;
+	refuse_process_files(path)?;
 	Ok(connection)
 }
 
-fn requires_wal_sidecar_initialization(path: &Path) -> bool {
-	let Ok(mut file) = File::open(path) else {
-		return false;
+/// Refuses a database when it, or a file SQLite opens beside it, belongs to a
+/// process. Only paths are judged: closing a second descriptor of an open
+/// database would drop the locks SQLite holds on it.
+fn refuse_process_files(path: &Path) -> io::Result<()> {
+	if !cfg!(target_os = "linux") {
+		return Ok(());
+	}
+	omp_walker::refuse_process_path(path)?;
+	// SQLite follows links to the database and names the sidecars after its
+	// target. A missing database is SQLite's to report.
+	let Ok(database) = fs::canonicalize(path) else {
+		return Ok(());
+	};
+	["-wal", "-shm", "-journal"]
+		.into_iter()
+		.try_for_each(|suffix| omp_walker::refuse_process_path(&sidecar_path(&database, suffix)))
+}
+
+fn requires_wal_sidecar_initialization(path: &Path) -> io::Result<bool> {
+	let mut file = match omp_walker::open_file(path) {
+		Ok(file) => file,
+		Err(error) if omp_walker::process_refusal(&error).is_some() => return Err(error),
+		Err(_) => return Ok(false),
 	};
 	let mut format_versions = [0; 2];
 	if file.seek(SeekFrom::Start(18)).is_err() || file.read_exact(&mut format_versions).is_err() {
-		return false;
+		return Ok(false);
 	}
-	format_versions == [2, 2]
-		&& (!sidecar_path(path, "-wal").exists() || !sidecar_path(path, "-shm").exists())
+	Ok(format_versions == [2, 2]
+		&& (!sidecar_path(path, "-wal").exists() || !sidecar_path(path, "-shm").exists()))
 }
 
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -1367,5 +1396,41 @@ mod tests {
 				.execute("INSERT INTO records VALUES ('changed')", [])
 				.is_err()
 		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_as_database_and_as_sidecar() {
+		use std::os::unix::fs::symlink;
+
+		let refused = |path: &Path| {
+			matches!(
+				open_read_only(path),
+				Err(Error::Io(error)) if omp_walker::process_refusal(&error).is_some()
+			)
+		};
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let directory = tempfile::tempdir().unwrap();
+		let link = directory.path().join("environ.sqlite");
+		symlink(process.environment(), &link).unwrap();
+		assert!(refused(&link));
+		assert!(refused(&process.environment()));
+		assert!(!refused(Path::new("/proc/meminfo")));
+
+		let database = directory.path().join("real.sqlite");
+		Connection::open(&database)
+			.unwrap()
+			.execute_batch("CREATE TABLE records(value TEXT);")
+			.unwrap();
+		let alias = directory.path().join("alias.sqlite");
+		symlink(&database, &alias).unwrap();
+		assert!(open_read_only(&alias).is_ok());
+		for suffix in ["-wal", "-shm", "-journal"] {
+			let sidecar = sidecar_path(&database, suffix);
+			symlink(process.directory().join("mem"), &sidecar).unwrap();
+			assert!(refused(&database), "{suffix}");
+			assert!(refused(&alias), "{suffix} through a link");
+			fs::remove_file(sidecar).unwrap();
+		}
 	}
 }
