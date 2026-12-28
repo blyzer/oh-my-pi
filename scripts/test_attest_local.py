@@ -1494,6 +1494,7 @@ MARKDOWN_READERS = {
     "crates/py-link/src/lib.rs": "finds the vendored python for build scripts",
     "crates/py/build.rs": "resolves the PYO3_CONFIG_FILE path against the root",
     "crates/py/tests/it/dynamic_parent_projection_contract.rs": "loads the python source of an extension",
+    "crates/sandbox/src/backends/bubblewrap.rs": "walks up the paths it mounts; opens none of them",
     "crates/sandbox/tests/bubblewrap.rs": "mounts its own binary; .agents is in a temporary directory",
     "crates/session/tests/anonymize.rs": "reads src/ of its crate; the .md names are samples",
     "crates/shell-builtins/src/swap_table_tests.rs": "reads src/ of its crate; parent() is of temporary paths",

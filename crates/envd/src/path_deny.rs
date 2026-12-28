@@ -95,8 +95,13 @@ fn ignores_case(directory: &Path) -> bool {
 	for existing in directory.ancestors() {
 		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC;
 		match rustix::fs::open(existing, flags, Mode::empty()) {
-			// A file system without these flags has no such directories.
+			// Of the others, one without these flags has no such directories.
 			Ok(directory) => {
+				if rustix::fs::fstatfs(&directory)
+					.is_ok_and(|system| u32::try_from(system.f_type).is_ok_and(may_ignore_case))
+				{
+					return true;
+				}
 				return rustix::fs::ioctl_getflags(&directory)
 					.is_ok_and(|flags| flags.contains(CASEFOLD));
 			},
@@ -105,6 +110,20 @@ fn ignores_case(directory: &Path) -> bool {
 		}
 	}
 	false
+}
+
+/// Whether a file system of this type (`statfs(2)`) ignores case, or may do so
+/// without saying it: a network share, or one that a program or a host serves.
+#[cfg(target_os = "linux")]
+const fn may_ignore_case(magic: u32) -> bool {
+	const MSDOS: u32 = 0x4d44;
+	const EXFAT: u32 = 0x2011_bab0;
+	const SMB: u32 = 0x517b;
+	const CIFS: u32 = 0xff53_4d42;
+	const SMB2: u32 = 0xfe53_4d42;
+	const NINE_P: u32 = 0x0102_1997;
+	const FUSE: u32 = 0x6573_5546;
+	matches!(magic, MSDOS | EXFAT | SMB | CIFS | SMB2 | NINE_P | FUSE)
 }
 
 fn same_name(one: &OsStr, other: &OsStr) -> bool {

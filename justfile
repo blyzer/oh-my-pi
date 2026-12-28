@@ -269,6 +269,9 @@ remote-heavy:
     # The live Bubblewrap tests fail here instead of skipping when it cannot start (CI `remote_linux`).
     # OMP_REQUIRE_LIVE_RELAY does the same for the scoped network: other tests accept a refused relay
     # as a limit of the host, so this run must prove that the relay starts.
+    # The runner's kernel (Linux 5.15) has no Landlock (`landlock_create_ruleset` gives ENOSYS), so
+    # the live Landlock tests skip here: `just linux-vm omp-sandbox` proves them, and the system call
+    # filters' verdicts on a current ARM64 kernel.
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 OMP_REQUIRE_LIVE_RELAY=1 cargo nextest run --workspace --exclude omp-e2e --locked
     cargo test --doc --workspace --exclude omp-e2e --locked
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
@@ -366,6 +369,7 @@ ci-format-steps:
     python3 scripts/test_check_adr_bookkeeping.py
     python3 scripts/test_check_adr_seals.py
     python3 scripts/test_attest_local.py
+    python3 scripts/test_linux_vm.py
     python3 scripts/check-adr-seals.py
 # Run every formatter-check and linter this repo defines.
 [group('format & lint')]

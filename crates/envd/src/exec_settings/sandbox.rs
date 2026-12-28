@@ -303,7 +303,10 @@ omp_con::var! {
 		default: false,
 		flags: archive,
 	};
-	/// Additional absolute paths made unreadable by the kernel sandbox.
+	/// Additional absolute paths made unreadable by the kernel sandbox. Other
+	/// names (hard links) of a file in them are not fully covered: an external
+	/// program can still use one that lies outside the writable places, or that
+	/// is made while the program runs.
 	pub static SV_SANDBOX_READ_DENY = sv_sandbox_read_deny: Vec<Str> {
 		default: Vec::new(),
 		validate: |_ctx, values| validate_absolute_paths(values),
@@ -716,6 +719,15 @@ pub enum ProtectedWriteError {
 		/// The protected location that contains it.
 		protected: PathBuf,
 	},
+	/// The target is a protected location, holds one or lies in one, and would
+	/// get another name, which the protection does not know.
+	#[error("{} has to keep its name, because {} is protected by its name", target.display(), protected.display())]
+	KeepsName {
+		/// The entry to move, link or remove.
+		target:    PathBuf,
+		/// The protected location.
+		protected: PathBuf,
+	},
 	/// The target has no canonical spelling, so it cannot be shown to lie
 	/// outside every protected location.
 	#[error("cannot resolve the write target {}", target.display())]
@@ -760,6 +772,51 @@ pub fn refuse_protected_write(
 		}
 	}
 	Ok(())
+}
+
+/// Refuses to give the entry at `source` another name when that takes something
+/// out of a rule that goes by name.
+///
+/// That is so when `source` is an existing location of `above` or a directory
+/// above one, or lies in a location of `within`. A link at `source` itself is
+/// the entry, not what it leads to.
+///
+/// # Errors
+///
+/// As [`refuse_protected_write`].
+pub fn refuse_protected_move(
+	source: &Path,
+	above: &[PathBuf],
+	within: &[PathBuf],
+) -> Result<(), ProtectedWriteError> {
+	if above.is_empty() && within.is_empty() {
+		return Ok(());
+	}
+	let entry = match (source.parent(), source.file_name()) {
+		(Some(parent), Some(name)) => canonical_protected_location(parent).map(|at| at.join(name)),
+		_ => canonical_protected_location(source),
+	}
+	.map_err(|error| ProtectedWriteError::Unresolved {
+		target: source.to_path_buf(),
+		source: error,
+	})?;
+	let entry = on_disk(&entry).into_owned();
+	let standing = |location: &PathBuf| fs::canonicalize(location).ok();
+	let refused = above
+		.iter()
+		.chain(within)
+		.filter_map(standing)
+		.find(|location| lies_within(location, &entry))
+		.or_else(|| {
+			within
+				.iter()
+				.filter_map(standing)
+				.find(|location| lies_within(&entry, location))
+		});
+	match refused {
+		Some(protected) => Err(ProtectedWriteError::KeepsName { target: entry, protected }),
+		None => Ok(()),
+	}
 }
 
 fn validation_error(message: &'static str) -> Str {
@@ -1228,6 +1285,33 @@ mod tests {
 	/// link too, but not in a sibling whose name shares the prefix; a target
 	/// that cannot be resolved is refused (ADR 0072 D5).
 	#[cfg(unix)]
+	/// Another name is refused for a location, for what is above one, and for
+	/// what lies in one that must not be read; anything else may move.
+	#[cfg(unix)]
+	#[test]
+	fn only_what_a_rule_knows_by_name_has_to_keep_it() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		for directory in ["a/git/hooks", "b/secret/deep", "c/deep"] {
+			fs::create_dir_all(real.join(directory)).expect("directories");
+		}
+		std::os::unix::fs::symlink(real.join("b/secret"), real.join("link")).expect("link");
+		let above = [real.join("a/git"), real.join("c/missing")];
+		let within = [real.join("b/secret")];
+		let refused = |path: &str| {
+			matches!(
+				refuse_protected_move(&real.join(path), &above, &within),
+				Err(ProtectedWriteError::KeepsName { .. })
+			)
+		};
+		for path in ["a", "a/git", "b", "b/secret", "b/secret/deep", "link/deep"] {
+			assert!(refused(path), "{path} may move");
+		}
+		for path in ["a/git/hooks", "c", "c/deep", "link", "nothing"] {
+			assert!(!refused(path), "{path} may not move");
+		}
+	}
+
 	#[test]
 	fn protected_writes_are_refused_by_component_and_through_links() {
 		let tree = tempfile::tempdir().expect("tree");

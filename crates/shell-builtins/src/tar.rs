@@ -27,7 +27,7 @@ use omp_shell::{PathAccess, PathPolicy, ShellExtensions, builtins::Registration}
 
 use crate::{
 	host::{Host, StreamWriter, Utility, WriteSite, matches_parser, util},
-	support::{atomic_write, safe_traversal::SymlinkBehavior},
+	support::{atomic_write, place, safe_traversal::SymlinkBehavior},
 };
 
 /// The exit status of a run that cancellation stopped (a shell's `SIGINT`).
@@ -856,6 +856,8 @@ fn make_hard_link(
 	if !source.path.starts_with(root) {
 		return Err(member(shown, "Cannot hard link", io::Error::from(io::ErrorKind::InvalidInput)));
 	}
+	place::admit_move(host.path_policy().map(|policy| &**policy), &source.path)
+		.map_err(|source| member(shown, "Cannot hard link", source))?;
 	match source.dir.stat_at(&source.name, SymlinkBehavior::NoFollow) {
 		Ok(stat) if is_file(&stat) => {},
 		Ok(_) => {

@@ -152,6 +152,8 @@ jobs:
         run: python3 scripts/test_check_adr_seals.py
       - name: Test the local attestation script
         run: python3 scripts/test_attest_local.py
+      - name: Test the Linux VM script
+        run: python3 scripts/test_linux_vm.py
       # Every `Verified:` seal in docs/adr/STATUS.md must follow the grammar. A STALE or UNKNOWN seal only
       # reports: CI fetches a shallow history, so most sealed commits are UNKNOWN here.
       - name: Check every STATUS seal follows the grammar

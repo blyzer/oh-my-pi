@@ -501,7 +501,8 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 		if let Some(p) = &backup_path {
 			let place = Place::reach(host, p)?;
 			dst_place
-				.rename_to(&place)
+				.to_move(host)
+				.and_then(|dst| dst.rename_to(&place))
 				.map_err(|e| LnError::Message(fault_in(format!("cannot backup {}", dst.quote()), e)))?;
 			backup_place = Some(place);
 		}
@@ -568,7 +569,8 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 	if let Err(e) = res {
 		if let Some(place) = &backup_place {
 			place
-				.rename_to(&dst_place)
+				.to_move(host)
+				.and_then(|backup| backup.rename_to(&dst_place))
 				.map_err(|e| LnError::Message(fault_in(format!("cannot backup {}", dst.quote()), e)))?;
 		}
 		return Err(e);
@@ -610,7 +612,7 @@ fn hard_link(host: &Host, src: &Path, dst: &Place) -> io::Result<()> {
 	if let Some(policy) = host.path_policy() {
 		policy.check_read(src).map_err(io::Error::other)?;
 	}
-	Place::reach(host, src)?.hard_link_to(dst)
+	Place::reach(host, src)?.to_move(host)?.hard_link_to(dst)
 }
 
 #[cfg(any(unix, target_os = "redox"))]

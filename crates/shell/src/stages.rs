@@ -10,6 +10,7 @@
 //! fork: it tries again for 15 seconds, then gives up.
 
 use std::{
+	future,
 	sync::{
 		Arc, LazyLock,
 		atomic::{AtomicUsize, Ordering},
@@ -21,6 +22,7 @@ use tokio::{
 	sync::{OwnedSemaphorePermit, Semaphore},
 	time,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::ErrorKind;
 
@@ -91,6 +93,8 @@ pub(crate) struct StageLimits {
 	session:  Arc<StageSlots>,
 	process:  Arc<StageSlots>,
 	patience: Duration,
+	/// Fires when the run that asks for a slot is cancelled.
+	run:      Option<CancellationToken>,
 }
 
 impl StageLimits {
@@ -100,12 +104,33 @@ impl StageLimits {
 	}
 
 	pub(crate) fn new(session: usize, process: Arc<StageSlots>, patience: Duration) -> Self {
-		Self { session: Arc::new(StageSlots::new(session)), process, patience }
+		Self { session: Arc::new(StageSlots::new(session)), process, patience, run: None }
+	}
+
+	/// Asks for one run, whose stages do not start any more once `run` fires.
+	pub(crate) fn until(mut self, run: Option<CancellationToken>) -> Self {
+		self.run = run;
+		self
 	}
 
 	/// Takes a slot, which may have to be waited for. The first poll takes a
 	/// free one, or a place in the queue.
-	pub(crate) async fn take(self) -> Result<StageSlot, ErrorKind> {
+	pub(crate) async fn take(mut self) -> Result<StageSlot, ErrorKind> {
+		let run = self.run.take();
+		let cancelled = async {
+			match &run {
+				Some(run) => run.cancelled().await,
+				None => future::pending().await,
+			}
+		};
+		tokio::select! {
+			biased;
+			() = cancelled => Err(ErrorKind::Interrupted),
+			slot = self.wait() => slot,
+		}
+	}
+
+	async fn wait(self) -> Result<StageSlot, ErrorKind> {
 		// The limit of the session comes first, so that what waits for it holds
 		// nothing that another session could use.
 		Ok(StageSlot {

@@ -246,8 +246,11 @@ fn seal_wrapped_command<SE: extensions::ShellExtensions>(
 	context: &ExecutionContext<'_, SE>,
 	cmd: &mut process::Command,
 ) {
-	let launcher = context.params.spawn_wrapper().and_then(|w| w.launcher());
-	if launcher.is_some() {
+	if context
+		.params
+		.spawn_wrapper()
+		.is_some_and(|wrapper| wrapper.confines())
+	{
 		let declared = context.iter_fds().map(|(fd, _)| fd).collect();
 		omp_core::fd_seal::seal_undeclared(cmd, declared);
 	}
@@ -344,7 +347,7 @@ fn compose_unsealed_command<S: AsRef<OsStr>, SE: extensions::ShellExtensions>(
 		policy.check_read(program)?;
 	}
 	let wrapper = context.params.spawn_wrapper();
-	let sandboxed = wrapper.is_some_and(|wrapper| wrapper.launcher().is_some());
+	let sandboxed = wrapper.is_some_and(|wrapper| wrapper.confines());
 	#[cfg(unix)]
 	if sandboxed {
 		refuse_host_access_descriptors(context)?;
@@ -674,7 +677,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 		args: Vec<CommandArg>,
 	) -> ExecutionSpawnResult {
 		let last_arg = Self::take_last_arg(&args);
-		spawn_stage(shell.stage_limits.clone(), async move {
+		let limits = shell.stage_limits.clone().until(params.cancel_token());
+		spawn_stage(limits, async move {
 			let mut stderr = params.stderr(&shell);
 			let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
 			let result = execute_builtin_command(&builtin, cmd_context, args).await;
@@ -729,7 +733,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 				let args = self.args;
 				let cancel_token = params.cancel_token();
 				let cancel_grace = params.cancel_grace().clone();
-				Ok(spawn_stage(shell.stage_limits.clone(), async move {
+				let limits = shell.stage_limits.clone().until(cancel_token.clone());
+				Ok(spawn_stage(limits, async move {
 					let mut stderr = params.stderr(&shell);
 					let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
 					let result = invoke_shell_function(func_registration, cmd_context, &args[1..]).await;
@@ -1227,7 +1232,7 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
 	let mut async_reader = AsyncPipeReader::new(reader)?;
 
 	let cmd_join_handle = spawn_on_own_thread(
-		shell.stage_limits.clone(),
+		shell.stage_limits.clone().until(params.cancel_token()),
 		run_substitution_command(subshell, params, s),
 	);
 
@@ -2034,6 +2039,35 @@ mod sandbox_tests {
 		assert_eq!(u8::from(first.await??.exit_code), 7);
 		let next = start_stage(async { Ok(ExecutionResult::new(8)) }, limits.take().await?)?;
 		assert_eq!(u8::from(next.await??.exit_code), 8);
+		Ok(())
+	}
+
+	/// A stage that waits for a slot when its run is cancelled never starts, not
+	/// even if a slot becomes free at the same moment. The control does start.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_waiting_stage_ends_with_its_run() -> crate::TestResult<()> {
+		let limit = std::time::Duration::from_secs(10);
+		for (cancelled, freed) in [(true, false), (true, true), (false, true)] {
+			let limits = StageLimits::new(1, Arc::new(StageSlots::new(2)), limit * 3);
+			let held = limits.clone().take().await?;
+			let token = CancellationToken::new();
+			let (started, starts) = oneshot::channel();
+			let waiting = spawn_on_own_thread(limits.until(Some(token.clone())), async move {
+				let _ = started.send(());
+				Ok(ExecutionResult::success())
+			});
+			assert!(!waiting.is_finished());
+			if cancelled {
+				token.cancel();
+			}
+			let held = (!freed).then_some(held);
+			let result = tokio::time::timeout(limit, waiting).await??;
+			drop(held);
+			let interrupted =
+				result.is_err_and(|error| matches!(error.kind(), ErrorKind::Interrupted));
+			assert_eq!(interrupted, cancelled, "freed: {freed}");
+			assert_eq!(starts.await.is_err(), cancelled, "freed: {freed}");
+		}
 		Ok(())
 	}
 

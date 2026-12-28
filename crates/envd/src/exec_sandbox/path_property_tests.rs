@@ -1321,6 +1321,84 @@ fn a_denied_file_gets_no_other_name() {
 	assert!(reached.values().all(|count| *count > 0), "never reached: {reached:?}");
 }
 
+/// A rename takes nothing out of a rule that goes by name. The entry a request
+/// names is really renamed when the policy admits it, and the oracle, which
+/// knows the denied entries by device and inode, looks for them under the new
+/// name. The other way round, what may be written and carries none may move.
+#[test]
+fn a_rename_carries_no_denied_entry() {
+	fn below(path: &Path, found: &mut Vec<Id>) {
+		found.extend(id(path));
+		if fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir()) {
+			for entry in fs::read_dir(path).expect("list") {
+				below(&entry.expect("entry").path(), found);
+			}
+		}
+	}
+	fn denied(rules: &[Rule]) -> Vec<Id> {
+		let mut found = Vec::new();
+		for rule in rules {
+			// A file put in the way of a rule leaves it without an end.
+			if let Ok(end) = walk(&rule.path) {
+				below(&end.path, &mut found);
+			}
+		}
+		found
+	}
+	let reached = RefCell::new(FastHashMap::<&str, usize>::default());
+	let count =
+		|kind, seen: bool| *reached.borrow_mut().entry(kind).or_default() += usize::from(seen);
+	check_requests("a_rename_carries_no_denied_entry", |world, request, _| {
+		let entry = match named_link(request) {
+			Some((_, link)) => link,
+			None => match walk(request) {
+				Ok(walk) if walk.end.exists() => walk.path,
+				_ => return Ok(()),
+			},
+		};
+		if !entry.starts_with(&world.base) || entry == world.base {
+			return Ok(());
+		}
+		let mut carried = Vec::new();
+		below(&entry, &mut carried);
+		let carries = |denied: Vec<Id>| denied.iter().any(|id| carried.contains(id));
+		let unreadable = carries(denied(&world.read_rules));
+		let protected = carries(denied(&world.write_rules));
+		let writable = world.policy.check_write(request).is_ok();
+		let movable = writable && world.policy.check_move(request).is_ok();
+		prop_assert!(
+			!(movable && (unreadable || protected)),
+			"a rename takes a denied entry along\n{}",
+			world.describe(request)
+		);
+		prop_assert!(
+			!writable || movable || unreadable,
+			"a rename that carries no denied entry is refused\n{}",
+			world.describe(request)
+		);
+		if movable {
+			let moved = world.base.join(WORK).join("moved");
+			// The writable root itself is not moved into itself.
+			if fs::rename(&entry, &moved).is_ok() {
+				let mut arrived = Vec::new();
+				below(&moved, &mut arrived);
+				fs::rename(&moved, &entry).expect("move it back");
+				prop_assert_eq!(arrived, carried, "the rename moved something else");
+				count("a rename that is admitted", true);
+			}
+		}
+		count("a writable entry that must not be read", writable && unreadable);
+		count("a protected entry", protected);
+		Ok(())
+	});
+	let reached = reached.into_inner();
+	println!("{reached:#?}");
+	assert!(
+		reached.len() == 3 && reached.values().all(|count| *count > 0),
+		"never reached: {reached:?}"
+	);
+}
+
 /// The properties are not empty: the cases reach each kind of request that they
 /// judge. The seed is fixed, so this cannot fail by chance.
 #[test]

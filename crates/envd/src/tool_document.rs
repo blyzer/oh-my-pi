@@ -512,6 +512,11 @@ impl EditDocuments for DocumentHost {
 					move_paths.push(None);
 				},
 				EditAction::Move { destination, content } => {
+					if let Some(document) = &prepared.lease.head().document {
+						self
+							.admit_move_uri(&document.uri, false)
+							.map_err(edit_invalid_commit)?;
+					}
 					let raw = persisted_edit_bytes(prepared, content)?;
 					let destination_uri =
 						resolve_move_destination(self, destination).map_err(edit_invalid_commit)?;
@@ -3161,6 +3166,99 @@ mod tests {
 			kind:        pb::DocumentKind::Text as i32,
 			byte_length: byte_length as u64,
 			language_id: String::new(),
+		}
+	}
+
+	/// A file tool gives nothing another name that the command sandbox knows by
+	/// its name: no rename, no hard link, also through a link, no edit that
+	/// moves.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_tool_moves_nothing_out_of_a_rule_of_the_sandbox() {
+		let sandbox = tempfile::tempdir().expect("sandbox");
+		let ws = std_fs::canonicalize(sandbox.path()).expect("canonical sandbox");
+		for directory in [".git/hooks", "secret"] {
+			std_fs::create_dir_all(ws.join(directory)).expect("directories");
+		}
+		for file in [".git/hooks/x", "secret/key", "plain", "edited"] {
+			std_fs::write(ws.join(file), "content\n").expect("file");
+		}
+		std::os::unix::fs::symlink(ws.join(".git/hooks/x"), ws.join("to-hook")).expect("link");
+		let environment = crate::docserver::environment::Environment::new(
+			crate::docserver::ServerConfig::new(&ws).expect("server config"),
+		)
+		.expect("environment");
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		tokio::spawn(async move {
+			let _ = crate::docserver::connection::serve_connection(
+				environment,
+				server,
+				crate::docserver::connection::ConnectionConfig::default(),
+			)
+			.await;
+		});
+		let host = DocumentHost::connect(client).await.expect("document host");
+		host.extend_named_locations((vec![ws.join("secret/key")], vec![ws.join(".git")]));
+		let cancel = CancellationToken::new();
+		let uri = |name: &str| {
+			url::Url::from_file_path(ws.join(name))
+				.expect("file URI")
+				.to_string()
+		};
+
+		for (from, to, moves) in [
+			("secret/key", "new", false),
+			("secret", "new", false),
+			(".git", "new", false),
+			// A tool may change what is in `.git`.
+			(".git/hooks/x", ".git/hooks/y", true),
+			(".git/hooks/y", ".git/hooks/x", true),
+			("plain", "other", true),
+			("other", "plain", true),
+		] {
+			let request = pb::RenamePathRequest {
+				source_uri: uri(from),
+				destination_uri: uri(to),
+				..Default::default()
+			};
+			let result = host.rename(request, &cancel).await;
+			assert_eq!(result.is_ok(), moves, "{from} to {to}: {result:?}");
+			assert_eq!(ws.join(from).exists(), !moves, "{from}");
+		}
+		for (from, links) in
+			[("secret/key", false), (".git/hooks/x", false), ("to-hook", false), ("plain", true)]
+		{
+			let request = pb::CreateHardLinkRequest {
+				source_uri: uri(from),
+				link_uri: uri("linked"),
+				follow_source_symlinks: pb::FollowSymlinks::Yes as i32,
+				..Default::default()
+			};
+			let result = host.create_hard_link(request, &cancel).await;
+			assert_eq!(result.is_ok(), links, "{from}: {result:?}");
+			assert_eq!(ws.join("linked").exists(), links, "{from}");
+		}
+		for (from, moves) in [("secret/key", false), ("edited", true)] {
+			let lease = host
+				.open(uri(from).into(), None, &cancel)
+				.await
+				.expect("lease");
+			let mut prepared = prepared_for_test(lease, &ws.join(from));
+			let proposal = EditProposal {
+				action:        EditAction::Move {
+					destination: Str::new_static("edit-moved"),
+					content:     Bytes::from_static(b"moved\n"),
+				},
+				base_revision: prepared.base_revision.clone(),
+				stale_policy:  StalePolicy::RebaseNonOverlapping,
+				format_policy: FormatPolicy::Disabled,
+			};
+			let batch = host.start_clipboard_batch();
+			let result =
+				EditDocuments::commit(&host, vec![&mut prepared], vec![proposal], batch).await;
+			let error = result.err();
+			assert_eq!(error.is_none(), moves, "{from}, moved by an edit: {error:?}");
+			assert_eq!(ws.join("edit-moved").exists(), moves, "{from}");
 		}
 	}
 

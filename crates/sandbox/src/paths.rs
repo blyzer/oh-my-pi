@@ -14,6 +14,20 @@ pub fn canonicalize_existing(path: &Path) -> Result<PathBuf, SandboxError> {
 		.map_err(|source| SandboxError::Canonicalize { path: path.to_path_buf(), source })
 }
 
+/// [`canonicalize_existing`] for a path that was approved after its links were
+/// resolved. Fails when one leads elsewhere now: the approval is for this path,
+/// not for wherever it leads by the time it is granted.
+pub fn canonicalize_approved(path: &Path) -> Result<PathBuf, SandboxError> {
+	let canonical = canonicalize_existing(path)?;
+	if canonical == normalize_firmlink(path.to_path_buf()) {
+		return Ok(canonical);
+	}
+	Err(SandboxError::Canonicalize {
+		path:   path.to_path_buf(),
+		source: io::Error::other("the approved path leads elsewhere now"),
+	})
+}
+
 pub fn canonicalize_deny(path: &Path) -> Result<PathBuf, SandboxError> {
 	if let Ok(path) = fs::canonicalize(path) {
 		return Ok(normalize_firmlink(path));

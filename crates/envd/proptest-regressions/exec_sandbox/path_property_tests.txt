@@ -1,0 +1,4 @@
+# Seeds of cases that failed before. They run first; commit this file.
+#
+# `..` at the root was refused.
+cc 7020c7fe1fb82f91d83cedeb5c6bd2ad7362152de1152bcb103fc7a4793f40cc

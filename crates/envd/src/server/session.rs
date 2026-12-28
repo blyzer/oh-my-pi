@@ -350,6 +350,10 @@ impl EnvServer {
 		)?;
 		let (mut host_settings, shell_settings, sandbox_settings) = execution_settings(con, &[]);
 		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
+		documents.extend_named_locations(crate::exec_sandbox::named_locations(
+			&sandbox_settings,
+			workspace.root(),
+		));
 		#[cfg(feature = "cap-browser")]
 		let browser_settings = BrowserSettings::from_con(con);
 		host_settings.tools = host_settings.tools.with_workspace_trust(workspace_trust);
@@ -702,6 +706,10 @@ impl EnvServer {
 		let (mut host_settings, shell_settings, sandbox_settings) =
 			execution_settings(con, &protected_write_paths);
 		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
+		documents.extend_named_locations(crate::exec_sandbox::named_locations(
+			&sandbox_settings,
+			workspace.root(),
+		));
 		#[cfg(feature = "cap-browser")]
 		let browser_settings = BrowserSettings::from_con(con);
 		let enforced = crate::daemon_policy::of(

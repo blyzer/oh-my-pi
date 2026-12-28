@@ -559,6 +559,10 @@ pub enum DocumentError {
 	/// reached the authority.
 	#[error(transparent)]
 	WriteScope(#[from] crate::write_scope::WriteScopeDenied),
+	/// The entry has to keep its name, because the command sandbox denies it by
+	/// that name.
+	#[error(transparent)]
+	ProtectedMove(crate::exec_settings::ProtectedWriteError),
 }
 #[derive(Clone, Debug)]
 enum DocumentEndpoint {
@@ -623,6 +627,16 @@ struct Inner {
 	late_sink:          RwLock<Option<(u64, LateDiagnosticsSink)>>,
 	/// Paths the file tools refuse to write (ADR 0072 D5).
 	protected_writes:   RwLock<Arc<[PathBuf]>>,
+	/// What the command sandbox denies by name; see
+	/// [`DocumentHost::admit_move`].
+	named_locations:    RwLock<NamedLocations>,
+}
+
+/// See [`crate::exec_sandbox::named_locations`].
+#[derive(Default)]
+struct NamedLocations {
+	read:  Vec<PathBuf>,
+	write: Vec<PathBuf>,
 }
 
 impl fmt::Debug for Inner {
@@ -899,6 +913,7 @@ impl DocumentHost {
 			late_inflight_uris: Mutex::new(FastHashSet::default()),
 			late_sink: RwLock::new(None),
 			protected_writes: RwLock::new(crate::exec_settings::host_protected_write_paths().into()),
+			named_locations: RwLock::default(),
 		});
 		install_connection(&inner, negotiated.1, negotiated.2, negotiated.3, negotiated.4, None);
 		Ok(Self { inner })
@@ -920,6 +935,55 @@ impl DocumentHost {
 			}
 		}
 		*current = merged.into();
+	}
+
+	/// Adds what the session's command sandbox denies by name. The set only
+	/// grows.
+	pub(crate) fn extend_named_locations(&self, (read, write): (Vec<PathBuf>, Vec<PathBuf>)) {
+		fn extend(current: &mut Vec<PathBuf>, paths: Vec<PathBuf>) {
+			for path in paths {
+				if !current.contains(&path) {
+					current.push(path);
+				}
+			}
+		}
+		let mut current = self.inner.named_locations.write();
+		extend(&mut current.read, read);
+		extend(&mut current.write, write);
+	}
+
+	/// Refuses another name (a rename, a move, a hard link) for an entry the
+	/// command sandbox denies by its name: commands could use it under the new
+	/// one. `linked` says that the old name stays, so that a protected file has
+	/// two. A file tool may write in `.git` and rename what is there; that is
+	/// not refused.
+	pub(crate) fn admit_move(
+		&self,
+		source: &std::path::Path,
+		linked: bool,
+	) -> Result<(), crate::exec_settings::ProtectedWriteError> {
+		let locations = self.inner.named_locations.read();
+		if linked {
+			let all = [locations.read.as_slice(), locations.write.as_slice()].concat();
+			crate::exec_settings::refuse_protected_move(source, &[], &all)?;
+			// A link at the source can be followed, and then its target gets the
+			// other name.
+			match std::fs::canonicalize(source) {
+				Ok(target) => crate::exec_settings::refuse_protected_move(&target, &[], &all),
+				Err(_) => Ok(()),
+			}
+		} else {
+			crate::exec_settings::refuse_protected_move(source, &locations.write, &locations.read)
+		}
+	}
+
+	pub(crate) fn admit_move_uri(&self, uri: &str, linked: bool) -> Result<(), DocumentError> {
+		// The document server refuses what is no file URI.
+		url::Url::parse(uri)
+			.ok()
+			.and_then(|url| url.to_file_path().ok())
+			.map_or(Ok(()), |path| self.admit_move(&path, linked))
+			.map_err(DocumentError::ProtectedMove)
 	}
 
 	/// Installs the cold authority-rehost path used only by project connections.
@@ -1190,6 +1254,9 @@ impl DocumentHost {
 	) -> Result<pb::CommitTransactionResponse, DocumentError> {
 		for operation in &request.operations {
 			admit_mutation(operation)?;
+			if let Some(uri) = moved_uri(operation) {
+				self.admit_move_uri(uri, false)?;
+			}
 		}
 		let body = self
 			.request(client_frame::Body::CommitTransaction(request), cancel)
@@ -1286,6 +1353,7 @@ impl DocumentHost {
 	) -> Result<pb::RenamePathResponse, DocumentError> {
 		write_scope::admit_uri(&request.source_uri)?;
 		write_scope::admit_uri(&request.destination_uri)?;
+		self.admit_move_uri(&request.source_uri, false)?;
 		let body = self
 			.request(client_frame::Body::RenamePath(request), cancel)
 			.await?;
@@ -1349,6 +1417,7 @@ impl DocumentHost {
 		cancel: &CancellationToken,
 	) -> Result<pb::CreateHardLinkResponse, DocumentError> {
 		write_scope::admit_uri(&request.link_uri)?;
+		self.admit_move_uri(&request.source_uri, true)?;
 		let body = self
 			.request(client_frame::Body::CreateHardLink(request), cancel)
 			.await?;
@@ -2277,6 +2346,22 @@ fn admit_mutation(mutation: &pb::DocumentMutation) -> Result<(), write_scope::Wr
 			write_scope::admit_uri(&moved.destination_uri)
 		},
 		_ => Ok(()),
+	}
+}
+
+/// The document a move names by path. Whoever moves a leased one asks
+/// [`DocumentHost::admit_move_uri`] itself.
+fn moved_uri(mutation: &pb::DocumentMutation) -> Option<&str> {
+	use pb::document_mutation::Operation;
+
+	let (Some(Operation::Move(_) | Operation::MoveWithContent(_)), Some(document)) =
+		(&mutation.operation, &mutation.document)
+	else {
+		return None;
+	};
+	match &document.target {
+		Some(document_target::Target::Uri(uri)) => Some(uri),
+		_ => None,
 	}
 }
 

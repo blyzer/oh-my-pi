@@ -349,6 +349,105 @@ async fn a_stage_stuck_in_a_builtin_does_nothing_more() {
 	}
 }
 
+/// A run that waits at an approval prompt still has its `&` programs. A cancel
+/// there ends them like any other cancel.
+#[tokio::test]
+async fn a_cancel_at_the_approval_prompt_ends_the_jobs() {
+	let mut fixture = Fixture::open(Policy::Installed).await;
+	fs::write(fixture.root.path().join("secret/key"), "key\n").expect("secret file");
+	let (route, inbox) = ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+	fixture.host().bind_sandbox_approval_route(Some(route));
+	let run = fixture
+		.start("/bin/cat gate >/dev/null 2>alive & cat secret/key", None)
+		.await;
+	let gate = fixture.gate_reached().await.expect("the job runs");
+	let prompt = time::timeout(LIMIT, inbox.recv())
+		.await
+		.expect("the user is asked")
+		.expect("a request");
+	run.cancel();
+	exited(&run).await;
+	fixture.stage_gone().await.expect("the job ends");
+	drop((gate, prompt));
+}
+
+/// A program that left the run with `nohup` or `setsid` may still hold its
+/// output. The run ends all the same, and the program lives on: it can write
+/// more than a pipe holds and is not killed for it.
+#[tokio::test]
+async fn a_detached_program_does_not_hold_an_ended_run() {
+	let program = "/bin/sh -c '/bin/cat gate; /usr/bin/head -c 300000 /dev/zero && echo x >wrote'";
+	let mut scripts = vec![format!("nohup {program} 2>alive & /bin/sleep 600")];
+	if Path::new("/usr/bin/setsid").exists() {
+		scripts.push(format!("/usr/bin/setsid --fork {program} 2>alive; /bin/sleep 600"));
+	}
+	// The script ends first here, and the program alone holds the output.
+	scripts.push(format!("nohup {program} 2>alive &"));
+	let mut cases = Vec::new();
+	for script in &scripts {
+		for ending in [Ending::Cancel, Ending::Kill, Ending::Timeout] {
+			for terminal in [false, true] {
+				cases.push(detached_program_lives_on(script, ending, terminal));
+			}
+		}
+	}
+	futures::future::join_all(cases).await;
+}
+
+async fn detached_program_lives_on(script: &str, ending: Ending, terminal: bool) {
+	let case = format!("{ending:?}, terminal {terminal}: {script}");
+	let mut fixture = Fixture::open(Policy::None).await;
+	if terminal {
+		fixture
+			.host()
+			.inner
+			.sessions
+			.lock()
+			.get_mut(&fixture.session)
+			.expect("open session")
+			.pty = Some(PtySpec { rows: 24, columns: 80, ..Default::default() });
+	}
+	let timeout = matches!(ending, Ending::Timeout).then_some(RUN_TIMEOUT);
+	let run = fixture.start(script, timeout).await;
+	let gate = fixture.gate_reached().await.expect(&case);
+	let run = fixture.end(run, ending).expect("the run is still held");
+	exited(&run).await;
+	assert!(!fixture.has("wrote"), "{case}");
+	drop(gate);
+	fixture.stage_gone().await.expect(&case);
+	assert!(fixture.has("wrote"), "{case}");
+}
+
+/// A program reported after the end of its run may have started others in its
+/// group by then. They end with it.
+#[tokio::test]
+async fn the_group_of_a_program_reported_after_the_end_is_killed() {
+	use std::os::unix::process::CommandExt as _;
+
+	let end = RunEnd::new(Arc::new(SpawnBook {
+		groups:  Mutex::new(Vec::new()),
+		pids:    Mutex::new(Vec::new()),
+		session: None,
+	}));
+	assert!(end.stop(Duration::ZERO));
+	let mut leader = Command::new("/bin/sh")
+		.args(["-c", "/bin/sleep 600 & echo ready; wait"])
+		.stdout(Stdio::piped())
+		.process_group(0)
+		.spawn()
+		.expect("the shell starts");
+	let mut output = leader.stdout.take().expect("piped");
+	let mut ready = [0; 6];
+	output.read_exact(&mut ready).expect("the group is there");
+	let pid = leader.id() as i32;
+	end.on_spawn(pid, Some(pid));
+	leader.wait().expect("the leader ends");
+	// Both held the pipe.
+	let rest = bounded(move || output.read_to_end(&mut Vec::new())).await;
+	let _ = signal_process_group(pid, ProcessSignal::Kill);
+	rest.expect("the group ends").expect("read");
+}
+
 /// A program that starts just as its run ends is killed as it is reported,
 /// whether or not it has a process group of its own.
 #[test]

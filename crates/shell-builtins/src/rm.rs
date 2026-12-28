@@ -195,7 +195,7 @@ mod platform {
 		let parent = path.parent().unwrap_or(Path::new("."));
 		let name = path.file_name()?;
 		if host.path_policy().is_some() {
-			return Some(Place::reach(host, path).and_then(|place| {
+			return Some(Place::reach_to_remove(host, path).and_then(|place| {
 				if is_dir {
 					place.remove_dir()
 				} else {
@@ -212,7 +212,12 @@ mod platform {
 	/// where the descriptor is, not by the operand's spelling, which may lead
 	/// somewhere else by now.
 	fn admit_entry(host: &Host, physical: Option<&Path>, name: &OsStr) -> io::Result<()> {
-		physical.map_or(Ok(()), |dir| host.ensure_writable(dir.join(name)).map(drop))
+		let (Some(dir), Some(policy)) = (physical, host.path_policy()) else {
+			return Ok(());
+		};
+		policy
+			.check_remove(&dir.join(name))
+			.map_err(io::Error::other)
 	}
 
 	/// Remove a single file using safe traversal
@@ -346,7 +351,7 @@ mod platform {
 		options: &Options,
 		error_occurred: bool,
 	) -> bool {
-		let place = match Place::reach(host, path) {
+		let place = match Place::reach_to_remove(host, path) {
 			Ok(place) => place,
 			Err(error) => return show_removal_error(host, error, path),
 		};
@@ -409,7 +414,7 @@ mod platform {
 				// handle the error appropriately and try to remove if possible
 				if e.kind() == io::ErrorKind::PermissionDenied {
 					// Try to remove the directory directly if it's empty
-					let place = match Place::reach(host, path) {
+					let place = match Place::reach_to_remove(host, path) {
 						Ok(place) => place,
 						Err(error) => return show_removal_error(host, error, path),
 					};
@@ -681,7 +686,7 @@ fn show_permission_denied_error(host: &mut Host, path: &Path) -> bool {
 
 /// Helper function to remove a directory and handle results
 fn remove_dir_with_feedback(host: &mut Host, path: &Path, options: &Options) -> bool {
-	let place = match Place::reach(host, path) {
+	let place = match Place::reach_to_remove(host, path) {
 		Ok(place) => place,
 		Err(error) => return show_removal_error(host, error, path),
 	};
@@ -1631,7 +1636,7 @@ fn remove_file(
 		}
 
 		// Fallback method for non-Unix, Redox, or when safe traversal is unavailable
-		let place = match Place::reach(host, path) {
+		let place = match Place::reach_to_remove(host, path) {
 			Ok(place) => place,
 			Err(error) => return show_removal_error(host, error, path),
 		};

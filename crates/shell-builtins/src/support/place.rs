@@ -4,7 +4,7 @@
 //! in the sandbox can swap a directory for a link in between, and the builtin,
 //! which runs outside the sandbox, would then act wherever the link points.
 //! With a policy installed a [`Place`] therefore holds the directory itself,
-//! reached without following a link after the admission ([`write_site`]), and
+//! reached without following a link after the admission ([`checked_site`]), and
 //! acts on the name in it. Without one it is the path, used as it always was.
 
 use std::{
@@ -12,12 +12,12 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_shell::PathPolicy;
+use omp_shell::{PathDenied, PathPolicy};
 
-use crate::host::Host;
+use crate::host::{Check, Host};
 #[cfg(unix)]
 use crate::{
-	host::{WriteSite, write_site},
+	host::{WriteSite, checked_site},
 	support::{
 		fsutil,
 		safe_traversal::{DirFd, SymlinkBehavior},
@@ -34,7 +34,57 @@ pub(crate) enum Place {
 	Held(WriteSite),
 }
 
+/// The refusal of another name for an entry.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}, which has to keep its name")]
+struct MoveDenied(#[source] PathDenied);
+
+/// Admits another name for the entry at the physical `path`: a rename, a
+/// backup, a hard link.
+pub(crate) fn admit_move(policy: Option<&dyn PathPolicy>, path: &Path) -> io::Result<()> {
+	policy.map_or(Ok(()), |policy| {
+		policy
+			.check_move(path)
+			.map_err(|denied| io::Error::other(MoveDenied(denied)))
+	})
+}
+
+/// A [`Place`] whose entry may get another name. Only this can be renamed or
+/// linked, so no caller can leave out the question.
+pub(crate) struct Movable<'a>(&'a Place);
+
+impl Movable<'_> {
+	/// Renames what is here to `to`, replacing what `to` holds as `rename(2)`
+	/// does.
+	pub(crate) fn rename_to(&self, to: &Place) -> io::Result<()> {
+		match (self.0, to) {
+			(Place::Named(from), Place::Named(to)) => fs::rename(from, to),
+			#[cfg(unix)]
+			(Place::Held(from), Place::Held(to)) => from.dir.rename_into(&from.name, &to.dir, &to.name),
+			#[cfg(unix)]
+			_ => Err(io::ErrorKind::InvalidInput.into()),
+		}
+	}
+
+	/// Makes `new` another name of the file that is here.
+	pub(crate) fn hard_link_to(&self, new: &Place) -> io::Result<()> {
+		match (self.0, new) {
+			(Place::Named(from), Place::Named(new)) => fs::hard_link(from, new),
+			#[cfg(unix)]
+			(Place::Held(from), Place::Held(new)) => from.dir.link_at(&from.name, &new.dir, &new.name),
+			#[cfg(unix)]
+			_ => Err(io::ErrorKind::InvalidInput.into()),
+		}
+	}
+}
+
 impl Place {
+	/// Asks the policy whether the entry here may get another name.
+	pub(crate) fn to_move(&self, host: &Host) -> io::Result<Movable<'_>> {
+		admit_move(host.path_policy().map(|policy| &**policy), self.path())?;
+		Ok(Movable(self))
+	}
+
 	/// Admits `path` for writing and reaches it. A refusal reads as that of
 	/// [`Host::ensure_writable`].
 	#[cfg_attr(test, track_caller)]
@@ -45,15 +95,35 @@ impl Place {
 	/// [`Self::reach`] for an absolute `path`, without a [`Host`].
 	#[cfg_attr(test, track_caller)]
 	pub(crate) fn reach_with(policy: Option<&dyn PathPolicy>, path: PathBuf) -> io::Result<Self> {
+		Self::reach_checked(policy, path, |policy, path| policy.check_write(path))
+	}
+
+	/// [`Self::reach`] for an entry to remove, which is judged as the entry it
+	/// is: a link by where it stands.
+	#[cfg_attr(test, track_caller)]
+	pub(crate) fn reach_to_remove(host: &Host, path: impl AsRef<Path>) -> io::Result<Self> {
+		Self::reach_checked(
+			host.path_policy().map(|policy| &**policy),
+			host.resolve(path),
+			|policy, path| policy.check_remove(path),
+		)
+	}
+
+	#[cfg_attr(test, track_caller)]
+	fn reach_checked(
+		policy: Option<&dyn PathPolicy>,
+		path: PathBuf,
+		check: Check,
+	) -> io::Result<Self> {
 		let Some(policy) = policy else {
 			return Ok(Self::Named(path));
 		};
 		// Judged as spelled first, so an error of the walk tells nothing about a
 		// path outside the sandbox.
-		policy.check_write(&path).map_err(io::Error::other)?;
+		check(policy, &path).map_err(io::Error::other)?;
 		#[cfg(unix)]
 		{
-			write_site(Some(policy), path).map(Self::Held)
+			checked_site(Some(policy), path, check).map(Self::Held)
 		}
 		#[cfg(not(unix))]
 		{
@@ -95,29 +165,6 @@ impl Place {
 			Self::Named(path) => fs::remove_dir_all(path),
 			#[cfg(unix)]
 			Self::Held(site) => remove_tree(&site.dir, &site.name),
-		}
-	}
-
-	/// Renames what is here to `to`, replacing what `to` holds as `rename(2)`
-	/// does.
-	pub(crate) fn rename_to(&self, to: &Self) -> io::Result<()> {
-		match (self, to) {
-			(Self::Named(from), Self::Named(to)) => fs::rename(from, to),
-			#[cfg(unix)]
-			(Self::Held(from), Self::Held(to)) => from.dir.rename_into(&from.name, &to.dir, &to.name),
-			#[cfg(unix)]
-			_ => Err(io::ErrorKind::InvalidInput.into()),
-		}
-	}
-
-	/// Makes `new` another name of the file that is here.
-	pub(crate) fn hard_link_to(&self, new: &Self) -> io::Result<()> {
-		match (self, new) {
-			(Self::Named(from), Self::Named(new)) => fs::hard_link(from, new),
-			#[cfg(unix)]
-			(Self::Held(from), Self::Held(new)) => from.dir.link_at(&from.name, &new.dir, &new.name),
-			#[cfg(unix)]
-			_ => Err(io::ErrorKind::InvalidInput.into()),
 		}
 	}
 

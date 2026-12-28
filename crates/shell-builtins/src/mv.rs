@@ -1075,71 +1075,75 @@ fn rename_with_fallback(
 	let from_place = Place::reach(host, from)?;
 	let to_place = Place::reach(host, to)?;
 
-	from_place.rename_to(&to_place).or_else(|err| {
-		#[cfg(windows)]
-		const EXDEV: i32 = Foundation::ERROR_NOT_SAME_DEVICE as _;
-		#[cfg(unix)]
-		const EXDEV: i32 = libc::EXDEV as _;
-		#[cfg(target_os = "wasi")]
-		const EXDEV: i32 = 18; // POSIX EXDEV value
+	// Asked before the fallback too: a copy is another name for the content.
+	from_place
+		.to_move(host)?
+		.rename_to(&to_place)
+		.or_else(|err| {
+			#[cfg(windows)]
+			const EXDEV: i32 = Foundation::ERROR_NOT_SAME_DEVICE as _;
+			#[cfg(unix)]
+			const EXDEV: i32 = libc::EXDEV as _;
+			#[cfg(target_os = "wasi")]
+			const EXDEV: i32 = 18; // POSIX EXDEV value
 
-		// We will only copy if:
-		// 1. Files are on different devices (EXDEV error)
-		// 2. On Windows, if the target file exists and source file is opened by another
-		//    process (MoveFileExW fails with "Access Denied" even if the source file
-		//    has FILE_SHARE_DELETE permission)
-		let should_fallback = matches!(err.raw_os_error(), Some(EXDEV))
-			|| (from_fs.is_file() && can_delete_file(host, &from_fs));
-		if !should_fallback {
-			return Err(err);
-		}
-		// Get metadata without following symlinks
-		let metadata = from_fs.symlink_metadata()?;
-		let file_type = metadata.file_type();
-		if file_type.is_symlink() {
-			rename_symlink_fallback(host, from, to)
-		} else if file_type.is_dir() {
-			#[cfg(unix)]
-			{
-				with_optional_hardlink_context(
-					hardlink_tracker,
-					hardlink_scanner,
-					|tracker, scanner| {
-						rename_dir_fallback(
-							host,
-							from,
-							to,
-							display_manager,
-							verbose,
-							Some(tracker),
-							Some(scanner),
-						)
-					},
-				)
+			// We will only copy if:
+			// 1. Files are on different devices (EXDEV error)
+			// 2. On Windows, if the target file exists and source file is opened by another
+			//    process (MoveFileExW fails with "Access Denied" even if the source file
+			//    has FILE_SHARE_DELETE permission)
+			let should_fallback = matches!(err.raw_os_error(), Some(EXDEV))
+				|| (from_fs.is_file() && can_delete_file(host, &from_fs));
+			if !should_fallback {
+				return Err(err);
 			}
-			#[cfg(not(unix))]
-			{
-				rename_dir_fallback(host, from, to, display_manager, verbose)
+			// Get metadata without following symlinks
+			let metadata = from_fs.symlink_metadata()?;
+			let file_type = metadata.file_type();
+			if file_type.is_symlink() {
+				rename_symlink_fallback(host, from, to)
+			} else if file_type.is_dir() {
+				#[cfg(unix)]
+				{
+					with_optional_hardlink_context(
+						hardlink_tracker,
+						hardlink_scanner,
+						|tracker, scanner| {
+							rename_dir_fallback(
+								host,
+								from,
+								to,
+								display_manager,
+								verbose,
+								Some(tracker),
+								Some(scanner),
+							)
+						},
+					)
+				}
+				#[cfg(not(unix))]
+				{
+					rename_dir_fallback(host, from, to, display_manager, verbose)
+				}
+			} else if is_fifo(file_type) {
+				rename_fifo_fallback(host, from, to)
+			} else {
+				#[cfg(unix)]
+				{
+					with_optional_hardlink_context(
+						hardlink_tracker,
+						hardlink_scanner,
+						|tracker, scanner| {
+							rename_file_fallback(host, from, to, Some(tracker), Some(scanner))
+						},
+					)
+				}
+				#[cfg(not(unix))]
+				{
+					rename_file_fallback(host, from, to)
+				}
 			}
-		} else if is_fifo(file_type) {
-			rename_fifo_fallback(host, from, to)
-		} else {
-			#[cfg(unix)]
-			{
-				with_optional_hardlink_context(
-					hardlink_tracker,
-					hardlink_scanner,
-					|tracker, scanner| {
-						rename_file_fallback(host, from, to, Some(tracker), Some(scanner))
-					},
-				)
-			}
-			#[cfg(not(unix))]
-			{
-				rename_file_fallback(host, from, to)
-			}
-		}
-	})
+		})
 }
 
 /// Replace the destination with a new pipe with the same name as the source.
@@ -1455,7 +1459,9 @@ fn copy_file_with_hardlinks_helper(
 	if let Some(existing_target) =
 		hardlink_tracker.check_hardlink(host, from, to, hardlink_scanner, &hardlink_options)
 	{
-		Place::reach(host, &existing_target)?.hard_link_to(&Place::reach(host, to)?)?;
+		Place::reach(host, &existing_target)?
+			.to_move(host)?
+			.hard_link_to(&Place::reach(host, to)?)?;
 		return Ok(());
 	}
 
@@ -1539,7 +1545,9 @@ fn rename_file_fallback(
 				tracker.check_hardlink(host, from, to, scanner, &hardlink_options)
 			{
 				// Create a hardlink to the first moved file instead of copying
-				Place::reach(host, &existing_target)?.hard_link_to(&Place::reach(host, to)?)?;
+				Place::reach(host, &existing_target)?
+					.to_move(host)?
+					.hard_link_to(&Place::reach(host, to)?)?;
 				Place::reach(host, from)?.remove_file()?;
 				return Ok(());
 			}

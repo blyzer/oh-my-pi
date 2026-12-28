@@ -6,6 +6,7 @@ use std::{
 	ffi::OsString,
 	fs,
 	path::{Path, PathBuf},
+	slice,
 };
 
 #[cfg(target_os = "linux")]
@@ -174,11 +175,14 @@ fn compile_with_helper(
 			push_bind(&mut argv, "--bind", path);
 		}
 	}
+	let pins = pinned_directories(&writable_roots, spec.read_deny.iter().chain(&spec.write_deny));
+	push_pins(&mut argv, &pins, None);
 	for socket in &spec.unix_sockets {
 		push_bind(&mut argv, "--bind", socket);
 	}
 	for (directory, hidden) in &absent_denies.masks {
 		push_directory_snapshot(&mut argv, spec, directory, hidden, &writable_roots)?;
+		push_pins(&mut argv, &pins, Some(directory));
 	}
 	if let Some(socket) = &spec.proxy_socket {
 		let parent = socket.parent().ok_or(SandboxError::InvalidMountPath {
@@ -217,8 +221,13 @@ fn compile_with_helper(
 	}
 	// Bind overrides after read-only masks so a one-shot nested exception
 	// supersedes only its own parent carve-out.
+	// It approves writes and no more, so what must not be read keeps its place.
+	let read_pins = pinned_directories(&writable_roots, &spec.read_deny);
 	for path in &spec.write_override {
 		push_bind(&mut argv, "--bind", path);
+		push_pins(&mut argv, &read_pins, Some(path));
+		let outside = pinned_directories(slice::from_ref(path), &spec.read_deny);
+		push_pins(&mut argv, &outside.difference(&read_pins).cloned().collect(), None);
 	}
 	for path in spec.read_deny.iter().filter(|path| path.exists()) {
 		let placeholder = if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
@@ -597,6 +606,44 @@ fn effective_writable_roots(spec: &SandboxSpec, temporary_writable: &[PathBuf]) 
 	roots
 }
 
+/// The directories between a writable root and what a rule protects below it.
+///
+/// The kernel refuses to rename or exchange a mount point, so nothing that is
+/// mounted over a protected path can be moved. A directory above it can, and
+/// what it holds is then out of the rule for the next command. Bound onto
+/// themselves, these directories are mount points too. The price is that a
+/// rename or a hard link between one of them and its surroundings fails with
+/// `EXDEV`, as between two file systems; `mv` copies then.
+fn pinned_directories<'a>(
+	writable_roots: &[PathBuf],
+	protected: impl IntoIterator<Item = &'a PathBuf>,
+) -> BTreeSet<PathBuf> {
+	protected
+		.into_iter()
+		.flat_map(|path| path.ancestors().skip(1))
+		.filter(|directory| {
+			!writable_roots.iter().any(|root| root == directory)
+				&& path_under_any(directory, writable_roots)
+				&& !PRIVATE_VIEWS.iter().any(|view| directory.starts_with(view))
+				// The spec holds the resolved path of each rule as well, so a link
+				// on the way needs no mount.
+				&& fs::canonicalize(directory).is_ok_and(|real| real == *directory)
+		})
+		.map(Path::to_path_buf)
+		.collect()
+}
+
+/// Binds `pins` onto themselves from the top down, or only those below a
+/// directory that was just mounted and covers them. One that is gone when a
+/// command starts is left out.
+fn push_pins(argv: &mut Vec<OsString>, pins: &BTreeSet<PathBuf>, below: Option<&Path>) {
+	for path in pins {
+		if below.is_none_or(|directory| path != directory && path.starts_with(directory)) {
+			push_bind(argv, "--bind-try", path);
+		}
+	}
+}
+
 fn plan_absent_read_denies(
 	spec: &SandboxSpec,
 	scoped_readable: Option<&[PathBuf]>,
@@ -950,6 +997,60 @@ mod tests {
 	}
 
 	#[cfg(target_os = "linux")]
+	/// Every directory above a denied path and below the writable root is a
+	/// mount point, bound before what is mounted in it. Nothing else is.
+	#[cfg(unix)]
+	#[test]
+	fn directories_above_a_denied_path_are_pinned() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let ws = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		fs::create_dir_all(ws.join("a/b")).expect("directories");
+		fs::create_dir_all(ws.join("c/d")).expect("directories");
+		fs::create_dir_all(ws.join(".git")).expect("carve-out");
+		fs::write(ws.join("a/b/key"), "").expect("file");
+		let pins = |read: &[&str], write: &[&str]| {
+			let mut spec = SandboxSpec::new("/bin/true");
+			spec.set_write(WriteMode::Scoped);
+			spec.allow_write(&ws).expect("writable workspace");
+			for path in read {
+				spec.deny_read(ws.join(path)).expect("read deny");
+			}
+			for path in write {
+				spec.deny_write(ws.join(path)).expect("write deny");
+			}
+			let requested = spec.requested_capabilities();
+			let plan = compile_with_helper(
+				&spec,
+				Path::new("/bin/true"),
+				std::env::current_exe().expect("an image"),
+				requested,
+				requested,
+			)
+			.expect("plan");
+			let argv = plan.argv().to_vec();
+			argv
+				.iter()
+				.enumerate()
+				.filter(|(_, word)| *word == "--bind-try")
+				.map(|(at, _)| {
+					assert_eq!(argv[at + 1], argv[at + 2], "a directory is bound onto itself");
+					let path = PathBuf::from(&argv[at + 1]);
+					let covered = argv[..at].iter().any(|word| {
+						let word = Path::new(word);
+						word != path && word.starts_with(&path)
+					});
+					assert!(!covered, "{path:?} covers what was mounted before");
+					path
+						.strip_prefix(&ws)
+						.expect("in the workspace")
+						.to_path_buf()
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(pins(&["a/b/key"], &["c/d"]), ["a", "a/b", "c"].map(PathBuf::from));
+		assert!(pins(&[], &[".git", ".omp"]).is_empty(), "the ordinary rules need no pin");
+	}
+
 	#[test]
 	fn external_target_carve_out_symlink_rejects_kernel_plan() {
 		use std::os::unix::fs::symlink;

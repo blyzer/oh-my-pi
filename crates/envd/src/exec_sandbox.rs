@@ -37,6 +37,9 @@ use crate::{
 	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy},
 };
 
+#[cfg(unix)]
+mod objects;
+
 const CARVE_OUTS: [&str; 3] = [".git", ".omp", ".agents"];
 
 /// One fact established by a sandboxed command attempt.
@@ -46,6 +49,9 @@ pub(crate) enum SandboxDenialFact {
 	ReadPath(PathBuf),
 	/// An in-process or kernel policy rejected a mutation.
 	WritePath(PathBuf),
+	/// An in-process policy rejected the removal of this entry, which can be a
+	/// link.
+	RemoveEntry(PathBuf),
 	/// The scoped egress broker's policy rejected this exact connection, which
 	/// the user can approve for one rerun or for the rest of the session. A
 	/// refusal that no approval could cure (an explicit deny rule, the name
@@ -76,6 +82,9 @@ pub(crate) struct ApprovedPathScope {
 	/// under it, unless `link` says what is approved instead.
 	scope:         PathBuf,
 	link:          Option<ApprovedLink>,
+	/// The denied locations under the scope, which the approval opens as well.
+	/// The prompt names them.
+	lifted:        Vec<PathBuf>,
 	display_scope: PathBuf,
 	/// The missing path the approval is about, when `scope`, the nearest
 	/// existing directory, also holds denied locations that this path does not
@@ -141,6 +150,7 @@ impl ApprovedPathScope {
 				display_scope: scope.clone(),
 				scope,
 				link,
+				lifted: Vec::new(),
 				missing: None,
 				identity,
 				_anchor: anchor.map(Arc::new),
@@ -149,7 +159,15 @@ impl ApprovedPathScope {
 		#[cfg(not(unix))]
 		{
 			let identity = PathIdentity::capture(&scope)?;
-			Ok(Self { access, display_scope: scope.clone(), scope, link, missing: None, identity })
+			Ok(Self {
+				access,
+				display_scope: scope.clone(),
+				scope,
+				link,
+				lifted: Vec::new(),
+				missing: None,
+				identity,
+			})
 		}
 	}
 
@@ -158,12 +176,41 @@ impl ApprovedPathScope {
 	pub(crate) fn label(&self) -> Str {
 		let access: &'static str = self.access.into();
 		match &self.link {
-			None => sf!("{access} {}", self.display_scope.display()),
+			None if self.lifted.is_empty() => sf!("{access} {}", self.display_scope.display()),
+			None => sf!(
+				"{access} {} (this also lifts the protection of {})",
+				self.display_scope.display(),
+				self.lifted_label()
+			),
 			Some(link) if link.target_refused => {
 				sf!("{access} {} (the link itself) and {}", link.path.display(), link.target.display())
 			},
 			Some(link) => sf!("{access} {} (the link itself)", link.path.display()),
 		}
+	}
+
+	/// Lists what the approval opens besides, as seen from the scope.
+	fn lifted_label(&self) -> Str {
+		/// How many are listed by name.
+		const NAMED: usize = 5;
+
+		let mut label = StrMut::new("");
+		for (index, path) in self.lifted.iter().take(NAMED).enumerate() {
+			if index != 0 {
+				label.push_str(", ");
+			}
+			let path = path.strip_prefix(&self.scope).unwrap_or(path);
+			label.push_str(path.to_string_lossy().as_ref());
+		}
+		if let Some(more) = self
+			.lifted
+			.len()
+			.checked_sub(NAMED)
+			.filter(|more| *more > 0)
+		{
+			label.push_str(&sf!(" and {more} more"));
+		}
+		label.freeze()
 	}
 
 	/// The path that is approved with everything under it.
@@ -333,9 +380,123 @@ impl ResolvedNetwork {
 	}
 }
 
+/// A kernel launcher, with the one that replaced it when a denied file got or
+/// lost a name. A replaced one stays: a command may still be running under it.
+struct Wrapper {
+	command: Arc<CommandWrapper>,
+	#[cfg(unix)]
+	names:   Option<NamedRules>,
+	#[cfg(unix)]
+	next:    std::sync::OnceLock<Box<Self>>,
+}
+
+impl Wrapper {
+	const fn new(command: Arc<CommandWrapper>, #[cfg(unix)] names: Option<NamedRules>) -> Self {
+		Self {
+			command,
+			#[cfg(unix)]
+			names,
+			#[cfg(unix)]
+			next: std::sync::OnceLock::new(),
+		}
+	}
+
+	/// The last one, whether or not it is up to date.
+	#[cfg(unix)]
+	fn last(&self) -> &Self {
+		let mut last = self;
+		while let Some(next) = last.next.get() {
+			last = next;
+		}
+		last
+	}
+
+	/// The launcher for a command that starts now.
+	fn current(&self) -> &CommandWrapper {
+		#[cfg(unix)]
+		{
+			let last = self.last();
+			match &last.names {
+				Some(rules) if !rules.names.are_current() => {
+					&last
+						.next
+						.get_or_init(|| Box::new(rules.renew(last)))
+						.command
+				},
+				_ => &last.command,
+			}
+		}
+		#[cfg(not(unix))]
+		&self.command
+	}
+}
+
+/// The rules of a policy before those for other names of denied files, and
+/// these names.
+#[cfg(unix)]
+#[derive(Clone)]
+struct NamedRules {
+	spec:        Arc<SandboxSpec>,
+	read_denied: Arc<[PathBuf]>,
+	denied:      Arc<[PathBuf]>,
+	writable:    Arc<[PathBuf]>,
+	search:      Arc<[PathBuf]>,
+	write:       WriteMode,
+	names:       objects::Names,
+}
+
+#[cfg(unix)]
+impl NamedRules {
+	/// The rules with one for each name.
+	fn apply(&self) -> Result<(SandboxSpec, Vec<PathBuf>, Vec<PathBuf>), SandboxError> {
+		let mut spec = (*self.spec).clone();
+		let mut read_denied = self.read_denied.to_vec();
+		let mut denied = self.denied.to_vec();
+		for alias in self.names.aliases.iter() {
+			if alias.denied.read {
+				record_read_deny(&mut spec, &mut read_denied, &alias.path)?;
+			}
+			if alias.denied.write {
+				record_write_deny(
+					&mut spec,
+					&self.writable,
+					&mut denied,
+					self.write,
+					alias.path.clone(),
+				)?;
+			}
+		}
+		Ok((spec, read_denied, denied))
+	}
+
+	/// The launcher for the names there are now.
+	fn renew(&self, old: &Wrapper) -> Wrapper {
+		let mut rules = self.clone();
+		rules.names = self.look();
+		let command = rules
+			.apply()
+			.and_then(|(spec, ..)| Runner::native_command()?.wrap_template(&spec));
+		let command = command.map(Arc::new).unwrap_or_else(|error| {
+			let note = sf!(
+				"sandbox: the rules for new names (hard links) of denied files could not be applied, \
+				 so external programs can use these names: {error}"
+			);
+			tracing::warn!("{note}");
+			rules.names.note = Some(note);
+			Arc::clone(&old.command)
+		});
+		Wrapper::new(command, Some(rules))
+	}
+
+	fn look(&self) -> objects::Names {
+		let search = self.search.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+		objects::names(&self.read_denied, &self.denied, &search)
+	}
+}
+
 /// Precompiled kernel launcher and matching in-process file policy.
 pub(crate) struct ExecSandbox {
-	wrapper:      Arc<CommandWrapper>,
+	wrapper:      Wrapper,
 	file_policy:  FilePolicy,
 	failure_note: Str,
 	settings:     Arc<SandboxSettings>,
@@ -391,6 +552,9 @@ struct FilePolicy {
 	write_amendment: Option<PathBuf>,
 	/// See [`ApprovedPathScope::entries`].
 	write_entries:   Arc<[PathBuf]>,
+	/// The denied files that have another name, once one was asked for.
+	#[cfg(unix)]
+	linked:          Arc<Mutex<Option<objects::Linked>>>,
 }
 
 struct PolicyParts {
@@ -398,8 +562,19 @@ struct PolicyParts {
 	file_policy:    FilePolicy,
 	roots_label:    Str,
 	inactive_roots: Arc<[PathBuf]>,
+	#[cfg(unix)]
+	names:          NamedRules,
 	#[cfg(test)]
 	spec_snapshot:  Str,
+}
+
+impl PolicyParts {
+	/// Sets this for the spec and for those that are made of it later.
+	fn set_supervised(&mut self, supervised: bool) {
+		self.spec.set_supervised(supervised);
+		#[cfg(unix)]
+		Arc::make_mut(&mut self.names.spec).set_supervised(supervised);
+	}
 }
 
 impl ExecSandbox {
@@ -460,7 +635,7 @@ impl ExecSandbox {
 					amendment,
 					approved_scope,
 				)?;
-				parts.spec.set_supervised(supervised);
+				parts.set_supervised(supervised);
 				let wrapper = CommandWrapper::environment_only(&parts.spec);
 				let mut note = StrMut::new("sandbox: backend=environment-only");
 				for root in parts.inactive_roots.iter() {
@@ -468,7 +643,11 @@ impl ExecSandbox {
 					note.push_str(root.to_string_lossy().as_ref());
 				}
 				Ok(Some(Arc::new(Self {
-					wrapper: Arc::new(wrapper),
+					wrapper: Wrapper::new(
+						Arc::new(wrapper),
+						#[cfg(unix)]
+						None,
+					),
 					file_policy: parts.file_policy,
 					failure_note: note.freeze(),
 					settings: Arc::new(settings.clone()),
@@ -523,11 +702,11 @@ impl ExecSandbox {
 			approved_scope,
 		)?;
 		let mut parts = parts;
-		parts.spec.set_supervised(supervised);
+		parts.set_supervised(supervised);
 		let (wrapper, mut parts, degraded) = match runner.wrap_template(&parts.spec) {
 			Ok(wrapper) => (wrapper, parts, false),
 			Err(source) if requested_write == WriteMode::Overlay && capability_failure(&source) => {
-				let scoped = policy_parts_with_approved_scope(
+				let mut scoped = policy_parts_with_approved_scope(
 					settings,
 					workspace_root,
 					WriteMode::Scoped,
@@ -536,6 +715,7 @@ impl ExecSandbox {
 					amendment,
 					approved_scope,
 				)?;
+				scoped.set_supervised(supervised);
 				let wrapper = runner.wrap_template(&scoped.spec)?;
 				(wrapper, scoped, true)
 			},
@@ -573,7 +753,11 @@ impl ExecSandbox {
 			note.push_str(root.to_string_lossy().as_ref());
 		}
 		Ok(Some(Arc::new(Self {
-			wrapper: Arc::new(wrapper),
+			wrapper: Wrapper::new(
+				Arc::new(wrapper),
+				#[cfg(unix)]
+				Some(parts.names),
+			),
 			file_policy: parts.file_policy,
 			failure_note: note.freeze(),
 			settings: Arc::new(settings.clone()),
@@ -587,6 +771,15 @@ impl ExecSandbox {
 	/// Returns the once-per-session effective sandbox diagnostic.
 	pub(crate) fn session_note(&self) -> &Str {
 		&self.failure_note
+	}
+
+	/// What external programs can still do because a search for the other names
+	/// of denied files missed something, as of the last command.
+	pub(crate) fn names_note(&self) -> Option<&Str> {
+		#[cfg(unix)]
+		return self.wrapper.last().names.as_ref()?.names.note.as_ref();
+		#[cfg(not(unix))]
+		None
 	}
 
 	/// The network confinement this wrapper really applies.
@@ -620,12 +813,20 @@ impl ExecSandbox {
 	/// process and refused devices offer none either: the policy refuses them
 	/// under any approval.
 	pub(crate) fn freeze_amendment(&self, denial: &SandboxDenialFact) -> Option<ApprovedPathScope> {
-		let (path, access) = match denial {
-			SandboxDenialFact::ReadPath(path) => (path, ApprovedPathAccess::Read),
-			SandboxDenialFact::WritePath(path) => (path, ApprovedPathAccess::Write),
+		let policy = &self.file_policy;
+		let (path, access, scope) = match denial {
+			SandboxDenialFact::ReadPath(path) => {
+				(path, ApprovedPathAccess::Read, policy.approval(path, ApprovedPathAccess::Read))
+			},
+			SandboxDenialFact::WritePath(path) => {
+				(path, ApprovedPathAccess::Write, policy.approval(path, ApprovedPathAccess::Write))
+			},
+			SandboxDenialFact::RemoveEntry(path) => {
+				(path, ApprovedPathAccess::Write, policy.approval_of_removal(path))
+			},
 			SandboxDenialFact::Network { .. } | SandboxDenialFact::Unknown => return None,
 		};
-		let scope = self.file_policy.approval(path, access).ok()?;
+		let scope = scope.ok()?;
 		let withheld = |path: &Path, scope: &Path| {
 			amendment_reaches_owner_protected(&self.settings, path, scope, access)
 				|| (self.file_policy.hides_processes
@@ -697,7 +898,11 @@ impl ExecSandbox {
 		)
 		.expect("test policy");
 		Arc::new(Self {
-			wrapper:      Arc::new(CommandWrapper::environment_only(&parts.spec)),
+			wrapper:      Wrapper::new(
+				Arc::new(CommandWrapper::environment_only(&parts.spec)),
+				#[cfg(unix)]
+				None,
+			),
 			file_policy:  parts.file_policy,
 			failure_note: Str::new_static("sandbox: backend=environment-only; network=scoped"),
 			settings:     Arc::new(settings.clone()),
@@ -729,7 +934,11 @@ impl ExecSandbox {
 		)
 		.expect("test policy");
 		Arc::new(Self {
-			wrapper:      Arc::new(CommandWrapper::environment_only(&parts.spec)),
+			wrapper:      Wrapper::new(
+				Arc::new(CommandWrapper::environment_only(&parts.spec)),
+				#[cfg(unix)]
+				None,
+			),
 			file_policy:  parts.file_policy,
 			failure_note: Str::new_static("sandbox: backend=environment-only; network=disabled"),
 			settings:     Arc::new(settings.clone()),
@@ -767,9 +976,10 @@ impl ExecSandbox {
 	/// A launched command is sealed: the child inherits stdio and no other
 	/// descriptor. A caller must not map a descriptor above 2 into it.
 	pub(crate) fn command(&self, program: &OsStr, args: &[&OsStr]) -> std::process::Command {
-		let mut command = std::process::Command::new(self.wrapper.launcher().unwrap_or(program));
-		if self.wrapper.launcher().is_some() {
-			command.args(self.wrapper.prefix_args()).arg(program);
+		let wrapper = self.wrapper.current();
+		let mut command = std::process::Command::new(wrapper.launcher().unwrap_or(program));
+		if wrapper.launcher().is_some() {
+			command.args(wrapper.prefix_args()).arg(program);
 			#[cfg(unix)]
 			omp_core::fd_seal::seal_undeclared(&mut command, Vec::new());
 		}
@@ -781,9 +991,10 @@ impl ExecSandbox {
 	///
 	/// Sealed like [`Self::command`]: the child inherits stdio only.
 	pub(crate) fn tokio_command(&self, program: &OsStr) -> tokio::process::Command {
-		let mut command = tokio::process::Command::new(self.wrapper.launcher().unwrap_or(program));
-		if self.wrapper.launcher().is_some() {
-			command.args(self.wrapper.prefix_args()).arg(program);
+		let wrapper = self.wrapper.current();
+		let mut command = tokio::process::Command::new(wrapper.launcher().unwrap_or(program));
+		if wrapper.launcher().is_some() {
+			command.args(wrapper.prefix_args()).arg(program);
 			#[cfg(unix)]
 			omp_core::fd_seal::seal_undeclared(command.as_std_mut(), Vec::new());
 		}
@@ -798,7 +1009,7 @@ impl ExecSandbox {
 	/// so its real parent stays comparable. Callers that hand the program a
 	/// parent identity must declare this case and only this case.
 	pub(crate) fn wraps_command(&self) -> bool {
-		let Some(launcher) = self.wrapper.launcher() else {
+		let Some(launcher) = self.wrapper.command.launcher() else {
 			return false;
 		};
 		let name = std::path::Path::new(launcher)
@@ -809,6 +1020,7 @@ impl ExecSandbox {
 		}
 		self
 			.wrapper
+			.command
 			.prefix_args()
 			.iter()
 			.any(|arg| arg == "--unshare-pid" || arg == "--unshare-all")
@@ -819,7 +1031,7 @@ impl ExecSandbox {
 	where
 		I: IntoIterator<Item = (OsString, OsString)>,
 	{
-		self.wrapper.resolve_env(environment)
+		self.wrapper.command.resolve_env(environment)
 	}
 }
 
@@ -923,6 +1135,25 @@ impl PathPolicy for ExecSandboxAttempt {
 		self.record_path_denial(self.sandbox.file_policy.check_write(path))
 	}
 
+	/// A refusal beyond that of the write offers no approval: a command that may
+	/// read the entry once would leave it readable, under the new name, for all.
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		self.check_write(path)?;
+		let result = self.sandbox.file_policy.check_move(path);
+		if result.is_err() {
+			*self.denial.lock() = Some(SandboxDenialFact::Unknown);
+		}
+		result
+	}
+
+	fn check_remove(&self, path: &Path) -> Result<(), PathDenied> {
+		let result = self.sandbox.file_policy.check_remove(path);
+		if let Err(denied) = &result {
+			*self.denial.lock() = Some(SandboxDenialFact::RemoveEntry(denied.path.clone()));
+		}
+		result
+	}
+
 	/// Asked while a command is composed, not because the script tried to
 	/// write, so a refusal records no denial.
 	fn admits_write(&self, path: &Path) -> bool {
@@ -965,36 +1196,42 @@ fn set_environment(environment: &mut Vec<(OsString, OsString)>, name: &str, valu
 
 impl SpawnWrapper for ExecSandbox {
 	fn launcher(&self) -> Option<(&OsStr, &[OsString])> {
-		self
-			.wrapper
-			.launcher()
-			.map(|launcher| (launcher, self.wrapper.prefix_args()))
+		let wrapper = self.wrapper.current();
+		Some((wrapper.launcher()?, wrapper.prefix_args()))
+	}
+
+	fn confines(&self) -> bool {
+		self.wrapper.command.launcher().is_some()
 	}
 
 	fn env_allowed(&self, key: &str) -> bool {
-		self.wrapper.env_allowed(key)
+		self.wrapper.command.env_allowed(key)
 	}
 
 	fn resolve_env(&self, environment: &mut Vec<(OsString, OsString)>) {
-		*environment = self.wrapper.resolve_env(environment.drain(..));
+		*environment = self.wrapper.command.resolve_env(environment.drain(..));
 	}
 }
 
 impl SpawnWrapper for ExecSandboxAttempt {
 	fn launcher(&self) -> Option<(&OsStr, &[OsString])> {
-		self
-			.sandbox
-			.wrapper
-			.launcher()
-			.map(|launcher| (launcher, self.sandbox.wrapper.prefix_args()))
+		SpawnWrapper::launcher(&*self.sandbox)
+	}
+
+	fn confines(&self) -> bool {
+		self.sandbox.confines()
 	}
 
 	fn env_allowed(&self, key: &str) -> bool {
-		self.sandbox.wrapper.env_allowed(key)
+		self.sandbox.wrapper.command.env_allowed(key)
 	}
 
 	fn resolve_env(&self, environment: &mut Vec<(OsString, OsString)>) {
-		*environment = self.sandbox.wrapper.resolve_env(environment.drain(..));
+		*environment = self
+			.sandbox
+			.wrapper
+			.command
+			.resolve_env(environment.drain(..));
 		self.proxy_environment(environment);
 	}
 
@@ -1127,6 +1364,36 @@ impl FilePolicy {
 		Ok(resolved)
 	}
 
+	/// Whether the opened file is a denied one under another name.
+	///
+	/// A file with one name was judged by it. For the others the policy holds
+	/// the denied files that have several, by device and inode. An approval of
+	/// the path covers the file it names.
+	#[cfg(unix)]
+	fn denies_object(&self, file: &fs::Metadata, path: &Path, access: PathAccess) -> bool {
+		use std::os::unix::fs::MetadataExt as _;
+
+		if !file.is_file() || file.nlink() < 2 {
+			return false;
+		}
+		let mut linked = self.linked.lock();
+		if !linked.as_ref().is_some_and(|linked| linked.knows(file)) {
+			*linked = Some(objects::Linked::find(&self.read_denied, &self.write_denied));
+		}
+		let Some(denied) = linked.as_ref().and_then(|linked| linked.denied(file)) else {
+			return false;
+		};
+		let approved =
+			|scope: &Option<PathBuf>| scope.as_ref().is_some_and(|scope| path.starts_with(scope));
+		let reads = matches!(access, PathAccess::Read | PathAccess::ReadWrite);
+		let writes = access != PathAccess::Read;
+		(reads && denied.read && !approved(&self.read_amendment))
+			|| (writes
+				&& denied.write
+				&& !approved(&self.write_amendment)
+				&& !self.write_entries.iter().any(|entry| entry == path))
+	}
+
 	fn read_denied_under(&self, path: &Path) -> bool {
 		self.read_denied.iter().any(|root| lies_within(path, root))
 	}
@@ -1178,6 +1445,55 @@ impl FilePolicy {
 		Ok((resolved, followed_link))
 	}
 
+	/// Refuses another name for the entry `path` names when it is an existing
+	/// read-denied one, lies in one or is a directory above one: by the new name
+	/// the rule would not know it. For protected writes the write check says so
+	/// already. An approval changes nothing here, see
+	/// [`ExecSandboxAttempt::check_move`].
+	///
+	/// A denied path that does not exist holds nothing, so the directories above
+	/// it can move; the rule stays with the name.
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		let entry = Self::named_entry(path).map_err(|_| Self::denied(path, PathAccess::Write))?;
+		let stored = on_disk(&entry);
+		for root in self.read_denied.iter() {
+			let stands = match fs::canonicalize(root) {
+				Ok(stands) => stands,
+				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+				Err(_) => root.clone(),
+			};
+			if [entry.as_path(), &stored]
+				.iter()
+				.any(|entry| lies_within(entry, &stands) || lies_within(&stands, entry))
+			{
+				return Err(Self::denied(&stands, PathAccess::Write));
+			}
+		}
+		Ok(())
+	}
+
+	/// Admits the removal of the entry `path` names, judged by where it stands.
+	fn check_remove(&self, path: &Path) -> Result<(), PathDenied> {
+		let entry = Self::named_entry(path).map_err(|_| Self::denied(path, PathAccess::Write))?;
+		if (self.hides_processes && names_process(&entry)) || !self.write_admitted_at(&entry) {
+			return Err(Self::denied(&entry, PathAccess::Write));
+		}
+		Ok(())
+	}
+
+	/// The physical path of the entry `path` names: a link itself, unless the
+	/// spelling asks for the directory behind it.
+	fn named_entry(path: &Path) -> io::Result<PathBuf> {
+		let physical = policy_physical_spelling(path)?;
+		let link = (!names_directory(path))
+			.then(|| named_link(&physical))
+			.flatten();
+		match link {
+			Some(link) => Ok(link),
+			None => resolve_write_path(&physical),
+		}
+	}
+
 	/// Whether a denied location lies below `path`, so that moving or replacing
 	/// `path` changes it.
 	fn write_denied_below(&self, path: &Path) -> bool {
@@ -1198,19 +1514,10 @@ impl FilePolicy {
 		{
 			let target = resolve_write_path(&link)?;
 			let target_refused = target != Path::new("/dev/null") && !self.write_admitted_at(&target);
-			if [&link, &target]
-				.into_iter()
-				.any(|entry| self.write_denied_below(entry) || self.write_denied_below(&on_disk(entry)))
-			{
-				return Err(io::Error::other("a denied location lies below the link or its target"));
+			if self.write_denied_below(&target) || self.write_denied_below(&on_disk(&target)) {
+				return Err(io::Error::other("a denied location lies below the target of the link"));
 			}
-			#[cfg(test)]
-			pause::at("capture link");
-			return ApprovedPathScope::capture_link(ApprovedLink {
-				path: link,
-				target,
-				target_refused,
-			});
+			return self.approval_of_link(link, target, target_refused);
 		}
 		let mut approved = ApprovedPathScope::capture(path, access)?;
 		if access == ApprovedPathAccess::Write && approved.scope != path {
@@ -1222,7 +1529,49 @@ impl FilePolicy {
 			});
 			approved.missing = holds_others.then_some(path);
 		}
+		if approved.missing.is_none() {
+			let denied = match access {
+				ApprovedPathAccess::Read => &self.read_denied,
+				ApprovedPathAccess::Write => &self.write_denied,
+			};
+			let mut lifted = denied
+				.iter()
+				.filter(|root| {
+					lies_within(root, &approved.scope) && !lies_within(&approved.scope, root)
+				})
+				.cloned()
+				.collect::<Vec<_>>();
+			lifted.sort_unstable();
+			lifted.dedup_by(|path, above| path.starts_with(&*above));
+			approved.lifted = lifted;
+		}
 		Ok(approved)
+	}
+
+	/// What to ask the user to approve after the removal of `path` was refused:
+	/// of a link the entry alone, whatever it leads to.
+	fn approval_of_removal(&self, path: &Path) -> io::Result<ApprovedPathScope> {
+		match named_link(&policy_physical_spelling(path)?) {
+			Some(link) => {
+				let target = resolve_write_path(&link)?;
+				self.approval_of_link(link, target, false)
+			},
+			None => self.approval(path, ApprovedPathAccess::Write),
+		}
+	}
+
+	fn approval_of_link(
+		&self,
+		path: PathBuf,
+		target: PathBuf,
+		target_refused: bool,
+	) -> io::Result<ApprovedPathScope> {
+		if self.write_denied_below(&path) || self.write_denied_below(&on_disk(&path)) {
+			return Err(io::Error::other("a denied location lies below the link"));
+		}
+		#[cfg(test)]
+		pause::at("capture link");
+		ApprovedPathScope::capture_link(ApprovedLink { path, target, target_refused })
 	}
 
 	/// Whether the physical `path` is approved, or lies under a writable root
@@ -1315,6 +1664,13 @@ impl FilePolicy {
 			if self.hides_processes && names_refused_device(&opened_path) {
 				return Err(Self::denied(&opened_path, access).into());
 			}
+			// Truncating at the open would empty a denied file before it is known.
+			let truncate = access == PathAccess::Truncate;
+			let request = if truncate {
+				OpenRequest { access: PathAccess::Write, ..request }
+			} else {
+				request
+			};
 			let opened = open_beneath_root(root, &opened_path, request).map_err(|error| {
 				if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) {
 					OpenError::Io(error)
@@ -1332,6 +1688,14 @@ impl FilePolicy {
 						.map_or(true, |metadata| is_refused_device(&metadata)))
 			{
 				return Err(Self::denied(&opened_path, access).into());
+			}
+			let metadata = opened.metadata().map_err(OpenError::Io)?;
+			if self.denies_object(&metadata, &opened_path, access) {
+				return Err(Self::denied(&opened_path, access).into());
+			}
+			// A device or a pipe has nothing to truncate, and may refuse it.
+			if truncate && metadata.is_file() {
+				opened.set_len(0).map_err(OpenError::Io)?;
 			}
 			Ok(opened)
 		}
@@ -1488,6 +1852,11 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 	})?;
 	#[cfg(test)]
 	pause::at("open root");
+	// Search permission is enough to pass a directory, as in `open_root`.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	let step = libc::O_PATH;
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	let step = libc::O_RDONLY;
 	let mut fd = open_root(root)?.into_raw_fd();
 	let components = relative.components().collect::<Vec<_>>();
 	for component in &components[..components.len().saturating_sub(1)] {
@@ -1504,7 +1873,7 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 			libc::openat(
 				fd,
 				name.as_ptr(),
-				libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+				step | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
 			)
 		};
 		unsafe { libc::close(fd) };
@@ -1758,7 +2127,7 @@ fn policy_parts_with_approved_scope(
 		if let Some((scope, _)) = missing
 			&& !writable.iter().any(|root| scope.starts_with(root))
 		{
-			spec.allow_write(scope)?;
+			spec.allow_approved_write(scope)?;
 			push_unique(&mut writable, scope.to_path_buf());
 		}
 		// Every root is now known before a carve-out is classified. A gitdir
@@ -1853,14 +2222,16 @@ fn policy_parts_with_approved_scope(
 		spec.allow_write_override(path)?;
 	}
 	// The kernel policy opens whole trees and follows links, so of the single
-	// entries it can admit only an existing file.
-	for path in &write_entries {
-		if fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()) {
-			spec.allow_write_override(path)?;
-		}
+	// entries it can admit only an existing file: the target of an approved link,
+	// which is the scope then.
+	if let Some(scope) = approved_scope
+		&& scope.link.as_ref().is_some_and(|link| link.target_refused)
+		&& fs::symlink_metadata(&scope.scope).is_ok_and(|entry| entry.is_file())
+	{
+		spec.allow_write_override(&scope.scope)?;
 	}
-	// The spec resolved the approved paths once more, so a link swapped in since
-	// the first check would be granted where it leads.
+	// The spec granted the approved paths only as they are spelled. What is there
+	// now must also still be what was approved.
 	if let Some(scope) = approved_scope {
 		scope
 			.verify()
@@ -1869,6 +2240,33 @@ fn policy_parts_with_approved_scope(
 				source,
 			})?;
 	}
+
+	// The rules above name paths, and so does the kernel. Another name that a
+	// denied file has gets a rule of its own.
+	#[cfg(unix)]
+	let names = {
+		let roots = if settings.mode == ExecSandboxMode::WorkspaceWrite {
+			writable.as_slice()
+		} else {
+			&[]
+		};
+		let search = roots
+			.iter()
+			.map(PathBuf::as_path)
+			.chain([workspace_root])
+			.collect::<Vec<_>>();
+		let rules = NamedRules {
+			names: objects::names(&read_denied, &denied, &search),
+			search: search.iter().map(|root| root.to_path_buf()).collect(),
+			spec: Arc::new(spec),
+			read_denied: read_denied.into(),
+			denied: denied.into(),
+			writable: writable.as_slice().into(),
+			write,
+		};
+		(spec, read_denied, denied) = rules.apply()?;
+		rules
+	};
 
 	let roots_label = if writable.is_empty() {
 		Str::new_static("no roots")
@@ -1895,9 +2293,13 @@ fn policy_parts_with_approved_scope(
 			read_amendment,
 			write_amendment,
 			write_entries: write_entries.into(),
+			#[cfg(unix)]
+			linked: Arc::default(),
 		},
 		roots_label,
 		inactive_roots: inactive_roots.into(),
+		#[cfg(unix)]
+		names,
 		#[cfg(test)]
 		spec_snapshot: {
 			let mut snapshot = StrMut::new("network=");
@@ -1975,6 +2377,43 @@ fn record_read_deny(
 	Ok(())
 }
 
+/// The locations whose rules in `settings` go by name, for the file tools:
+/// these run outside the sandbox and must not rename an entry out of its rule.
+/// First those that must not be read, then those that only must not be written.
+pub(crate) fn named_locations(
+	settings: &SandboxSettings,
+	workspace_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+	let read = settings
+		.read_deny
+		.iter()
+		.map(|path| PathBuf::from(path.as_str()))
+		.chain(
+			settings
+				.protected_write_paths
+				.iter()
+				.filter(|path| is_credential_store_path(path))
+				.cloned(),
+		)
+		.collect();
+	let mut write = settings.protected_write_paths.clone();
+	if settings.mode == ExecSandboxMode::WorkspaceWrite {
+		write.extend(
+			settings
+				.write_deny
+				.iter()
+				.map(|path| PathBuf::from(path.as_str())),
+		);
+		let roots = settings
+			.writable_roots
+			.iter()
+			.map(|root| Path::new(root.as_str()))
+			.chain([workspace_root]);
+		write.extend(roots.flat_map(|root| CARVE_OUTS.map(|name| root.join(name))));
+	}
+	(read, write)
+}
+
 /// Whether approving `scope`, offered for a denial of `path`, would open an
 /// owner-protected location: the denial names one, or the scope contains one.
 ///
@@ -2014,13 +2453,22 @@ fn amendment_reaches_owner_protected(
 	if named.is_empty() {
 		return true;
 	}
-	protected
+	let protected = protected
 		.flat_map(|location| spellings(location))
-		.any(|location| {
-			lies_within(&location, scope)
-				|| lies_within(&location, &on_disk(scope))
-				|| named.iter().any(|named| lies_within(named, &location))
-		})
+		.collect::<Vec<_>>();
+	// The scope can hold another name of a protected file. A link is approved as
+	// the entry it is.
+	#[cfg(unix)]
+	if !fs::symlink_metadata(scope).is_ok_and(|entry| entry.is_symlink())
+		&& objects::has_name_under(&protected, scope)
+	{
+		return true;
+	}
+	protected.into_iter().any(|location| {
+		lies_within(&location, scope)
+			|| lies_within(&location, &on_disk(scope))
+			|| named.iter().any(|named| lies_within(named, &location))
+	})
 }
 
 fn record_write_deny(
@@ -2252,12 +2700,8 @@ fn resolve_physical_path(path: &Path, mut visit: impl FnMut(&Path, bool)) -> io:
 				Component::RootDir => resolved.push(component.as_os_str()),
 				Component::CurDir => {},
 				Component::ParentDir => {
-					if !resolved.pop() {
-						return Err(io::Error::new(
-							io::ErrorKind::InvalidInput,
-							"write path escapes root",
-						));
-					}
+					// The root is its own parent: `pop` leaves it.
+					resolved.pop();
 				},
 				Component::Normal(name) => {
 					let candidate = resolved.join(name);
@@ -2307,8 +2751,13 @@ fn normalize_absolute(path: &Path) -> io::Result<PathBuf> {
 			Component::RootDir => normalized.push(component.as_os_str()),
 			Component::CurDir => {},
 			Component::ParentDir => {
-				if !normalized.pop() {
-					return Err(io::Error::new(io::ErrorKind::InvalidInput, "write path escapes root"));
+				// The root is its own parent: `pop` leaves it. A relative path has
+				// no such end.
+				if !normalized.pop() && !normalized.has_root() {
+					return Err(io::Error::new(
+						io::ErrorKind::InvalidInput,
+						"path leads above its start",
+					));
 				}
 			},
 			Component::Normal(name) => normalized.push(name),
@@ -2346,6 +2795,10 @@ mod path_property_tests;
 mod path_swap_tests;
 #[cfg(test)]
 mod pause;
+#[cfg(all(test, unix))]
+mod prompt_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod rename_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod scoped_network_tests;
 
@@ -2454,7 +2907,7 @@ mod tests {
 		let sandbox = ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Child)
 			.expect("workspace policy")
 			.expect("workspace sandbox");
-		assert!(sandbox.wrapper.launcher().is_some());
+		assert!(sandbox.confines());
 		let shell = OsStr::new("/bin/sh");
 		let args = [OsStr::new("-c"), OsStr::new("read line")];
 
@@ -2511,7 +2964,7 @@ mod tests {
 			ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Session)
 				.expect("environment policy")
 				.expect("environment-only wrapper");
-		assert!(sandbox.wrapper.launcher().is_none());
+		assert!(!sandbox.confines());
 		assert!(sandbox.proxy.is_none(), "no broker serves an unsandboxed session");
 		assert_eq!(sandbox.network, NetworkConfinement::Unconfined);
 	}
@@ -2535,7 +2988,7 @@ mod tests {
 		let sandbox = compiled
 			.expect("network-only policy")
 			.expect("network-only wrapper");
-		assert!(sandbox.wrapper.launcher().is_some());
+		assert!(sandbox.confines());
 		assert!(sandbox.proxy.is_some(), "the session owns its broker");
 		assert_eq!(sandbox.network, NetworkConfinement::Scoped);
 		assert!(sandbox.session_note().contains("network=scoped"), "{}", sandbox.session_note());
@@ -3027,7 +3480,7 @@ mod tests {
 			ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Session)
 				.expect("environment policy")
 				.expect("environment-only wrapper");
-		assert!(sandbox.wrapper.launcher().is_none());
+		assert!(!sandbox.confines());
 		assert_eq!(
 			sandbox.resolve_env([
 				(OsString::from("api_key"), OsString::from("secret")),
@@ -3696,6 +4149,29 @@ mod tests {
 		workspace: &Path,
 		script: &str,
 	) -> (i32, String) {
+		run_in_session_within(host, workspace, script, std::time::Duration::from_secs(30)).await
+	}
+
+	/// [`run_in_session`] for a script that may take up to `limit`.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) async fn run_in_session_within(
+		host: &crate::exec::ExecHost,
+		workspace: &Path,
+		script: &str,
+		limit: std::time::Duration,
+	) -> (i32, String) {
+		let (outcome, output, _) = run_with_diags(host, workspace, script, limit).await;
+		(outcome, output)
+	}
+
+	/// [`run_in_session_within`] with what the session said about the run.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) async fn run_with_diags(
+		host: &crate::exec::ExecHost,
+		workspace: &Path,
+		script: &str,
+		limit: std::time::Duration,
+	) -> (i32, String, String) {
 		use omp_exec::ExecEvent;
 		use omp_proto::env::v1::{ExecRequest, OpenSessionRequest, Script};
 
@@ -3715,22 +4191,26 @@ mod tests {
 		};
 		let (_, run) = host.exec(request, None).await.expect("exec starts");
 		let mut output = Vec::new();
-		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-		let outcome = loop {
+		let deadline = tokio::time::Instant::now() + limit;
+		let (outcome, said) = loop {
 			let event = tokio::time::timeout_at(deadline, run.next_event())
 				.await
 				// The output itself may hold a runner's environment.
 				.unwrap_or_else(|_| {
-					panic!("no exit within 30 s after {} output bytes: {script}", output.len())
+					panic!("no exit within {limit:?} after {} output bytes: {script}", output.len())
 				});
 			match event.expect("an exit event") {
 				ExecEvent::Output(frame) => output.extend_from_slice(&frame.data),
-				ExecEvent::Exit(event) => break event.status.expect("exit status").outcome,
+				ExecEvent::Exit(event) => {
+					let status = event.status.expect("exit status");
+					let said = status.diags.into_iter().map(|diag| diag.text + "\n");
+					break (status.outcome, said.collect::<String>());
+				},
 				ExecEvent::Started { .. } => {},
 			}
 		};
 		host.close_session(&opened.session).expect("session closes");
-		(outcome, String::from_utf8_lossy(&output).into_owned())
+		(outcome, String::from_utf8_lossy(&output).into_owned(), said)
 	}
 
 	/// A directory descriptor opened by the shell belongs to the host's mounts,
@@ -4174,6 +4654,37 @@ mod tests {
 				.freeze_amendment(&SandboxDenialFact::WritePath(denied.path))
 				.is_none()
 		);
+	}
+
+	/// `..` at the root stays there, as for the kernel: the rest of the path is
+	/// judged, neither refused for it nor let through.
+	#[cfg(unix)]
+	#[test]
+	fn dot_dot_at_the_root_is_the_root() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let ws = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		fs::write(ws.join("plain"), "").expect("file");
+		fs::write(ws.join("key"), "").expect("denied file");
+		std::os::unix::fs::symlink("/", ws.join("top")).expect("link");
+		let settings = SandboxSettings {
+			read_deny: vec![Str::from(ws.join("key").to_str().expect("a UTF-8 path"))],
+			exclude_tmpdir: true,
+			exclude_slash_tmp: true,
+			..workspace_settings()
+		};
+		let policy = policy_parts(&settings, &ws, WriteMode::Scoped, None, None)
+			.expect("policy")
+			.file_policy;
+		let within = ws.strip_prefix("/").expect("an absolute path");
+		for start in [PathBuf::from("/.."), PathBuf::from("/../.."), ws.join("top/../..")] {
+			assert!(policy.check_read(&start).is_ok(), "{}", start.display());
+			let start = start.join(within);
+			assert!(policy.check_read(&start.join("plain")).is_ok(), "{}", start.display());
+			assert!(policy.check_read(&start.join("key")).is_err(), "{}", start.display());
+			assert!(policy.check_write(&start.join("new")).is_ok(), "{}", start.display());
+			assert!(policy.check_write(&start.join(".git/x")).is_err(), "{}", start.display());
+			assert!(policy.check_write(&start.join("../beside")).is_err(), "{}", start.display());
+		}
 	}
 
 	/// `touch .` or `mktemp ./x.XXXX` in a directory entered through a link is

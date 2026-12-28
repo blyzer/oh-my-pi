@@ -582,7 +582,7 @@ impl Host {
 		self
 			.spawn_wrapper
 			.as_ref()
-			.is_some_and(|wrapper| wrapper.launcher().is_some())
+			.is_some_and(|wrapper| wrapper.confines())
 	}
 
 	/// Whether a walk may enter the directories procfs keeps for each process:
@@ -824,7 +824,7 @@ fn confine_child_input(
 	file: File,
 ) -> io::Result<File> {
 	#[cfg(unix)]
-	if wrapper.is_some_and(|wrapper| wrapper.launcher().is_some()) {
+	if wrapper.is_some_and(|wrapper| wrapper.confines()) {
 		return omp_shell::sys::commands::confine_input(file, |path| {
 			policy.is_some_and(|policy| policy.admits_write(path))
 		});
@@ -1064,11 +1064,18 @@ fn open_resolved_read_nonblocking(
 /// [`Host::admit_write`] without a [`Host`].
 #[cfg_attr(test, track_caller)]
 fn admit_resolved_write(policy: Option<&dyn PathPolicy>, path: &Path) -> io::Result<()> {
+	admit_resolved(policy, path, |policy, path| policy.check_write(path))
+}
+
+/// The question to the policy that a change asks.
+pub(crate) type Check = fn(&dyn PathPolicy, &Path) -> Result<(), omp_shell::PathDenied>;
+
+#[cfg_attr(test, track_caller)]
+fn admit_resolved(policy: Option<&dyn PathPolicy>, path: &Path, check: Check) -> io::Result<()> {
 	#[cfg(test)]
 	pause::at("the policy");
 	match policy {
-		Some(policy) => policy
-			.check_write(path)
+		Some(policy) => check(policy, path)
 			.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
 		None => Ok(()),
 	}
@@ -1077,9 +1084,17 @@ fn admit_resolved_write(policy: Option<&dyn PathPolicy>, path: &Path) -> io::Res
 /// [`Host::open_write_site`] for an already resolved, absolute `path`.
 #[cfg(unix)]
 #[cfg_attr(test, track_caller)]
-pub(crate) fn write_site(
+pub(crate) fn write_site(policy: Option<&dyn PathPolicy>, path: PathBuf) -> io::Result<WriteSite> {
+	checked_site(policy, path, |policy, path| policy.check_write(path))
+}
+
+/// [`write_site`] for a change that asks the policy `check`.
+#[cfg(unix)]
+#[cfg_attr(test, track_caller)]
+pub(crate) fn checked_site(
 	policy: Option<&dyn PathPolicy>,
 	mut path: PathBuf,
+	check: Check,
 ) -> io::Result<WriteSite> {
 	use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -1092,7 +1107,7 @@ pub(crate) fn write_site(
 		if end == 0 {
 			// The root has no parent: it is its own `.`.
 			let root = Path::new("/");
-			admit_resolved_write(policy, root)?;
+			admit_resolved(policy, root, check)?;
 			let dir = DirFd::open_walk(root, SymlinkBehavior::NoFollow)?;
 			return Ok(WriteSite { dir, name: OsString::from("."), path: root.to_path_buf() });
 		}
@@ -1111,7 +1126,7 @@ pub(crate) fn write_site(
 		let name = OsString::from_vec(name.to_vec());
 		let parent = std::fs::canonicalize(parent)?;
 		let physical = parent.join(&name);
-		admit_resolved_write(policy, &physical)?;
+		admit_resolved(policy, &physical, check)?;
 		let dir = DirFd::open_walk(&parent, SymlinkBehavior::NoFollow)?;
 		return Ok(WriteSite { dir, name, path: physical });
 	}

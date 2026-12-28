@@ -162,6 +162,7 @@ fn document_error_detail(error: DocumentError) -> Str {
 		},
 		DocumentError::MalformedResponse(message) => Str::from(message.to_string()),
 		DocumentError::WriteScope(denied) => Str::from(denied.to_string()),
+		DocumentError::ProtectedMove(denied) => Str::from(denied.to_string()),
 	}
 }
 

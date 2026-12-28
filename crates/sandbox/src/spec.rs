@@ -29,8 +29,8 @@ use strum::{Display, EnumString, IntoStaticStr};
 use crate::{
 	Capability, CapabilitySet, EnvironmentPolicy, EnvironmentSource, SandboxError, SpecViolation,
 	paths::{
-		absolute_lexical, canonicalize_deny, canonicalize_existing, insert_path, os_string_bytes,
-		path_under_any, temp_roots,
+		absolute_lexical, canonicalize_approved, canonicalize_deny, canonicalize_existing,
+		insert_path, os_string_bytes, path_under_any, temp_roots,
 	},
 };
 
@@ -353,11 +353,15 @@ impl SandboxSpec {
 	}
 
 	/// Reopens one existing nested scope after ordinary read denials.
+	///
+	/// # Errors
+	///
+	/// When `path` does not exist or leads through a link.
 	pub fn allow_read_override(
 		&mut self,
 		path: impl AsRef<Path>,
 	) -> Result<&mut Self, SandboxError> {
-		insert_path(&mut self.read_override, canonicalize_existing(path.as_ref())?);
+		insert_path(&mut self.read_override, canonicalize_approved(path.as_ref())?);
 		Ok(self)
 	}
 
@@ -367,12 +371,29 @@ impl SandboxSpec {
 		Ok(self)
 	}
 
+	/// [`Self::allow_write`] for an approved path.
+	///
+	/// # Errors
+	///
+	/// When `path` does not exist or leads through a link.
+	pub fn allow_approved_write(
+		&mut self,
+		path: impl AsRef<Path>,
+	) -> Result<&mut Self, SandboxError> {
+		insert_path(&mut self.writable, canonicalize_approved(path.as_ref())?);
+		Ok(self)
+	}
+
 	/// Reopens one existing nested scope after ordinary write denials.
+	///
+	/// # Errors
+	///
+	/// When `path` does not exist or leads through a link.
 	pub fn allow_write_override(
 		&mut self,
 		path: impl AsRef<Path>,
 	) -> Result<&mut Self, SandboxError> {
-		insert_path(&mut self.write_override, canonicalize_existing(path.as_ref())?);
+		insert_path(&mut self.write_override, canonicalize_approved(path.as_ref())?);
 		Ok(self)
 	}
 
@@ -699,6 +720,29 @@ fn hash_u64(hasher: &mut omp_core::hash32::Hasher, value: u64) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A link on an approved path would have its target granted, also when it is
+	/// there only for the moment of the grant.
+	#[cfg(unix)]
+	#[test]
+	fn an_approved_path_is_not_granted_through_a_link() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = std::fs::canonicalize(tree.path()).expect("canonical tree");
+		std::fs::create_dir_all(real.join("target/dir")).expect("directories");
+		std::os::unix::fs::symlink(real.join("target"), real.join("link")).expect("link");
+		type Grant = fn(&mut SandboxSpec, &Path) -> bool;
+		let grants: [Grant; 3] = [
+			|spec, path| spec.allow_read_override(path).is_ok(),
+			|spec, path| spec.allow_write_override(path).is_ok(),
+			|spec, path| spec.allow_approved_write(path).is_ok(),
+		];
+		for grant in grants {
+			for (path, granted) in [("target/dir", true), ("link", false), ("link/dir", false)] {
+				let mut spec = SandboxSpec::new("/bin/true");
+				assert_eq!(grant(&mut spec, &real.join(path)), granted, "{path}");
+			}
+		}
+	}
 
 	#[test]
 	fn proxy_endpoint_requires_nonzero_port_and_changes_stable_identity() {

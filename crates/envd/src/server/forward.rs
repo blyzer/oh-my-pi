@@ -2680,7 +2680,9 @@ pub(in crate::server) async fn send_document_error(
 		DocumentError::Disconnected => pb::ProtocolErrorCode::Internal,
 		DocumentError::MalformedResponse(_) => pb::ProtocolErrorCode::InvalidArgument,
 		DocumentError::Wire(_) => pb::ProtocolErrorCode::Internal,
-		DocumentError::WriteScope(_) => pb::ProtocolErrorCode::PermissionDenied,
+		DocumentError::WriteScope(_) | DocumentError::ProtectedMove(_) => {
+			pb::ProtocolErrorCode::PermissionDenied
+		},
 	};
 	send_error(responses, request_id, code, &error.to_string()).await;
 }

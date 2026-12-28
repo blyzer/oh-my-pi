@@ -18,6 +18,7 @@ use crate::{
 	support::{
 		atomic_write,
 		backup::{self, BackupError, BackupMode, DEFAULT_BACKUP_SUFFIX, arguments},
+		place,
 		safe_traversal::{DirFd, SymlinkBehavior},
 	},
 };
@@ -97,6 +98,7 @@ pub(crate) fn backup_name(
 /// first; the link is made under a temporary name and renamed into place
 /// within the walked directory.
 pub(crate) fn make_backup(host: &Host, site: &WriteSite, backup: &OsStr) -> io::Result<()> {
+	place::admit_move(host.path_policy().map(|policy| &**policy), &site.path)?;
 	host.admit_write(&site.path.with_file_name(backup))?;
 	for _ in 0..16 {
 		let temp = atomic_write::temp_name(backup, "bak");

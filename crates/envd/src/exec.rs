@@ -24,6 +24,8 @@ use flume::Receiver;
 use futures::future::try_join_all;
 use nix::{
 	errno::Errno,
+	fcntl::{FcntlArg, OFlag, fcntl},
+	poll::{PollFd, PollFlags, PollTimeout, poll},
 	sys::signal::{self, Signal},
 	unistd::Pid,
 };
@@ -61,7 +63,10 @@ use omp_shell::{
 use parking_lot::Mutex;
 use prost::Message as _;
 use regex::bytes::Regex;
-use tokio::{net::TcpStream, runtime, task, time};
+use tokio::{
+	net::{TcpStream, unix::pipe},
+	runtime, task, time,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -299,6 +304,8 @@ struct SessionHandle {
 	/// The opt-in builtin set this session's shell was built with.
 	extra_builtins:    Arc<[Str]>,
 	sandbox_announced: Arc<AtomicBool>,
+	/// What was already said in this session about names of denied files.
+	names_announced:   Arc<Mutex<Vec<Str>>>,
 	/// The network diags already shown in this session.
 	network_announced: Arc<NetworkAnnouncements>,
 }
@@ -480,6 +487,8 @@ struct RunEnd {
 	/// own: the process identifier and its start generation, which tells the
 	/// program from a later one that got the same identifier.
 	loose:  Mutex<Vec<(u32, u64)>>,
+	/// Whether [`RunEnd::terminate`] has been here.
+	asked:  AtomicBool,
 }
 
 impl RunEnd {
@@ -489,6 +498,7 @@ impl RunEnd {
 			token: CancellationToken::new(),
 			spawns,
 			loose: Mutex::new(Vec::new()),
+			asked: AtomicBool::new(false),
 		}
 	}
 
@@ -544,10 +554,16 @@ impl RunEnd {
 		}
 	}
 
-	/// Asks every program of an ended run to stop, and kills after `grace` what
-	/// is left.
-	async fn terminate(&self, grace: Duration) {
-		if self.spawns.groups.lock().is_empty() && self.loose.lock().is_empty() {
+	/// Asks every program of an ended run to stop, and kills after its grace
+	/// what is left. Does nothing for a run that has not ended, and nothing the
+	/// second time.
+	async fn terminate(&self) {
+		let RunPhase::Ended { grace } = *self.phase.lock() else {
+			return;
+		};
+		if self.asked.swap(true, Ordering::AcqRel)
+			|| (self.spawns.groups.lock().is_empty() && self.loose.lock().is_empty())
+		{
 			return;
 		}
 		self.signal(ProcessSignal::Terminate);
@@ -570,6 +586,9 @@ impl SpawnObserver for RunEnd {
 		// Recorded first, so a run that ends now either finds the program in its
 		// books or is seen as ended here.
 		if self.ended() {
+			if let Some(pgid) = pgid {
+				let _ = signal_process_group(pgid, ProcessSignal::Kill);
+			}
 			let _ = signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
 		}
 	}
@@ -613,6 +632,16 @@ impl PathPolicy for RunPolicy {
 		self.attempt.check_write(path)
 	}
 
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Write)?;
+		self.attempt.check_move(path)
+	}
+
+	fn check_remove(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Write)?;
+		self.attempt.check_remove(path)
+	}
+
 	fn admits_write(&self, path: &Path) -> bool {
 		!self.end.ended() && self.attempt.admits_write(path)
 	}
@@ -638,6 +667,14 @@ impl SpawnWrapper for RunWrapper {
 			return Some((OsStr::new("/dev/null"), &[]));
 		}
 		self.attempt.as_ref()?.launcher()
+	}
+
+	fn confines(&self) -> bool {
+		self.end.ended()
+			|| self
+				.attempt
+				.as_ref()
+				.is_some_and(|attempt| attempt.confines())
 	}
 
 	fn env_allowed(&self, key: &str) -> bool {
@@ -670,7 +707,8 @@ struct UnfinishedRun(Arc<RunControl>);
 
 impl Drop for UnfinishedRun {
 	fn drop(&mut self) {
-		if self.0.end.stop(Duration::ZERO) {
+		if !self.0.finished.load(Ordering::Acquire) {
+			self.0.end.stop(Duration::ZERO);
 			self.0.end.signal(ProcessSignal::Kill);
 		}
 	}
@@ -725,6 +763,7 @@ struct SessionCommand {
 	github_targets: Vec<GithubMutationTarget>,
 	sandbox: Option<Arc<ExecSandbox>>,
 	sandbox_announced: Arc<AtomicBool>,
+	names_announced: Arc<Mutex<Vec<Str>>>,
 	network_announced: Arc<NetworkAnnouncements>,
 	diags: Arc<Mutex<Vec<omp_tool::Diag>>>,
 	sequence: Arc<AtomicU64>,
@@ -1250,6 +1289,7 @@ impl ExecHost {
 				runs: Arc::default(),
 				extra_builtins,
 				sandbox_announced: Arc::new(AtomicBool::new(false)),
+				names_announced: Arc::default(),
 				network_announced: Arc::new(NetworkAnnouncements::default()),
 			});
 
@@ -1503,6 +1543,7 @@ impl ExecHost {
 			github_targets,
 			sandbox: session.sandbox,
 			sandbox_announced: session.sandbox_announced,
+			names_announced: session.names_announced,
 			network_announced: session.network_announced,
 			diags: Arc::new(Mutex::new(Vec::new())),
 			sequence: Arc::new(AtomicU64::new(1)),
@@ -2977,7 +3018,7 @@ async fn run_session_command(
 		sandbox_active,
 		network.is_some(),
 	);
-	let Ok((mut params, readers, sequencer)) = setup else {
+	let Ok((mut params, mut readers, sequencer)) = setup else {
 		finish_session_command(
 			&command,
 			RunTerminal::Failed,
@@ -3086,29 +3127,19 @@ async fn run_session_command(
 			  request = cancel_rx.recv_async() => {
 					 let request = request.unwrap_or(CancelRequest { grace: CANCEL_GRACE });
 					 end.stop(request.grace);
-					 end.terminate(request.grace).await;
+					 end.terminate().await;
 					 (RunTerminal::Cancelled, None)
 			  },
 			  () = &mut timeout => {
 					 end.stop(CANCEL_GRACE);
-					 end.terminate(CANCEL_GRACE).await;
+					 end.terminate().await;
 					 (RunTerminal::Timeout, None)
 			  },
 		}
 	};
-	let (mut result, mut shell_error) =
-		if end.ended() && !matches!(result.0, RunTerminal::Cancelled | RunTerminal::Timeout) {
-			// The cancel stopped the script before the wait above saw the request,
-			// so its programs are still to be ended.
-			let request = cancel_rx
-				.try_recv()
-				.unwrap_or(CancelRequest { grace: CANCEL_GRACE });
-			end.terminate(request.grace).await;
-			(RunTerminal::Cancelled, None)
-		} else {
-			result
-		};
-	if let Some(error) = shell_error.as_ref()
+	let (mut result, mut shell_error) = result;
+	if !end.ended()
+		&& let Some(error) = shell_error.as_ref()
 		&& sandbox_active
 	{
 		let mut stderr = params.stderr(shell);
@@ -3119,29 +3150,35 @@ async fn run_session_command(
 	shell.release_run_files(&params);
 	drop(params);
 	command.control.close_input();
-	let drained = async {
-		for reader in readers {
-			let _ = reader.await;
-		}
-	};
-	tokio::pin!(drained);
 	// A `&` job that kept the output open holds the run here after its script,
 	// so the run can still be cancelled and time out.
-	loop {
-		let (grace, terminal) = tokio::select! {
-			() = &mut drained => break,
+	if !end.ended() {
+		tokio::select! {
+			() = readers.closed() => {},
 			request = cancel_rx.recv_async() => {
-				(request.map_or(CANCEL_GRACE, |request| request.grace), RunTerminal::Cancelled)
+				end.stop(request.map_or(CANCEL_GRACE, |request| request.grace));
 			},
-			() = &mut timeout, if !end.ended() => (CANCEL_GRACE, RunTerminal::Timeout),
-		};
-		end.stop(grace);
-		end.terminate(grace).await;
+			() = &mut timeout => {
+				if end.stop(CANCEL_GRACE) {
+					result = RunTerminal::Timeout;
+				}
+			},
+		}
+	}
+	if end.ended() {
+		// The cancel may have stopped the script before anything here saw the
+		// request, so its programs may still be there.
+		end.terminate().await;
 		if result != RunTerminal::Timeout {
-			result = terminal;
+			result = RunTerminal::Cancelled;
 		}
 		// What the script met is no longer worth a question to the user.
 		shell_error = None;
+		// Only a program that left the run on purpose, as `nohup` and `setsid`
+		// make it, can still hold the output.
+		if time::timeout(CANCEL_GRACE, readers.closed()).await.is_err() {
+			readers.leave().await;
+		}
 	}
 	let facts = attempt
 		.as_ref()
@@ -3315,6 +3352,26 @@ fn push_network_diag(command: &SessionCommand, trouble: Option<NetworkTrouble>, 
 	}
 }
 
+/// Tells the session, once for each change, which other names of denied files
+/// external programs can still use.
+fn announce_names(command: &SessionCommand) {
+	let Some(note) = command
+		.sandbox
+		.as_ref()
+		.and_then(|sandbox| sandbox.names_note())
+	else {
+		return;
+	};
+	let mut announced = command.names_announced.lock();
+	if !announced.contains(note) {
+		announced.push(note.clone());
+		command
+			.diags
+			.lock()
+			.push(omp_tool::Diag::warn(omp_tool::DiagKind::Sandbox, note.clone()));
+	}
+}
+
 async fn finish_session_command(
 	command: &SessionCommand,
 	mut result: RunTerminal,
@@ -3326,7 +3383,11 @@ async fn finish_session_command(
 	{
 		result = RunTerminal::Cancelled;
 	}
+	announce_names(command);
+	// On every way out: a script that came to its end leaves its `&` jobs alone,
+	// and one that was ended, also at an approval prompt, takes them with it.
 	command.control.end.settle();
+	command.control.end.terminate().await;
 	command.control.finished.store(true, Ordering::Release);
 	let finished = command.output.lock().finish_with_projection();
 	let (spilled_output, projection) = match finished {
@@ -3556,6 +3617,7 @@ fn sandbox_fact_label(fact: &SandboxDenialFact) -> Str {
 	match fact {
 		SandboxDenialFact::ReadPath(path) => sf!("read {}", path.display()),
 		SandboxDenialFact::WritePath(path) => sf!("write {}", path.display()),
+		SandboxDenialFact::RemoveEntry(path) => sf!("remove {}", path.display()),
 		SandboxDenialFact::Network { host, port } => sf!("network {host}:{port}"),
 		SandboxDenialFact::Unknown => sf!("unknown sandbox denial"),
 	}
@@ -3639,7 +3701,9 @@ fn approved_amendment(
 	fact: &SandboxDenialFact,
 ) -> Option<ApprovedSandboxAmendment> {
 	match fact {
-		SandboxDenialFact::ReadPath(_) | SandboxDenialFact::WritePath(_) => sandbox
+		SandboxDenialFact::ReadPath(_)
+		| SandboxDenialFact::WritePath(_)
+		| SandboxDenialFact::RemoveEntry(_) => sandbox
 			.freeze_amendment(fact)
 			.map(ApprovedSandboxAmendment::Path),
 		SandboxDenialFact::Network { host, port } => {
@@ -3753,9 +3817,10 @@ fn setup_io(
 	sequence: Arc<AtomicU64>,
 	capture_sandbox_diagnostic: bool,
 	scan_network_markers: bool,
-) -> Result<(ExecutionParameters, Vec<task::JoinHandle<()>>, Arc<Mutex<OutputSequencer>>), ExecError>
-{
+) -> Result<(ExecutionParameters, OutputReaders, Arc<Mutex<OutputSequencer>>), ExecError> {
 	let mut params = ExecutionParameters::default();
+	let (stopped, stop) = io::pipe()?;
+	let stopped = Arc::new(stopped);
 	let sequencer = Arc::new(Mutex::new(OutputSequencer {
 		next: sequence.load(Ordering::Acquire),
 		sequence,
@@ -3784,9 +3849,8 @@ fn setup_io(
 		params.set_fd(OpenFiles::STDOUT_FD, OpenFile::from(slave.try_clone()?));
 		params.set_fd(OpenFiles::STDERR_FD, OpenFile::from(slave));
 		*control.input.lock() = Some(InputSink::Pty(master_write));
-		let reader =
-			spawn_reader(fs::File::from(master_read), OutputChannel::Pty, exec, sequencer.clone());
-		Ok((params, vec![reader], sequencer))
+		let reader = spawn_reader(master_read, stopped, OutputChannel::Pty, exec, sequencer.clone());
+		Ok((params, OutputReaders { tasks: vec![reader], stop }, sequencer))
 	} else {
 		let (stdin_read, stdin_write) = io::pipe()?;
 		let (stdout_read, stdout_write) = io::pipe()?;
@@ -3812,10 +3876,25 @@ fn setup_io(
 		*control.input.lock() = Some(InputSink::Pipe(stdin_write));
 		Ok((
 			params,
-			vec![
-				spawn_reader(stdout_read, OutputChannel::Stdout, exec.clone(), sequencer.clone()),
-				spawn_reader(stderr_read, OutputChannel::Stderr, exec, sequencer.clone()),
-			],
+			OutputReaders {
+				tasks: vec![
+					spawn_reader(
+						stdout_read.into(),
+						stopped.clone(),
+						OutputChannel::Stdout,
+						exec.clone(),
+						sequencer.clone(),
+					),
+					spawn_reader(
+						stderr_read.into(),
+						stopped,
+						OutputChannel::Stderr,
+						exec,
+						sequencer.clone(),
+					),
+				],
+				stop,
+			},
 			sequencer,
 		))
 	}
@@ -3948,17 +4027,55 @@ impl OutputSequencer {
 	}
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-	mut reader: R,
+/// The threads that read the output of a run.
+struct OutputReaders {
+	tasks: Vec<task::JoinHandle<Option<fd::OwnedFd>>>,
+	/// Stops the threads when it is dropped.
+	stop:  io::PipeWriter,
+}
+
+impl OutputReaders {
+	/// Waits until every program has closed the output. May be dropped and
+	/// called again.
+	async fn closed(&mut self) {
+		while let Some(task) = self.tasks.last_mut() {
+			let _ = task.await;
+			self.tasks.pop();
+		}
+	}
+
+	/// Stops reading for the run. A program that still holds the output lives on
+	/// and may go on writing, but nobody sees that any more.
+	async fn leave(self) {
+		drop(self.stop);
+		for task in self.tasks {
+			if let Ok(Some(output)) = task.await
+				&& let Err(error) = discard_output(output)
+			{
+				tracing::warn!(%error, "the output of a detached program is closed");
+			}
+		}
+	}
+}
+
+/// Reads `output` to its end on a thread of its own, or until `stopped` has no
+/// writer any more. Then the thread returns `output`.
+fn spawn_reader(
+	output: fd::OwnedFd,
+	stopped: Arc<io::PipeReader>,
 	channel: OutputChannel,
 	exec: Bytes,
 	sequencer: Arc<Mutex<OutputSequencer>>,
-) -> task::JoinHandle<()> {
+) -> task::JoinHandle<Option<fd::OwnedFd>> {
 	task::spawn_blocking(move || {
+		let mut reader = fs::File::from(output);
 		let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
 		loop {
+			if !output_ready(reader.as_fd(), stopped.as_fd()) {
+				return Some(reader.into());
+			}
 			let read = match read_chunk(&mut reader, &mut buffer) {
-				Ok(0) | Err(_) => break,
+				Ok(0) | Err(_) => return None,
 				Ok(read) => read,
 			};
 			let mut sequencer = sequencer.lock();
@@ -3983,6 +4100,32 @@ fn spawn_reader<R: Read + Send + 'static>(
 			}
 		}
 	})
+}
+
+/// Waits until `output` can be read or has ended, and returns false once
+/// `stopped` has no writer any more.
+fn output_ready(output: fd::BorrowedFd<'_>, stopped: fd::BorrowedFd<'_>) -> bool {
+	let mut waited = [output, stopped].map(|fd| PollFd::new(fd, PollFlags::POLLIN));
+	loop {
+		match poll(&mut waited, PollTimeout::NONE) {
+			Err(Errno::EINTR) => {},
+			// The read that follows blocks, or tells what is wrong.
+			Err(_) => return true,
+			Ok(_) => return !waited[1].any().unwrap_or(true),
+		}
+	}
+}
+
+/// Reads `output` to its end and drops what it reads, without a thread. The
+/// program that writes it would get `SIGPIPE` if nobody held the other end, and
+/// would block if nobody read it.
+fn discard_output(output: fd::OwnedFd) -> io::Result<()> {
+	// Reading a pipe or a terminal is all this end does by now, so nobody else
+	// notices that it no longer blocks.
+	fcntl(&output, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+	let mut output = pipe::Receiver::from_file_unchecked(fs::File::from(output))?;
+	tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
+	Ok(())
 }
 
 fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -6311,8 +6454,9 @@ mod tests {
 		std::fs::create_dir(&hidden).expect("hidden root");
 		let hidden_client = hidden.join("client");
 		let admitted_client = workspace.join("client");
-		for link in [&hidden_client, &admitted_client] {
-			std::fs::hard_link(&test_binary, link).expect("native client");
+		// Copies: a second name of the hidden file would be hidden too.
+		for client in [&hidden_client, &admitted_client] {
+			std::fs::copy(&test_binary, client).expect("native client");
 		}
 		let host = ExecHost::new();
 		host.configure_sandbox(

@@ -66,23 +66,24 @@ impl DirFd {
 		let path = system_dir_prefix(path);
 		let components: Vec<Component> = path.components().collect();
 		let rooted = components.first() == Some(&Component::RootDir);
-		let mut current = if rooted {
-			open_start(OsStr::new("/"), SymlinkBehavior::Follow)?
+		let only_start = components
+			.iter()
+			.all(|component| matches!(component, Component::RootDir | Component::CurDir));
+		let start = if only_start {
+			dir_flags(SymlinkBehavior::NoFollow)
 		} else {
-			open_start(OsStr::new("."), SymlinkBehavior::NoFollow)?
+			STEP
 		};
+		let mut current = open_start(OsStr::new(if rooted { "/" } else { "." }), start)?;
 		for (offset, component) in components.iter().enumerate().skip(usize::from(rooted)) {
-			let behavior = if offset + 1 == components.len() {
-				symlink_behavior
-			} else {
-				SymlinkBehavior::NoFollow
-			};
+			let last = offset + 1 == components.len();
+			let flags = |behavior| if last { dir_flags(behavior) } else { STEP };
 			current = match *component {
 				Component::CurDir => current,
 				Component::ParentDir => {
-					current.open_child(OsStr::new(".."), SymlinkBehavior::NoFollow)?
+					current.open_child(OsStr::new(".."), flags(SymlinkBehavior::NoFollow))?
 				},
-				Component::Normal(name) => current.open_child(name, behavior)?,
+				Component::Normal(name) => current.open_child(name, flags(symlink_behavior))?,
 				Component::RootDir | Component::Prefix(_) => {
 					return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory path"));
 				},
@@ -111,11 +112,10 @@ impl DirFd {
 		Ok(Self { fd })
 	}
 
-	/// Opens a child directory and honors `symlink_behavior` for that component.
-	fn open_child(&self, name: &OsStr, symlink_behavior: SymlinkBehavior) -> io::Result<Self> {
+	/// Opens a child directory with [`dir_flags`] or [`STEP`].
+	fn open_child(&self, name: &OsStr, flags: OFlags) -> io::Result<Self> {
 		validate_name(name)?;
-		let fd = rustix::fs::openat(&self.fd, name, dir_flags(symlink_behavior), Mode::empty())
-			.map_err(io::Error::from)?;
+		let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io::Error::from)?;
 		Ok(Self { fd })
 	}
 
@@ -430,6 +430,20 @@ impl DirFd {
 	}
 }
 
+/// How a walk opens a directory it only passes through. Search permission is
+/// enough for that, as in `/home` with mode 0711: `O_PATH` asks for no more.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const STEP: OFlags = OFlags::PATH
+	.union(OFlags::DIRECTORY)
+	.union(OFlags::CLOEXEC)
+	.union(OFlags::NOFOLLOW);
+/// How a walk opens a directory it only passes through.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const STEP: OFlags = OFlags::RDONLY
+	.union(OFlags::DIRECTORY)
+	.union(OFlags::CLOEXEC)
+	.union(OFlags::NOFOLLOW);
+
 fn dir_flags(symlink_behavior: SymlinkBehavior) -> OFlags {
 	let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
 	if symlink_behavior == SymlinkBehavior::NoFollow {
@@ -439,9 +453,8 @@ fn dir_flags(symlink_behavior: SymlinkBehavior) -> OFlags {
 	}
 }
 
-fn open_start(name: &OsStr, symlink_behavior: SymlinkBehavior) -> io::Result<DirFd> {
-	let fd = rustix::fs::openat(CWD, name, dir_flags(symlink_behavior), Mode::empty())
-		.map_err(io::Error::from)?;
+fn open_start(name: &OsStr, flags: OFlags) -> io::Result<DirFd> {
+	let fd = rustix::fs::openat(CWD, name, flags, Mode::empty()).map_err(io::Error::from)?;
 	Ok(DirFd { fd })
 }
 
@@ -499,6 +512,27 @@ mod tests {
 	use std::fs;
 
 	use super::*;
+
+	/// `/home` can have mode 0711: to be passed, not listed. A link is refused
+	/// there as everywhere.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_walk_passes_a_directory_it_may_not_list() {
+		use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+		let root = tempfile::tempdir().unwrap();
+		let base = root.path().canonicalize().unwrap();
+		let closed = base.join("closed");
+		fs::create_dir_all(closed.join("open/inner")).unwrap();
+		symlink(closed.join("open"), closed.join("link")).unwrap();
+		fs::set_permissions(&closed, fs::Permissions::from_mode(0o100)).unwrap();
+		let walk = |path: &str| DirFd::open_walk(&closed.join(path), SymlinkBehavior::NoFollow);
+		let names = walk("open").and_then(|directory| directory.read_dir());
+		let through_link = walk("link/inner").is_err() && walk("link").is_err();
+		fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+		assert_eq!(names.unwrap(), [OsString::from("inner")]);
+		assert!(through_link, "the walk followed a link");
+	}
 
 	#[test]
 	fn traverses_and_unlinks_temp_tree_by_descriptor() {

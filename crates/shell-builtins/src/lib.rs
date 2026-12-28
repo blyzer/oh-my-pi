@@ -57,6 +57,8 @@ mod mktemp;
 #[cfg(all(test, unix))]
 mod mutation_race_tests;
 mod mv;
+#[cfg(all(test, unix))]
+mod new_name_tests;
 #[cfg(unix)]
 mod nl;
 mod nproc;

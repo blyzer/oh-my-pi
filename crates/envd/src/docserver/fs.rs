@@ -1191,6 +1191,7 @@ impl LocalFs {
 		let resolved = self.resolve_entry(path.as_ref())?;
 		// An approved unlink is still a write to the protected location (ADR 0072 D5).
 		self.refuse_protected_entry(&resolved.absolute)?;
+		self.refuse_above_protected(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
@@ -1262,9 +1263,23 @@ impl LocalFs {
 		)
 	}
 
+	/// Refuses to rename or remove a directory above a protected location, or
+	/// the location itself.
+	fn refuse_above_protected(&self, absolute: &Path) -> Result<()> {
+		crate::exec_settings::refuse_protected_move(absolute, &self.inner.protected_writes, &[])
+			.map_err(|error| {
+				Self::io_error(
+					"refuse a protected write",
+					absolute,
+					io::Error::new(io::ErrorKind::PermissionDenied, error),
+				)
+			})
+	}
+
 	/// Removes a file, link, empty directory, or recursively a directory tree.
 	pub fn remove(&self, path: impl AsRef<Path>, recursive: bool) -> Result<()> {
 		let resolved = self.resolve_entry(path.as_ref())?;
+		self.refuse_above_protected(&resolved.absolute)?;
 		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let metadata = self
@@ -1296,6 +1311,7 @@ impl LocalFs {
 		Self::reject_root_entry(&source, "rename")?;
 		Self::reject_root_entry(&destination, "rename")?;
 		self.refuse_protected_entry(&source.absolute)?;
+		self.refuse_above_protected(&source.absolute)?;
 		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = self
 			.inner
@@ -3377,6 +3393,45 @@ mod tests {
 		filesystem
 			.create_directory(real.join("sibling-dir"), false, ExistingDirectoryPolicy::FailIfExists)
 			.expect("creating a folder outside the protected root stays allowed");
+	}
+
+	/// Whoever moves the directory above a protected location moves the
+	/// location.
+	#[test]
+	fn a_directory_above_a_protected_one_is_not_renamed_or_removed() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let protected = real.join("above/deep/config");
+		fs::create_dir_all(&protected).expect("protected");
+		fs::create_dir_all(real.join("beside/deep")).expect("another directory");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(&[protected.clone(), real.join("beside/missing")]);
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let rename = |from: &str| {
+			filesystem.rename(
+				real.join(from),
+				real.join("moved"),
+				DestinationOverwritePolicy::FailIfExists,
+			)
+		};
+		for above in ["above", "above/deep", "above/deep/config"] {
+			for refused in [
+				rename(above).map(drop),
+				filesystem.remove(real.join(above), true),
+				filesystem
+					.remove_no_follow_if(real.join(above), true, true)
+					.map(drop),
+			] {
+				assert!(
+					matches!(refused, Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied),
+					"{above}: {refused:?}"
+				);
+				assert!(protected.is_dir(), "{above}");
+			}
+		}
+		// What is protected but missing holds nothing.
+		rename("beside").expect("another directory moves");
 	}
 
 	/// Whoever holds another name of a protected file writes it under that name.

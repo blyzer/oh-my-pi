@@ -116,6 +116,24 @@ pub trait PathPolicy: Send + Sync {
 	/// Checks whether `path` (absolute) may be mutated or removed.
 	fn check_write(&self, path: &Path) -> Result<(), PathDenied>;
 
+	/// Checks whether the entry `path` (absolute) names, and not what a link
+	/// there leads to, may get another name: be renamed, moved by copying, or
+	/// linked.
+	///
+	/// A rule names a path, so an entry under another name would be out of it. A
+	/// policy that denies more than writes overrides this to refuse an entry
+	/// that is denied, or is a directory above one.
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		self.check_write(path)
+	}
+
+	/// Checks whether the entry `path` (absolute) names may be removed. A link
+	/// there is judged by where it stands, and not by where it leads, because
+	/// removing it changes nothing there.
+	fn check_remove(&self, path: &Path) -> Result<(), PathDenied> {
+		self.check_write(path)
+	}
+
 	/// Whether `path` (absolute) may be mutated, asked to choose how a file is
 	/// handed to a command and not because the script tried to write it. A
 	/// policy that records what [`PathPolicy::check_write`] refuses overrides
@@ -205,8 +223,15 @@ impl PathDenied {
 /// filter.
 pub trait SpawnWrapper: Send + Sync {
 	/// Launcher program and prefix arguments to prepend before the resolved
-	/// program, if any.
+	/// program, if any. Asked for once per launch, right before it: a wrapper
+	/// may bring its policy up to date here.
 	fn launcher(&self) -> Option<(&OsStr, &[OsString])>;
+
+	/// Whether launches get a [`SpawnWrapper::launcher`]. Meant to cost nothing,
+	/// unlike asking for the launcher itself.
+	fn confines(&self) -> bool {
+		self.launcher().is_some()
+	}
 
 	/// Returns whether an exported environment variable may reach external
 	/// children.
@@ -1265,7 +1290,8 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 						let compound = compound.clone();
 						let redirects = redirects.clone();
 						let mut params = params;
-						Ok(commands::spawn_stage(shell.stage_limits.clone(), async move {
+						let limits = shell.stage_limits.clone().until(params.cancel_token());
+						Ok(commands::spawn_stage(limits, async move {
 							let result = async {
 								if let Some(redirects) = &redirects {
 									for redirect in &redirects.0 {
@@ -2565,7 +2591,7 @@ pub(crate) async fn setup_redirect(
 async fn confine_opened_file(params: &ExecutionParameters, file: OpenFile) -> io::Result<OpenFile> {
 	if !params
 		.spawn_wrapper()
-		.is_some_and(|wrapper| wrapper.launcher().is_some())
+		.is_some_and(|wrapper| wrapper.confines())
 	{
 		return Ok(file);
 	}

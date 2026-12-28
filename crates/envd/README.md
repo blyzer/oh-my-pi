@@ -57,6 +57,18 @@ client and framing boundary; it does not contain an alternate host.
   which a long-lived daemon made when it started). The host that registers
   a tool asserts its confinement; worker, extension and MCP declarations are
   always `Host`.
+  A denied or protected file is told by device and inode in the shell's own
+  opens. External programs are held by path rules only, so hard links are
+  **not fully covered** for them. The other names of denied files are searched
+  for in the workspace and the writable places, each gets a rule, and before
+  each external command the denied files are looked at and searched for again
+  when one got or lost a name. What stays open: a program can still use a name
+  outside these places, one made while it runs, and one that a search missed.
+  A search is waited for at most 2 seconds and goes on in the background, and
+  at most 256 names get a rule. Whenever names are missing (not found, beyond
+  the limit, in a directory that cannot be read, or not searched yet), the log
+  and a note in the session say so, with the file and the number. Such a
+  search warns; it does not refuse external programs.
   The sandbox's in-shell path check walks each path as the kernel does
   (links followed in place, `..` applied after them) and a redirection opens
   exactly the path it judged. Under the default `host` read mode reads follow

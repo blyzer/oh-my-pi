@@ -7488,7 +7488,7 @@ pub mod in_place {
 	use crate::{
 		host::{WriteSite, write_site},
 		sed::named_writer,
-		support::atomic_write,
+		support::{atomic_write, place::admit_move},
 	};
 	use crate::{
 		sed::{
@@ -7519,7 +7519,9 @@ pub mod in_place {
 				let mut backup_name = self.site.name.clone();
 				backup_name.push(suffix);
 				let backup_path = orig.with_file_name(backup_name);
-				write_site(named_writer::policy().as_deref(), backup_path.clone())
+				let policy = named_writer::policy();
+				admit_move(policy.as_deref(), orig)
+					.and_then(|()| write_site(policy.as_deref(), backup_path.clone()))
 					.and_then(|backup| {
 						self
 							.site

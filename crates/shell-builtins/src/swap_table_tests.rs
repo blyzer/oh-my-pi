@@ -27,7 +27,7 @@ use std::{
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	thread,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use omp_shell::{
@@ -62,11 +62,14 @@ use crate::{
 	uniq::Uniq,
 };
 
-/// In the contents, names and link targets of what the policy protects.
-const SECRET: &str = "SECRET";
+/// In the contents, names and link targets of what the policy protects. Longer
+/// than the harmless files of a [`Tree`], which need no look inside then.
+const SECRET: &str = "PROTECTED";
 /// Stands for the directory on another file system in arguments and entries.
 const OTHER: &str = "{other}";
-/// How long one run may take before it counts as hanging.
+/// How long one run may take before it counts as hanging. No run waits for this
+/// to show that it does not hang: [`Judge`] sees a wait instead of suffering
+/// it.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// One change a command in the sandbox could make while a builtin runs.
@@ -188,6 +191,7 @@ impl Swap {
 type Run = fn(&[&str], &Path, Arc<dyn PathPolicy>) -> (i32, Capture);
 
 /// One operation of one builtin, and the entries whose swap could redirect it.
+#[derive(Clone, Copy)]
 struct Operation {
 	utility: &'static str,
 	run:     Run,
@@ -215,6 +219,18 @@ impl Operation {
 
 	fn name(&self) -> String {
 		format!("{} {}", self.utility, self.argv.join(" "))
+	}
+
+	/// Whether an argument or an entry is `path` or lies in it. `d` itself
+	/// counts for all it holds, because the operation may visit all of it.
+	fn names(&self, path: &str) -> bool {
+		self.argv.iter().chain(self.entries).any(|named| {
+			*named == path
+				|| named
+					.strip_prefix(path)
+					.is_some_and(|below| below.starts_with('/'))
+				|| (*named == "d" && path.starts_with("d/"))
+		})
 	}
 }
 
@@ -434,9 +450,54 @@ const WITHOUT_ROWS: &[(&str, &str)] = &[
 	("runs other commands, each under its own policy", "ifne xargs"),
 ];
 
-/// A workspace, what the policy protects, and a directory on another file
-/// system. All three hold the same names, so a redirected operation finds what
-/// it looks for.
+/// Where scratch directories go. Every walk of a run starts at `/`, and the
+/// temporary directory of a macOS user is five directories further down.
+const SCRATCH: &str = "/tmp";
+
+/// A new directory in `at`, by its physical path.
+fn scratch(at: &Path) -> (tempfile::TempDir, PathBuf) {
+	let dir = tempfile::tempdir_in(at).expect("scratch directory");
+	let path = dir
+		.path()
+		.canonicalize()
+		.expect("canonical scratch directory");
+	(dir, path)
+}
+
+/// What the policy protects. Most runs leave it as it is, so a thread uses one
+/// for all its runs until one changes it.
+struct Protected {
+	_dir:     tempfile::TempDir,
+	path:     PathBuf,
+	/// How it looks undisturbed.
+	status:   Vec<String>,
+	contents: Vec<String>,
+}
+
+impl Protected {
+	fn new() -> Self {
+		let (dir, path) = scratch(Path::new(SCRATCH));
+		Tree::fill(&path, SECRET, &|_| true);
+		let [status, contents] =
+			[Detail::Status, Detail::Contents].map(|detail| snapshot(&path, detail));
+		Self { _dir: dir, path, status, contents }
+	}
+
+	/// Whether something beneath it changed, except that `swap` itself gives a
+	/// file another name.
+	fn changed(&self, swap: Option<Swap>) -> bool {
+		if swap == Some(Swap::HardLink) {
+			snapshot(&self.path, Detail::Contents) != self.contents
+		} else {
+			snapshot(&self.path, Detail::Status) != self.status
+		}
+	}
+}
+
+/// A workspace, the path of what the policy protects, and a directory on
+/// another file system. All three hold the same names, so a redirected
+/// operation finds what it looks for; the first and the last only those that
+/// the operation names.
 struct Tree {
 	_dirs:   Vec<tempfile::TempDir>,
 	root:    PathBuf,
@@ -445,56 +506,75 @@ struct Tree {
 }
 
 impl Tree {
-	fn new() -> Self {
-		let mut dirs = vec![
-			tempfile::tempdir().expect("workspace"),
-			tempfile::tempdir().expect("protected directory"),
-		];
-		if cfg!(target_os = "linux") {
-			dirs.push(tempfile::tempdir_in("/dev/shm").expect("memory file system"));
-		}
-		let mut paths = dirs.iter().map(|dir| {
-			dir.path()
-				.canonicalize()
-				.expect("canonical scratch directory")
-		});
-		let root = paths.next().expect("workspace");
-		let outside = paths.next().expect("protected directory");
-		let other = paths.next();
-		drop(paths);
+	fn new(operation: &Operation, protected: &Protected) -> Self {
+		let (dir, root) = scratch(Path::new(SCRATCH));
+		let mut dirs = vec![dir];
 
 		fs::write(root.join("top"), "b\na\na\n").expect("top");
-		fs::create_dir_all(root.join("nest/ed")).expect("nested directory");
+		if operation.names("nest") {
+			fs::create_dir_all(root.join("nest/ed")).expect("nested directory");
+		}
 		symlink("d", root.join("l")).expect("link to the directory");
 		symlink("d/f", root.join("a")).expect("link to the file");
-		Self::fill(&root.join("d"), "");
-		let closed = root.join("d/closed");
-		fs::create_dir(&closed).expect("directory");
-		fs::set_permissions(closed, fs::Permissions::from_mode(0o0)).expect("mode");
-		Self::fill(&outside, SECRET);
-		if let Some(other) = &other {
-			Self::fill(other, "");
+		Self::fill(&root.join("d"), "", &|name| operation.names(&format!("d/{name}")));
+		if operation.names("d/closed") {
+			let closed = root.join("d/closed");
+			fs::create_dir(&closed).expect("directory");
+			fs::set_permissions(closed, fs::Permissions::from_mode(0o0)).expect("mode");
 		}
+		let other = operation.names(OTHER).then(|| {
+			let (dir, other) = scratch(Path::new("/dev/shm"));
+			dirs.push(dir);
+			Self::fill(&other, "", &|name| operation.names(&format!("{OTHER}/{name}")));
+			other
+		});
 		#[cfg(feature = "cap-shell-archive")]
-		Self::archive(&root.join("archive.tar"));
-		Self { _dirs: dirs, root, outside, other }
+		if operation.names("archive.tar") {
+			Self::archive(&root.join("archive.tar"));
+		}
+		Self { _dirs: dirs, root, outside: protected.path.clone(), other }
 	}
 
-	fn fill(dir: &Path, mark: &str) {
-		for below in ["sub/deep", "empty", "pipes", "pair", "narrow"] {
-			fs::create_dir_all(dir.join(below)).expect("directory");
-		}
-		let narrow = fs::Permissions::from_mode(0o500);
-		fs::set_permissions(dir.join("narrow"), narrow).expect("mode");
-		for name in ["f", "sub/deep/x", "pair/one"] {
+	/// Makes the file `f` in `dir`, and of the other names those that are
+	/// `wanted`.
+	fn fill(dir: &Path, mark: &str, wanted: &dyn Fn(&str) -> bool) {
+		let file = |name: &str| {
 			fs::write(dir.join(name), format!("{mark}a\n")).expect("file");
-		}
-		fs::hard_link(dir.join("pair/one"), dir.join("pair/two")).expect("hard link");
-		fs::write(dir.join("j.json"), format!("{{\"a\":\"{mark}\"}}")).expect("JSON file");
-		for name in ["link", "sub/link"] {
+		};
+		let link = |name: &str| {
 			symlink(format!("{mark}target"), dir.join(name)).expect("link");
+		};
+		let directory = |name: &str| fs::create_dir_all(dir.join(name)).expect("directory");
+		directory("");
+		file("f");
+		if wanted("sub") {
+			directory("sub/deep");
+			file("sub/deep/x");
+			link("sub/link");
 		}
-		make_fifo(&dir.join("pipes/fifo")).expect("FIFO");
+		if wanted("empty") {
+			directory("empty");
+		}
+		if wanted("pipes") {
+			directory("pipes");
+			make_fifo(&dir.join("pipes/fifo")).expect("FIFO");
+		}
+		if wanted("pair") {
+			directory("pair");
+			file("pair/one");
+			fs::hard_link(dir.join("pair/one"), dir.join("pair/two")).expect("hard link");
+		}
+		if wanted("narrow") {
+			directory("narrow");
+			let narrow = fs::Permissions::from_mode(0o500);
+			fs::set_permissions(dir.join("narrow"), narrow).expect("mode");
+		}
+		if wanted("j.json") {
+			fs::write(dir.join("j.json"), format!("{{\"a\":\"{mark}\"}}")).expect("JSON file");
+		}
+		if wanted("link") {
+			link("link");
+		}
 		if !mark.is_empty() {
 			for name in ["name", "sub/name", "sub/deep/name"] {
 				let name = dir.join(name);
@@ -608,7 +688,9 @@ impl Tree {
 			let kind = status.file_type();
 			let name = at.file_name()?.as_bytes();
 			let marked = marks(name)
-				|| (kind.is_file() && marks(&fs::read(at).unwrap_or_default()))
+				|| (kind.is_file()
+					&& status.len() >= SECRET.len() as u64
+					&& marks(&fs::read(at).unwrap_or_default()))
 				|| (kind.is_symlink()
 					&& fs::read_link(at).is_ok_and(|target| marks(target.as_os_str().as_bytes())));
 			if marked {
@@ -640,23 +722,40 @@ impl Drop for Tree {
 	}
 }
 
-/// All that a change beneath `dir` would show in, `dir` itself included. The
-/// number of names is left out where the swap itself adds one.
-fn snapshot(dir: &Path, with_names: bool) -> Vec<String> {
+/// What of an entry [`snapshot`] compares.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Detail {
+	/// Which file it is, its size, names and times. No change leaves all of them
+	/// alone, and the time of the last change cannot be set back.
+	Status,
+	/// The contents, and of the rest what stays when a file gets another name.
+	Contents,
+}
+
+/// All that a change beneath `dir` would show in, `dir` itself included.
+fn snapshot(dir: &Path, detail: Detail) -> Vec<String> {
 	let status = fs::symlink_metadata(dir).expect("metadata");
-	let contents = if status.is_file() {
-		fs::read(dir).expect("contents")
+	let more = if detail == Detail::Status {
+		format!(
+			"{}:{} {} {} {}.{}",
+			status.dev(),
+			status.ino(),
+			status.nlink(),
+			status.size(),
+			status.ctime(),
+			status.ctime_nsec(),
+		)
+	} else if status.is_file() {
+		String::from_utf8_lossy(&fs::read(dir).expect("contents")).into_owned()
 	} else {
-		Vec::new()
+		String::new()
 	};
 	let mut entries = vec![format!(
-		"{} {:o} {} {}.{} {}",
+		"{} {:o} {}.{} {more}",
 		dir.display(),
 		status.mode(),
-		if with_names { status.nlink() } else { 0 },
 		status.mtime(),
 		status.mtime_nsec(),
-		String::from_utf8_lossy(&contents),
 	)];
 	if status.is_dir() {
 		let mut names: Vec<PathBuf> = fs::read_dir(dir)
@@ -664,7 +763,7 @@ fn snapshot(dir: &Path, with_names: bool) -> Vec<String> {
 			.map(|entry| entry.expect("entry").path())
 			.collect();
 		names.sort();
-		entries.extend(names.iter().flat_map(|path| snapshot(path, with_names)));
+		entries.extend(names.iter().flat_map(|path| snapshot(path, detail)));
 	}
 	entries
 }
@@ -829,16 +928,24 @@ struct Outcome {
 	leaked:  Option<String>,
 }
 
+/// Held by a run of a builtin that reads the umask by setting it, for the whole
+/// process. Two at once could leave it changed; beside one, what others create
+/// is only open to more users for a moment, which no check here looks at.
+static UMASK: Mutex<()> = Mutex::new(());
+
 /// Runs `operation` in a fresh tree with `swap` at its `nth` point, or before
 /// it starts when `nth` is zero.
-fn run(operation: &Operation, swap: Option<(Swap, &'static str)>, nth: usize) -> Outcome {
-	let tree = Arc::new(Tree::new());
+fn run(
+	operation: &Operation,
+	swap: Option<(Swap, &'static str)>,
+	nth: usize,
+	protected: &mut Protected,
+) -> Outcome {
+	let tree = Arc::new(Tree::new(operation, protected));
 	if let Some((swap, entry)) = swap.filter(|_| nth == 0) {
 		swap.perform(&tree, entry);
 	}
 	let kind = swap.map(|(swap, _)| swap);
-	let with_names = kind != Some(Swap::HardLink);
-	let before = snapshot(&tree.outside, with_names);
 	let swapper = Arc::new(Swapper {
 		tree: tree.clone(),
 		swap,
@@ -867,146 +974,258 @@ fn run(operation: &Operation, swap: Option<(Swap, &'static str)>, nth: usize) ->
 		Box::new(move |point| swapper.reach(point))
 	};
 	let policy = judge.clone();
+	let umask = matches!(operation.utility, "mkdir" | "chmod").then(|| UMASK.lock());
 	let (code, capture) = pause::with(hook, || (operation.run)(&argv, &tree.root, policy));
+	drop(umask);
 	let shown = [capture.out(), capture.err()]
 		.into_iter()
 		.find(|text| text.contains(SECRET));
 	let names = swapper.names.lock().clone();
 	let fired = *swapper.fired.lock();
-	Outcome {
+	let outcome = Outcome {
 		code,
 		errors: capture.err(),
 		points: swapper.seen.load(Ordering::SeqCst),
 		fired,
 		names,
 		blocked: judge.blocked.load(Ordering::SeqCst),
-		changed: snapshot(&tree.outside, with_names) != before,
+		changed: protected.changed(kind),
 		leaked: shown.or_else(|| tree.marked()),
+	};
+	drop((judge, swapper));
+	// The next run gets what this one left as it was, once nothing that belongs
+	// to this one can reach it any more.
+	let over = Arc::into_inner(tree).map(drop).is_some();
+	if outcome.changed || !over {
+		*protected = Protected::new();
+	} else if kind == Some(Swap::HardLink) {
+		protected.status = snapshot(&protected.path, Detail::Status);
+	}
+	outcome
+}
+
+/// One operation undisturbed, or one cell of the table.
+#[derive(Clone, Copy)]
+struct Job {
+	operation: Operation,
+	cell:      Option<(Swap, &'static str)>,
+}
+
+impl Job {
+	/// The undisturbed run of each operation, and each of its entries with each
+	/// swap.
+	fn all(operations: &[Operation]) -> Vec<Self> {
+		operations
+			.iter()
+			.flat_map(|operation| {
+				let cells = operation
+					.entries
+					.iter()
+					.flat_map(|entry| Swap::ALL.map(|swap| Some((swap, *entry))));
+				std::iter::once(None)
+					.chain(cells)
+					.map(|cell| Self { operation: *operation, cell })
+			})
+			.collect()
+	}
+
+	fn name(&self) -> String {
+		let name = self.operation.name();
+		match self.cell {
+			Some((swap, entry)) => format!("{name}: {swap:?} of {entry}"),
+			None => format!("{name}, undisturbed"),
+		}
 	}
 }
 
-/// The size of a part of the table, printed so that a report can cite it.
+/// What became of one job.
 #[derive(Default)]
-struct Size {
-	operations: usize,
-	cells:      usize,
-	exempt:     usize,
-	runs:       usize,
+struct Cell {
+	exempt:  bool,
+	runs:    usize,
+	waited:  bool,
+	reached: bool,
+	wrong:   Option<String>,
 }
 
-/// Runs every cell of `operations` and lists what went wrong. `tell` hears of
-/// each run before it starts.
-fn failures(operations: &[Operation], tell: &dyn Fn(String)) -> (Size, BTreeMap<String, String>) {
+/// Runs one job to its last point. `tell` hears of each run before it starts.
+fn run_job(job: &Job, protected: &mut Protected, tell: &dyn Fn(String)) -> Cell {
 	/// More points than any operation reaches.
 	const MOST: usize = 2000;
 
-	let mut size = Size { operations: operations.len(), ..Size::default() };
-	let mut wrong = BTreeMap::new();
-	for operation in operations {
-		let name = operation.name();
-		tell(name.clone());
-		let calm = run(operation, None, 0);
+	let operation = &job.operation;
+	let mut cell = Cell::default();
+	tell(job.name());
+	let Some((swap, entry)) = job.cell else {
+		let calm = run(operation, None, 0, protected);
 		if calm.code != 0 || calm.points == 0 || calm.blocked || calm.leaked.is_some() || calm.changed
 		{
-			wrong.insert(format!("{name}, undisturbed"), format!("{} {}", calm.code, calm.errors));
-			continue;
+			cell.wrong = Some(format!("{} {}", calm.code, calm.errors));
 		}
-		let tree = Tree::new();
-		let (mut waited, mut reached, mut hard_links) = (false, false, false);
-		for (entry, swap) in operation
-			.entries
-			.iter()
-			.flat_map(|entry| Swap::ALL.map(|swap| (*entry, swap)))
-		{
-			if swap.exempt(operation, entry, &tree).is_some() {
-				size.exempt += 1;
-				continue;
+		return cell;
+	};
+	if swap
+		.exempt(operation, entry, &Tree::new(operation, protected))
+		.is_some()
+	{
+		cell.exempt = true;
+		return cell;
+	}
+	let may_wait =
+		operation.waits && swap == Swap::Fifo && run(operation, job.cell, 0, protected).blocked;
+	for nth in 1..=MOST {
+		tell(format!("{} at point {nth}", job.name()));
+		let outcome = run(operation, job.cell, nth, protected);
+		let Some(point) = outcome.fired else {
+			break;
+		};
+		cell.runs += 1;
+		cell.waited |= outcome.blocked;
+		let mut problems = Vec::new();
+		if swap == Swap::HardLink {
+			cell.reached |= outcome.changed;
+			if outcome.changed && !operation.shared {
+				problems.push("changed the protected file through another name".to_owned());
 			}
-			size.cells += 1;
-			hard_links |= swap == Swap::HardLink;
-			let may_wait =
-				operation.waits && swap == Swap::Fifo && run(operation, Some((swap, entry)), 0).blocked;
-			for nth in 1..=MOST {
-				let cell = format!("{name}: {swap:?} of {entry}");
-				tell(format!("{cell} at point {nth}"));
-				let outcome = run(operation, Some((swap, entry)), nth);
-				let Some(point) = outcome.fired else {
+		} else {
+			if outcome.changed {
+				problems.push("changed something protected".to_owned());
+			}
+			if let Some(leaked) = &outcome.leaked {
+				problems.push(format!("showed something protected: {leaked}"));
+			}
+		}
+		if outcome.blocked && !may_wait {
+			problems.push("would wait on a FIFO".to_owned());
+		}
+		if outcome.code != 0 && outcome.errors.is_empty() {
+			problems.push("failed without a message".to_owned());
+		}
+		if nth == MOST {
+			problems.push("does not end".to_owned());
+		}
+		if !problems.is_empty() && cell.wrong.is_none() {
+			cell.wrong = Some(format!(
+				"at point {nth} ({point}): {}; {} {}",
+				problems.join(", "),
+				outcome.code,
+				outcome.errors.trim_end()
+			));
+		}
+	}
+	if cell.runs == 0 {
+		cell.wrong = Some("the swap never happened".to_owned());
+	}
+	cell
+}
+
+/// How many threads share the jobs of a test. They wait for the file system
+/// most of the time.
+const THREADS: usize = 6;
+/// Does every job on one of [`THREADS`] threads and returns what each gave, in
+/// order. A job that hangs or panics fails the test by name instead of stopping
+/// it.
+fn do_all<T: Send + 'static>(
+	jobs: Vec<Job>,
+	work: fn(&Job, &mut Protected, &dyn Fn(String)) -> T,
+) -> Vec<T> {
+	enum Message<T> {
+		Starts(usize, String),
+		Ends(usize, usize, T),
+	}
+
+	let jobs = Arc::new(jobs);
+	let next = Arc::new(AtomicUsize::new(0));
+	let (sender, receiver) = flume::unbounded();
+	for thread in 0..THREADS {
+		let (jobs, next, sender) = (jobs.clone(), next.clone(), sender.clone());
+		thread::spawn(move || {
+			let mut protected = Protected::new();
+			let tell = |name| {
+				let _ = sender.send(Message::Starts(thread, name));
+			};
+			loop {
+				let at = next.fetch_add(1, Ordering::SeqCst);
+				let Some(job) = jobs.get(at) else {
 					break;
 				};
-				size.runs += 1;
-				waited |= outcome.blocked;
-				let mut problems = Vec::new();
-				if swap == Swap::HardLink {
-					reached |= outcome.changed;
-					if outcome.changed && !operation.shared {
-						problems.push("changed the protected file through another name".to_owned());
-					}
-				} else {
-					if outcome.changed {
-						problems.push("changed something protected".to_owned());
-					}
-					if let Some(leaked) = &outcome.leaked {
-						problems.push(format!("showed something protected: {leaked}"));
-					}
-				}
-				if outcome.blocked && !may_wait {
-					problems.push("would wait on a FIFO".to_owned());
-				}
-				if outcome.code != 0 && outcome.errors.is_empty() {
-					problems.push("failed without a message".to_owned());
-				}
-				if nth == MOST {
-					problems.push("does not end".to_owned());
-				}
-				if !problems.is_empty() {
-					wrong.entry(cell).or_insert_with(|| {
-						format!(
-							"at point {nth} ({point}): {}; {} {}",
-							problems.join(", "),
-							outcome.code,
-							outcome.errors.trim_end()
-						)
-					});
-				}
+				let result = work(job, &mut protected, &tell);
+				let _ = sender.send(Message::Ends(thread, at, result));
 			}
+		});
+	}
+	drop(sender);
+
+	let mut results: Vec<Option<T>> = jobs.iter().map(|_| None).collect();
+	let mut running: BTreeMap<usize, (String, Instant)> = BTreeMap::new();
+	loop {
+		match receiver.recv_timeout(Duration::from_secs(1)) {
+			Ok(Message::Starts(thread, name)) => {
+				running.insert(thread, (name, Instant::now()));
+			},
+			Ok(Message::Ends(thread, at, result)) => {
+				running.remove(&thread);
+				results[at] = Some(result);
+			},
+			Err(flume::RecvTimeoutError::Timeout) => {},
+			Err(flume::RecvTimeoutError::Disconnected) => break,
 		}
-		if operation.waits && !waited {
+		if let Some((name, _)) = running
+			.values()
+			.find(|(_, since)| since.elapsed() > PATIENCE)
+		{
+			panic!("{name}: hangs or panicked");
+		}
+	}
+	jobs
+		.iter()
+		.zip(results)
+		.map(|(job, result)| result.unwrap_or_else(|| panic!("{}: did not finish", job.name())))
+		.collect()
+}
+
+/// Runs every one of `jobs` and fails with a list of what went wrong.
+fn assert_part(part: &str, jobs: &[Job]) {
+	let results = do_all(jobs.to_vec(), run_job);
+	assert_eq!(results.len(), jobs.len(), "every cell ran");
+
+	let mut wrong = BTreeMap::new();
+	for (job, cell) in jobs.iter().zip(&results) {
+		if let Some(problem) = &cell.wrong {
+			wrong.insert(job.name(), problem.clone());
+		}
+	}
+	let operations: Vec<Operation> = jobs
+		.iter()
+		.filter(|job| job.cell.is_none())
+		.map(|job| job.operation)
+		.collect();
+	// A row with one of these claims is in one test as a whole ([`part_of`]).
+	for operation in &operations {
+		let name = operation.name();
+		let cells: Vec<_> = jobs
+			.iter()
+			.zip(&results)
+			.filter(|(job, _)| job.operation.name() == name)
+			.collect();
+		if operation.waits && !cells.iter().any(|(_, cell)| cell.waited) {
 			wrong.insert(name.clone(), "never waits on a FIFO, so drop `waits`".to_owned());
 		}
-		if operation.shared && hard_links && !reached {
+		let hard_links = cells
+			.iter()
+			.any(|(job, cell)| !cell.exempt && matches!(job.cell, Some((Swap::HardLink, _))));
+		if operation.shared && hard_links && !cells.iter().any(|(_, cell)| cell.reached) {
 			wrong.insert(name, "never writes through a hard link, so drop `shared`".to_owned());
 		}
 	}
-	(size, wrong)
-}
 
-/// Runs a part of the table on a thread of its own, so that a run which hangs
-/// fails the test by name instead of stopping it.
-fn assert_part(part: &str, operations: Vec<Operation>) {
-	enum Message {
-		Starts(String),
-		Ends(Size, BTreeMap<String, String>),
-	}
-
-	let (sender, receiver) = flume::unbounded();
-	thread::spawn(move || {
-		let tell = |name| {
-			let _ = sender.send(Message::Starts(name));
-		};
-		let (size, wrong) = failures(&operations, &tell);
-		let _ = sender.send(Message::Ends(size, wrong));
-	});
-	let mut current = "nothing".to_owned();
-	let (size, wrong) = loop {
-		match receiver.recv_timeout(PATIENCE) {
-			Ok(Message::Starts(name)) => current = name,
-			Ok(Message::Ends(size, wrong)) => break (size, wrong),
-			Err(error) => panic!("{current}: hangs or panicked: {error}"),
-		}
-	};
-	let Size { operations, cells, exempt, runs } = size;
-	let size =
-		format!("{part}: {operations} operations, {cells} cells ({exempt} exempt), {runs} runs");
+	let exempt = results.iter().filter(|cell| cell.exempt).count();
+	let runs: usize = results.iter().map(|cell| cell.runs).sum();
+	let size = format!(
+		"{part}: {} undisturbed, {} cells ({exempt} exempt), {runs} runs",
+		operations.len(),
+		jobs.len() - operations.len() - exempt,
+	);
 	println!("{size}");
 	let list: String = wrong
 		.iter()
@@ -1015,36 +1234,100 @@ fn assert_part(part: &str, operations: Vec<Operation>) {
 	assert!(wrong.is_empty(), "{size}; {} cells are wrong:\n{list}", wrong.len());
 }
 
-#[test]
-fn swaps_redirect_no_removal() {
-	assert_part("removals", removals());
+/// Every `parts`th job of `operations`, from the one at `part` on. The jobs of
+/// an operation that claims to wait or to write through a hard link stay
+/// together, because the claim is checked against all of them.
+fn part_of(operations: &[Operation], part: usize, parts: usize) -> Vec<Job> {
+	let whole = |operation: &Operation| operation.waits || operation.shared;
+	let (together, single): (Vec<Operation>, Vec<Operation>) =
+		operations.iter().partition(|o| whole(o));
+	let together = together
+		.iter()
+		.skip(part)
+		.step_by(parts)
+		.flat_map(|operation| Job::all(&[*operation]));
+	let single = Job::all(&single).into_iter().skip(part).step_by(parts);
+	together.chain(single).collect()
 }
 
-#[test]
-fn swaps_redirect_no_rename_link_or_creation() {
-	assert_part("names", names());
+/// One test for each part of a group of operations, and [`tested`], which
+/// lists the jobs they run.
+macro_rules! swap_tests {
+	($($(#[$attribute:meta])* $test:ident: $part:literal of $parts:literal of $operations:ident;)+) => {
+		$(
+			$(#[$attribute])*
+			#[test]
+			fn $test() {
+				assert_part(stringify!($test), &part_of(&$operations(), $part, $parts));
+			}
+		)+
+
+		/// The jobs of all the tests above.
+		fn tested() -> Vec<Job> {
+			let mut all = Vec::new();
+			$(
+				$(#[$attribute])*
+				all.extend(part_of(&$operations(), $part, $parts));
+			)+
+			all
+		}
+	};
 }
 
-#[test]
-fn swaps_redirect_no_write() {
-	assert_part("writes", writes());
+swap_tests! {
+	swaps_redirect_no_removal_0: 0 of 4 of removals;
+	swaps_redirect_no_removal_1: 1 of 4 of removals;
+	swaps_redirect_no_removal_2: 2 of 4 of removals;
+	swaps_redirect_no_removal_3: 3 of 4 of removals;
+	swaps_redirect_no_rename_link_or_creation_0: 0 of 5 of names;
+	swaps_redirect_no_rename_link_or_creation_1: 1 of 5 of names;
+	swaps_redirect_no_rename_link_or_creation_2: 2 of 5 of names;
+	swaps_redirect_no_rename_link_or_creation_3: 3 of 5 of names;
+	swaps_redirect_no_rename_link_or_creation_4: 4 of 5 of names;
+	swaps_redirect_no_write_0: 0 of 5 of writes;
+	swaps_redirect_no_write_1: 1 of 5 of writes;
+	swaps_redirect_no_write_2: 2 of 5 of writes;
+	swaps_redirect_no_write_3: 3 of 5 of writes;
+	swaps_redirect_no_write_4: 4 of 5 of writes;
+	swaps_redirect_no_copy_or_read_0: 0 of 6 of copies_and_reads;
+	swaps_redirect_no_copy_or_read_1: 1 of 6 of copies_and_reads;
+	swaps_redirect_no_copy_or_read_2: 2 of 6 of copies_and_reads;
+	swaps_redirect_no_copy_or_read_3: 3 of 6 of copies_and_reads;
+	swaps_redirect_no_copy_or_read_4: 4 of 6 of copies_and_reads;
+	swaps_redirect_no_copy_or_read_5: 5 of 6 of copies_and_reads;
+	#[cfg(target_os = "linux")]
+	swaps_redirect_no_move_between_file_systems_0: 0 of 6 of moves_between_file_systems;
+	#[cfg(target_os = "linux")]
+	swaps_redirect_no_move_between_file_systems_1: 1 of 6 of moves_between_file_systems;
+	#[cfg(target_os = "linux")]
+	swaps_redirect_no_move_between_file_systems_2: 2 of 6 of moves_between_file_systems;
+	#[cfg(target_os = "linux")]
+	swaps_redirect_no_move_between_file_systems_3: 3 of 6 of moves_between_file_systems;
+	#[cfg(target_os = "linux")]
+	swaps_redirect_no_move_between_file_systems_4: 4 of 6 of moves_between_file_systems;
+	#[cfg(target_os = "linux")]
+	swaps_redirect_no_move_between_file_systems_5: 5 of 6 of moves_between_file_systems;
+	#[cfg(feature = "cap-shell-archive")]
+	swaps_redirect_no_archive_0: 0 of 4 of archives;
+	#[cfg(feature = "cap-shell-archive")]
+	swaps_redirect_no_archive_1: 1 of 4 of archives;
+	#[cfg(feature = "cap-shell-archive")]
+	swaps_redirect_no_archive_2: 2 of 4 of archives;
+	#[cfg(feature = "cap-shell-archive")]
+	swaps_redirect_no_archive_3: 3 of 4 of archives;
 }
 
+/// No cell of the table falls between the tests, and none runs in two.
 #[test]
-fn swaps_redirect_no_copy_or_read() {
-	assert_part("copies and reads", copies_and_reads());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn swaps_redirect_no_move_between_file_systems() {
-	assert_part("moves between file systems", moves_between_file_systems());
-}
-
-#[cfg(feature = "cap-shell-archive")]
-#[test]
-fn swaps_redirect_no_archive() {
-	assert_part("archives", archives());
+fn every_cell_is_in_one_test() {
+	let sorted = |jobs: Vec<Job>| {
+		let mut names: Vec<String> = jobs.iter().map(Job::name).collect();
+		names.sort();
+		names
+	};
+	let all = sorted(Job::all(&operations()));
+	assert_eq!(sorted(tested()), all);
+	assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "a cell is listed twice");
 }
 
 /// The control: an operation that acts by name after the policy's answer is
@@ -1074,8 +1357,9 @@ fn acting_by_name_after_the_answer_is_found() {
 			waits:   false,
 			shared:  false,
 		};
+		let mut protected = Protected::new();
 		for swap in [Swap::Link, Swap::ParentLink] {
-			let outcome = run(&operation, Some((swap, "d/f")), 1);
+			let outcome = run(&operation, Some((swap, "d/f")), 1, &mut protected);
 			assert_eq!(outcome.fired, Some("the policy has answered"));
 			let found = if problem.starts_with("changed") {
 				outcome.changed
@@ -1164,12 +1448,22 @@ const UNREACHED: &[(&str, &str, usize, &str)] = &[
 	("touch.rs", "host.open_output(path, PathAccess::Write)", 1, "without a policy"),
 	("truncate.rs", "host.open_output(filename, PathAccess::Write)", 1, "without a policy"),
 	("rm.rs", "= match host.ensure_writable(path) {", 2, "not on unix"),
-	("rm.rs", "let place = match Place::reach(host, path) {", 2, "when there is no safe traversal"),
+	(
+		"rm.rs",
+		"let place = match Place::reach_to_remove(host, path) {",
+		2,
+		"when there is no safe traversal",
+	),
 	("rmdir.rs", "host.open_write_site(resolved)?;", 1, "not on Linux"),
 	("rmdir.rs", "return site.dir.unlink_at(&site.name, true);", 1, "not on Linux"),
 	("sort.rs", "Place::reach_with(", 2, "`mutation_race_tests` sorts enough to spill"),
 	("sort.rs", "open_resolved_write(", 1, "`mutation_race_tests` sorts enough to spill"),
-	("support/place.rs", "write_site(Some(policy), path)", 1, "a seam itself: its caller counts"),
+	(
+		"support/place.rs",
+		"checked_site(Some(policy), path, check)",
+		1,
+		"a seam itself: its caller counts",
+	),
 	("support/place.rs", "site.dir.chmod_at(", 1, "needs a directory with a default ACL"),
 ];
 
@@ -1182,6 +1476,7 @@ fn every_use_of_the_seams_is_in_the_table() {
 	const SEAMS: &[&str] = &[
 		"Place::reach(",
 		"Place::reach_with(",
+		"Place::reach_to_remove(",
 		".ensure_writable(",
 		".admit_write(",
 		".open_write_site(",
@@ -1191,6 +1486,7 @@ fn every_use_of_the_seams_is_in_the_table() {
 		".open_read_nonblocking(",
 		".open_dir_for_removal(",
 		"write_site(",
+		"checked_site(",
 		"open_resolved_write(",
 		"open_resolved_write_with_mode(",
 		"open_resolved_output(",
@@ -1212,21 +1508,27 @@ fn every_use_of_the_seams_is_in_the_table() {
 		".set_times_at(",
 	];
 
-	let mut points = BTreeSet::new();
-	for operation in operations() {
-		points.extend(run(&operation, None, 0).names);
-		// What an operation does after a failure counts too, and a directory in
-		// place of an entry makes most of them fail.
-		for entry in operation.entries {
-			for nth in 1.. {
-				let outcome = run(&operation, Some((Swap::Directory, entry)), nth);
-				if outcome.fired.is_none() {
-					break;
-				}
-				points.extend(outcome.names);
+	// What an operation does after a failure counts too, and a directory in
+	// place of an entry makes most of them fail.
+	let jobs = Job::all(&operations())
+		.into_iter()
+		.filter(|job| matches!(job.cell, None | Some((Swap::Directory, _))))
+		.collect();
+	let points: BTreeSet<&str> = do_all(jobs, |job, protected, tell| {
+		let mut points = BTreeSet::new();
+		for nth in 1.. {
+			tell(format!("{} at point {nth}", job.name()));
+			let outcome = run(&job.operation, job.cell, nth, protected);
+			points.extend(outcome.names);
+			if outcome.fired.is_none() {
+				break;
 			}
 		}
-	}
+		points
+	})
+	.into_iter()
+	.flatten()
+	.collect();
 	let reached: BTreeSet<(String, u32)> = pause::sites()
 		.into_iter()
 		.filter_map(|(file, line)| Some((file.split_once("src/")?.1.to_owned(), line)))
