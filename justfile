@@ -363,6 +363,7 @@ ci-format-steps:
     python3 scripts/test_ff_merge.py
     python3 scripts/test_check_adr_bookkeeping.py
     python3 scripts/test_check_adr_seals.py
+    python3 scripts/test_attest_local.py
     python3 scripts/check-adr-seals.py
 # Run every formatter-check and linter this repo defines.
 [group('format & lint')]
@@ -510,6 +511,19 @@ remote-heavy-local:
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
     cargo nextest run -p omp-ai --features realtime-media --locked --no-fail-fast
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy -p omp-ai --all-targets --features realtime-media --locked
+
+# Every reader of documentation Markdown. scripts/attest-local.py runs it when recipes are reused across a
+# Markdown change; a full attestation does not need it (remote-heavy and macos-rust cover the tests).
+# The build is the one of remote-heavy-local, so the `cap-*` features and the `omp` binary that omp-envd's
+# tests start match the reused run; only omp-tools (embeds docs/) and omp-envd (serves omp://) read it.
+# `touch docs` makes crates/tools/build.rs run again: cargo compares times, and another worktree with
+# the same target directory may have built its own docs after this checkout wrote these.
+# check-docs-surface.py is not here: it reads docs/py/ and crates/py/ only, and those need a full attestation.
+[group('test')]
+attest-docs: check-adr-bookkeeping
+    touch docs
+    python3 scripts/check-python-examples.py
+    cargo nextest run --profile ci --workspace --exclude omp-e2e --locked -E 'package(omp-tools) + package(omp-envd)'
 
 # Run the macOS SSH backend loopback fixture with an ephemeral sshd and agent.
 [group('test')]

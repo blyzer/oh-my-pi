@@ -128,14 +128,21 @@ macOS jobs; Darwin attestation runs the same objectives locally
 Attestation records (`docs/attestations/omp2.jsonl`) name a runner: `local`, `buildbuddy` or
 `reused`. A `reused` record means `scripts/attest-local.py` did not run the recipe again: an
 earlier passing `local` record of it, from a fully passing attestation on the same host
-(machine, macOS version, `rustc -V`), is on an ancestor commit and every path changed
-since is under `docs/`, is not a `*.md` file and is not under `docs/py/` (`crates/tools/build.rs`
-embeds the docs markdown into `omp-tools`; `macos-rust` checks `docs/py`). Only `remote-heavy`,
+(machine, macOS version, `rustc -V`), is on an ancestor commit, and only documentation changed
+since (the 2026-12-28 decision below says what that is). Only `remote-heavy`,
 `macos-rust`, `macos-lint`, `clippy`, `fmt-check-rust` and `ci-runtime-spec` can be reused; a
 reused record is never a source for another, and `--no-reuse` runs everything.
 Owner decisions (2026-12-25): a subset run never proves a commit. Every attested recipe gets
 `AFFECTED_SCOPE=full`, `AFFECTED_ARGS=''` and `AFFECTED_DOC_ARGS=''`, regardless of inherited values.
 Reuse rejects a source attestation if any record has a `scope` key other than `full`.
+Owner decision (2026-12-28), which narrows that rule: a commit that differs from a fully passing local
+attestation on the same host only in documentation reuses its results. Documentation is any non-Markdown
+file under `docs/`, and Markdown in the root, `docs/`, `examples/`, `scripts/`, `tools/` and the dot
+directories (`DOC_DIRS` in the script). When Markdown changed, the attestation also needs a fresh pass of
+`just attest-docs`, which `attest-local` adds by itself: `omp-tools` (its `build.rs` embeds `docs/`),
+`omp-envd`, and the ADR and python-example checks. Everything else still needs a full run: code, `docs/py/`,
+Markdown under `crates/`, `extensions/` or `scripts/qa/fixtures/`, and any symlink, submodule or mode change.
+Batch related changes under one attestation instead of attesting each commit.
 `python3 scripts/attest-local.py --check-push COMMIT` is read-only and reads the ledger from COMMIT's
 own tree. It needs no clean checkout or matching HEAD. One attestation id must prove all required
 recipes, including both macOS recipes on every host. All its records must name one ancestor commit
@@ -683,6 +690,13 @@ and adds it here if it applies to every agent.
 - Before you call a failure old, test the commit from before your own recent
   work, not only `origin/omp2`.
 - Do not call a platform unaffected without a probe on it.
+- Run a new property test with several seeds and thousands of cases before you
+  trust it: the default run can pass over a real bug. Try mutations in a private
+  clone, never in a shared tree.
+- A test that proves something is absent also needs a control that finds it when
+  it is present.
+- Before you add an existing check to a gate, run it on the base commit: it may
+  already fail there.
 
 ### Docs Ledgers (CRITICAL)
 A change that moves how far something is built moves the ledgers that say so,

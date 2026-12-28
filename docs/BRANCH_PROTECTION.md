@@ -101,15 +101,29 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
    holds: it would run on this machine and is one of `remote-heavy`, `macos-rust`, `macos-lint`,
    `clippy`, `fmt-check-rust` or `ci-runtime-spec`; the earlier record has runner `local`,
    exit 0 and is not itself reused; every record of the earlier attestation passed and that
-   attestation covers every recipe required now; its commit is an ancestor of this one and every
-   path that differs between the two is under `docs/`, is not a `*.md` file at any depth and is
-   not under `docs/py/`; and its `host` (machine name, macOS version,
+   attestation covers every recipe required now; its commit is an ancestor of this one and only
+   documentation differs between the two (table below); and its `host` (machine name, macOS version,
    `rustc -V`, written on every record that ran on this machine) equals this host. The newest
    such record is used and there is no age limit. Every other recipe always runs.
-   `--no-reuse` runs everything. A changed `docs` markdown file blocks reuse because
-   `crates/tools/build.rs` embeds every `*.md` under `docs/` into `omp-tools`; `docs/py/` blocks
-   it because the python-examples step of `macos-rust` checks that directory. In practice a
-   commit that only adds records to `docs/attestations/omp2.jsonl` is reused.
+   `--no-reuse` runs everything.
+
+   | Changed since the earlier record | Effect |
+   |---|---|
+   | Non-Markdown under `docs/`, except `docs/py/` (the ledger is here) | reuse |
+   | Markdown in the repository root, `docs/`, `.agents/`, `.claude/`, `.github/`, `.junie/`, `.omp/`, `.remember/`, `.scratch/`, `examples/`, `scripts/` or `tools/` | reuse, plus a fresh `attest-docs` |
+   | `docs/py/` and `scripts/qa/fixtures/`, Markdown included | full run |
+   | Markdown under `crates/` (compiled in by `include_str!`) or `extensions/` (gated tests load the packages) | full run |
+   | A symlink, a submodule, a type change, a changed executable bit or executable Markdown, on either side | full run |
+   | Markdown, while either commit tracks a symlink that may lead to Markdown of the second row (a link that leaves the tree, dangles or passes through another link counts) | full run |
+   | Any other path | full run |
+
+   A rename counts as both of its names. `attest-local` adds `attest-docs` itself, and only when it
+   reuses a record across a Markdown change. The recipe runs the tests of `omp-tools`
+   (`crates/tools/build.rs` embeds every `*.md` under `docs/`) and of `omp-envd` (serves `omp://`),
+   `check-python-examples.py` and `check-adr-bookkeeping`. It always runs on this machine and is never
+   reused. `check-docs-surface.py` is not part of it: that script reads only `docs/py/` and `crates/py/`.
+   The `DocsConsumers` tests (`ci-format-steps`, so in every attestation) fail when new Rust code may
+   read these places. Batch related changes under one attestation.
 
    `--local` also runs its local recipes with incremental compilation, gives `macos-lint` the
    clippy target directory of `just clippy`, and, after `remote-heavy` ran on this machine and
@@ -127,9 +141,10 @@ so it can be restored with `gh api -X POST repos/blyzer/oh-my-pi/rulesets --inpu
 `attest-local` refuses to run on a dirty checkout, because `just remote` ships uncommitted
 changes to the runner. It does not push anything: the owner decides when a commit reaches `omp2`.
 
-### Attested pushes (owner decisions, 2026-12-25)
+### Attested pushes (owner decisions, 2026-12-25 and 2026-12-28)
 
-A subset run never proves a commit. Every recipe receives `AFFECTED_SCOPE=full`,
+A subset run never proves a commit. The one exception is the documentation-only reuse above (2026-12-28).
+Every recipe receives `AFFECTED_SCOPE=full`,
 `AFFECTED_ARGS=''` and `AFFECTED_DOC_ARGS=''`, even when the caller exports other values.
 Reuse also rejects a source attestation if any record has a `scope` key other than `full`.
 Records without that key remain eligible.
@@ -151,8 +166,9 @@ Recipes split across ids do not qualify.
 The checker uses the same per-record pass rule as a fresh run: exit 0, plus an invocation URL for a BuildBuddy run.
 For each recipe, the last record in the ledger decides. A failed attempt followed by a passing retry qualifies; a pass followed by a failed retry does not. A fresh run applies the same rule. A later full passing attestation also qualifies.
 Every `local` record, and every non-reused record with a `host` key, must name the same `host`. Mixed hosts fail.
-Each `reused` record must name a passing local source record of the same recipe in that ledger. That source must not itself be reused, and it must carry the same `host` as the attestation's fresh records.
-The source's attestation id, commit and UTC time must match `reused_from`. No record of the source's attestation can have a `scope` key other than `full`.
+Each `reused` record must name a source record of the same recipe in that ledger. The source's attestation id, commit and UTC time must match `reused_from`.
+The source must meet every reuse condition of step 3 above for commit C and the `host` of the attestation's fresh records. The checker compares the source's commit with C itself, with the same function that the run uses, so a hand-written record gains nothing.
+When Markdown changed since a source, the attestation must hold a fresh passing `local` record of `attest-docs`.
 Every git command of the check runs with `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null`. Replacement objects (`git replace`) and grafts (`info/grafts`) therefore cannot change the objects or history that the check reads. The check guards against nothing else in the repository.
 
 The ledger is self-reported. `--check-push` proves that a matching attestation record exists. It does not prove that the record was produced honestly.

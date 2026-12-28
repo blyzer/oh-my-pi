@@ -45,18 +45,28 @@ record S of it in the ledger still proves COMMIT. All of these must hold:
   - no record of S's attestation has a `scope` key other than "full" (a subset run never
     proves a commit);
   - S.commit is a full 40-character commit id and an ancestor of COMMIT (or COMMIT itself);
-  - every path that differs between S.commit and COMMIT is under docs/, is not a
-    `*.md` file at any depth and is not under docs/py/. Markdown blocks reuse because
-    crates/tools/build.rs embeds every docs `*.md` into omp-tools; docs/py/ blocks it
-    because macos-rust's python-examples step checks that directory;
+  - every difference between S.commit and COMMIT is a plain change of a regular file (no
+    symlink, submodule, type change or change of the executable bit, on either side) in one
+    of two classes:
+      1. a file under docs/ that is neither `*.md` nor under docs/py/;
+      2. Markdown that only documentation consumers read: `*.md` in the repository root or
+         under a directory of DOC_DIRS, except docs/py/ and scripts/qa/fixtures/.
+    Every other path needs a full run. That includes Markdown under crates/ (include_str!
+    compiles it into programs) and extensions/ (gated tests load the packages). A change of
+    class 2 needs one too while either commit tracks a symlink that may lead to such Markdown;
   - S.host equals this host (a record without `host` is never reused).
-The newest such S wins; there is no age limit. The run then appends
+The newest such S wins; there is no age limit. `reuse_refusal` holds this rule for the run
+and for --check-push. The run then appends
 
   {"commit", "recipe", "invocation": null, "runner": "reused", "exit": 0,
    "reused_from": {"attestation", "commit", "utc"}, "summary", "utc", "attestation", "host"}
 
 and prints `REUSED <recipe> from <attestation> at <commit>` instead of PASS.
 --no-reuse runs every recipe.
+When class 2 changed since the source of any reused record, the run also needs a pass of
+`attest-docs` on this machine: the tests of omp-tools (its build.rs embeds docs/) and omp-envd
+(serves omp://), the python-example check and the ADR bookkeeping check. It is never reused,
+and a run that reuses nothing across Markdown does not need it.
 
 Local speed-ups (--local only, never for a recipe sent to BuildBuddy): each
 local recipe runs with CARGO_PROFILE_DEV_INCREMENTAL=true and
@@ -90,10 +100,12 @@ no particular HEAD. It exits 0 only when one attestation id in that ledger meets
     recipes are required on every host, so an attestation made off Darwin never passes;
   - every `local` record of the id, and every non-reused record with a `host` key, names the
     same `host`;
-  - every `reused` record of the id names a source that is in that ledger: a passing `local`
-    record of the same recipe with that attestation, commit and UTC time, which is not itself
-    reused, carries the host of the id's fresh records (or, when it has none, the reused
-    record's own host), and whose attestation has no record with a `scope` key other than "full".
+  - every `reused` record of the id names a source that is in that ledger (same recipe,
+    attestation, commit and UTC time) and meets every condition of "Reuse" above for C and the
+    host of the id's fresh records (or, when it has none, the reused record's own host). Git
+    compares the source's commit with C again; what the run claimed does not count;
+  - when Markdown changed since such a source, the last `attest-docs` record of the id is a
+    fresh `local` pass.
 Anything else exits 1 and prints why. The omp2 check of .githooks/pre-push runs it.
 Every git command of this script runs with --no-replace-objects, GIT_NO_REPLACE_OBJECTS=1 and
 GIT_GRAFT_FILE=/dev/null, so replacement objects (`git replace`) and grafts (info/grafts) cannot
@@ -119,7 +131,8 @@ import sys
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 LINT_SET = [
     "ci-runtime-spec",  # required check "Runtime symbol and dependency contracts"
@@ -146,11 +159,26 @@ JUST = ("just", "--no-dotenv")
 ENV_FILE = ".just.local.env"  # the justfile's `set dotenv-filename`
 ENV_FILE_KEY = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
-# Recipes whose earlier local pass may stand in for a new run when only paths that
-# `no_effect` accepts changed. A recipe that is not listed always runs.
+# Recipes whose earlier local pass may stand in for a new run when `needs_full_run`
+# accepts every change since. A recipe that is not listed always runs.
 REUSE_RECIPES = frozenset(
     ("remote-heavy", "macos-rust", "macos-lint", "clippy", "fmt-check-rust", "ci-runtime-spec")
 )
+# Runs only when a recipe is reused across a Markdown change: the tests and checks of every reader
+# of that Markdown. A full attestation covers those tests in remote-heavy and macos-rust.
+DOCS_RECIPE = "attest-docs"
+# Where Markdown is read by nothing but the consumers DOCS_RECIPE runs and recipes that are never
+# reused (the repository root counts too). crates/ and extensions/ are not here: include_str! compiles
+# crate Markdown into programs, and gated tests load the extension packages. DocsConsumers in
+# scripts/test_attest_local.py fails when a new Rust file starts to read one of these places.
+DOC_DIRS = ("docs/", ".agents/", ".claude/", ".github/", ".junie/", ".omp/", ".remember/", ".scratch/",
+            "examples/", "scripts/", "tools/")
+NOT_DOC_DIRS = ("docs/py/", "scripts/qa/fixtures/")  # lower case; the second holds inputs of gated tests
+# File modes as git names them.
+ABSENT = "000000"
+PLAIN_FILE = "100644"
+EXECUTABLE_FILE = "100755"
+SYMLINK = "120000"
 REUSE_SUMMARY_PATHS = 5
 REUSE_SUMMARY_CHARS = 400
 INCREMENTAL_ENV = ("CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL")
@@ -195,7 +223,7 @@ def macos_host() -> bool:
 
 def is_local(recipe: list[str]) -> bool:
     """True when this recipe runs on this machine in the current mode."""
-    if recipe[0] in MACOS_RECIPES:
+    if recipe[0] in MACOS_RECIPES or recipe[0] == DOCS_RECIPE:  # it completes records of this machine
         return True
     return LOCAL and recipe[0] not in REMOTE_RECIPES
 
@@ -265,12 +293,31 @@ def is_ancestor(older: str, newer: str) -> bool:
     return git_run("merge-base", "--is-ancestor", "--end-of-options", older, newer).returncode == 0
 
 
-def changed_paths(older: str, newer: str) -> list[str] | None:
-    """Paths that differ between two commits; a rename lists both names. None when git fails."""
-    done = git_run("diff", "--name-only", "--no-renames", "-z", "--end-of-options", older, newer, "--")
+class Change(NamedTuple):
+    """One path that differs between two commits, with its git file mode on each side."""
+
+    path: str
+    old: str
+    new: str
+
+
+def changed_files(older: str, newer: str) -> list[Change] | None:
+    """What differs between two commits; a rename lists both names. None when git fails.
+
+    The flags keep `diff.relative` and a submodule's `ignore` setting from hiding a path.
+    """
+    done = git_run("diff-tree", "-r", "--raw", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z",
+                   "--end-of-options", older, newer, "--", text=False)
     if done.returncode != 0:
         return None
-    return [p for p in done.stdout.split("\0") if p]
+    fields = done.stdout.decode(errors="replace").split("\0")[:-1]  # `:old new id id status`, path, ...
+    return [Change(path, *meta.removeprefix(":").split(" ")[:2]) for meta, path in zip(fields[::2], fields[1::2])]
+
+
+def changed_paths(older: str, newer: str) -> list[str] | None:
+    """The paths of `changed_files`."""
+    changes = changed_files(older, newer)
+    return None if changes is None else [c.path for c in changes]
 
 
 def no_effect(path: str) -> bool:
@@ -285,6 +332,82 @@ def no_effect(path: str) -> bool:
         return False
     lowered = path.lower()
     return not lowered.endswith(".md") and not lowered.startswith("docs/py/")
+
+
+def docs_markdown(path: str) -> bool:
+    """True when `path` is Markdown that only documentation consumers read (see DOC_DIRS)."""
+    lowered = path.lower()
+    if not lowered.endswith(".md") or lowered.startswith(NOT_DOC_DIRS):
+        return False
+    return "/" not in path or path.startswith(DOC_DIRS)
+
+
+def needs_full_run(change: Change) -> bool:
+    """True unless `change` is a plain change of a regular file that `no_effect` or `docs_markdown` accepts.
+
+    A symlink, a submodule, a change of type or of the executable bit, and executable Markdown all need one.
+    """
+    modes = {change.old, change.new} - {ABSENT}
+    if docs_markdown(change.path):
+        return modes != {PLAIN_FILE}
+    return not no_effect(change.path) or modes not in ({PLAIN_FILE}, {EXECUTABLE_FILE})
+
+
+def link_target(link: str, target: str, known: set[str], links: dict[str, str]) -> str | None:
+    """The path in the tree that `link` names ("" for its top); None when it cannot be told from the tree alone."""
+    if target.startswith("/"):
+        return None
+    parts = link.split("/")[:-1]
+    for name in target.split("/"):
+        if name in ("", "."):
+            continue
+        if name == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(name)
+        here = "/".join(parts)
+        if here in links or here not in known:
+            return None
+    return "/".join(parts)
+
+
+def markdown_link(commit: str) -> str | None:
+    """Why documentation Markdown may have a second name in the tree of `commit`; None when it has none.
+
+    A symlink in crates/ to a docs file would compile that file under a path that never shows as changed.
+    A link that leaves the tree, dangles or passes through another link counts as well.
+    """
+    shown = git_run("ls-tree", "-r", "-z", "--full-tree", commit, text=False)
+    if shown.returncode != 0:
+        return f"git could not list the tree of {commit[:10]}"
+    known: set[str] = set()
+    links: dict[str, str] = {}
+    for entry in shown.stdout.decode(errors="surrogateescape").split("\0")[:-1]:  # `mode type id<tab>path`
+        meta, path = entry.split("\t", 1)
+        mode, _, blob = meta.split(" ")
+        known.add(path)
+        if mode == SYMLINK:
+            links[path] = blob
+    if not links:
+        return None
+    markdown = [p for p in known if docs_markdown(p)]
+    known |= {str(parent) for path in known for parent in PurePosixPath(path).parents}
+    for link, blob in sorted(links.items()):
+        content = git_run("cat-file", "blob", blob, text=False)
+        named = link_target(link, content.stdout.decode(errors="surrogateescape"), known, links)
+        if content.returncode != 0 or named is None or any(
+            named in ("", p) or p.startswith(named + "/") for p in markdown
+        ):
+            return f"the symlink {link!r} in {commit[:10]} may lead to documentation Markdown"
+    return None
+
+
+def listed(names: list[str]) -> str:
+    """The first few names, and how many more there are."""
+    more = len(names) - REUSE_SUMMARY_PATHS
+    return ", ".join(names[:REUSE_SUMMARY_PATHS]) + (f" (+{more} more)" if more > 0 else "")
 
 
 def parse_ledger(text: str) -> list[dict]:
@@ -325,38 +448,60 @@ def record_passed(record: dict) -> bool:
     return isinstance(url, str) and INVOCATION.fullmatch(url) is not None
 
 
+def reuse_refusal(
+    source: dict, commit: str, ledger: list[dict], host: dict | None, required: set[str]
+) -> tuple[str | None, list[str]]:
+    """Why the record `source` cannot stand in for a run of its recipe on `commit`, and the paths changed since.
+
+    The one reuse rule: main() finds sources with it, and --check-push judges every reused record with it.
+    `host` ran the fresh records, and `required` names every recipe the source's attestation must hold.
+    The reason completes the sentence "names a source record ..."; None when the source is good.
+    """
+    if source.get("recipe") not in REUSE_RECIPES:
+        return f"but {source.get('recipe')} is never reused", []
+    if source.get("runner") != "local" or "reused_from" in source or not record_passed(source):
+        return "that is not a fresh local pass", []
+    if not isinstance(host, dict) or not all(host.get(k) for k in ("machine", "os", "rustc")):
+        return "but the host of this attestation is not fully known", []
+    if source.get("host") != host:
+        return "from another host", []
+    older = source.get("commit")  # goes to git: anything but a full id is not a commit id
+    if not isinstance(older, str) or not COMMIT_ID.fullmatch(older):
+        return "without a full 40-character commit id", []
+    peers = [r for r in ledger if r.get("attestation") == source.get("attestation")]
+    if any(subset_scope(p) for p in peers):
+        return 'whose attestation has a `scope` other than "full"', []
+    if any(not record_passed(p) or p.get("commit") != older for p in peers):
+        return "whose attestation did not pass on every record", []
+    missing = sorted(required - {p.get("recipe") for p in peers})
+    if missing:
+        return "whose attestation has no record of " + listed(missing), []
+    if not is_ancestor(older, commit):
+        return f"at {older[:10]}, which is not an ancestor of {commit[:10]}", []
+    changes = changed_files(older, commit)
+    if changes is None:
+        return f"at {older[:10]}, which git could not compare with {commit[:10]}", []
+    blocking = [c.path for c in changes if needs_full_run(c)]
+    if blocking:
+        return f"at {older[:10]}, which differs from {commit[:10]} in {listed(blocking)}", []
+    if any(docs_markdown(c.path) for c in changes):
+        link = markdown_link(older) or markdown_link(commit)
+        if link:
+            return f"at {older[:10]}; Markdown changed since then, and {link}", []
+    return None, [c.path for c in changes]
+
+
 def find_reuse(name: str, commit: str, ledger: list[dict], host: dict, required: set[str]) -> tuple[dict, list[str]] | None:
     """The newest earlier record that still proves recipe `name` for `commit`, with the paths changed since."""
-    if name not in REUSE_RECIPES or not all(host.get(k) for k in ("machine", "os", "rustc")):
-        return None
-    by_attestation: dict[str, list[dict]] = {}
-    for record in ledger:
-        by_attestation.setdefault(str(record.get("attestation")), []).append(record)
     candidates = [
-        (str(s.get("utc")), i, s)
+        (s["utc"], i, s)
         for i, s in enumerate(ledger)
-        if s.get("recipe") == name
-        and s.get("runner") == "local"
-        and s.get("exit") == 0
-        and "reused_from" not in s
-        and s.get("host") == host
-        and isinstance(s.get("commit"), str)
-        and COMMIT_ID.fullmatch(s["commit"])  # the value goes to git; anything else is not a commit id
-        and isinstance(s.get("attestation"), str)
-        and isinstance(s.get("utc"), str)
+        if s.get("recipe") == name and isinstance(s.get("attestation"), str) and isinstance(s.get("utc"), str)
     ]
     for _, _, source in sorted(candidates, key=lambda c: c[:2], reverse=True):
-        peers = by_attestation[source["attestation"]]
-        if any(p.get("exit") != 0 or p.get("commit") != source["commit"] or subset_scope(p) for p in peers):
-            continue
-        if not required <= {p.get("recipe") for p in peers}:
-            continue
-        if not is_ancestor(source["commit"], commit):
-            continue
-        paths = changed_paths(source["commit"], commit)
-        if paths is None or not all(no_effect(p) for p in paths):
-            continue
-        return source, paths
+        why, paths = reuse_refusal(source, commit, ledger, host, required)
+        if why is None:
+            return source, paths
     return None
 
 
@@ -368,42 +513,40 @@ def last_attempts(records: list[dict]) -> dict[str, dict]:
     return last
 
 
-def reuse_source_gap(record: dict, records: list[dict], ledger: list[dict]) -> str | None:
-    """Why a `reused` record of the attestation `records` does not stand on a fresh, full-scope local
-    pass in `ledger` from the same host; None when it does.
+def reuse_gap(records: list[dict], ledger: list[dict], commit: str) -> str | None:
+    """Why the `reused` records of an attestation of `commit` do not hold; None when they do.
 
-    The source must carry the host of the attestation's fresh records, or the reused record's own host
-    when the attestation has no fresh record that names one. A source without a `host` never qualifies.
+    Each must name a source in `ledger` that `reuse_refusal` accepts from the host of the fresh records
+    (or the reused record's own host when no fresh record names one). When Markdown changed since a
+    source, the attestation must also hold a fresh pass of DOCS_RECIPE.
     """
     keys = ("attestation", "commit", "utc")
-    hosts = fresh_hosts(records) or {json.dumps(record.get("host"), sort_keys=True)}
-    source = record.get("reused_from")
-    missing = f"the reused record of {record['recipe']} names a source record that is not in the ledger"
-    if not isinstance(source, dict) or not all(isinstance(source.get(k), str) for k in keys):
-        return missing
-    if not any(
-        s.get("recipe") == record["recipe"]
-        and s.get("runner") == "local"
-        and "reused_from" not in s
-        and record_passed(s)
-        and all(s.get(k) == source[k] for k in keys)
-        for s in ledger
-    ):
-        return missing
-    if not any(
-        s.get("recipe") == record["recipe"]
-        and s.get("runner") == "local"
-        and "reused_from" not in s
-        and record_passed(s)
-        and all(s.get(k) == source[k] for k in keys)
-        and isinstance(s.get("host"), dict)
-        and json.dumps(s["host"], sort_keys=True) in hosts
-        for s in ledger
-    ):
-        return f"the reused record of {record['recipe']} names a source record from another host"
-    if any(subset_scope(s) for s in ledger if s.get("attestation") == source["attestation"]):
-        return (f"the reused record of {record['recipe']} names a source record whose attestation has a "
-                '`scope` other than "full"')
+    required = {*PUSH_REQUIRED, *(r["recipe"] for r in records)} - {DOCS_RECIPE}
+    hosts = fresh_hosts(records)
+    markdown = False
+    for record in records:
+        if record.get("runner") != "reused" and "reused_from" not in record:
+            continue
+        host = json.loads(min(hosts)) if hosts else record.get("host")
+        named = record.get("reused_from")
+        why, paths = "that is not in the ledger", []
+        if isinstance(named, dict) and all(isinstance(named.get(k), str) for k in keys):
+            for source in ledger:
+                if (source.get("recipe") == record["recipe"] and source.get("runner") == "local"
+                        and "reused_from" not in source and record_passed(source)
+                        and all(source.get(k) == named[k] for k in keys)):
+                    why, paths = reuse_refusal(source, commit, ledger, host, required)
+                    if why is None:
+                        break
+        if why:
+            return f"the reused record of {record['recipe']} names a source record {why}"
+        markdown |= any(map(docs_markdown, paths))
+    if markdown:
+        docs = last_attempts(records).get(DOCS_RECIPE)
+        if docs is None:
+            return f"Markdown changed since the source of a reused record, and it has no record of {DOCS_RECIPE}"
+        if docs.get("runner") != "local" or "reused_from" in docs or not record_passed(docs):
+            return f"its {DOCS_RECIPE} did not run on the machine of the reused records and pass"
     return None
 
 
@@ -448,11 +591,6 @@ def records_gap(records: list[dict], ledger: list[dict]) -> str | None:
         failed.append(f"{name} (exit 0 but no invocation URL)" if code == 0 else f"{name} (exit {code!r})")
     if failed:
         return "it has no passing record of " + ", ".join(failed)
-    for record in records:
-        if record.get("runner") == "reused" or "reused_from" in record:
-            why = reuse_source_gap(record, records, ledger)
-            if why:
-                return why
     return None
 
 
@@ -468,10 +606,7 @@ def commit_gap(proved: str, commit: str) -> str | None:
         return f"git could not compare {proved[:10]} with {commit[:10]}"
     other = [p for p in paths if p != LEDGER_PATH]
     if other:
-        shown = ", ".join(other[:REUSE_SUMMARY_PATHS])
-        if len(other) > REUSE_SUMMARY_PATHS:
-            shown += f" (+{len(other) - REUSE_SUMMARY_PATHS} more)"
-        return f"{commit[:10]} differs from the attested {proved[:10]} outside {LEDGER_PATH}: {shown}"
+        return f"{commit[:10]} differs from the attested {proved[:10]} outside {LEDGER_PATH}: {listed(other)}"
     return None
 
 
@@ -502,7 +637,7 @@ def check_push(commit: str) -> tuple[bool, list[str]]:
             proved = records[0]["commit"]
             if proved not in commit_gaps:
                 commit_gaps[proved] = commit_gap(proved, commit)
-            why = commit_gaps[proved]
+            why = commit_gaps[proved] or reuse_gap(records, ledger, proved)
             if why is None:
                 return True, [f"attestation {attestation} of {proved}"]
         reasons.append(f"attestation {attestation}: {why}")
@@ -534,10 +669,8 @@ def utc_now() -> str:
 
 
 def reused_result(name: str, source: dict, paths: list[str]) -> dict:
-    shown = ", ".join(paths[:REUSE_SUMMARY_PATHS]) or "none"
-    if len(paths) > REUSE_SUMMARY_PATHS:
-        shown += f" (+{len(paths) - REUSE_SUMMARY_PATHS} more)"
-    line = f"reused from attestation {source['attestation']} at {source['commit']}; changed paths: {shown}"
+    line = (f"reused from attestation {source['attestation']} at {source['commit']}; "
+            f"changed paths: {listed(paths) or 'none'}")
     return {
         "recipe": name,
         "invocation": None,
@@ -670,6 +803,7 @@ def main() -> int:
     host = host_info()
     # Only a recipe that would run on this machine can be reused: a source record is a local run.
     reuse: dict[str, dict] = {}
+    markdown = False
     if not NO_REUSE:
         ledger = load_ledger()
         required = {" ".join(rc) for rc in recipes}
@@ -678,6 +812,10 @@ def main() -> int:
             found = find_reuse(name, commit, ledger, host, required) if is_local(rc) else None
             if found:
                 reuse[name] = reused_result(name, *found)
+                markdown |= any(map(docs_markdown, found[1]))
+    if markdown:
+        recipes.append([DOCS_RECIPE])
+        print(f"attest-local: Markdown changed since a reused record, so {DOCS_RECIPE} runs too")
 
     def attempt(rc: list[str], workspace_done: bool = False) -> list[dict]:
         name = " ".join(rc)
