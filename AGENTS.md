@@ -702,6 +702,14 @@ and adds it here if it applies to every agent.
 - Run the quick checks on the final tree before you start an attestation:
   `just ci-lintx-ratchet`, `just ci-format-steps` and `just fmt-check-rust`. One
   style finding costs the whole run.
+- An error message can name the wrong cause. Run the failing step by hand with
+  the exact program that the test starts before you blame the host.
+- A test that asks omp whether the host supports something accepts a broken omp
+  as a limited host. At least one gate must turn that skip into a failure.
+- Run macOS before you call Linux work done, and the reverse. Tests that open
+  many files are 5 to 10 times slower on a Mac.
+- Commit a local checkpoint after every finished stage: an untracked file that
+  someone overwrites is gone.
 
 ### Docs Ledgers (CRITICAL)
 A change that moves how far something is built moves the ledgers that say so,
