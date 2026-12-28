@@ -124,7 +124,11 @@ pub(crate) enum BindError {
 	BindingParseError(#[from] crate::parser::BindingParseError),
 }
 
-impl crate::BuiltinError for BindError {}
+impl crate::BuiltinError for BindError {
+	fn is_path_denied(&self) -> bool {
+		matches!(self, Self::PathDenied(_))
+	}
+}
 
 impl From<&BindError> for crate::ExecutionExitCode {
 	fn from(_err: &BindError) -> Self {

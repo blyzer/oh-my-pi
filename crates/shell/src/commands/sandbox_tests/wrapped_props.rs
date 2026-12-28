@@ -39,7 +39,11 @@ use std::{
 	env, fs,
 	io::{Read as _, Seek as _, Write as _},
 	path::Path,
-	sync::{Arc, mpsc},
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+		mpsc,
+	},
 	thread,
 	time::Duration,
 };
@@ -50,7 +54,7 @@ use proptest::{
 };
 
 use super::EnvWrapper;
-use crate::{Shell, SourceInfo, builtins, openfiles, openfiles::OpenFiles};
+use crate::{Shell, SourceInfo, SpawnObserver, builtins, openfiles, openfiles::OpenFiles};
 
 /// Cases of a run that does not set `PROPTEST_CASES`.
 const DEFAULT_CASES: u32 = 64;
@@ -517,9 +521,11 @@ impl Script {
 }
 
 /// Shows the status of each statement and, at the end, what is left to read
-/// through each descriptor, so that a wrong offset is always seen.
+/// through each descriptor, so that a wrong offset is always seen. The first
+/// line starts a program in every script, so that no case is without one.
 fn render(prologue: &str, statements: &[Statement]) -> String {
 	let mut script = Script::default();
+	script.line("/bin/echo start");
 	script.line(prologue);
 	for statement in statements {
 		script.statement(statement, Place::default());
@@ -702,9 +708,23 @@ fn case() -> impl Strategy<Value = Case> {
 /// All that a run leaves behind.
 #[derive(PartialEq)]
 struct Outcome {
-	status: Result<u8, String>,
+	status:   Result<u8, String>,
 	/// The streams `stdout` and `stderr`, and every file by its name.
-	files:  BTreeMap<String, Vec<u8>>,
+	files:    BTreeMap<String, Vec<u8>>,
+	/// How many programs the shell started.
+	started:  usize,
+	/// How many of them the launcher's wrapper recorded.
+	launched: usize,
+}
+
+/// Counts the programs a shell starts, whatever starts them.
+#[derive(Default)]
+struct Started(AtomicUsize);
+
+impl SpawnObserver for Started {
+	fn on_spawn(&self, _pid: i32, _pgid: Option<i32>) {
+		self.0.fetch_add(1, Ordering::Relaxed);
+	}
 }
 
 /// Runs the case in a new directory, under a protected root shell as envd does.
@@ -720,6 +740,8 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 	fs::write(dir.path().join("rw"), READ_WRITE)?;
 	let mut stdout = tempfile::tempfile()?;
 	let mut stderr = tempfile::tempfile()?;
+	let started = Arc::new(Started::default());
+	let wrapper = Arc::new(EnvWrapper::default());
 
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(2)
@@ -738,8 +760,9 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 		params.set_fd(OpenFiles::STDIN_FD, openfiles::null()?);
 		params.set_fd(OpenFiles::STDOUT_FD, stdout.try_clone()?.into());
 		params.set_fd(OpenFiles::STDERR_FD, stderr.try_clone()?.into());
+		params.set_spawn_observer(started.clone());
 		if wrapped {
-			params.set_spawn_wrapper(Arc::new(EnvWrapper::default()));
+			params.set_spawn_wrapper(wrapper.clone());
 		}
 		let source = SourceInfo::from("(wrapped property test)");
 		let result = shell
@@ -768,7 +791,9 @@ fn run(case: &Case, wrapped: bool) -> crate::TestResult<Outcome> {
 		let contents = without_directory(fs::read(entry.path())?, dir.path());
 		files.insert(entry.file_name().to_string_lossy().into_owned(), contents);
 	}
-	Ok(Outcome { status, files })
+	let started = started.0.load(Ordering::Relaxed);
+	let launched = wrapper.observed.lock().len();
+	Ok(Outcome { status, files, started, launched })
 }
 
 /// Replaces the path of the temporary directory, the one thing that differs
@@ -821,6 +846,14 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
 		outcomes.push(outcome);
 	}
 	let (expected, actual) = (&outcomes[0], &outcomes[1]);
+	// Without this the property would hold when both runs are the same.
+	prop_assert!(expected.started > 0, "the script started no program");
+	prop_assert_eq!(expected.launched, 0, "programs started by the wrapper without a launcher");
+	prop_assert_eq!(
+		actual.launched,
+		actual.started,
+		"programs started by the wrapper behind a launcher, and all of them"
+	);
 	prop_assert_eq!(&actual.status, &expected.status, "exit status behind a launcher");
 	prop_assert_eq!(
 		actual.files.keys().collect::<Vec<_>>(),

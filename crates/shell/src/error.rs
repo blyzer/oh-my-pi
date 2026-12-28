@@ -257,6 +257,21 @@ pub enum ErrorKind {
 	#[error("threading error")]
 	ThreadingError(#[from] task::JoinError),
 
+	/// As many pipeline stages run as this process allows at the same time.
+	#[error("cannot start another pipeline stage: {limit} are running")]
+	TooManyStages {
+		/// The number of stages that may run at the same time.
+		limit: usize,
+	},
+
+	/// The system refused the thread that a pipeline stage runs on.
+	#[error("cannot start a thread for a pipeline stage: {0}")]
+	StageThread(#[source] io::Error),
+
+	/// The thread of a pipeline stage panicked.
+	#[error("a pipeline stage ended without a result")]
+	StageLost,
+
 	/// An invalid signal was referenced.
 	#[error("{signal}: invalid signal specification")]
 	InvalidSignal {
@@ -398,11 +413,23 @@ pub trait BuiltinError: error::Error + ConvertibleToExitCode + Send + Sync {
 	fn as_io_error(&self) -> Option<&io::Error> {
 		None
 	}
+
+	/// Whether this is a refusal by the path policy (see
+	/// [`Error::is_path_denied`]).
+	fn is_path_denied(&self) -> bool {
+		self
+			.as_io_error()
+			.is_some_and(|error| interp::PathDenied::from_open(error).is_some())
+	}
 }
 
 impl BuiltinError for Error {
 	fn as_io_error(&self) -> Option<&io::Error> {
 		self.as_io_error()
+	}
+
+	fn is_path_denied(&self) -> bool {
+		self.is_path_denied()
 	}
 }
 
@@ -491,6 +518,18 @@ impl Error {
 			ErrorKind::BuiltinError(inner, _) => inner.as_io_error(),
 			_ => None,
 		}
+	}
+
+	/// Whether the path policy, rather than the filesystem, refused an access,
+	/// also where a builtin or `source` reports the refusal as its own error.
+	pub fn is_path_denied(&self) -> bool {
+		let io_error = match &self.kind {
+			ErrorKind::PathDenied(_) => return true,
+			ErrorKind::BuiltinError(inner, _) => return inner.is_path_denied(),
+			ErrorKind::IoError(error) | ErrorKind::FailedSourcingFile(_, error) => error,
+			_ => return false,
+		};
+		interp::PathDenied::from_open(io_error).is_some()
 	}
 
 	/// Converts this error into the appropriate control flow based on the

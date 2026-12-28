@@ -9,10 +9,13 @@ use std::{
 	path::{Path, PathBuf},
 	pin::Pin,
 	process,
+	sync::atomic::{AtomicUsize, Ordering},
+	thread,
 };
 
 use itertools::Itertools;
 use sys::commands::{CommandExt, CommandFdInjectionExt, CommandFgControlExt, CommandSessionExt};
+use tokio::{runtime, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -671,22 +674,16 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 		args: Vec<CommandArg>,
 	) -> ExecutionSpawnResult {
 		let last_arg = Self::take_last_arg(&args);
-		let join_handle = tokio::task::spawn_blocking(move || {
+		spawn_stage(async move {
 			let mut stderr = params.stderr(&shell);
 			let cmd_context = ExecutionContext { shell: &mut shell, command_name, params };
-			let result = tokio::runtime::Handle::current().block_on(execute_builtin_command(
-				&builtin,
-				cmd_context,
-				args,
-			));
+			let result = execute_builtin_command(&builtin, cmd_context, args).await;
 
 			// Update $_ after command execution.
 			shell.update_last_arg_variable(last_arg);
 
 			contain_stage_error(result, &shell, &mut stderr)
-		});
-
-		ExecutionSpawnResult::StartedTask(join_handle)
+		})
 	}
 
 	async fn execute_via_builtin_in_parent_shell(
@@ -1015,31 +1012,91 @@ fn write_completion_marker(
 
 /// Starts a stage of a pipeline that runs in a subshell of its own.
 ///
-/// It gets a thread of its own, as a stage that is a single builtin does. A
-/// builtin such as `read` blocks its thread while it waits for the stage before
-/// it. On a worker of the runtime that could keep the other stage from ever
-/// running, or leave no worker to notice that a child has ended.
+/// It gets a thread of its own. A builtin such as `read` blocks its thread
+/// while it waits for the stage before it. On a worker of the runtime that
+/// could keep the other stage from ever running, or leave no worker to notice
+/// that a child has ended. The runtime's blocking threads will not do either: a
+/// stage holds its thread while it waits for the pipelines in it, so once
+/// nested stages held them all, the inner ones and all other blocking work
+/// would wait for ever.
+///
+/// When no thread can be started, the wait for the stage fails, and with it the
+/// command.
 pub(crate) fn spawn_stage(
 	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
 ) -> ExecutionSpawnResult {
-	let runtime = tokio::runtime::Handle::current();
-	ExecutionSpawnResult::StartedTask(tokio::task::spawn_blocking(move || runtime.block_on(stage)))
+	let started = start_stage(stage, &RUNNING_STAGES, STAGE_LIMIT);
+	ExecutionSpawnResult::StartedTask(tokio::spawn(async move {
+		started?.await.map_err(|_| ErrorKind::StageLost)?
+	}))
 }
 
-/// The result of a pipeline stage that ran as a task, in a subshell of its own.
+/// The most stages that run at the same time in this process. The system's own
+/// limit on threads is no substitute: where a script reaches it, the runtime
+/// cannot start its threads either, and panics.
+const STAGE_LIMIT: usize = 1024;
+static RUNNING_STAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a stage in `running` for as long as it lives.
+struct StageSlot(&'static AtomicUsize);
+
+impl StageSlot {
+	fn take(running: &'static AtomicUsize, limit: usize) -> Result<Self, ErrorKind> {
+		// Counted first, so that the slot gives the count back when it is refused.
+		let slot = Self(running);
+		if running.fetch_add(1, Ordering::Relaxed) < limit {
+			Ok(slot)
+		} else {
+			Err(ErrorKind::TooManyStages { limit })
+		}
+	}
+}
+
+impl Drop for StageSlot {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+/// Runs `stage` on a new thread, unless `limit` stages are `running`, and
+/// returns where its result arrives. The thread has the default stack size, as
+/// the workers of the runtime have.
+fn start_stage(
+	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
+	running: &'static AtomicUsize,
+	limit: usize,
+) -> Result<oneshot::Receiver<Result<ExecutionResult, error::Error>>, error::Error> {
+	let slot = StageSlot::take(running, limit)?;
+	let runtime = runtime::Handle::current();
+	let (sender, receiver) = oneshot::channel();
+	thread::Builder::new()
+		.name("shell-stage".into())
+		.spawn(move || {
+			let result = runtime.block_on(stage);
+			drop(slot);
+			// Nobody waits any more for a stage of a cancelled run.
+			let _ = sender.send(result);
+		})
+		.map_err(ErrorKind::StageThread)?;
+	Ok(receiver)
+}
+
+/// The result of a pipeline stage that ran in a subshell of its own.
 ///
 /// An error ends that stage only, as it ends only a `( … )` subshell: it is
-/// shown on the stage's `stderr` and becomes its status. Passed on, it would
-/// end the wait for the pipeline while later stages still run, and the script
-/// would go on without their output. Cancellation is no error of the stage and
-/// is passed on.
+/// shown on the stage's `stderr` and becomes its status.
+///
+/// Two are passed on. Cancellation is no error of the stage. A refusal by the
+/// path policy ends the whole command: as the status of a stage that is not the
+/// last one it would be lost, and the host, which offers to approve the access
+/// when a command fails, would never ask.
 pub(crate) fn contain_stage_error<SE: extensions::ShellExtensions>(
 	result: Result<ExecutionResult, error::Error>,
 	shell: &Shell<SE>,
 	stderr: &mut impl io::Write,
 ) -> Result<ExecutionResult, error::Error> {
 	match result {
-		Err(error) if !matches!(error.kind(), ErrorKind::Interrupted) => {
+		Err(error) if !matches!(error.kind(), ErrorKind::Interrupted) && !error.is_path_denied() => {
 			let _ = shell.display_error(stderr, &error);
 			Ok(ExecutionResult::from(error.into_result(shell).exit_code))
 		},
@@ -1853,6 +1910,172 @@ mod sandbox_tests {
 			});
 			receiver.recv_timeout(std::time::Duration::from_secs(20))??;
 			assert_eq!(fs::read_to_string(dir.path().join("out"))?, "one two\n", "{reader}");
+		}
+		Ok(())
+	}
+
+	/// Runs `script` in `dir`, with `stdin` and a token that cancels it, on a
+	/// runtime that has two threads for blocking work. The outcome arrives in
+	/// the channel; a run that hangs can be left behind.
+	#[cfg(unix)]
+	fn run_with_few_blocking_threads(
+		script: &str,
+		dir: &Path,
+		stdin: OpenFile,
+		token: CancellationToken,
+	) -> std::sync::mpsc::Receiver<Result<bool, String>> {
+		let (sender, receiver) = std::sync::mpsc::channel();
+		let (script, dir) = (script.to_owned(), dir.to_path_buf());
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.max_blocking_threads(2)
+				.enable_all()
+				.build()
+				.expect("runtime");
+			let ran = runtime.block_on(async {
+				let mut shell: Shell = Shell::builder()
+					.builtins(builtins::default_builtins())
+					.build()
+					.await?;
+				shell.set_working_dir(&dir)?;
+				let mut params = shell.default_exec_params();
+				params.set_protect_host_process(true);
+				params.set_cancel_token(token);
+				params.set_fd(OpenFiles::STDIN_FD, stdin);
+				let source = SourceInfo::from("(pipeline stage test)");
+				let result = shell.run_string(script, &source, &params).await?;
+				Ok::<_, error::Error>(result.is_success())
+			});
+			let _ = sender.send(ran.map_err(|error| error.to_string()));
+			runtime.shutdown_background();
+		});
+		receiver
+	}
+
+	/// Stages nested deeper than the runtime has blocking threads all run, be
+	/// they functions, groups or builtins.
+	#[cfg(unix)]
+	#[test]
+	fn nested_stages_need_no_blocking_threads() -> crate::TestResult<()> {
+		for stage in ["f $(($1-1))", "{ f $(($1-1)); }", "eval 'f $(($1-1))'"] {
+			let dir = tempfile::tempdir()?;
+			let script = std::format!(
+				"f() {{ if (($1)); then {stage} | /bin/cat; else echo deep; fi; }}; f 20 >out"
+			);
+			let null = crate::openfiles::null()?;
+			let ran =
+				run_with_few_blocking_threads(&script, dir.path(), null, CancellationToken::new())
+					.recv_timeout(std::time::Duration::from_secs(30))
+					.map_err(|error| std::format!("{stage}: {error}"))??;
+			assert!(ran, "{stage}");
+			assert_eq!(fs::read_to_string(dir.path().join("out"))?, "deep\n", "{stage}");
+		}
+		Ok(())
+	}
+
+	/// Cancellation ends a run whose stages all wait, also for a builtin that
+	/// does not notice it: here `mapfile`, which reads a pipe that stays open.
+	#[cfg(unix)]
+	#[test]
+	fn cancellation_ends_a_run_with_waiting_stages() -> crate::TestResult<()> {
+		for waits in ["read -r a", "mapfile m", "/bin/sleep 60"] {
+			let dir = tempfile::tempdir()?;
+			let script = std::format!(
+				"f() {{ if (($1)); then f $(($1-1)) | /bin/cat; else : >started; {waits}; fi; }}; f 20"
+			);
+			let (reader, writer) = io::pipe()?;
+			let token = CancellationToken::new();
+			let run = run_with_few_blocking_threads(&script, dir.path(), reader.into(), token.clone());
+			let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+			while !dir.path().join("started").exists() {
+				assert!(std::time::Instant::now() < limit, "{waits}: the innermost stage never ran");
+				std::thread::sleep(std::time::Duration::from_millis(10));
+			}
+			// The innermost stage reaches its wait after it has made the file.
+			std::thread::sleep(std::time::Duration::from_millis(200));
+			assert!(run.try_recv().is_err(), "{waits}: the run ended before it was cancelled");
+			token.cancel();
+			let ran = run
+				.recv_timeout(std::time::Duration::from_secs(10))
+				.map_err(|error| std::format!("{waits}: {error}"))?;
+			assert!(!matches!(ran, Ok(true)), "{waits}");
+			drop(writer);
+		}
+		Ok(())
+	}
+
+	/// A stage above the limit is refused with an error that says so, and one
+	/// that ends makes room for the next.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn stages_above_the_limit_are_refused() -> crate::TestResult<()> {
+		static RUNNING: AtomicUsize = AtomicUsize::new(0);
+		let (release, held) = oneshot::channel::<()>();
+		let first = start_stage(
+			async {
+				let _ = held.await;
+				Ok(ExecutionResult::new(7))
+			},
+			&RUNNING,
+			1,
+		)?;
+		let refused = start_stage(async { Ok(ExecutionResult::success()) }, &RUNNING, 1);
+		let message = refused.err().map(|error| error.to_string());
+		assert_eq!(message.as_deref(), Some("cannot start another pipeline stage: 1 are running"));
+		let _ = release.send(());
+		assert_eq!(u8::from(first.await??.exit_code), 7);
+		let next = start_stage(async { Ok(ExecutionResult::new(8)) }, &RUNNING, 1)?;
+		assert_eq!(u8::from(next.await??.exit_code), 8);
+		Ok(())
+	}
+
+	/// What the path policy refuses to any stage of a pipeline fails the whole
+	/// command. The host reads that status: it offers to approve a refused
+	/// access only when the command failed. The other stages end first. The same
+	/// stage that fails for a reason of its own, a missing directory, fails
+	/// alone.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_denial_in_any_stage_fails_the_command() -> crate::TestResult<()> {
+		for (stage, message) in [
+			("{ echo x; } >DIR/x", "sandbox denied"),
+			("while read -r a; do :; done <DIR/x", "sandbox denied"),
+			("f", "sandbox denied"),
+			("{ { echo x; } >DIR/x | /bin/cat; }", "sandbox denied"),
+			("source DIR/x", "failed to source file"),
+		] {
+			for (dir_name, denied) in [("hidden", true), ("missing", false)] {
+				let dir = tempfile::tempdir()?;
+				let root = dir.path().canonicalize()?;
+				let script = std::format!(
+					"f() {{ {{ echo x; }} >DIR/x; }}
+					{stage} | {{ /bin/sleep 0.1; /bin/cat; : >waited; }}; : >after"
+				)
+				.replace("DIR", dir_name);
+				let mut stderr = tempfile::tempfile()?;
+				let mut shell: Shell = Shell::builder()
+					.builtins(builtins::default_builtins())
+					.build()
+					.await?;
+				shell.set_working_dir(&root)?;
+				let mut params = shell.default_exec_params();
+				params.set_protect_host_process(true);
+				params.set_path_policy(Arc::new(HiddenRoot(root.join("hidden"))));
+				params.set_fd(OpenFiles::STDIN_FD, crate::openfiles::null()?);
+				params.set_fd(OpenFiles::STDERR_FD, stderr.try_clone()?.into());
+				let result = shell
+					.run_string(&script, &SourceInfo::from("(denied stage test)"), &params)
+					.await?;
+				let mut text = String::new();
+				io::Seek::rewind(&mut stderr)?;
+				io::Read::read_to_string(&mut stderr, &mut text)?;
+				let case = std::format!("{script}: {text}");
+				assert_eq!(result.is_success(), !denied, "{case}");
+				assert!(!denied || text.matches(message).count() == 1, "{case}");
+				assert!(denied || !text.contains("sandbox denied"), "{case}");
+				assert!(root.join("waited").exists(), "{case}");
+				assert_eq!(root.join("after").exists(), !denied, "{case}");
+			}
 		}
 		Ok(())
 	}

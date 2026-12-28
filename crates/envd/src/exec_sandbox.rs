@@ -4,7 +4,7 @@ use std::{
 	borrow::Cow,
 	collections::VecDeque,
 	ffi::{OsStr, OsString},
-	fs, io,
+	fs, io, iter,
 	path::{Component, Path, PathBuf},
 	sync::{
 		Arc,
@@ -72,11 +72,10 @@ enum ApprovedPathAccess {
 #[derive(Clone, Debug)]
 pub(crate) struct ApprovedPathScope {
 	access:        ApprovedPathAccess,
+	/// The existing path whose identity is held. It is approved with everything
+	/// under it, unless `link` says what is approved instead.
 	scope:         PathBuf,
-	/// The link that the refused path names, where that link stands. `scope` is
-	/// what it leads to; an approval to write admits this link too, and no other
-	/// one outside `scope`.
-	link:          Option<PathBuf>,
+	link:          Option<ApprovedLink>,
 	display_scope: PathBuf,
 	identity:      PathIdentity,
 	/// A handle on the captured scope, held while the approval is pending so
@@ -88,16 +87,35 @@ pub(crate) struct ApprovedPathScope {
 	_anchor:       Option<Arc<rustix::fd::OwnedFd>>,
 }
 
+/// The approval of a refused write to a link: single entries, never what lies
+/// under or around them.
+#[derive(Clone, Debug)]
+struct ApprovedLink {
+	/// Where the link stands.
+	path:           PathBuf,
+	/// Where it led when the approval was asked for.
+	target:         PathBuf,
+	/// Whether the target was refused as well, and is approved with the link.
+	target_refused: bool,
+}
+
 impl ApprovedPathScope {
 	fn capture(path: &Path, access: ApprovedPathAccess) -> io::Result<Self> {
-		let link = named_link(&policy_physical_spelling(path)?);
-		let requested = match &link {
-			// A dangling link leads to its missing target, not to the directory that
-			// holds the link.
-			Some(link) => resolve_write_path(link)?,
-			None => normalize_absolute(&std::path::absolute(path)?)?,
-		};
-		let scope = nearest_existing_scope(&requested)?;
+		let requested = normalize_absolute(&std::path::absolute(path)?)?;
+		Self::capture_requested(&requested, access, None)
+	}
+
+	fn capture_link(link: ApprovedLink) -> io::Result<Self> {
+		let target = link.target.clone();
+		Self::capture_requested(&target, ApprovedPathAccess::Write, Some(link))
+	}
+
+	fn capture_requested(
+		requested: &Path,
+		access: ApprovedPathAccess,
+		link: Option<ApprovedLink>,
+	) -> io::Result<Self> {
+		let scope = nearest_existing_scope(requested)?;
 		#[cfg(unix)]
 		{
 			// The identity is read from the held handle, so it describes exactly
@@ -123,14 +141,40 @@ impl ApprovedPathScope {
 		}
 	}
 
-	/// Formats the immutable access and path shown in approval prompts.
+	/// Formats what is approved, as the approval prompts show it: the access,
+	/// and the path or each single entry.
 	pub(crate) fn label(&self) -> Str {
 		let access: &'static str = self.access.into();
-		sf!("{access} {}", self.display_scope.display())
+		match &self.link {
+			None => sf!("{access} {}", self.display_scope.display()),
+			Some(link) if link.target_refused => {
+				sf!("{access} {} (the link itself) and {}", link.path.display(), link.target.display())
+			},
+			Some(link) => sf!("{access} {} (the link itself)", link.path.display()),
+		}
+	}
+
+	/// The path that is approved with everything under it.
+	fn tree(&self) -> Option<&Path> {
+		self.link.is_none().then_some(&self.scope)
+	}
+
+	/// The entries that are approved alone.
+	fn entries(&self) -> impl Iterator<Item = &Path> {
+		self.link.iter().flat_map(|link| {
+			iter::once(link.path.as_path()).chain(link.target_refused.then_some(link.target.as_path()))
+		})
 	}
 
 	fn verify(&self) -> io::Result<()> {
-		if PathIdentity::capture(&self.scope)? == self.identity {
+		let leads_there = match &self.link {
+			Some(link) => {
+				named_link(&link.path).as_ref() == Some(&link.path)
+					&& resolve_write_path(&link.path)? == link.target
+			},
+			None => true,
+		};
+		if leads_there && PathIdentity::capture(&self.scope)? == self.identity {
 			Ok(())
 		} else {
 			Err(io::Error::other("approved path scope identity changed"))
@@ -330,8 +374,8 @@ struct FilePolicy {
 	hides_processes: bool,
 	read_amendment:  Option<PathBuf>,
 	write_amendment: Option<PathBuf>,
-	/// See [`ApprovedPathScope::link`].
-	approved_link:   Option<PathBuf>,
+	/// See [`ApprovedPathScope::entries`].
+	write_entries:   Arc<[PathBuf]>,
 }
 
 struct PolicyParts {
@@ -566,10 +610,14 @@ impl ExecSandbox {
 			SandboxDenialFact::WritePath(path) => (path, ApprovedPathAccess::Write),
 			SandboxDenialFact::Network { .. } | SandboxDenialFact::Unknown => return None,
 		};
-		let scope = ApprovedPathScope::capture(path, access).ok()?;
-		if amendment_reaches_owner_protected(&self.settings, path, &scope.scope, access)
-			|| (self.file_policy.hides_processes
-				&& (amendment_reaches_processes(path, &scope.scope) || names_refused_device(path)))
+		let scope = self.file_policy.approval(path, access).ok()?;
+		let withheld = |path: &Path, scope: &Path| {
+			amendment_reaches_owner_protected(&self.settings, path, scope, access)
+				|| (self.file_policy.hides_processes
+					&& (amendment_reaches_processes(path, scope) || names_refused_device(path)))
+		};
+		if scope.tree().is_some_and(|tree| withheld(path, tree))
+			|| scope.entries().any(|entry| withheld(entry, entry))
 		{
 			return None;
 		}
@@ -1091,7 +1139,9 @@ impl FilePolicy {
 	///
 	/// `rm`, `mv` and `ln` ask with the same call and then act on the name
 	/// itself, so a link that `path` names must be writable where it stands too.
-	/// An approval covers its scope and the one link it was asked for.
+	/// A path that ends in a slash or `/.` names the directory behind the link:
+	/// `touch .` and `mktemp ./x.XXXX` ask so after a `cd` through one. Whoever
+	/// changes an entry asks again for its physical path, which has neither.
 	fn admit_write(&self, path: &Path) -> Result<(PathBuf, bool), PathDenied> {
 		let physical =
 			policy_physical_spelling(path).map_err(|_| Self::denied(path, PathAccess::Write))?;
@@ -1101,8 +1151,8 @@ impl FilePolicy {
 		if self.hides_processes && names_process(&resolved) {
 			return Err(Self::denied(&resolved, PathAccess::Write));
 		}
-		if let Some(link) = named_link(&physical)
-			&& self.approved_link.as_ref() != Some(&link)
+		if !names_directory(path)
+			&& let Some(link) = named_link(&physical)
 			&& !self.write_admitted_at(&link)
 		{
 			return Err(Self::denied(&link, PathAccess::Write));
@@ -1113,13 +1163,49 @@ impl FilePolicy {
 		Ok((resolved, followed_link))
 	}
 
-	/// Whether the physical `path` lies in the approved scope, or under a
-	/// writable root and outside every denied location.
+	/// Whether a denied location lies below `path`, so that moving or replacing
+	/// `path` changes it.
+	fn write_denied_below(&self, path: &Path) -> bool {
+		self
+			.write_denied
+			.iter()
+			.any(|root| lies_within(root, path) && !lies_within(path, root))
+	}
+
+	/// What to ask the user to approve after `access` to `path` was refused.
+	///
+	/// Nothing is offered for a link when a denied location lies below it or its
+	/// target: the prompt would not name that location, but the entry carries
+	/// it.
+	fn approval(&self, path: &Path, access: ApprovedPathAccess) -> io::Result<ApprovedPathScope> {
+		if access == ApprovedPathAccess::Write
+			&& let Some(link) = named_link(&policy_physical_spelling(path)?)
+		{
+			let target = resolve_write_path(&link)?;
+			let target_refused = target != Path::new("/dev/null") && !self.write_admitted_at(&target);
+			if [&link, &target]
+				.into_iter()
+				.any(|entry| self.write_denied_below(entry) || self.write_denied_below(&on_disk(entry)))
+			{
+				return Err(io::Error::other("a denied location lies below the link or its target"));
+			}
+			return ApprovedPathScope::capture_link(ApprovedLink {
+				path: link,
+				target,
+				target_refused,
+			});
+		}
+		ApprovedPathScope::capture(path, access)
+	}
+
+	/// Whether the physical `path` is approved, or lies under a writable root
+	/// and outside every denied location.
 	fn write_admitted_at(&self, path: &Path) -> bool {
 		self
 			.write_amendment
 			.as_ref()
 			.is_some_and(|scope| path.starts_with(scope))
+			|| self.write_entries.iter().any(|entry| entry == path)
 			|| (self.writable.iter().any(|root| path.starts_with(root))
 				&& !self.write_denied_at(path)
 				&& !self.write_denied_at(&on_disk(path)))
@@ -1188,6 +1274,13 @@ impl FilePolicy {
 							.iter()
 							.find(|root| opened_path.starts_with(root))
 							.map(PathBuf::as_path)
+					})
+					.or_else(|| {
+						self
+							.write_entries
+							.iter()
+							.find(|entry| **entry == opened_path)
+							.and_then(|entry| entry.parent())
 					})
 			}
 			.ok_or_else(|| Self::denied(&opened_path, access))?;
@@ -1662,15 +1755,25 @@ fn policy_parts_with_approved_scope(
 		.map(|scope| scope.scope.clone());
 	let write_amendment = approved_scope
 		.filter(|scope| scope.access == ApprovedPathAccess::Write)
-		.map(|scope| scope.scope.clone());
-	let approved_link = approved_scope
-		.filter(|scope| scope.access == ApprovedPathAccess::Write)
-		.and_then(|scope| scope.link.clone());
+		.and_then(ApprovedPathScope::tree)
+		.map(Path::to_path_buf);
+	let write_entries = approved_scope
+		.iter()
+		.flat_map(|scope| scope.entries())
+		.map(Path::to_path_buf)
+		.collect::<Vec<_>>();
 	if let Some(path) = read_amendment.as_ref() {
 		spec.allow_read_override(path)?;
 	}
 	if let Some(path) = write_amendment.as_ref() {
 		spec.allow_write_override(path)?;
+	}
+	// The kernel policy opens whole trees and follows links, so of the single
+	// entries it can admit only an existing file.
+	for path in &write_entries {
+		if fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()) {
+			spec.allow_write_override(path)?;
+		}
 	}
 
 	let roots_label = if writable.is_empty() {
@@ -1697,7 +1800,7 @@ fn policy_parts_with_approved_scope(
 			hides_processes: false,
 			read_amendment,
 			write_amendment,
-			approved_link,
+			write_entries: write_entries.into(),
 		},
 		roots_label,
 		inactive_roots: inactive_roots.into(),
@@ -2013,6 +2116,13 @@ fn named_link(path: &Path) -> Option<PathBuf> {
 	fs::symlink_metadata(&link)
 		.is_ok_and(|entry| entry.file_type().is_symlink())
 		.then_some(link)
+}
+
+/// Whether `path` ends in a slash or `/.`, so that it names the directory a
+/// link leads to and not the link.
+fn names_directory(path: &Path) -> bool {
+	let path = path.as_os_str().as_encoded_bytes();
+	path.ends_with(b"/") || path.ends_with(b"/.")
 }
 
 /// Whether `location` lies under a writable root by any name the volume takes
@@ -3843,6 +3953,286 @@ mod tests {
 		}
 	}
 
+	/// Approves the refused write to `path` as a session does, and returns what
+	/// the prompt asks to approve with the policy of the rerun.
+	#[cfg(unix)]
+	fn approve_write(settings: &SandboxSettings, ws: &Path, path: &Path) -> (Str, PolicyParts) {
+		let session = ExecSandbox::with_test_disabled_network(settings, ws);
+		let denied = session
+			.file_policy
+			.check_write(path)
+			.expect_err("a refused write");
+		let scope = session
+			.freeze_amendment(&SandboxDenialFact::WritePath(denied.path))
+			.expect("an approval is offered");
+		let parts = policy_parts_with_approved_scope(
+			settings,
+			ws,
+			WriteMode::Scoped,
+			requested_network_mode(settings),
+			None,
+			None,
+			Some(&scope),
+		)
+		.expect("amended policy");
+		(scope.label(), parts)
+	}
+
+	/// The approval of a refused link admits that entry, and its target only if
+	/// that was refused too. It opens no directory, neither in process nor in
+	/// the kernel policy, and the prompt names every entry it admits.
+	#[cfg(unix)]
+	#[test]
+	fn an_approved_link_opens_nothing_around_its_target() {
+		use std::os::unix::fs::symlink;
+
+		let workspace = tempfile::tempdir().expect("workspace");
+		let outside = tempfile::tempdir().expect("outside");
+		let ws = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		let outside = fs::canonicalize(outside.path()).expect("canonical directory");
+		let hooks = ws.join(".git/hooks");
+		let config = ws.join(".git/config");
+		let directory = outside.join("directory");
+		let top = PathBuf::from("/omp-test-no-such-directory/file");
+		fs::create_dir_all(&hooks).expect("carve-out");
+		fs::create_dir(&directory).expect("directory");
+		fs::write(&config, "").expect("protected file");
+		let settings =
+			SandboxSettings { exclude_tmpdir: true, exclude_slash_tmp: true, ..workspace_settings() };
+		// Each link with its text, the target the prompt names as well, and what
+		// the kernel policy reopens.
+		let links = [
+			(hooks.join("dangling"), PathBuf::from("../../missing/x"), None, None),
+			(hooks.join("disabled"), PathBuf::from("/dev/null"), None, None),
+			(hooks.join("config"), PathBuf::from("../config"), Some(&config), Some(&config)),
+			(hooks.join("top"), top.clone(), Some(&top), None),
+			(outside.join("alias"), directory.clone(), Some(&directory), None),
+		];
+		for (link, target, ..) in &links {
+			symlink(target, link).expect("link");
+		}
+		let others = [
+			hooks.join("other"),
+			ws.join(".git/HEAD"),
+			ws.join(".omp/new"),
+			config.clone(),
+			directory.join("below"),
+			outside.join("beside"),
+			top.with_file_name("beside"),
+		];
+		for (link, text, target, reopened) in &links {
+			let (label, parts) = approve_write(&settings, &ws, link);
+			let expected = match target {
+				Some(target) => {
+					sf!("write {} (the link itself) and {}", link.display(), target.display())
+				},
+				None => sf!("write {} (the link itself)", link.display()),
+			};
+			assert_eq!(label, expected);
+			let policy = &parts.file_policy;
+			assert!(policy.check_write(link).is_ok(), "{label}");
+			let unnamed = others.iter().chain(links.iter().map(|(other, ..)| other));
+			for other in unnamed.filter(|other| *other != link && Some(*other) != *target) {
+				assert!(policy.check_write(other).is_err(), "{label} admits {}", other.display());
+			}
+			let spec = format!("{:?}", parts.spec);
+			let overrides = spec
+				.split_once("write_override: [")
+				.and_then(|(_, rest)| rest.split_once(']'))
+				.expect("what the kernel policy reopens")
+				.0;
+			let reopened = reopened.map_or_else(String::new, |path| format!("{path:?}"));
+			assert_eq!(overrides, reopened, "{label}");
+
+			// The command can put something else in the place of the link.
+			fs::remove_file(link).expect("remove the link");
+			policy
+				.open(link, OpenRequest { access: PathAccess::CreateNew, create_mode: 0o600 })
+				.expect("a file in the place of the link");
+			fs::remove_file(link).expect("remove the file");
+			symlink(text, link).expect("link again");
+		}
+
+		// Whoever may move the workspace moves its `.git`, which no prompt named.
+		let whole = outside.join("whole");
+		symlink(&ws, &whole).expect("link to the workspace");
+		let session = ExecSandbox::with_test_disabled_network(&settings, &ws);
+		let denied = session
+			.file_policy
+			.check_write(&whole)
+			.expect_err("a link outside the workspace");
+		assert!(
+			session
+				.freeze_amendment(&SandboxDenialFact::WritePath(denied.path))
+				.is_none()
+		);
+	}
+
+	/// `touch .` or `mktemp ./x.XXXX` in a directory entered through a link is
+	/// about that directory, and cannot change the link.
+	#[cfg(unix)]
+	#[test]
+	fn a_directory_entered_through_a_link_is_judged_by_where_it_leads() {
+		use std::os::unix::fs::symlink;
+
+		let workspace = tempfile::tempdir().expect("workspace");
+		let outside = tempfile::tempdir().expect("outside");
+		let ws = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		let outside = fs::canonicalize(outside.path()).expect("canonical directory");
+		fs::create_dir_all(ws.join(".git/hooks")).expect("carve-out");
+		fs::create_dir(ws.join("sub")).expect("subdirectory");
+		symlink(ws.join("sub"), outside.join("alias")).expect("alias");
+		symlink(ws.join(".git/hooks"), outside.join("hooks")).expect("alias of a protected one");
+		symlink(&outside, ws.join("out")).expect("link out of the workspace");
+		let settings =
+			SandboxSettings { exclude_tmpdir: true, exclude_slash_tmp: true, ..workspace_settings() };
+		let policy = policy_parts(&settings, &ws, WriteMode::Scoped, None, None)
+			.expect("policy")
+			.file_policy;
+		let judge = |name: &str| {
+			let path = PathBuf::from(format!("{}/{name}", outside.display()));
+			policy.check_write(&path).is_ok()
+		};
+		for admitted in ["alias/.", "alias/", "alias/./", "alias/new"] {
+			assert!(judge(admitted), "{admitted} is refused");
+		}
+		for refused in ["alias", "hooks/.", "hooks/", "hooks", "./", "."] {
+			assert!(!judge(refused), "{refused} is admitted");
+		}
+		for refused in ["out/.", "out/"] {
+			let path = PathBuf::from(format!("{}/{refused}", ws.display()));
+			assert!(policy.check_write(&path).is_err(), "{refused} is admitted");
+		}
+	}
+
+	/// The same through the shell: builtins work in a directory entered through
+	/// a link, and none of them removes or replaces that link in any spelling.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_builtins_work_behind_a_link_and_leave_it() {
+		use std::os::unix::fs::symlink;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let mut wrong = Vec::new();
+		for (script, works) in [
+			("touch .", true),
+			("mktemp ./x.XXXX", true),
+			("mktemp x.XXXX", true),
+			("mktemp -d x.XXXX", true),
+			("sort -T . file", true),
+			("touch new", true),
+			("rm $ALIAS", false),
+			("rm $ALIAS/", false),
+			("rm $ALIAS/.", false),
+			("rm -rf $ALIAS", false),
+			("mv $ALIAS moved", false),
+			("mv $ALIAS/ moved", false),
+			("mv $ALIAS/. moved", false),
+			("mv -T file $ALIAS", false),
+			("mv -T file $ALIAS/", false),
+			("ln -sfn file $ALIAS", false),
+			("ln -sfn file $ALIAS/", false),
+			("ln -sfT file $ALIAS/.", false),
+		] {
+			let root = tempfile::tempdir().expect("root");
+			let base = root.path().canonicalize().expect("canonical root");
+			let workspace = base.join("workspace");
+			fs::create_dir_all(workspace.join("sub")).expect("subdirectory");
+			fs::write(workspace.join("sub/file"), "b\na\n").expect("file");
+			let alias = base.join("alias");
+			symlink("workspace/sub", &alias).expect("alias");
+			let host = crate::exec::ExecHost::new();
+			host.configure_sandbox(
+				&SandboxSettings {
+					network_mode: SandboxNetworkMode::Disabled,
+					exclude_tmpdir: true,
+					exclude_slash_tmp: true,
+					..workspace_settings()
+				},
+				&workspace,
+			);
+			let script = format!(
+				"ALIAS={alias}; cd {alias} && {script} && echo it-worked",
+				alias = alias.display()
+			);
+			let (_, output) = run_in_session(&host, &workspace, &script).await;
+			let kept = fs::read_link(&alias).is_ok_and(|to| to == Path::new("workspace/sub"));
+			if output.contains("it-worked") != works || !kept {
+				wrong.push(format!("link kept: {kept}; {script}\n{output}"));
+			}
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
+	/// An approval is of use: the command that was refused on a protected link
+	/// does its work in the rerun, and nothing beside it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_an_approved_command_replaces_its_link_only() {
+		use std::os::unix::fs::symlink;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let mut wrong = Vec::new();
+		for command in ["rm L", "mv file L", "ln -sf file L", "echo x | tee L"] {
+			for beside in ["", "; rm .git/hooks/other", "; touch .git/new", "; /bin/touch .git/new"] {
+				let root = tempfile::tempdir().expect("root");
+				let workspace = root.path().canonicalize().expect("canonical root");
+				fs::create_dir_all(workspace.join(".git/hooks")).expect("carve-out");
+				fs::write(workspace.join("file"), "").expect("file");
+				let link = workspace.join(".git/hooks/pre-commit");
+				symlink("../../missing", &link).expect("hook");
+				symlink("../../missing", workspace.join(".git/hooks/other")).expect("other hook");
+				let host = crate::exec::ExecHost::new();
+				host.configure_sandbox(
+					&SandboxSettings {
+						network_mode: SandboxNetworkMode::Disabled,
+						exclude_tmpdir: true,
+						exclude_slash_tmp: true,
+						..workspace_settings()
+					},
+					&workspace,
+				);
+				let (route, inbox) =
+					omp_contract::ApprovalRoute::new(Arc::new(omp_contract::ApprovalBook::new()), None);
+				host.bind_sandbox_approval_route(Some(route));
+				let approver = tokio::spawn(async move {
+					let request = inbox.recv().await.expect("an approval is asked for");
+					let asked = request.ticket.reasons[0].subject.clone();
+					request
+						.respond(omp_contract::ApprovalDecision {
+							approved:   true,
+							scope:      omp_contract::ApprovalScope::Once,
+							source:     omp_contract::ApprovalSource::User,
+							decided_by: None,
+							reason:     None,
+							audited:    false,
+						})
+						.expect("answer");
+					asked
+				});
+				let script = format!(
+					"set -e; {}; echo it-worked{beside}",
+					command.replace('L', ".git/hooks/pre-commit")
+				);
+				let (_, output) = run_in_session(&host, &workspace, &script).await;
+				let asked = tokio::time::timeout(std::time::Duration::from_secs(5), approver)
+					.await
+					.map_or_else(|_| sf!("nothing"), |asked| asked.expect("approver"));
+				let expected = sf!("write {} (the link itself)", link.display());
+				let intact = fs::read_link(workspace.join(".git/hooks/other")).is_ok()
+					&& !workspace.join(".git/new").exists();
+				if !output.contains("it-worked") || !intact || asked != expected {
+					wrong.push(format!("intact: {intact}; asked: {asked}; {script}\n{output}"));
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
 	/// An approval lets one command run again. It must not let that run replace
 	/// links nobody was asked about, only because they lead into the approved
 	/// scope. The link the refused command named is the one the user saw.
@@ -3867,20 +4257,7 @@ mod tests {
 		symlink(shared.join("hook"), ws.join("link")).expect("link in the workspace");
 		let settings =
 			SandboxSettings { exclude_tmpdir: true, exclude_slash_tmp: true, ..workspace_settings() };
-		let approved = |denied: &Path| {
-			let scope = ApprovedPathScope::capture(denied, ApprovedPathAccess::Write).expect("scope");
-			policy_parts_with_approved_scope(
-				&settings,
-				&ws,
-				WriteMode::Scoped,
-				requested_network_mode(&settings),
-				None,
-				None,
-				Some(&scope),
-			)
-			.expect("amended policy")
-			.file_policy
-		};
+		let approved = |denied: &Path| approve_write(&settings, &ws, denied).1.file_policy;
 
 		// The missing file makes the whole directory the approved scope.
 		let policy = approved(&shared.join("new"));

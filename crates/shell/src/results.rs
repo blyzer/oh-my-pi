@@ -2,9 +2,9 @@
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-use std::{os::raw, process};
+use std::{os::raw, process, time::Duration};
 
-use tokio::task;
+use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
 use crate::{error, processes};
@@ -229,6 +229,30 @@ impl ExecutionControlFlow {
 	}
 }
 
+/// How long a cancelled run waits for a task, so that the task can end its own
+/// children first. One that is stuck in a builtin is left behind after that.
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
+
+/// Waits for a task, and after cancellation for no longer than
+/// [`CANCEL_GRACE`].
+async fn join_task(
+	mut task: task::JoinHandle<Result<ExecutionResult, error::Error>>,
+	cancel_token: Option<CancellationToken>,
+) -> Result<ExecutionResult, error::Error> {
+	if let Some(token) = cancel_token {
+		tokio::select! {
+			biased;
+			result = &mut task => return result?,
+			() = token.cancelled() => {},
+		}
+		return match time::timeout(CANCEL_GRACE, task).await {
+			Ok(result) => result?,
+			Err(_) => Err(error::ErrorKind::Interrupted.into()),
+		};
+	}
+	task.await?
+}
+
 /// Represents the result of spawning an execution; captures both execution
 /// that immediately returns as well as execution that starts a process
 /// asynchronously.
@@ -277,22 +301,23 @@ impl ExecutionSpawnResult {
 			},
 			Self::Completed(result) => ExecutionWaitResult::Completed(result),
 			Self::StartedTask(join_handle) => {
-				let result = join_handle.await?;
-				ExecutionWaitResult::Completed(result?)
+				ExecutionWaitResult::Completed(join_task(join_handle, cancel_token).await?)
 			},
 		};
 
 		Ok(result)
 	}
 
-	pub(crate) async fn poll(self) -> Result<ExecutionWaitResult, error::Error> {
+	pub(crate) async fn poll(
+		self,
+		cancel_token: Option<CancellationToken>,
+	) -> Result<ExecutionWaitResult, error::Error> {
 		let result = match self {
 			Self::StartedProcess(child) => ExecutionWaitResult::Stopped(child),
 			Self::Completed(result) => ExecutionWaitResult::Completed(result),
 			Self::StartedTask(join_handle) => {
 				// TODO(jobs): This isn't right.
-				let result = join_handle.await?;
-				ExecutionWaitResult::Completed(result?)
+				ExecutionWaitResult::Completed(join_task(join_handle, cancel_token).await?)
 			},
 		};
 

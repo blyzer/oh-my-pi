@@ -38,7 +38,10 @@ use proptest::{
 use tempfile::TempDir;
 use xutf::ToUnicodeNormalized as _;
 
-use super::{CARVE_OUTS, FilePolicy, WriteMode, policy_parts};
+use super::{
+	ApprovedPathAccess, CARVE_OUTS, FilePolicy, NetworkMode, WriteMode, policy_parts,
+	policy_parts_with_approved_scope,
+};
 use crate::exec_settings::{ExecSandboxMode, ReadMode, SandboxSettings};
 
 /// Cases of each property unless `PROPTEST_CASES` says otherwise.
@@ -241,7 +244,7 @@ enum Noise {
 struct Request {
 	route:          Route,
 	noise:          Vec<Noise>,
-	trailing:       usize,
+	trailing:       &'static str,
 	/// Through `/System/Volumes/Data`, where macOS shows the same directories.
 	by_data_volume: bool,
 }
@@ -265,7 +268,7 @@ impl Request {
 			}
 			path.push_str(&name);
 		}
-		path.extend(iter::repeat_n('/', self.trailing));
+		path.push_str(self.trailing);
 		PathBuf::from(path)
 	}
 }
@@ -280,7 +283,7 @@ fn request() -> impl Strategy<Value = Request> {
 	(
 		route(0..=2, 0..=3),
 		vec(noise, 0..=4),
-		prop_oneof![6 => Just(0_usize), 1 => 1..=2_usize],
+		prop_oneof![6 => Just(""), 1 => select(vec!["/", "//", "/."])],
 		proptest::bool::weighted(0.1),
 	)
 		.prop_map(|(route, noise, trailing, by_data_volume)| Request {
@@ -469,13 +472,15 @@ fn walk(path: &Path) -> Result<Walk, Nowhere> {
 }
 
 /// The link `path` itself names, with its physical path. `rm`, `mv` and `ln`
-/// remove or replace that entry and not the one it leads to.
+/// remove or replace that entry and not the one it leads to. With a slash after
+/// it the name stands for what the link leads to:
+/// `the_oracle_agrees_with_the_kernel` shows that no call changes the link
+/// then.
 fn named_link(path: &Path) -> Option<(Entry, PathBuf)> {
 	let bytes = path.as_os_str().as_bytes();
-	let end = bytes.iter().rposition(|byte| *byte != b'/')? + 1;
-	let start = bytes[..end].iter().rposition(|byte| *byte == b'/')? + 1;
-	let name = OsStr::from_bytes(&bytes[start..end]);
-	if name == "." || name == ".." {
+	let start = bytes.iter().rposition(|byte| *byte == b'/')? + 1;
+	let name = OsStr::from_bytes(&bytes[start..]);
+	if name.is_empty() || name == "." || name == ".." {
 		return None;
 	}
 	let parent = walk(Path::new(OsStr::from_bytes(&bytes[..start]))).ok()?;
@@ -571,6 +576,7 @@ struct World {
 	base_id:     Id,
 	read_rules:  Vec<Rule>,
 	write_rules: Vec<Rule>,
+	settings:    SandboxSettings,
 	policy:      FilePolicy,
 	requests:    Vec<PathBuf>,
 }
@@ -717,6 +723,7 @@ impl World {
 		Self {
 			read_rules: rules(read_paths),
 			write_rules: rules(write_paths),
+			settings,
 			policy,
 			requests,
 			base_id,
@@ -953,12 +960,26 @@ fn check_requests(
 	check(name, &case(), |case| {
 		let world = World::build(&case);
 		for request in &world.requests {
-			if let Some(judgement) = world.judge(request, &volume) {
-				property(&world, request, &judgement)?;
+			// A builtin that changes an entry asks once more without the slashes.
+			let trimmed = trimmed(request);
+			for request in iter::once(request).chain((trimmed != *request).then_some(&trimmed)) {
+				if let Some(judgement) = world.judge(request, &volume) {
+					property(&world, request, &judgement)?;
+				}
 			}
 		}
 		Ok(())
 	});
+}
+
+/// `path` without the slashes at its end.
+fn trimmed(path: &Path) -> PathBuf {
+	let bytes = path.as_os_str().as_bytes();
+	let end = bytes
+		.iter()
+		.rposition(|byte| *byte != b'/')
+		.map_or(0, |at| at + 1);
+	PathBuf::from(OsStr::from_bytes(&bytes[..end]))
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1089,68 @@ fn a_path_and_its_stored_spelling_get_one_answer() {
 	});
 }
 
+/// The approval of a refused link admits what its prompt names and nothing
+/// else: each entry that only the rerun may change is one of those.
+#[test]
+fn an_approved_link_admits_only_the_entries_it_names() {
+	check_requests("an_approved_link_admits_only_the_entries_it_names", |world, request, _| {
+		let Err(denied) = world.policy.check_write(request) else {
+			return Ok(());
+		};
+		let Ok(scope) = world
+			.policy
+			.approval(&denied.path, ApprovedPathAccess::Write)
+		else {
+			return Ok(());
+		};
+		if scope.link.is_none() {
+			return Ok(());
+		}
+		let rerun = policy_parts_with_approved_scope(
+			&world.settings,
+			&world.base.join(WORK),
+			WriteMode::Scoped,
+			NetworkMode::Disabled,
+			None,
+			None,
+			Some(&scope),
+		)
+		.expect("policy of the rerun")
+		.file_policy;
+		let label = scope.label();
+		prop_assert!(
+			rerun.check_write(&denied.path).is_ok(),
+			"{label} is of no use\n{}",
+			world.describe(request)
+		);
+		let mut others = world.requests.clone();
+		for entry in scope.entries() {
+			prop_assert!(label.contains(&entry.display().to_string()), "{label} hides {entry:?}");
+			others.push(entry.join("below"));
+			others.push(entry.with_file_name("beside"));
+		}
+		for other in &others {
+			if world.policy.check_write(other).is_ok() || rerun.check_write(other).is_err() {
+				continue;
+			}
+			// The policy collapses `missing/..`, where the kernel finds nothing.
+			let Ok(Walk { path: end, .. }) = walk(other) else {
+				continue;
+			};
+			let link = named_link(other).map(|(_, link)| link);
+			for changed in iter::once(end).chain(link) {
+				prop_assert!(
+					scope.entries().any(|entry| entry == changed)
+						|| world.policy.write_admitted_at(&changed),
+					"{label} admits {changed:?} by {other:?}\n{}",
+					world.describe(request)
+				);
+			}
+		}
+		Ok(())
+	});
+}
+
 // ---------------------------------------------------------------------------
 // The tests of the tests
 
@@ -1088,7 +1171,12 @@ fn the_oracle_agrees_with_the_kernel() {
 				Ok(walk) if slash && !walk.path.is_dir() => {},
 				Ok(walk) if walk.end.exists() => {
 					let found = found.ok().map(|entry| (entry.dev(), entry.ino()));
-					let expected = walk.end.ids.last().copied().flatten();
+					// The root has no name, so the walk holds no identity of it.
+					let expected = walk
+						.end
+						.ids
+						.last()
+						.map_or_else(|| id(Path::new("/")), |id| *id);
 					prop_assert_eq!(found, expected, "{}", world.describe(request));
 				},
 				Ok(walk) => {
@@ -1111,6 +1199,30 @@ fn the_oracle_agrees_with_the_kernel() {
 						prop_assert!(created.is_err(), "created\n{}", world.describe(request));
 					}
 				},
+			}
+		}
+		// Last, because this changes the tree: with a slash or `/.` after its name
+		// a link stays, whatever is done.
+		for request in &world.requests {
+			let Some((_, link)) = named_link(&trimmed(request)) else {
+				continue;
+			};
+			let target = fs::read_link(&link).expect("a link has a target");
+			for end in ["/", "/."] {
+				let mut behind = link.clone().into_os_string();
+				behind.push(end);
+				let behind = PathBuf::from(behind);
+				let spare = world.base.join("spare");
+				fs::write(&spare, "").expect("spare file");
+				let _refused = fs::remove_file(&behind);
+				let _refused = fs::rename(&spare, &behind);
+				let _refused = fs::hard_link(&spare, &behind);
+				let _refused = symlink(&spare, &behind);
+				prop_assert!(
+					fs::read_link(&link).is_ok_and(|now| now == target),
+					"{behind:?} changed the link\n{}",
+					world.describe(request)
+				);
 			}
 		}
 		Ok(())

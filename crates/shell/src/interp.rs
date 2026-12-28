@@ -798,7 +798,7 @@ async fn try_spawn_pipeline_as_job<SE: extensions::ShellExtensions>(
 	let mut tasks = VecDeque::new();
 
 	for spawn_result in spawn_results {
-		if let ExecutionWaitResult::Stopped(child) = spawn_result.poll().await? {
+		if let ExecutionWaitResult::Stopped(child) = spawn_result.poll(params.cancel_token()).await? {
 			tasks.push_back(jobs::JobTask::External(child));
 		}
 	}
@@ -1086,16 +1086,27 @@ async fn wait_for_pipeline_processes_and_update_status(
 	let mut result = ExecutionResult::success();
 	let mut stopped_children = vec![];
 	let mut last_failure_exit_code: Option<ExecutionExitCode> = None;
+	let mut first_error = None;
 
 	// Clear our the pipeline status so we can start filling it out.
 	shell.last_pipeline_statuses_mut().clear();
 
 	while let Some(child) = process_spawn_results.pop_front() {
 		ensure_not_cancelled(params)?;
-		let wait_result = if !stopped_children.is_empty() {
-			child.poll().await?
+		let waited = if !stopped_children.is_empty() {
+			child.poll(params.cancel_token()).await
 		} else {
-			child.wait_with_cancel(params.cancel_token()).await?
+			child.wait_with_cancel(params.cancel_token()).await
+		};
+		let wait_result = match waited {
+			Ok(wait_result) => wait_result,
+			Err(error) if matches!(error.kind(), error::ErrorKind::Interrupted) => return Err(error),
+			// An error that ends the command does so once every stage has ended.
+			Err(error) => {
+				let exit_code = ExecutionExitCode::from(&error);
+				first_error.get_or_insert(error);
+				ExecutionWaitResult::Completed(exit_code.into())
+			},
 		};
 
 		match wait_result {
@@ -1149,7 +1160,7 @@ async fn wait_for_pipeline_processes_and_update_status(
 		writeln!(params.stderr(shell), "\r{formatted}")?;
 	}
 
-	Ok(result)
+	first_error.map_or(Ok(result), Err)
 }
 
 impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
