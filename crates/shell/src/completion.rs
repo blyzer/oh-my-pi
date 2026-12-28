@@ -10,7 +10,8 @@ use clap::ValueEnum;
 use strum::IntoEnumIterator;
 
 use crate::{
-	Shell, commands, env, error, escape, expansion, extensions, interfaces, jobs, namedoptions,
+	ExecutionParameters, Shell, commands, env, error, escape, expansion, extensions, interfaces,
+	jobs, namedoptions,
 	parser::unquote_str,
 	patterns,
 	sys::{self, users},
@@ -288,11 +289,15 @@ impl Spec {
 	/// # Arguments
 	///
 	/// * `shell` - The shell instance to use for completion generation.
+	/// * `params` - Execution parameters for what the specification runs and
+	///   reads. A script's `compgen` passes its own, so that its path policy and
+	///   spawn wrapper stay in force.
 	/// * `context` - The context in which completion is being generated.
 	#[expect(clippy::too_many_lines)]
 	pub async fn get_completions(
 		&self,
 		shell: &mut Shell<impl extensions::ShellExtensions>,
+		params: &ExecutionParameters,
 		context: &Context<'_>,
 	) -> Result<Answer, crate::error::Error> {
 		// Store the current options in the shell; this is needed since the compopt
@@ -301,15 +306,16 @@ impl Spec {
 		shell.completion_config_mut().current_completion_options = Some(self.options.clone());
 
 		// Generate completions based on any provided actions (and on words).
-		let mut candidates = self.generate_action_completions(shell, context).await?;
+		let mut candidates = self
+			.generate_action_completions(shell, params, context)
+			.await?;
 		if let Some(word_list) = &self.word_list {
-			let params = shell.default_exec_params();
 			// Per POSIX / bash docs, -W word list is subject to shell expansion
 			// and field splitting but NOT pathname expansion (globbing).
 			let options =
 				crate::expansion::ExpanderOptions { pathname_expand: false, ..Default::default() };
 			let words = crate::expansion::full_expand_and_split_word_with_options(
-				shell, &params, word_list, &options,
+				shell, params, word_list, &options,
 			)
 			.await?;
 			for word in words {
@@ -328,7 +334,7 @@ impl Spec {
 				.expand(
 					shell.working_dir(),
 					Some(&patterns::Pattern::accept_all_expand_filter),
-					None,
+					params.path_policy().map(AsRef::as_ref),
 					&patterns::FilenameExpansionOptions::default(),
 				)?
 				.into_paths();
@@ -339,7 +345,7 @@ impl Spec {
 		}
 		if let Some(function_name) = &self.function_name {
 			let call_result = self
-				.call_completion_function(shell, function_name.as_str(), context)
+				.call_completion_function(shell, params, function_name.as_str(), context)
 				.await?;
 
 			match call_result {
@@ -351,7 +357,7 @@ impl Spec {
 		}
 		if let Some(command) = &self.command {
 			let mut new_candidates = self
-				.call_completion_command(shell, command.as_str(), context)
+				.call_completion_command(shell, params, command.as_str(), context)
 				.await?;
 			candidates.append(&mut new_candidates);
 		}
@@ -410,8 +416,13 @@ impl Spec {
 
 		if options.plus_dirs || options.dir_names {
 			// Also add dir name completion.
-			let mut dir_candidates =
-				get_file_completions(shell, context.token_to_complete, /* must_be_dir */ true).await;
+			let mut dir_candidates = get_file_completions(
+				shell,
+				params,
+				context.token_to_complete,
+				true, /* must_be_dir */
+			)
+			.await;
 			candidates.append(&mut dir_candidates);
 		}
 
@@ -419,7 +430,7 @@ impl Spec {
 		// then generate those.
 		if candidates.is_empty() && options.bash_default {
 			let Answer::Candidates(mut fallback, fallback_options) =
-				get_completions_using_basic_lookup(shell, context).await
+				get_completions_using_basic_lookup(shell, params, context).await
 			else {
 				unreachable!("basic completion never restarts completion");
 			};
@@ -438,7 +449,7 @@ impl Spec {
 			let must_be_dir = options.dir_names;
 
 			let mut default_candidates =
-				get_file_completions(shell, context.token_to_complete, must_be_dir).await;
+				get_file_completions(shell, params, context.token_to_complete, must_be_dir).await;
 			candidates.append(&mut default_candidates);
 
 			if shell.completion_config().fallback_options.mark_directories {
@@ -458,6 +469,7 @@ impl Spec {
 	async fn generate_action_completions(
 		&self,
 		shell: &Shell<impl extensions::ShellExtensions>,
+		params: &ExecutionParameters,
 		context: &Context<'_>,
 	) -> Result<Vec<String>, error::Error> {
 		let mut candidates = Vec::new();
@@ -515,7 +527,7 @@ impl Spec {
 				},
 				CompleteAction::Directory => {
 					let mut file_completions =
-						get_file_completions(shell, context.token_to_complete, true).await;
+						get_file_completions(shell, params, context.token_to_complete, true).await;
 					candidates.append(&mut file_completions);
 				},
 				CompleteAction::Disabled => {
@@ -541,7 +553,7 @@ impl Spec {
 				},
 				CompleteAction::File => {
 					let mut file_completions =
-						get_file_completions(shell, context.token_to_complete, false).await;
+						get_file_completions(shell, params, context.token_to_complete, false).await;
 					candidates.append(&mut file_completions);
 				},
 				CompleteAction::Function => {
@@ -655,6 +667,7 @@ impl Spec {
 	async fn call_completion_command(
 		&self,
 		shell: &Shell<impl extensions::ShellExtensions>,
+		params: &ExecutionParameters,
 		command_name: &str,
 		context: &Context<'_>,
 	) -> Result<Vec<String>, error::Error> {
@@ -698,9 +711,8 @@ impl Spec {
 		}
 
 		// Run the command.
-		let params = shell.default_exec_params();
 		let output =
-			commands::invoke_command_in_subshell_and_get_output(&mut shell, &params, command_line)
+			commands::invoke_command_in_subshell_and_get_output(&mut shell, params, command_line)
 				.await?;
 
 		// Split results.
@@ -715,6 +727,7 @@ impl Spec {
 	async fn call_completion_function(
 		&self,
 		shell: &mut Shell<impl extensions::ShellExtensions>,
+		params: &ExecutionParameters,
 		function_name: &str,
 		context: &Context<'_>,
 	) -> Result<Answer, error::Error> {
@@ -769,9 +782,8 @@ impl Spec {
 		// `release_trap_delivery_block()` always runs.
 		shell.acquire_trap_delivery_block();
 
-		let params = shell.default_exec_params();
 		let invoke_result = shell
-			.invoke_function(function_name, args.iter(), &params)
+			.invoke_function(function_name, args.iter(), params)
 			.await;
 
 		shell.release_trap_delivery_block();
@@ -1177,34 +1189,36 @@ impl Config {
 			}
 		}
 
-		// Try to generate completions.
+		// Try to generate completions. The host asks for these at its prompt, so
+		// no running command's parameters apply.
+		let params = shell.default_exec_params();
 		if let Some(spec) = found_spec {
 			spec
 				.to_owned()
-				.get_completions(shell, &context)
+				.get_completions(shell, &params, &context)
 				.await
 				.unwrap_or_else(|_err| Answer::Candidates(Vec::new(), ProcessingOptions::default()))
 		} else {
 			// If we didn't find a spec, then fall back to basic completion.
-			get_completions_using_basic_lookup(shell, &context).await
+			get_completions_using_basic_lookup(shell, &params, &context).await
 		}
 	}
 }
 
 async fn get_file_completions(
 	shell: &Shell<impl extensions::ShellExtensions>,
+	params: &ExecutionParameters,
 	token_to_complete: &str,
 	must_be_dir: bool,
 ) -> Vec<String> {
 	// Basic-expand the token-to-be-completed; it won't have been expanded to this
 	// point.
 	let mut throwaway_shell = shell.clone();
-	let params = throwaway_shell.default_exec_params();
 	let options =
 		expansion::ExpanderOptions { execute_command_substitutions: false, ..Default::default() };
 	let expanded_token = expansion::basic_expand_word_with_options(
 		&mut throwaway_shell,
-		&params,
+		params,
 		&unquote_str(token_to_complete),
 		&options,
 	)
@@ -1228,7 +1242,7 @@ async fn get_file_completions(
 		.expand(
 			shell.working_dir(),
 			Some(&path_filter),
-			None,
+			params.path_policy().map(AsRef::as_ref),
 			&patterns::FilenameExpansionOptions::default(),
 		)
 		.unwrap_or_default()
@@ -1407,6 +1421,7 @@ fn add_command_completions(
 
 async fn get_completions_using_basic_lookup(
 	shell: &Shell<impl extensions::ShellExtensions>,
+	params: &ExecutionParameters,
 	context: &Context<'_>,
 ) -> Answer {
 	let token = context.token_to_complete;
@@ -1417,7 +1432,7 @@ async fn get_completions_using_basic_lookup(
 	}
 
 	// File completions
-	let mut candidates = get_file_completions(shell, token, false).await;
+	let mut candidates = get_file_completions(shell, params, token, false).await;
 
 	// If this appears to be the command token (and if there's *some* prefix without
 	// a path separator) then also consider whether we should search the path for

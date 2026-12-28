@@ -537,7 +537,7 @@ impl builtins::Command for CompGenCommand {
 		};
 
 		let result = spec
-			.get_completions(context.shell, &completion_context)
+			.get_completions(context.shell, &context.params, &completion_context)
 			.await?;
 
 		match result {

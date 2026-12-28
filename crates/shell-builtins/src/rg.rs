@@ -1352,7 +1352,9 @@ fn process_file<M: Matcher, W: Write>(
 	let result = host.open_read(path).and_then(|file| match decompressor {
 		Some(decompressor) => {
 			let mut command = host.command(decompressor.get_program());
-			command.args(decompressor.get_args()).stdin(file);
+			command
+				.args(decompressor.get_args())
+				.stdin(host.child_input(file)?);
 			match CommandReaderBuilder::new().build(&mut command) {
 				Ok(reader) => process_reader(matcher, searcher, reader, display, opts, stats, out),
 				Err(_) => host

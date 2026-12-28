@@ -578,6 +578,8 @@ async fn run_process(
 	command.stdout(output_stdio(options.stdout));
 	command.stderr(output_stdio(options.stderr));
 	command.process_group(0);
+	// Last: `runsc` is passed no descriptor beyond standard I/O.
+	omp_core::fd_seal::seal_undeclared(command.as_std_mut(), Vec::new());
 	let child = command
 		.spawn()
 		.map_err(|source| SandboxError::Launch { backend: Backend::Gvisor, source })?;

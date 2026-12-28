@@ -1,13 +1,15 @@
 use std::{
 	fs::File,
-	io::{self, Write},
-	path::{Path, PathBuf},
-	sync::Arc,
+	io::{Read, Write},
+	path::PathBuf,
 };
 
 use clap::Parser;
 
-use crate::{ExecutionExitCode, ExecutionResult, PathPolicy, builtins, history, sys::fs};
+use crate::{
+	ExecutionExitCode, ExecutionResult, PathAccess, PathDenied, builtins, history,
+	openfiles::OpenFile,
+};
 
 /// Query or manipulate the shell's command history.
 #[derive(Parser)]
@@ -54,10 +56,9 @@ pub(crate) struct HistoryCommand {
 }
 
 struct HistoryConfig {
-	default_history_file_path: Option<PathBuf>,
+	/// The history file the options name, open for what they ask.
+	file:        Option<OpenFile>,
 	time_format: Option<String>,
-	cwd: PathBuf,
-	path_policy: Option<Arc<dyn PathPolicy>>,
 }
 
 impl builtins::Command for HistoryCommand {
@@ -67,12 +68,17 @@ impl builtins::Command for HistoryCommand {
 		&self,
 		context: crate::ExecutionContext<'_, SE>,
 	) -> Result<ExecutionResult, Self::Error> {
+		let Some(history) = context.shell.history_mut() else {
+			return Err(crate::ErrorKind::HistoryNotEnabled.into());
+		};
+		if self.clear_history {
+			history.clear()?;
+		}
+
 		// Retrieve the shell's history config while we still can.
 		let config = HistoryConfig {
-			default_history_file_path: context.shell.history_file_path(),
+			file:        self.open_history_file(&context)?,
 			time_format: context.shell.history_time_format(),
-			cwd: context.shell.working_dir().to_path_buf(),
-			path_policy: context.params.path_policy().cloned(),
 		};
 
 		let stdout = context.stdout();
@@ -87,6 +93,53 @@ impl builtins::Command for HistoryCommand {
 }
 
 impl HistoryCommand {
+	/// Opens the history file that `-a`, `-n`, `-r` or `-w` works on, as a
+	/// redirection would: relative to the shell's working directory and through
+	/// its path policy. `None` when no option needs a file or none is named.
+	fn open_history_file(
+		&self,
+		context: &crate::ExecutionContext<'_, impl crate::ShellExtensions>,
+	) -> Result<Option<OpenFile>, crate::Error> {
+		// `-d` takes effect alone.
+		if self.delete_offset.is_some() {
+			return Ok(None);
+		}
+
+		let mut options = File::options();
+		let (operand, access) = if let Some(operand) = &self.append_session_to_file {
+			options.append(true).create(true);
+			(operand, PathAccess::Append)
+		} else if let Some(operand) = self
+			.append_rest_of_file_to_session
+			.as_ref()
+			.or(self.append_file_to_session.as_ref())
+		{
+			options.read(true);
+			(operand, PathAccess::Read)
+		} else if let Some(operand) = &self.write_session_to_file {
+			options.write(true).truncate(true).create(true);
+			(operand, PathAccess::Truncate)
+		} else {
+			return Ok(None);
+		};
+
+		let Some(path) =
+			get_effective_history_file_path(context.shell.history_file_path(), operand.as_ref())
+		else {
+			return Ok(None);
+		};
+		match context
+			.shell
+			.open_file(&options, path, &context.params, access)
+		{
+			Ok(file) => Ok(Some(file)),
+			Err(error) => Err(match PathDenied::from_open(&error) {
+				Some(denied) => denied.into(),
+				None => error.into(),
+			}),
+		}
+	}
+
 	#[expect(clippy::cast_possible_wrap)]
 	#[expect(clippy::cast_possible_truncation)]
 	#[expect(clippy::cast_sign_loss)]
@@ -97,10 +150,6 @@ impl HistoryCommand {
 		stdout: impl Write,
 		mut stderr: impl Write,
 	) -> Result<ExecutionResult, crate::Error> {
-		if self.clear_history {
-			history.clear()?;
-		}
-
 		if let Some(offset) = self.delete_offset {
 			if offset == 0 {
 				writeln!(stderr, "cannot delete history item at offset 0")?;
@@ -128,15 +177,10 @@ impl HistoryCommand {
 			return Ok(ExecutionResult::success());
 		}
 
-		if let Some(append_option) = &self.append_session_to_file {
-			if let Some(file_path) = get_effective_history_file_path(
-				config.default_history_file_path,
-				append_option.as_ref(),
-			) {
-				ensure_history_writable(&config.cwd, config.path_policy.as_ref(), &file_path)?;
-				history.flush(
-					file_path,
-					true,                         /* append? */
+		if self.append_session_to_file.is_some() {
+			if let Some(file) = config.file {
+				history.write_to(
+					file,
 					true,                         /* unsaved items only */
 					config.time_format.is_some(), /* write timestamps? */
 				)?;
@@ -145,34 +189,26 @@ impl HistoryCommand {
 			return Ok(ExecutionResult::success());
 		}
 
-		if let Some(read_option) = &self.append_rest_of_file_to_session {
-			if let Some(file_path) =
-				get_effective_history_file_path(config.default_history_file_path, read_option.as_ref())
-			{
-				append_history_file_to_session(history, file_path, HistoryReadMode::Unread)?;
+		if self.append_rest_of_file_to_session.is_some() {
+			if let Some(file) = config.file {
+				append_history_file_to_session(history, file, HistoryReadMode::Unread)?;
 			}
 
 			return Ok(ExecutionResult::success());
 		}
 
-		if let Some(read_option) = &self.append_file_to_session {
-			if let Some(file_path) =
-				get_effective_history_file_path(config.default_history_file_path, read_option.as_ref())
-			{
-				append_history_file_to_session(history, file_path, HistoryReadMode::All)?;
+		if self.append_file_to_session.is_some() {
+			if let Some(file) = config.file {
+				append_history_file_to_session(history, file, HistoryReadMode::All)?;
 			}
 
 			return Ok(ExecutionResult::success());
 		}
 
-		if let Some(write_option) = &self.write_session_to_file {
-			if let Some(file_path) =
-				get_effective_history_file_path(config.default_history_file_path, write_option.as_ref())
-			{
-				ensure_history_writable(&config.cwd, config.path_policy.as_ref(), &file_path)?;
-				history.flush(
-					file_path,
-					false,                        /* append? */
+		if self.write_session_to_file.is_some() {
+			if let Some(file) = config.file {
+				history.write_to(
+					file,
 					false,                        /* unsaved items only? */
 					config.time_format.is_some(), /* write timestamps? */
 				)?;
@@ -200,23 +236,6 @@ impl HistoryCommand {
 
 		Ok(ExecutionResult::success())
 	}
-}
-
-fn ensure_history_writable(
-	cwd: &Path,
-	path_policy: Option<&Arc<dyn PathPolicy>>,
-	path: &Path,
-) -> Result<(), crate::Error> {
-	let normalized = fs::normalize_shell_path(path);
-	let path = if normalized.is_absolute() {
-		normalized.into_owned()
-	} else {
-		cwd.join(normalized)
-	};
-	if let Some(policy) = path_policy {
-		policy.check_write(&path).map_err(io::Error::other)?;
-	}
-	Ok(())
 }
 
 fn expand_history_args(
@@ -466,10 +485,9 @@ enum HistoryReadMode {
 
 fn append_history_file_to_session(
 	history: &mut history::History,
-	file_path: PathBuf,
+	file: impl Read,
 	mode: HistoryReadMode,
 ) -> Result<(), crate::Error> {
-	let file = File::open(file_path)?;
 	let imported_history = history::History::import(file)?;
 	let already_read_count = match mode {
 		HistoryReadMode::All => 0,
@@ -523,7 +541,11 @@ mod tests {
 		let mut history = history::History::default();
 		history.add(history::Item::new("local"))?;
 
-		append_history_file_to_session(&mut history, file_path.clone(), HistoryReadMode::All)?;
+		append_history_file_to_session(
+			&mut history,
+			fs::File::open(&file_path)?,
+			HistoryReadMode::All,
+		)?;
 
 		assert_eq!(history.count(), 3);
 		assert_eq!(history.get(0).map(|item| item.command_line.as_str()), Some("local"));
@@ -544,7 +566,7 @@ mod tests {
 		let updated_file_path = write_temp_history("history-n-updated", "one\ntwo\nthree\n")?;
 		append_history_file_to_session(
 			&mut history,
-			updated_file_path.clone(),
+			fs::File::open(&updated_file_path)?,
 			HistoryReadMode::Unread,
 		)?;
 

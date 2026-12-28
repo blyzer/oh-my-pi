@@ -6,11 +6,14 @@ use std::{
 	fs::{self, File},
 	io::{self, Read as _, Write},
 	os::fd::{AsRawFd as _, FromRawFd as _},
-	path::PathBuf,
 	time::Duration,
 };
-use std::{ffi::OsString, path::Path};
+use std::{
+	ffi::OsString,
+	path::{Path, PathBuf},
+};
 
+use strum::{EnumString, IntoStaticStr};
 #[cfg(target_os = "linux")]
 use tempfile::{Builder, NamedTempFile};
 #[cfg(target_os = "linux")]
@@ -33,15 +36,18 @@ use crate::{
 ///
 /// Embedding binaries using [`crate::CommandWrapper`] must dispatch this
 /// argument to [`run_child_entry`] before launching untrusted work. Its
-/// stable argv contract is `HIDDEN_CHILD_ARG BPF_PATH [--landlock POLICY_PATH]
-/// [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`.
+/// stable argv contract is `HIDDEN_CHILD_ARG FILTER_MODE [--landlock
+/// POLICY_PATH] [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`.
+///
+/// `FILTER_MODE` is one of a closed set of names. The helper compiles the
+/// seccomp filter it stands for in its own memory, so no other process can
+/// alter the filter, and refuses to launch on an unknown or missing name.
 pub const HIDDEN_CHILD_ARG: &str = "--omp-sandbox-child";
 
 /// Second argument that asks the helper to raise loopback in its namespace and
 /// exit: the scoped relay's own step, run alone so the parent can probe it.
 pub const LOOPBACK_PROBE_ARG: &str = "--loopback-probe";
 
-pub const BPF_PLACEHOLDER: &str = "@omp-sandbox-bpf@";
 pub const POLICY_PLACEHOLDER: &str = "@omp-sandbox-landlock-policy@";
 #[cfg(target_os = "linux")]
 const POLICY_MAGIC: &[u8; 8] = b"OMPLL\0\0\x01";
@@ -99,15 +105,11 @@ pub fn compile(
 		}
 	}
 
-	let helper = std::env::current_exe().map_err(|source| SandboxError::BackendIo {
-		backend: Backend::Landlock,
-		operation: SandboxOperation::Compile,
-		source,
-	})?;
+	let helper = existing_helper(Backend::Landlock, current_image(Backend::Landlock)?)?;
 	let argv = std::iter::once(helper.into_os_string())
 		.chain([
 			OsString::from(HIDDEN_CHILD_ARG),
-			OsString::from(BPF_PLACEHOLDER),
+			FilterMode::for_spec(spec).argument(),
 			OsString::from("--landlock"),
 			OsString::from(POLICY_PLACEHOLDER),
 			OsString::from("--"),
@@ -155,6 +157,27 @@ pub fn compile(
 	Ok(plan)
 }
 
+/// Returns the path of the running omp image, which launchers start as the
+/// helper.
+pub fn current_image(backend: Backend) -> Result<PathBuf, SandboxError> {
+	std::env::current_exe().map_err(|source| SandboxError::BackendIo {
+		backend,
+		operation: SandboxOperation::Compile,
+		source,
+	})
+}
+
+/// Refuses a helper image that is gone, as after an upgrade that replaced the
+/// binary of a running process.
+pub fn existing_helper(backend: Backend, image: PathBuf) -> Result<PathBuf, SandboxError> {
+	if image.is_file() {
+		Ok(image)
+	} else {
+		Err(SandboxError::HelperMissing { backend, path: image })
+	}
+}
+
+/// Writes the Landlock policy that the helper applies before the filter.
 pub fn prepare(spec: &SandboxSpec, prepared: &mut PreparedSandbox) -> Result<(), SandboxError> {
 	#[cfg(not(target_os = "linux"))]
 	{
@@ -164,42 +187,25 @@ pub fn prepare(spec: &SandboxSpec, prepared: &mut PreparedSandbox) -> Result<(),
 	#[cfg(target_os = "linux")]
 	{
 		let backend = prepared.backend;
-		let mode = FilterMode::for_spec(spec);
-		let program = compile_filter(mode)?;
-		let mut bpf = secure_temp_file("omp-sandbox-bpf-")?;
-		write_program(bpf.as_file_mut(), &program).map_err(|source| SandboxError::Artifact {
-			operation: SandboxOperation::Prepare,
-			path: bpf.path().to_path_buf(),
-			source,
-		})?;
-		replace_placeholder(&mut prepared.args, backend, BPF_PLACEHOLDER, bpf.path())?;
-		prepared.push_resource(PreparedResource::File(Some(bpf)));
-
-		if prepared
+		let program = prepared
 			.args
-			.iter()
-			.any(|arg| arg == OsStr::new(POLICY_PLACEHOLDER))
-		{
-			let program = prepared
-				.args
-				.windows(2)
-				.find(|pair| pair[0] == OsStr::new("--"))
-				.map(|pair| PathBuf::from(&pair[1]))
-				.ok_or(SandboxError::MissingPlanPlaceholder {
-					backend,
-					placeholder: COMMAND_WRAPPER_PLACEHOLDER,
-				})?;
-			let mut policy = secure_temp_file("omp-sandbox-landlock-")?;
-			write_policy(policy.as_file_mut(), spec, &program).map_err(|source| {
-				SandboxError::Artifact {
-					operation: SandboxOperation::Prepare,
-					path: policy.path().to_path_buf(),
-					source,
-				}
+			.windows(2)
+			.find(|pair| pair[0] == OsStr::new("--"))
+			.map(|pair| PathBuf::from(&pair[1]))
+			.ok_or(SandboxError::MissingPlanPlaceholder {
+				backend,
+				placeholder: COMMAND_WRAPPER_PLACEHOLDER,
 			})?;
-			replace_placeholder(&mut prepared.args, backend, POLICY_PLACEHOLDER, policy.path())?;
-			prepared.push_resource(PreparedResource::File(Some(policy)));
-		}
+		let mut policy = secure_temp_file("omp-sandbox-landlock-")?;
+		write_policy(policy.as_file_mut(), spec, &program).map_err(|source| {
+			SandboxError::Artifact {
+				operation: SandboxOperation::Prepare,
+				path: policy.path().to_path_buf(),
+				source,
+			}
+		})?;
+		replace_placeholder(&mut prepared.args, backend, POLICY_PLACEHOLDER, policy.path())?;
+		prepared.push_resource(PreparedResource::File(Some(policy)));
 		Ok(())
 	}
 }
@@ -345,8 +351,9 @@ pub fn probe() -> BackendStatus {
 /// Applies the hidden-child policy and replaces the helper process image.
 ///
 /// The caller must dispatch this before launching untrusted work. The helper
-/// reads an owned BPF artifact, optionally applies an owned Landlock manifest,
-/// and then `execve(2)`s the command following the required `--` separator.
+/// compiles the seccomp filter its mode argument names, optionally applies an
+/// owned Landlock manifest, installs the filter, and then `execve(2)`s the
+/// command following the required `--` separator.
 pub fn run_child_entry() -> Result<(), SandboxError> {
 	#[cfg(not(target_os = "linux"))]
 	{
@@ -358,19 +365,37 @@ pub fn run_child_entry() -> Result<(), SandboxError> {
 	}
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-enum FilterMode {
+/// Seccomp filters the helper can install, by the name it takes in its argv.
+///
+/// Every mode denies `ptrace`, `process_vm_*`, `io_uring`, and
+/// `pidfd_send_signal`. Every mode except [`Self::EnabledPidNamespace`] denies
+/// the `kill` family too.
+#[derive(Clone, Copy, Debug, Eq, EnumString, IntoStaticStr, PartialEq)]
+pub enum FilterMode {
+	/// No network; Unix socketpairs only.
+	#[strum(serialize = "disabled-strict")]
 	DisabledStrict,
+	/// No network; Unix sockets may connect.
+	#[strum(serialize = "disabled-unix")]
 	DisabledUnix,
+	/// Open network, with host processes visible to the command.
+	#[strum(serialize = "enabled")]
 	Enabled,
+	/// Open network inside a private process namespace, which already keeps
+	/// signals away from host processes.
+	#[strum(serialize = "enabled-pid-namespace")]
+	EnabledPidNamespace,
+	/// Outbound network; Unix sockets may connect.
+	#[strum(serialize = "outbound")]
 	Outbound,
+	/// Outbound network; Unix socketpairs only.
+	#[strum(serialize = "outbound-unix-restricted")]
 	OutboundUnixRestricted,
 }
 
-#[cfg(target_os = "linux")]
 impl FilterMode {
-	fn for_spec(spec: &SandboxSpec) -> Self {
+	/// Selects the filter for a backend without a process namespace.
+	pub fn for_spec(spec: &SandboxSpec) -> Self {
 		match (spec.network, spec.unix_sockets.is_empty()) {
 			(NetworkMode::Disabled, true) => Self::DisabledStrict,
 			(NetworkMode::Disabled, false) => Self::DisabledUnix,
@@ -378,6 +403,30 @@ impl FilterMode {
 			(NetworkMode::Outbound, true) => Self::OutboundUnixRestricted,
 			(NetworkMode::Outbound, false) => Self::Outbound,
 		}
+	}
+
+	/// Selects the filter for a backend with a private process namespace. An
+	/// open network keeps `timeout`, `kill`, and job control working there.
+	pub fn for_namespaced_spec(spec: &SandboxSpec) -> Self {
+		match Self::for_spec(spec) {
+			Self::Enabled => Self::EnabledPidNamespace,
+			mode => mode,
+		}
+	}
+
+	/// Returns the helper argument that names this mode.
+	pub fn argument(self) -> OsString {
+		OsString::from(<&'static str>::from(self))
+	}
+
+	/// Reads the helper argument, refusing an unknown or missing name.
+	#[cfg(target_os = "linux")]
+	fn from_argument(argument: Option<OsString>) -> Result<Self, SandboxError> {
+		argument
+			.as_deref()
+			.and_then(OsStr::to_str)
+			.and_then(|name| name.parse().ok())
+			.ok_or(SandboxError::InvalidSandboxChildArguments)
 	}
 }
 
@@ -427,15 +476,22 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 		libc::SYS_io_uring_setup,
 		libc::SYS_io_uring_enter,
 		libc::SYS_io_uring_register,
-		libc::SYS_kill,
-		libc::SYS_tkill,
-		libc::SYS_tgkill,
-		libc::SYS_rt_sigqueueinfo,
-		libc::SYS_rt_tgsigqueueinfo,
+		// Names its target by descriptor, so no process namespace confines it.
+		libc::SYS_pidfd_send_signal,
 	] {
 		deny(&mut rules, syscall);
 	}
-	deny(&mut rules, libc::SYS_pidfd_send_signal);
+	if mode != FilterMode::EnabledPidNamespace {
+		for syscall in [
+			libc::SYS_kill,
+			libc::SYS_tkill,
+			libc::SYS_tgkill,
+			libc::SYS_rt_sigqueueinfo,
+			libc::SYS_rt_tgsigqueueinfo,
+		] {
+			deny(&mut rules, syscall);
+		}
+	}
 	match mode {
 		FilterMode::DisabledStrict => {
 			let unix_only = SeccompRule::new(vec![
@@ -518,7 +574,7 @@ fn compile_filter(mode: FilterMode) -> Result<seccompiler::BpfProgram, SandboxEr
 				deny(&mut rules, syscall);
 			}
 		},
-		FilterMode::Enabled => {},
+		FilterMode::Enabled | FilterMode::EnabledPidNamespace => {},
 	}
 	let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(seccompiler::Error::from)?;
 	let filter = SeccompFilter::new(
@@ -633,41 +689,6 @@ fn compile_relay_filter() -> Result<seccompiler::BpfProgram, SandboxError> {
 		.map_err(Into::into)
 }
 
-#[cfg(target_os = "linux")]
-fn write_program(writer: &mut impl Write, program: &seccompiler::BpfProgram) -> io::Result<()> {
-	for instruction in program {
-		writer.write_all(&instruction.code.to_le_bytes())?;
-		writer.write_all(&[instruction.jt, instruction.jf])?;
-		writer.write_all(&instruction.k.to_le_bytes())?;
-	}
-	Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn read_program(path: &Path) -> Result<seccompiler::BpfProgram, SandboxError> {
-	let bytes = fs::read(path).map_err(|source| SandboxError::Artifact {
-		operation: SandboxOperation::Launch,
-		path: path.to_path_buf(),
-		source,
-	})?;
-	if bytes.is_empty() || bytes.len() % 8 != 0 {
-		return Err(SandboxError::Artifact {
-			operation: SandboxOperation::Launch,
-			path:      path.to_path_buf(),
-			source:    io::Error::new(io::ErrorKind::InvalidData, "invalid seccomp BPF artifact"),
-		});
-	}
-	Ok(bytes
-		.chunks_exact(8)
-		.map(|chunk| seccompiler::sock_filter {
-			code: u16::from_le_bytes([chunk[0], chunk[1]]),
-			jt:   chunk[2],
-			jf:   chunk[3],
-			k:    u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-		})
-		.collect())
-}
-
 /// Raises loopback in this namespace and exits: the scoped relay's own step.
 #[cfg(target_os = "linux")]
 fn loopback_probe_child() -> ! {
@@ -694,10 +715,7 @@ fn run_child_entry_linux() -> Result<(), SandboxError> {
 	}
 
 	let mut args = std::env::args_os().skip(2);
-	let bpf_path = args
-		.next()
-		.ok_or(SandboxError::InvalidSandboxChildArguments)?;
-	let program = read_program(Path::new(&bpf_path))?;
+	let program = compile_filter(FilterMode::from_argument(args.next())?)?;
 	let next = args
 		.next()
 		.ok_or(SandboxError::InvalidSandboxChildArguments)?;
@@ -1103,30 +1121,104 @@ mod tests {
 
 	use super::{
 		FilterMode, RelayChildFailure, RelayStage, at, compile_filter, compile_relay_filter,
-		configure_relay_process, read_program, relay_launch_error, relay_ready_pipe,
-		wait_for_relay_ready, write_program,
+		configure_relay_process, relay_launch_error, relay_ready_pipe, wait_for_relay_ready,
 	};
 	use crate::{Backend, ErrorChain, NetworkMode, SandboxError, SandboxOperation, SandboxSpec};
 
+	const MODES: [FilterMode; 6] = [
+		FilterMode::DisabledStrict,
+		FilterMode::DisabledUnix,
+		FilterMode::Enabled,
+		FilterMode::EnabledPidNamespace,
+		FilterMode::Outbound,
+		FilterMode::OutboundUnixRestricted,
+	];
+
+	/// Whether `program` compares the system call number with `syscall`. The
+	/// opcode is `BPF_JMP | BPF_JEQ | BPF_K`, so a jump offset of the same value
+	/// does not count.
+	fn guards(program: &seccompiler::BpfProgram, syscall: i64) -> bool {
+		program
+			.iter()
+			.any(|instruction| instruction.code == 0x15 && instruction.k == syscall as u32)
+	}
+
 	#[test]
-	fn strict_filter_serializes_as_a_larger_deny_program() {
+	fn strict_filter_is_a_larger_deny_program() {
 		let strict = compile_filter(FilterMode::DisabledStrict).expect("strict filter");
 		let enabled = compile_filter(FilterMode::Enabled).expect("baseline filter");
 		assert!(strict.len() > enabled.len());
+	}
 
-		let mut file = tempfile::NamedTempFile::new().expect("BPF artifact");
-		write_program(file.as_file_mut(), &strict).expect("serialize BPF");
-		let decoded = read_program(file.path()).expect("deserialize BPF");
-		assert_eq!(decoded.len(), strict.len());
-		assert!(
-			decoded
-				.iter()
-				.zip(strict.iter())
-				.all(|(left, right)| left.code == right.code
-					&& left.jt == right.jt
-					&& left.jf == right.jf
-					&& left.k == right.k)
-		);
+	#[test]
+	fn filter_mode_arguments_are_a_closed_set() {
+		for mode in MODES {
+			let parsed = FilterMode::from_argument(Some(mode.argument())).expect("known mode");
+			assert_eq!(parsed, mode);
+		}
+		for refused in [
+			None,
+			Some(""),
+			Some("--"),
+			Some("Enabled"),
+			Some("enabled "),
+			Some("/tmp/omp-sandbox-bpf-x"),
+		] {
+			assert!(
+				matches!(
+					FilterMode::from_argument(refused.map(Into::into)),
+					Err(SandboxError::InvalidSandboxChildArguments)
+				),
+				"{refused:?} must be refused"
+			);
+		}
+	}
+
+	#[test]
+	fn every_filter_denies_tracing_memory_access_io_uring_and_pidfd_signals() {
+		for mode in MODES {
+			let filter = compile_filter(mode).expect("filter");
+			for syscall in [
+				libc::SYS_ptrace,
+				libc::SYS_process_vm_readv,
+				libc::SYS_process_vm_writev,
+				libc::SYS_io_uring_setup,
+				libc::SYS_io_uring_enter,
+				libc::SYS_io_uring_register,
+				libc::SYS_pidfd_send_signal,
+			] {
+				assert!(guards(&filter, syscall), "{mode:?} must guard syscall {syscall}");
+			}
+		}
+	}
+
+	#[test]
+	fn only_an_open_network_in_a_process_namespace_permits_the_kill_family() {
+		for mode in MODES {
+			let filter = compile_filter(mode).expect("filter");
+			for syscall in [
+				libc::SYS_kill,
+				libc::SYS_tkill,
+				libc::SYS_tgkill,
+				libc::SYS_rt_sigqueueinfo,
+				libc::SYS_rt_tgsigqueueinfo,
+			] {
+				assert_eq!(
+					guards(&filter, syscall),
+					mode != FilterMode::EnabledPidNamespace,
+					"{mode:?}, syscall {syscall}"
+				);
+			}
+		}
+
+		let mut spec = SandboxSpec::new("/bin/true");
+		spec.set_network(NetworkMode::Enabled);
+		assert_eq!(FilterMode::for_spec(&spec), FilterMode::Enabled);
+		assert_eq!(FilterMode::for_namespaced_spec(&spec), FilterMode::EnabledPidNamespace);
+		for network in [NetworkMode::Disabled, NetworkMode::Outbound] {
+			spec.set_network(network);
+			assert_eq!(FilterMode::for_namespaced_spec(&spec), FilterMode::for_spec(&spec));
+		}
 	}
 
 	#[test]

@@ -55,6 +55,21 @@ pub enum NetworkMode {
 	#[serde(rename = "disable")]
 	Disabled,
 	/// Permit network access inherited from the host.
+	///
+	/// An open network does not open the process boundary. Bubblewrap and
+	/// Landlock still install their seccomp filter, which refuses these calls
+	/// with `EPERM`, also between processes inside the sandbox:
+	///
+	/// - tracing: `ptrace`, so debuggers and `strace` do not work;
+	/// - memory access: `process_vm_readv` and `process_vm_writev`;
+	/// - `pidfd_send_signal`;
+	/// - `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
+	///
+	/// Under Bubblewrap `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, and
+	/// `rt_tgsigqueueinfo` work: `timeout` and job control need them, and the
+	/// private process namespace holds no host process to signal. Landlock has
+	/// no such namespace, so it refuses them too, even to a command's own
+	/// children.
 	#[strum(serialize = "enable")]
 	#[serde(rename = "enable")]
 	Enabled,
@@ -197,6 +212,8 @@ pub struct SandboxSpec {
 	pub(crate) allow_temp:     bool,
 	pub(crate) supervised:     bool,
 	pub(crate) no_exec:        bool,
+	pub(crate) proc_isolate:   bool,
+	pub(crate) tty_detach:     bool,
 	pub(crate) mach_services:  Vec<Str>,
 	pub(crate) resources:      ResourceLimits,
 	pub(crate) degradation:    DegradationPolicy,
@@ -226,6 +243,8 @@ impl SandboxSpec {
 			allow_temp:     false,
 			supervised:     true,
 			no_exec:        false,
+			proc_isolate:   false,
+			tty_detach:     false,
 			mach_services:  Vec::new(),
 			resources:      ResourceLimits::default(),
 			degradation:    DegradationPolicy::Reject,
@@ -418,6 +437,37 @@ impl SandboxSpec {
 		self
 	}
 
+	/// Requires that the sandboxed tree cannot trace, signal, or read the
+	/// memory of a host process.
+	///
+	/// Bubblewrap does not claim this when a granted path puts the host's
+	/// `/proc` or `/dev` back: either one, an ancestor, or a path below.
+	///
+	/// Never requested by default. A backend that lacks
+	/// [`Capability::ProcIsolate`] rejects the specification, or records a
+	/// caveat where the specification permits one.
+	pub const fn require_process_isolation(&mut self) -> &mut Self {
+		self.proc_isolate = true;
+		self
+	}
+
+	/// Requires that the sandboxed tree has no host controlling terminal and
+	/// reaches no host terminal device by path.
+	///
+	/// Descriptors 0 to 2 are the launch's own choice and stay outside this
+	/// guarantee: one that is a terminal remains usable, also through
+	/// `/proc/self/fd`. A launch that must hold no terminal passes pipes or the
+	/// null device. Bubblewrap does not claim this when a granted path puts the
+	/// host's `/proc` or `/dev` back: either one, an ancestor, or a path below.
+	///
+	/// Never requested by default. A backend that lacks
+	/// [`Capability::TtyDetach`] rejects the specification, or records a caveat
+	/// where the specification permits one.
+	pub const fn require_tty_detach(&mut self) -> &mut Self {
+		self.tty_detach = true;
+		self
+	}
+
 	/// Allows one exact macOS Mach service lookup.
 	pub fn allow_mach_service(
 		&mut self,
@@ -522,6 +572,12 @@ impl SandboxSpec {
 		if self.no_exec {
 			capabilities = capabilities.union(CapabilitySet::one(Capability::ProcNoExec));
 		}
+		if self.proc_isolate {
+			capabilities = capabilities.union(CapabilitySet::one(Capability::ProcIsolate));
+		}
+		if self.tty_detach {
+			capabilities = capabilities.union(CapabilitySet::one(Capability::TtyDetach));
+		}
 		if !self.mach_services.is_empty() {
 			capabilities = capabilities.union(CapabilitySet::one(Capability::MachRestrict));
 		}
@@ -581,6 +637,8 @@ impl SandboxSpec {
 		hash_bool(&mut hasher, self.allow_temp);
 		hash_bool(&mut hasher, self.supervised);
 		hash_bool(&mut hasher, self.no_exec);
+		hash_bool(&mut hasher, self.proc_isolate);
+		hash_bool(&mut hasher, self.tty_detach);
 		for service in &self.mach_services {
 			hash_bytes(&mut hasher, service.as_bytes());
 		}
@@ -653,5 +711,29 @@ mod tests {
 			.set_proxy_endpoint(18443, None)
 			.expect("proxy endpoint");
 		assert_ne!(before, first.stable_id("sandbox"));
+	}
+
+	#[test]
+	fn isolation_requirements_are_opt_in_and_change_stable_identity() {
+		let plain = SandboxSpec::new("/bin/true");
+		let mut isolated = plain.clone();
+		isolated.require_process_isolation();
+		let mut detached = plain.clone();
+		detached.require_tty_detach();
+
+		let requested = plain.requested_capabilities();
+		assert!(!requested.contains(Capability::ProcIsolate));
+		assert!(!requested.contains(Capability::TtyDetach));
+		assert_eq!(
+			isolated.requested_capabilities(),
+			requested.union(CapabilitySet::one(Capability::ProcIsolate))
+		);
+		assert_eq!(
+			detached.requested_capabilities(),
+			requested.union(CapabilitySet::one(Capability::TtyDetach))
+		);
+		assert_ne!(plain.stable_id("sandbox"), isolated.stable_id("sandbox"));
+		assert_ne!(plain.stable_id("sandbox"), detached.stable_id("sandbox"));
+		assert_ne!(isolated.stable_id("sandbox"), detached.stable_id("sandbox"));
 	}
 }

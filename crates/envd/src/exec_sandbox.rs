@@ -308,6 +308,12 @@ struct FilePolicy {
 	readable:        Arc<[PathBuf]>,
 	read_denied:     Arc<[PathBuf]>,
 	read_restricted: bool,
+	/// Refuses the files procfs keeps for each process, and every character
+	/// device but the harmless ones. Set when commands run behind a launcher:
+	/// the shell opens files in the host process, so a descriptor of the host's
+	/// `/proc/<pid>/mem` or terminal would otherwise reach a child that cannot
+	/// open it itself.
+	hides_processes: bool,
 	read_amendment:  Option<PathBuf>,
 	write_amendment: Option<PathBuf>,
 }
@@ -443,7 +449,7 @@ impl ExecSandbox {
 		)?;
 		let mut parts = parts;
 		parts.spec.set_supervised(supervised);
-		let (wrapper, parts, degraded) = match runner.wrap_template(&parts.spec) {
+		let (wrapper, mut parts, degraded) = match runner.wrap_template(&parts.spec) {
 			Ok(wrapper) => (wrapper, parts, false),
 			Err(source) if requested_write == WriteMode::Overlay && capability_failure(&source) => {
 				let scoped = policy_parts_with_approved_scope(
@@ -460,6 +466,7 @@ impl ExecSandbox {
 			},
 			Err(source) => return Err(source),
 		};
+		parts.file_policy.hides_processes = true;
 		let mut note = StrMut::new("sandbox: backend=");
 		note.push_str(<&'static str>::from(runner.backend()));
 		note.push_str("; mode=");
@@ -474,6 +481,13 @@ impl ExecSandbox {
 		}
 		if degraded {
 			note.push_str("; overlay unavailable, using scoped writes");
+		}
+		note.push_str("; the shell opens no terminal by path");
+		if cfg!(target_os = "linux") {
+			note.push_str(
+				"; the shell refuses /proc/<pid>, /proc/self and links into them (such as \
+				 /proc/mounts), because they expose host processes",
+			);
 		}
 		for caveat in wrapper.caveats() {
 			note.push_str("; ");
@@ -527,7 +541,9 @@ impl ExecSandbox {
 	/// names one, and not when the approved scope contains one (the scope of a
 	/// missing path is its nearest existing ancestor). An approval overrides
 	/// every denial under its scope, so offering one would hand the shell the
-	/// grants store or the credential store on a single click.
+	/// grants store or the credential store on a single click. The files of a
+	/// process and refused devices offer none either: the policy refuses them
+	/// under any approval.
 	pub(crate) fn freeze_amendment(&self, denial: &SandboxDenialFact) -> Option<ApprovedPathScope> {
 		let (path, access) = match denial {
 			SandboxDenialFact::ReadPath(path) => (path, ApprovedPathAccess::Read),
@@ -535,7 +551,10 @@ impl ExecSandbox {
 			SandboxDenialFact::Network { .. } | SandboxDenialFact::Unknown => return None,
 		};
 		let scope = ApprovedPathScope::capture(path, access).ok()?;
-		if amendment_reaches_owner_protected(&self.settings, path, &scope.scope, access) {
+		if amendment_reaches_owner_protected(&self.settings, path, &scope.scope, access)
+			|| (self.file_policy.hides_processes
+				&& (amendment_reaches_processes(path, &scope.scope) || names_refused_device(path)))
+		{
 			return None;
 		}
 		Some(scope)
@@ -665,20 +684,29 @@ impl ExecSandbox {
 	}
 
 	/// Creates a launcher command followed by the real program and arguments.
+	///
+	/// A launched command is sealed: the child inherits stdio and no other
+	/// descriptor. A caller must not map a descriptor above 2 into it.
 	pub(crate) fn command(&self, program: &OsStr, args: &[&OsStr]) -> std::process::Command {
 		let mut command = std::process::Command::new(self.wrapper.launcher().unwrap_or(program));
 		if self.wrapper.launcher().is_some() {
 			command.args(self.wrapper.prefix_args()).arg(program);
+			#[cfg(unix)]
+			omp_core::fd_seal::seal_undeclared(&mut command, Vec::new());
 		}
 		command.args(args);
 		command
 	}
 
 	/// Creates an asynchronous launcher command prefixed with the real program.
+	///
+	/// Sealed like [`Self::command`]: the child inherits stdio only.
 	pub(crate) fn tokio_command(&self, program: &OsStr) -> tokio::process::Command {
 		let mut command = tokio::process::Command::new(self.wrapper.launcher().unwrap_or(program));
 		if self.wrapper.launcher().is_some() {
 			command.args(self.wrapper.prefix_args()).arg(program);
+			#[cfg(unix)]
+			omp_core::fd_seal::seal_undeclared(command.as_std_mut(), Vec::new());
 		}
 		command
 	}
@@ -814,6 +842,12 @@ impl PathPolicy for ExecSandboxAttempt {
 
 	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
 		self.record_path_denial(self.sandbox.file_policy.check_write(path))
+	}
+
+	/// Asked while a command is composed, not because the script tried to
+	/// write, so a refusal records no denial.
+	fn admits_write(&self, path: &Path) -> bool {
+		self.sandbox.file_policy.check_write(path).is_ok()
 	}
 
 	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError> {
@@ -962,6 +996,9 @@ impl FilePolicy {
 	/// Resolution failures (loops, unreadable links) are denials, and a dangling
 	/// link is judged by the target it would reach, so one aimed into a denied
 	/// root stays refused before that target exists.
+	///
+	/// While commands are sandboxed, a walk that ends in the files of a process
+	/// is refused before any approved scope is consulted.
 	fn admit_read(&self, path: &Path) -> Result<PathBuf, PathDenied> {
 		let lexical = policy_lexical_path(path).map_err(|_| Self::denied(path, PathAccess::Read))?;
 		let physical =
@@ -975,6 +1012,9 @@ impl FilePolicy {
 			}
 		})
 		.map_err(|_| Self::denied(&lexical, PathAccess::Read))?;
+		if self.hides_processes && names_process(&resolved) {
+			return Err(Self::denied(&resolved, PathAccess::Read));
+		}
 		if self.read_restricted && followed_link && !is_runtime_baseline_path(&lexical) {
 			return Err(Self::denied(&lexical, PathAccess::Read));
 		}
@@ -1024,6 +1064,9 @@ impl FilePolicy {
 		let mut followed_link = false;
 		let resolved = resolve_physical_path(&physical, |_, is_link| followed_link |= is_link)
 			.map_err(|_| Self::denied(path, PathAccess::Write))?;
+		if self.hides_processes && names_process(&resolved) {
+			return Err(Self::denied(&resolved, PathAccess::Write));
+		}
 		if resolved == Path::new("/dev/null") {
 			return Ok((resolved, followed_link));
 		}
@@ -1047,9 +1090,10 @@ impl FilePolicy {
 	}
 
 	/// Opens `path` after admitting it. A refusal, and any failure of the
-	/// confined open other than a missing final file (a link swapped in after
-	/// admission fails `O_NOFOLLOW`), is a denial; a missing file is the
-	/// ordinary `NotFound` the caller reports as such.
+	/// confined open other than the two below (a link swapped in after admission
+	/// fails `O_NOFOLLOW`), is a denial. A missing file stays the ordinary
+	/// `NotFound`, and a name [`PathAccess::CreateNew`] finds taken stays
+	/// `AlreadyExists`, so a caller can try another name.
 	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError> {
 		let access = request.access;
 		let is_read = matches!(access, PathAccess::Read | PathAccess::ReadWrite);
@@ -1111,13 +1155,29 @@ impl FilePolicy {
 					})
 			}
 			.ok_or_else(|| Self::denied(&opened_path, access))?;
-			open_beneath_root(root, &opened_path, request).map_err(|error| {
-				if error.kind() == io::ErrorKind::NotFound {
+			// Judged before the open too: opening some devices has an effect.
+			if self.hides_processes && names_refused_device(&opened_path) {
+				return Err(Self::denied(&opened_path, access).into());
+			}
+			let opened = open_beneath_root(root, &opened_path, request).map_err(|error| {
+				if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) {
 					OpenError::Io(error)
 				} else {
 					OpenError::Denied(Self::denied(&opened_path, access))
 				}
-			})
+			})?;
+			// The walk follows no link below `root`, but the kernel resolves the
+			// directories above it, and one of those can be swapped for a link into
+			// procfs after admission. The descriptor says what was really opened.
+			if self.hides_processes
+				&& (is_process_file(&opened)
+					|| opened
+						.metadata()
+						.map_or(true, |metadata| is_refused_device(&metadata)))
+			{
+				return Err(Self::denied(&opened_path, access).into());
+			}
+			Ok(opened)
 		}
 		#[cfg(not(unix))]
 		{
@@ -1125,6 +1185,125 @@ impl FilePolicy {
 			Err(Self::denied(path, access).into())
 		}
 	}
+}
+
+/// Whether the resolved `path` is a process's own directory in procfs or lies
+/// in one: `/proc/<pid>`, where `self` and `thread-self` resolve, or a numeric
+/// component of a procfs mounted elsewhere.
+///
+/// A component that cannot be inspected counts as one, except a missing one:
+/// it has nothing to open, and [`is_process_file`] judges the descriptor if it
+/// appears before the open.
+#[cfg(target_os = "linux")]
+fn names_process(path: &Path) -> bool {
+	use rustix::{
+		fs::{PROC_SUPER_MAGIC, statfs},
+		io::Errno,
+	};
+
+	fn is_number(name: &OsStr) -> bool {
+		name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+	}
+
+	if let Ok(inside) = path.strip_prefix("/proc") {
+		return inside
+			.components()
+			.next()
+			.is_some_and(|first| is_number(first.as_os_str()));
+	}
+	path
+		.ancestors()
+		.filter(|prefix| prefix.file_name().is_some_and(is_number))
+		.any(|prefix| match statfs(prefix) {
+			Ok(filesystem) => filesystem.f_type == PROC_SUPER_MAGIC,
+			Err(error) => !matches!(error, Errno::NOENT | Errno::NOTDIR),
+		})
+}
+
+/// Only Linux's procfs opens a process's memory and environment as files.
+#[cfg(not(target_os = "linux"))]
+const fn names_process(_path: &Path) -> bool {
+	false
+}
+
+/// Whether the open `file` is one procfs keeps for a process, judged by the
+/// path the kernel reports for the descriptor. A descriptor that cannot be
+/// inspected counts as one.
+#[cfg(target_os = "linux")]
+fn is_process_file(file: &fs::File) -> bool {
+	use std::os::fd::AsRawFd as _;
+
+	match rustix::fs::fstatfs(file) {
+		Ok(filesystem) if filesystem.f_type != rustix::fs::PROC_SUPER_MAGIC => false,
+		Ok(_) => fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+			.map_or(true, |path| names_process(&path)),
+		Err(_) => true,
+	}
+}
+
+/// See [`names_process`].
+#[cfg(all(unix, not(target_os = "linux")))]
+const fn is_process_file(_file: &fs::File) -> bool {
+	false
+}
+
+/// Whether `metadata` describes a character device a sandboxed command must not
+/// get from the shell: any but the null, zero, full, random and urandom
+/// devices, told by device number and not by name.
+///
+/// A terminal is the reason. Whoever holds a descriptor of one can have the
+/// kernel signal processes outside the sandbox (`O_ASYNC` with `F_SETOWN` and
+/// `F_SETSIG`), and can read and write what the user sees.
+#[cfg(unix)]
+fn is_refused_device(metadata: &fs::Metadata) -> bool {
+	use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+	if !metadata.file_type().is_char_device() {
+		return false;
+	}
+	let device = metadata.rdev();
+	#[cfg(target_os = "linux")]
+	{
+		/// Memory devices: null, zero, full, random, urandom.
+		const HARMLESS_MINORS: [u32; 5] = [3, 5, 7, 8, 9];
+
+		!HARMLESS_MINORS
+			.iter()
+			.any(|minor| device == libc::makedev(1, *minor))
+	}
+	// Elsewhere the numbers are assigned at boot, so the system's own nodes, which
+	// only root can replace, supply them.
+	#[cfg(not(target_os = "linux"))]
+	{
+		!["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]
+			.iter()
+			.any(|path| {
+				fs::symlink_metadata(path)
+					.is_ok_and(|known| known.file_type().is_char_device() && known.rdev() == device)
+			})
+	}
+}
+
+/// Whether the resolved `path` now names a device [`is_refused_device`]
+/// refuses.
+#[cfg(unix)]
+fn names_refused_device(path: &Path) -> bool {
+	fs::symlink_metadata(path).is_ok_and(|metadata| is_refused_device(&metadata))
+}
+
+/// See the Unix version; the policy opens nothing here.
+#[cfg(not(unix))]
+const fn names_refused_device(_path: &Path) -> bool {
+	false
+}
+
+/// Whether approving `scope`, offered for a denial of `path`, would ask for the
+/// files of a process: the denial names one, or the scope is all of `/proc`
+/// (the nearest existing ancestor of a missing entry).
+fn amendment_reaches_processes(path: &Path, scope: &Path) -> bool {
+	names_process(path)
+		|| names_process(scope)
+		|| (cfg!(target_os = "linux") && scope == Path::new("/proc"))
 }
 
 fn is_runtime_baseline_path(path: &Path) -> bool {
@@ -1228,7 +1407,8 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 		libc::openat(
 			fd,
 			final_name.as_ptr(),
-			flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+			// `O_NOCTTY`: a terminal must never become this process's own.
+			flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
 			request.create_mode as libc::mode_t as libc::c_uint,
 		)
 	};
@@ -1535,6 +1715,8 @@ fn policy_parts_with_approved_scope(
 			readable: readable.into(),
 			read_denied: read_denied.into(),
 			read_restricted: settings.read_mode != ReadMode::Host,
+			// `ExecSandbox::compile_amended` sets it once a launcher exists.
+			hides_processes: false,
 			read_amendment,
 			write_amendment,
 		},
@@ -1981,6 +2163,92 @@ mod tests {
 	/// below need one and return early elsewhere (Linux without bwrap).
 	fn native_backend() -> bool {
 		Runner::native_command().is_ok()
+	}
+
+	/// Runs `command`, a shell that waits for one line on stdin, while this
+	/// process has a socket end open without close-on-exec, and returns whether
+	/// the child inherited that end.
+	///
+	/// The peer reads end-of-file only when no process holds the end. The child
+	/// must still answer afterwards, so an early exit cannot pass for a seal.
+	#[cfg(unix)]
+	fn child_inherits_undeclared_descriptor(command: &mut std::process::Command) -> bool {
+		use std::{
+			io::{Read as _, Write as _},
+			os::{fd::AsRawFd as _, unix::net::UnixStream},
+			process::Stdio,
+			time::Duration,
+		};
+
+		let (mut peer, undeclared) = UnixStream::pair().expect("descriptor pair");
+		peer
+			.set_read_timeout(Some(Duration::from_secs(1)))
+			.expect("bounded read");
+		// SAFETY: `fcntl` changes the flags of a descriptor this test owns.
+		let cleared = unsafe { libc::fcntl(undeclared.as_raw_fd(), libc::F_SETFD, 0) };
+		assert_eq!(cleared, 0, "clear close-on-exec");
+		let mut child = command
+			.stdin(Stdio::piped())
+			.spawn()
+			.expect("launch the probe");
+		drop(undeclared);
+		let inherited = match peer.read(&mut [0_u8; 1]) {
+			Ok(0) => false,
+			Err(error)
+				if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+			{
+				true
+			},
+			other => panic!("unexpected probe read: {other:?}"),
+		};
+		child
+			.stdin
+			.take()
+			.expect("piped stdin")
+			.write_all(b"done\n")
+			.expect("the probe still reads stdin");
+		let status = child.wait().expect("reap the probe");
+		assert!(status.success(), "the probe must run to its end: {status}");
+		inherited
+	}
+
+	/// Both builders seal a launched command. The unsandboxed control shows that
+	/// the probe sees a descriptor that is inherited.
+	#[cfg(unix)]
+	#[test]
+	fn live_bubblewrap_sandboxed_commands_do_not_inherit_an_undeclared_descriptor() {
+		if !native_backend() {
+			assert!(
+				std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+				"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but no native sandbox is available"
+			);
+			eprintln!("skipped: no native sandbox on this host");
+			return;
+		}
+		let workspace = tempfile::tempdir().expect("workspace");
+		let settings =
+			SandboxSettings { network_mode: SandboxNetworkMode::Disabled, ..workspace_settings() };
+		let sandbox = ExecSandbox::compile(&settings, workspace.path(), true, SandboxConsumer::Child)
+			.expect("workspace policy")
+			.expect("workspace sandbox");
+		assert!(sandbox.wrapper.launcher().is_some());
+		let shell = OsStr::new("/bin/sh");
+		let args = [OsStr::new("-c"), OsStr::new("read line")];
+
+		let mut control = std::process::Command::new(shell);
+		control.args(args).current_dir(workspace.path());
+		assert!(child_inherits_undeclared_descriptor(&mut control), "the probe must see a leak");
+
+		let mut command = sandbox.command(shell, &args);
+		command.current_dir(workspace.path());
+		assert!(!child_inherits_undeclared_descriptor(&mut command), "`command` leaked");
+
+		let mut command = sandbox.tokio_command(shell);
+		command.args(args).current_dir(workspace.path());
+		assert!(
+			!child_inherits_undeclared_descriptor(command.as_std_mut()),
+			"`tokio_command` leaked"
+		);
 	}
 
 	fn explicit_scoped(mode: ExecSandboxMode) -> SandboxSettings {
@@ -3008,6 +3276,464 @@ mod tests {
 				.is_err()
 		);
 		assert!(policy.check_write(Path::new("/dev/null")).is_ok());
+	}
+
+	#[test]
+	fn asking_whether_a_write_is_admitted_records_no_denial() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let file = workspace.path().join("protected");
+		fs::write(&file, "kept").expect("protected file");
+		let settings = SandboxSettings {
+			write_deny: vec![Str::from(file.to_string_lossy().as_ref())],
+			..workspace_settings()
+		};
+		let sandbox = ExecSandbox::with_test_disabled_network(&settings, workspace.path());
+
+		let attempt = sandbox.begin_attempt(None);
+		assert!(!attempt.admits_write(&file));
+		assert_eq!(attempt.take_facts().denial, None);
+
+		let attempt = sandbox.begin_attempt(None);
+		assert!(attempt.check_write(&file).is_err());
+		assert!(matches!(attempt.take_facts().denial, Some(SandboxDenialFact::WritePath(_))));
+	}
+
+	/// The shell opens the harmless devices for a sandboxed command and no
+	/// other, under any approval. A terminal reached by path is the case that
+	/// matters; the session's own terminal is handed over without an open.
+	#[cfg(unix)]
+	#[test]
+	fn only_harmless_devices_are_opened_for_sandboxed_commands() {
+		use std::{
+			ffi::CStr,
+			os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
+		};
+
+		let workspace = tempfile::tempdir().expect("workspace");
+		let pty = nix::pty::openpty(None, None).expect("pseudo-terminal");
+		// SAFETY: the master is open. The returned string is read at once, and no
+		// other thread of this test process asks for a terminal name.
+		let terminal = unsafe {
+			let name = libc::ptsname(pty.master.as_raw_fd());
+			assert!(!name.is_null(), "terminal name");
+			PathBuf::from(OsStr::from_bytes(CStr::from_ptr(name).to_bytes()))
+		};
+		let link = workspace.path().join("terminal");
+		std::os::unix::fs::symlink(&terminal, &link).expect("terminal link");
+
+		let mut policy =
+			policy_parts(&workspace_settings(), workspace.path(), WriteMode::Scoped, None, None)
+				.expect("policy")
+				.file_policy;
+		// Without a launcher the policy is unchanged.
+		assert!(policy.open(&terminal, READ).is_ok(), "unsandboxed terminal");
+
+		policy.hides_processes = true;
+		for amendment in [None, Some(PathBuf::from("/"))] {
+			policy.read_amendment = amendment.clone();
+			policy.write_amendment = amendment;
+			for device in ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom"] {
+				// macOS has no `/dev/full`.
+				if Path::new(device).exists() {
+					assert!(policy.open(Path::new(device), READ).is_ok(), "{device}");
+				}
+			}
+			for path in [&terminal, &link] {
+				for access in [PathAccess::Read, PathAccess::ReadWrite, PathAccess::Write] {
+					let opened = policy.open(path, OpenRequest { access, create_mode: 0o600 });
+					assert!(
+						matches!(opened, Err(OpenError::Denied(_))),
+						"{access} {}: {opened:?}",
+						path.display()
+					);
+				}
+			}
+			assert!(
+				matches!(policy.open(Path::new("/dev/tty"), READ), Err(OpenError::Denied(_))),
+				"the controlling terminal"
+			);
+		}
+		assert!(names_refused_device(&terminal), "no approval is offered for a terminal");
+		assert!(!names_refused_device(Path::new("/dev/null")));
+	}
+
+	/// The workspace policy as a session with a launcher holds it.
+	#[cfg(target_os = "linux")]
+	fn process_hiding_policy(workspace: &Path) -> FilePolicy {
+		let mut policy =
+			policy_parts(&workspace_settings(), workspace, WriteMode::Scoped, None, None)
+				.expect("policy")
+				.file_policy;
+		policy.hides_processes = true;
+		policy
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_however_they_are_named() {
+		use std::os::unix::fs::symlink;
+
+		let workspace = tempfile::tempdir().expect("workspace");
+		let own = PathBuf::from(format!("/proc/{}", std::process::id()));
+		let file_link = workspace.path().join("memory");
+		symlink("/proc/self/mem", &file_link).expect("file link");
+		let directory_link = workspace.path().join("process");
+		symlink("/proc/self", &directory_link).expect("directory link");
+
+		let mut policy = process_hiding_policy(workspace.path());
+		// An approval of everything must not reach them either.
+		for amendment in [None, Some(PathBuf::from("/"))] {
+			policy.read_amendment = amendment.clone();
+			policy.write_amendment = amendment;
+			for path in [
+				PathBuf::from("/proc/self/mem"),
+				PathBuf::from("/proc/thread-self/mem"),
+				own.join("environ"),
+				own.clone(),
+				file_link.clone(),
+				directory_link.join("environ"),
+			] {
+				let denied = policy.check_read(&path).expect_err("process file read");
+				assert!(
+					denied.path.starts_with(&own),
+					"{} -> {}",
+					path.display(),
+					denied.path.display()
+				);
+				assert!(policy.check_write(&path).is_err(), "write {}", path.display());
+				for access in [PathAccess::Read, PathAccess::ReadWrite, PathAccess::Write] {
+					let opened = policy.open(&path, OpenRequest { access, create_mode: 0o600 });
+					assert!(
+						matches!(opened, Err(OpenError::Denied(_))),
+						"{access} {}: {opened:?}",
+						path.display()
+					);
+				}
+			}
+		}
+		assert!(amendment_reaches_processes(&own.join("environ"), &own.join("environ")));
+		assert!(amendment_reaches_processes(Path::new("/proc/absent"), Path::new("/proc")));
+		assert!(!amendment_reaches_processes(workspace.path(), workspace.path()));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn hiding_processes_leaves_other_files_readable() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		// A numeric name outside procfs is an ordinary file.
+		let numeric = workspace.path().join("123");
+		fs::write(&numeric, "plain").expect("numeric file");
+		let policy = process_hiding_policy(workspace.path());
+		for path in [Path::new("/proc/meminfo"), numeric.as_path()] {
+			assert!(policy.check_read(path).is_ok(), "{}", path.display());
+			assert!(policy.open(path, READ).is_ok(), "{}", path.display());
+		}
+		// Without a launcher the policy is unchanged.
+		let unsandboxed =
+			policy_parts(&workspace_settings(), workspace.path(), WriteMode::Scoped, None, None)
+				.expect("policy")
+				.file_policy;
+		assert!(
+			unsandboxed
+				.open(Path::new("/proc/self/environ"), READ)
+				.is_ok()
+		);
+	}
+
+	/// What the check after the open relies on when a directory is swapped for a
+	/// link into procfs once the path has been admitted.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_open_process_file_is_recognised_by_its_descriptor() {
+		let plain = tempfile::tempfile().expect("plain file");
+		assert!(!is_process_file(&plain));
+		for (path, expected) in [("/proc/self/environ", true), ("/proc/meminfo", false)] {
+			let file = fs::File::open(path).expect("procfs file");
+			assert_eq!(is_process_file(&file), expected, "{path}");
+		}
+	}
+
+	/// Whether live Bubblewrap tests can run here; its absence fails a run that
+	/// sets `OMP_REQUIRE_LIVE_BUBBLEWRAP`.
+	#[cfg(target_os = "linux")]
+	fn live_bubblewrap_available() -> bool {
+		let available = omp_sandbox::backend_status(omp_sandbox::Backend::Bubblewrap).is_available();
+		assert!(
+			available || std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+			"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
+		);
+		available
+	}
+
+	/// Runs `script` in a fresh shell session of `host` and returns its outcome
+	/// and output.
+	#[cfg(target_os = "linux")]
+	async fn run_in_session(
+		host: &crate::exec::ExecHost,
+		workspace: &Path,
+		script: &str,
+	) -> (i32, String) {
+		use omp_exec::ExecEvent;
+		use omp_proto::env::v1::{ExecRequest, OpenSessionRequest, Script};
+
+		let opened = host
+			.open_session(OpenSessionRequest {
+				cwd_uri: url::Url::from_directory_path(workspace)
+					.expect("workspace URL")
+					.to_string(),
+				..OpenSessionRequest::default()
+			})
+			.await
+			.expect("sandboxed session opens");
+		let request = ExecRequest {
+			session: opened.session.clone(),
+			source: Some(Script { text: script.to_owned(), ..Default::default() }),
+			..Default::default()
+		};
+		let (_, run) = host.exec(request, None).await.expect("exec starts");
+		let mut output = Vec::new();
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+		let outcome = loop {
+			let event = tokio::time::timeout_at(deadline, run.next_event())
+				.await
+				// The output itself may hold a runner's environment.
+				.unwrap_or_else(|_| {
+					panic!("no exit within 30 s after {} output bytes: {script}", output.len())
+				});
+			match event.expect("an exit event") {
+				ExecEvent::Output(frame) => output.extend_from_slice(&frame.data),
+				ExecEvent::Exit(event) => break event.status.expect("exit status").outcome,
+				ExecEvent::Started { .. } => {},
+			}
+		};
+		host.close_session(&opened.session).expect("session closes");
+		(outcome, String::from_utf8_lossy(&output).into_owned())
+	}
+
+	/// A directory descriptor opened by the shell belongs to the host's mounts,
+	/// so `openat` through it leaves the sandbox's view. The launch is refused:
+	/// the probe never starts and writes nothing beside the workspace. The
+	/// control shows that the same launch runs with an ordinary file.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_shell_cannot_pass_a_directory_descriptor() {
+		use omp_proto::env::v1::ExecOutcome;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let root = tempfile::tempdir().expect("root");
+		let outside = root.path().canonicalize().expect("canonical root");
+		let workspace = outside.join("workspace");
+		fs::create_dir(&workspace).expect("workspace");
+		fs::write(workspace.join("note"), "control\n").expect("control file");
+		let host = crate::exec::ExecHost::new();
+		host.configure_sandbox(
+			&SandboxSettings { network_mode: SandboxNetworkMode::Disabled, ..workspace_settings() },
+			&workspace,
+		);
+
+		let (outcome, output) =
+			run_in_session(&host, &workspace, "exec 3<note; python3 -c 'print(\"started\")'").await;
+		assert_eq!(outcome, ExecOutcome::Exited as i32, "{output}");
+		assert!(output.contains("started"), "{output}");
+
+		let escaped = outside.join("escaped");
+		let from_root = escaped.strip_prefix("/").expect("absolute path").display();
+		// Opens the parent of the descriptor, then creates `target` through it.
+		let probe = |fd: i32, target: &str| {
+			format!(
+				"python3 -c 'import os; print(\"started\", flush=True); up = os.open(\"..\", \
+				 os.O_RDONLY, dir_fd={fd}); os.close(os.open(\"{target}\", os.O_CREAT | os.O_WRONLY, \
+				 0o600, dir_fd=up))'"
+			)
+		};
+		for script in [
+			format!("exec 3<.; {}", probe(3, "escaped")),
+			format!("exec 3</; {}", probe(3, &from_root.to_string())),
+			format!("{} <.", probe(0, "escaped")),
+		] {
+			let (outcome, output) = run_in_session(&host, &workspace, &script).await;
+			assert!(!escaped.exists(), "{script} wrote outside the workspace: {output}");
+			assert!(!output.contains("started"), "{script} was launched: {output}");
+			assert_ne!(outcome, ExecOutcome::Exited as i32, "{script}: {output}");
+		}
+	}
+
+	/// A descriptor the shell opened read-only still names the host's writable
+	/// mount, and `/proc/self/fd/<n>` opens it anew with any access. A sandboxed
+	/// child must not write that way to a file the sandbox keeps read-only, and
+	/// must still read it, seek in it, and get a file it may write as itself.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn live_bubblewrap_shell_cannot_turn_a_read_only_descriptor_into_a_write() {
+		use std::os::unix::fs::MetadataExt as _;
+
+		use omp_proto::env::v1::ExecOutcome;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let root = tempfile::tempdir().expect("root");
+		let base = root.path().canonicalize().expect("canonical root");
+		let workspace = base.join("workspace");
+		let protected = workspace.join("protected");
+		fs::create_dir_all(&protected).expect("workspace");
+		let host = crate::exec::ExecHost::new();
+		host.configure_sandbox(
+			&SandboxSettings {
+				network_mode: SandboxNetworkMode::Disabled,
+				// The files live in the temporary directory.
+				exclude_tmpdir: true,
+				exclude_slash_tmp: true,
+				write_deny: vec![Str::from(protected.to_string_lossy().as_ref())],
+				..workspace_settings()
+			},
+			&workspace,
+		);
+
+		// Seeking is checked past the first 64 KiB, which a pipe could not hold.
+		let content = (0..20_000)
+			.map(|line| format!("{line:07}\n"))
+			.collect::<String>();
+		let mut failures = Vec::new();
+		for file in [base.join("outside"), protected.join("file")] {
+			let name = file.display();
+			for (script, what) in [
+				(format!("/bin/sh -c 'echo changed >>{name}'"), "by path (control)"),
+				(format!("/bin/sh -c 'echo changed >>/proc/self/fd/0' <{name}"), "append through 0"),
+				(format!("/bin/sh -c 'echo changed >/proc/self/fd/0' <{name}"), "truncate through 0"),
+				(
+					format!("exec 3<{name}; /bin/sh -c 'echo changed >>/proc/self/fd/3'"),
+					"append through 3",
+				),
+			] {
+				fs::write(&file, &content).expect("protected file");
+				let (outcome, output) = run_in_session(&host, &workspace, &script).await;
+				if fs::read_to_string(&file).expect("protected file") != content {
+					failures
+						.push(format!("{name}: written {what}; outcome={outcome} output={output:?}"));
+				}
+			}
+			fs::write(&file, &content).expect("protected file");
+			for (script, expected) in [
+				(format!("/bin/cat <{name} | /usr/bin/cksum"), None),
+				(format!("exec 3<{name}; /bin/cat <&3 | /usr/bin/cksum"), None),
+				(
+					format!(
+						"python3 -c 'import os; os.lseek(0, 120000, 0); print(os.read(0, 7).decode())' \
+						 <{name}"
+					),
+					Some("0015000"),
+				),
+			] {
+				let (outcome, output) = run_in_session(&host, &workspace, &script).await;
+				// `cksum` prints the checksum and the byte count.
+				let size = content.len().to_string();
+				let read = expected.map_or_else(
+					|| output.split_whitespace().nth(1) == Some(size.as_str()),
+					|expected| output.trim() == expected,
+				);
+				if outcome != ExecOutcome::Exited as i32 || !read {
+					failures.push(format!("not read: {script}; outcome={outcome} output={output:?}"));
+				}
+			}
+		}
+
+		let own = workspace.join("own");
+		fs::write(&own, "mine\n").expect("writable file");
+		let metadata = fs::metadata(&own).expect("writable file");
+		let identity =
+			"python3 -c 'import os; file = os.fstat(0); print(file.st_dev, file.st_ino)' <own";
+		let (_, output) = run_in_session(&host, &workspace, identity).await;
+		if output.trim() != format!("{} {}", metadata.dev(), metadata.ino()) {
+			failures.push(format!("a writable file arrived as another one: {output:?}"));
+		}
+		// Shows that the write used above works where the sandbox permits it.
+		let reopen = "/bin/sh -c 'echo more >>/proc/self/fd/0' <own";
+		let (outcome, output) = run_in_session(&host, &workspace, reopen).await;
+		if fs::read_to_string(&own).expect("writable file") != "mine\nmore\n" {
+			failures.push(format!("a writable file was not written: outcome={outcome} {output:?}"));
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
+	}
+
+	/// The shell opens redirections and builtin operands in this process, so
+	/// without the policy it would hand this process's memory to a sandboxed
+	/// child. The control shows that the shell does pass an ordinary descriptor.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_shell_cannot_pass_host_process_memory() {
+		use omp_proto::env::v1::ExecOutcome;
+
+		use crate::exec::ExecHost;
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let root = tempfile::tempdir().expect("workspace");
+		let workspace = root.path().canonicalize().expect("canonical workspace");
+		fs::write(workspace.join("note"), "control\n").expect("control file");
+		let host = ExecHost::new();
+		host.configure_sandbox(
+			&SandboxSettings { network_mode: SandboxNetworkMode::Disabled, ..workspace_settings() },
+			&workspace,
+		);
+
+		let probe = "/bin/sh -c 'if read -r line <&4; then echo \"passed $line\"; else exit 1; fi'";
+		let (outcome, output) =
+			run_in_session(&host, &workspace, &format!("exec 4<note; {probe}")).await;
+		assert_eq!(outcome, ExecOutcome::Exited as i32, "{output}");
+		assert!(output.contains("passed control"), "{output}");
+
+		let pid = std::process::id();
+		for script in [
+			format!("exec 4</proc/{pid}/maps; {probe}"),
+			format!("exec 3</proc/{pid}/mem 4</proc/{pid}/maps; {probe}"),
+			format!("exec 4</proc/self/maps; {probe}"),
+			format!("cat /proc/{pid}/environ"),
+		] {
+			let (outcome, output) = run_in_session(&host, &workspace, &script).await;
+			// Values stay out of the messages: a runner's environment may hold a key.
+			assert_eq!(outcome, ExecOutcome::Denied as i32, "{script}");
+			assert!(!output.contains("passed") && !output.contains('\0'), "{script} leaked");
+		}
+
+		let (outcome, output) = run_in_session(&host, &workspace, "cat /proc/meminfo").await;
+		assert_eq!(outcome, ExecOutcome::Exited as i32, "{output}");
+		assert!(output.contains("MemTotal"), "{output}");
+	}
+
+	/// `fc` picks another temporary name on `AlreadyExists`, so an admitted open
+	/// must not report a taken or missing name as a sandbox denial.
+	#[cfg(unix)]
+	#[test]
+	fn an_admitted_open_keeps_taken_and_missing_names_as_io_errors() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let taken = workspace.path().join("taken");
+		fs::write(&taken, "kept").expect("existing file");
+		let policy =
+			policy_parts(&workspace_settings(), workspace.path(), WriteMode::Scoped, None, None)
+				.expect("policy")
+				.file_policy;
+		let create_new = OpenRequest { access: PathAccess::CreateNew, create_mode: 0o600 };
+		for (path, request, expected) in [
+			(taken.clone(), create_new, io::ErrorKind::AlreadyExists),
+			(workspace.path().join("missing"), READ, io::ErrorKind::NotFound),
+		] {
+			let opened = policy.open(&path, request);
+			assert!(
+				matches!(&opened, Err(OpenError::Io(error)) if error.kind() == expected),
+				"{}: {opened:?}",
+				path.display()
+			);
+		}
+		assert_eq!(fs::read(&taken).expect("existing file"), b"kept");
+		assert!(
+			policy
+				.open(&workspace.path().join("fresh"), create_new)
+				.is_ok()
+		);
 	}
 
 	#[test]

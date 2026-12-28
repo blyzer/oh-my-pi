@@ -37,6 +37,9 @@ static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
 	entry
 };
 
+/// Where a plan puts the helper image inside the sandbox.
+const HELPER: &str = "/dev/omp-sandbox-helper";
+
 #[test]
 fn broad_view_has_required_namespaces_and_runtime_mounts() {
 	let plan = compile(SandboxSpec::new(executable()));
@@ -76,29 +79,177 @@ fn disabled_network_uses_hidden_seccomp_child_contract() {
 		.iter()
 		.position(|argument| argument == omp_sandbox::HIDDEN_CHILD_ARG)
 		.expect("hidden sandbox child");
-	assert_eq!(argv[child + 1], "@omp-sandbox-bpf@");
+	assert_eq!(argv[child + 1], "disabled-strict");
 	assert_eq!(argv[child + 2], "--");
 	assert_eq!(Path::new(&argv[child + 3]), target);
-	assert!(has_mount(
-		argv,
-		"--ro-bind",
-		Path::new("@omp-sandbox-bpf@"),
-		Path::new("@omp-sandbox-bpf@"),
-	));
+	let helper = std::env::current_exe().expect("helper image");
+	assert!(has_mount(argv, "--ro-bind", &helper, Path::new(HELPER)));
 }
 
 #[test]
-fn enabled_network_skips_hidden_seccomp_child() {
+fn bubblewrap_filter_is_installed_in_every_network_mode() {
+	let target = executable();
+	let helper = std::env::current_exe().expect("helper image");
+	for (network, mode) in [
+		(NetworkMode::Disabled, "disabled-strict"),
+		(NetworkMode::Outbound, "outbound-unix-restricted"),
+		(NetworkMode::Enabled, "enabled-pid-namespace"),
+	] {
+		for scoped in [false, true] {
+			let mut spec = SandboxSpec::new(target);
+			spec.set_network(network);
+			spec.require_process_isolation();
+			spec.require_tty_detach();
+			if network == NetworkMode::Enabled {
+				spec.tolerate_missing(Capability::IpcRestrict);
+			}
+			if scoped {
+				spec.allow_read(target).expect("read scope");
+			}
+			let plan = compile(spec);
+			let argv = plan.argv();
+			let child = argv
+				.iter()
+				.position(|argument| argument == omp_sandbox::HIDDEN_CHILD_ARG)
+				.unwrap_or_else(|| panic!("{network}: hidden sandbox child"));
+			assert_eq!(argv[child - 2], "--");
+			assert_eq!(argv[child - 1], HELPER);
+			assert_eq!(argv[child + 1], mode);
+			assert_eq!(argv[child + 2], "--");
+			assert_eq!(Path::new(&argv[child + 3]), target);
+			assert!(
+				has_mount(argv, "--ro-bind", &helper, Path::new(HELPER)),
+				"{network}: helper image"
+			);
+			assert!(plan.enforced().contains(Capability::ProcIsolate), "{network}");
+			assert!(plan.enforced().contains(Capability::TtyDetach), "{network}");
+			assert!(
+				plan.caveats().iter().any(|caveat| {
+					caveat.capability.is_none() && caveat.message.as_str().contains("ptrace")
+				}),
+				"{network}: the denial is reported"
+			);
+			assert_enforced_subset(&plan);
+		}
+	}
+}
+
+/// Denying the directory of the omp binary masks it, and the helper image is
+/// bound after the mask at a path the mask does not cover.
+#[test]
+fn a_read_denial_of_the_helper_directory_keeps_the_helper_reachable() {
+	let helper = std::env::current_exe().expect("helper image");
+	let helper = fs::canonicalize(helper).expect("canonical helper image");
+	let directory = helper.parent().expect("helper directory");
 	let mut spec = SandboxSpec::new(executable());
-	spec.set_network(NetworkMode::Enabled);
-	spec.tolerate_missing(Capability::IpcRestrict);
+	spec.deny_read(directory).expect("read denial");
 	let plan = compile(spec);
+	let argv = plan.argv();
+	let target_index = |target: &Path| {
+		argv
+			.windows(3)
+			.position(|mount| mount[0] == "--ro-bind" && Path::new(&mount[2]) == target)
+			.expect("mount target")
+	};
+	assert_eq!(mount_source(argv, "--ro-bind", directory), Path::new("@omp-bwrap-directory-mask@"));
+	assert!(target_index(directory) < target_index(Path::new(HELPER)));
 	assert!(
-		!plan
+		!has_mount(&argv[target_index(directory)..], "--ro-bind", &helper, &helper),
+		"the denied path itself stays masked"
+	);
+	assert!(plan.enforced().contains(Capability::FsReadDeny));
+}
+
+#[test]
+fn plan_without_proc_isolate_reports_unresolved() {
+	assert_unresolved_without(Capability::ProcIsolate, SandboxSpec::require_process_isolation);
+}
+
+#[test]
+fn plan_without_tty_detach_reports_unresolved() {
+	assert_unresolved_without(Capability::TtyDetach, SandboxSpec::require_tty_detach);
+}
+
+#[test]
+fn tty_detach_masks_the_console_only_when_required() {
+	let null = Path::new("/dev/null");
+	let console = Path::new("/dev/console");
+	let plain = compile(SandboxSpec::new(executable()));
+	assert!(
+		!plain
 			.argv()
 			.iter()
-			.any(|argument| argument == omp_sandbox::HIDDEN_CHILD_ARG)
+			.any(|argument| argument == "/dev/console")
 	);
+
+	let mut spec = SandboxSpec::new(executable());
+	spec.require_tty_detach();
+	let plan = compile(spec);
+	let argv = plan.argv();
+	let device_view = mount_pair_index(argv, "--dev", Path::new("/dev"));
+	assert!(has_mount(&argv[device_view..], "--dev-bind", null, console));
+	assert!(plan.enforced().contains(Capability::TtyDetach));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_filesystem_root_drops_process_and_terminal_isolation() {
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writable_proc_drops_process_and_terminal_isolation() {
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/proc"));
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/proc/self"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_dev_drops_process_and_terminal_isolation() {
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/dev"));
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/dev/null"));
+}
+
+/// Hiding an absent path never puts the host's `/proc` or `/dev` back: below
+/// either, the private mount hides it already, and `/` is never replaced by a
+/// snapshot.
+#[cfg(unix)]
+#[test]
+fn an_absent_read_deny_keeps_the_private_proc_and_dev() {
+	for (denied, hidden) in [
+		("/proc/omp-absent-read-deny", true),
+		("/dev/omp-absent-read-deny", true),
+		("/omp-absent-read-deny", false),
+	] {
+		let mut spec = SandboxSpec::new(executable());
+		spec.deny_read(denied).expect("absent read denial");
+		spec.require_process_isolation();
+		spec.require_tty_detach();
+		if !hidden {
+			spec.tolerate_missing(Capability::FsReadDeny);
+		}
+		let plan = compile(spec);
+		assert_eq!(plan.enforced().contains(Capability::FsReadDeny), hidden, "{denied}");
+		assert!(plan.enforced().contains(Capability::ProcIsolate), "{denied}");
+		assert!(plan.enforced().contains(Capability::TtyDetach), "{denied}");
+
+		let argv = plan.argv();
+		let private = mount_pair_index(argv, "--dev", Path::new("/dev"));
+		for view in ["/", "/proc", "/dev"].map(Path::new) {
+			assert!(!has_pair(&argv[private..], "--tmpfs", view), "{denied}: {view:?} is replaced");
+		}
+		assert!(
+			!argv[private..]
+				.windows(3)
+				.any(|mount| (mount[0] == "--bind" || mount[0] == "--ro-bind")
+					&& mount[1] == mount[2]
+					&& ["/proc", "/dev"]
+						.iter()
+						.any(|view| Path::new(&mount[2]).starts_with(view))),
+			"{denied}: a host entry is bound"
+		);
+	}
 }
 
 #[test]
@@ -912,7 +1063,12 @@ print("ok")
 	// between fork and exec; the source descriptor remains owned until output().
 	unsafe {
 		command.pre_exec(move || {
-			if libc::dup2(inherited_fd, 63) == -1 || libc::dup2(inherited_fd, 4) == -1 {
+			// The pair may already own number 4, and duplicating a descriptor
+			// onto itself keeps its close-on-exec flag, so clear it.
+			if libc::dup2(inherited_fd, 63) == -1
+				|| libc::dup2(inherited_fd, 4) == -1
+				|| libc::fcntl(4, libc::F_SETFD, 0) == -1
+			{
 				return Err(std::io::Error::last_os_error());
 			}
 			Ok(())
@@ -1014,6 +1170,101 @@ print("ok")
 		.collect();
 	names.sort();
 	assert_eq!(names, ["dir", "present"], "the host directory holds only what it held");
+}
+
+/// A command starts although the directory of the omp binary is denied, and
+/// still cannot list that directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_starts_the_helper_from_a_denied_directory() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let helper = std::env::current_exe().expect("helper image");
+	let helper = fs::canonicalize(helper).expect("canonical helper image");
+	let directory = helper.parent().expect("helper directory");
+	let script = r#"
+import os, sys
+directory, helper = sys.argv[1:]
+assert not os.path.exists(helper), "the denied image is visible"
+try:
+    assert os.listdir(directory) == [], "the denied directory is visible"
+except PermissionError:
+    pass
+try:
+    open("/dev/omp-sandbox-helper", "r+b")
+except OSError:
+    pass
+else:
+    raise AssertionError("the helper image is writable")
+print("ok")
+"#;
+	for network in [NetworkMode::Disabled, NetworkMode::Outbound, NetworkMode::Enabled] {
+		let mut spec = SandboxSpec::new("python3");
+		spec.set_network(network);
+		spec.tolerate_missing(Capability::IpcRestrict);
+		spec.deny_read(directory).expect("read denial");
+		assert_eq!(run_live_python(spec, script, &[directory, &helper]), "ok\n", "{network}");
+	}
+}
+
+/// Absent read-deny paths below `/proc` and `/dev` leave both mounts private:
+/// no host process is visible, and the device nodes are the sandbox's own.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_absent_read_denies_keep_proc_and_dev_private() {
+	use std::process::{Command, Stdio};
+
+	if !live_bubblewrap_available() {
+		return;
+	}
+	// A host process to look for. It ends when its input closes, so a failed
+	// assertion leaves none behind.
+	let marker = format!("omp-host-marker-{}", std::process::id());
+	let mut host = Command::new("python3")
+		.args(["-c", "import sys; sys.stdin.read()", &marker])
+		.stdin(Stdio::piped())
+		.spawn()
+		.expect("host process");
+	// Reversed: the sandbox's own command lines must not hold the marker.
+	let reversed: String = marker.chars().rev().collect();
+
+	let script = r#"
+import os, sys
+marker = sys.argv[1][::-1].encode()
+assert os.readlink("/proc/self") == str(os.getpid()), "/proc is of another namespace"
+for name in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        command = open("/proc/" + name + "/cmdline", "rb").read()
+    except OSError:
+        continue
+    assert marker not in command, "host process visible as " + name
+assert set(os.listdir("/dev/pts")) <= {"ptmx"}, os.listdir("/dev/pts")
+assert os.stat("/dev/console").st_rdev == os.stat("/dev/null").st_rdev
+with open("/dev/null", "w") as stream:
+    stream.write("x")
+for path in ("/proc/omp-absent-read-deny", "/dev/omp-absent-read-deny"):
+    assert not os.path.exists(path), path
+assert os.listdir("/usr"), "other root entries stay readable"
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec
+		.deny_read("/proc/omp-absent-read-deny")
+		.expect("absent process entry");
+	spec
+		.deny_read("/dev/omp-absent-read-deny")
+		.expect("absent device");
+	spec.require_process_isolation();
+	spec.require_tty_detach();
+	assert_eq!(
+		run_live_python(spec, script, &[Path::new(&reversed)]),
+		"ok
+"
+	);
+
+	drop(host.stdin.take());
+	host.wait().expect("reap host process");
 }
 
 /// A denied name that exists when the sandbox starts is still unreadable under
@@ -1145,6 +1396,75 @@ fn assert_missing(spec: &SandboxSpec, capability: Capability) {
 		SandboxError::BackendCapabilities { backend: Backend::Bubblewrap, missing }
 			if missing.contains(capability)
 	));
+}
+
+#[cfg(unix)]
+fn allow_scoped_write(spec: &mut SandboxSpec, path: &str) {
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(path).expect("write scope");
+}
+
+/// A specification that puts the host's `/proc` or `/dev` back still compiles,
+/// but a plan that requires isolation is refused, or names both guarantees as
+/// unresolved.
+#[cfg(unix)]
+fn assert_exposure_drops_isolation(expose: impl Fn(&mut SandboxSpec)) {
+	let mut spec = SandboxSpec::new(executable());
+	expose(&mut spec);
+	compile(spec.clone());
+
+	spec.require_process_isolation();
+	spec.require_tty_detach();
+	let error = Runner::for_backend(Backend::Bubblewrap)
+		.compile(&spec)
+		.expect_err("isolation over an exposed host view");
+	let SandboxError::BackendCapabilities { backend, missing } = error else {
+		panic!("unexpected error: {error:?}");
+	};
+	assert_eq!(backend, Backend::Bubblewrap);
+	assert_eq!(missing.iter().collect::<Vec<_>>(), [Capability::ProcIsolate, Capability::TtyDetach]);
+
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	for capability in [Capability::ProcIsolate, Capability::TtyDetach] {
+		assert!(plan.requested().contains(capability));
+		assert!(!plan.enforced().contains(capability));
+		assert_caveat(&plan, capability);
+	}
+}
+
+/// Only Bubblewrap supports `capability`. Landlock stands for the backends that
+/// lack it: a strict plan is rejected for exactly that capability, and a plan
+/// with caveats names it instead of claiming it.
+fn assert_unresolved_without(
+	capability: Capability,
+	require: fn(&mut SandboxSpec) -> &mut SandboxSpec,
+) {
+	for backend in Backend::all() {
+		assert_eq!(
+			backend.capabilities().contains(capability),
+			backend == Backend::Bubblewrap,
+			"{backend}"
+		);
+	}
+	let mut spec = SandboxSpec::new(executable());
+	spec.tolerate_missing(Capability::IpcRestrict);
+	require(&mut spec);
+	let runner = Runner::for_backend(Backend::Landlock);
+	let error = runner
+		.compile(&spec)
+		.expect_err("a missing required capability");
+	let SandboxError::BackendCapabilities { backend, missing } = error else {
+		panic!("unexpected error: {error:?}");
+	};
+	assert_eq!(backend, Backend::Landlock);
+	assert_eq!(missing.iter().collect::<Vec<_>>(), [capability]);
+
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = runner.compile(&spec).expect("plan with caveats");
+	assert!(plan.requested().contains(capability));
+	assert!(!plan.enforced().contains(capability));
+	assert_caveat(&plan, capability);
 }
 
 fn assert_caveat(plan: &omp_sandbox::Plan, capability: Capability) {

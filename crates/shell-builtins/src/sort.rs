@@ -1941,6 +1941,11 @@ mod merge {
 			// mirroring what is done for ClosedPlainTmpFile
 			let file =
 				File::open(&self.path).map_err(|error| SortError::OpenTmpFileFailed { error })?;
+			let file = self
+				.compress
+				.env
+				.child_input(file)
+				.map_err(|error| SortError::OpenTmpFileFailed { error })?;
 			let (mut child, forwarder) = self.compress.spawn(file, Stdio::piped(), true)?;
 			let child_stdout = child.stdout.take().expect("compressor stdout is piped");
 			Ok(CompressedTmpMergeInput {

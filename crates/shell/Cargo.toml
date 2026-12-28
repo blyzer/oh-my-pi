@@ -43,6 +43,9 @@ command-fds.workspace = true
 libc.workspace = true
 nix.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

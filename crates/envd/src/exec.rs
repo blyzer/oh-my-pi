@@ -2827,6 +2827,9 @@ async fn run_session_command(
 		let mut stderr = params.stderr(shell);
 		let _ = shell.display_error(&mut stderr, error);
 	}
+	// The readers below end only when every write end of the run's pipes is
+	// closed, and a bare `exec` leaves copies in the session shell.
+	shell.release_run_files(&params);
 	drop(params);
 	command.control.close_input();
 	for reader in readers {
@@ -5407,6 +5410,41 @@ mod tests {
 				None => panic!("exec event stream closed before exit"),
 			}
 		}
+	}
+
+	/// `exec` without a program keeps redirections for the rest of the session.
+	/// The run that does so must still end: the session shell also kept that
+	/// run's output pipe, so its readers never saw end-of-file.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_run_that_keeps_redirections_with_exec_ends() {
+		let root = tempfile::tempdir().expect("workspace");
+		fs::write(root.path().join("note"), "kept\n").expect("note");
+		let host = ExecHost::new();
+		let opened = host
+			.open_session(OpenSessionRequest {
+				cwd_uri: Url::from_directory_path(root.path()).unwrap().to_string(),
+				..OpenSessionRequest::default()
+			})
+			.await
+			.expect("session opens");
+		for (script, expected) in [
+			("exec 4<note", ""),
+			// The descriptor the script opened outlives the run that opened it.
+			("read -r line <&4; echo \"$line\"", "kept\n"),
+			("exec 3>&1; echo copied >&3", "copied\n"),
+			("exec 5>&2 6<&0", ""),
+			("/bin/echo after", "after\n"),
+		] {
+			let output = time::timeout(
+				Duration::from_secs(20),
+				run_output(&host, script_request(&opened.session, script)),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("the run never ended: {script}"));
+			assert_eq!(String::from_utf8_lossy(&output), expected, "{script}");
+		}
+		host.close_session(&opened.session).expect("session closes");
 	}
 
 	fn script_request(session: &Bytes, text: &str) -> ExecRequest {

@@ -520,6 +520,11 @@ impl Host {
 	}
 
 	/// Builds a child command with the sandbox launcher prefix when installed.
+	///
+	/// On Unix, a command behind a launcher inherits no descriptor above 2. A
+	/// caller may wire its standard streams but must not map further descriptors
+	/// into it. Its spawn fails if one of those streams is a directory or other
+	/// descriptor that reaches past the sandbox.
 	pub fn command(&self, program: impl AsRef<ffi::OsStr>) -> process::Command {
 		let program = program.as_ref();
 		let mut command = if let Some((launcher, prefix)) = self
@@ -529,6 +534,8 @@ impl Host {
 		{
 			let mut command = process::Command::new(launcher);
 			command.args(prefix).arg(program);
+			#[cfg(unix)]
+			confine_descriptors(&mut command);
 			command
 		} else {
 			process::Command::new(program)
@@ -546,6 +553,12 @@ impl Host {
 			command.envs(self.env());
 		}
 		command
+	}
+
+	/// What a child built by [`Host::command`] gets as a standard stream for
+	/// `file`. Every open file handed to such a child goes through here.
+	pub fn child_input(&self, file: File) -> io::Result<File> {
+		confine_child_input(self.spawn_wrapper.as_deref(), self.path_policy.as_deref(), file)
 	}
 
 	/// Iterates the exported shell variables captured for this utility
@@ -647,6 +660,7 @@ impl Host {
 			),
 			stderr:         self.stderr.dup_file(),
 			wrapper:        self.spawn_wrapper.clone(),
+			path_policy:    self.path_policy.clone(),
 			spawn_observer: self.spawn_observer.clone(),
 			process_scope:  self.process_scope.clone(),
 		}
@@ -692,6 +706,32 @@ impl Host {
 		}
 		status
 	}
+}
+
+/// Leaves a command behind a sandbox launcher only its standard streams, and
+/// fails its spawn when one of them reaches past the sandbox. Both checks run
+/// in the child, after the caller has wired the streams.
+#[cfg(unix)]
+fn confine_descriptors(command: &mut process::Command) {
+	omp_shell::sys::commands::refuse_host_access_stdio(command);
+	omp_core::fd_seal::seal_undeclared(command, Vec::new());
+}
+
+/// Keeps a child behind a sandbox launcher from changing `file` through a
+/// read-only descriptor, by the shell's own rule for its commands.
+#[cfg_attr(not(unix), allow(unused_variables, reason = "only unix hands descriptors to a sandbox"))]
+fn confine_child_input(
+	wrapper: Option<&dyn SpawnWrapper>,
+	policy: Option<&dyn PathPolicy>,
+	file: File,
+) -> io::Result<File> {
+	#[cfg(unix)]
+	if wrapper.is_some_and(|wrapper| wrapper.launcher().is_some()) {
+		return omp_shell::sys::commands::confine_input(file, |path| {
+			policy.is_some_and(|policy| policy.admits_write(path))
+		});
+	}
+	Ok(file)
 }
 
 /// Owned, `Clone` form of [`Host::open_read`]: the shell working directory
@@ -1064,6 +1104,7 @@ pub(crate) struct ChildEnv {
 	env:            Arc<Vec<(String, String)>>,
 	stderr:         OpenFile,
 	wrapper:        Option<Arc<dyn SpawnWrapper>>,
+	path_policy:    Option<Arc<dyn PathPolicy>>,
 	spawn_observer: Option<Arc<dyn SpawnObserver>>,
 	process_scope:  Option<Arc<dyn ProcessScope>>,
 }
@@ -1073,7 +1114,9 @@ impl ChildEnv {
 	/// environment, and with stderr piped.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
-	/// to inherited, so a caller that leaves them alone MUST redirect them.
+	/// to inherited, so a caller that leaves them alone MUST redirect them. As
+	/// with [`Host::command`], a command behind a launcher inherits no
+	/// descriptor above 2, and a caller must not map one into it.
 	pub fn command(&self, program: impl AsRef<ffi::OsStr>) -> process::Command {
 		let program = program.as_ref();
 		let mut command = if let Some((launcher, prefix)) =
@@ -1081,6 +1124,8 @@ impl ChildEnv {
 		{
 			let mut command = process::Command::new(launcher);
 			command.args(prefix).arg(program);
+			#[cfg(unix)]
+			confine_descriptors(&mut command);
 			command
 		} else {
 			process::Command::new(program)
@@ -1101,6 +1146,12 @@ impl ChildEnv {
 			command.envs(self.env.iter().map(|(key, value)| (key, value)));
 		}
 		command
+	}
+
+	/// What a child built by [`ChildEnv::command`] gets as a standard stream for
+	/// `file`; see [`Host::child_input`].
+	pub fn child_input(&self, file: File) -> io::Result<File> {
+		confine_child_input(self.wrapper.as_deref(), self.path_policy.as_deref(), file)
 	}
 
 	/// Drains a child's piped stderr into the command's standard error on a
@@ -1882,6 +1933,194 @@ mod testing {
 			!command
 				.get_envs()
 				.any(|(key, _)| key == std::ffi::OsStr::new("SECRET"))
+		);
+	}
+
+	/// A wrapper that starts children through a launcher (the sandbox is on) or,
+	/// with none, only takes part in their environment.
+	#[cfg(unix)]
+	struct OptionalLauncher(Option<&'static str>);
+
+	#[cfg(unix)]
+	impl SpawnWrapper for OptionalLauncher {
+		fn launcher(&self) -> Option<(&std::ffi::OsStr, &[OsString])> {
+			self
+				.0
+				.map(|launcher| (std::ffi::OsStr::new(launcher), &[] as &[OsString]))
+		}
+
+		fn env_allowed(&self, _key: &str) -> bool {
+			true
+		}
+	}
+
+	/// Gives `check` a host and a shell script that tells whether the script's
+	/// process sees a descriptor this process left open without close-on-exec.
+	/// `check` runs behind a launcher, where the answer must be `absent`, and in
+	/// two unsandboxed controls (a wrapper without a launcher, no wrapper),
+	/// where it must be `visible`.
+	#[cfg(unix)]
+	fn assert_only_launched_children_are_sealed(check: impl Fn(Host, &str) -> i32, name: &str) {
+		use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+		let null = File::open("/dev/null").expect("open the null device");
+		// SAFETY: `F_DUPFD` only reads `null` and returns a new descriptor.
+		let number = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 100) };
+		assert!(number >= 100, "{}", io::Error::last_os_error());
+		// SAFETY: `fcntl` just returned `number`, and nothing else owns it.
+		let _leaked = unsafe { fd::OwnedFd::from_raw_fd(number) };
+		let probe = format!("if [ -e /dev/fd/{number} ]; then echo visible; else echo absent; fi");
+
+		for (wrapper, expected) in [
+			(Some(OptionalLauncher(Some("/usr/bin/env"))), "absent\n"),
+			(Some(OptionalLauncher(None)), "visible\n"),
+			(None, "visible\n"),
+		] {
+			let launcher = wrapper.as_ref().map(|wrapper| wrapper.0);
+			let (mut host, capture) = Host::for_test(name, "operand\n", "/");
+			if let Some(wrapper) = wrapper {
+				host.set_test_spawn_wrapper(Arc::new(wrapper));
+			}
+			let code = check(host, &probe);
+			assert_eq!(code, 0, "{name}, wrapper {launcher:?}: {}", capture.err());
+			assert_eq!(capture.out(), expected, "{name}, wrapper {launcher:?}");
+		}
+	}
+
+	/// Runs the utility `U` on `host` with `args`.
+	#[cfg(unix)]
+	fn run_on<U: Utility>(mut host: Host, args: &[&str]) -> i32 {
+		let argv = iter::once(U::NAME)
+			.chain(args.iter().copied())
+			.map(OsString::from)
+			.collect();
+		let argv = U::rewrite_argv(argv).expect("rewrite the arguments");
+		let Ok(parsed) = U::try_parse_from(argv) else {
+			panic!("{} rejects {args:?}", U::NAME);
+		};
+		run_caught::<U>(parsed, &mut host)
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_xargs_children_do_not_inherit_host_descriptors() {
+		use crate::xargs::Xargs;
+
+		assert_only_launched_children_are_sealed(
+			|host, probe| run_on::<Xargs>(host, &["/bin/sh", "-c", probe]),
+			Xargs::NAME,
+		);
+	}
+
+	/// Both forms: one launch per file (`;`) and one for a batch (`+`).
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_find_exec_children_do_not_inherit_host_descriptors() {
+		use crate::find::Find;
+
+		for end in [&[";"][..], &["{}", "+"]] {
+			assert_only_launched_children_are_sealed(
+				|host, probe| {
+					let mut args = vec![".", "-maxdepth", "0", "-exec", "/bin/sh", "-c", probe];
+					args.extend(end);
+					run_on::<Find>(host, &args)
+				},
+				Find::NAME,
+			);
+		}
+	}
+
+	/// A builtin's child behind a launcher does not start with a directory as a
+	/// standard stream. It does with an ordinary file, and an unsandboxed child
+	/// starts with either.
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_builtin_children_never_get_a_directory_stream() {
+		use std::process::{Command, Stdio};
+
+		let dir = tempfile::tempdir().expect("temporary directory");
+		let file = dir.path().join("input");
+		std::fs::write(&file, "").expect("write the input file");
+		let start = |mut command: Command, stream: &Path| {
+			command
+				.args(["-c", ":"])
+				.stdin(File::open(stream).expect("open the stream"))
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.status()
+		};
+		for launcher in [Some("/usr/bin/env"), None] {
+			let (mut host, _) = Host::for_test("test", "", "/");
+			host.set_test_spawn_wrapper(Arc::new(OptionalLauncher(launcher)));
+			let builders: [&dyn Fn() -> Command; 2] =
+				[&|| host.command("/bin/sh"), &|| host.child_env().command("/bin/sh")];
+			for command in builders {
+				let status = start(command(), &file).expect("start with a file");
+				assert!(status.success(), "launcher {launcher:?}");
+				let started = start(command(), dir.path());
+				if launcher.is_some() {
+					let error = started.expect_err("a directory is refused");
+					assert_eq!(error.raw_os_error(), Some(libc::EISDIR));
+				} else {
+					assert!(started.expect("start with a directory").success());
+				}
+			}
+		}
+	}
+
+	/// A builtin's child behind a launcher reads the file it is given but cannot
+	/// write it through that descriptor. An unsandboxed child can.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn sandboxed_builtin_children_cannot_write_their_input() {
+		let dir = tempfile::tempdir().expect("temporary directory");
+		let path = dir.path().join("input");
+		for (launcher, after) in [(Some("/usr/bin/env"), "original"), (None, "changed\n")] {
+			let (mut host, _) = Host::for_test("test", "", "/");
+			host.set_test_spawn_wrapper(Arc::new(OptionalLauncher(launcher)));
+			let env = host.child_env();
+			let open = || File::open(&path).expect("open the input");
+			for through_env in [false, true] {
+				std::fs::write(&path, "original").expect("write the input");
+				let (mut command, input) = if through_env {
+					(env.command("/bin/sh"), env.child_input(open()))
+				} else {
+					(host.command("/bin/sh"), host.child_input(open()))
+				};
+				let output = command
+					.args(["-c", "/bin/cat; echo changed >/proc/self/fd/0"])
+					.stdin(input.expect("confine the input"))
+					.output()
+					.expect("run the child");
+				assert_eq!(output.stdout, b"original", "launcher {launcher:?}");
+				let left = std::fs::read_to_string(&path).expect("read the input");
+				assert_eq!(left, after, "launcher {launcher:?}");
+			}
+		}
+	}
+
+	/// `sort --compress-program` starts its children through [`ChildEnv`].
+	///
+	/// [`ChildEnv`]: super::ChildEnv
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_child_env_children_do_not_inherit_host_descriptors() {
+		assert_only_launched_children_are_sealed(
+			|mut host, probe| {
+				let output = host
+					.child_env()
+					.command("/bin/sh")
+					.args(["-c", probe])
+					.stdin(std::process::Stdio::null())
+					.output()
+					.expect("run the probe");
+				host
+					.stdout
+					.write_all(&output.stdout)
+					.expect("capture the answer");
+				output.status.code().expect("the probe exits")
+			},
+			"child-env",
 		);
 	}
 

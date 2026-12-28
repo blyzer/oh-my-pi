@@ -38,7 +38,7 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 		// Expand the PS4 prompt variable to get our prefix.
 		let mut prefix = self
 			.as_mut()
-			.expand_prompt_var("PS4", "")
+			.expand_prompt_var("PS4", "", params)
 			.await
 			.unwrap_or_default();
 

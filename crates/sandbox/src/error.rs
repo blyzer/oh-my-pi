@@ -418,6 +418,17 @@ pub enum SandboxError {
 		/// Unresolved executable name.
 		program: OsString,
 	},
+	/// The omp image that launchers start as the sandbox helper is gone.
+	#[error(
+		"sandbox backend {backend} cannot start its helper: the running omp binary {path} was \
+		 replaced or removed; restart omp"
+	)]
+	HelperMissing {
+		/// Backend that needs the helper.
+		backend: Backend,
+		/// Path the running image had.
+		path:    PathBuf,
+	},
 	/// The hidden same-binary sandbox child received a malformed argv contract.
 	#[error("invalid hidden sandbox child arguments")]
 	InvalidSandboxChildArguments,

@@ -21,7 +21,7 @@ fn helper_argv_contract_carries_owned_policy_artifacts() {
 		.expect("Landlock plan");
 	let argv = plan.argv();
 	assert_eq!(argv[1], omp_sandbox::HIDDEN_CHILD_ARG);
-	assert_eq!(argv[2], "@omp-sandbox-bpf@");
+	assert_eq!(argv[2], "disabled-strict");
 	assert_eq!(argv[3], "--landlock");
 	assert_eq!(argv[4], "@omp-sandbox-landlock-policy@");
 	assert_eq!(argv[5], "--");
@@ -34,6 +34,19 @@ fn helper_argv_contract_carries_owned_policy_artifacts() {
 			caveat.capability.is_none() && caveat.message.as_str().contains("/proc")
 		})
 	);
+}
+
+/// Without a process namespace an open network keeps the filter that denies
+/// signals.
+#[test]
+fn open_network_keeps_the_signal_denying_filter() {
+	let mut spec = SandboxSpec::new(executable());
+	spec.set_network(NetworkMode::Enabled);
+	spec.tolerate_missing(Capability::IpcRestrict);
+	let plan = Runner::for_backend(Backend::Landlock)
+		.compile(&spec)
+		.expect("Landlock plan");
+	assert_eq!(plan.argv()[2], "enabled");
 }
 
 #[test]

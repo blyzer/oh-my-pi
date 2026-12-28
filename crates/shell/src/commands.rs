@@ -204,8 +204,110 @@ impl<SE: extensions::ShellExtensions> ops::DerefMut for ShellForCommand<'_, SE> 
 /// launches a program the policy hides, whatever the sandbox backend would
 /// let it exec. A program that a utility builtin (`xargs`) or another
 /// program starts is outside this check.
-#[allow(unused_variables, reason = "argv0 is only used on unix platforms")]
+///
+/// Fails with [`ErrorKind::SandboxDescriptor`] when a command behind a
+/// launcher would get a directory or another descriptor that gives access to
+/// the host outside its sandbox.
+///
+/// # Descriptors
+///
+/// On Unix, a command behind a spawn wrapper's launcher is sealed: it inherits
+/// only the descriptors of the shell's own table. A caller must not add a
+/// `pre_exec` closure that creates or maps descriptors to the result.
 pub fn compose_std_command<S: AsRef<OsStr>, SE: extensions::ShellExtensions>(
+	context: &ExecutionContext<'_, SE>,
+	command_name: &str,
+	argv0: &str,
+	args: &[S],
+	empty_env: bool,
+) -> Result<process::Command, error::Error> {
+	#[allow(unused_mut, reason = "only mutated on unix platforms")]
+	let mut cmd = compose_unsealed_command(context, command_name, argv0, args, empty_env)?;
+	#[cfg(unix)]
+	seal_wrapped_command(context, &mut cmd);
+	Ok(cmd)
+}
+
+/// Keeps a command that starts behind a spawn wrapper's launcher from
+/// inheriting any descriptor above 2 that the shell's own table does not pass,
+/// such as one the host opened without close-on-exec. The table holds
+/// redirections and process substitutions under their child numbers, as
+/// `inject_fds` maps them.
+///
+/// Call this after every other `pre_exec` closure is installed: closures run
+/// in the order they were added, and a descriptor created after the seal would
+/// escape it. Without a launcher the command is not sandboxed, whether there is
+/// no wrapper or one that only filters the environment, and is left as it is.
+#[cfg(unix)]
+fn seal_wrapped_command<SE: extensions::ShellExtensions>(
+	context: &ExecutionContext<'_, SE>,
+	cmd: &mut process::Command,
+) {
+	let launcher = context.params.spawn_wrapper().and_then(|w| w.launcher());
+	if launcher.is_some() {
+		let declared = context.iter_fds().map(|(fd, _)| fd).collect();
+		omp_core::fd_seal::seal_undeclared(cmd, declared);
+	}
+}
+
+/// Refuses a launch behind a spawn wrapper's launcher when a descriptor the
+/// command would get reaches past the sandbox (see
+/// [`sys::commands::host_access_fault`]), as after `exec 3<.`. The seal passes
+/// what the shell's table declares, so the table itself must be harmless. A
+/// standard stream the table leaves out is inherited from this process and is
+/// examined there.
+#[cfg(unix)]
+fn refuse_host_access_descriptors<SE: extensions::ShellExtensions>(
+	context: &ExecutionContext<'_, SE>,
+) -> Result<(), error::Error> {
+	use std::os::fd::AsRawFd as _;
+
+	let check = |descriptor: ShellFd, source| match sys::commands::host_access_fault(source)? {
+		Some(kind) => Err(error::Error::from(ErrorKind::SandboxDescriptor { descriptor, kind })),
+		None => Ok(()),
+	};
+	let mut inherited = [true; 3];
+	for (descriptor, file) in context.iter_fds() {
+		if let Some(stream) = usize::try_from(descriptor)
+			.ok()
+			.and_then(|index| inherited.get_mut(index))
+		{
+			*stream = false;
+		}
+		check(descriptor, file.try_borrow_as_fd()?.as_raw_fd())?;
+	}
+	for (descriptor, inherited) in (OpenFiles::STDIN_FD..).zip(inherited) {
+		if inherited {
+			check(descriptor, descriptor)?;
+		}
+	}
+	Ok(())
+}
+
+/// The file a command behind a launcher gets for `file` (see
+/// [`sys::commands::confine_input`]). Without a path policy nothing says that
+/// the command may write the file, so it is treated as protected.
+///
+/// A file that a redirection opened behind the launcher passes as it is: the
+/// redirection already put the copy in its place. This check is for the rest,
+/// such as a descriptor kept from a run without a launcher. Each launch copies
+/// such a file anew from the shell's offset.
+#[cfg(unix)]
+fn confined_file<SE: extensions::ShellExtensions>(
+	context: &ExecutionContext<'_, SE>,
+	file: OpenFile,
+) -> Result<OpenFile, error::Error> {
+	let policy = context.params.path_policy();
+	let file = sys::commands::confine_input(file.try_clone_to_owned()?.into(), |path| {
+		policy.is_some_and(|policy| policy.admits_write(path))
+	})?;
+	Ok(file.into())
+}
+
+/// [`compose_std_command`] without the descriptor seal, for a caller that adds
+/// further `pre_exec` closures and then seals the command itself.
+#[allow(unused_variables, reason = "argv0 is only used on unix platforms")]
+fn compose_unsealed_command<S: AsRef<OsStr>, SE: extensions::ShellExtensions>(
 	context: &ExecutionContext<'_, SE>,
 	command_name: &str,
 	argv0: &str,
@@ -228,6 +330,11 @@ pub fn compose_std_command<S: AsRef<OsStr>, SE: extensions::ShellExtensions>(
 		policy.check_read(program)?;
 	}
 	let wrapper = context.params.spawn_wrapper();
+	let sandboxed = wrapper.is_some_and(|wrapper| wrapper.launcher().is_some());
+	#[cfg(unix)]
+	if sandboxed {
+		refuse_host_access_descriptors(context)?;
+	}
 	if let Some(wrapper) = wrapper {
 		wrapper.observe_launch(&|| program().map(Cow::Borrowed), &mut args.iter().map(AsRef::as_ref));
 	}
@@ -298,38 +405,43 @@ pub fn compose_std_command<S: AsRef<OsStr>, SE: extensions::ShellExtensions>(
 		}
 	}
 
-	// Redirect stdin, if applicable.
-	match context.try_fd(OpenFiles::STDIN_FD) {
-		None => (),
-		Some(stdin_file) => {
-			let as_stdio = stdin_file.into_stdio()?;
-			cmd.stdin(as_stdio);
-		},
-	}
+	let child_file = |file: OpenFile| -> Result<OpenFile, error::Error> {
+		#[cfg(unix)]
+		if sandboxed {
+			return confined_file(context, file);
+		}
+		Ok(file)
+	};
+	// A stream the table leaves out is inherited from this process. A sandboxed
+	// command gets that one on the same terms as the others.
+	let child_stream = |fd: ShellFd, inherited: fn() -> OpenFile| {
+		context
+			.try_fd(fd)
+			.or_else(|| sandboxed.then(inherited))
+			.map(child_file)
+			.transpose()
+	};
 
-	// Redirect stdout, if applicable.
-	match context.try_fd(OpenFiles::STDOUT_FD) {
-		None => (),
-		Some(stdout_file) => {
-			let as_stdio = stdout_file.into_stdio()?;
-			cmd.stdout(as_stdio);
-		},
+	// Redirect the standard streams, if applicable.
+	if let Some(stdin_file) = child_stream(OpenFiles::STDIN_FD, || io::stdin().into())? {
+		cmd.stdin(stdin_file.into_stdio()?);
 	}
-
-	// Redirect stderr, if applicable.
-	match context.try_fd(OpenFiles::STDERR_FD) {
-		None => {},
-		Some(stderr_file) => {
-			let as_stdio = stderr_file.into_stdio()?;
-			cmd.stderr(as_stdio);
-		},
+	if let Some(stdout_file) = child_stream(OpenFiles::STDOUT_FD, || io::stdout().into())? {
+		cmd.stdout(stdout_file.into_stdio()?);
+	}
+	if let Some(stderr_file) = child_stream(OpenFiles::STDERR_FD, || io::stderr().into())? {
+		cmd.stderr(stderr_file.into_stdio()?);
 	}
 
 	// Inject any other fds.
-	let other_files = context.iter_fds().filter(|(fd, _)| {
-		*fd != OpenFiles::STDIN_FD && *fd != OpenFiles::STDOUT_FD && *fd != OpenFiles::STDERR_FD
-	});
-	cmd.inject_fds(other_files)?;
+	let other_files = context
+		.iter_fds()
+		.filter(|(fd, _)| {
+			*fd != OpenFiles::STDIN_FD && *fd != OpenFiles::STDOUT_FD && *fd != OpenFiles::STDERR_FD
+		})
+		.map(|(fd, file)| Ok((fd, child_file(file)?)))
+		.collect::<Result<Vec<_>, error::Error>>()?;
+	cmd.inject_fds(other_files.into_iter())?;
 	#[cfg(unix)]
 	if context.params.protect_host_process() {
 		builtins::ulimit::apply_virtual_limits(context.shell, &mut cmd);
@@ -711,7 +823,7 @@ pub(crate) fn execute_external_command(
 	// command) unless the caller specified an explicit override.
 	let argv0 = argv0_override.unwrap_or(context.command_name.as_str());
 	#[allow(unused_mut, reason = "only mutated on unix platforms")]
-	let mut cmd = compose_std_command(
+	let mut cmd = compose_unsealed_command(
 		&context,
 		executable_path,
 		argv0,
@@ -768,6 +880,11 @@ pub(crate) fn execute_external_command(
 			}
 		},
 	}
+
+	// Last, after the session and terminal closures above. A reparented launch
+	// runs it in the grandchild, the process that goes on to `exec`.
+	#[cfg(unix)]
+	seal_wrapped_command(&context, &mut cmd);
 
 	match sys::process::spawn(cmd) {
 		Ok(child) => {
@@ -1344,6 +1461,364 @@ mod sandbox_tests {
 			launch("/bin/echo", &["-n", "https://example.com", "e"]),
 		]);
 
+		Ok(())
+	}
+
+	/// A descriptor of the host that an unsealed `exec` passes on: open without
+	/// close-on-exec, at a number the shell's own table does not use.
+	#[cfg(unix)]
+	fn inheritable_host_fd() -> io::Result<std::os::fd::OwnedFd> {
+		use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+		let file = fs::File::open("/dev/null")?;
+		// SAFETY: `F_DUPFD` only reads `file` and returns a new descriptor.
+		let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+		if fd < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: `fcntl` just returned `fd`, and nothing else owns it.
+		Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+	}
+
+	/// Runs `script` as [`try_fd_script`] does and expects it to succeed.
+	#[cfg(unix)]
+	async fn run_fd_script(
+		script: &str,
+		dir: &Path,
+		wrapper: Option<Arc<dyn SpawnWrapper>>,
+		detach_reparent: bool,
+	) -> crate::TestResult<()> {
+		let (success, stderr) = try_fd_script(script, dir, wrapper, detach_reparent).await?;
+		assert!(success, "script failed: {script}: {stderr}");
+		Ok(())
+	}
+
+	/// Runs `script` in `dir` under a protected root shell, as envd does, with
+	/// `wrapper` installed for its external commands. Returns whether it
+	/// succeeded, and its standard error.
+	#[cfg(unix)]
+	async fn try_fd_script(
+		script: &str,
+		dir: &Path,
+		wrapper: Option<Arc<dyn SpawnWrapper>>,
+		detach_reparent: bool,
+	) -> crate::TestResult<(bool, String)> {
+		use std::io::{Read as _, Seek as _};
+
+		let mut stderr = tempfile::tempfile()?;
+		let mut shell: Shell = Shell::builder()
+			.builtins(builtins::default_builtins())
+			.build()
+			.await?;
+		shell.set_working_dir(dir)?;
+		let mut params = shell.default_exec_params();
+		params.set_protect_host_process(true);
+		params.detach_reparent = detach_reparent;
+		params.set_fd(OpenFiles::STDERR_FD, stderr.try_clone()?.into());
+		if let Some(wrapper) = wrapper {
+			params.set_spawn_wrapper(wrapper);
+		}
+		let result = shell
+			.run_string(script, &SourceInfo::from("(descriptor seal test)"), &params)
+			.await?;
+		stderr.rewind()?;
+		let mut text = String::new();
+		stderr.read_to_string(&mut text)?;
+		Ok((result.is_success(), text))
+	}
+
+	/// A command behind a launcher never starts with a directory of the host as
+	/// a descriptor, however the shell starts it: from there it could walk the
+	/// host's mounts past its sandbox. The same launches run without a launcher
+	/// and see the descriptor, so the refusal is what stops them.
+	#[cfg(unix)]
+	// `read < <(…)` blocks its thread until the substituted command writes.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn wrapped_commands_never_get_a_directory_descriptor() -> crate::TestResult<()> {
+		// Leaves `ran` in the working directory when it runs with the descriptor.
+		let probe = |fd| std::format!("/bin/sh -c '[ -e /dev/fd/{fd} ] && : >ran'");
+		let three = probe(3);
+		for (script, detach_reparent) in [
+			(std::format!("{three} 3<."), false),
+			(std::format!("{three} 3</"), false),
+			(std::format!("{} <.", probe(0)), false),
+			(std::format!("{} 1<.", probe(1)), false),
+			(std::format!("{} 2<.", probe(2)), false),
+			(std::format!("exec 3<.\n{three}"), false),
+			(std::format!("exec 3<.\n{three} | :"), false),
+			(std::format!("exec 3<.\n: | {three}"), false),
+			(std::format!("exec 3<.\n{three} &\nwait"), false),
+			(std::format!("exec 3<.\nsubst=$({three})"), false),
+			(std::format!("exec 3<.\nread -r line < <({three})"), false),
+			(std::format!("exec 3<.\n(exec -a probe {three})"), false),
+			(std::format!("exec 3<.\nexec {three}"), false),
+			// The substitution reads to end of file, so it waits for the grandchild.
+			(std::format!("exec 3<.\nsubst=$({three})"), true),
+		] {
+			let no_launcher = Arc::new(ArgsRecorder(Launches::default()));
+			let wrappers: [(Option<Arc<dyn SpawnWrapper>>, bool); 3] = [
+				(None, true),
+				(Some(no_launcher), true),
+				(Some(Arc::new(EnvWrapper::default())), false),
+			];
+			for (wrapper, runs) in wrappers {
+				let dir = tempfile::tempdir()?;
+				let (_, stderr) = try_fd_script(&script, dir.path(), wrapper, detach_reparent).await?;
+				assert_eq!(dir.path().join("ran").exists(), runs, "{script}: {stderr}");
+			}
+		}
+		Ok(())
+	}
+
+	/// A command behind a launcher cannot write a file through the read-only
+	/// descriptor it was given, and still reads it from the shell's offset.
+	/// Where the path policy admits writing, and without a launcher, it gets
+	/// the file itself: there the same script changes it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn wrapped_commands_cannot_reopen_a_read_only_file_for_writing() -> crate::TestResult<()> {
+		let admit_all: Arc<dyn PathPolicy> = Arc::new(HiddenRoot(PathBuf::from("/nonexistent")));
+		for (wrapped, policy, changes) in
+			[(true, None, false), (true, Some(admit_all), true), (false, None, true)]
+		{
+			for (script, seen) in [
+				("/bin/sh -c '/bin/cat; echo changed >/proc/self/fd/0' <input >seen", "one\ntwo\n"),
+				(
+					"exec 3<input; read -r line <&3
+					/bin/sh -c '/bin/cat <&3; echo changed >/proc/self/fd/3' >seen",
+					"two\n",
+				),
+			] {
+				let dir = tempfile::tempdir()?;
+				let input = dir.path().join("input");
+				fs::write(&input, "one\ntwo\n")?;
+				let mut shell: Shell = Shell::builder()
+					.builtins(builtins::default_builtins())
+					.build()
+					.await?;
+				shell.set_working_dir(dir.path())?;
+				let mut params = shell.default_exec_params();
+				params.set_fd(OpenFiles::STDERR_FD, crate::openfiles::null()?);
+				if wrapped {
+					params.set_spawn_wrapper(Arc::new(EnvWrapper::default()));
+				}
+				if let Some(policy) = &policy {
+					params.set_path_policy(policy.clone());
+				}
+				shell
+					.run_string(script, &SourceInfo::from("(read-only input test)"), &params)
+					.await?;
+				let case = std::format!("{script}, wrapped: {wrapped}, changes: {changes}");
+				assert_eq!(fs::read_to_string(dir.path().join("seen"))?, seen, "{case}");
+				assert_eq!(fs::read_to_string(&input)? != "one\ntwo\n", changes, "{case}");
+			}
+		}
+		Ok(())
+	}
+
+	/// Commands and builtins that share an open file go on where the last one
+	/// stopped, behind a launcher too, where a protected file is replaced by a
+	/// copy. The script's own output without a launcher says what is right.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn wrapped_commands_share_the_offset_of_an_open_file() -> crate::TestResult<()> {
+		let lines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+		// More than is copied into memory.
+		let large = (64 << 20) + 1;
+		for (script, size) in [
+			("{ /usr/bin/head -1; /bin/cat; } <input >out", None),
+			("{ read -r a; echo \"read $a\"; /bin/cat; } <input >out", None),
+			("while read -r a; do echo \"read $a\"; /usr/bin/head -1; done <input >out", None),
+			("f() { /usr/bin/head -1; /usr/bin/head -1; }; f <input >out", None),
+			("{ /usr/bin/head -1 | /bin/cat; /bin/cat | /bin/cat; } <input >out", None),
+			("exec 3<input; /usr/bin/head -1 <&3 >out; /bin/cat <&3 >>out", None),
+			(
+				"exec 3<input 4<&3; /usr/bin/head -1 <&3 >out; read -r a <&4; echo \"read $a\" >>out
+				/usr/bin/head -1 <&4 >>out; /bin/cat <&3 >>out",
+				None,
+			),
+			(
+				"exec 3<input 4</dev/fd/3; /usr/bin/head -1 <&3 >out; /usr/bin/head -1 <&4 >>out
+				/bin/cat <&3 >>out",
+				None,
+			),
+			(
+				"exec 3<input; (/usr/bin/head -1 <&3) >out; a=$(/usr/bin/head -1 <&3)
+				mapfile -n 1 -u 3 b; echo \"substituted $a, mapped ${b[0]}\" >>out; /bin/cat <&3 >>out",
+				None,
+			),
+			(
+				"exec 3<input 4<&3; /usr/bin/head -1 <&3 >out; read -r a <&4; echo \"read $a\" >>out
+				/usr/bin/head -1 <&4 >>out; /bin/cat <&3 | /usr/bin/cksum >>out",
+				Some(large),
+			),
+		] {
+			let mut outputs = Vec::new();
+			for wrapped in [false, true] {
+				let dir = tempfile::tempdir()?;
+				let input = dir.path().join("input");
+				fs::write(&input, lines)?;
+				if let Some(size) = size {
+					fs::File::options()
+						.write(true)
+						.open(&input)?
+						.set_len(size)?;
+				}
+				let wrapper = wrapped.then(|| Arc::new(EnvWrapper::default()) as Arc<dyn SpawnWrapper>);
+				run_fd_script(script, dir.path(), wrapper, false).await?;
+				outputs.push(fs::read_to_string(dir.path().join("out"))?);
+			}
+			assert!(outputs[0].contains("one\n"), "the reference read nothing: {script}");
+			assert_eq!(outputs[1], outputs[0], "{script}");
+		}
+		Ok(())
+	}
+
+	/// The refusal names the descriptor, fails the command and is not observed
+	/// as a launch.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn directory_descriptor_refusal_names_the_descriptor() -> crate::TestResult<()> {
+		let dir = tempfile::tempdir()?;
+		for (script, descriptor) in [("/bin/echo x 3<.", 3), ("/bin/cat <.", 0)] {
+			let wrapper = Arc::new(EnvWrapper::default());
+			let (success, stderr) =
+				try_fd_script(script, dir.path(), Some(wrapper.clone()), false).await?;
+			assert!(!success, "{script}");
+			let expected = std::format!(
+				"cannot pass descriptor {descriptor} to a sandboxed command: it is a directory"
+			);
+			assert!(stderr.contains(&expected), "{script}: {stderr}");
+			assert!(wrapper.observed.lock().is_empty(), "{script}");
+		}
+		Ok(())
+	}
+
+	/// Asks an external command, on every path that starts one, whether it sees
+	/// a host descriptor, and expects `answer` from each.
+	#[cfg(unix)]
+	async fn assert_host_fd_on_every_path(
+		wrapper: Option<Arc<dyn SpawnWrapper>>,
+		answer: &str,
+	) -> crate::TestResult<()> {
+		use std::os::fd::AsRawFd as _;
+
+		let host_fd = inheritable_host_fd()?;
+		let probe = std::format!(
+			"/bin/sh -c 'if [ -e /dev/fd/{} ]; then echo visible; else echo absent; fi'",
+			host_fd.as_raw_fd()
+		);
+		let dir = tempfile::tempdir()?;
+		let script = std::format!(
+			"{probe} >simple
+			{probe} | /bin/cat >first_stage
+			: | {probe} >last_stage
+			{probe} >background &
+			wait
+			subst=$({probe})
+			echo \"$subst\" >command_substitution
+			/bin/cat <({probe}) >process_substitution
+			(exec -a probe {probe}) >exec_in_subshell
+			exec {probe} >exec_in_root"
+		);
+		run_fd_script(&script, dir.path(), wrapper.clone(), false).await?;
+		// The substitution reads to end of file, so it waits for the grandchild.
+		let script = std::format!("subst=$({probe})\necho \"$subst\" >reparented");
+		run_fd_script(&script, dir.path(), wrapper, true).await?;
+
+		for path in [
+			"simple",
+			"first_stage",
+			"last_stage",
+			"background",
+			"command_substitution",
+			"process_substitution",
+			"exec_in_subshell",
+			"exec_in_root",
+			"reparented",
+		] {
+			let seen = fs::read_to_string(dir.path().join(path))?;
+			assert_eq!(seen.trim_end(), answer, "host descriptor in `{path}`");
+		}
+		Ok(())
+	}
+
+	/// A command behind a launcher does not inherit a descriptor the host left
+	/// open without close-on-exec, however the shell starts it.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn wrapped_commands_do_not_inherit_host_descriptors() -> crate::TestResult<()> {
+		assert_host_fd_on_every_path(Some(Arc::new(EnvWrapper::default())), "absent").await
+	}
+
+	/// Without a launcher nothing is sealed, so the same probe sees the
+	/// descriptor: with no wrapper, and with one that has no launcher and so
+	/// only observes launches and filters the environment. This also proves that
+	/// the probe can tell the difference.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn unwrapped_commands_still_inherit_host_descriptors() -> crate::TestResult<()> {
+		assert_host_fd_on_every_path(None, "visible").await?;
+		let no_launcher = ArgsRecorder(Launches::default());
+		assert_host_fd_on_every_path(Some(Arc::new(no_launcher)), "visible").await
+	}
+
+	/// The seal keeps what the shell passes on purpose: a process substitution,
+	/// a redirection of one command, and one `exec` made for the whole shell.
+	/// Unwrapped commands read the same.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn wrapped_commands_keep_descriptors_the_shell_passes() -> crate::TestResult<()> {
+		let script = "/bin/cat <(/bin/echo substituted) >substitution
+			/bin/sh -c '/bin/cat <&5' 5<input >redirection
+			exec 6<input
+			/bin/sh -c '/bin/cat <&6' >persistent";
+		for wrapped in [true, false] {
+			let dir = tempfile::tempdir()?;
+			fs::write(dir.path().join("input"), "from file\n")?;
+			let wrapper = wrapped.then(|| Arc::new(EnvWrapper::default()) as Arc<dyn SpawnWrapper>);
+			run_fd_script(script, dir.path(), wrapper, false).await?;
+			for (path, expected) in [
+				("substitution", "substituted\n"),
+				("redirection", "from file\n"),
+				("persistent", "from file\n"),
+			] {
+				let read = fs::read_to_string(dir.path().join(path))?;
+				assert_eq!(read, expected, "`{path}`, wrapped: {wrapped}");
+			}
+		}
+		Ok(())
+	}
+
+	/// Commands that `compgen` starts for a script go through the script's
+	/// spawn wrapper, so they run in its sandbox.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn completion_commands_reach_the_spawn_wrapper() -> crate::TestResult<()> {
+		for script in [
+			"compgen -W '$(/bin/echo word)'",
+			"compgen -C '/bin/echo word'",
+			"f() { COMPREPLY=(\"$(/bin/echo word)\"); }; compgen -F f",
+		] {
+			let mut shell: Shell = Shell::builder()
+				.builtins(builtins::default_builtins())
+				.build()
+				.await?;
+			let recorder = Arc::new(ArgsRecorder(Launches::default()));
+			let mut params = shell.default_exec_params();
+			params.set_spawn_wrapper(recorder.clone());
+			params.set_fd(OpenFiles::STDOUT_FD, crate::openfiles::null()?);
+			shell
+				.run_string(script, &SourceInfo::from("(completion test)"), &params)
+				.await?;
+			let programs: Vec<_> = recorder
+				.0
+				.lock()
+				.iter()
+				.map(|(program, _)| program.clone())
+				.collect();
+			assert_eq!(programs, [Some(PathBuf::from("/bin/echo"))], "{script}");
+		}
 		Ok(())
 	}
 

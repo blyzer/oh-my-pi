@@ -1,6 +1,6 @@
 use std::{
 	fs::{self, OpenOptions},
-	io::Write,
+	io::{Read, Write},
 	path::{Path, PathBuf},
 };
 
@@ -120,8 +120,9 @@ impl FcCommand {
 
 		let editor = self.editor_name(&context);
 		if editor.as_deref() != Some("-") {
-			let temp_file = FcTempFile::create(context.params.path_policy())?;
-			fs::write(temp_file.path(), commands)?;
+			let (temp_file, mut script) = FcTempFile::create(context.params.path_policy())?;
+			script.write_all(commands.as_bytes())?;
+			drop(script);
 
 			let edit_cmd =
 				format!("{} {}", editor.as_deref().unwrap_or("vi"), shell_quote_path(temp_file.path()));
@@ -134,7 +135,15 @@ impl FcCommand {
 				return Ok(edit_result);
 			}
 
-			commands = fs::read_to_string(temp_file.path())?;
+			// The editor is the script's choice and may have put a link to any
+			// other file here, so the path policy judges this read too.
+			let mut options = OpenOptions::new();
+			options.read(true);
+			commands.clear();
+			context
+				.shell
+				.open_file(&options, temp_file.path(), &context.params, crate::PathAccess::Read)?
+				.read_to_string(&mut commands)?;
 		}
 
 		let history_mut = context
@@ -388,19 +397,27 @@ struct FcTempFile {
 }
 
 impl FcTempFile {
+	/// Creates the file, through `path_policy` when one is installed, and
+	/// returns it open for writing.
 	fn create(
 		path_policy: Option<&std::sync::Arc<dyn crate::PathPolicy>>,
-	) -> Result<Self, crate::Error> {
+	) -> Result<(Self, fs::File), crate::Error> {
 		let temp_dir = std::env::temp_dir();
 		let process_id = std::process::id();
 
 		for attempt in 0_u32..100 {
 			let path = temp_dir.join(format!("brush-fc-{process_id}-{attempt}.sh"));
-			if let Some(policy) = path_policy {
-				policy.check_write(&path)?;
-			}
-			match OpenOptions::new().write(true).create_new(true).open(&path) {
-				Ok(_) => return Ok(Self { path }),
+			let created = match path_policy {
+				Some(policy) => policy
+					.open(&path, crate::OpenRequest {
+						access:      crate::PathAccess::CreateNew,
+						create_mode: 0o600,
+					})
+					.map_err(std::io::Error::from),
+				None => OpenOptions::new().write(true).create_new(true).open(&path),
+			};
+			match created {
+				Ok(file) => return Ok((Self { path }, file)),
 				Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 				Err(err) => return Err(err.into()),
 			}

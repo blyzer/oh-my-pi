@@ -15,6 +15,7 @@ use crate::{
 	Backend, BackendStatus, Capability, CapabilitySet, Caveat, DegradationPolicy,
 	FilesystemVirtualizationKind, NetworkMode, Plan, ProbeFailure, RUNTIME_READ_ROOTS, SandboxError,
 	SandboxOperation, SandboxSpec, WriteMode,
+	backends::landlock::{self, FilterMode},
 	paths::{insert_path, path_under_any, temp_roots},
 	runner::COMMAND_WRAPPER_PLACEHOLDER,
 };
@@ -29,9 +30,31 @@ const LAUNCHERS: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
 /// growing the argument vector without bound.
 const MAX_SNAPSHOT_ENTRIES: usize = 2048;
 
+/// Where the sandbox sees the helper image: in its private `/dev`, which no
+/// ordinary mask covers.
+const HELPER_PATH: &str = "/dev/omp-sandbox-helper";
+
+/// Mounts the sandbox gets of its own, over whatever the host has there.
+const PRIVATE_VIEWS: [&str; 2] = ["/proc", "/dev"];
+
+/// Guarantees that hold only while `/proc` and `/dev` are the sandbox's own.
+const HOST_VIEW_CAPABILITIES: CapabilitySet =
+	CapabilitySet::one(Capability::ProcIsolate).union(CapabilitySet::one(Capability::TtyDetach));
+
 pub fn compile(
 	spec: &SandboxSpec,
 	program: &Path,
+	requested: CapabilitySet,
+	enforced: CapabilitySet,
+) -> Result<Plan, SandboxError> {
+	let helper = landlock::current_image(Backend::Bubblewrap)?;
+	compile_with_helper(spec, program, helper, requested, enforced)
+}
+
+fn compile_with_helper(
+	spec: &SandboxSpec,
+	program: &Path,
+	helper: PathBuf,
 	requested: CapabilitySet,
 	mut enforced: CapabilitySet,
 ) -> Result<Plan, SandboxError> {
@@ -55,16 +78,9 @@ pub fn compile(
 	if spec.allow_temp {
 		insert_path(&mut temporary_writable, PathBuf::from("/tmp"));
 	}
-	let seccomp_helper = (spec.network == NetworkMode::Disabled
-		|| spec.network == NetworkMode::Outbound)
-		.then(|| {
-			env::current_exe().map_err(|source| SandboxError::BackendIo {
-				backend: Backend::Bubblewrap,
-				operation: SandboxOperation::Compile,
-				source,
-			})
-		})
-		.transpose()?;
+	// The helper installs a seccomp filter in every network mode: the trace and
+	// memory denials do not depend on the network policy.
+	let helper = landlock::existing_helper(Backend::Bubblewrap, helper)?;
 	// A scoped read view starts on an empty root and binds only these paths.
 	let scoped_readable = (!spec.readable.is_empty()).then(|| {
 		let mut readable = runtime_closure(program);
@@ -74,9 +90,8 @@ pub fn compile(
 				.map(PathBuf::from)
 				.filter(|path| path.exists()),
 		);
-		if let Some(helper) = &seccomp_helper {
-			readable.extend(runtime_closure(helper));
-		}
+		// Detached shell jobs run the omp image as their program, by this path.
+		readable.extend(runtime_closure(&helper));
 		readable.extend(spec.readable.iter().cloned());
 		readable.sort();
 		readable.dedup();
@@ -123,7 +138,8 @@ pub fn compile(
 	argv.extend([OsString::from("--new-session"), OsString::from("--unshare-all")]);
 	// Bubblewrap passes inherited descriptors through to the final exec; it has
 	// no `--preserve-fds` flag. Leaving them open preserves shell-injected high
-	// descriptors such as process-substitution fd 63.
+	// descriptors such as process-substitution fd 63, so whoever spawns the
+	// launcher seals the undeclared ones (`omp_core::fd_seal`).
 	if spec.network == NetworkMode::Enabled || spec.network == NetworkMode::Outbound && !scoped_proxy
 	{
 		argv.push(OsString::from("--share-net"));
@@ -142,6 +158,12 @@ pub fn compile(
 
 	argv.extend([OsString::from("--proc"), OsString::from("/proc")]);
 	argv.extend([OsString::from("--dev"), OsString::from("/dev")]);
+	if spec.tty_detach {
+		// `--dev` binds the terminal behind a terminal stdout at /dev/console.
+		// Bubblewrap creates the mount point when it made no such node.
+		argv.extend(["--dev-bind", "/dev/null", "/dev/console"].map(OsString::from));
+	}
+	let private_views_end = argv.len();
 	if spec.allow_temp {
 		for root in &temporary_writable {
 			push_bind(&mut argv, "--bind", root);
@@ -220,9 +242,30 @@ pub fn compile(
 	for directory in absent_denies.masks.keys() {
 		argv.extend([OsString::from("--remount-ro"), directory.as_os_str().to_owned()]);
 	}
-	if seccomp_helper.is_some() {
-		push_bind(&mut argv, "--ro-bind", Path::new(super::landlock::BPF_PLACEHOLDER));
+	let exposes_host = exposes_host_proc_or_dev(&argv[private_views_end..]);
+	if exposes_host {
+		enforced = enforced.difference(HOST_VIEW_CAPABILITIES);
 	}
+	let helper_path = if covers_private_dev(&argv[private_views_end..]) {
+		// Nothing can be mounted at the fixed path, so the helper starts from its
+		// own, which a read denial may hide.
+		if path_under_any(&helper, &spec.read_deny) && !path_under_any(&helper, &spec.read_override) {
+			return Err(SandboxError::EnforcementUnavailable {
+				backend:   Backend::Bubblewrap,
+				authority: "read denial of the omp executable without a private /dev",
+			});
+		}
+		helper
+	} else {
+		// After every mask, so none hides the helper. Only the image itself comes
+		// into view, not the directory that holds it.
+		argv.extend([
+			OsString::from("--ro-bind"),
+			helper.into_os_string(),
+			OsString::from(HELPER_PATH),
+		]);
+		PathBuf::from(HELPER_PATH)
+	};
 	// A scoped read view starts on a private tmpfs. Bind destinations require
 	// writable scaffolding during setup, but that scaffold is not a granted
 	// write scope. Seal only the root mount after setup: explicitly writable
@@ -231,32 +274,52 @@ pub fn compile(
 		argv.extend([OsString::from("--remount-ro"), OsString::from("/")]);
 	}
 
-	argv.push(OsString::from("--"));
-	if let Some(helper) = seccomp_helper {
+	argv.extend([
+		OsString::from("--"),
+		helper_path.into_os_string(),
+		OsString::from(landlock::HIDDEN_CHILD_ARG),
+		FilterMode::for_namespaced_spec(spec).argument(),
+	]);
+	// An enabled network shares the host namespace: a relay there would listen
+	// on the host's own loopback.
+	if spec.network != NetworkMode::Enabled
+		&& let (Some(socket), Some(port)) = (&spec.proxy_socket, spec.proxy_port)
+	{
 		argv.extend([
-			helper.into_os_string(),
-			OsString::from(super::landlock::HIDDEN_CHILD_ARG),
-			OsString::from(super::landlock::BPF_PLACEHOLDER),
+			OsString::from("--proxy-relay"),
+			socket.as_os_str().to_owned(),
+			OsString::from(port.to_string()),
 		]);
-		if let (Some(socket), Some(port)) = (&spec.proxy_socket, spec.proxy_port) {
-			argv.extend([
-				OsString::from("--proxy-relay"),
-				socket.as_os_str().to_owned(),
-				OsString::from(port.to_string()),
-			]);
-		}
-		argv.push(OsString::from("--"));
 	}
+	argv.push(OsString::from("--"));
 	argv.push(program.as_os_str().to_owned());
 	argv.extend(spec.args.iter().cloned());
 
 	let mut plan = Plan::new(Backend::Bubblewrap, requested, enforced, argv, true);
+	plan.add_caveat(Caveat::general(
+		"Bubblewrap seccomp denies ptrace, process_vm access, io_uring, and pidfd signals in every \
+		 network mode, also between processes inside the sandbox",
+	));
+	if spec.network != NetworkMode::Enabled {
+		plan.add_caveat(Caveat::general(
+			"Bubblewrap seccomp denies kill-family signals unless the network is enabled, also \
+			 between processes inside the sandbox",
+		));
+	}
 	if spec.network == NetworkMode::Disabled && spec.unix_sockets.is_empty() {
 		plan.add_caveat(Caveat::general(
 			"Bubblewrap seccomp denies host-reaching socket operations while allowing private Unix \
-			 socketpairs; it also denies ptrace, process_vm access, io_uring, and signals to other \
-			 processes",
+			 socketpairs",
 		));
+	}
+	if exposes_host {
+		for capability in requested.intersection(HOST_VIEW_CAPABILITIES).iter() {
+			plan.add_caveat(Caveat::capability(
+				capability,
+				"Bubblewrap binds a host path over its private /proc or /dev, so host processes or \
+				 terminals may be reachable by path",
+			));
+		}
 	}
 	if !absent_denies.masks.is_empty() {
 		plan.add_caveat(Caveat::general(
@@ -539,14 +602,16 @@ fn plan_absent_read_denies(
 	let mut masks: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
 	let mut unsupported = false;
 	// A scoped view mounts its readable roots, the writable roots and the
-	// one-shot overrides, and nothing else.
+	// one-shot overrides, and nothing else. The private `/proc` and `/dev` cover
+	// the base view, so a host path below them is out of reach already; a
+	// snapshot there would bind the host's entries over the private mount.
 	let mounted = |candidate: &Path| {
-		scoped_readable.is_none_or(|readable| {
-			path_under_any(candidate, readable)
-				|| path_under_any(candidate, writable_roots)
-				|| path_under_any(candidate, &spec.read_override)
-				|| path_under_any(candidate, &spec.write_override)
-		})
+		let in_base_view = scoped_readable.is_none_or(|readable| path_under_any(candidate, readable))
+			&& !PRIVATE_VIEWS.iter().any(|view| candidate.starts_with(view));
+		in_base_view
+			|| path_under_any(candidate, writable_roots)
+			|| path_under_any(candidate, &spec.read_override)
+			|| path_under_any(candidate, &spec.write_override)
 	};
 	for path in spec.read_deny.iter().filter(|path| !path.exists()) {
 		// A path the view never mounts is unreadable already.
@@ -676,6 +741,31 @@ fn push_directory_snapshot(
 	Ok(())
 }
 
+/// Reports whether a bind made after the private `/proc` and `/dev` puts the
+/// host's own back: a bind of either, of an ancestor, or of a path below one.
+///
+/// Reads the compiled mounts, not the specification, so that every route
+/// counts: a writable scope, a one-shot override, and a protected path inside a
+/// scope. A mask has a source other than its target and exposes nothing.
+fn exposes_host_proc_or_dev(mounts: &[OsString]) -> bool {
+	mounts.windows(3).any(|mount| {
+		let target = Path::new(&mount[2]);
+		(mount[0] == "--bind" || mount[0] == "--ro-bind")
+			&& mount[1] == mount[2]
+			&& PRIVATE_VIEWS
+				.iter()
+				.any(|view| target.starts_with(view) || Path::new(view).starts_with(target))
+	})
+}
+
+/// Reports whether a mount made after the private `/dev` covers all of it: the
+/// host's own, a bind of `/`, or a mask.
+fn covers_private_dev(mounts: &[OsString]) -> bool {
+	mounts.windows(3).any(|mount| {
+		(mount[0] == "--bind" || mount[0] == "--ro-bind") && Path::new("/dev").starts_with(&mount[2])
+	})
+}
+
 fn push_bind(argv: &mut Vec<OsString>, option: &str, path: &Path) {
 	argv.push(OsString::from(option));
 	argv.push(path.as_os_str().to_owned());
@@ -759,6 +849,86 @@ mod tests {
 				&& window[2] == "18443"
 				&& window[3] == "--"
 		}));
+	}
+
+	#[test]
+	fn a_helper_image_that_is_gone_is_a_typed_compile_error() {
+		let directory = tempfile::tempdir().expect("directory");
+		let gone = directory.path().join("omp (deleted)");
+		let spec = SandboxSpec::new("/bin/true");
+		let requested = spec.requested_capabilities();
+		let error =
+			compile_with_helper(&spec, Path::new("/bin/true"), gone.clone(), requested, requested)
+				.expect_err("a replaced helper image");
+		assert!(error.to_string().contains("restart omp"), "{error}");
+		assert!(matches!(
+			error,
+			SandboxError::HelperMissing { backend: Backend::Bubblewrap, path } if path == gone
+		));
+	}
+
+	/// A writable `/dev` leaves no private place for the helper, so it starts
+	/// from its own path, and a denial of that path is refused.
+	#[cfg(unix)]
+	#[test]
+	fn a_covered_private_dev_starts_the_helper_from_its_own_path() {
+		let directory = tempfile::tempdir().expect("helper directory");
+		let directory = fs::canonicalize(directory.path()).expect("canonical directory");
+		let helper = directory.join("omp");
+		fs::write(&helper, "image").expect("helper image");
+		let mut spec = SandboxSpec::new("/bin/true");
+		spec.set_write(WriteMode::Scoped);
+		spec.allow_write("/dev").expect("write scope");
+		let requested = spec.requested_capabilities();
+		let program = Path::new("/bin/true");
+		let plan = compile_with_helper(&spec, program, helper.clone(), requested, requested)
+			.expect("plan without a private /dev");
+		let child = plan
+			.argv()
+			.iter()
+			.position(|argument| argument == landlock::HIDDEN_CHILD_ARG)
+			.expect("hidden sandbox child");
+		assert_eq!(Path::new(&plan.argv()[child - 1]), helper);
+		assert!(!plan.argv().iter().any(|argument| argument == HELPER_PATH));
+
+		spec.deny_read(&directory).expect("read denial");
+		let requested = spec.requested_capabilities();
+		assert!(matches!(
+			compile_with_helper(&spec, program, helper, requested, requested),
+			Err(SandboxError::EnforcementUnavailable { backend: Backend::Bubblewrap, .. })
+		));
+	}
+
+	#[test]
+	fn host_proc_and_dev_exposure_is_read_from_the_mounts() {
+		for option in ["--bind", "--ro-bind"] {
+			for path in ["/", "/proc", "/proc/1", "/dev", "/dev/pts"] {
+				let mut mounts = Vec::new();
+				push_bind(&mut mounts, option, Path::new(path));
+				assert!(exposes_host_proc_or_dev(&mounts), "{option} {path}");
+			}
+			for path in ["/home", "/process", "/developer", "/srv/proc"] {
+				let mut mounts = Vec::new();
+				push_bind(&mut mounts, option, Path::new(path));
+				assert!(!exposes_host_proc_or_dev(&mounts), "{option} {path}");
+			}
+		}
+		let mask = ["--ro-bind", DIRECTORY_MASK_PLACEHOLDER, "/proc"].map(OsString::from);
+		assert!(!exposes_host_proc_or_dev(&mask));
+	}
+
+	#[test]
+	fn enabled_network_never_starts_the_relay() {
+		let mut spec = SandboxSpec::new("/bin/true");
+		spec.set_network(NetworkMode::Enabled);
+		spec.tolerate_missing(Capability::IpcRestrict);
+		spec
+			.set_proxy_endpoint(18443, Some(Path::new("/tmp/omp-broker.sock")))
+			.expect("proxy endpoint");
+		let requested = spec.requested_capabilities();
+		let plan = compile(&spec, Path::new("/bin/true"), requested, requested).expect("plan");
+		assert!(plan.argv().iter().any(|value| value == "--share-net"));
+		assert!(!plan.argv().iter().any(|value| value == "--proxy-relay"));
 	}
 
 	#[test]

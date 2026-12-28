@@ -98,6 +98,15 @@ pub enum ErrorKind {
 	#[error("failed to execute command '{0}': {1}")]
 	FailedToExecuteCommand(String, #[source] io::Error),
 
+	/// A sandboxed command would get a descriptor that reaches past its sandbox.
+	#[error("cannot pass descriptor {descriptor} to a sandboxed command: it is {kind}")]
+	SandboxDescriptor {
+		/// The descriptor number in the command.
+		descriptor: crate::ShellFd,
+		/// What the descriptor refers to.
+		kind:       &'static str,
+	},
+
 	/// History item was not found.
 	#[error("history item not found")]
 	HistoryItemNotFound,
@@ -422,7 +431,9 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
 			ErrorKind::ParseError(..) => Self::InvalidUsage,
 			ErrorKind::FunctionParseError(..) => Self::InvalidUsage,
 			ErrorKind::TestCommandParseError(..) => Self::InvalidUsage,
-			ErrorKind::FailedToExecuteCommand(..) => Self::CannotExecute,
+			ErrorKind::FailedToExecuteCommand(..) | ErrorKind::SandboxDescriptor { .. } => {
+				Self::CannotExecute
+			},
 			ErrorKind::FunctionNameShadowsSpecialBuiltin { .. } => Self::InvalidUsage,
 			ErrorKind::IoError(io_err) => io_err.into(),
 			ErrorKind::BuiltinError(inner, ..) => inner.as_exit_code(),

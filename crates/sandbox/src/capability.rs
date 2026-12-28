@@ -120,6 +120,10 @@ pub enum Capability {
 	#[strum(serialize = "net.outbound")]
 	#[serde(rename = "net.outbound")]
 	NetOutbound,
+	/// Keep host processes out of reach of tracing, signals, and memory access.
+	#[strum(serialize = "proc.isolate")]
+	#[serde(rename = "proc.isolate")]
+	ProcIsolate,
 	/// Forbid creating a new program image after launch.
 	#[strum(serialize = "proc.no_exec")]
 	#[serde(rename = "proc.no_exec")]
@@ -136,9 +140,13 @@ pub enum Capability {
 	#[strum(serialize = "res.pids")]
 	#[serde(rename = "res.pids")]
 	ResPids,
+	/// Detach the sandbox from the host's controlling terminal and devices.
+	#[strum(serialize = "tty.detach")]
+	#[serde(rename = "tty.detach")]
+	TtyDetach,
 }
 
-const CAPABILITIES: [Capability; 17] = [
+const CAPABILITIES: [Capability; 19] = [
 	Capability::EnvScrub,
 	Capability::FsReadDeny,
 	Capability::FsReadHost,
@@ -152,13 +160,15 @@ const CAPABILITIES: [Capability; 17] = [
 	Capability::NetDisable,
 	Capability::NetEnable,
 	Capability::NetOutbound,
+	Capability::ProcIsolate,
 	Capability::ProcNoExec,
 	Capability::ResCpu,
 	Capability::ResMemory,
 	Capability::ResPids,
+	Capability::TtyDetach,
 ];
 
-const DESCRIPTIONS: [&str; 17] = [
+const DESCRIPTIONS: [&str; 19] = [
 	"scrub inherited environment variables by name pattern before launch",
 	"read broadly except denied sensitive paths",
 	"read the host filesystem broadly",
@@ -172,10 +182,12 @@ const DESCRIPTIONS: [&str; 17] = [
 	"deny network access; some backends additionally block loopback (see caveats)",
 	"permit network access",
 	"permit outbound connections; block inbound TCP listeners; not a domain/CIDR allowlist",
+	"deny tracing, signalling, or reading the memory of a host process",
 	"forbid executing another program image",
 	"limit CPU usage to a fraction of the host's cores",
 	"limit the sandbox's memory footprint",
 	"limit the sandbox's process/task count",
+	"no host controlling terminal and no host terminal device reachable by path",
 ];
 
 impl Capability {
@@ -341,6 +353,8 @@ const BUBBLEWRAP: CapabilitySet = set(&[
 	Capability::NetDisable,
 	Capability::NetEnable,
 	Capability::NetOutbound,
+	Capability::ProcIsolate,
+	Capability::TtyDetach,
 ]);
 const LANDLOCK: CapabilitySet = crate::backends::landlock::capabilities();
 const GVISOR: CapabilitySet = set(&[
@@ -452,4 +466,23 @@ pub const fn portable_capabilities() -> CapabilitySet {
 		Capability::ResMemory,
 		Capability::ResPids,
 	])
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{CAPABILITIES, Capability};
+
+	#[test]
+	fn capability_table_matches_discriminants_and_lexical_name_order() {
+		for (index, capability) in CAPABILITIES.into_iter().enumerate() {
+			assert_eq!(capability as usize, index, "{capability} is out of place");
+		}
+		assert!(
+			CAPABILITIES
+				.windows(2)
+				.all(|pair| pair[0].to_string() < pair[1].to_string())
+		);
+		assert_eq!(Capability::ProcIsolate.to_string(), "proc.isolate");
+		assert_eq!(Capability::TtyDetach.to_string(), "tty.detach");
+	}
 }

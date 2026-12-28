@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::{Shell, error, extensions, prompt};
+use crate::{ExecutionParameters, Shell, error, extensions, prompt};
 
 impl<SE: extensions::ShellExtensions> Shell<SE> {
 	/// Returns the default prompt string for the shell.
@@ -17,30 +17,39 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 	/// Composes the shell's post-input, pre-command prompt, applying all
 	/// appropriate expansions.
 	pub async fn compose_precmd_prompt(&mut self) -> Result<String, error::Error> {
-		self.expand_prompt_var("PS0", "").await
+		let params = self.default_exec_params();
+		self.expand_prompt_var("PS0", "", &params).await
 	}
 
 	/// Composes the shell's prompt, applying all appropriate expansions.
 	pub async fn compose_prompt(&mut self) -> Result<String, error::Error> {
-		self.expand_prompt_var("PS1", self.default_prompt()).await
+		let params = self.default_exec_params();
+		self
+			.expand_prompt_var("PS1", self.default_prompt(), &params)
+			.await
 	}
 
 	/// Composes the shell's alternate-side prompt, applying all appropriate
 	/// expansions.
 	pub async fn compose_alt_side_prompt(&mut self) -> Result<String, error::Error> {
 		// This is a brush extension.
-		self.expand_prompt_var("BRUSH_PS_ALT", "").await
+		let params = self.default_exec_params();
+		self.expand_prompt_var("BRUSH_PS_ALT", "", &params).await
 	}
 
 	/// Composes the shell's continuation prompt.
 	pub async fn compose_continuation_prompt(&mut self) -> Result<String, error::Error> {
-		self.expand_prompt_var("PS2", "> ").await
+		let params = self.default_exec_params();
+		self.expand_prompt_var("PS2", "> ", &params).await
 	}
 
+	/// Expands the prompt in `var_name`. A prompt can run commands and read
+	/// files, which `params` confines like those of the command it belongs to.
 	pub(super) async fn expand_prompt_var(
 		&mut self,
 		var_name: &str,
 		default: &str,
+		params: &ExecutionParameters,
 	) -> Result<String, error::Error> {
 		//
 		// TODO(prompt): bash appears to do this in a subshell; we need to investigate
@@ -58,8 +67,7 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 		let prev_last_pipeline_statuses = self.last_pipeline_statuses.clone();
 
 		// Expand it.
-		let params = self.default_exec_params();
-		let result = prompt::expand_prompt(self, &params, prompt_spec.into_owned()).await;
+		let result = prompt::expand_prompt(self, params, prompt_spec.into_owned()).await;
 
 		// Restore the last exit status.
 		self.last_pipeline_statuses = prev_last_pipeline_statuses;

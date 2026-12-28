@@ -319,31 +319,9 @@ impl Runner {
 				prefix_args.truncate(2);
 				prefix_args.push(OsString::from("--"));
 			},
-			Backend::Bubblewrap => {
-				let end = if prefix_args
-					.iter()
-					.any(|arg| arg == OsStr::new(landlock::HIDDEN_CHILD_ARG))
-				{
-					prefix_args
-						.iter()
-						.position(|arg| arg == OsStr::new(COMMAND_WRAPPER_PLACEHOLDER))
-						.ok_or(SandboxError::MissingPlanPlaceholder {
-							backend:     self.backend,
-							placeholder: COMMAND_WRAPPER_PLACEHOLDER,
-						})?
-				} else {
-					prefix_args
-						.iter()
-						.position(|arg| arg == OsStr::new("--"))
-						.map(|separator| separator + 1)
-						.ok_or(SandboxError::MissingPlanPlaceholder {
-							backend:     self.backend,
-							placeholder: "--",
-						})?
-				};
-				prefix_args.truncate(end);
-			},
-			Backend::Landlock => {
+			// Both launch through the hidden helper in every network mode, so the
+			// prefix ends right after the helper's own `--`.
+			Backend::Bubblewrap | Backend::Landlock => {
 				let command = prefix_args
 					.iter()
 					.position(|arg| arg == OsStr::new(COMMAND_WRAPPER_PLACEHOLDER))
@@ -408,13 +386,6 @@ impl Runner {
 				crate::runtime::macos::prepare(spec, &mut prepared)?;
 			},
 			Backend::Bubblewrap => {
-				if prepared
-					.args
-					.iter()
-					.any(|arg| arg == OsStr::new(landlock::BPF_PLACEHOLDER))
-				{
-					landlock::prepare(spec, &mut prepared)?;
-				}
 				prepared = crate::runtime::bubblewrap::prepare(prepared)?;
 			},
 			Backend::Landlock => {
@@ -688,6 +659,12 @@ impl PreparedSandbox {
 
 	/// Constructs a standard command while preserving preparation ownership
 	/// here.
+	///
+	/// The command is not sealed: every descriptor of this process without the
+	/// close-on-exec flag reaches the sandboxed program. The caller may still
+	/// map descriptors into the child, so the caller must call
+	/// `omp_core::fd_seal::seal_undeclared` with the child descriptor numbers it
+	/// declares, after its last `pre_exec` closure and before it spawns.
 	pub fn command(&self) -> Result<StdCommand, SandboxError> {
 		let Some(program) = &self.program else {
 			return Err(SandboxError::ExternalCommandUnsupported { backend: self.backend });
@@ -886,6 +863,8 @@ async fn run_command(
 	{
 		use std::os::unix::process::CommandExt as _;
 		command.process_group(0);
+		// Last: this path declares no descriptor beyond standard I/O.
+		omp_core::fd_seal::seal_undeclared(&mut command, Vec::new());
 	}
 	let mut child = ChildGuard::new(
 		Command::from(command)

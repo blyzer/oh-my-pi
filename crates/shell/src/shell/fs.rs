@@ -242,6 +242,44 @@ impl<SE: ShellExtensions> Shell<SE> {
 		self.open_files = OpenFiles::from(open_fds);
 	}
 
+	/// Drops the shell's own references to the files `params` supplied for one
+	/// finished run, under whatever descriptor numbers it holds them.
+	///
+	/// `exec` without a program keeps the whole descriptor table, the caller's
+	/// files included: after `exec 3<file` or `exec 3>&1` a shell that outlives
+	/// the run holds the write end of its output pipe, and a caller that reads
+	/// the pipe to its end never finishes. Files the script opened stay.
+	///
+	/// Only pipes and terminals are matched, since only those have a reader that
+	/// waits. Device and inode identify them while `params` keeps them open: on
+	/// macOS too, where each end of a pipe reports a number of its own that only
+	/// its duplicates share. For other files the pair says nothing about who
+	/// opened them: `/dev/null` is one inode for the run and for a script's own
+	/// `exec 3>/dev/null`.
+	#[cfg(unix)]
+	pub fn release_run_files(&mut self, params: &ExecutionParameters) {
+		use nix::sys::stat;
+
+		fn identity(file: &OpenFile) -> Option<(stat::dev_t, libc::ino_t)> {
+			let status = stat::fstat(file.try_borrow_as_fd().ok()?).ok()?;
+			let stream = match status.st_mode & libc::S_IFMT {
+				libc::S_IFIFO => true,
+				libc::S_IFCHR => file.is_terminal(),
+				_ => false,
+			};
+			stream.then_some((status.st_dev, status.st_ino))
+		}
+
+		let run = params
+			.own_open_files()
+			.iter_fds()
+			.filter_map(|(_, file)| identity(file))
+			.collect::<Vec<_>>();
+		self
+			.open_files
+			.retain(|file| identity(file).is_none_or(|file| !run.contains(&file)));
+	}
+
 	pub(crate) const fn persistent_open_files(&self) -> &OpenFiles {
 		&self.open_files
 	}

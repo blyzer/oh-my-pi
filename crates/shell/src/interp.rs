@@ -102,6 +102,14 @@ pub trait PathPolicy: Send + Sync {
 	/// Checks whether `path` (absolute) may be mutated or removed.
 	fn check_write(&self, path: &Path) -> Result<(), PathDenied>;
 
+	/// Whether `path` (absolute) may be mutated, asked to choose how a file is
+	/// handed to a command and not because the script tried to write it. A
+	/// policy that records what [`PathPolicy::check_write`] refuses overrides
+	/// this to answer without a record.
+	fn admits_write(&self, path: &Path) -> bool {
+		self.check_write(path).is_ok()
+	}
+
 	/// Opens `path` for the requested operation after atomically authorizing it.
 	///
 	/// A refusal is [`OpenError::Denied`]; an admitted open the filesystem
@@ -169,6 +177,14 @@ pub struct PathDenied {
 	pub path:   PathBuf,
 	/// Access operation refused by the policy.
 	pub access: PathAccess,
+}
+
+impl PathDenied {
+	/// The denial `error` carries when a policy, rather than the filesystem,
+	/// refused an open (see [`OpenError`]).
+	pub(crate) fn from_open(error: &io::Error) -> Option<Self> {
+		error.get_ref()?.downcast_ref::<Self>().cloned()
+	}
 }
 
 /// Rewrites external-command launches with a sandbox prefix and environment
@@ -453,6 +469,12 @@ impl ExecutionParameters {
 	/// * `file` - The open file to set.
 	pub fn set_fd(&mut self, fd: ShellFd, file: OpenFile) {
 		self.open_files.set_fd(fd, file);
+	}
+
+	/// The open files these parameters set themselves, without the shell's.
+	#[cfg(unix)]
+	pub(crate) const fn own_open_files(&self) -> &OpenFiles {
+		&self.open_files
 	}
 
 	/// Iterates over all open file descriptors in this context.
@@ -2262,6 +2284,14 @@ pub(crate) async fn setup_redirect(
 					let opened_file = shell
 						.open_file(&options, &expanded_file_path, params, access)
 						.map_err(|error| redirection_error(&expanded_file_path, &error))?;
+					#[cfg(target_os = "linux")]
+					let opened_file = if access == PathAccess::Read {
+						confine_opened_file(params, opened_file)
+							.await
+							.map_err(|error| redirection_error(&expanded_file_path, &error))?
+					} else {
+						opened_file
+					};
 
 					params.open_files.set_fd(fd_num, opened_file);
 				},
@@ -2416,19 +2446,43 @@ pub(crate) async fn setup_redirect(
 
 	Ok(())
 }
+/// Puts what a sandboxed command may get in the place of a file that a
+/// redirection just opened for reading (see
+/// [`crate::sys::commands::confine_input`]). Done here, before the file has a
+/// duplicate, every command and builtin that uses the descriptor reads on from
+/// where the last one stopped, as with the file itself. Without a launcher the
+/// file stays.
+#[cfg(target_os = "linux")]
+async fn confine_opened_file(params: &ExecutionParameters, file: OpenFile) -> io::Result<OpenFile> {
+	if !params
+		.spawn_wrapper()
+		.is_some_and(|wrapper| wrapper.launcher().is_some())
+	{
+		return Ok(file);
+	}
+	let file = match file {
+		OpenFile::File(file) => file,
+		other => return Ok(other),
+	};
+	let policy = params.path_policy().cloned();
+	// A large file takes a while to copy.
+	tokio::task::spawn_blocking(move || {
+		crate::sys::commands::confine_input(file, |path| {
+			policy.is_some_and(|policy| policy.admits_write(path))
+		})
+	})
+	.await
+	.map_err(io::Error::other)?
+	.map(OpenFile::from)
+}
+
 fn redirection_error(path: &Path, error: &io::Error) -> error::ErrorKind {
-	error
-		.get_ref()
-		.and_then(|source| source.downcast_ref::<PathDenied>())
-		.map_or_else(
-			|| {
-				error::ErrorKind::RedirectionFailure(
-					path.to_string_lossy().to_string(),
-					error.to_string(),
-				)
-			},
-			|denied| error::ErrorKind::PathDenied(denied.clone()),
-		)
+	PathDenied::from_open(error).map_or_else(
+		|| {
+			error::ErrorKind::RedirectionFailure(path.to_string_lossy().to_string(), error.to_string())
+		},
+		error::ErrorKind::PathDenied,
+	)
 }
 
 /// Sets up redirection of both stdout and stderr to the same file, given by
@@ -2656,6 +2710,254 @@ mod sandbox_tests {
 			}
 			Ok(options.open(path)?)
 		}
+	}
+
+	/// Runs `script` under `policy` and returns whether it succeeded, with
+	/// everything it wrote to its standard output and error.
+	#[cfg(unix)]
+	async fn run_captured(
+		shell: &mut Shell,
+		script: &str,
+		policy: Option<Arc<dyn PathPolicy>>,
+	) -> crate::TestResult<(bool, String)> {
+		use std::io::{Read as _, Seek as _};
+
+		let mut output = tempfile::tempfile()?;
+		let mut params = shell.default_exec_params();
+		if let Some(policy) = policy {
+			params.set_path_policy(policy);
+		}
+		params.set_fd(OpenFiles::STDOUT_FD, output.try_clone()?.into());
+		params.set_fd(OpenFiles::STDERR_FD, output.try_clone()?.into());
+		let result = shell
+			.run_string(script, &SourceInfo::from("(path policy test)"), &params)
+			.await?;
+		output.rewind()?;
+		let mut text = String::new();
+		output.read_to_string(&mut text)?;
+		Ok((result.is_success(), text))
+	}
+
+	/// Accepts every binding and keeps none, so that `bind` runs.
+	#[cfg(unix)]
+	struct NoBindings;
+
+	#[cfg(unix)]
+	impl crate::interfaces::KeyBindings for NoBindings {
+		fn select_keymap(&mut self, _keymap: crate::interfaces::KeyMap) -> Result<(), io::Error> {
+			Ok(())
+		}
+
+		fn get_current(
+			&self,
+		) -> std::collections::HashMap<crate::interfaces::KeySequence, crate::interfaces::KeyAction>
+		{
+			std::collections::HashMap::new()
+		}
+
+		fn get_untranslated(&self, _bytes: &[u8]) -> Option<&crate::interfaces::KeyAction> {
+			None
+		}
+
+		fn bind(
+			&mut self,
+			_seq: crate::interfaces::KeySequence,
+			_action: crate::interfaces::KeyAction,
+		) -> Result<(), io::Error> {
+			Ok(())
+		}
+
+		fn try_unbind(&mut self, _seq: crate::interfaces::KeySequence) -> bool {
+			false
+		}
+
+		fn define_macro(
+			&mut self,
+			_seq: crate::interfaces::KeySequence,
+			_target: crate::interfaces::KeySequence,
+		) -> Result<(), io::Error> {
+			Ok(())
+		}
+
+		fn get_macros(
+			&self,
+		) -> std::collections::HashMap<crate::interfaces::KeySequence, crate::interfaces::KeySequence>
+		{
+			std::collections::HashMap::new()
+		}
+	}
+
+	/// A shell in `dir` with history and key bindings, and no history file.
+	#[cfg(unix)]
+	async fn interactive_shell(dir: &Path) -> crate::TestResult<Shell> {
+		let no_history = dir.join("no-history").to_string_lossy().into_owned();
+		Ok(Shell::builder()
+			.builtins(crate::builtins::default_builtins())
+			.var("HISTFILE", ShellVariable::new(no_history))
+			.interactive(true)
+			.profile(crate::ProfileLoadBehavior::Skip)
+			.rc(crate::RcLoadBehavior::Skip)
+			.key_bindings(Arc::new(tokio::sync::Mutex::new(NoBindings)))
+			.working_dir(dir.to_path_buf())
+			.build()
+			.await?)
+	}
+
+	/// What a script made persistent outlives the run it did so in, `/dev/null`
+	/// and an earlier pipe included, although the run itself has streams of both
+	/// kinds. The run's own pipe goes, under each number the script gave it.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn release_run_files_keeps_what_the_script_opened() -> crate::TestResult<()> {
+		let mut shell = Shell::builder()
+			.builtins(crate::builtins::default_builtins())
+			.build()
+			.await?;
+		let source = SourceInfo::from("(release test)");
+
+		let (_kept_reader, kept) = io::pipe()?;
+		let mut params = shell.default_exec_params();
+		params.set_fd(6, kept.into());
+		shell.run_string("exec 5>&6", &source, &params).await?;
+
+		let (_run_reader, run) = io::pipe()?;
+		let mut params = shell.default_exec_params();
+		params.set_fd(OpenFiles::STDIN_FD, openfiles::null()?);
+		params.set_fd(OpenFiles::STDOUT_FD, run.try_clone()?.into());
+		params.set_fd(OpenFiles::STDERR_FD, run.into());
+		shell
+			.run_string("exec 3>/dev/null 4>&1", &source, &params)
+			.await?;
+		assert!(shell.persistent_open_files().try_fd(4).is_some(), "`exec` keeps the run's pipe");
+
+		shell.release_run_files(&params);
+		let kept = |fd| shell.persistent_open_files().try_fd(fd).is_some();
+		assert!(kept(3), "the script's /dev/null");
+		assert!(kept(5), "the pipe of an earlier run");
+		for fd in [OpenFiles::STDOUT_FD, OpenFiles::STDERR_FD, 4] {
+			assert!(!kept(fd), "the run's pipe as {fd}");
+		}
+		Ok(())
+	}
+
+	/// Every `history` option that opens a file asks the path policy, whether
+	/// the script names the file or `HISTFILE` does.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn history_files_consult_path_policy() -> crate::TestResult<()> {
+		let allowed = tempfile::tempdir()?;
+		let denied = tempfile::tempdir()?;
+		let secret = denied.path().join("secret");
+		std::fs::write(&secret, "hidden-content\n")?;
+		std::fs::write(allowed.path().join("input"), "allowed-content\n")?;
+		let policy: Arc<dyn PathPolicy> = Arc::new(RootPolicy(allowed.path().to_path_buf()));
+		let secret = secret.display();
+
+		for script in [
+			std::format!("history -r {secret}"),
+			std::format!("history -n {secret}"),
+			std::format!("HISTFILE={secret}; history -r"),
+		] {
+			let mut shell = interactive_shell(allowed.path()).await?;
+			let (success, output) = run_captured(&mut shell, &script, Some(policy.clone())).await?;
+			assert!(!success, "{script}");
+			assert!(output.contains("sandbox denied read"), "{script}: {output}");
+			let (_, listed) = run_captured(&mut shell, "history", Some(policy.clone())).await?;
+			for text in [output, listed] {
+				assert!(!text.contains("hidden-content"), "{script}: {text}");
+			}
+		}
+
+		let mut shell = interactive_shell(allowed.path()).await?;
+		// A relative path names a file in the shell's working directory.
+		let (success, output) =
+			run_captured(&mut shell, "history -r input; history", Some(policy.clone())).await?;
+		assert!(success, "{output}");
+		assert!(output.contains("allowed-content"), "{output}");
+		let (success, output) =
+			run_captured(&mut shell, "history -w saved", Some(policy.clone())).await?;
+		assert!(success, "{output}");
+		assert_eq!(std::fs::read_to_string(allowed.path().join("saved"))?, "allowed-content\n");
+
+		for option in ["-w", "-a"] {
+			let script = std::format!("history {option} {secret}");
+			let (success, _) = run_captured(&mut shell, &script, Some(policy.clone())).await?;
+			assert!(!success, "{script}");
+		}
+		assert_eq!(std::fs::read_to_string(denied.path().join("secret"))?, "hidden-content\n");
+		Ok(())
+	}
+
+	/// `bind -f` asks the path policy for the file it names and for each file
+	/// that one includes.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn bindings_files_consult_path_policy() -> crate::TestResult<()> {
+		let allowed = tempfile::tempdir()?;
+		let denied = tempfile::tempdir()?;
+		let secret = denied.path().join("secret");
+		std::fs::write(&secret, "set mark-directories off\n")?;
+		std::fs::write(allowed.path().join("input"), "set mark-directories off\n")?;
+		std::fs::write(
+			allowed.path().join("includes"),
+			std::format!("$include {}\n", secret.display()),
+		)?;
+		let policy: Arc<dyn PathPolicy> = Arc::new(RootPolicy(allowed.path().to_path_buf()));
+		let mut shell = interactive_shell(allowed.path()).await?;
+
+		for script in [std::format!("bind -f {}", secret.display()), "bind -f includes".into()] {
+			let (success, output) = run_captured(&mut shell, &script, Some(policy.clone())).await?;
+			assert!(!success, "{script}");
+			assert!(output.contains("sandbox denied read"), "{script}: {output}");
+			assert!(!output.contains("mark-directories"), "{script}: {output}");
+			assert!(shell.completion_config().fallback_options.mark_directories, "{script}");
+		}
+
+		let (success, output) =
+			run_captured(&mut shell, "bind -f input", Some(policy.clone())).await?;
+		assert!(success, "{output}");
+		assert!(!shell.completion_config().fallback_options.mark_directories);
+		Ok(())
+	}
+
+	/// What `compgen` and the `PS4` trace prompt read or list on a script's
+	/// behalf stays under the script's path policy. Without a policy each script
+	/// shows the marker, so its absence is the policy's work.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn completion_and_trace_prompt_consult_path_policy() -> crate::TestResult<()> {
+		let allowed = tempfile::tempdir()?;
+		let denied = tempfile::tempdir()?;
+		let secret = denied.path().join("hidden-entry");
+		std::fs::write(&secret, "hidden-content\n")?;
+		let policy: Arc<dyn PathPolicy> = Arc::new(RootPolicy(allowed.path().to_path_buf()));
+		let dir = denied.path().display();
+		let secret = secret.display();
+
+		for (script, marker) in [
+			(std::format!("compgen -W '$(<{secret})'"), "hidden-content"),
+			(std::format!("compgen -C 'echo \"$(<{secret})\"'"), "hidden-content"),
+			(std::format!("f() {{ COMPREPLY=(\"$(<{secret})\"); }}; compgen -F f"), "hidden-content"),
+			(std::format!("PS4='$(<{secret}) '; set -x; echo traced"), "hidden-content"),
+			(std::format!("compgen -G '{dir}/*'"), "hidden-entry"),
+			(std::format!("compgen -f {dir}/"), "hidden-entry"),
+		] {
+			for confined in [false, true] {
+				let mut shell = Shell::builder()
+					.builtins(crate::builtins::default_builtins())
+					.working_dir(allowed.path().to_path_buf())
+					.build()
+					.await?;
+				let policy = confined.then(|| policy.clone());
+				let (_, output) = run_captured(&mut shell, &script, policy).await?;
+				assert_eq!(
+					output.contains(marker),
+					!confined,
+					"{script}, confined: {confined}: {output}"
+				);
+			}
+		}
+		Ok(())
 	}
 
 	#[tokio::test]

@@ -22,6 +22,8 @@ pub mod display_time;
 pub mod encoding;
 pub mod exclusive_sync;
 pub mod fasthash;
+#[cfg(unix)]
+pub mod fd_seal;
 /// Filesystem publication helpers.
 pub mod fs;
 pub mod hash32;
