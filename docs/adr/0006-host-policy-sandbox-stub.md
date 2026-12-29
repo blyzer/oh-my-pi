@@ -152,6 +152,48 @@ The owner decided four follow-ups to the nested-call amendment:
   `eval` call, not for nested `tool.<name>()` calls inside a cell, because `omp-envd` dispatches
   no tool hooks. They will be addressed together with per-call admission (the proposed
   `sv_eval_nested_approval`) once route- or session-scoped approvals exist.
+  SUPERSEDED 2026-12-29 for approved, blocking `PreToolUse` hooks, by the amendment below; it stays
+  true for every other hook.
+
+### Amendment (2026-12-29): blocking hooks judge nested tool calls
+
+Owner decision of 2026-12-29, given on a form in which nothing was preselected. In full:
+
+> Amend ADR 0006 to require approved mandatory and blocking PreToolUse hooks for every applicable
+> nested eval tool invocation. Preserve the exclusion of nonessential lifecycle and advisory hooks.
+> Route direct and nested calls through the same deterministic authorization pipeline. Enforce
+> fail-closed behavior, prevent recursive hook loops, and verify that invocation origin cannot
+> weaken security policy.
+
+The rules below are the drafter's wording of that decision, and are built (`c7769dfda4`):
+
+1. **One decision.** `LifecycleHooks::authorize_call` (`crates/contract/src/hooks.rs`) decides for
+   the model's calls and for a cell's calls: the caller's rules (roster, and for a nested call the
+   explicit `deny`), then the hooks, then the rules again if a hook changed the call. The payload
+   records the origin (`model` or `eval`).
+2. **Which hooks.** For a nested call, the approved `PreToolUse` hooks that block when they fail.
+   Advisory (`onFailure: "continue"`) and `async` hooks, every other event, and extension
+   `tool_call` hooks do not run. A mandatory hook that is missing or changed refuses the calls it
+   guards, as for a direct call.
+3. **Which calls.** `tool.<name>()`, `read()` of an internal URL, and `output()`. `agent()` and
+   `workpool()` (create and push) are judged as calls to `task`. Not judged, because they call no
+   tool: `completion()`, `budget`, `concurrency`, `evalgate`, the read-only `dyn` catalog and
+   extension prelude helpers. File or process access by the Python code itself is no tool call
+   either: a hook on `eval` judges that code.
+4. **Fail closed.** No session, a revoked binding (also when it ends while the hooks run), a failed
+   or timed-out hook, or a requested approval refuses the call. The cell gets an exception that
+   names the plugin and `PreToolUse`.
+5. **No loops.** A hook command is not a tool call, so no hook judges it. A hook that starts `omp`
+   passes on `OMP_PLUGIN_HOOK_DEPTH`; at depth 3 hooks fail without running, under their own
+   failure policy.
+6. **Prompts are unchanged.** Eval-level approval stays the unit of prompts; a nested call never
+   opens one. The deferral of `sv_eval_nested_approval` stands.
+
+Where this record says elsewhere that no hook fires for a nested call, or that hooks on nested calls
+are deferred, that is true from now on only for the hooks that rule 2 excludes. Open: `dyn <tool>` in
+a `bash` command and `omp.devices.invoke` in an extension reach a tool without that tool's hooks; the
+`bash` call itself is judged. Whether this decision also covers `__dispatch__` (ADR 0087) is for the
+owner.
 
 ## Status in omp
 
