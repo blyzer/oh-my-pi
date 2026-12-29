@@ -6,7 +6,7 @@ use omp_journal::{
 	Journal, JournalError,
 	idempotency::IdempotencyKey,
 	runlog::{
-		CriterionRecord, EffectKey, EvidenceRef, INDEPENDENCE_RULE, IndependenceCause,
+		Confinement, CriterionRecord, EffectKey, EvidenceRef, INDEPENDENCE_RULE, IndependenceCause,
 		IndependenceReason, IndependenceRecord, IndependenceValue, InputVersion, PHASE_SETTLE,
 		PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, RunStart,
 		SettleReason, SettleStatus, vocabulary,
@@ -103,7 +103,36 @@ fn dispatch(attempt: u32) -> RunRecord {
 			effect: Str::new_static("pr.create"),
 			key:    IdempotencyKey::parse(&"a".repeat(64)).expect("key"),
 		}],
+		confinement: Some(Confinement::OmpConfined),
 	})
+}
+
+/// A journal from before the state existed, and one from a later omp with a
+/// state this one does not know, never read as confined.
+#[test]
+fn only_a_recorded_omp_confinement_counts_as_isolated() {
+	let RunRecord::Dispatch(confined) = dispatch(1) else {
+		panic!("a dispatch");
+	};
+	assert!(confined.isolated());
+	let mut json = serde_json::to_value(&confined).expect("encode");
+	for (state, read) in [
+		(Some("omp-confined"), Some(Confinement::OmpConfined)),
+		(Some("independently-confined"), Some(Confinement::IndependentlyConfined)),
+		(Some("unconfined"), Some(Confinement::Unconfined)),
+		(Some("unverified-external"), Some(Confinement::UnverifiedExternal)),
+		(Some("certified-by-the-agent"), Some(Confinement::UnverifiedExternal)),
+		(None, None),
+	] {
+		let fields = json.as_object_mut().expect("an object");
+		match state {
+			Some(state) => fields.insert("confinement".to_owned(), state.into()),
+			None => fields.remove("confinement"),
+		};
+		let old: PhaseDispatch = serde_json::from_value(json.clone()).expect("decode");
+		assert_eq!(old.confinement, read);
+		assert_eq!(old.isolated(), state == Some("omp-confined"), "{state:?}");
+	}
 }
 
 const fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
@@ -588,12 +617,13 @@ fn a_record_is_kept_by_the_log_only_after_its_write_succeeds() {
 	assert_eq!(log.records(), [RunRecord::Start(start("digest"))].as_slice());
 
 	let dispatch = RunRecord::Dispatch(PhaseDispatch {
-		phase:    Str::new_static("plan"),
-		attempt:  1,
-		inputs:   Vec::new(),
-		executor: Str::new_static("native"),
-		posture:  Str::new_static(""),
-		effects:  Vec::new(),
+		phase:       Str::new_static("plan"),
+		attempt:     1,
+		inputs:      Vec::new(),
+		executor:    Str::new_static("native"),
+		posture:     Str::new_static(""),
+		effects:     Vec::new(),
+		confinement: None,
 	});
 	log.append(&dispatch).expect("append a dispatch");
 	// A write the journal refuses: data over its hard cap. The crate has no

@@ -54,12 +54,23 @@ one-based `--account` selection; use `--list` to find its index. `dry-balance`
 uses stable, private `account-N` labels shared by counts and receipts, so
 different accounts cannot overwrite one another's JSON count keys.
 
+`omp adw run WORKFLOW` prints for every attempt what confined it, for example
+`[omp-confined]`. A phase whose `executor` names an external agent (Codex or an
+ACP agent) is refused before anything runs, because omp neither confines that
+program nor verifies the sandbox it claims.
+`omp trust --external WORKFLOW [PATH]` lets one workflow start its external
+agents anyway. It shows each program and asks at a terminal. The answer holds
+until the workflow file, the program's path or the program file changes; such a
+phase is reported as `[unverified-external]` and never satisfies `requires`.
+`omp trust --show` lists these answers, and
+`omp trust --revoke --external WORKFLOW` removes them.
+
 `omp trust [PATH]` records persistent workspace trust bound to the current
 project-input digest (the path defaults to the current directory).
 `--subtree` grants a parent directory but still requires one digest-bound
 confirmation per workspace; filesystem roots, home, and home ancestors are
-refused. `--revoke` removes that workspace's grants and its rooted subtree
-grant; beneath another granted subtree it records a deny rather than falling
+refused. `--revoke` removes that workspace's grants, its authorized external
+agents and its rooted subtree grant; beneath another granted subtree it records a deny rather than falling
 back to inherited trust. `--deny` explicitly blocks a workspace until another
 exact trust decision replaces it. `--show` reports the current decision and
 digest match without modifying grants.

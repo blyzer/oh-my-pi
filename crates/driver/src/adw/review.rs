@@ -186,6 +186,7 @@ mod tests {
 			executor: Str::new_static("native"),
 			posture: Str::new_static(""),
 			effects: Vec::new(),
+			confinement: None,
 		})
 	}
 

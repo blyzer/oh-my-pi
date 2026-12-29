@@ -15,7 +15,10 @@ use omp_adw::{
 	OnReject, Phase, PhaseKind, PhaseName, Requirement, Workflow, WorkflowError, WorkflowName,
 };
 use omp_core::{FastHashMap, Hash32, Str, process_files};
-use omp_ext::workspace_trust::inventory::{WORKFLOW_EXTENSION, WORKFLOWS_DIR};
+use omp_ext::{
+	external_agent::WorkflowText,
+	workspace_trust::inventory::{WORKFLOW_EXTENSION, WORKFLOWS_DIR},
+};
 use serde::Deserialize;
 
 use crate::verification::{NativeVerificationError, NativeVerificationSpec};
@@ -50,6 +53,19 @@ pub enum PhaseSpec {
 	},
 	/// Native deterministic checks whose retained evidence decides acceptance.
 	Verification(NativeVerificationSpec),
+}
+
+impl PhaseSpec {
+	/// The external agent that runs the phase: a program with its own loop and
+	/// sandbox, which omp starts and does not confine. `None` for every phase
+	/// that omp runs itself, also under the explicit executor `native`.
+	#[must_use]
+	pub fn external_agent(&self) -> Option<&Str> {
+		match self {
+			Self::Prompt { executor: Some(id), .. } if id.as_str() != "native" => Some(id),
+			_ => None,
+		}
+	}
 }
 
 /// A validated workflow and the execution detail for each of its phases.
@@ -93,6 +109,17 @@ impl WorkflowDefinition {
 		names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 		names.dedup_by(|a, b| a.as_str() == b.as_str());
 		names
+	}
+
+	/// This text of the workflow in the project at the canonical path
+	/// `workspace`, the key of an authorization for its external agents.
+	#[must_use]
+	pub fn text_in(&self, workspace: &Path) -> WorkflowText {
+		WorkflowText {
+			workspace:       workspace.to_path_buf(),
+			workflow:        Str::new(self.workflow.name().as_str()),
+			workflow_digest: self.digest.clone(),
+		}
 	}
 
 	/// SHA-256 digest of the workflow definition content.

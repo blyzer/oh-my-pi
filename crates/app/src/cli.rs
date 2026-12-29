@@ -794,20 +794,28 @@ pub struct RulesArgs {
 pub struct TrustArgs {
 	/// Workspace root; the current directory when omitted.
 	#[arg(value_name = "PATH", default_value = ".")]
-	pub path:    PathBuf,
+	pub path:     PathBuf,
 	/// Grant trust over every workspace below `PATH`; each one still asks
 	/// once. The home directory, `/`, and their ancestors are refused.
 	#[arg(long, conflicts_with_all = ["revoke", "deny", "show"])]
-	pub subtree: bool,
-	/// Remove the workspace's own trust rows (and its subtree grant).
+	pub subtree:  bool,
+	/// Remove the workspace's own trust rows (and its subtree grant), and every
+	/// authorization of its external agents. With `--external`, only the
+	/// authorizations of that workflow.
 	#[arg(long, conflicts_with_all = ["subtree", "deny", "show"])]
-	pub revoke:  bool,
+	pub revoke:   bool,
 	/// Record that the workspace is never trusted, whatever subtree covers it.
 	#[arg(long, conflicts_with_all = ["subtree", "revoke", "show"])]
-	pub deny:    bool,
-	/// Print the current decision without changing anything.
+	pub deny:     bool,
+	/// Print the current decision and the authorized external agents without
+	/// changing anything.
 	#[arg(long, conflicts_with_all = ["subtree", "revoke", "deny"])]
-	pub show:    bool,
+	pub show:     bool,
+	/// Let this workflow start its external agents, which omp does not confine.
+	/// Asks at a terminal. The answer holds for the current text of the workflow
+	/// and the current program behind each agent.
+	#[arg(long, value_name = "WORKFLOW", conflicts_with_all = ["subtree", "deny", "show"])]
+	pub external: Option<Str>,
 }
 
 /// Stream-rule operations.

@@ -1,13 +1,55 @@
 # Declared capabilities for workflow phases
 
-Status: proposal, 2026-12-29. Nothing here is built. It follows the owner's decision of the same day:
+Status: 2026-12-29. "External agents" is built; everything else is a proposal. It follows the owner's decision of the
+same day:
 
 > Sandbox all command and agent phases immediately. Introduce declarative, typed, phase-scoped capability
 > requirements and workflow-level preflight approvals. Do not automatically escalate permissions or silently execute
 > outside the sandbox. Apply the same authorization contract to omp cleanse and other execution entry points. Provide
 > structured refusal results when required capabilities are missing.
 
-The first and the last sentence are code (`omp_exec::Refusal`). This note is about the rest.
+The first and the last sentence are code (`omp_exec::Refusal`), except that an external agent brings its own sandbox.
+For those the owner decided separately; see the next section. The rest of this note is about declared capabilities.
+
+## External agents (built)
+
+> Refuse unconfined external agent phases by default. Permit exceptions only through explicit, trusted user
+> authorization, scoped to the external agent and workflow. Projects, models and extensions must not enable this
+> exception. Distinguish OMP-confined, independently confined and unverified external execution in structured results
+> and attestations. Never treat an unverified external sandbox as satisfying OMP2's isolation guarantees.
+
+**Which phases.** An agent or review phase with `executor` set to anything but `native`: the Codex app server
+(`codex`) and the ACP agents in `driver/src/delegated_acp.rs`. A workflow has no other way to start a vendor
+command-line tool as an agent. A command phase on the remote runner is also outside omp's sandbox. It is reported the
+same way, but not refused by default: only the user's own `sv_exec_policy` or `--exec-policy` sends it there.
+
+**State of an attempt** (`omp_journal::runlog::Confinement`), in its dispatch record, the run output and `adw://`:
+
+| State | Meaning | Satisfies isolation |
+|---|---|---|
+| `omp-confined` | omp ran it in its own sandbox | yes |
+| `independently-confined` | another boundary that omp itself verified | no |
+| `unconfined` | omp ran it here; the user turned the sandbox off | no |
+| `unverified-external` | an external agent or the remote runner | no |
+
+- `unconfined` is a fourth state beside the three of the decision, because a phase that omp runs without a sandbox is
+  neither confined nor external.
+- No phase gets `independently-confined` today. A setting that an agent accepts, such as Codex's sandbox mode, is a
+  claim. A probe that omp runs inside the agent's sandbox, or a runner's signed statement that omp checks against a
+  known key, could count. Neither exists.
+- An attempt without the state, from an older journal, counts as unverified. So does a state this omp does not know.
+- `requires.write` below `unconfined` or `requires.network` below `unrestricted` needs isolation. Such a phase is
+  refused in the preflight unless it would run `omp-confined`. With `remote-preferred` its command runs locally.
+- Nothing signs or attests a run yet. Whatever does must use `Confinement::isolates`.
+
+**Authorization.** `omp trust --external WORKFLOW` shows each agent with its program and asks at a terminal. The answer
+is an `[[external_agent]]` row in the user's grant file (`ext/src/external_agent.rs`). It holds for the project, the
+workflow's name and digest, the executor's name, and the program's resolved path and digest. The preflight checks it
+before the first phase, and the start of the agent checks it again. A grant file inside the project does not count.
+
+**What it does not stop.** The row is an ordinary file of the user. A program that already runs outside omp's sandbox
+as that user can write it, and so can an external agent once it was authorized. The digest covers the program file, not
+the libraries or scripts it loads.
 
 ## What a phase needs and does not get
 
@@ -81,12 +123,12 @@ alone: write roots and hosts with the preflight; git; caches.
 | `omp cleanse REQUEST` | sandboxed; a model chooses the commands | the same preflight with the exact commands; never a stored grant |
 | Repository commit hooks | no sandbox (`vcs/src/git/mutate.rs:559`) | run in the sandbox; a refusal stops the commit |
 | direnv | no sandbox on purpose; direnv's own allow list decides (`envd/src/direnv.rs:45`) | keep, and require workspace trust as well |
-| ACP agents | no sandbox; the protocol has no parameter for one (`envd/src/acp_client/executor.rs:202`) | sandbox the process; `needs` in the agent's registration |
+| ACP agents and Codex in a workflow | refused without the user's authorization (above) | sandbox the process; `needs` in the agent's registration |
 | MCP servers, debug adapters | no sandbox | the same, for each server; the grant covers command and `needs` |
 | Vendor command-line tools | no sandbox; they hold their own login | keep outside, named in the user's configuration only, and shown as such |
 | `omp shell` | no sandbox; the user types the commands | keep: the user is the authority |
 
-Not traced yet: language servers, the Codex app server, trusted extension hosts and extension commands. They need the
+Not traced yet: language servers, trusted extension hosts and extension commands. They need the
 same question before this list is complete.
 
 ## Open choices

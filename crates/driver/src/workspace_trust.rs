@@ -18,7 +18,7 @@
 //! ([`WithheldInputs`]), a typed [`WITHHELD_NOTICE`] notice: nothing when
 //! the workspace holds no gated input.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 use omp_core::{Str, dirs};
 use omp_dom::{Op, PropKey, Txn, Value};
@@ -31,6 +31,35 @@ use omp_ext::{
 };
 use omp_session::{Session, SessionError};
 use serde::{Deserialize, Serialize};
+
+/// How a run that starts commands outside a chat session attaches to the
+/// project's environment: as every session of the user in this workspace does,
+/// with the workspace's `trust`. A second session under other trust would be
+/// refused while this one holds the project.
+pub(crate) fn attach_options(
+	root: &Path,
+	ctx: &Arc<omp_con::Ctx>,
+	trust: WorkspaceTrust,
+) -> omp_envd::AttachOptions {
+	omp_envd::AttachOptions {
+		py_eval:            false,
+		approval_mode:      None,
+		trusted_extensions: Vec::new(),
+		contributed_values: Vec::new(),
+		con:                Arc::clone(ctx),
+		bridges:            omp_envd::RegistryBridges {
+			content: omp_envd::ActiveContentInputs {
+				workspace_trust: trust,
+				..omp_envd::ActiveContentInputs::default()
+			},
+			..omp_envd::RegistryBridges::default()
+		},
+		spawn_idle_timeout: None,
+		spawn_policy:       crate::cfg::CfgFiles::new(Some(root))
+			.ok()
+			.and_then(|files| files.daemon_policy(trust).ok()),
+	}
+}
 
 /// `<meta>` property holding the session's journaled [`TrustDecision`].
 pub const WORKSPACE_TRUST_PROP: &str = "workspace-trust";

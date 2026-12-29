@@ -22,6 +22,7 @@ use omp_exec::{
 	Platform, PlatformRequirement, ResourceRequirements, ToolchainId, place,
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
+use omp_ext::workspace_trust::TrustDecision;
 use omp_journal::blob::BlobStore;
 use omp_session::{ComponentRegistry, Session};
 use omp_tool_settings::ToolSettings;
@@ -36,6 +37,7 @@ use super::{
 use crate::{
 	adw::remote::{AdwExecPolicy, SV_EXEC_POLICY},
 	headless::{KernelOptions, kernel::LaunchExtensionPolicy},
+	workspace_trust::{WorkspaceTrustSource, attach_options},
 };
 
 /// Boxed presentation failure retained as a typed UI boundary.
@@ -103,18 +105,20 @@ pub enum ProductionError {
 
 /// Production owner for one standalone cleanse run.
 pub struct ProductionCleanseHost {
-	root:         PathBuf,
-	files:        Vec<PathBuf>,
-	data_dir:     PathBuf,
-	ctx:          Arc<omp_con::Ctx>,
-	resolver:     FilesystemResolver,
-	journal:      parking_lot::Mutex<Session>,
+	root:            PathBuf,
+	files:           Vec<PathBuf>,
+	data_dir:        PathBuf,
+	ctx:             Arc<omp_con::Ctx>,
+	resolver:        FilesystemResolver,
+	journal:         parking_lot::Mutex<Session>,
 	/// The project blob store `artifact://sha256/<hex>` resolves from: every
 	/// checker's complete output is retained here.
-	logs:         BlobStore,
-	presentation: Arc<dyn CleansePresentation>,
+	logs:            BlobStore,
+	presentation:    Arc<dyn CleansePresentation>,
+	/// The workspace trust decision that checkers and repairs both run under.
+	workspace_trust: TrustDecision,
 	/// The project Environment, started by the first routed checker.
-	environment:  OnceCell<omp_envd::ProjectEnvironment>,
+	environment:     OnceCell<omp_envd::ProjectEnvironment>,
 }
 
 /// Kernel options for a cleanse model phase.
@@ -122,23 +126,26 @@ pub struct ProductionCleanseHost {
 /// Workspace-owned native extensions (`.omp/extensions`) are excluded: a
 /// project must not also choose the code its own cleanse phases' kernels
 /// load. The ADW host makes the same choice for its model phases.
-fn child_kernel_options() -> KernelOptions {
+fn child_kernel_options(workspace_trust: &TrustDecision) -> KernelOptions {
 	KernelOptions {
 		ephemeral: true,
 		extensions: LaunchExtensionPolicy {
 			include_workspace: false,
 			..LaunchExtensionPolicy::default()
 		},
+		workspace_trust: WorkspaceTrustSource::Fixed(workspace_trust.clone()),
 		..KernelOptions::default()
 	}
 }
 
 impl ProductionCleanseHost {
-	/// Opens checker discovery and a journal-first parent session.
+	/// Opens checker discovery and a journal-first parent session, running under
+	/// `workspace_trust`, the workspace's trust decision.
 	pub fn open(
 		root: PathBuf,
 		data_dir: PathBuf,
 		ctx: Arc<omp_con::Ctx>,
+		workspace_trust: TrustDecision,
 		presentation: Arc<dyn CleansePresentation>,
 	) -> Result<Self, ProductionError> {
 		let root = std::fs::canonicalize(root)?;
@@ -158,6 +165,7 @@ impl ProductionCleanseHost {
 			journal: parking_lot::Mutex::new(journal),
 			logs,
 			presentation,
+			workspace_trust,
 			environment: OnceCell::new(),
 		})
 	}
@@ -174,7 +182,7 @@ impl ProductionCleanseHost {
 			&self.root,
 			model,
 			ctx,
-			child_kernel_options(),
+			child_kernel_options(&self.workspace_trust),
 		)
 		.await?;
 		let outcome = kernel
@@ -196,16 +204,7 @@ impl ProductionCleanseHost {
 				let environment = omp_envd::ProjectEnvironment::attach(
 					&self.root,
 					&state_dir,
-					omp_envd::AttachOptions {
-						py_eval:            false,
-						approval_mode:      None,
-						trusted_extensions: Vec::new(),
-						contributed_values: Vec::new(),
-						con:                Arc::clone(&self.ctx),
-						bridges:            omp_envd::RegistryBridges::default(),
-						spawn_idle_timeout: None,
-						spawn_policy:       None,
-					},
+					attach_options(&self.root, &self.ctx, self.workspace_trust.trust()),
 				)
 				.await?;
 				if let Some(notice) = environment.fallback_notice.clone() {
@@ -233,7 +232,9 @@ impl ProductionCleanseHost {
 				NetworkConfinement::Scoped => NetworkScope::Scoped,
 			},
 			approval: match effective_approval_mode(
-				ToolSettings::from_con(&self.ctx).configured_approval(),
+				ToolSettings::from_con(&self.ctx)
+					.with_workspace_trust(self.workspace_trust.trust())
+					.configured_approval(),
 				sandbox,
 			) {
 				ApprovalMode::AlwaysAsk => omp_adw::ApprovalScope::AlwaysAsk,
@@ -595,13 +596,17 @@ mod tests {
 	use std::{future::Future, pin::Pin, sync::Arc};
 
 	use omp_core::Str;
+	use omp_ext::workspace_trust::TrustDecision;
 	use omp_journal::blob::BlobStore;
 	use tokio_util::sync::CancellationToken;
 
 	use super::{
 		CleansePresentation, PresentationError, ProductionCleanseHost, child_kernel_options,
 	};
-	use crate::cleanse::{Checker, TargetChoice};
+	use crate::{
+		cleanse::{Checker, TargetChoice},
+		workspace_trust::WorkspaceTrustSource,
+	};
 
 	struct Cancelling;
 
@@ -626,7 +631,8 @@ mod tests {
 
 	#[test]
 	fn model_phase_kernels_exclude_workspace_extensions() {
-		let options = child_kernel_options();
+		let options = child_kernel_options(&TrustDecision::Denied);
+		assert_eq!(options.workspace_trust, WorkspaceTrustSource::Fixed(TrustDecision::Denied));
 		assert!(!options.extensions.include_workspace);
 		assert!(options.ephemeral);
 	}
@@ -642,6 +648,7 @@ mod tests {
 			project.path().to_path_buf(),
 			data.path().to_path_buf(),
 			Arc::new(omp_con::Ctx::new()),
+			TrustDecision::Untrusted,
 			Arc::new(Cancelling),
 		)
 		.expect("cleanse host");

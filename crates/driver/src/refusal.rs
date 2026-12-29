@@ -6,7 +6,62 @@
 
 use omp_core::{Str, StrMut, sf};
 use omp_exec::{MissingCapability, NetworkRule, NoSandbox, Refusal};
-use omp_journal::runlog::CapabilityRefusal;
+use omp_ext::external_agent::{ExternalProgram, WorkflowText};
+use omp_journal::runlog::{CapabilityRefusal, Confinement};
+
+use crate::adw::RefusedCommand;
+
+/// The refusal of an external agent that the user did not authorize for this
+/// text of the workflow.
+pub fn external_agent(text: &WorkflowText, agent: &ExternalProgram) -> RefusedCommand {
+	let program = agent.program.display();
+	RefusedCommand {
+		refusal: CapabilityRefusal {
+			capability:  Str::new_static("external-agent"),
+			target:      Some(sf!("{} ({program})", agent.executor)),
+			enforced_by: Str::new_static("host"),
+		},
+		text:    sf!(
+			"`{}` is an external agent (`{program}`). omp does not confine it and has not verified \
+			 the sandbox it claims, so it was not started.\nTo let this workflow start it anyway, \
+			 run this in a terminal: omp trust --external {} {}",
+			agent.executor,
+			shell_word(&text.workflow),
+			shell_word(&text.workspace.to_string_lossy()),
+		),
+	}
+}
+
+/// The refusal of a phase that requires isolation and would run where only
+/// somebody else's sandbox could provide it: in the external agent `agent`, or
+/// on the remote runner.
+pub fn isolation(confinement: Confinement, agent: Option<&str>) -> RefusedCommand {
+	let advice = agent.map_or_else(
+		|| Str::new_static("Run it on this machine: --exec-policy local-only"),
+		|id| sf!("Remove `executor = \"{id}\"` from the phase, so that omp runs it."),
+	);
+	RefusedCommand {
+		refusal: CapabilityRefusal {
+			capability:  Str::new_static("isolation"),
+			target:      Some(sf!("{confinement}")),
+			enforced_by: Str::new_static("host"),
+		},
+		text:    sf!(
+			"it requires isolation, and omp has not verified any where the phase would run \
+			 ({confinement}).\n{advice}"
+		),
+	}
+}
+
+/// `text` as one word of a POSIX shell command.
+fn shell_word(text: &str) -> Str {
+	let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte);
+	if !text.is_empty() && !text.starts_with('-') && text.bytes().all(plain) {
+		Str::new(text)
+	} else {
+		sf!("'{}'", text.replace('\'', "'\\''"))
+	}
+}
 
 /// The refusal as a run journal keeps it.
 pub fn record(refusal: &Refusal) -> CapabilityRefusal {

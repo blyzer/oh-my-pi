@@ -215,8 +215,9 @@ impl AdwResolver {
 		);
 		let _ = writeln!(out, "- Max attempts per phase: {}", start.max_attempts);
 		let _ = writeln!(out, "- Outcome: {}", outcome(&records));
-		out.push_str("\n## Phases\n");
 		let phases = phases_of(&records);
+		let _ = writeln!(out, "- Isolation: {}", isolation(&phases));
+		out.push_str("\n## Phases\n");
 		if phases.is_empty() {
 			out.push_str("\nNo phase has been dispatched.\n");
 		}
@@ -411,6 +412,34 @@ fn phases_of(records: &[RunRecord]) -> Vec<PhaseView> {
 	phases
 }
 
+/// Which phases ran without omp's own confinement. Whoever relies on this run
+/// must not take their results for isolated work.
+fn isolation(phases: &[PhaseView]) -> String {
+	let ran = || {
+		phases.iter().filter_map(|phase| {
+			let mut dispatched = phase
+				.attempts
+				.iter()
+				.filter_map(|attempt| attempt.dispatch.as_ref())
+				.peekable();
+			dispatched.peek()?;
+			Some((phase.name.as_str(), dispatched.all(PhaseDispatch::isolated)))
+		})
+	};
+	if ran().next().is_none() {
+		return "no phase has run".to_owned();
+	}
+	let open = ran()
+		.filter(|(_, isolated)| !isolated)
+		.map(|(name, _)| name)
+		.collect::<Vec<_>>();
+	if open.is_empty() {
+		"omp confined every phase".to_owned()
+	} else {
+		format!("not confined by omp: {}", open.join(", "))
+	}
+}
+
 fn attempt_line(attempt: &Attempt) -> String {
 	let mut line = format!("- attempt {}: ", attempt.number);
 	match &attempt.dispatch {
@@ -418,6 +447,12 @@ fn attempt_line(attempt: &Attempt) -> String {
 			let _ = write!(line, "dispatched to {}", dispatch.executor);
 			if !dispatch.posture.is_empty() {
 				let _ = write!(line, " (posture {})", dispatch.posture);
+			}
+			match dispatch.confinement {
+				Some(confinement) => {
+					let _ = write!(line, "; {confinement}");
+				},
+				None => line.push_str("; unverified (confinement not recorded)"),
 			}
 			if !dispatch.inputs.is_empty() {
 				let inputs = dispatch
@@ -542,7 +577,7 @@ impl Resolve for AdwResolver {
 
 #[cfg(test)]
 mod tests {
-	use omp_journal::runlog::{EffectKey, InputVersion, RunDone, RunHalt};
+	use omp_journal::runlog::{Confinement, EffectKey, InputVersion, RunDone, RunHalt};
 	use omp_review::{
 		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
 	};
@@ -575,6 +610,7 @@ mod tests {
 			executor: Str::new("native"),
 			posture: Str::new("workspace-write"),
 			effects: Vec::<EffectKey>::new(),
+			confinement: Some(Confinement::OmpConfined),
 		})
 	}
 
@@ -619,6 +655,47 @@ mod tests {
 			.map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
 	}
 
+	/// A run says which phases omp did not confine. A record from before the
+	/// state existed counts as one of them.
+	#[tokio::test]
+	async fn a_run_names_the_phases_that_omp_did_not_confine() {
+		let under = |phase: &str, state: Option<Confinement>| match dispatch(phase, 1) {
+			RunRecord::Dispatch(record) => {
+				RunRecord::Dispatch(PhaseDispatch { confinement: state, ..record })
+			},
+			other => other,
+		};
+		let temp = tempfile::tempdir().unwrap();
+		let confined = under("build", Some(Confinement::OmpConfined));
+		for (run, records, isolation) in [
+			("01AAAAAAAAAAAAAAAAAAAAAAAA", vec![], "no phase has run"),
+			("01BBBBBBBBBBBBBBBBBBBBBBBB", vec![confined.clone()], "omp confined every phase"),
+			(
+				"01CCCCCCCCCCCCCCCCCCCCCCCC",
+				vec![
+					confined,
+					under("agent", Some(Confinement::UnverifiedExternal)),
+					under("open", Some(Confinement::Unconfined)),
+					under("old", None),
+				],
+				"not confined by omp: agent, open, old",
+			),
+		] {
+			write_run(temp.path(), run, "ship", "2026-01-01T00:00:00Z", &records);
+			let detail = read(&AdwResolver::new(temp.path().to_path_buf()), run)
+				.await
+				.unwrap();
+			assert!(detail.contains(&format!("- Isolation: {isolation}\n")), "{detail}");
+			if records.len() > 1 {
+				for state in
+					["; omp-confined", "; unverified-external", "; unconfined", "; unverified ("]
+				{
+					assert_eq!(detail.matches(state).count(), 1, "{state}\n{detail}");
+				}
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn listing_shows_outcomes_newest_first_and_detail_shows_phases() {
 		let temp = tempfile::tempdir().unwrap();
@@ -657,13 +734,16 @@ mod tests {
 		assert!(detail.contains("### build"), "{detail}");
 		assert!(
 			detail.contains(
-				"attempt 1: dispatched to native (posture workspace-write) -> rejected: tests fail"
+				"attempt 1: dispatched to native (posture workspace-write); omp-confined -> rejected: \
+				 tests fail"
 			),
 			"{detail}"
 		);
 		assert!(
-			detail
-				.contains("attempt 2: dispatched to native (posture workspace-write) -> not settled"),
+			detail.contains(
+				"attempt 2: dispatched to native (posture workspace-write); omp-confined -> not \
+				 settled"
+			),
 			"{detail}"
 		);
 		assert!(detail.contains("Halted: operator cancelled"), "{detail}");

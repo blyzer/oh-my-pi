@@ -1,13 +1,17 @@
 //! Operator workspace-trust commands over the local grant file.
 
 use std::{
-	io::{self, Write},
+	io::{self, IsTerminal as _, Write},
 	path::Path,
 };
 
 use miette::{IntoDiagnostic as _, Result};
-use omp_driver::workspace_trust::evaluate_workspace;
+use omp_agent::delegated::ExecutorId;
+use omp_driver::{
+	adw::definition, delegated_host::ExecutorRegistry, workspace_trust::evaluate_workspace,
+};
 use omp_ext::{
+	external_agent::store_is_outside,
 	trust::{GrantDuration, GrantScope, GrantsFile, grants_path},
 	workspace_trust::{
 		CanonicalHome, TrustChannel, TrustDecision, WorkspaceTrustGrant, evaluate,
@@ -15,7 +19,7 @@ use omp_ext::{
 	},
 };
 
-use crate::cli::TrustArgs;
+use crate::{cli::TrustArgs, process_ctx_with};
 
 /// Records, revokes, denies, or inspects workspace trust.
 ///
@@ -35,6 +39,22 @@ fn run_with(
 ) -> Result<()> {
 	let path = grants_path(data);
 	if args.revoke {
+		// The rows of a workspace that is gone keep the path they were given.
+		let workspace = args
+			.path
+			.canonicalize()
+			.unwrap_or_else(|_| args.path.clone());
+		let agents = GrantsFile::revoke_external_agents(&path, &workspace, args.external.as_deref())
+			.into_diagnostic()?;
+		if let Some(workflow) = &args.external {
+			writeln!(
+				out,
+				"Revoked {agents} external agent(s) of workflow `{workflow}` in {}.",
+				workspace.display()
+			)
+			.into_diagnostic()?;
+			return Ok(());
+		}
 		// Remove the subtree first so an exact revoke cannot leave a deny
 		// solely because of the subtree being removed here.
 		let subtree = GrantsFile::revoke_workspace_trust(
@@ -51,11 +71,25 @@ fn run_with(
 			TrustChannel::Cli,
 		)
 		.into_diagnostic()?;
-		writeln!(out, "Revoked {}: {} trust rows removed.", args.path.display(), subtree + exact)
-			.into_diagnostic()?;
+		writeln!(
+			out,
+			"Revoked {}: {} trust rows removed.",
+			args.path.display(),
+			subtree + exact + agents
+		)
+		.into_diagnostic()?;
 		return Ok(());
 	}
 	let workspace = args.path.canonicalize().into_diagnostic()?;
+	if let Some(workflow) = &args.external {
+		if !store_is_outside(data, &workspace) {
+			return Err(miette::miette!(
+				"{} lies inside the project, so nothing in it can authorize an external agent",
+				path.display()
+			));
+		}
+		return authorize_external(&path, &workspace, workflow, out);
+	}
 	if args.show {
 		let decision = evaluate_workspace(data, &workspace);
 		writeln!(out, "Workspace {}: {}", workspace.display(), decision.kind()).into_diagnostic()?;
@@ -72,6 +106,7 @@ fn run_with(
 			TrustDecision::Denied | TrustDecision::Untrusted => Ok(()),
 		}
 		.into_diagnostic()?;
+		show_external(&path, &workspace, out)?;
 		return Ok(());
 	}
 	if args.subtree {
@@ -137,6 +172,98 @@ fn run_with(
 	Ok(())
 }
 
+/// Asks the user whether `workflow` may start its external agents, and records
+/// the answer. Only a terminal can answer: a run, a script or a tool call has
+/// none, and the sandbox keeps a command from writing the grant file.
+fn authorize_external(
+	path: &Path,
+	workspace: &Path,
+	workflow: &str,
+	out: &mut impl Write,
+) -> Result<()> {
+	let definition = definition::load(workspace, workflow).into_diagnostic()?;
+	let ctx = process_ctx_with(workspace, omp_con::Ctx::builder())?;
+	let registry = ExecutorRegistry::from_ctx(&ctx);
+	let mut agents = Vec::new();
+	writeln!(out, "Workflow `{workflow}` in {}", workspace.display()).into_diagnostic()?;
+	for phase in definition.workflow().phases() {
+		let Some(executor) = definition
+			.spec(&phase.name)
+			.and_then(|spec| spec.external_agent())
+		else {
+			continue;
+		};
+		let agent = registry
+			.external_program(&ExecutorId::new(executor.as_str()))
+			.into_diagnostic()?;
+		writeln!(
+			out,
+			"  phase `{}` starts `{executor}`: {} ({})",
+			phase.name.as_str(),
+			agent.program.display(),
+			agent.program_digest
+		)
+		.into_diagnostic()?;
+		if !agents.contains(&agent) {
+			agents.push(agent);
+		}
+	}
+	if agents.is_empty() {
+		return Err(miette::miette!("workflow `{workflow}` starts no external agent"));
+	}
+	let text = definition.text_in(workspace);
+	writeln!(
+		out,
+		"  text {}\nomp does not confine these programs and has not verified the sandbox they \
+		 claim. They can read, change and send whatever your user account can.",
+		text.workflow_digest
+	)
+	.into_diagnostic()?;
+	if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+		return Err(miette::miette!("this needs your own answer: run the command in a terminal"));
+	}
+	write!(out, "Type yes to let this workflow start them: ").into_diagnostic()?;
+	out.flush().into_diagnostic()?;
+	let mut answer = String::new();
+	io::stdin().read_line(&mut answer).into_diagnostic()?;
+	if answer.trim() != "yes" {
+		return Err(miette::miette!("nothing was authorized"));
+	}
+	let count = agents.len();
+	GrantsFile::persist_external_agents(path, &text, agents, TrustChannel::Cli).into_diagnostic()?;
+	writeln!(out, "Authorized {count} external agent(s) for workflow `{workflow}`.")
+		.into_diagnostic()?;
+	Ok(())
+}
+
+/// Lists the external agents that the user authorized in `workspace`.
+fn show_external(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<()> {
+	let grants = GrantsFile::read(path).into_diagnostic()?;
+	for row in &grants.external_agents {
+		if row.text.workspace != workspace {
+			continue;
+		}
+		let current = definition::load(workspace, &row.text.workflow)
+			.is_ok_and(|definition| definition.text_in(workspace) == row.text);
+		writeln!(
+			out,
+			"External agent `{}` for workflow `{}`{}: {} ({}), granted {}",
+			row.agent.executor,
+			row.text.workflow,
+			if current {
+				""
+			} else {
+				" (its text has changed since)"
+			},
+			row.agent.program.display(),
+			row.agent.program_digest,
+			row.granted_at
+		)
+		.into_diagnostic()?;
+	}
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{env, fs, path::PathBuf};
@@ -178,11 +305,12 @@ mod tests {
 
 		fn args(&self) -> TrustArgs {
 			TrustArgs {
-				path:    self.project.clone(),
-				subtree: false,
-				revoke:  false,
-				deny:    false,
-				show:    false,
+				path:     self.project.clone(),
+				subtree:  false,
+				revoke:   false,
+				deny:     false,
+				show:     false,
+				external: None,
 			}
 		}
 

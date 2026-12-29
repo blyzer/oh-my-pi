@@ -34,6 +34,7 @@ use super::{
 };
 use crate::{
 	credential_grant::{CredentialGrant, CredentialGrantError, CredentialGrants},
+	external_agent::ExternalAgentGrant,
 	scope::{is_scoped_atom, split_atom},
 };
 
@@ -257,6 +258,10 @@ pub struct GrantsFile {
 	/// Host-held credential placement grants ([`crate::credential_grant`]).
 	#[serde(rename = "credential_grant", default, skip_serializing_if = "Vec::is_empty")]
 	pub credential_grants: Vec<CredentialGrant>,
+	/// External agents that the user lets one workflow start although omp does
+	/// not confine them ([`crate::external_agent`]).
+	#[serde(rename = "external_agent", default, skip_serializing_if = "Vec::is_empty")]
+	pub external_agents:   Vec<ExternalAgentGrant>,
 }
 
 /// Failure reading the local grant file.
@@ -606,6 +611,7 @@ impl GrantsFile {
 				.cloned()
 				.collect(),
 			credential_grants: self.credential_grants.clone(),
+			external_agents:   self.external_agents.clone(),
 		};
 		atomic_toml(path, &durable)
 	}
@@ -1865,6 +1871,7 @@ mod tests {
 				trust_row(Path::new("/work/team/hostile"), TrustBinding::Deny),
 			],
 			credential_grants: Vec::new(),
+			external_agents:   Vec::new(),
 		};
 		grants.write(&first).expect("write grants");
 		let text = fs::read_to_string(&first).expect("written grants");

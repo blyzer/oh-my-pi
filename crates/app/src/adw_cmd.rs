@@ -111,10 +111,22 @@ async fn execute(
 		}
 	}
 	.into_diagnostic()?;
+	print_exit(workflow, &exit);
+	Ok((journal_path, exit.code))
+}
 
+/// Prints every attempt with what confined it, and how the run ended.
+fn print_exit(workflow: &str, exit: &RunExit<ProductionError>) {
 	for record in &exit.records {
+		// Absent for an attempt that never started, and for one from a journal
+		// that does not record it: that one is not known to have been confined.
+		let confinement = match (record.confinement, record.status) {
+			(Some(state), _) => sf!(" [{state}]"),
+			(None, omp_driver::adw::PhaseStatus::Failed) => Str::default(),
+			(None, _) => Str::new_static(" [unverified]"),
+		};
 		println!(
-			"{} attempt {}: {} — {}",
+			"{} attempt {}: {} — {}{confinement}",
 			record.phase,
 			record.attempt,
 			if record.status == omp_driver::adw::PhaseStatus::Accepted {
@@ -128,7 +140,7 @@ async fn execute(
 			println!("{}", record.feedback);
 		}
 	}
-	match exit.status {
+	match &exit.status {
 		RunStatus::Accepted => println!("Workflow `{workflow}` accepted every phase."),
 		RunStatus::Halted | RunStatus::Blocked => println!(
 			"Workflow `{workflow}` {}{}.",
@@ -141,7 +153,6 @@ async fn execute(
 		RunStatus::Failed(failure) => println!("Workflow `{workflow}` failed: {failure:?}."),
 		RunStatus::Cancelled => println!("Workflow `{workflow}` cancelled."),
 	}
-	Ok((journal_path, exit.code))
 }
 
 /// Creates the run's journal at `<data dir>/adw/runs/<run-id>.oms` (ADR 0051
@@ -210,6 +221,7 @@ async fn resume(
 	match outcome {
 		ResumeOutcome::Resumed { workflow, journal, exit, .. } => {
 			println!("Resumed workflow `{workflow}` from `{}`.", journal.display());
+			print_exit(&workflow, &exit);
 			exit_status(exit.code)
 		},
 		ResumeOutcome::Finished { workflow, journal, accepted } => {

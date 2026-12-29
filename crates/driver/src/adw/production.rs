@@ -35,9 +35,13 @@ use omp_exec::{
 	Platform, PlatformRequirement, ResourceRequirements, ToolchainId,
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
-use omp_ext::workspace_trust::{TrustDecision, WorkspaceTrust};
+use omp_ext::{
+	external_agent::WorkflowText,
+	trust::GrantsFileError,
+	workspace_trust::{TrustDecision, WorkspaceTrust},
+};
 use omp_journal::runlog::{
-	IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue,
+	Confinement, IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue,
 };
 use omp_session::{ComponentRegistry, Session, SessionError};
 use omp_tool_settings::ToolSettings;
@@ -45,14 +49,17 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, independence,
+	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, independence,
+	needs_isolation,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
 	verdict,
 };
 use crate::{
 	cfg::CfgFiles,
 	cleanse::checkers::{BinaryResolver as _, FilesystemResolver},
-	delegated_host::{DelegatedHostError, ExecutorRegistry, run_delegated_prompt},
+	delegated_host::{
+		DelegatedHostError, ExecutorRegistry, ExternalAuthorization, run_delegated_prompt,
+	},
 	exec_composer::{REMOTE_POSTURE, RemoteError},
 	headless::{HeadlessError, KernelOptions, compose_kernel, kernel::LaunchExtensionPolicy},
 	verification::{
@@ -60,7 +67,7 @@ use crate::{
 		NativeVerificationSpec, PolicyError, VerificationPolicy, native_verification_posture,
 		run_native_verification,
 	},
-	workspace_trust::WorkspaceTrustSource,
+	workspace_trust::{WorkspaceTrustSource, attach_options},
 };
 
 /// A phase that could not be executed.
@@ -112,6 +119,10 @@ pub enum ProductionError {
 	/// A delegated executor could not run the phase's turn.
 	#[error("delegated executor failed the workflow phase")]
 	Delegated(#[from] DelegatedHostError),
+	/// The user's grant file, which holds the authorizations of external
+	/// agents, could not be read.
+	#[error("authorizations of external agents could not be read")]
+	Grants(#[from] GrantsFileError),
 	/// The journal of a delegated phase's turn could not be created.
 	#[error("delegated phase journal could not be created")]
 	DelegatedJournal(#[source] SessionError),
@@ -164,6 +175,9 @@ pub struct ProductionAdwHost {
 	/// `Review` can compare itself to the producers it consumes (ADR 0053 Slice
 	/// B amendment, item 3). A delegated phase records nothing.
 	dispatched_models:         parking_lot::Mutex<BTreeMap<Str, Str>>,
+	/// The text of the workflow that the preflight showed to the user's
+	/// authorizations. Without it no external agent starts.
+	workflow:                  parking_lot::Mutex<Option<WorkflowText>>,
 	/// An inference gateway every model phase's child kernel dials instead of
 	/// composing a production stack. `None` in production; set by tests that
 	/// script the provider.
@@ -198,6 +212,7 @@ impl ProductionAdwHost {
 			verification_observations: parking_lot::Mutex::new(Vec::new()),
 			verification_policy: parking_lot::Mutex::new(None),
 			dispatched_models: parking_lot::Mutex::new(BTreeMap::new()),
+			workflow: parking_lot::Mutex::new(None),
 			gateway: None,
 		})
 	}
@@ -254,24 +269,7 @@ impl ProductionAdwHost {
 				let environment = omp_envd::ProjectEnvironment::attach(
 					&self.root,
 					&state_dir,
-					omp_envd::AttachOptions {
-						py_eval:            false,
-						approval_mode:      None,
-						trusted_extensions: Vec::new(),
-						contributed_values: Vec::new(),
-						con:                Arc::clone(&self.ctx),
-						bridges:            omp_envd::RegistryBridges {
-							content: omp_envd::ActiveContentInputs {
-								workspace_trust: self.workspace_trust.trust(),
-								..omp_envd::ActiveContentInputs::default()
-							},
-							..omp_envd::RegistryBridges::default()
-						},
-						spawn_idle_timeout: None,
-						spawn_policy:       CfgFiles::new(Some(&self.root))
-							.ok()
-							.and_then(|files| files.daemon_policy(self.workspace_trust.trust()).ok()),
-					},
+					attach_options(&self.root, &self.ctx, self.workspace_trust.trust()),
 				)
 				.await?;
 				if let Some(notice) = &environment.fallback_notice {
@@ -317,8 +315,46 @@ impl ProductionAdwHost {
 		Ok((outcome.assistant_text, dispatched))
 	}
 
+	/// Whether `command` of a phase goes to the remote runner. omp verifies
+	/// nothing there, so a phase that requires isolation stays on this machine
+	/// wherever the policy leaves a choice.
+	fn goes_remote(&self, phase: &Phase, binary: &str, args: &[Str]) -> bool {
+		match self.exec_policy() {
+			AdwExecPolicy::RemoteOnly => eligible(binary, args),
+			AdwExecPolicy::RemotePreferred => {
+				!needs_isolation(phase.requires) && eligible(binary, args)
+			},
+			_ => false,
+		}
+	}
+
+	/// The user's authorization to start `executor`, or the refusal without one.
+	/// Read again for every start: the user can take it back during a run, and
+	/// the program can change.
+	fn authorize(
+		&self,
+		registry: &ExecutorRegistry,
+		executor: &ExecutorId,
+	) -> Result<Result<ExternalAuthorization, RefusedCommand>, ProductionError> {
+		let agent = registry.external_program(executor)?;
+		let text = self.workflow.lock().clone();
+		let found = match &text {
+			Some(text) => ExternalAuthorization::find(&self.data_dir, text, agent.clone())?,
+			None => None,
+		};
+		Ok(found.ok_or_else(|| {
+			let text = text.unwrap_or_else(|| WorkflowText {
+				workspace:       self.root.clone(),
+				workflow:        Str::default(),
+				workflow_digest: Str::default(),
+			});
+			crate::refusal::external_agent(&text, &agent)
+		}))
+	}
+
 	/// Runs one model phase's turn on a delegated executor (ADR 0052 D6) and
-	/// returns the agent's final text.
+	/// returns the agent's final text, or the refusal to start an agent that the
+	/// user did not authorize.
 	///
 	/// The turn is journaled under `<data dir>/adw/delegated` and kept.
 	/// Permission prompts are denied: an ADW run has no approver (`DenyAll`),
@@ -331,8 +367,12 @@ impl ProductionAdwHost {
 		phase: &Phase,
 		attempt: u32,
 		cancel: &CancellationToken,
-	) -> Result<Str, ProductionError> {
+	) -> Result<Result<Str, RefusedCommand>, ProductionError> {
 		let registry = ExecutorRegistry::from_ctx(&self.ctx);
+		let authorization = match self.authorize(&registry, &ExecutorId::new(executor))? {
+			Ok(authorization) => authorization,
+			Err(refused) => return Ok(Err(refused)),
+		};
 		let journals = omp_journal::create_adw_directory(&self.data_dir, "delegated")?;
 		let stem: String = phase
 			.name
@@ -355,6 +395,7 @@ impl ProductionAdwHost {
 		let answer = run_delegated_prompt(
 			&registry,
 			&ExecutorId::new(executor),
+			Some(&authorization),
 			&self.root,
 			prompt,
 			DenyAll,
@@ -365,7 +406,7 @@ impl ProductionAdwHost {
 		if answer.report.end != TurnEnd::Completed {
 			return Err(ProductionError::DelegatedIncomplete);
 		}
-		Ok(answer.text)
+		Ok(Ok(answer.text))
 	}
 
 	/// Chooses the selector and its explicitness for every model phase.
@@ -452,9 +493,7 @@ impl ProductionAdwHost {
 		// Local-preferred: local only (RemoteRequired dispatch is handled by the
 		// adapter; at the driver level the binary is already resolved locally).
 		// Local-only: always local.
-		if matches!(policy, AdwExecPolicy::RemoteOnly | AdwExecPolicy::RemotePreferred)
-			&& eligible(binary, args)
-		{
+		if self.goes_remote(phase, binary, args) {
 			let result = self.run_remote(phase, args, cwd, cancel).await;
 			match result {
 				Ok(result) => return Ok(result),
@@ -717,7 +756,52 @@ impl AdwHost for ProductionAdwHost {
 		{
 			return Ok(REMOTE_POSTURE);
 		}
+		if spec.external_agent().is_some() {
+			// What the agent's own sandbox claims is not verified.
+			return Ok(Posture {
+				write:    WriteScope::Unconfined,
+				network:  NetworkScope::Unrestricted,
+				approval: ApprovalScope::Yolo,
+			});
+		}
 		self.posture()
+	}
+
+	async fn confinement(
+		&self,
+		phase: &Phase,
+		spec: &PhaseSpec,
+	) -> Result<Confinement, Self::Error> {
+		let confined = match spec {
+			PhaseSpec::Command { binary, args, .. } => {
+				if self.goes_remote(phase, binary, args) {
+					return Ok(Confinement::UnverifiedExternal);
+				}
+				// Asked of the host that runs the command, not of the settings. An
+				// untrusted workspace starts neither.
+				self.workspace_trusted()
+					&& self
+						.environment_owner()
+						.await?
+						.exec_host()
+						.confinement()
+						.write != WriteScope::Unconfined
+			},
+			PhaseSpec::Verification(_) => {
+				native_verification_posture(&self.root)?.write != WriteScope::Unconfined
+			},
+			PhaseSpec::Prompt { .. } => {
+				if spec.external_agent().is_some() {
+					return Ok(Confinement::UnverifiedExternal);
+				}
+				self.posture()?.write != WriteScope::Unconfined
+			},
+		};
+		Ok(if confined {
+			Confinement::OmpConfined
+		} else {
+			Confinement::Unconfined
+		})
 	}
 
 	fn posture(&self) -> Result<Posture, Self::Error> {
@@ -781,17 +865,30 @@ impl AdwHost for ProductionAdwHost {
 
 	async fn preflight(
 		&self,
-		_phase: &Phase,
+		definition: &WorkflowDefinition,
+		phase: &Phase,
 		spec: &PhaseSpec,
 	) -> Result<Option<RefusedCommand>, Self::Error> {
+		*self.workflow.lock() = Some(definition.text_in(&self.root));
+		if let Some(executor) = spec.external_agent() {
+			self.admit(phase, spec)?;
+			if needs_isolation(phase.requires) {
+				// No authorization would let this phase run.
+				return Ok(Some(crate::refusal::isolation(
+					Confinement::UnverifiedExternal,
+					Some(executor),
+				)));
+			}
+			let registry = ExecutorRegistry::from_ctx(&self.ctx);
+			return Ok(self
+				.authorize(&registry, &ExecutorId::new(executor.as_str()))?
+				.err());
+		}
 		let PhaseSpec::Command { binary, args, .. } = spec else {
 			return Ok(None);
 		};
-		let remote =
-			matches!(self.exec_policy(), AdwExecPolicy::RemoteOnly | AdwExecPolicy::RemotePreferred)
-				&& eligible(binary, args);
 		// `admit` refuses an untrusted workspace, which must start no environment.
-		if remote || self.workspace_trust.trust() != WorkspaceTrust::Trusted {
+		if self.goes_remote(phase, binary, args) || !self.workspace_trusted() {
 			return Ok(None);
 		}
 		let host = self.environment_owner().await?.exec_host();
@@ -895,20 +992,33 @@ impl AdwHost for ProductionAdwHost {
 					.run_command(phase, binary.as_str(), args, cwd.as_deref(), cancel)
 					.await
 			},
-			PhaseSpec::Prompt { text, executor, accept_on_claim, .. } => {
+			PhaseSpec::Prompt { text, accept_on_claim, .. } => {
 				let prompt = phase_prompt(phase, text, attempt, correction, inputs);
-				let (answer, dispatched) = match executor {
-					Some(id) if id.as_str() == "native" => {
-						// Native executor routes through run_child (ADR 0052 D5).
-						self.run_child(prompt, phase.kind, cancel).await?
-					},
+				let (answer, dispatched) = match spec.external_agent() {
 					Some(id) => {
 						// A delegated executor's route is not a model, so none is recorded.
-						let answer = self
+						match self
 							.run_delegated(id.as_str(), &prompt, phase, attempt, cancel)
-							.await?;
-						(answer, None)
+							.await?
+						{
+							Ok(answer) => (answer, None),
+							Err(RefusedCommand { refusal, text }) => {
+								return Ok(PhaseResult {
+									accepted:     false,
+									feedback:     text,
+									verdict:      None,
+									independent:  None,
+									independence: None,
+									reason:       None,
+									criteria:     None,
+									confidence:   None,
+									probability:  None,
+									refusal:      Some(refusal),
+								});
+							},
+						}
 					},
+					// `native` names the same path (ADR 0052 D5).
 					None => self.run_child(prompt, phase.kind, cancel).await?,
 				};
 				let judge_model = dispatched.clone();

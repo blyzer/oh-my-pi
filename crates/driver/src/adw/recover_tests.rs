@@ -22,8 +22,8 @@ use omp_ext::workspace_trust::inventory::WORKFLOWS_DIR;
 use omp_journal::{
 	idempotency::IdempotencyKey,
 	runlog::{
-		CapabilityRefusal, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch, RunHalt, RunLog,
-		RunRecord, RunStart, SettleStatus,
+		CapabilityRefusal, Confinement, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch,
+		RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
 	},
 };
 use parking_lot::Mutex;
@@ -185,6 +185,18 @@ impl AdwHost for Shipper {
 		} else {
 			CONFINED
 		})
+	}
+
+	fn confinement(
+		&self,
+		phase: &Phase,
+		_spec: &PhaseSpec,
+	) -> impl Future<Output = Result<Confinement, Infallible>> + Send {
+		ready(Ok(if phase.name.as_str() == "build" {
+			Confinement::Unconfined
+		} else {
+			Confinement::OmpConfined
+		}))
 	}
 
 	fn dispatch<'a>(
@@ -464,15 +476,16 @@ fn settles(records: &[RunRecord], phase: &str) -> Vec<SettleStatus> {
 fn open_attempt(world: &World, effects: &[&str]) {
 	let mut log = world.create();
 	log.append(&RunRecord::Dispatch(PhaseDispatch {
-		phase:    Str::new_static("build"),
-		attempt:  1,
-		inputs:   Vec::new(),
-		executor: Str::new_static("native"),
-		posture:  encode_posture(UNCONFINED),
-		effects:  effects
+		phase:       Str::new_static("build"),
+		attempt:     1,
+		inputs:      Vec::new(),
+		executor:    Str::new_static("native"),
+		posture:     encode_posture(UNCONFINED),
+		effects:     effects
 			.iter()
 			.map(|effect| EffectKey::derive(RUN, "build", 1, effect))
 			.collect(),
+		confinement: Some(Confinement::Unconfined),
 	}))
 	.expect("open dispatch");
 }

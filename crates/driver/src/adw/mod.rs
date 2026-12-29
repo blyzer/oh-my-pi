@@ -34,8 +34,8 @@ use omp_adw::{
 };
 use omp_core::{Str, sf};
 use omp_journal::runlog::{
-	CapabilityRefusal, CriterionRecord, EffectKey, IndependenceRecord, InputVersion, PhaseDispatch,
-	PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
+	CapabilityRefusal, Confinement, CriterionRecord, EffectKey, IndependenceRecord, InputVersion,
+	PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
 };
 pub use recover::{Recovery, resume_with};
 use tokio_util::sync::CancellationToken;
@@ -75,7 +75,7 @@ pub struct PhaseResult {
 	pub refusal:      Option<CapabilityRefusal>,
 }
 
-/// A command that its host refuses to start.
+/// A command or an external agent that its host refuses to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedCommand {
 	/// What is missing, for the journal.
@@ -100,17 +100,21 @@ pub enum PhaseStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhaseRecord {
 	/// The phase that ran.
-	pub phase:    Str,
+	pub phase:       Str,
 	/// The attempt ordinal this record describes.
-	pub attempt:  u32,
+	pub attempt:     u32,
 	/// The disposition of this attempt.
-	pub status:   PhaseStatus,
+	pub status:      PhaseStatus,
 	/// What the run decided in response, rendered for the operator.
-	pub decision: Str,
+	pub decision:    Str,
 	/// What the host reported for this attempt (a code phase's captured
 	/// output, a reviewer's reason). Empty when the host stopped before
 	/// producing a result.
-	pub feedback: Str,
+	pub feedback:    Str,
+	/// What confined the attempt. Absent when none was dispatched, and for an
+	/// attempt from a journal that does not record it: it is not known to have
+	/// been confined.
+	pub confinement: Option<Confinement>,
 }
 
 /// The typed failure of one phase dispatch.
@@ -186,11 +190,25 @@ pub trait AdwHost: Sync {
 		Ok(())
 	}
 
-	/// Why this host would start no command for `phase`. Asked for every phase
-	/// still to run, before the first dispatch, so that no agent phase is paid
-	/// for in a run that cannot finish.
+	/// What will confine `phase` where this host runs it. A host claims
+	/// [`Confinement::OmpConfined`] only for a boundary that omp enforces
+	/// itself.
+	fn confinement<'a>(
+		&'a self,
+		phase: &'a Phase,
+		spec: &'a PhaseSpec,
+	) -> impl Future<Output = Result<Confinement, Self::Error>> + Send + 'a {
+		let _ = (phase, spec);
+		// A host that does not say has nothing verified.
+		std::future::ready(Ok(Confinement::UnverifiedExternal))
+	}
+
+	/// Why this host would not start `phase`. Asked for every phase of
+	/// `definition` still to run, before the first dispatch, so that no agent
+	/// phase is paid for in a run that cannot finish.
 	fn preflight<'a>(
 		&'a self,
+		_definition: &'a WorkflowDefinition,
 		_phase: &'a Phase,
 		_spec: &'a PhaseSpec,
 	) -> impl Future<Output = Result<Option<RefusedCommand>, Self::Error>> + Send + 'a {
@@ -423,8 +441,12 @@ fn effect_keys(
 		.collect()
 }
 
+/// Whether the attempt cannot have changed anything. Its posture proves that
+/// only where omp enforced it: a journal without the confinement, or a claim by
+/// an external sandbox, proves nothing.
 fn had_no_effect(dispatch: &PhaseDispatch) -> bool {
 	dispatch.effects.is_empty()
+		&& dispatch.isolated()
 		&& parse_posture(&dispatch.posture).is_some_and(|posture| {
 			posture.write == WriteScope::ReadOnly && posture.network == NetworkScope::Disabled
 		})
@@ -461,20 +483,34 @@ async fn drive<H: AdwHost>(
 			if state.status == omp_adw::PhaseStatus::Passed {
 				continue;
 			}
-			match host.preflight(phase, spec).await {
+			match host.preflight(definition, phase, spec).await {
 				Ok(None) => {},
-				Ok(Some(RefusedCommand { refusal, text })) => {
-					let reason = sf!("phase `{}` cannot run: {}", phase.name.as_str(), text.trim_end());
-					return blocked(&mut log, records, reason, refusal);
-				},
+				Ok(Some(refused)) => return cannot_run(&mut log, records, phase, refused),
 				Err(source) => {
-					return host_failed(&mut log, records, phase, state.attempts + 1, source);
+					return host_failed(&mut log, records, phase, state.attempts + 1, None, source);
 				},
 			}
-			if matches!(spec, PhaseSpec::Command { .. }) && !phase.requires.is_empty() {
+			let external = spec.external_agent().map(Str::as_str);
+			if (matches!(spec, PhaseSpec::Command { .. }) || external.is_some())
+				&& !phase.requires.is_empty()
+			{
 				let posture = host.phase_posture(phase, spec).map_err(Error::Posture)?;
 				if let Err(unmet) = phase.requires.check(&phase.name, &posture) {
 					return unmet_requirement(&mut log, records, &unmet);
+				}
+				if needs_isolation(phase.requires) {
+					let confinement = host
+						.confinement(phase, spec)
+						.await
+						.map_err(Error::Posture)?;
+					if !confinement.isolates() {
+						return cannot_run(
+							&mut log,
+							records,
+							phase,
+							crate::refusal::isolation(confinement, external),
+						);
+					}
 				}
 			}
 		}
@@ -524,7 +560,16 @@ async fn drive<H: AdwHost>(
 					dispatched_posture = Some(host.phase_posture(&phase, spec).map_err(Error::Posture)?);
 				}
 				if let Err(source) = host.admit(&phase, spec) {
-					return host_failed(&mut log, records, &phase, attempt, source);
+					return host_failed(&mut log, records, &phase, attempt, None, source);
+				}
+				let confinement = host
+					.confinement(&phase, spec)
+					.await
+					.map_err(Error::Posture)?;
+				if needs_isolation(phase.requires) && !confinement.isolates() {
+					let agent = spec.external_agent().map(Str::as_str);
+					let refused = crate::refusal::isolation(confinement, agent);
+					return cannot_run(&mut log, records, &phase, refused);
 				}
 				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeDispatchAppend)?;
 				let effects = effect_keys(log.as_deref(), definition, &phase.name, attempt);
@@ -546,6 +591,7 @@ async fn drive<H: AdwHost>(
 						posture: dispatched_posture
 							.map_or_else(|| Str::new_static("unreported"), encode_posture),
 						effects,
+						confinement: Some(confinement),
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterDispatchAppend)?;
@@ -563,7 +609,10 @@ async fn drive<H: AdwHost>(
 						})?;
 						return Ok(cancelled(records));
 					},
-					Err(source) => return host_failed(&mut log, records, &phase, attempt, source),
+					Err(source) => {
+						let ran = Some(confinement);
+						return host_failed(&mut log, records, &phase, attempt, ran, source);
+					},
 				};
 				// A phase stopped by cancellation did not fail on its merits:
 				// feeding it back as a rejection would schedule (and report) a
@@ -635,6 +684,7 @@ async fn drive<H: AdwHost>(
 					},
 					decision: describe(&outcome),
 					feedback,
+					confinement: Some(confinement),
 				});
 			},
 			// Dispatch is serial, so nothing is ever in flight here; a wait
@@ -662,6 +712,28 @@ async fn drive<H: AdwHost>(
 			},
 		}
 	}
+}
+
+/// Whether `requires` asks for a boundary around the phase. Only omp's own
+/// counts for it: what an external sandbox claims is not verified.
+pub(crate) fn needs_isolation(requires: omp_adw::Requirement) -> bool {
+	requires
+		.write
+		.is_some_and(|scope| scope != WriteScope::Unconfined)
+		|| requires
+			.network
+			.is_some_and(|scope| scope != NetworkScope::Unrestricted)
+}
+
+/// Ends a run at a phase that its host refuses to start.
+fn cannot_run<E: StdError + 'static>(
+	log: &mut Option<&mut RunLog>,
+	records: Vec<PhaseRecord>,
+	phase: &Phase,
+	refused: RefusedCommand,
+) -> Result<RunExit<E>, Error<E>> {
+	let reason = sf!("phase `{}` cannot run: {}", phase.name.as_str(), refused.text.trim_end());
+	blocked(log, records, reason, refused.refusal)
 }
 
 /// Ends a run that lacks a capability. It can be resumed once the user provides
@@ -723,6 +795,7 @@ fn host_failed<E: StdError + 'static>(
 	mut records: Vec<PhaseRecord>,
 	phase: &Phase,
 	attempt: u32,
+	confinement: Option<Confinement>,
 	source: E,
 ) -> Result<RunExit<E>, Error<E>> {
 	append(log, || {
@@ -740,6 +813,7 @@ fn host_failed<E: StdError + 'static>(
 		status: PhaseStatus::Failed,
 		decision: Str::new_static("failed"),
 		feedback: Str::default(),
+		confinement,
 	});
 	Ok(failed(records, phase.name.as_str(), attempt, source))
 }
@@ -932,11 +1006,12 @@ mod tests {
 
 		assert_eq!(exit.code, 1);
 		assert_eq!(exit.records, vec![PhaseRecord {
-			phase:    Str::new_static("plan"),
-			attempt:  1,
-			status:   PhaseStatus::Failed,
-			decision: Str::new_static("failed"),
-			feedback: Str::default(),
+			phase:       Str::new_static("plan"),
+			attempt:     1,
+			status:      PhaseStatus::Failed,
+			decision:    Str::new_static("failed"),
+			feedback:    Str::default(),
+			confinement: Some(Confinement::UnverifiedExternal),
 		}]);
 		assert!(matches!(
 			exit.status,
@@ -1336,13 +1411,91 @@ mod tests {
 
 	fn dispatch(phase: &'static str, posture: Posture) -> RunRecord {
 		RunRecord::Dispatch(PhaseDispatch {
-			phase:    Str::new_static(phase),
-			attempt:  1,
-			inputs:   Vec::new(),
-			executor: Str::new_static("native"),
-			posture:  encode_posture(posture),
-			effects:  Vec::new(),
+			phase:       Str::new_static(phase),
+			attempt:     1,
+			inputs:      Vec::new(),
+			executor:    Str::new_static("native"),
+			posture:     encode_posture(posture),
+			effects:     Vec::new(),
+			confinement: Some(Confinement::OmpConfined),
 		})
+	}
+
+	/// A read-only posture shows that an attempt changed nothing only when omp
+	/// enforced it. A journal without the state, or somebody else's claim, does
+	/// not.
+	#[test]
+	fn only_an_attempt_that_omp_confined_is_known_to_have_had_no_effect() {
+		let RunRecord::Dispatch(confined) = dispatch("plan", CONFINED) else {
+			panic!("a dispatch");
+		};
+		assert!(had_no_effect(&confined));
+		for confinement in [
+			None,
+			Some(Confinement::Unconfined),
+			Some(Confinement::IndependentlyConfined),
+			Some(Confinement::UnverifiedExternal),
+		] {
+			let attempt = PhaseDispatch { confinement, ..confined.clone() };
+			assert!(!had_no_effect(&attempt), "{confinement:?}");
+		}
+	}
+
+	/// A phase that requires isolation gets none from a host that has not
+	/// verified any, and nothing runs before the refusal.
+	#[test]
+	fn a_phase_that_requires_isolation_refuses_an_unverified_host() {
+		use futures::FutureExt as _;
+
+		struct Claims {
+			root: PathBuf,
+		}
+		impl AdwHost for Claims {
+			type Error = Infallible;
+
+			fn project_root(&self) -> &Path {
+				&self.root
+			}
+
+			fn posture(&self) -> Result<Posture, Infallible> {
+				Ok(CONFINED)
+			}
+
+			fn dispatch<'a>(
+				&'a self,
+				_phase: &'a Phase,
+				_spec: &'a PhaseSpec,
+				_attempt: u32,
+				_correction: Option<&'a Str>,
+				_inputs: &'a [SelectedInput],
+				_cancel: &'a CancellationToken,
+			) -> impl Future<Output = Result<PhaseResult, Infallible>> + Send + 'a {
+				std::future::pending()
+			}
+		}
+
+		let project = tempfile::tempdir().expect("project");
+		let directory = project.path().join(WORKFLOWS_DIR);
+		fs::create_dir_all(&directory).expect("workflow directory");
+		fs::write(
+			directory.join("flow.toml"),
+			"[[phase]]\nname = \"plan\"\nkind = \"agent\"\nprompt = \"Plan it.\"\n\n[[phase]]\nname \
+			 = \"check\"\nkind = \"code\"\ncommand = [\"true\"]\ndepends_on = \
+			 [\"plan\"]\n[phase.requires]\nwrite = \"workspace-write\"\n",
+		)
+		.expect("workflow file");
+		let definition = definition::load(project.path(), "flow").expect("definition");
+		let host = Claims { root: project.path().to_path_buf() };
+		let exit = run(&definition, 1, &host, &CancellationToken::new())
+			.now_or_never()
+			.expect("nothing was dispatched")
+			.expect("a recorded outcome");
+		assert!(matches!(exit.status, RunStatus::Blocked), "{:?}", exit.status);
+		let reason = exit.reason.expect("a reason");
+		assert!(
+			reason.contains("`check` cannot run") && reason.contains("unverified-external"),
+			"{reason}"
+		);
 	}
 
 	fn settle(phase: &'static str) -> RunRecord {
@@ -1656,6 +1809,14 @@ depends_on = ["build"]
 
 	impl AdwHost for CancelOnFirstDispatch {
 		type Error = Infallible;
+
+		fn confinement<'a>(
+			&'a self,
+			_phase: &'a Phase,
+			_spec: &'a PhaseSpec,
+		) -> impl Future<Output = Result<Confinement, Infallible>> + Send + 'a {
+			ready(Ok(Confinement::OmpConfined))
+		}
 
 		fn project_root(&self) -> &Path {
 			&self.root

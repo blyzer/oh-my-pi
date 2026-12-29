@@ -154,21 +154,66 @@ fn absorb(hasher: &mut Hasher, text: &str) {
 	hasher.update(text);
 }
 
+/// What stood between an executed phase and the user's machine.
+///
+/// The value says who enforced the boundary, never how strict it was: that is
+/// the posture. [`Self::isolates`] is the one rule for every gate, verdict or
+/// attestation that needs isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub enum Confinement {
+	/// omp ran the phase, and its commands ran in omp's own sandbox.
+	OmpConfined,
+	/// Something else confined the phase, and omp itself verified that it did.
+	/// Nothing can be verified that way yet, so no host reports this value.
+	IndependentlyConfined,
+	/// omp ran the phase on this machine without a sandbox, because the user
+	/// turned it off.
+	Unconfined,
+	/// An external agent or a remote runner ran the phase. Whatever confinement
+	/// it claims, omp has not verified it. Every unknown value reads as this
+	/// one.
+	#[serde(other)]
+	UnverifiedExternal,
+}
+
+impl Confinement {
+	/// Whether omp's isolation guarantees hold for the phase.
+	#[must_use]
+	pub const fn isolates(self) -> bool {
+		matches!(self, Self::OmpConfined)
+	}
+}
+
 /// Payload of `adw.phase.dispatch@1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseDispatch {
 	/// The phase.
-	pub phase:    Str,
+	pub phase:       Str,
 	/// The 1-based attempt ordinal.
-	pub attempt:  u32,
+	pub attempt:     u32,
 	/// The input versions the attempt consumed.
-	pub inputs:   Vec<InputVersion>,
+	pub inputs:      Vec<InputVersion>,
 	/// The executor assigned: `native` or a delegated executor id.
-	pub executor: Str,
+	pub executor:    Str,
 	/// The posture the host resolved for this phase, as its kebab-case scopes.
-	pub posture:  Str,
+	pub posture:     Str,
 	/// The effects the attempt may perform, with their keys.
-	pub effects:  Vec<EffectKey>,
+	pub effects:     Vec<EffectKey>,
+	/// What confined the attempt. Absent on every record written before this
+	/// field existed: such an attempt is unverified, never confined
+	/// ([`Self::isolated`]).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub confinement: Option<Confinement>,
+}
+
+impl PhaseDispatch {
+	/// Whether the record shows that omp's isolation guarantees held.
+	#[must_use]
+	pub fn isolated(&self) -> bool {
+		self.confinement.is_some_and(Confinement::isolates)
+	}
 }
 
 /// How a phase attempt ended.
@@ -334,11 +379,13 @@ pub struct PhaseSettle {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityRefusal {
 	/// What was missing: `read`, `write`, `remove`, `network`, `sandbox`, a
-	/// posture scope (`write-scope`, `network-scope`, `approval-scope`), or
+	/// posture scope (`write-scope`, `network-scope`, `approval-scope`),
+	/// `isolation`, `external-agent` (the user's authorization for one), or
 	/// `unidentified`.
 	pub capability:  Str,
-	/// The path, the `host:port`, the required scope, or why there is no
-	/// sandbox. Absent when the refusal names none.
+	/// The path, the `host:port`, the required scope, why there is no sandbox,
+	/// the [`Confinement`] that does not isolate, or the external agent with its
+	/// program. Absent when the refusal names none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target:      Option<Str>,
 	/// What refused it: `sandbox`, `egress-broker` or `host`.

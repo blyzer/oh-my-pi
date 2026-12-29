@@ -19,9 +19,12 @@ use omp_driver::cleanse::{
 	production::{CleansePresentation, PresentationError, ProductionCleanseHost},
 };
 use omp_envd::admission::probe_sandbox;
-use omp_ext::workspace_trust::{
-	WorkspaceTrust,
-	inventory::{PROJECT_DIR, SECRETS_FILE},
+use omp_ext::{
+	trust::GrantDuration,
+	workspace_trust::{
+		TrustDecision, WorkspaceTrust,
+		inventory::{PROJECT_DIR, SECRETS_FILE},
+	},
 };
 use omp_ssh::{AuthPolicy, HostConfig, HostPaths, HostStore};
 use omp_tool::Confinement;
@@ -370,10 +373,16 @@ pub fn cleanse(state: &ServiceState, request: CleanseRequest) -> ServiceResult<C
 		all:     args.all,
 		notices: Mutex::default(),
 	});
+	// The session's own decision, which the user may have made for it alone.
+	let workspace_trust = match state.workspace_trust {
+		WorkspaceTrust::Trusted => TrustDecision::Trusted { duration: GrantDuration::Session },
+		WorkspaceTrust::Untrusted => TrustDecision::Untrusted,
+	};
 	let host = ProductionCleanseHost::open(
 		state.project.clone(),
 		state.data_dir.clone(),
 		Arc::clone(&state.con),
+		workspace_trust,
 		Arc::clone(&presentation) as Arc<dyn CleansePresentation>,
 	)
 	.map_err(failed)?;

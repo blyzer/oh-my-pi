@@ -288,12 +288,13 @@ mod tests {
 	/// An attempt with no posture, so it may have written.
 	fn dispatch() -> RunRecord {
 		RunRecord::Dispatch(PhaseDispatch {
-			phase:    Str::new_static("build"),
-			attempt:  1,
-			inputs:   Vec::new(),
-			executor: Str::new_static("native"),
-			posture:  Str::new_static(""),
-			effects:  Vec::new(),
+			phase:       Str::new_static("build"),
+			attempt:     1,
+			inputs:      Vec::new(),
+			executor:    Str::new_static("native"),
+			posture:     Str::new_static(""),
+			effects:     Vec::new(),
+			confinement: None,
 		})
 	}
 

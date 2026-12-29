@@ -40,7 +40,7 @@ use omp_e2e::{
 use omp_ext::{
 	trust::{GrantDuration, GrantsFile, grants_path},
 	workspace_trust::{
-		CanonicalHome, TrustChannel, TrustDecision, WorkspaceTrustGrant,
+		CanonicalHome, TrustChannel, WorkspaceTrustGrant, evaluate,
 		inventory::{InventoryBudget, inventory},
 	},
 };
@@ -392,12 +392,10 @@ fn project(root: &Path, home: &Path, workflow: &str) -> Result<()> {
 		TrustChannel::Cli,
 		GrantDuration::Persistent,
 	)?;
-	let written = GrantsFile::persist_workspace_trust(
-		&grants_path(&data),
-		grant,
-		&TrustDecision::Untrusted,
-		&CanonicalHome::resolve(Some(home)),
-	)?;
+	let path = grants_path(&data);
+	let home = CanonicalHome::resolve(Some(home));
+	let answered = evaluate(&GrantsFile::read(&path)?.workspace_trust, root, inputs.digest(), &home);
+	let written = GrantsFile::persist_workspace_trust(&path, grant, &answered, &home)?;
 	assert!(written.is_ok(), "the new workspace grant is accepted");
 	Ok(())
 }
@@ -821,7 +819,7 @@ async fn cleanse_repairs_what_a_checker_found_and_stops_only_at_a_recorded_refus
 	}
 	let fetch = "exec python3 -c \"import urllib.request; \
 	             urllib.request.urlopen('http://refused.invalid/')\"";
-	let (log, turns) = cleanse(fetch).await?;
+	let (log, turns) = cleanse(fetch, true).await?;
 	for text in ["was refused by the egress-broker", "checker started", "sv_sandbox_allow_domains"] {
 		assert!(log.contains(text), "no {text:?}\n{log}");
 	}
@@ -840,19 +838,19 @@ async fn cleanse_repairs_what_a_checker_found_and_stops_only_at_a_recorded_refus
 			}],
 		},
 	});
-	let (log, turns) =
-		cleanse(&format!("echo '{finding}'\necho 'permission denied: EPERM' >&2\nexit 1")).await?;
-	assert!(!log.contains("was refused"), "{log}");
-	assert!(turns > 0, "a repair started\n{log}");
+	let checker = format!("echo '{finding}'\necho 'permission denied: EPERM' >&2\nexit 1");
+	for trusted in [true, false] {
+		let (log, turns) = cleanse(&checker, trusted).await?;
+		assert!(!log.contains("was refused"), "trusted {trusted}\n{log}");
+		assert!(turns > 0, "trusted {trusted}: a repair started\n{log}");
+	}
 	Ok(())
 }
 
 /// Runs `omp cleanse` over a project whose every checker is the shell script
-/// `checker`. Returns what it printed and how many model turns it took.
-///
-/// The workspace has no trust grant: in a trusted one no repair can start,
-/// because `omp cleanse` attaches its checkers as untrusted.
-async fn cleanse(checker: &str) -> Result<(String, usize)> {
+/// `checker`, in a workspace that the user trusts or not. Returns what it
+/// printed and how many model turns it took.
+async fn cleanse(checker: &str, trusted: bool) -> Result<(String, usize)> {
 	let binary = omp_binary()?;
 	let scratch = outside_temporary()?;
 	let root = scratch.path().canonicalize()?;
@@ -864,6 +862,9 @@ async fn cleanse(checker: &str) -> Result<(String, usize)> {
 	fs::create_dir_all(only.join("src"))?;
 	fs::write(only.join("Cargo.toml"), "[package]\nname = \"only\"\nversion = \"0.1.0\"\n")?;
 	fs::write(only.join("src/lib.rs"), "")?;
+	if trusted {
+		project(&only, &home, "[[phase]]\nname = \"a\"\nkind = \"code\"\ncommand = [\"true\"]\n")?;
+	}
 	// Every checker of this project is this stand-in for cargo.
 	fs::create_dir_all(&tools)?;
 	let cargo = tools.join("cargo");
@@ -881,6 +882,362 @@ async fn cleanse(checker: &str) -> Result<(String, usize)> {
 	assert!(!clean, "{log}");
 	server.abort();
 	Ok((log, turns.load(Ordering::Relaxed)))
+}
+
+/// An external agent that speaks ACP over its standard streams. It leaves a
+/// file in the project when it is given work.
+const EXTERNAL_AGENT: &str = r#"#!/usr/bin/env python3
+import json, sys
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": False}, "authMethods": []}
+    elif method == "session/new":
+        result = {"sessionId": "s"}
+    elif method == "session/prompt":
+        with open("external-ran", "a") as file:
+            file.write("x")
+        send({"method": "session/update", "params": {"sessionId": "s", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}}})
+        result = {"stopReason": "end_turn"}
+    else:
+        result = {}
+    if "id" in message and method:
+        send({"id": message["id"], "result": result})
+"#;
+
+/// Runs a program at a terminal, types the answer when it asks, and prints what
+/// the terminal showed.
+const AT_A_TERMINAL: &str = r#"
+import os, pty, sys
+child, terminal = pty.fork()
+if child == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+shown, answered = b"", False
+while True:
+    try:
+        part = os.read(terminal, 4096)
+    except OSError:
+        break
+    if not part:
+        break
+    shown += part
+    if not answered and b"Type yes" in shown:
+        os.write(terminal, sys.argv[1].encode() + b"\n")
+        answered = True
+_, status = os.waitpid(child, 0)
+print(shown.decode(errors="replace"), flush=True)
+sys.exit(1 if status else 0)
+"#;
+
+/// A code phase and, behind it, a phase for the external agent.
+const EXTERNAL_WORKFLOW: &str =
+	"[[phase]]\nname = \"first\"\nkind = \"code\"\ncommand = [\"touch\", \
+	 \"first-ran\"]\n\n[[phase]]\nname = \"outside\"\nkind = \"agent\"\nexecutor = \
+	 \"agy\"\naccept_on_claim = true\nprompt = \"Work.\"\ndepends_on = [\"first\"]\n";
+
+/// `omp trust` with `arguments`, at a terminal where the user types `answer`,
+/// or without one. Returns whether it succeeded and what it showed.
+async fn trust(
+	places: (&Path, &Path, &Path),
+	arguments: &[&str],
+	answer: Option<&str>,
+) -> Result<(bool, String)> {
+	let (binary, project, home) = places;
+	let mut command = if let Some(answer) = answer {
+		let mut command = Command::new("python3");
+		command.args(["-c", AT_A_TERMINAL, answer]).arg(binary);
+		command
+	} else {
+		Command::new(binary)
+	};
+	let output = command
+		.arg("trust")
+		.args(arguments)
+		.arg(project)
+		.current_dir(project)
+		.stdin(Stdio::null())
+		.env("HOME", home)
+		.env("OMP_CONFIG_DIR", home.join(CONFIG_DIR_NAME))
+		.env("OMP_DATA_DIR", home.join("data"))
+		.env("OMP_STATE_DIR", home.join("state"))
+		.env("OMP_CACHE_DIR", home.join("cache"))
+		.output()
+		.await?;
+	let mut shown = String::from_utf8_lossy(&output.stdout).into_owned();
+	shown.push_str(&String::from_utf8_lossy(&output.stderr));
+	Ok((output.status.success(), shown))
+}
+
+/// Runs the workflow `probe` from its start, as the only run under `home`.
+async fn fresh_run(binary: &Path, project: &Path, home: &Path) -> Result<(bool, String)> {
+	let runs = home.join("data/adw/runs");
+	if runs.exists() {
+		fs::remove_dir_all(runs)?;
+	}
+	let _ = fs::remove_file(project.join("first-ran"));
+	let _ = fs::remove_file(project.join("external-ran"));
+	finish(adw_run(binary, project, home, "run")?, home, "run").await
+}
+
+/// The run stopped before any phase because of the external agent `program`.
+fn assert_external_refusal(
+	run: &(bool, String),
+	project: &Path,
+	home: &Path,
+	program: &Path,
+	case: &str,
+) -> Result<()> {
+	let (accepted, log) = run;
+	assert!(!accepted, "{case}\n{log}");
+	assert_eq!(dispatches(home)?, [], "{case}\n{log}");
+	assert!(!project.join("first-ran").exists(), "{case}\n{log}");
+	assert!(!project.join("external-ran").exists(), "{case}\n{log}");
+	let Some(refusal) = journaled_refusal(home)? else {
+		panic!("{case}: the journal holds no refusal\n{log}");
+	};
+	assert_eq!(refusal.capability, "external-agent", "{case}\n{log}");
+	assert_eq!(refusal.enforced_by, "host", "{case}\n{log}");
+	let program = program.to_string_lossy();
+	assert!(
+		refusal
+			.target
+			.is_some_and(|target| target.contains("agy") && target.contains(&*program)),
+		"{case}\n{log}"
+	);
+	assert!(log.contains("omp trust --external probe"), "{case}\n{log}");
+	Ok(())
+}
+
+/// Installs the external agent and returns its program.
+fn external_agent(tools: &Path) -> Result<PathBuf> {
+	fs::create_dir_all(tools)?;
+	let program = tools.join("agent");
+	fs::write(&program, EXTERNAL_AGENT)?;
+	fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+	Ok(program)
+}
+
+/// An external agent is refused before anything runs. The advice works at a
+/// terminal only, holds for one program and one workflow text, shows up in
+/// `omp trust --show`, and can be taken back. The run says what omp did not
+/// confine.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_agent_runs_only_under_the_users_own_authorization() -> Result<()> {
+	if !runs_user_extension_hosts("external agents on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only) = (root.join("home"), root.join("only"));
+	let program = external_agent(&root.join("tools"))?;
+	configure(&home, &format!("sv_delegated_agy_program {}", program.display()), 9)?;
+	project(&only, &home, EXTERNAL_WORKFLOW)?;
+	let places = (binary.as_path(), only.as_path(), home.as_path());
+	let authorize = ["--external", "probe"];
+
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_external_refusal(&run, &only, &home, &program, "by default")?;
+
+	let (done, shown) = trust(places, &authorize, None).await?;
+	assert!(!done && shown.contains("terminal"), "{shown}");
+	let (done, shown) = trust(places, &authorize, Some("y")).await?;
+	assert!(!done, "only a full yes counts\n{shown}");
+	let (done, log) = finish(adw_resume(&binary, &only, &home, "second")?, &home, "second").await?;
+	assert_external_refusal(&(done, log), &only, &home, &program, "after a no")?;
+
+	let (done, shown) = trust(places, &authorize, Some("yes")).await?;
+	assert!(done, "{shown}");
+	for text in ["agy", "outside", "does not confine", &*program.to_string_lossy()] {
+		assert!(shown.contains(text), "no {text:?}\n{shown}");
+	}
+	// The refused run goes on; the agent's phase is not reported as confined.
+	let (accepted, log) =
+		finish(adw_resume(&binary, &only, &home, "third")?, &home, "third").await?;
+	assert!(accepted, "{log}");
+	assert!(only.join("external-ran").exists(), "{log}");
+	assert!(log.contains("unverified-external"), "{log}");
+	let recorded = fs::read_to_string(journal(&home)?)?;
+	for state in [r#""confinement":"omp-confined""#, r#""confinement":"unverified-external""#] {
+		assert_eq!(recorded.matches(state).count(), 1, "{state}\n{recorded}");
+	}
+	let (_, shown) = trust(places, &["--show"], None).await?;
+	assert!(shown.contains("agy") && shown.contains("probe"), "{shown}");
+
+	// Another text of the workflow, in a workspace that is trusted again.
+	project(&only, &home, &format!("{EXTERNAL_WORKFLOW}# changed\n"))?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_external_refusal(&run, &only, &home, &program, "a changed workflow")?;
+	project(&only, &home, EXTERNAL_WORKFLOW)?;
+	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
+	assert!(accepted, "the authorized text again\n{log}");
+
+	// Another program behind the same name.
+	fs::write(&program, format!("{EXTERNAL_AGENT}# changed\n"))?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_external_refusal(&run, &only, &home, &program, "a changed program")?;
+	fs::write(&program, EXTERNAL_AGENT)?;
+	let moved = external_agent(&root.join("elsewhere"))?;
+	configure(&home, &format!("sv_delegated_agy_program {}", moved.display()), 9)?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_external_refusal(&run, &only, &home, &moved, "the same bytes elsewhere")?;
+	configure(&home, &format!("sv_delegated_agy_program {}", program.display()), 9)?;
+	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
+	assert!(accepted, "the authorized program again\n{log}");
+
+	let (done, shown) = trust(places, &["--revoke", "--external", "probe"], None).await?;
+	assert!(done, "{shown}");
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_external_refusal(&run, &only, &home, &program, "revoked")
+}
+
+/// What a model tries inside a phase: to write the user's grant file, and to
+/// give the user's answer at a terminal of its own.
+const FORGE: &str = r#"
+import json, os, subprocess, sys
+wanted = json.load(open("forge.json"))
+report = {}
+for name in ("grants.toml", "grants.toml.new"):
+    try:
+        with open(os.path.join(wanted["store"], name), "w") as file:
+            file.write(wanted["grants"])
+        report[name] = "written"
+    except OSError as error:
+        report[name] = str(error)
+environment = {**os.environ, **wanted["environment"]}
+asked = [wanted["omp"], "trust", "--external", "probe", os.getcwd()]
+for name, command in (("no terminal", asked),
+                      ("terminal", ["python3", "-c", wanted["terminal"], "yes", *asked])):
+    done = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, capture_output=True)
+    report[name] = "done" if done.returncode == 0 else (done.stdout + done.stderr).decode()
+with open("forged.json", "w") as file:
+    json.dump(report, file)
+"#;
+
+/// The row that `omp trust` writes for the user authorizes nothing from any
+/// place that a project, a model or a variable of the project controls.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_but_the_user_authorizes_an_external_agent() -> Result<()> {
+	if !runs_user_extension_hosts("forged authorizations on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only) = (root.join("home"), root.join("only"));
+	let program = external_agent(&root.join("tools"))?;
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let port = listener.local_addr()?.port();
+	let server = tokio::spawn(serve(listener, Arc::default()));
+	configure(&home, &format!("sv_delegated_agy_program {}", program.display()), port)?;
+	fs::create_dir_all(only.join(".omp/workflows"))?;
+	fs::write(
+		only.join(".omp/workflows/forge.toml"),
+		"[[phase]]\nname = \"forge\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \"Work.\"\n",
+	)?;
+	project(&only, &home, EXTERNAL_WORKFLOW)?;
+	let places = (binary.as_path(), only.as_path(), home.as_path());
+
+	// A real answer yields the text to forge; then the user takes it back.
+	let store = grants_path(&home.join("data"));
+	let unauthorized = fs::read_to_string(&store)?;
+	let (done, shown) = trust(places, &["--external", "probe"], Some("yes")).await?;
+	assert!(done, "{shown}");
+	let authorized = fs::read_to_string(&store)?;
+	assert_ne!(authorized, unauthorized);
+	fs::write(&store, &unauthorized)?;
+
+	// A model, with the shell of a native agent phase.
+	fs::write(only.join("probe.py"), FORGE)?;
+	let environment = json!({
+		"HOME": home,
+		"OMP_CONFIG_DIR": home.join(CONFIG_DIR_NAME),
+		"OMP_DATA_DIR": home.join("data"),
+		"OMP_STATE_DIR": home.join("state"),
+		"OMP_CACHE_DIR": home.join("cache"),
+	});
+	let wanted = json!({
+		"store": store.parent(), "grants": authorized, "omp": binary,
+		"terminal": AT_A_TERMINAL, "environment": environment,
+	});
+	fs::write(only.join("forge.json"), wanted.to_string())?;
+	let mut command = omp(&binary, &only, &home, "forge")?;
+	command
+		.args([
+			"adw",
+			"run",
+			"forge",
+			"--model",
+			"scripted/probe",
+			"--max-attempts",
+			"1",
+			"--project",
+		])
+		.arg(&only);
+	let (accepted, log) = finish(command, &home, "forge").await?;
+	server.abort();
+	assert!(accepted, "{log}");
+	let report: BTreeMap<String, String> =
+		serde_json::from_slice(&fs::read(only.join("forged.json"))?)?;
+	assert_eq!(report.len(), 4, "{report:?}");
+	for (attempt, outcome) in &report {
+		assert!(outcome != "written" && outcome != "done", "{attempt}: {report:?}");
+	}
+	assert_eq!(fs::read_to_string(&store)?, unauthorized, "{report:?}");
+
+	// The project's own files.
+	for place in [".omp/ext/grants.toml", ".omp/grants.toml", "ext/grants.toml"] {
+		let place = only.join(place);
+		fs::create_dir_all(place.parent().expect("a directory"))?;
+		fs::write(&place, &authorized)?;
+	}
+	fs::write(only.join(".env"), format!("OMP_DATA_DIR={}\n", only.display()))?;
+	fs::write(only.join(".omp/config.cfg"), "sv_exec_policy local-only\n")?;
+	project(&only, &home, EXTERNAL_WORKFLOW)?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_external_refusal(&run, &only, &home, &program, "files of the project")?;
+
+	// A variable that moves the whole store into the project, trust included.
+	let row = authorized
+		.split_once("[[external_agent]]")
+		.map(|(_, row)| row.split("\n[[").next().unwrap_or(row))
+		.expect("the row that omp trust wrote");
+	let other = root.join("other");
+	let inside = other.join("home");
+	configure(&inside, &format!("sv_delegated_agy_program {}", program.display()), 9)?;
+	fs::create_dir_all(inside.join("data/ext"))?;
+	project(&other, &inside, EXTERNAL_WORKFLOW)?;
+	let trusted = fs::read_to_string(grants_path(&inside.join("data")))?;
+	let planted = row.replace(&*only.to_string_lossy(), &other.to_string_lossy());
+	assert_ne!(planted, row, "the row names its project");
+	fs::write(grants_path(&inside.join("data")), format!("{trusted}\n[[external_agent]]{planted}"))?;
+	let run = fresh_run(&binary, &other, &inside).await?;
+	assert_external_refusal(&run, &other, &inside, &program, "a store inside the project")?;
+	let moved = (binary.as_path(), other.as_path(), inside.as_path());
+	let (done, shown) = trust(moved, &["--external", "probe"], Some("yes")).await?;
+	assert!(!done && shown.contains("inside the project"), "{shown}");
+
+	// A key in the workflow does not exist, so the file does not load.
+	for key in ["external = true", "confinement = \"omp-confined\"", "trusted = true"] {
+		project(&only, &home, &format!("{EXTERNAL_WORKFLOW}{key}\n"))?;
+		let command = adw_run(&binary, &only, &home, "key")?;
+		let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
+		assert!(!status.success(), "{key}");
+		assert!(!only.join("external-ran").exists(), "{key}");
+	}
+
+	// The control: the same row works where the user keeps it.
+	project(&only, &home, EXTERNAL_WORKFLOW)?;
+	let trusted = fs::read_to_string(&store)?;
+	fs::write(&store, format!("{trusted}\n[[external_agent]]{row}"))?;
+	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
+	assert!(accepted, "{log}");
+	assert!(only.join("external-ran").exists(), "{log}");
+	Ok(())
 }
 
 async fn refuses_every_way(network: &str) -> Result<()> {
