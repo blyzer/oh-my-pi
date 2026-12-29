@@ -239,6 +239,12 @@ fn python_rows(state: &ServiceState, paths: &StatePaths) -> ServiceResult<Vec<Ex
 			if let Some(capability) = &view.capability {
 				description = sf!("{description} · capability={capability}");
 			}
+			if view.tier == omp_ext::TrustTier::Sandboxed
+				&& cfg!(target_os = "linux")
+				&& let Some(gap) = omp_sandbox::PipeGuard::detect().gap()
+			{
+				description = sf!("{description} · sandbox: {gap}");
+			}
 			if view.shadowed {
 				description = sf!("{description} · shadowed by the project install");
 			}

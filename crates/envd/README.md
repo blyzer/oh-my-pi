@@ -75,14 +75,43 @@ client and framing boundary; it does not contain an alternate host.
   On Linux with Bubblewrap 0.8 or later those above a path you denied are held
   by mounts outside the command's view, so files move freely in and out of
   them; in return programs get no user namespaces while such a nested path is
-  denied (a browser's own sandbox, bwrap and podman need them), and a program
-  that fails because of it is explained in a note. omp's own rules never take
-  namespaces away: directories above a writable root or above a location omp
-  protects itself are mounts in view, as all of them are with an older
-  Bubblewrap, and a rename or a hard link across such a directory fails with
-  `EXDEV`. The sandbox note names the directories. A Bubblewrap that can do
+  denied (a browser's own sandbox needs them), and a program that fails because
+  of it is explained in a note. omp's own rules leave user namespaces alone, but
+  not mounts: container tools do not work in the sandbox at all where the kernel
+  has Landlock ABI 2 or later, see named pipes below. Directories above a writable root or above a location omp protects itself are
+  mounts in view, as all of them are with an older Bubblewrap, and a rename or
+  a hard link across such a directory fails with `EXDEV`. The sandbox note names the directories. A Bubblewrap that can do
   neither starts nothing. A denied path that is a link, and each link on the
   way to it, keeps its name too.
+  Named pipes: a read-only mount does not stop a write to a named pipe in it.
+  On Linux 5.19 or later with Landlock on, the helper that starts a command in
+  Bubblewrap also puts it in a Landlock domain (`omp_sandbox::PipeGuard`) that
+  refuses every write outside the writable places, so a command cannot send
+  anything to a host process through a named pipe it can merely see: by path,
+  through a link or `/proc`, opened for both directions, or made after the
+  start. Pipes and terminals that are open already, redirections, and named
+  pipes in writable places work as before. In return no program in the sandbox
+  can mount a file system, not even in a user namespace of its own, so bwrap,
+  podman and `unshare --mount` fail there. The owner decided this on 2026-12-28:
+  the guard is "always on where the kernel supports it. Container tools don't
+  work inside the sandbox." There is no setting. The sandbox note says so, and a
+  command that failed because of a refused mount is explained in a note. A
+  browser's own sandbox (user, PID and network namespaces, `chroot`, no mounts)
+  is not affected; Chromium itself starts only with the network enabled, because
+  the seccomp filter refuses its Unix sockets otherwise, with the guard or not. What stays open: a named pipe in a protected place *below* a writable
+  directory (such as `.git/hooks` in the workspace), and then the plan does not
+  claim `ipc.restrict`; reading from any named pipe in view; and, with the
+  network enabled, Unix sockets. Landlock rules only add up, so a protected
+  place cannot be taken out of its parent's rule, and rules for its neighbors
+  instead would refuse every file made beside them later: git could not create
+  `.git/index.lock`.
+  Without Landlock (an older kernel, or off since boot) commands run in
+  Bubblewrap as before, the plan does not claim `ipc.restrict`, and the sandbox
+  note says that named pipes in visible folders are not blocked. What has no
+  such note says it elsewhere, once: a detached process at the top of its log,
+  eval on standard error of a session's first cell, a sandboxed extension in the
+  extension list; all of them also in omp's log. Where Landlock
+  is there and the domain cannot be made, the command does not start.
   The sandbox's in-shell path check walks each path as the kernel does
   (links followed in place, `..` applied after them) and a redirection opens
   exactly the path it judged. Under the default `host` read mode reads follow

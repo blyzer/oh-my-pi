@@ -613,7 +613,15 @@ impl Job {
 		let pgid = self.process_group_id();
 
 		while let Some(task) = self.tasks.back_mut() {
-			match task.wait(wait_for_terminate).await? {
+			let waited = task.wait(wait_for_terminate).await;
+			if waited.is_err() && !task.is_external() {
+				// It is over too, and to wait for its handle again would panic.
+				self.tasks.pop_back();
+				if self.tasks.is_empty() {
+					self.state = JobState::Done;
+				}
+			}
+			match waited? {
 				JobTaskWaitResult::Completed(execution_result) => {
 					result = execution_result;
 					self.tasks.pop_back();

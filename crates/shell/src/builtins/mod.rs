@@ -238,6 +238,9 @@ pub struct Registration<SE: extensions::ShellExtensions> {
 	/// Can async background job spawning skip this builtin and launch its first
 	/// word argument directly?
 	pub transparent_background_wrapper: bool,
+
+	/// Does the builtin wait without ever blocking its thread?
+	pub never_blocks: bool,
 }
 
 impl<SE: extensions::ShellExtensions> Registration<SE> {
@@ -252,6 +255,13 @@ impl<SE: extensions::ShellExtensions> Registration<SE> {
 	/// PID.
 	pub fn transparent_background_wrapper(self) -> Self {
 		Self { transparent_background_wrapper: true, ..self }
+	}
+
+	/// Marks this builtin as one that never blocks its thread, whatever its
+	/// arguments: it only waits in its future. As a background job it then
+	/// needs no thread, and any number of them can run.
+	pub fn never_blocks(self) -> Self {
+		Self { never_blocks: true, ..self }
 	}
 }
 
@@ -587,6 +597,7 @@ pub fn simple_builtin<B: SimpleCommand + Send + Sync + 'static, SE: extensions::
 -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_simple_builtin::<B, SE>),
+		never_blocks: false,
 		content_func: B::get_content,
 		disabled: false,
 		special_builtin: false,
@@ -601,6 +612,7 @@ pub fn builtin<B: Command + Send + Sync + 'static, SE: extensions::ShellExtensio
 -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_builtin::<B, SE>),
+		never_blocks: false,
 		content_func: get_builtin_content::<B>,
 		disabled: false,
 		special_builtin: false,
@@ -618,6 +630,7 @@ pub fn decl_builtin<
 >() -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_declaration_builtin::<B, SE>),
+		never_blocks: false,
 		content_func: get_builtin_content::<B>,
 		disabled: false,
 		special_builtin: false,
@@ -642,6 +655,7 @@ pub fn raw_arg_builtin<
 >() -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_raw_arg_builtin::<B, SE>),
+		never_blocks: false,
 		content_func: get_builtin_content::<B>,
 		disabled: false,
 		special_builtin: false,

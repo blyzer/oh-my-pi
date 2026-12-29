@@ -1,5 +1,5 @@
 use std::{
-	ffi::{OsStr, OsString},
+	ffi::OsStr,
 	path::{Path, PathBuf},
 };
 #[cfg(unix)]
@@ -10,7 +10,7 @@ use strum::IntoStaticStr;
 #[cfg(unix)]
 use crate::SandboxOperation;
 use crate::{
-	Backend, PreparedSandbox, SandboxError, backends::landlock::PIN_LINKS_ARG,
+	Backend, PreparedSandbox, SandboxError, backends::pipe_guard::own_arguments,
 	paths::create_artifact, runner::PreparedResource,
 };
 
@@ -85,16 +85,6 @@ fn replace_placeholder(
 			placeholder: kind.placeholder(),
 		})
 	}
-}
-
-/// Where the arguments of the Bubblewrap that confines the command start: after
-/// the step that pins links, when there is one.
-fn own_arguments(args: &[OsString]) -> usize {
-	args
-		.iter()
-		.position(|arg| arg == PIN_LINKS_ARG)
-		.and_then(|step| Some(step + args[step..].iter().position(|arg| arg == "--")? + 1))
-		.unwrap_or(0)
 }
 
 fn mount_sources(prepared: &PreparedSandbox) -> impl Iterator<Item = &OsStr> {

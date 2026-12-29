@@ -776,6 +776,8 @@ remote-live-bubblewrap:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test bubblewrap live_bubblewrap 2>&1 | cat
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test process_isolation 2>&1 | cat
+    # With Landlock these prove that named pipes are blocked, without it that the plan does not claim so.
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test named_pipe_tests --test pipe_guard_tests 2>&1 | cat
     OMP_REQUIRE_LIVE_RELAY=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test scoped_relay_tests 2>&1 | cat
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-shell --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-envd --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat

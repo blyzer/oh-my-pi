@@ -1045,46 +1045,98 @@ fn spawn_on_own_thread(
 	limits: StageLimits,
 	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
 ) -> task::JoinHandle<Result<ExecutionResult, error::Error>> {
-	// Polled here once. So a stage that need not wait has started when this
-	// returns, even if the caller goes on to block the only worker, and one that
-	// must wait is in the queue before the later stages of its pipeline.
-	let mut slot = Box::pin(task::unconstrained(limits.take()));
-	let started = match slot.as_mut().now_or_never() {
-		Some(slot) => Either::Left(
-			slot
-				.map_err(Into::into)
-				.and_then(|slot| start_stage(stage, slot)),
-		),
-		None => Either::Right((slot, stage)),
-	};
+	let started = start_on_own_thread(limits, stage);
 	tokio::spawn(async move {
-		let result = match started {
-			Either::Left(result) => result?,
-			Either::Right((slot, stage)) => start_stage(stage, slot.await?)?,
-		};
+		let result = started.await.map_err(|refused| refused.error)?;
 		result.await.map_err(|_| ErrorKind::StageLost)?
 	})
 }
 
+/// A stage that did not start. It still holds its open files, so whoever reads
+/// from it sees no end before it is dropped.
+pub(crate) struct Refused<Stage> {
+	pub(crate) error: error::Error,
+	pub(crate) stage: Stage,
+}
+
+/// Starts `stage` on a thread of its own, now or when it gets a slot. The
+/// returned wait for that ends with where the result of `stage` arrives. To
+/// drop either of the two ends the stage (see [`start_stage`]).
+pub(crate) fn start_on_own_thread<Stage>(
+	limits: StageLimits,
+	stage: Stage,
+) -> impl Future<Output = StartedStage<Pin<Box<Stage>>>> + Send + 'static
+where
+	Stage: Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
+{
+	// Not moved from here to the thread by value: each step on the way would keep
+	// its own copy, of 10 KB and more, on a stack.
+	let stage = Box::pin(stage);
+	// Polled here once. So a stage that need not wait has started when this
+	// returns, even if the caller goes on to block the only worker, and one that
+	// must wait is in the queue before the later stages of its pipeline.
+	let mut slot = Box::pin(task::unconstrained(limits.take()));
+	let start = |stage, slot: Result<StageSlot, ErrorKind>| match slot {
+		Ok(slot) => start_stage(stage, slot),
+		Err(error) => Err(Refused { error: error.into(), stage }),
+	};
+	let started = match slot.as_mut().now_or_never() {
+		Some(slot) => Either::Left(start(stage, slot)),
+		None => Either::Right((slot, stage)),
+	};
+	async move {
+		match started {
+			Either::Left(result) => result,
+			Either::Right((slot, stage)) => start(stage, slot.await),
+		}
+	}
+}
+
+/// Where the result of a stage arrives, or the stage that did not start.
+type StartedStage<Stage> =
+	Result<oneshot::Receiver<Result<ExecutionResult, error::Error>>, Refused<Stage>>;
+
 /// Runs `stage`, which holds `slot`, on a new thread, and returns where its
 /// result arrives. The thread has the default stack size, as the workers of the
 /// runtime have.
-fn start_stage(
-	stage: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
-	slot: StageSlot,
-) -> Result<oneshot::Receiver<Result<ExecutionResult, error::Error>>, error::Error> {
+///
+/// Once nobody waits for the result any more, the stage is dropped where it
+/// waits next, as an aborted task of the runtime is, and the thread ends.
+fn start_stage<Stage>(stage: Stage, slot: StageSlot) -> StartedStage<Stage>
+where
+	Stage: Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
+{
 	let runtime = runtime::Handle::current();
-	let (sender, receiver) = oneshot::channel();
-	thread::Builder::new()
+	let (mut sender, receiver) = oneshot::channel();
+	// Handed over once the thread is there, because a failed start drops all that
+	// the thread was given.
+	let (give, take) = oneshot::channel();
+	let started = thread::Builder::new()
 		.name("shell-stage".into())
 		.spawn(move || {
-			let result = runtime.block_on(stage);
+			let Ok((stage, slot)) = take.blocking_recv() else {
+				return;
+			};
+			let result = runtime.block_on(async {
+				tokio::select! {
+					biased;
+					() = sender.closed() => None,
+					result = stage => Some(result),
+				}
+			});
 			drop(slot);
-			// Nobody waits any more for a stage of a cancelled run.
-			let _ = sender.send(result);
+			if let Some(result) = result {
+				let _ = sender.send(result);
+			}
 		})
-		.map_err(ErrorKind::StageThread)?;
-	Ok(receiver)
+		.map_err(ErrorKind::StageThread);
+	match started {
+		Ok(_) => {
+			let _ = give.send((stage, slot));
+			Ok(receiver)
+		},
+		Err(error) => Err(Refused { error: error.into(), stage }),
+	}
 }
 
 /// The result of a pipeline stage that ran in a subshell of its own.
@@ -1420,6 +1472,8 @@ fn launch_program<'n, SE: extensions::ShellExtensions>(
 
 #[cfg(test)]
 mod sandbox_tests {
+	#[cfg(unix)]
+	mod background_thread_tests;
 	#[cfg(unix)]
 	mod cancel_grace_tests;
 	#[cfg(unix)]
@@ -2034,13 +2088,15 @@ mod sandbox_tests {
 				Ok(ExecutionResult::new(7))
 			},
 			limits.clone().take().await?,
-		)?;
+		)
+		.map_err(|refused| refused.error)?;
 		let refused = limits.clone().take().await;
 		let message = refused.err().map(|error| error.to_string());
 		assert_eq!(message.as_deref(), Some("cannot start another pipeline stage: 1 are running"));
 		let _ = release.send(());
 		assert_eq!(u8::from(first.await??.exit_code), 7);
-		let next = start_stage(async { Ok(ExecutionResult::new(8)) }, limits.take().await?)?;
+		let next = start_stage(async { Ok(ExecutionResult::new(8)) }, limits.take().await?)
+			.map_err(|refused| refused.error)?;
 		assert_eq!(u8::from(next.await??.exit_code), 8);
 		Ok(())
 	}

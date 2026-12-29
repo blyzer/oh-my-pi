@@ -1920,6 +1920,14 @@ impl ExecHost {
 			.clone();
 		let cwd = cwd_from_uri(&spec.cwd_uri)?.map_or_else(env::current_dir, Ok)?;
 		let sandbox = self.detached_sandbox()?;
+		// Its log is where the user looks, as it has no session note. A recovered
+		// process has said it before.
+		if let Some(note) = sandbox.as_ref().and_then(|sandbox| sandbox.pipe_gap_note())
+			&& recovered.is_none()
+		{
+			tracing::warn!(process = %name, "{note}");
+			writeln!(&output, "{note}")?;
+		}
 		// The script runs under the set its admission analysed (no admission:
 		// the host's set at spawn).
 		let builtins = self.admitted_or_host_builtins(admitted_builtins)?;
@@ -3056,10 +3064,15 @@ async fn run_session_command(
 	let cancel_rx = command.cancel_rx.clone();
 	let sandbox_active = command.sandbox.is_some();
 	let network = command.sandbox.as_deref().and_then(NetworkInForce::of);
-	let namespace_note = command
-		.sandbox
-		.as_ref()
-		.and_then(|sandbox| sandbox.namespace_note());
+	// What the sandbox refuses to programs that build one of their own. Never
+	// both: mounts are out of reach without a user namespace.
+	let refusal = command.sandbox.as_ref().and_then(|sandbox| {
+		let namespace = sandbox
+			.namespace_note()
+			.map(|note| (note, NetworkMarkerScan::for_namespaces()));
+		namespace.or_else(|| Some((sandbox.mount_note()?, NetworkMarkerScan::for_mounts())))
+	});
+	let (refusal_note, refusal_scan) = refusal.unzip();
 	let setup = setup_io(
 		command.pty.as_ref(),
 		command.control.clone(),
@@ -3069,7 +3082,7 @@ async fn run_session_command(
 		command.sequence.clone(),
 		sandbox_active,
 		network.is_some(),
-		namespace_note.is_some(),
+		refusal_scan,
 	);
 	let Ok((mut params, mut readers, sequencer)) = setup else {
 		finish_session_command(
@@ -3248,7 +3261,7 @@ async fn run_session_command(
 	} else {
 		result
 	};
-	let (denial, network_marker, namespace_marker) = {
+	let (denial, network_marker, refusal_marker) = {
 		let sequencer = sequencer.lock();
 		let denial = classify_sandbox_denial(
 			sandbox_active,
@@ -3261,15 +3274,15 @@ async fn run_session_command(
 			.network_scan
 			.as_ref()
 			.is_some_and(NetworkMarkerScan::found);
-		let namespace = sequencer
-			.namespace_scan
+		let refused = sequencer
+			.refusal_scan
 			.as_ref()
 			.is_some_and(NetworkMarkerScan::found);
-		(denial, marker, namespace)
+		(denial, marker, refused)
 	};
 	// A command that succeeds may only have printed such a text.
-	let namespace_failed = namespace_marker && matches!(result.command_end(), CommandEnd::Failed);
-	if let Some(note) = namespace_note.filter(|_| namespace_failed) {
+	let refusal_failed = refusal_marker && matches!(result.command_end(), CommandEnd::Failed);
+	if let Some(note) = refusal_note.filter(|_| refusal_failed) {
 		let mut diags = command.diags.lock();
 		// A rerun of the same command says it once.
 		if !diags.iter().any(|diag| diag.text == note) {
@@ -3887,7 +3900,7 @@ fn setup_io(
 	sequence: Arc<AtomicU64>,
 	capture_sandbox_diagnostic: bool,
 	scan_network_markers: bool,
-	scan_namespace_markers: bool,
+	refusal_scan: Option<NetworkMarkerScan>,
 ) -> Result<(ExecutionParameters, OutputReaders, Arc<Mutex<OutputSequencer>>), ExecError> {
 	let mut params = ExecutionParameters::default();
 	let (stopped, stop) = io::pipe()?;
@@ -3899,7 +3912,7 @@ fn setup_io(
 		output,
 		sandbox_diagnostic: capture_sandbox_diagnostic.then(Vec::new),
 		network_scan: scan_network_markers.then(NetworkMarkerScan::new),
-		namespace_scan: scan_namespace_markers.then(NetworkMarkerScan::for_namespaces),
+		refusal_scan,
 	}));
 	if let Some(pty) = pty {
 		let winsize = nix::pty::Winsize {
@@ -4075,15 +4088,15 @@ struct OutputSequencer {
 	/// failures in each chunk as it arrives, independently of the capture
 	/// above, which stops growing at a denial marker.
 	network_scan:       Option<NetworkMarkerScan>,
-	/// Present while the sandbox refuses user namespaces.
-	namespace_scan:     Option<NetworkMarkerScan>,
+	/// Present while the sandbox refuses user namespaces, or mounts in them.
+	refusal_scan:       Option<NetworkMarkerScan>,
 }
 impl OutputSequencer {
 	fn capture_sandbox_diagnostic(&mut self, data: &[u8]) {
 		if let Some(scan) = self.network_scan.as_mut() {
 			scan.feed(data);
 		}
-		if let Some(scan) = self.namespace_scan.as_mut() {
+		if let Some(scan) = self.refusal_scan.as_mut() {
 			scan.feed(data);
 		}
 		let Some(diagnostic) = self.sandbox_diagnostic.as_mut() else {
@@ -5406,7 +5419,7 @@ mod tests {
 			)),
 			sandbox_diagnostic: Some(Vec::new()),
 			network_scan: Some(NetworkMarkerScan::new()),
-			namespace_scan: None,
+			refusal_scan: None,
 		};
 		sequencer.capture_sandbox_diagnostic(b"curl: (6) Could not resolve ");
 		sequencer.capture_sandbox_diagnostic(b"host: example.com\n");

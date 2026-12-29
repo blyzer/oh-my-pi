@@ -1,4 +1,5 @@
-//! How many pipeline stages and command substitutions may run at the same time.
+//! How many pipeline stages, substitutions and background jobs may run at the
+//! same time.
 //!
 //! Each has a thread of its own (see [`crate::commands::spawn_stage`]), and the
 //! system's own limit on threads is no substitute for one here: where a script
@@ -8,6 +9,11 @@
 //! ended for a while: the running ones may all wait for the one in the queue,
 //! as the levels of a deep recursion do. Bash does much the same when it cannot
 //! fork: it tries again for 15 seconds, then gives up.
+//!
+//! Background jobs and coprocesses have limits of their own. They can run for
+//! as long as the session does, and nothing waits for them, so they must not
+//! take what a pipeline needs. A process substitution counts as a stage: the
+//! command that it is part of waits for it.
 
 use std::{
 	future,
@@ -32,11 +38,18 @@ pub(crate) const SESSION_LIMIT: usize = 512;
 /// The most stages in this process. macOS allows a process 2048 or 4096
 /// threads, and the runtime needs some of them.
 pub(crate) const PROCESS_LIMIT: usize = 1024;
+/// The most background jobs and coprocesses of one session.
+pub(crate) const SESSION_JOB_LIMIT: usize = 256;
+/// The most of them in this process. With [`PROCESS_LIMIT`] this leaves the
+/// runtime a quarter of the 2048 threads that a small Mac allows.
+pub(crate) const PROCESS_JOB_LIMIT: usize = 512;
 /// How long a stage waits while no other one ends.
 const PATIENCE: Duration = Duration::from_secs(15);
 
 static PROCESS_SLOTS: LazyLock<Arc<StageSlots>> =
 	LazyLock::new(|| Arc::new(StageSlots::new(PROCESS_LIMIT)));
+static PROCESS_JOB_SLOTS: LazyLock<Arc<StageSlots>> =
+	LazyLock::new(|| Arc::new(StageSlots::new(PROCESS_JOB_LIMIT)));
 
 /// The slots of a session or of the process.
 pub(crate) struct StageSlots {
@@ -52,8 +65,11 @@ impl StageSlots {
 		Self { limit, free: Arc::new(Semaphore::new(limit)), ended: AtomicUsize::new(0) }
 	}
 
-	async fn take(self: Arc<Self>, patience: Duration) -> Result<Slot, ErrorKind> {
-		let refused = ErrorKind::TooManyStages { limit: self.limit };
+	async fn take(
+		self: Arc<Self>,
+		patience: Duration,
+		refusal: fn(usize) -> ErrorKind,
+	) -> Result<Slot, ErrorKind> {
 		if let Ok(permit) = Arc::clone(&self.free).try_acquire_owned() {
 			return Ok(Slot { slots: self, _permit: permit });
 		}
@@ -64,7 +80,7 @@ impl StageSlots {
 			match time::timeout(patience, permit.as_mut()).await {
 				Ok(Ok(permit)) => return Ok(Slot { slots: self, _permit: permit }),
 				Err(_) if self.ended.load(Ordering::Relaxed) != ended => {},
-				Ok(Err(_)) | Err(_) => return Err(refused),
+				Ok(Err(_)) | Err(_) => return Err(refusal(self.limit)),
 			}
 		}
 	}
@@ -93,6 +109,8 @@ pub(crate) struct StageLimits {
 	session:  Arc<StageSlots>,
 	process:  Arc<StageSlots>,
 	patience: Duration,
+	/// The error for a limit that is reached.
+	refusal:  fn(usize) -> ErrorKind,
 	/// Fires when the run that asks for a slot is cancelled.
 	run:      Option<CancellationToken>,
 }
@@ -104,7 +122,24 @@ impl StageLimits {
 	}
 
 	pub(crate) fn new(session: usize, process: Arc<StageSlots>, patience: Duration) -> Self {
-		Self { session: Arc::new(StageSlots::new(session)), process, patience, run: None }
+		Self {
+			session: Arc::new(StageSlots::new(session)),
+			process,
+			patience,
+			refusal: |limit| ErrorKind::TooManyStages { limit },
+			run: None,
+		}
+	}
+
+	/// The limits of a new session on its background jobs.
+	pub(crate) fn for_jobs_of_session() -> Self {
+		Self::new(SESSION_JOB_LIMIT, Arc::clone(&PROCESS_JOB_SLOTS), PATIENCE).of_jobs()
+	}
+
+	/// Names background jobs, not stages, in the error for a limit.
+	pub(crate) fn of_jobs(mut self) -> Self {
+		self.refusal = |limit| ErrorKind::TooManyJobs { limit };
+		self
 	}
 
 	/// Asks for one run, whose stages do not start any more once `run` fires.
@@ -134,8 +169,8 @@ impl StageLimits {
 		// The limit of the session comes first, so that what waits for it holds
 		// nothing that another session could use.
 		Ok(StageSlot {
-			_session: self.session.take(self.patience).await?,
-			_process: self.process.take(self.patience).await?,
+			_session: self.session.take(self.patience, self.refusal).await?,
+			_process: self.process.take(self.patience, self.refusal).await?,
 		})
 	}
 }

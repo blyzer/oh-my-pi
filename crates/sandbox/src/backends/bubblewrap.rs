@@ -331,9 +331,6 @@ fn compile_with_helper(
 		"Bubblewrap seccomp denies ptrace, process_vm access, pidfd_getfd, io_uring, and pidfd \
 		 signals in every network mode, also between processes inside the sandbox",
 	));
-	plan.add_caveat(Caveat::general(
-		"Bubblewrap read-only mounts do not stop writes to a host named pipe in the readable view",
-	));
 	if spec.network != NetworkMode::Enabled {
 		plan.add_caveat(Caveat::general(
 			"Bubblewrap seccomp denies kill-family signals unless the network is enabled, also \

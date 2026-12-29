@@ -50,8 +50,10 @@ use std::time;
 pub use builder::{CreateOptions, ShellBuilder, ShellBuilderState};
 pub use initscripts::{ProfileLoadBehavior, RcLoadBehavior};
 pub use state::ShellState;
+use tokio_util::sync::DropGuard;
 
 use crate::{
+	background::Lifetime,
 	callstack::CallStack,
 	env::EnvironmentLookup,
 	parser::{ParserImpl, ast::Node},
@@ -157,6 +159,12 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
 	/// How many pipeline stages may run, shared with all subshells.
 	pub(crate) stage_limits: StageLimits,
+	/// How many background jobs may run, shared with all subshells.
+	pub(crate) job_limits:   StageLimits,
+	/// How long what this shell leaves running may run.
+	pub(crate) lifetime:     Lifetime,
+	/// Ends that lifetime. Only the shell of the session has it, no subshell.
+	_session_end:            Option<DropGuard>,
 }
 
 impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
@@ -198,6 +206,9 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
 			virtual_umask: self.virtual_umask,
 			virtual_resource_limits: self.virtual_resource_limits.clone(),
 			stage_limits: self.stage_limits.clone(),
+			job_limits: self.job_limits.clone(),
+			lifetime: self.lifetime.clone(),
+			_session_end: None,
 			depth: self.depth + 1,
 		}
 	}

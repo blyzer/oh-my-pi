@@ -1,9 +1,9 @@
 //! Whether a sandboxed command can write to a named pipe of the host.
 //!
 //! A read-only mount does not make a named pipe in it read-only: the kernel
-//! checks the mount for files and directories only. These tests record what
-//! each backend does today, as evidence for a decision that is still open. They
-//! are not a promise: change the expected value together with the behavior.
+//! checks the mount for files and directories only. Landlock refuses the write,
+//! inside Bubblewrap too. Where a kernel has no Landlock, the write arrives and
+//! the plan does not claim otherwise (`pipe_guard_tests.rs` has the details).
 
 #![cfg(unix)]
 
@@ -153,9 +153,10 @@ fn available(backend: Backend, required: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn live_bubblewrap_lets_a_command_write_to_a_pipe_it_may_only_read() {
+fn live_bubblewrap_lets_a_command_write_only_to_a_pipe_under_its_grant() {
 	if available(Backend::Bubblewrap, "OMP_REQUIRE_LIVE_BUBBLEWRAP") {
-		assert_eq!(reached(Backend::Bubblewrap), [true, true, false]);
+		let open = !omp_sandbox::PipeGuard::detect().blocks();
+		assert_eq!(reached(Backend::Bubblewrap), [true, open, false]);
 	}
 }
 

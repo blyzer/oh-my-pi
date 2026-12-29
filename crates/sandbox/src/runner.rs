@@ -17,8 +17,8 @@ use tokio::{
 
 use crate::{
 	Backend, BackendStatus, CapabilitySet, Caveat, CleanupFailure, CleanupFailures,
-	DegradationPolicy, Plan, RunFailure, SandboxError, SandboxSpec,
-	backends::{appcontainer, bubblewrap, docker, gvisor, landlock, seatbelt},
+	DegradationPolicy, PipeGuard, Plan, RunFailure, SandboxError, SandboxSpec,
+	backends::{appcontainer, bubblewrap, docker, gvisor, landlock, pipe_guard, seatbelt},
 	environment::split_entry,
 	paths::resolve_program,
 };
@@ -67,7 +67,7 @@ impl Runner {
 	}
 
 	/// Selects the first live backend whose compiled plan enforces every
-	/// request.
+	/// request, apart from what the plan concedes ([`Plan::conceded`]).
 	///
 	/// Landlock is intentionally excluded from automatic selection because it
 	/// cannot enforce the namespace-based default carve-outs; use
@@ -113,7 +113,8 @@ impl Runner {
 				Ok(plan) => {
 					let missing = requested
 						.difference(plan.enforced())
-						.difference(spec.tolerated);
+						.difference(spec.tolerated)
+						.difference(plan.conceded());
 					if missing.is_empty() {
 						if backend == Backend::Gvisor {
 							let requirements = gvisor::check_requirements(spec).map_err(|error| {
@@ -228,10 +229,28 @@ impl Runner {
 	pub fn compile(self, spec: &SandboxSpec) -> Result<Plan, SandboxError> {
 		spec.validate()?;
 		let program = resolve_program(&spec.program)?;
-		self.compile_program(spec, &program)
+		self.compile_program(spec, &program, PipeGuard::detect())
 	}
 
-	fn compile_program(self, spec: &SandboxSpec, program: &Path) -> Result<Plan, SandboxError> {
+	/// Compiles as [`Self::compile`] does on a kernel that has `guard`, whatever
+	/// this one has. For tests of each kind of kernel.
+	#[doc(hidden)]
+	pub fn compile_with_pipe_guard(
+		self,
+		spec: &SandboxSpec,
+		guard: PipeGuard,
+	) -> Result<Plan, SandboxError> {
+		spec.validate()?;
+		let program = resolve_program(&spec.program)?;
+		self.compile_program(spec, &program, guard)
+	}
+
+	fn compile_program(
+		self,
+		spec: &SandboxSpec,
+		program: &Path,
+		guard: PipeGuard,
+	) -> Result<Plan, SandboxError> {
 		spec.validate()?;
 		let requested = spec.requested_capabilities();
 		let missing = requested.difference(self.capabilities());
@@ -245,9 +264,14 @@ impl Runner {
 			Backend::DockerRunscEphemeral => docker::compile_runsc(spec, program, requested, enforced),
 			Backend::AppContainer => appcontainer::compile(spec, program, requested, enforced),
 		}?;
+		if self.backend == Backend::Bubblewrap {
+			pipe_guard::plan(&mut plan, guard);
+		}
 		if spec.degradation == DegradationPolicy::Reject {
 			let missing = requested.difference(plan.enforced());
-			let fatal = missing.difference(spec.tolerated);
+			let fatal = missing
+				.difference(spec.tolerated)
+				.difference(plan.conceded());
 			if !fatal.is_empty() {
 				return Err(SandboxError::BackendCapabilities {
 					backend: self.backend,
@@ -304,9 +328,10 @@ impl Runner {
 		}
 
 		let placeholder = Path::new(COMMAND_WRAPPER_PLACEHOLDER);
-		let plan = self.compile_program(spec, placeholder)?;
+		let plan = self.compile_program(spec, placeholder, PipeGuard::detect())?;
 		let caveats = plan.caveats().to_vec();
 		let namespace_bars = plan.namespace_bars().to_vec();
+		let pipe_guard = plan.pipe_guard();
 		let mut preparation_spec = spec.clone();
 		preparation_spec.environment = crate::EnvironmentPolicy::exact(Vec::new());
 		let mut prepared = self.prepare(plan, &preparation_spec)?;
@@ -343,6 +368,7 @@ impl Runner {
 			environment: spec.environment.clone(),
 			caveats,
 			namespace_bars,
+			pipe_guard,
 			resources: std::mem::take(&mut prepared.resources),
 		})
 	}
@@ -389,6 +415,10 @@ impl Runner {
 			},
 			Backend::Bubblewrap => {
 				prepared = crate::runtime::bubblewrap::prepare(prepared)?;
+				#[cfg(target_os = "linux")]
+				if let Some(guard) = plan.pipe_guard() {
+					pipe_guard::insert(guard, &mut prepared.args)?;
+				}
 			},
 			Backend::Landlock => {
 				landlock::prepare(spec, &mut prepared)?;
@@ -550,6 +580,7 @@ pub struct CommandWrapper {
 	environment:    crate::EnvironmentPolicy,
 	caveats:        Vec<Caveat>,
 	namespace_bars: Vec<PathBuf>,
+	pipe_guard:     Option<PipeGuard>,
 	resources:      Vec<PreparedResource>,
 }
 
@@ -563,6 +594,7 @@ impl CommandWrapper {
 			environment:    spec.environment.clone(),
 			caveats:        Vec::new(),
 			namespace_bars: Vec::new(),
+			pipe_guard:     None,
 			resources:      Vec::new(),
 		}
 	}
@@ -600,6 +632,12 @@ impl CommandWrapper {
 	#[must_use]
 	pub fn namespace_bars(&self) -> &[PathBuf] {
 		&self.namespace_bars
+	}
+
+	/// How a Bubblewrap launch treats named pipes of the host.
+	#[must_use]
+	pub const fn pipe_guard(&self) -> Option<PipeGuard> {
+		self.pipe_guard
 	}
 
 	/// Returns caveats recorded by the backend for this compiled policy.

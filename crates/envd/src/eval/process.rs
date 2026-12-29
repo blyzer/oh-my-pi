@@ -109,6 +109,8 @@ struct ProcessSession {
 	child:       AsyncMutex<Option<EvalChild>>,
 	run_gate:    Arc<AsyncMutex<()>>,
 	needs_reset: AtomicBool,
+	/// Whether this session heard what its sandbox cannot hold on this kernel.
+	gap_said:    AtomicBool,
 }
 
 /// Active cell in a process-backed Python session.
@@ -291,6 +293,7 @@ impl ProcessEvalExec {
 				child: AsyncMutex::new(None),
 				run_gate: Arc::new(AsyncMutex::new(())),
 				needs_reset: AtomicBool::new(false),
+				gap_said: AtomicBool::new(false),
 			}),
 		);
 		Session { id }
@@ -426,6 +429,12 @@ impl ProcessEvalExec {
 					return;
 				}
 				let child = child_slot.as_mut().expect("eval child initialized above");
+				if let Some(gap) = sandbox.as_ref().and_then(|sandbox| sandbox.pipe_gap_note())
+					&& !owned.gap_said.swap(true, Ordering::AcqRel)
+				{
+					tracing::warn!("eval {gap}");
+					child.gap = Some(gap);
+				}
 				match child
 					.run_cell(
 						cell_id.clone(),
@@ -554,6 +563,8 @@ struct EvalChild {
 	next_run:        AtomicU64,
 	process_group:   Option<u32>,
 	interrupt_grace: Duration,
+	/// What the next cell says first, on its standard error.
+	gap:             Option<Str>,
 }
 
 enum RunCellDisposition {
@@ -678,6 +689,7 @@ impl EvalChild {
 			stdout,
 			token: token.clone(),
 			next_run: AtomicU64::new(1),
+			gap: None,
 			process_group,
 			interrupt_grace: interrupt_grace_std,
 		};
@@ -931,6 +943,15 @@ impl EvalChild {
 					let _ = events
 						.send_async(Ok(RunEvent::Started { cell_id: actual_cell }))
 						.await;
+					if let Some(gap) = self.gap.take() {
+						let update = Update {
+							channel:  OutputChannel::Stderr,
+							data:     CowBytes::from(format!("{gap}\n").into_bytes()),
+							sequence: wire_sequence,
+						};
+						wire_sequence = wire_sequence.saturating_add(1);
+						let _ = events.send_async(Ok(RunEvent::Output(update))).await;
+					}
 				},
 				ChildFrame::Stdout { run_id: actual, mut update }
 				| ChildFrame::Stderr { run_id: actual, mut update }
@@ -3839,6 +3860,66 @@ mod tests {
 		let value = completion.result.and_then(|value| value.json);
 		assert_eq!(value, Some(Value::from("sandboxed-ok")));
 		child.terminate().await;
+	}
+
+	/// Eval has no session note, so the first cell of a session says what its
+	/// sandbox cannot hold on this kernel, and the second does not again.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_the_first_eval_cell_admits_the_gap() {
+		use futures::StreamExt as _;
+		use omp_tool::{Ev, IncomingParams, Registry, Tool as _};
+
+		if !omp_sandbox::backend_status(omp_sandbox::Backend::Bubblewrap).is_available() {
+			return;
+		}
+		let cwd = env::current_dir().expect("current directory");
+		let interpreter = discover_external_python(&cwd, None).expect("test host provides Python");
+		let workspace = tempfile::tempdir().expect("workspace");
+		let exec = ExecHost::new();
+		exec.configure_sandbox(
+			&crate::exec_settings::SandboxSettings {
+				mode: crate::exec_settings::ExecSandboxMode::WorkspaceWrite,
+				..crate::exec_settings::SandboxSettings::default()
+			},
+			workspace.path(),
+		);
+		let host = Arc::new(SessionBridgeHost::new());
+		host
+			.bind_registry(Arc::new(Registry::new()))
+			.expect("bind bridge registry");
+		let _parent = host
+			.bind_sdk_parent(
+				sf!("session"),
+				Arc::new(ForwardingParent { cwd: workspace.path().to_path_buf() }),
+			)
+			.expect("bind parent");
+		let (eval, _control) = omp_tools::eval::eval_controlled(ProcessEvalExec::new_inner(
+			PathBuf::from("unused-for-external-python"),
+			interpreter,
+			exec,
+			&host,
+			"1s".parse().expect("interrupt grace"),
+			None,
+		));
+		let mut admitted = Vec::new();
+		for _ in 0..2 {
+			let (feed, params) =
+				IncomingParams::owned_channel(Str::new_static(r#"["session","agent"]"#));
+			feed
+				.args_committed(Str::new_static(r#"{"language":"py","code":"print('cell ' + 'ran')"}"#))
+				.expect("eval invocation stays live");
+			let mut cell = Box::pin(eval.call(params));
+			let mut seen = String::new();
+			while let Some(event) = cell.next().await {
+				if let Ev::Update(update) = event {
+					seen.push_str(&String::from_utf8_lossy(&update.data));
+				}
+			}
+			assert!(seen.contains("cell ran"), "{seen}");
+			admitted.push(seen.contains("named pipes in visible folders are not blocked"));
+		}
+		assert_eq!(admitted, [!omp_sandbox::PipeGuard::detect().blocks(), false]);
 	}
 
 	#[test]

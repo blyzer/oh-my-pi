@@ -21,7 +21,7 @@ use flume::Receiver;
 use nix::{sys::signal, unistd::Pid};
 use omp_core::Str;
 use omp_sandbox::{
-	Backend, DegradationPolicy, EnvironmentSource, NetworkMode, PreparedSandbox, Runner,
+	Backend, DegradationPolicy, EnvironmentSource, NetworkMode, PipeGuard, PreparedSandbox, Runner,
 	SandboxError, SandboxSpec, WriteMode,
 };
 use pyo3::{
@@ -696,6 +696,12 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 			dial_transport = runner.backend().rejects_unix_socket_path_grants();
 			let sandbox = sandboxed_host_spec(&spec, &env_socket, runner.backend())?;
 			let plan = runner.compile(&sandbox)?;
+			// A restart has a higher generation, so this is said once.
+			if let Some(gap) = plan.pipe_guard().and_then(PipeGuard::gap)
+				&& spec.host_generation == 1
+			{
+				tracing::warn!(extension_id = %spec.key.extension(), "extension sandbox: {gap}");
+			}
 			Some(runner.prepare(plan, &sandbox)?)
 		},
 		"trusted" => None,

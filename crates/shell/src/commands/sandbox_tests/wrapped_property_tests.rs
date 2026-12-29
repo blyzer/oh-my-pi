@@ -28,8 +28,13 @@
 //!   without a launcher the host's own descriptors are not sealed off.
 //! - `wc -c`: for a file it may seek by the block size of the file system
 //!   instead of reading, and a copy can have another block size.
-//! - Background jobs and process substitution: the shell does not wait for
-//!   them, so what they leave of a shared file is a matter of timing.
+//! - Background jobs and process substitutions that nothing waits for, and two
+//!   that run at the same time: what each leaves of a shared file, and whose
+//!   output comes first, is a matter of timing. So the shell waits for a job
+//!   before it goes on, and what a substitution writes is read to its end,
+//!   which comes when the substitution is over.
+//! - Coprocesses: the shell can only wait for one, which is a job like any
+//!   other, or talk to it line by line, which programs that read ahead undo.
 
 use std::{
 	borrow::Cow,
@@ -234,6 +239,20 @@ enum Shape {
 	Group,
 	Subshell,
 	Function,
+	/// A background job that the shell waits for.
+	Job,
+}
+
+/// How the first stage of a pipeline passes on what it writes.
+#[derive(Clone, Copy, Debug)]
+enum Joint {
+	/// `first | filter`
+	Pipe,
+	/// `filter < <(first)`
+	Input,
+	/// `first > >(filter)`, with a pipe behind it whose reader waits until the
+	/// filter is over.
+	Output,
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +301,7 @@ enum Statement {
 	},
 	Pipeline {
 		first:   First,
+		joint:   Joint,
 		filters: Vec<&'static str>,
 		sink:    &'static str,
 	},
@@ -445,6 +465,15 @@ impl Script {
 						self.documents = documents;
 						self.line(&std::format!("){redirections}"));
 					},
+					Shape::Job => {
+						// Without a redirection its standard input is `/dev/null`.
+						let piped = inside.piped && !matches!(source, Source::Inherited);
+						self.line("{");
+						self.body(body, Place { piped, ..inside });
+						self.documents = documents;
+						self.line(&std::format!("}}{redirections} &"));
+						self.line("wait");
+					},
 					Shape::Function => {
 						self.functions += 1;
 						let name = std::format!("f{}", self.functions);
@@ -485,9 +514,18 @@ impl Script {
 				self.documents = documents;
 				self.line(&std::format!("done{tail}"));
 			},
-			Statement::Pipeline { first, filters, sink } => {
-				let mut tail = String::from(" 2>&1");
-				for filter in filters {
+			Statement::Pipeline { first, joint, filters, sink } => {
+				let (next, others) = filters.split_first().expect("a filter");
+				let (head, mut tail) = match joint {
+					Joint::Pipe => (String::new(), std::format!(" 2>&1 | {next}")),
+					// The group makes the filter read the substitution in its expansions
+					// too.
+					Joint::Input => (std::format!("{{ {next}; }} < <("), String::from(" 2>&1)")),
+					Joint::Output => {
+						(String::from("{ "), std::format!(" > >({next}) 2>&1; }} | /bin/cat"))
+					},
+				};
+				for filter in others {
 					tail.push_str(" | ");
 					tail.push_str(filter);
 				}
@@ -497,11 +535,16 @@ impl Script {
 				let staged = Place { staged: true, ..place };
 				match first {
 					First::Command(reader, source) => {
-						let (command, _) = self.read(*reader, source, staged);
-						self.line(&std::format!("{command}{tail}"));
+						// A here-document would have to start inside the substitution.
+						let source = match (joint, source) {
+							(Joint::Input, Source::Document(lines)) => Source::Word(lines.join(" ")),
+							(_, source) => source.clone(),
+						};
+						let (command, _) = self.read(*reader, &source, staged);
+						self.line(&std::format!("{head}{command}{tail}"));
 					},
 					First::Group(body) => {
-						self.line("{");
+						self.line(&std::format!("{head}{{"));
 						self.body(body, staged);
 						self.line(&std::format!("}}{tail}"));
 					},
@@ -604,6 +647,10 @@ fn reader() -> impl Strategy<Value = Reader> {
 	prop::sample::select(READERS)
 }
 
+fn joint() -> impl Strategy<Value = Joint> {
+	prop_oneof![2 => Just(Joint::Pipe), 1 => Just(Joint::Input), 1 => Just(Joint::Output)]
+}
+
 fn filters() -> impl Strategy<Value = Vec<&'static str>> {
 	prop::collection::vec(prop::sample::select(FILTERS), 1..3)
 }
@@ -622,9 +669,10 @@ fn simple_statement() -> impl Strategy<Value = Statement> {
 		1 => prop::sample::select(EXEC_OUTPUTS).prop_map(Statement::ExecOutput),
 		2 => (prop::collection::vec((reader(), source()), 1..3), output())
 			.prop_map(|(readers, output)| Statement::Substitution { readers, output }),
-		2 => (reader(), source(), filters(), prop::sample::select(PIPELINE_SINKS))
-			.prop_map(|(reader, source, filters, sink)| Statement::Pipeline {
+		2 => (reader(), source(), joint(), filters(), prop::sample::select(PIPELINE_SINKS))
+			.prop_map(|(reader, source, joint, filters, sink)| Statement::Pipeline {
 				first: First::Command(reader, source),
+				joint,
 				filters,
 				sink,
 			}),
@@ -634,7 +682,8 @@ fn simple_statement() -> impl Strategy<Value = Statement> {
 fn statement() -> impl Strategy<Value = Statement> {
 	simple_statement().prop_recursive(2, 10, 3, |inner| {
 		let body = prop::collection::vec(inner, 1..4).boxed();
-		let shape = prop::sample::select(vec![Shape::Group, Shape::Subshell, Shape::Function]);
+		let shape =
+			prop::sample::select(vec![Shape::Group, Shape::Subshell, Shape::Function, Shape::Job]);
 		let loop_input = prop_oneof![
 			prop::sample::select(DESCRIPTORS).prop_map(LoopInput::Condition),
 			source().prop_map(LoopInput::Loop),
@@ -651,9 +700,10 @@ fn statement() -> impl Strategy<Value = Statement> {
 			),
 			3 => (loop_input, body.clone(), output())
 				.prop_map(|(input, body, output)| Statement::Loop { input, body, output }),
-			2 => (body, filters(), prop::sample::select(PIPELINE_SINKS)).prop_map(
-				|(body, filters, sink)| Statement::Pipeline {
+			2 => (body, joint(), filters(), prop::sample::select(PIPELINE_SINKS)).prop_map(
+				|(body, joint, filters, sink)| Statement::Pipeline {
 					first: First::Group(body),
+					joint,
 					filters,
 					sink,
 				}),
@@ -694,6 +744,7 @@ fn large_case() -> impl Strategy<Value = Case> {
 	(prologue, prop::collection::vec(statement, 1..6)).prop_map(|(prologue, mut statements)| {
 		statements.push(Statement::Pipeline {
 			first:   First::Command(program("/bin/cat"), Source::Redirect("<&3")),
+			joint:   Joint::Pipe,
 			filters: vec!["/usr/bin/cksum"],
 			sink:    "",
 		});

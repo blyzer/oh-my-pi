@@ -66,17 +66,27 @@ const NAMESPACE_PHRASES: &[&[u8]] = &[
 	b"failed to move to new namespace",
 ];
 
-/// The longest marker of either kind. A chunk keeps this many trailing bytes
+/// Phrases of programs that could not mount a file system in a user namespace
+/// of their own: `bwrap`, `unshare`, `mount` and Podman.
+const MOUNT_PHRASES: &[&[u8]] = &[
+	b"failed to make / slave",
+	b"cannot change root filesystem propagation",
+	// Of `mount`, whatever it names as the reason. Under Landlock the kernel
+	// refuses every mount call, so that is always one.
+	b"after failed mount system call",
+	// Of Podman, whose first mount tries out its storage.
+	b"kernel does not support overlay fs",
+];
+
+/// The longest marker of any kind. A chunk keeps this many trailing bytes
 /// for its seam with the next one, so a marker split across chunks is still
 /// found.
 const NETWORK_MARKER_TAIL: usize = {
 	let network = longest_marker(NETWORK_PHRASES, NETWORK_TOKENS);
 	let namespace = longest_marker(NAMESPACE_PHRASES, &[]);
-	if network > namespace {
-		network
-	} else {
-		namespace
-	}
+	let mount = longest_marker(MOUNT_PHRASES, &[]);
+	let refused = if namespace > mount { namespace } else { mount };
+	if network > refused { network } else { refused }
 };
 
 /// Longest DNS name a diag quotes (RFC 1035).
@@ -158,6 +168,10 @@ fn namespace_marker(window: &[u8], before: Option<u8>, closed: bool) -> bool {
 	find_marker(window, before, closed, NAMESPACE_PHRASES, &[]).is_some()
 }
 
+fn mount_marker(window: &[u8], before: Option<u8>, closed: bool) -> bool {
+	find_marker(window, before, closed, MOUNT_PHRASES, &[]).is_some()
+}
+
 /// Whether a program argument is a network URL: the whole argument is
 /// `scheme://authority…` with a host, as curl, wget, git and pip take one, and
 /// the scheme is not `file`. A loopback host counts, since a disabled network
@@ -212,6 +226,11 @@ impl NetworkMarkerScan {
 	/// Starts a scan for a refused user namespace instead.
 	pub(crate) const fn for_namespaces() -> Self {
 		Self::with(namespace_marker)
+	}
+
+	/// Starts a scan for a refused mount instead.
+	pub(crate) const fn for_mounts() -> Self {
+		Self::with(mount_marker)
 	}
 
 	const fn with(marker: fn(&[u8], Option<u8>, bool) -> bool) -> Self {

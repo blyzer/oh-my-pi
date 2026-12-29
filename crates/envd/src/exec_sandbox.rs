@@ -804,6 +804,29 @@ impl ExecSandbox {
 		notes
 	}
 
+	/// What programs in this sandbox can do because the kernel has no guard for
+	/// named pipes. The session note says it to a shell session; an eval child
+	/// or a detached process has no such note and is told apart from it.
+	pub(crate) fn pipe_gap_note(&self) -> Option<Str> {
+		let gap = self.wrapper.last().command.pipe_guard()?.gap()?;
+		Some(sf!("sandbox: {gap}"))
+	}
+
+	/// What to say about a program that could not mount a file system, when the
+	/// sandbox lets it make a user namespace to do so in.
+	pub(crate) fn mount_note(&self) -> Option<Str> {
+		let command = &self.wrapper.last().command;
+		(command.pipe_guard()?.blocks() && command.namespace_bars().is_empty()).then(|| {
+			Str::new_static(
+				"sandbox: a program could not mount a file system. omp confines commands with \
+				 Landlock, the part of the kernel that keeps them from writing to named pipes of \
+				 other programs, and Landlock refuses every mount. So container tools (bwrap, podman, \
+				 `unshare --mount`) do not work inside the sandbox. There is no setting for this and \
+				 retrying does not help. The user can run the program outside omp.",
+			)
+		})
+	}
+
 	/// What to say about a program that could not make a user namespace, when
 	/// the rules of this sandbox are the reason.
 	pub(crate) fn namespace_note(&self) -> Option<Str> {
@@ -822,6 +845,18 @@ impl ExecSandbox {
 		if bars.len() > NAMED {
 			names.push_str(&format!(" and {} more", bars.len() - NAMED));
 		}
+		let mounts = if self
+			.wrapper
+			.last()
+			.command
+			.pipe_guard()
+			.is_some_and(omp_sandbox::PipeGuard::blocks)
+		{
+			" Container tools (bwrap, podman) would fail even then, because Landlock refuses every \
+			 mount in the sandbox, and there is no setting for that."
+		} else {
+			""
+		};
 		Some(sf!(
 			"sandbox: a program could not create a user namespace, which it needs for a sandbox of \
 			 its own (it may say \"No space left on device\"). omp refuses these namespaces because \
@@ -829,7 +864,7 @@ impl ExecSandbox {
 			 could move that directory out of the rule. Nothing was weakened, and retrying does not \
 			 help. Only the user can change this: run the program outside omp, move the denied path \
 			 to the top of the workspace, or take it out of sv_sandbox_read_deny or \
-			 sv_sandbox_write_deny, which ends its protection."
+			 sv_sandbox_write_deny, which ends its protection.{mounts}"
 		))
 	}
 
@@ -2900,6 +2935,8 @@ pub(crate) fn homebrew_shaped_prefix(root: &Path) -> PathBuf {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod hard_link_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod named_pipe_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod nested_sandbox_tests;
 #[cfg(all(test, unix))]

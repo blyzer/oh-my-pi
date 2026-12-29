@@ -264,6 +264,13 @@ pub enum ErrorKind {
 		limit: usize,
 	},
 
+	/// As many background jobs run as this process allows at the same time.
+	#[error("cannot start another background job: {limit} are running")]
+	TooManyJobs {
+		/// The number of jobs that may run at the same time.
+		limit: usize,
+	},
+
 	/// The system refused the thread that a pipeline stage runs on.
 	#[error("cannot start a thread for a pipeline stage: {0}")]
 	StageThread(#[source] io::Error),

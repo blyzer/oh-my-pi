@@ -23,7 +23,7 @@ use strum::{EnumString, IntoStaticStr};
 use thiserror::Error;
 
 #[cfg(target_os = "linux")]
-use super::relay;
+use super::{pipe_guard, relay};
 use crate::{
 	Backend, BackendStatus, Capability, CapabilitySet, Caveat, DegradationPolicy, NetworkMode, Plan,
 	ProbeFailure, SandboxError, SandboxOperation, SandboxSpec, runner::PreparedSandbox,
@@ -40,7 +40,8 @@ use crate::{
 /// Embedding binaries using [`crate::CommandWrapper`] must dispatch this
 /// argument to [`run_child_entry`] before launching untrusted work. Its
 /// stable argv contract is `HIDDEN_CHILD_ARG FILTER_MODE [--landlock POLICY]
-/// [--proxy-relay BROKER_UDS PORT] -- PROGRAM ARGS...`, or for the step before
+/// [--write-view ABI POLICY] [--proxy-relay BROKER_UDS PORT] -- PROGRAM
+/// ARGS...`, or for the step before
 /// Bubblewrap `HIDDEN_CHILD_ARG --pin-links LINK... -- LAUNCHER ARGS...`.
 ///
 /// `POLICY` is the encoded Landlock policy itself, never a path: a policy file
@@ -895,6 +896,19 @@ fn run_child_entry_linux() -> Result<(), SandboxError> {
 		return pin_links_and_launch(args);
 	}
 	let program = compile_filter(FilterMode::from_argument(args.next())?)?;
+	let guard = if args
+		.next_if(|arg| arg == OsStr::new(pipe_guard::PIPE_GUARD_ARG))
+		.is_some()
+	{
+		Some(
+			args
+				.next()
+				.zip(args.next())
+				.ok_or(SandboxError::InvalidSandboxChildArguments)?,
+		)
+	} else {
+		None
+	};
 	let next = args
 		.next()
 		.ok_or(SandboxError::InvalidSandboxChildArguments)?;
@@ -934,6 +948,10 @@ fn run_child_entry_linux() -> Result<(), SandboxError> {
 		(Backend::Bubblewrap, args.next())
 	};
 	let command = command.ok_or(SandboxError::InvalidSandboxChildArguments)?;
+	// After the relay has its own process, which stays outside the domain.
+	if let Some((abi, policy)) = &guard {
+		pipe_guard::apply(abi, policy)?;
+	}
 	seccompiler::apply_filter(&program)?;
 	let source = std::process::Command::new(command).args(args).exec();
 	Err(SandboxError::BackendIo { backend, operation: SandboxOperation::Launch, source })
@@ -1252,10 +1270,10 @@ fn apply_landlock(policy: &OsStr) -> Result<(), SandboxError> {
 /// one `r<length>:<path>` or `w<length>:<path>` record for each path.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Eq, PartialEq)]
-struct Policy {
-	read_all: bool,
-	readable: Vec<PathBuf>,
-	writable: Vec<PathBuf>,
+pub(super) struct Policy {
+	pub(super) read_all: bool,
+	pub(super) readable: Vec<PathBuf>,
+	pub(super) writable: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1285,7 +1303,7 @@ impl Policy {
 		Self { read_all, readable, writable }
 	}
 
-	fn encode(&self) -> io::Result<OsString> {
+	pub(super) fn encode(&self) -> io::Result<OsString> {
 		let mut body = vec![if self.read_all { b'a' } else { b's' }];
 		for (kind, paths) in [('r', &self.readable), ('w', &self.writable)] {
 			for path in paths {
@@ -1308,7 +1326,7 @@ impl Policy {
 
 	/// Reads the helper argument, refusing one that differs in any byte from
 	/// what [`Self::encode`] wrote.
-	fn decode(policy: &OsStr) -> io::Result<Self> {
+	pub(super) fn decode(policy: &OsStr) -> io::Result<Self> {
 		let invalid =
 			|| io::Error::new(io::ErrorKind::InvalidData, "invalid or altered Landlock policy");
 		let (digest, body) = policy

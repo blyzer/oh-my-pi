@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	ShellFd, SourceInfo,
 	arithmetic::{self, ExpandAndEvaluate},
+	background::{self, JobPlace},
 	commands::{self, CommandArg},
 	env::{EnvironmentLookup, EnvironmentScope, ScopeGuard, valid_variable_name},
 	error, expansion, extendedtests, extensions, ioutils, jobs, openfiles,
@@ -327,6 +328,17 @@ impl ExecutionParameters {
 	pub fn set_cancel_token(&mut self, token: CancellationToken) {
 		self.cancel_token = Some(token);
 		self.cancel_grace = CancelGrace::new(self.spawn_observer.clone());
+	}
+
+	/// Gives this execution a cancellation token of its own, which also fires
+	/// with the one it had. They share the grace of the run.
+	pub(crate) fn split_cancel_token(&mut self) -> CancellationToken {
+		let token = self
+			.cancel_token
+			.as_ref()
+			.map_or_else(CancellationToken::new, CancellationToken::child_token);
+		self.cancel_token = Some(token.clone());
+		token
 	}
 
 	pub(crate) const fn cancel_grace(&self) -> &CancelGrace {
@@ -857,25 +869,53 @@ async fn try_spawn_pipeline_as_job<SE: extensions::ShellExtensions>(
 	Ok(Some(jobs::Job::new(tasks, command_line, jobs::JobState::Running)))
 }
 
+/// Where a job that is not one external program runs. Only a plain call of a
+/// builtin that never blocks can do without a thread. A redirection could wait
+/// for the other end of a named pipe, and what `time`, `nohup`, an assignment
+/// or an expanded name lead to is not looked into.
+fn place_of_job<SE: extensions::ShellExtensions>(
+	ao_list: &ast::AndOrList,
+	shell: &Shell<SE>,
+) -> JobPlace {
+	if ao_list.additional.is_empty()
+		&& let ast::Pipeline { timed: None, bang: false, seq } = &ao_list.first
+		&& let [ast::Command::Simple(simple)] = seq.as_slice()
+		&& let ast::SimpleCommand { prefix: None, word_or_name: Some(name), suffix } = simple
+		&& suffix
+			.iter()
+			.flat_map(|suffix| &suffix.0)
+			.all(|item| matches!(item, CommandPrefixOrSuffixItem::Word(_)))
+		&& let name = &*name.value
+		&& !shell.aliases().contains_key(name)
+		&& shell.funcs().get(name).is_none()
+		&& let Some(builtin) = shell.builtins().get(name)
+		&& !builtin.disabled
+		&& builtin.never_blocks
+	{
+		JobPlace::Runtime
+	} else {
+		JobPlace::Thread
+	}
+}
+
 fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
 	ao_list: &ast::AndOrList,
 	shell: &Shell<SE>,
 	params: &ExecutionParameters,
 ) -> jobs::Job {
 	// Clone the inputs.
+	let place = place_of_job(ao_list, shell);
 	let mut cloned_shell = shell.clone();
-	let cloned_params = params.clone();
 	let cloned_ao_list = ao_list.clone();
 
 	// Mark the child shell as not interactive; we don't want it messing with the
 	// terminal too much.
 	cloned_shell.options_mut().interactive = false;
 
-	let join_handle = tokio::spawn(async move {
-		cloned_ao_list
-			.execute(&mut cloned_shell, &cloned_params)
-			.await
-	});
+	let join_handle =
+		background::spawn_job(place, cloned_shell, params.clone(), async move |mut shell, params| {
+			cloned_ao_list.execute(&mut shell, &params).await
+		});
 
 	jobs::Job::new(
 		[jobs::JobTask::Internal(join_handle)],
@@ -1449,6 +1489,10 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 		// Crete a subshell that the coprocess will own and run in.
 		let mut child_shell = shell.clone();
 		child_shell.options_mut().interactive = false;
+		// The ends of the parent are closed in it. With its own copy of the writing
+		// end of its input it would never see the end of that.
+		child_shell.open_files_mut().remove_fd(stdout_fd);
+		child_shell.open_files_mut().remove_fd(stdin_fd);
 
 		// Setup redirection for the coprocess's shell's stdin/stdout.
 		let mut child_params = params.clone();
@@ -1460,9 +1504,9 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 			.set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
 		let body = coproc.body.clone();
-		let cancel_token = child_params.cancel_token();
-		let cancel_grace = child_params.cancel_grace.clone();
-		let join_handle = tokio::spawn(async move {
+		let run = async move |mut child_shell: Shell<SE>, child_params: ExecutionParameters| {
+			let cancel_token = child_params.cancel_token();
+			let cancel_grace = child_params.cancel_grace.clone();
 			let pipeline_context = PipelineExecutionContext {
 				shell:            commands::ShellForCommand::ParentShell(&mut child_shell),
 				process_group_id: None,
@@ -1478,7 +1522,8 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 				ExecutionWaitResult::Completed(result) => Ok(result),
 				ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
 			}
-		});
+		};
+		let join_handle = background::spawn_job(JobPlace::Thread, child_shell, child_params, run);
 
 		let job = shell.jobs_mut().add_as_current(jobs::Job::new(
 			[jobs::JobTask::Internal(join_handle)],
@@ -2520,11 +2565,11 @@ pub(crate) async fn setup_redirect(
 						| ast::IoFileRedirectKind::Append
 						| ast::IoFileRedirectKind::ReadAndWrite
 						| ast::IoFileRedirectKind::Clobber => {
-							let (substitution_fd, substitution_file) =
+							// Nothing names the descriptor that an argument would get. After an
+							// `exec` it would stay open unseen, and a `>( )` never see the end of
+							// its input.
+							let (_, target_file) =
 								setup_process_substitution(shell, params, substitution_kind, subshell_cmd)?;
-
-							let target_file = substitution_file.try_clone()?;
-							params.open_files.set_fd(substitution_fd, substitution_file);
 
 							let fd_num =
 								specified_fd_num.unwrap_or_else(|| get_default_fd_for_redirect_kind(kind));
@@ -2677,9 +2722,8 @@ fn setup_process_substitution(
 	kind: &ast::ProcessSubstitutionKind,
 	subshell_cmd: &ast::SubshellCommand,
 ) -> Result<(ShellFd, OpenFile), error::Error> {
-	// TODO(execute): Don't execute synchronously!
 	// Execute in a subshell.
-	let mut subshell = shell.clone();
+	let subshell = shell.clone();
 
 	// Set up execution parameters for the child execution.
 	let mut child_params = params.clone();
@@ -2713,12 +2757,8 @@ fn setup_process_substitution(
 	// Asynchronously spawn off the subshell; we intentionally don't block on its
 	// completion.
 	let subshell_cmd = subshell_cmd.to_owned();
-	tokio::spawn(async move {
-		// Intentionally ignore the result of the subshell command.
-		let _ = subshell_cmd
-			.list
-			.execute(&mut subshell, &child_params)
-			.await;
+	background::spawn_substitution(subshell, child_params, async move |mut shell, params| {
+		subshell_cmd.list.execute(&mut shell, &params).await
 	});
 
 	Ok((candidate_fd_num, target_file))

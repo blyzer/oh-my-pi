@@ -4,7 +4,7 @@ use omp_core::Str;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr};
 
-use crate::{Backend, Capability, CapabilitySet};
+use crate::{Backend, Capability, CapabilitySet, PipeGuard};
 
 /// One explicit limitation or semantic degradation in a compiled plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +63,8 @@ pub struct Plan {
 	profile:        Option<Str>,
 	caveats:        Vec<Caveat>,
 	namespace_bars: Vec<PathBuf>,
+	pipe_guard:     Option<PipeGuard>,
+	conceded:       CapabilitySet,
 	filesystem:     Option<FilesystemVirtualizationKind>,
 	command_backed: bool,
 }
@@ -88,6 +90,8 @@ impl Plan {
 			profile: None,
 			caveats: Vec::new(),
 			namespace_bars: Vec::new(),
+			pipe_guard: None,
+			conceded: CapabilitySet::empty(),
 			filesystem: None,
 			command_backed,
 		}
@@ -151,6 +155,37 @@ impl Plan {
 
 	pub(crate) fn set_namespace_bars(&mut self, paths: Vec<PathBuf>) {
 		self.namespace_bars = paths;
+	}
+
+	/// How a Bubblewrap launch treats named pipes of the host.
+	#[must_use]
+	pub const fn pipe_guard(&self) -> Option<PipeGuard> {
+		self.pipe_guard
+	}
+
+	pub(crate) const fn set_pipe_guard(&mut self, guard: PipeGuard) {
+		self.pipe_guard = Some(guard);
+	}
+
+	/// Takes back the claim that `caveat` is about. A plan that made it is not
+	/// refused for the lack of it, see [`Self::conceded`].
+	pub(crate) fn concede(&mut self, caveat: Caveat) {
+		if let Some(capability) = caveat.capability
+			&& self.enforced.contains(capability)
+		{
+			let conceded = CapabilitySet::one(capability);
+			self.enforced = self.enforced.difference(conceded);
+			self.conceded = self.conceded.union(conceded);
+		}
+		self.add_caveat(caveat);
+	}
+
+	/// Capabilities that only this kernel, not the backend, cannot give. They
+	/// are missing from [`Self::enforced`] and named in a caveat, and the
+	/// command runs all the same.
+	#[must_use]
+	pub const fn conceded(&self) -> CapabilitySet {
+		self.conceded
 	}
 
 	pub(crate) fn add_caveat(&mut self, caveat: Caveat) {

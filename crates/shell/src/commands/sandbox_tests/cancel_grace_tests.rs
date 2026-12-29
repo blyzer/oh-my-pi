@@ -27,9 +27,11 @@ impl SpawnObserver for Host {
 	}
 }
 
-/// Runs `script` until the files `ready1` and `ready2` exist, cancels it and
-/// sends every program a SIGTERM, as a host does. Returns how long the run went
-/// on after that.
+/// Runs `script` until the programs that wrote `ready1` and `ready2` are ready
+/// and reported, cancels it and sends every program a SIGTERM, as a host does.
+/// A program runs for a moment before it is reported. One that this did not
+/// know yet would never be asked to stop, and live until the grace is over.
+/// Returns how long the run went on after that.
 async fn cancel_as_host(script: &str, dir: &Path, grace: Duration) -> crate::TestResult<Duration> {
 	let mut shell: Shell = Shell::builder()
 		.builtins(builtins::default_builtins())
@@ -50,7 +52,12 @@ async fn cancel_as_host(script: &str, dir: &Path, grace: Duration) -> crate::Tes
 		Instant::now()
 	});
 	let limit = Instant::now() + Duration::from_secs(20);
-	while !(dir.join("ready1").exists() && dir.join("ready2").exists()) {
+	let reported = |ready: &str| {
+		let pid = fs::read_to_string(dir.join(ready)).ok();
+		let pid = pid.and_then(|pid| pid.trim_end().parse::<i32>().ok());
+		pid.is_some_and(|pid| host.pids.lock().contains(&pid))
+	};
+	while !(reported("ready1") && reported("ready2")) {
 		assert!(Instant::now() < limit, "the programs did not start");
 		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
@@ -80,8 +87,8 @@ const SHAPES: &[&str] = &[
 fn script(shape: &str, on_term1: &str, on_term2: &str) -> String {
 	let program = |number, on_term| {
 		std::format!(
-			"/bin/sh -c 'trap \"{on_term}\" TERM; : >ready{number}; while :; do /bin/sleep 0.05; \
-			 done'"
+			"/bin/sh -c 'trap \"{on_term}\" TERM; echo $$ >ready{number}; while :; do /bin/sleep \
+			 0.05; done'"
 		)
 	};
 	shape

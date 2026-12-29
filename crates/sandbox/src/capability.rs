@@ -99,10 +99,12 @@ pub enum Capability {
 	/// Prevent access to host local IPC endpoints.
 	///
 	/// Bubblewrap claims it unless the network is enabled: no Unix socket of the
-	/// host can be reached by name, and System V and POSIX IPC are private. Two
-	/// things are outside the claim: descriptors that the launcher passes on,
-	/// and named pipes in the readable view, which open for writing even under
-	/// a read-only mount.
+	/// host can be reached by name, and System V and POSIX IPC are private. It
+	/// needs Landlock for that ([`crate::PipeGuard`]), because a named pipe in
+	/// the readable view opens for writing even under a read-only mount: without
+	/// it, or with a read-only place below a writable one, there is no claim.
+	/// Outside the claim are descriptors that the launcher passes on, and what a
+	/// host process writes to a named pipe that the command may read.
 	#[strum(serialize = "ipc.restrict")]
 	#[serde(rename = "ipc.restrict")]
 	IpcRestrict,

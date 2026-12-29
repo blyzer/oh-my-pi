@@ -21,6 +21,7 @@ pub use umask::{has_default_acl, open_creating, process_umask_narrows, widen_new
 
 pub mod analysis;
 pub mod arithmetic;
+mod background;
 mod braceexpansion;
 pub mod builtins;
 pub mod callstack;

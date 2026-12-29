@@ -757,7 +757,10 @@ fn unsupported_modes_reject_or_narrow_authoritative_enforcement() {
 	outbound.set_network(NetworkMode::Outbound);
 	let plan = compile(outbound);
 	assert!(plan.enforced().contains(Capability::NetOutbound));
-	assert!(plan.enforced().contains(Capability::IpcRestrict));
+	assert_eq!(
+		plan.enforced().contains(Capability::IpcRestrict),
+		omp_sandbox::PipeGuard::detect().blocks()
+	);
 	assert!(!plan.enforced().contains(Capability::NetDisable));
 	assert!(plan.argv().iter().any(|argument| argument == "--share-net"));
 	assert!(
@@ -1684,7 +1687,11 @@ fn live_bubblewrap_reaches_no_host_unix_socket() {
 		let plan = Runner::for_backend(Backend::Bubblewrap)
 			.compile(&spec)
 			.expect("Bubblewrap plan");
-		assert!(plan.enforced().contains(Capability::IpcRestrict), "network {network}");
+		assert_eq!(
+			plan.enforced().contains(Capability::IpcRestrict),
+			omp_sandbox::PipeGuard::detect().blocks(),
+			"network {network}"
+		);
 		let created = run_live_python(spec, REACH_HOST_SOCKETS, &arguments);
 		assert_eq!(listeners.received(), std::collections::BTreeSet::new(), "network {network}");
 		assert_eq!(created, creations("EPERM"), "network {network}");
