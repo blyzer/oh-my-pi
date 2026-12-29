@@ -710,6 +710,10 @@ and adds it here if it applies to every agent.
   many files are 5 to 10 times slower on a Mac.
 - Commit a local checkpoint after every finished stage: an untracked file that
   someone overwrites is gone.
+- Do not call a failing test flaky. Repeat it about 200 times under load and look
+  for the cause: three "flaky" tests of December 2026 were real defects.
+- A limit that refuses or drops work after a time must be seen by the user, and
+  the script must fail. Test it with a realistic script.
 
 ### Docs Ledgers (CRITICAL)
 A change that moves how far something is built moves the ledgers that say so,
